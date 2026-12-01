@@ -184,7 +184,7 @@ mod tests {
     }
 
     #[test]
-    fn named_keys_send_their_sequence_whatever_text_the_platform_attached() {
+    fn it_should_send_a_named_keys_sequence_whatever_text_the_platform_attached() {
         let modes = DecPrivateModes::default();
         let with_text = |symbol, text: &'static str| {
             translate_key_input(
@@ -383,7 +383,7 @@ mod tests {
     }
 
     #[test]
-    fn macos_private_use_area_characters_ignored_for_arrow_keys() {
+    fn it_should_ignore_macos_private_use_placeholder_text_and_send_the_arrow_key_sequence() {
         // macOS sends U+F700-F703 for arrow keys in the `characters` field
         // These should be ignored and the KeySymbol should be used instead
         let modes = DecPrivateModes::default();
@@ -430,6 +430,73 @@ mod tests {
                 &modes
             ),
             b"\x1b[D".to_vec()
+        );
+    }
+
+    #[test]
+    fn it_should_map_ctrl_plus_every_letter_to_its_control_code_whatever_its_case() {
+        let modes = DecPrivateModes::default();
+        for (offset, lower) in ('a'..='z').enumerate() {
+            let expected = vec![offset as u8 + 1];
+            for letter in [lower, lower.to_ascii_uppercase()] {
+                assert_eq!(
+                    translate_key_input(KeySymbol::Char(letter), Modifiers::CONTROL, None, &modes),
+                    expected,
+                    "Ctrl+{letter:?} should produce byte {:#04x}",
+                    expected[0]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn it_should_prefix_ctrl_plus_char_with_an_escape_byte_when_alt_is_also_held() {
+        let modes = DecPrivateModes::default();
+        assert_eq!(
+            translate_key_input(
+                KeySymbol::Char('c'),
+                Modifiers::CONTROL | Modifiers::ALT,
+                None,
+                &modes
+            ),
+            vec![0x1b, 0x03]
+        );
+    }
+
+    #[test]
+    fn it_should_send_the_character_itself_when_a_char_key_carries_empty_text() {
+        let modes = DecPrivateModes::default();
+        assert_eq!(
+            translate_key_input(
+                KeySymbol::Char('x'),
+                Modifiers::empty(),
+                Some(std::borrow::Cow::Borrowed("")),
+                &modes
+            ),
+            b"x".to_vec()
+        );
+    }
+
+    #[test]
+    fn it_should_send_the_character_itself_when_a_char_key_carries_private_use_placeholder_text() {
+        let modes = DecPrivateModes::default();
+        assert_eq!(
+            translate_key_input(
+                KeySymbol::Char('x'),
+                Modifiers::empty(),
+                Some(std::borrow::Cow::Borrowed("\u{F700}")),
+                &modes
+            ),
+            b"x".to_vec()
+        );
+    }
+
+    #[test]
+    fn it_should_send_a_plain_tab_when_shift_is_not_held() {
+        let modes = DecPrivateModes::default();
+        assert_eq!(
+            translate_key_input(KeySymbol::Tab, Modifiers::empty(), None, &modes),
+            vec![b'\t']
         );
     }
 }
