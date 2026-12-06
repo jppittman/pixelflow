@@ -283,7 +283,7 @@ mod tests {
     }
 
     #[test]
-    fn control_event_resize_returns_resize_pty_action() {
+    fn it_should_return_a_resize_pty_action_for_a_resize_control_event() {
         let mut emu = create_test_emu_for_input();
 
         // Default cell size is 10x16 (from config)
@@ -397,7 +397,7 @@ mod tests {
     }
 
     #[test]
-    fn focus_changes_are_reported_only_when_the_program_asked_for_them() {
+    fn it_should_report_focus_changes_only_when_the_program_asked_for_them() {
         let mut emu = create_test_emu_for_input();
         let focus_in = || EmulatorInput::User(UserInputAction::FocusGained);
         let focus_out = || EmulatorInput::User(UserInputAction::FocusLost);
@@ -416,7 +416,7 @@ mod tests {
     }
 
     #[test]
-    fn scroll_actions_move_the_viewport_through_history_and_back() {
+    fn it_should_move_the_viewport_through_history_and_back_on_scroll_actions() {
         let mut emu = TerminalEmulator::new(10, 3);
         // Ten lines through a three-row screen leaves seven in history.
         for _ in 0..10 {
@@ -464,7 +464,7 @@ mod tests {
     }
 
     #[test]
-    fn zoom_scales_the_cells_and_refits_the_grid_to_the_window() {
+    fn it_should_scale_the_cells_and_refit_the_grid_to_the_window_on_zoom() {
         let mut emu = create_test_emu_for_input();
         let resize = EmulatorInput::Control(ControlEvent::Resize {
             width_px: 800,
@@ -495,7 +495,7 @@ mod tests {
     }
 
     #[test]
-    fn zoom_stops_at_its_limits() {
+    fn it_should_stop_zooming_at_its_limits() {
         let mut emu = create_test_emu_for_input();
         let zoom_out = || EmulatorInput::User(UserInputAction::RequestZoomOut);
         let steps = std::iter::repeat_with(|| emu.interpret_input(zoom_out()))
@@ -507,7 +507,7 @@ mod tests {
     }
 
     #[test]
-    fn control_event_request_snapshot_returns_none() {
+    fn it_should_return_no_action_for_a_request_snapshot_control_event() {
         let mut emu = create_test_emu_for_input();
 
         let result = emu.interpret_input(EmulatorInput::Control(ControlEvent::RequestSnapshot));
@@ -516,7 +516,7 @@ mod tests {
     }
 
     #[test]
-    fn control_event_pty_data_ready_returns_none() {
+    fn it_should_return_no_action_for_a_pty_data_ready_control_event() {
         let mut emu = create_test_emu_for_input();
 
         let result = emu.interpret_input(EmulatorInput::Control(ControlEvent::PtyDataReady));

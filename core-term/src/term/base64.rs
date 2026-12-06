@@ -56,7 +56,7 @@ mod tests {
     use super::{decode, encode};
 
     #[test]
-    fn encoding_matches_the_rfc_4648_test_vectors() {
+    fn it_should_encode_the_rfc_4648_test_vectors() {
         let vectors = [
             ("", ""),
             ("f", "Zg=="),
@@ -77,7 +77,7 @@ mod tests {
     }
 
     #[test]
-    fn decoding_refuses_characters_outside_the_alphabet() {
+    fn it_should_refuse_to_decode_characters_outside_the_alphabet() {
         assert_eq!(decode("Zm9v!"), None);
     }
 

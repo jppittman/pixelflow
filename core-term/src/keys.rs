@@ -56,7 +56,7 @@ mod tests {
     }
 
     #[test]
-    fn map_key_event_to_action_returns_the_bound_action_when_symbol_and_modifiers_match() {
+    fn it_should_return_the_bound_action_when_symbol_and_modifiers_match() {
         let bindings = vec![
             Keybinding {
                 key: KeySymbol::Char('C'),
@@ -84,7 +84,7 @@ mod tests {
     }
 
     #[test]
-    fn map_key_event_to_action_returns_none_when_the_symbol_does_not_match() {
+    fn it_should_return_no_action_when_the_symbol_does_not_match() {
         let bindings = vec![Keybinding {
             key: KeySymbol::Char('C'),
             mods: Modifiers::CONTROL | Modifiers::SHIFT,
@@ -101,7 +101,7 @@ mod tests {
     }
 
     #[test]
-    fn map_key_event_to_action_returns_none_when_the_modifiers_do_not_match() {
+    fn it_should_return_no_action_when_the_modifiers_do_not_match() {
         let bindings = vec![Keybinding {
             key: KeySymbol::Char('C'),
             mods: Modifiers::CONTROL | Modifiers::SHIFT,
@@ -114,7 +114,7 @@ mod tests {
     }
 
     #[test]
-    fn map_key_event_to_action_returns_none_when_no_bindings_are_configured() {
+    fn it_should_return_no_action_when_no_bindings_are_configured() {
         let config = config_with_bindings(vec![]);
         let result = map_key_event_to_action(
             KeySymbol::Char('C'),
@@ -125,7 +125,7 @@ mod tests {
     }
 
     #[test]
-    fn default_copy_binding_matches_ctrl_shift_c_however_it_is_reported() {
+    fn it_should_match_the_default_copy_binding_to_ctrl_shift_c_however_it_is_reported() {
         let config = Config::default();
         let ctrl_shift = Modifiers::CONTROL | Modifiers::SHIFT;
         let copy = Some(UserInputAction::InitiateCopy);
@@ -150,7 +150,7 @@ mod tests {
     }
 
     #[test]
-    fn map_key_event_to_action_returns_the_first_matching_binding_when_several_match() {
+    fn it_should_return_the_first_matching_binding_when_several_match() {
         let bindings = vec![
             Keybinding {
                 key: KeySymbol::Char('A'),

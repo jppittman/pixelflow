@@ -415,7 +415,7 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_file_is_the_defaults() {
+    fn it_should_use_the_defaults_when_the_file_is_missing() {
         let path = scratch("missing").join("config.json");
         let config = load_config_from(&path).expect("defaults");
         assert_eq!(
@@ -425,7 +425,7 @@ mod tests {
     }
 
     #[test]
-    fn a_file_names_only_what_it_changes() {
+    fn it_should_change_only_the_settings_a_file_names() {
         let path = scratch("partial").join("config.json");
         std::fs::write(&path, r#"{ "appearance": { "cell_height_px": 22 } }"#).expect("write");
 
@@ -439,7 +439,7 @@ mod tests {
     }
 
     #[test]
-    fn every_default_setting_round_trips_through_the_file_format() {
+    fn it_should_round_trip_every_default_setting_through_the_file_format() {
         let path = scratch("round-trip").join("config.json");
         let written = serde_json::to_string_pretty(&Config::default()).expect("serialize");
         std::fs::write(&path, written).expect("write");
@@ -457,7 +457,15 @@ mod tests {
     }
 
     #[test]
-    fn a_file_that_does_not_parse_is_an_error_not_the_defaults() {
+    fn it_should_report_an_error_not_the_defaults_when_a_file_exists_but_cannot_be_read() {
+        // A directory where the file should be: present, but unreadable as a file.
+        let path = scratch("unreadable");
+
+        assert!(load_config_from(&path).is_err());
+    }
+
+    #[test]
+    fn it_should_report_an_error_not_the_defaults_when_a_file_does_not_parse() {
         let path = scratch("invalid").join("config.json");
         std::fs::write(&path, r#"{ "appearance": { "cell_height_px": "tall" } }"#).expect("write");
 
