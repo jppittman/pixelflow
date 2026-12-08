@@ -98,7 +98,7 @@ mod tests {
     }
 
     #[test]
-    fn osc_52_puts_decoded_text_in_the_named_selection() {
+    fn it_should_put_osc_52_decoded_text_in_the_named_selection() {
         assert_eq!(osc("52;c;aGVsbG8="), copy(Selection::Clipboard, "hello"));
         assert_eq!(osc("52;;aGVsbG8"), copy(Selection::Clipboard, "hello"));
         assert_eq!(osc("52;p;aMOpbGxv"), copy(Selection::Primary, "héllo"));
@@ -108,13 +108,13 @@ mod tests {
     /// `p` alone means primary; `p` alongside `c` does not — the clipboard
     /// target wins, the same as `c` alone.
     #[test]
-    fn osc_52_targeting_both_clipboard_and_primary_writes_the_clipboard() {
+    fn it_should_write_the_clipboard_when_osc_52_targets_both_clipboard_and_primary() {
         assert_eq!(osc("52;cp;aGVsbG8="), copy(Selection::Clipboard, "hello"));
         assert_eq!(osc("52;pc;aGVsbG8="), copy(Selection::Clipboard, "hello"));
     }
 
     #[test]
-    fn osc_52_query_asks_for_the_named_selection_and_echoes_its_target() {
+    fn it_should_ask_for_the_named_selection_and_echo_its_target_on_an_osc_52_query() {
         let Some(EmulatorAction::ReportSelection { selection, report }) = osc("52;c;?") else {
             panic!("a query must ask for the selection");
         };
@@ -129,7 +129,7 @@ mod tests {
     }
 
     #[test]
-    fn osc_52_ignores_garbage() {
+    fn it_should_ignore_a_malformed_osc_52_payload() {
         assert_eq!(osc("52;c;not base64!"), None);
         assert_eq!(osc("52;c;/w=="), None, "0xFF is not UTF-8");
     }

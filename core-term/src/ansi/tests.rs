@@ -82,7 +82,7 @@ fn it_should_process_c0_bel() {
 }
 
 #[test]
-fn c0control_from_byte_accepts_only_the_documented_control_range() {
+fn it_should_accept_only_the_documented_control_range_as_a_c0_control() {
     // Valid C0 range (0x00..=0x1F) except ESC, which is handled separately,
     // plus DEL (0x7F). `from_byte` transmutes the byte into `C0Control`, so
     // any byte outside this exact set must return `None` rather than
@@ -111,7 +111,7 @@ fn c0control_from_byte_accepts_only_the_documented_control_range() {
 }
 
 #[test]
-fn c0control_display_prints_the_mnemonic_for_every_variant() {
+fn it_should_display_every_c0_control_as_its_mnemonic() {
     let expected: &[(C0Control, &str)] = &[
         (C0Control::NUL, "NUL"),
         (C0Control::SOH, "SOH"),
@@ -1566,7 +1566,7 @@ mod mutation_tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn sgr_bold_is_1() {
+    fn it_should_parse_sgr_1_as_bold() {
         let cmds = process_bytes(b"\x1b[1m");
         assert_eq!(
             cmds,
@@ -1577,7 +1577,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn sgr_faint_is_2() {
+    fn it_should_parse_sgr_2_as_faint() {
         let cmds = process_bytes(b"\x1b[2m");
         assert_eq!(
             cmds,
@@ -1588,7 +1588,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn sgr_italic_is_3() {
+    fn it_should_parse_sgr_3_as_italic() {
         let cmds = process_bytes(b"\x1b[3m");
         assert_eq!(
             cmds,
@@ -1599,7 +1599,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn sgr_underline_is_4() {
+    fn it_should_parse_sgr_4_as_underline() {
         let cmds = process_bytes(b"\x1b[4m");
         assert_eq!(
             cmds,
@@ -1610,7 +1610,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn sgr_blink_slow_is_5() {
+    fn it_should_parse_sgr_5_as_blink_slow() {
         let cmds = process_bytes(b"\x1b[5m");
         assert_eq!(
             cmds,
@@ -1621,7 +1621,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn sgr_blink_rapid_is_6() {
+    fn it_should_parse_sgr_6_as_blink_rapid() {
         let cmds = process_bytes(b"\x1b[6m");
         assert_eq!(
             cmds,
@@ -1632,7 +1632,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn sgr_reverse_is_7() {
+    fn it_should_parse_sgr_7_as_reverse() {
         let cmds = process_bytes(b"\x1b[7m");
         assert_eq!(
             cmds,
@@ -1643,7 +1643,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn sgr_conceal_is_8() {
+    fn it_should_parse_sgr_8_as_conceal() {
         let cmds = process_bytes(b"\x1b[8m");
         assert_eq!(
             cmds,
@@ -1654,7 +1654,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn sgr_strikethrough_is_9() {
+    fn it_should_parse_sgr_9_as_strikethrough() {
         let cmds = process_bytes(b"\x1b[9m");
         assert_eq!(
             cmds,
@@ -1665,7 +1665,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn sgr_underline_double_is_21() {
+    fn it_should_parse_sgr_21_as_underline_double() {
         let cmds = process_bytes(b"\x1b[21m");
         assert_eq!(
             cmds,
@@ -1676,7 +1676,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn sgr_normal_intensity_is_22() {
+    fn it_should_parse_sgr_22_as_normal_intensity() {
         let cmds = process_bytes(b"\x1b[22m");
         assert_eq!(
             cmds,
@@ -1687,7 +1687,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn sgr_no_italic_is_23() {
+    fn it_should_parse_sgr_23_as_no_italic() {
         let cmds = process_bytes(b"\x1b[23m");
         assert_eq!(
             cmds,
@@ -1698,7 +1698,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn sgr_no_underline_is_24() {
+    fn it_should_parse_sgr_24_as_no_underline() {
         let cmds = process_bytes(b"\x1b[24m");
         assert_eq!(
             cmds,
@@ -1709,7 +1709,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn sgr_no_blink_is_25() {
+    fn it_should_parse_sgr_25_as_no_blink() {
         let cmds = process_bytes(b"\x1b[25m");
         assert_eq!(
             cmds,
@@ -1720,7 +1720,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn sgr_no_reverse_is_27() {
+    fn it_should_parse_sgr_27_as_no_reverse() {
         let cmds = process_bytes(b"\x1b[27m");
         assert_eq!(
             cmds,
@@ -1731,7 +1731,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn sgr_no_conceal_is_28() {
+    fn it_should_parse_sgr_28_as_no_conceal() {
         let cmds = process_bytes(b"\x1b[28m");
         assert_eq!(
             cmds,
@@ -1742,7 +1742,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn sgr_no_strikethrough_is_29() {
+    fn it_should_parse_sgr_29_as_no_strikethrough() {
         let cmds = process_bytes(b"\x1b[29m");
         assert_eq!(
             cmds,
@@ -1753,7 +1753,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn sgr_overlined_is_53() {
+    fn it_should_parse_sgr_53_as_overlined() {
         let cmds = process_bytes(b"\x1b[53m");
         assert_eq!(
             cmds,
@@ -1764,7 +1764,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn sgr_no_overlined_is_55() {
+    fn it_should_parse_sgr_55_as_no_overlined() {
         let cmds = process_bytes(b"\x1b[55m");
         assert_eq!(
             cmds,
@@ -1775,7 +1775,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn sgr_underline_color_set_is_58() {
+    fn it_should_parse_sgr_58_as_underline_color_set() {
         // 58;5;42 -> UnderlineColor(Indexed(42))
         let cmds = process_bytes(b"\x1b[58;5;42m");
         assert_eq!(
@@ -1796,7 +1796,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn sgr_underline_color_default_is_59() {
+    fn it_should_parse_sgr_59_as_underline_color_default() {
         let cmds = process_bytes(b"\x1b[59m");
         assert_eq!(
             cmds,
@@ -1812,7 +1812,7 @@ mod mutation_tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn sgr_fg_all_eight_normal_colors() {
+    fn it_should_map_sgr_30_to_37_to_the_eight_normal_foreground_colors() {
         // Tests every entry in map_basic_code_to_color for Normal intensity.
         // A mutation that shifts the base constant by ±1 would fail on Black or White.
         let cases: &[(u8, NamedColor)] = &[
@@ -1841,7 +1841,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn sgr_fg_default_is_39() {
+    fn it_should_parse_sgr_39_as_fg_default() {
         // Mutation: wrong constant (38 vs 39 would change to extended-color path)
         let cmds = process_bytes(b"\x1b[39m");
         assert_eq!(
@@ -1858,7 +1858,7 @@ mod mutation_tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn sgr_bg_all_eight_normal_colors() {
+    fn it_should_map_sgr_40_to_47_to_the_eight_normal_background_colors() {
         let cases: &[(u8, NamedColor)] = &[
             (40, NamedColor::Black),
             (41, NamedColor::Red),
@@ -1885,7 +1885,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn sgr_bg_default_is_49() {
+    fn it_should_parse_sgr_49_as_bg_default() {
         let cmds = process_bytes(b"\x1b[49m");
         assert_eq!(
             cmds,
@@ -1901,7 +1901,7 @@ mod mutation_tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn sgr_fg_all_eight_bright_colors() {
+    fn it_should_map_sgr_90_to_97_to_the_eight_bright_foreground_colors() {
         let cases: &[(u8, NamedColor)] = &[
             (90, NamedColor::BrightBlack),
             (91, NamedColor::BrightRed),
@@ -1932,7 +1932,7 @@ mod mutation_tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn sgr_bg_all_eight_bright_colors() {
+    fn it_should_map_sgr_100_to_107_to_the_eight_bright_background_colors() {
         let cases: &[(u8, NamedColor)] = &[
             (100, NamedColor::BrightBlack),
             (101, NamedColor::BrightRed),
@@ -1964,7 +1964,7 @@ mod mutation_tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn sgr_fg_256_color_index_min() {
+    fn it_should_select_indexed_foreground_color_zero() {
         // 38;5;0 -> Foreground(Indexed(0))
         let cmds = process_bytes(b"\x1b[38;5;0m");
         assert_eq!(
@@ -1976,7 +1976,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn sgr_fg_256_color_index_max() {
+    fn it_should_select_indexed_foreground_color_255() {
         // 38;5;255 -> Foreground(Indexed(255))
         let cmds = process_bytes(b"\x1b[38;5;255m");
         assert_eq!(
@@ -1988,7 +1988,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn sgr_bg_256_color() {
+    fn it_should_select_an_indexed_background_color() {
         // 48;5;100 -> Background(Indexed(100))
         // Mutation: mixing up 38 and 48 would swap Fg/Bg
         let cmds = process_bytes(b"\x1b[48;5;100m");
@@ -2001,7 +2001,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn sgr_fg_rgb_truecolor() {
+    fn it_should_select_a_truecolor_foreground() {
         // 38;2;255;128;0 -> Foreground(Rgb(255, 128, 0))
         let cmds = process_bytes(b"\x1b[38;2;255;128;0m");
         assert_eq!(
@@ -2013,7 +2013,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn sgr_bg_rgb_truecolor() {
+    fn it_should_select_a_truecolor_background() {
         // 48;2;10;20;30 -> Background(Rgb(10, 20, 30))
         let cmds = process_bytes(b"\x1b[48;2;10;20;30m");
         assert_eq!(
@@ -2025,7 +2025,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn sgr_rgb_channel_order_is_r_g_b_not_b_g_r() {
+    fn it_should_read_truecolor_channels_in_red_green_blue_order() {
         // Explicitly verify R,G,B order - a mutation swapping two channel reads would survive
         // a test using equal values. Using distinct non-symmetric values.
         let cmds = process_bytes(b"\x1b[38;2;1;2;3m");
@@ -2043,7 +2043,7 @@ mod mutation_tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn csi_cursor_up_no_param_defaults_to_1() {
+    fn it_should_move_the_cursor_up_one_row_when_no_count_is_given() {
         let cmds = process_bytes(b"\x1b[A");
         assert_eq!(
             cmds,
@@ -2052,7 +2052,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn csi_cursor_up_param_zero_is_coerced_to_1() {
+    fn it_should_treat_a_zero_cursor_up_count_as_one() {
         // param_or_1 applies max(1), so 0 -> 1
         let cmds = process_bytes(b"\x1b[0A");
         assert_eq!(
@@ -2062,7 +2062,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn csi_cursor_up_explicit_5() {
+    fn it_should_move_the_cursor_up_by_an_explicit_count() {
         let cmds = process_bytes(b"\x1b[5A");
         assert_eq!(
             cmds,
@@ -2071,7 +2071,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn csi_cursor_down_defaults_to_1() {
+    fn it_should_move_the_cursor_down_one_row_when_no_count_is_given() {
         let cmds = process_bytes(b"\x1b[B");
         assert_eq!(
             cmds,
@@ -2080,7 +2080,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn csi_cursor_forward_defaults_to_1() {
+    fn it_should_move_the_cursor_forward_one_column_when_no_count_is_given() {
         let cmds = process_bytes(b"\x1b[C");
         assert_eq!(
             cmds,
@@ -2089,7 +2089,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn csi_cursor_backward_defaults_to_1() {
+    fn it_should_move_the_cursor_backward_one_column_when_no_count_is_given() {
         let cmds = process_bytes(b"\x1b[D");
         assert_eq!(
             cmds,
@@ -2098,7 +2098,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn csi_cursor_next_line_defaults_to_1() {
+    fn it_should_move_to_the_next_line_by_one_when_no_count_is_given() {
         let cmds = process_bytes(b"\x1b[E");
         assert_eq!(
             cmds,
@@ -2107,7 +2107,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn csi_cursor_prev_line_defaults_to_1() {
+    fn it_should_move_to_the_previous_line_by_one_when_no_count_is_given() {
         let cmds = process_bytes(b"\x1b[F");
         assert_eq!(
             cmds,
@@ -2116,7 +2116,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn csi_cursor_char_absolute_defaults_to_1() {
+    fn it_should_move_to_column_one_when_cursor_character_absolute_has_no_count() {
         let cmds = process_bytes(b"\x1b[G");
         assert_eq!(
             cmds,
@@ -2131,7 +2131,7 @@ mod mutation_tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn csi_cup_both_params_present() {
+    fn it_should_position_the_cursor_at_the_given_row_and_column() {
         let cmds = process_bytes(b"\x1b[5;10H");
         assert_eq!(
             cmds,
@@ -2140,7 +2140,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn csi_cup_row_only_col_defaults_to_1() {
+    fn it_should_default_the_column_to_one_when_only_a_row_is_given() {
         let cmds = process_bytes(b"\x1b[3H");
         assert_eq!(
             cmds,
@@ -2149,7 +2149,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn csi_cup_no_params_both_default_to_1() {
+    fn it_should_home_the_cursor_when_cup_has_no_parameters() {
         // ESC [ H with no params = home (1,1); tested above but repeat here for clarity
         let cmds = process_bytes(b"\x1b[H");
         assert_eq!(
@@ -2164,7 +2164,7 @@ mod mutation_tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn csi_erase_in_display_no_param_defaults_to_0() {
+    fn it_should_erase_from_the_cursor_to_the_end_of_the_display_when_no_mode_is_given() {
         let cmds = process_bytes(b"\x1b[J");
         assert_eq!(
             cmds,
@@ -2173,7 +2173,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn csi_erase_in_display_explicit_2() {
+    fn it_should_erase_the_whole_display_for_mode_two() {
         let cmds = process_bytes(b"\x1b[2J");
         assert_eq!(
             cmds,
@@ -2182,7 +2182,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn csi_erase_in_line_no_param_defaults_to_0() {
+    fn it_should_erase_from_the_cursor_to_the_end_of_the_line_when_no_mode_is_given() {
         let cmds = process_bytes(b"\x1b[K");
         assert_eq!(
             cmds,
@@ -2191,7 +2191,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn csi_erase_in_line_explicit_1() {
+    fn it_should_erase_from_the_line_start_to_the_cursor_for_mode_one() {
         let cmds = process_bytes(b"\x1b[1K");
         assert_eq!(
             cmds,
@@ -2205,19 +2205,19 @@ mod mutation_tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn esc_d_is_index() {
+    fn it_should_parse_esc_d_as_index() {
         let cmds = process_bytes(b"\x1bD");
         assert_eq!(cmds, vec![Command(AnsiCommand::Esc(EscCommand::Index))]);
     }
 
     #[test]
-    fn esc_e_is_next_line() {
+    fn it_should_parse_esc_e_as_next_line() {
         let cmds = process_bytes(b"\x1bE");
         assert_eq!(cmds, vec![Command(AnsiCommand::Esc(EscCommand::NextLine))]);
     }
 
     #[test]
-    fn esc_h_is_set_tab_stop() {
+    fn it_should_parse_esc_h_as_set_tab_stop() {
         let cmds = process_bytes(b"\x1bH");
         assert_eq!(
             cmds,
@@ -2226,7 +2226,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn esc_m_is_reverse_index() {
+    fn it_should_parse_esc_m_as_reverse_index() {
         let cmds = process_bytes(b"\x1bM");
         assert_eq!(
             cmds,
@@ -2235,7 +2235,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn esc_7_is_save_cursor() {
+    fn it_should_parse_esc_7_as_save_cursor() {
         let cmds = process_bytes(b"\x1b7");
         assert_eq!(
             cmds,
@@ -2244,7 +2244,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn esc_8_is_restore_cursor() {
+    fn it_should_parse_esc_8_as_restore_cursor() {
         let cmds = process_bytes(b"\x1b8");
         assert_eq!(
             cmds,
@@ -2253,7 +2253,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn esc_c_is_reset_to_initial_state() {
+    fn it_should_parse_esc_c_as_reset_to_initial_state() {
         let cmds = process_bytes(b"\x1bc");
         assert_eq!(
             cmds,
@@ -2262,7 +2262,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn esc_n_is_single_shift_2() {
+    fn it_should_parse_esc_n_as_single_shift_2() {
         let cmds = process_bytes(b"\x1bN");
         assert_eq!(
             cmds,
@@ -2271,7 +2271,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn esc_o_is_single_shift_3() {
+    fn it_should_parse_esc_o_as_single_shift_3() {
         let cmds = process_bytes(b"\x1bO");
         assert_eq!(
             cmds,
@@ -2286,7 +2286,7 @@ mod mutation_tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn csi_accepts_exactly_16_params() {
+    fn it_should_accept_exactly_sixteen_csi_parameters() {
         // SGR with 16 parameters: 1;2;0;0;... (14 zeros)
         // All 16 must be collected and processed.
         let cmds = process_bytes(b"\x1b[1;2;0;0;0;0;0;0;0;0;0;0;0;0;0;0m");
@@ -2309,7 +2309,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn csi_silently_drops_17th_param() {
+    fn it_should_drop_the_seventeenth_csi_parameter() {
         // 16 zeros then ;7 (Reverse). The 17th param (7) must be ignored.
         // We send: ESC [ 0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;7m
         //          that's 16 zeros + 1 extra -> the 7 (Reverse) is the 17th and dropped.
@@ -2333,7 +2333,7 @@ mod mutation_tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn utf8_0xc1_is_invalid_start_produces_replacement() {
+    fn it_should_replace_an_0xc1_byte_as_an_invalid_utf8_start() {
         // 0xC1 is just below the valid 2-byte start range (0xC2)
         let cmds = process_bytes(&[0xC1, 0x80]);
         // Both bytes should produce replacement characters, not a valid char
@@ -2345,7 +2345,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn utf8_0xc2_is_valid_2_byte_start() {
+    fn it_should_decode_a_two_byte_utf8_sequence_starting_at_0xc2() {
         // 0xC2 0x80 = U+0080 (PAD) - lowest valid 2-byte sequence
         let cmds = process_bytes(&[0xC2, 0x80]);
         assert_eq!(
@@ -2356,7 +2356,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn utf8_0xf4_0x8f_0xbf_0xbf_is_valid() {
+    fn it_should_decode_the_highest_valid_four_byte_utf8_sequence() {
         // 0xF4 0x8F 0xBF 0xBF = U+10FFFF (highest valid code point)
         let cmds = process_bytes(&[0xF4, 0x8F, 0xBF, 0xBF]);
         assert_eq!(
@@ -2367,7 +2367,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn utf8_0xf5_is_invalid_start_produces_replacement() {
+    fn it_should_replace_an_0xf5_byte_as_an_invalid_utf8_start() {
         // 0xF5 is just above the valid 4-byte start range (0xF4)
         let cmds = process_bytes(&[0xF5, 0x80, 0x80, 0x80]);
         assert!(
@@ -2378,7 +2378,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn utf8_continuation_0x7f_is_not_valid_continuation() {
+    fn it_should_reject_0x7f_as_a_utf8_continuation_byte() {
         // 0xE2 starts a 3-byte sequence; 0x7F is DEL (not a continuation byte 0x80..=0xBF)
         // Should abort the UTF-8 sequence and emit replacement + DEL control
         let cmds = process_bytes(&[0xE2, 0x7F]);
@@ -2390,7 +2390,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn utf8_continuation_0xc0_is_not_valid_continuation() {
+    fn it_should_reject_0xc0_as_a_utf8_continuation_byte() {
         // 0xC0 is above the continuation range (0x80..=0xBF)
         // Should abort the UTF-8 sequence
         let cmds = process_bytes(&[0xE2, 0xC0]);
@@ -2402,7 +2402,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn utf8_continuation_0xbf_is_valid_continuation() {
+    fn it_should_accept_0xbf_as_a_utf8_continuation_byte() {
         // 0xDF 0xBF = U+07FF - uses 0xBF which is the highest continuation byte
         let cmds = process_bytes(&[0xDF, 0xBF]);
         assert_eq!(
@@ -2418,7 +2418,7 @@ mod mutation_tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn osc_cancelled_by_can() {
+    fn it_should_cancel_an_osc_string_on_can() {
         // CAN (0x18) inside an OSC should discard the string and return to ground
         let cmds = process_bytes(b"\x1b]0;title\x18rest");
         // No Osc command should appear; "rest" prints normally
@@ -2437,7 +2437,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn osc_cancelled_by_sub() {
+    fn it_should_cancel_an_osc_string_on_sub() {
         // SUB (0x1A) inside an OSC should also discard it
         let cmds = process_bytes(b"\x1b]0;title\x1Arest");
         assert!(
@@ -2450,7 +2450,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn dcs_cancelled_by_can() {
+    fn it_should_cancel_a_dcs_string_on_can() {
         let cmds = process_bytes(b"\x1bPdata\x18rest");
         assert!(
             !cmds
@@ -2462,7 +2462,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn osc_string_longer_than_the_length_limit_is_truncated_not_dropped() {
+    fn it_should_truncate_an_osc_string_past_the_length_limit_instead_of_dropping_it() {
         // Mirrors MAX_OSC_LEN in ansi/parser.rs. A hostile or buggy peer can send an
         // unbounded OSC payload, so the parser caps it — but the command must still
         // arrive, truncated, rather than being discarded or growing without bound.
@@ -2484,7 +2484,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn osc_cancelled_by_can_does_not_leak_its_bytes_into_the_next_osc() {
+    fn it_should_not_leak_a_cancelled_osc_string_into_the_next_one() {
         // Cancelling must clear the string buffer, not merely return to ground:
         // a retained buffer would prefix the *next* OSC's payload.
         let cmds = process_bytes(b"\x1b]0;oldjunk\x18\x1b]1;newdata\x07");
@@ -2501,7 +2501,7 @@ mod mutation_tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn csi_param_overflow_saturates_not_panics() {
+    fn it_should_saturate_an_overflowing_csi_parameter_instead_of_panicking() {
         // A number larger than u16::MAX (65535) should saturate to u16::MAX, not panic
         let cmds = process_bytes(b"\x1b[99999A");
         // Should produce CursorUp with some value (saturated), not panic
@@ -2519,7 +2519,7 @@ mod mutation_tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn csi_ctc_0_is_set_tab_stop() {
+    fn it_should_set_a_tab_stop_for_ctc_zero() {
         let cmds = process_bytes(b"\x1b[0W");
         assert_eq!(
             cmds,
@@ -2528,7 +2528,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn csi_ctc_2_clears_current_tab_stop() {
+    fn it_should_clear_the_current_tab_stop_for_ctc_two() {
         let cmds = process_bytes(b"\x1b[2W");
         assert_eq!(
             cmds,
@@ -2537,7 +2537,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn csi_ctc_5_clears_all_tab_stops() {
+    fn it_should_clear_all_tab_stops_for_ctc_five() {
         let cmds = process_bytes(b"\x1b[5W");
         assert_eq!(
             cmds,
@@ -2551,7 +2551,7 @@ mod mutation_tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn csi_s_uppercase_is_scroll_up() {
+    fn it_should_parse_csi_s_as_scroll_up() {
         let cmds = process_bytes(b"\x1b[3S");
         assert_eq!(
             cmds,
@@ -2560,7 +2560,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn csi_t_uppercase_is_scroll_down() {
+    fn it_should_parse_csi_t_as_scroll_down() {
         let cmds = process_bytes(b"\x1b[3T");
         assert_eq!(
             cmds,
@@ -2574,7 +2574,7 @@ mod mutation_tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn csi_at_is_insert_character() {
+    fn it_should_parse_csi_at_as_insert_character() {
         let cmds = process_bytes(b"\x1b[2@");
         assert_eq!(
             cmds,
@@ -2583,7 +2583,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn csi_p_uppercase_is_delete_character() {
+    fn it_should_parse_csi_p_as_delete_character() {
         let cmds = process_bytes(b"\x1b[2P");
         assert_eq!(
             cmds,
@@ -2592,7 +2592,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn csi_x_uppercase_is_erase_character() {
+    fn it_should_parse_csi_x_as_erase_character() {
         let cmds = process_bytes(b"\x1b[2X");
         assert_eq!(
             cmds,
@@ -2605,7 +2605,7 @@ mod mutation_tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn csi_l_uppercase_is_insert_line() {
+    fn it_should_parse_csi_l_as_insert_line() {
         let cmds = process_bytes(b"\x1b[4L");
         assert_eq!(
             cmds,
@@ -2614,7 +2614,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn csi_m_uppercase_is_delete_line() {
+    fn it_should_parse_csi_m_as_delete_line() {
         let cmds = process_bytes(b"\x1b[4M");
         assert_eq!(
             cmds,
@@ -2628,7 +2628,7 @@ mod mutation_tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn csi_decstbm_explicit_top_and_bottom() {
+    fn it_should_set_the_scroll_region_to_the_given_top_and_bottom() {
         let cmds = process_bytes(b"\x1b[5;24r");
         assert_eq!(
             cmds,
@@ -2640,7 +2640,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn csi_decstbm_top_defaults_to_1() {
+    fn it_should_default_the_scroll_region_top_to_one() {
         // No params: top=1, bottom=0 (convention for "last line")
         let cmds = process_bytes(b"\x1b[r");
         assert_eq!(
@@ -2658,7 +2658,7 @@ mod mutation_tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn csi_f_is_cup_alias_for_h() {
+    fn it_should_parse_csi_f_as_an_alias_of_cup() {
         // 'f' is an alias for 'H' (CursorPosition / HVP).
         // A mutation removing the `| (false, b"", b'f')` arm would produce Error.
         let cmds = process_bytes(b"\x1b[5;10f");
@@ -2669,7 +2669,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn csi_d_is_vpa_row_only_column_untouched() {
+    fn it_should_move_only_the_row_for_vpa() {
         // 'd' = VPA (Vertical Position Absolute). Per ECMA-48/xterm, VPA moves
         // only the row and leaves the column wherever it already was — it
         // must not reset the column to 1. Regression test for a bug where
@@ -2685,7 +2685,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn csi_d_default_row_is_1() {
+    fn it_should_default_the_vpa_row_to_one() {
         // No param: row defaults to 1 (param_or_1). VPA does not touch the column.
         let cmds = process_bytes(b"\x1b[d");
         assert_eq!(
@@ -2697,7 +2697,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn csi_c_is_primary_device_attributes() {
+    fn it_should_parse_csi_c_as_primary_device_attributes() {
         // 'c' with no params triggers PrimaryDeviceAttributes.
         // Mutation: confusing 'c' with other single-char finals.
         let cmds = process_bytes(b"\x1b[c");
@@ -2710,7 +2710,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn csi_n_is_device_status_report() {
+    fn it_should_parse_csi_n_as_a_device_status_report() {
         // 'n' with param 6 = DSR cursor position request.
         // Mutation: confusing 'n' with 'm' (SGR) or wrong default.
         let cmds = process_bytes(b"\x1b[6n");
@@ -2721,7 +2721,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn csi_n_default_param_is_0() {
+    fn it_should_default_the_device_status_report_parameter_to_zero() {
         // No param: DSR(0).
         let cmds = process_bytes(b"\x1b[n");
         assert_eq!(
@@ -2731,7 +2731,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn csi_s_is_save_cursor() {
+    fn it_should_parse_csi_s_as_save_cursor() {
         // 's' = save cursor (ANSI). Mutation: confusing 's' with 'S' (ScrollUp).
         let cmds = process_bytes(b"\x1b[s");
         assert_eq!(
@@ -2741,7 +2741,7 @@ mod mutation_tests {
     }
 
     #[test]
-    fn csi_u_is_restore_cursor() {
+    fn it_should_parse_csi_u_as_restore_cursor() {
         // 'u' = restore cursor (ANSI). Mutation: confusing 'u' with 'U'.
         let cmds = process_bytes(b"\x1b[u");
         assert_eq!(

@@ -368,7 +368,7 @@ mod tests {
     }
 
     #[test]
-    fn troupe_delivers_output_and_child_exit() {
+    fn it_should_deliver_output_and_child_exit_through_the_troupe() {
         let (sink, writer, handle) = spawn_troupe("/bin/sh", &["-c", "printf 'hello-troupe'"]);
 
         assert!(
@@ -390,7 +390,7 @@ mod tests {
     }
 
     #[test]
-    fn troupe_round_trips_writes_through_child() {
+    fn it_should_round_trip_writes_through_the_child() {
         let (sink, writer, handle) = spawn_troupe("/bin/cat", &[]);
 
         writer
@@ -410,7 +410,7 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_interrupts_blocked_reader() {
+    fn it_should_interrupt_a_blocked_reader_on_shutdown() {
         let (_sink, writer, handle) = spawn_troupe("/bin/cat", &[]);
 
         // Give the reader time to enter its epoll/kqueue wait.
@@ -461,7 +461,7 @@ mod tests {
     }
 
     #[test]
-    fn resize_before_bind_is_applied() {
+    fn it_should_apply_a_resize_that_arrives_before_bind() {
         // A resize sent on the writer handle immediately (likely before the
         // Bind lands, since Control outranks Management) must not be lost or
         // panic — the writer coalesces it and applies it at Bind.
