@@ -1280,7 +1280,7 @@ mod tests {
     }
 
     #[test]
-    fn new_screen_has_no_active_selection() {
+    fn it_should_start_with_no_active_selection() {
         let screen = create_test_screen(10, 5);
         assert_eq!(screen.selection, Selection::default());
     }
@@ -1317,7 +1317,7 @@ mod tests {
     }
 
     #[test]
-    fn update_selection_marks_old_and_new_lines_dirty() {
+    fn it_should_mark_the_old_and_new_lines_dirty_when_the_selection_is_updated() {
         let mut screen = create_test_screen(10, 5);
         screen.start_selection(Point { x: 1, y: 1 }, SelectionMode::Cell); // Replaced Normal with Cell
         screen.update_selection(Point { x: 3, y: 1 });
@@ -1328,7 +1328,7 @@ mod tests {
     }
 
     #[test]
-    fn update_selection_is_ignored_when_selection_not_active() {
+    fn it_should_ignore_a_selection_update_when_no_selection_is_active() {
         let mut screen = create_test_screen(10, 5);
         screen.start_selection(Point { x: 1, y: 1 }, SelectionMode::Cell); // Replaced Normal with Cell
         screen.selection.is_active = false;
@@ -1358,13 +1358,13 @@ mod tests {
     }
 
     #[test]
-    fn is_selected_returns_false_when_no_selection_is_active() {
+    fn it_should_select_no_point_when_no_selection_is_active() {
         let screen = create_test_screen(10, 5);
         assert!(!screen.is_selected(Point { x: 1, y: 1 }));
     }
 
     #[test]
-    fn is_selected_returns_true_for_points_within_a_single_line_range() {
+    fn it_should_select_points_within_a_single_line_range() {
         let mut screen = create_test_screen(10, 5);
         screen.start_selection(Point { x: 2, y: 1 }, SelectionMode::Cell); // Replaced Normal with Cell
         screen.update_selection(Point { x: 5, y: 1 });
@@ -1375,7 +1375,7 @@ mod tests {
     }
 
     #[test]
-    fn is_selected_returns_false_for_points_above_or_below_a_multi_line_selection() {
+    fn it_should_not_select_points_above_or_below_a_multi_line_selection() {
         let mut screen = create_test_screen(10, 5);
         screen.start_selection(Point { x: 3, y: 1 }, SelectionMode::Cell);
         screen.update_selection(Point { x: 2, y: 3 });
@@ -1384,7 +1384,7 @@ mod tests {
     }
 
     #[test]
-    fn is_selected_returns_true_for_points_within_a_multi_line_range() {
+    fn it_should_select_points_within_a_multi_line_range() {
         let mut screen = create_test_screen(10, 5);
         screen.start_selection(Point { x: 3, y: 1 }, SelectionMode::Cell); // Replaced Normal with Cell
         screen.update_selection(Point { x: 2, y: 3 });
@@ -1396,7 +1396,7 @@ mod tests {
     }
 
     #[test]
-    fn is_selected_includes_the_last_column_when_multi_line_selection_ends_there() {
+    fn it_should_select_the_last_column_when_a_multi_line_selection_ends_there() {
         let mut screen = create_test_screen(10, 5);
         screen.start_selection(Point { x: 8, y: 0 }, SelectionMode::Cell); // Replaced Normal with Cell
         screen.update_selection(Point { x: 2, y: 2 });
@@ -1408,7 +1408,7 @@ mod tests {
     }
 
     #[test]
-    fn is_selected_normalizes_reversed_start_and_end_points() {
+    fn it_should_select_the_same_points_when_start_and_end_are_reversed() {
         let mut screen = create_test_screen(10, 5);
         screen.start_selection(Point { x: 5, y: 2 }, SelectionMode::Cell); // Replaced Normal with Cell
         screen.update_selection(Point { x: 1, y: 1 });
@@ -1421,7 +1421,7 @@ mod tests {
     }
 
     #[test]
-    fn is_selected_includes_the_exact_start_and_end_points() {
+    fn it_should_select_the_exact_start_and_end_points() {
         let mut screen = create_test_screen(10, 5);
         screen.start_selection(Point { x: 2, y: 2 }, SelectionMode::Cell); // Replaced Normal with Cell
         assert!(screen.is_selected(Point { x: 2, y: 2 }));
@@ -1431,7 +1431,7 @@ mod tests {
     }
 
     #[test]
-    fn is_selected_returns_false_for_points_outside_the_grid() {
+    fn it_should_not_select_points_outside_the_grid() {
         let mut screen = create_test_screen(10, 5);
         screen.start_selection(Point { x: 0, y: 0 }, SelectionMode::Cell); // Replaced Normal with Cell
         screen.update_selection(Point {
@@ -1449,13 +1449,13 @@ mod tests {
     }
 
     #[test]
-    fn is_selected_returns_false_for_block_mode_when_no_selection_is_active() {
+    fn it_should_select_no_point_in_block_mode_when_no_selection_is_active() {
         let screen = create_test_screen(10, 5);
         assert!(!screen.is_selected(Point { x: 1, y: 1 }));
     }
 
     #[test]
-    fn is_selected_returns_true_within_the_block_selection_rectangle() {
+    fn it_should_select_points_within_the_block_selection_rectangle() {
         let mut screen = create_test_screen(10, 5);
         screen.start_selection(Point { x: 1, y: 1 }, SelectionMode::Block);
         screen.update_selection(Point { x: 3, y: 3 });
@@ -1464,7 +1464,7 @@ mod tests {
     }
 
     #[test]
-    fn is_selected_normalizes_reversed_points_in_block_mode() {
+    fn it_should_select_the_same_block_when_its_points_are_reversed() {
         let mut screen = create_test_screen(10, 5);
         screen.start_selection(Point { x: 3, y: 3 }, SelectionMode::Block);
         screen.update_selection(Point { x: 1, y: 1 });
@@ -1472,13 +1472,13 @@ mod tests {
     }
 
     #[test]
-    fn get_selected_text_returns_none_when_no_selection_is_active() {
+    fn it_should_return_no_selected_text_when_no_selection_is_active() {
         let screen = create_test_screen(10, 5);
         assert_eq!(screen.get_selected_text(), None);
     }
 
     #[test]
-    fn get_selected_text_returns_a_single_character_for_a_single_cell_selection() {
+    fn it_should_return_a_single_character_for_a_single_cell_selection() {
         let mut screen = create_test_screen(5, 3);
         fill_screen_with_pattern(&mut screen);
         screen.start_selection(Point { x: 1, y: 1 }, SelectionMode::Cell); // Replaced Normal with Cell
@@ -1486,7 +1486,7 @@ mod tests {
     }
 
     #[test]
-    fn get_selected_text_returns_a_substring_for_a_partial_line_selection() {
+    fn it_should_return_a_substring_for_a_partial_line_selection() {
         let mut screen = create_test_screen(5, 3);
         fill_screen_with_pattern(&mut screen);
         screen.start_selection(Point { x: 1, y: 0 }, SelectionMode::Cell); // Replaced Normal with Cell
@@ -1495,7 +1495,7 @@ mod tests {
     }
 
     #[test]
-    fn get_selected_text_returns_the_whole_line_for_a_full_line_selection() {
+    fn it_should_return_the_whole_line_for_a_full_line_selection() {
         let mut screen = create_test_screen(5, 3);
         fill_screen_with_pattern(&mut screen);
         screen.start_selection(Point { x: 0, y: 0 }, SelectionMode::Cell); // Replaced Normal with Cell
@@ -1507,7 +1507,7 @@ mod tests {
     }
 
     #[test]
-    fn get_selected_text_joins_multiple_selected_lines_with_newlines() {
+    fn it_should_join_multiple_selected_lines_with_newlines() {
         let mut screen = create_test_screen(3, 3);
         fill_screen_with_pattern(&mut screen);
         screen.start_selection(Point { x: 1, y: 0 }, SelectionMode::Cell); // Replaced Normal with Cell
@@ -1516,7 +1516,7 @@ mod tests {
     }
 
     #[test]
-    fn get_selected_text_normalizes_reversed_multi_line_points() {
+    fn it_should_return_the_same_text_when_multi_line_points_are_reversed() {
         let mut screen = create_test_screen(3, 3);
         fill_screen_with_pattern(&mut screen);
         screen.start_selection(Point { x: 1, y: 2 }, SelectionMode::Cell); // Replaced Normal with Cell
@@ -1525,7 +1525,7 @@ mod tests {
     }
 
     #[test]
-    fn get_selected_text_includes_trailing_spaces_within_the_selected_columns() {
+    fn it_should_include_trailing_spaces_within_the_selected_columns() {
         let mut screen = create_test_screen(5, 2);
         {
             let row0 = Arc::make_mut(&mut screen.grid[0]);
@@ -1594,14 +1594,14 @@ mod tests {
     }
 
     #[test]
-    fn get_selected_text_returns_none_for_block_mode_with_no_selection() {
+    fn it_should_return_no_selected_text_in_block_mode_when_no_selection_is_active() {
         let mut screen = create_test_screen(10, 5);
         screen.selection.mode = SelectionMode::Block;
         assert_eq!(screen.get_selected_text(), None);
     }
 
     #[test]
-    fn get_selected_text_returns_the_block_rectangle_joined_by_newlines() {
+    fn it_should_return_the_block_rectangle_joined_by_newlines() {
         let mut screen = create_test_screen(5, 4);
         fill_screen_with_pattern(&mut screen);
         screen.start_selection(Point { x: 1, y: 0 }, SelectionMode::Block);
@@ -1613,7 +1613,7 @@ mod tests {
     }
 
     #[test]
-    fn get_selected_text_normalizes_reversed_points_in_block_mode() {
+    fn it_should_return_the_same_block_text_when_its_points_are_reversed() {
         let mut screen = create_test_screen(5, 4);
         fill_screen_with_pattern(&mut screen);
         screen.start_selection(Point { x: 3, y: 2 }, SelectionMode::Block);
@@ -1625,7 +1625,7 @@ mod tests {
     }
 
     #[test]
-    fn get_selected_text_returns_a_single_column_block_as_newline_joined_chars() {
+    fn it_should_return_a_single_column_block_as_newline_joined_characters() {
         let mut screen = create_test_screen(5, 4);
         fill_screen_with_pattern(&mut screen);
         screen.start_selection(Point { x: 1, y: 0 }, SelectionMode::Block);
@@ -1634,7 +1634,7 @@ mod tests {
     }
 
     #[test]
-    fn get_selected_text_returns_a_single_row_block_as_a_plain_substring() {
+    fn it_should_return_a_single_row_block_as_a_plain_substring() {
         let mut screen = create_test_screen(5, 4);
         fill_screen_with_pattern(&mut screen);
         screen.start_selection(Point { x: 1, y: 1 }, SelectionMode::Block);
@@ -1643,7 +1643,7 @@ mod tests {
     }
 
     #[test]
-    fn get_selected_text_returns_none_for_a_single_point_selection_entirely_past_the_grid_width() {
+    fn it_should_return_no_selected_text_for_a_single_point_selection_past_the_grid_width() {
         let mut screen = create_test_screen(5, 3);
         screen.start_selection(Point { x: 10, y: 1 }, SelectionMode::Cell);
         assert_eq!(screen.get_selected_text(), None);
@@ -1659,7 +1659,7 @@ mod tests {
     }
 
     #[test]
-    fn get_selected_text_pads_columns_beyond_the_grid_width_in_block_mode() {
+    fn it_should_pad_columns_beyond_the_grid_width_in_block_mode() {
         let mut screen = create_test_screen(3, 2);
         set_char(&mut screen, 0, 0, 'a');
         set_char(&mut screen, 0, 1, 'b');
@@ -1669,7 +1669,7 @@ mod tests {
     }
 
     #[test]
-    fn get_selected_text_pads_short_lines_with_spaces_in_block_mode() {
+    fn it_should_pad_short_lines_with_spaces_in_block_mode() {
         let mut screen = create_test_screen(3, 2);
         {
             let row0 = Arc::make_mut(&mut screen.grid[0]);
@@ -1716,7 +1716,7 @@ mod tests {
     }
 
     #[test]
-    fn resize_clears_the_current_selection() {
+    fn it_should_clear_the_current_selection_on_resize() {
         let mut screen = create_test_screen(10, 5);
         screen.start_selection(Point { x: 1, y: 1 }, SelectionMode::Cell); // Replaced Normal with Cell
         screen.update_selection(Point { x: 5, y: 2 });
@@ -1726,7 +1726,7 @@ mod tests {
     }
 
     #[test]
-    fn scroll_up_populates_scrollback() {
+    fn it_should_push_scrolled_off_lines_into_scrollback_on_scroll_up() {
         let mut screen = create_test_screen_with_scrollback(10, 5, 10);
         fill_screen_with_pattern(&mut screen);
         // scroll up 1 line. Top line should go to scrollback.
@@ -1769,7 +1769,7 @@ mod tests {
     }
 
     #[test]
-    fn block_selection_includes_a_fully_covered_wide_character() {
+    fn it_should_include_a_wide_character_in_a_block_selection_that_fully_covers_it() {
         let mut screen = create_screen_with_wide_char();
         // Select "b" "你" "c" (columns 1 to 4)
         screen.start_selection(Point { x: 1, y: 0 }, SelectionMode::Block);
@@ -1780,7 +1780,7 @@ mod tests {
     }
 
     #[test]
-    fn block_selection_includes_a_wide_character_when_only_its_primary_cell_is_selected() {
+    fn it_should_include_a_wide_character_in_a_block_selection_that_covers_only_its_primary_cell() {
         let mut screen = create_screen_with_wide_char();
         // Select "b" "你" (primary only) (columns 1 to 2)
         screen.start_selection(Point { x: 1, y: 0 }, SelectionMode::Block);
@@ -1792,7 +1792,8 @@ mod tests {
     }
 
     #[test]
-    fn block_selection_excludes_a_wide_character_when_only_its_spacer_cell_is_selected() {
+    fn it_should_exclude_a_wide_character_from_a_block_selection_that_covers_only_its_spacer_cell()
+    {
         let mut screen = create_screen_with_wide_char();
         // Select spacer of "你" and "c" (columns 3 to 4)
         screen.start_selection(Point { x: 3, y: 0 }, SelectionMode::Block);
@@ -1806,7 +1807,7 @@ mod tests {
     }
 
     #[test]
-    fn get_selected_text_trims_trailing_spaces_only_on_interior_full_width_lines() {
+    fn it_should_trim_trailing_spaces_only_on_interior_full_width_lines() {
         let mut screen = create_test_screen(5, 3);
         set_char(&mut screen, 0, 0, 'a');
         set_char(&mut screen, 0, 1, 'b');
@@ -1823,18 +1824,18 @@ mod tests {
     // --- TabClearMode::from ---
 
     #[test]
-    fn tab_clear_mode_from_zero_is_current_column() {
+    fn it_should_map_tab_clear_mode_zero_to_the_current_column() {
         assert_eq!(TabClearMode::from(0), TabClearMode::CurrentColumn);
     }
 
     #[test]
-    fn tab_clear_mode_from_two_or_five_is_all() {
+    fn it_should_map_tab_clear_modes_two_and_five_to_all() {
         assert_eq!(TabClearMode::from(2), TabClearMode::All);
         assert_eq!(TabClearMode::from(5), TabClearMode::All);
     }
 
     #[test]
-    fn tab_clear_mode_from_any_other_value_is_unsupported() {
+    fn it_should_map_any_other_tab_clear_mode_to_unsupported() {
         assert_eq!(TabClearMode::from(3), TabClearMode::Unsupported);
         assert_eq!(TabClearMode::from(999), TabClearMode::Unsupported);
     }
@@ -1842,7 +1843,7 @@ mod tests {
     // --- scroll_top/scroll_bot accessors and set_scrolling_region ---
 
     #[test]
-    fn scroll_top_and_scroll_bot_report_the_configured_region() {
+    fn it_should_report_the_configured_region_through_scroll_top_and_scroll_bot() {
         let mut screen = create_test_screen(10, 10);
         screen.set_scrolling_region(3, 6);
         assert_eq!(screen.scroll_top(), 2);
@@ -1850,7 +1851,7 @@ mod tests {
     }
 
     #[test]
-    fn set_scrolling_region_with_bottom_0_means_last_line_of_screen() {
+    fn it_should_treat_a_scrolling_region_bottom_of_zero_as_the_last_screen_line() {
         // DECSTBM's bottom parameter defaults to the last screen line when
         // omitted; the CSI layer passes that through as the sentinel `0`.
         // Regression test for a bug where `0` was used as a literal 0-based
@@ -1863,7 +1864,7 @@ mod tests {
     }
 
     #[test]
-    fn set_scrolling_region_falls_back_to_full_screen_when_top_is_not_before_bottom() {
+    fn it_should_fall_back_to_the_full_screen_when_the_region_top_is_not_before_its_bottom() {
         let mut screen = create_test_screen(10, 10);
         screen.set_scrolling_region(3, 6);
         screen.set_scrolling_region(5, 5);
@@ -1872,7 +1873,7 @@ mod tests {
     }
 
     #[test]
-    fn set_scrolling_region_falls_back_to_full_screen_when_bottom_exceeds_height() {
+    fn it_should_fall_back_to_the_full_screen_when_the_region_bottom_exceeds_the_height() {
         let mut screen = create_test_screen(10, 10);
         screen.set_scrolling_region(2, 20);
         assert_eq!(screen.scroll_top(), 0);
@@ -1880,7 +1881,7 @@ mod tests {
     }
 
     #[test]
-    fn set_scrolling_region_falls_back_to_full_screen_when_bottom_equals_height() {
+    fn it_should_accept_a_region_whose_bottom_equals_the_screen_height() {
         // 0-based bottom == height is one past the last valid row.
         let mut screen = create_test_screen(10, 10);
         screen.set_scrolling_region(2, 11);
@@ -1891,7 +1892,7 @@ mod tests {
     // --- fill_region_with_glyph ---
 
     #[test]
-    fn fill_region_with_glyph_fills_only_the_given_column_range() {
+    fn it_should_fill_only_the_given_column_range_when_filling_a_region() {
         let mut screen = create_test_screen(5, 2);
         fill_screen_with_pattern(&mut screen);
         let fill = Glyph::Single(ContentCell {
@@ -1904,7 +1905,7 @@ mod tests {
     }
 
     #[test]
-    fn fill_region_with_glyph_with_an_empty_range_changes_nothing() {
+    fn it_should_change_nothing_when_filling_an_empty_column_range() {
         let mut screen = create_test_screen(5, 2);
         fill_screen_with_pattern(&mut screen);
         let before = line_text(&screen, 0);
@@ -1920,7 +1921,7 @@ mod tests {
     // --- scroll_up ---
 
     #[test]
-    fn scroll_up_shifts_region_rows_up_and_fills_the_bottom_with_blank() {
+    fn it_should_shift_region_rows_up_and_blank_the_bottom_on_scroll_up() {
         let mut screen = create_test_screen_with_scrollback(3, 4, 10);
         for y in 0..4 {
             set_char(&mut screen, y, 0, (b'0' + y as u8) as char);
@@ -1933,7 +1934,7 @@ mod tests {
     }
 
     #[test]
-    fn scroll_up_marks_only_the_scroll_region_rows_dirty() {
+    fn it_should_mark_only_the_scroll_region_rows_dirty_on_scroll_up() {
         let mut screen = create_test_screen(5, 6);
         screen.set_scrolling_region(2, 5);
         screen.dirty.fill(0);
@@ -1942,14 +1943,14 @@ mod tests {
     }
 
     #[test]
-    fn scroll_up_with_discard_history_does_not_grow_scrollback() {
+    fn it_should_not_grow_scrollback_when_scrolling_up_with_history_discarded() {
         let mut screen = create_test_screen_with_scrollback(3, 4, 10);
         screen.scroll_up(1, ScrollHistory::Discard);
         assert_eq!(screen.scrollback.len(), 0);
     }
 
     #[test]
-    fn scroll_up_outside_the_screen_top_does_not_grow_scrollback() {
+    fn it_should_not_grow_scrollback_when_the_region_does_not_start_at_the_screen_top() {
         let mut screen = create_test_screen_with_scrollback(3, 5, 10);
         screen.set_scrolling_region(2, 5);
         screen.scroll_up(1, ScrollHistory::Save);
@@ -1957,7 +1958,7 @@ mod tests {
     }
 
     #[test]
-    fn scroll_up_on_the_alt_screen_does_not_grow_scrollback() {
+    fn it_should_not_grow_scrollback_when_scrolling_up_on_the_alt_screen() {
         let mut screen = create_test_screen_with_scrollback(3, 4, 10);
         screen.alt_screen_active = true;
         screen.scroll_up(1, ScrollHistory::Save);
@@ -1965,7 +1966,7 @@ mod tests {
     }
 
     #[test]
-    fn scroll_up_with_zero_scrollback_limit_does_not_grow_scrollback() {
+    fn it_should_not_grow_scrollback_when_the_scrollback_limit_is_zero() {
         let mut screen = create_test_screen_with_scrollback(3, 4, 0);
         let generation_before = screen.scrollback_generation;
         screen.scroll_up(1, ScrollHistory::Save);
@@ -1979,7 +1980,7 @@ mod tests {
     }
 
     #[test]
-    fn scroll_up_caps_the_scrolled_lines_to_the_region_height() {
+    fn it_should_cap_the_scrolled_lines_to_the_region_height_on_scroll_up() {
         let mut screen = create_test_screen_with_scrollback(3, 4, 10);
         for y in 0..4 {
             set_char(&mut screen, y, 0, (b'0' + y as u8) as char);
@@ -1992,7 +1993,7 @@ mod tests {
     }
 
     #[test]
-    fn scroll_up_drops_the_oldest_scrollback_line_once_past_the_limit() {
+    fn it_should_drop_the_oldest_scrollback_line_once_past_the_limit() {
         let mut screen = create_test_screen_with_scrollback(3, 2, 1);
         set_char(&mut screen, 0, 0, 'a');
         screen.scroll_up(1, ScrollHistory::Save);
@@ -2003,7 +2004,7 @@ mod tests {
     }
 
     #[test]
-    fn scroll_up_with_an_invalid_region_is_a_no_op() {
+    fn it_should_do_nothing_when_scrolling_up_with_an_invalid_region() {
         let mut screen = create_test_screen(5, 5);
         screen.scroll_top = 3;
         screen.scroll_bot = 1;
@@ -2013,7 +2014,7 @@ mod tests {
     }
 
     #[test]
-    fn scroll_up_with_a_single_row_region_is_valid_not_an_error() {
+    fn it_should_scroll_up_a_single_row_region_as_a_valid_region() {
         // top == bot is a valid one-row region, not the invalid top > bot case.
         let mut screen = create_test_screen(5, 5);
         screen.scroll_top = 2;
@@ -2024,7 +2025,7 @@ mod tests {
     }
 
     #[test]
-    fn scroll_up_with_scroll_bot_past_the_screen_height_is_a_no_op() {
+    fn it_should_do_nothing_when_scrolling_up_with_a_region_bottom_past_the_screen_height() {
         let mut screen = create_test_screen(5, 5);
         screen.scroll_top = 0;
         screen.scroll_bot = 10;
@@ -2036,7 +2037,7 @@ mod tests {
     // --- scroll_down ---
 
     #[test]
-    fn scroll_down_shifts_region_rows_down_and_fills_the_top_with_blank() {
+    fn it_should_shift_region_rows_down_and_blank_the_top_on_scroll_down() {
         let mut screen = create_test_screen(3, 4);
         for y in 0..4 {
             set_char(&mut screen, y, 0, (b'0' + y as u8) as char);
@@ -2049,7 +2050,7 @@ mod tests {
     }
 
     #[test]
-    fn scroll_down_marks_only_the_scroll_region_rows_dirty() {
+    fn it_should_mark_only_the_scroll_region_rows_dirty_on_scroll_down() {
         let mut screen = create_test_screen(5, 6);
         screen.set_scrolling_region(2, 5);
         screen.dirty.fill(0);
@@ -2058,7 +2059,7 @@ mod tests {
     }
 
     #[test]
-    fn scroll_down_caps_the_scrolled_lines_to_the_region_height() {
+    fn it_should_cap_the_scrolled_lines_to_the_region_height_on_scroll_down() {
         let mut screen = create_test_screen(3, 4);
         for y in 0..4 {
             set_char(&mut screen, y, 0, (b'0' + y as u8) as char);
@@ -2070,7 +2071,7 @@ mod tests {
     }
 
     #[test]
-    fn scroll_down_with_an_invalid_region_is_a_no_op() {
+    fn it_should_do_nothing_when_scrolling_down_with_an_invalid_region() {
         let mut screen = create_test_screen(5, 5);
         screen.scroll_top = 3;
         screen.scroll_bot = 1;
@@ -2080,7 +2081,7 @@ mod tests {
     }
 
     #[test]
-    fn scroll_down_with_a_single_row_region_is_valid_not_an_error() {
+    fn it_should_scroll_down_a_single_row_region_as_a_valid_region() {
         let mut screen = create_test_screen(5, 5);
         screen.scroll_top = 2;
         screen.scroll_bot = 2;
@@ -2090,7 +2091,7 @@ mod tests {
     }
 
     #[test]
-    fn scroll_down_with_scroll_bot_past_the_screen_height_is_a_no_op() {
+    fn it_should_do_nothing_when_scrolling_down_with_a_region_bottom_past_the_screen_height() {
         let mut screen = create_test_screen(5, 5);
         screen.scroll_top = 0;
         screen.scroll_bot = 10;
@@ -2102,7 +2103,7 @@ mod tests {
     // --- insert_blank_chars_in_line ---
 
     #[test]
-    fn insert_blank_chars_shifts_content_right_and_fills_the_gap_with_blanks() {
+    fn it_should_shift_content_right_and_blank_the_gap_when_inserting_blank_chars() {
         let mut screen = create_test_screen(5, 1);
         for x in 0..5 {
             set_char(&mut screen, 0, x, (b'a' + x as u8) as char);
@@ -2112,7 +2113,7 @@ mod tests {
     }
 
     #[test]
-    fn insert_blank_chars_discards_content_pushed_past_the_line_end() {
+    fn it_should_discard_content_pushed_past_the_line_end_when_inserting_blank_chars() {
         let mut screen = create_test_screen(5, 1);
         for x in 0..5 {
             set_char(&mut screen, 0, x, (b'a' + x as u8) as char);
@@ -2122,7 +2123,7 @@ mod tests {
     }
 
     #[test]
-    fn insert_blank_chars_at_or_past_the_line_width_is_a_no_op() {
+    fn it_should_do_nothing_when_inserting_blank_chars_at_or_past_the_line_width() {
         let mut screen = create_test_screen(5, 1);
         for x in 0..5 {
             set_char(&mut screen, 0, x, (b'a' + x as u8) as char);
@@ -2132,7 +2133,7 @@ mod tests {
     }
 
     #[test]
-    fn insert_blank_chars_with_zero_count_is_a_no_op() {
+    fn it_should_do_nothing_when_inserting_zero_blank_chars() {
         let mut screen = create_test_screen(5, 1);
         for x in 0..5 {
             set_char(&mut screen, 0, x, (b'a' + x as u8) as char);
@@ -2142,7 +2143,7 @@ mod tests {
     }
 
     #[test]
-    fn insert_blank_chars_on_an_out_of_bounds_row_is_a_no_op() {
+    fn it_should_do_nothing_when_inserting_blank_chars_on_an_out_of_bounds_row() {
         let mut screen = create_test_screen(5, 1);
         screen.dirty.fill(0);
         screen.insert_blank_chars_in_line(5, 0, 1);
@@ -2152,7 +2153,7 @@ mod tests {
     // --- delete_chars_in_line ---
 
     #[test]
-    fn delete_chars_shifts_content_left_and_fills_the_end_with_blanks() {
+    fn it_should_shift_content_left_and_blank_the_end_when_deleting_chars() {
         let mut screen = create_test_screen(5, 1);
         for x in 0..5 {
             set_char(&mut screen, 0, x, (b'a' + x as u8) as char);
@@ -2162,7 +2163,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_chars_count_is_capped_by_the_remaining_width() {
+    fn it_should_cap_the_deleted_char_count_at_the_remaining_width() {
         let mut screen = create_test_screen(5, 1);
         for x in 0..5 {
             set_char(&mut screen, 0, x, (b'a' + x as u8) as char);
@@ -2172,7 +2173,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_chars_at_or_past_the_line_width_is_a_no_op() {
+    fn it_should_do_nothing_when_deleting_chars_at_or_past_the_line_width() {
         let mut screen = create_test_screen(5, 1);
         for x in 0..5 {
             set_char(&mut screen, 0, x, (b'a' + x as u8) as char);
@@ -2182,7 +2183,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_chars_with_zero_count_is_a_no_op() {
+    fn it_should_do_nothing_when_deleting_zero_chars() {
         let mut screen = create_test_screen(5, 1);
         for x in 0..5 {
             set_char(&mut screen, 0, x, (b'a' + x as u8) as char);
@@ -2192,7 +2193,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_chars_on_an_out_of_bounds_row_is_a_no_op() {
+    fn it_should_do_nothing_when_deleting_chars_on_an_out_of_bounds_row() {
         let mut screen = create_test_screen(5, 1);
         screen.dirty.fill(0);
         screen.delete_chars_in_line(5, 0, 1);
@@ -2202,7 +2203,7 @@ mod tests {
     // --- resize ---
 
     #[test]
-    fn resize_growing_preserves_top_left_content_and_fills_new_area_with_blanks() {
+    fn it_should_preserve_top_left_content_and_blank_the_new_area_when_resizing_larger() {
         let mut screen = create_test_screen(3, 2);
         set_char(&mut screen, 0, 0, 'a');
         set_char(&mut screen, 1, 0, 'b');
@@ -2213,7 +2214,7 @@ mod tests {
     }
 
     #[test]
-    fn resize_shrinking_truncates_content_beyond_the_new_bounds() {
+    fn it_should_truncate_content_beyond_the_new_bounds_when_resizing_smaller() {
         let mut screen = create_test_screen(5, 3);
         for x in 0..5 {
             set_char(&mut screen, 0, x, (b'a' + x as u8) as char);
@@ -2224,7 +2225,7 @@ mod tests {
     }
 
     #[test]
-    fn resize_marks_every_line_dirty() {
+    fn it_should_mark_every_line_dirty_on_resize() {
         let mut screen = create_test_screen(5, 3);
         screen.dirty.fill(0);
         screen.resize(6, 4);
@@ -2232,7 +2233,7 @@ mod tests {
     }
 
     #[test]
-    fn resize_resets_the_scrolling_region_to_the_full_new_screen() {
+    fn it_should_reset_the_scrolling_region_to_the_full_new_screen_on_resize() {
         let mut screen = create_test_screen(5, 5);
         screen.set_scrolling_region(2, 4);
         screen.resize(5, 8);
@@ -2241,7 +2242,7 @@ mod tests {
     }
 
     #[test]
-    fn resize_reinitializes_tab_stops_at_the_configured_spacing() {
+    fn it_should_reinitialize_tab_stops_at_the_configured_spacing_on_resize() {
         let mut screen = create_test_screen(5, 2);
         screen.resize(20, 2);
         let spacing = crate::config::CONFIG.behavior.tabspaces as usize;
@@ -2250,7 +2251,7 @@ mod tests {
     }
 
     #[test]
-    fn resize_bumps_scrollback_generation_when_trimming_to_the_configured_limit() {
+    fn it_should_bump_the_scrollback_generation_when_a_resize_trims_to_the_configured_limit() {
         let mut screen = create_test_screen(3, 2);
         let limit = crate::config::CONFIG.behavior.scrollback_lines;
         for _ in 0..(limit + 5) {
@@ -2270,7 +2271,8 @@ mod tests {
     }
 
     #[test]
-    fn resize_does_not_bump_scrollback_generation_when_exactly_at_the_limit() {
+    fn it_should_not_bump_the_scrollback_generation_when_a_resize_leaves_scrollback_exactly_at_the_limit(
+    ) {
         let mut screen = create_test_screen(3, 2);
         let limit = crate::config::CONFIG.behavior.scrollback_lines;
         for _ in 0..limit {
@@ -2290,7 +2292,7 @@ mod tests {
     }
 
     #[test]
-    fn resize_widens_existing_scrollback_lines_to_the_new_width() {
+    fn it_should_widen_existing_scrollback_lines_to_the_new_width_on_resize() {
         let mut screen = create_test_screen(3, 2);
         screen.scrollback.push_back(Arc::new(vec![
             Glyph::Single(ContentCell {
@@ -2307,7 +2309,7 @@ mod tests {
     // --- dirty-flag bookkeeping ---
 
     #[test]
-    fn mark_all_dirty_sets_every_line_dirty() {
+    fn it_should_mark_every_line_dirty_on_mark_all_dirty() {
         let mut screen = create_test_screen(4, 3);
         screen.dirty.fill(0);
         screen.mark_all_dirty();
@@ -2315,7 +2317,7 @@ mod tests {
     }
 
     #[test]
-    fn mark_all_clean_clears_every_line_dirty() {
+    fn it_should_clear_every_line_dirty_flag_on_mark_all_clean() {
         let mut screen = create_test_screen(4, 3);
         screen.dirty.fill(1);
         screen.mark_all_clean();
@@ -2323,7 +2325,7 @@ mod tests {
     }
 
     #[test]
-    fn mark_line_dirty_marks_only_the_given_line() {
+    fn it_should_mark_only_the_given_line_dirty() {
         let mut screen = create_test_screen(4, 3);
         screen.dirty.fill(0);
         screen.mark_line_dirty(1);
@@ -2331,7 +2333,7 @@ mod tests {
     }
 
     #[test]
-    fn mark_line_dirty_at_or_past_the_last_row_is_a_no_op() {
+    fn it_should_do_nothing_when_marking_a_line_at_or_past_the_last_row_dirty() {
         let mut screen = create_test_screen(4, 3);
         screen.dirty.fill(0);
         screen.mark_line_dirty(3);
@@ -2341,7 +2343,7 @@ mod tests {
     // --- alt screen ---
 
     #[test]
-    fn enter_alt_screen_marks_the_screen_active_and_fully_dirty() {
+    fn it_should_activate_the_alt_screen_and_mark_it_fully_dirty_on_enter() {
         let mut screen = create_test_screen(4, 3);
         screen.dirty.fill(0);
         screen.enter_alt_screen(AltScreenClear::Preserve);
@@ -2350,7 +2352,7 @@ mod tests {
     }
 
     #[test]
-    fn enter_alt_screen_when_already_active_does_not_clear_again() {
+    fn it_should_not_clear_again_when_entering_an_already_active_alt_screen() {
         let mut screen = create_test_screen(4, 3);
         screen.enter_alt_screen(AltScreenClear::Preserve);
         set_alt_char(&mut screen, 0, 0, 'z');
@@ -2359,7 +2361,7 @@ mod tests {
     }
 
     #[test]
-    fn enter_alt_screen_with_clear_mode_blanks_the_alt_grid() {
+    fn it_should_blank_the_alt_grid_when_entering_with_clear_mode() {
         let mut screen = create_test_screen(4, 3);
         set_alt_char(&mut screen, 0, 0, 'z');
         screen.enter_alt_screen(AltScreenClear::Clear);
@@ -2367,7 +2369,7 @@ mod tests {
     }
 
     #[test]
-    fn enter_alt_screen_with_preserve_mode_keeps_the_alt_grid_content() {
+    fn it_should_keep_the_alt_grid_content_when_entering_with_preserve_mode() {
         let mut screen = create_test_screen(4, 3);
         set_alt_char(&mut screen, 0, 0, 'z');
         screen.enter_alt_screen(AltScreenClear::Preserve);
@@ -2375,7 +2377,7 @@ mod tests {
     }
 
     #[test]
-    fn exit_alt_screen_deactivates_and_marks_fully_dirty() {
+    fn it_should_deactivate_the_alt_screen_and_mark_it_fully_dirty_on_exit() {
         let mut screen = create_test_screen(4, 3);
         screen.enter_alt_screen(AltScreenClear::Preserve);
         screen.dirty.fill(0);
@@ -2385,7 +2387,7 @@ mod tests {
     }
 
     #[test]
-    fn exit_alt_screen_when_not_active_is_a_no_op() {
+    fn it_should_do_nothing_when_exiting_an_inactive_alt_screen() {
         let mut screen = create_test_screen(4, 3);
         screen.dirty.fill(0);
         screen.exit_alt_screen();
@@ -2395,7 +2397,7 @@ mod tests {
     // --- set_glyph ---
 
     #[test]
-    fn set_glyph_writes_the_cell_and_marks_its_line_dirty() {
+    fn it_should_write_the_cell_and_mark_its_line_dirty_on_set_glyph() {
         let mut screen = create_test_screen(4, 3);
         screen.dirty.fill(0);
         screen.set_glyph(
@@ -2412,7 +2414,7 @@ mod tests {
     }
 
     #[test]
-    fn set_glyph_out_of_bounds_is_a_no_op() {
+    fn it_should_do_nothing_when_setting_a_glyph_out_of_bounds() {
         let mut screen = create_test_screen(4, 3);
         screen.dirty.fill(0);
         screen.set_glyph(
@@ -2450,7 +2452,7 @@ mod tests {
     // --- tab stops ---
 
     #[test]
-    fn set_tabstop_marks_the_given_column() {
+    fn it_should_mark_the_given_column_as_a_tab_stop() {
         let mut screen = create_test_screen(10, 2);
         screen.tabs.fill(false);
         screen.set_tabstop(4);
@@ -2458,7 +2460,7 @@ mod tests {
     }
 
     #[test]
-    fn set_tabstop_out_of_bounds_is_a_no_op() {
+    fn it_should_do_nothing_when_setting_a_tab_stop_out_of_bounds() {
         let mut screen = create_test_screen(10, 2);
         screen.tabs.fill(false);
         screen.set_tabstop(100);
@@ -2466,7 +2468,7 @@ mod tests {
     }
 
     #[test]
-    fn set_tabstop_at_the_line_width_is_a_no_op() {
+    fn it_should_do_nothing_when_setting_a_tab_stop_at_the_line_width() {
         // x == tabs.len() is one past the last valid column.
         let mut screen = create_test_screen(10, 2);
         screen.tabs.fill(false);
@@ -2475,7 +2477,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_tabstops_current_column_clears_only_that_column() {
+    fn it_should_clear_only_the_current_column_tab_stop() {
         let mut screen = create_test_screen(10, 2);
         screen.tabs.fill(true);
         screen.clear_tabstops(3, TabClearMode::CurrentColumn);
@@ -2484,7 +2486,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_tabstops_current_column_at_the_line_width_is_a_no_op() {
+    fn it_should_do_nothing_when_clearing_the_tab_stop_at_the_line_width() {
         // cursor_x == tabs.len() is one past the last valid column.
         let mut screen = create_test_screen(10, 2);
         screen.tabs.fill(true);
@@ -2493,7 +2495,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_tabstops_all_clears_every_column() {
+    fn it_should_clear_every_tab_stop_when_clearing_all() {
         let mut screen = create_test_screen(10, 2);
         screen.tabs.fill(true);
         screen.clear_tabstops(0, TabClearMode::All);
@@ -2501,7 +2503,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_tabstops_unsupported_mode_is_a_no_op() {
+    fn it_should_do_nothing_when_clearing_tab_stops_with_an_unsupported_mode() {
         let mut screen = create_test_screen(10, 2);
         screen.tabs.fill(true);
         screen.clear_tabstops(0, TabClearMode::Unsupported);
@@ -2509,7 +2511,7 @@ mod tests {
     }
 
     #[test]
-    fn get_next_tabstop_finds_the_first_set_column_after_the_given_one() {
+    fn it_should_find_the_first_tab_stop_after_the_given_column() {
         let mut screen = create_test_screen(10, 1);
         screen.tabs.fill(false);
         screen.tabs[5] = true;

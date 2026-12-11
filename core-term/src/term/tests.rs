@@ -295,7 +295,7 @@ fn fill_emulator_screen(emu: &mut TerminalEmulator, text_lines: Vec<String>) {
 
 // --- Basic Selection Flow Tests ---
 #[test]
-fn mouse_press_starts_selection() {
+fn it_should_start_a_selection_on_mouse_press() {
     let mut emu = create_test_emulator(10, 5);
     let action = send_mouse_input(&mut emu, start_selection_at(1, 1), MouseButton::Left);
 
@@ -327,7 +327,7 @@ fn mouse_press_starts_selection() {
 }
 
 #[test]
-fn mouse_drag_updates_selection() {
+fn it_should_extend_the_selection_on_mouse_drag() {
     let mut emu = create_test_emulator(10, 5);
     send_mouse_input(&mut emu, start_selection_at(1, 1), MouseButton::Left);
     let action = send_mouse_input(&mut emu, extend_selection_to(5, 2), MouseButton::Left);
@@ -355,7 +355,7 @@ fn mouse_drag_updates_selection() {
 }
 
 #[test]
-fn mouse_release_ends_selection_activity() {
+fn it_should_end_selection_activity_on_mouse_release() {
     let mut emu = create_test_emulator(10, 5);
     send_mouse_input(&mut emu, start_selection_at(1, 1), MouseButton::Left);
     send_mouse_input(&mut emu, extend_selection_to(5, 2), MouseButton::Left);
@@ -400,14 +400,14 @@ fn mouse_release_ends_selection_activity() {
 
 // --- Copy Action Tests ---
 #[test]
-fn initiate_copy_returns_none_when_no_selection_is_active() {
+fn it_should_copy_nothing_when_no_selection_is_active() {
     let mut emu = create_test_emulator(10, 5);
     let action = emu.interpret_input(EmulatorInput::User(UserInputAction::InitiateCopy));
     assert_eq!(action, None, "Should return None if no selection exists.");
 }
 
 #[test]
-fn initiate_copy_returns_the_selected_text_as_a_copy_to_clipboard_action() {
+fn it_should_copy_the_selected_text_to_the_clipboard_on_initiate_copy() {
     let mut emu = create_test_emulator(10, 2);
     fill_emulator_screen(&mut emu, vec!["Hello".to_string(), "World".to_string()]);
 
@@ -431,7 +431,7 @@ fn initiate_copy_returns_the_selected_text_as_a_copy_to_clipboard_action() {
 }
 
 #[test]
-fn initiate_copy_joins_block_selected_rows_with_newlines() {
+fn it_should_join_block_selected_rows_with_newlines_on_initiate_copy() {
     let mut emu = create_test_emulator(3, 3);
     fill_emulator_screen(
         &mut emu,
@@ -461,7 +461,7 @@ fn initiate_copy_joins_block_selected_rows_with_newlines() {
 
 // --- Selection Clearing Tests ---
 #[test]
-fn new_mouse_press_clears_old_selection() {
+fn it_should_clear_the_old_selection_on_a_new_mouse_press() {
     let mut emu = create_test_emulator(10, 5);
 
     send_mouse_input(&mut emu, start_selection_at(0, 0), MouseButton::Left);
@@ -509,7 +509,7 @@ fn new_mouse_press_clears_old_selection() {
 
 // --- Selection Interaction with Scrolling Test ---
 #[test]
-fn selection_coordinates_adjust_on_scroll() {
+fn it_should_shift_selection_coordinates_when_the_screen_scrolls() {
     let mut emu = create_test_emulator(10, 3);
     fill_emulator_screen(
         &mut emu,
@@ -567,7 +567,7 @@ fn selection_coordinates_adjust_on_scroll() {
 
 // --- Selection with Alternate Screen Test ---
 #[test]
-fn selection_is_cleared_when_returning_from_the_alt_screen_to_the_primary_screen() {
+fn it_should_clear_the_selection_when_returning_from_the_alt_screen_to_the_primary_screen() {
     let mut emu = create_test_emulator(10, 3);
     fill_emulator_screen(
         &mut emu,
@@ -700,7 +700,7 @@ fn it_should_write_the_arrow_up_escape_sequence_to_the_pty_without_moving_the_cu
 // --- PS1 Multi-line Prompt Tests ---
 
 #[test]
-fn ps1_multiline_prompt_at_bottom_causes_scroll() {
+fn it_should_scroll_when_a_multiline_ps1_prompt_starts_at_the_bottom() {
     let mut term = create_test_emulator(5, 3);
 
     for _ in 0..5 {
@@ -730,7 +730,7 @@ fn ps1_multiline_prompt_at_bottom_causes_scroll() {
 }
 
 #[test]
-fn ps1_multiline_prompt_ends_on_last_line_no_scroll_by_prompt() {
+fn it_should_not_scroll_when_a_multiline_ps1_prompt_ends_on_the_last_line() {
     let mut term = create_test_emulator(5, 3);
 
     for _ in 0..5 {
@@ -753,7 +753,7 @@ fn ps1_multiline_prompt_ends_on_last_line_no_scroll_by_prompt() {
 }
 
 #[test]
-fn ps1_multiline_prompt_last_line_fills_screen_then_input() {
+fn it_should_accept_input_after_a_multiline_ps1_prompt_that_fills_the_screen() {
     let mut term = create_test_emulator(3, 2);
 
     for _ in 0..3 {
@@ -783,7 +783,7 @@ fn ps1_multiline_prompt_last_line_fills_screen_then_input() {
 }
 
 #[test]
-fn ps1_prompt_causes_multiple_scrolls() {
+fn it_should_scroll_repeatedly_for_a_ps1_prompt_taller_than_the_remaining_space() {
     let mut term = create_test_emulator(3, 2);
 
     for _ in 0..3 {
@@ -812,7 +812,7 @@ fn ps1_prompt_causes_multiple_scrolls() {
 }
 
 #[test]
-fn ps1_prompt_with_internal_wrapping_and_scrolling() {
+fn it_should_scroll_correctly_for_a_ps1_prompt_with_wrapping_lines() {
     let mut term = create_test_emulator(3, 2);
     for _ in 0..3 {
         term.print_text("A");
@@ -847,7 +847,7 @@ fn ps1_prompt_with_internal_wrapping_and_scrolling() {
 }
 
 #[test]
-fn ps1_multiline_exact_fill_then_scroll_on_final_lf() {
+fn it_should_scroll_on_the_final_line_feed_of_an_exactly_filling_multiline_ps1_prompt() {
     let mut term = create_test_emulator(3, 2);
 
     term.print_text("P");
@@ -867,7 +867,7 @@ fn ps1_multiline_exact_fill_then_scroll_on_final_lf() {
 }
 
 #[test]
-fn ps1_multiline_with_sgr_at_bottom_scrolls() {
+fn it_should_scroll_when_a_multiline_ps1_prompt_with_sgr_starts_at_the_bottom() {
     let mut term = create_test_emulator(5, 2);
 
     for _ in 0..5 {
@@ -951,7 +951,7 @@ fn ps1_multiline_with_sgr_at_bottom_scrolls() {
 }
 
 #[test]
-fn lf_scrolls_the_partial_scrolling_region_when_the_cursor_is_at_its_bottom_with_origin_mode_off() {
+fn it_should_scroll_the_partial_scrolling_region_on_lf_at_its_bottom_with_origin_mode_off() {
     let cols = 10;
     let rows = 5;
     let mut emu = create_test_emulator(cols, rows);
@@ -1039,7 +1039,7 @@ fn lf_scrolls_the_partial_scrolling_region_when_the_cursor_is_at_its_bottom_with
 /// still scroll only that region, leaving rows outside it untouched, and the
 /// cursor must stay at the region's logical bottom row (not move past it).
 #[test]
-fn lf_scrolls_the_partial_scrolling_region_when_the_cursor_is_at_its_bottom_with_origin_mode_on() {
+fn it_should_scroll_the_partial_scrolling_region_on_lf_at_its_bottom_with_origin_mode_on() {
     let cols = 5;
     let rows = 5;
     let mut emu = create_test_emulator(cols, rows);
@@ -1102,7 +1102,7 @@ fn lf_scrolls_the_partial_scrolling_region_when_the_cursor_is_at_its_bottom_with
 /// cursor down a row within the region, with no scroll and no content
 /// change anywhere.
 #[test]
-fn lf_moves_down_within_the_region_without_scrolling_with_origin_mode_on_and_not_at_its_bottom() {
+fn it_should_move_down_without_scrolling_on_lf_inside_the_region_with_origin_mode_on() {
     let cols = 5;
     let rows = 5;
     let mut emu = create_test_emulator(cols, rows);
@@ -1181,7 +1181,7 @@ mod selection_logic_tests {
     }
 
     #[test]
-    fn extend_selection_only_updates_the_range_after_a_selection_has_started() {
+    fn it_should_extend_the_selection_range_only_after_a_selection_has_started() {
         let mut emu = create_test_emulator(10, 5);
         let start_point = Point { x: 2, y: 1 };
         let extend_point = Point { x: 5, y: 2 };
@@ -1207,7 +1207,7 @@ mod selection_logic_tests {
     }
 
     #[test]
-    fn apply_selection_clear_discards_a_click_but_finalizes_a_drag() {
+    fn it_should_discard_a_click_but_finalize_a_drag_when_applying_a_selection_clear() {
         let mut emu = create_test_emulator(10, 5);
         let point1 = Point { x: 2, y: 1 };
         let point2 = Point { x: 5, y: 1 };
@@ -1251,7 +1251,7 @@ mod selection_logic_tests {
     }
 
     #[test]
-    fn clear_selection_removes_a_finalized_drag_range() {
+    fn it_should_remove_a_finalized_drag_range_when_the_selection_is_cleared() {
         let mut emu = create_test_emulator(10, 5);
 
         // Create and deactivate a selection
@@ -1276,13 +1276,13 @@ mod get_selected_text_tests {
     use super::*;
 
     #[test]
-    fn get_selected_text_returns_none_when_no_selection_is_active() {
+    fn it_should_return_no_selected_text_when_no_selection_is_active() {
         let emu = create_test_emulator(10, 5);
         assert_eq!(emu.get_selected_text(), None);
     }
 
     #[test]
-    fn get_selected_text_returns_a_substring_of_a_single_line() {
+    fn it_should_return_a_substring_when_the_selection_is_within_one_line() {
         let mut emu = create_test_emulator(10, 5);
         fill_emulator_screen(&mut emu, vec!["Hello World".to_string()]);
 
@@ -1299,7 +1299,7 @@ mod get_selected_text_tests {
     }
 
     #[test]
-    fn get_selected_text_includes_trailing_spaces_within_the_selection() {
+    fn it_should_include_trailing_spaces_that_lie_within_the_selection() {
         let mut emu = create_test_emulator(10, 1);
         fill_emulator_screen(&mut emu, vec!["Hi   ".to_string()]);
 
@@ -1315,7 +1315,7 @@ mod get_selected_text_tests {
     }
 
     #[test]
-    fn get_selected_text_joins_a_partial_multi_line_selection_with_a_newline() {
+    fn it_should_join_a_partial_multi_line_selection_with_a_newline() {
         let mut emu = create_test_emulator(10, 5);
         fill_emulator_screen(
             &mut emu,
@@ -1338,7 +1338,7 @@ mod get_selected_text_tests {
     }
 
     #[test]
-    fn get_selected_text_handles_both_single_and_multi_line_full_selections() {
+    fn it_should_return_whole_lines_for_single_and_multi_line_full_selections() {
         let mut emu = create_test_emulator(10, 3);
         fill_emulator_screen(
             &mut emu,
@@ -1374,7 +1374,7 @@ mod get_selected_text_tests {
     }
 
     #[test]
-    fn get_selected_text_spans_a_line_boundary_correctly() {
+    fn it_should_separate_lines_with_a_newline_when_a_selection_spans_a_line_boundary() {
         let mut emu = create_test_emulator(10, 2);
         fill_emulator_screen(
             &mut emu,
@@ -1393,7 +1393,7 @@ mod get_selected_text_tests {
     }
 
     #[test]
-    fn get_selected_text_renders_untouched_cells_as_spaces() {
+    fn it_should_render_untouched_cells_as_spaces_in_the_selected_text() {
         let mut emu = create_test_emulator(5, 1);
         // Create sparse content: "A   E" by printing A, moving cursor to col 4, then printing E
         emu.print_text("A");
@@ -1414,7 +1414,7 @@ mod get_selected_text_tests {
     }
 
     #[test]
-    fn get_selected_text_pads_a_selection_extending_past_the_line_content() {
+    fn it_should_pad_a_selection_that_extends_past_the_line_content() {
         let mut emu = create_test_emulator(10, 1);
         fill_emulator_screen(&mut emu, vec!["Test".to_string()]);
 
@@ -1430,7 +1430,7 @@ mod get_selected_text_tests {
     }
 
     #[test]
-    fn get_selected_text_normalizes_a_selection_dragged_backwards() {
+    fn it_should_return_the_same_text_for_a_selection_dragged_backwards() {
         let mut emu = create_test_emulator(10, 5);
         fill_emulator_screen(&mut emu, vec!["Hello World".to_string()]);
 
@@ -1452,7 +1452,7 @@ mod ansi_resize_tests {
     use super::*;
 
     #[test]
-    fn ansi_resize_sets_terminal_dimensions() {
+    fn it_should_set_the_terminal_dimensions_on_an_ansi_resize() {
         let mut emu = create_test_emulator(80, 24);
         assert_eq!(
             emu.get_render_snapshot()
@@ -1478,7 +1478,7 @@ mod ansi_resize_tests {
     }
 
     #[test]
-    fn ansi_resize_updates_snapshot_dimensions() {
+    fn it_should_update_the_snapshot_dimensions_on_an_ansi_resize() {
         let mut emu = create_test_emulator(80, 24);
 
         let resize_command = AnsiCommand::Csi(CsiCommand::WindowManipulation {
@@ -1497,7 +1497,7 @@ mod ansi_resize_tests {
     }
 
     #[test]
-    fn ansi_resize_with_zero_rows_ignored() {
+    fn it_should_ignore_an_ansi_resize_with_zero_rows() {
         let mut emu = create_test_emulator(80, 24);
 
         let resize_command = AnsiCommand::Csi(CsiCommand::WindowManipulation {
@@ -1517,7 +1517,7 @@ mod ansi_resize_tests {
     }
 
     #[test]
-    fn ansi_resize_with_zero_cols_ignored() {
+    fn it_should_ignore_an_ansi_resize_with_zero_cols() {
         let mut emu = create_test_emulator(80, 24);
 
         let resize_command = AnsiCommand::Csi(CsiCommand::WindowManipulation {
@@ -1537,7 +1537,7 @@ mod ansi_resize_tests {
     }
 
     #[test]
-    fn ansi_resize_with_missing_params_ignored() {
+    fn it_should_ignore_an_ansi_resize_with_missing_params() {
         let mut emu = create_test_emulator(80, 24);
 
         let resize_command = AnsiCommand::Csi(CsiCommand::WindowManipulation {
@@ -1599,7 +1599,7 @@ mod ansi_resize_tests {
 /// clean, or the app's damage gate re-renders on every timer tick for as
 /// long as the user stays scrolled back.
 #[test]
-fn scrolled_back_idle_snapshot_is_clean() {
+fn it_should_report_a_clean_snapshot_when_idle_while_scrolled_back() {
     let mut term = create_test_emulator(4, 2);
     for ch in "a\r\nb\r\nc\r\nd\r\ne".chars() {
         match ch {
@@ -1636,7 +1636,7 @@ fn scrolled_back_idle_snapshot_is_clean() {
 /// scrollback-sourced line remains to carry the signal — every line's screen
 /// position changed, so the snapshot must be dirty.
 #[test]
-fn returning_to_live_screen_marks_dirty() {
+fn it_should_mark_the_screen_dirty_when_returning_to_the_live_screen() {
     let mut term = create_test_emulator(4, 2);
     for _ in 0..4 {
         term.interpret_input(EmulatorInput::Ansi(AnsiCommand::C0Control(
@@ -1658,7 +1658,7 @@ fn returning_to_live_screen_marks_dirty() {
 /// (the offset anchors to the scrollback's END), so new output must dirty
 /// the scrolled-back view.
 #[test]
-fn scrollback_growth_under_held_offset_marks_dirty() {
+fn it_should_mark_the_screen_dirty_when_scrollback_grows_under_a_held_offset() {
     let mut term = create_test_emulator(4, 2);
     for _ in 0..4 {
         term.interpret_input(EmulatorInput::Ansi(AnsiCommand::C0Control(
@@ -1684,7 +1684,7 @@ fn scrollback_growth_under_held_offset_marks_dirty() {
 /// CUF/CUB/CUP and style changes move the cursor without touching a line,
 /// and a skipped frame would freeze the visible cursor at its old cell.
 #[test]
-fn cursor_only_movement_marks_its_rows_dirty() {
+fn it_should_mark_only_the_old_and_new_cursor_rows_dirty_on_cursor_movement() {
     let mut term = create_test_emulator(4, 2);
     let _ = term.get_render_snapshot().expect("snapshot");
     let clean = term.get_render_snapshot().expect("snapshot");
@@ -1724,7 +1724,7 @@ fn cursor_only_movement_marks_its_rows_dirty() {
 /// `cursor_only_movement_marks_its_rows_dirty`'s CUU/CUD case, but through
 /// `reverse_index` rather than a CSI cursor-movement command.
 #[test]
-fn reverse_index_without_scrolling_dirties_both_its_rows() {
+fn it_should_mark_both_rows_dirty_on_a_reverse_index_that_does_not_scroll() {
     let mut term = create_test_emulator(4, 3);
     term.interpret_input(EmulatorInput::Ansi(AnsiCommand::Csi(
         CsiCommand::CursorPosition(2, 1),
@@ -1755,7 +1755,7 @@ fn reverse_index_without_scrolling_dirties_both_its_rows() {
 // outside it (with no other dirty reason) isolate `view_changed`'s own
 // contribution to the OR.
 #[test]
-fn scroll_region_push_dirties_rows_outside_the_region() {
+fn it_should_mark_rows_outside_the_region_dirty_when_the_scroll_region_is_pushed() {
     let mut term = create_test_emulator(4, 6);
     term.interpret_input(EmulatorInput::Ansi(AnsiCommand::Csi(
         CsiCommand::SetScrollingRegion { top: 1, bottom: 3 },
@@ -1791,14 +1791,14 @@ fn scroll_region_push_dirties_rows_outside_the_region() {
 // --- scroll_viewport / reset_viewport / scrollback_len ---
 
 #[test]
-fn scroll_viewport_with_no_scrollback_does_not_move_and_returns_false() {
+fn it_should_not_move_and_return_false_when_scrolling_the_viewport_with_no_scrollback() {
     let mut term = create_test_emulator(5, 3);
     assert!(!term.scroll_viewport(1));
     assert_eq!(term.viewport_offset(), 0);
 }
 
 #[test]
-fn scroll_viewport_moves_by_the_requested_amount_and_returns_true() {
+fn it_should_move_the_viewport_by_the_requested_amount_and_return_true() {
     let mut term = create_test_emulator(5, 3);
     for _ in 0..6 {
         term.interpret_input(EmulatorInput::Ansi(AnsiCommand::C0Control(C0Control::LF)));
@@ -1811,7 +1811,7 @@ fn scroll_viewport_moves_by_the_requested_amount_and_returns_true() {
 }
 
 #[test]
-fn scroll_viewport_negative_decrements_the_offset_by_the_given_amount() {
+fn it_should_decrement_the_viewport_offset_by_a_negative_scroll_amount() {
     let mut term = create_test_emulator(5, 3);
     for _ in 0..12 {
         term.interpret_input(EmulatorInput::Ansi(AnsiCommand::C0Control(C0Control::LF)));
@@ -1828,7 +1828,7 @@ fn scroll_viewport_negative_decrements_the_offset_by_the_given_amount() {
 }
 
 #[test]
-fn scroll_viewport_clamps_to_the_available_scrollback() {
+fn it_should_clamp_the_viewport_offset_to_the_available_scrollback() {
     let mut term = create_test_emulator(5, 3);
     for _ in 0..6 {
         term.interpret_input(EmulatorInput::Ansi(AnsiCommand::C0Control(C0Control::LF)));
@@ -1841,7 +1841,7 @@ fn scroll_viewport_clamps_to_the_available_scrollback() {
 /// CSI 3J (ED, Ps=3) erases the scrollback — and, per its documented
 /// behavior, the visible screen too, the same as CSI 2J.
 #[test]
-fn csi_3j_clears_the_scrollback_and_the_visible_screen() {
+fn it_should_clear_the_scrollback_and_the_visible_screen_on_csi_3j() {
     let mut term = create_test_emulator(5, 3);
     for _ in 0..6 {
         term.interpret_input(EmulatorInput::Ansi(AnsiCommand::C0Control(C0Control::LF)));
@@ -1870,7 +1870,7 @@ fn csi_3j_clears_the_scrollback_and_the_visible_screen() {
 }
 
 #[test]
-fn scrolled_back_view_shows_scrollback_lines_in_chronological_order() {
+fn it_should_show_scrollback_lines_in_chronological_order_when_scrolled_back() {
     let mut term = create_test_emulator(10, 3);
     fill_emulator_screen(
         &mut term,
@@ -1894,7 +1894,7 @@ fn scrolled_back_view_shows_scrollback_lines_in_chronological_order() {
 }
 
 #[test]
-fn reset_viewport_returns_to_live_and_reports_whether_it_moved() {
+fn it_should_return_to_live_and_report_whether_it_moved_on_reset_viewport() {
     let mut term = create_test_emulator(5, 3);
     for _ in 0..6 {
         term.interpret_input(EmulatorInput::Ansi(AnsiCommand::C0Control(C0Control::LF)));
@@ -1908,7 +1908,7 @@ fn reset_viewport_returns_to_live_and_reports_whether_it_moved() {
 // --- mouse tracking mode queries and event encoding ---
 
 #[test]
-fn is_mouse_tracking_active_reflects_whether_any_mouse_mode_is_set() {
+fn it_should_report_mouse_tracking_active_when_any_mouse_mode_is_set() {
     let mut term = create_test_emulator(10, 5);
     assert!(!term.is_mouse_tracking_active());
     term.interpret_input(EmulatorInput::Ansi(AnsiCommand::Csi(
@@ -1918,7 +1918,7 @@ fn is_mouse_tracking_active_reflects_whether_any_mouse_mode_is_set() {
 }
 
 #[test]
-fn is_mouse_tracking_active_is_true_when_only_the_any_event_mode_is_set() {
+fn it_should_report_mouse_tracking_active_when_only_the_any_event_mode_is_set() {
     let mut term = create_test_emulator(10, 5);
     term.interpret_input(EmulatorInput::Ansi(AnsiCommand::Csi(
         CsiCommand::SetModePrivate(DecModeConstant::MouseAnyEvent as u16),
@@ -1927,7 +1927,7 @@ fn is_mouse_tracking_active_is_true_when_only_the_any_event_mode_is_set() {
 }
 
 #[test]
-fn reports_all_motion_is_true_only_under_the_any_event_mouse_mode() {
+fn it_should_report_all_motion_only_under_the_any_event_mouse_mode() {
     let mut term = create_test_emulator(10, 5);
     term.interpret_input(EmulatorInput::Ansi(AnsiCommand::Csi(
         CsiCommand::SetModePrivate(DecModeConstant::MouseButtonEvent as u16),
@@ -1940,7 +1940,7 @@ fn reports_all_motion_is_true_only_under_the_any_event_mouse_mode() {
 }
 
 #[test]
-fn reports_button_motion_is_true_under_button_event_or_any_event_mode() {
+fn it_should_report_button_motion_under_button_event_or_any_event_mode() {
     let mut term = create_test_emulator(10, 5);
     assert!(!term.reports_button_motion());
     term.interpret_input(EmulatorInput::Ansi(AnsiCommand::Csi(
@@ -1950,7 +1950,7 @@ fn reports_button_motion_is_true_under_button_event_or_any_event_mode() {
 }
 
 #[test]
-fn encode_mouse_event_returns_none_when_no_tracking_mode_is_active() {
+fn it_should_encode_no_mouse_event_when_no_tracking_mode_is_active() {
     let term = create_test_emulator(10, 5);
     let bytes = term.encode_mouse_event(MouseEncodingParams {
         button: MouseButton::Left,
@@ -1962,7 +1962,7 @@ fn encode_mouse_event_returns_none_when_no_tracking_mode_is_active() {
 }
 
 #[test]
-fn encode_mouse_event_returns_bytes_once_a_tracking_mode_is_active() {
+fn it_should_encode_a_mouse_event_once_a_tracking_mode_is_active() {
     let mut term = create_test_emulator(10, 5);
     term.interpret_input(EmulatorInput::Ansi(AnsiCommand::Csi(
         CsiCommand::SetModePrivate(DecModeConstant::MouseVt200 as u16),
