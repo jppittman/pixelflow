@@ -3515,3 +3515,85 @@ fn it_should_map_the_pound_sign_when_the_uk_national_charset_is_active_on_g0() {
     let snapshot = term.get_render_snapshot().expect("Snapshot was None");
     assert_screen_state(&snapshot, &["£A   "], Some((0, 2)));
 }
+
+#[test]
+fn it_should_wrap_a_single_printed_run_across_several_rows() {
+    let mut term = create_test_emulator(4, 3);
+    term.print_text("abcdefghij");
+    assert_screen_state(
+        &term.get_render_snapshot().expect("Snapshot was None"),
+        &["abcd", "efgh", "ij  "],
+        Some((2, 2)),
+    );
+}
+
+#[test]
+fn it_should_leave_the_cursor_pending_a_wrap_when_a_run_exactly_fills_a_row() {
+    let mut term = create_test_emulator(4, 2);
+    term.print_text("abcd");
+    assert_screen_state(
+        &term.get_render_snapshot().expect("Snapshot was None"),
+        &["abcd", "    "],
+        Some((0, 3)),
+    );
+    term.print_text("e");
+    assert_screen_state(
+        &term.get_render_snapshot().expect("Snapshot was None"),
+        &["abcd", "e   "],
+        Some((1, 1)),
+    );
+}
+
+#[test]
+fn it_should_print_a_run_identically_to_printing_its_characters_one_at_a_time() {
+    let text = "ab世cd世ef世";
+    let mut whole = create_test_emulator(5, 4);
+    whole.print_text(text);
+    let mut stepwise = create_test_emulator(5, 4);
+    for ch in text.chars() {
+        stepwise.print_text(&ch.to_string());
+    }
+    let whole = whole.get_render_snapshot().expect("Snapshot was None");
+    let stepwise = stepwise.get_render_snapshot().expect("Snapshot was None");
+    assert_eq!(whole.lines, stepwise.lines);
+    assert_eq!(whole.cursor_state, stepwise.cursor_state);
+}
+
+#[test]
+fn it_should_overwrite_the_last_column_when_a_run_overflows_with_autowrap_off() {
+    let mut term = create_test_emulator(3, 2);
+    term.interpret_input(EmulatorInput::Ansi(AnsiCommand::Csi(
+        CsiCommand::ResetModePrivate(DecModeConstant::AutoWrapMode as u16),
+    )));
+    term.print_text("abcde");
+    assert_screen_state(
+        &term.get_render_snapshot().expect("Snapshot was None"),
+        &["abe", "   "],
+        Some((0, 2)),
+    );
+}
+
+#[test]
+fn it_should_map_every_character_of_a_run_through_the_active_dec_special_graphics_charset() {
+    let mut term = create_test_emulator(6, 1);
+    term.interpret_input(EmulatorInput::Ansi(AnsiCommand::Esc(
+        EscCommand::SelectCharacterSet('(', '0'),
+    )));
+    term.print_text("qqx");
+    assert_screen_state(
+        &term.get_render_snapshot().expect("Snapshot was None"),
+        &["──│   "],
+        Some((0, 3)),
+    );
+}
+
+#[test]
+fn it_should_fill_the_last_column_with_a_space_when_a_wide_character_cannot_fit() {
+    let mut term = create_test_emulator(4, 2);
+    term.print_text("abc世");
+    assert_screen_state(
+        &term.get_render_snapshot().expect("Snapshot was None"),
+        &["abc ", "世  "],
+        Some((1, 2)),
+    );
+}
