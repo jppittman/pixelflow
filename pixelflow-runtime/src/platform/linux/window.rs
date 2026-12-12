@@ -260,16 +260,6 @@ impl X11Window {
             if image.is_null() {
                 return Err(RuntimeError::XCreateImageFailed);
             }
-            // Detach the data first, so XDestroyImage cannot free the frame's memory.
-            let destroy = || {
-                (*image).data = ptr::null_mut();
-                xlib::XDestroyImage(image);
-            };
-            let bits_per_pixel = (*image).bits_per_pixel;
-            if bits_per_pixel != 32 {
-                destroy();
-                return Err(RuntimeError::XUnsupportedVisual { bits_per_pixel });
-            }
             xlib::XPutImage(
                 self.display(),
                 self.window,
@@ -282,7 +272,9 @@ impl X11Window {
                 frame.width as u32,
                 frame.height as u32,
             );
-            destroy();
+            // Detach the data first, so XDestroyImage cannot free the frame's memory.
+            (*image).data = ptr::null_mut();
+            xlib::XDestroyImage(image);
             xlib::XFlush(self.display());
         }
         Ok(())

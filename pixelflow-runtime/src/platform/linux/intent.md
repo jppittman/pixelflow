@@ -9,10 +9,14 @@ for Xlib and nothing else; the pixel is `Bgra8`.
 - The X connection: `Connection` (`connection.rs`), `XInitThreads` before
   `XOpenDisplay`, opened once by `LinuxOps::new` and held by an `Arc` in the ops, the
   window and every shared segment, so `XCloseDisplay` runs after the last of them.
+- The screen's pixel layout (`screen_format.rs`): checked once in `LinuxOps::new`,
+  before the memory probe; a default visual that is not 32-bit BGRA, LSBFirst, is an
+  error naming its depth, bpp and masks. Frames are never converted.
 - Frame memory (`memory.rs`): `X11Memory` is `PlatformMemory`, a MIT-SHM
   `SharedSegment` the collapse writes into (pitch = `bytes_per_line / 4`) or a heap
   block. `MemoryKind` is probed once, in `LinuxOps::new`, by `XShmQueryExtension`
-  and one trial attach under a temporary error handler, logged once at `info`, and
+  and one trial attach under a temporary error handler (heap only for MIT-SHM's
+  reasons, never the pixel layout's), logged once at `info`, and
   never revisited. A segment is made `XShmCreateImage`, `shmget`, `shmat`,
   `XShmAttach`, `XSync`, `IPC_RMID`, and dropped `XShmDetach`, `XFlush`, `shmdt`,
   `XFree` (never `XDestroyImage`), on any thread.
@@ -21,17 +25,15 @@ for Xlib and nothing else; the pixel is `Bgra8`.
   keyed by segment, until its `ShmCompletion` is read in `handle_os`; a heap frame
   is `XPutImage` and is released at once. `ShmCompletionEvent` is our own
   `#[repr(C)]` struct; the `x11` crate's has the wrong layout.
-- X to the runtime's vocabulary: keysym to `KeySymbol` (the keysym is the key, the
-  typed text only what it typed), state bits to `Modifiers`, buttons 4-7 to
-  `MouseScroll`, `ConfigureNotify` to `Resized`.
+- X to the runtime's vocabulary: keysym to `KeySymbol`, state bits to `Modifiers`,
+  buttons 4-7 to `MouseScroll`, `ConfigureNotify` to `Resized`.
 - The selection protocol: CLIPBOARD and PRIMARY, one `PasteData` per `request_paste`.
 - The scale factor (`Xft.dpi / 96`, read once) and the poll: `handle_os` blocks in
   `XNextEvent` when `Idle`; `X11Waker` interrupts it from another thread, and a
   completion event ends it like any other event.
 
 ## Never
-- No send to the engine: no handle, channel or `Message` here. Events leave through
-  `DriverOut` (`out.event`, `out.blitted`).
+- No send to the engine: events leave through `DriverOut` (`out.event`, `out.blitted`).
 - No xlib call outside this directory except `X11Waker` (`platform/waker.rs`).
 - No frame allocation outside `allocate`, which the keeper calls per surface change.
 - No thread, channel, timer or `XSync` on the present path; no runtime switch
@@ -57,7 +59,8 @@ for Xlib and nothing else; the pixel is `Bgra8`.
   entry under `platform/linux/`, and a new one fails.
 - `scripts/check-driver-cfg-coverage.sh`: `use_x11_display` is built by ubuntu-latest.
 - `build.rs`: the X11 driver links X11 and Xext, and a missing one fails the build.
-- `mod tests` in `memory.rs` (`ShmCompletionEvent` against `XShm.h`), `events.rs` (keysyms).
+- `mod tests` in `memory.rs` (`ShmCompletionEvent` vs `XShm.h`), `screen_format.rs`
+  (BGRA accepted; 24-bpp, 16-bpp, swapped, MSBFirst refused), `events.rs` (keysyms).
 - `display_tests.rs`, compiled only under `cfg(x11_display_tests)` and run by CI job
   `x11-display` under Xvfb: the collapse writes into the segment the server shows
   (pointer identity, pixmap readback), a frame returns only after its completion and
@@ -68,10 +71,7 @@ for Xlib and nothing else; the pixel is `Bgra8`.
 - The module is selected by `target_os = "linux"`, `X11Waker` by `use_x11_display`: a
   Linux build with `DISPLAY_DRIVER` set to another driver does not compile. `build.rs`
   picks x11 on Linux unless overridden (Wayland plan, "the seam").
-- No Wayland driver exists: no `wayland` in any `.rs`, `.toml`, workflow or script; of
-  the plan's five phases only the spike is done (`2026-09-03-wayland-driver.md`).
-- Frames assume a 32-bit-per-pixel default visual; another is refused loudly (at
-  allocation or present), not converted.
+- No Wayland driver exists; only the plan's spike is done (`2026-09-03-wayland-driver.md`).
 - `set_shared_waker` discards a second set with `.ok()`; `handle_control` with no
   window does nothing; `LinuxPixel` has no user. No plan closes these.
 

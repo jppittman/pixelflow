@@ -18,6 +18,7 @@ use x11::{xlib, xshm};
 use super::connection::Connection;
 use super::events;
 use super::memory::{MemoryKind, ShmCompletionEvent, X11Memory};
+use super::screen_format::ScreenFormat;
 
 // A child of this module, so the tests can see the in-flight table and the probe's choice.
 #[cfg(all(test, x11_display_tests))]
@@ -64,12 +65,19 @@ impl LinuxOps {
     /// Takes no engine handle: outbound events are returned via `DriverOut`, so these ops can
     /// be driven with no engine running at all. `PlatformActor` performs the sends.
     ///
+    /// Refuses a screen whose pixels are not laid out as `Bgra8`, naming its layout: that is
+    /// the screen's, whatever memory frames live in, so it is checked first and on its own.
+    /// The memory probe after it falls back to heap memory only for a reason that is MIT-SHM's.
+    ///
     /// The memory probe sets a process-wide Xlib error handler while it runs, so this is the
     /// first thing in the process to use Xlib: the waker gets its display only when a window
     /// is created.
     pub fn new() -> Result<Self, RuntimeError> {
         let waker = SHARED_WAKER.get().cloned().unwrap_or_else(X11Waker::new);
         let connection = Connection::open()?;
+        ScreenFormat::query(&connection)
+            .holds_bgra8()
+            .map_err(RuntimeError::XUnsupportedVisual)?;
         let memory = MemoryKind::probe(&connection);
         Ok(Self {
             waker,
