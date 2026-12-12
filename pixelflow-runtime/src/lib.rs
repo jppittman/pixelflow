@@ -24,10 +24,6 @@ pub use error::RuntimeError;
 /// Actor model primitives (message passing, scheduling, priority lanes)
 pub use actor_scheduler as actor;
 
-// Make private API available throughout crate (not exported)
-#[allow(unused_imports)]
-use api::private::*;
-
 pub use config::{EngineConfig, WindowConfig};
 
 // `Troupe` is the engine's actor-scheduler wiring; `EngineTroupe` is the name callers use.
