@@ -138,6 +138,11 @@ jobs:
             echo '```'
           } > "flake-results/$SLUG.md"
 
+      # nextest does not run doctests; run them separately.
+      - name: Run doctests
+        shell: bash
+        run: cargo test ${{ matrix.cargo-args }} --all-features --doc
+
       - name: Upload flake report
         if: always()
         uses: actions/upload-artifact@v4
@@ -215,11 +220,12 @@ jobs:
   # must never fail the workflow: a hiccup filing an issue is not a
   # postsubmit failure and must not trigger the automatic revert. It still
   # needs both `test`'s and `isa-matrix`'s results (not `isa-matrix`'s
-  # artifacts -- that job produces none): either a consistent failure in
-  # another `test` matrix leg or any `isa-matrix` failure fails the *workflow*
-  # outright, so a flake in one leg and a hard failure in another job or leg
-  # can land on the same commit, and the issue body must not claim "not
-  # reverted" when one of those failures is exactly why it was.
+  # artifacts -- that job produces none): either a hard failure in a `test`
+  # matrix leg (build break, consistent failure, or doctest failure) or any
+  # `isa-matrix` failure fails the *workflow* outright, so a flake in one
+  # suite and a hard failure in the same or another job/leg can land on the
+  # same commit, and the issue body must not claim "not reverted" when one
+  # of those failures is exactly why it was.
   flake-report:
     name: File flake report
     runs-on: ubuntu-latest
@@ -255,9 +261,9 @@ jobs:
             --repo "${{ github.repository }}"
 
           if [ "$TEST_RESULT" = "failure" ] && [ "$ISA_MATRIX_RESULT" = "failure" ]; then
-            DISPOSITION="Both another \`test\` matrix leg (consistent failure or build break) and the \`isa-matrix\` job also failed on this commit, separately from the flake below. Those failures, not the flake, are what make the overall workflow conclude failure and trigger \`automatic-revert.yaml\` to propose a revert PR. Deflake or quarantine the flaky tests below regardless."
+            DISPOSITION="Both a \`test\` job leg (consistent failure, build break, or doctest failure) and the \`isa-matrix\` job also failed on this commit, separately from the flake below. Those failures, not the flake, are what make the overall workflow conclude failure and trigger \`automatic-revert.yaml\` to propose a revert PR. Deflake or quarantine the flaky tests below regardless."
           elif [ "$TEST_RESULT" = "failure" ]; then
-            DISPOSITION="Another \`test\` matrix leg also failed on this commit (consistent failure or build break), separately from the flake below. That failure, not the flake, is what makes the overall workflow conclude failure and triggers \`automatic-revert.yaml\` to propose a revert PR. Deflake or quarantine the flaky tests below regardless."
+            DISPOSITION="A \`test\` job leg also failed on this commit (consistent failure, build break, or doctest failure), separately from the flake below. That failure, not the flake, is what makes the overall workflow conclude failure and triggers \`automatic-revert.yaml\` to propose a revert PR. Deflake or quarantine the flaky tests below regardless."
           elif [ "$ISA_MATRIX_RESULT" = "failure" ]; then
             DISPOSITION="The \`isa-matrix\` job also failed on this commit, separately from the flake below (it does not retry -- any ISA-level failure is treated as a real break). That failure, not the flake, is what makes the overall workflow conclude failure and triggers \`automatic-revert.yaml\` to propose a revert PR. Deflake or quarantine the flaky tests below regardless."
           else
