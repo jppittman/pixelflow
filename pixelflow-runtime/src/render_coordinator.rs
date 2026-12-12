@@ -559,7 +559,7 @@ mod tests {
         assert_requests_window(next);
         coord.request_sent();
 
-        // Driver accepts frame 1 for async presentation, WITHOUT calling `keeper.rest` yet!
+        // Driver accepts frame 1 for presentation, before `keeper.rest` returns it.
         let crate::display::window_keeper::Presented::Blit(in_flight_a) =
             keeper.presented(presenting_a)
         else {

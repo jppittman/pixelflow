@@ -84,11 +84,6 @@ impl<Ops: PlatformOps> Actor<DisplayData, DisplayControl, DisplayMgmt> for Platf
         // The one identity check the pull protocol keeps (§8): binding the kernel to the frame
         // makes the pixels right for *that buffer*, which cannot make an old-sized buffer right
         // for a window that has since changed shape.
-        //
-        // Platform ops dispatch `Present` asynchronously onto their presentation worker and
-        // return without blocking, so `flush()` immediately grants the spare resting buffer if
-        // a request is already waiting. Completed buffers return via `DriverEmit::Blitted` in
-        // subsequent `handle_os` (or other handler) steps and are recycled by `keeper.rest`.
         let result = match self.keeper.presented(window) {
             Presented::Blit(window) => self
                 .ops

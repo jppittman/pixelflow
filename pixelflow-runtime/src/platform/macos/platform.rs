@@ -54,48 +54,30 @@ impl MetalOps {
             window_map: HashMap::new(),
         })
     }
-
-    /// Drain any buffers whose off-thread Metal presentation has completed.
-    fn drain_blitted(&mut self, out: &mut DriverOut) -> bool {
-        let mut drained = false;
-        for win in self.windows.values() {
-            while let Some(returned) = win.try_recv_blitted() {
-                out.blitted(returned);
-                drained = true;
-            }
-        }
-        drained
-    }
 }
 
 impl PlatformOps for MetalOps {
     fn handle_data(&mut self, msg: DisplayData, out: &mut DriverOut) -> HandlerResult {
-        self.drain_blitted(out);
         match msg {
-            DisplayData::Present { window } => {
-                log::trace!("MetalOps: Enqueuing async frame for window {:?}", window.id);
+            DisplayData::Present { mut window } => {
+                log::trace!("MetalOps: Presenting frame for window {:?}", window.id);
+                // Present to the native window, get back the frame
                 if let Some(win) = self.windows.get_mut(&window.id) {
-                    if let Err(returned) = win.present_async(window) {
-                        log::warn!(
-                            "MetalOps: Presenter disconnected for {:?}, returning buffer",
-                            returned.id
-                        );
-                        out.blitted(returned);
-                    }
+                    // Present returns the frame after blitting
+                    window.frame = win.present(window.frame);
                 } else {
                     log::warn!(
                         "MetalOps: Window {:?} not found, returning window without presenting",
                         window.id
                     );
-                    out.blitted(window);
                 }
+                out.blitted(window);
             }
         }
         Ok(())
     }
 
     fn handle_control(&mut self, msg: DisplayControl, out: &mut DriverOut) -> HandlerResult {
-        self.drain_blitted(out);
         match msg {
             DisplayControl::SetTitle { id, title } => {
                 if let Some(win) = self.windows.get_mut(&id) {
@@ -157,7 +139,6 @@ impl PlatformOps for MetalOps {
     }
 
     fn handle_management(&mut self, msg: DisplayMgmt, out: &mut DriverOut) -> HandlerResult {
-        self.drain_blitted(out);
         match msg {
             DisplayMgmt::Create { settings } => {
                 match MacWindow::new(settings) {
@@ -213,30 +194,30 @@ impl PlatformOps for MetalOps {
         status: SystemStatus,
         out: &mut DriverOut,
     ) -> Result<ActorStatus, HandlerError> {
-        let mut drained_blits = self.drain_blitted(out);
-
         // Logic for event loop interaction
-        // The CocoaWaker posts an NSEvent when messages arrive or when the Metal
-        // presenter thread returns a blitted buffer, so distantFuture is safe.
+        // The CocoaWaker posts an NSEvent when messages arrive, so distantFuture is safe.
         unsafe {
-            // Only the FIRST wait may block (when the scheduler says Idle and no
-            // blitted buffers are already waiting to recycle).
+            // Only the FIRST wait may block (when the scheduler says Idle).
             // Everything already queued is then drained without blocking:
             // a handle_os pass must empty the NSEvent queue, or wake events pile
             // up ahead of real input and a KeyDown can sit behind an
             // unbounded backlog (the "can't Ctrl-C out of `yes`" wedge).
             // This mirrors LinuxOps::handle_os's `while XPending > 0` drain.
-            let distant_past: sys::Id = {
-                let cls = sys::class(b"NSDate\0");
-                sys::send(cls, sys::sel(b"distantPast\0"))
-            };
             let first_until_date: sys::Id = match status {
-                SystemStatus::Idle if !drained_blits => {
+                SystemStatus::Idle => {
                     // Block until an event arrives (waker will post NSEvent when messages come)
                     let cls = sys::class(b"NSDate\0");
                     sys::send(cls, sys::sel(b"distantFuture\0"))
                 }
-                _ => distant_past,
+                SystemStatus::Busy => {
+                    // Immediate return
+                    let cls = sys::class(b"NSDate\0");
+                    sys::send(cls, sys::sel(b"distantPast\0"))
+                }
+            };
+            let distant_past: sys::Id = {
+                let cls = sys::class(b"NSDate\0");
+                sys::send(cls, sys::sel(b"distantPast\0"))
             };
 
             let mode = cocoa::make_nsstring("kCFRunLoopDefaultMode");
@@ -362,13 +343,10 @@ impl PlatformOps for MetalOps {
                 }
             }
 
-            // Drain any buffers whose completion woke the Cocoa event loop.
-            drained_blits |= self.drain_blitted(out);
-
             // Busy after real work so the scheduler re-drains its lanes before
             // blocking on the doorbell (a dequeued wake event usually means
             // messages are waiting).
-            Ok(if processed_any || drained_blits {
+            Ok(if processed_any {
                 ActorStatus::Busy
             } else {
                 ActorStatus::Idle
@@ -379,10 +357,6 @@ impl PlatformOps for MetalOps {
 
 impl Drop for MetalOps {
     fn drop(&mut self) {
-        // Drop all windows (joining Metal presenter threads and releasing retained
-        // CAMetalLayer references) before terminating NSApplication.
-        self.windows.clear();
-        self.window_map.clear();
         unsafe {
             // [NSApp terminate:nil]
             sys::send_1::<(), sys::Id>(self.app.0, sys::sel(b"terminate:\0"), std::ptr::null_mut());

@@ -3,417 +3,22 @@
 //! Encapsulates X11 window creation, drawing, and state management.
 
 use crate::api::public::{CursorIcon, WindowDescriptor};
-use crate::display::messages::Window;
 use crate::error::RuntimeError;
 use crate::input::Selection;
-use crate::platform::waker::{EventLoopWaker, X11Waker};
-use log::{error, info, warn};
+use crate::platform::waker::X11Waker;
+use log::info;
 use pixelflow_graphics::render::color::Bgra8;
 use pixelflow_graphics::render::Frame;
-use std::ffi::{c_void, CStr, CString};
+use std::ffi::{CStr, CString};
 use std::mem;
 use std::os::raw::{c_char, c_int};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
-use std::thread::{self, JoinHandle};
-use x11::{xlib, xshm};
+use x11::xlib;
 
 // Standard X11 cursor font constants (from X11/cursorfont.h)
 const XC_ARROW: u32 = 2;
 const XC_HAND2: u32 = 60;
 const XC_XTERM: u32 = 152;
-
-/// Controls whether the Linux X11 presenter attempts MIT-SHM (`XShmPutImage`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ShmMode {
-    /// Probe MIT-SHM at startup and fall back to `XPutImage` if unavailable or attach fails.
-    #[default]
-    Auto,
-    /// Always use `XPutImage` (used for fallback testing and baseline comparisons).
-    Disabled,
-}
-
-static SHM_ATTACH_LOCK: Mutex<()> = Mutex::new(());
-static SHM_ATTACH_FAILED: AtomicBool = AtomicBool::new(false);
-
-unsafe extern "C" fn shm_error_handler(
-    _display: *mut xlib::Display,
-    _event: *mut xlib::XErrorEvent,
-) -> c_int {
-    SHM_ATTACH_FAILED.store(true, Ordering::SeqCst);
-    0
-}
-
-/// Owns a SysV shared-memory segment attached to an X11 display via MIT-SHM.
-///
-/// `shminfo` is boxed so its address remains stable after `ShmBuffer` moves:
-/// `XShmCreateImage` stores the `XShmSegmentInfo*` pointer inside `XImage::obdata`
-/// and `XShmPutImage` dereferences it on every blit.
-///
-/// Must be dropped while `display` is still open.
-struct ShmBuffer {
-    display: *mut xlib::Display,
-    image: *mut xlib::XImage,
-    shminfo: Box<xshm::XShmSegmentInfo>,
-    width: u32,
-    height: u32,
-}
-
-impl ShmBuffer {
-    unsafe fn new(
-        display: *mut xlib::Display,
-        visual: *mut xlib::Visual,
-        depth: u32,
-        width: u32,
-        height: u32,
-    ) -> Option<Self> {
-        let mut shminfo = Box::new(mem::zeroed::<xshm::XShmSegmentInfo>());
-        let image = xshm::XShmCreateImage(
-            display,
-            visual,
-            depth,
-            xlib::ZPixmap,
-            ptr::null_mut(),
-            &mut *shminfo,
-            width,
-            height,
-        );
-        if image.is_null() {
-            return None;
-        }
-
-        let size = ((*image).bytes_per_line as usize).checked_mul((*image).height as usize)?;
-        if size == 0 {
-            xlib::XDestroyImage(image);
-            return None;
-        }
-
-        let shmid = libc::shmget(libc::IPC_PRIVATE, size, libc::IPC_CREAT | 0o600);
-        if shmid < 0 {
-            xlib::XDestroyImage(image);
-            return None;
-        }
-
-        let shmaddr = libc::shmat(shmid, ptr::null(), 0);
-        if shmaddr == (-1isize) as *mut c_void {
-            libc::shmctl(shmid, libc::IPC_RMID, ptr::null_mut());
-            xlib::XDestroyImage(image);
-            return None;
-        }
-
-        shminfo.shmid = shmid;
-        shminfo.shmaddr = shmaddr as *mut c_char;
-        shminfo.readOnly = xlib::False;
-        (*image).data = shminfo.shmaddr;
-
-        // Trap X errors during XShmAttach (e.g. remote X11 forwarding advertising MIT-SHM
-        // without local shared memory access) so we fall back cleanly instead of aborting.
-        let attached = {
-            let _guard = SHM_ATTACH_LOCK.lock().expect("SHM_ATTACH_LOCK poisoned");
-            SHM_ATTACH_FAILED.store(false, Ordering::SeqCst);
-            let prev_handler = xlib::XSetErrorHandler(Some(shm_error_handler));
-            let status = xshm::XShmAttach(display, &mut *shminfo);
-            xlib::XSync(display, xlib::False);
-            xlib::XSetErrorHandler(prev_handler);
-            status != 0 && !SHM_ATTACH_FAILED.load(Ordering::SeqCst)
-        };
-
-        if !attached {
-            (*image).data = ptr::null_mut();
-            xlib::XDestroyImage(image);
-            libc::shmdt(shminfo.shmaddr as *const c_void);
-            libc::shmctl(shminfo.shmid, libc::IPC_RMID, ptr::null_mut());
-            return None;
-        }
-
-        Some(Self {
-            display,
-            image,
-            shminfo,
-            width,
-            height,
-        })
-    }
-
-    unsafe fn blit(&mut self, window: xlib::Window, gc: xlib::GC, frame: &Frame<Bgra8>) {
-        let src = frame.as_bytes().as_ptr();
-        let dst = self.shminfo.shmaddr as *mut u8;
-        let row_bytes = frame.width * 4;
-        let stride = (*self.image).bytes_per_line as usize;
-
-        if stride == row_bytes {
-            ptr::copy_nonoverlapping(src, dst, row_bytes * frame.height);
-        } else {
-            for y in 0..frame.height {
-                ptr::copy_nonoverlapping(src.add(y * row_bytes), dst.add(y * stride), row_bytes);
-            }
-        }
-
-        xshm::XShmPutImage(
-            self.display,
-            window,
-            gc,
-            self.image,
-            0,
-            0,
-            0,
-            0,
-            frame.width as u32,
-            frame.height as u32,
-            xlib::False,
-        );
-        // Wait for the X server to finish reading the shared segment before the next
-        // frame overwrites it. This runs on the dedicated presenter thread so neither
-        // rendering nor input polling blocks.
-        xlib::XSync(self.display, xlib::False);
-    }
-}
-
-impl Drop for ShmBuffer {
-    fn drop(&mut self) {
-        unsafe {
-            xshm::XShmDetach(self.display, &mut *self.shminfo);
-            xlib::XSync(self.display, xlib::False);
-            (*self.image).data = ptr::null_mut();
-            xlib::XDestroyImage(self.image);
-            libc::shmdt(self.shminfo.shmaddr as *const c_void);
-            libc::shmctl(self.shminfo.shmid, libc::IPC_RMID, ptr::null_mut());
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct X11BlitTarget {
-    display: *mut xlib::Display,
-    window: xlib::Window,
-    gc: xlib::GC,
-    visual: *mut xlib::Visual,
-    depth: u32,
-}
-
-unsafe fn put_image_fallback(
-    target: X11BlitTarget,
-    frame: &Frame<Bgra8>,
-) -> Result<(), RuntimeError> {
-    let data_ptr = frame.data.as_ptr() as *mut i8;
-    let image = xlib::XCreateImage(
-        target.display,
-        target.visual,
-        target.depth,
-        xlib::ZPixmap,
-        0,
-        data_ptr,
-        frame.width as u32,
-        frame.height as u32,
-        32,
-        0,
-    );
-    if image.is_null() {
-        return Err(RuntimeError::XCreateImageFailed);
-    }
-
-    xlib::XPutImage(
-        target.display,
-        target.window,
-        target.gc,
-        image,
-        0,
-        0,
-        0,
-        0,
-        frame.width as u32,
-        frame.height as u32,
-    );
-
-    // Detach data to prevent XDestroyImage from freeing Rust memory.
-    (*image).data = ptr::null_mut();
-    xlib::XDestroyImage(image);
-    xlib::XFlush(target.display);
-    Ok(())
-}
-
-struct PresenterWorkerArgs {
-    window_xid: xlib::Window,
-    waker: X11Waker,
-    shm_mode: ShmMode,
-    work_rx: mpsc::Receiver<Window>,
-    done_tx: mpsc::Sender<Window>,
-    shm_active: Arc<AtomicBool>,
-}
-
-/// Dedicated off-thread X11 presenter with its own X11 display connection.
-///
-/// Uses MIT-SHM (`XShmPutImage`) when available and falls back to `XPutImage`
-/// otherwise. Dropping this presenter closes the work channel and joins the
-/// worker thread deterministically so all SHM segments and X11 resources are
-/// released before the target window is destroyed.
-pub(crate) struct X11Presenter {
-    work_tx: Option<mpsc::Sender<Window>>,
-    done_rx: mpsc::Receiver<Window>,
-    thread: Option<JoinHandle<()>>,
-    shm_active: Arc<AtomicBool>,
-}
-
-impl X11Presenter {
-    fn new(window_xid: xlib::Window, waker: X11Waker, shm_mode: ShmMode) -> Self {
-        let (work_tx, work_rx) = mpsc::channel::<Window>();
-        let (done_tx, done_rx) = mpsc::channel::<Window>();
-        let shm_active = Arc::new(AtomicBool::new(false));
-        let shm_active_worker = Arc::clone(&shm_active);
-
-        let args = PresenterWorkerArgs {
-            window_xid,
-            waker,
-            shm_mode,
-            work_rx,
-            done_tx,
-            shm_active: shm_active_worker,
-        };
-
-        let thread = thread::Builder::new()
-            .name("x11-presenter".to_string())
-            .spawn(move || presenter_thread_loop(args))
-            .expect("failed to spawn x11-presenter thread");
-
-        Self {
-            work_tx: Some(work_tx),
-            done_rx,
-            thread: Some(thread),
-            shm_active,
-        }
-    }
-
-    /// Enqueue a window buffer for asynchronous presentation.
-    ///
-    /// Returns `Err(window)` if the presenter worker is no longer running.
-    fn submit(&self, window: Window) -> Result<(), Window> {
-        let Some(tx) = &self.work_tx else {
-            return Err(window);
-        };
-        tx.send(window).map_err(|err| err.0)
-    }
-
-    /// Non-blocking drain of the next blitted window buffer returned by the worker.
-    fn try_recv_blitted(&self) -> Option<Window> {
-        self.done_rx.try_recv().ok()
-    }
-
-    /// Whether MIT-SHM is currently active on the presenter thread.
-    #[must_use]
-    pub(crate) fn is_shm_active(&self) -> bool {
-        self.shm_active.load(Ordering::Relaxed)
-    }
-}
-
-impl Drop for X11Presenter {
-    fn drop(&mut self) {
-        // Closing the channel signals the presenter loop to exit and clean up SHM + Display.
-        drop(self.work_tx.take());
-        if let Some(handle) = self.thread.take() {
-            if let Err(err) = handle.join() {
-                error!("X11Presenter thread panicked during shutdown: {:?}", err);
-            }
-        }
-    }
-}
-
-fn presenter_thread_loop(args: PresenterWorkerArgs) {
-    let PresenterWorkerArgs {
-        window_xid,
-        waker,
-        shm_mode,
-        work_rx,
-        done_tx,
-        shm_active,
-    } = args;
-
-    unsafe {
-        let display = xlib::XOpenDisplay(ptr::null());
-        if display.is_null() {
-            error!("X11Presenter: failed to open dedicated X11 display connection");
-            while let Ok(window) = work_rx.recv() {
-                if done_tx.send(window).is_err() {
-                    break;
-                }
-                if let Err(err) = waker.wake() {
-                    warn!("X11Presenter: wake failed: {}", err);
-                }
-            }
-            return;
-        }
-
-        let screen = xlib::XDefaultScreen(display);
-        let depth = xlib::XDefaultDepth(display, screen) as u32;
-        let visual = xlib::XDefaultVisual(display, screen);
-        let gc = xlib::XCreateGC(display, window_xid, 0, ptr::null_mut());
-        let target = X11BlitTarget {
-            display,
-            window: window_xid,
-            gc,
-            visual,
-            depth,
-        };
-
-        let mut shm_enabled =
-            matches!(shm_mode, ShmMode::Auto) && xshm::XShmQueryExtension(display) != 0;
-        if shm_enabled {
-            info!("X11Presenter: MIT-SHM extension detected");
-        } else {
-            info!("X11Presenter: using XPutImage fallback (MIT-SHM unavailable or disabled)");
-        }
-
-        let mut shm_buf: Option<ShmBuffer> = None;
-
-        while let Ok(window) = work_rx.recv() {
-            let w = window.frame.width as u32;
-            let h = window.frame.height as u32;
-
-            if shm_enabled {
-                let needs_realloc = shm_buf
-                    .as_ref()
-                    .is_none_or(|buf| buf.width != w || buf.height != h);
-                if needs_realloc {
-                    // Drop the old segment before allocating the replacement.
-                    shm_buf = None;
-                    match ShmBuffer::new(display, visual, depth, w, h) {
-                        Some(buf) => {
-                            shm_buf = Some(buf);
-                            shm_active.store(true, Ordering::Relaxed);
-                        }
-                        None => {
-                            warn!(
-                                "X11Presenter: MIT-SHM allocation/attach failed for {}x{}; \
-                                 falling back to XPutImage",
-                                w, h
-                            );
-                            shm_enabled = false;
-                            shm_active.store(false, Ordering::Relaxed);
-                        }
-                    }
-                }
-            }
-
-            if let Some(buf) = &mut shm_buf {
-                buf.blit(window_xid, gc, &window.frame);
-            } else if let Err(err) = put_image_fallback(target, &window.frame) {
-                error!("X11Presenter: XPutImage failed: {:?}", err);
-            }
-
-            if done_tx.send(window).is_err() {
-                break;
-            }
-            if let Err(err) = waker.wake() {
-                warn!("X11Presenter: wake failed: {}", err);
-            }
-        }
-
-        // Deterministic teardown: detach and free SHM segment BEFORE closing display.
-        drop(shm_buf);
-        xlib::XFreeGC(display, gc);
-        xlib::XCloseDisplay(display);
-    }
-}
 
 #[derive(Debug, Clone, Copy)]
 pub struct SelectionAtoms {
@@ -458,8 +63,6 @@ pub struct X11Window {
     pub clipboard_data: String,
     /// What this window offers as PRIMARY, while it owns it.
     pub primary_data: String,
-    /// Dedicated background presenter thread (dropped BEFORE XDestroyWindow).
-    presenter: Option<X11Presenter>,
 }
 
 // SAFETY: X11 pointers are safe to share across threads if XInitThreads() is called.
@@ -468,14 +71,6 @@ unsafe impl Send for X11Window {}
 
 impl X11Window {
     pub fn new(settings: &WindowDescriptor, waker: &X11Waker) -> Result<Self, RuntimeError> {
-        Self::new_with_shm_mode(settings, waker, ShmMode::Auto)
-    }
-
-    pub fn new_with_shm_mode(
-        settings: &WindowDescriptor,
-        waker: &X11Waker,
-        shm_mode: ShmMode,
-    ) -> Result<Self, RuntimeError> {
         unsafe {
             if xlib::XInitThreads() == 0 {
                 return Err(RuntimeError::XInitThreadsFailed);
@@ -534,10 +129,9 @@ impl X11Window {
             xlib::XSetForeground(display, gc, white);
             xlib::XSetBackground(display, gc, black);
 
-            // Map and Sync so the window XID is live on the X server before the dedicated
-            // presenter thread opens its second display connection and creates a GC for it.
+            // Map and Flush
             xlib::XMapWindow(display, window);
-            xlib::XSync(display, xlib::False);
+            xlib::XFlush(display);
 
             // XRM Database for DPI
             xlib::XrmInitialize();
@@ -547,8 +141,6 @@ impl X11Window {
             } else {
                 Some(xlib::XrmGetStringDatabase(resource_string))
             };
-
-            let presenter = X11Presenter::new(window, waker.clone(), shm_mode);
 
             let mut win = Self {
                 display,
@@ -564,7 +156,6 @@ impl X11Window {
                 scale_factor: 1.0,
                 clipboard_data: String::new(),
                 primary_data: String::new(),
-                presenter: Some(presenter),
             };
 
             win.scale_factor = win.query_scale_factor();
@@ -603,47 +194,48 @@ impl X11Window {
         }
     }
 
-    /// Enqueue a rendered window buffer for off-thread presentation.
-    ///
-    /// Returns immediately without blocking the OS event thread. The buffer is
-    /// returned via [`try_recv_blitted`](Self::try_recv_blitted) once blitted.
-    pub fn present_async(&mut self, window: Window) -> Result<(), Window> {
-        let Some(presenter) = &self.presenter else {
-            return Err(window);
-        };
-        presenter.submit(window)
-    }
-
-    /// Non-blocking drain of a blitted window buffer returned by the presenter thread.
-    #[must_use]
-    pub fn try_recv_blitted(&self) -> Option<Window> {
-        self.presenter.as_ref()?.try_recv_blitted()
-    }
-
-    /// Whether the presenter thread is currently using MIT-SHM.
-    #[must_use]
-    pub fn is_shm_active(&self) -> bool {
-        self.presenter
-            .as_ref()
-            .is_some_and(X11Presenter::is_shm_active)
-    }
-
-    /// Synchronous `XPutImage` presentation on the event display connection.
-    ///
-    /// Retained for baseline comparisons and direct unit testing; normal runtime
-    /// presentation uses [`present_async`](Self::present_async).
     pub fn present(&mut self, frame: Frame<Bgra8>) -> (Frame<Bgra8>, Result<(), RuntimeError>) {
-        let result = unsafe {
-            let target = X11BlitTarget {
-                display: self.display,
-                window: self.window,
-                gc: self.gc,
-                visual: xlib::XDefaultVisual(self.display, self.screen),
-                depth: xlib::XDefaultDepth(self.display, self.screen) as u32,
-            };
-            put_image_fallback(target, &frame)
-        };
-        (frame, result)
+        unsafe {
+            let depth = xlib::XDefaultDepth(self.display, self.screen);
+            let visual = xlib::XDefaultVisual(self.display, self.screen);
+            let data_ptr = frame.data.as_ptr() as *mut i8;
+
+            let image = xlib::XCreateImage(
+                self.display,
+                visual,
+                depth as u32,
+                xlib::ZPixmap,
+                0,
+                data_ptr,
+                frame.width as u32,
+                frame.height as u32,
+                32,
+                0,
+            );
+
+            if image.is_null() {
+                return (frame, Err(RuntimeError::XCreateImageFailed));
+            }
+
+            xlib::XPutImage(
+                self.display,
+                self.window,
+                self.gc,
+                image,
+                0,
+                0,
+                0,
+                0,
+                frame.width as u32,
+                frame.height as u32,
+            );
+
+            // Detach data to prevent XDestroyImage from freeing Rust memory
+            (*image).data = ptr::null_mut();
+            xlib::XDestroyImage(image);
+            xlib::XFlush(self.display);
+        }
+        (frame, Ok(()))
     }
 
     pub fn set_title(&self, title: &str) {
@@ -795,12 +387,7 @@ impl X11Window {
 
 impl Drop for X11Window {
     fn drop(&mut self) {
-        // Shut down and join the presenter thread FIRST so all SHM segments are
-        // detached/removed and the presenter display connection is closed before
-        // we destroy the X11 window below (prevents BadWindow races).
-        drop(self.presenter.take());
-
-        // Clear waker - prevents BadWindow errors from XSendEvent
+        // Clear waker first - prevents BadWindow errors from XSendEvent
         // after we destroy the window below.
         if let Some(w) = super::platform::SHARED_WAKER.get() {
             w.clear_target()

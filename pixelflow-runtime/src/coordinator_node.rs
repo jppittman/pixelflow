@@ -461,9 +461,9 @@ mod node_tests {
         /// Sizes actually blitted — excluding superseded buffers, which never reach a screen.
         blitted: Vec<Size>,
         /// When true, `Present` holds buffers in `presenting` instead of resting them immediately,
-        /// simulating an asynchronous off-thread presenter.
+        /// modeling a buffer that has not yet returned from presentation.
         delay_present: bool,
-        /// Buffers currently in-flight on the simulated async presenter.
+        /// Buffers currently in-flight in presentation.
         presenting: VecDeque<Window>,
     }
 
@@ -930,10 +930,10 @@ mod node_tests {
         assert_eq!(rig.blitted(), vec![(100, 100)]);
     }
 
-    /// With double buffering and asynchronous presentation, completing frame N emits `Present`
-    /// and immediately asks for the spare buffer: frame N+1 starts rendering while frame N has
-    /// not yet returned from presentation. Only when both buffers are busy (frame N presenting,
-    /// frame N+1 presenting) does frame N+2 wait until frame N finishes blitting.
+    /// With a double-buffered `WindowKeeper`, completing frame N emits `Present` and immediately
+    /// asks for the spare buffer: frame N+1 starts rendering while frame N has not yet returned
+    /// from presentation. Only when both buffers are busy (frame N presenting, frame N+1
+    /// presenting) does frame N+2 wait until frame N finishes blitting.
     #[test]
     fn frame_n_plus_1_starts_rendering_while_frame_n_is_in_flight_in_presentation() {
         let mut rig = Rig::new();
@@ -948,12 +948,12 @@ mod node_tests {
         rig.app_frame();
         assert!(rig.render_requests().is_empty());
 
-        // Frame 1 finishes rendering and enters async presentation (not yet blitted/returned).
+        // Frame 1 finishes rendering and enters presentation (not yet blitted/returned).
         rig.complete_render();
         assert_eq!(
             rig.driver_spy.presenting.len(),
             1,
-            "frame 1 is still in-flight on the presenter"
+            "frame 1 is still in-flight in presentation"
         );
         assert!(
             rig.blitted().is_empty(),

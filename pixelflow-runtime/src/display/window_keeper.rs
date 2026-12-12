@@ -21,8 +21,11 @@ use std::collections::VecDeque;
 
 /// Number of framebuffers kept per current generation (double buffering).
 ///
-/// Two buffers allow the rasterizer to draw frame N+1 into the spare buffer
-/// while the presentation worker uploads frame N off the event thread, keeping
+/// Two buffers overlap rendering with presentation on the existing actor
+/// topology: `CoordinatorNode::flush` sends `Present` (Data lane) and
+/// `RequestWindow` (Management lane) together, and the scheduler drains
+/// Management before Data. The spare buffer is therefore granted to the
+/// renderer before the platform thread starts blitting frame N, keeping
 /// steady-state memory bounded to 2x a single framebuffer.
 pub const BUFFER_POOL_SIZE: usize = 2;
 
@@ -138,10 +141,9 @@ impl WindowKeeper {
 
     /// Put a buffer back at rest after it has been blitted.
     pub fn rest(&mut self, window: Window) {
-        // A resize can land between `presented` and here (including while an async presenter
-        // thread is blitting), in which case this buffer is already superseded and `resting`
-        // holds the new generation's buffers. Restoring it would put a wrong-sized buffer back
-        // into circulation.
+        // A resize can land between `presented` and here, in which case this buffer is already
+        // superseded and `resting` holds the new generation's buffers. Restoring it would put a
+        // wrong-sized buffer back into circulation.
         if window.generation != self.generation {
             return;
         }
@@ -253,9 +255,9 @@ mod tests {
 
     #[test]
     fn a_resize_between_presentation_and_rest_does_not_restore_either_old_buffer() {
-        // `presented` and `rest` are two steps because the blit in between is platform-specific
-        // and asynchronous, and a resize can land in that gap. Putting blitted old buffers back
-        // unconditionally would pollute or overwrite the new generation's pool.
+        // `presented` and `rest` are two steps because the blit in between is platform-specific,
+        // and a resize can land in that gap. Putting blitted old buffers back unconditionally
+        // would pollute or overwrite the new generation's pool.
         let mut keeper = WindowKeeper::new();
         keeper.surface_changed(flat(4, 4));
         let old1 = ask(&mut keeper).expect("first buffer is resting");
