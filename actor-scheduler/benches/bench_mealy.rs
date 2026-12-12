@@ -18,7 +18,6 @@ use actor_scheduler::{
     Actor, ActorScheduler, ActorStatus, HandlerError, HandlerResult, Message, SystemStatus,
 };
 use criterion::{BenchmarkId, Criterion, black_box, criterion_group, criterion_main};
-use std::convert::Infallible;
 
 const MESSAGES: [usize; 3] = [1_000, 10_000, 100_000];
 
@@ -99,8 +98,8 @@ impl Wiring for AppWiring {
 }
 
 impl Transducer for SteppingActor {
-    type Control = Infallible;
-    type Management = Infallible;
+    type Control = !;
+    type Management = !;
     type Data = u8;
     type Out = AppOut;
 
@@ -226,8 +225,8 @@ impl Wiring for ForwardWiring {
 }
 
 impl Transducer for ForwardStep {
-    type Control = Infallible;
-    type Management = Infallible;
+    type Control = !;
+    type Management = !;
     type Data = u8;
     type Out = Option<u8>;
 

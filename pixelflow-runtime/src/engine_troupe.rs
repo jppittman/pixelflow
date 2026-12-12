@@ -25,7 +25,6 @@ use actor_scheduler::{
     TroupeActor,
 };
 use pixelflow_graphics::render::renderer::{RenderResponse, RendererActor, RendererHandle};
-use std::convert::Infallible;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Duration;
@@ -39,7 +38,7 @@ pub struct EngineHandler {
     /// A handle to the green host itself, for the shutdown cascade — sending it
     /// `Message::Shutdown` stops both green nodes it hosts (vsync and the render coordinator)
     /// along with everything else the host owns.
-    vsync_host: Option<ActorHandle<Infallible, Infallible, Infallible>>,
+    vsync_host: Option<ActorHandle<!, !, !>>,
     /// The render coordinator's data lane (`coordinator_node.rs`): window grants, scene
     /// submissions, and advance nudges, relayed from the driver/app/vsync edges below. `None`
     /// until `EngineControl::GreenReady` arrives.
@@ -50,7 +49,7 @@ pub struct EngineHandler {
     /// green host, via the free `spawn_renderer` function; kept only for the shutdown
     /// cascade — the renderer's own live handle belongs to the coordinator's wiring now, see
     /// `GreenReadyBundle`'s doc).
-    renderer_forwarder: Option<ActorHandle<Infallible, Infallible, Infallible>>,
+    renderer_forwarder: Option<ActorHandle<!, !, !>>,
     /// Handle to the application (for event forwarding).
     app_handle: Option<Arc<dyn Application + Send + Sync>>,
     /// The pure mediator: decides what to do with each message and returns it as an
@@ -175,26 +174,26 @@ struct RasterizerForwarder {
     /// (and the OS thread underneath it) actually exits instead of parking on an empty
     /// doorbell forever. `Quit`/`AppManagement::Quit`/`CloseRequested` also send `Shutdown`
     /// here directly; this is the fallback for whichever signal arrives second.
-    self_handle: Option<ActorHandle<Infallible, Infallible, Infallible>>,
+    self_handle: Option<ActorHandle<!, !, !>>,
 }
 
 impl ActorTypes for RasterizerForwarder {
-    type Data = Infallible;
-    type Control = Infallible;
-    type Management = Infallible;
+    type Data = !;
+    type Control = !;
+    type Management = !;
 }
 
-impl Actor<Infallible, Infallible, Infallible> for RasterizerForwarder {
-    fn handle_data(&mut self, msg: Infallible) -> HandlerResult {
-        match msg {}
+impl Actor<!, !, !> for RasterizerForwarder {
+    fn handle_data(&mut self, msg: !) -> HandlerResult {
+        msg
     }
 
-    fn handle_control(&mut self, msg: Infallible) -> HandlerResult {
-        match msg {}
+    fn handle_control(&mut self, msg: !) -> HandlerResult {
+        msg
     }
 
-    fn handle_management(&mut self, msg: Infallible) -> HandlerResult {
-        match msg {}
+    fn handle_management(&mut self, msg: !) -> HandlerResult {
+        msg
     }
 
     fn handle_os(&mut self, _status: SystemStatus) -> Result<ActorStatus, HandlerError> {
@@ -375,7 +374,7 @@ fn spawn_renderer(
     coordinator: GreenSender<RenderResponse<PlatformPixel, WindowMeta>>,
 ) -> (
     RendererHandle<PlatformPixel, WindowMeta>,
-    ActorHandle<Infallible, Infallible, Infallible>,
+    ActorHandle<!, !, !>,
 ) {
     // Step 1: Spawn renderer with setup handle
     let (setup_handle, _rasterizer_thread) =
@@ -388,13 +387,12 @@ fn spawn_renderer(
     // Step 3: Run the forwarder as a real actor rather than a bare thread — it is addressable (a
     // real Shutdown on the Quit paths, not an implicit exit whenever the renderer happens to
     // drop its sender), managed the same way the rest of the troupe is. Its lanes are
-    // `Infallible`: nothing but `Shutdown` and the doorbell ever reaches it, so
+    // `!`: nothing but `Shutdown` and the doorbell ever reaches it, so
     // `data_buffer_size` of 1 is a formality.
     let mut builder = ActorBuilder::new(1, None);
     let self_handle = builder.add_producer();
     let forwarder_handle = builder.add_producer();
-    let mut forwarder_scheduler: ActorScheduler<Infallible, Infallible, Infallible> =
-        builder.build();
+    let mut forwarder_scheduler: ActorScheduler<!, !, !> = builder.build();
     let mut forwarder = RasterizerForwarder {
         response_rx,
         coordinator,
@@ -406,7 +404,7 @@ fn spawn_renderer(
             forwarder_scheduler.run(&mut forwarder);
         })
         .expect("failed to spawn renderer forwarder thread");
-    // The scheduler blocks on its doorbell until woken; with `Infallible` lanes there is no
+    // The scheduler blocks on its doorbell until woken; with `!` lanes there is no
     // message to send, so ring the doorbell directly to start the loop.
     forwarder_handle.waker().wake();
 
@@ -504,12 +502,12 @@ impl Troupe {
 
         // ── The green host: vsync AND the render coordinator ────────────────────────────
         //
-        // A host has no lanes of its own (all three types are `Infallible`); work reaches it by
+        // A host has no lanes of its own (all three types are `!`); work reaches it by
         // pushing straight into an adopted node's inbox with a `GreenSender` and ringing the
         // host's doorbell. `host_shutdown` is kept (handed to the engine below, for the shutdown
         // cascade); `host_kick` only lends its `Waker` to the green channels and gives the
         // scheduler its initial kick once the thread is running.
-        let mut host_builder = ActorBuilder::<Infallible, Infallible, Infallible>::new(1, None);
+        let mut host_builder = ActorBuilder::<!, !, !>::new(1, None);
         let host_shutdown = host_builder.add_producer();
         let host_kick = host_builder.add_producer();
         let mut host_sched = host_builder.build();
@@ -704,8 +702,7 @@ mod tests {
             let (driver, _driver_sched) = ActorScheduler::new(LANE_BURST, LANE_BUFFER);
 
             let waker = {
-                let (handle, _sched) =
-                    ActorScheduler::<Infallible, Infallible, Infallible>::new(1, 1);
+                let (handle, _sched) = ActorScheduler::<!, !, !>::new(1, 1);
                 handle.waker()
             };
             let (coordinator_tx, coordinator_rx) = spsc_channel::<CoordinatorData>(capacity);
@@ -928,7 +925,7 @@ mod tests {
         use crate::display::messages::Generation;
 
         let waker = {
-            let (handle, _sched) = ActorScheduler::<Infallible, Infallible, Infallible>::new(1, 1);
+            let (handle, _sched) = ActorScheduler::<!, !, !>::new(1, 1);
             handle.waker()
         };
         let (coordinator_tx, mut coordinator_rx) =
@@ -940,8 +937,7 @@ mod tests {
         let mut builder = ActorBuilder::new(1, None);
         let self_handle = builder.add_producer();
         let starter_handle = builder.add_producer();
-        let mut forwarder_sched: ActorScheduler<Infallible, Infallible, Infallible> =
-            builder.build();
+        let mut forwarder_sched: ActorScheduler<!, !, !> = builder.build();
         let mut forwarder = RasterizerForwarder {
             response_rx,
             coordinator,
@@ -989,7 +985,7 @@ mod tests {
     fn skipped_frame_returns_the_vsync_token() {
         let (driver, _driver_sched) = ActorScheduler::new(LANE_BURST, LANE_BUFFER);
         let waker = {
-            let (handle, _sched) = ActorScheduler::<Infallible, Infallible, Infallible>::new(1, 1);
+            let (handle, _sched) = ActorScheduler::<!, !, !>::new(1, 1);
             handle.waker()
         };
         let (vsync_tx, mut vsync_rx) = spsc_channel::<VsyncCommand>(8);
@@ -1051,15 +1047,15 @@ mod tests {
     }
 
     struct Never;
-    impl Actor<Infallible, Infallible, Infallible> for Never {
-        fn handle_data(&mut self, msg: Infallible) -> HandlerResult {
-            match msg {}
+    impl Actor<!, !, !> for Never {
+        fn handle_data(&mut self, msg: !) -> HandlerResult {
+            msg
         }
-        fn handle_control(&mut self, msg: Infallible) -> HandlerResult {
-            match msg {}
+        fn handle_control(&mut self, msg: !) -> HandlerResult {
+            msg
         }
-        fn handle_management(&mut self, msg: Infallible) -> HandlerResult {
-            match msg {}
+        fn handle_management(&mut self, msg: !) -> HandlerResult {
+            msg
         }
         fn handle_os(&mut self, _status: SystemStatus) -> Result<ActorStatus, HandlerError> {
             Ok(ActorStatus::Idle)
@@ -1085,10 +1081,8 @@ mod tests {
     fn quit_shuts_down_the_driver_and_every_configured_handle() {
         let (driver, mut driver_sched) = ActorScheduler::new(LANE_BURST, LANE_BUFFER);
         let (self_handle, mut self_sched) = ActorScheduler::new(LANE_BURST, LANE_BUFFER);
-        let (vsync_host, mut vsync_sched) =
-            ActorScheduler::<Infallible, Infallible, Infallible>::new(1, 1);
-        let (forwarder, mut forwarder_sched) =
-            ActorScheduler::<Infallible, Infallible, Infallible>::new(1, 1);
+        let (vsync_host, mut vsync_sched) = ActorScheduler::<!, !, !>::new(1, 1);
+        let (forwarder, mut forwarder_sched) = ActorScheduler::<!, !, !>::new(1, 1);
 
         let mut engine = EngineHandler {
             driver,

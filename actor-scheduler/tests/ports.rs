@@ -6,7 +6,6 @@
 use actor_scheduler::mealy::{Flush, Node, Step, Transducer, Wiring};
 use actor_scheduler::spsc::spsc_channel;
 use actor_scheduler::{HandlerError, ports};
-use std::convert::Infallible;
 
 // ────────────────────────────────────────────────────────────────────────────
 // Fan-out to two differently-typed targets — the terminal's echo-and-draw shape
@@ -29,8 +28,8 @@ struct App {
 }
 
 impl Transducer for App {
-    type Control = Infallible;
-    type Management = Infallible;
+    type Control = !;
+    type Management = !;
     type Data = u8;
     type Out = AppOut;
 
@@ -147,8 +146,8 @@ struct Countdown {
 }
 
 impl Transducer for Countdown {
-    type Control = Infallible;
-    type Management = Infallible;
+    type Control = !;
+    type Management = !;
     type Data = u32;
     type Out = CountdownOut;
 
@@ -218,8 +217,8 @@ ports! {
 struct Batcher;
 
 impl Transducer for Batcher {
-    type Control = Infallible;
-    type Management = Infallible;
+    type Control = !;
+    type Management = !;
     type Data = u8;
     type Out = BatcherOut;
 

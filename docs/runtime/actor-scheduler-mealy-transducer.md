@@ -294,7 +294,7 @@ needs); and a `Waker` that outlives its scheduler is harmless, because a wake wi
 receive it is a no-op rather than an error. That is the one place `Waker` deliberately differs
 from `ActorHandle::wake`, which panics on a disconnected doorbell.
 
-This makes the host's own lanes unnecessary: all three of its message types are `Infallible`,
+This makes the host's own lanes unnecessary: all three of its message types are `!`,
 so a host provably has no messages of its own and routes nothing. Work goes straight to the
 actor that will handle it.
 
@@ -511,7 +511,7 @@ Closed by porting `ActorScheduler::handle_wake`'s drain algorithm rather than de
 one, per the direction given at the point this gap was found. `Transducer` now has `Control`/
 `Management`/`Data` associated types (mirroring `ActorTypes`) and three step methods —
 `step_control`/`step_management` default to the silent transition, so a single-lane actor still
-writes one method and two `type X = Infallible;` lines, exactly as `Host` already does for its
+writes one method and two `type X = !;` lines, exactly as `Host` already does for its
 own `Actor` impl. `Node` holds three lanes (`RC`/`RM` default to [`NoLane`], a permanently-
 disconnected stand-in, so every existing call site — `Node::new(actor, data, wiring)` — is
 unchanged) and cycles Control(half) → Management → Control(half) → Data via a `Slot` state

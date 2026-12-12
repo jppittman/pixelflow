@@ -76,12 +76,12 @@ use crate::{ActorStatus, SystemStatus};
 /// Data — the same three lanes and the same priority ordering (Control > Management > Data)
 /// as [`Actor`](crate::Actor)/[`ActorScheduler`](crate::ActorScheduler). Only `step_data` is
 /// required; `step_control` and `step_management` default to the silent transition, so a
-/// single-lane actor writes `type Control = Infallible; type Management = Infallible;` and one
+/// single-lane actor writes `type Control = !; type Management = !;` and one
 /// method, exactly as [`Host`](crate::Host) does.
 pub trait Transducer {
-    /// The control-lane input. Highest priority — set to `Infallible` if unused.
+    /// The control-lane input. Highest priority — set to `!` if unused.
     type Control;
-    /// The management-lane input. Middle priority — set to `Infallible` if unused.
+    /// The management-lane input. Middle priority — set to `!` if unused.
     type Management;
     /// The data-lane input. Lowest priority, and the only lane every actor has.
     type Data;
@@ -1005,7 +1005,6 @@ impl Topology {
 mod tests {
     use super::*;
     use crate::spsc::spsc_channel;
-    use std::convert::Infallible;
 
     // ── An actor that fans out to two differently-typed targets ─────────────
     //
@@ -1046,8 +1045,8 @@ mod tests {
     }
 
     impl Transducer for App {
-        type Control = Infallible;
-        type Management = Infallible;
+        type Control = !;
+        type Management = !;
         type Data = u8;
         type Out = AppOut;
 
@@ -1364,8 +1363,8 @@ mod tests {
             }
         }
         impl Transducer for Boom {
-            type Control = Infallible;
-            type Management = Infallible;
+            type Control = !;
+            type Management = !;
             type Data = u8;
             type Out = Option<u8>;
             fn step_data(&mut self, _: u8) -> Result<Option<u8>, HandlerError> {
@@ -1412,8 +1411,8 @@ mod tests {
     }
 
     impl Transducer for Bridge {
-        type Control = Infallible;
-        type Management = Infallible;
+        type Control = !;
+        type Management = !;
         type Data = u32;
         type Out = BridgeOut;
 
@@ -1536,8 +1535,8 @@ mod tests {
     }
 
     impl Transducer for OsYield {
-        type Control = Infallible;
-        type Management = Infallible;
+        type Control = !;
+        type Management = !;
         type Data = u32;
         type Out = OsYieldOut;
 
@@ -1736,8 +1735,8 @@ mod tests {
         }
 
         impl Transducer for EndlessYield {
-            type Control = Infallible;
-            type Management = Infallible;
+            type Control = !;
+            type Management = !;
             type Data = u32;
             type Out = BridgeOut;
 
@@ -1815,8 +1814,8 @@ mod tests {
         }
 
         impl Transducer for YieldAndBlock {
-            type Control = Infallible;
-            type Management = Infallible;
+            type Control = !;
+            type Management = !;
             type Data = u32;
             type Out = BridgeOut;
 
@@ -1914,8 +1913,8 @@ mod tests {
     }
 
     impl Transducer for Countdown {
-        type Control = Infallible;
-        type Management = Infallible;
+        type Control = !;
+        type Management = !;
         type Data = u32;
         type Out = CountdownOut;
 

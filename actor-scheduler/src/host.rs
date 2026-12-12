@@ -38,8 +38,6 @@
 //! a message the whole length of a pipeline; adopt them backwards and each sweep advances it
 //! by one stage.
 
-use std::convert::Infallible;
-
 use crate::mealy::{Flush, Inbox, Node, Step, Transducer, Wiring};
 use crate::spsc::{SpscReceiver, SpscSender, TrySendError, spsc_channel};
 use crate::{
@@ -92,8 +90,8 @@ pub struct HostOut {
 
 /// An OS-thread actor that owns green actors and advances them a step at a time.
 ///
-/// A host has **no messages of its own**: all three lane types are [`Infallible`], so the
-/// compiler knows its handlers are unreachable and the `match msg {}` bodies below are total.
+/// A host has **no messages of its own**: all three lane types are `!`, so the
+/// compiler knows its handlers are unreachable and `msg` coerces directly to the return type.
 /// Work reaches a hosted actor by being pushed straight into that actor's inbox with a
 /// [`GreenSender`], which then rings the host's doorbell. The host routes nothing; it hosts.
 ///
@@ -315,17 +313,17 @@ impl GreenThread {
     }
 }
 
-impl Actor<Infallible, Infallible, Infallible> for GreenThread {
-    fn handle_data(&mut self, msg: Infallible) -> HandlerResult {
-        match msg {}
+impl Actor<!, !, !> for GreenThread {
+    fn handle_data(&mut self, msg: !) -> HandlerResult {
+        msg
     }
 
-    fn handle_control(&mut self, msg: Infallible) -> HandlerResult {
-        match msg {}
+    fn handle_control(&mut self, msg: !) -> HandlerResult {
+        msg
     }
 
-    fn handle_management(&mut self, msg: Infallible) -> HandlerResult {
-        match msg {}
+    fn handle_management(&mut self, msg: !) -> HandlerResult {
+        msg
     }
 
     fn handle_os(&mut self, _: SystemStatus) -> Result<ActorStatus, HandlerError> {
@@ -352,17 +350,17 @@ impl Actor<Infallible, Infallible, Infallible> for GreenThread {
     }
 }
 
-impl Actor<Infallible, Infallible, Infallible> for Host {
-    fn handle_data(&mut self, msg: Infallible) -> HandlerResult {
-        match msg {}
+impl Actor<!, !, !> for Host {
+    fn handle_data(&mut self, msg: !) -> HandlerResult {
+        msg
     }
 
-    fn handle_control(&mut self, msg: Infallible) -> HandlerResult {
-        match msg {}
+    fn handle_control(&mut self, msg: !) -> HandlerResult {
+        msg
     }
 
-    fn handle_management(&mut self, msg: Infallible) -> HandlerResult {
-        match msg {}
+    fn handle_management(&mut self, msg: !) -> HandlerResult {
+        msg
     }
 
     /// Sweep, and report only whether the thread may sleep.
@@ -378,10 +376,10 @@ impl Actor<Infallible, Infallible, Infallible> for Host {
 impl Transducer for Host {
     /// No control lane: a host has no time-critical input of its own. Shutdown reaches it by
     /// dropping it, and its green actors by their own lanes.
-    type Control = Infallible;
+    type Control = !;
     /// No management lane. Adoption is a direct call on the host, made by whoever built it, not
     /// a message — a host is constructed where it runs.
-    type Management = Infallible;
+    type Management = !;
     type Data = RunSweep;
     type Out = HostOut;
 
@@ -425,8 +423,8 @@ mod tests {
     }
 
     impl Transducer for Forward {
-        type Control = Infallible;
-        type Management = Infallible;
+        type Control = !;
+        type Management = !;
         type Data = u32;
         type Out = Option<u32>;
 
@@ -731,7 +729,7 @@ mod tests {
     fn a_green_send_wakes_a_wired_host_too() {
         use std::time::{Duration, Instant};
 
-        let (handle, mut sched) = ActorScheduler::<Infallible, Infallible, Infallible>::new(4, 4);
+        let (handle, mut sched) = ActorScheduler::<!, !, !>::new(4, 4);
         let (tx_green, rx_green) = green_channel::<u32>(8, handle.waker());
         let (tx_out, mut rx_out) = spsc_channel::<u32>(8);
 
@@ -773,7 +771,7 @@ mod tests {
         // into a green actor's inbox has to be what wakes it.
         use std::time::{Duration, Instant};
 
-        let (handle, mut sched) = ActorScheduler::<Infallible, Infallible, Infallible>::new(4, 4);
+        let (handle, mut sched) = ActorScheduler::<!, !, !>::new(4, 4);
         let (tx_green, rx_green) = green_channel::<u32>(8, handle.waker());
         let (tx_out, mut rx_out) = spsc_channel::<u32>(8);
 
@@ -815,7 +813,7 @@ mod tests {
     fn many_green_sends_coalesce_into_one_pending_wake() {
         // The doorbell holds one wake and coalesces the rest, so a burst cannot back it up or
         // fail — the host sweeps everything that arrived once it gets there.
-        let (handle, _sched) = ActorScheduler::<Infallible, Infallible, Infallible>::new(4, 4);
+        let (handle, _sched) = ActorScheduler::<!, !, !>::new(4, 4);
         let (tx_green, mut rx_green) = green_channel::<u32>(64, handle.waker());
 
         for i in 0..64 {
@@ -832,7 +830,7 @@ mod tests {
     fn a_failed_send_reports_backpressure() {
         // A full green inbox is the caller's backpressure signal, and no wake is announced
         // for work that was not accepted.
-        let (handle, _sched) = ActorScheduler::<Infallible, Infallible, Infallible>::new(4, 4);
+        let (handle, _sched) = ActorScheduler::<!, !, !>::new(4, 4);
         let (tx_green, _rx_green) = green_channel::<u32>(2, handle.waker());
 
         let mut sent = 0;
@@ -846,7 +844,7 @@ mod tests {
     fn a_waker_outliving_its_scheduler_is_harmless() {
         // A green actor can be fed after its host is gone; there is simply nobody to wake.
         let waker = {
-            let (handle, _sched) = ActorScheduler::<Infallible, Infallible, Infallible>::new(4, 4);
+            let (handle, _sched) = ActorScheduler::<!, !, !>::new(4, 4);
             handle.waker()
         };
         waker.wake();
@@ -855,7 +853,7 @@ mod tests {
 
     #[test]
     fn green_sender_debug_names_its_type() {
-        let (handle, _sched) = ActorScheduler::<Infallible, Infallible, Infallible>::new(4, 4);
+        let (handle, _sched) = ActorScheduler::<!, !, !>::new(4, 4);
         let (tx_green, _rx_green) = green_channel::<u32>(2, handle.waker());
         assert!(format!("{:?}", tx_green).contains("GreenSender"));
     }
@@ -867,7 +865,7 @@ mod tests {
     fn green_sender_send_times_out_on_permanently_full_inbox() {
         use std::time::Duration;
 
-        let (handle, _sched) = ActorScheduler::<Infallible, Infallible, Infallible>::new(4, 4);
+        let (handle, _sched) = ActorScheduler::<!, !, !>::new(4, 4);
         let (tx_raw, _rx_raw) = spsc_channel::<u32>(2);
         tx_raw.try_send(1).unwrap();
         tx_raw.try_send(2).unwrap();
@@ -894,7 +892,7 @@ mod tests {
     // its own real-thread coverage in `a_green_send_wakes_a_host_asleep_on_its_doorbell`.
     #[test]
     fn green_sender_send_delivers_the_message() {
-        let (handle, _sched) = ActorScheduler::<Infallible, Infallible, Infallible>::new(4, 4);
+        let (handle, _sched) = ActorScheduler::<!, !, !>::new(4, 4);
         let (tx_green, mut rx_green) = green_channel::<u32>(8, handle.waker());
 
         tx_green.send(7).expect("room in the inbox");
@@ -924,7 +922,7 @@ mod tests {
     // pipeline stage sends.
     #[test]
     fn green_sender_delivers_through_wiring_as_a_port_target() {
-        let (handle, _sched) = ActorScheduler::<Infallible, Infallible, Infallible>::new(4, 4);
+        let (handle, _sched) = ActorScheduler::<!, !, !>::new(4, 4);
         let (tx_in, rx_in) = spsc_channel::<u32>(8);
         let (tx_green, mut rx_green) = green_channel::<u32>(8, handle.waker());
 
@@ -948,7 +946,7 @@ mod tests {
     fn a_wiring_flush_wakes_a_host_asleep_on_its_doorbell() {
         use std::time::{Duration, Instant};
 
-        let (handle, mut sched) = ActorScheduler::<Infallible, Infallible, Infallible>::new(4, 4);
+        let (handle, mut sched) = ActorScheduler::<!, !, !>::new(4, 4);
         let (tx_green, rx_green) = green_channel::<u32>(8, handle.waker());
         let (tx_out, mut rx_out) = spsc_channel::<u32>(8);
 
