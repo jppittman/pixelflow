@@ -4,7 +4,7 @@ use pixelflow_runtime::display::messages::Surface;
 use pixelflow_runtime::display::messages::{DisplayControl, DisplayData, DisplayMgmt};
 use pixelflow_runtime::display::ops::{DriverOut, PlatformOps};
 use pixelflow_runtime::display::platform::PlatformActor;
-use pixelflow_runtime::pixel::PlatformFrame;
+use pixelflow_runtime::pixel::{PlatformFrame, heap_frame};
 use std::sync::{Arc, Mutex};
 
 // Mock Platform Operations
@@ -33,7 +33,7 @@ impl PlatformOps for MockOps {
 
     fn allocate(&mut self, surface: &Surface) -> PlatformFrame {
         self.push_log("Allocate");
-        PlatformFrame::new(surface.frame_width, surface.frame_height)
+        heap_frame(surface.frame_width, surface.frame_height)
     }
 
     fn handle_data(&mut self, msg: DisplayData, _out: &mut DriverOut) -> HandlerResult {
@@ -110,7 +110,7 @@ fn platform_actor_delegation() {
         .handle_data(DisplayData::Present {
             window: pixelflow_runtime::display::messages::Window {
                 id: pixelflow_runtime::api::private::WindowId(1),
-                frame: PlatformFrame::new(100, 100),
+                frame: heap_frame(100, 100),
                 width_px: 100,
                 height_px: 100,
                 scale: 1.0,
@@ -149,7 +149,7 @@ fn platform_ops_emit_without_an_engine() {
     impl PlatformOps for EmittingOps {
         const FRAMES: usize = 1;
         fn allocate(&mut self, surface: &Surface) -> PlatformFrame {
-            PlatformFrame::new(surface.frame_width, surface.frame_height)
+            heap_frame(surface.frame_width, surface.frame_height)
         }
         fn handle_data(&mut self, msg: DisplayData, out: &mut DriverOut) -> HandlerResult {
             let DisplayData::Present { window } = msg;
@@ -207,7 +207,7 @@ fn platform_ops_emit_without_an_engine() {
     out.emits.clear();
     let window = Window {
         id: WindowId(7),
-        frame: PlatformFrame::new(4, 4),
+        frame: heap_frame(4, 4),
         width_px: 4,
         height_px: 4,
         scale: 1.0,
@@ -261,7 +261,7 @@ fn allocates_n_frames_per_surface_change<const N: usize>() {
                 .lock()
                 .unwrap()
                 .push((surface.frame_width, surface.frame_height));
-            PlatformFrame::new(surface.frame_width, surface.frame_height)
+            heap_frame(surface.frame_width, surface.frame_height)
         }
         fn handle_data(&mut self, _: DisplayData, _out: &mut DriverOut) -> HandlerResult {
             Ok(())

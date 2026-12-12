@@ -1,3 +1,7 @@
+/// Set by the CI job that runs an X server (`shared` or `heap`, the memory the
+/// server should lead the probe to); compiles the tests that open a display.
+const X11_DISPLAY_TESTS: &str = "PIXELFLOW_X11_DISPLAY_TESTS";
+
 fn has_x11_feature() -> bool {
     cfg!(feature = "display_x11") || std::env::var("CARGO_FEATURE_DISPLAY_X11").is_ok()
 }
@@ -10,6 +14,8 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(use_cocoa_display)");
     println!("cargo::rustc-check-cfg=cfg(use_x11_display)");
     println!("cargo::rustc-check-cfg=cfg(use_web_display)");
+    println!("cargo::rustc-check-cfg=cfg(x11_display_tests)");
+    println!("cargo:rerun-if-env-changed={X11_DISPLAY_TESTS}");
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS")
         .expect("CARGO_CFG_TARGET_OS is not set, cannot determine target platform.");
@@ -24,13 +30,20 @@ fn main() {
         }
         "x11" => {
             println!("cargo:rustc-cfg=use_x11_display");
-            // Probe for X11 libraries using pkg-config
-            // Only fail if X11 was explicitly requested via feature
-            if has_x11_feature() {
-                pkg_config::probe_library("x11")
-                    .expect("X11 library not found. On Linux, install libx11-dev (Debian/Ubuntu) or libx11-devel (RHEL/Fedora)");
-            } else if pkg_config::probe_library("x11").is_err() {
-                eprintln!("Warning: X11 libraries not found. X11 features may not be available.");
+            // The `x11` crate links nothing itself; these probes are what put
+            // `-lX11` and `-lXext` on the link line. A driver selected without
+            // its libraries cannot link, so a missing one fails here, by name,
+            // rather than as an undefined symbol later.
+            pkg_config::probe_library("x11")
+                .expect("X11 library not found. On Linux, install libx11-dev (Debian/Ubuntu) or libx11-devel (RHEL/Fedora)");
+            // MIT-SHM (`XShm*`) lives in libXext: frames are shared segments
+            // the X server reads in place.
+            pkg_config::probe_library("xext")
+                .expect("Xext library not found. On Linux, install libxext-dev (Debian/Ubuntu) or libXext-devel (RHEL/Fedora)");
+            // The X11 tests that open a display exist only when a job says a
+            // display is there; that job then fails, not skips, if none opens.
+            if std::env::var_os(X11_DISPLAY_TESTS).is_some() {
+                println!("cargo:rustc-cfg=x11_display_tests");
             }
         }
         "web" => {

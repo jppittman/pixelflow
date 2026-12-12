@@ -2,6 +2,8 @@
 //!
 //! Encapsulates X11 window creation, drawing, and state management.
 
+use super::connection::Connection;
+use super::memory::SharedSegment;
 use crate::api::public::{ColorSpace, CursorIcon, WindowDescriptor};
 use crate::error::RuntimeError;
 use crate::input::Selection;
@@ -12,7 +14,8 @@ use std::ffi::{CStr, CString};
 use std::mem;
 use std::os::raw::{c_char, c_int};
 use std::ptr;
-use x11::xlib;
+use std::sync::Arc;
+use x11::{xlib, xshm};
 
 // Standard X11 cursor font constants (from X11/cursorfont.h)
 const XC_ARROW: u32 = 2;
@@ -45,7 +48,9 @@ impl SelectionAtoms {
 }
 
 pub struct X11Window {
-    pub display: *mut xlib::Display,
+    /// Held, not borrowed from the ops: the window's own teardown needs the display open, and
+    /// frames attached through it may outlive the window.
+    connection: Arc<Connection>,
     pub screen: c_int,
     pub window: xlib::Window,
     pub gc: xlib::GC,
@@ -65,24 +70,26 @@ pub struct X11Window {
 }
 
 // SAFETY: X11 pointers are safe to share across threads if XInitThreads() is called.
-// We call XInitThreads() in X11Window::new().
+// `Connection::open` calls it before opening the display.
 unsafe impl Send for X11Window {}
 
 impl X11Window {
-    pub fn new(settings: &WindowDescriptor, waker: &X11Waker) -> Result<Self, RuntimeError> {
+    /// The connection's display, for Xlib calls. Valid for as long as `self` is.
+    #[must_use]
+    pub fn display(&self) -> *mut xlib::Display {
+        self.connection.display()
+    }
+
+    pub fn new(
+        settings: &WindowDescriptor,
+        waker: &X11Waker,
+        connection: &Arc<Connection>,
+    ) -> Result<Self, RuntimeError> {
         // X shows values unconverted, which is what `Srgb` promises on an sRGB panel. A second
         // color space is a compile error here until X11 converts it.
         let ColorSpace::Srgb = settings.color_space;
+        let display = connection.display();
         unsafe {
-            if xlib::XInitThreads() == 0 {
-                return Err(RuntimeError::XInitThreadsFailed);
-            }
-
-            let display = xlib::XOpenDisplay(ptr::null());
-            if display.is_null() {
-                return Err(RuntimeError::XOpenDisplayFailed);
-            }
-
             let screen = xlib::XDefaultScreen(display);
             let root = xlib::XRootWindow(display, screen);
 
@@ -145,7 +152,7 @@ impl X11Window {
             };
 
             let mut win = Self {
-                display,
+                connection: Arc::clone(connection),
                 screen,
                 window,
                 gc,
@@ -194,11 +201,42 @@ impl X11Window {
         }
     }
 
-    /// Copy `frame` into the window through `XPutImage`, reading its rows `frame.pitch()` apart.
-    pub fn present(&mut self, frame: PlatformFrame) -> (PlatformFrame, Result<(), RuntimeError>) {
+    /// Show a shared segment: ask the server to read it in place, and tell us when it has
+    /// (`send_event = True`, a `ShmCompletion` naming the segment). Flushed, never synced: the
+    /// request is a few bytes, and waiting for the server is what the completion event is for.
+    pub fn show_shared(&self, segment: &SharedSegment) -> Result<(), RuntimeError> {
+        // SAFETY: the segment's image and the window belong to this connection and are live.
         unsafe {
-            let depth = xlib::XDefaultDepth(self.display, self.screen);
-            let visual = xlib::XDefaultVisual(self.display, self.screen);
+            let image = segment.image();
+            let (width, height) = ((*image).width as u32, (*image).height as u32);
+            let sent = xshm::XShmPutImage(
+                self.display(),
+                self.window,
+                self.gc,
+                image,
+                0,
+                0,
+                0,
+                0,
+                width,
+                height,
+                xlib::True,
+            );
+            if sent == xlib::False {
+                return Err(RuntimeError::XShmPutImageFailed);
+            }
+            xlib::XFlush(self.display());
+        }
+        Ok(())
+    }
+
+    /// Copy a heap frame into the window through `XPutImage`, reading its rows `frame.pitch()`
+    /// apart. Xlib has copied every pixel into the request stream when this returns, so the
+    /// frame is free again.
+    pub fn show_heap(&self, frame: &PlatformFrame) -> Result<(), RuntimeError> {
+        unsafe {
+            let depth = xlib::XDefaultDepth(self.display(), self.screen);
+            let visual = xlib::XDefaultVisual(self.display(), self.screen);
             // Xlib only reads through this pointer (`XPutImage`), and the image's data is
             // detached below before `XDestroyImage` could free it.
             let data_ptr = frame.as_bytes().as_ptr() as *mut c_char;
@@ -206,7 +244,7 @@ impl X11Window {
                 .expect("X11: a frame row wider than c_int bytes cannot be an XImage");
 
             let image = xlib::XCreateImage(
-                self.display,
+                self.display(),
                 visual,
                 depth as u32,
                 xlib::ZPixmap,
@@ -217,13 +255,11 @@ impl X11Window {
                 32,
                 bytes_per_line,
             );
-
             if image.is_null() {
-                return (frame, Err(RuntimeError::XCreateImageFailed));
+                return Err(RuntimeError::XCreateImageFailed);
             }
-
             xlib::XPutImage(
-                self.display,
+                self.display(),
                 self.window,
                 self.gc,
                 image,
@@ -234,28 +270,27 @@ impl X11Window {
                 frame.width as u32,
                 frame.height as u32,
             );
-
-            // Detach data to prevent XDestroyImage from freeing Rust memory
+            // Detach the data first, so XDestroyImage cannot free the frame's memory.
             (*image).data = ptr::null_mut();
             xlib::XDestroyImage(image);
-            xlib::XFlush(self.display);
+            xlib::XFlush(self.display());
         }
-        (frame, Ok(()))
+        Ok(())
     }
 
     pub fn set_title(&self, title: &str) {
         unsafe {
             if let Ok(c_title) = CString::new(title) {
-                xlib::XStoreName(self.display, self.window, c_title.as_ptr());
-                xlib::XFlush(self.display);
+                xlib::XStoreName(self.display(), self.window, c_title.as_ptr());
+                xlib::XFlush(self.display());
             }
         }
     }
 
     pub fn set_size(&self, width: u32, height: u32) {
         unsafe {
-            xlib::XResizeWindow(self.display, self.window, width, height);
-            xlib::XFlush(self.display);
+            xlib::XResizeWindow(self.display(), self.window, width, height);
+            xlib::XFlush(self.display());
         }
     }
 
@@ -266,10 +301,10 @@ impl X11Window {
                 CursorIcon::Pointer => XC_HAND2,
                 CursorIcon::Text => XC_XTERM,
             };
-            let cursor = xlib::XCreateFontCursor(self.display, shape);
-            xlib::XDefineCursor(self.display, self.window, cursor);
-            xlib::XFreeCursor(self.display, cursor);
-            xlib::XFlush(self.display);
+            let cursor = xlib::XCreateFontCursor(self.display(), shape);
+            xlib::XDefineCursor(self.display(), self.window, cursor);
+            xlib::XFreeCursor(self.display(), cursor);
+            xlib::XFlush(self.display());
         }
     }
 
@@ -286,8 +321,8 @@ impl X11Window {
             }
         };
         unsafe {
-            xlib::XSetSelectionOwner(self.display, atom, self.window, xlib::CurrentTime);
-            xlib::XFlush(self.display);
+            xlib::XSetSelectionOwner(self.display(), atom, self.window, xlib::CurrentTime);
+            xlib::XFlush(self.display());
         }
     }
 
@@ -321,14 +356,14 @@ impl X11Window {
             // The converted text lands in a property of the same name, which
             // is what the SelectionNotify handler reads back.
             xlib::XConvertSelection(
-                self.display,
+                self.display(),
                 selection_atom,
                 self.atoms.utf8_string,
                 selection_atom,
                 self.window,
                 xlib::CurrentTime,
             );
-            xlib::XFlush(self.display);
+            xlib::XFlush(self.display());
         }
     }
 
@@ -340,7 +375,7 @@ impl X11Window {
         const SOURCE_APPLICATION: std::os::raw::c_long = 1;
         unsafe {
             let intern = |name: &[u8]| {
-                xlib::XInternAtom(self.display, name.as_ptr() as *const c_char, xlib::False)
+                xlib::XInternAtom(self.display(), name.as_ptr() as *const c_char, xlib::False)
             };
             let wm_state = intern(b"_NET_WM_STATE\0");
             let fullscreen = intern(b"_NET_WM_STATE_FULLSCREEN\0");
@@ -358,34 +393,34 @@ impl X11Window {
                 client_message: message,
             };
             xlib::XSendEvent(
-                self.display,
-                xlib::XDefaultRootWindow(self.display),
+                self.display(),
+                xlib::XDefaultRootWindow(self.display()),
                 xlib::False,
                 xlib::SubstructureRedirectMask | xlib::SubstructureNotifyMask,
                 &mut event,
             );
-            xlib::XFlush(self.display);
+            xlib::XFlush(self.display());
         }
     }
 
     pub fn show(&self) {
         unsafe {
-            xlib::XMapRaised(self.display, self.window);
-            xlib::XFlush(self.display);
+            xlib::XMapRaised(self.display(), self.window);
+            xlib::XFlush(self.display());
         }
     }
 
     pub fn hide(&self) {
         unsafe {
-            xlib::XUnmapWindow(self.display, self.window);
-            xlib::XFlush(self.display);
+            xlib::XUnmapWindow(self.display(), self.window);
+            xlib::XFlush(self.display());
         }
     }
 
     pub fn bell(&self) {
         unsafe {
-            xlib::XBell(self.display, 0);
-            xlib::XFlush(self.display);
+            xlib::XBell(self.display(), 0);
+            xlib::XFlush(self.display());
         }
     }
 }
@@ -402,9 +437,10 @@ impl Drop for X11Window {
             if let Some(xrm_db) = self.xrm_db {
                 xlib::XrmDestroyDatabase(xrm_db);
             }
-            xlib::XFreeGC(self.display, self.gc);
-            xlib::XDestroyWindow(self.display, self.window);
-            xlib::XCloseDisplay(self.display);
+            xlib::XFreeGC(self.display(), self.gc);
+            xlib::XDestroyWindow(self.display(), self.window);
+            // The connection closes when its last holder does, which may be a frame.
+            xlib::XFlush(self.display());
         }
         info!("X11Window dropped - resources cleaned up");
     }

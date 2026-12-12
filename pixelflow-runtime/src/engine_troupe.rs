@@ -761,7 +761,7 @@ mod tests {
 
         let mut rig = Rig::new();
         let window = Window::rejoin(
-            pixelflow_graphics::render::Frame::new(100, 100),
+            crate::pixel::heap_frame(100, 100),
             WindowMeta {
                 id: WindowId(1),
                 width_px: 100,
@@ -829,7 +829,7 @@ mod tests {
         // One of each relay against the full ring: all must block briefly and deliver.
         rig.feed(EngineData::FromApp(AppData::RenderSurface(manifold())));
         let window = Window::rejoin(
-            pixelflow_graphics::render::Frame::new(100, 100),
+            crate::pixel::heap_frame(100, 100),
             WindowMeta {
                 id: WindowId(1),
                 width_px: 100,
@@ -962,7 +962,7 @@ mod tests {
         };
         response_tx
             .send(RenderResponse {
-                frame: pixelflow_graphics::render::Frame::new(4, 4),
+                frame: crate::pixel::heap_frame(4, 4),
                 render_time: Some(Duration::from_millis(1)),
                 meta,
             })

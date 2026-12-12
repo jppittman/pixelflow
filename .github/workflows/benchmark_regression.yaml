@@ -61,7 +61,7 @@ jobs:
         if: steps.scope.outputs.skip_benchmarks != 'true'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libx11-dev libxcursor-dev libxrandr-dev libxi-dev
+          sudo apt-get install -y libx11-dev libxext-dev libxcursor-dev libxrandr-dev libxi-dev
 
       - name: Set up sccache
         if: steps.scope.outputs.skip_benchmarks != 'true'

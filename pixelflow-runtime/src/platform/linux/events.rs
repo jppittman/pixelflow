@@ -115,11 +115,11 @@ unsafe fn handle_selection_request(event: &xlib::XEvent, window: &mut super::win
                 window.atoms.text,
                 window.atoms.xa_string,
             ];
-            // SAFETY: `window.display` is a valid X11 connection and `targets` holds
+            // SAFETY: `window.display()` is a valid X11 connection and `targets` holds
             // `targets.len()` 32-bit `XA_ATOM` entries for the duration of the call.
             unsafe {
                 xlib::XChangeProperty(
-                    window.display,
+                    window.display(),
                     req.requestor,
                     req.property,
                     xlib::XA_ATOM,
@@ -135,11 +135,11 @@ unsafe fn handle_selection_request(event: &xlib::XEvent, window: &mut super::win
             || t == window.atoms.xa_string =>
         {
             let data = offered.unwrap_or_default().as_bytes();
-            // SAFETY: `window.display` is a valid X11 connection and `data` points to
+            // SAFETY: `window.display()` is a valid X11 connection and `data` points to
             // `data.len()` readable bytes for the duration of the call.
             unsafe {
                 xlib::XChangeProperty(
-                    window.display,
+                    window.display(),
                     req.requestor,
                     req.property,
                     req.target,
@@ -154,17 +154,17 @@ unsafe fn handle_selection_request(event: &xlib::XEvent, window: &mut super::win
             response.property = 0; // Reject
         }
     }
-    // SAFETY: `window.display` is a valid X11 connection and `response` is an initialized
+    // SAFETY: `window.display()` is a valid X11 connection and `response` is an initialized
     // `XSelectionEvent` (a valid member of the `XEvent` union).
     unsafe {
         xlib::XSendEvent(
-            window.display,
+            window.display(),
             req.requestor,
             xlib::False,
             0,
             &mut response as *mut _ as *mut xlib::XEvent,
         );
-        xlib::XFlush(window.display);
+        xlib::XFlush(window.display());
     }
 }
 
@@ -192,11 +192,11 @@ unsafe fn handle_selection_notify(
     let mut bytes_after = 0;
     let mut prop_ret: *mut u8 = ptr::null_mut();
 
-    // SAFETY: `window.display` is a valid X11 connection and all output pointers
+    // SAFETY: `window.display()` is a valid X11 connection and all output pointers
     // reference live stack locals.
     unsafe {
         xlib::XGetWindowProperty(
-            window.display,
+            window.display(),
             sel.requestor,
             sel.property,
             0,
