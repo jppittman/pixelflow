@@ -10,8 +10,11 @@ language: it is the actors, threads and drivers around a collapse.
   the event loop, and the OS's pixel format (`PlatformPixel`). The driver is the
   troupe's `[main]` actor, so it runs on the thread that built the `Troupe`.
 - `platform::PlatformPixel` re-exports the graphics framebuffer format;
-  `pixel::PlatformPixel` re-exports that same type.
-- The frame buffer: `WindowKeeper` allocates it at a resize, lends it, takes it back.
+  `platform::PlatformMemory` is where a frame's pixels live, chosen per OS beside it;
+  `PlatformFrame` is the two together. `pixel` re-exports all three.
+- The frame buffers: at a resize `WindowKeeper` has the platform allocate
+  `PlatformOps::FRAMES` of them (`PlatformOps::allocate`), lends them and takes
+  them back.
 - The engine's wiring: the actors (`driver`, `engine`, vsync and coordinator
   nodes) and each message's lane.
 - The input vocabulary (`KeySymbol`, `Modifiers`), the app API (`Application`,

@@ -1,9 +1,10 @@
 use actor_scheduler::{Actor, ActorStatus, HandlerError, HandlerResult, SystemStatus};
-use pixelflow_graphics::render::Frame;
 use pixelflow_runtime::api::private::create_engine_actor;
+use pixelflow_runtime::display::messages::Surface;
 use pixelflow_runtime::display::messages::{DisplayControl, DisplayData, DisplayMgmt};
 use pixelflow_runtime::display::ops::{DriverOut, PlatformOps};
 use pixelflow_runtime::display::platform::PlatformActor;
+use pixelflow_runtime::pixel::PlatformFrame;
 use std::sync::{Arc, Mutex};
 
 // Mock Platform Operations
@@ -28,6 +29,13 @@ impl MockOps {
 unsafe impl Send for MockOps {}
 
 impl PlatformOps for MockOps {
+    const FRAMES: usize = 1;
+
+    fn allocate(&mut self, surface: &Surface) -> PlatformFrame {
+        self.push_log("Allocate");
+        PlatformFrame::new(surface.frame_width, surface.frame_height)
+    }
+
     fn handle_data(&mut self, msg: DisplayData, _out: &mut DriverOut) -> HandlerResult {
         match msg {
             DisplayData::Present { window } => {
@@ -102,7 +110,7 @@ fn platform_actor_delegation() {
         .handle_data(DisplayData::Present {
             window: pixelflow_runtime::display::messages::Window {
                 id: pixelflow_runtime::api::private::WindowId(1),
-                frame: Frame::new(100, 100),
+                frame: PlatformFrame::new(100, 100),
                 width_px: 100,
                 height_px: 100,
                 scale: 1.0,
@@ -134,12 +142,15 @@ fn platform_ops_emit_without_an_engine() {
     use pixelflow_runtime::api::private::WindowId;
     use pixelflow_runtime::display::messages::{DisplayEvent, Window};
     use pixelflow_runtime::display::ops::DriverEmit;
-    use pixelflow_runtime::platform::PlatformPixel;
 
     /// Emits on every lane, so the test can show `DriverOut` accumulating rather than sending.
     struct EmittingOps;
 
     impl PlatformOps for EmittingOps {
+        const FRAMES: usize = 1;
+        fn allocate(&mut self, surface: &Surface) -> PlatformFrame {
+            PlatformFrame::new(surface.frame_width, surface.frame_height)
+        }
         fn handle_data(&mut self, msg: DisplayData, out: &mut DriverOut) -> HandlerResult {
             let DisplayData::Present { window } = msg;
             // The buffer, after its pixels reached the screen: handed back rather than sent.
@@ -196,7 +207,7 @@ fn platform_ops_emit_without_an_engine() {
     out.emits.clear();
     let window = Window {
         id: WindowId(7),
-        frame: Frame::<PlatformPixel>::new(4, 4),
+        frame: PlatformFrame::new(4, 4),
         width_px: 4,
         height_px: 4,
         scale: 1.0,
@@ -208,4 +219,117 @@ fn platform_ops_emit_without_an_engine() {
         [DriverEmit::Blitted(returned)] => assert_eq!(returned.id, WindowId(7)),
         other => panic!("expected exactly one buffer hand-back, got {:?}", other),
     }
+}
+
+/// The platform makes frame memory; the keeper decides when. So every window the ops report —
+/// created or resized — costs exactly `FRAMES` calls to `allocate`, each at the surface's sample
+/// lattice rather than its point extent.
+#[test]
+fn platform_actor_allocates_n_frames_per_surface_change_through_its_ops() {
+    allocates_n_frames_per_surface_change::<1>();
+    allocates_n_frames_per_surface_change::<2>();
+    allocates_n_frames_per_surface_change::<3>();
+}
+
+fn allocates_n_frames_per_surface_change<const N: usize>() {
+    use pixelflow_runtime::api::private::WindowId;
+    use pixelflow_runtime::display::messages::DisplayEvent;
+
+    /// Reports a 2x surface for `Create` and `SetSize`, and records every allocation's extent.
+    struct RetinaOps<const N: usize> {
+        allocated: Arc<Mutex<Vec<(u32, u32)>>>,
+    }
+
+    impl<const N: usize> RetinaOps<N> {
+        fn surface(width: u32, height: u32) -> Surface {
+            Surface {
+                id: WindowId(1),
+                width_px: width,
+                height_px: height,
+                frame_width: width * 2,
+                frame_height: height * 2,
+                scale: 2.0,
+            }
+        }
+    }
+
+    impl<const N: usize> PlatformOps for RetinaOps<N> {
+        const FRAMES: usize = N;
+
+        fn allocate(&mut self, surface: &Surface) -> PlatformFrame {
+            self.allocated
+                .lock()
+                .unwrap()
+                .push((surface.frame_width, surface.frame_height));
+            PlatformFrame::new(surface.frame_width, surface.frame_height)
+        }
+        fn handle_data(&mut self, _: DisplayData, _out: &mut DriverOut) -> HandlerResult {
+            Ok(())
+        }
+        fn handle_control(&mut self, msg: DisplayControl, out: &mut DriverOut) -> HandlerResult {
+            if let DisplayControl::SetSize { width, height, .. } = msg {
+                out.event(DisplayEvent::Resized {
+                    surface: Self::surface(width, height),
+                });
+            }
+            Ok(())
+        }
+        fn handle_management(&mut self, msg: DisplayMgmt, out: &mut DriverOut) -> HandlerResult {
+            if let DisplayMgmt::Create { settings } = msg {
+                out.event(DisplayEvent::WindowCreated {
+                    surface: Self::surface(settings.width, settings.height),
+                });
+            }
+            Ok(())
+        }
+        fn handle_os(
+            &mut self,
+            _status: SystemStatus,
+            _out: &mut DriverOut,
+        ) -> Result<ActorStatus, HandlerError> {
+            Ok(ActorStatus::Idle)
+        }
+    }
+
+    let allocated = Arc::new(Mutex::new(Vec::new()));
+    let (engine_handle, _sched) = create_engine_actor(None);
+    let mut actor = PlatformActor::new(
+        RetinaOps::<N> {
+            allocated: allocated.clone(),
+        },
+        engine_handle,
+    );
+
+    actor
+        .handle_management(DisplayMgmt::Create {
+            settings: pixelflow_runtime::api::public::WindowDescriptor {
+                width: 40,
+                height: 30,
+                ..Default::default()
+            },
+        })
+        .expect("create");
+    assert_eq!(
+        *allocated.lock().unwrap(),
+        vec![(80, 60); N],
+        "n = {N}: creating a window allocates n frames, at the lattice"
+    );
+
+    actor
+        .handle_control(DisplayControl::SetSize {
+            id: WindowId(1),
+            width: 50,
+            height: 20,
+        })
+        .expect("resize");
+    let allocated = allocated.lock().unwrap();
+    assert_eq!(
+        allocated.len(),
+        2 * N,
+        "n = {N}: a resize allocates n more frames and nothing else allocates"
+    );
+    assert!(
+        allocated[N..].iter().all(|&extent| extent == (100, 40)),
+        "n = {N}: the resize's frames are at the new lattice: {allocated:?}"
+    );
 }
