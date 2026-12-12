@@ -10,7 +10,7 @@ push to main
   │     test:       5× per (OS, suite); flaky ⇒ issue, consistent ⇒ fail
   │     isa-matrix: 1× per ISA level; any failure ⇒ fail, no flaky path
   └── Benchmark Regression Check
-        Criterion vs gh-pages baseline; >25% ⇒ issue + commit comment
+        Path filter → Criterion vs gh-pages → same-runner A/B >25% ⇒ deduped issue
 ```
 
 ## Flake detection (`postsubmit-flake-detection.yaml`)
@@ -68,23 +68,44 @@ gets to check that the revert itself builds.
 
 ## Benchmark regression (`benchmark_regression.yaml`)
 
-Runs `cargo bench --workspace --benches -- --output-format bencher` and feeds
-the result to `benchmark-action/github-action-benchmark`, which keeps the
-baseline series on the `gh-pages` branch. A benchmark more than **25%** slower
-than baseline gets a commit comment and one open `performance-regression`
-issue (subsequent regressions comment on the existing issue rather than
-piling up new ones). Runs are serialized by a concurrency group so baselines
-land in commit order.
+At job start, `scripts/benchmark_regression.py classify-changes` diffs the
+commit against `HEAD~1`. Commits that touch only tests, documentation
+(`docs/` or `*.md`), or `.github/workflows/` skip benchmark execution and
+regression gating and finish green immediately.
+
+For all other commits, the job runs
+`cargo bench --workspace --benches -- --output-format bencher` and feeds the
+result to `benchmark-action/github-action-benchmark` to publish trend data to
+the `gh-pages` branch (`fail-on-alert: false`, `comment-on-alert: false`). Runs
+are serialized by a concurrency group (`cancel-in-progress: false`) so
+baselines land in commit order.
+
+Because shared `ubuntu-latest` runners exhibit cross-host variance that easily
+trips a 25% threshold on a single sample, `scripts/benchmark_regression.py
+confirm-regressions` compares `benchmark_results/output.txt` against the
+previous distinct commit in `gh-pages` to find candidate regressions above
+**125%**, then confirms only the flagged benchmark targets (capped at 10
+candidates and a 20-minute budget) with a **same-runner paired A/B run**:
+`HEAD` and `HEAD~1` (in a detached `git worktree` with its own
+`CARGO_TARGET_DIR`) are benchmarked back-to-back across 3 paired rounds on the
+same VM. If every candidate's paired median stays within **25%**, the job
+concludes `success` and posts no alert.
+
+When the same-runner paired median reproduces a slowdown above **25%**, the job
+fails and reports the affected benchmark names and paired timings to the single
+open `performance-regression` issue (creating one if none is open). Each report
+embeds an HTML comment marker (`<!-- benchmark-regression-sha:<full-sha> -->`);
+before commenting, the workflow queries the open issue body and all paginated
+comments for that marker so retrying a failed run for the same commit posts at
+most one report.
 
 Perf regressions do **not** auto-revert: hosted-runner noise makes a
 threshold breach evidence, not proof. The issue is the escalation path.
 
 For the same reason this job is **postsubmit-only** and deliberately does not
-run on pull requests. One hosted-runner sample against a single baseline point
-alerts on noisy neighbors as readily as on code, and a presubmit check that
-fails for reasons the author cannot act on is one that gets ignored. What makes
-the signal actionable — attribution to a specific commit, and the tracking
-issue — only exists once the commit is on `main`.
+run on pull requests. Even with same-runner A/B confirmation, postsubmit
+attribution to a specific `main` commit and the deduplicated tracking issue are
+what make the signal actionable.
 
 `--benches` only works because every `[lib]` in the workspace sets
 `bench = false` and every `[[bench]]` target is Criterion with
