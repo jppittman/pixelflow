@@ -4,7 +4,7 @@
     reason = "this internal wrapper mirrors Objective-C runtime conventions and ABI encodings"
 )]
 
-use crate::api::public::WindowDescriptor;
+use crate::api::public::{ColorSpace, WindowDescriptor};
 use crate::error::RuntimeError;
 use crate::platform::macos::cocoa::{NSPoint, NSRect, NSSize, NSView, NSWindow};
 use crate::platform::macos::sys::{self, Id, BOOL, NO, YES};
@@ -104,6 +104,8 @@ pub struct MacWindow {
 
 impl MacWindow {
     pub fn new(desc: WindowDescriptor) -> Result<Self, RuntimeError> {
+        // The one color space there is; a second is a compile error here until macOS shows it.
+        let ColorSpace::Srgb = desc.color_space;
         let rect = NSRect::new(
             NSPoint::new(0.0, 0.0),
             NSSize::new(desc.width as f64, desc.height as f64),
