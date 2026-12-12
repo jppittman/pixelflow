@@ -20,8 +20,9 @@ uploaded whole by `XPutImage`, and the server's events as `DisplayEvent`s. It is
 - No send to the engine: no handle, channel or `Message` here. Events leave through
   `DriverOut` (`out.event`, `out.blitted`).
 - No xlib call outside this directory except `X11Waker` (`platform/waker.rs`).
-- No frame allocation: `present` wraps the frame's own memory in an `XImage`,
-  detaches it before `XDestroyImage`, and hands the frame back.
+- No frame allocation outside `allocate`, which the keeper calls per surface change:
+  `present` wraps the frame's own memory in an `XImage` at its pitch
+  (`bytes_per_line`), detaches it before `XDestroyImage`, and hands the frame back.
 - No terminal logic: keys are reported as keys, never as escape sequences.
 - No platform `#[cfg]` on an item: the directory is gated whole at `mod linux;`.
 - No Wayland branch: a second driver is a second `impl PlatformOps`.

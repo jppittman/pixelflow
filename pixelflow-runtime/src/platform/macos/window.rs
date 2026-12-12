@@ -279,11 +279,12 @@ impl MacWindow {
         }
     }
 
-    /// Present a frame to the window and return it for reuse.
+    /// Present a frame to the window and return it for reuse. Its rows are read
+    /// `frame.pitch()` apart.
     pub fn present(
         &mut self,
-        frame: pixelflow_graphics::render::Frame<pixelflow_graphics::render::color::Rgba8>,
-    ) -> pixelflow_graphics::render::Frame<pixelflow_graphics::render::color::Rgba8> {
+        frame: crate::platform::PlatformFrame,
+    ) -> crate::platform::PlatformFrame {
         // Metal presentation logic.
         unsafe {
             // Ensure drawable size matches frame
@@ -300,7 +301,7 @@ impl MacWindow {
 
                 let region = sys::MTLRegion::new_2d(0, 0, frame.width, frame.height);
                 let bytes = frame.as_bytes().as_ptr() as *const c_void;
-                let bytes_per_row = frame.width * 4;
+                let bytes_per_row = frame.bytes_per_row();
 
                 sys::send_4::<(), sys::MTLRegion, usize, *const c_void, usize>(
                     texture,

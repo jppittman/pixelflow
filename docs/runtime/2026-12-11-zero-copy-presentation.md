@@ -1,6 +1,8 @@
 # Zero-copy presentation
 
-Status: `Proposed` (2026-12-11). Nothing in §5 is built yet.
+Status: `Proposed` (2026-12-11). §5 PR 1 is built: frames have a pitch and
+the platform allocates them, still in heap memory and still copied. PR 2 and
+PR 3 are not.
 
 **Goal: the collapse writes its pixels into memory the OS reads directly, and
 presenting a frame is telling the OS which memory to show. No CPU copy between
