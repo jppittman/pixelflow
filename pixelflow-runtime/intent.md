@@ -11,7 +11,8 @@ language: it is the actors, threads and drivers around a collapse.
   troupe's `[main]` actor, so it runs on the thread that built the `Troupe`.
 - `platform::PlatformPixel` re-exports the graphics framebuffer format;
   `platform::PlatformMemory` is where a frame's pixels live, chosen per OS beside it;
-  `PlatformFrame` is the two together. `pixel` re-exports all three.
+  `PlatformFrame` is the two together. `pixel` re-exports all three, and
+  `pixel::heap_frame` makes the heap frame every platform can show by copying.
 - The frame buffers: at a resize `WindowKeeper` has the platform allocate
   `PlatformOps::FRAMES` of them (`PlatformOps::allocate`), lends them and takes
   them back.
@@ -37,7 +38,8 @@ language: it is the actors, threads and drivers around a collapse.
 `engine_troupe.rs` is the bootstrap; `engine_core.rs`, `coordinator_node.rs`,
 `render_coordinator.rs`, `vsync_actor.rs` are the pure cores and their nodes;
 `build.rs` picks the driver cfg (`use_cocoa_display`, `use_x11_display`,
-`use_web_display`); `api/`, `display/`, `platform/`, `testing/` have their own `intent.md`.
+`use_web_display`), links X11 and Xext for the X11 driver (a missing one fails the
+build), and sets `x11_display_tests` when `PIXELFLOW_X11_DISPLAY_TESTS` is set; `api/`, `display/`, `platform/`, `testing/` have their own `intent.md`.
 
 ## Enforced by
 - `scripts/check-cfg-encapsulation.sh` (job `cfg-encapsulation`), baselined in
@@ -46,6 +48,7 @@ language: it is the actors, threads and drivers around a collapse.
   CI job or tracked as a known gap; `scripts/check-wasm-status.sh` holds the web
   driver's failure at its baseline.
 - desloppify `actor-lane-choice`, `per-frame-allocation`, `no-terminal-logic-in-pixelflow`.
+- CI job `x11-display` runs the X11 backend against Xvfb, with and without MIT-SHM.
 - `tests/target_topology.rs` (the mesh's edges, via `Topology`),
   `tests/platform_actor_tests.rs` (`PlatformActor` over a mock `PlatformOps`).
 

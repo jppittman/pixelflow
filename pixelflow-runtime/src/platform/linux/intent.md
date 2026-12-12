@@ -1,48 +1,68 @@
 # pixelflow-runtime/src/platform/linux
 
 **Is.** The X11 end of the pull: one OS window whose size is the lattice's extent
-(a resize is a new extent and a recompile, DENOTATION §5), a frame lent to it and
-uploaded whole by `XPutImage`, and the server's events as `DisplayEvent`s. It is
-`PlatformOps` for Xlib and nothing else; the pixel is `Bgra8`.
+(a resize is a new extent and a recompile, DENOTATION §5), frames in memory the
+X server reads, and the server's events as `DisplayEvent`s. It is `PlatformOps`
+for Xlib and nothing else; the pixel is `Bgra8`.
 
 ## Owns
-- The X connection: `X11Window`, `XInitThreads` before `XOpenDisplay`, and teardown
-  order in `Drop` (clear the waker target, then destroy the window).
+- The X connection: `Connection` (`connection.rs`), `XInitThreads` before
+  `XOpenDisplay`, opened once by `LinuxOps::new` and held by an `Arc` in the ops, the
+  window and every shared segment, so `XCloseDisplay` runs after the last of them.
+- Frame memory (`memory.rs`): `X11Memory` is `PlatformMemory`, a MIT-SHM
+  `SharedSegment` the collapse writes into (pitch = `bytes_per_line / 4`) or a heap
+  block. `MemoryKind` is probed once, in `LinuxOps::new`, by `XShmQueryExtension`
+  and one trial attach under a temporary error handler, logged once at `info`, and
+  never revisited. A segment is made `XShmCreateImage`, `shmget`, `shmat`,
+  `XShmAttach`, `XSync`, `IPC_RMID`, and dropped `XShmDetach`, `XFlush`, `shmdt`,
+  `XFree` (never `XDestroyImage`), on any thread.
+- Presentation, dispatched once on the frame's memory: a segment is
+  `XShmPutImage(…, send_event = True)` and `XFlush`, then waits in `in_flight`,
+  keyed by segment, until its `ShmCompletion` is read in `handle_os`; a heap frame
+  is `XPutImage` and is released at once. `ShmCompletionEvent` is our own
+  `#[repr(C)]` struct; the `x11` crate's has the wrong layout.
 - X to the runtime's vocabulary: keysym to `KeySymbol` (the keysym is the key, the
   typed text only what it typed), state bits to `Modifiers`, buttons 4-7 to
   `MouseScroll`, `ConfigureNotify` to `Resized`.
-- The selection protocol: owning CLIPBOARD and PRIMARY, answering `SelectionRequest`,
-  and one `PasteData` per `request_paste` (empty when the owner refuses).
+- The selection protocol: CLIPBOARD and PRIMARY, one `PasteData` per `request_paste`.
 - The scale factor (`Xft.dpi / 96`, read once) and the poll: `handle_os` blocks in
-  `XNextEvent` when `Idle`; `X11Waker` interrupts it from another thread.
+  `XNextEvent` when `Idle`; `X11Waker` interrupts it from another thread, and a
+  completion event ends it like any other event.
 
 ## Never
 - No send to the engine: no handle, channel or `Message` here. Events leave through
   `DriverOut` (`out.event`, `out.blitted`).
 - No xlib call outside this directory except `X11Waker` (`platform/waker.rs`).
-- No frame allocation outside `allocate`, which the keeper calls per surface change:
-  `present` wraps the frame's own memory in an `XImage` at its pitch
-  (`bytes_per_line`), detaches it before `XDestroyImage`, and hands the frame back.
-- No terminal logic: keys are reported as keys, never as escape sequences.
-- No platform `#[cfg]` on an item: the directory is gated whole at `mod linux;`.
+- No frame allocation outside `allocate`, which the keeper calls per surface change.
+- No thread, channel, timer or `XSync` on the present path; no runtime switch
+  between the shared and heap paths: the path is the frame's memory.
+- No release before the server reports it: a shared frame leaves `in_flight` only
+  on its completion event (or, at `Destroy`, after the sync that queues it). A
+  completion for a segment not in flight is a `HandlerError`.
+- No silent present: a `Present` with no window, or a failed put, is a `HandlerError`.
+- No terminal logic; no platform `#[cfg]` on an item (gated whole at `mod linux;`).
 - No Wayland branch: a second driver is a second `impl PlatformOps`.
 
 ## Contract
-`mod.rs` re-exports `LinuxOps` and `set_shared_waker`. `platform.rs` is the
-`PlatformOps` impl (trait in `display/ops.rs`); `window.rs` is `X11Window` and
-`SelectionAtoms`; `events.rs` is `map_event`. Present returns the frame through
-`blitted`; `RequestRedraw` is a no-op, every present being a whole frame; Create emits
-`WindowCreated`. `ActivePlatform` is `PlatformActor<LinuxOps>` (`platform/mod.rs`).
+`mod.rs` re-exports `LinuxOps` and `set_shared_waker` and names `PlatformMemory`.
+`platform.rs` is the `PlatformOps` impl (trait in `display/ops.rs`); `window.rs` is
+`X11Window` (`show_shared`, `show_heap`) and `SelectionAtoms`; `events.rs` is
+`map_event`; `connection.rs` and `memory.rs` as above. `FRAMES` is 2. Create emits
+`WindowCreated`; `RequestRedraw` is a no-op, every present being a whole frame.
+`ActivePlatform` is `PlatformActor<LinuxOps>` (`platform/mod.rs`).
 
 ## Enforced by
-- `PlatformOps` (`display/ops.rs`): events are returned through `&mut DriverOut`, so
-  the no-send line is the signature; `LinuxOps::new` takes no engine handle.
+- `PlatformOps` (`display/ops.rs`): events return through `&mut DriverOut`.
 - `scripts/check-cfg-encapsulation.sh`: `scripts/cfg_encapsulation_baseline.txt` has no
   entry under `platform/linux/`, and a new one fails.
 - `scripts/check-driver-cfg-coverage.sh`: `use_x11_display` is built by ubuntu-latest.
-- `events.rs` `mod tests`: the keysym mapping (named keys, chords, keypad, Unicode).
-- Nothing drives `LinuxOps` without an X server: `tests/platform_actor_tests.rs`
-  covers `PlatformActor` over a mock `PlatformOps`, not this module.
+- `build.rs`: the X11 driver links X11 and Xext, and a missing one fails the build.
+- `mod tests` in `memory.rs` (`ShmCompletionEvent` against `XShm.h`), `events.rs` (keysyms).
+- `display_tests.rs`, compiled only under `cfg(x11_display_tests)` and run by CI job
+  `x11-display` under Xvfb: the collapse writes into the segment the server shows
+  (pointer identity, pixmap readback), a frame returns only after its completion and
+  exactly once, a resize storm leaves no segment behind, and with MIT-SHM disabled
+  the heap path presents and releases at once.
 
 ## Behind
 - The module is selected by `target_os = "linux"`, `X11Waker` by `use_x11_display`: a
@@ -50,11 +70,11 @@ uploaded whole by `XPutImage`, and the server's events as `DisplayEvent`s. It is
   picks x11 on Linux unless overridden (Wayland plan, "the seam").
 - No Wayland driver exists: no `wayland` in any `.rs`, `.toml`, workflow or script; of
   the plan's five phases only the spike is done (`2026-09-03-wayland-driver.md`).
-- A failed `Create` is logged and dropped, so the app is never told no window exists;
-  a failed `XCreateImage` still reports `blitted`; `set_shared_waker` discards a second
-  set with `.ok()`. No plan closes these.
-- `platform.rs`'s header names the deleted `X11DisplayDriver`; `LinuxPixel` has no user;
-  `events` and `window` are `pub mod` with no user outside the directory.
+- Frames assume a 32-bit-per-pixel default visual; another is refused loudly (at
+  allocation or present), not converted.
+- `set_shared_waker` discards a second set with `.ok()`; `handle_control` with no
+  window does nothing; `LinuxPixel` has no user. No plan closes these.
 
 ## Decided in
+`docs/runtime/2026-12-11-zero-copy-presentation.md` (§2, §3.10, §5 PR 2);
 `docs/runtime/2026-09-03-wayland-driver.md`; CLAUDE.md "Platform Notes".

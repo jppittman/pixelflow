@@ -114,7 +114,7 @@ unsafe fn handle_selection_request(event: &xlib::XEvent, window: &mut super::win
                 window.atoms.xa_string,
             ];
             xlib::XChangeProperty(
-                window.display,
+                window.display(),
                 req.requestor,
                 req.property,
                 xlib::XA_ATOM,
@@ -130,7 +130,7 @@ unsafe fn handle_selection_request(event: &xlib::XEvent, window: &mut super::win
         {
             let data = offered.unwrap_or_default().as_bytes();
             xlib::XChangeProperty(
-                window.display,
+                window.display(),
                 req.requestor,
                 req.property,
                 req.target,
@@ -145,13 +145,13 @@ unsafe fn handle_selection_request(event: &xlib::XEvent, window: &mut super::win
         }
     }
     xlib::XSendEvent(
-        window.display,
+        window.display(),
         req.requestor,
         xlib::False,
         0,
         &mut response as *mut _ as *mut xlib::XEvent,
     );
-    xlib::XFlush(window.display);
+    xlib::XFlush(window.display());
 }
 
 /// Answers a `request_paste`. The server sends exactly one `SelectionNotify`
@@ -178,7 +178,7 @@ unsafe fn handle_selection_notify(
     let mut prop_ret: *mut u8 = ptr::null_mut();
 
     xlib::XGetWindowProperty(
-        window.display,
+        window.display(),
         sel.requestor,
         sel.property,
         0,
