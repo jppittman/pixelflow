@@ -4,7 +4,7 @@ use actor_scheduler::{
 };
 use criterion::{BenchmarkId, Criterion, black_box, criterion_group, criterion_main};
 use std::sync::{
-    Arc,
+    Arc, Barrier,
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
@@ -205,11 +205,70 @@ fn bench_management_latency_under_load(c: &mut Criterion) {
     });
 }
 
+fn bench_multi_producer_burst_wake(c: &mut Criterion) {
+    const PRODUCERS: usize = 5;
+    const WAKES_PER_PRODUCER: usize = 32;
+
+    c.bench_function("multi_producer_burst_wake_5x32", |b| {
+        let (response_tx, response_rx) = mpsc::channel();
+        let (tx, mut rx) = ActorScheduler::new(1024, 100);
+        let waker = tx.waker();
+
+        let actor_handle = thread::spawn(move || {
+            let mut actor = LatencyActor { response_tx };
+            rx.run(&mut actor);
+        });
+
+        thread::sleep(Duration::from_millis(1));
+
+        let start_barrier = Arc::new(Barrier::new(PRODUCERS + 1));
+        let done_barrier = Arc::new(Barrier::new(PRODUCERS + 1));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let mut producer_handles = Vec::with_capacity(PRODUCERS);
+        for _ in 0..PRODUCERS {
+            let w = waker.clone();
+            let sb = Arc::clone(&start_barrier);
+            let db = Arc::clone(&done_barrier);
+            let st = Arc::clone(&stop);
+            producer_handles.push(thread::spawn(move || {
+                loop {
+                    sb.wait();
+                    if st.load(Ordering::Acquire) {
+                        break;
+                    }
+                    for _ in 0..WAKES_PER_PRODUCER {
+                        w.wake();
+                    }
+                    db.wait();
+                }
+            }));
+        }
+
+        b.iter(|| {
+            start_barrier.wait();
+            done_barrier.wait();
+            tx.send(Message::Control(())).unwrap();
+            response_rx.recv().unwrap();
+            black_box(())
+        });
+
+        stop.store(true, Ordering::Release);
+        start_barrier.wait();
+        for h in producer_handles {
+            h.join().unwrap();
+        }
+        tx.send(Message::Shutdown).unwrap();
+        actor_handle.join().unwrap();
+    });
+}
+
 criterion_group!(
     benches,
     bench_control_latency,
     bench_control_latency_under_load,
     bench_management_latency,
-    bench_management_latency_under_load
+    bench_management_latency_under_load,
+    bench_multi_producer_burst_wake
 );
 criterion_main!(benches);

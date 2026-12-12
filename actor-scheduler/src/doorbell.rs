@@ -16,13 +16,32 @@
 //! # The protocol
 //!
 //! Producer side ([`Ring`]): make the work visible (e.g. the SPSC ring's
-//! Release tail store), **then** `ring()`. Ring sets [`NOTIFIED`]; if it
-//! observes [`SLEEPING`], it unparks the consumer.
+//! Release tail store), **then** `ring()`. `ring()`, `shutdown()`, and the
+//! final `Ring::drop()` each set their wake bit ([`NOTIFIED`], [`SHUTDOWN`],
+//! or [`ORPHANED`]) with an `AcqRel` `fetch_or`. **Exactly one** producer per
+//! sleep cycle unparks the consumer: the first setter whose RMW observes bare
+//! [`SLEEPING`] with no wake bit already set (`old & (SLEEPING | WAKE_BITS) ==
+//! SLEEPING`). Subsequent rings during the same sleep window see a wake bit
+//! already set and coalesce without calling `unpark_sleeper()`.
 //!
 //! Consumer side ([`Doorbell`]): `poll()` consumes [`NOTIFIED`] with one RMW
 //! and reports what it found. `wait()` polls, and on `Quiet` commits to sleep:
 //! it publishes its thread handle, sets [`SLEEPING`] with an RMW, and parks
-//! only if that RMW saw no pending bit.
+//! only if that RMW saw no pending wake bit.
+//!
+//! ## Coalescing latency trade-off
+//!
+//! Coalescing eliminates redundant `sleeper` mutex acquisitions and `unpark`
+//! syscalls under multi-producer bursts, and remains lost-wakeup-free:
+//! `poll()` only clears [`NOTIFIED`], [`SHUTDOWN`] and [`ORPHANED`] are
+//! sticky, and `wait()` never parks when any wake bit is set, so the first
+//! setter to observe bare [`SLEEPING`] is guaranteed to unpark. However,
+//! delegating unpark to a single designated producer trades worst-case tail
+//! wake latency under preemption: if that producer is descheduled between its
+//! `fetch_or` and `unpark_sleeper()` (which acquires the `sleeper` mutex),
+//! later rings — including Control-lane sends — coalesce behind it and the
+//! consumer stays parked until that designated thread runs and completes the
+//! unpark.
 //!
 //! # Why this needs no fences
 //!
@@ -35,10 +54,11 @@
 //! slept):
 //!
 //! - The consumer's sleep-commit (`fetch_or(SLEEPING)`) and a producer's
-//!   `fetch_or(NOTIFIED)` are totally ordered by modification order. If the
-//!   ring came first, the sleep-commit returns `NOTIFIED` and the consumer
-//!   skips the park. If the sleep-commit came first, the ring returns
-//!   `SLEEPING` and unparks. No interleaving parks on a set bit.
+//!   wake-bit `fetch_or` are totally ordered by modification order. If any
+//!   wake bit came first, the sleep-commit returns that bit and the consumer
+//!   skips the park. If the sleep-commit came first, the first wake-bit RMW
+//!   after it observes bare `SLEEPING` (with no wake bit set) and unparks. No
+//!   interleaving parks on a set bit.
 //! - Visibility of the work itself rides the same word: the AcqRel RMWs form a
 //!   release sequence, so a consumer whose `poll()` RMW is ordered after a
 //!   producer's `ring()` RMW also sees every write that producer made before
@@ -55,7 +75,8 @@ use std::thread::{self, Thread};
 /// Work is pending. Set by [`Ring::ring`], consumed by [`Doorbell::poll`].
 const NOTIFIED: u32 = 1 << 0;
 /// The consumer has committed to parking. Set and cleared only by
-/// [`Doorbell::wait`]; producers that observe it unpark the sleeper.
+/// [`Doorbell::wait`]; the first producer to set a wake bit while observing
+/// bare `SLEEPING` (with no bit in [`WAKE_BITS`] set) unparks the sleeper.
 const SLEEPING: u32 = 1 << 1;
 /// Shutdown requested. Sticky — set once by [`Ring::shutdown`], never cleared.
 const SHUTDOWN: u32 = 1 << 2;
@@ -63,6 +84,8 @@ const SHUTDOWN: u32 = 1 << 2;
 const ORPHANED: u32 = 1 << 3;
 /// The [`Doorbell`] has been dropped: nobody is listening. Sticky.
 const ABANDONED: u32 = 1 << 4;
+/// Any bit that wakes a sleeping consumer.
+const WAKE_BITS: u32 = NOTIFIED | SHUTDOWN | ORPHANED;
 
 struct Shared {
     state: AtomicU32,
@@ -70,13 +93,19 @@ struct Shared {
     rings: AtomicUsize,
     /// Where an unpark must be delivered. Written by the consumer before each
     /// sleep-commit (the consumer may migrate threads between waits), read by
-    /// producers only after observing [`SLEEPING`] — which synchronizes with
-    /// the registration, so the handle they read is the current one.
+    /// the designated unparking producer after observing bare [`SLEEPING`] —
+    /// which synchronizes with the registration, so the handle it reads is the
+    /// current one.
     sleeper: Mutex<Option<Thread>>,
+    #[cfg(test)]
+    unpark_calls: AtomicUsize,
 }
 
 impl Shared {
     fn unpark_sleeper(&self) {
+        #[cfg(test)]
+        self.unpark_calls.fetch_add(1, Ordering::Relaxed);
+
         if let Some(t) = self
             .sleeper
             .lock()
@@ -127,6 +156,8 @@ impl Doorbell {
             state: AtomicU32::new(0),
             rings: AtomicUsize::new(1),
             sleeper: Mutex::new(None),
+            #[cfg(test)]
+            unpark_calls: AtomicUsize::new(0),
         });
         (
             Ring {
@@ -178,7 +209,7 @@ impl Doorbell {
             // unpark us), or something landed since poll() and we skip the
             // park entirely. There is no window to sleep through.
             let old = self.shared.state.fetch_or(SLEEPING, Ordering::AcqRel);
-            if old & (NOTIFIED | SHUTDOWN | ORPHANED) == 0 {
+            if old & WAKE_BITS == 0 {
                 thread::park();
             }
             self.shared.state.fetch_and(!SLEEPING, Ordering::AcqRel);
@@ -206,7 +237,7 @@ impl Ring {
     /// whose lanes just accepted a message; the caller decides.
     pub(crate) fn ring(&self) -> bool {
         let old = self.shared.state.fetch_or(NOTIFIED, Ordering::AcqRel);
-        if old & SLEEPING != 0 {
+        if old & (SLEEPING | WAKE_BITS) == SLEEPING {
             self.shared.unpark_sleeper();
         }
         old & ABANDONED == 0
@@ -220,7 +251,7 @@ impl Ring {
     /// Returns `false` if the consumer is already gone.
     pub(crate) fn shutdown(&self) -> bool {
         let old = self.shared.state.fetch_or(SHUTDOWN, Ordering::AcqRel);
-        if old & SLEEPING != 0 {
+        if old & (SLEEPING | WAKE_BITS) == SLEEPING {
             self.shared.unpark_sleeper();
         }
         old & ABANDONED == 0
@@ -244,7 +275,7 @@ impl Drop for Ring {
         // atomic state word itself.
         if self.shared.rings.fetch_sub(1, Ordering::Release) == 1 {
             let old = self.shared.state.fetch_or(ORPHANED, Ordering::AcqRel);
-            if old & SLEEPING != 0 {
+            if old & (SLEEPING | WAKE_BITS) == SLEEPING {
                 self.shared.unpark_sleeper();
             }
         }
@@ -406,5 +437,157 @@ mod tests {
         }
         assert_eq!(last, ROUNDS, "final publish lost");
         producer.join().unwrap();
+    }
+
+    #[test]
+    fn burst_wakeups_coalesce_to_single_unpark() {
+        let (ring, bell) = Doorbell::new();
+        *bell.shared.sleeper.lock().unwrap() = Some(thread::current());
+        bell.shared.state.store(SLEEPING, Ordering::Release);
+
+        for _ in 0..16 {
+            assert!(ring.ring());
+        }
+        assert!(ring.shutdown());
+        drop(ring);
+
+        assert_eq!(bell.shared.unpark_calls.load(Ordering::Relaxed), 1);
+
+        // Also verify shutdown-first followed by ring and drop coalesces to 1.
+        let (ring2, bell2) = Doorbell::new();
+        *bell2.shared.sleeper.lock().unwrap() = Some(thread::current());
+        bell2.shared.state.store(SLEEPING, Ordering::Release);
+
+        assert!(ring2.shutdown());
+        assert!(ring2.ring());
+        drop(ring2);
+
+        assert_eq!(bell2.shared.unpark_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn consumer_migration_between_threads_wakes_new_thread() {
+        let (ring, bell) = Doorbell::new();
+
+        // Thread 1: initial registration and wake.
+        let ring1 = ring.clone();
+        let t1 = thread::spawn(move || {
+            let mut bell = bell;
+            let waker = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(20));
+                assert!(ring1.ring());
+            });
+            assert_eq!(bell.wait(), Chime::Work);
+            waker.join().unwrap();
+            bell
+        });
+        let bell = t1.join().unwrap();
+
+        // Thread 2: migrates sleeper registration and wakes across repeated waits.
+        let ring2 = ring.clone();
+        let t2 = thread::spawn(move || {
+            let mut bell = bell;
+            for _ in 0..2 {
+                let r = ring2.clone();
+                let waker = thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(20));
+                    assert!(r.ring());
+                });
+                assert_eq!(bell.wait(), Chime::Work);
+                waker.join().unwrap();
+            }
+            bell
+        });
+        let bell = t2.join().unwrap();
+
+        // Thread 3: migrates again and wakes on shutdown.
+        let t3 = thread::spawn(move || {
+            let mut bell = bell;
+            let waker = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(20));
+                assert!(ring.shutdown());
+            });
+            assert_eq!(bell.wait(), Chime::Shutdown);
+            waker.join().unwrap();
+        });
+        t3.join().unwrap();
+    }
+
+    #[test]
+    fn concurrent_ring_shutdown_and_drop_wakeups() {
+        for _ in 0..200 {
+            let (ring, mut bell) = Doorbell::new();
+            let barrier = Arc::new(std::sync::Barrier::new(5));
+
+            let mut handles = Vec::with_capacity(4);
+            for idx in 0..4 {
+                let r = ring.clone();
+                let b = Arc::clone(&barrier);
+                handles.push(thread::spawn(move || {
+                    b.wait();
+                    match idx {
+                        0 | 1 => {
+                            for _ in 0..8 {
+                                assert!(r.ring());
+                            }
+                        }
+                        2 => {
+                            assert!(r.shutdown());
+                        }
+                        _ => {
+                            assert!(r.ring());
+                            drop(r);
+                        }
+                    }
+                }));
+            }
+            drop(ring);
+
+            barrier.wait();
+            loop {
+                match bell.wait() {
+                    Chime::Work => {}
+                    Chime::Shutdown => break,
+                    other => panic!("unexpected chime: {other:?}"),
+                }
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+            assert_eq!(bell.poll(), Chime::Shutdown);
+        }
+
+        // Concurrent ring + last-ring-drop (no shutdown) always terminates with Orphaned.
+        for _ in 0..200 {
+            let (ring, mut bell) = Doorbell::new();
+            let barrier = Arc::new(std::sync::Barrier::new(5));
+
+            let mut handles = Vec::with_capacity(4);
+            for _ in 0..4 {
+                let r = ring.clone();
+                let b = Arc::clone(&barrier);
+                handles.push(thread::spawn(move || {
+                    b.wait();
+                    for _ in 0..8 {
+                        assert!(r.ring());
+                    }
+                    drop(r);
+                }));
+            }
+            drop(ring);
+
+            barrier.wait();
+            loop {
+                match bell.wait() {
+                    Chime::Work => {}
+                    Chime::Orphaned => break,
+                    other => panic!("unexpected chime: {other:?}"),
+                }
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+            assert_eq!(bell.poll(), Chime::Orphaned);
+        }
     }
 }
