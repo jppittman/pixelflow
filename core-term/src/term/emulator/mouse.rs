@@ -86,11 +86,7 @@ fn button_base_code(button: MouseButton) -> u8 {
         MouseButton::ScrollDown => 65,
         MouseButton::Other(n) => {
             // Buttons 4+ map to codes 128+
-            if n >= 4 {
-                128 + n - 4
-            } else {
-                n
-            }
+            if n >= 4 { 128 + n - 4 } else { n }
         }
     }
 }

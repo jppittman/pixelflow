@@ -272,15 +272,15 @@ fn mixed_priority_messages_all_delivered() {
         struct Counter(Arc<(AtomicUsize, AtomicUsize, AtomicUsize)>);
         impl Actor<i32, i32, i32> for Counter {
             fn handle_data(&mut self, _: i32) -> HandlerResult {
-                self.0 .0.fetch_add(1, Ordering::SeqCst);
+                self.0.0.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             }
             fn handle_control(&mut self, _: i32) -> HandlerResult {
-                self.0 .1.fetch_add(1, Ordering::SeqCst);
+                self.0.1.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             }
             fn handle_management(&mut self, _: i32) -> HandlerResult {
-                self.0 .2.fetch_add(1, Ordering::SeqCst);
+                self.0.2.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             }
             fn handle_os(&mut self, _status: SystemStatus) -> Result<ActorStatus, HandlerError> {

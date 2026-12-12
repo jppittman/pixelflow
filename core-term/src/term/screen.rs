@@ -17,8 +17,8 @@ use std::sync::Arc;
 
 use crate::config::CONFIG;
 use crate::glyph::{AttrFlags, Attributes, ContentCell, Glyph};
-use crate::term::snapshot::{Point, Selection, SelectionMode, SelectionRange};
 use crate::term::MIN_GRID_DIMENSION;
+use crate::term::snapshot::{Point, Selection, SelectionMode, SelectionRange};
 use log::{trace, warn};
 
 // Define a type alias for a single row in the grid
@@ -161,9 +161,7 @@ impl Screen {
         let scrollback_limit_from_config = CONFIG.behavior.scrollback_lines;
         trace!(
             "Creating new Screen: {}x{}, scrollback: {}",
-            w,
-            h,
-            scrollback_limit_from_config
+            w, h, scrollback_limit_from_config
         );
 
         let grid: Grid = (0..h)
@@ -305,9 +303,7 @@ impl Screen {
         }
         trace!(
             "Scrolling up by {} lines in region ({}, {})",
-            n_val,
-            self.scroll_top,
-            self.scroll_bot
+            n_val, self.scroll_top, self.scroll_bot
         );
 
         let width = self.width;
@@ -377,9 +373,7 @@ impl Screen {
         }
         trace!(
             "Scrolling down by {} lines in region ({}, {}) with default fill",
-            n_val,
-            self.scroll_top,
-            self.scroll_bot
+            n_val, self.scroll_top, self.scroll_bot
         );
 
         let width = self.width;
@@ -685,8 +679,7 @@ impl Screen {
         }
         trace!(
             "Scrolling region set to (0-based: {}, {}).",
-            self.scroll_top,
-            self.scroll_bot
+            self.scroll_top, self.scroll_bot
         );
     }
 
@@ -843,10 +836,7 @@ impl Screen {
         self.mark_dirty_for_selection();
         trace!(
             "Selection started at ({}, {}) with mode {:?}. Active: {}",
-            point.x,
-            point.y,
-            mode,
-            self.selection.is_active
+            point.x, point.y, mode, self.selection.is_active
         );
     }
 
@@ -872,9 +862,7 @@ impl Screen {
         if let Some(range) = &self.selection.range {
             trace!(
                 "Selection updated. End point: ({}, {}). Active: {}",
-                range.end.x,
-                range.end.y,
-                self.selection.is_active
+                range.end.x, range.end.y, self.selection.is_active
             );
         }
     }

@@ -1,7 +1,7 @@
 [package]
 name = "pixelflow-compiler"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
 rust-version.workspace = true
 description = "Procedural macros for PixelFlow: express algebra, get SIMD"
 license = "Apache-2.0"

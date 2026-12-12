@@ -11,8 +11,8 @@
 
 use super::tests::{Command, Parsed};
 use super::{
-    commands::{AnsiCommand, Attribute, CsiCommand},
     AnsiProcessor,
+    commands::{AnsiCommand, Attribute, CsiCommand},
 };
 use crate::color::{Color, NamedColor};
 use pixelflow_pict::pairwise;

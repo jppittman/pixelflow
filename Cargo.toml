@@ -12,6 +12,7 @@ panic = "abort"
 
 # Workspace-wide lints - prevents swallowing errors with `let _ = `
 [workspace.package]
+edition = "2024"
 # The never type `!` and the Cargo lint and cooldown settings in this
 # workspace are stable as of 1.100.
 rust-version = "1.100"

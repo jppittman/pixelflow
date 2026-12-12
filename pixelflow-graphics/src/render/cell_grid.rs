@@ -23,7 +23,7 @@ use pixelflow_core::{
     PlaneRegion, UniformBlock,
 };
 
-use crate::render::packed::{pack_scalar, PackedFrame, PackedManifold};
+use crate::render::packed::{PackedFrame, PackedManifold, pack_scalar};
 use crate::scene3d::Rgba;
 
 /// A cell grid compiled for one shape and one pixel byte order.
@@ -240,9 +240,9 @@ impl CellGridPackedFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::Pixel;
     use crate::render::color::Rgba8;
     use crate::render::packed::packed_kernel;
-    use crate::render::Pixel;
     use pixelflow_core::{CellGridFrame, CellGridProgram};
     use pixelflow_ir::arena::BufferIdentity;
     use pixelflow_ir::{ExprArena, ExprId};
@@ -1007,7 +1007,7 @@ mod tests {
     #[test]
     #[ignore = "telemetry dumper: PIXELFLOW_TELEMETRY_DIR=<dir> cargo test -p pixelflow-graphics --release -- --ignored dump_production_scene_arenas"]
     fn dump_production_scene_arenas() {
-        use crate::scene3d::{checker, sky, Hit, Plane, Ray, Rgba, Sphere};
+        use crate::scene3d::{Hit, Plane, Ray, Rgba, Sphere, checker, sky};
         use pixelflow_core::{Kernel, Uniform};
 
         let dir = std::path::PathBuf::from(
@@ -1147,8 +1147,8 @@ mod tests {
         path: &std::path::Path,
     ) {
         use core::fmt::Write as _;
-        use pixelflow_ir::arena::ExprNode;
         use pixelflow_ir::Bound;
+        use pixelflow_ir::arena::ExprNode;
         let len = arena.len();
         let mut reachable = vec![false; len];
         let mut stack = vec![root];
