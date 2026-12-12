@@ -5,8 +5,14 @@
 )]
 
 use crate::api::public::{ColorSpace, WindowDescriptor};
+use crate::display::messages::{Window, WindowMeta};
+use crate::display::ops::{DriverOut, PlatformOps};
 use crate::error::RuntimeError;
-use crate::platform::macos::cocoa::{NSPoint, NSRect, NSSize, NSView, NSWindow};
+use crate::platform::PlatformFrame;
+use crate::platform::macos::cocoa::{self, NSPoint, NSRect, NSSize, NSView, NSWindow};
+use crate::platform::macos::display_link::DisplayLink;
+use crate::platform::macos::platform::MetalOps;
+use crate::platform::macos::surface::Unlocked;
 use crate::platform::macos::sys::{self, BOOL, Id, NO, YES};
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
@@ -16,6 +22,20 @@ use std::sync::{Mutex, OnceLock};
 /// delegate synchronously on the main thread while the pump routes the click
 /// through `sendEvent:`; the pump drains this queue at the end of the same
 /// handle_os pass and emits `DisplayEvent::CloseRequested`.
+/// `kCAGravityTopLeft`.
+const CONTENTS_GRAVITY_TOP_LEFT: &str = "topLeft";
+
+/// A window's presentation state, for tests and diagnosis: see [`MacWindow::presentation`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Presentation {
+    /// A frame is the layer's contents.
+    pub shown: bool,
+    /// Displaced frames not yet given back.
+    pub held: usize,
+    /// The display link is firing.
+    pub link_running: bool,
+}
+
 static CLOSED_WINDOWS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 /// Take all windows closed since the last drain.
@@ -91,21 +111,65 @@ fn delegate_class() -> sys::Class {
     }) as sys::Class
 }
 
+/// `NSViewLayerContentsRedrawNever`: AppKit never redraws the view's backing layer, so the
+/// contents it shows are only ever the surface [`MacWindow::present`] set.
+const LAYER_CONTENTS_REDRAW_NEVER: isize = 0;
+
 pub struct MacWindow {
     pub(crate) window: NSWindow,
     pub(crate) view: NSView,
-    pub(crate) layer: Id, // CAMetalLayer
+    /// The view's backing layer, a plain `CALayer` whose contents are the shown surface.
+    pub(crate) layer: Id,
     /// Retained delegate instance; NSWindow's `delegate` property is weak.
     #[allow(dead_code)]
     delegate: Id,
+    /// Fires while `held` is not empty.
+    link: DisplayLink,
+    /// The frame the layer shows. Not checked for release: it is in use until displaced.
+    shown: Option<OnScreen>,
+    /// Frames displaced from the layer that the window server may still be reading.
+    held: Vec<OnScreen>,
+    /// What the window's color values mean: every surface allocated for it is tagged with it.
+    color_space: ColorSpace,
     pub(crate) current_width: u32,
     pub(crate) current_height: u32,
 }
 
+/// A frame the window server may be reading: its surface unlocked, so it cannot be written, and
+/// what is needed to make it a `Window` again.
+#[derive(Debug)]
+struct OnScreen {
+    surface: Unlocked,
+    meta: WindowMeta,
+    width: u32,
+    height: u32,
+    pitch: u32,
+}
+
+impl OnScreen {
+    fn unlock(window: Window) -> Self {
+        let (frame, meta) = window.tear();
+        let (width, height, pitch) = (frame.width, frame.height, frame.pitch());
+        let narrow = |n: usize| u32::try_from(n).expect("a frame extent past u32");
+        Self {
+            surface: frame.data.unlock(),
+            meta,
+            width: narrow(width),
+            height: narrow(height),
+            pitch: narrow(pitch),
+        }
+    }
+
+    /// Locked again, so it is a frame the renderer may write.
+    fn lock(self) -> Window {
+        let frame =
+            PlatformFrame::from_memory(self.surface.lock(), self.width, self.height, self.pitch);
+        Window::rejoin(frame, self.meta)
+    }
+}
+
 impl MacWindow {
     pub fn new(desc: WindowDescriptor) -> Result<Self, RuntimeError> {
-        // The one color space there is; a second is a compile error here until macOS shows it.
-        let ColorSpace::Srgb = desc.color_space;
         let rect = NSRect::new(
             NSPoint::new(0.0, 0.0),
             NSSize::new(desc.width as f64, desc.height as f64),
@@ -136,42 +200,30 @@ impl MacWindow {
         };
 
         let view = NSView::alloc().init_with_frame(rect);
-
-        // Create Metal Layer
-        let layer = unsafe {
-            let cls = sys::class(b"CAMetalLayer\0");
-            sys::send(cls, sys::sel(b"layer\0"))
-        };
-
-        unsafe {
-            // [layer setDevice: MTLCreateSystemDefaultDevice()]
-            #[link(name = "Metal", kind = "framework")]
-            unsafe extern "C" {
-                fn MTLCreateSystemDefaultDevice() -> Id;
-            }
-            let device = MTLCreateSystemDefaultDevice();
-            if device.is_null() {
-                return Err(RuntimeError::MetalDeviceError);
-            }
-            sys::send_1::<(), Id>(layer, sys::sel(b"setDevice:\0"), device);
-
-            // [layer setPixelFormat: 70 (RGBA8Unorm)]
-            sys::send_1::<(), u64>(layer, sys::sel(b"setPixelFormat:\0"), 70);
-
-            // [layer setFramebufferOnly: YES] - optimization
-            sys::send_1::<(), BOOL>(layer, sys::sel(b"setFramebufferOnly:\0"), YES);
-
-            // Enable display sync - hardware VSync handles frame pacing
-            sys::send_1::<(), BOOL>(layer, sys::sel(b"setDisplaySyncEnabled:\0"), YES);
-
-            // [view setLayer: layer]
-            sys::send_1::<(), Id>(view.0, sys::sel(b"setLayer:\0"), layer);
-
-            // [view setWantsLayer: YES]
-            view.set_wants_layer(true);
-        }
-
         window.set_content_view(view);
+
+        // The view's own backing layer, a plain CALayer: its contents are an IOSurface the
+        // window server reads directly (zero-copy presentation §3.8). Gravity top-left, so a
+        // resize shows the old frame at its size until the new one arrives rather than
+        // stretching it; row 0 of the surface is the top of the view.
+        let layer = unsafe {
+            view.set_wants_layer(true);
+            sys::send_1::<(), isize>(
+                view.0,
+                sys::sel(b"setLayerContentsRedrawPolicy:\0"),
+                LAYER_CONTENTS_REDRAW_NEVER,
+            );
+            let layer: Id = sys::send(view.0, sys::sel(b"layer\0"));
+            assert!(!layer.is_null(), "a view with wantsLayer has no layer");
+            let gravity = cocoa::make_nsstring(CONTENTS_GRAVITY_TOP_LEFT);
+            sys::send_1::<(), Id>(layer, sys::sel(b"setContentsGravity:\0"), gravity);
+            sys::send::<()>(gravity, sys::sel(b"release\0"));
+            let scale: f64 = sys::send(window.0, sys::sel(b"backingScaleFactor\0"));
+            sys::send_1::<(), f64>(layer, sys::sel(b"setContentsScale:\0"), scale);
+            layer
+        };
+        let link = DisplayLink::for_view(view.0);
+
         window.make_key_and_order_front();
 
         // Center window?
@@ -184,6 +236,11 @@ impl MacWindow {
             view,
             layer,
             delegate,
+            link,
+            shown: None,
+            // At most every frame but the shown one is held; sized once so a present never allocates.
+            held: Vec::with_capacity(<MetalOps as PlatformOps>::FRAMES),
+            color_space: desc.color_space,
             current_width: desc.width,
             current_height: desc.height,
         })
@@ -209,6 +266,11 @@ impl MacWindow {
 
     pub fn size(&self) -> (u32, u32) {
         (self.current_width, self.current_height)
+    }
+
+    /// What this window's color values mean.
+    pub fn color_space(&self) -> ColorSpace {
+        self.color_space
     }
 
     pub fn scale_factor(&self) -> f64 {
@@ -281,44 +343,62 @@ impl MacWindow {
         }
     }
 
-    /// Present a frame to the window and return it for reuse. Its rows are read
-    /// `frame.pitch()` apart.
-    pub fn present(
-        &mut self,
-        frame: crate::platform::PlatformFrame,
-    ) -> crate::platform::PlatformFrame {
-        // Metal presentation logic.
+    /// Show `window`'s frame: unlock its surface and make it the layer's contents, in one
+    /// transaction with implicit animations off. Nothing reads or copies the pixels here.
+    ///
+    /// The frame stays with the window while shown. The one it displaces is held until the
+    /// window server lets go of it ([`release_unused`](Self::release_unused)), and the display
+    /// link runs while anything is held.
+    pub fn present(&mut self, window: Window) {
+        let scale = window.scale;
+        let shown = OnScreen::unlock(window);
         unsafe {
-            // Ensure drawable size matches frame
-            // setDrawableSize: takes CGSize (2x f64 = 16 bytes), not MTLSize (3x usize = 24 bytes)
-            let size = sys::CGSize {
-                width: frame.width as f64,
-                height: frame.height as f64,
-            };
-            sys::send_1::<(), sys::CGSize>(self.layer, sys::sel(b"setDrawableSize:\0"), size);
+            let transaction = sys::class(b"CATransaction\0");
+            sys::send::<()>(transaction, sys::sel(b"begin\0"));
+            sys::send_1::<(), BOOL>(transaction, sys::sel(b"setDisableActions:\0"), YES);
+            // One frame pixel is one device pixel at the density the frame was drawn for.
+            sys::send_1::<(), f64>(self.layer, sys::sel(b"setContentsScale:\0"), scale);
+            // The IOSurfaceRef is the `id` itself; the layer retains it.
+            sys::send_1::<(), Id>(
+                self.layer,
+                sys::sel(b"setContents:\0"),
+                shown.surface.as_contents(),
+            );
+            sys::send::<()>(transaction, sys::sel(b"commit\0"));
+        }
+        if let Some(displaced) = self.shown.replace(shown) {
+            self.held.push(displaced);
+        }
+        self.link.follow(self.held.len());
+    }
 
-            let drawable: Id = sys::send(self.layer, sys::sel(b"nextDrawable\0"));
-            if !drawable.is_null() {
-                let texture: Id = sys::send(drawable, sys::sel(b"texture\0"));
-
-                let region = sys::MTLRegion::new_2d(0, 0, frame.width, frame.height);
-                let bytes = frame.as_bytes().as_ptr() as *const c_void;
-                let bytes_per_row = frame.bytes_per_row();
-
-                sys::send_4::<(), sys::MTLRegion, usize, *const c_void, usize>(
-                    texture,
-                    sys::sel(b"replaceRegion:mipmapLevel:withBytes:bytesPerRow:\0"),
-                    region,
-                    0,
-                    bytes,
-                    bytes_per_row,
-                );
-
-                sys::send::<()>(drawable, sys::sel(b"present\0"));
+    /// Give back, through `out`, every displaced frame the window server no longer reads,
+    /// locked again so it can be lent. Each leaves `held` as it is given back, so none is given
+    /// back twice. Returns whether any was.
+    ///
+    /// Called at every `handle_os` pass, which the display link's refresh wakes while anything
+    /// is held; there is no other clock.
+    pub fn release_unused(&mut self, out: &mut DriverOut) -> bool {
+        let before = self.held.len();
+        let mut i = 0;
+        while i < self.held.len() {
+            match self.held[i].surface.is_in_use() {
+                true => i += 1,
+                false => out.blitted(self.held.swap_remove(i).lock()),
             }
         }
-        // Return the frame for reuse
-        frame
+        self.link.follow(self.held.len());
+        self.held.len() != before
+    }
+
+    /// Whether a frame is shown, how many displaced frames are held, and whether the display
+    /// link is running.
+    pub fn presentation(&self) -> Presentation {
+        Presentation {
+            shown: self.shown.is_some(),
+            held: self.held.len(),
+            link_running: self.link.is_running(),
+        }
     }
 
     pub fn poll_resize(&mut self) -> Option<(u32, u32)> {
@@ -336,8 +416,6 @@ impl MacWindow {
             if width != self.current_width || height != self.current_height {
                 self.current_width = width;
                 self.current_height = height;
-                // Update drawable size immediately to avoid flickering
-                self.set_size(width, height);
                 return Some((width, height));
             }
         }
@@ -352,7 +430,7 @@ mod tests {
     use crate::platform::macos::sys::{self, Id};
 
     #[test]
-    #[ignore = "Requires macOS window server and Metal device"]
+    #[ignore = "Requires the main thread of a process with a window server"]
     fn window_creation() {
         let desc = WindowDescriptor {
             width: 800,
@@ -374,44 +452,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Requires macOS window server and Metal device"]
-    fn metal_layer_config() {
-        let desc = WindowDescriptor {
-            width: 100,
-            height: 100,
-            title: "Layer Test".to_string(),
-            ..Default::default()
-        };
-        let window = MacWindow::new(desc).expect("Failed to create window");
-
-        unsafe {
-            let layer = window.layer;
-            assert!(!layer.is_null());
-
-            // Check pixel format (70 = BGRA8Unorm or 80 = RGBA8Unorm?)
-            // The code sets 70.
-            let format: u64 = sys::send(layer, sys::sel(b"pixelFormat\0"));
-            assert_eq!(
-                format, 70,
-                "Pixel format should be 70 (BGRA8Unorm_sRGB or similar)"
-            );
-
-            // Check device is attached
-            let device: Id = sys::send(layer, sys::sel(b"device\0"));
-            assert!(!device.is_null(), "Metal layer must have a device attached");
-
-            // Check framebufferOnly is YES
-            let fb_only: sys::BOOL = sys::send(layer, sys::sel(b"framebufferOnly\0"));
-            assert_eq!(
-                fb_only,
-                sys::YES,
-                "framebufferOnly should be YES for performance"
-            );
-        }
-    }
-
-    #[test]
-    #[ignore = "Requires macOS window server and Metal device"]
+    #[ignore = "Requires the main thread of a process with a window server"]
     fn resize_state() {
         let desc = WindowDescriptor {
             width: 200,
@@ -446,21 +487,9 @@ mod tests {
 
     #[test]
     fn abi_alignment() {
-        // Verify our assumption about ABI alignment for MTLSize vs CGSize
-        // This is a static check of our struct definitions vs likely platform values
+        // CGSize is two CGFloats (f64 on 64-bit macOS): `setContentSize:` takes it by value.
         use std::mem;
-
-        // These sizes must match what the platform expects.
-        // On 64-bit macOS:
-        // CGFloat is double (8 bytes)
         assert_eq!(mem::size_of::<sys::CGSize>(), 16);
         assert_eq!(mem::align_of::<sys::CGSize>(), 8);
-
-        // NSUInteger is u64 (8 bytes)
-        // MTLSize is 3x NSUInteger
-        assert_eq!(mem::size_of::<sys::MTLSize>(), 24);
-        assert_eq!(mem::align_of::<sys::MTLSize>(), 8);
-
-        // Ensure we are using the right types in window.rs
     }
 }

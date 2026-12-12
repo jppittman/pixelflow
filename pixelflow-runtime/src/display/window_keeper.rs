@@ -196,11 +196,11 @@ impl WindowKeeper {
     }
 }
 
-/// A heap frame at `surface`'s lattice: the allocator for tests that drive a keeper with no
+/// A frame at `surface`'s lattice: the allocator for tests that drive a keeper with no
 /// platform.
 #[cfg(test)]
-pub(crate) fn heap_frame(surface: &Surface) -> PlatformFrame {
-    crate::pixel::heap_frame(surface.frame_width, surface.frame_height)
+pub(crate) fn frame_at(surface: &Surface) -> PlatformFrame {
+    crate::testing::frame(surface.frame_width, surface.frame_height)
 }
 
 #[cfg(test)]
@@ -225,7 +225,7 @@ mod tests {
 
     /// The platform reports `surface`, as `PlatformActor` relays it.
     fn resize(keeper: &mut WindowKeeper, surface: Surface) {
-        keeper.surface_changed(surface, heap_frame);
+        keeper.surface_changed(surface, frame_at);
     }
 
     /// Present a current buffer and rest it, as the driver does after a blit.
@@ -452,7 +452,7 @@ mod tests {
                 frame_height: 600,
                 scale: 2.0,
             },
-            |surface| crate::pixel::heap_frame(surface.width_px, surface.height_px),
+            |surface| crate::testing::frame(surface.width_px, surface.height_px),
         );
     }
 }

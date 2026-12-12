@@ -269,7 +269,7 @@ mod tests {
     use super::*;
     use crate::api::public::WindowId;
     use crate::display::messages::Surface;
-    use crate::display::window_keeper::{WindowKeeper, heap_frame};
+    use crate::display::window_keeper::{WindowKeeper, frame_at};
 
     /// Frames per window, as both platforms choose today: what these tests pin must hold with
     /// a spare frame in the pool, the way production runs.
@@ -294,7 +294,7 @@ mod tests {
             frame_height: 100,
             scale: 1.0,
         };
-        keeper.surface_changed(surface, heap_frame);
+        keeper.surface_changed(surface, frame_at);
         keeper.request();
         keeper.pending_grant().expect("a buffer is at rest")
     }
@@ -413,7 +413,7 @@ mod node_tests {
     use super::*;
     use crate::api::public::WindowId;
     use crate::display::messages::Surface;
-    use crate::display::window_keeper::{Presented, WindowKeeper, heap_frame};
+    use crate::display::window_keeper::{Presented, WindowKeeper, frame_at};
 
     /// Frames per window, as both platforms choose today: what these tests pin must hold with
     /// a spare frame in the pool, the way production runs.
@@ -649,7 +649,7 @@ mod node_tests {
                 frame_height: height_px,
                 scale: 1.0,
             };
-            self.driver_spy.keeper.surface_changed(surface, heap_frame);
+            self.driver_spy.keeper.surface_changed(surface, frame_at);
             // A resize can answer a request that was refused while the old buffer was out, which
             // is why `PlatformActor` flushes here too.
             self.driver_spy.grant();
@@ -666,7 +666,7 @@ mod node_tests {
                 .pop_front()
                 .expect("a render must be outstanding to complete");
             let sent = self.mgmt_tx.try_send(RenderResponse {
-                frame: crate::pixel::heap_frame(meta.width_px, meta.height_px),
+                frame: crate::testing::frame(meta.width_px, meta.height_px),
                 render_time: Some(Duration::from_millis(1)),
                 meta,
             });

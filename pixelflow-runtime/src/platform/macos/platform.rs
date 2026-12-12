@@ -3,16 +3,21 @@ use crate::display::messages::{DisplayControl, DisplayData, DisplayEvent, Displa
 use crate::display::ops::{DriverOut, PlatformOps};
 use crate::error::RuntimeError;
 use crate::input::Selection;
-use crate::platform::PlatformFrame;
 use crate::platform::macos::cocoa::{self, NSApplication, NSPasteboard, event_type};
 use crate::platform::macos::events;
 use crate::platform::macos::sys;
 use crate::platform::macos::window::MacWindow;
+use crate::platform::macos::window::Presentation;
+use crate::platform::{PlatformFrame, PlatformMemory};
 use actor_scheduler::{ActorStatus, HandlerError, HandlerResult, SystemStatus};
 
 use std::collections::HashMap;
 
 const NS_APPLICATION_ACTIVATION_POLICY_REGULAR: isize = 0;
+
+/// The run-loop mode the pump's `nextEventMatchingMask` runs, `NSDefaultRunLoopMode`. Anything
+/// that must wake the pump (the display link) is scheduled in it.
+pub(crate) const PUMP_MODE: &str = "kCFRunLoopDefaultMode";
 
 /// The macOS Platform Actor.
 /// Manages NSApplication, NSWindows, and Event Loop.
@@ -58,33 +63,47 @@ impl MetalOps {
 }
 
 impl PlatformOps for MetalOps {
-    /// One frame shown while the next is drawn: with presentation still a synchronous copy, a
-    /// shown frame is free again before the next is finished.
-    const FRAMES: usize = 2;
+    /// Three: one shown, one drawn, and one displaced that the window server has not let go of.
+    /// Measured on a 120 Hz Retina display (zero-copy presentation §5, PR 3 spike, 2026-12-11):
+    /// a displaced surface is in use for 4–22 ms after the swap, and at the next frame's start it
+    /// was still in use 2–28% of the time, so with two the renderer would wait on the window
+    /// server that often.
+    const FRAMES: usize = 3;
 
-    /// A heap frame at the surface's lattice: presentation still copies it into a Metal texture, so
-    /// any memory will do until zero-copy PR 3 makes it an `IOSurface`.
+    /// An `IOSurface` at the surface's lattice, locked for the renderer. Its pitch is the
+    /// surface's own `bytesPerRow / 4`.
+    /// Tagged with the window's color space, so the window server converts it for the display.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `surface` names no window this platform has: the keeper asks only for a window
+    /// the ops just reported, so that is a frame nobody can show.
     fn allocate(&mut self, surface: &Surface) -> PlatformFrame {
-        PlatformFrame::new(surface.frame_width, surface.frame_height)
+        let color_space = self
+            .windows
+            .get(&surface.id)
+            .unwrap_or_else(|| panic!("allocate for window {:?}, which is not open", surface.id))
+            .color_space();
+        let (memory, pitch) =
+            PlatformMemory::new(surface.frame_width, surface.frame_height, color_space);
+        PlatformFrame::from_memory(memory, surface.frame_width, surface.frame_height, pitch)
     }
 
     fn handle_data(&mut self, msg: DisplayData, out: &mut DriverOut) -> HandlerResult {
-        match msg {
-            DisplayData::Present { mut window } => {
-                log::trace!("MetalOps: Presenting frame for window {:?}", window.id);
-                // Present to the native window, get back the frame
-                if let Some(win) = self.windows.get_mut(&window.id) {
-                    // Present returns the frame after blitting
-                    window.frame = win.present(window.frame);
-                } else {
-                    log::warn!(
-                        "MetalOps: Window {:?} not found, returning window without presenting",
-                        window.id
-                    );
-                }
-                out.blitted(window);
-            }
-        }
+        let DisplayData::Present { window } = msg;
+        log::trace!("MetalOps: Presenting frame for window {:?}", window.id);
+        let Some(win) = self.windows.get_mut(&window.id) else {
+            // The window is gone; the frame was never shown, so it is free at once.
+            log::warn!(
+                "MetalOps: Window {:?} not found, returning its frame unshown",
+                window.id
+            );
+            out.blitted(window);
+            return Ok(());
+        };
+        // Not released here: the frame this displaces is always still in use right after the
+        // swap. It is given back from `handle_os`.
+        win.present(window);
         Ok(())
     }
 
@@ -186,11 +205,11 @@ impl PlatformOps for MetalOps {
                     }
                 }
             }
+            // Dropping the window releases its shown and held frames (they are of a window
+            // that no longer exists, so they go nowhere) and stops its display link.
             DisplayMgmt::Destroy { id } => {
                 if let Some(mut win) = self.windows.remove(&id) {
                     win.hide();
-                    // Drop closes it implicitly or we call close
-                    // win.window.close(); // If we expose it
                     self.window_map.remove(&(win.window.0 as usize));
                 }
             }
@@ -231,7 +250,7 @@ impl PlatformOps for MetalOps {
                 sys::send(cls, sys::sel(b"distantPast\0"))
             };
 
-            let mode = cocoa::make_nsstring("kCFRunLoopDefaultMode");
+            let mode = cocoa::make_nsstring(PUMP_MODE);
 
             // Poll for window resize
             for (id, mac_window) in self.windows.iter_mut() {
@@ -354,6 +373,12 @@ impl PlatformOps for MetalOps {
                 }
             }
 
+            // Give back every displaced frame the window server has let go of. This pass is the
+            // transition the release follows: a message, an event, or a display refresh woke it.
+            for win in self.windows.values_mut() {
+                processed_any |= win.release_unused(out);
+            }
+
             // Busy after real work so the scheduler re-drains its lanes before
             // blocking on the doorbell (a dequeued wake event usually means
             // messages are waiting).
@@ -363,6 +388,14 @@ impl PlatformOps for MetalOps {
                 ActorStatus::Idle
             })
         }
+    }
+}
+
+impl MetalOps {
+    /// Window `id`'s presentation state, or `None` if there is no such window.
+    #[must_use]
+    pub fn presentation(&self, id: WindowId) -> Option<Presentation> {
+        self.windows.get(&id).map(MacWindow::presentation)
     }
 }
 

@@ -267,7 +267,7 @@ mod tests {
     use super::*;
     use crate::api::public::WindowId;
     use crate::display::messages::Surface;
-    use crate::display::window_keeper::{WindowKeeper, heap_frame};
+    use crate::display::window_keeper::{WindowKeeper, frame_at};
 
     /// Frames per window, as both platforms choose today: what these tests pin must hold with
     /// a spare frame in the pool, the way production runs.
@@ -311,7 +311,7 @@ mod tests {
             frame_height: frame.1,
             scale,
         };
-        keeper.surface_changed(surface, heap_frame);
+        keeper.surface_changed(surface, frame_at);
         keeper
     }
 

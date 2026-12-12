@@ -49,42 +49,6 @@ pub const NO: BOOL = 0;
 
 pub const NS_APP_DEFINED: u64 = 15;
 
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct MTLOrigin {
-    pub x: usize, // NSUInteger
-    pub y: usize,
-    pub z: usize,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct MTLSize {
-    pub width: usize,
-    pub height: usize,
-    pub depth: usize,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct MTLRegion {
-    pub origin: MTLOrigin,
-    pub size: MTLSize,
-}
-
-impl MTLRegion {
-    pub fn new_2d(x: usize, y: usize, width: usize, height: usize) -> Self {
-        Self {
-            origin: MTLOrigin { x, y, z: 0 },
-            size: MTLSize {
-                width,
-                height,
-                depth: 1,
-            },
-        }
-    }
-}
-
 // --- Raw FFI ---
 
 #[link(name = "Cocoa", kind = "framework")]
