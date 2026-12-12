@@ -51,7 +51,10 @@ jobs:
 
       - name: Classify changed files
         id: scope
-        run: python3 scripts/benchmark_regression.py classify-changes --base HEAD~1 --head HEAD
+        run: |
+          python3 scripts/benchmark_regression.py classify-changes \
+            --base "${{ github.event.before }}" \
+            --head HEAD
 
       - name: Install Rust
         if: steps.scope.outputs.skip_benchmarks != 'true'
@@ -149,7 +152,7 @@ jobs:
             --current-output benchmark_results/output.txt \
             --gh-pages-ref origin/gh-pages \
             --head-sha "${{ github.sha }}" \
-            --base-ref HEAD~1 \
+            --base-ref "${{ github.event.before }}" \
             --threshold 1.25 \
             --rounds 3 \
             --max-candidates 10 \
