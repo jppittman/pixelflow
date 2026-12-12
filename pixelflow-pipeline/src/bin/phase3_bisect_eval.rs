@@ -34,13 +34,14 @@ use serde_json::Value;
 use pixelflow_ir::{ExprArena, ExprId};
 use pixelflow_pipeline::schema::fnv1a64_hex;
 use pixelflow_pipeline::training::corpus::read_corpus;
+use pixelflow_pipeline::training::eval::{CeilingLabel, stop_name};
 use pixelflow_pipeline::training::guide_linear::{
     load_linear_guide, per_rule_rate_guide_from_report,
 };
-use pixelflow_pipeline::training::structural::FenceKey;
+use pixelflow_pipeline::training::split::{assert_train_fence, train_fence_keys};
 use pixelflow_search::egraph::{
-    AnytimeCurveOutput, Budget, CostModel, KeepJournal, Optimizer, RuleSet, SaturationStop,
-    config_for_node_count, run_anytime_curve,
+    AnytimeCurveOutput, Budget, CostModel, KeepJournal, Optimizer, RuleSet, config_for_node_count,
+    run_anytime_curve,
 };
 use pixelflow_search::nnue::guide::SaturationGuide;
 use pixelflow_search::nnue::guide::linear::PerRuleRateGuide;
@@ -111,16 +112,6 @@ struct Row {
     arms: BTreeMap<String, Arm>,
 }
 
-fn stop_name(stop: SaturationStop) -> &'static str {
-    match stop {
-        SaturationStop::Quiesced => "quiesced",
-        SaturationStop::ApplicationBudget => "app_budget",
-        SaturationStop::MintedCap => "class_cap",
-        SaturationStop::IterationCeiling => "iteration_ceiling",
-        SaturationStop::Timeout => "timeout",
-    }
-}
-
 fn tier_is_classical(node_count: usize) -> bool {
     node_count > 50
 }
@@ -157,11 +148,11 @@ fn curve_to_arm(out: &AnytimeCurveOutput, seen_keys: Option<usize>) -> Arm {
                 tree_dp: k.cost.tree,
                 tree_walk: k.cost.tree,
                 dag: k.cost.dag,
-                stop: stop_name(k.stop).to_string(),
+                stop: stop_name(k.stop, CeilingLabel::IterationCeiling).to_string(),
                 clamped: k.clamped,
             })
             .collect(),
-        ended: stop_name(c.ended).to_string(),
+        ended: stop_name(c.ended, CeilingLabel::IterationCeiling).to_string(),
         ended_at_apps: c.ended_at_apps,
         seen_keys,
     }
@@ -217,36 +208,6 @@ fn control_by_index(path: &Path, rules: &RuleSet) -> PerRuleRateGuide {
     PerRuleRateGuide::from_labels(&labelled)
 }
 
-fn enforce_train_fence(corpus_dir: &Path, entries: &[(String, ExprArena, ExprId)]) {
-    let path = corpus_dir.join("corpus_train.bin");
-    assert!(
-        path.exists(),
-        "TRAIN corpus not found at {}",
-        path.display()
-    );
-    let train: HashSet<FenceKey> = read_corpus(&path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()))
-        .iter()
-        .map(|(_, a, r)| FenceKey::of(a, *r))
-        .collect();
-    let collisions: Vec<&str> = entries
-        .iter()
-        .filter(|(_, a, r)| train.contains(&FenceKey::of(a, *r)))
-        .map(|(n, _, _)| n.as_str())
-        .collect();
-    assert!(
-        collisions.is_empty(),
-        "TRAIN-fence violation: {} entries collide: {:?}",
-        collisions.len(),
-        &collisions[..collisions.len().min(10)]
-    );
-    eprintln!(
-        "bisect: TRAIN fence OK — {} entries probed against {} TRAIN structures",
-        entries.len(),
-        train.len()
-    );
-}
-
 fn existing_names(path: &Path) -> HashSet<String> {
     let Ok(f) = std::fs::File::open(path) else {
         return HashSet::new();
@@ -270,7 +231,13 @@ fn main() {
     let corpus_fnv64 = fnv1a64_hex(&corpus_bytes);
     let entries = read_corpus(&corpus_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", corpus_path.display()));
-    enforce_train_fence(Path::new(&args.corpus_dir), &entries);
+    let train_keys = train_fence_keys(Path::new(&args.corpus_dir));
+    assert_train_fence(&entries, &train_keys, &corpus_path.display().to_string());
+    eprintln!(
+        "bisect: TRAIN fence OK — {} entries probed against {} TRAIN structures",
+        entries.len(),
+        train_keys.len()
+    );
 
     let selected: Vec<&(String, ExprArena, ExprId)> = entries
         .iter()

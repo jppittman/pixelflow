@@ -65,6 +65,7 @@ use clap::Parser;
 
 use pixelflow_ir::ExprArena;
 use pixelflow_pipeline::training::corpus::read_corpus;
+use pixelflow_pipeline::training::stats::spearman;
 use pixelflow_search::egraph::{
     CostModel, EpisodeLabels, Limits, RuleId, RuleSet, Saturation, SaturationStop, extract_dag,
 };
@@ -171,55 +172,6 @@ fn quantiles(mut xs: Vec<f64>) -> (f64, f64, f64) {
         }
     };
     (q(0.25), q(0.5), q(0.75))
-}
-
-/// Average-rank Spearman correlation for small, continuous vectors (the
-/// per-rule ratio comparisons — n is at most the rule-library size, ~62).
-/// Returns `None` if either input is constant (correlation undefined, not
-/// zero-by-convention — the caller decides how to report that).
-fn spearman(xs: &[f64], ys: &[f64]) -> Option<f64> {
-    assert_eq!(xs.len(), ys.len(), "spearman: mismatched lengths");
-    let n = xs.len();
-    if n < 2 {
-        return None;
-    }
-    let rank = |v: &[f64]| -> Vec<f64> {
-        let mut idx: Vec<usize> = (0..v.len()).collect();
-        idx.sort_by(|&a, &b| v[a].partial_cmp(&v[b]).expect("spearman: NaN input"));
-        let mut ranks = vec![0.0; v.len()];
-        let mut i = 0;
-        while i < idx.len() {
-            let mut j = i;
-            while j + 1 < idx.len() && v[idx[j + 1]] == v[idx[i]] {
-                j += 1;
-            }
-            let avg_rank = ((i + 1) + (j + 1)) as f64 / 2.0;
-            for k in idx.iter().take(j + 1).skip(i) {
-                ranks[*k] = avg_rank;
-            }
-            i = j + 1;
-        }
-        ranks
-    };
-    pearson(&rank(xs), &rank(ys))
-}
-
-fn pearson(xs: &[f64], ys: &[f64]) -> Option<f64> {
-    let n = xs.len() as f64;
-    let mean_x = xs.iter().sum::<f64>() / n;
-    let mean_y = ys.iter().sum::<f64>() / n;
-    let (mut cov, mut vx, mut vy) = (0.0, 0.0, 0.0);
-    for i in 0..xs.len() {
-        let dx = xs[i] - mean_x;
-        let dy = ys[i] - mean_y;
-        cov += dx * dy;
-        vx += dx * dx;
-        vy += dy * dy;
-    }
-    if vx == 0.0 || vy == 0.0 {
-        return None;
-    }
-    Some(cov / (vx.sqrt() * vy.sqrt()))
 }
 
 /// A running 2x2 contingency table between two binary labels, observed one
