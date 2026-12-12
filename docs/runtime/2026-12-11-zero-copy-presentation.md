@@ -353,9 +353,9 @@ P3), 2026-12-11:
 ## 6. Open questions, each answered in its PR, by measurement
 
 - **The display link needs macOS 14.** The app bundle declares
-  `LSMinimumSystemVersion` 10.13 (`core-term/build.rs`). PR 3 raises it to
-  14, unless that is refused. The older `CVDisplayLink` calls back on its own
-  thread, which §2 rules out.
+  `LSMinimumSystemVersion` 10.13 (`core-term/build.rs`). Decided
+  2026-12-11: PR 3 raises it to 14 (Sonoma, 2023). The older `CVDisplayLink`
+  calls back on its own thread, which §2 rules out.
 
 - **`n = 3` on a 60 Hz display.** The spike ran at 120 Hz. At 60 Hz the
   window server holds a displaced surface roughly twice as long. PR 3
