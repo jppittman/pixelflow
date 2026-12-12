@@ -80,7 +80,7 @@ jobs:
       # stability, not compilation.
       - name: Build tests
         shell: bash
-        run: cargo nextest run ${{ matrix.cargo-args }} --no-run
+        run: cargo nextest run ${{ matrix.cargo-args }} --all-features --no-run
 
       # Run the suite 5 times to separate flaky tests from broken ones:
       #   5/5 pass  -> green
@@ -102,7 +102,7 @@ jobs:
           : > failed_tests.txt
           for i in 1 2 3 4 5; do
             echo "::group::Iteration $i/5"
-            if cargo nextest run ${{ matrix.cargo-args }} --profile ci 2>&1 | tee "run_$i.log"; then
+            if cargo nextest run ${{ matrix.cargo-args }} --all-features --profile ci 2>&1 | tee "run_$i.log"; then
               PASSES=$((PASSES + 1))
             else
               # Per-test timeouts (.config/nextest.toml) surface as TIMEOUT.
@@ -129,6 +129,11 @@ jobs:
             sort -u failed_tests.txt
             echo '```'
           } > "flake-results/$SLUG.md"
+
+      # nextest does not run doctests; run them separately.
+      - name: Run doctests
+        shell: bash
+        run: cargo test ${{ matrix.cargo-args }} --all-features --doc
 
       - name: Upload flake report
         if: always()
