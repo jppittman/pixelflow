@@ -19,13 +19,11 @@
 //! - A slot is only read when `head != tail` (not empty)
 //! - Slots are `ptr::write` / `ptr::read` (no double-drop)
 
+use crate::cache_padded::{CACHE_LINE, CachePadded};
 use std::cell::{Cell, UnsafeCell};
 use std::mem::MaybeUninit;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-/// Cache line size for padding. 64 bytes on x86, conservative default.
-const CACHE_LINE: usize = 64;
 
 /// Errors returned by `SpscSender::try_send`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,26 +43,14 @@ pub enum TryRecvError {
     Disconnected,
 }
 
-/// Cache-line padded atomic counter.
-///
-/// Ensures the producer's tail and consumer's head live on separate cache lines,
-/// eliminating false sharing between cores.
-#[repr(C)]
-struct PaddedAtomic {
-    value: AtomicUsize,
-    _pad: [u8; CACHE_LINE - size_of::<AtomicUsize>()],
-}
-
-impl PaddedAtomic {
-    const fn new(v: usize) -> Self {
-        Self {
-            value: AtomicUsize::new(v),
-            _pad: [0u8; CACHE_LINE - size_of::<AtomicUsize>()],
-        }
-    }
-}
-
 /// Shared ring buffer backing a single SPSC channel.
+///
+/// `#[repr(C)]` fixes field order so read-only / teardown-only metadata stays
+/// together on the first cache line of the struct, followed by `head` and
+/// `tail` on their own cache lines. Because `align_of::<RingBuffer<T>>()` is
+/// `CACHE_LINE`, `Arc` also pads `ArcInner`'s refcounts onto a separate line
+/// ahead of the ring metadata.
+#[repr(C)]
 struct RingBuffer<T> {
     /// Slots. Power-of-2 length for fast modulo via bitmask.
     buffer: Box<[UnsafeCell<MaybeUninit<T>>]>,
@@ -72,10 +58,6 @@ struct RingBuffer<T> {
     cap: usize,
     /// Bitmask: `cap - 1`. Index = position & mask.
     mask: usize,
-    /// Consumer's read position. Only the consumer stores to this.
-    head: PaddedAtomic,
-    /// Producer's write position. Only the producer stores to this.
-    tail: PaddedAtomic,
     /// Set (Release) by the producer's Drop, AFTER its last `tail` publish.
     /// The consumer reads it with Acquire, so observing `true` makes every
     /// message the producer ever published visible — which is what makes
@@ -84,7 +66,18 @@ struct RingBuffer<T> {
     /// nothing, so a consumer could see the count drop before the final
     /// tail store and abandon buffered messages.)
     producer_gone: AtomicBool,
+    /// Consumer's read position. Only the consumer stores to this.
+    head: CachePadded<AtomicUsize>,
+    /// Producer's write position. Only the producer stores to this.
+    tail: CachePadded<AtomicUsize>,
 }
+
+const _: () = {
+    assert!(align_of::<RingBuffer<u64>>() == CACHE_LINE);
+    assert!(size_of::<RingBuffer<u64>>() == 3 * CACHE_LINE);
+    assert!(std::mem::offset_of!(RingBuffer<u64>, head) == CACHE_LINE);
+    assert!(std::mem::offset_of!(RingBuffer<u64>, tail) == 2 * CACHE_LINE);
+};
 
 // Safety: RingBuffer is shared between exactly one producer thread and one
 // consumer thread. The producer only writes tail and buffer slots at tail,
@@ -108,9 +101,9 @@ impl<T> RingBuffer<T> {
             buffer: buffer.into_boxed_slice(),
             cap,
             mask,
-            head: PaddedAtomic::new(0),
-            tail: PaddedAtomic::new(0),
             producer_gone: AtomicBool::new(false),
+            head: CachePadded::new(AtomicUsize::new(0)),
+            tail: CachePadded::new(AtomicUsize::new(0)),
         }
     }
 }
@@ -118,8 +111,8 @@ impl<T> RingBuffer<T> {
 impl<T> Drop for RingBuffer<T> {
     fn drop(&mut self) {
         // Drop any messages still in the buffer
-        let head = *self.head.value.get_mut();
-        let tail = *self.tail.value.get_mut();
+        let head = *self.head.get_mut();
+        let tail = *self.tail.get_mut();
         for i in head..tail {
             let idx = i & self.mask;
             // Safety: slots in [head..tail) are initialized
@@ -207,8 +200,7 @@ impl<T> SpscSender<T> {
         // Check if buffer is full using cached head
         if tail - self.cached_head.get() >= self.ring.cap {
             // Refresh head from the consumer's atomic
-            self.cached_head
-                .set(self.ring.head.value.load(Ordering::Acquire));
+            self.cached_head.set(self.ring.head.load(Ordering::Acquire));
             if tail - self.cached_head.get() >= self.ring.cap {
                 // Check if consumer is gone
                 if Arc::strong_count(&self.ring) == 1 {
@@ -230,7 +222,6 @@ impl<T> SpscSender<T> {
         self.cached_tail.set(tail + 1);
         self.ring
             .tail
-            .value
             .store(self.cached_tail.get(), Ordering::Release);
 
         Ok(())
@@ -254,7 +245,7 @@ impl<T> SpscReceiver<T> {
         // Check if buffer is empty using cached tail
         if head == self.cached_tail {
             // Refresh tail from the producer's atomic
-            self.cached_tail = self.ring.tail.value.load(Ordering::Acquire);
+            self.cached_tail = self.ring.tail.load(Ordering::Acquire);
             if head == self.cached_tail {
                 // Empty — check if producer is gone. The Acquire load pairs
                 // with the Release store in SpscSender::drop, which runs
@@ -262,7 +253,7 @@ impl<T> SpscReceiver<T> {
                 // disconnect never outruns messages already sent (the CI-
                 // caught race: 256 of 100k lost at teardown).
                 if self.ring.producer_gone.load(Ordering::Acquire) {
-                    self.cached_tail = self.ring.tail.value.load(Ordering::Acquire);
+                    self.cached_tail = self.ring.tail.load(Ordering::Acquire);
                     if head == self.cached_tail {
                         return Err(TryRecvError::Disconnected);
                     }
@@ -282,10 +273,7 @@ impl<T> SpscReceiver<T> {
 
         // Publish: free the slot for the producer
         self.cached_head = head + 1;
-        self.ring
-            .head
-            .value
-            .store(self.cached_head, Ordering::Release);
+        self.ring.head.store(self.cached_head, Ordering::Release);
 
         Ok(msg)
     }
@@ -301,7 +289,7 @@ impl<T> SpscReceiver<T> {
     /// This is approximate — the producer may be writing concurrently.
     #[must_use]
     pub fn len(&self) -> usize {
-        let tail = self.ring.tail.value.load(Ordering::Acquire);
+        let tail = self.ring.tail.load(Ordering::Acquire);
         let head = self.cached_head;
         tail.wrapping_sub(head)
     }
@@ -605,5 +593,19 @@ mod tests {
         drop(rx);
 
         assert_eq!(DROP_COUNT.load(Ordering::Relaxed), 12);
+    }
+
+    #[test]
+    fn ring_buffer_fields_are_cache_line_isolated() {
+        let ring = Arc::new(RingBuffer::<u64>::new(4));
+        let base = Arc::as_ptr(&ring) as usize;
+        let head_addr = std::ptr::from_ref(&*ring.head) as usize;
+        let tail_addr = std::ptr::from_ref(&*ring.tail) as usize;
+
+        assert_eq!(base % CACHE_LINE, 0);
+        assert_eq!(head_addr % CACHE_LINE, 0);
+        assert_eq!(tail_addr % CACHE_LINE, 0);
+        assert_eq!(head_addr - base, CACHE_LINE);
+        assert_eq!(tail_addr - head_addr, CACHE_LINE);
     }
 }
