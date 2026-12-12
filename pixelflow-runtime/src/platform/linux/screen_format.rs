@@ -1,23 +1,64 @@
 //! The screen's pixel layout, checked once against the one frames are written in.
 //!
-//! A frame is `Bgra8`: bytes `[B, G, R, A]` in memory, the little-endian word `0xAARRGGBB`
-//! (`pixelflow-graphics` `render/color.rs`). The X server reads those bytes unconverted, on
-//! the shared path and the heap path alike, so its default visual must lay a pixel out the
-//! same way. That is a property of the screen, not of MIT-SHM: checked once, when the platform
-//! starts, and a screen that does not match is refused there, naming what it has.
+//! The X server reads a frame's bytes unconverted, on the shared path and the heap path alike,
+//! so the default visual must lay a pixel out the way `PlatformPixel` does. What that is has
+//! one home, `Pixel::packed_shifts` (pixelflow-graphics `render/pixel.rs`); the layout expected
+//! here is derived from it, never restated. It is a property of the screen, not of MIT-SHM:
+//! checked once, when the platform starts, and a screen that does not match is refused there,
+//! naming what it has.
 
 use super::connection::Connection;
-use pixelflow_graphics::render::color::Bgra8;
+use crate::platform::PlatformPixel;
+use pixelflow_graphics::render::color::Pixel;
 use std::fmt;
 use std::os::raw::{c_int, c_ulong};
 use x11::xlib;
 
-/// Bits in one `Bgra8` pixel.
-const BITS_PER_PIXEL: c_int = (std::mem::size_of::<Bgra8>() * 8) as c_int;
-/// Where `Bgra8`'s channels sit in its little-endian word.
-const RED_MASK: c_ulong = 0x00ff_0000;
-const GREEN_MASK: c_ulong = 0x0000_ff00;
-const BLUE_MASK: c_ulong = 0x0000_00ff;
+/// All of one 8-bit channel, before it is shifted into place.
+const CHANNEL: c_ulong = 0xff;
+
+/// How a pixel sits in its word: its width, and where red, green and blue are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PixelLayout {
+    pub(super) bits_per_pixel: c_int,
+    pub(super) red_mask: c_ulong,
+    pub(super) green_mask: c_ulong,
+    pub(super) blue_mask: c_ulong,
+}
+
+impl PixelLayout {
+    /// The layout of `P`, from its size and `P::packed_shifts`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `P` has no packed form: a platform pixel is the word the kernel stores.
+    pub(super) fn of<P: Pixel>() -> Self {
+        let [red, green, blue, _alpha] = P::packed_shifts()
+            .expect("a platform pixel must be packed: Pixel::packed_shifts returned None");
+        Self {
+            bits_per_pixel: c_int::try_from(std::mem::size_of::<P>() * 8)
+                .expect("a pixel's width in bits fits a c_int"),
+            red_mask: CHANNEL << red,
+            green_mask: CHANNEL << green,
+            blue_mask: CHANNEL << blue,
+        }
+    }
+
+    /// The layout frames on this platform are written in.
+    pub(super) fn platform() -> Self {
+        Self::of::<PlatformPixel>()
+    }
+}
+
+impl fmt::Display for PixelLayout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} bits per pixel, R {:#x}, G {:#x}, B {:#x}",
+            self.bits_per_pixel, self.red_mask, self.green_mask, self.blue_mask
+        )
+    }
+}
 
 /// How the default visual of the default screen stores a pixel in a `ZPixmap` image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,18 +106,18 @@ impl ScreenFormat {
         }
     }
 
-    /// Whether a `Bgra8` frame's bytes are this screen's pixels.
-    pub(super) fn holds_bgra8(&self) -> Result<(), String> {
-        let matches = self.bits_per_pixel == Some(BITS_PER_PIXEL)
+    /// Whether a pixel laid out as `expected` is, byte for byte, this screen's pixel.
+    pub(super) fn holds_pixels(&self, expected: &PixelLayout) -> Result<(), String> {
+        let matches = self.bits_per_pixel == Some(expected.bits_per_pixel)
             && (self.red_mask, self.green_mask, self.blue_mask)
-                == (RED_MASK, GREEN_MASK, BLUE_MASK)
+                == (expected.red_mask, expected.green_mask, expected.blue_mask)
+            // The shifts are positions in the native little-endian word the kernel stores.
             && self.byte_order == xlib::LSBFirst;
         if matches {
             return Ok(());
         }
         Err(format!(
-            "the X screen's default visual is {self}; frames are 32-bit BGRA \
-             (R {RED_MASK:#08x}, G {GREEN_MASK:#06x}, B {BLUE_MASK:#04x}, LSBFirst)"
+            "the X screen's default visual is {self}; frames are {expected}, LSBFirst"
         ))
     }
 }
@@ -93,7 +134,7 @@ impl fmt::Display for ScreenFormat {
         };
         write!(
             f,
-            "depth {}, {bits}, R {:#08x}, G {:#06x}, B {:#04x}, {order}",
+            "depth {}, {bits}, R {:#x}, G {:#x}, B {:#x}, {order}",
             self.depth, self.red_mask, self.green_mask, self.blue_mask
         )
     }
@@ -103,32 +144,36 @@ impl fmt::Display for ScreenFormat {
 mod tests {
     use super::*;
 
-    fn bgra() -> ScreenFormat {
+    /// A screen that stores exactly `layout`, at depth 24.
+    fn screen_of(layout: PixelLayout) -> ScreenFormat {
         ScreenFormat {
             depth: 24,
-            bits_per_pixel: Some(32),
-            red_mask: 0xff_0000,
-            green_mask: 0xff00,
-            blue_mask: 0xff,
+            bits_per_pixel: Some(layout.bits_per_pixel),
+            red_mask: layout.red_mask,
+            green_mask: layout.green_mask,
+            blue_mask: layout.blue_mask,
             byte_order: xlib::LSBFirst,
         }
     }
 
     #[test]
-    fn it_should_accept_a_32_bit_bgra_screen() {
-        assert_eq!(bgra().holds_bgra8(), Ok(()));
+    fn it_should_accept_a_screen_laid_out_as_the_platform_pixel() {
+        let expected = PixelLayout::platform();
+        assert_eq!(screen_of(expected).holds_pixels(&expected), Ok(()));
     }
 
     #[test]
-    fn it_should_refuse_a_24_bit_packed_screen_and_name_its_layout() {
+    fn it_should_refuse_a_24_bit_packed_screen_and_name_both_layouts() {
+        let expected = PixelLayout::platform();
         let packed = ScreenFormat {
             bits_per_pixel: Some(24),
-            ..bgra()
+            ..screen_of(expected)
         };
         let why = packed
-            .holds_bgra8()
-            .expect_err("24 bits per pixel is not Bgra8");
+            .holds_pixels(&expected)
+            .expect_err("24 bits per pixel is not a 32-bit platform pixel");
         assert!(why.contains("depth 24, 24 bits per pixel"), "{why}");
+        assert!(why.contains(&expected.to_string()), "{why}");
     }
 
     #[test]
@@ -141,31 +186,38 @@ mod tests {
             blue_mask: 0x001f,
             byte_order: xlib::LSBFirst,
         };
-        let why = rgb565.holds_bgra8().expect_err("RGB565 is not Bgra8");
+        let why = rgb565
+            .holds_pixels(&PixelLayout::platform())
+            .expect_err("RGB565 is not a 32-bit platform pixel");
         assert!(why.contains("depth 16, 16 bits per pixel"), "{why}");
     }
 
     #[test]
     fn it_should_refuse_swapped_channels_and_big_endian_images() {
-        let rgba = ScreenFormat {
-            red_mask: 0xff,
-            blue_mask: 0xff_0000,
-            ..bgra()
+        let expected = PixelLayout::platform();
+        let swapped = ScreenFormat {
+            red_mask: expected.blue_mask,
+            blue_mask: expected.red_mask,
+            ..screen_of(expected)
         };
-        assert!(rgba.holds_bgra8().is_err(), "red and blue swapped");
+        assert!(
+            swapped.holds_pixels(&expected).is_err(),
+            "red and blue swapped"
+        );
         let big_endian = ScreenFormat {
             byte_order: xlib::MSBFirst,
-            ..bgra()
+            ..screen_of(expected)
         };
-        assert!(big_endian.holds_bgra8().is_err(), "MSBFirst");
+        assert!(big_endian.holds_pixels(&expected).is_err(), "MSBFirst");
     }
 
     #[test]
     fn it_should_refuse_a_depth_with_no_zpixmap_format() {
+        let expected = PixelLayout::platform();
         let unlisted = ScreenFormat {
             bits_per_pixel: None,
-            ..bgra()
+            ..screen_of(expected)
         };
-        assert!(unlisted.holds_bgra8().is_err());
+        assert!(unlisted.holds_pixels(&expected).is_err());
     }
 }

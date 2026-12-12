@@ -8,9 +8,8 @@
 
 use super::connection::Connection;
 use crate::pixel::heap_frame;
-use crate::platform::PlatformFrame;
+use crate::platform::{PlatformFrame, PlatformPixel};
 use log::info;
-use pixelflow_graphics::render::color::Bgra8;
 use std::ffi::c_void;
 use std::fmt;
 use std::io;
@@ -24,8 +23,8 @@ use x11::{xlib, xshm};
 /// `ShmCompletion`, the extension's one event, as an offset from `XShmGetEventBase` (`XShm.h`).
 const SHM_COMPLETION: c_int = 0;
 
-/// Bytes in one pixel of an X image this backend can show: `Bgra8` in a 32-bit word.
-const BYTES_PER_PIXEL: usize = std::mem::size_of::<Bgra8>();
+/// Bytes in one pixel of an X image: one `PlatformPixel` (`LinuxOps::new` checked the screen).
+const BYTES_PER_PIXEL: usize = std::mem::size_of::<PlatformPixel>();
 
 /// `XShmCompletionEvent` as `XShm.h` declares it.
 ///
@@ -167,13 +166,13 @@ pub enum X11Memory {
     /// A segment the server has attached: shown by naming it, read by the server in place.
     Shared(SharedSegment),
     /// A heap block: shown by copying it into the request stream.
-    Heap(Vec<Bgra8>),
+    Heap(Vec<PlatformPixel>),
 }
 
 impl Deref for X11Memory {
-    type Target = [Bgra8];
+    type Target = [PlatformPixel];
 
-    fn deref(&self) -> &[Bgra8] {
+    fn deref(&self) -> &[PlatformPixel] {
         match self {
             Self::Shared(segment) => segment.pixels(),
             Self::Heap(pixels) => pixels,
@@ -182,7 +181,7 @@ impl Deref for X11Memory {
 }
 
 impl DerefMut for X11Memory {
-    fn deref_mut(&mut self) -> &mut [Bgra8] {
+    fn deref_mut(&mut self) -> &mut [PlatformPixel] {
         match self {
             Self::Shared(segment) => segment.pixels_mut(),
             Self::Heap(pixels) => pixels,
@@ -191,8 +190,8 @@ impl DerefMut for X11Memory {
 }
 
 /// A heap block is memory every display can show.
-impl From<Vec<Bgra8>> for X11Memory {
-    fn from(pixels: Vec<Bgra8>) -> Self {
+impl From<Vec<PlatformPixel>> for X11Memory {
+    fn from(pixels: Vec<PlatformPixel>) -> Self {
         Self::Heap(pixels)
     }
 }
@@ -263,7 +262,7 @@ impl SharedSegment {
                 height,
             ))
             .ok_or("XShmCreateImage failed")?;
-            // 32 bits per pixel: `LinuxOps::new` refused any other screen (`ScreenFormat`).
+            // One `PlatformPixel` per pixel: `LinuxOps::new` refused any other screen (`ScreenFormat`).
             let free_image = || xlib::XFree(image.as_ptr().cast());
             let bytes_per_line = usize::try_from((*image.as_ptr()).bytes_per_line)
                 .expect("Xlib reported a negative bytes_per_line");
@@ -334,13 +333,13 @@ impl SharedSegment {
         self.image.as_ptr()
     }
 
-    fn pixels(&self) -> &[Bgra8] {
+    fn pixels(&self) -> &[PlatformPixel] {
         // SAFETY: `shmaddr` maps `len` pixels for as long as `self` lives (page-aligned, so
-        // aligned for `Bgra8`), and nothing else in this process maps it.
+        // aligned for `PlatformPixel`), and nothing else in this process maps it.
         unsafe { std::slice::from_raw_parts(self.info.shmaddr.cast(), self.len) }
     }
 
-    fn pixels_mut(&mut self) -> &mut [Bgra8] {
+    fn pixels_mut(&mut self) -> &mut [PlatformPixel] {
         // SAFETY: as `pixels`, and `&mut self` makes this the only reference.
         unsafe { std::slice::from_raw_parts_mut(self.info.shmaddr.cast(), self.len) }
     }
