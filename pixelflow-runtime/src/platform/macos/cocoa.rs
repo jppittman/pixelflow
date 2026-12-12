@@ -18,21 +18,26 @@ use std::ffi::c_void;
 const NS_UTF8_STRING_ENCODING: usize = 4;
 
 /// Convert Rust string to an owned (+1) NSString id using its exact UTF-8 byte slice.
-/// Returns null if allocation or initialization fails.
+///
+/// # Panics
+/// Panics if `NSString` allocation or UTF-8 initialization returns nil.
 pub fn make_nsstring(s: &str) -> Id {
     unsafe {
         let cls = sys::class(b"NSString\0");
         let alloc: Id = sys::send(cls, sys::sel(b"alloc\0"));
-        if alloc.is_null() {
-            return std::ptr::null_mut();
-        }
-        sys::send_3::<Id, *const c_void, usize, usize>(
+        assert!(!alloc.is_null(), "NSString alloc returned nil");
+        let ns_str = sys::send_3::<Id, *const c_void, usize, usize>(
             alloc,
             sys::sel(b"initWithBytes:length:encoding:\0"),
             s.as_ptr().cast::<c_void>(),
             s.len(),
             NS_UTF8_STRING_ENCODING,
-        )
+        );
+        assert!(
+            !ns_str.is_null(),
+            "NSString initWithBytes:length:encoding: returned nil for valid UTF-8"
+        );
+        ns_str
     }
 }
 
@@ -88,22 +93,11 @@ impl NSPasteboard {
             // Let's use string literal.
             let type_str = make_nsstring(PLAIN_TEXT_TYPE);
 
-            if !ns_str.is_null() && !type_str.is_null() {
-                sys::send_2::<(), Id, Id>(
-                    self.0,
-                    sys::sel(b"setString:forType:\0"),
-                    ns_str,
-                    type_str,
-                );
-            }
+            sys::send_2::<(), Id, Id>(self.0, sys::sel(b"setString:forType:\0"), ns_str, type_str);
 
             // Release temp strings
-            if !ns_str.is_null() {
-                sys::send::<()>(ns_str, sys::sel(b"release\0"));
-            }
-            if !type_str.is_null() {
-                sys::send::<()>(type_str, sys::sel(b"release\0"));
-            }
+            sys::send::<()>(ns_str, sys::sel(b"release\0"));
+            sys::send::<()>(type_str, sys::sel(b"release\0"));
         }
     }
 
@@ -111,9 +105,6 @@ impl NSPasteboard {
     pub fn string(&self) -> Option<String> {
         unsafe {
             let type_str = make_nsstring(PLAIN_TEXT_TYPE);
-            if type_str.is_null() {
-                return None;
-            }
             // Autoreleased and not ours: read it, don't release it.
             let ns_str: Id = sys::send_1(self.0, sys::sel(b"stringForType:\0"), type_str);
             sys::send::<()>(type_str, sys::sel(b"release\0"));
@@ -258,9 +249,6 @@ impl NSWindow {
     pub fn set_title(&self, title: &str) {
         unsafe {
             let ns_str = make_nsstring(title);
-            if ns_str.is_null() {
-                return;
-            }
             sys::send_1::<(), Id>(self.0, sys::sel(b"setTitle:\0"), ns_str);
             // Verify release needed for temporary string?
             // In init we alloced, so we own (+1). setTitle likely copies or retains.
@@ -410,7 +398,6 @@ pub mod event_type {
 }
 
 #[cfg(test)]
-#[cfg(target_os = "macos")]
 mod tests {
     use super::*;
 
