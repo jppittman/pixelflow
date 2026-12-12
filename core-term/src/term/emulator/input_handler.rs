@@ -11,6 +11,8 @@ use log::{debug, trace};
 
 const BRACKETED_PASTE_START: &[u8] = b"\x1b[200~";
 const BRACKETED_PASTE_END: &[u8] = b"\x1b[201~";
+const ESC: char = '\x1b';
+const C1_CSI: char = '\u{9b}';
 /// Focus reports (DEC mode 1004): the window gained or lost focus.
 const FOCUS_IN_REPORT: &[u8] = b"\x1b[I";
 const FOCUS_OUT_REPORT: &[u8] = b"\x1b[O";
@@ -74,7 +76,7 @@ pub(super) fn process_user_input_action(
         }
         UserInputAction::RequestToggleFullscreen => Some(EmulatorAction::ToggleFullscreen),
         UserInputAction::InitiateCopy => handle_initiate_copy(emulator),
-        UserInputAction::PasteText(text_to_paste) => handle_paste_text(emulator, &text_to_paste),
+        UserInputAction::PasteText(text_to_paste) => handle_paste_text(emulator, text_to_paste),
         UserInputAction::RequestQuit => Some(EmulatorAction::Quit),
         UserInputAction::RequestZoomIn => zoom(emulator, Zoom::In),
         UserInputAction::RequestZoomOut => zoom(emulator, Zoom::Out),
@@ -195,20 +197,37 @@ fn handle_initiate_copy(emulator: &mut TerminalEmulator) -> Option<EmulatorActio
     None
 }
 
+/// Appends pasted text to `out`, stripping `ESC` and C1 `CSI` characters so
+/// clipboard data cannot prematurely terminate bracketed paste mode or inject
+/// escape sequences into the PTY stream. Returns the number of characters stripped.
+fn append_sanitized_bracketed_paste(out: &mut Vec<u8>, text: &str) -> usize {
+    let mut chunks = 0usize;
+    for chunk in text.split([ESC, C1_CSI]) {
+        chunks += 1;
+        out.extend_from_slice(chunk.as_bytes());
+    }
+    chunks.saturating_sub(1)
+}
+
 /// Sends pasted text to the program, bracketed when it asked for that
 /// (DEC mode 2004) so it can tell a paste from typing.
 fn handle_paste_text(
     emulator: &mut TerminalEmulator,
-    text_to_paste: &str,
+    text_to_paste: String,
 ) -> Option<EmulatorAction> {
-    let text_bytes = text_to_paste.as_bytes();
     if !emulator.dec_modes.bracketed_paste_mode {
-        return Some(EmulatorAction::WritePty(text_bytes.to_vec()));
+        return Some(EmulatorAction::WritePty(text_to_paste.into_bytes()));
     }
-    let capacity = BRACKETED_PASTE_START.len() + text_bytes.len() + BRACKETED_PASTE_END.len();
+    let capacity = BRACKETED_PASTE_START.len() + text_to_paste.len() + BRACKETED_PASTE_END.len();
     let mut pasted_bytes = Vec::with_capacity(capacity);
     pasted_bytes.extend_from_slice(BRACKETED_PASTE_START);
-    pasted_bytes.extend_from_slice(text_bytes);
+    let stripped = append_sanitized_bracketed_paste(&mut pasted_bytes, &text_to_paste);
+    if stripped > 0 {
+        debug!(
+            "Stripped {} escape character(s) from bracketed paste payload.",
+            stripped
+        );
+    }
     pasted_bytes.extend_from_slice(BRACKETED_PASTE_END);
     Some(EmulatorAction::WritePty(pasted_bytes))
 }
@@ -263,6 +282,77 @@ mod tests {
         let action = UserInputAction::PasteText(text_to_paste.clone());
 
         let result = emu.interpret_input(EmulatorInput::User(action));
+
+        let expected_bytes = format!("\x1b[200~{}\x1b[201~", text_to_paste).into_bytes();
+        assert_eq!(result, Some(EmulatorAction::WritePty(expected_bytes)));
+    }
+
+    #[test]
+    fn it_should_neutralize_embedded_bracketed_paste_terminators_and_escapes() {
+        let mut emu = create_test_emu_for_input();
+        enable_mode(
+            &mut emu,
+            crate::term::modes::DecModeConstant::BracketedPaste,
+        );
+
+        let cases = [
+            (
+                "benign\x1b[201~MARKER_OUTSIDE_PASTE\r",
+                "benign[201~MARKER_OUTSIDE_PASTE\r",
+            ),
+            ("before\x1b[200~after", "before[200~after"),
+            ("\x1b[201~\x1b[201~", "[201~[201~"),
+            ("\x1b[\x1b[201~201~", "[[201~201~"),
+            ("before\u{9b}201~after", "before201~after"),
+            ("before\u{9b}200~after", "before200~after"),
+        ];
+
+        for (payload, expected_inner) in cases {
+            let Some(EmulatorAction::WritePty(bytes)) = emu.interpret_input(EmulatorInput::User(
+                UserInputAction::PasteText(payload.to_string()),
+            )) else {
+                panic!("expected WritePty for payload {:?}", payload);
+            };
+            assert!(
+                bytes.starts_with(BRACKETED_PASTE_START) && bytes.ends_with(BRACKETED_PASTE_END),
+                "payload {:?} should be wrapped in bracketed paste markers",
+                payload
+            );
+            let inner =
+                &bytes[BRACKETED_PASTE_START.len()..bytes.len() - BRACKETED_PASTE_END.len()];
+            assert!(
+                !inner
+                    .windows(BRACKETED_PASTE_END.len())
+                    .any(|w| w == BRACKETED_PASTE_END),
+                "inner payload must not contain embedded bracketed paste terminator"
+            );
+            assert!(
+                !inner.contains(&b'\x1b'),
+                "inner payload must not contain raw ESC bytes"
+            );
+            let inner_str =
+                std::str::from_utf8(inner).expect("sanitized payload must be valid UTF-8");
+            assert!(
+                !inner_str.contains('\u{9b}'),
+                "inner payload must not contain C1 CSI characters"
+            );
+            assert_eq!(inner_str, expected_inner);
+        }
+    }
+
+    #[test]
+    fn it_should_preserve_multiline_tabs_and_utf8_in_bracketed_paste() {
+        let mut emu = create_test_emu_for_input();
+        enable_mode(
+            &mut emu,
+            crate::term::modes::DecModeConstant::BracketedPaste,
+        );
+
+        // 'Û' encodes as UTF-8 [0xC3, 0x9B], verifying 0x9B continuation bytes are preserved.
+        let text_to_paste = "line1\n\tline2\r\nÛ café 🚀".to_string();
+        let result = emu.interpret_input(EmulatorInput::User(UserInputAction::PasteText(
+            text_to_paste.clone(),
+        )));
 
         let expected_bytes = format!("\x1b[200~{}\x1b[201~", text_to_paste).into_bytes();
         assert_eq!(result, Some(EmulatorAction::WritePty(expected_bytes)));
