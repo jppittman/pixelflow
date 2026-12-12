@@ -359,7 +359,7 @@ mod tests {
 
     fn window(meta_size: (u32, u32)) -> Window {
         Window::rejoin(
-            crate::pixel::heap_frame(meta_size.0, meta_size.1),
+            crate::testing::frame(meta_size.0, meta_size.1),
             WindowMeta {
                 id: WindowId(1),
                 width_px: meta_size.0,

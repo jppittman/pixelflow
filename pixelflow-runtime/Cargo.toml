@@ -88,3 +88,9 @@ default = []
 [dev-dependencies]
 anyhow = "1.0"
 env_logger = "0.11"
+
+# AppKit makes windows only on the main thread, and libtest runs each test on a thread of its
+# own, so this target's `main` is its runner.
+[[test]]
+name = "macos_presentation"
+harness = false

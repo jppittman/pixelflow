@@ -20,7 +20,6 @@ pub enum RuntimeError {
     XCreateImageFailed,
     XShmPutImageFailed,
     XUnsupportedVisual(String),
-    MetalDeviceError,
     EventSendError(String),
     InitError(String),
 }
@@ -49,7 +48,6 @@ impl fmt::Display for RuntimeError {
             Self::XCreateImageFailed => write!(f, "XCreateImage failed"),
             Self::XShmPutImageFailed => write!(f, "XShmPutImage failed"),
             Self::XUnsupportedVisual(why) => write!(f, "{why}"),
-            Self::MetalDeviceError => write!(f, "Failed to create Metal device"),
             Self::EventSendError(s) => write!(f, "Failed to send event to application: {}", s),
             Self::InitError(s) => write!(f, "Failed to init: {}", s),
         }

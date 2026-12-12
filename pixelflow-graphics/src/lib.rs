@@ -56,8 +56,8 @@
 //!
 //! | Type | Layout | Usage |
 //! |------|--------|-------|
-//! | [`Rgba8`] | `[R, G, B, A]` | macOS Cocoa, Web |
-//! | [`Bgra8`] | `[B, G, R, A]` | Linux X11 |
+//! | [`Rgba8`] | `[R, G, B, A]` | Web |
+//! | [`Bgra8`] | `[B, G, R, A]` | Linux X11, macOS `IOSurface` |
 //!
 //! [`PlatformPixel`] is this platform's choice, and the single statement of
 //! which byte order every packed kernel here packs for.
@@ -73,7 +73,6 @@ pub use fonts::{CachedGlyph, CachedText, Font, GlyphCache};
 
 // Re-export render
 pub use render::color::{
-    AttrFlags, Bgra8, CocoaPixel, Color, NamedColor, Pixel, PlatformPixel, Rgba8, WebPixel,
-    X11Pixel,
+    AttrFlags, Bgra8, Color, NamedColor, Pixel, PlatformPixel, Rgba8, WebPixel, X11Pixel,
 };
 pub use render::frame::Frame;
