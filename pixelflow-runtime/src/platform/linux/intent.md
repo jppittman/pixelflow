@@ -3,7 +3,7 @@
 **Is.** The X11 end of the pull: one OS window whose size is the lattice's extent
 (a resize is a new extent and a recompile, DENOTATION §5), frames in memory the
 X server reads, and the server's events as `DisplayEvent`s. It is `PlatformOps`
-for Xlib and nothing else; the pixel is `Bgra8`.
+for Xlib and nothing else; the pixel is `PlatformPixel` (`Pixel::packed_shifts`).
 
 ## Owns
 - The X connection: `Connection` (`connection.rs`), `XInitThreads` before
@@ -73,7 +73,7 @@ for Xlib and nothing else; the pixel is `Bgra8`.
   picks x11 on Linux unless overridden (Wayland plan, "the seam").
 - No Wayland driver exists; only the plan's spike is done (`2026-09-03-wayland-driver.md`).
 - `set_shared_waker` discards a second set with `.ok()`; `handle_control` with no
-  window does nothing; `LinuxPixel` has no user. No plan closes these.
+  window does nothing. No plan closes these.
 
 ## Decided in
 `docs/runtime/2026-12-11-zero-copy-presentation.md` (§2, §3.10, §5 PR 2);

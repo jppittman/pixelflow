@@ -10,7 +10,6 @@ use crate::platform::waker::X11Waker;
 use crate::platform::PlatformFrame;
 use actor_scheduler::{ActorStatus, HandlerError, SystemStatus};
 use log::info;
-use pixelflow_graphics::render::color::Bgra8;
 use std::mem;
 use std::sync::{Arc, OnceLock};
 use x11::{xlib, xshm};
@@ -24,9 +23,6 @@ use super::screen_format::{PixelLayout, ScreenFormat};
 #[cfg(all(test, x11_display_tests))]
 #[path = "display_tests.rs"]
 mod display_tests;
-
-/// Linux platform pixel type (BGRA for X11).
-pub type LinuxPixel = Bgra8;
 
 /// Shared X11Waker instance.
 ///
