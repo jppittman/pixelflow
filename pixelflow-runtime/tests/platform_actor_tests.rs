@@ -404,7 +404,7 @@ fn request_window_grants_spare_buffer_before_present_blits_in_same_pass() {
         const FRAMES: usize = 2;
 
         fn allocate(&mut self, surface: &Surface) -> PlatformFrame {
-            PlatformFrame::new(surface.frame_width, surface.frame_height)
+            pixelflow_runtime::testing::frame(surface.frame_width, surface.frame_height)
         }
 
         fn handle_data(&mut self, msg: DisplayData, out: &mut DriverOut) -> HandlerResult {
