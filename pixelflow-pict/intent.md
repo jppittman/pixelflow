@@ -36,4 +36,4 @@ levels across every pair of distinct factors appears in at least one row.
 - None.
 
 ## Decided in
-`AGENTS.md` (repository domain boundaries and minimal dependencies).
+PR #1526 (no separate plan).

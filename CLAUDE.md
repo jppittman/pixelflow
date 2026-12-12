@@ -185,7 +185,7 @@ went with the tiers that held them. A copy is a future divergence.
 
 ## Workspace Structure
 
-Cargo workspace with 14 member crates:
+Cargo workspace with 15 member crates:
 
 | Crate | Purpose |
 |-------|---------|
@@ -198,6 +198,7 @@ Cargo workspace with 14 member crates:
 | `pixelflow-search` | E-graph optimization. Rewrite rules, saturation, static latency-prior extraction, rule provenance + hindsight labeling, the saturation Guide. |
 | `pixelflow-pipeline` | Measurement harness. JIT bench session, corpus generation (quarantine/split/mint), Guide-program research bins. |
 | `pixelflow-runtime` | Display drivers (macOS Cocoa, X11, Metal; Web WASM driver exists but can't compile yet — pixelflow-ir's JIT emitter has no wasm32 backend), input handling, vsync, render pool. |
+| `pixelflow-pict` | Dev-only, zero-dependency deterministic pairwise (2-way) covering-array generator shared by combinatorial test suites across the workspace. |
 | `actor-scheduler` | Priority channels with `troupe!` macro. Control > Management > Data lanes. |
 | `actor-scheduler-macros` | Procedural macros for actor system. |
 | `core-term` | Terminal application: PTY management, ANSI processing, terminal emulator, key translation. |
