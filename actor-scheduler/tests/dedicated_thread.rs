@@ -2,7 +2,6 @@
 //! unmodified on a dedicated OS thread (`DedicatedThread`) or hosted inside a `Host`, and an
 //! OS-bridge `Transducer` (one that overrides `step_os`) only makes sense on the former.
 
-use std::convert::Infallible;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -135,13 +134,13 @@ impl Wiring for BridgeWiring {
 }
 
 impl Transducer for BridgeSource {
-    type Control = Infallible;
-    type Management = Infallible;
-    type Data = Infallible;
+    type Control = !;
+    type Management = !;
+    type Data = !;
     type Out = BridgeOut;
 
-    fn step_data(&mut self, msg: Infallible) -> Result<BridgeOut, HandlerError> {
-        match msg {}
+    fn step_data(&mut self, msg: !) -> Result<BridgeOut, HandlerError> {
+        msg
     }
 
     fn step_os(&mut self, _status: SystemStatus) -> Result<(BridgeOut, ActorStatus), HandlerError> {
@@ -168,7 +167,7 @@ fn an_os_bridge_transducer_drains_through_step_os_and_parks_when_idle() {
     }
     drop(tx_ext); // the source is finite: once drained, `step_os` must see it as quiet, not stalled
 
-    let mut builder = ActorBuilder::<Infallible, Infallible, Infallible>::new(4, None);
+    let mut builder = ActorBuilder::<!, !, !>::new(4, None);
     let handle = builder.add_producer();
     let (tx_out, mut rx_out) = spsc_channel::<u32>(16);
     let mut thread = builder.build_dedicated_thread(
@@ -307,7 +306,7 @@ fn step_os_gets_a_final_turn_after_the_last_handle_drops() {
     }
     drop(tx_ext);
 
-    let mut builder = ActorBuilder::<Infallible, Infallible, Infallible>::new(4, None);
+    let mut builder = ActorBuilder::<!, !, !>::new(4, None);
     let handle = builder.add_producer();
     let (tx_out, mut rx_out) = spsc_channel::<u32>(16);
     let mut thread = builder.build_dedicated_thread(
@@ -359,13 +358,13 @@ fn a_blocking_step_os_is_interrupted_for_shutdown() {
     }
 
     impl Transducer for BlockingBridge {
-        type Control = Infallible;
-        type Management = Infallible;
-        type Data = Infallible;
+        type Control = !;
+        type Management = !;
+        type Data = !;
         type Out = BridgeOut;
 
-        fn step_data(&mut self, msg: Infallible) -> Result<BridgeOut, HandlerError> {
-            match msg {}
+        fn step_data(&mut self, msg: !) -> Result<BridgeOut, HandlerError> {
+            msg
         }
 
         fn step_os(
@@ -391,7 +390,7 @@ fn a_blocking_step_os_is_interrupted_for_shutdown() {
         tx: Mutex::new(tx_ext.clone()),
     });
 
-    let mut builder = ActorBuilder::<Infallible, Infallible, Infallible>::new(4, Some(handler));
+    let mut builder = ActorBuilder::<!, !, !>::new(4, Some(handler));
     let handle = builder.add_producer();
     let (tx_out, mut rx_out) = spsc_channel::<u32>(8);
     let mut thread = builder.build_dedicated_thread(
@@ -447,7 +446,7 @@ fn a_disconnected_wiring_target_panics_instead_of_spinning() {
 fn an_idle_os_bridge_survives_while_a_waker_exists() {
     let (tx_ext, rx_ext) = mpsc::channel::<u32>();
 
-    let mut builder = ActorBuilder::<Infallible, Infallible, Infallible>::new(4, None);
+    let mut builder = ActorBuilder::<!, !, !>::new(4, None);
     let handle = builder.add_producer();
     let waker = handle.waker();
     let (tx_out, mut rx_out) = spsc_channel::<u32>(8);
@@ -492,7 +491,7 @@ fn a_parked_final_word_survives_lane_completion() {
     tx_ext.send(5).unwrap();
     drop(tx_ext);
 
-    let mut builder = ActorBuilder::<Infallible, Infallible, Infallible>::new(4, None);
+    let mut builder = ActorBuilder::<!, !, !>::new(4, None);
     let handle = builder.add_producer();
     let (tx_out, mut rx_out) = spsc_channel::<u32>(2);
     while tx_out.try_send(99).is_ok() {}
@@ -551,8 +550,8 @@ fn a_step_os_continuation_resumes_without_an_external_wake() {
     }
 
     impl Transducer for OsKick {
-        type Control = Infallible;
-        type Management = Infallible;
+        type Control = !;
+        type Management = !;
         type Data = u32;
         type Out = OsKickOut;
 
@@ -583,7 +582,7 @@ fn a_step_os_continuation_resumes_without_an_external_wake() {
         }
     }
 
-    let mut builder = ActorBuilder::<u32, Infallible, Infallible>::new(4, None);
+    let mut builder = ActorBuilder::<u32, !, !>::new(4, None);
     let handle = builder.add_producer();
     let (tx_out, mut rx_out) = spsc_channel::<u32>(8);
     let mut thread =

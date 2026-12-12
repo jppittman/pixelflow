@@ -32,7 +32,6 @@ use actor_scheduler::{
     SystemStatus, TroupeActor,
 };
 use log::*;
-use std::convert::Infallible;
 use std::io::Read;
 use std::sync::Arc;
 
@@ -144,7 +143,7 @@ impl PtyReader {
 
 impl ActorTypes for PtyReader {
     type Data = Vec<u8>;
-    type Control = Infallible;
+    type Control = !;
     type Management = ReaderManagement;
 }
 
@@ -157,7 +156,7 @@ impl TroupeActor<Directory> for PtyReader {
     }
 }
 
-impl Actor<Vec<u8>, Infallible, ReaderManagement> for PtyReader {
+impl Actor<Vec<u8>, !, ReaderManagement> for PtyReader {
     fn handle_data(&mut self, mut buf: Vec<u8>) -> HandlerResult {
         let Some(bound) = self.bound.as_mut() else {
             return Ok(()); // not bound yet; drop (no reader data arrives pre-bind)
@@ -175,8 +174,8 @@ impl Actor<Vec<u8>, Infallible, ReaderManagement> for PtyReader {
         Ok(())
     }
 
-    fn handle_control(&mut self, msg: Infallible) -> HandlerResult {
-        match msg {}
+    fn handle_control(&mut self, msg: !) -> HandlerResult {
+        msg
     }
 
     fn handle_management(&mut self, msg: ReaderManagement) -> HandlerResult {

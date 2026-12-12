@@ -166,7 +166,7 @@ impl CoordinatorCore {
 }
 
 impl Transducer for CoordinatorCore {
-    type Control = std::convert::Infallible;
+    type Control = !;
     type Management = RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>;
     type Data = CoordinatorData;
     type Out = CoordinatorOut;
@@ -426,7 +426,6 @@ mod node_tests {
     use pixelflow_graphics::render::renderer::{RenderControl, RenderManagement};
     use pixelflow_graphics::render::Frame;
     use std::collections::VecDeque;
-    use std::convert::Infallible;
 
     /// Scheduler tuning for the fixture: nothing here approaches the buffer, and the burst
     /// limit only has to be big enough that one pump drains a test's worth of messages.
@@ -529,7 +528,7 @@ mod node_tests {
         CoordinatorCore,
         CoordinatorWiring,
         SpscReceiver<CoordinatorData>,
-        NoLane<Infallible>,
+        NoLane<!>,
         SpscReceiver<RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>>,
     >;
 
@@ -562,8 +561,7 @@ mod node_tests {
             // immediately after minting one is enough — the plain channel below never needs a
             // real host to wake.
             let waker = {
-                let (handle, _sched) =
-                    ActorScheduler::<Infallible, Infallible, Infallible>::new(1, 1);
+                let (handle, _sched) = ActorScheduler::<!, !, !>::new(1, 1);
                 handle.waker()
             };
             let (vsync_tx, vsync_rx) = spsc_channel::<RenderedResponse>(8);

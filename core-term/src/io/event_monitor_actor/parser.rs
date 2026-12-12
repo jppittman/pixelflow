@@ -18,10 +18,9 @@ use actor_scheduler::{
     SystemStatus, TroupeActor,
 };
 use log::*;
-use std::convert::Infallible;
 
 /// Handle to the reader for buffer recycling (from the troupe `Directory`).
-type ReaderTx = ActorHandle<Vec<u8>, Infallible, ReaderManagement>;
+type ReaderTx = ActorHandle<Vec<u8>, !, ReaderManagement>;
 
 pub(super) struct PtyParser {
     parser: AnsiProcessor,
