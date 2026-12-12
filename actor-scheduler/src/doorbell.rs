@@ -16,13 +16,32 @@
 //! # The protocol
 //!
 //! Producer side ([`Ring`]): make the work visible (e.g. the SPSC ring's
-//! Release tail store), **then** `ring()`. Ring sets [`NOTIFIED`]; if it
-//! observes [`SLEEPING`], it unparks the consumer.
+//! Release tail store), **then** `ring()`. `ring()`, `shutdown()`, and the
+//! final `Ring::drop()` each set their wake bit ([`NOTIFIED`], [`SHUTDOWN`],
+//! or [`ORPHANED`]) with an `AcqRel` `fetch_or`. **Exactly one** producer per
+//! sleep cycle unparks the consumer: the first setter whose RMW observes bare
+//! [`SLEEPING`] with no wake bit already set (`old & (SLEEPING | WAKE_BITS) ==
+//! SLEEPING`). Subsequent rings during the same sleep window see a wake bit
+//! already set and coalesce without calling `unpark_sleeper()`.
 //!
 //! Consumer side ([`Doorbell`]): `poll()` consumes [`NOTIFIED`] with one RMW
 //! and reports what it found. `wait()` polls, and on `Quiet` commits to sleep:
 //! it publishes its thread handle, sets [`SLEEPING`] with an RMW, and parks
-//! only if that RMW saw no pending bit.
+//! only if that RMW saw no pending wake bit.
+//!
+//! ## Coalescing latency trade-off
+//!
+//! Coalescing eliminates redundant `sleeper` mutex acquisitions and `unpark`
+//! syscalls under multi-producer bursts, and remains lost-wakeup-free:
+//! `poll()` only clears [`NOTIFIED`], [`SHUTDOWN`] and [`ORPHANED`] are
+//! sticky, and `wait()` never parks when any wake bit is set, so the first
+//! setter to observe bare [`SLEEPING`] is guaranteed to unpark. However,
+//! delegating unpark to a single designated producer trades worst-case tail
+//! wake latency under preemption: if that producer is descheduled between its
+//! `fetch_or` and `unpark_sleeper()` (which acquires the `sleeper` mutex),
+//! later rings — including Control-lane sends — coalesce behind it and the
+//! consumer stays parked until that designated thread runs and completes the
+//! unpark.
 //!
 //! # Why this needs no fences
 //!
@@ -35,10 +54,11 @@
 //! slept):
 //!
 //! - The consumer's sleep-commit (`fetch_or(SLEEPING)`) and a producer's
-//!   `fetch_or(NOTIFIED)` are totally ordered by modification order. If the
-//!   ring came first, the sleep-commit returns `NOTIFIED` and the consumer
-//!   skips the park. If the sleep-commit came first, the ring returns
-//!   `SLEEPING` and unparks. No interleaving parks on a set bit.
+//!   wake-bit `fetch_or` are totally ordered by modification order. If any
+//!   wake bit came first, the sleep-commit returns that bit and the consumer
+//!   skips the park. If the sleep-commit came first, the first wake-bit RMW
+//!   after it observes bare `SLEEPING` (with no wake bit set) and unparks. No
+//!   interleaving parks on a set bit.
 //! - Visibility of the work itself rides the same word: the AcqRel RMWs form a
 //!   release sequence, so a consumer whose `poll()` RMW is ordered after a
 //!   producer's `ring()` RMW also sees every write that producer made before
@@ -48,15 +68,15 @@
 //! park permit, producing at worst one spurious wake; both `wait()` and
 //! `std::thread::park`'s contract tolerate that, and the loop re-polls.
 
-use crate::cache_padded::{CACHE_LINE, CachePadded};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::{self, Thread, ThreadId};
+use std::thread::{self, Thread};
 
 /// Work is pending. Set by [`Ring::ring`], consumed by [`Doorbell::poll`].
 const NOTIFIED: u32 = 1 << 0;
 /// The consumer has committed to parking. Set and cleared only by
-/// [`Doorbell::wait`]; producers that observe it unpark the sleeper.
+/// [`Doorbell::wait`]; the first producer to set a wake bit while observing
+/// bare `SLEEPING` (with no bit in [`WAKE_BITS`] set) unparks the sleeper.
 const SLEEPING: u32 = 1 << 1;
 /// Shutdown requested. Sticky — set once by [`Ring::shutdown`], never cleared.
 const SHUTDOWN: u32 = 1 << 2;
@@ -67,53 +87,31 @@ const ABANDONED: u32 = 1 << 4;
 /// Any bit that wakes a sleeping consumer.
 const WAKE_BITS: u32 = NOTIFIED | SHUTDOWN | ORPHANED;
 
-fn current_thread_id() -> ThreadId {
-    thread_local! {
-        static CURRENT_THREAD_ID: ThreadId = thread::current().id();
-    }
-    CURRENT_THREAD_ID.with(|&id| id)
-}
-
-/// Shared doorbell state backing [`Ring`] and [`Doorbell`].
-///
-/// `#[repr(C)]` keeps the hot `state` word on its own [`CACHE_LINE`]-aligned
-/// cache line, separate from `ArcInner`'s refcounts ahead of it and the cold
-/// `rings` / `sleeper` metadata after it.
-#[repr(C)]
 struct Shared {
-    state: CachePadded<AtomicU32>,
+    state: AtomicU32,
     /// Live [`Ring`] handles. The last one's Drop sets [`ORPHANED`].
     rings: AtomicUsize,
-    /// Where an unpark must be delivered. Written by the consumer before its
-    /// first sleep-commit on a given thread (and updated if the consumer
-    /// migrates threads between waits), read by producers only after observing
-    /// [`SLEEPING`] — which synchronizes with the registration, so the handle
-    /// they read is the current one.
+    /// Where an unpark must be delivered. Written by the consumer before each
+    /// sleep-commit (the consumer may migrate threads between waits), read by
+    /// the designated unparking producer after observing bare [`SLEEPING`] —
+    /// which synchronizes with the registration, so the handle it reads is the
+    /// current one.
     sleeper: Mutex<Option<Thread>>,
     #[cfg(test)]
     unpark_calls: AtomicUsize,
 }
-
-const _: () = {
-    assert!(align_of::<CachePadded<AtomicU32>>() == CACHE_LINE);
-    assert!(size_of::<CachePadded<AtomicU32>>() == CACHE_LINE);
-    assert!(align_of::<Shared>() == CACHE_LINE);
-    assert!(std::mem::offset_of!(Shared, state) == 0);
-    assert!(std::mem::offset_of!(Shared, rings) >= CACHE_LINE);
-    assert!(std::mem::offset_of!(Shared, sleeper) >= CACHE_LINE);
-};
 
 impl Shared {
     fn unpark_sleeper(&self) {
         #[cfg(test)]
         self.unpark_calls.fetch_add(1, Ordering::Relaxed);
 
-        let thread = self
+        if let Some(t) = self
             .sleeper
             .lock()
             .expect("doorbell sleeper mutex poisoned")
-            .clone();
-        if let Some(t) = thread {
+            .as_ref()
+        {
             t.unpark();
         }
     }
@@ -148,7 +146,6 @@ pub(crate) struct Ring {
 /// move between threads across calls).
 pub(crate) struct Doorbell {
     shared: Arc<Shared>,
-    sleeper_id: Option<ThreadId>,
 }
 
 impl Doorbell {
@@ -156,7 +153,7 @@ impl Doorbell {
     /// each additional producer.
     pub(crate) fn new() -> (Ring, Doorbell) {
         let shared = Arc::new(Shared {
-            state: CachePadded::new(AtomicU32::new(0)),
+            state: AtomicU32::new(0),
             rings: AtomicUsize::new(1),
             sleeper: Mutex::new(None),
             #[cfg(test)]
@@ -166,10 +163,7 @@ impl Doorbell {
             Ring {
                 shared: Arc::clone(&shared),
             },
-            Doorbell {
-                shared,
-                sleeper_id: None,
-            },
+            Doorbell { shared },
         )
     }
 
@@ -203,17 +197,12 @@ impl Doorbell {
             // Commit to sleep. Publish where the unpark must land BEFORE
             // advertising SLEEPING — a producer only reads `sleeper` after its
             // RMW observed SLEEPING, which synchronizes with the fetch_or
-            // below and therefore with this registration. Skip the lock when
-            // the consumer thread has not changed since the last registration.
-            let tid = current_thread_id();
-            if self.sleeper_id != Some(tid) {
-                *self
-                    .shared
-                    .sleeper
-                    .lock()
-                    .expect("doorbell sleeper mutex poisoned") = Some(thread::current());
-                self.sleeper_id = Some(tid);
-            }
+            // below and therefore with this registration.
+            *self
+                .shared
+                .sleeper
+                .lock()
+                .expect("doorbell sleeper mutex poisoned") = Some(thread::current());
 
             // The RMW reads the latest state: either nothing is pending and
             // SLEEPING is now visible to whichever ring comes next (it will
@@ -490,16 +479,14 @@ mod tests {
             });
             assert_eq!(bell.wait(), Chime::Work);
             waker.join().unwrap();
-            assert_eq!(bell.sleeper_id, Some(thread::current().id()));
             bell
         });
         let bell = t1.join().unwrap();
 
-        // Thread 2: migrates sleeper registration, then reuses cached ThreadId.
+        // Thread 2: migrates sleeper registration and wakes across repeated waits.
         let ring2 = ring.clone();
         let t2 = thread::spawn(move || {
             let mut bell = bell;
-            let tid2 = thread::current().id();
             for _ in 0..2 {
                 let r = ring2.clone();
                 let waker = thread::spawn(move || {
@@ -508,7 +495,6 @@ mod tests {
                 });
                 assert_eq!(bell.wait(), Chime::Work);
                 waker.join().unwrap();
-                assert_eq!(bell.sleeper_id, Some(tid2));
             }
             bell
         });
@@ -523,7 +509,6 @@ mod tests {
             });
             assert_eq!(bell.wait(), Chime::Shutdown);
             waker.join().unwrap();
-            assert_eq!(bell.sleeper_id, Some(thread::current().id()));
         });
         t3.join().unwrap();
     }
@@ -543,14 +528,14 @@ mod tests {
                     match idx {
                         0 | 1 => {
                             for _ in 0..8 {
-                                let _ = r.ring();
+                                assert!(r.ring());
                             }
                         }
                         2 => {
-                            let _ = r.shutdown();
+                            assert!(r.shutdown());
                         }
                         _ => {
-                            let _ = r.ring();
+                            assert!(r.ring());
                             drop(r);
                         }
                     }
@@ -584,7 +569,7 @@ mod tests {
                 handles.push(thread::spawn(move || {
                     b.wait();
                     for _ in 0..8 {
-                        let _ = r.ring();
+                        assert!(r.ring());
                     }
                     drop(r);
                 }));
@@ -604,46 +589,5 @@ mod tests {
             }
             assert_eq!(bell.poll(), Chime::Orphaned);
         }
-    }
-
-    #[test]
-    fn state_is_isolated_on_its_own_cache_line() {
-        use std::mem::{align_of, offset_of, size_of};
-
-        assert_eq!(align_of::<CachePadded<AtomicU32>>(), CACHE_LINE);
-        assert_eq!(size_of::<CachePadded<AtomicU32>>(), CACHE_LINE);
-        assert_eq!(align_of::<Shared>(), CACHE_LINE);
-
-        let state_off = offset_of!(Shared, state);
-        let rings_off = offset_of!(Shared, rings);
-        let sleeper_off = offset_of!(Shared, sleeper);
-
-        assert_eq!(state_off, 0);
-        assert_eq!(rings_off, CACHE_LINE);
-        assert!(sleeper_off >= CACHE_LINE);
-
-        let (_ring, bell) = Doorbell::new();
-        let base = Arc::as_ptr(&bell.shared) as usize;
-        let state_addr = (&*bell.shared.state as *const AtomicU32) as usize;
-        let rings_addr = (&raw const bell.shared.rings) as usize;
-        let sleeper_addr = (&raw const bell.shared.sleeper) as usize;
-
-        assert_eq!(base % CACHE_LINE, 0, "Shared must be CACHE_LINE-aligned");
-        assert_eq!(
-            state_addr % CACHE_LINE,
-            0,
-            "state must be CACHE_LINE-aligned"
-        );
-        assert_eq!(state_addr, base);
-        assert_ne!(
-            state_addr / CACHE_LINE,
-            rings_addr / CACHE_LINE,
-            "state must not share a cache line with rings"
-        );
-        assert_ne!(
-            state_addr / CACHE_LINE,
-            sleeper_addr / CACHE_LINE,
-            "state must not share a cache line with sleeper"
-        );
     }
 }
