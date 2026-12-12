@@ -24,8 +24,15 @@ use std::mem::MaybeUninit;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-/// Cache line size for padding. 64 bytes on x86, conservative default.
-const CACHE_LINE: usize = 64;
+/// Cache-line stride for false-sharing isolation.
+///
+/// 128 bytes on x86_64 (spatial prefetcher pairs adjacent 64-byte lines) and
+/// aarch64 (Apple Silicon uses 128-byte cache lines); 64 bytes elsewhere.
+const CACHE_LINE: usize = if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+    128
+} else {
+    64
+};
 
 /// Errors returned by `SpscSender::try_send`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,26 +52,35 @@ pub enum TryRecvError {
     Disconnected,
 }
 
-/// Cache-line padded atomic counter.
+/// Cache-line aligned atomic counter.
 ///
 /// Ensures the producer's tail and consumer's head live on separate cache lines,
 /// eliminating false sharing between cores.
-#[repr(C)]
+#[cfg_attr(any(target_arch = "x86_64", target_arch = "aarch64"), repr(align(128)))]
+#[cfg_attr(
+    not(any(target_arch = "x86_64", target_arch = "aarch64")),
+    repr(align(64))
+)]
 struct PaddedAtomic {
     value: AtomicUsize,
-    _pad: [u8; CACHE_LINE - size_of::<AtomicUsize>()],
 }
 
 impl PaddedAtomic {
     const fn new(v: usize) -> Self {
         Self {
             value: AtomicUsize::new(v),
-            _pad: [0u8; CACHE_LINE - size_of::<AtomicUsize>()],
         }
     }
 }
 
 /// Shared ring buffer backing a single SPSC channel.
+///
+/// `#[repr(C)]` fixes field order so read-only / teardown-only metadata stays
+/// together on the first cache line of the struct, followed by `head` and
+/// `tail` on their own cache lines. Because `align_of::<RingBuffer<T>>()` is
+/// `CACHE_LINE`, `Arc` also pads `ArcInner`'s refcounts onto a separate line
+/// ahead of the ring metadata.
+#[repr(C)]
 struct RingBuffer<T> {
     /// Slots. Power-of-2 length for fast modulo via bitmask.
     buffer: Box<[UnsafeCell<MaybeUninit<T>>]>,
@@ -72,10 +88,6 @@ struct RingBuffer<T> {
     cap: usize,
     /// Bitmask: `cap - 1`. Index = position & mask.
     mask: usize,
-    /// Consumer's read position. Only the consumer stores to this.
-    head: PaddedAtomic,
-    /// Producer's write position. Only the producer stores to this.
-    tail: PaddedAtomic,
     /// Set (Release) by the producer's Drop, AFTER its last `tail` publish.
     /// The consumer reads it with Acquire, so observing `true` makes every
     /// message the producer ever published visible — which is what makes
@@ -84,7 +96,22 @@ struct RingBuffer<T> {
     /// nothing, so a consumer could see the count drop before the final
     /// tail store and abandon buffered messages.)
     producer_gone: AtomicBool,
+    /// Consumer's read position. Only the consumer stores to this.
+    head: PaddedAtomic,
+    /// Producer's write position. Only the producer stores to this.
+    tail: PaddedAtomic,
 }
+
+const _: () = {
+    assert!(align_of::<PaddedAtomic>() == CACHE_LINE);
+    assert!(size_of::<PaddedAtomic>() == CACHE_LINE);
+    assert!(align_of::<RingBuffer<u64>>() == CACHE_LINE);
+    assert!(std::mem::offset_of!(RingBuffer<u64>, head) >= CACHE_LINE);
+    assert!(
+        std::mem::offset_of!(RingBuffer<u64>, tail) - std::mem::offset_of!(RingBuffer<u64>, head)
+            >= CACHE_LINE
+    );
+};
 
 // Safety: RingBuffer is shared between exactly one producer thread and one
 // consumer thread. The producer only writes tail and buffer slots at tail,
@@ -108,9 +135,9 @@ impl<T> RingBuffer<T> {
             buffer: buffer.into_boxed_slice(),
             cap,
             mask,
+            producer_gone: AtomicBool::new(false),
             head: PaddedAtomic::new(0),
             tail: PaddedAtomic::new(0),
-            producer_gone: AtomicBool::new(false),
         }
     }
 }
@@ -605,5 +632,43 @@ mod tests {
         drop(rx);
 
         assert_eq!(DROP_COUNT.load(Ordering::Relaxed), 12);
+    }
+
+    #[test]
+    fn ring_buffer_fields_are_cache_line_isolated() {
+        use std::mem::{align_of, offset_of, size_of};
+
+        assert_eq!(align_of::<PaddedAtomic>(), CACHE_LINE);
+        assert_eq!(size_of::<PaddedAtomic>(), CACHE_LINE);
+
+        assert_eq!(align_of::<RingBuffer<u64>>(), CACHE_LINE);
+        assert_eq!(size_of::<RingBuffer<u64>>(), 3 * CACHE_LINE);
+
+        let buffer_off = offset_of!(RingBuffer<u64>, buffer);
+        let cap_off = offset_of!(RingBuffer<u64>, cap);
+        let mask_off = offset_of!(RingBuffer<u64>, mask);
+        let gone_off = offset_of!(RingBuffer<u64>, producer_gone);
+        let head_off = offset_of!(RingBuffer<u64>, head);
+        let tail_off = offset_of!(RingBuffer<u64>, tail);
+
+        assert!(buffer_off < CACHE_LINE);
+        assert!(cap_off < CACHE_LINE);
+        assert!(mask_off < CACHE_LINE);
+        assert!(gone_off + size_of::<AtomicBool>() <= CACHE_LINE);
+
+        assert_eq!(head_off, CACHE_LINE);
+        assert_eq!(tail_off, 2 * CACHE_LINE);
+        assert!(tail_off - head_off >= CACHE_LINE);
+
+        let ring = Arc::new(RingBuffer::<u64>::new(4));
+        let base = Arc::as_ptr(&ring) as usize;
+        let head_addr = (&raw const ring.head.value) as usize;
+        let tail_addr = (&raw const ring.tail.value) as usize;
+
+        assert_eq!(base % CACHE_LINE, 0);
+        assert_eq!(head_addr % CACHE_LINE, 0);
+        assert_eq!(tail_addr % CACHE_LINE, 0);
+        assert_eq!(head_addr - base, CACHE_LINE);
+        assert_eq!(tail_addr - head_addr, CACHE_LINE);
     }
 }
