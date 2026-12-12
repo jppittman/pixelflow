@@ -19,20 +19,11 @@
 //! - A slot is only read when `head != tail` (not empty)
 //! - Slots are `ptr::write` / `ptr::read` (no double-drop)
 
+use crate::cache_padded::{CACHE_LINE, CachePadded};
 use std::cell::{Cell, UnsafeCell};
 use std::mem::MaybeUninit;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-/// Cache-line stride for false-sharing isolation.
-///
-/// 128 bytes on x86_64 (spatial prefetcher pairs adjacent 64-byte lines) and
-/// aarch64 (Apple Silicon uses 128-byte cache lines); 64 bytes elsewhere.
-const CACHE_LINE: usize = if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
-    128
-} else {
-    64
-};
 
 /// Errors returned by `SpscSender::try_send`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,27 +41,6 @@ pub enum TryRecvError {
     Empty,
     /// Producer dropped.
     Disconnected,
-}
-
-/// Cache-line aligned atomic counter.
-///
-/// Ensures the producer's tail and consumer's head live on separate cache lines,
-/// eliminating false sharing between cores.
-#[cfg_attr(any(target_arch = "x86_64", target_arch = "aarch64"), repr(align(128)))]
-#[cfg_attr(
-    not(any(target_arch = "x86_64", target_arch = "aarch64")),
-    repr(align(64))
-)]
-struct PaddedAtomic {
-    value: AtomicUsize,
-}
-
-impl PaddedAtomic {
-    const fn new(v: usize) -> Self {
-        Self {
-            value: AtomicUsize::new(v),
-        }
-    }
 }
 
 /// Shared ring buffer backing a single SPSC channel.
@@ -97,14 +67,14 @@ struct RingBuffer<T> {
     /// tail store and abandon buffered messages.)
     producer_gone: AtomicBool,
     /// Consumer's read position. Only the consumer stores to this.
-    head: PaddedAtomic,
+    head: CachePadded<AtomicUsize>,
     /// Producer's write position. Only the producer stores to this.
-    tail: PaddedAtomic,
+    tail: CachePadded<AtomicUsize>,
 }
 
 const _: () = {
-    assert!(align_of::<PaddedAtomic>() == CACHE_LINE);
-    assert!(size_of::<PaddedAtomic>() == CACHE_LINE);
+    assert!(align_of::<CachePadded<AtomicUsize>>() == CACHE_LINE);
+    assert!(size_of::<CachePadded<AtomicUsize>>() == CACHE_LINE);
     assert!(align_of::<RingBuffer<u64>>() == CACHE_LINE);
     assert!(std::mem::offset_of!(RingBuffer<u64>, head) >= CACHE_LINE);
     assert!(
@@ -136,8 +106,8 @@ impl<T> RingBuffer<T> {
             cap,
             mask,
             producer_gone: AtomicBool::new(false),
-            head: PaddedAtomic::new(0),
-            tail: PaddedAtomic::new(0),
+            head: CachePadded::new(AtomicUsize::new(0)),
+            tail: CachePadded::new(AtomicUsize::new(0)),
         }
     }
 }
@@ -145,8 +115,8 @@ impl<T> RingBuffer<T> {
 impl<T> Drop for RingBuffer<T> {
     fn drop(&mut self) {
         // Drop any messages still in the buffer
-        let head = *self.head.value.get_mut();
-        let tail = *self.tail.value.get_mut();
+        let head = *self.head.get_mut();
+        let tail = *self.tail.get_mut();
         for i in head..tail {
             let idx = i & self.mask;
             // Safety: slots in [head..tail) are initialized
@@ -234,8 +204,7 @@ impl<T> SpscSender<T> {
         // Check if buffer is full using cached head
         if tail - self.cached_head.get() >= self.ring.cap {
             // Refresh head from the consumer's atomic
-            self.cached_head
-                .set(self.ring.head.value.load(Ordering::Acquire));
+            self.cached_head.set(self.ring.head.load(Ordering::Acquire));
             if tail - self.cached_head.get() >= self.ring.cap {
                 // Check if consumer is gone
                 if Arc::strong_count(&self.ring) == 1 {
@@ -257,7 +226,6 @@ impl<T> SpscSender<T> {
         self.cached_tail.set(tail + 1);
         self.ring
             .tail
-            .value
             .store(self.cached_tail.get(), Ordering::Release);
 
         Ok(())
@@ -281,7 +249,7 @@ impl<T> SpscReceiver<T> {
         // Check if buffer is empty using cached tail
         if head == self.cached_tail {
             // Refresh tail from the producer's atomic
-            self.cached_tail = self.ring.tail.value.load(Ordering::Acquire);
+            self.cached_tail = self.ring.tail.load(Ordering::Acquire);
             if head == self.cached_tail {
                 // Empty — check if producer is gone. The Acquire load pairs
                 // with the Release store in SpscSender::drop, which runs
@@ -289,7 +257,7 @@ impl<T> SpscReceiver<T> {
                 // disconnect never outruns messages already sent (the CI-
                 // caught race: 256 of 100k lost at teardown).
                 if self.ring.producer_gone.load(Ordering::Acquire) {
-                    self.cached_tail = self.ring.tail.value.load(Ordering::Acquire);
+                    self.cached_tail = self.ring.tail.load(Ordering::Acquire);
                     if head == self.cached_tail {
                         return Err(TryRecvError::Disconnected);
                     }
@@ -309,10 +277,7 @@ impl<T> SpscReceiver<T> {
 
         // Publish: free the slot for the producer
         self.cached_head = head + 1;
-        self.ring
-            .head
-            .value
-            .store(self.cached_head, Ordering::Release);
+        self.ring.head.store(self.cached_head, Ordering::Release);
 
         Ok(msg)
     }
@@ -328,7 +293,7 @@ impl<T> SpscReceiver<T> {
     /// This is approximate — the producer may be writing concurrently.
     #[must_use]
     pub fn len(&self) -> usize {
-        let tail = self.ring.tail.value.load(Ordering::Acquire);
+        let tail = self.ring.tail.load(Ordering::Acquire);
         let head = self.cached_head;
         tail.wrapping_sub(head)
     }
@@ -638,8 +603,8 @@ mod tests {
     fn ring_buffer_fields_are_cache_line_isolated() {
         use std::mem::{align_of, offset_of, size_of};
 
-        assert_eq!(align_of::<PaddedAtomic>(), CACHE_LINE);
-        assert_eq!(size_of::<PaddedAtomic>(), CACHE_LINE);
+        assert_eq!(align_of::<CachePadded<AtomicUsize>>(), CACHE_LINE);
+        assert_eq!(size_of::<CachePadded<AtomicUsize>>(), CACHE_LINE);
 
         assert_eq!(align_of::<RingBuffer<u64>>(), CACHE_LINE);
         assert_eq!(size_of::<RingBuffer<u64>>(), 3 * CACHE_LINE);
@@ -662,8 +627,8 @@ mod tests {
 
         let ring = Arc::new(RingBuffer::<u64>::new(4));
         let base = Arc::as_ptr(&ring) as usize;
-        let head_addr = (&raw const ring.head.value) as usize;
-        let tail_addr = (&raw const ring.tail.value) as usize;
+        let head_addr = std::ptr::from_ref(&*ring.head) as usize;
+        let tail_addr = std::ptr::from_ref(&*ring.tail) as usize;
 
         assert_eq!(base % CACHE_LINE, 0);
         assert_eq!(head_addr % CACHE_LINE, 0);
