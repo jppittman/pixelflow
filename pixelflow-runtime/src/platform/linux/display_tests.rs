@@ -67,6 +67,7 @@ impl Session {
                     height: WINDOW.1,
                     title: "pixelflow x11 display test".into(),
                     resizable: true,
+                    ..WindowDescriptor::default()
                 },
             },
             &mut out,

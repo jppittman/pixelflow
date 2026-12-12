@@ -68,12 +68,12 @@ for Xlib and nothing else; the pixel is `PlatformPixel` (`Pixel::packed_shifts`)
   the heap path presents and releases at once.
 
 ## Behind
-- The module is selected by `target_os = "linux"`, `X11Waker` by `use_x11_display`: a
-  Linux build with `DISPLAY_DRIVER` set to another driver does not compile. `build.rs`
-  picks x11 on Linux unless overridden (Wayland plan, "the seam").
+- `linux/` is selected by `target_os`, `X11Waker` by `use_x11_display`: a Linux build
+  with another `DISPLAY_DRIVER` does not compile (Wayland plan, "the seam").
+- `ColorSpace::Srgb` is shown unconverted, logged once at startup: no conversion from
+  the display's `_ICC_PROFILE`, so a wide-gamut panel oversaturates.
 - No Wayland driver exists; only the plan's spike is done (`2026-09-03-wayland-driver.md`).
-- `set_shared_waker` discards a second set with `.ok()`; `handle_control` with no
-  window does nothing. No plan closes these.
+- `set_shared_waker` drops a second set (`.ok()`); `handle_control` ignores no window.
 
 ## Decided in
 `docs/runtime/2026-12-11-zero-copy-presentation.md` (§2, §3.10, §5 PR 2);
