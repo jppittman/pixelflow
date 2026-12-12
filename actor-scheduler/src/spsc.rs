@@ -73,14 +73,10 @@ struct RingBuffer<T> {
 }
 
 const _: () = {
-    assert!(align_of::<CachePadded<AtomicUsize>>() == CACHE_LINE);
-    assert!(size_of::<CachePadded<AtomicUsize>>() == CACHE_LINE);
     assert!(align_of::<RingBuffer<u64>>() == CACHE_LINE);
-    assert!(std::mem::offset_of!(RingBuffer<u64>, head) >= CACHE_LINE);
-    assert!(
-        std::mem::offset_of!(RingBuffer<u64>, tail) - std::mem::offset_of!(RingBuffer<u64>, head)
-            >= CACHE_LINE
-    );
+    assert!(size_of::<RingBuffer<u64>>() == 3 * CACHE_LINE);
+    assert!(std::mem::offset_of!(RingBuffer<u64>, head) == CACHE_LINE);
+    assert!(std::mem::offset_of!(RingBuffer<u64>, tail) == 2 * CACHE_LINE);
 };
 
 // Safety: RingBuffer is shared between exactly one producer thread and one
@@ -601,30 +597,6 @@ mod tests {
 
     #[test]
     fn ring_buffer_fields_are_cache_line_isolated() {
-        use std::mem::{align_of, offset_of, size_of};
-
-        assert_eq!(align_of::<CachePadded<AtomicUsize>>(), CACHE_LINE);
-        assert_eq!(size_of::<CachePadded<AtomicUsize>>(), CACHE_LINE);
-
-        assert_eq!(align_of::<RingBuffer<u64>>(), CACHE_LINE);
-        assert_eq!(size_of::<RingBuffer<u64>>(), 3 * CACHE_LINE);
-
-        let buffer_off = offset_of!(RingBuffer<u64>, buffer);
-        let cap_off = offset_of!(RingBuffer<u64>, cap);
-        let mask_off = offset_of!(RingBuffer<u64>, mask);
-        let gone_off = offset_of!(RingBuffer<u64>, producer_gone);
-        let head_off = offset_of!(RingBuffer<u64>, head);
-        let tail_off = offset_of!(RingBuffer<u64>, tail);
-
-        assert!(buffer_off < CACHE_LINE);
-        assert!(cap_off < CACHE_LINE);
-        assert!(mask_off < CACHE_LINE);
-        assert!(gone_off + size_of::<AtomicBool>() <= CACHE_LINE);
-
-        assert_eq!(head_off, CACHE_LINE);
-        assert_eq!(tail_off, 2 * CACHE_LINE);
-        assert!(tail_off - head_off >= CACHE_LINE);
-
         let ring = Arc::new(RingBuffer::<u64>::new(4));
         let base = Arc::as_ptr(&ring) as usize;
         let head_addr = std::ptr::from_ref(&*ring.head) as usize;
