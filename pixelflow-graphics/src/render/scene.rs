@@ -27,6 +27,7 @@ use crate::render::packed::{PackedFrame, PackedManifold};
 use crate::render::Pixel;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::scene3d::Rgba;
+use core::ops::DerefMut;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use pixelflow_core::{CellGridShape, FastMathGuard, IndexRange, PlaneRegion};
 use std::sync::Mutex;
@@ -197,8 +198,13 @@ impl core::fmt::Debug for Scene {
 impl Scene {
     /// Render this scene into `frame` with up to `num_threads` workers: one
     /// collapse call per stripe, stripes pulled by the workers, finished
-    /// pixels landing straight in the frame's memory.
-    pub fn render<P: Pixel + Send>(&self, frame: &mut Frame<P>, num_threads: usize) {
+    /// pixels landing straight in the frame's memory, `frame.pitch()` apart
+    /// row to row. The padding after each row is never written.
+    pub fn render<P: Pixel + Send, M: DerefMut<Target = [P]>>(
+        &self,
+        frame: &mut Frame<P, M>,
+        num_threads: usize,
+    ) {
         match self {
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             Self::Packed(packed) => {
@@ -252,13 +258,13 @@ const STRIPE_ROWS: usize = 8;
 /// a row band over a glyph-dense region costs more than one over background,
 /// and with a static split the whole frame waits for whoever drew it.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn render_bands<P: Pixel + Send>(
+fn render_bands<P: Pixel + Send, M: DerefMut<Target = [P]>>(
     shifts: [u32; 4],
-    frame: &mut Frame<P>,
+    frame: &mut Frame<P, M>,
     num_threads: usize,
     collapse: &(dyn Fn(IndexRange, &mut [u32], usize) + Sync),
 ) {
-    let (width, height) = (frame.width, frame.height);
+    let (width, height, pitch) = (frame.width, frame.height, frame.pitch());
     if width == 0 || height == 0 {
         return;
     }
@@ -274,12 +280,15 @@ fn render_bands<P: Pixel + Send>(
     );
     let workers = worker_count(num_threads, height.div_ceil(STRIPE_ROWS));
     // A packed pixel IS a `u32` word here — that is what the kernel's root
-    // computed and what `packed_shifts` above just agreed on.
-    let pixels: &mut [u32] = &mut frame.as_u32_slice_mut()[..width * height];
+    // computed and what `packed_shifts` above just agreed on. The slice is
+    // the frame's whole storage, `height` rows `pitch` words apart.
+    let pixels: &mut [u32] = frame.as_u32_slice_mut();
     // The cursor and the disjointness proof in one: `chunks_mut` hands each
     // claim a `&mut` band that provably overlaps no other, so the borrow
     // checker states the invariant an atomic row counter would only assert.
-    let stripes = Mutex::new(pixels.chunks_mut(STRIPE_ROWS * width).enumerate());
+    // A band is whole rows at the frame's pitch; the collapse writes `width`
+    // of each and steps `pitch` to the next, so padding is never touched.
+    let stripes = Mutex::new(pixels.chunks_mut(STRIPE_ROWS * pitch).enumerate());
 
     std::thread::scope(|scope| {
         for _ in 0..workers {
@@ -300,11 +309,11 @@ fn render_bands<P: Pixel + Send>(
                 // and the scope joins before `render` returns.
                 let _fast_math = unsafe { FastMathGuard::new() };
                 while let Some((stripe, band)) = claim(&stripes) {
-                    let rows = band.len() / width;
+                    let rows = band.len() / pitch;
                     collapse(
                         IndexRange::new(0, stripe * STRIPE_ROWS, width, rows),
                         band,
-                        width,
+                        pitch,
                     );
                 }
             });
@@ -589,6 +598,71 @@ mod tests {
         scene.render(&mut one, 1);
         scene.render(&mut many, 4);
         assert_eq!(one.data, many.data, "thread count must not change pixels");
+    }
+
+    /// Render `scene` into a `w × h` frame whose rows are `pitch` apart, the
+    /// padding pre-filled with a sentinel no kernel here produces.
+    fn render_pitched(
+        scene: &Scene,
+        (w, h): (u32, u32),
+        pitch: u32,
+        threads: usize,
+    ) -> Frame<Rgba8> {
+        let memory = vec![Rgba8(PADDING); (pitch * h) as usize];
+        let mut frame = Frame::from_memory(memory, w, h, pitch);
+        scene.render(&mut frame, threads);
+        frame
+    }
+
+    /// Never a packed pixel of the scenes below: their alpha is opaque.
+    const PADDING: u32 = 0x00C0_FFEE;
+
+    /// The law a pitch exists for: `index(collapse(f) into frame) = f`
+    /// whatever the rows' spacing, and the padding between rows is the
+    /// frame's memory but not its table, so nothing writes it. Checked over
+    /// both scene shapes — the cell grid's border is painted by a path of
+    /// its own — with a height spanning several stripes and a pitch that is
+    /// not a whole number of SIMD batches.
+    #[test]
+    fn a_pitched_frame_indexes_like_a_dense_one_and_its_padding_is_never_written() {
+        let (w, h) = (9u32, (STRIPE_ROWS * 2 + 3) as u32);
+        let ramp = |scale: f32| {
+            Kernel::x()
+                .add(&Kernel::y().mul(&Kernel::constant(scale)))
+                .mul(&Kernel::constant(1.0 / 255.0))
+        };
+        let color = Rgba::from(&[ramp(1.0), ramp(3.0), ramp(7.0), Kernel::constant(1.0)]);
+        let ramp_scene = Scene::Packed(compile_packed_for::<Rgba8>(&color, [w, h]).bind(&[]));
+
+        for (name, scene, extent) in [
+            ("packed ramp", ramp_scene, (w, h)),
+            ("cell grid", scene(), (10, 10)),
+        ] {
+            let mut dense = Frame::<Rgba8>::new(extent.0, extent.1);
+            scene.render(&mut dense, 1);
+            for (pitch, threads) in [(extent.0 + 1, 1), (extent.0 + 7, 3), (extent.0 * 2, 8)] {
+                let pitched = render_pitched(&scene, extent, pitch, threads);
+                assert_eq!(pitched.pitch(), pitch as usize);
+                for y in 0..extent.1 as usize {
+                    let row = &pitched.data[y * pitch as usize..(y + 1) * pitch as usize];
+                    let (pixels, padding) = row.split_at(extent.0 as usize);
+                    assert_eq!(
+                        pixels,
+                        &dense.data[y * extent.0 as usize..(y + 1) * extent.0 as usize],
+                        "{name}: row {y} at pitch {pitch} differs from the dense frame"
+                    );
+                    assert!(
+                        padding.iter().all(|p| p.0 == PADDING),
+                        "{name}: row {y}'s padding at pitch {pitch} was written"
+                    );
+                }
+                assert_eq!(
+                    pitched.convert::<Rgba8>().data,
+                    dense.data,
+                    "{name}: converting drops exactly the padding"
+                );
+            }
+        }
     }
 }
 

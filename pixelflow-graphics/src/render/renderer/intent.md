@@ -21,7 +21,8 @@ is one `Scene::render` call, one collapse per stripe.
 - Never builds or inspects a scene: outside `#[cfg(test)]` no `Kernel`,
   collapse, lattice, byte order or ISA appears; it calls
   `scene.render(&mut frame, threads)` and nothing else of the scene.
-- Never knows a pixel format, window or terminal: `P: Pixel`, `Meta` generic.
+- Never knows a pixel format, frame memory, window or terminal: `P: Pixel`, `Meta`
+  and `M` (the frame's memory, default `Vec<P>`) generic.
 - Never decides in the adapter: `RendererActor` only sends `RenderCoreOut`;
   pause, resume and thread count live in `RenderCore`.
 

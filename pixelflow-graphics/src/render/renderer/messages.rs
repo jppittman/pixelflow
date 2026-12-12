@@ -26,12 +26,13 @@ use std::time::Duration;
 ///
 /// The Data lane is designed for high-volume work items and will block
 /// senders when the buffer is full, providing natural backpressure.
-pub struct RenderRequest<P: Pixel, Meta = ()> {
+pub struct RenderRequest<P: Pixel, Meta = (), M = Vec<P>> {
     /// The scene to render: four channel kernels compiled at the frame's
     /// lattice shape.
     pub scene: Scene,
-    /// The frame buffer to render into.
-    pub frame: Frame<P>,
+    /// The frame buffer to render into, in whatever memory `M` its owner
+    /// allocated it in.
+    pub frame: Frame<P, M>,
     /// Caller-owned payload, returned untouched in the [`RenderResponse`].
     ///
     /// The renderer never reads this. It exists so a caller that has to split a larger value
@@ -43,9 +44,9 @@ pub struct RenderRequest<P: Pixel, Meta = ()> {
 }
 
 /// Completed frame rendering response.
-pub struct RenderResponse<P: Pixel, Meta = ()> {
+pub struct RenderResponse<P: Pixel, Meta = (), M = Vec<P>> {
     /// The rendered frame.
-    pub frame: Frame<P>,
+    pub frame: Frame<P, M>,
     /// Time taken to render, or `None` if the renderer was paused and did not render.
     ///
     /// The frame comes back either way — see [`RenderRequest::frame`]. Whether it was *rendered*
@@ -102,32 +103,32 @@ pub struct RenderConfig {
 /// This message is sent through a dedicated setup channel, separate from
 /// the actor's normal message lanes. The renderer blocks on this channel
 /// before entering its main run loop.
-pub struct RendererSetup<P: Pixel, Meta = ()> {
+pub struct RendererSetup<P: Pixel, Meta = (), M = Vec<P>> {
     /// Channel where completed frames will be sent.
-    pub response_tx: Sender<RenderResponse<P, Meta>>,
+    pub response_tx: Sender<RenderResponse<P, Meta, M>>,
     /// Channel to send back the full actor handle.
-    pub(crate) reply_tx: SyncSender<RendererHandle<P, Meta>>,
+    pub(crate) reply_tx: SyncSender<RendererHandle<P, Meta, M>>,
 }
 
 /// Handle returned after successful bootstrap - now you can send render requests.
 ///
 /// This is the full actor handle that allows sending Data, Control, and Management
 /// messages. You can only obtain this by completing the bootstrap handshake.
-pub type RendererHandle<P, Meta = ()> =
-    ActorHandle<RenderRequest<P, Meta>, RenderControl, RenderManagement>;
+pub type RendererHandle<P, Meta = (), M = Vec<P>> =
+    ActorHandle<RenderRequest<P, Meta, M>, RenderControl, RenderManagement>;
 
 /// Handle for initial setup - can ONLY register the response channel.
 ///
 /// This is a capability-restricted handle. The only thing you can do with it
 /// is call `register()` to complete the bootstrap handshake and receive
 /// the full `RendererHandle`.
-pub struct RendererSetupHandle<P: Pixel, Meta = ()> {
-    setup_tx: SyncSender<RendererSetup<P, Meta>>,
+pub struct RendererSetupHandle<P: Pixel, Meta = (), M = Vec<P>> {
+    setup_tx: SyncSender<RendererSetup<P, Meta, M>>,
 }
 
-impl<P: Pixel, Meta> RendererSetupHandle<P, Meta> {
+impl<P: Pixel, Meta, M> RendererSetupHandle<P, Meta, M> {
     /// Create a new setup handle with the given channel.
-    pub(crate) fn new(setup_tx: SyncSender<RendererSetup<P, Meta>>) -> Self {
+    pub(crate) fn new(setup_tx: SyncSender<RendererSetup<P, Meta, M>>) -> Self {
         Self { setup_tx }
     }
 
@@ -142,7 +143,10 @@ impl<P: Pixel, Meta> RendererSetupHandle<P, Meta> {
     ///
     /// Panics if the render thread has died before completing setup.
     #[must_use]
-    pub fn register(self, response_tx: Sender<RenderResponse<P, Meta>>) -> RendererHandle<P, Meta> {
+    pub fn register(
+        self,
+        response_tx: Sender<RenderResponse<P, Meta, M>>,
+    ) -> RendererHandle<P, Meta, M> {
         // Create reply channel for this handshake
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
 
