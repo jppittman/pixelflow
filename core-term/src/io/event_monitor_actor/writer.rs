@@ -112,16 +112,13 @@ impl PtyWriter {
             return;
         };
         // Resize failures are non-fatal (child may have exited).
-        match bound.pty.resize(resize.cols, resize.rows) {
-            Err(e) => {
-                warn!(
-                    "Failed to resize PTY to {}x{}: {}",
-                    resize.cols, resize.rows, e
-                );
-            }
-            Ok(()) => {
-                debug!("PTY resized to {}x{}", resize.cols, resize.rows);
-            }
+        if let Err(e) = bound.pty.resize(resize.cols, resize.rows) {
+            warn!(
+                "Failed to resize PTY to {}x{}: {}",
+                resize.cols, resize.rows, e
+            );
+        } else {
+            debug!("PTY resized to {}x{}", resize.cols, resize.rows);
         }
     }
 }

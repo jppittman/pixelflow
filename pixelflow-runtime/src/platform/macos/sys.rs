@@ -125,6 +125,7 @@ pub unsafe fn dispatch_get_main_queue() -> DispatchQueue {
 /// Use `b"ClassName\0"` for zero allocation.
 #[inline(always)]
 pub unsafe fn class(name: &[u8]) -> Class {
+    // SAFETY: Caller guarantees `name` is a NUL-terminated C string.
     unsafe { objc_getClass(name.as_ptr()) }
 }
 
@@ -132,12 +133,14 @@ pub unsafe fn class(name: &[u8]) -> Class {
 /// Use `b"selectorName\0"` for zero allocation.
 #[inline(always)]
 pub unsafe fn sel(name: &[u8]) -> Sel {
+    // SAFETY: Caller guarantees `name` is a NUL-terminated C string.
     unsafe { sel_registerName(name.as_ptr()) }
 }
 
 /// Message Send (0 args, return R)
 #[inline(always)]
 pub unsafe fn send<R>(obj: Id, sel: Sel) -> R {
+    // SAFETY: Caller guarantees `obj` and `sel` are valid and `R` matches the method's ABI.
     unsafe {
         let fn_ptr: unsafe extern "C" fn(Id, Sel) -> R =
             std::mem::transmute(objc_msgSend as *const c_void);
@@ -148,6 +151,7 @@ pub unsafe fn send<R>(obj: Id, sel: Sel) -> R {
 /// Message Send (1 arg)
 #[inline(always)]
 pub unsafe fn send_1<R, A>(obj: Id, sel: Sel, a: A) -> R {
+    // SAFETY: Caller guarantees `obj` and `sel` are valid and `(A) -> R` matches the method's ABI.
     unsafe {
         let fn_ptr: unsafe extern "C" fn(Id, Sel, A) -> R =
             std::mem::transmute(objc_msgSend as *const c_void);
@@ -158,6 +162,7 @@ pub unsafe fn send_1<R, A>(obj: Id, sel: Sel, a: A) -> R {
 /// Message Send (2 args)
 #[inline(always)]
 pub unsafe fn send_2<R, A, B>(obj: Id, sel: Sel, a: A, b: B) -> R {
+    // SAFETY: Caller guarantees `obj` and `sel` are valid and `(A, B) -> R` matches the method's ABI.
     unsafe {
         let fn_ptr: unsafe extern "C" fn(Id, Sel, A, B) -> R =
             std::mem::transmute(objc_msgSend as *const c_void);
@@ -168,6 +173,7 @@ pub unsafe fn send_2<R, A, B>(obj: Id, sel: Sel, a: A, b: B) -> R {
 /// Message Send (3 args)
 #[inline(always)]
 pub unsafe fn send_3<R, A, B, C>(obj: Id, sel: Sel, a: A, b: B, c: C) -> R {
+    // SAFETY: Caller guarantees `obj` and `sel` are valid and `(A, B, C) -> R` matches the method's ABI.
     unsafe {
         let fn_ptr: unsafe extern "C" fn(Id, Sel, A, B, C) -> R =
             std::mem::transmute(objc_msgSend as *const c_void);
@@ -178,6 +184,7 @@ pub unsafe fn send_3<R, A, B, C>(obj: Id, sel: Sel, a: A, b: B, c: C) -> R {
 /// Message Send (4 args)
 #[inline(always)]
 pub unsafe fn send_4<R, A, B, C, D>(obj: Id, sel: Sel, a: A, b: B, c: C, d: D) -> R {
+    // SAFETY: Caller guarantees `obj` and `sel` are valid and `(A, B, C, D) -> R` matches the method's ABI.
     unsafe {
         let fn_ptr: unsafe extern "C" fn(Id, Sel, A, B, C, D) -> R =
             std::mem::transmute(objc_msgSend as *const c_void);

@@ -44,6 +44,7 @@ impl Id {
         if ptr.is_null() {
             None
         } else {
+            // SAFETY: `ptr` is non-null and caller guarantees it is a valid Objective-C object.
             unsafe {
                 let _: () = msg_send_void(ptr, selector("retain"));
             }
@@ -187,6 +188,7 @@ macro_rules! msg_send {
 // Typed wrappers for common return types to keep unsafe blocks cleaner.
 
 pub unsafe fn msg_send_void(obj: id, sel: SEL) {
+    // SAFETY: Caller guarantees `obj` and `sel` are valid and the method returns void.
     unsafe {
         let fn_ptr: unsafe extern "C" fn(id, SEL) =
             std::mem::transmute(objc_msgSend as *const c_void);
@@ -195,6 +197,7 @@ pub unsafe fn msg_send_void(obj: id, sel: SEL) {
 }
 
 pub unsafe fn msg_send_id(obj: id, sel: SEL) -> id {
+    // SAFETY: Caller guarantees `obj` and `sel` are valid and the method returns `id`.
     unsafe {
         let fn_ptr: unsafe extern "C" fn(id, SEL) -> id =
             std::mem::transmute(objc_msgSend as *const c_void);
@@ -203,6 +206,7 @@ pub unsafe fn msg_send_id(obj: id, sel: SEL) -> id {
 }
 
 pub unsafe fn msg_send_bool(obj: id, sel: SEL) -> BOOL {
+    // SAFETY: Caller guarantees `obj` and `sel` are valid and the method returns `BOOL`.
     unsafe {
         let fn_ptr: unsafe extern "C" fn(id, SEL) -> BOOL =
             std::mem::transmute(objc_msgSend as *const c_void);
@@ -213,6 +217,7 @@ pub unsafe fn msg_send_bool(obj: id, sel: SEL) -> BOOL {
 // Generic unchecked send (returns T, which defaults to id in macro usage, but here strictly generic)
 // NOT SAFE: Caller must ensure T matches ABI.
 pub unsafe fn msg_send_any<T>(obj: id, sel: SEL) -> T {
+    // SAFETY: Caller guarantees `obj` and `sel` are valid and `T` matches the method's ABI.
     unsafe {
         let fn_ptr: unsafe extern "C" fn(id, SEL) -> T =
             std::mem::transmute(objc_msgSend as *const c_void);
@@ -221,6 +226,7 @@ pub unsafe fn msg_send_any<T>(obj: id, sel: SEL) -> T {
 }
 
 pub unsafe fn msg_send_any_1<T, A>(obj: id, sel: SEL, arg: A) -> T {
+    // SAFETY: Caller guarantees `obj` and `sel` are valid and `(A) -> T` matches the method's ABI.
     unsafe {
         let fn_ptr: unsafe extern "C" fn(id, SEL, A) -> T =
             std::mem::transmute(objc_msgSend as *const c_void);
@@ -229,6 +235,7 @@ pub unsafe fn msg_send_any_1<T, A>(obj: id, sel: SEL, arg: A) -> T {
 }
 
 pub unsafe fn msg_send_any_2<T, A, B>(obj: id, sel: SEL, arg1: A, arg2: B) -> T {
+    // SAFETY: Caller guarantees `obj` and `sel` are valid and `(A, B) -> T` matches the method's ABI.
     unsafe {
         let fn_ptr: unsafe extern "C" fn(id, SEL, A, B) -> T =
             std::mem::transmute(objc_msgSend as *const c_void);
@@ -244,6 +251,7 @@ pub unsafe fn msg_send_any_4<T, A, B, C, D>(
     arg3: C,
     arg4: D,
 ) -> T {
+    // SAFETY: Caller guarantees `obj` and `sel` are valid and `(A, B, C, D) -> T` matches the method's ABI.
     unsafe {
         let fn_ptr: unsafe extern "C" fn(id, SEL, A, B, C, D) -> T =
             std::mem::transmute(objc_msgSend as *const c_void);
@@ -256,10 +264,12 @@ pub unsafe fn nsstring_to_string(ns_str: id) -> Option<String> {
         return None;
     }
     let utf8_sel = selector("UTF8String");
+    // SAFETY: `ns_str` is non-null and caller guarantees it is a valid `NSString`.
     let utf8: *const c_char = unsafe { msg_send_any(ns_str, utf8_sel) };
     if utf8.is_null() {
         return None;
     }
+    // SAFETY: `utf8` is non-null and points to a NUL-terminated C string from `UTF8String`.
     let c_str = unsafe { std::ffi::CStr::from_ptr(utf8) };
     Some(c_str.to_string_lossy().into_owned())
 }
@@ -267,13 +277,14 @@ pub unsafe fn nsstring_to_string(ns_str: id) -> Option<String> {
 pub unsafe fn string_to_nsstring(s: &str) -> Id {
     let cls = class("NSString");
     let alloc = selector("alloc");
+    // SAFETY: `cls` is `NSString` and `alloc` returns a newly allocated instance.
     let alloc_obj: id = unsafe { msg_send_id(cls, alloc) };
 
     let init = selector("initWithUTF8String:");
     let c_str = std::ffi::CString::new(s).unwrap();
+    // SAFETY: `alloc_obj` is a freshly allocated `NSString` and `c_str` is NUL-terminated UTF-8.
     let obj: id = unsafe { msg_send_any_1(alloc_obj, init, c_str.as_ptr()) };
 
-    // Id::from_raw assumes already retained? No, alloc+init returns retained (ownership +1).
-    // Id::from_raw assumes we take ownership. Yes.
+    // SAFETY: `alloc` + `initWithUTF8String:` returns an owned (+1 retained) object pointer.
     unsafe { Id::from_raw(obj) }.unwrap()
 }

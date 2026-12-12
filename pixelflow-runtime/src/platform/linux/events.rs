@@ -92,7 +92,9 @@ pub fn map_event(
 }
 
 unsafe fn handle_selection_request(event: &xlib::XEvent, window: &mut super::window::X11Window) {
+    // SAFETY: Caller only invokes this when `event.type_ == xlib::SelectionRequest`.
     let req = unsafe { event.selection_request };
+    // SAFETY: `XSelectionEvent` is a plain C struct where an all-zero bit pattern is valid.
     let mut response: xlib::XSelectionEvent = unsafe { std::mem::zeroed() };
     response.type_ = xlib::SelectionNotify;
     response.requestor = req.requestor;
@@ -113,6 +115,8 @@ unsafe fn handle_selection_request(event: &xlib::XEvent, window: &mut super::win
                 window.atoms.text,
                 window.atoms.xa_string,
             ];
+            // SAFETY: `window.display` is a valid X11 connection and `targets` holds
+            // `targets.len()` 32-bit `XA_ATOM` entries for the duration of the call.
             unsafe {
                 xlib::XChangeProperty(
                     window.display,
@@ -131,6 +135,8 @@ unsafe fn handle_selection_request(event: &xlib::XEvent, window: &mut super::win
             || t == window.atoms.xa_string =>
         {
             let data = offered.unwrap_or_default().as_bytes();
+            // SAFETY: `window.display` is a valid X11 connection and `data` points to
+            // `data.len()` readable bytes for the duration of the call.
             unsafe {
                 xlib::XChangeProperty(
                     window.display,
@@ -148,6 +154,8 @@ unsafe fn handle_selection_request(event: &xlib::XEvent, window: &mut super::win
             response.property = 0; // Reject
         }
     }
+    // SAFETY: `window.display` is a valid X11 connection and `response` is an initialized
+    // `XSelectionEvent` (a valid member of the `XEvent` union).
     unsafe {
         xlib::XSendEvent(
             window.display,
@@ -168,6 +176,7 @@ unsafe fn handle_selection_notify(
     event: &xlib::XEvent,
     window: &mut super::window::X11Window,
 ) -> Option<DisplayEvent> {
+    // SAFETY: Caller only invokes this when `event.type_ == xlib::SelectionNotify`.
     let sel = unsafe { event.selection };
     let selection = window.selection_named(sel.selection)?;
     if sel.property == 0 {
@@ -183,6 +192,8 @@ unsafe fn handle_selection_notify(
     let mut bytes_after = 0;
     let mut prop_ret: *mut u8 = ptr::null_mut();
 
+    // SAFETY: `window.display` is a valid X11 connection and all output pointers
+    // reference live stack locals.
     unsafe {
         xlib::XGetWindowProperty(
             window.display,
@@ -206,8 +217,11 @@ unsafe fn handle_selection_notify(
             text: String::new(),
         });
     }
+    // SAFETY: `prop_ret` is non-null and points to `nitems` bytes allocated by
+    // `XGetWindowProperty`, remaining valid until `XFree` below.
     let data = unsafe { std::slice::from_raw_parts(prop_ret, nitems as usize) };
     let text = String::from_utf8_lossy(data).to_string();
+    // SAFETY: `prop_ret` was allocated by `XGetWindowProperty` and `data` is no longer live.
     unsafe {
         xlib::XFree(prop_ret as *mut std::ffi::c_void);
     }
