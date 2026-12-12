@@ -424,7 +424,6 @@ mod node_tests {
         Actor, ActorScheduler, ActorStatus, HandlerResult, SchedulerParams, SystemStatus,
     };
     use pixelflow_graphics::render::renderer::{RenderControl, RenderManagement};
-    use pixelflow_graphics::render::Frame;
     use std::collections::VecDeque;
     use std::convert::Infallible;
 
@@ -667,7 +666,7 @@ mod node_tests {
                 .pop_front()
                 .expect("a render must be outstanding to complete");
             let sent = self.mgmt_tx.try_send(RenderResponse {
-                frame: Frame::new(meta.width_px, meta.height_px),
+                frame: crate::pixel::heap_frame(meta.width_px, meta.height_px),
                 render_time: Some(Duration::from_millis(1)),
                 meta,
             });

@@ -18,6 +18,8 @@ pub enum RuntimeError {
     XInitThreadsFailed,
     XOpenDisplayFailed,
     XCreateImageFailed,
+    XShmPutImageFailed,
+    XUnsupportedVisual { bits_per_pixel: i32 },
     MetalDeviceError,
     EventSendError(String),
     InitError(String),
@@ -45,6 +47,11 @@ impl fmt::Display for RuntimeError {
             Self::XInitThreadsFailed => write!(f, "XInitThreads failed"),
             Self::XOpenDisplayFailed => write!(f, "Failed to open X display"),
             Self::XCreateImageFailed => write!(f, "XCreateImage failed"),
+            Self::XShmPutImageFailed => write!(f, "XShmPutImage failed"),
+            Self::XUnsupportedVisual { bits_per_pixel } => write!(
+                f,
+                "the X server's default visual stores {bits_per_pixel} bits per pixel; frames are 32-bit BGRA"
+            ),
             Self::MetalDeviceError => write!(f, "Failed to create Metal device"),
             Self::EventSendError(s) => write!(f, "Failed to send event to application: {}", s),
             Self::InitError(s) => write!(f, "Failed to init: {}", s),
