@@ -6,9 +6,14 @@
 # based on which paths are staged for commit, avoiding slow scans (such as
 # scripts/check-doc-paths.sh) on pure Rust edits that cannot affect them.
 #
+# In default (staged/commit) mode, all triggered checks run against a temporary
+# snapshot of the git index so unrelated unstaged working-tree edits cannot
+# block a commit and unstaged fixes cannot mask bad staged changes.
+# Pass --all for manual whole-working-tree checks.
+#
 # Usage:
-#   bash scripts/check-pre-commit.sh         # check staged changes
-#   bash scripts/check-pre-commit.sh --all   # run all fast checks unconditionally
+#   bash scripts/check-pre-commit.sh         # check staged changes (index snapshot)
+#   bash scripts/check-pre-commit.sh --all   # run all fast checks on the working tree
 set -euo pipefail
 
 usage() {
@@ -32,6 +37,13 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+# Preserve relative GIT_INDEX_FILE (e.g. during `git commit --only <path>`)
+# before changing directories into the repo root or temporary index snapshot.
+if [[ -n "${GIT_INDEX_FILE:-}" && "${GIT_INDEX_FILE}" != /* ]]; then
+  GIT_INDEX_FILE="$(cd "$(dirname "$GIT_INDEX_FILE")" && pwd)/$(basename "$GIT_INDEX_FILE")"
+  export GIT_INDEX_FILE
+fi
 
 repo_root="$(git rev-parse --show-toplevel 2>/dev/null || (cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd))"
 cd "$repo_root"
@@ -141,52 +153,63 @@ else
     echo "pre-commit: no staged files; skipping checks (pass --all to run all fast checks)."
     exit 0
   fi
-fi
 
-ran=0
+  if [[ "$run_fmt" -eq 0 && "$run_bin_declarations" -eq 0 && "$run_driver_cfg_coverage" -eq 0 && \
+        "$run_cfg_encapsulation" -eq 0 && "$run_intent" -eq 0 && "$run_emit_boundary" -eq 0 && \
+        "$run_doc_paths" -eq 0 ]]; then
+    echo "pre-commit: no fast checks triggered for staged files."
+    exit 0
+  fi
+
+  # Materialize the git index snapshot so every check inspects exactly what is
+  # staged for commit rather than the working tree. Disable LFS smudging so
+  # large binary assets are not hydrated into the temporary directory.
+  snapshot_dir="$(mktemp -d)"
+  cleanup() {
+    rm -rf "$snapshot_dir"
+  }
+  trap cleanup EXIT
+
+  git_dir="$(git rev-parse --absolute-git-dir)"
+  git -c filter.lfs.smudge= -c filter.lfs.process= -c filter.lfs.required=false \
+    checkout-index --all --prefix="$snapshot_dir/"
+
+  cd "$snapshot_dir"
+  export GIT_DIR="$git_dir"
+  export GIT_WORK_TREE="$snapshot_dir"
+fi
 
 if [[ "$run_fmt" -eq 1 ]]; then
   echo "pre-commit: running cargo fmt --all -- --check"
   cargo fmt --all -- --check
-  ran=$((ran + 1))
 fi
 
 if [[ "$run_bin_declarations" -eq 1 ]]; then
   echo "pre-commit: running scripts/check-bin-declarations.sh"
   bash scripts/check-bin-declarations.sh
-  ran=$((ran + 1))
 fi
 
 if [[ "$run_driver_cfg_coverage" -eq 1 ]]; then
   echo "pre-commit: running scripts/check-driver-cfg-coverage.sh"
   bash scripts/check-driver-cfg-coverage.sh
-  ran=$((ran + 1))
 fi
 
 if [[ "$run_cfg_encapsulation" -eq 1 ]]; then
   echo "pre-commit: running scripts/check-cfg-encapsulation.sh"
   bash scripts/check-cfg-encapsulation.sh
-  ran=$((ran + 1))
 fi
 
 if [[ "$run_intent" -eq 1 ]]; then
   echo "pre-commit: running scripts/check-intent.sh"
   bash scripts/check-intent.sh
-  ran=$((ran + 1))
 fi
 
 if [[ "$run_emit_boundary" -eq 1 ]]; then
   echo "pre-commit: running scripts/check-emit-boundary.sh"
   bash scripts/check-emit-boundary.sh
-  ran=$((ran + 1))
 fi
 
 if [[ "$run_doc_paths" -eq 1 ]]; then
   echo "pre-commit: running scripts/check-doc-paths.sh"
   bash scripts/check-doc-paths.sh
-  ran=$((ran + 1))
-fi
-
-if [[ "$ran" -eq 0 ]]; then
-  echo "pre-commit: no fast checks triggered for staged files."
 fi

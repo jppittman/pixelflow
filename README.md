@@ -149,8 +149,8 @@ Enable the repository's native git hooks (which run staged-aware formatting and 
 
 ```bash
 bash scripts/setup-git-hooks.sh
-bash scripts/check-pre-commit.sh        # check staged changes
-bash scripts/check-pre-commit.sh --all  # run all fast checks
+bash scripts/check-pre-commit.sh        # check staged changes (index snapshot)
+bash scripts/check-pre-commit.sh --all  # run all fast checks on the working tree
 ```
 
 Platform packages for Linux builds include X11, Xft, Fontconfig, FreeType, and xkbcommon

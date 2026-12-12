@@ -13,7 +13,7 @@ Use the stable Rust toolchain from `rust-toolchain.toml`.
 - `cargo clippy --workspace --all-targets --all-features -- -D warnings`: enforce lint rules.
 - `cargo bench -p pixelflow-core` or `cargo bench -p actor-scheduler`: run focused benchmarks.
 - `bash scripts/setup-git-hooks.sh`: activate native `.githooks/` (`git config core.hooksPath .githooks`) and verify required hook tools (`cargo`, `rustfmt`, `python3`, `git-lfs`).
-- `bash scripts/check-pre-commit.sh`: run staged-aware fast formatting and static checks manually (pass `--all` to run all fast checks regardless of staged files).
+- `bash scripts/check-pre-commit.sh`: run staged-aware fast formatting and static checks against the git index snapshot (pass `--all` to run all fast checks against the whole working tree).
 
 ## Coding Style & Naming Conventions
 Design denotationally: decide what a thing *means* as a mathematical object, and encode that meaning in the type system, before writing the code that manipulates it (see "Denote before you build" in `CLAUDE.md`). A rule that lives only in a doc comment — "this operand must be a constant", "these bits are a mask, not a number", "these coordinates are in the caller's space" — is an invariant some later pass will break, and the repair always costs more than the type would have.
