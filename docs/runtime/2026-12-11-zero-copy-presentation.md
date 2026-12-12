@@ -107,7 +107,7 @@ reading it, and not before:
 `Blitted`'s meaning narrows from "the platform copied it" to "the OS no longer
 reads it". The keeper is unchanged by this: it rests whatever comes back.
 
-**The pool.** `n` frames per generation (`n = 2` to start, §6). A frame is in
+**The pool.** `n` frames per generation: 2 on X11, 3 on macOS (§5). A frame is in
 exactly one of: `resting` (keeper), lent (renderer), shown (platform). The
 generation check (`Presented::{Blit, Superseded}`) stays as the one identity
 check of the pull protocol.
@@ -282,20 +282,49 @@ Settled by a spike against XQuartz (X.Org, MIT-SHM 1.2), 2026-12-11:
   surface is not lent while `IOSurfaceIsInUse`; colors match the current path
   pixel for pixel on a fixed scene, read back from the surface.
 
+Settled by a spike on a 120 Hz Retina XDR display (backing scale 2, Display
+P3), 2026-12-11:
+
+- **It works.** A plain `CALayer` (an `NSView` with `wantsLayer`) shows a
+  BGRA `IOSurface` set as `contents`, 1:1 on Retina with
+  `contentsScale = backingScaleFactor`. Use `contentsGravity = topLeft`: the
+  default stretches the surface to the layer on resize. Surface row 0 is the
+  top of the view. In Rust, the `IOSurfaceRef` is passed as the `id`
+  argument to `setContents:` directly.
+- **Leave the surface's color space unset.** Untagged, bytes reach the
+  screen unchanged, as with today's untagged Metal layer. Tagged sRGB, the
+  window server converts to the display's P3, so red `255,0,0` shows as
+  `234,51,35`. Managed color is a separate decision, not part of this.
+- **The swap costs 28–46 µs at the median** (begin, disable actions, set
+  contents, commit) at 2560×1600, against a 16 MB copy today.
+- **A displaced surface is always still in use right after the swap**
+  (300 of 300) and on the next main-loop turn, and is freed about 4–22 ms
+  later (one composite and some). So `Blitted` is never emitted at
+  displacement. The ops hold displaced surfaces and release each at the
+  first pass where `IOSurfaceIsInUse` is false. `IOSurfaceGetUseCount` is no
+  signal: it counts only this process's own increments.
+- **Something must wake the pump while a surface is held.** The window
+  server sends no event when it lets go, and with the renderer waiting for
+  that frame nothing else will arrive. So while any displaced surface is
+  held, `handle_os` waits with a short deadline (a few ms) instead of
+  `distantFuture`. No timer thread, no display link.
+- **`n = 3` on macOS.** At the next frame's start the displaced surface was
+  still in use 2–28% of the time, so with two surfaces the renderer would
+  wait on the window server that often. The pool size becomes a
+  per-platform constant: 2 on X11 (completion arrives in about 0.5 ms), 3 on
+  macOS.
+- **A surface just shown can report not-in-use** for a while before the
+  window server marks it. That is why release is checked only on displaced
+  surfaces, never on the one being shown.
+
 ## 6. Open questions, each answered in its PR, by measurement
 
-- **Is `n = 2` enough on macOS?** One surface is shown, one is drawn. The
-  window server may still be compositing the displaced one for up to a
-  refresh after the swap. PR 3 counts how often a displaced surface is still
-  in use when it would be released. If that is ever nonzero in steady state,
-  macOS gets `n = 3`, as a per-platform constant, not a guess.
-- **`IOSurface` as `CALayer.contents`.** It is what Chromium and other
-  compositors use, but Apple only documents `CGImage` for `contents`. PR 3
-  starts with a spike that shows a surface in a real window, before anything
-  else is built on it.
-- **Color.** The Metal layer had no color space set. A surface-backed layer
-  may color-match. PR 3 pins the space (sRGB, or none) so that output does
-  not shift, and checks it against the readback test.
+- **`n = 3` on a 60 Hz display.** The spike ran at 120 Hz. At 60 Hz the
+  window server holds a displaced surface roughly twice as long. PR 3
+  measures whether three is still enough there.
+- **`IOSurface` as `CALayer.contents`** works (§5, PR 3 spike), but Apple
+  only documents `CGImage` for `contents`. Chromium relies on the same
+  behavior. Recorded as a dependency on undocumented behavior.
 - **Live resize on macOS.** The pump reads events in the default run-loop
   mode, and AppKit's live-resize loop runs in another, so neither path
   presents during a drag today. Out of scope here; recorded so it is not
