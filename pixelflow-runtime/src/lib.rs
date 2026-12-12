@@ -12,8 +12,8 @@ pub mod input;
 pub mod pixel;
 pub mod platform;
 pub mod render_coordinator;
-pub mod testing;
-pub mod traits;
+#[cfg(test)]
+pub(crate) mod testing;
 pub mod vsync_actor;
 
 // Re-export public API types at crate root (new, preferred)
@@ -23,10 +23,6 @@ pub use error::RuntimeError;
 // Re-export priority-channel as actor module
 /// Actor model primitives (message passing, scheduling, priority lanes)
 pub use actor_scheduler as actor;
-
-// Make private API available throughout crate (not exported)
-#[allow(unused_imports)]
-use api::private::*;
 
 pub use config::{EngineConfig, WindowConfig};
 

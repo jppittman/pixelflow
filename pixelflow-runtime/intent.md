@@ -49,8 +49,6 @@ language: it is the actors, threads and drivers around a collapse.
 ## Behind
 - `EngineHandler` still relays app input to the coordinator; the mediator is not
   yet a mesh (mesh-migration design, Draft 2026-07-25, §8).
-- `traits.rs` holds an `EngineEvent` nothing imports, shadowing
-  `api::public::EngineEvent`.
 - `lib.rs` carries two `wasm_bindgen` entry points its own comment says belong in
   the platform. The web driver does not build (no wasm32 JIT backend), keeps the
   legacy `DisplayDriver` trait, and discards send results (`display/drivers/web/mod.rs`).

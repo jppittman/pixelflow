@@ -11,15 +11,11 @@ use crate::platform::linux::window::X11Window;
 use crate::platform::waker::X11Waker;
 use actor_scheduler::{ActorStatus, SystemStatus};
 use log::{error, info};
-use pixelflow_graphics::render::color::Bgra8;
 use std::mem;
 use std::sync::OnceLock;
 use x11::xlib;
 
 use super::events;
-
-/// Linux platform pixel type (BGRA for X11).
-pub type LinuxPixel = Bgra8;
 
 /// Shared X11Waker instance.
 ///

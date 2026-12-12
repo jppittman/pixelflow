@@ -51,7 +51,6 @@ the active `*DisplayDriver`); it declares no trait. `ops.rs`: `PlatformOps`,
   longer exists. The web driver does not build (no wasm32 JIT backend); untracked.
 - `messages.rs` still documents a `PresentComplete` return; `Present` is the return
   under the pull protocol (mesh-migration design §8).
-- `drivers::MetalDisplayDriver` and `platform::PlatformDriver` are the same type on macOS.
 
 ## Decided in
 `docs/runtime/pixelflow-runtime-engine-mesh-migration.md` (Draft 2026-07-25): §5.1
