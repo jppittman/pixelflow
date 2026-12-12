@@ -199,11 +199,14 @@ fn handle_initiate_copy(emulator: &mut TerminalEmulator) -> Option<EmulatorActio
 
 /// Appends pasted text to `out`, stripping `ESC` and C1 `CSI` characters so
 /// clipboard data cannot prematurely terminate bracketed paste mode or inject
-/// escape sequences into the PTY stream.
-fn append_sanitized_bracketed_paste(out: &mut Vec<u8>, text: &str) {
+/// escape sequences into the PTY stream. Returns the number of characters stripped.
+fn append_sanitized_bracketed_paste(out: &mut Vec<u8>, text: &str) -> usize {
+    let mut chunks = 0usize;
     for chunk in text.split([ESC, C1_CSI]) {
+        chunks += 1;
         out.extend_from_slice(chunk.as_bytes());
     }
+    chunks.saturating_sub(1)
 }
 
 /// Sends pasted text to the program, bracketed when it asked for that
@@ -218,7 +221,13 @@ fn handle_paste_text(
     let capacity = BRACKETED_PASTE_START.len() + text_to_paste.len() + BRACKETED_PASTE_END.len();
     let mut pasted_bytes = Vec::with_capacity(capacity);
     pasted_bytes.extend_from_slice(BRACKETED_PASTE_START);
-    append_sanitized_bracketed_paste(&mut pasted_bytes, &text_to_paste);
+    let stripped = append_sanitized_bracketed_paste(&mut pasted_bytes, &text_to_paste);
+    if stripped > 0 {
+        debug!(
+            "Stripped {} escape character(s) from bracketed paste payload.",
+            stripped
+        );
+    }
     pasted_bytes.extend_from_slice(BRACKETED_PASTE_END);
     Some(EmulatorAction::WritePty(pasted_bytes))
 }
