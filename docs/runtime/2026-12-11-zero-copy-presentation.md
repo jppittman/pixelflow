@@ -141,6 +141,13 @@ pull protocol.
   passed
 - "double buffering" as a mechanism: the pool is `n` frames, and 2 is one
   platform's `n`
+- a frame's previous contents: a lent frame holds whatever some earlier
+  frame left, `n` presents ago or never, so every render writes the whole
+  lattice. Dirty tracking lives upstream, in what the scene is built from
+  (`core-term`'s cell buffer patches only dirty rows, and each scene still
+  carries the whole table). Rendering only damaged rows *into the frame*
+  would need each frame's own damage since it was last drawn, the union of
+  the last `n` frames' damage; that is a design of its own, not a tweak
 - a runtime switch between presentation paths (`ShmMode`): the path is the
   memory's type, decided once
 - a "sync" and an "async" present living side by side
