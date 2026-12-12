@@ -25,7 +25,7 @@ use clap::Parser;
 
 use pixelflow_ir::{ExprArena, ExprId};
 use pixelflow_pipeline::training::corpus::read_corpus;
-use pixelflow_pipeline::training::eval::{CeilingLabel, loss_pct, stop_name, tier_name};
+use pixelflow_pipeline::training::eval::{loss_pct, stop_name, tier_name};
 use pixelflow_pipeline::training::stats::percentile_sorted;
 use pixelflow_search::egraph::{
     APP_CHECKPOINT_GRID, AnytimeCurveOutput, Budget, CostModel, Limits, Optimizer, Rewrite,
@@ -303,7 +303,7 @@ fn main() {
                     c.evals_at[j],
                     c.apps_per_sweep,
                     c.cost_at[j],
-                    stop_name(c.ended, CeilingLabel::SweepCeiling),
+                    stop_name(c.ended),
                     c.ended_at_apps,
                 )
                 .unwrap();
@@ -391,7 +391,7 @@ fn main() {
                 c.origin,
                 c.tier,
                 c.node_count,
-                stop_name(c.ended, CeilingLabel::SweepCeiling),
+                stop_name(c.ended),
                 c.ended_at_apps,
                 c.apps_per_sweep,
                 c.cost_at,

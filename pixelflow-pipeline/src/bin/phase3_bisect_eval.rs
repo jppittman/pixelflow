@@ -34,7 +34,7 @@ use serde_json::Value;
 use pixelflow_ir::{ExprArena, ExprId};
 use pixelflow_pipeline::schema::fnv1a64_hex;
 use pixelflow_pipeline::training::corpus::read_corpus;
-use pixelflow_pipeline::training::eval::{CeilingLabel, stop_name};
+use pixelflow_pipeline::training::eval::stop_name;
 use pixelflow_pipeline::training::guide_linear::{
     load_linear_guide, per_rule_rate_guide_from_report,
 };
@@ -148,11 +148,11 @@ fn curve_to_arm(out: &AnytimeCurveOutput, seen_keys: Option<usize>) -> Arm {
                 tree_dp: k.cost.tree,
                 tree_walk: k.cost.tree,
                 dag: k.cost.dag,
-                stop: stop_name(k.stop, CeilingLabel::IterationCeiling).to_string(),
+                stop: stop_name(k.stop).to_string(),
                 clamped: k.clamped,
             })
             .collect(),
-        ended: stop_name(c.ended, CeilingLabel::IterationCeiling).to_string(),
+        ended: stop_name(c.ended).to_string(),
         ended_at_apps: c.ended_at_apps,
         seen_keys,
     }

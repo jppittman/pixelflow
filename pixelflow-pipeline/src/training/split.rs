@@ -1499,6 +1499,6 @@ kernels = ["swirl"]
         }));
         assert!(caught.is_err(), "colliding entry must panic");
 
-        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&dir).expect("clean up scratch dir");
     }
 }

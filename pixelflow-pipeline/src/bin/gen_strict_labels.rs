@@ -76,7 +76,7 @@ use clap::Parser;
 use pixelflow_ir::ExprArena;
 use pixelflow_pipeline::training::corpus::read_corpus;
 use pixelflow_pipeline::training::split::{Family, SplitManifest, Tier, parse_family};
-use pixelflow_pipeline::training::stats::stride_sample_cloned;
+use pixelflow_pipeline::training::stats::stride_sample;
 use pixelflow_search::egraph::{
     CandidateFeatures, CostModel, EpisodeLabels, Firing, Label, Limits,
     REGISTERED_PRIMARY_BUDGET_APPLICATIONS, RuleId, RuleSet, Saturation, SaturationStop,
@@ -682,8 +682,11 @@ fn main() {
         dev_entries.len()
     );
 
-    let train_entries = stride_sample_cloned(train_entries, args.train_limit);
-    let dev_entries = stride_sample_cloned(dev_entries, args.dev_limit);
+    let train_entries = stride_sample(
+        train_entries,
+        (args.train_limit > 0).then_some(args.train_limit),
+    );
+    let dev_entries = stride_sample(dev_entries, (args.dev_limit > 0).then_some(args.dev_limit));
 
     eprintln!(
         "gen_strict_labels: minting {} TRAIN, {} DEV expressions (registered budget B={REGISTERED_PRIMARY_BUDGET_APPLICATIONS})",

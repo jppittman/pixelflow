@@ -94,13 +94,13 @@ use pixelflow_ir::{ExprArena, ExprId, ExprNode, OpKind, ShiftCount};
 use pixelflow_pipeline::journal::append_record;
 use pixelflow_pipeline::schema::fnv1a64_hex;
 use pixelflow_pipeline::training::corpus::read_corpus;
-use pixelflow_pipeline::training::eval::{CeilingLabel, stop_name, tier_name};
+use pixelflow_pipeline::training::eval::{stop_name, tier_name};
 use pixelflow_pipeline::training::guide_linear::{
     load_linear_guide, per_rule_rate_guide_from_report,
 };
 use pixelflow_pipeline::training::r2g::load_return_guide;
 use pixelflow_pipeline::training::split::{assert_train_fence, train_fence_keys};
-use pixelflow_pipeline::training::stats::{percentile_sorted, stride_sample_unique};
+use pixelflow_pipeline::training::stats::{percentile_sorted, stride_sample};
 use pixelflow_search::egraph::{
     APP_CHECKPOINT_GRID, AnytimeCurveOutput, ApplicationId, Budget, CostModel, EClassId, EGraph,
     ENode, ENodeId, EpisodeLabels, KeepJournal, Optimizer, Origin, RuleId, RuleSet, ShiftDirection,
@@ -806,7 +806,7 @@ fn curve_to_arm(out: &AnytimeCurveOutput, seen_keys: Option<usize>) -> ArmCurve 
         rounds: c.checkpoints.iter().map(|k| k.sweeps).collect(),
         classes: c.checkpoints.iter().map(|k| k.classes).collect(),
         clamped: c.checkpoints.iter().map(|k| k.clamped).collect(),
-        ended: stop_name(c.ended, CeilingLabel::IterationCeiling).to_string(),
+        ended: stop_name(c.ended).to_string(),
         ended_at_apps: c.ended_at_apps,
         seen_keys,
     }
@@ -1286,7 +1286,7 @@ fn production_probe(arena: &ExprArena, root: ExprId, costs: &CostModel) -> Produ
         // a panicking safety ceiling now, never a stop reason, so reporting
         // it as one would be reporting a metric that cannot fire.
         max_applications: limits.applications,
-        stop: stop_name(out.stats.stop, CeilingLabel::IterationCeiling).to_string(),
+        stop: stop_name(out.stats.stop).to_string(),
         iterations: out.stats.iterations,
         total_unions: out.stats.unions,
         applications: out.stats.applications as usize,
@@ -2751,7 +2751,7 @@ fn main() {
                 && (args.max_expr_nodes == 0 || n <= args.max_expr_nodes)
         };
         let mut selected: Vec<(String, ExprArena, ExprId)> = Vec::new();
-        selected.extend(stride_sample_unique(
+        selected.extend(stride_sample(
             by_band
                 .remove("classical")
                 .unwrap_or_default()
@@ -2761,7 +2761,7 @@ fn main() {
             (args.classical_samples > 0).then_some(args.classical_samples),
         ));
         for band in ["rapid", "blitz"] {
-            selected.extend(stride_sample_unique(
+            selected.extend(stride_sample(
                 by_band
                     .remove(band)
                     .unwrap_or_default()

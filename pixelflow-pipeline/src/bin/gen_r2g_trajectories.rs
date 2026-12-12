@@ -92,7 +92,7 @@ use pixelflow_pipeline::training::r2g::{
 use pixelflow_pipeline::training::split::{
     SplitManifest, Tier, assert_train_fence, parse_family, train_fence_keys,
 };
-use pixelflow_pipeline::training::stats::stride_sample_cloned;
+use pixelflow_pipeline::training::stats::stride_sample;
 use pixelflow_search::egraph::{
     ApplicationId, Budget, CandidateFeatures, CostModel, EGraph, EpisodeLabels, Firing,
     KeepJournal, Label, Optimizer, Origin, REGISTERED_PRIMARY_BUDGET_APPLICATIONS, RuleSet,
@@ -1295,7 +1295,7 @@ fn main() {
                 train_path.display()
             )
         });
-        let entries = stride_sample_cloned(entries, args.train_limit);
+        let entries = stride_sample(entries, (args.train_limit > 0).then_some(args.train_limit));
         assert_family_fence(&entries, &manifest, Tier::Train);
         eprintln!(
             "gen_r2g_trajectories: minting TRAIN ({} expressions)",
@@ -1327,7 +1327,7 @@ fn main() {
                 dev_path.display()
             )
         });
-        let entries = stride_sample_cloned(entries, args.dev_limit);
+        let entries = stride_sample(entries, (args.dev_limit > 0).then_some(args.dev_limit));
         assert_family_fence(&entries, &manifest, Tier::Dev);
         eprintln!(
             "gen_r2g_trajectories: minting DEV ({} expressions)",

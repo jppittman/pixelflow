@@ -122,10 +122,14 @@ pub fn spearman(xs: &[f64], ys: &[f64]) -> Option<f64> {
 ///
 /// # Panics
 ///
-/// Panics if `sorted` is empty.
+/// Panics if `sorted` is empty or if `p` is not in `0.0..=1.0`.
 #[must_use]
 pub fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
     assert!(!sorted.is_empty(), "percentile of empty slice");
+    assert!(
+        (0.0..=1.0).contains(&p),
+        "percentile p={p} must be in 0.0..=1.0"
+    );
     let pos = p * (sorted.len() as f64 - 1.0);
     let lo = pos.floor() as usize;
     let hi = pos.ceil() as usize;
@@ -137,34 +141,23 @@ pub fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
     }
 }
 
-/// Stride-sample `entries` down to at most `limit` items, evenly across the
-/// whole population, cloning selected items (`limit == 0` returns all entries).
+/// Stride-sample `items` down to at most `limit` unique items evenly across the
+/// population without cloning; `None` returns every item.
 #[must_use]
-pub fn stride_sample_cloned<T: Clone>(entries: Vec<T>, limit: usize) -> Vec<T> {
-    if limit == 0 || limit >= entries.len() {
-        return entries;
-    }
-    let stride = entries.len() as f64 / limit as f64;
-    let mut sampled = Vec::with_capacity(limit);
-    for i in 0..limit {
-        let idx = ((i as f64) * stride) as usize;
-        sampled.push(entries[idx.min(entries.len() - 1)].clone());
-    }
-    sampled
-}
-
-/// Stride-sample `items` down to at most `n` unique items without cloning;
-/// `None` returns every item.
-#[must_use]
-pub fn stride_sample_unique<T>(mut items: Vec<T>, n: Option<usize>) -> Vec<T> {
-    let Some(n) = n else {
+pub fn stride_sample<T>(mut items: Vec<T>, limit: Option<usize>) -> Vec<T> {
+    let Some(n) = limit else {
         return items;
     };
+    if n == 0 {
+        return Vec::new();
+    }
     if n >= items.len() {
         return items;
     }
     let stride = items.len() as f64 / n as f64;
-    let mut keep: Vec<usize> = (0..n).map(|i| ((i as f64) * stride) as usize).collect();
+    let mut keep: Vec<usize> = (0..n)
+        .map(|i| (((i as f64) * stride) as usize).min(items.len() - 1))
+        .collect();
     keep.dedup();
     let keep: HashSet<usize> = keep.into_iter().collect();
     let mut out = Vec::with_capacity(keep.len());
@@ -268,15 +261,30 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "0.0..=1.0")]
+    fn percentile_sorted_panics_on_negative_p() {
+        std::hint::black_box(percentile_sorted(&[1.0, 2.0], -0.1));
+    }
+
+    #[test]
+    #[should_panic(expected = "0.0..=1.0")]
+    fn percentile_sorted_panics_on_p_above_one() {
+        std::hint::black_box(percentile_sorted(&[1.0, 2.0], 1.1));
+    }
+
+    #[test]
+    #[should_panic(expected = "0.0..=1.0")]
+    fn percentile_sorted_panics_on_nan_p() {
+        std::hint::black_box(percentile_sorted(&[1.0, 2.0], f64::NAN));
+    }
+
+    #[test]
     fn stride_sampling_contracts() {
         let items: Vec<usize> = (0..10).collect();
-        assert_eq!(stride_sample_cloned(items.clone(), 0), items);
-        assert_eq!(stride_sample_cloned(items.clone(), 10), items);
-        assert_eq!(stride_sample_cloned(items.clone(), 4), vec![0, 2, 5, 7]);
-
-        assert_eq!(stride_sample_unique(items.clone(), None), items);
-        assert_eq!(stride_sample_unique(items.clone(), Some(10)), items);
-        assert_eq!(stride_sample_unique(items, Some(4)), vec![0, 2, 5, 7]);
+        assert_eq!(stride_sample(items.clone(), None), items);
+        assert_eq!(stride_sample(items.clone(), Some(0)), Vec::<usize>::new());
+        assert_eq!(stride_sample(items.clone(), Some(10)), items);
+        assert_eq!(stride_sample(items, Some(4)), vec![0, 2, 5, 7]);
     }
 
     #[test]

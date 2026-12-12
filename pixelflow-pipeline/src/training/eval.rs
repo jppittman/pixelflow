@@ -2,15 +2,6 @@
 
 use pixelflow_search::egraph::SaturationStop;
 
-/// Which string label [`stop_name`] emits for [`SaturationStop::IterationCeiling`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CeilingLabel {
-    /// Emits `"iteration_ceiling"`.
-    IterationCeiling,
-    /// Emits `"sweep_ceiling"`.
-    SweepCeiling,
-}
-
 /// Expression-size tier label used across phase-3 evaluation tables.
 #[must_use]
 pub fn tier_name(node_count: usize) -> &'static str {
@@ -33,18 +24,14 @@ pub fn loss_pct(cost_b: usize, cost_4b: usize) -> f64 {
     }
 }
 
-/// Stable string vocabulary for [`SaturationStop`], parameterized over the
-/// ceiling label each harness emits.
+/// Stable string vocabulary for [`SaturationStop`].
 #[must_use]
-pub fn stop_name(stop: SaturationStop, ceiling: CeilingLabel) -> &'static str {
+pub fn stop_name(stop: SaturationStop) -> &'static str {
     match stop {
         SaturationStop::Quiesced => "quiesced",
         SaturationStop::ApplicationBudget => "app_budget",
         SaturationStop::MintedCap => "class_cap",
-        SaturationStop::IterationCeiling => match ceiling {
-            CeilingLabel::IterationCeiling => "iteration_ceiling",
-            CeilingLabel::SweepCeiling => "sweep_ceiling",
-        },
+        SaturationStop::IterationCeiling => "iteration_ceiling",
         SaturationStop::Timeout => "timeout",
     }
 }
@@ -70,36 +57,14 @@ mod tests {
     }
 
     #[test]
-    fn stop_name_respects_ceiling_label() {
+    fn stop_name_maps_all_variants() {
+        assert_eq!(stop_name(SaturationStop::Quiesced), "quiesced");
+        assert_eq!(stop_name(SaturationStop::ApplicationBudget), "app_budget");
+        assert_eq!(stop_name(SaturationStop::MintedCap), "class_cap");
         assert_eq!(
-            stop_name(SaturationStop::Quiesced, CeilingLabel::IterationCeiling),
-            "quiesced"
-        );
-        assert_eq!(
-            stop_name(
-                SaturationStop::ApplicationBudget,
-                CeilingLabel::SweepCeiling
-            ),
-            "app_budget"
-        );
-        assert_eq!(
-            stop_name(SaturationStop::MintedCap, CeilingLabel::IterationCeiling),
-            "class_cap"
-        );
-        assert_eq!(
-            stop_name(SaturationStop::Timeout, CeilingLabel::SweepCeiling),
-            "timeout"
-        );
-        assert_eq!(
-            stop_name(
-                SaturationStop::IterationCeiling,
-                CeilingLabel::IterationCeiling
-            ),
+            stop_name(SaturationStop::IterationCeiling),
             "iteration_ceiling"
         );
-        assert_eq!(
-            stop_name(SaturationStop::IterationCeiling, CeilingLabel::SweepCeiling),
-            "sweep_ceiling"
-        );
+        assert_eq!(stop_name(SaturationStop::Timeout), "timeout");
     }
 }

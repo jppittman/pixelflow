@@ -73,7 +73,7 @@ use pixelflow_ir::{ExprArena, ExprId, OpKind};
 use pixelflow_pipeline::journal::append_record;
 use pixelflow_pipeline::schema::fnv1a64_hex;
 use pixelflow_pipeline::training::corpus::read_corpus;
-use pixelflow_pipeline::training::eval::{CeilingLabel, stop_name};
+use pixelflow_pipeline::training::eval::stop_name;
 use pixelflow_pipeline::training::guide_bilinear::load_bilinear_guide;
 use pixelflow_pipeline::training::guide_linear::{
     load_linear_guide, per_rule_rate_guide_from_report,
@@ -362,7 +362,7 @@ fn curve_to_arm(out: &AnytimeCurveOutput, seen_keys: Option<usize>) -> ArmCurve 
         cost: c.checkpoints.iter().map(|k| k.cost.dag).collect(),
         rounds: c.checkpoints.iter().map(|k| k.sweeps).collect(),
         classes: c.checkpoints.iter().map(|k| k.classes).collect(),
-        ended: stop_name(c.ended, CeilingLabel::IterationCeiling).to_string(),
+        ended: stop_name(c.ended).to_string(),
         ended_at_apps: c.ended_at_apps,
         seen_keys,
     }
