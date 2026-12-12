@@ -52,7 +52,7 @@ uploaded whole by `XPutImage`, and the server's events as `DisplayEvent`s. It is
 - A failed `Create` is logged and dropped, so the app is never told no window exists;
   a failed `XCreateImage` still reports `blitted`; `set_shared_waker` discards a second
   set with `.ok()`. No plan closes these.
-- `platform.rs`'s header names the deleted `X11DisplayDriver`;
+- `platform.rs`'s header names the deleted `X11DisplayDriver`; `LinuxPixel` has no user;
   `events` and `window` are `pub mod` with no user outside the directory.
 
 ## Decided in

@@ -27,8 +27,8 @@ change of either is a new extent and a recompile) and presents the lent frame th
 
 ## Contract
 `mod.rs` declares `cocoa`, `events`, `platform`, `sys`, `window` and re-exports `MetalOps`.
-`platform/mod.rs` selects `ActivePlatform = PlatformActor<macos::MetalOps>`.
-`MetalOps` implements `PlatformOps`:
+`platform/mod.rs` selects `ActivePlatform = PlatformActor<macos::MetalOps>`;
+`display/drivers/metal.rs` names `MetalDisplayDriver`. `MetalOps` implements `PlatformOps`:
 `handle_data` (`Present`), `handle_control` (window, cursor, bell, clipboard, fullscreen),
 `handle_management` (`Create`, `Destroy`), `handle_os` (the pump). `Copy{Primary}` is dropped.
 

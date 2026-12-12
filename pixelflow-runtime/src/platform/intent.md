@@ -8,9 +8,9 @@ interrupts that platform's blocking poll from another thread. No logic of its ow
 ## Owns
 - The selection of `linux/` or `macos/`, as `#[cfg]` on `mod` items and on
   single-line `pub use` and `pub type` items in `mod.rs`.
-- `ActivePlatform` (`PlatformActor<LinuxOps>` or `<MetalOps>`), and the re-export
-  of graphics' `PlatformPixel` (`Bgra8` on Linux, else `Rgba8`), also re-exported
-  through `pixel.rs`.
+- `ActivePlatform` (`PlatformActor<LinuxOps>` or `<MetalOps>`), `PlatformDriver`
+  (the `DriverActor` over it), and the re-export of graphics' `PlatformPixel`
+  (`Bgra8` on Linux, else `Rgba8`), also re-exported through `pixel.rs`.
 - `EventLoopWaker` and its implementations (`X11Waker`, `CocoaWaker`,
   `NoOpWaker`), and the macOS wake-token coalescing (`consume_wake_token`).
 
@@ -26,7 +26,7 @@ interrupts that platform's blocking poll from another thread. No logic of its ow
 
 ## Contract
 `mod.rs`: `waker`, `macos`, `linux`, the glob re-export of the selected
-sub-module, `PlatformPixel`, `ActivePlatform`. `waker.rs`:
+sub-module, `PlatformPixel`, `PlatformDriver`, `ActivePlatform`. `waker.rs`:
 `EventLoopWaker`, `NoOpWaker`, `X11Waker` (`use_x11_display`), `CocoaWaker`
 and `consume_wake_token` (`use_cocoa_display`).
 
@@ -47,7 +47,7 @@ and `consume_wake_token` (`use_cocoa_display`).
 - `waker.rs` holds both platforms' wakers in one file, and one baselined
   `#[cfg(all(target_os = "macos", not(use_cocoa_display)))]` sits on
   `consume_wake_token`.
-- Off Linux and macOS `ActivePlatform` is
+- `PlatformDriver` has no user. Off Linux and macOS `ActivePlatform` is
   undefined while `PlatformPixel` falls back to `Rgba8`.
 
 ## Decided in

@@ -5,6 +5,11 @@
 //! - Cargo features (display_cocoa, display_x11)
 //! - Target OS defaults
 
+#[cfg(use_cocoa_display)]
+pub mod metal;
+#[cfg(use_cocoa_display)]
+pub use metal::MetalDisplayDriver;
+
 // #[cfg(use_x11_display)]
 // pub mod x11;
 // #[cfg(use_x11_display)]

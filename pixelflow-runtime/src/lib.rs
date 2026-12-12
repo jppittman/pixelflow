@@ -12,8 +12,8 @@ pub mod input;
 pub mod pixel;
 pub mod platform;
 pub mod render_coordinator;
-#[cfg(test)]
-pub(crate) mod testing;
+pub mod testing;
+pub mod traits;
 pub mod vsync_actor;
 
 // Re-export public API types at crate root (new, preferred)
