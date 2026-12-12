@@ -75,6 +75,12 @@ impl LinuxOps {
         ScreenFormat::query(&connection)
             .holds_pixels(&PixelLayout::platform())
             .map_err(RuntimeError::XUnsupportedVisual)?;
+        // The one color space a window can declare (`ColorSpace::Srgb`); X has no color
+        // management, so this backend converts nothing (`X11Window::new` holds the tripwire).
+        info!(
+            "X11: frames are sRGB values shown unconverted; correct on an sRGB panel \
+             (no conversion from the display's _ICC_PROFILE)"
+        );
         let memory = MemoryKind::probe(&connection);
         Ok(Self {
             waker,
