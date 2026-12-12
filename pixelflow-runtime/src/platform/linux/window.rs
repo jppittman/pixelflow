@@ -2,7 +2,7 @@
 //!
 //! Encapsulates X11 window creation, drawing, and state management.
 
-use crate::api::public::{CursorIcon, WindowDescriptor};
+use crate::api::public::{ColorSpace, CursorIcon, WindowDescriptor};
 use crate::error::RuntimeError;
 use crate::input::Selection;
 use crate::platform::waker::X11Waker;
@@ -70,6 +70,9 @@ unsafe impl Send for X11Window {}
 
 impl X11Window {
     pub fn new(settings: &WindowDescriptor, waker: &X11Waker) -> Result<Self, RuntimeError> {
+        // X shows values unconverted, which is what `Srgb` promises on an sRGB panel. A second
+        // color space is a compile error here until X11 converts it.
+        let ColorSpace::Srgb = settings.color_space;
         unsafe {
             if xlib::XInitThreads() == 0 {
                 return Err(RuntimeError::XInitThreadsFailed);
