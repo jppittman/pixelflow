@@ -263,16 +263,8 @@ impl SharedSegment {
                 height,
             ))
             .ok_or("XShmCreateImage failed")?;
+            // 32 bits per pixel: `LinuxOps::new` refused any other screen (`ScreenFormat`).
             let free_image = || xlib::XFree(image.as_ptr().cast());
-
-            let bits_per_pixel = (*image.as_ptr()).bits_per_pixel;
-            if bits_per_pixel as usize != BYTES_PER_PIXEL * 8 {
-                free_image();
-                return Err(format!(
-                    "the default visual (depth {depth}) stores {bits_per_pixel} bits per pixel, \
-                     and a frame is 32-bit BGRA"
-                ));
-            }
             let bytes_per_line = usize::try_from((*image.as_ptr()).bytes_per_line)
                 .expect("Xlib reported a negative bytes_per_line");
             let bytes = bytes_per_line * height as usize;

@@ -2,6 +2,7 @@ mod connection;
 pub mod events;
 mod memory;
 pub mod platform;
+mod screen_format;
 pub mod window;
 
 pub use platform::{set_shared_waker, LinuxOps};
