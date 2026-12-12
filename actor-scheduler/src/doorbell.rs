@@ -48,9 +48,10 @@
 //! park permit, producing at worst one spurious wake; both `wait()` and
 //! `std::thread::park`'s contract tolerate that, and the loop re-polls.
 
+use std::ops::Deref;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::{self, Thread};
+use std::thread::{self, Thread, ThreadId};
 
 /// Work is pending. Set by [`Ring::ring`], consumed by [`Doorbell::poll`].
 const NOTIFIED: u32 = 1 << 0;
@@ -63,26 +64,53 @@ const SHUTDOWN: u32 = 1 << 2;
 const ORPHANED: u32 = 1 << 3;
 /// The [`Doorbell`] has been dropped: nobody is listening. Sticky.
 const ABANDONED: u32 = 1 << 4;
+/// Any bit that wakes a sleeping consumer.
+const WAKE_BITS: u32 = NOTIFIED | SHUTDOWN | ORPHANED;
+
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+impl<T> Deref for CachePadded<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+fn current_thread_id() -> ThreadId {
+    thread_local! {
+        static CURRENT_THREAD_ID: ThreadId = thread::current().id();
+    }
+    CURRENT_THREAD_ID.with(|&id| id)
+}
 
 struct Shared {
-    state: AtomicU32,
+    state: CachePadded<AtomicU32>,
     /// Live [`Ring`] handles. The last one's Drop sets [`ORPHANED`].
     rings: AtomicUsize,
-    /// Where an unpark must be delivered. Written by the consumer before each
-    /// sleep-commit (the consumer may migrate threads between waits), read by
-    /// producers only after observing [`SLEEPING`] — which synchronizes with
-    /// the registration, so the handle they read is the current one.
+    /// Where an unpark must be delivered. Written by the consumer before its
+    /// first sleep-commit on a given thread (and updated if the consumer
+    /// migrates threads between waits), read by producers only after observing
+    /// [`SLEEPING`] — which synchronizes with the registration, so the handle
+    /// they read is the current one.
     sleeper: Mutex<Option<Thread>>,
+    #[cfg(test)]
+    unpark_calls: AtomicUsize,
 }
 
 impl Shared {
     fn unpark_sleeper(&self) {
-        if let Some(t) = self
+        #[cfg(test)]
+        self.unpark_calls.fetch_add(1, Ordering::Relaxed);
+
+        let thread = self
             .sleeper
             .lock()
             .expect("doorbell sleeper mutex poisoned")
-            .as_ref()
-        {
+            .clone();
+        if let Some(t) = thread {
             t.unpark();
         }
     }
@@ -117,6 +145,7 @@ pub(crate) struct Ring {
 /// move between threads across calls).
 pub(crate) struct Doorbell {
     shared: Arc<Shared>,
+    sleeper_id: Option<ThreadId>,
 }
 
 impl Doorbell {
@@ -124,15 +153,20 @@ impl Doorbell {
     /// each additional producer.
     pub(crate) fn new() -> (Ring, Doorbell) {
         let shared = Arc::new(Shared {
-            state: AtomicU32::new(0),
+            state: CachePadded(AtomicU32::new(0)),
             rings: AtomicUsize::new(1),
             sleeper: Mutex::new(None),
+            #[cfg(test)]
+            unpark_calls: AtomicUsize::new(0),
         });
         (
             Ring {
                 shared: Arc::clone(&shared),
             },
-            Doorbell { shared },
+            Doorbell {
+                shared,
+                sleeper_id: None,
+            },
         )
     }
 
@@ -166,19 +200,24 @@ impl Doorbell {
             // Commit to sleep. Publish where the unpark must land BEFORE
             // advertising SLEEPING — a producer only reads `sleeper` after its
             // RMW observed SLEEPING, which synchronizes with the fetch_or
-            // below and therefore with this registration.
-            *self
-                .shared
-                .sleeper
-                .lock()
-                .expect("doorbell sleeper mutex poisoned") = Some(thread::current());
+            // below and therefore with this registration. Skip the lock when
+            // the consumer thread has not changed since the last registration.
+            let tid = current_thread_id();
+            if self.sleeper_id != Some(tid) {
+                *self
+                    .shared
+                    .sleeper
+                    .lock()
+                    .expect("doorbell sleeper mutex poisoned") = Some(thread::current());
+                self.sleeper_id = Some(tid);
+            }
 
             // The RMW reads the latest state: either nothing is pending and
             // SLEEPING is now visible to whichever ring comes next (it will
             // unpark us), or something landed since poll() and we skip the
             // park entirely. There is no window to sleep through.
             let old = self.shared.state.fetch_or(SLEEPING, Ordering::AcqRel);
-            if old & (NOTIFIED | SHUTDOWN | ORPHANED) == 0 {
+            if old & WAKE_BITS == 0 {
                 thread::park();
             }
             self.shared.state.fetch_and(!SLEEPING, Ordering::AcqRel);
@@ -206,7 +245,7 @@ impl Ring {
     /// whose lanes just accepted a message; the caller decides.
     pub(crate) fn ring(&self) -> bool {
         let old = self.shared.state.fetch_or(NOTIFIED, Ordering::AcqRel);
-        if old & SLEEPING != 0 {
+        if old & (SLEEPING | WAKE_BITS) == SLEEPING {
             self.shared.unpark_sleeper();
         }
         old & ABANDONED == 0
@@ -220,7 +259,7 @@ impl Ring {
     /// Returns `false` if the consumer is already gone.
     pub(crate) fn shutdown(&self) -> bool {
         let old = self.shared.state.fetch_or(SHUTDOWN, Ordering::AcqRel);
-        if old & SLEEPING != 0 {
+        if old & (SLEEPING | WAKE_BITS) == SLEEPING {
             self.shared.unpark_sleeper();
         }
         old & ABANDONED == 0
@@ -244,7 +283,7 @@ impl Drop for Ring {
         // atomic state word itself.
         if self.shared.rings.fetch_sub(1, Ordering::Release) == 1 {
             let old = self.shared.state.fetch_or(ORPHANED, Ordering::AcqRel);
-            if old & SLEEPING != 0 {
+            if old & (SLEEPING | WAKE_BITS) == SLEEPING {
                 self.shared.unpark_sleeper();
             }
         }
@@ -406,5 +445,184 @@ mod tests {
         }
         assert_eq!(last, ROUNDS, "final publish lost");
         producer.join().unwrap();
+    }
+
+    #[test]
+    fn burst_wakeups_coalesce_to_single_unpark() {
+        let (ring, bell) = Doorbell::new();
+        *bell.shared.sleeper.lock().unwrap() = Some(thread::current());
+        bell.shared.state.store(SLEEPING, Ordering::Release);
+
+        for _ in 0..16 {
+            assert!(ring.ring());
+        }
+        assert!(ring.shutdown());
+        drop(ring);
+
+        assert_eq!(bell.shared.unpark_calls.load(Ordering::Relaxed), 1);
+
+        // Also verify shutdown-first followed by ring and drop coalesces to 1.
+        let (ring2, bell2) = Doorbell::new();
+        *bell2.shared.sleeper.lock().unwrap() = Some(thread::current());
+        bell2.shared.state.store(SLEEPING, Ordering::Release);
+
+        assert!(ring2.shutdown());
+        assert!(ring2.ring());
+        drop(ring2);
+
+        assert_eq!(bell2.shared.unpark_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn consumer_migration_between_threads_wakes_new_thread() {
+        let (ring, bell) = Doorbell::new();
+
+        // Thread 1: initial registration and wake.
+        let ring1 = ring.clone();
+        let t1 = thread::spawn(move || {
+            let mut bell = bell;
+            let waker = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(20));
+                assert!(ring1.ring());
+            });
+            assert_eq!(bell.wait(), Chime::Work);
+            waker.join().unwrap();
+            assert_eq!(bell.sleeper_id, Some(thread::current().id()));
+            bell
+        });
+        let bell = t1.join().unwrap();
+
+        // Thread 2: migrates sleeper registration, then reuses cached ThreadId.
+        let ring2 = ring.clone();
+        let t2 = thread::spawn(move || {
+            let mut bell = bell;
+            let tid2 = thread::current().id();
+            for _ in 0..2 {
+                let r = ring2.clone();
+                let waker = thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(20));
+                    assert!(r.ring());
+                });
+                assert_eq!(bell.wait(), Chime::Work);
+                waker.join().unwrap();
+                assert_eq!(bell.sleeper_id, Some(tid2));
+            }
+            bell
+        });
+        let bell = t2.join().unwrap();
+
+        // Thread 3: migrates again and wakes on shutdown.
+        let t3 = thread::spawn(move || {
+            let mut bell = bell;
+            let waker = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(20));
+                assert!(ring.shutdown());
+            });
+            assert_eq!(bell.wait(), Chime::Shutdown);
+            waker.join().unwrap();
+            assert_eq!(bell.sleeper_id, Some(thread::current().id()));
+        });
+        t3.join().unwrap();
+    }
+
+    #[test]
+    fn concurrent_ring_shutdown_and_drop_wakeups() {
+        for _ in 0..200 {
+            let (ring, mut bell) = Doorbell::new();
+            let barrier = Arc::new(std::sync::Barrier::new(5));
+
+            let mut handles = Vec::with_capacity(4);
+            for idx in 0..4 {
+                let r = ring.clone();
+                let b = Arc::clone(&barrier);
+                handles.push(thread::spawn(move || {
+                    b.wait();
+                    match idx {
+                        0 | 1 => {
+                            for _ in 0..8 {
+                                let _ = r.ring();
+                            }
+                        }
+                        2 => {
+                            let _ = r.shutdown();
+                        }
+                        _ => {
+                            let _ = r.ring();
+                            drop(r);
+                        }
+                    }
+                }));
+            }
+            drop(ring);
+
+            barrier.wait();
+            loop {
+                match bell.wait() {
+                    Chime::Work => {}
+                    Chime::Shutdown => break,
+                    other => panic!("unexpected chime: {other:?}"),
+                }
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+            assert_eq!(bell.poll(), Chime::Shutdown);
+        }
+
+        // Concurrent ring + last-ring-drop (no shutdown) always terminates with Orphaned.
+        for _ in 0..200 {
+            let (ring, mut bell) = Doorbell::new();
+            let barrier = Arc::new(std::sync::Barrier::new(5));
+
+            let mut handles = Vec::with_capacity(4);
+            for _ in 0..4 {
+                let r = ring.clone();
+                let b = Arc::clone(&barrier);
+                handles.push(thread::spawn(move || {
+                    b.wait();
+                    for _ in 0..8 {
+                        let _ = r.ring();
+                    }
+                    drop(r);
+                }));
+            }
+            drop(ring);
+
+            barrier.wait();
+            loop {
+                match bell.wait() {
+                    Chime::Work => {}
+                    Chime::Orphaned => break,
+                    other => panic!("unexpected chime: {other:?}"),
+                }
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+            assert_eq!(bell.poll(), Chime::Orphaned);
+        }
+    }
+
+    #[test]
+    fn state_is_isolated_on_its_own_cache_line() {
+        assert!(std::mem::align_of::<CachePadded<AtomicU32>>() >= 64);
+        assert!(std::mem::size_of::<CachePadded<AtomicU32>>() >= 64);
+
+        let (_ring, bell) = Doorbell::new();
+        let state_addr = (&*bell.shared.state as *const AtomicU32) as usize;
+        let rings_addr = (&bell.shared.rings as *const AtomicUsize) as usize;
+        let sleeper_addr = (&bell.shared.sleeper as *const Mutex<Option<Thread>>) as usize;
+
+        assert_eq!(state_addr % 64, 0, "state must be 64-byte aligned");
+        assert_ne!(
+            state_addr / 64,
+            rings_addr / 64,
+            "state must not share a cache line with rings"
+        );
+        assert_ne!(
+            state_addr / 64,
+            sleeper_addr / 64,
+            "state must not share a cache line with sleeper"
+        );
     }
 }
