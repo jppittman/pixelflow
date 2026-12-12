@@ -40,7 +40,9 @@ are now surface *s*".
 
 While the OS is reading a block, nobody may write into it. So a block shown
 must not be lent to the renderer until the OS says it is done with it. To keep
-the renderer busy while one block is being shown, there must be a second one.
+the renderer busy while blocks are being shown, there must be more than one:
+`n` of them, where `n` is the platform's, because how long the OS holds a
+block after it is replaced is the platform's.
 
 Words, harvested:
 
@@ -101,22 +103,44 @@ reading it, and not before:
 |---|---|
 | X11, MIT-SHM | the X server sends `XShmCompletionEvent` for its `XShmPutImage(…, send_event = True)` |
 | X11, no MIT-SHM (remote display) | `XPutImage` returns: Xlib has copied the pixels into the request stream |
-| macOS | it has been displaced as the layer's contents, and `IOSurfaceIsInUse` is false |
+| macOS | it has been displaced as the layer's contents, and `IOSurfaceIsInUse` is false at a transition (below) |
 | test mock | immediately |
 
 `Blitted`'s meaning narrows from "the platform copied it" to "the OS no longer
 reads it". The keeper is unchanged by this: it rests whatever comes back.
 
-**The pool.** `n` frames per generation: 2 on X11, 3 on macOS (§5). A frame is in
-exactly one of: `resting` (keeper), lent (renderer), shown (platform). The
-generation check (`Presented::{Blit, Superseded}`) stays as the one identity
-check of the pull protocol.
+**Every release is a transition on an input.** The platform is a Mealy
+machine like every other node: it changes state only because a message or an
+OS event arrived. X11 reports release as an event. macOS does not: whether
+the window server still reads a surface is a state, `IOSurfaceIsInUse`, with
+no notification when it changes. So the macOS backend reads that state at
+transitions it already makes, and never on a clock of its own:
+
+- every `handle_os` pass, which follows every message the actor receives
+  (a request, a present, an event);
+- every refresh of the display, delivered by the view's display link as a
+  source on the main run loop, *while the backend holds a displaced
+  surface*. The window server releases a surface because it composited a
+  newer one, and it composites on the refresh, so the refresh is the input
+  the release follows. With nothing held, the link is paused.
+
+**The pool.** `n` frames per generation, `n ≥ 1`, supplied by the platform:
+2 on X11, 3 on macOS (§5). Nothing in the keeper is specific to any `n`; at
+`n = 1` it is today's single buffer. A frame is in exactly one of: `resting`
+(keeper), lent (renderer), shown or held (platform). The generation check
+(`Presented::{Blit, Superseded}`) stays as the one identity check of the
+pull protocol.
 
 **Not concepts** (the code may not reintroduce them):
 
 - a presenter thread, or any thread the platform owns besides the one it runs on
 - a staging buffer, or a CPU copy of a frame on the way to the screen
 - a channel the scheduler cannot see, and a "drain" that polls one
+- a timer, deadline or bounded wait that wakes the platform to re-check
+  state: a transition happens because something occurred, not because time
+  passed
+- "double buffering" as a mechanism: the pool is `n` frames, and 2 is one
+  platform's `n`
 - a runtime switch between presentation paths (`ShmMode`): the path is the
   memory's type, decided once
 - a "sync" and an "async" present living side by side
@@ -161,10 +185,11 @@ check of the pull protocol.
 
 7. **Release arrives through the loop that already runs.** On X11 the
    completion is an X event, read by the `XNextEvent` pump in `handle_os`
-   like every other event. On macOS the displaced surface is returned from
-   the `Present` handler that displaced it, or, if the window server still
-   holds it, from a later `handle_os` pass. Nothing polls a side channel, and
-   no handler but `handle_os` and `handle_data` touches release.
+   like every other event. On macOS a displaced surface is returned at the
+   first transition (§2) at which the window server no longer reads it: a
+   `handle_os` pass, or a display-link refresh while something is held.
+   Nothing polls a side channel, nothing waits on a deadline, and no
+   handler but `handle_os` and `handle_data` touches release.
 
 8. **On macOS presentation leaves Metal.** The view's layer becomes a plain
    `CALayer` whose `contents` is an `IOSurface`; `contentsScale` is the
@@ -192,9 +217,9 @@ check of the pull protocol.
 (Management lane) in one flush. The scheduler drains control, management,
 control, data in every pass (`actor-scheduler/src/lib.rs`, `handle_wake`). So the
 request reaches the keeper *before* the present reaches the platform, and with
-a second frame resting it is granted at once. Frame N+1 rasterizes on the
+any other frame resting it is granted at once. Frame N+1 rasterizes on the
 render pool while frame N is shown. That is the overlap #1509 measured, and it
-comes from `n = 2`, with presentation synchronous and on the platform thread.
+comes from `n ≥ 2`, with presentation synchronous and on the platform thread.
 
 With presentation as cheap as §3.6 makes it, nothing else on the platform
 thread is expensive. Its other work is titles, cursor, clipboard,
@@ -212,7 +237,10 @@ it says.
 - `PlatformMemory = Vec<PlatformPixel>` on both platforms, so this PR changes
   no memory and no copy. It is the seam.
 - `PlatformOps::allocate`; the keeper takes its pool from it.
-- The two-frame pool, with #1509's `WindowKeeper` tests carried over.
+- The `n`-frame pool, `n` supplied by the platform (2 on both platforms in
+  this PR), with #1509's `WindowKeeper` tests carried over and generalized:
+  the keeper's laws are tested at `n = 1, 2, 3`, and `n = 1` behaves exactly
+  like today's single buffer.
 - Both backends' existing `present` reads rows at `pitch`.
 - Display `intent.md` and this page's status updated.
 
@@ -276,7 +304,12 @@ Settled by a spike against XQuartz (X.Org, MIT-SHM 1.2), 2026-12-11:
   `bytesPerRow`). `PlatformPixel` on macOS becomes `Bgra8`.
 - The view's layer is a plain `CALayer`. `Present` unlocks the surface and
   sets it as contents with implicit animations disabled; the surface it
-  displaces is released per §2, and locked again before it is lent.
+  displaces is held, and released per §2, and locked again before it is lent.
+- `n = 3` on macOS.
+- The display link (`-[NSView displayLinkWithTarget:selector:]`) runs while
+  a displaced surface is held and is paused otherwise. Its callback posts the
+  existing coalesced wake event, so the pump returns and `handle_os` reads
+  `IOSurfaceIsInUse`.
 - Metal leaves the presentation path entirely.
 - Tests: the collapse writes into the surface's base address; a displaced
   surface is not lent while `IOSurfaceIsInUse`; colors match the current path
@@ -303,21 +336,26 @@ P3), 2026-12-11:
   displacement. The ops hold displaced surfaces and release each at the
   first pass where `IOSurfaceIsInUse` is false. `IOSurfaceGetUseCount` is no
   signal: it counts only this process's own increments.
-- **Something must wake the pump while a surface is held.** The window
-  server sends no event when it lets go, and with the renderer waiting for
-  that frame nothing else will arrive. So while any displaced surface is
-  held, `handle_os` waits with a short deadline (a few ms) instead of
-  `distantFuture`. No timer thread, no display link.
+- **The window server sends nothing when it lets go,** and with the
+  renderer waiting for that frame, no other input may arrive. So release
+  needs an input that follows it: the display refresh (§2). An earlier draft
+  of this page woke `handle_os` on a few-millisecond deadline instead. That
+  is a clock feeding the machine inputs that did not happen, and it is
+  refused.
 - **`n = 3` on macOS.** At the next frame's start the displaced surface was
   still in use 2–28% of the time, so with two surfaces the renderer would
-  wait on the window server that often. The pool size becomes a
-  per-platform constant: 2 on X11 (completion arrives in about 0.5 ms), 3 on
-  macOS.
+  wait on the window server that often. `n` is the platform's: 2 on X11
+  (completion arrives in about 0.5 ms), 3 on macOS.
 - **A surface just shown can report not-in-use** for a while before the
   window server marks it. That is why release is checked only on displaced
   surfaces, never on the one being shown.
 
 ## 6. Open questions, each answered in its PR, by measurement
+
+- **The display link needs macOS 14.** The app bundle declares
+  `LSMinimumSystemVersion` 10.13 (`core-term/build.rs`). PR 3 raises it to
+  14, unless that is refused. The older `CVDisplayLink` calls back on its own
+  thread, which §2 rules out.
 
 - **`n = 3` on a 60 Hz display.** The spike ran at 120 Hz. At 60 Hz the
   window server holds a displaced surface roughly twice as long. PR 3
