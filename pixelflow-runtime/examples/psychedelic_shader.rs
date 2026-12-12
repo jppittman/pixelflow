@@ -223,6 +223,7 @@ fn main() -> anyhow::Result<()> {
         height: HEIGHT,
         title: "Psychedelic Shader".into(),
         resizable: true,
+        ..Default::default()
     };
     let _engine_handle = unregistered_handle.register(Arc::new(app), window)?;
 

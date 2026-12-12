@@ -2,13 +2,12 @@
 //!
 //! Encapsulates X11 window creation, drawing, and state management.
 
-use crate::api::public::{CursorIcon, WindowDescriptor};
+use crate::api::public::{ColorSpace, CursorIcon, WindowDescriptor};
 use crate::error::RuntimeError;
 use crate::input::Selection;
+use crate::platform::PlatformFrame;
 use crate::platform::waker::X11Waker;
 use log::info;
-use pixelflow_graphics::render::Frame;
-use pixelflow_graphics::render::color::Bgra8;
 use std::ffi::{CStr, CString};
 use std::mem;
 use std::os::raw::{c_char, c_int};
@@ -71,6 +70,9 @@ unsafe impl Send for X11Window {}
 
 impl X11Window {
     pub fn new(settings: &WindowDescriptor, waker: &X11Waker) -> Result<Self, RuntimeError> {
+        // X shows values unconverted, which is what `Srgb` promises on an sRGB panel. A second
+        // color space is a compile error here until X11 converts it.
+        let ColorSpace::Srgb = settings.color_space;
         unsafe {
             if xlib::XInitThreads() == 0 {
                 return Err(RuntimeError::XInitThreadsFailed);
@@ -192,11 +194,16 @@ impl X11Window {
         }
     }
 
-    pub fn present(&mut self, frame: Frame<Bgra8>) -> (Frame<Bgra8>, Result<(), RuntimeError>) {
+    /// Copy `frame` into the window through `XPutImage`, reading its rows `frame.pitch()` apart.
+    pub fn present(&mut self, frame: PlatformFrame) -> (PlatformFrame, Result<(), RuntimeError>) {
         unsafe {
             let depth = xlib::XDefaultDepth(self.display, self.screen);
             let visual = xlib::XDefaultVisual(self.display, self.screen);
-            let data_ptr = frame.data.as_ptr() as *mut i8;
+            // Xlib only reads through this pointer (`XPutImage`), and the image's data is
+            // detached below before `XDestroyImage` could free it.
+            let data_ptr = frame.as_bytes().as_ptr() as *mut c_char;
+            let bytes_per_line = c_int::try_from(frame.bytes_per_row())
+                .expect("X11: a frame row wider than c_int bytes cannot be an XImage");
 
             let image = xlib::XCreateImage(
                 self.display,
@@ -208,7 +215,7 @@ impl X11Window {
                 frame.width as u32,
                 frame.height as u32,
                 32,
-                0,
+                bytes_per_line,
             );
 
             if image.is_null() {

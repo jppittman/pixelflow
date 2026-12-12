@@ -7,6 +7,7 @@ use crate::display::messages::{
 };
 use crate::display::ops::{DriverOut, PlatformOps};
 use crate::error::RuntimeError;
+use crate::platform::PlatformFrame;
 use crate::platform::linux::window::X11Window;
 use crate::platform::waker::X11Waker;
 use actor_scheduler::{ActorStatus, SystemStatus};
@@ -60,6 +61,16 @@ impl LinuxOps {
 }
 
 impl PlatformOps for LinuxOps {
+    /// One frame shown while the next is drawn: with presentation still a synchronous copy, a
+    /// shown frame is free again before the next is finished.
+    const FRAMES: usize = 2;
+
+    /// A heap frame at the surface's lattice: presentation still copies it into the X server's request stream, so
+    /// any memory will do until zero-copy PR 2 makes it a shared segment.
+    fn allocate(&mut self, surface: &Surface) -> PlatformFrame {
+        PlatformFrame::new(surface.frame_width, surface.frame_height)
+    }
+
     fn handle_data(
         &mut self,
         data: DisplayData,

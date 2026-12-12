@@ -79,7 +79,7 @@ pixelflow-graphics/src/render/scene.rs	#[cfg(any(target_arch = "x86_64", target_
 pixelflow-graphics/src/render/scene.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	const STRIPE_ROWS: usize = 8;
 pixelflow-graphics/src/render/scene.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	fn claim<'a>(
 pixelflow-graphics/src/render/scene.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	fn packed_shifts_of<P: Pixel>(what: &str) -> [u32; 4] {
-pixelflow-graphics/src/render/scene.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	fn render_bands<P: Pixel + Send>(
+pixelflow-graphics/src/render/scene.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	fn render_bands<P: Pixel + Send, M: DerefMut<Target = [P]>>(
 pixelflow-graphics/src/render/scene.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	fn worker_count(num_threads: usize, stripes: usize) -> usize {
 pixelflow-graphics/src/render/scene.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	impl From<CellGridPackedFrame> for Scene {
 pixelflow-graphics/src/render/scene.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	impl From<PackedFrame> for Scene {

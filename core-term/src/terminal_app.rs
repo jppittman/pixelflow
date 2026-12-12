@@ -1019,8 +1019,8 @@ pub fn spawn_terminal_app(params: TerminalAppParams) -> std::io::Result<Terminal
     let mut app_rx = builder.build_with_burst(10, actor_scheduler::ShutdownMode::default());
 
     // Register with engine (sends RegisterApp + CreateWindow atomically)
-    use pixelflow_runtime::WindowDescriptor;
     use pixelflow_runtime::api::public::{Application, EngineEvent};
+    use pixelflow_runtime::{ColorSpace, WindowDescriptor};
 
     struct TerminalAppAdapter {
         // Mutex satisfies Sync for Arc<dyn Application + Send + Sync>.
@@ -1050,6 +1050,8 @@ pub fn spawn_terminal_app(params: TerminalAppParams) -> std::io::Result<Terminal
         height: params.window_config.height,
         title: params.window_config.title.clone(),
         resizable: true,
+        // Terminal palettes (xterm's, 24-bit SGR) are authored in sRGB.
+        color_space: ColorSpace::Srgb,
     };
 
     let app_arc = std::sync::Arc::new(TerminalAppAdapter {
