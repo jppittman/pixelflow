@@ -11,18 +11,17 @@ use crate::term::modes::DecPrivateModes;
 use pixelflow_runtime::input::MouseButton;
 use std::io::Write;
 
-/// The type of mouse event being reported.
+/// The type of mouse event being reported, carrying its associated button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MouseEventKind {
-    Press,
-    Release,
-    Motion,
+    Press(MouseButton),
+    Release(MouseButton),
+    Motion(Option<MouseButton>),
 }
 
 /// Parameters for encoding a mouse event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MouseEncodingParams {
-    pub button: Option<MouseButton>,
     pub col: usize,
     pub row: usize,
     pub kind: MouseEventKind,
@@ -44,10 +43,10 @@ pub(crate) fn encode_mouse_event(
     }
 
     if modes.mouse_sgr_mode {
-        let button_code = sgr_button_code(params.button, params.kind)?;
+        let button_code = sgr_button_code(params.kind);
         Some(encode_sgr(button_code, params.col, params.row, params.kind))
     } else {
-        let button_code = legacy_button_code(params.button, params.kind)?;
+        let button_code = legacy_button_code(params.kind);
         encode_legacy(button_code, params.col, params.row)
     }
 }
@@ -55,17 +54,17 @@ pub(crate) fn encode_mouse_event(
 /// Check whether the active tracking mode should report this event kind.
 fn should_report(modes: &DecPrivateModes, kind: MouseEventKind) -> bool {
     match kind {
-        MouseEventKind::Press => {
+        MouseEventKind::Press(_) => {
             modes.mouse_x10_mode
                 || modes.mouse_vt200_mode
                 || modes.mouse_button_event_mode
                 || modes.mouse_any_event_mode
         }
-        MouseEventKind::Release => {
+        MouseEventKind::Release(_) => {
             // X10 mode does not report releases
             modes.mouse_vt200_mode || modes.mouse_button_event_mode || modes.mouse_any_event_mode
         }
-        MouseEventKind::Motion => {
+        MouseEventKind::Motion(_) => {
             // Button-event mode reports motion only while a button is held,
             // but filtering by held-button state is done by the caller.
             // Any-event mode reports all motion.
@@ -101,14 +100,11 @@ fn button_base_code(button: MouseButton) -> u8 {
 /// so the button code always carries the actual button identity.
 /// Motion events add 32 to the code; hover motion with no button held emits
 /// code 35 (button 3 "none" + 32 motion).
-fn sgr_button_code(button: Option<MouseButton>, kind: MouseEventKind) -> Option<u8> {
-    match (button, kind) {
-        (Some(button), MouseEventKind::Motion) => Some(button_base_code(button) + 32),
-        (None, MouseEventKind::Motion) => Some(35),
-        (Some(button), MouseEventKind::Press | MouseEventKind::Release) => {
-            Some(button_base_code(button))
-        }
-        (None, MouseEventKind::Press | MouseEventKind::Release) => None,
+fn sgr_button_code(kind: MouseEventKind) -> u8 {
+    match kind {
+        MouseEventKind::Press(button) | MouseEventKind::Release(button) => button_base_code(button),
+        MouseEventKind::Motion(Some(button)) => button_base_code(button) + 32,
+        MouseEventKind::Motion(None) => 35,
     }
 }
 
@@ -117,13 +113,12 @@ fn sgr_button_code(button: Option<MouseButton>, kind: MouseEventKind) -> Option<
 /// In legacy mode, release events use code 3 (no button identity) because
 /// the protocol has no other way to signal a release. Motion events add 32;
 /// hover motion with no button held emits code 35.
-fn legacy_button_code(button: Option<MouseButton>, kind: MouseEventKind) -> Option<u8> {
-    match (button, kind) {
-        (_, MouseEventKind::Release) => Some(3),
-        (Some(button), MouseEventKind::Motion) => Some(button_base_code(button) + 32),
-        (None, MouseEventKind::Motion) => Some(35),
-        (Some(button), MouseEventKind::Press) => Some(button_base_code(button)),
-        (None, MouseEventKind::Press) => None,
+fn legacy_button_code(kind: MouseEventKind) -> u8 {
+    match kind {
+        MouseEventKind::Press(button) => button_base_code(button),
+        MouseEventKind::Release(_) => 3,
+        MouseEventKind::Motion(Some(button)) => button_base_code(button) + 32,
+        MouseEventKind::Motion(None) => 35,
     }
 }
 
@@ -132,7 +127,7 @@ fn legacy_button_code(button: Option<MouseButton>, kind: MouseEventKind) -> Opti
 /// Format: `ESC [ < Cb ; Cx ; Cy M` for press/motion, `ESC [ < Cb ; Cx ; Cy m` for release.
 /// Coordinates are 1-based.
 fn encode_sgr(button_code: u8, col: usize, row: usize, kind: MouseEventKind) -> Vec<u8> {
-    let suffix = if kind == MouseEventKind::Release {
+    let suffix = if matches!(kind, MouseEventKind::Release(_)) {
         b'm'
     } else {
         b'M'
@@ -211,10 +206,9 @@ mod tests {
         let result = encode_mouse_event(
             &modes,
             MouseEncodingParams {
-                button: Some(MouseButton::Left),
                 col: 5,
                 row: 10,
-                kind: MouseEventKind::Press,
+                kind: MouseEventKind::Press(MouseButton::Left),
             },
         );
         assert_eq!(result, None);
@@ -226,10 +220,9 @@ mod tests {
         let result = encode_mouse_event(
             &modes,
             MouseEncodingParams {
-                button: Some(MouseButton::Left),
                 col: 5,
                 row: 10,
-                kind: MouseEventKind::Press,
+                kind: MouseEventKind::Press(MouseButton::Left),
             },
         )
         .unwrap();
@@ -243,10 +236,9 @@ mod tests {
         let result = encode_mouse_event(
             &modes,
             MouseEncodingParams {
-                button: Some(MouseButton::Left),
                 col: 5,
                 row: 10,
-                kind: MouseEventKind::Release,
+                kind: MouseEventKind::Release(MouseButton::Left),
             },
         )
         .unwrap();
@@ -260,10 +252,9 @@ mod tests {
         let result = encode_mouse_event(
             &modes,
             MouseEncodingParams {
-                button: Some(MouseButton::Right),
                 col: 0,
                 row: 0,
-                kind: MouseEventKind::Press,
+                kind: MouseEventKind::Press(MouseButton::Right),
             },
         )
         .unwrap();
@@ -276,10 +267,9 @@ mod tests {
         let result = encode_mouse_event(
             &modes,
             MouseEncodingParams {
-                button: Some(MouseButton::Right),
                 col: 3,
                 row: 7,
-                kind: MouseEventKind::Release,
+                kind: MouseEventKind::Release(MouseButton::Right),
             },
         )
         .unwrap();
@@ -293,10 +283,9 @@ mod tests {
         let result = encode_mouse_event(
             &modes,
             MouseEncodingParams {
-                button: Some(MouseButton::Middle),
                 col: 79,
                 row: 23,
-                kind: MouseEventKind::Press,
+                kind: MouseEventKind::Press(MouseButton::Middle),
             },
         )
         .unwrap();
@@ -309,10 +298,9 @@ mod tests {
         let result = encode_mouse_event(
             &modes,
             MouseEncodingParams {
-                button: Some(MouseButton::Left),
                 col: 10,
                 row: 5,
-                kind: MouseEventKind::Motion,
+                kind: MouseEventKind::Motion(Some(MouseButton::Left)),
             },
         )
         .unwrap();
@@ -326,10 +314,9 @@ mod tests {
         let result = encode_mouse_event(
             &modes,
             MouseEncodingParams {
-                button: Some(MouseButton::Right),
                 col: 10,
                 row: 5,
-                kind: MouseEventKind::Motion,
+                kind: MouseEventKind::Motion(Some(MouseButton::Right)),
             },
         )
         .unwrap();
@@ -343,10 +330,9 @@ mod tests {
         let result = encode_mouse_event(
             &modes,
             MouseEncodingParams {
-                button: Some(MouseButton::ScrollUp),
                 col: 10,
                 row: 5,
-                kind: MouseEventKind::Press,
+                kind: MouseEventKind::Press(MouseButton::ScrollUp),
             },
         )
         .unwrap();
@@ -359,10 +345,9 @@ mod tests {
         let result = encode_mouse_event(
             &modes,
             MouseEncodingParams {
-                button: Some(MouseButton::ScrollDown),
                 col: 10,
                 row: 5,
-                kind: MouseEventKind::Press,
+                kind: MouseEventKind::Press(MouseButton::ScrollDown),
             },
         )
         .unwrap();
@@ -375,10 +360,9 @@ mod tests {
         let result = encode_mouse_event(
             &modes,
             MouseEncodingParams {
-                button: Some(MouseButton::Left),
                 col: 5,
                 row: 10,
-                kind: MouseEventKind::Press,
+                kind: MouseEventKind::Press(MouseButton::Left),
             },
         )
         .unwrap();
@@ -392,10 +376,9 @@ mod tests {
         let result = encode_mouse_event(
             &modes,
             MouseEncodingParams {
-                button: Some(MouseButton::Left),
                 col: 5,
                 row: 10,
-                kind: MouseEventKind::Release,
+                kind: MouseEventKind::Release(MouseButton::Left),
             },
         )
         .unwrap();
@@ -409,10 +392,9 @@ mod tests {
         let result = encode_mouse_event(
             &modes,
             MouseEncodingParams {
-                button: Some(MouseButton::Right),
                 col: 5,
                 row: 10,
-                kind: MouseEventKind::Release,
+                kind: MouseEventKind::Release(MouseButton::Right),
             },
         )
         .unwrap();
@@ -426,10 +408,9 @@ mod tests {
         let result = encode_mouse_event(
             &modes,
             MouseEncodingParams {
-                button: Some(MouseButton::Left),
                 col: 300,
                 row: 10,
-                kind: MouseEventKind::Press,
+                kind: MouseEventKind::Press(MouseButton::Left),
             },
         );
         assert_eq!(result, None);
@@ -441,30 +422,27 @@ mod tests {
         let press = encode_mouse_event(
             &modes,
             MouseEncodingParams {
-                button: Some(MouseButton::Left),
                 col: 0,
                 row: 0,
-                kind: MouseEventKind::Press,
+                kind: MouseEventKind::Press(MouseButton::Left),
             },
         );
         assert!(press.is_some());
         let release = encode_mouse_event(
             &modes,
             MouseEncodingParams {
-                button: Some(MouseButton::Left),
                 col: 0,
                 row: 0,
-                kind: MouseEventKind::Release,
+                kind: MouseEventKind::Release(MouseButton::Left),
             },
         );
         assert_eq!(release, None);
         let motion = encode_mouse_event(
             &modes,
             MouseEncodingParams {
-                button: Some(MouseButton::Left),
                 col: 0,
                 row: 0,
-                kind: MouseEventKind::Motion,
+                kind: MouseEventKind::Motion(Some(MouseButton::Left)),
             },
         );
         assert_eq!(motion, None);
@@ -476,30 +454,27 @@ mod tests {
         let press = encode_mouse_event(
             &modes,
             MouseEncodingParams {
-                button: Some(MouseButton::Left),
                 col: 0,
                 row: 0,
-                kind: MouseEventKind::Press,
+                kind: MouseEventKind::Press(MouseButton::Left),
             },
         );
         assert!(press.is_some());
         let release = encode_mouse_event(
             &modes,
             MouseEncodingParams {
-                button: Some(MouseButton::Left),
                 col: 0,
                 row: 0,
-                kind: MouseEventKind::Release,
+                kind: MouseEventKind::Release(MouseButton::Left),
             },
         );
         assert!(release.is_some());
         let motion = encode_mouse_event(
             &modes,
             MouseEncodingParams {
-                button: Some(MouseButton::Left),
                 col: 0,
                 row: 0,
-                kind: MouseEventKind::Motion,
+                kind: MouseEventKind::Motion(Some(MouseButton::Left)),
             },
         );
         assert_eq!(motion, None);
@@ -512,10 +487,9 @@ mod tests {
         let result = encode_mouse_event(
             &modes,
             MouseEncodingParams {
-                button: Some(MouseButton::Left),
                 col: 500,
                 row: 300,
-                kind: MouseEventKind::Press,
+                kind: MouseEventKind::Press(MouseButton::Left),
             },
         )
         .unwrap();
@@ -542,10 +516,9 @@ mod tests {
         let result = encode_mouse_event(
             &modes,
             MouseEncodingParams {
-                button: Some(MouseButton::Left),
                 col: 0,
                 row: 0,
-                kind: MouseEventKind::Press,
+                kind: MouseEventKind::Press(MouseButton::Left),
             },
         );
         assert!(result.is_some());
@@ -557,10 +530,9 @@ mod tests {
         let result = encode_mouse_event(
             &modes,
             MouseEncodingParams {
-                button: Some(MouseButton::Left),
                 col: 0,
                 row: 0,
-                kind: MouseEventKind::Release,
+                kind: MouseEventKind::Release(MouseButton::Left),
             },
         );
         assert!(result.is_some());
@@ -572,10 +544,9 @@ mod tests {
         let result = encode_mouse_event(
             &modes,
             MouseEncodingParams {
-                button: Some(MouseButton::Left),
                 col: 5,
                 row: 10,
-                kind: MouseEventKind::Motion,
+                kind: MouseEventKind::Motion(Some(MouseButton::Left)),
             },
         )
         .unwrap();
@@ -589,10 +560,9 @@ mod tests {
         let result = encode_mouse_event(
             &modes,
             MouseEncodingParams {
-                button: None,
                 col: 10,
                 row: 5,
-                kind: MouseEventKind::Motion,
+                kind: MouseEventKind::Motion(None),
             },
         )
         .unwrap();
@@ -606,10 +576,9 @@ mod tests {
         let result = encode_mouse_event(
             &modes,
             MouseEncodingParams {
-                button: None,
                 col: 5,
                 row: 10,
-                kind: MouseEventKind::Motion,
+                kind: MouseEventKind::Motion(None),
             },
         )
         .unwrap();
@@ -618,46 +587,14 @@ mod tests {
     }
 
     #[test]
-    fn it_should_return_none_when_press_receives_no_button() {
-        let sgr_modes = modes_with_sgr();
-        assert_eq!(
-            encode_mouse_event(
-                &sgr_modes,
-                MouseEncodingParams {
-                    button: None,
-                    col: 5,
-                    row: 10,
-                    kind: MouseEventKind::Press,
-                },
-            ),
-            None
-        );
-
-        let legacy_modes = modes_with_vt200();
-        assert_eq!(
-            encode_mouse_event(
-                &legacy_modes,
-                MouseEncodingParams {
-                    button: None,
-                    col: 5,
-                    row: 10,
-                    kind: MouseEventKind::Press,
-                },
-            ),
-            None
-        );
-    }
-
-    #[test]
     fn it_should_use_the_raw_button_number_for_other_buttons_below_four() {
         let modes = modes_with_sgr();
         let result = encode_mouse_event(
             &modes,
             MouseEncodingParams {
-                button: Some(MouseButton::Other(3)),
                 col: 0,
                 row: 0,
-                kind: MouseEventKind::Press,
+                kind: MouseEventKind::Press(MouseButton::Other(3)),
             },
         )
         .unwrap();
@@ -670,10 +607,9 @@ mod tests {
         let boundary = encode_mouse_event(
             &modes,
             MouseEncodingParams {
-                button: Some(MouseButton::Other(4)),
                 col: 0,
                 row: 0,
-                kind: MouseEventKind::Press,
+                kind: MouseEventKind::Press(MouseButton::Other(4)),
             },
         )
         .unwrap();
@@ -682,10 +618,9 @@ mod tests {
         let above = encode_mouse_event(
             &modes,
             MouseEncodingParams {
-                button: Some(MouseButton::Other(8)),
                 col: 0,
                 row: 0,
-                kind: MouseEventKind::Press,
+                kind: MouseEventKind::Press(MouseButton::Other(8)),
             },
         )
         .unwrap();
@@ -698,10 +633,9 @@ mod tests {
         let at_boundary = encode_mouse_event(
             &modes,
             MouseEncodingParams {
-                button: Some(MouseButton::Left),
                 col: 222,
                 row: 0,
-                kind: MouseEventKind::Press,
+                kind: MouseEventKind::Press(MouseButton::Left),
             },
         );
         assert!(at_boundary.is_some());
@@ -709,10 +643,9 @@ mod tests {
         let over_boundary = encode_mouse_event(
             &modes,
             MouseEncodingParams {
-                button: Some(MouseButton::Left),
                 col: 223,
                 row: 0,
-                kind: MouseEventKind::Press,
+                kind: MouseEventKind::Press(MouseButton::Left),
             },
         );
         assert_eq!(over_boundary, None);
@@ -724,10 +657,9 @@ mod tests {
         let at_boundary = encode_mouse_event(
             &modes,
             MouseEncodingParams {
-                button: Some(MouseButton::Left),
                 col: 0,
                 row: 222,
-                kind: MouseEventKind::Press,
+                kind: MouseEventKind::Press(MouseButton::Left),
             },
         );
         assert!(at_boundary.is_some());
@@ -735,10 +667,9 @@ mod tests {
         let over_boundary = encode_mouse_event(
             &modes,
             MouseEncodingParams {
-                button: Some(MouseButton::Left),
                 col: 0,
                 row: 223,
-                kind: MouseEventKind::Press,
+                kind: MouseEventKind::Press(MouseButton::Left),
             },
         );
         assert_eq!(over_boundary, None);

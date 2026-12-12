@@ -1953,10 +1953,9 @@ fn reports_button_motion_is_true_under_button_event_or_any_event_mode() {
 fn encode_mouse_event_returns_none_when_no_tracking_mode_is_active() {
     let term = create_test_emulator(10, 5);
     let bytes = term.encode_mouse_event(MouseEncodingParams {
-        button: Some(MouseButton::Left),
         col: 1,
         row: 1,
-        kind: MouseEventKind::Press,
+        kind: MouseEventKind::Press(MouseButton::Left),
     });
     assert_eq!(bytes, None);
 }
@@ -1968,10 +1967,9 @@ fn encode_mouse_event_returns_bytes_once_a_tracking_mode_is_active() {
         CsiCommand::SetModePrivate(DecModeConstant::MouseVt200 as u16),
     )));
     let bytes = term.encode_mouse_event(MouseEncodingParams {
-        button: Some(MouseButton::Left),
         col: 1,
         row: 1,
-        kind: MouseEventKind::Press,
+        kind: MouseEventKind::Press(MouseButton::Left),
     });
     assert!(bytes.is_some());
 }
@@ -1984,10 +1982,9 @@ fn encode_mouse_event_encodes_mode_1003_hover_with_code_35() {
     )));
     // Legacy hover: Cb = 35 + 32 = 67, Cx = 1 + 33 = 34, Cy = 2 + 33 = 35
     let legacy = term.encode_mouse_event(MouseEncodingParams {
-        button: None,
         col: 1,
         row: 2,
-        kind: MouseEventKind::Motion,
+        kind: MouseEventKind::Motion(None),
     });
     assert_eq!(legacy, Some(vec![0x1b, b'[', b'M', 67, 34, 35]));
 
@@ -1995,10 +1992,9 @@ fn encode_mouse_event_encodes_mode_1003_hover_with_code_35() {
         CsiCommand::SetModePrivate(DecModeConstant::MouseSgr as u16),
     )));
     let sgr = term.encode_mouse_event(MouseEncodingParams {
-        button: None,
         col: 1,
         row: 2,
-        kind: MouseEventKind::Motion,
+        kind: MouseEventKind::Motion(None),
     });
     assert_eq!(sgr, Some(b"\x1b[<35;2;3M".to_vec()));
 }
