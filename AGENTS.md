@@ -12,6 +12,7 @@ Use the stable Rust toolchain from `rust-toolchain.toml`.
 - `cargo bundle-run`: build and run the macOS app bundle.
 - `cargo clippy --workspace --all-targets --all-features -- -D warnings`: enforce lint rules.
 - `cargo bench -p pixelflow-core` or `cargo bench -p actor-scheduler`: run focused benchmarks.
+- `bash scripts/check-pinned-actions.sh`: verify all external GitHub Actions in `.github/workflows/` are pinned to 40-character commit SHAs.
 
 ## Coding Style & Naming Conventions
 Design denotationally: decide what a thing *means* as a mathematical object, and encode that meaning in the type system, before writing the code that manipulates it (see "Denote before you build" in `CLAUDE.md`). A rule that lives only in a doc comment — "this operand must be a constant", "these bits are a mask, not a number", "these coordinates are in the caller's space" — is an invariant some later pass will break, and the repair always costs more than the type would have.
