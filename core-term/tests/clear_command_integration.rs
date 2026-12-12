@@ -2,8 +2,12 @@ use core_term::ansi::{AnsiCommand, AnsiParser, AnsiProcessor, AnsiSink};
 use core_term::io::pty::{NixPty, PtyConfig};
 use core_term::term::{EmulatorInput, TerminalEmulator};
 use std::io::{ErrorKind, Read};
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
+
+const HELPER_ENV: &str = "CORETERM_CLEAR_TEST_HELPER";
+const TEST_NAME: &str = "clear_command_emits_an_erase_sequence_when_parent_term_is_dumb";
 
 /// Feeds a batch to the emulator the way the app does.
 struct Emulator<'a>(&'a mut TerminalEmulator);
@@ -22,11 +26,36 @@ impl AnsiSink for Emulator<'_> {
 fn clear_command_emits_an_erase_sequence_when_parent_term_is_dumb() {
     // App launchers can supply TERM=dumb. CoreTerm must advertise its own
     // capabilities to the child instead of inheriting the launcher's terminal.
-    // SAFETY: This integration test is the sole test in its binary and runs
-    // before spawning any child process or background threads.
-    unsafe {
-        std::env::set_var("TERM", "dumb");
+    // Run the scenario in a helper process with TERM=dumb so the parent test
+    // process environment stays untouched.
+    if std::env::var_os(HELPER_ENV).is_none() {
+        let exe = std::env::current_exe().expect("failed to locate test binary");
+        let output = Command::new(exe)
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(HELPER_ENV, "1")
+            .env("TERM", "dumb")
+            .output()
+            .expect("failed to spawn helper test process");
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "helper test process failed (status: {:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "helper test process did not run {TEST_NAME}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        return;
     }
+
+    assert_eq!(
+        std::env::var("TERM").as_deref(),
+        Ok("dumb"),
+        "helper process must inherit TERM=dumb from parent launcher"
+    );
 
     let config = PtyConfig {
         command_executable: "clear",
