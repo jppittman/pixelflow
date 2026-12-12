@@ -7,6 +7,7 @@ use crate::platform::macos::cocoa::{self, event_type, NSApplication, NSPasteboar
 use crate::platform::macos::events;
 use crate::platform::macos::sys;
 use crate::platform::macos::window::MacWindow;
+use crate::platform::PlatformFrame;
 use actor_scheduler::{ActorStatus, HandlerError, HandlerResult, SystemStatus};
 
 use std::collections::HashMap;
@@ -57,6 +58,16 @@ impl MetalOps {
 }
 
 impl PlatformOps for MetalOps {
+    /// One frame shown while the next is drawn: with presentation still a synchronous copy, a
+    /// shown frame is free again before the next is finished.
+    const FRAMES: usize = 2;
+
+    /// A heap frame at the surface's lattice: presentation still copies it into a Metal texture, so
+    /// any memory will do until zero-copy PR 3 makes it an `IOSurface`.
+    fn allocate(&mut self, surface: &Surface) -> PlatformFrame {
+        PlatformFrame::new(surface.frame_width, surface.frame_height)
+    }
+
     fn handle_data(&mut self, msg: DisplayData, out: &mut DriverOut) -> HandlerResult {
         match msg {
             DisplayData::Present { mut window } => {

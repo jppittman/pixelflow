@@ -36,7 +36,7 @@
 //! so the crash is at least legible from a core dump.
 
 use crate::display::messages::{DisplayControl, DisplayData, DisplayMgmt, Window, WindowMeta};
-use crate::platform::PlatformPixel;
+use crate::platform::{PlatformMemory, PlatformPixel};
 use crate::render_coordinator::{Completed, RenderCoordinator, Step};
 use crate::vsync_actor::RenderedResponse;
 use actor_scheduler::mealy::{all, send_port, Flush, Transducer, Wiring};
@@ -88,7 +88,7 @@ impl std::fmt::Debug for CoordinatorData {
 pub(crate) struct CoordinatorOut {
     /// → the renderer. Credit(1) bounds this edge below the reply ring's capacity, so it
     /// never actually parks; see [`CoordinatorWiring`].
-    pub(crate) render: Option<RenderRequest<PlatformPixel, WindowMeta>>,
+    pub(crate) render: Option<RenderRequest<PlatformPixel, WindowMeta, PlatformMemory>>,
     /// → the driver's management lane (`DisplayMgmt::RequestWindow`). A flag, not an
     /// `Option<T>`: there is no payload, only "ask now or don't".
     pub(crate) request_window: bool,
@@ -167,7 +167,7 @@ impl CoordinatorCore {
 
 impl Transducer for CoordinatorCore {
     type Control = std::convert::Infallible;
-    type Management = RenderResponse<PlatformPixel, WindowMeta>;
+    type Management = RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>;
     type Data = CoordinatorData;
     type Out = CoordinatorOut;
 
@@ -184,7 +184,7 @@ impl Transducer for CoordinatorCore {
 
     fn step_management(
         &mut self,
-        response: RenderResponse<PlatformPixel, WindowMeta>,
+        response: RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>,
     ) -> Result<CoordinatorOut, HandlerError> {
         let mut out = CoordinatorOut::default();
         let Completed { present, next } = self.render.completed(response);
@@ -205,7 +205,7 @@ impl Transducer for CoordinatorCore {
 /// Where a coordinator step's output goes: the renderer, the driver (present + window
 /// requests), and vsync's telemetry lane. Template: `VsyncWiring` (`vsync_actor.rs`).
 pub(crate) struct CoordinatorWiring {
-    pub(crate) renderer: RendererHandle<PlatformPixel, WindowMeta>,
+    pub(crate) renderer: RendererHandle<PlatformPixel, WindowMeta, PlatformMemory>,
     pub(crate) driver: ActorHandle<DisplayData, DisplayControl, DisplayMgmt>,
     pub(crate) vsync: GreenSender<RenderedResponse>,
 }
@@ -269,7 +269,11 @@ mod tests {
     use super::*;
     use crate::api::public::WindowId;
     use crate::display::messages::Surface;
-    use crate::display::window_keeper::WindowKeeper;
+    use crate::display::window_keeper::{heap_frame, WindowKeeper};
+
+    /// Frames per window, as both platforms choose today: what these tests pin must hold with
+    /// a spare frame in the pool, the way production runs.
+    const FRAMES: usize = 2;
 
     /// The lattice the fixture scene is compiled for. These tests never bake
     /// it — they assert which port fired, not what reached a buffer — so it
@@ -281,15 +285,16 @@ mod tests {
     }
 
     fn one_to_one_window() -> Window {
-        let mut keeper = WindowKeeper::new();
-        keeper.surface_changed(Surface {
+        let mut keeper = WindowKeeper::new(FRAMES);
+        let surface = Surface {
             id: WindowId(1),
             width_px: 100,
             height_px: 100,
             frame_width: 100,
             frame_height: 100,
             scale: 1.0,
-        });
+        };
+        keeper.surface_changed(surface, heap_frame);
         keeper.request();
         keeper.pending_grant().expect("a buffer is at rest")
     }
@@ -408,7 +413,11 @@ mod node_tests {
     use super::*;
     use crate::api::public::WindowId;
     use crate::display::messages::Surface;
-    use crate::display::window_keeper::{Presented, WindowKeeper};
+    use crate::display::window_keeper::{heap_frame, Presented, WindowKeeper};
+
+    /// Frames per window, as both platforms choose today: what these tests pin must hold with
+    /// a spare frame in the pool, the way production runs.
+    const FRAMES: usize = 2;
     use actor_scheduler::mealy::{Lanes, NoLane, Node, Step as NodeStep};
     use actor_scheduler::spsc::{spsc_channel, SpscReceiver, SpscSender};
     use actor_scheduler::{
@@ -432,10 +441,17 @@ mod node_tests {
         requests: Vec<WindowMeta>,
     }
 
-    impl Actor<RenderRequest<PlatformPixel, WindowMeta>, RenderControl, RenderManagement>
-        for RendererSpy
+    impl
+        Actor<
+            RenderRequest<PlatformPixel, WindowMeta, PlatformMemory>,
+            RenderControl,
+            RenderManagement,
+        > for RendererSpy
     {
-        fn handle_data(&mut self, req: RenderRequest<PlatformPixel, WindowMeta>) -> HandlerResult {
+        fn handle_data(
+            &mut self,
+            req: RenderRequest<PlatformPixel, WindowMeta, PlatformMemory>,
+        ) -> HandlerResult {
             self.requests.push(req.meta);
             Ok(())
         }
@@ -451,7 +467,6 @@ mod node_tests {
     }
 
     /// A driver, minus the platform: real buffer ownership, no blit.
-    #[derive(Default)]
     struct DriverSpy {
         keeper: WindowKeeper,
         /// Buffers lent out, waiting to reach the coordinator. A real `PlatformActor` sends
@@ -460,6 +475,16 @@ mod node_tests {
         granted: Vec<Window>,
         /// Sizes actually blitted — excluding superseded buffers, which never reach a screen.
         blitted: Vec<Size>,
+    }
+
+    impl Default for DriverSpy {
+        fn default() -> Self {
+            Self {
+                keeper: WindowKeeper::new(FRAMES),
+                granted: Vec::new(),
+                blitted: Vec::new(),
+            }
+        }
     }
 
     impl DriverSpy {
@@ -505,15 +530,15 @@ mod node_tests {
         CoordinatorWiring,
         SpscReceiver<CoordinatorData>,
         NoLane<Infallible>,
-        SpscReceiver<RenderResponse<PlatformPixel, WindowMeta>>,
+        SpscReceiver<RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>>,
     >;
 
     struct Rig {
         node: CoordinatorNode,
         data_tx: SpscSender<CoordinatorData>,
-        mgmt_tx: SpscSender<RenderResponse<PlatformPixel, WindowMeta>>,
+        mgmt_tx: SpscSender<RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>>,
         render_sched: ActorScheduler<
-            RenderRequest<PlatformPixel, WindowMeta>,
+            RenderRequest<PlatformPixel, WindowMeta, PlatformMemory>,
             RenderControl,
             RenderManagement,
         >,
@@ -545,7 +570,8 @@ mod node_tests {
             let vsync = GreenSender::new(vsync_tx, waker);
 
             let (data_tx, data_rx) = spsc_channel::<CoordinatorData>(64);
-            let (mgmt_tx, mgmt_rx) = spsc_channel::<RenderResponse<PlatformPixel, WindowMeta>>(64);
+            let (mgmt_tx, mgmt_rx) =
+                spsc_channel::<RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>>(64);
 
             let node = Node::new_with_lanes(
                 CoordinatorCore::new(),
@@ -624,7 +650,7 @@ mod node_tests {
                 frame_height: height_px,
                 scale: 1.0,
             };
-            self.driver_spy.keeper.surface_changed(surface);
+            self.driver_spy.keeper.surface_changed(surface, heap_frame);
             // A resize can answer a request that was refused while the old buffer was out, which
             // is why `PlatformActor` flushes here too.
             self.driver_spy.grant();

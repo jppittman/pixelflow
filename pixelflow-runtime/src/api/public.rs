@@ -444,6 +444,22 @@ pub enum CursorIcon {
     Text,
 }
 
+/// What an application's color values mean.
+///
+/// The platform shows each value as that color on whatever display it has, and every
+/// platform assumes the same thing: there is one answer to "what does this pixel mean",
+/// not one per backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorSpace {
+    /// sRGB (IEC 61966-2-1): its primaries, D65 white and its transfer curve.
+    ///
+    /// - macOS: frames are tagged sRGB, and the window server converts them for the display.
+    /// - X11: X has no color management, so values reach the panel unconverted. That is
+    ///   sRGB on an sRGB panel; on a wider-gamut one it is oversaturated, as it is for
+    ///   every X client that does not convert from the display's `_ICC_PROFILE` itself.
+    Srgb,
+}
+
 /// Descriptor for creating a new window.
 #[derive(Debug, Clone)]
 pub struct WindowDescriptor {
@@ -451,6 +467,8 @@ pub struct WindowDescriptor {
     pub height: u32,
     pub title: String,
     pub resizable: bool,
+    /// What the frames' color values mean; fixed for the window's life.
+    pub color_space: ColorSpace,
 }
 
 impl Default for WindowDescriptor {
@@ -460,6 +478,7 @@ impl Default for WindowDescriptor {
             height: 600,
             title: "PixelFlow".into(),
             resizable: true,
+            color_space: ColorSpace::Srgb,
         }
     }
 }

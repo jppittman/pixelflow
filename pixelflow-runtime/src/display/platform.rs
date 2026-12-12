@@ -16,9 +16,10 @@ pub trait Platform: Actor<DisplayData, DisplayControl, DisplayMgmt> + Send + 'st
 /// engine handle lives here rather than inside the ops precisely so that the ops stay drivable
 /// without an engine.
 ///
-/// It also owns the window buffer, via [`WindowKeeper`] — the pull protocol of §8. The ops
-/// report the geometry the OS chose and know nothing about who is drawing; this decides which
-/// buffer exists and who is holding it. So two things never reach the ops at all:
+/// It also owns the window buffers, via [`WindowKeeper`] — the pull protocol of §8. The ops
+/// report the geometry the OS chose and, when asked, make frame memory for it
+/// ([`PlatformOps::allocate`]); they know nothing about who is drawing. This decides how many
+/// buffers exist and who is holding each. So two things never reach the ops at all:
 /// [`DisplayMgmt::RequestWindow`], answered from the keeper, and the buffer coming back from a
 /// blit, which returns to it.
 pub struct PlatformActor<Ops: PlatformOps> {
@@ -34,7 +35,7 @@ impl<Ops: PlatformOps> PlatformActor<Ops> {
         Self {
             ops,
             engine_handle,
-            keeper: WindowKeeper::new(),
+            keeper: WindowKeeper::new(Ops::FRAMES),
             out: DriverOut::default(),
         }
     }
@@ -57,14 +58,16 @@ impl<Ops: PlatformOps> PlatformActor<Ops> {
     fn drain_emits(&mut self) {
         for emit in self.out.emits.drain(..) {
             match emit {
-                // Window geometry is the keeper's business *and* the engine's: the keeper builds
-                // the buffer, the engine tells the app its new size. Keeper first, so a
+                // Window geometry is the keeper's business *and* the engine's: the keeper has the
+                // ops allocate its pool, the engine tells the app its new size. Keeper first, so a
                 // `RequestWindow` arriving right behind the event finds a buffer waiting.
                 DriverEmit::Event(event) => {
                     if let DisplayEvent::WindowCreated { surface }
                     | DisplayEvent::Resized { surface } = event
                     {
-                        self.keeper.surface_changed(surface);
+                        let ops = &mut self.ops;
+                        self.keeper
+                            .surface_changed(surface, |surface| ops.allocate(surface));
                     }
                     self.engine_handle
                         .send(Message::Data(EngineData::FromDriver(event)))
