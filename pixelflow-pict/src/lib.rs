@@ -1,17 +1,20 @@
-// src/render/pict.rs
+//! Zero-dependency PICT-style pairwise (2-way combinatorial) covering-array
+//! generator for workspace tests.
+//!
+//! # Why this exists
+//!
+//! Microsoft's [PICT](https://github.com/microsoft/pict) generates a compact
+//! set of test cases that covers every *pair* of parameter values across a
+//! high-dimensional input space. The insight (empirically well-supported) is
+//! that the large majority of real defects are triggered by the interaction of
+//! at most two parameters, so a pairwise ("2-way") covering array finds most
+//! interaction bugs at a tiny fraction of the cost of exhaustive testing.
+//!
+//! This crate is a dev-only workspace helper with zero external dependencies,
+//! shared by combinatorial test suites across `core-term`, `pixelflow-graphics`,
+//! and `pixelflow-search`.
 
-//! Proof-of-concept #2: PICT-style pairwise (combinatorial) testing for the
-//! color/pixel layer of the renderer.
-//!
-//! This is the same dependency-free pairwise covering-array generator first
-//! introduced for the ANSI/SGR layer (`core-term`'s `ansi::pict`). It is
-//! duplicated here rather than shared through a crate because the workspace
-//! deliberately keeps its dependency graph minimal — a ~90-line test helper
-//! does not justify a new shared crate. If a third consumer appears, that is
-//! the moment to extract it.
-//!
-//! See [`pairwise`] for the algorithm; the worked example lives in
-//! [`super::pict_color_tests`].
+use std::collections::BTreeSet;
 
 /// A pairwise (2-way) covering-array generator.
 ///
@@ -20,14 +23,17 @@
 /// any two factors `i, j` and any pair of levels `(a, b)`, at least one row has
 /// `row[i] == a && row[j] == b`.
 ///
-/// Deterministic one-row-at-a-time greedy heuristic (the core of AETG/PICT):
-/// seed each new row with a still-uncovered pair, then fill the remaining
-/// factors by greedily choosing the level that covers the most currently
-/// uncovered pairs against the already-assigned factors. No RNG, so failures
-/// reproduce exactly.
+/// The algorithm is the deterministic one-row-at-a-time greedy heuristic (the
+/// core of AETG/PICT): seed each new row with a still-uncovered pair, then fill
+/// the remaining factors by greedily choosing the level that covers the most
+/// currently-uncovered pairs against the already-assigned factors. It is
+/// deterministic (no RNG) so failures reproduce exactly.
+///
+/// # Panics
+///
+/// Panics if `level_counts.len() < 2` or if any factor has fewer than 1 level.
+#[must_use]
 pub fn pairwise(level_counts: &[usize]) -> Vec<Vec<usize>> {
-    use std::collections::BTreeSet;
-
     let n = level_counts.len();
     assert!(n >= 2, "pairwise testing needs at least two factors");
     assert!(
@@ -49,11 +55,7 @@ pub fn pairwise(level_counts: &[usize]) -> Vec<Vec<usize>> {
     }
 
     let pair_key = |i: usize, a: usize, j: usize, b: usize| {
-        if i < j {
-            (i, a, j, b)
-        } else {
-            (j, b, i, a)
-        }
+        if i < j { (i, a, j, b) } else { (j, b, i, a) }
     };
 
     let mut rows: Vec<Vec<usize>> = Vec::new();
@@ -110,6 +112,7 @@ mod generator_tests {
     use super::pairwise;
     use std::collections::HashSet;
 
+    /// The generated array must actually cover every pair — the whole point.
     fn assert_covers_all_pairs(level_counts: &[usize]) {
         let rows = pairwise(level_counts);
         let n = level_counts.len();
@@ -132,13 +135,34 @@ mod generator_tests {
     }
 
     #[test]
-    fn covers_uniform_and_mixed_factors() {
+    fn it_should_cover_every_pair_of_values_when_all_factors_have_the_same_arity() {
+        assert_covers_all_pairs(&[3, 3, 3, 3]);
+        assert_covers_all_pairs(&[4, 4, 4, 4, 4]);
         assert_covers_all_pairs(&[8, 8, 8, 8]);
+    }
+
+    #[test]
+    fn it_should_cover_every_pair_of_values_when_factors_have_mixed_arity() {
+        assert_covers_all_pairs(&[2, 3, 4, 5, 2, 1]);
         assert_covers_all_pairs(&[6, 4, 8, 2, 3]);
     }
 
     #[test]
-    fn is_deterministic() {
+    fn it_should_generate_far_fewer_rows_than_the_exhaustive_cross_product() {
+        let counts = [4, 4, 4, 4, 4, 4];
+        let rows = pairwise(&counts);
+        let exhaustive: usize = counts.iter().product();
+        // Pairwise should be a tiny fraction of the full 4^6 = 4096 cross product.
+        assert!(
+            rows.len() < exhaustive / 10,
+            "expected a compact array, got {} rows vs {exhaustive} exhaustive",
+            rows.len(),
+        );
+    }
+
+    #[test]
+    fn it_should_produce_the_same_rows_for_the_same_input_on_repeated_calls() {
+        assert_eq!(pairwise(&[3, 4, 2, 5]), pairwise(&[3, 4, 2, 5]));
         assert_eq!(pairwise(&[6, 6, 6]), pairwise(&[6, 6, 6]));
     }
 }

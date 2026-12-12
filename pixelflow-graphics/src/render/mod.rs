@@ -9,9 +9,7 @@ pub mod renderer;
 pub mod scene;
 
 #[cfg(test)]
-mod pict; // PICT-style pairwise covering-array generator (POC)
-#[cfg(test)]
-mod pict_color_tests; // Pairwise color/pixel testing built on `pict`
+mod pict_color_tests; // Pairwise color/pixel testing built on `pixelflow-pict`
 
 pub use color::{AttrFlags, Bgra8, CocoaPixel, Color, NamedColor, Rgba8, WebPixel, X11Pixel};
 pub use frame::Frame;

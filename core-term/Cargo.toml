@@ -51,6 +51,7 @@ default-features = false
 pkg-config = "0.3"
 
 [dev-dependencies]
+pixelflow-pict = { path = "../pixelflow-pict" }
 test-log = "0.2"
 rexpect = "0.6"
 criterion = "0.5"
