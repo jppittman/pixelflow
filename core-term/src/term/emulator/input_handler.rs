@@ -76,7 +76,7 @@ pub(super) fn process_user_input_action(
         }
         UserInputAction::RequestToggleFullscreen => Some(EmulatorAction::ToggleFullscreen),
         UserInputAction::InitiateCopy => handle_initiate_copy(emulator),
-        UserInputAction::PasteText(text_to_paste) => handle_paste_text(emulator, &text_to_paste),
+        UserInputAction::PasteText(text_to_paste) => handle_paste_text(emulator, text_to_paste),
         UserInputAction::RequestQuit => Some(EmulatorAction::Quit),
         UserInputAction::RequestZoomIn => zoom(emulator, Zoom::In),
         UserInputAction::RequestZoomOut => zoom(emulator, Zoom::Out),
@@ -210,15 +210,15 @@ fn append_sanitized_bracketed_paste(out: &mut Vec<u8>, text: &str) {
 /// (DEC mode 2004) so it can tell a paste from typing.
 fn handle_paste_text(
     emulator: &mut TerminalEmulator,
-    text_to_paste: &str,
+    text_to_paste: String,
 ) -> Option<EmulatorAction> {
     if !emulator.dec_modes.bracketed_paste_mode {
-        return Some(EmulatorAction::WritePty(text_to_paste.as_bytes().to_vec()));
+        return Some(EmulatorAction::WritePty(text_to_paste.into_bytes()));
     }
     let capacity = BRACKETED_PASTE_START.len() + text_to_paste.len() + BRACKETED_PASTE_END.len();
     let mut pasted_bytes = Vec::with_capacity(capacity);
     pasted_bytes.extend_from_slice(BRACKETED_PASTE_START);
-    append_sanitized_bracketed_paste(&mut pasted_bytes, text_to_paste);
+    append_sanitized_bracketed_paste(&mut pasted_bytes, &text_to_paste);
     pasted_bytes.extend_from_slice(BRACKETED_PASTE_END);
     Some(EmulatorAction::WritePty(pasted_bytes))
 }
