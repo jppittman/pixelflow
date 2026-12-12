@@ -1,8 +1,7 @@
 pub use crate::api::private::WindowId;
 use crate::api::public::{CursorIcon, WindowDescriptor};
 use crate::input::{KeySymbol, Modifiers, MouseButton, Selection};
-use crate::pixel::PlatformPixel;
-use pixelflow_graphics::render::Frame;
+use crate::pixel::PlatformFrame;
 
 /// A frame buffer together with everything needed to identify it.
 ///
@@ -15,7 +14,7 @@ pub struct Window {
     /// Platform-assigned window identifier.
     pub id: WindowId,
     /// Current frame buffer for rendering.
-    pub frame: Frame<PlatformPixel>,
+    pub frame: PlatformFrame,
     /// Width in physical pixels.
     pub width_px: u32,
     /// Height in physical pixels.
@@ -36,7 +35,7 @@ impl Window {
     /// is what stops the metadata from being stashed in the coordinator in between, which is the
     /// field `pending_render` used to be (§7.1 of the migration doc).
     #[must_use]
-    pub fn tear(self) -> (Frame<PlatformPixel>, WindowMeta) {
+    pub fn tear(self) -> (PlatformFrame, WindowMeta) {
         let Window {
             id,
             frame,
@@ -59,7 +58,7 @@ impl Window {
 
     /// The inverse of [`tear`](Self::tear).
     #[must_use]
-    pub fn rejoin(frame: Frame<PlatformPixel>, meta: WindowMeta) -> Self {
+    pub fn rejoin(frame: PlatformFrame, meta: WindowMeta) -> Self {
         Self {
             id: meta.id,
             frame,
