@@ -53,6 +53,14 @@ jobs:
       - name: Install X11 dependencies (Linux)
         if: runner.os == 'Linux' && matrix.test-suite == 'other-crates'
         run: |
+          # The runner image ships third-party apt sources this project does
+          # not use. A stale index on one of them fails `apt-get update` with
+          # exit 100 and takes the whole job with it before anything builds —
+          # which is what every job on rust.yaml did on 2026-09-09, on a
+          # Chrome repo hash mismatch. We need Ubuntu's own X11 dev packages
+          # and nothing else, so drop the rest rather than depend on them.
+          sudo rm -f /etc/apt/sources.list.d/google-chrome.list \
+                     /etc/apt/sources.list.d/microsoft-prod.list
           sudo apt-get update
           sudo apt-get install -y libx11-dev libxcursor-dev libxrandr-dev libxi-dev
 
@@ -80,7 +88,7 @@ jobs:
       # stability, not compilation.
       - name: Build tests
         shell: bash
-        run: cargo nextest run ${{ matrix.cargo-args }} --no-run
+        run: cargo nextest run ${{ matrix.cargo-args }} --all-features --no-run
 
       # Run the suite 5 times to separate flaky tests from broken ones:
       #   5/5 pass  -> green
@@ -102,7 +110,7 @@ jobs:
           : > failed_tests.txt
           for i in 1 2 3 4 5; do
             echo "::group::Iteration $i/5"
-            if cargo nextest run ${{ matrix.cargo-args }} --profile ci 2>&1 | tee "run_$i.log"; then
+            if cargo nextest run ${{ matrix.cargo-args }} --all-features --profile ci 2>&1 | tee "run_$i.log"; then
               PASSES=$((PASSES + 1))
             else
               # Per-test timeouts (.config/nextest.toml) surface as TIMEOUT.
@@ -129,6 +137,11 @@ jobs:
             sort -u failed_tests.txt
             echo '```'
           } > "flake-results/$SLUG.md"
+
+      # nextest does not run doctests; run them separately.
+      - name: Run doctests
+        shell: bash
+        run: cargo test ${{ matrix.cargo-args }} --all-features --doc
 
       - name: Upload flake report
         if: always()
@@ -174,6 +187,14 @@ jobs:
 
       - name: Install X11 dependencies
         run: |
+          # The runner image ships third-party apt sources this project does
+          # not use. A stale index on one of them fails `apt-get update` with
+          # exit 100 and takes the whole job with it before anything builds —
+          # which is what every job on rust.yaml did on 2026-09-09, on a
+          # Chrome repo hash mismatch. We need Ubuntu's own X11 dev packages
+          # and nothing else, so drop the rest rather than depend on them.
+          sudo rm -f /etc/apt/sources.list.d/google-chrome.list \
+                     /etc/apt/sources.list.d/microsoft-prod.list
           sudo apt-get update
           sudo apt-get install -y libx11-dev libxcursor-dev libxrandr-dev libxi-dev
 
@@ -198,10 +219,13 @@ jobs:
   # Files (or updates) a tracking issue when any suite was flaky. This job
   # must never fail the workflow: a hiccup filing an issue is not a
   # postsubmit failure and must not trigger the automatic revert. It still
-  # needs isa-matrix's result (not its artifacts -- that job produces none):
-  # isa-matrix fails the *workflow* outright on any test failure, so a flake
-  # here and an isa-matrix failure can land on the same commit, and the issue
-  # body must not claim "not reverted" when isa-matrix is exactly why it was.
+  # needs both `test`'s and `isa-matrix`'s results (not `isa-matrix`'s
+  # artifacts -- that job produces none): either a hard failure in a `test`
+  # matrix leg (build break, consistent failure, or doctest failure) or any
+  # `isa-matrix` failure fails the *workflow* outright, so a flake in one
+  # suite and a hard failure in the same or another job/leg can land on the
+  # same commit, and the issue body must not claim "not reverted" when one
+  # of those failures is exactly why it was.
   flake-report:
     name: File flake report
     runs-on: ubuntu-latest
@@ -221,6 +245,7 @@ jobs:
       - name: Create or update flake issue
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TEST_RESULT: ${{ needs.test.result }}
           ISA_MATRIX_RESULT: ${{ needs.isa-matrix.result }}
         run: |
           set -euo pipefail
@@ -235,7 +260,11 @@ jobs:
             --color "FBCA04" --description "Test failed intermittently in postsubmit" \
             --repo "${{ github.repository }}"
 
-          if [ "$ISA_MATRIX_RESULT" = "failure" ]; then
+          if [ "$TEST_RESULT" = "failure" ] && [ "$ISA_MATRIX_RESULT" = "failure" ]; then
+            DISPOSITION="Both a \`test\` job leg (consistent failure, build break, or doctest failure) and the \`isa-matrix\` job also failed on this commit, separately from the flake below. Those failures, not the flake, are what make the overall workflow conclude failure and trigger \`automatic-revert.yaml\` to propose a revert PR. Deflake or quarantine the flaky tests below regardless."
+          elif [ "$TEST_RESULT" = "failure" ]; then
+            DISPOSITION="A \`test\` job leg also failed on this commit (consistent failure, build break, or doctest failure), separately from the flake below. That failure, not the flake, is what makes the overall workflow conclude failure and triggers \`automatic-revert.yaml\` to propose a revert PR. Deflake or quarantine the flaky tests below regardless."
+          elif [ "$ISA_MATRIX_RESULT" = "failure" ]; then
             DISPOSITION="The \`isa-matrix\` job also failed on this commit, separately from the flake below (it does not retry -- any ISA-level failure is treated as a real break). That failure, not the flake, is what makes the overall workflow conclude failure and triggers \`automatic-revert.yaml\` to propose a revert PR. Deflake or quarantine the flaky tests below regardless."
           else
             DISPOSITION="A flaky suite passed some of its 5 postsubmit iterations and failed others, so the commit was **not** reverted. Deflake or quarantine the tests below."
