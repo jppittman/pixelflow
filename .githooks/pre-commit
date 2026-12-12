@@ -1,7 +1,10 @@
-#!/bin/bash
-# Pre-commit hook: regenerate docs TOC if docs exist
+#!/usr/bin/env bash
+# Pre-commit hook: delegate to the declarative pre-commit framework
+set -euo pipefail
 
-if [ -d "${CARGO_TARGET_DIR:-target.noindex}/doc" ]; then
-    ./scripts/gen-docs-toc.sh >/dev/null 2>&1
-    git add .claude/DOCS_TOC.md 2>/dev/null || true
+if ! command -v pre-commit >/dev/null; then
+    echo "ERROR: pre-commit is not installed. Install it via 'uv tool install pre-commit', 'pipx install pre-commit', or 'brew install pre-commit'." >&2
+    exit 1
 fi
+
+exec pre-commit run

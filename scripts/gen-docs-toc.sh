@@ -3,13 +3,18 @@
 # Output goes to .claude/DOCS_TOC.md for AI context
 
 set -e
-DOC_ROOT="${1:-target/doc}"
+DOC_ROOT="${1:-${CARGO_TARGET_DIR:-target.noindex}/doc}"
 OUTPUT="${2:-.claude/DOCS_TOC.md}"
 
 # Build docs if they don't exist
 if [ ! -d "$DOC_ROOT" ]; then
-    echo "Docs not found, running cargo doc --no-deps..."
+    echo "Docs not found at $DOC_ROOT, running cargo doc --no-deps..."
     cargo doc --no-deps --quiet
+fi
+
+if [ ! -d "$DOC_ROOT" ]; then
+    echo "ERROR: Documentation directory not found: $DOC_ROOT" >&2
+    exit 1
 fi
 
 mkdir -p "$(dirname "$OUTPUT")"

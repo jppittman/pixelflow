@@ -148,6 +148,26 @@ cargo bench -p actor-scheduler
 Platform packages for Linux builds include X11, Xft, Fontconfig, FreeType, and xkbcommon
 development headers.
 
+### Local pre-commit checks
+
+Install [`pre-commit`](https://pre-commit.com/) using `uv`, `pipx`, or Homebrew:
+
+```bash
+uv tool install pre-commit   # or: pipx install pre-commit / brew install pre-commit
+```
+
+Activate the Git pre-commit hook on a fresh clone (leaves Git LFS hooks untouched):
+
+```bash
+pre-commit install
+```
+
+Run formatting and all fast static checks across the entire repository before opening a PR:
+
+```bash
+pre-commit run --all-files
+```
+
 ## Documentation status
 
 [docs/README.md](docs/README.md) classifies documents as current architecture, plan of
