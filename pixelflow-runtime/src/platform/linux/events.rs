@@ -209,7 +209,11 @@ fn x11_button_to_mouse_button(button: u32) -> MouseButton {
         1 => MouseButton::Left,
         2 => MouseButton::Middle,
         3 => MouseButton::Right,
-        other => MouseButton::Other(other as u8),
+        other => {
+            let n = u8::try_from(other)
+                .unwrap_or_else(|_| panic!("X11 mouse button {other} exceeds u8::MAX"));
+            MouseButton::Other(n)
+        }
     }
 }
 
@@ -506,5 +510,11 @@ mod tests {
 
             assert!(handle_button_release(e, WindowId::PRIMARY, 0).is_none());
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds u8::MAX")]
+    fn x11_button_above_u8_max_panics() {
+        let _ = x11_button_to_mouse_button(256);
     }
 }

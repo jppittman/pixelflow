@@ -43,10 +43,10 @@ pub(crate) fn encode_mouse_event(
     }
 
     if modes.mouse_sgr_mode {
-        let button_code = sgr_button_code(params.kind);
+        let button_code = sgr_button_code(params.kind)?;
         Some(encode_sgr(button_code, params.col, params.row, params.kind))
     } else {
-        let button_code = legacy_button_code(params.kind);
+        let button_code = legacy_button_code(params.kind)?;
         encode_legacy(button_code, params.col, params.row)
     }
 }
@@ -75,22 +75,18 @@ fn should_report(modes: &DecPrivateModes, kind: MouseEventKind) -> bool {
 
 /// Map a button to its base code for the xterm protocol.
 ///
-/// Base codes: 0=left, 1=middle, 2=right, 64=scroll_up, 65=scroll_down.
-fn button_base_code(button: MouseButton) -> u8 {
+/// Base codes: 0=left, 1=middle, 2=right, 64=scroll_up, 65=scroll_down,
+/// 128..=131=X11 extra buttons 8..=11 (e.g. 8=back, 9=forward).
+/// Returns `None` for `Other(n)` values outside xterm's encodable range `8..=11`.
+fn button_base_code(button: MouseButton) -> Option<u8> {
     match button {
-        MouseButton::Left => 0,
-        MouseButton::Middle => 1,
-        MouseButton::Right => 2,
-        MouseButton::ScrollUp => 64,
-        MouseButton::ScrollDown => 65,
-        MouseButton::Other(n) => {
-            // Buttons 4+ map to codes 128+
-            if n >= 4 {
-                128 + n - 4
-            } else {
-                n
-            }
-        }
+        MouseButton::Left => Some(0),
+        MouseButton::Middle => Some(1),
+        MouseButton::Right => Some(2),
+        MouseButton::ScrollUp => Some(64),
+        MouseButton::ScrollDown => Some(65),
+        MouseButton::Other(n @ 8..=11) => Some(128 + (n - 8)),
+        MouseButton::Other(_) => None,
     }
 }
 
@@ -100,11 +96,11 @@ fn button_base_code(button: MouseButton) -> u8 {
 /// so the button code always carries the actual button identity.
 /// Motion events add 32 to the code; hover motion with no button held emits
 /// code 35 (button 3 "none" + 32 motion).
-fn sgr_button_code(kind: MouseEventKind) -> u8 {
+fn sgr_button_code(kind: MouseEventKind) -> Option<u8> {
     match kind {
         MouseEventKind::Press(button) | MouseEventKind::Release(button) => button_base_code(button),
-        MouseEventKind::Motion(Some(button)) => button_base_code(button) + 32,
-        MouseEventKind::Motion(None) => 35,
+        MouseEventKind::Motion(Some(button)) => button_base_code(button).map(|base| base + 32),
+        MouseEventKind::Motion(None) => Some(35),
     }
 }
 
@@ -113,12 +109,15 @@ fn sgr_button_code(kind: MouseEventKind) -> u8 {
 /// In legacy mode, release events use code 3 (no button identity) because
 /// the protocol has no other way to signal a release. Motion events add 32;
 /// hover motion with no button held emits code 35.
-fn legacy_button_code(kind: MouseEventKind) -> u8 {
+fn legacy_button_code(kind: MouseEventKind) -> Option<u8> {
     match kind {
         MouseEventKind::Press(button) => button_base_code(button),
-        MouseEventKind::Release(_) => 3,
-        MouseEventKind::Motion(Some(button)) => button_base_code(button) + 32,
-        MouseEventKind::Motion(None) => 35,
+        MouseEventKind::Release(button) => {
+            button_base_code(button)?;
+            Some(3)
+        }
+        MouseEventKind::Motion(Some(button)) => button_base_code(button).map(|base| base + 32),
+        MouseEventKind::Motion(None) => Some(35),
     }
 }
 
@@ -587,44 +586,55 @@ mod tests {
     }
 
     #[test]
-    fn it_should_use_the_raw_button_number_for_other_buttons_below_four() {
+    fn it_should_map_x11_extra_buttons_8_through_11_to_xterm_codes_128_through_131() {
         let modes = modes_with_sgr();
-        let result = encode_mouse_event(
-            &modes,
-            MouseEncodingParams {
-                col: 0,
-                row: 0,
-                kind: MouseEventKind::Press(MouseButton::Other(3)),
-            },
-        )
-        .unwrap();
-        assert_eq!(result, b"\x1b[<3;1;1M");
+        for (x11_button, expected_code) in [(8, 128), (9, 129), (10, 130), (11, 131)] {
+            let result = encode_mouse_event(
+                &modes,
+                MouseEncodingParams {
+                    col: 0,
+                    row: 0,
+                    kind: MouseEventKind::Press(MouseButton::Other(x11_button)),
+                },
+            )
+            .unwrap();
+            assert_eq!(result, format!("\x1b[<{expected_code};1;1M").as_bytes());
+        }
     }
 
     #[test]
-    fn it_should_map_other_buttons_at_or_above_four_using_128_plus_n_minus_4() {
-        let modes = modes_with_sgr();
-        let boundary = encode_mouse_event(
-            &modes,
-            MouseEncodingParams {
-                col: 0,
-                row: 0,
-                kind: MouseEventKind::Press(MouseButton::Other(4)),
-            },
-        )
-        .unwrap();
-        assert_eq!(boundary, b"\x1b[<128;1;1M");
-
-        let above = encode_mouse_event(
-            &modes,
-            MouseEncodingParams {
-                col: 0,
-                row: 0,
-                kind: MouseEventKind::Press(MouseButton::Other(8)),
-            },
-        )
-        .unwrap();
-        assert_eq!(above, b"\x1b[<132;1;1M");
+    fn it_should_return_none_for_other_buttons_outside_xterm_range_8_through_11() {
+        let sgr = modes_with_sgr();
+        let legacy = modes_with_vt200();
+        for n in [0, 3, 4, 7, 12, 255] {
+            for kind in [
+                MouseEventKind::Press(MouseButton::Other(n)),
+                MouseEventKind::Release(MouseButton::Other(n)),
+            ] {
+                assert_eq!(
+                    encode_mouse_event(
+                        &sgr,
+                        MouseEncodingParams {
+                            col: 0,
+                            row: 0,
+                            kind
+                        }
+                    ),
+                    None
+                );
+                assert_eq!(
+                    encode_mouse_event(
+                        &legacy,
+                        MouseEncodingParams {
+                            col: 0,
+                            row: 0,
+                            kind
+                        }
+                    ),
+                    None
+                );
+            }
+        }
     }
 
     #[test]
