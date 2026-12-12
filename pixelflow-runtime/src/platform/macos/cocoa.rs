@@ -14,18 +14,30 @@ use std::ffi::c_void;
 
 // --- Helpers ---
 
-/// Convert Rust string to NSString id.
-/// Note: This returns an autoreleased object usually, or we manage it?
-/// For simplicity, we create a new NSString that we must release if we own it,
-/// or we just use it as a temporary argument.
-/// Since `objc_msgSend` arguments are just pointers, we can return the Id.
+/// Foundation's `NSUTF8StringEncoding`.
+const NS_UTF8_STRING_ENCODING: usize = 4;
+
+/// Convert Rust string to an owned (+1) NSString id using its exact UTF-8 byte slice.
+///
+/// # Panics
+/// Panics if `NSString` allocation or UTF-8 initialization returns nil.
 pub fn make_nsstring(s: &str) -> Id {
     unsafe {
         let cls = sys::class(b"NSString\0");
         let alloc: Id = sys::send(cls, sys::sel(b"alloc\0"));
-        // initWithUTF8String:
-        let s_ptr = std::ffi::CString::new(s).unwrap();
-        sys::send_1(alloc, sys::sel(b"initWithUTF8String:\0"), s_ptr.as_ptr())
+        assert!(!alloc.is_null(), "NSString alloc returned nil");
+        let ns_str = sys::send_3::<Id, *const c_void, usize, usize>(
+            alloc,
+            sys::sel(b"initWithBytes:length:encoding:\0"),
+            s.as_ptr().cast::<c_void>(),
+            s.len(),
+            NS_UTF8_STRING_ENCODING,
+        );
+        assert!(
+            !ns_str.is_null(),
+            "NSString initWithBytes:length:encoding: returned nil for valid UTF-8"
+        );
+        ns_str
     }
 }
 
@@ -382,5 +394,40 @@ pub mod event_type {
                 | LEFT_MOUSE_DRAGGED
                 | RIGHT_MOUSE_DRAGGED
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn make_nsstring_handles_interior_nul_without_panicking() {
+        let ns_str = make_nsstring("a\0b");
+        assert!(!ns_str.is_null());
+        unsafe {
+            let length: usize = sys::send(ns_str, sys::sel(b"length\0"));
+            assert_eq!(length, 3);
+            let sel = sys::sel(b"characterAtIndex:\0");
+            let chars: [u16; 3] = [
+                sys::send_1(ns_str, sel, 0usize),
+                sys::send_1(ns_str, sel, 1usize),
+                sys::send_1(ns_str, sel, 2usize),
+            ];
+            assert_eq!(chars, [u16::from(b'a'), 0, u16::from(b'b')]);
+            sys::send::<()>(ns_str, sys::sel(b"release\0"));
+        }
+    }
+
+    #[test]
+    fn make_nsstring_handles_empty_and_multibyte_utf8() {
+        for input in ["", "héllo 🚀"] {
+            let ns_str = make_nsstring(input);
+            assert!(!ns_str.is_null());
+            assert_eq!(nsstring_to_string(ns_str), input);
+            unsafe {
+                sys::send::<()>(ns_str, sys::sel(b"release\0"));
+            }
+        }
     }
 }
