@@ -225,14 +225,19 @@ mod tests {
         assert_eq!(pearson(&[], &[]), None);
         assert_eq!(pearson(&[1.0], &[2.0]), None);
         assert_eq!(pearson(&[1.0, 1.0], &[2.0, 3.0]), None);
+        assert_eq!(pearson(&[2.0, 3.0], &[1.0, 1.0]), None);
         assert!((pearson(&[1.0, 2.0, 3.0], &[2.0, 4.0, 6.0]).unwrap() - 1.0).abs() < 1e-12);
 
         assert_eq!(spearman(&[], &[]), None);
         assert_eq!(spearman(&[1.0], &[2.0]), None);
         assert_eq!(spearman(&[5.0, 5.0, 5.0], &[1.0, 2.0, 3.0]), None);
-        // Monotonic with ties
+        assert_eq!(spearman(&[1.0, 2.0, 3.0], &[5.0, 5.0, 5.0]), None);
+        // Monotonic with identical tie pattern
         let r = spearman(&[1.0, 2.0, 2.0, 4.0], &[10.0, 20.0, 20.0, 40.0]).unwrap();
         assert!((r - 1.0).abs() < 1e-12);
+        // Asymmetric tie: ranks [1, 2.5, 2.5, 4] vs [1, 2, 3, 4] => sqrt(4.5 / 5.0) = sqrt(0.9)
+        let r_asym = spearman(&[1.0, 2.0, 2.0, 4.0], &[1.0, 2.0, 3.0, 4.0]).unwrap();
+        assert!((r_asym - 0.9_f64.sqrt()).abs() < 1e-12);
     }
 
     #[test]
