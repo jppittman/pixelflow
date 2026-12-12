@@ -44,7 +44,9 @@ impl Id {
         if ptr.is_null() {
             None
         } else {
-            let _: () = msg_send_void(ptr, selector("retain"));
+            unsafe {
+                let _: () = msg_send_void(ptr, selector("retain"));
+            }
             Some(Self(ptr))
         }
     }
@@ -118,7 +120,7 @@ impl NSSize {
 // --- FFI ---
 
 #[link(name = "objc")]
-extern "C" {
+unsafe extern "C" {
     pub fn objc_getClass(name: *const c_char) -> Class;
     pub fn sel_registerName(name: *const c_char) -> SEL;
 
@@ -185,40 +187,53 @@ macro_rules! msg_send {
 // Typed wrappers for common return types to keep unsafe blocks cleaner.
 
 pub unsafe fn msg_send_void(obj: id, sel: SEL) {
-    let fn_ptr: unsafe extern "C" fn(id, SEL) = std::mem::transmute(objc_msgSend as *const c_void);
-    fn_ptr(obj, sel);
+    unsafe {
+        let fn_ptr: unsafe extern "C" fn(id, SEL) =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        fn_ptr(obj, sel);
+    }
 }
 
 pub unsafe fn msg_send_id(obj: id, sel: SEL) -> id {
-    let fn_ptr: unsafe extern "C" fn(id, SEL) -> id =
-        std::mem::transmute(objc_msgSend as *const c_void);
-    fn_ptr(obj, sel)
+    unsafe {
+        let fn_ptr: unsafe extern "C" fn(id, SEL) -> id =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        fn_ptr(obj, sel)
+    }
 }
 
 pub unsafe fn msg_send_bool(obj: id, sel: SEL) -> BOOL {
-    let fn_ptr: unsafe extern "C" fn(id, SEL) -> BOOL =
-        std::mem::transmute(objc_msgSend as *const c_void);
-    fn_ptr(obj, sel)
+    unsafe {
+        let fn_ptr: unsafe extern "C" fn(id, SEL) -> BOOL =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        fn_ptr(obj, sel)
+    }
 }
 
 // Generic unchecked send (returns T, which defaults to id in macro usage, but here strictly generic)
 // NOT SAFE: Caller must ensure T matches ABI.
 pub unsafe fn msg_send_any<T>(obj: id, sel: SEL) -> T {
-    let fn_ptr: unsafe extern "C" fn(id, SEL) -> T =
-        std::mem::transmute(objc_msgSend as *const c_void);
-    fn_ptr(obj, sel)
+    unsafe {
+        let fn_ptr: unsafe extern "C" fn(id, SEL) -> T =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        fn_ptr(obj, sel)
+    }
 }
 
 pub unsafe fn msg_send_any_1<T, A>(obj: id, sel: SEL, arg: A) -> T {
-    let fn_ptr: unsafe extern "C" fn(id, SEL, A) -> T =
-        std::mem::transmute(objc_msgSend as *const c_void);
-    fn_ptr(obj, sel, arg)
+    unsafe {
+        let fn_ptr: unsafe extern "C" fn(id, SEL, A) -> T =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        fn_ptr(obj, sel, arg)
+    }
 }
 
 pub unsafe fn msg_send_any_2<T, A, B>(obj: id, sel: SEL, arg1: A, arg2: B) -> T {
-    let fn_ptr: unsafe extern "C" fn(id, SEL, A, B) -> T =
-        std::mem::transmute(objc_msgSend as *const c_void);
-    fn_ptr(obj, sel, arg1, arg2)
+    unsafe {
+        let fn_ptr: unsafe extern "C" fn(id, SEL, A, B) -> T =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        fn_ptr(obj, sel, arg1, arg2)
+    }
 }
 
 pub unsafe fn msg_send_any_4<T, A, B, C, D>(
@@ -229,9 +244,11 @@ pub unsafe fn msg_send_any_4<T, A, B, C, D>(
     arg3: C,
     arg4: D,
 ) -> T {
-    let fn_ptr: unsafe extern "C" fn(id, SEL, A, B, C, D) -> T =
-        std::mem::transmute(objc_msgSend as *const c_void);
-    fn_ptr(obj, sel, arg1, arg2, arg3, arg4)
+    unsafe {
+        let fn_ptr: unsafe extern "C" fn(id, SEL, A, B, C, D) -> T =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        fn_ptr(obj, sel, arg1, arg2, arg3, arg4)
+    }
 }
 
 pub unsafe fn nsstring_to_string(ns_str: id) -> Option<String> {
@@ -239,24 +256,24 @@ pub unsafe fn nsstring_to_string(ns_str: id) -> Option<String> {
         return None;
     }
     let utf8_sel = selector("UTF8String");
-    let utf8: *const c_char = msg_send_any(ns_str, utf8_sel);
+    let utf8: *const c_char = unsafe { msg_send_any(ns_str, utf8_sel) };
     if utf8.is_null() {
         return None;
     }
-    let c_str = std::ffi::CStr::from_ptr(utf8);
+    let c_str = unsafe { std::ffi::CStr::from_ptr(utf8) };
     Some(c_str.to_string_lossy().into_owned())
 }
 
 pub unsafe fn string_to_nsstring(s: &str) -> Id {
     let cls = class("NSString");
     let alloc = selector("alloc");
-    let alloc_obj: id = msg_send_id(cls, alloc);
+    let alloc_obj: id = unsafe { msg_send_id(cls, alloc) };
 
     let init = selector("initWithUTF8String:");
     let c_str = std::ffi::CString::new(s).unwrap();
-    let obj: id = msg_send_any_1(alloc_obj, init, c_str.as_ptr());
+    let obj: id = unsafe { msg_send_any_1(alloc_obj, init, c_str.as_ptr()) };
 
     // Id::from_raw assumes already retained? No, alloc+init returns retained (ownership +1).
     // Id::from_raw assumes we take ownership. Yes.
-    Id::from_raw(obj).unwrap()
+    unsafe { Id::from_raw(obj) }.unwrap()
 }

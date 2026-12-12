@@ -271,8 +271,8 @@ impl AnsiLexer {
                     // was not a valid continuation for what was in the buffer.
                     // Utf8Decoder has reset.
                     emit(AnsiToken::Print(REPLACEMENT_CHARACTER)); // For the broken sequence
-                                                                   // Now, reprocess `byte` from a ground state.
-                                                                   // process_byte_as_new_token will correctly identify it if it's C1, C0, ESC, or data.
+                    // Now, reprocess `byte` from a ground state.
+                    // process_byte_as_new_token will correctly identify it if it's C1, C0, ESC, or data.
                     self.process_byte_as_new_token(byte, emit);
                 }
                 Utf8DecodeResult::NeedsMoreBytes => {

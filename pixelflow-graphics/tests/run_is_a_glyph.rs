@@ -12,7 +12,7 @@
 //! separately by `font_rasterization_regression`'s text goldens.
 
 use pixelflow_core::{Kernel, Lattice, Manifold};
-use pixelflow_graphics::fonts::{loop_blinn, text, Contour, Font, Outline, Segment};
+use pixelflow_graphics::fonts::{Contour, Font, Outline, Segment, loop_blinn, text};
 
 const FONT_BYTES: &[u8] = include_bytes!("../assets/DejaVuSansMono-Fallback.ttf");
 

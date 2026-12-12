@@ -4,7 +4,7 @@
 
 use core_term::ansi::{AnsiCommand, AnsiParser, AnsiProcessor, AnsiSink};
 use core_term::term::{EmulatorInput, TerminalEmulator};
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
 
 /// Pure ASCII text - fast path
 fn ascii_text(size: usize) -> Vec<u8> {

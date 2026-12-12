@@ -88,7 +88,7 @@ impl MTLRegion {
 // --- Raw FFI ---
 
 #[link(name = "Cocoa", kind = "framework")]
-extern "C" {
+unsafe extern "C" {
     pub fn objc_getClass(name: *const u8) -> Class;
     pub fn sel_registerName(name: *const u8) -> Sel;
     pub fn objc_msgSend(self_: Id, op: Sel, ...) -> Id;
@@ -109,14 +109,14 @@ pub type DispatchFunction = extern "C" fn(Id);
 // `dispatch_get_main_queue()` is a header-only `dispatch/queue.h` inline that
 // just takes the address of this global — it is not itself an exported
 // function symbol, so we bind the global directly instead.
-extern "C" {
+unsafe extern "C" {
     static _dispatch_main_q: c_void;
     pub fn dispatch_async_f(queue: DispatchQueue, context: Id, work: DispatchFunction);
 }
 
 #[inline(always)]
 pub unsafe fn dispatch_get_main_queue() -> DispatchQueue {
-    std::ptr::addr_of!(_dispatch_main_q) as DispatchQueue
+    unsafe { std::ptr::addr_of!(_dispatch_main_q) as DispatchQueue }
 }
 
 // --- Inline Helpers ---
@@ -125,52 +125,62 @@ pub unsafe fn dispatch_get_main_queue() -> DispatchQueue {
 /// Use `b"ClassName\0"` for zero allocation.
 #[inline(always)]
 pub unsafe fn class(name: &[u8]) -> Class {
-    objc_getClass(name.as_ptr())
+    unsafe { objc_getClass(name.as_ptr()) }
 }
 
 /// Get a selector by name.
 /// Use `b"selectorName\0"` for zero allocation.
 #[inline(always)]
 pub unsafe fn sel(name: &[u8]) -> Sel {
-    sel_registerName(name.as_ptr())
+    unsafe { sel_registerName(name.as_ptr()) }
 }
 
 /// Message Send (0 args, return R)
 #[inline(always)]
 pub unsafe fn send<R>(obj: Id, sel: Sel) -> R {
-    let fn_ptr: unsafe extern "C" fn(Id, Sel) -> R =
-        std::mem::transmute(objc_msgSend as *const c_void);
-    fn_ptr(obj, sel)
+    unsafe {
+        let fn_ptr: unsafe extern "C" fn(Id, Sel) -> R =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        fn_ptr(obj, sel)
+    }
 }
 
 /// Message Send (1 arg)
 #[inline(always)]
 pub unsafe fn send_1<R, A>(obj: Id, sel: Sel, a: A) -> R {
-    let fn_ptr: unsafe extern "C" fn(Id, Sel, A) -> R =
-        std::mem::transmute(objc_msgSend as *const c_void);
-    fn_ptr(obj, sel, a)
+    unsafe {
+        let fn_ptr: unsafe extern "C" fn(Id, Sel, A) -> R =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        fn_ptr(obj, sel, a)
+    }
 }
 
 /// Message Send (2 args)
 #[inline(always)]
 pub unsafe fn send_2<R, A, B>(obj: Id, sel: Sel, a: A, b: B) -> R {
-    let fn_ptr: unsafe extern "C" fn(Id, Sel, A, B) -> R =
-        std::mem::transmute(objc_msgSend as *const c_void);
-    fn_ptr(obj, sel, a, b)
+    unsafe {
+        let fn_ptr: unsafe extern "C" fn(Id, Sel, A, B) -> R =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        fn_ptr(obj, sel, a, b)
+    }
 }
 
 /// Message Send (3 args)
 #[inline(always)]
 pub unsafe fn send_3<R, A, B, C>(obj: Id, sel: Sel, a: A, b: B, c: C) -> R {
-    let fn_ptr: unsafe extern "C" fn(Id, Sel, A, B, C) -> R =
-        std::mem::transmute(objc_msgSend as *const c_void);
-    fn_ptr(obj, sel, a, b, c)
+    unsafe {
+        let fn_ptr: unsafe extern "C" fn(Id, Sel, A, B, C) -> R =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        fn_ptr(obj, sel, a, b, c)
+    }
 }
 
 /// Message Send (4 args)
 #[inline(always)]
 pub unsafe fn send_4<R, A, B, C, D>(obj: Id, sel: Sel, a: A, b: B, c: C, d: D) -> R {
-    let fn_ptr: unsafe extern "C" fn(Id, Sel, A, B, C, D) -> R =
-        std::mem::transmute(objc_msgSend as *const c_void);
-    fn_ptr(obj, sel, a, b, c, d)
+    unsafe {
+        let fn_ptr: unsafe extern "C" fn(Id, Sel, A, B, C, D) -> R =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        fn_ptr(obj, sel, a, b, c, d)
+    }
 }

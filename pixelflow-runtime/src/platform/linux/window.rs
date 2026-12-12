@@ -7,8 +7,8 @@ use crate::error::RuntimeError;
 use crate::input::Selection;
 use crate::platform::waker::X11Waker;
 use log::info;
-use pixelflow_graphics::render::color::Bgra8;
 use pixelflow_graphics::render::Frame;
+use pixelflow_graphics::render::color::Bgra8;
 use std::ffi::{CStr, CString};
 use std::mem;
 use std::os::raw::{c_char, c_int};
@@ -182,13 +182,11 @@ impl X11Window {
                 &mut value_return,
             ) == xlib::True
                 && !value_return.addr.is_null()
+                && let Ok(dpi_str) = CStr::from_ptr(value_return.addr as *const c_char).to_str()
+                && let Ok(dpi) = dpi_str.parse::<f64>()
             {
-                if let Ok(dpi_str) = CStr::from_ptr(value_return.addr as *const c_char).to_str() {
-                    if let Ok(dpi) = dpi_str.parse::<f64>() {
-                        info!("X11: Xft.dpi = {}, scale = {:.2}", dpi, dpi / 96.0);
-                        return dpi / 96.0;
-                    }
-                }
+                info!("X11: Xft.dpi = {}, scale = {:.2}", dpi, dpi / 96.0);
+                return dpi / 96.0;
             }
             1.0
         }

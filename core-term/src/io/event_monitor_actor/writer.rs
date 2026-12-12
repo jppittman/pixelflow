@@ -22,10 +22,10 @@
 //! only ever a refinement.)
 
 use super::{Directory, WriterControl, WriterManagement};
+use crate::io::Resize;
 use crate::io::event::{Event, EventFlags, EventMonitor};
 use crate::io::pty::{NixPty, PtyChannel};
 use crate::io::waker::FdWaker;
-use crate::io::Resize;
 use actor_scheduler::{
     Actor, ActorStatus, ActorTypes, HandlerError, HandlerResult, SystemStatus, TroupeActor,
 };
@@ -112,13 +112,16 @@ impl PtyWriter {
             return;
         };
         // Resize failures are non-fatal (child may have exited).
-        if let Err(e) = bound.pty.resize(resize.cols, resize.rows) {
-            warn!(
-                "Failed to resize PTY to {}x{}: {}",
-                resize.cols, resize.rows, e
-            );
-        } else {
-            debug!("PTY resized to {}x{}", resize.cols, resize.rows);
+        match bound.pty.resize(resize.cols, resize.rows) {
+            Err(e) => {
+                warn!(
+                    "Failed to resize PTY to {}x{}: {}",
+                    resize.cols, resize.rows, e
+                );
+            }
+            Ok(()) => {
+                debug!("PTY resized to {}x{}", resize.cols, resize.rows);
+            }
         }
     }
 }

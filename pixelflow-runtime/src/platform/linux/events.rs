@@ -92,8 +92,8 @@ pub fn map_event(
 }
 
 unsafe fn handle_selection_request(event: &xlib::XEvent, window: &mut super::window::X11Window) {
-    let req = event.selection_request;
-    let mut response: xlib::XSelectionEvent = std::mem::zeroed();
+    let req = unsafe { event.selection_request };
+    let mut response: xlib::XSelectionEvent = unsafe { std::mem::zeroed() };
     response.type_ = xlib::SelectionNotify;
     response.requestor = req.requestor;
     response.selection = req.selection;
@@ -113,45 +113,51 @@ unsafe fn handle_selection_request(event: &xlib::XEvent, window: &mut super::win
                 window.atoms.text,
                 window.atoms.xa_string,
             ];
-            xlib::XChangeProperty(
-                window.display,
-                req.requestor,
-                req.property,
-                xlib::XA_ATOM,
-                32,
-                xlib::PropModeReplace,
-                targets.as_ptr() as *const u8,
-                targets.len() as i32,
-            );
+            unsafe {
+                xlib::XChangeProperty(
+                    window.display,
+                    req.requestor,
+                    req.property,
+                    xlib::XA_ATOM,
+                    32,
+                    xlib::PropModeReplace,
+                    targets.as_ptr() as *const u8,
+                    targets.len() as i32,
+                );
+            }
         }
         t if t == window.atoms.utf8_string
             || t == window.atoms.text
             || t == window.atoms.xa_string =>
         {
             let data = offered.unwrap_or_default().as_bytes();
-            xlib::XChangeProperty(
-                window.display,
-                req.requestor,
-                req.property,
-                req.target,
-                8,
-                xlib::PropModeReplace,
-                data.as_ptr(),
-                data.len() as i32,
-            );
+            unsafe {
+                xlib::XChangeProperty(
+                    window.display,
+                    req.requestor,
+                    req.property,
+                    req.target,
+                    8,
+                    xlib::PropModeReplace,
+                    data.as_ptr(),
+                    data.len() as i32,
+                );
+            }
         }
         _ => {
             response.property = 0; // Reject
         }
     }
-    xlib::XSendEvent(
-        window.display,
-        req.requestor,
-        xlib::False,
-        0,
-        &mut response as *mut _ as *mut xlib::XEvent,
-    );
-    xlib::XFlush(window.display);
+    unsafe {
+        xlib::XSendEvent(
+            window.display,
+            req.requestor,
+            xlib::False,
+            0,
+            &mut response as *mut _ as *mut xlib::XEvent,
+        );
+        xlib::XFlush(window.display);
+    }
 }
 
 /// Answers a `request_paste`. The server sends exactly one `SelectionNotify`
@@ -162,7 +168,7 @@ unsafe fn handle_selection_notify(
     event: &xlib::XEvent,
     window: &mut super::window::X11Window,
 ) -> Option<DisplayEvent> {
-    let sel = event.selection;
+    let sel = unsafe { event.selection };
     let selection = window.selection_named(sel.selection)?;
     if sel.property == 0 {
         return Some(DisplayEvent::PasteData {
@@ -177,20 +183,22 @@ unsafe fn handle_selection_notify(
     let mut bytes_after = 0;
     let mut prop_ret: *mut u8 = ptr::null_mut();
 
-    xlib::XGetWindowProperty(
-        window.display,
-        sel.requestor,
-        sel.property,
-        0,
-        i64::MAX / 4,
-        xlib::True,
-        xlib::AnyPropertyType as u64,
-        &mut type_ret,
-        &mut format_ret,
-        &mut nitems,
-        &mut bytes_after,
-        &mut prop_ret,
-    );
+    unsafe {
+        xlib::XGetWindowProperty(
+            window.display,
+            sel.requestor,
+            sel.property,
+            0,
+            i64::MAX / 4,
+            xlib::True,
+            xlib::AnyPropertyType as u64,
+            &mut type_ret,
+            &mut format_ret,
+            &mut nitems,
+            &mut bytes_after,
+            &mut prop_ret,
+        );
+    }
 
     if prop_ret.is_null() {
         return Some(DisplayEvent::PasteData {
@@ -198,9 +206,11 @@ unsafe fn handle_selection_notify(
             text: String::new(),
         });
     }
-    let data = std::slice::from_raw_parts(prop_ret, nitems as usize);
+    let data = unsafe { std::slice::from_raw_parts(prop_ret, nitems as usize) };
     let text = String::from_utf8_lossy(data).to_string();
-    xlib::XFree(prop_ret as *mut std::ffi::c_void);
+    unsafe {
+        xlib::XFree(prop_ret as *mut std::ffi::c_void);
+    }
     Some(DisplayEvent::PasteData { selection, text })
 }
 

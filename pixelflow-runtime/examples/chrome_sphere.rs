@@ -17,8 +17,8 @@ use std::time::Instant;
 use pixelflow_core::Kernel;
 use pixelflow_graphics::render::color::PlatformPixel;
 use pixelflow_graphics::render::frame::Frame;
-use pixelflow_graphics::render::scene::{compile_platform_packed, Scene};
-use pixelflow_graphics::scene3d::{checker, sky, Plane, Ray, Rgba, Sphere};
+use pixelflow_graphics::render::scene::{Scene, compile_platform_packed};
+use pixelflow_graphics::scene3d::{Plane, Ray, Rgba, Sphere, checker, sky};
 
 const W: usize = 1920;
 const H: usize = 1080;

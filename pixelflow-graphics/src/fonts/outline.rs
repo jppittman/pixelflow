@@ -413,10 +413,11 @@ mod tests {
         ])
         .expect("four points make a contour");
         assert_eq!(c.segments().len(), 4);
-        assert!(c
-            .segments()
-            .iter()
-            .all(|s| matches!(s, Segment::Line { .. })));
+        assert!(
+            c.segments()
+                .iter()
+                .all(|s| matches!(s, Segment::Line { .. }))
+        );
         assert_closed(&c);
     }
 
@@ -432,10 +433,11 @@ mod tests {
         ])
         .expect("four points make a contour");
         assert_eq!(c.segments().len(), 4);
-        assert!(c
-            .segments()
-            .iter()
-            .all(|s| matches!(s, Segment::Quad { .. })));
+        assert!(
+            c.segments()
+                .iter()
+                .all(|s| matches!(s, Segment::Quad { .. }))
+        );
         assert_eq!(c.segments()[0].from(), [1.0, 0.5]);
         assert_closed(&c);
     }

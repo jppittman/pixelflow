@@ -22,7 +22,11 @@ impl AnsiSink for Emulator<'_> {
 fn clear_command_emits_an_erase_sequence_when_parent_term_is_dumb() {
     // App launchers can supply TERM=dumb. CoreTerm must advertise its own
     // capabilities to the child instead of inheriting the launcher's terminal.
-    std::env::set_var("TERM", "dumb");
+    // SAFETY: This integration test is the sole test in its binary and runs
+    // before spawning any child process or background threads.
+    unsafe {
+        std::env::set_var("TERM", "dumb");
+    }
 
     let config = PtyConfig {
         command_executable: "clear",

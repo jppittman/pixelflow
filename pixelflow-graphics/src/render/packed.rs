@@ -266,8 +266,8 @@ mod tests {
     use super::*;
     use crate::test_support::program_digest;
     use pixelflow_core::Lattice;
-    use pixelflow_ir::arena::{ExprArena, ExprId, ExprNode};
     use pixelflow_ir::OpKind;
+    use pixelflow_ir::arena::{ExprArena, ExprId, ExprNode};
     use pixelflow_search::runtime::optimize_runtime_arena;
 
     const RGBA: [u32; 4] = [0, 8, 16, 24];
@@ -519,7 +519,7 @@ mod tests {
 
     /// The floor checker under the sky: what one ray sees of the world.
     fn world(ray: &crate::scene3d::Ray) -> Rgba {
-        use crate::scene3d::{checker, sky, Plane};
+        use crate::scene3d::{Plane, checker, sky};
         let floor = Plane::at_height(Kernel::constant(-1.0)).hit(ray);
         floor.select(
             &checker(&floor.point()[0], &floor.point()[2], &floor.footprint()),

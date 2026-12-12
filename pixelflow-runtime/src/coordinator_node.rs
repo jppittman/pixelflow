@@ -39,7 +39,7 @@ use crate::display::messages::{DisplayControl, DisplayData, DisplayMgmt, Window,
 use crate::platform::PlatformPixel;
 use crate::render_coordinator::{Completed, RenderCoordinator, Step};
 use crate::vsync_actor::RenderedResponse;
-use actor_scheduler::mealy::{all, send_port, Flush, Transducer, Wiring};
+use actor_scheduler::mealy::{Flush, Transducer, Wiring, all, send_port};
 use actor_scheduler::{ActorHandle, GreenSender, HandlerError, Message};
 use pixelflow_graphics::render::renderer::{RenderRequest, RenderResponse, RendererHandle};
 use std::time::{Duration, Instant};
@@ -410,12 +410,12 @@ mod node_tests {
     use crate::display::messages::Surface;
     use crate::display::window_keeper::{Presented, WindowKeeper};
     use actor_scheduler::mealy::{Lanes, NoLane, Node, Step as NodeStep};
-    use actor_scheduler::spsc::{spsc_channel, SpscReceiver, SpscSender};
+    use actor_scheduler::spsc::{SpscReceiver, SpscSender, spsc_channel};
     use actor_scheduler::{
         Actor, ActorScheduler, ActorStatus, HandlerResult, SchedulerParams, SystemStatus,
     };
-    use pixelflow_graphics::render::renderer::{RenderControl, RenderManagement};
     use pixelflow_graphics::render::Frame;
+    use pixelflow_graphics::render::renderer::{RenderControl, RenderManagement};
     use std::collections::VecDeque;
     use std::convert::Infallible;
 
