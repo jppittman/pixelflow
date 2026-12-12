@@ -240,6 +240,36 @@ generation wherever it is.
   returns only after its completion event, a resize storm leaves no segments
   behind (`ipcs -m` before and after), and the no-MIT-SHM path presents.
 
+Settled by a spike against XQuartz (X.Org, MIT-SHM 1.2), 2026-12-11:
+
+- **Do not use the `x11` crate's `XShmCompletionEvent`.** It declares
+  `serial` as `c_uint` where C has `unsigned long`, so on LP64 (every target
+  we build) every later field is shifted and `shmseg` was wrong on 300 of 300
+  events. PR 2 declares its own `#[repr(C)]` struct: `type: c_int, serial:
+  c_ulong, send_event: c_int, display: *mut Display, drawable: XID,
+  major_code: c_int, minor_code: c_int, shmseg: c_ulong, offset: c_ulong`.
+  A test pins its size against the C header's.
+- **Order: attach, `XSync`, then `IPC_RMID`.** Removing the segment before
+  `XShmAttach` works on Linux and fails with `BadAccess` on macOS. Puts after
+  `IPC_RMID` work on both.
+- **`XShmAttach` reports failure asynchronously:** it returns 1, and
+  `BadAccess` arrives at the next `XSync`. The startup probe is a temporary
+  `XSetErrorHandler`, attach, `XSync`, restore. The handler is process-wide,
+  so the probe runs once, before anything else uses Xlib.
+- **One completion per put, in put order, never for a segment not in
+  flight.** The put call itself took 2–3 µs at the median. Completion came
+  about 0.5 ms later. For comparison, `XPutImage` of a 2560×1600 heap frame
+  took 6–7 ms at the median, with a max of 86 ms.
+- **Teardown:** `XShmDetach`, `XSync`, `shmdt`, clear `img->data`, `XFree`
+  the image, never `XDestroyImage`. Twenty resize cycles left no segments.
+- **Xvfb will never fall back to heap memory by itself.** Linux has no
+  practical segment size limit, so the CI job forces the no-MIT-SHM path by
+  running a second Xvfb with `-extension MIT-SHM`. (macOS's 4 MB `shmmax`
+  is irrelevant: the X11 backend is Linux-only.)
+- **Read pixels back through a `Pixmap`**, not the window: the window
+  readback differed in a 15×15 corner on XQuartz, which is the resize grip,
+  not the data.
+
 ### PR 3: macOS shows IOSurfaces
 
 - `PlatformMemory` on macOS is an `IOSurface` (`BGRA`, its own
