@@ -48,7 +48,7 @@
 //! park permit, producing at worst one spurious wake; both `wait()` and
 //! `std::thread::park`'s contract tolerate that, and the loop re-polls.
 
-use std::ops::Deref;
+use crate::cache_padded::{CACHE_LINE, CachePadded};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, Thread, ThreadId};
@@ -67,18 +67,6 @@ const ABANDONED: u32 = 1 << 4;
 /// Any bit that wakes a sleeping consumer.
 const WAKE_BITS: u32 = NOTIFIED | SHUTDOWN | ORPHANED;
 
-#[repr(align(64))]
-struct CachePadded<T>(T);
-
-impl<T> Deref for CachePadded<T> {
-    type Target = T;
-
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
 fn current_thread_id() -> ThreadId {
     thread_local! {
         static CURRENT_THREAD_ID: ThreadId = thread::current().id();
@@ -86,6 +74,12 @@ fn current_thread_id() -> ThreadId {
     CURRENT_THREAD_ID.with(|&id| id)
 }
 
+/// Shared doorbell state backing [`Ring`] and [`Doorbell`].
+///
+/// `#[repr(C)]` keeps the hot `state` word on its own [`CACHE_LINE`]-aligned
+/// cache line, separate from `ArcInner`'s refcounts ahead of it and the cold
+/// `rings` / `sleeper` metadata after it.
+#[repr(C)]
 struct Shared {
     state: CachePadded<AtomicU32>,
     /// Live [`Ring`] handles. The last one's Drop sets [`ORPHANED`].
@@ -99,6 +93,15 @@ struct Shared {
     #[cfg(test)]
     unpark_calls: AtomicUsize,
 }
+
+const _: () = {
+    assert!(align_of::<CachePadded<AtomicU32>>() == CACHE_LINE);
+    assert!(size_of::<CachePadded<AtomicU32>>() == CACHE_LINE);
+    assert!(align_of::<Shared>() == CACHE_LINE);
+    assert!(std::mem::offset_of!(Shared, state) == 0);
+    assert!(std::mem::offset_of!(Shared, rings) >= CACHE_LINE);
+    assert!(std::mem::offset_of!(Shared, sleeper) >= CACHE_LINE);
+};
 
 impl Shared {
     fn unpark_sleeper(&self) {
@@ -153,7 +156,7 @@ impl Doorbell {
     /// each additional producer.
     pub(crate) fn new() -> (Ring, Doorbell) {
         let shared = Arc::new(Shared {
-            state: CachePadded(AtomicU32::new(0)),
+            state: CachePadded::new(AtomicU32::new(0)),
             rings: AtomicUsize::new(1),
             sleeper: Mutex::new(None),
             #[cfg(test)]
@@ -605,23 +608,41 @@ mod tests {
 
     #[test]
     fn state_is_isolated_on_its_own_cache_line() {
-        assert!(std::mem::align_of::<CachePadded<AtomicU32>>() >= 64);
-        assert!(std::mem::size_of::<CachePadded<AtomicU32>>() >= 64);
+        use std::mem::{align_of, offset_of, size_of};
+
+        assert_eq!(align_of::<CachePadded<AtomicU32>>(), CACHE_LINE);
+        assert_eq!(size_of::<CachePadded<AtomicU32>>(), CACHE_LINE);
+        assert_eq!(align_of::<Shared>(), CACHE_LINE);
+
+        let state_off = offset_of!(Shared, state);
+        let rings_off = offset_of!(Shared, rings);
+        let sleeper_off = offset_of!(Shared, sleeper);
+
+        assert_eq!(state_off, 0);
+        assert_eq!(rings_off, CACHE_LINE);
+        assert!(sleeper_off >= CACHE_LINE);
 
         let (_ring, bell) = Doorbell::new();
+        let base = Arc::as_ptr(&bell.shared) as usize;
         let state_addr = (&*bell.shared.state as *const AtomicU32) as usize;
-        let rings_addr = (&bell.shared.rings as *const AtomicUsize) as usize;
-        let sleeper_addr = (&bell.shared.sleeper as *const Mutex<Option<Thread>>) as usize;
+        let rings_addr = (&raw const bell.shared.rings) as usize;
+        let sleeper_addr = (&raw const bell.shared.sleeper) as usize;
 
-        assert_eq!(state_addr % 64, 0, "state must be 64-byte aligned");
+        assert_eq!(base % CACHE_LINE, 0, "Shared must be CACHE_LINE-aligned");
+        assert_eq!(
+            state_addr % CACHE_LINE,
+            0,
+            "state must be CACHE_LINE-aligned"
+        );
+        assert_eq!(state_addr, base);
         assert_ne!(
-            state_addr / 64,
-            rings_addr / 64,
+            state_addr / CACHE_LINE,
+            rings_addr / CACHE_LINE,
             "state must not share a cache line with rings"
         );
         assert_ne!(
-            state_addr / 64,
-            sleeper_addr / 64,
+            state_addr / CACHE_LINE,
+            sleeper_addr / CACHE_LINE,
             "state must not share a cache line with sleeper"
         );
     }
