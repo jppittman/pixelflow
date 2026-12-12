@@ -24,8 +24,8 @@
 //! The buffer is handed out as an `Arc` snapshot — frames in flight keep
 //! whatever buffer they were built with.
 
-use crate::fonts::ttf::Font;
 use crate::fonts::PIXEL_CENTER;
+use crate::fonts::ttf::Font;
 use pixelflow_core::{Kernel, Lattice};
 use std::collections::HashMap;
 use std::sync::Arc;

@@ -49,11 +49,7 @@ pub fn pairwise(level_counts: &[usize]) -> Vec<Vec<usize>> {
     }
 
     let pair_key = |i: usize, a: usize, j: usize, b: usize| {
-        if i < j {
-            (i, a, j, b)
-        } else {
-            (j, b, i, a)
-        }
+        if i < j { (i, a, j, b) } else { (j, b, i, a) }
     };
 
     let mut rows: Vec<Vec<usize>> = Vec::new();

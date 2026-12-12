@@ -2,9 +2,9 @@
 //!
 //! Run with: cargo bench -p pixelflow-graphics
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use criterion::{BenchmarkId, Criterion, black_box, criterion_group, criterion_main};
 use pixelflow_core::{Kernel, Lattice, Manifold};
-use pixelflow_graphics::fonts::{text, CachedText, Font, GlyphCache};
+use pixelflow_graphics::fonts::{CachedText, Font, GlyphCache, text};
 
 const FONT_DATA: &[u8] = include_bytes!("../assets/DejaVuSansMono-Fallback.ttf");
 

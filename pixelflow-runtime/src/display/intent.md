@@ -50,6 +50,8 @@ called `frames` times.
   each for n = 1, 2, 3 (`n` distinct frames lent, then none; a waiting request granted
   on release; a resize supersedes every old frame wherever it is; n = 1 is the single
   buffer; a point-extent frame refused).
+- `tests/macos_presentation/` drives `MetalOps` and a `WindowKeeper` together against a
+  window server: three frames lent, a held frame given back once, nothing leaked by resizes.
 - `scripts/check-cfg-encapsulation.sh` (no baseline entry here);
   `scripts/check-driver-cfg-coverage.sh` (each `use_*_display` has a CI job or gap).
 

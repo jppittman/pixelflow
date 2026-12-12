@@ -6,7 +6,7 @@
 //! - Whole-pipeline blank output
 
 use pixelflow_core::{Kernel, Lattice};
-use pixelflow_graphics::fonts::{loop_blinn, text, Contour, Font, Glyph, Outline, Segment};
+use pixelflow_graphics::fonts::{Contour, Font, Glyph, Outline, Segment, loop_blinn, text};
 
 const FONT_BYTES: &[u8] = include_bytes!("../assets/DejaVuSansMono-Fallback.ttf");
 

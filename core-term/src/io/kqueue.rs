@@ -92,10 +92,7 @@ impl EventMonitor {
 
         trace!(
             "Added fd {} to kqueue_fd {} with token {} and flags {:?}",
-            fd,
-            self.kqueue_fd,
-            token,
-            flags
+            fd, self.kqueue_fd, token, flags
         );
         Ok(())
     }
@@ -151,8 +148,7 @@ impl EventMonitor {
     pub fn events(&self, events_out: &mut Vec<KqueueEvent>, timeout_ms: isize) -> Result<()> {
         trace!(
             "EventMonitor: polling for events with timeout {}ms on kqueue_fd {}",
-            timeout_ms,
-            self.kqueue_fd
+            timeout_ms, self.kqueue_fd
         );
 
         // Prepare storage for kernel events

@@ -17,10 +17,10 @@ use actor_scheduler::Message;
 use ipc::SharedRingBuffer;
 use js_sys::SharedArrayBuffer;
 use log::error;
-use pixelflow_render::color::Rgba;
 use pixelflow_render::Frame;
+use pixelflow_render::color::Rgba;
 use std::cell::RefCell;
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use wasm_bindgen::{Clamped, JsCast};
 use web_sys::{ImageData, OffscreenCanvas, OffscreenCanvasRenderingContext2d};
 

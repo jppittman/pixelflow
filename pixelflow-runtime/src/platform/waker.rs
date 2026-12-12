@@ -25,9 +25,9 @@ impl EventLoopWaker for NoOpWaker {
 }
 
 #[cfg(use_cocoa_display)]
-pub(crate) use cocoa_waker::consume_wake_token;
-#[cfg(use_cocoa_display)]
 pub use cocoa_waker::CocoaWaker;
+#[cfg(use_cocoa_display)]
+pub(crate) use cocoa_waker::consume_wake_token;
 
 /// No-op fallback: the macOS platform module compiles whenever
 /// `target_os = "macos"`, even with a non-Cocoa display driver selected
@@ -157,7 +157,7 @@ mod x11_waker {
 mod cocoa_waker {
     // Note: We use fully qualified paths to avoid import cycle or ambiguity
     use super::super::macos::cocoa::{self, NSApplication};
-    use super::super::macos::sys::{self, Id, BOOL, NO};
+    use super::super::macos::sys::{self, BOOL, Id, NO};
     use super::*;
     use std::ptr;
     use std::sync::atomic::{AtomicBool, Ordering};

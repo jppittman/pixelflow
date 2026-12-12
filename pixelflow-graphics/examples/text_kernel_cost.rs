@@ -23,9 +23,9 @@
 use std::time::Instant;
 
 use pixelflow_core::Kernel;
-use pixelflow_graphics::fonts::{text, Font};
-use pixelflow_ir::arena::{ExprArena, ExprId};
+use pixelflow_graphics::fonts::{Font, text};
 use pixelflow_ir::LatticeShape;
+use pixelflow_ir::arena::{ExprArena, ExprId};
 
 const FONT_BYTES: &[u8] = include_bytes!("../assets/DejaVuSansMono-Fallback.ttf");
 

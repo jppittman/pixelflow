@@ -90,10 +90,10 @@
 #[path = "common/exact_area.rs"]
 mod exact_area;
 
-use exact_area::{coverage, screen_pieces, signed_area, Grid, Piece, Point};
+use exact_area::{Grid, Piece, Point, coverage, screen_pieces, signed_area};
 use pixelflow_core::{Kernel, Lattice, Manifold, Uniform};
 use pixelflow_graphics::fonts::{
-    loop_blinn, Contour, Font, FontPrograms, GlyphAtlas, GlyphRows, Outline, Segment,
+    Contour, Font, FontPrograms, GlyphAtlas, GlyphRows, Outline, Segment, loop_blinn,
 };
 use std::sync::OnceLock;
 

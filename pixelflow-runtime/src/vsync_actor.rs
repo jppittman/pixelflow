@@ -26,7 +26,7 @@
 //! frame request.
 
 use actor_scheduler::actors::Timer;
-use actor_scheduler::mealy::{all, send_port, Credit, Flush, Transducer, Wiring};
+use actor_scheduler::mealy::{Credit, Flush, Transducer, Wiring, all, send_port};
 use actor_scheduler::{HandlerError, Message};
 use log::info;
 use std::sync::mpsc::Sender;

@@ -8,7 +8,7 @@
 //! degenerate mode of the retired combinator pipeline.
 
 use pixelflow_core::{Kernel, Lattice};
-use pixelflow_graphics::fonts::{loop_blinn, Contour, Font, Glyph, Outline, Segment};
+use pixelflow_graphics::fonts::{Contour, Font, Glyph, Outline, Segment, loop_blinn};
 
 const FONT_BYTES: &[u8] = include_bytes!("../assets/DejaVuSansMono-Fallback.ttf");
 

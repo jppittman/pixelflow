@@ -26,7 +26,7 @@
 //! whole font in a debug build.
 
 use pixelflow_core::Kernel;
-use pixelflow_graphics::fonts::{text, Font, Glyph};
+use pixelflow_graphics::fonts::{Font, Glyph, text};
 use pixelflow_ir::arena::{ExprArena, ExprId, ExprNode};
 use pixelflow_ir::{LatticeShape, OpKind};
 use pixelflow_search::runtime::optimize_runtime_arena;

@@ -321,7 +321,7 @@ jobs:
           sudo rm -f /etc/apt/sources.list.d/google-chrome.list \
                      /etc/apt/sources.list.d/microsoft-prod.list
           sudo apt-get update
-          sudo apt-get install -y libx11-dev libxcursor-dev libxrandr-dev libxi-dev
+          sudo apt-get install -y libx11-dev libxext-dev libxcursor-dev libxrandr-dev libxi-dev
 
       - name: Install cargo-hack
         uses: taiki-e/install-action@v2
@@ -401,7 +401,7 @@ jobs:
           sudo rm -f /etc/apt/sources.list.d/google-chrome.list \
                      /etc/apt/sources.list.d/microsoft-prod.list
           sudo apt-get update
-          sudo apt-get install -y libx11-dev libxcursor-dev libxrandr-dev libxi-dev
+          sudo apt-get install -y libx11-dev libxext-dev libxcursor-dev libxrandr-dev libxi-dev
 
       - name: Set up sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # ratchet:mozilla-actions/sccache-action@v0.0.11
@@ -549,7 +549,7 @@ jobs:
           sudo rm -f /etc/apt/sources.list.d/google-chrome.list \
                      /etc/apt/sources.list.d/microsoft-prod.list
           sudo apt-get update
-          sudo apt-get install -y libx11-dev libxcursor-dev libxrandr-dev libxi-dev
+          sudo apt-get install -y libx11-dev libxext-dev libxcursor-dev libxrandr-dev libxi-dev
 
       - name: Install cargo-nextest
         if: needs.change-scope.outputs.docs_only != 'true'
@@ -724,6 +724,99 @@ jobs:
               --no-tests fail
           done
 
+  # The X11 backend against a real X server. Nothing else in CI opens a
+  # display, which is how a 1,500-line presenter once arrived with only
+  # `#[ignore]`d tests (docs/runtime/2026-12-11-zero-copy-presentation.md
+  # §5, PR 2). `PIXELFLOW_X11_DISPLAY_TESTS` is what compiles those tests
+  # (pixelflow-runtime/build.rs sets `cfg(x11_display_tests)` from it), and a
+  # job that sets it has said a display is there: a test whose display does
+  # not open fails, it does not skip. Nothing else sets it, so the workspace
+  # `test:` job, which has no display, never compiles them.
+  #
+  # Two servers, because Linux never falls back to heap memory by itself:
+  # one with MIT-SHM (the shared-segment path) and one started with
+  # `-extension MIT-SHM` (the heap path). Each test asserts which memory the
+  # probe chose, so a filter run against the wrong server fails; and
+  # `--no-tests fail` makes a filter that matches nothing a failure too.
+  # Xvfb's default screen is 8 bits deep; frames are 32-bit BGRA, so every
+  # server here is 24-bit.
+  x11-display:
+    name: X11 under Xvfb
+    needs: change-scope
+    if: needs.change-scope.outputs.docs_only != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      PIXELFLOW_X11_DISPLAY_TESTS: "1"
+      RUSTC_WRAPPER: sccache
+      CARGO_INCREMENTAL: "0"
+      SCCACHE_GHA_ENABLED: "true"
+      # A cache-service error must degrade to no cache, not fail the job:
+      # SCCACHE_SKIP_CACHE_CHECK covers the server's eager startup probe of the GHA backend (the `rustc -vV` incident's path); SCCACHE_IGNORE_SERVER_IO_ERROR covers a running server losing the cache mid-job.
+      SCCACHE_SKIP_CACHE_CHECK: "1"
+      SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Install X11 dependencies and Xvfb
+        run: |
+          # See the `test:` job's install step for why the third-party apt
+          # sources go first.
+          sudo rm -f /etc/apt/sources.list.d/google-chrome.list \
+                     /etc/apt/sources.list.d/microsoft-prod.list
+          sudo apt-get update
+          sudo apt-get install -y libx11-dev libxext-dev xvfb xauth
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # ratchet:mozilla-actions/sccache-action@v0.0.11
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-
+
+      # The `clippy` job never sets the variable, so this is the only lint
+      # the display tests get.
+      - name: Lint the X11 display tests
+        run: cargo clippy -p pixelflow-runtime --all-targets -- -D warnings
+
+      - name: Build the X11 display tests
+        run: cargo nextest run -p pixelflow-runtime --no-run
+
+      - name: Shared-segment path, against Xvfb with MIT-SHM
+        shell: bash
+        run: |
+          set -euo pipefail
+          xvfb-run --auto-servernum --server-args="-screen 0 1280x1024x24" \
+            cargo nextest run -p pixelflow-runtime --profile ci --no-tests fail \
+              -E 'test(/::display_tests::shared::/)'
+
+      - name: Heap path, against Xvfb without MIT-SHM
+        shell: bash
+        run: |
+          set -euo pipefail
+          xvfb-run --auto-servernum \
+            --server-args="-screen 0 1280x1024x24 -extension MIT-SHM" \
+            cargo nextest run -p pixelflow-runtime --profile ci --no-tests fail \
+              -E 'test(/::display_tests::heap::/)'
+
   isa-matrix:
     # The job name still says SSE2 because branch protection requires this
     # exact check name; the SSE2 tier itself is gone (the JIT's floor is
@@ -776,7 +869,7 @@ jobs:
           sudo rm -f /etc/apt/sources.list.d/google-chrome.list \
                      /etc/apt/sources.list.d/microsoft-prod.list
           sudo apt-get update
-          sudo apt-get install -y libx11-dev libxcursor-dev libxrandr-dev libxi-dev
+          sudo apt-get install -y libx11-dev libxext-dev libxcursor-dev libxrandr-dev libxi-dev
 
       - name: Set up sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # ratchet:mozilla-actions/sccache-action@v0.0.11

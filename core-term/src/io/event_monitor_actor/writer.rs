@@ -22,10 +22,10 @@
 //! only ever a refinement.)
 
 use super::{Directory, WriterControl, WriterManagement};
+use crate::io::Resize;
 use crate::io::event::{Event, EventFlags, EventMonitor};
 use crate::io::pty::{NixPty, PtyChannel};
 use crate::io::waker::FdWaker;
-use crate::io::Resize;
 use actor_scheduler::{
     Actor, ActorStatus, ActorTypes, HandlerError, HandlerResult, SystemStatus, TroupeActor,
 };

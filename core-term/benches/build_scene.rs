@@ -6,12 +6,12 @@
 //! - Before (full-grid `Vec<f32>` allocation + repacking all 60 rows): ~482.8 µs
 //! - After (dirty-row CoW `Arc<Vec<f32>>` patching 1 row in place):   ~9.9 µs (-98.0%, ~49x faster)
 
-use core_term::ansi::commands::CsiCommand;
 use core_term::ansi::AnsiCommand;
+use core_term::ansi::commands::CsiCommand;
 use core_term::config::Config;
 use core_term::term::{EmulatorInput, TerminalEmulator};
 use core_term::terminal_app::TerminalApp;
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{Criterion, black_box, criterion_group, criterion_main};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
