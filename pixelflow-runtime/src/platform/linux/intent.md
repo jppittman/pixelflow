@@ -10,8 +10,8 @@ for Xlib and nothing else; the pixel is `Bgra8`.
   `XOpenDisplay`, opened once by `LinuxOps::new` and held by an `Arc` in the ops, the
   window and every shared segment, so `XCloseDisplay` runs after the last of them.
 - The screen's pixel layout (`screen_format.rs`): checked once in `LinuxOps::new`,
-  before the memory probe; a default visual that is not 32-bit BGRA, LSBFirst, is an
-  error naming its depth, bpp and masks. Frames are never converted.
+  before the memory probe, against `PixelLayout::platform()`, derived from
+  `Pixel::packed_shifts` (its one home); a mismatch is an error naming both layouts.
 - Frame memory (`memory.rs`): `X11Memory` is `PlatformMemory`, a MIT-SHM
   `SharedSegment` the collapse writes into (pitch = `bytes_per_line / 4`) or a heap
   block. `MemoryKind` is probed once, in `LinuxOps::new`, by `XShmQueryExtension`
@@ -60,7 +60,7 @@ for Xlib and nothing else; the pixel is `Bgra8`.
 - `scripts/check-driver-cfg-coverage.sh`: `use_x11_display` is built by ubuntu-latest.
 - `build.rs`: the X11 driver links X11 and Xext, and a missing one fails the build.
 - `mod tests` in `memory.rs` (`ShmCompletionEvent` vs `XShm.h`), `screen_format.rs`
-  (BGRA accepted; 24-bpp, 16-bpp, swapped, MSBFirst refused), `events.rs` (keysyms).
+  (the platform layout accepted; 24/16-bpp, swapped, MSBFirst refused), `events.rs`.
 - `display_tests.rs`, compiled only under `cfg(x11_display_tests)` and run by CI job
   `x11-display` under Xvfb: the collapse writes into the segment the server shows
   (pointer identity, pixmap readback), a frame returns only after its completion and
