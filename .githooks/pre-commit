@@ -1,7 +1,13 @@
-#!/bin/bash
-# Pre-commit hook: regenerate docs TOC if docs exist
+#!/usr/bin/env bash
+# Pre-commit hook: run staged-aware fast guardrails and refresh docs TOC if built.
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+bash "$repo_root/scripts/check-pre-commit.sh"
 
 if [ -d "${CARGO_TARGET_DIR:-target.noindex}/doc" ]; then
-    ./scripts/gen-docs-toc.sh >/dev/null 2>&1
-    git add .claude/DOCS_TOC.md 2>/dev/null || true
+    "$repo_root/scripts/gen-docs-toc.sh"
+    git add .claude/DOCS_TOC.md
 fi

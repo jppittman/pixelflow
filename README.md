@@ -145,6 +145,14 @@ cargo bench -p pixelflow-graphics
 cargo bench -p actor-scheduler
 ```
 
+Enable the repository's native git hooks (which run staged-aware formatting and fast static checks on commit while preserving Git LFS hooks) or run the local guardrails manually:
+
+```bash
+bash scripts/setup-git-hooks.sh
+bash scripts/check-pre-commit.sh        # check staged changes
+bash scripts/check-pre-commit.sh --all  # run all fast checks
+```
+
 Platform packages for Linux builds include X11, Xft, Fontconfig, FreeType, and xkbcommon
 development headers.
 
