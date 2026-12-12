@@ -158,6 +158,9 @@ pub struct TerminalApp {
     /// Currently pressed mouse button, tracked for motion reporting.
     /// Set on MouseClick, cleared on MouseRelease.
     pressed_mouse_button: Option<pixelflow_runtime::input::MouseButton>,
+    /// Last character cell `(col, row)` reported via mouse tracking, used to
+    /// deduplicate intra-cell motion events in DEC modes 1002 and 1003.
+    last_mouse_cell: Option<(usize, usize)>,
     /// Actions a PTY batch asked for, performed once the batch is applied.
     /// Kept between batches so a steady stream of replies allocates nothing.
     pty_actions: Vec<EmulatorAction>,
@@ -299,10 +302,19 @@ impl TerminalApp {
     }
 
     /// Reports a mouse event to the program, in whatever encoding it asked for.
-    fn report_mouse(&self, (x, y): (u32, u32), kind: crate::term::MouseEventKind) {
+    ///
+    /// Motion events (DEC modes 1002 and 1003) are only reported when the
+    /// pointer moves to a different character cell, matching xterm behavior.
+    fn report_mouse(&mut self, (x, y): (u32, u32), kind: crate::term::MouseEventKind) {
         let (col, row) = self.emulator.cell_at(x, y);
+        if matches!(kind, crate::term::MouseEventKind::Motion(_))
+            && self.last_mouse_cell == Some((col, row))
+        {
+            return;
+        }
         let params = crate::term::MouseEncodingParams { col, row, kind };
         if let Some(bytes) = self.emulator.encode_mouse_event(params) {
+            self.last_mouse_cell = Some((col, row));
             self.write_pty(bytes);
         }
     }
@@ -477,6 +489,7 @@ impl TerminalApp {
             has_presented: false,
             frame_px: [0, 0],
             pressed_mouse_button: None,
+            last_mouse_cell: None,
             pty_actions: Vec::new(),
             clipboard_reads: VecDeque::new(),
             density: 1.0,
@@ -911,9 +924,12 @@ impl Actor<TerminalData, EngineEventControl, EngineEventManagement> for Terminal
                             (x, y),
                             crate::term::MouseEventKind::Motion(Some(button)),
                         );
+                    } else {
+                        self.last_mouse_cell = None;
                     }
                     return Ok(());
                 }
+                self.last_mouse_cell = None;
                 if self.emulator.is_mouse_tracking_active() {
                     return Ok(());
                 }
@@ -2070,5 +2086,135 @@ mod tests {
         );
         drop(ptr3);
         drop(frame3);
+    }
+
+    #[test]
+    fn it_should_deduplicate_mode_1003_hover_motion_within_the_same_cell() {
+        let (mut app, mut writer_rx, _, _scheduler) = create_test_app();
+        // Enable DEC mode 1003 (any-event motion) + SGR mode 1006.
+        app.handle_data(pty(b"\x1b[?1003h\x1b[?1006h"))
+            .expect("enable mode 1003 + 1006");
+
+        // Default cell size is 10x16: (10..20, 16..32) all map to cell (1, 1).
+        for (x, y) in [(10, 16), (11, 16), (15, 24), (19, 31)] {
+            app.handle_management(EngineEventManagement::MouseMove {
+                x,
+                y,
+                mods: Modifiers::empty(),
+            })
+            .expect("hover in cell (1, 1)");
+        }
+
+        // Move into cell (2, 1) and wiggle inside it.
+        for (x, y) in [(20, 16), (25, 20)] {
+            app.handle_management(EngineEventManagement::MouseMove {
+                x,
+                y,
+                mods: Modifiers::empty(),
+            })
+            .expect("hover in cell (2, 1)");
+        }
+
+        // Return to cell (1, 1) — cell changed, so it must report again.
+        app.handle_management(EngineEventManagement::MouseMove {
+            x: 12,
+            y: 18,
+            mods: Modifiers::empty(),
+        })
+        .expect("hover back in cell (1, 1)");
+
+        let mut probe = WriterProbe::default();
+        drain_writer(&mut writer_rx, &mut probe);
+        assert_eq!(
+            probe.data,
+            vec![
+                b"\x1b[<35;2;2M".to_vec(),
+                b"\x1b[<35;3;2M".to_vec(),
+                b"\x1b[<35;2;2M".to_vec(),
+            ]
+        );
+    }
+
+    #[test]
+    fn it_should_deduplicate_mode_1002_drag_motion_and_reset_when_inactive() {
+        let (mut app, mut writer_rx, _, _scheduler) = create_test_app();
+        // Enable DEC mode 1002 (button-event motion) + SGR mode 1006.
+        app.handle_data(pty(b"\x1b[?1002h\x1b[?1006h"))
+            .expect("enable mode 1002 + 1006");
+
+        // Press at cell (1, 1), wiggle inside (1, 1) (suppressed), drag to (2, 1),
+        // wiggle inside (2, 1) (suppressed), release at (2, 1), and click again at (2, 1).
+        for event in [
+            EngineEventManagement::MouseClick {
+                button: MouseButton::Left,
+                x: 10,
+                y: 16,
+            },
+            EngineEventManagement::MouseMove {
+                x: 15,
+                y: 20,
+                mods: Modifiers::empty(),
+            },
+            EngineEventManagement::MouseMove {
+                x: 20,
+                y: 16,
+                mods: Modifiers::empty(),
+            },
+            EngineEventManagement::MouseMove {
+                x: 25,
+                y: 20,
+                mods: Modifiers::empty(),
+            },
+            EngineEventManagement::MouseRelease {
+                button: MouseButton::Left,
+                x: 25,
+                y: 20,
+            },
+            EngineEventManagement::MouseClick {
+                button: MouseButton::Left,
+                x: 25,
+                y: 20,
+            },
+            EngineEventManagement::MouseRelease {
+                button: MouseButton::Left,
+                x: 25,
+                y: 20,
+            },
+        ] {
+            app.handle_management(event).expect("mouse event");
+        }
+
+        // Disable mode 1002, move while inactive (clears last_mouse_cell), then
+        // re-enable mode 1003 and move at the same cell (2, 1): must report.
+        app.handle_data(pty(b"\x1b[?1002l"))
+            .expect("disable mode 1002");
+        app.handle_management(EngineEventManagement::MouseMove {
+            x: 25,
+            y: 20,
+            mods: Modifiers::empty(),
+        })
+        .expect("idle move");
+        app.handle_data(pty(b"\x1b[?1003h"))
+            .expect("enable mode 1003");
+        app.handle_management(EngineEventManagement::MouseMove {
+            x: 25,
+            y: 20,
+            mods: Modifiers::empty(),
+        })
+        .expect("first hover in new session");
+
+        let mut probe = WriterProbe::default();
+        drain_writer(&mut writer_rx, &mut probe);
+        assert_eq!(
+            probe.data,
+            vec![
+                b"\x1b[<0;2;2M".to_vec(),
+                b"\x1b[<32;3;2M".to_vec(),
+                b"\x1b[<0;3;2m".to_vec(),
+                b"\x1b[<0;3;2M".to_vec(),
+                b"\x1b[<0;3;2m".to_vec(),
+                b"\x1b[<35;3;2M".to_vec(),
+            ]
+        );
     }
 }
