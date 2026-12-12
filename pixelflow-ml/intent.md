@@ -21,7 +21,7 @@ of the renderer.
   domain (the schedule note §3).
 - No integral: `ShCoeffs::dot` is a sum over the basis's closed form.
 - No lane, width, vector type or `Field`; the only non-test `pixelflow_core` import is
-  `Kernel`. No dependency but `pixelflow-core` (optional) and `libm`; no
+  `Kernel`. No dependency but `pixelflow-core` (optional); no
   graphics, runtime, terminal or compiler-optimization code.
 - No heap allocation after construction (`accumulate`, `query`, `reset`).
 
@@ -35,7 +35,7 @@ without it the crate is empty. `src/graphics.rs` is all of it: `SH_NORM`,
 
 ## Enforced by
 - Types: `FeatureMap::apply` takes and returns `&Kernel`, so a feature map
-  holds no lane; `Cargo.toml` lists `pixelflow-core` and `libm` only.
+  holds no lane; `Cargo.toml` lists `pixelflow-core` only.
 - Tests in `src/graphics.rs`: `elu_feature_positive` and
   `sh_feature_map_projects_direction` compare compiled kernels to scalar truth.
 - `scripts/check-feature-matrix.sh` (CI job `feature-matrix`): the crate
@@ -50,8 +50,7 @@ without it the crate is empty. `src/graphics.rs` is all of it: `SH_NORM`,
   does not implement `FeatureMap`.
 - Zero dependents; a workspace member only because D4 of
   `docs/archive/plans/2026-09-01-dead-code-with-ideas.md` is open (2026-09-01).
-- `libm` and `criterion` are declared and unused; the `Cargo.toml`
-  description still says "compiler optimization"; no `#![no_std]`.
+- The `Cargo.toml` description still says "compiler optimization"; no `#![no_std]`.
 
 ## Decided in
 `docs/DENOTATION.md` §3, `docs/codegen/2026-10-15-a-schedule-is-a-factorization.md`
