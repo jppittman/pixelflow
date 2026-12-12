@@ -301,7 +301,7 @@ impl TerminalApp {
     /// Reports a mouse event to the program, in whatever encoding it asked for.
     fn report_mouse(
         &self,
-        button: MouseButton,
+        button: Option<MouseButton>,
         (x, y): (u32, u32),
         kind: crate::term::MouseEventKind,
     ) {
@@ -879,7 +879,7 @@ impl Actor<TerminalData, EngineEventControl, EngineEventManagement> for Terminal
             EngineEventManagement::MouseClick { button, x, y } => {
                 self.pressed_mouse_button = Some(button);
                 if self.emulator.is_mouse_tracking_active() {
-                    self.report_mouse(button, (x, y), crate::term::MouseEventKind::Press);
+                    self.report_mouse(Some(button), (x, y), crate::term::MouseEventKind::Press);
                     return Ok(());
                 }
                 match button {
@@ -898,7 +898,7 @@ impl Actor<TerminalData, EngineEventControl, EngineEventManagement> for Terminal
             EngineEventManagement::MouseRelease { button, x, y } => {
                 self.pressed_mouse_button = None;
                 if self.emulator.is_mouse_tracking_active() {
-                    self.report_mouse(button, (x, y), crate::term::MouseEventKind::Release);
+                    self.report_mouse(Some(button), (x, y), crate::term::MouseEventKind::Release);
                     return Ok(());
                 }
                 if button == MouseButton::Left {
@@ -909,13 +909,20 @@ impl Actor<TerminalData, EngineEventControl, EngineEventManagement> for Terminal
                 // any-event mode (1003) reports all motion; button-event mode
                 // (1002) only motion while a button is held.
                 if self.emulator.reports_all_motion() {
-                    let button = self.pressed_mouse_button.unwrap_or(MouseButton::Left);
-                    self.report_mouse(button, (x, y), crate::term::MouseEventKind::Motion);
+                    self.report_mouse(
+                        self.pressed_mouse_button,
+                        (x, y),
+                        crate::term::MouseEventKind::Motion,
+                    );
                     return Ok(());
                 }
                 if self.emulator.reports_button_motion() {
                     if let Some(button) = self.pressed_mouse_button {
-                        self.report_mouse(button, (x, y), crate::term::MouseEventKind::Motion);
+                        self.report_mouse(
+                            Some(button),
+                            (x, y),
+                            crate::term::MouseEventKind::Motion,
+                        );
                     }
                     return Ok(());
                 }
@@ -949,7 +956,7 @@ impl Actor<TerminalData, EngineEventControl, EngineEventManagement> for Terminal
                     if let Some(bytes) =
                         self.emulator
                             .encode_mouse_event(crate::term::MouseEncodingParams {
-                                button,
+                                button: Some(button),
                                 col,
                                 row,
                                 kind: crate::term::MouseEventKind::Press,

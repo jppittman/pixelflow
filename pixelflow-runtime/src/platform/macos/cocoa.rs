@@ -331,6 +331,10 @@ impl NSEvent {
         unsafe { sys::send(self.0, sys::sel(b"modifierFlags\0")) }
     }
 
+    pub fn button_number(&self) -> isize {
+        unsafe { sys::send(self.0, sys::sel(b"buttonNumber\0")) }
+    }
+
     // KeyDown specifics
     pub fn characters(&self) -> String {
         unsafe {
@@ -367,6 +371,9 @@ pub mod event_type {
     pub const APP_KIT_DEFINED: u64 = 13;
     pub const SYSTEM_DEFINED: u64 = 14;
     pub const APPLICATION_DEFINED: u64 = 15;
+    pub const OTHER_MOUSE_DOWN: u64 = 25;
+    pub const OTHER_MOUSE_UP: u64 = 26;
+    pub const OTHER_MOUSE_DRAGGED: u64 = 27;
 
     /// Returns true if this event type is spatial (has window chrome component).
     /// Spatial events need to go through sendEvent: for window management.
@@ -381,6 +388,9 @@ pub mod event_type {
                 | MOUSE_MOVED
                 | LEFT_MOUSE_DRAGGED
                 | RIGHT_MOUSE_DRAGGED
+                | OTHER_MOUSE_DOWN
+                | OTHER_MOUSE_UP
+                | OTHER_MOUSE_DRAGGED
         )
     }
 }
