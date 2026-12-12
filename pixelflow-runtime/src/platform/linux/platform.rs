@@ -57,6 +57,19 @@ impl LinuxOps {
             window: None,
         })
     }
+
+    /// Drain any buffers the background presenter thread has finished blitting.
+    fn drain_blitted(&mut self, out: &mut DriverOut) -> bool {
+        let Some(window) = &mut self.window else {
+            return false;
+        };
+        let mut drained = false;
+        while let Some(returned) = window.try_recv_blitted() {
+            out.blitted(returned);
+            drained = true;
+        }
+        drained
+    }
 }
 
 impl PlatformOps for LinuxOps {
@@ -65,15 +78,14 @@ impl PlatformOps for LinuxOps {
         data: DisplayData,
         out: &mut DriverOut,
     ) -> Result<(), actor_scheduler::HandlerError> {
+        self.drain_blitted(out);
         if let Some(x11_window) = &mut self.window {
             match data {
-                DisplayData::Present { mut window } => {
-                    let (returned_frame, result) = x11_window.present(window.frame);
-                    if let Err(e) = result {
-                        error!("X11: Present failed: {:?}", e);
+                DisplayData::Present { window } => {
+                    if let Err(returned) = x11_window.present_async(window) {
+                        error!("X11: async presenter disconnected, returning buffer");
+                        out.blitted(returned);
                     }
-                    window.frame = returned_frame;
-                    out.blitted(window);
                 }
             }
         }
@@ -83,8 +95,9 @@ impl PlatformOps for LinuxOps {
     fn handle_control(
         &mut self,
         ctrl: DisplayControl,
-        _out: &mut DriverOut,
+        out: &mut DriverOut,
     ) -> Result<(), actor_scheduler::HandlerError> {
+        self.drain_blitted(out);
         if let Some(window) = &mut self.window {
             match ctrl {
                 DisplayControl::SetTitle { title, .. } => {
@@ -121,6 +134,7 @@ impl PlatformOps for LinuxOps {
         mgmt: DisplayMgmt,
         out: &mut DriverOut,
     ) -> Result<(), actor_scheduler::HandlerError> {
+        self.drain_blitted(out);
         match mgmt {
             DisplayMgmt::Create { settings } => {
                 info!(
@@ -149,7 +163,7 @@ impl PlatformOps for LinuxOps {
                 }
             }
             DisplayMgmt::Destroy { .. } => {
-                // Drop window to close it
+                // Dropping X11Window joins the presenter thread and releases SHM before destroying the window.
                 self.window = None;
             }
             // Answered by `PlatformActor` from its keeper; the ops hold no buffer.
@@ -163,13 +177,16 @@ impl PlatformOps for LinuxOps {
         status: SystemStatus,
         out: &mut DriverOut,
     ) -> Result<ActorStatus, actor_scheduler::HandlerError> {
+        let mut drained_blits = self.drain_blitted(out);
+
         if let Some(window) = &mut self.window {
             let window_id = WindowId(window.window);
 
-            // Poll for X11 events
-            // If Busy, check pending without blocking.
-            // If Idle, block on XNextEvent (waker will interrupt).
-            let block = matches!(status, SystemStatus::Idle);
+            // Poll for X11 events.
+            // If Busy (or if completed blits are already ready to recycle), check pending
+            // without blocking. If Idle, block on XNextEvent (waker will interrupt when a
+            // message arrives or when the presenter thread returns a blitted buffer).
+            let block = matches!(status, SystemStatus::Idle) && !drained_blits;
 
             unsafe {
                 let has_event = if block {
@@ -196,10 +213,19 @@ impl PlatformOps for LinuxOps {
                             out.event(display_event);
                         }
                     }
+
+                    // Pick up any buffer whose completion woke XNextEvent.
+                    self.drain_blitted(out);
                     return Ok(ActorStatus::Busy);
                 }
             }
         }
-        Ok(ActorStatus::Idle)
+
+        drained_blits |= self.drain_blitted(out);
+        Ok(if drained_blits {
+            ActorStatus::Busy
+        } else {
+            ActorStatus::Idle
+        })
     }
 }

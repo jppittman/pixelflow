@@ -42,6 +42,7 @@ optional = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 x11 = "2.21"
+libc = "0.2"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"

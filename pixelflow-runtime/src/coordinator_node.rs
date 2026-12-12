@@ -460,6 +460,11 @@ mod node_tests {
         granted: Vec<Window>,
         /// Sizes actually blitted — excluding superseded buffers, which never reach a screen.
         blitted: Vec<Size>,
+        /// When true, `Present` holds buffers in `presenting` instead of resting them immediately,
+        /// simulating an asynchronous off-thread presenter.
+        delay_present: bool,
+        /// Buffers currently in-flight on the simulated async presenter.
+        presenting: VecDeque<Window>,
     }
 
     impl DriverSpy {
@@ -470,6 +475,17 @@ mod node_tests {
                 self.granted.push(window);
             }
         }
+
+        /// Complete the oldest delayed presentation and recycle its buffer into `keeper`.
+        fn finish_one_present(&mut self) -> bool {
+            let Some(window) = self.presenting.pop_front() else {
+                return false;
+            };
+            self.blitted.push((window.width_px, window.height_px));
+            self.keeper.rest(window);
+            self.grant();
+            true
+        }
     }
 
     impl Actor<DisplayData, DisplayControl, DisplayMgmt> for DriverSpy {
@@ -477,8 +493,12 @@ mod node_tests {
             let DisplayData::Present { window } = msg;
             match self.keeper.presented(window) {
                 Presented::Blit(window) => {
-                    self.blitted.push((window.width_px, window.height_px));
-                    self.keeper.rest(window);
+                    if self.delay_present {
+                        self.presenting.push_back(window);
+                    } else {
+                        self.blitted.push((window.width_px, window.height_px));
+                        self.keeper.rest(window);
+                    }
                 }
                 Presented::Superseded => {}
             }
@@ -908,5 +928,67 @@ mod node_tests {
 
         rig.complete_render();
         assert_eq!(rig.blitted(), vec![(100, 100)]);
+    }
+
+    /// With double buffering and asynchronous presentation, completing frame N emits `Present`
+    /// and immediately asks for the spare buffer: frame N+1 starts rendering while frame N has
+    /// not yet returned from presentation. Only when both buffers are busy (frame N presenting,
+    /// frame N+1 presenting) does frame N+2 wait until frame N finishes blitting.
+    #[test]
+    fn frame_n_plus_1_starts_rendering_while_frame_n_is_in_flight_in_presentation() {
+        let mut rig = Rig::new();
+        rig.driver_spy.delay_present = true;
+        rig.surface((100, 100));
+
+        // Frame 1 starts rendering on buffer A.
+        rig.app_frame();
+        assert_eq!(rig.render_requests(), vec![(100, 100)]);
+
+        // Frame 2 arrives mid-render; single render credit keeps it queued.
+        rig.app_frame();
+        assert!(rig.render_requests().is_empty());
+
+        // Frame 1 finishes rendering and enters async presentation (not yet blitted/returned).
+        rig.complete_render();
+        assert_eq!(
+            rig.driver_spy.presenting.len(),
+            1,
+            "frame 1 is still in-flight on the presenter"
+        );
+        assert!(
+            rig.blitted().is_empty(),
+            "frame 1 has not finished blitting yet"
+        );
+        assert_eq!(
+            rig.render_requests(),
+            vec![(100, 100)],
+            "frame 2 must start rendering on the second buffer while frame 1 is still presenting"
+        );
+
+        // Queue frame 3 while frame 2 is rendering.
+        rig.app_frame();
+        assert!(
+            rig.render_requests().is_empty(),
+            "render_credit still limits concurrent renders to 1"
+        );
+
+        // Frame 2 finishes rendering and queues behind frame 1 on the presenter.
+        // Both buffers are now in-flight in presentation, so frame 3 must wait.
+        rig.complete_render();
+        assert_eq!(rig.driver_spy.presenting.len(), 2);
+        assert!(
+            rig.render_requests().is_empty(),
+            "both buffers are in presentation; frame 3 waits for one to recycle"
+        );
+
+        // Frame 1 finishes presenting -> recycles into keeper -> grants immediately to frame 3!
+        assert!(rig.driver_spy.finish_one_present());
+        rig.pump();
+        assert_eq!(rig.blitted(), vec![(100, 100)]);
+        assert_eq!(
+            rig.render_requests(),
+            vec![(100, 100)],
+            "recycling frame 1's buffer immediately wakes frame 3"
+        );
     }
 }

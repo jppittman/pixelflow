@@ -533,4 +533,55 @@ mod tests {
         assert_eq!(window.height_px, sent.height_px);
         assert_eq!(window.generation, sent.generation);
     }
+
+    /// With a double-buffered `WindowKeeper`, completing frame N emits `present` and
+    /// immediately requests the next buffer; the keeper grants the second buffer while frame N
+    /// is still in-flight in presentation, allowing frame N+1 to start rendering immediately
+    /// without violating the single-render-in-flight credit bound.
+    #[test]
+    fn frame_n_plus_1_starts_rendering_while_frame_n_is_still_presenting() {
+        let mut keeper = keeper_at((100, 100), (100, 100), 1.0);
+        let mut coord = RenderCoordinator::new();
+
+        // Frame 1: request, grant buffer A, start rendering.
+        assert_requests_window(coord.submit(scene()));
+        coord.request_sent();
+        let buf_a = grant_from(&mut keeper);
+        let buf_a_ptr = buf_a.frame.data.as_ptr();
+        let render_1 = expect_render(coord.granted(buf_a));
+
+        // Frame 2 arrives mid-render: single-render-in-flight bound keeps it queued.
+        assert_idle(coord.submit(scene()));
+
+        // Frame 1 completes: coordinator emits present(buf_a) and immediately asks for a buffer.
+        let Completed { present, next } = coord.completed(drawn(render_1));
+        let (presenting_a, _) = present.expect("frame 1 must be presented");
+        assert_requests_window(next);
+        coord.request_sent();
+
+        // Driver accepts frame 1 for async presentation, WITHOUT calling `keeper.rest` yet!
+        let crate::display::window_keeper::Presented::Blit(in_flight_a) =
+            keeper.presented(presenting_a)
+        else {
+            panic!("frame 1 is current");
+        };
+
+        // Keeper grants buffer B immediately while buffer A is still blitting.
+        let buf_b = grant_from(&mut keeper);
+        let buf_b_ptr = buf_b.frame.data.as_ptr();
+        assert_ne!(
+            buf_a_ptr, buf_b_ptr,
+            "frame N+1 must render into the second distinct buffer"
+        );
+
+        // Coordinator immediately starts rendering frame 2 on buffer B while frame 1 is still presenting.
+        let render_2 = expect_render(coord.granted(buf_b));
+        assert_eq!(render_2.frame.data.as_ptr(), buf_b_ptr);
+
+        // Single-render-in-flight bound still holds: a third scene cannot start a concurrent render.
+        assert_idle(coord.submit(scene()));
+
+        // Now frame 1 finishes presenting and recycles into the keeper.
+        keeper.rest(in_flight_a);
+    }
 }

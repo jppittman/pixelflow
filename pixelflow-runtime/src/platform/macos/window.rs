@@ -5,11 +5,14 @@
 )]
 
 use crate::api::public::WindowDescriptor;
+use crate::display::messages::Window;
 use crate::error::RuntimeError;
 use crate::platform::macos::cocoa::{NSPoint, NSRect, NSSize, NSView, NSWindow};
 use crate::platform::macos::sys::{self, Id, BOOL, NO, YES};
+use crate::platform::waker::wake_cocoa;
 use std::ffi::c_void;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{mpsc, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
 
 /// NSWindow pointers whose delegate received `windowWillClose:` and which the
 /// platform pump has not yet reported to the engine. AppKit invokes the
@@ -91,6 +94,136 @@ fn delegate_class() -> sys::Class {
     }) as sys::Class
 }
 
+/// Thread-safe retained handle to a `CAMetalLayer`.
+///
+/// Metal drawable acquisition (`nextDrawable`), texture upload (`replaceRegion:...`),
+/// and presentation (`present`) are thread-safe on `CAMetalLayer`. The layer is
+/// retained when moved to the presenter thread and released deterministically when
+/// the presenter thread exits.
+struct SendMetalLayer(Id);
+
+// SAFETY: `CAMetalLayer` is retained on creation and only messaged with Metal
+// presentation selectors (`nextDrawable`, `texture`, `replaceRegion:...`, `present`,
+// `release`) from the dedicated presenter thread.
+unsafe impl Send for SendMetalLayer {}
+
+impl Drop for SendMetalLayer {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                sys::send::<()>(self.0, sys::sel(b"release\0"));
+            }
+        }
+    }
+}
+
+/// Upload and present a frame to a `CAMetalLayer` inside a local `NSAutoreleasePool`.
+///
+/// Background threads do not have a default autorelease pool; wrapping each frame
+/// ensures the autoreleased `CAMetalDrawable` is released promptly instead of
+/// exhausting the layer's drawable pool.
+unsafe fn present_to_layer(
+    layer: Id,
+    frame: &pixelflow_graphics::render::Frame<pixelflow_graphics::render::color::Rgba8>,
+) {
+    let cls_pool = sys::class(b"NSAutoreleasePool\0");
+    let pool: Id = sys::send(
+        sys::send(cls_pool, sys::sel(b"alloc\0")),
+        sys::sel(b"init\0"),
+    );
+
+    let drawable: Id = sys::send(layer, sys::sel(b"nextDrawable\0"));
+    if !drawable.is_null() {
+        let texture: Id = sys::send(drawable, sys::sel(b"texture\0"));
+
+        let region = sys::MTLRegion::new_2d(0, 0, frame.width, frame.height);
+        let bytes = frame.as_bytes().as_ptr() as *const c_void;
+        let bytes_per_row = frame.width * 4;
+
+        sys::send_4::<(), sys::MTLRegion, usize, *const c_void, usize>(
+            texture,
+            sys::sel(b"replaceRegion:mipmapLevel:withBytes:bytesPerRow:\0"),
+            region,
+            0,
+            bytes,
+            bytes_per_row,
+        );
+
+        sys::send::<()>(drawable, sys::sel(b"present\0"));
+    }
+
+    if !pool.is_null() {
+        sys::send::<()>(pool, sys::sel(b"release\0"));
+    }
+}
+
+/// Dedicated off-thread Metal presenter.
+///
+/// Runs `nextDrawable`, `replaceRegion:mipmapLevel:withBytes:bytesPerRow:`, and
+/// `present` off the Cocoa main thread so `NSApplication` input polling never
+/// stalls on VSync or texture upload.
+struct MetalPresenter {
+    work_tx: Option<mpsc::Sender<Window>>,
+    done_rx: mpsc::Receiver<Window>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl MetalPresenter {
+    fn new(layer: Id) -> Self {
+        unsafe {
+            sys::send::<Id>(layer, sys::sel(b"retain\0"));
+        }
+        let retained_layer = SendMetalLayer(layer);
+        let (work_tx, work_rx) = mpsc::channel::<Window>();
+        let (done_tx, done_rx) = mpsc::channel::<Window>();
+
+        let thread = thread::Builder::new()
+            .name("metal-presenter".to_string())
+            .spawn(move || {
+                let layer_guard = retained_layer;
+                while let Ok(window) = work_rx.recv() {
+                    unsafe {
+                        present_to_layer(layer_guard.0, &window.frame);
+                    }
+                    if done_tx.send(window).is_err() {
+                        break;
+                    }
+                    wake_cocoa();
+                }
+                // `layer_guard` drops here, releasing the retained CAMetalLayer.
+            })
+            .expect("failed to spawn metal-presenter thread");
+
+        Self {
+            work_tx: Some(work_tx),
+            done_rx,
+            thread: Some(thread),
+        }
+    }
+
+    fn submit(&self, window: Window) -> Result<(), Window> {
+        let Some(tx) = &self.work_tx else {
+            return Err(window);
+        };
+        tx.send(window).map_err(|err| err.0)
+    }
+
+    fn try_recv_blitted(&self) -> Option<Window> {
+        self.done_rx.try_recv().ok()
+    }
+}
+
+impl Drop for MetalPresenter {
+    fn drop(&mut self) {
+        drop(self.work_tx.take());
+        if let Some(handle) = self.thread.take() {
+            if let Err(err) = handle.join() {
+                log::error!("MetalPresenter thread panicked during shutdown: {:?}", err);
+            }
+        }
+    }
+}
+
 pub struct MacWindow {
     pub(crate) window: NSWindow,
     pub(crate) view: NSView,
@@ -100,6 +233,10 @@ pub struct MacWindow {
     delegate: Id,
     pub(crate) current_width: u32,
     pub(crate) current_height: u32,
+    /// Last applied `CAMetalLayer.drawableSize` so `setDrawableSize:` runs only on changes.
+    drawable_size: Option<(usize, usize)>,
+    /// Dedicated Metal presentation thread (joined deterministically on Drop).
+    presenter: Option<MetalPresenter>,
 }
 
 impl MacWindow {
@@ -177,6 +314,8 @@ impl MacWindow {
             sys::send::<()>(window.0, sys::sel(b"center\0"));
         }
 
+        let presenter = MetalPresenter::new(layer);
+
         Ok(Self {
             window,
             view,
@@ -184,7 +323,17 @@ impl MacWindow {
             delegate,
             current_width: desc.width,
             current_height: desc.height,
+            drawable_size: None,
+            presenter: Some(presenter),
         })
+    }
+}
+
+impl Drop for MacWindow {
+    fn drop(&mut self) {
+        // Join the presenter thread and release its retained CAMetalLayer reference
+        // deterministically before tearing down the window.
+        drop(self.presenter.take());
     }
 }
 
@@ -279,42 +428,45 @@ impl MacWindow {
         }
     }
 
-    /// Present a frame to the window and return it for reuse.
+    /// Update `CAMetalLayer.drawableSize` only when the frame dimensions change.
+    pub fn ensure_drawable_size(&mut self, width: usize, height: usize) {
+        if self.drawable_size == Some((width, height)) {
+            return;
+        }
+        unsafe {
+            // setDrawableSize: takes CGSize (2x f64 = 16 bytes), not MTLSize (3x usize = 24 bytes)
+            let size = sys::CGSize {
+                width: width as f64,
+                height: height as f64,
+            };
+            sys::send_1::<(), sys::CGSize>(self.layer, sys::sel(b"setDrawableSize:\0"), size);
+        }
+        self.drawable_size = Some((width, height));
+    }
+
+    /// Enqueue a rendered window buffer for off-thread Metal presentation.
+    pub fn present_async(&mut self, window: Window) -> Result<(), Window> {
+        self.ensure_drawable_size(window.frame.width, window.frame.height);
+        let Some(presenter) = &self.presenter else {
+            return Err(window);
+        };
+        presenter.submit(window)
+    }
+
+    /// Non-blocking drain of a blitted window buffer returned by the Metal presenter thread.
+    pub fn try_recv_blitted(&self) -> Option<Window> {
+        self.presenter.as_ref()?.try_recv_blitted()
+    }
+
+    /// Present a frame to the window synchronously and return it for reuse.
     pub fn present(
         &mut self,
         frame: pixelflow_graphics::render::Frame<pixelflow_graphics::render::color::Rgba8>,
     ) -> pixelflow_graphics::render::Frame<pixelflow_graphics::render::color::Rgba8> {
-        // Metal presentation logic.
+        self.ensure_drawable_size(frame.width, frame.height);
         unsafe {
-            // Ensure drawable size matches frame
-            // setDrawableSize: takes CGSize (2x f64 = 16 bytes), not MTLSize (3x usize = 24 bytes)
-            let size = sys::CGSize {
-                width: frame.width as f64,
-                height: frame.height as f64,
-            };
-            sys::send_1::<(), sys::CGSize>(self.layer, sys::sel(b"setDrawableSize:\0"), size);
-
-            let drawable: Id = sys::send(self.layer, sys::sel(b"nextDrawable\0"));
-            if !drawable.is_null() {
-                let texture: Id = sys::send(drawable, sys::sel(b"texture\0"));
-
-                let region = sys::MTLRegion::new_2d(0, 0, frame.width, frame.height);
-                let bytes = frame.as_bytes().as_ptr() as *const c_void;
-                let bytes_per_row = frame.width * 4;
-
-                sys::send_4::<(), sys::MTLRegion, usize, *const c_void, usize>(
-                    texture,
-                    sys::sel(b"replaceRegion:mipmapLevel:withBytes:bytesPerRow:\0"),
-                    region,
-                    0,
-                    bytes,
-                    bytes_per_row,
-                );
-
-                sys::send::<()>(drawable, sys::sel(b"present\0"));
-            }
+            present_to_layer(self.layer, &frame);
         }
-        // Return the frame for reuse
         frame
     }
 

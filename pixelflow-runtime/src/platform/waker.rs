@@ -25,15 +25,19 @@ impl EventLoopWaker for NoOpWaker {
 }
 
 #[cfg(use_cocoa_display)]
-pub(crate) use cocoa_waker::consume_wake_token;
-#[cfg(use_cocoa_display)]
 pub use cocoa_waker::CocoaWaker;
+#[cfg(use_cocoa_display)]
+pub(crate) use cocoa_waker::{consume_wake_token, wake_cocoa};
 
 /// No-op fallback: the macOS platform module compiles whenever
 /// `target_os = "macos"`, even with a non-Cocoa display driver selected
 /// (e.g. headless), where no CocoaWaker exists to coalesce.
 #[cfg(all(target_os = "macos", not(use_cocoa_display)))]
 pub(crate) fn consume_wake_token() {}
+
+#[cfg(not(use_cocoa_display))]
+#[allow(dead_code)]
+pub(crate) fn wake_cocoa() {}
 
 #[cfg(use_x11_display)]
 pub use x11_waker::X11Waker;
@@ -178,6 +182,13 @@ mod cocoa_waker {
     /// `wake()` must post again.
     pub(crate) fn consume_wake_token() {
         WAKE_EVENT_QUEUED.store(false, Ordering::SeqCst);
+    }
+
+    /// Wake the Cocoa main event loop from a background thread (e.g. the Metal presenter).
+    pub(crate) fn wake_cocoa() {
+        if let Err(err) = CocoaWaker::new().wake() {
+            log::warn!("CocoaWaker: wake failed: {}", err);
+        }
     }
 
     /// macOS implementation of EventLoopWaker using NSEvent posting.

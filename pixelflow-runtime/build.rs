@@ -29,8 +29,12 @@ fn main() {
             if has_x11_feature() {
                 pkg_config::probe_library("x11")
                     .expect("X11 library not found. On Linux, install libx11-dev (Debian/Ubuntu) or libx11-devel (RHEL/Fedora)");
+                pkg_config::probe_library("xext")
+                    .expect("Xext library not found. On Linux, install libxext-dev (Debian/Ubuntu) or libXext-devel (RHEL/Fedora)");
             } else if pkg_config::probe_library("x11").is_err() {
                 eprintln!("Warning: X11 libraries not found. X11 features may not be available.");
+            } else if pkg_config::probe_library("xext").is_err() {
+                eprintln!("Warning: Xext library not found. MIT-SHM may not be available.");
             }
         }
         "web" => {
