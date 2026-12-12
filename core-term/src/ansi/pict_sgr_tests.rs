@@ -1,6 +1,6 @@
 // src/ansi/pict_sgr_tests.rs
 
-//! Worked example for the PICT-style generator in [`super::pict`]: model SGR
+//! Worked example for the PICT-style generator in `pixelflow_pict`: model SGR
 //! sequences as independent factors, generate a pairwise covering array, and
 //! check the parser against a reference oracle for every generated case.
 //!
@@ -9,13 +9,13 @@
 //! foreground, background, ...). The number of combinations is astronomical;
 //! pairwise coverage exercises every 2-way interaction with a handful of cases.
 
-use super::pict::pairwise;
 use super::tests::{Command, Parsed};
 use super::{
     AnsiProcessor,
     commands::{AnsiCommand, Attribute, CsiCommand},
 };
 use crate::color::{Color, NamedColor};
+use pixelflow_pict::pairwise;
 use test_log::test;
 
 /// One selectable value of a factor: the SGR fragment it emits (if any) and the

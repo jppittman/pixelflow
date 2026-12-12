@@ -25,6 +25,7 @@ required-features = ["saturation-telemetry"]
 
 [dev-dependencies]
 pixelflow-ir = { path = "../pixelflow-ir" }
+pixelflow-pict = { path = "../pixelflow-pict" }
 # Self-dependency so this crate's own `tests/`, `examples/`, and `#[cfg(test)]`
 # code see the provenance journal (origins, application log, union journal,
 # `derivation_ancestors`, the hindsight labeler). Nothing else turns the
