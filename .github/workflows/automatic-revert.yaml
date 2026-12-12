@@ -55,9 +55,12 @@ jobs:
             exit 0
           fi
 
+          source scripts/automatic-revert-helpers.sh
+
           SUBJECT=$(git log -1 --format=%s "$FAILING_SHA")
           AUTHOR=$(git log -1 --format=%an "$FAILING_SHA")
           BRANCH_NAME="revert-failed-postsubmit-${FAILING_SHA:0:7}"
+          REVERT_TITLE=$(format_revert_title "$SUBJECT" "$FAILING_SHA")
 
           # Labels must exist before `gh issue create --label`; -f makes this
           # idempotent.
@@ -85,13 +88,14 @@ jobs:
           - **Failing commit**: ${FAILING_SHA}
           - **Author**: ${AUTHOR}"
 
-          # Loop guard: if the failing commit is itself an automated revert,
+          # Loop guard: if the failing commit is itself a revert (automated or
+          # manual, whether landed via squash, rebase, or merge commit),
           # reverting it would re-land the original bad commit and ping-pong
           # forever. Escalate to a human instead.
-          COMMITTER=$(git log -1 --format=%cn "$FAILING_SHA")
-          if [[ "$SUBJECT" == Revert\ \"* && "$COMMITTER" == "github-actions[bot]" ]]; then
-            open_issue "Postsubmit failure on automated revert ${FAILING_SHA:0:7} — manual intervention needed" \
-              "The automated revert commit $FAILING_SHA itself failed postsubmit. Re-reverting would re-land the original bad commit, so no automatic action was taken.
+          COMMIT_MESSAGE=$(git log -1 --format=%B "$FAILING_SHA")
+          if is_revert_commit_message "$COMMIT_MESSAGE"; then
+            open_issue "Postsubmit failure on revert ${FAILING_SHA:0:7} — manual intervention needed" \
+              "The revert commit $FAILING_SHA itself failed postsubmit. Re-reverting would re-land the original bad commit, so no automatic action was taken.
 
           $DETAILS"
             exit 0
@@ -116,6 +120,8 @@ jobs:
             exit 0
           fi
 
+          amend_revert_commit "$REVERT_TITLE" "$FAILING_SHA"
+
           git push -u origin "$BRANCH_NAME"
 
           ISSUE_URL=$(open_issue "Postsubmit failure: $SUBJECT" \
@@ -127,7 +133,7 @@ jobs:
           ISSUE_NUMBER=$(echo "$ISSUE_URL" | grep -oE '[0-9]+$')
 
           PR_URL=$(gh pr create \
-            --title "Revert \"$SUBJECT\"" \
+            --title "$REVERT_TITLE" \
             --body "Reverting $FAILING_SHA due to postsubmit failure.
 
           ## Related issue
@@ -135,7 +141,9 @@ jobs:
 
           $DETAILS
 
-          This revert was automatically created by the postsubmit failure detection system." \
+          This revert was automatically created by the postsubmit failure detection system.
+
+          Automatic-Revert-Of: ${FAILING_SHA}" \
             --base "$BASE_BRANCH" \
             --head "$BRANCH_NAME")
 
