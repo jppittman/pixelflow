@@ -24,12 +24,16 @@ is_revert_commit_message() {
   subject=${subject%$'\r'}
 
   local conventional_revert_re='^revert(\([[:alnum:]_.\/-]+\))?:[[:space:]]'
+  local merge_revert_branch_re="^Merge (pull request #[0-9]+ from [^[:space:]]+/|(remote-tracking )?branch ['\"]?([^[:space:]'\"]*/)?)revert-failed-postsubmit-[0-9a-fA-F]{7,64}['\"]?([[:space:]]|$)"
+  local trailer_re='^Automatic-Revert-Of:[[:space:]]*([0-9a-fA-F]{40}|[0-9a-fA-F]{64})[[:space:]]*$'
 
-  if [[ "$commit_message" == *"Automatic-Revert-Of:"* ]]; then
+  local trailers
+  trailers=$(printf '%s\n' "$commit_message" | git interpret-trailers --parse)
+  if [[ -n "$trailers" ]] && grep -Eiq "$trailer_re" <<< "$trailers"; then
     return 0
   fi
 
-  if [[ "$commit_message" == *"revert-failed-postsubmit-"* ]]; then
+  if [[ "$subject" =~ $merge_revert_branch_re ]]; then
     return 0
   fi
 

@@ -156,6 +156,17 @@ This reverts commit 0123456789abcdef0123456789abcdef01234567.
 EOF
 )"
 
+assert_is_revert "squash-merged revert with multiple trailers" "$(cat <<'EOF'
+chore(ci): back out broken change (#1504)
+
+Automatic-Revert-Of: 0123456789abcdef0123456789abcdef01234567
+Co-authored-by: Test User <test@example.com>
+EOF
+)"
+
+assert_is_revert "git merge of local revert branch" "Merge branch 'revert-failed-postsubmit-0123456' into main"
+assert_is_revert "git merge of remote-tracking revert branch" "Merge remote-tracking branch 'origin/revert-failed-postsubmit-0123456'"
+
 assert_is_revert "manual conventional revert without scope" "revert: undo broken change"
 assert_is_revert "manual conventional revert with scope" "revert(pixelflow-ir/opt): undo broken change"
 assert_is_revert "CRLF conventional revert subject" $'revert: undo broken change\r\n\r\nBody'
@@ -166,5 +177,40 @@ assert_not_revert "fix mentioning revert in subject" "fix(ci): update automatic 
 assert_not_revert "non-conventional revert_helper prefix" "revert_helper: do something"
 assert_not_revert "missing space after revert:" "revert:no-space"
 assert_not_revert "normal PR merge commit" "Merge pull request #1505 from jppittman/feat/add-kernel"
+assert_not_revert "ordinary prose mentioning trailer and branch prefix" "$(cat <<'EOF'
+ci(revert): document loop guard behavior
+
+A normal commit that discusses Automatic-Revert-Of: 0123456789abcdef0123456789abcdef01234567
+or revert-failed-postsubmit-0123456 anywhere in its body must still be eligible
+for automatic recovery if it breaks postsubmit.
+EOF
+)"
+assert_not_revert "trailer-like line in middle of body followed by prose" "$(cat <<'EOF'
+docs(ci): explain automatic revert trailer
+
+Automatic-Revert-Of: 0123456789abcdef0123456789abcdef01234567
+
+The line above is an example in prose, not a commit trailer.
+EOF
+)"
+assert_not_revert "Automatic-Revert-Of trailer with invalid SHA" "$(cat <<'EOF'
+chore(ci): test invalid trailer value
+
+Automatic-Revert-Of: not-a-valid-sha
+EOF
+)"
+assert_not_revert "Automatic-Revert-Of trailer with truncated SHA" "$(cat <<'EOF'
+chore(ci): test short trailer value
+
+Automatic-Revert-Of: 0123456
+EOF
+)"
+assert_not_revert "non-merge subject mentioning revert-failed-postsubmit branch" "fix(ci): handle revert-failed-postsubmit-0123456 branch cleanup"
+assert_not_revert "normal PR merge commit mentioning both strings in body" "$(cat <<'EOF'
+Merge pull request #1533 from jppittman/ci/narrow-revert-guard
+
+Narrow Automatic-Revert-Of: and revert-failed-postsubmit- checks.
+EOF
+)"
 
 echo "PASS: all automatic-revert metadata and loop-guard tests passed"
