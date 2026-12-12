@@ -135,6 +135,13 @@ pub struct TerminalApp {
     loaded_font: Arc<LoadedFont<MmapSource>>,
     /// Baked glyph coverage tiles, gathered by the scene kernel.
     atlas: GlyphAtlas,
+    /// Monotonic counter incremented whenever `atlas` is rebuilt (font size or
+    /// display density change). `GlyphAtlas::grow` preserves existing slot
+    /// coordinates and therefore does not bump this generation.
+    atlas_generation: u64,
+    /// Persistent packed cell buffer patched in place for dirty rows via
+    /// copy-on-write (`Arc::make_mut`).
+    cell_buffer: Option<CachedCellBuffer>,
     /// The compiled cell-grid scene and the metric it is currently drawn at;
     /// `None` until the first frame. See [`CellGridScene`].
     scene: Option<CellGridScene>,
@@ -168,6 +175,57 @@ pub struct TerminalApp {
     /// kernels are compiled for, so it is part of the [`CellGridShape`] the
     /// recompile check compares.
     frame_px: [u32; 2],
+}
+
+/// Persistent packed cell buffer reused across incremental frames via
+/// copy-on-write (`Arc::make_mut`). Valid while the grid dimensions and
+/// atlas generation match; `GlyphAtlas::grow` keeps existing slot origins
+/// valid and does not invalidate it.
+struct CachedCellBuffer {
+    cells: Arc<Vec<f32>>,
+    cols: usize,
+    rows: usize,
+    atlas_generation: u64,
+}
+
+/// Per-frame context for packing terminal rows into `[f32; CELL_STRIDE]`
+/// cell slots, holding precomputed default colors and atlas/font handles.
+struct RowPacker<'a> {
+    atlas: &'a mut GlyphAtlas,
+    font: &'a pixelflow_graphics::fonts::Font<'a>,
+    blank: (f32, f32),
+    default_fg_rgb: [f32; 3],
+    default_bg_rgb: [f32; 3],
+}
+
+impl RowPacker<'_> {
+    /// Pack one terminal row into `row_buf` (`cells.len() * CELL_STRIDE` floats).
+    fn pack_row(&mut self, row_buf: &mut [f32], cells: &[Glyph]) {
+        debug_assert_eq!(row_buf.len(), cells.len() * pixelflow_core::CELL_STRIDE);
+        let (chunks, _) = row_buf.as_chunks_mut::<{ pixelflow_core::CELL_STRIDE }>();
+        for (dst, cell) in chunks.iter_mut().zip(cells) {
+            let (uv, [fg_r, fg_g, fg_b], [bg_r, bg_g, bg_b]) = match cell {
+                Glyph::Single(cc) | Glyph::WidePrimary(cc) => {
+                    let fg = if cc.attr.fg == Color::Default {
+                        self.default_fg_rgb
+                    } else {
+                        let (r, g, b, _) = cc.attr.fg.to_f32_rgba();
+                        [r, g, b]
+                    };
+                    let bg = if cc.attr.bg == Color::Default {
+                        self.default_bg_rgb
+                    } else {
+                        let (r, g, b, _) = cc.attr.bg.to_f32_rgba();
+                        [r, g, b]
+                    };
+                    (self.atlas.uv(self.font, cc.c), fg, bg)
+                }
+                // A wide glyph's spacer cell shows its background.
+                Glyph::WideSpacer => (self.blank, self.default_fg_rgb, self.default_bg_rgb),
+            };
+            *dst = [uv.0, uv.1, fg_r, fg_g, fg_b, 1.0, bg_r, bg_g, bg_b, 1.0];
+        }
+    }
 }
 
 /// What a selection read is for.
@@ -347,6 +405,36 @@ impl TerminalApp {
         }
     }
 
+    /// Creates a headless `TerminalApp` for benchmarks in `core-term/benches/`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn new_for_bench(
+        emulator: TerminalEmulator,
+        config: Config,
+        font_path: std::path::PathBuf,
+    ) -> Self {
+        let (pty_writer, _writer_rx) = actor_scheduler::ActorScheduler::<
+            Vec<u8>,
+            WriterControl,
+            crate::io::event_monitor_actor::WriterManagement,
+        >::new(64, 128);
+        let mut engine_builder = actor_scheduler::ActorBuilder::<
+            EngineData,
+            pixelflow_runtime::api::private::EngineControl,
+            AppManagement,
+        >::new(10, None);
+        let engine_tx = engine_builder.add_producer();
+        let _engine_scheduler =
+            engine_builder.build_with_burst(10, actor_scheduler::ShutdownMode::default());
+        Self::new_registered(TerminalAppParamsRegistered {
+            emulator,
+            pty_writer,
+            config,
+            engine_tx: EngineHandle::new_for_test(engine_tx),
+            font_path,
+        })
+    }
+
     /// Creates a new terminal app (internal - use spawn_terminal_app instead).
     fn new_registered(params: TerminalAppParamsRegistered) -> Self {
         let font_path = params.font_path;
@@ -392,6 +480,8 @@ impl TerminalApp {
             engine_tx: params.engine_tx,
             loaded_font,
             atlas,
+            atlas_generation: 0,
+            cell_buffer: None,
             scene: None,
             background: None,
             has_presented: false,
@@ -427,6 +517,7 @@ impl TerminalApp {
         }
         self.atlas = GlyphAtlas::new(cell_height, self.density, ATLAS_CAPACITY);
         self.atlas.warm(&self.loaded_font.font(), ' '..='~');
+        self.atlas_generation += 1;
     }
 
     /// The device-pixel lattice the scene kernels bake over: the window's
@@ -468,7 +559,7 @@ impl TerminalApp {
     /// recompile — four channel kernels, sized independently of the grid.
     /// `None` means nothing has changed since the last frame and the engine
     /// should be answered with [`AppData::Skipped`] rather than a scene.
-    fn build_scene(&mut self) -> Option<Scene> {
+    pub fn build_scene(&mut self) -> Option<Scene> {
         let (dbg_r, dbg_g, dbg_b, dbg_a) = self.config.colors.background.to_f32_rgba();
 
         // Get terminal snapshot
@@ -524,45 +615,68 @@ impl TerminalApp {
             return None;
         }
 
-        // Default colors
-        let default_fg = self.config.colors.foreground;
-        let default_bg = self.config.colors.background;
+        // Precompute default colors once before the row loop.
+        let (dfg_r, dfg_g, dfg_b, _) = self.config.colors.foreground.to_f32_rgba();
+        let default_fg_rgb = [dfg_r, dfg_g, dfg_b];
+        let default_bg_rgb = [dbg_r, dbg_g, dbg_b];
 
         // The snapshot's cell geometry is the source of truth for the
         // atlas's bake size, not the startup config.
         self.ensure_atlas(cell_height);
 
-        // Fill the cell buffer FIRST: baking a previously unseen glyph may
-        // grow the atlas, and the program must be compiled against the
-        // atlas extents the frame actually binds.
+        // Fill or patch the cell buffer FIRST: baking a previously unseen
+        // glyph may grow the atlas, and the program must be compiled against
+        // the atlas extents the frame actually binds.
         let font = self.loaded_font.font();
         let blank = self.atlas.blank_uv();
-        let mut cells = Vec::with_capacity(cols * rows * pixelflow_core::CELL_STRIDE);
-        for line in &snapshot.lines[..rows] {
-            for cell in &line.cells[..cols] {
-                let (uv, fg, bg): ((f32, f32), Color, Color) = match cell {
-                    Glyph::Single(cc) | Glyph::WidePrimary(cc) => {
-                        let fg = if cc.attr.fg == Color::Default {
-                            default_fg
-                        } else {
-                            cc.attr.fg
-                        };
-                        let bg = if cc.attr.bg == Color::Default {
-                            default_bg
-                        } else {
-                            cc.attr.bg
-                        };
-                        (self.atlas.uv(&font, cc.c), fg, bg)
+        let mut packer = RowPacker {
+            atlas: &mut self.atlas,
+            font: &font,
+            blank,
+            default_fg_rgb,
+            default_bg_rgb,
+        };
+        let row_stride = cols * pixelflow_core::CELL_STRIDE;
+        let cache_valid = self.cell_buffer.as_ref().is_some_and(|cached| {
+            cached.cols == cols
+                && cached.rows == rows
+                && cached.atlas_generation == self.atlas_generation
+        });
+
+        let cells = if cache_valid {
+            let cached = self
+                .cell_buffer
+                .as_mut()
+                .expect("cache_valid guarantees cell_buffer is Some");
+            if !nothing_drawn_changed {
+                let buf = Arc::make_mut(&mut cached.cells);
+                for (row_idx, line) in snapshot.lines[..rows].iter().enumerate() {
+                    if !line.is_dirty {
+                        continue;
                     }
-                    // A wide glyph's spacer cell shows its background.
-                    Glyph::WideSpacer => (blank, default_fg, default_bg),
-                };
-                let (fg_r, fg_g, fg_b, _) = fg.to_f32_rgba();
-                let (bg_r, bg_g, bg_b, _) = bg.to_f32_rgba();
-                cells
-                    .extend_from_slice(&[uv.0, uv.1, fg_r, fg_g, fg_b, 1.0, bg_r, bg_g, bg_b, 1.0]);
+                    let row_start = row_idx * row_stride;
+                    let row_end = row_start + row_stride;
+                    packer.pack_row(&mut buf[row_start..row_end], &line.cells[..cols]);
+                }
             }
-        }
+            Arc::clone(&cached.cells)
+        } else {
+            let mut buf = vec![0.0f32; rows * row_stride];
+            for (row_idx, line) in snapshot.lines[..rows].iter().enumerate() {
+                let row_start = row_idx * row_stride;
+                let row_end = row_start + row_stride;
+                packer.pack_row(&mut buf[row_start..row_end], &line.cells[..cols]);
+            }
+            let cells = Arc::new(buf);
+            let frame_cells = Arc::clone(&cells);
+            self.cell_buffer = Some(CachedCellBuffer {
+                cells,
+                cols,
+                rows,
+                atlas_generation: self.atlas_generation,
+            });
+            frame_cells
+        };
 
         // The metric is in POINT space; the display scale is the contramap
         // onto the frame's device-pixel lattice, not a factor folded into
@@ -619,7 +733,7 @@ impl TerminalApp {
         scene.set_metrics(metrics);
         Some(Scene::CellGrid(scene.program.frame(
             &scene.params,
-            Arc::new(cells),
+            cells,
             self.atlas.buffer(),
         )))
     }
@@ -906,7 +1020,7 @@ pub fn spawn_terminal_app(params: TerminalAppParams) -> std::io::Result<Terminal
 
     // Register with engine (sends RegisterApp + CreateWindow atomically)
     use pixelflow_runtime::api::public::{Application, EngineEvent};
-    use pixelflow_runtime::WindowDescriptor;
+    use pixelflow_runtime::{ColorSpace, WindowDescriptor};
 
     struct TerminalAppAdapter {
         // Mutex satisfies Sync for Arc<dyn Application + Send + Sync>.
@@ -936,6 +1050,8 @@ pub fn spawn_terminal_app(params: TerminalAppParams) -> std::io::Result<Terminal
         height: params.window_config.height,
         title: params.window_config.title.clone(),
         resizable: true,
+        // Terminal palettes (xterm's, 24-bit SGR) are authored in sRGB.
+        color_space: ColorSpace::Srgb,
     };
 
     let app_arc = std::sync::Arc::new(TerminalAppAdapter {
@@ -1743,5 +1859,224 @@ mod tests {
             "requests: {:?}",
             probe.requests
         );
+    }
+
+    /// Asserts that `incremental` (which patches only dirty rows in its cached
+    /// cell buffer) produces the exact same `Option<Scene>` presence and
+    /// bit-for-bit identical `Vec<f32>` cell buffer as `full` (whose cache is
+    /// cleared before every build so it always repacks all rows).
+    fn assert_incremental_matches_full(
+        incremental: &mut TerminalApp,
+        full: &mut TerminalApp,
+        step: &str,
+    ) {
+        full.cell_buffer = None;
+        let inc_scene = incremental.build_scene();
+        let full_scene = full.build_scene();
+        assert_eq!(
+            inc_scene.is_some(),
+            full_scene.is_some(),
+            "build_scene Some/None mismatch at step: {step}"
+        );
+        if inc_scene.is_none() {
+            return;
+        }
+        let inc_cells = &incremental
+            .cell_buffer
+            .as_ref()
+            .expect("incremental cell_buffer populated")
+            .cells;
+        let full_cells = &full
+            .cell_buffer
+            .as_ref()
+            .expect("full cell_buffer populated")
+            .cells;
+        assert_eq!(
+            inc_cells.as_slice(),
+            full_cells.as_slice(),
+            "incremental cell buffer diverged from full rebuild at step: {step}"
+        );
+    }
+
+    #[test]
+    fn incremental_dirty_row_updates_match_full_rebuild_for_typing_cursor_selection_and_scrollback()
+    {
+        let (mut inc, _w1, _tx1, _e1) = create_test_app();
+        let (mut full, _w2, _tx2, _e2) = create_test_app();
+
+        // Initial blank frame.
+        assert_incremental_matches_full(&mut inc, &mut full, "initial");
+
+        // Interactive typing: single-row edit, SGR colors, wide CJK glyph (WidePrimary + WideSpacer).
+        for (label, bytes) in [
+            ("type ascii", b"hello world" as &[u8]),
+            ("sgr colored text", b"\x1b[31;44mred on blue\x1b[0m"),
+            ("wide glyph", " 中A".as_bytes()),
+            ("second row", b"\r\nline two"),
+            ("cursor motion up and edit", b"\x1b[1;1HZ"),
+            ("cursor motion only", b"\x1b[3;5H"),
+        ] {
+            inc.handle_data(pty(bytes)).expect("inc pty");
+            full.handle_data(pty(bytes)).expect("full pty");
+            assert_incremental_matches_full(&mut inc, &mut full, label);
+        }
+
+        // Clean frame with no changes skips on both.
+        assert_incremental_matches_full(&mut inc, &mut full, "clean frame");
+
+        // Selection: start, extend, and clear.
+        for (label, event) in [
+            (
+                "selection start",
+                EngineEventManagement::MouseClick {
+                    button: MouseButton::Left,
+                    x: 1,
+                    y: 1,
+                },
+            ),
+            (
+                "selection extend",
+                EngineEventManagement::MouseMove {
+                    x: 41,
+                    y: 1,
+                    mods: Default::default(),
+                },
+            ),
+            (
+                "selection release",
+                EngineEventManagement::MouseRelease {
+                    button: MouseButton::Left,
+                    x: 41,
+                    y: 1,
+                },
+            ),
+        ] {
+            inc.handle_management(event.clone()).expect("inc mouse");
+            full.handle_management(event).expect("full mouse");
+            assert_incremental_matches_full(&mut inc, &mut full, label);
+        }
+
+        // Scrollback: emit enough lines to push content into scrollback, then scroll up and back down.
+        let mut flood = Vec::new();
+        for i in 0..40 {
+            flood.extend_from_slice(format!("scroll line {i}\r\n").as_bytes());
+        }
+        inc.handle_data(pty(&flood)).expect("inc flood");
+        full.handle_data(pty(&flood)).expect("full flood");
+        assert_incremental_matches_full(&mut inc, &mut full, "after scrollback flood");
+
+        assert!(inc.emulator.scroll_viewport(5));
+        assert!(full.emulator.scroll_viewport(5));
+        assert_incremental_matches_full(&mut inc, &mut full, "scrolled up into history");
+
+        assert!(inc.emulator.scroll_viewport(-5));
+        assert!(full.emulator.scroll_viewport(-5));
+        assert_incremental_matches_full(&mut inc, &mut full, "scrolled back to live screen");
+    }
+
+    #[test]
+    fn incremental_cell_buffer_invalidates_and_matches_full_rebuild_on_resize_and_dpi_change() {
+        let (mut inc, _w1, _tx1, _e1) = create_test_app();
+        let (mut full, _w2, _tx2, _e2) = create_test_app();
+
+        inc.handle_data(pty(b"row zero\r\nrow one"))
+            .expect("inc pty");
+        full.handle_data(pty(b"row zero\r\nrow one"))
+            .expect("full pty");
+        assert_incremental_matches_full(&mut inc, &mut full, "initial content");
+
+        // Resize changes grid dimensions, invalidating the cached buffer.
+        let resize = EngineEventControl::Resized {
+            id: WindowId(0),
+            width_px: 500,
+            height_px: 320,
+        };
+        inc.handle_control(resize.clone()).expect("inc resize");
+        full.handle_control(resize).expect("full resize");
+        // Clear any scenes already built inside handle_control::send_frame and compare next dirty edit.
+        inc.handle_data(pty(b" after resize")).expect("inc pty");
+        full.handle_data(pty(b" after resize")).expect("full pty");
+        assert_incremental_matches_full(&mut inc, &mut full, "after resize");
+
+        // DPI scale change bumps atlas_generation and invalidates the cached buffer
+        // even when no terminal rows are dirty.
+        let gen_before = inc.atlas_generation;
+        inc.set_density(2.0);
+        full.set_density(2.0);
+        assert_incremental_matches_full(&mut inc, &mut full, "after dpi change");
+        assert_eq!(
+            inc.atlas_generation,
+            gen_before + 1,
+            "atlas_generation must increment when DPI scale rebuilds the atlas"
+        );
+        assert_eq!(
+            inc.cell_buffer.as_ref().unwrap().atlas_generation,
+            inc.atlas_generation
+        );
+    }
+
+    #[test]
+    fn consecutive_single_row_edits_reuse_arc_when_prior_frame_dropped_and_cow_when_held() {
+        let (mut app, _writer_rx, _tx, _engine) = create_test_app();
+
+        // First frame populates the cache.
+        app.handle_data(pty(b"hello")).expect("pty 0");
+        let frame0 = app.build_scene().expect("frame 0");
+        let ptr0 = Arc::clone(&app.cell_buffer.as_ref().unwrap().cells);
+        drop(frame0);
+        // Drop our local clone after capturing ptr0? Keep a raw pointer instead so
+        // `cached.cells` has strong_count == 1 when the next build_scene runs.
+        let raw_ptr0 = Arc::as_ptr(&ptr0);
+        drop(ptr0);
+
+        // Second single-row edit with previous frame dropped: must reuse the exact same Arc allocation.
+        app.handle_data(pty(b"\x1b[1;1HX")).expect("pty 1");
+        let frame1 = app.build_scene().expect("frame 1");
+        let ptr1 = Arc::clone(&app.cell_buffer.as_ref().unwrap().cells);
+        assert_eq!(
+            Arc::as_ptr(&ptr1),
+            raw_ptr0,
+            "single-row edit with dropped previous frame must reuse Arc<Vec<f32>> in place"
+        );
+        let raw_ptr1 = Arc::as_ptr(&ptr1);
+        let snapshot1 = (*ptr1).clone();
+
+        // Third single-row edit while `frame1` (and `ptr1`) are STILL HELD:
+        // Arc::make_mut must clone-on-write so the in-flight frame stays immutable.
+        app.handle_data(pty(b"\x1b[1;1HY")).expect("pty 2");
+        let frame2 = app.build_scene().expect("frame 2");
+        let ptr2 = Arc::clone(&app.cell_buffer.as_ref().unwrap().cells);
+        assert!(
+            !Arc::ptr_eq(&ptr1, &ptr2),
+            "edit while prior frame is still held must CoW into a fresh Arc"
+        );
+        assert_eq!(
+            *ptr1, snapshot1,
+            "in-flight frame's cell buffer must remain unmodified after CoW"
+        );
+        assert_ne!(
+            *ptr2, snapshot1,
+            "new frame's cell buffer must reflect the edited row"
+        );
+
+        // Drop all references to frame1 and frame2, then do another edit:
+        // must reuse ptr2's Arc allocation in place (Arc::ptr_eq).
+        let raw_ptr2 = Arc::as_ptr(&ptr2);
+        drop(ptr1);
+        drop(frame1);
+        drop(ptr2);
+        drop(frame2);
+        assert_ne!(raw_ptr1, raw_ptr2);
+
+        app.handle_data(pty(b"\x1b[1;1HZ")).expect("pty 3");
+        let frame3 = app.build_scene().expect("frame 3");
+        let ptr3 = Arc::clone(&app.cell_buffer.as_ref().unwrap().cells);
+        assert_eq!(
+            Arc::as_ptr(&ptr3),
+            raw_ptr2,
+            "subsequent single-row edit after prior frame drops must reuse Arc<Vec<f32>>"
+        );
+        drop(ptr3);
+        drop(frame3);
     }
 }

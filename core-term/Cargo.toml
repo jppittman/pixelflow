@@ -63,6 +63,10 @@ harness = false
 name = "keybinding_benchmark"
 harness = false
 
+[[bench]]
+name = "build_scene"
+harness = false
+
 [[bin]]
 name = "core-term"
 path = "src/main.rs"

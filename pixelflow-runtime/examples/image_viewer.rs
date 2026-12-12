@@ -75,6 +75,7 @@ fn main() -> anyhow::Result<()> {
         height: H,
         title: "Image Viewer".into(),
         resizable: false,
+        ..Default::default()
     };
     let engine_handle = unregistered_handle.register(Arc::new(DummyApp), window)?;
 

@@ -1,4 +1,5 @@
-use super::messages::{DisplayControl, DisplayData, DisplayEvent, DisplayMgmt, Window};
+use super::messages::{DisplayControl, DisplayData, DisplayEvent, DisplayMgmt, Surface, Window};
+use crate::pixel::PlatformFrame;
 use actor_scheduler::{ActorStatus, HandlerError, HandlerResult, SystemStatus};
 
 /// One thing a [`PlatformOps`] step produced.
@@ -50,7 +51,25 @@ impl DriverOut {
 /// [`DriverOut`] rather than sent, so an implementation can be driven and observed with no
 /// engine, no scheduler, and no channels in the loop. Performing the real sends is
 /// `PlatformActor`'s job.
+///
+/// The ops also make frame memory, because only the platform can make memory its compositor
+/// reads without a copy (on X11, only through its display connection). They allocate when
+/// `PlatformActor` asks and decide nothing about how many frames exist or who holds them; that
+/// is the `WindowKeeper`'s.
 pub trait PlatformOps: Send + 'static {
+    /// Frames per window: one is shown while the others are drawn. At least one; with one, the
+    /// renderer waits for every present. How many a platform needs depends on how long its
+    /// compositor holds a shown frame, so it is the platform's to say, by measurement.
+    const FRAMES: usize;
+
+    /// One frame for `surface`, at its sample lattice (`frame_width × frame_height`), not its
+    /// point extent. Its pitch is whatever this platform's memory needs, `>= frame_width`.
+    ///
+    /// Called [`FRAMES`](Self::FRAMES) times per surface change, by the
+    /// [`WindowKeeper`](super::window_keeper::WindowKeeper). There is no way to refuse: a platform that cannot allocate a frame for a window
+    /// it just reported cannot show that window, and panics saying why.
+    fn allocate(&mut self, surface: &Surface) -> PlatformFrame;
+
     fn handle_data(&mut self, data: DisplayData, out: &mut DriverOut) -> HandlerResult;
     fn handle_control(&mut self, ctrl: DisplayControl, out: &mut DriverOut) -> HandlerResult;
     fn handle_management(&mut self, mgmt: DisplayMgmt, out: &mut DriverOut) -> HandlerResult;

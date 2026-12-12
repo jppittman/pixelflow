@@ -4,7 +4,7 @@
     reason = "this internal wrapper mirrors Objective-C runtime conventions and ABI encodings"
 )]
 
-use crate::api::public::WindowDescriptor;
+use crate::api::public::{ColorSpace, WindowDescriptor};
 use crate::error::RuntimeError;
 use crate::platform::macos::cocoa::{NSPoint, NSRect, NSSize, NSView, NSWindow};
 use crate::platform::macos::sys::{self, Id, BOOL, NO, YES};
@@ -104,6 +104,8 @@ pub struct MacWindow {
 
 impl MacWindow {
     pub fn new(desc: WindowDescriptor) -> Result<Self, RuntimeError> {
+        // The one color space there is; a second is a compile error here until macOS shows it.
+        let ColorSpace::Srgb = desc.color_space;
         let rect = NSRect::new(
             NSPoint::new(0.0, 0.0),
             NSSize::new(desc.width as f64, desc.height as f64),
@@ -279,11 +281,12 @@ impl MacWindow {
         }
     }
 
-    /// Present a frame to the window and return it for reuse.
+    /// Present a frame to the window and return it for reuse. Its rows are read
+    /// `frame.pitch()` apart.
     pub fn present(
         &mut self,
-        frame: pixelflow_graphics::render::Frame<pixelflow_graphics::render::color::Rgba8>,
-    ) -> pixelflow_graphics::render::Frame<pixelflow_graphics::render::color::Rgba8> {
+        frame: crate::platform::PlatformFrame,
+    ) -> crate::platform::PlatformFrame {
         // Metal presentation logic.
         unsafe {
             // Ensure drawable size matches frame
@@ -300,7 +303,7 @@ impl MacWindow {
 
                 let region = sys::MTLRegion::new_2d(0, 0, frame.width, frame.height);
                 let bytes = frame.as_bytes().as_ptr() as *const c_void;
-                let bytes_per_row = frame.width * 4;
+                let bytes_per_row = frame.bytes_per_row();
 
                 sys::send_4::<(), sys::MTLRegion, usize, *const c_void, usize>(
                     texture,

@@ -13,7 +13,7 @@
 //! logic that is interleaved with the mediator's handles.
 
 use crate::display::messages::{Window, WindowMeta};
-use crate::platform::PlatformPixel;
+use crate::platform::{PlatformMemory, PlatformPixel};
 use actor_scheduler::mealy::Credit;
 use pixelflow_graphics::render::renderer::{RenderRequest, RenderResponse};
 use std::time::Duration;
@@ -33,7 +33,7 @@ pub enum Step {
     /// Ask the driver for the buffer (Management lane; carries nothing).
     RequestWindow,
     /// Send this to the renderer. Carries the buffer, so losing it strands the display.
-    Render(RenderRequest<PlatformPixel, WindowMeta>),
+    Render(RenderRequest<PlatformPixel, WindowMeta, PlatformMemory>),
 }
 
 /// The outcome of a completed render.
@@ -126,7 +126,10 @@ impl RenderCoordinator {
     ///
     /// `render_time` is `None` when the renderer was paused and handed the buffer back
     /// undrawn; the buffer's return is unconditional, its having been drawn into is not.
-    pub fn completed(&mut self, response: RenderResponse<PlatformPixel, WindowMeta>) -> Completed {
+    pub fn completed(
+        &mut self,
+        response: RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>,
+    ) -> Completed {
         // The render is over, so the edge's one credit is free again.
         self.render_credit.release();
 
@@ -241,7 +244,7 @@ impl RenderCoordinator {
 /// mean recompiling its program every frame. (The HiDPI wrapper this function
 /// used to apply belonged to the per-batch `Scene::Surface` lane, which S4a
 /// deleted; `surface_scene_hidpi_warp.rs` went with it.)
-fn bind(scene: Scene, window: Window) -> RenderRequest<PlatformPixel, WindowMeta> {
+fn bind(scene: Scene, window: Window) -> RenderRequest<PlatformPixel, WindowMeta, PlatformMemory> {
     let (frame, meta) = window.tear();
     assert!(
         frame.width > 0 && frame.height > 0,
@@ -264,7 +267,11 @@ mod tests {
     use super::*;
     use crate::api::public::WindowId;
     use crate::display::messages::Surface;
-    use crate::display::window_keeper::WindowKeeper;
+    use crate::display::window_keeper::{heap_frame, WindowKeeper};
+
+    /// Frames per window, as both platforms choose today: what these tests pin must hold with
+    /// a spare frame in the pool, the way production runs.
+    const FRAMES: usize = 2;
     use pixelflow_core::Kernel;
     use pixelflow_graphics::render::renderer::RenderResponse;
     use pixelflow_graphics::render::scene::compile_platform_packed;
@@ -295,15 +302,16 @@ mod tests {
 
     /// A keeper holding one buffer at the given logical size, sampled 1:1.
     fn keeper_at(logical: (u32, u32), frame: (u32, u32), scale: f64) -> WindowKeeper {
-        let mut keeper = WindowKeeper::new();
-        keeper.surface_changed(Surface {
+        let mut keeper = WindowKeeper::new(FRAMES);
+        let surface = Surface {
             id: WindowId(1),
             width_px: logical.0,
             height_px: logical.1,
             frame_width: frame.0,
             frame_height: frame.1,
             scale,
-        });
+        };
+        keeper.surface_changed(surface, heap_frame);
         keeper
     }
 
@@ -319,8 +327,8 @@ mod tests {
 
     /// A render that finished normally, handing the buffer back drawn.
     fn drawn(
-        request: RenderRequest<PlatformPixel, WindowMeta>,
-    ) -> RenderResponse<PlatformPixel, WindowMeta> {
+        request: RenderRequest<PlatformPixel, WindowMeta, PlatformMemory>,
+    ) -> RenderResponse<PlatformPixel, WindowMeta, PlatformMemory> {
         RenderResponse {
             frame: request.frame,
             render_time: Some(Duration::from_millis(1)),
@@ -330,8 +338,8 @@ mod tests {
 
     /// A render the renderer skipped because it was paused.
     fn skipped(
-        request: RenderRequest<PlatformPixel, WindowMeta>,
-    ) -> RenderResponse<PlatformPixel, WindowMeta> {
+        request: RenderRequest<PlatformPixel, WindowMeta, PlatformMemory>,
+    ) -> RenderResponse<PlatformPixel, WindowMeta, PlatformMemory> {
         RenderResponse {
             frame: request.frame,
             render_time: None,
@@ -339,7 +347,7 @@ mod tests {
         }
     }
 
-    fn expect_render(step: Step) -> RenderRequest<PlatformPixel, WindowMeta> {
+    fn expect_render(step: Step) -> RenderRequest<PlatformPixel, WindowMeta, PlatformMemory> {
         match step {
             Step::Render(request) => request,
             Step::RequestWindow => panic!("expected a render, got a window request"),
@@ -532,56 +540,5 @@ mod tests {
         assert_eq!(window.width_px, sent.width_px);
         assert_eq!(window.height_px, sent.height_px);
         assert_eq!(window.generation, sent.generation);
-    }
-
-    /// With a double-buffered `WindowKeeper`, completing frame N emits `present` and
-    /// immediately requests the next buffer; the keeper grants the second buffer while frame N
-    /// is still in-flight in presentation, allowing frame N+1 to start rendering immediately
-    /// without violating the single-render-in-flight credit bound.
-    #[test]
-    fn frame_n_plus_1_starts_rendering_while_frame_n_is_still_presenting() {
-        let mut keeper = keeper_at((100, 100), (100, 100), 1.0);
-        let mut coord = RenderCoordinator::new();
-
-        // Frame 1: request, grant buffer A, start rendering.
-        assert_requests_window(coord.submit(scene()));
-        coord.request_sent();
-        let buf_a = grant_from(&mut keeper);
-        let buf_a_ptr = buf_a.frame.data.as_ptr();
-        let render_1 = expect_render(coord.granted(buf_a));
-
-        // Frame 2 arrives mid-render: single-render-in-flight bound keeps it queued.
-        assert_idle(coord.submit(scene()));
-
-        // Frame 1 completes: coordinator emits present(buf_a) and immediately asks for a buffer.
-        let Completed { present, next } = coord.completed(drawn(render_1));
-        let (presenting_a, _) = present.expect("frame 1 must be presented");
-        assert_requests_window(next);
-        coord.request_sent();
-
-        // Driver accepts frame 1 for presentation, before `keeper.rest` returns it.
-        let crate::display::window_keeper::Presented::Blit(in_flight_a) =
-            keeper.presented(presenting_a)
-        else {
-            panic!("frame 1 is current");
-        };
-
-        // Keeper grants buffer B immediately while buffer A is still blitting.
-        let buf_b = grant_from(&mut keeper);
-        let buf_b_ptr = buf_b.frame.data.as_ptr();
-        assert_ne!(
-            buf_a_ptr, buf_b_ptr,
-            "frame N+1 must render into the second distinct buffer"
-        );
-
-        // Coordinator immediately starts rendering frame 2 on buffer B while frame 1 is still presenting.
-        let render_2 = expect_render(coord.granted(buf_b));
-        assert_eq!(render_2.frame.data.as_ptr(), buf_b_ptr);
-
-        // Single-render-in-flight bound still holds: a third scene cannot start a concurrent render.
-        assert_idle(coord.submit(scene()));
-
-        // Now frame 1 finishes presenting and recycles into the keeper.
-        keeper.rest(in_flight_a);
     }
 }

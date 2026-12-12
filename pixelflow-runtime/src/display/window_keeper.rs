@@ -1,33 +1,23 @@
-//! The driver's ownership of the window buffer.
+//! The driver's ownership of the window's frame buffers.
 //!
-//! The buffer is **pulled, not pushed**: this type allocates it, keeps it at rest, lends it out
-//! on request, and takes it back after presentation. See §8 of
+//! The buffers are **pulled, not pushed**: this type keeps them at rest, lends them out on
+//! request, and takes them back after presentation. See §8 of
 //! `docs/runtime/pixelflow-runtime-engine-mesh-migration.md` for why that direction rather than
-//! the reverse — briefly, the OS decides the size, and the intended zero-copy endgame has the
-//! renderer writing into memory only the driver can obtain.
+//! the reverse — briefly, the OS decides the size, and the zero-copy design has the renderer
+//! writing into memory only the platform can obtain.
 //!
 //! # Why this is platform-agnostic
 //!
-//! Nothing here is X11- or Cocoa-specific: a buffer is a [`Frame`] of platform pixels, and
-//! allocating one needs a width and a height. Keeping it out of the `PlatformOps` impls means
-//! the policy is written once rather than twice, and in particular means it is not written a
-//! second time in the macOS half, which cannot be compiled on a Linux dev box. The ops report
-//! the geometry the OS gave them; this decides what buffer exists.
+//! Nothing here is X11- or Cocoa-specific. The platform *makes* each frame
+//! ([`PlatformOps::allocate`](super::ops::PlatformOps::allocate)), because only it can make memory
+//! its compositor reads; this decides how many exist, which one is current, and who holds each.
+//! Keeping that policy out of the `PlatformOps` impls means it is written once rather than
+//! twice, and in particular not a second time in the macOS half, which cannot be compiled on a
+//! Linux dev box (`docs/runtime/2026-12-11-zero-copy-presentation.md` §3.5).
 
 use super::messages::{Generation, Surface, Window};
-use crate::pixel::PlatformPixel;
-use pixelflow_graphics::render::Frame;
+use crate::pixel::PlatformFrame;
 use std::collections::VecDeque;
-
-/// Number of framebuffers kept per current generation (double buffering).
-///
-/// Two buffers overlap rendering with presentation on the existing actor
-/// topology: `CoordinatorNode::flush` sends `Present` (Data lane) and
-/// `RequestWindow` (Management lane) together, and the scheduler drains
-/// Management before Data. The spare buffer is therefore granted to the
-/// renderer before the platform thread starts blitting frame N, keeping
-/// steady-state memory bounded to 2x a single framebuffer.
-pub const BUFFER_POOL_SIZE: usize = 2;
 
 /// What the driver should do with a buffer handed back to be presented.
 ///
@@ -37,7 +27,7 @@ pub const BUFFER_POOL_SIZE: usize = 2;
 #[derive(Debug)]
 #[must_use = "the buffer is inside; dropping this destroys a live framebuffer"]
 pub enum Presented {
-    /// Still the buffer the driver wants. Blit it, then give it back with [`WindowKeeper::rest`].
+    /// Still a buffer the driver wants. Blit it, then give it back with [`WindowKeeper::rest`].
     Blit(Window),
     /// A resize replaced this buffer while it was out. Its pixels are internally consistent but
     /// the native window is a different shape now, so blitting it would show a stale-sized
@@ -46,14 +36,17 @@ pub enum Presented {
     Superseded,
 }
 
-/// Owns the window's double-buffered framebuffer pool on behalf of the driver.
-#[derive(Debug, Default)]
+/// Owns the window's frame pool on behalf of the driver: `frames` frames per generation, how
+/// many being the platform's choice ([`PlatformOps::FRAMES`](super::ops::PlatformOps::FRAMES)).
+#[derive(Debug)]
 pub struct WindowKeeper {
-    /// Resting buffers not currently held by the renderer or the presenter.
-    /// Bounded to [`BUFFER_POOL_SIZE`] live buffers per current generation.
+    /// Frames per generation. At least one.
+    frames: usize,
+    /// Buffers of the current generation that nobody is drawing into or showing. At most
+    /// `frames`.
     resting: VecDeque<Window>,
-    /// The newest generation this keeper has allocated. Anything older is a buffer a resize has
-    /// replaced, wherever it currently is (renderer or presenter).
+    /// The newest generation this keeper has allocated. Anything older is a buffer a resize
+    /// has replaced, wherever it currently is (renderer or platform).
     generation: Generation,
     /// Somebody asked for a buffer and has not been given one yet.
     ///
@@ -68,29 +61,64 @@ pub struct WindowKeeper {
 }
 
 impl WindowKeeper {
-    /// No window yet.
+    /// No window yet; each window it is given will have `frames` frames.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `frames` is zero: a pool of no frames can never grant one, and the renderer
+    /// would wait forever without a word.
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(frames: usize) -> Self {
+        assert!(
+            frames >= 1,
+            "a window keeper needs at least one frame per window"
+        );
+        Self {
+            frames,
+            resting: VecDeque::with_capacity(frames),
+            generation: Generation::NONE,
+            wanted: false,
+        }
     }
 
-    /// The platform reported a window at this geometry — allocate the double-buffer pool for it.
+    /// The platform reported a window at this geometry: make its pool, calling `allocate` once
+    /// per frame.
     ///
     /// Used for the initial creation and for every resize alike, because they are the same
     /// event as far as the buffers are concerned: the old ones, if any, are now the wrong size.
-    /// Allocating immediately rather than deferring until outstanding buffers come back is
-    /// what lets the very next request be granted at the *new* size; old buffers are dropped
-    /// when they return from either the renderer or the presenter, recognised as stale by their
-    /// generation.
-    pub fn surface_changed(&mut self, surface: Surface) {
+    /// Allocating immediately rather than waiting for outstanding buffers to come back is what
+    /// lets the very next request be granted at the *new* size; old buffers are dropped when
+    /// they return, recognised as stale by their generation.
+    ///
+    /// The keeper calls `allocate` rather than taking frames so that how many is its decision
+    /// alone; the platform only ever answers "one frame for this surface".
+    ///
+    /// # Panics
+    ///
+    /// Panics if a frame is not the surface's sample lattice: one allocated at the point extent
+    /// would render at half density on a Retina display and be invisible on any 1:1 monitor.
+    pub fn surface_changed(
+        &mut self,
+        surface: Surface,
+        mut allocate: impl FnMut(&Surface) -> PlatformFrame,
+    ) {
         self.generation = self.generation.next();
         self.resting.clear();
-        for _ in 0..BUFFER_POOL_SIZE {
+        let lattice = (surface.frame_width as usize, surface.frame_height as usize);
+        for _ in 0..self.frames {
+            let frame = allocate(&surface);
+            assert_eq!(
+                (frame.width, frame.height),
+                lattice,
+                "the platform allocated a {}x{} frame for a surface whose lattice is {}x{}",
+                frame.width,
+                frame.height,
+                lattice.0,
+                lattice.1
+            );
             self.resting.push_back(Window {
                 id: surface.id,
-                // The lattice, not the layout: allocating at the point extent would render at half
-                // density on a Retina display and be invisible on any 1:1 monitor.
-                frame: Frame::<PlatformPixel>::new(surface.frame_width, surface.frame_height),
+                frame,
                 width_px: surface.width_px,
                 height_px: surface.height_px,
                 scale: surface.scale,
@@ -112,7 +140,7 @@ impl WindowKeeper {
     /// A buffer to hand out right now, if one is free and somebody is waiting for it.
     ///
     /// Call after anything that can change either half of that: a request arriving, a buffer
-    /// coming back from presentation, or a resize allocating a new pool.
+    /// coming back from presentation, or a resize making a new pool.
     #[must_use = "this is the grant; dropping it strands the renderer until its next request"]
     pub fn pending_grant(&mut self) -> Option<Window> {
         if !self.wanted {
@@ -140,17 +168,27 @@ impl WindowKeeper {
     }
 
     /// Put a buffer back at rest after it has been blitted.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this would make more than `frames` buffers of the current generation rest at
+    /// once: a buffer was rested twice, and two holders now share one frame.
     pub fn rest(&mut self, window: Window) {
         // A resize can land between `presented` and here, in which case this buffer is already
         // superseded and `resting` holds the new generation's buffers. Restoring it would put a
         // wrong-sized buffer back into circulation.
         if window.generation != self.generation {
+            log::debug!(
+                "Dropping buffer {} returned after the resize to buffer {}",
+                window.generation,
+                self.generation
+            );
             return;
         }
-        debug_assert!(
-            self.resting.len() < BUFFER_POOL_SIZE,
+        assert!(
+            self.resting.len() < self.frames,
             "more than {} live buffers of generation {}: {} resting, one returned",
-            BUFFER_POOL_SIZE,
+            self.frames,
             window.generation,
             self.resting.len()
         );
@@ -158,15 +196,44 @@ impl WindowKeeper {
     }
 }
 
+/// A heap frame at `surface`'s lattice: the allocator for tests that drive a keeper with no
+/// platform.
+#[cfg(test)]
+pub(crate) fn heap_frame(surface: &Surface) -> PlatformFrame {
+    PlatformFrame::new(surface.frame_width, surface.frame_height)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The frame counts the laws are checked at: today's single buffer, the platforms' current
+    /// choice, and one past it.
+    const COUNTS: [usize; 3] = [1, 2, 3];
 
     /// Request a buffer and take whatever answer is available immediately — the two-step the
     /// driver performs on every `RequestWindow`, as one call so the tests read as asks.
     fn ask(keeper: &mut WindowKeeper) -> Option<Window> {
         keeper.request();
         keeper.pending_grant()
+    }
+
+    /// Ask until refused, returning everything lent.
+    fn drain(keeper: &mut WindowKeeper) -> Vec<Window> {
+        std::iter::from_fn(|| ask(keeper)).collect()
+    }
+
+    /// The platform reports `surface`, as `PlatformActor` relays it.
+    fn resize(keeper: &mut WindowKeeper, surface: Surface) {
+        keeper.surface_changed(surface, heap_frame);
+    }
+
+    /// Present a current buffer and rest it, as the driver does after a blit.
+    fn blit_and_rest(keeper: &mut WindowKeeper, window: Window) {
+        let Presented::Blit(window) = keeper.presented(window) else {
+            panic!("nothing resized, so this buffer is current");
+        };
+        keeper.rest(window);
     }
 
     /// A 1:1 surface, as X11 and a non-Retina Mac report.
@@ -181,131 +248,175 @@ mod tests {
         }
     }
 
-    #[test]
-    fn two_distinct_buffers_are_lent_before_none_and_both_recycle() {
-        let mut keeper = WindowKeeper::new();
-        keeper.surface_changed(flat(4, 4));
-
-        let first = ask(&mut keeper).expect("first buffer is resting");
-        let second = ask(&mut keeper).expect("second buffer is resting");
-        assert_ne!(
-            first.frame.data.as_ptr(),
-            second.frame.data.as_ptr(),
-            "double-buffered pool must grant two distinct backing buffers"
-        );
-        assert!(
-            ask(&mut keeper).is_none(),
-            "pool is bounded to 2 buffers, so a third borrower gets nothing"
-        );
-
-        let Presented::Blit(first) = keeper.presented(first) else {
-            panic!("nothing resized, so first is still current");
-        };
-        keeper.rest(first);
-        let recycled_first = keeper
-            .pending_grant()
-            .expect("the pending third ask is answered when the first buffer returns");
-
-        let Presented::Blit(second) = keeper.presented(second) else {
-            panic!("nothing resized, so second is still current");
-        };
-        keeper.rest(second);
-        let recycled_second = ask(&mut keeper).expect("second buffer is available again");
-
-        assert_ne!(
-            recycled_first.frame.data.as_ptr(),
-            recycled_second.frame.data.as_ptr(),
-            "both recycled buffers remain distinct"
-        );
-        assert!(
-            ask(&mut keeper).is_none(),
-            "both recycled buffers are out again"
-        );
+    fn assert_distinct(windows: &[Window], n: usize) {
+        let mut addresses: Vec<_> = windows.iter().map(|w| w.frame.data.as_ptr()).collect();
+        addresses.sort();
+        addresses.dedup();
+        assert_eq!(addresses.len(), n, "n = {n}: the frames lent share memory");
     }
 
     #[test]
-    fn a_resize_while_both_buffers_are_out_supersedes_both() {
-        // The one identity check the pull protocol keeps (§8). Binding the kernel to the frame
-        // makes the pixels correct *for that buffer*; it cannot make an old-sized buffer correct
-        // for a window that is now a different shape.
-        let mut keeper = WindowKeeper::new();
-        keeper.surface_changed(flat(4, 4));
-        let old1 = ask(&mut keeper).expect("first buffer is resting");
-        let old2 = ask(&mut keeper).expect("second buffer is resting");
-
-        keeper.surface_changed(flat(8, 8));
-
-        assert!(
-            matches!(keeper.presented(old1), Presented::Superseded),
-            "first old-size buffer must not be blitted onto a resized window"
-        );
-        assert!(
-            matches!(keeper.presented(old2), Presented::Superseded),
-            "second old-size buffer must not be blitted onto a resized window"
-        );
-        let fresh1 = ask(&mut keeper).expect("the resize already allocated the first new buffer");
-        let fresh2 = ask(&mut keeper).expect("the resize already allocated the second new buffer");
-        assert_eq!((fresh1.width_px, fresh1.height_px), (8, 8));
-        assert_eq!((fresh2.width_px, fresh2.height_px), (8, 8));
-        assert!(
-            ask(&mut keeper).is_none(),
-            "new generation is also bounded to 2 buffers"
-        );
+    #[should_panic(expected = "at least one frame")]
+    fn a_keeper_of_no_frames_is_refused() {
+        let _keeper = WindowKeeper::new(0);
     }
 
     #[test]
-    fn a_resize_between_presentation_and_rest_does_not_restore_either_old_buffer() {
-        // `presented` and `rest` are two steps because the blit in between is platform-specific,
-        // and a resize can land in that gap. Putting blitted old buffers back unconditionally
-        // would pollute or overwrite the new generation's pool.
-        let mut keeper = WindowKeeper::new();
-        keeper.surface_changed(flat(4, 4));
-        let old1 = ask(&mut keeper).expect("first buffer is resting");
-        let old2 = ask(&mut keeper).expect("second buffer is resting");
+    fn it_lends_exactly_n_distinct_frames_then_none_and_each_comes_back() {
+        for n in COUNTS {
+            let mut keeper = WindowKeeper::new(n);
+            resize(&mut keeper, flat(4, 4));
 
-        let Presented::Blit(old1) = keeper.presented(old1) else {
-            panic!("current at the time it was handed back");
-        };
-        let Presented::Blit(old2) = keeper.presented(old2) else {
-            panic!("current at the time it was handed back");
-        };
-        keeper.surface_changed(flat(8, 8));
-        keeper.rest(old1);
-        keeper.rest(old2);
+            let lent = drain(&mut keeper);
+            assert_eq!(lent.len(), n, "n = {n}: lends every frame, then refuses");
+            assert_distinct(&lent, n);
 
-        let fresh1 = ask(&mut keeper).expect("first new buffer is resting");
-        let fresh2 = ask(&mut keeper).expect("second new buffer is resting");
-        assert_eq!(
-            (fresh1.width_px, fresh1.height_px),
-            (8, 8),
-            "the resize's first buffer must survive late returns of old ones"
-        );
-        assert_eq!(
-            (fresh2.width_px, fresh2.height_px),
-            (8, 8),
-            "the resize's second buffer must survive late returns of old ones"
-        );
+            for window in lent {
+                blit_and_rest(&mut keeper, window);
+            }
+            let again = drain(&mut keeper);
+            assert_eq!(
+                again.len(),
+                n,
+                "n = {n}: every frame is lent again once rested"
+            );
+            assert_distinct(&again, n);
+        }
+    }
+
+    /// The reason the keeper remembers a request at all: the buffer's return and the next
+    /// request travel different lanes, and the request is drained first. Refusing it outright
+    /// costs a frame on *every* cycle, not just under contention.
+    #[test]
+    fn a_request_made_while_every_frame_is_out_is_granted_when_one_is_released() {
+        for n in COUNTS {
+            let mut keeper = WindowKeeper::new(n);
+            resize(&mut keeper, flat(4, 4));
+            let mut lent = drain(&mut keeper);
+            assert!(
+                ask(&mut keeper).is_none(),
+                "n = {n}: all out; nothing to give"
+            );
+
+            blit_and_rest(&mut keeper, lent.pop().expect("n >= 1"));
+            assert!(
+                keeper.pending_grant().is_some(),
+                "n = {n}: the outstanding request is answered the moment a frame is free"
+            );
+            assert!(
+                keeper.pending_grant().is_none(),
+                "n = {n}: and answering it consumes it — one request, one grant"
+            );
+        }
+    }
+
+    /// The one identity check the pull protocol keeps (§8). Binding the kernel to the frame
+    /// makes the pixels correct *for that buffer*; it cannot make an old-sized buffer correct
+    /// for a window that is now a different shape. "Wherever it is": still with the renderer,
+    /// accepted for presentation but not yet rested, or at rest in the keeper.
+    #[test]
+    fn a_resize_supersedes_every_frame_of_the_old_generation_wherever_it_is() {
+        for n in COUNTS {
+            let mut keeper = WindowKeeper::new(n);
+            resize(&mut keeper, flat(4, 4));
+            let mut lent = drain(&mut keeper);
+            // One frame is mid-presentation (accepted, not yet rested); for n > 1 one more is
+            // back at rest; the rest are still with the renderer.
+            let Presented::Blit(presenting) = keeper.presented(lent.pop().expect("n >= 1")) else {
+                panic!("current at the time it was handed back");
+            };
+            if let Some(window) = lent.pop() {
+                blit_and_rest(&mut keeper, window);
+            }
+
+            resize(&mut keeper, flat(8, 8));
+
+            for old in lent {
+                assert!(
+                    matches!(keeper.presented(old), Presented::Superseded),
+                    "n = {n}: an old frame out with the renderer must not be blitted"
+                );
+            }
+            keeper.rest(presenting);
+            let fresh = drain(&mut keeper);
+            assert_eq!(
+                fresh.len(),
+                n,
+                "n = {n}: the new generation lends exactly n; no old frame came back to rest"
+            );
+            assert!(
+                fresh.iter().all(|w| (w.width_px, w.height_px) == (8, 8)),
+                "n = {n}: every frame lent after the resize is the new size"
+            );
+            assert_distinct(&fresh, n);
+        }
+    }
+
+    /// A request that arrives while every frame is out, then a resize: the waiting renderer
+    /// gets a *new* frame, without having to notice the resize or ask again.
+    #[test]
+    fn a_pending_request_is_answered_by_a_resize() {
+        for n in COUNTS {
+            let mut keeper = WindowKeeper::new(n);
+            resize(&mut keeper, flat(4, 4));
+            let old = drain(&mut keeper);
+
+            resize(&mut keeper, flat(8, 8));
+            let fresh = keeper
+                .pending_grant()
+                .expect("the resize made a pool and somebody is waiting for a frame");
+            assert_eq!((fresh.width_px, fresh.height_px), (8, 8), "n = {n}");
+            for window in old {
+                assert!(
+                    matches!(keeper.presented(window), Presented::Superseded),
+                    "n = {n}: an old frame is recognised as stale when it comes back"
+                );
+            }
+        }
+    }
+
+    /// With one frame the keeper is exactly the single buffer it was before the pool: lent
+    /// once, refused while out, a request then answered by its return, and a resize while it
+    /// is out superseding it without waiting for it.
+    #[test]
+    fn with_one_frame_it_is_the_single_buffer() {
+        let mut keeper = WindowKeeper::new(1);
+        resize(&mut keeper, flat(4, 4));
+
+        let window = ask(&mut keeper).expect("the buffer is resting");
         assert!(
             ask(&mut keeper).is_none(),
-            "late returns of superseded buffers must not grow the pool beyond 2"
+            "there is exactly one buffer, so a second borrower gets nothing"
         );
+        blit_and_rest(&mut keeper, window);
+        assert!(
+            keeper.pending_grant().is_some(),
+            "the refused request is answered when the buffer returns"
+        );
+
+        resize(&mut keeper, flat(4, 4));
+        let old = ask(&mut keeper).expect("the buffer is resting");
+        resize(&mut keeper, flat(8, 8));
+        assert!(matches!(keeper.presented(old), Presented::Superseded));
+        let fresh = ask(&mut keeper).expect("the resize already made the new buffer");
+        assert_eq!((fresh.width_px, fresh.height_px), (8, 8));
+        assert!(ask(&mut keeper).is_none(), "and it is still one buffer");
     }
 
     #[test]
-    fn a_retina_surface_allocates_the_lattice_not_the_layout() {
-        // The bug this type's `Surface` parameter exists to make unrepresentable: on a 2x
-        // display the buffer must be twice the point extent per axis. Allocating at the point
-        // extent renders at half density — and is invisible on any 1:1 monitor, which is every
-        // monitor a Linux dev box is likely to have.
-        let mut keeper = WindowKeeper::new();
-        keeper.surface_changed(Surface {
-            id: super::super::messages::WindowId(1),
-            width_px: 400,
-            height_px: 300,
-            frame_width: 800,
-            frame_height: 600,
-            scale: 2.0,
-        });
+    fn a_retina_window_lends_the_lattice_and_reports_the_layout() {
+        let mut keeper = WindowKeeper::new(1);
+        resize(
+            &mut keeper,
+            Surface {
+                id: super::super::messages::WindowId(1),
+                width_px: 400,
+                height_px: 300,
+                frame_width: 800,
+                frame_height: 600,
+                scale: 2.0,
+            },
+        );
 
         let window = ask(&mut keeper).expect("a buffer is resting");
         assert_eq!(
@@ -322,62 +433,26 @@ mod tests {
 
     #[test]
     fn nothing_is_lent_before_a_window_exists() {
-        let mut keeper = WindowKeeper::new();
+        let mut keeper = WindowKeeper::new(2);
         assert!(ask(&mut keeper).is_none());
     }
 
-    /// The reason the keeper remembers a request at all: the buffer's return and the next
-    /// request travel different lanes, and the request is drained first. Refusing it outright
-    /// costs a frame on *every* cycle, not just under contention.
+    /// The platform allocates, but the keeper checks what it was given: a frame at the point
+    /// extent of a 2x surface is the half-density bug, and it is refused where it enters.
     #[test]
-    fn a_request_refused_while_both_buffers_are_out_is_answered_when_one_returns() {
-        let mut keeper = WindowKeeper::new();
-        keeper.surface_changed(flat(4, 4));
-        let first = ask(&mut keeper).expect("first buffer is resting");
-        let _second = ask(&mut keeper).expect("second buffer is resting");
-
-        assert!(
-            ask(&mut keeper).is_none(),
-            "both are out; nothing to give yet"
-        );
-
-        let Presented::Blit(first) = keeper.presented(first) else {
-            panic!("nothing resized");
-        };
-        keeper.rest(first);
-        assert!(
-            keeper.pending_grant().is_some(),
-            "the outstanding request is answered the moment a buffer is free"
-        );
-        assert!(
-            keeper.pending_grant().is_none(),
-            "and answering it consumes it — one request, one grant"
-        );
-    }
-
-    /// A request that arrives while both buffers are out, then a resize: the waiting renderer gets
-    /// a *new* buffer, without having to notice the resize or ask again.
-    #[test]
-    fn a_pending_request_is_answered_by_a_resize_allocation() {
-        let mut keeper = WindowKeeper::new();
-        keeper.surface_changed(flat(4, 4));
-        let old1 = ask(&mut keeper).expect("first buffer is resting");
-        let old2 = ask(&mut keeper).expect("second buffer is resting");
-        assert!(ask(&mut keeper).is_none(), "both are out");
-
-        keeper.surface_changed(flat(8, 8));
-        let fresh = keeper
-            .pending_grant()
-            .expect("the resize allocated fresh buffers and somebody is waiting for one");
-        assert_eq!((fresh.width_px, fresh.height_px), (8, 8));
-
-        assert!(
-            matches!(keeper.presented(old1), Presented::Superseded),
-            "first old buffer is recognised as stale when it comes back"
-        );
-        assert!(
-            matches!(keeper.presented(old2), Presented::Superseded),
-            "second old buffer is recognised as stale when it comes back"
+    #[should_panic(expected = "whose lattice is 800x600")]
+    fn a_frame_allocated_at_the_point_extent_is_refused() {
+        let mut keeper = WindowKeeper::new(2);
+        keeper.surface_changed(
+            Surface {
+                id: super::super::messages::WindowId(1),
+                width_px: 400,
+                height_px: 300,
+                frame_width: 800,
+                frame_height: 600,
+                scale: 2.0,
+            },
+            |surface| PlatformFrame::new(surface.width_px, surface.height_px),
         );
     }
 }
