@@ -95,6 +95,8 @@ extern "C" {
     pub fn objc_allocateClassPair(superclass: Class, name: *const u8, extra_bytes: usize) -> Class;
     pub fn objc_registerClassPair(cls: Class);
     pub fn class_addMethod(cls: Class, name: Sel, imp: *const c_void, types: *const u8) -> BOOL;
+    pub fn objc_autoreleasePoolPush() -> *mut c_void;
+    pub fn objc_autoreleasePoolPop(pool: *mut c_void);
     /// AppKit's alert sound.
     #[link_name = "NSBeep"]
     pub fn ns_beep();
@@ -103,14 +105,16 @@ extern "C" {
 pub type DispatchQueue = *mut c_void;
 pub type DispatchFunction = extern "C" fn(Id);
 
-// libdispatch is part of libSystem, which every macOS binary links
-// implicitly; no explicit #[link] is needed the way it is for libobjc above.
+// libdispatch and the Blocks runtime are part of libSystem, which every macOS
+// binary links implicitly; no explicit #[link] is needed the way it is for
+// libobjc above.
 //
 // `dispatch_get_main_queue()` is a header-only `dispatch/queue.h` inline that
 // just takes the address of this global — it is not itself an exported
 // function symbol, so we bind the global directly instead.
 extern "C" {
     static _dispatch_main_q: c_void;
+    pub static _NSConcreteStackBlock: c_void;
     pub fn dispatch_async_f(queue: DispatchQueue, context: Id, work: DispatchFunction);
 }
 
@@ -173,4 +177,24 @@ pub unsafe fn send_4<R, A, B, C, D>(obj: Id, sel: Sel, a: A, b: B, c: C, d: D) -
     let fn_ptr: unsafe extern "C" fn(Id, Sel, A, B, C, D) -> R =
         std::mem::transmute(objc_msgSend as *const c_void);
     fn_ptr(obj, sel, a, b, c, d)
+}
+
+/// Message Send (9 args — used for `MTLBlitCommandEncoder::copyFromBuffer:...toTexture:...`)
+#[inline(always)]
+pub unsafe fn send_9<R, A, B, C, D, E, F, G, H, I>(
+    obj: Id,
+    sel: Sel,
+    a: A,
+    b: B,
+    c: C,
+    d: D,
+    e: E,
+    f: F,
+    g: G,
+    h: H,
+    i: I,
+) -> R {
+    let fn_ptr: unsafe extern "C" fn(Id, Sel, A, B, C, D, E, F, G, H, I) -> R =
+        std::mem::transmute(objc_msgSend as *const c_void);
+    fn_ptr(obj, sel, a, b, c, d, e, f, g, h, i)
 }

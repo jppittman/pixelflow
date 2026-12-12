@@ -293,17 +293,18 @@ mod tests {
         Scene::Packed(compile_platform_packed(&color, frame).bind(&[]))
     }
 
-    /// A keeper holding one buffer at the given logical size, sampled 1:1.
+    /// A keeper holding a buffer at the given logical size, sampled 1:1.
     fn keeper_at(logical: (u32, u32), frame: (u32, u32), scale: f64) -> WindowKeeper {
         let mut keeper = WindowKeeper::new();
-        keeper.surface_changed(Surface {
+        let surface = Surface {
             id: WindowId(1),
             width_px: logical.0,
             height_px: logical.1,
             frame_width: frame.0,
             frame_height: frame.1,
             scale,
-        });
+        };
+        keeper.surface_changed(surface, vec![Frame::<PlatformPixel>::new(frame.0, frame.1)]);
         keeper
     }
 

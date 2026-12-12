@@ -5,13 +5,15 @@
 use crate::display::messages::{
     DisplayControl, DisplayData, DisplayEvent, DisplayMgmt, Surface, WindowId,
 };
-use crate::display::ops::{DriverOut, PlatformOps};
+use crate::display::ops::{DriverOut, PlatformOps, DEFAULT_SWAPCHAIN_DEPTH};
 use crate::error::RuntimeError;
-use crate::platform::linux::window::X11Window;
+use crate::pixel::PlatformPixel;
+use crate::platform::linux::window::{ShmCompletionEvent, X11Window};
 use crate::platform::waker::X11Waker;
 use actor_scheduler::{ActorStatus, SystemStatus};
 use log::{error, info};
 use pixelflow_graphics::render::color::Bgra8;
+use pixelflow_graphics::render::Frame;
 use std::mem;
 use std::sync::OnceLock;
 use x11::xlib;
@@ -60,22 +62,27 @@ impl LinuxOps {
 }
 
 impl PlatformOps for LinuxOps {
+    fn allocate_swapchain(&mut self, surface: Surface) -> Vec<Frame<PlatformPixel>> {
+        if let Some(x11_window) = &mut self.window {
+            return x11_window.allocate_swapchain(surface.frame_width, surface.frame_height);
+        }
+        (0..DEFAULT_SWAPCHAIN_DEPTH)
+            .map(|_| Frame::<PlatformPixel>::new(surface.frame_width, surface.frame_height))
+            .collect()
+    }
+
     fn handle_data(
         &mut self,
         data: DisplayData,
         out: &mut DriverOut,
     ) -> Result<(), actor_scheduler::HandlerError> {
+        let DisplayData::Present { window } = data;
         if let Some(x11_window) = &mut self.window {
-            match data {
-                DisplayData::Present { mut window } => {
-                    let (returned_frame, result) = x11_window.present(window.frame);
-                    if let Err(e) = result {
-                        error!("X11: Present failed: {:?}", e);
-                    }
-                    window.frame = returned_frame;
-                    out.blitted(window);
-                }
+            if let Some(returned) = x11_window.present_async(window) {
+                out.blitted(returned);
             }
+        } else {
+            out.blitted(window);
         }
         Ok(())
     }
@@ -165,11 +172,18 @@ impl PlatformOps for LinuxOps {
     ) -> Result<ActorStatus, actor_scheduler::HandlerError> {
         if let Some(window) = &mut self.window {
             let window_id = WindowId(window.window);
+            let mut processed_any = false;
 
-            // Poll for X11 events
-            // If Busy, check pending without blocking.
-            // If Idle, block on XNextEvent (waker will interrupt).
-            let block = matches!(status, SystemStatus::Idle);
+            // Non-blockingly recycle any fallback XPutImage frames completed off-thread.
+            for completed in window.drain_fallback_completions() {
+                out.blitted(completed);
+                processed_any = true;
+            }
+
+            // Poll for X11 events.
+            // If Busy (or we already recycled a buffer), check pending without blocking.
+            // If Idle, block on XNextEvent (waker or XShmCompletionEvent will interrupt).
+            let block = matches!(status, SystemStatus::Idle) && !processed_any;
 
             unsafe {
                 let has_event = if block {
@@ -181,25 +195,44 @@ impl PlatformOps for LinuxOps {
                 if has_event {
                     let mut event: xlib::XEvent = mem::zeroed();
                     xlib::XNextEvent(window.display, &mut event);
-
-                    if let Some(display_event) = events::map_event(&event, window, window_id) {
-                        if matches!(display_event, DisplayEvent::CloseRequested { .. }) {
-                            info!("X11: CloseRequested");
-                        }
-                        out.event(display_event);
-                    }
+                    dispatch_x11_event(&event, window, window_id, out);
 
                     // Drain remaining pending events non-blocking
                     while xlib::XPending(window.display) > 0 {
                         xlib::XNextEvent(window.display, &mut event);
-                        if let Some(display_event) = events::map_event(&event, window, window_id) {
-                            out.event(display_event);
-                        }
+                        dispatch_x11_event(&event, window, window_id, out);
                     }
                     return Ok(ActorStatus::Busy);
                 }
             }
+
+            if processed_any {
+                return Ok(ActorStatus::Busy);
+            }
         }
         Ok(ActorStatus::Idle)
+    }
+}
+
+/// Dispatch one X11 event, handling `XShmCompletionEvent` buffer recycling
+/// before forwarding standard input/window events to `events::map_event`.
+unsafe fn dispatch_x11_event(
+    event: &xlib::XEvent,
+    window: &mut X11Window,
+    window_id: WindowId,
+    out: &mut DriverOut,
+) {
+    if window.is_shm_completion_event(event.type_) {
+        let shm_ev = *(event as *const xlib::XEvent as *const ShmCompletionEvent);
+        if let Some(completed) = window.complete_shm(shm_ev.shmseg) {
+            out.blitted(completed);
+        }
+        return;
+    }
+    if let Some(display_event) = events::map_event(event, window, window_id) {
+        if matches!(display_event, DisplayEvent::CloseRequested { .. }) {
+            info!("X11: CloseRequested");
+        }
+        out.event(display_event);
     }
 }

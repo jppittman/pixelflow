@@ -1,15 +1,20 @@
 use crate::api::private::WindowId;
-use crate::display::messages::{DisplayControl, DisplayData, DisplayEvent, DisplayMgmt, Surface};
-use crate::display::ops::{DriverOut, PlatformOps};
+use crate::display::messages::{
+    DisplayControl, DisplayData, DisplayEvent, DisplayMgmt, Surface, Window,
+};
+use crate::display::ops::{DriverOut, PlatformOps, DEFAULT_SWAPCHAIN_DEPTH};
 use crate::error::RuntimeError;
 use crate::input::Selection;
+use crate::pixel::PlatformPixel;
 use crate::platform::macos::cocoa::{self, event_type, NSApplication, NSPasteboard};
 use crate::platform::macos::events;
 use crate::platform::macos::sys;
 use crate::platform::macos::window::MacWindow;
 use actor_scheduler::{ActorStatus, HandlerError, HandlerResult, SystemStatus};
+use pixelflow_graphics::render::Frame;
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 const NS_APPLICATION_ACTIVATION_POLICY_REGULAR: isize = 0;
 
@@ -21,7 +26,9 @@ pub struct MetalOps {
     // Mapping from NSWindow pointer to WindowId for event routing
     // Note: NSWindow is a wrapper around Id, so we cast Id to usize or wrap generic
     window_map: HashMap<usize, WindowId>,
-    // Handle to send events back to the engine
+    /// Frames whose Metal GPU command buffer completed asynchronously and are
+    /// ready to return to `WindowKeeper::rest`.
+    completed_presents: Arc<Mutex<Vec<Window>>>,
 }
 
 unsafe impl Send for MetalOps {}
@@ -52,26 +59,52 @@ impl MetalOps {
             app,
             windows: HashMap::new(),
             window_map: HashMap::new(),
+            completed_presents: Arc::new(Mutex::new(Vec::new())),
         })
+    }
+
+    fn drain_completed_presents(&self, out: &mut DriverOut) -> bool {
+        let completed = std::mem::take(
+            &mut *self
+                .completed_presents
+                .lock()
+                .expect("metal completed presents queue poisoned"),
+        );
+        let any = !completed.is_empty();
+        for window in completed {
+            out.blitted(window);
+        }
+        any
     }
 }
 
 impl PlatformOps for MetalOps {
+    fn allocate_swapchain(&mut self, surface: Surface) -> Vec<Frame<PlatformPixel>> {
+        if let Some(win) = self.windows.get(&surface.id) {
+            return win.allocate_swapchain(surface.frame_width, surface.frame_height);
+        }
+        (0..DEFAULT_SWAPCHAIN_DEPTH)
+            .map(|_| Frame::<PlatformPixel>::new(surface.frame_width, surface.frame_height))
+            .collect()
+    }
+
     fn handle_data(&mut self, msg: DisplayData, out: &mut DriverOut) -> HandlerResult {
         match msg {
-            DisplayData::Present { mut window } => {
+            DisplayData::Present { window } => {
                 log::trace!("MetalOps: Presenting frame for window {:?}", window.id);
-                // Present to the native window, get back the frame
                 if let Some(win) = self.windows.get_mut(&window.id) {
-                    // Present returns the frame after blitting
-                    window.frame = win.present(window.frame);
+                    if let Some(returned) =
+                        win.present_async(window, Arc::clone(&self.completed_presents))
+                    {
+                        out.blitted(returned);
+                    }
                 } else {
                     log::warn!(
                         "MetalOps: Window {:?} not found, returning window without presenting",
                         window.id
                     );
+                    out.blitted(window);
                 }
-                out.blitted(window);
             }
         }
         Ok(())
@@ -194,30 +227,31 @@ impl PlatformOps for MetalOps {
         status: SystemStatus,
         out: &mut DriverOut,
     ) -> Result<ActorStatus, HandlerError> {
+        // Non-blockingly drain any GPU completions that already arrived before
+        // deciding whether we may sleep in nextEventMatchingMask.
+        let mut processed_any = self.drain_completed_presents(out);
+
         // Logic for event loop interaction
         // The CocoaWaker posts an NSEvent when messages arrive, so distantFuture is safe.
         unsafe {
-            // Only the FIRST wait may block (when the scheduler says Idle).
+            // Only the FIRST wait may block (when the scheduler says Idle and
+            // no GPU completions are already waiting to be recycled).
             // Everything already queued is then drained without blocking:
             // a handle_os pass must empty the NSEvent queue, or wake events pile
             // up ahead of real input and a KeyDown can sit behind an
             // unbounded backlog (the "can't Ctrl-C out of `yes`" wedge).
             // This mirrors LinuxOps::handle_os's `while XPending > 0` drain.
+            let distant_past: sys::Id = {
+                let cls = sys::class(b"NSDate\0");
+                sys::send(cls, sys::sel(b"distantPast\0"))
+            };
             let first_until_date: sys::Id = match status {
-                SystemStatus::Idle => {
+                SystemStatus::Idle if !processed_any => {
                     // Block until an event arrives (waker will post NSEvent when messages come)
                     let cls = sys::class(b"NSDate\0");
                     sys::send(cls, sys::sel(b"distantFuture\0"))
                 }
-                SystemStatus::Busy => {
-                    // Immediate return
-                    let cls = sys::class(b"NSDate\0");
-                    sys::send(cls, sys::sel(b"distantPast\0"))
-                }
-            };
-            let distant_past: sys::Id = {
-                let cls = sys::class(b"NSDate\0");
-                sys::send(cls, sys::sel(b"distantPast\0"))
+                _ => distant_past,
             };
 
             let mode = cocoa::make_nsstring("kCFRunLoopDefaultMode");
@@ -240,7 +274,6 @@ impl PlatformOps for MetalOps {
             }
 
             let mut until_date = first_until_date;
-            let mut processed_any = false;
 
             loop {
                 let event = self.app.next_event(
@@ -341,6 +374,11 @@ impl PlatformOps for MetalOps {
                     });
                     out.event(DisplayEvent::ScaleChanged { id, scale });
                 }
+            }
+
+            // Drain any GPU completions that arrived while servicing events.
+            if self.drain_completed_presents(out) {
+                processed_any = true;
             }
 
             // Busy after real work so the scheduler re-drains its lanes before

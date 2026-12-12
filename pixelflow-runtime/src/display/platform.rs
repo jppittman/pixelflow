@@ -64,7 +64,8 @@ impl<Ops: PlatformOps> PlatformActor<Ops> {
                     if let DisplayEvent::WindowCreated { surface }
                     | DisplayEvent::Resized { surface } = event
                     {
-                        self.keeper.surface_changed(surface);
+                        let frames = self.ops.allocate_swapchain(surface);
+                        self.keeper.surface_changed(surface, frames);
                     }
                     self.engine_handle
                         .send(Message::Data(EngineData::FromDriver(event)))

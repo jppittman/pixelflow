@@ -1,5 +1,17 @@
-use super::messages::{DisplayControl, DisplayData, DisplayEvent, DisplayMgmt, Window};
+use super::messages::{DisplayControl, DisplayData, DisplayEvent, DisplayMgmt, Surface, Window};
+use crate::pixel::PlatformPixel;
 use actor_scheduler::{ActorStatus, HandlerError, HandlerResult, SystemStatus};
+use pixelflow_graphics::render::Frame;
+
+/// Default swapchain depth provisioned per surface generation (double buffering).
+///
+/// Bounded to `2..=MAX_SWAPCHAIN_DEPTH` buffers per generation so frame N+1 can
+/// render concurrently while frame N is presented asynchronously without
+/// unbounded memory usage or input-to-photon latency.
+pub const DEFAULT_SWAPCHAIN_DEPTH: usize = 2;
+
+/// Maximum swapchain depth allowed per surface generation.
+pub const MAX_SWAPCHAIN_DEPTH: usize = 3;
 
 /// One thing a [`PlatformOps`] step produced.
 ///
@@ -51,6 +63,18 @@ impl DriverOut {
 /// engine, no scheduler, and no channels in the loop. Performing the real sends is
 /// `PlatformActor`'s job.
 pub trait PlatformOps: Send + 'static {
+    /// Allocate a generation's swapchain buffers for `surface`.
+    ///
+    /// Implementations should return `2..=MAX_SWAPCHAIN_DEPTH` platform-owned
+    /// [`Frame`] buffers (or heap fallbacks when zero-copy native buffers are
+    /// unavailable). The default implementation allocates
+    /// [`DEFAULT_SWAPCHAIN_DEPTH`] heap frames.
+    fn allocate_swapchain(&mut self, surface: Surface) -> Vec<Frame<PlatformPixel>> {
+        (0..DEFAULT_SWAPCHAIN_DEPTH)
+            .map(|_| Frame::<PlatformPixel>::new(surface.frame_width, surface.frame_height))
+            .collect()
+    }
+
     fn handle_data(&mut self, data: DisplayData, out: &mut DriverOut) -> HandlerResult;
     fn handle_control(&mut self, ctrl: DisplayControl, out: &mut DriverOut) -> HandlerResult;
     fn handle_management(&mut self, mgmt: DisplayMgmt, out: &mut DriverOut) -> HandlerResult;

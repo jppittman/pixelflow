@@ -270,6 +270,7 @@ mod tests {
     use crate::api::public::WindowId;
     use crate::display::messages::Surface;
     use crate::display::window_keeper::WindowKeeper;
+    use pixelflow_graphics::render::Frame;
 
     /// The lattice the fixture scene is compiled for. These tests never bake
     /// it — they assert which port fired, not what reached a buffer — so it
@@ -282,14 +283,15 @@ mod tests {
 
     fn one_to_one_window() -> Window {
         let mut keeper = WindowKeeper::new();
-        keeper.surface_changed(Surface {
+        let surface = Surface {
             id: WindowId(1),
             width_px: 100,
             height_px: 100,
             frame_width: 100,
             frame_height: 100,
             scale: 1.0,
-        });
+        };
+        keeper.surface_changed(surface, vec![Frame::<PlatformPixel>::new(100, 100)]);
         keeper.request();
         keeper.pending_grant().expect("a buffer is at rest")
     }
@@ -624,7 +626,13 @@ mod node_tests {
                 frame_height: height_px,
                 scale: 1.0,
             };
-            self.driver_spy.keeper.surface_changed(surface);
+            self.driver_spy.keeper.surface_changed(
+                surface,
+                vec![Frame::<PlatformPixel>::new(
+                    surface.frame_width,
+                    surface.frame_height,
+                )],
+            );
             // A resize can answer a request that was refused while the old buffer was out, which
             // is why `PlatformActor` flushes here too.
             self.driver_spy.grant();
