@@ -39,7 +39,7 @@ impl TerminalEmulator {
                 // For Ps=0 where ps_str was unparseable (like "Implicit Title"),
                 // content_str will be "" as set above.
                 // For Ps=0 where ps_str was "0", content_str will be from parts[1] or "".
-                Some(EmulatorAction::SetTitle(content_str.to_string()))
+                Some(EmulatorAction::SetTitle(content_str.replace('\0', "")))
             }
             OSC_SELECTION => set_selection(content_str),
             _ => {
@@ -74,7 +74,8 @@ fn set_selection(content: &str) -> Option<EmulatorAction> {
             report: SelectionReport::new(targets),
         });
     }
-    let text = String::from_utf8(base64::decode(payload)?).ok()?;
+    let mut text = String::from_utf8(base64::decode(payload)?).ok()?;
+    text.retain(|c| c != '\0');
     Some(EmulatorAction::Copy { selection, text })
 }
 
@@ -132,5 +133,60 @@ mod tests {
     fn it_should_ignore_a_malformed_osc_52_payload() {
         assert_eq!(osc("52;c;not base64!"), None);
         assert_eq!(osc("52;c;/w=="), None, "0xFF is not UTF-8");
+    }
+
+    #[test]
+    fn it_should_strip_interior_nul_bytes_from_osc_title_and_clipboard_payloads() {
+        use crate::ansi::{AnsiParser, AnsiProcessor, AnsiSink};
+
+        struct ActionCollector {
+            emulator: TerminalEmulator,
+            actions: Vec<EmulatorAction>,
+        }
+
+        impl AnsiSink for ActionCollector {
+            fn text(&mut self, _run: &str) {}
+
+            fn command(&mut self, command: AnsiCommand) {
+                if let Some(action) = self.emulator.interpret_input(EmulatorInput::Ansi(command)) {
+                    self.actions.push(action);
+                }
+            }
+        }
+
+        assert_eq!(
+            osc("0;hello\0world"),
+            Some(EmulatorAction::SetTitle("helloworld".to_string()))
+        );
+        assert_eq!(
+            osc("2;hello\0world"),
+            Some(EmulatorAction::SetTitle("helloworld".to_string()))
+        );
+        // "YQBi" decodes to "a\0b".
+        assert_eq!(osc("52;c;YQBi"), copy(Selection::Clipboard, "ab"));
+
+        let mut parser = AnsiProcessor::new();
+        let mut collector = ActionCollector {
+            emulator: TerminalEmulator::new(80, 24),
+            actions: Vec::new(),
+        };
+        for raw in [
+            b"\x1b]0;hello\x00world\x07".as_slice(),
+            b"\x1b]52;c;YQBi\x07".as_slice(),
+        ] {
+            let mut batch = parser.process_bytes(raw);
+            batch.drain_into(&mut collector);
+        }
+
+        assert_eq!(
+            collector.actions,
+            vec![
+                EmulatorAction::SetTitle("helloworld".to_string()),
+                EmulatorAction::Copy {
+                    selection: Selection::Clipboard,
+                    text: "ab".to_string(),
+                },
+            ]
+        );
     }
 }

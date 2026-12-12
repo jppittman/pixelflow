@@ -43,8 +43,6 @@ change of either is a new extent and a recompile) and presents the lent frame th
 - `window.rs` `abi_alignment` (`CGSize`, `MTLSize` layout), in the macOS `test` job.
 
 ## Behind
-- `objc.rs`, a second binding layer with its own `Id`, is declared nowhere and compiled by
-  nothing; `sys` and `cocoa` are the live pair.
 - The `cocoa.rs` header promises no `unsafe` in driver logic; `window.rs` (17 `unsafe` blocks)
   and `platform.rs` (4) call `sys::send` directly. No code asserts the main thread
   (`unsafe impl Send for MetalOps` rests on the `[main]` actor placement alone).

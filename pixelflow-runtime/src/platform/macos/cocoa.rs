@@ -14,18 +14,25 @@ use std::ffi::c_void;
 
 // --- Helpers ---
 
-/// Convert Rust string to NSString id.
-/// Note: This returns an autoreleased object usually, or we manage it?
-/// For simplicity, we create a new NSString that we must release if we own it,
-/// or we just use it as a temporary argument.
-/// Since `objc_msgSend` arguments are just pointers, we can return the Id.
+/// Foundation's `NSUTF8StringEncoding`.
+const NS_UTF8_STRING_ENCODING: usize = 4;
+
+/// Convert Rust string to an owned (+1) NSString id using its exact UTF-8 byte slice.
+/// Returns null if allocation or initialization fails.
 pub fn make_nsstring(s: &str) -> Id {
     unsafe {
         let cls = sys::class(b"NSString\0");
         let alloc: Id = sys::send(cls, sys::sel(b"alloc\0"));
-        // initWithUTF8String:
-        let s_ptr = std::ffi::CString::new(s).unwrap();
-        sys::send_1(alloc, sys::sel(b"initWithUTF8String:\0"), s_ptr.as_ptr())
+        if alloc.is_null() {
+            return std::ptr::null_mut();
+        }
+        sys::send_3::<Id, *const c_void, usize, usize>(
+            alloc,
+            sys::sel(b"initWithBytes:length:encoding:\0"),
+            s.as_ptr().cast::<c_void>(),
+            s.len(),
+            NS_UTF8_STRING_ENCODING,
+        )
     }
 }
 
@@ -81,11 +88,22 @@ impl NSPasteboard {
             // Let's use string literal.
             let type_str = make_nsstring(PLAIN_TEXT_TYPE);
 
-            sys::send_2::<(), Id, Id>(self.0, sys::sel(b"setString:forType:\0"), ns_str, type_str);
+            if !ns_str.is_null() && !type_str.is_null() {
+                sys::send_2::<(), Id, Id>(
+                    self.0,
+                    sys::sel(b"setString:forType:\0"),
+                    ns_str,
+                    type_str,
+                );
+            }
 
             // Release temp strings
-            sys::send::<()>(ns_str, sys::sel(b"release\0"));
-            sys::send::<()>(type_str, sys::sel(b"release\0"));
+            if !ns_str.is_null() {
+                sys::send::<()>(ns_str, sys::sel(b"release\0"));
+            }
+            if !type_str.is_null() {
+                sys::send::<()>(type_str, sys::sel(b"release\0"));
+            }
         }
     }
 
@@ -93,6 +111,9 @@ impl NSPasteboard {
     pub fn string(&self) -> Option<String> {
         unsafe {
             let type_str = make_nsstring(PLAIN_TEXT_TYPE);
+            if type_str.is_null() {
+                return None;
+            }
             // Autoreleased and not ours: read it, don't release it.
             let ns_str: Id = sys::send_1(self.0, sys::sel(b"stringForType:\0"), type_str);
             sys::send::<()>(type_str, sys::sel(b"release\0"));
@@ -237,6 +258,9 @@ impl NSWindow {
     pub fn set_title(&self, title: &str) {
         unsafe {
             let ns_str = make_nsstring(title);
+            if ns_str.is_null() {
+                return;
+            }
             sys::send_1::<(), Id>(self.0, sys::sel(b"setTitle:\0"), ns_str);
             // Verify release needed for temporary string?
             // In init we alloced, so we own (+1). setTitle likely copies or retains.
@@ -382,5 +406,34 @@ pub mod event_type {
                 | LEFT_MOUSE_DRAGGED
                 | RIGHT_MOUSE_DRAGGED
         )
+    }
+}
+
+#[cfg(test)]
+#[cfg(target_os = "macos")]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn make_nsstring_handles_interior_nul_without_panicking() {
+        let ns_str = make_nsstring("a\0b");
+        assert!(!ns_str.is_null());
+        unsafe {
+            let length: usize = sys::send(ns_str, sys::sel(b"length\0"));
+            assert_eq!(length, 3);
+            sys::send::<()>(ns_str, sys::sel(b"release\0"));
+        }
+    }
+
+    #[test]
+    fn make_nsstring_handles_empty_and_multibyte_utf8() {
+        for input in ["", "héllo 🚀"] {
+            let ns_str = make_nsstring(input);
+            assert!(!ns_str.is_null());
+            assert_eq!(nsstring_to_string(ns_str), input);
+            unsafe {
+                sys::send::<()>(ns_str, sys::sel(b"release\0"));
+            }
+        }
     }
 }
