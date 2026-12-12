@@ -50,8 +50,8 @@ pub fn pixelflow_dispatch_event(
     sab: js_sys::SharedArrayBuffer,
     event_val: wasm_bindgen::JsValue,
 ) -> Result<(), wasm_bindgen::JsValue> {
-    use crate::display::drivers::web::ipc::SharedRingBuffer;
     use crate::display::DisplayEvent;
+    use crate::display::drivers::web::ipc::SharedRingBuffer;
 
     let event: DisplayEvent = serde_wasm_bindgen::from_value(event_val).map_err(|e| {
         wasm_bindgen::JsValue::from_str(&format!("Failed to deserialize event: {}", e))

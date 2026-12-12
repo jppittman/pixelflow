@@ -11,7 +11,7 @@ use common::{assert_golden, write_ppm};
 use pixelflow_core::Kernel;
 use pixelflow_graphics::render::color::{Color, NamedColor, Rgba8};
 use pixelflow_graphics::render::frame::Frame;
-use pixelflow_graphics::render::scene::{compile_packed_for, constant_scene_for, Scene};
+use pixelflow_graphics::render::scene::{Scene, compile_packed_for, constant_scene_for};
 use pixelflow_graphics::scene3d::Rgba;
 
 fn k(v: f32) -> Kernel {

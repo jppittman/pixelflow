@@ -58,6 +58,7 @@ A live document is one that still decides something. Its status is one of the te
 *drivers, the engine troupe, the scheduler.*
 
 - [`runtime/2026-09-03-wayland-driver.md`](runtime/2026-09-03-wayland-driver.md) — `Proposed`. Proposes a Wayland display driver on wayland-client with a staged DriverOut; phase 1 spike done, phases 2-5 unbuilt and undecided.
+- [`runtime/2026-12-11-zero-copy-presentation.md`](runtime/2026-12-11-zero-copy-presentation.md) — `Proposed`. The collapse writes into OS-readable memory (X11 MIT-SHM, macOS IOSurface) and presenting is one request; no presenter thread. Three stacked PRs, none built.
 - [`docs/runtime/actor-scheduler-mealy-transducer.md`](runtime/actor-scheduler-mealy-transducer.md) — `Plan of record`. Actor design of record: effects-as-return-values Mealy transducer; scheduler primitives (Credit, Transducer lanes, Host, ports!) are built, the pixelflow-runtime engine migration in §9 is still open.
 - [`docs/runtime/pixelflow-runtime-engine-mesh-migration.md`](runtime/pixelflow-runtime-engine-mesh-migration.md) — `Plan of record`. Engine-to-mesh runtime plan: rollout steps 1-3 and most of 5 are in the tree, but EngineHandler, the driver/PlatformOps conversion and the Known-unsettled items remain open.
 

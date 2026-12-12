@@ -54,7 +54,7 @@ jobs:
         if: runner.os == 'Linux' && matrix.test-suite == 'other-crates'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libx11-dev libxcursor-dev libxrandr-dev libxi-dev
+          sudo apt-get install -y libx11-dev libxext-dev libxcursor-dev libxrandr-dev libxi-dev
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@v2
@@ -175,7 +175,7 @@ jobs:
       - name: Install X11 dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libx11-dev libxcursor-dev libxrandr-dev libxi-dev
+          sudo apt-get install -y libx11-dev libxext-dev libxcursor-dev libxrandr-dev libxi-dev
 
       - name: Set up sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # ratchet:mozilla-actions/sccache-action@v0.0.11

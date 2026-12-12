@@ -461,7 +461,7 @@ checked:
   so a dropped *final* update stands forever — the same failure that made manifold submission
   `Blocking`, at lower stakes (a wrong title, not a wrong screen). Currently plain `Droppable`.
   Either they take the same treatment or the reason they differ needs writing down.
-- **Zero-copy.** Tracked separately; the copy in both backends is a defect, not the target.
+- **Zero-copy.** Tracked in [zero-copy presentation](2026-12-11-zero-copy-presentation.md); the copy in both backends is a defect, not the target.
 
 ### Out of scope here
 

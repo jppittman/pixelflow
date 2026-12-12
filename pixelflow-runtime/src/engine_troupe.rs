@@ -14,15 +14,15 @@ use crate::display::messages::{DisplayControl, DisplayData, DisplayMgmt, WindowM
 use crate::display::platform::PlatformActor;
 use crate::engine_core::{EngineCore, EngineOut};
 use crate::error::RuntimeError;
-use crate::platform::{ActivePlatform, PlatformPixel};
+use crate::platform::{ActivePlatform, PlatformMemory, PlatformPixel};
 use crate::vsync_actor::{RenderedResponse, VsyncCommand, VsyncCore, VsyncManagement, VsyncWiring};
 use actor_scheduler::actors::{Schedule, Timer};
 use actor_scheduler::host::{GreenThread, Host};
-use actor_scheduler::mealy::{send_port, Flush, Lanes, NoLane, Node, Transducer};
+use actor_scheduler::mealy::{Flush, Lanes, NoLane, Node, Transducer, send_port};
 use actor_scheduler::{
-    green_channel, Actor, ActorBuilder, ActorHandle, ActorScheduler, ActorStatus, ActorTypes,
-    GreenSender, HandlerError, HandlerResult, Message, SchedulerParams, SendError, SystemStatus,
-    TroupeActor,
+    Actor, ActorBuilder, ActorHandle, ActorScheduler, ActorStatus, ActorTypes, GreenSender,
+    HandlerError, HandlerResult, Message, SchedulerParams, SendError, SystemStatus, TroupeActor,
+    green_channel,
 };
 use pixelflow_graphics::render::renderer::{RenderResponse, RendererActor, RendererHandle};
 use std::convert::Infallible;
@@ -169,8 +169,9 @@ impl Actor<EngineData, EngineControl, AppManagement> for EngineHandler {
 /// `Busy` the scheduler keeps re-entering it without waiting on the doorbell again, so from then
 /// on the loop is self-sustaining.
 struct RasterizerForwarder {
-    response_rx: std::sync::mpsc::Receiver<RenderResponse<PlatformPixel, WindowMeta>>,
-    coordinator: GreenSender<RenderResponse<PlatformPixel, WindowMeta>>,
+    response_rx:
+        std::sync::mpsc::Receiver<RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>>,
+    coordinator: GreenSender<RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>>,
     /// Sends itself `Shutdown` once the renderer drops its sender, so the scheduler loop
     /// (and the OS thread underneath it) actually exits instead of parking on an empty
     /// doorbell forever. `Quit`/`AppManagement::Quit`/`CloseRequested` also send `Shutdown`
@@ -225,10 +226,10 @@ impl Actor<Infallible, Infallible, Infallible> for RasterizerForwarder {
 
 impl RasterizerForwarder {
     fn shut_down(&mut self) {
-        if let Some(handle) = self.self_handle.take() {
-            if let Err(e) = handle.send(Message::Shutdown) {
-                log::debug!("Renderer forwarder self-shutdown send failed: {}", e);
-            }
+        if let Some(handle) = self.self_handle.take()
+            && let Err(e) = handle.send(Message::Shutdown)
+        {
+            log::debug!("Renderer forwarder self-shutdown send failed: {}", e);
         }
     }
 }
@@ -372,18 +373,20 @@ impl EngineHandler {
 /// handle (which the engine keeps for its shutdown cascade).
 fn spawn_renderer(
     render_threads: usize,
-    coordinator: GreenSender<RenderResponse<PlatformPixel, WindowMeta>>,
+    coordinator: GreenSender<RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>>,
 ) -> (
-    RendererHandle<PlatformPixel, WindowMeta>,
+    RendererHandle<PlatformPixel, WindowMeta, PlatformMemory>,
     ActorHandle<Infallible, Infallible, Infallible>,
 ) {
     // Step 1: Spawn renderer with setup handle
     let (setup_handle, _rasterizer_thread) =
-        RendererActor::<PlatformPixel, WindowMeta>::spawn_with_setup(render_threads);
+        RendererActor::<PlatformPixel, WindowMeta, PlatformMemory>::spawn_with_setup(
+            render_threads,
+        );
 
     // Step 2: Create response channel (the forwarder receives render results here)
     let (response_tx, response_rx) =
-        std::sync::mpsc::channel::<RenderResponse<PlatformPixel, WindowMeta>>();
+        std::sync::mpsc::channel::<RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>>();
 
     // Step 3: Run the forwarder as a real actor rather than a bare thread — it is addressable (a
     // real Shutdown on the Quit paths, not an implicit exit whenever the renderer happens to
@@ -533,7 +536,7 @@ impl Troupe {
         let (coordinator_data_tx, coordinator_data_rx) =
             green_channel::<CoordinatorData>(256, waker.clone());
         let (coordinator_mgmt_tx, coordinator_mgmt_rx) =
-            green_channel::<RenderResponse<PlatformPixel, WindowMeta>>(8, waker);
+            green_channel::<RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>>(8, waker);
 
         // The renderer is spawned here now, not by the engine (§8 of the mesh migration doc):
         // it needs only `render_threads` from config and the coordinator's management-lane
@@ -661,8 +664,8 @@ mod tests {
     use crate::api::public::{AppData, WindowId};
     use crate::coordinator_node::CoordinatorData;
     use crate::display::messages::{DisplayEvent, Surface};
-    use actor_scheduler::spsc::{spsc_channel, SpscReceiver};
     use actor_scheduler::ActorScheduler;
+    use actor_scheduler::spsc::{SpscReceiver, spsc_channel};
     use std::time::Instant;
 
     /// Scheduler tuning for the fixture: small, since nothing here approaches a real ring.
@@ -758,7 +761,7 @@ mod tests {
 
         let mut rig = Rig::new();
         let window = Window::rejoin(
-            pixelflow_graphics::render::Frame::new(100, 100),
+            crate::pixel::heap_frame(100, 100),
             WindowMeta {
                 id: WindowId(1),
                 width_px: 100,
@@ -826,7 +829,7 @@ mod tests {
         // One of each relay against the full ring: all must block briefly and deliver.
         rig.feed(EngineData::FromApp(AppData::RenderSurface(manifold())));
         let window = Window::rejoin(
-            pixelflow_graphics::render::Frame::new(100, 100),
+            crate::pixel::heap_frame(100, 100),
             WindowMeta {
                 id: WindowId(1),
                 width_px: 100,
@@ -932,7 +935,7 @@ mod tests {
             handle.waker()
         };
         let (coordinator_tx, mut coordinator_rx) =
-            spsc_channel::<RenderResponse<PlatformPixel, WindowMeta>>(8);
+            spsc_channel::<RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>>(8);
         let coordinator = GreenSender::new(coordinator_tx, waker);
 
         let (response_tx, response_rx) = std::sync::mpsc::channel();
@@ -959,7 +962,7 @@ mod tests {
         };
         response_tx
             .send(RenderResponse {
-                frame: pixelflow_graphics::render::Frame::new(4, 4),
+                frame: crate::pixel::heap_frame(4, 4),
                 render_time: Some(Duration::from_millis(1)),
                 meta,
             })

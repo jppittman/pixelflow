@@ -12,8 +12,8 @@
 use super::pict::pairwise;
 use super::tests::{Command, Parsed};
 use super::{
-    commands::{AnsiCommand, Attribute, CsiCommand},
     AnsiProcessor,
+    commands::{AnsiCommand, Attribute, CsiCommand},
 };
 use crate::color::{Color, NamedColor};
 use test_log::test;

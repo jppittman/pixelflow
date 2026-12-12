@@ -49,18 +49,26 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Classify changed files
+        id: scope
+        run: python3 scripts/benchmark_regression.py classify-changes --base HEAD~1 --head HEAD
+
       - name: Install Rust
+        if: steps.scope.outputs.skip_benchmarks != 'true'
         uses: dtolnay/rust-toolchain@stable
 
       - name: Install X11 dependencies
+        if: steps.scope.outputs.skip_benchmarks != 'true'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libx11-dev libxcursor-dev libxrandr-dev libxi-dev
+          sudo apt-get install -y libx11-dev libxext-dev libxcursor-dev libxrandr-dev libxi-dev
 
       - name: Set up sccache
+        if: steps.scope.outputs.skip_benchmarks != 'true'
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # ratchet:mozilla-actions/sccache-action@v0.0.11
 
       - name: Cache cargo registry
+        if: steps.scope.outputs.skip_benchmarks != 'true'
         uses: actions/cache@v4
         with:
           path: |
@@ -72,13 +80,14 @@ jobs:
             cargo-registry-
 
       - name: Run benchmarks
+        if: steps.scope.outputs.skip_benchmarks != 'true'
         run: |
           set -o pipefail
           mkdir -p benchmark_results
           cargo bench --workspace --benches -- --output-format bencher | tee benchmark_results/output.txt
 
       - name: Upload benchmark output
-        if: always()
+        if: always() && steps.scope.outputs.skip_benchmarks != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: benchmark-results-${{ github.sha }}
@@ -89,6 +98,7 @@ jobs:
       # gh-pages:gh-pages` and fails outright if the branch has never been
       # created. Bootstrap an empty orphan branch on first run only.
       - name: Ensure gh-pages branch exists
+        if: steps.scope.outputs.skip_benchmarks != 'true'
         run: |
           set -euo pipefail
           # Only "no matching ref" (status 2) may trigger a bootstrap;
@@ -111,7 +121,11 @@ jobs:
           git push origin gh-pages:gh-pages
           git checkout -
 
+      # Always publish the single-sample trend point to gh-pages without failing
+      # or commenting on cross-runner noise; regression gating is handled by the
+      # same-runner paired A/B confirmation step below.
       - name: Compare against baseline and publish
+        if: steps.scope.outputs.skip_benchmarks != 'true'
         id: benchmark_check
         uses: benchmark-action/github-action-benchmark@v1
         with:
@@ -119,17 +133,31 @@ jobs:
           output-file-path: benchmark_results/output.txt
           gh-pages-branch: gh-pages
           alert-threshold: '125%'
-          fail-on-alert: true
+          fail-on-alert: false
           github-token: ${{ secrets.GITHUB_TOKEN }}
           auto-push: true
-          # Commit-level attribution on the regressing main commit
-          # (docs/process/POSTSUBMIT.md) — the tracking issue below is in addition,
-          # not instead.
-          comment-on-alert: true
+          comment-on-alert: false
           summary-always: true
 
+      - name: Confirm candidate regressions (same-runner A/B)
+        if: steps.scope.outputs.skip_benchmarks != 'true'
+        id: ab_confirm
+        run: |
+          set -euo pipefail
+          git fetch origin +gh-pages:refs/remotes/origin/gh-pages
+          python3 scripts/benchmark_regression.py confirm-regressions \
+            --current-output benchmark_results/output.txt \
+            --gh-pages-ref origin/gh-pages \
+            --head-sha "${{ github.sha }}" \
+            --base-ref HEAD~1 \
+            --threshold 1.25 \
+            --rounds 3 \
+            --max-candidates 10 \
+            --time-budget-secs 1200 \
+            --report-out benchmark_results/confirmed_report.md
+
       - name: Open performance regression issue
-        if: failure() && steps.benchmark_check.outcome == 'failure'
+        if: steps.scope.outputs.skip_benchmarks != 'true' && steps.ab_confirm.outputs.confirmed == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -137,25 +165,37 @@ jobs:
           gh label create "performance-regression" -f \
             --color "D93F0B" --description "Postsubmit benchmark regression"
 
+          FULL_SHA="${{ github.sha }}"
+          MARKER="<!-- benchmark-regression-sha:${FULL_SHA} -->"
           AUTHOR=$(git log -1 --pretty=format:'%an')
           SHA=$(git rev-parse --short HEAD)
           RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-          BODY="### Benchmark regression report
+          REPORT_TABLE=$(cat benchmark_results/confirmed_report.md)
+          BODY="${MARKER}
+          ### Benchmark regression report
 
-          **Commit:** $SHA
-          **Author:** $AUTHOR
+          **Commit:** ${SHA} (\`${FULL_SHA}\`)
+          **Author:** ${AUTHOR}
 
-          One or more benchmarks regressed by more than **25%** against the previous baseline.
-
-          [View benchmark logs]($RUN_URL)
+          ${REPORT_TABLE}
+          [View benchmark logs](${RUN_URL})
 
           If the slowdown is expected (e.g. an intentional trade), close this issue with a note; otherwise fix or revert."
 
           # One open issue at a time: pile new reports onto the existing one
-          # instead of spamming a fresh issue per commit.
+          # instead of spamming a fresh issue per commit, and deduplicate by
+          # full commit SHA so workflow retries post at most once per commit.
           EXISTING=$(gh issue list --label performance-regression --state open \
             --json number --jq '.[0].number // empty')
           if [ -n "$EXISTING" ]; then
+            EXISTING_BODY=$(gh issue view "$EXISTING" --json body --jq '.body // ""')
+            EXISTING_COMMENTS=$(gh api --paginate \
+              "repos/${{ github.repository }}/issues/${EXISTING}/comments" \
+              --jq '.[].body' || true)
+            if printf '%s\n%s\n' "$EXISTING_BODY" "$EXISTING_COMMENTS" | grep -Fq "$MARKER"; then
+              echo "Regression for ${FULL_SHA} already reported on issue #${EXISTING}; skipping duplicate comment."
+              exit 0
+            fi
             gh issue comment "$EXISTING" --body "$BODY"
           else
             gh issue create \
@@ -163,3 +203,9 @@ jobs:
               --body "$BODY" \
               --label "performance-regression"
           fi
+
+      - name: Fail on confirmed regression
+        if: steps.scope.outputs.skip_benchmarks != 'true' && steps.ab_confirm.outputs.confirmed == 'true'
+        run: |
+          echo "::error::Confirmed performance regression (>25% on same-runner paired A/B comparison). See issue report and job logs."
+          exit 1

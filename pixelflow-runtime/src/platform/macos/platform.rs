@@ -3,7 +3,8 @@ use crate::display::messages::{DisplayControl, DisplayData, DisplayEvent, Displa
 use crate::display::ops::{DriverOut, PlatformOps};
 use crate::error::RuntimeError;
 use crate::input::Selection;
-use crate::platform::macos::cocoa::{self, event_type, NSApplication, NSPasteboard};
+use crate::platform::PlatformFrame;
+use crate::platform::macos::cocoa::{self, NSApplication, NSPasteboard, event_type};
 use crate::platform::macos::events;
 use crate::platform::macos::sys;
 use crate::platform::macos::window::MacWindow;
@@ -57,6 +58,16 @@ impl MetalOps {
 }
 
 impl PlatformOps for MetalOps {
+    /// One frame shown while the next is drawn: with presentation still a synchronous copy, a
+    /// shown frame is free again before the next is finished.
+    const FRAMES: usize = 2;
+
+    /// A heap frame at the surface's lattice: presentation still copies it into a Metal texture, so
+    /// any memory will do until zero-copy PR 3 makes it an `IOSurface`.
+    fn allocate(&mut self, surface: &Surface) -> PlatformFrame {
+        PlatformFrame::new(surface.frame_width, surface.frame_height)
+    }
+
     fn handle_data(&mut self, msg: DisplayData, out: &mut DriverOut) -> HandlerResult {
         match msg {
             DisplayData::Present { mut window } => {
@@ -270,19 +281,19 @@ impl PlatformOps for MetalOps {
                     }
                     _ => {
                         let ns_win = event.window();
-                        if !ns_win.0.is_null() {
-                            if let Some(wid) = self.window_map.get(&(ns_win.0 as usize)) {
-                                // We have the window ID.
-                                // Get window height from self.windows if needed for coordinate flip.
-                                let height = if let Some(w) = self.windows.get(wid) {
-                                    w.size().1 as f64
-                                } else {
-                                    0.0
-                                };
+                        if !ns_win.0.is_null()
+                            && let Some(wid) = self.window_map.get(&(ns_win.0 as usize))
+                        {
+                            // We have the window ID.
+                            // Get window height from self.windows if needed for coordinate flip.
+                            let height = if let Some(w) = self.windows.get(wid) {
+                                w.size().1 as f64
+                            } else {
+                                0.0
+                            };
 
-                                if let Some(ev) = events::map_event(event, height) {
-                                    out.event(ev);
-                                }
+                            if let Some(ev) = events::map_event(event, height) {
+                                out.event(ev);
                             }
                         }
                     }

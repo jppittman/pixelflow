@@ -21,7 +21,7 @@
 use actor_scheduler::Message;
 use pixelflow_core::{Kernel, Uniform, UniformBlock};
 use pixelflow_graphics::render::packed::PackedManifold;
-use pixelflow_graphics::render::scene::{compile_platform_packed, Scene};
+use pixelflow_graphics::render::scene::{Scene, compile_platform_packed};
 use pixelflow_graphics::scene3d::Rgba;
 use pixelflow_runtime::api::private::EngineData;
 use pixelflow_runtime::api::public::{AppData, EngineEvent, EngineEventControl, EngineEventData};
@@ -223,6 +223,7 @@ fn main() -> anyhow::Result<()> {
         height: HEIGHT,
         title: "Psychedelic Shader".into(),
         resizable: true,
+        ..Default::default()
     };
     let _engine_handle = unregistered_handle.register(Arc::new(app), window)?;
 

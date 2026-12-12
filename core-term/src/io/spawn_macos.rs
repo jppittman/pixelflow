@@ -4,7 +4,7 @@
 
 use std::ffi::{c_char, c_int};
 
-extern "C" {
+unsafe extern "C" {
     // In libSystem since macOS 10.15; the libc crate does not bind it for Apple targets.
     fn posix_spawn_file_actions_addchdir_np(
         actions: *mut libc::posix_spawn_file_actions_t,
