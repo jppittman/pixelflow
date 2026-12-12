@@ -7,7 +7,8 @@ This repository is a Cargo workspace centered on `core-term`, a terminal emulato
 Use the stable Rust toolchain from `rust-toolchain.toml`.
 
 - `cargo build --workspace`: build all workspace crates.
-- `cargo test --workspace`: run the full test suite.
+- `cargo test --workspace --all-features`: run the full test suite (including feature-gated tests).
+- `cargo test --workspace --all-features --doc`: run workspace doctests with all features enabled.
 - `cargo run --release -p core-term`: launch the terminal directly.
 - `cargo bundle-run`: build and run the macOS app bundle.
 - `cargo clippy --workspace --all-targets --all-features -- -D warnings`: enforce lint rules.
@@ -23,7 +24,7 @@ Adding a second implementation of something the repo already does one way: if th
 Follow `docs/process/STYLE.md`. Prefer clear names over explanatory comments; use Rustdoc for public APIs and regular comments only for design rationale. Avoid boolean parameters when an enum or separate function is clearer. Use `snake_case` for functions/modules/files, `CamelCase` for types, and named constants instead of unexplained numeric literals.
 
 ## Testing Guidelines
-Place unit tests near the code they exercise and integration tests under each crate’s `tests/` directory. Existing patterns include names such as `ansi_parser_message_tests.rs` and `actor_roundtrip_tests.rs`. Test public behavior rather than internal implementation details. Before opening a PR, run at least `cargo test --workspace`; use crate-targeted runs such as `cargo test -p core-term` while iterating.
+Place unit tests near the code they exercise and integration tests under each crate’s `tests/` directory. Existing patterns include names such as `ansi_parser_message_tests.rs` and `actor_roundtrip_tests.rs`. Test public behavior rather than internal implementation details. Before opening a PR, run at least `cargo test --workspace --all-features` and `cargo test --workspace --all-features --doc`; use crate-targeted runs such as `cargo test -p core-term` while iterating.
 
 ## Commit & Pull Request Guidelines
 Recent history favors short, imperative commits with optional conventional prefixes, for example `feat(core): ...`, `feat(optimizer): ...`, and `docs: ...`. Prefer a scoped subject when the affected crate is clear. PRs should describe the behavioral change, list the crates touched, reference related issues or design docs, and include screenshots or terminal output when UI/runtime behavior changed.

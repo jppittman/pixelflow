@@ -764,7 +764,9 @@ impl IsaExecutionMode {
                     "fonts::loop_blinn::",
                 ],
             ]),
-            Self::BuildAndTest => Some(&[&["test", "--workspace", "--no-fail-fast"]]),
+            Self::BuildAndTest => {
+                Some(&[&["test", "--workspace", "--all-features", "--no-fail-fast"]])
+            }
         }
     }
 }
@@ -788,10 +790,10 @@ enum LevelResult {
     Failed,
 }
 
-/// Build and lint once (`cargo test --workspace --no-run`, optionally `cargo
-/// clippy --workspace --all-targets -- -D warnings`), then run whichever
-/// tests [`IsaExecutionMode`] asks for once per x86-64 ISA level this host's
-/// CPU can execute, each under `PIXELFLOW_ISA=<level>`.
+/// Build and lint once (`cargo test --workspace --all-features --no-run`,
+/// optionally `cargo clippy --workspace --all-targets --all-features -- -D warnings`),
+/// then run whichever tests [`IsaExecutionMode`] asks for once per x86-64 ISA level
+/// this host's CPU can execute, each under `PIXELFLOW_ISA=<level>`.
 ///
 /// `Smoke` is presubmit's path and `BuildAndTest` postsubmit's. The split
 /// exists because running the *whole* workspace once per level costs the
@@ -824,7 +826,11 @@ fn isa_matrix(with_clippy: bool, mode: IsaExecutionMode) {
         // — and the developer's own target directory (their incremental
         // cache) is the right place for them, where a per-flag build once
         // needed a directory of its own, wiped per level, to fit on disk.
-        if !run_cargo(&workspace_root, &[], &["test", "--workspace", "--no-run"]) {
+        if !run_cargo(
+            &workspace_root,
+            &[],
+            &["test", "--workspace", "--all-features", "--no-run"],
+        ) {
             println!("isa-matrix: test build FAILED");
             std::process::exit(1);
         }
@@ -838,6 +844,7 @@ fn isa_matrix(with_clippy: bool, mode: IsaExecutionMode) {
                     "clippy",
                     "--workspace",
                     "--all-targets",
+                    "--all-features",
                     "--",
                     "-D",
                     "warnings",
@@ -1153,4 +1160,31 @@ struct EigenData {
     eigenvalues: Vec<f32>,
     inv_eigenvectors: Vec<f32>,
     spline_coeffs: Vec<Vec<Vec<f32>>>,
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::IsaExecutionMode;
+
+    #[test]
+    fn build_and_test_enables_all_features() {
+        let commands = IsaExecutionMode::BuildAndTest
+            .test_commands()
+            .expect("BuildAndTest must define test commands");
+        assert_eq!(
+            commands,
+            &[&["test", "--workspace", "--all-features", "--no-fail-fast"][..]]
+        );
+    }
+
+    #[test]
+    fn smoke_mode_remains_scoped_to_presubmit_subset() {
+        let commands = IsaExecutionMode::Smoke
+            .test_commands()
+            .expect("Smoke must define test commands");
+        assert!(
+            commands.iter().all(|cmd| !cmd.contains(&"--workspace")),
+            "Smoke mode must not run the full workspace"
+        );
+    }
 }
