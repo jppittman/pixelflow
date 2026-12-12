@@ -39,7 +39,7 @@ impl TerminalEmulator {
                 // For Ps=0 where ps_str was unparseable (like "Implicit Title"),
                 // content_str will be "" as set above.
                 // For Ps=0 where ps_str was "0", content_str will be from parts[1] or "".
-                Some(EmulatorAction::SetTitle(content_str.replace('\0', "")))
+                Some(EmulatorAction::SetTitle(content_str.to_string()))
             }
             OSC_SELECTION => set_selection(content_str),
             _ => {
@@ -74,8 +74,7 @@ fn set_selection(content: &str) -> Option<EmulatorAction> {
             report: SelectionReport::new(targets),
         });
     }
-    let mut text = String::from_utf8(base64::decode(payload)?).ok()?;
-    text.retain(|c| c != '\0');
+    let text = String::from_utf8(base64::decode(payload)?).ok()?;
     Some(EmulatorAction::Copy { selection, text })
 }
 
@@ -136,7 +135,7 @@ mod tests {
     }
 
     #[test]
-    fn it_should_strip_interior_nul_bytes_from_osc_title_and_clipboard_payloads() {
+    fn it_should_preserve_interior_nul_bytes_in_osc_title_and_clipboard_payloads() {
         use crate::ansi::{AnsiParser, AnsiProcessor, AnsiSink};
 
         struct ActionCollector {
@@ -156,14 +155,14 @@ mod tests {
 
         assert_eq!(
             osc("0;hello\0world"),
-            Some(EmulatorAction::SetTitle("helloworld".to_string()))
+            Some(EmulatorAction::SetTitle("hello\0world".to_string()))
         );
         assert_eq!(
             osc("2;hello\0world"),
-            Some(EmulatorAction::SetTitle("helloworld".to_string()))
+            Some(EmulatorAction::SetTitle("hello\0world".to_string()))
         );
         // "YQBi" decodes to "a\0b".
-        assert_eq!(osc("52;c;YQBi"), copy(Selection::Clipboard, "ab"));
+        assert_eq!(osc("52;c;YQBi"), copy(Selection::Clipboard, "a\0b"));
 
         let mut parser = AnsiProcessor::new();
         let mut collector = ActionCollector {
@@ -181,10 +180,10 @@ mod tests {
         assert_eq!(
             collector.actions,
             vec![
-                EmulatorAction::SetTitle("helloworld".to_string()),
+                EmulatorAction::SetTitle("hello\0world".to_string()),
                 EmulatorAction::Copy {
                     selection: Selection::Clipboard,
-                    text: "ab".to_string(),
+                    text: "a\0b".to_string(),
                 },
             ]
         );

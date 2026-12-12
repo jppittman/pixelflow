@@ -421,6 +421,13 @@ mod tests {
         unsafe {
             let length: usize = sys::send(ns_str, sys::sel(b"length\0"));
             assert_eq!(length, 3);
+            let sel = sys::sel(b"characterAtIndex:\0");
+            let chars: [u16; 3] = [
+                sys::send_1(ns_str, sel, 0usize),
+                sys::send_1(ns_str, sel, 1usize),
+                sys::send_1(ns_str, sel, 2usize),
+            ];
+            assert_eq!(chars, [u16::from(b'a'), 0, u16::from(b'b')]);
             sys::send::<()>(ns_str, sys::sel(b"release\0"));
         }
     }
