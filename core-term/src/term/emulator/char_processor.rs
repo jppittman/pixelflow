@@ -4,7 +4,7 @@ use super::TerminalEmulator;
 use crate::{
     glyph::{ContentCell, Glyph},
     term::{
-        charset::{map_to_dec_line_drawing, CharacterSet}, // For map_char_to_active_charset
+        charset::{CharacterSet, map_to_dec_line_drawing}, // For map_char_to_active_charset
         unicode::get_char_display_width,
     },
 };
@@ -54,15 +54,14 @@ impl TerminalEmulator {
             }
             Glyph::WideSpacer => {
                 // For a wide-char spacer, walk back one more column to reach WidePrimary.
-                if base_x > 0 {
-                    if let Glyph::WidePrimary(mut cc) =
+                if base_x > 0
+                    && let Glyph::WidePrimary(mut cc) =
                         self.screen.active_grid()[base_y][base_x - 1]
-                    {
-                        cc.combining = Some(combining);
-                        self.screen
-                            .set_glyph(base_x - 1, base_y, Glyph::WidePrimary(cc));
-                        self.screen.mark_line_dirty(base_y);
-                    }
+                {
+                    cc.combining = Some(combining);
+                    self.screen
+                        .set_glyph(base_x - 1, base_y, Glyph::WidePrimary(cc));
+                    self.screen.mark_line_dirty(base_y);
                 }
                 return;
             }
@@ -298,8 +297,12 @@ impl TerminalEmulator {
         if self.cursor_wrap_next {
             // This logging might be too verbose for normal operation
             // Consider using trace level or removing if not essential for debugging.
-            log::trace!("cursor_wrap_next set to true. final_logical_x: {}, screen_ctx.width: {}, autowrap: {}",
-                      final_logical_x, screen_ctx.width, self.dec_modes.autowrap_mode);
+            log::trace!(
+                "cursor_wrap_next set to true. final_logical_x: {}, screen_ctx.width: {}, autowrap: {}",
+                final_logical_x,
+                screen_ctx.width,
+                self.dec_modes.autowrap_mode
+            );
         }
     }
 }

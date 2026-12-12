@@ -16,8 +16,8 @@ use std::io;
 use std::ops::{Deref, DerefMut};
 use std::os::raw::{c_int, c_uint, c_ulong};
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use x11::{xlib, xshm};
 
 /// `ShmCompletion`, the extension's one event, as an offset from `XShmGetEventBase` (`XShm.h`).

@@ -177,7 +177,7 @@ mod shared {
     use crate::pixel::PlatformFrame;
     use crate::platform::linux::memory::SharedSegment;
     use pixelflow_core::Kernel;
-    use pixelflow_graphics::render::scene::{compile_platform_packed, Scene};
+    use pixelflow_graphics::render::scene::{Scene, compile_platform_packed};
     use pixelflow_graphics::scene3d::Rgba;
     use std::collections::HashSet;
 

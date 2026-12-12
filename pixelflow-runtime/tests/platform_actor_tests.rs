@@ -4,7 +4,7 @@ use pixelflow_runtime::display::messages::Surface;
 use pixelflow_runtime::display::messages::{DisplayControl, DisplayData, DisplayMgmt};
 use pixelflow_runtime::display::ops::{DriverOut, PlatformOps};
 use pixelflow_runtime::display::platform::PlatformActor;
-use pixelflow_runtime::pixel::{heap_frame, PlatformFrame};
+use pixelflow_runtime::pixel::{PlatformFrame, heap_frame};
 use std::sync::{Arc, Mutex};
 
 // Mock Platform Operations

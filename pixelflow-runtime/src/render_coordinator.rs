@@ -267,15 +267,15 @@ mod tests {
     use super::*;
     use crate::api::public::WindowId;
     use crate::display::messages::Surface;
-    use crate::display::window_keeper::{heap_frame, WindowKeeper};
+    use crate::display::window_keeper::{WindowKeeper, heap_frame};
 
     /// Frames per window, as both platforms choose today: what these tests pin must hold with
     /// a spare frame in the pool, the way production runs.
     const FRAMES: usize = 2;
     use pixelflow_core::Kernel;
+    use pixelflow_graphics::render::Frame;
     use pixelflow_graphics::render::renderer::RenderResponse;
     use pixelflow_graphics::render::scene::compile_platform_packed;
-    use pixelflow_graphics::render::Frame;
 
     /// The lattice the fixture scenes are compiled for, and the size of every
     /// window the 1:1 tests grant.

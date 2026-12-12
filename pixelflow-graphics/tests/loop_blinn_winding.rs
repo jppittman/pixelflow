@@ -24,7 +24,7 @@
 use std::ops::RangeInclusive;
 
 use pixelflow_core::{Kernel, Lattice};
-use pixelflow_graphics::fonts::{loop_blinn, Contour, Font, Outline, Segment};
+use pixelflow_graphics::fonts::{Contour, Font, Outline, Segment, loop_blinn};
 
 const FONT_DATA: &[u8] = include_bytes!("../assets/DejaVuSansMono-Fallback.ttf");
 
@@ -105,11 +105,7 @@ fn crossing_sign(a: [f64; 2], b: [f64; 2], [px, py]: [f64; 2]) -> i32 {
     let t = (py - a[1]) / (b[1] - a[1]);
     let x = a[0] + t * (b[0] - a[0]);
     if x > px {
-        if b[1] > a[1] {
-            1
-        } else {
-            -1
-        }
+        if b[1] > a[1] { 1 } else { -1 }
     } else {
         0
     }
@@ -311,43 +307,47 @@ fn synthetic_outlines_wind_like_the_oracle() {
         ),
         (
             "bow tie",
-            outline_of(vec![Contour::new(vec![
-                Segment::Line {
-                    from: [4.0, 4.0],
-                    to: [44.0, 44.0],
-                },
-                Segment::Line {
-                    from: [44.0, 44.0],
-                    to: [4.0, 44.0],
-                },
-                Segment::Line {
-                    from: [4.0, 44.0],
-                    to: [44.0, 4.0],
-                },
-                Segment::Line {
-                    from: [44.0, 4.0],
-                    to: [4.0, 4.0],
-                },
-            ])
-            .expect("the bow tie's own corners close the loop")]),
+            outline_of(vec![
+                Contour::new(vec![
+                    Segment::Line {
+                        from: [4.0, 4.0],
+                        to: [44.0, 44.0],
+                    },
+                    Segment::Line {
+                        from: [44.0, 44.0],
+                        to: [4.0, 44.0],
+                    },
+                    Segment::Line {
+                        from: [4.0, 44.0],
+                        to: [44.0, 4.0],
+                    },
+                    Segment::Line {
+                        from: [44.0, 4.0],
+                        to: [4.0, 4.0],
+                    },
+                ])
+                .expect("the bow tie's own corners close the loop"),
+            ]),
         ),
         (
             "sharp triangle",
-            outline_of(vec![Contour::new(vec![
-                Segment::Line {
-                    from: [4.0, 4.0],
-                    to: [44.0, 22.0],
-                },
-                Segment::Line {
-                    from: [44.0, 22.0],
-                    to: [4.0, 30.0],
-                },
-                Segment::Line {
-                    from: [4.0, 30.0],
-                    to: [4.0, 4.0],
-                },
-            ])
-            .expect("the triangle's own corners close the loop")]),
+            outline_of(vec![
+                Contour::new(vec![
+                    Segment::Line {
+                        from: [4.0, 4.0],
+                        to: [44.0, 22.0],
+                    },
+                    Segment::Line {
+                        from: [44.0, 22.0],
+                        to: [4.0, 30.0],
+                    },
+                    Segment::Line {
+                        from: [4.0, 30.0],
+                        to: [4.0, 4.0],
+                    },
+                ])
+                .expect("the triangle's own corners close the loop"),
+            ]),
         ),
         ("ring", outline_of(vec![ring([24.0, 24.0], 18.0, false)])),
         (
@@ -363,29 +363,31 @@ fn synthetic_outlines_wind_like_the_oracle() {
         ),
         (
             "concave bulges: a square pinched by curves",
-            outline_of(vec![Contour::new(vec![
-                Segment::Quad {
-                    from: [4.0, 4.0],
-                    control: [24.0, 20.0],
-                    to: [44.0, 4.0],
-                },
-                Segment::Quad {
-                    from: [44.0, 4.0],
-                    control: [28.0, 24.0],
-                    to: [44.0, 44.0],
-                },
-                Segment::Quad {
-                    from: [44.0, 44.0],
-                    control: [24.0, 28.0],
-                    to: [4.0, 44.0],
-                },
-                Segment::Quad {
-                    from: [4.0, 44.0],
-                    control: [20.0, 24.0],
-                    to: [4.0, 4.0],
-                },
-            ])
-            .expect("the pinched square's own corners close the loop")]),
+            outline_of(vec![
+                Contour::new(vec![
+                    Segment::Quad {
+                        from: [4.0, 4.0],
+                        control: [24.0, 20.0],
+                        to: [44.0, 4.0],
+                    },
+                    Segment::Quad {
+                        from: [44.0, 4.0],
+                        control: [28.0, 24.0],
+                        to: [44.0, 44.0],
+                    },
+                    Segment::Quad {
+                        from: [44.0, 44.0],
+                        control: [24.0, 28.0],
+                        to: [4.0, 44.0],
+                    },
+                    Segment::Quad {
+                        from: [4.0, 44.0],
+                        control: [20.0, 24.0],
+                        to: [4.0, 4.0],
+                    },
+                ])
+                .expect("the pinched square's own corners close the loop"),
+            ]),
         ),
     ];
     for (name, outline) in &cases {

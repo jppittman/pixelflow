@@ -5,9 +5,9 @@ use crate::display::messages::{
 };
 use crate::display::ops::{DriverOut, PlatformOps};
 use crate::error::RuntimeError;
+use crate::platform::PlatformFrame;
 use crate::platform::linux::window::X11Window;
 use crate::platform::waker::X11Waker;
-use crate::platform::PlatformFrame;
 use actor_scheduler::{ActorStatus, HandlerError, SystemStatus};
 use log::info;
 use std::mem;

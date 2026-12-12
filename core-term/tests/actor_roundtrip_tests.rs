@@ -20,8 +20,8 @@ use actor_scheduler::{
     Actor, ActorBuilder, ActorScheduler, ActorStatus, HandlerError, HandlerResult, Message,
     SystemStatus,
 };
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -770,8 +770,8 @@ fn roundtrip_sender_dropped_during_processing() {
 // on Data, `WriterControl::Resize` on Control. These tests pin the contract
 // at that boundary using a probe actor in place of the real PtyWriter.
 
-use core_term::io::event_monitor_actor::WriterControl;
 use core_term::io::Resize;
+use core_term::io::event_monitor_actor::WriterControl;
 
 /// Records everything the writer actor would have received, in drain order.
 #[derive(Default)]
