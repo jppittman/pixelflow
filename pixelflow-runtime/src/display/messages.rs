@@ -1,6 +1,6 @@
 pub use crate::api::private::WindowId;
 use crate::api::public::{CursorIcon, WindowDescriptor};
-use crate::input::{KeySymbol, Modifiers, Selection};
+use crate::input::{KeySymbol, Modifiers, MouseButton, Selection};
 use crate::pixel::PlatformFrame;
 
 /// A frame buffer together with everything needed to identify it.
@@ -491,14 +491,14 @@ pub enum DisplayEvent {
     },
     MouseButtonPress {
         id: WindowId,
-        button: u8,
+        button: MouseButton,
         x: i32,
         y: i32,
         modifiers: Modifiers,
     },
     MouseButtonRelease {
         id: WindowId,
-        button: u8,
+        button: MouseButton,
         x: i32,
         y: i32,
         modifiers: Modifiers,

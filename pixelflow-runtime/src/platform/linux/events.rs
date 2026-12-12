@@ -1,7 +1,7 @@
 //! Event mapping for X11 -> DisplayEvent.
 
 use crate::display::messages::{DisplayEvent, Surface, WindowId};
-use crate::input::{KeySymbol, Modifiers};
+use crate::input::{KeySymbol, Modifiers, MouseButton};
 use std::ffi::c_int;
 use std::ptr;
 use x11::{keysym, xlib};
@@ -228,6 +228,19 @@ unsafe fn handle_selection_notify(
     Some(DisplayEvent::PasteData { selection, text })
 }
 
+fn x11_button_to_mouse_button(button: u32) -> MouseButton {
+    match button {
+        1 => MouseButton::Left,
+        2 => MouseButton::Middle,
+        3 => MouseButton::Right,
+        other => {
+            let n = u8::try_from(other)
+                .unwrap_or_else(|_| panic!("X11 mouse button {other} exceeds u8::MAX"));
+            MouseButton::Other(n)
+        }
+    }
+}
+
 fn handle_button_press(e: xlib::XButtonEvent, id: WindowId, state: u32) -> Option<DisplayEvent> {
     let modifiers = extract_modifiers(state);
     match e.button {
@@ -265,7 +278,7 @@ fn handle_button_press(e: xlib::XButtonEvent, id: WindowId, state: u32) -> Optio
         }),
         _ => Some(DisplayEvent::MouseButtonPress {
             id,
-            button: e.button as u8,
+            button: x11_button_to_mouse_button(e.button),
             x: e.x,
             y: e.y,
             modifiers,
@@ -274,13 +287,13 @@ fn handle_button_press(e: xlib::XButtonEvent, id: WindowId, state: u32) -> Optio
 }
 
 fn handle_button_release(e: xlib::XButtonEvent, id: WindowId, state: u32) -> Option<DisplayEvent> {
-    if e.button >= 4 && e.button <= 7 {
+    if (4..=7).contains(&e.button) {
         return None;
     }
     let modifiers = extract_modifiers(state);
     Some(DisplayEvent::MouseButtonRelease {
         id,
-        button: e.button as u8,
+        button: x11_button_to_mouse_button(e.button),
         x: e.x,
         y: e.y,
         modifiers,
@@ -447,5 +460,85 @@ mod tests {
         // XK_Cyrillic_a: a legacy keysym, neither Latin-1 nor Unicode-coded.
         assert_eq!(key(keysym::XK_Cyrillic_a, "а"), KeySymbol::Char('а'));
         assert_eq!(key(keysym::XK_Cyrillic_a, ""), KeySymbol::Unknown);
+    }
+
+    fn button_event(button: u32, x: i32, y: i32) -> xlib::XButtonEvent {
+        let mut e: xlib::XButtonEvent = unsafe { std::mem::zeroed() };
+        e.button = button;
+        e.x = x;
+        e.y = y;
+        e
+    }
+
+    #[test]
+    fn x11_button_press_and_release_map_left_middle_right_and_extra_buttons() {
+        let cases = [
+            (1, MouseButton::Left),
+            (2, MouseButton::Middle),
+            (3, MouseButton::Right),
+            (8, MouseButton::Other(8)),
+            (9, MouseButton::Other(9)),
+        ];
+
+        for (x11_button, expected) in cases {
+            let e = button_event(x11_button, 15, 25);
+            let press = handle_button_press(e, WindowId::PRIMARY, 0);
+            assert!(matches!(
+                press,
+                Some(DisplayEvent::MouseButtonPress {
+                    id: WindowId::PRIMARY,
+                    button,
+                    x: 15,
+                    y: 25,
+                    ..
+                }) if button == expected
+            ));
+
+            let release = handle_button_release(e, WindowId::PRIMARY, 0);
+            assert!(matches!(
+                release,
+                Some(DisplayEvent::MouseButtonRelease {
+                    id: WindowId::PRIMARY,
+                    button,
+                    x: 15,
+                    y: 25,
+                    ..
+                }) if button == expected
+            ));
+        }
+    }
+
+    #[test]
+    fn x11_scroll_buttons_emit_scroll_on_press_and_ignore_release() {
+        let scroll_cases = [
+            (4, 0.0_f32, 1.0_f32),
+            (5, 0.0_f32, -1.0_f32),
+            (6, -1.0_f32, 0.0_f32),
+            (7, 1.0_f32, 0.0_f32),
+        ];
+
+        for (x11_button, expected_dx, expected_dy) in scroll_cases {
+            let e = button_event(x11_button, 40, 50);
+            let press = handle_button_press(e, WindowId::PRIMARY, 0);
+            assert!(matches!(
+                press,
+                Some(DisplayEvent::MouseScroll {
+                    id: WindowId::PRIMARY,
+                    dx,
+                    dy,
+                    x: 40,
+                    y: 50,
+                    ..
+                }) if dx == expected_dx && dy == expected_dy
+            ));
+
+            assert!(handle_button_release(e, WindowId::PRIMARY, 0).is_none());
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds u8::MAX")]
+    fn x11_button_above_u8_max_panics() {
+        let _ = x11_button_to_mouse_button(256);
     }
 }

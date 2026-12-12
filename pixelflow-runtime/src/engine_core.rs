@@ -23,7 +23,6 @@ use crate::api::public::{
 };
 use crate::coordinator_node::CoordinatorData;
 use crate::display::messages::{DisplayControl, DisplayEvent, DisplayMgmt};
-use crate::input::MouseButton;
 use crate::vsync_actor::VsyncCommand;
 use actor_scheduler::HandlerError;
 use actor_scheduler::mealy::Transducer;
@@ -125,7 +124,7 @@ impl EngineCore {
                 out.app = Some(EngineEvent::Management(EngineEventManagement::MouseClick {
                     x: x as u32,
                     y: y as u32,
-                    button: convert_mouse_button(button),
+                    button,
                 }));
             }
             DisplayEvent::MouseButtonRelease { button, x, y, .. } => {
@@ -133,7 +132,7 @@ impl EngineCore {
                     EngineEventManagement::MouseRelease {
                         x: x as u32,
                         y: y as u32,
-                        button: convert_mouse_button(button),
+                        button,
                     },
                 ));
             }
@@ -311,16 +310,6 @@ impl Transducer for EngineCore {
     }
 }
 
-/// Convert raw mouse button code to MouseButton enum
-fn convert_mouse_button(button: u8) -> MouseButton {
-    match button {
-        0 => MouseButton::Left,
-        1 => MouseButton::Middle,
-        2 => MouseButton::Right,
-        _ => MouseButton::Other(button),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     //! `EngineCore` in isolation — no handles, no threads, no scheduler. Mirrors
@@ -334,6 +323,7 @@ mod tests {
 
     use super::*;
     use crate::display::messages::{Generation, Surface, Window, WindowMeta};
+    use crate::input::{Modifiers, MouseButton};
     use std::time::{Duration, Instant};
 
     /// The lattice the fixture scene is compiled for. These tests never bake
@@ -558,5 +548,55 @@ mod tests {
             ),
             "the app must be told the window is closing"
         );
+    }
+
+    #[test]
+    fn mouse_button_press_and_release_forward_typed_buttons_unchanged() {
+        let mut core = EngineCore::new();
+
+        for button in [
+            MouseButton::Left,
+            MouseButton::Middle,
+            MouseButton::Right,
+            MouseButton::Other(8),
+        ] {
+            let press_out = core
+                .step_data(EngineData::FromDriver(DisplayEvent::MouseButtonPress {
+                    id: WindowId::PRIMARY,
+                    button,
+                    x: 12,
+                    y: 34,
+                    modifiers: Modifiers::empty(),
+                }))
+                .unwrap();
+            assert!(matches!(
+                press_out.app,
+                Some(EngineEvent::Management(EngineEventManagement::MouseClick {
+                    x: 12,
+                    y: 34,
+                    button: got,
+                })) if got == button
+            ));
+
+            let release_out = core
+                .step_data(EngineData::FromDriver(DisplayEvent::MouseButtonRelease {
+                    id: WindowId::PRIMARY,
+                    button,
+                    x: 12,
+                    y: 34,
+                    modifiers: Modifiers::empty(),
+                }))
+                .unwrap();
+            assert!(matches!(
+                release_out.app,
+                Some(EngineEvent::Management(
+                    EngineEventManagement::MouseRelease {
+                        x: 12,
+                        y: 34,
+                        button: got,
+                    }
+                )) if got == button
+            ));
+        }
     }
 }
