@@ -14,7 +14,7 @@ use crate::display::messages::{DisplayControl, DisplayData, DisplayMgmt, WindowM
 use crate::display::platform::PlatformActor;
 use crate::engine_core::{EngineCore, EngineOut};
 use crate::error::RuntimeError;
-use crate::platform::{ActivePlatform, PlatformPixel};
+use crate::platform::{ActivePlatform, PlatformMemory, PlatformPixel};
 use crate::vsync_actor::{RenderedResponse, VsyncCommand, VsyncCore, VsyncManagement, VsyncWiring};
 use actor_scheduler::actors::{Schedule, Timer};
 use actor_scheduler::host::{GreenThread, Host};
@@ -168,8 +168,9 @@ impl Actor<EngineData, EngineControl, AppManagement> for EngineHandler {
 /// `Busy` the scheduler keeps re-entering it without waiting on the doorbell again, so from then
 /// on the loop is self-sustaining.
 struct RasterizerForwarder {
-    response_rx: std::sync::mpsc::Receiver<RenderResponse<PlatformPixel, WindowMeta>>,
-    coordinator: GreenSender<RenderResponse<PlatformPixel, WindowMeta>>,
+    response_rx:
+        std::sync::mpsc::Receiver<RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>>,
+    coordinator: GreenSender<RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>>,
     /// Sends itself `Shutdown` once the renderer drops its sender, so the scheduler loop
     /// (and the OS thread underneath it) actually exits instead of parking on an empty
     /// doorbell forever. `Quit`/`AppManagement::Quit`/`CloseRequested` also send `Shutdown`
@@ -371,18 +372,20 @@ impl EngineHandler {
 /// handle (which the engine keeps for its shutdown cascade).
 fn spawn_renderer(
     render_threads: usize,
-    coordinator: GreenSender<RenderResponse<PlatformPixel, WindowMeta>>,
+    coordinator: GreenSender<RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>>,
 ) -> (
-    RendererHandle<PlatformPixel, WindowMeta>,
+    RendererHandle<PlatformPixel, WindowMeta, PlatformMemory>,
     ActorHandle<!, !, !>,
 ) {
     // Step 1: Spawn renderer with setup handle
     let (setup_handle, _rasterizer_thread) =
-        RendererActor::<PlatformPixel, WindowMeta>::spawn_with_setup(render_threads);
+        RendererActor::<PlatformPixel, WindowMeta, PlatformMemory>::spawn_with_setup(
+            render_threads,
+        );
 
     // Step 2: Create response channel (the forwarder receives render results here)
     let (response_tx, response_rx) =
-        std::sync::mpsc::channel::<RenderResponse<PlatformPixel, WindowMeta>>();
+        std::sync::mpsc::channel::<RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>>();
 
     // Step 3: Run the forwarder as a real actor rather than a bare thread — it is addressable (a
     // real Shutdown on the Quit paths, not an implicit exit whenever the renderer happens to
@@ -531,7 +534,7 @@ impl Troupe {
         let (coordinator_data_tx, coordinator_data_rx) =
             green_channel::<CoordinatorData>(256, waker.clone());
         let (coordinator_mgmt_tx, coordinator_mgmt_rx) =
-            green_channel::<RenderResponse<PlatformPixel, WindowMeta>>(8, waker);
+            green_channel::<RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>>(8, waker);
 
         // The renderer is spawned here now, not by the engine (§8 of the mesh migration doc):
         // it needs only `render_threads` from config and the coordinator's management-lane
@@ -929,7 +932,7 @@ mod tests {
             handle.waker()
         };
         let (coordinator_tx, mut coordinator_rx) =
-            spsc_channel::<RenderResponse<PlatformPixel, WindowMeta>>(8);
+            spsc_channel::<RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>>(8);
         let coordinator = GreenSender::new(coordinator_tx, waker);
 
         let (response_tx, response_rx) = std::sync::mpsc::channel();

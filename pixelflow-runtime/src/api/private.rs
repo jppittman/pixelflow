@@ -1,9 +1,8 @@
 use actor_scheduler::{ActorHandle, ActorScheduler};
-use pixelflow_graphics::render::frame::Frame;
 use std::sync::Arc;
 
 use crate::api::public::CursorIcon;
-use crate::pixel::PlatformPixel;
+use crate::pixel::PlatformFrame;
 // use crate::input::MouseButton;
 
 // Re-export WindowId from public API for backward compatibility
@@ -26,7 +25,7 @@ pub enum DriverCommand {
     Shutdown,
     Present {
         id: WindowId,
-        frame: Frame<PlatformPixel>,
+        frame: PlatformFrame,
     },
     SetTitle {
         id: WindowId,
