@@ -25,6 +25,8 @@ use clap::Parser;
 
 use pixelflow_ir::{ExprArena, ExprId};
 use pixelflow_pipeline::training::corpus::read_corpus;
+use pixelflow_pipeline::training::eval::{loss_pct, stop_name, tier_name};
+use pixelflow_pipeline::training::stats::percentile_sorted;
 use pixelflow_search::egraph::{
     APP_CHECKPOINT_GRID, AnytimeCurveOutput, Budget, CostModel, Limits, Optimizer, Rewrite,
     RuleSet, Saturation, SaturationStop, config_for_node_count, run_anytime_curve,
@@ -112,24 +114,6 @@ const BASE_SAFETY_TIMEOUT_SECS: u64 = 300;
 /// reported stop reason, not a silent truncation. Scaled the same way.
 const BASE_SWEEP_SAFETY_CEILING: usize = 10_000;
 
-fn tier_name(node_count: usize) -> &'static str {
-    match node_count {
-        0..=10 => "blitz",
-        11..=50 => "rapid",
-        _ => "classical",
-    }
-}
-
-fn stop_name(stop: SaturationStop) -> &'static str {
-    match stop {
-        SaturationStop::Quiesced => "quiesced",
-        SaturationStop::ApplicationBudget => "app_budget",
-        SaturationStop::MintedCap => "class_cap",
-        SaturationStop::IterationCeiling => "sweep_ceiling",
-        SaturationStop::Timeout => "timeout",
-    }
-}
-
 struct ExprCurve {
     name: String,
     origin: &'static str,
@@ -157,27 +141,6 @@ struct ExprCurve {
     apps_per_sweep: usize,
     ended: SaturationStop,
     ended_at_apps: usize,
-}
-
-fn loss_pct(cost_b: usize, cost_4b: usize) -> f64 {
-    if cost_4b == 0 {
-        if cost_b == 0 { 0.0 } else { f64::INFINITY }
-    } else {
-        (cost_b as f64 - cost_4b as f64) / cost_4b as f64 * 100.0
-    }
-}
-
-fn percentile(sorted: &[f64], p: f64) -> f64 {
-    assert!(!sorted.is_empty(), "percentile of empty slice");
-    let pos = p * (sorted.len() as f64 - 1.0);
-    let lo = pos.floor() as usize;
-    let hi = pos.ceil() as usize;
-    if lo == hi {
-        sorted[lo]
-    } else {
-        let frac = pos - lo as f64;
-        sorted[lo] * (1.0 - frac) + sorted[hi] * frac
-    }
 }
 
 fn main() {
@@ -371,11 +334,11 @@ fn main() {
                 count(SaturationStop::MintedCap),
                 count(SaturationStop::ApplicationBudget),
                 count(SaturationStop::IterationCeiling),
-                percentile(&apps, 0.25),
-                percentile(&apps, 0.5),
-                percentile(&apps, 0.75),
-                percentile(&apps, 0.95),
-                percentile(&apps, 1.0),
+                percentile_sorted(&apps, 0.25),
+                percentile_sorted(&apps, 0.5),
+                percentile_sorted(&apps, 0.75),
+                percentile_sorted(&apps, 0.95),
+                percentile_sorted(&apps, 1.0),
             );
         }
 
@@ -402,15 +365,15 @@ fn main() {
                         .collect();
                     let mut sorted = rows.clone();
                     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                    percentile(&sorted, 0.5)
+                    percentile_sorted(&sorted, 0.5)
                 });
                 println!(
                     "  [{spec_str}] B={b:<4} {scope:<10} n={:<4} cost@B: p25={:.1} \
                      median={:.1} p75={:.1} | truncation_loss_median%={:?}",
                     sub.len(),
-                    percentile(&costs_at_b, 0.25),
-                    percentile(&costs_at_b, 0.5),
-                    percentile(&costs_at_b, 0.75),
+                    percentile_sorted(&costs_at_b, 0.25),
+                    percentile_sorted(&costs_at_b, 0.5),
+                    percentile_sorted(&costs_at_b, 0.75),
                     loss,
                 );
             }

@@ -89,8 +89,10 @@ use pixelflow_pipeline::training::guide_linear::{
 use pixelflow_pipeline::training::r2g::{
     BUDGET_LADDER, CheckpointRow, OrderingPolicy, TrajectoryRow, log_regret, spread_report,
 };
-use pixelflow_pipeline::training::split::{Family, SplitManifest, Tier};
-use pixelflow_pipeline::training::structural::FenceKey;
+use pixelflow_pipeline::training::split::{
+    SplitManifest, Tier, assert_train_fence, parse_family, train_fence_keys,
+};
+use pixelflow_pipeline::training::stats::stride_sample;
 use pixelflow_search::egraph::{
     ApplicationId, Budget, CandidateFeatures, CostModel, EGraph, EpisodeLabels, Firing,
     KeepJournal, Label, Optimizer, Origin, REGISTERED_PRIMARY_BUDGET_APPLICATIONS, RuleSet,
@@ -877,48 +879,6 @@ fn mint_expression(
 // Corpus loading, fence checks, and per-split mint
 // ============================================================================
 
-/// Parse `gen_bench_corpus`'s `{tier}_b{band:02}_f{seed:02}_{idx:05}` name
-/// format back into a [`Family`] — identical logic to `gen_strict_labels`'s
-/// own (private, duplicated per this codebase's own convention: every
-/// label-minting binary that needs this parses it itself rather than
-/// sharing a helper — see that binary's copy).
-fn parse_family(name: &str) -> Family {
-    let parts: Vec<&str> = name.split('_').collect();
-    assert!(
-        parts.len() >= 3,
-        "gen_r2g_trajectories: corpus entry name '{name}' does not match the expected \
-         `{{tier}}_b{{band}}_f{{seed}}_{{idx}}` format"
-    );
-    let band_tok = parts[1].strip_prefix('b').unwrap_or_else(|| {
-        panic!("gen_r2g_trajectories: corpus entry name '{name}' has no 'b<NN>' band token")
-    });
-    let seed_tok = parts[2].strip_prefix('f').unwrap_or_else(|| {
-        panic!("gen_r2g_trajectories: corpus entry name '{name}' has no 'f<NN>' seed token")
-    });
-    let band: usize = band_tok.parse().unwrap_or_else(|e| {
-        panic!("gen_r2g_trajectories: '{name}' band token '{band_tok}' is not a number: {e}")
-    });
-    let seed: u64 = seed_tok.parse().unwrap_or_else(|e| {
-        panic!("gen_r2g_trajectories: '{name}' seed token '{seed_tok}' is not a number: {e}")
-    });
-    Family::new(band, seed)
-}
-
-/// Stride-sample `entries` down to at most `limit`, evenly across the whole
-/// population — identical to `gen_strict_labels`'s own `stride_sample`.
-fn stride_sample<T: Clone>(entries: Vec<T>, limit: usize) -> Vec<T> {
-    if limit == 0 || limit >= entries.len() {
-        return entries;
-    }
-    let stride = entries.len() as f64 / limit as f64;
-    let mut sampled = Vec::with_capacity(limit);
-    for i in 0..limit {
-        let idx = ((i as f64) * stride) as usize;
-        sampled.push(entries[idx.min(entries.len() - 1)].clone());
-    }
-    sampled
-}
-
 /// Fail loud (NO SILENT FAILURES) if any classical entry's parsed family is
 /// not assigned to `expected` by the checked-in split manifest — the same
 /// fence `gen_strict_labels` enforces for TRAIN/DEV.
@@ -938,51 +898,6 @@ fn assert_family_fence(
              {expected:?}"
         );
     }
-}
-
-/// Every `FenceKey` in `corpus_train.bin` — the TRAIN-fence source for the
-/// OOD (`sh`/`bezier`) splits, which carry no `{band,seed}` family and so
-/// cannot be fence-checked by [`assert_family_fence`].
-fn train_fence_keys(corpus_dir: &Path) -> HashSet<FenceKey> {
-    let path = corpus_dir.join("corpus_train.bin");
-    let entries = read_corpus(&path).unwrap_or_else(|e| {
-        panic!(
-            "gen_r2g_trajectories: failed to read {}: {e}",
-            path.display()
-        )
-    });
-    entries
-        .iter()
-        .map(|(_, arena, root)| FenceKey::of(arena, *root))
-        .collect()
-}
-
-/// Hard-fail if any OOD entry shares a feature-quotient structure with
-/// TRAIN — the same discipline `phase3_at_budget_eval`'s
-/// `enforce_train_fence` applies (round-1b registration §3).
-fn assert_train_fence(
-    entries: &[(String, ExprArena, ExprId)],
-    train_keys: &HashSet<FenceKey>,
-    source: &str,
-) {
-    let collisions: Vec<&str> = entries
-        .iter()
-        .filter(|(_, arena, root)| train_keys.contains(&FenceKey::of(arena, *root)))
-        .map(|(name, _, _)| name.as_str())
-        .collect();
-    assert!(
-        collisions.is_empty(),
-        "gen_r2g_trajectories: TRAIN-fence violation in {source}: {} of {} entries share a \
-         feature-quotient structure with corpus_train.bin: {:?}{}",
-        collisions.len(),
-        entries.len(),
-        &collisions[..collisions.len().min(10)],
-        if collisions.len() > 10 {
-            ", ... (truncated)"
-        } else {
-            ""
-        },
-    );
 }
 
 /// Everything one split's mint measured — feeds the combined report.
@@ -1380,7 +1295,7 @@ fn main() {
                 train_path.display()
             )
         });
-        let entries = stride_sample(entries, args.train_limit);
+        let entries = stride_sample(entries, (args.train_limit > 0).then_some(args.train_limit));
         assert_family_fence(&entries, &manifest, Tier::Train);
         eprintln!(
             "gen_r2g_trajectories: minting TRAIN ({} expressions)",
@@ -1412,7 +1327,7 @@ fn main() {
                 dev_path.display()
             )
         });
-        let entries = stride_sample(entries, args.dev_limit);
+        let entries = stride_sample(entries, (args.dev_limit > 0).then_some(args.dev_limit));
         assert_family_fence(&entries, &manifest, Tier::Dev);
         eprintln!(
             "gen_r2g_trajectories: minting DEV ({} expressions)",

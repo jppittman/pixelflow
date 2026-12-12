@@ -95,6 +95,7 @@
 //!     --out-md docs/results/2026-09-01-counterfactual-credit.md
 //! ```
 
+use pixelflow_pipeline::training::stats;
 use std::collections::{BTreeSet, HashMap};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -726,65 +727,6 @@ fn mean(xs: &[f64]) -> f64 {
     xs.iter().sum::<f64>() / xs.len() as f64
 }
 
-/// Pearson correlation coefficient. For a binary `xs` (0.0/1.0, our four
-/// bounds), this IS the point-biserial correlation with `ys` by
-/// construction — no separate formula needed. `NaN` when either series has
-/// zero variance (reported as such, never silently coerced to 0).
-fn pearson(xs: &[f64], ys: &[f64]) -> f64 {
-    assert_eq!(xs.len(), ys.len());
-    let n = xs.len();
-    if n < 2 {
-        return f64::NAN;
-    }
-    let mx = mean(xs);
-    let my = mean(ys);
-    let mut cov = 0.0;
-    let mut vx = 0.0;
-    let mut vy = 0.0;
-    for i in 0..n {
-        let dx = xs[i] - mx;
-        let dy = ys[i] - my;
-        cov += dx * dy;
-        vx += dx * dx;
-        vy += dy * dy;
-    }
-    if vx == 0.0 || vy == 0.0 {
-        return f64::NAN;
-    }
-    cov / (vx.sqrt() * vy.sqrt())
-}
-
-/// Average-rank transform (ties share the mean of their would-be ranks) —
-/// the standard Spearman tie convention.
-fn average_ranks(xs: &[f64]) -> Vec<f64> {
-    let n = xs.len();
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&a, &b| {
-        xs[a]
-            .partial_cmp(&xs[b])
-            .expect("counterfactual_credit: NaN in rank")
-    });
-    let mut ranks = vec![0.0; n];
-    let mut i = 0;
-    while i < n {
-        let mut j = i;
-        while j + 1 < n && xs[order[j + 1]] == xs[order[i]] {
-            j += 1;
-        }
-        // Ranks are 1-based; average the tied block's would-be ranks.
-        let avg_rank = ((i + 1) + (j + 1)) as f64 / 2.0;
-        for &idx in &order[i..=j] {
-            ranks[idx] = avg_rank;
-        }
-        i = j + 1;
-    }
-    ranks
-}
-
-fn spearman(xs: &[f64], ys: &[f64]) -> f64 {
-    pearson(&average_ranks(xs), &average_ranks(ys))
-}
-
 #[derive(Default)]
 struct BoundStats {
     pearson_pooled: f64,
@@ -843,7 +785,7 @@ fn spearman_over(rows: &[&Row], idx: &[usize], proxy: ProxyOf<'_>, truth: Truth)
             ys.push(truth.of(rows[i]));
         }
     }
-    spearman(&xs, &ys)
+    stats::spearman(&xs, &ys).unwrap_or(f64::NAN)
 }
 
 fn pearson_over(rows: &[&Row], idx: &[usize], proxy: ProxyOf<'_>, truth: Truth) -> f64 {
@@ -855,7 +797,7 @@ fn pearson_over(rows: &[&Row], idx: &[usize], proxy: ProxyOf<'_>, truth: Truth) 
             ys.push(truth.of(rows[i]));
         }
     }
-    pearson(&xs, &ys)
+    stats::pearson(&xs, &ys).unwrap_or(f64::NAN)
 }
 
 /// 2.5 / 97.5 percentiles of a bootstrap sample, `NaN`s ignored (a resample

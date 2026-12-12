@@ -694,6 +694,176 @@ impl crate::schema::SchemaIdentity for GuideCheckpoint {
         its own weight values";
 }
 
+/// Borrowed view of the linear weight fields shared by `GuideCheckpoint` and
+/// `R2gCheckpoint`.
+pub(crate) struct LinearCheckpointFields<'a> {
+    pub(crate) rule_names: &'a [String],
+    pub(crate) rule_fingerprint: &'a str,
+    pub(crate) op_names: &'a [String],
+    pub(crate) bias: f32,
+    pub(crate) w_rule: &'a [f32],
+    pub(crate) w_op: &'a [f32],
+    pub(crate) w_budget: f32,
+    pub(crate) w_match_class: f32,
+    pub(crate) w_neighborhood: f32,
+    pub(crate) w_expr_size: f32,
+}
+
+pub(crate) fn linear_weights_fingerprint(fields: &LinearCheckpointFields<'_>) -> String {
+    crate::training::stats::fnv1a64_f32_slices(&[
+        &[fields.bias],
+        fields.w_rule,
+        fields.w_op,
+        &[
+            fields.w_budget,
+            fields.w_match_class,
+            fields.w_neighborhood,
+            fields.w_expr_size,
+        ],
+    ])
+}
+
+pub(crate) fn write_linear_checkpoint<T: serde::Serialize>(
+    ckpt: &T,
+    path: &Path,
+) -> std::io::Result<()> {
+    let json = serde_json::to_string_pretty(ckpt)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    std::fs::write(path, json)
+}
+
+pub(crate) trait LinearCheckpoint:
+    serde::de::DeserializeOwned + crate::schema::SchemaIdentity
+{
+    const KIND: &'static str;
+    const REGEN_CMD: &'static str;
+    fn schema_identity_str(&self) -> &str;
+    fn weights_fnv64_str(&self) -> &str;
+    fn linear_fields(&self) -> LinearCheckpointFields<'_>;
+}
+
+pub(crate) fn read_linear_checkpoint<T: LinearCheckpoint>(path: &Path) -> std::io::Result<T> {
+    let text = std::fs::read_to_string(path)?;
+    let meta: T = serde_json::from_str(&text)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let expected = format!("{:016x}", T::SCHEMA_IDENTITY);
+    let stored_id = meta.schema_identity_str();
+    if stored_id != expected {
+        let stored = u64::from_str_radix(stored_id, 16).unwrap_or(0);
+        return Err(crate::schema::identity_mismatch(
+            T::KIND,
+            stored,
+            T::SCHEMA_IDENTITY,
+            T::REGEN_CMD,
+        ));
+    }
+    let actual = linear_weights_fingerprint(&meta.linear_fields());
+    let recorded = meta.weights_fnv64_str();
+    if recorded != actual {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "{} {} metadata/weights mismatch: recorded hash {recorded}, actual {actual}",
+                T::KIND,
+                path.display(),
+            ),
+        ));
+    }
+    Ok(meta)
+}
+
+pub(crate) fn linear_to_model(fields: &LinearCheckpointFields<'_>, kind: &str) -> Model {
+    assert_eq!(
+        fields.rule_names.len(),
+        fields.w_rule.len(),
+        "{kind}: rule_names and w_rule disagree in length"
+    );
+    assert_eq!(
+        fields.op_names.len(),
+        fields.w_op.len(),
+        "{kind}: op_names and w_op disagree in length"
+    );
+    Model {
+        bias: fields.bias,
+        w_rule: fields.w_rule.to_vec(),
+        w_op: fields.w_op.to_vec(),
+        w_budget: fields.w_budget,
+        w_match_class: fields.w_match_class,
+        w_neighborhood: fields.w_neighborhood,
+        w_expr_size: fields.w_expr_size,
+    }
+}
+
+pub(crate) fn linear_to_weights(fields: &LinearCheckpointFields<'_>, kind: &str) -> LinearWeights {
+    assert_eq!(
+        fields.rule_names.len(),
+        fields.w_rule.len(),
+        "{kind}: rule_names and w_rule disagree in length"
+    );
+    assert_eq!(
+        fields.op_names.len(),
+        fields.w_op.len(),
+        "{kind}: op_names and w_op disagree in length"
+    );
+    let digest = u64::from_str_radix(fields.rule_fingerprint, 16).unwrap_or_else(|e| {
+        panic!(
+            "{kind}: rule_fingerprint {:?} is not 16 hex digits ({e}) — a \
+             checkpoint without a readable vocabulary fingerprint cannot be deployed, \
+             because nothing else says which rules its w_rule table names",
+            fields.rule_fingerprint
+        )
+    });
+    LinearWeights {
+        bias: fields.bias,
+        w_rule: fields
+            .rule_names
+            .iter()
+            .zip(fields.w_rule)
+            .map(|(label, &w)| (RuleId::from_label(label), w))
+            .collect::<BTreeMap<_, _>>(),
+        w_op: fields
+            .op_names
+            .iter()
+            .cloned()
+            .zip(fields.w_op.iter().copied())
+            .collect::<BTreeMap<_, _>>(),
+        w_budget: fields.w_budget,
+        w_match_class: fields.w_match_class,
+        w_neighborhood: fields.w_neighborhood,
+        w_expr_size: fields.w_expr_size,
+        fingerprint: Fingerprint::from_raw(digest),
+    }
+}
+
+impl LinearCheckpoint for GuideCheckpoint {
+    const KIND: &'static str = "guide checkpoint";
+    const REGEN_CMD: &'static str =
+        "cargo run --release -p pixelflow-pipeline --features training --bin train_guide";
+
+    fn schema_identity_str(&self) -> &str {
+        &self.schema_identity
+    }
+
+    fn weights_fnv64_str(&self) -> &str {
+        &self.weights_fnv64
+    }
+
+    fn linear_fields(&self) -> LinearCheckpointFields<'_> {
+        LinearCheckpointFields {
+            rule_names: &self.rule_names,
+            rule_fingerprint: &self.rule_fingerprint,
+            op_names: &self.op_names,
+            bias: self.bias,
+            w_rule: &self.w_rule,
+            w_op: &self.w_op,
+            w_budget: self.w_budget,
+            w_match_class: self.w_match_class,
+            w_neighborhood: self.w_neighborhood,
+            w_expr_size: self.w_expr_size,
+        }
+    }
+}
+
 impl GuideCheckpoint {
     #[must_use]
     pub fn current_schema_identity() -> String {
@@ -709,19 +879,7 @@ impl GuideCheckpoint {
     /// behavior, so the same weights always hash the same way.
     #[must_use]
     pub fn weights_fingerprint(&self) -> String {
-        let mut buf = String::new();
-        buf.push_str(&format!("{:.9}\n", self.bias));
-        for w in &self.w_rule {
-            buf.push_str(&format!("{w:.9}\n"));
-        }
-        for w in &self.w_op {
-            buf.push_str(&format!("{w:.9}\n"));
-        }
-        buf.push_str(&format!(
-            "{:.9}\n{:.9}\n{:.9}\n{:.9}\n",
-            self.w_budget, self.w_match_class, self.w_neighborhood, self.w_expr_size
-        ));
-        crate::schema::fnv1a64_hex(buf.as_bytes())
+        linear_weights_fingerprint(&self.linear_fields())
     }
 
     /// Write, stamping the schema identity and the weights hash.
@@ -732,9 +890,7 @@ impl GuideCheckpoint {
     pub fn write(&mut self, path: &Path) -> std::io::Result<()> {
         self.schema_identity = Self::current_schema_identity();
         self.weights_fnv64 = self.weights_fingerprint();
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        std::fs::write(path, json)
+        write_linear_checkpoint(self, path)
     }
 
     /// Read and validate a checkpoint written by [`Self::write`].
@@ -744,32 +900,7 @@ impl GuideCheckpoint {
     /// I/O failure, a schema-identity mismatch, or a weights hash that does
     /// not match the weights in the file.
     pub fn read(path: &Path) -> std::io::Result<Self> {
-        let text = std::fs::read_to_string(path)?;
-        let meta: Self = serde_json::from_str(&text)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let expected = Self::current_schema_identity();
-        if meta.schema_identity != expected {
-            let stored = u64::from_str_radix(&meta.schema_identity, 16).unwrap_or(0);
-            return Err(crate::schema::identity_mismatch(
-                "guide checkpoint",
-                stored,
-                <Self as crate::schema::SchemaIdentity>::SCHEMA_IDENTITY,
-                "cargo run --release -p pixelflow-pipeline --features training --bin train_guide",
-            ));
-        }
-        let actual = meta.weights_fingerprint();
-        if meta.weights_fnv64 != actual {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "guide checkpoint {} metadata/weights mismatch: recorded hash {}, actual {}",
-                    path.display(),
-                    meta.weights_fnv64,
-                    actual
-                ),
-            ));
-        }
-        Ok(meta)
+        read_linear_checkpoint(path)
     }
 
     /// The trainer-side model these weights came from — the side of the skew
@@ -780,25 +911,7 @@ impl GuideCheckpoint {
     /// If `rule_names`/`op_names` disagree in length with `w_rule`/`w_op`.
     #[must_use]
     pub fn to_model(&self) -> Model {
-        assert_eq!(
-            self.rule_names.len(),
-            self.w_rule.len(),
-            "guide checkpoint: rule_names and w_rule disagree in length"
-        );
-        assert_eq!(
-            self.op_names.len(),
-            self.w_op.len(),
-            "guide checkpoint: op_names and w_op disagree in length"
-        );
-        Model {
-            bias: self.bias,
-            w_rule: self.w_rule.clone(),
-            w_op: self.w_op.clone(),
-            w_budget: self.w_budget,
-            w_match_class: self.w_match_class,
-            w_neighborhood: self.w_neighborhood,
-            w_expr_size: self.w_expr_size,
-        }
+        linear_to_model(&self.linear_fields(), "guide checkpoint")
     }
 
     /// The deployed-side weights: `w_rule` re-keyed by [`RuleId`] and `w_op`
@@ -811,44 +924,7 @@ impl GuideCheckpoint {
     /// arrays disagree with their name tables.
     #[must_use]
     pub fn to_weights(&self) -> LinearWeights {
-        assert_eq!(
-            self.rule_names.len(),
-            self.w_rule.len(),
-            "guide checkpoint: rule_names and w_rule disagree in length"
-        );
-        assert_eq!(
-            self.op_names.len(),
-            self.w_op.len(),
-            "guide checkpoint: op_names and w_op disagree in length"
-        );
-        let digest = u64::from_str_radix(&self.rule_fingerprint, 16).unwrap_or_else(|e| {
-            panic!(
-                "guide checkpoint: rule_fingerprint {:?} is not 16 hex digits ({e}) — a \
-                 checkpoint without a readable vocabulary fingerprint cannot be deployed, \
-                 because nothing else says which rules its w_rule table names",
-                self.rule_fingerprint
-            )
-        });
-        LinearWeights {
-            bias: self.bias,
-            w_rule: self
-                .rule_names
-                .iter()
-                .zip(&self.w_rule)
-                .map(|(label, &w)| (RuleId::from_label(label), w))
-                .collect::<BTreeMap<_, _>>(),
-            w_op: self
-                .op_names
-                .iter()
-                .cloned()
-                .zip(self.w_op.iter().copied())
-                .collect::<BTreeMap<_, _>>(),
-            w_budget: self.w_budget,
-            w_match_class: self.w_match_class,
-            w_neighborhood: self.w_neighborhood,
-            w_expr_size: self.w_expr_size,
-            fingerprint: Fingerprint::from_raw(digest),
-        }
+        linear_to_weights(&self.linear_fields(), "guide checkpoint")
     }
 }
 

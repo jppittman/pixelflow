@@ -67,6 +67,9 @@ use pixelflow_pipeline::training::guide_bilinear::{BilinearGuideCheckpoint, Bili
 use pixelflow_pipeline::training::guide_linear::{
     Record, auc_roc, auc_roc_within_groups, average_precision,
 };
+use pixelflow_pipeline::training::stats::{
+    shuffled_indices, sigmoid, weighted_bce_grad, weighted_bce_loss,
+};
 use pixelflow_search::egraph::{RuleId, RuleSet};
 use pixelflow_search::nnue::guide::bilinear::{
     BilinearCandidateGuide, BilinearTrainer, BilinearWeights, SgdStep,
@@ -252,43 +255,7 @@ fn load_jsonl(path: &Path) -> LoadedSplit {
     }
 }
 
-// ── Loss (identical in definition to `train_guide`'s) ────────────────────────
-
-fn sigmoid(z: f32) -> f32 {
-    if z >= 0.0 {
-        1.0 / (1.0 + (-z).exp())
-    } else {
-        let e = z.exp();
-        e / (1.0 + e)
-    }
-}
-
-/// Weighted BCE-with-logits, PyTorch's stable form — the same expression
-/// `train_guide` reports its loss with.
-fn weighted_bce_loss(z: f32, y: f32, pos_weight: f32) -> f32 {
-    let log_weight = 1.0 + (pos_weight - 1.0) * y;
-    (1.0 - y) * z + log_weight * ((-z.abs()).exp().ln_1p() + (-z).max(0.0))
-}
-
-/// `dLoss/dz`: `pos_weight*(p-1)` for a positive label, `p` for a negative.
-fn weighted_bce_grad(p: f32, y: f32, pos_weight: f32) -> f32 {
-    if y > 0.5 { pos_weight * (p - 1.0) } else { p }
-}
-
-fn lcg_next(state: &mut u64) -> u64 {
-    *state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-    *state
-}
-
-fn shuffled_indices(n: usize, seed: u64) -> Vec<usize> {
-    let mut idx: Vec<usize> = (0..n).collect();
-    let mut state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    for i in (1..n).rev() {
-        let r = (lcg_next(&mut state) >> 33) as usize % (i + 1);
-        idx.swap(i, r);
-    }
-    idx
-}
+// ── Loss & shuffle (shared in `pixelflow_pipeline::training::stats`) ─────────
 
 // ── Training ─────────────────────────────────────────────────────────────────
 

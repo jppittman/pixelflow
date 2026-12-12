@@ -75,7 +75,8 @@ use clap::Parser;
 
 use pixelflow_ir::ExprArena;
 use pixelflow_pipeline::training::corpus::read_corpus;
-use pixelflow_pipeline::training::split::{Family, SplitManifest, Tier};
+use pixelflow_pipeline::training::split::{Family, SplitManifest, Tier, parse_family};
+use pixelflow_pipeline::training::stats::stride_sample;
 use pixelflow_search::egraph::{
     CandidateFeatures, CostModel, EpisodeLabels, Firing, Label, Limits,
     REGISTERED_PRIMARY_BUDGET_APPLICATIONS, RuleId, RuleSet, Saturation, SaturationStop,
@@ -180,65 +181,6 @@ struct Args {
 /// thereby `EGraph::saturate()`'s) default; called out explicitly because
 /// this binary needs the `SaturationStats`/provenance `saturate()` discards.
 const SATURATE_MAX_ITERS: usize = 100;
-
-/// Parse `gen_bench_corpus`'s `{tier}_b{band:02}_f{seed:02}_{idx:05}` name
-/// format back into a [`Family`]. Panics on a name that doesn't match — a
-/// corpus entry this binary can't attribute to a family can't be
-/// fence-checked, and silently skipping it would silently shrink the
-/// dataset without saying so.
-fn parse_family(name: &str) -> Family {
-    let parts: Vec<&str> = name.split('_').collect();
-    assert!(
-        parts.len() >= 3,
-        "gen_strict_labels: corpus entry name '{name}' does not match the expected \
-         `{{tier}}_b{{band}}_f{{seed}}_{{idx}}` format (too few '_'-separated parts)"
-    );
-    let band_tok = parts[1].strip_prefix('b').unwrap_or_else(|| {
-        panic!(
-            "gen_strict_labels: corpus entry name '{name}' has no 'b<NN>' band token \
-             where expected (got '{}')",
-            parts[1]
-        )
-    });
-    let seed_tok = parts[2].strip_prefix('f').unwrap_or_else(|| {
-        panic!(
-            "gen_strict_labels: corpus entry name '{name}' has no 'f<NN>' seed token \
-             where expected (got '{}')",
-            parts[2]
-        )
-    });
-    let band: usize = band_tok.parse().unwrap_or_else(|e| {
-        panic!(
-            "gen_strict_labels: corpus entry name '{name}' band token '{band_tok}' \
-                is not a number: {e}"
-        )
-    });
-    let seed: u64 = seed_tok.parse().unwrap_or_else(|e| {
-        panic!(
-            "gen_strict_labels: corpus entry name '{name}' seed token '{seed_tok}' \
-                is not a number: {e}"
-        )
-    });
-    Family::new(band, seed)
-}
-
-/// Stride-sample `entries` down to at most `limit` items, evenly across the
-/// whole population (matches `guide_headroom`'s sampling — corpus write
-/// order is band-by-band, so a plain prefix `truncate` would silently
-/// under-represent every family after the first).
-fn stride_sample<T: Clone>(mut entries: Vec<T>, limit: usize) -> Vec<T> {
-    if limit == 0 || limit >= entries.len() {
-        return entries;
-    }
-    let stride = entries.len() as f64 / limit as f64;
-    let mut sampled = Vec::with_capacity(limit);
-    for i in 0..limit {
-        let idx = ((i as f64) * stride) as usize;
-        sampled.push(entries[idx.min(entries.len() - 1)].clone());
-    }
-    entries = sampled;
-    entries
-}
 
 /// A stable, cross-run-deterministic fingerprint of a [`CandidateKey`] for
 /// JSON output — the key's own fields (`rule` + the private
@@ -740,8 +682,11 @@ fn main() {
         dev_entries.len()
     );
 
-    let train_entries = stride_sample(train_entries, args.train_limit);
-    let dev_entries = stride_sample(dev_entries, args.dev_limit);
+    let train_entries = stride_sample(
+        train_entries,
+        (args.train_limit > 0).then_some(args.train_limit),
+    );
+    let dev_entries = stride_sample(dev_entries, (args.dev_limit > 0).then_some(args.dev_limit));
 
     eprintln!(
         "gen_strict_labels: minting {} TRAIN, {} DEV expressions (registered budget B={REGISTERED_PRIMARY_BUDGET_APPLICATIONS})",

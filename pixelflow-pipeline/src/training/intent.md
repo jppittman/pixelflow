@@ -15,7 +15,9 @@ here can change what a kernel means.
 - What a record means as a feature vector and what the linear forward computes
   (`guide_linear.rs`: `Record`, `to_sample`, `Model`), the bilinear checkpoint
   (`guide_bilinear.rs`), the return-to-go record and target (`r2g.rs`).
-- Label minting (`mint.rs`); the OOD generators (`sh_family.rs`, `bezier_family.rs`).
+- Label minting (`mint.rs`); the OOD generators (`sh_family.rs`, `bezier_family.rs`);
+  shared numerical/correlation/sampling helpers (`stats.rs`) and phase-3 evaluation
+  labels (`eval.rs`).
 
 ## Never
 - No training at compile time; no production crate depends on this one. No
@@ -28,7 +30,8 @@ here can change what a kernel means.
 ## Contract
 `mod.rs` declares, behind feature `training`: `corpus`, `split`, `structural`,
 `mint`, `factored`, `guide_linear`, `guide_bilinear`, `r2g`, `sh_family`,
-`bezier_family`. Consumers are the `gen_*`, `train_guide*` and `skew_test_*` bins.
+`bezier_family`, `stats`, `eval`. Consumers are the `gen_*`, `train_guide*`,
+`phase3_*` and `skew_test_*` bins.
 
 ## Enforced by
 - Types: `HoldoutSide` is sealed through `private::Sealed`; the `compile_fail`
