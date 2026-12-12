@@ -116,7 +116,7 @@ unsafe extern "C" {
 
 #[inline(always)]
 pub unsafe fn dispatch_get_main_queue() -> DispatchQueue {
-    unsafe { std::ptr::addr_of!(_dispatch_main_q) as DispatchQueue }
+    std::ptr::addr_of!(_dispatch_main_q) as DispatchQueue
 }
 
 // --- Inline Helpers ---
