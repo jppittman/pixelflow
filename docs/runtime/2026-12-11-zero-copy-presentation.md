@@ -95,6 +95,19 @@ checked per frame.
 shown, of the current generation. Showing is `display := f`. It does not
 read `f`'s pixels on the platform thread.
 
+**A pixel's value means a color in the window's color space.** The
+application declares it when the window is created
+(`WindowDescriptor::color_space`, fixed for the window's life), and the
+platform shows each value as that color on the display it has. Every
+platform assumes the same meaning; a backend never picks its own. Today
+there is one, `ColorSpace::Srgb`. macOS tags its frames sRGB and the
+window server converts them for the display. X has no color management,
+so X11 shows the values unconverted: sRGB on an sRGB panel, oversaturated
+on a wider one, as for every X client that does not convert from the
+display's `_ICC_PROFILE` itself. Each platform's window constructor
+destructures the field irrefutably, so a second color space does not
+compile until every platform shows it.
+
 **Release is a fact the OS reports, not a step we perform.** A frame comes
 back to the pool (`DriverEmit::Blitted`) exactly when the OS has finished
 reading it, and not before:
@@ -331,10 +344,14 @@ P3), 2026-12-11:
   default stretches the surface to the layer on resize. Surface row 0 is the
   top of the view. In Rust, the `IOSurfaceRef` is passed as the `id`
   argument to `setContents:` directly.
-- **Leave the surface's color space unset.** Untagged, bytes reach the
-  screen unchanged, as with today's untagged Metal layer. Tagged sRGB, the
-  window server converts to the display's P3, so red `255,0,0` shows as
-  `234,51,35`. Managed color is a separate decision, not part of this.
+- **Tag the surface with the window's color space.** Untagged, bytes reach
+  the panel unconverted. Tagged sRGB, the window server converts to the
+  display's P3, so red `255,0,0` shows as `234,51,35`. The spike's first
+  reading, that today's Metal layer was untagged and so untagged surfaces
+  kept today's colors, was wrong: the PR 3 build compared against PR 1 and
+  found the Metal layer converting (xterm red `205,0,0` shown as
+  `188,39,26`). Decided 2026-12-11: the window declares sRGB, every
+  platform assumes it, and macOS tags (§2).
 - **The swap costs 28–46 µs at the median** (begin, disable actions, set
   contents, commit) at 2560×1600, against a 16 MB copy today.
 - **A displaced surface is always still in use right after the swap**
