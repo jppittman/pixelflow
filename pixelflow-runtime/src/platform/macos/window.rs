@@ -7,7 +7,7 @@
 use crate::api::public::{ColorSpace, WindowDescriptor};
 use crate::error::RuntimeError;
 use crate::platform::macos::cocoa::{NSPoint, NSRect, NSSize, NSView, NSWindow};
-use crate::platform::macos::sys::{self, Id, BOOL, NO, YES};
+use crate::platform::macos::sys::{self, BOOL, Id, NO, YES};
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
 
@@ -146,7 +146,7 @@ impl MacWindow {
         unsafe {
             // [layer setDevice: MTLCreateSystemDefaultDevice()]
             #[link(name = "Metal", kind = "framework")]
-            extern "C" {
+            unsafe extern "C" {
                 fn MTLCreateSystemDefaultDevice() -> Id;
             }
             let device = MTLCreateSystemDefaultDevice();

@@ -36,10 +36,10 @@
 #[path = "common/exact_area.rs"]
 mod exact_area;
 
-use exact_area::{coverage, screen_pieces, signed_area, Grid, Piece};
+use exact_area::{Grid, Piece, coverage, screen_pieces, signed_area};
 use pixelflow_core::{Kernel, Lattice};
 use pixelflow_graphics::fonts::{
-    loop_blinn, Affine, Contour, Font, FontPrograms, GlyphRows, Outline, Segment,
+    Affine, Contour, Font, FontPrograms, GlyphRows, Outline, Segment, loop_blinn,
 };
 
 const FONT_DATA: &[u8] = include_bytes!("../assets/DejaVuSansMono-Fallback.ttf");

@@ -200,7 +200,7 @@ impl WindowKeeper {
 /// platform.
 #[cfg(test)]
 pub(crate) fn heap_frame(surface: &Surface) -> PlatformFrame {
-    PlatformFrame::new(surface.frame_width, surface.frame_height)
+    crate::pixel::heap_frame(surface.frame_width, surface.frame_height)
 }
 
 #[cfg(test)]
@@ -452,7 +452,7 @@ mod tests {
                 frame_height: 600,
                 scale: 2.0,
             },
-            |surface| PlatformFrame::new(surface.width_px, surface.height_px),
+            |surface| crate::pixel::heap_frame(surface.width_px, surface.height_px),
         );
     }
 }

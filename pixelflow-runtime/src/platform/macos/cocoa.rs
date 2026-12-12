@@ -9,7 +9,7 @@
     reason = "this internal Cocoa wrapper validates Objective-C pointer use at the FFI boundary"
 )]
 
-use super::sys::{self, Id, BOOL, NO, YES};
+use super::sys::{self, BOOL, Id, NO, YES};
 use std::ffi::c_void;
 
 // --- Helpers ---

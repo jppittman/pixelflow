@@ -86,10 +86,7 @@ impl EventMonitor {
         }
         trace!(
             "Added fd {} to epoll_fd {} with token {} and flags {:?}",
-            fd,
-            self.epoll_fd,
-            token,
-            flags
+            fd, self.epoll_fd, token, flags
         );
         Ok(())
     }
@@ -117,10 +114,7 @@ impl EventMonitor {
         }
         trace!(
             "Modified fd {} in epoll_fd {} to token {} and flags {:?}",
-            fd,
-            self.epoll_fd,
-            token,
-            flags
+            fd, self.epoll_fd, token, flags
         );
         Ok(())
     }
@@ -148,8 +142,7 @@ impl EventMonitor {
         // Returns () on success
         trace!(
             "EventMonitor: polling for events with timeout {}ms on epoll_fd {}",
-            timeout_ms,
-            self.epoll_fd
+            timeout_ms, self.epoll_fd
         );
 
         // Use a fixed-size buffer for libc calls
@@ -176,8 +169,7 @@ impl EventMonitor {
 
         trace!(
             "EventMonitor: epoll_wait on fd {} returned {} events",
-            self.epoll_fd,
-            num_events
+            self.epoll_fd, num_events
         );
 
         events_out.clear();

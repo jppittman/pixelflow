@@ -34,8 +34,8 @@
 //! ratchet, done deliberately.
 
 use pixelflow_graphics::fonts::Font;
-use pixelflow_ir::arena::{ExprArena, ExprId};
 use pixelflow_ir::LatticeShape;
+use pixelflow_ir::arena::{ExprArena, ExprId};
 
 const FONT_BYTES: &[u8] = include_bytes!("../assets/DejaVuSansMono-Fallback.ttf");
 

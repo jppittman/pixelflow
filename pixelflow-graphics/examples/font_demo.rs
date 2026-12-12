@@ -9,7 +9,7 @@
 //! Run: `cargo run -p pixelflow-graphics --example font_demo -- out.png`
 
 use pixelflow_core::{Kernel, Lattice};
-use pixelflow_graphics::fonts::{text, Font};
+use pixelflow_graphics::fonts::{Font, text};
 
 const FONT_BYTES: &[u8] = include_bytes!("../assets/DejaVuSansMono-Fallback.ttf");
 

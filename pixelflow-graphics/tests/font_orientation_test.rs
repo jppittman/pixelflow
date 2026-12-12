@@ -5,7 +5,7 @@
 //! `Kernel` baked over a lattice; assertions measure the coverage grid.
 
 use pixelflow_core::{Kernel, Lattice};
-use pixelflow_graphics::fonts::{text, Font};
+use pixelflow_graphics::fonts::{Font, text};
 
 const FONT_BYTES: &[u8] = include_bytes!("../assets/DejaVuSansMono-Fallback.ttf");
 

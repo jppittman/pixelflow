@@ -105,10 +105,10 @@ fn find_workspace_root(manifest_dir: &std::path::Path) -> std::path::PathBuf {
     let mut current = manifest_dir.to_path_buf();
     loop {
         let cargo_toml = current.join("Cargo.toml");
-        if let Ok(contents) = std::fs::read_to_string(&cargo_toml) {
-            if contents.contains("[workspace]") {
-                return current;
-            }
+        if let Ok(contents) = std::fs::read_to_string(&cargo_toml)
+            && contents.contains("[workspace]")
+        {
+            return current;
         }
         if !current.pop() {
             panic!(

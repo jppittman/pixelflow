@@ -18,11 +18,11 @@ use crate::platform::{ActivePlatform, PlatformMemory, PlatformPixel};
 use crate::vsync_actor::{RenderedResponse, VsyncCommand, VsyncCore, VsyncManagement, VsyncWiring};
 use actor_scheduler::actors::{Schedule, Timer};
 use actor_scheduler::host::{GreenThread, Host};
-use actor_scheduler::mealy::{send_port, Flush, Lanes, NoLane, Node, Transducer};
+use actor_scheduler::mealy::{Flush, Lanes, NoLane, Node, Transducer, send_port};
 use actor_scheduler::{
-    green_channel, Actor, ActorBuilder, ActorHandle, ActorScheduler, ActorStatus, ActorTypes,
-    GreenSender, HandlerError, HandlerResult, Message, SchedulerParams, SendError, SystemStatus,
-    TroupeActor,
+    Actor, ActorBuilder, ActorHandle, ActorScheduler, ActorStatus, ActorTypes, GreenSender,
+    HandlerError, HandlerResult, Message, SchedulerParams, SendError, SystemStatus, TroupeActor,
+    green_channel,
 };
 use pixelflow_graphics::render::renderer::{RenderResponse, RendererActor, RendererHandle};
 use std::convert::Infallible;
@@ -226,10 +226,10 @@ impl Actor<Infallible, Infallible, Infallible> for RasterizerForwarder {
 
 impl RasterizerForwarder {
     fn shut_down(&mut self) {
-        if let Some(handle) = self.self_handle.take() {
-            if let Err(e) = handle.send(Message::Shutdown) {
-                log::debug!("Renderer forwarder self-shutdown send failed: {}", e);
-            }
+        if let Some(handle) = self.self_handle.take()
+            && let Err(e) = handle.send(Message::Shutdown)
+        {
+            log::debug!("Renderer forwarder self-shutdown send failed: {}", e);
         }
     }
 }
@@ -664,8 +664,8 @@ mod tests {
     use crate::api::public::{AppData, WindowId};
     use crate::coordinator_node::CoordinatorData;
     use crate::display::messages::{DisplayEvent, Surface};
-    use actor_scheduler::spsc::{spsc_channel, SpscReceiver};
     use actor_scheduler::ActorScheduler;
+    use actor_scheduler::spsc::{SpscReceiver, spsc_channel};
     use std::time::Instant;
 
     /// Scheduler tuning for the fixture: small, since nothing here approaches a real ring.
@@ -761,7 +761,7 @@ mod tests {
 
         let mut rig = Rig::new();
         let window = Window::rejoin(
-            pixelflow_graphics::render::Frame::new(100, 100),
+            crate::pixel::heap_frame(100, 100),
             WindowMeta {
                 id: WindowId(1),
                 width_px: 100,
@@ -829,7 +829,7 @@ mod tests {
         // One of each relay against the full ring: all must block briefly and deliver.
         rig.feed(EngineData::FromApp(AppData::RenderSurface(manifold())));
         let window = Window::rejoin(
-            pixelflow_graphics::render::Frame::new(100, 100),
+            crate::pixel::heap_frame(100, 100),
             WindowMeta {
                 id: WindowId(1),
                 width_px: 100,
@@ -962,7 +962,7 @@ mod tests {
         };
         response_tx
             .send(RenderResponse {
-                frame: pixelflow_graphics::render::Frame::new(4, 4),
+                frame: crate::pixel::heap_frame(4, 4),
                 render_time: Some(Duration::from_millis(1)),
                 meta,
             })

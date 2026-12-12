@@ -24,8 +24,8 @@ use crate::api::public::{
 use crate::coordinator_node::CoordinatorData;
 use crate::display::messages::{DisplayControl, DisplayEvent, DisplayMgmt};
 use crate::vsync_actor::VsyncCommand;
-use actor_scheduler::mealy::Transducer;
 use actor_scheduler::HandlerError;
+use actor_scheduler::mealy::Transducer;
 
 /// One optional slot per downstream edge. Default (all `None`, `quit: false`) is the silent
 /// step — most inputs move state without telling any peer.
@@ -349,7 +349,7 @@ mod tests {
 
     fn window(meta_size: (u32, u32)) -> Window {
         Window::rejoin(
-            pixelflow_graphics::render::Frame::new(meta_size.0, meta_size.1),
+            crate::pixel::heap_frame(meta_size.0, meta_size.1),
             WindowMeta {
                 id: WindowId(1),
                 width_px: meta_size.0,

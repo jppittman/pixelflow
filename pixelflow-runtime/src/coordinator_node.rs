@@ -39,7 +39,7 @@ use crate::display::messages::{DisplayControl, DisplayData, DisplayMgmt, Window,
 use crate::platform::{PlatformMemory, PlatformPixel};
 use crate::render_coordinator::{Completed, RenderCoordinator, Step};
 use crate::vsync_actor::RenderedResponse;
-use actor_scheduler::mealy::{all, send_port, Flush, Transducer, Wiring};
+use actor_scheduler::mealy::{Flush, Transducer, Wiring, all, send_port};
 use actor_scheduler::{ActorHandle, GreenSender, HandlerError, Message};
 use pixelflow_graphics::render::renderer::{RenderRequest, RenderResponse, RendererHandle};
 use std::time::{Duration, Instant};
@@ -269,7 +269,7 @@ mod tests {
     use super::*;
     use crate::api::public::WindowId;
     use crate::display::messages::Surface;
-    use crate::display::window_keeper::{heap_frame, WindowKeeper};
+    use crate::display::window_keeper::{WindowKeeper, heap_frame};
 
     /// Frames per window, as both platforms choose today: what these tests pin must hold with
     /// a spare frame in the pool, the way production runs.
@@ -413,18 +413,17 @@ mod node_tests {
     use super::*;
     use crate::api::public::WindowId;
     use crate::display::messages::Surface;
-    use crate::display::window_keeper::{heap_frame, Presented, WindowKeeper};
+    use crate::display::window_keeper::{Presented, WindowKeeper, heap_frame};
 
     /// Frames per window, as both platforms choose today: what these tests pin must hold with
     /// a spare frame in the pool, the way production runs.
     const FRAMES: usize = 2;
     use actor_scheduler::mealy::{Lanes, NoLane, Node, Step as NodeStep};
-    use actor_scheduler::spsc::{spsc_channel, SpscReceiver, SpscSender};
+    use actor_scheduler::spsc::{SpscReceiver, SpscSender, spsc_channel};
     use actor_scheduler::{
         Actor, ActorScheduler, ActorStatus, HandlerResult, SchedulerParams, SystemStatus,
     };
     use pixelflow_graphics::render::renderer::{RenderControl, RenderManagement};
-    use pixelflow_graphics::render::Frame;
     use std::collections::VecDeque;
     use std::convert::Infallible;
 
@@ -667,7 +666,7 @@ mod node_tests {
                 .pop_front()
                 .expect("a render must be outstanding to complete");
             let sent = self.mgmt_tx.try_send(RenderResponse {
-                frame: Frame::new(meta.width_px, meta.height_px),
+                frame: crate::pixel::heap_frame(meta.width_px, meta.height_px),
                 render_time: Some(Duration::from_millis(1)),
                 meta,
             });

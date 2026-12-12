@@ -2,8 +2,8 @@ use crate::ansi::commands::{AnsiCommand, Attribute, C0Control, CsiCommand, EscCo
 use crate::color::{Color, NamedColor};
 use crate::glyph::{AttrFlags, Attributes, Glyph};
 use crate::term::{
-    action::EmulatorAction, modes::DecModeConstant, ControlEvent, CursorShape, EmulatorInput,
-    TerminalEmulator, TerminalSnapshot,
+    ControlEvent, CursorShape, EmulatorInput, TerminalEmulator, TerminalSnapshot,
+    action::EmulatorAction, modes::DecModeConstant,
 };
 
 fn create_test_emulator(cols: usize, rows: usize) -> TerminalEmulator {
@@ -559,7 +559,7 @@ fn it_should_print_ascii_over_wide_char_that_straddles_line_end_after_wrap() {
 #[test]
 fn it_should_move_cursor_down_keeping_column_on_line_feed_if_lnm_is_off() {
     let mut term = create_test_emulator(10, 3); // LNM is off by default
-                                                // Explicitly disable Linefeed/Newline Mode - testing that LF doesn't do CR
+    // Explicitly disable Linefeed/Newline Mode - testing that LF doesn't do CR
     term.interpret_input(EmulatorInput::Ansi(AnsiCommand::Csi(
         CsiCommand::ResetMode(20),
     )));
@@ -597,7 +597,7 @@ fn it_should_move_cursor_down_keeping_column_on_line_feed_if_lnm_is_off() {
 #[test]
 fn it_should_scroll_up_and_move_cursor_down_keeping_column_on_line_feed_at_bottom_if_lnm_is_off() {
     let mut term = create_test_emulator(5, 2); // LNM is off by default
-                                               // Explicitly disable Linefeed/Newline Mode - testing that LF doesn't do CR
+    // Explicitly disable Linefeed/Newline Mode - testing that LF doesn't do CR
     term.interpret_input(EmulatorInput::Ansi(AnsiCommand::Csi(
         CsiCommand::ResetMode(20),
     )));
@@ -1578,7 +1578,7 @@ fn it_should_not_change_cursor_position_after_ed_or_el() {
 fn it_should_scroll_up_entire_screen_by_n_lines_on_csi_s() {
     let mut term = create_test_emulator(5, 3);
     setup_ed_el_screen(&mut term, 5, 3); // Cursor at (1,2)
-                                         // Screen: L0:ABCAB, L1:BCDBC, L2:CDECD
+    // Screen: L0:ABCAB, L1:BCDBC, L2:CDECD
 
     term.interpret_input(EmulatorInput::Ansi(AnsiCommand::Csi(CsiCommand::ScrollUp(
         1,
@@ -1636,8 +1636,8 @@ fn it_should_scroll_up_entire_screen_by_1_line_on_csi_s_with_param_0_or_1() {
 fn it_should_scroll_up_within_scrolling_region_on_csi_s() {
     let mut term = create_test_emulator(5, 4); // L0, L1, L2, L3
     setup_ed_el_screen(&mut term, 5, 4); // Cursor at (1,2) (0-idx for row 1)
-                                         // Screen: L0:ABCAB, L1:BCDBC, L2:CDECD, L3:DEFDE
-                                         // Set scrolling region to rows 2-3 (1-based), which is 0-indexed rows 1-2
+    // Screen: L0:ABCAB, L1:BCDBC, L2:CDECD, L3:DEFDE
+    // Set scrolling region to rows 2-3 (1-based), which is 0-indexed rows 1-2
     term.interpret_input(EmulatorInput::Ansi(AnsiCommand::Csi(
         CsiCommand::SetScrollingRegion { top: 2, bottom: 3 },
     )));
@@ -1716,7 +1716,7 @@ fn it_should_scroll_up_within_scrolling_region_with_omitted_bottom_defaulting_to
 fn it_should_scroll_down_entire_screen_by_n_lines_on_csi_t() {
     let mut term = create_test_emulator(5, 3);
     setup_ed_el_screen(&mut term, 5, 3); // Cursor at (1,2)
-                                         // Screen: L0:ABCAB, L1:BCDBC, L2:CDECD
+    // Screen: L0:ABCAB, L1:BCDBC, L2:CDECD
 
     term.interpret_input(EmulatorInput::Ansi(AnsiCommand::Csi(
         CsiCommand::ScrollDown(1),
@@ -1766,8 +1766,8 @@ fn it_should_scroll_down_entire_screen_by_1_line_on_csi_t_with_param_0_or_1() {
 fn it_should_scroll_down_within_scrolling_region_on_csi_t() {
     let mut term = create_test_emulator(5, 4);
     setup_ed_el_screen(&mut term, 5, 4); // Cursor at (1,2)
-                                         // Screen: L0:ABCAB, L1:BCDBC, L2:CDECD, L3:DEFDE
-                                         // Set scrolling region to rows 2-3 (0-indexed rows 1-2)
+    // Screen: L0:ABCAB, L1:BCDBC, L2:CDECD, L3:DEFDE
+    // Set scrolling region to rows 2-3 (0-indexed rows 1-2)
     term.interpret_input(EmulatorInput::Ansi(AnsiCommand::Csi(
         CsiCommand::SetScrollingRegion { top: 2, bottom: 3 },
     )));
@@ -1864,7 +1864,7 @@ fn it_should_not_change_cursor_position_on_csi_s_or_csi_t() {
 fn it_should_resize_to_larger_dimensions_preserving_content_and_cursor() {
     let mut term = create_test_emulator(5, 2);
     setup_ed_el_screen(&mut term, 5, 2); // L0:ABCAB, L1:BCDBC. Cursor set to (1,2) by setup_ed_el_screen for 5x2.
-                                         // Initial state check
+    // Initial state check
     assert_screen_state(
         &term.get_render_snapshot().expect("Snapshot was None"),
         &["ABCAB", "BCDBC"],
@@ -1898,7 +1898,7 @@ fn it_should_resize_to_larger_dimensions_preserving_content_and_cursor() {
 fn it_should_resize_to_smaller_dimensions_truncating_content_and_clamping_cursor() {
     let mut term = create_test_emulator(5, 3);
     setup_ed_el_screen(&mut term, 5, 3); // L0:ABCAB, L1:BCDBC, L2:CDECD, Cursor (1,2)
-                                         // Initial state check
+    // Initial state check
     assert_screen_state(
         &term.get_render_snapshot().expect("Snapshot was None"),
         &["ABCAB", "BCDBC", "CDECD"],
@@ -1958,7 +1958,7 @@ fn it_should_handle_resize_with_content_and_cursor_at_edges() {
     term.print_text("4");
     term.print_text("5");
     term.print_text("6"); // L1: "456", cursor (1,3) (just off screen edge)
-                          // Let's put cursor exactly at (1,2)
+    // Let's put cursor exactly at (1,2)
     term.interpret_input(EmulatorInput::Ansi(AnsiCommand::Csi(
         CsiCommand::CursorPosition(2, 3),
     ))); // Cursor to (1,2)
@@ -2170,7 +2170,7 @@ fn it_should_enable_and_disable_autowrap_mode_on_decawm() {
     term.print_text("1");
     term.print_text("2");
     term.print_text("3"); // Fills line 0: "123"
-                          // After filling line, next char will wrap
+    // After filling line, next char will wrap
     term.print_text("4"); // Wraps to line 1
     assert_screen_state(
         &term.get_render_snapshot().expect("Snapshot was None"),
@@ -2188,7 +2188,7 @@ fn it_should_enable_and_disable_autowrap_mode_on_decawm() {
         CsiCommand::CursorPosition(2, 3),
     ))); // Cursor to (1,2) on line "4  "
     term.print_text("5"); // Prints '5' at (1,2). Line "4 5". Cursor (1,3).
-                          // With autowrap off, cursor stays at right edge (verified below via the overwrite behavior)
+    // With autowrap off, cursor stays at right edge (verified below via the overwrite behavior)
 
     // Try to print past end of line with autowrap off
     term.print_text("6");
@@ -2210,8 +2210,8 @@ fn it_should_enable_and_disable_autowrap_mode_on_decawm() {
     // Cursor is at (1,3) on line "4 6". Line is full.
     // Line is full with autowrap on, next char will wrap
     term.print_text("7"); // Should wrap to next line (scroll if needed)
-                          // We have 2 lines. (0,1). This will scroll.
-                          // L0 "123" scrolls off. L1 "4 6" becomes L0. L2 "7  " becomes L1.
+    // We have 2 lines. (0,1). This will scroll.
+    // L0 "123" scrolls off. L1 "4 6" becomes L0. L2 "7  " becomes L1.
     assert_screen_state(
         &term.get_render_snapshot().expect("Snapshot was None"),
         &["4 6", "7  "],
@@ -3458,7 +3458,7 @@ fn it_should_move_the_cursor_down_on_esc_index_when_cursor_is_above_the_scroll_b
 fn it_should_attach_a_combining_character_to_the_last_cell_of_the_previous_row_after_wrap() {
     let mut term = create_test_emulator(3, 2);
     print_str(&mut term, "ABC"); // Fills row 0 exactly.
-                                 // Move to the start of row 1 (as printing a full line with autowrap would).
+    // Move to the start of row 1 (as printing a full line with autowrap would).
     term.interpret_input(EmulatorInput::Ansi(AnsiCommand::Csi(
         CsiCommand::CursorPosition(2, 1),
     )));

@@ -2,9 +2,9 @@ use crate::ansi::{AnsiBatch, AnsiCommand, AnsiSink};
 use crate::color::Color;
 use crate::config::Config;
 use crate::glyph::Glyph;
+use crate::io::Resize;
 use crate::io::event_monitor_actor::{PtyWriterHandle, WriterControl};
 use crate::io::traits::PtySender;
-use crate::io::Resize;
 use crate::messages::TerminalData;
 use crate::term::action::{Selection, SelectionReport};
 use crate::term::{EmulatorAction, EmulatorInput, TerminalEmulator, UserInputAction};
@@ -14,7 +14,7 @@ use actor_scheduler::{
 };
 use pixelflow_core::{CellGridMetrics, CellGridShape};
 use pixelflow_graphics::render::cell_grid::{CellGridPackedManifold, CellGridPackedParams};
-use pixelflow_graphics::render::scene::{constant_platform_scene, Scene};
+use pixelflow_graphics::render::scene::{Scene, constant_platform_scene};
 
 /// Adapter to send PTY commands to TerminalApp actor.
 pub struct TerminalAppSender {
@@ -62,8 +62,8 @@ impl PtySender for TerminalAppSender {
     }
 }
 
-use pixelflow_graphics::fonts::loader::{LoadedFont, MmapSource};
 use pixelflow_graphics::fonts::GlyphAtlas;
+use pixelflow_graphics::fonts::loader::{LoadedFont, MmapSource};
 use pixelflow_runtime::api::private::EngineData;
 use pixelflow_runtime::api::public::EngineHandle;
 use pixelflow_runtime::api::public::{AppData, AppManagement};
@@ -96,11 +96,11 @@ fn find_font_path() -> std::path::PathBuf {
             .and_then(|macos_dir| macos_dir.parent())
             .map(|contents_dir| contents_dir.join("Resources").join(FONT_FILENAME));
 
-        if let Some(path) = bundle_font {
-            if path.exists() {
-                log::info!("Using bundled font: {}", path.display());
-                return path;
-            }
+        if let Some(path) = bundle_font
+            && path.exists()
+        {
+            log::info!("Using bundled font: {}", path.display());
+            return path;
         }
     }
 
@@ -1405,7 +1405,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut dead = false;
         while Instant::now() < deadline {
-            use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
+            use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
             match waitpid(child, Some(WaitPidFlag::WNOHANG)) {
                 Ok(WaitStatus::StillAlive) => std::thread::sleep(Duration::from_millis(50)),
                 _ => {

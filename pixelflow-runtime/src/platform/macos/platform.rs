@@ -3,11 +3,11 @@ use crate::display::messages::{DisplayControl, DisplayData, DisplayEvent, Displa
 use crate::display::ops::{DriverOut, PlatformOps};
 use crate::error::RuntimeError;
 use crate::input::Selection;
-use crate::platform::macos::cocoa::{self, event_type, NSApplication, NSPasteboard};
+use crate::platform::PlatformFrame;
+use crate::platform::macos::cocoa::{self, NSApplication, NSPasteboard, event_type};
 use crate::platform::macos::events;
 use crate::platform::macos::sys;
 use crate::platform::macos::window::MacWindow;
-use crate::platform::PlatformFrame;
 use actor_scheduler::{ActorStatus, HandlerError, HandlerResult, SystemStatus};
 
 use std::collections::HashMap;
@@ -281,19 +281,19 @@ impl PlatformOps for MetalOps {
                     }
                     _ => {
                         let ns_win = event.window();
-                        if !ns_win.0.is_null() {
-                            if let Some(wid) = self.window_map.get(&(ns_win.0 as usize)) {
-                                // We have the window ID.
-                                // Get window height from self.windows if needed for coordinate flip.
-                                let height = if let Some(w) = self.windows.get(wid) {
-                                    w.size().1 as f64
-                                } else {
-                                    0.0
-                                };
+                        if !ns_win.0.is_null()
+                            && let Some(wid) = self.window_map.get(&(ns_win.0 as usize))
+                        {
+                            // We have the window ID.
+                            // Get window height from self.windows if needed for coordinate flip.
+                            let height = if let Some(w) = self.windows.get(wid) {
+                                w.size().1 as f64
+                            } else {
+                                0.0
+                            };
 
-                                if let Some(ev) = events::map_event(event, height) {
-                                    out.event(ev);
-                                }
+                            if let Some(ev) = events::map_event(event, height) {
+                                out.event(ev);
                             }
                         }
                     }

@@ -7,9 +7,9 @@
 //! 4. Run the event loop
 
 use pixelflow_core::Kernel;
-use pixelflow_graphics::render::scene::{compile_platform_packed, Scene};
-use pixelflow_graphics::scene3d::{checker, sky, Plane, Ray, Rgba, Sphere};
-use pixelflow_runtime::{api::public::AppData, EngineConfig, EngineTroupe, WindowConfig};
+use pixelflow_graphics::render::scene::{Scene, compile_platform_packed};
+use pixelflow_graphics::scene3d::{Plane, Ray, Rgba, Sphere, checker, sky};
+use pixelflow_runtime::{EngineConfig, EngineTroupe, WindowConfig, api::public::AppData};
 use std::sync::Arc;
 
 const W: u32 = 1920;

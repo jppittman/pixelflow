@@ -12,7 +12,9 @@ interrupts that platform's blocking poll from another thread. No logic of its ow
   (the `DriverActor` over it), and the re-export of graphics' `PlatformPixel`
   (`Bgra8` on Linux, else `Rgba8`), also re-exported through `pixel.rs`.
 - `PlatformMemory`, one dispatch line per OS from the sub-module that defines it
-  (`Vec<PlatformPixel>` on both today), and `PlatformFrame`, the frame of the two.
+  (`linux::memory::X11Memory`, a shared segment or a heap block; `Vec<PlatformPixel>`
+  on macOS), and `PlatformFrame`, the frame of the two. Every `PlatformMemory` is
+  `From<Vec<PlatformPixel>>`, which is how `pixel::heap_frame` is written once.
 - `EventLoopWaker` and its implementations (`X11Waker`, `CocoaWaker`,
   `NoOpWaker`), and the macOS wake-token coalescing (`consume_wake_token`).
 

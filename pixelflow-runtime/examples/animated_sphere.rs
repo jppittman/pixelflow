@@ -18,8 +18,8 @@
 use actor_scheduler::Message;
 use pixelflow_core::{Kernel, Uniform, UniformBlock};
 use pixelflow_graphics::render::packed::PackedManifold;
-use pixelflow_graphics::render::scene::{compile_platform_packed, Scene};
-use pixelflow_graphics::scene3d::{checker, sky, Plane, Ray, Rgba, Sphere};
+use pixelflow_graphics::render::scene::{Scene, compile_platform_packed};
+use pixelflow_graphics::scene3d::{Plane, Ray, Rgba, Sphere, checker, sky};
 use pixelflow_runtime::api::private::EngineData;
 use pixelflow_runtime::api::public::{AppData, EngineEvent, EngineEventControl, EngineEventData};
 use pixelflow_runtime::{Application, EngineConfig, EngineTroupe, RuntimeError, WindowConfig};

@@ -17,6 +17,7 @@
 //! bound. There is no second lane: S4a deleted the per-batch `Surface`
 //! variant and the work-stealing rasterizer behind it.
 
+use crate::render::Pixel;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::render::cell_grid::{CellGridPackedFrame, CellGridPackedManifold};
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -24,7 +25,6 @@ use crate::render::color::PlatformPixel;
 use crate::render::frame::Frame;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::render::packed::{PackedFrame, PackedManifold};
-use crate::render::Pixel;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::scene3d::Rgba;
 use core::ops::DerefMut;

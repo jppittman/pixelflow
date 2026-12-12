@@ -15,9 +15,9 @@
 //! - **Control**: Shutdown and high-priority commands
 //! - **Management**: Configuration updates (thread count, etc.)
 
+use crate::render::Pixel;
 use crate::render::frame::Frame;
 use crate::render::scene::Scene;
-use crate::render::Pixel;
 use actor_scheduler::ActorHandle;
 use std::sync::mpsc::{self, Sender, SyncSender};
 use std::time::Duration;
