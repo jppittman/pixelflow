@@ -31,8 +31,8 @@ kernel! {
 
 fn scene(rule: Midpoint) -> Kernel {
     let integral = rule.pixel_average(&ink());
-    let edge = near().select(&integral, &Kernel::constant(0.));
-    full().select(&Kernel::constant(1.), &edge)
+    let edge = near().select(&integral, Kernel::constant(0.));
+    full().select(Kernel::constant(1.), &edge)
 }
 
 #[test]
@@ -77,16 +77,19 @@ fn a_thin_stroke_is_an_explicit_resolution_choice() {
 }
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
-#[test]
-fn metal_folds_the_same_indicator() {
-    let image = scene(Midpoint::new(8));
-    let lattice = Lattice::frame(40, 24);
-    let cpu = lattice.bake(&image);
-    let gpu = lattice
-        .on(pixelflow_core::Metal)
-        .bake(&image)
-        .expect("Metal nested integral");
-    assert_eq!(cpu.buffer(), gpu.buffer());
+mod metal_tests {
+    use super::*;
+    #[test]
+    fn metal_folds_the_same_indicator() {
+        let image = scene(Midpoint::new(8));
+        let lattice = Lattice::frame(40, 24);
+        let cpu = lattice.bake(&image);
+        let gpu = lattice
+            .on(pixelflow_core::Metal)
+            .bake(&image)
+            .expect("Metal nested integral");
+        assert_eq!(cpu.buffer(), gpu.buffer());
+    }
 }
 
 /// Run with --release --ignored --nocapture. Repeat the same cell to give

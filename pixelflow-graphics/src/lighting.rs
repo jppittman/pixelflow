@@ -59,7 +59,7 @@ impl Normal {
     pub fn visibility(&self, to_center: [Kernel; 3], radius: f32) -> Kernel {
         assert!(radius.is_finite() && radius > 0.);
         let v = to_center.map(|x| x.mul(&Kernel::constant(1. / radius)));
-        sphere_visibility().at(&dot(&v, &v), &dot(&self.0, &v))
+        sphere_visibility().at(dot(&v, &v), dot(&self.0, &v))
     }
 }
 

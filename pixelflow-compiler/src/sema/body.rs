@@ -507,10 +507,10 @@ impl<'a> FnAnalyzer<'a> {
             | BinaryOp::Ne => (Ty::F32, Ty::Bool, "a comparison takes `f32`s"),
             BinaryOp::Shl => {
                 self.expect(&binary.lhs, Ty::U32, "shift a u32 word")?;
-                if let Expr::Literal(lit) = &*binary.rhs {
-                    if lit.usize_value()? < 32 {
-                        return Ok(Ty::U32);
-                    }
+                if let Expr::Literal(lit) = &*binary.rhs
+                    && lit.usize_value()? < 32
+                {
+                    return Ok(Ty::U32);
                 }
                 return Err(syn::Error::new(
                     binary.rhs.span(),

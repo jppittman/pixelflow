@@ -114,7 +114,7 @@ Here `Color` is a local name for `Rgba`. The terminal's semantic
 `render::color::Color` has a different job. Rust's `From<u32>` receives a
 numeric value. Values through `0xffffff` mean opaque RGB. Larger values mean
 RRGGBBAA, so `0xff000000` is red with zero alpha and `0xff0000ff` is opaque
-red. Leading zeroes disappear in Rust integers. Use `Rgba::rgba(0x0000ffff)`
+red. Leading zeroes disappear in Rust integers. Use `Rgba::from_rgba_bytes(0x0000ffff)`
 for explicitly opaque blue, or `Rgba::rgb(0x0000ff)`. These logical colors
 have the same meaning on every platform.
 

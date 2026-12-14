@@ -12,7 +12,7 @@ fn metal_matches_cpu_at_each_point_after_rebinding() {
     let field = x
         .gt(&y)
         .and(&x.lt(&Kernel::constant(26.)))
-        .select(&slope.add(&offset.kernel()), &y);
+        .select(slope.add(&offset.kernel()), &y);
     let sum = Kernel::sum_over(97, |i| x.add(i).min(&y));
     for kernel in [field, sum] {
         let cpu = jit_cache::compile(&kernel, shape).unwrap();

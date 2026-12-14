@@ -20,7 +20,9 @@ fn painted_glyph_preserves_fractional_coverage() {
     assert!(coverage.buffer().iter().any(|&v| v > 0. && v < 1.));
     for (pixel, &v) in frame
         .as_bytes()
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .zip(coverage.buffer().iter())
     {
         let gray = (v * 255.) as u8;

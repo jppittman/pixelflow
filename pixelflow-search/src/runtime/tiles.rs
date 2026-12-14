@@ -110,6 +110,7 @@ fn score(
 /// Saturate one closed, uniform-free, pointwise expression. Extract the
 /// frame first, then each exact Cartesian factorization exposed by its
 /// coordinate quotients. First plan is the original row traversal.
+#[must_use]
 pub fn discover(a: &ExprArena, root: ExprId, extent: [u32; 2]) -> Vec<TilePlan> {
     assert!(
         extent.iter().all(|n| (1..=1 << 23).contains(n)),
@@ -140,10 +141,10 @@ pub fn discover(a: &ExprArena, root: ExprId, extent: [u32; 2]) -> Vec<TilePlan> 
     let (frame, output) = extract(extent);
     let mut widths = [vec![extent[0]], vec![extent[1]]];
     for (id, _) in frame.nodes() {
-        if let Some((axis, step)) = quotient(&frame, id, extent) {
-            if !widths[axis].contains(&step) {
-                widths[axis].push(step);
-            }
+        if let Some((axis, step)) = quotient(&frame, id, extent)
+            && !widths[axis].contains(&step)
+        {
+            widths[axis].push(step);
         }
     }
     let mut plans = vec![lower(&frame, output, extent, extent)];

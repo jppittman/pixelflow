@@ -45,8 +45,7 @@ fn ramp(x: &Kernel, start: f32, length: f32) -> Kernel {
 
 // The grid id and the two jitter components are shared by every channel.
 fn lights(
-    x: &Kernel,
-    y: &Kernel,
+    [x, y]: [&Kernel; 2],
     noise: &Kernel,
     cell: f32,
     spread: f32,
@@ -55,7 +54,7 @@ fn lights(
     let col = x.div(&k(cell)).floor();
     let row = y.div(&k(cell)).floor();
     let id = col.add(&row.mul(&k(WIDTH as f32 / cell)));
-    let sample = |offset| noise.at(&id.add(&k(offset)), &k(0.));
+    let sample = |offset| noise.at(id.add(&k(offset)), k(0.));
     let offset = |v: &Kernel, i: &Kernel, j| {
         v.sub(&i.mul(&k(cell)))
             .sub(&k(4.))
@@ -86,20 +85,20 @@ pub fn background([w, h]: [u32; 2], s: f32, lettering: &Kernel) -> Rgba {
     let r = dx.hypot(&dy);
     let edge = |d: &Kernel| unit(&d.mul(&k(s)).add(&k(0.5)));
     let band = |lo, hi| y.ge(&k(lo)).and(&y.lt(&k(hi)));
-    let [a, b, size, id] = lights(x, y, &noise, 20., 12., [200., 400.]);
+    let [a, b, size, id] = lights([x, y], &noise, 20., 12., [200., 400.]);
     let d = a.hypot(&b);
     let stars = band(20., 120.).and(&r.gt(&k(45.)));
     let bright = size.gt(&k(0.84)).and(&id.ge(&k(48.)));
-    let [u, v, shine, _] = lights(x, y, &noise, 16., 8., [300., 700.]);
+    let [u, v, shine, _] = lights([x, y], &noise, 16., 8., [300., 700.]);
     let spark = u.hypot(&v);
     let ridges = [(151., 0.041, 13.), (172., 0.026, 15.), (190., 0.055, 9.)]
-        .map(|(base, f, height)| ridge().at(&x.mul(&k(f)), y).mul(&k(height)).add(&k(base)));
+        .map(|(base, f, height)| ridge().at(x.mul(&k(f)), y).mul(&k(height)).add(&k(base)));
     let side = x.sub(&k(240.)).div(&k(240.));
     let grove = (0..3).fold(k(242.), |lowest, layer| {
         let u = x.add(&k(layer as f32 * 4.));
         let tree = u.div(&k(12.)).floor();
         let height = noise
-            .at(&tree.add(&k(layer as f32 * 200.)), &k(0.))
+            .at(tree.add(&k(layer as f32 * 200.)), k(0.))
             .mul(&k(36.))
             .add(&k(8.))
             .mul(&fourth(&side));
@@ -138,7 +137,7 @@ pub fn background([w, h]: [u32; 2], s: f32, lettering: &Kernel) -> Rgba {
         let dots = tint(&sky, CREAM, edge(&size.mul(&k(0.55)).add(&k(0.25)).sub(&d)));
         let halo = tint(&dots, GOLD, square(&ramp(&d, 7., -7.)).mul(&k(0.48)));
         let twinkle = tint(&halo, CREAM, edge(&flare().at(&a, &b)));
-        let sky = stars.select(&bright.select(&twinkle, &dots), &sky);
+        let sky = stars.select(bright.select(&twinkle, &dots), &sky);
         let clouds = [
             (236., 103., 58., 1.2),
             (254., 101., 22., 3.),
@@ -152,7 +151,7 @@ pub fn background([w, h]: [u32; 2], s: f32, lettering: &Kernel) -> Rgba {
             tint(
                 &color,
                 CREAM,
-                mist().at(&x.sub(&k(cx)).div(&k(rx)), &y.sub(&k(cy)).div(&k(ry))),
+                mist().at(x.sub(&k(cx)).div(&k(rx)), y.sub(&k(cy)).div(&k(ry))),
             )
         });
         let sky = band(75., 149.).select(&clouds, &sky);
@@ -177,7 +176,7 @@ pub fn background([w, h]: [u32; 2], s: f32, lettering: &Kernel) -> Rgba {
         let fireflies = tint(&shore, GOLD, shine.mul(&square(&ramp(&spark, 4., -4.))));
         let fireflies = tint(&fireflies, CREAM, edge(&shine.mul(&k(0.92)).sub(&spark)));
         let landscape = band(178., 240.).select(&fireflies, &shore);
-        let framed = inside.select(&landscape, &ink(0x08091b));
+        let framed = inside.select(&landscape, ink(0x08091b));
         let text = tint(&framed, CREAM, lettering.max(&k(0.)));
         tint(&text, 0x6bfcde, lettering.neg().max(&k(0.)))
     };
@@ -237,8 +236,8 @@ pub fn lettering([width, height]: [u32; 2], s: f32, menu: &Kernel) -> (Kernel, K
         let row = Kernel::y().sub(&k((top + offset * s).round()));
         let inside = row.ge(&k(0.)).and(&row.lt(&k(h as f32)));
         inside.select(
-            &atlas.at(&Kernel::x(), &row.add(&band.mul(&k(h as f32)))),
-            &k(0.),
+            atlas.at(Kernel::x(), row.add(&band.mul(&k(h as f32)))),
+            k(0.),
         )
     };
     (

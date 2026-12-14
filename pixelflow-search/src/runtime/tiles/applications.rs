@@ -109,10 +109,10 @@ pub fn applications(a: &ExprArena, root: ExprId, extent: [u32; 2]) -> Vec<Applic
             let proof = partitions
                 .entry(arg)
                 .or_insert_with(|| partition(a, arg, var[arg.0 as usize], extent));
-            if let Some((axis, d)) = *proof {
-                if !widths[axis].contains(&d) {
-                    widths[axis].push(d);
-                }
+            if let Some((axis, d)) = *proof
+                && !widths[axis].contains(&d)
+            {
+                widths[axis].push(d);
             }
         }
         let mut unit = ExprArena::new();
@@ -164,15 +164,15 @@ pub fn applications(a: &ExprArena, root: ExprId, extent: [u32; 2]) -> Vec<Applic
             for (&key, call) in &calls {
                 let mut body = ExprArena::new();
                 let args = call.args.map(|arg| {
-                    if let Some((axis, step)) = partitions[&arg] {
-                        if tile[axis] == step {
-                            let decl = *blocks.entry(axis).or_insert_with(|| UniformDecl {
-                                id: UniformIdentity::mint(),
-                                default: 0.,
-                            });
-                            let slot = body.declare_uniform(decl);
-                            return body.push_uniform(slot);
-                        }
+                    if let Some((axis, step)) = partitions[&arg]
+                        && tile[axis] == step
+                    {
+                        let decl = *blocks.entry(axis).or_insert_with(|| UniformDecl {
+                            id: UniformIdentity::mint(),
+                            default: 0.,
+                        });
+                        let slot = body.declare_uniform(decl);
+                        return body.push_uniform(slot);
                     }
                     body.splice(a, arg)
                 });

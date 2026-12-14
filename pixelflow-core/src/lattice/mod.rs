@@ -263,7 +263,7 @@ impl Lattice {
 }
 
 impl<B> Lattice<B> {
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))] // cfg-encapsulation: backend selection requires the native JIT trait
     /// Select how this domain will be evaluated. No field is sampled here.
     #[must_use]
     pub fn on<T: LatticeBackend>(self, backend: T) -> Lattice<T> {
@@ -376,7 +376,7 @@ impl Lattice {
     /// `DiscreteManifold::kernel_for` alone (a shape with no data seeded
     /// yet) does not — compile such a kernel yourself and bind its memory.
     /// Also panics if compilation fails.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))] // cfg-encapsulation: CPU baking delegates to the native manifold compiler
     #[must_use]
     fn bake_cpu(&self, kernel: &pixelflow_ir::Kernel) -> DiscreteManifold {
         if self.is_empty() {

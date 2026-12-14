@@ -94,9 +94,9 @@ pub use pixelflow_ir::{Bits, Kernel, Monoid, Uniform};
 // and the buffer a collapse fills.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub use lattice::BilinearSampler;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))] // cfg-encapsulation: JIT trait
 pub use lattice::LatticeBackend;
-#[cfg(all(feature = "metal", target_os = "macos"))]
+#[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: device export
 pub use lattice::Metal;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub use lattice::cell_grid::{

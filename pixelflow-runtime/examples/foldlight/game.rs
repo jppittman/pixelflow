@@ -26,7 +26,7 @@ pub fn wave(x: &Kernel) -> Kernel {
     pixelflow_compiler::kernel!(
         |first: f32, frequency: f32| (((X - first) * frequency).cos() * 1.5).clamp(-1.0, 1.0)
     )(FIRST as f32, std::f32::consts::PI / GAP as f32)
-    .at(x, &Kernel::y())
+    .at(x, Kernel::y())
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]

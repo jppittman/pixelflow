@@ -43,7 +43,6 @@ pixelflow_compiler::kernel! {
 ///
 /// # Panics
 /// If the format does not assign four distinct byte lanes.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub fn color_cube_for<P: super::Pixel>() -> KernelFn<4, impl Fn([Kernel; 4]) -> Bits> {
     ColorCube
         .kernel()
@@ -66,25 +65,30 @@ fn byte_order(shifts: [u32; 4]) -> KernelFn<4, impl Fn([Kernel; 4]) -> [Kernel; 
     })
 }
 
-/// Compile for the BGRA IOSurface used by the macOS platform driver.
 #[cfg(all(feature = "metal", target_os = "macos"))]
-pub fn compile_surface(
-    color: &Rgba,
-    extent: [u32; 2],
-) -> Result<
-    pixelflow_codegen::metal::Program<pixelflow_codegen::metal::Surface>,
-    Box<dyn std::error::Error>,
-> {
-    Lattice::new(extent)
-        .on(pixelflow_core::Metal)
-        .compile_surface(&surface_kernel(color))
-}
+mod surface {
+    use super::*;
+    /// Compile for the BGRA IOSurface used by the macOS platform driver.
+    pub fn compile_surface(
+        color: &Rgba,
+        extent: [u32; 2],
+    ) -> Result<
+        pixelflow_codegen::metal::Program<pixelflow_codegen::metal::Surface>,
+        Box<dyn std::error::Error>,
+    > {
+        Lattice::new(extent)
+            .on(pixelflow_core::Metal)
+            .compile_surface(&surface_kernel(color))
+    }
 
-#[cfg(all(feature = "metal", target_os = "macos"))]
-pub(super) fn surface_kernel(color: &Rgba) -> Kernel {
-    packed_kernel(color, [16, 8, 0, 24])
+    pub(crate) fn surface_kernel(color: &Rgba) -> Kernel {
+        packed_kernel(color, [16, 8, 0, 24])
+    }
 }
-
+#[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: surface API
+pub use surface::compile_surface;
+#[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: shared BGRA encoder
+pub(super) use surface::surface_kernel;
 /// A colour packed to one `u32` pixel: each leaf's four channels packed to a
 /// byte exactly as `Pixel::from_rgba` does — `(x·255).clamp(0, 255)` then
 /// truncate toward zero — shifted to its byte lane and OR-folded, and each
@@ -400,20 +404,23 @@ mod tests {
     }
 
     #[cfg(all(feature = "metal", target_os = "macos"))]
-    #[test]
-    #[ignore = "requires a Metal device"]
-    fn color_cube_metal_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
-        let [_, color] = two_colours();
-        let extent = [17, 7];
-        let mut expected = vec![0; 17 * 7];
-        PackedManifold::compile(&color, BGRA, extent)
-            .bind(&[])
-            .collapse_rows(PlaneRegion::rows(17, 0, 7), &mut expected, 17);
-        let mut gpu = Lattice::new(extent)
-            .on(pixelflow_core::Metal)
-            .compile_pixels(&packed_kernel(&color, BGRA))?;
-        assert_eq!(gpu.collapse()?, expected);
-        Ok(())
+    mod metal_tests {
+        use super::*;
+        #[test]
+        #[ignore = "requires a Metal device"]
+        fn color_cube_metal_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
+            let [_, color] = two_colours();
+            let extent = [17, 7];
+            let mut expected = vec![0; 17 * 7];
+            PackedManifold::compile(&color, BGRA, extent)
+                .bind(&[])
+                .collapse_rows(PlaneRegion::rows(17, 0, 7), &mut expected, 17);
+            let mut gpu = Lattice::new(extent)
+                .on(pixelflow_core::Metal)
+                .compile_pixels(&packed_kernel(&color, BGRA))?;
+            assert_eq!(gpu.collapse()?, expected);
+            Ok(())
+        }
     }
 
     #[test]

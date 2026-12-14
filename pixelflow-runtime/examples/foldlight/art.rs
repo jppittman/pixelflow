@@ -45,7 +45,7 @@ impl Sunset {
     }
     fn visibility(&self, normal: &Normal, offset: [Kernel; 3], radius: f32) -> Kernel {
         kernel!(|| if Y > 0.0 { X } else { 1.0 })
-            .at(&normal.visibility(offset, radius), &self.occlusion)
+            .at(normal.visibility(offset, radius), &self.occlusion)
     }
     fn cat(
         &self,
@@ -76,10 +76,10 @@ impl Sunset {
             let gain = self
                 .irradiance(&chest)
                 .map(|c| kernel!(|| X * (0.3 + 0.7 * Y)).at(&c, &chin));
-            let coat = cat.hit(&fur).over(&diffuse(0xffecd2, gain), &outline);
+            let coat = cat.hit(&fur).over(diffuse(0xffecd2, gain), &outline);
             let chest = cat
                 .hit(&body)
-                .weighted(&ramp(5., -0.15).at(y, &x))
+                .weighted(ramp(5., -0.15).at(y, &x))
                 .over(0xc8b4d4, &coat);
 
             let scarf = rectangle(10., 1.65)
@@ -107,7 +107,7 @@ impl Sunset {
             let cream = diffuse(0xfffbea, self.irradiance(&face_normal));
             let face = head_hit.over(&cream, &outline);
             let shade =
-                Rgba::rgb(0xdbb7ca).mix(&head_hit.coverage.mul(&ramp(20., 0.1).at(y, &x)), &face);
+                Rgba::rgb(0xdbb7ca).mix(head_hit.coverage.mul(&ramp(20., 0.1).at(y, &x)), &face);
             let inner = ears.expand(-1.1);
             let pink = cat.hit(&inner.excluding(&head, 0.6)).over(0xff9791, &shade);
             let rim = rim_light().at(&head_hit.distance, &x);
@@ -139,7 +139,7 @@ impl Sunset {
                 .map(|c| kernel!(|| X * (0.4 + 0.6 * Y)).at(&c, &ledge));
             let stone = island
                 .hit(&stone.expand(-0.65))
-                .over(&diffuse(0x534483, gain), &outline);
+                .over(diffuse(0x534483, gain), &outline);
             let cap = ellipse(22., 4.).metric(0.25).at(0., 3.);
             let edge = island.hit(&cap).over(0x287fa2, &stone);
             let light = kernel!(|| (1.0 - X * 0.13).clamp(0.0, 1.0)).at(v, u);
@@ -166,8 +166,7 @@ impl Sunset {
         background: &Rgba,
         [x, y]: [&Kernel; 2],
         [cx, cy]: [&Kernel; 2],
-        shift: &Kernel,
-        level: &Kernel,
+        [shift, level]: [&Kernel; 2],
     ) -> Surface {
         let dx = x.sub(&k(FIRST as f32));
         let i = index_of(FIRST as f32, GAP as f32, (COUNT - 1) as f32).at(x, y);
@@ -217,8 +216,8 @@ impl Sunset {
         let mut guide = Point::new(cx, cy, self.scale).surface(|p| {
             let hit = p.hit(&dot);
             let hint =
-                Rgba::rgb(0xfffbe0).mix(&hit.coverage.mul(&ramp(1., 1.).at(trace, cx)), background);
-            hit.weighted(&ramp(0., 1.).at(trace, cx))
+                Rgba::rgb(0xfffbe0).mix(hit.coverage.mul(&ramp(1., 1.).at(trace, cx)), background);
+            hit.weighted(ramp(0., 1.).at(trace, cx))
                 .over(0xff4569, &hint)
         });
         guide.mask = trace.ge(&k(0.)).and(&guide.mask);
@@ -254,12 +253,12 @@ pub fn scene([w, h]: [u32; 2], params: [Kernel; super::PARAMETERS]) -> Rgba {
         occlusion,
     };
     let x = world_axis(w as f32, WIDTH as f32, scale);
-    let y = world_axis(h as f32, HEIGHT as f32, scale).at(&Kernel::y(), &Kernel::x());
+    let y = world_axis(h as f32, HEIGHT as f32, scale).at(Kernel::y(), Kernel::x());
     let (lettering, label) = sky::lettering([w, h], scale, &menu);
     let sky = sky::background([w, h], scale, &lettering);
     let cx = x.sub(&px);
     let cy = y.sub(&py);
-    let terrain = sunset.terrain(&sky, [&x, &y], [&cx, &cy], &shift, &level);
+    let terrain = sunset.terrain(&sky, [&x, &y], [&cx, &cy], [&shift, &level]);
     let guide = sunset.guide(&terrain.color, [&cx, &cy], &trace);
     let cat = sunset.cat([&cx, &cy], &face, &clock, &guide.color);
     let scene = cat.select(&guide.select(&terrain.select(&sky)));

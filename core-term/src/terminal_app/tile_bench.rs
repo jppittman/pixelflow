@@ -216,8 +216,11 @@ fn terminal_tile_search() {
             run.render(&mut output);
             let bytes = reference
                 .as_bytes()
-                .chunks_exact(4)
-                .map(|b| u32::from_ne_bytes(b.try_into().unwrap()));
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(u32::from_ne_bytes);
             let errors = bytes.zip(&output).filter(|(a, b)| a != *b).count();
             assert_eq!(
                 errors, 0,

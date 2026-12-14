@@ -95,15 +95,15 @@ pub trait RenderTarget<P: Pixel>: DerefMut<Target = [P]> + Sized {
 }
 
 #[cfg(not(all(feature = "metal", target_os = "macos")))]
-impl<P: Pixel, M: DerefMut<Target = [P]>> RenderTarget<P> for M {}
-
-#[cfg(all(feature = "metal", target_os = "macos"))]
-impl<P: Pixel> RenderTarget<P> for Vec<P> {}
-#[cfg(all(feature = "metal", target_os = "macos"))]
-impl<P: Pixel> RenderTarget<P> for Box<[P]> {}
-
+mod host_targets {
+    use super::*;
+    impl<P: Pixel, M: DerefMut<Target = [P]>> RenderTarget<P> for M {}
+}
 #[cfg(all(feature = "metal", target_os = "macos"))]
 mod metal {
+    use super::{Pixel, RenderTarget};
+    impl<P: Pixel> RenderTarget<P> for Vec<P> {}
+    impl<P: Pixel> RenderTarget<P> for Box<[P]> {}
     use super::{Rgba, Scene};
     use pixelflow_codegen::metal::{Program, Surface};
     use pixelflow_core::Uniform;
@@ -166,7 +166,7 @@ mod metal {
         }
     }
 }
-#[cfg(all(feature = "metal", target_os = "macos"))]
+#[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: device exports
 pub use metal::{MetalFrame, MetalScene};
 
 /// A renderable scene: four channel kernels compiled at the frame's lattice
@@ -175,7 +175,7 @@ pub use metal::{MetalFrame, MetalScene};
 #[derive(Clone)]
 pub enum Scene {
     /// A snapshot of a Metal surface program and its uniforms.
-    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: Metal variant
     Metal(MetalFrame),
     /// A program that answers for the whole frame.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -275,7 +275,6 @@ pub fn constant_platform_scene(rgba: [f32; 4], frame: [u32; 2]) -> Scene {
 /// # Panics
 ///
 /// Panics for a `P` with no packed RGBA form.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(super) fn packed_shifts_of<P: Pixel>(what: &str) -> [u32; 4] {
     P::packed_shifts().unwrap_or_else(|| {
         panic!(
@@ -327,7 +326,7 @@ pub fn compile_platform_cell_grid(
 impl core::fmt::Debug for Scene {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            #[cfg(all(feature = "metal", target_os = "macos"))]
+            #[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: Metal debug
             Self::Metal(_) => f.write_str("Scene::Metal"),
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             Self::Packed(_) => f.debug_tuple("Scene::Packed").finish(),
@@ -348,7 +347,7 @@ impl Scene {
         num_threads: usize,
     ) {
         match self {
-            #[cfg(all(feature = "metal", target_os = "macos"))]
+            #[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: Metal guard
             Self::Metal(_) => panic!("Metal scenes require a Metal surface target"),
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             Self::Packed(packed) => {
@@ -727,7 +726,7 @@ mod tests {
         // ...and sampled on a 2x device grid: x_point = x_device / 2.
         let half = |v: &Kernel| v.mul(&k(0.5));
         let device = compile_packed_for::<Rgba8>(
-            &Rgba::from(channels(red.at(&half(&Kernel::x()), &half(&Kernel::y())))),
+            &Rgba::from(channels(red.at(half(&Kernel::x()), half(&Kernel::y())))),
             [32, 32],
         );
         let mut device_frame = Frame::<Rgba8>::new(32, 32);

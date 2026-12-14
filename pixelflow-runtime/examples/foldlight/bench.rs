@@ -118,3 +118,56 @@ fn foldlight_backend_bench() {
         samples("GPU execution", execution);
     }
 }
+
+fn assert_colors(a: &[u8], ap: usize, b: &[u8], bp: usize, width: usize) {
+    assert_eq!(a.len() / ap, b.len() / bp);
+    for (row, (x, y)) in a
+        .chunks_exact(4 * ap)
+        .zip(b.chunks_exact(4 * bp))
+        .enumerate()
+    {
+        for (i, (u, v)) in x[..4 * width].iter().zip(y).enumerate() {
+            // Allow a rounding boundary in conversion to 8-bit color.
+            assert!(
+                u.abs_diff(*v) <= 1,
+                "pixel ({}, {row}) channel {}: CPU {u}, Metal {v}",
+                i / 4,
+                i % 4
+            );
+        }
+    }
+}
+
+#[test]
+fn metal_surface_matches_cpu() {
+    for extent in [SIZE, SIZE.map(|n| n * 2), [1000, 640]] {
+        compare_surfaces(extent);
+    }
+}
+
+fn compare_surfaces(extent: [u32; 2]) {
+    use pixelflow_graphics::render::{Frame, color::PlatformPixel, scene::RenderTarget};
+    use pixelflow_runtime::{api::public::ColorSpace, platform::PlatformMemory};
+    let [w, h] = extent;
+    let mut cpu = Shader::new(Lattice::new(extent));
+    let mut gpu = Shader::new(Lattice::new(extent).on(pixelflow_core::Metal));
+    let mut pixels = Frame::<PlatformPixel>::new(w, h);
+    let (memory, pitch) = PlatformMemory::new(w, h, ColorSpace::Srgb);
+    let mut surface = Frame::from_memory(memory, w, h, pitch);
+    let mut game = Game::new(0);
+    let first = gpu.draw(&game);
+    game.offset = 12.;
+    game.time = 1.5;
+    let second = gpu.draw(&game);
+    for (state, scene) in [(Game::new(0), first), (game, second)] {
+        cpu.draw(&state).render(&mut pixels, 2);
+        surface = PlatformMemory::render_scene(surface, &scene, 1);
+        assert_colors(
+            pixels.as_bytes(),
+            pixels.pitch(),
+            surface.as_bytes(),
+            surface.pitch(),
+            w as usize,
+        );
+    }
+}

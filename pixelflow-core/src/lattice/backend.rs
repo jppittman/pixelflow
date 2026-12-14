@@ -71,7 +71,7 @@ impl LatticeBackend for Cpu {
     }
 }
 
-#[cfg(all(feature = "metal", target_os = "macos"))]
+#[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: device export
 pub use device::Metal;
 
 #[cfg(all(feature = "metal", target_os = "macos"))]

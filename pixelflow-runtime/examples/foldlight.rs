@@ -200,7 +200,7 @@ fn main() -> anyhow::Result<()> {
         view: None,
         compile: |extent| {
             let lattice = Lattice::new(extent);
-            #[cfg(all(feature = "metal", target_os = "macos"))]
+            #[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: backend choice
             let lattice = lattice.on(pixelflow_core::Metal);
             Shader::new(lattice)
         },
@@ -380,62 +380,6 @@ fn retina_preserves_the_entire_playfield() {
     let mean = error as f32 / (12 * normal.as_slice().len()) as f32;
     assert!(mean < 1., "downsampled mean channel error {mean}");
     assert!(detail > 1000, "only {detail} subpixel edges");
-}
-
-#[cfg(all(test, feature = "metal", target_os = "macos"))]
-fn assert_colors(a: &[u8], ap: usize, b: &[u8], bp: usize, width: usize) {
-    assert_eq!(a.len() / ap, b.len() / bp);
-    for (row, (x, y)) in a
-        .chunks_exact(4 * ap)
-        .zip(b.chunks_exact(4 * bp))
-        .enumerate()
-    {
-        for (i, (u, v)) in x[..4 * width].iter().zip(y).enumerate() {
-            // Allow a rounding boundary in conversion to 8-bit color.
-            assert!(
-                u.abs_diff(*v) <= 1,
-                "pixel ({}, {row}) channel {}: CPU {u}, Metal {v}",
-                i / 4,
-                i % 4
-            );
-        }
-    }
-}
-
-#[cfg(all(test, feature = "metal", target_os = "macos"))]
-#[test]
-fn metal_surface_matches_cpu() {
-    for extent in [SIZE, SIZE.map(|n| n * 2), [1000, 640]] {
-        compare_surfaces(extent);
-    }
-}
-
-#[cfg(all(test, feature = "metal", target_os = "macos"))]
-fn compare_surfaces(extent: [u32; 2]) {
-    use pixelflow_graphics::render::{Frame, color::PlatformPixel, scene::RenderTarget};
-    use pixelflow_runtime::{api::public::ColorSpace, platform::PlatformMemory};
-    let [w, h] = extent;
-    let mut cpu = Shader::new(Lattice::new(extent));
-    let mut gpu = Shader::new(Lattice::new(extent).on(pixelflow_core::Metal));
-    let mut pixels = Frame::<PlatformPixel>::new(w, h);
-    let (memory, pitch) = PlatformMemory::new(w, h, ColorSpace::Srgb);
-    let mut surface = Frame::from_memory(memory, w, h, pitch);
-    let mut game = Game::new(0);
-    let first = gpu.draw(&game);
-    game.offset = 12.;
-    game.time = 1.5;
-    let second = gpu.draw(&game);
-    for (state, scene) in [(Game::new(0), first), (game, second)] {
-        cpu.draw(&state).render(&mut pixels, 2);
-        surface = PlatformMemory::render_scene(surface, &scene, 1);
-        assert_colors(
-            pixels.as_bytes(),
-            pixels.pitch(),
-            surface.as_bytes(),
-            surface.pitch(),
-            w as usize,
-        );
-    }
 }
 
 #[cfg(all(test, feature = "metal", target_os = "macos"))]

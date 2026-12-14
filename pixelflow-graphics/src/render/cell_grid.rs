@@ -41,6 +41,7 @@ struct Specialization {
 
 impl CellGridView {
     /// Whether a clean frame still has the geometry and border last submitted.
+    #[must_use]
     pub fn matches(
         &self,
         shape: CellGridShape,
@@ -61,8 +62,7 @@ impl CellGridView {
         shape: CellGridShape,
         metrics: CellGridMetrics,
         border: [f32; 4],
-        cells: Arc<Vec<f32>>,
-        atlas: Arc<Vec<f32>>,
+        [cells, atlas]: [Arc<Vec<f32>>; 2],
     ) -> CellGridPackedFrame {
         let shifts = super::scene::packed_shifts_of::<super::color::PlatformPixel>("CellGridView");
         let border = pack_scalar(border, shifts);
@@ -506,7 +506,7 @@ mod tests {
                 ..TINY_METRICS
             };
             assert!(!view.matches(TINY_SHAPE, metrics, border));
-            let frame = view.frame(TINY_SHAPE, metrics, border, cells.clone(), atlas.clone());
+            let frame = view.frame(TINY_SHAPE, metrics, border, [cells.clone(), atlas.clone()]);
             let program = &view.current.as_ref().unwrap().packed;
             assert!(program.uniforms().is_empty());
             assert_eq!(program.buffers().len(), 2);

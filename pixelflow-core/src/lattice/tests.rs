@@ -613,7 +613,7 @@ mod uniforms {
             .abs()
             .lt(&Kernel::constant(0.5));
         let background = Kernel::y().mul(&Kernel::constant(0.25)).add(&Kernel::x());
-        let k = under.select(&Kernel::constant(-1.0), &background);
+        let k = under.select(Kernel::constant(-1.0), &background);
         let (w, h) = (9usize, 3usize);
         let lattice = Lattice::frame(w, h);
         let program = Manifold::compile(&k, lattice.extent);
@@ -651,7 +651,7 @@ mod uniforms {
     fn binding_follows_the_link_and_the_block_follows_the_buffers() {
         let (a, b) = (BufferIdentity::mint(), BufferIdentity::mint());
         let read =
-            |id| DiscreteManifold::kernel_for(id, 4, 1).at(&Kernel::x(), &Kernel::constant(0.0));
+            |id| DiscreteManifold::kernel_for(id, 4, 1).at(Kernel::x(), Kernel::constant(0.0));
         let scale = Uniform::new(10.0);
         // `b` is declared first (the receiver's arena) and read second.
         let k = read(b).add(&read(a).mul(&scale.kernel()));
@@ -685,7 +685,7 @@ mod uniforms_link_and_oracle {
         let (cx, phase) = (Uniform::new(1.0), Uniform::new(0.0));
         // Reads X and cx only; Y is warped by `phase` and never read.
         let circle = Kernel::x().sub(&cx.kernel()).abs();
-        let moving = circle.at(&Kernel::x(), &phase.kernel());
+        let moving = circle.at(Kernel::x(), phase.kernel());
         assert_eq!(
             moving.parts().0.uniforms().len(),
             2,
@@ -720,15 +720,18 @@ fn traversal_across_a_large_column_and_a_partial_batch() {
 }
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
-#[test]
-fn backend_is_chosen_only_when_the_composed_field_is_demanded() {
-    let field = x_plus_y().mul(&Kernel::x());
-    for domain in [Lattice::frame(37, 11), Lattice::frame(0, 4)] {
-        let cpu = domain.bake(&field);
-        let metal = domain.on(Metal);
-        assert_eq!(metal.extent, domain.extent);
-        let result = metal.bake(&field).expect("Metal lattice bake");
-        assert_eq!(result.buffer(), cpu.buffer());
+mod metal_tests {
+    use super::*;
+    #[test]
+    fn backend_is_chosen_only_when_the_composed_field_is_demanded() {
+        let field = x_plus_y().mul(&Kernel::x());
+        for domain in [Lattice::frame(37, 11), Lattice::frame(0, 4)] {
+            let cpu = domain.bake(&field);
+            let metal = domain.on(Metal);
+            assert_eq!(metal.extent, domain.extent);
+            let result = metal.bake(&field).expect("Metal lattice bake");
+            assert_eq!(result.buffer(), cpu.buffer());
+        }
     }
 }
 

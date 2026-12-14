@@ -1017,7 +1017,7 @@ mod tests {
         let (bw, bh) = (4u32, 3u32);
         let data: Vec<f32> = (0..bw * bh).map(|i| i as f32 * 0.25).collect();
         let kernel = crate::lattice::DiscreteManifold::kernel_for(buffer, bw, bh)
-            .at(&Kernel::x(), &Kernel::y());
+            .at(Kernel::x(), Kernel::y());
         let program = Manifold::compile(&kernel, [bw, bh]);
         assert_eq!(
             program.buffers().len(),
@@ -1035,8 +1035,8 @@ mod tests {
     #[should_panic(expected = "nothing bound to slot")]
     fn a_declared_slot_with_no_buffer_is_refused() {
         let buffer = BufferIdentity::mint();
-        let kernel = crate::lattice::DiscreteManifold::kernel_for(buffer, 4, 4)
-            .at(&Kernel::x(), &Kernel::y());
+        let kernel =
+            crate::lattice::DiscreteManifold::kernel_for(buffer, 4, 4).at(Kernel::x(), Kernel::y());
         let program = Manifold::compile(&kernel, [4, 4]);
         let _refused = program.bind(&[]);
     }
@@ -1045,8 +1045,8 @@ mod tests {
     #[should_panic(expected = "floats bound to slot")]
     fn a_buffer_of_the_wrong_length_is_refused() {
         let buffer = BufferIdentity::mint();
-        let kernel = crate::lattice::DiscreteManifold::kernel_for(buffer, 4, 4)
-            .at(&Kernel::x(), &Kernel::y());
+        let kernel =
+            crate::lattice::DiscreteManifold::kernel_for(buffer, 4, 4).at(Kernel::x(), Kernel::y());
         let program = Manifold::compile(&kernel, [4, 4]);
         let _refused = program.bind(&[(buffer, Arc::new(vec![0.0f32; 15]))]);
     }

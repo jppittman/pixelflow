@@ -186,7 +186,7 @@ impl CachedGlyph {
         let sampled = self
             .sampler
             .kernel()
-            .at(&texel(&Kernel::x()), &texel(&Kernel::y()));
+            .at(texel(&Kernel::x()), texel(&Kernel::y()));
         let zero = Kernel::constant(0.0);
         let in_bounds = Kernel::x()
             .ge(&zero)
@@ -482,8 +482,8 @@ impl CachedText {
             .map(|pg| {
                 let scale = Kernel::constant(pg.inv_scale);
                 pg.glyph.kernel().at(
-                    &Kernel::x().sub(&Kernel::constant(pg.dx)).mul(&scale),
-                    &Kernel::y().mul(&scale),
+                    Kernel::x().sub(&Kernel::constant(pg.dx)).mul(&scale),
+                    Kernel::y().mul(&scale),
                 )
             })
             .collect();
@@ -522,8 +522,8 @@ mod tests {
     /// contramap since the lattice it bakes over is a pure index.
     fn glyph_grid_at_pixel_centers(g: &CachedGlyph, size: usize) -> Vec<f32> {
         let centered = g.kernel().at(
-            &Kernel::x().add(&Kernel::constant(0.5)),
-            &Kernel::y().add(&Kernel::constant(0.5)),
+            Kernel::x().add(&Kernel::constant(0.5)),
+            Kernel::y().add(&Kernel::constant(0.5)),
         );
         collapse(&centered, Lattice::frame(size, size))
     }
@@ -635,8 +635,8 @@ mod tests {
         // sampling convention), as a contramap over a plain index lattice.
         // Keep the reference translation independent of bake_pixels.
         let centered = glyph.kernel().at(
-            &Kernel::x().add(&Kernel::constant(0.5)),
-            &Kernel::y().add(&Kernel::constant(0.5)),
+            Kernel::x().add(&Kernel::constant(0.5)),
+            Kernel::y().add(&Kernel::constant(0.5)),
         );
         let lattice = Lattice::frame(size, size);
         let direct = lattice.bake(&centered);

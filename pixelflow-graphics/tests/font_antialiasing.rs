@@ -181,8 +181,8 @@ fn coverage_saturates_far_from_edges() {
 
     let n = size as usize;
     let centered = glyph.kernel().at(
-        &Kernel::x().add(&Kernel::constant(0.5)),
-        &Kernel::y().add(&Kernel::constant(0.5)),
+        Kernel::x().add(&Kernel::constant(0.5)),
+        Kernel::y().add(&Kernel::constant(0.5)),
     );
     let buf = bake(Lattice::frame(n, n), &centered, &glyph);
     let cov = |i: usize, j: usize| buf[j * n + i];
@@ -254,8 +254,8 @@ fn quad_heavy_glyph_is_finite_everywhere() {
     // integer grid — texel (i, j) holds coverage at (i/2, j/2).
     let n = size as usize * 2 + 1;
     let half = glyph.kernel().at(
-        &Kernel::x().mul(&Kernel::constant(0.5)),
-        &Kernel::y().mul(&Kernel::constant(0.5)),
+        Kernel::x().mul(&Kernel::constant(0.5)),
+        Kernel::y().mul(&Kernel::constant(0.5)),
     );
     let buf = bake(Lattice::frame(n, n), &half, &glyph);
 

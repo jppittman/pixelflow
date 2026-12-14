@@ -37,7 +37,7 @@ impl Midpoint {
     pub fn pixel_average(self, field: &Kernel) -> Kernel {
         self.integrate(-0.5..0.5, |u| {
             self.integrate(-0.5..0.5, |v| {
-                field.at(&Kernel::x().add(u), &Kernel::y().add(v))
+                field.at(Kernel::x().add(u), Kernel::y().add(v))
             })
         })
     }

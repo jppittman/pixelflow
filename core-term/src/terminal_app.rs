@@ -621,8 +621,7 @@ impl TerminalApp {
                     shape(&self.atlas),
                     metrics,
                     border,
-                    Arc::clone(&cache.cells),
-                    self.atlas.buffer(),
+                    [Arc::clone(&cache.cells), self.atlas.buffer()],
                 )
                 .into(),
         )

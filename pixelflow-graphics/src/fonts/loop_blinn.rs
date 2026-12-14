@@ -200,7 +200,7 @@ impl Glyph {
     pub fn kernel(&self) -> Kernel {
         self.support
             .contains()
-            .select(&coverage(&self.area), &constant(0.0))
+            .select(coverage(&self.area), constant(0.0))
     }
 
     /// Paint the glyph with two continuous materials. Fractional coverage
@@ -566,7 +566,7 @@ impl SignedArea {
     /// This area where `inside` holds, [`SignedArea::zero`] elsewhere —
     /// exact wherever the area is already zero outside `inside`.
     fn masked(&self, inside: &Kernel) -> Self {
-        Self(inside.select(&self.0, &constant(0.0)))
+        Self(inside.select(&self.0, constant(0.0)))
     }
 }
 
@@ -577,7 +577,7 @@ fn coverage(area: &SignedArea) -> Kernel {
     let c = area.0.abs().min(&one);
     let full = c.ge(&constant(1.0 - COVERAGE_SNAP));
     let empty = c.le(&constant(COVERAGE_SNAP));
-    full.select(&one, &empty.select(&zero, &c))
+    full.select(&one, empty.select(&zero, &c))
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -628,7 +628,7 @@ type Coeff<'a> = &'a dyn Fn(usize) -> Kernel;
 /// Piece `i`'s row, column by column: the one [`Coeff`] the fold reads
 /// through, `i` being the fold's own reduce binder.
 fn row_at<'a>(table: &'a Kernel, i: &'a Kernel) -> impl Fn(usize) -> Kernel + 'a {
-    move |k| table.at(&Kernel::constant(k as f32), i)
+    move |k| table.at(Kernel::constant(k as f32), i)
 }
 
 /// One coordinate of a piece's arc, measured from its start:

@@ -1586,7 +1586,7 @@ mod tests {
             let bound = [(buffers.cells, cells), (buffers.atlas, atlas)];
             let (w, h) = (frame_w as usize, frame_h as usize);
             for (c, channel) in channels.iter().enumerate() {
-                let masked = in_grid.select(channel, &k(default_bg[c]));
+                let masked = in_grid.select(channel, k(default_bg[c]));
                 let manifold = Manifold::compile(&masked, [frame_w, frame_h]);
                 let mut block = manifold.block();
                 slots.write(&mut block, &metrics).expect("same slots");

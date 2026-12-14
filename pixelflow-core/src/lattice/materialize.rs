@@ -42,11 +42,13 @@ fn reachable(arena: &ExprArena, root: ExprId, cuts: &[ExprId]) -> Vec<ExprId> {
 
 impl<'a> Plan<'a> {
     /// Static frontier, most expensive first.
+    #[must_use]
     pub fn candidates(&self) -> &[Candidate] {
         &self.candidates
     }
 
     /// Analyze the linked graph, counting shared work once.
+    #[must_use]
     pub fn discover(field: &'a Kernel) -> Self {
         let (arena, root) = field.linked_parts();
         let (arena, root) = arena.compact(root);
@@ -119,6 +121,7 @@ impl Plan<'_> {
     /// Select a bounded prefix of the static frontier. Compare the work
     /// actually removed by the whole cut with the cost of its table reads.
     /// A conservative margin covers address math, cache misses and guards.
+    #[must_use]
     pub fn selected(&self, [w, h]: [u32; 2]) -> &[Candidate] {
         const EXACT_INDICES: u64 = 1 << 24;
         const MARGIN: usize = 10;
@@ -164,6 +167,7 @@ impl Plan<'_> {
 
     /// Cache the chosen values once in a shared float atlas. Only valid
     /// for the final pixel-center traversal at this extent.
+    #[must_use]
     pub fn pixel_program(&self, extent: [u32; 2]) -> Kernel {
         let chosen = self.selected(extent);
         if chosen.is_empty() {
