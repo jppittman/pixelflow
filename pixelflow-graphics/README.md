@@ -27,8 +27,9 @@ across palette changes. Plain `bake` samples integer indices.
 
 A `CellGridView` specializes on frame, grid and atlas extents. Resolve new
 glyphs before submitting the shape since allocation can grow the atlas.
-Scale, cell size, density and tile size are uniforms. The field derives
-reciprocals and texel offsets. Use `GridCell::write_row` for changed rows
+Scale, cell size, density and tile size specialize the view too. The field
+derives reciprocals and texel offsets from literals. For animated metrics,
+`CellGridPackedManifold::params` keeps those inputs as uniforms. Use `GridCell::write_row` for changed rows
 and bind the cell and atlas snapshots for each submitted frame.
 The caller tracks dirty content. `matches` covers geometry, metrics and
 border only.

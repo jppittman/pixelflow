@@ -1,5 +1,5 @@
 //! Inspect the materialization policy on the shader benchmark suite at 1080p.
-use pixelflow_core::{CellGridShape, Kernel, Uniform, lattice::materialize::Plan};
+use pixelflow_core::{CellGridMetrics, CellGridShape, Kernel, Uniform, lattice::materialize::Plan};
 use pixelflow_graphics::{
     fonts::{Font, text},
     render::{Bgra8, Pixel, packed::packed_kernel},
@@ -45,8 +45,21 @@ fn main() {
     };
     let grid = shape.channel_kernels();
     report(
-        "cell grid",
+        "cell grid (uniform)",
         packed_kernel(&grid.channels.into(), shifts),
+        frame,
+    );
+    let fixed = shape.specialized_channels(CellGridMetrics {
+        cell_w: 8.,
+        cell_h: 16.,
+        density: 2.,
+        scale: 2.,
+        tile_w: 32,
+        tile_h: 32,
+    });
+    report(
+        "cell grid (fixed)",
+        packed_kernel(&fixed.channels.into(), shifts),
         frame,
     );
 }

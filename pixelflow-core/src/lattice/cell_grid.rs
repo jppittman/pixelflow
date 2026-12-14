@@ -17,8 +17,7 @@
 //!
 //! ## What recompiles, and what does not
 //!
-//! The two halves of a cell grid's geometry have different types, because
-//! they have different lifetimes in the machine code:
+//! Grid geometry separates extents from sampling metrics.
 //!
 //! - A [`CellGridShape`] is nothing but **extents** — the cell buffer's, the
 //!   atlas's, and the frame lattice's. An extent is compiled against: it is a
@@ -26,14 +25,10 @@
 //!   shape is a new program.
 //! - A [`CellGridMetrics`] is the **metric** — how big a cell is, how many
 //!   atlas texels a point is worth, how much of a tile has content, and how
-//!   the caller's point space relates to the frame's device pixels. None of
-//!   that is an extent, so none of it is compiled against: it is a block of
-//!   [`Uniform`]s ([`CellGridSlots`]), and changing it is a parameter write.
+//!   the caller's point space relates to the frame's device pixels.
 //!
-//! So a zoom, a font-size change, a DPI change, or any other change of
-//! *metric* reuses the compiled program; only a change of *shape* — the grid
-//! gaining a column, the atlas growing, the window changing size — compiles
-//! anything.
+//! Use [`CellGridShape::specialized_channels`] for geometry fixed until resize.
+//! Use [`CellGridShape::channel_kernels`] to animate metrics through uniforms.
 //!
 //! ## Cell data layout
 //!
@@ -127,8 +122,7 @@ impl GridCell {
 ///
 /// What is deliberately *not* here is the grid's metric — cell size, sample
 /// density, tile content size, display scale. Those are
-/// [`CellGridMetrics`], they arrive through a [`UniformBlock`], and changing
-/// them compiles nothing.
+/// [`CellGridMetrics`], supplied as constants or uniforms.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct CellGridShape {
     /// Grid width in cells. The cell buffer's row width is
@@ -149,7 +143,7 @@ pub struct CellGridShape {
     pub frame_h: u32,
 }
 
-/// **The metric of a cell grid: a block of parameters, never an extent.**
+/// **The metric of a cell grid: constants or parameters.**
 ///
 /// Measured in the caller's POINT space, with [`Self::scale`] relating that
 /// space to the frame's device-pixel lattice. Writing a new value of this
@@ -340,9 +334,31 @@ impl CellGridShape {
         let buffers = CellGridBuffers::mint();
         let slots = CellGridSlots::mint();
         CellGridKernels {
-            channels: grid_channels(self, buffers, &slots),
+            channels: grid_channels(self, buffers, &slots, |slot| slot.kernel()),
             buffers,
             slots,
+        }
+    }
+
+    /// Fix the metric for this program. Only the two buffers remain live.
+    /// Panics on invalid shape or metrics.
+    #[must_use]
+    pub fn specialized_channels(&self, metrics: CellGridMetrics) -> CellGridKernels<()> {
+        assert_compilable(self);
+        metrics.assert_writable();
+        let buffers = CellGridBuffers::mint();
+        let values = CellGridSlots {
+            scale: metrics.scale,
+            cell_w: metrics.cell_w,
+            cell_h: metrics.cell_h,
+            density: metrics.density,
+            tile_w: metrics.tile_w as f32,
+            tile_h: metrics.tile_h as f32,
+        };
+        CellGridKernels {
+            channels: grid_channels(self, buffers, &values, Kernel::constant),
+            buffers,
+            slots: (),
         }
     }
 }
@@ -350,13 +366,13 @@ impl CellGridShape {
 /// One uniform per metric. Derived quantities are expressions in the field
 /// so the scheduler can lift them out of the pixel traversal.
 #[derive(Clone, Copy, Debug)]
-pub struct CellGridSlots {
-    scale: Uniform,
-    cell_w: Uniform,
-    cell_h: Uniform,
-    density: Uniform,
-    tile_w: Uniform,
-    tile_h: Uniform,
+pub struct CellGridSlots<T = Uniform> {
+    scale: T,
+    cell_w: T,
+    cell_h: T,
+    density: T,
+    tile_w: T,
+    tile_h: T,
 }
 
 impl CellGridSlots {
@@ -419,18 +435,19 @@ impl CellGridSlots {
 }
 
 /// Project device samples into a cell and its tile once for all channels.
-fn grid_channels(
+fn grid_channels<T: Copy>(
     shape: &CellGridShape,
     bufs: CellGridBuffers,
-    slots: &CellGridSlots,
+    slots: &CellGridSlots<T>,
+    metric: impl Fn(T) -> Kernel,
 ) -> [Kernel; 4] {
     let k = Kernel::constant;
     // Exact division matters at floor boundaries. The reciprocals
-    // depend only on uniforms, so the schedule can lift them.
-    let points_per_pixel = k(1.).div(&slots.scale.kernel());
-    let axis = |pixel: Kernel, size: Uniform| {
+    // fold for fixed geometry and lift for uniform geometry.
+    let points_per_pixel = k(1.).div(&metric(slots.scale));
+    let axis = |pixel: Kernel, size: T| {
         let point = pixel.mul(&points_per_pixel);
-        let extent = size.kernel();
+        let extent = metric(size);
         let cell = point.mul(&k(1.).div(&extent)).floor();
         let local = point.sub(&cell.mul(&extent));
         (cell, local)
@@ -459,9 +476,9 @@ fn grid_channels(
     // the taps on this slot's apron and (at most) the neighbor's — both zero —
     // so a cell larger than its tile fades to background rather than showing
     // fragments of the adjacent tile.
-    let density = slots.density.kernel();
-    let texel = |origin: Kernel, local: Kernel, tile: Uniform| {
-        let last = tile.kernel().add(&k(PIXEL_CENTER));
+    let density = metric(slots.density);
+    let texel = |origin: Kernel, local: Kernel, tile: T| {
+        let last = metric(tile).add(&k(PIXEL_CENTER));
         origin
             .add(&local.mul(&density).min(&last))
             .sub(&k(PIXEL_CENTER))
@@ -502,14 +519,13 @@ impl CellGridBuffers {
 
 /// A shape's four channel kernels, the buffers they read, and the slots their
 /// metric is written through ([`CellGridShape::channel_kernels`]).
-pub struct CellGridKernels {
+pub struct CellGridKernels<S = CellGridSlots> {
     /// One kernel per channel, in `(r, g, b, a)` order.
     pub channels: [Kernel; 4],
     /// The identities those kernels declared, for binding data to them.
     pub buffers: CellGridBuffers,
-    /// The arguments those kernels declared, for writing a
-    /// [`CellGridMetrics`] into a block laid out for them.
-    pub slots: CellGridSlots,
+    /// Uniform handles for animated metrics, or `()` for fixed geometry.
+    pub slots: S,
 }
 
 /// The shape preconditions every cell-grid compile shares.
