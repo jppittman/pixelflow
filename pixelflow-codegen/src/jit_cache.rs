@@ -165,7 +165,7 @@ pub(crate) fn plan(kernel: &Kernel, shape: LatticeShape) -> Plan {
     }
 }
 
-/// Compile a [`Kernel`](pixelflow_ir::Kernel) to an executable [`CompiledKernel`]
+/// Compile a [`Kernel`] to an executable [`CompiledKernel`]
 /// for a lattice of the given `shape`, sharing previously compiled code for
 /// canonically identical kernels at the same extents.
 ///
