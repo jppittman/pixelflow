@@ -166,6 +166,7 @@ fn convert_path(expr_path: syn::ExprPath) -> syn::Result<Expr> {
 fn convert_lit(expr_lit: syn::ExprLit) -> syn::Result<Expr> {
     Ok(Expr::Literal(LiteralExpr {
         value: literal_value(&expr_lit.lit)?,
+        lift: Default::default(),
         span: expr_lit.lit.span(),
     }))
 }
@@ -598,6 +599,7 @@ fn binary_op(op: &syn::BinOp) -> syn::Result<BinaryOp> {
         syn::BinOp::Eq(_) => return Ok(BinaryOp::Eq),
         syn::BinOp::Ne(_) => return Ok(BinaryOp::Ne),
         syn::BinOp::BitAnd(_) => return Ok(BinaryOp::BitAnd),
+        syn::BinOp::Shl(_) => return Ok(BinaryOp::Shl),
         syn::BinOp::BitOr(_) => return Ok(BinaryOp::BitOr),
         syn::BinOp::AddAssign(_)
         | syn::BinOp::SubAssign(_)
@@ -624,7 +626,7 @@ fn binary_op(op: &syn::BinOp) -> syn::Result<BinaryOp> {
              note: the kernel! macro supports these binary operators:\n\
              note:   arithmetic: + - * /\n\
              note:   comparison: < <= > >= == != (a `bool`)\n\
-             note:   on `bool`s: & |",
+             note:   on `bool`s or `u32`s: & |, and << on `u32`s",
             quote::quote!(#op)
         ),
     };

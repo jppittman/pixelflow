@@ -1,14 +1,6 @@
-//! The display's refresh, as an input to the pump.
-//!
-//! The window server lets go of a displaced surface because it composited a newer one, and it
-//! composites on the refresh; it sends nothing when it does. So the refresh is the input the
-//! release follows, and while a displaced surface is held, each refresh wakes the pump so
-//! `handle_os` can read `IOSurfaceIsInUse` (`docs/runtime/2026-12-11-zero-copy-presentation.md`
-//! §2, "Every release is a transition on an input"). With nothing held the link is paused and
-//! the refresh is not an input at all.
-//!
-//! The link is `-[NSView displayLinkWithTarget:selector:]` (macOS 14): a `CADisplayLink` that
-//! fires on the main run loop, not a thread of its own as `CVDisplayLink` would.
+//! The view's CADisplayLink is a native input to the main-thread event pump.
+//! A refresh supplies timing and wakes the pump to reclaim displaced surfaces.
+//! Standalone presentation probes only need wakeups while surfaces are held.
 
 use crate::platform::macos::cocoa;
 use crate::platform::macos::platform::PUMP_MODE;
@@ -17,9 +9,50 @@ use crate::platform::waker::{CocoaWaker, EventLoopWaker};
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
-/// One refresh while something is held: post the coalesced wake event, so the pump returns and
-/// `handle_os` checks. Nothing else happens here; the check is `handle_os`'s.
-extern "C" fn refresh(_this: Id, _cmd: sys::Sel, _link: Id) {
+use crate::vsync_actor::Refresh;
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    time::{Duration, Instant},
+};
+
+#[link(name = "QuartzCore", kind = "framework")]
+unsafe extern "C" {
+    fn CACurrentMediaTime() -> f64;
+}
+
+// AppKit may call back while MacWindow is mutably borrowed by the event pump.
+// Keep observations separate from the window, keyed by the retained link.
+thread_local! {
+    static PENDING:RefCell<HashMap<usize,Refresh>>=RefCell::new(HashMap::new());
+}
+
+extern "C" fn refresh(_this: Id, _cmd: sys::Sel, link: Id) {
+    // SAFETY: the callback receives a live CADisplayLink on the main run loop.
+    let (source, target, media) = unsafe {
+        (
+            sys::send::<f64>(link, sys::sel(b"timestamp\0")),
+            sys::send::<f64>(link, sys::sel(b"targetTimestamp\0")),
+            CACurrentMediaTime(),
+        )
+    };
+    let now = Instant::now();
+    let period = Duration::from_secs_f64(target - source);
+    assert!(
+        !period.is_zero(),
+        "CADisplayLink reported an empty refresh interval"
+    );
+    let timestamp = now - Duration::from_secs_f64((media - source).max(0.));
+    PENDING.with_borrow_mut(|pending| {
+        pending.insert(
+            link as usize,
+            Refresh {
+                timestamp,
+                target_timestamp: timestamp + period,
+                refresh_interval: period,
+            },
+        );
+    });
     CocoaWaker::new()
         .wake()
         .expect("the display link could not wake the pump");
@@ -56,6 +89,7 @@ fn target_class() -> sys::Class {
 #[derive(Debug)]
 pub struct DisplayLink {
     link: Id,
+    observing: bool,
 }
 
 impl DisplayLink {
@@ -91,14 +125,27 @@ impl DisplayLink {
             let mode = cocoa::make_nsstring(PUMP_MODE);
             sys::send_2::<(), Id, Id>(link, sys::sel(b"addToRunLoop:forMode:\0"), run_loop, mode);
             sys::send::<()>(mode, sys::sel(b"release\0"));
-            Self { link }
+            Self {
+                link,
+                observing: false,
+            }
         }
     }
 
-    /// Fire on every refresh while `held` displaced surfaces are waiting, and not otherwise.
+    pub fn observe(&mut self) {
+        self.observing = true;
+        self.follow(0);
+    }
+
+    pub fn take_refresh(&self) -> Option<Refresh> {
+        let sample = PENDING.with_borrow_mut(|p| p.remove(&(self.link as usize)));
+        sample.filter(|_| self.observing)
+    }
+
+    /// Reclamation and application pacing share one native link.
     pub fn follow(&mut self, held: usize) {
         let paused = match held {
-            0 => YES,
+            0 if !self.observing => YES,
             _ => NO,
         };
         unsafe { sys::send_1::<(), BOOL>(self.link, sys::sel(b"setPaused:\0"), paused) };
@@ -114,6 +161,9 @@ impl DisplayLink {
 
 impl Drop for DisplayLink {
     fn drop(&mut self) {
+        PENDING.with_borrow_mut(|p| {
+            p.remove(&(self.link as usize));
+        });
         unsafe {
             // Off the run loop and its target released; then our retain.
             sys::send::<()>(self.link, sys::sel(b"invalidate\0"));

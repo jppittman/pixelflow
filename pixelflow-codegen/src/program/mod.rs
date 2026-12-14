@@ -193,6 +193,7 @@ impl Looping {
     }
 
     /// The fold whose algebra the loop accumulates under, if it carries one.
+    #[cfg(test)]
     pub(crate) fn accumulation(self) -> Option<Fold> {
         match self {
             Self::Fold(fold) => Some(fold),

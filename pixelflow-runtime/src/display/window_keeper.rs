@@ -19,6 +19,62 @@ use super::messages::{Generation, Surface, Window};
 use crate::pixel::PlatformFrame;
 use std::collections::VecDeque;
 
+/// Observations and requests affecting the ownership of drawable memory.
+pub enum WindowInput {
+    /// Install a complete pool allocated by the native driver.
+    Surface(Surface, Vec<PlatformFrame>),
+    /// Register demand for one drawable.
+    Request,
+    /// The renderer returned a frame for display.
+    Present(Window),
+    /// The compositor finished reading a buffer.
+    Released(Window),
+    /// Grant only after every resize and release in this batch is known.
+    EndBatch,
+}
+
+/// An ownership transfer or a completed internal transition.
+#[must_use]
+pub enum WindowOutput {
+    /// Send exclusive ownership to the renderer.
+    Grant(Window),
+    /// Show the completed frame.
+    Blit(Window),
+    /// No external transfer.
+    Idle,
+}
+
+impl actor_scheduler::mealy::Transducer for WindowKeeper {
+    type Input = WindowInput;
+    type Output = WindowOutput;
+    fn step(&mut self, input: WindowInput) -> Result<WindowOutput, actor_scheduler::HandlerError> {
+        match input {
+            WindowInput::Present(window) => {
+                if let Presented::Blit(window) = self.presented(window) {
+                    return Ok(WindowOutput::Blit(window));
+                }
+            }
+            WindowInput::Request => self.request(),
+            WindowInput::Released(window) => self.rest(window),
+            WindowInput::EndBatch => {
+                if let Some(window) = self.pending_grant() {
+                    return Ok(WindowOutput::Grant(window));
+                }
+            }
+            WindowInput::Surface(surface, frames) => {
+                assert_eq!(
+                    frames.len(),
+                    self.frames,
+                    "wrong number of frames in native pool"
+                );
+                let mut frames = frames.into_iter();
+                self.surface_changed(surface, |_| frames.next().expect("incomplete frame pool"));
+            }
+        }
+        Ok(WindowOutput::Idle)
+    }
+}
+
 /// What the driver should do with a buffer handed back to be presented.
 ///
 /// Returned rather than acted on, because the blit itself is platform-specific and lives in the

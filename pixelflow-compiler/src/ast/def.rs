@@ -233,7 +233,21 @@ impl FnItem {
     /// record could rebind only a program whose argument declares none.
     /// Binding a composed program is O3 of the plan.
     pub(crate) fn has_args_record(&self) -> bool {
-        !self.params.is_empty() && !self.takes_a_kernel()
+        !self.params.is_empty()
+            && !self.takes_a_kernel()
+            && !self.returns_word()
+            && self.field_result().is_none()
+    }
+
+    /// Word entries compose fields in the host through their generated .at method.
+    pub(crate) fn returns_word(&self) -> bool {
+        super::bare_name(&self.ret).is_some_and(|name| name == "u32")
+    }
+
+    /// A named, library-defined field in an item signature. The library
+    /// supplies literal interpretation and whole-value selection.
+    pub(crate) fn field_result(&self) -> Option<&Ident> {
+        super::bare_name(&self.ret).filter(|name| name.to_string().starts_with(char::is_uppercase))
     }
 
     /// The name of an entry's `Args` record: the entry's name in

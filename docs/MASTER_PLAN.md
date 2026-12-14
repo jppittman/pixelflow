@@ -1,0 +1,198 @@
+# PixelFlow master plan
+
+**Status:** Proposed
+
+**Created:** 2026-12-14
+
+**Verified against:** `fd54ad5991b20a984976df41cbbbaa347201eb0a` and the local worktree on 2026-12-14.
+
+**Write a function once. Use its algebra to discover equivalent programs, its
+arguments to discover reusable work, and the target machine to decide how to
+execute it.** The open research question is how often measurements can improve
+those decisions enough to pay for the search.
+
+This is a map of the implementation and a proposed research direction.
+[DENOTATION](DENOTATION.md) defines the contract. The [documentation index](README.md)
+links the decision records. Each crate's `intent.md` describes its responsibilities.
+Linear tracks work and priorities. **Local** below means the implementation was
+visible in the working tree and may be absent from the pinned commit. Those links
+refer to the checkout containing the experiments.
+
+## Follow one expression through the system
+
+Consider `f(a, b, c) = exp(a) * b + c`. A shader can use it three ways on the
+same 1920 × 1080 lattice. Let `t` be a uniform supplied at each invocation.
+
+| Application | What the exponential reads | Estimated evaluations per invocation |
+|---|---|---:|
+| `f(Y, X, t)` | Row | 1,080 |
+| `f(X, Y, t)` | Column inside the row loop | 2,073,600 |
+| `f(t, X, Y)` | Uniform | 1 |
+
+These are [extraction weights](../pixelflow-ir/src/variance.rs) for the row-major
+traversal. They count scalar samples. Actual instruction counts also depend on
+SIMD width, guards and how the renderer splits a frame into calls. A column-only
+expression can repeat across rows because this schedule stores no column table.
+
+The distinction matters twice. **Extraction** can choose algebra that moves
+expensive work into the row. **Code generation** places the chosen work in
+the outermost scope that supplies its inputs. The [factorization ruling](DENOTATION.md#7-variance-is-factorization-the-schedule-is-a-factorization-of-the-domain)
+connects those two decisions.
+
+| Stage | What happens | Where to look |
+|---|---|---|
+| Describe | `kernel!` parses, checks and lowers a function. A fully available entry can undergo shape-free optimization at macro expansion. Kernel arguments defer composition to the host. | [Language plan](language/2026-09-25-the-language-is-kernel.md), [host emission](../pixelflow-compiler/src/emit/host.rs), [optimization tiers](../pixelflow-search/src/saturate_pass.rs) |
+| Compose | Substitution binds coordinates. A uniform stays fixed for one call. A reduction introduces a bound index. A named reference can remain a separate optimization unit. | [Application laws](DENOTATION.md#2-application-names-and-parameters), [Kernel](../pixelflow-ir/src/kernel.rs), [composition and linking](language/2026-09-09-composition-is-linking.md) |
+| Discover | Equality saturation adds equivalent forms under deterministic limits. A budget can end the search before a fixpoint. | [Rules](../pixelflow-search/src/math/), [saturation](../pixelflow-search/src/egraph/saturate.rs), [budget tests](../pixelflow-search/tests/production_budget_determinism.rs) |
+| Choose | The extractor prices candidate operations by latency and evaluation count. It compares tree and sharing-aware candidates under a common DAG price. If the shared pass exhausts its memory budget, the tree result survives. Neither greedy pass guarantees a global minimum. | [Optimizer](../pixelflow-search/src/egraph/optimizer.rs), [extract_dag_over](../pixelflow-search/src/egraph/extract.rs), [cost table](../pixelflow-search/src/egraph/cost.rs) |
+| Schedule | CPU codegen factors the traversal into rows, batches and lanes. Variance places work across these and user folds. Arm ownership determines which work a conditional can skip. | [Schedule proposal](codegen/2026-10-15-a-schedule-is-a-factorization.md), [traversal](../pixelflow-codegen/src/program/lattice.rs), [scopes](../pixelflow-codegen/src/program/scopes.rs), [ownership](../pixelflow-codegen/src/program/ownership.rs) |
+| Execute | Compile at an extent, bind buffers and uniforms, then collapse into output storage. The graphics layer chooses the pixel format. The runtime arranges frame requests and presentation. | [Lattice](../pixelflow-core/src/lattice/mod.rs), [manifold](../pixelflow-core/src/lattice/manifold.rs), [scene](../pixelflow-graphics/src/render/scene.rs), [presentation](runtime/2026-12-11-zero-copy-presentation.md) |
+
+## What gets reused
+
+The CPU runtime already **saturates once per structure and extracts for the
+requested lattice**. There are two cache lookups at different stages.
+
+```text
+kernel + extent ── CPU JIT cache hit ───────────────────────────► bind and run
+       │ miss
+       ▼
+canonicalize each optimization unit
+       │
+       ├── saturation cache hit ──► frozen graph ──┐
+       └── miss ──► bounded saturation ──► freeze ─┘
+                                                   ▼
+                            extract for extent → link → emit → cache code
+```
+
+- The [saturation cache](../pixelflow-search/src/runtime.rs) keys on canonical
+  structure and [saturation configuration](../pixelflow-search/src/egraph/optimizer.rs).
+  It retains the frozen graph, candidates and dependency index. The lattice and
+  extraction prices stay out of this key. Guided search can change the graph
+  and needs its own identity before it can safely participate in that cache.
+- The [CPU JIT cache](../pixelflow-codegen/src/jit_cache.rs) includes extent
+  and optimization boundaries. A resize can reuse saturation if the structure
+  survives. Baking new constants or changing a buffer declaration can change
+  that structure. Updating a bound uniform reuses the program.
+- A [named unit](../pixelflow-ir/src/passes/lift.rs) can be optimized once and
+  linked at several sites. That saves search work and limits which rewrites
+  can cross the boundary. [The unit tests](../pixelflow-core/tests/units_past_the_class_limit.rs)
+  exercise a program large enough for this distinction to matter.
+
+**Local.** [KernelFn](../pixelflow-core/src/kernel_fn.rs) separates function
+arity from traversal dimensions. A host function of N fields receives actual
+expressions before analysis. Its tests use the exponential above and a fold
+index. The final screen lattice still has two axes. A reusable named body
+extracted before linking presents a different question. Would two callers
+benefit from different extractions of that body at the *same* extent?
+
+## A shaded pixel exercises the whole design
+
+[Chrome Sphere](../pixelflow-runtime/examples/chrome_sphere.rs) is the small
+reference. A ray hits a sphere or misses it. The two paths sample different
+worlds. [Hit::select](../pixelflow-graphics/src/scene3d.rs) keeps the choice
+over the entire color. The [packer](../pixelflow-graphics/src/render/packed.rs)
+packs the leaves and emits one word-valued conditional. The
+[pixel type](../pixelflow-graphics/src/render/color.rs) owns byte order.
+
+[Color composition](../pixelflow-graphics/README.md#compose-a-scene) is
+shared by 2-D and 3-D scenes. A fractional SDF hit mixes channels.
+A surface selects the finished material or the background using its
+conservative support. The [Foldlight sky](../pixelflow-runtime/examples/foldlight/sky.rs)
+uses shared geometry and bakes three float channels at pixel centers once
+per scene build. The level label stays live. Automatic materialization
+remains open. Spatial variance alone treats uniforms as constant within
+a frame. Reuse across frames also requires stable inputs, an identical
+sampling grid and a backend cost estimate. The compiler
+elaborates library literals through Rust `From` implementations. Graphics
+owns their color meaning. The renderer quantizes once at the output.
+
+On the CPU, a SIMD batch runs the true arm if any lane wants it, the false
+arm if any lane wants that one, then selects per lane. Shared computations
+belong to the lowest common ancestor of their consumers. An empty arm needs
+no branch. See the [conditional ruling](language/2026-10-15-kernels-evaluate-kernels.md)
+and [block layout](../pixelflow-codegen/src/program/layout.rs).
+The predicate itself still costs work. A cheap enclosing test can spare a
+batch the cost of evaluating a more expensive predicate inside it.
+
+**Local.** [Foldlight](../pixelflow-runtime/examples/foldlight.rs) connects
+three experiments that can be evaluated independently.
+
+1. [Procedural artwork](../pixelflow-runtime/examples/foldlight/art.rs) uses
+   [SDF composition](../pixelflow-graphics/src/sdf.rs) to derive conservative
+   bounds from the reach of fills, strokes and glows. These bounds supply
+   ordinary guards. [Lighting](../pixelflow-graphics/src/lighting.rs) evaluates
+   low-order spherical harmonics and approximates visibility from local blockers.
+2. The [lattice backend](../pixelflow-core/src/lattice/backend.rs) selects CPU
+   or Metal. Both use the runtime optimizer. [Metal](../pixelflow-codegen/src/metal/mod.rs)
+   emits a per-thread shader, with a separate pipeline and surface path.
+   Sharing extraction also means sharing its current CPU-oriented pricing.
+3. [Transducers](../actor-scheduler/src/mealy.rs) compose simulation and drawing.
+   The [platform](../pixelflow-runtime/src/display/platform.rs) feeds refresh
+   observations to [pacing policy](../pixelflow-runtime/src/vsync_actor.rs).
+   The [offscreen benchmark](../pixelflow-runtime/examples/foldlight/bench.rs)
+   separates CPU wall time, Metal wall time and GPU execution. It measures
+   neither presented frame rate nor energy consumption.
+
+## Three different jobs for learning
+
+The production baseline uses a deterministic rewrite sweep and a static
+latency prior. [Optimizer law 4](DENOTATION.md#8-the-optimizer-and-the-as-if-contract)
+allows guidance to change cost and compile time while preserving meaning.
+Each experiment needs a different comparison.
+
+| Decision | Evidence in the tree | Question to measure |
+|---|---|---|
+| Which rewrite should spend the next unit of search budget? | The [Guide](../pixelflow-search/src/nnue/guide/mod.rs) can score [candidates](../pixelflow-search/src/egraph/guided.rs). Production leaves it off. | At equal search budget, does it discover better executable programs often enough to repay scoring time? |
+| Which equivalent program should we emit? | The earlier [NNUE extraction head](../pixelflow-search/src/nnue/factored.rs) was removed. The [Reranker interface](../pixelflow-search/src/egraph/extract.rs) can score whole selections. There is no production learned reranker. | Holding the frozen graph fixed, does measured performance distinguish alternatives the analytical price ranks incorrectly? |
+| How should a backend execute that program? | **Local.** [The NEON experiment](../scripts/learn_schedule.py) fits relative timings for 4, 8 and 16 pixels per iteration using features from an eight-pixel JIT image. The [AArch64 emitter](../pixelflow-codegen/src/emit/aarch64.rs) exposes the experimental choices. | With the expression fixed, does a width policy beat the default on fresh timings and on shader families excluded from fitting? |
+
+The [schedule cost proposal](compiler/2026-09-01-schedule-cost-model-denotation.md)
+preserves the idea of learning a residual over analytical cost. Its opening
+correction withdraws the earlier evidence for pursuing that model. Read the
+[benchmark correction](compiler/2026-09-07-benchmark-correction.md) and
+[claims ledger](results/2026-09-07-claims-ledger.md) before reusing a result.
+The [pipeline crate](../pixelflow-pipeline/intent.md) owns measurement and
+provenance. The compiler must work without the training harness.
+
+## Decisions ahead
+
+These are proposed experiments. Their order follows what each experiment
+needs to establish.
+
+**How far can we compose packed colors?** **Local.** [ColorCube](../pixelflow-graphics/src/render/packed.rs)
+now expresses the four-byte pack in `kernel!` and permutes arguments using
+[Pixel::packed_shifts](../pixelflow-graphics/src/render/pixel.rs). The
+[graphics example](../pixelflow-graphics/README.md#bake-a-color-once-and-sample-it-as-a-kernel)
+shows a single bake, nearest-neighbor sampling and whole-pixel selection
+on CPU. Check the same round trip on Metal. Keep fractional blends before
+quantization and compare against the original `Rgba` expression.
+
+**Where should spatial boundaries come from?** Compare nested author-written
+predicates with derived SDF bounds on identical Foldlight frames, including
+the cost of testing the predicates. Check coverage at several scales and
+when objects overlap. Compare construction time, code size and frame-time
+tails before choosing a permanent graphics API.
+
+**When does a caller change the best algebra?** Apply the same named body to
+row, pixel and uniform arguments. Compare separate optimization with inlining
+and with extracting a frozen body under each argument's variance. Track
+cache growth as well as runtime. The [composition plan](language/2026-09-09-composition-is-linking.md)
+explains which sharing is at stake.
+
+**Which decision leaves measurable performance available?** For a fixed
+corpus and target, vary discovery, extraction and scheduling separately.
+Measure how much the best observed choice gains over the baseline before
+training a predictor. Include repeated baseline runs to estimate noise,
+held-out families to test generalization, and compile cost amortized over
+the expected number of frames. The [open e-graph questions](research-problems/2026-10-15-the-egraph.md)
+and [extraction judge](compiler/2026-09-08-extraction-judge-registration.md)
+give starting points for separating search error from pricing error.
+
+## Keeping this map useful
+
+When a decision changes, update the relevant contract or module intent and
+the corresponding link here. When a prototype lands, replace its local
+qualification with a durable reference and refresh the verification commit.
+Keep measurements with their [evidence](results/) and link the result from
+the decision it informs.

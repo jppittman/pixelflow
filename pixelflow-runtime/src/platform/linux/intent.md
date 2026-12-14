@@ -78,3 +78,11 @@ for Xlib and nothing else; the pixel is `PlatformPixel` (`Pixel::packed_shifts`)
 ## Decided in
 `docs/runtime/2026-12-11-zero-copy-presentation.md` (§2, §3.10, §5 PR 2);
 `docs/runtime/2026-09-03-wayland-driver.md`; CLAUDE.md "Platform Notes".
+
+## Refresh
+
+The platform subscribes once. Each mapped window requests its next media stream
+counter through XPresent. A completion supplies timing for `DriverOut.refresh`.
+MIT-SHM completions independently release storage. When libXpresent or the server
+extension is unavailable the driver logs the reason and waits on the X socket
+with a 60 Hz deadline. Unmapping suspends requests until the next MapNotify.

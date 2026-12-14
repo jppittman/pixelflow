@@ -57,13 +57,15 @@ pub enum EngineEventControl {
     /// # Arguments
     ///
     /// - `id`: Window identifier for future references
-    /// - `width_px`: Width in physical pixels
-    /// - `height_px`: Height in physical pixels
+    /// - `width_px`: Logical width for layout and input
+    /// - `height_px`: Logical height for layout and input
+    /// - `frame_extent`: Actual [width, height] in device pixels for scene compilation
     /// - `scale`: DPI scale factor
     WindowCreated {
         id: WindowId,
         width_px: u32,
         height_px: u32,
+        frame_extent: [u32; 2],
         scale: f64,
     },
 
@@ -79,12 +81,14 @@ pub enum EngineEventControl {
     /// # Arguments
     ///
     /// - `id`: Window identifier
-    /// - `width_px`: Width in physical pixels
-    /// - `height_px`: Height in physical pixels
+    /// - `width_px`: Logical width for layout and input
+    /// - `height_px`: Logical height for layout and input
+    /// - `frame_extent`: Actual [width, height] in device pixels for scene compilation
     Resized {
         id: WindowId,
         width_px: u32,
         height_px: u32,
+        frame_extent: [u32; 2],
     },
 
     /// User requested to close the window.
@@ -375,12 +379,20 @@ impl Application
     }
 }
 
+/// A serialized application. Returning None on a frame request releases its credit.
+pub type SceneApp = dyn actor_scheduler::mealy::Transducer<
+        Input = EngineEvent,
+        Output = Option<pixelflow_graphics::render::scene::Scene>,
+    > + Send;
+
 /// Application management commands (change title, etc.)
 pub enum AppManagement {
     /// Configure the engine with initial settings (sent on startup).
     Configure(crate::config::EngineConfig),
     /// Register the application handle so the engine can send events back to the app.
     RegisterApp(std::sync::Arc<dyn Application + Send + Sync>),
+    /// Transfer exclusive ownership of an inline machine to the engine.
+    RegisterMachine(Box<SceneApp>),
     /// Request window creation.
     ///
     /// # Contract
@@ -411,6 +423,7 @@ impl std::fmt::Debug for AppManagement {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             AppManagement::Configure(config) => f.debug_tuple("Configure").field(config).finish(),
+            AppManagement::RegisterMachine(_) => f.write_str("RegisterMachine"),
             AppManagement::RegisterApp(_) => f.debug_tuple("RegisterApp").field(&"<app>").finish(),
             AppManagement::CreateWindow(descriptor) => {
                 f.debug_tuple("CreateWindow").field(descriptor).finish()
@@ -522,11 +535,34 @@ impl UnregisteredEngineHandle {
         app: std::sync::Arc<dyn Application + Send + Sync>,
         window: WindowDescriptor,
     ) -> Result<EngineHandle, crate::error::RuntimeError> {
-        use actor_scheduler::Message;
+        self.register_with(AppManagement::RegisterApp(app), window)
+    }
 
+    /// Run the composed application on the engine thread. Only frame requests
+    /// expect output. The engine accounts for both rendered and skipped frames.
+    pub fn register_transducer<T>(
+        self,
+        app: T,
+        window: WindowDescriptor,
+    ) -> Result<EngineHandle, crate::error::RuntimeError>
+    where
+        T: actor_scheduler::mealy::Transducer<
+                Input = EngineEvent,
+                Output = Option<pixelflow_graphics::render::scene::Scene>,
+            > + Send
+            + 'static,
+    {
+        self.register_with(AppManagement::RegisterMachine(Box::new(app)), window)
+    }
+    fn register_with(
+        self,
+        registration: AppManagement,
+        window: WindowDescriptor,
+    ) -> Result<EngineHandle, crate::error::RuntimeError> {
+        use actor_scheduler::Message;
         // Send RegisterApp first
         self.inner
-            .send(Message::Management(AppManagement::RegisterApp(app)))
+            .send(Message::Management(registration))
             .map_err(|e| {
                 crate::error::RuntimeError::InitError(format!("Failed to register app: {}", e))
             })?;

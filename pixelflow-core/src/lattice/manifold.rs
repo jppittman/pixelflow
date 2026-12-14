@@ -889,6 +889,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn independent_batches_keep_their_guards_and_never_write_padding() {
+        let lanes = pixelflow_codegen::jit_vector_bytes() / size_of::<f32>();
+        let x = Kernel::x();
+        let positive = coordinate_kernel();
+        let negative = Kernel::y().sub(&x.mul(&Kernel::constant(100.)));
+        let field = x
+            .gt(&Kernel::constant(lanes as f32))
+            .select(&positive, &negative);
+        let frame = Manifold::compile(&field, [(lanes * 5) as u32, 9]).bind(&[]);
+        for width in 1..=lanes * 5 {
+            let pitch = width + 7;
+            let mut out = vec![-999.; pitch * 3 + 2];
+            frame.collapse_rows(PlaneRegion::rows(width, 3, 3), &mut out[1..], pitch);
+            assert_eq!(out[0], -999.);
+            assert_eq!(out[pitch * 3 + 1], -999.);
+            for (row, line) in out[1..].chunks_exact(pitch).enumerate() {
+                for (col, &value) in line.iter().enumerate() {
+                    let want = if col >= width {
+                        -999.
+                    } else if col < lanes {
+                        row as f32 + 3.5 - (col as f32 + 0.5) * 100.
+                    } else {
+                        expected(col, row + 3)
+                    };
+                    assert_eq!(value, want, "{width} columns, row {row} col {col}");
+                }
+            }
+        }
+    }
+
     /// Whatever the stride, the samples are the same: a row's final partial
     /// batch is stored lane by lane with the values it would have had from a
     /// whole-batch store into a padded row.

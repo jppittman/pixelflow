@@ -41,7 +41,7 @@ fn y_times_10() -> Kernel {
 
 #[test]
 fn frame_coord_generation() {
-    let lattice = Lattice { extent: [4, 3] };
+    let lattice = Lattice::new([4, 3]);
 
     assert_eq!(lattice.len(), 12);
     assert!(!lattice.is_empty());
@@ -705,5 +705,29 @@ mod uniforms_link_and_oracle {
         block.set(cx, 2.0).expect("cx is read");
         let plane = Lattice::frame(4, 1).collapse(&program.bind(&[]).with_uniforms(&block));
         assert_eq!(plane.buffer(), &[2.0, 1.0, 0.0, 1.0]);
+    }
+}
+
+#[test]
+fn traversal_across_a_large_column_and_a_partial_batch() {
+    let width = (1 << 16) + parallelism() + 1;
+    let domain = Lattice::frame(width, 2).on(Cpu);
+    let field = Kernel::x().add(&Kernel::y().mul(&Kernel::constant(width as f32)));
+    let samples = domain.bake(&field);
+    for (index, &sample) in samples.buffer().iter().enumerate() {
+        assert_eq!(sample, index as f32);
+    }
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+fn backend_is_chosen_only_when_the_composed_field_is_demanded() {
+    let field = x_plus_y().mul(&Kernel::x());
+    for domain in [Lattice::frame(37, 11), Lattice::frame(0, 4)] {
+        let cpu = domain.bake(&field);
+        let metal = domain.on(Metal);
+        assert_eq!(metal.extent, domain.extent);
+        let result = metal.bake(&field).expect("Metal lattice bake");
+        assert_eq!(result.buffer(), cpu.buffer());
     }
 }

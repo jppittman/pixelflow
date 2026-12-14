@@ -169,11 +169,7 @@ pub struct TerminalApp {
     /// The scene stays in point space; this is only a density hint for the
     /// glyph cache so bakes match the platform's sample lattice.
     density: f32,
-    /// The window's size in LOGICAL POINTS, from the last `WindowCreated` /
-    /// `Resized` (`Surface::width_px`, which is points despite the name).
-    /// Scaled by `density` it is the device-pixel lattice the cell-grid
-    /// kernels are compiled for, so it is part of the [`CellGridShape`] the
-    /// recompile check compares.
+    /// The actual render target in device pixels, separate from logical cell layout.
     frame_px: [u32; 2],
 }
 
@@ -520,19 +516,9 @@ impl TerminalApp {
         self.atlas_generation += 1;
     }
 
-    /// The device-pixel lattice the scene kernels bake over: the window's
-    /// logical points scaled by the display density.
-    ///
-    /// Window events carry LOGICAL POINTS (`Surface::width_px`) while the
-    /// frame buffer the renderer hands us is device pixels, so the conversion
-    /// is not optional. `None` before the first window event, when there is
-    /// no window to measure and nothing to present into.
+    /// No frame exists before the first window event or at zero extent.
     fn device_frame(&self) -> Option<[u32; 2]> {
-        let scaled = [
-            (self.frame_px[0] as f32 * self.density).round() as u32,
-            (self.frame_px[1] as f32 * self.density).round() as u32,
-        ];
-        (scaled[0] != 0 && scaled[1] != 0).then_some(scaled)
+        (!self.frame_px.contains(&0)).then_some(self.frame_px)
     }
 
     /// A solid `rgba` over the whole frame, compiled once per frame size.
@@ -799,6 +785,7 @@ impl Actor<TerminalData, EngineEventControl, EngineEventManagement> for Terminal
         match ctrl {
             EngineEventControl::WindowCreated {
                 id,
+                frame_extent,
                 width_px,
                 height_px,
                 scale,
@@ -811,17 +798,18 @@ impl Actor<TerminalData, EngineEventControl, EngineEventManagement> for Terminal
                     scale
                 );
                 self.set_density(scale);
-                self.frame_px = [width_px, height_px];
+                self.frame_px = frame_extent;
 
                 // Window is now ready - send initial frame to start VSync loop
                 self.send_frame();
             }
             EngineEventControl::Resized {
                 id: _,
+                frame_extent,
                 width_px,
                 height_px,
             } => {
-                self.frame_px = [width_px, height_px];
+                self.frame_px = frame_extent;
                 use crate::term::{ControlEvent, EmulatorInput};
                 // Convert u32 pixels to u16 for ControlEvent
                 // Saturate at u16::MAX to prevent overflow panics
@@ -1227,6 +1215,7 @@ mod tests {
             id: WindowId(0),
             width_px: 1000,
             height_px: 800,
+            frame_extent: [1000, 800],
         };
         app.handle_control(resize_event)
             .expect("handle_control should succeed");
@@ -1540,6 +1529,7 @@ mod tests {
             id: WindowId(0),
             width_px: 500,
             height_px: 320,
+            frame_extent: [500, 320],
         };
         app.handle_control(resize).expect("resize");
         app.handle_data(request_frame())
@@ -1756,6 +1746,7 @@ mod tests {
             id: WindowId(0),
             width_px: 800,
             height_px: 480,
+            frame_extent: [800, 480],
         })
         .expect("resize");
 
@@ -1990,6 +1981,7 @@ mod tests {
             id: WindowId(0),
             width_px: 500,
             height_px: 320,
+            frame_extent: [500, 320],
         };
         inc.handle_control(resize.clone()).expect("inc resize");
         full.handle_control(resize).expect("full resize");

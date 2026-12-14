@@ -785,7 +785,8 @@ mod tests {
     /// one composed arena for free — the four channels' identical constants
     /// (0, 255, the shift amounts) and identical pack-chain shapes intern to
     /// shared nodes — so the pinned count fell to 123 without touching the
-    /// e-graph or `Gather`'s visibility to it.
+    /// e-graph or `Gather`'s visibility to it. ColorCube drops the low
+    /// byte's identity shift, leaving 122.
     #[test]
     fn packed_kernel_node_count_is_the_channel_kernels_plus_the_pack() {
         let shape = CellGridShape {
@@ -797,7 +798,7 @@ mod tests {
         let (arena, root) = kernel.parts();
         assert_eq!(
             reachable_nodes(arena, root),
-            123,
+            122,
             "composed packed node count (4 channels, hash-consed, plus the pack)"
         );
     }
@@ -805,7 +806,7 @@ mod tests {
     /// **What the optimizer selects for the terminal's packed frame program
     /// is pinned** at a frame, under both pixel orders. This is the program
     /// `CellGridPackedManifold::compile` hands the optimizer: four channels
-    /// over the cell and atlas reads, packed by four shifts. Saturation stops
+    /// over the cell and atlas reads, packed by three shifts. Saturation stops
     /// at the class cap, so what is selected depends on the order classes
     /// settle in, which is the thing a change to how the e-graph holds a
     /// shift's count moves without moving the cost.
@@ -848,8 +849,8 @@ mod tests {
     /// `(shifts, digest)` under `RGBA_SHIFTS` then `BGRA_SHIFTS`: the
     /// selection the production optimizer makes for the cell-grid program.
     const SELECTED_CELL_GRID_DIGESTS: [([u32; 4], u64); 2] = [
-        (RGBA_SHIFTS, 0x7a97_8ae7_e7d7_513b),
-        (BGRA_SHIFTS, 0xbb5f_6318_d9d6_44ce),
+        (RGBA_SHIFTS, 0x89d7_1d81_2e29_8138),
+        (BGRA_SHIFTS, 0x7dcd_8316_bf03_295d),
     ];
 
     #[test]

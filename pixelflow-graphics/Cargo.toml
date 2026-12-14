@@ -14,6 +14,7 @@ workspace = true
 bench = false
 
 [dependencies]
+pixelflow-codegen = { path = "../pixelflow-codegen", optional = true }
 # Core dependencies
 bitflags = "2.9"
 log = "0.4"
@@ -39,8 +40,8 @@ libc = "0.2"
 windows-sys = { version = "0.59", features = ["Win32_System_Memory", "Win32_Foundation"] }
 
 [dev-dependencies]
-criterion = { version = "0.5", features = ["html_reports"] }
 pixelflow-codegen = { path = "../pixelflow-codegen" }
+criterion = { version = "0.5", features = ["html_reports"] }
 proptest = "1.4"
 tempfile = "3.10"
 pixelflow-compiler = { path = "../pixelflow-compiler" }
@@ -58,6 +59,7 @@ name = "frame_bake"
 harness = false
 
 [features]
+metal = ["pixelflow-core/metal", "pixelflow-codegen/metal"]
 default = []
 freetype = ["dep:freetype-rs"]
 serde = ["dep:serde", "bitflags/serde"]

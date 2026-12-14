@@ -1,4 +1,11 @@
-//! # A 3-D scene is four channel kernels of the screen coordinate
+//! # Color composition for 2-D and 3-D scenes
+//!
+//! A material returns an [`Rgba`]. Use [`Rgba::mix`] for fractional coverage
+//! and [`Rgba::select`] for a region where one entire color wins. Both
+//! preserve choices until the renderer packs the leaves. A ray [`Hit`] and
+//! an [SDF surface](crate::sdf::Surface) use the same color algebra.
+//!
+//! ## Analytic 3-D geometry
 //!
 //! Every geometry here is **analytic**: a ray's `t` is a closed form — the
 //! sphere's quadratic, the plane's division — so a scene is one expression,
@@ -66,7 +73,7 @@ fn k(v: f32) -> Kernel {
 }
 
 /// `a · b`.
-fn dot(a: &[Kernel; 3], b: &[Kernel; 3]) -> Kernel {
+pub(crate) fn dot(a: &[Kernel; 3], b: &[Kernel; 3]) -> Kernel {
     a[0].mul(&b[0]).add(&a[1].mul(&b[1])).add(&a[2].mul(&b[2]))
 }
 
@@ -108,11 +115,60 @@ enum Node {
     },
 }
 
+fn same_constant(a: &Kernel, b: &Kernel) -> bool {
+    matches!((a.root().data().as_f32(), b.root().data().as_f32()), (Some(x),Some(y)) if x == y)
+}
+
 impl Rgba {
     /// A colour from its four channels.
     #[must_use]
-    pub fn new(r: Kernel, g: Kernel, b: Kernel, a: Kernel) -> Self {
-        Self(Node::Channels([r, g, b, a]))
+    pub fn new(
+        r: impl Into<Kernel>,
+        g: impl Into<Kernel>,
+        b: impl Into<Kernel>,
+        a: impl Into<Kernel>,
+    ) -> Self {
+        Self(Node::Channels([r.into(), g.into(), b.into(), a.into()]))
+    }
+
+    /// A display-space opaque color from a 0xRRGGBB literal.
+    #[must_use]
+    pub fn rgb(hex: u32) -> Self {
+        assert!(hex <= 0xff_ffff, "expected a 24-bit RGB color");
+        let [r, g, b] = [16, 8, 0].map(|shift| k(((hex >> shift) & 255u32) as f32 / 255.));
+        Self::new(r, g, b, k(1.))
+    }
+
+    /// Logical 0xRRGGBBAA in all formats, including a leading zero red byte.
+    #[must_use]
+    pub fn rgba(value: u32) -> Self {
+        Self::from(value.to_be_bytes().map(|c| k(f32::from(c) / 255.)))
+    }
+
+    /// Interpolate all four channels using coverage in [0, 1].
+    /// Zero chooses the background, one chooses self. Coverage is independent
+    /// of material alpha. This is linear interpolation, not source-over.
+    /// Existing whole-color choices remain outside the channel arithmetic.
+    #[must_use]
+    pub fn mix(&self, coverage: impl Into<Kernel>, background: &Self) -> Self {
+        let coverage = &coverage.into();
+        let rest = k(1.).sub(coverage);
+        self.fold(
+            &|front| {
+                background.map_channels(&|back| {
+                    core::array::from_fn(|i| {
+                        let a = &front[i];
+                        let b = &back[i];
+                        // Preserve opaque alpha exactly across repeated layers.
+                        if same_constant(a, b) {
+                            return a.clone();
+                        }
+                        b.mul(&rest).add(&a.mul(coverage))
+                    })
+                })
+            },
+            &|mask, yes: Rgba, no| yes.select(mask, &no),
+        )
     }
 
     /// An opaque flat grey — the matte material.
@@ -153,9 +209,11 @@ impl Rgba {
 
     /// `mask ? self : other` — one node, whatever the two colours are.
     ///
-    /// `pub(crate)` because [`Hit::select`] is how a scene introduces a
-    /// choice: a choice between colours *is* a surface being there or not.
-    pub(crate) fn select(&self, mask: &Kernel, other: &Self) -> Self {
+    /// Use a comparison mask covering the entire foreground, including its
+    /// antialiasing fringe. As with [`Hit::select`], the packed renderer can
+    /// skip an arm when no pixel in the batch needs it.
+    #[must_use]
+    pub fn select(&self, mask: &Kernel, other: &Self) -> Self {
         Self(Node::Choice {
             mask: mask.clone(),
             if_true: Box::new(self.clone()),
@@ -180,6 +238,23 @@ impl Rgba {
                 if_false: Box::new(if_false.map_channels(f)),
             }),
         }
+    }
+}
+
+/// Logical RGB up to 0xffffff. Larger integers are RRGGBBAA.
+/// Use [`Rgba::rgba`] when a leading zero red byte makes the forms ambiguous.
+impl From<u32> for Rgba {
+    fn from(value: u32) -> Self {
+        if value <= 0xffffff {
+            return Self::rgb(value);
+        }
+        Self::rgba(value)
+    }
+}
+
+impl From<&Rgba> for Rgba {
+    fn from(color: &Rgba) -> Self {
+        color.clone()
     }
 }
 
@@ -481,6 +556,19 @@ mod tests {
     /// through a `select` — it is a bit pattern, not a number.
     fn bake(kernel: &Kernel, w: usize, h: usize) -> Vec<f32> {
         Lattice::frame(w, h).bake(kernel).buffer().to_vec()
+    }
+
+    #[test]
+    fn fractional_coverage_preserves_choices_and_interpolates_alpha() {
+        let mask = Kernel::x().lt(&k(1.));
+        let front = Rgba::new(1., 0., 0., 0.5).select(&mask, &Rgba::rgb(0x00ff00));
+        let back = Rgba::rgb(0x0000ff);
+        let mixed = front.mix(0.25, &back);
+        assert_eq!(mixed.fold(&|_| 0, &|_, a, b| a + b + 1), 1);
+        let field = crate::render::packed::packed_kernel(&mixed, [0, 8, 16, 24]);
+        let pixels = bake(&field, 2, 1);
+        assert_eq!(pixels[0].to_bits(), 0xdfbf003f);
+        assert_eq!(pixels[1].to_bits(), 0xffbf3f00);
     }
 
     /// The camera's rays are unit length.

@@ -121,6 +121,18 @@ pub struct Kernel {
     inner: Arc<KernelData>,
 }
 
+impl From<f32> for Kernel {
+    fn from(value: f32) -> Self {
+        Self::constant(value)
+    }
+}
+
+impl From<&Kernel> for Kernel {
+    fn from(field: &Kernel) -> Self {
+        field.clone()
+    }
+}
+
 struct KernelData {
     rooted: Rooted<ExprData>,
     env: Environment,
@@ -465,6 +477,12 @@ impl Kernel {
     pub fn sub(&self, rhs: &Kernel) -> Self {
         self.combine(rhs, OpKind::Sub)
     }
+    /// Fused multiply-add of this field, a multiplier and an addend.
+    #[must_use]
+    pub fn mul_add(&self, multiplier: &Kernel, addend: &Kernel) -> Self {
+        self.combine3(multiplier, addend, OpKind::MulAdd)
+    }
+
     /// `self * rhs`.
     #[must_use]
     pub fn mul(&self, rhs: &Kernel) -> Self {
@@ -666,8 +684,8 @@ impl Kernel {
     /// Lowers to [`OpKind::If`]. The method keeps its name until Phase B of
     /// docs/language/2026-09-25-the-language-is-kernel.md renames it `if`.
     #[must_use]
-    pub fn select(&self, if_true: &Kernel, if_false: &Kernel) -> Self {
-        self.combine3(if_true, if_false, OpKind::If)
+    pub fn select(&self, if_true: impl Into<Kernel>, if_false: impl Into<Kernel>) -> Self {
+        self.combine3(&if_true.into(), &if_false.into(), OpKind::If)
     }
     /// `clamp(self, lo, hi)` = `min(max(self, lo), hi)`.
     ///
@@ -993,7 +1011,8 @@ impl Kernel {
     /// third or fourth coordinate is a [`Uniform`], and it needs no
     /// substitution: it is already the same value everywhere.
     #[must_use]
-    pub fn at(&self, cx: &Kernel, cy: &Kernel) -> Self {
+    pub fn at(&self, cx: impl Into<Kernel>, cy: impl Into<Kernel>) -> Self {
+        let (cx, cy) = (&cx.into(), &cy.into());
         // A warp substitutes the receiver's *coordinate* variables. A `Ref`
         // has none to rewrite — only a name — so the substitution carries
         // it through the warp as an `Apply` of that name, which denotes the
@@ -1310,6 +1329,21 @@ pub struct Bits {
 }
 
 impl Bits {
+    /// Construction hook for type-checked word entries emitted by kernel!.
+    /// Graft each field once, preserving shared uniforms and backing tables.
+    #[doc(hidden)]
+    pub fn build_word<const N: usize>(
+        fields: [&Kernel; N],
+        body: impl FnOnce(ExprArena, [ExprId; N]) -> (ExprArena, ExprId),
+    ) -> Self {
+        let mut builder = KernelBuilder::default();
+        let args = fields.map(|field| builder.graft(field).0);
+        let (arena, root) = body(builder.arena, args);
+        Self {
+            inner: Kernel::from_parts_carrying(arena, root, builder.tables),
+        }
+    }
+
     /// `self << bits` — a logical shift of the lane's bit pattern.
     ///
     /// The count is pushed as a `Const` operand, which the emitter folds into

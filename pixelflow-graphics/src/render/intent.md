@@ -8,7 +8,7 @@ the language ("No colour in the language").
 ## Owns
 - Byte order: `Pixel::packed_shifts` says which byte holds which channel;
   `PlatformPixel` is the platform's format.
-- The pack as IR (`packed_kernel`): `×255`, clamp, truncate, shift, or; a
+- The pack via `ColorCube` in `kernel!` (`packed_kernel`): `×255`, clamp, truncate, shift, or; a
   choice of colours is one `Bits::select` on words. `pack_scalar` is its one
   scalar restatement (the cell grid's border).
 - Four channels as one kernel: shared geometry is emitted once (CLAUDE.md).

@@ -157,9 +157,7 @@ impl CachedGlyph {
             &Kernel::x().add(&Kernel::constant(PIXEL_CENTER)),
             &Kernel::y().add(&Kernel::constant(PIXEL_CENTER)),
         );
-        let lattice = Lattice {
-            extent: [px as u32, px as u32],
-        };
+        let lattice = Lattice::new([px as u32, px as u32]);
         // `Glyph::bake` needs no explicit binding: the piece table the
         // kernel declares (S1a) travels with it, and a glyph with no
         // outline declares no buffer at all — both bake the same way.

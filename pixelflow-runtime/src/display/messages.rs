@@ -198,6 +198,10 @@ pub enum DisplayData {
 /// # Control Message Types
 #[derive(Debug, Clone)]
 pub enum DisplayControl {
+    /// Frame pacing is local to the platform.
+    Pacing(crate::vsync_actor::VsyncCommand),
+    /// Renderer completion sample for the platform's FPS counter.
+    Rendered(crate::vsync_actor::RenderedResponse),
     /// Set the window title.
     ///
     /// # Contract

@@ -18,6 +18,15 @@ well-formed by construction (DENOTATION §2), or the first refusal at its constr
 - The call graph (`calls.rs`): a DAG, or the first edge that closes a cycle.
 - `AnalyzedKernel::parameters`: the one definition of an entry's uniform order.
 
+## Library fields
+
+A named library return type provides an expected type for literals in
+arguments, locals, returns and choice arms. Keep integer literals exact
+through analysis. The staged emitter calls the target's `From<u32>` or
+`From<f32>` implementation and delegates selection to the field. Test with
+[a non-graphics type](../../tests/library_field.rs). Domain conventions,
+including pixel formats, belong to the consuming library.
+
 ## Never
 - No parsing: every `Method`, `Projection` and `BinaryOp` arrives resolved.
 - No IR and no term: nothing here builds an arena node or names a lane. A

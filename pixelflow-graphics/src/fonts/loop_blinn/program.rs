@@ -230,7 +230,7 @@ impl FontPrograms {
         block
             .set_declared(glyph.block.iter().copied())
             .expect("a glyph's block is its count's arguments: the box, then ten per piece");
-        Lattice { extent }.collapse(&program.bind(&[]).with_uniforms(&block))
+        Lattice::new(extent).collapse(&program.bind(&[]).with_uniforms(&block))
     }
 }
 

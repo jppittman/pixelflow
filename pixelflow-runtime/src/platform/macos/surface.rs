@@ -125,17 +125,21 @@ static LIVE: AtomicUsize = AtomicUsize::new(0);
 
 /// One retained `IOSurfaceRef`, released when dropped. Owned by exactly one of the two states.
 #[derive(Debug)]
-struct Owned(NonNull<c_void>);
+struct Owned {
+    raw: NonNull<c_void>,
+    #[cfg(feature = "metal")]
+    texture: Option<pixelflow_codegen::metal::Surface>,
+}
 
 impl Owned {
     fn raw(&self) -> IoSurfaceRef {
-        self.0.as_ptr()
+        self.raw.as_ptr()
     }
 }
 
 impl Drop for Owned {
     fn drop(&mut self) {
-        // SAFETY: `self.0` is a +1 reference from `IOSurfaceCreate`, released exactly once here.
+        // SAFETY: `self.raw` is a +1 reference from `IOSurfaceCreate`, released exactly once here.
         unsafe { CFRelease(self.raw()) };
         LIVE.fetch_sub(1, Ordering::SeqCst);
     }
@@ -158,8 +162,7 @@ pub struct IoSurfaceMemory {
 // whose IOSurface calls may be made from any thread; nothing here is tied to the thread that
 // created it. `base` is ordinary process memory mapped for as long as the surface is locked, and
 // it is locked for this value's whole life (it is unlocked only by `unlock`, which consumes it).
-// The lock and unlock calls themselves both happen on the platform thread; the renderer, on
-// another, only writes through the slice, which `&mut self` makes exclusive.
+// The Metal path consumes the locked value before GPU access and relocks after completion.
 unsafe impl Send for IoSurfaceMemory {}
 
 impl IoSurfaceMemory {
@@ -207,6 +210,27 @@ impl IoSurfaceMemory {
         (Unlocked { surface, len }.lock(), pitch)
     }
 
+    /// Render into the frame's own storage, returning CPU access after GPU completion.
+    /// The texture follows the surface through presentation and reuse.
+    #[cfg(feature = "metal")]
+    pub fn render_metal(
+        self,
+        program: &mut pixelflow_codegen::metal::Program<pixelflow_codegen::metal::Surface>,
+    ) -> Result<(Self, pixelflow_codegen::metal::Timings), Box<dyn std::error::Error>> {
+        let mut target = self.unlock();
+        let raw = target.surface.raw;
+        let view = match &mut target.surface.texture {
+            Some(view) => view,
+            slot => {
+                // SAFETY: we own the displaced surface exclusively, unlocked
+                // until render completes, and retain the view with its owner.
+                slot.insert(unsafe { pixelflow_codegen::metal::Surface::new(raw)? })
+            }
+        };
+        let timing = program.render(view)?;
+        Ok((target.lock(), timing))
+    }
+
     /// Hand the surface to the window server: unlock it. The result cannot be written.
     ///
     /// # Panics
@@ -237,6 +261,26 @@ impl IoSurfaceMemory {
     #[must_use]
     pub fn live() -> usize {
         LIVE.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(feature = "metal")]
+impl pixelflow_graphics::render::scene::RenderTarget<PlatformPixel> for IoSurfaceMemory {
+    fn render_scene(
+        mut frame: crate::platform::PlatformFrame,
+        scene: &pixelflow_graphics::render::scene::Scene,
+        threads: usize,
+    ) -> crate::platform::PlatformFrame {
+        use pixelflow_graphics::render::scene::Scene;
+        if let Scene::Metal(submission) = scene {
+            (frame.data, _) = frame
+                .data
+                .render_metal(&mut submission.program())
+                .expect("render Metal scene into IOSurface");
+            return frame;
+        }
+        scene.render(&mut frame, threads);
+        frame
     }
 }
 
@@ -389,7 +433,11 @@ fn create(width: u32, height: u32) -> Owned {
         let surface = NonNull::new(surface)
             .unwrap_or_else(|| panic!("IOSurfaceCreate refused a {width}x{height} surface"));
         LIVE.fetch_add(1, Ordering::SeqCst);
-        Owned(surface)
+        Owned {
+            raw: surface,
+            #[cfg(feature = "metal")]
+            texture: None,
+        }
     }
 }
 
@@ -511,5 +559,85 @@ mod tests {
         let shown = frame.data.unlock();
         let back = PlatformFrame::from_memory(shown.lock(), width, height, pitch);
         assert_eq!(back.data[3], PlatformPixel::new(1, 2, 3, 4));
+    }
+}
+
+#[cfg(all(test, feature = "metal"))]
+use pixelflow_graphics::render::psychedelic;
+
+#[cfg(all(test, feature = "metal"))]
+mod metal_tests {
+    use super::*;
+    use pixelflow_core::Uniform;
+    use pixelflow_graphics::{render::packed::compile_surface, scene3d::Rgba};
+    use std::time::Instant;
+
+    #[test]
+    fn shared_surface_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
+        use pixelflow_graphics::render::{Frame, scene::compile_platform_packed};
+        let extent = [37, 11];
+        let time = Uniform::new(1.25);
+        let color = Rgba::from(psychedelic::channels(37, 11, time));
+        let mut program = compile_surface(&color, extent)?;
+        let (mut memory, pitch) = IoSurfaceMemory::new(37, 11, ColorSpace::Srgb);
+        let raw = memory.as_io_surface();
+        let cpu = compile_platform_packed(&color, extent);
+        let mut frame = Frame::<PlatformPixel>::new(37, 11);
+        pixelflow_graphics::render::scene::Scene::Packed(cpu.bind_with(&[], &cpu.block()))
+            .render(&mut frame, 1);
+        for _ in 0..2 {
+            (memory, _) = memory.render_metal(&mut program)?;
+            assert_eq!(raw, memory.as_io_surface());
+            let (rows, tail) = frame.as_slice().as_chunks::<37>();
+            assert!(tail.is_empty());
+            assert_eq!(rows.len(), 11);
+            assert!(pitch >= 37);
+            assert!(memory.len() >= rows.len() * pitch as usize);
+            for (actual, expected) in memory.chunks_exact(pitch as usize).zip(rows) {
+                for (a, b) in actual.iter().zip(expected) {
+                    assert!(
+                        a.0.to_le_bytes()
+                            .into_iter()
+                            .zip(b.0.to_le_bytes())
+                            .all(|(x, y)| x.abs_diff(y) <= 1)
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "release benchmark on a physical Metal device"]
+    fn surface_latency() -> Result<(), Box<dyn std::error::Error>> {
+        let time = Uniform::new(0.);
+        let color = Rgba::from(psychedelic::channels(1920, 1080, time));
+        let start = Instant::now();
+        let mut program = compile_surface(&color, [1920, 1080])?;
+        eprintln!("compile {:?}", start.elapsed());
+        let mut frames: std::collections::VecDeque<_> = (0..3)
+            .map(|_| IoSurfaceMemory::new(1920, 1080, ColorSpace::Srgb).0)
+            .collect();
+        let mut wall = Vec::new();
+        let mut gpu = Vec::new();
+        for i in 0..140 {
+            program.set(time, i as f32 / 60.)?;
+            let frame = frames.pop_front().expect("three frames");
+            let start = Instant::now();
+            let (frame, timing) = frame.render_metal(&mut program)?;
+            let elapsed = start.elapsed();
+            if i >= 20 {
+                wall.push(elapsed);
+                gpu.push(timing.execution);
+            }
+            frames.push_back(frame);
+        }
+        wall.sort_unstable();
+        gpu.sort_unstable();
+        eprintln!(
+            "surface gpu {:?} wall {:?} p95 {:?}",
+            gpu[60], wall[60], wall[113]
+        );
+        Ok(())
     }
 }

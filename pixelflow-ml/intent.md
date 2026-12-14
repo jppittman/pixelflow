@@ -8,10 +8,9 @@ does, compiled at a lattice's shape and collapsed. An experiment, not a layer
 of the renderer.
 
 ## Owns
-- The spherical-harmonic data: `SH_NORM`, `ShCoeffs<N>` with its
-  `[l*l + l + m]` index, `Sh2`. Scalar data, here because this crate is their
-  only consumer.
-- The feature maps (`FeatureMap`, `EluFeature`, `ShFeatureMap::<9>::project`),
+- Re-exports the real SH basis and coefficients from `pixelflow-core::harmonics`,
+  shared with `pixelflow-graphics::lighting`.
+- The feature maps (`FeatureMap`, `EluFeature`, `RandomFourierFeature`),
   the attention state (`HarmonicAttention`, `LinearAttention`) and the claim
   that linear attention is harmonic global illumination.
 

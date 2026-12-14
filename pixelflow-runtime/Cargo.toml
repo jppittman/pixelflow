@@ -70,6 +70,7 @@ pkg-config = "0.3"
 
 
 [features]
+metal = ["pixelflow-graphics/metal", "pixelflow-codegen/metal"]
 display_cocoa = []
 display_x11 = [
     "x11",
@@ -86,6 +87,7 @@ saturation-telemetry = ["pixelflow-core/saturation-telemetry"]
 default = []
 
 [dev-dependencies]
+pixelflow-compiler = { path = "../pixelflow-compiler" }
 anyhow = "1.0"
 env_logger = "0.11"
 

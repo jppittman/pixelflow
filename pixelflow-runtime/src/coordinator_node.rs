@@ -1,10 +1,9 @@
-//! The render coordinator's own green node: a second [`Node`](actor_scheduler::mealy::Node) on
-//! the vsync green-host thread.
+//! The render coordinator runs as a scheduled transducer on the green host.
 //!
 //! Step 5c of `docs/runtime/pixelflow-runtime-engine-mesh-migration.md` §8: [`RenderCoordinator`]
 //! (`render_coordinator.rs`) leaves `EngineCore` and runs here as a `Transducer`
 //! ([`CoordinatorCore`]) with its own `Wiring` ([`CoordinatorWiring`]) sending directly to the
-//! renderer, the driver, and vsync's telemetry lane. Render completions arrive straight from
+//! renderer and the platform driver. Render completions arrive straight from
 //! the renderer forwarder — no engine round-trip — while window grants, scene submissions, and
 //! the "try rendering again" nudge still arrive from the engine shell, which is the one relay
 //! this step leaves in place (`engine_core.rs`'s `coordinator` port).
@@ -40,7 +39,7 @@ use crate::platform::{PlatformMemory, PlatformPixel};
 use crate::render_coordinator::{Completed, RenderCoordinator, Step};
 use crate::vsync_actor::RenderedResponse;
 use actor_scheduler::mealy::{Flush, Transducer, Wiring, all, send_port};
-use actor_scheduler::{ActorHandle, GreenSender, HandlerError, Message};
+use actor_scheduler::{ActorHandle, HandlerError, Message};
 use pixelflow_graphics::render::renderer::{RenderRequest, RenderResponse, RendererHandle};
 use std::time::{Duration, Instant};
 
@@ -53,7 +52,7 @@ use std::time::{Duration, Instant};
 use pixelflow_graphics::render::scene::Scene;
 
 /// Frame counter logging cadence — moved verbatim from the old `EngineCore` copy: the telemetry
-/// edge (`rendered`, below) is a coordinator → vsync edge now, so the counter that stamps it
+/// edge (`rendered`, below) is a coordinator → platform edge now, so the counter that stamps it
 /// lives with the coordinator (§7.3 of the migration doc).
 const LOG_FRAME_INTERVAL: u64 = 60;
 
@@ -67,6 +66,8 @@ pub(crate) enum CoordinatorData {
     Submit(Scene),
     /// The driver granted the buffer this coordinator asked for.
     Granted(Window),
+    /// The driver replaced its pool. Retire incompatible loans.
+    Resized([u32; 2]),
     /// Re-drive the pull protocol with nothing new to offer: retries a request lost in transit,
     /// or is the first chance to render after a window appears or resizes.
     Advance,
@@ -77,13 +78,14 @@ impl std::fmt::Debug for CoordinatorData {
         match self {
             Self::Submit(_) => f.write_str("Submit(<scene>)"),
             Self::Granted(window) => f.debug_tuple("Granted").field(window).finish(),
+            Self::Resized(extent) => f.debug_tuple("Resized").field(extent).finish(),
             Self::Advance => f.write_str("Advance"),
         }
     }
 }
 
 /// One optional slot per downstream edge. `Default` (all `None`/`false`) is the silent step —
-/// most inputs move state without telling any peer, exactly as `EngineOut`/`VsyncCoreOut`.
+/// most inputs move state without telling any peer, exactly as `EngineOut`/`RenderCoreOut`.
 #[derive(Default)]
 pub(crate) struct CoordinatorOut {
     /// → the renderer. Credit(1) bounds this edge below the reply ring's capacity, so it
@@ -96,15 +98,12 @@ pub(crate) struct CoordinatorOut {
     /// besides a non-stale render completion (migration doc §9.2), so this and the render
     /// completion are the two edges that must never drop it.
     pub(crate) present: Option<Window>,
-    /// → vsync's data lane (FPS telemetry). Parks like every other port (§9.2 revised): the
-    /// ring holds 128 samples, one per presented frame, so a full ring means the vsync node
-    /// hasn't run in roughly two seconds — a wedged node, not a transient — and parking makes
-    /// that visible instead of silently skewing the FPS number forever.
+    /// Render completion sample for platform pacing statistics.
     pub(crate) rendered: Option<RenderedResponse>,
 }
 
 /// Owns the render coordinator plus the one piece of state that used to live on `EngineCore`:
-/// the frame counter, because its only consumer — FPS telemetry — is a coordinator → vsync edge
+/// the frame counter, because its only consumer — FPS telemetry — is a coordinator → platform edge
 /// now (§7.3 of the migration doc).
 pub(crate) struct CoordinatorCore {
     render: RenderCoordinator,
@@ -165,24 +164,46 @@ impl CoordinatorCore {
     }
 }
 
+pub(crate) enum CoordinatorInput {
+    Command(CoordinatorData),
+    Completed(RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>),
+}
+pub(crate) fn coordinator_routes() -> actor_scheduler::mealy::Routes<
+    std::convert::Infallible,
+    RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>,
+    CoordinatorData,
+    CoordinatorInput,
+> {
+    actor_scheduler::mealy::Routes {
+        control: |never| match never {},
+        management: CoordinatorInput::Completed,
+        data: CoordinatorInput::Command,
+    }
+}
 impl Transducer for CoordinatorCore {
-    type Control = std::convert::Infallible;
-    type Management = RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>;
-    type Data = CoordinatorData;
-    type Out = CoordinatorOut;
-
-    fn step_data(&mut self, data: CoordinatorData) -> Result<CoordinatorOut, HandlerError> {
+    type Input = CoordinatorInput;
+    type Output = CoordinatorOut;
+    fn step(&mut self, input: Self::Input) -> Result<Self::Output, HandlerError> {
+        match input {
+            CoordinatorInput::Command(msg) => self.data(msg),
+            CoordinatorInput::Completed(msg) => self.management(msg),
+        }
+    }
+}
+impl CoordinatorCore {
+    fn data(&mut self, data: CoordinatorData) -> Result<CoordinatorOut, HandlerError> {
         let mut out = CoordinatorOut::default();
         let step = match data {
             CoordinatorData::Submit(scene) => self.render.submit(scene),
             CoordinatorData::Granted(window) => self.render.granted(window),
+            CoordinatorData::Resized(extent) => self.render.resized(extent),
             CoordinatorData::Advance => self.render.advance(),
         };
         self.route(step, &mut out);
         Ok(out)
     }
 
-    fn step_management(
+    fn management(
         &mut self,
         response: RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>,
     ) -> Result<CoordinatorOut, HandlerError> {
@@ -203,11 +224,10 @@ impl Transducer for CoordinatorCore {
 }
 
 /// Where a coordinator step's output goes: the renderer, the driver (present + window
-/// requests), and vsync's telemetry lane. Template: `VsyncWiring` (`vsync_actor.rs`).
+/// requests and render samples).
 pub(crate) struct CoordinatorWiring {
     pub(crate) renderer: RendererHandle<PlatformPixel, WindowMeta, PlatformMemory>,
     pub(crate) driver: ActorHandle<DisplayData, DisplayControl, DisplayMgmt>,
-    pub(crate) vsync: GreenSender<RenderedResponse>,
 }
 
 impl Wiring for CoordinatorWiring {
@@ -245,11 +265,14 @@ impl Wiring for CoordinatorWiring {
         let request_window_flush = send_port(&mut request_window_msg, &self.driver);
         out.request_window = request_window_msg.is_some();
 
-        // Telemetry parks like every other port now (§9.2 revised): the ring holds 128 samples,
-        // one per presented frame, so a full ring means the vsync node hasn't run in roughly two
-        // seconds — a wedged node, not a transient — and parking makes that visible instead of
-        // silently skewing the FPS number forever.
-        let rendered_flush = send_port(&mut out.rendered, &self.vsync);
+        let mut sample = out
+            .rendered
+            .take()
+            .map(|r| Message::Control(DisplayControl::Rendered(r)));
+        let rendered_flush = send_port(&mut sample, &self.driver);
+        if let Some(Message::Control(DisplayControl::Rendered(r))) = sample {
+            out.rendered = Some(r);
+        }
 
         all([
             render_flush,
@@ -302,14 +325,20 @@ mod tests {
     #[test]
     fn a_granted_window_turns_a_submitted_scene_into_a_render_port() {
         let mut core = CoordinatorCore::new();
-        let out = core.step_data(CoordinatorData::Submit(manifold())).unwrap();
+        let out = core
+            .step(CoordinatorInput::Command(CoordinatorData::Submit(
+                manifold(),
+            )))
+            .unwrap();
         assert!(
             out.request_window,
             "a scene with no buffer in hand must ask for one"
         );
 
         let out = core
-            .step_data(CoordinatorData::Granted(one_to_one_window()))
+            .step(CoordinatorInput::Command(CoordinatorData::Granted(
+                one_to_one_window(),
+            )))
             .unwrap();
         assert!(
             out.render.is_some(),
@@ -324,18 +353,23 @@ mod tests {
     #[test]
     fn render_complete_with_a_presentable_frame_emits_present_and_vsync_telemetry() {
         let mut core = CoordinatorCore::new();
-        core.step_data(CoordinatorData::Submit(manifold())).unwrap();
+        core.step(CoordinatorInput::Command(CoordinatorData::Submit(
+            manifold(),
+        )))
+        .unwrap();
         let out = core
-            .step_data(CoordinatorData::Granted(one_to_one_window()))
+            .step(CoordinatorInput::Command(CoordinatorData::Granted(
+                one_to_one_window(),
+            )))
             .unwrap();
         let request = out.render.expect("expected a render request");
 
         let out = core
-            .step_management(RenderResponse {
+            .step(CoordinatorInput::Completed(RenderResponse {
                 frame: request.frame,
                 render_time: Some(Duration::from_millis(1)),
                 meta: request.meta,
-            })
+            }))
             .unwrap();
 
         assert!(out.present.is_some(), "a drawn frame must be presented");
@@ -353,18 +387,23 @@ mod tests {
         let mut core = CoordinatorCore::new();
 
         for expected in 1..=3u64 {
-            core.step_data(CoordinatorData::Submit(manifold())).unwrap();
+            core.step(CoordinatorInput::Command(CoordinatorData::Submit(
+                manifold(),
+            )))
+            .unwrap();
             let out = core
-                .step_data(CoordinatorData::Granted(one_to_one_window()))
+                .step(CoordinatorInput::Command(CoordinatorData::Granted(
+                    one_to_one_window(),
+                )))
                 .unwrap();
             let request = out.render.expect("expected a render request");
 
             let out = core
-                .step_management(RenderResponse {
+                .step(CoordinatorInput::Completed(RenderResponse {
                     frame: request.frame,
                     render_time: Some(Duration::from_millis(1)),
                     meta: request.meta,
-                })
+                }))
                 .unwrap();
 
             let rendered = out.rendered.expect("a drawn frame reports telemetry");
@@ -388,10 +427,18 @@ mod tests {
     #[test]
     fn a_request_window_step_latches_immediately_on_emission() {
         let mut core = CoordinatorCore::new();
-        let out = core.step_data(CoordinatorData::Submit(manifold())).unwrap();
+        let out = core
+            .step(CoordinatorInput::Command(CoordinatorData::Submit(
+                manifold(),
+            )))
+            .unwrap();
         assert!(out.request_window);
 
-        let out = core.step_data(CoordinatorData::Submit(manifold())).unwrap();
+        let out = core
+            .step(CoordinatorInput::Command(CoordinatorData::Submit(
+                manifold(),
+            )))
+            .unwrap();
         assert!(
             !out.request_window,
             "the latch must already be set from the first ask"
@@ -544,9 +591,6 @@ mod node_tests {
         render_spy: RendererSpy,
         driver_sched: ActorScheduler<DisplayData, DisplayControl, DisplayMgmt>,
         driver_spy: DriverSpy,
-        /// Never asserted on: these tests are not about FPS telemetry. Held only so the
-        /// coordinator's sends have somewhere to land.
-        _vsync_rx: SpscReceiver<RenderedResponse>,
         /// Renders the renderer has been asked for and not yet answered, oldest first.
         in_flight: VecDeque<WindowMeta>,
         request_log: Vec<Size>,
@@ -557,34 +601,20 @@ mod node_tests {
             let (driver, driver_sched) = ActorScheduler::new(LANE_BURST, LANE_BUFFER);
             let (renderer, render_sched) = ActorScheduler::new(LANE_BURST, LANE_BUFFER);
 
-            // A `Waker` with nobody listening is harmless, so a throwaway scheduler dropped
-            // immediately after minting one is enough — the plain channel below never needs a
-            // real host to wake.
-            let waker = {
-                let (handle, _sched) =
-                    ActorScheduler::<Infallible, Infallible, Infallible>::new(1, 1);
-                handle.waker()
-            };
-            let (vsync_tx, vsync_rx) = spsc_channel::<RenderedResponse>(8);
-            let vsync = GreenSender::new(vsync_tx, waker);
-
             let (data_tx, data_rx) = spsc_channel::<CoordinatorData>(64);
             let (mgmt_tx, mgmt_rx) =
                 spsc_channel::<RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>>(64);
 
-            let node = Node::new_with_lanes(
+            let node = Node::routed(
                 CoordinatorCore::new(),
                 Lanes {
                     control: NoLane::new(),
                     management: mgmt_rx,
                     data: data_rx,
                 },
-                CoordinatorWiring {
-                    renderer,
-                    driver,
-                    vsync,
-                },
+                CoordinatorWiring { renderer, driver },
                 SchedulerParams::DEFAULT,
+                coordinator_routes(),
             );
 
             Self {
@@ -595,7 +625,7 @@ mod node_tests {
                 render_spy: RendererSpy::default(),
                 driver_sched,
                 driver_spy: DriverSpy::default(),
-                _vsync_rx: vsync_rx,
+
                 in_flight: VecDeque::new(),
                 request_log: Vec::new(),
             }

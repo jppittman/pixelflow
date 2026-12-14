@@ -49,7 +49,10 @@ mod every_advertised_method_compiles {
         let name = Ident::new(method, Span::call_site());
         let args = vec![quote!(X); arg_count];
         let on = |receiver: proc_macro2::TokenStream| {
-            let body = quote! { || #receiver.#name(#(#args),*) };
+            let body = match method {
+                "trunc_to_int" => quote! { pub fn Word() -> u32 { #receiver.#name(#(#args),*) } },
+                _ => quote! { || #receiver.#name(#(#args),*) },
+            };
             let mut kernel_optimizer;
             let mut raw_optimizer;
             let optimizer: &mut dyn Optimize = match which {

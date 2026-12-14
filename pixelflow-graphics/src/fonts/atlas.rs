@@ -185,7 +185,7 @@ impl GlyphAtlas {
                     &Kernel::x().add(&Kernel::constant(PIXEL_CENTER)),
                     &Kernel::y().add(&Kernel::constant(PIXEL_CENTER)),
                 );
-                let lattice = Lattice { extent: [n, n] };
+                let lattice = Lattice::new([n, n]);
                 // `glyph.kernel()` declares the piece table `glyph` built as
                 // a slot (S1a), so a bare `Lattice::bake` (which binds
                 // nothing itself) would panic on it — `Glyph::bake` goes
