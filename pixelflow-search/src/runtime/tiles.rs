@@ -2,8 +2,10 @@
 //! problem supplies every inner lattice. Quotient identities hold only on
 //! that lattice and are never unioned into the common graph.
 
+mod applications;
 use super::{Frozen, Vocabulary, insert, runtime_optimizer};
 use crate::egraph::CostModel;
+pub use applications::{ApplicationPlan, applications};
 use pixelflow_ir::{
     ExprArena, ExprId, ExprNode, LatticeShape, Lit, OpKind,
     arena::{UniformDecl, UniformIdentity},
@@ -74,6 +76,16 @@ fn lower(a: &ExprArena, root: ExprId, extent: [u32; 2], tile: [u32; 2]) -> TileP
         cuts.push((id, index));
     }
     let root = arena.splice_replacing(a, root, &cuts);
+    score(arena, root, extent, tile, axes)
+}
+
+fn score(
+    arena: ExprArena,
+    root: ExprId,
+    extent: [u32; 2],
+    tile: [u32; 2],
+    axes: Vec<usize>,
+) -> TilePlan {
     let var = compute_arena_variance(&arena);
     let shape = LatticeShape::new(tile);
     let costs = CostModel::latency_prior();

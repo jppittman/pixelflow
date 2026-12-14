@@ -334,7 +334,13 @@ impl CellGridShape {
         let buffers = CellGridBuffers::mint();
         let slots = CellGridSlots::mint();
         CellGridKernels {
-            channels: grid_channels(self, buffers, &slots, |slot| slot.kernel()),
+            channels: grid_channels(
+                self,
+                buffers,
+                &slots,
+                |slot| slot.kernel(),
+                core::convert::identity,
+            ),
             buffers,
             slots,
         }
@@ -344,6 +350,20 @@ impl CellGridShape {
     /// Panics on invalid shape or metrics.
     #[must_use]
     pub fn specialized_channels(&self, metrics: CellGridMetrics) -> CellGridKernels<()> {
+        self.channels_with(metrics, core::convert::identity)
+    }
+
+    /// Keep cell reads as applications to logical coordinates for schedule search.
+    #[must_use]
+    pub fn named_channels(&self, metrics: CellGridMetrics) -> CellGridKernels<()> {
+        self.channels_with(metrics, |field| field.by_ref())
+    }
+
+    fn channels_with(
+        &self,
+        metrics: CellGridMetrics,
+        stage: fn(Kernel) -> Kernel,
+    ) -> CellGridKernels<()> {
         assert_compilable(self);
         metrics.assert_writable();
         let buffers = CellGridBuffers::mint();
@@ -356,7 +376,7 @@ impl CellGridShape {
             tile_h: metrics.tile_h as f32,
         };
         CellGridKernels {
-            channels: grid_channels(self, buffers, &values, Kernel::constant),
+            channels: grid_channels(self, buffers, &values, Kernel::constant, stage),
             buffers,
             slots: (),
         }
@@ -440,6 +460,7 @@ fn grid_channels<T: Copy>(
     bufs: CellGridBuffers,
     slots: &CellGridSlots<T>,
     metric: impl Fn(T) -> Kernel,
+    stage: fn(Kernel) -> Kernel,
 ) -> [Kernel; 4] {
     let k = Kernel::constant;
     // Exact division matters at floor boundaries. The reciprocals
@@ -459,14 +480,14 @@ fn grid_channels<T: Copy>(
     // grid's own index range is the frame's business: a query outside it
     // would read the border cell rather than the background, so nothing asks.
     let cells = DiscreteManifold::kernel_for(bufs.cells, shape.cells_row_width(), shape.rows);
-    let cx = col.mul(&k(CELL_STRIDE as f32));
+    let cx = Kernel::x().mul(&k(CELL_STRIDE as f32));
     let field = |offset: usize| {
         let idx = if offset == 0 {
             cx.clone()
         } else {
             cx.add(&k(offset as f32))
         };
-        cells.at(&idx, &row)
+        stage(cells.at(&idx, Kernel::y())).at(&col, &row)
     };
     let u0 = field(0);
     let v0 = field(1);

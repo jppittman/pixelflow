@@ -154,8 +154,9 @@ contains no tile-local equalities. The inner DP sees the smaller extent,
 but it cannot yet exploit the quotient proof when choosing algebra. The
 outer score omits call overhead, SIMD tails, memory locality and worker costs.
 
-Run the [terminal measurement](../core-term/src/terminal_app/tile_bench.rs)
+The original flat experiment is in `e5a20034`. Run the [terminal measurement](../core-term/src/terminal_app/tile_bench.rs)
 with `cargo test --release -p core-term --lib terminal_tile_search -- --ignored --nocapture`.
+The current version exercises application search as described below.
 It uses actual terminal cells and atlas data, verifies all 1,920,000 packed
 pixels per schedule against the shipping renderer, then rotates the order
 over 40 frames per schedule. Medians in milliseconds on the development Mac
@@ -175,6 +176,37 @@ worker bands, splitting tall tiles at band boundaries. Production uses
 dynamic stripe assignment. Both measurements exclude scene building and
 presentation. The experiment needs complete tiles, exact pixel centers and
 fixed inputs apart from buffers. The shipping renderer is unchanged.
+
+### Inlining during extraction
+
+The [application experiment](../pixelflow-search/src/runtime/tiles/applications.rs)
+starts with a named, buffer-backed function for each cell channel. Its two
+arguments are logical coordinates. It checks the values of these arguments
+at pixel centers before choosing any algebra. It currently recognizes
+complete, equal-width runs whose values are the integer tile indices.
+
+For every application, the caller graph unions a reference to the closed
+composite with its expansion. This equality holds for every schedule. There
+is one caller saturation. Each schedule gets a private copy of the frozen
+graph with projected reference variance. Child kernels use the runtime's
+separate saturation cache. Within this search, a table keyed by child,
+tile and argument dependencies holds the selected body, its projected
+variance and its estimated work. The estimate charges for the arguments
+and the child. It can overcount shared argument work at decision time.
+Ranking the linked DAG counts shared nodes once.
+
+Holding a reference postpones expansion until linking. It does not emit
+a machine call. The search currently accepts one level of two-coordinate
+applications with static geometry. Both alternatives consume graph space,
+even when a large child would be better left opaque. General N-ary calls,
+nested scheduling and a persistent cache of child prices remain open.
+
+On the same terminal workload, extraction inlined all ten reads for the
+frame and 2000×16 strips, and retained all ten for 10×960 strips and 10×16
+cells. It picked cells. The measured search took 8.85 ms before native
+emission. Shipping versus cells took 14.77 versus 7.63 ms with one worker
+and 1.72 versus 1.19 ms with twelve. These timings compare traversals,
+not the incremental effect of inlining alone.
 
 ## Three different jobs for learning
 

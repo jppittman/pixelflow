@@ -4,7 +4,7 @@ use crate::ansi::{AnsiCommand, commands::CsiCommand};
 use pixelflow_codegen::emit::{CompiledKernel, compile};
 use pixelflow_graphics::render::{Frame, Pixel, color::PlatformPixel, packed::packed_kernel};
 use pixelflow_ir::{LatticeShape, OpKind, variance::compute_arena_variance};
-use pixelflow_search::runtime::tiles::{TilePlan, discover};
+use pixelflow_search::runtime::tiles::{TilePlan, applications};
 use std::time::Instant;
 
 const COLS: usize = 200;
@@ -98,7 +98,7 @@ fn terminal_tile_search() {
         atlas_width: app.atlas.width() as u32,
         atlas_height: app.atlas.height() as u32,
     };
-    let kernels = shape.specialized_channels(CellGridMetrics {
+    let kernels = shape.named_channels(CellGridMetrics {
         scale: app.density,
         cell_w: cw as f32,
         cell_h: ch as f32,
@@ -112,11 +112,28 @@ fn terminal_tile_search() {
     );
     let (a, root) = kernel.parts();
     let start = Instant::now();
-    let plans = discover(a, root, extent);
+    let alternatives = applications(a, root, extent);
+    let elapsed = start.elapsed();
+    let plans: Vec<_> = alternatives
+        .into_iter()
+        .map(|choice| {
+            if choice.plan.tile == extent {
+                assert_eq!(choice.held, 0);
+            }
+            if choice.plan.tile == [cw as u32, ch as u32] {
+                assert_eq!(choice.held, 10);
+            }
+            eprintln!(
+                "{:?} retained {}/{} calls",
+                choice.plan.tile, choice.held, choice.calls
+            );
+            choice.plan
+        })
+        .collect();
     eprintln!(
-        "one saturation + {} extractions {:?}, prior winner {:?}",
+        "application search {} schedules {:?}, prior winner {:?}",
         plans.len(),
-        start.elapsed(),
+        elapsed,
         plans.iter().min_by_key(|p| p.cost).unwrap().tile
     );
     for plan in &plans {
