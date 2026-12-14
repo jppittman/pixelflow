@@ -109,6 +109,7 @@
 //! `PIXELFLOW_SATURATION_TELEMETRY=/path/to/log.jsonl cargo run --features saturation-telemetry`,
 //! or leave it unset to see records on stderr.
 
+pub mod tiles;
 use crate::egraph::and_or::Frozen;
 use crate::egraph::{
     Declined, FrozenGraph, Optimizer, OptimizerStats, RuleSet, SaturationKey, Vocabulary, insert,

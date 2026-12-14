@@ -985,6 +985,9 @@ struct TerminalAppParamsRegistered {
 }
 
 #[cfg(test)]
+mod tile_bench;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::io::event_monitor_actor::WriterManagement;

@@ -137,6 +137,45 @@ three experiments that can be evaluated independently.
    separates CPU wall time, Metal wall time and GPU execution. It measures
    neither presented frame rate nor energy consumption.
 
+## Extracting alternative traversals
+
+**Experiment, 2026-12-14.** [Tile search](../pixelflow-search/src/runtime/tiles.rs)
+saturates a flat pointwise kernel once and freezes the extraction problem.
+The full-frame extraction suggests axis periods from `floor(axis * k)`.
+For a proposed period `d`, every pixel center along that axis must give
+the exact bits of the integer quotient `i / d`, and `d` must divide the extent.
+This check rejects rounded reciprocals that drift across a boundary.
+
+Each candidate reuses that graph and runs ordinary extraction priced for its
+inner extent. Then the experiment substitutes the proved quotients with
+outer tile indices, recomputes variance and ranks the resulting DAGs by
+latency prior times evaluation counts across all tiles. The common graph
+contains no tile-local equalities. The inner DP sees the smaller extent,
+but it cannot yet exploit the quotient proof when choosing algebra. The
+outer score omits call overhead, SIMD tails, memory locality and worker costs.
+
+Run the [terminal measurement](../core-term/src/terminal_app/tile_bench.rs)
+with `cargo test --release -p core-term --lib terminal_tile_search -- --ignored --nocapture`.
+It uses actual terminal cells and atlas data, verifies all 1,920,000 packed
+pixels per schedule against the shipping renderer, then rotates the order
+over 40 frames per schedule. Medians in milliseconds on the development Mac
+with a 200×60 terminal at 1× density were
+
+| Traversal | 1 worker | 12 workers | Placement of ten cell gathers |
+|---|---:|---:|---|
+| Shipping renderer | 14.78 | 1.74 | Pixel |
+| Full frame | 14.51 | 2.19 | Pixel |
+| 2000×16 | 14.61 | 2.18 | Pixel |
+| 10×960 | 8.63 | 1.35 | Row within strip |
+| 10×16 | 7.07 | 1.15 | Tile |
+
+The prior chose 10×16. Discovery and four extractions took 6.88 ms before
+native emission. The experimental driver divides the frame into equal
+worker bands, splitting tall tiles at band boundaries. Production uses
+dynamic stripe assignment. Both measurements exclude scene building and
+presentation. The experiment needs complete tiles, exact pixel centers and
+fixed inputs apart from buffers. The shipping renderer is unchanged.
+
 ## Three different jobs for learning
 
 The production baseline uses a deterministic rewrite sweep and a static
