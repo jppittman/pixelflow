@@ -67,9 +67,8 @@ pixelflow-graphics/src/fonts/loader.rs	#[cfg(windows)]	mmap: MmapInner,
 pixelflow-graphics/src/fonts/loader.rs	#[cfg(windows)]	struct MmapInner {
 pixelflow-graphics/src/fonts/loader.rs	#[cfg(windows)]	unsafe impl Send for MmapInner {}
 pixelflow-graphics/src/fonts/loader.rs	#[cfg(windows)]	unsafe impl Sync for MmapInner {}
+pixelflow-graphics/src/render/color.rs	#[cfg(any(target_os = "linux", target_os = "macos"))]	pub type PlatformPixel = Bgra8;
 pixelflow-graphics/src/render/color.rs	#[cfg(not(any(target_os = "macos", target_os = "linux")))]	pub type PlatformPixel = Rgba8;
-pixelflow-graphics/src/render/color.rs	#[cfg(target_os = "linux")]	pub type PlatformPixel = Bgra8;
-pixelflow-graphics/src/render/color.rs	#[cfg(target_os = "macos")]	pub type PlatformPixel = Rgba8;
 pixelflow-graphics/src/render/scene.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	CellGrid(CellGridPackedFrame),
 pixelflow-graphics/src/render/scene.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	Packed(PackedFrame),
 pixelflow-graphics/src/render/scene.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	Self::CellGrid(_) => f.debug_tuple("Scene::CellGrid").finish(),

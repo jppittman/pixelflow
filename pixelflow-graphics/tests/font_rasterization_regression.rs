@@ -82,8 +82,8 @@ fn regression_glyph_ascent_offset() {
     // `text` is convention-agnostic; land on pixel centers as a contramap.
     let glyph = text(&font, "A", 100.0);
     let kernel = glyph.kernel().at(
-        &Kernel::x().add(&Kernel::constant(0.5)),
-        &Kernel::y().add(&Kernel::constant(0.5)),
+        Kernel::x().add(&Kernel::constant(0.5)),
+        Kernel::y().add(&Kernel::constant(0.5)),
     );
 
     let (width, height) = (80u32, 120u32);
@@ -112,8 +112,8 @@ fn regression_text_rendering_pipeline() {
     // `text` is convention-agnostic; land on pixel centers as a contramap.
     let glyph = text(&font, "HELLO", 20.0);
     let kernel = glyph.kernel().at(
-        &Kernel::x().add(&Kernel::constant(0.5)),
-        &Kernel::y().add(&Kernel::constant(0.5)),
+        Kernel::x().add(&Kernel::constant(0.5)),
+        Kernel::y().add(&Kernel::constant(0.5)),
     );
 
     let (width, height) = (100u32, 30u32);

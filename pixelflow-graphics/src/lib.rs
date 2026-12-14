@@ -48,7 +48,9 @@
 //! [`render::scene::compile_cell_grid_for`] is the terminal's: a shape that
 //! denotes four channel kernels over a cell buffer and a coverage atlas, with
 //! the grid's metric arriving per frame as a block of uniforms.
-//! [`scene3d`] is analytic 3D: `Ray::through_screen`, `Sphere::hit`,
+//! [`scene3d::Rgba`] composes continuous materials and whole-color choices.
+//! [`sdf::Point`] groups antialiased hits with conservative support.
+//! [`scene3d`] also supplies analytic 3D geometry including `Ray::through_screen`, `Sphere::hit`,
 //! `Hit::select`, `checker`, `sky` — plain functions producing `Kernel`s,
 //! every derivative from `Kernel::dx()`/`dy()`.
 //!
@@ -56,15 +58,17 @@
 //!
 //! | Type | Layout | Usage |
 //! |------|--------|-------|
-//! | [`Rgba8`] | `[R, G, B, A]` | macOS Cocoa, Web |
-//! | [`Bgra8`] | `[B, G, R, A]` | Linux X11 |
+//! | [`Rgba8`] | `[R, G, B, A]` | Web |
+//! | [`Bgra8`] | `[B, G, R, A]` | Linux X11, macOS `IOSurface` |
 //!
 //! [`PlatformPixel`] is this platform's choice, and the single statement of
 //! which byte order every packed kernel here packs for.
 
 pub mod fonts;
+pub mod lighting;
 pub mod render;
 pub mod scene3d;
+pub mod sdf;
 #[cfg(test)]
 mod test_support;
 
@@ -73,7 +77,6 @@ pub use fonts::{CachedGlyph, CachedText, Font, GlyphCache};
 
 // Re-export render
 pub use render::color::{
-    AttrFlags, Bgra8, CocoaPixel, Color, NamedColor, Pixel, PlatformPixel, Rgba8, WebPixel,
-    X11Pixel,
+    AttrFlags, Bgra8, Color, NamedColor, Pixel, PlatformPixel, Rgba8, WebPixel, X11Pixel,
 };
 pub use render::frame::Frame;

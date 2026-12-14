@@ -57,10 +57,7 @@ fn the_target_engine_mesh_is_a_dag() {
 
     let driver = topo.actor("driver");
     let engine = topo.actor("engine");
-    // Every edge vsync participates in is annotated rather than declared (see the module doc's
-    // note on `droppable_edge`'s removal), so its `ActorId` binding is otherwise unused — the
-    // node still has to exist for `order.len() == 5` below to mean what it says.
-    let _vsync = topo.actor("vsync");
+    // Pacing and buffer ownership are inline children of the driver.
     let rasterizer = topo.actor("rasterizer");
     let app = topo.actor("app");
 
@@ -95,7 +92,7 @@ fn the_target_engine_mesh_is_a_dag() {
     // vsync-tick -> RequestFrame relay: unchanged, still routed through engine. Out of scope
     // for this slice (§7.4's remaining-work note).
     //
-    // vsync -> engine: tick (Credit-gated), engine -> app: RequestFrame (Credit-gated) — not
+    // driver -> engine: tick (Credit-gated), engine -> app: RequestFrame (Credit-gated) — not
     // declared to `Topology`; safety is `Credit` bounding outstanding requests below the reply
     // ring's capacity (§3.2), which the graph check cannot see and was never actually asked to.
 
@@ -121,7 +118,7 @@ fn the_target_engine_mesh_is_a_dag() {
     // only be retried if another manifold happened to arrive, and the app may legitimately send
     // nothing for many frames. Genuinely losable: the next tick is the retry.
     //
-    // vsync -> rasterizer: tick — drives request retries. Not declared to `Topology`.
+    // driver -> engine -> rasterizer: tick — drives request retries. Not declared to `Topology`.
 
     // Requests ride the Management lane, `Present` the Data lane — deliberately different rings
     // (§8, "Known-unsettled"). Both are rasterizer -> driver, so sharing one inbox would let queued retries fill
@@ -139,19 +136,15 @@ fn the_target_engine_mesh_is_a_dag() {
     // cycle.
     topo.blocking_edge(app, rasterizer); // manifold submission
 
-    // rasterizer -> driver: Present (unreachable: can't present unheld), rasterizer -> vsync:
-    // RenderedResponse (FPS telemetry only), app -> vsync: ReturnToken — previously an
-    // engine->vsync Control-lane send this proof never modeled separately, modeled here now that
-    // it travels a new edge anyway. None declared to `Topology`: their safety arguments (buffer
-    // ownership; "losing a sample skews a number, not correctness") live in the code and this
-    // comment, not in a graph the DAG checker walks.
+    // Present is bounded by buffer ownership. The engine returns pacing credit
+    // to the driver on submission or skip. Both fit the existing driver lanes.
 
     let order = topo.validate().expect(
         "each declared blocking edge (driver -> engine, app -> rasterizer) has no return path \
          declared alongside it, so this must be a DAG — if it isn't, an edge above needs \
          reclassifying before any live actor is converted",
     );
-    assert_eq!(order.len(), 5);
+    assert_eq!(order.len(), 4);
 }
 
 /// The same mistake `regressed_aggregate_framing_is_cyclic` records, in the shape someone

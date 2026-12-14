@@ -91,29 +91,51 @@ let scheduler = builder.build();
 `troupe!` builds statically declared actor groups on top of this layer. It creates the actor
 directory and dedicated SPSC handles at startup; it is not a dynamic actor registry.
 
-## Hosted Mealy transducers
+## Composing transducers
 
-The green layer represents an actor as a typed state machine:
+A machine consumes one input per step. Its caller chooses the order of observations.
 
 ```rust
 pub trait Transducer {
-    type Control;
-    type Management;
-    type Data;
-    type Out: Default;
-
-    fn step_data(&mut self, msg: Self::Data) -> Result<Self::Out, HandlerError>;
+    type Input;
+    type Output;
+    fn step(&mut self, input: Self::Input) -> Result<Self::Output, HandlerError>;
+    // Provided methods include then and on_some.
 }
 ```
+
+`a.then(b)` moves each result of `a` directly into `b`. Both machines retain state.
+An error stops the step without rolling back earlier state changes. When `a` emits
+`Option<B::Input>`, use `a.then(b.on_some())` to leave `b` untouched on `None`.
+The [Foldlight example](../pixelflow-runtime/examples/foldlight.rs) uses this to
+advance gameplay on input events and draw only on frame requests.
+
+### Migrating a lane-based machine
+
+1. Define one domain input type. An enum works for multiple kinds of observation.
+2. Replace `step_data`, `step_control`, and `step_management` with one `step`.
+   Rename the associated `Out` type to `Output`. It no longer requires `Default`.
+3. For one inbox use `Node::new`. For multiple inboxes pass `Routes` to
+   `Node::routed` or `ActorBuilder::build_routed_thread`. Each route is a constructor
+   from a lane message to the machine's input. If the machine consumes explicit
+   `Lane` variants, use `new_with_lanes` or `build_dedicated_thread`.
+4. Install optional continuation extraction with `with_continuation` and native
+   polling with `with_os`. Only a dedicated driver polls the OS.
+
+A synchronous composition has one delivery boundary. Intermediate values have no
+queue, independent priority, or retry of their own. Keep separate nodes when those
+properties matter. Reordering inputs can change a stateful machine's behavior.
+
+### Scheduled delivery
 
 A `Node` owns a `Transducer`, its inbox lanes, typed output `Wiring`, and at most one pending
 output word. `Node::poll()` performs at most one transition. It always retries a blocked
 outbox before consuming another input, so downstream backpressure stops the producer without
 suspending a partially executed handler.
 
-The `ports!` macro generates an output word and matching wiring. Ports are blocking by
-default; `[drop]` ports deliberately discard on a full target, and one `[self]` port may carry
-a continuation without entering a queue.
+The `ports!` macro generates an output word and matching wiring. A full downstream port
+parks the output. One `[self]` port may carry a continuation without entering a queue.
+Pass its generated extractor to `with_continuation`.
 
 ```rust
 use actor_scheduler::ports;
@@ -124,19 +146,18 @@ struct ParserInput;
 ports! {
     Parser {
         render: RenderCommand,
-        write: Vec<u8> [drop],
+        write: Vec<u8>,
         continue_parse: ParserInput [self],
     }
 }
 ```
 
 `Topology` validates the static graph before it runs. A cycle made entirely of blocking edges
-is rejected; a cycle closed by a droppable edge or continuation cannot park every participant
-on a full queue.
+is rejected. A self-continuation has a reserved slot and cannot block.
 
 ## Host: green actors on the existing runtime
 
-`Host` is an ordinary dedicated-thread `Actor` whose `park` method sweeps owned `Node`s. There
+`Host` is an ordinary dedicated-thread `Actor` whose `handle_os` method sweeps owned `Node`s. There
 is no second thread pool or coroutine runtime:
 
 ```text
@@ -194,7 +215,7 @@ cargo bench -p actor-scheduler --bench bench_optimize
 
 - Register dedicated-thread producers during initialization.
 - Keep hosted topology static while a host is running.
-- Treat a droppable port as a semantic declaration that stale output may be lost.
+- Apply coalescing policy before a machine emits a value for delivery.
 - Keep transition handlers run-to-completion; suspension state belongs in the outbox.
 - Validate cyclic backpressure at topology construction rather than discovering deadlock at
   runtime.

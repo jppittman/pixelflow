@@ -662,11 +662,21 @@ mod tests {
         // The round trip still has to hold.
         let mut round_trip = GraphAccumulator::new();
         round_trip.add_edge(&emb, OpKind::Add, OpKind::Mul);
+        let added = round_trip.values;
         round_trip.remove_edge(&emb, OpKind::Add, OpKind::Mul);
-        assert_eq!(
-            round_trip.values, [0.0f32; GRAPH_ACC_DIM],
-            "add_edge then remove_edge must return to zero"
-        );
+        // A fused subtraction can expose the rounding error of the stored
+        // product. Only the binding coordinates involve a multiplication.
+        for (i, (residual, product)) in round_trip.values.iter().zip(added).enumerate() {
+            let bound = if (2 * K..3 * K).contains(&i) {
+                f32::EPSILON * product.abs()
+            } else {
+                0.0
+            };
+            assert!(
+                residual.abs() <= bound,
+                "edge round trip at {i}: {residual} exceeds {bound}"
+            );
+        }
         assert_eq!(round_trip.edge_count, 0);
     }
 

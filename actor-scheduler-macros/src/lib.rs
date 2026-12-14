@@ -561,8 +561,8 @@ fn parse_port_kind(group_str: &str, port: &str) -> PortKind {
 /// - `impl Wiring for AppWiring` — `flush` delivering each port via `mealy::send_port` and
 ///   combining the outcomes, so a partial flush falls out: the ports that fit go now, the rest
 ///   wait.
-/// - `impl AppOut::take_continuation` when a `[self]` port is declared, for the actor's
-///   `Transducer::take_continuation` to delegate to.
+/// - `impl AppOut::take_continuation` when a `[self]` port is declared, for the scheduler's
+///   `Node::with_continuation` hook.
 ///
 /// # Panics
 ///
@@ -708,7 +708,7 @@ fn render_ports(base: &str, ports: &[Port], self_port: Option<&Port>) -> TokenSt
         format!(
             r#"
 impl {out_name} {{
-    /// Take the `{port}` continuation, for `Transducer::take_continuation` to delegate to.
+    /// Take the `{port}` continuation, for `Node::with_continuation`.
     ///
     /// The scheduler calls this before the wiring runs, so a self-addressed message never
     /// touches a queue and can never block.
