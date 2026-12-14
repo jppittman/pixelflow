@@ -11,6 +11,7 @@ workspace = true
 bench = false
 
 [features]
+metal = ["pixelflow-codegen/metal"]
 # Forwards to `pixelflow-codegen`, the one crate that invokes saturation on
 # this crate's behalf (`Manifold::compile` -> `jit_cache` ->
 # `optimize_runtime_arena`). See `pixelflow-search/src/telemetry.rs`.

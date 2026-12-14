@@ -6,12 +6,9 @@
 //! the four channels packed to one `u32` pixel in IR ([`PackedManifold`]) for a
 //! given byte order, with the two buffers bound per frame.
 //!
-//! What the program is compiled against is the shape — extents, and nothing
-//! else. The grid's *metric* (cell size, sample density, tile size, display
-//! scale) is a [`CellGridMetrics`] written into a [`UniformBlock`], so a
-//! zoom, a font-size change or a DPI change reuses the compiled kernel; see
-//! the core module's docs. The frame indices the grid does not cover are an
-//! [`IndexRange`]'s complement, painted rather than computed.
+//! [`CellGridView`] specializes geometry until resize. For animated geometry,
+//! [`CellGridPackedManifold`] accepts a uniform block. Both compile the same
+//! channel expressions and paint the complement of the covered index range.
 //!
 //! The terminal's text grid is the production caller; sprite grids and
 //! tile-based scenes are the same primitive.
@@ -25,6 +22,75 @@ use pixelflow_core::{
 
 use crate::render::packed::{PackedFrame, PackedManifold, pack_scalar};
 use crate::scene3d::Rgba;
+
+/// The current specialization of a grid for the platform frame.
+/// Shape and metric changes recompile. Cell or atlas edits only bind a new snapshot.
+#[derive(Default)]
+pub struct CellGridView {
+    current: Option<Specialization>,
+}
+
+struct Specialization {
+    shape: CellGridShape,
+    metrics: CellGridMetrics,
+    grid: [u32; 2],
+    packed: PackedManifold,
+    buffers: CellGridBuffers,
+    border: u32,
+}
+
+impl CellGridView {
+    /// Whether a clean frame still has the geometry and border last submitted.
+    #[must_use]
+    pub fn matches(
+        &self,
+        shape: CellGridShape,
+        metrics: CellGridMetrics,
+        border: [f32; 4],
+    ) -> bool {
+        self.current.as_ref().is_some_and(|view| {
+            view.shape == shape
+                && view.metrics == metrics
+                && view.border == pack_scalar(border, view.packed.shifts())
+        })
+    }
+
+    /// Bind a snapshot. The shape must describe the atlas after all new tiles
+    /// have been allocated. In-flight frames retain their original bindings.
+    pub fn frame(
+        &mut self,
+        shape: CellGridShape,
+        metrics: CellGridMetrics,
+        border: [f32; 4],
+        [cells, atlas]: [Arc<Vec<f32>>; 2],
+    ) -> CellGridPackedFrame {
+        let shifts = super::scene::packed_shifts_of::<super::color::PlatformPixel>("CellGridView");
+        let border = pack_scalar(border, shifts);
+        let view = match self.current.as_mut() {
+            Some(view) if view.shape == shape && view.metrics == metrics => view,
+            _ => {
+                let kernels = shape.specialized_channels(metrics);
+                let packed = compile_channels(shape, &kernels, shifts);
+                self.current.insert(Specialization {
+                    shape,
+                    metrics,
+                    packed,
+                    buffers: kernels.buffers,
+                    border,
+                    grid: shape.grid_extent(&metrics),
+                })
+            }
+        };
+        view.border = border;
+        CellGridPackedFrame {
+            frame: view
+                .packed
+                .bind(&[(view.buffers.cells, cells), (view.buffers.atlas, atlas)]),
+            grid: view.grid,
+            border,
+        }
+    }
+}
 
 /// A cell grid compiled for one shape and one pixel byte order.
 ///
@@ -62,6 +128,39 @@ impl CellGridPackedParams {
     }
 }
 
+fn compile_channels<S>(
+    shape: CellGridShape,
+    kernels: &CellGridKernels<S>,
+    shifts: [u32; 4],
+) -> PackedManifold {
+    let packed = PackedManifold::compile(
+        &Rgba::from(&kernels.channels),
+        shifts,
+        [shape.frame_w, shape.frame_h],
+    );
+    // Identity-merge across the four channels' splices is load-bearing:
+    // all cell reads and atlas taps must land in the same two slots a
+    // frame binds. A third slot means splice stopped merging — refuse.
+    let decls = packed.buffers();
+    assert_eq!(
+        decls
+            .iter()
+            .filter(|d| d.id == kernels.buffers.cells)
+            .count(),
+        1,
+        "packed cell-grid kernel did not merge its cell reads to one slot"
+    );
+    assert_eq!(
+        decls
+            .iter()
+            .filter(|d| d.id == kernels.buffers.atlas)
+            .count(),
+        1,
+        "packed cell-grid kernel did not merge its atlas taps to one slot"
+    );
+    packed
+}
+
 impl CellGridPackedManifold {
     /// Compose and JIT-compile the packed program for `shape`, with
     /// `default_bg` (linear RGBA) painted outside the grid and `shifts[c]`
@@ -76,30 +175,9 @@ impl CellGridPackedManifold {
     /// fails.
     #[must_use]
     pub fn compile(shape: CellGridShape, default_bg: [f32; 4], shifts: [u32; 4]) -> Self {
-        let CellGridKernels {
-            channels,
-            buffers,
-            slots,
-        } = shape.channel_kernels();
-        let packed = PackedManifold::compile(
-            &Rgba::from(&channels),
-            shifts,
-            [shape.frame_w, shape.frame_h],
-        );
-        // Identity-merge across the four channels' splices is load-bearing:
-        // all cell reads and atlas taps must land in the same two slots a
-        // frame binds. A third slot means splice stopped merging — refuse.
-        let decls = packed.buffers();
-        assert_eq!(
-            decls.iter().filter(|d| d.id == buffers.cells).count(),
-            1,
-            "packed cell-grid kernel did not merge its cell reads to one slot"
-        );
-        assert_eq!(
-            decls.iter().filter(|d| d.id == buffers.atlas).count(),
-            1,
-            "packed cell-grid kernel did not merge its atlas taps to one slot"
-        );
+        let kernels = shape.channel_kernels();
+        let packed = compile_channels(shape, &kernels, shifts);
+        let CellGridKernels { buffers, slots, .. } = kernels;
         Self {
             shape,
             buffers,
@@ -414,6 +492,95 @@ mod tests {
         let mut dense = vec![0u32; h * w];
         frame.collapse_rows(whole(w, h), &mut dense, w);
         dense
+    }
+
+    #[test]
+    fn fixed_geometry_matches_uniform_frames_across_metric_changes() {
+        let (_, cells, atlas) = tiny_scene();
+        let border = [0.2, 0.4, 0.6, 1.];
+        let reference = super::super::scene::compile_platform_cell_grid(TINY_SHAPE, border);
+        let mut view = CellGridView::default();
+        for scale in [1., 1.25, 1.5, 2., 1.] {
+            let metrics = CellGridMetrics {
+                scale,
+                ..TINY_METRICS
+            };
+            assert!(!view.matches(TINY_SHAPE, metrics, border));
+            let frame = view.frame(TINY_SHAPE, metrics, border, [cells.clone(), atlas.clone()]);
+            let program = &view.current.as_ref().unwrap().packed;
+            assert!(program.uniforms().is_empty());
+            assert_eq!(program.buffers().len(), 2);
+            let expected =
+                reference.frame(&reference.params(&metrics), cells.clone(), atlas.clone());
+            assert_eq!(
+                packed_plane(&frame, 12, 6),
+                packed_plane(&expected, 12, 6),
+                "scale {scale}"
+            );
+            assert!(view.matches(TINY_SHAPE, metrics, border));
+        }
+    }
+
+    #[test]
+    fn fixed_geometry_folds_metric_arithmetic() {
+        use pixelflow_ir::{ExprNode, LatticeShape, OpKind};
+        use pixelflow_search::runtime::optimize_runtime_arena;
+        let shape = CellGridShape {
+            cols: 200,
+            rows: 60,
+            frame_w: 2000,
+            frame_h: 960,
+            atlas_width: 216,
+            atlas_height: 198,
+        };
+        let metrics = CellGridMetrics {
+            cell_w: 10.,
+            cell_h: 16.,
+            tile_w: 16,
+            tile_h: 16,
+            scale: 1.,
+            density: 1.,
+        };
+        for (label, channels) in [
+            ("uniform", shape.channel_kernels().channels),
+            ("fixed", shape.specialized_channels(metrics).channels),
+        ] {
+            let kernel = packed_kernel(
+                &Rgba::from(&channels),
+                super::super::scene::packed_shifts_of::<super::super::color::PlatformPixel>("test"),
+            );
+            let (arena, root) = kernel.parts();
+            let optimized = optimize_runtime_arena(
+                arena,
+                root,
+                LatticeShape::new([shape.frame_w, shape.frame_h]),
+            )
+            .expect("grid optimization");
+            let (out, root) = &*optimized;
+            let mut counts = std::collections::BTreeMap::new();
+            let mut constants = Vec::new();
+            for (id, node) in out.nodes() {
+                *counts
+                    .entry(format!("{:?}", out.kind(id)))
+                    .or_insert(0usize) += 1;
+                if let ExprNode::Const(v) = node {
+                    constants.push(f32::from_bits(v.bits()));
+                }
+            }
+            eprintln!(
+                "{label}: {} reachable, {counts:?}, {constants:?}",
+                reachable_nodes(out, *root)
+            );
+            if label == "fixed" {
+                assert!(
+                    out.nodes()
+                        .all(|(id, _)| !matches!(out.kind(id), OpKind::Div | OpKind::Recip))
+                );
+                for value in [0.1, 0.0625, 16.5] {
+                    assert!(constants.contains(&value), "missing {value}");
+                }
+            }
+        }
     }
 
     /// **The parity oracle: the packed collapse against the four channel
@@ -785,7 +952,9 @@ mod tests {
     /// one composed arena for free — the four channels' identical constants
     /// (0, 255, the shift amounts) and identical pack-chain shapes intern to
     /// shared nodes — so the pinned count fell to 123 without touching the
-    /// e-graph or `Gather`'s visibility to it.
+    /// e-graph or `Gather`'s visibility to it. ColorCube drops the low
+    /// byte's identity shift, leaving 122. Deriving three reciprocals and two offsets
+    /// from six raw metrics replaces eight uniforms, adding three nodes.
     #[test]
     fn packed_kernel_node_count_is_the_channel_kernels_plus_the_pack() {
         let shape = CellGridShape {
@@ -797,7 +966,7 @@ mod tests {
         let (arena, root) = kernel.parts();
         assert_eq!(
             reachable_nodes(arena, root),
-            123,
+            125,
             "composed packed node count (4 channels, hash-consed, plus the pack)"
         );
     }
@@ -805,7 +974,7 @@ mod tests {
     /// **What the optimizer selects for the terminal's packed frame program
     /// is pinned** at a frame, under both pixel orders. This is the program
     /// `CellGridPackedManifold::compile` hands the optimizer: four channels
-    /// over the cell and atlas reads, packed by four shifts. Saturation stops
+    /// over the cell and atlas reads, packed by three shifts. Saturation stops
     /// at the class cap, so what is selected depends on the order classes
     /// settle in, which is the thing a change to how the e-graph holds a
     /// shift's count moves without moving the cost.
@@ -836,6 +1005,19 @@ mod tests {
                 let optimized = optimize_runtime_arena(arena, root, lattice)
                     .unwrap_or_else(|_| panic!("shifts {shifts:?}: the program declined"));
                 let (out, out_root) = &*optimized;
+                // Cell boundaries depend on exact reciprocals. The scheduler
+                // must be able to compute them outside both traversal axes.
+                use pixelflow_ir::{OpKind, variance::compute_arena_variance};
+                let variance = compute_arena_variance(out);
+                let mut divisions = 0;
+                for (id, _) in out.nodes() {
+                    assert_ne!(out.kind(id), OpKind::Recip);
+                    if out.kind(id) == OpKind::Div {
+                        assert!(variance[id.0 as usize].is_const());
+                        divisions += 1;
+                    }
+                }
+                assert_eq!(divisions, 3);
                 (shifts, program_digest(out, *out_root))
             })
             .into();
@@ -848,8 +1030,8 @@ mod tests {
     /// `(shifts, digest)` under `RGBA_SHIFTS` then `BGRA_SHIFTS`: the
     /// selection the production optimizer makes for the cell-grid program.
     const SELECTED_CELL_GRID_DIGESTS: [([u32; 4], u64); 2] = [
-        (RGBA_SHIFTS, 0x7a97_8ae7_e7d7_513b),
-        (BGRA_SHIFTS, 0xbb5f_6318_d9d6_44ce),
+        (RGBA_SHIFTS, 0x90c1_2d8c_a780_f376),
+        (BGRA_SHIFTS, 0xa8a7_df29_0f74_96d1),
     ];
 
     #[test]
@@ -917,7 +1099,7 @@ mod tests {
         };
         let CellGridKernels { channels, .. } = shape.channel_kernels();
         let packed = PackedManifold::compile(&Rgba::from(&channels), RGBA_SHIFTS, [8, 4]);
-        assert_eq!(packed.uniforms().len(), 8, "the metric is eight slots");
+        assert_eq!(packed.uniforms().len(), 6, "one slot per metric");
         let _refused = packed.bind(&[]);
     }
 

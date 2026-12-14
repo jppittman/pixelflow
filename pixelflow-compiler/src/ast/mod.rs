@@ -146,8 +146,8 @@ pub(crate) use def::{
 };
 pub(crate) use expr::{
     Arity, BinaryExpr, BinaryOp, BlockExpr, CallExpr, CastExpr, Expr, FieldExpr, FoldExpr, IfExpr,
-    LetStmt, Literal, LiteralExpr, MethodCallExpr, ProjectExpr, RangeExpr, Reduction, Stmt,
-    UnaryExpr, UnaryOp, arity_mismatch,
+    LetStmt, Literal, LiteralExpr, LiteralLift, MethodCallExpr, ProjectExpr, RangeExpr, Reduction,
+    Stmt, UnaryExpr, UnaryOp, arity_mismatch,
 };
 pub(crate) use name::{LibraryMethod, Method, Name, Projection, same_name};
 pub(crate) use scopes::Scopes;

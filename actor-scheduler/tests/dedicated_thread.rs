@@ -36,21 +36,14 @@ impl Wiring for LaneLogWiring {
 }
 
 impl Transducer for LaneLog {
-    type Control = ();
-    type Management = ();
-    type Data = ();
-    type Out = LaneLogOut;
-
-    fn step_data(&mut self, (): ()) -> Result<LaneLogOut, HandlerError> {
-        Ok(LaneLogOut { seen: Some("D") })
-    }
-
-    fn step_control(&mut self, (): ()) -> Result<LaneLogOut, HandlerError> {
-        Ok(LaneLogOut { seen: Some("C") })
-    }
-
-    fn step_management(&mut self, (): ()) -> Result<LaneLogOut, HandlerError> {
-        Ok(LaneLogOut { seen: Some("M") })
+    type Input = actor_scheduler::mealy::Lane<(), (), ()>;
+    type Output = LaneLogOut;
+    fn step(&mut self, input: Self::Input) -> Result<Self::Output, HandlerError> {
+        match input {
+            actor_scheduler::mealy::Lane::Control(()) => Ok(LaneLogOut { seen: Some("C") }),
+            actor_scheduler::mealy::Lane::Management(()) => Ok(LaneLogOut { seen: Some("M") }),
+            actor_scheduler::mealy::Lane::Data(()) => Ok(LaneLogOut { seen: Some("D") }),
+        }
     }
 }
 
@@ -135,15 +128,17 @@ impl Wiring for BridgeWiring {
 }
 
 impl Transducer for BridgeSource {
-    type Control = Infallible;
-    type Management = Infallible;
-    type Data = Infallible;
-    type Out = BridgeOut;
-
-    fn step_data(&mut self, msg: Infallible) -> Result<BridgeOut, HandlerError> {
-        match msg {}
+    type Input = actor_scheduler::mealy::Lane<Infallible, Infallible, Infallible>;
+    type Output = BridgeOut;
+    fn step(&mut self, input: Self::Input) -> Result<Self::Output, HandlerError> {
+        match input {
+            actor_scheduler::mealy::Lane::Control(never) => match never {},
+            actor_scheduler::mealy::Lane::Management(never) => match never {},
+            actor_scheduler::mealy::Lane::Data(never) => match never {},
+        }
     }
-
+}
+impl BridgeSource {
     fn step_os(&mut self, _status: SystemStatus) -> Result<(BridgeOut, ActorStatus), HandlerError> {
         match self.external.try_recv() {
             // Busy: re-poll without blocking. Whether this was actually the last item is
@@ -171,10 +166,12 @@ fn an_os_bridge_transducer_drains_through_step_os_and_parks_when_idle() {
     let mut builder = ActorBuilder::<Infallible, Infallible, Infallible>::new(4, None);
     let handle = builder.add_producer();
     let (tx_out, mut rx_out) = spsc_channel::<u32>(16);
-    let mut thread = builder.build_dedicated_thread(
-        BridgeSource { external: rx_ext },
-        BridgeWiring { tx: tx_out },
-    );
+    let mut thread = builder
+        .build_dedicated_thread(
+            BridgeSource { external: rx_ext },
+            BridgeWiring { tx: tx_out },
+        )
+        .with_os(BridgeSource::step_os);
 
     let worker = std::thread::spawn(move || thread.run());
 
@@ -213,13 +210,14 @@ fn an_os_bridge_transducer_drains_through_step_os_and_parks_when_idle() {
 /// only the driver differs, exactly as design doc §5 claims.
 #[test]
 fn the_same_transducer_runs_dedicated_or_hosted() {
-    let (tx_d, rx_d) = spsc_channel::<()>(8);
+    let (tx_d, rx_d) = spsc_channel(8);
     let (tx_seen, mut rx_seen) = spsc_channel::<&'static str>(8);
 
     let mut host = Host::new();
     host.adopt(Node::new(LaneLog, rx_d, LaneLogWiring { tx: tx_seen }));
 
-    tx_d.try_send(()).unwrap();
+    tx_d.try_send(actor_scheduler::mealy::Lane::Data(()))
+        .unwrap();
     assert_eq!(
         host.sweep(),
         ActorStatus::Busy,
@@ -310,10 +308,12 @@ fn step_os_gets_a_final_turn_after_the_last_handle_drops() {
     let mut builder = ActorBuilder::<Infallible, Infallible, Infallible>::new(4, None);
     let handle = builder.add_producer();
     let (tx_out, mut rx_out) = spsc_channel::<u32>(16);
-    let mut thread = builder.build_dedicated_thread(
-        BridgeSource { external: rx_ext },
-        BridgeWiring { tx: tx_out },
-    );
+    let mut thread = builder
+        .build_dedicated_thread(
+            BridgeSource { external: rx_ext },
+            BridgeWiring { tx: tx_out },
+        )
+        .with_os(BridgeSource::step_os);
 
     // Every handle is gone before the driver takes a single step.
     drop(handle);
@@ -359,15 +359,17 @@ fn a_blocking_step_os_is_interrupted_for_shutdown() {
     }
 
     impl Transducer for BlockingBridge {
-        type Control = Infallible;
-        type Management = Infallible;
-        type Data = Infallible;
-        type Out = BridgeOut;
-
-        fn step_data(&mut self, msg: Infallible) -> Result<BridgeOut, HandlerError> {
-            match msg {}
+        type Input = actor_scheduler::mealy::Lane<Infallible, Infallible, Infallible>;
+        type Output = BridgeOut;
+        fn step(&mut self, input: Self::Input) -> Result<Self::Output, HandlerError> {
+            match input {
+                actor_scheduler::mealy::Lane::Control(never) => match never {},
+                actor_scheduler::mealy::Lane::Management(never) => match never {},
+                actor_scheduler::mealy::Lane::Data(never) => match never {},
+            }
         }
-
+    }
+    impl BlockingBridge {
         fn step_os(
             &mut self,
             _status: SystemStatus,
@@ -394,10 +396,12 @@ fn a_blocking_step_os_is_interrupted_for_shutdown() {
     let mut builder = ActorBuilder::<Infallible, Infallible, Infallible>::new(4, Some(handler));
     let handle = builder.add_producer();
     let (tx_out, mut rx_out) = spsc_channel::<u32>(8);
-    let mut thread = builder.build_dedicated_thread(
-        BlockingBridge { external: rx_ext },
-        BridgeWiring { tx: tx_out },
-    );
+    let mut thread = builder
+        .build_dedicated_thread(
+            BlockingBridge { external: rx_ext },
+            BridgeWiring { tx: tx_out },
+        )
+        .with_os(BlockingBridge::step_os);
 
     let worker = std::thread::spawn(move || thread.run());
     handle.waker().wake(); // first entry into the blocking wait
@@ -451,10 +455,12 @@ fn an_idle_os_bridge_survives_while_a_waker_exists() {
     let handle = builder.add_producer();
     let waker = handle.waker();
     let (tx_out, mut rx_out) = spsc_channel::<u32>(8);
-    let mut thread = builder.build_dedicated_thread(
-        BridgeSource { external: rx_ext },
-        BridgeWiring { tx: tx_out },
-    );
+    let mut thread = builder
+        .build_dedicated_thread(
+            BridgeSource { external: rx_ext },
+            BridgeWiring { tx: tx_out },
+        )
+        .with_os(BridgeSource::step_os);
 
     // Every lane dies before the driver starts; only the waker keeps the doorbell alive.
     drop(handle);
@@ -497,10 +503,12 @@ fn a_parked_final_word_survives_lane_completion() {
     let (tx_out, mut rx_out) = spsc_channel::<u32>(2);
     while tx_out.try_send(99).is_ok() {}
 
-    let mut thread = builder.build_dedicated_thread(
-        BridgeSource { external: rx_ext },
-        BridgeWiring { tx: tx_out },
-    );
+    let mut thread = builder
+        .build_dedicated_thread(
+            BridgeSource { external: rx_ext },
+            BridgeWiring { tx: tx_out },
+        )
+        .with_os(BridgeSource::step_os);
     drop(handle);
 
     let worker = std::thread::spawn(move || thread.run());
@@ -551,18 +559,20 @@ fn a_step_os_continuation_resumes_without_an_external_wake() {
     }
 
     impl Transducer for OsKick {
-        type Control = Infallible;
-        type Management = Infallible;
-        type Data = u32;
-        type Out = OsKickOut;
-
-        fn step_data(&mut self, n: u32) -> Result<OsKickOut, HandlerError> {
-            Ok(OsKickOut {
-                word: Some(n * 10),
-                again: None,
-            })
+        type Input = actor_scheduler::mealy::Lane<Infallible, Infallible, u32>;
+        type Output = OsKickOut;
+        fn step(&mut self, input: Self::Input) -> Result<Self::Output, HandlerError> {
+            match input {
+                actor_scheduler::mealy::Lane::Control(never) => match never {},
+                actor_scheduler::mealy::Lane::Management(never) => match never {},
+                actor_scheduler::mealy::Lane::Data(n) => Ok(OsKickOut {
+                    word: Some(n * 10),
+                    again: None,
+                }),
+            }
         }
-
+    }
+    impl OsKick {
         fn step_os(&mut self, _: SystemStatus) -> Result<(OsKickOut, ActorStatus), HandlerError> {
             if self.kicked {
                 return Ok((OsKickOut::default(), ActorStatus::Idle));
@@ -586,8 +596,12 @@ fn a_step_os_continuation_resumes_without_an_external_wake() {
     let mut builder = ActorBuilder::<u32, Infallible, Infallible>::new(4, None);
     let handle = builder.add_producer();
     let (tx_out, mut rx_out) = spsc_channel::<u32>(8);
-    let mut thread =
-        builder.build_dedicated_thread(OsKick { kicked: false }, OsKickWiring { tx: tx_out });
+    let mut thread = builder
+        .build_dedicated_thread(OsKick { kicked: false }, OsKickWiring { tx: tx_out })
+        .with_os(OsKick::step_os)
+        .with_continuation(|out| {
+            OsKick::take_continuation(out).map(actor_scheduler::mealy::Lane::Data)
+        });
     drop(handle);
 
     thread.run();

@@ -1,0 +1,521 @@
+//! Opt-in, synchronous Metal tabulation of scalar kernels on macOS.
+//! The grid owns traversal. Only reductions in the expression become loops.
+use crate::{
+    CompileError,
+    jit_cache::{self, Backend},
+};
+use pixelflow_ir::{ExprArena, ExprId, ExprNode, Kernel, LatticeShape, Lit, OpKind};
+use std::{
+    collections::HashMap,
+    ffi::{CStr, CString, c_char, c_void},
+    ptr::NonNull,
+};
+
+type Error = Box<dyn std::error::Error>;
+unsafe extern "C" {
+    fn pf_compile(source: *const c_char, message: *mut c_char, capacity: usize) -> *mut c_void;
+    fn pf_add_table(handle: *mut c_void, data: *const f32, bytes: usize) -> bool;
+    fn pf_release(handle: *mut c_void);
+    fn pf_texture(surface: *mut c_void, message: *mut c_char, capacity: usize) -> *mut c_void;
+    fn pf_dispatch(
+        handle: *mut c_void,
+        width: u32,
+        height: u32,
+        args: *const f32,
+        bytes: usize,
+        target: *mut c_void,
+        output: *mut *const c_void,
+        seconds: *mut f64,
+        message: *mut c_char,
+        capacity: usize,
+    ) -> bool;
+}
+
+struct Pipeline(NonNull<c_void>);
+// SAFETY: Metal resources are thread-portable and dispatch is exclusive and synchronous.
+unsafe impl Send for Pipeline {}
+impl Drop for Pipeline {
+    fn drop(&mut self) {
+        // SAFETY: pf_compile transfers one retained reference to this owner.
+        unsafe { pf_release(self.0.as_ptr()) }
+    }
+}
+
+const DIAGNOSTIC_BYTES: usize = 4096;
+fn diagnostic(message: &[u8]) -> Error {
+    CStr::from_bytes_until_nul(message)
+        .expect("Metal diagnostic terminator")
+        .to_string_lossy()
+        .into_owned()
+        .into()
+}
+
+/// Hardware command duration, excluding queue wait.
+pub struct Timings {
+    /// Elapsed time between Metal command buffer GPU timestamps.
+    pub execution: std::time::Duration,
+}
+
+/// A retained Metal view of a platform-owned BGRA IOSurface.
+#[derive(Debug)]
+pub struct Surface(NonNull<c_void>);
+
+// SAFETY: the retained Metal texture may move between threads. Writes require
+// exclusive access to the view and its underlying surface.
+unsafe impl Send for Surface {}
+
+impl Surface {
+    /// # Safety
+    /// Supply a live IOSurface. Keep its storage exclusively available to
+    /// Metal during each render, without CPU locks or compositor readers.
+    pub unsafe fn new(raw: NonNull<c_void>) -> Result<Self, Error> {
+        let mut message = [0u8; DIAGNOSTIC_BYTES];
+        // SAFETY: the caller supplies a live IOSurface, retained by the texture.
+        let texture =
+            unsafe { pf_texture(raw.as_ptr(), message.as_mut_ptr().cast(), message.len()) };
+        NonNull::new(texture)
+            .map(Self)
+            .ok_or_else(|| diagnostic(&message))
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        // SAFETY: pf_texture returned one retained texture.
+        unsafe { pf_release(self.0.as_ptr()) }
+    }
+}
+
+/// Immutable shared storage for a completed scalar tabulation.
+#[derive(Default)]
+pub struct Plane {
+    storage: Option<(Pipeline, NonNull<[f32]>)>,
+}
+
+impl Plane {
+    /// Borrow the completed output without copying the pixels into host storage.
+    #[must_use]
+    pub fn buffer(&self) -> &[f32] {
+        let Some((_, samples)) = &self.storage else {
+            return &[];
+        };
+        // SAFETY: the pipeline owns this fully initialized Metal buffer.
+        // Consuming its program made future dispatches into it impossible.
+        unsafe { samples.as_ref() }
+    }
+}
+
+/// A device pipeline specialized to one lattice and its linked arguments.
+pub struct Program<T = f32> {
+    output: std::marker::PhantomData<T>,
+    pipeline: Pipeline,
+    extent: [u32; 2],
+    identities: Vec<pixelflow_ir::arena::UniformIdentity>,
+    args: Vec<f32>,
+}
+impl Program {
+    /// Demand one complete plane, keeping its shared storage immutable.
+    pub fn into_plane(mut self) -> Result<Plane, Error> {
+        let samples = NonNull::from(self.collapse()?);
+        Ok(Plane {
+            storage: Some((self.pipeline, samples)),
+        })
+    }
+
+    /// Compile a real-valued kernel. Unsupported operations and inputs are errors.
+    pub fn compile(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
+        Self::build(
+            kernel,
+            shape,
+            Metal {
+                sort: Sort::Real,
+                destination: Destination::Plane,
+                origin: "0.0f",
+            },
+        )
+    }
+}
+
+impl Program<u32> {
+    /// Compile a packed word kernel sampled at pixel centers.
+    pub fn pixels(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
+        Self::build(
+            kernel,
+            shape,
+            Metal {
+                sort: Sort::Word,
+                destination: Destination::Plane,
+                origin: "0.5f",
+            },
+        )
+    }
+}
+
+impl Program<Surface> {
+    /// Compile a BGRA word kernel for direct presentation at pixel centers.
+    pub fn bgra(kernel: &Kernel, extent: [u32; 2]) -> Result<Self, Error> {
+        Self::build(
+            kernel,
+            LatticeShape::new(extent),
+            Metal {
+                sort: Sort::Word,
+                origin: "0.5f",
+                destination: Destination::Texture,
+            },
+        )
+    }
+
+    /// Write the entire surface and wait for completion before returning it.
+    pub fn render(&mut self, target: &mut Surface) -> Result<Timings, Error> {
+        let mut seconds = 0.;
+        self.dispatch(target.0.as_ptr(), Some(&mut seconds))?;
+        Ok(Timings {
+            execution: std::time::Duration::from_secs_f64(seconds),
+        })
+    }
+}
+
+impl<T> Program<T> {
+    fn build(kernel: &Kernel, shape: LatticeShape, metal: Metal) -> Result<Self, Error> {
+        let extent = shape.extent();
+        let [w, h] = extent;
+        if w == 0 || h == 0 || w.checked_mul(h).is_none() {
+            return Err("invalid Metal grid for 32-bit output indices".into());
+        }
+        let plan = jit_cache::plan(kernel, shape);
+        // Metal has 31 buffer slots. Output and uniforms occupy 0 and 1.
+        if plan.buffers.len() > 29 {
+            return Err("Metal supports up to 29 input tables".into());
+        }
+        let pipeline = metal.compile(kernel, shape, &plan.buffers, &plan.uniforms)?;
+        for decl in &plan.buffers {
+            let (_, data) = kernel
+                .buffer_data()
+                .find(|(id, _)| *id == decl.id)
+                .ok_or_else(|| format!("missing Metal input {:?}", decl.id))?;
+            if data.is_empty()
+                || decl.width.checked_mul(decl.height) != Some(u32::try_from(data.len())?)
+            {
+                return Err(format!("invalid Metal table size for {:?}", decl.id).into());
+            }
+            // SAFETY: the device copies this live slice before returning.
+            if !unsafe {
+                pf_add_table(
+                    pipeline.0.as_ptr(),
+                    data.as_ptr(),
+                    std::mem::size_of_val(&**data),
+                )
+            } {
+                return Err(format!("Metal allocation failed for {:?}", decl.id).into());
+            }
+        }
+        let args = plan.uniforms.iter().map(|u| u.default).collect();
+        Ok(Self {
+            output: std::marker::PhantomData,
+            pipeline,
+            extent,
+            args,
+            identities: plan.uniforms.iter().map(|u| u.id).collect(),
+        })
+    }
+
+    /// Rebind a linked argument by identity without recompiling.
+    pub fn set(&mut self, uniform: pixelflow_ir::Uniform, value: f32) -> Result<(), Error> {
+        let index = self
+            .identities
+            .iter()
+            .position(|id| *id == uniform.identity())
+            .ok_or("unknown Metal uniform")?;
+        self.args[index] = value;
+        Ok(())
+    }
+
+    fn dispatch(
+        &mut self,
+        target: *mut c_void,
+        timings: Option<&mut f64>,
+    ) -> Result<*const c_void, Error> {
+        let [w, h] = self.extent;
+        let mut out = std::ptr::null();
+        let mut message = [0u8; DIAGNOSTIC_BYTES];
+        // Metal requires a nonempty resource even for an unused argument block.
+        let args: &[f32] = if self.args.is_empty() {
+            &[0.]
+        } else {
+            &self.args
+        };
+        // SAFETY: the synchronous call borrows the pipeline and both slices
+        // until completion. The checked grid product sizes the output exactly.
+        let ok = unsafe {
+            pf_dispatch(
+                self.pipeline.0.as_ptr(),
+                w,
+                h,
+                args.as_ptr(),
+                std::mem::size_of_val(args),
+                target,
+                &mut out,
+                timings.map_or(std::ptr::null_mut(), std::ptr::from_mut),
+                message.as_mut_ptr().cast(),
+                message.len(),
+            )
+        };
+        if !ok {
+            return Err(diagnostic(&message));
+        }
+        Ok(out)
+    }
+}
+
+impl<T: Copy> Program<T> {
+    /// Borrow the shared row-major output until the next mutation of this program.
+    /// Use slice::to_vec only when an independent snapshot is needed.
+    pub fn collapse(&mut self) -> Result<&[T], Error> {
+        self.plane(None)
+    }
+
+    /// Synchronous collapse with GPU timestamps.
+    pub fn profile(&mut self) -> Result<(&[T], Timings), Error> {
+        let mut seconds = 0.;
+        let plane = self.plane(Some(&mut seconds))?;
+        Ok((
+            plane,
+            Timings {
+                execution: std::time::Duration::from_secs_f64(seconds),
+            },
+        ))
+    }
+
+    fn plane(&mut self, seconds: Option<&mut f64>) -> Result<&[T], Error> {
+        let [w, h] = self.extent;
+        let ptr = self.dispatch(std::ptr::null_mut(), seconds)?;
+        assert!(!ptr.is_null(), "missing shared Metal plane");
+        // SAFETY: only f32 and u32 programs have Copy outputs and constructors.
+        // The pipeline retains the aligned buffer. Every element was written
+        // before completion and the mutable borrow prevents reuse or release.
+        Ok(unsafe { std::slice::from_raw_parts(ptr.cast(), (w * h) as usize) })
+    }
+}
+
+enum Destination {
+    Plane,
+    Texture,
+}
+
+struct Metal {
+    destination: Destination,
+    sort: Sort,
+    origin: &'static str,
+}
+impl Backend for Metal {
+    type Program = Pipeline;
+    type Error = Error;
+    fn emit(
+        &self,
+        arena: &ExprArena,
+        root: ExprId,
+        shape: LatticeShape,
+    ) -> Result<Pipeline, Error> {
+        let (arena, root) =
+            pixelflow_ir::passes::legalize_front(arena, root).map_err(CompileError::Legalize)?;
+        let (arena, root) = pixelflow_ir::passes::legalize_back(&arena, root);
+        let ty = self.sort.msl();
+        let origin = self.origin;
+        let [w, h] = shape.extent();
+        let output = match self.destination {
+            Destination::Plane => format!("device {ty}* out [[buffer(0)]]"),
+            Destination::Texture => "texture2d<float, access::write> out [[texture(0)]]".into(),
+        };
+        let tables: String = (0..arena.buffers().len())
+            .map(|i| format!("device const float* table{i} [[buffer({})]], ", i + 2))
+            .collect();
+        let mut code = format!(
+            "#include <metal_stdlib>\nusing namespace metal;\nkernel void collapse({output}, device const float* u [[buffer(1)]], {tables}uint2 p [[thread_position_in_grid]]) {{\nif(p.x >= {w}u || p.y >= {h}u) return;\nconst float2 xy=float2(p)+{origin};\n"
+        );
+        let result = expression(&arena, root, self.sort, &mut HashMap::new(), &mut code)?;
+        match self.destination {
+            Destination::Plane => code.push_str(&format!("out[p.y*{w}u+p.x] = {result};\n}}")),
+            Destination::Texture => code.push_str(&format!(
+                "out.write(unpack_unorm4x8_to_float({result}).bgra, p);\n}}"
+            )),
+        }
+        let source = CString::new(code)?;
+        let mut message = [0u8; DIAGNOSTIC_BYTES];
+        // SAFETY: source is terminated and message is writable for its stated length.
+        let raw =
+            unsafe { pf_compile(source.as_ptr(), message.as_mut_ptr().cast(), message.len()) };
+        NonNull::new(raw)
+            .map(Pipeline)
+            .ok_or_else(|| diagnostic(&message))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+enum Sort {
+    Real,
+    Mask,
+    Word,
+}
+impl Sort {
+    fn msl(self) -> &'static str {
+        match self {
+            Self::Real => "float",
+            Self::Mask => "bool",
+            Self::Word => "uint",
+        }
+    }
+}
+
+fn expression(
+    arena: &ExprArena,
+    id: ExprId,
+    want: Sort,
+    scope: &mut HashMap<(ExprId, Sort), String>,
+    code: &mut String,
+) -> Result<String, Error> {
+    if let Some(name) = scope.get(&(id, want)) {
+        return Ok(name.clone());
+    }
+    use ExprNode::*;
+    use OpKind as Op;
+    let name = format!("v{}_{}", id.0, want.msl());
+    let node = arena.node(id);
+    let actual = match node {
+        Const(Lit::Mask(_)) | Binary(Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::Eq | Op::Ne, ..) => {
+            Sort::Mask
+        }
+        Unary(Op::TruncToInt | Op::Bits, _) | Binary(Op::Shl | Op::Shr | Op::IAdd, ..) => {
+            Sort::Word
+        }
+        Binary(Op::BitAnd | Op::BitOr, ..) if want == Sort::Word => Sort::Word,
+        Binary(Op::BitAnd | Op::BitOr, ..) => Sort::Mask,
+        Const(Lit::Real(_)) if want == Sort::Word => Sort::Word,
+        Ternary(Op::If, ..) => want,
+        _ => Sort::Real,
+    };
+    if actual != want {
+        return Err(format!("Metal expected {want:?} at {id:?}, got {node:?}").into());
+    }
+    let mut child = |i| expression(arena, i, Sort::Real, scope, code);
+    let value = match node {
+        Var(0) => "xy.x".into(),
+        Var(1) => "xy.y".into(),
+        Var(i) => format!("float(i{i})"),
+        Uniform(slot) => format!("u[{}]", slot.0),
+        Const(Lit::Real(x)) if want == Sort::Word => format!("{}u", x.to_bits()),
+        Const(Lit::Real(x)) => format!("as_type<float>({}u)", x.to_bits()),
+        Const(Lit::Mask(m)) => m.to_string(),
+        Unary(Op::Float, a) => format!(
+            "as_type<float>({})",
+            expression(arena, a, Sort::Word, scope, code)?
+        ),
+        Unary(op, a) => {
+            let x = child(a)?;
+            match op {
+                Op::TruncToInt => format!("uint(int({x}))"),
+                Op::Bits => format!("as_type<uint>({x})"),
+                Op::Neg => format!("-{x}"),
+                Op::Abs => format!("abs({x})"),
+                Op::Recip => format!("(1.0f / ({x}))"),
+                Op::Sqrt => format!("sqrt({x})"),
+                Op::Rsqrt => format!("rsqrt({x})"),
+                Op::Floor => format!("floor({x})"),
+                Op::Round => format!("rint({x})"),
+                Op::Ceil => format!("ceil({x})"),
+                _ => return Err(format!("unsupported Metal unary {op:?}").into()),
+            }
+        }
+        Binary(Op::RawGather, buf, idx) => {
+            let Buffer(slot) = arena.node(buf) else {
+                return Err("Metal gather requires a buffer".into());
+            };
+            let decl = &arena.buffers()[usize::from(slot.0)];
+            let last = u64::from(decl.width) * u64::from(decl.height) - 1;
+            format!("table{}[min(uint({}), {last}u)]", slot.0, child(idx)?)
+        }
+        Binary(op, a, b) if want == Sort::Word => {
+            let x = expression(arena, a, Sort::Word, scope, code)?;
+            let symbol = match op {
+                Op::Shl => "<<",
+                Op::Shr => ">>",
+                Op::IAdd => "+",
+                Op::BitOr => "|",
+                Op::BitAnd => "&",
+                _ => return Err(format!("unsupported Metal word op {op:?}").into()),
+            };
+            let y = if matches!(op, Op::Shl | Op::Shr) {
+                let Const(Lit::Real(n)) = arena.node(b) else {
+                    return Err("expected constant shift".into());
+                };
+                if !(0.0..32.0).contains(&n) || n.fract() != 0.0 {
+                    return Err("invalid shift".into());
+                }
+                format!("{}u", n as u32)
+            } else {
+                expression(arena, b, Sort::Word, scope, code)?
+            };
+            format!("{x} {symbol} {y}")
+        }
+        Binary(op @ (Op::BitAnd | Op::BitOr), a, b) => {
+            let x = expression(arena, a, Sort::Mask, scope, code)?;
+            let y = expression(arena, b, Sort::Mask, scope, code)?;
+            let symbol = if op == Op::BitAnd { "&&" } else { "||" };
+            format!("{x} {symbol} {y}")
+        }
+        Binary(op, a, b) => {
+            let (x, y) = (child(a)?, child(b)?);
+            match op {
+                Op::Min => format!("min({x},{y})"),
+                Op::Max => format!("max({x},{y})"),
+                _ => {
+                    let symbol = match op {
+                        Op::Add => "+",
+                        Op::Sub => "-",
+                        Op::Mul => "*",
+                        Op::Div => "/",
+                        Op::Lt => "<",
+                        Op::Gt => ">",
+                        Op::Le => "<=",
+                        Op::Ge => ">=",
+                        Op::Eq => "==",
+                        Op::Ne => "!=",
+                        _ => return Err(format!("unsupported Metal binary {op:?}").into()),
+                    };
+                    format!("{x} {symbol} {y}")
+                }
+            }
+        }
+        Ternary(Op::MulAdd, a, b, c) => format!("fma({},{},{})", child(a)?, child(b)?, child(c)?),
+        Ternary(Op::If, m, a, b) => {
+            let mask = expression(arena, m, Sort::Mask, scope, code)?;
+            let ty = want.msl();
+            code.push_str(&format!("{ty} {name};\nif ({mask}) {{\n"));
+            let yes = expression(arena, a, want, &mut scope.clone(), code)?;
+            code.push_str(&format!("{name}={yes};\n}} else {{\n"));
+            let no = expression(arena, b, want, &mut scope.clone(), code)?;
+            code.push_str(&format!("{name}={no};\n}}\n"));
+            scope.insert((id, want), name.clone());
+            return Ok(name);
+        }
+        Reduce {
+            fold,
+            lo: pixelflow_ir::Bound::Lit(lo),
+            hi: pixelflow_ir::Bound::Lit(hi),
+            body,
+        } if fold.combine_op() == Op::Add => {
+            let stride = arena.known_range(id).expect("literal range").stride();
+            let i = fold.binder().var();
+            code.push_str(&format!(
+                "float {name}=0.0f;\nfor(uint i{i}={lo}u;i{i}<{hi}u;i{i}+={stride}u) {{\n"
+            ));
+            let term = expression(arena, body, Sort::Real, &mut HashMap::new(), code)?;
+            code.push_str(&format!("{name}+={term};\n}}\n"));
+            scope.insert((id, want), name.clone());
+            return Ok(name);
+        }
+        other => return Err(format!("unsupported Metal expression {other:?}").into()),
+    };
+    code.push_str(&format!("const auto {name}={value};\n"));
+    scope.insert((id, want), name.clone());
+    Ok(name)
+}

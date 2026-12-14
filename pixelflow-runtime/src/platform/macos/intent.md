@@ -20,8 +20,9 @@ It runs on the main thread and carries no language.
   (one `CATransaction`, actions off); the frame it displaces is *held*. `release_unused`, at
   every `handle_os` pass, gives back (`out.blitted`), locked again, each held surface that
   `IOSurfaceIsInUse` says was let go of; the shown one is never checked. `DisplayLink`
-  (`-[NSView displayLinkWithTarget:selector:]`, macOS 14) runs in the pump's mode while anything
-  is held, its refresh only posting the coalesced wake. Dropping a window drops its frames.
+  (`-[NSView displayLinkWithTarget:selector:]`, macOS 14) runs in the pump's mode. It wakes the pump for
+  reclamation and supplies the visible view's source and target timestamps in
+  `DriverOut.refresh`. A platform subscription starts before the first present. Dropping a window drops its frames.
 - The event pump, `MetalOps::handle_os`: it hand-pumps `nextEventMatchingMask` in `PUMP_MODE`.
   Only the first wait blocks, and only on `Idle`; the queue then drains.
 - Points versus pixels: `Surface` carries points (`width_px`, `height_px`) and device pixels

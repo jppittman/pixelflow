@@ -5,6 +5,7 @@ pub mod frame;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub mod packed;
 pub mod pixel;
+pub mod psychedelic;
 pub mod renderer;
 pub mod scene;
 

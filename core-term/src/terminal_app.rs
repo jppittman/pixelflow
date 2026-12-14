@@ -12,8 +12,8 @@ use actor_scheduler::{
     Actor, ActorBuilder, ActorHandle, ActorStatus, HandlerError, HandlerResult, Message,
     SystemStatus,
 };
-use pixelflow_core::{CellGridMetrics, CellGridShape};
-use pixelflow_graphics::render::cell_grid::{CellGridPackedManifold, CellGridPackedParams};
+use pixelflow_core::{CellGridMetrics, CellGridShape, GridCell};
+use pixelflow_graphics::render::cell_grid::CellGridView;
 use pixelflow_graphics::render::scene::{Scene, constant_platform_scene};
 
 /// Adapter to send PTY commands to TerminalApp actor.
@@ -142,9 +142,8 @@ pub struct TerminalApp {
     /// Persistent packed cell buffer patched in place for dirty rows via
     /// copy-on-write (`Arc::make_mut`).
     cell_buffer: Option<CachedCellBuffer>,
-    /// The compiled cell-grid scene and the metric it is currently drawn at;
-    /// `None` until the first frame. See [`CellGridScene`].
-    scene: Option<CellGridScene>,
+    /// Reuses the grid program until a frame, grid or atlas extent changes.
+    scene: CellGridView,
     /// The solid-background scene and the device-pixel frame it was compiled
     /// for. Only ever drawn before anything has been presented (see
     /// [`TerminalApp::build_scene`]); cached because a `Scene` is a compiled
@@ -169,11 +168,7 @@ pub struct TerminalApp {
     /// The scene stays in point space; this is only a density hint for the
     /// glyph cache so bakes match the platform's sample lattice.
     density: f32,
-    /// The window's size in LOGICAL POINTS, from the last `WindowCreated` /
-    /// `Resized` (`Surface::width_px`, which is points despite the name).
-    /// Scaled by `density` it is the device-pixel lattice the cell-grid
-    /// kernels are compiled for, so it is part of the [`CellGridShape`] the
-    /// recompile check compares.
+    /// The actual render target in device pixels, separate from logical cell layout.
     frame_px: [u32; 2],
 }
 
@@ -188,7 +183,7 @@ struct CachedCellBuffer {
     atlas_generation: u64,
 }
 
-/// Per-frame context for packing terminal rows into `[f32; CELL_STRIDE]`
+/// Per-frame context for packing terminal rows into grid cells
 /// cell slots, holding precomputed default colors and atlas/font handles.
 struct RowPacker<'a> {
     atlas: &'a mut GlyphAtlas,
@@ -199,31 +194,26 @@ struct RowPacker<'a> {
 }
 
 impl RowPacker<'_> {
-    /// Pack one terminal row into `row_buf` (`cells.len() * CELL_STRIDE` floats).
-    fn pack_row(&mut self, row_buf: &mut [f32], cells: &[Glyph]) {
-        debug_assert_eq!(row_buf.len(), cells.len() * pixelflow_core::CELL_STRIDE);
-        let (chunks, _) = row_buf.as_chunks_mut::<{ pixelflow_core::CELL_STRIDE }>();
-        for (dst, cell) in chunks.iter_mut().zip(cells) {
-            let (uv, [fg_r, fg_g, fg_b], [bg_r, bg_g, bg_b]) = match cell {
-                Glyph::Single(cc) | Glyph::WidePrimary(cc) => {
-                    let fg = if cc.attr.fg == Color::Default {
-                        self.default_fg_rgb
-                    } else {
-                        let (r, g, b, _) = cc.attr.fg.to_f32_rgba();
-                        [r, g, b]
-                    };
-                    let bg = if cc.attr.bg == Color::Default {
-                        self.default_bg_rgb
-                    } else {
-                        let (r, g, b, _) = cc.attr.bg.to_f32_rgba();
-                        [r, g, b]
-                    };
-                    (self.atlas.uv(self.font, cc.c), fg, bg)
-                }
-                // A wide glyph's spacer cell shows its background.
-                Glyph::WideSpacer => (self.blank, self.default_fg_rgb, self.default_bg_rgb),
+    fn cell(&mut self, glyph: &Glyph) -> GridCell {
+        let color = |value: Color, default: [f32; 3]| {
+            let [r, g, b] = if value == Color::Default {
+                default
+            } else {
+                let (r, g, b, _) = value.to_f32_rgba();
+                [r, g, b]
             };
-            *dst = [uv.0, uv.1, fg_r, fg_g, fg_b, 1.0, bg_r, bg_g, bg_b, 1.0];
+            [r, g, b, 1.]
+        };
+        let (origin, fg, bg) = match glyph {
+            Glyph::Single(cc) | Glyph::WidePrimary(cc) => {
+                (self.atlas.uv(self.font, cc.c), cc.attr.fg, cc.attr.bg)
+            }
+            Glyph::WideSpacer => (self.blank, Color::Default, Color::Default),
+        };
+        GridCell {
+            origin,
+            foreground: color(fg, self.default_fg_rgb),
+            background: color(bg, self.default_bg_rgb),
         }
     }
 }
@@ -234,46 +224,6 @@ enum ClipboardRead {
     Paste,
     /// Answer the program's OSC 52 query with it.
     Report(SelectionReport),
-}
-
-/// The compiled cell-grid scene, the metric it is drawn at, and that
-/// metric's block: ONE packed kernel producing finished `u32` pixels, byte
-/// order bound by the platform's ColorCube inside pixelflow-graphics.
-///
-/// **The two halves change on different schedules, which is why they are
-/// different fields.** The program is compiled against *extents* — grid
-/// dimensions, atlas extents, the frame's pixel size — and only those
-/// recompile it. The metric (cell size, sample density, tile size, display
-/// scale) is a block of uniforms, so a font-size or DPI change rewrites eight
-/// floats and reuses the kernel. Neither happens per frame: `frame` is
-/// refcounts, which is what keeps the render path free of per-frame
-/// allocation.
-struct CellGridScene {
-    program: CellGridPackedManifold,
-    metrics: CellGridMetrics,
-    params: CellGridPackedParams,
-}
-
-impl CellGridScene {
-    fn new(program: CellGridPackedManifold, metrics: CellGridMetrics) -> Self {
-        let params = program.params(&metrics);
-        Self {
-            program,
-            metrics,
-            params,
-        }
-    }
-
-    /// Adopt `metrics`, laying out a new block only when it actually moved.
-    /// Laying one out allocates (the values are shared with the frame still
-    /// in flight), so doing it per frame would put a heap allocation on the
-    /// render path for no change at all.
-    fn set_metrics(&mut self, metrics: CellGridMetrics) {
-        if self.metrics != metrics {
-            self.params = self.program.params(&metrics);
-            self.metrics = metrics;
-        }
-    }
 }
 
 /// Parameters for constructing a TerminalApp.
@@ -482,7 +432,7 @@ impl TerminalApp {
             atlas,
             atlas_generation: 0,
             cell_buffer: None,
-            scene: None,
+            scene: CellGridView::default(),
             background: None,
             has_presented: false,
             frame_px: [0, 0],
@@ -520,19 +470,9 @@ impl TerminalApp {
         self.atlas_generation += 1;
     }
 
-    /// The device-pixel lattice the scene kernels bake over: the window's
-    /// logical points scaled by the display density.
-    ///
-    /// Window events carry LOGICAL POINTS (`Surface::width_px`) while the
-    /// frame buffer the renderer hands us is device pixels, so the conversion
-    /// is not optional. `None` before the first window event, when there is
-    /// no window to measure and nothing to present into.
+    /// No frame exists before the first window event or at zero extent.
     fn device_frame(&self) -> Option<[u32; 2]> {
-        let scaled = [
-            (self.frame_px[0] as f32 * self.density).round() as u32,
-            (self.frame_px[1] as f32 * self.density).round() as u32,
-        ];
-        (scaled[0] != 0 && scaled[1] != 0).then_some(scaled)
+        (!self.frame_px.contains(&0)).then_some(self.frame_px)
     }
 
     /// A solid `rgba` over the whole frame, compiled once per frame size.
@@ -601,17 +541,29 @@ impl TerminalApp {
         // says nothing about *geometry*, which is why the grid shape is checked
         // separately below rather than trusted to come with a dirty line.
         let nothing_drawn_changed = !snapshot.lines.iter().any(|line| line.is_dirty);
-        let geometry_matches = self.scene.as_ref().is_some_and(|scene| {
-            let shape = scene.program.shape();
-            shape.cols == cols as u32
-                && shape.rows == rows as u32
-                && scene.metrics.cell_w == cell_width
-                && scene.metrics.cell_h == cell_height
-                && scene.metrics.scale == self.density
-        });
-        // `geometry_matches` is false while `scene` is `None`, so the first
-        // frame after startup always draws.
-        if nothing_drawn_changed && geometry_matches {
+        let border = [dbg_r, dbg_g, dbg_b, dbg_a];
+        let [frame_w, frame_h] = self.device_frame().unwrap_or([
+            (cols as f32 * cell_width * self.density).round() as u32,
+            (rows as f32 * cell_height * self.density).round() as u32,
+        ]);
+        self.ensure_atlas(cell_height);
+        let metrics = CellGridMetrics {
+            cell_w: cell_width,
+            cell_h: cell_height,
+            density: self.density,
+            scale: self.density,
+            tile_w: self.atlas.tile_px() as u32,
+            tile_h: self.atlas.tile_px() as u32,
+        };
+        let shape = |atlas: &GlyphAtlas| CellGridShape {
+            cols: cols as u32,
+            rows: rows as u32,
+            frame_w,
+            frame_h,
+            atlas_width: atlas.width() as u32,
+            atlas_height: atlas.height() as u32,
+        };
+        if nothing_drawn_changed && self.scene.matches(shape(&self.atlas), metrics, border) {
             return None;
         }
 
@@ -619,10 +571,6 @@ impl TerminalApp {
         let (dfg_r, dfg_g, dfg_b, _) = self.config.colors.foreground.to_f32_rgba();
         let default_fg_rgb = [dfg_r, dfg_g, dfg_b];
         let default_bg_rgb = [dbg_r, dbg_g, dbg_b];
-
-        // The snapshot's cell geometry is the source of truth for the
-        // atlas's bake size, not the startup config.
-        self.ensure_atlas(cell_height);
 
         // Fill or patch the cell buffer FIRST: baking a previously unseen
         // glyph may grow the atlas, and the program must be compiled against
@@ -636,116 +584,54 @@ impl TerminalApp {
             default_fg_rgb,
             default_bg_rgb,
         };
-        let row_stride = cols * pixelflow_core::CELL_STRIDE;
+        let row_stride = shape(packer.atlas).cells_row_width() as usize;
         let cache_valid = self.cell_buffer.as_ref().is_some_and(|cached| {
             cached.cols == cols
                 && cached.rows == rows
                 && cached.atlas_generation == self.atlas_generation
         });
 
-        let cells = if cache_valid {
-            let cached = self
-                .cell_buffer
-                .as_mut()
-                .expect("cache_valid guarantees cell_buffer is Some");
-            if !nothing_drawn_changed {
-                let buf = Arc::make_mut(&mut cached.cells);
-                for (row_idx, line) in snapshot.lines[..rows].iter().enumerate() {
-                    if !line.is_dirty {
-                        continue;
-                    }
-                    let row_start = row_idx * row_stride;
-                    let row_end = row_start + row_stride;
-                    packer.pack_row(&mut buf[row_start..row_end], &line.cells[..cols]);
-                }
-            }
-            Arc::clone(&cached.cells)
-        } else {
-            let mut buf = vec![0.0f32; rows * row_stride];
-            for (row_idx, line) in snapshot.lines[..rows].iter().enumerate() {
-                let row_start = row_idx * row_stride;
-                let row_end = row_start + row_stride;
-                packer.pack_row(&mut buf[row_start..row_end], &line.cells[..cols]);
-            }
-            let cells = Arc::new(buf);
-            let frame_cells = Arc::clone(&cells);
+        if !cache_valid {
             self.cell_buffer = Some(CachedCellBuffer {
-                cells,
+                cells: Arc::new(vec![0.; shape(packer.atlas).cells_len()]),
                 cols,
                 rows,
                 atlas_generation: self.atlas_generation,
             });
-            frame_cells
-        };
-
-        // The metric is in POINT space; the display scale is the contramap
-        // onto the frame's device-pixel lattice, not a factor folded into
-        // every extent. The atlas is baked at `density` texels per point, so
-        // that is exactly what `density` means here.
-        let metrics = CellGridMetrics {
-            cell_w: cell_width,
-            cell_h: cell_height,
-            density: self.density,
-            tile_w: self.atlas.tile_px() as u32,
-            tile_h: self.atlas.tile_px() as u32,
-            scale: self.density,
-        };
-        // The lattice the compiled kernels bake over. Before the first window
-        // event there is no window to measure: fall back to the grid's own
-        // extent, which is what the kernels would bake if the surface were
-        // tight to the grid.
-        let frame_px = self.device_frame().unwrap_or([
-            (cols as f32 * cell_width * self.density).round() as u32,
-            (rows as f32 * cell_height * self.density).round() as u32,
-        ]);
-        let shape = CellGridShape {
-            cols: cols as u32,
-            rows: rows as u32,
-            atlas_width: self.atlas.width() as u32,
-            atlas_height: self.atlas.height() as u32,
-            frame_w: frame_px[0],
-            frame_h: frame_px[1],
-        };
-        // (Re)compile only when an EXTENT moved — the grid gaining a column,
-        // the atlas growing, the window changing size. A change of metric
-        // (font size, display scale, tile size) is a parameter write into the
-        // block, which is what `set_metrics` does below.
-        let scene = match self.scene.take() {
-            Some(scene) if *scene.program.shape() == shape => scene,
-            _ => {
-                log::info!(
-                    "Compiling cell-grid scene: {}x{} cells, frame {}x{} px, atlas {}x{} texels",
-                    cols,
-                    rows,
-                    shape.frame_w,
-                    shape.frame_h,
-                    shape.atlas_width,
-                    shape.atlas_height
-                );
-                let program = pixelflow_graphics::render::scene::compile_platform_cell_grid(
-                    shape,
-                    [dbg_r, dbg_g, dbg_b, dbg_a],
-                );
-                CellGridScene::new(program, metrics)
+        }
+        let cache = self.cell_buffer.as_mut().expect("initialized cell buffer");
+        if !cache_valid || !nothing_drawn_changed {
+            let storage = Arc::make_mut(&mut cache.cells);
+            for (row, line) in storage
+                .chunks_exact_mut(row_stride)
+                .zip(&snapshot.lines[..rows])
+            {
+                if !cache_valid || line.is_dirty {
+                    GridCell::write_row(
+                        row,
+                        line.cells[..cols].iter().map(|glyph| packer.cell(glyph)),
+                    );
+                }
             }
-        };
-        let scene = self.scene.insert(scene);
-        scene.set_metrics(metrics);
-        Some(Scene::CellGrid(scene.program.frame(
-            &scene.params,
-            cells,
-            self.atlas.buffer(),
-        )))
+        }
+        // New glyphs may have grown the atlas while preparing these rows.
+        Some(
+            self.scene
+                .frame(
+                    shape(&self.atlas),
+                    metrics,
+                    border,
+                    [Arc::clone(&cache.cells), self.atlas.buffer()],
+                )
+                .into(),
+        )
     }
 
     /// Answer the engine's frame request.
     ///
     /// Either with a scene, or — when nothing has changed — with
     /// [`AppData::Skipped`], which returns the vsync token without waking the
-    /// coordinator. An idle terminal must not rasterize: the request arrives on
-    /// a fixed timer (`target_fps`, not a display link), so answering every one
-    /// with pixels means re-rendering identical output for as long as the
-    /// window is open.
+    /// coordinator. An idle terminal can skip repeated frames.
     fn send_frame(&mut self) {
         // The scene kernel paints the default background outside the grid
         // itself, so the frame is the scene — no outer clip/backdrop layer.
@@ -799,6 +685,7 @@ impl Actor<TerminalData, EngineEventControl, EngineEventManagement> for Terminal
         match ctrl {
             EngineEventControl::WindowCreated {
                 id,
+                frame_extent,
                 width_px,
                 height_px,
                 scale,
@@ -811,17 +698,18 @@ impl Actor<TerminalData, EngineEventControl, EngineEventManagement> for Terminal
                     scale
                 );
                 self.set_density(scale);
-                self.frame_px = [width_px, height_px];
+                self.frame_px = frame_extent;
 
                 // Window is now ready - send initial frame to start VSync loop
                 self.send_frame();
             }
             EngineEventControl::Resized {
                 id: _,
+                frame_extent,
                 width_px,
                 height_px,
             } => {
-                self.frame_px = [width_px, height_px];
+                self.frame_px = frame_extent;
                 use crate::term::{ControlEvent, EmulatorInput};
                 // Convert u32 pixels to u16 for ControlEvent
                 // Saturate at u16::MAX to prevent overflow panics
@@ -1096,6 +984,9 @@ struct TerminalAppParamsRegistered {
 }
 
 #[cfg(test)]
+mod tile_bench;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::io::event_monitor_actor::WriterManagement;
@@ -1227,6 +1118,7 @@ mod tests {
             id: WindowId(0),
             width_px: 1000,
             height_px: 800,
+            frame_extent: [1000, 800],
         };
         app.handle_control(resize_event)
             .expect("handle_control should succeed");
@@ -1540,6 +1432,7 @@ mod tests {
             id: WindowId(0),
             width_px: 500,
             height_px: 320,
+            frame_extent: [500, 320],
         };
         app.handle_control(resize).expect("resize");
         app.handle_data(request_frame())
@@ -1756,6 +1649,7 @@ mod tests {
             id: WindowId(0),
             width_px: 800,
             height_px: 480,
+            frame_extent: [800, 480],
         })
         .expect("resize");
 
@@ -1990,6 +1884,7 @@ mod tests {
             id: WindowId(0),
             width_px: 500,
             height_px: 320,
+            frame_extent: [500, 320],
         };
         inc.handle_control(resize.clone()).expect("inc resize");
         full.handle_control(resize).expect("full resize");
@@ -2078,5 +1973,17 @@ mod tests {
         );
         drop(ptr3);
         drop(frame3);
+    }
+    #[test]
+    fn clean_frame_resizes_even_when_grid_dimensions_hold() {
+        use pixelflow_graphics::render::{Frame, color::PlatformPixel};
+        let (mut app, _writer_rx, _tx, _engine) = create_test_app();
+        app.frame_px = [800, 480];
+        drop(app.build_scene().expect("initial frame"));
+        assert!(app.build_scene().is_none());
+        app.frame_px = [801, 480];
+        let resized = app.build_scene().expect("new frame extent");
+        resized.render(&mut Frame::<PlatformPixel>::new(801, 480), 1);
+        assert!(app.build_scene().is_none());
     }
 }

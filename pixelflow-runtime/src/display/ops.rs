@@ -29,6 +29,8 @@ pub enum DriverEmit {
 /// frame where the user actually did something pays one small amortized growth.
 #[derive(Debug, Default)]
 pub struct DriverOut {
+    /// Latest refresh in this native pump pass. Superseded opportunities are coalesced.
+    pub refresh: Option<crate::vsync_actor::Refresh>,
     pub emits: Vec<DriverEmit>,
 }
 
@@ -61,6 +63,10 @@ pub trait PlatformOps: Send + 'static {
     /// renderer waits for every present. How many a platform needs depends on how long its
     /// compositor holds a shown frame, so it is the platform's to say, by measurement.
     const FRAMES: usize;
+
+    /// Start observing display refreshes when attached to a platform actor.
+    /// Test drivers may inject observations directly through DriverOut.
+    fn observe_refresh(&mut self) {}
 
     /// One frame for `surface`, at its sample lattice (`frame_width × frame_height`), not its
     /// point extent. Its pitch is whatever this platform's memory needs, `>= frame_width`.
