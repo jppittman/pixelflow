@@ -262,8 +262,7 @@ pub fn scene([w, h]: [u32; 2], params: [Kernel; super::PARAMETERS]) -> Rgba {
     let terrain = sunset.terrain(&sky, [&x, &y], [&cx, &cy], &shift, &level);
     let guide = sunset.guide(&terrain.color, [&cx, &cy], &trace);
     let cat = sunset.cat([&cx, &cy], &face, &clock, &guide.color);
-    let world = terrain.select(&sky);
-    let scene = cat.select(&guide.select(&world));
+    let scene = cat.over(guide.over(terrain)).select(&sky);
     hud(&scene, scale, [&x, &y], &progress, &label)
 }
 

@@ -413,6 +413,18 @@ pub struct Surface {
 }
 
 impl Surface {
+    /// Group this surface above an already painted surface. A translucent
+    /// material must have sampled its backdrop when computing coverage.
+    /// Keep the combined support outside both arms so work shared by them
+    /// stays conditional when the group is selected against its background.
+    #[must_use]
+    pub fn over(self, below: Self) -> Self {
+        Self {
+            color: self.select(&below.color),
+            mask: below.mask.or(&self.mask),
+        }
+    }
+
     /// Outside the support, skip the entire material. Inside, the color
     /// already includes fractional coverage against its backdrop.
     #[must_use]
@@ -424,6 +436,36 @@ impl Surface {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grouped_surfaces_guard_shared_work_and_preserve_painter_order() {
+        let x = Kernel::x();
+        let below = Surface {
+            color: Rgba::rgb(0xff0000),
+            mask: x.lt(&k(2.)),
+        };
+        let above = Surface {
+            color: Rgba::rgb(0x00ff00),
+            mask: x.ge(&k(1.)).and(&x.lt(&k(3.))),
+        };
+        let group = above.over(below);
+        let sky = Rgba::rgb(0x0000ff);
+        let scene = group.select(&sky);
+        // The outer choice must reject all foreground work on sky pixels.
+        let outer = scene
+            .fold(&|_| None, &|mask, _, _| Some(mask.clone()))
+            .expect("group guard");
+        let grid = pixelflow_core::Lattice::frame(4, 1);
+        assert_eq!(grid.bake(&outer.select(1., 0.)).buffer(), &[1., 1., 1., 0.]);
+        let packed = crate::render::packed::packed_kernel(&scene, [16, 8, 0, 24]);
+        let words: Vec<_> = grid
+            .bake(&packed)
+            .buffer()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        assert_eq!(words, [0xffff0000, 0xff00ff00, 0xff00ff00, 0xff0000ff]);
+    }
 
     #[test]
     fn support_includes_glow_and_fractional_coverage() {

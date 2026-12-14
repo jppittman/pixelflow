@@ -98,7 +98,9 @@ packs the leaves and emits one word-valued conditional. The
 [Color composition](../pixelflow-graphics/README.md#compose-a-scene) is
 shared by 2-D and 3-D scenes. A fractional SDF hit mixes channels.
 A surface selects the finished material or the background using its
-conservative support. The [Foldlight sky](../pixelflow-runtime/examples/foldlight/sky.rs)
+conservative support. `Surface::over` unions the supports before the
+outer select. This keeps shading shared by multiple foreground materials
+beneath a common guard. The [Foldlight sky](../pixelflow-runtime/examples/foldlight/sky.rs)
 is written as ordinary scalar fields. The [materialization pass](../pixelflow-core/src/lattice/materialize.rs)
 in `compile_scene` discovers its three channels and caches them together.
 The level label stays live. The compiler
