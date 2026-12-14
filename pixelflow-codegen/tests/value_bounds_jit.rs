@@ -881,12 +881,25 @@ fn scope_running(traffic: &EmitTraffic, trips: u64) -> usize {
     }
 }
 
+/// `Σ_m ((X·(m + 1) + k) + X·(m + 1))`: [`WALL`] non-rematerializable values
+/// hoisted out of the fold and read twice inside it, so every tier's carry
+/// budget is filled before `hi` (read once at the latch) can claim a slot.
+fn a_wall_of_hoisted_values(k: &Kernel) -> Kernel {
+    let hoisted: Vec<Kernel> = (0..WALL)
+        .map(|m| Kernel::x().mul(&Kernel::constant((m + 1) as f32)))
+        .collect();
+    let terms: Vec<Kernel> = hoisted.iter().map(|h| h.add(k).add(h)).collect();
+    terms[1..]
+        .iter()
+        .fold(terms[0].clone(), |acc, term| acc.add(term))
+}
+
 /// The wall over `hi` trips when `hi` is a count, and over a literal seven
 /// when it is `None`: the kernel a value bound is compared with.
 fn the_wall_over(hi: Option<f32>) -> Kernel {
     match hi {
-        Some(n) => Kernel::over_values(Monoid::SUM, &zero(), &count(n), a_wall_of_values),
-        None => Kernel::sum_over(7, a_wall_of_values),
+        Some(n) => Kernel::over_values(Monoid::SUM, &zero(), &count(n), a_wall_of_hoisted_values),
+        None => Kernel::sum_over(7, a_wall_of_hoisted_values),
     }
 }
 

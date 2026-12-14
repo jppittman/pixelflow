@@ -56,7 +56,7 @@
 //! ends. There is no register-number table.
 
 use super::policy::{
-    self, Budget, CARRY_RESERVE, Candidate, EvictionRank, GENERAL_CARRY_RESERVE, Store,
+    self, Budget, CARRY_RESERVE, Candidate, CarryTier, EvictionRank, GENERAL_CARRY_RESERVE, Store,
 };
 use super::resource::{Frame, FrameBytes, In, InOut, Leases, Lent, Out, Pool, SlotLease, SlotName};
 use super::{Allocated, Emitted, Origin, RegisterAllocator};
@@ -103,6 +103,9 @@ struct Life {
     /// Whether its definition can be placed again, known before the scan: such
     /// a value is never stored, so it needs no slot.
     recompute: Recompute,
+    /// Whether its rematerializable definition reads the constant pool
+    /// ([`IsaBackend::reads_pool`]).
+    reads_pool: bool,
     /// The general registers lent to nothing right after its definition, by
     /// number: the allocator's record of that point, which a store placed
     /// there behind the scan ([`Scan::store_at_definition`]) draws on.
@@ -173,6 +176,7 @@ impl Liveness {
                 carried_until: None,
                 remat: None,
                 recompute: Recompute::No,
+                reads_pool: false,
                 free_general: 0,
             })
             .collect();
@@ -254,6 +258,7 @@ impl Liveness {
                         Operand::Target(_) | Operand::Frame(_) => None,
                     });
                     life.recompute = reads.next().map_or(Recompute::Leaf, Recompute::Reads);
+                    life.reads_pool = B::reads_pool(&pushed.inst);
                     assert!(
                         reads.next().is_none(),
                         "a rematerializable instruction reads at most one value"
@@ -370,6 +375,17 @@ fn layout(lives: &mut [Life], frame: &mut Frame) -> Result<(), CompileError> {
     Ok(())
 }
 
+/// Which carry priority tier `life` belongs to, or `None` when it should never
+/// occupy a carried register (zero-memory vector idioms such as zero, all-ones,
+/// or immediate loads).
+fn carry_tier(life: &Life, file: FileId) -> Option<CarryTier> {
+    match (life.recompute, file, life.reads_pool) {
+        (Recompute::No, _, _) | (_, FileId::General, _) => Some(CarryTier::Primary),
+        (_, _, true) => Some(CarryTier::PoolConst),
+        (_, _, false) => None,
+    }
+}
+
 /// The values each loop carries in registers, from before its head to its
 /// latch: the ones whose reads inside it save the most reloads, while no loop
 /// has more of a file's registers carried than the file's budget.
@@ -406,6 +422,9 @@ fn plan_carries(live: &Liveness, reads: &[usize], budget: Budget) -> Vec<Vec<u64
         if !life.read || budget[file as usize] == 0 {
             continue;
         }
+        let Some(tier) = carry_tier(life, file) else {
+            continue;
+        };
         let own = &reads[life.reads.clone()];
         let mut chosen: Vec<usize> = Vec::new();
         for (l, facts) in loops.iter().enumerate() {
@@ -440,6 +459,7 @@ fn plan_carries(live: &Liveness, reads: &[usize], budget: Budget) -> Vec<Vec<u64
             };
             chosen.push(l);
             candidates.push(Candidate {
+                tier,
                 weight: reloads.saturating_add(latch_stores),
                 class: file,
                 live_across: inside[l].clone(),
