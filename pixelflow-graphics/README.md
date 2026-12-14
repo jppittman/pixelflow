@@ -52,11 +52,11 @@ SIMD batch when no lane needs it.
 
 [Foldlight](../pixelflow-runtime/examples/foldlight/art.rs) builds terrain over
 the sky, a flight guide over the terrain, then the cat. Each material uses
-the previous surface's continuous color for partial coverage. Use
-`cat.over(guide.over(terrain)).select(&sky)` to put the union of the three
-supports around the whole foreground. Individual selects alone can leave
-terrain shading shared by all three materials outside their guards, which
-makes the CPU evaluate it even on empty sky. The HUD mixes over the resulting
+the previous surface's continuous color for partial coverage. Write
+`cat.select(&guide.select(&terrain.select(&sky)))` in painter priority order.
+The CPU compiler detects shading shared across that outer split and derives a
+single guard from the union of the three masks. A batch of sky pixels can
+skip the shared terrain work. The HUD mixes over the resulting
 tree once in the source. Keep choices at useful boundaries since mixing two
 independent choice trees can multiply their leaf counts.
 

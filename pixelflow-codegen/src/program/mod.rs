@@ -7,12 +7,14 @@
 //! produces and what allocation and emission consume, which is why it lives
 //! under neither. The stages that build it are [`Nest`], [`Own`] and [`Layout`].
 
+mod demand;
 mod lattice;
 mod layout;
 mod lower;
 mod ownership;
 mod scopes;
 mod tree;
+pub(crate) use demand::FactorDemand;
 pub(crate) use lattice::{Collapse, Domain, Factored};
 pub(crate) use layout::Layout;
 pub(crate) use lower::arena_to_schedule;

@@ -731,3 +731,31 @@ fn backend_is_chosen_only_when_the_composed_field_is_demanded() {
         assert_eq!(result.buffer(), cpu.buffer());
     }
 }
+
+#[test]
+fn shared_shading_respects_overlaps_mixed_batches_and_tail() {
+    let x = Kernel::x();
+    let shared = x.mul(&x);
+    let mask = |lo, hi| {
+        x.ge(&Kernel::constant(lo))
+            .and(&x.lt(&Kernel::constant(hi)))
+    };
+    let first = shared.add(&Kernel::constant(1.));
+    let second = shared.add(&Kernel::constant(2.));
+    let third = shared.add(&Kernel::constant(3.));
+    let field = mask(18., 27.).select(
+        first,
+        mask(23., 42.).select(second, mask(39., 52.).select(third, -1.)),
+    );
+    let grid = Lattice::frame(69, 1).bake(&field);
+    for (i, &value) in grid.buffer().iter().enumerate() {
+        let square = (i * i) as f32;
+        let expected = match i {
+            18..=26 => square + 1.,
+            27..=41 => square + 2.,
+            42..=51 => square + 3.,
+            _ => -1.,
+        };
+        assert_eq!(value, expected, "column {i}");
+    }
+}

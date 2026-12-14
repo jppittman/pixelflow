@@ -98,9 +98,12 @@ packs the leaves and emits one word-valued conditional. The
 [Color composition](../pixelflow-graphics/README.md#compose-a-scene) is
 shared by 2-D and 3-D scenes. A fractional SDF hit mixes channels.
 A surface selects the finished material or the background using its
-conservative support. `Surface::over` unions the supports before the
-outer select. This keeps shading shared by multiple foreground materials
-beneath a common guard. The [Foldlight sky](../pixelflow-runtime/examples/foldlight/sky.rs)
+conservative support. The CPU [demand pass](../pixelflow-codegen/src/program/demand.rs)
+factors a root chain of selects before traversal. When the first and a
+later hit share per-pixel work unused by the masks and final fallback,
+their enclosing guard is the union of all hit masks. The inner selects
+retain first-match priority. This is one restricted case of backward
+demand analysis. Metal still sees the original choices. The [Foldlight sky](../pixelflow-runtime/examples/foldlight/sky.rs)
 is written as ordinary scalar fields. The [materialization pass](../pixelflow-core/src/lattice/materialize.rs)
 in `compile_scene` discovers its three channels and caches them together.
 The level label stays live. The compiler
