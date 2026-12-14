@@ -393,22 +393,18 @@ impl Pixel for Bgra8 {
 /// Pixel format for X11 (XImage with ZPixmap on little-endian).
 pub type X11Pixel = Bgra8;
 
-/// Pixel format for Cocoa (CGImage with kCGImageAlphaPremultipliedLast).
-pub type CocoaPixel = Rgba8;
-
 /// Pixel format for Web (ImageData).
 pub type WebPixel = Rgba8;
 
 /// The platform's framebuffer pixel format, and with it the byte order every
-/// packed kernel packs for ([`Pixel::packed_shifts`]).
-#[cfg(target_os = "macos")]
-pub type PlatformPixel = Rgba8;
-
-/// See the macOS variant.
-#[cfg(target_os = "linux")]
+/// packed kernel packs for ([`Pixel::packed_shifts`]). BGRA on both
+/// desktops: what an X11 `ZPixmap` is on little-endian, and what the macOS
+/// window server composites an `IOSurface` as natively
+/// (`docs/runtime/2026-12-11-zero-copy-presentation.md` §3.9).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub type PlatformPixel = Bgra8;
 
-/// See the macOS variant.
+/// See the desktop variant.
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub type PlatformPixel = Rgba8;
 

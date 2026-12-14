@@ -13,8 +13,8 @@ const FONT_DATA: &[u8] = include_bytes!("../assets/DejaVuSansMono-Fallback.ttf")
 /// glyph kernel would.
 fn pixel_centered(k: &Kernel) -> Kernel {
     k.at(
-        &Kernel::x().add(&Kernel::constant(0.5)),
-        &Kernel::y().add(&Kernel::constant(0.5)),
+        Kernel::x().add(&Kernel::constant(0.5)),
+        Kernel::y().add(&Kernel::constant(0.5)),
     )
 }
 

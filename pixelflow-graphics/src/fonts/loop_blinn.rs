@@ -200,7 +200,21 @@ impl Glyph {
     pub fn kernel(&self) -> Kernel {
         self.support
             .contains()
-            .select(&coverage(&self.area), &constant(0.0))
+            .select(coverage(&self.area), constant(0.0))
+    }
+
+    /// Paint the glyph with two continuous materials. Fractional coverage
+    /// blends inside the support. Outside it the entire ink arm can be skipped.
+    #[must_use]
+    pub fn paint(
+        &self,
+        ink: impl Into<crate::scene3d::Rgba>,
+        paper: impl Into<crate::scene3d::Rgba>,
+    ) -> crate::scene3d::Rgba {
+        let paper = paper.into();
+        ink.into()
+            .mix(coverage(&self.area), &paper)
+            .select(&self.support.contains(), &paper)
     }
 
     /// **Glyphs form a monoid, and this is its operation.** Signed areas
@@ -232,13 +246,8 @@ impl Glyph {
         }
     }
 
-    /// `kernel` — [`Self::kernel`] itself, or a `Kernel::at` contramap of
-    /// it (a placement, a pixel-center shift) — compiled at `extent`. The
-    /// piece table the fold reads travels with `kernel` itself (see
-    /// [`Self`]'s docs), so there is nothing further to bind here — a bare
-    /// `Lattice::bake` still refuses `kernel` because it *declares* a
-    /// buffer, so this goes through `Manifold::compile`/`bind` directly,
-    /// with an empty binding list.
+    /// Bind the supplied glyph field at its default uniforms. Its coefficient
+    /// table travels with it through coordinate changes.
     #[must_use]
     pub fn bound(&self, kernel: &Kernel, extent: [u32; 2]) -> BoundManifold {
         Manifold::compile(kernel, extent).bind(&[])
@@ -248,7 +257,7 @@ impl Glyph {
     /// (trivially — see [`Self::bound`]), collapse.
     #[must_use]
     pub fn bake(&self, kernel: &Kernel, lattice: Lattice) -> DiscreteManifold {
-        lattice.collapse(&self.bound(kernel, lattice.extent))
+        lattice.bake(kernel)
     }
 }
 
@@ -557,7 +566,7 @@ impl SignedArea {
     /// This area where `inside` holds, [`SignedArea::zero`] elsewhere —
     /// exact wherever the area is already zero outside `inside`.
     fn masked(&self, inside: &Kernel) -> Self {
-        Self(inside.select(&self.0, &constant(0.0)))
+        Self(inside.select(&self.0, constant(0.0)))
     }
 }
 
@@ -568,7 +577,7 @@ fn coverage(area: &SignedArea) -> Kernel {
     let c = area.0.abs().min(&one);
     let full = c.ge(&constant(1.0 - COVERAGE_SNAP));
     let empty = c.le(&constant(COVERAGE_SNAP));
-    full.select(&one, &empty.select(&zero, &c))
+    full.select(&one, empty.select(&zero, &c))
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -619,7 +628,7 @@ type Coeff<'a> = &'a dyn Fn(usize) -> Kernel;
 /// Piece `i`'s row, column by column: the one [`Coeff`] the fold reads
 /// through, `i` being the fold's own reduce binder.
 fn row_at<'a>(table: &'a Kernel, i: &'a Kernel) -> impl Fn(usize) -> Kernel + 'a {
-    move |k| table.at(&Kernel::constant(k as f32), i)
+    move |k| table.at(Kernel::constant(k as f32), i)
 }
 
 /// One coordinate of a piece's arc, measured from its start:

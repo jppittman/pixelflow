@@ -474,9 +474,12 @@ dependencies = [
  "libc",
  "log",
  "nix 0.30.1",
+ "pixelflow-codegen",
  "pixelflow-core",
  "pixelflow-graphics",
+ "pixelflow-ir",
  "pixelflow-runtime",
+ "pixelflow-search",
  "pkg-config",
  "pprof",
  "rexpect",
@@ -1655,6 +1658,7 @@ checksum = "3b3cff922bd51709b605d9ead9aa71031d81447142d828eb4a6eba76fe619f9b"
 name = "pixelflow-codegen"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "criterion",
  "libc",
  "pixelflow-ir",
@@ -1753,6 +1757,7 @@ dependencies = [
  "libc",
  "log",
  "pixelflow-codegen",
+ "pixelflow-compiler",
  "pixelflow-core",
  "pixelflow-graphics",
  "pkg-config",

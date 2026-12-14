@@ -13,6 +13,9 @@ the kernel is collapsed over (§5). `fonts/`, `render/` have their own intent.
   (`render/packed.rs`): a choice between colours is one select on words.
 - Colour as input data (`Color`) and the buffer `Frame<P>`; glyph coverage
   (`fonts/`); analytic 3-D scenes as `Kernel`s, no march (`scene3d.rs`).
+- Bounded 2-D distance fields and paint layers (`sdf`), diffuse spherical
+  harmonics and local visibility (`lighting`). Shape support is evaluated
+  at scene construction, and pixel work is expressed in kernels.
 - Rendering a scene: one collapse call per stripe, stripes across threads,
   stores landing in the frame's own memory (`render/scene.rs`).
 

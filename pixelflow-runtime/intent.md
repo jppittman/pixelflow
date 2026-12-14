@@ -11,8 +11,8 @@ language: it is the actors, threads and drivers around a collapse.
   troupe's `[main]` actor, so it runs on the thread that built the `Troupe`.
 - `platform::PlatformPixel` re-exports the graphics framebuffer format;
   `platform::PlatformMemory` is where a frame's pixels live, chosen per OS beside it;
-  `PlatformFrame` is the two together. `pixel` re-exports all three, and
-  `pixel::heap_frame` makes the heap frame every platform can show by copying.
+  `PlatformFrame` is the two together. `pixel` re-exports all three;
+  `testing::frame` makes one with no platform running.
 - The frame buffers: at a resize `WindowKeeper` has the platform allocate
   `PlatformOps::FRAMES` of them (`PlatformOps::allocate`), lends them and takes
   them back.

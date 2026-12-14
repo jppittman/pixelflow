@@ -55,7 +55,7 @@ language the author writes. The author writes the algorithm; each backend
 | `If`'s one shape | yes: two guarded own-blocks and a select | | the guard's instructions | `program/ownership.rs`, `program/layout.rs`, `emit/select.rs` |
 | hoisting | | yes: the apply rule | | `program/scopes.rs` (`Nest`) |
 | a discrete kernel's realization (broadcast / load / gather) | | yes: read off its index's variance | the instruction | `emit/select.rs` |
-| materialization (which sub-kernels to tabulate) | | yes, per backend | | nothing chooses it today; `bake` is sugar |
+| materialization (which sub-kernels to tabulate) | | yes, per backend | | [initial repeated-scene policy](../../pixelflow-core/src/lattice/materialize.rs) shared by CPU and Metal |
 | `Write`/`Seq` | | | CPU mechanics for performing an application | `pixelflow-ir/src/passes/lattice.rs` — **wrong crate**, same move |
 | register allocation, rematerialization, carries | | | CPU only; a GPU's vendor compiler allocates | `emit/regalloc/` |
 | the uniform block and the `ctx` pointers | | | the ABI | `emit/`, `jit_cache.rs` |

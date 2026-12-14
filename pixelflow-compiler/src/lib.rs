@@ -77,6 +77,17 @@ use proc_macro::TokenStream;
 ///   their declared types — a kernel-typed one as a `&Kernel` — and, when
 ///   it has uniform parameters and no kernel-typed one, its `Args` record
 ///   (see *Binding times* below).
+/// - A `pub fn Pack(r: f32, g: f32) -> u32` declares a word-valued field
+///   function. In Rust, `Pack.at(r, g)` accepts scalar literals and owned or borrowed
+///   kernels and returns `Bits`. `Pack.kernel()` gives the same function as a `KernelFn`
+///   for further composition. Any number of scalar field arguments is allowed.
+///   Arguments are grafted at construction so they retain their own uniforms.
+/// - An item returning a library field such as `Pair` composes host values.
+///   Import its PascalCase type name at the invocation. Define `From<u32>`
+///   for integer literals, `From<f32>` for float literals as needed, and
+///   `fn select(&self, mask: &Kernel, other: &Self) -> Self` for choices.
+///   The field type determines the meaning of a literal. Scalar parameters
+///   of these entries accept values convertible to `Kernel`.
 /// - A private `fn` is a **helper**: type-checked once, inlined at each call.
 ///   Helpers may call helpers; a cycle is refused, because the language is a
 ///   DAG. `X` and `Y` appear only in entries — a helper takes its
@@ -135,7 +146,12 @@ use proc_macro::TokenStream;
 ///
 /// # Types
 ///
-/// Every expression is an `f32` or a `bool`. A comparison (`<`, `<=`, `>`,
+/// An integer literal in a `u32` position preserves all 32 bits.
+/// To pack a byte use
+/// `(x * 255.0).clamp(0.0, 255.0).trunc_to_int()`. Truncation uses the IR's
+/// signed conversion and returns its bit pattern. Combine words with `&` and
+/// `|`, or shift left by an integer literal in `0..32`.
+/// A comparison (`<`, `<=`, `>`,
 /// `>=`, `==`, `!=`) gives a `bool`; `&` and `|` combine two `bool`s; an
 /// `if c { a } else { b }` chooses by one, and both arms have the same type.
 /// A `bool` where an `f32` is expected, or the reverse, is a type error at
