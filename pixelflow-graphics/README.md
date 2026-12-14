@@ -60,7 +60,8 @@ independent choice trees can multiply their leaf counts.
 The [sunset](../pixelflow-runtime/examples/foldlight/sky.rs) follows the
 [psychedelic shader](src/render/psychedelic.rs). A scalar function supplies
 each channel with shared coordinates and different palette values. Foldlight
-bakes the static RGB fields into one float atlas at scene construction.
+supplies ordinary fields. The scene compiler automatically selects the static
+RGB expressions and bakes them into one float atlas per compiled scene.
 The scene samples pixel centers, so the bake evaluates each channel at
 `(X + 0.5, Y + 0.5)` on the integer lattice. This preserves fractional
 blending with moving geometry. The level label stays live.

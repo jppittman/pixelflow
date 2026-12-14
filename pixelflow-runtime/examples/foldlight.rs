@@ -441,3 +441,11 @@ fn compare_surfaces(extent: [u32; 2]) {
 #[cfg(all(test, feature = "metal", target_os = "macos"))]
 #[path = "foldlight/bench.rs"]
 mod bench;
+
+#[test]
+fn discovers_static_background() {
+    let (color, _) = field(SIZE);
+    let k = pixelflow_graphics::render::packed::packed_kernel(&color, [16, 8, 0, 24]);
+    let p = pixelflow_core::lattice::materialize::Plan::discover(&k);
+    assert_eq!(p.selected(SIZE).len(), 3);
+}

@@ -122,7 +122,9 @@ mod metal {
             color: &Rgba,
             params: [Uniform; N],
         ) -> Result<Self::Program<N>, Box<dyn std::error::Error>> {
-            let program = self.compile_surface(&crate::render::packed::surface_kernel(color))?;
+            let field = crate::render::packed::surface_kernel(color);
+            let program =
+                self.compile_surface(&crate::render::packed::schedule_scene(&field, self.extent))?;
             Ok(MetalScene {
                 extent: self.extent,
                 program: Arc::new(Mutex::new(program)),

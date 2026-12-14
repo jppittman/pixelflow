@@ -1,5 +1,5 @@
 //! Sunset material. All three channels sample the same landscape fields.
-//! Bake at drawable resolution so moving edges blend against full precision RGB.
+//! The scene compiler chooses which fields survive between frames.
 use super::{DiscreteManifold, HEIGHT, Kernel, Rgba, WIDTH, k};
 use pixelflow_compiler::kernel;
 
@@ -181,22 +181,7 @@ pub fn background([w, h]: [u32; 2], s: f32, lettering: &Kernel) -> Rgba {
         let text = tint(&framed, CREAM, lettering.max(&k(0.)));
         tint(&text, 0x6bfcde, lettering.neg().max(&k(0.)))
     };
-    bake_rgb([w, h], [16, 8, 0].map(channel))
-}
-
-fn bake_rgb([w, h]: [u32; 2], channels: [Kernel; 3]) -> Rgba {
-    // Keep the three planes in one binding alongside labels, heights and guide.
-    let lattice = pixelflow_core::Lattice::new([w, h]);
-    let mut planes = Vec::with_capacity(w as usize * h as usize * 3);
-    // bake samples integer indices. Scene programs sample pixel centers.
-    let x_center = Kernel::x().add(&k(0.5));
-    let y_center = Kernel::y().add(&k(0.5));
-    for channel in channels {
-        planes.extend_from_slice(lattice.bake(&channel.at(&x_center, &y_center)).buffer());
-    }
-    let atlas = DiscreteManifold::new(planes, w as usize, 3 * h as usize).kernel();
-    let plane = |index: u32| atlas.at(Kernel::x(), Kernel::y().add(&k((index * h) as f32)));
-    Rgba::new(plane(0), plane(1), plane(2), 1.)
+    Rgba::new(channel(16), channel(8), channel(0), 1.)
 }
 
 // Positive coverage is cream, negative coverage is mint. The glyphs are disjoint.
@@ -320,18 +305,4 @@ fn strokes(msg: &str, height: f32, s: f32, mut plot: impl FnMut(usize, usize, f3
             }
         }
     }
-}
-
-#[test]
-fn baked_planes_sample_scene_centers() {
-    let color = bake_rgb([3, 2], [Kernel::x(), Kernel::y(), k(0.25)]);
-    let lattice = pixelflow_core::Lattice::new([3, 2]);
-    color.fold(
-        &|[r, g, b, _]| {
-            assert_eq!(lattice.bake(r).buffer(), &[0.5, 1.5, 2.5, 0.5, 1.5, 2.5]);
-            assert_eq!(lattice.bake(g).buffer(), &[0.5, 0.5, 0.5, 1.5, 1.5, 1.5]);
-            assert_eq!(lattice.bake(b).buffer(), &[0.25; 6]);
-        },
-        &|_, _, _| panic!("expected a single RGB table"),
-    );
 }

@@ -142,6 +142,8 @@ pub struct Cpu;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod backend;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub mod materialize;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub use backend::LatticeBackend;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub use backend::Metal;

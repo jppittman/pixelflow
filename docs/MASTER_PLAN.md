@@ -99,11 +99,9 @@ packs the leaves and emits one word-valued conditional. The
 shared by 2-D and 3-D scenes. A fractional SDF hit mixes channels.
 A surface selects the finished material or the background using its
 conservative support. The [Foldlight sky](../pixelflow-runtime/examples/foldlight/sky.rs)
-uses shared geometry and bakes three float channels at pixel centers once
-per scene build. The level label stays live. Automatic materialization
-remains open. Spatial variance alone treats uniforms as constant within
-a frame. Reuse across frames also requires stable inputs, an identical
-sampling grid and a backend cost estimate. The compiler
+is written as ordinary scalar fields. The [materialization pass](../pixelflow-core/src/lattice/materialize.rs)
+in `compile_scene` discovers its three channels and caches them together.
+The level label stays live. The compiler
 elaborates library literals through Rust `From` implementations. Graphics
 owns their color meaning. The renderer quantizes once at the output.
 
@@ -196,3 +194,31 @@ the corresponding link here. When a prototype lands, replace its local
 qualification with a durable reference and refresh the verification commit.
 Keep measurements with their [evidence](results/) and link the result from
 the decision it informs.
+
+## Automatic materialization in repeated scenes
+
+At scene compilation the final packed field has a known pixel-center grid.
+After linking and coordinate substitution, spatial variance says which axes
+and free binders a value reads. A separate dependency analysis marks every
+uniform and externally supplied buffer dynamic, propagating that mark to
+its readers. A table carried by the kernel is immutable. Derivatives defer
+the entire optimization until a future pass can lower them first.
+
+Consider expensive two-dimensional scalar expressions feeding dynamic
+consumers, or the root of a static scalar field. Rank by distinct operator
+cost. Try prefixes of that ranking and count what actually disappears
+from the residual DAG, charging ten times the default gather cost per
+plane as an experimental margin. Reject plans outside the buffer-slot
+or exact float-index budgets. The CPU builds one float atlas for the
+selected planes at scene compilation. Both renderers read it on the same
+grid. Resizing recompiles the scene. One-shot packing remains available.
+
+This is a scheduling heuristic ahead of the e-graph. Branch probabilities,
+amortization, backend-specific costs and caching across changes to only
+some uniforms remain open. A different sampling grid would need a new
+proof. Never replace a continuous function before a downstream warp.
+
+Run `cargo run --release -p pixelflow-pipeline --example static_fields`
+for the 17 scalar benchmarks and the packed psychedelic field. The scores
+are relative operator costs. Measured Foldlight timings require the
+ignored `foldlight_backend_bench` test on a Metal device.

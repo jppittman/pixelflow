@@ -117,6 +117,11 @@ pub fn packed_kernel(color: &Rgba, shifts: [u32; 4]) -> Kernel {
         .into_kernel()
 }
 
+/// Schedule a repeated scene after all coordinate substitutions and color choices.
+pub(super) fn schedule_scene(field: &Kernel, extent: [u32; 2]) -> Kernel {
+    pixelflow_core::lattice::materialize::Plan::discover(field).pixel_program(extent)
+}
+
 /// The scalar half of [`packed_kernel`]'s pack: one `[0, 1]` RGBA value as
 /// the `u32` word the kernel would compute for it.
 ///
@@ -165,13 +170,19 @@ impl PackedManifold {
     /// JIT's, or a compile failure.
     #[must_use]
     pub fn compile(color: &Rgba, shifts: [u32; 4], extent: [u32; 2]) -> Self {
-        Self::on_lattice(color, shifts, &Lattice::new(extent))
+        Self {
+            shifts,
+            program: Lattice::new(extent).compile_pixels(&packed_kernel(color, shifts)),
+        }
     }
 
     pub(super) fn on_lattice(color: &Rgba, shifts: [u32; 4], lattice: &Lattice) -> Self {
         Self {
             shifts,
-            program: lattice.compile_pixels(&packed_kernel(color, shifts)),
+            program: lattice.compile_pixels(&schedule_scene(
+                &packed_kernel(color, shifts),
+                lattice.extent,
+            )),
         }
     }
 
