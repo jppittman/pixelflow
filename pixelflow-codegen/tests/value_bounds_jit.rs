@@ -883,10 +883,29 @@ fn scope_running(traffic: &EmitTraffic, trips: u64) -> usize {
 
 /// The wall over `hi` trips when `hi` is a count, and over a literal seven
 /// when it is `None`: the kernel a value bound is compared with.
+///
+/// The body reads `WALL` loop-invariant non-rematerializable values (`X + m`)
+/// twice each so they outbid `hi` (read once at the latch) and fill every
+/// carried vector register on every tier, forcing `hi` into a stack slot.
 fn the_wall_over(hi: Option<f32>) -> Kernel {
+    let body = |k: &Kernel| {
+        let terms: Vec<Kernel> = (0..WALL)
+            .map(|m| {
+                let invariant = Kernel::x().add(&Kernel::constant((m + 1) as f32));
+                invariant.add(k).mul(&invariant)
+            })
+            .collect();
+        let chain = |terms: &[Kernel]| {
+            terms[1..]
+                .iter()
+                .fold(terms[0].clone(), |acc, term| acc.add(term))
+        };
+        let reversed: Vec<Kernel> = terms.iter().rev().cloned().collect();
+        chain(&terms).add(&chain(&reversed))
+    };
     match hi {
-        Some(n) => Kernel::over_values(Monoid::SUM, &zero(), &count(n), a_wall_of_values),
-        None => Kernel::sum_over(7, a_wall_of_values),
+        Some(n) => Kernel::over_values(Monoid::SUM, &zero(), &count(n), body),
+        None => Kernel::sum_over(7, body),
     }
 }
 

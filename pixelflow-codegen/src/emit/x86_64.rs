@@ -396,6 +396,11 @@ pub(super) trait X86: Sized + 'static {
     const OPMASKS: &'static [u8] = &[];
     /// Bytes per vector register and per vector frame slot.
     const VECTOR_BYTES: u64;
+    /// Relative per-read carry weight of a stack-reloaded value on this tier.
+    const SPILL_CARRY_WEIGHT: usize;
+    /// Relative per-read carry weight of a pool-reading constant (`LoadConst`)
+    /// on this tier.
+    const POOL_CARRY_WEIGHT: usize;
 
     /// All-ones in register `dst`, whatever it held.
     fn ones(dst: impl RegField) -> EncodedInst;
@@ -574,6 +579,17 @@ impl<B: X86> IsaBackend for B {
 
     fn reads_pool<S: Stage>(inst: &Op<S, B>) -> bool {
         matches!(inst, Op::Vector(Inst::LoadConst { .. }))
+    }
+
+    const SPILL_CARRY_WEIGHT: usize = B::SPILL_CARRY_WEIGHT;
+
+    fn carry_read_weight(inst: &Op<Selected, B>) -> usize {
+        match inst {
+            Op::Vector(Inst::LoadConst { .. }) => B::POOL_CARRY_WEIGHT,
+            Op::Vector(Inst::Zero { .. } | Inst::Ones { .. }) => 0,
+            Op::Vector(Inst::Extra(extra)) if B::rematerializable_extra(extra) => 0,
+            _ => B::SPILL_CARRY_WEIGHT,
+        }
     }
 
     fn walk<T: Stage>(inst: &Op<Selected, B>, f: &mut impl Rebind<T>) -> Op<T, B> {

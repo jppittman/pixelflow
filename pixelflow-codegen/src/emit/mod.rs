@@ -664,6 +664,19 @@ trait IsaBackend: Sized + 'static {
     /// constant into a register without reading memory.
     fn reads_pool<S: Stage>(inst: &Self::Inst<S>) -> bool;
 
+    /// Relative per-read carry weight of a stack-reloaded value (also used for
+    /// block parameters and loop parameter latch stores). Pool-reading
+    /// rematerializable instructions return a smaller positive weight from
+    /// [`Self::carry_read_weight`], and zero-memory idioms return `0`.
+    const SPILL_CARRY_WEIGHT: usize;
+
+    /// Relative per-read benefit of carrying the value defined by `inst` in a
+    /// register across a loop instead of rematerializing or reloading it: `0`
+    /// for zero-memory rematerializable idioms, a reduced positive weight for
+    /// pool-reading constants, and [`Self::SPILL_CARRY_WEIGHT`] for
+    /// stack-reloaded values.
+    fn carry_read_weight(inst: &Self::Inst<Selected>) -> usize;
+
     /// Rebuild `inst` at stage `T`, visiting each operand once, in field
     /// order. The only per-instruction traversal.
     fn walk<T: Stage>(inst: &Self::Inst<Selected>, f: &mut impl Rebind<T>) -> Self::Inst<T>;
@@ -2770,5 +2783,84 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn avx2_carry_weight_ordering() {
+        let (mut b, _) = build::Builder::<avx2::Avx2>::new();
+        avx2::Avx2::enter(&mut b);
+        let zero = avx2::Avx2::lane(&mut b, LaneOp::Const(0.0)).expect("zero");
+        let ones = avx2::Avx2::lane(&mut b, LaneOp::Const(f32::from_bits(u32::MAX))).expect("ones");
+        let pool = avx2::Avx2::lane(&mut b, LaneOp::Const(1.5)).expect("pool const");
+        let sum = avx2::Avx2::lane(&mut b, LaneOp::Binary(BinaryOp::Add, zero, pool)).expect("add");
+        let _ = (ones, sum);
+        avx2::Avx2::ret(&mut b);
+        let f = b.finish();
+        let insts = &f.blocks[0].insts;
+
+        // insts: [0]=Enter, [1]=Zero, [2]=Ones, [3]=LoadConst, [4]=Add, [5]=Ret
+        let w_zero = avx2::Avx2::carry_read_weight(&insts[1].inst);
+        let w_ones = avx2::Avx2::carry_read_weight(&insts[2].inst);
+        let w_pool = avx2::Avx2::carry_read_weight(&insts[3].inst);
+        let w_add = avx2::Avx2::carry_read_weight(&insts[4].inst);
+        assert_eq!(w_zero, 0);
+        assert_eq!(w_ones, 0);
+        assert!(w_pool > 0);
+        assert!(w_add > w_pool);
+        assert_eq!(w_add, avx2::Avx2::SPILL_CARRY_WEIGHT);
+    }
+
+    #[test]
+    fn avx512_carry_weight_ordering() {
+        let (mut b, _) = build::Builder::<avx512::Avx512>::new();
+        avx512::Avx512::enter(&mut b);
+        let zero = avx512::Avx512::lane(&mut b, LaneOp::Const(0.0)).expect("zero");
+        let ones =
+            avx512::Avx512::lane(&mut b, LaneOp::Const(f32::from_bits(u32::MAX))).expect("ones");
+        let pool = avx512::Avx512::lane(&mut b, LaneOp::Const(1.5)).expect("pool const");
+        let sum =
+            avx512::Avx512::lane(&mut b, LaneOp::Binary(BinaryOp::Add, zero, pool)).expect("add");
+        let _ = (ones, sum);
+        avx512::Avx512::ret(&mut b);
+        let f = b.finish();
+        let insts = &f.blocks[0].insts;
+
+        let w_zero = avx512::Avx512::carry_read_weight(&insts[1].inst);
+        let w_ones = avx512::Avx512::carry_read_weight(&insts[2].inst);
+        let w_pool = avx512::Avx512::carry_read_weight(&insts[3].inst);
+        let w_add = avx512::Avx512::carry_read_weight(&insts[4].inst);
+        assert_eq!(w_zero, 0);
+        assert_eq!(w_ones, 0);
+        assert!(w_pool > 0);
+        assert!(w_add > w_pool);
+        assert_eq!(w_add, avx512::Avx512::SPILL_CARRY_WEIGHT);
+    }
+
+    #[test]
+    fn aarch64_carry_weight_ordering() {
+        let (mut b, _) = build::Builder::<aarch64::Neon>::new();
+        aarch64::Neon::enter(&mut b);
+        let zero = aarch64::Neon::lane(&mut b, LaneOp::Const(0.0)).expect("zero");
+        let fmov = aarch64::Neon::lane(&mut b, LaneOp::Const(1.0)).expect("fmov imm");
+        let pool = aarch64::Neon::lane(&mut b, LaneOp::Const(1.234_567)).expect("pool const");
+        let sum =
+            aarch64::Neon::lane(&mut b, LaneOp::Binary(BinaryOp::Add, zero, pool)).expect("add");
+        let _ = (fmov, sum);
+        aarch64::Neon::ret(&mut b);
+        let f = b.finish();
+        let insts = &f.blocks[0].insts;
+
+        // insts: [0]=Enter, [1]=AdrpAdd, [2]=Zero, [3]=FmovImm, [4]=LoadConst, [5]=Add, [6]=Ret
+        let w_adrp = aarch64::Neon::carry_read_weight(&insts[1].inst);
+        let w_zero = aarch64::Neon::carry_read_weight(&insts[2].inst);
+        let w_fmov = aarch64::Neon::carry_read_weight(&insts[3].inst);
+        let w_pool = aarch64::Neon::carry_read_weight(&insts[4].inst);
+        let w_add = aarch64::Neon::carry_read_weight(&insts[5].inst);
+        assert_eq!(w_adrp, aarch64::Neon::SPILL_CARRY_WEIGHT);
+        assert_eq!(w_zero, 0);
+        assert_eq!(w_fmov, 0);
+        assert!(w_pool > 0);
+        assert!(w_add > w_pool);
+        assert_eq!(w_add, aarch64::Neon::SPILL_CARRY_WEIGHT);
     }
 }

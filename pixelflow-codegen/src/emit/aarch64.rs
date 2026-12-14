@@ -1373,6 +1373,20 @@ impl IsaBackend for Neon {
         matches!(inst, Inst::LoadConst { .. })
     }
 
+    // Both stack reloads and pool loads are 16-byte `ldr q`, while stack spills
+    // also incur a store and stack pressure. Keep `AdrpAdd` at full weight so
+    // the pool base stays carried in the general file across loops.
+    const SPILL_CARRY_WEIGHT: usize = 2;
+
+    fn carry_read_weight(inst: &Inst<Selected>) -> usize {
+        match inst {
+            Inst::Zero { .. } | Inst::FmovImm { .. } => 0,
+            Inst::LoadConst { .. } => 1,
+            Inst::AdrpAdd { .. } => Self::SPILL_CARRY_WEIGHT,
+            _ => Self::SPILL_CARRY_WEIGHT,
+        }
+    }
+
     fn walk<T: Stage>(inst: &Inst<Selected>, f: &mut impl Rebind<T>) -> Inst<T> {
         inst.walk(f)
     }

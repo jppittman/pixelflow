@@ -103,6 +103,10 @@ struct Life {
     /// Whether its definition can be placed again, known before the scan: such
     /// a value is never stored, so it needs no slot.
     recompute: Recompute,
+    /// Relative per-read benefit of carrying this value across a loop
+    /// ([`IsaBackend::carry_read_weight`]): `0` for zero-memory idioms,
+    /// reduced for pool-reading constants, full spill weight otherwise.
+    carry_weight: usize,
     /// The general registers lent to nothing right after its definition, by
     /// number: the allocator's record of that point, which a store placed
     /// there behind the scan ([`Scan::store_at_definition`]) draws on.
@@ -153,6 +157,9 @@ struct Liveness {
     loops: Vec<LoopFacts>,
     /// How many instructions there are.
     positions: usize,
+    /// Full spill weight ([`IsaBackend::SPILL_CARRY_WEIGHT`]) for loop
+    /// parameter latch stores.
+    spill_weight: usize,
 }
 
 impl Liveness {
@@ -173,6 +180,7 @@ impl Liveness {
                 carried_until: None,
                 remat: None,
                 recompute: Recompute::No,
+                carry_weight: B::SPILL_CARRY_WEIGHT,
                 free_general: 0,
             })
             .collect();
@@ -206,6 +214,7 @@ impl Liveness {
                 })
                 .collect(),
             positions: 0,
+            spill_weight: B::SPILL_CARRY_WEIGHT,
         };
         for (block, &start) in function.blocks.iter().zip(&starts) {
             for param in &block.params {
@@ -245,6 +254,7 @@ impl Liveness {
         let mut position = 0;
         for block in &function.blocks {
             for pushed in &block.insts {
+                let carry_weight = B::carry_read_weight(&pushed.inst);
                 if B::rematerializable(&pushed.inst)
                     && let [Operand::Reg { value, .. }, reads @ ..] = &pushed.operands[..]
                 {
@@ -267,6 +277,7 @@ impl Liveness {
                         Operand::Reg { value, .. } => {
                             let life = &mut live.lives[value.id as usize];
                             (life.def, life.from, life.last) = (position, position, position);
+                            life.carry_weight = carry_weight;
                         }
                         Operand::Target(target) => {
                             for &arg in &target.args {
@@ -403,7 +414,7 @@ fn plan_carries(live: &Liveness, reads: &[usize], budget: Budget) -> Vec<Vec<u64
     let mut candidates = Vec::new();
     for (id, life) in live.lives.iter().enumerate() {
         let file = life.class.file();
-        if !life.read || budget[file as usize] == 0 {
+        if !life.read || life.carry_weight == 0 || budget[file as usize] == 0 {
             continue;
         }
         let own = &reads[life.reads.clone()];
@@ -427,15 +438,18 @@ fn plan_carries(live: &Liveness, reads: &[usize], budget: Budget) -> Vec<Vec<u64
             if covered {
                 continue;
             }
-            // The sum saturates. A read weighs its nest's trips, `u64::MAX` for
-            // a nest priced past `u64`, so adding two such reads would overflow;
-            // a value read that deep weighs the most a weight can and compiles.
+            // The sum saturates. A read weighs its nest's trips scaled by its
+            // per-read carry weight, `u64::MAX` for a nest priced past `u64`,
+            // so multiplying or adding two such reads would overflow; a value
+            // read that deep weighs the most a weight can and compiles.
             let reloads = own[from..to]
                 .iter()
-                .map(|&p| trips_at[p])
+                .map(|&p| trips_at[p].saturating_mul(life.carry_weight))
                 .fold(0, usize::saturating_add);
             let latch_stores = match param {
-                true => usize::try_from(facts.trips).unwrap_or(usize::MAX),
+                true => usize::try_from(facts.trips)
+                    .unwrap_or(usize::MAX)
+                    .saturating_mul(live.spill_weight),
                 false => 0,
             };
             chosen.push(l);
@@ -1799,5 +1813,161 @@ impl<'m, B: IsaBackend> Rebind<Bound<'m, B>> for Binder<'_, 'm, B> {
     fn frame_size(&mut self) -> &'m FrameBytes {
         self.framed = true;
         self.frame_bytes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn life(class: ClassId, def: usize, reads: Range<usize>, carry_weight: usize) -> Life {
+        Life {
+            class,
+            def,
+            from: def,
+            last: def,
+            read: !reads.is_empty(),
+            reads,
+            hoisted: false,
+            slot: None,
+            stored: false,
+            carried_until: None,
+            remat: None,
+            recompute: Recompute::No,
+            carry_weight,
+            free_general: 0,
+        }
+    }
+
+    fn loop_facts(
+        head: usize,
+        latch: usize,
+        trips: u64,
+        parent: Option<usize>,
+        params: Vec<ValueName>,
+    ) -> LoopFacts {
+        LoopFacts {
+            head,
+            latch,
+            exit: 0,
+            trips,
+            parent,
+            params,
+            latch_args: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn zero_weight_values_are_never_carried() {
+        // Value 0 is a zero-memory idiom (carry_weight = 0) read 4 times in a
+        // hot loop; value 1 is a pool constant (carry_weight = 1) read once.
+        // Even with ample budget, value 0 must never be planned as a carry.
+        let reads = alloc::vec![5, 6, 7, 8, 9];
+        let live = Liveness {
+            lives: alloc::vec![
+                life(ClassId::Vector, 0, 0..4, 0),
+                life(ClassId::Vector, 1, 4..5, 1),
+            ],
+            reads: Vec::new(),
+            loops: alloc::vec![loop_facts(4, 10, 1000, None, Vec::new())],
+            positions: 12,
+            spill_weight: 2,
+        };
+        let plan = plan_carries(&live, &reads, [4, 0, 0, 0]);
+        assert_eq!(plan, alloc::vec![alloc::vec![1]]);
+    }
+
+    #[test]
+    fn spill_value_outbids_equally_read_pool_constant() {
+        // Both values are read once inside the same loop, competing for 1 slot.
+        // Value 0 (pool constant, weight 1) appears first in layout order, so
+        // ties would favor it; value 1 (spilled, weight 2) must win.
+        let reads = alloc::vec![5, 6];
+        let live = Liveness {
+            lives: alloc::vec![
+                life(ClassId::Vector, 0, 0..1, 1),
+                life(ClassId::Vector, 1, 1..2, 2),
+            ],
+            reads: Vec::new(),
+            loops: alloc::vec![loop_facts(4, 8, 100, None, Vec::new())],
+            positions: 10,
+            spill_weight: 2,
+        };
+        let plan = plan_carries(&live, &reads, [1, 0, 0, 0]);
+        assert_eq!(plan, alloc::vec![alloc::vec![1]]);
+    }
+
+    #[test]
+    fn hot_inner_pool_constant_outbids_cold_outer_spill() {
+        // Outer loop (0): trips = 4, positions 2..=12.
+        // Inner loop (1): trips = 100, positions 5..=10.
+        // Value 0: spilled root (weight 2), read once in outer loop only -> weight 4 * 2 = 8.
+        // Value 1: pool constant (weight 1), read once in inner loop -> weight 100 * 1 = 100.
+        // Budget = 1 vector register across both loops: value 1 must win.
+        let reads = alloc::vec![3, 7];
+        let live = Liveness {
+            lives: alloc::vec![
+                life(ClassId::Vector, 0, 0..1, 2),
+                life(ClassId::Vector, 1, 1..2, 1),
+            ],
+            reads: Vec::new(),
+            loops: alloc::vec![
+                loop_facts(2, 12, 4, None, Vec::new()),
+                loop_facts(5, 10, 100, Some(0), Vec::new()),
+            ],
+            positions: 14,
+            spill_weight: 2,
+        };
+        let plan = plan_carries(&live, &reads, [1, 0, 0, 0]);
+        assert_eq!(plan, alloc::vec![alloc::vec![1], Vec::new()]);
+    }
+
+    #[test]
+    fn latch_stores_use_full_spill_weight() {
+        // Loop param (id 1) is read once (reloads = 10 * 2 = 20) plus one latch
+        // store per trip (latch_stores = 10 * 2 = 20) -> total 40.
+        // Pool constant (id 0, weight 1) is read 3 times (reloads = 30).
+        // With budget 1, the loop param must win (40 > 30); if latch_stores
+        // were unweighted (20 + 10 = 30), id 0 would win on tie-break.
+        let reads = alloc::vec![5, 6, 7, 8];
+        let param = ValueName {
+            id: 1,
+            class: ClassId::Vector,
+        };
+        let live = Liveness {
+            lives: alloc::vec![
+                life(ClassId::Vector, 0, 0..3, 1),
+                life(ClassId::Vector, 4, 3..4, 2),
+            ],
+            reads: Vec::new(),
+            loops: alloc::vec![loop_facts(4, 10, 10, None, alloc::vec![param])],
+            positions: 12,
+            spill_weight: 2,
+        };
+        let plan = plan_carries(&live, &reads, [1, 0, 0, 0]);
+        assert_eq!(plan, alloc::vec![alloc::vec![1]]);
+    }
+
+    #[test]
+    fn weight_arithmetic_saturates_on_huge_trips() {
+        // Deep/estimated nest with u64::MAX trips must saturate without
+        // panicking on overflow in both reloads and latch_stores.
+        let reads = alloc::vec![5, 6, 7];
+        let param = ValueName {
+            id: 0,
+            class: ClassId::Vector,
+        };
+        let live = Liveness {
+            lives: alloc::vec![
+                life(ClassId::Vector, 4, 0..2, 4),
+                life(ClassId::Vector, 0, 2..3, 1),
+            ],
+            reads: Vec::new(),
+            loops: alloc::vec![loop_facts(4, 10, u64::MAX, None, alloc::vec![param])],
+            positions: 12,
+            spill_weight: 4,
+        };
+        let plan = plan_carries(&live, &reads, [2, 0, 0, 0]);
+        assert_eq!(plan, alloc::vec![alloc::vec![0, 1]]);
     }
 }
