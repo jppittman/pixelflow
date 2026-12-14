@@ -138,18 +138,17 @@ impl Application for AnimatedSphereApp {
                     ))))
                     .map_err(|e| RuntimeError::EventSendError(e.to_string()))?;
             }
-            EngineEvent::Control(EngineEventControl::Resized {
-                width_px,
-                height_px,
-                ..
-            })
-            | EngineEvent::Control(EngineEventControl::WindowCreated {
-                width_px,
-                height_px,
-                ..
-            }) => {
-                log::info!("App: window is {width_px}x{height_px}");
-                *self.size.lock().expect("size lock poisoned") = (width_px, height_px);
+            EngineEvent::Control(
+                EngineEventControl::WindowCreated {
+                    frame_extent: [w, h],
+                    ..
+                }
+                | EngineEventControl::Resized {
+                    frame_extent: [w, h],
+                    ..
+                },
+            ) if w > 0 && h > 0 => {
+                *self.size.lock().expect("size lock poisoned") = (w, h);
             }
             EngineEvent::Control(ctrl) => {
                 log::debug!("App received Control event: {ctrl:?}");

@@ -21,10 +21,11 @@ use std::time::Instant;
 use clap::Parser;
 use serde::Serialize;
 
-use pixelflow_core::{Bits, Kernel, Uniform};
+use pixelflow_core::{Kernel, Uniform};
 use pixelflow_graphics::fonts::Font;
 use pixelflow_graphics::render::color::Rgba8;
 use pixelflow_graphics::render::pixel::Pixel;
+use pixelflow_graphics::render::{packed::packed_kernel, psychedelic};
 use pixelflow_graphics::scene3d::{Hit, Plane, Ray, Rgba, Sphere, checker, sky};
 use pixelflow_ir::optimize::{Optimize, Rewritten};
 use pixelflow_ir::passes::LowerDwrt;
@@ -91,27 +92,6 @@ fn rgba8_shifts() -> [u32; 4] {
     <Rgba8 as Pixel>::packed_shifts().expect("Rgba8 packs")
 }
 
-/// `egraph_off_on`'s copy of `pixelflow_graphics::render::packed`'s
-/// `pub(crate)` byte pack — the same construction, so the two harnesses'
-/// chrome rows are the same kernel.
-fn packed_kernel(color: &Rgba, shifts: [u32; 4]) -> Kernel {
-    color
-        .fold(
-            &|channels: &[Kernel; 4]| {
-                let byte = |c: usize| {
-                    channels[c]
-                        .mul(&k(255.0))
-                        .clamp(&k(0.0), &k(255.0))
-                        .trunc_to_int()
-                        .shl(shifts[c])
-                };
-                byte(0).or(&byte(1)).or(&byte(2)).or(&byte(3))
-            },
-            &|mask, if_true: Bits, if_false: Bits| Bits::select(mask, &if_true, &if_false),
-        )
-        .into_kernel()
-}
-
 fn chrome_color() -> Rgba {
     const CENTER: (f32, f32, f32) = (0.0, 0.0, 4.0);
     const RADIUS: f32 = 1.0;
@@ -129,45 +109,14 @@ fn chrome_color() -> Rgba {
     sphere.select(&world(&mirrored), &world(&ray))
 }
 
-fn psych_channel(y_weight: f32, clock: Uniform) -> Kernel {
-    let scale = 2.0 / 1080.0;
-    let x = Kernel::x().sub(&k(960.0)).mul(&k(scale));
-    let y = k(540.0).sub(&Kernel::y()).mul(&k(scale));
-    let time = clock.kernel().add(&k(1.3));
-    let r_sq = x.mul(&x).add(&y.mul(&y));
-    let radial = r_sq.sub(&k(0.7)).abs();
-    let swirl_scale = k(1.0).sub(&radial).mul(&k(5.0));
-    let vx = x.mul(&swirl_scale);
-    let vy = y.mul(&swirl_scale);
-    let phase = time.mul(&k(0.5));
-    let sin_w03 = time.mul(&k(0.3)).sin();
-    let sin_w20 = time.mul(&k(2.0)).sin();
-    let vxp = vx.add(&phase);
-    let swirl = vxp
-        .sin()
-        .add(&k(1.0))
-        .mul(&vxp.sub(&vy.add(&phase.mul(&k(0.7)))).abs())
-        .mul(&k(0.2))
-        .add(&k(0.001));
-    let pulse = k(1.0).add(&sin_w20.mul(&k(0.1)));
-    let radial_factor = radial.mul(&k(-4.0)).mul(&pulse).exp();
-    let raw = y
-        .mul(&k(y_weight))
-        .add(&sin_w03.mul(&k(0.2)))
-        .exp()
-        .mul(&radial_factor)
-        .div(&swirl);
-    raw.div(&raw.abs().add(&k(1.0))).add(&k(1.0)).mul(&k(0.5))
-}
-
 fn corpus(cli: &Cli) -> Vec<Case> {
     let mut out: Vec<Case> = Vec::new();
     for name in SHADERTOY_KERNEL_NAMES {
-        let (arena, root) = named_shadertoy_kernel(name).expect("registered shader");
+        let kernel = named_shadertoy_kernel(name).expect("registered shader");
         out.push(Case {
             name: format!("shader_{name}"),
             family: "shader".into(),
-            kernel: Kernel::from_parts(arena, root),
+            kernel,
             extent: SHADER_EXTENT,
             ladder: &BIG_LADDER,
         });
@@ -177,12 +126,7 @@ fn corpus(cli: &Cli) -> Vec<Case> {
         name: "psychedelic_packed".into(),
         family: "psychedelic".into(),
         kernel: packed_kernel(
-            &Rgba::from([
-                psych_channel(1.0, clock),
-                psych_channel(-1.0, clock),
-                psych_channel(-2.0, clock),
-                k(1.0),
-            ]),
+            &Rgba::from(psychedelic::channels(SCREEN[0], SCREEN[1], clock)),
             rgba8_shifts(),
         ),
         extent: SCREEN,

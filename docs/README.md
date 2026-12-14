@@ -1,6 +1,6 @@
 # PixelFlow documentation
 
-Two pages are the whole map; everything else hangs off them. Open work is tracked in Linear, not in this tree.
+Start with the [PixelFlow master plan](MASTER_PLAN.md) to follow a shader through the compiler and runtime, see which pieces are experimental, and understand the research direction. Linear tracks open work and priorities.
 
 - **[`DENOTATION.md`](DENOTATION.md)** — what every object *means*: the type grammar, the laws, what is not a concept. Where any other document disagrees with it, the other document is history.
 - **Each module's `intent.md`**, beside its `mod.rs` (or `Cargo.toml` for a crate) — what that module owns, never does, and is behind on, in its own words (`process/2026-10-15-intent-lives-with-the-module.md`). The ontology (`.claude/skills/ontology/`) says per term what the code treats it as and cites both.

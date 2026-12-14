@@ -13,6 +13,158 @@ is the format the frame stores, by construction.
 
 Consumers should not manipulate `ExprArena` directly.
 
+## Text and changing grids
+
+Use `text(&font, message, size).paint(ink, paper)` for a continuous scene.
+Both materials can be literal RGB colours or procedural `Rgba` fields.
+The run integrates signed area, blends fractional coverage inside its support
+and selects paper outside. Pack once at the frame boundary. See
+[`font_demo`](examples/font_demo.rs).
+
+For repeated glyphs, `lattice.bake_pixels(&glyph.kernel())` samples at pixel
+centres. Keep coverage independent of ink and paper so the same tile works
+across palette changes. Plain `bake` samples integer indices.
+
+A `CellGridView` specializes on frame, grid and atlas extents. Resolve new
+glyphs before submitting the shape since allocation can grow the atlas.
+Scale, cell size, density and tile size specialize the view too. The field
+derives reciprocals and texel offsets from literals. For animated metrics,
+`CellGridPackedManifold::params` keeps those inputs as uniforms. Use `GridCell::write_row` for changed rows
+and bind the cell and atlas snapshots for each submitted frame.
+The caller tracks dirty content. `matches` covers geometry, metrics and
+border only.
+
+The `static_fields` pipeline example probes the materialization planner
+separately. It prices distinct expression nodes, so several invocations of
+one fold body can look cheaper than their combined execution. It cannot
+infer glyph identity or atlas reuse across different text runs.
+
+
+## Compose a scene
+
+A material is a function returning [`scene3d::Rgba`](src/scene3d.rs).
+A leaf holds four normalized scalar fields. A choice holds a mask and two
+colors. The same tree represents a ray-traced world and an SDF sprite.
+
+- `front.select(&mask, &back)` picks one whole color. The renderer applies
+  `ColorCube` to each leaf and emits one word-valued `If` per choice.
+- `front.mix(t, &back)` interpolates all four channels by
+  `back * (1 - t) + front * t`. Use coverage in [0, 1]. Material alpha is
+  another interpolated channel. This operation does not implement Porter-Duff
+  source-over. Existing choices survive the interpolation.
+- A [ray hit](src/scene3d.rs) supplies a point, a normal and a hit mask.
+  The checker uses the differentiated footprint to filter its own edges.
+  An [SDF hit](src/sdf.rs) supplies distance and fractional coverage in a
+  local space with a known number of pixels per distance unit.
+
+```rust
+use pixelflow_core::Kernel;
+use pixelflow_graphics::{scene3d::Rgba, sdf::{Point, circle}};
+
+fn moon(x: &Kernel, y: &Kernel, scale: f32, sky: &Rgba) -> Rgba {
+    let disk = circle(12.);
+    let moon = Point::new(x, y, scale).surface(|p| {
+        let halo = p.glow(&disk, 6.).weighted(0.3).over(0xffba68, sky);
+        p.hit(&disk).over(0xfff4cf, &halo)
+    });
+    moon.select(sky)
+}
+```
+
+The surface groups queries in one local space. Its mask encloses their
+combined support, including glow and the half-pixel fringe. Inside the box
+the material still computes coverage. Outside the box the fallback must
+give the same result. A group can skip expensive lighting across an entire
+SIMD batch when no lane needs it.
+
+[Foldlight](../pixelflow-runtime/examples/foldlight/art.rs) builds terrain over
+the sky, a flight guide over the terrain, then the cat. Each material uses
+the previous surface's continuous color for partial coverage. Write
+`cat.select(&guide.select(&terrain.select(&sky)))` in painter priority order.
+The CPU compiler detects shading shared across that outer split and derives a
+single guard from the union of the three masks. A batch of sky pixels can
+skip the shared terrain work. The HUD mixes over the resulting
+tree once in the source. Keep choices at useful boundaries since mixing two
+independent choice trees can multiply their leaf counts.
+
+The [sunset](../pixelflow-runtime/examples/foldlight/sky.rs) follows the
+[psychedelic shader](src/render/psychedelic.rs). A scalar function supplies
+each channel with shared coordinates and different palette values. Foldlight
+supplies ordinary fields. The scene compiler automatically selects the static
+RGB expressions and bakes them into one float atlas per compiled scene.
+The scene samples pixel centers, so the bake evaluates each channel at
+`(X + 0.5, Y + 0.5)` on the integer lattice. This preserves fractional
+blending with moving geometry. The level label stays live.
+
+### Literals are constant fields
+
+```rust
+use pixelflow_compiler::kernel;
+use pixelflow_graphics::scene3d::Rgba as Color;
+
+kernel! {
+    fn sky() -> Color { 0x251553 }
+    pub fn world() -> Color {
+        if X < 0.0 { 0xff0000 } else { sky() }
+    }
+}
+```
+
+Here `Color` is a local name for `Rgba`. The terminal's semantic
+`render::color::Color` has a different job. Rust's `From<u32>` receives a
+numeric value. Values through `0xffffff` mean opaque RGB. Larger values mean
+RRGGBBAA, so `0xff000000` is red with zero alpha and `0xff0000ff` is opaque
+red. Leading zeroes disappear in Rust integers. Use `Rgba::from_rgba_bytes(0x0000ffff)`
+for explicitly opaque blue, or `Rgba::rgb(0x0000ff)`. These logical colors
+have the same meaning on every platform.
+
+## Bake a color once and sample it as a kernel
+
+For a static sky and a changing foreground, bake the sky at the drawable
+extent. Keep that table until the sky or extent changes. Its
+[`kernel()`](../pixelflow-core/src/lattice/mod.rs) is a nearest-neighbor
+sample that carries its own backing data. Use ordinary `select` to choose
+one complete pixel at each point.
+
+```rust
+use pixelflow_core::{Kernel, Lattice};
+use pixelflow_graphics::{
+    render::{Pixel, color::PlatformPixel, packed::packed_kernel},
+    scene3d::Rgba,
+};
+
+let lattice = Lattice::frame(17, 3);
+let shifts = PlatformPixel::packed_shifts().expect("packed platform pixels");
+let pack = |color: &Rgba| packed_kernel(color, shifts);
+let k = Kernel::constant;
+let x = Kernel::x();
+let sky = Rgba::new(x.mul(&k(0.0625)), Kernel::y().mul(&k(0.5)), k(1.), k(1.));
+let baked = lattice.bake(&pack(&sky));
+
+// Reuse this sample in a new expression.
+let background = baked.kernel();
+let foreground = Rgba::new(k(1.), k(0.), k(0.), k(1.));
+let inside = x.lt(&k(5.));
+let scene = inside.select(&pack(&foreground), &background);
+let pixels = lattice.bake(&scene);
+assert_eq!(pixels.width(), 17);
+```
+
+[**`packed_kernel`**](src/render/packed.rs) applies `ColorCube` to each
+leaf of the color expression. It handles the word operations internally.
+The caller gets a `Kernel` and uses the same pixel format for both arms.
+There is no channel atlas, manual byte permutation, or unpacking step.
+The last bake above evaluates the example offscreen.
+
+Packing quantizes each normalized channel to eight bits. A packed sample
+denotes one finished pixel. A mask can choose it unchanged, even when
+different pixels in a SIMD batch take different arms. For fractional
+coverage, lighting or filtered sampling, do the arithmetic on channels
+before packing. Applying a scalar bilinear filter to packed words would
+mix their storage patterns. When both colors are still expressions, use
+[`Rgba::select`](src/scene3d.rs) to keep a single whole-color choice
+through packing.
+
 ## Pipeline
 
 ```text

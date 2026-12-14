@@ -1,5 +1,10 @@
 # Design Doc: Actor Scheduler — The Mealy-Transducer Actor
 
+> **Implementation update, December 2026.** The [scheduler migration guide](../../actor-scheduler/README.md#composing-transducers)
+> describes the current API. Lane routing, native polling and continuation extraction
+> now belong to the scheduler. The platform composes frame ownership and pacing inline.
+> The original design below records the earlier lane-based interface.
+
 ## Metadata
 - **Author**: jppittman (with Claude)
 - **Status**: Draft

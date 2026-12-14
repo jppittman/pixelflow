@@ -326,7 +326,7 @@ impl PlaneRegion {
         Self {
             width,
             rows,
-            origin: [SAMPLE_CENTER, y0 as f32 + SAMPLE_CENTER],
+            origin: [PIXEL_CENTER, y0 as f32 + PIXEL_CENTER],
         }
     }
 
@@ -357,9 +357,7 @@ impl PlaneRegion {
     }
 }
 
-/// Half a sample: the offset from a pixel's integer index to its center, which
-/// is where a rasterizer samples.
-const SAMPLE_CENTER: f32 = 0.5;
+use super::PIXEL_CENTER;
 
 /// **A manifold is a [`Kernel`] compiled at a lattice's shape** — the thing
 /// you can sample over a domain, and the only compiled object a consumer
@@ -889,6 +887,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn independent_batches_keep_their_guards_and_never_write_padding() {
+        let lanes = pixelflow_codegen::jit_vector_bytes() / size_of::<f32>();
+        let x = Kernel::x();
+        let positive = coordinate_kernel();
+        let negative = Kernel::y().sub(&x.mul(&Kernel::constant(100.)));
+        let field = x
+            .gt(&Kernel::constant(lanes as f32))
+            .select(&positive, &negative);
+        let frame = Manifold::compile(&field, [(lanes * 5) as u32, 9]).bind(&[]);
+        for width in 1..=lanes * 5 {
+            let pitch = width + 7;
+            let mut out = vec![-999.; pitch * 3 + 2];
+            frame.collapse_rows(PlaneRegion::rows(width, 3, 3), &mut out[1..], pitch);
+            assert_eq!(out[0], -999.);
+            assert_eq!(out[pitch * 3 + 1], -999.);
+            for (row, line) in out[1..].chunks_exact(pitch).enumerate() {
+                for (col, &value) in line.iter().enumerate() {
+                    let want = if col >= width {
+                        -999.
+                    } else if col < lanes {
+                        row as f32 + 3.5 - (col as f32 + 0.5) * 100.
+                    } else {
+                        expected(col, row + 3)
+                    };
+                    assert_eq!(value, want, "{width} columns, row {row} col {col}");
+                }
+            }
+        }
+    }
+
     /// Whatever the stride, the samples are the same: a row's final partial
     /// batch is stored lane by lane with the values it would have had from a
     /// whole-batch store into a padded row.
@@ -988,7 +1017,7 @@ mod tests {
         let (bw, bh) = (4u32, 3u32);
         let data: Vec<f32> = (0..bw * bh).map(|i| i as f32 * 0.25).collect();
         let kernel = crate::lattice::DiscreteManifold::kernel_for(buffer, bw, bh)
-            .at(&Kernel::x(), &Kernel::y());
+            .at(Kernel::x(), Kernel::y());
         let program = Manifold::compile(&kernel, [bw, bh]);
         assert_eq!(
             program.buffers().len(),
@@ -1006,8 +1035,8 @@ mod tests {
     #[should_panic(expected = "nothing bound to slot")]
     fn a_declared_slot_with_no_buffer_is_refused() {
         let buffer = BufferIdentity::mint();
-        let kernel = crate::lattice::DiscreteManifold::kernel_for(buffer, 4, 4)
-            .at(&Kernel::x(), &Kernel::y());
+        let kernel =
+            crate::lattice::DiscreteManifold::kernel_for(buffer, 4, 4).at(Kernel::x(), Kernel::y());
         let program = Manifold::compile(&kernel, [4, 4]);
         let _refused = program.bind(&[]);
     }
@@ -1016,8 +1045,8 @@ mod tests {
     #[should_panic(expected = "floats bound to slot")]
     fn a_buffer_of_the_wrong_length_is_refused() {
         let buffer = BufferIdentity::mint();
-        let kernel = crate::lattice::DiscreteManifold::kernel_for(buffer, 4, 4)
-            .at(&Kernel::x(), &Kernel::y());
+        let kernel =
+            crate::lattice::DiscreteManifold::kernel_for(buffer, 4, 4).at(Kernel::x(), Kernel::y());
         let program = Manifold::compile(&kernel, [4, 4]);
         let _refused = program.bind(&[(buffer, Arc::new(vec![0.0f32; 15]))]);
     }

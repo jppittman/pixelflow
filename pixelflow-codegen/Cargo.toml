@@ -13,6 +13,8 @@ bench = false
 workspace = true
 
 [features]
+schedule-experiment = []
+metal = ["dep:cc"]
 # Forwards to `pixelflow-search/saturation-telemetry`: `jit_cache::compile`
 # calls into `pixelflow_search::runtime::optimize_runtime_arena`, whose
 # telemetry hook is what this actually enables.
@@ -35,3 +37,6 @@ pixelflow-ir = { path = "../pixelflow-ir" }
 [[bench]]
 name = "collapse_overhead"
 harness = false
+
+[build-dependencies]
+cc = { version = "1", optional = true }

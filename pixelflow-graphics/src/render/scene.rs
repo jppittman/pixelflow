@@ -30,13 +30,153 @@ use crate::scene3d::Rgba;
 use core::ops::DerefMut;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use pixelflow_core::{CellGridShape, FastMathGuard, IndexRange, PlaneRegion};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Compile the same color field for the lattice's backend and the platform frame.
+pub trait SceneLattice {
+    /// The compiled scene retains its backend between frames.
+    type Program<const N: usize>: SceneProgram<N>;
+    /// Specialize once per drawable extent.
+    fn compile_scene<const N: usize>(
+        &self,
+        color: &Rgba,
+        params: [pixelflow_core::Uniform; N],
+    ) -> Result<Self::Program<N>, Box<dyn std::error::Error>>;
+}
+
+/// Rebind a compiled scene without changing its lattice.
+pub trait SceneProgram<const N: usize> {
+    /// Capture the input values for one queued frame.
+    fn bind(&mut self, values: [f32; N]) -> Scene;
+}
+
+/// CPU scene compiled for the platform pixel layout.
+pub struct CpuScene<const N: usize> {
+    program: PackedManifold,
+    block: pixelflow_core::UniformBlock,
+    params: [pixelflow_core::Uniform; N],
+}
+impl SceneLattice for pixelflow_core::Lattice {
+    type Program<const N: usize> = CpuScene<N>;
+    fn compile_scene<const N: usize>(
+        &self,
+        color: &Rgba,
+        params: [pixelflow_core::Uniform; N],
+    ) -> Result<Self::Program<N>, Box<dyn std::error::Error>> {
+        let program = PackedManifold::on_lattice(
+            color,
+            packed_shifts_of::<PlatformPixel>("compile_scene"),
+            self,
+        );
+        let block = program.block();
+        Ok(CpuScene {
+            program,
+            block,
+            params,
+        })
+    }
+}
+impl<const N: usize> SceneProgram<N> for CpuScene<N> {
+    fn bind(&mut self, values: [f32; N]) -> Scene {
+        for (arg, value) in self.params.into_iter().zip(values) {
+            self.block.set(arg, value).expect("bind CPU scene uniform");
+        }
+        Scene::Packed(self.program.bind_with(&[], &self.block))
+    }
+}
+
+/// Storage that can surrender exclusive ownership of a frame during a render.
+pub trait RenderTarget<P: Pixel>: DerefMut<Target = [P]> + Sized {
+    /// Return the same frame with the completed scene.
+    fn render_scene(mut frame: Frame<P, Self>, scene: &Scene, threads: usize) -> Frame<P, Self> {
+        scene.render(&mut frame, threads);
+        frame
+    }
+}
+
+#[cfg(not(all(feature = "metal", target_os = "macos")))]
+mod host_targets {
+    use super::*;
+    impl<P: Pixel, M: DerefMut<Target = [P]>> RenderTarget<P> for M {}
+}
+#[cfg(all(feature = "metal", target_os = "macos"))]
+mod metal {
+    use super::{Pixel, RenderTarget};
+    impl<P: Pixel> RenderTarget<P> for Vec<P> {}
+    impl<P: Pixel> RenderTarget<P> for Box<[P]> {}
+    use super::{Rgba, Scene};
+    use pixelflow_codegen::metal::{Program, Surface};
+    use pixelflow_core::Uniform;
+    use std::sync::{Arc, Mutex, MutexGuard};
+
+    /// Compiled lattice shared by queued frames, with fixed uniform identities.
+    pub struct MetalScene<const N: usize> {
+        extent: [u32; 2],
+        program: Arc<Mutex<Program<Surface>>>,
+        params: [Uniform; N],
+    }
+    impl super::SceneLattice for pixelflow_core::Lattice<pixelflow_core::Metal> {
+        type Program<const N: usize> = MetalScene<N>;
+        fn compile_scene<const N: usize>(
+            &self,
+            color: &Rgba,
+            params: [Uniform; N],
+        ) -> Result<Self::Program<N>, Box<dyn std::error::Error>> {
+            let field = crate::render::packed::surface_kernel(color);
+            let program =
+                self.compile_surface(&crate::render::packed::schedule_scene(&field, self.extent))?;
+            Ok(MetalScene {
+                extent: self.extent,
+                program: Arc::new(Mutex::new(program)),
+                params,
+            })
+        }
+    }
+    impl<const N: usize> super::SceneProgram<N> for MetalScene<N> {
+        /// Snapshot every changing input before submitting the scene.
+        fn bind(&mut self, values: [f32; N]) -> Scene {
+            Scene::Metal(MetalFrame {
+                extent: self.extent,
+                program: self.program.clone(),
+                args: self.params.into_iter().zip(values).collect(),
+            })
+        }
+    }
+
+    /// Immutable bindings for one submission.
+    #[derive(Clone)]
+    pub struct MetalFrame {
+        extent: [u32; 2],
+        program: Arc<Mutex<Program<Surface>>>,
+        args: Vec<(Uniform, f32)>,
+    }
+    impl MetalFrame {
+        /// Texture size required by this dispatch.
+        #[must_use]
+        pub fn extent(&self) -> [u32; 2] {
+            self.extent
+        }
+        /// Bind on the rendering thread and retain exclusive access through completion.
+        pub fn program(&self) -> MutexGuard<'_, Program<Surface>> {
+            let mut program = self.program.lock().expect("Metal renderer poisoned");
+            for &(arg, value) in &self.args {
+                program.set(arg, value).expect("bind Metal scene uniform");
+            }
+            program
+        }
+    }
+}
+#[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: device exports
+pub use metal::{MetalFrame, MetalScene};
 
 /// A renderable scene: four channel kernels compiled at the frame's lattice
 /// shape, packed to a `u32` pixel inside the kernel. The scene collapses it
 /// one call per stripe, straight into the frame's own memory.
 #[derive(Clone)]
 pub enum Scene {
+    /// A snapshot of a Metal surface program and its uniforms.
+    #[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: Metal variant
+    Metal(MetalFrame),
     /// A program that answers for the whole frame.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     Packed(PackedFrame),
@@ -135,8 +275,7 @@ pub fn constant_platform_scene(rgba: [f32; 4], frame: [u32; 2]) -> Scene {
 /// # Panics
 ///
 /// Panics for a `P` with no packed RGBA form.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn packed_shifts_of<P: Pixel>(what: &str) -> [u32; 4] {
+pub(super) fn packed_shifts_of<P: Pixel>(what: &str) -> [u32; 4] {
     P::packed_shifts().unwrap_or_else(|| {
         panic!(
             "{what}: {} has no byte lanes to pack RGBA into",
@@ -187,6 +326,8 @@ pub fn compile_platform_cell_grid(
 impl core::fmt::Debug for Scene {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            #[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: Metal debug
+            Self::Metal(_) => f.write_str("Scene::Metal"),
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             Self::Packed(_) => f.debug_tuple("Scene::Packed").finish(),
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -206,6 +347,8 @@ impl Scene {
         num_threads: usize,
     ) {
         match self {
+            #[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: Metal guard
+            Self::Metal(_) => panic!("Metal scenes require a Metal surface target"),
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             Self::Packed(packed) => {
                 render_bands(packed.shifts(), frame, num_threads, &|band, out, stride| {
@@ -283,12 +426,49 @@ fn render_bands<P: Pixel + Send, M: DerefMut<Target = [P]>>(
     // computed and what `packed_shifts` above just agreed on. The slice is
     // the frame's whole storage, `height` rows `pitch` words apart.
     let pixels: &mut [u32] = frame.as_u32_slice_mut();
-    // The cursor and the disjointness proof in one: `chunks_mut` hands each
-    // claim a `&mut` band that provably overlaps no other, so the borrow
-    // checker states the invariant an atomic row counter would only assert.
-    // A band is whole rows at the frame's pitch; the collapse writes `width`
-    // of each and steps `pitch` to the next, so padding is never touched.
-    let stripes = Mutex::new(pixels.chunks_mut(STRIPE_ROWS * pitch).enumerate());
+    // Keep claim local so only the bounded worker loop can issue tickets.
+    /// An exclusive frame partitioned into whole pitched rows.
+    struct Stripes<'a> {
+        next: AtomicUsize,
+        words: &'a std::cell::UnsafeCell<[u32]>,
+        len: usize,
+        stride: usize,
+    }
+
+    // SAFETY: claim is the only access to the frame. Each stripe has one owner,
+    // and the exclusive frame borrow outlives every worker and every returned band.
+    unsafe impl Sync for Stripes<'_> {}
+
+    impl<'a> Stripes<'a> {
+        fn new(words: &'a mut [u32], stride: usize) -> Self {
+            assert!(stride > 0, "a stripe must contain pixels");
+            Self {
+                next: AtomicUsize::new(0),
+                len: words.len(),
+                words: std::cell::UnsafeCell::from_mut(words),
+                stride,
+            }
+        }
+
+        fn claim(&self) -> Option<(usize, &'a mut [u32])> {
+            // The counter assigns ownership only. The scoped join publishes pixels.
+            let stripe = self.next.fetch_add(1, Ordering::Relaxed);
+            if stripe >= self.len.div_ceil(self.stride) {
+                return None;
+            }
+            let start = stripe * self.stride;
+            let count = self.stride.min(self.len - start);
+            // SAFETY: unique tickets select disjoint in-bounds ranges. At most one
+            // final failed claim per worker, with workers capped at the number of
+            // stripes, keeps the counter below twice the u32 slice length.
+            let band = unsafe {
+                std::slice::from_raw_parts_mut(self.words.get().cast::<u32>().add(start), count)
+            };
+            Some((stripe, band))
+        }
+    }
+
+    let stripes = Stripes::new(pixels, STRIPE_ROWS * pitch);
 
     std::thread::scope(|scope| {
         for _ in 0..workers {
@@ -308,7 +488,7 @@ fn render_bands<P: Pixel + Send, M: DerefMut<Target = [P]>>(
                 // preserved; the guard restores the caller's mode on drop,
                 // and the scope joins before `render` returns.
                 let _fast_math = unsafe { FastMathGuard::new() };
-                while let Some((stripe, band)) = claim(&stripes) {
+                while let Some((stripe, band)) = stripes.claim() {
                     let rows = band.len() / pitch;
                     collapse(
                         IndexRange::new(0, stripe * STRIPE_ROWS, width, rows),
@@ -335,20 +515,6 @@ fn render_bands<P: Pixel + Send, M: DerefMut<Target = [P]>>(
 fn worker_count(num_threads: usize, stripes: usize) -> usize {
     let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
     num_threads.clamp(1, cores).min(stripes.max(1))
-}
-
-/// Take the next stripe, or `None` once the frame is done.
-///
-/// Split out so the lock is provably dropped before the collapse: holding it
-/// across a stripe would serialize the whole render.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn claim<'a>(
-    stripes: &Mutex<core::iter::Enumerate<core::slice::ChunksMut<'a, u32>>>,
-) -> Option<(usize, &'a mut [u32])> {
-    stripes
-        .lock()
-        .expect("a render worker panicked holding the stripe cursor")
-        .next()
 }
 
 #[cfg(test)]
@@ -560,7 +726,7 @@ mod tests {
         // ...and sampled on a 2x device grid: x_point = x_device / 2.
         let half = |v: &Kernel| v.mul(&k(0.5));
         let device = compile_packed_for::<Rgba8>(
-            &Rgba::from(channels(red.at(&half(&Kernel::x()), &half(&Kernel::y())))),
+            &Rgba::from(channels(red.at(half(&Kernel::x()), half(&Kernel::y())))),
             [32, 32],
         );
         let mut device_frame = Frame::<Rgba8>::new(32, 32);

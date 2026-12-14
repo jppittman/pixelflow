@@ -7,6 +7,10 @@ factors through, each scope's arms laid out as the blocks the `If` shape asks
 for (§4); that is the input of `select` (§10).
 
 ## Owns
+- At the root of a priority chain, `FactorDemand` creates a common region
+  for work shared by the first and later hits. The union tests later masks
+  eagerly. Decline if that would speculate a fold or raw gather. This runs
+  after linking and differentiation and before traversal and fold guards.
 - The vocabulary every stage between the arena and the machine shares.
 - Which scope computes a value: the outermost one binding every binder in its
   variance. Hoisting is this, the apply rule, for every fold at once (`Nest`).
@@ -42,7 +46,7 @@ for (§4); that is the input of `select` (§10).
 `UnaryOp`, `BinaryOp` and its `on_masks` and `MaskOp`, `CompareOp`, `ShiftOp`,
 `Legal`, `legal`), `Scope`,
 `ScopedSchedule`/`ScopeRegion`/`ScopeFold`, `Flow`/`Item`/`ArmBlock`/`IfArm`,
-`operands`, `pointer_operand`, `all_operands`; and the stages `arena_to_schedule`
+`operands`, `pointer_operand`, `all_operands`; and the stages `FactorDemand` (`demand.rs`), `arena_to_schedule`
 (`lower.rs`), `Nest` (`scopes.rs`), `Own` (`ownership.rs`), `Layout` (`layout.rs`).
 
 ## Enforced by

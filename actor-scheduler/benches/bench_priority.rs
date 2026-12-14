@@ -27,19 +27,20 @@ impl Wiring for NoWiring {
 }
 
 impl Transducer for Counter {
-    type Control = ();
-    type Management = ();
-    type Data = ();
-    type Out = ();
-
-    fn step_data(&mut self, (): ()) -> Result<(), HandlerError> {
-        self.data_seen += 1;
-        Ok(())
-    }
-
-    fn step_control(&mut self, (): ()) -> Result<(), HandlerError> {
-        self.control_seen += 1;
-        Ok(())
+    type Input = actor_scheduler::mealy::Lane<(), (), ()>;
+    type Output = ();
+    fn step(&mut self, input: Self::Input) -> Result<Self::Output, HandlerError> {
+        match input {
+            actor_scheduler::mealy::Lane::Control(()) => {
+                self.control_seen += 1;
+                Ok(())
+            }
+            actor_scheduler::mealy::Lane::Management(()) => Ok(()),
+            actor_scheduler::mealy::Lane::Data(()) => {
+                self.data_seen += 1;
+                Ok(())
+            }
+        }
     }
 }
 

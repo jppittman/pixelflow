@@ -7,7 +7,6 @@
 //! (`docs/runtime/2026-12-11-zero-copy-presentation.md` §2, §5 PR 2).
 
 use super::connection::Connection;
-use crate::pixel::heap_frame;
 use crate::platform::{PlatformFrame, PlatformPixel};
 use log::info;
 use std::ffi::c_void;
@@ -117,7 +116,10 @@ impl MemoryKind {
                     .expect("X11: a row pitch wider than u32 pixels cannot come from a c_int bytes_per_line");
                 PlatformFrame::from_memory(X11Memory::Shared(segment), width, height, pitch)
             }
-            Self::Heap => heap_frame(width, height),
+            Self::Heap => {
+                let (memory, pitch) = X11Memory::heap(width, height);
+                PlatformFrame::from_memory(memory, width, height, pitch)
+            }
         }
     }
 }
@@ -189,10 +191,19 @@ impl DerefMut for X11Memory {
     }
 }
 
-/// A heap block is memory every display can show.
-impl From<Vec<PlatformPixel>> for X11Memory {
-    fn from(pixels: Vec<PlatformPixel>) -> Self {
-        Self::Heap(pixels)
+impl X11Memory {
+    /// A `width × height` heap block, rows packed: memory every display can show, by copying.
+    /// Returns it with its pitch in pixels.
+    fn heap(width: u32, height: u32) -> (Self, u32) {
+        let len = width as usize * height as usize;
+        (Self::Heap(vec![PlatformPixel::default(); len]), width)
+    }
+}
+
+/// A test's frame is a heap block: it needs no display connection.
+impl crate::testing::TestMemory for X11Memory {
+    fn with_extent(width: u32, height: u32) -> (Self, u32) {
+        Self::heap(width, height)
     }
 }
 

@@ -5,12 +5,13 @@ pub mod frame;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub mod packed;
 pub mod pixel;
+pub mod psychedelic;
 pub mod renderer;
 pub mod scene;
 
 #[cfg(test)]
 mod pict_color_tests; // Pairwise color/pixel testing built on `pixelflow-pict`
 
-pub use color::{AttrFlags, Bgra8, CocoaPixel, Color, NamedColor, Rgba8, WebPixel, X11Pixel};
+pub use color::{AttrFlags, Bgra8, Color, NamedColor, Rgba8, WebPixel, X11Pixel};
 pub use frame::Frame;
 pub use pixel::Pixel;
