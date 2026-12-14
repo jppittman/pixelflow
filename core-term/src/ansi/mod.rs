@@ -187,7 +187,7 @@ mod parser;
 pub use batch::{AnsiBatch, AnsiSink};
 pub use commands::AnsiCommand;
 use lexer::AnsiLexer;
-use parser::{is_printable_ascii, AnsiParser as ParserImpl};
+use parser::{AnsiParser as ParserImpl, is_printable_ascii};
 
 /// Trait for stateful ANSI escape sequence parsers.
 ///

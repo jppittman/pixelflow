@@ -577,8 +577,29 @@ impl<D, C, M> ActorBuilder<D, C, M> {
         wiring: W,
     ) -> DedicatedThread<T, W, ShardedInbox<D>, ShardedInbox<C>, ShardedInbox<M>>
     where
-        T: mealy::Transducer<Data = D, Control = C, Management = M>,
-        W: mealy::Wiring<Out = T::Out>,
+        T: mealy::Transducer<Input = mealy::Lane<C, M, D>>,
+        W: mealy::Wiring<Out = T::Output>,
+    {
+        self.build_routed_thread(
+            actor,
+            wiring,
+            mealy::Routes {
+                control: mealy::Lane::Control,
+                management: mealy::Lane::Management,
+                data: mealy::Lane::Data,
+            },
+        )
+    }
+    /// Schedule a machine with application-specific constructors for each input lane.
+    pub fn build_routed_thread<T, W>(
+        self,
+        actor: T,
+        wiring: W,
+        routes: mealy::Routes<C, M, D, T::Input>,
+    ) -> DedicatedThread<T, W, ShardedInbox<D>, ShardedInbox<C>, ShardedInbox<M>>
+    where
+        T: mealy::Transducer,
+        W: mealy::Wiring<Out = T::Output>,
     {
         // One doorbell visit's worth of lane work, mirroring the classic scheduler's
         // per-wake burst budget (two control half-bursts + management + data).
@@ -586,7 +607,7 @@ impl<D, C, M> ActorBuilder<D, C, M> {
             + self.params.management_burst_limit()
             + self.params.default_data_burst_limit)
             .max(1);
-        let node = mealy::Node::new_with_lanes(
+        let node = mealy::Node::routed(
             actor,
             mealy::Lanes {
                 control: self.control_inbox.build(),
@@ -595,6 +616,7 @@ impl<D, C, M> ActorBuilder<D, C, M> {
             },
             wiring,
             self.params,
+            routes,
         );
         DedicatedThread {
             node,
@@ -1243,12 +1265,12 @@ impl<D, C, M> ActorScheduler<D, C, M> {
 pub struct DedicatedThread<
     T,
     W,
-    RD,
-    RC = mealy::NoLane<<T as mealy::Transducer>::Control>,
-    RM = mealy::NoLane<<T as mealy::Transducer>::Management>,
+    RD: mealy::Inbox,
+    RC: mealy::Inbox = mealy::NoLane<!>,
+    RM: mealy::Inbox = mealy::NoLane<!>,
 > where
     T: mealy::Transducer,
-    W: mealy::Wiring<Out = T::Out>,
+    W: mealy::Wiring<Out = T::Output>,
 {
     node: mealy::Node<T, W, RD, RC, RM>,
     /// Lane polls allowed per sweep before the driver revisits the doorbell — the same role
@@ -1262,11 +1284,22 @@ pub struct DedicatedThread<
 impl<T, W, RD, RC, RM> DedicatedThread<T, W, RD, RC, RM>
 where
     T: mealy::Transducer,
-    W: mealy::Wiring<Out = T::Out>,
-    RD: mealy::Inbox<Item = T::Data>,
-    RC: mealy::Inbox<Item = T::Control>,
-    RM: mealy::Inbox<Item = T::Management>,
+    W: mealy::Wiring<Out = T::Output>,
+    RD: mealy::Inbox,
+    RC: mealy::Inbox,
+    RM: mealy::Inbox,
 {
+    /// Attach the native wait operation to this driver.
+    pub fn with_os(mut self, os: mealy::OsStep<T>) -> Self {
+        self.node = self.node.with_os(os);
+        self
+    }
+    /// Route self-addressed results before delivery.
+    pub fn with_continuation(mut self, resume: fn(&mut T::Output) -> Option<T::Input>) -> Self {
+        self.node = self.node.with_continuation(resume);
+        self
+    }
+
     /// Drain a bounded burst of lane work, then give `step_os` a turn. One "sweep" of the
     /// doorbell loop below.
     ///

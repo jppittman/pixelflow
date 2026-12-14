@@ -8,7 +8,7 @@ the language ("No colour in the language").
 ## Owns
 - Byte order: `Pixel::packed_shifts` says which byte holds which channel;
   `PlatformPixel` is the platform's format.
-- The pack as IR (`packed_kernel`): `×255`, clamp, truncate, shift, or; a
+- The pack via `ColorCube` in `kernel!` (`packed_kernel`): `×255`, clamp, truncate, shift, or; a
   choice of colours is one `Bits::select` on words. `pack_scalar` is its one
   scalar restatement (the cell grid's border).
 - Four channels as one kernel: shared geometry is emitted once (CLAUDE.md).
@@ -18,7 +18,7 @@ the language ("No colour in the language").
   `collapse_rows` per stripe at `stride = pitch`, stores in the frame's memory,
   padding never written, FTZ/DAZ).
 - Colour input data (`Color`, `Rgba8`, `Bgra8`); the cell grid as a packed
-  program (metric a `UniformBlock`, extent the compile key).
+  program. The view specializes both metrics and extents.
 
 ## Never
 - No colour is a `Manifold` and no scene has a per-batch path: `Scene` is
@@ -31,7 +31,7 @@ the language ("No colour in the language").
 ## Contract
 `mod.rs` declares `cell_grid` and `packed` (x86-64, aarch64), `color`, `frame`,
 `pixel`, `renderer` (own intent), `scene`. `packed`: `PackedManifold`,
-`PackedFrame`. `cell_grid`: `CellGridPackedManifold`, `CellGridPackedFrame`.
+`PackedFrame`. `cell_grid`: `CellGridView` specializes on resize and binds snapshots as `CellGridPackedFrame`. `CellGridPackedManifold` supports uniform metrics.
 `scene`: `Scene`, `compile_packed_for`, `compile_cell_grid_for`, `constant_scene_for`.
 
 ## Enforced by

@@ -98,12 +98,9 @@ impl Wiring for AppWiring {
 }
 
 impl Transducer for SteppingActor {
-    type Control = !;
-    type Management = !;
-    type Data = u8;
-    type Out = AppOut;
-
-    fn step_data(&mut self, byte: u8) -> Result<AppOut, HandlerError> {
+    type Input = u8;
+    type Output = AppOut;
+    fn step(&mut self, byte: u8) -> Result<AppOut, HandlerError> {
         self.seen += 1;
         Ok(AppOut {
             engine: Some(Render(byte)),
@@ -225,12 +222,9 @@ impl Wiring for ForwardWiring {
 }
 
 impl Transducer for ForwardStep {
-    type Control = !;
-    type Management = !;
-    type Data = u8;
-    type Out = Option<u8>;
-
-    fn step_data(&mut self, byte: u8) -> Result<Option<u8>, HandlerError> {
+    type Input = u8;
+    type Output = Option<u8>;
+    fn step(&mut self, byte: u8) -> Result<Option<u8>, HandlerError> {
         self.seen += 1;
         Ok(Some(byte.wrapping_add(1)))
     }

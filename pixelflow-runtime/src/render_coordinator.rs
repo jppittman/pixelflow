@@ -109,6 +109,19 @@ impl RenderCoordinator {
         self.window.is_some()
     }
 
+    /// A held loan from a retired pool cannot serve the new drawable.
+    pub fn resized(&mut self, extent: [u32; 2]) -> Step {
+        if self
+            .window
+            .as_ref()
+            .is_some_and(|w| [w.frame.width, w.frame.height] != extent.map(|n| n as usize))
+        {
+            log::debug!("Retiring held frame on resize to {extent:?}");
+            self.window = None;
+        }
+        self.advance()
+    }
+
     /// The app produced a new kernel. Keep-latest: it replaces any frame not yet started.
     pub fn submit(&mut self, scene: Scene) -> Step {
         self.pending_scene = Some(scene);
@@ -214,6 +227,22 @@ impl RenderCoordinator {
             return Step::Idle;
         };
 
+        // The app and driver race during resize. Keep the loan for the next
+        // scene, or until the driver reports that its pool was replaced.
+        #[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: resize guard
+        if let Some(Scene::Metal(scene)) = &self.pending_scene {
+            let size = [window.frame.width, window.frame.height];
+            if scene.extent().map(|n| n as usize) != size {
+                log::warn!(
+                    "Discarding Metal scene {:?} incompatible with frame {size:?}",
+                    scene.extent()
+                );
+                self.pending_scene = None;
+                self.hold(window);
+                return Step::Idle;
+            }
+        }
+
         // Take the edge's single credit *before* taking the window apart — a refusal has to hand
         // both halves back intact.
         //
@@ -267,15 +296,15 @@ mod tests {
     use super::*;
     use crate::api::public::WindowId;
     use crate::display::messages::Surface;
-    use crate::display::window_keeper::{heap_frame, WindowKeeper};
+    use crate::display::window_keeper::{WindowKeeper, frame_at};
 
     /// Frames per window, as both platforms choose today: what these tests pin must hold with
     /// a spare frame in the pool, the way production runs.
     const FRAMES: usize = 2;
     use pixelflow_core::Kernel;
+    use pixelflow_graphics::render::Frame;
     use pixelflow_graphics::render::renderer::RenderResponse;
     use pixelflow_graphics::render::scene::compile_platform_packed;
-    use pixelflow_graphics::render::Frame;
 
     /// The lattice the fixture scenes are compiled for, and the size of every
     /// window the 1:1 tests grant.
@@ -311,7 +340,7 @@ mod tests {
             frame_height: frame.1,
             scale,
         };
-        keeper.surface_changed(surface, heap_frame);
+        keeper.surface_changed(surface, frame_at);
         keeper
     }
 
@@ -419,6 +448,36 @@ mod tests {
             !coord.holds_buffer(),
             "the buffer left with the render request"
         );
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    mod metal_tests {
+        use super::*;
+        #[test]
+        fn metal_resize_keeps_the_loan_until_a_matching_scene_or_pool_replacement() {
+            use pixelflow_graphics::render::scene::{SceneLattice, SceneProgram};
+            let color = pixelflow_graphics::scene3d::Rgba::from([
+                Kernel::x(),
+                Kernel::y(),
+                Kernel::constant(0.),
+                Kernel::constant(1.),
+            ]);
+            let mut small = pixelflow_core::Lattice::new([50, 50])
+                .on(pixelflow_core::Metal)
+                .compile_scene(&color, [])
+                .expect("compile test scene");
+            let mut coord = RenderCoordinator::new();
+            assert_requests_window(coord.submit(small.bind([])));
+            coord.request_sent();
+            assert_idle(coord.granted(one_to_one_window()));
+            assert!(coord.holds_buffer());
+            assert_idle(coord.resized([50, 50]));
+            assert!(!coord.holds_buffer());
+            assert_requests_window(coord.submit(small.bind([])));
+            coord.request_sent();
+            assert_idle(coord.granted(one_to_one_window()));
+            let _request = expect_render(coord.submit(scene()));
+        }
     }
 
     /// The one-outstanding-render bound. A second scene arriving mid-render must not start

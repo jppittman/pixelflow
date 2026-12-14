@@ -1,4 +1,4 @@
-//! Benchmark for `TerminalApp::build_scene` on a 200x60 grid with 1 dirty row.
+//! Measure rendering a populated 200x60 terminal and preparing a single dirty row separately.
 //!
 //! Run with: `cargo bench -p core-term --bench build_scene`
 //!
@@ -6,12 +6,13 @@
 //! - Before (full-grid `Vec<f32>` allocation + repacking all 60 rows): ~482.8 µs
 //! - After (dirty-row CoW `Arc<Vec<f32>>` patching 1 row in place):   ~9.9 µs (-98.0%, ~49x faster)
 
-use core_term::ansi::commands::CsiCommand;
 use core_term::ansi::AnsiCommand;
+use core_term::ansi::commands::CsiCommand;
 use core_term::config::Config;
 use core_term::term::{EmulatorInput, TerminalEmulator};
 use core_term::terminal_app::TerminalApp;
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use pixelflow_graphics::render::{Frame, color::PlatformPixel, scene::Scene};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -47,11 +48,27 @@ fn bench_build_scene_single_dirty_row(c: &mut Criterion) {
     let mut app = TerminalApp::new_for_bench(emulator, Config::default(), fallback_font_path());
 
     // Initial full build compiles the JIT cell-grid program and populates the cache.
-    let initial = app.build_scene();
-    assert!(
-        initial.is_some(),
-        "initial build_scene must produce a scene"
-    );
+    let initial = app.build_scene().expect("initial scene");
+    let Scene::CellGrid(grid) = &initial else {
+        panic!("expected terminal grid")
+    };
+    let range = grid.grid_range();
+    let mut frame = Frame::<PlatformPixel>::new(range.width() as u32, range.rows() as u32);
+    initial.render(&mut frame, 1);
+    let mut render = c.benchmark_group(format!(
+        "terminal_render_{}x{}",
+        range.width(),
+        range.rows()
+    ));
+    render.sample_size(30);
+    for threads in [1, 12] {
+        render.bench_function(format!("{threads}_threads"), |b| {
+            b.iter(|| {
+                initial.render(black_box(&mut frame), threads);
+            })
+        });
+    }
+    render.finish();
     drop(initial);
 
     let mut group = c.benchmark_group("terminal_app_build_scene");

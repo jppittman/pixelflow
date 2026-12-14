@@ -57,10 +57,10 @@ pub trait Green {
 impl<T, W, RD, RC, RM> Green for Node<T, W, RD, RC, RM>
 where
     T: Transducer,
-    W: Wiring<Out = T::Out>,
-    RD: Inbox<Item = T::Data>,
-    RC: Inbox<Item = T::Control>,
-    RM: Inbox<Item = T::Management>,
+    W: Wiring<Out = T::Output>,
+    RD: Inbox,
+    RC: Inbox,
+    RM: Inbox,
 {
     fn poll(&mut self) -> Step {
         Node::poll(self)
@@ -307,7 +307,7 @@ impl GreenThread {
     pub fn new(host: Host) -> Self {
         let (tick, rx) = spsc_channel(1);
         Self {
-            node: Node::new(host, rx, NoDelivery),
+            node: Node::new(host, rx, NoDelivery).with_continuation(Host::take_continuation),
             tick,
         }
     }
@@ -374,23 +374,17 @@ impl Actor<!, !, !> for Host {
 }
 
 impl Transducer for Host {
-    /// No control lane: a host has no time-critical input of its own. Shutdown reaches it by
-    /// dropping it, and its green actors by their own lanes.
-    type Control = !;
-    /// No management lane. Adoption is a direct call on the host, made by whoever built it, not
-    /// a message — a host is constructed where it runs.
-    type Management = !;
-    type Data = RunSweep;
-    type Out = HostOut;
-
-    /// Sweep, and ask to be swept again if anything ran.
-    fn step_data(&mut self, _: RunSweep) -> Result<HostOut, HandlerError> {
+    type Input = RunSweep;
+    type Output = HostOut;
+    fn step(&mut self, _: RunSweep) -> Result<HostOut, HandlerError> {
         let status = self.sweep();
         let again = (status == ActorStatus::Busy).then_some(RunSweep);
         Ok(HostOut { again })
     }
-
-    fn take_continuation(out: &mut HostOut) -> Option<RunSweep> {
+}
+impl Host {
+    /// Install on an enclosing node with `Node::with_continuation` to resume a busy host.
+    pub fn take_continuation(out: &mut HostOut) -> Option<RunSweep> {
         out.again.take()
     }
 }
@@ -423,12 +417,9 @@ mod tests {
     }
 
     impl Transducer for Forward {
-        type Control = !;
-        type Management = !;
-        type Data = u32;
-        type Out = Option<u32>;
-
-        fn step_data(&mut self, n: u32) -> Result<Option<u32>, HandlerError> {
+        type Input = u32;
+        type Output = Option<u32>;
+        fn step(&mut self, n: u32) -> Result<Option<u32>, HandlerError> {
             self.seen += 1;
             Ok(Some(n + 1))
         }
@@ -621,7 +612,7 @@ mod tests {
     /// A host wired as a green node, plus the sweep input a test drives it by.
     fn hosted(host: Host) -> (HostedNode, SpscSender<RunSweep>) {
         let (tx_sweep, rx_sweep) = spsc_channel::<RunSweep>(8);
-        let node = Node::new(host, rx_sweep, NoDelivery);
+        let node = Node::new(host, rx_sweep, NoDelivery).with_continuation(Host::take_continuation);
         (node, tx_sweep)
     }
 

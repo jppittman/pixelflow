@@ -1,7 +1,7 @@
 [package]
 name = "core-term"
 version = "0.1.0"
-edition = "2021"
+edition.workspace = true
 rust-version.workspace = true
 
 [lints]
@@ -51,6 +51,9 @@ default-features = false
 pkg-config = "0.3"
 
 [dev-dependencies]
+pixelflow-ir = { path = "../pixelflow-ir" }
+pixelflow-search = { path = "../pixelflow-search" }
+pixelflow-codegen = { path = "../pixelflow-codegen" }
 test-log = "0.2"
 rexpect = "0.6"
 criterion = "0.5"

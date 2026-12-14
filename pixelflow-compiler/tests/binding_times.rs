@@ -375,7 +375,7 @@ fn the_entrys_args_rebind_a_kernel_it_is_composed_into() {
     let compositions: [fn(&Kernel) -> Kernel; 3] = [
         |k| Kernel::constant(0.5).add(k),
         |k| Kernel::x().mul(k),
-        |k| Kernel::x().add(&Kernel::y()).at(k, &Kernel::y()),
+        |k| Kernel::x().add(&Kernel::y()).at(k, Kernel::y()),
     ];
     let args = BoxedArgs {
         b: Bounds {

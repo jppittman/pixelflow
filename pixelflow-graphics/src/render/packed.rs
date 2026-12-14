@@ -22,12 +22,73 @@
 
 use std::sync::Arc;
 
-use pixelflow_core::{BoundManifold, Manifold, PlaneRegion, UniformBlock};
+use pixelflow_core::{BoundManifold, KernelFn, Lattice, Manifold, PlaneRegion, UniformBlock};
 use pixelflow_ir::arena::{BufferDecl, BufferIdentity, UniformDecl};
 use pixelflow_ir::{Bits, Kernel};
 
 use crate::scene3d::Rgba;
 
+pixelflow_compiler::kernel! {
+    fn byte(value: f32) -> u32 {
+        (value * 255.0).clamp(0.0, 255.0).trunc_to_int()
+    }
+
+    /// Pack normalized channels in physical byte order, low byte first.
+    pub fn ColorCube(r: f32, g: f32, b: f32, a: f32) -> u32 {
+        byte(r) | (byte(g) << 8) | (byte(b) << 16) | (byte(a) << 24)
+    }
+}
+
+/// Pack logical RGBA fields for a particular pixel format.
+///
+/// # Panics
+/// If the format does not assign four distinct byte lanes.
+pub fn color_cube_for<P: super::Pixel>() -> KernelFn<4, impl Fn([Kernel; 4]) -> Bits> {
+    ColorCube
+        .kernel()
+        .at(byte_order(super::scene::packed_shifts_of::<P>(
+            "color_cube_for",
+        )))
+}
+
+fn byte_order(shifts: [u32; 4]) -> KernelFn<4, impl Fn([Kernel; 4]) -> [Kernel; 4]> {
+    let mut slots = [0, 1, 2, 3];
+    slots.sort_unstable_by_key(|&i| shifts[i]);
+    assert_eq!(
+        slots.map(|i| shifts[i]),
+        [0, 8, 16, 24],
+        "shifts {shifts:?} must be a permutation of the byte lanes"
+    );
+    KernelFn::new(move |rgba| {
+        let mut channels = rgba.map(Some);
+        slots.map(|i| channels[i].take().expect("validated channel permutation"))
+    })
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+mod surface {
+    use super::*;
+    /// Compile for the BGRA IOSurface used by the macOS platform driver.
+    pub fn compile_surface(
+        color: &Rgba,
+        extent: [u32; 2],
+    ) -> Result<
+        pixelflow_codegen::metal::Program<pixelflow_codegen::metal::Surface>,
+        Box<dyn std::error::Error>,
+    > {
+        Lattice::new(extent)
+            .on(pixelflow_core::Metal)
+            .compile_surface(&surface_kernel(color))
+    }
+
+    pub(crate) fn surface_kernel(color: &Rgba) -> Kernel {
+        packed_kernel(color, [16, 8, 0, 24])
+    }
+}
+#[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: surface API
+pub use surface::compile_surface;
+#[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: shared BGRA encoder
+pub(super) use surface::surface_kernel;
 /// A colour packed to one `u32` pixel: each leaf's four channels packed to a
 /// byte exactly as `Pixel::from_rgba` does — `(x·255).clamp(0, 255)` then
 /// truncate toward zero — shifted to its byte lane and OR-folded, and each
@@ -47,25 +108,22 @@ use crate::scene3d::Rgba;
 /// not-taken arm packed is masked away whole. That equality is why this
 /// changes no pixel and why the goldens do not move
 /// (`selecting_packed_words_is_selecting_the_channels`).
-pub(crate) fn packed_kernel(color: &Rgba, shifts: [u32; 4]) -> Kernel {
-    let k = Kernel::constant;
+#[must_use]
+pub fn packed_kernel(color: &Rgba, shifts: [u32; 4]) -> Kernel {
+    let cube = ColorCube.kernel().at(byte_order(shifts));
     color
         .fold(
-            &|channels: &[Kernel; 4]| {
-                let byte = |c: usize| {
-                    channels[c]
-                        .mul(&k(255.0))
-                        .clamp(&k(0.0), &k(255.0))
-                        .trunc_to_int()
-                        .shl(shifts[c])
-                };
-                byte(0).or(&byte(1)).or(&byte(2)).or(&byte(3))
-            },
+            &|channels| cube.apply(channels.clone()),
             &|mask, if_true: Bits, if_false: Bits| Bits::select(mask, &if_true, &if_false),
         )
         // The single named exit from the bit domain: the packed pattern IS the
         // kernel's output.
         .into_kernel()
+}
+
+/// Schedule a repeated scene after all coordinate substitutions and color choices.
+pub(super) fn schedule_scene(field: &Kernel, extent: [u32; 2]) -> Kernel {
+    pixelflow_core::lattice::materialize::Plan::discover(field).pixel_program(extent)
 }
 
 /// The scalar half of [`packed_kernel`]'s pack: one `[0, 1]` RGBA value as
@@ -116,19 +174,19 @@ impl PackedManifold {
     /// JIT's, or a compile failure.
     #[must_use]
     pub fn compile(color: &Rgba, shifts: [u32; 4], extent: [u32; 2]) -> Self {
-        {
-            let mut lanes = shifts;
-            lanes.sort_unstable();
-            assert_eq!(
-                lanes,
-                [0, 8, 16, 24],
-                "PackedManifold::compile: shifts {shifts:?} are not a \
-                 permutation of the byte lanes; channels would overlap"
-            );
-        }
         Self {
             shifts,
-            program: Manifold::compile(&packed_kernel(color, shifts), [extent[0], extent[1]]),
+            program: Lattice::new(extent).compile_pixels(&packed_kernel(color, shifts)),
+        }
+    }
+
+    pub(super) fn on_lattice(color: &Rgba, shifts: [u32; 4], lattice: &Lattice) -> Self {
+        Self {
+            shifts,
+            program: lattice.compile_pixels(&schedule_scene(
+                &packed_kernel(color, shifts),
+                lattice.extent,
+            )),
         }
     }
 
@@ -266,12 +324,110 @@ mod tests {
     use super::*;
     use crate::test_support::program_digest;
     use pixelflow_core::Lattice;
-    use pixelflow_ir::arena::{ExprArena, ExprId, ExprNode};
     use pixelflow_ir::OpKind;
+    use pixelflow_ir::arena::{ExprArena, ExprId, ExprNode};
     use pixelflow_search::runtime::optimize_runtime_arena;
 
     const RGBA: [u32; 4] = [0, 8, 16, 24];
     const BGRA: [u32; 4] = [16, 8, 0, 24];
+
+    #[test]
+    fn color_cube_applies_directly_to_fields() {
+        let [r, g, b, a] = leaf(&two_colours()[0]);
+        let rgba = ColorCube.at(&r, &g, &b, &a);
+        let bgra = ColorCube.at(b, g, r, a);
+        for (word, shifts) in [(rgba, RGBA), (bgra, BGRA)] {
+            assert_eq!(
+                words(&word.into_kernel(), 17),
+                words(&packed_kernel(&two_colours()[0], shifts), 17)
+            );
+        }
+    }
+
+    #[test]
+    fn color_cube_composes_through_three_dimensions() {
+        use crate::render::color::{Bgra8, Rgba8};
+        let k = Kernel::constant;
+        let rgba = KernelFn::new(|[u, v, t]: [Kernel; 3]| [u, v, t, Kernel::constant(1.0)]);
+        let plane =
+            KernelFn::new(|[x, y]: [Kernel; 2]| [x.mul(&k(0.125)), y.mul(&k(0.25)), k(0.5)]);
+        let reference = Rgba::new(
+            Kernel::x().mul(&k(0.125)),
+            Kernel::y().mul(&k(0.25)),
+            k(0.5),
+            k(1.0),
+        );
+        for (cube, shifts) in [
+            (color_cube_for::<Rgba8>().at(rgba).at(plane).field(), RGBA),
+            (color_cube_for::<Bgra8>().at(rgba).at(plane).field(), BGRA),
+        ] {
+            let lattice = Lattice::frame(17, 7);
+            let render = |kernel: Kernel| {
+                lattice
+                    .bake(&kernel)
+                    .buffer()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                render(cube.into_kernel()),
+                render(packed_kernel(&reference, shifts))
+            );
+        }
+    }
+
+    #[test]
+    fn color_cube_keeps_one_packed_choice() {
+        let [_, color] = two_colours();
+        let field = packed_kernel(&color, BGRA);
+        let (arena, _) = field.parts();
+        assert_eq!(
+            arena
+                .nodes()
+                .filter(|(_, node)| matches!(node, ExprNode::Ternary(OpKind::If, ..)))
+                .count(),
+            1
+        );
+        let expected: Vec<_> = (0..17)
+            .map(|x| {
+                let x = x as f32;
+                let rgb = if x < 3.0 {
+                    [x * 0.125, 0., x * 0.03125, 0.]
+                } else {
+                    [0., x * 0.5, x * 0.015625, (x + 1.) * 0.0625]
+                };
+                pack_scalar(rgb, BGRA)
+            })
+            .collect();
+        assert_eq!(words(&field, 17), expected);
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    mod metal_tests {
+        use super::*;
+        #[test]
+        #[ignore = "requires a Metal device"]
+        fn color_cube_metal_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
+            let [_, color] = two_colours();
+            let extent = [17, 7];
+            let mut expected = vec![0; 17 * 7];
+            PackedManifold::compile(&color, BGRA, extent)
+                .bind(&[])
+                .collapse_rows(PlaneRegion::rows(17, 0, 7), &mut expected, 17);
+            let mut gpu = Lattice::new(extent)
+                .on(pixelflow_core::Metal)
+                .compile_pixels(&packed_kernel(&color, BGRA))?;
+            assert_eq!(gpu.collapse()?, expected);
+            Ok(())
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "permutation")]
+    fn color_cube_rejects_duplicate_lanes() {
+        let _invalid = packed_kernel(&Rgba::opaque_gray(0.5), [0, 8, 8, 24]);
+    }
 
     /// The packed words a kernel produces over a `w × 1` strip. The root is
     /// int-domain, so the lane's bit pattern IS the pixel.
@@ -328,7 +484,7 @@ mod tests {
 
     /// A leaf colour and a choice between it and another, every channel
     /// varying by lane so that no byte folds to a literal before it is
-    /// shifted: the program keeps all four shifts.
+    /// shifted: the program keeps all three shifts.
     fn two_colours() -> [Rgba; 2] {
         let k = Kernel::constant;
         let (x, y) = (Kernel::x(), Kernel::y());
@@ -431,26 +587,27 @@ mod tests {
         [leaf, choice, chrome()]
     }
 
-    /// The shift counts [`shift_counts`] reads off each of [`pinned_colours`]
-    /// before and after optimization. A choice shifts each arm's channels, so
-    /// it holds two of every byte lane. The chrome sphere's leaves share one
+    /// The nonzero shift counts [`shift_counts`] reads off each of [`pinned_colours`]
+    /// before and after optimization. The low byte needs no shift.
+    /// A choice shifts each arm's other channels, so
+    /// it holds two of each nonzero shift. The chrome sphere's leaves share one
     /// alpha, the literal `1.0`, so its shift by 24 is one node.
     const SHIFT_COUNTS: [&[u32]; 3] = [
-        &[0, 8, 16, 24],
-        &[0, 0, 8, 8, 16, 16, 24, 24],
-        &[0, 0, 0, 0, 8, 8, 8, 8, 16, 16, 16, 16, 24],
+        &[8, 16, 24],
+        &[8, 8, 16, 16, 24, 24],
+        &[8, 8, 8, 8, 16, 16, 16, 16, 24],
     ];
 
     /// `(colour, shifts, digest)` in [`pinned_colours`] order, each under
     /// `RGBA` then `BGRA`: the selection the production optimizer makes for
     /// these programs.
     const SELECTED_PACKED_DIGESTS: [(usize, [u32; 4], u64); 6] = [
-        (0, RGBA, 0xa27b_c5c7_491f_c55c),
-        (0, BGRA, 0x3f9e_707b_8a4f_1530),
-        (1, RGBA, 0xc639_9eac_ac19_6aef),
-        (1, BGRA, 0x399e_b44e_d12a_ed95),
-        (2, RGBA, 0x4b7c_3573_0d6d_54ad),
-        (2, BGRA, 0x139d_0d0a_4519_5f75),
+        (0, RGBA, 0x1d81_d146_6fb1_7245),
+        (0, BGRA, 0x6c1a_f343_6e85_cc43),
+        (1, RGBA, 0xe5e3_11b4_6c97_35ac),
+        (1, BGRA, 0x83ea_109e_93ce_a90c),
+        (2, RGBA, 0xb7de_812c_61d6_6fac),
+        (2, BGRA, 0xafe6_f69f_dcb8_7b7a),
     ];
 
     /// A scene whose clock is an argument at its default draws a plausible
@@ -519,7 +676,7 @@ mod tests {
 
     /// The floor checker under the sky: what one ray sees of the world.
     fn world(ray: &crate::scene3d::Ray) -> Rgba {
-        use crate::scene3d::{checker, sky, Plane};
+        use crate::scene3d::{Plane, checker, sky};
         let floor = Plane::at_height(Kernel::constant(-1.0)).hit(ray);
         floor.select(
             &checker(&floor.point()[0], &floor.point()[2], &floor.footprint()),
@@ -548,6 +705,98 @@ mod tests {
         .to_vec()
     }
 
+    /// Compare independent fields under the same pitched, single-threaded traversal.
+    #[test]
+    #[ignore = "release CPU scheduling benchmark"]
+    fn column_schedules() {
+        use std::time::Instant;
+        let k = Kernel::constant;
+        let x = Kernel::x().mul(&k(1.0 / 1920.));
+        let y = Kernel::y().mul(&k(1.0 / 1080.));
+        let dx = x.sub(&k(0.5));
+        let dy = y.sub(&k(0.5));
+        let radius = dx.mul(&dx).add(&dy.mul(&dy)).sqrt();
+        let gradient = Rgba::from([x.clone(), y.clone(), x.mul(&y), k(1.)]);
+        let circle = Rgba::from([radius.clone(), radius.clone(), radius.clone(), k(1.)]);
+        let waves = Rgba::from([
+            x.mul(&k(17.)).add(&y).sin(),
+            radius.mul(&k(50.)).cos(),
+            y.clone(),
+            k(1.),
+        ]);
+        let shader = Rgba::from(super::psychedelic::channels(
+            1920,
+            1080,
+            pixelflow_core::Uniform::new(1.25),
+        ));
+        let pitch = 1920 + 16;
+        let mut pixels = vec![0xdead_beef; pitch * 1080];
+        let mut fields = vec![
+            ("gradient".to_owned(), gradient),
+            ("circle".to_owned(), circle),
+            ("waves".to_owned(), waves),
+            ("floor".to_owned(), world(&ray())),
+            ("chrome".to_owned(), chrome()),
+            ("psychedelic".to_owned(), shader),
+        ];
+        let dump = std::env::var_os("PF_SCHEDULE_IMAGES");
+        if dump.is_some() {
+            for depth in [1, 3, 6, 10] {
+                let mut a = x.clone();
+                let mut b = y.clone();
+                let mut c = radius.clone();
+                for _ in 0..depth {
+                    a = a.mul(&a).add(&y).mul(&k(0.5));
+                    b = x.add(&k(1.)).div(&b.add(&k(1.)));
+                    c = c.add(&x).sqrt();
+                }
+                for (kind, channels) in [
+                    ("poly", [a.clone(), x.clone(), y.clone(), k(1.)]),
+                    ("ratio", [b.clone(), x.clone(), y.clone(), k(1.)]),
+                    ("roots", [c.clone(), x.clone(), y.clone(), k(1.)]),
+                    ("mixed", [a, b, c, k(1.)]),
+                ] {
+                    fields.push((format!("{kind}{depth}"), Rgba::from(channels)));
+                }
+            }
+        }
+        for (name, color) in fields {
+            if let Some(dir) = &dump {
+                std::fs::write(
+                    std::path::Path::new(dir).join(format!("{name}.bin")),
+                    code_of(&color),
+                )
+                .expect("write schedule candidate");
+            }
+            let program = PackedManifold::compile(&color, RGBA, FRAME);
+            let frame = program.bind_with(&[], &program.block());
+            let mut samples = Vec::new();
+            for i in 0..35 {
+                let start = Instant::now();
+                frame.collapse_rows(PlaneRegion::rows(1920, 0, 1080), &mut pixels, pitch);
+                let elapsed = start.elapsed();
+                std::hint::black_box(&pixels);
+                if i >= 5 {
+                    samples.push(elapsed);
+                }
+            }
+            samples.sort_unstable();
+            assert!(
+                pixels
+                    .chunks_exact(pitch)
+                    .all(|row| row[1920..].iter().all(|&p| p == 0xdead_beef))
+            );
+            let checksum = pixels
+                .iter()
+                .fold(0u64, |a, &v| a.rotate_left(5).wrapping_add(u64::from(v)));
+            eprintln!(
+                "{name} {} {checksum:x} {}",
+                samples[15].as_nanos(),
+                code_of(&color).len()
+            );
+        }
+    }
+
     /// The jet tier ran geometry once and carried colour as an opaque packed
     /// `Discrete` because running the geometry once per channel cost 3x. Four
     /// channel kernels are four separate expressions over the *same*
@@ -574,5 +823,267 @@ mod tests {
             "four channels emitted {ratio:.2}x the code of one ({four} bytes against \
              {one}), which is the geometry being emitted per channel rather than shared"
         );
+    }
+}
+
+#[cfg(test)]
+use super::psychedelic;
+
+#[cfg(test)]
+mod cpu_comparison {
+    use super::*;
+    use pixelflow_core::Uniform;
+    use pixelflow_ir::LatticeShape;
+
+    #[test]
+    #[ignore = "writes the CPU JIT images to PIXELFLOW_COMPARE_DIR"]
+    fn psychedelic_cpu_code() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::var_os("PIXELFLOW_COMPARE_DIR").ok_or("set PIXELFLOW_COMPARE_DIR")?;
+        let color = Rgba::from(psychedelic::channels(1920, 1080, Uniform::new(0.)));
+        let kernel = packed_kernel(&color, [16, 8, 0, 24]);
+        for height in [8, 1080] {
+            let shape = LatticeShape::new([1920, height]);
+            let linked = pixelflow_codegen::jit_cache::compile(&kernel, shape)?;
+            std::fs::write(
+                std::path::Path::new(&dir).join(format!("cpu-{height}.bin")),
+                linked.kernel.as_bytes(),
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "release benchmark, run alone on an idle CPU"]
+    fn psychedelic_cpu_latency() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::render::{color::Bgra8, frame::Frame, scene::Scene};
+        use std::time::Instant;
+        const W: usize = 1920;
+        const H: usize = 1080;
+        const WARM: usize = 20;
+        const SAMPLES: usize = 120;
+        let extent = [W as u32, H as u32];
+        let time = Uniform::new(0.);
+        let color = Rgba::from(psychedelic::channels(extent[0], extent[1], time));
+        let shifts = [16, 8, 0, 24];
+        let kernel = packed_kernel(&color, shifts);
+        let start = Instant::now();
+        let cpu = PackedManifold {
+            shifts,
+            program: Lattice::new(extent).compile_pixels(&kernel),
+        };
+        eprintln!("compile={:?}", start.elapsed());
+        let mut args = cpu.block();
+        let mut plane = vec![0; W * H];
+        let mut frame = Frame::<Bgra8>::new(extent[0], extent[1]);
+        let workers = std::thread::available_parallelism()?.get().min(12);
+        for count in [1, workers] {
+            let mut samples = Vec::with_capacity(SAMPLES);
+            for i in 0..WARM + SAMPLES {
+                args.set(time, i as f32 / 60.)?;
+                let bound = cpu.bind_with(&[], &args);
+                let start = Instant::now();
+                if count == 1 {
+                    bound
+                        .frame
+                        .collapse_int_rows(PlaneRegion::rows(W, 0, H), &mut plane, W);
+                } else {
+                    Scene::Packed(bound).render(&mut frame, count);
+                }
+                let elapsed = start.elapsed();
+                std::hint::black_box((&plane, &frame));
+                if i >= WARM {
+                    samples.push(elapsed);
+                }
+            }
+            samples.sort_unstable();
+            eprintln!(
+                "workers={count} median={:?} p95={:?}",
+                samples[SAMPLES / 2],
+                samples[SAMPLES * 95 / 100 - 1]
+            );
+        }
+        if workers > 1 {
+            assert_eq!(plane, frame.as_u32_slice());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "metal", target_os = "macos"))]
+mod comparison {
+    use super::*;
+    use pixelflow_core::Metal;
+    use pixelflow_core::Uniform;
+
+    #[test]
+    fn psychedelic_matches_metal() -> Result<(), Box<dyn std::error::Error>> {
+        compare([1920, 1080], [0., 1.25, 3.75])
+    }
+
+    #[test]
+    #[ignore = "writes 120 pairs of raw BGRA frames into PIXELFLOW_COMPARE_DIR"]
+    fn psychedelic_clip() -> Result<(), Box<dyn std::error::Error>> {
+        std::env::var("PIXELFLOW_COMPARE_DIR")?;
+        compare([960, 540], (0..120).map(|frame| frame as f32 / 30.))
+    }
+
+    /// Run alone in a fresh process so the CPU compile misses its global cache.
+    #[test]
+    #[ignore = "release benchmark on a physical Metal device"]
+    fn psychedelic_latency() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::render::{color::Bgra8, frame::Frame, scene::Scene};
+        use std::time::{Duration, Instant};
+        const W: usize = 1920;
+        const H: usize = 1080;
+        const WARM: usize = 20;
+        const SAMPLES: usize = 120;
+        let extent = [W as u32, H as u32];
+        let workers = std::thread::available_parallelism()?.get().min(12);
+        let start = Instant::now();
+        let time = Uniform::new(0.);
+        let color = Rgba::from(psychedelic::channels(extent[0], extent[1], time));
+        let shifts = [16, 8, 0, 24];
+        let kernel = packed_kernel(&color, shifts);
+        let build = start.elapsed();
+        let start = Instant::now();
+        let cpu = PackedManifold {
+            shifts,
+            program: Lattice::new(extent).compile_pixels(&kernel),
+        };
+        let cpu_compile = start.elapsed();
+        let start = Instant::now();
+        let mut gpu = Lattice::new(extent).on(Metal).compile_pixels(&kernel)?;
+        let gpu_compile = start.elapsed();
+        eprintln!(
+            "workers={workers} build={build:?} cpu_compile={cpu_compile:?} metal_compile={gpu_compile:?}"
+        );
+        let mut args = cpu.block();
+        let mut plane = vec![0; W * H];
+        let mut frame = Frame::<Bgra8>::new(extent[0], extent[1]);
+        let mut samples = [const { Vec::<Duration>::new() }; 6];
+        for i in 0..WARM + SAMPLES {
+            let t = i as f32 / 60.;
+            args.set(time, t)?;
+            gpu.set(time, t)?;
+            let bound = cpu.bind_with(&[], &args);
+            let start = Instant::now();
+            bound
+                .frame
+                .collapse_int_rows(PlaneRegion::rows(W, 0, H), &mut plane, W);
+            let serial = start.elapsed();
+            let scene = Scene::Packed(bound);
+            let start = Instant::now();
+            scene.render(&mut frame, workers);
+            let parallel = start.elapsed();
+            let start = Instant::now();
+            let (pixels, timing) = gpu.profile()?;
+            let wall = start.elapsed();
+            std::hint::black_box((&plane, &frame, &pixels));
+            if i == 0 {
+                eprintln!("first serial={serial:?} parallel={parallel:?} metal_wall={wall:?}");
+            }
+            if i >= WARM {
+                for (list, duration) in
+                    samples
+                        .iter_mut()
+                        .zip([serial, parallel, timing.execution, wall])
+                {
+                    list.push(duration);
+                }
+            }
+            if i == WARM + SAMPLES - 1 {
+                assert_eq!(pixels.len(), plane.len());
+                for ((a, b), c) in plane.iter().zip(frame.as_u32_slice()).zip(pixels) {
+                    assert_eq!(a, b);
+                    assert!(
+                        a.to_le_bytes()
+                            .into_iter()
+                            .zip(c.to_le_bytes())
+                            .all(|(x, y)| x.abs_diff(y) <= 1)
+                    );
+                }
+            }
+        }
+        // Isolate steady submission from the gaps introduced by both CPU passes.
+        for i in 0..WARM + SAMPLES {
+            gpu.set(time, i as f32 / 60.)?;
+            let start = Instant::now();
+            let (pixels, timing) = gpu.profile()?;
+            let wall = start.elapsed();
+            std::hint::black_box(&pixels);
+            if i >= WARM {
+                samples[4].push(timing.execution);
+                samples[5].push(wall);
+            }
+        }
+        for (name, mut list) in [
+            "serial",
+            "parallel",
+            "gpu",
+            "metal_wall",
+            "steady_gpu",
+            "steady_wall",
+        ]
+        .into_iter()
+        .zip(samples)
+        {
+            list.sort_unstable();
+            eprintln!(
+                "{name} median={:?} p95={:?}",
+                list[SAMPLES / 2],
+                list[SAMPLES * 95 / 100 - 1]
+            );
+        }
+        Ok(())
+    }
+
+    fn compare(
+        extent: [u32; 2],
+        times: impl IntoIterator<Item = f32>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let [w, h] = extent;
+        let time = Uniform::new(0.);
+        let color = Rgba::from(psychedelic::channels(w, h, time));
+        let kernel = packed_kernel(&color, [16, 8, 0, 24]);
+        let cpu = Lattice::new(extent).compile_pixels(&kernel);
+        let mut args = cpu.block();
+        let mut gpu = Lattice::new(extent).on(Metal).compile_pixels(&kernel)?;
+        let mut plane = vec![0; (w * h) as usize];
+        for (frame, t) in times.into_iter().enumerate() {
+            args.set(time, t)?;
+            gpu.set(time, t)?;
+            cpu.bind(&[]).with_uniforms(&args).collapse_int_rows(
+                PlaneRegion::rows(w as usize, 0, h as usize),
+                &mut plane,
+                w as usize,
+            );
+            let metal = gpu.collapse()?;
+            assert_eq!(plane.len(), metal.len());
+            let mut changed = 0;
+            let mut peak = 0;
+            for (&a, &b) in plane.iter().zip(metal) {
+                changed += usize::from(a != b);
+                assert_eq!(a >> 24, 255);
+                assert_eq!(b >> 24, 255);
+                for (x, y) in a.to_le_bytes().into_iter().zip(b.to_le_bytes()) {
+                    peak = peak.max(x.abs_diff(y));
+                }
+            }
+            eprintln!("t={t} changed={changed}/{} peak={peak}", plane.len());
+            if let Some(dir) = std::env::var_os("PIXELFLOW_COMPARE_DIR") {
+                for (name, words) in [("cpu", plane.as_slice()), ("metal", metal)] {
+                    let bytes: Vec<_> = words.iter().flat_map(|p| p.to_le_bytes()).collect();
+                    std::fs::write(
+                        std::path::Path::new(&dir).join(format!("{name}-{frame}.bgra")),
+                        bytes,
+                    )?;
+                }
+            }
+            assert!(
+                peak <= 1,
+                "channel discrepancy greater than one byte step at t={t}"
+            );
+        }
+        Ok(())
     }
 }

@@ -11,22 +11,27 @@ a test observes the production API's values).
 - A recording receiver: `MockEngine` runs an `ActorBuilder` scheduler on its own
   thread and stores each `EngineData`, `EngineControl` and `AppManagement` it is
   sent as a `ReceivedMessage`.
+- A frame in `PlatformMemory` with no platform running: `frame(width, height)`, through
+  `TestMemory`, which the heap implements here and each platform beside its own memory (macOS:
+  an `IOSurface`, which needs IOKit and no window server). Every test that hands the driver a
+  `Window` uses it, since a heap frame is not a `PlatformFrame` on macOS.
 - The flat-colour `Scene`: `constant_scene(rgba, frame)` and `black_scene(frame)`,
   four constant channel kernels bound to nothing.
 - Nothing about the language, the platform or what a lane means; both fixtures
   borrow those from `api/` and `pixelflow-graphics`.
 
 ## Never
-- No terminal logic, no SIMD, lane or width, no OS call: a scene comes from
+- No terminal logic, no SIMD, lane or width, and no OS call of its own (the platform's
+  `TestMemory` impl makes the one `frame` needs): a scene comes from
   `pixelflow_graphics::render::scene::compile_platform_packed`, never by hand.
 - No production path depends on it: only `#[cfg(test)]` code in this crate names
-  `crate::testing`.
+  `crate::testing`, and the platform memory's `impl TestMemory`, which no production path calls.
 - No message of its own: `ReceivedMessage` has one variant per lane of
   `EngineData`, `EngineControl` and `AppManagement`, and nothing else.
 
 ## Contract
-`mod.rs` declares `mock_engine` and `scene` and re-exports `MockEngine`,
-`black_scene`, `constant_scene`. `MockEngine::new` starts it; `take_handle`
+`mod.rs` declares `frame`, `mock_engine` and `scene` and re-exports `frame`,
+`TestMemory`, `MockEngine`, `black_scene`, `constant_scene`. `MockEngine::new` starts it; `take_handle`
 yields its one `EngineActorHandle` (once; a second call panics); `messages` locks
 the record. `ReceivedMessage` is `pub` in `mock_engine.rs` and not re-exported
 from `mod.rs`.

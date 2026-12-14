@@ -176,11 +176,7 @@ impl AnsiParser {
     fn dispatch_csi(&mut self, final_byte: u8) {
         trace!(
             "Dispatching CSI: Private={}, Params={:?}, Intermediates={:?}, Final={}({})",
-            self.is_private_csi,
-            self.params,
-            self.intermediates,
-            final_byte as char,
-            final_byte
+            self.is_private_csi, self.params, self.intermediates, final_byte as char, final_byte
         );
         // Borrow, don't take: taking would leave zero-capacity vectors behind
         // and every following CSI sequence would reallocate both.

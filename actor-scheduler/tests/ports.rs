@@ -28,12 +28,9 @@ struct App {
 }
 
 impl Transducer for App {
-    type Control = !;
-    type Management = !;
-    type Data = u8;
-    type Out = AppOut;
-
-    fn step_data(&mut self, byte: u8) -> Result<AppOut, HandlerError> {
+    type Input = u8;
+    type Output = AppOut;
+    fn step(&mut self, byte: u8) -> Result<AppOut, HandlerError> {
         self.seen += 1;
         if byte == 0 {
             return Ok(AppOut::default()); // the silent transition
@@ -146,12 +143,9 @@ struct Countdown {
 }
 
 impl Transducer for Countdown {
-    type Control = !;
-    type Management = !;
-    type Data = u32;
-    type Out = CountdownOut;
-
-    fn step_data(&mut self, n: u32) -> Result<CountdownOut, HandlerError> {
+    type Input = u32;
+    type Output = CountdownOut;
+    fn step(&mut self, n: u32) -> Result<CountdownOut, HandlerError> {
         if n == 0 {
             self.finished = Some(0);
             return Ok(CountdownOut {
@@ -164,7 +158,8 @@ impl Transducer for Countdown {
             ..Default::default()
         })
     }
-
+}
+impl Countdown {
     fn take_continuation(out: &mut CountdownOut) -> Option<u32> {
         out.take_continuation()
     }
@@ -179,7 +174,8 @@ fn a_self_port_yields_through_the_continuation_slot() {
         Countdown { finished: None },
         rx_in,
         CountdownWiring { done: tx_done },
-    );
+    )
+    .with_continuation(Countdown::take_continuation);
 
     tx_in.try_send(5).unwrap();
 
@@ -217,12 +213,9 @@ ports! {
 struct Batcher;
 
 impl Transducer for Batcher {
-    type Control = !;
-    type Management = !;
-    type Data = u8;
-    type Out = BatcherOut;
-
-    fn step_data(&mut self, byte: u8) -> Result<BatcherOut, HandlerError> {
+    type Input = u8;
+    type Output = BatcherOut;
+    fn step(&mut self, byte: u8) -> Result<BatcherOut, HandlerError> {
         Ok(BatcherOut {
             out: Some(vec![byte; 3]),
         })
