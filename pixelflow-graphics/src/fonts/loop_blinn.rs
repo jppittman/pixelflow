@@ -203,6 +203,20 @@ impl Glyph {
             .select(&coverage(&self.area), &constant(0.0))
     }
 
+    /// Paint the glyph with two continuous materials. Fractional coverage
+    /// blends inside the support. Outside it the entire ink arm can be skipped.
+    #[must_use]
+    pub fn paint(
+        &self,
+        ink: impl Into<crate::scene3d::Rgba>,
+        paper: impl Into<crate::scene3d::Rgba>,
+    ) -> crate::scene3d::Rgba {
+        let paper = paper.into();
+        ink.into()
+            .mix(coverage(&self.area), &paper)
+            .select(&self.support.contains(), &paper)
+    }
+
     /// **Glyphs form a monoid, and this is its operation.** Signed areas
     /// sum and supports union — each componentwise, so the whole is
     /// associative and commutative and a run's coverage does not depend on
@@ -232,13 +246,8 @@ impl Glyph {
         }
     }
 
-    /// `kernel` — [`Self::kernel`] itself, or a `Kernel::at` contramap of
-    /// it (a placement, a pixel-center shift) — compiled at `extent`. The
-    /// piece table the fold reads travels with `kernel` itself (see
-    /// [`Self`]'s docs), so there is nothing further to bind here — a bare
-    /// `Lattice::bake` still refuses `kernel` because it *declares* a
-    /// buffer, so this goes through `Manifold::compile`/`bind` directly,
-    /// with an empty binding list.
+    /// Bind the supplied glyph field at its default uniforms. Its coefficient
+    /// table travels with it through coordinate changes.
     #[must_use]
     pub fn bound(&self, kernel: &Kernel, extent: [u32; 2]) -> BoundManifold {
         Manifold::compile(kernel, extent).bind(&[])
@@ -248,7 +257,7 @@ impl Glyph {
     /// (trivially — see [`Self::bound`]), collapse.
     #[must_use]
     pub fn bake(&self, kernel: &Kernel, lattice: Lattice) -> DiscreteManifold {
-        lattice.collapse(&self.bound(kernel, lattice.extent))
+        lattice.bake(kernel)
     }
 }
 

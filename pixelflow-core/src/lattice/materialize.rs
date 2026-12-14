@@ -172,8 +172,6 @@ impl Plan<'_> {
         let lattice = super::Lattice::new(extent);
         let [w, h] = extent.map(|n| n as usize);
         let mut planes = Vec::with_capacity(w * h * chosen.len());
-        let x = Kernel::x().add(&Kernel::constant(0.5));
-        let y = Kernel::y().add(&Kernel::constant(0.5));
         for candidate in chosen {
             let mut fragment = ExprArena::new();
             let root = fragment.splice(&self.arena, candidate.id);
@@ -182,7 +180,7 @@ impl Plan<'_> {
                 "a cached field reads a uniform"
             );
             let field = carry(Kernel::from_parts(fragment, root), self.field);
-            planes.extend_from_slice(lattice.bake(&field.at(&x, &y)).buffer());
+            planes.extend_from_slice(lattice.bake_pixels(&field).buffer());
         }
         let table = super::DiscreteManifold::new(planes, w, h * chosen.len()).kernel();
         let mut out = ExprArena::new();

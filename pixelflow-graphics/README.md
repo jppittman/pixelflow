@@ -13,6 +13,32 @@ is the format the frame stores, by construction.
 
 Consumers should not manipulate `ExprArena` directly.
 
+## Text and changing grids
+
+Use `text(&font, message, size).paint(ink, paper)` for a continuous scene.
+Both materials can be literal RGB colours or procedural `Rgba` fields.
+The run integrates signed area, blends fractional coverage inside its support
+and selects paper outside. Pack once at the frame boundary. See
+[`font_demo`](examples/font_demo.rs).
+
+For repeated glyphs, `lattice.bake_pixels(&glyph.kernel())` samples at pixel
+centres. Keep coverage independent of ink and paper so the same tile works
+across palette changes. Plain `bake` samples integer indices.
+
+A `CellGridView` specializes on frame, grid and atlas extents. Resolve new
+glyphs before submitting the shape since allocation can grow the atlas.
+Scale, cell size, density and tile size are uniforms. The field derives
+reciprocals and texel offsets. Use `GridCell::write_row` for changed rows
+and bind the cell and atlas snapshots for each submitted frame.
+The caller tracks dirty content. `matches` covers geometry, metrics and
+border only.
+
+The `static_fields` pipeline example probes the materialization planner
+separately. It prices distinct expression nodes, so several invocations of
+one fold body can look cheaper than their combined execution. It cannot
+infer glyph identity or atlas reuse across different text runs.
+
+
 ## Compose a scene
 
 A material is a function returning [`scene3d::Rgba`](src/scene3d.rs).

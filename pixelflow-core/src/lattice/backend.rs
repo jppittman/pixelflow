@@ -32,6 +32,14 @@ impl<B: LatticeBackend> Lattice<B> {
         self.backend.bake(kernel, self.extent)
     }
 
+    /// Sample a field at the same pixel centers as a rendered frame.
+    /// The underlying index lattice and ordinary `bake` stay integer-valued.
+    #[must_use]
+    pub fn bake_pixels(&self, field: &Kernel) -> B::Baked {
+        let center = Kernel::constant(super::PIXEL_CENTER);
+        self.bake(&field.at(Kernel::x().add(&center), Kernel::y().add(&center)))
+    }
+
     /// Specialize the entire field without sampling it.
     pub fn compile(&self, kernel: &Kernel) -> B::Real {
         self.backend.compile(kernel, self.extent)

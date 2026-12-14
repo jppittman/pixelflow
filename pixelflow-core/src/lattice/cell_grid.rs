@@ -87,9 +87,37 @@ use pixelflow_ir::{Kernel, Uniform};
 /// `f32`s per cell in the cell-data buffer.
 pub const CELL_STRIDE: usize = 10;
 
-/// Half a sample: a pixel index's offset from its own center, which is where
-/// a frame collapse samples ([`PlaneRegion::rows`]).
-const SAMPLE_CENTER: f32 = 0.5;
+use super::PIXEL_CENTER;
+
+/// One tile in an atlas-backed grid. The origin addresses the first content
+/// texel. Colors are linear RGBA and coverage comes from the atlas.
+pub struct GridCell {
+    /// Atlas coordinates in texels.
+    pub origin: (f32, f32),
+    /// Material at full coverage.
+    pub foreground: [f32; 4],
+    /// Material at zero coverage.
+    pub background: [f32; 4],
+}
+
+impl GridCell {
+    const FOREGROUND: usize = 2;
+    const BACKGROUND: usize = Self::FOREGROUND + 4;
+
+    /// Encode a complete row directly into frame storage without allocating.
+    /// Panics if the destination and source lengths disagree.
+    pub fn write_row(out: &mut [f32], cells: impl ExactSizeIterator<Item = Self>) {
+        let (slots, tail) = out.as_chunks_mut::<CELL_STRIDE>();
+        assert!(tail.is_empty(), "partial grid cell");
+        assert_eq!(slots.len(), cells.len(), "grid row width mismatch");
+        for (dst, cell) in slots.iter_mut().zip(cells) {
+            let (u, v) = cell.origin;
+            dst[..Self::FOREGROUND].copy_from_slice(&[u, v]);
+            dst[Self::FOREGROUND..Self::BACKGROUND].copy_from_slice(&cell.foreground);
+            dst[Self::BACKGROUND..].copy_from_slice(&cell.background);
+        }
+    }
+}
 
 /// **The extents a cell-grid program is compiled against, and nothing else.**
 ///
@@ -232,11 +260,11 @@ impl CellGridShape {
     ///
     /// # Panics
     ///
-    /// Panics if it overflows `u32`. `channel_kernel` computed this as a
+    /// Panics if it overflows `u32`. `grid_channels` computed this as a
     /// wrapping `u32` product, so a wrapped value silently declared a buffer
     /// of a completely different shape than the one bound to it.
     #[must_use]
-    pub(crate) fn cells_row_width(&self) -> u32 {
+    pub fn cells_row_width(&self) -> u32 {
         self.cols
             .checked_mul(CELL_STRIDE as u32)
             .expect("CellGridShape: cell-buffer row width overflows u32")
@@ -279,7 +307,7 @@ impl CellGridShape {
             // Device-pixel extent of the grid on this axis. `ceil(g - ½)` is
             // the count of pixel centres strictly inside `[0, g)`.
             let g = cells as f32 * cell * metrics.scale;
-            let n = (g - SAMPLE_CENTER).ceil();
+            let n = (g - PIXEL_CENTER).ceil();
             let n = if n > 0.0 { n as u32 } else { 0 };
             n.min(frame)
         };
@@ -312,46 +340,26 @@ impl CellGridShape {
         let buffers = CellGridBuffers::mint();
         let slots = CellGridSlots::mint();
         CellGridKernels {
-            channels: core::array::from_fn(|c| channel_kernel(self, buffers, &slots, c)),
+            channels: grid_channels(self, buffers, &slots),
             buffers,
             slots,
         }
     }
 }
 
-/// **The handles a cell-grid program's [`CellGridMetrics`] is written
-/// through** — one [`Uniform`] per value the kernel reads.
-///
-/// There are more slots than there are metric fields, because the kernel
-/// reads reciprocals and pre-offset clamps rather than dividing per pixel.
-/// That is why the fields are private and [`Self::write`] is the only way in:
-/// a caller that could set `cell_w` without setting `1/cell_w` could put the
-/// program in a state no metric denotes, and the picture would be plausible.
+/// One uniform per metric. Derived quantities are expressions in the field
+/// so the scheduler can lift them out of the pixel traversal.
 #[derive(Clone, Copy, Debug)]
 pub struct CellGridSlots {
-    /// Points per device pixel — the display contramap, `1/scale`.
-    points_per_pixel: Uniform,
-    /// Cell width in points.
+    scale: Uniform,
     cell_w: Uniform,
-    /// Cells per point along X, `1/cell_w`. A reciprocal rather than a
-    /// divide: `Recip` is an estimate (~12 bits, CLAUDE.md), and the host
-    /// has an exact `f32` division to hand.
-    cells_per_point_x: Uniform,
-    /// Cell height in points.
     cell_h: Uniform,
-    /// Cells per point along Y, `1/cell_h`.
-    cells_per_point_y: Uniform,
-    /// Atlas texels per point.
     density: Uniform,
-    /// The largest intra-cell U offset a tap may reach, `tile_w + ½` texels.
-    tile_u_max: Uniform,
-    /// The largest intra-cell V offset a tap may reach, `tile_h + ½` texels.
-    tile_v_max: Uniform,
+    tile_w: Uniform,
+    tile_h: Uniform,
 }
 
 impl CellGridSlots {
-    /// Eight arguments distinct from every other in this process.
-    ///
     /// The defaults are the identity metric — one-point cells, one texel per
     /// point, no display scale — so a program collapsed without a block is
     /// well defined and visibly not the caller's grid. Nothing production
@@ -359,14 +367,12 @@ impl CellGridSlots {
     /// `PackedManifold::bind` refuses a program that has arguments.
     fn mint() -> Self {
         Self {
-            points_per_pixel: Uniform::new(1.0),
+            scale: Uniform::new(1.0),
             cell_w: Uniform::new(1.0),
-            cells_per_point_x: Uniform::new(1.0),
             cell_h: Uniform::new(1.0),
-            cells_per_point_y: Uniform::new(1.0),
             density: Uniform::new(1.0),
-            tile_u_max: Uniform::new(SAMPLE_CENTER),
-            tile_v_max: Uniform::new(SAMPLE_CENTER),
+            tile_w: Uniform::new(1.),
+            tile_h: Uniform::new(1.),
         }
     }
 
@@ -389,14 +395,12 @@ impl CellGridSlots {
     ) -> Result<(), UnknownUniform> {
         metrics.assert_writable();
         let values = [
-            (self.points_per_pixel, 1.0 / metrics.scale),
+            (self.scale, metrics.scale),
             (self.cell_w, metrics.cell_w),
-            (self.cells_per_point_x, 1.0 / metrics.cell_w),
             (self.cell_h, metrics.cell_h),
-            (self.cells_per_point_y, 1.0 / metrics.cell_h),
             (self.density, metrics.density),
-            (self.tile_u_max, metrics.tile_w as f32 + SAMPLE_CENTER),
-            (self.tile_v_max, metrics.tile_h as f32 + SAMPLE_CENTER),
+            (self.tile_w, metrics.tile_w as f32),
+            (self.tile_h, metrics.tile_h as f32),
         ];
         // Every slot is probed before any is written. `set` on a foreign
         // handle would otherwise leave the block half-written — the exact
@@ -414,33 +418,25 @@ impl CellGridSlots {
     }
 }
 
-/// One channel's program: everything from a device-pixel index to a blended
-/// channel value, composed from the two samplers rather than assembled node by
-/// node.
-///
-/// Keyed on extents, not data and not metric. A sampler's fragment carries
-/// only its buffer declaration, and every measurement is a [`Uniform`], so the
-/// whole program composes from a [`CellGridShape`] alone.
-fn channel_kernel(
+/// Project device samples into a cell and its tile once for all channels.
+fn grid_channels(
     shape: &CellGridShape,
     bufs: CellGridBuffers,
     slots: &CellGridSlots,
-    channel: usize,
-) -> Kernel {
+) -> [Kernel; 4] {
     let k = Kernel::constant;
-    // The display contramap, precomposed onto the coordinates rather than
-    // applied to the finished kernel: `Kernel::at` on the root would
-    // substitute into every one of the reads below and double the arena, the
-    // cost L1 measured on `scene3d::checker`. Precomposing first costs one
-    // extra node per *use* of a coordinate instead.
-    let ppp = slots.points_per_pixel.kernel();
-    let (x, y) = (Kernel::x().mul(&ppp), Kernel::y().mul(&ppp));
-
-    // Which cell, and where inside it.
-    let col = x.mul(&slots.cells_per_point_x.kernel()).floor();
-    let row = y.mul(&slots.cells_per_point_y.kernel()).floor();
-    let lx = x.sub(&col.mul(&slots.cell_w.kernel()));
-    let ly = y.sub(&row.mul(&slots.cell_h.kernel()));
+    // Exact division matters at floor boundaries. The reciprocals
+    // depend only on uniforms, so the schedule can lift them.
+    let points_per_pixel = k(1.).div(&slots.scale.kernel());
+    let axis = |pixel: Kernel, size: Uniform| {
+        let point = pixel.mul(&points_per_pixel);
+        let extent = size.kernel();
+        let cell = point.mul(&k(1.).div(&extent)).floor();
+        let local = point.sub(&cell.mul(&extent));
+        (cell, local)
+    };
+    let (col, lx) = axis(Kernel::x(), slots.cell_w);
+    let (row, ly) = axis(Kernel::y(), slots.cell_h);
 
     // Per-cell data. The gathers clamp to the buffer edge, which is why the
     // grid's own index range is the frame's business: a query outside it
@@ -457,8 +453,6 @@ fn channel_kernel(
     };
     let u0 = field(0);
     let v0 = field(1);
-    let fg = field(2 + channel);
-    let bg = field(6 + channel);
 
     // Atlas coordinates: point offset into the cell, scaled to texels, shifted
     // to texel centres. Clamping to half a texel past the tile content keeps
@@ -466,14 +460,22 @@ fn channel_kernel(
     // so a cell larger than its tile fades to background rather than showing
     // fragments of the adjacent tile.
     let density = slots.density.kernel();
-    let au = u0.add(&lx.mul(&density).min(&slots.tile_u_max.kernel()));
-    let av = v0.add(&ly.mul(&density).min(&slots.tile_v_max.kernel()));
+    let texel = |origin: Kernel, local: Kernel, tile: Uniform| {
+        let last = tile.kernel().add(&k(PIXEL_CENTER));
+        origin
+            .add(&local.mul(&density).min(&last))
+            .sub(&k(PIXEL_CENTER))
+    };
     let atlas = BilinearSampler::kernel_for(bufs.atlas, shape.atlas_width, shape.atlas_height);
-    let cov = atlas.at(&au.sub(&k(SAMPLE_CENTER)), &av.sub(&k(SAMPLE_CENTER)));
+    let cov = atlas.at(texel(u0, lx, slots.tile_w), texel(v0, ly, slots.tile_h));
 
     // blended = bg + cov·(fg − bg). What lies outside the grid is not this
     // kernel's answer to give: it is an index range nothing collapses.
-    bg.add(&cov.mul(&fg.sub(&bg)))
+    core::array::from_fn(|channel| {
+        let fg = field(GridCell::FOREGROUND + channel);
+        let bg = field(GridCell::BACKGROUND + channel);
+        bg.add(&cov.mul(&fg.sub(&bg)))
+    })
 }
 
 /// The two blocks of memory a cell-grid program reads, identified so that
@@ -840,7 +842,9 @@ mod tests {
     /// `ExprArena` hash-consed (Stage C of
     /// docs/archive/plans/2026-09-09-exprarena-on-dag.md); consing collapsed the
     /// repeated coordinate-contramap fragments the old doc comment described.
-    pub(crate) const CHANNEL_NODES: usize = 69;
+    /// Six raw slots replace eight derived ones. Three divisions and two
+    /// tile offsets now live in the graph, all independent of X and Y.
+    pub(crate) const CHANNEL_NODES: usize = 72;
 
     fn reachable_nodes(arena: &ExprArena, root: pixelflow_ir::ExprId) -> usize {
         let mut seen = vec![false; arena.len()];
@@ -1381,9 +1385,8 @@ mod tests {
     }
 
     /// Arguments a cell-grid channel kernel declares: the display contramap,
-    /// two cell extents and their reciprocals, the sample density, and two
-    /// tile clamps.
-    const METRIC_SLOTS: usize = 8;
+    /// two cell extents, the sample density, and two tile extents.
+    const METRIC_SLOTS: usize = 6;
 
     /// One configuration of `the_border_range_agrees_with_the_mask_it_replaced`.
     struct MaskCase {

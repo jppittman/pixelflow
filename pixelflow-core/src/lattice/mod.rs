@@ -135,6 +135,9 @@ impl DiscreteManifold {
 // Lattice: a finite box domain over the two coordinate axes
 // ============================================================================
 
+/// The offset from a pixel index to its center on each axis.
+pub const PIXEL_CENTER: f32 = 0.5;
+
 /// Native CPU tabulation. The default keeps ordinary lattice construction allocation-free.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Cpu;

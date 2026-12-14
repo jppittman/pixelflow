@@ -31,7 +31,7 @@ the language ("No colour in the language").
 ## Contract
 `mod.rs` declares `cell_grid` and `packed` (x86-64, aarch64), `color`, `frame`,
 `pixel`, `renderer` (own intent), `scene`. `packed`: `PackedManifold`,
-`PackedFrame`. `cell_grid`: `CellGridPackedManifold`, `CellGridPackedFrame`.
+`PackedFrame`. `cell_grid`: `CellGridView` owns resize specialization and binds each snapshot through `CellGridPackedManifold`, `CellGridPackedFrame`.
 `scene`: `Scene`, `compile_packed_for`, `compile_cell_grid_for`, `constant_scene_for`.
 
 ## Enforced by

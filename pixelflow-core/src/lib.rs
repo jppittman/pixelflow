@@ -76,8 +76,8 @@ extern crate std;
 /// register.
 pub mod fastmath;
 pub mod harmonics;
-pub mod quadrature;
 mod kernel_fn;
+pub mod quadrature;
 pub use kernel_fn::KernelFn;
 
 /// Lattice: representable functor for kernel evaluation.
@@ -101,7 +101,7 @@ pub use lattice::Metal;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub use lattice::cell_grid::{
     CELL_STRIDE, CellGridBuffers, CellGridFrame, CellGridKernels, CellGridMetrics, CellGridParams,
-    CellGridProgram, CellGridShape, CellGridSlots,
+    CellGridProgram, CellGridShape, CellGridSlots, GridCell,
 };
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub use lattice::manifold::{

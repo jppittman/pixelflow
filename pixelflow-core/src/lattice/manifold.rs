@@ -326,7 +326,7 @@ impl PlaneRegion {
         Self {
             width,
             rows,
-            origin: [SAMPLE_CENTER, y0 as f32 + SAMPLE_CENTER],
+            origin: [PIXEL_CENTER, y0 as f32 + PIXEL_CENTER],
         }
     }
 
@@ -357,9 +357,7 @@ impl PlaneRegion {
     }
 }
 
-/// Half a sample: the offset from a pixel's integer index to its center, which
-/// is where a rasterizer samples.
-const SAMPLE_CENTER: f32 = 0.5;
+use super::PIXEL_CENTER;
 
 /// **A manifold is a [`Kernel`] compiled at a lattice's shape** — the thing
 /// you can sample over a domain, and the only compiled object a consumer
