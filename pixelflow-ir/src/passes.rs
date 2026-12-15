@@ -389,8 +389,15 @@ fn expanded_referent(key: crate::key::KernelKey) -> (ExprArena, ExprId) {
              minted by Kernel::by_ref, which interns first"
         )
     });
-    let (ref_arena, ref_root) = referent.parts();
-    expand_refs_owned(ref_arena, ref_root)
+    // The referent's body is expanded in an arena of its own: the one copy
+    // of its term into an open graph.
+    let mut open = ExprArena::new();
+    let root = open.splice_term(referent.term());
+    if !open.names_a_kernel() {
+        return (open, root);
+    }
+    let root = expand_refs(&mut open, root);
+    (open, root)
 }
 
 /// The same, where there is no store to resolve against.
@@ -1990,8 +1997,8 @@ impl Optimize for LowerDwrt {
 #[cfg(all(test, feature = "std"))]
 mod ref_expansion_tests {
     use super::*;
+    use crate::expr::ExprData;
     use crate::kernel::Kernel;
-    use crate::key::canonical;
     use crate::optimize::Rewritten;
     use crate::store::KernelStore;
 
@@ -2013,13 +2020,17 @@ mod ref_expansion_tests {
     #[test]
     fn expansion_is_an_identity_when_nothing_is_named() {
         let k = circle();
-        let (arena, root) = k.parts();
-        let (out, out_root) = expand_refs_owned(arena, root);
+        let mut arena = ExprArena::new();
+        let root = arena.splice_term(k.term());
+        let (out, out_root) = expand_refs_owned(&arena, root);
         assert_eq!(out_root, root, "the root cannot move");
         assert_eq!(out.len(), arena.len(), "no node may be added or dropped");
-        assert_eq!(canonical(&out, out_root).key, canonical(arena, root).key);
+        assert_eq!(
+            out.term(out_root).canonical().key,
+            arena.term(root).canonical().key
+        );
         assert!(matches!(
-            ExpandRefs.optimize(arena, root),
+            ExpandRefs.optimize(&arena, root),
             Rewritten::Unchanged
         ));
     }
@@ -2029,8 +2040,8 @@ mod ref_expansion_tests {
     /// and leaves a key it was not given a reference.
     #[test]
     fn link_splices_the_bodies_it_is_given_and_leaves_the_rest() {
-        let key_of = |k: &Kernel| match k.parts().0.node(k.parts().1) {
-            ExprNode::Ref(key) => key,
+        let key_of = |k: &Kernel| match *k.root() {
+            ExprData::Ref(key) => key,
             other => panic!("expected a reference, got {other:?}"),
         };
         let inner = Kernel::y().by_ref();
@@ -2042,13 +2053,14 @@ mod ref_expansion_tests {
         // `inner` is linked to 7, which is not what the store holds for it.
         let mut seven = ExprArena::new();
         let seven_root = seven.push_const(7.0);
-        let (outer_arena, outer_root) = outer_body.parts();
+        let mut outer_arena = ExprArena::new();
+        let outer_root = outer_arena.splice_term(outer_body.term());
         let bodies = BTreeMap::from([
             (key_of(&inner), (seven, seven_root)),
-            (key_of(&outer), (outer_arena.clone(), outer_root)),
+            (key_of(&outer), (outer_arena, outer_root)),
         ]);
-        let (arena, root) = program.parts();
-        let mut linked = arena.clone();
+        let mut linked = ExprArena::new();
+        let root = linked.splice_term(program.term());
         let root = link(&mut linked, root, &bodies);
 
         let ExprNode::Binary(OpKind::Add, product, rest) = linked.node(root) else {
@@ -2071,8 +2083,9 @@ mod ref_expansion_tests {
     #[test]
     fn differentiating_a_reference_directly_is_refused() {
         let named = Kernel::x().mul(&Kernel::x()).by_ref().dx();
-        let (arena, root) = named.parts();
-        match lower_dwrt_owned(arena, root) {
+        let mut arena = ExprArena::new();
+        let root = arena.splice_term(named.term());
+        match lower_dwrt_owned(&arena, root) {
             Err(msg) => assert!(
                 msg.contains("cannot differentiate a Ref"),
                 "unexpected message: {msg}"
@@ -2089,8 +2102,7 @@ mod ref_expansion_tests {
         // A key nothing interned: `resolve` says so, and expansion cannot
         // proceed on a name with no referent.
         let never = Kernel::x().add(&Kernel::constant(3.0e-28));
-        let (never_arena, never_root) = never.parts();
-        let orphan = crate::key::KernelKey::of(never_arena, never_root);
+        let orphan = never.term().key();
         assert!(KernelStore::resolve(orphan).is_none(), "must be unknown");
         let mut a = ExprArena::new();
         let root = a.push_ref(orphan);
