@@ -170,25 +170,24 @@
   `runtime()` (`pixelflow-search/src/egraph/rules.rs`) and `enum Vocabulary`
   (`pixelflow-search/src/egraph/ops.rs`) still exist.
 
-### E-graph (e-node, e-class, IR trait)
+### E-graph (e-node, e-class)
 
 - **Is:** an e-node's children are classes, not nodes: "That indirection is
   the e-graph." "An e-class is a semantic equivalence class and `add` is a
   homomorphism from the term algebra onto the e-graph quotient." The graph
-  is an audit log. "An IR is a term language that can be destructured into,
-  and rebuilt from, the signature the e-graph speaks" (`Ir`: project and
-  embed over `Shape<R>`).
-- **Is not:** mergeable with `ExprNode` through a generic `Node<I>`. Not a
-  place for metadata kept as child classes. `EClassId` is not stable under
+  is an audit log. A term enters it as a `Term` of either phase, read
+  through its `Node`s (the `Ir` trait that once named this boundary is
+  deleted, one-term-two-phases U7).
+- **Is not:** a place for metadata kept as child classes. `EClassId` is not stable under
   union.
 - **Follows:** hash-consing is identity. Leaves that carry identity (a discrete
   kernel, Uniform, Param, a Ref unit) are hash-consed by it, and no rule matches
-  them. There is one reachable-only `insert<I: Ir>` that declines rather
+  them. There is one reachable-only `insert(Term)` that declines rather
   than panics. `add` is total: the over-limit `EClassId(0)` sentinel
   asserted false unions and is fixed.
 - **Lives:** `pixelflow-search/src/egraph/{node,graph,insert}.rs`;
-  `pixelflow-ir/src/term.rs` (`trait Ir`, `Shape`); the 2026-09-04
-  ir-as-a-trait plan; a-fold-is-a-node §6. `EClassId(pub(crate) u32)` is
+  `pixelflow-ir/src/term.rs` (`Term`); the 2026-09-04
+  ir-as-a-trait plan (superseded); a-fold-is-a-node §6. `EClassId(pub(crate) u32)` is
   narrower than the 64-bit rule, with a measured reason in its own doc
   (`egraph/node.rs`).
 
