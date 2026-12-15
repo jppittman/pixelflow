@@ -330,61 +330,6 @@ impl Terms for Values {
     }
 }
 
-/// A term of a [`KernelBuilder`]: only meaningful to the builder that made it.
-#[derive(Clone, Copy, Debug)]
-pub struct BuiltTerm(ExprId);
-
-/// Somewhere a kernel is built node by node, in one arena.
-///
-/// A builder lays a term out as it goes, where `Kernel`'s own methods defer
-/// that to the first read: kernels are grafted in
-/// once ([`graft`](Self::graft)), the [`Terms`] vocabulary builds on top of
-/// them, and [`finish`](Self::finish) makes the kernel — carrying the
-/// tabulations the grafted kernels carried, as a composition of kernel
-/// values would.
-#[derive(Default)]
-pub struct KernelBuilder {
-    arena: ExprArena,
-    tables: BTreeMap<BufferIdentity, Arc<[f32]>>,
-}
-
-impl KernelBuilder {
-    /// `kernel` spliced into the arena.
-    pub fn graft(&mut self, kernel: &Kernel) -> BuiltTerm {
-        merge_buffer_data(&mut self.tables, &kernel.inner.buffers);
-        let (from, root) = kernel.parts();
-        BuiltTerm(self.arena.splice(from, root))
-    }
-
-    /// The kernel rooted at `root`.
-    #[must_use]
-    pub fn finish(self, root: BuiltTerm) -> Kernel {
-        Kernel::from_parts_carrying(self.arena, root.0, self.tables)
-    }
-}
-
-impl library::sealed::Sealed for KernelBuilder {}
-
-impl Terms for KernelBuilder {
-    type Term = BuiltTerm;
-
-    fn constant(&mut self, value: f32) -> BuiltTerm {
-        BuiltTerm(self.arena.constant(value))
-    }
-
-    fn unary(&mut self, op: OpKind, operand: BuiltTerm) -> BuiltTerm {
-        BuiltTerm(self.arena.unary(op, operand.0))
-    }
-
-    fn binary(&mut self, op: OpKind, [a, b]: [BuiltTerm; 2]) -> BuiltTerm {
-        BuiltTerm(self.arena.binary(op, [a.0, b.0]))
-    }
-
-    fn ternary(&mut self, op: OpKind, [a, b, c]: [BuiltTerm; 3]) -> BuiltTerm {
-        BuiltTerm(self.arena.ternary(op, [a.0, b.0, c.0]))
-    }
-}
-
 impl Kernel {
     fn wrap(
         rooted: Rooted<ExprData>,
@@ -1629,17 +1574,22 @@ pub struct Bits {
 
 impl Bits {
     /// Construction hook for type-checked word entries emitted by kernel!.
-    /// Graft each field once, preserving shared uniforms and backing tables.
+    /// Splice each field once, preserving shared uniforms and backing tables.
     #[doc(hidden)]
     pub fn build_word<const N: usize>(
         fields: [&Kernel; N],
         body: impl FnOnce(ExprArena, [ExprId; N]) -> (ExprArena, ExprId),
     ) -> Self {
-        let mut builder = KernelBuilder::default();
-        let args = fields.map(|field| builder.graft(field).0);
-        let (arena, root) = body(builder.arena, args);
+        let mut arena = ExprArena::default();
+        let mut tables = BTreeMap::new();
+        let args = fields.map(|field| {
+            merge_buffer_data(&mut tables, &field.inner.buffers);
+            let (from, root) = field.parts();
+            arena.splice(from, root)
+        });
+        let (arena, root) = body(arena, args);
         Self {
-            inner: Kernel::from_parts_carrying(arena, root, builder.tables),
+            inner: Kernel::from_parts_carrying(arena, root, tables),
         }
     }
 
@@ -1657,16 +1607,9 @@ impl Bits {
         let Some(shift) = ShiftCount::from_literal(bits as f32) else {
             panic!("Bits::shl: shift of {bits} on a 32-bit lane");
         };
-        let mut b = Builder::new();
-        let r = copy_subgraph(&mut b, self.inner.root());
-        let count = b.push_const(shift.literal());
-        let root = b.push_binary(OpKind::Shl, r, count);
+        let count = Kernel::constant(shift.literal());
         Self {
-            inner: Kernel::wrap(
-                b.finish(&[root]),
-                self.inner.inner.env.clone(),
-                self.inner.inner.buffers.clone(),
-            ),
+            inner: Kernel::apply(OpKind::Shl, alloc::vec![self.inner.clone(), count]),
         }
     }
 
