@@ -953,12 +953,17 @@ impl crate::Lattice {
     #[must_use]
     pub fn sample_x(field: &Kernel, rate: core::num::NonZeroU32) -> (Kernel, Option<usize>) {
         const TABLE_BYTES: usize = 4 * 1024 * 1024;
-        let period = field.x_period().and_then(|p| {
+        let cycle = field.x_cycle().and_then(|(p, body)| {
             let n = f64::from(p) * f64::from(rate.get());
-            (n >= 1. && n <= EXACT_F32_INDEX as f64 && n == n as usize as f64).then_some(n as usize)
+            (n >= 1. && n <= EXACT_F32_INDEX as f64 && n == n as usize as f64)
+                .then_some((body, n as usize))
         });
+        let (body, period) = match &cycle {
+            Some((body, n)) => (body, Some(*n)),
+            None => (field, None),
+        };
         let x = Kernel::x().mul(&Kernel::constant(1. / rate.get() as f32));
-        let sampled = field.at(x, Kernel::constant(0.));
+        let sampled = body.at(x, Kernel::constant(0.));
         if let Some(n) = period.filter(|&n| n <= TABLE_BYTES / size_of::<f32>()) {
             return (Self::index(n).bake(&sampled).kernel(), period);
         }
@@ -1015,6 +1020,9 @@ mod tests {
     fn only_exact_periods_can_use_a_discrete_manifold() {
         let ramp = Kernel::x().periodic_x(0.375);
         assert_eq!(ramp.x_period(), Some(0.375));
+        let (_, body) = ramp.x_cycle().expect("known period");
+        assert_eq!(body.x_period(), None);
+        assert_eq!(crate::Lattice::index(2).bake(&body).buffer(), &[0., 1.]);
         assert_eq!(ramp.add(&Kernel::x()).x_period(), None);
         let (table, period) = crate::Lattice::sample_x(&ramp, 8.try_into().unwrap());
         assert_eq!(period, Some(3));

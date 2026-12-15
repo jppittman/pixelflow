@@ -1031,6 +1031,23 @@ impl Kernel {
     /// An unwrapped X or an opaque identity reference invalidates the proof.
     #[must_use]
     pub fn x_period(&self) -> Option<f32> {
+        self.x_wrap().map(|(period, _)| period)
+    }
+
+    /// The field restricted to its first cycle, paired with its X period.
+    /// Once the caller wraps indices in integer space, a second floating
+    /// remainder can round the last sample onto the next cycle.
+    #[must_use]
+    pub fn x_cycle(&self) -> Option<(f32, Self)> {
+        let (period, wrap) = self.x_wrap()?;
+        let (source, root) = self.parts();
+        let mut arena = ExprArena::new();
+        let x = arena.push_var(0);
+        let root = arena.splice_replacing(source, root, &[(wrap, x)]);
+        Some((period, Self::adopt(arena, root, self.inner.buffers.clone())))
+    }
+
+    fn x_wrap(&self) -> Option<(f32, ExprId)> {
         use crate::arena::ExprNode::*;
         let (arena, root) = self.parts();
         let wrapped = |id| {
@@ -1061,7 +1078,7 @@ impl Kernel {
                 continue;
             }
             if let Some(p) = wrapped(id) {
-                if period.replace(p).is_some_and(|old| old != p) {
+                if period.replace((p, id)).is_some_and(|old| old != (p, id)) {
                     return None;
                 }
                 continue;
