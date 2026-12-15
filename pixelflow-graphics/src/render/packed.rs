@@ -183,10 +183,11 @@ impl PackedManifold {
     pub(super) fn on_lattice(color: &Rgba, shifts: [u32; 4], lattice: &Lattice) -> Self {
         Self {
             shifts,
-            program: lattice.compile_pixels(&schedule_scene(
-                &packed_kernel(color, shifts),
+            program: Manifold::compile_pixel_bands(
+                &schedule_scene(&packed_kernel(color, shifts), lattice.extent),
                 lattice.extent,
-            )),
+                Manifold::DEFAULT_BAND_ROWS,
+            ),
         }
     }
 

@@ -272,12 +272,7 @@ impl Manifold {
             assert!(!shape.contains(&0), "empty resident region");
             codes.with(LatticeShape::new(shape), |_| ());
         }
-        codes.resident = core::mem::take(
-            codes
-                .compiled
-                .get_mut()
-                .expect("fresh shape cache poisoned"),
-        );
+        codes.make_resident();
         program
     }
 
@@ -289,13 +284,72 @@ impl Manifold {
         Self::from_link(kernel, shape, linked, tile)
     }
 
+    /// Default height of a worker claim when no tile wins.
+    pub const DEFAULT_BAND_ROWS: u32 = jit_cache::DEFAULT_BAND_ROWS;
+
+    /// Prepare the shapes a row scheduler will actually submit. The whole
+    /// extent determines tile legality and sample coordinates. Complete
+    /// tiles need no row entry. A final short band has its own traversal.
+    ///
+    /// # Panics
+    /// Panics on an empty extent, zero band height or compilation failure.
+    #[must_use]
+    pub fn compile_pixel_bands(kernel: &Kernel, extent: [u32; 2], rows: u32) -> Self {
+        let [width, height] = extent;
+        assert!(
+            width > 0 && height > 0 && rows > 0,
+            "empty pixel band schedule"
+        );
+        let linked = jit_cache::plan_pixels(kernel, LatticeShape::new(extent))
+            .expect("plan CPU pixel traversal");
+        let band = linked.kernel.as_ref().map_or(rows, |tile| {
+            assert!(
+                (width as usize).is_multiple_of(tile.extent[0]),
+                "tile does not cover row"
+            );
+            tile.extent[1] as u32
+        });
+        let full = (linked.kernel.is_none() && height >= band).then_some([width, band]);
+        let tail = (!height.is_multiple_of(band)).then_some([width, height % band]);
+        let mut program = Self::from_entries(kernel, extent, linked, Vec::new());
+        let codes = Arc::get_mut(&mut program.codes).expect("fresh pixel program");
+        codes.band_rows = band as usize;
+        for region in full.into_iter().chain(tail) {
+            codes.with(LatticeShape::new(region), |_| ());
+        }
+        codes.make_resident();
+        program
+    }
+
     fn from_link(
         kernel: &Kernel,
         shape: LatticeShape,
         linked: jit_cache::Linked,
         tile: Option<Arc<PixelTile>>,
     ) -> Self {
-        let extent = shape.extent();
+        let pixels = jit_cache::Linked {
+            kernel: tile,
+            buffers: linked.buffers,
+            uniforms: linked.uniforms,
+        };
+        Self::from_entries(
+            kernel,
+            shape.extent(),
+            pixels,
+            alloc::vec![(shape, linked.kernel)],
+        )
+    }
+
+    fn from_entries(
+        kernel: &Kernel,
+        extent: [u32; 2],
+        linked: jit_cache::Linked<Option<Arc<PixelTile>>>,
+        compiled: Vec<(LatticeShape, Arc<CompiledKernel>)>,
+    ) -> Self {
+        let tile = linked.kernel;
+        let band_rows = tile
+            .as_ref()
+            .map_or(jit_cache::DEFAULT_BAND_ROWS as usize, |t| t.extent[1]);
         assert!(
             linked.buffers.len() <= MAX_BOUND_BUFFERS,
             "Manifold::compile: kernel needs {} buffer slots, over the \
@@ -321,11 +375,12 @@ impl Manifold {
         Self {
             codes: Arc::new(Codes {
                 tile,
+                band_rows,
                 kernel: kernel.clone(),
                 slots: Arc::clone(&slots),
                 link: Arc::clone(&link),
                 resident: Vec::new(),
-                compiled: RwLock::new(alloc::vec![(shape, linked.kernel)]),
+                compiled: RwLock::new(compiled),
             }),
             extent,
             slots,
@@ -442,6 +497,7 @@ fn buffer_len(decl: &BufferDecl) -> usize {
 /// nothing. Shared between a [`Manifold`] and every [`BoundManifold`] made
 /// from it, so a shape one frame compiled is the next frame's hit.
 struct Codes {
+    band_rows: usize,
     tile: Option<Arc<PixelTile>>,
     kernel: Kernel,
     /// The link every shape's code binds against — the same for all of
@@ -454,6 +510,11 @@ struct Codes {
 }
 
 impl Codes {
+    fn make_resident(&mut self) {
+        self.resident =
+            core::mem::take(self.compiled.get_mut().expect("fresh shape cache poisoned"));
+    }
+
     /// Run `f` on the code for `shape`, compiling it first on the first
     /// request for that shape.
     fn with<R>(&self, shape: LatticeShape, f: impl FnOnce(&Arc<CompiledKernel>) -> R) -> R {
@@ -513,10 +574,7 @@ impl BoundManifold {
     /// Height of a complete pixel band for the worker scheduler.
     #[must_use]
     pub fn preferred_band_rows(&self) -> usize {
-        self.codes
-            .tile
-            .as_ref()
-            .map_or(jit_cache::DEFAULT_BAND_ROWS as usize, |t| t.extent[1])
+        self.codes.band_rows
     }
 
     fn pixel_band(&self, region: PlaneRegion) -> Option<(&PixelTile, usize)> {
@@ -767,6 +825,39 @@ mod tests {
     }
 
     #[test]
+    fn worker_shapes_are_resident_before_the_first_claim() {
+        for (height, expected) in [(3, &[3][..]), (10, &[5][..]), (13, &[5, 3][..])] {
+            let program = Manifold::compile_pixel_bands(&coordinate_kernel(), [17, height], 5);
+            let shapes: Vec<_> = program
+                .codes
+                .resident
+                .iter()
+                .map(|(s, _)| s.extent())
+                .collect();
+            assert_eq!(
+                shapes,
+                expected.iter().map(|&h| [17, h]).collect::<Vec<_>>()
+            );
+            let bound = program.bind(&[]);
+            assert_eq!(bound.extent(), [17, height]);
+            let rows = bound.preferred_band_rows();
+            assert_eq!(rows, 5);
+            for y in (0..height as usize).step_by(rows) {
+                let count = rows.min(height as usize - y);
+                let mut out = [-1.; 5 * 19];
+                bound.collapse_rows(PlaneRegion::rows(17, y, count), &mut out, 19);
+                for (j, row) in out.as_chunks::<19>().0.iter().take(count).enumerate() {
+                    for (x, &v) in row[..17].iter().enumerate() {
+                        assert_eq!(v, (x as f32 + 0.5) * 100. + (y + j) as f32 + 0.5);
+                    }
+                    assert_eq!(&row[17..], &[-1.; 2]);
+                }
+            }
+            assert!(program.codes.compiled.read().unwrap().is_empty());
+        }
+    }
+
+    #[test]
     fn resident_regions_use_the_common_collapse_without_dynamic_lookup() {
         use crate::{DiscreteManifold, IndexRange};
         let table = DiscreteManifold::new((0..64).map(|n| n as f32).collect(), 32, 2);
@@ -844,7 +935,13 @@ mod tests {
                     Kernel::y().div(&Kernel::constant(3.)).floor(),
                 )
                 .add(&delta.kernel());
-            let program = Lattice::new(extent).compile_pixels(&field);
+            let program = Manifold::compile_pixel_bands(&field, extent, 8);
+            assert!(program.codes.resident.is_empty());
+            let frame = Lattice::new(extent).compile_pixels(&field);
+            assert!(Arc::ptr_eq(
+                frame.codes.tile.as_ref().unwrap(),
+                program.codes.tile.as_ref().unwrap()
+            ));
             assert_eq!(program.uniforms().len(), 1);
             assert_eq!(program.buffers()[0].id, id);
             (program, id, delta)
