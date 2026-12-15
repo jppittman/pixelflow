@@ -6,6 +6,10 @@ lends the frame a `collapse` writes into, and shows the result. It carries no
 language: it is the actors, threads and drivers around a collapse.
 
 ## Owns
+- Audio output. `AudioScene` binds finite mono fields to cues. `AudioTarget`
+  pulls the active intervals of prepared fields on the device sample clock.
+  Scratch space is bounded independently of each field's duration. With
+  the `audio` feature, `EngineTroupe::play_with_audio` owns the CPAL stream.
 - The windowing platform: `PlatformOps` behind `PlatformActor`, `ActivePlatform`,
   the event loop, and the OS's pixel format (`PlatformPixel`). The driver is the
   troupe's `[main]` actor, so it runs on the thread that built the `Troupe`.
@@ -13,17 +17,20 @@ language: it is the actors, threads and drivers around a collapse.
   `platform::PlatformMemory` is where a frame's pixels live, chosen per OS beside it;
   `PlatformFrame` is the two together. `pixel` re-exports all three;
   `testing::frame` makes one with no platform running.
-- The frame buffers: at a resize `WindowKeeper` has the platform allocate
-  `PlatformOps::FRAMES` of them (`PlatformOps::allocate`), lends them and takes
-  them back.
-- The engine's wiring: the actors (`driver`, `engine`, vsync and coordinator
-  nodes) and each message's lane.
-- The input vocabulary (`KeySymbol`, `Modifiers`), the app API (`Application`,
-  `EngineEvent`), and the first `isa::detect()` call (`Troupe::with_config`).
+- The frame pool and pacing policy. On a surface change `PlatformActor`
+  asks the driver to allocate `PlatformOps::FRAMES` buffers. Its
+  [`PlatformCore`](src/display/platform.rs) composes the `WindowKeeper`
+  and `VsyncCore` transducers. Native refresh events drive pacing.
+- The engine's wiring, including the driver on the main thread, the engine,
+  the hosted render coordinator and the renderer.
+- Input vocabulary (`KeySymbol`, `Modifiers`), application registration
+  (`register` for an external `Application`, `register_transducer` for an
+  inline machine), and the first `isa::detect()` call (`Troupe::with_config`).
 
 ## Never
 - No terminal logic (PTY, ANSI, cell) and no dependency on `core-term`.
-- No SIMD, lane or width: no `std::arch` or vector type; kernels arrive compiled.
+- No SIMD, lane or width. PixelFlow core compiles the kernels.
+- No compilation, allocation or blocking waits while filling an audio block.
 - No Cocoa or X11 call outside `platform/`; Cocoa only on the main thread.
 - No per-frame heap allocation: the buffer is recycled by hand-back.
 - No decision in a handler: a pure core (`EngineCore`, `VsyncCore`, `CoordinatorCore`,

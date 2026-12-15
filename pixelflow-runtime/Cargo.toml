@@ -11,6 +11,7 @@ workspace = true
 bench = false
 
 [dependencies]
+cpal = { version = "0.16", optional = true }
 # Core dependencies
 log = "0.4"
 bitflags = { version = "2.9", features = ["serde"] }
@@ -70,6 +71,7 @@ pkg-config = "0.3"
 
 
 [features]
+audio = ["dep:cpal"]
 metal = ["pixelflow-graphics/metal", "pixelflow-codegen/metal"]
 display_cocoa = []
 display_x11 = [

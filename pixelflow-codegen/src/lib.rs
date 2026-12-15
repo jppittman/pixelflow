@@ -44,3 +44,20 @@ mod program;
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub mod metal;
+
+/// Device comparison entry point for the opt-in schedule benchmarks.
+#[cfg(all(feature = "metal", feature = "schedule-experiment"))]
+pub mod metal_bench {
+    #[cfg(target_os = "macos")] // cfg-encapsulation: native benchmark entry
+    pub use crate::metal::compare_pixels;
+
+    /// Report missing device support when a benchmark explicitly requests Metal.
+    #[cfg(not(target_os = "macos"))] // cfg-encapsulation: unsupported benchmark target
+    pub fn compare_pixels(
+        _name: &str,
+        _kernel: &pixelflow_ir::Kernel,
+        _shape: pixelflow_ir::LatticeShape,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        Err("the Metal schedule benchmark requires macOS".into())
+    }
+}

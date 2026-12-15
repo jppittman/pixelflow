@@ -12,14 +12,17 @@ into that frame, or with `Skipped`. `public.rs` is what an application sees;
   `Data`), `AppManagement` and `AppData` in. Which lane a message rides is
   decided once, by which enum holds it.
 - The engine's own message set, handle types, burst and buffer sizes.
-- Registration order: `UnregisteredEngineHandle::register` consumes the handle,
-  sends `RegisterApp` then `CreateWindow`, and is the only way (bar a
-  `#[doc(hidden)]` test constructor) to an `EngineHandle`.
+- Registration order. Both entry points consume `UnregisteredEngineHandle`.
+  `register` sends `RegisterApp` for an external application.
+  `register_transducer` sends `RegisterMachine` for a machine on the
+  engine thread. Both then send `CreateWindow` and return an `EngineHandle`.
+  The inline machine accepts `EngineEvent` and returns `Option<Scene>`.
+  Only a frame request can yield a scene.
 
 ## Never
-- No decision: nothing here chooses a lane, a window size or a frame. The only
-  bodies are `Debug`, `From`, `Application::send` and `register`.
-- No send result dropped: `register` and `Application::send` return a `RuntimeError`.
+- The API leaves window size and frame content to its caller.
+- Both registration paths and `Application::send` propagate send failures
+  as `RuntimeError`.
 - No terminal vocabulary (PTY, ANSI, cell), no dependency on `core-term`.
 - No lane, width, `std::arch` or platform `#[cfg]`: a `Scene` arrives compiled.
 - No coordinate transform on a `Scene`: device pixels by construction.
@@ -35,8 +38,8 @@ variant's doc carries its contract (**Engine** / **Application**).
   `EngineActorHandle`, `EngineActorScheduler`, `create_engine_actor`.
 
 ## Enforced by
-- Types: `UnregisteredEngineHandle::new` is `pub(crate)` and `register` takes
-  `self`, so a frame cannot be sent before registration; `GreenReadyBundle`
+- `UnregisteredEngineHandle::new` is `pub(crate)` and both registration
+  methods take `self`, so a frame cannot be sent before registration. `GreenReadyBundle`
   has named fields, so `host` and `forwarder` (one type) cannot be transposed.
 - desloppify `actor-lane-choice` (covers `pixelflow-runtime/**`);
   `scripts/check-cfg-encapsulation.sh`, no `api/` entry in its baseline.

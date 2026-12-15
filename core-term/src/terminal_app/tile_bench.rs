@@ -98,7 +98,7 @@ fn terminal_tile_search() {
         atlas_width: app.atlas.width() as u32,
         atlas_height: app.atlas.height() as u32,
     };
-    let kernels = shape.named_channels(CellGridMetrics {
+    let kernels = shape.specialized_channels(CellGridMetrics {
         scale: app.density,
         cell_w: cw as f32,
         cell_h: ch as f32,
@@ -110,6 +110,18 @@ fn terminal_tile_search() {
         &kernels.channels.into(),
         PlatformPixel::packed_shifts().expect("packed terminal"),
     );
+    #[cfg(feature = "metal-schedule-bench")]
+    {
+        let snapshot = kernel
+            .with_buffer_data(kernels.buffers.cells, cells.as_slice().into())
+            .with_buffer_data(kernels.buffers.atlas, atlas.as_slice().into());
+        pixelflow_codegen::metal_bench::compare_pixels(
+            "terminal",
+            &snapshot,
+            LatticeShape::new(extent),
+        )
+        .expect("terminal Metal schedule comparison");
+    }
     let (a, root) = kernel.parts();
     let start = Instant::now();
     let alternatives = applications(a, root, extent);

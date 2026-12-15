@@ -1,9 +1,13 @@
 //! Foldlight — a little coordinate puzzle. Tap A/D to hop, W/S to bend,
 //! space to flatten, R to restart. Arrow keys work too. L toggles environment light, O toggles AO.
+//! Run with `--features audio` for the procedural jump effect.
 #[path = "foldlight/art.rs"]
 mod art;
 #[path = "foldlight/game.rs"]
 mod game;
+#[cfg(any(test, feature = "audio"))]
+#[path = "foldlight/sound.rs"]
+mod sound;
 
 use actor_scheduler::{HandlerError, mealy::Transducer};
 use game::{Bend, Game, STEP};
@@ -100,6 +104,7 @@ struct Snapshot {
 }
 
 struct Simulation {
+    jump: Option<pixelflow_runtime::audio::Cue>,
     game: Game,
     lighting: Lighting,
     extent: Option<[u32; 2]>,
@@ -108,19 +113,40 @@ struct Simulation {
 }
 
 impl Simulation {
-    fn key(&mut self, key: KeySymbol) {
+    fn new(jump: Option<pixelflow_runtime::audio::Cue>) -> Self {
+        Self {
+            jump,
+            game: Game::new(0),
+            lighting: LIT,
+            extent: None,
+            last: None,
+            pending: 0.,
+        }
+    }
+
+    fn key(&mut self, key: KeySymbol) -> Result<(), HandlerError> {
         let g = &mut self.game;
         match key {
             KeySymbol::Char('l' | 'L') => self.lighting.environment = !self.lighting.environment,
             KeySymbol::Char('o' | 'O') => self.lighting.occlusion = !self.lighting.occlusion,
-            KeySymbol::Left | KeySymbol::Char('a' | 'A') => g.hop(-1),
-            KeySymbol::Right | KeySymbol::Char('d' | 'D') => g.hop(1),
+            KeySymbol::Left | KeySymbol::Char('a' | 'A') => return self.hop(-1),
+            KeySymbol::Right | KeySymbol::Char('d' | 'D') => return self.hop(1),
             KeySymbol::Up | KeySymbol::Char('w' | 'W') => g.bend = Bend::Up,
             KeySymbol::Down | KeySymbol::Char('s' | 'S') => g.bend = Bend::Down,
             KeySymbol::Char(' ' | 'f' | 'F') => g.bend = Bend::Flat,
             KeySymbol::Char('r' | 'R') => *g = Game::new(if g.won() { 0 } else { g.room }),
             _ => {}
         }
+        Ok(())
+    }
+    fn hop(&mut self, direction: isize) -> Result<(), HandlerError> {
+        if !self.game.hop(direction) {
+            return Ok(());
+        }
+        if let Some(jump) = &self.jump {
+            jump.play()?;
+        }
+        Ok(())
     }
     fn advance(&mut self, time: Instant) {
         if let Some(last) = self.last.replace(time) {
@@ -142,7 +168,7 @@ impl Transducer for Simulation {
                 EngineEventControl::WindowCreated { frame_extent, .. }
                 | EngineEventControl::Resized { frame_extent, .. },
             ) => self.extent = (!frame_extent.contains(&0)).then_some(frame_extent),
-            EngineEvent::Management(EngineEventManagement::KeyDown { key, .. }) => self.key(key),
+            EngineEvent::Management(EngineEventManagement::KeyDown { key, .. }) => self.key(key)?,
             EngineEvent::Data(EngineEventData::RequestFrame { timestamp, .. }) => {
                 self.advance(timestamp);
                 return Ok(self.extent.map(|extent| Snapshot {
@@ -189,13 +215,12 @@ fn main() -> anyhow::Result<()> {
         },
         ..Default::default()
     })?;
-    let simulation = Simulation {
-        game: Game::new(0),
-        lighting: LIT,
-        extent: None,
-        last: None,
-        pending: 0.,
-    };
+    #[cfg(feature = "audio")]
+    let mut audio = pixelflow_runtime::audio::AudioScene::default();
+    #[cfg(feature = "audio")]
+    let simulation = Simulation::new(Some(sound::jump(&mut audio)));
+    #[cfg(not(feature = "audio"))]
+    let simulation = Simulation::new(None);
     let draw = Draw {
         view: None,
         compile: |extent| {
@@ -215,21 +240,18 @@ fn main() -> anyhow::Result<()> {
     let _handle = troupe
         .engine_handle()
         .register_transducer(simulation.then(draw.on_some()), window)?;
-    troupe.play().map_err(|e| anyhow::anyhow!("{e}"))
+    #[cfg(feature = "audio")]
+    let result = troupe.play_with_audio(audio);
+    #[cfg(not(feature = "audio"))]
+    let result = troupe.play();
+    result.map_err(anyhow::Error::from_boxed)
 }
 
 #[test]
 fn replay_frame_requests_without_an_engine() {
     use pixelflow_runtime::api::public::WindowId;
     use std::time::Duration;
-    let mut app = Simulation {
-        game: Game::new(0),
-        lighting: LIT,
-        extent: None,
-        last: None,
-        pending: 0.,
-    }
-    .then(
+    let mut app = Simulation::new(None).then(
         Draw {
             compile: |size| Shader::new(Lattice::new(size)),
             view: None,
@@ -392,4 +414,46 @@ fn discovers_static_background() {
     let k = pixelflow_graphics::render::packed::packed_kernel(&color, [16, 8, 0, 24]);
     let p = pixelflow_core::lattice::materialize::Plan::discover(&k);
     assert_eq!(p.selected(SIZE).len(), 3);
+}
+
+#[test]
+fn moon_shadow_switches_sides_across_the_sky() {
+    use pixelflow_graphics::render::{Frame, color::PlatformPixel};
+    let mut view = Shader::new(Lattice::new(SIZE));
+    let mut image = Frame::<PlatformPixel>::new(SIZE[0], SIZE[1]);
+    let mut game = Game::new(0);
+    for (i, away) in [(0, -1), (5, 1)] {
+        game.anchor = i;
+        game.x = game::center(i) as f32;
+        game.feet = game::ROOMS[0][i] as f32;
+        let mut sample = |environment| {
+            view.draw_with(
+                &game,
+                Lighting {
+                    environment,
+                    occlusion: false,
+                },
+            )
+            .render(&mut image, 2);
+            [away, -away].map(|side| {
+                let x = (game::center(i) + side * 12) as usize * 2;
+                let y = game.feet as usize * 2 + 2;
+                let offset = (y * image.pitch() + x) * 4;
+                image.as_bytes()[offset..offset + 4]
+                    .iter()
+                    .map(|v| i32::from(*v))
+                    .sum::<i32>()
+            })
+        };
+        let [dark, bright] = sample(true);
+        let [a, b] = sample(false);
+        assert!(
+            // The scarf and tail also cast light-side shadows. Check
+            // directional contrast rather than assuming that side is empty.
+            a - dark > 100 && a - dark > 3 * (b - bright).abs(),
+            "island {i}: shadow {} vs {}",
+            a - dark,
+            b - bright
+        );
+    }
 }

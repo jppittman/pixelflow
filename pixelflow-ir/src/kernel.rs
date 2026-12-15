@@ -1007,12 +1007,63 @@ impl Kernel {
     /// `cx`, `cy` is itself a kernel of the outer coordinates; the inner's
     /// `X`/`Y` are substituted by them.
     ///
+    /// In a std build a closed receiver stays a named application until
+    /// extraction. A free fold index must remain visible to its binder.
     /// Two coordinates, because a lattice has two axes. A scalar that was a
     /// third or fourth coordinate is a [`Uniform`], and it needs no
     /// substitution: it is already the same value everywhere.
     #[must_use]
     pub fn at(&self, cx: impl Into<Kernel>, cy: impl Into<Kernel>) -> Self {
         let (cx, cy) = (&cx.into(), &cy.into());
+        #[cfg(feature = "std")]
+        {
+            use crate::arena::ExprNode;
+            let (a, r) = self.parts();
+            let identity =
+                matches!(*cx.root(), ExprData::Var(0)) && matches!(*cy.root(), ExprData::Var(1));
+            if identity
+                || matches!(
+                    a.node(r),
+                    ExprNode::Ref(_) | ExprNode::Const(_) | ExprNode::Var(_) | ExprNode::Uniform(_)
+                )
+            {
+                return self.substitute_at(cx, cy);
+            }
+            // A warp must enter Dwrt before differentiation and expose
+            // fold binders before an enclosing fold chooses its index.
+            if a.free_index(r).is_some()
+                || a.nodes().any(|(_, n)| {
+                    matches!(
+                        n,
+                        ExprNode::Reduce { .. } | ExprNode::Binary(OpKind::Dwrt, ..)
+                    )
+                })
+            {
+                return self.substitute_at(cx, cy);
+            }
+            // Preserve both sides of a composition unless the two warps
+            // cancel, in which case the original name is canonical.
+            if matches!(a.node(r), ExprNode::Apply(..)) {
+                let composed = self.substitute_at(cx, cy);
+                if matches!(*composed.root(), ExprData::Ref(_)) {
+                    return composed;
+                }
+            }
+            // The application owns its table data. The process-wide
+            // store needs only the code and binding identities.
+            let code = if self.inner.buffers.is_empty() {
+                self.clone()
+            } else {
+                Self::adopt(a.clone(), r, BTreeMap::new())
+            };
+            let key = crate::store::KernelStore::intern(&code);
+            self.reference(key).substitute_at(cx, cy)
+        }
+        #[cfg(not(feature = "std"))]
+        self.substitute_at(cx, cy)
+    }
+
+    fn substitute_at(&self, cx: &Kernel, cy: &Kernel) -> Self {
         // A warp substitutes the receiver's *coordinate* variables. A `Ref`
         // has none to rewrite — only a name — so the substitution carries
         // it through the warp as an `Apply` of that name, which denotes the
@@ -1149,7 +1200,11 @@ impl Kernel {
              to name it by",
             open.unwrap_or_default(),
         );
-        let key = crate::store::KernelStore::intern(self);
+        self.reference(crate::store::KernelStore::intern(self))
+    }
+
+    #[cfg(feature = "std")]
+    fn reference(&self, key: crate::key::KernelKey) -> Self {
         let mut b = Builder::new();
         let r = b.push_ref(key);
         Self::wrap(
@@ -1687,7 +1742,8 @@ mod tests {
             Kernel::x().add(&Kernel::constant(1.0)),
             Kernel::y().mul(&Kernel::y()),
         );
-        assert_eq!(key(&warped), key(&at));
+        let (a, r) = at.linked_parts();
+        assert_eq!(key(&warped), crate::key::canonical(&a, r));
     }
 
     /// A derivative in the argument survives the application, to be taken
@@ -1702,7 +1758,8 @@ mod tests {
             [a.push_binary(OpKind::Mul, x, two), y]
         });
         let at = k.at(Kernel::x().mul(&Kernel::constant(2.0)), Kernel::y());
-        assert_eq!(key(&warped), key(&at));
+        let (a, r) = at.linked_parts();
+        assert_eq!(key(&warped), crate::key::canonical(&a, r));
         let (arena, root) = warped.parts();
         assert!(
             arena
@@ -1789,14 +1846,14 @@ mod tests {
     fn at_names_the_composite_and_expansion_agrees_with_inlining() {
         let body = Kernel::x().mul(&Kernel::constant(3.0)).add(&Kernel::y());
         let (cx, cy) = (Kernel::y().add(&Kernel::constant(1.0)), Kernel::x());
-        let named = body.by_ref().at(&cx, &cy);
+        let named = body.at(&cx, &cy);
         let (arena, root) = named.parts();
         assert!(
             matches!(arena.node(root), ExprNode::Apply(key, ..) if key == crate::store::KernelStore::intern(&body)),
             "{}",
             arena.display(root)
         );
-        let inlined = body.at(&cx, &cy);
+        let inlined = body.substitute_at(&cx, &cy);
         let (want, want_root) = inlined.parts();
         let (got, got_root) = named.linked_parts();
         assert!(
@@ -1821,7 +1878,9 @@ mod tests {
             .at(&second.0, &second.1);
         let (arena, root) = named.parts();
         assert!(matches!(arena.node(root), ExprNode::Apply(..)));
-        let inlined = body.at(&first.0, &first.1).at(&second.0, &second.1);
+        let inlined = body
+            .substitute_at(&first.0, &first.1)
+            .substitute_at(&second.0, &second.1);
         let (want, want_root) = inlined.parts();
         let (got, got_root) = named.linked_parts();
         assert!(got.subtree_eq(got_root, want, want_root));
@@ -1865,7 +1924,7 @@ mod tests {
         let term = body.by_ref().add(&Kernel::x());
         let (cx, cy) = (Kernel::y(), Kernel::x());
         let warped = term.at(&cx, &cy);
-        let inlined = body.add(&Kernel::x()).at(&cx, &cy);
+        let inlined = body.add(&Kernel::x()).substitute_at(&cx, &cy);
         let (want, want_root) = inlined.parts();
         let (got, got_root) = warped.linked_parts();
         assert!(got.subtree_eq(got_root, want, want_root));

@@ -127,16 +127,17 @@ impl Game {
         }
     }
 
-    pub fn hop(&mut self, direction: isize) {
+    /// True exactly when the cat leaves its platform.
+    pub fn hop(&mut self, direction: isize) -> bool {
         if !matches!(self.motion, Motion::Rest) {
-            return;
+            return false;
         }
         let Some(target) = self
             .anchor
             .checked_add_signed(direction)
             .filter(|&i| i < COUNT)
         else {
-            return;
+            return false;
         };
         self.facing = direction as f32;
         self.motion = Motion::Jump {
@@ -144,6 +145,7 @@ impl Game {
             takeoff: self.feet,
             elapsed: 0.,
         };
+        true
     }
 
     pub fn step(&mut self) {
