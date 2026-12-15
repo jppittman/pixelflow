@@ -375,23 +375,22 @@ pub(crate) mod tests {
     }
 
     use crate::program::{Def, ScheduledOp};
-    use pixelflow_ir::arena::ExprNode;
     use pixelflow_ir::fold::{Binder, Bound, Fold, KNOWN_RANGE, Monoid};
-    use pixelflow_ir::{Lit, OpKind};
+    use pixelflow_ir::{ExprData, Lit, Node, OpKind};
 
     /// Every `Reduce` reachable from `root`.
     fn reachable_reduces(arena: &ExprArena, root: ExprId) -> usize {
-        let mut seen = vec![false; arena.len()];
-        let mut stack = vec![root];
+        let mut seen = arena.dag().side_table(false);
+        let mut stack = vec![arena.at(root)];
         let mut count = 0;
-        while let Some(id) = stack.pop() {
-            if std::mem::replace(&mut seen[id.0 as usize], true) {
+        while let Some(n) = stack.pop() {
+            if std::mem::replace(&mut seen[n], true) {
                 continue;
             }
-            if matches!(arena.node(id), ExprNode::Reduce { .. }) {
+            if matches!(*n, ExprData::Reduce(_)) {
                 count += 1;
             }
-            stack.extend(arena.children(id));
+            stack.extend(n.children());
         }
         count
     }
@@ -441,24 +440,25 @@ pub(crate) mod tests {
             2,
             "both folds must survive legalization, and the traversal adds none"
         );
-        let ExprNode::Reduce { fold, .. } = legalized.node(new_root) else {
+        let ExprData::Reduce(header) = *legalized.at(new_root) else {
             panic!("root must be the kernel's outer fold");
         };
-        assert_eq!(fold.monoid(), Monoid::SUM);
+        assert_eq!(header.fold().monoid(), Monoid::SUM);
         // A fold's range is read through the arena, which panics on any other
         // node: keep the shape check first.
-        let ranges_over = |id: ExprId, range: std::ops::Range<u64>| {
-            matches!(legalized.node(id), ExprNode::Reduce { .. })
-                && legalized.known_range(id).expect(KNOWN_RANGE).range() == range
+        let ranges_over = |n: Node<'_, ExprData>, range: std::ops::Range<u64>| {
+            matches!(*n, ExprData::Reduce(_))
+                && n.known_range().expect(KNOWN_RANGE).range() == range
         };
-        let outer = (0..legalized.len())
-            .map(|k| ExprId(k as u32))
-            .find(|id| ranges_over(*id, 0..2))
+        let outer = legalized
+            .dag()
+            .iter()
+            .find(|&n| ranges_over(n, 0..2))
             .expect("the outer kernel fold survives");
-        let ExprNode::Reduce { body, .. } = legalized.node(outer) else {
+        let (ExprData::Reduce(_), &[body, ..]) = (*outer, &*outer.kids()) else {
             unreachable!()
         };
-        let ExprNode::Binary(OpKind::Add, lhs, _) = legalized.node(body) else {
+        let (ExprData::Op(OpKind::Add), &[lhs, _]) = (*body, &*body.kids()) else {
             panic!("the outer body must still be `inner + j`");
         };
         assert!(
@@ -496,38 +496,39 @@ pub(crate) mod tests {
 
         // An arena keeps the nodes a rebuild replaced, so only what the root
         // reaches is the legalized kernel.
-        let mut seen = vec![false; legalized.len()];
-        let mut stack = vec![new_root];
+        let mut seen = legalized.dag().side_table(false);
+        let mut stack = vec![legalized.at(new_root)];
         let mut reachable = Vec::new();
-        while let Some(id) = stack.pop() {
-            if !std::mem::replace(&mut seen[id.0 as usize], true) {
-                reachable.push(id);
-                stack.extend(legalized.children(id));
+        while let Some(n) = stack.pop() {
+            if !std::mem::replace(&mut seen[n], true) {
+                reachable.push(n);
+                stack.extend(n.children());
             }
         }
-        let valued: Vec<ExprId> = reachable
+        let valued: Vec<Node<'_, ExprData>> = reachable
             .iter()
             .copied()
-            .filter(|id| matches!(legalized.node(*id), ExprNode::Reduce { .. }))
+            .filter(|n| matches!(**n, ExprData::Reduce(_)))
             .collect();
         assert_eq!(
             valued.len(),
             1,
             "the kernel's fold is the one whose range is a value"
         );
-        assert!(legalized.known_range(valued[0]).is_none());
+        assert!(valued[0].known_range().is_none());
 
-        let ExprNode::Binary(OpKind::Add, _, guarded) = legalized.node(new_root) else {
+        let new_root = legalized.at(new_root);
+        let (ExprData::Op(OpKind::Add), &[_, guarded]) = (*new_root, &*new_root.kids()) else {
             panic!("the kernel's value is `x + sum`");
         };
-        let ExprNode::Ternary(OpKind::If, _, ran, nan) = legalized.node(guarded) else {
+        let (ExprData::Op(OpKind::If), &[_, ran, nan]) = (*guarded, &*guarded.kids()) else {
             panic!("the sum reaches the store through its guard");
         };
         assert!(matches!(
-            legalized.node(nan),
-            ExprNode::Const(Lit::Real(v)) if v.is_nan()
+            *nan,
+            ExprData::Const(Lit::Real(v)) if v.is_nan()
         ));
-        let ExprNode::Ternary(OpKind::If, _, fold, _) = legalized.node(ran) else {
+        let (ExprData::Op(OpKind::If), &[_, fold, _]) = (*ran, &*ran.kids()) else {
             panic!("the guard's true arm is the range test");
         };
         assert_eq!(fold, valued[0]);

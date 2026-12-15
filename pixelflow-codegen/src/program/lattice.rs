@@ -25,8 +25,9 @@
 use crate::error::CompileError;
 use crate::pass::Pass;
 use crate::program::Looping;
+use pixelflow_ir::ExprData;
 use pixelflow_ir::LatticeShape;
-use pixelflow_ir::arena::{COORD_AXES, ExprArena, ExprId, ExprNode, UniformDecl, UniformId};
+use pixelflow_ir::arena::{COORD_AXES, ExprArena, ExprId, UniformDecl, UniformId};
 use pixelflow_ir::fold::Binder;
 use pixelflow_ir::kind::OpKind;
 use pixelflow_ir::variance::Variance;
@@ -243,37 +244,37 @@ const PASS_ORDER: &str = "expand_refs -> lower_dwrt -> collapse -> expand_gather
 /// [`collapse`]'s own doc for why each is refused).
 fn reachable_taken_binders(arena: &ExprArena, root: ExprId) -> [bool; Binder::COUNT] {
     let mut taken = [false; Binder::COUNT];
-    let mut seen = vec![false; arena.len()];
-    let mut stack = vec![root];
-    while let Some(id) = stack.pop() {
-        let idx = id.0 as usize;
-        if core::mem::replace(&mut seen[idx], true) {
+    let mut seen = arena.dag().side_table(false);
+    let mut stack = vec![arena.at(root)];
+    while let Some(n) = stack.pop() {
+        if core::mem::replace(&mut seen[n], true) {
             continue;
         }
-        match arena.node(id) {
-            ExprNode::Ref(key) => panic!(
+        let kids = n.kids();
+        match (*n, &*kids) {
+            (ExprData::Ref(key), _) => panic!(
                 "collapse: {key:?} is a Ref reachable from root — a name, \
                  and substitute_vars_with copies it through without \
                  reaching the referent's Var(0), so the coordinate warp \
                  would silently never reach it; run expand_refs first \
                  ({PASS_ORDER})"
             ),
-            ExprNode::Binary(OpKind::Dwrt, _, _) | ExprNode::Nary(OpKind::Dwrt, _) => panic!(
+            (ExprData::Op(OpKind::Dwrt), &[_, _] | [] | [_, _, _, _, ..]) => panic!(
                 "collapse: a Dwrt is reachable from root — it must be taken \
                  with respect to Var(0) before this pass substitutes that \
                  variable away; run lower_dwrt first ({PASS_ORDER})"
             ),
-            ExprNode::Var(i) => {
+            (ExprData::Var(i), _) => {
                 if let Some(b) = Binder::from_var(i) {
                     taken[b.slot() as usize] = true;
                 }
             }
-            ExprNode::Reduce { fold, .. } => {
-                taken[fold.binder().slot() as usize] = true;
+            (ExprData::Reduce(header), _) => {
+                taken[header.fold().binder().slot() as usize] = true;
             }
             _ => {}
         }
-        stack.extend(arena.children(id));
+        stack.extend(n.children());
     }
     taken
 }
@@ -322,17 +323,16 @@ mod tests {
     /// `variance.rs`'s `six_nested_binders_each_take_a_slot` uses to confirm
     /// no rename captured an index it should not have.
     fn reachable_var(arena: &ExprArena, root: ExprId, target: u8) -> bool {
-        let mut seen = vec![false; arena.len()];
-        let mut stack = vec![root];
-        while let Some(id) = stack.pop() {
-            let idx = id.0 as usize;
-            if core::mem::replace(&mut seen[idx], true) {
+        let mut seen = arena.dag().side_table(false);
+        let mut stack = vec![arena.at(root)];
+        while let Some(n) = stack.pop() {
+            if core::mem::replace(&mut seen[n], true) {
                 continue;
             }
-            if matches!(arena.node(id), ExprNode::Var(i) if i == target) {
+            if matches!(*n, ExprData::Var(i) if i == target) {
                 return true;
             }
-            stack.extend(arena.children(id));
+            stack.extend(n.children());
         }
         false
     }
@@ -347,7 +347,7 @@ mod tests {
         let root = arena.splice_term(k.term());
         let (body, t) = collapse(&mut arena, root, domain([8, 3]), 4);
 
-        assert!(!matches!(arena.node(body), ExprNode::Reduce { .. }));
+        assert!(!matches!(*arena.at(body), ExprData::Reduce(_)));
         assert!(!reachable_var(&arena, body, 0), "X is substituted away");
         assert!(!reachable_var(&arena, body, 1), "Y is substituted away");
         assert_eq!((t.extent, t.lanes), ([8, 3], 4));
@@ -366,11 +366,11 @@ mod tests {
         let mut arena = ExprArena::new();
         let root = arena.splice_term(k.term());
 
-        let ExprNode::Reduce { fold, .. } = arena.node(root) else {
+        let ExprData::Reduce(header) = *arena.at(root) else {
             panic!("sum_over must build a Reduce root");
         };
         assert_eq!(
-            fold.binder().slot(),
+            header.fold().binder().slot(),
             0,
             "test setup: the kernel's own fold binds slot 0"
         );
@@ -414,11 +414,12 @@ mod tests {
         let (body, t) = collapse(&mut arena, root, domain([4, 4]), 4);
 
         let v = pixelflow_ir::variance::table(arena.dag());
-        let ExprNode::Binary(OpKind::Add, row_read, full_read) = arena.node(body) else {
+        let body = arena.at(body);
+        let (ExprData::Op(OpKind::Add), &[row_read, full_read]) = (*body, &*body.kids()) else {
             panic!("the sum survives collapse");
         };
-        assert_eq!(v[arena.at(row_read)], Variance::from_var(t.row.var()));
-        assert_eq!(v[arena.at(full_read)], t.variance());
+        assert_eq!(v[row_read], Variance::from_var(t.row.var()));
+        assert_eq!(v[full_read], t.variance());
     }
 
     /// An exact multiple of the lanes is all full batches: no remainder.
