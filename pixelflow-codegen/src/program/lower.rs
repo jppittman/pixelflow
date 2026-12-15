@@ -459,7 +459,10 @@ pub(crate) fn arena_to_schedule(
                  point, so a survivor means this schedule was built without \
                  the lowering pipeline."
             ),
-            ExprNode::Nary(_, _) => panic!("Nary not supported in JIT arena compilation"),
+            ExprNode::Nary(op, _) => panic!(
+                "arena_to_schedule: {op:?} has four or more operands, and no op the JIT \
+                 emits takes that many"
+            ),
             // Its body was not reached (`mark_reachable`), and the arena's
             // variance for it is `CONST` already: the identity's.
             ExprNode::Reduce { fold, .. } if is_empty_fold(arena, expr_id) => {
@@ -571,8 +574,9 @@ mod tests {
         let named = pixelflow_ir::Kernel::x()
             .mul(&pixelflow_ir::Kernel::constant(3.0))
             .by_ref();
-        let (arena, root) = named.parts();
-        let _ = arena_to_schedule(arena, root, RAW_ORIGIN, None);
+        let mut arena = ExprArena::new();
+        let root = arena.splice_term(named.term());
+        let _ = arena_to_schedule(&arena, root, RAW_ORIGIN, None);
     }
 
     /// The uniform slots after the one a test below declares for a count, so
