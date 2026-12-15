@@ -1,16 +1,16 @@
 //! Pointwise call search. Each call class contains a named composite and
 //! its expansion. Only the extractor sees tile-local facts and prices.
-use super::super::{Job, OptimizationError, canonical, saturated_for};
+use super::super::{Job, OptimizationError, optimize_runtime, saturated_for};
 use super::{Frozen, TilePlan, runtime_optimizer, score};
 use crate::egraph::{
     CostFunction, CostModel, ENode,
     extract::{Pricing, extract_dag_over},
 };
 use pixelflow_ir::{
-    ExprArena, ExprId, ExprNode, Kernel, KernelKey, KernelStore, LatticeShape, Lit, OpKind,
-    Variance,
+    ExprArena, ExprData, ExprId, ExprNode, Kernel, KernelKey, KernelStore, LatticeShape, Lit, Node,
+    OpKind, Term, Variance,
     arena::{UniformDecl, UniformIdentity},
-    variance::compute_arena_variance,
+    variance,
 };
 use std::collections::BTreeMap;
 
@@ -41,21 +41,22 @@ impl CostFunction for Prices {
 
 // Check actual argument values, independent of the syntax extraction might
 // later select. Unknown operations give no proof and remain in the expression.
-fn sample(a: &ExprArena, id: ExprId, axis: u8, x: f32) -> Option<Lit> {
-    let at = |id| sample(a, id, axis, x);
-    match a.node(id) {
-        ExprNode::Var(v) if v == axis => Some(Lit::Real(x)),
-        ExprNode::Const(v) => Some(v),
-        ExprNode::Unary(op @ OpKind::Floor, u) => op.eval_unary(at(u)?),
-        ExprNode::Binary(op @ (OpKind::Mul | OpKind::Div | OpKind::Add | OpKind::Sub), u, v) => {
+fn sample(n: Node<'_, ExprData>, axis: u8, x: f32) -> Option<Lit> {
+    let at = |n| sample(n, axis, x);
+    let mut operands = n.children();
+    match (*n.get(), n.child_count()) {
+        (ExprData::Var(v), _) if v == axis => Some(Lit::Real(x)),
+        (ExprData::Const(v), _) => Some(v),
+        (ExprData::Op(op @ OpKind::Floor), 1) => op.eval_unary(at(operands.next()?)?),
+        (ExprData::Op(op @ (OpKind::Mul | OpKind::Div | OpKind::Add | OpKind::Sub)), 2) => {
+            let (u, v) = (operands.next()?, operands.next()?);
             op.eval_binary(at(u)?, at(v)?)
         }
         _ => None,
     }
 }
 pub(super) fn partition(
-    a: &ExprArena,
-    id: ExprId,
+    n: Node<'_, ExprData>,
     v: Variance,
     extent: [u32; 2],
 ) -> Option<(usize, u32)> {
@@ -66,17 +67,17 @@ pub(super) fn partition(
     } else {
         return None;
     };
-    let n = extent[axis];
+    let len = extent[axis];
     let at = |i: u32| {
-        sample(a, id, axis as u8, i as f32 + 0.5)?
+        sample(n, axis as u8, i as f32 + 0.5)?
             .real()
             .map(f32::to_bits)
     };
-    let step = (1..n).find(|&i| at(i) != Some(0f32.to_bits()))?;
-    if step < 2 || !n.is_multiple_of(step) {
+    let step = (1..len).find(|&i| at(i) != Some(0f32.to_bits()))?;
+    if step < 2 || !len.is_multiple_of(step) {
         return None;
     }
-    (0..n)
+    (0..len)
         .all(|i| at(i) == Some(((i / step) as f32).to_bits()))
         .then_some((axis, step))
 }
@@ -98,7 +99,7 @@ struct Body {
 /// its projected argument domain. Only complete pointwise tiles are legal.
 pub fn applications(a: &ExprArena, root: ExprId, extent: [u32; 2]) -> Vec<ApplicationPlan> {
     assert!(extent.iter().all(|n| (1..=1 << 23).contains(n)));
-    if !a.names_a_kernel() {
+    if !a.term(root).node().names_a_kernel() {
         return super::discover(a, root, extent)
             .into_iter()
             .map(|plan| ApplicationPlan {
@@ -109,40 +110,43 @@ pub fn applications(a: &ExprArena, root: ExprId, extent: [u32; 2]) -> Vec<Applic
             })
             .collect();
     }
-    search(a, root, extent, partition).expect("application search admission")
+    search(a.term(root), extent, partition).expect("application search admission")
 }
 
 // The renderer supplies one physical traversal. Tile-local substitutions
 // require an outer driver and must never leak into that program.
 pub(in crate::runtime) fn frame(
-    a: &ExprArena,
-    root: ExprId,
+    term: Term<'_>,
     shape: LatticeShape,
 ) -> Option<Result<(ExprArena, ExprId), OptimizationError>> {
-    if !a.nodes().any(|(_, n)| matches!(n, ExprNode::Apply(..))) {
+    if !term
+        .node()
+        .descendants()
+        .any(|n| matches!(*n.get(), ExprData::Apply(_)))
+    {
         return None;
     }
-    if !super::pointwise(a, root) {
+    if !super::pointwise(term) {
         return None;
     }
-    Some(
-        search(a, root, shape.extent(), |_, _, _, _| None).map(|plans| {
-            let p = plans.into_iter().next().expect("frame traversal").plan;
-            (p.arena, p.root)
-        }),
-    )
+    Some(search(term, shape.extent(), |_, _, _| None).map(|plans| {
+        let p = plans.into_iter().next().expect("frame traversal").plan;
+        (p.arena, p.root)
+    }))
 }
 
 pub(super) fn search(
-    a: &ExprArena,
-    root: ExprId,
+    term: Term<'_>,
     extent: [u32; 2],
-    factor: impl Fn(&ExprArena, ExprId, Variance, [u32; 2]) -> Option<(usize, u32)>,
+    factor: impl Fn(Node<'_, ExprData>, Variance, [u32; 2]) -> Option<(usize, u32)>,
 ) -> Result<Vec<ApplicationPlan>, OptimizationError> {
     let mut optimizer = runtime_optimizer(LatticeShape::new(extent));
-    let (a, root) = a.compact(root);
-    let a = &a;
-    let var = compute_arena_variance(a);
+    // The search builds, so it builds in an arena of its own: the term, and
+    // what it reaches, spliced once.
+    let mut source = ExprArena::new();
+    let root = source.splice_term(term);
+    let a = &source;
+    let var = variance::table(a.dag());
     let mut calls = BTreeMap::new();
     let mut partitions = BTreeMap::new();
     let mut widths = [vec![extent[0]], vec![extent[1]]];
@@ -153,8 +157,7 @@ pub(super) fn search(
     for (id, node) in a.nodes() {
         if let ExprNode::Ref(key) = node {
             let k = KernelStore::resolve(key).expect("named body");
-            let (body, r) = k.linked_parts();
-            cuts.push((id, caller.splice(&body, r)));
+            cuts.push((id, caller.splice_term(k.linked().term())));
             continue;
         }
         let ExprNode::Apply(callee, x, y) = node else {
@@ -163,7 +166,7 @@ pub(super) fn search(
         for arg in [x, y] {
             let proof = partitions
                 .entry(arg)
-                .or_insert_with(|| factor(a, arg, var[arg.0 as usize], extent));
+                .or_insert_with(|| factor(a.at(arg), var[a.at(arg)], extent));
             if let Some((axis, d)) = *proof
                 && !widths[axis].contains(&d)
             {
@@ -173,12 +176,11 @@ pub(super) fn search(
         let mut unit = ExprArena::new();
         let entry = unit.splice(a, id);
         let key = KernelStore::intern(&Kernel::from_parts(unit, entry));
-        leaves.insert(key, var[id.0 as usize]);
+        leaves.insert(key, var[a.at(id)]);
         let leaf = caller.push_ref(key);
         let args = [x, y].map(|arg| caller.splice_replacing(a, arg, &cuts));
         let k = KernelStore::resolve(callee).expect("application body");
-        let (body, r) = k.linked_parts();
-        let r = caller.splice(&body, r);
+        let r = caller.splice_term(k.linked().term());
         let expansion = caller.warp(r, args);
         alternatives.push((leaf, expansion));
         cuts.push((id, leaf));
@@ -191,13 +193,16 @@ pub(super) fn search(
         );
     }
     let outer = caller.splice_replacing(a, root, &cuts);
+    let alternatives: Vec<_> = alternatives
+        .into_iter()
+        .map(|(leaf, expansion)| (caller.at(leaf), caller.at(expansion)))
+        .collect();
     let job = Job {
-        arena: &caller,
-        root: outer,
+        term: caller.term(outer),
         leaves: &leaves,
         alternatives: &alternatives,
     };
-    let canon = canonical(&caller, outer);
+    let canon = job.term.canonical();
     let obtained = saturated_for(&job, &canon, &mut optimizer)
         .map_err(|reason| OptimizationError::Admission { unit: None, reason })?;
     let frozen = obtained.saturated.frozen.problem();
@@ -240,8 +245,8 @@ pub(super) fn search(
                     }
                     body.splice(&expanded, coordinates[&arg])
                 });
-                let deps = compute_arena_variance(&body);
-                let actual = args.map(|arg| deps[arg.0 as usize]);
+                let deps = variance::table(body.dag());
+                let actual = args.map(|arg| deps[body.at(arg)]);
                 let pullback = |formal: Variance| {
                     let mut v = Variance::CONST;
                     for (axis, arg) in actual.iter().enumerate() {
@@ -255,18 +260,13 @@ pub(super) fn search(
                     .entry((call.callee, tile, actual.map(Variance::bits)))
                     .or_insert_with(|| -> Result<Body, OptimizationError> {
                         let k = KernelStore::resolve(call.callee).expect("interned child");
-                        let (src, r) = k.parts();
-                        let optimized = super::super::optimize_runtime_arena(
-                            src,
-                            r,
-                            child_shape(shape, actual),
-                        )?;
+                        let optimized = optimize_runtime(k.term(), child_shape(shape, actual))?;
                         let (arena, root) = &*optimized;
-                        let formal = compute_arena_variance(arena);
+                        let formal = variance::table(arena.dag());
                         let work = arena
                             .nodes()
                             .map(|(id, _)| {
-                                let scope = pullback(formal[id.0 as usize]);
+                                let scope = pullback(formal[arena.at(id)]);
                                 prices.base.cost(arena.kind(id)) as u128
                                     * u128::from(shape.evals(scope))
                             })
@@ -275,7 +275,7 @@ pub(super) fn search(
                             arena: arena.clone(),
                             root: *root,
                             work,
-                            variance: pullback(formal[root.0 as usize]),
+                            variance: pullback(formal[arena.at(*root)]),
                         })
                     })
                     .as_ref()
@@ -285,7 +285,7 @@ pub(super) fn search(
                     .nodes()
                     .map(|(id, _)| {
                         prices.base.cost(body.kind(id)) as u128
-                            * u128::from(shape.evals(deps[id.0 as usize]))
+                            * u128::from(shape.evals(deps[body.at(id)]))
                     })
                     .sum();
                 // The DP multiplies a leaf's unit cost by its frequency.
@@ -419,8 +419,9 @@ mod tests {
         let bucket = |k: Kernel, n| k.div(&Kernel::constant(n)).floor();
         let call = lookup.at(bucket(Kernel::x(), 7.), bucket(Kernel::y(), 3.));
         let call = pixelflow_ir::Uniform::new(3.).kernel().add(&call);
-        let (arena, root) = call.parts();
-        let plans = applications(arena, root, [112, 24]);
+        let mut arena = ExprArena::new();
+        let root = arena.splice_term(call.term());
+        let plans = applications(&arena, root, [112, 24]);
         let cell = plans
             .iter()
             .find(|p| p.plan.tile == [7, 3])

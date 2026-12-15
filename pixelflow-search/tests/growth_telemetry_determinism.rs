@@ -28,7 +28,7 @@ use pixelflow_search::egraph::{Budget, EClassId, Optimized, Optimizer, Saturatio
 /// append-only and extraction emits children before parents, so the node
 /// vector plus the root is already canonical for a given configuration.
 fn arena_shape(arena: &ExprArena, root: ExprId) -> Vec<u8> {
-    pixelflow_ir::key::canonical(arena, root).key
+    arena.term(root).canonical().key
 }
 
 /// A mid-sized expression with sharing and several rule families in reach —

@@ -39,7 +39,7 @@ use std::collections::hash_map::Entry;
 use std::sync::{Mutex, OnceLock};
 
 use crate::kernel::Kernel;
-use crate::key::{Canonical, KernelKey, canonical};
+use crate::key::{Canonical, KernelKey};
 
 /// One interned kernel: the identity in full, and the kernel it names.
 struct Interned {
@@ -74,8 +74,7 @@ impl KernelStore {
     /// to the other.
     #[must_use]
     pub fn intern(kernel: &Kernel) -> KernelKey {
-        let (arena, root) = kernel.parts();
-        let form = canonical(arena, root);
+        let form = kernel.term().canonical();
         let key = KernelKey::of_canonical(&form);
         intern_with(key, form, kernel)
     }
@@ -150,9 +149,7 @@ mod tests {
         assert_eq!(KernelStore::intern(&twin), first);
 
         let got = KernelStore::resolve(first).expect("interned kernels resolve");
-        let (want_arena, want_root) = k.parts();
-        let (got_arena, got_root) = got.parts();
-        assert!(got_arena.subtree_eq(got_root, want_arena, want_root));
+        assert!(got.root().subtree_eq(k.root()));
     }
 
     #[test]
@@ -176,10 +173,8 @@ mod tests {
         const FORCED: KernelKey = KernelKey::from_bits(0x0123_4567_89ab_cdef);
         let first = Kernel::x();
         let second = Kernel::y();
-        let (a_arena, a_root) = first.parts();
-        let (b_arena, b_root) = second.parts();
-        let a_form = canonical(a_arena, a_root);
-        let b_form = canonical(b_arena, b_root);
+        let a_form = first.term().canonical();
+        let b_form = second.term().canonical();
         assert!(a_form != b_form, "the two kernels must differ");
 
         let _ = intern_with(FORCED, a_form, &first);

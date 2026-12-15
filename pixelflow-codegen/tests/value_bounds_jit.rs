@@ -128,9 +128,10 @@ fn call(code: &emit::CompiledKernel, block: &[f32], shape: LatticeShape) -> Vec<
 
 /// `kernel` as written, with the uniforms at their defaults.
 fn run_raw(kernel: &Kernel, shape: LatticeShape) -> (Vec<f32>, EmitTraffic) {
-    let (arena, root) = kernel.parts();
+    let mut arena = ExprArena::new();
+    let root = arena.splice_term(kernel.term());
     let block: Vec<f32> = arena.uniforms().iter().map(|d| d.default).collect();
-    run_arena(arena, root, shape, &block)
+    run_arena(&arena, root, shape, &block)
 }
 
 /// `kernel` through the optimizer and the shape-keyed cache, with the uniforms
@@ -565,10 +566,7 @@ fn over_the_outer_index(outer_hi: Bound<Kernel>, inner: InnerRange) -> Kernel {
     let mut a = ExprArena::new();
     let outer_hi = match outer_hi {
         Bound::Lit(n) => Bound::Lit(n),
-        Bound::Value(k) => {
-            let (arena, root) = k.parts();
-            Bound::Value(a.splice(arena, root))
-        }
+        Bound::Value(k) => Bound::Value(a.splice_term(k.term())),
     };
     let x = a.push_var(0);
     let i = a.push_var(outer_binder.var());
@@ -844,8 +842,7 @@ fn a_nest_priced_past_u64_still_compiles() {
 /// What the compile counted for `kernel` as written at [`SHAPE`], and the
 /// frame it needed.
 fn traffic_of(kernel: &Kernel) -> (EmitTraffic, u64) {
-    let (arena, root) = kernel.parts();
-    let compiled = emit::compile(arena, root, SHAPE).expect("the kernel compiles");
+    let compiled = emit::compile_term(kernel.term(), SHAPE).expect("the kernel compiles");
     (compiled.traffic, compiled.frame_bytes)
 }
 
