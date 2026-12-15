@@ -62,17 +62,23 @@ use pixelflow_ir::Kernel;
 use pixelflow_ir::LatticeShape;
 use pixelflow_ir::arena::{BufferDecl, BufferIdentity, UniformDecl};
 
-/// Buffer slots a [`BoundManifold`] can bind without allocating: binding builds
-/// its base-pointer array on the stack, so the bound is what makes that array
-/// a fixed size. A kernel declaring more is refused at compile time rather
-/// than silently overflowing it.
+/// Inline capacity for dynamic bindings. Closed tables of any count share
+/// their directory across frames.
 pub const MAX_BOUND_BUFFERS: usize = 4;
 
-/// Entries in the context a collapse call hands the kernel: one base pointer
-/// per buffer slot, then the uniform block's in the entry after the kernel's
-/// last buffer (read only when the kernel has an argument), then the origin
-/// block's — where the band's first sample lies.
-const CONTEXT_ENTRIES: usize = MAX_BOUND_BUFFERS + 2;
+// Codes keeps captured tables alive. Dynamic inputs carry their owners
+// with their addresses so a bound program may outlive the caller.
+type Owner = Option<Arc<Vec<f32>>>;
+struct Tables {
+    bases: Vec<usize>,
+    owners: Vec<Arc<Vec<f32>>>,
+}
+#[derive(Clone)]
+enum Directory {
+    Closed,
+    Inline([Owner; MAX_BOUND_BUFFERS]),
+    Shared(Arc<Tables>),
+}
 
 /// A horizontal band to collapse: `width` samples across, `rows` rows down,
 /// starting at some coordinate of the kernel's two-dimensional domain.
@@ -212,17 +218,6 @@ pub struct Manifold {
     /// per-frame call, four times a frame on the terminal path — is a
     /// refcount and never an allocation, uniforms or none.
     defaults: Arc<Vec<f32>>,
-    /// Tabulations `kernel` itself carried at compile time
-    /// (`Kernel::buffer_data`) — the data that travels with the kernel
-    /// rather than being gathered by a caller and threaded to `bind`
-    /// separately. A slot named here is already spoken for: `bind` fills it
-    /// from this table before it looks at its own `buffers` argument, so a
-    /// kernel built over bound memory
-    /// (`DiscreteManifold::kernel`/`BilinearSampler::kernel`) binds with
-    /// `bind(&[])`. A refcount clone out of the kernel, not a copy — the
-    /// copy into `Arc<Vec<f32>>` `bind` needs happens there, once, only for
-    /// a slot actually bound.
-    carried: Arc<[(BufferIdentity, Arc<[f32]>)]>,
 }
 
 impl Manifold {
@@ -235,8 +230,7 @@ impl Manifold {
     ///
     /// # Panics
     ///
-    /// Panics on a degenerate extent, when the kernel declares more buffers
-    /// than [`MAX_BOUND_BUFFERS`] or one too large to index exactly in `f32`,
+    /// Panics on a degenerate extent, a buffer too large to index exactly in f32,
     /// or if compilation fails.
     #[must_use]
     pub fn compile(kernel: &Kernel, extent: [u32; crate::lattice::AXES]) -> Self {
@@ -296,18 +290,20 @@ impl Manifold {
         tile: Option<Arc<PixelTile>>,
     ) -> Self {
         let extent = shape.extent();
-        assert!(
-            linked.buffers.len() <= MAX_BOUND_BUFFERS,
-            "Manifold::compile: kernel needs {} buffer slots, over the \
-             {MAX_BOUND_BUFFERS} a frame can bind without allocating",
-            linked.buffers.len()
-        );
         let defaults: Vec<f32> = linked.uniforms.iter().map(|d| d.default).collect();
-        let carried: Vec<(BufferIdentity, Arc<[f32]>)> = kernel
-            .buffer_data()
-            .map(|(id, data)| (id, Arc::clone(data)))
-            .collect();
-        for decl in &linked.buffers {
+        let mut bases = alloc::vec![0;linked.buffers.len()];
+        let mut open = Vec::new();
+        for (slot, decl) in linked.buffers.iter().enumerate() {
+            if let Some((_, data)) = kernel.buffer_data().find(|(id, _)| *id == decl.id) {
+                assert_eq!(
+                    data.len(),
+                    buffer_len(decl),
+                    "wrong captured table length for {decl:?}"
+                );
+                bases[slot] = data.as_ptr() as usize;
+            } else {
+                open.push(slot);
+            }
             assert!(
                 buffer_len(decl) <= EXACT_F32_INDEX,
                 "Manifold::compile: buffer of {} elements exceeds the \
@@ -320,6 +316,8 @@ impl Manifold {
         let link = Arc::new(Link::new(linked.uniforms, kernel.uniforms()));
         Self {
             codes: Arc::new(Codes {
+                bases,
+                open,
                 tile,
                 kernel: kernel.clone(),
                 slots: Arc::clone(&slots),
@@ -331,7 +329,6 @@ impl Manifold {
             slots,
             link,
             defaults: Arc::new(defaults),
-            carried: carried.into(),
         }
     }
 
@@ -374,6 +371,8 @@ impl Manifold {
     /// this kernel does not read. Buffers are `Arc`s so a frame in flight
     /// keeps its data alive while the caller prepares the next one.
     ///
+    /// Closed programs share the compiled directory. Programs with dynamic
+    /// inputs beyond the inline capacity allocate a directory on binding.
     /// Every uniform argument is bound at its default; a frame that moves
     /// one applies a block with [`BoundManifold::with_uniforms`].
     ///
@@ -386,33 +385,46 @@ impl Manifold {
     /// API.
     #[must_use]
     pub fn bind(&self, buffers: &[(BufferIdentity, Arc<Vec<f32>>)]) -> BoundManifold {
-        let mut bound: [Option<Arc<Vec<f32>>>; MAX_BOUND_BUFFERS] = Default::default();
-        for (slot, decl) in bound.iter_mut().zip(self.slots.iter()) {
-            let data: Arc<Vec<f32>> = match self.carried.iter().find(|(id, _)| *id == decl.id) {
-                // The kernel's own tabulation: a refcount clone out of it,
-                // copied into the `Vec` header `bind`'s ABI needs — once,
-                // here, not once per composition the way a caller gathering
-                // this by hand would have paid.
-                Some((_, data)) => Arc::new(data.to_vec()),
-                None => buffers
-                    .iter()
-                    .find(|(id, _)| *id == decl.id)
-                    .map(|(_, data)| Arc::clone(data))
-                    .unwrap_or_else(|| panic!("Manifold::bind: nothing bound to slot {decl:?}")),
-            };
+        let resolve = |slot: usize| {
+            let decl = &self.slots[slot];
+            let data = buffers
+                .iter()
+                .find(|(id, _)| *id == decl.id)
+                .map(|(_, data)| Arc::clone(data))
+                .unwrap_or_else(|| panic!("Manifold::bind: nothing bound to slot {decl:?}"));
             assert_eq!(
                 data.len(),
                 buffer_len(decl),
                 "Manifold::bind: buffer of {} floats bound to slot {decl:?}",
                 data.len()
             );
-            *slot = Some(data);
-        }
+            data
+        };
+        let open = &self.codes.open;
+        let directory = if open.is_empty() {
+            Directory::Closed
+        } else if self.slots.len() <= MAX_BOUND_BUFFERS {
+            let mut owners: [Owner; MAX_BOUND_BUFFERS] = Default::default();
+            for &slot in open {
+                owners[slot] = Some(resolve(slot));
+            }
+            Directory::Inline(owners)
+        } else {
+            let mut tables = Tables {
+                bases: self.codes.bases.clone(),
+                owners: Vec::with_capacity(open.len()),
+            };
+            for &slot in open {
+                let data = resolve(slot);
+                tables.bases[slot] = data.as_ptr() as usize;
+                tables.owners.push(data);
+            }
+            Directory::Shared(Arc::new(tables))
+        };
         BoundManifold {
             codes: Arc::clone(&self.codes),
             extent: self.extent,
-            bound,
-            buffer_slots: self.slots.len(),
+            directory,
             link: Arc::clone(&self.link),
             // A refcount, not an allocation: `bind` is per frame, and the
             // invariant is pinned by `tests/bind_allocates_nothing.rs`.
@@ -442,6 +454,8 @@ fn buffer_len(decl: &BufferDecl) -> usize {
 /// nothing. Shared between a [`Manifold`] and every [`BoundManifold`] made
 /// from it, so a shape one frame compiled is the next frame's hit.
 struct Codes {
+    bases: Vec<usize>,
+    open: Vec<usize>,
     tile: Option<Arc<PixelTile>>,
     kernel: Kernel,
     /// The link every shape's code binds against — the same for all of
@@ -494,13 +508,7 @@ impl Codes {
 pub struct BoundManifold {
     codes: Arc<Codes>,
     extent: [u32; crate::lattice::AXES],
-    /// Bound memory in slot order; entries past the declared slots stay
-    /// `None` and are never addressed, because the kernel only reads slots it
-    /// declared.
-    bound: [Option<Arc<Vec<f32>>>; MAX_BOUND_BUFFERS],
-    /// How many of `bound` the kernel declared — the context entry after
-    /// them is the block's.
-    buffer_slots: usize,
+    directory: Directory,
     /// The link the block below is laid out against.
     link: Arc<Link>,
     /// The argument values the kernel reads, in link order — the manifold's
@@ -645,32 +653,26 @@ impl BoundManifold {
         );
     }
 
-    fn context(&self) -> [*const f32; CONTEXT_ENTRIES] {
-        // One base pointer per declared slot, in slot order, then the block's
-        // in the entry after them when the kernel has arguments, then the
-        // origin's. Stack-allocated against the MAX_BOUND_BUFFERS bound
-        // `compile` checked, so a band allocates nothing; entries between
-        // stay null and are never read because the kernel only addresses
-        // slots it declared.
-        let mut ctx = [core::ptr::null::<f32>(); CONTEXT_ENTRIES];
-        for (dst, src) in ctx.iter_mut().zip(self.bound.iter()) {
-            if let Some(data) = src {
-                *dst = data.as_ptr();
-            }
-        }
-        if !self.uniforms.is_empty() {
-            ctx[self.buffer_slots] = self.uniforms.as_ptr();
-        }
-        ctx
-    }
-
     /// # Safety
     ///
     /// `out` must be writable for `(rows - 1) * stride + width` 4-byte
     /// elements — which [`BoundManifold::check`] asserted for the slice it
     /// came from.
     unsafe fn collapse(&self, region: PlaneRegion, out: *mut f32, stride: usize) {
-        let mut ctx = self.context();
+        let mut local = [0usize; MAX_BOUND_BUFFERS];
+        let bases: &[usize] = match &self.directory {
+            Directory::Closed => &self.codes.bases,
+            Directory::Shared(tables) => &tables.bases,
+            Directory::Inline(owners) => {
+                for (slot, &base) in self.codes.bases.iter().enumerate() {
+                    local[slot] = owners[slot]
+                        .as_ref()
+                        .map_or(base, |data| data.as_ptr() as usize);
+                }
+                &local
+            }
+        };
+        let tables = bases.as_ptr().cast();
         if let Some((tile, y0)) = self.pixel_band(region) {
             let [w, h] = tile.extent;
             let prefix = tile.axes.len();
@@ -695,14 +697,17 @@ impl BoundManifold {
                         block[slot] = index[axis] as f32;
                     }
                     let origin = [x as f32 + PIXEL_CENTER, y as f32 + PIXEL_CENTER];
-                    ctx[self.buffer_slots] = block.as_ptr();
-                    ctx[self.buffer_slots + 1] = origin.as_ptr();
+
                     // SAFETY: pixel_band proves a partition of the checked
                     // destination. The tile ABI shares every buffer slot
                     // with the row entry and reads this private block.
                     unsafe {
-                        tile.code
-                            .call(ctx.as_ptr(), out.add(row * stride + x), stride)
+                        tile.code.call_tables(
+                            tables,
+                            [block.as_ptr(), origin.as_ptr()],
+                            out.add(row * stride + x),
+                            stride,
+                        )
                     }
                 }
             }
@@ -711,10 +716,10 @@ impl BoundManifold {
         // Where the band's first sample lies; the code steps X by one per
         // column and Y by one per row from here.
         let origin = region.origin;
-        ctx[self.buffer_slots + 1] = origin.as_ptr();
+
         let shape = LatticeShape::new([region.width as u32, region.rows as u32]);
         self.codes.with(shape, |code| {
-            // SAFETY: `compile` checked that every declared slot fits `ctx`;
+            // SAFETY: `compile` checked that every declared slot fits the directory;
             // the code's batch width is its own — it was compiled at the
             // shape it fills and writes a remainder lane-wise; `bind` bound a buffer
             // of the declared length to each of them and this frame holds
@@ -724,7 +729,14 @@ impl BoundManifold {
             // against) and the origin on this stack frame; the caller's
             // guard proved `out` holds `rows` rows of `width` at `stride`,
             // which is exactly what code compiled at `shape` writes.
-            unsafe { code.call(ctx.as_ptr(), out, stride) }
+            unsafe {
+                code.call_tables(
+                    tables,
+                    [self.uniforms.as_ptr(), origin.as_ptr()],
+                    out,
+                    stride,
+                )
+            }
         });
     }
 }
@@ -1087,6 +1099,26 @@ mod tests {
         let mut out = vec![0.0f32; rows * width];
         frame.collapse_rows(PlaneRegion::rows(width, 0, rows), &mut out, width);
         assert_eq!(out, data, "the collapse did not read the bound buffer");
+    }
+
+    #[test]
+    fn a_large_mixed_directory_keeps_both_kinds_of_table_alive() {
+        use crate::DiscreteManifold;
+        let bound = {
+            let mut field = DiscreteManifold::new(alloc::vec![7.;4], 4, 1).kernel();
+            let mut buffers = Vec::new();
+            for n in 1..=5 {
+                let id = BufferIdentity::mint();
+                let table = DiscreteManifold::kernel_for(id, 4, 1);
+                field = field.add(&table.mul(&Kernel::constant(n as f32)));
+                buffers.push((id, Arc::new(alloc::vec![n as f32;4])));
+            }
+            buffers.reverse();
+            Manifold::compile(&field, [4, 1]).bind(&buffers)
+        };
+        let mut out = [0.; 4];
+        bound.collapse_rows(PlaneRegion::rows(4, 0, 1), &mut out, 4);
+        assert_eq!(out, [62.; 4]);
     }
 
     #[test]

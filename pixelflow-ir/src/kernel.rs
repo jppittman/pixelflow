@@ -1192,14 +1192,19 @@ impl Kernel {
             {
                 return self.substitute_at(cx, cy);
             }
-            // A warp must enter Dwrt before differentiation and expose
-            // fold binders before an enclosing fold chooses its index.
+            // A moving pullback of a closed reduction is a candidate for
+            // local tabulation. Never hide an open index or differentiate
+            // through a sampled replacement. Keep static fold warps eager.
+            let moving_closed = core::cell::LazyCell::new(|| {
+                (!cx.uniforms().is_empty() || !cy.uniforms().is_empty())
+                    && cx.root().free_index().is_none()
+                    && cy.root().free_index().is_none()
+            });
             if root.free_index().is_some()
-                || self.dag().iter().any(|n| {
-                    matches!(
-                        (*n, n.child_count()),
-                        (ExprData::Reduce(_), _) | (ExprData::Op(OpKind::Dwrt), 2)
-                    )
+                || self.dag().iter().any(|n| match *n {
+                    ExprData::Reduce(_) => !*moving_closed,
+                    ExprData::Op(OpKind::Dwrt) => true,
+                    _ => false,
                 })
             {
                 return self.substitute_at(cx, cy);

@@ -605,13 +605,14 @@ mod tests {
     /// `(colour, shifts, digest)` in [`pinned_colours`] order, each under
     /// `RGBA` then `BGRA`: the selection the production optimizer makes for
     /// these programs.
+    // Re-recorded for demand-aware extraction across cyclic components.
     const SELECTED_PACKED_DIGESTS: [(usize, [u32; 4], u64); 6] = [
         (0, RGBA, 0x1d81_d146_6fb1_7245),
         (0, BGRA, 0x6c1a_f343_6e85_cc43),
         (1, RGBA, 0xe5e3_11b4_6c97_35ac),
         (1, BGRA, 0x83ea_109e_93ce_a90c),
-        (2, RGBA, 0x5bee_bd07_d114_e8ab),
-        (2, BGRA, 0xe8f2_b95d_8664_c7c5),
+        (2, RGBA, 0x3d13_73ca_9d89_427c),
+        (2, BGRA, 0x58d2_7b92_78f3_46b8),
     ];
 
     /// A scene whose clock is an argument at its default draws a plausible

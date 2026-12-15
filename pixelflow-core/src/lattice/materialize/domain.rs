@@ -1,0 +1,215 @@
+//! Pull demand back through guarded applications before saturation erases
+//! their lexical context. Unknown geometry leaves the exact alternatives.
+use super::*;
+use alloc::collections::BTreeMap;
+use pixelflow_ir::KernelKey;
+
+type Bounds = BTreeMap<ExprId, f32>;
+type Site = (KernelKey, [KernelKey; 2]);
+
+#[derive(Clone, Copy)]
+pub(super) struct Domain {
+    pub grid: [u32; 2],
+    pub span: [f32; 2],
+    pub uniform_guards: usize,
+}
+
+fn literal(a: &ExprArena, id: ExprId) -> Option<f32> {
+    let ExprNode::Const(v) = a.node(id) else {
+        return None;
+    };
+    v.real()
+}
+
+// Recognize the open interval (0, 2r). Never infer a crop from one
+// consumer if another can demand the same expression outside that crop.
+fn restrict(a: &ExprArena, id: ExprId, bounds: &mut Bounds) {
+    match a.node(id) {
+        ExprNode::Binary(OpKind::BitAnd, l, r) => {
+            restrict(a, l, bounds);
+            restrict(a, r, bounds);
+        }
+        ExprNode::Binary(OpKind::Lt, lhs, radius) => {
+            if let ExprNode::Unary(OpKind::Abs, d) = a.node(lhs)
+                && let ExprNode::Binary(OpKind::Sub, x, center) = a.node(d)
+                && let Some(r) = literal(a, radius)
+                && r > 0.
+                && literal(a, center) == Some(r)
+            {
+                bounds.insert(x, 2. * r);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Axis {
+    Flat,
+    Linear(u8, f32),
+    Product(u8, f32, OpKind, ExprId),
+    Rotated(u8, f32, ExprId, bool),
+    Unknown,
+}
+
+impl Axis {
+    fn scale(self, k: f32) -> Self {
+        match self {
+            Self::Linear(i, d) => Self::Linear(i, d * k),
+            Self::Rotated(i, d, a, s) => Self::Rotated(i, d * k, a, s),
+            _ => Self::Unknown,
+        }
+    }
+}
+
+// Constant translations and uniform rotations preserve spacing. The
+// products must be the two orthogonal components of the same rotation.
+fn axes(a: &ExprArena) -> Vec<Axis> {
+    use Axis::*;
+    use OpKind::{Add, Cos, Div, Mul, Sin, Sub};
+    let variance = pixelflow_ir::variance::table(a.dag());
+    let mut axes = vec![Unknown; a.len()];
+    for (id, node) in a.nodes() {
+        let v = variance[a.at(id)];
+        let get = |i: ExprId| axes[i.0 as usize];
+        let axis = if v.depends_on_binder() {
+            Unknown
+        } else if !v.depends_on_x() && !v.depends_on_y() {
+            Flat
+        } else {
+            match node {
+                ExprNode::Var(i @ 0..=1) => Linear(i, 1.),
+                ExprNode::Binary(op @ (Add | Sub), l, r) => match (get(l), get(r)) {
+                    (x, Flat) => x,
+                    (Flat, x) if op == Add => x,
+                    (Product(i, d, Cos, u), Product(j, e, Sin, v))
+                        if i != j && d == e && u == v =>
+                    {
+                        Rotated(i, d, u, op == Sub)
+                    }
+                    _ => Unknown,
+                },
+                ExprNode::Binary(Div, l, r) => {
+                    literal(a, r).map_or(Unknown, |n| get(l).scale(1. / n))
+                }
+                ExprNode::Binary(Mul, l, r) => {
+                    let (x, k) = if matches!(get(l), Flat) {
+                        (get(r), l)
+                    } else {
+                        (get(l), r)
+                    };
+                    match (x, a.node(k)) {
+                        (Linear(i, d), ExprNode::Unary(op @ (Cos | Sin), u))
+                            if matches!(get(u), Flat) =>
+                        {
+                            Product(i, d, op, u)
+                        }
+                        _ => literal(a, k).map_or(Unknown, |n| x.scale(n)),
+                    }
+                }
+                _ => Unknown,
+            }
+        };
+        axes[id.0 as usize] = axis;
+    }
+    axes
+}
+
+fn domain([x, y]: [Axis; 2], span: [f32; 2], uniform_guards: usize) -> Option<Domain> {
+    use Axis::*;
+    let pitch = match (x, y) {
+        (Linear(i, d), Linear(j, e)) if i != j => [d, e],
+        (Rotated(i, d, u, s), Rotated(j, e, v, t)) if i != j && u == v && s != t => [d, e],
+        _ => return None,
+    };
+    const MAX_SIDE: f32 = 16384.;
+    const MAX_SAMPLES: u32 = 1 << 24;
+    let mut grid = [0; 2];
+    for i in 0..2 {
+        let n = (span[i] / pitch[i].abs()).ceil();
+        if !(1.0..=MAX_SIDE).contains(&n) {
+            return None;
+        }
+        grid[i] = n as u32;
+    }
+    (grid[0] * grid[1] <= MAX_SAMPLES).then_some(Domain {
+        grid,
+        span,
+        uniform_guards,
+    })
+}
+
+#[derive(Clone, Default)]
+struct Demand {
+    bounds: Bounds,
+    guards: BTreeMap<ExprId, bool>,
+}
+
+pub(super) fn infer(field: &Kernel) -> BTreeMap<Site, Domain> {
+    let mut a = ExprArena::new();
+    use pixelflow_ir::passes::{expand_refs, open_calls};
+    let mut root = a.splice_term(field.term());
+    // Analyze the same nested sites that application extraction exposes.
+    // Anchor the proof on the expanded result, so an identical unguarded
+    // reader hidden in a different caller also weakens its bounds.
+    let mut calls = Vec::new();
+    while a.at(root).names_a_kernel() {
+        root = open_calls(&mut a, root, |key, args, out| calls.push((key, args, out)));
+    }
+    let mut sites = BTreeMap::<ExprId, Vec<_>>::new();
+    for (key, args, out) in calls {
+        let out = expand_refs(&mut a, out);
+        let args = args.map(|p| expand_refs(&mut a, p));
+        sites.entry(out).or_default().push((key, args));
+    }
+    let axes = axes(&a);
+    let mut demand = vec![None; a.len()];
+    demand[root.0 as usize] = Some(Demand::default());
+    let mut result = BTreeMap::new();
+    for (id, node) in a.nodes().rev() {
+        let Some(required) = demand[id.0 as usize].take() else {
+            continue;
+        };
+        let bounds = &required.bounds;
+        if let Some(calls) = sites.get(&id) {
+            for &(key, [x, y]) in calls {
+                if let (Some(&w), Some(&h)) = (bounds.get(&x), bounds.get(&y))
+                    && let Some(d) = domain(
+                        [x, y].map(|p| axes[p.0 as usize]),
+                        [w, h],
+                        required.guards.len(),
+                    )
+                {
+                    result.insert((key, [x, y].map(|p| a.term(p).key())), d);
+                }
+            }
+        }
+        for (i, child) in a.children(id).enumerate() {
+            let mut incoming = required.clone();
+            if i != 0
+                && let ExprNode::Ternary(OpKind::If, guard, _, _) = node
+            {
+                if i == 1 {
+                    restrict(&a, guard, &mut incoming.bounds);
+                }
+                if matches!(axes[guard.0 as usize], Axis::Flat)
+                    && !matches!(a.node(guard), ExprNode::Const(_))
+                {
+                    incoming.guards.insert(guard, i == 1);
+                }
+            }
+            let slot = &mut demand[child.0 as usize];
+            if let Some(previous) = slot {
+                previous
+                    .bounds
+                    .retain(|k, v| incoming.bounds.get(k) == Some(v));
+                previous
+                    .guards
+                    .retain(|k, v| incoming.guards.get(k) == Some(v));
+            } else {
+                *slot = Some(incoming);
+            }
+        }
+    }
+    result
+}

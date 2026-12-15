@@ -75,6 +75,7 @@ fn binding_and_collapsing_allocate_nothing_per_frame() {
         );
         assert_eq!(&out[..4], &[2.5, 4.5, 6.5, 8.5]);
     }
+    closed_tables_allocate_nothing();
     setting_a_sole_holders_block_allocates_nothing();
     rebinding_a_sole_holders_block_by_position_allocates_nothing();
 
@@ -151,5 +152,38 @@ fn rebinding_a_sole_holders_block_by_position_allocates_nothing() {
         });
         assert_eq!(allocations, 0, "call {call} allocated");
         assert_eq!(out, [2.0 + call as f32; 4]);
+    }
+}
+
+fn closed_tables_allocate_nothing() {
+    let gain = Uniform::new(1.);
+    let field = (1..=16)
+        .map(|n| {
+            DiscreteManifold::new(vec![n as f32; 17 * 3], 17, 3)
+                .bilinear()
+                .kernel()
+        })
+        .reduce(|a, b| a.add(&b))
+        .unwrap()
+        .mul(&gain.kernel());
+    let program = Manifold::compile(&field, [17, 3]);
+    drop(field);
+    let mut block = program.block();
+
+    block.set(gain, 1.).unwrap();
+    let mut out = [0.; 51];
+    for n in 1..=3 {
+        assert_eq!(
+            allocations_during(|| {
+                block.set(gain, n as f32).unwrap();
+                program.bind(&[]).with_uniforms(&block).collapse_rows(
+                    PlaneRegion::rows(17, 0, 3),
+                    &mut out,
+                    17,
+                );
+            }),
+            0
+        );
+        assert_eq!(out, [136. * n as f32; 51]);
     }
 }

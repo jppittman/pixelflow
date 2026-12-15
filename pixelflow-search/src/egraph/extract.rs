@@ -4,7 +4,8 @@
 //! the "best" one according to a cost model and materialises it as an
 //! [`pixelflow_ir::ExprArena`].
 
-use super::and_or::{Candidate, Child, Frozen, Live, LiveTable, Problem};
+mod fixed_point;
+use super::and_or::{Candidate, Child, Demand, Frozen, Live, LiveTable, Problem};
 use super::cost::CostFunction;
 use super::graph::{EGraph, FrozenGraph};
 use super::node::{EClassId, ENode};
@@ -1010,6 +1011,15 @@ impl Selection {
         egraph: &FrozenGraph,
         pricing: &Pricing<'_, C>,
     ) -> ChoiceCost {
+        self.price_over(Frozen::new(egraph, self.root()).problem(), pricing)
+    }
+
+    fn price_over<C: CostFunction>(
+        &self,
+        problem: Problem<'_>,
+        pricing: &Pricing<'_, C>,
+    ) -> ChoiceCost {
+        let egraph = problem.egraph();
         let Pricing { costs, shape } = *pricing;
         let mut tree: Vec<usize> = Vec::with_capacity(self.len());
         let mut variance: Vec<Variance> = Vec::with_capacity(self.len());
@@ -1041,7 +1051,13 @@ impl Selection {
             // it refuses to price, so it reaches the ceiling on real inputs,
             // and a fold whose monoid has no combiner is priced
             // `usize::MAX / 4` (`CostModel::node_op_cost`).
-            let below = below(costs, form, operands.iter().map(|&operand| tree[operand]));
+            let demand = problem.graph().demand(self.picks[position].node);
+            let below = below(
+                costs,
+                form,
+                demand,
+                operands.iter().map(|&operand| tree[operand]),
+            );
             tree.push(own.saturating_add(below));
             variance.push(node_variance);
             owns.push(own);
@@ -1049,7 +1065,7 @@ impl Selection {
                 ENode::Reduce { header, .. } => Scoped::Fold {
                     trips: costs.trips(*header),
                 },
-                ENode::Op { op: OpKind::If, .. } => Scoped::If,
+                ENode::Op { op: OpKind::If, .. } => Scoped::If(demand),
                 _ => Scoped::Plain,
             });
         }
@@ -1131,11 +1147,12 @@ impl Selection {
                     .unwrap_or(usize::MAX);
                     own.saturating_add(work)
                 }
-                Scoped::If => {
+                Scoped::If(demand) => {
                     let [mask, if_true, if_false] = operands else {
                         unreachable!("an If has a mask and two arms")
                     };
-                    let (m, a, b) = (&reach[*mask], &reach[*if_true], &reach[*if_false]);
+                    let (yes, no) = demand.arms(*if_true, *if_false);
+                    let (m, a, b) = (&reach[*mask], &reach[yes], &reach[no]);
                     let mut only_a = alloc::vec![0u64; words];
                     let mut only_b = alloc::vec![0u64; words];
                     for w in 0..words {
@@ -1339,7 +1356,7 @@ impl CostScale {
 /// on — the objective the extractor **minimized**, beside the price the
 /// kernel **pays** ([`ExtractedDAG::dag_cost`]).
 ///
-/// Those have to be the same number. `settle_in_cost_order` settles a class
+/// Those have to be the same number. `fold_components` settles a class
 /// strictly after the children of the candidate it settles on, so its map is
 /// well-founded, nothing downstream rewrites a pick, and every reach set is
 /// final before a parent reads it. When they are not the same number the
@@ -1534,9 +1551,8 @@ pub(crate) fn extract_dag_over<C: CostFunction>(
     problem: Problem<'_>,
     pricing: &Pricing<'_, C>,
 ) -> ExtractedDAG {
-    let (egraph, root) = (problem.egraph(), problem.root());
     let Pricing { costs, shape } = *pricing;
-    let at = Rooted { egraph, root };
+    let at = problem;
     let tree = costed(
         at,
         tree_dp_pass(problem, &mut Dp::production(costs, shape)),
@@ -1591,13 +1607,6 @@ pub(crate) struct Pricing<'a, C> {
     pub(crate) shape: LatticeShape,
 }
 
-/// The class a term is extracted from, in the graph that holds it.
-#[derive(Clone, Copy)]
-pub(crate) struct Rooted<'a> {
-    pub(crate) egraph: &'a FrozenGraph,
-    pub(crate) root: EClassId,
-}
-
 /// A settled term, the cost of it, and what the DP that produced it claimed
 /// it was worth.
 struct CostedChoices {
@@ -1636,10 +1645,7 @@ pub(crate) fn extract_dag_tree_arm<C: CostFunction>(
 ) -> ExtractedDAG {
     let frozen = Frozen::new(egraph.as_frozen(), root);
     let term = costed(
-        Rooted {
-            egraph: egraph.as_frozen(),
-            root,
-        },
+        frozen.problem(),
         tree_dp_pass(frozen.problem(), &mut Dp::production(costs, shape)),
         CostScale::Tree,
         &Pricing { costs, shape },
@@ -1661,8 +1667,9 @@ pub(crate) fn extract_dag_shared_arm<C: CostFunction>(
     costs: &C,
     shape: LatticeShape,
 ) -> ExtractedDAG {
+    let frozen = Frozen::new(egraph.as_frozen(), root);
     let pass = shared_dag_dp_pass(
-        Frozen::new(egraph.as_frozen(), root).problem(),
+        frozen.problem(),
         &mut Dp::production(costs, shape),
         usize::MAX,
     );
@@ -1670,10 +1677,7 @@ pub(crate) fn extract_dag_shared_arm<C: CostFunction>(
         .outcome
         .expect("an unbounded shared pass cannot run out of budget");
     let term = costed(
-        Rooted {
-            egraph: egraph.as_frozen(),
-            root,
-        },
+        frozen.problem(),
         choices,
         CostScale::Dag,
         &Pricing { costs, shape },
@@ -1691,7 +1695,7 @@ pub(crate) fn extract_dag_shared_arm<C: CostFunction>(
 /// the DP's claim and the returned term's price are separate numbers (#1111),
 /// and this fold is what keeps them from being confused.
 fn costed<C: CostFunction>(
-    at: Rooted<'_>,
+    at: Problem<'_>,
     dp: DpOutcome,
     scale: CostScale,
     pricing: &Pricing<'_, C>,
@@ -1706,15 +1710,15 @@ fn costed<C: CostFunction>(
     // is the other's differential test on every extraction any test performs.
     debug_assert_eq!(
         Ok(&selection),
-        Selection::of_map(at.egraph, at.root, &choices).as_ref(),
+        Selection::of_map(at.egraph(), at.root(), &choices).as_ref(),
         "the selection a settlement made and the one its settled map names are different terms"
     );
-    let cost = selection.price(at.egraph, pricing);
+    let cost = selection.price_over(at, pricing);
     let audit = ClaimAudit {
         claimed: root_cost,
         scale,
     };
-    // The DP minimizes `claimed`; the caller pays `cost`. `settle_in_cost_order`
+    // The DP minimizes `claimed`; the caller pays `cost`. `fold_components`
     // settles a class strictly after the children of the candidate it settles
     // on, so nothing rewrites a pick and every reach set is final before its
     // parent reads it — they are the same term, so they must be the same
@@ -1809,8 +1813,8 @@ fn weighted_own<C: CostFunction>(costs: &C, node: &ENode, weight: u64) -> usize 
 ///
 /// An `If(m, a, b)` compiles to one shape: its mask, each arm's own block
 /// under a guard that skips it when no lane selects it, and the select
-/// (docs/language/2026-10-15-kernels-evaluate-kernels.md §1). How often `m` is
-/// true is unknown and nothing estimates it, so the arms are **averaged**:
+/// (docs/language/2026-10-15-kernels-evaluate-kernels.md §1). A known
+/// guard pays the active arm in full. Otherwise the arms are averaged:
 /// `cost(m) + (cost(a) + cost(b)) / 2`, rounded half up. Average, not max:
 /// with no information it is the unbiased guess, and max would push
 /// extraction away from `If` toward computing both arms. The select itself
@@ -1819,6 +1823,7 @@ fn weighted_own<C: CostFunction>(costs: &C, node: &ENode, weight: u64) -> usize 
 fn below(
     costs: &impl CostFunction,
     node: &ENode,
+    demand: Demand,
     mut operand: impl Iterator<Item = usize>,
 ) -> usize {
     match node {
@@ -1835,7 +1840,11 @@ fn below(
             let mask = operand.next().expect("an If has a mask");
             let if_true = operand.next().expect("an If has a true arm");
             let if_false = operand.next().expect("an If has a false arm");
-            let arms = if_arms_price(if_true, if_false);
+            let arms = match demand {
+                Demand::Then => if_true,
+                Demand::Else => if_false,
+                Demand::Either => if_arms_price(if_true, if_false),
+            };
             mask.saturating_add(arms)
         }
         _ => operand.fold(0usize, usize::saturating_add),
@@ -1848,7 +1857,7 @@ fn below(
 enum Scoped {
     Plain,
     Fold { trips: u64 },
-    If,
+    If(Demand),
 }
 
 /// What an `If`'s two arm scopes cost together: their average, rounded half
@@ -1990,9 +1999,8 @@ impl StageRecorder for () {
     fn settled(&mut self, _: EClassId, _: usize) {}
 }
 
-/// A class is settled when its cheapest **admissible** candidate has every
-/// child settled — Knuth's AND-OR generalisation of Dijkstra, and the
-/// denotation both DP passes below compute.
+/// Both pricing passes fold the same component DAG. Only mutually
+/// recursive alternatives need a local cost-ordered worklist.
 ///
 /// The passes used to walk one DFS post-order, which cannot express that. A
 /// class whose child was still on the stack got priced at a sentinel and was
@@ -2004,17 +2012,9 @@ impl StageRecorder for () {
 /// shaders, were decided that way; the sentinel is gone with the traversal
 /// that needed it.
 ///
-/// Settling in cost order is exact whenever a candidate costs at least as
-/// much as each of its children: the shared pass prices the union of its
-/// children's reach sets, a superset of each of them, and the tree pass adds
-/// its children's costs to a non-negative own cost — except at an `If`,
-/// whose arms it averages ([`below`]), so an `If` can be priced below an arm
-/// that settles after its class does. The class keeps the choice it settled
-/// on; the term stays well-founded, and the extraction there is a floor, not
-/// an optimum. A candidate that mentions its own class is never admissible, and a
-/// class none of whose candidates ever becomes admissible is one no
-/// well-founded term reaches — [`settle_in_cost_order`] refuses to return
-/// with the root in that state rather than inventing a choice for it.
+/// Inside a component the queue seeds an acyclic choice map. A late
+/// conditional can be cheaper than an arm. Revisit choices to a local
+/// fixed point before exposing the component to its consumers.
 trait Settling {
     /// Price `candidate`, whose e-node is `node`. Every child class is
     /// settled, and none of them is the candidate's own.
@@ -2034,11 +2034,8 @@ trait Settling {
 /// Carried to [`Settling::settle`] rather than recomputed there. Both are
 /// functions of the node, the cost function and the shape, which are fixed
 /// for the pass, and of the variances chosen for the candidate's children.
-/// Those are written when a child settles, which is before the candidate is
-/// priced (it waits on every child), and never again, since a class settles
-/// once. A class's own entry is not read at all: a candidate naming its own
-/// class waits on a child that settles only after the class does, so it is
-/// never priced.
+/// A changed witness reprices its selected readers in dependency order.
+/// Direct self-references can never supply a finite witness.
 #[derive(Clone, Copy)]
 struct Priced {
     /// The candidate's DP cost.
@@ -2075,7 +2072,7 @@ impl<'a, S: Settling> Settlement<'a, S> {
         Self {
             problem,
             pricer,
-            waiting: graph.child_counts(),
+            waiting: alloc::vec![0; graph.slot_count()],
             best: graph.table(None),
             heap: BinaryHeap::new(),
         }
@@ -2107,65 +2104,62 @@ impl<'a, S: Settling> Settlement<'a, S> {
 
     fn run(mut self) -> Option<DpOutcome> {
         let (egraph, graph) = (self.problem.egraph(), self.problem.graph());
-        let mut settled = graph.table(false);
-        let mut choice: Vec<Option<usize>> = alloc::vec![None; egraph.num_classes()];
+        let mut pending = graph.table(false);
+        let mut choice = alloc::vec![None; egraph.num_classes()];
 
-        for live in graph.lives() {
-            for candidate in graph.candidates(live) {
-                if self.waiting[graph.slot(candidate)] == 0 {
-                    self.relax(candidate);
+        let mut order = Vec::new();
+        for component in graph.components() {
+            order.clear();
+            for &live in component {
+                pending[live] = true;
+            }
+            for &live in component {
+                for candidate in graph.candidates(live) {
+                    let count = graph
+                        .children(candidate)
+                        .iter()
+                        .filter(|child| pending[child.live])
+                        .count();
+                    self.waiting[graph.slot(candidate)] = count;
+                    if count == 0 {
+                        self.relax(candidate);
+                    }
                 }
             }
-        }
-
-        while let Some(Reverse((cost, _, live))) = self.heap.pop() {
-            if settled[live] {
-                continue;
-            }
-            let (priced, incumbent) =
-                self.best[live].expect("a class in the heap has been priced at least once");
-            if priced.cost != cost {
-                // A superseded entry: the class has since been priced cheaper,
-                // and that entry is still in the heap.
-                continue;
-            }
-            let chosen = graph
-                .candidate(live, incumbent)
-                .expect("a priced candidate is one of its class's e-nodes");
-            if !self.pricer.settle(chosen, priced) {
-                return None;
-            }
-            settled[live] = true;
-            choice[chosen.class().index()] = Some(incumbent);
-
-            for parent in graph.parents(live) {
-                if settled[parent.live()] {
+            while let Some(Reverse((cost, _, live))) = self.heap.pop() {
+                if !pending[live] {
                     continue;
                 }
-                let w = &mut self.waiting[graph.slot(parent)];
-                assert!(
-                    *w != 0,
-                    "settle_in_cost_order: candidate {} of e-class {} was decremented past its \
-                     child count — the parent index and the child counts disagree",
-                    parent.idx(),
-                    parent.class().0
-                );
-                *w -= 1;
-                if *w == 0 {
-                    self.relax(parent);
+                let (priced, idx) = self.best[live].expect("queued class has a price");
+                if priced.cost != cost {
+                    continue;
+                }
+                let chosen = graph.candidate(live, idx).expect("priced candidate exists");
+                if !self.pricer.settle(chosen, priced) {
+                    return None;
+                }
+                pending[live] = false;
+                order.push(live);
+                for parent in graph.parents(live).filter(|p| pending[p.live()]) {
+                    let remaining = &mut self.waiting[graph.slot(parent)];
+                    *remaining = remaining.checked_sub(1).expect("duplicate parent edge");
+                    if *remaining == 0 {
+                        self.relax(parent);
+                    }
                 }
             }
+            assert!(
+                component.iter().all(|&live| !pending[live]),
+                "component {component:?} has no well-founded extraction"
+            );
+            if component.len() > 1 {
+                self.converge(&mut order, &mut pending)?;
+            }
+            for &live in component {
+                choice[graph.class(live).index()] = Some(self.best[live].expect("settled class").1);
+            }
         }
-
-        let root = graph.root_live();
-        assert!(
-            settled[root],
-            "settle_in_cost_order: root e-class {} has no well-founded term — every candidate of \
-             every class it reaches sits behind a cycle, which is structural corruption rather than \
-             a rewrite outcome",
-            graph.root().0
-        );
-        let root_cost = self.best[root]
+        let root_cost = self.best[graph.root_live()]
             .expect("a settled class has been priced")
             .0
             .cost;
@@ -2178,7 +2172,7 @@ impl<'a, S: Settling> Settlement<'a, S> {
     }
 }
 
-/// Settle every live class in increasing cost order, or abandon.
+/// Fold dependencies before consumers, settling each component locally.
 ///
 /// `None` is [`Settling::settle`] asking to stop — the shared pass over its
 /// memory budget. Otherwise every class some well-founded term reaches has a
@@ -2193,7 +2187,7 @@ impl<'a, S: Settling> Settlement<'a, S> {
 /// The [`DpOutcome`] carries the root's settled cost beside the map: that is
 /// the value this driver *minimized*, and it is the only number that can be
 /// checked against the price of the term the map names.
-fn settle_in_cost_order<S: Settling>(problem: Problem<'_>, pricer: &mut S) -> Option<DpOutcome> {
+fn fold_components<S: Settling>(problem: Problem<'_>, pricer: &mut S) -> Option<DpOutcome> {
     Settlement::new(problem, pricer).run()
 }
 
@@ -2229,8 +2223,7 @@ pub(crate) fn tree_dp_pass<C: CostFunction, T: TieBreak, R: StageRecorder>(
         var: alloc::vec![Variance::CONST; problem.egraph().num_classes()],
         chosen: alloc::vec![None; problem.egraph().num_classes()],
     };
-    settle_in_cost_order(problem, &mut pricer)
-        .expect("the tree pass has no budget and never abandons")
+    fold_components(problem, &mut pricer).expect("the tree pass has no budget and never abandons")
 }
 
 /// [`tree_dp_pass`]'s pricing: a candidate costs its own weighted cost plus
@@ -2279,7 +2272,12 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder> Settling for TreePricer<'_,
                         .expect("an operand's class is in its candidate's row");
                     self.cost[child.live].expect("a priced candidate's children are settled")
                 });
-                own.saturating_add(below(self.dp.costs, form, settled))
+                own.saturating_add(below(
+                    self.dp.costs,
+                    form,
+                    graph.demand(graph.node_id(candidate)),
+                    settled,
+                ))
             }
         };
         self.dp
@@ -2362,7 +2360,7 @@ pub(crate) fn shared_dag_dp_pass<C: CostFunction, T: TieBreak, R: StageRecorder>
             budget,
         },
     };
-    let outcome = settle_in_cost_order(problem, &mut pricer);
+    let outcome = fold_components(problem, &mut pricer);
     SharedPassOutcome {
         outcome,
         stats: SharedPassStats {
@@ -2625,7 +2623,10 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder> SharedPricer<'_, '_, C, T, 
         let [mask, if_true, if_false] = children.as_ref() else {
             unreachable!("an If has a mask and two arms")
         };
-        Some([live_of(*mask), live_of(*if_true), live_of(*if_false)])
+        let (yes, no) = graph
+            .demand(graph.node_id(candidate))
+            .arms(*if_true, *if_false);
+        Some([live_of(*mask), live_of(yes), live_of(no)])
     }
 
     /// The distinct row entries of `classes`, in first-occurrence order.
@@ -2713,6 +2714,13 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder> Settling for SharedPricer<'
                     .grown(&self.sets.scratch, self.sets.words)
             }
         };
+        if let Some(old) = self.sets.reach[me].take() {
+            self.sets.bytes = self
+                .sets
+                .bytes
+                .checked_sub(old.bytes())
+                .expect("replaced reach was counted");
+        }
         self.sets.bytes = self.sets.bytes.saturating_add(set.bytes());
         if self.sets.bytes > self.sets.budget {
             return false;
@@ -3624,14 +3632,9 @@ mod tests {
         })
     }
 
-    /// **Settlement order is pinned, not only compared.** Equal-cost classes
-    /// settle in `EClassId` order and, under `Insertion`, the settle order is
-    /// what picks the incumbent, so a change to how the passes are set up
-    /// (their live set, candidate rows, parent index) that reorders
-    /// settlement moves a choice on a tie-dense graph without moving any
-    /// cost. Every other test here compares two paths that share that setup,
-    /// so they move together; these digests were taken before the setup was
-    /// lifted into [`AndOrGraph`] and do not.
+    /// Pin the choice maps independently of the other tests that use the
+    /// same graph construction. Candidate order breaks ties within an
+    /// acyclic class. Within a cycle readiness can also break ties.
     ///
     /// One digest per (graph, shape) and per arm: the tree arm, the shared
     /// arm, and the arm production returns.
@@ -3662,19 +3665,17 @@ mod tests {
         }
     }
 
-    /// Recorded at the commit before the passes shared an [`AndOrGraph`].
-    /// The third row's tree and production digests were re-recorded when
-    /// the tree objective began averaging an `If`'s arms ([`below`]): on
-    /// that graph the tree arm then settles on the term the shared arm
-    /// already chose, so the two arms agree and production returns it.
+    /// Component order changed only the two point tree maps. Their tree
+    /// prices tied the old maps and their DAG prices rose from 308 to 332
+    /// and 1238 to 1350. The shared and production choices stayed identical.
     const SETTLEMENT_DIGESTS: [[u64; 3]; 3] = [
         [
-            0x0126_79f9_2714_6ff2,
+            0x32e6_4c2f_fb75_a8d2,
             0xf9c8_412f_a72c_3fe0,
             0xf9c8_412f_a72c_3fe0,
         ],
         [
-            0xf9d6_e836_a077_a4e6,
+            0xb1cc_66c6_63ad_67a6,
             0xf9d6_e836_a077_a4e6,
             0xf9d6_e836_a077_a4e6,
         ],
@@ -5316,3 +5317,6 @@ mod tests {
         assert_eq!(audit.claimed, audit.scale.of(dag.cost()));
     }
 }
+
+#[cfg(test)]
+mod demand_tests;

@@ -6,9 +6,9 @@ mod applications;
 use super::{Frozen, Job, Run, runtime_optimizer, saturated_for};
 use crate::egraph::CostModel;
 pub(super) use applications::frame;
-pub use applications::{ApplicationPlan, applications};
+pub use applications::{ApplicationPlan, Bake, applications, repeated};
 use pixelflow_ir::{
-    ExprArena, ExprData, ExprId, ExprNode, LatticeShape, Lit, OpKind, Term,
+    ExprArena, ExprData, ExprId, ExprNode, LatticeShape, Lit, Node, OpKind, Term,
     arena::{UniformDecl, UniformIdentity},
     variance,
 };
@@ -28,15 +28,15 @@ pub struct TilePlan {
     pub cost: u128,
 }
 
-// Fold binders and differentiation require the unit walk before
-// pointwise search can substitute any coordinates.
+// Tiled traversal still requires a pointwise expression.
 fn pointwise(term: Term<'_>) -> bool {
-    let flat = |t: Term<'_>| {
-        t.node().descendants().all(|n| {
-            !matches!(*n.get(), ExprData::Reduce(_))
-                && !(matches!(*n.get(), ExprData::Op(OpKind::Dwrt)) && n.child_count() == 2)
-        })
-    };
+    linked_all(term, |n| {
+        !matches!(*n, ExprData::Reduce(_) | ExprData::Op(OpKind::Dwrt))
+    })
+}
+
+fn linked_all(term: Term<'_>, predicate: impl Fn(Node<'_, ExprData>) -> bool) -> bool {
+    let flat = |t: Term<'_>| t.node().descendants().all(&predicate);
     if !term.node().names_a_kernel() {
         return flat(term);
     }
