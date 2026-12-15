@@ -976,10 +976,10 @@ mod tests {
     /// forward pass does.
     fn rooted_agrees_with_forward(arena: &ExprArena) -> bool {
         let forward = table(arena.dag());
-        (0..arena.len()).all(|i| {
-            let id = ExprId(i as u32);
-            variance_from(arena, id) == forward[arena.at(id)]
-        })
+        arena
+            .dag()
+            .iter()
+            .all(|n| variance_from(arena, arena.id_of(n)) == forward[n])
     }
 
     /// Whether the rooted walk gives, at every node of `dag`, what its forward
