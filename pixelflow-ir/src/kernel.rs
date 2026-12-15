@@ -147,7 +147,7 @@ struct KernelData {
     signature: std::sync::OnceLock<alloc::boxed::Box<LinkSignature>>,
     rooted: Rooted<ExprData>,
     env: Environment,
-    legacy: (ExprArena, ExprId),
+    legacy: ArenaForm,
     /// Tabulations this kernel carries, by the [`BufferIdentity`] each was
     /// seeded under — the data travelling with the value, so a consumer
     /// never carries a binding beside the kernel that needs it
@@ -157,6 +157,49 @@ struct KernelData {
     /// merges two of these by cloning the `Arc` — a refcount bump, never a
     /// deep copy.
     buffers: BTreeMap<BufferIdentity, Arc<[f32]>>,
+}
+
+/// The `(ExprArena, ExprId)` form of a kernel, for [`Kernel::parts`].
+///
+/// Composition builds a kernel's DAG only; the arena is a second spelling of
+/// the same term that only `parts`' readers want, so it is built on the first
+/// demand rather than at every combinator — a scene composed a node at a time
+/// was converting its whole graph once per node. Building on demand through
+/// `&self` needs a lock, which `core` lacks, so a `no_std` build has no cell
+/// and builds the arena with the kernel, as every build once did.
+#[cfg(feature = "std")]
+struct ArenaForm(std::sync::OnceLock<(ExprArena, ExprId)>);
+#[cfg(not(feature = "std"))]
+struct ArenaForm((ExprArena, ExprId));
+
+#[cfg(feature = "std")]
+impl ArenaForm {
+    fn pending(_rooted: &Rooted<ExprData>, _env: &Environment) -> Self {
+        Self(std::sync::OnceLock::new())
+    }
+
+    fn built(arena: ExprArena, root: ExprId) -> Self {
+        Self(std::sync::OnceLock::from((arena, root)))
+    }
+
+    fn get(&self, rooted: &Rooted<ExprData>, env: &Environment) -> &(ExprArena, ExprId) {
+        self.0.get_or_init(|| to_arena(rooted.entry(), env))
+    }
+}
+
+#[cfg(not(feature = "std"))]
+impl ArenaForm {
+    fn pending(rooted: &Rooted<ExprData>, env: &Environment) -> Self {
+        Self(to_arena(rooted.entry(), env))
+    }
+
+    fn built(arena: ExprArena, root: ExprId) -> Self {
+        Self((arena, root))
+    }
+
+    fn get(&self, _rooted: &Rooted<ExprData>, _env: &Environment) -> &(ExprArena, ExprId) {
+        &self.0
+    }
 }
 
 /// Merge `other`'s tabulations into `base`. An identity new to `base` is
@@ -273,7 +316,7 @@ impl Kernel {
         env: Environment,
         buffers: BTreeMap<BufferIdentity, Arc<[f32]>>,
     ) -> Self {
-        let legacy = to_arena(rooted.entry(), &env);
+        let legacy = ArenaForm::pending(&rooted, &env);
         Self {
             inner: Arc::new(KernelData {
                 #[cfg(feature = "std")]
@@ -427,7 +470,7 @@ impl Kernel {
                 signature: std::sync::OnceLock::new(),
                 rooted,
                 env,
-                legacy: (arena, root),
+                legacy: ArenaForm::built(arena, root),
                 buffers,
             }),
         }
@@ -1212,7 +1255,9 @@ impl Kernel {
     /// of the composition surface; consumers use the methods above.
     #[must_use]
     pub fn parts(&self) -> (&ExprArena, ExprId) {
-        (&self.inner.legacy.0, self.inner.legacy.1)
+        let data = &*self.inner;
+        let (arena, root) = data.legacy.get(&data.rooted, &data.env);
+        (arena, *root)
     }
 
     /// The link depends only on the immutable term and its named bodies.
@@ -2408,5 +2453,28 @@ mod tests {
         );
         let (arena, root) = k.parts();
         assert_eq!(arena.known_range(root).expect("literals").range(), 0..3);
+    }
+
+    /// Composition builds the DAG and nothing else: the arena form is built
+    /// the first time `parts` is asked for it, and once. A combinator that
+    /// built it eagerly made a scene composed a node at a time convert its
+    /// whole graph per node: 10.8 s of a 15.9 s scene build.
+    #[cfg(feature = "std")]
+    #[test]
+    fn composing_does_not_build_the_arena_form() {
+        let leaf = Kernel::x().mul(&Kernel::y());
+        let composed = leaf.add(&Kernel::constant(1.0)).sqrt().select(&leaf, 0.0);
+        for k in [&leaf, &composed] {
+            assert!(
+                k.inner.legacy.0.get().is_none(),
+                "composition built the arena form"
+            );
+        }
+        let first: *const ExprArena = composed.parts().0;
+        assert!(composed.inner.legacy.0.get().is_some());
+        assert!(
+            core::ptr::eq(first, composed.parts().0),
+            "the arena form is built once"
+        );
     }
 }
