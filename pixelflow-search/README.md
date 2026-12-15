@@ -1,159 +1,116 @@
-# pixelflow-search
+# PixelFlow Search
 
-`pixelflow-search` is PixelFlow's arena-native algebraic optimization research crate. Its
-implemented core builds an e-graph from `pixelflow-ir::ExprArena`, applies rewrite rules under
-explicit budgets, records rule provenance, and extracts an equivalent arena with a pluggable
-cost function.
+PixelFlow can choose different ways to evaluate the same field on a row,
+a frame or a tile. This crate explores equivalent expressions and estimates
+their cost. The [macro frontend](../pixelflow-compiler/README.md) and the
+[runtime compiler](src/runtime.rs) both use it.
 
-Learned rule guidance (the saturation Guide) is an experiment with decision gates—not the
-default optimizer and not a completed training product. A learned extraction cost model was
-tried and tied the static table on schedule-free kernels (see below); the static latency prior
-is the extraction policy, and the learned model's seam (`Reranker`) is kept for a future
-schedule-cost residual.
+**Saturation** groups equivalent expressions in an e-graph. **Extraction**
+chooses a program from those alternatives for the requested lattice.
+The compiler can reuse the graph when the dimensions change.
 
-## Status at a glance
+## Saturate once, extract twice
 
-| Capability | Status |
-|---|---|
-| Arena ↔ e-graph conversion | Implemented |
-| Algebraic, transcendental, fusion, and derivative rewrites | Implemented and tested for soundness |
-| Time/class/iteration-bounded saturation | Implemented |
-| Static latency-prior extraction | Implemented; compiler default |
-| DAG-aware extraction and arena reconstruction | Implemented |
-| Rule-application provenance and hindsight labels | Implemented |
-| Learned (NNUE) extraction cost model | Shape deleted 2026-09 (tied the table on schedule-free kernels); `Reranker` seam kept, denotation in `docs/compiler/2026-09-01-schedule-cost-model-denotation.md` |
-| Trained provenance guide for choosing rewrites | Research plan; thesis experiment not yet completed |
-| Beam/lookahead search over rewrite applications | Conditional future work |
+This example uses the optimizer API directly. A shader author normally
+uses [`Lattice::bake` or `Lattice::compile`](../pixelflow-core/README.md).
 
-The obsolete critic/REINFORCE dual-head architecture is retained in historical documents for
-rationale, but it is not the live training path. See
-[`guided-saturation-redesign.md`](../docs/compiler/2026-07-07-guided-saturation-redesign.md).
+```rust
+use pixelflow_ir::{ExprArena, LatticeShape, OpKind};
+use pixelflow_search::egraph::{Optimizer, Vocabulary, insert};
+
+fn main() {
+    let mut arena = ExprArena::new();
+    let y = arena.push_var(1);
+    let root = arena.push_unary(OpKind::Sqrt, y);
+
+    let mut optimizer = Optimizer::production();
+    let mut graph = optimizer.egraph();
+    let class = insert(&arena, root, &mut graph, Vocabulary::Runtime)
+        .expect("the runtime vocabulary supports square roots");
+    let stats = optimizer.saturate_term(&mut graph);
+
+    let price = |extent| {
+        let selected = Optimizer::production()
+            .for_lattice(LatticeShape::new(extent))
+            .extract(&graph, class, stats.clone());
+        let (program, output) = selected.to_arena(&graph, class);
+        assert_eq!(program.kind(output), OpKind::Sqrt);
+        selected.cost.dag
+    };
+
+    assert_eq!(price([32, 1]), price([1920, 1]));
+    assert!(price([1920, 1080]) > price([1920, 1]));
+}
+```
+
+On a row-major traversal `sqrt(Y)` depends only on the row. Making the row
+wider leaves the estimated work unchanged. Adding rows increases it.
+For a single extraction, `Optimizer::run` combines the two steps.
 
 ## Deterministic optimization path
 
-```text
-ExprArena
-   │
-   ▼
-insert (into an Optimizer's EGraph, which carries its rule set)
-   │
-   ▼
-budgeted rewrite saturation
-   │
-   ▼
-settlement in cost order under a CostModel
-   │
-   ▼
-Optimized::to_arena
-```
+1. `Optimizer::production().egraph()` creates a graph with production rules.
+   A bare `EGraph::new()` starts without rules.
+2. The inserted term's size determines budgets for iterations, e-classes
+   and rule applications. Saturation can stop before a fixpoint. A separate
+   wall-clock safety ceiling panics if exceeded. It never picks the result.
+3. The [extractor](src/egraph/extract.rs) compares a tree candidate and a
+   sharing-aware candidate under a common DAG cost. If the sharing pass
+   exceeds its memory budget, the tree candidate remains available.
+4. `Optimized::to_arena` rebuilds the chosen program. The runtime links
+   it to the caller's buffers and uniforms before code generation.
 
-`EGraph::new()` deliberately contains no rules. `Optimizer::egraph()` returns an e-graph that
-carries the optimizer's rule set — `RuleSet::production()` for `Optimizer::production()` — so a
-test or compiler phase that wants to constrain the algebra supplies its own `RuleSet` with
-`Optimizer::rules`.
-
-```rust
-use pixelflow_ir::{ExprArena, OpKind};
-use pixelflow_search::egraph::{CostModel, Optimizer, Vocabulary, insert};
-
-let mut arena = ExprArena::new();
-let x = arena.push_var(0);
-let zero = arena.push_const(0.0);
-let root = arena.push_binary(OpKind::Add, x, zero);
-
-let mut optimizer = Optimizer::production();
-let mut egraph = optimizer.egraph();
-let root_class = insert(&arena, root, &mut egraph, Vocabulary::Runtime)
-    .expect("every node of this term is modelled");
-let optimized = optimizer.run(&mut egraph, root_class);
-let (extracted, extracted_root) = optimized.to_arena(&egraph, root_class);
-
-assert!(extracted.node_count_subtree(extracted_root) > 0);
-assert!(optimized.cost.tree <= CostModel::default().cost(OpKind::Add));
-```
-
-`Optimizer::run` is the production entry point: it sizes the iteration, e-class, and rule
-application budget from the class count the term inserted to, so a three-node expression is not
-given a budget meant for a hundred-node one, and it extracts what it saturated.
-`Optimizer::saturate_term` and `Optimizer::extract` are its two halves, for a caller that saturates once and extracts at
-several lattice shapes (`Optimizer::for_lattice`).
-
-`Saturation::saturate_with_limits()` is the way to pin an exact stopping policy rather than inherit
-the size-tiered one, for tests and experiments. Those call sites spell the budget as
-`SaturationConfig::compatibility(rounds)` instead of repeating literals; to read a term back
-out of such a graph, use `Optimizer::extract` and `Optimized::to_arena`.
+The [runtime cache](src/runtime.rs) keys a frozen graph by canonical
+structure and saturation configuration. The [CPU code cache](../pixelflow-codegen/src/jit_cache.rs)
+also includes the extent. A resize can reuse saturation while requiring
+new native code.
 
 ## Cost model
 
-`CostFunction` is the extraction interface. The standard `CostModel` is an O(1) table indexed
-by `OpKind`, with optional depth penalties.
+Production uses `CostModel::latency_prior()`, a static table of estimated
+operation costs. Extraction weights them by the number of evaluations given
+the [dependencies of each expression](../pixelflow-ir/src/variance.rs).
+The macro tier uses point pricing before the extent is known. The runtime
+can price a whole traversal. `cost.tree` charges a shared child at each use.
+`cost.dag` charges each distinct selected class once, with its evaluation
+weight. These estimates provide neither a timing guarantee nor a proof of
+global optimality.
 
-`CostModel::default()` and `CostModel::latency_prior()` use the same handcrafted per-operation
-latency prior. This is the compiler's normal extraction policy. The values are estimates, not
-portable benchmark results; calibration and learned alternatives belong to the research
-tooling.
+For eligible pointwise [kernel applications](src/runtime/tiles/applications.rs),
+a named call competes with its inlined expansion. Pricing uses the caller's
+actual arguments. A retained body is linked before execution, so retaining
+a call during search need not entail a per-pixel function call.
 
-Both compiler tiers (the `kernel!` macros and runtime-built kernels) choose the policy through
-one seam, `egraph::env_extraction_policy()`, which returns the latency prior. A learned
-extraction head sat behind that seam from 2026-07 to 2026-09 and was closed as an honest
-negative — the static table tied it and every lever made it worse (the workshop paper on
-branch `claude/workshop-writeup`, PR #1072, closed without merging — not in this tree; see
-[`docs/compiler/2026-09-01-schedule-cost-model-denotation.md`](../docs/compiler/2026-09-01-schedule-cost-model-denotation.md)
-for the citations and numbers in-repo). It is deleted, not disabled.
+## Pixel traversal
 
-Extraction selects an expression from an already-built e-graph. It should not be confused
-with a learned policy that decides which rewrite applications to admit during saturation.
+Both CPU and Metal request [schedule alternatives](src/runtime/tiles.rs)
+for packed pixel fields. For instance, the compiler can recognize
+`floor(X / 10)` and `floor(Y / 16)` as cell indices and try a 10×16 tile.
+It verifies each quotient over the pixel centers of its axis and requires
+complete tiles. Tile-specific facts stay out of the shared e-graph.
 
-## Provenance and labels
+Each backend implements `PixelCost` to price the frame and supported tiles.
+A tie keeps the frame. The CPU can move cell reads outside the inner pixel
+loops. Metal can group rows within a proven Y partition. The
+[architecture map](../docs/MASTER_PLAN.md#extracting-alternative-traversals)
+covers the measurements and the limits of each model.
 
-The e-graph records three append-only kinds of evidence:
+## Provenance and research
 
-- the origin of each stable e-node identity;
-- each rule application and the nodes it matched or created;
-- union events between e-classes.
-
-After extraction, `EpisodeLabels` walks the winning derivation and labels applications as
-load-bearing or unused for that episode. `run_episode` packages saturation, static extraction,
-and hindsight labeling for a supplied rule set.
-
-This machinery supports rule audits today. Its proposed use as supervised training data for a
-Guide remains research; provenance itself does not prove that a trained guide improves the
-optimizer.
-
-Run the checked-in report over its small illustrative corpus:
+The optional `provenance-journal` feature records node origins, applications
+and class merges. `EpisodeLabels` traces the selected derivation to label
+the applications it used. Run the report on a small illustrative corpus
+from the workspace root.
 
 ```bash
 cargo run --release -p pixelflow-search --example rule_report
 ```
 
-The report is corpus-conditioned. Do not generalize rule rankings from its five example
-kernels to production workloads without a representative corpus.
-
-## Guided-saturation research
-
-The current research question is whether a learned rule filter can keep a large rewrite
-library inside a fixed budget while preserving the extraction quality of smaller full
-saturation. The plan deliberately separates stages:
-
-1. Provenance and hindsight labels — landed.
-2. Static latency-prior baseline — landed and default.
-3. Greedy guide trained from provenance — not yet validated.
-4. Lookahead search — considered only if the greedy experiment exposes missed enabling chains.
-
-Each stage has a stop condition. The repository does not claim that guided saturation, an
-AlphaZero-like loop, or a learned cost model has beaten the static baseline.
-
-## Modules
-
-| Module | Purpose |
-|---|---|
-| `egraph` | Graph, rewrites, saturation, extraction, provenance, and labeling |
-| `math` | Algebraic, calculus, parity, exponential, and trigonometric rewrite families |
-| `nnue` | Op embeddings, the typed edge stream, the saturation Guide, and the backward expression generator |
-
-Training corpora, JIT measurement, and extraction comparisons live in `pixelflow-pipeline`
-rather than in this crate. Commands documented here are limited to targets that currently
-exist; older `pixelflow-compiler` training examples were removed with the superseded RL path.
+A [saturation guide](src/nnue/guide/mod.rs) studies which rewrites to admit.
+A `Reranker` instead scores candidate extractions. Both are research
+interfaces. The production optimizer uses the deterministic rule sweep and
+static prior. See the [research overview](../docs/MASTER_PLAN.md#three-different-jobs-for-learning)
+and [measurement tools](../pixelflow-pipeline/).
 
 ## Test
 
@@ -161,16 +118,8 @@ exist; older `pixelflow-compiler` training examples were removed with the supers
 cargo test -p pixelflow-search
 ```
 
-Rewrite-soundness tests evaluate both sides through the IR's reference semantics. Optimization
-results and benchmark reports remain point-in-time evidence, not compatibility guarantees.
-
-## Related documents
-
-- [`guided-saturation-redesign.md`](../docs/compiler/2026-07-07-guided-saturation-redesign.md) —
-  current research plan and decision gates
-- [`docs/results/`](../docs/results/) — rule and extraction experiment reports
-- [`EGRAPH_OPTIMIZATION_ARCHITECTURE.md`](../docs/archive/notes/EGRAPH_OPTIMIZATION_ARCHITECTURE.md) —
-  superseded critic/REINFORCE architecture, retained for history
+See [budget determinism](tests/production_budget_determinism.rs) and
+[ceiling behavior](tests/saturation_ceiling_env.rs) for the corresponding tests.
 
 ## License
 

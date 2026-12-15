@@ -40,14 +40,13 @@ fn bake(k: &Kernel) -> f32 {
     Lattice::eval_at(k, AT.0, AT.1)
 }
 
-/// Whether two kernels are one program: the same canonical key, what the
-/// JIT cache keys on.
+/// Compare the canonical expressions after linking call boundaries.
 fn assert_same_program(written: &Kernel, built: &Kernel) {
-    let (written_arena, written_root) = written.parts();
-    let (built_arena, built_root) = built.parts();
+    let (written_arena, written_root) = written.linked_parts();
+    let (built_arena, built_root) = built.linked_parts();
     assert_eq!(
-        canonical(written_arena, written_root).key,
-        canonical(built_arena, built_root).key,
+        canonical(&written_arena, written_root).key,
+        canonical(&built_arena, built_root).key,
         "written: {}\nbuilt:   {}",
         written_arena.display(written_root),
         built_arena.display(built_root),

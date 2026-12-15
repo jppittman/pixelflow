@@ -64,6 +64,8 @@ const LOG_FRAME_INTERVAL: u64 = 60;
 pub(crate) enum CoordinatorData {
     /// A new kernel from the app. Keep-latest — see [`RenderCoordinator::submit`].
     Submit(Scene),
+    /// A response bound to a particular drawable.
+    SubmitFor(crate::display::messages::Generation, Scene),
     /// The driver granted the buffer this coordinator asked for.
     Granted(Window),
     /// The driver replaced its pool. Retire incompatible loans.
@@ -76,6 +78,7 @@ pub(crate) enum CoordinatorData {
 impl std::fmt::Debug for CoordinatorData {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::SubmitFor(g, _) => f.debug_tuple("SubmitFor").field(g).finish(),
             Self::Submit(_) => f.write_str("Submit(<scene>)"),
             Self::Granted(window) => f.debug_tuple("Granted").field(window).finish(),
             Self::Resized(extent) => f.debug_tuple("Resized").field(extent).finish(),
@@ -194,6 +197,7 @@ impl CoordinatorCore {
     fn data(&mut self, data: CoordinatorData) -> Result<CoordinatorOut, HandlerError> {
         let mut out = CoordinatorOut::default();
         let step = match data {
+            CoordinatorData::SubmitFor(g, scene) => self.render.submit_for(Some(g), scene),
             CoordinatorData::Submit(scene) => self.render.submit(scene),
             CoordinatorData::Granted(window) => self.render.granted(window),
             CoordinatorData::Resized(extent) => self.render.resized(extent),

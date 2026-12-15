@@ -200,14 +200,45 @@ impl Plan<'_> {
             let (arena, root) = sample.parts();
             replacements.push((c.id, out.splice(arena, root)));
         }
+        self.keep_applications(&mut out, &mut replacements);
         let root = out.splice_replacing(&self.arena, self.root, &replacements);
         carry(carry(Kernel::from_parts(out, root), self.field), &table)
+    }
+    // Discovery sees through applications. Restore the original call wherever
+    // doing so cannot reintroduce a subtree replaced by a plane read.
+    fn keep_applications(&self, out: &mut ExprArena, cuts: &mut Vec<(ExprId, ExprId)>) {
+        let (source, _) = self.field.parts();
+        if !source.names_a_kernel() {
+            return;
+        }
+        let mut crosses = vec![false; self.arena.len()];
+        for &(id, _) in cuts.iter() {
+            crosses[id.0 as usize] = true;
+        }
+        for (id, _) in self.arena.nodes() {
+            crosses[id.0 as usize] |= self.arena.children(id).any(|c| crosses[c.0 as usize]);
+        }
+        let mut index = self.arena.clone();
+        let mut expanded = source.clone();
+        for (id, n) in source.nodes() {
+            if !matches!(n, ExprNode::Apply(..) | ExprNode::Ref(_)) {
+                continue;
+            }
+            let r = pixelflow_ir::passes::expand_refs(&mut expanded, id);
+            let key = index.splice(&expanded, r);
+            // Expansion can discard an unused argument entirely.
+            if crosses.get(key.0 as usize) == Some(&false) {
+                cuts.push((key, out.splice(source, id)));
+                crosses[key.0 as usize] = true;
+            }
+        }
     }
 }
 
 fn carry(mut result: Kernel, source: &Kernel) -> Kernel {
+    let (linked, _) = result.linked_parts();
     for (id, data) in source.buffer_data() {
-        if result.buffers().iter().any(|b| b.id == id) {
+        if linked.buffers().iter().any(|b| b.id == id) {
             result = result.with_buffer_data(id, data.clone());
         }
     }
@@ -241,6 +272,28 @@ mod tests {
     }
 
     #[test]
+    fn baking_keeps_calls_outside_the_static_frontier() {
+        let clock = Uniform::new(1.).kernel();
+        let moving = Kernel::x().sin().at(&clock, Kernel::y());
+        let (src, id) = moving.parts();
+        let ExprNode::Apply(key, ..) = src.node(id) else {
+            panic!("expected an application")
+        };
+        let sky = expensive(Kernel::x().add(&Kernel::y()));
+        let scene = sky.add(&moving);
+        let plan = Plan::discover(&scene);
+        assert_eq!(plan.selected([17, 3]).len(), 1);
+        let frame = plan.pixel_program([17, 3]);
+        assert!(
+            frame
+                .parts()
+                .0
+                .nodes()
+                .any(|(_, n)| matches!(n,ExprNode::Apply(k,..) if k==key))
+        );
+    }
+
+    #[test]
     fn sampling_preserves_centers_tail_and_changing_inputs() {
         let u = Uniform::new(0.);
         let a = expensive(Kernel::x().add(&Kernel::y()));
@@ -250,7 +303,7 @@ mod tests {
         let plan = Plan::discover(&field);
         assert_eq!(plan.selected(extent).len(), 2);
         let cached = plan.pixel_program(extent);
-        assert_eq!(cached.buffers().len(), 1);
+        assert_eq!(cached.linked_parts().0.buffers().len(), 1);
         let lattice = Lattice::new(extent);
         let render = |k: &Kernel, t: f32| {
             let program = lattice.compile(k);

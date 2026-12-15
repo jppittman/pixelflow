@@ -252,10 +252,11 @@ pub enum EngineEventData {
     ///
     /// **Engine**: It's time to render a new frame; provides timing information.
     ///
-    /// **Application**: Should render and send a frame via `AppData::RenderSurface`.
+    /// **Application**: Return the target with the scene via `AppData::RenderFrame`.
     ///
     /// # Arguments
     ///
+    /// - `target`: Snapshot of the drawable and its pool generation
     /// - `timestamp`: Actual time this event was emitted (can be used for delta-time)
     /// - `target_timestamp`: Ideal time the frame should display on screen
     /// - `refresh_interval`: Monitor refresh period (e.g., 16.67ms for 60Hz)
@@ -266,6 +267,8 @@ pub enum EngineEventData {
     /// Write that timestamp into the compiled scene's block
     /// (`PackedManifold::bind_with`) rather than recompiling it per frame.
     RequestFrame {
+        /// Drawable sampled at this tick.
+        target: crate::display::messages::FrameTarget,
         timestamp: std::time::Instant,
         target_timestamp: std::time::Instant,
         refresh_interval: std::time::Duration,
@@ -328,6 +331,11 @@ pub enum AppData {
     /// argument of the program (a `Uniform`, written into its
     /// `UniformBlock`), not a constant.
     RenderSurface(pixelflow_graphics::render::scene::Scene),
+    /// A scene compiled for the specific drawable in a frame request.
+    RenderFrame {
+        target: crate::display::messages::FrameTarget,
+        scene: pixelflow_graphics::render::scene::Scene,
+    },
 
     /// Skip this frame (no rendering needed).
     ///
@@ -354,6 +362,7 @@ pub enum AppData {
 impl std::fmt::Debug for AppData {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::RenderFrame { target, .. } => f.debug_tuple("RenderFrame").field(target).finish(),
             Self::RenderSurface(_) => f.debug_tuple("RenderSurface").finish(),
             Self::Skipped => f.debug_tuple("Skipped").finish(),
         }

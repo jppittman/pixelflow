@@ -392,7 +392,7 @@ pub struct Hit {
 }
 
 impl Hit {
-    /// Modulate the coverage by a weight in [0,1].
+    /// Modulate the coverage by a weight in `[0, 1]`.
     #[must_use]
     pub fn weighted(mut self, weight: impl Into<Kernel>) -> Self {
         self.coverage = self.coverage.mul(&weight.into());

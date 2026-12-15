@@ -3,6 +3,7 @@
 use super::{DiscreteManifold, HEIGHT, Kernel, Rgba, WIDTH, k};
 use pixelflow_compiler::kernel;
 
+pub const MOON: [f32; 2] = [310., 92.];
 const CREAM: u32 = 0xfff4cf;
 const GOLD: u32 = 0xffbe68;
 const NIGHT: u32 = 0x0f0f2d;
@@ -21,6 +22,16 @@ kernel! {
     }
     pub fn flare() -> f32 {
         0.9341 - (X + 0.29) * (Y + 0.29)
+    }
+    // Angular bands in the mist diverge from the disc, then fade at the lake.
+    pub fn shafts() -> f32 {
+        let slope = X / (Y.max(0.0) + 36.0);
+        let broad = (slope * 12.0 + 0.8).sin() * 0.5 + 0.5;
+        let fine = (slope * 31.0).sin() * 0.5 + 0.5;
+        let beams = broad * broad * (0.17 + 0.19 * fine * fine);
+        let spread = (1.0 - slope.abs() * 0.56).max(0.0);
+        beams * spread * (Y * 0.025).clamp(0.0, 1.0)
+            * ((112.0 - Y) * 0.017).clamp(0.0, 1.0)
     }
     pub fn reflection() -> f32 {
         let ripple = (Y * 2.5).sin() * 18.0 + (Y * 0.94).sin() * 12.0;
@@ -80,8 +91,8 @@ pub fn background([w, h]: [u32; 2], s: f32, lettering: &Kernel) -> Rgba {
     let x = &axis(Kernel::x(), w, WIDTH);
     let y = &axis(Kernel::y(), h, HEIGHT);
     let noise = DiscreteManifold::new((0..2048).map(hash).collect(), 2048, 1).kernel();
-    let dx = x.sub(&k(310.));
-    let dy = y.sub(&k(92.));
+    let dx = x.sub(&k(MOON[0]));
+    let dy = y.sub(&k(MOON[1]));
     let r = dx.hypot(&dy);
     let edge = |d: &Kernel| unit(&d.mul(&k(s)).add(&k(0.5)));
     let band = |lo, hi| y.ge(&k(lo)).and(&y.lt(&k(hi)));
@@ -118,21 +129,24 @@ pub fn background([w, h]: [u32; 2], s: f32, lettering: &Kernel) -> Rgba {
         let ink = |rgb: u32| k(((rgb >> shift) & 255) as f32 / 255.);
         let mix = |a: &Kernel, b: &Kernel, t: Kernel| a.mul(&k(1.).sub(&t)).add(&b.mul(&t));
         let tint = |a: &Kernel, c, t| mix(a, &ink(c), t);
-        let dusk = tint(&ink(0x13133c), 0x665ab2, ramp(y, 10., 92.));
-        let dusk = tint(&dusk, 0xff918f, ramp(y, 88., 72.));
+        let dusk = tint(&ink(0x0c0c32), 0x634bb5, ramp(y, 10., 92.));
+        let dusk = tint(&dusk, 0xff7399, ramp(y, 88., 72.));
         let dusk = tint(&dusk, GOLD, ramp(y, 150., 45.));
-        let glow = tint(&dusk, 0xff856b, square(&ramp(&r, 155., -155.)));
+        let dusk = tint(&dusk, 0x1a0e4a, square(&side).mul(&k(0.32)));
+        let glow = tint(&dusk, 0xff785f, square(&ramp(&r, 170., -170.)));
         let halo = tint(
             &glow,
             GOLD,
-            square(&ramp(&r.sub(&k(39.)).abs(), 52., -52.)).mul(&k(0.58)),
+            square(&ramp(&r.sub(&k(39.)).abs(), 52., -52.)).mul(&k(0.80)),
         );
-        let ring = tint(
-            &halo,
-            CREAM,
-            unit(&k(0.6).sub(&r.sub(&k(49.)).abs().mul(&k(s))).mul(&k(0.42))),
-        );
-        let sun = tint(&ink(CREAM), 0xffa36f, ramp(&dy, -24., 65.));
+        let orbit = |radius, width| edge(&k(width).sub(&r.sub(&k(radius)).abs()));
+        let ring = tint(&halo, CREAM, orbit(49., 0.25).mul(&k(0.63)));
+        let ring = tint(&ring, CREAM, orbit(52., 0.15).mul(&k(0.34)));
+        let point = dx.abs().min(&dy.abs());
+        let compass = point.add(&r.sub(&k(49.)).abs().mul(&k(0.36)));
+        let ring = tint(&ring, CREAM, edge(&k(1.65).sub(&compass)));
+        let sun = tint(&ink(0xfffce3), 0xffab75, ramp(&dy, -13., 56.));
+        let sun = tint(&sun, CREAM, ramp(&r, 36., 3.));
         let sky = mix(&ring, &sun, edge(&k(39.).sub(&r)));
         let dots = tint(&sky, CREAM, edge(&size.mul(&k(0.55)).add(&k(0.25)).sub(&d)));
         let halo = tint(&dots, GOLD, square(&ramp(&d, 7., -7.)).mul(&k(0.48)));
@@ -158,13 +172,16 @@ pub fn background([w, h]: [u32; 2], s: f32, lettering: &Kernel) -> Rgba {
         let hills =
             ridges
                 .iter()
-                .zip([0xb26195, 0x664992, 0x3a316d])
+                .zip([0x9b4e8d, 0x4d3583, 0x221c59])
                 .fold(sky, |color, (ridge, c)| {
                     let h = y.sub(ridge);
                     let haze = tint(&ink(c), 0xff9c9a, ramp(&h, 0., 60.).mul(&k(0.43)));
-                    mix(&color, &haze, edge(&h))
+                    let crest = ramp(&h, 4., -4.).mul(&ramp(&r, 190., -155.));
+                    let lit = tint(&haze, 0xffc082, square(&crest));
+                    mix(&color, &lit, edge(&h))
                 });
-        let water = tint(&ink(0x72529e), NIGHT, ramp(y, 204., 42.));
+        let hills = tint(&hills, 0xffca86, shafts().at(&dx, &dy));
+        let water = tint(&ink(0x5841a2), NIGHT, ramp(y, 204., 42.));
         let water = tint(&water, 0xff9e86, unit(&reflection().at(&dx, y)));
         let valley = y.ge(&k(204.)).select(&water, &hills);
         let pines = tint(

@@ -1,9 +1,8 @@
 # pixelflow-graphics/src/render/renderer
 
-**Is.** The thread that applies a compiled scene to a frame on request: a
-Mealy machine from (scene, frame, payload) to the frame and payload
-(DENOTATION §5, "Evaluation is whole-domain"). It evaluates nothing: a request
-is one `Scene::render` call, one collapse per stripe.
+**Is.** The renderer accepts a scene, frame and payload. It returns the frame and
+payload after rendering, or immediately when paused. The frame's storage
+implements `RenderTarget` and determines how the scene runs.
 
 ## Owns
 - The frame's round trip: a `RenderRequest` carries the caller's only render
@@ -20,7 +19,8 @@ is one `Scene::render` call, one collapse per stripe.
 - Never reads `meta`: it is destructured and handed back untouched.
 - Never builds or inspects a scene: outside `#[cfg(test)]` no `Kernel`,
   collapse, lattice, byte order or ISA appears; it calls
-  `scene.render(&mut frame, threads)` and nothing else of the scene.
+  `M::render_scene(frame, &scene, threads)`. The default implementation
+  uses `Scene::render`. The macOS surface implementation can use Metal.
 - Never knows a pixel format, frame memory, window or terminal: `P: Pixel`, `Meta`
   and `M` (the frame's memory, default `Vec<P>`) generic.
 - Never decides in the adapter: `RendererActor` only sends `RenderCoreOut`;
@@ -51,8 +51,8 @@ returns the setup handle; `RendererSetupHandle::register` returns the handle.
 - The adapter is an `Actor` shell over a `Transducer`, spawned by handshake
   outside the troupe (`engine_troupe.rs`), not a `Node` on a `Host`; the mesh
   design defers that move (§5, step 2b).
-- `Scene::render` spawns workers per request (`render_bands`); the stripe
-  schedule is the CPU backend's (kernels-evaluate-kernels §3).
+- CPU rendering spawns workers for parallel requests. The lattice
+  determines band height independently of the actor's thread count.
 
 ## Decided in
 `docs/runtime/pixelflow-runtime-engine-mesh-migration.md` §5 step 3,

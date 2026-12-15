@@ -1,61 +1,31 @@
 # PixelFlow Graphics
 
-`pixelflow-graphics` turns PixelFlow programs into pixels. It contains color and pixel types,
-TTF outline compilation, glyph and text caching, the packed frame program, and analytic 3-D
-scene constructors.
+Build a scene from functions of position, then compile it for a frame. The
+same [`Rgba`](src/scene3d.rs) type describes a glyph, a signed distance field
+(SDF), and a reflective sphere. The renderer packs the final color into the
+pixel format of the destination.
 
-Everything here is one representation: `Kernel` values, compiled at a frame's shape and
-collapsed one call per stripe. **Colour is four channel kernels and a byte order** — red,
-green, blue, alpha in `[0, 1]`, and the pack that turns them into a `u32` pixel is *inside*
-the compiled kernel (`×255`, clamp, truncate, shift, or, all of it IR). The byte order comes
-from the frame's own pixel format (`Pixel::packed_shifts`), so the format a kernel packs for
-is the format the frame stores, by construction.
+## Try it
 
-Consumers should not manipulate `ExprArena` directly.
+Run these commands from the workspace root. The first writes a PNG. The
+second renders [Chrome Sphere](../pixelflow-runtime/examples/chrome_sphere.rs)
+on the CPU and prints the paths to its PPM images. The third opens
+[Foldlight](../pixelflow-runtime/examples/foldlight.rs), a playable scene.
 
-## Text and changing grids
+```sh
+cargo run --release -p pixelflow-graphics --example font_demo -- out.png
+cargo run --release -p pixelflow-runtime --example chrome_sphere
+cargo run --release -p pixelflow-runtime --example foldlight
+```
 
-Use `text(&font, message, size).paint(ink, paper)` for a continuous scene.
-Both materials can be literal RGB colours or procedural `Rgba` fields.
-The run integrates signed area, blends fractional coverage inside its support
-and selects paper outside. Pack once at the frame boundary. See
-[`font_demo`](examples/font_demo.rs).
-
-For repeated glyphs, `lattice.bake_pixels(&glyph.kernel())` samples at pixel
-centres. Keep coverage independent of ink and paper so the same tile works
-across palette changes. Plain `bake` samples integer indices.
-
-A `CellGridView` specializes on frame, grid and atlas extents. Resolve new
-glyphs before submitting the shape since allocation can grow the atlas.
-Scale, cell size, density and tile size specialize the view too. The field
-derives reciprocals and texel offsets from literals. For animated metrics,
-`CellGridPackedManifold::params` keeps those inputs as uniforms. Use `GridCell::write_row` for changed rows
-and bind the cell and atlas snapshots for each submitted frame.
-The caller tracks dirty content. `matches` covers geometry, metrics and
-border only.
-
-The `static_fields` pipeline example probes the materialization planner
-separately. It prices distinct expression nodes, so several invocations of
-one fold body can look cheaper than their combined execution. It cannot
-infer glyph identity or atlas reuse across different text runs.
-
+On macOS, run Foldlight on Metal with
+`cargo run --release -p pixelflow-runtime --features metal --example foldlight`.
+The CPU JIT targets x86-64 and AArch64.
 
 ## Compose a scene
 
-A material is a function returning [`scene3d::Rgba`](src/scene3d.rs).
-A leaf holds four normalized scalar fields. A choice holds a mask and two
-colors. The same tree represents a ray-traced world and an SDF sprite.
-
-- `front.select(&mask, &back)` picks one whole color. The renderer applies
-  `ColorCube` to each leaf and emits one word-valued `If` per choice.
-- `front.mix(t, &back)` interpolates all four channels by
-  `back * (1 - t) + front * t`. Use coverage in [0, 1]. Material alpha is
-  another interpolated channel. This operation does not implement Porter-Duff
-  source-over. Existing choices survive the interpolation.
-- A [ray hit](src/scene3d.rs) supplies a point, a normal and a hit mask.
-  The checker uses the differentiated footprint to filter its own edges.
-  An [SDF hit](src/sdf.rs) supplies distance and fractional coverage in a
-  local space with a known number of pixels per distance unit.
+Here is a complete CPU render. The moon's center is the origin of its
+local coordinates. One local unit spans one device pixel.
 
 ```rust
 use pixelflow_core::Kernel;
@@ -69,32 +39,83 @@ fn moon(x: &Kernel, y: &Kernel, scale: f32, sky: &Rgba) -> Rgba {
     });
     moon.select(sky)
 }
+
+fn main() {
+    use pixelflow_graphics::{Frame, Rgba8, render::scene::{Scene, compile_packed_for}};
+
+    let x = Kernel::x().sub(&Kernel::constant(32.));
+    let y = Kernel::y().sub(&Kernel::constant(24.));
+    let color = moon(&x, &y, 1., &Rgba::rgb(0x251553));
+    let program = compile_packed_for::<Rgba8>(&color, [64, 48]);
+    let mut frame = Frame::<Rgba8>::new(64, 48);
+    Scene::Packed(program.bind(&[])).render(&mut frame, 2);
+    assert_ne!(frame.as_slice()[0], frame.as_slice()[24 * 64 + 32]);
+}
 ```
 
-The surface groups queries in one local space. Its mask encloses their
-combined support, including glow and the half-pixel fringe. Inside the box
-the material still computes coverage. Outside the box the fallback must
-give the same result. A group can skip expensive lighting across an entire
-SIMD batch when no lane needs it.
+A material returns an `Rgba`. A leaf holds four normalized scalar fields.
+A choice holds a mask and two colors. Use the two operations for different
+parts of the scene.
 
-[Foldlight](../pixelflow-runtime/examples/foldlight/art.rs) builds terrain over
-the sky, a flight guide over the terrain, then the cat. Each material uses
-the previous surface's continuous color for partial coverage. Write
-`cat.select(&guide.select(&terrain.select(&sky)))` in painter priority order.
-The CPU compiler detects shading shared across that outer split and derives a
-single guard from the union of the three masks. A batch of sky pixels can
-skip the shared terrain work. The HUD mixes over the resulting
-tree once in the source. Keep choices at useful boundaries since mixing two
-independent choice trees can multiply their leaf counts.
+- **Blend a fractional edge** with `front.mix(t, &back)`. It computes
+  `back * (1 - t) + front * t` for each channel, including alpha. The caller
+  supplies coverage in `[0, 1]`. An [SDF hit](src/sdf.rs) supplies that
+  coverage to `over`. Material alpha does not control the blend.
+- **Choose a whole color** with `front.select(&mask, &back)`. The
+  [packer](src/render/packed.rs) applies `ColorCube` to each leaf and
+  emits one word-valued conditional per choice. A CPU SIMD batch can skip
+  an arm when no lane needs its work.
 
-The [sunset](../pixelflow-runtime/examples/foldlight/sky.rs) follows the
-[psychedelic shader](src/render/psychedelic.rs). A scalar function supplies
-each channel with shared coordinates and different palette values. Foldlight
-supplies ordinary fields. The scene compiler automatically selects the static
-RGB expressions and bakes them into one float atlas per compiled scene.
-The scene samples pixel centers, so the bake evaluates each channel at
-`(X + 0.5, Y + 0.5)` on the integer lattice. This preserves fractional
-blending with moving geometry. The level label stays live.
+`Point::surface` collects the bounds of all its distance queries, including
+the glow and the half-pixel antialiasing fringe. `moon.select(sky)` uses
+that box to skip the material outside it. Paint over the same sky inside
+the box so the result agrees at its edges. In a stack of layers, blend
+over the layers below, then select the finished colors in painter priority
+order. Mixing independent choice trees can multiply their leaf counts.
+
+### Lighting a moving silhouette
+
+[Foldlight](../pixelflow-runtime/examples/foldlight/art.rs) paints the cat
+and computes visibility from the same shapes. It groups the fur, paws,
+head, ears, tail, collar and moving scarf into a union. The following
+smaller example shines a light through a ring onto a receiver two units
+in front of it.
+
+```rust
+use pixelflow_core::{Kernel, Lattice};
+use pixelflow_graphics::{lighting::CutoutLight, scene3d::Ray, sdf::circle};
+
+let k = Kernel::constant;
+let ring = circle(3.).stroke(1.);
+let ray = Ray::towards([k(0.), k(0.), k(-1.)]);
+let light = CutoutLight { ray: &ray, spread: 0.1, reach: 4., footprint: 0.25 };
+let visibility = light.through(&ring, [Kernel::x(), Kernel::y(), k(2.)]);
+assert_eq!(Lattice::eval_at(&visibility.direct, 0., 0.), 1.);
+assert_eq!(Lattice::eval_at(&visibility.direct, 3., 0.), 0.);
+```
+
+Express the ray and receiver in the shape's local coordinates. The shape
+occupies the XY plane at Z = 0. [`CutoutLight::through`](src/lighting.rs)
+samples the contour at the ray intersection for direct light. The edge
+softens with the light's angular spread and distance to the receiver.
+It estimates ambient visibility from distance to the sheet. This is a
+contact approximation for thin shapes. `Visibility::occlusion` combines
+the two terms into a weight for a tint.
+
+For rounded materials, `Normal::dome` supplies a normal field. Foldlight
+adds a directional Lambertian term from the moon to the diffuse environment
+evaluated by `DiffuseSh` with nine spherical harmonic coefficients per
+channel. Press **L** to toggle lighting and **O** to toggle ambient occlusion.
+
+### Ray tracing
+
+[Chrome Sphere](../pixelflow-runtime/examples/chrome_sphere.rs) starts with
+`Ray::through_screen`. `Sphere::hit` and `Plane::hit` solve for the
+intersection analytically. Each hit supplies a point, a normal and a mask.
+`Hit::select` chooses a whole material or the background. The sphere chooses
+between the world seen along a reflected ray and the world along the
+original ray. The checker filters its edges with `Hit::footprint`, which
+uses symbolic derivatives of the hit position.
 
 ### Literals are constant fields
 
@@ -118,10 +139,59 @@ red. Leading zeroes disappear in Rust integers. Use `Rgba::from_rgba_bytes(0x000
 for explicitly opaque blue, or `Rgba::rgb(0x0000ff)`. These logical colors
 have the same meaning on every platform.
 
+## Compile once and bind each frame
+
+Use [`SceneLattice`](src/render/scene.rs) for a repeated scene. Compile for
+the drawable extent. Keep the uniform handles and bind a new array of
+values in the same order each frame. Recompile when the extent changes.
+
+```rust
+use pixelflow_core::{Lattice, Uniform};
+use pixelflow_graphics::{
+    Frame, PlatformPixel,
+    render::scene::{SceneLattice, SceneProgram},
+    scene3d::Rgba,
+};
+
+let gain = Uniform::new(0.);
+let color = Rgba::new(gain.kernel(), 0.2, 0.5, 1.);
+let lattice = Lattice::frame(64, 48);
+let mut program = lattice.compile_scene(&color, [gain]).expect("compile scene");
+let mut frame = Frame::<PlatformPixel>::new(64, 48);
+for value in [0.25, 0.75] {
+    program.bind([value]).render(&mut frame, 2);
+}
+```
+
+The CPU program produces `Scene::Packed`. For a macOS runtime window with
+the `metal` feature, select `lattice.on(pixelflow_core::Metal)` before
+`compile_scene`. Submit the resulting `Scene::Metal` through the runtime
+so its [surface target](../pixelflow-runtime/src/platform/macos/surface.rs)
+can dispatch to a BGRA IOSurface. Calling `Scene::render` on an ordinary
+CPU frame with a Metal scene panics.
+
+Both backends use `compile_scene` to find reusable static expressions.
+For Foldlight the compiler selects the three [sky](../pixelflow-runtime/examples/foldlight/sky.rs)
+channels and bakes them together in a float atlas at pixel centers.
+Fractional blends with moving shapes retain channel precision. The level
+label stays live. The lower-level CPU `compile_packed_for` path in the
+moon example bypasses this static-expression planner.
+
+### Pixel storage
+
+- `Color` and `NamedColor` describe ANSI, indexed and RGB inputs.
+  `Color::to_f32_rgba` converts them into channel values.
+- `Rgba8` and `Bgra8` specify the byte layout. `Pixel::packed_shifts`
+  supplies the permutation for `ColorCube`. Each channel is multiplied
+  by 255, clamped to the byte range and truncated before packing.
+- `Frame<P>` owns a row-major pixel buffer. `Frame::from_memory` accepts
+  an explicit row pitch in pixels. CPU workers write directly to the
+  frame and leave row padding untouched.
+
 ## Bake a color once and sample it as a kernel
 
-For a static sky and a changing foreground, bake the sky at the drawable
-extent. Keep that table until the sky or extent changes. Its
+For an explicit cache of finished pixels, bake at the drawable extent.
+Keep that table until the sky or extent changes. Its
 [`kernel()`](../pixelflow-core/src/lattice/mod.rs) is a nearest-neighbor
 sample that carries its own backing data. Use ordinary `select` to choose
 one complete pixel at each point.
@@ -153,8 +223,8 @@ assert_eq!(pixels.width(), 17);
 [**`packed_kernel`**](src/render/packed.rs) applies `ColorCube` to each
 leaf of the color expression. It handles the word operations internally.
 The caller gets a `Kernel` and uses the same pixel format for both arms.
-There is no channel atlas, manual byte permutation, or unpacking step.
-The last bake above evaluates the example offscreen.
+Both bakes in this example use integer indices. Use `bake_pixels` to
+sample at pixel centers instead.
 
 Packing quantizes each normalized channel to eight bits. A packed sample
 denotes one finished pixel. A mask can choose it unchanged, even when
@@ -165,152 +235,87 @@ mix their storage patterns. When both colors are still expressions, use
 [`Rgba::select`](src/scene3d.rs) to keep a single whole-color choice
 through packing.
 
-## Pipeline
+## Text and changing grids
 
-```text
-   four channel kernels in [0, 1]        Frame<P>
-            │                               ▲
-            │  compile_packed_for::<P>      │
-            ▼                               │
-     PackedManifold  ──bind(buffers)──▶  PackedFrame
-                                            │
-                             Scene::render: one collapse call per stripe
-```
-
-The principal modules are:
-
-| Module | Role |
-|---|---|
-| `fonts` | TTF parsing, glyph coverage kernels, text layout, and baked glyph caches |
-| `render` | Semantic colors, pixel formats, frames, the packed program, and the render actor |
-| `scene3d` | Ray/surface/material constructors: a 3-D scene as four channel kernels |
-
-## Fonts: TTF outlines as kernels
-
-`Font::parse` reads the supported TrueType tables. A glyph is compiled directly into one
-coverage `Kernel`: line and quadratic-curve crossing terms are combined under the non-zero
-winding rule, bounded, scaled, and translated in the arena.
+[TrueType outlines](src/fonts/loop_blinn.rs) become kernels that compute
+signed pixel areas from line and quadratic segments. The host places
+the outlines at the requested size before building the field.
+`fonts::text` lays out a run with character advances. It sums signed
+areas across the run before converting the result to coverage. The
+renderer blends ink and paper inside the glyph's support and selects
+paper outside. Both can be RGB literals or procedural `Rgba` fields.
 
 ```rust
-use pixelflow_graphics::Font;
+use pixelflow_graphics::{Font, fonts::text};
 
-let font = Font::parse(font_bytes).expect("invalid or unsupported TTF");
-let glyph = font
-    .glyph_kernel_scaled('A', 32.0)
-    .expect("font has no glyph for A");
+let bytes = std::fs::read("pixelflow-graphics/assets/DejaVuSansMono-Fallback.ttf")
+    .expect("run from the workspace root");
+let font = Font::parse(&bytes).expect("parse TrueType font");
+let _color = text(&font, "PixelFlow", 32.).paint(0xfff4cf, 0x251553);
 ```
 
-Coverage antialiasing is intrinsic to these kernels. Curve leaves construct a
-gradient-normalized ramp using `DX`/`DY`; those become `Dwrt` expressions and are resolved
-when the kernel compiles. Coordinate warps therefore carry the ramp width into screen space
-without a separate antialiasing wrapper or jet-valued JIT ABI.
+See [`font_demo`](examples/font_demo.rs) for the full path to a PNG.
+Supported fonts use TrueType quadratic outlines, cmap formats 4 or 12,
+and horizontal `kern` format 0. Complex script shaping is outside this API.
 
-### Glyph cache
+For repeated glyphs, `lattice.bake_pixels(&glyph.kernel())` samples at pixel
+centers. Keep coverage independent of ink and paper to reuse it across
+palette changes. [`GlyphCache`](src/fonts/cache.rs) buckets size and
+display density and stores floating-point coverage for bilinear sampling.
+Use a separate cache per font because the key omits font identity.
+`CachedText` composes cached glyphs with advances and kerning.
 
-Analytically evaluating every outline at every sample is unnecessary after a glyph is stable.
-`GlyphCache` quantizes the size and display-density keys, bakes the fused kernel once, and
-stores `f32` coverage. Read-back is bilinear so fractional placement interpolates cached
-coverage.
+### Cell grids
 
-```rust
-use pixelflow_graphics::{Font, GlyphCache};
+A `CellGridView` specializes on frame, grid and atlas extents. Resolve new
+glyphs before submitting the shape since allocation can grow the atlas.
+Scale, cell size, density and tile size specialize the view too. The field
+derives reciprocals and texel offsets from literals. For animated metrics,
+`CellGridPackedManifold::params` keeps those inputs as uniforms. Use `GridCell::write_row` for changed rows
+and bind the cell and atlas snapshots for each submitted frame.
+The caller tracks dirty content. `matches` covers geometry, metrics and
+border only.
 
-let font = Font::parse(font_bytes).expect("invalid or unsupported TTF");
-let mut cache = GlyphCache::new();
-cache.warm_ascii(&font, 16.0, 2.0);
+On CPU, the pixel lattice can infer tile sizes from floor expressions
+over pixel centers. For example, a grid with 10×16 pixel cells can load the cell attributes
+once per cell and still sample glyph coverage per pixel. The compiler checks
+every center along each factored axis and requires complete tiles and a lower
+estimated cost. The renderer asks the compiled program how many rows to claim.
+Applications bind the same inputs each frame regardless of the chosen schedule.
+Partial bands and arbitrary sampling coordinates use the ordinary row kernel.
 
-let glyph = cache
-    .get(&font, 'A', 16.0, 2.0)
-    .expect("font has no glyph for A");
-```
+Metal packed planes and BGRA surfaces use the same partition proofs.
+For eligible Y partitions the compiler can assign four pixels in a column
+to one Metal thread. The backend derives tile indices from the thread's
+position. No additional uniforms or application scheduling are needed.
+Integer-indexed scalar planes retain their original dispatch.
 
-`fonts::text` lays a string out as one analytical `Kernel`. `CachedText` instead composes
-cached glyph samplers with advances and kerning. Both represent coverage in `[0, 1]`; mapping
-coverage to foreground/background color is a separate operation.
+The [`static_fields` pipeline example](../pixelflow-pipeline/examples/static_fields.rs) probes the materialization planner
+separately. It prices distinct expression nodes, so several invocations of
+one fold body can look cheaper than their combined execution. It cannot
+infer glyph identity or atlas reuse across different text runs.
 
-Supported outline coverage currently targets TrueType quadratic glyphs, cmap formats 4 and
-12, and horizontal `kern` format 0. This is not a general shaping engine.
+## Validation
 
-## Colors and frames
+[Rendering tests](tests/rendering_contract.rs) cover scene output.
+[Color tests](tests/field_literals.rs) exercise both byte orders.
+[Glyph tests](tests/glyph_exact_area.rs) compare coverage against an
+independent area calculation.
 
-The render module separates semantic color from platform pixel layout:
-
-- `Color` and `NamedColor` represent ANSI, indexed, and RGB choices. They are **data**, not
-  manifolds; `Color::to_f32_rgba` is the bridge into the four channels.
-- `Rgba8` and `Bgra8` define framebuffer byte layout, and `Pixel::packed_shifts` is the
-  single statement of it.
-- `Frame<P>` owns a row-major pixel buffer.
-
-A scene is four channel kernels compiled at the frame's shape with the pack inside, rendered
-one collapse call per stripe with work stealing:
-
-```rust
-use pixelflow_graphics::render::scene::{compile_packed_for, Scene};
-use pixelflow_graphics::render::{Frame, Rgba8};
-
-let mut frame = Frame::<Rgba8>::new(800, 600);
-let scene = Scene::Packed(compile_packed_for::<Rgba8>(&color, [800, 600]).bind(&[]));
-scene.render(&mut frame, 4);
-```
-
-The exact SIMD width and platform pixel alias are backend details. Consumers should use the
-pixel types rather than assume a byte order or lane count.
-
-## Ray tracing: a scene is four channel kernels
-
-`scene3d` builds a 3-D scene as `Kernel` values of the screen coordinate, in
-three stages:
-
-1. `Ray::through_screen` turns the pixel coordinate into a unit direction. The
-   observer is fixed at the origin, so a ray *is* a direction and a reflected
-   ray is another direction from the same origin.
-2. `Sphere::hit` / `Plane::hit` solve for `t` in closed form — a quadratic and
-   a division; there is no march — and return the hit point, the outward
-   normal, and the mask saying whether the ray met the surface at all.
-3. A material (`checker`, `sky`, `Rgba::opaque_gray`) is four channel kernels
-   in `[0, 1]`; `Hit::select` chooses material or background per channel, and
-   nesting those selects is occlusion.
-
-Antialiasing is `Kernel::dx()`/`dy()`: `Hit::footprint` is the screen-space
-size of a pixel on the surface, differentiated symbolically through the screen
-mapping, the intersection and the reflection. There is no jet domain and no
-curvature heuristic.
-
-The four channels are compiled together (`render::scene::compile_packed_for`),
-so the geometry they share is emitted once — the "mullet" saving the jet tier
-got from carrying colour as an opaque `Discrete` is now the compiler's, and is
-pinned by `render::packed::tests::four_channels_share_one_geometry`.
-
-## Materialization boundaries
-
-PixelFlow distinguishes composition from storage:
-
-- Compose analytical font work as `Kernel` values, then bake at a glyph or text-cache boundary.
-- Read cached glyphs and images back into the language as gathers over their bound buffers.
-- Compile the four channel kernels at the frame's shape and collapse them into a `Frame<P>`
-  at the application boundary.
-
-Intermediate storage is allowed when it is the requested representation—a glyph cache or a
-framebuffer—not hidden as an accidental compiler fallback.
-
-## Status and validation
-
-Font kernel goldens compare JIT execution with the interpreter on the same arena. Additional
-tests cover antialiasing behavior, curve parsing, cache coordinates, color conversion, and
-rendering. Performance claims are intentionally omitted from this README; run the benchmark
-targets on the hardware and revision being evaluated.
-
-```bash
+```sh
 cargo test -p pixelflow-graphics
-cargo bench -p pixelflow-graphics
+cargo test --release -p pixelflow-runtime --example foldlight
 cargo bench -p pixelflow-graphics --bench font_rendering
 cargo bench -p pixelflow-graphics --bench frame_bake
 ```
 
-The retirement of the per-batch tier this crate used to render through is recorded in
-[`2026-09-06-kernel-with-a-lattice.md`](../docs/archive/plans/2026-09-06-kernel-with-a-lattice.md);
-the earlier language unification is
-[`2026-07-20-kernel-unification.md`](../docs/language/2026-07-20-kernel-unification.md).
+On a Mac with a Metal device, compare the rendered surfaces and measure
+both backends with the [Foldlight benchmark](../pixelflow-runtime/examples/foldlight/bench.rs).
+
+```sh
+cargo test --release -p pixelflow-runtime --features metal --example foldlight metal_surface_matches_cpu
+cargo test --release -p pixelflow-runtime --features metal --example foldlight foldlight_backend_bench -- --ignored --nocapture
+```
 
 ## License
 
