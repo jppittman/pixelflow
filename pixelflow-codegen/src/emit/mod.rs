@@ -71,7 +71,7 @@ mod x86_64;
 
 // The whole public surface: the driver (it lives in pipeline.rs, and keeps
 // this path), what it hands back, and the counts inside that.
-pub use crate::pipeline::compile;
+pub use crate::pipeline::{compile, compile_term};
 pub use executable::CompiledKernel;
 pub use traffic::{EmitTraffic, ScopeTraffic, Trips};
 
@@ -895,12 +895,11 @@ mod tests {
     /// `a` compiled for backend `B` on whatever host runs the test: the
     /// schedule at `B`'s own lane count, then the stages `compile` runs after it.
     fn compile_for<B: IsaBackend>(
-        a: &ExprArena,
-        root: ExprId,
+        term: pixelflow_ir::Term<'_>,
         shape: LatticeShape,
     ) -> Result<CompileResult, CompileError> {
         let scoped = Nest.then(Own).then(Layout);
-        compile_on::<B, _, _>(|_| scoped, schedule_for(a, root, shape, lanes_of::<B>()))
+        compile_on::<B, _, _>(|_| scoped, schedule_for(term, shape, lanes_of::<B>()))
     }
 
     /// Lanes in one SIMD batch at the tier this host selected.
@@ -972,10 +971,8 @@ mod tests {
         let body = pixelflow_ir::Kernel::x().mul(&pixelflow_ir::Kernel::constant(3.0));
         let named = body.by_ref().add(&pixelflow_ir::Kernel::y());
         let direct = body.add(&pixelflow_ir::Kernel::y());
-        let (n_arena, n_root) = named.parts();
-        let (d_arena, d_root) = direct.parts();
-        let named_code = compile(n_arena, n_root, POINT).expect("a named kernel compiles");
-        let direct_code = compile(d_arena, d_root, POINT).expect("and so does the spliced one");
+        let named_code = compile_term(named.term(), POINT).expect("a named kernel compiles");
+        let direct_code = compile_term(direct.term(), POINT).expect("and so does the spliced one");
         for (x, y) in [(0.0f32, 0.0f32), (1.5, -2.0), (-3.25, 7.5)] {
             let want = eval_point(&direct_code.code, x, y);
             let got = eval_point(&named_code.code, x, y);
@@ -1628,9 +1625,9 @@ mod tests {
         let scaled = a.push_binary(OpKind::Mul, y, u);
         let root = a.push_binary(OpKind::Add, a.clone().push_var(0).max(x).min(x), scaled);
 
-        compile_for::<aarch64::Neon>(&a, root, POINT).expect("NEON emit");
-        compile_for::<avx2::Avx2>(&a, root, POINT).expect("AVX2 emit");
-        compile_for::<avx512::Avx512>(&a, root, POINT).expect("AVX-512 emit");
+        compile_for::<aarch64::Neon>(a.term(root), POINT).expect("NEON emit");
+        compile_for::<avx2::Avx2>(a.term(root), POINT).expect("AVX2 emit");
+        compile_for::<avx512::Avx512>(a.term(root), POINT).expect("AVX-512 emit");
     }
 
     /// A fold whose bound is a value, on every backend from this host: the
@@ -1700,10 +1697,9 @@ mod tests {
             (a_wall, LatticeShape::new([8, 2])),
             (ragged, LatticeShape::new([37, 3])),
         ] {
-            let (arena, root) = kernel.parts();
-            compile_for::<aarch64::Neon>(arena, root, shape).expect("NEON emit");
-            compile_for::<avx2::Avx2>(arena, root, shape).expect("AVX2 emit");
-            compile_for::<avx512::Avx512>(arena, root, shape).expect("AVX-512 emit");
+            compile_for::<aarch64::Neon>(kernel.term(), shape).expect("NEON emit");
+            compile_for::<avx2::Avx2>(kernel.term(), shape).expect("AVX2 emit");
+            compile_for::<avx512::Avx512>(kernel.term(), shape).expect("AVX-512 emit");
         }
     }
 
@@ -2796,4 +2792,3 @@ mod tests {
         }
     }
 }
-pub(crate) mod wasm;
