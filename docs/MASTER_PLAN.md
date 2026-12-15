@@ -284,6 +284,14 @@ row kernel and the result of searching for a cheaper pixel traversal.
 selected band height and runs complete aligned bands with global tile indices.
 It uses the row kernel for partial bands or arbitrary sample coordinates.
 
+The [packed scene scheduler](../pixelflow-graphics/src/render/packed.rs)
+passes its row claim height to `Manifold::compile_pixel_bands`. The image
+extent prices tile alternatives and determines the static atlas. Only
+the selected tile or the worker row shape and any short tail need code
+before dispatch. A miss for another shape is serialized per cache entry.
+Independent [static planes](../pixelflow-core/src/lattice/materialize.rs)
+bake concurrently into disjoint atlas slices in selection order.
+
 Both packed pixel backends request the same proven alternatives through
 `Backend::schedule`. The compiler compares the full frame with each legal
 candidate using the target's `PixelCost`. A tie keeps the frame. The inner

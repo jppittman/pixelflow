@@ -182,16 +182,37 @@ impl Plan<'_> {
         }
         let lattice = super::Lattice::new(extent);
         let [w, h] = extent.map(|n| n as usize);
-        let mut planes = Vec::with_capacity(w * h * chosen.len());
-        for candidate in chosen {
-            let mut fragment = ExprArena::new();
-            let root = fragment.splice(&self.arena, candidate.id);
-            assert!(
-                fragment.uniforms().is_empty(),
-                "a cached field reads a uniform"
-            );
-            let field = carry(Kernel::from_parts(fragment, root), self.field);
-            planes.extend_from_slice(lattice.bake_pixels(&field).buffer());
+        extern crate std;
+        let size = w.checked_mul(h).expect("plane size overflow");
+        let mut planes = vec![0.; size.checked_mul(chosen.len()).expect("atlas size overflow")];
+        let bake = |candidates: &[Candidate], output: &mut [f32]| {
+            for (candidate, plane) in candidates.iter().zip(output.chunks_exact_mut(size)) {
+                let mut fragment = ExprArena::new();
+                let root = fragment.splice(&self.arena, candidate.id);
+                assert!(
+                    fragment.uniforms().is_empty(),
+                    "a cached field reads a uniform"
+                );
+                let field = carry(Kernel::from_parts(fragment, root), self.field);
+                plane.copy_from_slice(lattice.bake_pixels(&field).buffer());
+            }
+        };
+        if chosen.len() == 1 {
+            bake(chosen, &mut planes);
+        } else {
+            let workers = std::thread::available_parallelism()
+                .expect("bake worker count")
+                .get();
+            let batch = chosen.len().div_ceil(workers);
+            std::thread::scope(|scope| {
+                let mut jobs = chosen.chunks(batch).zip(planes.chunks_mut(batch * size));
+                let (first, output) = jobs.next().expect("nonempty atlas");
+                for (group, dest) in jobs {
+                    let bake = &bake;
+                    scope.spawn(move || bake(group, dest));
+                }
+                bake(first, output);
+            });
         }
         let table = super::DiscreteManifold::new(planes, w, h * chosen.len()).kernel();
         let mut out = ExprArena::new();
