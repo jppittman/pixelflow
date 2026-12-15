@@ -631,10 +631,10 @@ mod tests {
     }
 
     /// A duplicated subterm and a shared one unfold to the same tree, so they
-    /// are one key. Construction interns by slot, so the only duplicate an
-    /// arena can carry is a second slot naming the same uniform instance — a
-    /// leaf interning cannot see through, and exactly what `relink` folds
-    /// back to one slot by identity.
+    /// are one key. Construction interns by slot, and declaring one uniform
+    /// instance twice is one slot, so a subterm written twice is the shared
+    /// one by construction: there is no second leaf for the key to see
+    /// through.
     #[test]
     fn a_duplicated_subterm_and_a_shared_one_are_one_key() {
         let decl = crate::Uniform::new(0.25).decl();
@@ -658,8 +658,8 @@ mod tests {
 
         assert_eq!(
             duplicated.len(),
-            shared.len() + 2,
-            "the duplicated arena really holds a second leaf and a second product"
+            shared.len(),
+            "declaring the instance twice is one slot, so the duplicate interns onto the shared term"
         );
         assert_eq!(
             duplicated.term(root_duplicated).canonical(),

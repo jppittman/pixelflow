@@ -312,6 +312,29 @@ impl<'a, T> Node<'a, T> {
         }
     }
 
+    /// The children, in order, as a slice-shaped value: what a reader
+    /// matches on beside the payload, `match (*n, &*n.kids())`.
+    ///
+    /// Equal, element for element, to [`children`](Self::children)
+    /// collected. Owned, so it allocates nothing for the arities every
+    /// operation has (up to three) and spills to a `Vec` only for a wider
+    /// node.
+    #[must_use]
+    pub fn kids(self) -> Kids<'a, T> {
+        let count = self.child_count();
+        if count > KIDS_INLINE {
+            return Kids(KidsRepr::Spilled(self.children().collect()));
+        }
+        // The unused slots hold `self`: any valid handle will do, since
+        // `Deref` never reads past `len`, and it spares the slots an
+        // `Option` or an `unsafe` uninitialised array.
+        let mut nodes = [self; KIDS_INLINE];
+        for (slot, child) in nodes.iter_mut().zip(self.children()) {
+            *slot = child;
+        }
+        Kids(KidsRepr::Inline { nodes, len: count })
+    }
+
     #[must_use]
     pub fn child_count(self) -> usize {
         self.dag.nodes[self.ix as usize].edge_len as usize
@@ -415,6 +438,39 @@ impl<'a, T> DoubleEndedIterator for Children<'a, T> {
     fn next_back(&mut self) -> Option<Self::Item> {
         let dag = self.dag;
         self.edges.next_back().map(|&ix| Node { dag, ix })
+    }
+}
+
+/// How many children [`Kids`] holds without allocating: every operation's
+/// arity, so only a variadic node spills.
+const KIDS_INLINE: usize = 3;
+
+/// A node's children, in order, owned: [`Node::kids`].
+///
+/// Dereferences to `[Node]`, so a reader binds children by slice pattern.
+pub struct Kids<'a, T>(KidsRepr<'a, T>);
+
+enum KidsRepr<'a, T> {
+    Inline {
+        nodes: [Node<'a, T>; KIDS_INLINE],
+        len: usize,
+    },
+    Spilled(Vec<Node<'a, T>>),
+}
+
+impl<'a, T> Deref for Kids<'a, T> {
+    type Target = [Node<'a, T>];
+    fn deref(&self) -> &[Node<'a, T>] {
+        match &self.0 {
+            KidsRepr::Inline { nodes, len } => &nodes[..*len],
+            KidsRepr::Spilled(nodes) => nodes,
+        }
+    }
+}
+
+impl<'a, T: fmt::Debug> fmt::Debug for Kids<'a, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
     }
 }
 
@@ -885,6 +941,40 @@ mod tests {
         let mut sc = g.scratch();
         let twin = g.clone();
         let _ = twin.entry().descendants_in(&mut sc).count();
+    }
+
+    /// A node with `arity` distinct leaf children, and those children.
+    fn fan(arity: usize) -> Rooted<Op> {
+        const NAMES: [&str; 7] = ["a", "b", "c", "d", "e", "f", "g"];
+        let mut b = Builder::new();
+        let leaves: StdVec<Id> = NAMES[..arity]
+            .iter()
+            .map(|name| b.intern(Op::Var(name), &[]))
+            .collect();
+        let root = b.intern(Op::Add, &leaves);
+        b.finish(&[root])
+    }
+
+    #[test]
+    fn kids_equals_children_collected() {
+        for arity in [0, 1, 2, 3, 4, 7] {
+            let g = fan(arity);
+            let n = g.entry();
+            let collected: StdVec<_> = n.children().collect();
+            assert_eq!(&*n.kids(), collected.as_slice(), "arity {arity}");
+            assert_eq!(n.kids().len(), arity);
+        }
+    }
+
+    #[test]
+    fn kids_binds_by_slice_pattern() {
+        let g = build();
+        let n = g.entry();
+        let (Op::Mul, &[add, x]) = (n.get().clone(), &*n.kids()) else {
+            panic!("a binary Mul, got {n:?}");
+        };
+        assert_eq!(*add.get(), Op::Add);
+        assert_eq!(*x.get(), Op::Var("x"));
     }
 
     #[test]

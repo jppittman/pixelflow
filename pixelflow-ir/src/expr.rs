@@ -91,6 +91,39 @@ impl ExprData {
         }
     }
 
+    /// The [`OpKind`] this node computes.
+    ///
+    /// Leaves map to: `Var`/`Placeholder -> OpKind::Var`,
+    /// `Const`/`Param -> OpKind::Const`, `Buffer -> OpKind::Buffer`,
+    /// `Uniform -> OpKind::Uniform`; a fold to `OpKind::Reduce`.
+    ///
+    /// # Panics
+    ///
+    /// Panics on a `Ref` or an `Apply`. A reference is a *name*, not an
+    /// operation: giving it an `OpKind` would let it into every cost model,
+    /// vocabulary and emitter that dispatches on one, and each of those would
+    /// then price or emit a kernel it cannot see. Expand it first.
+    #[inline]
+    #[must_use]
+    pub fn kind(&self) -> OpKind {
+        match *self {
+            Self::Var(_) | Self::Placeholder(_) => OpKind::Var,
+            Self::Const(_) | Self::Param(_) => OpKind::Const,
+            Self::Buffer(_) => OpKind::Buffer,
+            Self::Uniform(_) => OpKind::Uniform,
+            Self::Ref(key) => panic!(
+                "ExprData::kind: {key:?} is a reference to a kernel, not an \
+                 operation; run passes::expand_refs before asking for a kind"
+            ),
+            Self::Op(op) => op,
+            Self::Apply(key) => panic!(
+                "ExprData::kind: {key:?} applied to a warp is a reference to a kernel, \
+                 not an operation; run passes::expand_refs before asking for a kind"
+            ),
+            Self::Reduce(_) => OpKind::Reduce,
+        }
+    }
+
     /// Read the operation if this is an `Op` node.
     #[inline]
     #[must_use]

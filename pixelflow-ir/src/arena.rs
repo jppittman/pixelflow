@@ -877,20 +877,22 @@ impl ExprArena {
         self.intern(ExprData::Param(i), &[])
     }
 
-    /// Declare a buffer slot, returning its [`BufferId`].
+    /// The buffer slot naming `decl`'s memory, declaring one if this is the
+    /// first time its [`BufferIdentity`] has been seen: declaring one buffer
+    /// twice is one slot.
     ///
     /// # Panics
     ///
-    /// Panics if the buffer table is full (`u16::MAX` slots).
+    /// Panics if `decl`'s identity is already declared with other extents,
+    /// or if a new slot is needed and the table is full (`u16::MAX` slots).
     pub fn declare_buffer(&mut self, decl: BufferDecl) -> BufferId {
+        let declared = self.env.buffers.iter().any(|d| d.id == decl.id);
         assert!(
-            self.env.buffers.len() < u16::MAX as usize,
+            declared || self.env.buffers.len() < u16::MAX as usize,
             "declare_buffer: buffer table full ({} slots)",
             self.env.buffers.len()
         );
-        let id = BufferId(self.env.buffers.len() as u16);
-        self.env.buffers.push(decl);
-        id
+        self.env.slot_for_buffer(decl)
     }
 
     /// Push a `Buffer(id)` leaf node.
@@ -908,13 +910,17 @@ impl ExprArena {
         self.intern(ExprData::Buffer(id), &[])
     }
 
-    /// Declare a uniform slot, returning its [`UniformId`]. The table has no
-    /// cap of its own: a slot is 64 bits wide, and how many arguments a
-    /// program takes is the program's business.
+    /// The uniform slot naming `decl`'s instance, declaring one if this is
+    /// the first time its [`UniformIdentity`] has been seen: declaring one
+    /// instance twice is one slot. The table has no cap of its own: a slot is
+    /// 64 bits wide, and how many arguments a program takes is the program's
+    /// business.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `decl`'s identity is already declared with another default.
     pub fn declare_uniform(&mut self, decl: UniformDecl) -> UniformId {
-        let id = UniformId(self.env.uniforms.len() as u64);
-        self.env.uniforms.push(decl);
-        id
+        self.env.slot_for_uniform(decl)
     }
 
     /// The slot naming `decl`'s instance in this arena, declaring one if this
@@ -1316,22 +1322,7 @@ impl ExprArena {
     #[inline]
     #[must_use]
     pub fn kind(&self, id: ExprId) -> OpKind {
-        match *self.builder.dag().get(id.0) {
-            ExprData::Var(_) | ExprData::Placeholder(_) => OpKind::Var,
-            ExprData::Const(_) | ExprData::Param(_) => OpKind::Const,
-            ExprData::Buffer(_) => OpKind::Buffer,
-            ExprData::Uniform(_) => OpKind::Uniform,
-            ExprData::Ref(key) => panic!(
-                "ExprArena::kind: {key:?} is a reference to a kernel, not an \
-                 operation; run passes::expand_refs before asking for a kind"
-            ),
-            ExprData::Op(op) => op,
-            ExprData::Apply(key) => panic!(
-                "ExprArena::kind: {key:?} applied to a warp is a reference to a kernel, \
-                 not an operation; run passes::expand_refs before asking for a kind"
-            ),
-            ExprData::Reduce(_) => OpKind::Reduce,
-        }
+        self.builder.dag().get(id.0).kind()
     }
 
     /// Iterate over the child [`ExprId`]s of the node at `id`.
