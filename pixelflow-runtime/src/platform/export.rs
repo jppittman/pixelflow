@@ -12,39 +12,15 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 /// a proven X cycle whose length is integral at the eventual device rate.
 pub fn cue(dir: &Path, name: &str, field: &Kernel, domain: impl Into<AudioDomain>) -> Result<()> {
     assert!(!name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
-    // Keep finite cues intact even when their X period spans fractional samples.
-    let (field, duration_ns, cycle_seconds) = match domain.into() {
-        AudioDomain::Until(range) if range.end.is_zero() => {
-            return Err("audio cue needs positive duration".into());
-        }
-        AudioDomain::Until(range) => (
-            field.clone(),
-            Some(u64::try_from(range.end.as_nanos())?),
-            None,
-        ),
-        AudioDomain::Unbounded => {
-            let (seconds, body) = field
-                .x_cycle()
-                .ok_or("unlimited audio cue needs a proven X period")?;
-            (body, None, Some(seconds))
-        }
+    let domain = domain.into();
+    let audio = crate::audio::backend::browser::compile(field, domain)?;
+    let duration_ns = match domain {
+        AudioDomain::Until(range) => Some(u64::try_from(range.end.as_nanos())?),
+        AudioDomain::Unbounded => None,
     };
+    let cycle_seconds = audio.cycle_seconds;
     fs::create_dir_all(dir)?;
-    // Link the time coordinate at playback. SIMD lanes sample pixel centers,
-    // so remove the half-sample bias before adding the integral block origin.
-    let origin = Uniform::new(0.);
-    let period = Uniform::new(1.);
-    let seconds = Kernel::x()
-        .sub(&Kernel::constant(0.5))
-        .add(&origin.kernel())
-        .mul(&period.kernel());
-    let waveform = field.at(&seconds, Kernel::constant(0.));
-    let audio = pixelflow_codegen::web::pixels(&waveform, [4, 1], &[origin, period])?;
-    assert!(
-        audio.tables.is_empty(),
-        "worklet fields cannot import tables"
-    );
-    fs::write(dir.join(format!("audio_{name}.wasm")), audio.wasm()?)?;
+    fs::write(dir.join(format!("audio_{name}.wasm")), audio.bytes)?;
     fs::write(
         dir.join(format!("audio_{name}.rs")),
         format!(
@@ -75,6 +51,12 @@ pub fn scene(dir: &Path, size: [u32; 2], color: &Rgba, params: &[Uniform]) -> Re
     let wgsl = p.wgsl()?;
     fs::write(dir.join("pixels.wgsl"), wgsl)?;
     fs::write(dir.join("pixels.wasm"), wasm)?;
+    fs::write(
+        dir.join("rows.wasm"),
+        pixelflow_codegen::web::row_dispatch(),
+    )?;
+    let pixel_pages = p.minimum_pages()?;
+    let table_pages = p.tables.len().div_ceil(65536);
     fs::write(dir.join("tables.bin"), p.tables)?;
     fs::write(
         dir.join("bindings.rs"),
@@ -83,7 +65,7 @@ pub fn scene(dir: &Path, size: [u32; 2], color: &Rgba, params: &[Uniform]) -> Re
     fs::write(
         dir.join("layout.json"),
         format!(
-            r#"{{"extent":{size:?},"slots":{:?},"defaults":{:?}}}"#,
+            r#"{{"extent":{size:?},"tablePages":{table_pages},"pixelPages":{pixel_pages},"slots":{:?},"defaults":{:?}}}"#,
             p.slots, p.defaults
         ),
     )?;

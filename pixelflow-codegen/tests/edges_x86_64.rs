@@ -15,15 +15,14 @@
 
 #![cfg(target_arch = "x86_64")]
 
-use pixelflow_codegen::emit::{CompiledKernel, compile};
+use pixelflow_codegen::emit::{CompiledKernel, compile_term};
 use pixelflow_ir::{Kernel, LatticeShape};
 
 const NAN: f32 = f32::NAN;
 
 /// The emitter's code for `k`, at one point.
 fn compiled(k: &Kernel) -> CompiledKernel {
-    let (arena, root) = k.parts();
-    compile(arena, root, LatticeShape::POINT)
+    compile_term(k.term(), LatticeShape::POINT)
         .expect("the kernel compiles")
         .code
 }

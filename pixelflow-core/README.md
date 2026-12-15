@@ -97,7 +97,11 @@ loop placement and register allocation. The crate uses `#![no_std]` with
 On macOS with the `metal` feature, `grid.on(pixelflow_core::Metal)` selects
 the GPU. Its `bake` returns a `Result` containing a shared Metal plane.
 Handle compilation and dispatch errors explicitly. See
-[the backend interface](src/lattice/backend.rs).
+[the backend interface](src/lattice/backend/mod.rs).
+
+On Wasm, `Lattice`, `IndexRange` and `LatticeBackend` are available without
+the native compiler. A `lattice::LinkedLine` executes an already linked
+row entry point. The caller supplies its arguments and origin slot.
 
 For packed output use [PixelFlow Graphics](../pixelflow-graphics/README.md).
 It handles channel order, composition and pixel storage. Both CPU and Metal

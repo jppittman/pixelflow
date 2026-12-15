@@ -1,14 +1,53 @@
 //! Device adapter for a single AudioWorkletProcessor on the shared WASI heap.
-use super::super::{AudioScene, AudioTarget, MIX_SAMPLES, SampleLine, SoundField};
+use super::super::{AudioScene, AudioTarget, MIX_SAMPLES, SoundField};
+use pixelflow_core::lattice::LinkedLine;
 use std::num::NonZeroU32;
 
 type Batch = fn(&[f32], &mut [f32; 4]);
 
+#[link(wasm_import_module = "kernel")]
+unsafe extern "C" {
+    fn compile(bytes: *const u8, len: usize) -> u32;
+    fn collapse(id: u32, args: *const f32, out: *mut f32);
+}
+
+/// An entry bound to the worklet heap.
+pub enum Entry {
+    Static(Batch),
+    Dynamic(u32),
+}
+
+impl Entry {
+    fn run(&self, args: &[f32], out: &mut [f32; 4]) {
+        match self {
+            Self::Static(batch) => batch(args, out),
+            // SAFETY: the module and argument layout come from the same
+            // compilation and the output holds one complete SIMD batch.
+            Self::Dynamic(id) => unsafe { collapse(*id, args.as_ptr(), out.as_mut_ptr()) },
+        }
+    }
+}
+
+pub(in crate::audio) fn bind(
+    field: pixelflow_core::Kernel,
+    domain: super::super::AudioDomain,
+) -> Field {
+    let program = super::browser::compile(&field, domain).expect("compile audio kernel");
+    // SAFETY: the browser copies the module before this call returns.
+    let id = unsafe { compile(program.bytes.as_ptr(), program.bytes.len()) };
+    Field {
+        defaults: program.defaults.into_boxed_slice(),
+        slots: program.slots,
+        batch: Entry::Dynamic(id),
+        cycle_seconds: program.cycle_seconds,
+    }
+}
+
 /// A linked SIMD field with uniforms for sample origin and seconds per sample.
 pub struct Field {
-    defaults: &'static [f32],
+    defaults: Box<[f32]>,
     slots: [usize; 2],
-    batch: Batch,
+    batch: Entry,
     cycle_seconds: Option<f32>,
 }
 impl Field {
@@ -16,9 +55,9 @@ impl Field {
     pub fn new(defaults: &'static [f32], slots: [usize; 2], batch: Batch) -> Self {
         assert!(slots[0] != slots[1] && slots.iter().all(|&s| s < defaults.len()));
         Self {
-            defaults,
+            defaults: defaults.into(),
             slots,
-            batch,
+            batch: Entry::Static(batch),
             cycle_seconds: None,
         }
     }
@@ -29,39 +68,19 @@ impl Field {
         self
     }
 }
-pub(in crate::audio) struct Line {
-    args: Box<[f32]>,
-    origin: usize,
-    batch: Batch,
-}
 impl SoundField for Field {
-    type Line = Line;
-    fn prepare(self, rate: NonZeroU32) -> (Line, Option<usize>) {
+    type Line = LinkedLine<4, Entry>;
+    fn prepare(self, rate: NonZeroU32) -> (Self::Line, Option<usize>) {
         let [origin, seconds_per_sample] = self.slots;
-        let mut args: Box<[f32]> = Box::from(self.defaults);
+        let mut args: Box<[f32]> = self.defaults;
         args[seconds_per_sample] = 1. / rate.get() as f32;
         (
-            Line {
-                args,
-                origin,
-                batch: self.batch,
-            },
+            LinkedLine::with_context(self.batch, args, origin, Entry::run),
             self.cycle_seconds
                 .map(|seconds| super::cycle::samples(seconds, rate)),
         )
     }
 }
-impl SampleLine for Line {
-    fn collapse_into(&mut self, offset: usize, samples: &mut [f32]) {
-        for (i, chunk) in samples.chunks_mut(4).enumerate() {
-            self.args[self.origin] = (offset + i * 4) as f32;
-            let mut lanes = [0.; 4];
-            (self.batch)(&self.args, &mut lanes);
-            chunk.copy_from_slice(&lanes[..chunk.len()]);
-        }
-    }
-}
-
 /// A page-lifetime device. Only the processor owns the returned pointer.
 pub struct Device {
     target: AudioTarget,
@@ -96,27 +115,38 @@ unsafe extern "C" fn audio_render(device: *mut Device, frames: usize) -> *const 
 }
 
 impl AudioScene {
-    /// Bind a linked SIMD field for presentation on any window of this scene.
-    #[must_use]
-    pub fn bind(
+    #[doc(hidden)]
+    pub fn bind_linked(
         &mut self,
         field: Field,
-        domain: impl Into<super::super::AudioDomain>,
+        domain: Option<std::time::Duration>,
     ) -> super::super::Sound {
         self.register(Some(field), domain.into())
+    }
+
+    #[doc(hidden)]
+    pub fn add_linked(
+        &mut self,
+        field: Field,
+        domain: Option<std::time::Duration>,
+    ) -> super::super::Cue {
+        super::super::Cue {
+            window: self.window(),
+            sound: self.bind_linked(field, domain),
+        }
     }
 }
 
 /// Bind a browser field to a sound without allocating a window.
 #[macro_export]
 macro_rules! web_sound {
-    ($scene:expr,$name:literal) => {{ $crate::web_field!($scene, $name, bind) }};
+    ($scene:expr,$name:literal) => {{ $crate::web_field!($scene, $name, bind_linked) }};
 }
 
 /// Register a cue emitted by the native browser exporter.
 #[macro_export]
 macro_rules! web_cue {
-    ($scene:expr,$name:literal) => {{ $crate::web_field!($scene, $name, add) }};
+    ($scene:expr,$name:literal) => {{ $crate::web_field!($scene, $name, add_linked) }};
 }
 
 #[doc(hidden)]

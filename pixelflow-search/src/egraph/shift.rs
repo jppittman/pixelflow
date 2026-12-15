@@ -58,6 +58,20 @@ pub(crate) fn spelled<I: Ir>(
     Some((operand, ShiftCount::from_literal(literal)?))
 }
 
+/// [`spelled`] for a node of a term graph: the operand and the count of the
+/// shift at `n`, or `None` if its count is not a `Const` holding a valid
+/// [`ShiftCount`]. The count is read here and never visited.
+pub(crate) fn spelled_node(
+    n: pixelflow_ir::Node<'_, pixelflow_ir::ExprData>,
+) -> Option<(pixelflow_ir::Node<'_, pixelflow_ir::ExprData>, ShiftCount)> {
+    let mut children = n.children();
+    let (operand, count) = (children.next()?, children.next()?);
+    let pixelflow_ir::ExprData::Const(Lit::Real(literal)) = *count.get() else {
+        return None;
+    };
+    Some((operand, ShiftCount::from_literal(literal)?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
