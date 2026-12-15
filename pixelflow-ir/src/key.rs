@@ -247,7 +247,7 @@ impl Term<'_> {
     /// Panics if an application names a key the store has not interned.
     #[cfg(feature = "std")]
     #[must_use]
-    pub fn composition_key(self) -> Vec<u8> {
+    pub(crate) fn composition_key(self) -> Vec<u8> {
         fn encode(key: KernelKey, out: &mut Vec<u8>) {
             let k = crate::store::KernelStore::resolve(key)
                 .expect("application names an interned body");
