@@ -47,6 +47,7 @@
 // the table of shapes it is kept in needs a lock, which is `std`'s too.
 extern crate std;
 
+use super::EXACT_F32_INDEX;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use std::collections::HashMap;
@@ -633,10 +634,6 @@ impl Manifold {
     }
 }
 
-/// Gathers compute a row-major linear index in `f32`, which is exact only
-/// below 2^24 — beyond that adjacent samples alias.
-const EXACT_F32_INDEX: usize = 1 << 24;
-
 /// Elements a declaration promises.
 ///
 /// # Panics
@@ -953,11 +950,9 @@ impl crate::Lattice {
     #[must_use]
     pub fn sample_x(field: &Kernel, rate: core::num::NonZeroU32) -> (Kernel, Option<usize>) {
         const TABLE_BYTES: usize = 4 * 1024 * 1024;
-        let cycle = field.x_cycle().and_then(|(p, body)| {
-            let n = f64::from(p) * f64::from(rate.get());
-            (n >= 1. && n <= EXACT_F32_INDEX as f64 && n == n as usize as f64)
-                .then_some((body, n as usize))
-        });
+        let cycle = field
+            .x_cycle()
+            .and_then(|(p, body)| Self::cycle_len(p, rate).map(|n| (body, n)));
         let (body, period) = match &cycle {
             Some((body, n)) => (body, Some(*n)),
             None => (field, None),

@@ -1,5 +1,6 @@
 //! Device adapter for a single AudioWorkletProcessor on the shared WASI heap.
-use super::super::{AudioScene, AudioTarget, MIX_SAMPLES, SampleLine, SoundField};
+use super::super::{AudioScene, AudioTarget, MIX_SAMPLES, SoundField};
+use pixelflow_core::lattice::LinkedLine;
 use std::num::NonZeroU32;
 
 type Batch = fn(&[f32], &mut [f32; 4]);
@@ -29,39 +30,19 @@ impl Field {
         self
     }
 }
-pub(in crate::audio) struct Line {
-    args: Box<[f32]>,
-    origin: usize,
-    batch: Batch,
-}
 impl SoundField for Field {
-    type Line = Line;
-    fn prepare(self, rate: NonZeroU32) -> (Line, Option<usize>) {
+    type Line = LinkedLine<4>;
+    fn prepare(self, rate: NonZeroU32) -> (Self::Line, Option<usize>) {
         let [origin, seconds_per_sample] = self.slots;
         let mut args: Box<[f32]> = Box::from(self.defaults);
         args[seconds_per_sample] = 1. / rate.get() as f32;
         (
-            Line {
-                args,
-                origin,
-                batch: self.batch,
-            },
+            LinkedLine::new(args, origin, self.batch),
             self.cycle_seconds
                 .map(|seconds| super::cycle::samples(seconds, rate)),
         )
     }
 }
-impl SampleLine for Line {
-    fn collapse_into(&mut self, offset: usize, samples: &mut [f32]) {
-        for (i, chunk) in samples.chunks_mut(4).enumerate() {
-            self.args[self.origin] = (offset + i * 4) as f32;
-            let mut lanes = [0.; 4];
-            (self.batch)(&self.args, &mut lanes);
-            chunk.copy_from_slice(&lanes[..chunk.len()]);
-        }
-    }
-}
-
 /// A page-lifetime device. Only the processor owns the returned pointer.
 pub struct Device {
     target: AudioTarget,

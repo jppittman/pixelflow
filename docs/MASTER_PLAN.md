@@ -149,8 +149,11 @@ three experiments that can be evaluated independently.
    the cat's plane and samples the same silhouette used to paint it.
    Contact darkening approximates ambient occlusion with distance to that
    contour. See the [Foldlight measurements](results/2026-12-14-foldlight.md).
-2. The [lattice backend](../pixelflow-core/src/lattice/backend.rs) selects CPU
-   or Metal. Both use the runtime optimizer. [Metal](../pixelflow-codegen/src/metal/mod.rs)
+2. The [lattice backend](../pixelflow-core/src/lattice/backend/mod.rs) selects CPU
+   or Metal for native compilation. Both use the runtime optimizer.
+   The domain, index ranges and cycle lengths also build for Wasm. Native
+   and [linked](../pixelflow-core/src/lattice/backend/wasm.rs) row programs
+   implement the same `SampleLine` operation over an `IndexRange`. [Metal](../pixelflow-codegen/src/metal/mod.rs)
    emits a per-thread shader, with a separate pipeline and surface path.
    Expression extraction shares a CPU-oriented prior. Each backend prices the resulting traversal candidates separately.
    The local [Foldlight browser build](../pixelflow-runtime/examples/foldlight/web/README.md)

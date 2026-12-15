@@ -1,5 +1,5 @@
-use super::super::{MIX_SAMPLES, SampleLine, SoundField};
-use pixelflow_core::{BoundManifold, IndexRange, Kernel, Lattice, Manifold};
+use super::super::{MIX_SAMPLES, SoundField};
+use pixelflow_core::{BoundManifold, Kernel, Lattice, Manifold};
 use std::num::NonZeroU32;
 
 impl SoundField for Kernel {
@@ -11,13 +11,6 @@ impl SoundField for Kernel {
         let field = Manifold::compile_regions(&sampled, [MIX_SAMPLES as u32, 1], regions).bind(&[]);
 
         (field, period)
-    }
-}
-
-impl SampleLine for BoundManifold {
-    fn collapse_into(&mut self, offset: usize, out: &mut [f32]) {
-        let width = out.len();
-        self.collapse_rows(IndexRange::new(offset, 0, width, 1).into(), out, width);
     }
 }
 
