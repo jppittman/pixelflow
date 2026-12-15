@@ -199,9 +199,57 @@ pub struct Term<'a> {
 
 impl<'a> Term<'a> {
     /// The term rooted at `node`, its leaves naming `env`'s declarations.
+    /// Crate-private: nothing here can check that `node` and `env` belong
+    /// together, and a node paired with another graph's declarations reads
+    /// slot 0 as the wrong identity. Outside the crate a term comes from
+    /// [`Kernel::term`](crate::Kernel::term) or [`ExprArena::term`](crate::ExprArena::term),
+    /// and is moved with [`Self::at`] or made with [`Self::closed`].
     #[must_use]
-    pub fn new(node: Node<'a, ExprData>, env: &'a Environment) -> Self {
+    pub(crate) fn new(node: Node<'a, ExprData>, env: &'a Environment) -> Self {
         Self { node, env }
+    }
+
+    /// Another node of the same graph, read against the same declarations.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `node` belongs to another graph: its leaves would name
+    /// declarations it was never given.
+    #[must_use]
+    pub fn at(self, node: Node<'a, ExprData>) -> Self {
+        assert!(
+            self.node.dag().owns(node),
+            "Term::at: the node belongs to another graph than this term's declarations"
+        );
+        Self { node, ..self }
+    }
+
+    /// A term that declares nothing — a rewrite pattern, a constant
+    /// expression — so there is no environment to pair it with wrongly.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a leaf it reaches names a buffer or a uniform: a closed
+    /// term has no declaration for it to name.
+    #[must_use]
+    pub fn closed(node: Node<'a, ExprData>) -> Self {
+        static NOTHING: Environment = Environment {
+            buffers: alloc::vec::Vec::new(),
+            uniforms: alloc::vec::Vec::new(),
+        };
+        if let Some(leaf) = node
+            .descendants()
+            .find(|n| matches!(n.get(), ExprData::Buffer(_) | ExprData::Uniform(_)))
+        {
+            panic!(
+                "Term::closed: the term reads {:?}, which only a declaring term can name",
+                leaf.get()
+            );
+        }
+        Self {
+            node,
+            env: &NOTHING,
+        }
     }
 
     /// The root node.
@@ -308,6 +356,8 @@ mod tests {
         let n = Uniform::new(8.0);
         let lo = Uniform::new(2.0);
         let affine = |i: &Kernel| Kernel::x().mul(i).add(&Kernel::y());
+        // `std` adds the referencing kernels below.
+        #[cfg_attr(not(feature = "std"), allow(unused_mut))]
         let mut kernels = alloc::vec![
             ("x", Kernel::x()),
             ("y", Kernel::y()),
@@ -516,5 +566,32 @@ mod tests {
         assert!(!root.names_a_kernel());
         let env = crate::expr::Environment::new();
         assert_eq!(Term::new(root, &env).node_count(), LINKS + 2);
+    }
+
+    /// A term moves only within its own graph: `at` refuses a node from
+    /// another, whose leaves would name the wrong declarations.
+    #[test]
+    #[should_panic(expected = "belongs to another graph")]
+    fn a_term_does_not_move_to_another_graph() {
+        let (a, b) = (crate::Kernel::x(), crate::Kernel::y());
+        let _wrong = a.term().at(b.root());
+    }
+
+    #[test]
+    fn a_term_moves_within_its_graph() {
+        let k = crate::Kernel::x().add(&crate::Kernel::y());
+        let child = k.root().children().next().expect("an add has operands");
+        assert_eq!(
+            k.term().at(child).canonical(),
+            crate::Kernel::x().term().canonical()
+        );
+    }
+
+    /// A closed term reads nothing it would need declared.
+    #[test]
+    #[should_panic(expected = "only a declaring term can name")]
+    fn a_closed_term_reads_no_declaration() {
+        let read = crate::Uniform::new(1.0).kernel();
+        let _wrong = Term::closed(read.root());
     }
 }

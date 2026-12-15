@@ -69,15 +69,6 @@ fn viewed_as_nary(count: usize) -> bool {
     !(1..=3).contains(&count)
 }
 
-/// Whether `op` may be pushed over `count` children by a fixed-arity
-/// `push_*`: its own arity, or any count for `Tuple`, the one operation of
-/// variable arity (its [`OpKind::arity`] is 0). Since a node's view is read
-/// off its edge count, a rebuild that meets a two-child `Tuple` as an
-/// [`ExprNode::Binary`] rebuilds it with `push_binary`.
-fn takes(op: OpKind, count: usize) -> bool {
-    op.arity() == count || op == OpKind::Tuple
-}
-
 /// Coordinate axes a lattice has, and so the coordinate `Var` indices: `X = 0`,
 /// `Y = 1`.
 ///
@@ -1124,7 +1115,7 @@ impl ExprArena {
     /// Panics if `op` is not a unary op ([`OpKind::arity`] is not 1) and not
     /// `Tuple`.
     pub fn push_unary(&mut self, op: OpKind, child: ExprId) -> ExprId {
-        assert!(takes(op, 1), "{op:?} is not a unary op");
+        assert!(op.takes(1), "{op:?} is not a unary op");
         self.intern(ExprData::Op(op), &[child])
     }
 
@@ -1135,7 +1126,7 @@ impl ExprArena {
     /// Panics if `op` is not a binary op ([`OpKind::arity`] is not 2) and not
     /// `Tuple`.
     pub fn push_binary(&mut self, op: OpKind, a: ExprId, b: ExprId) -> ExprId {
-        assert!(takes(op, 2), "{op:?} is not a binary op");
+        assert!(op.takes(2), "{op:?} is not a binary op");
         self.intern(ExprData::Op(op), &[a, b])
     }
 
@@ -1146,7 +1137,7 @@ impl ExprArena {
     /// Panics if `op` is not a ternary op ([`OpKind::arity`] is not 3) and not
     /// `Tuple`.
     pub fn push_ternary(&mut self, op: OpKind, a: ExprId, b: ExprId, c: ExprId) -> ExprId {
-        assert!(takes(op, 3), "{op:?} is not a ternary op");
+        assert!(op.takes(3), "{op:?} is not a ternary op");
         self.intern(ExprData::Op(op), &[a, b, c])
     }
 

@@ -646,7 +646,7 @@ fn read_opkind(r: &mut Cursor<'_>) -> io::Result<OpKind> {
 /// malformed file, refused on the reader's own channel before the arena's
 /// assert can see it.
 fn of_arity(op: OpKind, arity: usize) -> io::Result<OpKind> {
-    if op.arity() == arity {
+    if op.takes(arity) {
         return Ok(op);
     }
     Err(io::Error::new(
@@ -956,6 +956,35 @@ mod tests {
         if let Err(error) = std::fs::remove_file(&tmp) {
             eprintln!("leaving {}: {error}", tmp.display());
         }
+    }
+
+    #[test]
+    fn a_tuple_of_every_length_round_trips() {
+        for len in 0..=4 {
+            let mut arena = ExprArena::new();
+            let children: Vec<_> = (0..len).map(|i| arena.push_var(i as u8)).collect();
+            let root = arena.push_nary(OpKind::Tuple, &children);
+            let entries = vec![(format!("tuple_{len}"), arena, root)];
+            let tmp = unique_tmp(&format!("tuple_{len}"));
+            write_corpus(&tmp, &entries).expect("write");
+            let loaded = read_corpus(&tmp).unwrap_or_else(|e| panic!("a {len}-tuple reloads: {e}"));
+            let (_, arena, root) = &loaded[0];
+            assert_eq!(arena.kind(*root), OpKind::Tuple, "{len}-tuple");
+            assert_eq!(arena.children(*root).count(), len, "{len}-tuple");
+            if let Err(error) = std::fs::remove_file(&tmp) {
+                panic!("remove {}: {error}", tmp.display());
+            }
+        }
+    }
+
+    /// A fixed-width tag admits a `Tuple` of its width and still refuses an
+    /// op whose own arity is another.
+    #[test]
+    fn a_fixed_width_tag_refuses_an_op_of_another_arity() {
+        assert!(of_arity(OpKind::Tuple, 2).is_ok());
+        assert!(of_arity(OpKind::Add, 2).is_ok());
+        assert!(of_arity(OpKind::Sqrt, 2).is_err());
+        assert!(of_arity(OpKind::Add, 3).is_err());
     }
 
     #[test]
