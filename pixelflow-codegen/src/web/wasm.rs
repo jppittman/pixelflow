@@ -166,25 +166,28 @@ fn select(
     Ok(())
 }
 
-pub(crate) fn pixels(
-    (arena, root): (&ExprArena, ExprId),
-    [w, h]: [u32; 2],
-    tables: &[(u32, u32)],
-    words: u32,
-    placement: &[Scope],
-) -> Result<Vec<u8>, Error> {
-    if w == 0 || h == 0 || !w.is_multiple_of(LANES) {
-        return Err("SIMD grid requires positive extent and width divisible by four".into());
-    }
+pub(super) fn minimum_pages([w, h]: [u32; 2], words: u32, uniforms: usize) -> Result<u64, Error> {
     let start = words
-        .checked_add(u32::try_from(arena.uniforms().len())?)
+        .checked_add(u32::try_from(uniforms)?)
         .ok_or("uniform overflow")?;
     let bytes = w
         .checked_mul(h)
         .and_then(|n| n.checked_add(start))
         .and_then(|n| n.checked_mul(4))
         .ok_or("wasm32 image overflow")?;
-    let pages = u64::from(bytes).div_ceil(65536);
+    Ok(u64::from(bytes).div_ceil(65536))
+}
+
+pub(crate) fn pixels(
+    (arena, root): (&ExprArena, ExprId),
+    [w, h]: [u32; 2],
+    tables: &[(u32, u32)],
+    pages: u64,
+    placement: &[Scope],
+) -> Result<Vec<u8>, Error> {
+    if w == 0 || h == 0 || !w.is_multiple_of(LANES) {
+        return Err("SIMD grid requires positive extent and width divisible by four".into());
+    }
     let mut module = Module::new();
     let mut types = TypeSection::new();
     types.ty().function([ValType::I32; 5], []);
@@ -253,4 +256,43 @@ pub(crate) fn pixels(
     f.instruction(&End);
     module.section(CodeSection::new().function(&f));
     Ok(module.finish())
+}
+
+/// Link a device's dynamic row programs by index. The imported table is
+/// populated once by the browser. A pull stays entirely inside Wasm.
+#[must_use]
+pub fn row_dispatch() -> Vec<u8> {
+    let mut module = Module::new();
+    let mut types = TypeSection::new();
+    types.ty().function([ValType::I32; 5], []);
+    types.ty().function([ValType::I32; 3], []);
+    module.section(&types);
+    module.section(ImportSection::new().import(
+        "env",
+        "rows",
+        TableType {
+            element_type: RefType::FUNCREF,
+            table64: false,
+            minimum: 0,
+            maximum: None,
+            shared: false,
+        },
+    ));
+    module.section(FunctionSection::new().function(1));
+    module.section(ExportSection::new().export("collapse", ExportKind::Func, 0));
+    // (id, args, out) -> rows[id](first_row, end, tables, args, out)
+    let mut body = Function::new([]);
+    body.instruction(&I32Const(0))
+        .instruction(&I32Const(1))
+        .instruction(&I32Const(0))
+        .instruction(&LocalGet(1))
+        .instruction(&LocalGet(2))
+        .instruction(&LocalGet(0))
+        .instruction(&CallIndirect {
+            type_index: 0,
+            table_index: 0,
+        })
+        .instruction(&End);
+    module.section(CodeSection::new().function(&body));
+    module.finish()
 }

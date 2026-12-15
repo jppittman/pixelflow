@@ -428,8 +428,10 @@ pub fn mean_kernel() -> (ExprArena, ExprId) {
     let mean = terms
         .div(&Kernel::constant(MEAN_TERMS as f32))
         .max(&Kernel::constant(0.0));
-    let (a, r) = mean.parts();
-    (a.clone(), r)
+    // The row's contract is an open arena, so the kernel is spliced into one.
+    let mut arena = ExprArena::new();
+    let root = arena.splice_term(mean.term());
+    (arena, root)
 }
 
 /// The glyph-like fold at the three widths that decide how many sibling column
