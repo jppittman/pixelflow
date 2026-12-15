@@ -1,20 +1,25 @@
 # pixelflow-runtime/src/display
 
-**Is.** The seam between the lattice and the OS window (DENOTATION §5: a lattice
-is an extent and nothing else; a resize is a new extent). The OS reports an extent;
-this module has the platform allocate the frames a `collapse` writes into at it,
-lends them, takes them back and shows them. A backend *returns* what happened; one adapter sends it.
+**Is.** This module connects the lattice to the OS window (DENOTATION §5).
+The OS reports a drawable extent. The platform allocates frames at that
+extent, lends them to the renderer and presents the result. Backends
+return observations to the platform actor, which sends them to the engine.
 
 ## Owns
+- `PlatformActor` handles audio window management before OS dispatch. Audio
+  presentations bypass visual frame credit and go directly to the device.
 - The seam: `PlatformOps` and `DriverOut`/`DriverEmit`, the effects a step returns.
 - The adapter `PlatformActor<Ops>`, the only holder of the engine handle here and
   so the only place a `DriverEmit` becomes a send; `DriverActor<P>` is the troupe's
   `[main]` actor.
-- The buffers' lifecycle: `WindowKeeper` holds `n` frames per window generation,
-  `n = PlatformOps::FRAMES` (the platform's number, `>= 1`); at each surface change
-  it has the ops allocate `n` frames at the frame extent, keeps them at rest, grants
-  one on request, takes it back. `Generation`
-  stamps each buffer and `Presented::{Blit, Superseded}` is the one identity check.
+- `PlatformCore` composes pacing and buffer ownership. `VsyncCore` consumes
+  `DriverOut.refresh` observations, commands and render feedback. It can
+  grant one request per refresh, subject to the frame limit and available credit.
+- Each `SurfaceChanged` retires the previous generation immediately. Every
+  geometry event reaches the app in order. At `EndBatch`, outstanding demand
+  for a nonempty drawable materializes one pool of `PlatformOps::FRAMES`
+  buffers at the latest size. Frame requests sample geometry and generation
+  together so a late scene cannot bind to a replacement pool.
 - The message vocabulary (`Display{Data,Control,Mgmt,Event}`, `Window`, `Surface`).
 
 ## Never
@@ -40,9 +45,9 @@ called `frames` times.
 `messages.rs`: the vocabulary. `MetalOps` and `LinuxOps` live in `platform/`.
 
 ## Enforced by
-- Types: `DriverOut` is the only way out of a `PlatformOps` step; `Window` moves by
-  value (one holder); `Presented` is `#[must_use]` and names the superseded case;
-  the keeper, not the ops, calls `allocate`, so the count is the keeper's alone.
+- `DriverOut` carries the effects of a `PlatformOps` step. `Window` moves by
+  value (one holder). `Presented` is `#[must_use]` and names the superseded case.
+  The keeper checks the size of each new pool.
 - desloppify `effects-are-returned` (cites `DriverOut`).
 - `pixelflow-runtime/tests/platform_actor_tests.rs` (delegation through a mock
   `PlatformOps`; a backend emitting with no engine; `n` frames allocated through the
@@ -50,6 +55,8 @@ called `frames` times.
   each for n = 1, 2, 3 (`n` distinct frames lent, then none; a waiting request granted
   on release; a resize supersedes every old frame wherever it is; n = 1 is the single
   buffer; a point-extent frame refused).
+- `tests/macos_presentation/` drives `MetalOps` and a `WindowKeeper` together against a
+  window server: three frames lent, a held frame given back once, nothing leaked by resizes.
 - `scripts/check-cfg-encapsulation.sh` (no baseline entry here);
   `scripts/check-driver-cfg-coverage.sh` (each `use_*_display` has a CI job or gap).
 
@@ -57,9 +64,6 @@ called `frames` times.
 - The seam is not in `mod.rs` (2026-10-15): `PlatformOps` is in `ops.rs`, `Platform`
   in `platform.rs`, and `mod.rs`'s doc still describes a `DisplayDriver`. The
   behavioral-contracts skill names it; no Linear issue or plan closes it.
-- `driver.rs` still holds the deprecated `DisplayDriver` trait; only
-  `drivers/web/mod.rs` implements it, sending `EngineData::PresentComplete`, which no
-  longer exists. The web driver does not build (no wasm32 JIT backend); untracked.
 - `messages.rs` still documents a `PresentComplete` return; `Present` is the return
   under the pull protocol (mesh-migration design §8).
 - `drivers::MetalDisplayDriver` and `platform::PlatformDriver` are the same type on macOS.

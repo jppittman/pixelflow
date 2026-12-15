@@ -89,8 +89,8 @@ fn derivative_of_nested_composition() {
 #[test]
 fn at_sites_warp_coordinates_per_site() {
     let f = kernel!(|| X * X * Y);
-    let right = f.at(&Kernel::x().add(&Kernel::constant(1.0)), &Kernel::y());
-    let left = f.at(&Kernel::x().sub(&Kernel::constant(1.0)), &Kernel::y());
+    let right = f.at(Kernel::x().add(&Kernel::constant(1.0)), Kernel::y());
+    let left = f.at(Kernel::x().sub(&Kernel::constant(1.0)), Kernel::y());
     let central_dx = right.sub(&left).mul(&Kernel::constant(0.5));
 
     for (x, y) in [(2.0f32, 3.0f32), (-1.5, 0.5), (0.0, 4.0)] {
@@ -107,7 +107,7 @@ fn at_sites_warp_coordinates_per_site() {
 #[test]
 fn a_bare_use_and_a_warped_use_of_one_kernel_coexist() {
     let f = kernel!(|| X + Y * 10.0);
-    let swapped = f.at(&Kernel::y(), &Kernel::x());
+    let swapped = f.at(Kernel::y(), Kernel::x());
     let m = f.add(&swapped);
 
     for (x, y) in [(1.0f32, 2.0f32), (-3.0, 0.5)] {

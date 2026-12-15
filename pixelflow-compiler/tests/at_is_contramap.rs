@@ -40,14 +40,13 @@ fn bake(k: &Kernel) -> f32 {
     Lattice::eval_at(k, AT.0, AT.1)
 }
 
-/// Whether two kernels are one program: the same canonical key, what the
-/// JIT cache keys on.
+/// Compare the canonical expressions after linking call boundaries.
 fn assert_same_program(written: &Kernel, built: &Kernel) {
-    let (written_arena, written_root) = written.parts();
-    let (built_arena, built_root) = built.parts();
+    let (written_arena, written_root) = written.linked_parts();
+    let (built_arena, built_root) = built.linked_parts();
     assert_eq!(
-        canonical(written_arena, written_root).key,
-        canonical(built_arena, built_root).key,
+        canonical(&written_arena, written_root).key,
+        canonical(&built_arena, built_root).key,
         "written: {}\nbuilt:   {}",
         written_arena.display(written_root),
         built_arena.display(built_root),
@@ -169,7 +168,7 @@ fn observing_twice_is_observing_at_the_composite() {
 #[test]
 fn at_in_the_syntax_is_kernel_at() {
     let written = kernel_raw!(|| (X * X + Y).at(X + 1.0, Y * 2.0));
-    let built = kernel_raw!(|| X * X + Y).at(&x().add(&constant(1.0)), &y().mul(&constant(2.0)));
+    let built = kernel_raw!(|| X * X + Y).at(x().add(&constant(1.0)), y().mul(&constant(2.0)));
     assert_same_program(&written, &built);
     assert_eq!(bake(&written), 26.0, "(3 + 1)² + 2·5");
 }
@@ -194,7 +193,7 @@ fn a_fold_index_in_a_coordinate_is_not_captured_by_the_fields_fold() {
     assert_eq!(bake(&written), 27.0);
 
     let field = Kernel::sum_over(3, |j| x().add(j));
-    let built = Kernel::sum_over(2, |i| field.at(&x().add(i), &y()));
+    let built = Kernel::sum_over(2, |i| field.at(x().add(i), y()));
     assert_same_program(&written, &built);
 }
 
@@ -207,7 +206,7 @@ fn a_fold_index_in_a_coordinate_is_not_captured_by_the_fields_fold() {
 fn a_named_kernel_is_observed_where_it_is_asked_to_be() {
     let k = x().mul(&constant(10.0));
     assert_eq!(bake(&east_of(&k)), 40.0, "10 · (3 + 1)");
-    assert_eq!(bake(&east_of(&k.by_ref())), 40.0, "the name, expanded");
+    assert_eq!(bake(&east_of(k.by_ref())), 40.0, "the name, expanded");
 }
 
 /// A name is expanded only where it must be. At the sample there is nothing

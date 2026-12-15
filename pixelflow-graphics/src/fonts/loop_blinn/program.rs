@@ -20,9 +20,9 @@
 //! rounding to a row ([`pieces`], [`piece_row`]), which [`GlyphRows::of`]
 //! reads, as the builder's [`super::glyph`] does.
 
-use super::{piece_row, pieces, PIECE_ROW_COLS};
 use super::{COL_E0X, COL_E0Y, COL_E1X, COL_E1Y, COL_ROWS_HI, COL_ROWS_LO, COL_S, COL_SIGMA};
 use super::{COL_X0, COL_Y0};
+use super::{PIECE_ROW_COLS, piece_row, pieces};
 use crate::fonts::outline::Outline;
 use pixelflow_compiler::kernel;
 use pixelflow_core::{DiscreteManifold, Kernel, Lattice, Manifold};
@@ -230,7 +230,7 @@ impl FontPrograms {
         block
             .set_declared(glyph.block.iter().copied())
             .expect("a glyph's block is its count's arguments: the box, then ten per piece");
-        Lattice { extent }.collapse(&program.bind(&[]).with_uniforms(&block))
+        Lattice::new(extent).collapse(&program.bind(&[]).with_uniforms(&block))
     }
 }
 
@@ -245,7 +245,7 @@ fn program(pieces: usize) -> Kernel {
         .map(|_| one_piece(record([UNWRITTEN; PIECE_ROW_COLS])))
         .collect();
     glyph(
-        &ink(&instances),
+        ink(&instances),
         Bounds {
             x0: UNWRITTEN,
             y0: UNWRITTEN,
@@ -285,7 +285,7 @@ fn ink(terms: &[Kernel]) -> Kernel {
         [term] => term.clone(),
         _ => {
             let (left, right) = terms.split_at(terms.len() / 2);
-            sum2(&ink(left), &ink(right))
+            sum2(ink(left), ink(right))
         }
     }
 }

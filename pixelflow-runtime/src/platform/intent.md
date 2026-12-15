@@ -6,15 +6,19 @@ a lattice of (`PlatformPixel`, DENOTATION §5), and the `EventLoopWaker` that
 interrupts that platform's blocking poll from another thread. No logic of its own.
 
 ## Owns
-- The selection of `linux/` or `macos/`, as `#[cfg]` on `mod` items and on
+- The selection of `linux/`, `macos/` or `web.rs`, as `#[cfg]` on `mod` items and on
   single-line `pub use` and `pub type` items in `mod.rs`.
-- `ActivePlatform` (`PlatformActor<LinuxOps>` or `<MetalOps>`), `PlatformDriver`
+- `ActivePlatform` (`PlatformActor<LinuxOps>`, `<MetalOps>` or `<WebOps>`), `PlatformDriver`
   (the `DriverActor` over it), and the re-export of graphics' `PlatformPixel`
-  (`Bgra8` on Linux, else `Rgba8`), also re-exported through `pixel.rs`.
+  (`Bgra8` on Linux and macOS, else `Rgba8`), also re-exported through `pixel.rs`.
 - `PlatformMemory`, one dispatch line per OS from the sub-module that defines it
-  (`Vec<PlatformPixel>` on both today), and `PlatformFrame`, the frame of the two.
+  (`linux::memory::X11Memory`, a shared segment or a heap block; a BGRA `IOSurface` on
+  macOS, or a shared WASI frame with stripe endpoints), and `PlatformFrame`, the frame of the two.
 - `EventLoopWaker` and its implementations (`X11Waker`, `CocoaWaker`,
   `NoOpWaker`), and the macOS wake-token coalescing (`consume_wake_token`).
+
+- The [WASI session](web/session.rs) drives `PlatformDriver` from callbacks.
+  The [native exporter](export.rs) links the fixed scene and cue layouts.
 
 ## Never
 - No X11, Cocoa or Metal call in `mod.rs`; outside the wakers they live in
@@ -50,8 +54,7 @@ and `consume_wake_token` (`use_cocoa_display`).
 - `waker.rs` holds both platforms' wakers in one file, and one baselined
   `#[cfg(all(target_os = "macos", not(use_cocoa_display)))]` sits on
   `consume_wake_token`.
-- `PlatformDriver` has no user. Off Linux and macOS `ActivePlatform` is
-  undefined while `PlatformPixel` falls back to `Rgba8`.
+
 
 ## Decided in
 CLAUDE.md "Code Style" (platform `cfg` is encapsulation) and "Platform Notes";

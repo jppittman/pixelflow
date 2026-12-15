@@ -22,10 +22,10 @@
 use std::time::Instant;
 
 use pixelflow_core::Kernel;
-use pixelflow_graphics::render::color::Rgba8;
-use pixelflow_graphics::render::scene::{compile_packed_for, Scene};
 use pixelflow_graphics::render::Frame;
-use pixelflow_graphics::scene3d::{checker, sky, Hit, Plane, Ray, Rgba, Sphere};
+use pixelflow_graphics::render::color::Rgba8;
+use pixelflow_graphics::render::scene::{Scene, compile_packed_for};
+use pixelflow_graphics::scene3d::{Hit, Plane, Ray, Rgba, Sphere, checker, sky};
 
 const WIDTH: usize = 1920;
 const HEIGHT: usize = 1080;
@@ -73,7 +73,7 @@ fn packed_scene(color: &Rgba) -> Scene {
 /// world the `If`'s guard gets to skip in every other batch.
 fn sphere_coverage() -> f64 {
     let ray = ray();
-    let mask = sphere(&ray).mask().select(&k(1.0), &k(0.0));
+    let mask = sphere(&ray).mask().select(k(1.0), k(0.0));
     let scene = packed_scene(&Rgba::from([mask.clone(), mask.clone(), mask, k(1.0)]));
     let mut frame = Frame::<Rgba8>::new(WIDTH as u32, HEIGHT as u32);
     scene.render(&mut frame, 4);

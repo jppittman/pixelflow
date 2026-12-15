@@ -1,15 +1,12 @@
-//! Headless demo: bake a text run through the Kernel-based glyph pipeline
-//! and write it out as a PNG.
-//!
-//! This exercises the exact path the JIT-first font rewrite added:
-//! `text()` composes one fused coverage `Kernel` for the whole string,
-//! `Lattice::bake` JIT-compiles it once and tabulates coverage — no
-//! combinator scene graph, no jet domain, antialiasing from symbolic `Dwrt`.
-//!
-//! Run: `cargo run -p pixelflow-graphics --example font_demo -- out.png`
+//! Paint a run of text through the scene renderer and write its RGBA frame.
+//! Run with `cargo run --release -p pixelflow-graphics --example font_demo -- out.png`.
 
-use pixelflow_core::{Kernel, Lattice};
-use pixelflow_graphics::fonts::{text, Font};
+use pixelflow_graphics::fonts::{Font, text};
+use pixelflow_graphics::render::{
+    Frame,
+    color::Rgba8,
+    scene::{Scene, compile_packed_for},
+};
 
 const FONT_BYTES: &[u8] = include_bytes!("../assets/DejaVuSansMono-Fallback.ttf");
 
@@ -22,37 +19,13 @@ fn main() {
     let message = "pixelflow: fonts are Kernels now";
     let size = 32.0f32;
 
-    // `text` is convention-agnostic (raw glyph space); land on the
-    // rasterizer's pixel centers as a contramap, same as a raw glyph kernel.
-    let glyph = text(&font, message, size);
-    let kernel = glyph.kernel().at(
-        &Kernel::x().add(&Kernel::constant(0.5)),
-        &Kernel::y().add(&Kernel::constant(0.5)),
-    );
-
-    let width = 620u32;
-    let height = (size * 1.4) as u32;
-    // The winding sum reads a bound piece table (S1a), so bind it rather
-    // than a bare `Lattice::bake`.
-    let lattice = Lattice::frame(width as usize, height as usize);
-    let baked = glyph.bake(&kernel, lattice);
-
-    let coverage = baked.buffer();
-    println!(
-        "baked {}x{} texels, ink sum = {:.1}",
-        width,
-        height,
-        coverage.iter().sum::<f32>()
-    );
-
-    // Coverage -> grayscale-on-black RGBA8: bright text on a dark background.
-    let mut rgba = Vec::with_capacity(coverage.len() * 4);
-    for &c in coverage {
-        let v = (c.clamp(0.0, 1.0) * 255.0).round() as u8;
-        rgba.extend_from_slice(&[v, v, v, 255]);
-    }
-
-    write_png(&out_path, width, height, &rgba);
+    let run = text(&font, message, size);
+    let color = run.paint(0xffffff, 0x000000);
+    let [width, height] = [620, (size * 1.4) as u32];
+    let mut frame = Frame::<Rgba8>::new(width, height);
+    let program = compile_packed_for::<Rgba8>(&color, [width, height]);
+    Scene::Packed(program.bind_with(&[], &program.block())).render(&mut frame, 1);
+    write_png(&out_path, width, height, frame.as_bytes());
     println!("wrote {out_path}");
 }
 

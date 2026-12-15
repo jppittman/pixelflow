@@ -108,7 +108,15 @@ pub(crate) struct FieldExpr {
 #[derive(Debug, Clone)]
 pub(crate) struct LiteralExpr {
     pub(crate) value: Literal,
+    /// Resolved before scalar rounding.
+    pub(crate) lift: std::rc::Rc<std::cell::OnceCell<LiteralLift>>,
     pub(crate) span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum LiteralLift {
+    Field(Ident),
+    Word(u32),
 }
 
 /// What a numeric literal denotes, before its position gives it a type.
@@ -209,7 +217,8 @@ pub(crate) enum BinaryOp {
     Ge,
     Eq,
     Ne,
-    // `bool`s combine.
+    Shl,
+    // Masks or words combine.
     BitAnd,
     BitOr,
 }

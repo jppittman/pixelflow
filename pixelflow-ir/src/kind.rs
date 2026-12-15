@@ -1374,6 +1374,7 @@ mod index_space {
 #[cfg(test)]
 mod op_map {
     use super::{OpKind, OpMap};
+    use alloc::vec::Vec;
 
     #[test]
     fn iter_yields_every_op_paired_with_its_own_slot_in_index_order() {
@@ -1422,6 +1423,7 @@ mod op_map {
 #[cfg(test)]
 mod method_names {
     use super::{OpKind, known_method_names};
+    use alloc::vec::Vec;
 
     /// Every advertised name must resolve. Not every advertised name is its
     /// own canonical spelling — `from_name` is deliberately non-injective, and

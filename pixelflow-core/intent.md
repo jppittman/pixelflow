@@ -8,6 +8,9 @@ returns is the function, `index(collapse(f)) = f`. It defines no language
 or platform code.
 
 ## Owns
+- Explicit finite quadrature (`quadrature::Midpoint`), a library combinator
+  over ordinary sums. Its rule and count are chosen by the caller. There is
+  no implicit fallback from a continuous integral.
 - The domain: `Lattice`, an extent `[x, y]` with no origin or frame, and
   `IndexRange`, its one sub-lattice (indices, never coordinates).
 - The compiled object: `Manifold`, a `Kernel` compiled at a lattice's shape

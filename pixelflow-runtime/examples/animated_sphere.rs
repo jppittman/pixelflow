@@ -18,10 +18,10 @@
 use actor_scheduler::Message;
 use pixelflow_core::{Kernel, Uniform, UniformBlock};
 use pixelflow_graphics::render::packed::PackedManifold;
-use pixelflow_graphics::render::scene::{compile_platform_packed, Scene};
-use pixelflow_graphics::scene3d::{checker, sky, Plane, Ray, Rgba, Sphere};
+use pixelflow_graphics::render::scene::{Scene, compile_platform_packed};
+use pixelflow_graphics::scene3d::{Plane, Ray, Rgba, Sphere, checker, sky};
 use pixelflow_runtime::api::private::EngineData;
-use pixelflow_runtime::api::public::{AppData, EngineEvent, EngineEventControl, EngineEventData};
+use pixelflow_runtime::api::public::{AppData, EngineEvent, EngineEventData};
 use pixelflow_runtime::{Application, EngineConfig, EngineTroupe, RuntimeError, WindowConfig};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -106,7 +106,7 @@ impl CompiledScene {
 }
 
 /// The animated sphere application: it answers `RequestFrame` with the scene
-/// at that timestamp, and remembers the window's size.
+/// at that timestamp and drawable size.
 struct AnimatedSphereApp {
     start: Instant,
     /// Handle to send frames back to the engine. `Mutex` satisfies `Sync` for
@@ -115,16 +115,17 @@ struct AnimatedSphereApp {
     engine_handle: Mutex<pixelflow_runtime::api::private::EngineActorHandle>,
     /// The compiled scene, behind the same kind of uncontended lock.
     scene: Mutex<CompiledScene>,
-    size: Mutex<(u32, u32)>,
 }
 
 impl Application for AnimatedSphereApp {
     fn send(&self, event: EngineEvent) -> Result<(), RuntimeError> {
         match event {
             // The engine is ready for a frame — this is the pull.
-            EngineEvent::Data(EngineEventData::RequestFrame { timestamp, .. }) => {
+            EngineEvent::Data(EngineEventData::RequestFrame {
+                timestamp, target, ..
+            }) => {
                 let t = timestamp.duration_since(self.start).as_secs_f32();
-                let (width, height) = *self.size.lock().expect("size lock poisoned");
+                let (width, height) = (target.surface.frame_width, target.surface.frame_height);
                 let scene = self
                     .scene
                     .lock()
@@ -133,24 +134,13 @@ impl Application for AnimatedSphereApp {
                 self.engine_handle
                     .lock()
                     .expect("engine handle lock poisoned")
-                    .send(Message::Data(EngineData::FromApp(AppData::RenderSurface(
+                    .send(Message::Data(EngineData::FromApp(AppData::RenderFrame {
+                        target,
                         scene,
-                    ))))
+                    })))
                     .map_err(|e| RuntimeError::EventSendError(e.to_string()))?;
             }
-            EngineEvent::Control(EngineEventControl::Resized {
-                width_px,
-                height_px,
-                ..
-            })
-            | EngineEvent::Control(EngineEventControl::WindowCreated {
-                width_px,
-                height_px,
-                ..
-            }) => {
-                log::info!("App: window is {width_px}x{height_px}");
-                *self.size.lock().expect("size lock poisoned") = (width_px, height_px);
-            }
+
             EngineEvent::Control(ctrl) => {
                 log::debug!("App received Control event: {ctrl:?}");
             }
@@ -193,7 +183,6 @@ fn main() -> anyhow::Result<()> {
         start,
         engine_handle: Mutex::new(engine_handle_for_app),
         scene: Mutex::new(scene),
-        size: Mutex::new((WIDTH, HEIGHT)),
     };
 
     use pixelflow_runtime::WindowDescriptor;

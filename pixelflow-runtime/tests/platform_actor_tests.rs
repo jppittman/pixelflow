@@ -33,7 +33,7 @@ impl PlatformOps for MockOps {
 
     fn allocate(&mut self, surface: &Surface) -> PlatformFrame {
         self.push_log("Allocate");
-        PlatformFrame::new(surface.frame_width, surface.frame_height)
+        pixelflow_runtime::testing::frame(surface.frame_width, surface.frame_height)
     }
 
     fn handle_data(&mut self, msg: DisplayData, _out: &mut DriverOut) -> HandlerResult {
@@ -110,7 +110,7 @@ fn platform_actor_delegation() {
         .handle_data(DisplayData::Present {
             window: pixelflow_runtime::display::messages::Window {
                 id: pixelflow_runtime::api::private::WindowId(1),
-                frame: PlatformFrame::new(100, 100),
+                frame: pixelflow_runtime::testing::frame(100, 100),
                 width_px: 100,
                 height_px: 100,
                 scale: 1.0,
@@ -149,7 +149,7 @@ fn platform_ops_emit_without_an_engine() {
     impl PlatformOps for EmittingOps {
         const FRAMES: usize = 1;
         fn allocate(&mut self, surface: &Surface) -> PlatformFrame {
-            PlatformFrame::new(surface.frame_width, surface.frame_height)
+            pixelflow_runtime::testing::frame(surface.frame_width, surface.frame_height)
         }
         fn handle_data(&mut self, msg: DisplayData, out: &mut DriverOut) -> HandlerResult {
             let DisplayData::Present { window } = msg;
@@ -207,7 +207,7 @@ fn platform_ops_emit_without_an_engine() {
     out.emits.clear();
     let window = Window {
         id: WindowId(7),
-        frame: PlatformFrame::new(4, 4),
+        frame: pixelflow_runtime::testing::frame(4, 4),
         width_px: 4,
         height_px: 4,
         scale: 1.0,
@@ -221,17 +221,15 @@ fn platform_ops_emit_without_an_engine() {
     }
 }
 
-/// The platform makes frame memory; the keeper decides when. So every window the ops report —
-/// created or resized — costs exactly `FRAMES` calls to `allocate`, each at the surface's sample
-/// lattice rather than its point extent.
+/// A request materializes one pool at the latest drawable size in device pixels.
 #[test]
-fn platform_actor_allocates_n_frames_per_surface_change_through_its_ops() {
-    allocates_n_frames_per_surface_change::<1>();
-    allocates_n_frames_per_surface_change::<2>();
-    allocates_n_frames_per_surface_change::<3>();
+fn platform_actor_allocates_only_demanded_surfaces_through_its_ops() {
+    check_demanded_pool::<1>();
+    check_demanded_pool::<2>();
+    check_demanded_pool::<3>();
 }
 
-fn allocates_n_frames_per_surface_change<const N: usize>() {
+fn check_demanded_pool<const N: usize>() {
     use pixelflow_runtime::api::private::WindowId;
     use pixelflow_runtime::display::messages::DisplayEvent;
 
@@ -261,7 +259,7 @@ fn allocates_n_frames_per_surface_change<const N: usize>() {
                 .lock()
                 .unwrap()
                 .push((surface.frame_width, surface.frame_height));
-            PlatformFrame::new(surface.frame_width, surface.frame_height)
+            pixelflow_runtime::testing::frame(surface.frame_width, surface.frame_height)
         }
         fn handle_data(&mut self, _: DisplayData, _out: &mut DriverOut) -> HandlerResult {
             Ok(())
@@ -309,12 +307,23 @@ fn allocates_n_frames_per_surface_change<const N: usize>() {
             },
         })
         .expect("create");
+    assert!(allocated.lock().unwrap().is_empty());
+    actor
+        .handle_management(DisplayMgmt::RequestWindow)
+        .expect("request initial drawable");
     assert_eq!(
         *allocated.lock().unwrap(),
         vec![(80, 60); N],
-        "n = {N}: creating a window allocates n frames, at the lattice"
+        "n = {N}: the first request allocates one pool at the lattice"
     );
 
+    actor
+        .handle_control(DisplayControl::SetSize {
+            id: WindowId(1),
+            width: 45,
+            height: 25,
+        })
+        .expect("intermediate resize");
     actor
         .handle_control(DisplayControl::SetSize {
             id: WindowId(1),
@@ -322,14 +331,74 @@ fn allocates_n_frames_per_surface_change<const N: usize>() {
             height: 20,
         })
         .expect("resize");
+    assert_eq!(*allocated.lock().unwrap(), vec![(80, 60); N]);
+    actor
+        .handle_management(DisplayMgmt::RequestWindow)
+        .expect("request resized drawable");
     let allocated = allocated.lock().unwrap();
     assert_eq!(
         allocated.len(),
         2 * N,
-        "n = {N}: a resize allocates n more frames and nothing else allocates"
+        "n = {N}: the next request allocates exactly one replacement pool"
     );
     assert!(
         allocated[N..].iter().all(|&extent| extent == (100, 40)),
         "n = {N}: the resize's frames are at the new lattice: {allocated:?}"
+    );
+}
+
+#[test]
+fn audio_window_reuse_discards_retired_presentations_even_on_a_full_lane() {
+    use pixelflow_core::Kernel;
+    use pixelflow_runtime::audio::{AudioManagement, AudioScene, WindowError};
+    let (engine_handle, _sched) = create_engine_actor(None);
+    let ops = MockOps::new();
+    let log = ops.log.clone();
+    let mut actor = PlatformActor::new(ops, engine_handle);
+    let mut manage = |cmd| actor.handle_management(DisplayMgmt::Audio(cmd)).unwrap();
+    let grant = |manage: &mut dyn FnMut(AudioManagement)| {
+        let (request, mut reply) = AudioManagement::create();
+        manage(request);
+        reply.try_recv().unwrap()
+    };
+    assert!(matches!(grant(&mut manage), Err(WindowError::Offline)));
+    let mut scene = AudioScene::default();
+    let ramp = scene.bind(Kernel::x().periodic_x(0.5), ..);
+    manage(scene.reserve_windows(1.try_into().unwrap()));
+    let mut device = scene.prepare(8.try_into().unwrap());
+    let a = grant(&mut manage).unwrap();
+    assert!(matches!(grant(&mut manage), Err(WindowError::Exhausted)));
+    a.present(ramp).unwrap();
+    let mut output = [0.; 3];
+    device.render(&mut output);
+    assert_eq!(output, [0., 0.125, 0.25]);
+    use actor_scheduler::{mealy::PortTarget, spsc::TrySendError};
+    loop {
+        match a.try_deliver(ramp) {
+            Ok(()) => continue,
+            Err(TrySendError::Full(_)) => break,
+            Err(TrySendError::Disconnected(_)) => panic!("live device disconnected"),
+        }
+    }
+    manage(AudioManagement::destroy(a));
+    let b = grant(&mut manage).unwrap();
+    device.render(&mut output);
+    assert_eq!(output, [0.; 3]);
+    b.present(ramp).unwrap();
+    device.render(&mut output);
+    assert_eq!(output, [0., 0.125, 0.25]);
+    drop(b);
+    let c = grant(&mut manage).unwrap();
+    device.render(&mut output);
+    assert_eq!(output, [0.; 3]);
+    c.present(ramp).unwrap();
+    manage(AudioManagement::destroy(c));
+    let d = grant(&mut manage).unwrap();
+    d.present(ramp).unwrap();
+    device.render(&mut output);
+    assert_eq!(output, [0., 0.125, 0.25]);
+    assert!(
+        log.lock().unwrap().is_empty(),
+        "OS display backend received an audio message"
     );
 }
