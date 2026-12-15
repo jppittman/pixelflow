@@ -558,7 +558,8 @@ fn dense_slot<T: PartialEq + Copy>(table: &mut Vec<T>, decl: T) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arena::{ExprArena, ExprId, ExprNode};
+    use crate::arena::{ExprArena, ExprId};
+    use crate::expr::ExprData;
     use crate::kind::OpKind;
 
     /// Pins `canonical`'s bytes for a root that reaches an `Nary` node — the
@@ -615,9 +616,12 @@ mod tests {
         let x = y_first.push_var(0);
         let root_y_first = y_first.push_binary(OpKind::Add, x, y);
 
+        let operands = |a: &ExprArena, root: ExprId| -> Vec<ExprId> {
+            a.at(root).children().map(|c| a.id_of(c)).collect()
+        };
         assert_ne!(
-            x_first.node(root_x_first),
-            y_first.node(root_y_first),
+            operands(&x_first, root_x_first),
+            operands(&y_first, root_y_first),
             "the two roots really name their children by different ids"
         );
         assert_eq!(
@@ -1137,8 +1141,9 @@ mod tests {
         assert_eq!(relinked.uniforms().len(), ARGUMENTS);
         assert!(
             relinked
-                .nodes()
-                .any(|(_, node)| node == ExprNode::Uniform(UniformId(LAST as u64))),
+                .dag()
+                .iter()
+                .any(|node| *node == ExprData::Uniform(UniformId(LAST as u64))),
             "the last argument is read at slot {LAST}"
         );
     }
