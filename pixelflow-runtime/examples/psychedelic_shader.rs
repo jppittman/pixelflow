@@ -24,7 +24,7 @@ use pixelflow_graphics::render::packed::PackedManifold;
 use pixelflow_graphics::render::scene::{Scene, compile_platform_packed};
 use pixelflow_graphics::scene3d::Rgba;
 use pixelflow_runtime::api::private::EngineData;
-use pixelflow_runtime::api::public::{AppData, EngineEvent, EngineEventControl, EngineEventData};
+use pixelflow_runtime::api::public::{AppData, EngineEvent, EngineEventData};
 use pixelflow_runtime::{Application, EngineConfig, EngineTroupe, RuntimeError, WindowConfig};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -94,43 +94,32 @@ struct PsychedelicApp {
     engine_handle: Mutex<pixelflow_runtime::api::private::EngineActorHandle>,
     /// The compiled shader, behind the same kind of uncontended lock.
     scene: Mutex<CompiledScene>,
-    size: Mutex<(u32, u32)>,
 }
 
 impl Application for PsychedelicApp {
     fn send(&self, event: EngineEvent) -> Result<(), RuntimeError> {
-        match event {
-            EngineEvent::Data(EngineEventData::RequestFrame { timestamp, .. }) => {
-                let t = timestamp.duration_since(self.start).as_secs_f32();
-                let (width, height) = *self.size.lock().expect("size lock poisoned");
-                let scene = self
-                    .scene
-                    .lock()
-                    .expect("scene lock poisoned")
-                    .at(width, height, t);
+        let EngineEvent::Data(EngineEventData::RequestFrame {
+            timestamp, target, ..
+        }) = event
+        else {
+            return Ok(());
+        };
+        let t = timestamp.duration_since(self.start).as_secs_f32();
+        let (width, height) = (target.surface.frame_width, target.surface.frame_height);
+        let scene = self
+            .scene
+            .lock()
+            .expect("scene lock poisoned")
+            .at(width, height, t);
 
-                self.engine_handle
-                    .lock()
-                    .expect("engine handle lock poisoned")
-                    .send(Message::Data(EngineData::FromApp(AppData::RenderSurface(
-                        scene,
-                    ))))
-                    .map_err(|e| RuntimeError::EventSendError(e.to_string()))?;
-            }
-            EngineEvent::Control(
-                EngineEventControl::WindowCreated {
-                    frame_extent: [w, h],
-                    ..
-                }
-                | EngineEventControl::Resized {
-                    frame_extent: [w, h],
-                    ..
-                },
-            ) if w > 0 && h > 0 => {
-                *self.size.lock().expect("size lock poisoned") = (w, h);
-            }
-            _ => {}
-        }
+        self.engine_handle
+            .lock()
+            .expect("engine handle lock poisoned")
+            .send(Message::Data(EngineData::FromApp(AppData::RenderFrame {
+                target,
+                scene,
+            })))
+            .map_err(|e| RuntimeError::EventSendError(e.to_string()))?;
         Ok(())
     }
 }
@@ -161,7 +150,6 @@ fn main() -> anyhow::Result<()> {
         start,
         engine_handle: Mutex::new(engine_handle_for_app),
         scene: Mutex::new(CompiledScene::new(WIDTH, HEIGHT)),
-        size: Mutex::new((WIDTH, HEIGHT)),
     };
 
     use pixelflow_runtime::WindowDescriptor;

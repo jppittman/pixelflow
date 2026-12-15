@@ -1,82 +1,58 @@
 //! # PixelFlow Graphics
 //!
-//! Turns a **scene into pixels**: colours, fonts, and the compiled program
-//! that puts one in a frame.
+//! Describe a scene as a function of position, then compile it at the
+//! drawable extent. [`scene3d::Rgba`] holds four normalized channel fields
+//! or a choice between whole colors. The [packer](render::packed) quantizes
+//! the channels and preserves each choice as one conditional on packed words.
+//! [`Pixel::packed_shifts`] supplies the destination byte order.
 //!
-//! ```text
-//!   four channel kernels in [0, 1]        Frame<P>
-//!            │                               ▲
-//!            │  compile_packed_for::<P>      │
-//!            ▼                               │
-//!     PackedManifold  ──bind(buffers)──▶  PackedFrame
-//!                                            │
-//!                             Scene::render: one collapse call per stripe
+//! ## Render a CPU frame
+//!
 //! ```
-//!
-//! ## Colour is four kernels and a byte order
-//!
-//! A colour output is four `Kernel`s in `[0, 1]` — red, green, blue, alpha —
-//! and the pack that turns them into a `u32` pixel is **inside the compiled
-//! kernel**: `×255`, clamp, truncate, shift, or, all of it IR. The byte order
-//! comes from the frame's own pixel format ([`Pixel::packed_shifts`]), so the
-//! format a kernel packs for is the format the frame stores, by construction.
-//!
-//! ```ignore
+//! use pixelflow_graphics::{Frame, Rgba8, scene3d::Rgba};
 //! use pixelflow_graphics::render::scene::{compile_packed_for, Scene};
-//! use pixelflow_graphics::scene3d::Rgba;
-//! use pixelflow_graphics::Rgba8;
 //!
-//! let color = Rgba::from([red, green, blue, Kernel::constant(1.0)]);
-//! let scene = Scene::Packed(compile_packed_for::<Rgba8>(&color, [w, h]).bind(&[]));
-//! scene.render(&mut frame, threads);
+//! let color = Rgba::rgb(0xffba68);
+//! let program = compile_packed_for::<Rgba8>(&color, [64, 48]);
+//! let mut frame = Frame::<Rgba8>::new(64, 48);
+//! Scene::Packed(program.bind(&[])).render(&mut frame, 2);
+//! assert_eq!(&frame.as_bytes()[..4], &[255, 186, 104, 255]);
 //! ```
 //!
-//! [`Color`] and [`NamedColor`] are the semantic *input* side — ANSI, indexed
-//! palette, true colour — and `Color::to_f32_rgba` is the bridge into the four
-//! channels. They are data, not manifolds.
+//! For repeated scenes, [`render::scene::SceneLattice`] plans reusable
+//! static fields and [`render::scene::SceneProgram`] binds frame inputs.
+//! CPU workers claim bands aligned to the compiled traversal. On macOS
+//! the `metal` feature also supports a BGRA surface through the runtime.
 //!
-//! ## Fonts
+//! ## Geometry and lighting
 //!
-//! Vector glyphs (TTF) become coverage kernels. [`GlyphAtlas`](fonts::GlyphAtlas)
-//! bakes one glyph per tile into a single gatherable `f32` buffer — one
-//! `Lattice::bake` per glyph, cached — which the cell-grid scene kernel
-//! gathers from. `fonts::text` composes an uncached analytical text kernel;
-//! [`CachedText`] composes already-baked glyph samplers.
+//! [`sdf::Point`] groups antialiased hits with conservative bounds.
+//! [`lighting::CutoutLight`] queries the same contour for directional
+//! visibility and contact darkening. [`lighting::DiffuseSh`] supplies
+//! diffuse environment light. For analytic 3-D scenes, [`scene3d::Ray`]
+//! intersects spheres and planes. [`scene3d::Hit::select`] chooses the
+//! material or the background.
 //!
-//! ## Scenes
+//! ## Text and grids
 //!
-//! [`render::scene::compile_cell_grid_for`] is the terminal's: a shape that
-//! denotes four channel kernels over a cell buffer and a coverage atlas, with
-//! the grid's metric arriving per frame as a block of uniforms.
-//! [`scene3d::Rgba`] composes continuous materials and whole-color choices.
-//! [`sdf::Point`] groups antialiased hits with conservative support.
-//! [`scene3d`] also supplies analytic 3D geometry including `Ray::through_screen`, `Sphere::hit`,
-//! `Hit::select`, `checker`, `sky` — plain functions producing `Kernel`s,
-//! every derivative from `Kernel::dx()`/`dy()`.
+//! [`fonts::text()`] combines signed areas across a run of TrueType glyphs.
+//! For repeated glyphs, [`fonts::GlyphAtlas`] caches pixel-center coverage
+//! in one floating-point buffer. [`render::cell_grid::CellGridView`]
+//! specializes extents and metrics, then accepts fresh cell and atlas
+//! snapshots. [`render::scene::compile_cell_grid_for`] also supports
+//! animated metrics through uniforms.
 //!
-//! ## Pixel formats
-//!
-//! | Type | Layout | Usage |
-//! |------|--------|-------|
-//! | [`Rgba8`] | `[R, G, B, A]` | Web |
-//! | [`Bgra8`] | `[B, G, R, A]` | Linux X11, macOS `IOSurface` |
-//!
-//! [`PlatformPixel`] is this platform's choice, and the single statement of
-//! which byte order every packed kernel here packs for.
+//! [`Color`] and [`NamedColor`] describe ANSI, indexed and RGB inputs.
+//! [`Color::to_f32_rgba`] supplies the channel values. [`Rgba8`] and
+//! [`Bgra8`] describe storage. [`PlatformPixel`] selects the native layout.
 
-pub mod fonts;
-pub mod lighting;
+mod components;
+pub use components::*;
 pub mod render;
-pub mod scene3d;
-pub mod sdf;
 #[cfg(test)]
 mod test_support;
-
-// Re-export fonts (user-facing types only)
-pub use fonts::{CachedGlyph, CachedText, Font, GlyphCache};
 
 // Re-export render
 pub use render::color::{
     AttrFlags, Bgra8, Color, NamedColor, Pixel, PlatformPixel, Rgba8, WebPixel, X11Pixel,
 };
-pub use render::frame::Frame;

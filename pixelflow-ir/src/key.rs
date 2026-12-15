@@ -210,6 +210,26 @@ pub fn canonical(arena: &ExprArena, root: ExprId) -> Canonical {
     walk.finish()
 }
 
+/// Application layout for the JIT cache. Pair with the expanded canonical
+/// key, which records aliasing across caller and child slots. A fresh table
+/// of the same shape must not turn every application into a cache miss.
+#[cfg(feature = "std")]
+#[must_use]
+pub fn composition_key(arena: &ExprArena, root: ExprId) -> Vec<u8> {
+    fn encode(key: KernelKey, out: &mut Vec<u8>) {
+        let k =
+            crate::store::KernelStore::resolve(key).expect("application names an interned body");
+        let (body, r) = k.parts();
+        let bytes = composition_key(body, r);
+        out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(&bytes);
+    }
+    let mut walk = Walk::new(arena);
+    walk.encode_application = encode;
+    walk.post_order(root);
+    walk.finish().key
+}
+
 /// The canonical id of an arena node the walk has not emitted yet.
 // A canonical id is bounded by the arena's node count, so its width is
 // `ExprId`'s; widening `ExprId` widens these and the key's child references.
@@ -227,6 +247,7 @@ const UNVISITED: u32 = u32::MAX;
 /// kernel, in the copy, the second hash of it, the growth rehashes and the
 /// free; keyed on the digest alone with a chain beside it, still 4×.
 struct Walk<'a> {
+    encode_application: fn(KernelKey, &mut Vec<u8>),
     arena: &'a ExprArena,
     /// Arena id → canonical id, [`UNVISITED`] until the node is emitted.
     canon: Vec<u32>,
@@ -272,6 +293,7 @@ impl<'a> Walk<'a> {
         let len = arena.len();
         Self {
             arena,
+            encode_application: |key, out| out.extend_from_slice(&key.bits().to_le_bytes()),
             canon: vec![UNVISITED; len],
             table: vec![UNVISITED; (len * TABLE_SLOTS_PER_NODE).next_power_of_two()],
             starts: Vec::with_capacity(len),
@@ -460,7 +482,7 @@ impl<'a> Walk<'a> {
             // §8). Tag 14: 13 is the mask literal's.
             ExprNode::Apply(key_of, cx, cy) => {
                 self.scratch.push(14);
-                self.scratch.extend_from_slice(&key_of.bits().to_le_bytes());
+                (self.encode_application)(key_of, &mut self.scratch);
                 self.push_child(cx);
                 self.push_child(cy);
             }

@@ -49,6 +49,8 @@ pub enum EngineData {
     FromDriver(DisplayEvent),
     FromApp(crate::api::public::AppData),
     VSync {
+        /// Drawable sampled at this tick.
+        target: crate::display::messages::FrameTarget,
         timestamp: std::time::Instant,
         target_timestamp: std::time::Instant,
         refresh_interval: std::time::Duration,
@@ -67,11 +69,13 @@ impl std::fmt::Debug for EngineData {
             Self::FromDriver(event) => f.debug_tuple("FromDriver").field(event).finish(),
             Self::FromApp(data) => f.debug_tuple("FromApp").field(data).finish(),
             Self::VSync {
+                target,
                 timestamp,
                 target_timestamp,
                 refresh_interval,
             } => f
                 .debug_struct("VSync")
+                .field("target", target)
                 .field("timestamp", timestamp)
                 .field("target_timestamp", target_timestamp)
                 .field("refresh_interval", refresh_interval)
@@ -118,10 +122,12 @@ pub struct GreenReadyBundle {
         std::convert::Infallible,
         std::convert::Infallible,
     >,
-    pub(crate) forwarder: actor_scheduler::ActorHandle<
-        std::convert::Infallible,
-        std::convert::Infallible,
-        std::convert::Infallible,
+    pub(crate) forwarder: Option<
+        actor_scheduler::ActorHandle<
+            std::convert::Infallible,
+            std::convert::Infallible,
+            std::convert::Infallible,
+        >,
     >,
 }
 

@@ -17,9 +17,8 @@
 // and a comment that said so is precisely what let `store.rs` land three
 // unconditional `use std::` lines.
 //
-// What the `std` feature buys is exactly one module: [`store`], the
-// process-global map a `Ref` names into. See its docs for why that is the
-// whole of it.
+// The std feature enables the process-global store a Ref names into
+// and lazy memoization of the link signature for repeated compilation.
 #![cfg_attr(not(feature = "std"), no_std)]
 
 extern crate alloc;

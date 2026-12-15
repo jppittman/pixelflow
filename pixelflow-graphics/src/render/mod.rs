@@ -1,12 +1,18 @@
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub mod cell_grid;
 pub mod color;
+mod contract;
 pub mod frame;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub mod packed;
 pub mod pixel;
+#[cfg(not(target_os = "wasi"))]
 pub mod psychedelic;
 pub mod renderer;
+#[cfg(not(target_os = "wasi"))]
+pub mod scene;
+#[cfg(target_os = "wasi")]
+#[path = "web_scene.rs"]
 pub mod scene;
 
 #[cfg(test)]

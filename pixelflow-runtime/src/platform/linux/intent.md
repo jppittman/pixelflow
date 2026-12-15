@@ -30,13 +30,13 @@ for Xlib and nothing else; the pixel is `PlatformPixel` (`Pixel::packed_shifts`)
 - X to the runtime's vocabulary: keysym to `KeySymbol`, state bits to `Modifiers`,
   buttons 4-7 to `MouseScroll`, `ConfigureNotify` to `Resized`.
 - The selection protocol: CLIPBOARD and PRIMARY, one `PasteData` per `request_paste`.
-- The scale factor (`Xft.dpi / 96`, read once) and the poll: `handle_os` blocks in
-  `XNextEvent` when `Idle`; `X11Waker` interrupts it from another thread, and a
-  completion event ends it like any other event.
+- The scale factor (`Xft.dpi / 96`, read once) and event loop. When idle,
+  `handle_os` waits for an X event or the fallback clock deadline.
+  `X11Waker` can interrupt the wait from another thread.
 ## Never
 - No send to the engine: events leave through `DriverOut` (`out.event`, `out.blitted`).
 - No xlib call outside this directory except `X11Waker` (`platform/waker.rs`).
-- No frame allocation outside `allocate`, which the keeper calls per surface change.
+- `PlatformActor` requests frame memory through `allocate` on each surface change.
 - No thread, channel, timer or `XSync` on the present path; no runtime switch
   between the shared and heap paths: the path is the frame's memory.
 - No release before the server reports it: a shared frame leaves `in_flight` only

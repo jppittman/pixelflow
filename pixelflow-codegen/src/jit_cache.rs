@@ -55,9 +55,23 @@ use crate::emit::CompiledKernel;
 use crate::error::CompileError;
 use pixelflow_ir::LatticeShape;
 use pixelflow_ir::arena::{BufferDecl, UniformDecl};
-use pixelflow_ir::key::{Canonical, canonical};
 
-static CACHE: OnceLock<Mutex<HashMap<CacheKey, Arc<CompiledKernel>>>> = OnceLock::new();
+struct CpuEntry {
+    rows: Arc<CompiledKernel>,
+    pixels: OnceLock<Option<Arc<PixelTile>>>,
+}
+static CACHE: OnceLock<Mutex<HashMap<CacheKey, Arc<CpuEntry>>>> = OnceLock::new();
+
+/// Inner CPU loop for complete aligned rectangles on the compiled pixel grid.
+/// Buffer slots follow the row program. Tile indices precede caller uniforms.
+pub struct PixelTile {
+    /// Code compiled for exactly `extent`.
+    pub code: CompiledKernel,
+    /// Width and height written by one invocation.
+    pub extent: [usize; 2],
+    /// Index axes in the order expected by the private uniform prefix.
+    pub axes: Vec<usize>,
+}
 
 /// Compiled code plus the link: which identity each slot the code was
 /// compiled against binds.
@@ -78,7 +92,33 @@ pub struct Linked {
 
 use pixelflow_ir::{ExprArena, ExprId, Kernel};
 
-pub(crate) trait Backend {
+use pixelflow_search::runtime::tiles::{PixelCost, TilePlan, pixel_tile};
+
+pub(crate) trait Backend: PixelCost {
+    // Both backends bind a private quotient prefix followed by the same
+    // caller ABI as the frame. Only the target knows where indices live.
+    fn schedule(
+        &self,
+        kernel: &Kernel,
+        shape: LatticeShape,
+        buffers: &[BufferDecl],
+        uniforms: &[UniformDecl],
+    ) -> Result<Option<TilePlan>, CompileError>
+    where
+        Self: Sized,
+    {
+        let (a, root) = kernel.parts();
+        let Some(mut plan) =
+            pixel_tile(self, a, root, shape.extent()).map_err(CompileError::Optimization)?
+        else {
+            return Ok(None);
+        };
+        let mut slots = plan.arena.uniforms()[..plan.axes.len()].to_vec();
+        slots.extend_from_slice(uniforms);
+        (plan.arena, plan.root) = plan.arena.relink(plan.root, buffers, &slots);
+        Ok(Some(plan))
+    }
+
     type Program;
     type Error: From<CompileError>;
     fn emit(
@@ -110,6 +150,14 @@ pub(crate) trait Backend {
 }
 
 struct Cpu;
+impl PixelCost for Cpu {
+    fn frame_cost(&self, frame: &TilePlan) -> u128 {
+        frame.cost
+    }
+    fn tile_cost(&self, tile: &TilePlan) -> Option<u128> {
+        Some(tile.cost)
+    }
+}
 impl Backend for Cpu {
     type Program = emit::CompileResult;
     type Error = CompileError;
@@ -130,38 +178,15 @@ pub(crate) struct Plan {
 }
 
 pub(crate) fn plan(kernel: &Kernel, shape: LatticeShape) -> Plan {
-    let (arena, root) = kernel.parts();
-    // The link tables, and the key, are read off the kernel with every
-    // reference expanded. A `Ref` is a leaf whose body — and whose buffer and
-    // uniform declarations — are not in this arena, so a key taken off the
-    // arena alone would name a kernel other than the one that gets emitted,
-    // and the link handed back would be missing every slot the referent
-    // reads. Slot order is ABI, and a unit's uniforms are slots.
-    //
-    // Guarded rather than called unconditionally: the pass's own identity
-    // path still clones the arena, and this runs on every compile including
-    // the cache hits.
-    let holds_a_ref = arena.names_a_kernel();
-    let expanded = holds_a_ref.then(|| pixelflow_ir::passes::expand_refs_owned(arena, root));
-    let (linked_arena, linked_root) = match &expanded {
-        Some((linked, linked_root)) => (linked, *linked_root),
-        None => (arena, root),
-    };
-    let Canonical {
-        key: expanded_key,
-        buffers,
-        uniforms,
-    } = canonical(linked_arena, linked_root);
-
-    let key = CacheKey {
-        expanded: expanded_key,
-        shape,
-        as_written: holds_a_ref.then(|| canonical(arena, root).key),
-    };
+    let signature = kernel.link_signature();
     Plan {
-        buffers,
-        uniforms,
-        key,
+        buffers: signature.expanded.buffers.clone(),
+        uniforms: signature.expanded.uniforms.clone(),
+        key: CacheKey {
+            expanded: signature.expanded.key.clone(),
+            shape,
+            as_written: signature.composition.clone(),
+        },
     }
 }
 
@@ -191,33 +216,81 @@ pub(crate) fn plan(kernel: &Kernel, shape: LatticeShape) -> Plan {
 /// [`emit::compile`], because that is the boundary every route to machine code
 /// passes through and this is only one of them.
 pub fn compile(kernel: &pixelflow_ir::Kernel, shape: LatticeShape) -> Result<Linked, CompileError> {
+    lookup(kernel, shape).map(|(_, linked)| linked)
+}
+
+fn lookup(kernel: &Kernel, shape: LatticeShape) -> Result<(Arc<CpuEntry>, Linked), CompileError> {
     let Plan {
         buffers,
         uniforms,
         key,
     } = plan(kernel, shape);
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(hit) = cache.lock().expect("jit_cache: lock poisoned").get(&key) {
-        return Ok(Linked {
-            kernel: hit.clone(),
-            buffers,
-            uniforms,
-        });
-    }
-
-    // Compile outside the lock so concurrent distinct-kernel constructions
-    // don't serialize. A racing duplicate compile wastes work; the first
-    // insertion wins so all callers share one region.
-    let result = Cpu.compile(kernel, shape, &buffers, &uniforms)?;
-    let compiled = Arc::new(result.code);
-    let mut guard = cache.lock().expect("jit_cache: lock poisoned");
-    let kernel = guard.entry(key).or_insert(compiled).clone();
-    Ok(Linked {
-        kernel,
+    let hit = cache
+        .lock()
+        .expect("jit_cache: lock poisoned")
+        .get(&key)
+        .cloned();
+    let entry = match hit {
+        Some(entry) => entry,
+        None => {
+            // Compile outside the lock. A concurrent winner has the same ABI.
+            let result = Cpu.compile(kernel, shape, &buffers, &uniforms)?;
+            let mut guard = cache.lock().expect("jit_cache: lock poisoned");
+            guard
+                .entry(key)
+                .or_insert_with(|| {
+                    Arc::new(CpuEntry {
+                        rows: Arc::new(result.code),
+                        pixels: OnceLock::new(),
+                    })
+                })
+                .clone()
+        }
+    };
+    let linked = Linked {
+        kernel: entry.rows.clone(),
         buffers,
         uniforms,
-    })
+    };
+    Ok((entry, linked))
 }
+
+/// Compile the general row entry and, for pixel sampling, a profitable tile.
+/// The two entries always agree on the public binding layout.
+///
+/// # Errors
+/// Returns the optimizer or emission error for either entry.
+pub fn compile_pixels(
+    kernel: &Kernel,
+    shape: LatticeShape,
+) -> Result<(Linked, Option<Arc<PixelTile>>), CompileError> {
+    let (entry, linked) = lookup(kernel, shape)?;
+    if let Some(tile) = entry.pixels.get() {
+        return Ok((linked, tile.clone()));
+    }
+    let tile = Cpu
+        .schedule(kernel, shape, &linked.buffers, &linked.uniforms)?
+        .map(|p| -> Result<_, CompileError> {
+            let mut extent = p.tile;
+            // A vertical strip has no Y quotient. Split it into independent
+            // bands so the full height never becomes one worker's ticket.
+            if !p.axes.contains(&1) {
+                extent[1] = extent[1].min(DEFAULT_BAND_ROWS);
+            }
+            let code = Cpu.emit(&p.arena, p.root, LatticeShape::new(extent))?.code;
+            Ok(Arc::new(PixelTile {
+                code,
+                extent: extent.map(|n| n as usize),
+                axes: p.axes,
+            }))
+        })
+        .transpose()?;
+    Ok((linked, entry.pixels.get_or_init(|| tile).clone()))
+}
+
+/// Default CPU claim height for an unconstrained row traversal.
+pub const DEFAULT_BAND_ROWS: u32 = 8;
 
 /// The compile cache's key: what the code is a function of.
 ///
@@ -230,12 +303,9 @@ pub fn compile(kernel: &pixelflow_ir::Kernel, shape: LatticeShape) -> Result<Lin
 /// referent's identity — says it, and is `None` for a kernel that names no
 /// unit.
 ///
-/// The cost of keying on identity, recorded in
-/// docs/language/2026-09-25-the-language-is-kernel.md §4 O1: a unit's identity
-/// digests the uniforms it was minted with, so a font rebuilt over fresh
-/// uniforms is a new entry here, where the same structure without units
-/// would hit. A structural key that walks through the units is the caching
-/// JP has deferred.
+/// Applied bodies are keyed structurally. Their expanded key already
+/// contains the slot layout, including sharing across the call boundary.
+/// Explicit bare references retain their content identity.
 #[derive(PartialEq, Eq, Hash)]
 struct CacheKey {
     expanded: Vec<u8>,
@@ -258,6 +328,7 @@ mod tests {
     use pixelflow_ir::Kernel;
     use pixelflow_ir::arena::{BufferIdentity, ExprArena, UniformIdentity};
     use pixelflow_ir::fold::{Binder, Bound, Fold, Monoid};
+    use pixelflow_ir::key::{Canonical, canonical};
     use pixelflow_ir::kind::OpKind;
 
     const TEST_SHAPE: LatticeShape = LatticeShape::new([64, 64]);

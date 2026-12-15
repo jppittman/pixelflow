@@ -46,7 +46,7 @@
 //! quadrature have since been deleted from the IR and the e-graph: there is
 //! nothing left to write a glyph with but its formula.
 //!
-//! `τ` is [`Rise::monotone_root`], the one definition.
+//! `τ` is `Rise::monotone_root`, the one definition.
 //! Each control-polygon step is floored at `0` in the kernel — the
 //! certificate that makes the arc rise for *any* number a table holds, so
 //! the closed form's case analysis holds whatever the row. The host's split
@@ -125,14 +125,14 @@ const PIXEL_HALF: f32 = 0.5;
 /// point").
 const ONE_THIRD: f32 = 1.0 / 3.0;
 
-/// What [`Rise::monotone_root`] floors its radicand at: `√max(r, 0)`.
+/// What `Rise::monotone_root` floors its radicand at: `√max(r, 0)`.
 ///
 /// Part of the root's definition, not a tunable: below zero `√` is NaN, and
 /// above it the floor would move the root wherever the radicand is small
 /// but real.
 const RADICAND_FLOOR: f32 = 0.0;
 
-/// `2⁻¹⁰⁰`: what [`Rise::monotone_root`] floors its denominator at.
+/// `2⁻¹⁰⁰`: what `Rise::monotone_root` floors its denominator at.
 ///
 /// Where the floor is active the root is not the rise's inverse, and the
 /// heights that happens at are at most the floor above the arc's start, so
@@ -225,7 +225,7 @@ impl Glyph {
     /// Each contributor is masked to its own support first, and that is
     /// *exact*, not an approximation: a closed contour's signed area is
     /// **0** at every pixel its box does not reach (`Contour::new` refusing
-    /// an open contour is what licenses this), and [`Support::around`]
+    /// an open contour is what licenses this), and `Support::around`
     /// dilates the box past the pixel's own reach.
     ///
     /// The mask is also the *binning*: structurally every character is still
@@ -683,7 +683,7 @@ impl<E: Clone> Rise<E> {
     }
 
     /// `clamp(τ(δ), lo, hi)`: where the rise reaches `δ`, held to
-    /// `[lo, hi]` — `τ` being [`Rise::monotone_root`].
+    /// `[lo, hi]` — `τ` being `Rise::monotone_root`.
     fn reaches<T: Terms<Term = E>>(&self, terms: &mut T, delta: E, bounds: [E; 2]) -> E {
         let root = self.monotone_root(terms, delta);
         library::clamp(terms, root, bounds)
@@ -776,7 +776,7 @@ impl<E: Clone> RisingArc<E> {
     /// t₀ = clamp(τ_y(y − ½ − y₀), 0, 1)      t₁ = clamp(τ_y(y + ½ − y₀), 0, 1)
     /// ```
     ///
-    /// `τ` is a rise's inverse ([`Rise::monotone_root`]), so `t₀` and
+    /// `τ` is a rise's inverse (`Rise::monotone_root`), so `t₀` and
     /// `t₁` are where the arc enters and leaves the pixel's rows, held to
     /// the arc. `x` rises, so the clamp is `0` until the arc reaches the
     /// pixel's left edge, `1` once it has passed the right one, and
@@ -827,7 +827,7 @@ impl<E: Clone> RisingArc<E> {
     ///   coordinates, exact when they are close, rather than a rounded edge
     ///   less a coordinate.
     /// - The only quotients are the roots', `δ·(1/d)` with `d` floored at a
-    ///   positive literal ([`Rise::monotone_root`], "Emitted as
+    ///   positive literal (`Rise::monotone_root`, "Emitted as
     ///   `δ·(1/d)`"): never a `Recip` estimate, whatever the algebra proves
     ///   about `d`. `⅓` and `½` are products by literals.
     /// - The parameters resolve to about `2⁻²⁴`, and a parameter moved by

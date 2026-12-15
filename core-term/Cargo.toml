@@ -77,6 +77,7 @@ path = "src/main.rs"
 bench = false
 
 [features]
+metal-schedule-bench = ["pixelflow-codegen/metal", "pixelflow-codegen/schedule-experiment"]
 # Manual override features (optional - platform auto-detects)
 display_cocoa = ["pixelflow-runtime/display_cocoa"]
 display_x11 = ["pixelflow-runtime/display_x11"]
