@@ -113,7 +113,6 @@ impl ExprData {
 pub(crate) trait ExprBuilderExt {
     fn push_var(&mut self, var: u8) -> Id;
     fn push_placeholder(&mut self, placeholder: u64) -> Id;
-    fn push_const(&mut self, val: f32) -> Id;
     fn push_lit(&mut self, lit: Lit) -> Id;
     fn push_param(&mut self, param: u8) -> Id;
     fn push_buffer(&mut self, buf: BufferId) -> Id;
@@ -134,11 +133,6 @@ impl ExprBuilderExt for Builder<ExprData> {
 
     fn push_placeholder(&mut self, placeholder: u64) -> Id {
         self.push_unique(ExprData::Placeholder(placeholder), &[])
-    }
-
-    #[inline]
-    fn push_const(&mut self, val: f32) -> Id {
-        self.push_lit(Lit::Real(val))
     }
 
     #[inline]
@@ -701,7 +695,7 @@ mod tests {
     fn builder_ext_and_traversals() {
         let mut b = Builder::new();
         let x = b.push_var(0);
-        let c = b.push_const(2.0);
+        let c = b.push_lit(Lit::Real(2.0));
         let mul = b.push_binary(OpKind::Mul, x, c);
         let add = b.push_binary(OpKind::Add, mul, x);
         let rooted = b.finish(&[add]);
@@ -718,13 +712,13 @@ mod tests {
     fn subtree_equality() {
         let mut b1 = Builder::new();
         let x1 = b1.push_var(0);
-        let c1 = b1.push_const(42.0);
+        let c1 = b1.push_lit(Lit::Real(42.0));
         let add1 = b1.push_binary(OpKind::Add, x1, c1);
         let r1 = b1.finish(&[add1]);
 
         let mut b2 = Builder::new();
         let x2 = b2.push_var(0);
-        let c2 = b2.push_const(42.0);
+        let c2 = b2.push_lit(Lit::Real(42.0));
         let add2 = b2.push_binary(OpKind::Add, x2, c2);
         let r2 = b2.finish(&[add2]);
 
@@ -735,7 +729,7 @@ mod tests {
     fn copy_and_substitute() {
         let mut b1 = Builder::new();
         let x = b1.push_var(0);
-        let c = b1.push_const(10.0);
+        let c = b1.push_lit(Lit::Real(10.0));
         let root1 = b1.push_binary(OpKind::Mul, x, c);
         let r1 = b1.finish(&[root1]);
 
