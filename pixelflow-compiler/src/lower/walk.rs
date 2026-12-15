@@ -87,6 +87,18 @@ pub(crate) fn lower_entry<S: Site>(
     analyzed: &AnalyzedKernel,
     site: &mut S,
 ) -> syn::Result<S::Term> {
+    lower_with(entry, analyzed, site, |site, name| {
+        site.uniform(Scalar::Param(name.clone()))
+    })
+}
+
+/// Choose how scalar formals are bound before walking the same typed body.
+pub(crate) fn lower_with<S: Site>(
+    entry: Callable<'_>,
+    analyzed: &AnalyzedKernel,
+    site: &mut S,
+    scalar: impl Fn(&mut S, &Ident) -> S::Term,
+) -> syn::Result<S::Term> {
     let helpers = analyzed
         .def
         .fns()
@@ -97,10 +109,7 @@ pub(crate) fn lower_entry<S: Site>(
     let mut locals = Scopes::default();
     for parameter in analyzed.parameters(entry.params) {
         let (name, binding) = match parameter {
-            Parameter::Scalar(name) => (
-                name,
-                Binding::Value(site.uniform(Scalar::Param(name.clone()))),
-            ),
+            Parameter::Scalar(name) => (name, Binding::Value(scalar(site, name))),
             Parameter::Count(name) => (
                 name,
                 Binding::Count(site.uniform(Scalar::Count(name.clone()))),
@@ -169,6 +178,24 @@ impl<S: Site> Lowering<'_, S> {
             Expr::Ident(name) => self.resolve(name),
 
             Expr::Literal(lit) => {
+                use crate::ast::LiteralLift;
+                if let Some(lift) = lit.lift.get() {
+                    let word = match lift {
+                        LiteralLift::Field(ty) => return self.site.field_literal(ty, lit),
+                        LiteralLift::Word(word) => *word,
+                    };
+                    // Each half is exactly representable by a scalar literal.
+                    let lo = self.site.constant((word & 0xffff) as f32);
+                    let low = self.site.unary(OpKind::TruncToInt, lo);
+                    if word <= 0xffff {
+                        return Ok(low);
+                    }
+                    let hi = self.site.constant((word >> 16) as f32);
+                    let high = self.site.unary(OpKind::TruncToInt, hi);
+                    let shift = self.site.constant(16.);
+                    let shifted = self.site.binary(OpKind::Shl, [high, shift]);
+                    return Ok(self.site.binary(OpKind::BitOr, [shifted, low]));
+                }
                 let value = lit
                     .f32_value()
                     .expect("sema refuses a literal that is no `f32`");
@@ -192,9 +219,10 @@ impl<S: Site> Lowering<'_, S> {
                     BinaryOp::Ne => OpKind::Ne,
                     // A `bool` is a canonical mask lane — all-ones or all-zero
                     // — so bitwise AND/OR is logical AND/OR exactly. `sema`
-                    // types both operands as `bool`.
+                    // requires a pair of masks or a pair of words.
                     BinaryOp::BitAnd => OpKind::BitAnd,
                     BinaryOp::BitOr => OpKind::BitOr,
+                    BinaryOp::Shl => OpKind::Shl,
                 };
 
                 Ok(self.site.binary(op, [lhs, rhs]))
@@ -218,6 +246,10 @@ impl<S: Site> Lowering<'_, S> {
             Expr::Call(call) => {
                 let func = Name::of(&call.func);
                 if let Some(binding) = self.frame.locals.lookup(&func) {
+                    // A literal lifted into a function ignores both coordinates.
+                    if let Binding::Value(constant) = binding {
+                        return Ok(constant.clone());
+                    }
                     let Binding::Kernel(kernel) = binding else {
                         unreachable!("sema refuses applying a name that is not a kernel");
                     };

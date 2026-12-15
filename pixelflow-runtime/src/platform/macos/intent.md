@@ -1,10 +1,9 @@
 # pixelflow-runtime/src/platform/macos
 
-**Is.** The Cocoa end of the pull (DENOTATION §5): `MetalOps`, the `PlatformOps` that holds the
-`NSApplication` and its windows, reports each window's extent in points and in device pixels (a
-change of either is a new extent and a recompile), allocates frames as `IOSurface`s the
-collapse writes into, and shows one by making it the view's layer contents: no copy, no Metal.
-It runs on the main thread and carries no language.
+**Is.** The main-thread Cocoa implementation of `PlatformOps` (DENOTATION §5).
+`MetalOps` reports each window's size in points and pixels. Either change
+triggers recompilation. CPU and Metal render into the same kind of
+`IOSurface` that the view's layer displays.
 
 ## Owns
 - The `NSApplication`, every `MacWindow` (`NSWindow`, `NSView`, its plain backing `CALayer`, its
@@ -16,12 +15,16 @@ It runs on the main thread and carries no language.
   cannot show it). Tagged with the window's `ColorSpace` by an exhaustive `match`, read back
   or panic; the window server converts it for the display (sRGB red `205,0,0` shows as
   `188,39,26` on a P3 panel, as the old `CAMetalLayer` did).
+- With the `metal` feature, `render_metal` unlocks a surface held exclusively
+  by the renderer, reuses its texture view across frames and locks it
+  again after the command completes.
 - Presentation and release: `MacWindow::present` unlocks the frame and swaps it in as contents
   (one `CATransaction`, actions off); the frame it displaces is *held*. `release_unused`, at
   every `handle_os` pass, gives back (`out.blitted`), locked again, each held surface that
   `IOSurfaceIsInUse` says was let go of; the shown one is never checked. `DisplayLink`
-  (`-[NSView displayLinkWithTarget:selector:]`, macOS 14) runs in the pump's mode while anything
-  is held, its refresh only posting the coalesced wake. Dropping a window drops its frames.
+  (`-[NSView displayLinkWithTarget:selector:]`, macOS 14) runs in the pump's mode. It wakes the pump for
+  reclamation and supplies the visible view's source and target timestamps in
+  `DriverOut.refresh`. A platform subscription starts before the first present. Dropping a window drops its frames.
 - The event pump, `MetalOps::handle_os`: it hand-pumps `nextEventMatchingMask` in `PUMP_MODE`.
   Only the first wait blocks, and only on `Idle`; the queue then drains.
 - Points versus pixels: `Surface` carries points (`width_px`, `height_px`) and device pixels
@@ -42,7 +45,7 @@ It runs on the main thread and carries no language.
 ## Contract
 `mod.rs` declares `cocoa`, `display_link` and `surface` (both private), `events`, `platform`,
 `sys`, `window`, re-exports `MetalOps` and `Presentation`, and names `PlatformMemory`.
-`MetalOps` keeps its name with Metal gone: a rename touches CI, `xtask` and docs.
+`MetalOps` is the platform driver for both rendering backends.
 `MetalOps` implements `PlatformOps`: `allocate` (a surface at the lattice, pitch
 `bytesPerRow / 4`), `handle_data` (`Present`), `handle_control` (window, cursor, bell,
 clipboard, fullscreen), `handle_management` (`Create`, `Destroy`), `handle_os` (the pump).
@@ -54,10 +57,10 @@ clipboard, fullscreen), `handle_management` (`Create`, `Destroy`), `handle_os` (
 - `surface.rs` tests: a frame's pixels are the surface's base address; a collapse writes the same
   bytes into a surface as into a heap frame of its pitch. `window.rs` `abi_alignment`.
 - `tests/macos_presentation/` (`harness = false`: its tests run on the main thread, against the
-  runner's window server): a plain, top-left, never-redrawn layer; three surfaces lent; the link
-  runs only while something is held; a displaced surface pinned in use
-  (`IOSurfaceIncrementUseCount`) is kept, then given back once; resizes and `Destroy` leave
-  `IoSurfaceMemory::live()` where it started.
+  runner's window server): a plain, top-left, never-redrawn layer and three surfaces lent.
+  Covers pre-present refresh, reclamation without refresh and surfaces
+  pinned by `IOSurfaceIncrementUseCount`. Resize and `Destroy` restore
+  the starting `IoSurfaceMemory::live()` count.
 
 ## Behind
 - `objc.rs` is declared nowhere and compiled by nothing; `sys` and `cocoa` are the live pair.
@@ -74,5 +77,4 @@ clipboard, fullscreen), `handle_management` (`Create`, `Destroy`), `handle_os` (
 ## Decided in
 `docs/runtime/2026-12-11-zero-copy-presentation.md` §2, §3.7–3.9, §5 PR 3;
 `docs/runtime/pixelflow-runtime-engine-mesh-migration.md` §5.1 (`PlatformOps` returns events);
-the `CocoaWaker` header in `platform/waker.rs` (the `dispatch_async` hop); CLAUDE.md
-"Platform Notes".
+`platform/waker.rs` for the `dispatch_async` hop and CLAUDE.md "Platform Notes".

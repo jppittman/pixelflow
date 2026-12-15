@@ -27,7 +27,7 @@ pub struct MetalOps {
     // Mapping from NSWindow pointer to WindowId for event routing
     // Note: NSWindow is a wrapper around Id, so we cast Id to usize or wrap generic
     window_map: HashMap<usize, WindowId>,
-    // Handle to send events back to the engine
+    observe_refresh: bool,
 }
 
 unsafe impl Send for MetalOps {}
@@ -56,6 +56,7 @@ impl MetalOps {
 
         Ok(Self {
             app,
+            observe_refresh: false,
             windows: HashMap::new(),
             window_map: HashMap::new(),
         })
@@ -69,6 +70,12 @@ impl PlatformOps for MetalOps {
     /// was still in use 2–28% of the time, so with two the renderer would wait on the window
     /// server that often.
     const FRAMES: usize = 3;
+    fn observe_refresh(&mut self) {
+        self.observe_refresh = true;
+        for win in self.windows.values_mut() {
+            win.observe_refresh();
+        }
+    }
 
     /// An `IOSurface` at the surface's lattice, locked for the renderer. Its pitch is the
     /// surface's own `bytesPerRow / 4`.
@@ -109,6 +116,9 @@ impl PlatformOps for MetalOps {
 
     fn handle_control(&mut self, msg: DisplayControl, out: &mut DriverOut) -> HandlerResult {
         match msg {
+            DisplayControl::Pacing(_) | DisplayControl::Rendered(_) => {
+                unreachable!("platform consumes pacing events")
+            }
             DisplayControl::SetTitle { id, title } => {
                 if let Some(win) = self.windows.get_mut(&id) {
                     win.set_title(&title);
@@ -172,7 +182,10 @@ impl PlatformOps for MetalOps {
         match msg {
             DisplayMgmt::Create { settings } => {
                 match MacWindow::new(settings) {
-                    Ok(win) => {
+                    Ok(mut win) => {
+                        if self.observe_refresh {
+                            win.observe_refresh();
+                        }
                         let ptr = win.window.0;
                         let width = win.current_width;
                         let height = win.current_height;
@@ -214,6 +227,7 @@ impl PlatformOps for MetalOps {
                 }
             }
             // Answered by `PlatformActor` from its keeper; the ops hold no buffer.
+            DisplayMgmt::Audio(_) => unreachable!("audio management belongs to PlatformActor"),
             DisplayMgmt::RequestWindow => {}
         }
         Ok(())
@@ -377,6 +391,15 @@ impl PlatformOps for MetalOps {
             // transition the release follows: a message, an event, or a display refresh woke it.
             for win in self.windows.values_mut() {
                 processed_any |= win.release_unused(out);
+                if let Some(tick) = win.take_refresh() {
+                    processed_any = true;
+                    if out
+                        .refresh
+                        .is_none_or(|prev| tick.timestamp > prev.timestamp)
+                    {
+                        out.refresh = Some(tick);
+                    }
+                }
             }
 
             // Busy after real work so the scheduler re-drains its lanes before

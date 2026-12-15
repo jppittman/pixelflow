@@ -131,7 +131,7 @@ fn e2e_render_circle() {
     let u = Kernel::x().sub(&k(center)).div(&k(radius));
     let v = Kernel::y().sub(&k(center)).div(&k(radius));
     let inside = u.mul(&u).add(&v.mul(&v)).lt(&k(1.0));
-    let frame = render(&grayscale(&inside.select(&k(1.0), &k(0.0))), SIZE, SIZE);
+    let frame = render(&grayscale(&inside.select(k(1.0), k(0.0))), SIZE, SIZE);
 
     let center_idx = (SIZE / 2) as usize * SIZE as usize + (SIZE / 2) as usize;
     assert_eq!(

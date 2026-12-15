@@ -1581,7 +1581,18 @@ impl ExprArena {
     /// [`UniformIdentity`]: one instance read from twenty places is one slot,
     /// and two instances of one builder stay two.
     pub fn splice(&mut self, other: &ExprArena, root: ExprId) -> ExprId {
-        self.splice_with(other, root, |arena, slot| {
+        self.splice_replacing(other, root, &[])
+    }
+
+    /// Splice a fragment, stopping at source nodes already computed in this arena.
+    /// Each pair maps a source expression to its destination value.
+    pub fn splice_replacing(
+        &mut self,
+        other: &ExprArena,
+        root: ExprId,
+        replacements: &[(ExprId, ExprId)],
+    ) -> ExprId {
+        self.splice_with(other, root, replacements, |arena, slot| {
             let found = arena.uniform_slot_for(other.uniforms[slot.0 as usize]);
             arena.push_uniform(found)
         })
@@ -1591,11 +1602,27 @@ impl ExprArena {
     /// each uniform slot it reads becoming the node `input` builds for it
     /// here, built once however often the slot is read. `splice` places
     /// each by identity. Buffers merge by identity, as `splice`'s do.
-    fn splice_with<F>(&mut self, other: &ExprArena, root: ExprId, mut input: F) -> ExprId
+    fn splice_with<F>(
+        &mut self,
+        other: &ExprArena,
+        root: ExprId,
+        replacements: &[(ExprId, ExprId)],
+        mut input: F,
+    ) -> ExprId
     where
         F: FnMut(&mut ExprArena, UniformId) -> ExprId,
     {
         let mut id_map: Vec<Option<ExprId>> = vec![None; other.len()];
+        for &(old, new) in replacements {
+            assert!(
+                (new.0 as usize) < self.len(),
+                "replacement is outside destination"
+            );
+            assert!(
+                id_map[old.0 as usize].replace(new).is_none(),
+                "duplicate replacement"
+            );
+        }
         // Fragment-local BufferId -> this arena's slot, filled lazily.
         let mut buf_map: Vec<Option<BufferId>> = vec![None; other.buffers.len()];
         // Fragment-local UniformId -> the node `input` built for it.
@@ -3324,7 +3351,7 @@ mod composition_tests {
         let shared = host.push_unary(OpKind::Sqrt, x);
         let mut built = 0;
         let copies = slots.map(|slot| {
-            host.splice_with(&template, body, |arena, input| {
+            host.splice_with(&template, body, &[], |arena, input| {
                 built += 1;
                 match input.0 {
                     0 => arena.push_uniform(slot),

@@ -40,8 +40,8 @@ const PIXEL_CENTER: f32 = 0.5;
 /// `(i + ½, j + ½)`.
 fn at_texel_centres(glyph: &Glyph) -> Kernel {
     glyph.kernel().at(
-        &Kernel::x().add(&Kernel::constant(PIXEL_CENTER)),
-        &Kernel::y().add(&Kernel::constant(PIXEL_CENTER)),
+        Kernel::x().add(&Kernel::constant(PIXEL_CENTER)),
+        Kernel::y().add(&Kernel::constant(PIXEL_CENTER)),
     )
 }
 

@@ -204,7 +204,7 @@ fn a_number_used_as_a_mask_is_a_type_error() {
     );
     let err = refusal(quote! { || X & Y });
     assert!(
-        err.contains("expected `bool`, found `f32`") && err.contains("`&`"),
+        err.contains("`bool`s or `u32`s") && err.contains("`&`"),
         "got: {err}"
     );
 }
@@ -250,7 +250,7 @@ fn a_let_annotation_is_checked() {
         "got: {err}"
     );
     let err = refusal(quote! { || { let m: u32 = X; m } });
-    assert!(err.contains("`f32` or a `bool`"), "got: {err}");
+    assert!(err.contains("expected `u32`, found `f32`"), "got: {err}");
 }
 
 /// A parameter's declared type is honored: an `f32` is a number, and
@@ -258,7 +258,7 @@ fn a_let_annotation_is_checked() {
 #[test]
 fn a_parameter_type_is_honored() {
     let err = refusal(quote! { |n: i32| X + n });
-    assert!(err.contains("`f32` or a `bool`"), "got: {err}");
+    assert!(err.contains("`f32`, a `u32` or a `bool`"), "got: {err}");
     let err = refusal(quote! { |m: bool| if m { X } else { Y } });
     assert!(
         err.contains("an entry's parameter is an `f32`"),
@@ -738,11 +738,11 @@ fn a_usize_is_not_a_declared_value_type() {
         ),
         (
             quote! { pub fn f() -> usize { 4 } },
-            "a kernel `fn` returns an `f32` or a `bool`",
+            "a kernel `fn` returns an `f32`, a `u32` or a `bool`",
         ),
         (
             quote! { || { let n: usize = 4; X } },
-            "a `let` in a kernel body is an `f32` or a `bool`",
+            "a `let` in a kernel body is an `f32`, a `u32` or a `bool`",
         ),
     ];
     for (input, expected) in cases {
@@ -1218,5 +1218,25 @@ fn a_projection_takes_one_argument() {
     for input in [quote! { || DX(X, Y) }, quote! { || V() }] {
         let err = refusal(input);
         assert!(err.contains("takes 1 argument, but"), "got: {err}");
+    }
+}
+
+#[test]
+fn words_are_distinct_from_numbers_and_masks() {
+    accepted(quote! {
+        fn combine(a: u32, b: u32) -> u32 { a | b }
+        pub fn Word(x: f32) -> u32 {
+            let w: u32 = x.trunc_to_int();
+            if x > 0.0 { combine(w, w << 31) } else { w }
+        }
+    });
+    for input in [
+        quote! { pub fn W(x:f32) -> u32 { x.trunc_to_int() << 32 } },
+        quote! { pub fn W(x:f32) -> u32 { x.trunc_to_int() << x } },
+        quote! { pub fn W(x:f32) -> u32 { x.trunc_to_int() | (x > 0.0) } },
+        quote! { pub fn W(x:f32) -> f32 { x.trunc_to_int() + x } },
+        quote! { pub fn W(x:f32) -> u32 { x << 8 } },
+    ] {
+        refusal(input);
     }
 }

@@ -50,6 +50,8 @@ pub struct LinuxOps {
     /// may read it, so it must not be lent (§2, "Release is a fact the OS reports").
     in_flight: Vec<(xshm::ShmSeg, Window)>,
     window: Option<X11Window>,
+    clock: Option<super::refresh::Clock>,
+    observe_refresh: bool,
 }
 
 impl LinuxOps {
@@ -88,6 +90,8 @@ impl LinuxOps {
             memory,
             in_flight: Vec::with_capacity(Self::FRAMES),
             window: None,
+            clock: None,
+            observe_refresh: false,
         })
     }
 
@@ -125,6 +129,11 @@ impl LinuxOps {
     /// One event read off the connection: a completion releases its frame, anything else is
     /// mapped for the engine.
     fn dispatch(&mut self, event: &xlib::XEvent, out: &mut DriverOut) -> Result<(), HandlerError> {
+        if let Some(clock) = &mut self.clock
+            && let Some(tick) = clock.event(self.connection.display(), event)?
+        {
+            out.refresh = Some(tick);
+        }
         if let Some(shmseg) = self.completion(event) {
             return self.release(shmseg, out);
         }
@@ -145,6 +154,9 @@ impl LinuxOps {
 }
 
 impl PlatformOps for LinuxOps {
+    fn observe_refresh(&mut self) {
+        self.observe_refresh = true;
+    }
     /// One frame shown while the next is drawn: the server reports it has read a shared
     /// segment about 0.5 ms after the put (§5 PR 2), and a heap frame is free as soon as it is
     /// copied, so a second frame keeps the renderer busy.
@@ -192,6 +204,9 @@ impl PlatformOps for LinuxOps {
     ) -> Result<(), actor_scheduler::HandlerError> {
         if let Some(window) = &mut self.window {
             match ctrl {
+                DisplayControl::Pacing(_) | DisplayControl::Rendered(_) => {
+                    unreachable!("platform consumes pacing events")
+                }
                 DisplayControl::SetTitle { title, .. } => {
                     window.set_title(&title);
                 }
@@ -246,6 +261,12 @@ impl PlatformOps for LinuxOps {
                                 scale: window.scale_factor,
                             },
                         });
+                        if self.observe_refresh {
+                            self.clock = Some(super::refresh::Clock::new(
+                                self.connection.display(),
+                                window.window,
+                            ));
+                        }
                         self.window = Some(window);
                     }
                     Err(e) => {
@@ -260,6 +281,7 @@ impl PlatformOps for LinuxOps {
                 // Drop the window to close it, then collect every frame still being read: the
                 // sync is the input after which every completion for a put already sent is
                 // queued, and with no window there is no event pump to wait for them.
+                self.clock = None;
                 self.window = None;
                 // SAFETY: a round trip on a live connection.
                 unsafe { xlib::XSync(self.connection.display(), xlib::False) };
@@ -273,6 +295,7 @@ impl PlatformOps for LinuxOps {
                 }
             }
             // Answered by `PlatformActor` from its keeper; the ops hold no buffer.
+            DisplayMgmt::Audio(_) => unreachable!("audio management belongs to PlatformActor"),
             DisplayMgmt::RequestWindow => {}
         }
         Ok(())
@@ -291,6 +314,15 @@ impl PlatformOps for LinuxOps {
         // If Busy, check pending without blocking. If Idle, block on XNextEvent (the waker
         // interrupts it; so does a completion).
         // SAFETY: event reads on a live connection.
+        if let Some(clock) = &mut self.clock {
+            let wait =
+                matches!(status, SystemStatus::Idle) && unsafe { xlib::XPending(display) == 0 };
+            if let Some(tick) = clock.fallback(display, wait)? {
+                out.refresh = Some(tick);
+                self.drain_pending(out)?;
+                return Ok(ActorStatus::Busy);
+            }
+        }
         let has_event = match status {
             SystemStatus::Idle => true,
             SystemStatus::Busy => unsafe { xlib::XPending(display) > 0 },

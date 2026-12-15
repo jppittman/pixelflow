@@ -38,7 +38,35 @@ const TESTS: &[(&str, Test)] = &[
         "it_should_leak_no_surface_across_resizes_and_destroy",
         no_leak_across_resizes,
     ),
+    (
+        "display_link_drives_frames_before_the_first_present",
+        native_refresh,
+    ),
 ];
+
+fn native_refresh(ops: &mut MetalOps) {
+    ops.observe_refresh();
+    let surface = open(ops, 200, 120);
+    let mut previous = None;
+    let mut count = 0;
+    while count < 6 {
+        let mut out = DriverOut::default();
+        ops.handle_os(SystemStatus::Idle, &mut out)
+            .expect("pump refresh");
+        let Some(sample) = out.refresh else { continue };
+        assert!(sample.target_timestamp > sample.timestamp);
+        assert_eq!(
+            sample.target_timestamp - sample.timestamp,
+            sample.refresh_interval
+        );
+        if let Some(last) = previous {
+            assert!(sample.timestamp > last);
+        }
+        previous = Some(sample.timestamp);
+        count += 1;
+    }
+    close(ops, surface.id);
+}
 
 /// How long one test may take before the runner says which one hung and exits. A pump that
 /// is never woken blocks forever; this turns that into a named failure.

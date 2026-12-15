@@ -51,6 +51,9 @@ default-features = false
 pkg-config = "0.3"
 
 [dev-dependencies]
+pixelflow-ir = { path = "../pixelflow-ir" }
+pixelflow-search = { path = "../pixelflow-search" }
+pixelflow-codegen = { path = "../pixelflow-codegen" }
 test-log = "0.2"
 rexpect = "0.6"
 criterion = "0.5"
@@ -73,6 +76,7 @@ path = "src/main.rs"
 bench = false
 
 [features]
+metal-schedule-bench = ["pixelflow-codegen/metal", "pixelflow-codegen/schedule-experiment"]
 # Manual override features (optional - platform auto-detects)
 display_cocoa = ["pixelflow-runtime/display_cocoa"]
 display_x11 = ["pixelflow-runtime/display_x11"]

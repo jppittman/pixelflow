@@ -40,6 +40,9 @@ use syn::Ident;
 #[derive(Default)]
 pub(super) struct Staged {
     statements: Vec<TokenStream>,
+    /// Fresh host locals carrying a library value instead of an arena id.
+    fields: std::collections::HashMap<Ident, Ident>,
+    inputs: Vec<Ident>,
     /// How many variables have been named: every one is fresh.
     named: u64,
     /// The folds open, innermost last: the variable holding each, and the
@@ -66,6 +69,95 @@ impl Staged {
             let mut __arena = ::pixelflow_core::__macro::ir::arena::ExprArena::new();
             #(#statements)*
             #kernel
+        })
+    }
+
+    /// Rust owns the representation of a library field. Scalar operations
+    /// still lower through the ordinary arena, including the mask of a choice.
+    pub(super) fn field(
+        entry: &crate::ast::FnItem,
+        result: &Ident,
+        analyzed: &AnalyzedKernel,
+    ) -> syn::Result<TokenStream> {
+        let mut site = Staged::default();
+        let mut params = Vec::new();
+        let mut bindings = std::collections::HashMap::new();
+        for param in &entry.params {
+            let name = &param.name;
+            let value = if crate::ast::is_f32(&param.ty) {
+                params.push(emitted!(#name: impl ::core::convert::Into<::pixelflow_core::Kernel>));
+                let input = site
+                    .step(emitted!(::core::convert::Into::<::pixelflow_core::Kernel>::into(#name)));
+                site.inputs.push(input.clone());
+                site.step(emitted!({let (__source,__root)=#input.parts(); __arena.splice(__source,__root)}))
+            } else {
+                let ty = crate::ast::bare_name(&param.ty).expect("checked field parameter");
+                params.push(emitted!(#name: impl ::core::convert::Into<#ty>));
+                site.field_step(ty, emitted!(::core::convert::Into::<#ty>::into(#name)))
+            };
+            bindings.insert(name, value);
+        }
+        let root = crate::lower::lower_with(entry.callable(), analyzed, &mut site, |_, name| {
+            bindings[name].clone()
+        })?;
+        let statements = site.statements;
+        let attrs = &entry.attrs;
+        let vis = &entry.vis;
+        let name = &entry.name;
+        Ok(emitted! {
+            #(#attrs)*
+            #[must_use]
+            #vis fn #name(#(#params),*) -> #result {
+                let mut __arena=::pixelflow_core::__macro::ir::arena::ExprArena::new();
+                #(#statements)*
+                #root
+            }
+        })
+    }
+
+    fn field_step(&mut self, ty: &Ident, code: TokenStream) -> Ident {
+        let value = self.step(code);
+        self.fields.insert(value.clone(), ty.clone());
+        value
+    }
+
+    /// A word entry binds its scalar names to grafted expressions.
+    pub(super) fn word(
+        entry: &crate::ast::FnItem,
+        analyzed: &AnalyzedKernel,
+    ) -> syn::Result<TokenStream> {
+        let mut site = Staged::default();
+        let root = crate::lower::lower_with(entry.callable(), analyzed, &mut site, |_, name| {
+            name.clone()
+        })?;
+        let statements = site.statements;
+        let names: Vec<_> = entry.params.iter().map(|p| &p.name).collect();
+        let n = names.len();
+        let attrs = &entry.attrs;
+        let vis = &entry.vis;
+        let name = &entry.name;
+        Ok(emitted! {
+            #(#attrs)*
+            #[derive(Clone, Copy)]
+            #[allow(non_camel_case_types)]
+            #vis struct #name;
+            impl #name {
+                /// Apply the word kernel to scalar fields in the caller's scope.
+                #[must_use]
+                #vis fn at(self, #(#names: impl ::core::convert::Into<::pixelflow_core::Kernel>),*) -> ::pixelflow_core::Bits {
+                    ::pixelflow_core::Bits::build_word(
+                        [#(&::core::convert::Into::<::pixelflow_core::Kernel>::into(#names)),*],
+                        |mut __arena, [#(#names),*]| {
+                            #(#statements)*
+                            __arena.compact(#root)
+                        })
+                }
+
+                /// The same entry as a composable N-ary function.
+                #vis fn kernel(self) -> ::pixelflow_core::KernelFn<#n, impl Fn([::pixelflow_core::Kernel; #n]) -> ::pixelflow_core::Bits> {
+                    ::pixelflow_core::KernelFn::new(move |[#(#names),*]| self.at(#(#names),*))
+                }
+            }
         })
     }
 
@@ -110,6 +202,18 @@ impl Site for Staged {
     type Term = Ident;
     type Argument = Ident;
 
+    fn field_literal(&mut self, ty: &Ident, lit: &crate::ast::LiteralExpr) -> syn::Result<Ident> {
+        let code = match lit.value {
+            crate::ast::Literal::Int(n) => {
+                let value = u32::try_from(n)
+                    .map_err(|_| syn::Error::new(lit.span, "field integer literal exceeds u32"))?;
+                emitted!(<#ty as ::core::convert::From<u32>>::from(#value))
+            }
+            crate::ast::Literal::F32(v) => emitted!(<#ty as ::core::convert::From<f32>>::from(#v)),
+        };
+        Ok(self.field_step(ty, code))
+    }
+
     fn constant(&mut self, value: f32) -> Ident {
         // By bit pattern, for `node`'s reason.
         let bits = value.to_bits();
@@ -132,6 +236,23 @@ impl Site for Staged {
     }
 
     fn ternary(&mut self, op: pixelflow_ir::OpKind, [a, b, c]: [Ident; 3]) -> Ident {
+        if let Some(ty) = self.fields.get(&b).cloned() {
+            assert_eq!(
+                op,
+                pixelflow_ir::OpKind::If,
+                "field values require a choice"
+            );
+            let inputs = &self.inputs;
+            let code = emitted!({
+                let (__dag,__root)=__arena.compact(#a);
+                let mut __mask=::pixelflow_core::Kernel::from_parts(__dag,__root);
+                #(for (__id,__data) in #inputs.buffer_data() {
+                    __mask=__mask.with_buffer_data(__id,::core::clone::Clone::clone(__data));
+                })*
+                #ty::select(&#b,&__mask,&#c)
+            });
+            return self.field_step(&ty, code);
+        }
         let op = opkind_to_tokens(op);
         self.step(emitted!(__arena.push_ternary(#op, #a, #b, #c)))
     }
@@ -172,8 +293,10 @@ impl Site for Staged {
 
     fn kernel_parameter(&mut self, name: &Ident) -> syn::Result<Ident> {
         let argument = self.fresh("__k");
+        let input =
+            self.step(emitted!(::core::convert::Into::<::pixelflow_core::Kernel>::into(#name)));
         self.statements
-            .push(emitted! { let #argument = __arena.admit(#name); });
+            .push(emitted! { let #argument = __arena.admit(&#input); });
         Ok(argument)
     }
 

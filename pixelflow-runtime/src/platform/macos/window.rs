@@ -307,6 +307,18 @@ impl MacWindow {
         }
     }
 
+    pub(super) fn observe_refresh(&mut self) {
+        self.link.observe();
+    }
+
+    pub(super) fn take_refresh(&self) -> Option<crate::vsync_actor::Refresh> {
+        let refresh = self.link.take_refresh()?;
+        // SAFETY: AppKit owns this live window on the main thread.
+        let state: usize = unsafe { sys::send(self.window.0, sys::sel(b"occlusionState\0")) };
+        const VISIBLE: usize = 1 << 1;
+        (state & VISIBLE != 0).then_some(refresh)
+    }
+
     pub fn show(&mut self) {
         self.window.make_key_and_order_front();
     }

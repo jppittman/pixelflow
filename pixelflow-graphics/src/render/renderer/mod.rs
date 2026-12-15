@@ -1,16 +1,13 @@
-//! # The render actor: a scene, a frame, and three priority lanes
+//! # The render actor
 //!
-//! Rendering a scene is [`Scene::render`](crate::render::scene::Scene::render)
-//! — one collapse call per stripe, stripes across threads. This module is what
-//! drives it *asynchronously*: an actor that owns the pause/resume and
-//! thread-count state, takes a [`RenderRequest`] (scene + frame + the caller's
-//! own payload) on its Data lane, and hands the frame back on a
-//! [`RenderResponse`] whether or not it drew into it.
+//! A [`RenderRequest`] carries a scene, frame and caller payload. The actor
+//! delegates drawing to the frame storage's [`RenderTarget`](crate::render::scene::RenderTarget)
+//! implementation. The default target renders CPU bands. A macOS surface
+//! can also run a Metal scene. [`RenderResponse`] returns the frame and
+//! payload even when rendering is paused.
 //!
-//! The split is the one `vsync_actor.rs` uses: [`RenderCore`](actor::RenderCore)
-//! is the pure decision core, table-testable with no scheduler in the loop, and
-//! [`RendererActor`] is the thin adapter that owns the response channel and the
-//! bootstrap handshake.
+//! `RenderCore` owns pause state and the CPU thread count. [`RendererActor`]
+//! handles the startup handshake and response channel.
 
 pub mod actor;
 pub mod messages;

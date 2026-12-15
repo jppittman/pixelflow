@@ -554,7 +554,12 @@ pub(crate) fn splice(
     donor_env: &Environment,
 ) -> Id {
     let mut table = root.dag().side_table(None);
-    let mut buf_map: Vec<Option<BufferId>> = alloc::vec![None; donor_env.buffers.len()];
+    // A named sampler can read a slot without an explicit Buffer node.
+    let buf_map: Vec<_> = donor_env
+        .buffers
+        .iter()
+        .map(|&d| env.slot_for_buffer(d))
+        .collect();
     let uni_map: Vec<UniformId> = donor_env
         .uniforms
         .iter()
@@ -569,14 +574,7 @@ pub(crate) fn splice(
         if expanded {
             let data = match *node {
                 ExprData::Buffer(b) => {
-                    let slot = match buf_map[b.0 as usize] {
-                        Some(s) => s,
-                        None => {
-                            let s = env.slot_for_buffer(donor_env.buffers[b.0 as usize]);
-                            buf_map[b.0 as usize] = Some(s);
-                            s
-                        }
-                    };
+                    let slot = buf_map[b.0 as usize];
                     ExprData::Buffer(slot)
                 }
                 ExprData::Uniform(u) => ExprData::Uniform(uni_map[u.0 as usize]),
