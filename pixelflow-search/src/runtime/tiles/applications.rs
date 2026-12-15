@@ -1,6 +1,7 @@
-//! One-level call search. Each call class contains a named composite and
+//! Pointwise call search. Each call class contains a named composite and
 //! its expansion. Only the extractor sees tile-local facts and prices.
-use super::{Frozen, TilePlan, Vocabulary, insert, runtime_optimizer, score};
+use super::super::{Job, OptimizationError, canonical, saturated_for};
+use super::{Frozen, TilePlan, runtime_optimizer, score};
 use crate::egraph::{
     CostFunction, CostModel, ENode,
     extract::{Pricing, extract_dag_over},
@@ -21,6 +22,8 @@ pub struct ApplicationPlan {
     pub calls: usize,
     /// Named sites still reachable at link time.
     pub held: usize,
+    /// Referent of each retained application, once per call site.
+    pub retained_callees: Vec<KernelKey>,
 }
 
 struct Prices {
@@ -50,7 +53,12 @@ fn sample(a: &ExprArena, id: ExprId, axis: u8, x: f32) -> Option<Lit> {
         _ => None,
     }
 }
-fn partition(a: &ExprArena, id: ExprId, v: Variance, extent: [u32; 2]) -> Option<(usize, u32)> {
+pub(super) fn partition(
+    a: &ExprArena,
+    id: ExprId,
+    v: Variance,
+    extent: [u32; 2],
+) -> Option<(usize, u32)> {
     let axis = if v == Variance::X {
         0
     } else if v == Variance::Y {
@@ -85,30 +93,77 @@ struct Body {
 }
 
 /// Compare early expansion with late linking in the same e-class.
-/// Requires closed, uniform-free pointwise bodies and non-nested applications.
+/// Caller and child may capture uniforms and tables. Nested calls in
+/// arguments have their own e-classes. Each child is also extracted for
+/// its projected argument domain. Only complete pointwise tiles are legal.
 pub fn applications(a: &ExprArena, root: ExprId, extent: [u32; 2]) -> Vec<ApplicationPlan> {
     assert!(extent.iter().all(|n| (1..=1 << 23).contains(n)));
-    assert!(a.uniforms().is_empty());
+    if !a.names_a_kernel() {
+        return super::discover(a, root, extent)
+            .into_iter()
+            .map(|plan| ApplicationPlan {
+                plan,
+                calls: 0,
+                held: 0,
+                retained_callees: Vec::new(),
+            })
+            .collect();
+    }
+    search(a, root, extent, partition).expect("application search admission")
+}
+
+// The renderer supplies one physical traversal. Tile-local substitutions
+// require an outer driver and must never leak into that program.
+pub(in crate::runtime) fn frame(
+    a: &ExprArena,
+    root: ExprId,
+    shape: LatticeShape,
+) -> Option<Result<(ExprArena, ExprId), OptimizationError>> {
+    if !a.nodes().any(|(_, n)| matches!(n, ExprNode::Apply(..))) {
+        return None;
+    }
+    if !super::pointwise(a, root) {
+        return None;
+    }
+    Some(
+        search(a, root, shape.extent(), |_, _, _, _| None).map(|plans| {
+            let p = plans.into_iter().next().expect("frame traversal").plan;
+            (p.arena, p.root)
+        }),
+    )
+}
+
+pub(super) fn search(
+    a: &ExprArena,
+    root: ExprId,
+    extent: [u32; 2],
+    factor: impl Fn(&ExprArena, ExprId, Variance, [u32; 2]) -> Option<(usize, u32)>,
+) -> Result<Vec<ApplicationPlan>, OptimizationError> {
     let mut optimizer = runtime_optimizer(LatticeShape::new(extent));
-    let mut graph = optimizer.egraph();
+    let (a, root) = a.compact(root);
+    let a = &a;
     let var = compute_arena_variance(a);
     let mut calls = BTreeMap::new();
     let mut partitions = BTreeMap::new();
     let mut widths = [vec![extent[0]], vec![extent[1]]];
     let mut caller = ExprArena::new();
     let mut cuts = vec![];
+    let mut leaves = BTreeMap::new();
+    let mut alternatives = vec![];
     for (id, node) in a.nodes() {
-        assert!(
-            !matches!(node, ExprNode::Reduce { .. } | ExprNode::Ref(_)),
-            "expected flat caller with explicit applications"
-        );
+        if let ExprNode::Ref(key) = node {
+            let k = KernelStore::resolve(key).expect("named body");
+            let (body, r) = k.linked_parts();
+            cuts.push((id, caller.splice(&body, r)));
+            continue;
+        }
         let ExprNode::Apply(callee, x, y) = node else {
             continue;
         };
         for arg in [x, y] {
             let proof = partitions
                 .entry(arg)
-                .or_insert_with(|| partition(a, arg, var[arg.0 as usize], extent));
+                .or_insert_with(|| factor(a, arg, var[arg.0 as usize], extent));
             if let Some((axis, d)) = *proof
                 && !widths[axis].contains(&d)
             {
@@ -117,16 +172,15 @@ pub fn applications(a: &ExprArena, root: ExprId, extent: [u32; 2]) -> Vec<Applic
         }
         let mut unit = ExprArena::new();
         let entry = unit.splice(a, id);
-        assert_eq!(
-            unit.nodes()
-                .filter(|(_, n)| matches!(n, ExprNode::Apply(..)))
-                .count(),
-            1,
-            "nested application"
-        );
         let key = KernelStore::intern(&Kernel::from_parts(unit, entry));
-        graph.admit_unit(key, var[id.0 as usize]);
+        leaves.insert(key, var[id.0 as usize]);
         let leaf = caller.push_ref(key);
+        let args = [x, y].map(|arg| caller.splice_replacing(a, arg, &cuts));
+        let k = KernelStore::resolve(callee).expect("application body");
+        let (body, r) = k.linked_parts();
+        let r = caller.splice(&body, r);
+        let expansion = caller.warp(r, args);
+        alternatives.push((leaf, expansion));
         cuts.push((id, leaf));
         calls.insert(
             key,
@@ -135,19 +189,29 @@ pub fn applications(a: &ExprArena, root: ExprId, extent: [u32; 2]) -> Vec<Applic
                 args: [x, y],
             },
         );
-        let named = insert(&caller, leaf, &mut graph, Vocabulary::Runtime).expect("named call");
-        let (expanded, r) = pixelflow_ir::passes::expand_refs_owned(a, id);
-        let inline = insert(&expanded, r, &mut graph, Vocabulary::Runtime).expect("inline call");
-        graph.union(named, inline);
     }
-    assert!(!calls.is_empty(), "no applications to search");
     let outer = caller.splice_replacing(a, root, &cuts);
-    let class = insert(&caller, outer, &mut graph, Vocabulary::Runtime).expect("caller");
-    graph.rebuild();
-    let _stats = optimizer.saturate_term(&mut graph);
-    let graph = graph.into_graph().freeze();
+    let job = Job {
+        arena: &caller,
+        root: outer,
+        leaves: &leaves,
+        alternatives: &alternatives,
+    };
+    let canon = canonical(&caller, outer);
+    let obtained = saturated_for(&job, &canon, &mut optimizer)
+        .map_err(|reason| OptimizationError::Admission { unit: None, reason })?;
+    let frozen = obtained.saturated.frozen.problem();
+    let graph = frozen.egraph();
+    let class = frozen.root();
     // Key the child selection by the surviving formal axes and the caller's
     // traversal. Equal extents alone cannot distinguish a transpose.
+    // Several sites can share a coordinate. Expand it once across all
+    // schedules, even when the coordinate itself contains applications.
+    let mut expanded = a.clone();
+    let coordinates: BTreeMap<_, _> = partitions
+        .keys()
+        .map(|&arg| (arg, pixelflow_ir::passes::expand_refs(&mut expanded, arg)))
+        .collect();
     let mut bodies = BTreeMap::new();
     let mut plans = vec![];
     for &w in &widths[0] {
@@ -174,7 +238,7 @@ pub fn applications(a: &ExprArena, root: ExprId, extent: [u32; 2]) -> Vec<Applic
                         let slot = body.declare_uniform(decl);
                         return body.push_uniform(slot);
                     }
-                    body.splice(a, arg)
+                    body.splice(&expanded, coordinates[&arg])
                 });
                 let deps = compute_arena_variance(&body);
                 let actual = args.map(|arg| deps[arg.0 as usize]);
@@ -189,28 +253,14 @@ pub fn applications(a: &ExprArena, root: ExprId, extent: [u32; 2]) -> Vec<Applic
                 };
                 let child = bodies
                     .entry((call.callee, tile, actual.map(Variance::bits)))
-                    .or_insert_with(|| {
+                    .or_insert_with(|| -> Result<Body, OptimizationError> {
                         let k = KernelStore::resolve(call.callee).expect("interned child");
                         let (src, r) = k.parts();
-                        assert!(
-                            src.uniforms().is_empty()
-                                && !src.names_a_kernel()
-                                && src
-                                    .nodes()
-                                    .all(|(_, n)| !matches!(n, ExprNode::Reduce { .. })),
-                            "expected flat static child"
-                        );
-                        // The child DP has a rectangular domain. The price below
-                        // uses the actual dependencies even for coupled arguments.
-                        let domain = actual.map(|v| match v {
-                            Variance::CONST => 1,
-                            Variance::X => w,
-                            Variance::Y => h,
-                            _ => w.checked_mul(h).expect("argument domain overflow"),
-                        });
-                        let optimized =
-                            super::super::optimize_runtime_arena(src, r, LatticeShape::new(domain))
-                                .expect("child admission");
+                        let optimized = super::super::optimize_runtime_arena(
+                            src,
+                            r,
+                            child_shape(shape, actual),
+                        )?;
                         let (arena, root) = &*optimized;
                         let formal = compute_arena_variance(arena);
                         let work = arena
@@ -221,13 +271,15 @@ pub fn applications(a: &ExprArena, root: ExprId, extent: [u32; 2]) -> Vec<Applic
                                     * u128::from(shape.evals(scope))
                             })
                             .sum();
-                        Body {
+                        Ok(Body {
                             arena: arena.clone(),
                             root: *root,
                             work,
                             variance: pullback(formal[root.0 as usize]),
-                        }
-                    });
+                        })
+                    })
+                    .as_ref()
+                    .map_err(|e| *e)?;
                 facts.push((key, child.variance));
                 let arguments: u128 = body
                     .nodes()
@@ -256,38 +308,101 @@ pub fn applications(a: &ExprArena, root: ExprId, extent: [u32; 2]) -> Vec<Applic
                 },
             );
             let (mut out, r) = dag.materialize(&view);
-            let held = out
+            #[cfg(feature = "saturation-telemetry")]
+            if tile == extent {
+                obtained.record(dag.report, &out, r);
+            }
+            let retained_callees: Vec<_> = out
                 .nodes()
-                .filter(|(_, n)| matches!(n, ExprNode::Ref(_)))
-                .count();
+                .filter_map(|(_, n)| match n {
+                    ExprNode::Ref(key) => Some(calls[&key].callee),
+                    _ => None,
+                })
+                .collect();
             let linked = pixelflow_ir::passes::link(&mut out, r, &links);
             let mut clean = ExprArena::new();
             let root = clean.splice(&out, linked);
-            let axes = clean
-                .uniforms()
-                .iter()
-                .map(|u| {
-                    *blocks
-                        .iter()
-                        .find(|(_, d)| d.id == u.id)
-                        .expect("tile slot")
-                        .0
-                })
-                .collect();
+            let mut axes = Vec::new();
+            let mut uniforms = Vec::new();
+            for (&axis, block) in &blocks {
+                if clean.uniforms().iter().any(|u| u.id == block.id) {
+                    axes.push(axis);
+                    uniforms.push(*block);
+                }
+            }
+            uniforms.extend_from_slice(a.uniforms());
+            for &decl in clean.uniforms() {
+                if !uniforms.iter().any(|u| u.id == decl.id) {
+                    uniforms.push(decl);
+                }
+            }
+            let (clean, root) = clean.relink(root, clean.buffers(), &uniforms);
             plans.push(ApplicationPlan {
                 plan: score(clean, root, extent, tile, axes),
                 calls: calls.len(),
-                held,
+                held: retained_callees.len(),
+                retained_callees,
             });
         }
     }
-    plans
+    Ok(plans)
+}
+
+// The child DP needs a rectangle. Independent axes can be permuted
+// directly. For coupled arguments preserve the number of joint visits
+// and the outer argument's frequency. Never take a Cartesian product
+// of two projections of the same traversal. Individual nodes are priced
+// with their exact pulled-back dependencies above.
+fn child_shape(parent: LatticeShape, [a, b]: [Variance; 2]) -> LatticeShape {
+    let [w, h] = parent.extent();
+    let independent = |v| match v {
+        Variance::CONST => Some(1),
+        Variance::X => Some(w),
+        Variance::Y => Some(h),
+        _ => None,
+    };
+    if a.intersection(b) == Variance::CONST
+        && let (Some(x), Some(y)) = (independent(a), independent(b))
+    {
+        return LatticeShape::new([x, y]);
+    }
+    let visits = parent.evals(a.union(b));
+    let outer = parent.evals(b);
+    // A large two-dimensional frame may not fit on a single u32 axis.
+    // Its original factorization still preserves the joint visit count.
+    match (u32::try_from(visits / outer), u32::try_from(outer)) {
+        (Ok(x), Ok(y)) => LatticeShape::new([x, y]),
+        _ => parent,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use pixelflow_ir::arena::{BufferDecl, BufferIdentity};
+
+    #[test]
+    fn nested_warps_share_their_callers_domain() {
+        let xy = Variance::COORDS;
+        for extent in [[1920, 1080], [100_000, 100_000]] {
+            let frame = LatticeShape::new(extent);
+            let mut domain = frame;
+            for _ in 0..4 {
+                domain = child_shape(domain, [xy, xy]);
+                assert_eq!(domain.evals(xy), frame.evals(xy));
+            }
+        }
+        let frame = LatticeShape::new([1920, 1080]);
+        assert_eq!(child_shape(frame, [xy, Variance::Y]), frame);
+        assert_eq!(
+            child_shape(frame, [Variance::Y, Variance::Y]).extent(),
+            [1, 1080]
+        );
+        assert_eq!(
+            child_shape(frame, [Variance::Y, Variance::X]).extent(),
+            [1080, 1920]
+        );
+    }
 
     #[test]
     fn application_survives_only_where_its_coordinates_repeat() {
@@ -300,9 +415,10 @@ mod tests {
         let x = a.push_var(0);
         let y = a.push_var(1);
         let r = a.push_gather(slot, x, y);
-        let lookup = Kernel::from_parts(a, r).by_ref();
+        let lookup = Kernel::from_parts(a, r);
         let bucket = |k: Kernel, n| k.div(&Kernel::constant(n)).floor();
         let call = lookup.at(bucket(Kernel::x(), 7.), bucket(Kernel::y(), 3.));
+        let call = pixelflow_ir::Uniform::new(3.).kernel().add(&call);
         let (arena, root) = call.parts();
         let plans = applications(arena, root, [112, 24]);
         let cell = plans
@@ -312,6 +428,7 @@ mod tests {
         assert_eq!(cell.held, 1);
         assert_eq!(cell.plan.arena.buffers().len(), 1);
         assert_eq!(cell.plan.axes.len(), 2);
+        assert_eq!(&cell.plan.arena.uniforms()[2..], arena.uniforms());
         assert!(cell.plan.cost < plans[0].plan.cost);
         assert!(!cell.plan.arena.names_a_kernel());
     }

@@ -1,11 +1,14 @@
 //! Release benchmark on the actual drawable storage, without presentation or vsync.
+use super::game::{Bend, Game};
 use super::*;
+use pixelflow_graphics::render::scene::Scene;
 use pixelflow_graphics::render::{Frame, scene::RenderTarget};
 use pixelflow_runtime::{
     api::public::ColorSpace,
     platform::{PlatformFrame, PlatformMemory},
 };
 use std::time::Duration;
+use std::time::Instant;
 
 const WARMUP: usize = 30;
 const TRACE: usize = 300;

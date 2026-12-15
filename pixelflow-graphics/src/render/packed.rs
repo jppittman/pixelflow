@@ -279,6 +279,10 @@ pub struct PackedFrame {
 }
 
 impl PackedFrame {
+    pub(super) fn band_rows(&self) -> usize {
+        self.frame.preferred_band_rows()
+    }
+
     /// The byte lanes these words are packed into.
     #[must_use]
     pub fn shifts(&self) -> [u32; 4] {
@@ -606,8 +610,8 @@ mod tests {
         (0, BGRA, 0x6c1a_f343_6e85_cc43),
         (1, RGBA, 0xe5e3_11b4_6c97_35ac),
         (1, BGRA, 0x83ea_109e_93ce_a90c),
-        (2, RGBA, 0xb7de_812c_61d6_6fac),
-        (2, BGRA, 0xafe6_f69f_dcb8_7b7a),
+        (2, RGBA, 0x5bee_bd07_d114_e8ab),
+        (2, BGRA, 0xe8f2_b95d_8664_c7c5),
     ];
 
     /// A scene whose clock is an argument at its default draws a plausible

@@ -38,7 +38,7 @@ use super::messages::{
 };
 use crate::render::Pixel;
 use crate::render::scene::RenderTarget;
-use actor_scheduler::mealy::Transducer;
+use actor_scheduler::mealy::{Flush, PortTarget, Transducer, send_port};
 use actor_scheduler::{
     Actor, ActorScheduler, ActorStatus, ActorTypes, HandlerError, HandlerResult, SystemStatus,
 };
@@ -375,14 +375,19 @@ mod core_tests {
 
 /// Render actor for parallel frame rendering.
 ///
-/// Owns exactly what [`RenderCore`] cannot: the response channel and the bootstrap handshake
-/// that sets it up. Every decision (pause/resume, thread count, whether to actually render) is
-/// [`RenderCore`]'s job; this type only turns its `Out` into the real `response_tx.send(...)`.
+/// Owns the response channel and startup handshake. The actor sends the
+/// responses produced by `RenderCore`, which manages pause state, thread
+/// count and the decision to draw a frame.
 ///
 /// Use [`spawn_with_setup`](Self::spawn_with_setup) to create and start the actor.
-pub struct RendererActor<P: Pixel, Meta = (), M = Vec<P>> {
+pub struct RendererActor<
+    P: Pixel,
+    Meta = (),
+    M = Vec<P>,
+    Reply = Sender<RenderResponse<P, Meta, M>>,
+> {
     /// Channel to send completed frames back. Set during bootstrap.
-    response_tx: Sender<RenderResponse<P, Meta, M>>,
+    response_tx: Reply,
     core: RenderCore<P, Meta, M>,
 }
 
@@ -403,6 +408,23 @@ where
     Meta: Send + 'static,
     M: RenderTarget<P> + Send + 'static,
 {
+    /// Connect directly to a coordinator without waiting for a worker handshake.
+    pub fn spawn_linked(
+        num_threads: usize,
+        response_tx: actor_scheduler::GreenSender<RenderResponse<P, Meta, M>>,
+        workers: impl actor_scheduler::WorkerSpawner,
+    ) -> super::RendererHandle<P, Meta, M> {
+        let (handle, mut inbox) = ActorScheduler::new(64, 16);
+        workers.spawn(move || {
+            let mut actor = RendererActor {
+                response_tx,
+                core: RenderCore::new(num_threads),
+            };
+            inbox.run(&mut actor);
+        });
+        handle
+    }
+
     /// Spawn the render actor with a bootstrap handshake.
     ///
     /// This is the **primary way** to create a renderer. It spawns the actor
@@ -478,19 +500,20 @@ where
     }
 }
 
-impl<P: Pixel + Send, Meta, M: RenderTarget<P>>
+impl<P: Pixel + Send, Meta, M: RenderTarget<P>, Reply: PortTarget<RenderResponse<P, Meta, M>>>
     Actor<RenderRequest<P, Meta, M>, RenderControl, RenderManagement>
-    for RendererActor<P, Meta, M>
+    for RendererActor<P, Meta, M, Reply>
 {
     fn handle_data(&mut self, request: RenderRequest<P, Meta, M>) -> HandlerResult {
-        let out = self.core.step(RenderInput::Draw(request))?;
-        if let Some(response) = out.response {
-            // Receiver may be dropped if display was shutdown - that's expected.
-            if self.response_tx.send(response).is_err() {
-                log::debug!("Render response receiver dropped");
+        let mut out = self.core.step(RenderInput::Draw(request))?;
+        match send_port(&mut out.response, &self.response_tx) {
+            Flush::Done => Ok(()),
+            Flush::Disconnected => {
+                log::debug!("Render response receiver dropped during shutdown");
+                Ok(())
             }
+            Flush::Blocked => panic!("render completion exceeded window credit"),
         }
-        Ok(())
     }
 
     fn handle_control(&mut self, ctrl: RenderControl) -> HandlerResult {

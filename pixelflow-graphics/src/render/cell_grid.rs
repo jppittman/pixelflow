@@ -70,14 +70,17 @@ impl CellGridView {
             Some(view) if view.shape == shape && view.metrics == metrics => view,
             _ => {
                 let kernels = shape.specialized_channels(metrics);
-                let packed = compile_channels(shape, &kernels, shifts);
+                let grid = shape.grid_extent(&metrics);
+                // Border pixels are painted separately. Compile for the domain
+                // that actually samples the field, even on a padded window.
+                let packed = compile_channels(grid.map(|n| n.max(1)), &kernels, shifts);
                 self.current.insert(Specialization {
                     shape,
                     metrics,
                     packed,
                     buffers: kernels.buffers,
                     border,
-                    grid: shape.grid_extent(&metrics),
+                    grid,
                 })
             }
         };
@@ -129,15 +132,11 @@ impl CellGridPackedParams {
 }
 
 fn compile_channels<S>(
-    shape: CellGridShape,
+    extent: [u32; 2],
     kernels: &CellGridKernels<S>,
     shifts: [u32; 4],
 ) -> PackedManifold {
-    let packed = PackedManifold::compile(
-        &Rgba::from(&kernels.channels),
-        shifts,
-        [shape.frame_w, shape.frame_h],
-    );
+    let packed = PackedManifold::compile(&Rgba::from(&kernels.channels), shifts, extent);
     // Identity-merge across the four channels' splices is load-bearing:
     // all cell reads and atlas taps must land in the same two slots a
     // frame binds. A third slot means splice stopped merging — refuse.
@@ -176,7 +175,7 @@ impl CellGridPackedManifold {
     #[must_use]
     pub fn compile(shape: CellGridShape, default_bg: [f32; 4], shifts: [u32; 4]) -> Self {
         let kernels = shape.channel_kernels();
-        let packed = compile_channels(shape, &kernels, shifts);
+        let packed = compile_channels([shape.frame_w, shape.frame_h], &kernels, shifts);
         let CellGridKernels { buffers, slots, .. } = kernels;
         Self {
             shape,
@@ -271,6 +270,10 @@ pub struct CellGridPackedFrame {
 }
 
 impl CellGridPackedFrame {
+    pub(super) fn band_rows(&self) -> usize {
+        self.frame.band_rows()
+    }
+
     /// The byte lanes these words are packed into.
     #[must_use]
     pub fn shifts(&self) -> [u32; 4] {
@@ -492,6 +495,39 @@ mod tests {
         let mut dense = vec![0u32; h * w];
         frame.collapse_rows(whole(w, h), &mut dense, w);
         dense
+    }
+
+    #[test]
+    fn aligned_bands_leave_the_window_border_to_the_grid() {
+        use crate::render::{Frame, color::PlatformPixel, scene::Scene};
+        let shape = CellGridShape {
+            rows: 5,
+            frame_w: 11,
+            frame_h: 23,
+            ..TINY_SHAPE
+        };
+        let border = [0.2, 0.4, 0.6, 1.];
+        let (_, cells, atlas) = tiny_scene();
+        let cells = Arc::new(cells.repeat(5));
+        let fixed = CellGridView::default().frame(
+            shape,
+            TINY_METRICS,
+            border,
+            [cells.clone(), atlas.clone()],
+        );
+        assert_eq!(fixed.band_rows(), 4);
+        let uniform = super::super::scene::compile_platform_cell_grid(shape, border);
+        let expected = packed_plane(
+            &uniform.frame(&uniform.params(&TINY_METRICS), cells, atlas),
+            11,
+            23,
+        );
+        let scene = Scene::CellGrid(fixed);
+        for workers in [1, 3, 12] {
+            let mut pixels = Frame::<PlatformPixel>::new(11, 23);
+            scene.render(&mut pixels, workers);
+            assert_eq!(pixels.as_u32_slice_mut(), expected.as_slice());
+        }
     }
 
     #[test]
@@ -927,7 +963,8 @@ mod tests {
             channels, buffers, ..
         } = shape.channel_kernels();
         let kernel = packed_kernel(&Rgba::from(&channels), RGBA_SHIFTS);
-        let slots = kernel.parts().0.buffers();
+        let (linked, _) = kernel.linked_parts();
+        let slots = linked.buffers();
         assert_eq!(
             slots.iter().filter(|d| d.id == buffers.cells).count(),
             1,
@@ -963,9 +1000,9 @@ mod tests {
             ..TINY_SHAPE
         };
         let kernel = packed_kernel(&Rgba::from(&shape.channel_kernels().channels), RGBA_SHIFTS);
-        let (arena, root) = kernel.parts();
+        let (arena, root) = kernel.linked_parts();
         assert_eq!(
-            reachable_nodes(arena, root),
+            reachable_nodes(&arena, root),
             125,
             "composed packed node count (4 channels, hash-consed, plus the pack)"
         );

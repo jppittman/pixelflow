@@ -21,6 +21,7 @@ metal = ["dep:cc"]
 saturation-telemetry = ["pixelflow-search/saturation-telemetry"]
 
 [dependencies]
+wasm-encoder = { version = "0.240", default-features = false }
 pixelflow-ir = { path = "../pixelflow-ir" }
 # The compile entries own the optimize-then-emit pipeline, which is the reason
 # this crate sits ABOVE the e-graph rather than beside it. Callers ask for a

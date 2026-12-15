@@ -1,176 +1,86 @@
-# PixelFlow — Pull-Based Graphics on CPU SIMD
+# PixelFlow
 
-PixelFlow is an experimental CPU graphics and kernel-language stack built around
-two ideas: pixels pull values from functions over coordinates, and SIMD is part of the
-algebra rather than an optimization added afterward.
+PixelFlow is an experimental Rust language and runtime for **procedural graphics and sound**. Write a function of position to draw a frame, or a function of time to generate a sound. The same `kernel!` language describes both. Graphics run on a CPU SIMD JIT or Metal on macOS. Audio runs on the CPU at the output device’s sample rate.
 
-`core-term` is its first application: a terminal emulator whose font, compositing, runtime,
-and concurrency requirements exercise the libraries as a system.
+[![Foldlight, a cat in a red scarf hopping between floating islands under a glowing moon](docs/images/foldlight.png)](pixelflow-runtime/examples/foldlight/art.rs)
 
-## What is current
+**[Foldlight](pixelflow-runtime/examples/foldlight.rs)** is a playable puzzle about bending space. The same signed distance fields that draw the cat also cast its shadow. Each jump triggers a [160 ms sound effect](pixelflow-runtime/examples/foldlight/sound.rs) written in the shader language. [Core Term](core-term/) uses the same compiler to render a terminal.
 
-PixelFlow is JIT-first. A [`Kernel`](pixelflow-ir/src/kernel.rs) is an immutable handle to an
-`ExprArena` fragment, and composition (`add`, `select`, `at`, bounded reductions,
-derivatives) splices fragments into a larger arena. A root is compiled at a lattice's shape
-and emitted for the host CPU.
+## Play Foldlight
 
-```text
-kernel! source ── parse / sema / e-graph ──┐
-                                           ▼
-direct Kernel construction ── splicing ── ExprArena
-                                           │
-                            compile at a lattice's shape
-                                           │
-                                           ▼
-                                        CPU JIT ── collapse ──▶ buffer
+Use stable Rust 1.100 or newer. The CPU renderer requires [AVX2 and FMA on x86-64 or NEON on AArch64](pixelflow-codegen/src/isa/mod.rs). For desktop windows, use macOS 14+ with the Xcode command line tools, or Linux with an X11 display. On Debian or Ubuntu install `build-essential pkg-config libx11-dev libxext-dev libasound2-dev` first. You can omit `libasound2-dev` for a silent build.
+
+```sh
+git clone https://github.com/jppittman/pixelflow.git
+cd pixelflow
+cargo run --release -p pixelflow-runtime --example foldlight --features audio
 ```
 
-There is one tier and one evaluation API: a kernel becomes numbers by being compiled at a
-lattice's shape and collapsed, or not at all. The type-level combinator tier — manifolds as
-zero-sized expression templates evaluated one SIMD batch at a time — was retired by
-[A Kernel with a Lattice](docs/archive/plans/2026-09-06-kernel-with-a-lattice.md), which also records
-the measurements that decided it. The earlier plan of record is
-[One Kernel Language](docs/language/2026-07-20-kernel-unification.md); the current language
-axiom and intended cost boundary are described in
-[Totality and the Cost Model](docs/language/2026-07-24-totality-and-the-cost-model.md).
+Tap **A/D** to hop. When the next island is out of reach, try **W/S** to bend the world. **Space** flattens it and **R** restarts the room. Toggle lighting with **L** and contact occlusion with **O**.
 
-## Why pull-based rendering
-
-In an immediate raster pipeline, primitives push contributions into a framebuffer. In
-PixelFlow, a pixel samples a function at its coordinate. This makes coordinate transforms,
-composition, differentiation, and sampling explicit algebraic operations. Depending on the
-scene and backend, it can avoid work such as off-sample primitive evaluation and intermediate
-buffers; it does not promise that all scenes are free of overdraw or branches.
-
-## Workspace
-
-| Crate | Purpose |
+| To run Foldlight with… | Use these flags |
 |---|---|
-| `pixelflow-core` | `no_std` lattices, the compiled `Manifold`, and `collapse` — the one evaluation API |
-| `pixelflow-ir` | `Kernel`, `ExprArena`, operations, and lowering |
-| `pixelflow-codegen` | Per-ISA emitters (x86-64, aarch64), register allocation, and the JIT compile cache |
-| `pixelflow-compiler` | `kernel!` and `kernel_raw!`, and the parser/sema/optimization front end behind them |
-| `pixelflow-search` | E-graphs, rewrite rules, extraction, provenance, and guided-search experiments |
-| `pixelflow-pipeline` | Benchmark, corpus, and cost-model research tooling |
-| `pixelflow-graphics` | Colors, font kernels and caches, scene composition, and framebuffer materialization |
-| `pixelflow-ml` | Experimental ML and spherical-harmonic consumers of the kernel language |
-| `pixelflow-runtime` | Cocoa/X11/Web display integration, input, and render orchestration |
-| `actor-scheduler` | Priority OS-thread actors plus hosted Mealy transducers (“green actors”) |
-| `actor-scheduler-macros` | Procedural macros for actor groups and typed transducer ports |
-| `core-term` | ANSI parsing, PTY management, terminal state, and the application UI |
-| `xtask` | Repository build and macOS bundle tasks |
+| CPU graphics and sound | `--features audio` |
+| Metal graphics and sound on macOS | `--features metal,audio` |
+| CPU graphics without an audio device | Omit `--features audio` |
+| Metal graphics without an audio device | `--features metal` |
+| Browser with WASM SIMD or WebGPU | [Web build](pixelflow-runtime/examples/foldlight/web/README.md) |
 
-Terminal-specific behavior remains in `core-term`; PixelFlow crates are intended to stay
-general-purpose.
+## How a jump makes a sound
 
-## A Kernel value
+In [the artwork](pixelflow-runtime/examples/foldlight/art.rs), `X` and `Y` are coordinates. In [the jump effect](pixelflow-runtime/examples/foldlight/sound.rs), `X` is elapsed time in seconds. A rising pitch, a brief puff and a decaying envelope produce the whole sound.
 
-`kernel!` runs parsing, semantic analysis, and e-graph optimization at macro expansion, then
-returns an uncompiled arena fragment. Scalar parameters are folded into the fragment; larger
-programs compose as `Kernel` values and compile at a materialization boundary. `kernel_raw!`
-is the same without the e-graph, for benchmarking an exact expression form.
+The game calls `cue.play()?` when a hop succeeds. The [audio target](pixelflow-runtime/src/audio.rs) evaluates the active part of the field as the device requests samples. If the display skips a frame, the sound keeps its own time. The same target can [render offline](pixelflow-runtime/README.md#audio).
+
+## How a pixel finds its color
+
+A `Kernel` is a function you can transform before you ask for any samples. This example describes a disk, moves a second copy two units to the right, then samples their union. Negative values are inside.
 
 ```rust
 use pixelflow_compiler::kernel;
-use pixelflow_core::Kernel;
+use pixelflow_core::{Kernel, Lattice};
 
-let circle = kernel!(|cx: f32, cy: f32, radius: f32| {
-    let dx = X - cx;
-    let dy = Y - cy;
-    (dx * dx + dy * dy).sqrt() - radius
-});
+fn main() {
+    let disk = kernel!(|| (X * X + Y * Y).sqrt() - 1.0);
+    let shifted = disk.at(Kernel::x().sub(&Kernel::constant(2.0)), Kernel::y());
+    let pair = disk.min(&shifted);
 
-let left = circle(-0.5, 0.0, 1.0);
-let right = circle(0.5, 0.0, 1.0);
-let pair = left.min(&right);
+    let samples = Lattice::frame(4, 1).bake(&pair);
+    assert_eq!(samples.buffer(), &[-1.0, 0.0, -1.0, 0.0]);
+}
 ```
 
-`Kernel` currently supports arithmetic, comparisons and selection, coordinate substitution
-with `at`, symbolic `Dwrt` derivatives, and bounded monoid reductions. It intentionally does
-not expose unbounded loops. Typed discrete fields and a closed-form cost interpretation are
-plan-of-record work, not completed features.
+`.at()` changes where a field is sampled. `.bake()` evaluates it over the lattice and keeps the results. For a runnable example without a window, try `cargo run --release -p pixelflow-core --example lattice_eval`.
 
-## Graphics
+In [Foldlight’s artwork](pixelflow-runtime/examples/foldlight/art.rs), a moon ray maps a point on the ground back into the cat’s local coordinates. The [lighting code](pixelflow-graphics/src/lighting.rs) samples the silhouette there, so the scarf moves in the shadow as it flutters. The cat is a flat cutout. Nearby surfaces also use a distance-based approximation of ambient occlusion.
 
-The graphics crate turns kernels into pixels. Its font path parses TTF outlines directly into
-fused coverage `Kernel`s, resolves antialiasing through symbolic derivatives, and bakes
-reusable glyph lattices through the JIT. `scene3d` is analytic 3D in the same language —
-`Ray::through_screen`, `Sphere::hit`, `Hit::select`, `checker`, `sky` — with every derivative
-from `Kernel::dx()`/`dy()`, packed into a frame by integer IR ops the graphics crate composes.
+## What the compiler decides
 
-See [pixelflow-graphics](pixelflow-graphics/README.md) for the current boundary between these
-paths.
+The language restricts loops to bounded reductions and keeps output samples independent. The compiler can explore equivalent expressions in an e-graph, then choose one for the requested grid. A value that depends only on a row can move outside the CPU pixel loop. A field that stays fixed across frames may be worth baking.
 
-## Concurrency
+The terminal gives a concrete example. At a 10×16 cell size, the compiler can prove that many pixels read the same cell attributes. The CPU can load those attributes once per cell. Metal can give one thread several vertical pixels. The [measurement notes](docs/MASTER_PLAN.md#metal-schedule-measurements) explain how the backends choose and check these schedules.
 
-`actor-scheduler` has two composable tiers:
+## Explore the project
 
-- Dedicated OS-thread actors use three priority lanes (Control, Management, Data) over
-  producer-sharded SPSC queues.
-- `Transducer`/`Node` green actors run one transition at a time inside a `Host`, propagate
-  backpressure through typed ports, and share the same priority semantics.
+| I want to… | Start here |
+|---|---|
+| Write a shader | [Language and macros](pixelflow-compiler/README.md) · [Kernels and lattices](pixelflow-core/README.md) |
+| Draw shapes, light a scene or render text | [Graphics](pixelflow-graphics/README.md) · [Chrome sphere](pixelflow-runtime/examples/chrome_sphere.rs) |
+| Handle input, frames and sound | [Runtime](pixelflow-runtime/README.md) · [Actor scheduler](actor-scheduler/README.md) |
+| Understand optimization | [Search](pixelflow-search/README.md) · [IR](pixelflow-ir/src/) · [Code generation](pixelflow-codegen/src/) |
+| Reproduce timings | [Foldlight benchmark](docs/results/2026-12-14-foldlight.md) · [Terminal benchmark](core-term/src/terminal_app/tile_bench.rs) |
+| Follow the research | [Compiler and runtime map](docs/MASTER_PLAN.md) · [Design records](docs/README.md) · [Training tools](pixelflow-pipeline/) |
 
-A `Host` is itself an ordinary actor, so hosting can be nested in principle. Dynamic topology,
-migration, and a separate green-thread runtime are deliberately outside the current design.
-See [actor-scheduler](actor-scheduler/README.md) and the
-[Mealy-transducer design](docs/runtime/actor-scheduler-mealy-transducer.md).
+## Develop
 
-## Build and run
+Run `cargo run --release -p core-term` for the terminal. On macOS use `cargo bundle-run` to build and launch its app bundle. [Git LFS](.gitattributes) manages the larger assets and research data.
 
-Use the stable toolchain selected by `rust-toolchain.toml`.
-
-```bash
+```sh
 cargo build --workspace
 cargo test --workspace
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 ```
 
-Run the terminal directly:
-
-```bash
-cargo run --release -p core-term
-```
-
-On macOS, build and launch the application bundle:
-
-```bash
-cargo bundle-run
-```
-
-Focused benchmarks are available without treating any recorded result as permanent:
-
-```bash
-cargo bench -p pixelflow-core
-cargo bench -p pixelflow-graphics
-cargo bench -p actor-scheduler
-```
-
-Platform packages for Linux builds include X11, Xft, Fontconfig, FreeType, and xkbcommon
-development headers.
-
-## Documentation status
-
-[docs/README.md](docs/README.md) classifies documents as current architecture, plan of
-record, experiment/result, or historical/superseded. Read status metadata before treating a
-design document as an implementation contract. In particular, the learned guided-saturation
-work is research with explicit decision gates; the deterministic e-graph and static extraction
-path do not depend on that research succeeding.
-
-Additional repository guidance:
-
-- [AGENTS.md](AGENTS.md) — repository boundaries, commands, and review conventions
-- [docs/process/STYLE.md](docs/process/STYLE.md) — code style and design principles
-- [docs/designs/](docs/designs/) — architecture and design records
-- [docs/plans/](docs/plans/) — active and superseded implementation plans
-- [docs/results/](docs/results/) — point-in-time measurements and experiment reports
-
-## Research context
-
-PixelFlow draws from denotational functional graphics, Halide-style separation of algorithm
-and schedule, e-graphs, SIMD code generation, and automatic differentiation. The repository
-records both successful designs and discarded approaches; historical documents are retained
-to preserve the evidence behind current choices.
-
-## License
+The APIs are evolving. Reports with a small reproducer, OS, CPU or GPU, build profile and frame dimensions are especially useful. See the [repository guidelines](AGENTS.md) and [style guide](docs/process/STYLE.md).
 
 [Apache License 2.0](LICENSE.md)

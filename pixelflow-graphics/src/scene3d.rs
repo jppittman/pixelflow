@@ -115,10 +115,6 @@ enum Node {
     },
 }
 
-fn same_constant(a: &Kernel, b: &Kernel) -> bool {
-    matches!((a.root().data().as_f32(), b.root().data().as_f32()), (Some(x),Some(y)) if x == y)
-}
-
 impl Rgba {
     /// A colour from its four channels.
     #[must_use]
@@ -152,18 +148,16 @@ impl Rgba {
     #[must_use]
     pub fn mix(&self, coverage: impl Into<Kernel>, background: &Self) -> Self {
         let coverage = &coverage.into();
-        let rest = k(1.).sub(coverage);
         self.fold(
             &|front| {
                 background.map_channels(&|back| {
+                    // `b + (a − b)·c`, not `b·(1 − c) + a·c`: where the two
+                    // channels are equal, `a − b` is exactly zero, so an
+                    // opaque alpha stays exactly opaque across repeated
+                    // layers, and two equal constants fold to themselves.
                     core::array::from_fn(|i| {
-                        let a = &front[i];
-                        let b = &back[i];
-                        // Preserve opaque alpha exactly across repeated layers.
-                        if same_constant(a, b) {
-                            return a.clone();
-                        }
-                        b.mul(&rest).add(&a.mul(coverage))
+                        let (a, b) = (&front[i], &back[i]);
+                        b.add(&a.sub(b).mul(coverage))
                     })
                 })
             },
@@ -401,6 +395,29 @@ impl Sphere {
         Self { center, radius }
     }
 
+    /// Soft shadow cast on the ray origin by a sphere in receiver coordinates.
+    /// The central ray uses the analytic distance of closest approach. Approximate
+    /// the emitter's disk by smoothing the silhouette over its projected radius
+    /// at the blocker. Spread is the tangent of the angular radius.
+    #[must_use]
+    pub fn shadow(&self, ray: &Ray, spread: f32, footprint: f32) -> Kernel {
+        assert!(spread.is_finite() && spread >= 0.);
+        assert!(footprint.is_finite() && footprint > 0.);
+        let along = dot(ray.direction(), &self.center);
+        let miss = dot(&self.center, &self.center)
+            .sub(&along.mul(&along))
+            .max(&k(0.))
+            .sqrt();
+        let blur = along.max(&k(0.)).mul(&k(spread)).add(&k(footprint));
+        let d = self.radius.sub(&miss).div(&blur);
+        let coverage = pixelflow_compiler::kernel!(|| {
+            let t = (0.5 + 0.5 * X).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        })
+        .at(&d, &along);
+        along.gt(&k(0.)).select(&coverage, k(0.))
+    }
+
     /// The near intersection of `ray` with this sphere.
     ///
     /// `|tD − C|² = r²` solved for the smaller root: `t = D·C − √((D·C)² −
@@ -578,6 +595,16 @@ mod tests {
     /// "precision is on the table"). What is *not* on the table is the range,
     /// and a direction that is not unit length would put the sphere's `t` on a
     /// different scale entirely.
+    #[test]
+    fn shadow_softens_at_tangency_and_rejects_blockers_behind_the_receiver() {
+        let ray = Ray::towards([k(0.), k(0.), k(1.)]);
+        for (x, z, want) in [(0., 10., 1.), (2., 10., 0.5), (4., 10., 0.), (0., -10., 0.)] {
+            let shadow = Sphere::new([k(x), k(0.), k(z)], k(2.)).shadow(&ray, 0.1, 0.25);
+            let actual = pixelflow_core::Lattice::eval_at(&shadow, 0., 0.);
+            assert!((actual - want).abs() < 0.001, "shadow at {x},{z}: {actual}");
+        }
+    }
+
     #[test]
     fn screen_rays_are_unit_length() {
         let ray = Ray::through_screen(64.0, 32.0);
