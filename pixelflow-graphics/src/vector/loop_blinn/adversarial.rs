@@ -65,7 +65,7 @@ use std::sync::Arc;
 use super::*;
 use pixelflow_core::{DiscreteArgument, DiscreteParam};
 use pixelflow_core::{FastMathGuard, Manifold, PlaneRegion, Uniform, UniformBlock};
-use pixelflow_ir::{ExprArena, ExprId, ExprNode, LatticeShape, OpKind};
+use pixelflow_ir::{ExprArena, ExprData, ExprId, LatticeShape, Node, OpKind};
 use pixelflow_search::runtime::optimize_runtime;
 
 /// Texels per frame row.
@@ -314,19 +314,8 @@ fn placed(k: &Kernel, [ox, oy]: [&Kernel; 2]) -> Kernel {
 }
 
 /// Whether a node `is` names is reachable from `root`.
-fn reaches(arena: &ExprArena, root: ExprId, is: impl Fn(ExprNode) -> bool) -> bool {
-    let mut seen = vec![false; arena.len()];
-    let mut stack = vec![root];
-    while let Some(id) = stack.pop() {
-        if std::mem::replace(&mut seen[id.0 as usize], true) {
-            continue;
-        }
-        if is(arena.node(id)) {
-            return true;
-        }
-        stack.extend(arena.children(id));
-    }
-    false
+fn reaches(arena: &ExprArena, root: ExprId, is: impl Fn(Node<'_, ExprData>) -> bool) -> bool {
+    arena.at(root).descendants().any(is)
 }
 
 /// Asserts the runtime tier optimizes `kernel` at the frame's shape to a
@@ -336,7 +325,10 @@ fn assert_no_estimate(name: &str, kernel: &Kernel) {
     let optimized = optimize_runtime(kernel.linked().term(), shape)
         .unwrap_or_else(|_| panic!("{name}: the runtime tier declined the term"));
     let estimate = reaches(&optimized.0, optimized.1, |node| {
-        matches!(node, ExprNode::Unary(OpKind::Recip | OpKind::Rsqrt, _))
+        matches!(
+            (*node, node.child_count()),
+            (ExprData::Op(OpKind::Recip | OpKind::Rsqrt), 1)
+        )
     });
     assert!(
         !estimate,
@@ -1063,7 +1055,10 @@ impl ChordTerm {
         let optimized = optimize_runtime(kernel.linked().term(), LatticeShape::new([1, 1]))
             .unwrap_or_else(|_| panic!("{name}: the runtime tier declined the term"));
         let estimate = reaches(&optimized.0, optimized.1, |node| {
-            matches!(node, ExprNode::Unary(OpKind::Recip | OpKind::Rsqrt, _))
+            matches!(
+                (*node, node.child_count()),
+                (ExprData::Op(OpKind::Recip | OpKind::Rsqrt), 1)
+            )
         });
         assert!(
             !estimate,

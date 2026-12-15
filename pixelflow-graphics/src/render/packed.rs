@@ -339,8 +339,9 @@ mod tests {
     use super::*;
     use crate::test_support::{owned_term, program_digest};
     use pixelflow_core::Lattice;
+    use pixelflow_ir::ExprData;
     use pixelflow_ir::OpKind;
-    use pixelflow_ir::arena::{ExprArena, ExprId, ExprNode};
+    use pixelflow_ir::arena::{ExprArena, ExprId};
     use pixelflow_search::runtime::optimize_runtime;
 
     const RGBA: [u32; 4] = [0, 8, 16, 24];
@@ -440,8 +441,9 @@ mod tests {
         let (arena, _) = owned_term(&field);
         assert_eq!(
             arena
-                .nodes()
-                .filter(|(_, node)| matches!(node, ExprNode::Ternary(OpKind::If, ..)))
+                .dag()
+                .iter()
+                .filter(|n| matches!((**n, n.child_count()), (ExprData::Op(OpKind::If), 3)))
                 .count(),
             1
         );
@@ -591,20 +593,15 @@ mod tests {
     /// The counts of every `Shl` the program reaches from `root`, one entry per
     /// shift node, ascending.
     fn shift_counts(arena: &ExprArena, root: ExprId) -> Vec<u32> {
-        let mut seen = std::collections::BTreeSet::new();
-        let mut stack = vec![root];
         let mut counts = Vec::new();
-        while let Some(id) = stack.pop() {
-            if !seen.insert(id) {
-                continue;
-            }
-            if let ExprNode::Binary(OpKind::Shl, _, count) = arena.node(id) {
-                match arena.node(count) {
-                    ExprNode::Const(pixelflow_ir::Lit::Real(c)) => counts.push(c as u32),
+        for n in arena.at(root).descendants() {
+            let n_kids = n.kids();
+            if let (ExprData::Op(OpKind::Shl), &[_, count]) = (*n, &*n_kids) {
+                match *count {
+                    ExprData::Const(pixelflow_ir::Lit::Real(c)) => counts.push(c as u32),
                     other => panic!("a shift's count is {other:?}, not a real literal"),
                 }
             }
-            stack.extend(arena.children(id));
         }
         counts.sort_unstable();
         counts
