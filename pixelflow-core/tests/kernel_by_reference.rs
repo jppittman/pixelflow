@@ -53,7 +53,7 @@ fn table() -> DiscreteManifold {
 /// buffer the kernel reads must have travelled with it.
 fn render(kernel: &Kernel) -> Vec<f32> {
     let program = Manifold::compile(kernel, frame_extent());
-    let bound = program.bind(&[]);
+    let bound = program;
     Lattice::frame(FRAME, FRAME)
         .collapse(&bound)
         .buffer()
@@ -63,7 +63,7 @@ fn render(kernel: &Kernel) -> Vec<f32> {
 /// The whole claim, end to end: the same composition built two ways renders
 /// the same frame. `sampler` reads bound memory, so the reference has to
 /// carry the tabulation *and* the buffer declaration through expansion — if
-/// either were lost, `bind(&[])` would panic on an unbound slot or the link
+/// either were lost, collapse would panic on a missing input or the link
 /// would name the wrong context entry.
 #[test]
 fn a_tabulation_survives_being_named_and_composed() {
@@ -124,7 +124,7 @@ fn nested_references_over_one_tabulation_bind_one_slot() {
     let outer = doubled.by_ref().mul(&Kernel::constant(0.5));
     let direct = sampler.add(&sampler).mul(&Kernel::constant(0.5));
 
-    let program = Manifold::compile(&outer, frame_extent());
+    let program = outer.linked();
     assert_eq!(
         program.buffers().len(),
         1,
@@ -150,11 +150,11 @@ fn a_named_kernel_renders_what_the_kernel_renders() {
     assert_eq!(direct.extent(), named.extent());
     assert_eq!(
         Lattice::frame(FRAME, FRAME)
-            .collapse(&direct.bind(&[]))
+            .collapse(&direct)
             .buffer()
             .to_vec(),
         Lattice::frame(FRAME, FRAME)
-            .collapse(&named.bind(&[]))
+            .collapse(&named)
             .buffer()
             .to_vec()
     );

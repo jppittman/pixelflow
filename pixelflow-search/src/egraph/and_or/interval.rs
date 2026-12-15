@@ -5,7 +5,8 @@ use alloc::vec::Vec;
 use pixelflow_ir::{Lit, OpKind};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Interval {
+/// Inclusive scalar bounds used by extraction and by bounded lattice reads.
+pub struct Interval {
     lo: f32,
     hi: f32,
     unordered: bool,
@@ -18,7 +19,9 @@ impl Interval {
         unordered: true,
     };
 
-    fn intersect(self, other: Self) -> Self {
+    /// Bounds common to both demands. The result can be empty.
+    #[must_use]
+    pub fn intersect(self, other: Self) -> Self {
         Self {
             lo: self.lo.max(other.lo),
             hi: self.hi.min(other.hi),
@@ -26,12 +29,32 @@ impl Interval {
         }
     }
 
-    fn hull(self, other: Self) -> Self {
+    /// Smallest interval containing both demands.
+    #[must_use]
+    pub fn hull(self, other: Self) -> Self {
         Self {
             lo: self.lo.min(other.lo),
             hi: self.hi.max(other.hi),
             unordered: self.unordered || other.unordered,
         }
+    }
+
+    /// A single ordered sample.
+    #[must_use]
+    pub fn point(value: f32) -> Self {
+        assert!(!value.is_nan(), "unordered interval endpoint");
+        Self {
+            lo: value,
+            hi: value,
+            unordered: false,
+        }
+    }
+
+    /// Finite ordered endpoints, if this interval contains any.
+    #[must_use]
+    pub fn endpoints(self) -> Option<[f32; 2]> {
+        (!self.unordered && self.lo.is_finite() && self.hi.is_finite() && self.lo <= self.hi)
+            .then_some([self.lo, self.hi])
     }
 
     fn implies(self, test: Self) -> Demand {

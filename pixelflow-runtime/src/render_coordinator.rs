@@ -344,7 +344,7 @@ mod tests {
             k(1.0),
         ];
         let color = pixelflow_graphics::scene3d::Rgba::from(channels);
-        Scene::Packed(compile_platform_packed(&color, frame).bind(&[]))
+        Scene::Packed(compile_platform_packed(&color, frame).frame())
     }
 
     /// A keeper holding one buffer at the given logical size, sampled 1:1.

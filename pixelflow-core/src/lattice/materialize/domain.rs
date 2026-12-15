@@ -23,20 +23,24 @@ fn literal(a: &ExprArena, id: ExprId) -> Option<f32> {
 
 // Recognize the open interval (0, 2r). Never infer a crop from one
 // consumer if another can demand the same expression outside that crop.
-fn restrict(a: &ExprArena, id: ExprId, bounds: &mut Bounds) {
+fn restrict(a: &ExprArena, id: ExprId, demand: &mut Demand) {
     match a.node(id) {
         ExprNode::Binary(OpKind::BitAnd, l, r) => {
-            restrict(a, l, bounds);
-            restrict(a, r, bounds);
+            restrict(a, l, demand);
+            restrict(a, r, demand);
         }
         ExprNode::Binary(OpKind::Lt, lhs, radius) => {
             if let ExprNode::Unary(OpKind::Abs, d) = a.node(lhs)
-                && let ExprNode::Binary(OpKind::Sub, x, center) = a.node(d)
                 && let Some(r) = literal(a, radius)
                 && r > 0.
-                && literal(a, center) == Some(r)
+                && r.is_finite()
             {
-                bounds.insert(x, 2. * r);
+                demand.bands.insert(d, r);
+                if let ExprNode::Binary(OpKind::Sub, x, center) = a.node(d)
+                    && literal(a, center) == Some(r)
+                {
+                    demand.bounds.insert(x, 2. * r);
+                }
             }
         }
         _ => {}
@@ -142,6 +146,7 @@ fn domain([x, y]: [Axis; 2], span: [f32; 2], uniform_guards: usize) -> Option<Do
 #[derive(Clone, Default)]
 struct Demand {
     bounds: Bounds,
+    bands: Bounds,
     guards: BTreeMap<ExprId, bool>,
 }
 
@@ -163,13 +168,8 @@ pub(super) fn infer(field: &Kernel) -> BTreeMap<Site, Domain> {
         sites.entry(out).or_default().push((key, args));
     }
     let axes = axes(&a);
-    let mut demand = vec![None; a.len()];
-    demand[root.0 as usize] = Some(Demand::default());
     let mut result = BTreeMap::new();
-    for (id, node) in a.nodes().rev() {
-        let Some(required) = demand[id.0 as usize].take() else {
-            continue;
-        };
+    visit(&a, root, &axes, |id, required| {
         let bounds = &required.bounds;
         if let Some(calls) = sites.get(&id) {
             for &(key, [x, y]) in calls {
@@ -184,13 +184,25 @@ pub(super) fn infer(field: &Kernel) -> BTreeMap<Site, Domain> {
                 }
             }
         }
+    });
+    result
+}
+
+fn visit(a: &ExprArena, root: ExprId, axes: &[Axis], mut inspect: impl FnMut(ExprId, &Demand)) {
+    let mut demand = vec![None; a.len()];
+    demand[root.0 as usize] = Some(Demand::default());
+    for (id, node) in a.nodes().rev() {
+        let Some(required) = demand[id.0 as usize].take() else {
+            continue;
+        };
+        inspect(id, &required);
         for (i, child) in a.children(id).enumerate() {
             let mut incoming = required.clone();
             if i != 0
                 && let ExprNode::Ternary(OpKind::If, guard, _, _) = node
             {
                 if i == 1 {
-                    restrict(&a, guard, &mut incoming.bounds);
+                    restrict(a, guard, &mut incoming);
                 }
                 if matches!(axes[guard.0 as usize], Axis::Flat)
                     && !matches!(a.node(guard), ExprNode::Const(_))
@@ -200,6 +212,9 @@ pub(super) fn infer(field: &Kernel) -> BTreeMap<Site, Domain> {
             }
             let slot = &mut demand[child.0 as usize];
             if let Some(previous) = slot {
+                previous
+                    .bands
+                    .retain(|k, v| incoming.bands.get(k) == Some(v));
                 previous
                     .bounds
                     .retain(|k, v| incoming.bounds.get(k) == Some(v));
@@ -211,5 +226,66 @@ pub(super) fn infer(field: &Kernel) -> BTreeMap<Site, Domain> {
             }
         }
     }
+}
+
+/// A sufficient reason to skip a producer. Only direct comparisons have
+/// identical arithmetic on the host and in the compiled frame.
+pub(crate) struct Gate {
+    slot: usize,
+    limit: f32,
+    arm: bool,
+}
+impl Gate {
+    pub(crate) fn admits(&self, values: &[f32]) -> bool {
+        (values[self.slot] < self.limit) == self.arm
+    }
+}
+
+pub(crate) struct Reader {
+    pub gates: Vec<Gate>,
+    pub window: super::window::Window,
+}
+
+pub(crate) fn readers(
+    kernel: &Kernel,
+    uniforms: &[pixelflow_ir::arena::UniformDecl],
+    inputs: &[pixelflow_ir::arena::BufferIdentity],
+) -> BTreeMap<pixelflow_ir::arena::BufferIdentity, Reader> {
+    let mut a = ExprArena::new();
+    let root = a.splice_term(kernel.linked().term());
+    let mut result = BTreeMap::new();
+    visit(&a, root, &axes(&a), |id, d| {
+        let ExprNode::Buffer(b) = a.node(id) else {
+            return;
+        };
+        let key = a.buffer_decl(b).id;
+        if !inputs.contains(&key) {
+            return;
+        }
+        let gates = d
+            .guards
+            .iter()
+            .filter_map(|(&guard, &arm)| {
+                let ExprNode::Binary(OpKind::Lt, l, r) = a.node(guard) else {
+                    return None;
+                };
+                let ExprNode::Uniform(u) = a.node(l) else {
+                    return None;
+                };
+                let slot = uniforms.iter().position(|v| v.id == a.uniform_decl(u).id)?;
+                Some(Gate {
+                    slot,
+                    limit: literal(&a, r)?,
+                    arm,
+                })
+            })
+            .collect();
+        let reads = a.nodes().filter_map(|(_, n)| match n {
+            ExprNode::Ternary(OpKind::Gather, buf, x, y) if buf == id => Some([x, y]),
+            _ => None,
+        });
+        let window = super::window::Window::new(&a, reads, &d.bands, uniforms);
+        result.insert(key, Reader { gates, window });
+    });
     result
 }

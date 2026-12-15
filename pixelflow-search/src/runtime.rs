@@ -115,6 +115,7 @@
 //! or leave it unset to see records on stderr.
 
 mod alternatives;
+pub mod temporal;
 pub mod tiles;
 use crate::egraph::and_or::Frozen;
 use crate::egraph::{Declined, FrozenGraph, Optimizer, OptimizerStats, RuleSet, SaturationKey};
@@ -644,6 +645,16 @@ impl Job<'_> {
         #[cfg(feature = "saturation-telemetry")]
         obtained.record(optimized.extraction, &extracted, extracted_root);
 
+        self.restore_names(saturated, canon, extracted, extracted_root)
+    }
+
+    fn restore_names(
+        &self,
+        saturated: &Saturated,
+        canon: &Canonical,
+        extracted: ExprArena,
+        extracted_root: ExprId,
+    ) -> (ExprArena, ExprId) {
         // Names. The graph's are the saturating composition's, in extraction
         // order; this caller's go in their slots, in this caller's own order.
         let (in_canonical_order, extracted_root) =

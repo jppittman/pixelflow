@@ -8,8 +8,7 @@ fn wait(g: &mut Game, n: usize) {
 #[test]
 fn shader_and_collision_agree_at_the_feet() {
     let field = pixelflow_core::Lattice::frame(1, 1)
-        .compile(&super::super::art::wave(&pixelflow_core::Kernel::x()))
-        .bind(&[]);
+        .compile(&super::super::art::wave(&pixelflow_core::Kernel::x()));
     for i in 0..COUNT {
         for dx in -12..=12 {
             let sign = field.eval_at((center(i) + dx) as f32, 0.);

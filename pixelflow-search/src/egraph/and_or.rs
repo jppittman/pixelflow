@@ -32,6 +32,7 @@ use alloc::vec::Vec;
 use core::borrow::Borrow;
 use core::ops::{Index, IndexMut};
 pub(crate) use demand::Demand;
+pub use interval::Interval;
 
 /// The position a class holds in the root's reach: the index into
 /// [`AndOrGraph::classes`].

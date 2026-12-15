@@ -63,8 +63,8 @@
 use std::sync::Arc;
 
 use super::*;
+use pixelflow_core::{DiscreteArgument, DiscreteParam};
 use pixelflow_core::{FastMathGuard, PlaneRegion, Uniform, UniformBlock};
-use pixelflow_ir::arena::BufferIdentity;
 use pixelflow_ir::{ExprArena, ExprId, ExprNode, LatticeShape, OpKind};
 use pixelflow_search::runtime::optimize_runtime_arena;
 
@@ -397,12 +397,12 @@ impl Program {
     fn collapse(
         &self,
         origin: [f32; 2],
-        tables: &[(BufferIdentity, Arc<Vec<f32>>)],
+        tables: &[DiscreteArgument],
         denormals: Denormals,
     ) -> Frame {
         let mut values = vec![f32::NAN; WIDTH * ROWS];
         let region = PlaneRegion::rows(WIDTH, 0, ROWS);
-        let bound = self.manifold.bind(tables);
+        let bound = self.manifold.with_inputs(tables);
         let bound = bound.with_uniforms(&self.block);
         match denormals {
             Denormals::Kept => bound.collapse_rows(region, &mut values, WIDTH),
@@ -877,8 +877,8 @@ impl Contour {
 /// [`Steps::OneReadTwice`] every row is a line whose one step column is
 /// read as both — the bend the algebra can prove zero, per row.
 fn table_contours(name: &str, seed: u64, steps: Steps) {
-    let id = BufferIdentity::mint();
-    let table = DiscreteManifold::kernel_for(id, PIECE_ROW_COLS as u32, TABLE_ROWS as u32);
+    let id = DiscreteParam::new([PIECE_ROW_COLS as u32, TABLE_ROWS as u32]);
+    let table = id.nearest();
     let glyph = Kernel::sum_over(TABLE_ROWS as u32, |p| {
         piece_term(&|k| table.at(c(steps.read_as(k) as f32), p))
     });
@@ -912,7 +912,7 @@ fn table_contours(name: &str, seed: u64, steps: Steps) {
         for (k, row) in rows.iter().enumerate() {
             data[k * PIECE_ROW_COLS..(k + 1) * PIECE_ROW_COLS].copy_from_slice(&row.0);
         }
-        let frame = program.collapse(at, &[(id, Arc::new(data))], Denormals::Kept);
+        let frame = program.collapse(at, &[id.snapshot(Arc::new(data))], Denormals::Kept);
         worst.frame(&(name, index, &rows), &frame, &rows);
     }
     worst.report(name);
@@ -1099,11 +1099,7 @@ impl ChordTerm {
                     .expect("a column the term reads");
             }
         }
-        let got = self
-            .manifold
-            .bind(&[])
-            .with_uniforms(&self.block)
-            .eval_at(x, y);
+        let got = self.manifold.with_uniforms(&self.block).eval_at(x, y);
         (got, read)
     }
 }

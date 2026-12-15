@@ -166,7 +166,7 @@ fn a_program_past_the_class_limit_compiles_unit_by_unit() {
         block
             .set(id, unit as f32)
             .expect("id is the program's argument");
-        let bound = manifold.bind(&[]).with_uniforms(&block);
+        let bound = manifold.with_uniforms(&block);
         let frame = Lattice::frame(FRAME, FRAME).collapse(&bound);
         let drawn = frame.buffer();
         for row in 0..FRAME {

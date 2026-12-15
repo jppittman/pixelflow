@@ -87,7 +87,7 @@
 
 use super::monotone::MonotoneQuad;
 use super::outline::{Outline, Point, Segment};
-use pixelflow_core::{BoundManifold, DiscreteManifold, Kernel, Lattice, Manifold, Monoid, Uniform};
+use pixelflow_core::{DiscreteManifold, Kernel, Lattice, Manifold, Monoid, Uniform};
 
 /// How far coverage can reach past the outline, in the frame the kernel is
 /// built in. The pixel is a unit square about the sample, so half a unit is
@@ -248,8 +248,8 @@ impl Glyph {
     /// Bind the supplied glyph field at its default uniforms. Its coefficient
     /// table travels with it through coordinate changes.
     #[must_use]
-    pub fn bound(&self, kernel: &Kernel, extent: [u32; 2]) -> BoundManifold {
-        Manifold::compile(kernel, extent).bind(&[])
+    pub fn bound(&self, kernel: &Kernel, extent: [u32; 2]) -> Manifold {
+        Manifold::compile(kernel, extent)
     }
 
     /// Tabulate `kernel` over `lattice`: compile at its extent, bind
@@ -1112,7 +1112,7 @@ mod tests {
             let table = DiscreteManifold::new(flat, PIECE_ROW_COLS, rows.len()).kernel();
             let count = u32::try_from(rows.len()).expect("test row counts fit u32");
             let area = Kernel::sum_over(count, |i| piece_term(&row_at(&table, i)));
-            let bound = Manifold::compile(&area, [4, 4]).bind(&[]);
+            let bound = Manifold::compile(&area, [4, 4]);
             Lattice::frame(4, 4).collapse(&bound).into_buffer()
         };
 

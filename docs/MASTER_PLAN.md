@@ -282,7 +282,7 @@ compilation, plane construction and presentation.
 
 The [CPU JIT cache](../pixelflow-codegen/src/jit_cache.rs) stores the
 row kernel and the result of searching for a cheaper pixel traversal.
-[BoundManifold](../pixelflow-core/src/lattice/manifold.rs) advertises the
+[Manifold](../pixelflow-core/src/lattice/manifold.rs) advertises the
 selected band height and runs complete aligned bands with global tile indices.
 It uses the row kernel for partial bands or arbitrary sample coordinates.
 
@@ -441,27 +441,25 @@ uniform and externally supplied buffer dynamic, propagating that mark to
 its readers. A table carried by the kernel is immutable. Derivatives defer
 the entire optimization until a future pass can lower them first.
 
-Consider expensive two-dimensional scalar expressions feeding dynamic
-consumers, or the root of a static scalar field. Rank by distinct operator
-cost, stopping at static inputs that already justify their own plane.
-Try prefixes of that ranking and count what actually disappears
-from the residual DAG, charging ten times the default gather cost per
-plane as an experimental margin. Reject plans outside the exact float-index budget. The CPU builds one float atlas for the
-selected planes at scene compilation. Both renderers read it on the same
-grid. Resizing recompiles the scene. One-shot packing remains available.
+The [scene schedule](../pixelflow-graphics/src/render/packed.rs) compiles a
+general program and may extract a specialization for one stable argument.
+The specialized program runs only when its guard matches the exact argument
+bits. Both programs use the same [planner](../pixelflow-core/src/lattice/materialize.rs)
+for exact pixel-center cuts. It prices distinct work removed from the
+residual graph against table reads.
 
-This is a scheduling heuristic ahead of the e-graph. Branch probabilities,
-amortization, backend-specific costs and caching across changes to only
-some uniforms remain open.
+For moving local coordinates, `compile_scene_with` accepts a reconstruction
+contract. Name every varying uniform and supply a reuse horizon. Other uniforms
+may be captured at their defaults. Permit bilinear reconstruction on a fixed
+grid or let `Automatic` infer bounded demand and spacing per site. Search
+prices sampled and exact implementations before coordinate substitution.
 
-For moving local coordinates, [Plan::repeated](../pixelflow-core/src/lattice/materialize.rs)
-is an opt-in contract. Name every varying uniform and supply a reuse horizon.
-Other uniforms may be captured at their defaults. Permit bilinear reconstruction
-on a fixed grid or let Automatic infer bounded demand and spacing per site.
-Search prices sampled and exact implementations before coordinate substitution.
-The CPU keeps captured table addresses with the compiled kernel. Closed fields
-share that directory across frames. Dynamic bindings use inline storage up to
-four slots and allocate a directory above that threshold.
+The [plane cache](../pixelflow-core/src/lattice/manifold/cache.rs) retains
+selected producers. A CPU worker projects its region into each needed plane.
+Unknown footprints require all samples. A read lease keeps published data
+stable during execution. Metal and export capture complete planes up front.
+A closed `Manifold` owns its table directory. Changing tables use shaped
+`DiscreteParam` snapshots. Resize recompiles at the new extent.
 
 Run `cargo run --release -p pixelflow-pipeline --example static_fields`
 for the 17 scalar benchmarks and the packed psychedelic field. The scores

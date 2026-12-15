@@ -71,7 +71,7 @@ fn an_entrys_parameters_are_uniforms_rebound_through_args() {
     Radius2Args { cx: 3.0, cy: 2.0 }
         .write_into(&mut block)
         .expect("radius2's arguments");
-    let moved = program.bind(&[]).with_uniforms(&block).eval_at(AT.0, AT.1);
+    let moved = program.with_uniforms(&block).eval_at(AT.0, AT.1);
     assert_eq!(moved, 9.0, "(3 − 3)² + (5 − 2)²");
 }
 
@@ -166,7 +166,7 @@ fn a_block_expands_where_no_prelude_is_in_scope() {
         r: 2.0,
     };
     args.write_into(&mut block).expect("swept's own arguments");
-    let rebound = lattice.collapse(&program.bind(&[]).with_uniforms(&block));
+    let rebound = lattice.collapse(&program.with_uniforms(&block));
     let baked = lattice.bake(&swept(args.m, args.v, args.r));
     assert_eq!(rebound.buffer(), baked.buffer());
 
@@ -178,7 +178,7 @@ fn a_block_expands_where_no_prelude_is_in_scope() {
     CountedArgs { m, n: 4 }
         .write_into(&mut block)
         .expect("counted's own arguments");
-    let rebound = lattice.collapse(&program.bind(&[]).with_uniforms(&block));
+    let rebound = lattice.collapse(&program.with_uniforms(&block));
     assert_eq!(rebound.buffer(), lattice.bake(&counted(m, 4)).buffer());
 
     assert_eq!(Lattice::eval_at(&scaled(1.0, 2.0), 0.5, 0.0), 2.5);
@@ -213,7 +213,7 @@ fn an_entry_named_by_a_digit_has_an_args_record() {
     _1Args { a: 4.0 }
         .write_into(&mut block)
         .expect("_1's arguments");
-    let moved = program.bind(&[]).with_uniforms(&block).eval_at(AT.0, AT.1);
+    let moved = program.with_uniforms(&block).eval_at(AT.0, AT.1);
     assert_eq!(moved, 7.0, "4 + X");
     let _ = (_2dArgs { a: 0.0 }, _3Args { a: 0.0 });
 }
@@ -266,7 +266,7 @@ mod typed_by_a_fragment {
         }
         .write_into(&mut block)
         .expect("spelled's own arguments");
-        let rebound = program.bind(&[]).with_uniforms(&block).eval_at(AT.0, AT.1);
+        let rebound = program.with_uniforms(&block).eval_at(AT.0, AT.1);
         assert_eq!(rebound, bake(&spelled(3, Pair { a: 3.0, b: 1.0 }, 2.0)));
     }
 }

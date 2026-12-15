@@ -66,7 +66,7 @@ fn chrome() -> Rgba {
 }
 
 fn packed_scene(color: &Rgba) -> Scene {
-    Scene::Packed(compile_packed_for::<Rgba8>(color, [WIDTH as u32, HEIGHT as u32]).bind(&[]))
+    Scene::Packed(compile_packed_for::<Rgba8>(color, [WIDTH as u32, HEIGHT as u32]).frame())
 }
 
 /// What fraction of the frame the sphere covers — the area whose reflected
@@ -127,7 +127,7 @@ fn main() {
     let compiled = Instant::now();
     let program = compile_packed_for::<Rgba8>(&color, [WIDTH as u32, HEIGHT as u32]);
     let compile_time = compiled.elapsed();
-    let packed = Scene::Packed(program.bind(&[]));
+    let packed = Scene::Packed(program.frame());
 
     println!("chrome sphere as a Scene, {WIDTH}x{HEIGHT}, median of {RUNS} frames (ns/pixel)\n");
     println!(

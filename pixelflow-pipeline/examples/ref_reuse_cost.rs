@@ -100,7 +100,7 @@ fn measure(kernel: &Kernel) -> (usize, u128, f64) {
     let compile_ms = start.elapsed().as_secs_f64() * 1e3;
     let bytes = linked.kernel.as_bytes().len();
 
-    let bound = Manifold::compile(kernel, extent).bind(&[]);
+    let bound = Manifold::compile(kernel, extent);
     let lattice = Lattice::frame(FRAME, FRAME);
     std::hint::black_box(lattice.collapse(&bound)); // warm: compiles the stripe shapes
     let times = (0..SAMPLES)
