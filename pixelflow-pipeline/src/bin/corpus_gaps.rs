@@ -183,8 +183,8 @@ fn shadertoy_kernels() -> Vec<Kernel> {
         .iter()
         .map(|name| {
             let kernel = named_kernel(name).expect("shadertoy kernel");
-            let (arena, root) = kernel.parts();
-            let arena = arena.clone();
+            let mut arena = ExprArena::new();
+            let root = arena.splice_term(kernel.term());
             Kernel {
                 name: format!("shader:{name}"),
                 group: "shader".to_string(),
@@ -284,8 +284,8 @@ fn synthetic_kernels(n: usize, seed: u64) -> Vec<Kernel> {
     // The five original named production kernels (gen_bench_corpus FINAL tier).
     for name in NAMED_KERNEL_NAMES {
         let kernel = named_kernel(name).expect("named kernel");
-        let (arena, root) = kernel.parts();
-        let arena = arena.clone();
+        let mut arena = ExprArena::new();
+        let root = arena.splice_term(kernel.term());
         out.push(synth(
             format!("named:{name}"),
             "named",

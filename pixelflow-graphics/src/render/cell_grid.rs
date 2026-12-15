@@ -560,7 +560,7 @@ mod tests {
     #[test]
     fn fixed_geometry_folds_metric_arithmetic() {
         use pixelflow_ir::{ExprNode, LatticeShape, OpKind};
-        use pixelflow_search::runtime::optimize_runtime_arena;
+        use pixelflow_search::runtime::optimize_runtime;
         let shape = CellGridShape {
             cols: 200,
             rows: 60,
@@ -585,10 +585,8 @@ mod tests {
                 &Rgba::from(&channels),
                 super::super::scene::packed_shifts_of::<super::super::color::PlatformPixel>("test"),
             );
-            let (arena, root) = kernel.parts();
-            let optimized = optimize_runtime_arena(
-                arena,
-                root,
+            let optimized = optimize_runtime(
+                kernel.term(),
                 LatticeShape::new([shape.frame_w, shape.frame_h]),
             )
             .expect("grid optimization");
@@ -963,7 +961,7 @@ mod tests {
             channels, buffers, ..
         } = shape.channel_kernels();
         let kernel = packed_kernel(&Rgba::from(&channels), RGBA_SHIFTS);
-        let (linked, _) = kernel.linked_parts();
+        let linked = kernel.linked();
         let slots = linked.buffers();
         assert_eq!(
             slots.iter().filter(|d| d.id == buffers.cells).count(),
@@ -1000,9 +998,8 @@ mod tests {
             ..TINY_SHAPE
         };
         let kernel = packed_kernel(&Rgba::from(&shape.channel_kernels().channels), RGBA_SHIFTS);
-        let (arena, root) = kernel.linked_parts();
         assert_eq!(
-            reachable_nodes(&arena, root),
+            kernel.linked().term().node_count(),
             125,
             "composed packed node count (4 channels, hash-consed, plus the pack)"
         );
@@ -1022,7 +1019,7 @@ mod tests {
     #[test]
     fn the_cell_grid_program_selects_what_it_selected() {
         use crate::test_support::program_digest;
-        use pixelflow_search::runtime::optimize_runtime_arena;
+        use pixelflow_search::runtime::optimize_runtime;
 
         const FRAME_SHAPE: CellGridShape = CellGridShape {
             cols: 80,
@@ -1036,10 +1033,9 @@ mod tests {
             .map(|shifts| {
                 let channels = FRAME_SHAPE.channel_kernels().channels;
                 let kernel = packed_kernel(&Rgba::from(&channels), shifts);
-                let (arena, root) = kernel.parts();
                 let lattice =
                     pixelflow_ir::LatticeShape::new([FRAME_SHAPE.frame_w, FRAME_SHAPE.frame_h]);
-                let optimized = optimize_runtime_arena(arena, root, lattice)
+                let optimized = optimize_runtime(kernel.term(), lattice)
                     .unwrap_or_else(|_| panic!("shifts {shifts:?}: the program declined"));
                 let (out, out_root) = &*optimized;
                 // Cell boundaries depend on exact reciprocals. The scheduler
@@ -1145,7 +1141,7 @@ mod tests {
     /// the packed cell-grid arena core-term actually compiles, for the
     /// geometries it actually compiles it at, so the measurer in
     /// `pixelflow-search/src/runtime.rs` (`production_telemetry`) can replay
-    /// `optimize_runtime_arena`'s calls on it and keep the `SaturationResult`
+    /// `optimize_runtime`'s calls on it and keep the `SaturationResult`
     /// production discards. Lives here because `packed_kernel` is private to
     /// this crate, and stays private itself.
     ///
@@ -1196,13 +1192,13 @@ mod tests {
                 frame_h: (rows as f32 * cell_h).round() as u32,
             };
             let kernel = packed_kernel(&Rgba::from(&shape.channel_kernels().channels), RGBA_SHIFTS);
-            let (arena, root) = kernel.parts();
+            let (arena, root) = crate::test_support::owned_term(&kernel);
             let name = format!("cellgrid:{label}");
             let path = dir.join(format!("cellgrid_{label}.arena"));
-            dump_arena(arena, root, &name, &path);
+            dump_arena(&arena, root, &name, &path);
             println!(
                 "{name}: {} reachable nodes -> {}",
-                reachable_nodes(arena, root),
+                reachable_nodes(&arena, root),
                 path.display()
             );
         }
@@ -1294,13 +1290,13 @@ mod tests {
 
         for (label, color) in [("chrome", &chrome), ("psychedelic", &psychedelic)] {
             let kernel = packed_kernel(color, RGBA_SHIFTS);
-            let (arena, root) = kernel.parts();
+            let (arena, root) = crate::test_support::owned_term(&kernel);
             let name = format!("scene:{label}");
             let path = dir.join(format!("scene_{label}.arena"));
-            dump_arena(arena, root, &name, &path);
+            dump_arena(&arena, root, &name, &path);
             println!(
                 "{name}: {} reachable nodes, {} tree nodes -> {}",
-                reachable_nodes(arena, root),
+                reachable_nodes(&arena, root),
                 arena.node_count_subtree(root),
                 path.display()
             );
@@ -1317,14 +1313,14 @@ mod tests {
             Kernel::over_values(Monoid::SUM, &Kernel::constant(0.0), &count.kernel(), |i| {
                 Kernel::x().mul(i)
             });
-        let (arena, root) = kernel.parts();
+        let (arena, root) = crate::test_support::owned_term(&kernel);
         // Per-process, as the corpus tests' paths are: two test processes at
         // once must not write and remove one file between them.
         let path = std::env::temp_dir().join(format!(
             "the_dump_writes_a_value_bounds_child_{}.arena",
             std::process::id()
         ));
-        dump_arena(arena, root, "value-bound", &path);
+        dump_arena(&arena, root, "value-bound", &path);
         let text = std::fs::read_to_string(&path).expect("read the dump back");
         std::fs::remove_file(&path).expect("remove the dump");
 
@@ -1451,7 +1447,7 @@ mod tests {
                 | ExprNode::Nary(..)
                 | ExprNode::Ref(_)
                 | ExprNode::Apply(..)) => {
-                    panic!("{name}: production arena contains {other:?}, which optimize_runtime_arena bails on")
+                    panic!("{name}: production arena contains {other:?}, which optimize_runtime bails on")
                 }
             }
             .expect("fmt");

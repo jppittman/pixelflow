@@ -31,9 +31,8 @@ use crate::fonts::{Font, PIXEL_CENTER};
 use crate::test_support::program_digest;
 use pixelflow_core::Uniform;
 use pixelflow_ir::arena::{ExprArena, ExprId, ExprNode};
-use pixelflow_ir::key::canonical;
 use pixelflow_ir::{LatticeShape, OpKind};
-use pixelflow_search::runtime::optimize_runtime_arena;
+use pixelflow_search::runtime::optimize_runtime;
 use std::collections::BTreeSet;
 
 /// The crate's font.
@@ -62,6 +61,13 @@ fn outline(font: &Font, ch: char, size: u32) -> Outline {
         .unwrap_or_else(|| panic!("the font has no outline for {ch:?}"))
 }
 
+/// The kernel's term in an arena of its own, to print it.
+fn owned(kernel: &Kernel) -> (ExprArena, ExprId) {
+    let mut arena = ExprArena::new();
+    let root = arena.splice_term(kernel.term());
+    (arena, root)
+}
+
 /// One piece's term through either definition is one program: the same
 /// canonical key, and the same value in each uniform slot. A curve and a
 /// line, since only values differ between them.
@@ -77,10 +83,9 @@ fn a_piece_is_one_term_through_either_definition() {
         let columns: [Uniform; PIECE_ROW_COLS] = core::array::from_fn(|k| Uniform::new(row[k]));
         let built = super::super::piece_term(&|k| columns[k].kernel());
         let written = one_piece(record(row));
-        let (built_arena, built_root) = built.parts();
-        let (written_arena, written_root) = written.parts();
-        let built_form = canonical(built_arena, built_root);
-        let written_form = canonical(written_arena, written_root);
+        let (built_form, written_form) = (built.term().canonical(), written.term().canonical());
+        let (built_arena, built_root) = owned(&built);
+        let (written_arena, written_root) = owned(&written);
         assert_eq!(
             built_form.key,
             written_form.key,
@@ -198,11 +203,13 @@ fn every_count_s_program_optimizes_estimate_free() {
             .map(|ch| GlyphRows::of(&outline(&font, ch, size)).pieces())
             .collect();
         for &count in &counts {
-            let (arena, root) = program(count).linked_parts();
-            let optimized = optimize_runtime_arena(&arena, root, LatticeShape::new([size, size]))
-                .unwrap_or_else(|_| {
-                    panic!("{count} pieces at {size} px: the runtime tier declined the program")
-                });
+            let optimized = optimize_runtime(
+                program(count).linked().term(),
+                LatticeShape::new([size, size]),
+            )
+            .unwrap_or_else(|_| {
+                panic!("{count} pieces at {size} px: the runtime tier declined the program")
+            });
             let (out, out_root) = &*optimized;
             assert_eq!(
                 estimates_and_derivatives(out, *out_root),
@@ -266,9 +273,11 @@ fn the_optimizer_selects_what_it_selected() {
         .into_iter()
         .flat_map(|count| SHAPES.map(|side| (count, side)))
         .map(|(count, side)| {
-            let (arena, root) = program(count).linked_parts();
-            let optimized = optimize_runtime_arena(&arena, root, LatticeShape::new([side, side]))
-                .unwrap_or_else(|_| panic!("{count} pieces at {side} px: the program declined"));
+            let optimized = optimize_runtime(
+                program(count).linked().term(),
+                LatticeShape::new([side, side]),
+            )
+            .unwrap_or_else(|_| panic!("{count} pieces at {side} px: the program declined"));
             let (out, out_root) = &*optimized;
             (count, side, program_digest(out, *out_root))
         })
