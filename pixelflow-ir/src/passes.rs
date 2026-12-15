@@ -1903,21 +1903,19 @@ mod dwrt_tests {
     }
 
     #[test]
-    fn rebuild_copies_nary_children_slice_correctly() {
-        // `copy_node`'s Nary arm copies its remapped children — a second
-        // Nary node makes the first's internal slab offset nonzero, which is
-        // what would expose an off-by-one in that slice if one existed. Four
-        // children each: a node's view is read off its child count, and only
-        // a count past three is a `Nary`.
+    fn rebuild_copies_variadic_children_in_order() {
+        // `copy_node`'s variadic arm copies its remapped children, in order,
+        // with a second four-child node before it in the arena so that its
+        // edges do not start at the arena's first.
         let mut a = ExprArena::new();
         let p = a.push_var(0);
-        let _throwaway = a.push_nary(OpKind::Tuple, &[p, p, p, p]); // start=0, len=4
+        let _throwaway = a.push_nary(OpKind::Tuple, &[p, p, p, p]);
 
         let x = a.push_var(0);
         let y = a.push_var(1);
         let i = a.push_var(4);
         let j = a.push_var(5);
-        let root = a.push_nary(OpKind::Tuple, &[x, y, i, j]); // start=4, len=4
+        let root = a.push_nary(OpKind::Tuple, &[x, y, i, j]);
 
         // Any rebuild pass runs every reachable node through `copy_node` for
         // its non-matching arms; `expand_transcendentals` is the simplest

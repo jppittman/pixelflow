@@ -912,7 +912,7 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].0, "test_add");
         assert_eq!(loaded[0].1.len(), 3);
-        assert_eq!(loaded[0].2.0, root.0);
+        assert_eq!(loaded[0].2, root);
 
         // Structural equality through the same comparison `key.rs` and
         // `subtree_eq` use elsewhere — not a raw node-by-node walk, which

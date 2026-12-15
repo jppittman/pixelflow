@@ -27,7 +27,7 @@ use core::fmt;
 
 use crate::dag::{Builder, Dag, Id, Memo, Node};
 use crate::expr::{Environment, ExprData};
-use crate::fold::{Binder, Bound, BoundEnd, Fold, FoldHeader, KnownRange, Monoid, Placeholder};
+use crate::fold::{Binder, Bound, BoundEnd, Fold, FoldHeader, Monoid, Placeholder};
 use crate::key::KernelKey;
 use crate::kind::OpKind;
 use crate::lit::Lit;
@@ -35,11 +35,10 @@ use crate::term::Term;
 
 // An arena stores [`ExprData`], the one payload a term graph has in either
 // phase (docs/compiler/2026-12-14-one-term-two-phases.md, P1): an operation
-// is `Op(OpKind)` and its arity is its edge count. [`ExprArena::node`] derives
-// the `Unary`/`Binary`/`Ternary`/`Nary` view from that count, so a node's tag
-// is a function of what it is, never of which `push_*` built it — a
-// `push_nary` over two children and a `push_binary` over the same two are one
-// node. Its width is pinned in `expr.rs` (`what_a_node_costs_is_measured_not_budgeted`).
+// is `Op(OpKind)` and its arity is its edge count, so a node is a function of
+// what it is, never of which `push_*` built it — a `push_nary` over two
+// children and a `push_binary` over the same two are one node. Its width is
+// pinned in `expr.rs` (`what_a_node_costs_is_measured_not_budgeted`).
 
 /// [`ExprId`] ⇄ [`Id`]: `ExprId`'s numeric value *is* the DAG's own dense
 /// position, so the translation costs nothing and needs no side table.
@@ -52,21 +51,6 @@ fn to_dag_id(id: ExprId) -> Id {
 
 fn from_dag_id(id: Id) -> ExprId {
     ExprId(id.index())
-}
-
-/// A node's DAG children, translated to [`ExprId`]s — the one place that
-/// reads [`Node::children`] so [`ExprArena::node`]/[`ExprArena::children`]
-/// do not each restate the translation.
-fn dag_children(n: Node<'_, ExprData>) -> impl Iterator<Item = ExprId> + '_ {
-    n.children()
-        .map(|child| from_dag_id(Id::from_index(child.index())))
-}
-
-/// Whether an `Op` node with `count` children is viewed as
-/// [`ExprNode::Nary`]: every count but the three that have a variant of
-/// their own.
-fn viewed_as_nary(count: usize) -> bool {
-    !(1..=3).contains(&count)
 }
 
 /// Coordinate axes a lattice has, and so the coordinate `Var` indices: `X = 0`,
@@ -189,9 +173,15 @@ pub(crate) const REDUCE_BINDERS: u8 = u64::BITS as u8 - REDUCE_BINDER_BASE;
 
 // ───────────────────────────────────────── ExprId ─────────────────────────────
 
-/// Index into an [`ExprArena`]. Copy, 4 bytes, no refcount.
+/// A node's position in one [`ExprArena`]. Copy, 4 bytes, no refcount.
+///
+/// Only the arena mints one (a `push_*`, [`ExprArena::id_of`]) and only the
+/// arena reads it ([`ExprArena::at`]): the field is private, so an id cannot
+/// be forged from an integer or spent as an index into a side array. A side
+/// table is [`Dag::side_table`](crate::dag::Dag::side_table), indexed by
+/// [`Node`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
-pub struct ExprId(pub u32);
+pub struct ExprId(u32);
 
 // ───────────────────────────────────────── Buffers ────────────────────────────
 
@@ -358,218 +348,6 @@ impl Ord for UniformDecl {
     }
 }
 
-// ───────────────────────────────────────── ExprNode ───────────────────────────
-
-/// Where an [`ExprNode::Nary`] node's children live in
-/// [`ExprArena`]'s n-ary slab.
-///
-/// Fields are private: this is storage, not expression semantics, and
-/// docs/archive/plans/2026-09-09-exprarena-on-dag.md's Stage B gate is exactly that
-/// nothing outside this file can name an offset. A value can still be held
-/// and passed around freely — it is `Copy` — but the only thing anything
-/// outside `arena.rs` can do with one is match it as an opaque token; the
-/// children it describes come back through [`ExprArena::children`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct NaryChildren {
-    start: u32,
-    len: u16,
-}
-
-/// A single expression node stored in the arena.
-///
-/// Its width is held by the tripwire below, which guards against an accident
-/// and is not a budget.
-#[derive(Clone, Debug, PartialEq)]
-pub enum ExprNode {
-    /// A bound variable: a lattice coordinate ([`COORD_AXES`] of them, X and
-    /// Y) or a reduction binder's index (from [`REDUCE_BINDER_BASE`],
-    /// [`REDUCE_BINDERS`] of them). Which one an index means is
-    /// [`ExprArena::push_var`]'s documentation; the indices between the
-    /// coordinates and the binders are not a hole to grow into, they are where
-    /// Z and W used to be and nothing may claim them.
-    Var(u8),
-    /// A fold index whose owning construction scope has not closed it yet.
-    Placeholder(u64),
-    /// A literal: a number or a mask. See [`Lit`].
-    Const(Lit),
-    Param(u8),
-    /// Bound-memory leaf: references a [`BufferDecl`] in the arena's buffer
-    /// table. Read through `Ternary(OpKind::Gather, buffer, x, y)`.
-    Buffer(BufferId),
-    /// Lattice-invariant scalar supplied per call: references a
-    /// [`UniformDecl`] in the arena's uniform table. Never folded — its value
-    /// is unknown until the call — and constant across the lattice, so it is
-    /// loaded once per call rather than once per batch.
-    Uniform(UniformId),
-    /// A kernel named by content — *evaluate that kernel here*. The one node
-    /// composition can hold instead of splicing a body in
-    /// (docs/language/2026-09-09-composition-is-linking.md); the referent lives
-    /// in the [`KernelStore`](crate::store::KernelStore) and
-    /// [`link`](crate::passes::link) is what puts it back — its body as
-    /// written ([`expand_refs`](crate::passes::expand_refs)), or as the runtime
-    /// tier optimized it by itself (a *unit*).
-    ///
-    /// A leaf with an identity of its own, like [`ExprNode::Buffer`]: it has
-    /// no children in *this* arena, and every pass that reads structure must
-    /// expand it, refuse it, or hold it as an opaque leaf the way the runtime
-    /// tier's e-graph holds a unit — never walk through it.
-    Ref(KernelKey),
-    /// A kernel named by content, evaluated at warped coordinates: the
-    /// composite `k ∘ (cx, cy)` (docs/language/2026-09-09-composition-is-linking.md
-    /// §8). What `Kernel::at` leaves of a [`Ref`](Self::Ref) instead of
-    /// expanding it at construction, so the choice to expand, call, or
-    /// tabulate is made later, by a pass that can price it.
-    ///
-    /// `⟦Apply(k, cx, cy)⟧ = ⟦k⟧[X := ⟦cx⟧, Y := ⟦cy⟧]`. The warp is two
-    /// DAG children, so every substitution over the arena reaches it and
-    /// composes with it; `Ref(k)` is `Apply(k, X, Y)` with the identity warp.
-    /// [`expand_refs`](crate::passes::expand_refs) is the one lowering today.
-    Apply(KernelKey, ExprId, ExprId),
-    Unary(OpKind, ExprId),
-    Binary(OpKind, ExprId, ExprId),
-    Ternary(OpKind, ExprId, ExprId, ExprId),
-    /// N-ary node. Its children's location is private storage detail — see
-    /// [`NaryChildren`] — and comes back through [`ExprArena::children`].
-    Nary(OpKind, NaryChildren),
-    /// A fold: `⊕_{k} body[fold.binder() := k]` over its range's visited
-    /// indices (`lo`, `lo+stride`, …, [`KnownRange::len`] of them) — see [`Fold`]
-    /// — its bounds `lo` and `hi`, literal or child (see [`Bound`]).
-    ///
-    /// The only node that *binds* — the binder is not free in the result — and
-    /// the only one whose metadata is part of its identity rather than a
-    /// child. It used to be `Nary(Reduce, [Const(op), Const(var), Const(n),
-    /// body])`, decoded by four readers with three different failure modes;
-    /// see [`crate::fold`] for why an e-graph could not hold that shape.
-    Reduce {
-        fold: Fold,
-        lo: Bound<ExprId>,
-        hi: Bound<ExprId>,
-        body: ExprId,
-    },
-}
-
-// A tripwire against an accident, **not** a design constraint, and the
-// distinction is the point: nothing in this workspace depends on a node's
-// width — no serialization format, no fixed-width record, no mapped file, no
-// alignment requirement beyond what `KernelKey` already forces. Assert a
-// bound so that boxing something large, or storing a `String`, fails a build
-// instead of quietly costing every node in every kernel. Do not read it as a
-// budget to design against.
-//
-// It used to be 16, which was not chosen either — it was whatever `Ref`'s one
-// `KernelKey` happened to need, recorded as though it were a requirement.
-// That is how `Fold` came to carry `u16` ends "so the two fit the node in the
-// 16 bytes `ExprNode` is capped at", making a self-imposed width into a cap
-// on how many terms a reduction may have. It was then 32. It is 64 since a
-// fold's bounds became the node's (docs/language/2026-10-20-a-bound-is-a-value.md,
-// A2b): a `Reduce` holds a `Fold` and two `Bound<ExprId>`s at the control
-// plane's 64 bits, the widest variant. Narrowing those to stay under the old
-// number would have been the `u16` mistake again (CLAUDE.md, "The control
-// plane is 64-bit"). This is a view, rebuilt per `ExprArena::node` call; what
-// an arena stores per node is `ExprData`, whose width is measured in its own
-// test. A number nothing depends on should never propagate into the language's
-// semantics, so this one stays loose enough that adding a node is not a
-// conversation about bytes.
-const _: () = assert!(
-    core::mem::size_of::<ExprNode>() <= 64,
-    "ExprNode must fit in 64 bytes"
-);
-
-// ───────────────────────────────────── ExprChildren ──────────────────────────
-
-/// Iterator over the child [`ExprId`]s of a node.
-pub enum ExprChildren<'a> {
-    Zero,
-    One(ExprId),
-    Two(ExprId, ExprId),
-    Three(ExprId, ExprId, ExprId),
-    Nary(&'a [ExprId]),
-}
-
-impl<'a> Iterator for ExprChildren<'a> {
-    type Item = ExprId;
-
-    fn next(&mut self) -> Option<ExprId> {
-        match self {
-            Self::Zero => None,
-            Self::One(id) => {
-                let id = *id;
-                *self = Self::Zero;
-                Some(id)
-            }
-            Self::Two(a, b) => {
-                let a = *a;
-                let b = *b;
-                *self = Self::One(b);
-                Some(a)
-            }
-            Self::Three(a, b, c) => {
-                let a = *a;
-                let b = *b;
-                let c = *c;
-                *self = Self::Two(b, c);
-                Some(a)
-            }
-            Self::Nary(slice) => {
-                if slice.is_empty() {
-                    None
-                } else {
-                    let first = slice[0];
-                    *self = Self::Nary(&slice[1..]);
-                    Some(first)
-                }
-            }
-        }
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let n = match self {
-            Self::Zero => 0,
-            Self::One(_) => 1,
-            Self::Two(_, _) => 2,
-            Self::Three(_, _, _) => 3,
-            Self::Nary(s) => s.len(),
-        };
-        (n, Some(n))
-    }
-}
-
-impl ExactSizeIterator for ExprChildren<'_> {}
-
-// From the back as well, for a walk that pushes children onto a stack and
-// wants to pop the first one first — `Term::canonical`'s post-order — without
-// collecting them into a `Vec` at every node on the way.
-impl DoubleEndedIterator for ExprChildren<'_> {
-    fn next_back(&mut self) -> Option<ExprId> {
-        match self {
-            Self::Zero => None,
-            Self::One(id) => {
-                let id = *id;
-                *self = Self::Zero;
-                Some(id)
-            }
-            Self::Two(a, b) => {
-                let a = *a;
-                let b = *b;
-                *self = Self::One(a);
-                Some(b)
-            }
-            Self::Three(a, b, c) => {
-                let a = *a;
-                let b = *b;
-                let c = *c;
-                *self = Self::Two(a, b);
-                Some(c)
-            }
-            Self::Nary(slice) => {
-                let (last, rest) = slice.split_last()?;
-                *self = Self::Nary(rest);
-                Some(*last)
-            }
-        }
-    }
-}
-
 // ───────────────────────────────────── ExprArena ─────────────────────────────
 
 /// Arena-allocated expression storage. Append-only, O(1) drop.
@@ -583,18 +361,6 @@ impl DoubleEndedIterator for ExprChildren<'_> {
 #[derive(Clone)]
 pub struct ExprArena {
     builder: Builder<ExprData>,
-    /// The append-only cache backing every [`ExprNode::Nary`] node's
-    /// children: [`NaryChildren`] is only ever a range into this. Not derived
-    /// from `builder`'s own edges on demand, because `ExprChildren::Nary`
-    /// hands out a borrowed `&[ExprId]` and there is nowhere to borrow one
-    /// from a freshly-computed set of edges. Grown exactly once per
-    /// *distinct* `Op` node whose child count is not one, two or three — the
-    /// only nodes [`ExprArena::node`] views as `Nary` ([`ExprArena::push_nary`]).
-    nary_children: Vec<ExprId>,
-    /// Which slice of [`Self::nary_children`] each `Nary`-viewed node at this
-    /// dense position owns, filled in the first time that node is interned.
-    /// `None` for every other position.
-    nary_ranges: Vec<Option<NaryChildren>>,
     /// The buffer and uniform declarations, indexed by [`BufferId`] and
     /// [`UniformId`]: the same [`Environment`] a finished kernel carries
     /// (docs/compiler/2026-12-14-one-term-two-phases.md §1.2). Shapes are
@@ -615,8 +381,6 @@ impl ExprArena {
     pub fn new() -> Self {
         Self {
             builder: Builder::new(),
-            nary_children: Vec::new(),
-            nary_ranges: Vec::new(),
             env: Environment::new(),
         }
     }
@@ -626,8 +390,6 @@ impl ExprArena {
     pub fn with_capacity(n: usize) -> Self {
         Self {
             builder: Builder::with_capacity(n, n),
-            nary_children: Vec::new(),
-            nary_ranges: Vec::new(),
             env: Environment::new(),
         }
     }
@@ -635,8 +397,6 @@ impl ExprArena {
     /// Truncate to zero nodes without deallocating backing storage.
     pub fn clear(&mut self) {
         self.builder.clear();
-        self.nary_children.clear();
-        self.nary_ranges.clear();
         self.env.buffers.clear();
         self.env.uniforms.clear();
     }
@@ -1143,240 +903,22 @@ impl ExprArena {
     /// Push an operation over any number of children — a variable-arity op
     /// (`Tuple`) at whatever arity it has.
     ///
-    /// The node is `Op(op)` over `children`, and its view's tag is read off
-    /// the count: one, two or three children are the same node
+    /// The node is `Op(op)` over `children`: one, two or three children are
+    /// the same node
     /// [`push_unary`](Self::push_unary)/[`push_binary`](Self::push_binary)/[`push_ternary`](Self::push_ternary)
-    /// would build, and only another count is viewed as [`ExprNode::Nary`],
-    /// whose children are copied into the internal slab.
+    /// would build, since an operation's arity is its edge count.
     ///
     /// # Panics
     ///
-    /// Panics if `children.len()` exceeds `u16::MAX`.
+    /// Panics if `children.len()` exceeds `u16::MAX`: the content key
+    /// ([`KernelKey`]) writes a variable count in two bytes.
     pub fn push_nary(&mut self, op: OpKind, children: &[ExprId]) -> ExprId {
         assert!(
             children.len() <= u16::MAX as usize,
             "push_nary: {} children exceeds u16::MAX",
             children.len()
         );
-        let id = self.intern(ExprData::Op(op), children);
-        if !viewed_as_nary(children.len()) {
-            return id;
-        }
-        // Interning a repeat returns an id this table already has an entry
-        // for — the range recorded the first time this exact (op, children)
-        // was pushed. Only a genuinely new node needs one grown.
-        let idx = id.0 as usize;
-        if self.nary_ranges.len() <= idx {
-            self.nary_ranges.resize(idx + 1, None);
-        }
-        if self.nary_ranges[idx].is_none() {
-            let start = self.nary_children.len() as u32;
-            let len = children.len() as u16;
-            self.nary_children.extend_from_slice(children);
-            self.nary_ranges[idx] = Some(NaryChildren { start, len });
-        }
-        id
-    }
-
-    // ───────────────────── node observation ──────────────────
-
-    /// Every node with its id, in construction order — children strictly
-    /// before parents, since the arena is append-only and a node may only
-    /// reference an id less than its own.
-    ///
-    /// This is the topological order every "scan every node" pass already
-    /// relies on. A caller that wants a node's edges goes through
-    /// [`ExprArena::children`] instead, never through the n-ary slab
-    /// directly — that slab, and its offsets, are `arena.rs`'s own business
-    /// (docs/archive/plans/2026-09-09-exprarena-on-dag.md, Stage B: nothing outside
-    /// this file names an offset, which is why there is no `nodes_raw`/
-    /// `nary_children_raw` pair here any more).
-    #[inline]
-    #[must_use = "iterators do nothing unless consumed"]
-    pub fn nodes(&self) -> impl DoubleEndedIterator<Item = (ExprId, ExprNode)> + '_ {
-        (0..self.builder.dag().len() as u32).map(move |i| {
-            let id = ExprId(i);
-            (id, self.node(id))
-        })
-    }
-
-    // ───────────────────── access ────────────────────────────
-
-    /// Reconstruct the node at `id`.
-    ///
-    /// Owned, not borrowed: there is no `Vec<ExprNode>` behind this arena
-    /// any more to hold a reference into (docs/plans/2026-09-09-exprarena-
-    /// on-dag.md, Stage C) — every call rebuilds an [`ExprNode`] from this
-    /// node's [`ExprData`] and its DAG edges. Every field `ExprNode` can
-    /// hold is `Copy`, so a caller that used to match `arena.node(id)` by
-    /// reference sees the same bindings matching the owned value directly.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `id` is out of bounds.
-    #[inline]
-    #[must_use]
-    pub fn node(&self, id: ExprId) -> ExprNode {
-        let n = self.builder.dag().get(id.0);
-        match *n {
-            ExprData::Var(i) => ExprNode::Var(i),
-            ExprData::Placeholder(identity) => ExprNode::Placeholder(identity),
-            ExprData::Const(lit) => ExprNode::Const(lit),
-            ExprData::Param(i) => ExprNode::Param(i),
-            ExprData::Buffer(b) => ExprNode::Buffer(b),
-            ExprData::Uniform(u) => ExprNode::Uniform(u),
-            ExprData::Ref(k) => ExprNode::Ref(k),
-            ExprData::Apply(k) => {
-                let mut kids = dag_children(n);
-                let cx = kids.next().expect("an Apply node has two DAG children");
-                let cy = kids.next().expect("an Apply node has two DAG children");
-                ExprNode::Apply(k, cx, cy)
-            }
-            // The tag is the edge count's: an operation's arity is a fact
-            // about the node, not about which `push_*` built it.
-            ExprData::Op(op) => match self.children(id) {
-                ExprChildren::One(a) => ExprNode::Unary(op, a),
-                ExprChildren::Two(a, b) => ExprNode::Binary(op, a, b),
-                ExprChildren::Three(a, b, c) => ExprNode::Ternary(op, a, b, c),
-                ExprChildren::Zero | ExprChildren::Nary(_) => {
-                    ExprNode::Nary(op, self.nary_range(id))
-                }
-            },
-            ExprData::Reduce(header) => {
-                let mut kids = dag_children(n);
-                let body = kids
-                    .next()
-                    .expect("a Reduce node has its body as its first DAG child");
-                let (lo, hi) = header.attach(kids);
-                ExprNode::Reduce {
-                    fold: header.fold(),
-                    lo,
-                    hi,
-                    body,
-                }
-            }
-        }
-    }
-
-    /// Where the `Nary`-viewed node at `id` keeps its children in the slab.
-    ///
-    /// # Panics
-    ///
-    /// Panics if no range was recorded: every `Op` node with a count other
-    /// than one, two or three is pushed through [`push_nary`](Self::push_nary),
-    /// which records one.
-    fn nary_range(&self, id: ExprId) -> NaryChildren {
-        self.nary_ranges
-            .get(id.0 as usize)
-            .copied()
-            .flatten()
-            .expect("a Nary node's range is recorded when it is first interned")
-    }
-
-    /// The range of the `Reduce` at `id`, when it is known: `Some` when both
-    /// bounds are literals, `None` when either is a value — the case a reader's
-    /// own answer for an unknown range is for (a rule declines, an emptiness
-    /// test is false).
-    ///
-    /// The arena's reader of a fold's range, beside the e-graph node's and the
-    /// schedule's, which share one definition ([`KnownRange::of`]): a caller
-    /// that reasons about how many terms a fold has, or whether it has any,
-    /// reads it here, so that a bound becoming a value changes the readers and
-    /// not their callers.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `id` is out of bounds or is not a `Reduce`: only a fold has a
-    /// range, and asking another node for one is a caller that lost track of
-    /// which node it holds.
-    #[must_use]
-    pub fn known_range(&self, id: ExprId) -> Option<KnownRange> {
-        self.at(id).known_range()
-    }
-
-    /// The header of the `Reduce` at `id`: its fold and how its bounds are
-    /// held. What a serializer writes ([`FoldHeader::to_bits`]) and a display
-    /// prints, beside the node's children.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `id` is out of bounds or is not a `Reduce`: only a fold has a
-    /// header.
-    #[must_use]
-    pub fn fold_header(&self, id: ExprId) -> FoldHeader {
-        self.at(id).fold_header()
-    }
-
-    /// Get the [`OpKind`] of the node at `id`.
-    ///
-    /// Leaf nodes map to: `Var -> OpKind::Var`, `Const/Param -> OpKind::Const`,
-    /// `Buffer -> OpKind::Buffer`, `Uniform -> OpKind::Uniform`.
-    ///
-    /// # Panics
-    ///
-    /// Panics on an [`ExprData::Ref`]. A reference is a *name*, not an
-    /// operation: giving it an `OpKind` would let it into every cost model,
-    /// vocabulary and emitter that dispatches on one, and each of those would
-    /// then price or emit a kernel it cannot see. Expand it first.
-    #[inline]
-    #[must_use]
-    pub fn kind(&self, id: ExprId) -> OpKind {
-        self.builder.dag().get(id.0).kind()
-    }
-
-    /// Iterate over the child [`ExprId`]s of the node at `id`.
-    #[inline]
-    #[must_use]
-    pub fn children(&self, id: ExprId) -> ExprChildren<'_> {
-        let n = self.builder.dag().get(id.0);
-        match *n {
-            ExprData::Var(_)
-            | ExprData::Placeholder(_)
-            | ExprData::Const(_)
-            | ExprData::Param(_)
-            | ExprData::Buffer(_)
-            | ExprData::Uniform(_)
-            | ExprData::Ref(_) => ExprChildren::Zero,
-            ExprData::Apply(_) => {
-                let mut kids = dag_children(n);
-                let cx = kids.next().expect("an Apply node has two DAG children");
-                let cy = kids.next().expect("an Apply node has two DAG children");
-                ExprChildren::Two(cx, cy)
-            }
-            ExprData::Op(_) if viewed_as_nary(n.child_count()) => {
-                let range = self.nary_range(id);
-                let s = range.start as usize;
-                let l = range.len as usize;
-                ExprChildren::Nary(&self.nary_children[s..s + l])
-            }
-            ExprData::Op(_) => {
-                let mut kids = dag_children(n);
-                let a = kids.next().expect("an operation has a first child");
-                match (kids.next(), kids.next()) {
-                    (None, _) => ExprChildren::One(a),
-                    (Some(b), None) => ExprChildren::Two(a, b),
-                    (Some(b), Some(c)) => ExprChildren::Three(a, b, c),
-                }
-            }
-            // The body, then each value bound: the combiner, the binder and a
-            // known bound are no longer expressions, so nothing that walks
-            // children can reach them, fold them, or cost them. The header
-            // counts the edges, and `attach` refuses a node whose edges
-            // disagree with it.
-            ExprData::Reduce(header) => {
-                let mut kids = dag_children(n);
-                let body = kids
-                    .next()
-                    .expect("a Reduce node has its body as its first DAG child");
-                match header.attach(kids) {
-                    (Bound::Lit(_), Bound::Lit(_)) => ExprChildren::One(body),
-                    (Bound::Value(value), Bound::Lit(_)) | (Bound::Lit(_), Bound::Value(value)) => {
-                        ExprChildren::Two(body, value)
-                    }
-                    (Bound::Value(lo), Bound::Value(hi)) => ExprChildren::Three(body, lo, hi),
-                }
-            }
-        }
+        self.intern(ExprData::Op(op), children)
     }
 
     // ───────────────────── traversal ─────────────────────────
@@ -3187,22 +2729,8 @@ mod tests {
         );
     }
 
-    /// A node stays small enough that nobody boxed anything by accident.
-    ///
-    /// The bound is a tripwire and not a budget — see the compile-time
-    /// assertion's comment. It is deliberately loose, so a new variant is a
-    /// question about what the language means rather than about bytes.
     #[test]
-    fn size_of_expr_node() {
-        assert!(
-            core::mem::size_of::<ExprNode>() <= 64,
-            "ExprNode is {} bytes, expected <= 64",
-            core::mem::size_of::<ExprNode>()
-        );
-    }
-
-    #[test]
-    fn expr_children_exact_size() {
+    fn a_nodes_children_know_their_count() {
         let mut arena = ExprArena::new();
         let v = arena.push_var(0);
         let c = arena.push_const(1.0);

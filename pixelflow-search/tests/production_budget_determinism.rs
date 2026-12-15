@@ -319,7 +319,7 @@ fn saturation_is_deterministic_under_cpu_contention() {
     for _ in 0..6 {
         let mut optimizer = Optimizer::production();
         let mut eg = optimizer.egraph();
-        let root_class = pixelflow_search::egraph::insert_term(
+        let root_class = pixelflow_search::egraph::insert(
             arena.term(root),
             &mut eg,
             pixelflow_search::egraph::Vocabulary::Templates,

@@ -19,7 +19,7 @@
 
 use pixelflow_core::{Kernel, Lattice, Manifold, Uniform};
 use pixelflow_ir::OpKind;
-use pixelflow_search::egraph::{EGraph, HARD_MINTED_LIMIT, Vocabulary, insert_term};
+use pixelflow_search::egraph::{EGraph, HARD_MINTED_LIMIT, Vocabulary, insert};
 
 /// How many units the program holds.
 const UNITS: usize = 64;
@@ -127,7 +127,7 @@ fn a_program_past_the_class_limit_compiles_unit_by_unit() {
     // Inlined, the program is past the e-graph's hard limit before any rule
     // fires: one saturation could not have optimized it.
     let mut graph = EGraph::new();
-    let _root_class = insert_term(program.linked().term(), &mut graph, Vocabulary::Runtime)
+    let _root_class = insert(program.linked().term(), &mut graph, Vocabulary::Runtime)
         .expect("the inlined program inserts");
     assert!(
         graph.num_classes() > HARD_MINTED_LIMIT,

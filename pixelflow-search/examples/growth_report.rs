@@ -13,9 +13,7 @@
 //! Run: `cargo run -p pixelflow-search --example growth_report --features saturation-telemetry`
 
 use pixelflow_ir::{ExprArena, ExprId, OpKind};
-use pixelflow_search::egraph::{
-    GrowthTelemetry, Optimizer, RuleId, RuleSet, Vocabulary, insert_term,
-};
+use pixelflow_search::egraph::{GrowthTelemetry, Optimizer, RuleId, RuleSet, Vocabulary, insert};
 
 /// sin(sqrt(x*x + y*y) * freq) * amp + bias — the swirl shader core.
 fn swirl() -> (ExprArena, ExprId) {
@@ -117,8 +115,8 @@ fn main() {
         let mut optimizer = Optimizer::production();
         let mut eg = optimizer.egraph();
         eg.enable_growth_telemetry();
-        let root_class = insert_term(arena.term(root), &mut eg, Vocabulary::Templates)
-            .expect("insert into e-graph");
+        let root_class =
+            insert(arena.term(root), &mut eg, Vocabulary::Templates).expect("insert into e-graph");
         let node_count = arena.len();
         let out = optimizer.run(&mut eg, root_class);
 

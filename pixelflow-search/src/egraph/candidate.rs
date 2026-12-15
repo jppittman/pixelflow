@@ -414,7 +414,7 @@ mod tests {
         let root = arena.push_binary(pixelflow_ir::OpKind::Mul, sum, sum);
 
         let mut egraph = Saturation::over(RuleSet::new(crate::egraph::all_rules()));
-        let root_class = crate::egraph::insert_term(
+        let root_class = crate::egraph::insert(
             arena.term(root),
             &mut egraph,
             crate::egraph::Vocabulary::Templates,

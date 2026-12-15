@@ -36,7 +36,7 @@ use pixelflow_search::egraph::provenance::{ApplicationId, Origin};
 use pixelflow_search::egraph::witness::{self, Stage, Ties};
 use pixelflow_search::egraph::{
     Budget, CostModel, EClassId, EGraph, ENode, Optimized, Optimizer, Vocabulary,
-    config_for_node_count, insert_term, inserted_class_count_term,
+    config_for_node_count, insert, inserted_class_count,
 };
 
 const SCREEN: [u32; 2] = [1920, 1080];
@@ -309,7 +309,7 @@ fn saturate_at(
     shape: LatticeShape,
     class_cap: usize,
 ) -> Saturated {
-    let node_count = inserted_class_count_term(arena.term(root));
+    let node_count = inserted_class_count(arena.term(root));
     let tier = config_for_node_count(node_count);
     let mut optimizer = Optimizer::production()
         .for_lattice(shape)
@@ -324,7 +324,7 @@ fn saturate_at(
         .no_ceiling()
         .observe(Some(Box::new(KeepJournal)));
     let mut egraph = optimizer.egraph();
-    let root_class = insert_term(arena.term(root), &mut egraph, Vocabulary::Runtime)
+    let root_class = insert(arena.term(root), &mut egraph, Vocabulary::Runtime)
         .unwrap_or_else(|d| panic!("kernel not representable: {d:?}"));
     let inserted = egraph.num_classes();
     let optimized = optimizer.run(&mut egraph, root_class);
@@ -437,21 +437,24 @@ fn analyse(p: &Pair<'_>, distractors: &mut BTreeMap<String, usize>) -> Option<Wi
     } = *p;
     let (b_lo, b_hi) = (lo.class_cap, hi.class_cap);
     let egraph = &sat.egraph;
-    let induced =
-        match witness::induce(egraph, &witness_term.0, witness_term.1, Vocabulary::Runtime) {
-            Ok(i) => i,
-            Err(miss) => {
-                // Monotonicity says this cannot happen. Loud, and the pair is
-                // dropped rather than analysed against a term that is not there.
-                eprintln!(
-                    "extraction_witnesses: {} b_lo={b_lo} b_hi={b_hi}: witness subterm {} absent \
+    let induced = match witness::induce(
+        egraph,
+        witness_term.0.term(witness_term.1),
+        Vocabulary::Runtime,
+    ) {
+        Ok(i) => i,
+        Err(miss) => {
+            // Monotonicity says this cannot happen. Loud, and the pair is
+            // dropped rather than analysed against a term that is not there.
+            eprintln!(
+                "extraction_witnesses: {} b_lo={b_lo} b_hi={b_hi}: witness subterm {} absent \
                  from the bigger graph after {} mapped nodes — monotonicity violated, or the \
                  two runs normalized differently",
-                    case.name, miss.node, miss.mapped
-                );
-                return None;
-            }
-        };
+                case.name, miss.node, miss.mapped
+            );
+            return None;
+        }
+    };
     assert_eq!(
         egraph.find(induced.root),
         egraph.find(sat.root),

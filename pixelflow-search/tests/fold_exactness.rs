@@ -105,7 +105,7 @@ fn refused_union_is_journaled() {
     let mut a = ExprArena::new();
     let d = cancel(&mut a);
     let mut eg = Saturation::over(RuleSet::new(all_rules()));
-    let root = pixelflow_search::egraph::insert_term(
+    let root = pixelflow_search::egraph::insert(
         a.term(d),
         &mut eg,
         pixelflow_search::egraph::Vocabulary::Templates,

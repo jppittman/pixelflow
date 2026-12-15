@@ -90,7 +90,7 @@ fn kids_binds_a_variadic_tuple_of_zero_and_of_five() {
 }
 
 #[test]
-fn kind_through_a_node_is_the_arenas_kind() {
+fn kind_reads_the_payload() {
     let mut a = ExprArena::new();
     let x = a.push_var(0);
     let c = a.push_const(2.0);
@@ -106,10 +106,19 @@ fn kind_through_a_node_is_the_arenas_kind() {
     let body = a.push_var(Binder::from_slot(0).expect("a binder slot").var());
     let fold = a.push_reduce(sum(0), Bound::Lit(0), Bound::Value(u), body);
     let (tuple, _) = tuple(&mut a, 5);
-    let _ = a.push_nary(OpKind::Tuple, &[sqrt, b, fold, tuple]);
-    assert!(a.len() > 10, "a sample of every leaf kind and an op");
-    for (id, _) in a.nodes() {
-        assert_eq!(a.at(id).kind(), a.kind(id), "{}", a.display(id));
+    let expected = [
+        (x, OpKind::Var),
+        (c, OpKind::Const),
+        (u, OpKind::Uniform),
+        (b, OpKind::Buffer),
+        (xc, OpKind::Mul),
+        (sqrt, OpKind::Sqrt),
+        (body, OpKind::Var),
+        (fold, OpKind::Reduce),
+        (tuple, OpKind::Tuple),
+    ];
+    for (id, kind) in expected {
+        assert_eq!(a.at(id).kind(), kind, "{}", a.display(id));
     }
 }
 

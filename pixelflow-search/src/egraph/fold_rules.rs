@@ -888,7 +888,7 @@ mod tests {
     use crate::egraph::saturate::SaturationConfig;
     use crate::egraph::{CostModel, extract};
     use crate::egraph::{RuleSet, Saturation};
-    use crate::egraph::{Vocabulary, insert_term};
+    use crate::egraph::{Vocabulary, insert};
     use pixelflow_ir::arena::{UniformDecl, UniformIdentity};
     use pixelflow_ir::fold::KNOWN_RANGE;
     use pixelflow_ir::{ExprArena, ExprData, ExprId, OpKind, Variance};
@@ -977,8 +977,7 @@ mod tests {
         );
 
         let mut eg = Saturation::over(RuleSet::new(fold_rules()));
-        let class =
-            insert_term(a.term(root), &mut eg, Vocabulary::Runtime).expect("a fold inserts");
+        let class = insert(a.term(root), &mut eg, Vocabulary::Runtime).expect("a fold inserts");
         let body_class = match eg.nodes(class).next() {
             Some(node @ ENode::Reduce { .. }) => eg.find(body_of(node)),
             other => panic!("expected a fold, got {other:?}"),
@@ -1040,8 +1039,7 @@ mod tests {
             x,
         );
         let mut eg = Saturation::over(RuleSet::new(fold_rules()));
-        let class =
-            insert_term(a.term(even), &mut eg, Vocabulary::Runtime).expect("a fold inserts");
+        let class = insert(a.term(even), &mut eg, Vocabulary::Runtime).expect("a fold inserts");
         let node = eg.nodes(class).next().cloned().expect("a fold");
         assert!(
             PeelFold.apply(&eg, class, &node).is_none(),
@@ -1055,8 +1053,7 @@ mod tests {
             x,
         );
         let mut eg2 = Saturation::over(RuleSet::new(fold_rules()));
-        let class2 =
-            insert_term(a.term(odd), &mut eg2, Vocabulary::Runtime).expect("a fold inserts");
+        let class2 = insert(a.term(odd), &mut eg2, Vocabulary::Runtime).expect("a fold inserts");
         let node2 = eg2.nodes(class2).next().cloned().expect("a fold");
         assert!(
             PeelFold.apply(&eg2, class2, &node2).is_some(),
@@ -1080,8 +1077,7 @@ mod tests {
         );
 
         let mut eg = Saturation::over(RuleSet::new(fold_rules()));
-        let class =
-            insert_term(a.term(root), &mut eg, Vocabulary::Runtime).expect("a fold inserts");
+        let class = insert(a.term(root), &mut eg, Vocabulary::Runtime).expect("a fold inserts");
         let body_class = match eg.nodes(class).next() {
             Some(node @ ENode::Reduce { .. }) => eg.find(body_of(node)),
             other => panic!("expected a fold, got {other:?}"),
@@ -1153,8 +1149,8 @@ mod tests {
                 );
 
                 let mut eg = Saturation::over(RuleSet::new(fold_rules()));
-                let class = insert_term(a.term(root), &mut eg, Vocabulary::Runtime)
-                    .expect("a fold inserts");
+                let class =
+                    insert(a.term(root), &mut eg, Vocabulary::Runtime).expect("a fold inserts");
                 let node = *eg.nodes(class).next().expect("a fold");
 
                 let Some(RewriteAction::Plan(plan)) = rule.apply(&eg, class, &node) else {
@@ -1662,8 +1658,7 @@ mod tests {
     fn a_peel_substitutes_into_a_nested_folds_bound() {
         let (a, root) = tri(3);
         let mut eg = Saturation::over(RuleSet::new(fold_rules()));
-        let class =
-            insert_term(a.term(root), &mut eg, Vocabulary::Runtime).expect("a fold inserts");
+        let class = insert(a.term(root), &mut eg, Vocabulary::Runtime).expect("a fold inserts");
         let outer = *eg.nodes(class).next().expect("a fold");
 
         let Some(RewriteAction::Plan(plan)) = PeelFold.apply(&eg, class, &outer) else {
@@ -1731,7 +1726,7 @@ mod tests {
     fn a_peel_makes_an_inner_bound_known() {
         let (a, root) = tri(3);
         let mut eg = Saturation::over(RuleSet::new(fold_rules()));
-        insert_term(a.term(root), &mut eg, Vocabulary::Runtime).expect("a fold inserts");
+        insert(a.term(root), &mut eg, Vocabulary::Runtime).expect("a fold inserts");
         SaturationConfig::compatibility(2).run(&mut eg);
 
         let inner = Fold::new(Monoid::SUM, binder(0));
@@ -1901,8 +1896,7 @@ mod tests {
     fn a_triangular_fold_halves_with_a_rule_made_bound() {
         let (a, root) = tri(4);
         let mut eg = Saturation::over(RuleSet::new(fold_rules()));
-        let class =
-            insert_term(a.term(root), &mut eg, Vocabulary::Runtime).expect("a fold inserts");
+        let class = insert(a.term(root), &mut eg, Vocabulary::Runtime).expect("a fold inserts");
         let outer = *eg.nodes(class).next().expect("a fold");
         let i = eg.add(ENode::Var(binder(1).var()));
 
@@ -2341,8 +2335,7 @@ mod tests {
             for junk in [JunkAt::Before, JunkAt::After] {
                 let (a, root) = a_triangular_sum_beside(bound, junk);
                 let mut eg = Saturation::over(RuleSet::runtime());
-                let class =
-                    insert_term(a.term(root), &mut eg, Vocabulary::Runtime).expect("inserts");
+                let class = insert(a.term(root), &mut eg, Vocabulary::Runtime).expect("inserts");
                 SaturationConfig::compatibility(12).run(&mut eg);
                 let made: usize = eg
                     .class_ids()
@@ -2739,7 +2732,7 @@ mod production_shape_tests {
     use super::*;
     use crate::egraph::extract::extract_dag;
     use crate::egraph::saturate::SaturationConfig;
-    use crate::egraph::{CostFunction, CostModel, ENode, Vocabulary, insert_term};
+    use crate::egraph::{CostFunction, CostModel, ENode, Vocabulary, insert};
     use crate::egraph::{RuleSet, Saturation};
     use pixelflow_ir::arena::{BufferDecl, BufferIdentity};
     use pixelflow_ir::{ExprArena, ExprData, OpKind};
@@ -2812,8 +2805,7 @@ mod production_shape_tests {
         );
 
         let mut eg = Saturation::over(RuleSet::new(fold_rules()));
-        let class =
-            insert_term(a.term(root), &mut eg, Vocabulary::Runtime).expect("a fold inserts");
+        let class = insert(a.term(root), &mut eg, Vocabulary::Runtime).expect("a fold inserts");
         let stats = SaturationConfig::compatibility(200).run(&mut eg);
         (eg, class, stats)
     }
@@ -2891,8 +2883,7 @@ mod production_shape_tests {
         );
 
         let mut eg = Saturation::over(RuleSet::new(fold_rules()));
-        let class =
-            insert_term(a.term(root), &mut eg, Vocabulary::Runtime).expect("a fold inserts");
+        let class = insert(a.term(root), &mut eg, Vocabulary::Runtime).expect("a fold inserts");
         SaturationConfig::compatibility(200).run(&mut eg);
 
         // The audit inside is the assertion: it is a `debug_assert`, and it

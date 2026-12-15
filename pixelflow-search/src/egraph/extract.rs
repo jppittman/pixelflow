@@ -3253,7 +3253,7 @@ mod tests {
                 applications: Some(20_000),
             });
         let mut egraph = optimizer.egraph();
-        let root = super::super::insert_term(
+        let root = super::super::insert(
             arena.term(cur),
             &mut egraph,
             super::super::Vocabulary::Runtime,
@@ -3783,7 +3783,7 @@ mod tests {
         let (arena, root) = dag.to_arena(egraph.as_frozen());
 
         assert_eq!(arena.len(), 1);
-        assert_eq!(root.0, 0);
+        assert_eq!(*arena.at(root), pixelflow_ir::ExprData::Var(0));
         assert_eq!(cost, 0); // Leaf nodes (Var/Const) have cost 0
     }
 
@@ -3799,7 +3799,7 @@ mod tests {
         let (arena, root) = dag.to_arena(egraph.as_frozen());
 
         assert_eq!(arena.len(), 3); // Add + X + Y
-        assert_eq!(root.0, 2);
+        assert_eq!(*arena.at(root), pixelflow_ir::ExprData::Op(OpKind::Add));
     }
 
     #[test]
@@ -3922,8 +3922,7 @@ mod tests {
         let extractor = IncrementalExtractor::new(&reranker, 8);
         let (_cost, extraction) = extractor.extract_choices_only(&egraph, merged);
         let (arena, root) = extraction.to_selection().to_arena(egraph.as_frozen());
-        assert!(!arena.is_empty());
-        assert!(root.0 < arena.len() as u32);
+        assert!(arena.term(root).node_count() <= arena.len());
     }
 
     // ========================================================================

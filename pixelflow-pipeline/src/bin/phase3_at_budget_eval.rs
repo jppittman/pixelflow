@@ -1272,7 +1272,7 @@ fn production_probe(arena: &ExprArena, root: ExprId, costs: &CostModel) -> Produ
     let node_count = arena.len();
     let mut optimizer = Optimizer::production().cost(costs.clone());
     let mut egraph = optimizer.egraph();
-    let root_class = pixelflow_search::egraph::insert_term(
+    let root_class = pixelflow_search::egraph::insert(
         arena.term(root),
         &mut egraph,
         pixelflow_search::egraph::Vocabulary::Templates,

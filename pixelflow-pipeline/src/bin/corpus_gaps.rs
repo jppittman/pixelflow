@@ -36,7 +36,7 @@ use pixelflow_pipeline::training::{bezier_family, sh_family};
 use pixelflow_search::arena_corpus::load_arena_dump as load_arena;
 use pixelflow_search::egraph::{
     Budget, CostModel, InputSize, KeepJournal, Optimizer, RuleSet, Vocabulary,
-    collect_rule_templates, insert_term,
+    collect_rule_templates, insert,
 };
 use pixelflow_search::nnue::{BwdGenConfig, BwdGenerator};
 
@@ -669,7 +669,7 @@ fn measure(k: &Kernel, rules: &RuleSet) -> String {
         .for_lattice(LatticeShape::new(k.extent))
         .observe(Some(Box::new(KeepJournal)));
     let mut egraph = optimizer.egraph();
-    let root_class = insert_term(lowered.term(lowered_root), &mut egraph, Vocabulary::Runtime)
+    let root_class = insert(lowered.term(lowered_root), &mut egraph, Vocabulary::Runtime)
         .unwrap_or_else(|_| panic!("{}: not e-graph representable", k.name));
     let limits = Budget::Production.limits(InputSize {
         classes: egraph.num_classes(),
