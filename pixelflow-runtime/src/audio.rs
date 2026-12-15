@@ -226,17 +226,28 @@ mod tests {
         assert_eq!(samples, [0.125, 0.25, 0., 0.125, 0.25, 0., 0.125]);
 
         let mut scene = AudioScene::default();
-        let ramp = Kernel::x().periodic_x(120.).div(&Kernel::constant(120.));
+        const RATE: u32 = 48_000;
+        const PERIOD_SECONDS: u32 = 120;
+        const PERIOD: u64 = RATE as u64 * PERIOD_SECONDS as u64;
+        // A power-of-two gain keeps the ramp in range without introducing
+        // a target-dependent reciprocal estimate into the position check.
+        const GAIN: f32 = 1. / 128.;
+        let ramp = Kernel::x()
+            .periodic_x(PERIOD_SECONDS as f32)
+            .mul(&Kernel::constant(GAIN));
         let cue = scene.add(ramp, None);
-        let mut target = scene.prepare(48_000.try_into().unwrap());
+        let mut target = scene.prepare(RATE.try_into().unwrap());
         cue.play().unwrap();
         target.render(&mut [0.; 1]);
-        target.cursor = 5_760_000 * 1_000_000 - 32;
+        let start = PERIOD * 1_000_000 - 32;
+        target.cursor = start;
         let mut samples = [0.; 65];
         target.render(&mut samples);
-        assert!((samples[31] - 1.).abs() < 1e-6, "ramp samples: {samples:?}");
-        assert_eq!(samples[32], 0.);
-        assert!((samples[64] - 32. / 5_760_000.).abs() < 1e-10);
+        for (i, sample) in samples.into_iter().enumerate() {
+            let index = (start + i as u64) % PERIOD;
+            let expected = index as f32 * (1. / RATE as f32) * GAIN;
+            assert_eq!(sample, expected, "sample {i}, cycle index {index}");
+        }
     }
 
     #[test]
