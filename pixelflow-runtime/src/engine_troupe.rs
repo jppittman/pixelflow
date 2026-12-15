@@ -260,13 +260,18 @@ impl EngineHandler {
             {
                 Registered::External(app) => app.send(event).expect("application rejected event"),
                 Registered::Inline(app) => {
-                    let requested = matches!(
-                        event,
-                        EngineEvent::Data(EngineEventData::RequestFrame { .. })
-                    );
+                    let requested = match &event {
+                        EngineEvent::Data(EngineEventData::RequestFrame { target, .. }) => {
+                            Some(*target)
+                        }
+                        _ => None,
+                    };
                     let scene = app.step(event)?;
-                    if requested {
-                        let data = scene.map_or(AppData::Skipped, AppData::RenderSurface);
+                    if let Some(target) = requested {
+                        let data = scene.map_or(AppData::Skipped, |scene| AppData::RenderFrame {
+                            target,
+                            scene,
+                        });
                         let result = self.core.step(crate::engine_core::EngineInput::Event(
                             EngineData::FromApp(data),
                         ))?;
@@ -817,7 +822,7 @@ mod tests {
         let (mut submits, mut grants) = (0, 0);
         for data in done_rx.iter() {
             match data {
-                CoordinatorData::Submit(_) => submits += 1,
+                CoordinatorData::Submit(_) | CoordinatorData::SubmitFor(..) => submits += 1,
                 CoordinatorData::Granted(_) => grants += 1,
                 CoordinatorData::Advance | CoordinatorData::Resized(_) => {}
             }
@@ -856,6 +861,17 @@ mod tests {
         let mut rig = Rig::new();
         let now = Instant::now();
         rig.feed(EngineData::VSync {
+            target: crate::display::messages::FrameTarget {
+                surface: crate::display::messages::Surface {
+                    id: crate::display::messages::WindowId::PRIMARY,
+                    width_px: 800,
+                    height_px: 600,
+                    frame_width: 800,
+                    frame_height: 600,
+                    scale: 1.,
+                },
+                generation: crate::display::messages::Generation::NONE.next(),
+            },
             timestamp: now,
             target_timestamp: now,
             refresh_interval: Duration::from_millis(16),

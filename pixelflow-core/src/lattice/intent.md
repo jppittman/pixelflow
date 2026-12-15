@@ -20,15 +20,17 @@
 - No coordinate on the index: `Lattice::collapse` and `IndexRange::bake` use
   `PlaneRegion::at_index` only, and `at_index` and `at_point` are `pub(crate)`.
 - A collapse writes rows or a prepared index interval into caller-owned memory.
-  `PreparedLine` pins its row and point code before any request.
+  `Lattice::compile_signal` pins row and point code for live fields or bakes
+  a certified whole-sample cycle into a `DiscreteManifold`. A periodic pull
+  reduces the absolute integer origin before converting coordinates to floats.
 - No lane, width or ISA name in the code here; the batch and tail are the JIT's.
 - No unchecked plane. `BoundManifold::check` checks strided regions.
-  `PreparedLine::collapse_into` splits the destination at each compiled extent.
+  `SampledLine::collapse_into` splits the destination at each compiled extent.
 
 ## Contract
 `mod.rs`: `Lattice` (`frame`, `index`, `index2`, `scanline`, `eval_at`, `coord`,
-`collapse`, `bake`), `AXES`, `DiscreteManifold`, `BilinearSampler`. `manifold.rs`:
-`Manifold`, `UniformBlock`, `PlaneRegion`, `BoundManifold`, `PreparedLine`. `union.rs`: `IndexRange`;
+`collapse`, `bake`, `compile_signal`), `AXES`, `DiscreteManifold`, `BilinearSampler`. `manifold.rs`:
+`Manifold`, `UniformBlock`, `PlaneRegion`, `BoundManifold`, `SampledLine`. `union.rs`: `IndexRange`;
 `cell_grid.rs`: `CellGrid*`.
 
 ## Enforced by

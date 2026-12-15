@@ -78,9 +78,8 @@ fn binding_and_collapsing_allocate_nothing_per_frame() {
     setting_a_sole_holders_block_allocates_nothing();
     rebinding_a_sole_holders_block_by_position_allocates_nothing();
 
-    let line = Manifold::compile(&Kernel::x(), [32, 1])
-        .bind(&[])
-        .prepare_line();
+    let line =
+        pixelflow_core::Lattice::index(32).compile_signal(&Kernel::x(), 1.try_into().unwrap());
     let mut block = [0.; 257];
     assert_eq!(allocations_during(|| line.collapse_into(17, &mut block)), 0);
     assert_eq!(block[256], 273.);

@@ -93,6 +93,15 @@ pub struct Surface {
     pub scale: f64,
 }
 
+/// Geometry and pool identity sampled together at the display tick.
+#[derive(Debug, Clone, Copy)]
+pub struct FrameTarget {
+    /// Logical layout, density and physical lattice.
+    pub surface: Surface,
+    /// Changes even when a replacement pool has identical dimensions.
+    pub generation: Generation,
+}
+
 /// Which buffer a [`Window`] is, among the ones the driver has handed over.
 ///
 /// A resize does not modify a window in place — the driver allocates a whole new correctly-sized

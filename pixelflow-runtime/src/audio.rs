@@ -1,4 +1,4 @@
-//! Finite sound fields sampled on the output device's clock.
+//! Finite and periodic sound fields sampled on the output device's clock.
 //! X is elapsed time in seconds. A cue starts a fresh traversal at the next
 //! block boundary. Video frame requests never advance the audio clock.
 //!
@@ -8,7 +8,7 @@
 
 use actor_scheduler::HandlerError;
 use actor_scheduler::spsc::{SpscReceiver, SpscSender, TryRecvError, spsc_channel};
-use pixelflow_core::lattice::manifold::PreparedLine;
+use pixelflow_core::lattice::manifold::SampledLine;
 use pixelflow_core::{Kernel, Lattice};
 use std::num::NonZeroU32;
 use std::time::Duration;
@@ -34,7 +34,7 @@ impl Cue {
 
 struct Source {
     field: Kernel,
-    duration: Duration,
+    duration: Option<Duration>,
     starts: SpscReceiver<()>,
 }
 
@@ -43,10 +43,15 @@ struct Source {
 pub struct AudioScene(Vec<Source>);
 
 impl AudioScene {
-    /// Register a field on `[0, duration)`. Its Y coordinate is zero.
+    /// Register a field at Y = 0. A duration gates playback to that interval.
+    /// Pass None for unlimited traversal of a proven whole-sample period.
     #[must_use = "keep the cue to trigger this sound"]
-    pub fn add(&mut self, field: Kernel, duration: Duration) -> Cue {
-        assert!(!duration.is_zero(), "audio field needs positive duration");
+    pub fn add(&mut self, field: Kernel, duration: impl Into<Option<Duration>>) -> Cue {
+        let duration = duration.into();
+        assert!(
+            duration.is_none_or(|d| !d.is_zero()),
+            "audio field needs positive duration"
+        );
         let (tx, starts) = spsc_channel(PENDING_STARTS);
         self.0.push(Source {
             field,
@@ -56,32 +61,30 @@ impl AudioScene {
         Cue(tx)
     }
 
-    /// Compile each field at the device rate. A field is sampled only when
-    /// the requested interval intersects its active duration.
+    /// Compile at the device rate. The lattice may tabulate a proven cycle.
     ///
     /// # Panics
-    /// If a field exceeds 2²⁴ samples or its kernel cannot be prepared.
+    /// If a nonperiodic field exceeds 2²⁴ samples or a kernel cannot be prepared.
     #[must_use]
     pub fn prepare(self, sample_rate: NonZeroU32) -> AudioTarget {
         let rate = sample_rate.get();
-        let seconds = Kernel::x().mul(&Kernel::constant(1.0 / rate as f32));
         let voices = self
             .0
             .into_iter()
             .map(|source| {
-                let count = (source.duration.as_nanos() * u128::from(rate)).div_ceil(1_000_000_000);
+                let field = Lattice::index(ROW_SAMPLES).compile_signal(&source.field, sample_rate);
+                let duration = source.duration.map(|d| {
+                    let n = (d.as_nanos() * u128::from(rate)).div_ceil(1_000_000_000);
+                    u64::try_from(n).expect("duration exceeds device clock")
+                });
                 assert!(
-                    count <= 1 << f32::MANTISSA_DIGITS,
-                    "audio field exceeds exact sample index range"
+                    field.period().is_some()
+                        || duration.is_some_and(|n| n <= 1 << f32::MANTISSA_DIGITS),
+                    "long or unlimited playback requires an exact whole-sample period"
                 );
-                let waveform = source.field.at(&seconds, Kernel::constant(0.0));
-                let field = Lattice::index(ROW_SAMPLES)
-                    .compile(&waveform)
-                    .bind(&[])
-                    .prepare_line();
                 Voice {
                     field,
-                    duration: count as usize,
+                    duration,
                     started: None,
                     starts: source.starts,
                 }
@@ -92,8 +95,8 @@ impl AudioScene {
 }
 
 struct Voice {
-    field: PreparedLine,
-    duration: usize,
+    field: SampledLine,
+    duration: Option<u64>,
     started: Option<u64>,
     starts: SpscReceiver<()>,
 }
@@ -113,8 +116,10 @@ impl Voice {
     fn mix_into(&mut self, cursor: u64, mix: &mut [f32]) {
         let Some(start) = self.started else { return };
         // Keep the device clock integral. Only the local index enters the field.
-        let offset = usize::try_from(cursor - start).expect("active voice exceeds index range");
-        let count = mix.len().min(self.duration - offset);
+        let offset = cursor - start;
+        let count = self.duration.map_or(mix.len(), |end| {
+            (end - offset).min(mix.len() as u64) as usize
+        });
         let mut scratch = [0.; MIX_SAMPLES];
         let samples = &mut scratch[..count];
         self.field.collapse_into(offset, samples);
@@ -125,7 +130,7 @@ impl Voice {
             );
             *dst += sample;
         }
-        if offset + count == self.duration {
+        if self.duration == Some(offset + count as u64) {
             self.started = None;
         }
     }

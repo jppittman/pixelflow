@@ -817,20 +817,6 @@ impl BoundManifold {
         );
     }
 
-    /// Pin the compiled row and a one-sample remainder entry for arbitrary
-    /// index intervals. All shape lookups happen here, before the first pull.
-    #[must_use]
-    pub fn prepare_line(self) -> PreparedLine {
-        let [width, rows] = self.extent;
-        assert_eq!(rows, 1, "expected a one-dimensional lattice");
-        let entry = |n| self.codes.with(LatticeShape::new([n, 1]), Arc::clone);
-        PreparedLine {
-            row: entry(width),
-            point: entry(1),
-            bound: self,
-        }
-    }
-
     fn context(&self) -> [*const f32; CONTEXT_ENTRIES] {
         // One base pointer per declared slot, in slot order, then the block's
         // in the entry after them when the kernel has arguments, then the
@@ -915,34 +901,115 @@ impl BoundManifold {
     }
 }
 
-/// A bound one-dimensional field with resident code for exact-length pulls.
-/// Moving the origin or changing the interval length needs no allocation,
-/// cache access, or compilation.
-pub struct PreparedLine {
-    bound: BoundManifold,
-    row: Arc<CompiledKernel>,
-    point: Arc<CompiledKernel>,
+/// A sampled scalar field. A proven period permits arbitrary u64 origins.
+pub struct SampledLine {
+    storage: LineStorage,
+    period: Option<usize>,
 }
 
-impl PreparedLine {
-    /// Evaluate precisely the indices `start..start + out.len()` at Y = 0.
-    pub fn collapse_into(&self, mut start: usize, mut out: &mut [f32]) {
+enum LineStorage {
+    Live {
+        bound: BoundManifold,
+        row: Arc<CompiledKernel>,
+        point: Arc<CompiledKernel>,
+    },
+    Table(crate::DiscreteManifold),
+}
+
+impl crate::Lattice {
+    /// Compile an immutable field in physical units on a one-dimensional lattice.
+    /// Uniforms are frozen at their defaults and carried buffers remain immutable.
+    /// Exact whole-sample cycles up to 4 MiB are tabulated once. Larger cycles
+    /// use the same integer origin reduction with live evaluation.
+    #[must_use]
+    pub fn compile_signal(&self, field: &Kernel, rate: core::num::NonZeroU32) -> SampledLine {
+        const TABLE_BYTES: usize = 4 * 1024 * 1024;
+        let period = field.x_period().and_then(|p| {
+            let n = f64::from(p) * f64::from(rate.get());
+            (n >= 1. && n <= EXACT_F32_INDEX as f64 && n == n as usize as f64).then_some(n as usize)
+        });
+        let x = Kernel::x().mul(&Kernel::constant(1. / rate.get() as f32));
+        assert_eq!(self.extent[1], 1, "expected a one-dimensional lattice");
+        let sampled = field.at(x, Kernel::constant(0.));
+        if let Some(n) = period.filter(|&n| n <= TABLE_BYTES / size_of::<f32>()) {
+            let table = Self::index(n).bake(&sampled);
+            return SampledLine {
+                storage: LineStorage::Table(table),
+                period,
+            };
+        }
+        SampledLine::live(self.compile(&sampled).bind(&[]), period)
+    }
+}
+
+impl SampledLine {
+    fn live(bound: BoundManifold, period: Option<usize>) -> Self {
+        let [width, rows] = bound.extent;
+        assert!(width > 0 && rows == 1, "expected a nonempty line");
+        let entry = |n| bound.codes.with(LatticeShape::new([n, 1]), Arc::clone);
+        let storage = LineStorage::Live {
+            row: entry(width),
+            point: entry(1),
+            bound,
+        };
+        Self { storage, period }
+    }
+
+    /// Exact cycle length in samples, if proven.
+    #[must_use]
+    pub fn period(&self) -> Option<usize> {
+        self.period
+    }
+
+    /// Pull a region, reducing the absolute origin before conversion to f32.
+    pub fn collapse_into(&self, start: u64, mut out: &mut [f32]) {
+        let mut offset = match self.period {
+            Some(n) => (start % n as u64) as usize,
+            None => usize::try_from(start).expect("line origin exceeds index range"),
+        };
+        while !out.is_empty() {
+            let count = self
+                .period
+                .map_or(out.len(), |n| (n - offset).min(out.len()));
+            let (part, rest) = out.split_at_mut(count);
+            match &self.storage {
+                LineStorage::Live { bound, row, point } => {
+                    bound.collapse_interval(offset, part, row, point)
+                }
+                LineStorage::Table(table) => {
+                    part.copy_from_slice(&table.buffer()[offset..offset + count])
+                }
+            }
+            offset = 0;
+            out = rest;
+        }
+    }
+}
+
+impl BoundManifold {
+    fn collapse_interval(
+        &self,
+        mut start: usize,
+        mut out: &mut [f32],
+        row: &CompiledKernel,
+        point: &CompiledKernel,
+    ) {
         assert!(
             start <= EXACT_F32_INDEX && out.len() <= EXACT_F32_INDEX - start,
             "line exceeds exact sample index range"
         );
-        let mut ctx = self.bound.context();
-        let width = self.bound.extent[0] as usize;
+        let mut ctx = self.context();
+        let width = self.extent[0] as usize;
         while !out.is_empty() {
             let (n, code) = if out.len() >= width {
-                (width, &self.row)
+                (width, row)
             } else {
-                (1, &self.point)
+                (1, point)
             };
             let (dst, rest) = out.split_at_mut(n);
             let region = PlaneRegion::at_index(n, 1, start, 0);
-            ctx[self.bound.buffer_slots + 1] = region.origin.as_ptr();
-            // SAFETY: prepare_line pins exactly [n, 1] for each choice.
+            ctx[self.buffer_slots + 1] = region.origin.as_ptr();
+            // SAFETY: SampledLine::live pins exactly [n, 1] for each choice.
             // The split proves the output span. The binding and origin live
             // through the call and both entries use the same checked link.
             unsafe { code.call(ctx.as_ptr(), dst.as_mut_ptr(), n) };
@@ -973,11 +1040,11 @@ mod tests {
         let program = Lattice::index(8).compile(&field);
         let mut block = program.block();
         block.set(offset, 0.5).unwrap();
-        let line = program.bind(&[]).with_uniforms(&block).prepare_line();
+        let line = SampledLine::live(program.bind(&[]).with_uniforms(&block), None);
         program.codes.compiled.write().unwrap().clear();
         for (start, len) in [(7, 0), (12, 1), (5, 19), (32, 32), (2, 7)] {
             let mut samples = [-1.; 34];
-            line.collapse_into(start, &mut samples[1..1 + len]);
+            line.collapse_into(start as u64, &mut samples[1..1 + len]);
             assert_eq!(samples[0], -1.);
             assert_eq!(samples[1 + len], -1.);
             for i in 0..len {
@@ -985,6 +1052,34 @@ mod tests {
             }
         }
         assert!(program.codes.compiled.read().unwrap().is_empty());
+    }
+
+    #[test]
+    fn repeated_discrete_manifold_wraps_before_float_conversion() {
+        let ramp = Kernel::x().periodic_x(0.375);
+        assert_eq!(ramp.x_period(), Some(0.375));
+        assert_eq!(ramp.add(&Kernel::x()).x_period(), None);
+        let line = crate::Lattice::index(8).compile_signal(&ramp, 8.try_into().unwrap());
+        assert!(matches!(&line.storage, LineStorage::Table(table) if table.width()==3));
+        let mut output = [0.; 7];
+        line.collapse_into(1u64 << 40, &mut output);
+        assert_eq!(output, [0.125, 0.25, 0., 0.125, 0.25, 0., 0.125]);
+        let fractional = crate::Lattice::index(8).compile_signal(&ramp, 9.try_into().unwrap());
+        assert_eq!(fractional.period(), None);
+    }
+
+    #[test]
+    fn long_period_stays_live_across_a_cycle_boundary() {
+        let field = Kernel::x().periodic_x(120.);
+        let rate = 48_000;
+        let n = 120 * rate;
+        let line = crate::Lattice::index(32).compile_signal(&field, rate.try_into().unwrap());
+        assert!(matches!(&line.storage, LineStorage::Live { .. }));
+        let mut samples = [0.; 65];
+        line.collapse_into(u64::from(n) * 1_000_000 - 32, &mut samples);
+        assert!((samples[31] - 120.).abs() < 0.0001);
+        assert_eq!(samples[32], 0.);
+        assert!((samples[64] - 32. / rate as f32).abs() < 1e-8);
     }
 
     fn expected(col: usize, row: usize) -> f32 {
