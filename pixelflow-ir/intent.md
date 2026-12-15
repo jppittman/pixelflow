@@ -16,10 +16,8 @@ link signature shared by kernel clones require `std`.
   read as the other sort, compiling to nothing), of the bitwise domain
   (`is_bitwise_domain`), and of a name (`KernelKey`, `Ref`).
 - Composition: `Kernel::at` as substitution into `Var` leaves, `by_ref` and
-  the linker. Composition substitutes and links; it never evaluates or
-  optimizes. An operation over kernels holds its operands by handle and is
-  laid out as one graph once, on first read, so building costs a kernel's
-  size and one operand used twice is one subterm (composition-shares).
+  the linker; it never evaluates or optimizes. An operation holds its
+  operands by handle and is laid out once, on first read (composition-shares).
 - The exact constant domain the folder uses (`dyadic`), so folding cannot
   contradict the algebraic rewrites.
 
