@@ -17,11 +17,12 @@ Use A/D to hop, W/S to bend, space to flatten, L/O for lighting and ambient
 occlusion, and R to restart. Arrow keys and the on-screen buttons also work.
 
 [Run parity checks](http://127.0.0.1:8770/?test) in a browser with WebGPU.
-The test runs the actual worklet on an offline 48 kHz device, checks every
-sample against the takeoff formula and requires silence before and after the
-accepted hop. Use [44.1 kHz](http://127.0.0.1:8770/?test&rate=44100) to
-exercise a partial final block. It then compares both renderers to three
-native RGBA frames including two moving poses and independent lighting
+The test renders two 16-second cycles on an offline 48 kHz device. It
+triggers a jump during the first cycle, checks for exact repetition outside
+the jump and compares the difference to the takeoff formula.
+Use [44.1 kHz](http://127.0.0.1:8770/?test&rate=44100) to
+exercise a cycle boundary inside a worklet block. The test compares
+both renderers to three native RGBA frames including two moving poses and independent lighting
 changes. Any channel difference over one fails. Readback is test-only.
 
 ## Concurrent startup
@@ -80,16 +81,18 @@ return frame credit. A skip also completes the browser callback without a
 canvas update. The browser stops scheduling animation callbacks at rest or
 in a hidden tab. Input, renderer changes and visibility changes wake it.
 
-The exporter compiles the takeoff field into a four-lane SIMD function.
-Only the program and its argument layout ship. On first input the browser
-opens Web Audio. The principal prepares the Rust audio scene at the context
+The exporter compiles the same takeoff and music kernels as the desktop
+example into four-lane SIMD functions. The music uses the traditional
+*Au clair de la lune* melody from Widor’s 1883 collection. The exporter
+sends the cycle length in seconds alongside the program.
+On first input the browser opens Web Audio. The principal prepares the Rust audio scene at the context
 sample rate and hands its target to one AudioWorkletProcessor. The processor
 instantiates the same runtime with shared memory and a private linear stack.
 It never starts WASI or enters the actor scheduler. Each pull calls the same
 `AudioTarget::render` as the offline path. It drains the simulation’s SPSC
 cue, evaluates active samples and mixes them independently of presentation.
-The device and stack have page lifetime. The live device continues pulling
-silent blocks between cues.
+The device and stack have page lifetime. The music continues independently
+of animation. The mixer wraps at the exact sample count for the device rate.
 
 The native compiler runs at build time. One fixed-resolution surface scales
 with CSS. The emitters cover pointwise packed pixels with indexed tables,

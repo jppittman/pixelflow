@@ -15,6 +15,7 @@ pub fn build(dir: &Path) -> anyhow::Result<()> {
         sound::TAKEOFF,
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
+    export::cue(dir, "music", &sound::tune(), None).map_err(|e| anyhow::anyhow!("{e}"))?;
     let cpu = compile_packed_for::<Rgba8>(&color, SIZE);
     let mut block = cpu.block();
     let mut frame = Frame::<Rgba8>::new(SIZE[0], SIZE[1]);
