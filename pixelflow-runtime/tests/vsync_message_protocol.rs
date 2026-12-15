@@ -33,29 +33,23 @@
 use std::time::Instant;
 
 use actor_scheduler::Message;
-use pixelflow_runtime::vsync_actor::{RenderedResponse, VsyncCommand, VsyncManagement};
+use pixelflow_runtime::vsync_actor::{RenderedResponse, VsyncCommand};
 
 #[test]
 fn a_command_converts_into_the_control_lane() {
-    let msg: Message<RenderedResponse, VsyncCommand, VsyncManagement> = VsyncCommand::Start.into();
+    let msg: Message<RenderedResponse, VsyncCommand, std::convert::Infallible> =
+        VsyncCommand::Start.into();
     assert!(matches!(msg, Message::Control(VsyncCommand::Start)));
 }
 
 #[test]
 fn a_rendered_response_converts_into_the_data_lane() {
-    let msg: Message<RenderedResponse, VsyncCommand, VsyncManagement> = RenderedResponse {
+    let msg: Message<RenderedResponse, VsyncCommand, std::convert::Infallible> = RenderedResponse {
         frame_number: 1,
         rendered_at: Instant::now(),
     }
     .into();
     assert!(matches!(msg, Message::Data(_)));
-}
-
-#[test]
-fn a_tick_converts_into_the_management_lane() {
-    let msg: Message<RenderedResponse, VsyncCommand, VsyncManagement> =
-        VsyncManagement::Tick.into();
-    assert!(matches!(msg, Message::Management(VsyncManagement::Tick)));
 }
 
 #[test]

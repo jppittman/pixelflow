@@ -1367,6 +1367,10 @@ impl ClaimAudit {
 }
 
 impl ExtractedDAG {
+    pub(crate) fn materialize(&self, graph: &FrozenGraph) -> (ExprArena, ExprId) {
+        self.selection.to_arena(graph)
+    }
+
     /// Materialise the term as an arena, in `egraph`, the graph it was
     /// extracted from.
     pub(crate) fn to_arena(&self, egraph: &EGraph) -> (ExprArena, ExprId) {

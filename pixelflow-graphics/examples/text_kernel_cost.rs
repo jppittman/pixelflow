@@ -23,9 +23,9 @@
 use std::time::Instant;
 
 use pixelflow_core::Kernel;
-use pixelflow_graphics::fonts::{text, Font};
-use pixelflow_ir::arena::{ExprArena, ExprId};
+use pixelflow_graphics::fonts::{Font, text};
 use pixelflow_ir::LatticeShape;
+use pixelflow_ir::arena::{ExprArena, ExprId};
 
 const FONT_BYTES: &[u8] = include_bytes!("../assets/DejaVuSansMono-Fallback.ttf");
 
@@ -66,8 +66,8 @@ fn main() {
         let t0 = Instant::now();
         let glyph = text(&font, s, size);
         let kernel = glyph.kernel().at(
-            &Kernel::x().add(&Kernel::constant(0.5)),
-            &Kernel::y().add(&Kernel::constant(0.5)),
+            Kernel::x().add(&Kernel::constant(0.5)),
+            Kernel::y().add(&Kernel::constant(0.5)),
         );
         let construct = t0.elapsed();
         let (arena, root) = kernel.parts();

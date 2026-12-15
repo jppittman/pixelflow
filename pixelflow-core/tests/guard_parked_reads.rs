@@ -84,7 +84,7 @@ fn r_table() -> Kernel {
 
 /// `table[i]` at row 0.
 fn read(table: &Kernel, i: &Kernel) -> Kernel {
-    table.at(i, &c(0.0))
+    table.at(i, c(0.0))
 }
 
 /// `t[X/2]`, per lane: a gather through the same pointer a fold's
@@ -215,7 +215,7 @@ fn a_guard_keeps_a_table_fold_a_sibling_reads() {
     let w = w_over_table(&t_table(), &x());
     let k = x()
         .lt(&c(THRESHOLD))
-        .select(&heavy_of(&w, &x()), &c(0.0))
+        .select(heavy_of(&w, &x()), c(0.0))
         .add(&sibling_of(&w));
     check("table fold, sibling", &k, |x, _| {
         let w = w_over_table_ref(x);
@@ -232,7 +232,7 @@ fn a_guard_keeps_a_table_fold_a_sibling_reads_heavy_false_arm_ragged() {
     let w = w_over_table(&t, &x());
     let k = x()
         .lt(&c(THRESHOLD))
-        .select(&c(0.0), &heavy_of(&w, &x()))
+        .select(c(0.0), heavy_of(&w, &x()))
         .add(&sibling_of(&w))
         .add(&t_at_half_x(&t));
     check_at("table fold, false arm, ragged", RAGGED_WIDTH, &k, |x, _| {
@@ -249,7 +249,7 @@ fn a_guard_keeps_a_table_fold_a_sibling_reads_heavy_false_arm_ragged() {
 fn clustering_keeps_a_broadcast_input_ahead_of_the_fold() {
     let s = x().add(&read(&r_table(), &Kernel::y()));
     let w = w_over_table(&t_table(), &s);
-    let k = x().lt(&c(THRESHOLD)).select(&heavy_of(&w, &x()), &c(0.0));
+    let k = x().lt(&c(THRESHOLD)).select(heavy_of(&w, &x()), c(0.0));
     check("broadcast input", &k, |x, y| {
         if x < THRESHOLD {
             heavy_ref(w_over_table_ref(x + r_value(y as usize)), x)
@@ -268,7 +268,7 @@ fn a_guard_keeps_a_fold_reading_a_per_row_park() {
     let w = Kernel::sum_over(TRIPS, |j| x().sub(&r.mul(j)).abs());
     let k = x()
         .lt(&c(THRESHOLD))
-        .select(&heavy_of(&w, &x()), &c(0.0))
+        .select(heavy_of(&w, &x()), c(0.0))
         .add(&sibling_of(&w));
     check("per-row park", &k, |x, y| {
         let r = r_value(y as usize);
@@ -320,7 +320,7 @@ fn a_guard_keeps_a_fold_reading_many_parked_constants() {
     let arm = w.mul(&poly_of(&x().mul(&c(ARM_SCALE))));
     let k = x()
         .lt(&c(THRESHOLD))
-        .select(&arm, &c(0.0))
+        .select(&arm, c(0.0))
         .add(&sibling_of(&w))
         .add(&poly_of(&x().mul(&c(TAIL_SCALE))));
     for (name, width) in [("many parked constants", WIDTH), ("ragged", RAGGED_WIDTH)] {
@@ -359,7 +359,7 @@ fn a_row_guard_keeps_a_per_row_fold_a_sibling_reads() {
     let r = w_over_table(&t_table(), &read(&r_table(), &Kernel::y()));
     let k = Kernel::y()
         .lt(&c(ROW_THRESHOLD))
-        .select(&heavy_of(&r, &row_phase()), &c(0.0))
+        .select(heavy_of(&r, &row_phase()), c(0.0))
         .add(&sibling_of(&r))
         .add(&x());
     check("row guard", &k, |x, y| {
@@ -383,7 +383,7 @@ fn a_row_guard_skips_a_fold_over_parked_pointers() {
     let r = w_over_table(&t, &read(&r_table(), &Kernel::y()));
     let k = Kernel::y()
         .lt(&c(ROW_THRESHOLD))
-        .select(&heavy_of(&r, &row_phase()), &c(0.0))
+        .select(heavy_of(&r, &row_phase()), c(0.0))
         .add(&t_at_half_x(&t));
     for (name, width) in [("row guard over pointers", WIDTH), ("ragged", RAGGED_WIDTH)] {
         check_at(name, width, &k, |x, y| {
@@ -414,7 +414,7 @@ fn a_call_guard_keeps_a_per_call_fold_a_sibling_reads() {
     let k = u
         .kernel()
         .gt(&c(0.0))
-        .select(&heavy_of(&f, &u.kernel()), &c(0.0))
+        .select(heavy_of(&f, &u.kernel()), c(0.0))
         .add(&sibling_of(&f))
         .add(&x());
     check_per_call("call guard, sibling", &k, u, &U_VALUES, |x, _, u| {
@@ -446,7 +446,7 @@ fn a_call_guard_skips_a_fold_over_roots_the_batches_read() {
     let k = u
         .kernel()
         .gt(&c(0.0))
-        .select(&heavy_of(&f, &u.kernel()), &c(0.0))
+        .select(heavy_of(&f, &u.kernel()), c(0.0))
         .add(&t_at_half_x(&t))
         .add(&x().mul(&c(U_STEP)));
     check_per_call("call guard over roots", &k, u, &U_VALUES, |x, _, u| {
@@ -470,7 +470,7 @@ fn a_call_guard_over_a_fold_that_alone_reads_its_pointer() {
     let k = u
         .kernel()
         .gt(&c(0.0))
-        .select(&heavy_of(&f, &u.kernel()), &c(0.0))
+        .select(heavy_of(&f, &u.kernel()), c(0.0))
         .add(&u.kernel().add(&c(1.0)))
         .add(&x());
     check_per_call("call guard, lone pointer", &k, u, &U_VALUES, |x, _, u| {
@@ -496,7 +496,7 @@ fn a_call_guard_keeps_a_fold_a_batch_fold_reads() {
     let k = u
         .kernel()
         .gt(&c(0.0))
-        .select(&heavy_of(&f, &u.kernel()), &c(0.0))
+        .select(heavy_of(&f, &u.kernel()), c(0.0))
         .add(&reader);
     check_per_call("call guard, batch reader", &k, u, &U_VALUES, |x, _, u| {
         let f = w_over_table_ref(u);
@@ -518,7 +518,7 @@ fn a_batch_arm_that_is_a_table_fold() {
     let t = t_table();
     let k = x()
         .lt(&c(THRESHOLD))
-        .select(&w_over_table(&t, &x()), &c(0.0))
+        .select(w_over_table(&t, &x()), c(0.0))
         .add(&t_at_half_x(&t));
     for (name, width) in [("batch arm fold", WIDTH), ("ragged", RAGGED_WIDTH)] {
         check_at(name, width, &k, |x, _| {
@@ -539,7 +539,7 @@ fn a_row_arm_that_is_a_table_fold() {
     let t = t_table();
     let k = Kernel::y()
         .lt(&c(ROW_THRESHOLD))
-        .select(&w_over_table(&t, &read(&r_table(), &Kernel::y())), &c(0.0))
+        .select(w_over_table(&t, &read(&r_table(), &Kernel::y())), c(0.0))
         .add(&t_at_half_x(&t));
     check("row arm fold", &k, |x, y| {
         let arm = if y < ROW_THRESHOLD {
@@ -560,7 +560,7 @@ fn a_call_arm_that_is_a_table_fold() {
     let k = u
         .kernel()
         .gt(&c(0.0))
-        .select(&w_over_table(&t, &u.kernel()), &c(0.0))
+        .select(w_over_table(&t, &u.kernel()), c(0.0))
         .add(&t_at_half_x(&t));
     check_per_call("call arm fold", &k, u, &U_VALUES, |x, _, u| {
         let arm = if u > 0.0 { w_over_table_ref(u) } else { 0.0 };
@@ -579,7 +579,7 @@ fn a_row_arm_that_is_a_long_table_fold() {
     let arm = w_over_table_of(LONG_TRIPS, &t, &read(&r_table(), &Kernel::y()));
     let k = Kernel::y()
         .lt(&c(ROW_THRESHOLD))
-        .select(&arm, &c(0.0))
+        .select(&arm, c(0.0))
         .add(&t_at_half_x(&t));
     check("row arm long fold", &k, |x, y| {
         let arm = if y < ROW_THRESHOLD {
@@ -599,7 +599,7 @@ fn a_call_arm_that_is_a_long_table_fold() {
     let k = u
         .kernel()
         .gt(&c(0.0))
-        .select(&w_over_table_of(LONG_TRIPS, &t, &u.kernel()), &c(0.0))
+        .select(w_over_table_of(LONG_TRIPS, &t, &u.kernel()), c(0.0))
         .add(&t_at_half_x(&t));
     check_per_call("call arm long fold", &k, u, &U_VALUES, |x, _, u| {
         let arm = if u > 0.0 {

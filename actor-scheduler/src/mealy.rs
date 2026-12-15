@@ -26,7 +26,7 @@
 //!
 //! | Piece | Role |
 //! |-------|------|
-//! | [`Transducer`] | The actor: one pure step per lane, `(state, input) → (state, output)` |
+//! | [`Transducer`] | The actor: one step per input, `(state, input) → (state, output)` |
 //! | [`Wiring`] | Where the output ports go. Delivers set ports; leaves blocked ones in place |
 //! | [`Node`] | Scheduler-side: actor + three lanes + wiring + the parked outbox |
 //!
@@ -70,81 +70,81 @@ use crate::{ActorStatus, SystemStatus};
 /// what should be emitted; `Err(e)` is a failed transition and emits nothing. "Emit *and*
 /// warn" is deliberately not expressible — that is a message variant, not an error.
 ///
-/// # Three lanes, not one
-///
-/// A step is triggered by whichever lane [`Node::poll`] drains from — Control, Management, or
-/// Data — the same three lanes and the same priority ordering (Control > Management > Data)
-/// as [`Actor`](crate::Actor)/[`ActorScheduler`](crate::ActorScheduler). Only `step_data` is
-/// required; `step_control` and `step_management` default to the silent transition, so a
-/// single-lane actor writes `type Control = Infallible; type Management = Infallible;` and one
-/// method, exactly as [`Host`](crate::Host) does.
+/// Input order is decided by the caller. No queues, timers, or lane tags are required.
 pub trait Transducer {
-    /// The control-lane input. Highest priority — set to `Infallible` if unused.
-    type Control;
-    /// The management-lane input. Middle priority — set to `Infallible` if unused.
-    type Management;
-    /// The data-lane input. Lowest priority, and the only lane every actor has.
-    type Data;
+    /// One observation.
+    type Input;
+    /// One result, which may itself be a product of optional effects.
+    type Output;
+    /// Consume exactly one input.
+    fn step(&mut self, input: Self::Input) -> Result<Self::Output, HandlerError>;
 
-    /// The output word: a struct with one optional, typed slot per downstream port.
-    ///
-    /// `Default` is the silent transition (all ports unset), which is the common case.
-    type Out: Default;
-
-    /// Advance one step from the data lane.
-    fn step_data(&mut self, msg: Self::Data) -> Result<Self::Out, HandlerError>;
-
-    /// Advance one step from the control lane. Defaults to the silent transition.
-    fn step_control(&mut self, _msg: Self::Control) -> Result<Self::Out, HandlerError> {
-        Ok(Self::Out::default())
+    /// Pass each result directly to the next machine. Errors stop propagation;
+    /// state changes already made by either machine are not rolled back.
+    fn then<B: Transducer<Input = Self::Output>>(self, second: B) -> Then<Self, B>
+    where
+        Self: Sized,
+    {
+        Then {
+            first: self,
+            second,
+        }
     }
-
-    /// Advance one step from the management lane. Defaults to the silent transition.
-    fn step_management(&mut self, _msg: Self::Management) -> Result<Self::Out, HandlerError> {
-        Ok(Self::Out::default())
-    }
-
-    /// Take the self-addressed continuation out of an output word, if this machine yields.
-    ///
-    /// The default is `None`: no self-port, no yielding. A machine that yields overrides this
-    /// to hand back its self-port, and the [`Node`] routes it to a dedicated single slot
-    /// rather than through [`Wiring`] — see [`Node::poll`] for why that is the only way a
-    /// self-edge can be deadlock-free. A continuation always resumes on the data lane: it is
-    /// more work, not a control or management signal.
-    fn take_continuation(_out: &mut Self::Out) -> Option<Self::Data> {
-        None
-    }
-
-    /// The OS-bridge hook, in effects-as-values form: called only by a dedicated-thread driver
-    /// when the lanes are quiet, never by a [`Host`](crate::Host) — a green actor may not
-    /// block, and placement (design doc §5) is exactly the choice of which driver runs you.
-    ///
-    /// `SystemStatus` reports whether the lanes still hold work (same contract as
-    /// [`Actor::handle_os`](crate::Actor::handle_os)). Return the output word to flush plus
-    /// [`ActorStatus::Busy`] to be re-polled without blocking, or `Idle` to let the thread
-    /// sleep on its doorbell.
-    ///
-    /// # If this blocks, wire a `WakeHandler`
-    ///
-    /// Blocking here is this hook's whole reason to exist — but while blocked, the driver
-    /// cannot see its doorbell, so lane wakes and `Shutdown` wait on you. The contract is the
-    /// same one `Actor::handle_os` has always had: a blocking wait must be interruptible by a
-    /// [`WakeHandler`](crate::WakeHandler) (supplied to `ActorBuilder::new`) whose signal
-    /// *persists until consumed* — a byte in a self-pipe registered with your poll set, the
-    /// `FdWaker` pattern — so that a wake or shutdown issued at any moment, including while
-    /// you are mid-block or about to block, actually returns control to the driver.
-    ///
-    /// A yield (`take_continuation`) from this hook is honored only while no lane continuation
-    /// is pending — the slot holds exactly one resume payload, and an OS step never needs it
-    /// just to be re-polled: that is what returning `Busy` means.
-    fn step_os(&mut self, _status: SystemStatus) -> Result<(Self::Out, ActorStatus), HandlerError> {
-        Ok((Self::Out::default(), ActorStatus::Idle))
+    /// Lift a machine over optional input. An absent input leaves its state untouched.
+    fn on_some(self) -> OnSome<Self>
+    where
+        Self: Sized,
+    {
+        OnSome(self)
     }
 }
 
-// ────────────────────────────────────────────────────────────────────────────
-// Sending a port
-// ────────────────────────────────────────────────────────────────────────────
+/// Conditional composition for a producer that sometimes emits no value.
+pub struct OnSome<T>(T);
+impl<T: Transducer> Transducer for OnSome<T> {
+    type Input = Option<T::Input>;
+    type Output = Option<T::Output>;
+    fn step(&mut self, input: Self::Input) -> Result<Self::Output, HandlerError> {
+        input.map(|value| self.0.step(value)).transpose()
+    }
+}
+
+/// Two machines with a private synchronous edge. Only the final result is delivered.
+pub struct Then<A, B> {
+    first: A,
+    second: B,
+}
+impl<A: Transducer, B: Transducer<Input = A::Output>> Transducer for Then<A, B> {
+    type Input = A::Input;
+    type Output = B::Output;
+    fn step(&mut self, input: Self::Input) -> Result<Self::Output, HandlerError> {
+        self.second.step(self.first.step(input)?)
+    }
+}
+
+/// A scheduler can expose lane identity when a consumer explicitly requests it.
+#[derive(Debug)]
+pub enum Lane<C, M, D> {
+    /// High-priority input.
+    Control(C),
+    /// Management input.
+    Management(M),
+    /// Normal input.
+    Data(D),
+}
+
+/// Map the scheduler's three independent message types into the machine's vocabulary.
+pub struct Routes<C, M, D, I> {
+    /// Lift a control message.
+    pub control: fn(C) -> I,
+    /// Lift a management message.
+    pub management: fn(M) -> I,
+    /// Lift a data message.
+    pub data: fn(D) -> I,
+}
+/// Optional native event source installed on a dedicated driver.
+pub type OsStep<T> =
+    fn(&mut T, SystemStatus) -> Result<(<T as Transducer>::Output, ActorStatus), HandlerError>;
 
 /// Whether an output word was fully delivered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,11 +186,18 @@ pub trait Wiring {
 ///
 /// The scheduler owns send policy — a caller names a *target* (a lane's [`SpscSender`], an
 /// [`ActorHandle`](crate::ActorHandle), a [`GreenSender`](crate::host::GreenSender)), never a
-/// policy — so this is one trait implemented for all three rather than three `send_port`-shaped
+/// policy — so this is one trait implemented for each transport rather than three `send_port`-shaped
 /// functions, one per target kind.
 pub trait PortTarget<T> {
     /// Try once. Hand the message back on refusal — the target was full or gone.
     fn try_deliver(&self, msg: T) -> Result<(), TrySendError<T>>;
+}
+
+impl<T> PortTarget<T> for std::sync::mpsc::Sender<T> {
+    fn try_deliver(&self, msg: T) -> Result<(), TrySendError<T>> {
+        self.send(msg)
+            .map_err(|err| TrySendError::Disconnected(err.0))
+    }
 }
 
 impl<T> PortTarget<T> for SpscSender<T> {
@@ -375,18 +382,21 @@ pub struct Lanes<RC, RM, RD> {
 /// them in).
 pub struct Node<
     T: Transducer,
-    W: Wiring<Out = T::Out>,
-    RD,
-    RC = NoLane<<T as Transducer>::Control>,
-    RM = NoLane<<T as Transducer>::Management>,
+    W: Wiring<Out = T::Output>,
+    RD: Inbox,
+    RC: Inbox = NoLane<std::convert::Infallible>,
+    RM: Inbox = NoLane<std::convert::Infallible>,
 > {
     actor: T,
+    routes: Routes<RC::Item, RM::Item, RD::Item, T::Input>,
+    resume: fn(&mut T::Output) -> Option<T::Input>,
+    os: Option<OsStep<T>>,
     control: RC,
     management: RM,
     data: RD,
     wiring: W,
     /// Undelivered ports from the last step. `Some` means parked.
-    outbox: Option<T::Out>,
+    outbox: Option<T::Output>,
     /// The self-addressed continuation: capacity exactly one, drained before any lane.
     ///
     /// This is the whole of the deadlock argument. A step consumes at most one continuation
@@ -395,7 +405,7 @@ pub struct Node<
     /// when written, can never block, and can never park. A self-edge routed through a
     /// *queue* instead would deadlock the moment that queue filled: the only actor that can
     /// drain it is the one parked on writing to it.
-    continuation: Option<T::Data>,
+    continuation: Option<T::Input>,
     /// Steps taken. Lets tests assert that a parked actor is genuinely not stepped.
     steps: u64,
     /// Current position in the control/management/control/data cycle.
@@ -410,11 +420,22 @@ pub struct Node<
 impl<T, W, RD, RC, RM> Node<T, W, RD, RC, RM>
 where
     T: Transducer,
-    W: Wiring<Out = T::Out>,
-    RD: Inbox<Item = T::Data>,
-    RC: Inbox<Item = T::Control>,
-    RM: Inbox<Item = T::Management>,
+    W: Wiring<Out = T::Output>,
+    RD: Inbox,
+    RC: Inbox,
+    RM: Inbox,
 {
+    /// Extract a self-addressed input before delivering external effects.
+    pub fn with_continuation(mut self, resume: fn(&mut T::Output) -> Option<T::Input>) -> Self {
+        self.resume = resume;
+        self
+    }
+    /// Install an OS bridge for dedicated execution. Green hosts never poll it.
+    pub fn with_os(mut self, os: OsStep<T>) -> Self {
+        self.os = Some(os);
+        self
+    }
+
     /// Wire an actor to all three lanes, its output ports, and burst-limit config.
     ///
     /// Reuses [`SchedulerParams`] verbatim, including its `default_data_burst_limit` — the
@@ -428,9 +449,36 @@ where
         lanes: Lanes<RC, RM, RD>,
         wiring: W,
         params: SchedulerParams,
+    ) -> Self
+    where
+        T: Transducer<Input = Lane<RC::Item, RM::Item, RD::Item>>,
+    {
+        Self::routed(
+            actor,
+            lanes,
+            wiring,
+            params,
+            Routes {
+                control: Lane::Control,
+                management: Lane::Management,
+                data: Lane::Data,
+            },
+        )
+    }
+
+    /// Supply the lane mapping at the scheduling boundary.
+    pub fn routed(
+        actor: T,
+        lanes: Lanes<RC, RM, RD>,
+        wiring: W,
+        params: SchedulerParams,
+        routes: Routes<RC::Item, RM::Item, RD::Item, T::Input>,
     ) -> Self {
         Self {
             actor,
+            routes,
+            resume: |_| None,
+            os: None,
             control: lanes.control,
             management: lanes.management,
             data: lanes.data,
@@ -489,7 +537,7 @@ where
         }
 
         if let Some(resumed) = self.continuation.take() {
-            return self.dispatch(|actor| actor.step_data(resumed));
+            return self.dispatch(|actor| actor.step(resumed));
         }
 
         // One full lap visits Control1, Management, Control2, and Data exactly once,
@@ -521,7 +569,8 @@ where
                     Ok(msg) => {
                         self.slot_progress += 1;
                         self.advance_if_exhausted(limit);
-                        return self.dispatch(|actor| actor.step_control(msg));
+                        let input = (self.routes.control)(msg);
+                        return self.dispatch(|actor| actor.step(input));
                     }
                     Err(TryRecvError::Empty) => {
                         self.slot = self.slot.next();
@@ -537,7 +586,8 @@ where
                     Ok(msg) => {
                         self.slot_progress += 1;
                         self.advance_if_exhausted(limit);
-                        return self.dispatch(|actor| actor.step_management(msg));
+                        let input = (self.routes.management)(msg);
+                        return self.dispatch(|actor| actor.step(input));
                     }
                     Err(TryRecvError::Empty) => {
                         self.slot = self.slot.next();
@@ -553,7 +603,8 @@ where
                     Ok(msg) => {
                         self.slot_progress += 1;
                         self.advance_if_exhausted(limit);
-                        return self.dispatch(|actor| actor.step_data(msg));
+                        let input = (self.routes.data)(msg);
+                        return self.dispatch(|actor| actor.step(input));
                     }
                     Err(TryRecvError::Empty) => {
                         self.slot = self.slot.next();
@@ -600,7 +651,7 @@ where
     ///
     /// A handler `Err` panics here, with the message the handler gave — every build profile
     /// sets `panic = "abort"`, so there is no recoverable outcome to translate it into.
-    fn dispatch(&mut self, step: impl FnOnce(&mut T) -> Result<T::Out, HandlerError>) -> Step {
+    fn dispatch(&mut self, step: impl FnOnce(&mut T) -> Result<T::Output, HandlerError>) -> Step {
         match step(&mut self.actor) {
             Ok(out) => self.finish_step(out),
             Err(e) => e.panic(),
@@ -618,11 +669,11 @@ where
     /// instead would let a host go idle over an actor that just did work and still holds an
     /// undelivered word. A gone peer panics immediately instead: there is no later poll that
     /// improves on a target that is never coming back.
-    fn finish_step(&mut self, mut out: T::Out) -> Step {
+    fn finish_step(&mut self, mut out: T::Output) -> Step {
         self.steps += 1;
 
         // The slot was emptied before this step ran, so this write can never overflow.
-        self.continuation = T::take_continuation(&mut out);
+        self.continuation = (self.resume)(&mut out);
 
         match self.wiring.flush(&mut out) {
             Flush::Blocked => {
@@ -639,7 +690,7 @@ where
         }
     }
 
-    /// Run one [`Transducer::step_os`] through the same dispatch discipline as a lane: outbox
+    /// Run one [`Node::with_os`] bridge through the same dispatch discipline as a lane: outbox
     /// empty first, then step, lift continuation, flush, park on backpressure or panic on a
     /// gone peer — see [`Self::dispatch`]/[`Self::finish_step`], which this shares rather than
     /// duplicates.
@@ -683,9 +734,18 @@ where
 
         // The slot must be empty when a step runs; a stashed lane continuation is restored
         // below, after finish_step has come and gone.
+        let Some(os) = self.os else {
+            return (
+                Step::Idle,
+                if self.continuation.is_some() {
+                    ActorStatus::Busy
+                } else {
+                    ActorStatus::Idle
+                },
+            );
+        };
         let stashed = self.continuation.take();
-
-        match self.actor.step_os(status) {
+        match os(&mut self.actor, status) {
             Ok((out, actor_status)) => {
                 let step = self.finish_step(out);
                 if let Some(lane_continuation) = stashed {
@@ -722,8 +782,8 @@ where
 impl<T, W, RD> Node<T, W, RD>
 where
     T: Transducer,
-    W: Wiring<Out = T::Out>,
-    RD: Inbox<Item = T::Data>,
+    W: Wiring<Out = T::Output>,
+    RD: Inbox<Item = T::Input>,
 {
     /// A data-only node: no control or management lane.
     ///
@@ -731,7 +791,7 @@ where
     /// uses — `RC`/`RM` default to [`NoLane`], so this is `new_with_lanes` with both extra
     /// lanes disconnected and default burst parameters.
     pub fn new(actor: T, data: RD, wiring: W) -> Self {
-        Self::new_with_lanes(
+        Self::routed(
             actor,
             Lanes {
                 control: NoLane::new(),
@@ -740,6 +800,11 @@ where
             },
             wiring,
             SchedulerParams::DEFAULT,
+            Routes {
+                control: |x| match x {},
+                management: |x| match x {},
+                data: std::convert::identity,
+            },
         )
     }
 }
@@ -891,12 +956,12 @@ impl Topology {
     ///
     /// Panics on a self-edge: a blocking self-edge is an immediate deadlock, and a
     /// self-addressed port must instead be a continuation
-    /// ([`Transducer::take_continuation`]), which cannot block.
+    /// ([`Node::with_continuation`]), which cannot block.
     pub fn blocking_edge(&mut self, from: ActorId, to: ActorId) {
         assert!(
             from != to,
             "blocking self-edge on {}: a self-addressed port must be a continuation \
-             (Transducer::take_continuation), which has a dedicated slot and cannot block",
+             (Node::with_continuation), which has a dedicated slot and cannot block",
             self.names[from.0]
         );
         self.blocking.push((from.0, to.0));
@@ -1005,7 +1070,6 @@ impl Topology {
 mod tests {
     use super::*;
     use crate::spsc::spsc_channel;
-    use std::convert::Infallible;
 
     // ── An actor that fans out to two differently-typed targets ─────────────
     //
@@ -1046,12 +1110,9 @@ mod tests {
     }
 
     impl Transducer for App {
-        type Control = Infallible;
-        type Management = Infallible;
-        type Data = u8;
-        type Out = AppOut;
-
-        fn step_data(&mut self, byte: u8) -> Result<AppOut, HandlerError> {
+        type Input = u8;
+        type Output = AppOut;
+        fn step(&mut self, byte: u8) -> Result<AppOut, HandlerError> {
             self.seen += 1;
             if byte == 0 {
                 return Ok(AppOut::default());
@@ -1063,17 +1124,66 @@ mod tests {
         }
     }
 
+    struct Sum(u8);
+    impl Transducer for Sum {
+        type Input = u8;
+        type Output = u8;
+        fn step(&mut self, value: u8) -> Result<u8, HandlerError> {
+            self.0 = self
+                .0
+                .checked_add(value)
+                .ok_or_else(|| HandlerError::new("sum overflow"))?;
+            Ok(self.0)
+        }
+    }
+
+    #[test]
+    fn composition_preserves_state_and_stops_on_error() {
+        let mut composed = Sum(1).then(Sum(2)).then(Sum(0));
+        assert_eq!(composed.step(3).unwrap(), 6);
+        assert!(composed.step(255).is_err());
+        assert_eq!(composed.step(1).unwrap(), 17);
+    }
+
+    #[test]
+    fn parked_composition_never_replays_either_step() {
+        let (tx, rx) = spsc_channel(4);
+        let (engine, mut received) = spsc_channel(2);
+        let (write, mut echoes) = spsc_channel(4);
+        let mut node = Node::new(
+            Sum(0).then(App { seen: 0 }),
+            rx,
+            AppWiring { engine, write },
+        );
+        for n in 1..=3 {
+            tx.try_send(n).unwrap();
+        }
+        assert_eq!(node.poll(), Step::Ran);
+        assert_eq!(node.poll(), Step::Ran);
+        assert_eq!(node.poll(), Step::Ran);
+        assert_eq!(node.poll(), Step::Blocked);
+        assert_eq!(received.try_recv().unwrap(), Render(1));
+        assert!(matches!(node.poll(), Step::Idle | Step::Ran));
+        assert_eq!(received.try_recv().unwrap(), Render(3));
+        assert_eq!(received.try_recv().unwrap(), Render(6));
+        for n in [1, 3, 6] {
+            assert_eq!(echoes.try_recv().unwrap(), Echo(n));
+        }
+        assert_eq!(node.actor().second.seen, 3);
+        assert_eq!(node.actor().first.0, 6);
+    }
+
     #[test]
     fn step_is_a_pure_function_of_state_and_input() {
         // The payoff of returning output instead of sending it: an actor is table-testable
         // with no scheduler, no wiring, and no mocked senders in the loop.
         let mut app = App { seen: 0 };
 
-        let out = app.step_data(b'x').unwrap();
+        let out = app.step(b'x').unwrap();
         assert_eq!(out.engine, Some(Render(b'x')));
         assert_eq!(out.write, Some(Echo(b'x')));
 
-        let quiet = app.step_data(0).unwrap();
+        let quiet = app.step(0).unwrap();
         assert!(quiet.engine.is_none() && quiet.write.is_none());
 
         assert_eq!(app.seen, 2, "state advanced on both inputs");
@@ -1364,11 +1474,9 @@ mod tests {
             }
         }
         impl Transducer for Boom {
-            type Control = Infallible;
-            type Management = Infallible;
-            type Data = u8;
-            type Out = Option<u8>;
-            fn step_data(&mut self, _: u8) -> Result<Option<u8>, HandlerError> {
+            type Input = u8;
+            type Output = Option<u8>;
+            fn step(&mut self, _: u8) -> Result<Option<u8>, HandlerError> {
                 Err(HandlerError::new("boom"))
             }
         }
@@ -1412,18 +1520,16 @@ mod tests {
     }
 
     impl Transducer for Bridge {
-        type Control = Infallible;
-        type Management = Infallible;
-        type Data = u32;
-        type Out = BridgeOut;
-
-        fn step_data(&mut self, msg: u32) -> Result<BridgeOut, HandlerError> {
+        type Input = u32;
+        type Output = BridgeOut;
+        fn step(&mut self, msg: u32) -> Result<BridgeOut, HandlerError> {
             Ok(BridgeOut {
                 word: Some(msg),
                 again: None,
             })
         }
-
+    }
+    impl Bridge {
         fn step_os(
             &mut self,
             _status: SystemStatus,
@@ -1463,7 +1569,9 @@ mod tests {
             },
             rx_in,
             BridgeWiring { out: tx_out },
-        );
+        )
+        .with_os(Bridge::step_os)
+        .with_continuation(Bridge::take_continuation);
 
         assert_eq!(
             node.poll_os(SystemStatus::Idle),
@@ -1489,7 +1597,9 @@ mod tests {
             },
             rx_in,
             BridgeWiring { out: tx_out },
-        );
+        )
+        .with_os(Bridge::step_os)
+        .with_continuation(Bridge::take_continuation);
 
         // Two items queued: popping the first leaves one behind, so the actor reports Busy —
         // "re-poll me without blocking" — exactly what a dedicated-thread driver needs to keep
@@ -1536,16 +1646,14 @@ mod tests {
     }
 
     impl Transducer for OsYield {
-        type Control = Infallible;
-        type Management = Infallible;
-        type Data = u32;
-        type Out = OsYieldOut;
-
-        fn step_data(&mut self, n: u32) -> Result<OsYieldOut, HandlerError> {
+        type Input = u32;
+        type Output = OsYieldOut;
+        fn step(&mut self, n: u32) -> Result<OsYieldOut, HandlerError> {
             self.last_resumed = Some(n);
             Ok(OsYieldOut::default())
         }
-
+    }
+    impl OsYield {
         fn step_os(
             &mut self,
             _status: SystemStatus,
@@ -1561,7 +1669,9 @@ mod tests {
     #[test]
     fn step_os_continuation_lands_in_the_slot() {
         let (_tx_in, rx_in) = spsc_channel::<u32>(4);
-        let mut node = Node::new(OsYield { last_resumed: None }, rx_in, OsYieldWiring);
+        let mut node = Node::new(OsYield { last_resumed: None }, rx_in, OsYieldWiring)
+            .with_os(OsYield::step_os)
+            .with_continuation(OsYield::take_continuation);
 
         // Busy despite the actor's own Idle: the stored continuation is runtime-owned
         // runnable work, and nothing external will ring the doorbell to resume it.
@@ -1594,7 +1704,9 @@ mod tests {
             },
             rx_in,
             BridgeWiring { out: tx_out },
-        );
+        )
+        .with_os(Bridge::step_os)
+        .with_continuation(Bridge::take_continuation);
 
         // Drive data steps until the small target ring backs up and the outbox parks.
         // Capacity is a power-of-two rounding of the request (see `parks_on_full_target_...`
@@ -1664,7 +1776,9 @@ mod tests {
             },
             rx_in,
             BridgeWiring { out: tx_out },
-        );
+        )
+        .with_os(Bridge::step_os)
+        .with_continuation(Bridge::take_continuation);
 
         tx_in.try_send(7).expect("room in the lane");
         assert_eq!(
@@ -1704,7 +1818,9 @@ mod tests {
             },
             rx_in,
             BridgeWiring { out: tx_out },
-        );
+        )
+        .with_os(Bridge::step_os)
+        .with_continuation(Bridge::take_continuation);
 
         // Bridge reports Idle after draining its one-item queue; the park must override it.
         let (step, hint) = node.poll_os(SystemStatus::Idle);
@@ -1736,12 +1852,9 @@ mod tests {
         }
 
         impl Transducer for EndlessYield {
-            type Control = Infallible;
-            type Management = Infallible;
-            type Data = u32;
-            type Out = BridgeOut;
-
-            fn step_data(&mut self, n: u32) -> Result<BridgeOut, HandlerError> {
+            type Input = u32;
+            type Output = BridgeOut;
+            fn step(&mut self, n: u32) -> Result<BridgeOut, HandlerError> {
                 self.resumed = n;
                 // Always yields: the pathological-but-legal continuously running computation.
                 Ok(BridgeOut {
@@ -1749,7 +1862,8 @@ mod tests {
                     again: Some(n + 1),
                 })
             }
-
+        }
+        impl EndlessYield {
             fn step_os(
                 &mut self,
                 _status: SystemStatus,
@@ -1772,7 +1886,9 @@ mod tests {
             },
             rx_in,
             BridgeWiring { out: tx_out },
-        );
+        )
+        .with_os(EndlessYield::step_os)
+        .with_continuation(EndlessYield::take_continuation);
 
         tx_in.try_send(1).expect("room in the lane");
         // A driver's sweep: some lane polls (the chain refills the slot every step), then the
@@ -1815,19 +1931,17 @@ mod tests {
         }
 
         impl Transducer for YieldAndBlock {
-            type Control = Infallible;
-            type Management = Infallible;
-            type Data = u32;
-            type Out = BridgeOut;
-
-            fn step_data(&mut self, n: u32) -> Result<BridgeOut, HandlerError> {
+            type Input = u32;
+            type Output = BridgeOut;
+            fn step(&mut self, n: u32) -> Result<BridgeOut, HandlerError> {
                 self.last_resumed = Some(n);
                 Ok(BridgeOut {
                     word: Some(n),
                     again: Some(n + 1),
                 })
             }
-
+        }
+        impl YieldAndBlock {
             fn step_os(
                 &mut self,
                 _status: SystemStatus,
@@ -1852,7 +1966,9 @@ mod tests {
             },
             rx_in,
             BridgeWiring { out: tx_out },
-        );
+        )
+        .with_os(YieldAndBlock::step_os)
+        .with_continuation(YieldAndBlock::take_continuation);
 
         tx_in.try_send(1).expect("room in the lane");
         assert_eq!(node.poll(), Step::Ran);
@@ -1914,12 +2030,9 @@ mod tests {
     }
 
     impl Transducer for Countdown {
-        type Control = Infallible;
-        type Management = Infallible;
-        type Data = u32;
-        type Out = CountdownOut;
-
-        fn step_data(&mut self, n: u32) -> Result<CountdownOut, HandlerError> {
+        type Input = u32;
+        type Output = CountdownOut;
+        fn step(&mut self, n: u32) -> Result<CountdownOut, HandlerError> {
             if n == 0 {
                 self.finished = Some(0);
                 return Ok(CountdownOut {
@@ -1933,7 +2046,8 @@ mod tests {
                 ..Default::default()
             })
         }
-
+    }
+    impl Countdown {
         fn take_continuation(out: &mut CountdownOut) -> Option<u32> {
             out.again.take()
         }
@@ -1948,7 +2062,8 @@ mod tests {
             Countdown { finished: None },
             rx_in,
             CountdownWiring { done: tx_done },
-        );
+        )
+        .with_continuation(Countdown::take_continuation);
 
         tx_in.try_send(5).unwrap();
 
@@ -1975,7 +2090,8 @@ mod tests {
             Countdown { finished: None },
             rx_in,
             CountdownWiring { done: tx_done },
-        );
+        )
+        .with_continuation(Countdown::take_continuation);
 
         tx_in.try_send(3).unwrap();
         let mut last = Step::Ran;
@@ -1999,7 +2115,8 @@ mod tests {
             Countdown { finished: None },
             rx_in,
             CountdownWiring { done: tx_done },
-        );
+        )
+        .with_continuation(Countdown::take_continuation);
 
         tx_in.try_send(2).unwrap();
         tx_in.try_send(9).unwrap(); // queued behind the in-flight countdown
@@ -2026,7 +2143,8 @@ mod tests {
             Countdown { finished: None },
             rx_count,
             CountdownWiring { done: tx_done },
-        );
+        )
+        .with_continuation(Countdown::take_continuation);
 
         let (tx_in, rx_in) = spsc_channel::<u8>(8);
         let (tx_engine, _rx_engine) = spsc_channel::<Render>(8);
@@ -2083,24 +2201,23 @@ mod tests {
     }
 
     impl Transducer for LaneLog {
-        type Control = ();
-        type Management = ();
-        type Data = ();
-        type Out = ();
-
-        fn step_data(&mut self, (): ()) -> Result<(), HandlerError> {
-            self.seen.push("D");
-            Ok(())
-        }
-
-        fn step_control(&mut self, (): ()) -> Result<(), HandlerError> {
-            self.seen.push("C");
-            Ok(())
-        }
-
-        fn step_management(&mut self, (): ()) -> Result<(), HandlerError> {
-            self.seen.push("M");
-            Ok(())
+        type Input = crate::mealy::Lane<(), (), ()>;
+        type Output = ();
+        fn step(&mut self, input: Self::Input) -> Result<Self::Output, HandlerError> {
+            match input {
+                crate::mealy::Lane::Control(()) => {
+                    self.seen.push("C");
+                    Ok(())
+                }
+                crate::mealy::Lane::Management(()) => {
+                    self.seen.push("M");
+                    Ok(())
+                }
+                crate::mealy::Lane::Data(()) => {
+                    self.seen.push("D");
+                    Ok(())
+                }
+            }
         }
     }
 

@@ -150,7 +150,7 @@ fn check(name: &str, kernel: &Kernel, want: impl Fn(f64, f64) -> f64) {
 fn an_arm_that_is_a_fold_mask_true_on_the_left() {
     let k = x()
         .lt(&c(THRESHOLD))
-        .select(&fold_of(&x()), &c(0.0))
+        .select(fold_of(&x()), c(0.0))
         .add(&y());
     check("mask true on the left", &k, |x, y| {
         let arm = if x < THRESHOLD { fold_ref(x) } else { 0.0 };
@@ -164,7 +164,7 @@ fn an_arm_that_is_a_fold_mask_true_on_the_left() {
 fn an_arm_that_is_a_fold_mask_true_on_the_right() {
     let k = x()
         .ge(&c(THRESHOLD))
-        .select(&fold_of(&x()), &c(0.0))
+        .select(fold_of(&x()), c(0.0))
         .add(&y());
     check("mask true on the right", &k, |x, y| {
         let arm = if x >= THRESHOLD { fold_ref(x) } else { 0.0 };
@@ -178,7 +178,7 @@ fn an_arm_that_is_a_fold_mask_true_on_the_right() {
 fn an_arm_that_is_a_fold_heavy_false_arm() {
     let k = x()
         .lt(&c(THRESHOLD))
-        .select(&c(0.0), &fold_of(&x()))
+        .select(c(0.0), fold_of(&x()))
         .add(&y());
     check("heavy false arm", &k, |x, y| {
         let arm = if x < THRESHOLD { 0.0 } else { fold_ref(x) };
@@ -191,7 +191,7 @@ fn an_arm_that_is_a_fold_heavy_false_arm() {
 fn an_arm_that_is_a_fold_in_a_remainder_batch() {
     let k = x()
         .lt(&c(THRESHOLD))
-        .select(&fold_of(&x()), &c(0.0))
+        .select(fold_of(&x()), c(0.0))
         .add(&y());
     check_at("remainder batch", RAGGED_WIDTH, &k, |x, y| {
         let arm = if x < THRESHOLD { fold_ref(x) } else { 0.0 };
@@ -206,7 +206,7 @@ fn an_arm_that_is_a_nested_fold() {
     let arm = Kernel::sum_over(OUTER_TRIPS, |j| {
         fold_of(&x().sub(&j.mul(&c(INNER_STEP)))).sub(j).abs()
     });
-    let k = x().lt(&c(THRESHOLD)).select(&arm, &c(0.0)).add(&y());
+    let k = x().lt(&c(THRESHOLD)).select(&arm, c(0.0)).add(&y());
     check("nested fold", &k, |x, y| {
         let arm: f64 = (0..OUTER_TRIPS)
             .map(f64::from)
@@ -224,7 +224,7 @@ fn an_arm_that_is_a_nested_fold() {
 fn both_arms_are_folds() {
     let k = x()
         .lt(&c(THRESHOLD))
-        .select(&fold_of(&x()), &second_fold_of(&x()))
+        .select(fold_of(&x()), second_fold_of(&x()))
         .add(&y());
     check("both arms folds", &k, |x, y| {
         let arm = if x < THRESHOLD {
@@ -245,7 +245,7 @@ fn both_arms_are_folds() {
 fn an_arm_skips_a_fold_and_the_fold_it_reads() {
     let k = x()
         .lt(&c(THRESHOLD))
-        .select(&reader_of(&fold_of(&x())), &c(0.0))
+        .select(reader_of(&fold_of(&x())), c(0.0))
         .add(&y());
     let want = |x: f64, y: f64| {
         let arm = if x < THRESHOLD {
@@ -270,7 +270,7 @@ fn an_arm_skips_a_nested_fold_and_the_fold_it_reads() {
             .sub(&j.mul(&c(READER_STEP)))
             .abs()
     });
-    let k = x().ge(&c(THRESHOLD)).select(&arm, &c(0.0)).add(&y());
+    let k = x().ge(&c(THRESHOLD)).select(&arm, c(0.0)).add(&y());
     let want = |x: f64, y: f64| {
         let f = fold_ref(x);
         let arm: f64 = (0..OUTER_TRIPS)
@@ -295,7 +295,7 @@ fn an_arm_that_is_a_fold_under_a_mask_that_is_a_fold() {
     let mask = Kernel::any_over(MASK_TRIPS, |j| {
         x().gt(&j.mul(&c(MASK_STEP)).add(&c(MASK_BASE)))
     });
-    let k = mask.select(&fold_of(&x()), &c(0.0)).add(&y());
+    let k = mask.select(fold_of(&x()), c(0.0)).add(&y());
     check("mask fold", &k, |x, y| {
         let any = (0..MASK_TRIPS).any(|j| x > MASK_BASE + MASK_STEP * f64::from(j));
         (if any { fold_ref(x) } else { 0.0 }) + y
@@ -313,8 +313,8 @@ fn a_fold_read_across_two_ifs() {
     let nearest = Kernel::min_over(READER_TRIPS, |k| f.sub(&k.mul(&c(READER_STEP))).abs());
     let k = x()
         .lt(&c(THRESHOLD))
-        .select(&f, &c(0.0))
-        .add(&x().gt(&c(FAR_THRESHOLD)).select(&nearest, &c(0.0)));
+        .select(&f, c(0.0))
+        .add(&x().gt(&c(FAR_THRESHOLD)).select(&nearest, c(0.0)));
     let want = |x: f64, _: f64| {
         let f = fold_ref(x);
         let nearest = (0..READER_TRIPS)
@@ -335,10 +335,7 @@ fn a_fold_read_across_two_ifs() {
 #[test]
 fn an_arm_that_is_a_fold_reading_a_value_only_it_reads() {
     let s = x().add(&y());
-    let k = x()
-        .lt(&c(THRESHOLD))
-        .select(&c(0.0), &fold_of(&s))
-        .add(&y());
+    let k = x().lt(&c(THRESHOLD)).select(c(0.0), fold_of(&s)).add(&y());
     let want = |x: f64, y: f64| {
         let arm = if x < THRESHOLD { 0.0 } else { fold_ref(x + y) };
         arm + y
@@ -354,7 +351,7 @@ fn an_arm_that_is_a_fold_reading_a_value_only_it_reads() {
 fn an_arm_that_is_a_fold_in_a_folds_body() {
     let k = Kernel::sum_over(OUTER_TRIPS, |j| {
         let xj = x().add(j);
-        xj.lt(&c(THRESHOLD)).select(&fold_of(&xj), &c(0.0))
+        xj.lt(&c(THRESHOLD)).select(fold_of(&xj), c(0.0))
     })
     .add(&y());
     check("guard in a fold's body", &k, |x, y| {

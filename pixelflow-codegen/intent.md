@@ -17,6 +17,14 @@ crate that names a lane or a width.
   its `LatticeShape`, so a resize recompiles; it runs `pixelflow-search`
   itself. Why a compile failed is `CompileError`.
 
+## Browser cross-compilation
+
+`web::pixels` links and optimizes a packed field on the build host.
+`Pixels::wasm` emits a shared-memory SIMD128 row kernel with virtual locals. The caller passes a row range and addresses for tables, arguments and stripe output.
+`Pixels::wgsl` emits a fragment shader. Both consume the same table image
+and canonical arguments. These targets are explicit and independent of
+native host ISA detection. See the [Foldlight browser example](../pixelflow-runtime/examples/foldlight/web/README.md).
+
 ## Never
 - No lane, vector width, intrinsic or `cfg(target_feature)` outside `emit/`
   and `isa/`; other crates read `jit_vector_bytes()` and nothing finer.

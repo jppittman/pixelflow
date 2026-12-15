@@ -441,6 +441,7 @@ impl<B: IsaBackend> Builder<B> {
             unreachable!("the entry block is opened with three parameters")
         };
         Function {
+            batches: 1,
             entry: Entry::of([ctx, out, pitch]),
             blocks: self.blocks,
             loops: self.loops,

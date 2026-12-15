@@ -18,7 +18,7 @@ pub struct PerformanceConfig {
     /// The vsync thread will attempt to present frames at this rate.
     /// Default: 120 FPS (8.33ms per frame) - supports ProMotion displays
     pub target_fps: u32,
-    /// Number of threads for parallel rasterization (default: 4)
+    /// Number of threads for parallel rasterization (default: 12)
     /// Set to 1 for single-threaded rendering
     pub render_threads: usize,
 }
