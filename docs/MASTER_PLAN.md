@@ -74,10 +74,12 @@ canonicalize each optimization unit
   drawable geometry to its generation. The [window keeper](../pixelflow-runtime/src/display/window_keeper.rs)
   waits for demand before allocating the latest pool. Applications can
   defer size-dependent compilation until a frame is requested.
-- A [sampled line](../pixelflow-core/src/lattice/manifold.rs) can reuse a
-  whole cycle when [the kernel](../pixelflow-ir/src/kernel.rs) proves an
-  X period that spans an exact number of samples. Small cycles become
-  tables. Larger cycles retain live evaluation with integer wraparound.
+- **Local.** [Audio](../pixelflow-runtime/src/audio.rs) pulls one-row
+  rectangles through the same [bound manifold](../pixelflow-core/src/lattice/manifold.rs)
+  traversal as graphics. Known region shapes can be compiled before demand.
+  An exact whole-sample [X period](../pixelflow-ir/src/kernel.rs) permits
+  integer wraparound. Small cycles become discrete manifolds whose kernels
+  use the same traversal as live fields.
 - The [CPU JIT cache](../pixelflow-codegen/src/jit_cache.rs) includes extent
   and optimization boundaries. A resize can reuse saturation if the structure
   survives. Baking new constants or changing a buffer declaration can change

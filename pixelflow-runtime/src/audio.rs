@@ -8,8 +8,7 @@
 
 use actor_scheduler::HandlerError;
 use actor_scheduler::spsc::{SpscReceiver, SpscSender, TryRecvError, spsc_channel};
-use pixelflow_core::lattice::manifold::SampledLine;
-use pixelflow_core::{Kernel, Lattice};
+use pixelflow_core::{BoundManifold, IndexRange, Kernel, Lattice, Manifold};
 use std::num::NonZeroU32;
 use std::time::Duration;
 
@@ -17,7 +16,6 @@ use std::time::Duration;
 mod device;
 
 const PENDING_STARTS: usize = 16;
-const ROW_SAMPLES: usize = 32;
 const MIX_SAMPLES: usize = 256;
 
 /// The application end of one monophonic voice. Separate voices can overlap.
@@ -72,18 +70,22 @@ impl AudioScene {
             .0
             .into_iter()
             .map(|source| {
-                let field = Lattice::index(ROW_SAMPLES).compile_signal(&source.field, sample_rate);
+                let (sampled, period) = Lattice::sample_x(&source.field, sample_rate);
                 let duration = source.duration.map(|d| {
                     let n = (d.as_nanos() * u128::from(rate)).div_ceil(1_000_000_000);
                     u64::try_from(n).expect("duration exceeds device clock")
                 });
                 assert!(
-                    field.period().is_some()
-                        || duration.is_some_and(|n| n <= 1 << f32::MANTISSA_DIGITS),
+                    period.is_some() || duration.is_some_and(|n| n <= 1 << f32::MANTISSA_DIGITS),
                     "long or unlimited playback requires an exact whole-sample period"
                 );
+                // Every requested width is a sum of distinct powers of two.
+                let regions = (0..MIX_SAMPLES.ilog2()).map(|shift| [1u32 << shift, 1]);
+                let field =
+                    Manifold::compile_regions(&sampled, [MIX_SAMPLES as u32, 1], regions).bind(&[]);
                 Voice {
                     field,
+                    period,
                     duration,
                     started: None,
                     starts: source.starts,
@@ -95,7 +97,8 @@ impl AudioScene {
 }
 
 struct Voice {
-    field: SampledLine,
+    field: BoundManifold,
+    period: Option<usize>,
     duration: Option<u64>,
     started: Option<u64>,
     starts: SpscReceiver<()>,
@@ -122,7 +125,25 @@ impl Voice {
         });
         let mut scratch = [0.; MIX_SAMPLES];
         let samples = &mut scratch[..count];
-        self.field.collapse_into(offset, samples);
+        let mut x = match self.period {
+            Some(n) => (offset % n as u64) as usize,
+            None => usize::try_from(offset).expect("voice exceeds index range"),
+        };
+        let mut remaining = &mut samples[..];
+        while !remaining.is_empty() {
+            let available = self
+                .period
+                .map_or(remaining.len(), |n| (n - x).min(remaining.len()));
+            let width = 1usize << available.ilog2();
+            let (out, rest) = remaining.split_at_mut(width);
+            self.field
+                .collapse_rows(IndexRange::new(x, 0, width, 1).into(), out, width);
+            remaining = rest;
+            x += width;
+            if self.period == Some(x) {
+                x = 0;
+            }
+        }
         for (dst, &sample) in mix.iter_mut().zip(samples.iter()) {
             assert!(
                 (-1.0..=1.0).contains(&sample),
@@ -191,6 +212,32 @@ impl AudioTarget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cycles_wrap_before_float_conversion_across_odd_device_blocks() {
+        let mut scene = AudioScene::default();
+        let cue = scene.add(Kernel::x().periodic_x(0.375), None);
+        let mut target = scene.prepare(8.try_into().unwrap());
+        cue.play().unwrap();
+        target.render(&mut [0.; 1]);
+        target.cursor = 1 << 40;
+        let mut samples = [0.; 7];
+        target.render(&mut samples);
+        assert_eq!(samples, [0.125, 0.25, 0., 0.125, 0.25, 0., 0.125]);
+
+        let mut scene = AudioScene::default();
+        let ramp = Kernel::x().periodic_x(120.).div(&Kernel::constant(120.));
+        let cue = scene.add(ramp, None);
+        let mut target = scene.prepare(48_000.try_into().unwrap());
+        cue.play().unwrap();
+        target.render(&mut [0.; 1]);
+        target.cursor = 5_760_000 * 1_000_000 - 32;
+        let mut samples = [0.; 65];
+        target.render(&mut samples);
+        assert!((samples[31] - 1.).abs() < 1e-6);
+        assert_eq!(samples[32], 0.);
+        assert!((samples[64] - 32. / 5_760_000.).abs() < 1e-10);
+    }
 
     #[test]
     fn seconds_cross_block_boundaries_and_a_closed_producer_finishes() {

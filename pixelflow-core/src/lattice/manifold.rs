@@ -322,6 +322,20 @@ pub struct PlaneRegion {
     pixel_row: Option<usize>,
 }
 
+impl From<crate::IndexRange> for PlaneRegion {
+    fn from(range: crate::IndexRange) -> Self {
+        let (x, y, w, h) = (range.x0(), range.y0(), range.width(), range.rows());
+        assert!(
+            w <= EXACT_F32_INDEX
+                && h <= EXACT_F32_INDEX
+                && x <= EXACT_F32_INDEX - w
+                && y <= EXACT_F32_INDEX - h,
+            "region exceeds exact sample index range"
+        );
+        Self::at_index(w, h, x, y)
+    }
+}
+
 impl PlaneRegion {
     /// A band of pixel rows `y0 .. y0 + rows` on the origin plane, sampled at
     /// pixel centers: sample `(i, j)` is taken at `(i + ½, j + ½)`.
@@ -454,6 +468,31 @@ impl Manifold {
         Self::from_link(kernel, shape, linked, None)
     }
 
+    /// Compile a lattice and keep the listed subregion shapes resident.
+    /// Matching collapses bypass the dynamic shape lock, including on first use.
+    /// Other shapes retain the usual on-demand compilation behavior.
+    #[must_use]
+    pub fn compile_regions(
+        kernel: &Kernel,
+        extent: [u32; 2],
+        regions: impl IntoIterator<Item = [u32; 2]>,
+    ) -> Self {
+        let mut program = Self::compile(kernel, extent);
+        let codes =
+            Arc::get_mut(&mut program.codes).expect("fresh program has unique code storage");
+        for shape in regions {
+            assert!(!shape.contains(&0), "empty resident region");
+            codes.with(LatticeShape::new(shape), |_| ());
+        }
+        codes.resident = core::mem::take(
+            codes
+                .compiled
+                .get_mut()
+                .expect("fresh shape cache poisoned"),
+        );
+        program
+    }
+
     pub(super) fn compile_pixels(kernel: &Kernel, extent: [u32; 2]) -> Self {
         assert!(!extent.contains(&0), "empty pixel lattice");
         let shape = LatticeShape::new(extent);
@@ -497,6 +536,7 @@ impl Manifold {
                 kernel: kernel.clone(),
                 slots: Arc::clone(&slots),
                 link: Arc::clone(&link),
+                resident: Vec::new(),
                 compiled: RwLock::new(alloc::vec![(shape, linked.kernel)]),
             }),
             extent,
@@ -625,6 +665,7 @@ struct Codes {
     /// and checked to be when a new shape is compiled.
     slots: Arc<[BufferDecl]>,
     link: Arc<Link>,
+    resident: Vec<(LatticeShape, Arc<CompiledKernel>)>,
     compiled: RwLock<Vec<(LatticeShape, Arc<CompiledKernel>)>>,
 }
 
@@ -632,6 +673,9 @@ impl Codes {
     /// Run `f` on the code for `shape`, compiling it first on the first
     /// request for that shape.
     fn with<R>(&self, shape: LatticeShape, f: impl FnOnce(&Arc<CompiledKernel>) -> R) -> R {
+        if let Some((_, code)) = self.resident.iter().find(|(s, _)| *s == shape) {
+            return f(code);
+        }
         {
             let table = self.compiled.read().expect("Manifold: code table poisoned");
             if let Some((_, code)) = table.iter().find(|(s, _)| *s == shape) {
@@ -901,121 +945,24 @@ impl BoundManifold {
     }
 }
 
-/// A sampled scalar field. A proven period permits arbitrary u64 origins.
-pub struct SampledLine {
-    storage: LineStorage,
-    period: Option<usize>,
-}
-
-enum LineStorage {
-    Live {
-        bound: BoundManifold,
-        row: Arc<CompiledKernel>,
-        point: Arc<CompiledKernel>,
-    },
-    Table(crate::DiscreteManifold),
-}
-
 impl crate::Lattice {
-    /// Compile an immutable field in physical units on a one-dimensional lattice.
-    /// Uniforms are frozen at their defaults and carried buffers remain immutable.
-    /// Exact whole-sample cycles up to 4 MiB are tabulated once. Larger cycles
-    /// use the same integer origin reduction with live evaluation.
+    /// Sample X in physical units with Y fixed at zero. Return an ordinary
+    /// index kernel and its proven whole-sample period, when one exists.
+    /// Small cycles use an immutable table with uniforms fixed at defaults.
+    /// The caller reduces integer origins before constructing each region.
     #[must_use]
-    pub fn compile_signal(&self, field: &Kernel, rate: core::num::NonZeroU32) -> SampledLine {
+    pub fn sample_x(field: &Kernel, rate: core::num::NonZeroU32) -> (Kernel, Option<usize>) {
         const TABLE_BYTES: usize = 4 * 1024 * 1024;
         let period = field.x_period().and_then(|p| {
             let n = f64::from(p) * f64::from(rate.get());
             (n >= 1. && n <= EXACT_F32_INDEX as f64 && n == n as usize as f64).then_some(n as usize)
         });
         let x = Kernel::x().mul(&Kernel::constant(1. / rate.get() as f32));
-        assert_eq!(self.extent[1], 1, "expected a one-dimensional lattice");
         let sampled = field.at(x, Kernel::constant(0.));
         if let Some(n) = period.filter(|&n| n <= TABLE_BYTES / size_of::<f32>()) {
-            let table = Self::index(n).bake(&sampled);
-            return SampledLine {
-                storage: LineStorage::Table(table),
-                period,
-            };
+            return (Self::index(n).bake(&sampled).kernel(), period);
         }
-        SampledLine::live(self.compile(&sampled).bind(&[]), period)
-    }
-}
-
-impl SampledLine {
-    fn live(bound: BoundManifold, period: Option<usize>) -> Self {
-        let [width, rows] = bound.extent;
-        assert!(width > 0 && rows == 1, "expected a nonempty line");
-        let entry = |n| bound.codes.with(LatticeShape::new([n, 1]), Arc::clone);
-        let storage = LineStorage::Live {
-            row: entry(width),
-            point: entry(1),
-            bound,
-        };
-        Self { storage, period }
-    }
-
-    /// Exact cycle length in samples, if proven.
-    #[must_use]
-    pub fn period(&self) -> Option<usize> {
-        self.period
-    }
-
-    /// Pull a region, reducing the absolute origin before conversion to f32.
-    pub fn collapse_into(&self, start: u64, mut out: &mut [f32]) {
-        let mut offset = match self.period {
-            Some(n) => (start % n as u64) as usize,
-            None => usize::try_from(start).expect("line origin exceeds index range"),
-        };
-        while !out.is_empty() {
-            let count = self
-                .period
-                .map_or(out.len(), |n| (n - offset).min(out.len()));
-            let (part, rest) = out.split_at_mut(count);
-            match &self.storage {
-                LineStorage::Live { bound, row, point } => {
-                    bound.collapse_interval(offset, part, row, point)
-                }
-                LineStorage::Table(table) => {
-                    part.copy_from_slice(&table.buffer()[offset..offset + count])
-                }
-            }
-            offset = 0;
-            out = rest;
-        }
-    }
-}
-
-impl BoundManifold {
-    fn collapse_interval(
-        &self,
-        mut start: usize,
-        mut out: &mut [f32],
-        row: &CompiledKernel,
-        point: &CompiledKernel,
-    ) {
-        assert!(
-            start <= EXACT_F32_INDEX && out.len() <= EXACT_F32_INDEX - start,
-            "line exceeds exact sample index range"
-        );
-        let mut ctx = self.context();
-        let width = self.extent[0] as usize;
-        while !out.is_empty() {
-            let (n, code) = if out.len() >= width {
-                (width, row)
-            } else {
-                (1, point)
-            };
-            let (dst, rest) = out.split_at_mut(n);
-            let region = PlaneRegion::at_index(n, 1, start, 0);
-            ctx[self.buffer_slots + 1] = region.origin.as_ptr();
-            // SAFETY: SampledLine::live pins exactly [n, 1] for each choice.
-            // The split proves the output span. The binding and origin live
-            // through the call and both entries use the same checked link.
-            unsafe { code.call(ctx.as_ptr(), dst.as_mut_ptr(), n) };
-            start += n;
-            out = rest;
-        }
+        (sampled, period)
     }
 }
 
@@ -1032,54 +979,57 @@ mod tests {
     }
 
     #[test]
-    fn prepared_line_pulls_exact_subranges_without_the_shape_cache() {
-        use crate::{DiscreteManifold, Lattice};
-        let table = DiscreteManifold::new((0..64).map(|n| n as f32).collect(), 64, 1);
+    fn resident_regions_use_the_common_collapse_without_dynamic_lookup() {
+        use crate::{DiscreteManifold, IndexRange};
+        let table = DiscreteManifold::new((0..64).map(|n| n as f32).collect(), 32, 2);
         let offset = Uniform::new(0.);
         let field = table.kernel().add(&offset.kernel());
-        let program = Lattice::index(8).compile(&field);
+        let program = Manifold::compile_regions(&field, [8, 2], [[1, 1], [19, 1], [7, 2]]);
         let mut block = program.block();
         block.set(offset, 0.5).unwrap();
-        let line = SampledLine::live(program.bind(&[]).with_uniforms(&block), None);
-        program.codes.compiled.write().unwrap().clear();
-        for (start, len) in [(7, 0), (12, 1), (5, 19), (32, 32), (2, 7)] {
-            let mut samples = [-1.; 34];
-            line.collapse_into(start as u64, &mut samples[1..1 + len]);
+        let bound = program.bind(&[]).with_uniforms(&block);
+        // Any fallback lookup must fail loudly rather than deadlock this test.
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = program.codes.compiled.write().unwrap();
+            panic!("poison dynamic shape cache");
+        }))
+        .expect_err("test requires a poisoned shape cache");
+        for (start, width, rows) in [(12, 1, 1), (5, 19, 1), (2, 7, 2), (0, 8, 2)] {
+            let mut samples = [-1.; 66];
+            let region = IndexRange::new(start, 0, width, rows);
+            bound.collapse_rows(region.into(), &mut samples[1..1 + width * rows], width);
             assert_eq!(samples[0], -1.);
-            assert_eq!(samples[1 + len], -1.);
-            for i in 0..len {
-                assert_eq!(samples[i + 1], (start + i) as f32 + 0.5);
+            assert_eq!(samples[1 + width * rows], -1.);
+            for y in 0..rows {
+                for x in 0..width {
+                    assert_eq!(
+                        samples[1 + y * width + x],
+                        (start + y * 32 + x) as f32 + 0.5
+                    );
+                }
             }
         }
-        assert!(program.codes.compiled.read().unwrap().is_empty());
     }
 
     #[test]
-    fn repeated_discrete_manifold_wraps_before_float_conversion() {
+    fn only_exact_periods_can_use_a_discrete_manifold() {
         let ramp = Kernel::x().periodic_x(0.375);
         assert_eq!(ramp.x_period(), Some(0.375));
         assert_eq!(ramp.add(&Kernel::x()).x_period(), None);
-        let line = crate::Lattice::index(8).compile_signal(&ramp, 8.try_into().unwrap());
-        assert!(matches!(&line.storage, LineStorage::Table(table) if table.width()==3));
-        let mut output = [0.; 7];
-        line.collapse_into(1u64 << 40, &mut output);
-        assert_eq!(output, [0.125, 0.25, 0., 0.125, 0.25, 0., 0.125]);
-        let fractional = crate::Lattice::index(8).compile_signal(&ramp, 9.try_into().unwrap());
-        assert_eq!(fractional.period(), None);
-    }
-
-    #[test]
-    fn long_period_stays_live_across_a_cycle_boundary() {
-        let field = Kernel::x().periodic_x(120.);
-        let rate = 48_000;
-        let n = 120 * rate;
-        let line = crate::Lattice::index(32).compile_signal(&field, rate.try_into().unwrap());
-        assert!(matches!(&line.storage, LineStorage::Live { .. }));
-        let mut samples = [0.; 65];
-        line.collapse_into(u64::from(n) * 1_000_000 - 32, &mut samples);
-        assert!((samples[31] - 120.).abs() < 0.0001);
-        assert_eq!(samples[32], 0.);
-        assert!((samples[64] - 32. / rate as f32).abs() < 1e-8);
+        let (table, period) = crate::Lattice::sample_x(&ramp, 8.try_into().unwrap());
+        assert_eq!(period, Some(3));
+        assert_eq!(
+            table.buffer_data().next().unwrap().1.as_ref(),
+            &[0., 0.125, 0.25]
+        );
+        assert_eq!(
+            crate::Lattice::sample_x(&ramp, 9.try_into().unwrap()).1,
+            None
+        );
+        let (live, period) =
+            crate::Lattice::sample_x(&Kernel::x().periodic_x(120.), 48_000.try_into().unwrap());
+        assert_eq!(period, Some(5_760_000));
+        assert!(live.buffer_data().next().is_none());
     }
 
     fn expected(col: usize, row: usize) -> f32 {

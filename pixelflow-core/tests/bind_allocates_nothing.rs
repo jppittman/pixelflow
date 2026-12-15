@@ -78,10 +78,13 @@ fn binding_and_collapsing_allocate_nothing_per_frame() {
     setting_a_sole_holders_block_allocates_nothing();
     rebinding_a_sole_holders_block_by_position_allocates_nothing();
 
-    let line =
-        pixelflow_core::Lattice::index(32).compile_signal(&Kernel::x(), 1.try_into().unwrap());
+    let bound = Manifold::compile_regions(&Kernel::x(), [512, 1], [[257, 1]]).bind(&[]);
     let mut block = [0.; 257];
-    assert_eq!(allocations_during(|| line.collapse_into(17, &mut block)), 0);
+    let region = pixelflow_core::IndexRange::new(17, 0, 257, 1);
+    assert_eq!(
+        allocations_during(|| bound.collapse_rows(region.into(), &mut block, 257)),
+        0
+    );
     assert_eq!(block[256], 273.);
 }
 
