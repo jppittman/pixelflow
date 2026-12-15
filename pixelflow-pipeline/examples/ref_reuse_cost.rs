@@ -151,7 +151,9 @@ fn main() {
         let mut ends = Vec::new();
         for copies in COPIES {
             let kernel = scene(&make(), copies);
-            let (arena, root) = kernel.linked_parts();
+            let linked = kernel.linked();
+            let mut arena = pixelflow_ir::ExprArena::new();
+            let root = arena.splice_term(linked.term());
             let nodes = arena.node_count_subtree(root);
             let (bytes, us, ms) = measure(&kernel);
             println!("{trips}\t{copies}\t{nodes}\t{bytes}\t{us}\t{ms:.1}");

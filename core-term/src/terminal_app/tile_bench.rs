@@ -127,9 +127,10 @@ fn terminal_tile_search() {
         )
         .expect("terminal Metal schedule comparison");
     }
-    let (a, root) = kernel.parts();
+    let mut a = pixelflow_ir::ExprArena::new();
+    let root = a.splice_term(kernel.term());
     let start = Instant::now();
-    let alternatives = applications(a, root, extent);
+    let alternatives = applications(&a, root, extent);
     let elapsed = start.elapsed();
     let plans: Vec<_> = alternatives
         .into_iter()

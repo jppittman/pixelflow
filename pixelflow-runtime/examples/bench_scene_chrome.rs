@@ -114,14 +114,12 @@ fn main() {
             channels
                 .iter()
                 .map(|c| {
-                    let (arena, root) = c.parts();
-                    arena.node_count_subtree(root)
+                    c.term().node_count()
                 })
                 .sum()
         },
         &|mask: &Kernel, if_true: usize, if_false: usize| {
-            let (arena, root) = mask.parts();
-            arena.node_count_subtree(root) + if_true + if_false
+            mask.term().node_count() + if_true + if_false
         },
     );
     let compiled = Instant::now();
@@ -131,7 +129,7 @@ fn main() {
 
     println!("chrome sphere as a Scene, {WIDTH}x{HEIGHT}, median of {RUNS} frames (ns/pixel)\n");
     println!(
-        "  compile: {nodes} arena nodes over four channels, built in {build_time:?}, \
+        "  compile: {nodes} distinct nodes over four channels, built in {build_time:?}, \
          compiled in {compile_time:?}"
     );
     println!(

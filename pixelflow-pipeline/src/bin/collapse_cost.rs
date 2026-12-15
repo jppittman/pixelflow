@@ -189,7 +189,8 @@ fn capture(out: &std::path::Path, font: Option<&std::path::Path>) {
             // Linked: the corpus holds the arena the optimizer sees, every
             // reference resolved, declaring the table it reads.
             let coverage = glyph.kernel();
-            let (arena, root) = coverage.linked_parts();
+            let mut arena = pixelflow_ir::ExprArena::new();
+            let root = arena.splice_term(coverage.linked().term());
             let buffer_data = buffer_data_for(&arena, &glyph);
             kernels.push(CollapseKernel {
                 name: format!("glyph{tile}_U{:04X}", ch as u32),
@@ -206,7 +207,8 @@ fn capture(out: &std::path::Path, font: Option<&std::path::Path>) {
             .glyph_kernel_scaled(ch, BENCH_PT)
             .unwrap_or_else(|| panic!("the font has no glyph for {ch:?}"));
         let coverage = glyph.kernel();
-        let (arena, root) = coverage.linked_parts();
+        let mut arena = pixelflow_ir::ExprArena::new();
+        let root = arena.splice_term(coverage.linked().term());
         let buffer_data = buffer_data_for(&arena, &glyph);
         kernels.push(CollapseKernel {
             name: format!("bench_{label}"),

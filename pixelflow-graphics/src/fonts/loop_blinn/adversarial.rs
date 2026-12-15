@@ -66,7 +66,7 @@ use super::*;
 use pixelflow_core::{DiscreteArgument, DiscreteParam};
 use pixelflow_core::{FastMathGuard, PlaneRegion, Uniform, UniformBlock};
 use pixelflow_ir::{ExprArena, ExprId, ExprNode, LatticeShape, OpKind};
-use pixelflow_search::runtime::optimize_runtime_arena;
+use pixelflow_search::runtime::optimize_runtime;
 
 /// Texels per frame row.
 const WIDTH: usize = 16;
@@ -332,9 +332,8 @@ fn reaches(arena: &ExprArena, root: ExprId, is: impl Fn(ExprNode) -> bool) -> bo
 /// Asserts the runtime tier optimizes `kernel` at the frame's shape to a
 /// term that holds no reciprocal estimate.
 fn assert_no_estimate(name: &str, kernel: &Kernel) {
-    let (arena, root) = kernel.linked_parts();
     let shape = LatticeShape::new([WIDTH as u32, ROWS as u32]);
-    let optimized = optimize_runtime_arena(&arena, root, shape)
+    let optimized = optimize_runtime(kernel.linked().term(), shape)
         .unwrap_or_else(|_| panic!("{name}: the runtime tier declined the term"));
     let estimate = reaches(&optimized.0, optimized.1, |node| {
         matches!(node, ExprNode::Unary(OpKind::Recip | OpKind::Rsqrt, _))
@@ -1061,8 +1060,7 @@ impl ChordTerm {
             _ => columns[k].kernel(),
         };
         let kernel = piece_term(&read);
-        let (arena, root) = kernel.linked_parts();
-        let optimized = optimize_runtime_arena(&arena, root, LatticeShape::new([1, 1]))
+        let optimized = optimize_runtime(kernel.linked().term(), LatticeShape::new([1, 1]))
             .unwrap_or_else(|_| panic!("{name}: the runtime tier declined the term"));
         let estimate = reaches(&optimized.0, optimized.1, |node| {
             matches!(node, ExprNode::Unary(OpKind::Recip | OpKind::Rsqrt, _))

@@ -379,11 +379,11 @@ impl PackedFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::program_digest;
+    use crate::test_support::{owned_term, program_digest};
     use pixelflow_core::Lattice;
     use pixelflow_ir::OpKind;
     use pixelflow_ir::arena::{ExprArena, ExprId, ExprNode};
-    use pixelflow_search::runtime::optimize_runtime_arena;
+    use pixelflow_search::runtime::optimize_runtime;
 
     const RGBA: [u32; 4] = [0, 8, 16, 24];
     const BGRA: [u32; 4] = [16, 8, 0, 24];
@@ -438,7 +438,7 @@ mod tests {
     fn color_cube_keeps_one_packed_choice() {
         let [_, color] = two_colours();
         let field = packed_kernel(&color, BGRA);
-        let (arena, _) = field.parts();
+        let (arena, _) = owned_term(&field);
         assert_eq!(
             arena
                 .nodes()
@@ -623,7 +623,7 @@ mod tests {
     /// colour, a choice between two, and the chrome sphere over a checker
     /// floor, whose saturation stops at the class cap. Each is pinned as the
     /// arena the choices materialize to, through the runtime tier's entry on
-    /// `Kernel::parts()` (what `jit_cache::compile` hands the optimizer), as
+    /// the kernel's term (what `jit_cache::compile` hands the optimizer), as
     /// a structural digest rather than machine-code bytes: the same program
     /// on every ISA tier.
     ///
@@ -639,15 +639,15 @@ mod tests {
             .flat_map(|(which, color)| [RGBA, BGRA].map(|shifts| (which, color, shifts)))
             .map(|(which, color, shifts)| {
                 let kernel = packed_kernel(color, shifts);
-                let (arena, root) = kernel.parts();
+                let (arena, root) = owned_term(&kernel);
                 let optimized =
-                    optimize_runtime_arena(arena, root, pixelflow_ir::LatticeShape::new(FRAME))
+                    optimize_runtime(kernel.term(), pixelflow_ir::LatticeShape::new(FRAME))
                         .unwrap_or_else(|_| {
                             panic!("colour {which}, shifts {shifts:?}: the program declined")
                         });
                 let (out, out_root) = &*optimized;
                 for (side, counts) in [
-                    ("handed in", shift_counts(arena, root)),
+                    ("handed in", shift_counts(&arena, root)),
                     ("selected", shift_counts(out, *out_root)),
                 ] {
                     assert_eq!(

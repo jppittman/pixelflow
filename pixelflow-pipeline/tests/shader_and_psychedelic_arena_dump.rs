@@ -118,28 +118,30 @@ fn dump_shader_and_psychedelic_arenas() {
     for name in SHADERTOY_KERNEL_NAMES {
         let kernel = named_shadertoy_kernel(name)
             .unwrap_or_else(|| panic!("{name}: not found in shader_bench"));
-        let (arena, root) = kernel.parts();
+        let mut arena = ExprArena::new();
+        let root = arena.splice_term(kernel.term());
         let dump_name = format!("shader:{name}");
         let path = dir.join(format!("shader_{name}.arena"));
         println!(
             "{dump_name}: {} reachable nodes -> {}",
-            reachable_count(arena, root),
+            reachable_count(&arena, root),
             path.display()
         );
-        dump_arena(arena, root, &dump_name, &path);
+        dump_arena(&arena, root, &dump_name, &path);
         dumped += 1;
     }
 
     let [r, g, b, _] = psychedelic::channels(800, 600, Uniform::new(1.0));
     let kernel = r.add(&g).add(&b);
-    let (arena, root) = kernel.parts();
+    let mut arena = ExprArena::new();
+    let root = arena.splice_term(kernel.term());
     let path = dir.join("psychedelic.arena");
     println!(
         "psychedelic: {} reachable nodes -> {}",
-        reachable_count(arena, root),
+        reachable_count(&arena, root),
         path.display()
     );
-    dump_arena(arena, root, "psychedelic", &path);
+    dump_arena(&arena, root, "psychedelic", &path);
     dumped += 1;
 
     assert_eq!(dumped, SHADERTOY_KERNEL_NAMES.len() + 1);
