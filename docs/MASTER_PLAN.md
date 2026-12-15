@@ -462,3 +462,24 @@ Run `cargo run --release -p pixelflow-pipeline --example static_fields`
 for the 17 scalar benchmarks and the packed psychedelic field. The scores
 are relative operator costs. Measured Foldlight timings require the
 ignored `foldlight_backend_bench` test on a Metal device.
+
+### Local application materialization
+
+[Graphics](../pixelflow-graphics/src/vector/intent.md) shares oriented path
+coverage between fonts and illustrations. Space maps joints forward and
+samples backward. The existing font atlas still admits glyphs at runtime.
+
+[Application search](../pixelflow-search/src/runtime/tiles/applications.rs)
+exposes nested calls in caller coordinates. Exact and filtered requests share
+the same frozen caller graph. Child bodies retain independent optimizations.
+Saturation records only exact expansion. Under an explicit reconstruction
+contract, extraction prices the cheaper of retained execution and a filtered
+read plus amortized setup against inline expansion.
+
+[Plan::repeated](../pixelflow-core/src/lattice/materialize.rs) offers a local
+plane for static two-dimensional scalar bodies under moving coordinates.
+The caller declares every varying input and supplies a grid, filter margins
+and expected reuse count. Bilinear reconstruction clamps at the grid edge.
+Storage is allocated once per selected body. Pricing conservatively charges
+setup per site. Ordinary scene compilation keeps exact sampling. CPU scenes
+remain subject to the frame's buffer limit.

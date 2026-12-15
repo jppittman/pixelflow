@@ -28,6 +28,8 @@ use core::ops::DerefMut;
 use pixelflow_core::{CellGridShape, FastMathGuard, IndexRange, PlaneRegion};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+pub use pixelflow_core::lattice::materialize::Reconstruction;
+
 /// Compile the same color field for the lattice's backend and the platform frame.
 pub trait SceneLattice {
     /// The compiled scene retains its backend between frames.
@@ -37,6 +39,17 @@ pub trait SceneLattice {
         &self,
         color: &Rgba,
         params: [pixelflow_core::Uniform; N],
+    ) -> Result<Self::Program<N>, Box<dyn std::error::Error>> {
+        self.compile_scene_with(color, params, None)
+    }
+
+    /// Permit local bilinear reconstruction when pricing repeated frames.
+    /// Parameters name all changing inputs. Other uniforms retain their defaults.
+    fn compile_scene_with<const N: usize>(
+        &self,
+        color: &Rgba,
+        params: [pixelflow_core::Uniform; N],
+        sampling: Option<Reconstruction>,
     ) -> Result<Self::Program<N>, Box<dyn std::error::Error>>;
 }
 
@@ -50,16 +63,19 @@ pub struct CpuScene<const N: usize> {
 }
 impl SceneLattice for pixelflow_core::Lattice {
     type Program<const N: usize> = CpuScene<N>;
-    fn compile_scene<const N: usize>(
+    fn compile_scene_with<const N: usize>(
         &self,
         color: &Rgba,
         params: [pixelflow_core::Uniform; N],
+        sampling: Option<Reconstruction>,
     ) -> Result<Self::Program<N>, Box<dyn std::error::Error>> {
         let program = PackedManifold::on_lattice(
             color,
             packed_shifts_of::<PlatformPixel>("compile_scene"),
             self,
-        );
+            &params,
+            sampling,
+        )?;
         let block = program.block();
         Ok(CpuScene {
             program,
@@ -109,12 +125,18 @@ mod metal {
     }
     impl super::SceneLattice for pixelflow_core::Lattice<pixelflow_core::Metal> {
         type Program<const N: usize> = MetalScene<N>;
-        fn compile_scene<const N: usize>(
+        fn compile_scene_with<const N: usize>(
             &self,
             color: &Rgba,
             params: [Uniform; N],
+            sampling: Option<super::Reconstruction>,
         ) -> Result<Self::Program<N>, Box<dyn std::error::Error>> {
-            let field = crate::render::packed::surface_kernel(color);
+            let field = crate::render::packed::reconstruct(
+                crate::render::packed::surface_kernel(color),
+                self.extent,
+                &params,
+                sampling,
+            )?;
             let program =
                 self.compile_surface(&crate::render::packed::schedule_scene(&field, self.extent))?;
             Ok(MetalScene {
@@ -569,6 +591,39 @@ mod tests {
         // Outside the grid: the default background (0.25 → ~64).
         let m = px(9, 9);
         assert!(m.r() >= 62 && m.r() <= 66, "margin r = {}", m.r());
+    }
+
+    #[test]
+    fn filtered_scene_moves_a_nested_plane_under_the_regular_binder() {
+        use pixelflow_core::{Lattice, Uniform};
+        let shift = Uniform::new(0.);
+        let body = (0..28)
+            .fold(Kernel::x().add(&Kernel::y()), |v, _| v.sin())
+            .abs();
+        let moving = body.at(Kernel::x().add(&shift.kernel()), Kernel::y());
+        let ink = Rgba::new(moving, 0., 0., 1.);
+        let lattice = Lattice::frame(17, 7);
+        let contract = Reconstruction {
+            grid: [17, 7],
+            frames: 120.try_into().unwrap(),
+        };
+        let mut cached = lattice
+            .compile_scene_with(&ink, [shift], Some(contract))
+            .unwrap();
+        let mut exact = lattice.compile_scene(&ink, [shift]).unwrap();
+        let mut a = Frame::<PlatformPixel>::new(17, 7);
+        let mut b = Frame::<PlatformPixel>::new(17, 7);
+        for offset in [0., 1., 2.] {
+            cached.bind([offset]).render(&mut a, 1);
+            exact.bind([offset]).render(&mut b, 1);
+            for (x, y) in a
+                .as_bytes()
+                .chunks_exact(68)
+                .zip(b.as_bytes().chunks_exact(68))
+            {
+                assert_eq!(&x[..60], &y[..60]);
+            }
+        }
     }
 
     /// Which worker draws which stripe is a scheduling decision, and no

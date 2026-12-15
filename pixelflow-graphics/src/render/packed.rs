@@ -121,6 +121,21 @@ pub fn packed_kernel(color: &Rgba, shifts: [u32; 4]) -> Kernel {
         .into_kernel()
 }
 
+pub(super) fn reconstruct(
+    field: Kernel,
+    extent: [u32; 2],
+    params: &[pixelflow_core::Uniform],
+    sampling: Option<super::scene::Reconstruction>,
+) -> Result<Kernel, Box<dyn std::error::Error>> {
+    let Some(contract) = sampling else {
+        return Ok(field);
+    };
+    let (field, _) =
+        pixelflow_core::lattice::materialize::Plan::repeated(&field, extent, params, contract)
+            .map_err(|e| format!("application extraction failed {e:?}"))?;
+    Ok(field)
+}
+
 /// Schedule a repeated scene after all coordinate substitutions and color choices.
 pub(super) fn schedule_scene(field: &Kernel, extent: [u32; 2]) -> Kernel {
     pixelflow_core::lattice::materialize::Plan::discover(field).pixel_program(extent)
@@ -180,14 +195,23 @@ impl PackedManifold {
         }
     }
 
-    pub(super) fn on_lattice(color: &Rgba, shifts: [u32; 4], lattice: &Lattice) -> Self {
-        Self {
+    pub(super) fn on_lattice(
+        color: &Rgba,
+        shifts: [u32; 4],
+        lattice: &Lattice,
+        params: &[pixelflow_core::Uniform],
+        sampling: Option<super::scene::Reconstruction>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let field = reconstruct(
+            packed_kernel(color, shifts),
+            lattice.extent,
+            params,
+            sampling,
+        )?;
+        Ok(Self {
             shifts,
-            program: lattice.compile_pixels(&schedule_scene(
-                &packed_kernel(color, shifts),
-                lattice.extent,
-            )),
-        }
+            program: lattice.compile_pixels(&schedule_scene(&field, lattice.extent)),
+        })
     }
 
     /// The byte lanes this program's kernel packs into.

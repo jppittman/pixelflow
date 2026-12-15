@@ -50,7 +50,7 @@
 //! Each control-polygon step is floored at `0` in the kernel — the
 //! certificate that makes the arc rise for *any* number a table holds, so
 //! the closed form's case analysis holds whatever the row. The host's split
-//! (`MonotoneQuad`, in `fonts/monotone.rs`) is what makes the certified arc
+//! (`MonotoneQuad`, in `vector/monotone.rs`) is what makes the certified arc
 //! the glyph's arc.
 //!
 //! ## The host orients every piece
@@ -1011,12 +1011,14 @@ fn padding_row() -> [f32; PIECE_ROW_COLS] {
 mod adversarial;
 
 mod program;
-pub use program::{FontPrograms, GlyphRows};
+pub use program::{PathPrograms, PathPrograms as FontPrograms, PathRows, PathRows as GlyphRows};
+mod footprint;
+pub use footprint::coverage_at;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fonts::outline::Contour;
+    use crate::vector::outline::Contour;
 
     fn outline_of(segments: Vec<Segment>) -> Outline {
         Outline {

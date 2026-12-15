@@ -815,7 +815,7 @@ type Slot = Arc<OnceLock<Result<Arc<Saturated>, Declined>>>;
 
 /// What the saturation cache keys on: a term's canonical structure and the
 /// configuration that saturated it.
-type CacheKey = (Vec<u8>, Option<KernelKey>, SaturationKey);
+type CacheKey = (Vec<u8>, Option<(KernelKey, Vec<KernelKey>)>, SaturationKey);
 
 /// The saturated graph for `canon`'s structure, saturating `job`'s term if
 /// this process has not seen the structure before. The decline is memoized
@@ -846,7 +846,14 @@ fn saturated_for(
         canon.key.clone(),
         // Named alternatives can alias slots in the surrounding caller.
         // Reuse their concrete graph only with the same binding identities.
-        (!job.alternatives.is_empty()).then(|| KernelKey::of_canonical(canon)),
+        // A nested application exposed under an expanded Ref can differ
+        // even when the outer expression has the same canonical form.
+        (!job.alternatives.is_empty()).then(|| {
+            (
+                KernelKey::of_canonical(canon),
+                job.leaves.keys().copied().collect(),
+            )
+        }),
         optimizer
             .saturation_key()
             .expect("the runtime tier's optimizer is cacheable: it sets no guide and no mask"),
