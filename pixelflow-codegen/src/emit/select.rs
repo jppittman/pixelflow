@@ -8,7 +8,10 @@
 
 use super::build::{Builder, Pending};
 use super::traffic::{Trips, scope_ix};
-use super::{Edges, Entry, Function, IsaBackend, LaneOp, Pointer, Store, Target, Test, Value};
+use super::{
+    Edges, Entry, Function, Integer, IsaBackend, Label, LaneOp, Pointer, Target, Test, Value,
+    ValueName,
+};
 use crate::error::CompileError;
 use crate::pass::Pass;
 use crate::program::{
@@ -43,12 +46,14 @@ impl<B: IsaBackend> Pass for Select<B> {
             frames: Vec::new(),
             binders: Vec::new(),
             loops: Vec::new(),
+            batches: 1,
             scheduled: alloc::vec![0; scoped.folds.len() + 1],
         };
         selector.scope(Scope::Body, None)?;
         B::ret(&mut selector.b);
         let mut function = selector.b.finish();
         function.scheduled = selector.scheduled;
+        function.batches = selector.batches;
         Ok(function)
     }
 }
@@ -63,15 +68,32 @@ struct Selector<'s, B: IsaBackend> {
     /// share the `ValueId`s of what they carve out, so each binds in a frame
     /// of its own and a lookup searches outward.
     frames: Vec<Frame<B>>,
-    /// The binder of each fold the code is inside, innermost last: where a
-    /// `Var`, and a store's row and column, find their lane.
-    binders: Vec<(Binder, B::Lane)>,
+    /// Innermost last. A coordinate read projects an index into a lane,
+    /// while a store uses the exact index directly.
+    binders: Vec<(Binder, Binding<B::Lane>)>,
     /// Each open loop's index in the function's loops, and how many times its
     /// body runs per call, or an estimate's price where a fold's range is not
     /// known.
     loops: Vec<(usize, Trips)>,
+    /// Peak independent vectors sharing the register file.
+    batches: u32,
     /// Scheduled ops selected, per scope.
     scheduled: Vec<u64>,
+}
+
+#[derive(Clone, Copy)]
+enum Binding<L> {
+    Index(Value<Integer>),
+    Sample(L),
+}
+
+impl<L> Binding<L> {
+    fn index(self) -> Value<Integer> {
+        let Self::Index(index) = self else {
+            unreachable!("a store must use traversal indices")
+        };
+        index
+    }
 }
 
 /// A surviving `Reduce` as selection meets it: one field per field of
@@ -82,6 +104,14 @@ struct Looped {
     lo: Bound<ValueId>,
     hi: Bound<ValueId>,
     body: ValueId,
+}
+
+/// Independent vectors computed by one column loop iteration.
+struct ColumnGroup {
+    binder: Binder,
+    index: Value<Integer>,
+    stride: u32,
+    factor: u32,
 }
 
 /// What one scope has defined. An operand knows by position which class it
@@ -118,10 +148,23 @@ impl<B: IsaBackend> Selector<'_, B> {
             Scope::Fold(j) => (&scoped.folds[j].schedule, &scoped.folds[j].analysis),
         };
         self.frames.push(Frame::new());
+        self.items(scope, schedule, flow, &flow.items)?;
+        let result = root.map(|root| self.lookup(root));
+        self.frames.pop();
+        Ok(result)
+    }
+
+    fn items(
+        &mut self,
+        scope: Scope,
+        schedule: &[Def],
+        flow: &Flow,
+        items: &[Item],
+    ) -> Result<(), CompileError> {
         // The blocks being walked, innermost last, each arm with the block
         // that follows it. One explicit stack: arms nest as deep as a program
         // likes, and a call stack does not.
-        let mut open = alloc::vec![(flow.items.iter(), None)];
+        let mut open = alloc::vec![(items.iter(), None)];
         while let Some((items, _)) = open.last_mut() {
             let Some(&item) = items.next() else {
                 let (_, past) = open.pop().expect("a block is open");
@@ -140,9 +183,55 @@ impl<B: IsaBackend> Selector<'_, B> {
                 }
             }
         }
-        let result = root.map(|root| self.lookup(root));
-        self.frames.pop();
-        Ok(result)
+        Ok(())
+    }
+
+    fn columns(
+        &mut self,
+        j: usize,
+        body: ValueId,
+        group: ColumnGroup,
+    ) -> Result<Vec<B::Lane>, CompileError> {
+        let scope = Scope::Fold(j);
+        let fold = &self.scoped.folds[j];
+        let flow = &fold.analysis;
+        let ColumnGroup {
+            binder,
+            index,
+            stride,
+            factor,
+        } = group;
+        let mut batches: Vec<_> = (0..factor)
+            .map(|i| {
+                let column = if i == 0 {
+                    index
+                } else {
+                    B::advance(&mut self.b, index, i * stride)
+                };
+                (column, Frame::new())
+            })
+            .collect();
+        self.batches = self.batches.max(factor);
+        // Traverse the schedule once. Each item has one independent binding
+        // frame per vector. A guarded arm stays intact under its own mask.
+        for item in &flow.items {
+            for (column, frame) in &mut batches {
+                self.binders.push((binder, Binding::Index(*column)));
+                self.frames.push(core::mem::replace(frame, Frame::new()));
+                match *item {
+                    Item::Def(at) => self.definition(scope, &fold.schedule[at])?,
+                    Item::Arm(_) => {
+                        self.items(scope, &fold.schedule, flow, core::slice::from_ref(item))?
+                    }
+                }
+                *frame = self.frames.pop().expect("batch frame");
+                self.binders.pop();
+            }
+        }
+        Ok(batches
+            .into_iter()
+            .map(|(_, frame)| frame.lanes[&body])
+            .collect())
     }
 
     /// Select `def`, a def of `scope`'s schedule, and bind the value it
@@ -164,24 +253,9 @@ impl<B: IsaBackend> Selector<'_, B> {
         }
         let value = match &def.op {
             ScheduledOp::Seq(..) => return Ok(()),
-            ScheduledOp::Write {
-                row,
-                col,
-                lanes,
-                value,
-                ..
-            } => {
-                let store = Store {
-                    out: self.entry.out,
-                    pitch: self.entry.pitch,
-                    row: self.binder(*row),
-                    col: self.binder(*col),
-                    value: self.lookup(*value),
-                    lanes: *lanes,
-                };
-                B::store(&mut self.b, store);
-                return Ok(());
-            }
+            // The column loop consumes this value and carries the advanced
+            // output pointer on its back edge.
+            ScheduledOp::Write { value, .. } => self.lookup(*value),
             &ScheduledOp::Reduce {
                 looping,
                 lo,
@@ -208,7 +282,10 @@ impl<B: IsaBackend> Selector<'_, B> {
                     None => return Ok(()),
                 }
             }
-            ScheduledOp::Var(binder) => self.binder(*binder),
+            ScheduledOp::Var(binder) => match self.binder(*binder) {
+                Binding::Sample(value) => value,
+                Binding::Index(index) => B::coordinate(&mut self.b, index),
+            },
             ScheduledOp::Const(value) => {
                 let lane = self.lane(LaneOp::Const(*value))?;
                 if !self.b.ends_rematerializable() {
@@ -275,26 +352,35 @@ impl<B: IsaBackend> Selector<'_, B> {
         Ok(())
     }
 
-    /// The loop `fold` opens at `parent`'s `Reduce`, as blocks:
-    ///
-    /// ```text
-    /// preheader: seeds, then into the head
-    /// head(binder, acc): the body ... accumulate, step, test; back to the head or on
-    /// exit:
-    /// ```
-    ///
-    /// It returns the accumulator after the last trip, which dominates the
-    /// exit (one predecessor), so the exit takes no parameter. A fold over
-    /// the unit monoid has no accumulator and returns `None`.
-    ///
-    /// A value bound starts the counter at its lane plus zero and ends it at
-    /// its lane. The guard around this fold (an `If`'s arm, `passes::legalize_back`)
-    /// made the range non-empty and within `[0, 2²⁴]`, so the do-while runs
-    /// `hi − lo` trips; the counter and the end stay `f32` lanes, and no count
-    /// becomes an integer on any tier. The zero is what makes the count `-0.0`
-    /// the integer 0 a literal seeds: `-0.0 + 0.0` is `+0.0` under round to
-    /// nearest on every tier, so a body that sees the sign of zero sees the same
-    /// first index from a uniform as from a constant.
+    /// Start a loop with one block parameter per seed. The back edge
+    /// supplies the same types, enforced by the builder.
+    fn loop_head<const N: usize>(
+        &mut self,
+        j: usize,
+        trips: Trips,
+        seeds: [ValueName; N],
+    ) -> (Label, [ValueName; N]) {
+        let head = self.b.block(&seeds.map(|seed| seed.class), Scope::Fold(j));
+        let label = head.label();
+        let params = head.params().try_into().expect("one parameter per seed");
+        let parent = self.loops.last().map(|&(index, _)| index);
+        let index = self.b.open_loop(label, parent, trips);
+        self.loops.push((index, trips));
+        B::jump(
+            &mut self.b,
+            Target {
+                label,
+                args: seeds.into(),
+            },
+            label,
+        );
+        self.b.enter(head);
+        (label, params)
+    }
+
+    /// Lattice sweeps count exact indices. A kernel reduction still carries
+    /// its sample-domain binder and monoidal accumulator, including when
+    /// either bound comes from a lane of an enclosing scope.
     fn fold(
         &mut self,
         parent: Scope,
@@ -312,80 +398,124 @@ impl<B: IsaBackend> Selector<'_, B> {
             range.is_none_or(|range| !range.empty),
             "an empty fold is its monoid's identity before it reaches selection"
         );
-        let accumulation = looping.accumulation();
-        let accumulates = accumulation.is_some();
-
-        let lo = match lo {
-            Bound::Lit(_) => self.bound(lo)?,
-            Bound::Value(_) => {
-                let seed = self.bound(lo)?;
-                let zero = self.constant(0.0)?;
-                self.binary(BinaryOp::Add, seed, zero)?
-            }
-        };
-        let seeds: Vec<B::Lane> = match accumulation {
-            Some(fold) => alloc::vec![lo, self.constant(lane_pattern(fold.monoid().identity()))?],
-            None => alloc::vec![lo],
-        };
-        let names: Vec<_> = seeds.iter().map(|&seed| B::lane_name(seed)).collect();
-        let classes: Vec<_> = names.iter().map(|name| name.class).collect();
-
-        let head = self.b.block(&classes, Scope::Fold(j));
-        let (parent_loop, parent_trips) = match self.loops.last() {
-            Some(&(index, trips)) => (Some(index), trips),
-            None => (None, Trips::ONCE),
-        };
+        let parent_trips = self.loops.last().map_or(Trips::ONCE, |&(_, trips)| trips);
         let trips = Trips::of(range.map(|range| range.trips)).nested_in(parent_trips);
-        let index = self.b.open_loop(head.label(), parent_loop, trips);
-        let head_label = head.label();
-        let params: Vec<B::Lane> = head.params().iter().map(|&p| B::param_lane(p)).collect();
-        let into_head = Target {
-            label: head_label,
-            args: names,
-        };
-        B::jump(&mut self.b, into_head, head_label);
-        self.b.enter(head);
-
-        let binder = params[0];
-        self.binders.push((looping.binder(), binder));
-        self.loops.push((index, trips));
-        let result = self.scope(Scope::Fold(j), accumulates.then_some(body))?;
-        self.loops.pop();
-        self.binders.pop();
-
-        let accumulated = match (accumulation, result) {
-            (Some(fold), Some(body)) => {
-                Some(self.binary(legal(fold.combine_op()), params[1], body)?)
-            }
-            _ => None,
-        };
-        let stride = range.map_or(UNIT_STRIDE, |range| range.stride);
-        let stride = self.constant(stride as f32)?;
-        let step = self.binary(BinaryOp::Add, binder, stride)?;
-        // After the body's frame has popped: a value `hi` resolves in the
-        // scope the fold sits in, or an enclosing one, never in the body's.
-        let end = self.bound(hi)?;
-        let done = self.lane(LaneOp::Compare(CompareOp::Ge, step, end))?;
         let exit = self.b.block(&[], parent);
-        let args = [Some(step), accumulated]
-            .into_iter()
-            .flatten()
-            .map(B::lane_name)
-            .collect();
-        let taken = Target {
-            label: head_label,
-            args,
+        let edges = |label, args| Edges {
+            taken: Target { label, args },
+            next: exit.label(),
         };
-        let next = exit.label();
-        // A broadcast `done` is uniform, so "no lane is set" is "not done yet".
-        B::branch(
-            &mut self.b,
-            Test {
-                cond: done,
-                dead: IfArm::True,
-            },
-            Edges { taken, next },
-        );
+        let accumulated = match looping {
+            Looping::Sweep { binder, stride } => {
+                let literal = |bound: Bound<ValueId>| {
+                    u32::try_from(bound.lit().expect("literal sweep bound"))
+                        .expect("lattice extent fits u32")
+                };
+                let (start, end) = (literal(lo), literal(hi));
+                let stride = u32::try_from(stride).expect("sweep stride");
+                assert_eq!(
+                    (end - start) % stride,
+                    0,
+                    "sweep must land exactly on its end"
+                );
+                let seed = B::index(&mut self.b, start);
+                let limit = B::index(&mut self.b, end);
+                let column = self.scoped.folds[j]
+                    .schedule
+                    .iter()
+                    .find_map(|def| match def.op {
+                        ScheduledOp::Write {
+                            row, col, lanes, ..
+                        } => {
+                            assert_eq!(col, binder);
+                            assert_eq!(def.value, body);
+                            Some((self.binder(row).index(), lanes))
+                        }
+                        _ => None,
+                    });
+                let (head, step, args) = if let Some((row, lanes)) = column {
+                    let batches = (end - start) / stride;
+                    // The remainder has its own one-trip scope. Keep nested
+                    // reductions single so their loops and feedback stay intact.
+                    let factor = if batches.is_multiple_of(B::COLUMN_BATCHES)
+                        && !self.scoped.folds[j]
+                            .schedule
+                            .iter()
+                            .any(|def| matches!(def.op, ScheduledOp::Reduce { .. }))
+                    {
+                        B::COLUMN_BATCHES
+                    } else {
+                        1
+                    };
+                    let trips =
+                        Trips::of(Some(u64::from(batches / factor))).nested_in(parent_trips);
+                    let base = B::address(&mut self.b, self.entry.out, self.entry.pitch, row, seed);
+                    let (head, [index, cursor]) =
+                        self.loop_head(j, trips, [seed.name(), base.name()]);
+                    let index = index.typed();
+                    let values = self.columns(
+                        j,
+                        body,
+                        ColumnGroup {
+                            binder,
+                            index,
+                            stride,
+                            factor,
+                        },
+                    )?;
+                    let cursor = B::store(&mut self.b, cursor.typed(), &values, lanes);
+                    let step = B::advance(&mut self.b, index, stride * factor);
+                    (head, step, alloc::vec![step.name(), cursor.name()])
+                } else {
+                    let (head, [index]) = self.loop_head(j, trips, [seed.name()]);
+                    let index = index.typed();
+                    self.binders.push((binder, Binding::Index(index)));
+                    self.scope(Scope::Fold(j), None)?;
+                    self.binders.pop();
+                    let step = B::advance(&mut self.b, index, stride);
+                    (head, step, alloc::vec![step.name()])
+                };
+                self.loops.pop();
+                B::repeat(&mut self.b, step, limit, edges(head, args));
+                None
+            }
+            Looping::Fold(fold) => {
+                let seed = self.bound(lo)?;
+                // A dynamic -0 lower bound must start at the same +0 as a literal.
+                let start = match lo {
+                    Bound::Lit(_) => seed,
+                    Bound::Value(_) => {
+                        let zero = self.constant(0.0)?;
+                        self.binary(BinaryOp::Add, seed, zero)?
+                    }
+                };
+                let identity = self.constant(lane_pattern(fold.monoid().identity()))?;
+                let (head, [lane, acc]) =
+                    self.loop_head(j, trips, [B::lane_name(start), B::lane_name(identity)]);
+                let lane = B::param_lane(lane);
+                self.binders.push((fold.binder(), Binding::Sample(lane)));
+                let value = self
+                    .scope(Scope::Fold(j), Some(body))?
+                    .expect("reduction body");
+                self.binders.pop();
+                self.loops.pop();
+                let sum = self.binary(legal(fold.combine_op()), B::param_lane(acc), value)?;
+                let stride =
+                    self.constant(range.map_or(UNIT_STRIDE, |range| range.stride) as f32)?;
+                let step = self.binary(BinaryOp::Add, lane, stride)?;
+                let end = self.bound(hi)?;
+                let done = self.lane(LaneOp::Compare(CompareOp::Ge, step, end))?;
+                B::branch(
+                    &mut self.b,
+                    Test {
+                        cond: done,
+                        dead: IfArm::True,
+                    },
+                    edges(head, alloc::vec![B::lane_name(step), B::lane_name(sum)]),
+                );
+                Some(sum)
+            }
+        };
         self.b.enter(exit);
         Ok(accumulated)
     }
@@ -472,7 +602,7 @@ impl<B: IsaBackend> Selector<'_, B> {
     }
 
     /// The lane of `binder`, in the innermost fold that binds it.
-    fn binder(&self, binder: Binder) -> B::Lane {
+    fn binder(&self, binder: Binder) -> Binding<B::Lane> {
         let found = self.binders.iter().rev().find(|(b, _)| *b == binder);
         let (_, lane) = found.unwrap_or_else(|| {
             panic!(

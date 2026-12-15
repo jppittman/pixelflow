@@ -523,7 +523,7 @@ impl<'m, B: IsaBackend> RegisterAllocator<'m, B> for LinearScan<'m, B> {
             B::FILE
                 .members(FileId::Vector)
                 .len()
-                .saturating_sub(CARRY_RESERVE),
+                .saturating_sub(CARRY_RESERVE * function.batches as usize),
             B::FILE
                 .members(FileId::General)
                 .len()
@@ -1584,7 +1584,14 @@ impl<'m, B: IsaBackend> Scan<'_, 'm, B> {
             let Operand::Reg { value: tied, .. } = operands[*read] else {
                 unreachable!("a tie names a register operand")
             };
-            let lent = match self.live_after(tied.id) {
+            // A tied update such as STR Q, [cursor], #16 already writes
+            // exactly the next value of its own carried parameter.
+            let update = self.want.get(&value.id) == Some(&tied.id) && !self.read_again(tied.id);
+            if update {
+                self.lives[value.id as usize].carried_until =
+                    self.lives[tied.id as usize].carried_until;
+            }
+            let lent = match !update && self.live_after(tied.id) {
                 false => {
                     via.push((tied.id, value.id));
                     self.held.remove(tied.id).expect("a tied read is held")

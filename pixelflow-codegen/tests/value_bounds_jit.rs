@@ -988,7 +988,22 @@ fn a_guard_around_a_fold_that_reads_only_y_is_the_row_folds() {
     // batch makes it, and not the column fold, the nest's most-run scope.
     let rows = u64::from(SHAPE.extent()[1]);
     let row = scope_running(&literal, rows);
-    let column = scope_running(&literal, column_trips());
+    // A row-only reduction leaves a flat column loop. Measure its grouping
+    // with a plain field so the test is independent of the target schedule.
+    let (plain, _) = traffic_of(&Kernel::y());
+    let grouped_trips = match plain
+        .trips
+        .iter()
+        .copied()
+        .filter(|t| !matches!(t, Trips::Known(n) if *n == 1 || *n == rows))
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        [Trips::Known(n)] => *n,
+        _ => panic!("expected one flat column loop: {:?}", plain.trips),
+    };
+    let column = scope_running(&literal, grouped_trips);
+    assert_eq!(value.trips[column], Trips::Known(grouped_trips));
     assert_eq!(value.trips[row], Trips::Known(rows), "{:?}", value.trips);
 
     assert_eq!(

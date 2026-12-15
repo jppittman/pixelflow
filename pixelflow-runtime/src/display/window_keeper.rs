@@ -19,6 +19,59 @@ use super::messages::{Generation, Surface, Window};
 use crate::pixel::PlatformFrame;
 use std::collections::VecDeque;
 
+/// Observations and requests affecting the ownership of drawable memory.
+pub enum WindowInput {
+    /// Retire the old pool immediately, deferring allocation until demand.
+    SurfaceChanged(Surface),
+    /// Register demand for one drawable.
+    Request,
+    /// The renderer returned a frame for display.
+    Present(Window),
+    /// The compositor finished reading a buffer.
+    Released(Window),
+    /// Grant only after every resize and release in this batch is known.
+    EndBatch,
+}
+
+/// An ownership transfer or a completed internal transition.
+#[must_use]
+pub enum WindowOutput {
+    /// Materialize the latest surface and retry the pending grant.
+    Allocate,
+    /// Send exclusive ownership to the renderer.
+    Grant(Window),
+    /// Show the completed frame.
+    Blit(Window),
+    /// No external transfer.
+    Idle,
+}
+
+impl actor_scheduler::mealy::Transducer for WindowKeeper {
+    type Input = WindowInput;
+    type Output = WindowOutput;
+    fn step(&mut self, input: WindowInput) -> Result<WindowOutput, actor_scheduler::HandlerError> {
+        match input {
+            WindowInput::Present(window) => {
+                if let Presented::Blit(window) = self.presented(window) {
+                    return Ok(WindowOutput::Blit(window));
+                }
+            }
+            WindowInput::Request => self.request(),
+            WindowInput::Released(window) => self.rest(window),
+            WindowInput::EndBatch => {
+                if self.wanted && self.needs_pool && self.target().is_some() {
+                    return Ok(WindowOutput::Allocate);
+                }
+                if let Some(window) = self.pending_grant() {
+                    return Ok(WindowOutput::Grant(window));
+                }
+            }
+            WindowInput::SurfaceChanged(surface) => self.observe(surface),
+        }
+        Ok(WindowOutput::Idle)
+    }
+}
+
 /// What the driver should do with a buffer handed back to be presented.
 ///
 /// Returned rather than acted on, because the blit itself is platform-specific and lives in the
@@ -45,19 +98,16 @@ pub struct WindowKeeper {
     /// Buffers of the current generation that nobody is drawing into or showing. At most
     /// `frames`.
     resting: VecDeque<Window>,
-    /// The newest generation this keeper has allocated. Anything older is a buffer a resize
+    /// The newest generation this keeper has observed. Anything older is a buffer a resize
     /// has replaced, wherever it currently is (renderer or platform).
     generation: Generation,
     /// Somebody asked for a buffer and has not been given one yet.
     ///
-    /// An earlier revision refused to hold this, on the grounds that a driver keeping a request
-    /// would also have to decide *when* to reconsider it, which is the renderer's scheduling
-    /// policy. That was wrong twice over. There is exactly one moment at which the answer can
-    /// change — a buffer becoming free — and the driver is the only actor that knows it.
-    /// Without this, the request and the buffer's return travel different lanes, so a request
-    /// sent immediately after a `Present` is drained *before* it and refused; every frame then
-    /// waits for the next tick.
+    /// Demand survives a missing surface, a minimized window, or a busy pool.
+    /// The end of each driver batch joins that demand with current availability.
     wanted: bool,
+    surface: Option<Surface>,
+    needs_pool: bool,
 }
 
 impl WindowKeeper {
@@ -78,32 +128,45 @@ impl WindowKeeper {
             resting: VecDeque::with_capacity(frames),
             generation: Generation::NONE,
             wanted: false,
+            surface: None,
+            needs_pool: false,
         }
     }
 
-    /// The platform reported a window at this geometry: make its pool, calling `allocate` once
-    /// per frame.
-    ///
-    /// Used for the initial creation and for every resize alike, because they are the same
-    /// event as far as the buffers are concerned: the old ones, if any, are now the wrong size.
-    /// Allocating immediately rather than waiting for outstanding buffers to come back is what
-    /// lets the very next request be granted at the *new* size; old buffers are dropped when
-    /// they return, recognised as stale by their generation.
-    ///
-    /// The keeper calls `allocate` rather than taking frames so that how many is its decision
-    /// alone; the platform only ever answers "one frame for this surface".
-    ///
-    /// # Panics
-    ///
-    /// Panics if a frame is not the surface's sample lattice: one allocated at the point extent
-    /// would render at half density on a Retina display and be invisible on any 1:1 monitor.
+    fn observe(&mut self, surface: Surface) {
+        self.generation = self.generation.next();
+        self.resting.clear();
+        self.surface = Some(surface);
+        self.needs_pool = true;
+    }
+
+    pub(super) fn target(&self) -> Option<super::messages::FrameTarget> {
+        let surface = self.surface?;
+        (surface.frame_width > 0 && surface.frame_height > 0).then_some(
+            super::messages::FrameTarget {
+                surface,
+                generation: self.generation,
+            },
+        )
+    }
+
+    /// Install a surface eagerly for callers managing their own pool outside the actor.
     pub fn surface_changed(
         &mut self,
         surface: Surface,
-        mut allocate: impl FnMut(&Surface) -> PlatformFrame,
+        allocate: impl FnMut(&Surface) -> PlatformFrame,
     ) {
-        self.generation = self.generation.next();
-        self.resting.clear();
+        self.observe(surface);
+        self.materialize(allocate);
+    }
+
+    pub(super) fn materialize(&mut self, mut allocate: impl FnMut(&Surface) -> PlatformFrame) {
+        assert!(self.needs_pool, "duplicate pool allocation");
+        let surface = self
+            .target()
+            .expect("allocation without drawable surface")
+            .surface;
+        self.needs_pool = false;
         let lattice = (surface.frame_width as usize, surface.frame_height as usize);
         for _ in 0..self.frames {
             let frame = allocate(&surface);
@@ -246,6 +309,54 @@ mod tests {
             frame_height: height,
             scale: 1.0,
         }
+    }
+
+    #[test]
+    fn a_burst_materializes_only_the_demanded_lattice() {
+        use WindowInput::*;
+        use actor_scheduler::mealy::Transducer;
+        let mut keeper = WindowKeeper::new(2);
+        let mut idle = |input| assert!(matches!(keeper.step(input).unwrap(), WindowOutput::Idle));
+        for i in 1..=1000 {
+            idle(SurfaceChanged(flat(i, 1001 - i)));
+            idle(EndBatch);
+        }
+        idle(Request);
+        idle(SurfaceChanged(flat(0, 0)));
+        idle(EndBatch);
+        for i in 1..=1000 {
+            idle(SurfaceChanged(flat(i, 1001 - i)));
+        }
+        idle(SurfaceChanged(Surface {
+            scale: 2.,
+            frame_width: 40,
+            frame_height: 20,
+            ..flat(20, 10)
+        }));
+        assert!(matches!(
+            keeper.step(EndBatch).unwrap(),
+            WindowOutput::Allocate
+        ));
+        let mut allocations = 0;
+        keeper.materialize(|s| {
+            assert_eq!((s.frame_width, s.frame_height), (40, 20));
+            allocations += 1;
+            frame_at(s)
+        });
+        assert_eq!(allocations, 2);
+        let WindowOutput::Grant(window) = keeper.step(EndBatch).unwrap() else {
+            panic!("missing grant")
+        };
+        assert_eq!(window.generation, keeper.target().unwrap().generation);
+        assert!(matches!(
+            keeper.step(SurfaceChanged(flat(40, 20))).unwrap(),
+            WindowOutput::Idle
+        ));
+        assert!(matches!(
+            keeper.step(Present(window)).unwrap(),
+            WindowOutput::Idle
+        ));
+        assert!(matches!(keeper.step(EndBatch).unwrap(), WindowOutput::Idle));
     }
 
     fn assert_distinct(windows: &[Window], n: usize) {

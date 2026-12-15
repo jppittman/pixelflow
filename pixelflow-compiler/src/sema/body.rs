@@ -39,6 +39,8 @@ enum SymbolKind {
     /// Local variable introduced by `let`.
     /// Scoped to the containing block.
     Local,
+    /// Unannotated literal, constrained by its first use.
+    Literal(usize),
 
     /// A fold's index, the closure's parameter: a `usize`, scoped to the
     /// fold's body.
@@ -65,6 +67,7 @@ pub(super) struct FnAnalyzer<'a> {
     declared: Option<(&'a Ident, Ty)>,
     body: &'a Expr,
     symbols: Scopes<Symbol>,
+    literals: Vec<(crate::ast::LiteralExpr, std::cell::Cell<Option<Ty>>)>,
     /// How many folds' bodies the walk is inside: a fold's body is a Rust
     /// closure, and a closure `.map` calls again cannot move what it
     /// captured.
@@ -92,6 +95,7 @@ impl<'a> FnAnalyzer<'a> {
             declared: f.name.map(|name| (name, items.fns[&Name::of(name)].ret)),
             body: f.body,
             symbols: Scopes::default(),
+            literals: Vec::new(),
             folds_open: 0,
             moved: HashMap::new(),
         };
@@ -125,7 +129,13 @@ impl<'a> FnAnalyzer<'a> {
     pub(super) fn check(mut self) -> syn::Result<()> {
         let body = self.body;
         match self.declared {
-            None => self.type_of(body).map(drop),
+            None => match self.type_of(body)? {
+                Ty::U32 => Err(syn::Error::new(
+                    body.span(),
+                    "declare a packed entry with pub fn ... -> u32",
+                )),
+                _ => Ok(()),
+            },
             Some((name, want)) => self
                 .expect(
                     body,
@@ -133,7 +143,47 @@ impl<'a> FnAnalyzer<'a> {
                     &format!("`{name}` declares that it returns `{}`", want.name()),
                 )
                 .map(drop),
+        }?;
+        for index in 0..self.literals.len() {
+            self.constrain_literal(index, Ty::F32)?;
         }
+        Ok(())
+    }
+
+    fn constrain_literal(&self, index: usize, want: Ty) -> syn::Result<Ty> {
+        let (lit, resolved) = &self.literals[index];
+        if let Some(ty) = resolved.get() {
+            return Ok(ty);
+        }
+        let ty = self.lift_literal(lit, want)?;
+        resolved.set(Some(ty));
+        Ok(ty)
+    }
+
+    fn lift_literal(&self, lit: &crate::ast::LiteralExpr, want: Ty) -> syn::Result<Ty> {
+        use crate::ast::{Literal, LiteralLift};
+        let lift = match want {
+            Ty::Field(i) => LiteralLift::Field(
+                self.items.def.fns()[i]
+                    .field_result()
+                    .expect("registered field")
+                    .clone(),
+            ),
+            Ty::U32 => {
+                let Literal::Int(n) = lit.value else {
+                    return Err(syn::Error::new(lit.span, "expected an integer word"));
+                };
+                LiteralLift::Word(
+                    u32::try_from(n).map_err(|_| syn::Error::new(lit.span, "word exceeds u32"))?,
+                )
+            }
+            _ => {
+                lit.f32_value()?;
+                return Ok(Ty::F32);
+            }
+        };
+        lit.lift.set(lift).expect("one type per literal");
+        Ok(want)
     }
 
     /// Bind a parameter in the function's scope.
@@ -247,7 +297,7 @@ impl<'a> FnAnalyzer<'a> {
 
             Expr::Call(call) => self.type_of_call(call),
 
-            Expr::If(choice) => self.type_of_if(choice),
+            Expr::If(choice) => self.type_of_if(choice, None),
 
             Expr::Fold(fold) => self.type_of_fold(fold),
 
@@ -255,7 +305,7 @@ impl<'a> FnAnalyzer<'a> {
 
             Expr::Field(field) => self.type_of_field(field),
 
-            Expr::Block(block) => self.type_of_block(block),
+            Expr::Block(block) => self.type_of_block(block, None),
 
             Expr::Paren(inner) => self.type_of(inner),
         }
@@ -421,6 +471,7 @@ impl<'a> FnAnalyzer<'a> {
             Ty::Bool => {
                 "a `bool` is a mask; it becomes a number by a choice, `if m { 1.0 } else { 0.0 }`"
             }
+            Ty::Field(_) => "a field cannot be converted to a scalar",
             Ty::Record(_) => "a record is its fields; each is an `f32` already, `p.x0`",
             Ty::Kernel => {
                 return Err(Self::kernel_is_not_a_value(
@@ -428,7 +479,7 @@ impl<'a> FnAnalyzer<'a> {
                     "the operand of `as f32`, which converts a `usize`",
                 ));
             }
-            Ty::F32 | Ty::Usize => "it is a value already, and needs no conversion",
+            Ty::F32 | Ty::U32 | Ty::Usize => "it is a value already, and needs no conversion",
         };
         Err(syn::Error::new(
             cast.operand.span(),
@@ -454,11 +505,28 @@ impl<'a> FnAnalyzer<'a> {
             | BinaryOp::Ge
             | BinaryOp::Eq
             | BinaryOp::Ne => (Ty::F32, Ty::Bool, "a comparison takes `f32`s"),
-            BinaryOp::BitAnd | BinaryOp::BitOr => (
-                Ty::Bool,
-                Ty::Bool,
-                "`&` and `|` combine `bool`s; a comparison gives one",
-            ),
+            BinaryOp::Shl => {
+                self.expect(&binary.lhs, Ty::U32, "shift a u32 word")?;
+                if let Expr::Literal(lit) = &*binary.rhs
+                    && lit.usize_value()? < 32
+                {
+                    return Ok(Ty::U32);
+                }
+                return Err(syn::Error::new(
+                    binary.rhs.span(),
+                    "a shift requires an integer literal in 0..32",
+                ));
+            }
+            BinaryOp::BitAnd | BinaryOp::BitOr => {
+                let ty = self.type_of(&binary.lhs)?;
+                if !matches!(ty, Ty::Bool | Ty::U32) {
+                    return Err(syn::Error::new(
+                        binary.lhs.span(),
+                        "`&` and `|` combine `bool`s or `u32`s",
+                    ));
+                }
+                return self.expect(&binary.rhs, ty, "combine two masks or two words");
+            }
         };
         self.expect(&binary.lhs, want, what)?;
         self.expect(&binary.rhs, want, what)?;
@@ -473,14 +541,14 @@ impl<'a> FnAnalyzer<'a> {
     /// follows the flow, lets it. After the `if`, a kernel either arm moved
     /// is moved — rustc's "maybe moved", which it refuses to use (E0382).
     /// The language has no loop, so that join is the whole of the rule.
-    fn type_of_if(&mut self, choice: &IfExpr) -> syn::Result<Ty> {
+    fn type_of_if(&mut self, choice: &IfExpr, expected: Option<Ty>) -> syn::Result<Ty> {
         self.expect(
             &choice.cond,
             Ty::Bool,
             "the condition of an `if` is a `bool`; a comparison gives one",
         )?;
         let before_the_arms = self.moved.clone();
-        let then = self.type_of_block(&choice.then_branch)?;
+        let then = self.type_of_block(&choice.then_branch, expected)?;
         if then == Ty::Kernel {
             return Err(Self::kernel_is_not_a_value(
                 choice.then_branch.span,
@@ -538,6 +606,9 @@ impl<'a> FnAnalyzer<'a> {
             if symbol.ty == Ty::Usize {
                 return Err(a_count_is_not_a_value(ident));
             }
+            if let SymbolKind::Literal(i) = symbol.kind {
+                return self.constrain_literal(i, Ty::F32);
+            }
             return Ok(symbol.ty);
         }
         if self.items.fns.contains_key(&name) {
@@ -594,12 +665,18 @@ impl<'a> FnAnalyzer<'a> {
         };
         let field = self.type_of(&call.receiver)?;
         match field {
-            Ty::F32 | Ty::Bool => {}
+            Ty::F32 | Ty::U32 | Ty::Bool => {}
             Ty::Usize => unreachable!("a count is refused when named in a value position"),
             Ty::Kernel => {
                 return Err(syn::Error::new(
                     call.name.span(),
                     "a kernel is observed by applying it: `k(x, y)` is `k` at `(x, y)`, which is what `k.at(x, y)` would mean",
+                ));
+            }
+            Ty::Field(_) => {
+                return Err(syn::Error::new(
+                    call.name.span(),
+                    "sample the scalar coordinates before composing the field",
                 ));
             }
             Ty::Record(record) => return Err(self.record_is_not_a_value(&call.receiver, record)),
@@ -614,6 +691,10 @@ impl<'a> FnAnalyzer<'a> {
     fn check_op_method(&mut self, op: OpKind, call: &MethodCallExpr) -> syn::Result<Ty> {
         let method_name = &call.name;
         match method_typing(op) {
+            MethodTyping::Truncate => {
+                self.expect(&call.receiver, Ty::F32, "trunc_to_int takes an f32")?;
+                Ok(Ty::U32)
+            }
             MethodTyping::Arithmetic => {
                 self.all_f32(call, &format!("`.{method_name}` takes `f32`s"))
             }
@@ -744,6 +825,10 @@ impl<'a> FnAnalyzer<'a> {
     /// path, not after it was moved on that path, and not from inside a
     /// fold's body, a closure `.map` calls again (E0507).
     fn pass_a_kernel(&mut self, arg: &Expr, what: &str) -> syn::Result<()> {
+        if let Expr::Literal(lit) = arg {
+            lit.f32_value()?;
+            return Ok(());
+        }
         let found = self.type_of(arg)?;
         if found != Ty::Kernel {
             return Err(syn::Error::new(
@@ -848,16 +933,20 @@ impl<'a> FnAnalyzer<'a> {
     }
 
     /// Analyze a block expression in a scope of its own.
-    fn type_of_block(&mut self, block: &BlockExpr) -> syn::Result<Ty> {
+    fn type_of_block(&mut self, block: &BlockExpr, expected: Option<Ty>) -> syn::Result<Ty> {
         self.symbols.push_scope();
-        let analyzed = self.type_of_block_contents(block);
+        let analyzed = self.type_of_block_contents(block, expected);
         self.symbols.pop_scope();
         analyzed
     }
 
     /// A block's statements in order, then its value, in the scope
     /// [`Self::type_of_block`] opened.
-    fn type_of_block_contents(&mut self, block: &BlockExpr) -> syn::Result<Ty> {
+    fn type_of_block_contents(
+        &mut self,
+        block: &BlockExpr,
+        expected: Option<Ty>,
+    ) -> syn::Result<Ty> {
         for stmt in &block.stmts {
             match stmt {
                 Stmt::Let(lets) => self.analyze_let(lets)?,
@@ -868,12 +957,15 @@ impl<'a> FnAnalyzer<'a> {
                     Ty::Kernel => {
                         return Err(Self::kernel_is_not_a_value(expr.span(), "a statement"));
                     }
-                    Ty::F32 | Ty::Bool | Ty::Usize => {}
+                    Ty::Field(_) | Ty::F32 | Ty::U32 | Ty::Bool | Ty::Usize => {}
                 },
             }
         }
         match &block.expr {
-            Some(expr) => self.type_of(expr),
+            Some(expr) => match expected {
+                Some(ty) => self.expect(expr, ty, "the block result must match its expected type"),
+                None => self.type_of(expr),
+            },
             None => Err(syn::Error::new(
                 block.span,
                 "a block with no final expression has no value\n\
@@ -891,16 +983,25 @@ impl<'a> FnAnalyzer<'a> {
     fn analyze_let(&mut self, lets: &[LetStmt]) -> syn::Result<()> {
         let mut found = Vec::with_capacity(lets.len());
         for let_stmt in lets {
-            found.push(self.let_type(let_stmt)?);
+            if let (None, Expr::Literal(lit), Some((_, Ty::Field(_) | Ty::U32))) =
+                (&let_stmt.ty, &let_stmt.init, self.declared)
+            {
+                let index = self.literals.len();
+                self.refuse_shadowing_an_item(&let_stmt.name, "`let`")?;
+                self.literals.push((lit.clone(), Default::default()));
+                found.push(Symbol {
+                    kind: SymbolKind::Literal(index),
+                    ty: Ty::F32,
+                });
+                continue;
+            }
+            found.push(Symbol {
+                kind: SymbolKind::Local,
+                ty: self.let_type(let_stmt)?,
+            });
         }
-        for (let_stmt, ty) in lets.iter().zip(found) {
-            self.symbols.bind(
-                Name::of(&let_stmt.name),
-                Symbol {
-                    kind: SymbolKind::Local,
-                    ty,
-                },
-            );
+        for (let_stmt, symbol) in lets.iter().zip(found) {
+            self.symbols.bind(Name::of(&let_stmt.name), symbol);
         }
         Ok(())
     }
@@ -937,7 +1038,7 @@ impl<'a> FnAnalyzer<'a> {
             }
             Some(annotation) => {
                 let want = match self.items.declared(annotation) {
-                    Some(record @ Ty::Record(_)) => record,
+                    Some(record @ (Ty::Record(_) | Ty::Field(_))) => record,
                     _ => Ty::of_a_value(annotation, "a `let` in a kernel body is")?,
                 };
                 self.expect(
@@ -959,6 +1060,37 @@ impl<'a> FnAnalyzer<'a> {
     /// through here, so a type error reads the same everywhere. A record is
     /// accepted only by name ([`Self::require_named_record`]).
     fn expect(&mut self, expr: &Expr, want: Ty, what: &str) -> syn::Result<Ty> {
+        if matches!(want, Ty::Field(_) | Ty::U32) {
+            match expr {
+                Expr::Ident(name) => {
+                    if let Some(Symbol {
+                        kind: SymbolKind::Literal(i),
+                        ..
+                    }) = self.symbols.lookup(&Name::of(name))
+                    {
+                        self.constrain_literal(*i, want)?;
+                    }
+                }
+                Expr::Literal(lit) => return self.lift_literal(lit, want),
+                Expr::Binary(b)
+                    if want == Ty::U32 && matches!(b.op, BinaryOp::BitOr | BinaryOp::BitAnd) =>
+                {
+                    self.expect(&b.lhs, want, what)?;
+                    return self.expect(&b.rhs, want, what);
+                }
+                Expr::Paren(inner) => return self.expect(inner, want, what),
+                Expr::Block(block) => return self.type_of_block(block, Some(want)),
+                Expr::If(choice) => return self.type_of_if(choice, Some(want)),
+                Expr::MethodCall(call) if call.method == Method::Op(OpKind::If) => {
+                    self.expect(&call.receiver, Ty::Bool, "selection requires a mask")?;
+                    for arg in &call.args {
+                        self.expect(arg, want, what)?;
+                    }
+                    return Ok(want);
+                }
+                _ => {}
+            }
+        }
         let found = self.type_of(expr)?;
         if found == want {
             if matches!(want, Ty::Record(_)) {

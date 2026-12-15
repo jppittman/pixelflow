@@ -120,7 +120,6 @@ pub(crate) trait ExprBuilderExt {
     fn push_uniform(&mut self, uni: UniformId) -> Id;
     fn push_unary(&mut self, op: OpKind, child: Id) -> Id;
     fn push_binary(&mut self, op: OpKind, a: Id, b: Id) -> Id;
-    fn push_ternary(&mut self, op: OpKind, a: Id, b: Id, c: Id) -> Id;
     fn push_nary(&mut self, op: OpKind, children: &[Id]) -> Id;
     fn push_reduce(&mut self, header: FoldHeader, children: &[Id]) -> Id;
     fn push_ref(&mut self, key: KernelKey) -> Id;
@@ -170,11 +169,6 @@ impl ExprBuilderExt for Builder<ExprData> {
     #[inline]
     fn push_binary(&mut self, op: OpKind, a: Id, b: Id) -> Id {
         self.push_unique(ExprData::Op(op), &[a, b])
-    }
-
-    #[inline]
-    fn push_ternary(&mut self, op: OpKind, a: Id, b: Id, c: Id) -> Id {
-        self.push_unique(ExprData::Op(op), &[a, b, c])
     }
 
     #[inline]
@@ -554,7 +548,12 @@ pub(crate) fn splice(
     donor_env: &Environment,
 ) -> Id {
     let mut table = root.dag().side_table(None);
-    let mut buf_map: Vec<Option<BufferId>> = alloc::vec![None; donor_env.buffers.len()];
+    // A named sampler can read a slot without an explicit Buffer node.
+    let buf_map: Vec<_> = donor_env
+        .buffers
+        .iter()
+        .map(|&d| env.slot_for_buffer(d))
+        .collect();
     let uni_map: Vec<UniformId> = donor_env
         .uniforms
         .iter()
@@ -569,14 +568,7 @@ pub(crate) fn splice(
         if expanded {
             let data = match *node {
                 ExprData::Buffer(b) => {
-                    let slot = match buf_map[b.0 as usize] {
-                        Some(s) => s,
-                        None => {
-                            let s = env.slot_for_buffer(donor_env.buffers[b.0 as usize]);
-                            buf_map[b.0 as usize] = Some(s);
-                            s
-                        }
-                    };
+                    let slot = buf_map[b.0 as usize];
                     ExprData::Buffer(slot)
                 }
                 ExprData::Uniform(u) => ExprData::Uniform(uni_map[u.0 as usize]),

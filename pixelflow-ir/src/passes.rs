@@ -1974,7 +1974,7 @@ impl Optimize for LowerDwrt {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod ref_expansion_tests {
     use super::*;
     use crate::kernel::Kernel;

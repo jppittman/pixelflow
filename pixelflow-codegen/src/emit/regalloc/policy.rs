@@ -57,7 +57,8 @@ impl EvictionRank {
 pub(super) type Budget = [usize; 4];
 
 /// The vector registers a loop's body keeps for itself when it carries as many
-/// as it can: a file's carry budget is its members minus this.
+/// as it can, per independent vector. Interleaving two vectors gives each
+/// its own temporaries while loop invariants are still shared.
 ///
 /// Seven is the constant the carry pricing was fitted with (escape-hatches,
 /// 2026-09-04 and 05, where three principled replacements lost to it): 16

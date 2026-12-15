@@ -2,6 +2,7 @@ mod connection;
 pub mod events;
 mod memory;
 pub mod platform;
+mod refresh;
 mod screen_format;
 pub mod window;
 

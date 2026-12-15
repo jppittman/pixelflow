@@ -24,9 +24,8 @@
 //! The buffer is handed out as an `Arc` snapshot — frames in flight keep
 //! whatever buffer they were built with.
 
-use crate::fonts::PIXEL_CENTER;
 use crate::fonts::ttf::Font;
-use pixelflow_core::{Kernel, Lattice};
+use pixelflow_core::Lattice;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -175,26 +174,7 @@ impl GlyphAtlas {
         }
         let baked = font
             .glyph_kernel_scaled(ch, self.tile_px as f32)
-            .map(|glyph| {
-                let n = self.tile_px as u32;
-                // This crate's shared pixel-center convention (`fonts/mod.rs`):
-                // texel (i, j) holds coverage at (i + PIXEL_CENTER, j +
-                // PIXEL_CENTER). Used to be the lattice's own origin; a
-                // contramap on the kernel now that a lattice is a pure index.
-                let centered = glyph.kernel().at(
-                    &Kernel::x().add(&Kernel::constant(PIXEL_CENTER)),
-                    &Kernel::y().add(&Kernel::constant(PIXEL_CENTER)),
-                );
-                let lattice = Lattice { extent: [n, n] };
-                // `glyph.kernel()` declares the piece table `glyph` built as
-                // a slot (S1a), so a bare `Lattice::bake` (which binds
-                // nothing itself) would panic on it — `Glyph::bake` goes
-                // through `Manifold::compile`/`bind` instead, and the table
-                // travels with `centered` itself (`Kernel::with_buffer_data`),
-                // so there is nothing to bind explicitly; a glyph with no
-                // outline declares no buffer and bakes the same way.
-                glyph.bake(&centered, lattice)
-            });
+            .map(|glyph| Lattice::frame(self.tile_px, self.tile_px).bake_pixels(&glyph.kernel()));
         let Some(baked) = baked else {
             self.slots.insert(ch, None);
             return self.blank_uv();
