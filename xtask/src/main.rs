@@ -135,10 +135,10 @@ fn find_workspace_root() -> PathBuf {
 
         if cargo_toml.exists() {
             // Check if this is the workspace root by reading Cargo.toml
-            if let Ok(contents) = fs::read_to_string(&cargo_toml) {
-                if contents.contains("[workspace]") {
-                    return current;
-                }
+            if let Ok(contents) = fs::read_to_string(&cargo_toml)
+                && contents.contains("[workspace]")
+            {
+                return current;
             }
         }
 
@@ -407,7 +407,9 @@ fn launch_stability_check(runs: u32, watch_seconds: u64) {
     }
 
     if failures > 0 {
-        eprintln!("::error::macOS launch stability check FAILED ({failures} issue(s) across {runs} launches)");
+        eprintln!(
+            "::error::macOS launch stability check FAILED ({failures} issue(s) across {runs} launches)"
+        );
         std::process::exit(1);
     }
 
@@ -656,7 +658,9 @@ impl IsaExecutionMode {
     fn scope(&self) -> &'static str {
         match self {
             Self::BuildOnly => "none",
-            Self::Smoke => "smoke: codegen+ir+core+compiler+pipeline + graphics' glyph JIT tests and closed form",
+            Self::Smoke => {
+                "smoke: codegen+ir+core+compiler+pipeline + graphics' glyph JIT tests and closed form"
+            }
             Self::BuildAndTest => "workspace",
         }
     }

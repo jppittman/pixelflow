@@ -121,10 +121,33 @@ pub struct Kernel {
     inner: Arc<KernelData>,
 }
 
+impl From<f32> for Kernel {
+    fn from(value: f32) -> Self {
+        Self::constant(value)
+    }
+}
+
+impl From<&Kernel> for Kernel {
+    fn from(field: &Kernel) -> Self {
+        field.clone()
+    }
+}
+
+/// Shape-independent identity and slot order of a linked kernel.
+#[cfg(feature = "std")]
+pub struct LinkSignature {
+    /// Expanded graph bytes and the declarations in their ABI order.
+    pub expanded: crate::key::Canonical,
+    /// Call boundaries that can change extraction even for identical expansions.
+    pub composition: Option<Vec<u8>>,
+}
+
 struct KernelData {
+    #[cfg(feature = "std")]
+    signature: std::sync::OnceLock<alloc::boxed::Box<LinkSignature>>,
     rooted: Rooted<ExprData>,
     env: Environment,
-    legacy: (ExprArena, ExprId),
+    legacy: ArenaForm,
     /// Tabulations this kernel carries, by the [`BufferIdentity`] each was
     /// seeded under — the data travelling with the value, so a consumer
     /// never carries a binding beside the kernel that needs it
@@ -134,6 +157,49 @@ struct KernelData {
     /// merges two of these by cloning the `Arc` — a refcount bump, never a
     /// deep copy.
     buffers: BTreeMap<BufferIdentity, Arc<[f32]>>,
+}
+
+/// The `(ExprArena, ExprId)` form of a kernel, for [`Kernel::parts`].
+///
+/// Composition builds a kernel's DAG only; the arena is a second spelling of
+/// the same term that only `parts`' readers want, so it is built on the first
+/// demand rather than at every combinator — a scene composed a node at a time
+/// was converting its whole graph once per node. Building on demand through
+/// `&self` needs a lock, which `core` lacks, so a `no_std` build has no cell
+/// and builds the arena with the kernel, as every build once did.
+#[cfg(feature = "std")]
+struct ArenaForm(std::sync::OnceLock<(ExprArena, ExprId)>);
+#[cfg(not(feature = "std"))]
+struct ArenaForm((ExprArena, ExprId));
+
+#[cfg(feature = "std")]
+impl ArenaForm {
+    fn pending(_rooted: &Rooted<ExprData>, _env: &Environment) -> Self {
+        Self(std::sync::OnceLock::new())
+    }
+
+    fn built(arena: ExprArena, root: ExprId) -> Self {
+        Self(std::sync::OnceLock::from((arena, root)))
+    }
+
+    fn get(&self, rooted: &Rooted<ExprData>, env: &Environment) -> &(ExprArena, ExprId) {
+        self.0.get_or_init(|| to_arena(rooted.entry(), env))
+    }
+}
+
+#[cfg(not(feature = "std"))]
+impl ArenaForm {
+    fn pending(rooted: &Rooted<ExprData>, env: &Environment) -> Self {
+        Self(to_arena(rooted.entry(), env))
+    }
+
+    fn built(arena: ExprArena, root: ExprId) -> Self {
+        Self((arena, root))
+    }
+
+    fn get(&self, _rooted: &Rooted<ExprData>, _env: &Environment) -> &(ExprArena, ExprId) {
+        &self.0
+    }
 }
 
 /// Merge `other`'s tabulations into `base`. An identity new to `base` is
@@ -250,9 +316,11 @@ impl Kernel {
         env: Environment,
         buffers: BTreeMap<BufferIdentity, Arc<[f32]>>,
     ) -> Self {
-        let legacy = to_arena(rooted.entry(), &env);
+        let legacy = ArenaForm::pending(&rooted, &env);
         Self {
             inner: Arc::new(KernelData {
+                #[cfg(feature = "std")]
+                signature: std::sync::OnceLock::new(),
                 rooted,
                 env,
                 legacy,
@@ -398,9 +466,11 @@ impl Kernel {
         let (rooted, env) = from_arena(&arena, root);
         Self {
             inner: Arc::new(KernelData {
+                #[cfg(feature = "std")]
+                signature: std::sync::OnceLock::new(),
                 rooted,
                 env,
-                legacy: (arena, root),
+                legacy: ArenaForm::built(arena, root),
                 buffers,
             }),
         }
@@ -465,6 +535,12 @@ impl Kernel {
     pub fn sub(&self, rhs: &Kernel) -> Self {
         self.combine(rhs, OpKind::Sub)
     }
+    /// Fused multiply-add of this field, a multiplier and an addend.
+    #[must_use]
+    pub fn mul_add(&self, multiplier: &Kernel, addend: &Kernel) -> Self {
+        self.combine3(multiplier, addend, OpKind::MulAdd)
+    }
+
     /// `self * rhs`.
     #[must_use]
     pub fn mul(&self, rhs: &Kernel) -> Self {
@@ -666,8 +742,8 @@ impl Kernel {
     /// Lowers to [`OpKind::If`]. The method keeps its name until Phase B of
     /// docs/language/2026-09-25-the-language-is-kernel.md renames it `if`.
     #[must_use]
-    pub fn select(&self, if_true: &Kernel, if_false: &Kernel) -> Self {
-        self.combine3(if_true, if_false, OpKind::If)
+    pub fn select(&self, if_true: impl Into<Kernel>, if_false: impl Into<Kernel>) -> Self {
+        self.combine3(&if_true.into(), &if_false.into(), OpKind::If)
     }
     /// `clamp(self, lo, hi)` = `min(max(self, lo), hi)`.
     ///
@@ -985,15 +1061,140 @@ impl Kernel {
         Self::over(Monoid::ALL, 0..extent, body)
     }
 
+    /// Repeat the field along X using an ordinary coordinate substitution.
+    #[must_use]
+    pub fn periodic_x(&self, period: f32) -> Self {
+        assert!(period.is_finite() && period > 0., "invalid X period");
+        let p = Self::constant(period);
+        let x = Self::x();
+        self.at(x.sub(&x.div(&p).floor().mul(&p)), Self::y())
+    }
+
+    /// Prove a common X period by cutting the DAG at explicit modulo warps.
+    /// An unwrapped X or an opaque identity reference invalidates the proof.
+    #[must_use]
+    pub fn x_period(&self) -> Option<f32> {
+        self.x_wrap().map(|(period, _)| period)
+    }
+
+    /// The field restricted to its first cycle, paired with its X period.
+    /// Once the caller wraps indices in integer space, a second floating
+    /// remainder can round the last sample onto the next cycle.
+    #[must_use]
+    pub fn x_cycle(&self) -> Option<(f32, Self)> {
+        let (period, wrap) = self.x_wrap()?;
+        let (source, root) = self.parts();
+        let mut arena = ExprArena::new();
+        let x = arena.push_var(0);
+        let root = arena.splice_replacing(source, root, &[(wrap, x)]);
+        Some((period, Self::adopt(arena, root, self.inner.buffers.clone())))
+    }
+
+    fn x_wrap(&self) -> Option<(f32, ExprId)> {
+        use crate::arena::ExprNode::*;
+        let (arena, root) = self.parts();
+        let wrapped = |id| {
+            let Binary(OpKind::Sub, x, product) = arena.node(id) else {
+                return None;
+            };
+            let Var(0) = arena.node(x) else { return None };
+            let Binary(OpKind::Mul, floor, p) = arena.node(product) else {
+                return None;
+            };
+            let Unary(OpKind::Floor, quotient) = arena.node(floor) else {
+                return None;
+            };
+            let Binary(OpKind::Div, numerator, denominator) = arena.node(quotient) else {
+                return None;
+            };
+            let Const(Lit::Real(period)) = arena.node(p) else {
+                return None;
+            };
+            (numerator == x && denominator == p && period.is_finite() && period > 0.)
+                .then_some(period)
+        };
+        let mut period = None;
+        let mut pending = alloc::vec![root];
+        let mut seen = alloc::collections::BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if let Some(p) = wrapped(id) {
+                if period.replace((p, id)).is_some_and(|old| old != (p, id)) {
+                    return None;
+                }
+                continue;
+            }
+            if matches!(arena.node(id), Var(0) | Ref(_)) {
+                return None;
+            }
+            pending.extend(arena.children(id));
+        }
+        period
+    }
+
     /// Sample `self` at warped coordinates — contramap / `.at()`. Each of
     /// `cx`, `cy` is itself a kernel of the outer coordinates; the inner's
     /// `X`/`Y` are substituted by them.
     ///
+    /// In a std build a closed receiver stays a named application until
+    /// extraction. A free fold index must remain visible to its binder.
     /// Two coordinates, because a lattice has two axes. A scalar that was a
     /// third or fourth coordinate is a [`Uniform`], and it needs no
     /// substitution: it is already the same value everywhere.
     #[must_use]
-    pub fn at(&self, cx: &Kernel, cy: &Kernel) -> Self {
+    pub fn at(&self, cx: impl Into<Kernel>, cy: impl Into<Kernel>) -> Self {
+        let (cx, cy) = (&cx.into(), &cy.into());
+        #[cfg(feature = "std")]
+        {
+            use crate::arena::ExprNode;
+            let (a, r) = self.parts();
+            let identity =
+                matches!(*cx.root(), ExprData::Var(0)) && matches!(*cy.root(), ExprData::Var(1));
+            if identity
+                || matches!(
+                    a.node(r),
+                    ExprNode::Ref(_) | ExprNode::Const(_) | ExprNode::Var(_) | ExprNode::Uniform(_)
+                )
+            {
+                return self.substitute_at(cx, cy);
+            }
+            // A warp must enter Dwrt before differentiation and expose
+            // fold binders before an enclosing fold chooses its index.
+            if a.free_index(r).is_some()
+                || a.nodes().any(|(_, n)| {
+                    matches!(
+                        n,
+                        ExprNode::Reduce { .. } | ExprNode::Binary(OpKind::Dwrt, ..)
+                    )
+                })
+            {
+                return self.substitute_at(cx, cy);
+            }
+            // Preserve both sides of a composition unless the two warps
+            // cancel, in which case the original name is canonical.
+            if matches!(a.node(r), ExprNode::Apply(..)) {
+                let composed = self.substitute_at(cx, cy);
+                if matches!(*composed.root(), ExprData::Ref(_)) {
+                    return composed;
+                }
+            }
+            // The application owns its table data. The process-wide
+            // store needs only the code and binding identities.
+            let code = if self.inner.buffers.is_empty() {
+                self.clone()
+            } else {
+                Self::adopt(a.clone(), r, BTreeMap::new())
+            };
+            let key = crate::store::KernelStore::intern(&code);
+            self.reference(key).substitute_at(cx, cy)
+        }
+        #[cfg(not(feature = "std"))]
+        self.substitute_at(cx, cy)
+    }
+
+    fn substitute_at(&self, cx: &Kernel, cy: &Kernel) -> Self {
         // A warp substitutes the receiver's *coordinate* variables. A `Ref`
         // has none to rewrite — only a name — so the substitution carries
         // it through the warp as an `Apply` of that name, which denotes the
@@ -1054,7 +1255,27 @@ impl Kernel {
     /// of the composition surface; consumers use the methods above.
     #[must_use]
     pub fn parts(&self) -> (&ExprArena, ExprId) {
-        (&self.inner.legacy.0, self.inner.legacy.1)
+        let data = &*self.inner;
+        let (arena, root) = data.legacy.get(&data.rooted, &data.env);
+        (arena, *root)
+    }
+
+    /// The link depends only on the immutable term and its named bodies.
+    /// Share it across clones, lattice extents and compilation targets.
+    #[cfg(feature = "std")]
+    #[must_use]
+    pub fn link_signature(&self) -> &LinkSignature {
+        self.inner.signature.get_or_init(|| {
+            let (arena, root) = self.parts();
+            let linked = arena.names_a_kernel().then(|| self.linked_parts());
+            let (body, entry) = linked.as_ref().map_or((arena, root), |(a, r)| (a, *r));
+            alloc::boxed::Box::new(LinkSignature {
+                expanded: crate::key::canonical(body, entry),
+                composition: linked
+                    .as_ref()
+                    .map(|_| crate::key::composition_key(arena, root)),
+            })
+        })
     }
 
     /// [`Kernel::parts`] with every [`Ref`](ExprData::Ref) and
@@ -1130,7 +1351,11 @@ impl Kernel {
              to name it by",
             open.unwrap_or_default(),
         );
-        let key = crate::store::KernelStore::intern(self);
+        self.reference(crate::store::KernelStore::intern(self))
+    }
+
+    #[cfg(feature = "std")]
+    fn reference(&self, key: crate::key::KernelKey) -> Self {
         let mut b = Builder::new();
         let r = b.push_ref(key);
         Self::wrap(
@@ -1310,6 +1535,21 @@ pub struct Bits {
 }
 
 impl Bits {
+    /// Construction hook for type-checked word entries emitted by kernel!.
+    /// Graft each field once, preserving shared uniforms and backing tables.
+    #[doc(hidden)]
+    pub fn build_word<const N: usize>(
+        fields: [&Kernel; N],
+        body: impl FnOnce(ExprArena, [ExprId; N]) -> (ExprArena, ExprId),
+    ) -> Self {
+        let mut builder = KernelBuilder::default();
+        let args = fields.map(|field| builder.graft(field).0);
+        let (arena, root) = body(builder.arena, args);
+        Self {
+            inner: Kernel::from_parts_carrying(arena, root, builder.tables),
+        }
+    }
+
     /// `self << bits` — a logical shift of the lane's bit pattern.
     ///
     /// The count is pushed as a `Const` operand, which the emitter folds into
@@ -1578,7 +1818,7 @@ mod tests {
             "sum"
         );
         assert!(
-            carries(&plain.at(&seeded, &Kernel::y())),
+            carries(&plain.at(&seeded, Kernel::y())),
             "at, seeded in the X contramap"
         );
         assert!(carries(&seeded.map(OpKind::Neg)), "map touches only self");
@@ -1650,10 +1890,11 @@ mod tests {
             ]
         });
         let at = k.at(
-            &Kernel::x().add(&Kernel::constant(1.0)),
-            &Kernel::y().mul(&Kernel::y()),
+            Kernel::x().add(&Kernel::constant(1.0)),
+            Kernel::y().mul(&Kernel::y()),
         );
-        assert_eq!(key(&warped), key(&at));
+        let (a, r) = at.linked_parts();
+        assert_eq!(key(&warped), crate::key::canonical(&a, r));
     }
 
     /// A derivative in the argument survives the application, to be taken
@@ -1667,8 +1908,9 @@ mod tests {
             let two = a.push_const(2.0);
             [a.push_binary(OpKind::Mul, x, two), y]
         });
-        let at = k.at(&Kernel::x().mul(&Kernel::constant(2.0)), &Kernel::y());
-        assert_eq!(key(&warped), key(&at));
+        let at = k.at(Kernel::x().mul(&Kernel::constant(2.0)), Kernel::y());
+        let (a, r) = at.linked_parts();
+        assert_eq!(key(&warped), crate::key::canonical(&a, r));
         let (arena, root) = warped.parts();
         assert!(
             arena
@@ -1755,14 +1997,14 @@ mod tests {
     fn at_names_the_composite_and_expansion_agrees_with_inlining() {
         let body = Kernel::x().mul(&Kernel::constant(3.0)).add(&Kernel::y());
         let (cx, cy) = (Kernel::y().add(&Kernel::constant(1.0)), Kernel::x());
-        let named = body.by_ref().at(&cx, &cy);
+        let named = body.at(&cx, &cy);
         let (arena, root) = named.parts();
         assert!(
             matches!(arena.node(root), ExprNode::Apply(key, ..) if key == crate::store::KernelStore::intern(&body)),
             "{}",
             arena.display(root)
         );
-        let inlined = body.at(&cx, &cy);
+        let inlined = body.substitute_at(&cx, &cy);
         let (want, want_root) = inlined.parts();
         let (got, got_root) = named.linked_parts();
         assert!(
@@ -1771,6 +2013,25 @@ mod tests {
             got.display(got_root),
             want.display(want_root)
         );
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn clones_share_link_work_but_distinct_bindings_keep_their_slots() {
+        let field = || {
+            let body = Uniform::new(1.0).kernel().mul(&Kernel::x());
+            body.at(Kernel::y(), Kernel::x())
+        };
+        let first = field();
+        let second = field();
+        let link = first.link_signature();
+        assert!(core::ptr::eq(link, first.clone().link_signature()));
+        assert!(link.composition.is_some());
+        let (arena, root) = first.linked_parts();
+        assert_eq!(link.expanded, crate::key::canonical(&arena, root));
+        let other = second.link_signature();
+        assert_eq!(link.expanded.key, other.expanded.key);
+        assert_ne!(link.expanded.uniforms, other.expanded.uniforms);
     }
 
     /// Warps compose: a warp of an `Apply` is an `Apply` at the composed
@@ -1787,7 +2048,9 @@ mod tests {
             .at(&second.0, &second.1);
         let (arena, root) = named.parts();
         assert!(matches!(arena.node(root), ExprNode::Apply(..)));
-        let inlined = body.at(&first.0, &first.1).at(&second.0, &second.1);
+        let inlined = body
+            .substitute_at(&first.0, &first.1)
+            .substitute_at(&second.0, &second.1);
         let (want, want_root) = inlined.parts();
         let (got, got_root) = named.linked_parts();
         assert!(got.subtree_eq(got_root, want, want_root));
@@ -1798,7 +2061,7 @@ mod tests {
     #[test]
     fn the_identity_warp_is_the_reference() {
         let named = Kernel::x().add(&Kernel::y()).by_ref();
-        let same = named.at(&Kernel::x(), &Kernel::y());
+        let same = named.at(Kernel::x(), Kernel::y());
         let (arena, root) = same.parts();
         assert!(matches!(arena.node(root), ExprNode::Ref(_)));
     }
@@ -1809,7 +2072,7 @@ mod tests {
     #[test]
     fn warps_composing_to_the_identity_are_the_reference() {
         let named = Kernel::x().sub(&Kernel::y()).by_ref();
-        let swap = |k: &Kernel| k.at(&Kernel::y(), &Kernel::x());
+        let swap = |k: &Kernel| k.at(Kernel::y(), Kernel::x());
         let once = swap(&named);
         let (arena, root) = once.parts();
         assert!(matches!(arena.node(root), ExprNode::Apply(..)));
@@ -1831,7 +2094,7 @@ mod tests {
         let term = body.by_ref().add(&Kernel::x());
         let (cx, cy) = (Kernel::y(), Kernel::x());
         let warped = term.at(&cx, &cy);
-        let inlined = body.add(&Kernel::x()).at(&cx, &cy);
+        let inlined = body.add(&Kernel::x()).substitute_at(&cx, &cy);
         let (want, want_root) = inlined.parts();
         let (got, got_root) = warped.linked_parts();
         assert!(got.subtree_eq(got_root, want, want_root));
@@ -2190,5 +2453,28 @@ mod tests {
         );
         let (arena, root) = k.parts();
         assert_eq!(arena.known_range(root).expect("literals").range(), 0..3);
+    }
+
+    /// Composition builds the DAG and nothing else: the arena form is built
+    /// the first time `parts` is asked for it, and once. A combinator that
+    /// built it eagerly made a scene composed a node at a time convert its
+    /// whole graph per node: 10.8 s of a 15.9 s scene build.
+    #[cfg(feature = "std")]
+    #[test]
+    fn composing_does_not_build_the_arena_form() {
+        let leaf = Kernel::x().mul(&Kernel::y());
+        let composed = leaf.add(&Kernel::constant(1.0)).sqrt().select(&leaf, 0.0);
+        for k in [&leaf, &composed] {
+            assert!(
+                k.inner.legacy.0.get().is_none(),
+                "composition built the arena form"
+            );
+        }
+        let first: *const ExprArena = composed.parts().0;
+        assert!(composed.inner.legacy.0.get().is_some());
+        assert!(
+            core::ptr::eq(first, composed.parts().0),
+            "the arena form is built once"
+        );
     }
 }

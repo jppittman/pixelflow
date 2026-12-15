@@ -13,7 +13,7 @@
 //! logic that is interleaved with the mediator's handles.
 
 use crate::display::messages::{Window, WindowMeta};
-use crate::platform::PlatformPixel;
+use crate::platform::{PlatformMemory, PlatformPixel};
 use actor_scheduler::mealy::Credit;
 use pixelflow_graphics::render::renderer::{RenderRequest, RenderResponse};
 use std::time::Duration;
@@ -33,7 +33,7 @@ pub enum Step {
     /// Ask the driver for the buffer (Management lane; carries nothing).
     RequestWindow,
     /// Send this to the renderer. Carries the buffer, so losing it strands the display.
-    Render(RenderRequest<PlatformPixel, WindowMeta>),
+    Render(RenderRequest<PlatformPixel, WindowMeta, PlatformMemory>),
 }
 
 /// The outcome of a completed render.
@@ -78,7 +78,7 @@ pub struct RenderCoordinator {
     /// Not deletable in favour of a droppable port: a full ring discards the *newest* message,
     /// while keep-latest needs the *oldest* gone. If the app's last state change were the dropped
     /// one, a stale surface would sit on screen indefinitely.
-    pending_scene: Option<Scene>,
+    pending_scene: Option<(Option<crate::display::messages::Generation>, Scene)>,
 }
 
 impl Default for RenderCoordinator {
@@ -109,9 +109,27 @@ impl RenderCoordinator {
         self.window.is_some()
     }
 
+    /// A held loan from a retired pool cannot serve the new drawable.
+    pub fn resized(&mut self, extent: [u32; 2]) -> Step {
+        log::debug!("Retiring held frame on resize to {extent:?}");
+        self.window = None;
+        if matches!(self.pending_scene, Some((Some(_), _))) {
+            self.pending_scene = None;
+        }
+        self.advance()
+    }
+
     /// The app produced a new kernel. Keep-latest: it replaces any frame not yet started.
     pub fn submit(&mut self, scene: Scene) -> Step {
-        self.pending_scene = Some(scene);
+        self.submit_for(None, scene)
+    }
+
+    pub(crate) fn submit_for(
+        &mut self,
+        generation: Option<crate::display::messages::Generation>,
+        scene: Scene,
+    ) -> Step {
+        self.pending_scene = Some((generation, scene));
         self.advance()
     }
 
@@ -126,7 +144,10 @@ impl RenderCoordinator {
     ///
     /// `render_time` is `None` when the renderer was paused and handed the buffer back
     /// undrawn; the buffer's return is unconditional, its having been drawn into is not.
-    pub fn completed(&mut self, response: RenderResponse<PlatformPixel, WindowMeta>) -> Completed {
+    pub fn completed(
+        &mut self,
+        response: RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>,
+    ) -> Completed {
         // The render is over, so the edge's one credit is free again.
         self.render_credit.release();
 
@@ -211,6 +232,35 @@ impl RenderCoordinator {
             return Step::Idle;
         };
 
+        if let Some((Some(generation), _)) = &self.pending_scene {
+            if window.generation < *generation {
+                // A paused renderer can return a loan from a retired pool.
+                return self.advance();
+            }
+            if window.generation > *generation {
+                log::debug!("Retiring scene for generation {generation}");
+                self.pending_scene = None;
+                self.hold(window);
+                return Step::Idle;
+            }
+        }
+
+        // The app and driver race during resize. Keep the loan for the next
+        // scene, or until the driver reports that its pool was replaced.
+        #[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: resize guard
+        if let Some((_, Scene::Metal(scene))) = &self.pending_scene {
+            let size = [window.frame.width, window.frame.height];
+            if scene.extent().map(|n| n as usize) != size {
+                log::warn!(
+                    "Discarding Metal scene {:?} incompatible with frame {size:?}",
+                    scene.extent()
+                );
+                self.pending_scene = None;
+                self.hold(window);
+                return Step::Idle;
+            }
+        }
+
         // Take the edge's single credit *before* taking the window apart — a refusal has to hand
         // both halves back intact.
         //
@@ -224,7 +274,7 @@ impl RenderCoordinator {
             return Step::Idle;
         }
 
-        let scene = self
+        let (_, scene) = self
             .pending_scene
             .take()
             .expect("pending_scene checked Some above");
@@ -241,7 +291,7 @@ impl RenderCoordinator {
 /// mean recompiling its program every frame. (The HiDPI wrapper this function
 /// used to apply belonged to the per-batch `Scene::Surface` lane, which S4a
 /// deleted; `surface_scene_hidpi_warp.rs` went with it.)
-fn bind(scene: Scene, window: Window) -> RenderRequest<PlatformPixel, WindowMeta> {
+fn bind(scene: Scene, window: Window) -> RenderRequest<PlatformPixel, WindowMeta, PlatformMemory> {
     let (frame, meta) = window.tear();
     assert!(
         frame.width > 0 && frame.height > 0,
@@ -264,11 +314,15 @@ mod tests {
     use super::*;
     use crate::api::public::WindowId;
     use crate::display::messages::Surface;
-    use crate::display::window_keeper::WindowKeeper;
+    use crate::display::window_keeper::{WindowKeeper, frame_at};
+
+    /// Frames per window, as both platforms choose today: what these tests pin must hold with
+    /// a spare frame in the pool, the way production runs.
+    const FRAMES: usize = 2;
     use pixelflow_core::Kernel;
+    use pixelflow_graphics::render::Frame;
     use pixelflow_graphics::render::renderer::RenderResponse;
     use pixelflow_graphics::render::scene::compile_platform_packed;
-    use pixelflow_graphics::render::Frame;
 
     /// The lattice the fixture scenes are compiled for, and the size of every
     /// window the 1:1 tests grant.
@@ -295,15 +349,16 @@ mod tests {
 
     /// A keeper holding one buffer at the given logical size, sampled 1:1.
     fn keeper_at(logical: (u32, u32), frame: (u32, u32), scale: f64) -> WindowKeeper {
-        let mut keeper = WindowKeeper::new();
-        keeper.surface_changed(Surface {
+        let mut keeper = WindowKeeper::new(FRAMES);
+        let surface = Surface {
             id: WindowId(1),
             width_px: logical.0,
             height_px: logical.1,
             frame_width: frame.0,
             frame_height: frame.1,
             scale,
-        });
+        };
+        keeper.surface_changed(surface, frame_at);
         keeper
     }
 
@@ -319,8 +374,8 @@ mod tests {
 
     /// A render that finished normally, handing the buffer back drawn.
     fn drawn(
-        request: RenderRequest<PlatformPixel, WindowMeta>,
-    ) -> RenderResponse<PlatformPixel, WindowMeta> {
+        request: RenderRequest<PlatformPixel, WindowMeta, PlatformMemory>,
+    ) -> RenderResponse<PlatformPixel, WindowMeta, PlatformMemory> {
         RenderResponse {
             frame: request.frame,
             render_time: Some(Duration::from_millis(1)),
@@ -330,8 +385,8 @@ mod tests {
 
     /// A render the renderer skipped because it was paused.
     fn skipped(
-        request: RenderRequest<PlatformPixel, WindowMeta>,
-    ) -> RenderResponse<PlatformPixel, WindowMeta> {
+        request: RenderRequest<PlatformPixel, WindowMeta, PlatformMemory>,
+    ) -> RenderResponse<PlatformPixel, WindowMeta, PlatformMemory> {
         RenderResponse {
             frame: request.frame,
             render_time: None,
@@ -339,7 +394,22 @@ mod tests {
         }
     }
 
-    fn expect_render(step: Step) -> RenderRequest<PlatformPixel, WindowMeta> {
+    #[test]
+    fn same_size_replacement_never_renders_a_late_scene() {
+        let mut coord = RenderCoordinator::new();
+        let mut window = one_to_one_window();
+        let old = window.generation;
+        window.generation = old.next();
+        assert_requests_window(coord.submit_for(Some(old), scene()));
+        coord.request_sent();
+        assert_idle(coord.resized([100, 100]));
+        assert_idle(coord.submit_for(Some(old), scene()));
+        assert_idle(coord.granted(window));
+        assert!(coord.holds_buffer());
+        let _request = expect_render(coord.submit_for(Some(old.next()), scene()));
+    }
+
+    fn expect_render(step: Step) -> RenderRequest<PlatformPixel, WindowMeta, PlatformMemory> {
         match step {
             Step::Render(request) => request,
             Step::RequestWindow => panic!("expected a render, got a window request"),
@@ -411,6 +481,36 @@ mod tests {
             !coord.holds_buffer(),
             "the buffer left with the render request"
         );
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    mod metal_tests {
+        use super::*;
+        #[test]
+        fn metal_resize_keeps_the_loan_until_a_matching_scene_or_pool_replacement() {
+            use pixelflow_graphics::render::scene::{SceneLattice, SceneProgram};
+            let color = pixelflow_graphics::scene3d::Rgba::from([
+                Kernel::x(),
+                Kernel::y(),
+                Kernel::constant(0.),
+                Kernel::constant(1.),
+            ]);
+            let mut small = pixelflow_core::Lattice::new([50, 50])
+                .on(pixelflow_core::Metal)
+                .compile_scene(&color, [])
+                .expect("compile test scene");
+            let mut coord = RenderCoordinator::new();
+            assert_requests_window(coord.submit(small.bind([])));
+            coord.request_sent();
+            assert_idle(coord.granted(one_to_one_window()));
+            assert!(coord.holds_buffer());
+            assert_idle(coord.resized([50, 50]));
+            assert!(!coord.holds_buffer());
+            assert_requests_window(coord.submit(small.bind([])));
+            coord.request_sent();
+            assert_idle(coord.granted(one_to_one_window()));
+            let _request = expect_render(coord.submit(scene()));
+        }
     }
 
     /// The one-outstanding-render bound. A second scene arriving mid-render must not start

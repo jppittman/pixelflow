@@ -46,7 +46,7 @@
 //! quadrature have since been deleted from the IR and the e-graph: there is
 //! nothing left to write a glyph with but its formula.
 //!
-//! `τ` is [`Rise::monotone_root`], the one definition.
+//! `τ` is `Rise::monotone_root`, the one definition.
 //! Each control-polygon step is floored at `0` in the kernel — the
 //! certificate that makes the arc rise for *any* number a table holds, so
 //! the closed form's case analysis holds whatever the row. The host's split
@@ -125,14 +125,14 @@ const PIXEL_HALF: f32 = 0.5;
 /// point").
 const ONE_THIRD: f32 = 1.0 / 3.0;
 
-/// What [`Rise::monotone_root`] floors its radicand at: `√max(r, 0)`.
+/// What `Rise::monotone_root` floors its radicand at: `√max(r, 0)`.
 ///
 /// Part of the root's definition, not a tunable: below zero `√` is NaN, and
 /// above it the floor would move the root wherever the radicand is small
 /// but real.
 const RADICAND_FLOOR: f32 = 0.0;
 
-/// `2⁻¹⁰⁰`: what [`Rise::monotone_root`] floors its denominator at.
+/// `2⁻¹⁰⁰`: what `Rise::monotone_root` floors its denominator at.
 ///
 /// Where the floor is active the root is not the rise's inverse, and the
 /// heights that happens at are at most the floor above the arc's start, so
@@ -200,7 +200,21 @@ impl Glyph {
     pub fn kernel(&self) -> Kernel {
         self.support
             .contains()
-            .select(&coverage(&self.area), &constant(0.0))
+            .select(coverage(&self.area), constant(0.0))
+    }
+
+    /// Paint the glyph with two continuous materials. Fractional coverage
+    /// blends inside the support. Outside it the entire ink arm can be skipped.
+    #[must_use]
+    pub fn paint(
+        &self,
+        ink: impl Into<crate::scene3d::Rgba>,
+        paper: impl Into<crate::scene3d::Rgba>,
+    ) -> crate::scene3d::Rgba {
+        let paper = paper.into();
+        ink.into()
+            .mix(coverage(&self.area), &paper)
+            .select(&self.support.contains(), &paper)
     }
 
     /// **Glyphs form a monoid, and this is its operation.** Signed areas
@@ -211,7 +225,7 @@ impl Glyph {
     /// Each contributor is masked to its own support first, and that is
     /// *exact*, not an approximation: a closed contour's signed area is
     /// **0** at every pixel its box does not reach (`Contour::new` refusing
-    /// an open contour is what licenses this), and [`Support::around`]
+    /// an open contour is what licenses this), and `Support::around`
     /// dilates the box past the pixel's own reach.
     ///
     /// The mask is also the *binning*: structurally every character is still
@@ -232,13 +246,8 @@ impl Glyph {
         }
     }
 
-    /// `kernel` — [`Self::kernel`] itself, or a `Kernel::at` contramap of
-    /// it (a placement, a pixel-center shift) — compiled at `extent`. The
-    /// piece table the fold reads travels with `kernel` itself (see
-    /// [`Self`]'s docs), so there is nothing further to bind here — a bare
-    /// `Lattice::bake` still refuses `kernel` because it *declares* a
-    /// buffer, so this goes through `Manifold::compile`/`bind` directly,
-    /// with an empty binding list.
+    /// Bind the supplied glyph field at its default uniforms. Its coefficient
+    /// table travels with it through coordinate changes.
     #[must_use]
     pub fn bound(&self, kernel: &Kernel, extent: [u32; 2]) -> BoundManifold {
         Manifold::compile(kernel, extent).bind(&[])
@@ -248,7 +257,7 @@ impl Glyph {
     /// (trivially — see [`Self::bound`]), collapse.
     #[must_use]
     pub fn bake(&self, kernel: &Kernel, lattice: Lattice) -> DiscreteManifold {
-        lattice.collapse(&self.bound(kernel, lattice.extent))
+        lattice.bake(kernel)
     }
 }
 
@@ -557,7 +566,7 @@ impl SignedArea {
     /// This area where `inside` holds, [`SignedArea::zero`] elsewhere —
     /// exact wherever the area is already zero outside `inside`.
     fn masked(&self, inside: &Kernel) -> Self {
-        Self(inside.select(&self.0, &constant(0.0)))
+        Self(inside.select(&self.0, constant(0.0)))
     }
 }
 
@@ -568,7 +577,7 @@ fn coverage(area: &SignedArea) -> Kernel {
     let c = area.0.abs().min(&one);
     let full = c.ge(&constant(1.0 - COVERAGE_SNAP));
     let empty = c.le(&constant(COVERAGE_SNAP));
-    full.select(&one, &empty.select(&zero, &c))
+    full.select(&one, empty.select(&zero, &c))
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -619,7 +628,7 @@ type Coeff<'a> = &'a dyn Fn(usize) -> Kernel;
 /// Piece `i`'s row, column by column: the one [`Coeff`] the fold reads
 /// through, `i` being the fold's own reduce binder.
 fn row_at<'a>(table: &'a Kernel, i: &'a Kernel) -> impl Fn(usize) -> Kernel + 'a {
-    move |k| table.at(&Kernel::constant(k as f32), i)
+    move |k| table.at(Kernel::constant(k as f32), i)
 }
 
 /// One coordinate of a piece's arc, measured from its start:
@@ -674,7 +683,7 @@ impl<E: Clone> Rise<E> {
     }
 
     /// `clamp(τ(δ), lo, hi)`: where the rise reaches `δ`, held to
-    /// `[lo, hi]` — `τ` being [`Rise::monotone_root`].
+    /// `[lo, hi]` — `τ` being `Rise::monotone_root`.
     fn reaches<T: Terms<Term = E>>(&self, terms: &mut T, delta: E, bounds: [E; 2]) -> E {
         let root = self.monotone_root(terms, delta);
         library::clamp(terms, root, bounds)
@@ -767,7 +776,7 @@ impl<E: Clone> RisingArc<E> {
     /// t₀ = clamp(τ_y(y − ½ − y₀), 0, 1)      t₁ = clamp(τ_y(y + ½ − y₀), 0, 1)
     /// ```
     ///
-    /// `τ` is a rise's inverse ([`Rise::monotone_root`]), so `t₀` and
+    /// `τ` is a rise's inverse (`Rise::monotone_root`), so `t₀` and
     /// `t₁` are where the arc enters and leaves the pixel's rows, held to
     /// the arc. `x` rises, so the clamp is `0` until the arc reaches the
     /// pixel's left edge, `1` once it has passed the right one, and
@@ -818,7 +827,7 @@ impl<E: Clone> RisingArc<E> {
     ///   coordinates, exact when they are close, rather than a rounded edge
     ///   less a coordinate.
     /// - The only quotients are the roots', `δ·(1/d)` with `d` floored at a
-    ///   positive literal ([`Rise::monotone_root`], "Emitted as
+    ///   positive literal (`Rise::monotone_root`, "Emitted as
     ///   `δ·(1/d)`"): never a `Recip` estimate, whatever the algebra proves
     ///   about `d`. `⅓` and `½` are products by literals.
     /// - The parameters resolve to about `2⁻²⁴`, and a parameter moved by

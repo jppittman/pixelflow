@@ -6,7 +6,6 @@ use crate::glyph::{Attributes, Glyph};
 use crate::keys::{KeySymbol, Modifiers};
 // use crate::term::action::{MouseButton, MouseEventType}; // Not used directly in this file anymore
 use crate::term::{
-    modes::{DecModeConstant, StandardModeConstant}, // For DECTCEM test
     AnsiCommand,
     ControlEvent,
     EmulatorAction,
@@ -20,6 +19,7 @@ use crate::term::{
     TerminalEmulator,
     TerminalSnapshot,
     UserInputAction,
+    modes::{DecModeConstant, StandardModeConstant}, // For DECTCEM test
 };
 use pixelflow_runtime::input::MouseButton; // For mouse input
 

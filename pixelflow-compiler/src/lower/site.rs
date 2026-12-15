@@ -66,6 +66,17 @@ impl Site for Expansion {
     /// There is no argument at expansion.
     type Argument = !;
 
+    fn field_literal(
+        &mut self,
+        _: &syn::Ident,
+        lit: &crate::ast::LiteralExpr,
+    ) -> syn::Result<ExprId> {
+        Err(syn::Error::new(
+            lit.span,
+            "library fields require a field-valued entry",
+        ))
+    }
+
     fn constant(&mut self, value: f32) -> ExprId {
         self.arena.push_const(value)
     }

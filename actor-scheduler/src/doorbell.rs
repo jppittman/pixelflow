@@ -68,8 +68,9 @@
 //! park permit, producing at worst one spurious wake; both `wait()` and
 //! `std::thread::park`'s contract tolerate that, and the loop re-polls.
 
+use crate::WakeHandler;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, Thread};
 
 /// Work is pending. Set by [`Ring::ring`], consumed by [`Doorbell::poll`].
@@ -97,6 +98,7 @@ struct Shared {
     /// which synchronizes with the registration, so the handle it reads is the
     /// current one.
     sleeper: Mutex<Option<Thread>>,
+    disconnect_waker: OnceLock<Arc<dyn WakeHandler>>,
     #[cfg(test)]
     unpark_calls: AtomicUsize,
 }
@@ -156,6 +158,7 @@ impl Doorbell {
             state: AtomicU32::new(0),
             rings: AtomicUsize::new(1),
             sleeper: Mutex::new(None),
+            disconnect_waker: OnceLock::new(),
             #[cfg(test)]
             unpark_calls: AtomicUsize::new(0),
         });
@@ -165,6 +168,20 @@ impl Doorbell {
             },
             Doorbell { shared },
         )
+    }
+
+    /// Register before polling so a concurrent last drop either wakes the
+    /// event loop or is already visible to the drain.
+    pub(crate) fn wake_on_disconnect(&self, waker: &Arc<dyn WakeHandler>) {
+        self.shared
+            .disconnect_waker
+            .get_or_init(|| Arc::clone(waker));
+    }
+
+    /// A callback has no blocking wait to observe a sticky disconnect after
+    /// consuming the final work notification.
+    pub(crate) fn is_orphaned(&self) -> bool {
+        self.shared.state.load(Ordering::Acquire) & ORPHANED != 0
     }
 
     /// Non-blocking check. Consumes a pending [`Chime::Work`].
@@ -275,6 +292,11 @@ impl Drop for Ring {
         // atomic state word itself.
         if self.shared.rings.fetch_sub(1, Ordering::Release) == 1 {
             let old = self.shared.state.fetch_or(ORPHANED, Ordering::AcqRel);
+            if old & (ABANDONED | SHUTDOWN) == 0
+                && let Some(waker) = self.shared.disconnect_waker.get()
+            {
+                waker.wake();
+            }
             if old & (SLEEPING | WAKE_BITS) == SLEEPING {
                 self.shared.unpark_sleeper();
             }

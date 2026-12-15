@@ -86,6 +86,7 @@ trait UsizeScope {
             | BinaryOp::Eq
             | BinaryOp::Ne
             | BinaryOp::BitAnd
+            | BinaryOp::Shl
             | BinaryOp::BitOr => return Err(self.not_a_count(binary.span)),
         };
         if let Some(name) = lhs.name().or_else(|| rhs.name()) {
@@ -353,6 +354,7 @@ impl ConstEvaluator<'_> {
                     | BinaryOp::Eq
                     | BinaryOp::Ne
                     | BinaryOp::BitAnd
+                    | BinaryOp::Shl
                     | BinaryOp::BitOr => Err(Self::not_constant(binary.span)),
                 }
             }
@@ -406,7 +408,7 @@ impl ConstEvaluator<'_> {
         let value = match self.types.get(&key) {
             Some(Ty::Usize) => ConstValue::Usize(self.known_usize(&item.init)?),
             Some(Ty::F32) => ConstValue::F32(self.eval_f32(&item.init)?),
-            Some(Ty::Bool | Ty::Record(_) | Ty::Kernel) | None => {
+            Some(Ty::Field(_) | Ty::U32 | Ty::Bool | Ty::Record(_) | Ty::Kernel) | None => {
                 return Err(syn::Error::new_spanned(
                     &item.ty,
                     "a `const` in a `kernel!` block is an `f32` or a `usize`",

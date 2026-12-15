@@ -1,10 +1,9 @@
 # pixelflow-ir
 
-**Is.** The language's terms. A kernel is a value of arrow type held as a
-rooted term in one hash-consed arena (DENOTATION §1); this crate is that
-arena, the `OpKind` vocabulary, the fold, the content key that names a
-kernel, and the passes that are endomorphisms on (arena, root). `no_std`
-except for the process-global store a `Ref` names into.
+**Is.** A kernel is an arrow represented by a rooted term in a hash-consed
+arena (DENOTATION §1). This crate defines the arena, operations, folds,
+content keys and IR passes. Only the global reference store and the lazy
+link signature shared by kernel clones require `std`.
 
 ## Owns
 - The representation of a term: `ExprArena` over `Dag`, interning, the

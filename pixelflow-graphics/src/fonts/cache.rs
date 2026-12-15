@@ -137,11 +137,6 @@ impl CachedGlyph {
     /// must be scaled to `size × density` pixels; texels sample at centers,
     /// and the result takes point-space coordinates.
     ///
-    /// Takes the whole [`Glyph`], not a bare [`Kernel`], to match
-    /// [`Glyph::bake`]'s own shape; the glyph's piece table travels
-    /// with `glyph.kernel()` itself (`Kernel::with_buffer_data`, seeded by
-    /// [`loop_blinn::glyph`](super::loop_blinn::glyph)), so — unlike
-    /// before — there is no second value that must come from the same call.
     #[must_use]
     pub fn from_kernel(glyph: &Glyph, size: usize, density: f32) -> Self {
         assert!(
@@ -149,21 +144,7 @@ impl CachedGlyph {
             "invalid bake density: {density}"
         );
         let px = px_extent(size, density);
-        // Texel-center convention: texel (i, j) holds coverage at
-        // (i + PIXEL_CENTER, j + PIXEL_CENTER). Used to be the bake
-        // lattice's own origin; a contramap on the kernel now that a
-        // lattice is a pure index.
-        let centered = glyph.kernel().at(
-            &Kernel::x().add(&Kernel::constant(PIXEL_CENTER)),
-            &Kernel::y().add(&Kernel::constant(PIXEL_CENTER)),
-        );
-        let lattice = Lattice {
-            extent: [px as u32, px as u32],
-        };
-        // `Glyph::bake` needs no explicit binding: the piece table the
-        // kernel declares (S1a) travels with it, and a glyph with no
-        // outline declares no buffer at all — both bake the same way.
-        let baked = glyph.bake(&centered, lattice);
+        let baked = Lattice::frame(px, px).bake_pixels(&glyph.kernel());
 
         Self {
             sampler: Arc::new(baked.bilinear()),
@@ -205,7 +186,7 @@ impl CachedGlyph {
         let sampled = self
             .sampler
             .kernel()
-            .at(&texel(&Kernel::x()), &texel(&Kernel::y()));
+            .at(texel(&Kernel::x()), texel(&Kernel::y()));
         let zero = Kernel::constant(0.0);
         let in_bounds = Kernel::x()
             .ge(&zero)
@@ -501,8 +482,8 @@ impl CachedText {
             .map(|pg| {
                 let scale = Kernel::constant(pg.inv_scale);
                 pg.glyph.kernel().at(
-                    &Kernel::x().sub(&Kernel::constant(pg.dx)).mul(&scale),
-                    &Kernel::y().mul(&scale),
+                    Kernel::x().sub(&Kernel::constant(pg.dx)).mul(&scale),
+                    Kernel::y().mul(&scale),
                 )
             })
             .collect();
@@ -541,8 +522,8 @@ mod tests {
     /// contramap since the lattice it bakes over is a pure index.
     fn glyph_grid_at_pixel_centers(g: &CachedGlyph, size: usize) -> Vec<f32> {
         let centered = g.kernel().at(
-            &Kernel::x().add(&Kernel::constant(0.5)),
-            &Kernel::y().add(&Kernel::constant(0.5)),
+            Kernel::x().add(&Kernel::constant(0.5)),
+            Kernel::y().add(&Kernel::constant(0.5)),
         );
         collapse(&centered, Lattice::frame(size, size))
     }
@@ -652,14 +633,13 @@ mod tests {
 
         // Direct analytical tabulation at pixel centers (the rasterizer's
         // sampling convention), as a contramap over a plain index lattice.
-        // The area fold reads a bound piece table (S1a), so bind it
-        // rather than a bare `Lattice::bake`.
+        // Keep the reference translation independent of bake_pixels.
         let centered = glyph.kernel().at(
-            &Kernel::x().add(&Kernel::constant(0.5)),
-            &Kernel::y().add(&Kernel::constant(0.5)),
+            Kernel::x().add(&Kernel::constant(0.5)),
+            Kernel::y().add(&Kernel::constant(0.5)),
         );
         let lattice = Lattice::frame(size, size);
-        let direct = glyph.bake(&centered, lattice);
+        let direct = lattice.bake(&centered);
         let (dx, dy) = center_of_mass(direct.buffer(), size);
 
         // Cached glyph sampled at pixel centers through the full
