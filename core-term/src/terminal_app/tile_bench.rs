@@ -164,9 +164,9 @@ fn terminal_tile_search() {
         } = plan;
         let variance = pixelflow_ir::variance::table(arena.dag());
         let mut gathers = [0; 3];
-        for (id, _) in arena.nodes() {
-            if arena.kind(id) == OpKind::Gather {
-                let v = variance[arena.at(id)];
+        for node in arena.dag().iter() {
+            if node.kind() == OpKind::Gather {
+                let v = variance[node];
                 gathers[if v.is_const() {
                     0
                 } else if v.is_x_invariant() {

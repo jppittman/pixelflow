@@ -30,8 +30,8 @@ use crate::fonts::loop_blinn::{MonotoneQuad, Piece};
 use crate::fonts::{Font, PIXEL_CENTER};
 use crate::test_support::program_digest;
 use pixelflow_core::Uniform;
-use pixelflow_ir::arena::{ExprArena, ExprId, ExprNode};
-use pixelflow_ir::{LatticeShape, OpKind};
+use pixelflow_ir::arena::{ExprArena, ExprId};
+use pixelflow_ir::{ExprData, LatticeShape, OpKind};
 use pixelflow_search::runtime::optimize_runtime;
 use std::collections::BTreeSet;
 
@@ -223,21 +223,16 @@ fn every_count_s_program_optimizes_estimate_free() {
 /// How many nodes reachable from `root` are a reciprocal estimate or a
 /// `Dwrt`.
 fn estimates_and_derivatives(arena: &ExprArena, root: ExprId) -> usize {
-    let mut seen = vec![false; arena.len()];
-    let mut stack = vec![root];
-    let mut n = 0;
-    while let Some(id) = stack.pop() {
-        if std::mem::replace(&mut seen[id.0 as usize], true) {
-            continue;
-        }
-        n += usize::from(matches!(
-            arena.node(id),
-            ExprNode::Unary(OpKind::Recip | OpKind::Rsqrt, _)
-                | ExprNode::Binary(OpKind::Dwrt, _, _)
-        ));
-        stack.extend(arena.children(id));
-    }
-    n
+    arena
+        .at(root)
+        .descendants()
+        .filter(|n| {
+            matches!(
+                (**n, n.child_count()),
+                (ExprData::Op(OpKind::Recip | OpKind::Rsqrt), 1) | (ExprData::Op(OpKind::Dwrt), 2)
+            )
+        })
+        .count()
 }
 
 /// The closed form's error bound at texel `(i, j)` of a `size`-px tile,
