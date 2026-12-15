@@ -526,16 +526,8 @@ impl X86 for Avx512 {
     /// A full batch is one `vmovups`; a remainder is the same store under a
     /// writemask of its lanes.
     fn store(b: &mut Builder<Self>, store: Store<Self>) {
-        let Store {
-            out,
-            pitch,
-            row,
-            col,
-            value,
-            lanes,
-        } = store;
-        let (row, col, value) = (row.vector(b), col.vector(b), value.vector(b));
-        let base = x86_64::element_address(b, out, pitch, (row, col));
+        let Store { base, value, lanes } = store;
+        let value = value.vector(b);
         let dst = Mem { base, disp: NoDisp };
         if u64::from(lanes) == Self::VECTOR_BYTES / 4 {
             b.push(Op::Vector(Inst::StoreBatch { dst, src: value }));

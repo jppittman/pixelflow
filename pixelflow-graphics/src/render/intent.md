@@ -1,37 +1,37 @@
 # pixelflow-graphics/src/render
 
-**Is.** The frame (DENOTATION §5): the lattice a colour kernel is collapsed
-over, and that colour output — four channel kernels in `[0, 1]` with the pack
-to a `u32` inside, compiled together at the frame's shape. It adds nothing to
-the language ("No colour in the language").
+**Is.** A [scene](scene.rs) captures the bindings of a compiled color field for one
+frame. `SceneLattice::compile_scene` plans reuse of static expressions on
+both CPU and Metal. `SceneProgram::bind` supplies changing values.
 
 ## Owns
 - Byte order: `Pixel::packed_shifts` says which byte holds which channel;
   `PlatformPixel` is the platform's format.
-- The pack as IR (`packed_kernel`): `×255`, clamp, truncate, shift, or; a
+- The pack via `ColorCube` in `kernel!` (`packed_kernel`): `×255`, clamp, truncate, shift, or; a
   choice of colours is one `Bits::select` on words. `pack_scalar` is its one
   scalar restatement (the cell grid's border).
 - Four channels as one kernel: shared geometry is emitted once (CLAUDE.md).
 - `Frame<P, M = Vec<P>>`: a `width × height` table in any memory `M`, rows
   `pitch ≥ width` apart (`Frame::new` is the dense heap frame, `Frame::from_memory`
-  any other), and the stripe schedule filling it (`render_bands`: one
-  `collapse_rows` per stripe at `stride = pitch`, stores in the frame's memory,
-  padding never written, FTZ/DAZ).
+  any other). CPU workers claim bands of the height requested by the lattice.
+  A band can use one row traversal or several complete tiles. Stores land in
+  the frame at `stride = pitch` and leave padding untouched.
 - Colour input data (`Color`, `Rgba8`, `Bgra8`); the cell grid as a packed
-  program (metric a `UniformBlock`, extent the compile key).
+  program. The view specializes both metrics and extents.
 
 ## Never
-- No colour is a `Manifold` and no scene has a per-batch path: `Scene` is
-  `Packed` or `CellGrid`, both rendered through `render_bands`.
-- No caller supplies a byte order: `render_bands` asserts `P::packed_shifts()`
-  equals the shifts the kernel packed for.
-- No lane, width or ISA is named (`core::arch`, `target_feature`,
-  `jit_vector_bytes`); `pixelflow-codegen` appears in tests only.
+- Keep device-specific scheduling in the backend. CPU `Packed` and `CellGrid`
+  scenes use `render_bands`. The `metal` feature on macOS adds `Scene::Metal`
+  for surface rendering through `RenderTarget`.
+- CPU `render_bands` rejects a mismatch between `P::packed_shifts()` and
+  the compiled program. Metal surfaces use the platform's BGRA layout.
+- Codegen owns SIMD widths and ISA choices. The Metal adapter and tests
+  use `pixelflow-codegen` directly.
 
 ## Contract
 `mod.rs` declares `cell_grid` and `packed` (x86-64, aarch64), `color`, `frame`,
-`pixel`, `renderer` (own intent), `scene`. `packed`: `PackedManifold`,
-`PackedFrame`. `cell_grid`: `CellGridPackedManifold`, `CellGridPackedFrame`.
+`pixel`, `psychedelic`, `renderer` (own intent), `scene`. `packed`: `PackedManifold`,
+`PackedFrame`. `cell_grid`: `CellGridView` specializes on resize and binds snapshots as `CellGridPackedFrame`. `CellGridPackedManifold` supports uniform metrics.
 `scene`: `Scene`, `compile_packed_for`, `compile_cell_grid_for`, `constant_scene_for`.
 
 ## Enforced by

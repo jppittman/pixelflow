@@ -93,6 +93,15 @@ pub struct Surface {
     pub scale: f64,
 }
 
+/// Geometry and pool identity sampled together at the display tick.
+#[derive(Debug, Clone, Copy)]
+pub struct FrameTarget {
+    /// Logical layout, density and physical lattice.
+    pub surface: Surface,
+    /// Changes even when a replacement pool has identical dimensions.
+    pub generation: Generation,
+}
+
 /// Which buffer a [`Window`] is, among the ones the driver has handed over.
 ///
 /// A resize does not modify a window in place — the driver allocates a whole new correctly-sized
@@ -198,6 +207,10 @@ pub enum DisplayData {
 /// # Control Message Types
 #[derive(Debug, Clone)]
 pub enum DisplayControl {
+    /// Frame pacing is local to the platform.
+    Pacing(crate::vsync_actor::VsyncCommand),
+    /// Renderer completion sample for the platform's FPS counter.
+    Rendered(crate::vsync_actor::RenderedResponse),
     /// Set the window title.
     ///
     /// # Contract
@@ -382,8 +395,10 @@ pub enum DisplayControl {
 /// - **Ordering**: Messages must respect window lifecycle (can't present before create)
 ///
 /// # Management Message Types
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum DisplayMgmt {
+    /// Handled by the platform actor before OS-specific display operations.
+    Audio(crate::audio::AudioManagement),
     /// Create a new window.
     ///
     /// # Contract

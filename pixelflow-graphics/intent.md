@@ -1,10 +1,10 @@
 # pixelflow-graphics
 
-**Is.** The programs that put a scene in a frame, written in the language and
-adding nothing to it ("No colour in the language"): a colour output is four
-channel kernels in `[0, 1]` with the pack to a `u32` inside the kernel, a glyph
-is a fold of closed-form piece areas (DENOTATION §3), a frame is the lattice
-the kernel is collapsed over (§5). `fonts/`, `render/` have their own intent.
+**Is.** PixelFlow Graphics owns the [scene conventions](README.md#compose-a-scene).
+A color field is a tree of whole-color choices with four normalized channels
+per leaf. The library supplies literal conversions and packing. The compiler
+works with field operations and words. [Fonts](src/fonts/intent.md) describes
+signed-area coverage and [render](src/render/intent.md) describes frame output.
 
 ## Owns
 - Byte order: `Pixel::packed_shifts` is the one statement of which byte holds
@@ -13,23 +13,27 @@ the kernel is collapsed over (§5). `fonts/`, `render/` have their own intent.
   (`render/packed.rs`): a choice between colours is one select on words.
 - Colour as input data (`Color`) and the buffer `Frame<P>`; glyph coverage
   (`fonts/`); analytic 3-D scenes as `Kernel`s, no march (`scene3d.rs`).
-- Rendering a scene: one collapse call per stripe, stripes across threads,
-  stores landing in the frame's own memory (`render/scene.rs`).
+- [SDFs](src/sdf.rs) propagate conservative support at scene construction.
+  [Lighting](src/lighting.rs) evaluates diffuse spherical harmonics and
+  queries the same composed contour for contact and directional visibility.
+- [Scene compilation](src/render/scene.rs) binds a pixel format and backend.
+  CPU workers write directly into row bands. The macOS runtime supplies
+  a BGRA surface for Metal scenes.
 
 ## Never
 - No terminal logic: Cargo.toml names neither `core-term` nor
   `pixelflow-runtime`; no PTY, escape-sequence or scrollback item is in `src/`.
-- No lane, width, intrinsic or ISA: no `core::arch`, `target_feature` or
-  `jit_vector_bytes` outside tests; `pixelflow-codegen` is a dev-dependency.
-- No colour is a `Manifold` and no scene has a per-batch path: `Scene` is
-  `Packed` or `CellGrid`, both rendered by `collapse_rows`.
+- Codegen owns ISA-specific emission and SIMD widths. The optional Metal
+  backend and tests depend on `pixelflow-codegen`.
+- `Scene::render` accepts the CPU variants `Packed` and `CellGrid`.
+  `Scene::Metal` requires a surface-capable `RenderTarget`.
 - No caller chooses a byte order: `compile_packed_for::<P>` reads it from `P`,
   and `render` asserts the frame's `P` packs the shifts the kernel compiled for.
 
 ## Contract
-`src/lib.rs` declares `fonts`, `render`, `scene3d`; re-exports `Font`, `GlyphCache`,
+`src/lib.rs` declares `fonts`, `lighting`, `render`, `scene3d`, `sdf` and re-exports `Font`, `GlyphCache`,
 `CachedGlyph`, `CachedText`, `Color`, `NamedColor`, `AttrFlags`, `Pixel`, `Rgba8`,
-`Bgra8`, `PlatformPixel`, `Frame`. `render::scene`: `Scene`, `compile_packed_for`,
+`Bgra8`, `PlatformPixel`, `Frame`. `render::scene` exposes `SceneLattice`, `SceneProgram`, `RenderTarget`, `Scene`, `compile_packed_for`,
 `compile_cell_grid_for`, `constant_scene_for`. `scene3d`: `Rgba`, `Ray`, `Hit`,
 `Sphere`, `Plane`, `sky`, `checker`.
 
@@ -50,8 +54,8 @@ the kernel is collapsed over (§5). `fonts/`, `render/` have their own intent.
   kernels-evaluate-kernels §2). `GlyphAtlas`, `GlyphCache`, `CachedGlyph` and
   `CachedText` are live; D10 deletes them after C2 measures (the-language-is-kernel, O4).
 - Terminal vocabulary lives here (ANSI palette, `AttrFlags`, `render/cell_grid.rs`); D13 moves only core's half.
-- `Scene::render` spawns workers per call (`render_bands`); the stripe schedule
-  is the CPU backend's (kernels-evaluate-kernels §3).
+- CPU rendering spawns workers per call when parallelism is requested.
+  The compiled lattice supplies the preferred band height.
 
 ## Decided in
 `docs/archive/plans/2026-09-06-kernel-with-a-lattice.md` (S3b, S4a), `docs/language/2026-09-25-the-language-is-kernel.md`

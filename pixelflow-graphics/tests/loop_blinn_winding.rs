@@ -171,8 +171,8 @@ fn oracle(outline: &Outline, p: [f64; 2]) -> f32 {
 
 fn pixel_centered(k: &Kernel) -> Kernel {
     k.at(
-        &Kernel::x().add(&Kernel::constant(CENTER)),
-        &Kernel::y().add(&Kernel::constant(CENTER)),
+        Kernel::x().add(&Kernel::constant(CENTER)),
+        Kernel::y().add(&Kernel::constant(CENTER)),
     )
 }
 

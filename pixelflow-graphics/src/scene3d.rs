@@ -1,4 +1,11 @@
-//! # A 3-D scene is four channel kernels of the screen coordinate
+//! # Color composition for 2-D and 3-D scenes
+//!
+//! A material returns an [`Rgba`]. Use [`Rgba::mix`] for fractional coverage
+//! and [`Rgba::select`] for a region where one entire color wins. Both
+//! preserve choices until the renderer packs the leaves. A ray [`Hit`] and
+//! an [SDF surface](crate::sdf::Surface) use the same color algebra.
+//!
+//! ## Analytic 3-D geometry
 //!
 //! Every geometry here is **analytic**: a ray's `t` is a closed form — the
 //! sphere's quadratic, the plane's division — so a scene is one expression,
@@ -66,7 +73,7 @@ fn k(v: f32) -> Kernel {
 }
 
 /// `a · b`.
-fn dot(a: &[Kernel; 3], b: &[Kernel; 3]) -> Kernel {
+pub(crate) fn dot(a: &[Kernel; 3], b: &[Kernel; 3]) -> Kernel {
     a[0].mul(&b[0]).add(&a[1].mul(&b[1])).add(&a[2].mul(&b[2]))
 }
 
@@ -111,8 +118,51 @@ enum Node {
 impl Rgba {
     /// A colour from its four channels.
     #[must_use]
-    pub fn new(r: Kernel, g: Kernel, b: Kernel, a: Kernel) -> Self {
-        Self(Node::Channels([r, g, b, a]))
+    pub fn new(
+        r: impl Into<Kernel>,
+        g: impl Into<Kernel>,
+        b: impl Into<Kernel>,
+        a: impl Into<Kernel>,
+    ) -> Self {
+        Self(Node::Channels([r.into(), g.into(), b.into(), a.into()]))
+    }
+
+    /// A display-space opaque color from a 0xRRGGBB literal.
+    #[must_use]
+    pub fn rgb(hex: u32) -> Self {
+        assert!(hex <= 0xff_ffff, "expected a 24-bit RGB color");
+        let [r, g, b] = [16, 8, 0].map(|shift| k(((hex >> shift) & 255u32) as f32 / 255.));
+        Self::new(r, g, b, k(1.))
+    }
+
+    /// Logical 0xRRGGBBAA in all formats, including a leading zero red byte.
+    #[must_use]
+    pub fn from_rgba_bytes(value: u32) -> Self {
+        Self::from(value.to_be_bytes().map(|c| k(f32::from(c) / 255.)))
+    }
+
+    /// Interpolate all four channels using coverage in [0, 1].
+    /// Zero chooses the background, one chooses self. Coverage is independent
+    /// of material alpha. This is linear interpolation, not source-over.
+    /// Existing whole-color choices remain outside the channel arithmetic.
+    #[must_use]
+    pub fn mix(&self, coverage: impl Into<Kernel>, background: &Self) -> Self {
+        let coverage = &coverage.into();
+        self.fold(
+            &|front| {
+                background.map_channels(&|back| {
+                    // `b + (a − b)·c`, not `b·(1 − c) + a·c`: where the two
+                    // channels are equal, `a − b` is exactly zero, so an
+                    // opaque alpha stays exactly opaque across repeated
+                    // layers, and two equal constants fold to themselves.
+                    core::array::from_fn(|i| {
+                        let (a, b) = (&front[i], &back[i]);
+                        b.add(&a.sub(b).mul(coverage))
+                    })
+                })
+            },
+            &|mask, yes: Rgba, no| yes.select(mask, &no),
+        )
     }
 
     /// An opaque flat grey — the matte material.
@@ -153,9 +203,11 @@ impl Rgba {
 
     /// `mask ? self : other` — one node, whatever the two colours are.
     ///
-    /// `pub(crate)` because [`Hit::select`] is how a scene introduces a
-    /// choice: a choice between colours *is* a surface being there or not.
-    pub(crate) fn select(&self, mask: &Kernel, other: &Self) -> Self {
+    /// Use a comparison mask covering the entire foreground, including its
+    /// antialiasing fringe. As with [`Hit::select`], the packed renderer can
+    /// skip an arm when no pixel in the batch needs it.
+    #[must_use]
+    pub fn select(&self, mask: &Kernel, other: &Self) -> Self {
         Self(Node::Choice {
             mask: mask.clone(),
             if_true: Box::new(self.clone()),
@@ -180,6 +232,23 @@ impl Rgba {
                 if_false: Box::new(if_false.map_channels(f)),
             }),
         }
+    }
+}
+
+/// Logical RGB up to 0xffffff. Larger integers are RRGGBBAA.
+/// Use [`Rgba::from_rgba_bytes`] when a leading zero red byte makes the forms ambiguous.
+impl From<u32> for Rgba {
+    fn from(value: u32) -> Self {
+        if value <= 0xffffff {
+            return Self::rgb(value);
+        }
+        Self::from_rgba_bytes(value)
+    }
+}
+
+impl From<&Rgba> for Rgba {
+    fn from(color: &Rgba) -> Self {
+        color.clone()
     }
 }
 
@@ -326,6 +395,29 @@ impl Sphere {
         Self { center, radius }
     }
 
+    /// Soft shadow cast on the ray origin by a sphere in receiver coordinates.
+    /// The central ray uses the analytic distance of closest approach. Approximate
+    /// the emitter's disk by smoothing the silhouette over its projected radius
+    /// at the blocker. Spread is the tangent of the angular radius.
+    #[must_use]
+    pub fn shadow(&self, ray: &Ray, spread: f32, footprint: f32) -> Kernel {
+        assert!(spread.is_finite() && spread >= 0.);
+        assert!(footprint.is_finite() && footprint > 0.);
+        let along = dot(ray.direction(), &self.center);
+        let miss = dot(&self.center, &self.center)
+            .sub(&along.mul(&along))
+            .max(&k(0.))
+            .sqrt();
+        let blur = along.max(&k(0.)).mul(&k(spread)).add(&k(footprint));
+        let d = self.radius.sub(&miss).div(&blur);
+        let coverage = pixelflow_compiler::kernel!(|| {
+            let t = (0.5 + 0.5 * X).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        })
+        .at(&d, &along);
+        along.gt(&k(0.)).select(&coverage, k(0.))
+    }
+
     /// The near intersection of `ray` with this sphere.
     ///
     /// `|tD − C|² = r²` solved for the smaller root: `t = D·C − √((D·C)² −
@@ -457,8 +549,8 @@ pub fn checker(x: &Kernel, z: &Kernel, footprint: &Kernel) -> Rgba {
     let coverage = k(0.5).add(&to_edge.div(&footprint.add(&k(MIN_FOOTPRINT))).min(&k(0.5)));
 
     let blend = |c: usize| {
-        let here = light.select(&k(CHECKER_LIGHT[c]), &k(CHECKER_DARK[c]));
-        let over = light.select(&k(CHECKER_DARK[c]), &k(CHECKER_LIGHT[c]));
+        let here = light.select(k(CHECKER_LIGHT[c]), k(CHECKER_DARK[c]));
+        let over = light.select(k(CHECKER_DARK[c]), k(CHECKER_LIGHT[c]));
         here.mul(&coverage).add(&over.mul(&k(1.0).sub(&coverage)))
     };
     Rgba::new(blend(0), blend(1), blend(2), k(1.0))
@@ -483,6 +575,19 @@ mod tests {
         Lattice::frame(w, h).bake(kernel).buffer().to_vec()
     }
 
+    #[test]
+    fn fractional_coverage_preserves_choices_and_interpolates_alpha() {
+        let mask = Kernel::x().lt(&k(1.));
+        let front = Rgba::new(1., 0., 0., 0.5).select(&mask, &Rgba::rgb(0x00ff00));
+        let back = Rgba::rgb(0x0000ff);
+        let mixed = front.mix(0.25, &back);
+        assert_eq!(mixed.fold(&|_| 0, &|_, a, b| a + b + 1), 1);
+        let field = crate::render::packed::packed_kernel(&mixed, [0, 8, 16, 24]);
+        let pixels = bake(&field, 2, 1);
+        assert_eq!(pixels[0].to_bits(), 0xdfbf003f);
+        assert_eq!(pixels[1].to_bits(), 0xffbf3f00);
+    }
+
     /// The camera's rays are unit length.
     ///
     /// To 1e-3, not to the last bit: the optimizer is free to answer `x/√y`
@@ -490,6 +595,16 @@ mod tests {
     /// "precision is on the table"). What is *not* on the table is the range,
     /// and a direction that is not unit length would put the sphere's `t` on a
     /// different scale entirely.
+    #[test]
+    fn shadow_softens_at_tangency_and_rejects_blockers_behind_the_receiver() {
+        let ray = Ray::towards([k(0.), k(0.), k(1.)]);
+        for (x, z, want) in [(0., 10., 1.), (2., 10., 0.5), (4., 10., 0.), (0., -10., 0.)] {
+            let shadow = Sphere::new([k(x), k(0.), k(z)], k(2.)).shadow(&ray, 0.1, 0.25);
+            let actual = pixelflow_core::Lattice::eval_at(&shadow, 0., 0.);
+            assert!((actual - want).abs() < 0.001, "shadow at {x},{z}: {actual}");
+        }
+    }
+
     #[test]
     fn screen_rays_are_unit_length() {
         let ray = Ray::through_screen(64.0, 32.0);
@@ -506,7 +621,7 @@ mod tests {
     fn a_sphere_is_hit_where_its_discriminant_is_positive() {
         let forward = Ray::towards([k(0.0), k(0.0), k(1.0)]);
         let hit = Sphere::new([k(0.0), k(0.0), k(4.0)], k(1.0)).hit(&forward);
-        let z = hit.mask().select(&hit.point()[2], &k(-1.0));
+        let z = hit.mask().select(&hit.point()[2], k(-1.0));
         let z = bake(&z, 1, 1)[0];
         assert!(
             (2.99..3.01).contains(&z),
@@ -514,12 +629,12 @@ mod tests {
         );
 
         let behind = Sphere::new([k(0.0), k(0.0), k(-4.0)], k(1.0)).hit(&forward);
-        assert_eq!(bake(&behind.mask().select(&k(1.0), &k(0.0)), 1, 1)[0], 0.0);
+        assert_eq!(bake(&behind.mask().select(k(1.0), k(0.0)), 1, 1)[0], 0.0);
 
         // Off-axis by more than the sphere subtends: also a miss.
         let away = Ray::towards([k(1.0), k(0.0), k(1.0)]);
         let side = Sphere::new([k(0.0), k(0.0), k(4.0)], k(1.0)).hit(&away);
-        assert_eq!(bake(&side.mask().select(&k(1.0), &k(0.0)), 1, 1)[0], 0.0);
+        assert_eq!(bake(&side.mask().select(k(1.0), k(0.0)), 1, 1)[0], 0.0);
     }
 
     /// A mirror facing the observer sends the ray straight back.
@@ -549,7 +664,7 @@ mod tests {
         let len_sq = dot(mirrored.direction(), mirrored.direction());
         // Off the sphere the normal is meaningless, so ask only where it is
         // not: a miss reports 1 so the sweep below is uniform.
-        let guarded = hit.mask().select(&len_sq, &k(1.0));
+        let guarded = hit.mask().select(&len_sq, k(1.0));
         // The bound is loose (2.5%) and the reason is the silhouette: `t = b
         // − √(b² − c)` loses its leading digits where `b ≈ √(b² − c)`, which
         // is exactly the grazing rim, and the hit point's error carries into
@@ -603,7 +718,7 @@ mod tests {
     fn the_floor_footprint_is_one_pixel_wide() {
         let ray = Ray::through_screen(64.0, 64.0);
         let floor = Plane::at_height(k(-1.0)).hit(&ray);
-        let foot = bake(&floor.mask().select(&floor.footprint(), &k(0.0)), 64, 64);
+        let foot = bake(&floor.mask().select(floor.footprint(), k(0.0)), 64, 64);
         // Row 63 is the bottom of the frame (close), row 34 is just below the
         // horizon (far).
         let near = foot[63 * 64 + 32];

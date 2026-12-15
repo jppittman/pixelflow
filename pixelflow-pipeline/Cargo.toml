@@ -10,6 +10,7 @@ description = "Training and data generation pipeline for PixelFlow"
 bench = false
 
 [features]
+metal-schedule-bench = ["pixelflow-codegen/metal", "pixelflow-codegen/schedule-experiment"]
 default = ["training"]
 training = []
 profiling = ["pprof"]
@@ -38,6 +39,7 @@ libc = "0.2.183"
 pprof = { version = "0.15", features = ["flamegraph"], optional = true }
 
 [dev-dependencies]
+pixelflow-compiler = { path = "../pixelflow-compiler" }
 criterion = "0.5"
 pixelflow-ir = { path = "../pixelflow-ir" }
 

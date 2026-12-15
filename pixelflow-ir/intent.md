@@ -1,10 +1,9 @@
 # pixelflow-ir
 
-**Is.** The language's terms. A kernel is a value of arrow type held as a
-rooted term in one hash-consed arena (DENOTATION §1); this crate is that
-arena, the `OpKind` vocabulary, the fold, the content key that names a
-kernel, and the passes that are endomorphisms on (arena, root). `no_std`
-except for the process-global store a `Ref` names into.
+**Is.** A kernel is an arrow represented by a rooted term in a hash-consed
+arena (DENOTATION §1). This crate defines the arena, operations, folds,
+content keys and IR passes. Only the global reference store and the lazy
+link signature shared by kernel clones require `std`.
 
 ## Owns
 - The representation of a term: `ExprArena` over `Dag`, interning, the
@@ -17,8 +16,8 @@ except for the process-global store a `Ref` names into.
   read as the other sort, compiling to nothing), of the bitwise domain
   (`is_bitwise_domain`), and of a name (`KernelKey`, `Ref`).
 - Composition: `Kernel::at` as substitution into `Var` leaves, `by_ref` and
-  the linker. Composition substitutes and links; it never evaluates or
-  optimizes.
+  the linker; it never evaluates or optimizes. An operation holds its
+  operands by handle and is laid out once, on first read (composition-shares).
 - The exact constant domain the folder uses (`dyadic`), so folding cannot
   contradict the algebraic rewrites.
 
@@ -77,4 +76,5 @@ crates depend on it (`pixelflow-codegen`, `pixelflow-search`,
 ## Decided in
 `docs/DENOTATION.md` §1–§3, `docs/language/2026-09-25-the-language-is-kernel.md`,
 `docs/archive/plans/2026-09-09-exprarena-on-dag.md`, `docs/archive/plans/2026-09-09-a-fold-is-a-node.md`,
-`docs/language/2026-09-09-composition-is-linking.md`, `docs/language/2026-10-15-kernels-evaluate-kernels.md` §2–§3.
+`docs/language/2026-09-09-composition-is-linking.md`, `docs/language/2026-10-15-kernels-evaluate-kernels.md` §2–§3,
+`docs/language/2026-12-14-composition-shares.md`.

@@ -278,15 +278,7 @@ impl X86 for Avx2 {
     /// the low four straight out of the value and the rest out of its high
     /// half.
     fn store(b: &mut Builder<Self>, store: Store<Self>) {
-        let Store {
-            out,
-            pitch,
-            row,
-            col,
-            value,
-            lanes,
-        } = store;
-        let base = x86_64::element_address(b, out, pitch, (row, col));
+        let Store { base, value, lanes } = store;
         if u64::from(lanes) == Self::VECTOR_BYTES / 4 {
             b.push(Op::Vector(Inst::StoreBatch {
                 dst: Mem { base, disp: NoDisp },

@@ -13,8 +13,8 @@ use super::regalloc::resource::{FrameSlot, Reg};
 use super::register_file::{EntryRegisters, Members, RegisterFile};
 use super::{
     Bound, Class, ClassId, Edges, File, FrameSize, GeneralFile, IfArm, Integer, IsaBackend, Label,
-    LaneOp, Patch, Pointer, Rebind, STACK_PAGE, Selected, Stage, Store, Target, Test, Value,
-    ValueName, Vector, frame_bytes, slot_disp,
+    LaneOp, Patch, Pointer, Rebind, STACK_PAGE, Selected, Stage, Target, Test, Value, ValueName,
+    Vector, frame_bytes, slot_disp,
 };
 use crate::error::CompileError;
 use crate::program::{BinaryOp, CompareOp, ShiftOp, UnaryOp};
@@ -92,7 +92,8 @@ fn imm5_lane(lane: u8) -> u32 {
 /// Generic over what its operands are ([`Stage`]); a field is declared by the
 /// class of what it holds and by what the instruction does to it, so
 /// `ldr w`'s index is an `Integer` and its base a `Pointer`. Every
-/// instruction is one 32-bit word, except [`Inst::CbzFar`],
+/// instruction is one 32-bit word, except [`Inst::Index`] (one or two),
+/// [`Inst::Repeat`] (three), [`Inst::Coordinate`], [`Inst::CbzFar`],
 /// [`Inst::AdrpAdd`] and [`Inst::ProbePage`], which are two, and the frame's
 /// [`Inst::Enter`] (a [`Inst::ProbePage`] per page past the first, then at most
 /// one sub) and [`Inst::Ret`] (at most two adds, then `ret`). A displacement
@@ -172,6 +173,25 @@ pub(super) enum Inst<S: Stage> {
     Zero { dst: S::Write<Vector> },
     /// `fmov dst.4s, #imm8`: the 8-bit floating-point immediate.
     FmovImm { dst: S::Write<Vector>, imm8: u8 },
+    /// Materialize an unsigned lattice bound with MOVZ and an optional MOVK.
+    Index { dst: S::Write<Integer>, value: u32 },
+    Advance {
+        dst: S::Write<Integer>,
+        src: S::Read<Integer>,
+        stride: Imm12,
+    },
+    /// DUP the exact index, then UCVTF for a coordinate read.
+    Coordinate {
+        dst: S::Write<Vector>,
+        src: S::Read<Integer>,
+    },
+    /// CMP and B.EQ over a full-reach B. No flags escape this instruction.
+    Repeat {
+        index: S::Read<Integer>,
+        end: S::Read<Integer>,
+        taken: S::Target,
+        next: S::Target,
+    },
     /// `madd dst.x, a.x, b.x, addend.x`: `dst = a·b + addend`.
     Madd {
         dst: S::Write<Integer>,
@@ -185,6 +205,12 @@ pub(super) enum Inst<S: Stage> {
         base: S::Read<Pointer>,
         index: S::Read<Integer>,
     },
+    /// `str q, [base], #bytes`: commit the first vector and advance past the group.
+    StoreBatch {
+        base: S::Tie<Pointer>,
+        src: S::Read<Vector>,
+        bytes: u8,
+    },
     /// `st1 {src.s}[lane], [base], #4`: one lane stored, the address moving
     /// past it.
     St1Lane {
@@ -193,7 +219,7 @@ pub(super) enum Inst<S: Stage> {
         lane: u8,
     },
     /// `fcvtzs dst.x, src.s`: lane 0, truncated to a 64-bit integer. How a
-    /// fold's binder, or a broadcast load's index, becomes an address.
+    /// broadcast load's index becomes an address.
     FcvtzsX {
         dst: S::Write<Integer>,
         src: S::Read<Vector>,
@@ -440,10 +466,39 @@ impl Inst<Selected> {
                 base: f.read(*base),
                 index: f.read(*index),
             },
+            Inst::StoreBatch { base, src, bytes } => Inst::StoreBatch {
+                base: f.tie(base),
+                src: f.read(*src),
+                bytes: *bytes,
+            },
             Inst::St1Lane { base, src, lane } => Inst::St1Lane {
                 base: f.tie(base),
                 src: f.read(*src),
                 lane: *lane,
+            },
+            Inst::Index { dst, value } => Inst::Index {
+                dst: f.write(dst),
+                value: *value,
+            },
+            Inst::Advance { dst, src, stride } => Inst::Advance {
+                dst: f.write(dst),
+                src: f.read(*src),
+                stride: *stride,
+            },
+            Inst::Coordinate { dst, src } => Inst::Coordinate {
+                dst: f.write(dst),
+                src: f.read(*src),
+            },
+            Inst::Repeat {
+                index,
+                end,
+                taken,
+                next,
+            } => Inst::Repeat {
+                index: f.read(*index),
+                end: f.read(*end),
+                taken: f.target(taken),
+                next: f.target(next),
             },
             Inst::FcvtzsX { dst, src } => Inst::FcvtzsX {
                 dst: f.write(dst),
@@ -628,6 +683,9 @@ impl<'m, B: IsaBackend> Inst<Bound<'m, B>> {
             }
             // The lane is `Q:S`, the high bit in the instruction's `Q` and the
             // low bit in `S`.
+            Inst::StoreBatch { base, src, bytes } => {
+                0x3c80_0400 | (u32::from(*bytes) << 12) | rn(base) | rd(src)
+            }
             Inst::St1Lane { base, src, lane } => {
                 assert!(
                     *lane < 4,
@@ -636,6 +694,12 @@ impl<'m, B: IsaBackend> Inst<Bound<'m, B>> {
                 let (q, s) = (u32::from(lane >> 1), u32::from(lane & 1));
                 0x0D9F_8000 | (q << 30) | (s << 12) | rn(base) | rd(src)
             }
+            Inst::Index { dst, value } => 0x5280_0000 | ((value & 0xffff) << 5) | rd(dst),
+            Inst::Advance { dst, src, stride } => {
+                0x1100_0000 | (stride.bits() << 10) | rn(src) | rd(dst)
+            }
+            Inst::Coordinate { dst, src } => 0x4e04_0c00 | rn(src) | rd(dst),
+            Inst::Repeat { index, end, .. } => 0x6b00_001f | rn(index) | rm(end),
             Inst::FcvtzsX { dst, src } => 0x9E38_0000 | rn(src) | rd(dst),
             Inst::FmovToGp { dst, src } => 0x1E26_0000 | rn(src) | rd(dst),
             Inst::MovX { dst, src } => mov_x(dst, src),
@@ -677,6 +741,21 @@ impl<'m, B: IsaBackend> Inst<Bound<'m, B>> {
     fn words(&self, put: &mut impl FnMut(u32)) {
         match self {
             Inst::Fallthrough { .. } => {}
+            Inst::Index { dst, value } => {
+                put(self.encode());
+                if value >> 16 != 0 {
+                    put(0x72a0_0000 | ((value >> 16) << 5) | rd(dst));
+                }
+            }
+            Inst::Coordinate { dst, .. } => {
+                put(self.encode());
+                put(0x6e21_d800 | rn(dst) | rd(dst));
+            }
+            Inst::Repeat { .. } => {
+                put(self.encode());
+                put(0x5400_0040); // b.eq +8
+                put(B_OPCODE);
+            }
             Inst::CbzFar { .. } => {
                 put(self.encode());
                 put(B_OPCODE);
@@ -714,6 +793,7 @@ impl<'m, B: IsaBackend> Inst<Bound<'m, B>> {
             // The `CBNZ` is the first word; the `B` it steps over sits one
             // word later, and a displacement is measured from the branch's
             // own address.
+            Inst::Repeat { taken, .. } => Some((2 * WORD_BYTES, *taken, patch_imm26)),
             Inst::CbzFar { taken, .. } => Some((WORD_BYTES, *taken, patch_imm26)),
             Inst::AdrpAdd { to, .. } => Some((0, *to, patch_adrp_add)),
             _ => None,
@@ -727,7 +807,7 @@ impl<'m, B: IsaBackend> Inst<Bound<'m, B>> {
             out.field(at, label, patch);
         }
         match self {
-            Inst::CbzFar { next, .. } => out.falls_through(*next),
+            Inst::Repeat { next, .. } | Inst::CbzFar { next, .. } => out.falls_through(*next),
             Inst::Fallthrough { to } => out.falls_through(*to),
             _ => {}
         }
@@ -1085,6 +1165,19 @@ impl IsaBackend for Neon {
         16,
     );
     const POOL_REACH: u64 = 4096;
+    // A pair overlaps independent arithmetic without quadrupling guarded bodies.
+    #[cfg(not(feature = "schedule-experiment"))]
+    const COLUMN_BATCHES: u32 = 2;
+    #[cfg(feature = "schedule-experiment")]
+    const COLUMN_BATCHES: u32 = match option_env!("PF_EXPERIMENT_PIXELS") {
+        None => 2,
+        Some(s) => match s.as_bytes() {
+            b"4" => 1,
+            b"8" => 2,
+            b"16" => 4,
+            _ => panic!("PF_EXPERIMENT_PIXELS must be 4, 8 or 16"),
+        },
+    };
 
     fn lane(b: &mut Builder<Self>, op: LaneOp<Self>) -> Result<Value<Vector>, CompileError> {
         Ok(match op {
@@ -1197,42 +1290,89 @@ impl IsaBackend for Neon {
         Ok(define(b, |dst| Inst::LdrX { dst, addr }))
     }
 
-    /// `out + 4·(row·pitch + col)`: each index is lane 0 of its binder,
-    /// truncated. A full batch is one `str q`; a remainder is `st1` per lane,
-    /// the address moving past each.
-    fn store(b: &mut Builder<Self>, store: Store<Self>) {
-        let Store {
-            out,
-            pitch,
-            row,
-            col,
-            value,
-            lanes,
-        } = store;
-        let row = define(b, |dst| Inst::FcvtzsX { dst, src: row });
-        let col = define(b, |dst| Inst::FcvtzsX { dst, src: col });
+    fn index(b: &mut Builder<Self>, value: u32) -> Value<Integer> {
+        define(b, |dst| Inst::Index { dst, value })
+    }
+
+    fn coordinate(b: &mut Builder<Self>, src: Value<Integer>) -> Self::Lane {
+        define(b, |dst| Inst::Coordinate { dst, src })
+    }
+
+    fn advance(b: &mut Builder<Self>, src: Value<Integer>, stride: u32) -> Value<Integer> {
+        define(b, |dst| Inst::Advance {
+            dst,
+            src,
+            stride: Imm12::new(stride),
+        })
+    }
+
+    fn repeat(b: &mut Builder<Self>, index: Value<Integer>, end: Value<Integer>, edges: Edges) {
+        let next = Target {
+            label: edges.next,
+            args: Vec::new(),
+        };
+        b.push(Inst::Repeat {
+            index,
+            end,
+            taken: edges.taken,
+            next,
+        });
+    }
+
+    fn address(
+        b: &mut Builder<Self>,
+        out: Value<Pointer>,
+        pitch: Value<Integer>,
+        row: Value<Integer>,
+        col: Value<Integer>,
+    ) -> Value<Pointer> {
         let index = define(b, |dst| Inst::Madd {
             dst,
             a: row,
             b: pitch,
             addend: col,
         });
-        let address = define(b, |dst| Inst::AddLsl2 {
+        define(b, |dst| Inst::AddLsl2 {
             dst,
             base: out,
             index,
-        });
+        })
+    }
+
+    fn store(
+        b: &mut Builder<Self>,
+        base: Value<Pointer>,
+        values: &[Self::Lane],
+        lanes: u32,
+    ) -> Value<Pointer> {
+        let (&value, rest) = values
+            .split_first()
+            .expect("a column writes at least one vector");
         if u64::from(lanes) == Self::FILE.vector_bytes() / u64::from(S_BYTES) {
-            b.push(Inst::StrQ {
+            // All stores are disjoint. Address later vectors by displacement,
+            // so only one instruction reads and updates the loop cursor.
+            for (offset, &src) in (1..).zip(rest) {
+                b.push(Inst::StrQ {
+                    src,
+                    addr: Mem {
+                        base,
+                        offset: offset * Q_BYTES,
+                    },
+                });
+            }
+            let bytes = u8::try_from(values.len() * Q_BYTES as usize)
+                .expect("positive post-index fits imm9");
+            let base = b.tie(base);
+            let next = base.write();
+            b.push(Inst::StoreBatch {
+                base,
                 src: value,
-                addr: Mem {
-                    base: address,
-                    offset: 0,
-                },
+                bytes,
             });
-            return;
+            return next;
         }
-        let mut next = address;
+        assert!(rest.is_empty(), "a partial vector must be the only store");
+        let mut next = base;
         for lane in 0..lanes as u8 {
             let base = b.tie(next);
             next = base.write();
@@ -1242,6 +1382,7 @@ impl IsaBackend for Neon {
                 lane,
             });
         }
+        next
     }
 
     /// `umaxv` (a dead `True` arm: no lane is set) or `uminv` then `mvn` (a

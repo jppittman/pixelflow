@@ -103,6 +103,21 @@ pub(super) enum Gp<S: Stage> {
         dst: S::Write<Integer>,
         slot: S::Slot,
     },
+    Bump {
+        dst: S::Tie<Pointer>,
+        bytes: u8,
+        flags: S::Write<Flags>,
+    },
+    Advance {
+        dst: S::Tie<Integer>,
+        stride: u8,
+        flags: S::Write<Flags>,
+    },
+    CompareIndex {
+        index: S::Read<Integer>,
+        end: S::Read<Integer>,
+        flags: S::Write<Flags>,
+    },
     /// `test src32, src32`: ZF iff the low half is zero.
     Test {
         flags: S::Write<Flags>,
@@ -214,6 +229,21 @@ impl Gp<Selected> {
                 dst: f.write(dst),
                 slot: f.slot(*slot),
             },
+            Gp::Bump { dst, bytes, flags } => Gp::Bump {
+                dst: f.tie(dst),
+                bytes: *bytes,
+                flags: f.write(flags),
+            },
+            Gp::Advance { dst, stride, flags } => Gp::Advance {
+                dst: f.tie(dst),
+                stride: *stride,
+                flags: f.write(flags),
+            },
+            Gp::CompareIndex { index, end, flags } => Gp::CompareIndex {
+                index: f.read(*index),
+                end: f.read(*end),
+                flags: f.write(flags),
+            },
             Gp::Test { flags, src } => Gp::Test {
                 flags: f.write(flags),
                 src: f.read(*src),
@@ -299,6 +329,13 @@ impl<'m, B: IsaBackend> Gp<Bound<'m, B>> {
             Gp::ReloadInt { dst, slot } => {
                 reload_into(&mut inst, dst, *slot);
             }
+            Gp::Bump { dst, bytes, .. } => {
+                inst.extend(&[0x48 | bit(dst, 3), 0x83, modrm_rr(Digit::ADD, dst), *bytes]);
+            }
+            Gp::Advance { dst, stride, .. } => {
+                inst.extend(&[0x48 | bit(dst, 3), 0x83, modrm_rr(Digit::ADD, dst), *stride]);
+            }
+            Gp::CompareIndex { index, end, .. } => inst.extend(&rr(0x39, index, end)),
             Gp::Test { src, .. } => {
                 if bit(src, 3) == 1 {
                     inst.push(0x45);
@@ -497,8 +534,65 @@ impl<B: X86> IsaBackend for B {
         }))
     }
 
-    fn store(b: &mut Builder<Self>, store: Store<Self>) {
-        B::store(b, store);
+    fn index(b: &mut Builder<Self>, imm: u32) -> Value<Integer> {
+        define(b, |dst| Gp::MovImm32 { dst, imm })
+    }
+
+    fn coordinate(b: &mut Builder<Self>, src: Value<Integer>) -> Self::Lane {
+        let scalar = emit(b, |dst| Inst::IndexScalar { dst, src });
+        let vector: Value<Vector> = emit(b, |dst| Inst::SplatScalar { dst, src: scalar });
+        B::param_lane(vector.name())
+    }
+
+    fn advance(b: &mut Builder<Self>, index: Value<Integer>, stride: u32) -> Value<Integer> {
+        let dst = b.tie(index);
+        let result = dst.write();
+        let flags = b.def();
+        let stride = i8::try_from(stride).expect("lattice stride fits imm8") as u8;
+        b.push(Op::General(Gp::Advance { dst, stride, flags }));
+        result
+    }
+
+    fn repeat(b: &mut Builder<Self>, index: Value<Integer>, end: Value<Integer>, edges: Edges) {
+        let flags = b.def();
+        let condition = flags.value();
+        b.push(Op::General(Gp::CompareIndex { index, end, flags }));
+        branch(b, Cond::B, condition, edges);
+    }
+
+    fn address(
+        b: &mut Builder<Self>,
+        out: Value<Pointer>,
+        pitch: Value<Integer>,
+        row: Value<Integer>,
+        col: Value<Integer>,
+    ) -> Value<Pointer> {
+        element_address(b, out, pitch, (row, col))
+    }
+
+    fn store(
+        b: &mut Builder<Self>,
+        base: Value<Pointer>,
+        values: &[Self::Lane],
+        lanes: u32,
+    ) -> Value<Pointer> {
+        let [value] = values else {
+            unreachable!("x86 emits one vector per column trip")
+        };
+        let bytes = i8::try_from(lanes * 4).expect("a vector fits a signed imm8") as u8;
+        B::store(
+            b,
+            Store {
+                base,
+                value: *value,
+                lanes,
+            },
+        );
+        let dst = b.tie(base);
+        let next = dst.write();
+        let flags = b.def();
+        b.push(Op::General(Gp::Bump { dst, bytes, flags }));
+        next
     }
 
     fn branch(b: &mut Builder<Self>, test: Test<Self>, edges: Edges) {
@@ -626,16 +720,13 @@ pub(super) fn define<B: X86, C: Class>(
     value
 }
 
-/// `out + 4·(row·pitch + col)`: where the lattice's store writes. Each index
-/// is lane 0 of its binder, truncated.
+/// `out + 4·(row·pitch + col)`: where the lattice's store writes.
 pub(super) fn element_address<B: X86>(
     b: &mut Builder<B>,
     out: Value<Pointer>,
     pitch: Value<Integer>,
-    (row, col): (Value<Vector>, Value<Vector>),
+    (row, col): (Value<Integer>, Value<Integer>),
 ) -> Value<Pointer> {
-    let row = emit(b, |dst| Inst::Cvtt { dst, src: row });
-    let col = emit(b, |dst| Inst::Cvtt { dst, src: col });
     let (scaled, flags) = (b.tie(row), b.def());
     let row_pitch = scaled.write();
     b.push(Op::General(Gp::Imul {
@@ -1674,6 +1765,15 @@ pub(super) enum Inst<S: Stage, T: X86> {
         dst: S::Write<Vector>,
         slot: S::Slot,
     },
+    /// VCVTSI2SS converts the zero-extended lattice index as a signed i64.
+    IndexScalar {
+        dst: S::Write<Vector>,
+        src: S::Read<Integer>,
+    },
+    SplatScalar {
+        dst: S::Write<Vector>,
+        src: S::Read<Vector>,
+    },
     /// `vcvttss2si dst, src`: lane 0, truncated to a 64-bit integer. EVEX
     /// where the tier is AVX-512, so the source may be `zmm16..31`.
     Cvtt {
@@ -1762,6 +1862,14 @@ impl<T: X86> Inst<Selected, T> {
                 dst: f.write(dst),
                 slot: f.slot(*slot),
             },
+            Inst::IndexScalar { dst, src } => Inst::IndexScalar {
+                dst: f.write(dst),
+                src: f.read(*src),
+            },
+            Inst::SplatScalar { dst, src } => Inst::SplatScalar {
+                dst: f.write(dst),
+                src: f.read(*src),
+            },
             Inst::Cvtt { dst, src } => Inst::Cvtt {
                 dst: f.write(dst),
                 src: f.read(*src),
@@ -1812,6 +1920,9 @@ impl<'m, T: X86> Inst<Bound<'m, T>, T> {
             Inst::LoadConst { dst, .. } => Code::<T>::m0f38_66(0x18).rip(dst),
             Inst::SpillVector { src, slot } => Code::<T>::m0f(0x11).frame(src, *slot),
             Inst::ReloadVector { dst, slot } => Code::<T>::m0f(0x10).frame(dst, *slot),
+            // Only the low scalar survives the following broadcast.
+            Inst::IndexScalar { dst, src } => Code::<T>::m0f_f3(0x2A).w1().xmm().rrr(dst, dst, src),
+            Inst::SplatScalar { dst, src } => Code::<T>::m0f38_66(0x18).rr(dst, src),
             Inst::Cvtt { dst, src } => Code::<T>::m0f_f3(0x2C).w1().rr(dst, src),
             Inst::Movq { dst, src } => Code::<T>::m0f_66(0x6E).w1().xmm().rr(dst, src),
             Inst::StoreBatch { dst, src } => Code::<T>::m0f(0x11).rm(src, &dst.base, dst.disp),

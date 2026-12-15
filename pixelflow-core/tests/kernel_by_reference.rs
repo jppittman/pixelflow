@@ -105,8 +105,8 @@ fn a_warp_reaches_through_a_named_sampler() {
     let sampler = grid.kernel();
     let warp = |k: &Kernel| {
         k.at(
-            &Kernel::x().mul(&Kernel::constant(0.5)),
-            &Kernel::y().add(&Kernel::constant(1.0)),
+            Kernel::x().mul(&Kernel::constant(0.5)),
+            Kernel::y().add(&Kernel::constant(1.0)),
         )
     };
     assert_eq!(render(&warp(&sampler.by_ref())), render(&warp(&sampler)));
@@ -215,8 +215,8 @@ fn an_applied_name_renders_what_the_warped_body_renders() {
     let body = Kernel::x()
         .mul(&Kernel::x())
         .add(&Kernel::y().mul(&Kernel::constant(3.5)));
-    let first = |k: &Kernel| k.at(&Kernel::y(), &Kernel::x().add(&Kernel::constant(2.0)));
-    let second = |k: &Kernel| k.at(&Kernel::x().mul(&Kernel::constant(0.5)), &Kernel::y());
+    let first = |k: &Kernel| k.at(Kernel::y(), Kernel::x().add(&Kernel::constant(2.0)));
+    let second = |k: &Kernel| k.at(Kernel::x().mul(&Kernel::constant(0.5)), Kernel::y());
 
     let named = second(&first(&body.by_ref()));
     let (arena, root) = named.parts();
@@ -249,7 +249,7 @@ fn warped_copies_of_one_name_render_what_the_inlined_copies_render() {
         (0..COPIES)
             .map(|c| {
                 let shift = Kernel::constant(c as f32 * 2.0);
-                unit.at(&Kernel::x().sub(&shift), &Kernel::y().sub(&shift))
+                unit.at(Kernel::x().sub(&shift), Kernel::y().sub(&shift))
             })
             .reduce(|a, b| a.min(&b))
             .expect("COPIES is nonzero")

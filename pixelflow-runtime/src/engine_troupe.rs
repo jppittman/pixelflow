@@ -15,31 +15,34 @@ use crate::display::platform::PlatformActor;
 use crate::engine_core::{EngineCore, EngineOut};
 use crate::error::RuntimeError;
 use crate::platform::{ActivePlatform, PlatformMemory, PlatformPixel};
-use crate::vsync_actor::{RenderedResponse, VsyncCommand, VsyncCore, VsyncManagement, VsyncWiring};
-use actor_scheduler::actors::{Schedule, Timer};
 use actor_scheduler::host::{GreenThread, Host};
-use actor_scheduler::mealy::{Flush, Lanes, NoLane, Node, Transducer, send_port};
+#[cfg(test)]
+use actor_scheduler::mealy::{Flush, send_port};
+use actor_scheduler::mealy::{Lanes, NoLane, Node, Transducer};
 use actor_scheduler::{
-    Actor, ActorBuilder, ActorHandle, ActorScheduler, ActorStatus, ActorTypes, GreenSender,
-    HandlerError, HandlerResult, Message, SchedulerParams, SendError, SystemStatus, TroupeActor,
-    green_channel,
+    Actor, ActorBuilder, ActorHandle, ActorStatus, ActorTypes, GreenSender, HandlerError,
+    HandlerResult, Message, SchedulerParams, SendError, SystemStatus, TroupeActor, green_channel,
 };
-use pixelflow_graphics::render::renderer::{RenderResponse, RendererActor, RendererHandle};
+use pixelflow_graphics::render::renderer::{RenderResponse, RendererActor};
 use std::convert::Infallible;
-use std::ops::ControlFlow;
 use std::sync::Arc;
+#[cfg(test)]
 use std::time::Duration;
+
+mod launch;
+enum Registered {
+    External(Arc<dyn Application + Send + Sync>),
+    Inline(Box<crate::api::public::SceneApp>),
+}
 
 /// Engine handler - coordinates app, rendering, display.
 pub struct EngineHandler {
     /// Handle to the display driver actor.
     driver: ActorHandle<DisplayData, DisplayControl, DisplayMgmt>,
-    /// The vsync green node's control edge (`UpdateRefreshRate`, `ReturnToken`, ...).
-    vsync_control: Option<GreenSender<VsyncCommand>>,
     /// A handle to the green host itself, for the shutdown cascade — sending it
-    /// `Message::Shutdown` stops both green nodes it hosts (vsync and the render coordinator)
+    /// `Message::Shutdown` stops the render coordinator
     /// along with everything else the host owns.
-    vsync_host: Option<ActorHandle<Infallible, Infallible, Infallible>>,
+    green_host: Option<ActorHandle<Infallible, Infallible, Infallible>>,
     /// The render coordinator's data lane (`coordinator_node.rs`): window grants, scene
     /// submissions, and advance nudges, relayed from the driver/app/vsync edges below. `None`
     /// until `EngineControl::GreenReady` arrives.
@@ -52,7 +55,7 @@ pub struct EngineHandler {
     /// `GreenReadyBundle`'s doc).
     renderer_forwarder: Option<ActorHandle<Infallible, Infallible, Infallible>>,
     /// Handle to the application (for event forwarding).
-    app_handle: Option<Arc<dyn Application + Send + Sync>>,
+    app_handle: Option<Registered>,
     /// The pure mediator: decides what to do with each message and returns it as an
     /// [`EngineOut`] word for `flush` to deliver. Owns none of the handles above.
     core: EngineCore,
@@ -86,9 +89,10 @@ actor_scheduler::troupe! {
 // Implement Actor for EngineHandler
 impl Actor<EngineData, EngineControl, AppManagement> for EngineHandler {
     fn handle_data(&mut self, data: EngineData) -> HandlerResult {
-        let out = self.core.step_data(data)?;
-        self.flush(out);
-        Ok(())
+        let out = self
+            .core
+            .step(crate::engine_core::EngineInput::Event(data))?;
+        self.flush(out)
     }
 
     fn handle_control(&mut self, ctrl: EngineControl) -> HandlerResult {
@@ -97,22 +101,21 @@ impl Actor<EngineData, EngineControl, AppManagement> for EngineHandler {
         let ctrl = match ctrl {
             EngineControl::GreenReady(bundle) => {
                 let GreenReadyBundle {
-                    vsync_control,
                     coordinator,
                     host,
                     forwarder,
                 } = *bundle;
-                self.vsync_control = Some(vsync_control);
                 self.coordinator = Some(coordinator);
-                self.vsync_host = Some(host);
-                self.renderer_forwarder = Some(forwarder);
+                self.green_host = Some(host);
+                self.renderer_forwarder = forwarder;
                 return Ok(());
             }
             other => other,
         };
-        let out = self.core.step_control(ctrl)?;
-        self.flush(out);
-        Ok(())
+        let out = self
+            .core
+            .step(crate::engine_core::EngineInput::Command(ctrl))?;
+        self.flush(out)
     }
 
     fn handle_management(&mut self, mgmt: AppManagement) -> HandlerResult {
@@ -133,104 +136,24 @@ impl Actor<EngineData, EngineControl, AppManagement> for EngineHandler {
             }
             AppManagement::RegisterApp(app) => {
                 log::info!("Application handle registered");
-                self.app_handle = Some(app);
+                self.app_handle = Some(Registered::External(app));
+                return Ok(());
+            }
+            AppManagement::RegisterMachine(app) => {
+                self.app_handle = Some(Registered::Inline(app));
                 return Ok(());
             }
             other => other,
         };
-        let out = self.core.step_management(mgmt)?;
-        self.flush(out);
-        Ok(())
+        let out = self
+            .core
+            .step(crate::engine_core::EngineInput::Application(mgmt))?;
+        self.flush(out)
     }
 
     fn handle_os(&mut self, _status: SystemStatus) -> Result<ActorStatus, HandlerError> {
         // engine has no external channels which might be busy
         Ok(ActorStatus::Idle)
-    }
-}
-
-/// Bridges the renderer's response channel straight into the render coordinator's own green
-/// node — no engine round-trip (step 5c of the mesh migration doc).
-///
-/// [`RendererActor`] hands completed frames back over a bare `mpsc::Sender` so
-/// pixelflow-graphics stays decoupled from any particular consumer's message enum. This actor
-/// is the one place that channel meets the coordinator's management lane — `handle_os` blocking
-/// on `response_rx.recv()` *is* the actor, the same way `PtyReader::handle_os` blocking on
-/// `epoll_wait` is that actor's entire job.
-///
-/// The forward to `coordinator` uses [`GreenSender::send`], not the scheduler's port sender:
-/// this is a handler pushing into another actor's inbox, not a `Wiring::flush`, so the
-/// bounded-backoff-then-loud-timeout posture is the right one — `mealy::send_port` is reserved
-/// for flush (see its doc).
-///
-/// The scheduler only calls `handle_os` after the doorbell has woken at least once, so — same
-/// as `PtyReader` waiting for its first `Bind` — this actor needs one doorbell ring to start its
-/// loop; `spawn_renderer` rings it right after spawning the thread. Once `handle_os` returns
-/// `Busy` the scheduler keeps re-entering it without waiting on the doorbell again, so from then
-/// on the loop is self-sustaining.
-struct RasterizerForwarder {
-    response_rx:
-        std::sync::mpsc::Receiver<RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>>,
-    coordinator: GreenSender<RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>>,
-    /// Sends itself `Shutdown` once the renderer drops its sender, so the scheduler loop
-    /// (and the OS thread underneath it) actually exits instead of parking on an empty
-    /// doorbell forever. `Quit`/`AppManagement::Quit`/`CloseRequested` also send `Shutdown`
-    /// here directly; this is the fallback for whichever signal arrives second.
-    self_handle: Option<ActorHandle<Infallible, Infallible, Infallible>>,
-}
-
-impl ActorTypes for RasterizerForwarder {
-    type Data = Infallible;
-    type Control = Infallible;
-    type Management = Infallible;
-}
-
-impl Actor<Infallible, Infallible, Infallible> for RasterizerForwarder {
-    fn handle_data(&mut self, msg: Infallible) -> HandlerResult {
-        match msg {}
-    }
-
-    fn handle_control(&mut self, msg: Infallible) -> HandlerResult {
-        match msg {}
-    }
-
-    fn handle_management(&mut self, msg: Infallible) -> HandlerResult {
-        match msg {}
-    }
-
-    fn handle_os(&mut self, _status: SystemStatus) -> Result<ActorStatus, HandlerError> {
-        match self.response_rx.recv() {
-            Ok(response) => match self.coordinator.send(response) {
-                Ok(()) => Ok(ActorStatus::Busy),
-                Err(SendError::Disconnected) => {
-                    log::warn!("Coordinator gone; renderer forwarder shutting down");
-                    self.shut_down();
-                    Ok(ActorStatus::Idle)
-                }
-                // The render credit bounds this edge to one in flight, so the ring should never
-                // stay full past the backoff window — a timeout means the host is wedged, and
-                // the answer is a loud crash, not quiet retrying.
-                Err(SendError::Timeout) => {
-                    panic!("green host unresponsive: coordinator forward relay timed out")
-                }
-            },
-            Err(_) => {
-                // The renderer shut down and dropped its sender; there is nothing left to
-                // forward, so this actor's work is done too.
-                self.shut_down();
-                Ok(ActorStatus::Idle)
-            }
-        }
-    }
-}
-
-impl RasterizerForwarder {
-    fn shut_down(&mut self) {
-        if let Some(handle) = self.self_handle.take()
-            && let Err(e) = handle.send(Message::Shutdown)
-        {
-            log::debug!("Renderer forwarder self-shutdown send failed: {}", e);
-        }
     }
 }
 
@@ -242,13 +165,36 @@ impl EngineHandler {
     /// `CloseRequested` (which sets both `app` and `quit` in the same word) reaches the app
     /// before the shutdown cascade drops its handle — matching what all three quit paths did
     /// before this split.
-    fn flush(&mut self, out: EngineOut) {
+    fn flush(&mut self, out: EngineOut) -> HandlerResult {
         if let Some(event) = out.app {
-            // Silently dropped if no app is registered yet, matching every `if let Some(app) =
-            // &self.app_handle` guard this replaces.
-            if let Some(app) = &self.app_handle {
-                app.send(event)
-                    .expect("failed to send to app. it probably crashed");
+            use crate::api::public::{AppData, EngineEvent, EngineEventData};
+            match self
+                .app_handle
+                .as_mut()
+                .expect("engine event before registration")
+            {
+                Registered::External(app) => app.send(event).expect("application rejected event"),
+                Registered::Inline(app) => {
+                    let requested = match &event {
+                        EngineEvent::Data(EngineEventData::RequestFrame { target, .. }) => {
+                            Some(*target)
+                        }
+                        _ => None,
+                    };
+                    let scene = app.step(event)?;
+                    if let Some(target) = requested {
+                        let data = scene.map_or(AppData::Skipped, |scene| AppData::RenderFrame {
+                            target,
+                            scene,
+                        });
+                        let result = self.core.step(crate::engine_core::EngineInput::Event(
+                            EngineData::FromApp(data),
+                        ))?;
+                        self.flush(result)?;
+                    } else {
+                        assert!(scene.is_none(), "scene returned outside a frame request");
+                    }
+                }
             }
         }
 
@@ -268,13 +214,10 @@ impl EngineHandler {
             self.send_coordinator(data);
         }
 
-        if let Some(cmd) = out.vsync_control {
-            self.send_vsync_control(cmd);
-        }
-
         if out.quit {
             self.shut_down();
         }
+        Ok(())
     }
 
     /// The `coordinator` port: every window grant, scene submission, and advance nudge the
@@ -304,23 +247,6 @@ impl EngineHandler {
         }
     }
 
-    /// The `vsync_control` port — `ReturnToken` and `UpdateRefreshRate`. Same discipline as
-    /// [`Self::send_coordinator`]: the scheduler's bounded blocking is the backpressure, a
-    /// timeout is a wedged host and fails loudly, and a disconnect is an ordinary shutdown
-    /// race. (In practice this edge never even blocks: `ReturnToken`s outstanding are bounded
-    /// by `MAX_TOKENS`, below the ring's capacity.)
-    fn send_vsync_control(&mut self, cmd: VsyncCommand) {
-        let Some(tx) = &self.vsync_control else {
-            return; // Not configured yet, or the green host has already shut down.
-        };
-        match tx.send(cmd) {
-            Ok(()) | Err(SendError::Disconnected) => {}
-            Err(SendError::Timeout) => {
-                panic!("green host unresponsive: vsync control relay timed out")
-            }
-        }
-    }
-
     /// The shutdown cascade all three quit paths (`EngineControl::Quit`,
     /// `AppManagement::Quit`, `DisplayEvent::CloseRequested`) share: the green host, the
     /// renderer forwarder, drop the app handle, driver, then self. Any app notification for a
@@ -335,13 +261,12 @@ impl EngineHandler {
     /// forwarder below already relies on one hop downstream), so the cascade still reaches it,
     /// just by the handle dropping rather than a message arriving.
     fn shut_down(&mut self) {
-        if let Some(host) = &self.vsync_host {
+        if let Some(host) = &self.green_host {
             host.send(Message::Shutdown)
                 .expect("Failed to shutdown green host on Quit");
         }
         // The host shutting down drops its lanes' receivers; drop our ends too so nothing
         // downstream mistakes a dead node for one still configured.
-        self.vsync_control = None;
         self.coordinator = None;
         if let Some(forwarder) = &self.renderer_forwarder {
             forwarder
@@ -360,73 +285,12 @@ impl EngineHandler {
     }
 }
 
-/// Spawn the renderer actor with its bootstrap handshake, and the forwarder that turns its
-/// bare `mpsc` responses into direct sends on the coordinator's management lane.
-///
-/// A free function, not a method on `EngineHandler`: nothing here needs the engine any more once
-/// the forwarder's target is the coordinator instead of it (step 5c of the mesh migration doc).
-/// Called once from `Troupe::with_config`, before the green-host thread spawns — it needs only
-/// `render_threads` from config and the coordinator's already-built management-lane sender.
-///
-/// Returns the renderer's own handle (which goes straight into `CoordinatorWiring`, never to
-/// the engine — see `GreenReadyBundle`'s doc for why it can't be shared) and the forwarder's
-/// handle (which the engine keeps for its shutdown cascade).
-fn spawn_renderer(
-    render_threads: usize,
-    coordinator: GreenSender<RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>>,
-) -> (
-    RendererHandle<PlatformPixel, WindowMeta, PlatformMemory>,
-    ActorHandle<Infallible, Infallible, Infallible>,
-) {
-    // Step 1: Spawn renderer with setup handle
-    let (setup_handle, _rasterizer_thread) =
-        RendererActor::<PlatformPixel, WindowMeta, PlatformMemory>::spawn_with_setup(
-            render_threads,
-        );
-
-    // Step 2: Create response channel (the forwarder receives render results here)
-    let (response_tx, response_rx) =
-        std::sync::mpsc::channel::<RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>>();
-
-    // Step 3: Run the forwarder as a real actor rather than a bare thread — it is addressable (a
-    // real Shutdown on the Quit paths, not an implicit exit whenever the renderer happens to
-    // drop its sender), managed the same way the rest of the troupe is. Its lanes are
-    // `Infallible`: nothing but `Shutdown` and the doorbell ever reaches it, so
-    // `data_buffer_size` of 1 is a formality.
-    let mut builder = ActorBuilder::new(1, None);
-    let self_handle = builder.add_producer();
-    let forwarder_handle = builder.add_producer();
-    let mut forwarder_scheduler: ActorScheduler<Infallible, Infallible, Infallible> =
-        builder.build();
-    let mut forwarder = RasterizerForwarder {
-        response_rx,
-        coordinator,
-        self_handle: Some(self_handle),
-    };
-    std::thread::Builder::new()
-        .name("renderer-forwarder".into())
-        .spawn(move || {
-            forwarder_scheduler.run(&mut forwarder);
-        })
-        .expect("failed to spawn renderer forwarder thread");
-    // The scheduler blocks on its doorbell until woken; with `Infallible` lanes there is no
-    // message to send, so ring the doorbell directly to start the loop.
-    forwarder_handle.waker().wake();
-
-    // Step 4: Complete bootstrap - register response channel and get full handle
-    let rasterizer_handle = setup_handle.register(response_tx);
-
-    log::info!("Renderer actor initialized via bootstrap");
-    (rasterizer_handle, forwarder_handle)
-}
-
 // Implement TroupeActor for EngineHandler — takes ownership of per-actor Directory
 impl TroupeActor<Directory> for EngineHandler {
     fn new(dir: Directory) -> Self {
         Self {
             driver: dir.driver,
-            vsync_control: None, // Set via EngineControl::GreenReady once the green host is up
-            vsync_host: None,
+            green_host: None,
             coordinator: None, // Set via EngineControl::GreenReady once the green host is up
             self_handle: Some(dir.engine),
             renderer_forwarder: None, // Set via EngineControl::GreenReady
@@ -439,64 +303,19 @@ impl TroupeActor<Directory> for EngineHandler {
 // Implement TroupeActor for DriverActor — takes ownership of per-actor Directory
 impl TroupeActor<Directory> for DriverActor<ActivePlatform> {
     fn new(dir: Directory) -> Self {
-        #[cfg(target_os = "macos")]
-        {
-            use crate::platform::MetalOps;
-            let ops = MetalOps::new().expect("Failed to create Metal ops");
-            let platform = PlatformActor::new(ops, dir.engine);
-            DriverActor::new(platform)
-        }
-        #[cfg(target_os = "linux")]
-        {
-            use crate::platform::linux::LinuxOps;
-            let ops = LinuxOps::new().expect("Failed to create Linux ops");
-            let platform = PlatformActor::new(ops, dir.engine);
-            DriverActor::new(platform)
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        {
-            let _ = dir;
-            panic!("Unsupported platform");
-        }
+        DriverActor::new(PlatformActor::new(launch::ops(), dir.engine))
     }
 }
 
 impl Troupe {
-    /// Create troupe, configure the engine, and bring vsync *and the render coordinator* up as
-    /// green nodes (docs/runtime/actor-scheduler-mealy-transducer.md §5, and step 5c of
-    /// `pixelflow-runtime-engine-mesh-migration.md` §8): one "green-host" thread runs a [`Host`]
-    /// hosting both [`Node`]s, stepped by its own [`GreenThread`] rather than either living on a
-    /// dedicated OS thread of its own. The one thread this bootstrap still spawns for vsync is
-    /// the [`Timer`] clock — a green actor may not block, and a clock has to wait.
+    /// Start the platform and host the render coordinator on a green thread.
     pub fn with_config(config: EngineConfig) -> Result<Self, RuntimeError> {
-        // The JIT's ISA tier is decided here, once, before any window opens: a
-        // CPU below the floor is refused now, naming the feature it lacks,
-        // rather than by the first frame's kernel faulting on an instruction
-        // it cannot execute.
-        log::info!("JIT ISA tier: {}", pixelflow_codegen::isa::detect().name());
-
-        // Create troupe with platform-specific waker for the main (driver) actor
-        #[cfg(target_os = "macos")]
-        let mut troupe = {
-            use crate::platform::waker::CocoaWaker;
-            Self::new_with_waker(Some(std::sync::Arc::new(CocoaWaker::new())))
-        };
-        #[cfg(target_os = "linux")]
-        let mut troupe = {
-            use crate::platform::linux::set_shared_waker;
-            use crate::platform::waker::X11Waker;
-            let waker = X11Waker::new();
-            set_shared_waker(waker.clone());
-            Self::new_with_waker(Some(std::sync::Arc::new(waker)))
-        };
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        let mut troupe = Self::new();
+        let mut troupe = launch::troupe();
 
         // Create SPSC handles for initialization (each exposed() creates unique channels).
         // `init.driver` is the coordinator's own driver handle — grabbed here rather than with a
         // separate `exposed()` call, since one call already mints every exposed actor's handle.
         let init = troupe.exposed(); // engine: config messages; driver: the coordinator's handle
-        let vsync_engine = troupe.exposed(); // dedicated engine producer for vsync ticks
 
         // Configure the engine with window settings
         init.engine
@@ -505,7 +324,7 @@ impl Troupe {
             )))
             .map_err(|e| RuntimeError::InitError(format!("Failed to configure engine: {}", e)))?;
 
-        // ── The green host: vsync AND the render coordinator ────────────────────────────
+        // ── The green host: render coordinator ────────────────────────────
         //
         // A host has no lanes of its own (all three types are `Infallible`); work reaches it by
         // pushing straight into an adopted node's inbox with a `GreenSender` and ringing the
@@ -518,16 +337,6 @@ impl Troupe {
         let mut host_sched = host_builder.build();
 
         let waker = host_kick.waker();
-        // Capacities >= MAX_TOKENS (100, `vsync_actor.rs`): the credit argument (design doc
-        // §3.2) needs the ring to hold every possible outstanding tick/`ReturnToken`, so `Full`
-        // on either is provably a bug rather than backpressure to tolerate.
-        let (vsync_data_tx, vsync_data_rx) = green_channel::<RenderedResponse>(128, waker.clone());
-        let (vsync_control_tx, vsync_control_rx) =
-            green_channel::<VsyncCommand>(128, waker.clone());
-        // Capacity 1 is enough: a queued tick is as good as a fresh one, and the clock is the
-        // only producer.
-        let (tick_tx, tick_rx) = green_channel::<VsyncManagement>(2, waker.clone());
-
         // The coordinator's two lanes (§5c): data, fed by the engine shell
         // (Submit/Granted/Advance) — 256 covers every vsync-token-bounded frame request plus
         // every buffer grant that could be outstanding; management, fed directly by the
@@ -543,12 +352,11 @@ impl Troupe {
         // sender as the forwarder's target, so the `SetRasterizerForwardHandle` round trip that
         // used to gate `Configure` is gone entirely.
         let (renderer, forwarder) =
-            spawn_renderer(config.performance.render_threads, coordinator_mgmt_tx);
+            launch::spawn_renderer(config.performance.render_threads, coordinator_mgmt_tx);
 
         init.engine
             .send(Message::Control(EngineControl::GreenReady(Box::new(
                 GreenReadyBundle {
-                    vsync_control: vsync_control_tx,
                     coordinator: coordinator_data_tx,
                     host: host_shutdown,
                     forwarder,
@@ -558,20 +366,13 @@ impl Troupe {
                 RuntimeError::InitError(format!("Failed to hand green handles to engine: {}", e))
             })?;
 
-        let refresh_rate = config.performance.target_fps as f64;
-        let tick_interval = Duration::from_secs_f64(1.0 / refresh_rate);
-
-        // Built here, on the calling thread, then moved into the green-host thread below —
-        // `Timer` is `Send`, so this doesn't need to happen on the thread that owns it.
-        let clock = Timer::spawn("vsync-clock", Schedule::Every(tick_interval), move || {
-            let mut port = Some(VsyncManagement::Tick);
-            match send_port(&mut port, &tick_tx) {
-                Flush::Done => ControlFlow::Continue(()),
-                // A queued tick is as good as this one.
-                Flush::Blocked => ControlFlow::Continue(()),
-                Flush::Disconnected => ControlFlow::Break(()),
-            }
-        });
+        init.driver
+            .send(Message::Control(DisplayControl::Pacing(
+                crate::vsync_actor::VsyncCommand::UpdateRefreshRate(f64::from(
+                    config.performance.target_fps,
+                )),
+            )))
+            .map_err(|e| RuntimeError::InitError(format!("configure platform pacing: {e}")))?;
 
         let coordinator_driver = init.driver;
 
@@ -580,34 +381,12 @@ impl Troupe {
             .spawn(move || {
                 let mut host = Host::new();
 
-                let vsync_core = VsyncCore::started(refresh_rate);
-                let vsync_wiring = VsyncWiring {
-                    engine: vsync_engine.engine,
-                    clock,
-                };
-                let vsync_node = Node::new_with_lanes(
-                    vsync_core,
-                    Lanes {
-                        control: vsync_control_rx,
-                        management: tick_rx,
-                        data: vsync_data_rx,
-                    },
-                    vsync_wiring,
-                    SchedulerParams::DEFAULT,
-                );
-                host.adopt(vsync_node);
-
-                // Adopted after vsync: sweep order between the two is not load-bearing here —
-                // vsync's tick still relays through the engine rather than the coordinator, so
-                // neither node's completion in one sweep depends on the other having already
-                // run in that same sweep.
                 let coordinator_core = CoordinatorCore::new();
                 let coordinator_wiring = CoordinatorWiring {
                     renderer,
                     driver: coordinator_driver,
-                    vsync: vsync_data_tx,
                 };
-                let coordinator_node = Node::new_with_lanes(
+                let coordinator_node = Node::routed(
                     coordinator_core,
                     Lanes {
                         control: NoLane::new(),
@@ -616,6 +395,7 @@ impl Troupe {
                     },
                     coordinator_wiring,
                     SchedulerParams::DEFAULT,
+                    crate::coordinator_node::coordinator_routes(),
                 );
                 host.adopt(coordinator_node);
 
@@ -685,7 +465,17 @@ mod tests {
     /// `EngineHandler` wired to a real driver scheduler (so `driver_control`/`driver_mgmt`
     /// relays are observable) and a held `coordinator` receiver (so `CoordinatorData` arrivals
     /// are observable), with no green host, thread, or renderer in the loop.
+    struct SkipFrames;
+    impl Transducer for SkipFrames {
+        type Input = crate::api::public::EngineEvent;
+        type Output = Option<pixelflow_graphics::render::scene::Scene>;
+        fn step(&mut self, _event: Self::Input) -> Result<Self::Output, HandlerError> {
+            Ok(None)
+        }
+    }
+
     struct Rig {
+        driver_sched: ActorScheduler<DisplayData, DisplayControl, DisplayMgmt>,
         engine: EngineHandler,
         coordinator_rx: SpscReceiver<CoordinatorData>,
     }
@@ -704,7 +494,7 @@ mod tests {
         /// [`with_ring`](Self::with_ring) with explicit backoff tuning, so the timeout test can
         /// wedge in milliseconds instead of the production backoff window.
         fn with_ring_and_params(capacity: usize, params: SchedulerParams) -> Self {
-            let (driver, _driver_sched) = ActorScheduler::new(LANE_BURST, LANE_BUFFER);
+            let (driver, driver_sched) = ActorScheduler::new(LANE_BURST, LANE_BUFFER);
 
             let waker = {
                 let (handle, _sched) =
@@ -716,18 +506,18 @@ mod tests {
 
             let engine = EngineHandler {
                 driver,
-                vsync_control: None,
-                vsync_host: None,
+                green_host: None,
                 coordinator: Some(coordinator),
                 self_handle: None,
                 renderer_forwarder: None,
-                app_handle: None,
+                app_handle: Some(Registered::Inline(Box::new(SkipFrames))),
                 core: EngineCore::new(),
             };
 
             Self {
                 engine,
                 coordinator_rx,
+                driver_sched,
             }
         }
 
@@ -736,6 +526,34 @@ mod tests {
                 .handle_data(data)
                 .expect("engine handled the message");
         }
+    }
+
+    #[test]
+    fn audio_management_reaches_the_driver_without_consuming_frame_credit() {
+        use crate::audio::{AudioManagement, AudioScene};
+        let mut rig = Rig::new();
+        let mut scene = AudioScene::default();
+        let (request, mut grant) = AudioManagement::create();
+        rig.engine
+            .handle_management(AppManagement::Audio(
+                scene.reserve_windows(1.try_into().unwrap()),
+            ))
+            .unwrap();
+        rig.engine
+            .handle_management(AppManagement::Audio(request))
+            .unwrap();
+        let mut driver = NoopDriver::default();
+        rig.driver_sched.poll_once(&mut driver);
+        let window = grant.try_recv().unwrap().unwrap();
+        rig.engine
+            .handle_management(AppManagement::Audio(AudioManagement::destroy(window)))
+            .unwrap();
+        rig.driver_sched.poll_once(&mut driver);
+        assert_eq!(driver.tokens, 0);
+        assert!(matches!(
+            rig.coordinator_rx.try_recv(),
+            Err(actor_scheduler::spsc::TryRecvError::Empty)
+        ));
     }
 
     #[test]
@@ -752,6 +570,9 @@ mod tests {
     fn skipped_frame_does_not_touch_the_coordinator() {
         let mut rig = Rig::new();
         rig.feed(EngineData::FromApp(AppData::Skipped));
+        let mut spy = NoopDriver::default();
+        rig.driver_sched.poll_once(&mut spy);
+        assert_eq!(spy.tokens, 1);
         assert!(rig.coordinator_rx.try_recv().is_err());
     }
 
@@ -845,9 +666,9 @@ mod tests {
         let (mut submits, mut grants) = (0, 0);
         for data in done_rx.iter() {
             match data {
-                CoordinatorData::Submit(_) => submits += 1,
+                CoordinatorData::Submit(_) | CoordinatorData::SubmitFor(..) => submits += 1,
                 CoordinatorData::Granted(_) => grants += 1,
-                CoordinatorData::Advance => {}
+                CoordinatorData::Advance | CoordinatorData::Resized(_) => {}
             }
         }
         assert_eq!(
@@ -884,6 +705,17 @@ mod tests {
         let mut rig = Rig::new();
         let now = Instant::now();
         rig.feed(EngineData::VSync {
+            target: crate::display::messages::FrameTarget {
+                surface: crate::display::messages::Surface {
+                    id: crate::display::messages::WindowId::PRIMARY,
+                    width_px: 800,
+                    height_px: 600,
+                    frame_width: 800,
+                    frame_height: 600,
+                    scale: 1.,
+                },
+                generation: crate::display::messages::Generation::NONE.next(),
+            },
             timestamp: now,
             target_timestamp: now,
             refresh_interval: Duration::from_millis(16),
@@ -895,7 +727,7 @@ mod tests {
     }
 
     #[test]
-    fn window_created_and_resized_relay_advance_to_the_coordinator() {
+    fn window_creation_advances_and_resize_relays_the_drawable_extent() {
         let mut rig = Rig::new();
         let surface = Surface {
             id: WindowId(1),
@@ -917,7 +749,7 @@ mod tests {
         rig.feed(EngineData::FromDriver(DisplayEvent::Resized { surface }));
         assert!(matches!(
             rig.coordinator_rx.try_recv(),
-            Ok(CoordinatorData::Advance)
+            Ok(CoordinatorData::Resized([100, 100]))
         ));
     }
 
@@ -945,7 +777,7 @@ mod tests {
         let starter_handle = builder.add_producer();
         let mut forwarder_sched: ActorScheduler<Infallible, Infallible, Infallible> =
             builder.build();
-        let mut forwarder = RasterizerForwarder {
+        let mut forwarder = launch::RasterizerForwarder {
             response_rx,
             coordinator,
             self_handle: Some(self_handle),
@@ -990,46 +822,37 @@ mod tests {
 
     #[test]
     fn skipped_frame_returns_the_vsync_token() {
-        let (driver, _driver_sched) = ActorScheduler::new(LANE_BURST, LANE_BUFFER);
-        let waker = {
-            let (handle, _sched) = ActorScheduler::<Infallible, Infallible, Infallible>::new(1, 1);
-            handle.waker()
-        };
-        let (vsync_tx, mut vsync_rx) = spsc_channel::<VsyncCommand>(8);
-        let vsync_control = GreenSender::new(vsync_tx, waker);
-
-        let mut engine = EngineHandler {
-            driver,
-            vsync_control: Some(vsync_control),
-            vsync_host: None,
-            coordinator: None,
-            self_handle: None,
-            renderer_forwarder: None,
-            app_handle: None,
-            core: EngineCore::new(),
-        };
-
-        engine
-            .handle_data(EngineData::FromApp(AppData::Skipped))
-            .expect("engine handled the message");
-
-        assert!(
-            matches!(vsync_rx.try_recv(), Ok(VsyncCommand::ReturnToken)),
-            "a skipped frame must still return the vsync token, or the next frame starves"
-        );
+        let mut rig = Rig::new();
+        rig.feed(EngineData::FromApp(AppData::Skipped));
+        let mut spy = NoopDriver::default();
+        rig.driver_sched.poll_once(&mut spy);
+        assert_eq!(spy.tokens, 1);
     }
 
     /// No-op stand-ins for `poll_once`-based observation below: these actors are never meant to
     /// do real work, only to let a scheduler report whether a `Shutdown` landed.
-    struct NoopDriver;
+    #[derive(Default)]
+    struct NoopDriver {
+        tokens: usize,
+        audio: crate::audio::AudioWindows,
+    }
     impl Actor<DisplayData, DisplayControl, DisplayMgmt> for NoopDriver {
         fn handle_data(&mut self, _msg: DisplayData) -> HandlerResult {
             Ok(())
         }
-        fn handle_control(&mut self, _msg: DisplayControl) -> HandlerResult {
+        fn handle_control(&mut self, msg: DisplayControl) -> HandlerResult {
+            if matches!(
+                msg,
+                DisplayControl::Pacing(crate::vsync_actor::VsyncCommand::ReturnToken)
+            ) {
+                self.tokens += 1;
+            }
             Ok(())
         }
-        fn handle_management(&mut self, _msg: DisplayMgmt) -> HandlerResult {
+        fn handle_management(&mut self, msg: DisplayMgmt) -> HandlerResult {
+            if let DisplayMgmt::Audio(cmd) = msg {
+                return self.audio.handle(cmd);
+            }
             Ok(())
         }
         fn handle_os(&mut self, _status: SystemStatus) -> Result<ActorStatus, HandlerError> {
@@ -1088,15 +911,14 @@ mod tests {
     fn quit_shuts_down_the_driver_and_every_configured_handle() {
         let (driver, mut driver_sched) = ActorScheduler::new(LANE_BURST, LANE_BUFFER);
         let (self_handle, mut self_sched) = ActorScheduler::new(LANE_BURST, LANE_BUFFER);
-        let (vsync_host, mut vsync_sched) =
+        let (green_host, mut green_sched) =
             ActorScheduler::<Infallible, Infallible, Infallible>::new(1, 1);
         let (forwarder, mut forwarder_sched) =
             ActorScheduler::<Infallible, Infallible, Infallible>::new(1, 1);
 
         let mut engine = EngineHandler {
             driver,
-            vsync_control: None,
-            vsync_host: Some(vsync_host),
+            green_host: Some(green_host),
             coordinator: None,
             self_handle: Some(self_handle),
             renderer_forwarder: Some(forwarder),
@@ -1109,11 +931,11 @@ mod tests {
             .expect("quit handled");
 
         assert!(
-            eventually_shuts_down(&mut driver_sched, &mut NoopDriver),
+            eventually_shuts_down(&mut driver_sched, &mut NoopDriver::default()),
             "the driver must always receive Shutdown on Quit"
         );
         assert!(
-            eventually_shuts_down(&mut vsync_sched, &mut Never),
+            eventually_shuts_down(&mut green_sched, &mut Never),
             "the green host must receive Shutdown on Quit when configured"
         );
         assert!(
