@@ -1,10 +1,11 @@
 //! Opt-in, synchronous Metal tabulation of scalar kernels on macOS.
-//! The grid owns traversal. Only reductions in the expression become loops.
+//! The grid covers either single samples or complete vertical runs within tiles.
 use crate::{
     CompileError,
     jit_cache::{self, Backend},
 };
 use pixelflow_ir::{ExprArena, ExprId, ExprNode, Kernel, LatticeShape, Lit, OpKind};
+use pixelflow_search::runtime::tiles::{PixelCost, TilePlan};
 use std::{
     collections::HashMap,
     ffi::{CStr, CString, c_char, c_void},
@@ -21,6 +22,7 @@ unsafe extern "C" {
         handle: *mut c_void,
         width: u32,
         height: u32,
+        rows: u32,
         args: *const f32,
         bytes: usize,
         target: *mut c_void,
@@ -31,7 +33,22 @@ unsafe extern "C" {
     ) -> bool;
 }
 
-struct Pipeline(NonNull<c_void>);
+const RUN_ROWS: u32 = 4;
+
+enum Grid {
+    Frame,
+    Runs { tile: [u32; 2], axes: Vec<usize> },
+}
+impl Grid {
+    fn rows(&self) -> u32 {
+        match self {
+            Self::Frame => 1,
+            Self::Runs { .. } => RUN_ROWS,
+        }
+    }
+}
+
+struct Pipeline(NonNull<c_void>, Grid);
 // SAFETY: Metal resources are thread-portable and dispatch is exclusive and synchronous.
 unsafe impl Send for Pipeline {}
 impl Drop for Pipeline {
@@ -130,13 +147,36 @@ impl Program {
             Metal {
                 sort: Sort::Real,
                 destination: Destination::Plane,
-                origin: "0.0f",
+                sampling: Sampling::Indices,
             },
         )
     }
 }
 
 impl Program<u32> {
+    /// Reference dispatch for schedule comparisons on identical inputs.
+    #[cfg(feature = "schedule-experiment")]
+    pub fn frame_pixels(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
+        Self::build(
+            kernel,
+            shape,
+            Metal {
+                sort: Sort::Word,
+                destination: Destination::Plane,
+                sampling: Sampling::Reference,
+            },
+        )
+    }
+
+    /// Pixel partition selected by the compiler, if any.
+    #[must_use]
+    pub fn tile(&self) -> Option<[u32; 2]> {
+        match self.pipeline.1 {
+            Grid::Frame => None,
+            Grid::Runs { tile, .. } => Some(tile),
+        }
+    }
+
     /// Compile a packed word kernel sampled at pixel centers.
     pub fn pixels(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
         Self::build(
@@ -145,7 +185,7 @@ impl Program<u32> {
             Metal {
                 sort: Sort::Word,
                 destination: Destination::Plane,
-                origin: "0.5f",
+                sampling: Sampling::Pixels,
             },
         )
     }
@@ -159,7 +199,7 @@ impl Program<Surface> {
             LatticeShape::new(extent),
             Metal {
                 sort: Sort::Word,
-                origin: "0.5f",
+                sampling: Sampling::Pixels,
                 destination: Destination::Texture,
             },
         )
@@ -187,7 +227,24 @@ impl<T> Program<T> {
         if plan.buffers.len() > 29 {
             return Err("Metal supports up to 29 input tables".into());
         }
-        let pipeline = metal.compile(kernel, shape, &plan.buffers, &plan.uniforms)?;
+        let tile = match metal.sampling {
+            Sampling::Pixels => metal.schedule(kernel, shape, &plan.buffers, &plan.uniforms)?,
+            Sampling::Indices => None,
+            #[cfg(feature = "schedule-experiment")]
+            Sampling::Reference => None,
+        };
+        let pipeline = match tile {
+            Some(t) => metal.emit_grid(
+                &t.arena,
+                t.root,
+                shape,
+                Grid::Runs {
+                    tile: t.tile,
+                    axes: t.axes,
+                },
+            )?,
+            None => metal.compile(kernel, shape, &plan.buffers, &plan.uniforms)?,
+        };
         for decl in &plan.buffers {
             let (_, data) = kernel
                 .buffer_data()
@@ -251,6 +308,7 @@ impl<T> Program<T> {
                 self.pipeline.0.as_ptr(),
                 w,
                 h,
+                self.pipeline.1.rows(),
                 args.as_ptr(),
                 std::mem::size_of_val(args),
                 target,
@@ -302,10 +360,44 @@ enum Destination {
     Texture,
 }
 
+enum Sampling {
+    Indices,
+    Pixels,
+    #[cfg(feature = "schedule-experiment")]
+    Reference,
+}
+
 struct Metal {
     destination: Destination,
     sort: Sort,
-    origin: &'static str,
+    sampling: Sampling,
+}
+// Compare work per run, counting Y-independent expressions once per
+// thread. Neighboring lanes keep contiguous X addresses on every store.
+fn run_cost(plan: &TilePlan, rows: u32) -> u128 {
+    let variance = pixelflow_ir::variance::compute_arena_variance(&plan.arena);
+    let costs = pixelflow_search::egraph::CostModel::latency_prior();
+    plan.arena
+        .nodes()
+        .map(|(id, _)| {
+            let evaluations = if variance[id.0 as usize].is_invariant_in(1) {
+                RUN_ROWS / rows
+            } else {
+                RUN_ROWS
+            };
+            u128::from(evaluations) * costs.cost(plan.arena.kind(id)) as u128
+        })
+        .sum()
+}
+impl PixelCost for Metal {
+    fn frame_cost(&self, frame: &TilePlan) -> u128 {
+        run_cost(frame, 1)
+    }
+    fn tile_cost(&self, tile: &TilePlan) -> Option<u128> {
+        // An X strip alone establishes no new reuse along the run.
+        (tile.axes.contains(&1) && tile.tile[1].is_multiple_of(RUN_ROWS))
+            .then(|| run_cost(tile, RUN_ROWS))
+    }
 }
 impl Backend for Metal {
     type Program = Pipeline;
@@ -316,11 +408,28 @@ impl Backend for Metal {
         root: ExprId,
         shape: LatticeShape,
     ) -> Result<Pipeline, Error> {
+        self.emit_grid(arena, root, shape, Grid::Frame)
+    }
+}
+
+impl Metal {
+    fn emit_grid(
+        &self,
+        arena: &ExprArena,
+        root: ExprId,
+        shape: LatticeShape,
+        grid: Grid,
+    ) -> Result<Pipeline, Error> {
         let (arena, root) =
             pixelflow_ir::passes::legalize_front(arena, root).map_err(CompileError::Legalize)?;
         let (arena, root) = pixelflow_ir::passes::legalize_back(&arena, root);
         let ty = self.sort.msl();
-        let origin = self.origin;
+        let origin = match self.sampling {
+            Sampling::Indices => "0.0f",
+            Sampling::Pixels => "0.5f",
+            #[cfg(feature = "schedule-experiment")]
+            Sampling::Reference => "0.5f",
+        };
         let [w, h] = shape.extent();
         let output = match self.destination {
             Destination::Plane => format!("device {ty}* out [[buffer(0)]]"),
@@ -330,14 +439,46 @@ impl Backend for Metal {
             .map(|i| format!("device const float* table{i} [[buffer({})]], ", i + 2))
             .collect();
         let mut code = format!(
-            "#include <metal_stdlib>\nusing namespace metal;\nkernel void collapse({output}, device const float* u [[buffer(1)]], {tables}uint2 p [[thread_position_in_grid]]) {{\nif(p.x >= {w}u || p.y >= {h}u) return;\nconst float2 xy=float2(p)+{origin};\n"
+            "#include <metal_stdlib>\nusing namespace metal;\nkernel void collapse({output}, device const float* u [[buffer(1)]], {tables}uint2 tid [[thread_position_in_grid]]) {{\n"
         );
-        let result = expression(&arena, root, self.sort, &mut HashMap::new(), &mut code)?;
+        let mut scope = HashMap::new();
+        let rows = grid.rows();
+        let threads = h / rows;
+        code.push_str(&format!(
+            "if(tid.x >= {w}u || tid.y >= {threads}u) return;\n"
+        ));
+        match &grid {
+            Grid::Frame => code.push_str("const uint2 p=tid;\n"),
+            Grid::Runs {
+                tile: [tw, th],
+                axes,
+            } => {
+                code.push_str(&format!("const uint2 base=uint2(tid.x,tid.y*{rows}u);\nconst uint2 tile=base/uint2({tw}u,{th}u);\n"));
+                // Private quotient arguments come from the grid. User slots
+                // retain their original offsets in the device argument block.
+                for (id, node) in arena.nodes() {
+                    if let ExprNode::Uniform(slot) = node {
+                        let i = usize::try_from(slot.0)?;
+                        let value = match axes.get(i) {
+                            Some(axis) => format!("float(tile[{axis}])"),
+                            None => format!("u[{}]", i - axes.len()),
+                        };
+                        scope.insert((id, Sort::Real), value);
+                    }
+                }
+                code.push_str(&format!("#pragma unroll\nfor(uint row=0;row<{rows}u;++row) {{\nconst uint2 p=base+uint2(0,row);\n"));
+            }
+        }
+        code.push_str(&format!("const float2 xy=float2(p)+{origin};\n"));
+        let result = expression(&arena, root, self.sort, &mut scope, &mut code)?;
         match self.destination {
             Destination::Plane => code.push_str(&format!("out[p.y*{w}u+p.x] = {result};\n}}")),
             Destination::Texture => code.push_str(&format!(
                 "out.write(unpack_unorm4x8_to_float({result}).bgra, p);\n}}"
             )),
+        }
+        if matches!(grid, Grid::Runs { .. }) {
+            code.push('}');
         }
         let source = CString::new(code)?;
         let mut message = [0u8; DIAGNOSTIC_BYTES];
@@ -345,7 +486,7 @@ impl Backend for Metal {
         let raw =
             unsafe { pf_compile(source.as_ptr(), message.as_mut_ptr().cast(), message.len()) };
         NonNull::new(raw)
-            .map(Pipeline)
+            .map(|raw| Pipeline(raw, grid))
             .ok_or_else(|| diagnostic(&message))
     }
 }
@@ -405,6 +546,10 @@ fn expression(
         Const(Lit::Real(x)) if want == Sort::Word => format!("{}u", x.to_bits()),
         Const(Lit::Real(x)) => format!("as_type<float>({}u)", x.to_bits()),
         Const(Lit::Mask(m)) => m.to_string(),
+        Unary(Op::IntToFloat, a) => format!(
+            "float(as_type<int>({}))",
+            expression(arena, a, Sort::Word, scope, code)?
+        ),
         Unary(Op::Float, a) => format!(
             "as_type<float>({})",
             expression(arena, a, Sort::Word, scope, code)?
@@ -518,4 +663,44 @@ fn expression(
     code.push_str(&format!("const auto {name}={value};\n"));
     scope.insert((id, want), name.clone());
     Ok(name)
+}
+
+/// Verify the chosen dispatch against the frame and time both on a fixed input.
+/// Reports GPU timestamps and synchronous wall times in alternating order.
+#[cfg(feature = "schedule-experiment")]
+pub fn compare_pixels(name: &str, kernel: &Kernel, shape: LatticeShape) -> Result<(), Error> {
+    use std::time::Instant;
+    let mut baseline = Program::frame_pixels(kernel, shape)?;
+    let mut selected = Program::pixels(kernel, shape)?;
+    let tile = selected.tile();
+    let expected = baseline.collapse()?;
+    let actual = selected.collapse()?;
+    if let Some(i) = expected.iter().zip(actual).position(|(a, b)| a != b) {
+        return Err(format!(
+            "{name} {tile:?} pixel {i}: frame {} selected {}",
+            expected[i], actual[i]
+        )
+        .into());
+    }
+    let mut samples = [[Vec::new(), Vec::new()], [Vec::new(), Vec::new()]];
+    let mut programs = [baseline, selected];
+    for round in 0..44 {
+        for index in [round % 2, 1 - round % 2] {
+            let start = Instant::now();
+            let (_, timing) = programs[index].profile()?;
+            let wall = start.elapsed();
+            if round >= 4 {
+                samples[index][0].push(timing.execution);
+                samples[index][1].push(wall);
+            }
+        }
+    }
+    let medians = samples.map(|pair| {
+        pair.map(|mut v| {
+            v.sort_unstable();
+            v[v.len() / 2]
+        })
+    });
+    eprintln!("Metal {name} {tile:?} frame/selected [GPU, wall] {medians:?}");
+    Ok(())
 }

@@ -375,9 +375,9 @@ mod core_tests {
 
 /// Render actor for parallel frame rendering.
 ///
-/// Owns exactly what [`RenderCore`] cannot: the response channel and the bootstrap handshake
-/// that sets it up. Every decision (pause/resume, thread count, whether to actually render) is
-/// [`RenderCore`]'s job; this type only turns its `Out` into the real `response_tx.send(...)`.
+/// Owns the response channel and startup handshake. The actor sends the
+/// responses produced by `RenderCore`, which manages pause state, thread
+/// count and the decision to draw a frame.
 ///
 /// Use [`spawn_with_setup`](Self::spawn_with_setup) to create and start the actor.
 pub struct RendererActor<P: Pixel, Meta = (), M = Vec<P>> {

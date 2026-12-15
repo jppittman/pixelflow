@@ -66,8 +66,7 @@ impl LatticeBackend for Cpu {
     }
 
     fn compile_pixels(&self, kernel: &Kernel, extent: [u32; 2]) -> Manifold {
-        // The CPU binds its pixel-center origin with the requested row region.
-        self.compile(kernel, extent)
+        Manifold::compile_pixels(kernel, extent)
     }
 }
 

@@ -52,7 +52,10 @@ use alloc::vec::Vec;
 use std::collections::HashMap;
 use std::sync::RwLock;
 
-use pixelflow_codegen::emit::CompiledKernel;
+use pixelflow_codegen::{
+    emit::CompiledKernel,
+    jit_cache::{self, PixelTile},
+};
 use pixelflow_ir::LatticeShape;
 use pixelflow_ir::arena::{BufferDecl, BufferIdentity, UniformDecl, UniformIdentity};
 use pixelflow_ir::{Kernel, Uniform};
@@ -316,6 +319,7 @@ pub struct PlaneRegion {
     /// applies is the constructor's to decide, not the caller's to patch
     /// afterwards.
     origin: [f32; crate::lattice::AXES],
+    pixel_row: Option<usize>,
 }
 
 impl PlaneRegion {
@@ -326,6 +330,7 @@ impl PlaneRegion {
         Self {
             width,
             rows,
+            pixel_row: Some(y0),
             origin: [PIXEL_CENTER, y0 as f32 + PIXEL_CENTER],
         }
     }
@@ -339,6 +344,7 @@ impl PlaneRegion {
         Self {
             width,
             rows,
+            pixel_row: None,
             origin: [x0 as f32, y0 as f32],
         }
     }
@@ -352,6 +358,7 @@ impl PlaneRegion {
         Self {
             width: 1,
             rows: 1,
+            pixel_row: None,
             origin: [x, y],
         }
     }
@@ -435,15 +442,6 @@ impl Manifold {
             extent.iter().all(|&e| e > 0),
             "Manifold::compile: degenerate extent {extent:?}"
         );
-        for decl in kernel.buffers() {
-            assert!(
-                buffer_len(decl) <= EXACT_F32_INDEX,
-                "Manifold::compile: buffer of {} elements exceeds the \
-                 exactly f32-indexable range (2^24); gathers would alias \
-                 adjacent samples",
-                buffer_len(decl)
-            );
-        }
         // The cache keys on structure — buffers and uniforms by dense slot,
         // not identity — so two compositions of one shape share code, and
         // what comes back beside it is *this* composition's link: which
@@ -453,6 +451,24 @@ impl Manifold {
         let shape = LatticeShape::new(extent);
         let linked = pixelflow_codegen::jit_cache::compile(kernel, shape)
             .expect("Manifold: kernel failed to compile");
+        Self::from_link(kernel, shape, linked, None)
+    }
+
+    pub(super) fn compile_pixels(kernel: &Kernel, extent: [u32; 2]) -> Self {
+        assert!(!extent.contains(&0), "empty pixel lattice");
+        let shape = LatticeShape::new(extent);
+        let (linked, tile) =
+            jit_cache::compile_pixels(kernel, shape).expect("compile CPU pixel traversal");
+        Self::from_link(kernel, shape, linked, tile)
+    }
+
+    fn from_link(
+        kernel: &Kernel,
+        shape: LatticeShape,
+        linked: jit_cache::Linked,
+        tile: Option<Arc<PixelTile>>,
+    ) -> Self {
+        let extent = shape.extent();
         assert!(
             linked.buffers.len() <= MAX_BOUND_BUFFERS,
             "Manifold::compile: kernel needs {} buffer slots, over the \
@@ -464,10 +480,20 @@ impl Manifold {
             .buffer_data()
             .map(|(id, data)| (id, Arc::clone(data)))
             .collect();
+        for decl in &linked.buffers {
+            assert!(
+                buffer_len(decl) <= EXACT_F32_INDEX,
+                "Manifold::compile: buffer of {} elements exceeds the \
+                 exactly f32-indexable range (2^24); gathers would alias \
+                 adjacent samples",
+                buffer_len(decl)
+            );
+        }
         let slots: Arc<[BufferDecl]> = linked.buffers.into();
         let link = Arc::new(Link::new(linked.uniforms, kernel.uniforms()));
         Self {
             codes: Arc::new(Codes {
+                tile,
                 kernel: kernel.clone(),
                 slots: Arc::clone(&slots),
                 link: Arc::clone(&link),
@@ -592,6 +618,7 @@ fn buffer_len(decl: &BufferDecl) -> usize {
 /// nothing. Shared between a [`Manifold`] and every [`BoundManifold`] made
 /// from it, so a shape one frame compiled is the next frame's hit.
 struct Codes {
+    tile: Option<Arc<PixelTile>>,
     kernel: Kernel,
     /// The link every shape's code binds against — the same for all of
     /// them, since the link is a function of the kernel's structure alone,
@@ -604,7 +631,7 @@ struct Codes {
 impl Codes {
     /// Run `f` on the code for `shape`, compiling it first on the first
     /// request for that shape.
-    fn with<R>(&self, shape: LatticeShape, f: impl FnOnce(&CompiledKernel) -> R) -> R {
+    fn with<R>(&self, shape: LatticeShape, f: impl FnOnce(&Arc<CompiledKernel>) -> R) -> R {
         {
             let table = self.compiled.read().expect("Manifold: code table poisoned");
             if let Some((_, code)) = table.iter().find(|(s, _)| *s == shape) {
@@ -655,6 +682,27 @@ pub struct BoundManifold {
 }
 
 impl BoundManifold {
+    /// Height of a complete pixel band for the worker scheduler.
+    #[must_use]
+    pub fn preferred_band_rows(&self) -> usize {
+        self.codes
+            .tile
+            .as_ref()
+            .map_or(jit_cache::DEFAULT_BAND_ROWS as usize, |t| t.extent[1])
+    }
+
+    fn pixel_band(&self, region: PlaneRegion) -> Option<(&PixelTile, usize)> {
+        let y = region.pixel_row?;
+        let tile = self.codes.tile.as_deref()?;
+        let [w, h] = tile.extent;
+        (region.width <= self.extent[0] as usize
+            && y.checked_add(region.rows)? <= self.extent[1] as usize
+            && region.width.is_multiple_of(w)
+            && region.rows.is_multiple_of(h)
+            && y.is_multiple_of(h))
+        .then_some((tile, y))
+    }
+
     /// The lattice extents the kernel was compiled for, `[x, y]`.
     #[must_use]
     pub fn extent(&self) -> [u32; crate::lattice::AXES] {
@@ -711,7 +759,8 @@ impl BoundManifold {
     /// The region's `width × rows` is a lattice shape, and the code that
     /// fills it is compiled the first time this manifold is collapsed at that
     /// shape (see [`Manifold`]); after that a band of the same shape is a
-    /// call that allocates nothing.
+    /// cached call. A tiled band uses stack scratch for up to sixteen
+    /// uniform slots including its indices and spills larger blocks once per band.
     ///
     /// # Panics
     ///
@@ -768,12 +817,21 @@ impl BoundManifold {
         );
     }
 
-    /// # Safety
-    ///
-    /// `out` must be writable for `(rows - 1) * stride + width` 4-byte
-    /// elements — which [`BoundManifold::check`] asserted for the slice it
-    /// came from.
-    unsafe fn collapse(&self, region: PlaneRegion, out: *mut f32, stride: usize) {
+    /// Pin the compiled row and a one-sample remainder entry for arbitrary
+    /// index intervals. All shape lookups happen here, before the first pull.
+    #[must_use]
+    pub fn prepare_line(self) -> PreparedLine {
+        let [width, rows] = self.extent;
+        assert_eq!(rows, 1, "expected a one-dimensional lattice");
+        let entry = |n| self.codes.with(LatticeShape::new([n, 1]), Arc::clone);
+        PreparedLine {
+            row: entry(width),
+            point: entry(1),
+            bound: self,
+        }
+    }
+
+    fn context(&self) -> [*const f32; CONTEXT_ENTRIES] {
         // One base pointer per declared slot, in slot order, then the block's
         // in the entry after them when the kernel has arguments, then the
         // origin's. Stack-allocated against the MAX_BOUND_BUFFERS bound
@@ -788,6 +846,53 @@ impl BoundManifold {
         }
         if !self.uniforms.is_empty() {
             ctx[self.buffer_slots] = self.uniforms.as_ptr();
+        }
+        ctx
+    }
+
+    /// # Safety
+    ///
+    /// `out` must be writable for `(rows - 1) * stride + width` 4-byte
+    /// elements — which [`BoundManifold::check`] asserted for the slice it
+    /// came from.
+    unsafe fn collapse(&self, region: PlaneRegion, out: *mut f32, stride: usize) {
+        let mut ctx = self.context();
+        if let Some((tile, y0)) = self.pixel_band(region) {
+            let [w, h] = tile.extent;
+            let prefix = tile.axes.len();
+            let len = prefix + self.uniforms.len();
+            // The common case has only the two private indices. Keep even
+            // animated fields on the stack up to a cache line of arguments.
+            const STACK_WORDS: usize = 16;
+            let mut scratch = [0.; STACK_WORDS];
+            let mut spill;
+            let block = if len <= STACK_WORDS {
+                &mut scratch[..len]
+            } else {
+                spill = alloc::vec![0.;len];
+                &mut spill[..]
+            };
+            block[prefix..].copy_from_slice(&self.uniforms);
+            for row in (0..region.rows).step_by(h) {
+                let y = y0 + row;
+                for x in (0..region.width).step_by(w) {
+                    let index = [x / w, y / h];
+                    for (slot, &axis) in tile.axes.iter().enumerate() {
+                        block[slot] = index[axis] as f32;
+                    }
+                    let origin = [x as f32 + PIXEL_CENTER, y as f32 + PIXEL_CENTER];
+                    ctx[self.buffer_slots] = block.as_ptr();
+                    ctx[self.buffer_slots + 1] = origin.as_ptr();
+                    // SAFETY: pixel_band proves a partition of the checked
+                    // destination. The tile ABI shares every buffer slot
+                    // with the row entry and reads this private block.
+                    unsafe {
+                        tile.code
+                            .call(ctx.as_ptr(), out.add(row * stride + x), stride)
+                    }
+                }
+            }
+            return;
         }
         // Where the band's first sample lies; the code steps X by one per
         // column and Y by one per row from here.
@@ -810,6 +915,43 @@ impl BoundManifold {
     }
 }
 
+/// A bound one-dimensional field with resident code for exact-length pulls.
+/// Moving the origin or changing the interval length needs no allocation,
+/// cache access, or compilation.
+pub struct PreparedLine {
+    bound: BoundManifold,
+    row: Arc<CompiledKernel>,
+    point: Arc<CompiledKernel>,
+}
+
+impl PreparedLine {
+    /// Evaluate precisely the indices `start..start + out.len()` at Y = 0.
+    pub fn collapse_into(&self, mut start: usize, mut out: &mut [f32]) {
+        assert!(
+            start <= EXACT_F32_INDEX && out.len() <= EXACT_F32_INDEX - start,
+            "line exceeds exact sample index range"
+        );
+        let mut ctx = self.bound.context();
+        let width = self.bound.extent[0] as usize;
+        while !out.is_empty() {
+            let (n, code) = if out.len() >= width {
+                (width, &self.row)
+            } else {
+                (1, &self.point)
+            };
+            let (dst, rest) = out.split_at_mut(n);
+            let region = PlaneRegion::at_index(n, 1, start, 0);
+            ctx[self.bound.buffer_slots + 1] = region.origin.as_ptr();
+            // SAFETY: prepare_line pins exactly [n, 1] for each choice.
+            // The split proves the output span. The binding and origin live
+            // through the call and both entries use the same checked link.
+            unsafe { code.call(ctx.as_ptr(), dst.as_mut_ptr(), n) };
+            start += n;
+            out = rest;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -822,6 +964,29 @@ mod tests {
         Kernel::x().mul(&Kernel::constant(100.0)).add(&Kernel::y())
     }
 
+    #[test]
+    fn prepared_line_pulls_exact_subranges_without_the_shape_cache() {
+        use crate::{DiscreteManifold, Lattice};
+        let table = DiscreteManifold::new((0..64).map(|n| n as f32).collect(), 64, 1);
+        let offset = Uniform::new(0.);
+        let field = table.kernel().add(&offset.kernel());
+        let program = Lattice::index(8).compile(&field);
+        let mut block = program.block();
+        block.set(offset, 0.5).unwrap();
+        let line = program.bind(&[]).with_uniforms(&block).prepare_line();
+        program.codes.compiled.write().unwrap().clear();
+        for (start, len) in [(7, 0), (12, 1), (5, 19), (32, 32), (2, 7)] {
+            let mut samples = [-1.; 34];
+            line.collapse_into(start, &mut samples[1..1 + len]);
+            assert_eq!(samples[0], -1.);
+            assert_eq!(samples[1 + len], -1.);
+            for i in 0..len {
+                assert_eq!(samples[i + 1], (start + i) as f32 + 0.5);
+            }
+        }
+        assert!(program.codes.compiled.read().unwrap().is_empty());
+    }
+
     fn expected(col: usize, row: usize) -> f32 {
         (col as f32 + 0.5) * 100.0 + row as f32 + 0.5
     }
@@ -829,6 +994,63 @@ mod tests {
     /// Collapse a kernel of the coordinates themselves and read the plane back:
     /// the region's absolute rows, the sample-center convention, and a
     /// destination whose rows are exactly as wide as the samples, in one.
+    #[test]
+    fn pixel_tiles_rebind_tables_and_uniforms_without_moving_the_origin() {
+        use crate::{DiscreteManifold, Lattice};
+        let extent = [112, 24];
+        let make = || {
+            let id = BufferIdentity::mint();
+            let delta = Uniform::new(-1.);
+            let cell = DiscreteManifold::kernel_for(id, 16, 8);
+            let field = cell
+                .at(
+                    Kernel::x().div(&Kernel::constant(7.)).floor(),
+                    Kernel::y().div(&Kernel::constant(3.)).floor(),
+                )
+                .add(&delta.kernel());
+            let program = Lattice::new(extent).compile_pixels(&field);
+            assert_eq!(program.uniforms().len(), 1);
+            assert_eq!(program.buffers()[0].id, id);
+            (program, id, delta)
+        };
+        let (first, _, _) = make();
+        let (program, id, delta) = make();
+        let tile = program.codes.tile.as_ref().expect("profitable lookup tile");
+        assert_eq!(tile.extent, [7, 3]);
+        assert!(Arc::ptr_eq(
+            first.codes.tile.as_ref().expect("first tile"),
+            tile
+        ));
+        for offset in [0., 100.] {
+            let mut uniforms = program.block();
+            uniforms.set(delta, offset).expect("bind offset");
+            let data = Arc::new((0..128).map(|i| offset + i as f32).collect());
+            let bound = program.bind(&[(id, data)]).with_uniforms(&uniforms);
+            for (w, y, h) in [(112, 0, 24), (105, 6, 9), (111, 4, 7), (112, 1, 6)] {
+                let stride = w + 3;
+                let mut pixels = vec![-1.; stride * h];
+                let region = PlaneRegion::rows(w, y, h);
+                bound.collapse_rows(region, &mut pixels, stride);
+                for (row, line) in pixels.chunks_exact(stride).enumerate() {
+                    for (x, &value) in line.iter().enumerate() {
+                        let expected = if x < w {
+                            offset * 2. + (x / 7 + 16 * ((y + row) / 3)) as f32
+                        } else {
+                            -1.
+                        };
+                        assert_eq!(value, expected, "pixel {x}, {row} of {region:?}");
+                    }
+                }
+            }
+            assert!(
+                bound
+                    .pixel_band(PlaneRegion::at_index(112, 3, 0, 0))
+                    .is_none()
+            );
+            assert_eq!(bound.eval_at(8., 4.), 17. + 2. * offset);
+        }
+    }
+
     #[test]
     fn a_band_collapses_its_absolute_rows_at_sample_centers() {
         let program = Manifold::compile(&coordinate_kernel(), [8, 8]);

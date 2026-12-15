@@ -1,20 +1,22 @@
 # pixelflow-runtime/src/display
 
-**Is.** The seam between the lattice and the OS window (DENOTATION §5: a lattice
-is an extent and nothing else; a resize is a new extent). The OS reports an extent;
-this module has the platform allocate the frames a `collapse` writes into at it,
-lends them, takes them back and shows them. A backend *returns* what happened; one adapter sends it.
+**Is.** This module connects the lattice to the OS window (DENOTATION §5).
+The OS reports a drawable extent. The platform allocates frames at that
+extent, lends them to the renderer and presents the result. Backends
+return observations to the platform actor, which sends them to the engine.
 
 ## Owns
 - The seam: `PlatformOps` and `DriverOut`/`DriverEmit`, the effects a step returns.
 - The adapter `PlatformActor<Ops>`, the only holder of the engine handle here and
   so the only place a `DriverEmit` becomes a send; `DriverActor<P>` is the troupe's
   `[main]` actor.
-- The buffers' lifecycle: `WindowKeeper` holds `n` frames per window generation,
-  `n = PlatformOps::FRAMES` (the platform's number, `>= 1`); at each surface change
-  it has the ops allocate `n` frames at the frame extent, keeps them at rest, grants
-  one on request, takes it back. `Generation`
-  stamps each buffer and `Presented::{Blit, Superseded}` is the one identity check.
+- `PlatformCore` composes pacing and buffer ownership. `VsyncCore` consumes
+  `DriverOut.refresh` observations, commands and render feedback. It can
+  grant one request per refresh, subject to the frame limit and available credit.
+- At a surface change `PlatformActor` asks the ops to allocate
+  `PlatformOps::FRAMES` buffers. `WindowKeeper` installs the pool via
+  `WindowInput::Surface` and grants a waiting request at `EndBatch`.
+  A generation stamp distinguishes current and superseded buffers.
 - The message vocabulary (`Display{Data,Control,Mgmt,Event}`, `Window`, `Surface`).
 
 ## Never
@@ -40,9 +42,9 @@ called `frames` times.
 `messages.rs`: the vocabulary. `MetalOps` and `LinuxOps` live in `platform/`.
 
 ## Enforced by
-- Types: `DriverOut` is the only way out of a `PlatformOps` step; `Window` moves by
-  value (one holder); `Presented` is `#[must_use]` and names the superseded case;
-  the keeper, not the ops, calls `allocate`, so the count is the keeper's alone.
+- `DriverOut` carries the effects of a `PlatformOps` step. `Window` moves by
+  value (one holder). `Presented` is `#[must_use]` and names the superseded case.
+  The keeper checks the size of each new pool.
 - desloppify `effects-are-returned` (cites `DriverOut`).
 - `pixelflow-runtime/tests/platform_actor_tests.rs` (delegation through a mock
   `PlatformOps`; a backend emitting with no engine; `n` frames allocated through the

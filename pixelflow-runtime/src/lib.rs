@@ -1,5 +1,6 @@
 // Public API - organized under api module
 pub mod api;
+pub mod audio;
 
 // Internal modules
 pub mod config;

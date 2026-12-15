@@ -6,6 +6,10 @@ it; §11 lists effects (`Write`/`Seq`) as "not a concept" of the terms, and this
 crate is where the application's effects run.
 
 ## Owns
+- `mealy::Transducer` consumes one input and returns one output or an
+  error. `then` and `on_some` compose machines directly. The scheduled
+  `Node` uses `Routes` to turn lane messages into inputs and `Wiring`
+  to deliver outputs.
 - The lanes: one SPSC ring per producer per lane (`spsc.rs`), drained
   round-robin by a sharded inbox (`sharded.rs`), sealed by `ActorBuilder::build`.
 - The doorbell (`doorbell.rs`): a wake is a level, shutdown a latch, in one atomic
@@ -19,8 +23,9 @@ crate is where the application's effects run.
   `actor-scheduler-macros`, and `actors/` names no domain concept.
 - No unbounded lane: Control and Management rings are bounded
   (`control_mgmt_buffer_size`), so Control cannot carry volume.
-- No sender in a `Transducer` step: it returns its output word, `Wiring`
-  delivers it, a full target parks the rest. A green actor never blocks.
+- A scheduled machine returns its output word to `Wiring`. A full target
+  parks the undelivered ports on the node. A transition must return for
+  other machines on the same host to run.
 - No caller-chosen send policy (`ActorHandle::try_send` is `pub(crate)`) and no
   shutdown as a message: it sets the latch and no `handle_*` sees it.
 - A handler `Err` panics the scheduler thread; so does a flush to a gone target.
@@ -35,8 +40,10 @@ crate is where the application's effects run.
 `ActorTypes` and `Actor`, plus `TroupeActor` to join a `troupe!`.
 
 ## Enforced by
-- Types: `ActorBuilder::build(self)` consumes the registry; `Transducer` has no
-  sender in scope; `unused_must_use = "deny"` covers a send's `Result`.
+- `ActorBuilder::build(self)` consumes the registry. The workspace lint
+  `unused_must_use = "deny"` covers a send's `Result`. The transducer
+  signature supplies no sender, but Rust permits a machine to hold one
+  in its own state.
 - desloppify `actor-lane-choice` (its paths include `actor-scheduler/**`).
 - `tests/priority_and_order.rs` (drain order), `tests/dedicated_thread.rs`
   (`a_flooded_lane_does_not_starve_shutdown`, a gone wiring target panics),

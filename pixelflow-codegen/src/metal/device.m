@@ -85,7 +85,7 @@ void *pf_texture(IOSurfaceRef surface, char *message, size_t capacity) {
     }
 }
 
-bool pf_dispatch(void *handle, uint32_t width, uint32_t height, const float *args,
+bool pf_dispatch(void *handle, uint32_t width, uint32_t height, uint32_t rows, const float *args,
                  size_t bytes, void *target, const void **output, double *seconds, char *message, size_t capacity) {
     @autoreleasepool {
         PFProgram *program = (__bridge PFProgram *)handle;
@@ -129,7 +129,11 @@ bool pf_dispatch(void *handle, uint32_t width, uint32_t height, const float *arg
         for (id<MTLBuffer> table in program.tables)
             [encoder setBuffer:table offset:0 atIndex:slot++];
         NSUInteger lanes = program.pipeline.threadExecutionWidth;
-        MTLSize groups = MTLSizeMake(((NSUInteger)width + lanes - 1) / lanes, height, 1);
+        if (!rows || height % rows) {
+            snprintf(message, capacity, "invalid Metal thread height %u for %u rows", rows, height);
+            return false;
+        }
+        MTLSize groups = MTLSizeMake(((NSUInteger)width + lanes - 1) / lanes, height / rows, 1);
         [encoder dispatchThreadgroups:groups threadsPerThreadgroup:MTLSizeMake(lanes, 1, 1)];
         [encoder endEncoding];
         [command commit];

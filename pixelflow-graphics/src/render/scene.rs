@@ -1,21 +1,17 @@
-//! # Scene: what gets rendered into a frame
+//! # Scenes and frame targets
 //!
-//! A scene is a [`PackedFrame`] — four channel kernels compiled at the
-//! frame's lattice shape, with the pixel pack inside the kernel, which is a
-//! compiled manifold with four channels. Rendering it is **one collapse call
-//! per stripe**, stripes across threads, the kernel's stores landing **in the
-//! frame itself**. No per-batch FFI boundary, no virtual dispatch, no
-//! per-pixel scalar pack, no staging plane and no row copy, and the collapse
-//! kernel's two-level LICM prologues (per call, per row) active. Byte order
-//! comes from the pixel format the frame is stored in
-//! ([`compile_packed_for`], [`compile_platform_packed`]), never from
-//! application code.
+//! [`SceneLattice`] compiles a color field for a backend and extent.
+//! [`SceneProgram::bind`] captures the uniform values for one submission.
+//! CPU scenes write packed words directly to the destination. Workers
+//! claim horizontal bands and fill each with a row traversal or complete
+//! tiles. The frame's [`Pixel`] type determines byte order.
 //!
-//! The cell grid ([`compile_cell_grid_for`]) is one instance of that: a
-//! geometry that denotes four channel kernels over a cell buffer and a
-//! coverage atlas. A procedural shader is another: four kernels and nothing
-//! bound. There is no second lane: S4a deleted the per-batch `Surface`
-//! variant and the work-stealing rasterizer behind it.
+//! A [`Scene::CellGrid`] covers a grid and a constant border. The
+//! [`CellGridView`](crate::render::cell_grid::CellGridView) specializes
+//! metrics at resize. [`compile_cell_grid_for`] supports animated metrics.
+//!
+//! On macOS with the `metal` feature, the runtime's [`RenderTarget`]
+//! implementation can also submit a Metal scene to a BGRA surface.
 
 use crate::render::Pixel;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -169,9 +165,8 @@ mod metal {
 #[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: device exports
 pub use metal::{MetalFrame, MetalScene};
 
-/// A renderable scene: four channel kernels compiled at the frame's lattice
-/// shape, packed to a `u32` pixel inside the kernel. The scene collapses it
-/// one call per stripe, straight into the frame's own memory.
+/// A frame's compiled program and input bindings. Use [`Scene::render`]
+/// for CPU scenes or submit to a compatible [`RenderTarget`].
 #[derive(Clone)]
 pub enum Scene {
     /// A snapshot of a Metal surface program and its uniforms.
@@ -183,12 +178,8 @@ pub enum Scene {
     /// A cell grid: a program that answers for the grid's own index range,
     /// with a constant border over the rest of the frame.
     ///
-    /// The second variant, and the reason there is one: the range a cell
-    /// grid covers is a function of its per-frame *metric*, not of the shape
-    /// it was compiled at, so it cannot be folded into the compiled program
-    /// the way an extent can. Both variants are architecture-gated, because a
-    /// target with no JIT backend has no scene at all rather than a
-    /// different one.
+    /// The grid may cover only part of the frame, even when the metrics
+    /// are fixed. Its program and the border write disjoint regions.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     CellGrid(CellGridPackedFrame),
 }
@@ -207,15 +198,12 @@ impl From<CellGridPackedFrame> for Scene {
     }
 }
 
-/// Compose a colour output for the pixel format `P` and compile it at the
-/// frame's shape: four channel kernels in `[0, 1]` — red, green, blue, alpha,
-/// which is all a colour output ever is — over a `frame[0] × frame[1]` pixel
-/// lattice. What comes back is a compiled manifold the scene collapses one
-/// call per stripe.
+/// Compile a color field for CPU rendering at the frame extent.
+/// The pixel type `P` determines the byte order. [`Scene::render`] checks
+/// that the frame matches the compiled layout before writing pixels.
 ///
-/// This is the constructor a shader author uses. Byte order comes from `P`
-/// itself, so the format the kernel packs for is the format the frame stores,
-/// by construction; the author never sees a shift.
+/// For repeated scenes that can reuse static fields, see
+/// [`SceneLattice::compile_scene`].
 ///
 /// The channel kernels are sampled at **device pixel centers** of the frame
 /// they are compiled for. A shader authored in some other space says so in
@@ -291,8 +279,9 @@ pub(super) fn packed_shifts_of<P: Pixel>(what: &str) -> [u32; 4] {
 /// shift. The grid's metric arrives later, through
 /// `CellGridPackedManifold::params`, without recompiling anything.
 ///
-/// Use [`compile_platform_cell_grid`] when the frame is the platform's own
-/// format, which is the production path.
+/// Use [`compile_platform_cell_grid`] for animated metrics in the platform
+/// format. For layouts that change on resize, use
+/// [`CellGridView`](crate::render::cell_grid::CellGridView).
 ///
 /// # Panics
 ///
@@ -337,8 +326,8 @@ impl core::fmt::Debug for Scene {
 }
 
 impl Scene {
-    /// Render this scene into `frame` with up to `num_threads` workers: one
-    /// collapse call per stripe, stripes pulled by the workers, finished
+    /// Render this scene into `frame` with up to `num_threads` workers.
+    /// Workers pull bands of the height chosen by the lattice, with finished
     /// pixels landing straight in the frame's memory, `frame.pitch()` apart
     /// row to row. The padding after each row is never written.
     pub fn render<P: Pixel + Send, M: DerefMut<Target = [P]>>(
@@ -351,38 +340,38 @@ impl Scene {
             Self::Metal(_) => panic!("Metal scenes require a Metal surface target"),
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             Self::Packed(packed) => {
-                render_bands(packed.shifts(), frame, num_threads, &|band, out, stride| {
-                    packed.collapse_rows(
-                        PlaneRegion::rows(band.width(), band.y0(), band.rows()),
-                        out,
-                        stride,
-                    );
-                })
+                render_bands(
+                    packed.shifts(),
+                    packed.band_rows(),
+                    frame,
+                    num_threads,
+                    &|band, out, stride| {
+                        packed.collapse_rows(
+                            PlaneRegion::rows(band.width(), band.y0(), band.rows()),
+                            out,
+                            stride,
+                        );
+                    },
+                );
             }
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             Self::CellGrid(grid) => {
-                render_bands(grid.shifts(), frame, num_threads, &|band, out, stride| {
-                    grid.collapse_rows(band, out, stride);
-                });
+                render_bands(
+                    grid.shifts(),
+                    grid.band_rows(),
+                    frame,
+                    num_threads,
+                    &|band, out, stride| {
+                        grid.collapse_rows(band, out, stride);
+                    },
+                );
             }
         }
     }
 }
 
-/// Rows one worker claims at a time — the band of the lattice one collapse
-/// call covers.
-///
-/// The unit of scheduling, so the two costs it trades are: a stripe too short
-/// pays the collapse call's per-call LICM prologue too often and claims too
-/// often, while a stripe too tall makes the last worker's straggling stripe
-/// the frame's critical path. Swept at 4 / 8 / 16 / 32 rows on the
-/// psychedelic shader at 1920×1080 and the four values came out within 3% of
-/// each other — inside the run-to-run spread — so the height is chosen for
-/// the property a four-core host cannot show: stripes per worker on a wide
-/// machine. Eight rows keeps at least four stripes per worker up to 32 cores
-/// at 1080p, where sixteen would leave two.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-const STRIPE_ROWS: usize = 8;
+#[cfg(test)]
+const STRIPE_ROWS: usize = pixelflow_codegen::jit_cache::DEFAULT_BAND_ROWS as usize;
 
 /// Collapse a scene over the frame, stripe-parallel, through whatever
 /// `collapse` does with one index band.
@@ -392,10 +381,8 @@ const STRIPE_ROWS: usize = 8;
 /// what coordinate a frame samples them at belongs to the collapse it calls.
 ///
 /// Workers pull fixed-height stripes from one shared cursor until the frame is
-/// done, and each collapses its stripe with ONE call whose stores land in the
-/// frame itself: the collapse ABI steps the output pointer between rows, so
-/// the frame's row stride is simply what it is handed. Nothing is staged,
-/// nothing is copied, and nothing per-worker is allocated.
+/// done. The compiled traversal fills each claim with one row loop or
+/// a sequence of complete tiles, all with the same output pitch.
 ///
 /// Pulling rather than partitioning is what makes a slow stripe survivable —
 /// a row band over a glyph-dense region costs more than one over background,
@@ -403,6 +390,7 @@ const STRIPE_ROWS: usize = 8;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn render_bands<P: Pixel + Send, M: DerefMut<Target = [P]>>(
     shifts: [u32; 4],
+    stripe_rows: usize,
     frame: &mut Frame<P, M>,
     num_threads: usize,
     collapse: &(dyn Fn(IndexRange, &mut [u32], usize) + Sync),
@@ -421,7 +409,7 @@ fn render_bands<P: Pixel + Send, M: DerefMut<Target = [P]>>(
         "packed frame format does not match the shifts its kernel packed \
          for — compile it with `compile_packed_for::<P>`"
     );
-    let workers = worker_count(num_threads, height.div_ceil(STRIPE_ROWS));
+    let workers = worker_count(num_threads, height.div_ceil(stripe_rows));
     // A packed pixel IS a `u32` word here — that is what the kernel's root
     // computed and what `packed_shifts` above just agreed on. The slice is
     // the frame's whole storage, `height` rows `pitch` words apart.
@@ -468,7 +456,7 @@ fn render_bands<P: Pixel + Send, M: DerefMut<Target = [P]>>(
         }
     }
 
-    let stripes = Stripes::new(pixels, STRIPE_ROWS * pitch);
+    let stripes = Stripes::new(pixels, stripe_rows * pitch);
 
     std::thread::scope(|scope| {
         for _ in 0..workers {
@@ -491,7 +479,7 @@ fn render_bands<P: Pixel + Send, M: DerefMut<Target = [P]>>(
                 while let Some((stripe, band)) = stripes.claim() {
                     let rows = band.len() / pitch;
                     collapse(
-                        IndexRange::new(0, stripe * STRIPE_ROWS, width, rows),
+                        IndexRange::new(0, stripe * stripe_rows, width, rows),
                         band,
                         pitch,
                     );
