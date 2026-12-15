@@ -286,6 +286,35 @@ pub fn expand_refs(arena: &mut ExprArena, root: ExprId) -> ExprId {
     })
 }
 
+/// Expose one layer of named calls in caller coordinates. A later layer
+/// reveals calls nested inside the referent. Report the local body, the
+/// actual arguments and the expanded site to consumers pricing pullbacks.
+#[cfg(feature = "std")]
+pub fn open_calls(
+    arena: &mut ExprArena,
+    root: ExprId,
+    mut site: impl FnMut(crate::KernelKey, [ExprId; 2], ExprId),
+) -> ExprId {
+    let mut bodies = BTreeMap::new();
+    rebuild_arena(arena, root, |a, n, m| {
+        let key = match *n {
+            ExprNode::Apply(key, ..) | ExprNode::Ref(key) => key,
+            _ => return None,
+        };
+        let body = *bodies.entry(key).or_insert_with(|| {
+            let k = crate::KernelStore::resolve(key).expect("unresolved call");
+            a.splice_term(k.term())
+        });
+        let ExprNode::Apply(_, x, y) = *n else {
+            return Some(body);
+        };
+        let args = [m(x), m(y)];
+        let expanded = a.warp(body, args);
+        site(key, args, expanded);
+        Some(expanded)
+    })
+}
+
 /// Replace every [`ExprNode::Ref`] reachable from `root` whose key `bodies`
 /// holds with that body, spliced in, returning the (possibly new) root in
 /// the same arena. A key `bodies` does not hold stays a reference.

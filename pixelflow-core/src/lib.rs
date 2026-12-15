@@ -3,7 +3,7 @@
 //! Three objects and one verb, and nothing else is an evaluation API:
 //!
 //! ```text
-//! Kernel ──Manifold::compile(extent)──▶ Manifold ──bind(&[(id, buf)])──▶ BoundManifold
+//! Kernel ──Manifold::compile(extent)──▶ Manifold
 //!        ──Lattice::collapse──▶ DiscreteManifold
 //! ```
 //!

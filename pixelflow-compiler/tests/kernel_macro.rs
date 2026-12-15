@@ -200,7 +200,7 @@ fn a_uniform_argument_is_bound_per_call() {
     let program = Manifold::compile(&k, [1, 1]);
     let mut block = program.block();
     block.set_declared([3.0, 2.0]).expect("cx and r");
-    let moved = program.bind(&[]).with_uniforms(&block).eval_at(5.0, 0.0);
+    let moved = program.with_uniforms(&block).eval_at(5.0, 0.0);
     assert!((moved - 4.0).abs() < 1e-5, "(5 − 3)·2");
 
     let squared = kernel!(|a: f32| a * a)(3.0);

@@ -6,9 +6,9 @@ mod applications;
 use super::{Frozen, Job, Run, runtime_optimizer, saturated_for};
 use crate::egraph::CostModel;
 pub(super) use applications::frame;
-pub use applications::{ApplicationPlan, applications};
+pub use applications::{ApplicationPlan, Bake, applications, repeated};
 use pixelflow_ir::{
-    ExprArena, ExprData, ExprId, ExprNode, LatticeShape, Lit, OpKind, Term,
+    ExprArena, ExprData, ExprId, ExprNode, LatticeShape, Lit, Node, OpKind, Term,
     arena::{UniformDecl, UniformIdentity},
     variance,
 };
@@ -28,15 +28,15 @@ pub struct TilePlan {
     pub cost: u128,
 }
 
-// Fold binders and differentiation require the unit walk before
-// pointwise search can substitute any coordinates.
+// Tiled traversal still requires a pointwise expression.
 fn pointwise(term: Term<'_>) -> bool {
-    let flat = |t: Term<'_>| {
-        t.node().descendants().all(|n| {
-            !matches!(*n.get(), ExprData::Reduce(_))
-                && !(matches!(*n.get(), ExprData::Op(OpKind::Dwrt)) && n.child_count() == 2)
-        })
-    };
+    linked_all(term, |n| {
+        !matches!(*n, ExprData::Reduce(_) | ExprData::Op(OpKind::Dwrt))
+    })
+}
+
+fn linked_all(term: Term<'_>, predicate: impl Fn(Node<'_, ExprData>) -> bool) -> bool {
+    let flat = |t: Term<'_>| t.node().descendants().all(&predicate);
     if !term.node().names_a_kernel() {
         return flat(term);
     }
@@ -260,6 +260,31 @@ fn flat(term: Term<'_>, extent: [u32; 2]) -> Result<Vec<TilePlan>, super::Optimi
         }
     }
     Ok(plans)
+}
+
+/// Pick a resident tile step for one grid axis.
+#[must_use]
+pub fn resident_step(length: u32, limit: u32) -> u32 {
+    assert!(length > 0 && limit > 0, "empty tile axis");
+    if length <= limit {
+        return length;
+    }
+    let mut arena = ExprArena::new();
+    let x = arena.push_var(0);
+    for step in (limit.div_ceil(2).max(2)..=limit).rev() {
+        if !length.is_multiple_of(step) {
+            continue;
+        }
+        let scale = arena.push_const(step as f32);
+        let q = arena.push_binary(OpKind::Div, x, scale);
+        let bucket = arena.push_unary(OpKind::Floor, q);
+        if let Some((_, size)) =
+            applications::partition(arena.at(bucket), variance::Variance::X, [length, 1])
+        {
+            return size;
+        }
+    }
+    limit
 }
 
 #[cfg(test)]

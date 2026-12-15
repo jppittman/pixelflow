@@ -24,7 +24,7 @@ fn main() {
     let [width, height] = [620, (size * 1.4) as u32];
     let mut frame = Frame::<Rgba8>::new(width, height);
     let program = compile_packed_for::<Rgba8>(&color, [width, height]);
-    Scene::Packed(program.bind_with(&[], &program.block())).render(&mut frame, 1);
+    Scene::Packed(program.frame_with(&program.block())).render(&mut frame, 1);
     write_png(&out_path, width, height, frame.as_bytes());
     println!("wrote {out_path}");
 }

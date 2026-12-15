@@ -112,9 +112,14 @@ fn terminal_tile_search() {
     );
     #[cfg(feature = "metal-schedule-bench")]
     {
-        let snapshot = kernel
-            .with_buffer_data(kernels.buffers.cells, cells.as_slice().into())
-            .with_buffer_data(kernels.buffers.atlas, atlas.as_slice().into());
+        let snapshot = kernels
+            .inputs
+            .cells
+            .capture(kernel.clone(), cells.as_slice().into());
+        let snapshot = kernels
+            .inputs
+            .atlas
+            .capture(snapshot, atlas.as_slice().into());
         pixelflow_codegen::metal_bench::compare_pixels(
             "terminal",
             &snapshot,
@@ -192,10 +197,10 @@ fn terminal_tile_search() {
                     .buffers()
                     .iter()
                     .map(|d| {
-                        let data = if d.id == kernels.buffers.cells {
+                        let data = if kernels.inputs.cells.matches(d) {
                             cells.as_slice()
                         } else {
-                            assert_eq!(d.id, kernels.buffers.atlas);
+                            assert!(kernels.inputs.atlas.matches(d));
                             atlas.as_slice()
                         };
                         assert_eq!(data.len(), d.width as usize * d.height as usize);
