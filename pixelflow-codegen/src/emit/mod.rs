@@ -581,6 +581,8 @@ struct Constant {
 ///   invariant 2 takes its location from the path that defines it.
 /// - No phase inserts a phi for it.
 struct Function<B: IsaBackend> {
+    /// Largest number of independent vector bodies live together.
+    batches: u32,
     blocks: Vec<Block<Pushed<B::Inst<Selected>>>>,
     entry: Entry,
     loops: Vec<Loop>,
@@ -615,6 +617,8 @@ trait IsaBackend: Sized + 'static {
     /// How many pool entries an instruction can reach. aarch64:
     /// `ldr q, [p, #imm12·16]`, so 4096. x86: `i32::MAX / 4`.
     const POOL_REACH: u64;
+    /// Number of independent full vectors to schedule in one column iteration.
+    const COLUMN_BATCHES: u32 = 1;
 
     // Selection. Operands are values; the driver resolved them.
     fn lane(b: &mut build::Builder<Self>, op: LaneOp<Self>) -> Result<Self::Lane, CompileError>;
@@ -628,7 +632,31 @@ trait IsaBackend: Sized + 'static {
         ctx: Value<Pointer>,
         slot: u64,
     ) -> Result<Value<Pointer>, CompileError>;
-    fn store(b: &mut build::Builder<Self>, store: Store<Self>);
+    /// Exact lattice indices. Only a coordinate read enters the sample domain.
+    fn index(b: &mut build::Builder<Self>, value: u32) -> Value<Integer>;
+    fn coordinate(b: &mut build::Builder<Self>, index: Value<Integer>) -> Self::Lane;
+    fn advance(b: &mut build::Builder<Self>, index: Value<Integer>, stride: u32) -> Value<Integer>;
+    fn repeat(
+        b: &mut build::Builder<Self>,
+        index: Value<Integer>,
+        end: Value<Integer>,
+        edges: Edges,
+    );
+    /// Starting output address of a column sweep within a pitched row.
+    fn address(
+        b: &mut build::Builder<Self>,
+        out: Value<Pointer>,
+        pitch: Value<Integer>,
+        row: Value<Integer>,
+        col: Value<Integer>,
+    ) -> Value<Pointer>;
+    /// Write the live lanes and return the address after them.
+    fn store(
+        b: &mut build::Builder<Self>,
+        base: Value<Pointer>,
+        values: &[Self::Lane],
+        lanes: u32,
+    ) -> Value<Pointer>;
     /// End the block: go to `edges.taken` when no lane of `test.cond` selects
     /// `test.dead`'s arm; otherwise fall through to `edges.next`.
     fn branch(b: &mut build::Builder<Self>, test: Test<Self>, edges: Edges);
@@ -713,13 +741,9 @@ enum LaneOp<B: IsaBackend> {
     },
 }
 
-/// The lattice's effect: `value`'s first `lanes` lanes at
-/// `out + 4·(row·pitch + col)`.
+/// Write the first `lanes` samples at the current column cursor.
 struct Store<B: IsaBackend> {
-    out: Value<Pointer>,
-    pitch: Value<Integer>,
-    row: B::Lane,
-    col: B::Lane,
+    base: Value<Pointer>,
     value: B::Lane,
     lanes: u32,
 }
@@ -2772,3 +2796,4 @@ mod tests {
         }
     }
 }
+pub(crate) mod wasm;

@@ -11,6 +11,7 @@
 use crate::{
     glyph::Attributes, // Ensure Glyph and Attributes are imported
     term::{
+        EmulatorInput,
         action::{
             EmulatorAction,
             // MouseButton, // Unused
@@ -25,7 +26,6 @@ use crate::{
         snapshot::{
             CursorRenderState, CursorShape, Point, SelectionMode, SnapshotLine, TerminalSnapshot,
         },
-        EmulatorInput,
     },
 };
 
@@ -86,7 +86,7 @@ impl TerminalEmulator {
     #[must_use]
     pub fn new(width: usize, height: usize) -> Self {
         let initial_attributes = Attributes::default(); // SGR Reset attributes
-                                                        // Screen::new now gets scrollback_limit from CONFIG
+        // Screen::new now gets scrollback_limit from CONFIG
         let mut screen = Screen::new(width, height);
         // Ensure the screen's default_attributes are initialized correctly.
         // This is crucial for clearing operations.

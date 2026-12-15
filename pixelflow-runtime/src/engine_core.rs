@@ -1,20 +1,6 @@
-//! `EngineCore` — the pure decision logic behind `EngineHandler` (`engine_troupe.rs`).
-//!
-//! Mirrors the `VsyncCore`/`RenderCore`/`CoordinatorCore` split: a `step_*` call takes a message
-//! and **returns** what to emit, so the app/vsync/driver relays left once rendering moved to its
-//! own node (`coordinator_node.rs`, step 5c of
-//! `docs/runtime/pixelflow-runtime-engine-mesh-migration.md`) are table-testable with no
-//! scheduler, no handles, and no threads in the loop. `EngineHandler` shrinks to the thin
-//! adapter that owns the real channels and flushes the returned word.
-//!
-//! # What left
-//!
-//! The render coordinator (`RenderCoordinator`, `frame_number`, and the `renderer`/
-//! `driver_data`/`vsync_data` ports that used to carry its decisions) is gone from here
-//! entirely — it runs as its own `Node` now, on the same green-host thread as vsync. What
-//! remains is a single relay port, `coordinator`: every input that used to drive `self.render`
-//! directly now just describes *which* `CoordinatorData` to forward, and the coordinator decides
-//! the rest.
+//! The engine routes platform observations to the application and consumes its replies.
+//! The platform owns pacing and frame credits. The coordinator owns render scheduling.
+//! EngineHandler delivers each returned word and manages application registration.
 
 use crate::api::private::{EngineControl, EngineData};
 use crate::api::public::{
@@ -25,8 +11,8 @@ use crate::coordinator_node::CoordinatorData;
 use crate::display::messages::{DisplayControl, DisplayEvent, DisplayMgmt};
 use crate::input::MouseButton;
 use crate::vsync_actor::VsyncCommand;
-use actor_scheduler::mealy::Transducer;
 use actor_scheduler::HandlerError;
+use actor_scheduler::mealy::Transducer;
 
 /// One optional slot per downstream edge. Default (all `None`, `quit: false`) is the silent
 /// step — most inputs move state without telling any peer.
@@ -35,7 +21,7 @@ pub(crate) struct EngineOut {
     pub(crate) app: Option<EngineEvent>,
     pub(crate) driver_control: Option<DisplayControl>,
     pub(crate) driver_mgmt: Option<DisplayMgmt>,
-    pub(crate) vsync_control: Option<VsyncCommand>,
+
     /// → the render coordinator's data lane (`coordinator_node.rs`). Replaces the old
     /// `renderer`/`driver_data`/`vsync_data` ports outright: this type relays a decision, the
     /// coordinator makes it and owns the ports those decisions used to ride.
@@ -57,26 +43,27 @@ impl EngineCore {
 
     fn step_app_data(&mut self, app_data: AppData, out: &mut EngineOut) {
         match app_data {
+            AppData::RenderFrame { target, scene } => {
+                out.driver_control = Some(DisplayControl::Pacing(VsyncCommand::ReturnToken));
+                out.coordinator = Some(CoordinatorData::SubmitFor(target.generation, scene));
+            }
             AppData::RenderSurface(scene) => {
                 log::debug!("Engine: Received RenderSurface from app");
                 // The app has provided its compute graph, so permit VSync to request another
                 // frame without waiting for rasterization to finish.
-                out.vsync_control = Some(VsyncCommand::ReturnToken);
+                out.driver_control = Some(DisplayControl::Pacing(VsyncCommand::ReturnToken));
                 out.coordinator = Some(CoordinatorData::Submit(scene));
             }
             AppData::Skipped => {
                 // App says nothing to render - return token anyway
-                out.vsync_control = Some(VsyncCommand::ReturnToken);
+                out.driver_control = Some(DisplayControl::Pacing(VsyncCommand::ReturnToken));
             }
         }
     }
 
     fn step_driver_event(&mut self, event: DisplayEvent, out: &mut EngineOut) {
         match event {
-            // Both window-lifecycle events are pure relays: the driver has already built the
-            // buffer for the new geometry by the time this arrives, so there is nothing here to
-            // take delivery of, stamp, or retire. What is left is telling the app its size, and
-            // nudging the coordinator in case a buffer can now exist to draw into.
+            // Geometry is observable before a frame pool is needed.
             DisplayEvent::WindowCreated { surface } => {
                 log::debug!(
                     "Relaying WindowCreated: id={}, {}x{}, scale={}",
@@ -91,6 +78,7 @@ impl EngineCore {
                     id: surface.id,
                     width_px: surface.width_px,
                     height_px: surface.height_px,
+                    frame_extent: [surface.frame_width, surface.frame_height],
                     scale: surface.scale,
                 }));
             }
@@ -102,11 +90,15 @@ impl EngineCore {
                     surface.height_px
                 );
 
-                out.coordinator = Some(CoordinatorData::Advance);
+                out.coordinator = Some(CoordinatorData::Resized([
+                    surface.frame_width,
+                    surface.frame_height,
+                ]));
                 out.app = Some(EngineEvent::Control(EngineEventControl::Resized {
                     id: surface.id,
                     width_px: surface.width_px,
                     height_px: surface.height_px,
+                    frame_extent: [surface.frame_width, surface.frame_height],
                 }));
             }
             DisplayEvent::Key {
@@ -194,25 +186,37 @@ impl EngineCore {
     }
 }
 
+pub(crate) enum EngineInput {
+    Event(EngineData),
+    Command(EngineControl),
+    Application(AppManagement),
+}
 impl Transducer for EngineCore {
-    type Control = EngineControl;
-    type Management = AppManagement;
-    type Data = EngineData;
-    type Out = EngineOut;
-
-    fn step_data(&mut self, data: EngineData) -> Result<EngineOut, HandlerError> {
+    type Input = EngineInput;
+    type Output = EngineOut;
+    fn step(&mut self, input: Self::Input) -> Result<Self::Output, HandlerError> {
+        match input {
+            EngineInput::Event(msg) => self.data(msg),
+            EngineInput::Command(msg) => self.control(msg),
+            EngineInput::Application(msg) => self.management(msg),
+        }
+    }
+}
+impl EngineCore {
+    fn data(&mut self, data: EngineData) -> Result<EngineOut, HandlerError> {
         let mut out = EngineOut::default();
         match data {
             EngineData::FromApp(app_data) => self.step_app_data(app_data, &mut out),
             EngineData::FromDriver(event) => self.step_driver_event(event, &mut out),
             EngineData::VSync {
+                target,
                 timestamp,
                 target_timestamp,
                 refresh_interval,
             } => {
-                // ALWAYS request frame from app (app builds compute graphs fast). Token bucket
-                // is managed atomically by VSync.
+                // The platform consumed a frame credit before issuing this request.
                 out.app = Some(EngineEvent::Data(EngineEventData::RequestFrame {
+                    target,
                     timestamp,
                     target_timestamp,
                     refresh_interval,
@@ -228,12 +232,13 @@ impl Transducer for EngineCore {
         Ok(out)
     }
 
-    fn step_control(&mut self, ctrl: EngineControl) -> Result<EngineOut, HandlerError> {
+    fn control(&mut self, ctrl: EngineControl) -> Result<EngineOut, HandlerError> {
         let mut out = EngineOut::default();
         match ctrl {
             EngineControl::Quit => out.quit = true,
             EngineControl::UpdateRefreshRate(rr) => {
-                out.vsync_control = Some(VsyncCommand::UpdateRefreshRate(rr));
+                out.driver_control =
+                    Some(DisplayControl::Pacing(VsyncCommand::UpdateRefreshRate(rr)));
             }
             // Handle-carrying: the shell intercepts this before the core ever sees it, since a
             // pure core has no field to hold the handle in. Only the type split arriving with
@@ -245,7 +250,7 @@ impl Transducer for EngineCore {
         Ok(out)
     }
 
-    fn step_management(&mut self, mgmt: AppManagement) -> Result<EngineOut, HandlerError> {
+    fn management(&mut self, mgmt: AppManagement) -> Result<EngineOut, HandlerError> {
         let mut out = EngineOut::default();
         match mgmt {
             // Handle-carrying / bootstrap messages: the shell intercepts these before the core
@@ -255,7 +260,7 @@ impl Transducer for EngineCore {
             AppManagement::Configure(_) => {
                 unreachable!("handled by the engine shell")
             }
-            AppManagement::RegisterApp(_) => {
+            AppManagement::RegisterApp(_) | AppManagement::RegisterMachine(_) => {
                 unreachable!("handled by the engine shell")
             }
             AppManagement::SetTitle(title) => {
@@ -291,6 +296,7 @@ impl Transducer for EngineCore {
                     cursor: icon,
                 });
             }
+            AppManagement::Audio(command) => out.driver_mgmt = Some(DisplayMgmt::Audio(command)),
             AppManagement::CreateWindow(descriptor) => {
                 // Engine assigns the window ID (for now, just use PRIMARY for single window)
                 let id = WindowId::PRIMARY;
@@ -359,7 +365,7 @@ mod tests {
 
     fn window(meta_size: (u32, u32)) -> Window {
         Window::rejoin(
-            pixelflow_graphics::render::Frame::new(meta_size.0, meta_size.1),
+            crate::testing::frame(meta_size.0, meta_size.1),
             WindowMeta {
                 id: WindowId(1),
                 width_px: meta_size.0,
@@ -374,11 +380,22 @@ mod tests {
     fn a_vsync_tick_requests_a_frame_from_the_app_and_nudges_the_coordinator() {
         let mut core = EngineCore::new();
         let out = core
-            .step_data(EngineData::VSync {
+            .step(EngineInput::Event(EngineData::VSync {
+                target: crate::display::messages::FrameTarget {
+                    surface: crate::display::messages::Surface {
+                        id: crate::display::messages::WindowId::PRIMARY,
+                        width_px: 800,
+                        height_px: 600,
+                        frame_width: 800,
+                        frame_height: 600,
+                        scale: 1.,
+                    },
+                    generation: crate::display::messages::Generation::NONE.next(),
+                },
                 timestamp: Instant::now(),
                 target_timestamp: Instant::now(),
                 refresh_interval: Duration::from_millis(16),
-            })
+            }))
             .unwrap();
 
         assert!(
@@ -398,11 +415,16 @@ mod tests {
     fn render_surface_returns_the_vsync_token_and_submits_to_the_coordinator() {
         let mut core = EngineCore::new();
         let out = core
-            .step_data(EngineData::FromApp(AppData::RenderSurface(manifold())))
+            .step(EngineInput::Event(EngineData::FromApp(
+                AppData::RenderSurface(manifold()),
+            )))
             .unwrap();
 
         assert!(
-            matches!(out.vsync_control, Some(VsyncCommand::ReturnToken)),
+            matches!(
+                out.driver_control,
+                Some(DisplayControl::Pacing(VsyncCommand::ReturnToken))
+            ),
             "submitting a scene must release the token so vsync can ask again"
         );
         assert!(
@@ -415,9 +437,9 @@ mod tests {
     fn a_paste_request_names_its_selection_to_the_driver() {
         let mut core = EngineCore::new();
         let out = core
-            .step_management(AppManagement::RequestPaste(
+            .step(EngineInput::Application(AppManagement::RequestPaste(
                 crate::input::Selection::Primary,
-            ))
+            )))
             .unwrap();
 
         assert!(matches!(
@@ -432,10 +454,12 @@ mod tests {
     fn a_paste_answer_reaches_the_app_with_its_selection() {
         let mut core = EngineCore::new();
         let out = core
-            .step_data(EngineData::FromDriver(DisplayEvent::PasteData {
-                selection: crate::input::Selection::Primary,
-                text: "picked".to_string(),
-            }))
+            .step(EngineInput::Event(EngineData::FromDriver(
+                DisplayEvent::PasteData {
+                    selection: crate::input::Selection::Primary,
+                    text: "picked".to_string(),
+                },
+            )))
             .unwrap();
 
         match out.app {
@@ -451,7 +475,7 @@ mod tests {
     fn a_fullscreen_request_toggles_the_primary_window() {
         let mut core = EngineCore::new();
         let out = core
-            .step_management(AppManagement::ToggleFullscreen)
+            .step(EngineInput::Application(AppManagement::ToggleFullscreen))
             .unwrap();
 
         assert!(matches!(
@@ -465,7 +489,9 @@ mod tests {
     #[test]
     fn an_app_bell_rings_the_driver_bell() {
         let mut core = EngineCore::new();
-        let out = core.step_management(AppManagement::Bell).unwrap();
+        let out = core
+            .step(EngineInput::Application(AppManagement::Bell))
+            .unwrap();
 
         assert!(matches!(out.driver_control, Some(DisplayControl::Bell)));
     }
@@ -474,10 +500,13 @@ mod tests {
     fn skipped_frame_returns_the_token_without_touching_the_coordinator() {
         let mut core = EngineCore::new();
         let out = core
-            .step_data(EngineData::FromApp(AppData::Skipped))
+            .step(EngineInput::Event(EngineData::FromApp(AppData::Skipped)))
             .unwrap();
 
-        assert!(matches!(out.vsync_control, Some(VsyncCommand::ReturnToken)));
+        assert!(matches!(
+            out.driver_control,
+            Some(DisplayControl::Pacing(VsyncCommand::ReturnToken))
+        ));
         assert!(
             out.coordinator.is_none(),
             "nothing to draw, so the coordinator has nothing to hear about"
@@ -488,7 +517,9 @@ mod tests {
     fn window_granted_relays_to_the_coordinator() {
         let mut core = EngineCore::new();
         let out = core
-            .step_data(EngineData::WindowGranted(window((100, 100))))
+            .step(EngineInput::Event(EngineData::WindowGranted(window((
+                100, 100,
+            )))))
             .unwrap();
 
         assert!(
@@ -498,28 +529,78 @@ mod tests {
     }
 
     #[test]
+    fn frame_extent_follows_the_driver_even_when_only_density_changes() {
+        let mut core = EngineCore::new();
+        let retina = Surface {
+            frame_width: 1920,
+            frame_height: 1080,
+            scale: 2.,
+            ..surface(960, 540)
+        };
+        let created = core
+            .step(EngineInput::Event(EngineData::FromDriver(
+                DisplayEvent::WindowCreated { surface: retina },
+            )))
+            .unwrap();
+        assert!(matches!(
+            created.app,
+            Some(EngineEvent::Control(EngineEventControl::WindowCreated {
+                width_px: 960,
+                height_px: 540,
+                frame_extent: [1920, 1080],
+                ..
+            }))
+        ));
+        let resized = core
+            .step(EngineInput::Event(EngineData::FromDriver(
+                DisplayEvent::Resized {
+                    surface: surface(960, 540),
+                },
+            )))
+            .unwrap();
+        assert!(matches!(
+            resized.app,
+            Some(EngineEvent::Control(EngineEventControl::Resized {
+                width_px: 960,
+                height_px: 540,
+                frame_extent: [960, 540],
+                ..
+            }))
+        ));
+    }
+
+    #[test]
     fn window_created_and_resized_nudge_the_coordinator_to_advance() {
         let mut core = EngineCore::new();
 
         let out = core
-            .step_data(EngineData::FromDriver(DisplayEvent::WindowCreated {
-                surface: surface(100, 100),
-            }))
+            .step(EngineInput::Event(EngineData::FromDriver(
+                DisplayEvent::WindowCreated {
+                    surface: surface(100, 100),
+                },
+            )))
             .unwrap();
         assert!(matches!(out.coordinator, Some(CoordinatorData::Advance)));
 
         let out = core
-            .step_data(EngineData::FromDriver(DisplayEvent::Resized {
-                surface: surface(200, 200),
-            }))
+            .step(EngineInput::Event(EngineData::FromDriver(
+                DisplayEvent::Resized {
+                    surface: surface(200, 200),
+                },
+            )))
             .unwrap();
-        assert!(matches!(out.coordinator, Some(CoordinatorData::Advance)));
+        assert!(matches!(
+            out.coordinator,
+            Some(CoordinatorData::Resized([200, 200]))
+        ));
     }
 
     #[test]
     fn quit_control_sets_quit() {
         let mut core = EngineCore::new();
-        let out = core.step_control(EngineControl::Quit).unwrap();
+        let out = core
+            .step(EngineInput::Command(EngineControl::Quit))
+            .unwrap();
         assert!(
             out.quit,
             "EngineControl::Quit must trigger the shutdown cascade"
@@ -530,7 +611,9 @@ mod tests {
     fn set_title_emits_driver_control() {
         let mut core = EngineCore::new();
         let out = core
-            .step_management(AppManagement::SetTitle("hello".into()))
+            .step(EngineInput::Application(AppManagement::SetTitle(
+                "hello".into(),
+            )))
             .unwrap();
         assert!(
             matches!(out.driver_control, Some(DisplayControl::SetTitle { .. })),
@@ -542,9 +625,11 @@ mod tests {
     fn close_requested_sets_quit_and_notifies_the_app() {
         let mut core = EngineCore::new();
         let out = core
-            .step_data(EngineData::FromDriver(DisplayEvent::CloseRequested {
-                id: WindowId::PRIMARY,
-            }))
+            .step(EngineInput::Event(EngineData::FromDriver(
+                DisplayEvent::CloseRequested {
+                    id: WindowId::PRIMARY,
+                },
+            )))
             .unwrap();
 
         assert!(

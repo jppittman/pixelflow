@@ -16,25 +16,25 @@ use super::consts::evaluate_consts;
 
 /// The type of a name or an expression in a kernel body.
 ///
-/// Two value types, and the IR has one lane for both: a `bool` is an
+/// Numbers, words and masks share one lane representation: a `bool` is an
 /// all-ones or all-zero mask (`OpKind::mask`). The distinction is enforced
 /// here because it cannot be enforced there — a mask read as a number is a
 /// NaN, and a number used as a mask blends bit patterns.
 ///
-/// The third, `usize`, is a count and not a value. A fold's index is one,
+/// `usize` is a count and not a value. A fold's index is one,
 /// and so are a `usize` const and an entry's per-call count parameter. A name of
 /// this type is refused wherever a value is expected, and converted only by
 /// `i as f32`: the index is an `f32` lane already, so the conversion lowers
 /// to nothing, but writing it is what keeps index arithmetic out of the
 /// language.
 ///
-/// The fourth, a record, is its `f32` fields under one name (§1.3). It has
+/// A record is its `f32` fields under one name (§1.3). It has
 /// no lane of its own: lowering flattens it, so a record is written only by
 /// name — a parameter, a `let` alias, an argument passed on — and read only
 /// by field. Anything that would compute one, choose one or return one is
 /// Phase D (D7).
 ///
-/// The fifth, a kernel, is a function of the two coordinates the host
+/// A kernel is a function of the two coordinates the host
 /// supplies at run time: a parameter typed `impl Fn(f32, f32) -> f32`
 /// (Phase D-a). It is not a value either. A body applies it, `k(x, y)` —
 /// the argument evaluated at `(x, y)`, an `f32` — or passes it by name to a
@@ -46,11 +46,15 @@ pub(super) enum Ty {
     /// A mask: a comparison produces it, `&` and `|` combine it, an `if`
     /// chooses by it.
     Bool,
+    /// A 32-bit lane pattern.
+    U32,
     /// A count: a fold's index, a `usize` const or an entry parameter.
     /// 64 bits, as `usize` is on every target the language compiles for.
     Usize,
     /// One of the block's records.
     Record(RecordId),
+    /// Index of the first function declaring this field result.
+    Field(usize),
     /// A kernel-typed parameter: `impl Fn(f32, f32) -> f32`.
     Kernel,
 }
@@ -60,32 +64,32 @@ impl Ty {
     /// have.
     pub(super) fn from_syn(ty: &Type) -> Option<Ty> {
         let name = bare_name(ty)?;
-        [Ty::F32, Ty::Bool, Ty::Usize]
+        [Ty::F32, Ty::Bool, Ty::U32, Ty::Usize]
             .into_iter()
             .find(|primitive| name == primitive.name())
     }
 
-    /// The value type a declaration names, `f32` or `bool`; `what` begins
+    /// The value type a declaration names, `f32`, `u32` or `bool`; `what` begins
     /// the refusal of any other ("a kernel parameter is").
     pub(super) fn of_a_value(ty: &Type, what: &str) -> syn::Result<Ty> {
         match Ty::from_syn(ty) {
-            Some(value @ (Ty::F32 | Ty::Bool)) => Ok(value),
+            Some(value @ (Ty::F32 | Ty::U32 | Ty::Bool)) => Ok(value),
             Some(Ty::Usize) => Err(syn::Error::new_spanned(
                 ty,
                 format!(
-                    "{what} an `f32` or a `bool`\n\
+                    "{what} an `f32`, a `u32` or a `bool`\n\
                      \n\
                      note: a `usize` is a count, not a value: a fold's index, a `usize` const \
                      or an entry's count parameter (`pub fn f(n: usize)`), which a \
                      body converts by `i as f32`"
                 ),
             )),
-            Some(Ty::Record(_) | Ty::Kernel) | None => Err(syn::Error::new_spanned(
+            Some(Ty::Field(_) | Ty::Record(_) | Ty::Kernel) | None => Err(syn::Error::new_spanned(
                 ty,
                 format!(
-                    "{what} an `f32` or a `bool`\n\
+                    "{what} an `f32`, a `u32` or a `bool`\n\
                      \n\
-                     note: every value in a kernel body is one of the two"
+                     note: every value in a kernel body is one of these three"
                 ),
             )),
         }
@@ -97,6 +101,8 @@ impl Ty {
         match self {
             Ty::F32 => "f32",
             Ty::Bool => "bool",
+            Ty::U32 => "u32",
+            Ty::Field(_) => "library field",
             Ty::Usize => "usize",
             Ty::Record(_) => "record",
             Ty::Kernel => "impl Fn(f32, f32) -> f32",
@@ -126,6 +132,7 @@ pub(super) fn term_type(reduction: Reduction) -> (Ty, &'static str) {
 pub(super) enum MethodTyping {
     /// Every operand an `f32`, and an `f32` out.
     Arithmetic,
+    Truncate,
     /// Two `f32`s in, a `bool` out.
     Comparison,
     /// A `bool` receiver chooses between two operands of one type.
@@ -145,6 +152,7 @@ pub(super) fn method_typing(op: OpKind) -> MethodTyping {
         OpKind::Lt | OpKind::Le | OpKind::Gt | OpKind::Ge | OpKind::Eq | OpKind::Ne => {
             MethodTyping::Comparison
         }
+        OpKind::TruncToInt => MethodTyping::Truncate,
         OpKind::If => MethodTyping::Choice,
         op if !op.is_bitwise_domain() => MethodTyping::Arithmetic,
         op => unreachable!("`{op:?}` yields a bit pattern and has no `MethodTyping`: give it one"),
@@ -314,7 +322,7 @@ impl<'a> Items<'a> {
             items.refuse_a_taken_name(&c.name)?;
             let ty = match Ty::from_syn(&c.ty) {
                 Some(ty @ (Ty::F32 | Ty::Usize)) => ty,
-                Some(Ty::Bool | Ty::Record(_) | Ty::Kernel) | None => {
+                Some(Ty::Field(_) | Ty::U32 | Ty::Bool | Ty::Record(_) | Ty::Kernel) | None => {
                     return Err(syn::Error::new_spanned(
                         &c.ty,
                         "a `const` in a `kernel!` block is an `f32` or a `usize`\n\
@@ -388,7 +396,7 @@ impl<'a> Items<'a> {
                          \n\
                          note: each entry with uniform parameters, and no kernel-typed one, has \
                          an `Args` record, named after it in UpperCamelCase (§1.4 of {PLAN})\n\
-                         help: rename one of the two",
+                         help: rename one of these three",
                         entry.name
                     ),
                 ));
@@ -445,13 +453,25 @@ impl<'a> Items<'a> {
             .record_named(ty)
             .map(Ty::Record)
             .or_else(|| Ty::from_syn(ty))
+            .or_else(|| {
+                let name = bare_name(ty)?;
+                self.def
+                    .fns()
+                    .iter()
+                    .position(|f| f.field_result() == Some(name))
+                    .map(Ty::Field)
+            })
     }
 
     /// A type's name as a diagnostic writes it: a record's is its own.
     pub(super) fn name_of(&self, ty: Ty) -> String {
         match ty {
             Ty::Record(record) => self.def.record(record).name.to_string(),
-            Ty::F32 | Ty::Bool | Ty::Usize | Ty::Kernel => ty.name().to_string(),
+            Ty::Field(index) => self.def.fns()[index]
+                .field_result()
+                .expect("registered field")
+                .to_string(),
+            Ty::F32 | Ty::U32 | Ty::Bool | Ty::Usize | Ty::Kernel => ty.name().to_string(),
         }
     }
 
@@ -465,10 +485,33 @@ impl<'a> Items<'a> {
             params.push(self.param_type(param, role)?);
         }
         let ret = self.return_type(&f.ret)?;
+        if role == Role::Entry
+            && matches!(ret, Ty::Field(_))
+            && params
+                .iter()
+                .any(|ty| !matches!(ty, Ty::F32 | Ty::Field(_)))
+        {
+            return Err(syn::Error::new_spanned(
+                &f.ret,
+                "field functions accept scalar and library fields",
+            ));
+        }
+        if !matches!(ret, Ty::Field(_)) && params.iter().any(|ty| matches!(ty, Ty::Field(_))) {
+            return Err(syn::Error::new_spanned(
+                &f.ret,
+                "a library field can only be passed to a field function",
+            ));
+        }
+        if role == Role::Entry && ret == Ty::U32 && params.iter().any(|ty| *ty != Ty::F32) {
+            return Err(syn::Error::new_spanned(
+                &f.ret,
+                "a packed entry accepts only f32 field arguments",
+            ));
+        }
         Ok(Signature { role, params, ret })
     }
 
-    /// What a `fn` returns: an `f32` or a `bool`. A record return is Phase
+    /// What a `fn` returns: an `f32`, a `u32` or a `bool`. A record return is Phase
     /// D (D7): it lowers to one program per field, or to a packed word.
     fn return_type(&self, ty: &Type) -> syn::Result<Ty> {
         if FunctionType::of(ty) != FunctionType::NotOne {
@@ -477,7 +520,7 @@ impl<'a> Items<'a> {
                 format!(
                     "a `fn` returning a function\n\
                      \n\
-                     note: a kernel `fn` returns an `f32` or a `bool`; a kernel is composed by \
+                     note: a kernel `fn` returns an `f32`, a `u32` or a `bool`; a kernel is composed by \
                      the host, which passes one entry's kernel to another's kernel-typed \
                      parameter (§1.7 and Phase D-a of {PLAN})"
                 ),
@@ -489,17 +532,23 @@ impl<'a> Items<'a> {
                 format!(
                     "a `fn` returning the record `{}`\n\
                      \n\
-                     note: a kernel `fn` returns an `f32` or a `bool`; a record parameter's \
+                     note: a kernel `fn` returns an `f32`, a `u32` or a `bool`; a record parameter's \
                      fields are read by name, `p.x0`\n\
                      note: returning a record (`-> Rgba`) is Phase D (D7 of {PLAN})",
                     self.def.record(record).name
                 ),
             ));
         }
+        if let Some(field @ Ty::Field(_)) = self.declared(ty) {
+            return Ok(field);
+        }
         Ty::of_a_value(ty, "a kernel `fn` returns")
     }
 
     pub(super) fn param_type(&self, param: &Param, role: Role) -> syn::Result<Ty> {
+        if let Some(field @ Ty::Field(_)) = self.declared(&param.ty) {
+            return Ok(field);
+        }
         if let Some(record) = self.def.record_named(&param.ty) {
             return Ok(Ty::Record(record));
         }
@@ -524,7 +573,7 @@ impl<'a> Items<'a> {
             return Err(syn::Error::new_spanned(
                 &param.ty,
                 format!(
-                    "a kernel parameter is an `f32` or a `bool`, or one of this block's \
+                    "a kernel parameter is an `f32`, a `u32` or a `bool`, or one of this block's \
                      records, and `{name}` is none of them\n\
                      \n\
                      note: a block sees only its own items: a record declared in another \
@@ -547,6 +596,10 @@ impl<'a> Items<'a> {
         }
         let ty = Ty::of_a_value(&param.ty, "a kernel parameter is")?;
         match (role, ty) {
+            (Role::Entry, Ty::U32) => Err(syn::Error::new_spanned(
+                &param.ty,
+                "u32 inputs are only available to helpers",
+            )),
             (Role::Entry, Ty::Bool) => Err(syn::Error::new_spanned(
                 &param.ty,
                 "an entry's parameter is an `f32` or a record\n\

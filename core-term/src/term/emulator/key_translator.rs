@@ -65,17 +65,17 @@ pub(super) fn translate_key_input(
     // the platform attached to it. macOS private use area characters
     // (U+F700-U+F8FF) are placeholders for special keys, never typed text.
     let typed_text = matches!(symbol, KeySymbol::Char(_) | KeySymbol::Unknown);
-    if let Some(txt_val) = text.as_ref().filter(|_| typed_text) {
-        if !txt_val.is_empty() {
-            // Check if the text contains private use area characters
-            let has_private_use = txt_val.chars().any(|c| {
-                matches!(c, '\u{E000}'..='\u{F8FF}')
-            });
+    if let Some(txt_val) = text.as_ref().filter(|_| typed_text)
+        && !txt_val.is_empty()
+    {
+        // Check if the text contains private use area characters
+        let has_private_use = txt_val.chars().any(|c| {
+            matches!(c, '\u{E000}'..='\u{F8FF}')
+        });
 
-            if !has_private_use {
-                bytes_to_send.extend(txt_val.as_bytes());
-                return bytes_to_send;
-            }
+        if !has_private_use {
+            bytes_to_send.extend(txt_val.as_bytes());
+            return bytes_to_send;
         }
     }
 

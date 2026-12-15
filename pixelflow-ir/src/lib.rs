@@ -17,12 +17,16 @@
 // and a comment that said so is precisely what let `store.rs` land three
 // unconditional `use std::` lines.
 //
-// What the `std` feature buys is exactly one module: [`store`], the
-// process-global map a `Ref` names into. See its docs for why that is the
-// whole of it.
+// The std feature enables the process-global store a Ref names into
+// and lazy memoization of the link signature for repeated compilation.
 #![cfg_attr(not(feature = "std"), no_std)]
 
 extern crate alloc;
+// Tests run on the host either way; a `no_std` build's tests still get
+// `std`'s macros and types, so the same suite checks both builds.
+#[cfg(all(test, not(feature = "std")))]
+#[macro_use]
+extern crate std;
 
 /// Exact dyadic rationals — the constant domain the e-graph folds in, so
 /// that folding cannot contradict the algebraic rewrites. See the module docs.

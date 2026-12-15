@@ -27,7 +27,7 @@ use pixelflow_core::{Kernel, Lattice};
 
 /// Warp `k`'s sampling coordinate by `x -> 2x`, leaving `y` alone.
 fn warped_by_double_x(k: &Kernel) -> Kernel {
-    k.at(&Kernel::x().mul(&Kernel::constant(2.0)), &Kernel::y())
+    k.at(Kernel::x().mul(&Kernel::constant(2.0)), Kernel::y())
 }
 
 /// `d/dx (x²) = 2x`. Unwarped, both macros agree with the truth — which is

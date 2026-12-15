@@ -44,10 +44,10 @@ mod parser;
 mod reader;
 mod writer;
 
+use crate::io::Resize;
 use crate::io::pty::NixPty;
 use crate::io::traits::PtySender;
 use crate::io::waker::FdWaker;
-use crate::io::Resize;
 use actor_scheduler::{ActorHandle, Message, WakeHandler};
 use anyhow::{Context, Result};
 use log::*;
@@ -272,16 +272,16 @@ impl Drop for PtyTroupeHandle {
             }
         }
 
-        if let Some(join) = self.join.take() {
-            if let Err(panic_payload) = join.join() {
-                if std::thread::panicking() {
-                    eprintln!(
-                        "PTY troupe thread panicked (during unwind): {:?}",
-                        panic_payload
-                    );
-                } else {
-                    std::panic::resume_unwind(panic_payload);
-                }
+        if let Some(join) = self.join.take()
+            && let Err(panic_payload) = join.join()
+        {
+            if std::thread::panicking() {
+                eprintln!(
+                    "PTY troupe thread panicked (during unwind): {:?}",
+                    panic_payload
+                );
+            } else {
+                std::panic::resume_unwind(panic_payload);
             }
         }
 
@@ -295,8 +295,8 @@ mod tests {
     use crate::ansi::commands::AnsiCommand;
     use crate::ansi::{AnsiBatch, AnsiSink};
     use crate::io::pty::PtyConfig;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
     /// PtySender double that records parsed output and the child-exit signal.
