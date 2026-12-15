@@ -36,7 +36,7 @@ use pixelflow_search::egraph::provenance::{ApplicationId, Origin};
 use pixelflow_search::egraph::witness::{self, Stage, Ties};
 use pixelflow_search::egraph::{
     Budget, CostModel, EClassId, EGraph, ENode, Optimized, Optimizer, Vocabulary,
-    config_for_node_count, insert_term, inserted_class_count,
+    config_for_node_count, insert_term, inserted_class_count_term,
 };
 
 const SCREEN: [u32; 2] = [1920, 1080];
@@ -309,7 +309,7 @@ fn saturate_at(
     shape: LatticeShape,
     class_cap: usize,
 ) -> Saturated {
-    let node_count = inserted_class_count(arena, root);
+    let node_count = inserted_class_count_term(arena.term(root));
     let tier = config_for_node_count(node_count);
     let mut optimizer = Optimizer::production()
         .for_lattice(shape)
