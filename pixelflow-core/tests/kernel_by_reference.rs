@@ -185,12 +185,9 @@ fn a_derivative_reaches_through_a_name() {
 fn a_fold_around_a_unit_that_rebinds_its_slot() {
     let inner = Kernel::max_over(5, |i| i.mul(&Kernel::x()));
     let named_sum = Kernel::sum_over(3, |j| inner.by_ref().add(j));
-    let binder = |k: &Kernel| {
-        let (arena, root) = k.parts();
-        match arena.node(root) {
-            pixelflow_ir::ExprNode::Reduce { fold, .. } => fold.binder(),
-            other => panic!("expected a fold at the root, got {other:?}"),
-        }
+    let binder = |k: &Kernel| match *k.root() {
+        pixelflow_ir::ExprData::Reduce(header) => header.fold().binder(),
+        ref other => panic!("expected a fold at the root, got {other:?}"),
     };
     assert_eq!(
         binder(&named_sum),
@@ -219,11 +216,9 @@ fn an_applied_name_renders_what_the_warped_body_renders() {
     let second = |k: &Kernel| k.at(Kernel::x().mul(&Kernel::constant(0.5)), Kernel::y());
 
     let named = second(&first(&body.by_ref()));
-    let (arena, root) = named.parts();
     assert!(
-        matches!(arena.node(root), pixelflow_ir::ExprNode::Apply(..)),
-        "the warp must leave the name applied, not expanded: {}",
-        arena.display(root)
+        matches!(*named.root(), pixelflow_ir::ExprData::Apply(_)),
+        "the warp must leave the name applied, not expanded"
     );
     assert_eq!(render(&named), render(&second(&first(&body))));
     assert_eq!(render(&named.dx()), render(&second(&first(&body)).dx()));

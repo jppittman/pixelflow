@@ -24,7 +24,7 @@ use syn::Ident;
 /// function is called, after the entry's own uniforms, and
 /// [`ExprArena::apply`] at each `k(x, y)`.
 ///
-/// What is left is compacted ([`ExprArena::compact`]): a node a
+/// What is left is finished by [`Kernel::from_parts`]: a node a
 /// substitution replaced or nothing read is dropped, as emission drops one
 /// from an arena built at expansion, so the kernel holds the program alone.
 ///
@@ -36,7 +36,7 @@ use syn::Ident;
 /// [`ExprArena::close_fold`]: pixelflow_ir::arena::ExprArena::close_fold
 /// [`ExprArena::admit`]: pixelflow_ir::arena::ExprArena::admit
 /// [`ExprArena::apply`]: pixelflow_ir::arena::ExprArena::apply
-/// [`ExprArena::compact`]: pixelflow_ir::arena::ExprArena::compact
+/// [`Kernel::from_parts`]: pixelflow_ir::Kernel::from_parts
 #[derive(Default)]
 pub(super) struct Staged {
     statements: Vec<TokenStream>,
@@ -64,7 +64,7 @@ impl Staged {
         let mut site = Staged::default();
         let root = lower_entry(entry, analyzed, &mut site)?;
         let statements = site.statements;
-        let kernel = kernel_from(&emitted!(__arena.compact(#root)));
+        let kernel = kernel_from(&emitted!((__arena, #root)));
         Ok(emitted! {
             let mut __arena = ::pixelflow_core::__macro::ir::arena::ExprArena::new();
             #(#statements)*
@@ -89,7 +89,7 @@ impl Staged {
                 let input = site
                     .step(emitted!(::core::convert::Into::<::pixelflow_core::Kernel>::into(#name)));
                 site.inputs.push(input.clone());
-                site.step(emitted!({let (__source,__root)=#input.parts(); __arena.splice(__source,__root)}))
+                site.step(emitted!(__arena.splice_term(#input.term())))
             } else {
                 let ty = crate::ast::bare_name(&param.ty).expect("checked field parameter");
                 params.push(emitted!(#name: impl ::core::convert::Into<#ty>));
@@ -149,7 +149,7 @@ impl Staged {
                         [#(&::core::convert::Into::<::pixelflow_core::Kernel>::into(#names)),*],
                         |mut __arena, [#(#names),*]| {
                             #(#statements)*
-                            __arena.compact(#root)
+                            (__arena, #root)
                         })
                 }
 
@@ -244,8 +244,7 @@ impl Site for Staged {
             );
             let inputs = &self.inputs;
             let code = emitted!({
-                let (__dag,__root)=__arena.compact(#a);
-                let mut __mask=::pixelflow_core::Kernel::from_parts(__dag,__root);
+                let mut __mask=::pixelflow_core::Kernel::from_parts(::core::clone::Clone::clone(&__arena),#a);
                 #(for (__id,__data) in #inputs.buffer_data() {
                     __mask=__mask.with_buffer_data(__id,::core::clone::Clone::clone(__data));
                 })*
