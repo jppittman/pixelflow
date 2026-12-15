@@ -89,6 +89,21 @@ pub trait Terms: sealed::Sealed {
         self.binary(OpKind::Gt, [a, b])
     }
 
+    /// Greater than or equal, as a mask.
+    fn ge(&mut self, a: Self::Term, b: Self::Term) -> Self::Term {
+        self.binary(OpKind::Ge, [a, b])
+    }
+
+    /// Natural logarithm.
+    fn ln(&mut self, a: Self::Term) -> Self::Term {
+        self.unary(OpKind::Ln, a)
+    }
+
+    /// Base-two logarithm.
+    fn log2(&mut self, a: Self::Term) -> Self::Term {
+        self.unary(OpKind::Log2, a)
+    }
+
     /// `a < b`, as a mask.
     fn lt(&mut self, a: Self::Term, b: Self::Term) -> Self::Term {
         self.binary(OpKind::Lt, [a, b])

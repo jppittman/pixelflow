@@ -101,7 +101,10 @@ fn dump_production_glyph_arenas() {
         // Production skips these too (atlas.rs:180-183: slot None, blank tile),
         // so they are not kernels — but say so out loud rather than dropping
         // them from the count silently.
-        println!("font has no glyph for {} (density, char) pairs; production bakes nothing for them: {missing:?}", missing.len());
+        println!(
+            "font has no glyph for {} (density, char) pairs; production bakes nothing for them: {missing:?}",
+            missing.len()
+        );
     }
     assert!(dumped > 0, "dumped nothing");
 }

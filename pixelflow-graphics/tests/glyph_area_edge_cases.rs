@@ -36,10 +36,10 @@
 #[path = "common/exact_area.rs"]
 mod exact_area;
 
-use exact_area::{coverage, screen_pieces, signed_area, Grid, Piece};
+use exact_area::{Grid, Piece, coverage, screen_pieces, signed_area};
 use pixelflow_core::{Kernel, Lattice};
 use pixelflow_graphics::fonts::{
-    loop_blinn, Affine, Contour, Font, FontPrograms, GlyphRows, Outline, Segment,
+    Affine, Contour, Font, FontPrograms, GlyphRows, Outline, Segment, loop_blinn,
 };
 
 const FONT_DATA: &[u8] = include_bytes!("../assets/DejaVuSansMono-Fallback.ttf");
@@ -82,8 +82,8 @@ fn outline(contours: Vec<Vec<Segment>>) -> Outline {
 fn ours(outline: &Outline, grid: Grid, [ox, oy]: P) -> Vec<f32> {
     let glyph = loop_blinn::glyph(outline);
     let at_centres = glyph.kernel().at(
-        &Kernel::x().add(&Kernel::constant(0.5 + ox)),
-        &Kernel::y().add(&Kernel::constant(0.5 + oy)),
+        Kernel::x().add(&Kernel::constant(0.5 + ox)),
+        Kernel::y().add(&Kernel::constant(0.5 + oy)),
     );
     glyph
         .bake(&at_centres, Lattice::frame(grid.width, grid.height))
@@ -464,8 +464,8 @@ fn font_glyphs_past_ascii_at_5_and_64_px() {
                 height: side,
             };
             let at_centres = glyph.kernel().at(
-                &Kernel::x().add(&Kernel::constant(0.5 - margin)),
-                &Kernel::y().add(&Kernel::constant(0.5 - margin)),
+                Kernel::x().add(&Kernel::constant(0.5 - margin)),
+                Kernel::y().add(&Kernel::constant(0.5 - margin)),
             );
             let ours = glyph
                 .bake(&at_centres, Lattice::frame(side, side))

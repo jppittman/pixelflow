@@ -44,13 +44,12 @@ and to the baked tiles a frame reads today.
   identity, though `get` takes a `Font`: two fonts share entries. `GlyphAtlas`
   documents its one-font limit; the cache does not.
 - The frame draws from `GlyphAtlas`; `CachedGlyph`, `CachedText` and
-  `BilinearSampler` read memory. D10 replaces them with `FontPrograms` after
-  C2's measurement (the-language-is-kernel, O4); `FontPrograms` has no frame
-  caller (`core-term` and `render/cell_grid.rs` use the atlas).
-- `loop_blinn::glyph`/`run` fold over a `DiscreteManifold` piece table and round
-  counts to powers of two; `loop_blinn.rs` builds `ExprArena`, against D16.
-- `mod.rs` documents `render::color::Grayscale`, which does not exist, and calls
-  `text()` "a sum of advance-translated glyph kernels"; it is one `run`.
+  `BilinearSampler` read memory. `FontPrograms` remains experimental.
+  See `docs/language/2026-10-20-a-bound-is-a-value.md` for the dynamic extent work.
+- `loop_blinn::glyph` and `run` fold over a `DiscreteManifold` piece table and round
+  counts to powers of two. The piece body still uses the IR library builder.
+- `Glyph::paint` composes a guarded continuous colour. The atlas instead uses
+  `Lattice::bake_pixels` to cache only coverage.
 
 ## Decided in
 `docs/archive/plans/2026-09-23-a-glyph-is-a-formula.md`, `docs/archive/plans/2026-09-09-a-run-is-a-glyph.md`,

@@ -80,8 +80,8 @@ fn id_tree(id: &Kernel, units: &[Kernel], first: usize) -> Kernel {
     let half = units.len() / 2;
     let k = Kernel::constant((first + half) as f32);
     id.lt(&k).select(
-        &id_tree(id, &units[..half], first),
-        &id_tree(id, &units[half..], first + half),
+        id_tree(id, &units[..half], first),
+        id_tree(id, &units[half..], first + half),
     )
 }
 

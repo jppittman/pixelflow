@@ -142,6 +142,7 @@ struct FailureRecord<'a> {
 /// Stable category slug for a [`BenchError`], for the sidecar's `reason` field.
 fn bench_error_reason(e: &BenchError) -> &'static str {
     match e {
+        BenchError::UnboundBuffers(_) => "unbound_buffers",
         BenchError::CompileFailed(_) => "compile_failed",
         BenchError::InvalidMeasurement(_) => "invalid_measurement",
     }

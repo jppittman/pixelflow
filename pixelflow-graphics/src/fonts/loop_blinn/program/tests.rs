@@ -129,8 +129,8 @@ fn every_ascii_glyph_drawn_by_its_count_s_program_draws_the_builders_pixels() {
 
             let built = super::super::glyph(&outline);
             let centred = built.kernel().at(
-                &Kernel::x().add(&super::super::constant(PIXEL_CENTER)),
-                &Kernel::y().add(&super::super::constant(PIXEL_CENTER)),
+                Kernel::x().add(&super::super::constant(PIXEL_CENTER)),
+                Kernel::y().add(&super::super::constant(PIXEL_CENTER)),
             );
             let by_the_builder = built
                 .bake(&centred, Lattice::frame(side, side))
@@ -155,7 +155,7 @@ fn every_ascii_glyph_drawn_by_its_count_s_program_draws_the_builders_pixels() {
                 .into_iter()
                 .map(|piece| one_piece(record(piece_row(piece))))
                 .collect();
-            let declared: Vec<f32> = glyph(&ink(&instances), Bounds { x0, y0, x1, y1 })
+            let declared: Vec<f32> = glyph(ink(&instances), Bounds { x0, y0, x1, y1 })
                 .uniforms()
                 .iter()
                 .map(|uniform| uniform.default)

@@ -19,16 +19,16 @@
 ## Never
 - No coordinate on the index: `Lattice::collapse` and `IndexRange::bake` use
   `PlaneRegion::at_index` only, and `at_index` and `at_point` are `pub(crate)`.
-- No numbers from a manifold except by `collapse_rows`/`collapse_int_rows`
-  (`eval_at` is the 1x1 case); `Manifold` and `DiscreteManifold` have no `eval`.
+- A collapse writes rows or a prepared index interval into caller-owned memory.
+  `PreparedLine` pins its row and point code before any request.
 - No lane, width or ISA name in the code here; the batch and tail are the JIT's.
-- No unchecked plane: a bad region, stride or plane panics in
-  `BoundManifold::check`, before the unsafe call.
+- No unchecked plane. `BoundManifold::check` checks strided regions.
+  `PreparedLine::collapse_into` splits the destination at each compiled extent.
 
 ## Contract
 `mod.rs`: `Lattice` (`frame`, `index`, `index2`, `scanline`, `eval_at`, `coord`,
 `collapse`, `bake`), `AXES`, `DiscreteManifold`, `BilinearSampler`. `manifold.rs`:
-`Manifold`, `UniformBlock`, `PlaneRegion`, `BoundManifold`. `union.rs`: `IndexRange`;
+`Manifold`, `UniformBlock`, `PlaneRegion`, `BoundManifold`, `PreparedLine`. `union.rs`: `IndexRange`;
 `cell_grid.rs`: `CellGrid*`.
 
 ## Enforced by

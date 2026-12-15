@@ -1,5 +1,14 @@
 # Repository Guidelines
 
+## Architecture map
+For work spanning PixelFlow crates, start with the [master plan](docs/MASTER_PLAN.md). Use [DENOTATION](docs/DENOTATION.md) for semantics and each module’s `intent.md` for responsibilities. Check the linked implementation and tests before proposing new machinery. Distinguish local experiments from committed behavior and update the relevant section of the map when an architectural decision changes.
+
+## PixelFlow scene conventions
+
+Read [scene composition](pixelflow-graphics/README.md#compose-a-scene) and compare [Chrome Sphere](pixelflow-runtime/examples/chrome_sphere.rs) with [Foldlight](pixelflow-runtime/examples/foldlight/art.rs). Express geometry in local coordinates, materials as functions returning `scene3d::Rgba`, and occlusion with whole-color selects. Blend fractional coverage in channels before packing. Use a cheap conservative mask that includes antialiasing and glow when skipping material work. Preserve the same underlying scene at overlaps.
+
+A literal lifts to a constant field through `From`. The compiler owns type-directed conversion and scalar lowering. The library owns its field representation, literal meaning and selection. Keep pixel order in `Pixel::packed_shifts` and packing in `render::packed`. Test both byte orders, coverage edges and mixed SIMD batches. For Foldlight changes compare guarded rendering with the full material and run the CPU/Metal parity test on a Mac.
+
 ## Project Structure & Module Organization
 This repository is a Cargo workspace centered on `core-term`, a terminal emulator built on PixelFlow. Primary crates live in `core-term/`, `pixelflow-core/`, `pixelflow-graphics/`, `pixelflow-runtime/`, `pixelflow-compiler/`, `pixelflow-search/`, `pixelflow-pipeline/`, `pixelflow-ml/`, `pixelflow-ir/`, `pixelflow-codegen/`, `actor-scheduler/`, and `actor-scheduler-macros/`. Shared docs live in `docs/`, reusable assets in `assets/`, developer scripts in `scripts/`, and automation tasks in `xtask/`. Keep terminal-specific behavior inside `core-term`; do not move terminal logic into PixelFlow crates.
 

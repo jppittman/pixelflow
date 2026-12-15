@@ -30,8 +30,9 @@ actor that cannot wait on time is sent a message.
 ## Contract
 `mod.rs` declares `pub mod timer` and re-exports `Schedule` (`Every(Duration)`,
 `After(Duration)`) and `Timer` (`spawn(name, schedule, on_fire)`, `set_interval`,
-effective on the next wait, and `stop(self)`). Callers today:
-`pixelflow-runtime/src/engine_troupe.rs` and `vsync_actor.rs` (vsync clock).
+effective on the next wait, and `stop(self)`). PixelFlow display pacing
+uses native refresh observations in the
+[platform actor](../../../pixelflow-runtime/src/display/platform.rs).
 
 ## Enforced by
 - Types: `Timer::stop` takes `self`, so no `Timer` is used after it; the callback returns
@@ -53,7 +54,6 @@ effective on the next wait, and `stop(self)`). Callers today:
 - The ontology has no entry for `Timer` (2026-10-15; no plan or Linear issue).
 
 ## Decided in
-`docs/runtime/actor-scheduler-mealy-transducer.md` (Draft; §3.3, and its note
-that the vsync clock's explicit `Tick` messages settle where ticks belong);
+`docs/runtime/actor-scheduler-mealy-transducer.md` (Draft, §3.3),
 `docs/archive/designs/actor-scheduler-backpressure.md` (Accepted; the lanes a callback
 sends on).

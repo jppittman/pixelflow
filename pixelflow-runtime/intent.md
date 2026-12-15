@@ -6,20 +6,31 @@ lends the frame a `collapse` writes into, and shows the result. It carries no
 language: it is the actors, threads and drivers around a collapse.
 
 ## Owns
+- Audio output. `AudioScene` binds finite mono fields to cues. `AudioTarget`
+  pulls the active intervals of prepared fields on the device sample clock.
+  Scratch space is bounded independently of each field's duration. With
+  the `audio` feature, `EngineTroupe::play_with_audio` owns the CPAL stream.
 - The windowing platform: `PlatformOps` behind `PlatformActor`, `ActivePlatform`,
   the event loop, and the OS's pixel format (`PlatformPixel`). The driver is the
   troupe's `[main]` actor, so it runs on the thread that built the `Troupe`.
 - `platform::PlatformPixel` re-exports the graphics framebuffer format;
-  `pixel::PlatformPixel` re-exports that same type.
-- The frame buffer: `WindowKeeper` allocates it at a resize, lends it, takes it back.
-- The engine's wiring: the actors (`driver`, `engine`, vsync and coordinator
-  nodes) and each message's lane.
-- The input vocabulary (`KeySymbol`, `Modifiers`), the app API (`Application`,
-  `EngineEvent`), and the first `isa::detect()` call (`Troupe::with_config`).
+  `platform::PlatformMemory` is where a frame's pixels live, chosen per OS beside it;
+  `PlatformFrame` is the two together. `pixel` re-exports all three;
+  `testing::frame` makes one with no platform running.
+- The frame pool and pacing policy. On a surface change `PlatformActor`
+  asks the driver to allocate `PlatformOps::FRAMES` buffers. Its
+  [`PlatformCore`](src/display/platform.rs) composes the `WindowKeeper`
+  and `VsyncCore` transducers. Native refresh events drive pacing.
+- The engine's wiring, including the driver on the main thread, the engine,
+  the hosted render coordinator and the renderer.
+- Input vocabulary (`KeySymbol`, `Modifiers`), application registration
+  (`register` for an external `Application`, `register_transducer` for an
+  inline machine), and the first `isa::detect()` call (`Troupe::with_config`).
 
 ## Never
 - No terminal logic (PTY, ANSI, cell) and no dependency on `core-term`.
-- No SIMD, lane or width: no `std::arch` or vector type; kernels arrive compiled.
+- No SIMD, lane or width. PixelFlow core compiles the kernels.
+- No compilation, allocation or blocking waits while filling an audio block.
 - No Cocoa or X11 call outside `platform/`; Cocoa only on the main thread.
 - No per-frame heap allocation: the buffer is recycled by hand-back.
 - No decision in a handler: a pure core (`EngineCore`, `VsyncCore`, `CoordinatorCore`,
@@ -34,7 +45,8 @@ language: it is the actors, threads and drivers around a collapse.
 `engine_troupe.rs` is the bootstrap; `engine_core.rs`, `coordinator_node.rs`,
 `render_coordinator.rs`, `vsync_actor.rs` are the pure cores and their nodes;
 `build.rs` picks the driver cfg (`use_cocoa_display`, `use_x11_display`,
-`use_web_display`); `api/`, `display/`, `platform/`, `testing/` have their own `intent.md`.
+`use_web_display`), links X11 and Xext for the X11 driver (a missing one fails the
+build), and sets `x11_display_tests` when `PIXELFLOW_X11_DISPLAY_TESTS` is set; `api/`, `display/`, `platform/`, `testing/` have their own `intent.md`.
 
 ## Enforced by
 - `scripts/check-cfg-encapsulation.sh` (job `cfg-encapsulation`), baselined in
@@ -43,6 +55,7 @@ language: it is the actors, threads and drivers around a collapse.
   CI job or tracked as a known gap; `scripts/check-wasm-status.sh` holds the web
   driver's failure at its baseline.
 - desloppify `actor-lane-choice`, `per-frame-allocation`, `no-terminal-logic-in-pixelflow`.
+- CI job `x11-display` runs the X11 backend against Xvfb, with and without MIT-SHM.
 - `tests/target_topology.rs` (the mesh's edges, via `Topology`),
   `tests/platform_actor_tests.rs` (`PlatformActor` over a mock `PlatformOps`).
 
