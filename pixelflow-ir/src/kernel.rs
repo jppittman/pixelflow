@@ -146,9 +146,9 @@ pub struct LinkSignature {
 struct KernelData {
     #[cfg(feature = "std")]
     signature: std::sync::OnceLock<alloc::boxed::Box<LinkSignature>>,
-    term: Term,
-    /// The term as one graph: given for a [`Term::Piece`], laid out from the
-    /// operands for a [`Term::Apply`] (docs/language/2026-12-14-composition-shares.md).
+    built: Built,
+    /// The term as one graph: given for a [`Built::Piece`], laid out from the
+    /// operands for a [`Built::Apply`] (docs/language/2026-12-14-composition-shares.md).
     layout: Memo<Rooted<ExprData>>,
     /// Every declaration the term makes, in positional order: the receiver's,
     /// then each operand's in turn. Merged when the kernel is built, so the
@@ -167,7 +167,7 @@ struct KernelData {
 }
 
 /// What a kernel is built as (docs/language/2026-12-14-composition-shares.md).
-enum Term {
+enum Built {
     /// A graph built in one piece — a leaf, a closed fold, a warp, an adopted
     /// arena — held in the kernel's layout.
     Piece,
@@ -180,7 +180,7 @@ impl Drop for KernelData {
     /// A chain of thirty thousand `add`s is a kernel, and dropping it the
     /// default way recurses once per link. Unlink it onto a heap stack.
     fn drop(&mut self) {
-        let Term::Apply(_, operands) = &mut self.term else {
+        let Built::Apply(_, operands) = &mut self.built else {
             return;
         };
         let mut unlinked = core::mem::take(operands);
@@ -188,7 +188,7 @@ impl Drop for KernelData {
             let Some(mut data) = Arc::into_inner(kernel.inner) else {
                 continue;
             };
-            if let Term::Apply(_, operands) = &mut data.term {
+            if let Built::Apply(_, operands) = &mut data.built {
                 unlinked.append(operands);
             }
         }
@@ -245,16 +245,16 @@ fn lay_out(op: OpKind, operands: &[Kernel], env: &Environment) -> Rooted<ExprDat
         if placed.contains_key(&at) {
             continue;
         }
-        let id = match &kernel.inner.term {
-            Term::Piece => splice(&mut b, &mut slots, kernel.root(), &kernel.inner.env),
-            Term::Apply(op, operands) if expanded => {
+        let id = match &kernel.inner.built {
+            Built::Piece => splice(&mut b, &mut slots, kernel.root(), &kernel.inner.env),
+            Built::Apply(op, operands) if expanded => {
                 let children: Vec<Id> = operands
                     .iter()
                     .map(|k| placed[&Arc::as_ptr(&k.inner)])
                     .collect();
                 b.push_nary(*op, &children)
             }
-            Term::Apply(_, operands) => {
+            Built::Apply(_, operands) => {
                 stack.push((kernel, true));
                 stack.extend(operands.iter().rev().map(|k| (k, false)));
                 continue;
@@ -330,61 +330,6 @@ impl Terms for Values {
     }
 }
 
-/// A term of a [`KernelBuilder`]: only meaningful to the builder that made it.
-#[derive(Clone, Copy, Debug)]
-pub struct BuiltTerm(ExprId);
-
-/// Somewhere a kernel is built node by node, in one arena.
-///
-/// A builder lays a term out as it goes, where `Kernel`'s own methods defer
-/// that to the first read: kernels are grafted in
-/// once ([`graft`](Self::graft)), the [`Terms`] vocabulary builds on top of
-/// them, and [`finish`](Self::finish) makes the kernel — carrying the
-/// tabulations the grafted kernels carried, as a composition of kernel
-/// values would.
-#[derive(Default)]
-pub struct KernelBuilder {
-    arena: ExprArena,
-    tables: BTreeMap<BufferIdentity, Arc<[f32]>>,
-}
-
-impl KernelBuilder {
-    /// `kernel` spliced into the arena.
-    pub fn graft(&mut self, kernel: &Kernel) -> BuiltTerm {
-        merge_buffer_data(&mut self.tables, &kernel.inner.buffers);
-        let (from, root) = kernel.parts();
-        BuiltTerm(self.arena.splice(from, root))
-    }
-
-    /// The kernel rooted at `root`.
-    #[must_use]
-    pub fn finish(self, root: BuiltTerm) -> Kernel {
-        Kernel::from_parts_carrying(self.arena, root.0, self.tables)
-    }
-}
-
-impl library::sealed::Sealed for KernelBuilder {}
-
-impl Terms for KernelBuilder {
-    type Term = BuiltTerm;
-
-    fn constant(&mut self, value: f32) -> BuiltTerm {
-        BuiltTerm(self.arena.constant(value))
-    }
-
-    fn unary(&mut self, op: OpKind, operand: BuiltTerm) -> BuiltTerm {
-        BuiltTerm(self.arena.unary(op, operand.0))
-    }
-
-    fn binary(&mut self, op: OpKind, [a, b]: [BuiltTerm; 2]) -> BuiltTerm {
-        BuiltTerm(self.arena.binary(op, [a.0, b.0]))
-    }
-
-    fn ternary(&mut self, op: OpKind, [a, b, c]: [BuiltTerm; 3]) -> BuiltTerm {
-        BuiltTerm(self.arena.ternary(op, [a.0, b.0, c.0]))
-    }
-}
-
 impl Kernel {
     fn wrap(
         rooted: Rooted<ExprData>,
@@ -396,7 +341,7 @@ impl Kernel {
             inner: Arc::new(KernelData {
                 #[cfg(feature = "std")]
                 signature: std::sync::OnceLock::new(),
-                term: Term::Piece,
+                built: Built::Piece,
                 layout: Memo::built(rooted),
                 env,
                 legacy,
@@ -450,10 +395,24 @@ impl Kernel {
     /// The term as one graph, laid out on first demand.
     fn layout(&self) -> &Rooted<ExprData> {
         let data = &*self.inner;
-        data.layout.get(|| match &data.term {
-            Term::Apply(op, operands) => lay_out(*op, operands, &data.env),
-            Term::Piece => unreachable!("a piece is built with its graph"),
+        data.layout.get(|| match &data.built {
+            Built::Apply(op, operands) => lay_out(*op, operands, &data.env),
+            Built::Piece => unreachable!("a piece is built with its graph"),
         })
+    }
+
+    /// The kernel's term: its laid-out root and its declarations, borrowed
+    /// (docs/compiler/2026-12-14-one-term-two-phases.md, P2). Lays the term
+    /// out as one graph on the first call.
+    #[must_use]
+    pub fn term(&self) -> crate::term::Term<'_> {
+        crate::term::Term::new(self.root(), &self.inner.env)
+    }
+
+    /// Every declaration the kernel makes, in positional order.
+    #[must_use]
+    pub fn env(&self) -> &Environment {
+        &self.inner.env
     }
 
     /// Buffer declarations.
@@ -554,7 +513,7 @@ impl Kernel {
             inner: Arc::new(KernelData {
                 #[cfg(feature = "std")]
                 signature: std::sync::OnceLock::new(),
-                term: Term::Piece,
+                built: Built::Piece,
                 layout: Memo::built(rooted),
                 env,
                 legacy: Memo::built((arena, root)),
@@ -587,14 +546,14 @@ impl Kernel {
             }
             merge_buffer_data(&mut buffers, &operand.inner.buffers);
         }
-        let term = Term::Apply(op, operands);
+        let term = Built::Apply(op, operands);
         let layout = Memo::empty();
         let legacy = Memo::empty();
         Self {
             inner: Arc::new(KernelData {
                 #[cfg(feature = "std")]
                 signature: std::sync::OnceLock::new(),
-                term,
+                built: term,
                 layout,
                 env,
                 legacy,
@@ -1340,6 +1299,20 @@ impl Kernel {
     pub fn link_signature(&self) -> &LinkSignature {
         self.inner.signature.get_or_init(|| {
             let (arena, root) = self.parts();
+            // Until the arena form goes (docs/compiler/2026-12-14-one-term-two-phases.md,
+            // U6), the term's readers are checked against the arena's: the
+            // layout and the arena are two graphs of one term, so their keys
+            // (P5) and their root's variance must agree.
+            debug_assert_eq!(
+                self.term().canonical(),
+                arena.term(root).canonical(),
+                "Kernel: the layout's canonical form differs from the arena's"
+            );
+            debug_assert_eq!(
+                crate::variance::table(self.dag())[self.root()],
+                crate::variance::compute_arena_variance(arena)[root.0 as usize],
+                "Kernel: the layout's variance differs from the arena's"
+            );
             let linked = arena.names_a_kernel().then(|| self.linked_parts());
             let (body, entry) = linked.as_ref().map_or((arena, root), |(a, r)| (a, *r));
             alloc::boxed::Box::new(LinkSignature {
@@ -1365,6 +1338,22 @@ impl Kernel {
     pub fn linked_parts(&self) -> (ExprArena, ExprId) {
         let (arena, root) = self.parts();
         crate::passes::expand_refs_owned(arena, root)
+    }
+
+    /// This kernel with every [`Ref`](ExprData::Ref) and
+    /// [`Apply`](ExprData::Apply) resolved to its referent:
+    /// `⟦k.linked()⟧ = ⟦k⟧`. A reader that wants a fact a name hides — a
+    /// derivative, a node count, the buffers it reads — asks the linked
+    /// kernel. A kernel that names nothing is its own link, returned as it
+    /// is; the tabulations it carries come along either way.
+    #[cfg(feature = "std")]
+    #[must_use]
+    pub fn linked(&self) -> Kernel {
+        if !self.root().names_a_kernel() {
+            return self.clone();
+        }
+        let (arena, root) = self.linked_parts();
+        Self::from_parts_carrying(arena, root, self.inner.buffers.clone())
     }
 
     // ────────────────────────── linking ───────────────────────────
@@ -1465,10 +1454,10 @@ impl Kernel {
         let mut buffers = self.inner.buffers.clone();
         merge_buffer_data(&mut buffers, &BTreeMap::from([(id, data)]));
         let data = &*self.inner;
-        let (term, layout) = match &data.term {
-            Term::Piece => (Term::Piece, Memo::built(self.layout().clone())),
-            Term::Apply(op, operands) => {
-                let term = Term::Apply(*op, operands.clone());
+        let (term, layout) = match &data.built {
+            Built::Piece => (Built::Piece, Memo::built(self.layout().clone())),
+            Built::Apply(op, operands) => {
+                let term = Built::Apply(*op, operands.clone());
                 let layout = Memo::empty();
                 (term, layout)
             }
@@ -1478,7 +1467,7 @@ impl Kernel {
             inner: Arc::new(KernelData {
                 #[cfg(feature = "std")]
                 signature: std::sync::OnceLock::new(),
-                term,
+                built: term,
                 layout,
                 env: data.env.clone(),
                 legacy,
@@ -1629,17 +1618,22 @@ pub struct Bits {
 
 impl Bits {
     /// Construction hook for type-checked word entries emitted by kernel!.
-    /// Graft each field once, preserving shared uniforms and backing tables.
+    /// Splice each field once, preserving shared uniforms and backing tables.
     #[doc(hidden)]
     pub fn build_word<const N: usize>(
         fields: [&Kernel; N],
         body: impl FnOnce(ExprArena, [ExprId; N]) -> (ExprArena, ExprId),
     ) -> Self {
-        let mut builder = KernelBuilder::default();
-        let args = fields.map(|field| builder.graft(field).0);
-        let (arena, root) = body(builder.arena, args);
+        let mut arena = ExprArena::default();
+        let mut tables = BTreeMap::new();
+        let args = fields.map(|field| {
+            merge_buffer_data(&mut tables, &field.inner.buffers);
+            let (from, root) = field.parts();
+            arena.splice(from, root)
+        });
+        let (arena, root) = body(arena, args);
         Self {
-            inner: Kernel::from_parts_carrying(arena, root, builder.tables),
+            inner: Kernel::from_parts_carrying(arena, root, tables),
         }
     }
 
@@ -1657,16 +1651,9 @@ impl Bits {
         let Some(shift) = ShiftCount::from_literal(bits as f32) else {
             panic!("Bits::shl: shift of {bits} on a 32-bit lane");
         };
-        let mut b = Builder::new();
-        let r = copy_subgraph(&mut b, self.inner.root());
-        let count = b.push_const(shift.literal());
-        let root = b.push_binary(OpKind::Shl, r, count);
+        let count = Kernel::constant(shift.literal());
         Self {
-            inner: Kernel::wrap(
-                b.finish(&[root]),
-                self.inner.inner.env.clone(),
-                self.inner.inner.buffers.clone(),
-            ),
+            inner: Kernel::apply(OpKind::Shl, alloc::vec![self.inner.clone(), count]),
         }
     }
 
@@ -2641,7 +2628,7 @@ mod tests {
             if !seen.insert(Arc::as_ptr(&k.inner)) {
                 continue;
             }
-            if let Term::Apply(_, operands) = &k.inner.term {
+            if let Built::Apply(_, operands) = &k.inner.built {
                 built += usize::from(k.inner.layout.is_built());
                 pending.extend(operands);
             }

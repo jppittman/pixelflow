@@ -16,20 +16,17 @@
 //! to a definition reaches both.
 //!
 //! Why generic, and not an arena function a `Kernel` round-trips through:
-//! a `Kernel` builds one node at a time, each operand copied where it is
-//! combined, and its arena is laid out in that order. Spliced into one
-//! arena first and combined after, `hypot`'s second operand would land
-//! before its first product — one term, laid out differently, and a
-//! compile is not promised to be blind to the layout. Over [`Terms`] each
-//! representation builds the definition its own way, and a `Kernel`'s is
-//! the node sequence it always was.
+//! a `Kernel` is built one operation at a time, holding its operands, and is
+//! laid out once from that term. Building the definition in an arena and
+//! adopting it would make it one opaque piece, laid out in the arena's order
+//! rather than the term's. Over [`Terms`] each representation builds the
+//! definition its own way: an arena node by node, a `Kernel` operation by
+//! operation.
 //!
 //! [`Kernel`]: crate::Kernel
 
 use crate::arena::{Axis, ExprArena, ExprId};
 use crate::kind::OpKind;
-
-pub use crate::kernel::{BuiltTerm, KernelBuilder};
 
 /// Keeps [`Terms`] the IR's: a composite is defined here, over the
 /// representations the IR has, and a third is added here too.

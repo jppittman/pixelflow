@@ -16,8 +16,8 @@ use crate::program::{
     Collapse, Domain, FactorDemand, Factored, Layout, Lowered, Nest, Own, arena_to_schedule,
 };
 use core::marker::PhantomData;
-use pixelflow_ir::LatticeShape;
 use pixelflow_ir::arena::{ExprArena, ExprId, UniformDecl, UniformId, UniformIdentity};
+use pixelflow_ir::{LatticeShape, Term};
 
 /// The two per-call scalars every collapse reads: where the lattice's sample
 /// `(0, 0)` lies, `x0` then `y0`.
@@ -143,6 +143,37 @@ pub fn legalize(
     let lanes = (crate::jit_vector_bytes() / core::mem::size_of::<f32>()) as u32;
     let factored = legalization(shape, lanes).run((arena, root))?;
     Ok((factored.arena, factored.root))
+}
+
+/// [`legalize`] of a term: the term spliced into an arena of its own, then
+/// legalized (docs/compiler/2026-12-14-one-term-two-phases.md §2).
+///
+/// # Errors
+///
+/// As [`legalize`].
+pub fn legalize_term(
+    term: Term<'_>,
+    shape: LatticeShape,
+) -> Result<(ExprArena, ExprId), CompileError> {
+    let mut arena = ExprArena::new();
+    let root = arena.splice_term(term);
+    legalize(&arena, root, shape)
+}
+
+/// [`compile`] of a term: the term spliced into an arena of its own, then
+/// compiled (docs/compiler/2026-12-14-one-term-two-phases.md §2).
+///
+/// # Errors
+///
+/// As [`compile`].
+///
+/// # Panics
+///
+/// As [`compile`].
+pub fn compile_term(term: Term<'_>, shape: LatticeShape) -> Result<CompileResult, CompileError> {
+    let mut arena = ExprArena::new();
+    let root = arena.splice_term(term);
+    compile(&arena, root, shape)
 }
 
 /// Compile an [`ExprArena`] DAG into a

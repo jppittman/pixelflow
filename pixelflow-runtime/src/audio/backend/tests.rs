@@ -243,3 +243,19 @@ fn finite_domain_clips_a_periodic_field_across_a_mixer_block() {
     target.render(&mut output);
     assert!(output.iter().all(|&v| v == 0.));
 }
+
+#[test]
+fn browser_compiler_preserves_finite_constant_fields_and_clock_slots() {
+    let program =
+        super::browser::compile(&Kernel::constant(0.25), Duration::from_secs(1).into()).unwrap();
+    let [origin, period] = program.slots;
+    assert_ne!(origin, period);
+    assert!(
+        program
+            .slots
+            .iter()
+            .all(|&slot| slot < program.defaults.len())
+    );
+    assert_eq!(program.cycle_seconds, None);
+    assert!(program.bytes.starts_with(b"\0asm"));
+}

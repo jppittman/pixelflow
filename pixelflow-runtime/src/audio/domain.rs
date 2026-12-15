@@ -1,4 +1,5 @@
 //! The acoustic field's support in time, then its restriction to a device clock.
+use pixelflow_core::IndexRange;
 use std::{
     num::NonZeroU32,
     ops::{RangeFull, RangeTo},
@@ -52,7 +53,7 @@ impl AudioDomain {
         );
         SampleDomain {
             support: ..end,
-            extent: extent as usize,
+            traversal: IndexRange::new(0, 0, extent as usize, 1),
         }
     }
 }
@@ -61,7 +62,7 @@ impl AudioDomain {
 /// domain can cover multiple traversals of a short periodic kernel.
 pub(super) struct SampleDomain {
     pub(super) support: RangeTo<u64>,
-    pub(super) extent: usize,
+    pub(super) traversal: IndexRange,
 }
 
 impl SampleDomain {
