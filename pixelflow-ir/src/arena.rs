@@ -25,60 +25,21 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::dag::{Builder, Id, Memo, Node};
+use crate::dag::{Builder, Dag, Id, Memo, Node};
+use crate::expr::{Environment, ExprData};
 use crate::fold::{Binder, Bound, BoundEnd, Fold, FoldHeader, KnownRange, Monoid, Placeholder};
 use crate::key::KernelKey;
 use crate::kind::OpKind;
 use crate::lit::Lit;
+use crate::term::Term;
 
-/// This arena's node payload: everything about a node except its edges,
-/// which the underlying [`Dag`](crate::dag::Dag) owns. Distinct from
-/// [`crate::expr::ExprData`], `Kernel`'s own Dag-native payload, which
-/// collapses `Unary`/`Binary`/`Ternary`/`Nary` into one `Op(OpKind)` (arity
-/// read off the edge count) because nothing there ever needs the arity
-/// back: `Kernel` never constructs the same op two ways. `ExprArena` does —
-/// `push_nary` is used for genuinely variable-arity content (`Tuple`) at
-/// every arity including one, two and three — so collapsing here would
-/// silently reclassify a small `Nary` as a `Unary`/`Binary`/`Ternary` the
-/// moment it interned against (or merely came arity-first after) an
-/// unrelated node of that shape, changing `kind`/`children`/`canonical`'s
-/// tag byte for content nothing about the call site suggested would move.
-/// One extra tag per arity is the price of keeping that impossible instead
-/// of merely unlikely.
-///
-/// `Const` keys on the literal's typed value ([`Lit`]'s `Eq`/`Ord`): a real
-/// by its bits, which the DAG's interning requires and which
-/// [`ExprArena::subtree_eq`], the JIT cache key and the corpus format already
-/// compare by — `-0.0` and `0.0` are different constants, and a NaN payload
-/// is equal to itself — and a mask by its truth, so a true mask and the NaN
-/// that shares its lane are two nodes.
-///
-/// A `Reduce`'s edges are its body, then each value bound in `lo`, `hi` order;
-/// its [`FoldHeader`] says how many.
-///
-/// A `Reduce` stores its [`FoldHeader`], which is what sizes this enum: 16
-/// bytes, as it was while a fold's ends were `u32`s inside the `Fold`. The
-/// header stores its counts in 32 bits for a measured reason, written in its
-/// doc; a `Fold` beside two `Bound<()>`s would be 48. Measured, not budgeted,
-/// and pinned by `what_a_node_costs_is_measured_not_budgeted`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
-enum NodeData {
-    Var(u8),
-    Placeholder(u64),
-    Const(Lit),
-    Param(u8),
-    Buffer(BufferId),
-    Uniform(UniformId),
-    Ref(KernelKey),
-    /// A kernel named by content, evaluated at warped coordinates; the two
-    /// DAG edges are the warp's `cx`, `cy`. See [`ExprNode::Apply`].
-    Apply(KernelKey),
-    Unary(OpKind),
-    Binary(OpKind),
-    Ternary(OpKind),
-    Nary(OpKind),
-    Reduce(FoldHeader),
-}
+// An arena stores [`ExprData`], the one payload a term graph has in either
+// phase (docs/compiler/2026-12-14-one-term-two-phases.md, P1): an operation
+// is `Op(OpKind)` and its arity is its edge count. [`ExprArena::node`] derives
+// the `Unary`/`Binary`/`Ternary`/`Nary` view from that count, so a node's tag
+// is a function of what it is, never of which `push_*` built it — a
+// `push_nary` over two children and a `push_binary` over the same two are one
+// node. Its width is pinned in `expr.rs` (`what_a_node_costs_is_measured_not_budgeted`).
 
 /// [`ExprId`] ⇄ [`Id`]: `ExprId`'s numeric value *is* the DAG's own dense
 /// position, so the translation costs nothing and needs no side table.
@@ -96,9 +57,25 @@ fn from_dag_id(id: Id) -> ExprId {
 /// A node's DAG children, translated to [`ExprId`]s — the one place that
 /// reads [`Node::children`] so [`ExprArena::node`]/[`ExprArena::children`]
 /// do not each restate the translation.
-fn dag_children(n: Node<'_, NodeData>) -> impl Iterator<Item = ExprId> + '_ {
+fn dag_children(n: Node<'_, ExprData>) -> impl Iterator<Item = ExprId> + '_ {
     n.children()
         .map(|child| from_dag_id(Id::from_index(child.index())))
+}
+
+/// Whether an `Op` node with `count` children is viewed as
+/// [`ExprNode::Nary`]: every count but the three that have a variant of
+/// their own.
+fn viewed_as_nary(count: usize) -> bool {
+    !(1..=3).contains(&count)
+}
+
+/// Whether `op` may be pushed over `count` children by a fixed-arity
+/// `push_*`: its own arity, or any count for `Tuple`, the one operation of
+/// variable arity (its [`OpKind::arity`] is 0). Since a node's view is read
+/// off its edge count, a rebuild that meets a two-child `Tuple` as an
+/// [`ExprNode::Binary`] rebuilds it with `push_binary`.
+fn takes(op: OpKind, count: usize) -> bool {
+    op.arity() == count || op == OpKind::Tuple
 }
 
 /// Coordinate axes a lattice has, and so the coordinate `Var` indices: `X = 0`,
@@ -498,8 +475,8 @@ pub enum ExprNode {
 // plane's 64 bits, the widest variant. Narrowing those to stay under the old
 // number would have been the `u16` mistake again (CLAUDE.md, "The control
 // plane is 64-bit"). This is a view, rebuilt per `ExprArena::node` call; what
-// an arena stores per node is `NodeData`, whose width is measured in its own
-// doc. A number nothing depends on should never propagate into the language's
+// an arena stores per node is `ExprData`, whose width is measured in its own
+// test. A number nothing depends on should never propagate into the language's
 // semantics, so this one stays loose enough that adding a node is not a
 // conversation about bytes.
 const _: () = assert!(
@@ -606,7 +583,7 @@ impl DoubleEndedIterator for ExprChildren<'_> {
 
 /// Arena-allocated expression storage. Append-only, O(1) drop.
 ///
-/// A [`Builder<NodeData>`](crate::dag::Builder) rather than a
+/// A [`Builder<ExprData>`](crate::dag::Builder) rather than a
 /// [`Dag`](crate::dag::Dag): unlike `Kernel`, which builds once per
 /// combinator call and freezes into a [`Rooted`](crate::dag::Rooted), an
 /// `ExprArena` is grown by an unbounded number of `push_*` calls over its
@@ -614,27 +591,25 @@ impl DoubleEndedIterator for ExprChildren<'_> {
 /// so it needs the always-growable builder, never the frozen shape.
 #[derive(Clone)]
 pub struct ExprArena {
-    builder: Builder<NodeData>,
-    /// The append-only cache backing every interned [`ExprNode::Nary`]
-    /// node's children: [`NaryChildren`] is only ever a range into this.
-    /// Not derived from `builder`'s own edges on demand, because
-    /// `ExprChildren::Nary` hands out a borrowed `&[ExprId]` — the same
-    /// contract it had before this file's storage changed — and there is
-    /// nowhere to borrow one from a freshly-computed set of edges. Grown
-    /// exactly once per *distinct* `Nary` node ([`ExprArena::push_nary`]):
-    /// interning a repeat is a no-op here too, via [`Self::nary_ranges`].
+    builder: Builder<ExprData>,
+    /// The append-only cache backing every [`ExprNode::Nary`] node's
+    /// children: [`NaryChildren`] is only ever a range into this. Not derived
+    /// from `builder`'s own edges on demand, because `ExprChildren::Nary`
+    /// hands out a borrowed `&[ExprId]` and there is nowhere to borrow one
+    /// from a freshly-computed set of edges. Grown exactly once per
+    /// *distinct* `Op` node whose child count is not one, two or three — the
+    /// only nodes [`ExprArena::node`] views as `Nary` ([`ExprArena::push_nary`]).
     nary_children: Vec<ExprId>,
-    /// Which slice of [`Self::nary_children`] each `Nary` node at this
-    /// dense position owns, filled in the first time that node is
-    /// interned. `None` for every other position — most of them, since
-    /// only `Nary` nodes have an entry at all.
+    /// Which slice of [`Self::nary_children`] each `Nary`-viewed node at this
+    /// dense position owns, filled in the first time that node is interned.
+    /// `None` for every other position.
     nary_ranges: Vec<Option<NaryChildren>>,
-    /// Buffer declarations, indexed by [`BufferId`]. The memory analogue of
-    /// the symbol table: shapes are static IR, contents are bound at JIT time.
-    buffers: Vec<BufferDecl>,
-    /// Uniform declarations, indexed by [`UniformId`]: the scalar arguments
-    /// of the kernel, each with its default. Values are bound per call.
-    uniforms: Vec<UniformDecl>,
+    /// The buffer and uniform declarations, indexed by [`BufferId`] and
+    /// [`UniformId`]: the same [`Environment`] a finished kernel carries
+    /// (docs/compiler/2026-12-14-one-term-two-phases.md §1.2). Shapes are
+    /// static IR and contents are bound at JIT time; uniform values are
+    /// bound per call.
+    env: Environment,
 }
 
 impl Default for ExprArena {
@@ -651,8 +626,7 @@ impl ExprArena {
             builder: Builder::new(),
             nary_children: Vec::new(),
             nary_ranges: Vec::new(),
-            buffers: Vec::new(),
-            uniforms: Vec::new(),
+            env: Environment::new(),
         }
     }
 
@@ -663,8 +637,7 @@ impl ExprArena {
             builder: Builder::with_capacity(n, n),
             nary_children: Vec::new(),
             nary_ranges: Vec::new(),
-            buffers: Vec::new(),
-            uniforms: Vec::new(),
+            env: Environment::new(),
         }
     }
 
@@ -673,8 +646,8 @@ impl ExprArena {
         self.builder.clear();
         self.nary_children.clear();
         self.nary_ranges.clear();
-        self.buffers.clear();
-        self.uniforms.clear();
+        self.env.buffers.clear();
+        self.env.uniforms.clear();
     }
 
     /// Number of nodes in the arena. This is the O(1) node count.
@@ -691,13 +664,133 @@ impl ExprArena {
         self.builder.dag().is_empty()
     }
 
+    // ───────────────────── the term view ──────────────────────
+
+    /// The term rooted at `id`: its node and this arena's declarations,
+    /// borrowed (docs/compiler/2026-12-14-one-term-two-phases.md, P2).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is out of bounds.
+    #[must_use]
+    pub fn term(&self, id: ExprId) -> Term<'_> {
+        Term::new(self.at(id), &self.env)
+    }
+
+    /// The node at `id`, as the handle every reader takes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is out of bounds.
+    #[must_use]
+    pub fn at(&self, id: ExprId) -> Node<'_, ExprData> {
+        self.builder.dag().get(id.0)
+    }
+
+    /// The id naming `node` in this arena: [`at`](Self::at)'s inverse.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `node` belongs to another graph — another arena, a clone
+    /// of this one, or a kernel's layout — whose position would name an
+    /// unrelated node here.
+    #[must_use]
+    pub fn id_of(&self, node: Node<'_, ExprData>) -> ExprId {
+        assert!(
+            self.builder.dag().owns(node),
+            "ExprArena::id_of: the node belongs to another graph; splice its term in first"
+        );
+        ExprId(node.index())
+    }
+
+    /// The graph built so far.
+    #[must_use]
+    pub fn dag(&self) -> &Dag<ExprData> {
+        self.builder.dag()
+    }
+
+    /// The buffer and uniform declarations this arena's leaves name.
+    #[must_use]
+    pub fn env(&self) -> &Environment {
+        &self.env
+    }
+
+    /// Build `term` in this arena, returning its root here: the one copy of
+    /// a term into an open graph (P4, `⟦self.term(splice_term(t))⟧ = ⟦t⟧`,
+    /// with an equal canonical form).
+    ///
+    /// Every declaration `term`'s environment makes joins this arena's, in
+    /// the term's own order and read or not, before any node is built — a
+    /// declaration order is a positional binding, and a composition keeps
+    /// the receiver's then each operand's (`expr::splice`, and
+    /// docs/language/2026-12-14-composition-shares.md). One identity is one
+    /// slot; one identity declared two ways is refused.
+    ///
+    /// The nodes `term` reaches, and only those, are interned in their
+    /// graph's order, children first: into an empty arena that reproduces
+    /// the positions a whole-graph conversion gives a graph with no garbage.
+    ///
+    /// # Panics
+    ///
+    /// Panics on a declaration this arena already holds with other extents
+    /// or another default, and on anything the `push_*` it is built through
+    /// refuses.
+    pub fn splice_term(&mut self, term: Term<'_>) -> ExprId {
+        let source = term.env();
+        let buffer_slot: Vec<BufferId> = source
+            .buffers
+            .iter()
+            .map(|&decl| self.env.slot_for_buffer(decl))
+            .collect();
+        let uniform_slot: Vec<UniformId> = source
+            .uniforms
+            .iter()
+            .map(|&decl| self.env.slot_for_uniform(decl))
+            .collect();
+        let root = term.node();
+        let dag = root.dag();
+        let mut reached = dag.side_table(false);
+        for n in root.descendants() {
+            reached[n] = true;
+        }
+        let mut built = dag.side_table(None);
+        for n in dag.iter().filter(|&n| reached[n]) {
+            let children: Vec<ExprId> = n
+                .children()
+                .map(|c| built[c].expect("splice_term: a child is built before its parent"))
+                .collect();
+            let id = match *n {
+                ExprData::Var(i) => self.push_var(i),
+                ExprData::Placeholder(identity) => self.push_placeholder(identity),
+                ExprData::Const(lit) => self.push_lit(lit),
+                ExprData::Param(i) => self.push_param(i),
+                ExprData::Buffer(b) => self.push_buffer(buffer_slot[b.0 as usize]),
+                ExprData::Uniform(u) => self.push_uniform(uniform_slot[u.0 as usize]),
+                ExprData::Ref(key) => self.push_ref(key),
+                ExprData::Apply(key) => self.push_apply(key, children[0], children[1]),
+                ExprData::Reduce(header) => {
+                    let (lo, hi) = header.attach(children[1..].iter().copied());
+                    self.push_reduce(header.fold(), lo, hi, children[0])
+                }
+                ExprData::Op(op) => match *children.as_slice() {
+                    [a] => self.push_unary(op, a),
+                    [a, b] => self.push_binary(op, a, b),
+                    [a, b, c] => self.push_ternary(op, a, b, c),
+                    _ => self.push_nary(op, &children),
+                },
+            };
+            built[n] = Some(id);
+        }
+        built[root].expect("splice_term: the root is reached from itself")
+    }
+
     // ───────────────────── push helpers ──────────────────────
 
     /// Intern `data` with `children`, translating to and from this file's
     /// [`ExprId`] boundary — the one choke point every `push_*` method
     /// spends its arguments through. Structural: two pushes of equal `data`
     /// over equal `children` return the same id (see the module doc).
-    fn intern(&mut self, data: NodeData, children: &[ExprId]) -> ExprId {
+    fn intern(&mut self, data: ExprData, children: &[ExprId]) -> ExprId {
         let dag_children: Vec<Id> = children.iter().copied().map(to_dag_id).collect();
         from_dag_id(self.builder.intern(data, &dag_children))
     }
@@ -712,11 +805,11 @@ impl ExprArena {
     /// index and a rewrite rule's pattern metavariable, and those namespaces
     /// are dense from zero.
     pub fn push_var(&mut self, i: u8) -> ExprId {
-        self.intern(NodeData::Var(i), &[])
+        self.intern(ExprData::Var(i), &[])
     }
 
     pub(crate) fn push_placeholder(&mut self, identity: u64) -> ExprId {
-        self.intern(NodeData::Placeholder(identity), &[])
+        self.intern(ExprData::Placeholder(identity), &[])
     }
 
     /// The retired coordinate axis reachable from `root`, if any — the guard
@@ -781,57 +874,7 @@ impl ExprArena {
     /// nodes a rebuild replaced, and nothing evaluates those.
     #[must_use]
     pub fn free_index(&self, root: ExprId) -> Option<u8> {
-        /// One bit per `Var` index a `u8` can name.
-        type Indices = [u128; 2];
-        fn bit(index: u8) -> Indices {
-            let mut indices = [0; 2];
-            indices[usize::from(index / 128)] = 1 << (index % 128);
-            indices
-        }
-        let mut reached = alloc::vec![false; root.0 as usize + 1];
-        let mut stack = alloc::vec![root];
-        let mut has_placeholder = false;
-        while let Some(id) = stack.pop() {
-            if core::mem::replace(&mut reached[id.0 as usize], true) {
-                continue;
-            }
-            if matches!(self.node(id), ExprNode::Placeholder(_)) {
-                has_placeholder = true;
-            }
-            stack.extend(self.children(id));
-        }
-        // Children precede their parents in an arena, so one ascending pass
-        // sees every child's free indices before its parent asks for them.
-        let mut free: Vec<Indices> = alloc::vec![[0; 2]; root.0 as usize + 1];
-        for index in (0..=root.0 as usize).filter(|&index| reached[index]) {
-            let id = ExprId(index as u32);
-            free[index] = match self.node(id) {
-                ExprNode::Var(i) if i >= REDUCE_BINDER_BASE => bit(i),
-                ExprNode::Reduce { fold, lo, hi, body } => {
-                    let bound = bit(fold.binder().var());
-                    let [low, high] = free[body.0 as usize];
-                    // L4's shape: a bound is outside its fold's binding, so what
-                    // it reads is free in the fold, unmasked.
-                    [lo.value(), hi.value()].into_iter().flatten().fold(
-                        [low & !bound[0], high & !bound[1]],
-                        |[low, high], value| {
-                            let [value_low, value_high] = free[value.0 as usize];
-                            [low | value_low, high | value_high]
-                        },
-                    )
-                }
-                _ => self.children(id).fold([0; 2], |[low, high], child| {
-                    let [child_low, child_high] = free[child.0 as usize];
-                    [low | child_low, high | child_high]
-                }),
-            };
-        }
-        match free[root.0 as usize] {
-            [0, 0] if has_placeholder => Some(REDUCE_BINDER_BASE),
-            [0, 0] => None,
-            [0, high] => Some(128 + high.trailing_zeros() as u8),
-            [low, _] => Some(low.trailing_zeros() as u8),
-        }
+        self.at(root).free_index()
     }
 
     /// Push a real constant, `Const(Lit::Real(v))`.
@@ -841,12 +884,12 @@ impl ExprArena {
 
     /// Push a literal of any type.
     pub fn push_lit(&mut self, lit: Lit) -> ExprId {
-        self.intern(NodeData::Const(lit), &[])
+        self.intern(ExprData::Const(lit), &[])
     }
 
     /// Push a `Param(i)` node.
     pub fn push_param(&mut self, i: u8) -> ExprId {
-        self.intern(NodeData::Param(i), &[])
+        self.intern(ExprData::Param(i), &[])
     }
 
     /// Declare a buffer slot, returning its [`BufferId`].
@@ -856,12 +899,12 @@ impl ExprArena {
     /// Panics if the buffer table is full (`u16::MAX` slots).
     pub fn declare_buffer(&mut self, decl: BufferDecl) -> BufferId {
         assert!(
-            self.buffers.len() < u16::MAX as usize,
+            self.env.buffers.len() < u16::MAX as usize,
             "declare_buffer: buffer table full ({} slots)",
-            self.buffers.len()
+            self.env.buffers.len()
         );
-        let id = BufferId(self.buffers.len() as u16);
-        self.buffers.push(decl);
+        let id = BufferId(self.env.buffers.len() as u16);
+        self.env.buffers.push(decl);
         id
     }
 
@@ -872,20 +915,20 @@ impl ExprArena {
     /// Panics if `id` has not been declared via [`ExprArena::declare_buffer`].
     pub fn push_buffer(&mut self, id: BufferId) -> ExprId {
         assert!(
-            (id.0 as usize) < self.buffers.len(),
+            (id.0 as usize) < self.env.buffers.len(),
             "push_buffer: BufferId({}) not declared (table has {} entries)",
             id.0,
-            self.buffers.len()
+            self.env.buffers.len()
         );
-        self.intern(NodeData::Buffer(id), &[])
+        self.intern(ExprData::Buffer(id), &[])
     }
 
     /// Declare a uniform slot, returning its [`UniformId`]. The table has no
     /// cap of its own: a slot is 64 bits wide, and how many arguments a
     /// program takes is the program's business.
     pub fn declare_uniform(&mut self, decl: UniformDecl) -> UniformId {
-        let id = UniformId(self.uniforms.len() as u64);
-        self.uniforms.push(decl);
+        let id = UniformId(self.env.uniforms.len() as u64);
+        self.env.uniforms.push(decl);
         id
     }
 
@@ -897,10 +940,10 @@ impl ExprArena {
     /// identity in one `Copy` value — so it is a corrupt graph, and an
     /// assertion rather than a silent alias onto whichever arrived first.
     pub(crate) fn uniform_slot_for(&mut self, decl: UniformDecl) -> UniformId {
-        match self.uniforms.iter().position(|d| d.id == decl.id) {
+        match self.env.uniforms.iter().position(|d| d.id == decl.id) {
             Some(i) => {
                 assert_eq!(
-                    self.uniforms[i], decl,
+                    self.env.uniforms[i], decl,
                     "two declarations share a UniformIdentity but disagree on the default"
                 );
                 UniformId(i as u64)
@@ -916,12 +959,12 @@ impl ExprArena {
     /// Panics if `id` has not been declared via [`ExprArena::declare_uniform`].
     pub fn push_uniform(&mut self, id: UniformId) -> ExprId {
         assert!(
-            (id.0 as usize) < self.uniforms.len(),
+            (id.0 as usize) < self.env.uniforms.len(),
             "push_uniform: UniformId({}) not declared (table has {} entries)",
             id.0,
-            self.uniforms.len()
+            self.env.uniforms.len()
         );
-        self.intern(NodeData::Uniform(id), &[])
+        self.intern(ExprData::Uniform(id), &[])
     }
 
     /// Push a `Ref(key)` leaf — a kernel named by content rather than spliced
@@ -934,7 +977,7 @@ impl ExprArena {
     /// where an unknown key is reported. `Kernel::by_ref` is the only
     /// producer.
     pub fn push_ref(&mut self, key: KernelKey) -> ExprId {
-        self.intern(NodeData::Ref(key), &[])
+        self.intern(ExprData::Ref(key), &[])
     }
 
     /// Push an `Apply(key, cx, cy)` — the kernel `key` names, evaluated at
@@ -947,7 +990,7 @@ impl ExprArena {
         if reads(cx, Axis::X) && reads(cy, Axis::Y) {
             return self.push_ref(key);
         }
-        self.intern(NodeData::Apply(key), &[cx, cy])
+        self.intern(ExprData::Apply(key), &[cx, cy])
     }
 
     /// Get the declaration for a uniform slot.
@@ -958,14 +1001,14 @@ impl ExprArena {
     #[inline]
     #[must_use]
     pub fn uniform_decl(&self, id: UniformId) -> &UniformDecl {
-        &self.uniforms[id.0 as usize]
+        &self.env.uniforms[id.0 as usize]
     }
 
     /// All declared uniforms, indexed by [`UniformId`].
     #[inline]
     #[must_use]
     pub fn uniforms(&self) -> &[UniformDecl] {
-        &self.uniforms
+        &self.env.uniforms
     }
 
     /// Push a `Gather(buffer, x, y)` read of a declared buffer.
@@ -1044,14 +1087,14 @@ impl ExprArena {
             children[len] = value;
             len += 1;
         }
-        self.intern(NodeData::Reduce(header), &children[..len])
+        self.intern(ExprData::Reduce(header), &children[..len])
     }
 
     /// The literal at `id`, when the node there is a `Const`: what discovery
     /// reads a bound's term as.
     fn literal_at(&self, id: ExprId) -> Option<Lit> {
         match *self.builder.dag().get(id.0) {
-            NodeData::Const(lit) => Some(lit),
+            ExprData::Const(lit) => Some(lit),
             _ => None,
         }
     }
@@ -1064,47 +1107,57 @@ impl ExprArena {
     #[inline]
     #[must_use]
     pub fn buffer_decl(&self, id: BufferId) -> &BufferDecl {
-        &self.buffers[id.0 as usize]
+        &self.env.buffers[id.0 as usize]
     }
 
     /// All declared buffers, indexed by [`BufferId`].
     #[inline]
     #[must_use]
     pub fn buffers(&self) -> &[BufferDecl] {
-        &self.buffers
+        &self.env.buffers
     }
 
     /// Push a unary operation node.
     ///
     /// # Panics
     ///
-    /// Panics if `op` is not a unary op ([`OpKind::arity`] is not 1).
+    /// Panics if `op` is not a unary op ([`OpKind::arity`] is not 1) and not
+    /// `Tuple`.
     pub fn push_unary(&mut self, op: OpKind, child: ExprId) -> ExprId {
-        assert_eq!(op.arity(), 1, "{op:?} is not a unary op");
-        self.intern(NodeData::Unary(op), &[child])
+        assert!(takes(op, 1), "{op:?} is not a unary op");
+        self.intern(ExprData::Op(op), &[child])
     }
 
     /// Push a binary operation node.
     ///
     /// # Panics
     ///
-    /// Panics if `op` is not a binary op ([`OpKind::arity`] is not 2).
+    /// Panics if `op` is not a binary op ([`OpKind::arity`] is not 2) and not
+    /// `Tuple`.
     pub fn push_binary(&mut self, op: OpKind, a: ExprId, b: ExprId) -> ExprId {
-        assert_eq!(op.arity(), 2, "{op:?} is not a binary op");
-        self.intern(NodeData::Binary(op), &[a, b])
+        assert!(takes(op, 2), "{op:?} is not a binary op");
+        self.intern(ExprData::Op(op), &[a, b])
     }
 
     /// Push a ternary operation node.
     ///
     /// # Panics
     ///
-    /// Panics if `op` is not a ternary op ([`OpKind::arity`] is not 3).
+    /// Panics if `op` is not a ternary op ([`OpKind::arity`] is not 3) and not
+    /// `Tuple`.
     pub fn push_ternary(&mut self, op: OpKind, a: ExprId, b: ExprId, c: ExprId) -> ExprId {
-        assert_eq!(op.arity(), 3, "{op:?} is not a ternary op");
-        self.intern(NodeData::Ternary(op), &[a, b, c])
+        assert!(takes(op, 3), "{op:?} is not a ternary op");
+        self.intern(ExprData::Op(op), &[a, b, c])
     }
 
-    /// Push an N-ary operation node. Children are copied into the internal slab.
+    /// Push an operation over any number of children — a variable-arity op
+    /// (`Tuple`) at whatever arity it has.
+    ///
+    /// The node is `Op(op)` over `children`, and its view's tag is read off
+    /// the count: one, two or three children are the same node
+    /// [`push_unary`](Self::push_unary)/[`push_binary`](Self::push_binary)/[`push_ternary`](Self::push_ternary)
+    /// would build, and only another count is viewed as [`ExprNode::Nary`],
+    /// whose children are copied into the internal slab.
     ///
     /// # Panics
     ///
@@ -1115,7 +1168,10 @@ impl ExprArena {
             "push_nary: {} children exceeds u16::MAX",
             children.len()
         );
-        let id = self.intern(NodeData::Nary(op), children);
+        let id = self.intern(ExprData::Op(op), children);
+        if !viewed_as_nary(children.len()) {
+            return id;
+        }
         // Interning a repeat returns an id this table already has an entry
         // for — the range recorded the first time this exact (op, children)
         // was pushed. Only a genuinely new node needs one grown.
@@ -1161,7 +1217,7 @@ impl ExprArena {
     /// Owned, not borrowed: there is no `Vec<ExprNode>` behind this arena
     /// any more to hold a reference into (docs/plans/2026-09-09-exprarena-
     /// on-dag.md, Stage C) — every call rebuilds an [`ExprNode`] from this
-    /// node's [`NodeData`] and its DAG edges. Every field `ExprNode` can
+    /// node's [`ExprData`] and its DAG edges. Every field `ExprNode` can
     /// hold is `Copy`, so a caller that used to match `arena.node(id)` by
     /// reference sees the same bindings matching the owned value directly.
     ///
@@ -1173,43 +1229,30 @@ impl ExprArena {
     pub fn node(&self, id: ExprId) -> ExprNode {
         let n = self.builder.dag().get(id.0);
         match *n {
-            NodeData::Var(i) => ExprNode::Var(i),
-            NodeData::Placeholder(identity) => ExprNode::Placeholder(identity),
-            NodeData::Const(lit) => ExprNode::Const(lit),
-            NodeData::Param(i) => ExprNode::Param(i),
-            NodeData::Buffer(b) => ExprNode::Buffer(b),
-            NodeData::Uniform(u) => ExprNode::Uniform(u),
-            NodeData::Ref(k) => ExprNode::Ref(k),
-            NodeData::Apply(k) => {
+            ExprData::Var(i) => ExprNode::Var(i),
+            ExprData::Placeholder(identity) => ExprNode::Placeholder(identity),
+            ExprData::Const(lit) => ExprNode::Const(lit),
+            ExprData::Param(i) => ExprNode::Param(i),
+            ExprData::Buffer(b) => ExprNode::Buffer(b),
+            ExprData::Uniform(u) => ExprNode::Uniform(u),
+            ExprData::Ref(k) => ExprNode::Ref(k),
+            ExprData::Apply(k) => {
                 let mut kids = dag_children(n);
                 let cx = kids.next().expect("an Apply node has two DAG children");
                 let cy = kids.next().expect("an Apply node has two DAG children");
                 ExprNode::Apply(k, cx, cy)
             }
-            NodeData::Unary(op) => {
-                let mut kids = dag_children(n);
-                let a = kids.next().expect("a Unary node has one DAG child");
-                ExprNode::Unary(op, a)
-            }
-            NodeData::Binary(op) => {
-                let mut kids = dag_children(n);
-                let a = kids.next().expect("a Binary node has two DAG children");
-                let b = kids.next().expect("a Binary node has two DAG children");
-                ExprNode::Binary(op, a, b)
-            }
-            NodeData::Ternary(op) => {
-                let mut kids = dag_children(n);
-                let a = kids.next().expect("a Ternary node has three DAG children");
-                let b = kids.next().expect("a Ternary node has three DAG children");
-                let c = kids.next().expect("a Ternary node has three DAG children");
-                ExprNode::Ternary(op, a, b, c)
-            }
-            NodeData::Nary(op) => {
-                let range = self.nary_ranges[id.0 as usize]
-                    .expect("a Nary node's range is recorded when it is first interned");
-                ExprNode::Nary(op, range)
-            }
-            NodeData::Reduce(header) => {
+            // The tag is the edge count's: an operation's arity is a fact
+            // about the node, not about which `push_*` built it.
+            ExprData::Op(op) => match self.children(id) {
+                ExprChildren::One(a) => ExprNode::Unary(op, a),
+                ExprChildren::Two(a, b) => ExprNode::Binary(op, a, b),
+                ExprChildren::Three(a, b, c) => ExprNode::Ternary(op, a, b, c),
+                ExprChildren::Zero | ExprChildren::Nary(_) => {
+                    ExprNode::Nary(op, self.nary_range(id))
+                }
+            },
+            ExprData::Reduce(header) => {
                 let mut kids = dag_children(n);
                 let body = kids
                     .next()
@@ -1223,6 +1266,21 @@ impl ExprArena {
                 }
             }
         }
+    }
+
+    /// Where the `Nary`-viewed node at `id` keeps its children in the slab.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no range was recorded: every `Op` node with a count other
+    /// than one, two or three is pushed through [`push_nary`](Self::push_nary),
+    /// which records one.
+    fn nary_range(&self, id: ExprId) -> NaryChildren {
+        self.nary_ranges
+            .get(id.0 as usize)
+            .copied()
+            .flatten()
+            .expect("a Nary node's range is recorded when it is first interned")
     }
 
     /// The range of the `Reduce` at `id`, when it is known: `Some` when both
@@ -1243,10 +1301,7 @@ impl ExprArena {
     /// which node it holds.
     #[must_use]
     pub fn known_range(&self, id: ExprId) -> Option<KnownRange> {
-        let NodeData::Reduce(header) = *self.builder.dag().get(id.0) else {
-            panic!("known_range: {id:?} is not a Reduce — only a fold has a range");
-        };
-        header.known_range()
+        self.at(id).known_range()
     }
 
     /// The header of the `Reduce` at `id`: its fold and how its bounds are
@@ -1259,10 +1314,7 @@ impl ExprArena {
     /// header.
     #[must_use]
     pub fn fold_header(&self, id: ExprId) -> FoldHeader {
-        let NodeData::Reduce(header) = *self.builder.dag().get(id.0) else {
-            panic!("fold_header: {id:?} is not a Reduce — only a fold has a header");
-        };
-        header
+        self.at(id).fold_header()
     }
 
     /// Get the [`OpKind`] of the node at `id`.
@@ -1280,23 +1332,20 @@ impl ExprArena {
     #[must_use]
     pub fn kind(&self, id: ExprId) -> OpKind {
         match *self.builder.dag().get(id.0) {
-            NodeData::Var(_) | NodeData::Placeholder(_) => OpKind::Var,
-            NodeData::Const(_) | NodeData::Param(_) => OpKind::Const,
-            NodeData::Buffer(_) => OpKind::Buffer,
-            NodeData::Uniform(_) => OpKind::Uniform,
-            NodeData::Ref(key) => panic!(
+            ExprData::Var(_) | ExprData::Placeholder(_) => OpKind::Var,
+            ExprData::Const(_) | ExprData::Param(_) => OpKind::Const,
+            ExprData::Buffer(_) => OpKind::Buffer,
+            ExprData::Uniform(_) => OpKind::Uniform,
+            ExprData::Ref(key) => panic!(
                 "ExprArena::kind: {key:?} is a reference to a kernel, not an \
                  operation; run passes::expand_refs before asking for a kind"
             ),
-            NodeData::Unary(op)
-            | NodeData::Binary(op)
-            | NodeData::Ternary(op)
-            | NodeData::Nary(op) => op,
-            NodeData::Apply(key) => panic!(
+            ExprData::Op(op) => op,
+            ExprData::Apply(key) => panic!(
                 "ExprArena::kind: {key:?} applied to a warp is a reference to a kernel, \
                  not an operation; run passes::expand_refs before asking for a kind"
             ),
-            NodeData::Reduce(_) => OpKind::Reduce,
+            ExprData::Reduce(_) => OpKind::Reduce,
         }
     }
 
@@ -1306,49 +1355,40 @@ impl ExprArena {
     pub fn children(&self, id: ExprId) -> ExprChildren<'_> {
         let n = self.builder.dag().get(id.0);
         match *n {
-            NodeData::Var(_)
-            | NodeData::Placeholder(_)
-            | NodeData::Const(_)
-            | NodeData::Param(_)
-            | NodeData::Buffer(_)
-            | NodeData::Uniform(_)
-            | NodeData::Ref(_) => ExprChildren::Zero,
-            NodeData::Apply(_) => {
+            ExprData::Var(_)
+            | ExprData::Placeholder(_)
+            | ExprData::Const(_)
+            | ExprData::Param(_)
+            | ExprData::Buffer(_)
+            | ExprData::Uniform(_)
+            | ExprData::Ref(_) => ExprChildren::Zero,
+            ExprData::Apply(_) => {
                 let mut kids = dag_children(n);
                 let cx = kids.next().expect("an Apply node has two DAG children");
                 let cy = kids.next().expect("an Apply node has two DAG children");
                 ExprChildren::Two(cx, cy)
             }
-            NodeData::Unary(_) => {
-                let mut kids = dag_children(n);
-                ExprChildren::One(kids.next().expect("a Unary node has one DAG child"))
-            }
-            NodeData::Binary(_) => {
-                let mut kids = dag_children(n);
-                let a = kids.next().expect("a Binary node has two DAG children");
-                let b = kids.next().expect("a Binary node has two DAG children");
-                ExprChildren::Two(a, b)
-            }
-            NodeData::Ternary(_) => {
-                let mut kids = dag_children(n);
-                let a = kids.next().expect("a Ternary node has three DAG children");
-                let b = kids.next().expect("a Ternary node has three DAG children");
-                let c = kids.next().expect("a Ternary node has three DAG children");
-                ExprChildren::Three(a, b, c)
-            }
-            NodeData::Nary(_) => {
-                let range = self.nary_ranges[id.0 as usize]
-                    .expect("a Nary node's range is recorded when it is first interned");
+            ExprData::Op(_) if viewed_as_nary(n.child_count()) => {
+                let range = self.nary_range(id);
                 let s = range.start as usize;
                 let l = range.len as usize;
                 ExprChildren::Nary(&self.nary_children[s..s + l])
+            }
+            ExprData::Op(_) => {
+                let mut kids = dag_children(n);
+                let a = kids.next().expect("an operation has a first child");
+                match (kids.next(), kids.next()) {
+                    (None, _) => ExprChildren::One(a),
+                    (Some(b), None) => ExprChildren::Two(a, b),
+                    (Some(b), Some(c)) => ExprChildren::Three(a, b, c),
+                }
             }
             // The body, then each value bound: the combiner, the binder and a
             // known bound are no longer expressions, so nothing that walks
             // children can reach them, fold them, or cost them. The header
             // counts the edges, and `attach` refuses a node whose edges
             // disagree with it.
-            NodeData::Reduce(header) => {
+            ExprData::Reduce(header) => {
                 let mut kids = dag_children(n);
                 let body = kids
                     .next()
@@ -1424,8 +1464,7 @@ impl ExprArena {
     /// took, uncloned.
     #[must_use]
     pub fn names_a_kernel(&self) -> bool {
-        self.nodes()
-            .any(|(_, n)| matches!(n, ExprNode::Ref(_) | ExprNode::Apply(..)))
+        self.dag().iter().any(|n| crate::expr::names_a_kernel(&n))
     }
 
     /// Returns `true` if the subtree rooted at `root` contains at least one `Var` node.
@@ -1593,7 +1632,7 @@ impl ExprArena {
         replacements: &[(ExprId, ExprId)],
     ) -> ExprId {
         self.splice_with(other, root, replacements, |arena, slot| {
-            let found = arena.uniform_slot_for(other.uniforms[slot.0 as usize]);
+            let found = arena.uniform_slot_for(other.env.uniforms[slot.0 as usize]);
             arena.push_uniform(found)
         })
     }
@@ -1624,9 +1663,9 @@ impl ExprArena {
             );
         }
         // Fragment-local BufferId -> this arena's slot, filled lazily.
-        let mut buf_map: Vec<Option<BufferId>> = vec![None; other.buffers.len()];
+        let mut buf_map: Vec<Option<BufferId>> = vec![None; other.env.buffers.len()];
         // Fragment-local UniformId -> the node `input` built for it.
-        let mut uni_map: Vec<Option<ExprId>> = vec![None; other.uniforms.len()];
+        let mut uni_map: Vec<Option<ExprId>> = vec![None; other.env.uniforms.len()];
 
         enum Task {
             Descend(ExprId),
@@ -1666,12 +1705,13 @@ impl ExprArena {
                             let slot = match buf_map[b.0 as usize] {
                                 Some(slot) => slot,
                                 None => {
-                                    let decl = other.buffers[b.0 as usize];
+                                    let decl = other.env.buffers[b.0 as usize];
                                     let slot =
-                                        match self.buffers.iter().position(|d| d.id == decl.id) {
+                                        match self.env.buffers.iter().position(|d| d.id == decl.id)
+                                        {
                                             Some(i) => {
                                                 assert_eq!(
-                                                    self.buffers[i], decl,
+                                                    self.env.buffers[i], decl,
                                                     "splice: two declarations share a \
                                                  BufferIdentity but disagree on extents"
                                                 );
@@ -1886,7 +1926,7 @@ impl ExprArena {
     /// cache key.
     #[must_use]
     pub fn compact(&self, root: ExprId) -> (ExprArena, ExprId) {
-        self.relink(root, &self.buffers, &self.uniforms)
+        self.relink(root, &self.env.buffers, &self.env.uniforms)
     }
 
     /// The lowest binder no `Reduce` reachable from `roots` binds and no `Var`
@@ -2098,23 +2138,23 @@ impl ExprArena {
     #[must_use]
     pub fn with_tables(mut self, buffers: Vec<BufferDecl>, uniforms: Vec<UniformDecl>) -> Self {
         assert_eq!(
-            self.buffers.len(),
+            self.env.buffers.len(),
             buffers.len(),
             "with_tables: the buffer tables differ in length"
         );
-        for (slot, (mine, theirs)) in self.buffers.iter().zip(&buffers).enumerate() {
+        for (slot, (mine, theirs)) in self.env.buffers.iter().zip(&buffers).enumerate() {
             assert!(
                 mine.width == theirs.width && mine.height == theirs.height,
                 "with_tables: buffer slot {slot} changes extents: {mine:?} -> {theirs:?}"
             );
         }
         assert_eq!(
-            self.uniforms.len(),
+            self.env.uniforms.len(),
             uniforms.len(),
             "with_tables: the uniform tables differ in length"
         );
-        self.buffers = buffers;
-        self.uniforms = uniforms;
+        self.env.buffers = buffers;
+        self.env.uniforms = uniforms;
         self
     }
 
@@ -2156,7 +2196,7 @@ impl ExprArena {
         }
 
         let buffer_slot = |b: BufferId| -> BufferId {
-            let decl = self.buffers[b.0 as usize];
+            let decl = self.env.buffers[b.0 as usize];
             let i = buffers
                 .iter()
                 .position(|d| d.id == decl.id)
@@ -2172,7 +2212,7 @@ impl ExprArena {
             uniform_index.entry(decl.id).or_insert(i as u64);
         }
         let uniform_slot = |u: UniformId| -> UniformId {
-            let decl = self.uniforms[u.0 as usize];
+            let decl = self.env.uniforms[u.0 as usize];
             let i = *uniform_index
                 .get(&decl.id)
                 .unwrap_or_else(|| panic!("relink: reachable {decl:?} is not in the link"));
@@ -2184,8 +2224,8 @@ impl ExprArena {
         };
 
         let mut out = ExprArena::with_capacity(self.len());
-        out.buffers = buffers.to_vec();
-        out.uniforms = uniforms.to_vec();
+        out.env.buffers = buffers.to_vec();
+        out.env.uniforms = uniforms.to_vec();
         let mut dense: Vec<Option<ExprId>> = vec![None; self.len()];
         for idx in 0..self.len() {
             if !reachable[idx] {
@@ -2350,13 +2390,17 @@ impl ExprArena {
                 // Buffer slots compare by id AND declared shape, so the
                 // comparison is meaningful across arenas with different tables.
                 (ExprNode::Buffer(sb), ExprNode::Buffer(ob)) => {
-                    if sb != ob || self.buffers[sb.0 as usize] != other.buffers[ob.0 as usize] {
+                    if sb != ob
+                        || self.env.buffers[sb.0 as usize] != other.env.buffers[ob.0 as usize]
+                    {
                         return false;
                     }
                 }
                 // Uniform slots likewise: by slot AND declaration.
                 (ExprNode::Uniform(su), ExprNode::Uniform(ou)) => {
-                    if su != ou || self.uniforms[su.0 as usize] != other.uniforms[ou.0 as usize] {
+                    if su != ou
+                        || self.env.uniforms[su.0 as usize] != other.env.uniforms[ou.0 as usize]
+                    {
                         return false;
                     }
                 }
@@ -3124,20 +3168,6 @@ mod tests {
             core::mem::size_of::<ExprNode>() <= 64,
             "ExprNode is {} bytes, expected <= 64",
             core::mem::size_of::<ExprNode>()
-        );
-    }
-
-    /// What an arena stores per node, pinned as a byte count: measured, not
-    /// budgeted. `NodeData` is a `FoldHeader` packed into the widest variant
-    /// of its own. A change that still fits the stored width fails here with
-    /// a number. `ExprNode`, the view, is held by the tripwire above and by
-    /// nothing tighter.
-    #[test]
-    fn what_a_node_costs_is_measured_not_budgeted() {
-        assert_eq!(
-            core::mem::size_of::<NodeData>(),
-            16,
-            "NodeData: the FoldHeader's 16 bytes and no more; the tag fits its niches"
         );
     }
 

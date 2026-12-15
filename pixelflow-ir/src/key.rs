@@ -31,9 +31,11 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::arena::{BufferDecl, ExprArena, ExprId, ExprNode, UniformDecl, UniformIdentity};
-use crate::dag::Memo;
+use crate::arena::{BufferDecl, ExprArena, ExprId, UniformDecl, UniformIdentity};
+use crate::dag::{Memo, Node};
+use crate::expr::ExprData;
 use crate::lit::Lit;
+use crate::term::Term;
 
 /// The identity of a kernel: a 64-bit digest of its whole [`Canonical`] form
 /// — the shape bytes **and** the link.
@@ -125,7 +127,7 @@ impl KernelKey {
     /// canonical form, shape and link alike.
     #[must_use]
     pub fn of(arena: &ExprArena, root: ExprId) -> Self {
-        Self::of_canonical(&canonical(arena, root))
+        arena.term(root).key()
     }
 
     /// The key of an already-computed canonical form.
@@ -206,29 +208,58 @@ pub struct Canonical {
 /// slot binds — is the two tables beside them.
 #[must_use]
 pub fn canonical(arena: &ExprArena, root: ExprId) -> Canonical {
-    let mut walk = Walk::new(arena);
-    walk.post_order(root);
-    walk.finish()
+    arena.term(root).canonical()
 }
 
-/// Application layout for the JIT cache. Pair with the expanded canonical
-/// key, which records aliasing across caller and child slots. A fresh table
-/// of the same shape must not turn every application into a cache miss.
+/// Application layout for the JIT cache: [`Term::composition_key`] of the
+/// term at `root`.
 #[cfg(feature = "std")]
 #[must_use]
 pub fn composition_key(arena: &ExprArena, root: ExprId) -> Vec<u8> {
-    fn encode(key: KernelKey, out: &mut Vec<u8>) {
-        let k =
-            crate::store::KernelStore::resolve(key).expect("application names an interned body");
-        let (body, r) = k.parts();
-        let bytes = composition_key(body, r);
-        out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-        out.extend_from_slice(&bytes);
+    arena.term(root).composition_key()
+}
+
+impl Term<'_> {
+    /// The canonical form of the subgraph this term reaches: see
+    /// [`canonical`], whose definition this is. Byte-identical whichever
+    /// phase the term is read from (P5).
+    #[must_use]
+    pub fn canonical(self) -> Canonical {
+        let mut walk = Walk::new(self);
+        walk.post_order(self.node());
+        walk.finish()
     }
-    let mut walk = Walk::new(arena);
-    walk.encode_application = encode;
-    walk.post_order(root);
-    walk.finish().key
+
+    /// The identity of the kernel this term is: [`KernelKey::of_canonical`]
+    /// of its [`canonical`](Self::canonical) form.
+    #[must_use]
+    pub fn key(self) -> KernelKey {
+        KernelKey::of_canonical(&self.canonical())
+    }
+
+    /// Application layout for the JIT cache. Pair with the expanded canonical
+    /// key, which records aliasing across caller and child slots. A fresh
+    /// table of the same shape must not turn every application into a cache
+    /// miss.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an application names a key the store has not interned.
+    #[cfg(feature = "std")]
+    #[must_use]
+    pub fn composition_key(self) -> Vec<u8> {
+        fn encode(key: KernelKey, out: &mut Vec<u8>) {
+            let k = crate::store::KernelStore::resolve(key)
+                .expect("application names an interned body");
+            let bytes = k.term().composition_key();
+            out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            out.extend_from_slice(&bytes);
+        }
+        let mut walk = Walk::new(self);
+        walk.encode_application = encode;
+        walk.post_order(self.node());
+        walk.finish().key
+    }
 }
 
 /// The canonical id of an arena node the walk has not emitted yet.
@@ -249,8 +280,8 @@ const UNVISITED: u32 = u32::MAX;
 /// free; keyed on the digest alone with a chain beside it, still 4×.
 struct Walk<'a> {
     encode_application: fn(KernelKey, &mut Vec<u8>),
-    arena: &'a ExprArena,
-    /// Arena id → canonical id, [`UNVISITED`] until the node is emitted.
+    term: Term<'a>,
+    /// Node position → canonical id, [`UNVISITED`] until the node is emitted.
     canon: Vec<u32>,
     /// The canonical id whose encoding digests to this slot, or
     /// [`UNVISITED`]; a power of two long, at most half full.
@@ -277,9 +308,9 @@ const TABLE_SLOTS_PER_NODE: usize = 2;
 
 /// One step of the iterative post-order: reach a node, or emit one whose
 /// children have all been emitted.
-enum Step {
-    Descend(ExprId),
-    Emit(ExprId),
+enum Step<'a> {
+    Descend(Node<'a, ExprData>),
+    Emit(Node<'a, ExprData>),
 }
 
 /// What a probe for one encoding finds: the canonical id already emitted
@@ -290,10 +321,10 @@ enum Probe {
 }
 
 impl<'a> Walk<'a> {
-    fn new(arena: &'a ExprArena) -> Self {
-        let len = arena.len();
+    fn new(term: Term<'a>) -> Self {
+        let len = term.node().dag().len();
         Self {
-            arena,
+            term,
             encode_application: |key, out| out.extend_from_slice(&key.bits().to_le_bytes()),
             canon: vec![UNVISITED; len],
             table: vec![UNVISITED; (len * TABLE_SLOTS_PER_NODE).next_power_of_two()],
@@ -306,39 +337,40 @@ impl<'a> Walk<'a> {
         }
     }
 
-    fn post_order(&mut self, root: ExprId) {
+    fn post_order(&mut self, root: Node<'a, ExprData>) {
         let mut work = vec![Step::Descend(root)];
         while let Some(step) = work.pop() {
             match step {
-                Step::Descend(id) => {
-                    if self.canon[id.0 as usize] != UNVISITED {
+                Step::Descend(node) => {
+                    if self.canon[node.index() as usize] != UNVISITED {
                         continue;
                     }
-                    work.push(Step::Emit(id));
+                    work.push(Step::Emit(node));
                     // Reversed, so the stack pops the first child first.
-                    work.extend(self.arena.children(id).rev().map(Step::Descend));
+                    work.extend(node.children().rev().map(Step::Descend));
                 }
-                Step::Emit(id) => self.emit(id),
+                Step::Emit(node) => self.emit(node),
             }
         }
     }
 
-    /// Emit `id`, whose children are all emitted: encode it, and give it the
+    /// Emit `node`, whose children are all emitted: encode it, and give it the
     /// canonical id of an earlier node with the same encoding if there is
     /// one, or the next id and a place in the key if there is not.
-    fn emit(&mut self, id: ExprId) {
+    fn emit(&mut self, node: Node<'a, ExprData>) {
         // The DAG has no cycles, so nothing above an `Emit` on the stack can
         // be a second `Descend` of the same node.
         debug_assert_eq!(
-            self.canon[id.0 as usize], UNVISITED,
+            self.canon[node.index() as usize],
+            UNVISITED,
             "a node is emitted once"
         );
-        self.encode(id);
+        self.encode(node);
         let canonical_id = match self.probe() {
             Probe::Emitted(seen) => seen,
             Probe::Empty(slot) => self.intern(slot),
         };
-        self.canon[id.0 as usize] = canonical_id;
+        self.canon[node.index() as usize] = canonical_id;
     }
 
     /// Linear probing from `scratch`'s digest: the canonical id already
@@ -383,77 +415,69 @@ impl<'a> Walk<'a> {
         fresh
     }
 
-    /// The canonical bytes of the child `id`, which must be emitted already.
-    fn push_child(&mut self, id: ExprId) {
-        let c = self.canon[id.0 as usize];
+    /// The canonical bytes of the child `node`, which must be emitted already.
+    fn push_child(&mut self, node: Node<'a, ExprData>) {
+        let c = self.canon[node.index() as usize];
         debug_assert_ne!(c, UNVISITED, "child emitted before parent");
         self.scratch.extend_from_slice(&c.to_le_bytes());
     }
 
-    /// `id`'s encoding into `scratch`: its tag, its payload, its children's
-    /// canonical ids.
-    fn encode(&mut self, id: ExprId) {
+    /// `node`'s encoding into `scratch`: its tag, its payload, its children's
+    /// canonical ids. An operation's tag is its child count's — 3, 4 and 5
+    /// for one, two and three children, 6 and the count for any other — so
+    /// a node is keyed by what it is, never by which builder call made it.
+    fn encode(&mut self, node: Node<'a, ExprData>) {
         self.scratch.clear();
-        match self.arena.node(id) {
+        match *node {
             // A key names a closed program, and an escaped fold index is a
             // read of an index no fold inside it binds: refused here, at
             // interning, before any unit walk sees it.
-            ExprNode::Placeholder(identity) => panic!(
+            ExprData::Placeholder(identity) => panic!(
                 "KernelKey: the kernel reads an index no fold inside it binds (fold index \
                  scope {identity} escaped without its binder)"
             ),
-            ExprNode::Var(i) => {
+            ExprData::Var(i) => {
                 self.scratch.push(0);
                 self.scratch.push(i);
             }
-            ExprNode::Const(Lit::Real(v)) => {
+            ExprData::Const(Lit::Real(v)) => {
                 self.scratch.push(1);
                 self.scratch.extend_from_slice(&v.to_bits().to_le_bytes());
             }
             // Its own tag, not tag 1 with the mask's lane: a true mask and
             // the NaN that shares its bits are two kernels.
-            ExprNode::Const(Lit::Mask(b)) => {
+            ExprData::Const(Lit::Mask(b)) => {
                 self.scratch.push(13);
                 self.scratch.push(u8::from(b));
             }
-            ExprNode::Param(i) => {
+            ExprData::Param(i) => {
                 self.scratch.push(2);
                 self.scratch.push(i);
             }
-            ExprNode::Unary(op, a) => {
-                self.scratch.push(3);
+            ExprData::Op(op) => {
+                let count = node.child_count();
+                let tag = match count {
+                    1 => 3,
+                    2 => 4,
+                    3 => 5,
+                    _ => 6,
+                };
+                self.scratch.push(tag);
                 self.scratch.extend_from_slice(&op.marshal().to_bytes());
-                self.push_child(a);
-            }
-            ExprNode::Binary(op, a, b) => {
-                self.scratch.push(4);
-                self.scratch.extend_from_slice(&op.marshal().to_bytes());
-                self.push_child(a);
-                self.push_child(b);
-            }
-            ExprNode::Ternary(op, a, b, c) => {
-                self.scratch.push(5);
-                self.scratch.extend_from_slice(&op.marshal().to_bytes());
-                self.push_child(a);
-                self.push_child(b);
-                self.push_child(c);
-            }
-            ExprNode::Nary(op, _) => {
-                let children = self.arena.children(id);
-                let n = u16::try_from(children.len())
-                    .expect("push_nary already asserted children.len() <= u16::MAX");
-                self.scratch.push(6);
-                self.scratch.extend_from_slice(&op.marshal().to_bytes());
-                self.scratch.extend_from_slice(&n.to_le_bytes());
-                for child in children {
+                if tag == 6 {
+                    let n = u16::try_from(count)
+                        .expect("push_nary already asserted children.len() <= u16::MAX");
+                    self.scratch.extend_from_slice(&n.to_le_bytes());
+                }
+                for child in node.children() {
                     self.push_child(child);
                 }
             }
             // Slot by first occurrence, extents in the key: the code folds
             // its address arithmetic against them. Encoded at `BufferId`'s
             // own width, which `declare_buffer` already bounds the table by.
-            ExprNode::Buffer(b) => {
-                let decl = *self.arena.buffer_decl(b);
+            ExprData::Buffer(b) => {
+                let decl = *self.term.buffer_decl(b);
                 self.scratch.push(7);
                 let slot = u16::try_from(dense_slot(&mut self.buffers, decl))
                     .expect("declare_buffer already asserted the buffer table fits u16");
@@ -463,8 +487,8 @@ impl<'a> Walk<'a> {
             }
             // Offset by first occurrence, at `UniformId`'s full width; the
             // default is the block's business, not the code's.
-            ExprNode::Uniform(u) => {
-                let decl = *self.arena.uniform_decl(u);
+            ExprData::Uniform(u) => {
+                let decl = *self.term.uniform_decl(u);
                 self.scratch.push(8);
                 let slot = self.uniform_slot(decl);
                 self.scratch.extend_from_slice(&slot.to_le_bytes());
@@ -472,7 +496,7 @@ impl<'a> Walk<'a> {
             // A leaf with an identity of its own, like `Buffer`: the key it
             // names is exactly the referent's canonical bytes digested, so
             // encoding the key is encoding the referent.
-            ExprNode::Ref(key_of) => {
+            ExprData::Ref(key_of) => {
                 self.scratch.push(9);
                 self.scratch.extend_from_slice(&key_of.bits().to_le_bytes());
             }
@@ -481,28 +505,29 @@ impl<'a> Walk<'a> {
             // its parts and naming it needs no expansion. Content
             // addressing composes (docs/language/2026-09-09-composition-is-linking.md
             // §8). Tag 14: 13 is the mask literal's.
-            ExprNode::Apply(key_of, cx, cy) => {
+            ExprData::Apply(key_of) => {
                 self.scratch.push(14);
                 (self.encode_application)(key_of, &mut self.scratch);
-                self.push_child(cx);
-                self.push_child(cy);
+                for child in node.children() {
+                    self.push_child(child);
+                }
             }
             // The fold's header is metadata, so it is *in the tag bytes*
             // rather than encoded as three child nodes; a bound that is a
             // value writes its header field's marker and its child's key after
-            // the body's. Two folds over the same body under different
-            // algebras, binders or ranges are different kernels, and this is
-            // where that is said. A known bound is header data at its
+            // the body's (the node's edges are the body, then each value
+            // bound, `lo`'s before `hi`'s). Two folds over the same body under
+            // different algebras, binders or ranges are different kernels, and
+            // this is where that is said. A known bound is header data at its
             // `to_bits` field, so a fold over literals keys as it always has.
             // A uniform bound contributes its dense slot, not its default, so
             // every count is one key (L9).
-            ExprNode::Reduce { lo, hi, body, .. } => {
+            ExprData::Reduce(header) => {
                 self.scratch.push(10);
                 self.scratch
-                    .extend_from_slice(&self.arena.fold_header(id).to_bits().to_le_bytes());
-                self.push_child(body);
-                for value in [lo.value(), hi.value()].into_iter().flatten() {
-                    self.push_child(value);
+                    .extend_from_slice(&header.to_bits().to_le_bytes());
+                for child in node.children() {
+                    self.push_child(child);
                 }
             } // Tag 11 was `Guard`'s and tag 12 `Write`'s, both retired; tags
               // are literal bytes in every canonical key, so neither is reused.
@@ -554,6 +579,7 @@ fn dense_slot<T: PartialEq + Copy>(table: &mut Vec<T>, decl: T) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::arena::ExprNode;
     use crate::kind::OpKind;
 
     /// Pins `canonical`'s bytes for a root that reaches an `Nary` node — the
@@ -565,15 +591,17 @@ mod tests {
     /// (`v0` first) is visibly *not* what the bytes follow: `v1` is the
     /// root's first child, so it is emitted first, and `v0` is reached
     /// through `inner` before the root's own third child names it again.
+    ///
+    /// The tag is the child count's (docs/compiler/2026-12-14-one-term-two-phases.md,
+    /// P1): `inner`'s four children are tag 6 with its count, and the
+    /// root's three are tag 5, though both were pushed by `push_nary`.
     #[test]
     fn nary_canonical_bytes_are_pinned() {
         let mut arena = ExprArena::new();
         let v0 = arena.push_var(0);
         let v1 = arena.push_var(1);
         let c = arena.push_const(2.0);
-        // A second Nary node makes the first's slab position nonzero, which
-        // is what would expose an off-by-one in the child slice.
-        let inner = arena.push_nary(OpKind::Tuple, &[v0, c]);
+        let inner = arena.push_nary(OpKind::Tuple, &[v0, c, v1, c]);
         let root = arena.push_nary(OpKind::Tuple, &[v1, inner, v0]);
 
         #[rustfmt::skip]
@@ -584,10 +612,11 @@ mod tests {
             0, 0,
             // c = Const(2.0) -> canonical 2
             1, 0, 0, 0, 0x40,
-            // inner = Nary(Tuple, [v0, c]) -> [1, 2], canonical 3
-            6, 37, 2, 0, 1, 0, 0, 0, 2, 0, 0, 0,
-            // root = Nary(Tuple, [v1, inner, v0]) -> [0, 3, 1], canonical 4
-            6, 37, 3, 0, 0, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0,
+            // inner = Nary(Tuple, [v0, c, v1, c]) -> [1, 2, 0, 2], canonical 3
+            6, 37, 4, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0,
+            // root = Tuple over [v1, inner, v0], three children: tag 5 ->
+            // [0, 3, 1], canonical 4
+            5, 37, 0, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0,
         ];
         assert_eq!(canonical(&arena, root).key, expected);
     }

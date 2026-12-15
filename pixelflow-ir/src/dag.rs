@@ -222,6 +222,14 @@ impl<T> Dag<T> {
         self.nodes.is_empty()
     }
 
+    /// Whether `node` is one of this DAG's own nodes: the same minted
+    /// identity, not merely a position in range. A handle into a clone, or
+    /// into any other DAG, is refused, as [`Scratch`] and [`SideTable`]
+    /// refuse one.
+    pub(crate) fn owns(&self, node: Node<'_, T>) -> bool {
+        node.dag.identity == self.identity
+    }
+
     /// Every node, children strictly before parents.
     #[must_use = "iterators do nothing unless consumed"]
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = Node<'_, T>> + '_ {
