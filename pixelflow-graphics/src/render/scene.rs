@@ -20,7 +20,7 @@ use crate::render::cell_grid::{CellGridPackedFrame, CellGridPackedManifold};
 use crate::render::color::PlatformPixel;
 use crate::render::frame::Frame;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-use crate::render::packed::{PackedFrame, PackedManifold, Schedule};
+use crate::render::packed::{PackedFrame, PackedManifold};
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::scene3d::Rgba;
 use core::ops::DerefMut;
@@ -57,7 +57,7 @@ pub use super::contract::SceneProgram;
 
 /// CPU scene compiled for the platform pixel layout.
 pub struct CpuScene<const N: usize> {
-    schedule: Schedule<(PackedManifold, pixelflow_core::UniformBlock)>,
+    schedule: super::packed::Schedule<(PackedManifold, pixelflow_core::UniformBlock)>,
     params: [pixelflow_core::Uniform; N],
 }
 impl SceneLattice for pixelflow_core::Lattice {
@@ -70,7 +70,7 @@ impl SceneLattice for pixelflow_core::Lattice {
     ) -> Result<Self::Program<N>, Box<dyn std::error::Error>> {
         let shifts = packed_shifts_of::<PlatformPixel>("compile_scene");
         let field = super::packed::packed_kernel(color, shifts);
-        let schedule = Schedule::compile(
+        let schedule = super::packed::Schedule::compile(
             &field,
             self.extent,
             &params,
@@ -121,7 +121,7 @@ mod metal {
     /// Compiled lattice shared by queued frames, with fixed uniform identities.
     pub struct MetalScene<const N: usize> {
         extent: [u32; 2],
-        schedule: super::Schedule<Arc<Mutex<Program<Surface>>>>,
+        schedule: crate::render::packed::Schedule<Arc<Mutex<Program<Surface>>>>,
         params: [Uniform; N],
     }
     impl super::SceneLattice for pixelflow_core::Lattice<pixelflow_core::Metal> {
@@ -133,7 +133,7 @@ mod metal {
             sampling: Option<impl Into<super::Sampling>>,
         ) -> Result<Self::Program<N>, Box<dyn std::error::Error>> {
             let field = crate::render::packed::surface_kernel(color);
-            let schedule = super::Schedule::compile(
+            let schedule = crate::render::packed::Schedule::compile(
                 &field,
                 self.extent,
                 &params,
