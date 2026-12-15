@@ -115,10 +115,6 @@ enum Node {
     },
 }
 
-fn same_constant(a: &Kernel, b: &Kernel) -> bool {
-    matches!((a.as_constant(), b.as_constant()), (Some(x), Some(y)) if x == y)
-}
-
 impl Rgba {
     /// A colour from its four channels.
     #[must_use]
@@ -152,18 +148,16 @@ impl Rgba {
     #[must_use]
     pub fn mix(&self, coverage: impl Into<Kernel>, background: &Self) -> Self {
         let coverage = &coverage.into();
-        let rest = k(1.).sub(coverage);
         self.fold(
             &|front| {
                 background.map_channels(&|back| {
+                    // `b + (a − b)·c`, not `b·(1 − c) + a·c`: where the two
+                    // channels are equal, `a − b` is exactly zero, so an
+                    // opaque alpha stays exactly opaque across repeated
+                    // layers, and two equal constants fold to themselves.
                     core::array::from_fn(|i| {
-                        let a = &front[i];
-                        let b = &back[i];
-                        // Preserve opaque alpha exactly across repeated layers.
-                        if same_constant(a, b) {
-                            return a.clone();
-                        }
-                        b.mul(&rest).add(&a.mul(coverage))
+                        let (a, b) = (&front[i], &back[i]);
+                        b.add(&a.sub(b).mul(coverage))
                     })
                 })
             },

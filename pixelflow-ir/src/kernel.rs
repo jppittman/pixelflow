@@ -448,17 +448,6 @@ impl Kernel {
         self.layout().entry()
     }
 
-    /// The number this kernel is, if it is a constant. Answered without
-    /// laying the term out, unlike reading [`root`](Self::root): an operation
-    /// over kernels is never a constant node, whatever it would fold to.
-    #[must_use]
-    pub fn as_constant(&self) -> Option<f32> {
-        match self.inner.term {
-            Term::Apply(..) => None,
-            Term::Piece => self.root().data().as_f32(),
-        }
-    }
-
     /// The DAG structure.
     #[must_use]
     pub fn dag(&self) -> &Dag<ExprData> {
