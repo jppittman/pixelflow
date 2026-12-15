@@ -15,6 +15,15 @@ export function reactorImports(memory, spawn) {
         env: {memory},
         wasi: {"thread-spawn": spawn},
         wasi_snapshot_preview1: {
+            random_get(address, length) {
+                // Web Crypto requires a private view and caps each call at 64 KiB.
+                const dest = new Uint8Array(memory.buffer, address >>> 0, length >>> 0);
+                const limit = 65536;
+                for (let i = 0; i < dest.length; i += limit) {
+                    dest.set(crypto.getRandomValues(new Uint8Array(Math.min(limit, dest.length-i))), i);
+                }
+                return 0;
+            },
             environ_sizes_get(count, size) {
                 const view = new DataView(memory.buffer);
                 view.setUint32(count, 0, true);

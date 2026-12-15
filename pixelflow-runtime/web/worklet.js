@@ -1,9 +1,17 @@
 // The principal prepares the device and transfers exclusive access to this
 // processor. No WASI startup, thread spawning or browser callbacks on a pull.
 class PixelFlowAudio extends AudioWorkletProcessor {
-    constructor({processorOptions:{module,memory,voices,device,stack}}) {
+    constructor({processorOptions:{module,memory,voices,dispatcher,programs,device,stack}}) {
         super();
         const imports = {env:{memory}};
+        if (programs.length) {
+            const rows=new WebAssembly.Table({element:"anyfunc",initial:programs.length});
+            programs.forEach((program,id)=>{
+                const {exports}=new WebAssembly.Instance(program,{env:{memory}});
+                rows.set(id,exports.collapse);
+            });
+            imports.kernel={...new WebAssembly.Instance(dispatcher,{env:{rows}}).exports};
+        }
         for (const [name,voice] of Object.entries(voices)) {
             imports[name]=new WebAssembly.Instance(voice,{env:{memory}}).exports;
         }
