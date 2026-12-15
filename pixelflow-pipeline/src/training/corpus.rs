@@ -94,8 +94,10 @@ impl SchemaIdentity for CorpusFormat {
     // not expression size — bug B3); and the cross-tier dedup key moved from
     // raw structure to the feature-quotient `FenceKey`, because the
     // extraction head's features collapse literals and a literal-keyed dedup
-    // could seat a DEV/FINAL-equivalent expression in TRAIN (P1(d)); and a fold's
-    // bound that is a value was given a place in the record (tag 9).
+    // could seat a DEV/FINAL-equivalent expression in TRAIN (P1(d)); a fold's
+    // bound that is a value was given a place in the record (tag 9); and an
+    // operation's tag became its child count's, so tag 6 holds only counts
+    // other than 1–3 (docs/compiler/2026-12-14-one-term-two-phases.md, P1).
     const SCHEMA: &'static str = "\
         header: magic[4]=PXCR, schema_identity: u64 le, count: u32 le entries follow; \
         entry: name_len u16 le, name utf8 bytes, node_count u32 le, \
@@ -105,7 +107,8 @@ impl SchemaIdentity for CorpusFormat {
         3=Unary(OpKind::marshal, ExprId le), \
         4=Binary(OpKind::marshal, ExprId le, ExprId le), \
         5=Ternary(OpKind::marshal, ExprId le, ExprId le, ExprId le), \
-        6=Nary(OpKind::marshal, len u16 le, [ExprId le; len]), \
+        6=Nary(OpKind::marshal, len u16 le, [ExprId le; len]): arity >=4 (or 0); \
+        arity 1-3 is tagged 3/4/5 whatever builder made the node, a tuple included; \
         7=Buffer(BufferId u16 le) refused at write time, its declaration is never \
         serialized; \
         9=Reduce(FoldHeader::to_bits u128 le: a count field of all ones marks a bound \
@@ -643,7 +646,7 @@ fn read_opkind(r: &mut Cursor<'_>) -> io::Result<OpKind> {
 /// malformed file, refused on the reader's own channel before the arena's
 /// assert can see it.
 fn of_arity(op: OpKind, arity: usize) -> io::Result<OpKind> {
-    if op.arity() == arity {
+    if op.takes(arity) {
         return Ok(op);
     }
     Err(io::Error::new(
@@ -956,12 +959,44 @@ mod tests {
     }
 
     #[test]
+    fn a_tuple_of_every_length_round_trips() {
+        for len in 0..=4 {
+            let mut arena = ExprArena::new();
+            let children: Vec<_> = (0..len).map(|i| arena.push_var(i as u8)).collect();
+            let root = arena.push_nary(OpKind::Tuple, &children);
+            let entries = vec![(format!("tuple_{len}"), arena, root)];
+            let tmp = unique_tmp(&format!("tuple_{len}"));
+            write_corpus(&tmp, &entries).expect("write");
+            let loaded = read_corpus(&tmp).unwrap_or_else(|e| panic!("a {len}-tuple reloads: {e}"));
+            let (_, arena, root) = &loaded[0];
+            assert_eq!(arena.kind(*root), OpKind::Tuple, "{len}-tuple");
+            assert_eq!(arena.children(*root).count(), len, "{len}-tuple");
+            if let Err(error) = std::fs::remove_file(&tmp) {
+                panic!("remove {}: {error}", tmp.display());
+            }
+        }
+    }
+
+    /// A fixed-width tag admits a `Tuple` of its width and still refuses an
+    /// op whose own arity is another.
+    #[test]
+    fn a_fixed_width_tag_refuses_an_op_of_another_arity() {
+        assert!(of_arity(OpKind::Tuple, 2).is_ok());
+        assert!(of_arity(OpKind::Add, 2).is_ok());
+        assert!(of_arity(OpKind::Sqrt, 2).is_err());
+        assert!(of_arity(OpKind::Add, 3).is_err());
+    }
+
+    #[test]
     fn round_trip_nary() {
         let mut arena = ExprArena::new();
         let a = arena.push_var(0);
         let b = arena.push_var(1);
         let c = arena.push_var(2);
-        let root = arena.push_nary(OpKind::Tuple, &[a, b, c]);
+        let d = arena.push_var(4);
+        // Four children: a node's tag is its child count's, and only a count
+        // past three is a `Nary`.
+        let root = arena.push_nary(OpKind::Tuple, &[a, b, c, d]);
 
         let entries = vec![("tuple_abc".to_string(), arena, root)];
 
@@ -973,7 +1008,7 @@ mod tests {
         match loaded[0].1.node(loaded[0].2) {
             ExprNode::Nary(OpKind::Tuple, _) => {
                 let children: Vec<_> = loaded[0].1.children(loaded[0].2).collect();
-                assert_eq!(children.len(), 3);
+                assert_eq!(children.len(), 4);
             }
             other => panic!("expected Nary(Tuple,...), got {other:?}"),
         }

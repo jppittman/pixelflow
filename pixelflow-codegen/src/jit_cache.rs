@@ -92,9 +92,10 @@ pub struct Linked {
 
 use pixelflow_ir::{ExprArena, ExprId, Kernel};
 
-use pixelflow_search::runtime::tiles::{PixelCost, TilePlan, pixel_tile};
+use pixelflow_search::runtime::tiles::{PixelCost, TilePlan, pixel_tile_term};
 
-pub(crate) trait Backend: PixelCost {
+use crate::backend::Backend;
+pub(crate) trait Schedule: PixelCost {
     // Both backends bind a private quotient prefix followed by the same
     // caller ABI as the frame. Only the target knows where indices live.
     fn schedule(
@@ -107,9 +108,8 @@ pub(crate) trait Backend: PixelCost {
     where
         Self: Sized,
     {
-        let (a, root) = kernel.parts();
-        let Some(mut plan) =
-            pixel_tile(self, a, root, shape.extent()).map_err(CompileError::Optimization)?
+        let Some(mut plan) = pixel_tile_term(self, kernel.term(), shape.extent())
+            .map_err(CompileError::Optimization)?
         else {
             return Ok(None);
         };
@@ -118,37 +118,8 @@ pub(crate) trait Backend: PixelCost {
         (plan.arena, plan.root) = plan.arena.relink(plan.root, buffers, &slots);
         Ok(Some(plan))
     }
-
-    type Program;
-    type Error: From<CompileError>;
-    fn emit(
-        &self,
-        arena: &ExprArena,
-        root: ExprId,
-        shape: LatticeShape,
-    ) -> Result<Self::Program, Self::Error>;
-
-    // Optimize named units before linking. Extraction can reorder slots, so
-    // restore the canonical ABI shared by the caller and the compiled code.
-    fn compile(
-        &self,
-        kernel: &Kernel,
-        shape: LatticeShape,
-        buffers: &[BufferDecl],
-        uniforms: &[UniformDecl],
-    ) -> Result<Self::Program, Self::Error> {
-        let (arena, root) = kernel.parts();
-        let optimized = pixelflow_search::runtime::optimize_runtime_arena(arena, root, shape)
-            .map_err(CompileError::Optimization)?;
-        let (arena, root) = optimized.as_ref();
-        if buffers.is_empty() && uniforms.is_empty() {
-            return self.emit(arena, *root, shape);
-        }
-        let (linked, root) = arena.relink(*root, buffers, uniforms);
-        self.emit(&linked, root, shape)
-    }
 }
-
+impl<T: PixelCost> Schedule for T {}
 struct Cpu;
 impl PixelCost for Cpu {
     fn frame_cost(&self, frame: &TilePlan) -> u128 {
@@ -328,7 +299,7 @@ mod tests {
     use pixelflow_ir::Kernel;
     use pixelflow_ir::arena::{BufferIdentity, ExprArena, UniformIdentity};
     use pixelflow_ir::fold::{Binder, Bound, Fold, Monoid};
-    use pixelflow_ir::key::{Canonical, canonical};
+    use pixelflow_ir::key::Canonical;
     use pixelflow_ir::kind::OpKind;
 
     const TEST_SHAPE: LatticeShape = LatticeShape::new([64, 64]);
@@ -508,8 +479,7 @@ mod tests {
     /// `canonical` over a whole kernel — its fragment is already linked in
     /// these tests, so the arena and root are just its parts.
     fn canon(k: &Kernel) -> Canonical {
-        let (arena, root) = k.parts();
-        canonical(arena, root)
+        k.term().canonical()
     }
 
     fn circle_of(declared_first: bool) -> (Kernel, [UniformDecl; 3]) {
@@ -613,7 +583,8 @@ mod tests {
         assert_eq!(k.uniforms(), &[r, cy, cx], "declared in the other order");
         let Canonical { uniforms, .. } = canon(&k);
         assert_eq!(uniforms, [cx, r, cy]);
-        let (a, root) = k.parts();
+        let mut a = ExprArena::new();
+        let root = a.splice_term(k.term());
         let (linked, lroot) = a.relink(root, &[], &uniforms);
         assert_eq!(linked.uniforms(), &[cx, r, cy]);
         let k_linked = Kernel::from_parts(linked, lroot);

@@ -17,9 +17,9 @@ crate that names a lane or a width.
   its `LatticeShape`, so a resize recompiles; it runs `pixelflow-search`
   itself. Why a compile failed is `CompileError`.
 
-## Browser cross-compilation
+## Browser compilation
 
-`web::pixels` links and optimizes a packed field on the build host.
+`web::pixels` links and optimizes a field on the build host or inside Wasm.
 `Pixels::wasm` emits a shared-memory SIMD128 row kernel with virtual locals. The caller passes a row range and addresses for tables, arguments and stripe output.
 `Pixels::wgsl` emits a fragment shader. Both consume the same table image
 and canonical arguments. These targets are explicit and independent of
@@ -36,7 +36,7 @@ native host ISA detection. See the [Foldlight browser example](../pixelflow-runt
 - No silent failure: an exhausted budget is `Err`, a selection bug a panic.
 
 ## Contract
-`src/lib.rs` is the whole public surface: `jit_cache` (`compile`, `Linked`,
+`src/mod.rs` is the whole public surface: `jit_cache` (`compile`, `Linked`,
 `entry_count`), `emit` (`compile`, `CompiledKernel`, `CompileResult`,
 `EmitTraffic`, `ScopeTraffic`, `Trips`), `isa` (`Isa`, `detect`), `jit_vector_bytes`,
 `CompileError`, `fnv1a64`; `Pass` and `program` are crate-private.

@@ -43,7 +43,6 @@
 //! [`Manifold`]: crate::Manifold
 
 use alloc::sync::Arc;
-use alloc::vec;
 use alloc::vec::Vec;
 
 // ============================================================================
@@ -142,14 +141,12 @@ pub const PIXEL_CENTER: f32 = 0.5;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Cpu;
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod backend;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub mod materialize;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub use backend::LatticeBackend;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub use backend::Metal;
+pub use backend::{LatticeBackend, LinkedLine, SampleLine};
 
 /// A finite box domain over the two coordinate axes (X, Y): the indices
 /// `[0, extent[0]) × [0, extent[1])` and nothing else.
@@ -212,58 +209,9 @@ impl Lattice {
     pub fn index2(width: usize, height: usize) -> Self {
         Self::new([width as u32, height as u32])
     }
-
-    /// Collapse one row of `kernel`: X loops across `width`, Y is fixed at
-    /// row `y0` — the row-range special case of an
-    /// [`IndexRange`](crate::IndexRange), compiled at exactly that range's
-    /// own extent (`[width, 1]`) rather than a taller frame's, since nothing
-    /// above `y0` is ever asked about.
-    ///
-    /// Not a `Lattice` constructor: a fixed row is a coordinate, and a
-    /// coordinate has nowhere to live on a domain that is only an index. A
-    /// caller that wants an arbitrary (possibly fractional) fixed Y wants a
-    /// contramap instead — `kernel.at(&Kernel::x(), &Kernel::constant(y))`
-    /// baked with [`Lattice::frame`], the same move `eval_at` makes for a
-    /// point.
-    ///
-    /// # Panics
-    ///
-    /// Whatever [`IndexRange::bake`](crate::IndexRange::bake) panics for.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    #[must_use]
-    pub fn scanline(kernel: &pixelflow_ir::Kernel, width: usize, y0: usize) -> DiscreteManifold {
-        if width == 0 {
-            return DiscreteManifold::new(Vec::new(), 0, 1);
-        }
-        union::IndexRange::new(0, y0, width, 1).bake(kernel)
-    }
-
-    /// Evaluate `kernel` at one coordinate: the degenerate case with both
-    /// axes fixed. Not a domain with a one-point extent and a weird origin —
-    /// a different operation, answering a single value rather than
-    /// tabulating a buffer, compiled once at `[1, 1]` and shared by the
-    /// global compile cache across every coordinate this kernel is evaluated
-    /// at (the coordinate is a collapse-time argument, never part of the
-    /// compiled shape).
-    ///
-    /// # Panics
-    ///
-    /// Panics if `kernel` **declares a buffer it carries no data for** (see
-    /// [`Lattice::bake`]'s panics for the distinction) — compile and bind it
-    /// yourself, then call
-    /// [`BoundManifold::eval_at`](crate::BoundManifold::eval_at). Also
-    /// panics if compilation fails.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    #[must_use]
-    pub fn eval_at(kernel: &pixelflow_ir::Kernel, x: f32, y: f32) -> f32 {
-        manifold::Manifold::compile(kernel, [1, 1])
-            .bind(&[])
-            .eval_at(x, y)
-    }
 }
 
 impl<B> Lattice<B> {
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))] // cfg-encapsulation: backend selection requires the native JIT trait
     /// Select how this domain will be evaluated. No field is sampled here.
     #[must_use]
     pub fn on<T: LatticeBackend>(self, backend: T) -> Lattice<T> {
@@ -319,84 +267,13 @@ impl<B> Lattice<B> {
         (x as f32, y as f32)
     }
 }
-impl Lattice {
-    // ─────────────────────── collapse ────────────────────────
-
-    /// **Tabulate a bound manifold over this domain**: the one verb, and the
-    /// only way a compiled kernel becomes a buffer of numbers.
-    ///
-    /// The manifold must have been compiled at this lattice's extents
-    /// ([`Manifold::compile`](crate::Manifold::compile)) and had every buffer
-    /// slot it declared bound ([`Manifold::bind`](crate::Manifold::bind)).
-    /// Samples are taken at the index itself on every axis — a plain
-    /// coordinate frame is nowhere to be found.
-    ///
-    /// The X/Y loop nest lives *inside* the emitted code, so the whole domain
-    /// is one call rather than one `extern "C"` call per row or SIMD batch.
-    /// The result is a [`DiscreteManifold`] of `extent[0]` columns and
-    /// `extent[1]` rows — the buffer that IS a manifold, which closes
-    /// `index(collapse(f)) = f`.
-    ///
-    /// An empty domain collapses to an empty buffer without calling anything.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    #[must_use]
-    pub fn collapse(&self, manifold: &manifold::BoundManifold) -> DiscreteManifold {
-        let [ex, ey] = self.extent.map(|e| e as usize);
-        let mut buffer = vec![0.0f32; self.len()];
-        if !self.is_empty() {
-            let band = manifold::PlaneRegion::at_index(ex, ey, 0, 0);
-            manifold.collapse_rows(band, &mut buffer, ex);
-        }
-        DiscreteManifold::new(buffer, ex, ey)
-    }
-
-    /// Compile a [`Kernel`](pixelflow_ir::Kernel) at this lattice's shape, bind
-    /// nothing, and collapse it: `collapse(compile(k).bind(&[]))` in one line,
-    /// for the buffer-free case that is most of the tree. Every uniform
-    /// argument the kernel has is bound at its default; bit for bit the same
-    /// bake as a block holding those defaults.
-    ///
-    /// Compilation goes through the global cache, and the compile entry runs
-    /// the optimizer itself, so a runtime-composed kernel
-    /// (`Kernel::over`/`.at()`/arithmetic) — which never sees the
-    /// `kernel!` macro's e-graph saturation — still reaches the
-    /// backend optimized, with no caller having to remember to ask. `Dwrt`
-    /// derivatives are resolved during codegen.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the kernel **declares a buffer it carries no data for**:
-    /// binding nothing (beyond what the kernel itself carried into
-    /// [`Manifold::compile`](crate::Manifold::compile)) leaves that slot
-    /// empty, and [`Manifold::bind`](crate::Manifold::bind) refuses it by
-    /// name rather than letting the gathers load a base pointer out of an
-    /// unbound context. A kernel built over bound memory
-    /// (`DiscreteManifold::kernel`, `BilinearSampler::kernel`) carries its
-    /// own data and bakes here just fine; one built from
-    /// `DiscreteManifold::kernel_for` alone (a shape with no data seeded
-    /// yet) does not — compile such a kernel yourself and bind its memory.
-    /// Also panics if compilation fails.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))] // cfg-encapsulation: CPU baking delegates to the native manifold compiler
-    #[must_use]
-    fn bake_cpu(&self, kernel: &pixelflow_ir::Kernel) -> DiscreteManifold {
-        if self.is_empty() {
-            // No samples, so no code: there is no lattice for the JIT to
-            // specialize to, and `Manifold::compile` refuses the degenerate
-            // extent rather than emitting a loop that runs zero times.
-            let [ex, ey] = self.extent.map(|e| e as usize);
-            return DiscreteManifold::new(Vec::new(), ex, ey);
-        }
-        self.collapse(&self.compile(kernel).bind(&[]))
-    }
-}
-
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub mod cell_grid;
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub mod manifold;
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod uniform;
 pub mod union;
 
 #[cfg(test)]
@@ -432,7 +309,6 @@ mod tests;
 ///   texel *centers* must shift coordinates by −0.5 before sampling.
 ///
 /// Z and W pass through unchanged; interpolation is 2D over X/Y only.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[derive(Clone)]
 pub struct BilinearSampler {
     tex: DiscreteManifold,
@@ -441,7 +317,6 @@ pub struct BilinearSampler {
 /// The 4-tap bilinear blend over one declared buffer, as an arena fragment:
 /// `Σ tap(x?, y?) · weight` with `x0 = floor(X)`, `fx = X − x0`, and the
 /// mirrored pair in y. Gather clamps each tap to the buffer edge.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn bilinear_arena(
     id: pixelflow_ir::arena::BufferIdentity,
     width: u32,
@@ -486,7 +361,6 @@ fn bilinear_arena(
     (a, root)
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 impl BilinearSampler {
     /// The buffer this sampler reads (row-major f32).
     #[must_use]
@@ -523,7 +397,7 @@ impl BilinearSampler {
     }
 
     /// This sampler's blend as a composable fragment, its own texture
-    /// seeded into the result ([`Kernel::with_buffer_data`]) — the data
+    /// seeded into the result ([`Kernel::with_buffer_data`](pixelflow_ir::Kernel::with_buffer_data)) — the data
     /// travels with the value from here, so a caller composing this into a
     /// larger kernel never gathers a binding for it separately. A refcount
     /// clone of [`DiscreteManifold`]'s own `Arc`, not a copy, and the same
@@ -544,12 +418,11 @@ impl BilinearSampler {
     }
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 impl DiscreteManifold {
     /// A nearest-neighbour read of a buffer of these extents, as a composable
     /// fragment — `.at(&idx, &row)` reads at *computed* indices.
     ///
-    /// One `Gather`, which already carries [`Self::eval`]'s semantics: floor,
+    /// One `Gather` applies the sampling rules in order. Floor each index,
     /// clamp to the declared extents, index row-major. Takes extents rather
     /// than `&self` for the same reason as [`BilinearSampler::kernel_for`] —
     /// extents are what the IR holds, the data binds later.
@@ -595,7 +468,7 @@ impl DiscreteManifold {
 
     /// This buffer's nearest-neighbour read as a composable fragment, this
     /// buffer's own contents seeded into the result
-    /// ([`Kernel::with_buffer_data`]) — the data travels with the value
+    /// ([`Kernel::with_buffer_data`](pixelflow_ir::Kernel::with_buffer_data)) — the data travels with the value
     /// from here, so a caller composing this into a larger kernel never
     /// gathers a binding for it separately (see [`Self::kernel_for`] for
     /// the shape-only fragment this builds on). A refcount clone of this
@@ -640,5 +513,31 @@ impl DiscreteManifold {
         let _ = u32::try_from(self.width).expect("buffer width exceeds u32");
         let _ = u32::try_from(self.height).expect("buffer height exceeds u32");
         BilinearSampler { tex: self }
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod native_exports;
+
+/// Platform-specific exports for the crate root.
+pub(crate) mod exports {
+    #[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: device export
+    pub use super::Metal;
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    pub use super::native_exports::*;
+    pub use super::uniform::{ArityMismatch, UniformBlock, UnknownUniform};
+    pub use super::union::IndexRange;
+}
+
+/// Largest exclusive extent for which integer indices remain exact in f32.
+const EXACT_F32_INDEX: usize = 1 << f32::MANTISSA_DIGITS;
+
+impl Lattice {
+    /// Length of a cycle on a uniform sample grid when the phase can be
+    /// wrapped using exact integer indices before entering the field.
+    #[must_use]
+    pub fn cycle_len(period: f32, rate: core::num::NonZeroU32) -> Option<usize> {
+        let n = f64::from(period) * f64::from(rate.get());
+        (n >= 1. && n <= EXACT_F32_INDEX as f64 && n == n as usize as f64).then_some(n as usize)
     }
 }

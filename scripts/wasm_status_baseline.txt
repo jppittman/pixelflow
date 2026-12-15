@@ -10,13 +10,6 @@
 #     line. Progress is worth a one-line diff, and a baseline nobody prunes
 #     stops describing anything.
 #
-# Why these two fail is not a bug to fix here: pixelflow-codegen's
-# `isa/mod.rs` opens with a `compile_error!` on any target that is not x86-64
-# or aarch64, because the JIT emits machine code for those two and there is no
-# portable or scalar tier (CLAUDE.md, "Workspace Structure"). Everything that
-# depends on it inherits the refusal. Closing the gap means a wasm32 backend
-# in pixelflow-codegen, which is tracked work, not a CI change -- so this
-# check's job is to hold the line where it is, not to glow red about a
-# decision the codebase made on purpose.
-pixelflow-core
+# The runtime web driver targets wasm32-wasip1-threads. The bare wasm32
+# target still selects the native runtime dependencies.
 pixelflow-runtime web driver
