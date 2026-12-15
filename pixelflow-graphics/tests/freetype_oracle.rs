@@ -11,7 +11,7 @@
 //! agreed on by our raw arena, our goldens and our corpus, and was found only
 //! by asking a different rasterizer.
 //!
-//! **What it covers, exactly.** It bakes the glyph through `Glyph::bound` —
+//! **What it covers, exactly.** It bakes the glyph through `Manifold::compile` —
 //! the shipped path, optimizer and JIT included — and compares the machine
 //! code's own answer against FreeType. So this is an external bound on the
 //! pixels a frame actually draws, with nothing standing in for them. It used
@@ -205,7 +205,7 @@ fn our_ink_matches_freetype_over_the_full_corpus() {
 /// Who draws our side.
 #[derive(Clone, Copy, Debug)]
 enum Renderer {
-    /// The builder's glyph through `Glyph::bound`: the shipped path today.
+    /// The builder's glyph through `Manifold::compile`: the shipped path today.
     Builder,
     /// Each glyph by its piece count's program over its block.
     Programs,
@@ -225,13 +225,13 @@ impl Renderer {
         match self {
             Renderer::Builder => {
                 let glyph = font.glyph_kernel_scaled(ch, size as f32).expect("glyph");
-                // The shipped path: `Glyph::bound` compiles through
+                // The shipped path: `Manifold::compile` compiles through
                 // `optimize_runtime_arena` and binds the piece table the folds
                 // read, so this asks the JIT the same question a frame does.
                 // `eval_at` takes texel centres directly, which is why the
                 // manifold is compiled at a 1x1 extent rather than the glyph's.
                 let kernel = glyph.kernel();
-                let bound = glyph.bound(&kernel, [1, 1]);
+                let bound = pixelflow_core::Manifold::compile(&kernel, [1, 1]);
                 (0..extent * extent)
                     .map(|n| bound.eval_at((n % extent) as f32 + 0.5, (n / extent) as f32 + 0.5))
                     .collect()
