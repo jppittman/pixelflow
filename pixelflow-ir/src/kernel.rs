@@ -133,7 +133,18 @@ impl From<&Kernel> for Kernel {
     }
 }
 
+/// Shape-independent identity and slot order of a linked kernel.
+#[cfg(feature = "std")]
+pub struct LinkSignature {
+    /// Expanded graph bytes and the declarations in their ABI order.
+    pub expanded: crate::key::Canonical,
+    /// Call boundaries that can change extraction even for identical expansions.
+    pub composition: Option<Vec<u8>>,
+}
+
 struct KernelData {
+    #[cfg(feature = "std")]
+    signature: std::sync::OnceLock<alloc::boxed::Box<LinkSignature>>,
     rooted: Rooted<ExprData>,
     env: Environment,
     legacy: (ExprArena, ExprId),
@@ -265,6 +276,8 @@ impl Kernel {
         let legacy = to_arena(rooted.entry(), &env);
         Self {
             inner: Arc::new(KernelData {
+                #[cfg(feature = "std")]
+                signature: std::sync::OnceLock::new(),
                 rooted,
                 env,
                 legacy,
@@ -410,6 +423,8 @@ impl Kernel {
         let (rooted, env) = from_arena(&arena, root);
         Self {
             inner: Arc::new(KernelData {
+                #[cfg(feature = "std")]
+                signature: std::sync::OnceLock::new(),
                 rooted,
                 env,
                 legacy: (arena, root),
@@ -1125,6 +1140,24 @@ impl Kernel {
     #[must_use]
     pub fn parts(&self) -> (&ExprArena, ExprId) {
         (&self.inner.legacy.0, self.inner.legacy.1)
+    }
+
+    /// The link depends only on the immutable term and its named bodies.
+    /// Share it across clones, lattice extents and compilation targets.
+    #[cfg(feature = "std")]
+    #[must_use]
+    pub fn link_signature(&self) -> &LinkSignature {
+        self.inner.signature.get_or_init(|| {
+            let (arena, root) = self.parts();
+            let linked = arena.names_a_kernel().then(|| self.linked_parts());
+            let (body, entry) = linked.as_ref().map_or((arena, root), |(a, r)| (a, *r));
+            alloc::boxed::Box::new(LinkSignature {
+                expanded: crate::key::canonical(body, entry),
+                composition: linked
+                    .as_ref()
+                    .map(|_| crate::key::composition_key(arena, root)),
+            })
+        })
     }
 
     /// [`Kernel::parts`] with every [`Ref`](ExprData::Ref) and
@@ -1862,6 +1895,25 @@ mod tests {
             got.display(got_root),
             want.display(want_root)
         );
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn clones_share_link_work_but_distinct_bindings_keep_their_slots() {
+        let field = || {
+            let body = Uniform::new(1.0).kernel().mul(&Kernel::x());
+            body.at(Kernel::y(), Kernel::x())
+        };
+        let first = field();
+        let second = field();
+        let link = first.link_signature();
+        assert!(core::ptr::eq(link, first.clone().link_signature()));
+        assert!(link.composition.is_some());
+        let (arena, root) = first.linked_parts();
+        assert_eq!(link.expanded, crate::key::canonical(&arena, root));
+        let other = second.link_signature();
+        assert_eq!(link.expanded.key, other.expanded.key);
+        assert_ne!(link.expanded.uniforms, other.expanded.uniforms);
     }
 
     /// Warps compose: a warp of an `Apply` is an `Apply` at the composed

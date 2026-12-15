@@ -4,7 +4,8 @@
 rooted term in one hash-consed arena (DENOTATION §1); this crate is that
 arena, the `OpKind` vocabulary, the fold, the content key that names a
 kernel, and the passes that are endomorphisms on (arena, root). `no_std`
-except for the process-global store a `Ref` names into.
+except for the process-global store a `Ref` names into and the lazy
+link signature shared by clones of an immutable kernel.
 
 ## Owns
 - The representation of a term: `ExprArena` over `Dag`, interning, the
