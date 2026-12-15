@@ -133,3 +133,72 @@ applications.
 chain builds in linear time, with a node-count bound, not a timing), and
 `declarations_keep_the_receiver_then_operand_order`. L1 is the rest of the
 suite, which lays kernels out and compares what they compute.
+
+## Stage 1: no arena from a kernel
+
+JP, 2026-12-14: *"please finish removing that api. they can't have it if they
+do ask for it."* `Kernel::parts()` and `Kernel::linked_parts()` go, and so does
+the `(ExprArena, ExprId)` form a kernel carries for them. A kernel has one
+spelling: its term, laid out as `Rooted<ExprData>`, with its declarations and
+tables.
+
+### What the readers want (inventory, 2026-12-14)
+
+There are 195 call sites, and 25 of them are production code. They fall into
+three groups.
+
+- **55 inspect a fact.** The facts are: the root's kind (a `Ref`, an `Apply`
+  and its key, a fold's header); whether any node is a given op; reachable
+  node count; `subtree_eq`; `known_range`; `free_index`; `names_a_kernel`;
+  and the declarations, `buffers()` and `uniforms()`.
+- **129 feed an `ExprArena`-taking function.** The big ones are
+  `key::canonical` (31), `optimize_runtime_arena` (24),
+  `compute_arena_variance` (13), `ExprArena::splice` (8), `emit::compile`
+  and `legalize` (4 each), and `expand_refs_owned`, `link` and
+  `KernelKey::of` (3 each).
+- **11 take an owned arena** to keep as a fixture or a corpus entry.
+
+### The meaning of each replacement
+
+- **A fact about a kernel is a fact about its term,** so it is asked of
+  `rooted()`/`root()`. Every inspection fact above already has a `Dag`/`Node`
+  answer except `free_index` and `known_range`, which are read off the
+  `Node`'s fold header and its children. They get `Node` methods with the
+  arena's meaning, and the arena's versions are what they are checked
+  against.
+- **Linking is `Kernel → Kernel`.** `⟦link(k)⟧ = ⟦k⟧` with every `Ref` and
+  `Apply` resolved. A reader that wanted `linked_parts()` for a fact asks
+  the linked kernel for that fact. A name has no derivative and declares no
+  buffer, which is why those readers link first.
+- **A key is a fact about a kernel.** `canonical`, `composition_key` and
+  `KernelKey::of` take the kernel. `link_signature` already computes the
+  canonical form once per kernel.
+- **A pass over kernels takes a kernel.** `optimize_runtime_arena`,
+  `compute_arena_variance`, `legalize`, `emit::compile` and the applications
+  pass get an entry that takes `&Kernel`. Each converts the term into its own
+  working arena inside the pass, at the pass's own boundary. The arena is the
+  optimizer's and the emitter's working representation
+  (`2026-09-09-exprarena-on-dag.md`), and it stops being a second spelling
+  of a kernel. Retiring it from those stages altogether is that plan's
+  Stage D, a separate decision.
+- **Splicing a kernel into an arena** (`kernel!`'s `staged` emission,
+  `ExprArena::apply`, `Bits::build_word`) is building the arena from the
+  term: `ExprArena::splice_rooted(&Rooted, &Environment)`.
+- **An owned fixture** keeps the `Kernel`. A kernel is cheap to clone and is
+  the thing the fixture describes.
+
+### Staging
+
+Every PR is stacked, and each one leaves `parts()` with fewer readers:
+
+1. **pixelflow-ir:** `Node::free_index`/`known_range`; `Kernel::linked`; keys
+   and variance take kernels. The crate's own readers move: `at`, `over`,
+   `by_ref`, `admit`, the store, the passes' tests.
+2. **pixelflow-search:** an `optimize_runtime(&Kernel, shape)` entry, and the
+   applications pass takes kernels.
+3. **pixelflow-codegen:** the JIT cache and `compile`/`schedule` take the
+   kernel.
+4. **pixelflow-core and pixelflow-compiler,** including the macro's splice.
+5. **pixelflow-graphics, pixelflow-pipeline, core-term and the runtime
+   examples.**
+6. **Delete `parts()`, `linked_parts()` and the arena form.**
