@@ -346,3 +346,59 @@ fn check_demanded_pool<const N: usize>() {
         "n = {N}: the resize's frames are at the new lattice: {allocated:?}"
     );
 }
+
+#[test]
+fn audio_window_reuse_discards_retired_presentations_even_on_a_full_lane() {
+    use pixelflow_core::Kernel;
+    use pixelflow_runtime::audio::{AudioManagement, AudioScene, WindowError};
+    let (engine_handle, _sched) = create_engine_actor(None);
+    let ops = MockOps::new();
+    let log = ops.log.clone();
+    let mut actor = PlatformActor::new(ops, engine_handle);
+    let mut manage = |cmd| actor.handle_management(DisplayMgmt::Audio(cmd)).unwrap();
+    let grant = |manage: &mut dyn FnMut(AudioManagement)| {
+        let (request, mut reply) = AudioManagement::create();
+        manage(request);
+        reply.try_recv().unwrap()
+    };
+    assert!(matches!(grant(&mut manage), Err(WindowError::Offline)));
+    let mut scene = AudioScene::default();
+    let ramp = scene.bind(Kernel::x().periodic_x(0.5), ..);
+    manage(scene.reserve_windows(1.try_into().unwrap()));
+    let mut device = scene.prepare(8.try_into().unwrap());
+    let a = grant(&mut manage).unwrap();
+    assert!(matches!(grant(&mut manage), Err(WindowError::Exhausted)));
+    a.present(ramp).unwrap();
+    let mut output = [0.; 3];
+    device.render(&mut output);
+    assert_eq!(output, [0., 0.125, 0.25]);
+    use actor_scheduler::{mealy::PortTarget, spsc::TrySendError};
+    loop {
+        match a.try_deliver(ramp) {
+            Ok(()) => continue,
+            Err(TrySendError::Full(_)) => break,
+            Err(TrySendError::Disconnected(_)) => panic!("live device disconnected"),
+        }
+    }
+    manage(AudioManagement::destroy(a));
+    let b = grant(&mut manage).unwrap();
+    device.render(&mut output);
+    assert_eq!(output, [0.; 3]);
+    b.present(ramp).unwrap();
+    device.render(&mut output);
+    assert_eq!(output, [0., 0.125, 0.25]);
+    drop(b);
+    let c = grant(&mut manage).unwrap();
+    device.render(&mut output);
+    assert_eq!(output, [0.; 3]);
+    c.present(ramp).unwrap();
+    manage(AudioManagement::destroy(c));
+    let d = grant(&mut manage).unwrap();
+    d.present(ramp).unwrap();
+    device.render(&mut output);
+    assert_eq!(output, [0., 0.125, 0.25]);
+    assert!(
+        log.lock().unwrap().is_empty(),
+        "OS display backend received an audio message"
+    );
+}

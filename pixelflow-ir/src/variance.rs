@@ -665,6 +665,7 @@ mod tests {
     /// blanket `ALL` would be safe but would stop LICM hoisting anything a
     /// named kernel feeds; a blanket `CONST` would hoist a Y-varying value
     /// out of the row loop and render the wrong picture.
+    #[cfg(feature = "std")]
     #[test]
     fn a_reference_varies_as_its_referent_does() {
         use crate::arena::ExprArena;

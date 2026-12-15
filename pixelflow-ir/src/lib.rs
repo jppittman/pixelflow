@@ -22,6 +22,11 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 
 extern crate alloc;
+// Tests run on the host either way; a `no_std` build's tests still get
+// `std`'s macros and types, so the same suite checks both builds.
+#[cfg(all(test, not(feature = "std")))]
+#[macro_use]
+extern crate std;
 
 /// Exact dyadic rationals — the constant domain the e-graph folds in, so
 /// that folding cannot contradict the algebraic rewrites. See the module docs.

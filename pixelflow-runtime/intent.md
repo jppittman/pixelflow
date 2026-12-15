@@ -11,13 +11,14 @@ The [browser host](web/README.md) drives [WebOps](src/platform/web.rs) from
 callbacks. The [session](src/platform/web/session.rs) retains the last scene
 for renderer changes. The [worklet](src/audio/backend/worklet.rs) pulls the
 Rust mixer at device rate. [Foldlight](examples/foldlight/web/README.md)
-exercises both renderers and the cue channel.
+exercises both renderers and separate music and effect windows.
 
 ## Owns
-- Audio output. `AudioScene` binds finite or repeating mono fields to cues. `AudioTarget`
-  pulls the active intervals of prepared fields on the device sample clock.
-  Scratch space is bounded independently of each field's duration. With
-  the `audio` feature, `EngineTroupe::play_with_audio` owns the CPAL stream.
+- Audio output. `AudioScene` binds sounds and creates independent `AudioWindow` ports.
+  It can also reserve a pool for driver-managed window creation and destruction.
+  The device clock maps each field's time domain to a half-open sample range.
+  `AudioTarget` samples the latest presentation on each window at the device rate.
+  With `audio`, `EngineTroupe::play_with_audio` owns the CPAL stream.
 - The windowing platform: `PlatformOps` behind `PlatformActor`, `ActivePlatform`,
   the event loop, and the OS's pixel format (`PlatformPixel`). The driver is the
   troupe's `[main]` actor, so it runs on the thread that built the `Troupe`.
