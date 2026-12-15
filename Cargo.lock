@@ -1974,6 +1974,7 @@ dependencies = [
  "criterion",
  "hashbrown 0.16.1",
  "libm",
+ "once_cell",
 ]
 
 [[package]]

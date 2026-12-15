@@ -14,6 +14,7 @@ workspace = true
 
 [dependencies]
 libm = "0.2.15"
+once_cell = { version = "1.21", default-features = false, features = ["race", "alloc"] }
 hashbrown = { version = "0.16", optional = true, default-features = false, features = ["default-hasher"] }
 
 [dev-dependencies]
