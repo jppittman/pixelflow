@@ -700,12 +700,6 @@ impl ExprArena {
         self.builder.dag()
     }
 
-    /// The buffer and uniform declarations this arena's leaves name.
-    #[must_use]
-    pub fn env(&self) -> &Environment {
-        &self.env
-    }
-
     /// Build `term` in this arena, returning its root here: the one copy of
     /// a term into an open graph (P4, `⟦self.term(splice_term(t))⟧ = ⟦t⟧`,
     /// with an equal canonical form).

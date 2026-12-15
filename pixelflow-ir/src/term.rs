@@ -271,7 +271,7 @@ impl<'a> Term<'a> {
     /// Panics if `id` is past the environment's buffer table: a leaf naming
     /// an undeclared slot is a corrupt graph.
     #[must_use]
-    pub fn buffer_decl(self, id: BufferId) -> &'a BufferDecl {
+    pub(crate) fn buffer_decl(self, id: BufferId) -> &'a BufferDecl {
         self.env.buffers.get(id.0 as usize).unwrap_or_else(|| {
             panic!(
                 "Term: Buffer({}) is not declared (the table has {} entries)",
@@ -288,7 +288,7 @@ impl<'a> Term<'a> {
     /// Panics if `id` is past the environment's uniform table, as
     /// [`buffer_decl`](Self::buffer_decl) does.
     #[must_use]
-    pub fn uniform_decl(self, id: UniformId) -> &'a UniformDecl {
+    pub(crate) fn uniform_decl(self, id: UniformId) -> &'a UniformDecl {
         self.env.uniforms.get(id.0 as usize).unwrap_or_else(|| {
             panic!(
                 "Term: Uniform({}) is not declared (the table has {} entries)",
@@ -474,7 +474,11 @@ mod tests {
                 "{what}: into an empty arena"
             );
             assert_eq!(fresh.len(), k.term().node_count(), "{what}: node count");
-            assert_eq!(fresh.env(), k.env(), "{what}: declarations, in order");
+            assert_eq!(
+                fresh.term(root).env(),
+                k.env(),
+                "{what}: declarations, in order"
+            );
 
             let mut host = ExprArena::new();
             let x = host.push_var(0);
