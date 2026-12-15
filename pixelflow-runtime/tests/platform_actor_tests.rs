@@ -221,17 +221,15 @@ fn platform_ops_emit_without_an_engine() {
     }
 }
 
-/// The platform makes frame memory; the keeper decides when. So every window the ops report —
-/// created or resized — costs exactly `FRAMES` calls to `allocate`, each at the surface's sample
-/// lattice rather than its point extent.
+/// A request materializes one pool at the latest drawable size in device pixels.
 #[test]
-fn platform_actor_allocates_n_frames_per_surface_change_through_its_ops() {
-    allocates_n_frames_per_surface_change::<1>();
-    allocates_n_frames_per_surface_change::<2>();
-    allocates_n_frames_per_surface_change::<3>();
+fn platform_actor_allocates_only_demanded_surfaces_through_its_ops() {
+    check_demanded_pool::<1>();
+    check_demanded_pool::<2>();
+    check_demanded_pool::<3>();
 }
 
-fn allocates_n_frames_per_surface_change<const N: usize>() {
+fn check_demanded_pool<const N: usize>() {
     use pixelflow_runtime::api::private::WindowId;
     use pixelflow_runtime::display::messages::DisplayEvent;
 
@@ -309,12 +307,23 @@ fn allocates_n_frames_per_surface_change<const N: usize>() {
             },
         })
         .expect("create");
+    assert!(allocated.lock().unwrap().is_empty());
+    actor
+        .handle_management(DisplayMgmt::RequestWindow)
+        .expect("request initial drawable");
     assert_eq!(
         *allocated.lock().unwrap(),
         vec![(80, 60); N],
-        "n = {N}: creating a window allocates n frames, at the lattice"
+        "n = {N}: the first request allocates one pool at the lattice"
     );
 
+    actor
+        .handle_control(DisplayControl::SetSize {
+            id: WindowId(1),
+            width: 45,
+            height: 25,
+        })
+        .expect("intermediate resize");
     actor
         .handle_control(DisplayControl::SetSize {
             id: WindowId(1),
@@ -322,11 +331,15 @@ fn allocates_n_frames_per_surface_change<const N: usize>() {
             height: 20,
         })
         .expect("resize");
+    assert_eq!(*allocated.lock().unwrap(), vec![(80, 60); N]);
+    actor
+        .handle_management(DisplayMgmt::RequestWindow)
+        .expect("request resized drawable");
     let allocated = allocated.lock().unwrap();
     assert_eq!(
         allocated.len(),
         2 * N,
-        "n = {N}: a resize allocates n more frames and nothing else allocates"
+        "n = {N}: the next request allocates exactly one replacement pool"
     );
     assert!(
         allocated[N..].iter().all(|&extent| extent == (100, 40)),

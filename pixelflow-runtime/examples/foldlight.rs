@@ -1,6 +1,6 @@
 //! Foldlight — a little coordinate puzzle. Tap A/D to hop, W/S to bend,
 //! space to flatten, R to restart. Arrow keys work too. L toggles environment light, O toggles AO.
-//! Run with `--features audio` for the procedural jump effect.
+//! Run with `--features audio` for procedural music and jump effects.
 #[path = "foldlight/art.rs"]
 mod art;
 #[path = "foldlight/game.rs"]
@@ -16,9 +16,7 @@ use pixelflow_core::{Lattice, Uniform};
 use pixelflow_graphics::render::scene::{Scene, SceneLattice, SceneProgram};
 use pixelflow_graphics::scene3d::Rgba;
 
-use pixelflow_runtime::api::public::{
-    EngineEvent, EngineEventControl, EngineEventData, EngineEventManagement,
-};
+use pixelflow_runtime::api::public::{EngineEvent, EngineEventData, EngineEventManagement};
 use pixelflow_runtime::input::KeySymbol;
 use pixelflow_runtime::{EngineConfig, EngineTroupe, WindowConfig, WindowDescriptor};
 
@@ -107,7 +105,6 @@ struct Simulation {
     jump: Option<pixelflow_runtime::audio::Cue>,
     game: Game,
     lighting: Lighting,
-    extent: Option<[u32; 2]>,
     last: Option<Instant>,
     pending: f32,
 }
@@ -118,7 +115,6 @@ impl Simulation {
             jump,
             game: Game::new(0),
             lighting: LIT,
-            extent: None,
             last: None,
             pending: 0.,
         }
@@ -164,15 +160,13 @@ impl Transducer for Simulation {
     type Output = Option<Snapshot>;
     fn step(&mut self, event: Self::Input) -> Result<Self::Output, HandlerError> {
         match event {
-            EngineEvent::Control(
-                EngineEventControl::WindowCreated { frame_extent, .. }
-                | EngineEventControl::Resized { frame_extent, .. },
-            ) => self.extent = (!frame_extent.contains(&0)).then_some(frame_extent),
             EngineEvent::Management(EngineEventManagement::KeyDown { key, .. }) => self.key(key)?,
-            EngineEvent::Data(EngineEventData::RequestFrame { timestamp, .. }) => {
+            EngineEvent::Data(EngineEventData::RequestFrame {
+                timestamp, target, ..
+            }) => {
                 self.advance(timestamp);
-                return Ok(self.extent.map(|extent| Snapshot {
-                    extent,
+                return Ok(Some(Snapshot {
+                    extent: [target.surface.frame_width, target.surface.frame_height],
                     game: self.game.clone(),
                     lighting: self.lighting,
                 }));
@@ -219,6 +213,12 @@ fn main() -> anyhow::Result<()> {
     let mut audio = pixelflow_runtime::audio::AudioScene::default();
     #[cfg(feature = "audio")]
     let simulation = Simulation::new(Some(sound::jump(&mut audio)));
+    #[cfg(feature = "audio")]
+    let music = sound::music(&mut audio);
+    #[cfg(feature = "audio")]
+    music
+        .play()
+        .map_err(|err| anyhow::anyhow!("start music: {err:?}"))?;
     #[cfg(not(feature = "audio"))]
     let simulation = Simulation::new(None);
     let draw = Draw {
@@ -249,7 +249,6 @@ fn main() -> anyhow::Result<()> {
 
 #[test]
 fn replay_frame_requests_without_an_engine() {
-    use pixelflow_runtime::api::public::WindowId;
     use std::time::Duration;
     let mut app = Simulation::new(None).then(
         Draw {
@@ -263,20 +262,22 @@ fn replay_frame_requests_without_an_engine() {
         let interval = Duration::from_millis(16);
         let timestamp = start + interval * i;
         EngineEvent::Data(EngineEventData::RequestFrame {
+            target: pixelflow_runtime::display::messages::FrameTarget {
+                surface: pixelflow_runtime::display::messages::Surface {
+                    id: pixelflow_runtime::display::messages::WindowId::PRIMARY,
+                    width_px: SIZE[0],
+                    height_px: SIZE[1],
+                    frame_width: SIZE[0],
+                    frame_height: SIZE[1],
+                    scale: 1.,
+                },
+                generation: pixelflow_runtime::display::messages::Generation::NONE.next(),
+            },
             timestamp,
             target_timestamp: timestamp + interval,
             refresh_interval: interval,
         })
     };
-    assert!(app.step(request(0)).unwrap().is_none());
-    let created = EngineEvent::Control(EngineEventControl::WindowCreated {
-        id: WindowId::PRIMARY,
-        width_px: SIZE[0],
-        height_px: SIZE[1],
-        scale: 1.,
-        frame_extent: SIZE,
-    });
-    assert!(app.step(created).unwrap().is_none());
     for i in 1..=3 {
         assert!(matches!(
             app.step(request(i)).unwrap(),

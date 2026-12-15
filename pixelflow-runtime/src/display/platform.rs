@@ -22,6 +22,7 @@ impl From<VsyncInput> for PlatformInput {
 }
 
 enum Effect {
+    Allocate,
     Engine(EngineData),
     Blit(DisplayData),
     Report(std::sync::mpsc::Sender<f64>, f64),
@@ -38,8 +39,12 @@ impl Transducer for PlatformCore {
     type Output = Effect;
     fn step(&mut self, input: PlatformInput) -> Result<Effect, HandlerError> {
         Ok(match input {
+            PlatformInput::Pacing(VsyncInput::Refresh(_)) if self.keeper.target().is_none() => {
+                Effect::Idle
+            }
             PlatformInput::Pacing(msg) => match self.vsync.step(msg)? {
                 VsyncOutput::Request(t) => Effect::Engine(EngineData::VSync {
+                    target: self.keeper.target().expect("refresh without drawable"),
                     timestamp: t.timestamp,
                     target_timestamp: t.target_timestamp,
                     refresh_interval: t.refresh_interval,
@@ -48,6 +53,7 @@ impl Transducer for PlatformCore {
                 VsyncOutput::Idle => Effect::Idle,
             },
             PlatformInput::Window(msg) => match self.keeper.step(msg)? {
+                WindowOutput::Allocate => Effect::Allocate,
                 WindowOutput::Grant(window) => Effect::Engine(EngineData::WindowGranted(window)),
                 WindowOutput::Blit(window) => Effect::Blit(DisplayData::Present { window }),
                 WindowOutput::Idle => Effect::Idle,
@@ -100,6 +106,12 @@ impl<Ops: PlatformOps> PlatformActor<Ops> {
 
     fn apply(&mut self, input: impl Into<PlatformInput>) -> HandlerResult {
         match self.core.step(input.into())? {
+            Effect::Allocate => {
+                self.core
+                    .keeper
+                    .materialize(|surface| self.ops.allocate(surface));
+                self.apply(WindowInput::EndBatch)?;
+            }
             Effect::Engine(msg) => self
                 .engine_handle
                 .send(Message::Data(msg))
@@ -119,10 +131,7 @@ impl<Ops: PlatformOps> PlatformActor<Ops> {
                     if let DisplayEvent::WindowCreated { surface }
                     | DisplayEvent::Resized { surface } = event
                     {
-                        let pool = (0..Ops::FRAMES)
-                            .map(|_| self.ops.allocate(&surface))
-                            .collect();
-                        self.apply(WindowInput::Surface(surface, pool))?;
+                        self.apply(WindowInput::SurfaceChanged(surface))?;
                     }
                     self.engine_handle
                         .send(Message::Data(EngineData::FromDriver(event)))
@@ -184,6 +193,22 @@ mod tests {
             keeper: WindowKeeper::new(1),
             vsync: VsyncCore::started(60.),
         };
+        assert!(matches!(
+            platform
+                .step(
+                    WindowInput::SurfaceChanged(crate::display::messages::Surface {
+                        id: crate::display::messages::WindowId::PRIMARY,
+                        width_px: 20,
+                        height_px: 10,
+                        frame_width: 40,
+                        frame_height: 20,
+                        scale: 2.,
+                    })
+                    .into()
+                )
+                .unwrap(),
+            Effect::Idle
+        ));
         let start = Instant::now();
         let interval = Duration::from_secs_f64(1. / 120.);
         let mut count = 0;
@@ -197,10 +222,12 @@ mod tests {
             let out = platform.step(VsyncInput::Refresh(sample).into()).unwrap();
             match out {
                 Effect::Engine(EngineData::VSync {
+                    target,
                     timestamp,
                     target_timestamp,
                     refresh_interval,
                 }) => {
+                    assert_eq!(target.surface.frame_width, 40);
                     assert_eq!(index % 2, 0);
                     assert_eq!(
                         (timestamp, target_timestamp, refresh_interval),

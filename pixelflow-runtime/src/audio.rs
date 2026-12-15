@@ -1,4 +1,4 @@
-//! Finite sound fields sampled on the output device's clock.
+//! Finite and periodic sound fields sampled on the output device's clock.
 //! X is elapsed time in seconds. A cue starts a fresh traversal at the next
 //! block boundary. Video frame requests never advance the audio clock.
 //!
@@ -8,8 +8,7 @@
 
 use actor_scheduler::HandlerError;
 use actor_scheduler::spsc::{SpscReceiver, SpscSender, TryRecvError, spsc_channel};
-use pixelflow_core::lattice::manifold::PreparedLine;
-use pixelflow_core::{Kernel, Lattice};
+use pixelflow_core::{BoundManifold, IndexRange, Kernel, Lattice, Manifold};
 use std::num::NonZeroU32;
 use std::time::Duration;
 
@@ -17,7 +16,6 @@ use std::time::Duration;
 mod device;
 
 const PENDING_STARTS: usize = 16;
-const ROW_SAMPLES: usize = 32;
 const MIX_SAMPLES: usize = 256;
 
 /// The application end of one monophonic voice. Separate voices can overlap.
@@ -34,7 +32,7 @@ impl Cue {
 
 struct Source {
     field: Kernel,
-    duration: Duration,
+    duration: Option<Duration>,
     starts: SpscReceiver<()>,
 }
 
@@ -43,10 +41,15 @@ struct Source {
 pub struct AudioScene(Vec<Source>);
 
 impl AudioScene {
-    /// Register a field on `[0, duration)`. Its Y coordinate is zero.
+    /// Register a field at Y = 0. A duration gates playback to that interval.
+    /// Pass None for unlimited traversal of a proven whole-sample period.
     #[must_use = "keep the cue to trigger this sound"]
-    pub fn add(&mut self, field: Kernel, duration: Duration) -> Cue {
-        assert!(!duration.is_zero(), "audio field needs positive duration");
+    pub fn add(&mut self, field: Kernel, duration: impl Into<Option<Duration>>) -> Cue {
+        let duration = duration.into();
+        assert!(
+            duration.is_none_or(|d| !d.is_zero()),
+            "audio field needs positive duration"
+        );
         let (tx, starts) = spsc_channel(PENDING_STARTS);
         self.0.push(Source {
             field,
@@ -56,32 +59,34 @@ impl AudioScene {
         Cue(tx)
     }
 
-    /// Compile each field at the device rate. A field is sampled only when
-    /// the requested interval intersects its active duration.
+    /// Compile at the device rate. The lattice may tabulate a proven cycle.
     ///
     /// # Panics
-    /// If a field exceeds 2²⁴ samples or its kernel cannot be prepared.
+    /// If a nonperiodic field exceeds 2²⁴ samples or a kernel cannot be prepared.
     #[must_use]
     pub fn prepare(self, sample_rate: NonZeroU32) -> AudioTarget {
         let rate = sample_rate.get();
-        let seconds = Kernel::x().mul(&Kernel::constant(1.0 / rate as f32));
         let voices = self
             .0
             .into_iter()
             .map(|source| {
-                let count = (source.duration.as_nanos() * u128::from(rate)).div_ceil(1_000_000_000);
+                let (sampled, period) = Lattice::sample_x(&source.field, sample_rate);
+                let duration = source.duration.map(|d| {
+                    let n = (d.as_nanos() * u128::from(rate)).div_ceil(1_000_000_000);
+                    u64::try_from(n).expect("duration exceeds device clock")
+                });
                 assert!(
-                    count <= 1 << f32::MANTISSA_DIGITS,
-                    "audio field exceeds exact sample index range"
+                    period.is_some() || duration.is_some_and(|n| n <= 1 << f32::MANTISSA_DIGITS),
+                    "long or unlimited playback requires an exact whole-sample period"
                 );
-                let waveform = source.field.at(&seconds, Kernel::constant(0.0));
-                let field = Lattice::index(ROW_SAMPLES)
-                    .compile(&waveform)
-                    .bind(&[])
-                    .prepare_line();
+                // Every requested width is a sum of distinct powers of two.
+                let regions = (0..MIX_SAMPLES.ilog2()).map(|shift| [1u32 << shift, 1]);
+                let field =
+                    Manifold::compile_regions(&sampled, [MIX_SAMPLES as u32, 1], regions).bind(&[]);
                 Voice {
                     field,
-                    duration: count as usize,
+                    period,
+                    duration,
                     started: None,
                     starts: source.starts,
                 }
@@ -92,8 +97,9 @@ impl AudioScene {
 }
 
 struct Voice {
-    field: PreparedLine,
-    duration: usize,
+    field: BoundManifold,
+    period: Option<usize>,
+    duration: Option<u64>,
     started: Option<u64>,
     starts: SpscReceiver<()>,
 }
@@ -113,11 +119,31 @@ impl Voice {
     fn mix_into(&mut self, cursor: u64, mix: &mut [f32]) {
         let Some(start) = self.started else { return };
         // Keep the device clock integral. Only the local index enters the field.
-        let offset = usize::try_from(cursor - start).expect("active voice exceeds index range");
-        let count = mix.len().min(self.duration - offset);
+        let offset = cursor - start;
+        let count = self.duration.map_or(mix.len(), |end| {
+            (end - offset).min(mix.len() as u64) as usize
+        });
         let mut scratch = [0.; MIX_SAMPLES];
         let samples = &mut scratch[..count];
-        self.field.collapse_into(offset, samples);
+        let mut x = match self.period {
+            Some(n) => (offset % n as u64) as usize,
+            None => usize::try_from(offset).expect("voice exceeds index range"),
+        };
+        let mut remaining = &mut samples[..];
+        while !remaining.is_empty() {
+            let available = self
+                .period
+                .map_or(remaining.len(), |n| (n - x).min(remaining.len()));
+            let width = 1usize << available.ilog2();
+            let (out, rest) = remaining.split_at_mut(width);
+            self.field
+                .collapse_rows(IndexRange::new(x, 0, width, 1).into(), out, width);
+            remaining = rest;
+            x += width;
+            if self.period == Some(x) {
+                x = 0;
+            }
+        }
         for (dst, &sample) in mix.iter_mut().zip(samples.iter()) {
             assert!(
                 (-1.0..=1.0).contains(&sample),
@@ -125,7 +151,7 @@ impl Voice {
             );
             *dst += sample;
         }
-        if offset + count == self.duration {
+        if self.duration == Some(offset + count as u64) {
             self.started = None;
         }
     }
@@ -186,6 +212,43 @@ impl AudioTarget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cycles_wrap_before_float_conversion_across_odd_device_blocks() {
+        let mut scene = AudioScene::default();
+        let cue = scene.add(Kernel::x().periodic_x(0.375), None);
+        let mut target = scene.prepare(8.try_into().unwrap());
+        cue.play().unwrap();
+        target.render(&mut [0.; 1]);
+        target.cursor = 1 << 40;
+        let mut samples = [0.; 7];
+        target.render(&mut samples);
+        assert_eq!(samples, [0.125, 0.25, 0., 0.125, 0.25, 0., 0.125]);
+
+        let mut scene = AudioScene::default();
+        const RATE: u32 = 48_000;
+        const PERIOD_SECONDS: u32 = 120;
+        const PERIOD: u64 = RATE as u64 * PERIOD_SECONDS as u64;
+        // A power-of-two gain keeps the ramp in range without introducing
+        // a target-dependent reciprocal estimate into the position check.
+        const GAIN: f32 = 1. / 128.;
+        let ramp = Kernel::x()
+            .periodic_x(PERIOD_SECONDS as f32)
+            .mul(&Kernel::constant(GAIN));
+        let cue = scene.add(ramp, None);
+        let mut target = scene.prepare(RATE.try_into().unwrap());
+        cue.play().unwrap();
+        target.render(&mut [0.; 1]);
+        let start = PERIOD * 1_000_000 - 32;
+        target.cursor = start;
+        let mut samples = [0.; 65];
+        target.render(&mut samples);
+        for (i, sample) in samples.into_iter().enumerate() {
+            let index = (start + i as u64) % PERIOD;
+            let expected = index as f32 * (1. / RATE as f32) * GAIN;
+            assert_eq!(sample, expected, "sample {i}, cycle index {index}");
+        }
+    }
 
     #[test]
     fn seconds_cross_block_boundaries_and_a_closed_producer_finishes() {

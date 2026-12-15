@@ -1,12 +1,12 @@
 # pixelflow-runtime
 
 **Is.** The platform end of the pull: it holds the OS window, takes the lattice's
-extent from the OS (a resize is a new extent and a recompile, DENOTATION §5),
+extent from the OS (a frame request captures size and generation, DENOTATION §5),
 lends the frame a `collapse` writes into, and shows the result. It carries no
 language: it is the actors, threads and drivers around a collapse.
 
 ## Owns
-- Audio output. `AudioScene` binds finite mono fields to cues. `AudioTarget`
+- Audio output. `AudioScene` binds finite or repeating mono fields to cues. `AudioTarget`
   pulls the active intervals of prepared fields on the device sample clock.
   Scratch space is bounded independently of each field's duration. With
   the `audio` feature, `EngineTroupe::play_with_audio` owns the CPAL stream.

@@ -13,10 +13,11 @@ return observations to the platform actor, which sends them to the engine.
 - `PlatformCore` composes pacing and buffer ownership. `VsyncCore` consumes
   `DriverOut.refresh` observations, commands and render feedback. It can
   grant one request per refresh, subject to the frame limit and available credit.
-- At a surface change `PlatformActor` asks the ops to allocate
-  `PlatformOps::FRAMES` buffers. `WindowKeeper` installs the pool via
-  `WindowInput::Surface` and grants a waiting request at `EndBatch`.
-  A generation stamp distinguishes current and superseded buffers.
+- Each `SurfaceChanged` retires the previous generation immediately. Every
+  geometry event reaches the app in order. At `EndBatch`, outstanding demand
+  for a nonempty drawable materializes one pool of `PlatformOps::FRAMES`
+  buffers at the latest size. Frame requests sample geometry and generation
+  together so a late scene cannot bind to a replacement pool.
 - The message vocabulary (`Display{Data,Control,Mgmt,Event}`, `Window`, `Surface`).
 
 ## Never

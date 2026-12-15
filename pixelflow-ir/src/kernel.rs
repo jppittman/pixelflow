@@ -1018,6 +1018,79 @@ impl Kernel {
         Self::over(Monoid::ALL, 0..extent, body)
     }
 
+    /// Repeat the field along X using an ordinary coordinate substitution.
+    #[must_use]
+    pub fn periodic_x(&self, period: f32) -> Self {
+        assert!(period.is_finite() && period > 0., "invalid X period");
+        let p = Self::constant(period);
+        let x = Self::x();
+        self.at(x.sub(&x.div(&p).floor().mul(&p)), Self::y())
+    }
+
+    /// Prove a common X period by cutting the DAG at explicit modulo warps.
+    /// An unwrapped X or an opaque identity reference invalidates the proof.
+    #[must_use]
+    pub fn x_period(&self) -> Option<f32> {
+        self.x_wrap().map(|(period, _)| period)
+    }
+
+    /// The field restricted to its first cycle, paired with its X period.
+    /// Once the caller wraps indices in integer space, a second floating
+    /// remainder can round the last sample onto the next cycle.
+    #[must_use]
+    pub fn x_cycle(&self) -> Option<(f32, Self)> {
+        let (period, wrap) = self.x_wrap()?;
+        let (source, root) = self.parts();
+        let mut arena = ExprArena::new();
+        let x = arena.push_var(0);
+        let root = arena.splice_replacing(source, root, &[(wrap, x)]);
+        Some((period, Self::adopt(arena, root, self.inner.buffers.clone())))
+    }
+
+    fn x_wrap(&self) -> Option<(f32, ExprId)> {
+        use crate::arena::ExprNode::*;
+        let (arena, root) = self.parts();
+        let wrapped = |id| {
+            let Binary(OpKind::Sub, x, product) = arena.node(id) else {
+                return None;
+            };
+            let Var(0) = arena.node(x) else { return None };
+            let Binary(OpKind::Mul, floor, p) = arena.node(product) else {
+                return None;
+            };
+            let Unary(OpKind::Floor, quotient) = arena.node(floor) else {
+                return None;
+            };
+            let Binary(OpKind::Div, numerator, denominator) = arena.node(quotient) else {
+                return None;
+            };
+            let Const(Lit::Real(period)) = arena.node(p) else {
+                return None;
+            };
+            (numerator == x && denominator == p && period.is_finite() && period > 0.)
+                .then_some(period)
+        };
+        let mut period = None;
+        let mut pending = alloc::vec![root];
+        let mut seen = alloc::collections::BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if let Some(p) = wrapped(id) {
+                if period.replace((p, id)).is_some_and(|old| old != (p, id)) {
+                    return None;
+                }
+                continue;
+            }
+            if matches!(arena.node(id), Var(0) | Ref(_)) {
+                return None;
+            }
+            pending.extend(arena.children(id));
+        }
+        period
+    }
+
     /// Sample `self` at warped coordinates — contramap / `.at()`. Each of
     /// `cx`, `cy` is itself a kernel of the outer coordinates; the inner's
     /// `X`/`Y` are substituted by them.

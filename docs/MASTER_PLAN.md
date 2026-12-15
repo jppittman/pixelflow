@@ -70,6 +70,16 @@ canonicalize each optimization unit
   It retains the frozen graph, candidates and dependency index. The lattice and
   extraction prices stay out of this key. Guided search can change the graph
   and needs its own identity before it can safely participate in that cache.
+- A [frame request](../pixelflow-runtime/src/display/messages.rs) ties
+  drawable geometry to its generation. The [window keeper](../pixelflow-runtime/src/display/window_keeper.rs)
+  waits for demand before allocating the latest pool. Applications can
+  defer size-dependent compilation until a frame is requested.
+- **Local.** [Audio](../pixelflow-runtime/src/audio.rs) pulls one-row
+  rectangles through the same [bound manifold](../pixelflow-core/src/lattice/manifold.rs)
+  traversal as graphics. Known region shapes can be compiled before demand.
+  An exact whole-sample [X period](../pixelflow-ir/src/kernel.rs) permits
+  integer wraparound. Small cycles become discrete manifolds whose kernels
+  use the same traversal as live fields.
 - The [CPU JIT cache](../pixelflow-codegen/src/jit_cache.rs) includes extent
   and optimization boundaries. A resize can reuse saturation if the structure
   survives. Baking new constants or changing a buffer declaration can change
