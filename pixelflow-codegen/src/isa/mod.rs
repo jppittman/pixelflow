@@ -8,7 +8,7 @@
 //! AVX2+FMA on x86-64 (there is no SSE2 tier) and NEON on aarch64. A host
 //! below the floor is refused, loudly, with the feature it lacks named.
 //!
-//! The width follows the tier ([`jit_vector_bytes`](crate::jit_vector_bytes)),
+//! The width follows the tier ([`jit_vector_bytes`]),
 //! and nothing else in the workspace holds one: `pixelflow-core` asks for it
 //! rather than carrying a vector type of its own to assert against.
 //!
@@ -22,6 +22,15 @@
 //! See docs/codegen/2026-09-22-the-isa-is-decided-at-startup.md.
 
 use std::sync::OnceLock;
+
+/// Byte width of the vector the JIT emits for on this host: 64 (AVX-512), 32
+/// (AVX2) or 16 (NEON). The register width of the backend [`detect`]
+/// selects, and the one width in the workspace — `pixelflow-core` asks for it
+/// here rather than carrying a vector type of its own to assert against.
+#[must_use]
+pub fn jit_vector_bytes() -> usize {
+    crate::emit::vector_bytes(detect())
+}
 
 #[cfg(target_arch = "x86_64")]
 mod x86_64;

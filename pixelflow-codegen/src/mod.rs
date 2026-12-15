@@ -4,8 +4,8 @@
 //! an expression *is*, `pixelflow-search` decides what it *should be*, and this
 //! crate turns the result into instructions.
 //!
-//! That ordering is the point. The compile entries in [`jit_cache`] run the
-//! optimizer themselves, so there is no way to ask for a compiled kernel and
+//! That ordering is the point. The compile entries share the
+//! optimizer, so there is no way to ask for a compiled kernel and
 //! accidentally get an unoptimized one.
 //!
 //! This is also where every OS dependency lives. Executable memory needs
@@ -13,37 +13,27 @@
 
 extern crate alloc;
 
-// The whole public surface: the cached, linked compile a lattice runs
-// (`jit_cache`), the emitter a measurement harness drives directly (`emit`),
-// the tier this process emits for (`isa`) and the vector width it gives, why
-// a compile fails, and the digest the pipeline's identities and the byte
-// probes share.
+mod backend;
+mod error;
+// Select native host services separately from the portable browser compiler.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub mod emit;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub mod isa;
-// x86-64 and aarch64 are the architectures with emitters.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub mod jit_cache;
-pub use error::CompileError;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub use isa::jit_vector_bytes;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub use pipeline::legalize;
-/// The digest the byte probes print and `pixelflow-pipeline`'s content identities are built from; the definition lives in `pixelflow-ir`.
-pub use pixelflow_ir::key::fnv1a64;
-
-/// Byte width of the vector the JIT emits for on this host: 64 (AVX-512), 32
-/// (AVX2) or 16 (NEON). The register width of the backend [`isa::detect`]
-/// selects, and the one width in the workspace — `pixelflow-core` asks for it
-/// here rather than carrying a vector type of its own to assert against.
-#[must_use]
-pub fn jit_vector_bytes() -> usize {
-    emit::vector_bytes(isa::detect())
-}
-
-mod error;
-mod pass;
-mod pipeline;
-mod program;
-
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub mod metal;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod pass;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod pipeline;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod program;
 
 /// Device comparison entry point for the opt-in schedule benchmarks.
 #[cfg(all(feature = "metal", feature = "schedule-experiment"))]
@@ -61,5 +51,9 @@ pub mod metal_bench {
         Err("the Metal schedule benchmark requires macOS".into())
     }
 }
+
 pub mod web;
+
 mod wgsl;
+pub use error::CompileError;
+pub use pixelflow_ir::key::fnv1a64;
