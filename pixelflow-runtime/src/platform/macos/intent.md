@@ -63,7 +63,6 @@ clipboard, fullscreen), `handle_management` (`Create`, `Destroy`), `handle_os` (
   the starting `IoSurfaceMemory::live()` count.
 
 ## Behind
-- `objc.rs` is declared nowhere and compiled by nothing; `sys` and `cocoa` are the live pair.
 - `window.rs` and `platform.rs` call `sys::send` directly despite `cocoa.rs`'s header; no code
   asserts the main thread (`unsafe impl Send for MetalOps` rests on the `[main]` placement).
 - A failed `DisplayMgmt::Create` is `eprintln!`ed and no event reaches the engine; the

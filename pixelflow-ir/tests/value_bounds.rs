@@ -119,8 +119,12 @@ fn every_walker_takes_a_value_bound() {
     assert!(is_the_fixture(&rebuilt, root, &f), "rebuild_into");
 
     let kernel = Kernel::from_parts(a.clone(), f.outer);
-    let (parts, root) = kernel.parts();
-    assert!(is_the_fixture(parts, root, &f), "from_parts and parts");
+    let mut reopened = ExprArena::new();
+    let root = reopened.splice_term(kernel.term());
+    assert!(
+        is_the_fixture(&reopened, root, &f),
+        "from_parts and splice_term"
+    );
 
     // `fmt_expr`'s own spelling: the header with `_` for the child it stands
     // for, then the body, then the bound.
@@ -223,12 +227,9 @@ fn over_values_is_public() {
     let sum = Kernel::over_values(Monoid::SUM, &Kernel::constant(0.0), &count.kernel(), |i| {
         i.clone()
     });
-    let (arena, root) = sum.parts();
-    let ExprNode::Reduce { lo, hi, .. } = arena.node(root) else {
-        panic!("a fold, got {}", arena.display(root));
-    };
-    assert_eq!(lo, Bound::Lit(0));
-    assert!(matches!(hi, Bound::Value(_)));
+    let header = sum.root().fold_header();
+    assert_eq!(header.lo(), Bound::Lit(0));
+    assert!(matches!(header.hi(), Bound::Value(_)));
     assert_eq!(sum.uniforms(), [count.decl()]);
 }
 
@@ -250,8 +251,9 @@ fn legalize_guards_what_over_values_built() {
     let sum = Kernel::over_values(Monoid::SUM, &Kernel::constant(0.0), &count.kernel(), |i| {
         Kernel::x().mul(i)
     });
-    let (arena, root) = sum.parts();
-    let (legalized, root) = legalize_front(arena, root).expect("a kernel with no Dwrt");
+    let mut arena = ExprArena::new();
+    let root = arena.splice_term(sum.term());
+    let (legalized, root) = legalize_front(&arena, root).expect("a kernel with no Dwrt");
     let (legalized, root) = legalize_back(&legalized, root);
 
     let reachable = reachable(&legalized, root);

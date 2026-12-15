@@ -1,9 +1,6 @@
 //! Opt-in, synchronous Metal tabulation of scalar kernels on macOS.
 //! The grid covers either single samples or complete vertical runs within tiles.
-use crate::{
-    CompileError,
-    jit_cache::{self, Backend},
-};
+use crate::{CompileError, backend::Backend, jit_cache::Schedule};
 use pixelflow_ir::{ExprArena, ExprId, ExprNode, Kernel, LatticeShape, Lit, OpKind};
 use pixelflow_search::runtime::tiles::{PixelCost, TilePlan};
 use std::{
@@ -222,7 +219,7 @@ impl<T> Program<T> {
         if w == 0 || h == 0 || w.checked_mul(h).is_none() {
             return Err("invalid Metal grid for 32-bit output indices".into());
         }
-        let plan = jit_cache::plan(kernel, shape);
+        let plan = &kernel.link_signature().expanded;
         // Metal has 31 buffer slots. Output and uniforms occupy 0 and 1.
         if plan.buffers.len() > 29 {
             return Err("Metal supports up to 29 input tables".into());
