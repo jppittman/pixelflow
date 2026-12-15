@@ -245,6 +245,22 @@ pub fn optimize_runtime_arena(
         .map(Arc::new)
 }
 
+/// [`optimize_runtime_arena`] of a term: the term spliced into an arena of
+/// its own, then optimized (docs/compiler/2026-12-14-one-term-two-phases.md
+/// §2). The result is the same shape, an arena and its root.
+///
+/// # Errors
+///
+/// As [`optimize_runtime_arena`].
+pub fn optimize_runtime(
+    term: pixelflow_ir::Term<'_>,
+    shape: LatticeShape,
+) -> Result<Arc<(ExprArena, ExprId)>, OptimizationError> {
+    let mut arena = ExprArena::new();
+    let root = arena.splice_term(term);
+    optimize_runtime_arena(&arena, root, shape)
+}
+
 /// [`optimize_runtime_arena`] with the cache bypassed: a fresh saturation
 /// whatever this process has seen, for a measurement that must not report a
 /// cached answer as its own.

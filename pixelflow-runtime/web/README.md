@@ -10,8 +10,8 @@ shared Rust. The browser links a program at build time and uses its
 
 1. In the native example's `--web <directory>` path, call
    [`platform::export::scene`](../src/platform/export.rs) with the extent,
-   RGBA field and ordered uniforms. Call `export::cue` once for each optional
-   sound field. Use a different name for each field. Pass `..end` with a
+   RGBA field and ordered uniforms. For optional build-time sound fields, call
+   `export::cue` once per name. Pass `..end` with a
    `Duration` for finite support or `..` for a kernel with a proven X cycle. Unlimited cues
    require a whole number of samples per period at the device rate, up to
    2²⁴ samples. The device rejects an inexact period before playback.
@@ -32,11 +32,15 @@ shared Rust. The browser links a program at build time and uses its
 Create windows and bind their possible sounds before launch. Send a sound
 to a window to start it at the next device pull. Each window contributes
 one field to the mix. Presenting another sound replaces the previous one.
-Use `web_cue!(audio, "name")` for a sound with a dedicated trigger.
+Use the native `AudioScene::bind` or `add` API in the browser entry point.
+The Rust compiler optimizes each kernel and emits SIMD Wasm during startup.
+The browser compiles the modules before opening the device. The worklet
+links them once, then calls the selected function directly from Wasm.
+A program using the host exporter can still use `web_sound!` or `web_cue!`.
 
 ```rust
 let music = audio.window();
-let theme = web_sound!(audio, "theme");
+let theme = audio.bind(tune(), ..);
 music.present(theme)?;
 ```
 
@@ -91,6 +95,6 @@ tick, even when a fixed simulation step has yet to elapse.
 
 The current host supports one fixed-size surface with a width divisible by
 four, ASCII key presses, and table-free sound fields. The first input
-opens the audio device if the application imports any voices. See
+opens the audio device if the application binds or imports any sounds. See
 [Foldlight](../examples/foldlight/web/README.md) for native image comparisons,
 offline audio verification and concurrent startup checks.
