@@ -2,6 +2,9 @@
 use alloc::{vec, vec::Vec};
 use pixelflow_ir::{ExprArena, ExprId, ExprNode, Kernel, OpKind, variance::compute_arena_variance};
 
+// Allow for addressing, cache misses and guards in addition to the gather.
+const PLANE_COST: usize = 10 * OpKind::Gather.default_cost();
+
 /// A static two-dimensional expression read by the frame program.
 #[derive(Debug)]
 pub struct Candidate {
@@ -9,7 +12,7 @@ pub struct Candidate {
     id: ExprId,
     /// Outermost operation.
     pub op: OpKind,
-    /// Sum of default operator costs over distinct nodes.
+    /// Distinct operator cost up to independently profitable static inputs.
     pub cost: usize,
     /// Incoming operand edges in the shared graph.
     pub readers: usize,
@@ -81,6 +84,7 @@ impl<'a> Plan<'a> {
             }
         }
         let mut candidates = Vec::new();
+        let mut inputs = Vec::new();
         for (id, _) in arena.nodes() {
             let i = id.0 as usize;
             let v = spatial[i];
@@ -96,10 +100,15 @@ impl<'a> Plan<'a> {
             if op.is_bitwise_domain() {
                 continue;
             }
-            let cost = reachable(&arena, id, &[])
+            // In topological order a shared input can already be a useful
+            // plane. A cheap transform of it cannot save that work again.
+            let cost = reachable(&arena, id, &inputs)
                 .into_iter()
                 .map(|n| arena.kind(n).default_cost())
                 .sum();
+            if cost > PLANE_COST {
+                inputs.push(id);
+            }
             candidates.push(Candidate {
                 id,
                 op,
@@ -124,13 +133,11 @@ impl Plan<'_> {
     #[must_use]
     pub fn selected(&self, [w, h]: [u32; 2]) -> &[Candidate] {
         const EXACT_INDICES: u64 = 1 << 24;
-        const MARGIN: usize = 10;
         let area = u64::from(w) * u64::from(h);
         let none = &self.candidates[..0];
         if area == 0 || self.candidates.is_empty() {
             return none;
         }
-        let price = MARGIN * OpKind::Gather.default_cost();
         let mut best = 0;
         let mut count = 0;
         let mut cuts = Vec::new();
@@ -140,7 +147,7 @@ impl Plan<'_> {
             .map(|(id, _)| self.arena.kind(id).default_cost())
             .sum();
         for c in &self.candidates {
-            if c.cost <= price || cuts.len() as u64 >= EXACT_INDICES / area {
+            if c.cost <= PLANE_COST || cuts.len() as u64 >= EXACT_INDICES / area {
                 break;
             }
             cuts.push(c.id);
@@ -156,7 +163,7 @@ impl Plan<'_> {
                 .iter()
                 .map(|&id| self.arena.kind(id).default_cost())
                 .sum();
-            let saving = total.saturating_sub(remaining + price * cuts.len());
+            let saving = total.saturating_sub(remaining + PLANE_COST * cuts.len());
             if saving > best {
                 count = cuts.len();
                 best = saving;
@@ -291,6 +298,19 @@ mod tests {
                 .nodes()
                 .any(|(_, n)| matches!(n,ExprNode::Apply(k,..) if k==key))
         );
+    }
+
+    #[test]
+    fn blending_does_not_cache_a_second_plane_for_a_cheap_difference() {
+        let sky = expensive(Kernel::x().add(&Kernel::y()));
+        let coverage = Uniform::new(0.5).kernel();
+        let difference = Kernel::constant(1.).sub(&sky);
+        let blend = sky.add(&difference.mul(&coverage));
+        let plan = Plan::discover(&blend);
+        let [plane] = plan.selected([17, 3]) else {
+            panic!("only the shared background should be cached");
+        };
+        assert_eq!(plane.op, OpKind::Sin);
     }
 
     #[test]

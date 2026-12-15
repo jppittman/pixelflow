@@ -53,7 +53,8 @@
 //!
 //! ## Execution notes
 //!
-//! - **Targets**: x86-64 and aarch64 only. Rendering goes through the JIT,
+//! - **Targets**: portable domains and linked programs. Native x86-64 and
+//!   aarch64 rendering goes through the JIT,
 //!   with an optional Metal backend on macOS.
 //! - **Zero per-frame allocation**: a bound manifold binds buffers by
 //!   identity and a band collapse allocates nothing.
@@ -92,24 +93,9 @@ pub use pixelflow_ir::{Bits, Kernel, Monoid, Uniform};
 
 // Lattice types: the compiled object, what binding it produces, the domain,
 // and the buffer a collapse fills.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub use lattice::BilinearSampler;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))] // cfg-encapsulation: JIT trait
 pub use lattice::LatticeBackend;
-#[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: device export
-pub use lattice::Metal;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub use lattice::cell_grid::{
-    CELL_STRIDE, CellGridBuffers, CellGridFrame, CellGridKernels, CellGridMetrics, CellGridParams,
-    CellGridProgram, CellGridShape, CellGridSlots, GridCell,
-};
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub use lattice::manifold::{
-    ArityMismatch, BoundManifold, MAX_BOUND_BUFFERS, Manifold, PlaneRegion, UniformBlock,
-    UnknownUniform,
-};
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub use lattice::union::IndexRange;
+pub use lattice::exports::*;
 pub use lattice::{Cpu, DiscreteManifold, Lattice};
 
 // Macro plumbing, serde-`__private`-style: a `kernel!` expansion runs in the
@@ -129,17 +115,3 @@ pub use lattice::{Cpu, DiscreteManifold, Lattice};
 pub mod __macro {
     pub use pixelflow_ir as ir;
 }
-
-// No scalar fallback: the JIT (`Manifold::compile`, and therefore
-// `Lattice::bake`) exists only on x86-64 and aarch64, and there is no
-// interpreter render path. A target without a JIT could hold a lattice but
-// could not render anything, so it fails here, loudly, rather than silently
-// building something inert. Which x86-64 tier a process runs — AVX2+FMA, or
-// AVX-512 where the host has it — is the JIT's decision, made once at
-// startup from CPUID (`pixelflow_codegen::isa`); this crate carries no
-// vector type to agree or disagree with it.
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-compile_error!(
-    "pixelflow-core supports x86-64 and aarch64 only: rendering goes through \
-     the JIT, which has no other targets and no interpreter fallback"
-);

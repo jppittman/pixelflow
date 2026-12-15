@@ -244,6 +244,23 @@ fn literal<I: Ir>(term: &I, r: I::Ref) -> Option<Lit> {
     }
 }
 
+/// [`insert`] of a term: the term spliced into an arena of its own, then
+/// inserted (docs/compiler/2026-12-14-one-term-two-phases.md §2). The arena
+/// is the walk's and is dropped; the e-class is the graph's.
+///
+/// # Errors
+///
+/// As [`insert`].
+pub fn insert_term(
+    term: pixelflow_ir::Term<'_>,
+    egraph: &mut EGraph,
+    vocab: Vocabulary,
+) -> Result<EClassId, Declined> {
+    let mut arena = pixelflow_ir::ExprArena::new();
+    let root = arena.splice_term(term);
+    insert(&arena, root, egraph, vocab)
+}
+
 /// The classes [`insert`] makes from `root`, without making them — the size
 /// measure saturation budgets key on.
 ///

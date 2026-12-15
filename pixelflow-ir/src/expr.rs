@@ -5,11 +5,14 @@
 //! - **The Node Payload** (`ExprData`): pure payload (`Var`, `Const`, `Param`, `Buffer`, `Uniform`, `Op`). Zero edges, zero child indices.
 //! - **The Arena Shape / Environment**: pairs a `Rooted<ExprData>` with identity tables (`buffers`, `uniforms`).
 
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-use crate::arena::{Axis, BufferDecl, BufferId, RETIRED_COORD_AXES, UniformDecl, UniformId};
+use crate::arena::{
+    Axis, BufferDecl, BufferId, REDUCE_BINDER_BASE, RETIRED_COORD_AXES, UniformDecl, UniformId,
+};
 use crate::dag::{Builder, Dag, Id, Node, SideTable};
-use crate::fold::FoldHeader;
+use crate::fold::{FoldHeader, KnownRange};
 use crate::key::KernelKey;
 use crate::kind::OpKind;
 use crate::lit::Lit;
@@ -113,7 +116,6 @@ impl ExprData {
 pub(crate) trait ExprBuilderExt {
     fn push_var(&mut self, var: u8) -> Id;
     fn push_placeholder(&mut self, placeholder: u64) -> Id;
-    fn push_const(&mut self, val: f32) -> Id;
     fn push_lit(&mut self, lit: Lit) -> Id;
     fn push_param(&mut self, param: u8) -> Id;
     fn push_buffer(&mut self, buf: BufferId) -> Id;
@@ -134,11 +136,6 @@ impl ExprBuilderExt for Builder<ExprData> {
 
     fn push_placeholder(&mut self, placeholder: u64) -> Id {
         self.push_unique(ExprData::Placeholder(placeholder), &[])
-    }
-
-    #[inline]
-    fn push_const(&mut self, val: f32) -> Id {
-        self.push_lit(Lit::Real(val))
     }
 
     #[inline]
@@ -595,10 +592,30 @@ pub(crate) fn splice(
 // ────────────────────────────────────────── Inherent Node APIs ────────────────
 
 impl<'a> Node<'a, ExprData> {
-    /// Depth of the expression subtree rooted at `self`.
+    /// Depth of the expression subtree rooted at `self`: the most nodes on
+    /// one path from it to a leaf. Iterative, and once per node: a layout can
+    /// be a chain of thirty thousand operations.
     #[must_use]
     pub fn depth(self) -> usize {
-        1 + self.children().map(|c| c.depth()).max().unwrap_or(0)
+        let mut depth: BTreeMap<u32, usize> = BTreeMap::new();
+        let mut stack = alloc::vec![(self, false)];
+        while let Some((node, expanded)) = stack.pop() {
+            if depth.contains_key(&node.index()) {
+                continue;
+            }
+            if expanded {
+                let below = node.children().map(|c| depth[&c.index()]).max();
+                depth.insert(node.index(), 1 + below.unwrap_or(0));
+                continue;
+            }
+            stack.push((node, true));
+            stack.extend(
+                node.children()
+                    .filter(|c| !depth.contains_key(&c.index()))
+                    .map(|c| (c, false)),
+            );
+        }
+        depth[&self.index()]
     }
 
     /// Whether any node in `self`'s reachable subgraph is a `Var`.
@@ -614,6 +631,120 @@ impl<'a> Node<'a, ExprData> {
             ExprData::Const(Lit::Real(v)) => v.is_nan() || v.is_infinite(),
             _ => false,
         })
+    }
+
+    /// The header of this fold: its fold and how its bounds are held.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this node is not a `Reduce`: only a fold has a header.
+    #[must_use]
+    pub fn fold_header(self) -> FoldHeader {
+        let ExprData::Reduce(header) = *self else {
+            panic!(
+                "fold_header: {:?} is not a Reduce — only a fold has a header",
+                *self
+            );
+        };
+        header
+    }
+
+    /// This fold's range, when it is known: `Some` when both bounds are
+    /// literals, `None` when either is a value — the one reader of a fold's
+    /// range on a term ([`KnownRange::of`] is the definition it shares).
+    ///
+    /// # Panics
+    ///
+    /// Panics if this node is not a `Reduce`: only a fold has a range, and
+    /// asking another node for one is a caller that lost track of which node
+    /// it holds.
+    #[must_use]
+    pub fn known_range(self) -> Option<KnownRange> {
+        let ExprData::Reduce(header) = *self else {
+            panic!(
+                "known_range: {:?} is not a Reduce — only a fold has a range",
+                *self
+            );
+        };
+        header.known_range()
+    }
+
+    /// Whether anything this node reaches names a kernel by content — a
+    /// `Ref` or an `Apply` — which every pass that reads structure must
+    /// expand, refuse, or hold as a unit.
+    #[must_use]
+    pub fn names_a_kernel(self) -> bool {
+        self.descendants().any(|n| names_a_kernel(&n))
+    }
+
+    /// The lowest index this term reads that no fold within it binds — a
+    /// reduction binder's `Var`, or a placeholder's — or `None` when the term
+    /// is **closed**: every index it reads is bound by a `Reduce` around the
+    /// read, inside it.
+    ///
+    /// `Var`'s index space is three namespaces stacked in one integer —
+    /// coordinates, then the reserved retired axes, then reduction binders,
+    /// then a binder's under-construction placeholder. A coordinate is read,
+    /// never bound, and is not an index; everything from the first binder up
+    /// is one, and a term that reads one it does not bind means nothing on
+    /// its own: its value depends on a fold outside it. That is the question
+    /// a name ([`Kernel::by_ref`](crate::Kernel::by_ref)) and a kernel-typed
+    /// argument ([`ExprArena::admit`](crate::ExprArena::admit)) both ask.
+    ///
+    /// Scoped, not a scan: a binder read under the `Reduce` that binds it is
+    /// bound, and the same `Var` read outside it is free. A fold's bound is
+    /// read outside the fold's binding, so a binder its bound reads is free
+    /// in the fold (L4's shape). Reachable from this node, not every node of
+    /// its graph: a graph keeps what a rebuild replaced, and nothing
+    /// evaluates that.
+    #[must_use]
+    pub fn free_index(self) -> Option<u8> {
+        /// One bit per `Var` index a `u8` can name.
+        type Indices = [u128; 2];
+        fn bit(index: u8) -> Indices {
+            let mut indices = [0; 2];
+            indices[usize::from(index / 128)] = 1 << (index % 128);
+            indices
+        }
+        fn union([low, high]: Indices, [other_low, other_high]: Indices) -> Indices {
+            [low | other_low, high | other_high]
+        }
+        let reach = self.index() as usize + 1;
+        let mut reached = alloc::vec![false; reach];
+        let mut has_placeholder = false;
+        for n in self.descendants() {
+            reached[n.index() as usize] = true;
+            has_placeholder |= matches!(*n, ExprData::Placeholder(_));
+        }
+        // Children precede their parents in a graph, so one ascending pass
+        // sees every child's free indices before its parent asks for them.
+        let mut free: Vec<Indices> = alloc::vec![[0; 2]; reach];
+        let dag = self.dag();
+        for index in (0..reach).filter(|&index| reached[index]) {
+            let n = dag.get(index as u32);
+            let read = |c: Node<'_, ExprData>| free[c.index() as usize];
+            free[index] = match *n {
+                ExprData::Var(i) if i >= REDUCE_BINDER_BASE => bit(i),
+                ExprData::Reduce(header) => {
+                    // The body, then each value bound: a bound is outside its
+                    // fold's binding, so what it reads is free in the fold,
+                    // unmasked.
+                    let bound = bit(header.fold().binder().var());
+                    let mut kids = n.children();
+                    let [low, high] = read(kids.next().expect("a Reduce has its body"));
+                    kids.fold([low & !bound[0], high & !bound[1]], |acc, value| {
+                        union(acc, read(value))
+                    })
+                }
+                _ => n.children().fold([0; 2], |acc, c| union(acc, read(c))),
+            };
+        }
+        match free[self.index() as usize] {
+            [0, 0] if has_placeholder => Some(REDUCE_BINDER_BASE),
+            [0, 0] => None,
+            [0, high] => Some(128 + high.trailing_zeros() as u8),
+            [low, _] => Some(low.trailing_zeros() as u8),
+        }
     }
 
     /// Check if any retired coordinate axis (Z=2 or W=3) is referenced.
@@ -634,13 +765,24 @@ impl<'a> Node<'a, ExprData> {
     /// Structural equality between this subtree and `other`.
     #[must_use]
     pub fn subtree_eq(self, other: Node<'_, ExprData>) -> bool {
-        if *self != *other || self.child_count() != other.child_count() {
-            return false;
+        // Iterative: a layout can be a chain of thirty thousand operations.
+        let mut pairs = alloc::vec![(self, other)];
+        while let Some((a, b)) = pairs.pop() {
+            if *a != *b || a.child_count() != b.child_count() {
+                return false;
+            }
+            pairs.extend(a.children().zip(b.children()));
         }
-        self.children()
-            .zip(other.children())
-            .all(|(ca, cb)| ca.subtree_eq(cb))
+        true
     }
+}
+
+/// Whether a node names a kernel by content rather than containing it: the
+/// one definition both [`Node::names_a_kernel`] and
+/// [`ExprArena::names_a_kernel`](crate::ExprArena::names_a_kernel) ask of
+/// each node they scan.
+pub(crate) fn names_a_kernel(data: &ExprData) -> bool {
+    matches!(data, ExprData::Ref(_) | ExprData::Apply(_))
 }
 
 // ────────────────────────────────────────── Traversal Functions ───────────────
@@ -697,11 +839,25 @@ pub fn subtree_eq(a: Node<'_, ExprData>, b: Node<'_, ExprData>) -> bool {
 mod tests {
     use super::*;
 
+    /// What a term graph stores per node, in either phase, pinned as a byte
+    /// count: measured, not budgeted. `ExprData` is a `FoldHeader` packed
+    /// into the widest variant of its own. A change that still fits the
+    /// stored width fails here with a number. `ExprNode`, the arena's view,
+    /// is held by its tripwire and by nothing tighter.
+    #[test]
+    fn what_a_node_costs_is_measured_not_budgeted() {
+        assert_eq!(
+            core::mem::size_of::<ExprData>(),
+            16,
+            "ExprData: the FoldHeader's 16 bytes and no more; the tag fits its niches"
+        );
+    }
+
     #[test]
     fn builder_ext_and_traversals() {
         let mut b = Builder::new();
         let x = b.push_var(0);
-        let c = b.push_const(2.0);
+        let c = b.push_lit(Lit::Real(2.0));
         let mul = b.push_binary(OpKind::Mul, x, c);
         let add = b.push_binary(OpKind::Add, mul, x);
         let rooted = b.finish(&[add]);
@@ -718,13 +874,13 @@ mod tests {
     fn subtree_equality() {
         let mut b1 = Builder::new();
         let x1 = b1.push_var(0);
-        let c1 = b1.push_const(42.0);
+        let c1 = b1.push_lit(Lit::Real(42.0));
         let add1 = b1.push_binary(OpKind::Add, x1, c1);
         let r1 = b1.finish(&[add1]);
 
         let mut b2 = Builder::new();
         let x2 = b2.push_var(0);
-        let c2 = b2.push_const(42.0);
+        let c2 = b2.push_lit(Lit::Real(42.0));
         let add2 = b2.push_binary(OpKind::Add, x2, c2);
         let r2 = b2.finish(&[add2]);
 
@@ -735,7 +891,7 @@ mod tests {
     fn copy_and_substitute() {
         let mut b1 = Builder::new();
         let x = b1.push_var(0);
-        let c = b1.push_const(10.0);
+        let c = b1.push_lit(Lit::Real(10.0));
         let root1 = b1.push_binary(OpKind::Mul, x, c);
         let r1 = b1.finish(&[root1]);
 
