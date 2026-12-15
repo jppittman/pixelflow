@@ -702,10 +702,10 @@ impl Manifold {
     /// elements — which [`Manifold::check`] asserted for the slice it
     /// came from.
     unsafe fn collapse(&self, region: PlaneRegion, out: *mut f32, stride: usize) {
-        let lease = self.cache.as_ref().map(|c| c.lease(&self.uniforms, region));
-        let tables = lease
-            .as_ref()
-            .map_or_else(|| self.directory.bases(), |b| b.bases());
+        let tables = self.cache.as_ref().map_or_else(
+            || self.directory.bases(),
+            |c| c.bases(&self.uniforms, region),
+        );
         if let Some((tile, y0)) = self.pixel_band(region) {
             let [w, h] = tile.extent;
             let prefix = tile.axes.len();
