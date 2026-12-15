@@ -445,7 +445,8 @@ the entire optimization until a future pass can lower them first.
 
 Consider expensive two-dimensional scalar expressions feeding dynamic
 consumers, or the root of a static scalar field. Rank by distinct operator
-cost. Try prefixes of that ranking and count what actually disappears
+cost, stopping at static inputs that already justify their own plane.
+Try prefixes of that ranking and count what actually disappears
 from the residual DAG, charging ten times the default gather cost per
 plane as an experimental margin. Reject plans outside the buffer-slot
 or exact float-index budgets. The CPU builds one float atlas for the
