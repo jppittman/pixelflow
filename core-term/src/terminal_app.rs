@@ -15,6 +15,7 @@ use actor_scheduler::{
 use pixelflow_core::{CellGridMetrics, CellGridShape, GridCell};
 use pixelflow_graphics::render::cell_grid::CellGridView;
 use pixelflow_graphics::render::scene::{Scene, constant_platform_scene};
+use pixelflow_runtime::display::messages::{FrameTarget, Generation};
 
 /// Adapter to send PTY commands to TerminalApp actor.
 pub struct TerminalAppSender {
@@ -170,6 +171,7 @@ pub struct TerminalApp {
     density: f32,
     /// The actual render target in device pixels, separate from logical cell layout.
     frame_px: [u32; 2],
+    last_drawable: Generation,
 }
 
 /// Persistent packed cell buffer reused across incremental frames via
@@ -436,6 +438,7 @@ impl TerminalApp {
             background: None,
             has_presented: false,
             frame_px: [0, 0],
+            last_drawable: Generation::NONE,
             pressed_mouse_button: None,
             pty_actions: Vec::new(),
             clipboard_reads: VecDeque::new(),
@@ -500,6 +503,10 @@ impl TerminalApp {
     /// `None` means nothing has changed since the last frame and the engine
     /// should be answered with [`AppData::Skipped`] rather than a scene.
     pub fn build_scene(&mut self) -> Option<Scene> {
+        self.scene_for(self.last_drawable)
+    }
+
+    fn scene_for(&mut self, generation: Generation) -> Option<Scene> {
         let (dbg_r, dbg_g, dbg_b, dbg_a) = self.config.colors.background.to_f32_rgba();
 
         // Get terminal snapshot
@@ -563,7 +570,10 @@ impl TerminalApp {
             atlas_width: atlas.width() as u32,
             atlas_height: atlas.height() as u32,
         };
-        if nothing_drawn_changed && self.scene.matches(shape(&self.atlas), metrics, border) {
+        if generation == self.last_drawable
+            && nothing_drawn_changed
+            && self.scene.matches(shape(&self.atlas), metrics, border)
+        {
             return None;
         }
 
@@ -633,13 +643,37 @@ impl TerminalApp {
     /// [`AppData::Skipped`], which returns the vsync token without waking the
     /// coordinator. An idle terminal can skip repeated frames.
     fn send_frame(&mut self) {
-        // The scene kernel paints the default background outside the grid
-        // itself, so the frame is the scene — no outer clip/backdrop layer.
-        let data = match self.build_scene() {
-            Some(scene) => AppData::RenderSurface(scene),
-            None => AppData::Skipped,
+        let data = self
+            .build_scene()
+            .map_or(AppData::Skipped, AppData::RenderSurface);
+        self.deliver_frame(data);
+    }
+
+    fn answer_frame(&mut self, target: FrameTarget) {
+        let surface = target.surface;
+        let extent = [surface.frame_width, surface.frame_height];
+        // A newer layout control can overtake a queued data request.
+        if self.device_frame().is_some_and(|current| current != extent) {
+            self.deliver_frame(AppData::Skipped);
+            return;
+        }
+        self.frame_px = extent;
+        self.set_density(surface.scale);
+        let data = self
+            .scene_for(target.generation)
+            .map_or(AppData::Skipped, |scene| AppData::RenderFrame {
+                scene,
+                target,
+            });
+        self.deliver_frame(data);
+    }
+
+    fn deliver_frame(&mut self, data: AppData) {
+        let generation = match &data {
+            AppData::RenderFrame { target, .. } => Some(target.generation),
+            AppData::RenderSurface(_) => Some(self.last_drawable),
+            AppData::Skipped => None,
         };
-        let presented = matches!(data, AppData::RenderSurface(_));
         match self
             .engine_tx
             .send(Message::Data(EngineData::FromApp(data)))
@@ -647,7 +681,12 @@ impl TerminalApp {
             // Only a delivered scene counts: synchronized output holds "the
             // last frame", which must mean one that actually reached the
             // engine.
-            Ok(()) => self.has_presented |= presented,
+            Ok(()) => {
+                if let Some(generation) = generation {
+                    self.has_presented = true;
+                    self.last_drawable = generation;
+                }
+            }
             Err(e) => log::warn!("Failed to send frame to engine: {}", e),
         }
     }
@@ -656,9 +695,8 @@ impl TerminalApp {
 impl Actor<TerminalData, EngineEventControl, EngineEventManagement> for TerminalApp {
     fn handle_data(&mut self, data: TerminalData) -> HandlerResult {
         match data {
-            TerminalData::Engine(EngineEventData::RequestFrame { .. }) => {
-                // Engine is requesting a frame - build and send it
-                self.send_frame();
+            TerminalData::Engine(EngineEventData::RequestFrame { target, .. }) => {
+                self.answer_frame(target);
             }
             TerminalData::Pty(mut batch) => {
                 // Drawing is left to the next vsync frame request; only the
@@ -725,8 +763,7 @@ impl Actor<TerminalData, EngineEventControl, EngineEventManagement> for Terminal
                     self.perform(action);
                 }
 
-                // Request a redraw after resize
-                self.send_frame();
+                // PTY layout is ordered. Scene compilation waits for display demand.
             }
             EngineEventControl::CloseRequested => {
                 // The engine is already running its shutdown cascade (vsync,
@@ -1262,6 +1299,18 @@ mod tests {
                 key_tx
                     .send(Message::Data(TerminalData::Engine(
                         EngineEventData::RequestFrame {
+                            target: pixelflow_runtime::display::messages::FrameTarget {
+                                surface: pixelflow_runtime::display::messages::Surface {
+                                    id: pixelflow_runtime::display::messages::WindowId::PRIMARY,
+                                    width_px: 800,
+                                    height_px: 600,
+                                    frame_width: 800,
+                                    frame_height: 600,
+                                    scale: 1.,
+                                },
+                                generation: pixelflow_runtime::display::messages::Generation::NONE
+                                    .next(),
+                            },
                             timestamp: now,
                             target_timestamp: now + interval,
                             refresh_interval: interval,
@@ -1350,7 +1399,10 @@ mod tests {
         > for EngineProbe
     {
         fn handle_data(&mut self, msg: EngineData) -> HandlerResult {
-            if let EngineData::FromApp(AppData::RenderSurface(scene)) = msg {
+            if let EngineData::FromApp(
+                AppData::RenderSurface(scene) | AppData::RenderFrame { scene, .. },
+            ) = msg
+            {
                 self.scenes.push(scene);
             }
             Ok(())
@@ -1385,13 +1437,47 @@ mod tests {
         }
     }
 
-    fn request_frame() -> TerminalData {
+    fn request_frame([w, h]: [u32; 2]) -> TerminalData {
         let now = std::time::Instant::now();
         TerminalData::Engine(EngineEventData::RequestFrame {
+            target: pixelflow_runtime::display::messages::FrameTarget {
+                surface: pixelflow_runtime::display::messages::Surface {
+                    id: pixelflow_runtime::display::messages::WindowId::PRIMARY,
+                    width_px: w,
+                    height_px: h,
+                    frame_width: w,
+                    frame_height: h,
+                    scale: 1.,
+                },
+                generation: pixelflow_runtime::display::messages::Generation::NONE.next(),
+            },
             timestamp: now,
             target_timestamp: now,
             refresh_interval: std::time::Duration::from_millis(16),
         })
+    }
+
+    #[test]
+    fn resize_burst_defers_the_scene_until_a_matching_request() {
+        let (mut app, _writer, _tx, mut engine) = create_test_app();
+        for w in [700, 720, 750] {
+            app.handle_control(EngineEventControl::Resized {
+                id: WindowId(0),
+                width_px: w,
+                height_px: 480,
+                frame_extent: [w, 480],
+            })
+            .expect("resize");
+        }
+        let mut probe = EngineProbe::default();
+        app.handle_data(request_frame([700, 480]))
+            .expect("obsolete request");
+        drain_engine(&mut engine, &mut probe);
+        assert!(probe.scenes.is_empty());
+        app.handle_data(request_frame([750, 480]))
+            .expect("latest request");
+        drain_engine(&mut engine, &mut probe);
+        assert_eq!(probe.scenes.len(), 1);
     }
 
     #[test]
@@ -1410,7 +1496,8 @@ mod tests {
         // cell-grid scene the app sends the engine must rasterize to that
         // color. Drive it through the actor's real entry point — a
         // RequestFrame data message — rather than the private scene-builder.
-        app.handle_data(request_frame()).expect("request frame");
+        app.handle_data(request_frame([800, 600]))
+            .expect("request frame");
         let mut probe = EngineProbe::default();
         drain_engine(&mut engine_scheduler, &mut probe);
         let scene = probe.scenes.pop().expect("app sent a frame");
@@ -1435,7 +1522,7 @@ mod tests {
             frame_extent: [500, 320],
         };
         app.handle_control(resize).expect("resize");
-        app.handle_data(request_frame())
+        app.handle_data(request_frame([500, 320]))
             .expect("request frame after resize");
         let mut probe = EngineProbe::default();
         drain_engine(&mut engine_scheduler, &mut probe);
@@ -1673,7 +1760,8 @@ mod tests {
 
         // The cell buffer is sized to the zoomed grid; a program still
         // compiled for the old one would panic binding it.
-        app.handle_data(request_frame()).expect("frame after zoom");
+        app.handle_data(request_frame([800, 480]))
+            .expect("frame after zoom");
         let mut engine_probe = EngineProbe::default();
         drain_engine(&mut engine, &mut engine_probe);
         assert!(!engine_probe.scenes.is_empty(), "a zoomed frame was drawn");
@@ -1888,7 +1976,7 @@ mod tests {
         };
         inc.handle_control(resize.clone()).expect("inc resize");
         full.handle_control(resize).expect("full resize");
-        // Clear any scenes already built inside handle_control::send_frame and compare next dirty edit.
+        // Compare the next dirty edit against the resized grid.
         inc.handle_data(pty(b" after resize")).expect("inc pty");
         full.handle_data(pty(b" after resize")).expect("full pty");
         assert_incremental_matches_full(&mut inc, &mut full, "after resize");

@@ -55,7 +55,6 @@ use crate::emit::CompiledKernel;
 use crate::error::CompileError;
 use pixelflow_ir::LatticeShape;
 use pixelflow_ir::arena::{BufferDecl, UniformDecl};
-use pixelflow_ir::key::{Canonical, canonical};
 
 struct CpuEntry {
     rows: Arc<CompiledKernel>,
@@ -179,38 +178,15 @@ pub(crate) struct Plan {
 }
 
 pub(crate) fn plan(kernel: &Kernel, shape: LatticeShape) -> Plan {
-    let (arena, root) = kernel.parts();
-    // The link tables, and the key, are read off the kernel with every
-    // reference expanded. A `Ref` is a leaf whose body — and whose buffer and
-    // uniform declarations — are not in this arena, so a key taken off the
-    // arena alone would name a kernel other than the one that gets emitted,
-    // and the link handed back would be missing every slot the referent
-    // reads. Slot order is ABI, and a unit's uniforms are slots.
-    //
-    // Guarded rather than called unconditionally: the pass's own identity
-    // path still clones the arena, and this runs on every compile including
-    // the cache hits.
-    let holds_a_ref = arena.names_a_kernel();
-    let expanded = holds_a_ref.then(|| pixelflow_ir::passes::expand_refs_owned(arena, root));
-    let (linked_arena, linked_root) = match &expanded {
-        Some((linked, linked_root)) => (linked, *linked_root),
-        None => (arena, root),
-    };
-    let Canonical {
-        key: expanded_key,
-        buffers,
-        uniforms,
-    } = canonical(linked_arena, linked_root);
-
-    let key = CacheKey {
-        expanded: expanded_key,
-        shape,
-        as_written: holds_a_ref.then(|| pixelflow_ir::key::composition_key(arena, root)),
-    };
+    let signature = kernel.link_signature();
     Plan {
-        buffers,
-        uniforms,
-        key,
+        buffers: signature.expanded.buffers.clone(),
+        uniforms: signature.expanded.uniforms.clone(),
+        key: CacheKey {
+            expanded: signature.expanded.key.clone(),
+            shape,
+            as_written: signature.composition.clone(),
+        },
     }
 }
 
@@ -352,6 +328,7 @@ mod tests {
     use pixelflow_ir::Kernel;
     use pixelflow_ir::arena::{BufferIdentity, ExprArena, UniformIdentity};
     use pixelflow_ir::fold::{Binder, Bound, Fold, Monoid};
+    use pixelflow_ir::key::{Canonical, canonical};
     use pixelflow_ir::kind::OpKind;
 
     const TEST_SHAPE: LatticeShape = LatticeShape::new([64, 64]);

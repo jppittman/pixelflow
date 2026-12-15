@@ -33,3 +33,15 @@ pub type ActivePlatform = crate::display::platform::PlatformActor<macos::MetalOp
 
 #[cfg(target_os = "linux")]
 pub type ActivePlatform = crate::display::platform::PlatformActor<linux::LinuxOps>;
+
+#[cfg(target_os = "wasi")]
+pub mod web;
+#[cfg(target_os = "wasi")]
+pub use web::PlatformMemory;
+#[cfg(target_os = "wasi")]
+pub type ActivePlatform = crate::display::platform::PlatformActor<web::WebOps>;
+
+pub(crate) mod support;
+
+#[cfg(not(target_os = "wasi"))]
+pub mod export;

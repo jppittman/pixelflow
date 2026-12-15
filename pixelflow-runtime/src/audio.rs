@@ -1,123 +1,298 @@
-//! Finite sound fields sampled on the output device's clock.
-//! X is elapsed time in seconds. A cue starts a fresh traversal at the next
+//! Finite and periodic sound fields sampled on the output device's clock.
+//! X is elapsed time in seconds. Each window replaces its field at the next
 //! block boundary. Video frame requests never advance the audio clock.
 //!
 //! Pass the scene to `EngineTroupe::play_with_audio` with the `audio` feature
 //! enabled, or use [AudioScene::prepare] for offline rendering. Native Linux
 //! builds with audio require ALSA development headers.
+//!
+//! Bind sounds and create windows before preparing the device. A window
+//! accepts any sound from this scene, including the universal zero field.
+//!
+//! ```
+//! use pixelflow_core::Kernel;
+//! use pixelflow_runtime::audio::{AudioScene, Sound};
+//! let mut scene = AudioScene::default();
+//! let window = scene.window();
+//! let field = scene.bind(Kernel::x().periodic_x(0.5), ..);
+//! let mut target = scene.prepare(8.try_into().unwrap());
+//! window.present(field).unwrap();
+//! let mut output = [0.; 2];
+//! target.render(&mut output);
+//! assert_eq!(output, [0., 0.125]);
+//! window.present(Sound::ZERO).unwrap();
+//! target.render(&mut output);
+//! assert_eq!(output, [0., 0.]);
+//! ```
 
-use actor_scheduler::HandlerError;
-use actor_scheduler::spsc::{SpscReceiver, SpscSender, TryRecvError, spsc_channel};
-use pixelflow_core::lattice::manifold::PreparedLine;
-use pixelflow_core::{Kernel, Lattice};
-use std::num::NonZeroU32;
-use std::time::Duration;
+use actor_scheduler::spsc::{SpscReceiver, SpscSender, spsc_channel};
+use actor_scheduler::{HandlerError, mealy::PortTarget, spsc::TrySendError};
+pub mod backend;
+mod domain;
+mod management;
+use backend::Field;
+pub use domain::AudioDomain;
+use domain::SampleDomain;
+pub(crate) use management::AudioWindows;
+pub use management::{AudioManagement, WindowError, WindowGrant, WindowLease};
+use std::num::{NonZeroU32, NonZeroUsize};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-#[cfg(feature = "audio")]
-mod device;
+trait SoundField {
+    type Line: SampleLine;
+    fn prepare(self, rate: NonZeroU32) -> (Self::Line, Option<usize>);
+}
 
-const PENDING_STARTS: usize = 16;
-const ROW_SAMPLES: usize = 32;
+trait SampleLine {
+    fn collapse_into(&mut self, offset: usize, samples: &mut [f32]);
+}
+
+const PENDING_PRESENTATIONS: usize = 16;
 const MIX_SAMPLES: usize = 256;
 
-/// The application end of one monophonic voice. Separate voices can overlap.
-pub struct Cue(SpscSender<()>);
+/// A bound field in one audio scene. The driver owns its prepared storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sound(Option<(NonZeroUsize, usize)>);
 
+impl Sound {
+    /// The constant zero field. Valid on every window, with no traversal.
+    pub const ZERO: Self = Self(None);
+}
+
+/// Single-producer destination for ordered replacements on the device clock.
+pub struct AudioWindow {
+    scene: NonZeroUsize,
+    tx: SpscSender<Presentation>,
+    generation: Arc<AtomicUsize>,
+}
+
+struct Presentation {
+    sound: Sound,
+    generation: usize,
+}
+
+impl PortTarget<Sound> for AudioWindow {
+    fn try_deliver(&self, sound: Sound) -> Result<(), TrySendError<Sound>> {
+        assert!(
+            sound.0.is_none_or(|(scene, _)| scene == self.scene),
+            "sound belongs to a different audio scene"
+        );
+        let presentation = Presentation {
+            sound,
+            generation: self.generation.load(Ordering::Relaxed),
+        };
+        self.tx.try_send(presentation).map_err(|err| match err {
+            TrySendError::Full(p) => TrySendError::Full(p.sound),
+            TrySendError::Disconnected(p) => TrySendError::Disconnected(p.sound),
+        })
+    }
+}
+
+impl AudioWindow {
+    fn retire(&self) {
+        self.generation
+            .try_update(Ordering::Release, Ordering::Relaxed, |n| n.checked_add(1))
+            .expect("audio generation overflow");
+    }
+
+    /// Replace this window at the next device pull. Presenting the same
+    /// sound restarts it. Present [Sound::ZERO] to stop without closing.
+    /// The last sound queued before a pull wins.
+    ///
+    /// # Errors
+    /// Returns an error when the inbox is full or the device has gone away.
+    ///
+    /// # Panics
+    /// Panics if a nonzero sound belongs to another scene.
+    pub fn present(&self, sound: Sound) -> Result<(), HandlerError> {
+        self.try_deliver(sound)
+            .map_err(|e| HandlerError::new(format!("audio presentation: {e:?}")))
+    }
+}
+
+/// A sound paired with its own window for repeated triggers.
+pub struct Cue {
+    window: AudioWindow,
+    sound: Sound,
+}
 impl Cue {
-    /// Start or restart this voice. Starts at the same sample are equivalent.
+    /// Start or restart this sound.
     pub fn play(&self) -> Result<(), HandlerError> {
-        self.0
-            .try_send(())
-            .map_err(|e| HandlerError::new(format!("audio cue: {e:?}")))
+        self.window.present(self.sound)
     }
 }
 
 struct Source {
-    field: Kernel,
-    duration: Duration,
-    starts: SpscReceiver<()>,
+    field: Field,
+    domain: AudioDomain,
 }
 
-/// A collection of independently triggered, initially silent mono fields.
-#[derive(Default)]
-pub struct AudioScene(Vec<Source>);
+/// Sounds are prepared once and may be presented on independent windows.
+pub struct AudioScene {
+    id: NonZeroUsize,
+    sources: Vec<Source>,
+    windows: Vec<Window>,
+}
+
+impl Default for AudioScene {
+    fn default() -> Self {
+        // Never recycle an index while an application may still hold a sound.
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        let id = NEXT
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .expect("audio scene identifiers exhausted");
+        Self {
+            id: NonZeroUsize::new(id).expect("zero audio scene identifier"),
+            sources: Vec::new(),
+            windows: Vec::new(),
+        }
+    }
+}
 
 impl AudioScene {
-    /// Register a field on `[0, duration)`. Its Y coordinate is zero.
-    #[must_use = "keep the cue to trigger this sound"]
-    pub fn add(&mut self, field: Kernel, duration: Duration) -> Cue {
-        assert!(!duration.is_zero(), "audio field needs positive duration");
-        let (tx, starts) = spsc_channel(PENDING_STARTS);
-        self.0.push(Source {
-            field,
-            duration,
-            starts,
-        });
-        Cue(tx)
-    }
-
-    /// Compile each field at the device rate. A field is sampled only when
-    /// the requested interval intersects its active duration.
-    ///
-    /// # Panics
-    /// If a field exceeds 2²⁴ samples or its kernel cannot be prepared.
+    /// Create an initially silent window. Its last presentation survives
+    /// a dropped sender, just as a triggered cue can finish after app exit.
     #[must_use]
-    pub fn prepare(self, sample_rate: NonZeroU32) -> AudioTarget {
-        let rate = sample_rate.get();
-        let seconds = Kernel::x().mul(&Kernel::constant(1.0 / rate as f32));
-        let voices = self
-            .0
-            .into_iter()
-            .map(|source| {
-                let count = (source.duration.as_nanos() * u128::from(rate)).div_ceil(1_000_000_000);
-                assert!(
-                    count <= 1 << f32::MANTISSA_DIGITS,
-                    "audio field exceeds exact sample index range"
-                );
-                let waveform = source.field.at(&seconds, Kernel::constant(0.0));
-                let field = Lattice::index(ROW_SAMPLES)
-                    .compile(&waveform)
-                    .bind(&[])
-                    .prepare_line();
-                Voice {
-                    field,
-                    duration: count as usize,
-                    started: None,
-                    starts: source.starts,
-                }
-            })
-            .collect();
-        AudioTarget { voices, cursor: 0 }
-    }
-}
-
-struct Voice {
-    field: PreparedLine,
-    duration: usize,
-    started: Option<u64>,
-    starts: SpscReceiver<()>,
-}
-
-impl Voice {
-    fn accept_starts(&mut self, cursor: u64) {
-        // Bound callback work even if the producer continuously posts starts.
-        for _ in 0..PENDING_STARTS {
-            match self.starts.try_recv() {
-                Ok(()) => self.started = Some(cursor),
-                // A dropped producer leaves its last sound free to finish.
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
-            }
+    pub fn window(&mut self) -> AudioWindow {
+        let (tx, inbox) = spsc_channel(PENDING_PRESENTATIONS);
+        let generation = Arc::new(AtomicUsize::new(0));
+        self.windows.push(Window {
+            inbox,
+            current: None,
+            generation: generation.clone(),
+            observed: 0,
+        });
+        AudioWindow {
+            scene: self.id,
+            tx,
+            generation,
         }
     }
 
-    fn mix_into(&mut self, cursor: u64, mix: &mut [f32]) {
-        let Some(start) = self.started else { return };
-        // Keep the device clock integral. Only the local index enters the field.
-        let offset = usize::try_from(cursor - start).expect("active voice exceeds index range");
-        let count = mix.len().min(self.duration - offset);
+    fn register(&mut self, field: Option<Field>, domain: AudioDomain) -> Sound {
+        assert!(
+            !matches!(domain,AudioDomain::Until(range) if range.end.is_zero()),
+            "audio field needs positive duration"
+        );
+        let Some(field) = field else {
+            return Sound::ZERO;
+        };
+        let index = self.sources.len();
+        self.sources.push(Source { field, domain });
+        Sound(Some((self.id, index)))
+    }
+
+    /// Bind a field and dedicate a window to it.
+    #[must_use = "keep the cue to trigger this sound"]
+    pub fn add(&mut self, field: Field, domain: impl Into<AudioDomain>) -> Cue {
+        let sound = self.bind(field, domain);
+        Cue {
+            window: self.window(),
+            sound,
+        }
+    }
+
+    /// Compile at the device rate. The lattice may tabulate a proven cycle.
+    ///
+    /// # Panics
+    /// If a nonperiodic field exceeds 2²⁴ samples or a kernel cannot be prepared.
+    #[must_use]
+    pub fn prepare(self, sample_rate: NonZeroU32) -> AudioTarget {
+        let sounds = self
+            .sources
+            .into_iter()
+            .map(|source| {
+                let (field, period) = source.field.prepare(sample_rate);
+                Prepared {
+                    field,
+                    domain: source.domain.sample(sample_rate, period),
+                }
+            })
+            .collect();
+        AudioTarget {
+            sounds,
+            windows: self.windows,
+            cursor: 0,
+        }
+    }
+}
+
+struct Prepared {
+    field: <Field as SoundField>::Line,
+    domain: SampleDomain,
+}
+
+struct Playback {
+    index: usize,
+    origin: u64,
+}
+
+struct Window {
+    inbox: SpscReceiver<Presentation>,
+    generation: Arc<AtomicUsize>,
+    observed: usize,
+    current: Option<Playback>,
+}
+
+impl Window {
+    fn accept(&mut self, cursor: u64) {
+        // Snapshot the prefix once. A concurrent producer cannot extend this pull.
+        let count = self.inbox.len();
+        // Read the generation after the queue tail. If a new lease has
+        // published, its creation necessarily precedes this observation.
+        let generation = self.generation.load(Ordering::Acquire);
+        if self.observed != generation {
+            self.current = None;
+            self.observed = generation;
+        }
+        for _ in 0..count {
+            let presentation = self
+                .inbox
+                .try_recv()
+                .expect("single consumer lost an audio presentation");
+            if presentation.generation != generation {
+                continue;
+            }
+            self.current = presentation.sound.0.map(|(_, index)| Playback {
+                index,
+                origin: cursor,
+            });
+        }
+    }
+
+    fn mix_into(&mut self, sounds: &mut [Prepared], cursor: u64, mix: &mut [f32]) {
+        let Some(Playback { index, origin }) = self.current else {
+            return;
+        };
+        let sound = &mut sounds[index];
+        let offset = cursor - origin;
+        let range = sound.domain.restrict(offset, mix.len());
+        let finished = range.end == sound.domain.support.end;
+        sound.mix_into(range, mix);
+        if finished {
+            self.current = None;
+        }
+    }
+}
+
+impl Prepared {
+    fn mix_into(&mut self, range: std::ops::Range<u64>, mix: &mut [f32]) {
         let mut scratch = [0.; MIX_SAMPLES];
-        let samples = &mut scratch[..count];
-        self.field.collapse_into(offset, samples);
+        let samples = &mut scratch[..(range.end - range.start) as usize];
+        let mut x = (range.start % self.domain.extent as u64) as usize;
+        let mut remaining = &mut samples[..];
+        while !remaining.is_empty() {
+            let available = remaining.len().min(self.domain.extent - x);
+            let width = 1usize << available.ilog2();
+            let (out, rest) = remaining.split_at_mut(width);
+            self.field.collapse_into(x, out);
+            remaining = rest;
+            x += width;
+            if self.domain.extent == x {
+                x = 0;
+            }
+        }
         for (dst, &sample) in mix.iter_mut().zip(samples.iter()) {
             assert!(
                 (-1.0..=1.0).contains(&sample),
@@ -125,15 +300,13 @@ impl Voice {
             );
             *dst += sample;
         }
-        if offset + count == self.duration {
-            self.started = None;
-        }
     }
 }
 
 /// A prepared audio scene, pulled by a device or offline renderer.
 pub struct AudioTarget {
-    voices: Vec<Voice>,
+    sounds: Vec<Prepared>,
+    windows: Vec<Window>,
     cursor: u64,
 }
 
@@ -162,15 +335,15 @@ impl AudioTarget {
         if output.is_empty() {
             return;
         }
-        for voice in &mut self.voices {
-            voice.accept_starts(self.cursor);
+        for window in &mut self.windows {
+            window.accept(self.cursor);
         }
         // Scratch capacity bounds memory, never the request or the cue boundary.
         for block in output.chunks_mut(MIX_SAMPLES * channels) {
             let mut scratch = [0.; MIX_SAMPLES];
             let mix = &mut scratch[..block.len() / channels];
-            for voice in &mut self.voices {
-                voice.mix_into(self.cursor, mix);
+            for window in &mut self.windows {
+                window.mix_into(&mut self.sounds, self.cursor, mix);
             }
             for (frame, &sample) in block.chunks_exact_mut(channels).zip(mix.iter()) {
                 frame.fill(convert(sample.clamp(-1.0, 1.0)));
@@ -180,84 +353,5 @@ impl AudioTarget {
                 .checked_add(mix.len() as u64)
                 .expect("audio clock overflow");
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn seconds_cross_block_boundaries_and_a_closed_producer_finishes() {
-        let mut scene = AudioScene::default();
-        let cue = scene.add(Kernel::x(), Duration::from_millis(501));
-        let mut target = scene.prepare(8.try_into().unwrap());
-        cue.play().unwrap();
-        drop(cue);
-        let mut samples = [0.; 7];
-        for part in samples.chunks_mut(3) {
-            target.render(part);
-        }
-        assert_eq!(samples, [0., 0.125, 0.25, 0.375, 0.5, 0., 0.]);
-    }
-
-    #[test]
-    fn a_pull_only_evaluates_the_requested_time_interval() {
-        let mut scene = AudioScene::default();
-        // Values beyond one second exceed the amplitude contract. Neither
-        // preparation nor an early request may evaluate and validate them.
-        let cue = scene.add(Kernel::x(), Duration::from_secs(2));
-        let mut target = scene.prepare(512.try_into().unwrap());
-        let mut block = [1.; 513];
-        target.render(&mut block);
-        assert_eq!(block, [0.; 513]);
-        cue.play().unwrap();
-        target.render(&mut []);
-        target.render(&mut block[..127]);
-        target.render(&mut block[127..]);
-        assert_eq!(target.cursor(), 1026);
-        for (i, sample) in block.into_iter().enumerate() {
-            assert_eq!(sample, i as f32 / 512.);
-        }
-    }
-
-    #[test]
-    #[should_panic(expected = "audio field outside")]
-    fn invalid_amplitude_is_reported_on_the_pull_that_reaches_it() {
-        let mut scene = AudioScene::default();
-        let cue = scene.add(Kernel::x(), Duration::from_secs(2));
-        let mut target = scene.prepare(4.try_into().unwrap());
-        cue.play().unwrap();
-        target.render(&mut [0.; 5]);
-        target.render(&mut [0.; 1]);
-    }
-
-    #[test]
-    fn mixes_and_restarts_at_block_boundaries_in_stereo() {
-        let mut scene = AudioScene::default();
-        let a = scene.add(Kernel::constant(0.75), Duration::from_secs(1));
-        let b = scene.add(Kernel::constant(0.5), Duration::from_secs(1));
-        let mut target = scene.prepare(2.try_into().unwrap());
-        a.play().unwrap();
-        b.play().unwrap();
-        let mut frame = [0.; 2];
-        target.render_frames(&mut frame, 2, |v| v);
-        assert_eq!(frame, [1., 1.]);
-        b.play().unwrap();
-        let mut output = [0.; 6];
-        target.render_frames(&mut output, 2, |v| v);
-        assert_eq!(output, [1., 1., 0.5, 0.5, 0., 0.]);
-        drop(target);
-        assert!(b.play().is_err());
-    }
-
-    #[test]
-    fn queue_overflow_is_reported() {
-        let mut scene = AudioScene::default();
-        let cue = scene.add(Kernel::constant(0.), Duration::from_secs(1));
-        for _ in 0..PENDING_STARTS {
-            cue.play().unwrap();
-        }
-        assert!(cue.play().is_err());
     }
 }

@@ -76,7 +76,8 @@ struct ActorSpec {
 /// - `pub struct Troupe { ... }` - owns schedulers
 /// - `impl Troupe`:
 ///   - `pub fn new() -> Self` - creates channels, builds directory
-///   - `pub fn exposed(&self) -> ExposedHandles` - clones exposed handles
+///   - `pub fn exposed(&mut self) -> ExposedHandles` - registers new producers
+///   - `launch(self, workers)` - starts workers and returns the main scheduler and actor
 ///   - `pub fn play(self) -> Result<()>` - runs scoped threads
 /// - `pub fn run() -> Result<()>` - convenience function (new + play)
 #[proc_macro]
@@ -309,15 +310,10 @@ pub fn troupe(input: TokenStream) -> TokenStream {
         .collect::<Vec<_>>()
         .join("\n");
 
-    // Generate spawns for non-main actors in play()
+    // Seal the same topology for both scoped and externally driven execution.
     let build_schedulers: String = actors
         .iter()
-        .map(|a| {
-            format!(
-                "let mut {name}_s = self.{name}_builder.build();",
-                name = a.name
-            )
-        })
+        .map(|a| format!("let {name}_s = self.{name}_builder.build();", name = a.name))
         .collect::<Vec<_>>()
         .join("\n");
 
@@ -334,9 +330,10 @@ pub fn troupe(input: TokenStream) -> TokenStream {
             let (name, ty) = (&a.name, &a.ty);
             format!(
                 r#"
-                s.spawn(move || {{
+                ::actor_scheduler::WorkerSpawner::spawn(&workers, move || {{
                     let mut actor = <{ty} as ::actor_scheduler::TroupeActor<Directory>>::new({name}_dir);
-                    {name}_s.run(&mut actor);
+                    let mut scheduler = {name}_s;
+                    scheduler.run(&mut actor);
                 }});
                 "#
             )
@@ -344,16 +341,9 @@ pub fn troupe(input: TokenStream) -> TokenStream {
         .collect::<Vec<_>>()
         .join("\n");
 
-    // Generate main actor run
+    // The main actor stays with the caller.
     let main = actors.iter().find(|a| a.is_main).unwrap();
     let (main_name, main_ty) = (&main.name, &main.ty);
-    let main_run = format!(
-        r#"
-        let mut actor = <{main_ty} as ::actor_scheduler::TroupeActor<Directory>>::new({main_name}_dir);
-        {main_name}_s.run(&mut actor);
-        "#
-    );
-
     // Generate shutdown method - sends in reverse declaration order (last started = first stopped)
     let shutdown_impl = actors
         .iter()
@@ -404,8 +394,8 @@ pub fn troupe(input: TokenStream) -> TokenStream {
 
         /// Troupe manages actor group lifecycle.
         ///
-        /// Stores [`ActorBuilder`]s until `play()` so that `exposed()` can
-        /// register additional producers. Builders are consumed by `play()`
+        /// Stores [`ActorBuilder`]s until `launch()` so that `exposed()` can
+        /// register additional producers. Builders are consumed by `launch()`
         /// which seals the registries and spawns the actor threads.
         pub struct Troupe {{
             {builder_fields}
@@ -449,27 +439,31 @@ pub fn troupe(input: TokenStream) -> TokenStream {
             /// Create exposed handles by adding new SPSC producers.
             ///
             /// Each call creates a fresh set of handles with dedicated channels.
-            /// Must be called before `play()` (which consumes the builders).
+            /// Must be called before `launch()` or `play()` consumes the builders.
             pub fn exposed(&mut self) -> ExposedHandles {{
                 ExposedHandles {{
                     {exposed_add_producer}
                 }}
             }}
 
-            /// Run the troupe. Builds schedulers (sealing all producers),
-            /// spawns threads for non-main actors, runs main actor on calling thread.
-            pub fn play(self) -> ::std::result::Result<(), ::std::boxed::Box<dyn ::std::error::Error + Send + Sync>> {{
-                // Build schedulers — seals the builders, no more producers
+            /// Seal the directories, start each worker, and return the main
+            /// scheduler and actor to the calling execution environment.
+            #[must_use]
+            pub fn launch(self, workers: impl ::actor_scheduler::WorkerSpawner)
+                -> (::actor_scheduler::SchedulerFor<{main_ty}>, {main_ty})
+            {{
                 {build_schedulers}
-
-                // Move per-actor directories out of self
                 {move_dirs}
+                {spawns}
+                let actor = <{main_ty} as ::actor_scheduler::TroupeActor<Directory>>::new({main_name}_dir);
+                ({main_name}_s, actor)
+            }}
 
-                ::std::thread::scope(|s| {{
-                    {spawns}
-
-                    {main_run}
-
+            /// Drive the main actor on this thread and join all workers on exit.
+            pub fn play(self) -> ::std::result::Result<(), ::std::boxed::Box<dyn ::std::error::Error + Send + Sync>> {{
+                ::std::thread::scope(|scope| {{
+                    let (mut scheduler, mut actor) = self.launch(scope);
+                    scheduler.run(&mut actor);
                     Ok(())
                 }})
             }}

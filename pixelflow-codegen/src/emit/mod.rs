@@ -2796,3 +2796,4 @@ mod tests {
         }
     }
 }
+pub(crate) mod wasm;

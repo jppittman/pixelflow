@@ -70,6 +70,26 @@ canonicalize each optimization unit
   It retains the frozen graph, candidates and dependency index. The lattice and
   extraction prices stay out of this key. Guided search can change the graph
   and needs its own identity before it can safely participate in that cache.
+- A [frame request](../pixelflow-runtime/src/display/messages.rs) ties
+  drawable geometry to its generation. The [window keeper](../pixelflow-runtime/src/display/window_keeper.rs)
+  waits for demand before allocating the latest pool. Applications can
+  defer size-dependent compilation until a frame is requested.
+- **Local.** [Audio](../pixelflow-runtime/src/audio.rs) pulls one-row
+  rectangles through the same [bound manifold](../pixelflow-core/src/lattice/manifold.rs)
+  traversal as graphics. Known region shapes can be compiled before demand.
+  An exact whole-sample [X period](../pixelflow-ir/src/kernel.rs) permits
+  integer wraparound. Small cycles become discrete manifolds whose kernels
+  use the same traversal as live fields.
+  An [audio window](../pixelflow-runtime/src/audio.rs) receives bound sounds
+  through an ordered SPSC port. Each device pull snapshots pending presentations
+  per window. The latest one establishes a new origin on the sample clock.
+  The zero field and an expired finite field both contribute silence. Multiple
+  windows can traverse one prepared field at independent offsets.
+  The [time domain](../pixelflow-runtime/src/audio/domain.rs) becomes a
+  half-open sample range at device preparation. Each pull clips to that
+  range before wrapping the kernel's phase. The [driver](../pixelflow-runtime/src/audio/management.rs)
+  can grant and retire reserved ports through the engine management lane.
+  A generation change invalidates both the last presentation and queued ones.
 - The [CPU JIT cache](../pixelflow-codegen/src/jit_cache.rs) includes extent
   and optimization boundaries. A resize can reuse saturation if the structure
   survives. Baking new constants or changing a buffer declaration can change
@@ -133,12 +153,32 @@ three experiments that can be evaluated independently.
    or Metal. Both use the runtime optimizer. [Metal](../pixelflow-codegen/src/metal/mod.rs)
    emits a per-thread shader, with a separate pipeline and surface path.
    Expression extraction shares a CPU-oriented prior. Each backend prices the resulting traversal candidates separately.
+   The local [Foldlight browser build](../pixelflow-runtime/examples/foldlight/web/README.md)
+   uses [web::pixels](../pixelflow-codegen/src/web/mod.rs) to link one packed field
+   and emit [WASM SIMD128](../pixelflow-codegen/src/emit/wasm.rs) and
+   [WGSL](../pixelflow-codegen/src/wgsl.rs) at build time. A browser host drives
+   the shared simulation and selects either target without rebuilding the scene.
 3. [Transducers](../actor-scheduler/src/mealy.rs) compose simulation and drawing.
    The [platform](../pixelflow-runtime/src/display/platform.rs) feeds refresh
    observations to [pacing policy](../pixelflow-runtime/src/vsync_actor.rs).
    The [offscreen benchmark](../pixelflow-runtime/examples/foldlight/bench.rs)
    separates CPU wall time, Metal wall time and GPU execution. It measures
    neither presented frame rate nor energy consumption.
+
+The [browser scheduler adapter](../actor-scheduler-web/intent.md) drives the
+main actor from browser callbacks. Its [shared-memory probe](../actor-scheduler-web/examples/shared/mod.rs)
+launches the same `troupe!` topology machinery as native applications. Two
+dedicated workers exchange owned Rust buffers with each other and the main
+actor through SPSC mailboxes. The [browser host](../pixelflow-runtime/web/README.md) links a scene and optional cues through the [exporter](../pixelflow-runtime/src/platform/export.rs).
+The [WASI driver](../pixelflow-runtime/src/platform/web.rs) runs Foldlight through the same EngineTroupe, simulation, draw transducer,
+window keeper and coordinator. SIMD stripes use actor inboxes and the shared
+frame. The browser principal submits WebGPU commands. Both platforms skip
+unchanged scene bindings. An AudioWorklet pulls the shared Rust mixer at
+the device rate and evaluates finite effects and repeating music as SIMD fields.
+For unlimited cues the exporter extracts the first X cycle. The worklet
+[checks its sample count](../pixelflow-runtime/src/audio/backend/cycle.rs)
+at device startup and the existing mixer wraps integer offsets.
+Browser graphics still use build-time specializations at a fixed extent.
 
 ## Extracting alternative traversals
 

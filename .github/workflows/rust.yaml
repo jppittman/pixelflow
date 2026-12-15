@@ -979,17 +979,8 @@ jobs:
   # always resolves to one of them there). Nothing above ever targets wasm32,
   # so use_web_display has never been compiled by CI at all.
   #
-  # This job is deliberately non-blocking: pixelflow-ir's `backend::emit`
-  # module (the JIT machine-code emitter) is compiled unconditionally --  not
-  # feature- or arch-gated -- and only has x86_64/aarch64 constants defined,
-  # so every crate in this dependency chain (pixelflow-ir -> pixelflow-search
-  # -> pixelflow-core -> pixelflow-runtime) currently fails to build for
-  # wasm32. All three checks below are expected to be RED today. That's a
-  # real, substantial gap (a wasm32 JIT backend does not exist), not a
-  # regression this job should gate merges on. Its purpose is to keep that
-  # gap *visible and tracked* instead of silently unreachable by any check,
-  # so the day someone starts fixing it, this job is what turns green and
-  # proves it -- and so nobody has to rediscover this by hand.
+  # The native JIT still blocks pixelflow-core and the display driver.
+  # The independent scheduler adapter can run in Chrome today.
   wasm32-status:
     name: WASM target status (informational, non-blocking)
     needs: change-scope
@@ -1012,7 +1003,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: wasm32-unknown-unknown
+          targets: wasm32-unknown-unknown,wasm32-wasip1-threads
 
       - name: Set up sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # ratchet:mozilla-actions/sccache-action@v0.0.11
@@ -1037,6 +1028,13 @@ jobs:
       - name: Check wasm32 buildability per crate
         shell: bash
         run: bash scripts/check-wasm-status.sh
+
+      - name: Exercise callbacks and shared SPSC mailboxes in Chrome
+        if: ${{ !cancelled() }}
+        run: |
+          cargo build --locked --release --target wasm32-unknown-unknown -p actor-scheduler-web --example callback
+          cargo build --locked --release --target wasm32-wasip1-threads -p actor-scheduler-web --example shared
+          node actor-scheduler-web/tests/run.mjs target.noindex/wasm32-unknown-unknown/release/examples/callback.wasm target.noindex/wasm32-wasip1-threads/release/examples/shared.wasm
 
   # `pixelflow-ir` compiles with `std` off. That is a real guarantee now, not
   # an aspiration, so it is enforced rather than reported: the crate is the
@@ -1102,6 +1100,12 @@ jobs:
         run: cargo check -p pixelflow-ir --no-default-features
         env:
           RUSTFLAGS: "-D warnings"
+
+      # The lib's own tests, built without `std`: a `no_std` kernel takes the
+      # same lazy layout path as a `std` one, and this is where that is
+      # checked (composition-shares, PR #1543's review).
+      - name: cargo test -p pixelflow-ir --no-default-features --lib
+        run: cargo test -p pixelflow-ir --no-default-features --lib
 
       - name: cargo check -p pixelflow-search --no-default-features
         run: cargo check -p pixelflow-search --no-default-features

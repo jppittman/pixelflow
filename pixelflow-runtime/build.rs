@@ -71,7 +71,7 @@ fn determine_display_driver(target_os: &str) -> String {
     // even if the feature is enabled (e.g. via --all-features)
     let is_wasm = std::env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|a| a == "wasm32");
 
-    if has_web && is_wasm {
+    if (has_web || target_os == "wasi") && is_wasm {
         return "web".to_string();
     }
 

@@ -78,7 +78,7 @@ pub struct RenderCoordinator {
     /// Not deletable in favour of a droppable port: a full ring discards the *newest* message,
     /// while keep-latest needs the *oldest* gone. If the app's last state change were the dropped
     /// one, a stale surface would sit on screen indefinitely.
-    pending_scene: Option<Scene>,
+    pending_scene: Option<(Option<crate::display::messages::Generation>, Scene)>,
 }
 
 impl Default for RenderCoordinator {
@@ -111,20 +111,25 @@ impl RenderCoordinator {
 
     /// A held loan from a retired pool cannot serve the new drawable.
     pub fn resized(&mut self, extent: [u32; 2]) -> Step {
-        if self
-            .window
-            .as_ref()
-            .is_some_and(|w| [w.frame.width, w.frame.height] != extent.map(|n| n as usize))
-        {
-            log::debug!("Retiring held frame on resize to {extent:?}");
-            self.window = None;
+        log::debug!("Retiring held frame on resize to {extent:?}");
+        self.window = None;
+        if matches!(self.pending_scene, Some((Some(_), _))) {
+            self.pending_scene = None;
         }
         self.advance()
     }
 
     /// The app produced a new kernel. Keep-latest: it replaces any frame not yet started.
     pub fn submit(&mut self, scene: Scene) -> Step {
-        self.pending_scene = Some(scene);
+        self.submit_for(None, scene)
+    }
+
+    pub(crate) fn submit_for(
+        &mut self,
+        generation: Option<crate::display::messages::Generation>,
+        scene: Scene,
+    ) -> Step {
+        self.pending_scene = Some((generation, scene));
         self.advance()
     }
 
@@ -227,10 +232,23 @@ impl RenderCoordinator {
             return Step::Idle;
         };
 
+        if let Some((Some(generation), _)) = &self.pending_scene {
+            if window.generation < *generation {
+                // A paused renderer can return a loan from a retired pool.
+                return self.advance();
+            }
+            if window.generation > *generation {
+                log::debug!("Retiring scene for generation {generation}");
+                self.pending_scene = None;
+                self.hold(window);
+                return Step::Idle;
+            }
+        }
+
         // The app and driver race during resize. Keep the loan for the next
         // scene, or until the driver reports that its pool was replaced.
         #[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: resize guard
-        if let Some(Scene::Metal(scene)) = &self.pending_scene {
+        if let Some((_, Scene::Metal(scene))) = &self.pending_scene {
             let size = [window.frame.width, window.frame.height];
             if scene.extent().map(|n| n as usize) != size {
                 log::warn!(
@@ -256,7 +274,7 @@ impl RenderCoordinator {
             return Step::Idle;
         }
 
-        let scene = self
+        let (_, scene) = self
             .pending_scene
             .take()
             .expect("pending_scene checked Some above");
@@ -374,6 +392,21 @@ mod tests {
             render_time: None,
             meta: request.meta,
         }
+    }
+
+    #[test]
+    fn same_size_replacement_never_renders_a_late_scene() {
+        let mut coord = RenderCoordinator::new();
+        let mut window = one_to_one_window();
+        let old = window.generation;
+        window.generation = old.next();
+        assert_requests_window(coord.submit_for(Some(old), scene()));
+        coord.request_sent();
+        assert_idle(coord.resized([100, 100]));
+        assert_idle(coord.submit_for(Some(old), scene()));
+        assert_idle(coord.granted(window));
+        assert!(coord.holds_buffer());
+        let _request = expect_render(coord.submit_for(Some(old.next()), scene()));
     }
 
     fn expect_render(step: Step) -> RenderRequest<PlatformPixel, WindowMeta, PlatformMemory> {
