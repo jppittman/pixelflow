@@ -15,7 +15,7 @@ Prepare once at device rate. Collapse only the requested sample interval and sup
 Native tests in tests.rs and offline worklet checks in verify.js.
 
 ## Behind
-The worklet accepts finite fields without tables.
+The worklet supports finite and periodic fields. It cannot import lookup tables.
 
 ## Decided in
 [PixelFlow architecture](../../../../docs/MASTER_PLAN.md).

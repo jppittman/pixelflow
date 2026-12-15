@@ -7,9 +7,26 @@ use pixelflow_graphics::{
 use std::{fs, path::Path, time::Duration};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-/// Emit a finite cue. Its name is also its Wasm import namespace.
-pub fn cue(dir: &Path, name: &str, field: &Kernel, duration: Duration) -> Result<()> {
+/// Emit a cue under its Wasm import namespace. Unlimited playback needs
+/// a proven X cycle whose length is integral at the eventual device rate.
+pub fn cue(
+    dir: &Path,
+    name: &str,
+    field: &Kernel,
+    duration: impl Into<Option<Duration>>,
+) -> Result<()> {
     assert!(!name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
+    // Keep finite cues intact even when their X period spans fractional samples.
+    let (field, duration_ns, cycle_seconds) = match duration.into() {
+        Some(d) if d.is_zero() => return Err("audio cue needs positive duration".into()),
+        Some(d) => (field.clone(), Some(u64::try_from(d.as_nanos())?), None),
+        None => {
+            let (seconds, body) = field
+                .x_cycle()
+                .ok_or("unlimited audio cue needs a proven X period")?;
+            (body, None, Some(seconds))
+        }
+    };
     fs::create_dir_all(dir)?;
     // Link the time coordinate at playback. SIMD lanes sample pixel centers,
     // so remove the half-sample bias before adding the integral block origin.
@@ -33,10 +50,10 @@ pub fn cue(dir: &Path, name: &str, field: &Kernel, duration: Duration) -> Result
 unsafe extern "C" {{
     pub fn collapse(first:u32,end:u32,tables:usize,args:*const f32,out:*mut f32);
 }}
-pub const DURATION_NS:u64={};
+pub const DURATION_NS:Option<u64>={duration_ns:?};
+pub const CYCLE_SECONDS:Option<f32>={cycle_seconds:?};
 pub const DEFAULTS:[f32;{}]={:?};
 pub const SLOTS:[usize;2]={:?};"#,
-            u64::try_from(duration.as_nanos())?,
             audio.defaults.len(),
             audio.defaults,
             audio.slots

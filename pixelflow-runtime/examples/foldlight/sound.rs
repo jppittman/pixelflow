@@ -77,14 +77,18 @@ fn phrase(notes: &[(u8, u8)]) -> pixelflow_core::Kernel {
     field
 }
 
-pub fn music(scene: &mut AudioScene) -> Cue {
+pub(super) fn tune() -> pixelflow_core::Kernel {
     use pixelflow_core::Kernel;
     let x = Kernel::x();
     let a = phrase(A).periodic_x(4.);
     let b = phrase(B).periodic_x(4.);
     let reprise = x.lt(&Kernel::constant(12.)).select(b, a.clone());
     let tune = x.lt(&Kernel::constant(8.)).select(a, reprise);
-    scene.add(tune.periodic_x(16.), None)
+    tune.periodic_x(16.)
+}
+
+pub fn music(scene: &mut AudioScene) -> Cue {
+    scene.add(tune(), None)
 }
 
 #[test]

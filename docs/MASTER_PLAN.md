@@ -159,12 +159,15 @@ The [browser scheduler adapter](../actor-scheduler-web/intent.md) drives the
 main actor from browser callbacks. Its [shared-memory probe](../actor-scheduler-web/examples/shared/mod.rs)
 launches the same `troupe!` topology machinery as native applications. Two
 dedicated workers exchange owned Rust buffers with each other and the main
-actor through SPSC mailboxes. The [browser host](../pixelflow-runtime/web/README.md) links a scene and optional finite cues through the [exporter](../pixelflow-runtime/src/platform/export.rs).
+actor through SPSC mailboxes. The [browser host](../pixelflow-runtime/web/README.md) links a scene and optional cues through the [exporter](../pixelflow-runtime/src/platform/export.rs).
 The [WASI driver](../pixelflow-runtime/src/platform/web.rs) runs Foldlight through the same EngineTroupe, simulation, draw transducer,
 window keeper and coordinator. SIMD stripes use actor inboxes and the shared
 frame. The browser principal submits WebGPU commands. Both platforms skip
 unchanged scene bindings. An AudioWorklet pulls the shared Rust mixer at
-the device rate and evaluates the compiled SIMD takeoff field on demand.
+the device rate and evaluates finite effects and repeating music as SIMD fields.
+For unlimited cues the exporter extracts the first X cycle. The worklet
+[checks its sample count](../pixelflow-runtime/src/audio/backend/cycle.rs)
+at device startup and the existing mixer wraps integer offsets.
 Browser graphics still use build-time specializations at a fixed extent.
 
 ## Extracting alternative traversals

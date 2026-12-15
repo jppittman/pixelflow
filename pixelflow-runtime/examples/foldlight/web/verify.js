@@ -1,6 +1,7 @@
 export async function verify(draw,key,connect,rate) {
     const results=[];
-    const context=new OfflineAudioContext(1,rate,rate);
+    const cycle=16*rate;
+    const context=new OfflineAudioContext(1,2*cycle,rate);
     await connect(context);
     key("a");
     await draw("simd");
@@ -20,13 +21,17 @@ export async function verify(draw,key,connect,rate) {
     await draw("simd");
     await context.resume();
     const samples=(await rendered).getChannelData(0);
-    let peak=0, error=0;
-    for (let i=0;i<samples.length;i++) {
+    // Only the first cycle contains a jump. Subtract the unaccompanied
+    // repeat to test the jump independently of the mix.
+    let peak=0, musicPeak=0, error=0;
+    for (let i=0;i<cycle;i++) {
+        const music=samples[cycle+i];
+        musicPeak=Math.max(musicPeak,Math.abs(music));
         const u=(i-start)/(rate*0.16);
-        const sample=samples[i];
+        const sample=samples[i]-music;
         if (!Number.isFinite(sample)) throw Error("Nonfinite audio at "+i);
         if (u<0 || u>=1) {
-            if (sample!==0) throw Error("Unexpected audio at "+i);
+            if (sample!==0) throw Error("Cycle mismatch outside jump at "+i);
             continue;
         }
         const lift=Math.sin(u*(185+u*(460-155*u)));
@@ -35,6 +40,8 @@ export async function verify(draw,key,connect,rate) {
         error=Math.max(error,Math.abs(sample-expected));
         peak=Math.max(peak,Math.abs(sample));
     }
+    if (musicPeak<0.05 || musicPeak>0.13) throw Error("Invalid music peak "+musicPeak);
+    results.push("Periodic field "+cycle+" samples, music peak "+musicPeak);
     if (peak<0.2 || error>0.0001) throw Error("Invalid takeoff peak "+peak+" error "+error);
     results.push("AudioWorklet "+rate+" Hz peak "+peak+" max error "+error);
     for(const mode of ["simd","gpu"]) {

@@ -111,3 +111,35 @@ fn queue_overflow_is_reported() {
     }
     assert!(cue.play().is_err());
 }
+
+#[test]
+fn linked_cycle_uses_the_native_device_period() {
+    for rate in [44_100u32, 48_000] {
+        let rate = rate.try_into().unwrap();
+        let field = Kernel::x().periodic_x(16.);
+        let (_, native) = pixelflow_core::Lattice::sample_x(&field, rate);
+        assert_eq!(
+            Some(super::cycle::samples(field.x_period().unwrap(), rate)),
+            native
+        );
+    }
+}
+
+#[test]
+#[should_panic(expected = "cannot wrap exactly")]
+fn linked_cycle_rejects_a_fractional_sample() {
+    super::cycle::samples(0.375, 44_100.try_into().unwrap());
+}
+
+#[test]
+#[should_panic(expected = "cannot wrap exactly")]
+fn linked_cycle_rejects_inexact_float_indices() {
+    super::cycle::samples(512., 48_000.try_into().unwrap());
+}
+
+#[test]
+fn unlimited_export_requires_a_proven_cycle() {
+    let err = crate::platform::export::cue(&std::env::temp_dir(), "unwrapped", &Kernel::x(), None)
+        .unwrap_err();
+    assert!(err.to_string().contains("proven X period"));
+}

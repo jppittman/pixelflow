@@ -11,7 +11,10 @@ shared Rust. The browser links a program at build time and uses its
 1. In the native example's `--web <directory>` path, call
    [`platform::export::scene`](../src/platform/export.rs) with the extent,
    RGBA field and ordered uniforms. Call `export::cue` once for each optional
-   finite sound field. Use a different name for each field.
+   sound field. Use a different name for each field. Pass a duration for a
+   finite cue or `None` for a kernel with a proven X cycle. Unlimited cues
+   require a whole number of samples per period at the device rate, up to
+   2²⁴ samples. The device rejects an inexact period before playback.
 2. Add a WASI `cdylib` example named `<example>-web`. In its
    [entry point](../examples/foldlight/web/mod.rs), load `web_scene!()`
    into a `Bundle<N>` where N is the number of application uniforms.
@@ -60,7 +63,7 @@ change or a visibility event. Return a scene while animation needs another
 tick, even when a fixed simulation step has yet to elapse.
 
 The current host supports one fixed-size surface with a width divisible by
-four, ASCII key presses, and finite table-free sound fields. The first input
+four, ASCII key presses, and table-free sound fields. The first input
 opens the audio device if the application imports any voices. See
 [Foldlight](../examples/foldlight/web/README.md) for native image comparisons,
 offline audio verification and concurrent startup checks.

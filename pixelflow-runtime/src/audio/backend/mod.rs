@@ -17,3 +17,6 @@ use super::AudioTarget;
 use super::PENDING_STARTS;
 #[cfg(all(test, not(target_os = "wasi")))]
 mod tests;
+
+#[cfg(any(test, target_os = "wasi"))]
+mod cycle;

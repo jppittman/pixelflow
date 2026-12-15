@@ -14,6 +14,7 @@ const SCENE: Bundle<{ game::PARAMETERS }> = web_scene!();
 pub extern "C" fn start() {
     let mut audio = AudioScene::default();
     let jump = web_cue!(audio, "takeoff");
+    web_cue!(audio, "music").play().expect("start music");
     let app = draw::application(Some(jump), |extent| draw::Shader {
         extent,
         program: SCENE.program(extent),
