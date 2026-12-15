@@ -10,5 +10,5 @@ PIXELFLOW_BUILD="$build" cargo rustc --release --target wasm32-wasip1-threads -p
 mkdir -p "$out"
 cp "target.noindex/wasm32-wasip1-threads/release/examples/${app//-/_}_web.wasm" "$out/play.wasm"
 shopt -s nullglob
-cp "$build"/{layout.json,pixels.wasm,pixels.wgsl} "$build"/audio_*.wasm "$out/"
+cp "$build"/{layout.json,pixels.wasm,pixels.wgsl,rows.wasm} "$build"/audio_*.wasm "$out/"
 cp actor-scheduler-web/{callback,shared,thread,wasi}.js pixelflow-runtime/web/*.js "$out/"

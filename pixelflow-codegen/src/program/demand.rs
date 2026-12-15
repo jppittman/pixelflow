@@ -103,9 +103,10 @@ mod tests {
     use pixelflow_ir::Kernel;
 
     fn factor(field: &Kernel) -> (ExprArena, ExprId) {
-        FactorDemand
-            .run(field.linked_parts())
-            .expect("factor demand")
+        let linked = field.linked();
+        let mut arena = ExprArena::new();
+        let root = arena.splice_term(linked.term());
+        FactorDemand.run((arena, root)).expect("factor demand")
     }
 
     #[test]
@@ -117,8 +118,7 @@ mod tests {
         let chain = a.select(&p, b.select(&q, c.select(&r, 0.)));
         let (arena, root) = factor(&chain);
         let expected = c.or(&b).or(&a).select(a.select(p, b.select(q, r)), 0.);
-        let (reference, want) = expected.parts();
-        assert!(arena.subtree_eq(root, reference, want));
+        assert!(arena.at(root).subtree_eq(expected.root()));
     }
 
     #[test]
@@ -137,8 +137,7 @@ mod tests {
             a.select(&p, costly_mask.select(&q, 0.)),
         ] {
             let (arena, root) = factor(&chain);
-            let (reference, want) = chain.parts();
-            assert!(arena.subtree_eq(root, reference, want));
+            assert!(arena.at(root).subtree_eq(chain.root()));
         }
     }
 }

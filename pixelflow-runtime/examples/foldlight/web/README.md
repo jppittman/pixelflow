@@ -82,10 +82,11 @@ return frame credit. A skip also completes the browser callback without a
 canvas update. The browser stops scheduling animation callbacks at rest or
 in a hidden tab. Input, renderer changes and visibility changes wake it.
 
-The exporter compiles the same takeoff and music kernels as the desktop
-example into four-lane SIMD functions. The music uses the traditional
-*Au clair de la lune* melody from Widor’s 1883 collection. The exporter
-sends the cycle length in seconds alongside the program.
+The browser runs the desktop example’s Rust sound constructor. Binding
+each kernel optimizes its graph and emits a four-lane SIMD program.
+WebAssembly.compile runs during startup. The worklet links the results
+in a function table before the first pull. The music uses the traditional
+*Au clair de la lune* melody from Widor’s 1883 collection. The mixer receives the cycle length in seconds alongside the program.
 On first input the browser opens Web Audio. The principal prepares the Rust audio scene at the context
 sample rate and hands its target to one AudioWorkletProcessor. The processor
 instantiates the same runtime with shared memory and a private linear stack.
@@ -95,7 +96,7 @@ windows’ SPSC queues and mixes active fields independently of display refresh.
 The device and stack have page lifetime. The music continues independently
 of animation. The mixer wraps at the exact sample count for the device rate.
 
-The native compiler runs at build time. One fixed-resolution surface scales
+The graphics compiler runs at build time. One fixed-resolution surface scales
 with CSS. The emitters cover pointwise packed pixels with indexed tables,
 eager selects and no general reduction loops. SIMD requires a width divisible
 by four. Unsupported nodes and grid sizes fail explicitly.

@@ -23,12 +23,6 @@
 //! [`Lattice`]: crate::Lattice
 //! [`Lattice::scanline`]: crate::Lattice::scanline
 
-use alloc::vec;
-
-use super::DiscreteManifold;
-use super::manifold::{Manifold, PlaneRegion};
-use pixelflow_ir::Kernel;
-
 /// A rectangular sub-lattice: the index range `[x0, x0 + width) × [y0, y0 + rows)`.
 ///
 /// Indices, never coordinates. A range says *which samples of the ambient
@@ -151,39 +145,12 @@ impl IndexRange {
             row[from..].fill(value);
         }
     }
-
-    /// Bake `kernel` over exactly this range, in isolation: compiled at the
-    /// range's own extent (`[width, rows]`) and collapsed starting at its own
-    /// index `(x0, y0)`, into a buffer sized exactly `width × height` —
-    /// useful standalone when a caller wants one placed piece's samples on
-    /// their own rather than folded into something larger.
-    /// [`Lattice::scanline`](crate::Lattice::scanline) is this at one row.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the range is empty, or whatever [`Manifold::compile`] and
-    /// [`Manifold::bind`] panic for.
-    ///
-    /// **Not public API** (`#[doc(hidden)]`):
-    /// [`Lattice::scanline`](crate::Lattice::scanline) is the one caller.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn bake(&self, kernel: &Kernel) -> DiscreteManifold {
-        assert!(!self.is_empty(), "IndexRange::bake: {self:?} is empty");
-        let bound = Manifold::compile(kernel, [self.width as u32, self.rows as u32]).bind(&[]);
-        let mut buffer = vec![0.0f32; self.width * self.rows];
-        bound.collapse_rows(
-            PlaneRegion::at_index(self.width, self.rows, self.x0, self.y0),
-            &mut buffer,
-            self.width,
-        );
-        DiscreteManifold::new(buffer, self.width, self.rows)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     /// `intersect` is the domain-side meet, and it is total: an empty answer
     /// is a perfectly good one. Exercised directly and away from the origin,
