@@ -158,7 +158,7 @@ three experiments that can be evaluated independently.
    Expression extraction shares a CPU-oriented prior. Each backend prices the resulting traversal candidates separately.
    The local [Foldlight browser build](../pixelflow-runtime/examples/foldlight/web/README.md)
    uses [web::pixels](../pixelflow-codegen/src/web/mod.rs) to link one packed field
-   and emit [WASM SIMD128](../pixelflow-codegen/src/emit/wasm.rs) and
+   and emit [WASM SIMD128](../pixelflow-codegen/src/web/wasm.rs) and
    [WGSL](../pixelflow-codegen/src/wgsl.rs) at build time. A browser host drives
    the shared simulation and selects either target without rebuilding the scene.
 3. [Transducers](../actor-scheduler/src/mealy.rs) compose simulation and drawing.
@@ -178,7 +178,13 @@ window keeper and coordinator. SIMD stripes use actor inboxes and the shared
 frame. The browser principal submits WebGPU commands. Both platforms skip
 unchanged scene bindings. An AudioWorklet pulls the shared Rust mixer at
 the device rate and evaluates finite effects and repeating music as SIMD fields.
-For unlimited cues the exporter extracts the first X cycle. The worklet
+Foldlight binds its audio kernels at startup in the browser. The portable
+[compiler](../pixelflow-codegen/src/backend.rs) optimizes them, restores
+canonical slots and emits Wasm. The browser compiles the bytes before
+opening the device. The worklet links the resulting modules into a function
+table so the mixer can call each row directly. The host exporter remains
+available for static cues. Both paths extract the first X cycle for
+unlimited sounds. The worklet
 [checks its sample count](../pixelflow-runtime/src/audio/backend/cycle.rs)
 at device startup and the existing mixer wraps integer offsets.
 Browser graphics still use build-time specializations at a fixed extent.

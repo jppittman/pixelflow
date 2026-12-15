@@ -254,3 +254,42 @@ pub(crate) fn pixels(
     module.section(CodeSection::new().function(&f));
     Ok(module.finish())
 }
+
+/// Link a device's dynamic row programs by index. The imported table is
+/// populated once by the browser. A pull stays entirely inside Wasm.
+#[must_use]
+pub fn row_dispatch() -> Vec<u8> {
+    let mut module = Module::new();
+    let mut types = TypeSection::new();
+    types.ty().function([ValType::I32; 5], []);
+    types.ty().function([ValType::I32; 3], []);
+    module.section(&types);
+    module.section(ImportSection::new().import(
+        "env",
+        "rows",
+        TableType {
+            element_type: RefType::FUNCREF,
+            table64: false,
+            minimum: 0,
+            maximum: None,
+            shared: false,
+        },
+    ));
+    module.section(FunctionSection::new().function(1));
+    module.section(ExportSection::new().export("collapse", ExportKind::Func, 0));
+    // (id, args, out) -> rows[id](first_row, end, tables, args, out)
+    let mut body = Function::new([]);
+    body.instruction(&I32Const(0))
+        .instruction(&I32Const(1))
+        .instruction(&I32Const(0))
+        .instruction(&LocalGet(1))
+        .instruction(&LocalGet(2))
+        .instruction(&LocalGet(0))
+        .instruction(&CallIndirect {
+            type_index: 0,
+            table_index: 0,
+        })
+        .instruction(&End);
+    module.section(CodeSection::new().function(&body));
+    module.finish()
+}

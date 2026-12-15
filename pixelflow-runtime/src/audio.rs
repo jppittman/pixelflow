@@ -167,6 +167,14 @@ impl AudioScene {
         }
     }
 
+    /// Bind a kernel at Y = 0. The device supplies the sample rate.
+    #[must_use]
+    pub fn bind(&mut self, field: pixelflow_core::Kernel, domain: impl Into<AudioDomain>) -> Sound {
+        let domain = domain.into();
+        let audible = field.root().data().as_f32() != Some(0.);
+        self.register(audible.then(|| backend::bind(field, domain)), domain)
+    }
+
     fn register(&mut self, field: Option<Field>, domain: AudioDomain) -> Sound {
         assert!(
             !matches!(domain,AudioDomain::Until(range) if range.end.is_zero()),
@@ -182,7 +190,7 @@ impl AudioScene {
 
     /// Bind a field and dedicate a window to it.
     #[must_use = "keep the cue to trigger this sound"]
-    pub fn add(&mut self, field: Field, domain: impl Into<AudioDomain>) -> Cue {
+    pub fn add(&mut self, field: pixelflow_core::Kernel, domain: impl Into<AudioDomain>) -> Cue {
         let sound = self.bind(field, domain);
         Cue {
             window: self.window(),

@@ -12,6 +12,8 @@ bench = false
 
 [dependencies]
 cpal = { version = "0.16", optional = true }
+# Native ISA selection and portable browser kernel compilation.
+pixelflow-codegen = { path = "../pixelflow-codegen" }
 # Core dependencies
 pixelflow-core = { path = "../pixelflow-core" }
 log = "0.4"
@@ -23,11 +25,6 @@ pixelflow-graphics = { path = "../pixelflow-graphics", features = ["serde"] }
 
 [target.'cfg(target_os = "wasi")'.dependencies]
 actor-scheduler-web = { path = "../actor-scheduler-web" }
-
-[target.'cfg(not(target_os = "wasi"))'.dependencies]
-# For `isa::detect` at engine startup: an unsupported CPU is refused before a
-# window opens, not by the first frame's kernel faulting.
-pixelflow-codegen = { path = "../pixelflow-codegen" }
 
 [dependencies.actor-scheduler]
 path = "../actor-scheduler"
@@ -72,8 +69,10 @@ saturation-telemetry = ["pixelflow-core/saturation-telemetry"]
 # No default - let the consuming crate pick based on platform
 default = []
 
-[target.'cfg(not(target_os = "wasi"))'.dev-dependencies]
+[dev-dependencies]
 pixelflow-compiler = { path = "../pixelflow-compiler" }
+
+[target.'cfg(not(target_os = "wasi"))'.dev-dependencies]
 anyhow = "1.0"
 env_logger = "0.11"
 

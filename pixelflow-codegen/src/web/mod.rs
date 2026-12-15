@@ -1,10 +1,9 @@
 //! Cross-compile packed pixel kernels. Both targets share one optimized DAG,
 //! canonical argument order and contiguous, read-only f32 table image.
-use crate::{
-    CompileError,
-    jit_cache::{self, Backend},
-};
+mod wasm;
+use crate::{CompileError, backend::Backend};
 use pixelflow_ir::{ExprArena, ExprId, Kernel, LatticeShape, Uniform};
+pub use wasm::row_dispatch;
 type Error = Box<dyn std::error::Error>;
 
 /// A browser program with its linked input data.
@@ -32,8 +31,8 @@ impl Pixels {
     /// addresses. Output begins at the first pixel of the supplied stripe.
     pub fn wasm(&self) -> Result<Vec<u8>, Error> {
         let g = &self.graph;
-        use crate::emit::wasm::Scope;
         use pixelflow_ir::{Variance, variance::compute_arena_variance};
+        use wasm::Scope;
         let placement = compute_arena_variance(&g.arena)
             .into_iter()
             .map(|v| match v {
@@ -43,7 +42,7 @@ impl Pixels {
                 other => Err(format!("unsupported SIMD variance {other:?}")),
             })
             .collect::<Result<Vec<_>, _>>()?;
-        crate::emit::wasm::pixels((&g.arena, g.root), g.extent, &g.tables, g.words, &placement)
+        wasm::pixels((&g.arena, g.root), g.extent, &g.tables, g.words, &placement)
     }
 
     /// Emit a fullscreen triangle and fragment shader. The low byte is red.
@@ -55,15 +54,6 @@ impl Pixels {
 }
 
 struct Browser;
-// Neither browser ABI accepts private tile arguments yet.
-impl pixelflow_search::runtime::tiles::PixelCost for Browser {
-    fn frame_cost(&self, frame: &pixelflow_search::runtime::tiles::TilePlan) -> u128 {
-        frame.cost
-    }
-    fn tile_cost(&self, _: &pixelflow_search::runtime::tiles::TilePlan) -> Option<u128> {
-        None
-    }
-}
 impl Backend for Browser {
     type Program = Graph;
     type Error = Error;
@@ -103,7 +93,7 @@ pub fn pixels(kernel: &Kernel, extent: [u32; 2], args: &[Uniform]) -> Result<Pix
         return Err("empty browser lattice".into());
     }
     let shape = LatticeShape::new(extent);
-    let plan = jit_cache::plan(kernel, shape);
+    let plan = &kernel.link_signature().expanded;
     let slots = args
         .iter()
         .map(|a| {

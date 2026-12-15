@@ -1,5 +1,10 @@
 export async function verify(draw,key,connect,rate) {
     const results=[];
+    const assets = performance.getEntriesByType("resource").map(entry=>new URL(entry.name).pathname.split("/").pop());
+    if (!assets.includes("rows.wasm") || assets.some(name=>/^audio_.*\.wasm$/.test(name))) {
+        throw Error("Expected runtime audio compilation and Wasm row dispatch");
+    }
+    results.push("Runtime audio compilation verified");
     const cycle=16*rate;
     const context=new OfflineAudioContext(1,2*cycle+rate,rate);
     await connect(context);

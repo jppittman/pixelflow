@@ -23,7 +23,7 @@ impl LatticeBackend for Cpu {
 impl Lattice {
     /// Collapse one row of `kernel`: X loops across `width`, Y is fixed at
     /// row `y0` — the row-range special case of an
-    /// [`IndexRange`](crate::IndexRange), compiled at exactly that range's
+    /// [`IndexRange`], compiled at exactly that range's
     /// own extent (`[width, 1]`) rather than a taller frame's, since nothing
     /// above `y0` is ever asked about.
     ///

@@ -273,6 +273,7 @@ pub mod cell_grid;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub mod manifold;
 
+mod uniform;
 pub mod union;
 
 #[cfg(test)]
@@ -396,7 +397,7 @@ impl BilinearSampler {
     }
 
     /// This sampler's blend as a composable fragment, its own texture
-    /// seeded into the result ([`Kernel::with_buffer_data`]) — the data
+    /// seeded into the result ([`Kernel::with_buffer_data`](pixelflow_ir::Kernel::with_buffer_data)) — the data
     /// travels with the value from here, so a caller composing this into a
     /// larger kernel never gathers a binding for it separately. A refcount
     /// clone of [`DiscreteManifold`]'s own `Arc`, not a copy, and the same
@@ -421,7 +422,7 @@ impl DiscreteManifold {
     /// A nearest-neighbour read of a buffer of these extents, as a composable
     /// fragment — `.at(&idx, &row)` reads at *computed* indices.
     ///
-    /// One `Gather`, which already carries [`Self::eval`]'s semantics: floor,
+    /// One `Gather` applies the sampling rules in order. Floor each index,
     /// clamp to the declared extents, index row-major. Takes extents rather
     /// than `&self` for the same reason as [`BilinearSampler::kernel_for`] —
     /// extents are what the IR holds, the data binds later.
@@ -467,7 +468,7 @@ impl DiscreteManifold {
 
     /// This buffer's nearest-neighbour read as a composable fragment, this
     /// buffer's own contents seeded into the result
-    /// ([`Kernel::with_buffer_data`]) — the data travels with the value
+    /// ([`Kernel::with_buffer_data`](pixelflow_ir::Kernel::with_buffer_data)) — the data travels with the value
     /// from here, so a caller composing this into a larger kernel never
     /// gathers a binding for it separately (see [`Self::kernel_for`] for
     /// the shape-only fragment this builds on). A refcount clone of this
@@ -524,6 +525,7 @@ pub(crate) mod exports {
     pub use super::Metal;
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub use super::native_exports::*;
+    pub use super::uniform::{ArityMismatch, UniformBlock, UnknownUniform};
     pub use super::union::IndexRange;
 }
 

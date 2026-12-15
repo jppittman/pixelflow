@@ -49,13 +49,30 @@ export async function openRuntime({mount,signal,fail,onRenderer=()=>{}}) {
             pending=null;
         },
     };
+    // Rust binds every source during startup. Copy while the compiler still
+    // owns its Vec and await browser compilation before exposing the device.
+    let pendingPrograms=[];
+    const kernel={
+        compile(address,size) {
+            if (!pendingPrograms) throw Error("Compilation after scene startup");
+            const bytes=new Uint8Array(memory.buffer,address,size).slice();
+            return pendingPrograms.push(bytes)-1;
+        },
+        collapse() { throw Error("Audio execution outside the worklet"); },
+    };
     runShared(module,signal,{
-        initial:256, modules:{pixels,...voices}, principal:{display},
+        initial:256, modules:{pixels,...voices}, principal:{display,kernel},
         started(exports,heap) {app=exports;memory=heap;exports.start();},
     }).then(()=>fail(Error("Engine exited")),fail);
     const startup=setTimeout(()=>fail(Error("Browser driver did not start")),15000);
     try { await wait(online.promise); }
     finally { clearTimeout(startup); }
+    const bytes=pendingPrograms;
+    pendingPrograms=null;
+    const [dispatcher,...programs]=bytes.length ? await wait(Promise.all([
+        WebAssembly.compileStreaming(asset("rows.wasm")),
+        ...bytes.map(program=>WebAssembly.compile(program)),
+    ])) : [];
     const renderers = new Map();
     async function draw(mode,fixture=0,interval=1000/60) {
         if (mode!=="gpu" && mode!=="simd") throw Error("Unknown renderer "+mode);
@@ -100,7 +117,7 @@ export async function openRuntime({mount,signal,fail,onRenderer=()=>{}}) {
         const stack=app.audio_stack();
         const node=new AudioWorkletNode(context,"pixelflow",{
             numberOfInputs:0,outputChannelCount:[1],
-            processorOptions:{module,memory,voices,device,stack},
+            processorOptions:{module,memory,voices,dispatcher,programs,device,stack},
         });
         node.onprocessorerror=e=>fail(Error("Audio worklet failed: "+e.message));
         node.connect(context.destination);
@@ -130,7 +147,7 @@ export async function openRuntime({mount,signal,fail,onRenderer=()=>{}}) {
         }
         let audio;
         function input(k) {
-            if (names.size && !audio) {
+            if ((names.size || programs.length) && !audio) {
                 audio=new AudioContext();
                 connect(audio).catch(fail);
                 signal.addEventListener("abort",()=>audio.close().catch(console.error),{once:true});

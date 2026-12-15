@@ -14,7 +14,7 @@
 //! ## Rank
 //!
 //! A manifold is compiled at a [`Lattice`](crate::Lattice)'s `[x, y]` extent,
-//! which is exactly what a [`LatticeShape`](pixelflow_ir::LatticeShape) is:
+//! which is exactly what a [`LatticeShape`] is:
 //! the extents are the folds' trip counts, and the code is specialized to
 //! them. A band of some other shape — a stripe of a frame, a cell grid's
 //! claim on a wider band — is another shape and so other code: the manifold
@@ -48,18 +48,19 @@
 extern crate std;
 
 use super::EXACT_F32_INDEX;
+use super::uniform::Link;
+pub use super::uniform::{ArityMismatch, UniformBlock, UnknownUniform};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use std::collections::HashMap;
 use std::sync::RwLock;
 
 use pixelflow_codegen::{
     emit::CompiledKernel,
     jit_cache::{self, PixelTile},
 };
+use pixelflow_ir::Kernel;
 use pixelflow_ir::LatticeShape;
-use pixelflow_ir::arena::{BufferDecl, BufferIdentity, UniformDecl, UniformIdentity};
-use pixelflow_ir::{Kernel, Uniform};
+use pixelflow_ir::arena::{BufferDecl, BufferIdentity, UniformDecl};
 
 /// Buffer slots a [`BoundManifold`] can bind without allocating: binding builds
 /// its base-pointer array on the stack, so the bound is what makes that array
@@ -72,220 +73,6 @@ pub const MAX_BOUND_BUFFERS: usize = 4;
 /// last buffer (read only when the kernel has an argument), then the origin
 /// block's — where the band's first sample lies.
 const CONTEXT_ENTRIES: usize = MAX_BOUND_BUFFERS + 2;
-
-/// The values of a compiled kernel's arguments, laid out as its code reads
-/// them: one `f32` per [`Uniform`] the kernel declares, at the offset the
-/// link step assigned.
-///
-/// A block is an *argument of the collapse*, not state on the program: it is
-/// built from a [`Manifold`] with every argument at its default
-/// ([`Manifold::block`]), written through the handles the scene kept
-/// ([`UniformBlock::set`]), and handed to
-/// [`BoundManifold::with_uniforms`] — stripes on separate threads all read
-/// one block immutably, and nothing is ambient. Setting a value touches no
-/// arena, runs no saturation, and compiles nothing.
-///
-/// The values are shared with every bound manifold that took them, so
-/// handing a block to a frame is a refcount and never an allocation.
-/// [`UniformBlock::set`] writes in place while the block is the sole
-/// holder, and copies the values first when a frame still holds the
-/// previous ones — so a consumer that drops last frame's bound manifold
-/// before setting next frame's values allocates nothing per frame.
-#[derive(Clone, Debug)]
-pub struct UniformBlock {
-    values: Arc<Vec<f32>>,
-    /// The link this block is laid out against, shared with the manifold
-    /// that made it; a bound manifold checks it is the very same table.
-    link: Arc<Link>,
-}
-
-/// A compiled kernel's arguments in the offset order its block is read in,
-/// with each identity's offset indexed once, here, at compile time.
-///
-/// The index is what makes [`UniformBlock::set`] a lookup: a search over the
-/// link per `set` made filling a block of `n` arguments `O(n²)`, and a
-/// glyph's block is thousands (ten per piece, and the font decides the
-/// piece count). Shared between the manifold, its blocks and its bound
-/// manifolds, so "the same link" is pointer equality.
-#[derive(Debug)]
-struct Link {
-    decls: Vec<UniformDecl>,
-    offsets: HashMap<UniformIdentity, usize>,
-    /// Where each argument the kernel *declared* sits in the block, in
-    /// declaration order (`Kernel::uniforms`): its offset, or `None` for one
-    /// the compiled code never reads. The permutation
-    /// [`UniformBlock::set_declared`] applies, computed once, here, so that
-    /// rebinding a program per call is a walk rather than a lookup per
-    /// value.
-    declared: Vec<Option<usize>>,
-}
-
-impl Link {
-    /// The link of `decls`, the compiled code's arguments in block order,
-    /// for a kernel that declared `declared`.
-    fn new(decls: Vec<UniformDecl>, declared: &[UniformDecl]) -> Self {
-        let offsets: HashMap<UniformIdentity, usize> = decls
-            .iter()
-            .enumerate()
-            .map(|(offset, decl)| (decl.id, offset))
-            .collect();
-        // The link step numbers each instance once, so an identity that
-        // appears twice is a corrupt link: refuse it rather than let one
-        // handle silently write the other's offset.
-        assert_eq!(
-            offsets.len(),
-            decls.len(),
-            "Manifold: a link names an argument at two offsets"
-        );
-        let declared = declared
-            .iter()
-            .map(|decl| offsets.get(&decl.id).copied())
-            .collect();
-        Self {
-            decls,
-            offsets,
-            declared,
-        }
-    }
-
-    fn offset(&self, id: UniformIdentity) -> Result<usize, UnknownUniform> {
-        self.offsets.get(&id).copied().ok_or(UnknownUniform(id))
-    }
-}
-
-/// Values for a compiled kernel's arguments, by position, that are not one
-/// per argument it declares.
-///
-/// An error rather than a truncation or a padding with defaults, because the
-/// pixels would be plausible: values meant for one program, bound
-/// positionally to another, shift every argument after the first
-/// difference. It is a check of the count only. A kernel's declarations are
-/// its own and then each composed operand's, each in its own order
-/// (`Kernel::uniforms`), so an entry's `Args` rebinds a program the entry's
-/// kernel was composed into beside argument-free kernels, and meets this
-/// error beside any other arguments; but values of another program that
-/// happens to declare as many arguments bind without a word.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ArityMismatch {
-    /// How many arguments the kernel declares (`Kernel::uniforms`).
-    pub declared: usize,
-    /// How many values were supplied.
-    pub supplied: usize,
-}
-
-impl core::fmt::Display for ArityMismatch {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(
-            f,
-            "{} values supplied for a compiled kernel that declares {} arguments",
-            self.supplied, self.declared
-        )
-    }
-}
-
-impl core::error::Error for ArityMismatch {}
-
-/// A handle that is not one of the program's arguments.
-///
-/// An error rather than a silent no-op, because the pixels would be
-/// plausible: a cursor that never moves looks like a cursor that has not
-/// moved yet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct UnknownUniform(pub UniformIdentity);
-
-impl core::fmt::Display for UnknownUniform {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{:?} is not an argument of this compiled kernel", self.0)
-    }
-}
-
-impl core::error::Error for UnknownUniform {}
-
-impl UniformBlock {
-    fn offset(&self, u: Uniform) -> Result<usize, UnknownUniform> {
-        self.link.offset(u.identity())
-    }
-
-    /// Bind `v` to the argument `u` names.
-    ///
-    /// # Errors
-    ///
-    /// [`UnknownUniform`] when `u` is not one of this program's arguments —
-    /// a composition mistake, never ignored.
-    pub fn set(&mut self, u: Uniform, v: f32) -> Result<(), UnknownUniform> {
-        let i = self.offset(u)?;
-        Arc::make_mut(&mut self.values)[i] = v;
-        Ok(())
-    }
-
-    /// Bind every argument the compiled kernel declared from `values`, in
-    /// its declaration order (`Kernel::uniforms`) — which is a `kernel!`
-    /// entry's parameters in order, a record's fields in field order, and
-    /// what its `Args` record writes
-    /// (docs/language/2026-09-25-the-language-is-kernel.md §1.4).
-    ///
-    /// A program is compiled once and rebound per call this way, with no
-    /// handles: the declaration order was matched to the block's once, when
-    /// the manifold compiled, so this is a walk over `values` with no lookup.
-    /// An argument the compiled code never reads takes its value and drops
-    /// it, so a parameter a body leaves unread still holds its position; an
-    /// argument the code reads that the kernel did not declare itself (a
-    /// referenced kernel's) is not among `values`, and keeps what the block
-    /// holds. Written in place while this block is the sole holder of its
-    /// values, as [`UniformBlock::set`] is, so a block reused call after
-    /// call allocates nothing.
-    ///
-    /// # Errors
-    ///
-    /// [`ArityMismatch`] when `values` does not hold one value per declared
-    /// argument. An iterator that knows its length — an array's, a slice's,
-    /// a chain of them — is refused before anything is written; one that
-    /// does not is found out as it is walked, and the block then holds the
-    /// values up to that point.
-    pub fn set_declared(
-        &mut self,
-        values: impl IntoIterator<Item = f32>,
-    ) -> Result<(), ArityMismatch> {
-        let declared = &self.link.declared;
-        let mut values = values.into_iter();
-        let mismatch = |supplied| ArityMismatch {
-            declared: declared.len(),
-            supplied,
-        };
-        match values.size_hint() {
-            (known, Some(upper)) if known == upper && known != declared.len() => {
-                return Err(mismatch(known));
-            }
-            _ => {}
-        }
-        let block = Arc::make_mut(&mut self.values);
-        for (supplied, offset) in declared.iter().enumerate() {
-            let value = values.next().ok_or_else(|| mismatch(supplied))?;
-            if let Some(offset) = *offset {
-                block[offset] = value;
-            }
-        }
-        match values.count() {
-            0 => Ok(()),
-            beyond => Err(mismatch(declared.len() + beyond)),
-        }
-    }
-
-    /// The value currently bound to the argument `u` names.
-    ///
-    /// # Errors
-    ///
-    /// [`UnknownUniform`] when `u` is not one of this program's arguments.
-    pub fn get(&self, u: Uniform) -> Result<f32, UnknownUniform> {
-        self.offset(u).map(|i| self.values[i])
-    }
-
-    /// The values in link order — what the kernel reads.
-    #[must_use]
-    pub fn values(&self) -> &[f32] {
-        &self.values
-    }
-}
 
 /// A horizontal band to collapse: `width` samples across, `rows` rows down,
 /// starting at some coordinate of the kernel's two-dimensional domain.
@@ -970,6 +757,7 @@ impl crate::Lattice {
 mod tests {
     use super::*;
     use alloc::vec;
+    use pixelflow_ir::Uniform;
 
     /// `x * 100 + y` — every sample names the coordinate it was taken at, so a
     /// misplaced row or column is visible in the value rather than only in a
