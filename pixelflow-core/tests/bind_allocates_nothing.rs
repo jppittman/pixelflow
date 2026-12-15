@@ -208,6 +208,40 @@ fn cold_and_resident_planes_allocate_nothing() {
     )
     .unwrap();
     assert_eq!(plan.planes.len(), 1);
+    // Exclude thread startup and teardown from the process-wide counter.
+    // All workers demand the same cold tile and then read it again.
+    let shared = plan.prepare();
+    let parallel = Manifold::compile(&open, [8; 2]).with_cache(&shared);
+    let rendezvous = std::sync::Barrier::new(5);
+    let mut results = [[0.; 64]; 4];
+    std::thread::scope(|scope| {
+        for out in &mut results {
+            let gate = &rendezvous;
+            let frame = &parallel;
+            scope.spawn(move || {
+                gate.wait();
+                for _ in 0..2 {
+                    gate.wait();
+                    frame.collapse_rows(PlaneRegion::rows(8, 0, 8), out, 8);
+                    gate.wait();
+                }
+                gate.wait();
+            });
+        }
+        rendezvous.wait();
+        let counts = [(); 2].map(|_| {
+            allocations_during(|| {
+                rendezvous.wait();
+                rendezvous.wait();
+            })
+        });
+        rendezvous.wait();
+        assert_eq!(counts, [0, 0], "concurrent cold and warm collapse");
+    });
+    assert_eq!(shared.samples(), (64, 64));
+    assert!(results[0].iter().any(|&v| v != 0.));
+    assert!(results.iter().all(|out| out == &results[0]));
+
     let cache = plan.prepare();
     let program = Manifold::compile(&open, [8; 2]).with_cache(&cache);
     let mut block = program.block();
