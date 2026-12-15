@@ -71,7 +71,9 @@ the glow and the half-pixel antialiasing fringe. `moon.select(sky)` uses
 that box to skip the material outside it. Paint over the same sky inside
 the box so the result agrees at its edges. In a stack of layers, blend
 over the layers below, then select the finished colors in painter priority
-order. Mixing independent choice trees can multiply their leaf counts.
+order. A blend reads each input as four continuous channels. This keeps
+independent choices from multiplying their leaf counts. A choice passed
+directly to the packer still selects between complete words.
 
 ### Lighting a moving silhouette
 
