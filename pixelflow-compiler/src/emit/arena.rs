@@ -2,8 +2,8 @@
 //! the snippets every emitted statement is spelled with.
 
 use super::host::EntryContext;
-use pixelflow_ir::arena::{ExprArena, ExprId, ExprNode};
-use pixelflow_ir::{Bound, Fold, FoldHeader, Lit, OpKind};
+use pixelflow_ir::arena::{ExprArena, ExprId};
+use pixelflow_ir::{Bound, ExprData, Fold, FoldHeader, Lit, Node, OpKind, SideTable};
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
 use syn::Ident;
@@ -81,14 +81,16 @@ pub(super) fn arena_to_tokens(
         .iter()
         .enumerate()
         .map(|(slot, value)| declare_uniform(&uniform_var(slot as u64), value));
-    let nodes = reached(arena, root).into_iter().map(|id| {
-        let var = node_var(id);
-        let expr = node(arena, id, context);
+    let positions = positions(arena);
+    let var_of = |n: Node<'_, ExprData>| node_var(positions[n]);
+    let nodes = reached(arena, root).into_iter().map(|n| {
+        let var = var_of(n);
+        let expr = node(n, &var_of, context);
         emitted! {
             let #var = #expr;
         }
     });
-    let root_ident = node_var(root);
+    let root_ident = var_of(arena.at(root));
     emitted! {{
         let mut __arena = ::pixelflow_core::__macro::ir::arena::ExprArena::new();
         #(#decls)*
@@ -103,35 +105,46 @@ fn uniform_var(slot: u64) -> Ident {
     local("__u", slot)
 }
 
-/// The variable holding a node's id in the arena being built.
-fn node_var(id: ExprId) -> Ident {
-    local("__e", u64::from(id.0))
+/// The variable holding the node at `position` in the arena being built.
+fn node_var(position: u64) -> Ident {
+    local("__e", position)
+}
+
+/// Where each node of `arena` sits in its order: the number its variable is
+/// spelled with.
+fn positions(arena: &ExprArena) -> SideTable<u64> {
+    let mut positions = arena.dag().side_table(0);
+    for (position, n) in arena.dag().iter().enumerate() {
+        positions[n] = position as u64;
+    }
+    positions
 }
 
 /// The nodes `root` reaches, in the arena's order, children before parents:
 /// what the emitted code builds. A node nothing reads — an unread
 /// parameter's leaf — is not rebuilt; its uniform is still declared.
-fn reached(arena: &ExprArena, root: ExprId) -> Vec<ExprId> {
-    let mut reached = vec![false; arena.len()];
-    let mut stack = vec![root];
-    while let Some(id) = stack.pop() {
-        if std::mem::replace(&mut reached[id.0 as usize], true) {
+fn reached(arena: &ExprArena, root: ExprId) -> Vec<Node<'_, ExprData>> {
+    let mut reached = arena.dag().side_table(false);
+    let mut stack = vec![arena.at(root)];
+    while let Some(n) = stack.pop() {
+        if std::mem::replace(&mut reached[n], true) {
             continue;
         }
-        stack.extend(arena.children(id));
+        stack.extend(n.children());
     }
-    arena
-        .nodes()
-        .map(|(id, _)| id)
-        .filter(|id| reached[id.0 as usize])
-        .collect()
+    arena.dag().iter().filter(|n| reached[*n]).collect()
 }
 
-/// One node, built in `__arena` from the nodes before it.
-fn node(arena: &ExprArena, id: ExprId, _context: &EntryContext) -> TokenStream {
-    match arena.node(id) {
-        ExprNode::Var(i) => emitted! { __arena.push_var(#i) },
-        ExprNode::Placeholder(identity) => {
+/// One node, built in `__arena` from the nodes before it. `var_of` names the
+/// variable holding a node.
+fn node(
+    n: Node<'_, ExprData>,
+    var_of: &dyn Fn(Node<'_, ExprData>) -> Ident,
+    _context: &EntryContext,
+) -> TokenStream {
+    match (*n, &*n.kids()) {
+        (ExprData::Var(i), _) => emitted! { __arena.push_var(#i) },
+        (ExprData::Placeholder(identity), _) => {
             panic!("emit: fold index scope {identity} escaped without its binder")
         }
         // By bit pattern, not as a decimal literal: `quote`'s `f32`
@@ -141,29 +154,29 @@ fn node(arena: &ExprArena, id: ExprId, _context: &EntryContext) -> TokenStream {
         // `BitAnd`'s monoid identity and therefore `all_over`'s seed, and
         // the folder produces those. Bits also roundtrip exactly, with
         // no decimal-formatting question to get wrong.
-        ExprNode::Const(Lit::Real(v)) => {
+        (ExprData::Const(Lit::Real(v)), _) => {
             let bits = v.to_bits();
             emitted! { __arena.push_const(f32::from_bits(#bits)) }
         }
-        ExprNode::Const(Lit::Mask(value)) => {
+        (ExprData::Const(Lit::Mask(value)), _) => {
             emitted! { __arena.push_lit(::pixelflow_core::__macro::ir::Lit::Mask(#value)) }
         }
-        ExprNode::Param(k) => panic!(
-            "kernel! produced ExprNode::Param({k}) in an expanded entry; the language has no parameter holes"
+        (ExprData::Param(k), _) => panic!(
+            "kernel! produced ExprData::Param({k}) in an expanded entry; the language has no parameter holes"
         ),
         // No body can spell a buffer: the language has none
         // (docs/DENOTATION.md §11), so one here is a front-end bug. Fail
         // loud rather than emit a node that references a buffer table the
         // emitted code never declares.
-        ExprNode::Buffer(b) => {
+        (ExprData::Buffer(b), _) => {
             panic!(
-                "kernel! produced ExprNode::Buffer({}) — the language has no buffers \
+                "kernel! produced ExprData::Buffer({}) — the language has no buffers \
                  (docs/DENOTATION.md §11)",
                 b.0
             )
         }
         // An argument: the slot declared above for it.
-        ExprNode::Uniform(u) => {
+        (ExprData::Uniform(u), _) => {
             let slot = uniform_var(u.0);
             emitted! { __arena.push_uniform(#slot) }
         }
@@ -171,49 +184,55 @@ fn node(arena: &ExprArena, id: ExprId, _context: &EntryContext) -> TokenStream {
         // time — a runtime value, and the key it carries names a store
         // in the *build host's* process, which the compiled program is
         // not. Emitting one would name nothing.
-        ExprNode::Ref(k) | ExprNode::Apply(k, ..) => {
+        (ExprData::Ref(k) | ExprData::Apply(k), _) => {
             panic!(
                 "kernel! produced a reference to {k:?} — a reference names a kernel \
                  interned in this process, which the emitted program does not share"
             )
         }
-        ExprNode::Unary(op, child) => {
+        (ExprData::Op(op), &[child]) => {
             let op_code = opkind_to_tokens(op);
-            let child = node_var(child);
+            let child = var_of(child);
             emitted! { __arena.push_unary(#op_code, #child) }
         }
-        ExprNode::Binary(op, a, b) => {
+        (ExprData::Op(op), &[a, b]) => {
             let op_code = opkind_to_tokens(op);
-            let (a, b) = (node_var(a), node_var(b));
+            let (a, b) = (var_of(a), var_of(b));
             emitted! { __arena.push_binary(#op_code, #a, #b) }
         }
-        ExprNode::Ternary(op, a, b, c) => {
+        (ExprData::Op(op), &[a, b, c]) => {
             let op_code = opkind_to_tokens(op);
-            let (a, b, c) = (node_var(a), node_var(b), node_var(c));
+            let (a, b, c) = (var_of(a), var_of(b), var_of(c));
             emitted! { __arena.push_ternary(#op_code, #a, #b, #c) }
         }
-        ExprNode::Nary(op, ..) => {
+        (ExprData::Op(op), kids @ ([] | [_, _, _, _, ..])) => {
             let op_code = opkind_to_tokens(op);
-            let children: Vec<Ident> = arena.children(id).map(node_var).collect();
+            let children: Vec<Ident> = kids.iter().map(|k| var_of(*k)).collect();
             emitted! { __arena.push_nary(#op_code, &[#(#children),*]) }
         }
         // A fold's metadata is a `Fold`, whose fields are private
         // precisely so no caller can assemble one that means nothing —
         // so it travels the way the two cache keys carry it, as bits
         // with a total inverse on the far side.
-        ExprNode::Reduce { fold, lo, hi, body } => {
-            let body = node_var(body);
-            let decoded = fold_from_bits(fold);
+        (ExprData::Reduce(header), &[body, ref values @ ..]) => {
+            let body = var_of(body);
+            let decoded = fold_from_bits(header.fold());
             let bound = |bound| match bound {
                 Bound::Lit(count) => emitted!(::pixelflow_core::__macro::ir::Bound::Lit(#count)),
                 Bound::Value(term) => {
-                    let term = node_var(term);
+                    let term = var_of(term);
                     emitted!(::pixelflow_core::__macro::ir::Bound::Value(#term))
                 }
             };
+            let (lo, hi) = header.attach(values.iter().copied());
             let (lo, hi) = (bound(lo), bound(hi));
             emitted! { __arena.push_reduce(#decoded, #lo, #hi, #body) }
         }
+        (ExprData::Reduce(_), kids) => panic!(
+            "emit: {:?} has {} children, which no node of its kind has",
+            *n,
+            kids.len()
+        ),
     }
 }
 
