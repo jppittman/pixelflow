@@ -55,7 +55,6 @@ pixelflow-ir = { path = "../pixelflow-ir" }
 pixelflow-search = { path = "../pixelflow-search" }
 pixelflow-codegen = { path = "../pixelflow-codegen" }
 test-log = "0.2"
-rexpect = "0.6"
 criterion = "0.5"
 
 [[bench]]

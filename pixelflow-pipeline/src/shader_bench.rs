@@ -61,17 +61,13 @@
 //! a simplification of it. `domain_warp_fbm` below keeps one warp level and
 //! two fbm octaves instead.
 
-use pixelflow_ir::kernel::{BuiltTerm, KernelBuilder};
-use pixelflow_ir::library::Terms;
 use pixelflow_ir::{Kernel, Uniform};
 use std::f32::consts::TAU;
 
-// Keep the recurrence state shared. Building these fractals by composing
-// whole Kernel values repeatedly copies the previous iterations.
-fn norm_squared(a: &mut KernelBuilder, x: BuiltTerm, y: BuiltTerm) -> BuiltTerm {
-    let xx = a.mul(x, x);
-    let yy = a.mul(y, y);
-    a.add(xx, yy)
+fn norm_squared(x: &Kernel, y: &Kernel) -> Kernel {
+    let xx = x.mul(x);
+    let yy = y.mul(y);
+    xx.add(&yy)
 }
 
 fn viewport(coord: Kernel, half: f32) -> Kernel {
@@ -198,61 +194,59 @@ fn mandelbrot_distance() -> Kernel {
     const ITERS: usize = 5;
     const BAILOUT2: f32 = 100.0;
 
-    let mut a = KernelBuilder::default();
-    let cx = a.graft(&viewport(Kernel::x(), 2.0));
-    let cy = a.graft(&viewport(Kernel::y(), 2.0));
+    let cx = viewport(Kernel::x(), 2.0);
+    let cy = viewport(Kernel::y(), 2.0);
 
-    let mut zx = a.constant(0.0);
-    let mut zy = a.constant(0.0);
-    let mut dzx = a.constant(0.0);
-    let mut dzy = a.constant(0.0);
-    let bail = a.constant(BAILOUT2);
-    let two = a.constant(2.0);
-    let one = a.constant(1.0);
+    let mut zx = Kernel::constant(0.0);
+    let mut zy = Kernel::constant(0.0);
+    let mut dzx = Kernel::constant(0.0);
+    let mut dzy = Kernel::constant(0.0);
+    let bail = Kernel::constant(BAILOUT2);
+    let two = Kernel::constant(2.0);
+    let one = Kernel::constant(1.0);
 
     for _ in 0..ITERS {
-        let r2 = norm_squared(&mut a, zx, zy);
-        let escaped = a.ge(r2, bail);
+        let r2 = norm_squared(&zx, &zy);
+        let escaped = r2.ge(&bail);
 
         // dz' = 2*(z*dz) + 1 (complex derivative recurrence).
-        let zx_dzx = a.mul(zx, dzx);
-        let zy_dzy = a.mul(zy, dzy);
-        let re = a.sub(zx_dzx, zy_dzy);
-        let re2 = a.mul(re, two);
-        let new_dzx = a.add(re2, one);
+        let zx_dzx = zx.mul(&dzx);
+        let zy_dzy = zy.mul(&dzy);
+        let re = zx_dzx.sub(&zy_dzy);
+        let re2 = re.mul(&two);
+        let new_dzx = re2.add(&one);
 
-        let zx_dzy = a.mul(zx, dzy);
-        let zy_dzx = a.mul(zy, dzx);
-        let im = a.add(zx_dzy, zy_dzx);
-        let new_dzy = a.mul(im, two);
+        let zx_dzy = zx.mul(&dzy);
+        let zy_dzx = zy.mul(&dzx);
+        let im = zx_dzy.add(&zy_dzx);
+        let new_dzy = im.mul(&two);
 
         // z = z*z + c.
-        let zx2 = a.mul(zx, zx);
-        let zy2 = a.mul(zy, zy);
-        let re_z = a.sub(zx2, zy2);
-        let new_zx = a.add(re_z, cx);
-        let zxzy = a.mul(zx, zy);
-        let im_z = a.mul(zxzy, two);
-        let new_zy = a.add(im_z, cy);
+        let zx2 = zx.mul(&zx);
+        let zy2 = zy.mul(&zy);
+        let re_z = zx2.sub(&zy2);
+        let new_zx = re_z.add(&cx);
+        let zxzy = zx.mul(&zy);
+        let im_z = zxzy.mul(&two);
+        let new_zy = im_z.add(&cy);
 
-        zx = a.select(escaped, zx, new_zx);
-        zy = a.select(escaped, zy, new_zy);
-        dzx = a.select(escaped, dzx, new_dzx);
-        dzy = a.select(escaped, dzy, new_dzy);
+        zx = escaped.select(&zx, &new_zx);
+        zy = escaped.select(&zy, &new_zy);
+        dzx = escaped.select(&dzx, &new_dzx);
+        dzy = escaped.select(&dzy, &new_dzy);
     }
 
-    let m2 = norm_squared(&mut a, zx, zy);
-    let eps = a.constant(1e-6);
-    let m2s = a.max(m2, eps);
-    let dz2 = norm_squared(&mut a, dzx, dzy);
-    let dz2s = a.max(dz2, eps);
-    let ratio = a.div(m2s, dz2s);
-    let sr = a.sqrt(ratio);
-    let lm = a.ln(m2s);
-    let half = a.constant(0.5);
-    let hl = a.mul(lm, half);
-    let root = a.mul(sr, hl);
-    a.finish(root)
+    let m2 = norm_squared(&zx, &zy);
+    let eps = Kernel::constant(1e-6);
+    let m2s = m2.max(&eps);
+    let dz2 = norm_squared(&dzx, &dzy);
+    let dz2s = dz2.max(&eps);
+    let ratio = m2s.div(&dz2s);
+    let sr = ratio.sqrt();
+    let lm = m2s.ln();
+    let half = Kernel::constant(0.5);
+    let hl = lm.mul(&half);
+    sr.mul(&hl)
 }
 
 /// `sdPentagram` — a five-pointed star SDF, built from two reflections
@@ -661,52 +655,50 @@ fn julia_set() -> Kernel {
     const CX: f32 = -0.4;
     const CY: f32 = 0.6;
 
-    let mut a = KernelBuilder::default();
-    let mut zx = a.graft(&viewport(Kernel::x(), 1.6));
-    let mut zy = a.graft(&viewport(Kernel::y(), 1.6));
-    let cx = a.constant(CX);
-    let cy = a.constant(CY);
-    let bail = a.constant(BAILOUT2);
-    let two = a.constant(2.0);
+    let mut zx = viewport(Kernel::x(), 1.6);
+    let mut zy = viewport(Kernel::y(), 1.6);
+    let cx = Kernel::constant(CX);
+    let cy = Kernel::constant(CY);
+    let bail = Kernel::constant(BAILOUT2);
+    let two = Kernel::constant(2.0);
 
     for _ in 0..ITERS {
-        let r2 = norm_squared(&mut a, zx, zy);
-        let escaped = a.ge(r2, bail);
+        let r2 = norm_squared(&zx, &zy);
+        let escaped = r2.ge(&bail);
 
         // z^2 = (zx^2 - zy^2, 2*zx*zy).
-        let zx2 = a.mul(zx, zx);
-        let zy2 = a.mul(zy, zy);
-        let z2x = a.sub(zx2, zy2);
-        let zxzy = a.mul(zx, zy);
-        let z2y = a.mul(zxzy, two);
+        let zx2 = zx.mul(&zx);
+        let zy2 = zy.mul(&zy);
+        let z2x = zx2.sub(&zy2);
+        let zxzy = zx.mul(&zy);
+        let z2y = zxzy.mul(&two);
 
         // z^3 = z^2 * z.
-        let a1 = a.mul(z2x, zx);
-        let a2 = a.mul(z2y, zy);
-        let z3x = a.sub(a1, a2);
-        let a3 = a.mul(z2x, zy);
-        let a4 = a.mul(z2y, zx);
-        let z3y = a.add(a3, a4);
+        let a1 = z2x.mul(&zx);
+        let a2 = z2y.mul(&zy);
+        let z3x = a1.sub(&a2);
+        let a3 = z2x.mul(&zy);
+        let a4 = z2y.mul(&zx);
+        let z3y = a3.add(&a4);
 
-        let new_zx = a.add(z3x, cx);
-        let new_zy = a.add(z3y, cy);
+        let new_zx = z3x.add(&cx);
+        let new_zy = z3y.add(&cy);
 
-        zx = a.select(escaped, zx, new_zx);
-        zy = a.select(escaped, zy, new_zy);
+        zx = escaped.select(&zx, &new_zx);
+        zy = escaped.select(&zy, &new_zy);
     }
 
-    let r2f = norm_squared(&mut a, zx, zy);
-    let eps = a.constant(1.0001);
-    let r2s = a.max(r2f, eps);
-    let l1 = a.log2(r2s);
-    let halfk = a.constant(0.5);
-    let l1h = a.mul(l1, halfk);
-    let floor_eps = a.constant(0.0001);
-    let l1he = a.max(l1h, floor_eps);
-    let l2 = a.log2(l1he);
-    let itersk = a.constant(ITERS as f32);
-    let root = a.sub(itersk, l2);
-    a.finish(root)
+    let r2f = norm_squared(&zx, &zy);
+    let eps = Kernel::constant(1.0001);
+    let r2s = r2f.max(&eps);
+    let l1 = r2s.log2();
+    let halfk = Kernel::constant(0.5);
+    let l1h = l1.mul(&halfk);
+    let floor_eps = Kernel::constant(0.0001);
+    let l1he = l1h.max(&floor_eps);
+    let l2 = l1he.log2();
+    let itersk = Kernel::constant(ITERS as f32);
+    itersk.sub(&l2)
 }
 
 /// Radial vignette plus a thin highlight ring, both built from the standard

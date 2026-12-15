@@ -133,4 +133,59 @@ mod tests {
         assert_eq!(osc("52;c;not base64!"), None);
         assert_eq!(osc("52;c;/w=="), None, "0xFF is not UTF-8");
     }
+
+    #[test]
+    fn it_should_preserve_interior_nul_bytes_in_osc_title_and_clipboard_payloads() {
+        use crate::ansi::{AnsiParser, AnsiProcessor, AnsiSink};
+
+        struct ActionCollector {
+            emulator: TerminalEmulator,
+            actions: Vec<EmulatorAction>,
+        }
+
+        impl AnsiSink for ActionCollector {
+            fn text(&mut self, _run: &str) {}
+
+            fn command(&mut self, command: AnsiCommand) {
+                if let Some(action) = self.emulator.interpret_input(EmulatorInput::Ansi(command)) {
+                    self.actions.push(action);
+                }
+            }
+        }
+
+        assert_eq!(
+            osc("0;hello\0world"),
+            Some(EmulatorAction::SetTitle("hello\0world".to_string()))
+        );
+        assert_eq!(
+            osc("2;hello\0world"),
+            Some(EmulatorAction::SetTitle("hello\0world".to_string()))
+        );
+        // "YQBi" decodes to "a\0b".
+        assert_eq!(osc("52;c;YQBi"), copy(Selection::Clipboard, "a\0b"));
+
+        let mut parser = AnsiProcessor::new();
+        let mut collector = ActionCollector {
+            emulator: TerminalEmulator::new(80, 24),
+            actions: Vec::new(),
+        };
+        for raw in [
+            b"\x1b]0;hello\x00world\x07".as_slice(),
+            b"\x1b]52;c;YQBi\x07".as_slice(),
+        ] {
+            let mut batch = parser.process_bytes(raw);
+            batch.drain_into(&mut collector);
+        }
+
+        assert_eq!(
+            collector.actions,
+            vec![
+                EmulatorAction::SetTitle("hello\0world".to_string()),
+                EmulatorAction::Copy {
+                    selection: Selection::Clipboard,
+                    text: "a\0b".to_string(),
+                },
+            ]
+        );
+    }
 }

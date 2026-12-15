@@ -88,7 +88,6 @@
 use super::monotone::MonotoneQuad;
 use super::outline::{Outline, Point, Segment};
 use pixelflow_core::{BoundManifold, DiscreteManifold, Kernel, Lattice, Manifold, Monoid, Uniform};
-use pixelflow_ir::library::{self, BuiltTerm, KernelBuilder, Terms};
 
 /// How far coverage can reach past the outline, in the frame the kernel is
 /// built in. The pixel is a unit square about the sample, so half a unit is
@@ -643,50 +642,50 @@ fn row_at<'a>(table: &'a Kernel, i: &'a Kernel) -> impl Fn(usize) -> Kernel + 'a
 /// ([`Piece::oriented`]) is what makes the certified arc the glyph's arc:
 /// for a real row the floor moves nothing.
 #[derive(Clone)]
-struct Rise<E> {
-    step: E,
-    bend: E,
+struct Rise {
+    step: Kernel,
+    bend: Kernel,
 }
 
-impl<E: Clone> Rise<E> {
+impl Rise {
     /// The rise whose control-polygon steps are `first` and `second`, each
     /// floored at `0`.
-    fn certified<T: Terms<Term = E>>(terms: &mut T, [first, second]: [E; 2]) -> Self {
-        let zero = terms.constant(0.0);
-        let step = terms.max(first, zero.clone());
-        let second = terms.max(second, zero);
-        let bend = terms.sub(second, step.clone());
+    fn certified([first, second]: [Kernel; 2]) -> Self {
+        let zero = Kernel::constant(0.0);
+        let step = first.max(&zero);
+        let second = second.max(&zero);
+        let bend = second.sub(&step);
         Self { step, bend }
     }
 
     /// `2·step + bend·s`: the factor [`Rise::at`] and [`Rise::climb`] share.
-    fn slope_through<T: Terms<Term = E>>(&self, terms: &mut T, s: E) -> E {
-        let twice = terms.add(self.step.clone(), self.step.clone());
-        let bent = terms.mul(self.bend.clone(), s);
-        terms.add(twice, bent)
+    fn slope_through(&self, s: Kernel) -> Kernel {
+        let twice = self.step.add(&self.step);
+        let bent = self.bend.mul(&s);
+        twice.add(&bent)
     }
 
     /// `q(t)`.
-    fn at<T: Terms<Term = E>>(&self, terms: &mut T, t: E) -> E {
-        let slope = self.slope_through(terms, t.clone());
-        terms.mul(t, slope)
+    fn at(&self, t: Kernel) -> Kernel {
+        let slope = self.slope_through(t.clone());
+        t.mul(&slope)
     }
 
     /// `Δ(s, t) = q(t) − q(s) = (t − s)·(2·step + bend·(s + t))`: how far
     /// the rise climbs from `s` to `t`, as one product, so an empty span is
     /// exactly `0`.
-    fn climb<T: Terms<Term = E>>(&self, terms: &mut T, [s, t]: [E; 2]) -> E {
-        let width = terms.sub(t.clone(), s.clone());
-        let span = terms.add(s, t);
-        let slope = self.slope_through(terms, span);
-        terms.mul(width, slope)
+    fn climb(&self, [s, t]: [Kernel; 2]) -> Kernel {
+        let width = t.sub(&s);
+        let span = s.add(&t);
+        let slope = self.slope_through(span);
+        width.mul(&slope)
     }
 
     /// `clamp(τ(δ), lo, hi)`: where the rise reaches `δ`, held to
     /// `[lo, hi]` — `τ` being `Rise::monotone_root`.
-    fn reaches<T: Terms<Term = E>>(&self, terms: &mut T, delta: E, bounds: [E; 2]) -> E {
-        let root = self.monotone_root(terms, delta);
-        library::clamp(terms, root, bounds)
+    fn reaches(&self, delta: Kernel, bounds: [Kernel; 2]) -> Kernel {
+        let [lo, hi] = bounds;
+        self.monotone_root(delta).clamp(&lo, &hi)
     }
 
     /// `τ(δ) = δ / max(step + √max(step² + bend·δ, 0), ROOT_FLOOR)`: the
@@ -731,32 +730,32 @@ impl<E: Clone> Rise<E> {
     /// computed once is exact. Measured, a line read through one step column
     /// with `δ/d` extracted a `recip`: `3.9e-2` of coverage wrong at AVX2,
     /// `3.5e-3` at AVX-512 (`adversarial`'s one-step-column case pins it).
-    fn monotone_root<T: Terms<Term = E>>(&self, terms: &mut T, delta: E) -> E {
-        let square = terms.mul(self.step.clone(), self.step.clone());
-        let reach = terms.mul(self.bend.clone(), delta.clone());
-        let radicand = terms.add(square, reach);
-        let real = terms.constant(RADICAND_FLOOR);
-        let radicand = terms.max(radicand, real);
-        let root = terms.sqrt(radicand);
-        let denominator = terms.add(self.step.clone(), root);
-        let floor = terms.constant(ROOT_FLOOR);
-        let denominator = terms.max(denominator, floor);
-        let one = terms.constant(1.0);
-        let reciprocal = terms.div(one, denominator);
-        terms.mul(delta, reciprocal)
+    fn monotone_root(&self, delta: Kernel) -> Kernel {
+        let square = self.step.mul(&self.step);
+        let reach = self.bend.mul(&delta);
+        let radicand = square.add(&reach);
+        let real = Kernel::constant(RADICAND_FLOOR);
+        let radicand = radicand.max(&real);
+        let root = radicand.sqrt();
+        let denominator = self.step.add(&root);
+        let floor = Kernel::constant(ROOT_FLOOR);
+        let denominator = denominator.max(&floor);
+        let one = Kernel::constant(1.0);
+        let reciprocal = one.div(&denominator);
+        delta.mul(&reciprocal)
     }
 }
 
 /// One piece's arc as the kernel reads it: from `(x₀, y₀)`, rising in both
 /// coordinates.
-struct RisingArc<E> {
-    x0: E,
-    y0: E,
-    x: Rise<E>,
-    y: Rise<E>,
+struct RisingArc {
+    x0: Kernel,
+    y0: Kernel,
+    x: Rise,
+    y: Rise,
 }
 
-impl<E: Clone> RisingArc<E> {
+impl RisingArc {
     /// **The area of the pixel about `(x, y)` left of the arc, within the
     /// arc's band of rows**, in closed form.
     ///
@@ -838,49 +837,47 @@ impl<E: Clone> RisingArc<E> {
     ///   (`tests/glyph_exact_area.rs`, `tests/glyph_area_edge_cases.rs`),
     ///   and within `2⁻²⁰·(1 + extent)` arc by arc (this module's
     ///   `adversarial` tests, which use a quarter of it).
-    fn pixel_area<T: Terms<Term = E>>(&self, terms: &mut T, [x, y]: [E; 2]) -> E {
-        let zero = terms.constant(0.0);
-        let one = terms.constant(1.0);
-        let half = terms.constant(PIXEL_HALF);
-        let across = terms.sub(x, self.x0.clone());
-        let up = terms.sub(y, self.y0.clone());
+    fn pixel_area(&self, [x, y]: [Kernel; 2]) -> Kernel {
+        let zero = Kernel::constant(0.0);
+        let one = Kernel::constant(1.0);
+        let half = Kernel::constant(PIXEL_HALF);
+        let across = x.sub(&self.x0);
+        let up = y.sub(&self.y0);
         // `L − x₀` and `L + 1 − x₀`: the pixel's left and right edges, and
         // its lowest and highest rows, measured from the arc's start.
-        let left = terms.sub(across.clone(), half.clone());
-        let right = terms.add(across, half.clone());
-        let lowest = terms.sub(up.clone(), half.clone());
-        let highest = terms.add(up, half.clone());
+        let left = across.sub(&half);
+        let right = across.add(&half);
+        let lowest = up.sub(&half);
+        let highest = up.add(&half);
 
-        let t0 = self.y.reaches(terms, lowest, [zero.clone(), one.clone()]);
-        let t1 = self.y.reaches(terms, highest, [zero, one]);
-        let t_left = self
-            .x
-            .reaches(terms, left.clone(), [t0.clone(), t1.clone()]);
-        let t_right = self.x.reaches(terms, right, [t0, t1.clone()]);
+        let t0 = self.y.reaches(lowest, [zero.clone(), one.clone()]);
+        let t1 = self.y.reaches(highest, [zero, one]);
+        let t_left = self.x.reaches(left.clone(), [t0.clone(), t1.clone()]);
+        let t_right = self.x.reaches(right, [t0, t1.clone()]);
 
-        let right_of_the_pixel = self.y.climb(terms, [t_right.clone(), t1]);
+        let right_of_the_pixel = self.y.climb([t_right.clone(), t1]);
 
-        let x_left = self.x.at(terms, t_left.clone());
-        let x_left = terms.sub(x_left, left.clone());
-        let x_right = self.x.at(terms, t_right.clone());
-        let x_right = terms.sub(x_right, left);
-        let ends = terms.add(x_left, x_right);
-        let mean = terms.mul(half, ends);
-        let rise = self.y.climb(terms, [t_left.clone(), t_right.clone()]);
-        let trapezoid = terms.mul(mean, rise);
+        let x_left = self.x.at(t_left.clone());
+        let x_left = x_left.sub(&left);
+        let x_right = self.x.at(t_right.clone());
+        let x_right = x_right.sub(&left);
+        let ends = x_left.add(&x_right);
+        let mean = half.mul(&ends);
+        let rise = self.y.climb([t_left.clone(), t_right.clone()]);
+        let trapezoid = mean.mul(&rise);
 
-        let x_over_y = terms.mul(self.x.step.clone(), self.y.bend.clone());
-        let y_over_x = terms.mul(self.y.step.clone(), self.x.bend.clone());
-        let twist = terms.sub(x_over_y, y_over_x);
-        let third = terms.constant(ONE_THIRD);
-        let k = terms.mul(third, twist);
-        let w = terms.sub(t_right, t_left);
-        let square = terms.mul(w.clone(), w.clone());
-        let cube = terms.mul(square, w);
-        let bow = terms.mul(k, cube);
+        let x_over_y = self.x.step.mul(&self.y.bend);
+        let y_over_x = self.y.step.mul(&self.x.bend);
+        let twist = x_over_y.sub(&y_over_x);
+        let third = Kernel::constant(ONE_THIRD);
+        let k = third.mul(&twist);
+        let w = t_right.sub(&t_left);
+        let square = w.mul(&w);
+        let cube = square.mul(&w);
+        let bow = k.mul(&cube);
 
-        let between = terms.add(trapezoid, bow);
-        terms.add(right_of_the_pixel, between)
+        let between = trapezoid.add(&bow);
+        right_of_the_pixel.add(&between)
     }
 }
 
@@ -896,29 +893,24 @@ impl<E: Clone> RisingArc<E> {
 /// `0` — and its mask depends on the row and the piece alone, uniform over
 /// a batch: an `If` a guard may lower to a jump over the whole body.
 fn piece_term(c: Coeff) -> Kernel {
-    let mut term = KernelBuilder::default();
-    let row: [BuiltTerm; PIECE_ROW_COLS] = core::array::from_fn(|k| term.graft(&c(k)));
-    let x = term.graft(&Kernel::x());
-    let y = term.graft(&Kernel::y());
-    let arena = &mut term;
+    let row: [Kernel; PIECE_ROW_COLS] = core::array::from_fn(c);
+    let (x, y) = (Kernel::x(), Kernel::y());
 
     let [x0, e0x, e1x, y0, e0y, e1y, sigma, reflect, rows_lo, rows_hi] = row;
     let arc = RisingArc {
         x0,
         y0,
-        x: Rise::certified(arena, [e0x, e1x]),
-        y: Rise::certified(arena, [e0y, e1y]),
+        x: Rise::certified([e0x, e1x]),
+        y: Rise::certified([e0y, e1y]),
     };
-    let reflected = arena.mul(reflect, y);
-    let area = arc.pixel_area(arena, [x, reflected]);
-    let signed = arena.mul(sigma, area);
+    let reflected = reflect.mul(&y);
+    let area = arc.pixel_area([x, reflected]);
+    let signed = sigma.mul(&area);
 
-    let above = arena.gt(y, rows_lo);
-    let below = arena.lt(y, rows_hi);
-    let reaches = arena.and(above, below);
-    let zero = arena.constant(0.0);
-    let cut = arena.select(reaches, signed, zero);
-    term.finish(cut)
+    let above = y.gt(&rows_lo);
+    let below = y.lt(&rows_hi);
+    let reaches = above.and(&below);
+    reaches.select(signed, Kernel::constant(0.0))
 }
 
 /// `value` rounded to `f32` toward `−∞`.
