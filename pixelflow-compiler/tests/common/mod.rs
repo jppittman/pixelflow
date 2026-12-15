@@ -4,7 +4,6 @@
 #![allow(dead_code)]
 
 use pixelflow_core::{Kernel, Lattice};
-use pixelflow_ir::key::canonical;
 
 /// The sample the values are read at: `X = 3`, `Y = 5`, so every binding in a
 /// body has a distinct value.
@@ -26,13 +25,10 @@ pub fn y() -> Kernel {
 /// Compare the canonical expressions after linking call boundaries. The tables beside it say which argument each slot
 /// binds, and two instances of one argument are two identities.
 pub fn assert_same_program(written: &Kernel, built: &Kernel) {
-    let (written_arena, written_root) = written.linked_parts();
-    let (built_arena, built_root) = built.linked_parts();
+    let (written, built) = (written.linked(), built.linked());
     assert_eq!(
-        canonical(&written_arena, written_root).key,
-        canonical(&built_arena, built_root).key,
-        "written: {}\nbuilt:   {}",
-        written_arena.display(written_root),
-        built_arena.display(built_root),
+        written.term().canonical().key,
+        built.term().canonical().key,
+        "written and built are different programs",
     );
 }

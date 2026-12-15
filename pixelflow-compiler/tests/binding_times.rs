@@ -18,7 +18,6 @@
 
 use pixelflow_compiler::kernel;
 use pixelflow_core::{ArityMismatch, Kernel, Lattice, Manifold, Uniform};
-use pixelflow_ir::key::canonical;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
@@ -85,8 +84,7 @@ const UNIT: Bounds = Bounds {
 /// which number a kernel's arguments by slot and hold neither their
 /// identities nor their values.
 fn program_key(k: &Kernel) -> Vec<u8> {
-    let (arena, root) = k.parts();
-    canonical(arena, root).key
+    k.term().canonical().key
 }
 
 /// The address of the code `k` compiles to at `FRAME`'s shape: one compiled

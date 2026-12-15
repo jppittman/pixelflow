@@ -1,6 +1,8 @@
 //! Discover static subexpressions on the final pixel grid.
 use alloc::{vec, vec::Vec};
-use pixelflow_ir::{ExprArena, ExprId, ExprNode, Kernel, OpKind, variance::compute_arena_variance};
+use pixelflow_ir::{
+    ExprArena, ExprData, ExprId, ExprNode, Kernel, OpKind, variance::compute_arena_variance,
+};
 
 // Allow for addressing, cache misses and guards in addition to the gather.
 const PLANE_COST: usize = 10 * OpKind::Gather.default_cost();
@@ -53,8 +55,8 @@ impl<'a> Plan<'a> {
     /// Analyze the linked graph, counting shared work once.
     #[must_use]
     pub fn discover(field: &'a Kernel) -> Self {
-        let (arena, root) = field.linked_parts();
-        let (arena, root) = arena.compact(root);
+        let mut arena = ExprArena::new();
+        let root = arena.splice_term(field.linked().term());
         // Derivatives must see the continuous expression before sampling.
         if arena.nodes().any(|(id, _)| arena.kind(id) == OpKind::Dwrt) {
             return Self {
@@ -185,9 +187,13 @@ impl Plan<'_> {
         let mut planes = Vec::with_capacity(w * h * chosen.len());
         for candidate in chosen {
             let mut fragment = ExprArena::new();
-            let root = fragment.splice(&self.arena, candidate.id);
+            let root = fragment.splice_term(self.arena.term(candidate.id));
             assert!(
-                fragment.uniforms().is_empty(),
+                !fragment
+                    .term(root)
+                    .node()
+                    .descendants()
+                    .any(|n| matches!(*n, ExprData::Uniform(_))),
                 "a cached field reads a uniform"
             );
             let field = carry(Kernel::from_parts(fragment, root), self.field);
@@ -204,8 +210,7 @@ impl Plan<'_> {
                 Kernel::x(),
                 Kernel::y().add(&Kernel::constant((i * h) as f32)),
             );
-            let (arena, root) = sample.parts();
-            replacements.push((c.id, out.splice(arena, root)));
+            replacements.push((c.id, out.splice_term(sample.term())));
         }
         self.keep_applications(&mut out, &mut replacements);
         let root = out.splice_replacing(&self.arena, self.root, &replacements);
@@ -214,10 +219,11 @@ impl Plan<'_> {
     // Discovery sees through applications. Restore the original call wherever
     // doing so cannot reintroduce a subtree replaced by a plane read.
     fn keep_applications(&self, out: &mut ExprArena, cuts: &mut Vec<(ExprId, ExprId)>) {
-        let (source, _) = self.field.parts();
-        if !source.names_a_kernel() {
+        if !self.field.root().names_a_kernel() {
             return;
         }
+        let mut source = ExprArena::new();
+        source.splice_term(self.field.term());
         let mut crosses = vec![false; self.arena.len()];
         for &(id, _) in cuts.iter() {
             crosses[id.0 as usize] = true;
@@ -232,10 +238,10 @@ impl Plan<'_> {
                 continue;
             }
             let r = pixelflow_ir::passes::expand_refs(&mut expanded, id);
-            let key = index.splice(&expanded, r);
+            let key = index.splice_term(expanded.term(r));
             // Expansion can discard an unused argument entirely.
             if crosses.get(key.0 as usize) == Some(&false) {
-                cuts.push((key, out.splice(source, id)));
+                cuts.push((key, out.splice_term(source.term(id))));
                 crosses[key.0 as usize] = true;
             }
         }
@@ -243,7 +249,7 @@ impl Plan<'_> {
 }
 
 fn carry(mut result: Kernel, source: &Kernel) -> Kernel {
-    let (linked, _) = result.linked_parts();
+    let linked = result.linked();
     for (id, data) in source.buffer_data() {
         if linked.buffers().iter().any(|b| b.id == id) {
             result = result.with_buffer_data(id, data.clone());
@@ -282,8 +288,7 @@ mod tests {
     fn baking_keeps_calls_outside_the_static_frontier() {
         let clock = Uniform::new(1.).kernel();
         let moving = Kernel::x().sin().at(&clock, Kernel::y());
-        let (src, id) = moving.parts();
-        let ExprNode::Apply(key, ..) = src.node(id) else {
+        let ExprData::Apply(key) = *moving.root() else {
             panic!("expected an application")
         };
         let sky = expensive(Kernel::x().add(&Kernel::y()));
@@ -293,10 +298,9 @@ mod tests {
         let frame = plan.pixel_program([17, 3]);
         assert!(
             frame
-                .parts()
-                .0
-                .nodes()
-                .any(|(_, n)| matches!(n,ExprNode::Apply(k,..) if k==key))
+                .root()
+                .descendants()
+                .any(|n| matches!(*n, ExprData::Apply(k) if k == key))
         );
     }
 
@@ -323,7 +327,7 @@ mod tests {
         let plan = Plan::discover(&field);
         assert_eq!(plan.selected(extent).len(), 2);
         let cached = plan.pixel_program(extent);
-        assert_eq!(cached.linked_parts().0.buffers().len(), 1);
+        assert_eq!(cached.linked().buffers().len(), 1);
         let lattice = Lattice::new(extent);
         let render = |k: &Kernel, t: f32| {
             let program = lattice.compile(k);

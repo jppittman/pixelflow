@@ -758,7 +758,6 @@ impl CellGridFrame {
 mod tests {
     use super::*;
     use alloc::vec;
-    use pixelflow_ir::ExprArena;
 
     /// The 2x1 grid's shape: a 2-tile atlas of 4x4-content tiles with
     /// 1-texel aprons, laid out side by side (12x6 texels), over a 12x6
@@ -839,9 +838,9 @@ mod tests {
         let CellGridKernels {
             channels, buffers, ..
         } = shape.channel_kernels();
-        let (arena, root) = channels[0].linked_parts();
+        let linked = channels[0].linked();
 
-        let slots = arena.buffers();
+        let slots = linked.buffers();
         assert_eq!(
             slots.iter().filter(|d| d.id == buffers.cells).count(),
             1,
@@ -854,7 +853,7 @@ mod tests {
         );
         assert_eq!(slots.len(), 2, "exactly {{Cells, Atlas}}, nothing else");
         assert_eq!(
-            reachable_nodes(&arena, root),
+            linked.root().descendants().count(),
             CHANNEL_NODES,
             "composed node count"
         );
@@ -868,20 +867,6 @@ mod tests {
     /// Six raw slots replace eight derived ones. Three divisions and two
     /// tile offsets now live in the graph, all independent of X and Y.
     pub(crate) const CHANNEL_NODES: usize = 72;
-
-    fn reachable_nodes(arena: &ExprArena, root: pixelflow_ir::ExprId) -> usize {
-        let mut seen = vec![false; arena.len()];
-        let mut stack = vec![root];
-        let mut count = 0;
-        while let Some(id) = stack.pop() {
-            if core::mem::replace(&mut seen[id.0 as usize], true) {
-                continue;
-            }
-            count += 1;
-            stack.extend(arena.children(id));
-        }
-        count
-    }
 
     /// Row-major index into an 8-wide plane.
     fn px(row: usize, col: usize) -> usize {
