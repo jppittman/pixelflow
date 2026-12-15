@@ -8,9 +8,9 @@ use crate::egraph::CostModel;
 pub(super) use applications::frame;
 pub use applications::{ApplicationPlan, applications};
 use pixelflow_ir::{
-    ExprArena, ExprId, ExprNode, LatticeShape, Lit, OpKind,
+    ExprArena, ExprData, ExprId, ExprNode, LatticeShape, Lit, OpKind, Term,
     arena::{UniformDecl, UniformIdentity},
-    variance::compute_arena_variance,
+    variance,
 };
 
 /// A complete tiling. Invoke the inner program at each tile's global pixel
@@ -30,15 +30,21 @@ pub struct TilePlan {
 
 // Fold binders and differentiation require the unit walk before
 // pointwise search can substitute any coordinates.
-fn pointwise(a: &ExprArena, root: ExprId) -> bool {
-    let (linked, r) = pixelflow_ir::passes::expand_refs_owned(a, root);
-    let (linked, _) = linked.compact(r);
-    linked.nodes().all(|(_, n)| {
-        !matches!(
-            n,
-            ExprNode::Reduce { .. } | ExprNode::Binary(OpKind::Dwrt, ..)
-        )
-    })
+fn pointwise(term: Term<'_>) -> bool {
+    let flat = |t: Term<'_>| {
+        t.node().descendants().all(|n| {
+            !matches!(*n.get(), ExprData::Reduce(_))
+                && !(matches!(*n.get(), ExprData::Op(OpKind::Dwrt)) && n.child_count() == 2)
+        })
+    };
+    if !term.node().names_a_kernel() {
+        return flat(term);
+    }
+    // Linking builds, so it builds in an arena of its own.
+    let mut linked = ExprArena::new();
+    let root = linked.splice_term(term);
+    let root = pixelflow_ir::passes::expand_refs(&mut linked, root);
+    flat(linked.term(root))
 }
 
 /// Backend pricing for a complete pixel domain. The frame is always legal.
@@ -49,59 +55,50 @@ pub trait PixelCost {
     fn tile_cost(&self, tile: &TilePlan) -> Option<u128>;
 }
 
-/// [`pixel_tile`] of a term: the term spliced into an arena of its own, then
-/// tiled (docs/compiler/2026-12-14-one-term-two-phases.md §2).
+/// Select a cheaper complete factorization of a pixel-center domain, read
+/// from `term` where it is (docs/compiler/2026-12-14-one-term-two-phases.md
+/// §2): the early exits — no `Floor`, not pointwise — copy nothing, and only
+/// a term with a plan to search is built in an arena of the search's own.
+/// No candidate is legal outside this domain. A tie keeps the row traversal.
 ///
 /// # Errors
 ///
-/// As [`pixel_tile`].
+/// [`OptimizationError`](super::OptimizationError) when the e-graph declines
+/// a term the search saturates.
 pub fn pixel_tile_term(
     target: &impl PixelCost,
-    term: pixelflow_ir::Term<'_>,
-    extent: [u32; 2],
-) -> Result<Option<TilePlan>, super::OptimizationError> {
-    let mut arena = ExprArena::new();
-    let root = arena.splice_term(term);
-    pixel_tile(target, &arena, root, extent)
-}
-
-/// Select a cheaper complete factorization of a pixel-center domain.
-/// No candidate is legal outside this domain. A tie keeps the row traversal.
-pub fn pixel_tile(
-    target: &impl PixelCost,
-    a: &ExprArena,
-    root: ExprId,
+    term: Term<'_>,
     extent: [u32; 2],
 ) -> Result<Option<TilePlan>, super::OptimizationError> {
     if !extent.iter().all(|n| (1..=1 << 23).contains(n))
-        || !a
-            .nodes()
-            .any(|(_, n)| matches!(n, ExprNode::Unary(OpKind::Floor, _)))
+        || !term
+            .node()
+            .descendants()
+            .any(|n| matches!(*n.get(), ExprData::Op(OpKind::Floor)))
     {
         return Ok(None);
     }
-    if !pointwise(a, root) {
+    if !pointwise(term) {
         return Ok(None);
     }
-    let plans = if a.names_a_kernel() {
-        let variance = compute_arena_variance(a);
-        let candidate = a.nodes().any(|(_, n)| {
-            let ExprNode::Apply(_, x, y) = n else {
+    let plans = if term.node().names_a_kernel() {
+        let table = variance::table(term.node().dag());
+        let candidate = term.node().descendants().any(|n| {
+            let ExprData::Apply(_) = *n.get() else {
                 return false;
             };
-            [x, y]
-                .into_iter()
-                .any(|id| applications::partition(a, id, variance[id.0 as usize], extent).is_some())
+            n.children()
+                .any(|arg| applications::partition(arg, table[arg], extent).is_some())
         });
         if !candidate {
             return Ok(None);
         }
-        applications::search(a, root, extent, applications::partition)?
+        applications::search(term, extent, applications::partition)?
             .into_iter()
             .map(|c| c.plan)
             .collect()
     } else {
-        flat(a, root, extent)?
+        flat(term, extent)?
     };
     if plans.len() == 1 {
         return Ok(None);
@@ -114,6 +111,16 @@ pub fn pixel_tile(
         .filter(|(cost, _)| *cost < frame_cost)
         .min_by_key(|(cost, _)| *cost)
         .map(|(_, plan)| plan))
+}
+
+/// [`pixel_tile_term`] of an open arena's term.
+pub fn pixel_tile(
+    target: &impl PixelCost,
+    a: &ExprArena,
+    root: ExprId,
+    extent: [u32; 2],
+) -> Result<Option<TilePlan>, super::OptimizationError> {
+    pixel_tile_term(target, a.term(root), extent)
 }
 
 /// Recognize floor(axis * scale). Verify every coordinate instead of
@@ -184,7 +191,7 @@ fn score(
     tile: [u32; 2],
     axes: Vec<usize>,
 ) -> TilePlan {
-    let var = compute_arena_variance(&arena);
+    let var = variance::table(arena.dag());
     let shape = LatticeShape::new(tile);
     let costs = CostModel::latency_prior();
     let calls = u64::from(extent[0] / tile[0]) * u64::from(extent[1] / tile[1]);
@@ -192,7 +199,7 @@ fn score(
         .nodes()
         .map(|(id, _)| {
             u128::from(costs.cost(arena.kind(id)) as u64)
-                * u128::from(shape.evals(var[id.0 as usize]))
+                * u128::from(shape.evals(var[arena.at(id)]))
         })
         .sum::<u128>()
         * u128::from(calls);
@@ -221,18 +228,13 @@ pub fn discover(a: &ExprArena, root: ExprId, extent: [u32; 2]) -> Vec<TilePlan> 
         )),
         "requires a flat pointwise program"
     );
-    flat(a, root, extent).expect("flat tile search admission")
+    flat(a.term(root), extent).expect("flat tile search admission")
 }
 
-fn flat(
-    a: &ExprArena,
-    root: ExprId,
-    extent: [u32; 2],
-) -> Result<Vec<TilePlan>, super::OptimizationError> {
+fn flat(term: Term<'_>, extent: [u32; 2]) -> Result<Vec<TilePlan>, super::OptimizationError> {
     // Use the same frozen graph and slot remapping as ordinary extraction.
     let job = Job {
-        arena: a,
-        root,
+        term,
         leaves: &std::collections::BTreeMap::new(),
         alternatives: &[],
     };
@@ -246,7 +248,7 @@ fn flat(
             widths[axis].push(step);
         }
     }
-    let mut plans = vec![lower(&frame, output, extent, extent, a.uniforms())];
+    let mut plans = vec![lower(&frame, output, extent, extent, &term.env().uniforms)];
     for &w in &widths[0] {
         for &h in &widths[1] {
             let tile = [w, h];
@@ -254,7 +256,7 @@ fn flat(
                 continue;
             }
             let (body, result) = extract(tile)?;
-            plans.push(lower(&body, result, extent, tile, a.uniforms()));
+            plans.push(lower(&body, result, extent, tile, &term.env().uniforms));
         }
     }
     Ok(plans)
@@ -281,7 +283,7 @@ mod tests {
         assert_eq!(plans.len(), 4);
         let cell = plans.iter().find(|p| p.tile == [7, 3]).expect("7 by 3");
         assert_eq!(cell.axes.len(), 2);
-        assert!(compute_arena_variance(&cell.arena)[cell.root.0 as usize].is_const());
+        assert!(cell.arena.at(cell.root).variance().is_const());
         assert!(plans[0].axes.is_empty());
     }
 
@@ -293,8 +295,9 @@ mod tests {
         let dynamic = Kernel::x().mul(&scale).floor();
         let fixed = Kernel::y().mul(&Kernel::constant(0.5)).floor();
         let field = bias.add(&fixed).add(&dynamic);
-        let (a, r) = field.parts();
-        let plans = applications(a, r, [16, 8]);
+        let mut a = ExprArena::new();
+        let r = a.splice_term(field.term());
+        let plans = applications(&a, r, [16, 8]);
         assert_eq!(plans.len(), 2);
         for p in plans {
             assert_eq!(p.calls, 0);

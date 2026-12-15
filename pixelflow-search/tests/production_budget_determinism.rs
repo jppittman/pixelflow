@@ -39,7 +39,7 @@ fn fixture() -> (ExprArena, ExprId) {
 /// the arena is append-only and extraction emits children before parents,
 /// so this is already canonical for a given configuration.
 fn arena_shape(arena: &ExprArena, root: ExprId) -> Vec<u8> {
-    pixelflow_ir::key::canonical(arena, root).key
+    arena.term(root).canonical().key
 }
 
 // ---------------------------------------------------------------------------
