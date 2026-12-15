@@ -234,7 +234,7 @@ mod tests {
         target.cursor = 5_760_000 * 1_000_000 - 32;
         let mut samples = [0.; 65];
         target.render(&mut samples);
-        assert!((samples[31] - 1.).abs() < 1e-6);
+        assert!((samples[31] - 1.).abs() < 1e-6, "ramp samples: {samples:?}");
         assert_eq!(samples[32], 0.);
         assert!((samples[64] - 32. / 5_760_000.).abs() < 1e-10);
     }
