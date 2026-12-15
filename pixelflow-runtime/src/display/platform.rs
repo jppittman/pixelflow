@@ -84,6 +84,7 @@ pub struct PlatformActor<Ops: PlatformOps> {
     ops: Ops,
     engine_handle: EngineActorHandle,
     core: PlatformCore,
+    audio: crate::audio::AudioWindows,
     /// Reused across steps so a step's emits can be drained without reallocating the buffer.
     out: DriverOut,
 }
@@ -100,6 +101,7 @@ impl<Ops: PlatformOps> PlatformActor<Ops> {
                     crate::config::PerformanceConfig::default().target_fps,
                 )),
             },
+            audio: Default::default(),
             out: DriverOut::default(),
         }
     }
@@ -167,6 +169,7 @@ impl<Ops: PlatformOps> Actor<DisplayData, DisplayControl, DisplayMgmt> for Platf
     }
     fn handle_management(&mut self, msg: DisplayMgmt) -> HandlerResult {
         match msg {
+            DisplayMgmt::Audio(command) => self.audio.handle(command)?,
             DisplayMgmt::RequestWindow => self.apply(WindowInput::Request)?,
             other => self.ops.handle_management(other, &mut self.out)?,
         }

@@ -20,3 +20,17 @@ impl SampleLine for BoundManifold {
         self.collapse_rows(IndexRange::new(offset, 0, width, 1).into(), out, width);
     }
 }
+
+impl super::super::AudioScene {
+    /// Bind a kernel at Y = 0. An unlimited field needs a proven cycle,
+    /// except for literal zero, which needs no device samples.
+    #[must_use]
+    pub fn bind(
+        &mut self,
+        field: Kernel,
+        domain: impl Into<super::super::AudioDomain>,
+    ) -> super::super::Sound {
+        let audible = field.root().data().as_f32() != Some(0.);
+        self.register(audible.then_some(field), domain.into())
+    }
+}

@@ -95,10 +95,34 @@ unsafe extern "C" fn audio_render(device: *mut Device, frames: usize) -> *const 
     output.as_ptr()
 }
 
+impl AudioScene {
+    /// Bind a linked SIMD field for presentation on any window of this scene.
+    #[must_use]
+    pub fn bind(
+        &mut self,
+        field: Field,
+        domain: impl Into<super::super::AudioDomain>,
+    ) -> super::super::Sound {
+        self.register(Some(field), domain.into())
+    }
+}
+
+/// Bind a browser field to a sound without allocating a window.
+#[macro_export]
+macro_rules! web_sound {
+    ($scene:expr,$name:literal) => {{ $crate::web_field!($scene, $name, bind) }};
+}
+
 /// Register a cue emitted by the native browser exporter.
 #[macro_export]
 macro_rules! web_cue {
-    ($scene:expr,$name:literal) => {{
+    ($scene:expr,$name:literal) => {{ $crate::web_field!($scene, $name, add) }};
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! web_field {
+    ($scene:expr,$name:literal,$method:ident) => {{
         mod linked {
             include!(concat!(env!("PIXELFLOW_BUILD"), "/audio_", $name, ".rs"));
         }
@@ -108,6 +132,6 @@ macro_rules! web_cue {
             unsafe { collapse(0, 1, 0, args.as_ptr(), out.as_mut_ptr()) };
         })
         .with_cycle(CYCLE_SECONDS);
-        $scene.add(field, DURATION_NS.map(std::time::Duration::from_nanos))
+        $scene.$method(field, DURATION_NS.map(std::time::Duration::from_nanos))
     }};
 }

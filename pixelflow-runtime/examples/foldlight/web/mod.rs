@@ -6,16 +6,17 @@ mod draw;
 mod game;
 #[path = "../simulation.rs"]
 mod simulation;
-use pixelflow_runtime::{audio::AudioScene, platform::web::Bundle, web_cue, web_scene};
+use pixelflow_runtime::{audio::AudioScene, platform::web::Bundle, web_scene, web_sound};
 
 const SCENE: Bundle<{ game::PARAMETERS }> = web_scene!();
 
 #[unsafe(no_mangle)]
 pub extern "C" fn start() {
     let mut audio = AudioScene::default();
-    let jump = web_cue!(audio, "takeoff");
-    web_cue!(audio, "music").play().expect("start music");
-    let app = draw::application(Some(jump), |extent| draw::Shader {
+    let jump = web_sound!(audio, "takeoff");
+    let music = web_sound!(audio, "music");
+    let playback = simulation::Audio::new(&mut audio, jump, music).expect("start audio");
+    let app = draw::application(Some(playback), |extent| draw::Shader {
         extent,
         program: SCENE.program(extent),
     });

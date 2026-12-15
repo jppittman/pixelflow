@@ -1,6 +1,6 @@
 //! Foldlight — a little coordinate puzzle. Tap A/D to hop, W/S to bend,
 //! space to flatten, R to restart. Arrow keys work too. L toggles environment light, O toggles AO.
-//! Run with `--features audio` for procedural music and jump effects.
+//! Run with `--features audio` for procedural music and jump effects. M silences or restarts music.
 #[path = "foldlight/art.rs"]
 mod art;
 #[path = "foldlight/game.rs"]

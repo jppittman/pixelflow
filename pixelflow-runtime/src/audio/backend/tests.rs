@@ -1,5 +1,6 @@
 use super::super::*;
 use pixelflow_core::Kernel;
+use std::time::Duration;
 
 #[test]
 fn cycles_wrap_before_float_conversion_across_odd_device_blocks() {
@@ -106,7 +107,7 @@ fn mixes_and_restarts_at_block_boundaries_in_stereo() {
 fn queue_overflow_is_reported() {
     let mut scene = AudioScene::default();
     let cue = scene.add(Kernel::constant(0.), Duration::from_secs(1));
-    for _ in 0..PENDING_STARTS {
+    for _ in 0..PENDING_PRESENTATIONS {
         cue.play().unwrap();
     }
     assert!(cue.play().is_err());
@@ -142,4 +143,103 @@ fn unlimited_export_requires_a_proven_cycle() {
     let err = crate::platform::export::cue(&std::env::temp_dir(), "unwrapped", &Kernel::x(), None)
         .unwrap_err();
     assert!(err.to_string().contains("proven X period"));
+}
+
+#[test]
+fn replace_zero_and_restart_share_one_ordered_port() {
+    use actor_scheduler::mealy::{Flush, send_port};
+    let mut scene = AudioScene::default();
+    let window = scene.window();
+    let ramp = scene.bind(Kernel::x().periodic_x(0.5), None);
+    let pulse = scene.bind(Kernel::constant(-0.5), Duration::from_millis(250));
+    let zero = scene.bind(Kernel::constant(0.), None);
+    assert_eq!(zero, Sound::ZERO);
+    let mut target = scene.prepare(8.try_into().unwrap());
+    let mut samples = [1.; 3];
+    target.render(&mut samples);
+    assert_eq!(samples, [0.; 3]);
+    let mut port = Some(ramp);
+    assert_eq!(send_port(&mut port, &window), Flush::Done);
+    assert!(port.is_none());
+    target.render(&mut samples);
+    assert_eq!(samples, [0., 0.125, 0.25]);
+    window.present(pulse).unwrap();
+    target.render(&mut samples);
+    assert_eq!(samples, [-0.5, -0.5, 0.]);
+    window.present(pulse).unwrap();
+    window.present(zero).unwrap();
+    target.render(&mut samples);
+    assert_eq!(samples, [0.; 3]);
+    window.present(zero).unwrap();
+    window.present(ramp).unwrap();
+    target.render(&mut samples);
+    assert_eq!(samples, [0., 0.125, 0.25]);
+    window.present(zero).unwrap();
+    target.render(&mut samples);
+    assert_eq!(samples, [0.; 3]);
+}
+
+#[test]
+fn two_windows_share_a_field_but_keep_independent_origins() {
+    let mut scene = AudioScene::default();
+    let a = scene.window();
+    let b = scene.window();
+    let ramp = scene.bind(Kernel::x().periodic_x(0.5), None);
+    let mut target = scene.prepare(8.try_into().unwrap());
+    a.present(ramp).unwrap();
+    target.render(&mut [0.; 1]);
+    b.present(ramp).unwrap();
+    let mut samples = [0.; 3];
+    target.render(&mut samples);
+    assert_eq!(samples, [0.125, 0.375, 0.625]);
+    a.present(Sound::ZERO).unwrap();
+    target.render(&mut samples);
+    assert_eq!(samples, [0.375, 0., 0.125]);
+}
+
+#[test]
+fn blocked_window_retains_a_zero_presentation_for_retry() {
+    use actor_scheduler::mealy::{Flush, send_port};
+    let mut scene = AudioScene::default();
+    let window = scene.window();
+    let sound = scene.bind(Kernel::constant(0.5), Duration::from_secs(1));
+    let mut target = scene.prepare(8.try_into().unwrap());
+    for _ in 0..PENDING_PRESENTATIONS {
+        window.present(sound).unwrap();
+    }
+    let mut port = Some(Sound::ZERO);
+    assert_eq!(send_port(&mut port, &window), Flush::Blocked);
+    assert_eq!(port, Some(Sound::ZERO));
+    let mut sample = [0.];
+    target.render(&mut sample);
+    assert_eq!(sample, [0.5]);
+    assert_eq!(send_port(&mut port, &window), Flush::Done);
+    target.render(&mut sample);
+    assert_eq!(sample, [0.]);
+    drop(target);
+    assert!(window.present(sound).is_err());
+}
+
+#[test]
+#[should_panic(expected = "sound belongs to a different audio scene")]
+fn window_refuses_a_foreign_sound_before_it_reaches_the_device() {
+    let mut a = AudioScene::default();
+    let mut b = AudioScene::default();
+    let sound = a.bind(Kernel::x(), Duration::from_secs(1));
+    b.window().present(sound).unwrap();
+}
+
+#[test]
+fn finite_domain_clips_a_periodic_field_across_a_mixer_block() {
+    let mut scene = AudioScene::default();
+    let window = scene.window();
+    let cycle = Kernel::x().periodic_x(0.5);
+    let sound = scene.bind(cycle, ..Duration::from_millis(32_126));
+    let mut target = scene.prepare(8.try_into().unwrap());
+    window.present(sound).unwrap();
+    let mut output = [0.; 262];
+    target.render(&mut output);
+    assert_eq!(&output[254..], &[0.25, 0.375, 0., 0.125, 0., 0., 0., 0.]);
+    target.render(&mut output);
+    assert!(output.iter().all(|&v| v == 0.));
 }

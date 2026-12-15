@@ -1,13 +1,15 @@
 export async function verify(draw,key,connect,rate) {
     const results=[];
     const cycle=16*rate;
-    const context=new OfflineAudioContext(1,2*cycle,rate);
+    const context=new OfflineAudioContext(1,2*cycle+rate,rate);
     await connect(context);
     key("a");
     await draw("simd");
     if (await draw("simd")!==false) throw Error("Idle scene presented twice");
     const first=context.suspend(0.1);
     const second=context.suspend(0.4);
+    const mute=context.suspend(32.25);
+    const restart=context.suspend(32.5);
     const rendered=context.startRendering();
     await first;
     const start=Math.round(context.currentTime*rate);
@@ -20,7 +22,24 @@ export async function verify(draw,key,connect,rate) {
     key("r");
     await draw("simd");
     await context.resume();
+    await mute;
+    const silentAt=Math.round(context.currentTime*rate);
+    key("m");
+    await draw("simd");
+    await context.resume();
+    await restart;
+    const restartAt=Math.round(context.currentTime*rate);
+    key("m");
+    await draw("simd");
+    await context.resume();
     const samples=(await rendered).getChannelData(0);
+    for (let i=silentAt;i<restartAt;i++) {
+        if (samples[i]!==0) throw Error("Audio window did not go silent at "+i);
+    }
+    for (let i=restartAt;i<samples.length;i++) {
+        if (samples[i]!==samples[cycle+i-restartAt]) throw Error("Music restart mismatch at "+i);
+    }
+    results.push("Music window silence and restart passed");
     // Only the first cycle contains a jump. Subtract the unaccompanied
     // repeat to test the jump independently of the mix.
     let peak=0, musicPeak=0, error=0;

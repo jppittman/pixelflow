@@ -1,26 +1,28 @@
 //! Emit a fixed-size RGBA scene and optional SIMD sound fields for the browser.
+use crate::audio::AudioDomain;
 use pixelflow_core::{Kernel, Uniform};
 use pixelflow_graphics::{
     render::{Pixel, Rgba8, packed::packed_kernel},
     scene3d::Rgba,
 };
-use std::{fs, path::Path, time::Duration};
+use std::{fs, path::Path};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// Emit a cue under its Wasm import namespace. Unlimited playback needs
 /// a proven X cycle whose length is integral at the eventual device rate.
-pub fn cue(
-    dir: &Path,
-    name: &str,
-    field: &Kernel,
-    duration: impl Into<Option<Duration>>,
-) -> Result<()> {
+pub fn cue(dir: &Path, name: &str, field: &Kernel, domain: impl Into<AudioDomain>) -> Result<()> {
     assert!(!name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
     // Keep finite cues intact even when their X period spans fractional samples.
-    let (field, duration_ns, cycle_seconds) = match duration.into() {
-        Some(d) if d.is_zero() => return Err("audio cue needs positive duration".into()),
-        Some(d) => (field.clone(), Some(u64::try_from(d.as_nanos())?), None),
-        None => {
+    let (field, duration_ns, cycle_seconds) = match domain.into() {
+        AudioDomain::Until(range) if range.end.is_zero() => {
+            return Err("audio cue needs positive duration".into());
+        }
+        AudioDomain::Until(range) => (
+            field.clone(),
+            Some(u64::try_from(range.end.as_nanos())?),
+            None,
+        ),
+        AudioDomain::Unbounded => {
             let (seconds, body) = field
                 .x_cycle()
                 .ok_or("unlimited audio cue needs a proven X period")?;

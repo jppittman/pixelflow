@@ -23,15 +23,10 @@ pub(super) fn play(mut troupe: EngineTroupe, [width, height]: [u32; 2]) -> anyho
     #[cfg(feature = "audio")]
     let mut audio = pixelflow_runtime::audio::AudioScene::default();
     #[cfg(feature = "audio")]
-    let jump = Some(sound::jump(&mut audio));
-    #[cfg(feature = "audio")]
-    let music = sound::music(&mut audio);
-    #[cfg(feature = "audio")]
-    music
-        .play()
-        .map_err(|err| anyhow::anyhow!("start music: {err:?}"))?;
+    let playback =
+        Some(sound::windows(&mut audio).map_err(|err| anyhow::anyhow!("start audio: {err:?}"))?);
     #[cfg(not(feature = "audio"))]
-    let jump = None;
+    let playback = None;
     let window = WindowDescriptor {
         width,
         height,
@@ -41,7 +36,7 @@ pub(super) fn play(mut troupe: EngineTroupe, [width, height]: [u32; 2]) -> anyho
     };
     let _handle = troupe
         .engine_handle()
-        .register_transducer(draw::application(jump, compile), window)?;
+        .register_transducer(draw::application(playback, compile), window)?;
     #[cfg(feature = "audio")]
     let result = troupe.play_with_audio(audio);
     #[cfg(not(feature = "audio"))]

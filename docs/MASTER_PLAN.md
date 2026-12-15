@@ -80,6 +80,16 @@ canonicalize each optimization unit
   An exact whole-sample [X period](../pixelflow-ir/src/kernel.rs) permits
   integer wraparound. Small cycles become discrete manifolds whose kernels
   use the same traversal as live fields.
+  An [audio window](../pixelflow-runtime/src/audio.rs) receives bound sounds
+  through an ordered SPSC port. Each device pull snapshots pending presentations
+  per window. The latest one establishes a new origin on the sample clock.
+  The zero field and an expired finite field both contribute silence. Multiple
+  windows can traverse one prepared field at independent offsets.
+  The [time domain](../pixelflow-runtime/src/audio/domain.rs) becomes a
+  half-open sample range at device preparation. Each pull clips to that
+  range before wrapping the kernel's phase. The [driver](../pixelflow-runtime/src/audio/management.rs)
+  can grant and retire reserved ports through the engine management lane.
+  A generation change invalidates both the last presentation and queued ones.
 - The [CPU JIT cache](../pixelflow-codegen/src/jit_cache.rs) includes extent
   and optimization boundaries. A resize can reuse saturation if the structure
   survives. Baking new constants or changing a buffer declaration can change
