@@ -29,14 +29,14 @@ use pixelflow_graphics::render::{packed::packed_kernel, psychedelic};
 use pixelflow_graphics::scene3d::{Hit, Plane, Ray, Rgba, Sphere, checker, sky};
 use pixelflow_ir::optimize::{Optimize, Rewritten};
 use pixelflow_ir::passes::LowerDwrt;
-use pixelflow_ir::{ExprArena, ExprId, ExprNode, LatticeShape};
+use pixelflow_ir::{ExprArena, ExprData, ExprId, LatticeShape};
 use pixelflow_pipeline::shader_bench::{SHADERTOY_KERNEL_NAMES, named_shadertoy_kernel};
 use pixelflow_search::egraph::optimizer::KeepJournal;
 use pixelflow_search::egraph::provenance::{ApplicationId, Origin};
 use pixelflow_search::egraph::witness::{self, Stage, Ties};
 use pixelflow_search::egraph::{
     Budget, CostModel, EClassId, EGraph, ENode, Optimized, Optimizer, Vocabulary,
-    config_for_node_count, insert, inserted_class_count,
+    config_for_node_count, insert_term, inserted_class_count,
 };
 
 const SCREEN: [u32; 2] = [1920, 1080];
@@ -182,31 +182,16 @@ fn corpus(cli: &Cli) -> Vec<Case> {
 // Costs
 // ---------------------------------------------------------------------------
 
-fn reachable(arena: &ExprArena, root: ExprId) -> Vec<ExprId> {
-    let mut seen = vec![false; arena.len()];
-    let mut stack = vec![root];
-    let mut out = Vec::new();
-    while let Some(id) = stack.pop() {
-        if std::mem::replace(&mut seen[id.0 as usize], true) {
-            continue;
-        }
-        out.push(id);
-        stack.extend(arena.children(id));
-    }
-    out
-}
-
 /// The sweep's column: the latency prior over the emitted arena's reachable
 /// op nodes, each once, **unweighted**. A property of a term, so exact and
 /// reproducible.
 fn dag_cost(arena: &ExprArena, root: ExprId) -> usize {
     let model = CostModel::latency_prior();
-    reachable(arena, root)
-        .into_iter()
-        .filter_map(|id| match arena.node(id) {
-            ExprNode::Unary(k, _) | ExprNode::Binary(k, _, _) | ExprNode::Ternary(k, _, _, _) => {
-                Some(model.cost(k))
-            }
+    arena
+        .at(root)
+        .descendants()
+        .filter_map(|n| match (*n, n.child_count()) {
+            (ExprData::Op(k), 1..=3) => Some(model.cost(k)),
             _ => None,
         })
         .sum()
@@ -339,7 +324,7 @@ fn saturate_at(
         .no_ceiling()
         .observe(Some(Box::new(KeepJournal)));
     let mut egraph = optimizer.egraph();
-    let root_class = insert(arena, root, &mut egraph, Vocabulary::Runtime)
+    let root_class = insert_term(arena.term(root), &mut egraph, Vocabulary::Runtime)
         .unwrap_or_else(|d| panic!("kernel not representable: {d:?}"));
     let inserted = egraph.num_classes();
     let optimized = optimizer.run(&mut egraph, root_class);
