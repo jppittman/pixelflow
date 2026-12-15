@@ -18,8 +18,8 @@
 use actor_scheduler::Message;
 use pixelflow_core::{Kernel, Uniform, UniformBlock};
 use pixelflow_graphics::render::packed::PackedManifold;
-use pixelflow_graphics::render::scene::{compile_platform_packed, Scene};
-use pixelflow_graphics::scene3d::{checker, sky, Plane, Ray, Rgba, Sphere};
+use pixelflow_graphics::render::scene::{Scene, compile_platform_packed};
+use pixelflow_graphics::scene3d::{Plane, Ray, Rgba, Sphere, checker, sky};
 use pixelflow_runtime::api::private::EngineData;
 use pixelflow_runtime::api::public::{AppData, EngineEvent, EngineEventControl, EngineEventData};
 use pixelflow_runtime::{Application, EngineConfig, EngineTroupe, RuntimeError, WindowConfig};
@@ -138,18 +138,17 @@ impl Application for AnimatedSphereApp {
                     ))))
                     .map_err(|e| RuntimeError::EventSendError(e.to_string()))?;
             }
-            EngineEvent::Control(EngineEventControl::Resized {
-                width_px,
-                height_px,
-                ..
-            })
-            | EngineEvent::Control(EngineEventControl::WindowCreated {
-                width_px,
-                height_px,
-                ..
-            }) => {
-                log::info!("App: window is {width_px}x{height_px}");
-                *self.size.lock().expect("size lock poisoned") = (width_px, height_px);
+            EngineEvent::Control(
+                EngineEventControl::WindowCreated {
+                    frame_extent: [w, h],
+                    ..
+                }
+                | EngineEventControl::Resized {
+                    frame_extent: [w, h],
+                    ..
+                },
+            ) if w > 0 && h > 0 => {
+                *self.size.lock().expect("size lock poisoned") = (w, h);
             }
             EngineEvent::Control(ctrl) => {
                 log::debug!("App received Control event: {ctrl:?}");
@@ -202,6 +201,7 @@ fn main() -> anyhow::Result<()> {
         height: HEIGHT,
         title: "Animated Sphere".into(),
         resizable: true,
+        ..Default::default()
     };
     let _engine_handle = unregistered_handle.register(Arc::new(app), window)?;
 

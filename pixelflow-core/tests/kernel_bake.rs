@@ -14,8 +14,8 @@ fn kernel_bakes_over_lattice() {
 
     let lattice = Lattice::frame(8, 8);
     let baked = lattice.bake(&sdf.at(
-        &Kernel::x().add(&Kernel::constant(0.5)),
-        &Kernel::y().add(&Kernel::constant(0.5)),
+        Kernel::x().add(&Kernel::constant(0.5)),
+        Kernel::y().add(&Kernel::constant(0.5)),
     ));
     let buf = baked.buffer();
     assert_eq!(buf.len(), 64);
@@ -51,7 +51,7 @@ fn kernel_bakes_at_every_lattice_shape() {
     // contramapped constant. `Lattice::scanline` is the integer-row case
     // (an index range); an arbitrary fixed Y is a contramap instead, the
     // same move `eval_at` makes for a point.
-    let fixed_row = sdf.at(&Kernel::x(), &Kernel::constant(2.5));
+    let fixed_row = sdf.at(Kernel::x(), Kernel::constant(2.5));
     let row = Lattice::frame(37, 1).bake(&fixed_row);
     let buf = row.buffer();
     assert_eq!(buf.len(), 37);

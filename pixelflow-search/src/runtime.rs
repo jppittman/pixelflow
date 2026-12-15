@@ -1,5 +1,10 @@
 //! E-graph optimization for runtime-built kernels.
 //!
+//! Pointwise applications compete against their expansions in the caller
+//! graph (see [tiles]). The renderer supplies a single lattice. Alternative
+//! tile traversals are an explicit experiment. The unit walk below still
+//! handles bare references, reductions and symbolic differentiation.
+//!
 //! `kernel!` already runs full saturation at macro-expansion
 //! time: `pixelflow-compiler::optimize` builds an e-graph from the parsed
 //! AST, saturates, and extracts before ever touching an
@@ -109,6 +114,7 @@
 //! `PIXELFLOW_SATURATION_TELEMETRY=/path/to/log.jsonl cargo run --features saturation-telemetry`,
 //! or leave it unset to see records on stderr.
 
+pub mod tiles;
 use crate::egraph::and_or::Frozen;
 use crate::egraph::{
     Declined, FrozenGraph, Optimizer, OptimizerStats, RuleSet, SaturationKey, Vocabulary, insert,
@@ -231,6 +237,9 @@ pub fn optimize_runtime_arena(
     root: ExprId,
     shape: LatticeShape,
 ) -> Result<Arc<(ExprArena, ExprId)>, OptimizationError> {
+    if let Some(result) = tiles::frame(arena, root, shape) {
+        return result.map(Arc::new);
+    }
     Program::of(arena, root)
         .optimize(Run::new(shape, saturated_for))
         .map(Arc::new)
@@ -376,6 +385,7 @@ impl<'a> Program<'a> {
         let outer = Job {
             arena: &self.outer,
             root: self.root,
+            alternatives: &[],
             leaves: &leaves,
         };
         if self.units.is_empty() {
@@ -395,6 +405,7 @@ impl<'a> Program<'a> {
             .chain(optimized_units.iter().map(|(_, u)| Job {
                 arena: &u.body,
                 root: u.root,
+                alternatives: &[],
                 leaves: &leaves,
             }))
             .collect();
@@ -543,6 +554,7 @@ struct Job<'a> {
     arena: &'a ExprArena,
     root: ExprId,
     leaves: &'a BTreeMap<KernelKey, Variance>,
+    alternatives: &'a [(ExprId, ExprId)],
 }
 
 impl Job<'_> {
@@ -593,19 +605,7 @@ impl Job<'_> {
         let optimized = optimizer.extract_over(problem, saturated.stats.clone());
         let (extracted, extracted_root) = optimized.to_arena_over(problem.egraph(), problem.root());
         #[cfg(feature = "saturation-telemetry")]
-        if let Some(facts) = &obtained.ran_here {
-            crate::telemetry::record(crate::telemetry::SaturationInvocation {
-                tier: crate::tier::Tier::Runtime,
-                inserted_classes: facts.inserted_classes,
-                extraction: optimized.extraction,
-                stats: &optimized.stats,
-                union_count: optimized.stats.unions,
-                extracted_arena: &extracted,
-                extracted_root,
-                wall_clock: facts.started.elapsed(),
-                kernel_label: None,
-            });
-        }
+        obtained.record(optimized.extraction, &extracted, extracted_root);
 
         // Names. The graph's are the saturating composition's, in extraction
         // order; this caller's go in their slots, in this caller's own order.
@@ -709,6 +709,28 @@ struct Obtained {
 }
 
 impl Obtained {
+    #[cfg(feature = "saturation-telemetry")]
+    fn record(
+        &self,
+        extraction: crate::egraph::ExtractionReport,
+        extracted: &ExprArena,
+        extracted_root: ExprId,
+    ) {
+        if let Some(facts) = &self.ran_here {
+            crate::telemetry::record(crate::telemetry::SaturationInvocation {
+                tier: crate::tier::Tier::Runtime,
+                inserted_classes: facts.inserted_classes,
+                extraction,
+                stats: &self.saturated.stats,
+                union_count: self.saturated.stats.unions,
+                extracted_arena: extracted,
+                extracted_root,
+                wall_clock: facts.started.elapsed(),
+                kernel_label: None,
+            });
+        }
+    }
+
     /// The graph some other call saturated.
     fn cached(saturated: Arc<Saturated>) -> Self {
         Self {
@@ -750,7 +772,7 @@ type Slot = Arc<OnceLock<Result<Arc<Saturated>, Declined>>>;
 
 /// What the saturation cache keys on: a term's canonical structure and the
 /// configuration that saturated it.
-type CacheKey = (Vec<u8>, SaturationKey);
+type CacheKey = (Vec<u8>, Option<KernelKey>, SaturationKey);
 
 /// The saturated graph for `canon`'s structure, saturating `job`'s term if
 /// this process has not seen the structure before. The decline is memoized
@@ -779,6 +801,9 @@ fn saturated_for(
     // appending to it would leave the two parts' boundary to luck.
     let key = (
         canon.key.clone(),
+        // Named alternatives can alias slots in the surrounding caller.
+        // Reuse their concrete graph only with the same binding identities.
+        (!job.alternatives.is_empty()).then(|| KernelKey::of_canonical(canon)),
         optimizer
             .saturation_key()
             .expect("the runtime tier's optimizer is cacheable: it sets no guide and no mask"),
@@ -828,7 +853,15 @@ fn saturate(
     for (&key, &variance) in job.leaves {
         egraph.admit_unit(key, variance);
     }
+    for &(leaf, expansion) in job.alternatives {
+        let named = insert(job.arena, leaf, &mut egraph, Vocabulary::Runtime)?;
+        let inline = insert(job.arena, expansion, &mut egraph, Vocabulary::Runtime)?;
+        egraph.union(named, inline);
+    }
     let root_class = insert(job.arena, job.root, &mut egraph, Vocabulary::Runtime)?;
+    if !job.alternatives.is_empty() {
+        egraph.rebuild();
+    }
     #[cfg(feature = "saturation-telemetry")]
     let inserted_classes = egraph.num_classes();
     #[cfg(feature = "saturation-telemetry")]
@@ -2321,10 +2354,10 @@ mod congruence_gap_probe {
 #[cfg(test)]
 pub(crate) mod production_telemetry {
     use super::*;
+    pub(crate) use crate::arena_corpus::load_arena_dump as load_arena;
     use crate::egraph::{Budget, CostModel, Optimizer, SaturationConfig, SaturationStop};
-    use pixelflow_ir::arena::{BufferDecl, BufferIdentity};
     use std::fmt::Write as _;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
     const DIR_VAR: &str = "PIXELFLOW_TELEMETRY_DIR";
@@ -2343,94 +2376,6 @@ pub(crate) mod production_telemetry {
 
     fn env_required(var: &str) -> String {
         std::env::var(var).unwrap_or_else(|e| panic!("{var} must be set ({e})"))
-    }
-
-    /// Inverse of the dumpers' `dump_arena` (cell_grid.rs tests /
-    /// pixelflow-graphics/tests/production_glyph_arena_dump.rs): replays
-    /// reachable nodes in original id order through the public `push_*`
-    /// API, which never hash-conses, so the rebuilt arena has exactly the
-    /// dumped node multiset and `inserted_class_count` is preserved. Buffer
-    /// identities are re-minted per distinct dumped ordinal, preserving the
-    /// equality structure (two slots naming one buffer still share an
-    /// identity) without depending on the dumping process's counter.
-    pub(crate) fn load_arena(path: &Path) -> (String, ExprArena, ExprId) {
-        let text = std::fs::read_to_string(path)
-            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-        let mut lines = text.lines();
-        assert_eq!(
-            lines.next(),
-            Some("# pixelflow arena dump v1"),
-            "{}: bad header",
-            path.display()
-        );
-        let mut name = None;
-        let mut arena = ExprArena::new();
-        let mut idents: Vec<BufferIdentity> = Vec::new();
-        let mut root = None;
-        let mut next_id: u32 = 0;
-        let mut buf_count: u16 = 0;
-        let op = |s: &str| -> OpKind {
-            OpKind::all()
-                .find(|k| format!("{k:?}") == s)
-                .unwrap_or_else(|| panic!("{}: unknown OpKind {s:?}", path.display()))
-        };
-        let id = |s: &str| -> ExprId {
-            ExprId(
-                s.parse()
-                    .unwrap_or_else(|e| panic!("{}: bad id {s:?}: {e}", path.display())),
-            )
-        };
-        for line in lines {
-            let f: Vec<&str> = line.split_whitespace().collect();
-            let pushed = match f.as_slice() {
-                ["name", n] => {
-                    name = Some((*n).to_string());
-                    continue;
-                }
-                ["buf", ord, w, h] => {
-                    let ord: usize = ord.parse().expect("buf ordinal");
-                    while idents.len() <= ord {
-                        idents.push(BufferIdentity::mint());
-                    }
-                    let slot = arena.declare_buffer(BufferDecl {
-                        id: idents[ord],
-                        width: w.parse().expect("buf width"),
-                        height: h.parse().expect("buf height"),
-                    });
-                    assert_eq!(
-                        slot.0,
-                        buf_count,
-                        "{}: buffer slot order drifted",
-                        path.display()
-                    );
-                    buf_count += 1;
-                    continue;
-                }
-                ["root", r] => {
-                    root = Some(id(r));
-                    continue;
-                }
-                ["V", i] => arena.push_var(i.parse().expect("var index")),
-                ["C", bits] => arena.push_const(f32::from_bits(bits.parse().expect("const bits"))),
-                ["B", slot] => arena.push_buffer(pixelflow_ir::arena::BufferId(
-                    slot.parse().expect("buffer slot"),
-                )),
-                ["U", k, a] => arena.push_unary(op(k), id(a)),
-                ["Bi", k, a, b] => arena.push_binary(op(k), id(a), id(b)),
-                ["T", k, a, b, c] => arena.push_ternary(op(k), id(a), id(b), id(c)),
-                other => panic!("{}: unparseable line {other:?}", path.display()),
-            };
-            assert_eq!(
-                pushed,
-                ExprId(next_id),
-                "{}: replay drifted from dumped ids",
-                path.display()
-            );
-            next_id += 1;
-        }
-        let name = name.unwrap_or_else(|| panic!("{}: no name line", path.display()));
-        let root = root.unwrap_or_else(|| panic!("{}: no root line", path.display()));
-        (name, arena, root)
     }
 
     /// Latency-prior cost of the arena the JIT would actually execute: the

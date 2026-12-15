@@ -1,9 +1,8 @@
 use actor_scheduler::{ActorHandle, ActorScheduler};
-use pixelflow_graphics::render::frame::Frame;
 use std::sync::Arc;
 
 use crate::api::public::CursorIcon;
-use crate::pixel::PlatformPixel;
+use crate::pixel::PlatformFrame;
 // use crate::input::MouseButton;
 
 // Re-export WindowId from public API for backward compatibility
@@ -26,7 +25,7 @@ pub enum DriverCommand {
     Shutdown,
     Present {
         id: WindowId,
-        frame: Frame<PlatformPixel>,
+        frame: PlatformFrame,
     },
     SetTitle {
         id: WindowId,
@@ -99,9 +98,7 @@ impl From<DisplayEvent>
 /// The green-host bootstrap bundle, handed to the engine in one message by
 /// `EngineControl::GreenReady`.
 ///
-/// Carries what the engine needs once vsync *and* the render coordinator (`coordinator_node.rs`,
-/// step 5c of the mesh migration doc) are both up on the one green-host thread: the vsync
-/// control edge, the coordinator's data-lane sender, and two handles kept only for the shutdown
+/// Carries the coordinator's input and the two handles needed for the shutdown
 /// cascade. Named fields rather than a tuple because `host` and `forwarder` share a type
 /// (`ActorHandle<Infallible, Infallible, Infallible>`) and a positional tuple would let them be
 /// silently transposed.
@@ -115,7 +112,6 @@ impl From<DisplayEvent>
 /// downstream (`engine_troupe.rs`'s `RasterizerForwarder`).
 #[derive(Debug)]
 pub struct GreenReadyBundle {
-    pub(crate) vsync_control: actor_scheduler::GreenSender<crate::vsync_actor::VsyncCommand>,
     pub(crate) coordinator: actor_scheduler::GreenSender<crate::coordinator_node::CoordinatorData>,
     pub(crate) host: actor_scheduler::ActorHandle<
         std::convert::Infallible,
@@ -133,7 +129,7 @@ pub struct GreenReadyBundle {
 #[derive(Debug, Default)]
 pub enum EngineControl {
     UpdateRefreshRate(f64),
-    /// The green host is up, hosting both vsync and the render coordinator. There is exactly
+    /// The green host is up, hosting the render coordinator. There is exactly
     /// one send site (`Troupe::with_config`) and one delivery (the shell intercept below), so a
     /// single message beats several that would otherwise need to race each other into place
     /// first. Boxed: the bundle is far larger than every other variant, and `Quit` is the hot

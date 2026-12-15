@@ -37,6 +37,7 @@ use super::messages::{
     RendererSetupHandle,
 };
 use crate::render::Pixel;
+use crate::render::scene::RenderTarget;
 use actor_scheduler::mealy::Transducer;
 use actor_scheduler::{
     Actor, ActorScheduler, ActorStatus, ActorTypes, HandlerError, HandlerResult, SystemStatus,
@@ -55,13 +56,13 @@ use std::time::Instant;
 /// **`step_data` never uses the `None` case.** A render always returns its frame, paused or not;
 /// see [`RenderCore::render`], where the return type makes that a compile-time obligation rather
 /// than a convention.
-pub(crate) struct RenderCoreOut<P: Pixel, Meta = ()> {
-    pub(crate) response: Option<RenderResponse<P, Meta>>,
+pub(crate) struct RenderCoreOut<P: Pixel, Meta = (), M = Vec<P>> {
+    pub(crate) response: Option<RenderResponse<P, Meta, M>>,
 }
 
 // Hand-written rather than `#[derive(Default)]`: the derive macro would add a spurious
 // `P: Default` bound even though `Option<RenderResponse<P>>` needs no such bound on `P`.
-impl<P: Pixel, Meta> Default for RenderCoreOut<P, Meta> {
+impl<P: Pixel, Meta, M> Default for RenderCoreOut<P, Meta, M> {
     fn default() -> Self {
         Self { response: None }
     }
@@ -72,13 +73,13 @@ impl<P: Pixel, Meta> Default for RenderCoreOut<P, Meta> {
 /// returns what to emit, table-testable with no actor scheduler in the loop. Rollout step 3 of
 /// `docs/runtime/pixelflow-runtime-engine-mesh-migration.md` §5, following the same
 /// core/adapter split step 2 established for `vsync_actor.rs`'s `VsyncCore`.
-pub(crate) struct RenderCore<P: Pixel, Meta = ()> {
+pub(crate) struct RenderCore<P: Pixel, Meta = (), M = Vec<P>> {
     num_threads: usize,
     paused: bool,
-    _pixel: std::marker::PhantomData<(P, Meta)>,
+    _pixel: std::marker::PhantomData<(P, Meta, M)>,
 }
 
-impl<P: Pixel, Meta> RenderCore<P, Meta> {
+impl<P: Pixel, Meta, M: RenderTarget<P>> RenderCore<P, Meta, M> {
     fn new(num_threads: usize) -> Self {
         Self {
             num_threads: num_threads.max(1),
@@ -99,12 +100,8 @@ impl<P: Pixel, Meta> RenderCore<P, Meta> {
     /// Infallible on purpose. Rendering writes pixels into a buffer and has no failure mode,
     /// and a `Result` here would reintroduce exactly the hole this signature closes: an `Err`
     /// path carrying no frame.
-    fn render(&mut self, request: RenderRequest<P, Meta>) -> RenderResponse<P, Meta> {
-        let RenderRequest {
-            scene,
-            mut frame,
-            meta,
-        } = request;
+    fn render(&mut self, request: RenderRequest<P, Meta, M>) -> RenderResponse<P, Meta, M> {
+        let RenderRequest { scene, frame, meta } = request;
 
         if self.paused {
             log::debug!("Renderer paused; returning the frame unrendered");
@@ -116,7 +113,7 @@ impl<P: Pixel, Meta> RenderCore<P, Meta> {
         }
 
         let start = Instant::now();
-        scene.render(&mut frame, self.num_threads);
+        let frame = M::render_scene(frame, &scene, self.num_threads);
         let render_time = start.elapsed();
 
         log::trace!(
@@ -143,27 +140,35 @@ impl<P: Pixel, Meta> RenderCore<P, Meta> {
     }
 }
 
-impl<P: Pixel, Meta> Transducer for RenderCore<P, Meta> {
-    type Control = RenderControl;
-    type Management = RenderManagement;
-    type Data = RenderRequest<P, Meta>;
-    type Out = RenderCoreOut<P, Meta>;
-
+pub(crate) enum RenderInput<P: Pixel, Meta, M> {
+    Draw(RenderRequest<P, Meta, M>),
+    Playback(RenderControl),
+    Configure(RenderManagement),
+}
+impl<P: Pixel, Meta, M: RenderTarget<P>> Transducer for RenderCore<P, Meta, M> {
+    type Input = RenderInput<P, Meta, M>;
+    type Output = RenderCoreOut<P, Meta, M>;
+    fn step(&mut self, input: Self::Input) -> Result<Self::Output, HandlerError> {
+        match input {
+            RenderInput::Draw(msg) => self.data(msg),
+            RenderInput::Playback(msg) => self.control(msg),
+            RenderInput::Configure(msg) => self.management(msg),
+        }
+    }
+}
+impl<P: Pixel, Meta, M: RenderTarget<P>> RenderCore<P, Meta, M> {
     /// Delegates to [`RenderCore::render`], which is where the frame-return obligation is
     /// enforced. Deliberately a one-liner: there is no branch here that could lose a frame.
-    fn step_data(
+    fn data(
         &mut self,
-        request: RenderRequest<P, Meta>,
-    ) -> Result<RenderCoreOut<P, Meta>, HandlerError> {
+        request: RenderRequest<P, Meta, M>,
+    ) -> Result<RenderCoreOut<P, Meta, M>, HandlerError> {
         Ok(RenderCoreOut {
             response: Some(self.render(request)),
         })
     }
 
-    fn step_control(
-        &mut self,
-        ctrl: RenderControl,
-    ) -> Result<RenderCoreOut<P, Meta>, HandlerError> {
+    fn control(&mut self, ctrl: RenderControl) -> Result<RenderCoreOut<P, Meta, M>, HandlerError> {
         match ctrl {
             RenderControl::Pause => {
                 log::info!("Renderer paused");
@@ -177,10 +182,10 @@ impl<P: Pixel, Meta> Transducer for RenderCore<P, Meta> {
         Ok(RenderCoreOut::default())
     }
 
-    fn step_management(
+    fn management(
         &mut self,
         mgmt: RenderManagement,
-    ) -> Result<RenderCoreOut<P, Meta>, HandlerError> {
+    ) -> Result<RenderCoreOut<P, Meta, M>, HandlerError> {
         match mgmt {
             RenderManagement::SetThreadCount(count) => {
                 let new_count = count.max(1);
@@ -237,7 +242,7 @@ mod core_tests {
 
         let mut core = RenderCore::<Rgba8, WindowMeta>::new(1);
         let out = core
-            .step_data(RenderRequest {
+            .step(RenderInput::Draw(RenderRequest {
                 scene: constant_scene_for::<Rgba8>(GREEN, [8, 8]),
                 frame: Frame::new(8, 8),
                 meta: WindowMeta {
@@ -245,7 +250,7 @@ mod core_tests {
                     width_px: 1920,
                     scale: 2.0,
                 },
-            })
+            }))
             .unwrap();
 
         let response = out.response.expect("must render when not paused");
@@ -264,10 +269,35 @@ mod core_tests {
     #[test]
     fn an_unpaused_core_renders_and_emits_a_response() {
         let mut core = RenderCore::<Rgba8>::new(1);
-        let out = core.step_data(request(8)).unwrap();
+        let out = core.step(RenderInput::Draw(request(8))).unwrap();
         let response = out.response.expect("must render when not paused");
         assert_eq!(response.frame.width, 8);
         assert_eq!(response.frame.height, 8);
+    }
+
+    /// The renderer does not care where a frame's memory came from: a frame in
+    /// memory that is not a `Vec`, at a pitch wider than its rows, comes back
+    /// drawn and still in that memory.
+    #[test]
+    fn a_core_renders_into_whatever_memory_the_frame_was_lent_in() {
+        let memory: Box<[Rgba8]> = vec![Rgba8::default(); 12 * 8].into_boxed_slice();
+        let address = memory.as_ptr();
+        let mut core = RenderCore::<Rgba8, (), Box<[Rgba8]>>::new(1);
+        let out = core
+            .step(RenderInput::Draw(RenderRequest {
+                scene: constant_scene_for::<Rgba8>(RED, [8, 8]),
+                frame: Frame::from_memory(memory, 8, 8, 12),
+                meta: (),
+            }))
+            .unwrap();
+        let frame = out.response.expect("must render when not paused").frame;
+        assert_eq!(
+            frame.data.as_ptr(),
+            address,
+            "the frame's own memory comes back"
+        );
+        assert_eq!((frame.data[0].r(), frame.data[7 * 12 + 7].r()), (255, 255));
+        assert_eq!(frame.data[8].r(), 0, "padding past the row is not drawn");
     }
 
     #[test]
@@ -277,9 +307,10 @@ mod core_tests {
         // rather than a skipped frame. The frame now comes back either way; only `render_time`
         // reports whether it was drawn into.
         let mut core = RenderCore::<Rgba8>::new(1);
-        core.step_control(RenderControl::Pause).unwrap();
+        core.step(RenderInput::Playback(RenderControl::Pause))
+            .unwrap();
 
-        let out = core.step_data(request(8)).unwrap();
+        let out = core.step(RenderInput::Draw(request(8))).unwrap();
         let response = out
             .response
             .expect("a paused core must still return the caller's frame");
@@ -293,21 +324,25 @@ mod core_tests {
     #[test]
     fn resume_after_pause_allows_rendering_again() {
         let mut core = RenderCore::<Rgba8>::new(1);
-        core.step_control(RenderControl::Pause).unwrap();
-        core.step_control(RenderControl::Resume).unwrap();
-        let out = core.step_data(request(8)).unwrap();
+        core.step(RenderInput::Playback(RenderControl::Pause))
+            .unwrap();
+        core.step(RenderInput::Playback(RenderControl::Resume))
+            .unwrap();
+        let out = core.step(RenderInput::Draw(request(8))).unwrap();
         assert!(out.response.is_some(), "resume must unblock rendering");
     }
 
     #[test]
     fn set_thread_count_is_reflected_in_config() {
         let mut core = RenderCore::<Rgba8>::new(1);
-        core.step_management(RenderManagement::SetThreadCount(4))
+        core.step(RenderInput::Configure(RenderManagement::SetThreadCount(4)))
             .unwrap();
 
         let (response_tx, response_rx) = mpsc::channel();
-        core.step_management(RenderManagement::GetConfig { response_tx })
-            .unwrap();
+        core.step(RenderInput::Configure(RenderManagement::GetConfig {
+            response_tx,
+        }))
+        .unwrap();
 
         let config = response_rx.recv().unwrap();
         assert_eq!(config.num_threads, 4);
@@ -317,12 +352,14 @@ mod core_tests {
     #[test]
     fn zero_thread_count_is_clamped_to_one() {
         let mut core = RenderCore::<Rgba8>::new(1);
-        core.step_management(RenderManagement::SetThreadCount(0))
+        core.step(RenderInput::Configure(RenderManagement::SetThreadCount(0)))
             .unwrap();
 
         let (response_tx, response_rx) = mpsc::channel();
-        core.step_management(RenderManagement::GetConfig { response_tx })
-            .unwrap();
+        core.step(RenderInput::Configure(RenderManagement::GetConfig {
+            response_tx,
+        }))
+        .unwrap();
 
         assert_eq!(
             response_rx.recv().unwrap().num_threads,
@@ -338,24 +375,34 @@ mod core_tests {
 
 /// Render actor for parallel frame rendering.
 ///
-/// Owns exactly what [`RenderCore`] cannot: the response channel and the bootstrap handshake
-/// that sets it up. Every decision (pause/resume, thread count, whether to actually render) is
-/// [`RenderCore`]'s job; this type only turns its `Out` into the real `response_tx.send(...)`.
+/// Owns the response channel and startup handshake. The actor sends the
+/// responses produced by `RenderCore`, which manages pause state, thread
+/// count and the decision to draw a frame.
 ///
 /// Use [`spawn_with_setup`](Self::spawn_with_setup) to create and start the actor.
-pub struct RendererActor<P: Pixel, Meta = ()> {
+pub struct RendererActor<P: Pixel, Meta = (), M = Vec<P>> {
     /// Channel to send completed frames back. Set during bootstrap.
-    response_tx: Sender<RenderResponse<P, Meta>>,
-    core: RenderCore<P, Meta>,
+    response_tx: Sender<RenderResponse<P, Meta, M>>,
+    core: RenderCore<P, Meta, M>,
 }
 
-impl<P: Pixel + Send + 'static, Meta: Send + 'static> ActorTypes for RendererActor<P, Meta> {
-    type Data = RenderRequest<P, Meta>;
+impl<P, Meta, M> ActorTypes for RendererActor<P, Meta, M>
+where
+    P: Pixel + Send + 'static,
+    Meta: Send + 'static,
+    M: RenderTarget<P> + Send + 'static,
+{
+    type Data = RenderRequest<P, Meta, M>;
     type Control = RenderControl;
     type Management = RenderManagement;
 }
 
-impl<P: Pixel + Send + 'static, Meta: Send + 'static> RendererActor<P, Meta> {
+impl<P, Meta, M> RendererActor<P, Meta, M>
+where
+    P: Pixel + Send + 'static,
+    Meta: Send + 'static,
+    M: RenderTarget<P> + Send + 'static,
+{
     /// Spawn the render actor with a bootstrap handshake.
     ///
     /// This is the **primary way** to create a renderer. It spawns the actor
@@ -383,9 +430,11 @@ impl<P: Pixel + Send + 'static, Meta: Send + 'static> RendererActor<P, Meta> {
     /// // Now you can send render requests via `renderer`
     /// ```
     #[must_use]
-    pub fn spawn_with_setup(num_threads: usize) -> (RendererSetupHandle<P, Meta>, JoinHandle<()>) {
+    pub fn spawn_with_setup(
+        num_threads: usize,
+    ) -> (RendererSetupHandle<P, Meta, M>, JoinHandle<()>) {
         // Create the setup channel (buffer=1, only one setup message ever)
-        let (setup_tx, setup_rx) = mpsc::sync_channel::<RendererSetup<P, Meta>>(1);
+        let (setup_tx, setup_rx) = mpsc::sync_channel::<RendererSetup<P, Meta, M>>(1);
 
         // Spawn the actor thread
         let join_handle = thread::spawn(move || {
@@ -400,7 +449,7 @@ impl<P: Pixel + Send + 'static, Meta: Send + 'static> RendererActor<P, Meta> {
 
             // PHASE 2: Create the actor scheduler
             let (handle, mut scheduler) =
-                ActorScheduler::<RenderRequest<P, Meta>, RenderControl, RenderManagement>::new(
+                ActorScheduler::<RenderRequest<P, Meta, M>, RenderControl, RenderManagement>::new(
                     64, 16,
                 );
 
@@ -429,11 +478,12 @@ impl<P: Pixel + Send + 'static, Meta: Send + 'static> RendererActor<P, Meta> {
     }
 }
 
-impl<P: Pixel + Send, Meta> Actor<RenderRequest<P, Meta>, RenderControl, RenderManagement>
-    for RendererActor<P, Meta>
+impl<P: Pixel + Send, Meta, M: RenderTarget<P>>
+    Actor<RenderRequest<P, Meta, M>, RenderControl, RenderManagement>
+    for RendererActor<P, Meta, M>
 {
-    fn handle_data(&mut self, request: RenderRequest<P, Meta>) -> HandlerResult {
-        let out = self.core.step_data(request)?;
+    fn handle_data(&mut self, request: RenderRequest<P, Meta, M>) -> HandlerResult {
+        let out = self.core.step(RenderInput::Draw(request))?;
         if let Some(response) = out.response {
             // Receiver may be dropped if display was shutdown - that's expected.
             if self.response_tx.send(response).is_err() {
@@ -444,12 +494,12 @@ impl<P: Pixel + Send, Meta> Actor<RenderRequest<P, Meta>, RenderControl, RenderM
     }
 
     fn handle_control(&mut self, ctrl: RenderControl) -> HandlerResult {
-        self.core.step_control(ctrl)?;
+        self.core.step(RenderInput::Playback(ctrl))?;
         Ok(())
     }
 
     fn handle_management(&mut self, mgmt: RenderManagement) -> HandlerResult {
-        self.core.step_management(mgmt)?;
+        self.core.step(RenderInput::Configure(mgmt))?;
         Ok(())
     }
 
