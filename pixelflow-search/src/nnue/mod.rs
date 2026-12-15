@@ -29,7 +29,7 @@ use pixelflow_ir::kind::OpMap;
 use pixelflow_ir::{ExprData, Node, SideTable};
 
 /// Re-export canonical IR types as the source of truth.
-pub use pixelflow_ir::{ExprArena, ExprId, ExprNode, OpKind};
+pub use pixelflow_ir::{ExprArena, ExprId, OpKind};
 
 /// Re-export key types from factored module.
 pub use factored::{CostEdge, EdgeTrace, OpEmbeddings, PeSlot};

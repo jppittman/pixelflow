@@ -53,10 +53,9 @@ use crate::term::Term;
 /// needed: the store keyed on this compares the *full* canonical bytes on
 /// every lookup and panics on a mismatch, so a collision is a loud
 /// programming-error-class event, never a kernel silently resolving to the
-/// wrong body. (This was once argued from `ExprNode`'s width as well, a
-/// 16-byte static assertion in [`arena`](crate::arena); that assertion is a
-/// tripwire and not a requirement, and the choice stands on the collision
-/// argument alone.)
+/// wrong body. (This was once argued from a node view's width as well, a
+/// 16-byte static assertion that was a tripwire and not a requirement; the
+/// choice stands on the collision argument alone.)
 ///
 /// The digest is computed here rather than through `core::hash` so that it is
 /// a fixed function of the bytes: `DefaultHasher`'s algorithm is explicitly

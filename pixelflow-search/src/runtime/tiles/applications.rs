@@ -336,11 +336,11 @@ fn search_with(
                 let measure = |arena: &ExprArena, root: ExprId| {
                     let formal = variance::table(arena.dag());
                     let work = arena
-                        .nodes()
-                        .map(|(id, _)| {
-                            let scope = pullback(formal[arena.at(id)]);
-                            prices.base.cost(arena.kind(id)) as u128
-                                * u128::from(shape.evals(scope))
+                        .dag()
+                        .iter()
+                        .map(|n| {
+                            let scope = pullback(formal[n]);
+                            prices.base.cost(n.kind()) as u128 * u128::from(shape.evals(scope))
                         })
                         .sum::<u128>();
                     (work, pullback(formal[arena.at(root)]))

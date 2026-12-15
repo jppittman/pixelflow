@@ -24,11 +24,11 @@
 //! already "fresh graph, splice, done". An earlier draft of these docs
 //! claimed the interleaving ruled `ExprArena` out; it does not.
 //!
-//! `ExprArena` nonetheless still keeps its own index-based storage, for
-//! reasons of representation rather than lifecycle: `ExprNode::Nary`
-//! publishes raw slab offsets, and several call sites store an `ExprId`
-//! beside the arena it indexes. `docs/archive/plans/2026-09-09-exprarena-on-dag.md`
-//! has the full list and the staging around it.
+//! `ExprArena` is a `Builder<ExprData>` and keeps no storage of its own: its
+//! one read API is this module's `Node`, and its `ExprId` is a private
+//! position that only the arena mints (`at`, `id_of`) — there is no node
+//! view beside `Node` and no offset to name
+//! (docs/compiler/2026-12-14-one-term-two-phases.md, U7).
 
 extern crate alloc;
 #[cfg(test)]

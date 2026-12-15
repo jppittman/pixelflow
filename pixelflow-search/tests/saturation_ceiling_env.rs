@@ -41,7 +41,7 @@ fn arena_shape(arena: &ExprArena, root: ExprId) -> Vec<u8> {
 fn optimize(arena: &ExprArena, root: ExprId) -> (ExprArena, ExprId) {
     let mut optimizer = Optimizer::production();
     let mut eg = optimizer.egraph();
-    let root_class = pixelflow_search::egraph::insert_term(
+    let root_class = pixelflow_search::egraph::insert(
         arena.term(root),
         &mut eg,
         pixelflow_search::egraph::Vocabulary::Templates,

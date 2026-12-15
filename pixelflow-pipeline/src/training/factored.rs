@@ -611,21 +611,21 @@ pub fn arena_to_kernel_code(arena: &ExprArena, root: ExprId) -> String {
                         "arena_to_kernel_code: a mask literal ({m}) has no `kernel!` spelling"
                     ),
                     (ExprData::Param(i), _) => panic!(
-                        "ExprNode::Param({}) reached arena_to_kernel_code: a `Param` has no value",
+                        "ExprData::Param({}) reached arena_to_kernel_code: a `Param` has no value",
                         i
                     ),
                     (ExprData::Buffer(b), _) => panic!(
-                        "ExprNode::Buffer({}) reached arena_to_kernel_code — memory ops require \
+                        "ExprData::Buffer({}) reached arena_to_kernel_code — memory ops require \
                          a binding table, not yet wired (M2, see KERNELS_AND_LATTICES.md)",
                         b.0
                     ),
                     (ExprData::Uniform(u), _) => panic!(
-                        "ExprNode::Uniform({}) reached arena_to_kernel_code — kernel code has \
+                        "ExprData::Uniform({}) reached arena_to_kernel_code — kernel code has \
                          no block to read it from",
                         u.0
                     ),
                     (ExprData::Ref(k) | ExprData::Apply(k), _) => panic!(
-                        "ExprNode::Ref({k:?}) reached arena_to_kernel_code — kernel code has \
+                        "ExprData::Ref({k:?}) reached arena_to_kernel_code — kernel code has \
                          no syntax for a reference; expand_refs first"
                     ),
                     (ExprData::Reduce(_), _) => panic!(

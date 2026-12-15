@@ -796,7 +796,7 @@ mod cost_model_accessors {
     #[test]
     fn the_extractor_prices_a_fold_at_fold_cost() {
         use crate::egraph::extract::extract_dag;
-        use crate::egraph::{Vocabulary, insert_term};
+        use crate::egraph::{Vocabulary, insert};
         use pixelflow_ir::ExprArena;
         use pixelflow_ir::fold::{Binder, Bound, Fold, Monoid};
 
@@ -810,8 +810,7 @@ mod cost_model_accessors {
         let root = a.push_reduce(fold, Bound::Lit(0), Bound::Lit(40), body);
 
         let mut egraph = EGraph::new();
-        let class =
-            insert_term(a.term(root), &mut egraph, Vocabulary::Runtime).expect("a fold inserts");
+        let class = insert(a.term(root), &mut egraph, Vocabulary::Runtime).expect("a fold inserts");
         let model = CostModel::latency_prior();
         let dag = extract_dag(&egraph, class, &model);
         let cost = dag.total_cost;
@@ -833,7 +832,7 @@ mod cost_model_accessors {
     #[test]
     fn a_fold_whose_range_is_not_known_is_priced_at_the_estimate() {
         use crate::egraph::extract::extract_dag;
-        use crate::egraph::{Vocabulary, insert_term};
+        use crate::egraph::{Vocabulary, insert};
         use pixelflow_ir::ExprArena;
         use pixelflow_ir::arena::{UniformDecl, UniformIdentity};
         use pixelflow_ir::fold::{Binder, Bound, Fold, Monoid};
@@ -854,8 +853,7 @@ mod cost_model_accessors {
         let root = a.push_reduce(fold, Bound::Lit(0), Bound::Value(bound), body);
 
         let mut egraph = EGraph::new();
-        let class =
-            insert_term(a.term(root), &mut egraph, Vocabulary::Runtime).expect("a fold inserts");
+        let class = insert(a.term(root), &mut egraph, Vocabulary::Runtime).expect("a fold inserts");
         let model = CostModel::latency_prior();
         let body_cost = model.cost(OpKind::Sub) + model.cost(OpKind::Abs);
 

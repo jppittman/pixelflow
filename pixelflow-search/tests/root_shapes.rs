@@ -18,7 +18,7 @@ use pixelflow_ir::arena::{BufferDecl, BufferIdentity, ExprArena, ExprId};
 use pixelflow_ir::{Binder, Bound, Fold, Monoid, OpKind};
 use pixelflow_search::egraph::{
     Rewrite, RuleIdx, RuleSet, Saturation, Vocabulary, all_rules, derivative_rules, fold_rules,
-    insert_term, saturate_with_full_budget,
+    insert, saturate_with_full_budget,
 };
 use pixelflow_search::math::round2_rules::experimental_rules;
 
@@ -256,7 +256,7 @@ fn no_rule_matches_a_node_outside_its_root_shapes() {
 
     let mut eg = Saturation::over(RuleSet::new(every_rule()));
     for root in roots {
-        insert_term(arena.term(root), &mut eg, Vocabulary::Runtime).expect("every term inserts");
+        insert(arena.term(root), &mut eg, Vocabulary::Runtime).expect("every term inserts");
     }
 
     let mut fired: BTreeSet<RuleIdx> = BTreeSet::new();

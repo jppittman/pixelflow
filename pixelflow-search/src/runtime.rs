@@ -119,7 +119,7 @@ pub mod temporal;
 pub mod tiles;
 use crate::egraph::and_or::Frozen;
 #[cfg(test)]
-use crate::egraph::insert_term;
+use crate::egraph::insert;
 use crate::egraph::{Declined, FrozenGraph, Optimizer, OptimizerStats, RuleSet, SaturationKey};
 use pixelflow_ir::LatticeShape;
 use pixelflow_ir::OpKind;
@@ -1615,7 +1615,7 @@ mod congruence_gap_probe {
         // more (stage 2c): the graph reasons about it directly and a
         // surviving one is legal all the way to codegen.
         let (arena, root) = pixelflow_ir::passes::expand_refs_owned(arena, root);
-        let node_count = crate::egraph::inserted_class_count_term(arena.term(root));
+        let node_count = crate::egraph::inserted_class_count(arena.term(root));
 
         // THE production regime, through the one entry point
         // `optimize_runtime_uncached` itself now calls
@@ -1629,7 +1629,7 @@ mod congruence_gap_probe {
             other => Optimizer::production().rules(RuleSet::new(build_rule_set(other))),
         };
         let mut egraph = optimizer.egraph();
-        let root_class = insert_term(
+        let root_class = insert(
             arena.term(root),
             &mut egraph,
             crate::egraph::Vocabulary::Runtime,
@@ -2511,7 +2511,7 @@ pub(crate) mod production_telemetry {
             .hard_ceiling(timeout);
 
         let mut egraph = optimizer.egraph();
-        let root_class = insert_term(
+        let root_class = insert(
             arena.term(root),
             &mut egraph,
             crate::egraph::Vocabulary::Runtime,
@@ -2672,7 +2672,7 @@ pub(crate) mod production_telemetry {
             let (arena, root) = pixelflow_ir::passes::lower_dwrt_owned(&raw_arena, raw_root)
                 .unwrap_or_else(|e| panic!("{name}: lower_dwrt failed: {e:?}"));
             // runtime.rs:126-127
-            let node_count = crate::egraph::inserted_class_count_term(arena.term(root));
+            let node_count = crate::egraph::inserted_class_count(arena.term(root));
             let config = crate::egraph::saturate::config_for_node_count(node_count);
 
             let prod = run(
@@ -2966,20 +2966,66 @@ mod production_equivalence {
             stack.extend(n.children());
         }
         let mut nodes = 0usize;
+        // Where the retired n-ary slab put each node's children: it grew by a
+        // node's child count when that node was interned, so its offset is
+        // the running total over the earlier ones in arena order.
+        let mut slab = 0usize;
         for (idx, n) in arena.dag().iter().enumerate() {
+            let nary_start = slab;
+            if matches!(*n, ExprData::Op(_)) && !(1..=3).contains(&n.child_count()) {
+                slab += n.child_count();
+            }
             if !reachable[n] {
                 continue;
             }
             nodes += 1;
-            // The digest's text is the old `ExprNode` Debug, which pins the
-            // golden digests; `ExprNode` has no `Node` spelling to print.
-            writeln!(text, "{idx} {:?}", arena.node(arena.id_of(n))).expect("fmt");
+            writeln!(text, "{idx} {}", node_text(arena, n, nary_start)).expect("fmt");
         }
-        writeln!(text, "root {}", root.0).expect("fmt");
+        writeln!(
+            text,
+            "root {}",
+            arena
+                .dag()
+                .iter()
+                .position(|n| arena.id_of(n) == root)
+                .expect("the root is a node of its arena")
+        )
+        .expect("fmt");
         format!(
             "{:016x}\t{nodes}",
             pixelflow_ir::key::fnv1a64(text.as_bytes())
         )
+    }
+
+    /// One node as the digest has always spelled it — the Debug text of the
+    /// node view it was first written against (`Unary`/`Binary`/`Ternary`/
+    /// `Nary` by edge count, children as `ExprId(i)`, a `Nary`'s as its
+    /// offset and length in the retired slab), so digests stay comparable
+    /// across the view's deletion.
+    fn node_text(arena: &ExprArena, n: Node<'_, ExprData>, nary_start: usize) -> String {
+        let ids: Vec<ExprId> = n.children().map(|c| arena.id_of(c)).collect();
+        match (*n, ids.as_slice()) {
+            (ExprData::Apply(k), [cx, cy]) => format!("Apply({k:?}, {cx:?}, {cy:?})"),
+            (ExprData::Op(op), [a]) => format!("Unary({op:?}, {a:?})"),
+            (ExprData::Op(op), [a, b]) => format!("Binary({op:?}, {a:?}, {b:?})"),
+            (ExprData::Op(op), [a, b, c]) => format!("Ternary({op:?}, {a:?}, {b:?}, {c:?})"),
+            (ExprData::Op(op), kids) => format!(
+                "Nary({op:?}, NaryChildren {{ start: {nary_start}, len: {} }})",
+                kids.len()
+            ),
+            (ExprData::Reduce(header), [body, values @ ..]) => {
+                let (lo, hi) = header.attach(values.iter().copied());
+                format!(
+                    "Reduce {{ fold: {:?}, lo: {lo:?}, hi: {hi:?}, body: {body:?} }}",
+                    header.fold()
+                )
+            }
+            (leaf, []) => format!("{leaf:?}"),
+            (data, kids) => panic!(
+                "digest: {data:?} with {} children has no spelling",
+                kids.len()
+            ),
+        }
     }
 
     #[test]

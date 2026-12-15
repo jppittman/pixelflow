@@ -359,7 +359,7 @@ fn main() {
 
     for (i, (name, arena, root)) in entries.iter().enumerate() {
         let mut egraph = Saturation::over(RuleSet::new(all_rules()));
-        let root_class = pixelflow_search::egraph::insert_term(
+        let root_class = pixelflow_search::egraph::insert(
             arena.term(*root),
             &mut egraph,
             pixelflow_search::egraph::Vocabulary::Templates,

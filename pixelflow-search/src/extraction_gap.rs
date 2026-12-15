@@ -74,7 +74,7 @@ use crate::egraph::extract::{
     ExtractedDAG, extract_dag_objectives, extract_dag_scoped, extract_dag_tree_arm,
 };
 use crate::egraph::{Budget, CostModel, EClassId, EGraph, ENode, Limits, Optimizer};
-use crate::egraph::{Vocabulary, insert_term, inserted_class_count_term};
+use crate::egraph::{Vocabulary, insert, inserted_class_count};
 
 // ---------------------------------------------------------------------------
 // The instance: one saturated e-graph, reduced to what a chooser must decide
@@ -1038,11 +1038,11 @@ fn measure(subject: Subject<'_>, limits: SearchLimits) -> Measured {
     // that no longer exists, on an arena an order of magnitude larger than
     // production's.
     let (arena, root) = pixelflow_ir::passes::expand_refs_owned(arena, root);
-    let node_count = inserted_class_count_term(arena.term(root));
+    let node_count = inserted_class_count(arena.term(root));
 
     let mut optimizer = Optimizer::production().budget(budget);
     let mut egraph = optimizer.egraph();
-    let root_class = insert_term(arena.term(root), &mut egraph, Vocabulary::Runtime)
+    let root_class = insert(arena.term(root), &mut egraph, Vocabulary::Runtime)
         .ok()
         .unwrap_or_else(|| panic!("{name}: arena_to_egraph returned None (unsupported node)"));
     let optimized = optimizer.run(&mut egraph, root_class);
@@ -2835,7 +2835,7 @@ mod self_check {
             let mut generator = BwdGenerator::new(seed, config, templates.clone());
             let pair = generator.generate_arena();
             let mut egraph = Optimizer::production().egraph();
-            let Some(root) = insert_term(
+            let Some(root) = insert(
                 pair.arena.term(pair.unoptimized),
                 &mut egraph,
                 Vocabulary::Runtime,

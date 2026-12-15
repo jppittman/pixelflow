@@ -71,7 +71,7 @@ fn main() {
         // `Budget::Applications` against what the presets currently allow.
         let mut optimizer = Optimizer::production();
         let mut eg = optimizer.egraph();
-        let root_class = pixelflow_search::egraph::insert_term(
+        let root_class = pixelflow_search::egraph::insert(
             arena.term(root),
             &mut eg,
             pixelflow_search::egraph::Vocabulary::Templates,

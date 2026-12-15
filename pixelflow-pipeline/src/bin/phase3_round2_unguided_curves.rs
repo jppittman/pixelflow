@@ -45,7 +45,7 @@ fn apps_per_sweep_probe(
     max_minted: usize,
 ) -> usize {
     let mut egraph = Saturation::over(RuleSet::new(rules));
-    pixelflow_search::egraph::insert_term(
+    pixelflow_search::egraph::insert(
         arena.term(root),
         &mut egraph,
         pixelflow_search::egraph::Vocabulary::Templates,

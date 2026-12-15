@@ -227,7 +227,7 @@ fn shift_immediate(op: OpKind, count: f32) -> u8 {
 ///
 /// The arena stores nodes in topological order (children before parents by
 /// construction). We filter to reachable nodes, remap `ExprId` to `ValueId`,
-/// and translate `ExprNode` to `ScheduledOp`.
+/// and translate each node to a `ScheduledOp`.
 ///
 /// The arena is a legalized one with no coordinate `Var` left; `traversal`
 /// is how the CPU walks the lattice it is spelled through, which lowering
@@ -353,7 +353,7 @@ pub(crate) fn arena_to_schedule(
             },
             (ExprData::Const(lit), _) => ScheduledOp::Const(lane_pattern(lit)),
             (ExprData::Param(i), _) => {
-                panic!("ExprNode::Param({i}) reached the JIT emitter: a `Param` has no value")
+                panic!("ExprData::Param({i}) reached the JIT emitter: a `Param` has no value")
             }
             (ExprData::Buffer(id), _) => ScheduledOp::Table(id.0),
             // Per-call arguments occupy fixed offsets regardless of table count.

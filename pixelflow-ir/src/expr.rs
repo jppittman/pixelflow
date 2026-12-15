@@ -845,8 +845,7 @@ mod tests {
     /// What a term graph stores per node, in either phase, pinned as a byte
     /// count: measured, not budgeted. `ExprData` is a `FoldHeader` packed
     /// into the widest variant of its own. A change that still fits the
-    /// stored width fails here with a number. `ExprNode`, the arena's view,
-    /// is held by its tripwire and by nothing tighter.
+    /// stored width fails here with a number.
     #[test]
     fn what_a_node_costs_is_measured_not_budgeted() {
         assert_eq!(
