@@ -2,9 +2,9 @@ use crate::ansi::{AnsiBatch, AnsiCommand, AnsiSink};
 use crate::color::Color;
 use crate::config::Config;
 use crate::glyph::Glyph;
+use crate::io::Resize;
 use crate::io::event_monitor_actor::{PtyWriterHandle, WriterControl};
 use crate::io::traits::PtySender;
-use crate::io::Resize;
 use crate::messages::TerminalData;
 use crate::term::action::{Selection, SelectionReport};
 use crate::term::{EmulatorAction, EmulatorInput, TerminalEmulator, UserInputAction};
@@ -12,9 +12,10 @@ use actor_scheduler::{
     Actor, ActorBuilder, ActorHandle, ActorStatus, HandlerError, HandlerResult, Message,
     SystemStatus,
 };
-use pixelflow_core::{CellGridMetrics, CellGridShape};
-use pixelflow_graphics::render::cell_grid::{CellGridPackedManifold, CellGridPackedParams};
-use pixelflow_graphics::render::scene::{constant_platform_scene, Scene};
+use pixelflow_core::{CellGridMetrics, CellGridShape, GridCell};
+use pixelflow_graphics::render::cell_grid::CellGridView;
+use pixelflow_graphics::render::scene::{Scene, constant_platform_scene};
+use pixelflow_runtime::display::messages::{FrameTarget, Generation};
 
 /// Adapter to send PTY commands to TerminalApp actor.
 pub struct TerminalAppSender {
@@ -62,8 +63,8 @@ impl PtySender for TerminalAppSender {
     }
 }
 
-use pixelflow_graphics::fonts::loader::{LoadedFont, MmapSource};
 use pixelflow_graphics::fonts::GlyphAtlas;
+use pixelflow_graphics::fonts::loader::{LoadedFont, MmapSource};
 use pixelflow_runtime::api::private::EngineData;
 use pixelflow_runtime::api::public::EngineHandle;
 use pixelflow_runtime::api::public::{AppData, AppManagement};
@@ -96,11 +97,11 @@ fn find_font_path() -> std::path::PathBuf {
             .and_then(|macos_dir| macos_dir.parent())
             .map(|contents_dir| contents_dir.join("Resources").join(FONT_FILENAME));
 
-        if let Some(path) = bundle_font {
-            if path.exists() {
-                log::info!("Using bundled font: {}", path.display());
-                return path;
-            }
+        if let Some(path) = bundle_font
+            && path.exists()
+        {
+            log::info!("Using bundled font: {}", path.display());
+            return path;
         }
     }
 
@@ -135,9 +136,15 @@ pub struct TerminalApp {
     loaded_font: Arc<LoadedFont<MmapSource>>,
     /// Baked glyph coverage tiles, gathered by the scene kernel.
     atlas: GlyphAtlas,
-    /// The compiled cell-grid scene and the metric it is currently drawn at;
-    /// `None` until the first frame. See [`CellGridScene`].
-    scene: Option<CellGridScene>,
+    /// Monotonic counter incremented whenever `atlas` is rebuilt (font size or
+    /// display density change). `GlyphAtlas::grow` preserves existing slot
+    /// coordinates and therefore does not bump this generation.
+    atlas_generation: u64,
+    /// Persistent packed cell buffer patched in place for dirty rows via
+    /// copy-on-write (`Arc::make_mut`).
+    cell_buffer: Option<CachedCellBuffer>,
+    /// Reuses the grid program until a frame, grid or atlas extent changes.
+    scene: CellGridView,
     /// The solid-background scene and the device-pixel frame it was compiled
     /// for. Only ever drawn before anything has been presented (see
     /// [`TerminalApp::build_scene`]); cached because a `Scene` is a compiled
@@ -162,12 +169,55 @@ pub struct TerminalApp {
     /// The scene stays in point space; this is only a density hint for the
     /// glyph cache so bakes match the platform's sample lattice.
     density: f32,
-    /// The window's size in LOGICAL POINTS, from the last `WindowCreated` /
-    /// `Resized` (`Surface::width_px`, which is points despite the name).
-    /// Scaled by `density` it is the device-pixel lattice the cell-grid
-    /// kernels are compiled for, so it is part of the [`CellGridShape`] the
-    /// recompile check compares.
+    /// The actual render target in device pixels, separate from logical cell layout.
     frame_px: [u32; 2],
+    last_drawable: Generation,
+}
+
+/// Persistent packed cell buffer reused across incremental frames via
+/// copy-on-write (`Arc::make_mut`). Valid while the grid dimensions and
+/// atlas generation match; `GlyphAtlas::grow` keeps existing slot origins
+/// valid and does not invalidate it.
+struct CachedCellBuffer {
+    cells: Arc<Vec<f32>>,
+    cols: usize,
+    rows: usize,
+    atlas_generation: u64,
+}
+
+/// Per-frame context for packing terminal rows into grid cells
+/// cell slots, holding precomputed default colors and atlas/font handles.
+struct RowPacker<'a> {
+    atlas: &'a mut GlyphAtlas,
+    font: &'a pixelflow_graphics::fonts::Font<'a>,
+    blank: (f32, f32),
+    default_fg_rgb: [f32; 3],
+    default_bg_rgb: [f32; 3],
+}
+
+impl RowPacker<'_> {
+    fn cell(&mut self, glyph: &Glyph) -> GridCell {
+        let color = |value: Color, default: [f32; 3]| {
+            let [r, g, b] = if value == Color::Default {
+                default
+            } else {
+                let (r, g, b, _) = value.to_f32_rgba();
+                [r, g, b]
+            };
+            [r, g, b, 1.]
+        };
+        let (origin, fg, bg) = match glyph {
+            Glyph::Single(cc) | Glyph::WidePrimary(cc) => {
+                (self.atlas.uv(self.font, cc.c), cc.attr.fg, cc.attr.bg)
+            }
+            Glyph::WideSpacer => (self.blank, Color::Default, Color::Default),
+        };
+        GridCell {
+            origin,
+            foreground: color(fg, self.default_fg_rgb),
+            background: color(bg, self.default_bg_rgb),
+        }
+    }
 }
 
 /// What a selection read is for.
@@ -176,46 +226,6 @@ enum ClipboardRead {
     Paste,
     /// Answer the program's OSC 52 query with it.
     Report(SelectionReport),
-}
-
-/// The compiled cell-grid scene, the metric it is drawn at, and that
-/// metric's block: ONE packed kernel producing finished `u32` pixels, byte
-/// order bound by the platform's ColorCube inside pixelflow-graphics.
-///
-/// **The two halves change on different schedules, which is why they are
-/// different fields.** The program is compiled against *extents* — grid
-/// dimensions, atlas extents, the frame's pixel size — and only those
-/// recompile it. The metric (cell size, sample density, tile size, display
-/// scale) is a block of uniforms, so a font-size or DPI change rewrites eight
-/// floats and reuses the kernel. Neither happens per frame: `frame` is
-/// refcounts, which is what keeps the render path free of per-frame
-/// allocation.
-struct CellGridScene {
-    program: CellGridPackedManifold,
-    metrics: CellGridMetrics,
-    params: CellGridPackedParams,
-}
-
-impl CellGridScene {
-    fn new(program: CellGridPackedManifold, metrics: CellGridMetrics) -> Self {
-        let params = program.params(&metrics);
-        Self {
-            program,
-            metrics,
-            params,
-        }
-    }
-
-    /// Adopt `metrics`, laying out a new block only when it actually moved.
-    /// Laying one out allocates (the values are shared with the frame still
-    /// in flight), so doing it per frame would put a heap allocation on the
-    /// render path for no change at all.
-    fn set_metrics(&mut self, metrics: CellGridMetrics) {
-        if self.metrics != metrics {
-            self.params = self.program.params(&metrics);
-            self.metrics = metrics;
-        }
-    }
 }
 
 /// Parameters for constructing a TerminalApp.
@@ -347,6 +357,36 @@ impl TerminalApp {
         }
     }
 
+    /// Creates a headless `TerminalApp` for benchmarks in `core-term/benches/`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn new_for_bench(
+        emulator: TerminalEmulator,
+        config: Config,
+        font_path: std::path::PathBuf,
+    ) -> Self {
+        let (pty_writer, _writer_rx) = actor_scheduler::ActorScheduler::<
+            Vec<u8>,
+            WriterControl,
+            crate::io::event_monitor_actor::WriterManagement,
+        >::new(64, 128);
+        let mut engine_builder = actor_scheduler::ActorBuilder::<
+            EngineData,
+            pixelflow_runtime::api::private::EngineControl,
+            AppManagement,
+        >::new(10, None);
+        let engine_tx = engine_builder.add_producer();
+        let _engine_scheduler =
+            engine_builder.build_with_burst(10, actor_scheduler::ShutdownMode::default());
+        Self::new_registered(TerminalAppParamsRegistered {
+            emulator,
+            pty_writer,
+            config,
+            engine_tx: EngineHandle::new_for_test(engine_tx),
+            font_path,
+        })
+    }
+
     /// Creates a new terminal app (internal - use spawn_terminal_app instead).
     fn new_registered(params: TerminalAppParamsRegistered) -> Self {
         let font_path = params.font_path;
@@ -392,10 +432,13 @@ impl TerminalApp {
             engine_tx: params.engine_tx,
             loaded_font,
             atlas,
-            scene: None,
+            atlas_generation: 0,
+            cell_buffer: None,
+            scene: CellGridView::default(),
             background: None,
             has_presented: false,
             frame_px: [0, 0],
+            last_drawable: Generation::NONE,
             pressed_mouse_button: None,
             pty_actions: Vec::new(),
             clipboard_reads: VecDeque::new(),
@@ -427,21 +470,12 @@ impl TerminalApp {
         }
         self.atlas = GlyphAtlas::new(cell_height, self.density, ATLAS_CAPACITY);
         self.atlas.warm(&self.loaded_font.font(), ' '..='~');
+        self.atlas_generation += 1;
     }
 
-    /// The device-pixel lattice the scene kernels bake over: the window's
-    /// logical points scaled by the display density.
-    ///
-    /// Window events carry LOGICAL POINTS (`Surface::width_px`) while the
-    /// frame buffer the renderer hands us is device pixels, so the conversion
-    /// is not optional. `None` before the first window event, when there is
-    /// no window to measure and nothing to present into.
+    /// No frame exists before the first window event or at zero extent.
     fn device_frame(&self) -> Option<[u32; 2]> {
-        let scaled = [
-            (self.frame_px[0] as f32 * self.density).round() as u32,
-            (self.frame_px[1] as f32 * self.density).round() as u32,
-        ];
-        (scaled[0] != 0 && scaled[1] != 0).then_some(scaled)
+        (!self.frame_px.contains(&0)).then_some(self.frame_px)
     }
 
     /// A solid `rgba` over the whole frame, compiled once per frame size.
@@ -468,7 +502,11 @@ impl TerminalApp {
     /// recompile — four channel kernels, sized independently of the grid.
     /// `None` means nothing has changed since the last frame and the engine
     /// should be answered with [`AppData::Skipped`] rather than a scene.
-    fn build_scene(&mut self) -> Option<Scene> {
+    pub fn build_scene(&mut self) -> Option<Scene> {
+        self.scene_for(self.last_drawable)
+    }
+
+    fn scene_for(&mut self, generation: Generation) -> Option<Scene> {
         let (dbg_r, dbg_g, dbg_b, dbg_a) = self.config.colors.background.to_f32_rgba();
 
         // Get terminal snapshot
@@ -510,136 +548,132 @@ impl TerminalApp {
         // says nothing about *geometry*, which is why the grid shape is checked
         // separately below rather than trusted to come with a dirty line.
         let nothing_drawn_changed = !snapshot.lines.iter().any(|line| line.is_dirty);
-        let geometry_matches = self.scene.as_ref().is_some_and(|scene| {
-            let shape = scene.program.shape();
-            shape.cols == cols as u32
-                && shape.rows == rows as u32
-                && scene.metrics.cell_w == cell_width
-                && scene.metrics.cell_h == cell_height
-                && scene.metrics.scale == self.density
-        });
-        // `geometry_matches` is false while `scene` is `None`, so the first
-        // frame after startup always draws.
-        if nothing_drawn_changed && geometry_matches {
-            return None;
-        }
-
-        // Default colors
-        let default_fg = self.config.colors.foreground;
-        let default_bg = self.config.colors.background;
-
-        // The snapshot's cell geometry is the source of truth for the
-        // atlas's bake size, not the startup config.
+        let border = [dbg_r, dbg_g, dbg_b, dbg_a];
+        let [frame_w, frame_h] = self.device_frame().unwrap_or([
+            (cols as f32 * cell_width * self.density).round() as u32,
+            (rows as f32 * cell_height * self.density).round() as u32,
+        ]);
         self.ensure_atlas(cell_height);
-
-        // Fill the cell buffer FIRST: baking a previously unseen glyph may
-        // grow the atlas, and the program must be compiled against the
-        // atlas extents the frame actually binds.
-        let font = self.loaded_font.font();
-        let blank = self.atlas.blank_uv();
-        let mut cells = Vec::with_capacity(cols * rows * pixelflow_core::CELL_STRIDE);
-        for line in &snapshot.lines[..rows] {
-            for cell in &line.cells[..cols] {
-                let (uv, fg, bg): ((f32, f32), Color, Color) = match cell {
-                    Glyph::Single(cc) | Glyph::WidePrimary(cc) => {
-                        let fg = if cc.attr.fg == Color::Default {
-                            default_fg
-                        } else {
-                            cc.attr.fg
-                        };
-                        let bg = if cc.attr.bg == Color::Default {
-                            default_bg
-                        } else {
-                            cc.attr.bg
-                        };
-                        (self.atlas.uv(&font, cc.c), fg, bg)
-                    }
-                    // A wide glyph's spacer cell shows its background.
-                    Glyph::WideSpacer => (blank, default_fg, default_bg),
-                };
-                let (fg_r, fg_g, fg_b, _) = fg.to_f32_rgba();
-                let (bg_r, bg_g, bg_b, _) = bg.to_f32_rgba();
-                cells
-                    .extend_from_slice(&[uv.0, uv.1, fg_r, fg_g, fg_b, 1.0, bg_r, bg_g, bg_b, 1.0]);
-            }
-        }
-
-        // The metric is in POINT space; the display scale is the contramap
-        // onto the frame's device-pixel lattice, not a factor folded into
-        // every extent. The atlas is baked at `density` texels per point, so
-        // that is exactly what `density` means here.
         let metrics = CellGridMetrics {
             cell_w: cell_width,
             cell_h: cell_height,
             density: self.density,
+            scale: self.density,
             tile_w: self.atlas.tile_px() as u32,
             tile_h: self.atlas.tile_px() as u32,
-            scale: self.density,
         };
-        // The lattice the compiled kernels bake over. Before the first window
-        // event there is no window to measure: fall back to the grid's own
-        // extent, which is what the kernels would bake if the surface were
-        // tight to the grid.
-        let frame_px = self.device_frame().unwrap_or([
-            (cols as f32 * cell_width * self.density).round() as u32,
-            (rows as f32 * cell_height * self.density).round() as u32,
-        ]);
-        let shape = CellGridShape {
+        let shape = |atlas: &GlyphAtlas| CellGridShape {
             cols: cols as u32,
             rows: rows as u32,
-            atlas_width: self.atlas.width() as u32,
-            atlas_height: self.atlas.height() as u32,
-            frame_w: frame_px[0],
-            frame_h: frame_px[1],
+            frame_w,
+            frame_h,
+            atlas_width: atlas.width() as u32,
+            atlas_height: atlas.height() as u32,
         };
-        // (Re)compile only when an EXTENT moved — the grid gaining a column,
-        // the atlas growing, the window changing size. A change of metric
-        // (font size, display scale, tile size) is a parameter write into the
-        // block, which is what `set_metrics` does below.
-        let scene = match self.scene.take() {
-            Some(scene) if *scene.program.shape() == shape => scene,
-            _ => {
-                log::info!(
-                    "Compiling cell-grid scene: {}x{} cells, frame {}x{} px, atlas {}x{} texels",
-                    cols,
-                    rows,
-                    shape.frame_w,
-                    shape.frame_h,
-                    shape.atlas_width,
-                    shape.atlas_height
-                );
-                let program = pixelflow_graphics::render::scene::compile_platform_cell_grid(
-                    shape,
-                    [dbg_r, dbg_g, dbg_b, dbg_a],
-                );
-                CellGridScene::new(program, metrics)
+        if generation == self.last_drawable
+            && nothing_drawn_changed
+            && self.scene.matches(shape(&self.atlas), metrics, border)
+        {
+            return None;
+        }
+
+        // Precompute default colors once before the row loop.
+        let (dfg_r, dfg_g, dfg_b, _) = self.config.colors.foreground.to_f32_rgba();
+        let default_fg_rgb = [dfg_r, dfg_g, dfg_b];
+        let default_bg_rgb = [dbg_r, dbg_g, dbg_b];
+
+        // Fill or patch the cell buffer FIRST: baking a previously unseen
+        // glyph may grow the atlas, and the program must be compiled against
+        // the atlas extents the frame actually binds.
+        let font = self.loaded_font.font();
+        let blank = self.atlas.blank_uv();
+        let mut packer = RowPacker {
+            atlas: &mut self.atlas,
+            font: &font,
+            blank,
+            default_fg_rgb,
+            default_bg_rgb,
+        };
+        let row_stride = shape(packer.atlas).cells_row_width() as usize;
+        let cache_valid = self.cell_buffer.as_ref().is_some_and(|cached| {
+            cached.cols == cols
+                && cached.rows == rows
+                && cached.atlas_generation == self.atlas_generation
+        });
+
+        if !cache_valid {
+            self.cell_buffer = Some(CachedCellBuffer {
+                cells: Arc::new(vec![0.; shape(packer.atlas).cells_len()]),
+                cols,
+                rows,
+                atlas_generation: self.atlas_generation,
+            });
+        }
+        let cache = self.cell_buffer.as_mut().expect("initialized cell buffer");
+        if !cache_valid || !nothing_drawn_changed {
+            let storage = Arc::make_mut(&mut cache.cells);
+            for (row, line) in storage
+                .chunks_exact_mut(row_stride)
+                .zip(&snapshot.lines[..rows])
+            {
+                if !cache_valid || line.is_dirty {
+                    GridCell::write_row(
+                        row,
+                        line.cells[..cols].iter().map(|glyph| packer.cell(glyph)),
+                    );
+                }
             }
-        };
-        let scene = self.scene.insert(scene);
-        scene.set_metrics(metrics);
-        Some(Scene::CellGrid(scene.program.frame(
-            &scene.params,
-            Arc::new(cells),
-            self.atlas.buffer(),
-        )))
+        }
+        // New glyphs may have grown the atlas while preparing these rows.
+        Some(
+            self.scene
+                .frame(
+                    shape(&self.atlas),
+                    metrics,
+                    border,
+                    [Arc::clone(&cache.cells), self.atlas.buffer()],
+                )
+                .into(),
+        )
     }
 
     /// Answer the engine's frame request.
     ///
     /// Either with a scene, or — when nothing has changed — with
     /// [`AppData::Skipped`], which returns the vsync token without waking the
-    /// coordinator. An idle terminal must not rasterize: the request arrives on
-    /// a fixed timer (`target_fps`, not a display link), so answering every one
-    /// with pixels means re-rendering identical output for as long as the
-    /// window is open.
+    /// coordinator. An idle terminal can skip repeated frames.
     fn send_frame(&mut self) {
-        // The scene kernel paints the default background outside the grid
-        // itself, so the frame is the scene — no outer clip/backdrop layer.
-        let data = match self.build_scene() {
-            Some(scene) => AppData::RenderSurface(scene),
-            None => AppData::Skipped,
+        let data = self
+            .build_scene()
+            .map_or(AppData::Skipped, AppData::RenderSurface);
+        self.deliver_frame(data);
+    }
+
+    fn answer_frame(&mut self, target: FrameTarget) {
+        let surface = target.surface;
+        let extent = [surface.frame_width, surface.frame_height];
+        // A newer layout control can overtake a queued data request.
+        if self.device_frame().is_some_and(|current| current != extent) {
+            self.deliver_frame(AppData::Skipped);
+            return;
+        }
+        self.frame_px = extent;
+        self.set_density(surface.scale);
+        let data = self
+            .scene_for(target.generation)
+            .map_or(AppData::Skipped, |scene| AppData::RenderFrame {
+                scene,
+                target,
+            });
+        self.deliver_frame(data);
+    }
+
+    fn deliver_frame(&mut self, data: AppData) {
+        let generation = match &data {
+            AppData::RenderFrame { target, .. } => Some(target.generation),
+            AppData::RenderSurface(_) => Some(self.last_drawable),
+            AppData::Skipped => None,
         };
-        let presented = matches!(data, AppData::RenderSurface(_));
         match self
             .engine_tx
             .send(Message::Data(EngineData::FromApp(data)))
@@ -647,7 +681,12 @@ impl TerminalApp {
             // Only a delivered scene counts: synchronized output holds "the
             // last frame", which must mean one that actually reached the
             // engine.
-            Ok(()) => self.has_presented |= presented,
+            Ok(()) => {
+                if let Some(generation) = generation {
+                    self.has_presented = true;
+                    self.last_drawable = generation;
+                }
+            }
             Err(e) => log::warn!("Failed to send frame to engine: {}", e),
         }
     }
@@ -656,9 +695,8 @@ impl TerminalApp {
 impl Actor<TerminalData, EngineEventControl, EngineEventManagement> for TerminalApp {
     fn handle_data(&mut self, data: TerminalData) -> HandlerResult {
         match data {
-            TerminalData::Engine(EngineEventData::RequestFrame { .. }) => {
-                // Engine is requesting a frame - build and send it
-                self.send_frame();
+            TerminalData::Engine(EngineEventData::RequestFrame { target, .. }) => {
+                self.answer_frame(target);
             }
             TerminalData::Pty(mut batch) => {
                 // Drawing is left to the next vsync frame request; only the
@@ -685,6 +723,7 @@ impl Actor<TerminalData, EngineEventControl, EngineEventManagement> for Terminal
         match ctrl {
             EngineEventControl::WindowCreated {
                 id,
+                frame_extent,
                 width_px,
                 height_px,
                 scale,
@@ -697,17 +736,18 @@ impl Actor<TerminalData, EngineEventControl, EngineEventManagement> for Terminal
                     scale
                 );
                 self.set_density(scale);
-                self.frame_px = [width_px, height_px];
+                self.frame_px = frame_extent;
 
                 // Window is now ready - send initial frame to start VSync loop
                 self.send_frame();
             }
             EngineEventControl::Resized {
                 id: _,
+                frame_extent,
                 width_px,
                 height_px,
             } => {
-                self.frame_px = [width_px, height_px];
+                self.frame_px = frame_extent;
                 use crate::term::{ControlEvent, EmulatorInput};
                 // Convert u32 pixels to u16 for ControlEvent
                 // Saturate at u16::MAX to prevent overflow panics
@@ -723,8 +763,7 @@ impl Actor<TerminalData, EngineEventControl, EngineEventManagement> for Terminal
                     self.perform(action);
                 }
 
-                // Request a redraw after resize
-                self.send_frame();
+                // PTY layout is ordered. Scene compilation waits for display demand.
             }
             EngineEventControl::CloseRequested => {
                 // The engine is already running its shutdown cascade (vsync,
@@ -906,7 +945,7 @@ pub fn spawn_terminal_app(params: TerminalAppParams) -> std::io::Result<Terminal
 
     // Register with engine (sends RegisterApp + CreateWindow atomically)
     use pixelflow_runtime::api::public::{Application, EngineEvent};
-    use pixelflow_runtime::WindowDescriptor;
+    use pixelflow_runtime::{ColorSpace, WindowDescriptor};
 
     struct TerminalAppAdapter {
         // Mutex satisfies Sync for Arc<dyn Application + Send + Sync>.
@@ -936,6 +975,8 @@ pub fn spawn_terminal_app(params: TerminalAppParams) -> std::io::Result<Terminal
         height: params.window_config.height,
         title: params.window_config.title.clone(),
         resizable: true,
+        // Terminal palettes (xterm's, 24-bit SGR) are authored in sRGB.
+        color_space: ColorSpace::Srgb,
     };
 
     let app_arc = std::sync::Arc::new(TerminalAppAdapter {
@@ -978,6 +1019,9 @@ struct TerminalAppParamsRegistered {
     /// The font file to memory-map.
     font_path: std::path::PathBuf,
 }
+
+#[cfg(test)]
+mod tile_bench;
 
 #[cfg(test)]
 mod tests {
@@ -1111,6 +1155,7 @@ mod tests {
             id: WindowId(0),
             width_px: 1000,
             height_px: 800,
+            frame_extent: [1000, 800],
         };
         app.handle_control(resize_event)
             .expect("handle_control should succeed");
@@ -1254,6 +1299,18 @@ mod tests {
                 key_tx
                     .send(Message::Data(TerminalData::Engine(
                         EngineEventData::RequestFrame {
+                            target: pixelflow_runtime::display::messages::FrameTarget {
+                                surface: pixelflow_runtime::display::messages::Surface {
+                                    id: pixelflow_runtime::display::messages::WindowId::PRIMARY,
+                                    width_px: 800,
+                                    height_px: 600,
+                                    frame_width: 800,
+                                    frame_height: 600,
+                                    scale: 1.,
+                                },
+                                generation: pixelflow_runtime::display::messages::Generation::NONE
+                                    .next(),
+                            },
                             timestamp: now,
                             target_timestamp: now + interval,
                             refresh_interval: interval,
@@ -1279,7 +1336,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut dead = false;
         while Instant::now() < deadline {
-            use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
+            use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
             match waitpid(child, Some(WaitPidFlag::WNOHANG)) {
                 Ok(WaitStatus::StillAlive) => std::thread::sleep(Duration::from_millis(50)),
                 _ => {
@@ -1342,7 +1399,10 @@ mod tests {
         > for EngineProbe
     {
         fn handle_data(&mut self, msg: EngineData) -> HandlerResult {
-            if let EngineData::FromApp(AppData::RenderSurface(scene)) = msg {
+            if let EngineData::FromApp(
+                AppData::RenderSurface(scene) | AppData::RenderFrame { scene, .. },
+            ) = msg
+            {
                 self.scenes.push(scene);
             }
             Ok(())
@@ -1377,13 +1437,47 @@ mod tests {
         }
     }
 
-    fn request_frame() -> TerminalData {
+    fn request_frame([w, h]: [u32; 2]) -> TerminalData {
         let now = std::time::Instant::now();
         TerminalData::Engine(EngineEventData::RequestFrame {
+            target: pixelflow_runtime::display::messages::FrameTarget {
+                surface: pixelflow_runtime::display::messages::Surface {
+                    id: pixelflow_runtime::display::messages::WindowId::PRIMARY,
+                    width_px: w,
+                    height_px: h,
+                    frame_width: w,
+                    frame_height: h,
+                    scale: 1.,
+                },
+                generation: pixelflow_runtime::display::messages::Generation::NONE.next(),
+            },
             timestamp: now,
             target_timestamp: now,
             refresh_interval: std::time::Duration::from_millis(16),
         })
+    }
+
+    #[test]
+    fn resize_burst_defers_the_scene_until_a_matching_request() {
+        let (mut app, _writer, _tx, mut engine) = create_test_app();
+        for w in [700, 720, 750] {
+            app.handle_control(EngineEventControl::Resized {
+                id: WindowId(0),
+                width_px: w,
+                height_px: 480,
+                frame_extent: [w, 480],
+            })
+            .expect("resize");
+        }
+        let mut probe = EngineProbe::default();
+        app.handle_data(request_frame([700, 480]))
+            .expect("obsolete request");
+        drain_engine(&mut engine, &mut probe);
+        assert!(probe.scenes.is_empty());
+        app.handle_data(request_frame([750, 480]))
+            .expect("latest request");
+        drain_engine(&mut engine, &mut probe);
+        assert_eq!(probe.scenes.len(), 1);
     }
 
     #[test]
@@ -1402,7 +1496,8 @@ mod tests {
         // cell-grid scene the app sends the engine must rasterize to that
         // color. Drive it through the actor's real entry point — a
         // RequestFrame data message — rather than the private scene-builder.
-        app.handle_data(request_frame()).expect("request frame");
+        app.handle_data(request_frame([800, 600]))
+            .expect("request frame");
         let mut probe = EngineProbe::default();
         drain_engine(&mut engine_scheduler, &mut probe);
         let scene = probe.scenes.pop().expect("app sent a frame");
@@ -1424,9 +1519,10 @@ mod tests {
             id: WindowId(0),
             width_px: 500,
             height_px: 320,
+            frame_extent: [500, 320],
         };
         app.handle_control(resize).expect("resize");
-        app.handle_data(request_frame())
+        app.handle_data(request_frame([500, 320]))
             .expect("request frame after resize");
         let mut probe = EngineProbe::default();
         drain_engine(&mut engine_scheduler, &mut probe);
@@ -1640,6 +1736,7 @@ mod tests {
             id: WindowId(0),
             width_px: 800,
             height_px: 480,
+            frame_extent: [800, 480],
         })
         .expect("resize");
 
@@ -1663,7 +1760,8 @@ mod tests {
 
         // The cell buffer is sized to the zoomed grid; a program still
         // compiled for the old one would panic binding it.
-        app.handle_data(request_frame()).expect("frame after zoom");
+        app.handle_data(request_frame([800, 480]))
+            .expect("frame after zoom");
         let mut engine_probe = EngineProbe::default();
         drain_engine(&mut engine, &mut engine_probe);
         assert!(!engine_probe.scenes.is_empty(), "a zoomed frame was drawn");
@@ -1743,5 +1841,237 @@ mod tests {
             "requests: {:?}",
             probe.requests
         );
+    }
+
+    /// Asserts that `incremental` (which patches only dirty rows in its cached
+    /// cell buffer) produces the exact same `Option<Scene>` presence and
+    /// bit-for-bit identical `Vec<f32>` cell buffer as `full` (whose cache is
+    /// cleared before every build so it always repacks all rows).
+    fn assert_incremental_matches_full(
+        incremental: &mut TerminalApp,
+        full: &mut TerminalApp,
+        step: &str,
+    ) {
+        full.cell_buffer = None;
+        let inc_scene = incremental.build_scene();
+        let full_scene = full.build_scene();
+        assert_eq!(
+            inc_scene.is_some(),
+            full_scene.is_some(),
+            "build_scene Some/None mismatch at step: {step}"
+        );
+        if inc_scene.is_none() {
+            return;
+        }
+        let inc_cells = &incremental
+            .cell_buffer
+            .as_ref()
+            .expect("incremental cell_buffer populated")
+            .cells;
+        let full_cells = &full
+            .cell_buffer
+            .as_ref()
+            .expect("full cell_buffer populated")
+            .cells;
+        assert_eq!(
+            inc_cells.as_slice(),
+            full_cells.as_slice(),
+            "incremental cell buffer diverged from full rebuild at step: {step}"
+        );
+    }
+
+    #[test]
+    fn incremental_dirty_row_updates_match_full_rebuild_for_typing_cursor_selection_and_scrollback()
+    {
+        let (mut inc, _w1, _tx1, _e1) = create_test_app();
+        let (mut full, _w2, _tx2, _e2) = create_test_app();
+
+        // Initial blank frame.
+        assert_incremental_matches_full(&mut inc, &mut full, "initial");
+
+        // Interactive typing: single-row edit, SGR colors, wide CJK glyph (WidePrimary + WideSpacer).
+        for (label, bytes) in [
+            ("type ascii", b"hello world" as &[u8]),
+            ("sgr colored text", b"\x1b[31;44mred on blue\x1b[0m"),
+            ("wide glyph", " 中A".as_bytes()),
+            ("second row", b"\r\nline two"),
+            ("cursor motion up and edit", b"\x1b[1;1HZ"),
+            ("cursor motion only", b"\x1b[3;5H"),
+        ] {
+            inc.handle_data(pty(bytes)).expect("inc pty");
+            full.handle_data(pty(bytes)).expect("full pty");
+            assert_incremental_matches_full(&mut inc, &mut full, label);
+        }
+
+        // Clean frame with no changes skips on both.
+        assert_incremental_matches_full(&mut inc, &mut full, "clean frame");
+
+        // Selection: start, extend, and clear.
+        for (label, event) in [
+            (
+                "selection start",
+                EngineEventManagement::MouseClick {
+                    button: MouseButton::Left,
+                    x: 1,
+                    y: 1,
+                },
+            ),
+            (
+                "selection extend",
+                EngineEventManagement::MouseMove {
+                    x: 41,
+                    y: 1,
+                    mods: Default::default(),
+                },
+            ),
+            (
+                "selection release",
+                EngineEventManagement::MouseRelease {
+                    button: MouseButton::Left,
+                    x: 41,
+                    y: 1,
+                },
+            ),
+        ] {
+            inc.handle_management(event.clone()).expect("inc mouse");
+            full.handle_management(event).expect("full mouse");
+            assert_incremental_matches_full(&mut inc, &mut full, label);
+        }
+
+        // Scrollback: emit enough lines to push content into scrollback, then scroll up and back down.
+        let mut flood = Vec::new();
+        for i in 0..40 {
+            flood.extend_from_slice(format!("scroll line {i}\r\n").as_bytes());
+        }
+        inc.handle_data(pty(&flood)).expect("inc flood");
+        full.handle_data(pty(&flood)).expect("full flood");
+        assert_incremental_matches_full(&mut inc, &mut full, "after scrollback flood");
+
+        assert!(inc.emulator.scroll_viewport(5));
+        assert!(full.emulator.scroll_viewport(5));
+        assert_incremental_matches_full(&mut inc, &mut full, "scrolled up into history");
+
+        assert!(inc.emulator.scroll_viewport(-5));
+        assert!(full.emulator.scroll_viewport(-5));
+        assert_incremental_matches_full(&mut inc, &mut full, "scrolled back to live screen");
+    }
+
+    #[test]
+    fn incremental_cell_buffer_invalidates_and_matches_full_rebuild_on_resize_and_dpi_change() {
+        let (mut inc, _w1, _tx1, _e1) = create_test_app();
+        let (mut full, _w2, _tx2, _e2) = create_test_app();
+
+        inc.handle_data(pty(b"row zero\r\nrow one"))
+            .expect("inc pty");
+        full.handle_data(pty(b"row zero\r\nrow one"))
+            .expect("full pty");
+        assert_incremental_matches_full(&mut inc, &mut full, "initial content");
+
+        // Resize changes grid dimensions, invalidating the cached buffer.
+        let resize = EngineEventControl::Resized {
+            id: WindowId(0),
+            width_px: 500,
+            height_px: 320,
+            frame_extent: [500, 320],
+        };
+        inc.handle_control(resize.clone()).expect("inc resize");
+        full.handle_control(resize).expect("full resize");
+        // Compare the next dirty edit against the resized grid.
+        inc.handle_data(pty(b" after resize")).expect("inc pty");
+        full.handle_data(pty(b" after resize")).expect("full pty");
+        assert_incremental_matches_full(&mut inc, &mut full, "after resize");
+
+        // DPI scale change bumps atlas_generation and invalidates the cached buffer
+        // even when no terminal rows are dirty.
+        let gen_before = inc.atlas_generation;
+        inc.set_density(2.0);
+        full.set_density(2.0);
+        assert_incremental_matches_full(&mut inc, &mut full, "after dpi change");
+        assert_eq!(
+            inc.atlas_generation,
+            gen_before + 1,
+            "atlas_generation must increment when DPI scale rebuilds the atlas"
+        );
+        assert_eq!(
+            inc.cell_buffer.as_ref().unwrap().atlas_generation,
+            inc.atlas_generation
+        );
+    }
+
+    #[test]
+    fn consecutive_single_row_edits_reuse_arc_when_prior_frame_dropped_and_cow_when_held() {
+        let (mut app, _writer_rx, _tx, _engine) = create_test_app();
+
+        // First frame populates the cache.
+        app.handle_data(pty(b"hello")).expect("pty 0");
+        let frame0 = app.build_scene().expect("frame 0");
+        let ptr0 = Arc::clone(&app.cell_buffer.as_ref().unwrap().cells);
+        drop(frame0);
+        // Drop our local clone after capturing ptr0? Keep a raw pointer instead so
+        // `cached.cells` has strong_count == 1 when the next build_scene runs.
+        let raw_ptr0 = Arc::as_ptr(&ptr0);
+        drop(ptr0);
+
+        // Second single-row edit with previous frame dropped: must reuse the exact same Arc allocation.
+        app.handle_data(pty(b"\x1b[1;1HX")).expect("pty 1");
+        let frame1 = app.build_scene().expect("frame 1");
+        let ptr1 = Arc::clone(&app.cell_buffer.as_ref().unwrap().cells);
+        assert_eq!(
+            Arc::as_ptr(&ptr1),
+            raw_ptr0,
+            "single-row edit with dropped previous frame must reuse Arc<Vec<f32>> in place"
+        );
+        let raw_ptr1 = Arc::as_ptr(&ptr1);
+        let snapshot1 = (*ptr1).clone();
+
+        // Third single-row edit while `frame1` (and `ptr1`) are STILL HELD:
+        // Arc::make_mut must clone-on-write so the in-flight frame stays immutable.
+        app.handle_data(pty(b"\x1b[1;1HY")).expect("pty 2");
+        let frame2 = app.build_scene().expect("frame 2");
+        let ptr2 = Arc::clone(&app.cell_buffer.as_ref().unwrap().cells);
+        assert!(
+            !Arc::ptr_eq(&ptr1, &ptr2),
+            "edit while prior frame is still held must CoW into a fresh Arc"
+        );
+        assert_eq!(
+            *ptr1, snapshot1,
+            "in-flight frame's cell buffer must remain unmodified after CoW"
+        );
+        assert_ne!(
+            *ptr2, snapshot1,
+            "new frame's cell buffer must reflect the edited row"
+        );
+
+        // Drop all references to frame1 and frame2, then do another edit:
+        // must reuse ptr2's Arc allocation in place (Arc::ptr_eq).
+        let raw_ptr2 = Arc::as_ptr(&ptr2);
+        drop(ptr1);
+        drop(frame1);
+        drop(ptr2);
+        drop(frame2);
+        assert_ne!(raw_ptr1, raw_ptr2);
+
+        app.handle_data(pty(b"\x1b[1;1HZ")).expect("pty 3");
+        let frame3 = app.build_scene().expect("frame 3");
+        let ptr3 = Arc::clone(&app.cell_buffer.as_ref().unwrap().cells);
+        assert_eq!(
+            Arc::as_ptr(&ptr3),
+            raw_ptr2,
+            "subsequent single-row edit after prior frame drops must reuse Arc<Vec<f32>>"
+        );
+        drop(ptr3);
+        drop(frame3);
+    }
+    #[test]
+    fn clean_frame_resizes_even_when_grid_dimensions_hold() {
+        use pixelflow_graphics::render::{Frame, color::PlatformPixel};
+        let (mut app, _writer_rx, _tx, _engine) = create_test_app();
+        app.frame_px = [800, 480];
+        drop(app.build_scene().expect("initial frame"));
+        assert!(app.build_scene().is_none());
+        app.frame_px = [801, 480];
+        let resized = app.build_scene().expect("new frame extent");
+        resized.render(&mut Frame::<PlatformPixel>::new(801, 480), 1);
+        assert!(app.build_scene().is_none());
     }
 }

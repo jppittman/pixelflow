@@ -109,6 +109,8 @@ const MAX_PLAUSIBLE_NS: f64 = 1_000_000_000.0;
 pub enum BenchError {
     /// JIT compilation failed.
     CompileFailed(CompileError),
+    /// An arena alone cannot supply external buffer data.
+    UnboundBuffers(usize),
     /// Measurement was invalid (NaN, negative, or absurdly large).
     InvalidMeasurement(f64),
 }
@@ -116,6 +118,7 @@ pub enum BenchError {
 impl fmt::Display for BenchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            BenchError::UnboundBuffers(n) => write!(f, "benchmark requires {n} unbound buffers"),
             BenchError::CompileFailed(msg) => write!(f, "compile failed: {}", msg),
             BenchError::InvalidMeasurement(v) => write!(f, "invalid measurement: {}ns", v),
         }
@@ -405,12 +408,12 @@ fn input_tuples() -> &'static [[f32; 2]; INPUT_TUPLES] {
 /// and one `code.call(ctx, out, pitch)` fills that entire plane — there is no
 /// per-batch entry any more, and a coordinate is `x = x0 + col`, `y = y0 +
 /// row` for whatever `(x0, y0)` origin the call supplies, not a free
-/// per-lane variable ([`shape_for`] picks the shape per mode). See
+/// per-lane variable ([`BenchMode::shape`] picks the shape per mode). See
 /// docs/archive/plans/2026-09-16-collapse-is-a-fold.md.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BenchMode {
     /// Independent back-to-back calls, each filling one [`lanes`]-wide batch
-    /// ([`shape_for`]'s `[lanes(), 1]`): the CPU overlaps them, measuring
+    /// ([`BenchMode::shape`]'s `[lanes(), 1]`): the CPU overlaps them, measuring
     /// throughput under perfect ILP. This is the historical behavior and the
     /// default for un-migrated callers.
     Throughput,
@@ -435,7 +438,7 @@ pub enum BenchMode {
     /// equals its throughput.
     Latency,
     /// One call fills a whole [`SCANLINE_GROUPS`]-group row
-    /// ([`shape_for`]'s `[SCANLINE_GROUPS * lanes(), 1]`): the kernel's own
+    /// ([`BenchMode::shape`]'s `[SCANLINE_GROUPS * lanes(), 1]`): the kernel's own
     /// emitted loop nest supplies the independent evaluations, and call/ret
     /// is amortized over all of them.
     ///
@@ -457,20 +460,21 @@ pub enum BenchMode {
     Scanline,
 }
 
-/// The [`LatticeShape`] a mode's compiled kernel is baked at.
-///
-/// [`BenchMode::Throughput`] and [`BenchMode::Latency`] share one shape (one
-/// [`lanes`]-wide batch), so [`BenchSession::benchmark_arena_both`] compiles
-/// once and measures both; [`BenchMode::Scanline`] compiles separately at the
-/// wider row shape.
-#[must_use]
-fn shape_for(mode: BenchMode) -> LatticeShape {
-    match mode {
-        BenchMode::Throughput | BenchMode::Latency => LatticeShape::new([lanes() as u32, 1]),
-        BenchMode::Scanline => LatticeShape::new([(SCANLINE_GROUPS * lanes()) as u32, 1]),
+impl BenchMode {
+    /// The [`LatticeShape`] a mode's compiled kernel is baked at.
+    ///
+    /// [`BenchMode::Throughput`] and [`BenchMode::Latency`] share one shape (one
+    /// [`lanes`]-wide batch), so [`BenchSession::benchmark_arena_both`] compiles
+    /// once and measures both; [`BenchMode::Scanline`] compiles separately at the
+    /// wider row shape.
+    #[must_use]
+    pub fn shape(self) -> LatticeShape {
+        match self {
+            BenchMode::Throughput | BenchMode::Latency => LatticeShape::new([lanes() as u32, 1]),
+            BenchMode::Scanline => LatticeShape::new([(SCANLINE_GROUPS * lanes()) as u32, 1]),
+        }
     }
 }
-
 /// Result of benchmarking: timing, dispersion, and outputs for correctness checks.
 pub struct BenchResult {
     /// Raw median ns per evaluation (call overhead included).
@@ -837,25 +841,45 @@ fn lanes() -> usize {
     pixelflow_codegen::jit_vector_bytes() / 4
 }
 
-/// Run `exec_code` once, filling `out` (one row, whose width is `out.len()`)
-/// starting from `origin`: `x = origin[0] + col`, `y = origin[1] + row` for
-/// `row` fixed at 0 — the whole-plane [`CompiledKernel::call`] ABI, one call.
-///
-/// # Safety
-///
-/// `exec_code` must have been compiled at a `[out.len() as u32, 1]` shape
-/// declaring no buffer and no uniform beyond the lattice's own origin — every
-/// kernel this module benchmarks (`identity_arena`, `sentinel_arena`, and
-/// whatever arena a caller hands [`benchmark_jit_arena`]/[`BenchSession`]) is
-/// built from `Var(0)`/`Var(1)` and constants alone, so the uniform-block
-/// slot is never dereferenced and its value here is unobserved.
-#[inline(always)]
-unsafe fn call_at(exec_code: &CompiledKernel, origin: &[f32; 2], out: &mut [f32]) {
-    let ctx: [*const f32; 2] = [core::ptr::null(), origin.as_ptr()];
-    let pitch = out.len();
-    // SAFETY: forwarded from this function's own contract.
-    unsafe {
-        exec_code.call(ctx.as_ptr(), out.as_mut_ptr(), pitch);
+/// A single-row JIT program with its input bindings and output extent.
+/// Direct emission preserves the caller's choice of optimizer arm.
+pub struct BenchProgram {
+    code: CompiledKernel,
+    uniforms: Vec<f32>,
+    shape: LatticeShape,
+    ops: usize,
+}
+
+impl BenchProgram {
+    /// Compile the exact supplied term, binding its uniforms in declaration order.
+    pub fn prepare(arena: &ExprArena, root: ExprId, mode: BenchMode) -> Result<Self, BenchError> {
+        if !arena.buffers().is_empty() {
+            return Err(BenchError::UnboundBuffers(arena.buffers().len()));
+        }
+        let shape = mode.shape();
+        let code = compile(arena, root, shape)
+            .map_err(BenchError::CompileFailed)?
+            .code;
+        Ok(Self {
+            code,
+            uniforms: arena.uniforms().iter().map(|u| u.default).collect(),
+            shape,
+            ops: op_count(arena, root),
+        })
+    }
+
+    /// Evaluate the prepared row at an origin, including the same defaults used for timing.
+    #[inline(always)]
+    pub fn call_at(&self, origin: &[f32; 2], out: &mut [f32]) {
+        assert_eq!(
+            out.len(),
+            self.shape.extent()[0] as usize,
+            "wrong benchmark row width"
+        );
+        let ctx = [self.uniforms.as_ptr(), origin.as_ptr()];
+        // SAFETY: prepare rejects external buffers, owns the declared defaults
+        // and compiles one row. The checked output covers exactly that row.
+        unsafe { self.code.call(ctx.as_ptr(), out.as_mut_ptr(), out.len()) }
     }
 }
 
@@ -881,12 +905,9 @@ unsafe fn call_at(exec_code: &CompiledKernel, origin: &[f32; 2], out: &mut [f32]
 /// inlined body compiled to, and an un-inlined call would add call overhead
 /// that perturbs the 2-8ns measurement this loop exists to make.
 #[inline(always)]
-fn latency_chain_step(exec_code: &CompiledKernel, prev: &mut [f32; 2], scratch: &mut [f32]) {
+fn latency_chain_step(exec_code: &BenchProgram, prev: &mut [f32; 2], scratch: &mut [f32]) {
     std::hint::black_box(&*prev);
-    // SAFETY: forwarded from `measure_exec_code`'s own call to `call_at`.
-    unsafe {
-        call_at(exec_code, prev, scratch);
-    }
+    exec_code.call_at(prev, scratch);
     let next = scratch[0];
     *prev = [next, next];
 }
@@ -894,14 +915,16 @@ fn latency_chain_step(exec_code: &CompiledKernel, prev: &mut [f32; 2], scratch: 
 /// Core timed loop: warmup, output capture over the full input buffer,
 /// tick-floor autoscaling of `repeat_batches` (audit H5), and TIMED_RUNS
 /// samples reduced to median + IQR (audit M5).
-///
-/// `exec_code` must have been compiled at `shape_for(mode)` — see
-/// [`call_at`]'s safety contract, which this function relies on throughout.
 fn measure_exec_code(
-    exec_code: &CompiledKernel,
+    exec_code: &BenchProgram,
     start_batches: usize,
     mode: BenchMode,
 ) -> Result<RawMeasurement, BenchError> {
+    assert_eq!(
+        exec_code.shape,
+        mode.shape(),
+        "wrong measurement mode for prepared shape"
+    );
     let lanes = lanes();
     let input_vectors = INPUT_TUPLES / lanes;
     let tuples = input_tuples();
@@ -914,19 +937,14 @@ fn measure_exec_code(
     // than from setting every lane independently within one call.
     let origins: Vec<[f32; 2]> = (0..input_vectors).map(|v| tuples[v * lanes]).collect();
 
-    // The width `exec_code` was compiled for (`shape_for(mode)`'s extent):
+    // The width `exec_code` was compiled for (`mode.shape()`'s extent):
     // one batch for Throughput/Latency, the whole scanline for Scanline.
-    let width = match mode {
-        BenchMode::Throughput | BenchMode::Latency => lanes,
-        BenchMode::Scanline => SCANLINE_GROUPS * lanes,
-    };
+    let width = exec_code.shape.extent()[0] as usize;
     let mut out_buf = vec![0.0f32; width];
 
     for _ in 0..WARMUP_PASSES {
         for &origin in &origins {
-            unsafe {
-                call_at(exec_code, &origin, &mut out_buf);
-            }
+            exec_code.call_at(&origin, &mut out_buf);
         }
     }
 
@@ -938,9 +956,7 @@ fn measure_exec_code(
     // that tuple regardless of `width`.
     let mut outputs = Vec::with_capacity(INPUT_TUPLES);
     for &t in tuples.iter() {
-        unsafe {
-            call_at(exec_code, &t, &mut out_buf);
-        }
+        exec_code.call_at(&t, &mut out_buf);
         outputs.push([out_buf[0]; 4]);
     }
     let output = outputs[0];
@@ -954,17 +970,13 @@ fn measure_exec_code(
                     let start = nanos_now();
                     for _ in 0..repeat_batches {
                         for &origin in &origins {
-                            unsafe {
-                                call_at(exec_code, &origin, &mut out_buf);
-                            }
+                            exec_code.call_at(&origin, &mut out_buf);
                         }
                     }
                     *t = nanos_now() - start;
                 }
                 BenchMode::Latency => {
-                    unsafe {
-                        call_at(exec_code, &origins[0], &mut out_buf);
-                    }
+                    exec_code.call_at(&origins[0], &mut out_buf);
                     let mut prev = [out_buf[0], out_buf[0]];
                     let start = nanos_now();
                     for _ in 0..repeat_batches {
@@ -1068,10 +1080,9 @@ pub fn benchmark_jit_arena_repeated(
     root: ExprId,
     repeat_batches: usize,
 ) -> Result<BenchResult, BenchError> {
-    let result = compile(arena, root, shape_for(BenchMode::Throughput))
-        .map_err(BenchError::CompileFailed)?;
-    let raw = measure_exec_code(&result.code, repeat_batches, BenchMode::Throughput)?;
-    Ok(finalize(raw, op_count(arena, root), 0.0, None))
+    let result = BenchProgram::prepare(arena, root, BenchMode::Throughput)?;
+    let raw = measure_exec_code(&result, repeat_batches, BenchMode::Throughput)?;
+    Ok(finalize(raw, result.ops, 0.0, None))
 }
 
 // =============================================================================
@@ -1142,7 +1153,7 @@ fn identity_arena() -> (ExprArena, ExprId) {
 /// E-core-placement class of shift that no scalar correction can repair; see
 /// that constant's doc for the full three-tier drift policy.
 pub struct BenchSession {
-    sentinel_code: CompiledKernel,
+    sentinel_code: BenchProgram,
     calibration_ns: f64,
     sentinel_samples: Vec<SentinelSample>,
     overhead_throughput_ns: f64,
@@ -1166,13 +1177,9 @@ impl BenchSession {
         pin_qos();
 
         let (sentinel_arena, sentinel_root) = sentinel_arena();
-        let sentinel_code = compile(
-            &sentinel_arena,
-            sentinel_root,
-            shape_for(BenchMode::Throughput),
-        )
-        .unwrap_or_else(|e| panic!("BenchSession: sentinel kernel failed to compile: {e}"))
-        .code;
+        let sentinel_code =
+            BenchProgram::prepare(&sentinel_arena, sentinel_root, BenchMode::Throughput)
+                .unwrap_or_else(|e| panic!("BenchSession: sentinel kernel failed to compile: {e}"));
 
         // Burn-in (audit L5): run real work for BURN_IN_NS so DVFS reaches
         // steady state before anything is calibrated.
@@ -1184,18 +1191,14 @@ impl BenchSession {
         }
 
         // Identity-kernel call overhead per mode (audit M1). Throughput and
-        // Latency share one compiled shape ([`shape_for`]), so one compile
+        // Latency share one compiled shape ([`BenchMode::shape`]), so one compile
         // serves both; Scanline's wider row is a separate compile. Throughput
         // and latency overheads differ (overlapped vs serialized call/ret),
         // so each mode subtracts its own.
         let (identity_arena, identity_root) = identity_arena();
-        let identity_batch_code = compile(
-            &identity_arena,
-            identity_root,
-            shape_for(BenchMode::Throughput),
-        )
-        .unwrap_or_else(|e| panic!("BenchSession: identity kernel failed to compile: {e}"))
-        .code;
+        let identity_batch_code =
+            BenchProgram::prepare(&identity_arena, identity_root, BenchMode::Throughput)
+                .unwrap_or_else(|e| panic!("BenchSession: identity kernel failed to compile: {e}"));
         let overhead_throughput_ns =
             measure_exec_code(&identity_batch_code, 1, BenchMode::Throughput)
                 .unwrap_or_else(|e| {
@@ -1207,15 +1210,11 @@ impl BenchSession {
                 panic!("BenchSession: identity overhead (latency) measurement failed: {e}")
             })
             .ns;
-        let identity_scanline_code = compile(
-            &identity_arena,
-            identity_root,
-            shape_for(BenchMode::Scanline),
-        )
-        .unwrap_or_else(|e| {
-            panic!("BenchSession: identity kernel failed to compile (scanline shape): {e}")
-        })
-        .code;
+        let identity_scanline_code =
+            BenchProgram::prepare(&identity_arena, identity_root, BenchMode::Scanline)
+                .unwrap_or_else(|e| {
+                    panic!("BenchSession: identity kernel failed to compile (scanline shape): {e}")
+                });
         let overhead_scanline_ns =
             measure_exec_code(&identity_scanline_code, 1, BenchMode::Scanline)
                 .unwrap_or_else(|e| {
@@ -1304,8 +1303,8 @@ impl BenchSession {
         // immediately ahead of the timed loop. Delegating wholesale to
         // `benchmark_compiled` would silently reorder that.
         self.check_sentinel_if_due();
-        let compiled = compile(arena, root, shape_for(mode)).map_err(BenchError::CompileFailed)?;
-        self.measure_gated(&compiled.code, arena, root, mode)
+        let compiled = BenchProgram::prepare(arena, root, mode)?;
+        self.measure_gated(&compiled, mode)
     }
 
     /// Benchmark a PRE-COMPILED code object under `mode`, with the same
@@ -1314,13 +1313,10 @@ impl BenchSession {
     ///
     /// This is the "time the exact artifact that passed the check" entry
     /// point: callers that compiled and correctness-gated an
-    /// [`CompiledKernel`] in a preparation phase hand that same object here,
+    /// [`BenchProgram`] in a preparation phase hand that same object here,
     /// so no compilation (with its allocation and icache pollution) happens
     /// inside the timed phase, and the timed code is bit-identical to the
-    /// checked code. `arena`/`root` must be the expression `code` was
-    /// compiled from — they parameterize the plausibility floor only — and
-    /// `code` must have been compiled at `shape_for(mode)`, the shape the
-    /// timed loop's calls fill.
+    /// checked code. The mode must use the prepared row width.
     ///
     /// # Panics
     ///
@@ -1331,13 +1327,11 @@ impl BenchSession {
     /// per-expression plausibility floor (audit M4).
     pub fn benchmark_compiled(
         &mut self,
-        code: &CompiledKernel,
-        arena: &ExprArena,
-        root: ExprId,
+        code: &BenchProgram,
         mode: BenchMode,
     ) -> Result<BenchResult, BenchError> {
         self.check_sentinel_if_due();
-        self.measure_gated(code, arena, root, mode)
+        self.measure_gated(code, mode)
     }
 
     /// Time `code` and finalize the result. The shared tail of
@@ -1348,16 +1342,14 @@ impl BenchSession {
     /// one delegating to the other.
     fn measure_gated(
         &mut self,
-        code: &CompiledKernel,
-        arena: &ExprArena,
-        root: ExprId,
+        code: &BenchProgram,
         mode: BenchMode,
     ) -> Result<BenchResult, BenchError> {
         let raw = measure_exec_code(code, 1, mode)?;
         self.exprs_benchmarked += 1;
         Ok(finalize(
             raw,
-            op_count(arena, root),
+            code.ops,
             self.call_overhead_ns(mode),
             Some(self.sentinel_context()),
         ))
@@ -1367,18 +1359,17 @@ impl BenchSession {
     /// one benchmarked expression for sentinel cadence.
     ///
     /// One compile serves both: [`BenchMode::Throughput`] and
-    /// [`BenchMode::Latency`] share a [`shape_for`] shape.
+    /// [`BenchMode::Latency`] share a [`BenchMode::shape`] shape.
     pub fn benchmark_arena_both(
         &mut self,
         arena: &ExprArena,
         root: ExprId,
     ) -> Result<(BenchResult, BenchResult), BenchError> {
         self.check_sentinel_if_due();
-        let compiled = compile(arena, root, shape_for(BenchMode::Throughput))
-            .map_err(BenchError::CompileFailed)?;
-        let ops = op_count(arena, root);
-        let throughput = measure_exec_code(&compiled.code, 1, BenchMode::Throughput)?;
-        let latency = measure_exec_code(&compiled.code, 1, BenchMode::Latency)?;
+        let compiled = BenchProgram::prepare(arena, root, BenchMode::Throughput)?;
+        let ops = compiled.ops;
+        let throughput = measure_exec_code(&compiled, 1, BenchMode::Throughput)?;
+        let latency = measure_exec_code(&compiled, 1, BenchMode::Latency)?;
         self.exprs_benchmarked += 1;
         let sentinel = Some(self.sentinel_context());
         Ok((
@@ -1779,16 +1770,63 @@ mod tests {
     }
 
     #[test]
+    fn prepared_program_binds_defaults_in_declaration_order() {
+        let mut arena = ExprArena::new();
+        let first = arena.declare_uniform(pixelflow_ir::Uniform::new(3.0).decl());
+        let second = arena.declare_uniform(pixelflow_ir::Uniform::new(10.0).decl());
+        let right = arena.push_uniform(second);
+        let left = arena.push_uniform(first);
+        let diff = arena.push_binary(OpKind::Sub, right, left);
+        let x = arena.push_var(0);
+        let root = arena.push_binary(OpKind::Add, diff, x);
+        for mode in [
+            BenchMode::Latency,
+            BenchMode::Throughput,
+            BenchMode::Scanline,
+        ] {
+            let program =
+                BenchProgram::prepare(&arena, root, mode).expect("prepare uniform kernel");
+            let mut row = vec![0.; mode.shape().extent()[0] as usize];
+            program.call_at(&[2., 0.], &mut row);
+            assert_eq!(row[0], 9.);
+        }
+    }
+
+    #[test]
+    fn prepared_program_refuses_unbound_buffers() {
+        use pixelflow_ir::arena::{BufferDecl, BufferIdentity};
+        let (mut arena, root) = identity_arena();
+        let _slot = arena.declare_buffer(BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 1,
+            height: 1,
+        });
+        assert!(matches!(
+            BenchProgram::prepare(&arena, root, BenchMode::Latency),
+            Err(BenchError::UnboundBuffers(1))
+        ));
+    }
+
+    #[test]
+    #[should_panic(expected = "wrong benchmark row width")]
+    fn prepared_program_rejects_short_output_before_execution() {
+        let (arena, root) = identity_arena();
+        let program =
+            BenchProgram::prepare(&arena, root, BenchMode::Scanline).expect("prepare row");
+        program.call_at(&[0., 0.], &mut [0.]);
+    }
+
+    #[test]
     fn benchmark_compiled_times_the_given_code_object() {
         // Fix 3 substrate: a pre-compiled CompiledKernel can be timed
         // directly, with no compile inside the session call, and yields the
         // same outputs as the compile-inside path.
         let (arena, root) = sentinel_arena();
-        let compiled = compile(&arena, root, shape_for(BenchMode::Throughput))
+        let compiled = BenchProgram::prepare(&arena, root, BenchMode::Throughput)
             .expect("sentinel kernel compiles");
         let mut session = BenchSession::new();
         let via_code = session
-            .benchmark_compiled(&compiled.code, &arena, root, BenchMode::Throughput)
+            .benchmark_compiled(&compiled, BenchMode::Throughput)
             .expect("precompiled object must benchmark");
         let via_arena = session
             .benchmark_arena(&arena, root, BenchMode::Throughput)
@@ -2207,13 +2245,13 @@ mod tests {
         let y = arena.push_var(1);
         let root = arena.push_binary(OpKind::Add, y, y);
         let compiled =
-            compile(&arena, root, shape_for(BenchMode::Latency)).expect("y+y must JIT-compile");
+            BenchProgram::prepare(&arena, root, BenchMode::Latency).expect("y+y must JIT-compile");
 
         let mut prev = [0.25f32, 0.25f32]; // nonzero seed so doubling is observable.
         let mut scratch = vec![0.0f32; lanes()];
         for step in 0..8 {
             let before = prev;
-            latency_chain_step(&compiled.code, &mut prev, &mut scratch);
+            latency_chain_step(&compiled, &mut prev, &mut scratch);
             let want = 2.0 * before[0];
             assert!(
                 prev[0] == prev[1] && (prev[0] - want).abs() < 1e-6,

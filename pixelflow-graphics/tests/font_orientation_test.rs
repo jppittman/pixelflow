@@ -5,7 +5,7 @@
 //! `Kernel` baked over a lattice; assertions measure the coverage grid.
 
 use pixelflow_core::{Kernel, Lattice};
-use pixelflow_graphics::fonts::{text, Font};
+use pixelflow_graphics::fonts::{Font, text};
 
 const FONT_BYTES: &[u8] = include_bytes!("../assets/DejaVuSansMono-Fallback.ttf");
 
@@ -20,8 +20,8 @@ fn bake_text(s: &str) -> Vec<f32> {
     // `text` is convention-agnostic; land on pixel centers as a contramap.
     let glyph = text(&font, s, 48.0);
     let kernel = glyph.kernel().at(
-        &Kernel::x().add(&Kernel::constant(0.5)),
-        &Kernel::y().add(&Kernel::constant(0.5)),
+        Kernel::x().add(&Kernel::constant(0.5)),
+        Kernel::y().add(&Kernel::constant(0.5)),
     );
     let lattice = Lattice::frame(WIDTH, HEIGHT);
     glyph.bake(&kernel, lattice).into_buffer()

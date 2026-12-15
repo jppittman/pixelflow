@@ -11,7 +11,7 @@ use common::{assert_golden, write_ppm};
 use pixelflow_core::Kernel;
 use pixelflow_graphics::render::color::{Color, NamedColor, Rgba8};
 use pixelflow_graphics::render::frame::Frame;
-use pixelflow_graphics::render::scene::{compile_packed_for, constant_scene_for, Scene};
+use pixelflow_graphics::render::scene::{Scene, compile_packed_for, constant_scene_for};
 use pixelflow_graphics::scene3d::Rgba;
 
 fn k(v: f32) -> Kernel {
@@ -131,7 +131,7 @@ fn e2e_render_circle() {
     let u = Kernel::x().sub(&k(center)).div(&k(radius));
     let v = Kernel::y().sub(&k(center)).div(&k(radius));
     let inside = u.mul(&u).add(&v.mul(&v)).lt(&k(1.0));
-    let frame = render(&grayscale(&inside.select(&k(1.0), &k(0.0))), SIZE, SIZE);
+    let frame = render(&grayscale(&inside.select(k(1.0), k(0.0))), SIZE, SIZE);
 
     let center_idx = (SIZE / 2) as usize * SIZE as usize + (SIZE / 2) as usize;
     assert_eq!(

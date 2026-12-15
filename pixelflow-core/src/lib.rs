@@ -54,7 +54,7 @@
 //! ## Execution notes
 //!
 //! - **Targets**: x86-64 and aarch64 only. Rendering goes through the JIT,
-//!   which has no other backends and no interpreter fallback.
+//!   with an optional Metal backend on macOS.
 //! - **Zero per-frame allocation**: a bound manifold binds buffers by
 //!   identity and a band collapse allocates nothing.
 
@@ -75,6 +75,10 @@ extern crate std;
 /// Flush-to-zero / denormals-are-zero, as a scoped guard on the FP control
 /// register.
 pub mod fastmath;
+pub mod harmonics;
+mod kernel_fn;
+pub mod quadrature;
+pub use kernel_fn::KernelFn;
 
 /// Lattice: representable functor for kernel evaluation.
 pub mod lattice;
@@ -90,10 +94,14 @@ pub use pixelflow_ir::{Bits, Kernel, Monoid, Uniform};
 // and the buffer a collapse fills.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub use lattice::BilinearSampler;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))] // cfg-encapsulation: JIT trait
+pub use lattice::LatticeBackend;
+#[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: device export
+pub use lattice::Metal;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub use lattice::cell_grid::{
     CELL_STRIDE, CellGridBuffers, CellGridFrame, CellGridKernels, CellGridMetrics, CellGridParams,
-    CellGridProgram, CellGridShape, CellGridSlots,
+    CellGridProgram, CellGridShape, CellGridSlots, GridCell,
 };
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub use lattice::manifold::{
@@ -102,7 +110,7 @@ pub use lattice::manifold::{
 };
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub use lattice::union::IndexRange;
-pub use lattice::{DiscreteManifold, Lattice};
+pub use lattice::{Cpu, DiscreteManifold, Lattice};
 
 // Macro plumbing, serde-`__private`-style: a `kernel!` expansion runs in the
 // *consumer's* crate, whose extern prelude is only guaranteed to contain the
