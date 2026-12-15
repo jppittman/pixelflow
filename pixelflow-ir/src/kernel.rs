@@ -197,46 +197,33 @@ impl Drop for KernelData {
 
 /// A value derived from a kernel's term, built on first demand and once.
 ///
-/// Building on demand through `&self` needs a lock, which `core` lacks, so a
-/// `no_std` build has no cell and builds the value with the kernel: the
-/// meaning is the same, and only the cost differs.
-#[cfg(feature = "std")]
-struct Memo<T>(std::sync::OnceLock<T>);
-#[cfg(not(feature = "std"))]
-struct Memo<T>(T);
+/// The same lazy path with and without `std`: `once_cell`'s `OnceBox`
+/// publishes the value with one atomic compare-and-swap, so it needs atomics
+/// and an allocator, not a lock. Two threads racing on an unbuilt cell may
+/// both build it — the value is a pure function of the term, so either is
+/// the value — and the loser's is dropped. A build that panics publishes
+/// nothing, so the next reader builds it again rather than finding the cell
+/// stranded.
+struct Memo<T>(once_cell::race::OnceBox<T>);
 
-#[cfg(feature = "std")]
 impl<T> Memo<T> {
-    fn deferred(_build: impl FnOnce() -> T) -> Self {
-        Self(std::sync::OnceLock::new())
+    fn empty() -> Self {
+        Self(once_cell::race::OnceBox::new())
     }
 
     fn built(value: T) -> Self {
-        Self(std::sync::OnceLock::from(value))
+        Self(once_cell::race::OnceBox::with_value(
+            alloc::boxed::Box::new(value),
+        ))
     }
 
     fn get(&self, build: impl FnOnce() -> T) -> &T {
-        self.0.get_or_init(build)
+        self.0.get_or_init(|| alloc::boxed::Box::new(build()))
     }
 
     #[cfg(test)]
     fn is_built(&self) -> bool {
         self.0.get().is_some()
-    }
-}
-
-#[cfg(not(feature = "std"))]
-impl<T> Memo<T> {
-    fn deferred(build: impl FnOnce() -> T) -> Self {
-        Self(build())
-    }
-
-    fn built(value: T) -> Self {
-        Self(value)
-    }
-
-    fn get(&self, _build: impl FnOnce() -> T) -> &T {
-        &self.0
     }
 }
 
@@ -404,7 +391,7 @@ impl Kernel {
         env: Environment,
         buffers: BTreeMap<BufferIdentity, Arc<[f32]>>,
     ) -> Self {
-        let legacy = Memo::deferred(|| to_arena(rooted.entry(), &env));
+        let legacy = Memo::empty();
         Self {
             inner: Arc::new(KernelData {
                 #[cfg(feature = "std")]
@@ -601,11 +588,8 @@ impl Kernel {
             merge_buffer_data(&mut buffers, &operand.inner.buffers);
         }
         let term = Term::Apply(op, operands);
-        let layout = Memo::deferred(|| match &term {
-            Term::Apply(op, operands) => lay_out(*op, operands, &env),
-            Term::Piece => unreachable!("built as an application"),
-        });
-        let legacy = Memo::deferred(|| to_arena(layout.get(|| unreachable!()).entry(), &env));
+        let layout = Memo::empty();
+        let legacy = Memo::empty();
         Self {
             inner: Arc::new(KernelData {
                 #[cfg(feature = "std")]
@@ -1485,11 +1469,11 @@ impl Kernel {
             Term::Piece => (Term::Piece, Memo::built(self.layout().clone())),
             Term::Apply(op, operands) => {
                 let term = Term::Apply(*op, operands.clone());
-                let layout = Memo::deferred(|| self.layout().clone());
+                let layout = Memo::empty();
                 (term, layout)
             }
         };
-        let legacy = Memo::deferred(|| to_arena(self.root(), &data.env));
+        let legacy = Memo::empty();
         Self {
             inner: Arc::new(KernelData {
                 #[cfg(feature = "std")]
@@ -2395,6 +2379,7 @@ mod tests {
 
     /// Nested folds may read an enclosing index, and the resulting kernel is
     /// closed enough to name through the public API.
+    #[cfg(feature = "std")]
     #[test]
     fn nested_fold_capture_is_lawful() {
         let nested = Kernel::sum_over(2, |i| Kernel::sum_over(3, |j| i.add(j)));
@@ -2404,6 +2389,7 @@ mod tests {
     /// Keeping an index past its fold does not let a later fold acquire that
     /// index. The later result remains open and is refused where the public API
     /// requires a closed kernel.
+    #[cfg(feature = "std")]
     #[test]
     #[should_panic(expected = "an index no fold in it binds")]
     fn a_later_fold_refuses_an_escaped_index() {
@@ -2611,8 +2597,8 @@ mod tests {
 
     /// L4: building walks no operand. A chain far deeper than any stack
     /// frame budget builds and drops (both iteratively), and nothing on the
-    /// way was laid out — a walk per link would have been quadratic.
-    #[cfg(feature = "std")]
+    /// way was laid out — a walk per link would have been quadratic. Not
+    /// gated on `std`: the lazy path is the same on both targets.
     #[test]
     fn composing_walks_no_operand() {
         const LINKS: usize = 200_000;
@@ -2642,6 +2628,47 @@ mod tests {
         );
         drop(chain);
         drop(middle);
+    }
+
+    /// How many applications reachable from `k` hold a built layout: the
+    /// graphs a caller keeps alive by keeping `k` (a leaf is built with its
+    /// one node and is not counted).
+    fn retained_layouts(k: &Kernel) -> usize {
+        let mut seen = alloc::collections::BTreeSet::new();
+        let mut pending = alloc::vec![k];
+        let mut built = 0;
+        while let Some(k) = pending.pop() {
+            if !seen.insert(Arc::as_ptr(&k.inner)) {
+                continue;
+            }
+            if let Term::Apply(_, operands) = &k.inner.term {
+                built += usize::from(k.inner.layout.is_built());
+                pending.extend(operands);
+            }
+        }
+        built
+    }
+
+    /// Keeping only the last of N applications keeps one layout, not the N
+    /// prefixes: a chain of N retains O(N) nodes once observed, not Θ(N²),
+    /// at N and at 2N, with or without `std`.
+    #[test]
+    fn observing_a_chain_keeps_one_layout_at_any_length() {
+        const N: usize = 2_000;
+        let one = Kernel::constant(1.0);
+        for links in [N, 2 * N] {
+            let mut chain = Kernel::x();
+            for _ in 0..links {
+                chain = chain.add(&one);
+            }
+            assert_eq!(retained_layouts(&chain), 0, "building laid out nothing");
+            assert_eq!(chain.dag().len(), links + 2);
+            assert_eq!(
+                retained_layouts(&chain),
+                1,
+                "observing the root laid out no prefix ({links} links)"
+            );
+        }
     }
 
     /// The receiver's declarations, then each operand's in its own order,

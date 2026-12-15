@@ -92,10 +92,13 @@ between the body's uses is exactly right: it is one index. `over` lays its body
 out before closing over it, so a binder is still chosen with the whole body in
 view.
 
-**`no_std`.** The meaning is the same. Without a lock, a value cannot fill its
-own layout on demand through `&self`, so a `no_std` build lays out every
-`Apply` when it is built. That is quadratic, as the crate always was, and
-correct. Only the cost differs.
+**`no_std`.** The same lazy path. A layout is published once, by one atomic
+compare-and-swap (`once_cell`'s `OnceBox`), which needs atomics and an
+allocator but no lock. Two threads racing on an unbuilt layout may both build
+it; it is a pure function of the term, so either is the layout. A build that
+panics publishes nothing, and the next reader builds again. Laying a layout out
+eagerly instead would keep every prefix of a chain alive, Θ(N²) nodes for N
+applications.
 
 ## What is not a concept
 
@@ -113,7 +116,7 @@ correct. Only the cost differs.
 
 - `KernelData` holds a `Term`, either `Piece(Rooted<ExprData>)` or
   `Apply(Op, Vec<Kernel>)`, beside the merged `Environment` and table. The
-  laid-out `Rooted` is a `OnceLock` filled by `layout`, which already holds
+  laid-out `Rooted` is a once cell filled by `layout`, which already holds
   the value for a `Piece`.
 - `layout` is one iterative post-order walk over handles, memoized by
   allocation. A `Piece` is spliced with its slots remapped, and an `Apply`
