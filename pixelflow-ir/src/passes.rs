@@ -562,8 +562,11 @@ pub fn lower_dwrt(arena: &mut ExprArena, root: ExprId) -> Result<ExprId, &'stati
             differentiate(arena, m(*expr), var_idx).map(Some)
         }
         // `push_nary` is the one builder that does not check arity, so it is
-        // the one way left to build a `Dwrt` that is not a `Binary`.
-        ExprNode::Nary(OpKind::Dwrt, _) => {
+        // the one way left to build a `Dwrt` whose child count is not two —
+        // viewed, by that count, as a `Unary`, a `Ternary` or a `Nary`.
+        ExprNode::Unary(OpKind::Dwrt, _)
+        | ExprNode::Ternary(OpKind::Dwrt, ..)
+        | ExprNode::Nary(OpKind::Dwrt, _) => {
             Err("lower_dwrt: malformed Dwrt node (must be Binary(expr, var))")
         }
         _ => Ok(None),
@@ -590,7 +593,10 @@ fn holds_dwrt(arena: &ExprArena) -> bool {
     arena.nodes().any(|(_, n)| {
         matches!(
             n,
-            ExprNode::Binary(OpKind::Dwrt, _, _) | ExprNode::Nary(OpKind::Dwrt, _)
+            ExprNode::Unary(OpKind::Dwrt, _)
+                | ExprNode::Binary(OpKind::Dwrt, _, _)
+                | ExprNode::Ternary(OpKind::Dwrt, ..)
+                | ExprNode::Nary(OpKind::Dwrt, _)
         )
     })
 }
@@ -1845,15 +1851,18 @@ mod dwrt_tests {
     fn rebuild_copies_nary_children_slice_correctly() {
         // `copy_node`'s Nary arm reads `arena.children(source)` — a second
         // Nary node makes the first's internal slab offset nonzero, which is
-        // what would expose an off-by-one in that slice if one existed.
+        // what would expose an off-by-one in that slice if one existed. Four
+        // children each: a node's view is read off its child count, and only
+        // a count past three is a `Nary`.
         let mut a = ExprArena::new();
         let p = a.push_var(0);
-        let _throwaway = a.push_nary(OpKind::Tuple, &[p]); // start=0, len=1
+        let _throwaway = a.push_nary(OpKind::Tuple, &[p, p, p, p]); // start=0, len=4
 
         let x = a.push_var(0);
         let y = a.push_var(1);
         let i = a.push_var(4);
-        let root = a.push_nary(OpKind::Tuple, &[x, y, i]); // start=1, len=3
+        let j = a.push_var(5);
+        let root = a.push_nary(OpKind::Tuple, &[x, y, i, j]); // start=4, len=4
 
         // Any rebuild pass runs every reachable node through `copy_node` for
         // its non-matching arms; `expand_transcendentals` is the simplest
@@ -1865,8 +1874,8 @@ mod dwrt_tests {
             a.node(new_root)
         );
         let children: Vec<ExprId> = a.children(new_root).collect();
-        assert_eq!(children.len(), 3, "wrong slice length");
-        for (child, expected_var) in children.iter().zip([0u8, 1, 4]) {
+        assert_eq!(children.len(), 4, "wrong slice length");
+        for (child, expected_var) in children.iter().zip([0u8, 1, 4, 5]) {
             assert!(
                 matches!(a.node(*child), ExprNode::Var(v) if v == expected_var),
                 "child {child:?} should be Var({expected_var})"
@@ -1896,8 +1905,9 @@ mod dwrt_tests {
     }
 
     /// `push_nary` does not check arity, so a `Dwrt` of any child count can
-    /// still be built through it; the pass must refuse it outright, not
-    /// silently reinterpret it.
+    /// still be built through it; the pass must refuse every count but two
+    /// outright, not silently reinterpret it. Two children through
+    /// `push_nary` is simply a `Binary` `Dwrt`: a node's view is its count.
     #[test]
     fn lower_dwrt_refuses_a_malformed_dwrt_shape() {
         const MALFORMED: &str = "lower_dwrt: malformed Dwrt node (must be Binary(expr, var))";
@@ -1905,10 +1915,13 @@ mod dwrt_tests {
         let mut a = ExprArena::new();
         let x = a.push_var(0);
         let y = a.push_var(1);
-        let root = a.push_nary(OpKind::Dwrt, &[x, y]);
-        match lower_dwrt_owned(&a, root) {
-            Err(msg) => assert_eq!(msg, MALFORMED),
-            Ok(_) => panic!("expected {MALFORMED:?}"),
+        let c = a.push_const(0.0);
+        for children in [&[x][..], &[x, y, c], &[x, y, c, x]] {
+            let root = a.push_nary(OpKind::Dwrt, children);
+            match lower_dwrt_owned(&a, root) {
+                Err(msg) => assert_eq!(msg, MALFORMED, "{} children", children.len()),
+                Ok(_) => panic!("expected {MALFORMED:?} for {} children", children.len()),
+            }
         }
     }
 }

@@ -49,6 +49,22 @@ pub trait PixelCost {
     fn tile_cost(&self, tile: &TilePlan) -> Option<u128>;
 }
 
+/// [`pixel_tile`] of a term: the term spliced into an arena of its own, then
+/// tiled (docs/compiler/2026-12-14-one-term-two-phases.md §2).
+///
+/// # Errors
+///
+/// As [`pixel_tile`].
+pub fn pixel_tile_term(
+    target: &impl PixelCost,
+    term: pixelflow_ir::Term<'_>,
+    extent: [u32; 2],
+) -> Result<Option<TilePlan>, super::OptimizationError> {
+    let mut arena = ExprArena::new();
+    let root = arena.splice_term(term);
+    pixel_tile(target, &arena, root, extent)
+}
+
 /// Select a cheaper complete factorization of a pixel-center domain.
 /// No candidate is legal outside this domain. A tie keeps the row traversal.
 pub fn pixel_tile(

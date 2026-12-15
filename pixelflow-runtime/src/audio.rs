@@ -35,6 +35,7 @@ pub use domain::AudioDomain;
 use domain::SampleDomain;
 pub(crate) use management::AudioWindows;
 pub use management::{AudioManagement, WindowError, WindowGrant, WindowLease};
+use pixelflow_core::{IndexRange, lattice::SampleLine};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -42,10 +43,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 trait SoundField {
     type Line: SampleLine;
     fn prepare(self, rate: NonZeroU32) -> (Self::Line, Option<usize>);
-}
-
-trait SampleLine {
-    fn collapse_into(&mut self, offset: usize, samples: &mut [f32]);
 }
 
 const PENDING_PRESENTATIONS: usize = 16;
@@ -170,6 +167,14 @@ impl AudioScene {
         }
     }
 
+    /// Bind a kernel at Y = 0. The device supplies the sample rate.
+    #[must_use]
+    pub fn bind(&mut self, field: pixelflow_core::Kernel, domain: impl Into<AudioDomain>) -> Sound {
+        let domain = domain.into();
+        let audible = field.root().data().as_f32() != Some(0.);
+        self.register(audible.then(|| backend::bind(field, domain)), domain)
+    }
+
     fn register(&mut self, field: Option<Field>, domain: AudioDomain) -> Sound {
         assert!(
             !matches!(domain,AudioDomain::Until(range) if range.end.is_zero()),
@@ -185,7 +190,7 @@ impl AudioScene {
 
     /// Bind a field and dedicate a window to it.
     #[must_use = "keep the cue to trigger this sound"]
-    pub fn add(&mut self, field: Field, domain: impl Into<AudioDomain>) -> Cue {
+    pub fn add(&mut self, field: pixelflow_core::Kernel, domain: impl Into<AudioDomain>) -> Cue {
         let sound = self.bind(field, domain);
         Cue {
             window: self.window(),
@@ -280,16 +285,16 @@ impl Prepared {
     fn mix_into(&mut self, range: std::ops::Range<u64>, mix: &mut [f32]) {
         let mut scratch = [0.; MIX_SAMPLES];
         let samples = &mut scratch[..(range.end - range.start) as usize];
-        let mut x = (range.start % self.domain.extent as u64) as usize;
+        let mut x = (range.start % self.domain.traversal.width() as u64) as usize;
         let mut remaining = &mut samples[..];
         while !remaining.is_empty() {
-            let available = remaining.len().min(self.domain.extent - x);
-            let width = 1usize << available.ilog2();
-            let (out, rest) = remaining.split_at_mut(width);
-            self.field.collapse_into(x, out);
+            let pull = IndexRange::new(x, 0, remaining.len(), 1);
+            let region = pull.intersect(&self.domain.traversal);
+            let (out, rest) = remaining.split_at_mut(region.width());
+            self.field.collapse_into(region, out);
             remaining = rest;
-            x += width;
-            if self.domain.extent == x {
+            x += region.width();
+            if self.domain.traversal.width() == x {
                 x = 0;
             }
         }

@@ -34,13 +34,11 @@ libm = "0.2.15"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 clap = { version = "4.5", features = ["derive"] }
-criterion = "0.5"
 libc = "0.2.183"
 pprof = { version = "0.15", features = ["flamegraph"], optional = true }
 
 [dev-dependencies]
 pixelflow-compiler = { path = "../pixelflow-compiler" }
-criterion = "0.5"
 pixelflow-ir = { path = "../pixelflow-ir" }
 
 [[bin]]

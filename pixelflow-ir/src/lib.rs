@@ -110,7 +110,7 @@ pub use arena::{ExprArena, ExprId, ExprNode};
 /// IR rather than as a hand-rolled conversion per tier.
 pub mod term;
 mod term_arena;
-pub use term::{Children, Ir, Shape};
+pub use term::{Children, Ir, Shape, Term};
 
 /// Optimization as an endomorphism on the IR — including the identity, which
 /// is what `kernel_raw!` means and what a measurement's control arm needs.

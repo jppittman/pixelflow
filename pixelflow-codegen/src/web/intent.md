@@ -4,6 +4,7 @@
 
 ## Owns
 Canonical uniform slots, captured defaults and contiguous table bytes.
+The Wasm emitter also links runtime row programs through a typed indirect call.
 
 ## Never
 Do not feed browser compilation through native ISA detection.
