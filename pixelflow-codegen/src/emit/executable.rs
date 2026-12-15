@@ -14,6 +14,7 @@ use crate::error::CompileError;
 /// the code *is*: its loop bounds are the extent it was compiled at. No cache;
 /// the caller decides its lifetime.
 pub struct CompiledKernel {
+    pub(crate) tables: usize,
     ptr: *mut u8,
     len: usize,
     capacity: usize,
@@ -55,6 +56,42 @@ impl CompiledKernel {
     ///   the extent the kernel was compiled at.
     #[inline(always)]
     pub unsafe fn call(&self, ctx: *const *const f32, out: *mut f32, pitch: usize) {
+        if self.tables != 0 {
+            // SAFETY: the flat context contains exactly this directory followed
+            // by both per-call pointers, as required by the caller contract.
+            unsafe {
+                self.call_tables(
+                    ctx,
+                    [*ctx.add(self.tables), *ctx.add(self.tables + 1)],
+                    out,
+                    pitch,
+                );
+            }
+            return;
+        }
+        // SAFETY: table-free programs only address the first two entries.
+        unsafe { self.invoke(ctx, out, pitch) }
+    }
+
+    /// Execute with a persistent table directory and call-local arguments.
+    ///
+    /// # Safety
+    /// As for [`Self::call`], with the table bases, uniforms and origin
+    /// supplied separately. All three must remain live through the call.
+    #[inline(always)]
+    pub unsafe fn call_tables(
+        &self,
+        tables: *const *const f32,
+        [uniforms, origin]: [*const f32; 2],
+        out: *mut f32,
+        pitch: usize,
+    ) {
+        let ctx = [uniforms, origin, tables.cast()];
+        // SAFETY: the context lives through the synchronous kernel call.
+        unsafe { self.invoke(ctx.as_ptr(), out, pitch) }
+    }
+
+    unsafe fn invoke(&self, ctx: *const *const f32, out: *mut f32, pitch: usize) {
         // SAFETY: the code is a `KernelFn` — every compile emits one — and the
         // caller upholds its contract, above.
         let func: KernelFn = unsafe { core::mem::transmute_copy(&self.ptr) };

@@ -239,7 +239,9 @@ pub fn compile(
             .then(Own)
             .then(Layout)
     };
-    emit::native(front, arena.term(root))
+    let mut result = emit::native(front, arena.term(root))?;
+    result.code.tables = arena.buffers().len();
+    Ok(result)
 }
 
 #[cfg(test)]

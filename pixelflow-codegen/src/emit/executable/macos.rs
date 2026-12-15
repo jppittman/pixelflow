@@ -77,6 +77,7 @@ impl CodePage for MacOsCodePage {
 
         let me = core::mem::ManuallyDrop::new(self);
         Ok(CompiledKernel {
+            tables: 0,
             ptr: me.ptr,
             len,
             capacity: me.capacity,

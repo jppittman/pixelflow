@@ -362,15 +362,7 @@ pub fn glyph(outline: &Outline) -> Glyph {
 /// The coverage of several outlines as ONE [`Glyph`], each keeping its own
 /// bounding box so a sample pays only for the outlines whose box contains it.
 ///
-/// **One table, not one per outline.** A piece table is a tabulation of
-/// *pieces*; which outline a piece came from is a row range, not a separate
-/// buffer. Giving each character its own table is what a frame cannot afford
-/// — `Manifold` binds at most `MAX_BOUND_BUFFERS` slots without allocating,
-/// so a five-character run would not compile
-/// (docs/language/2026-09-09-composition-is-linking.md §4 named this limit as
-/// the cost of naming memory a slot at a time). Concatenating the rows and
-/// folding each outline over its own range of them binds one slot however
-/// long the run is.
+/// All outlines share one coefficient table. Each fold uses its own row range.
 ///
 /// **One body, not one per outline.** Where an outline's rows start is its
 /// fold's range, not an offset inside the body, so every outline's fold

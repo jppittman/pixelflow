@@ -115,9 +115,9 @@ pub(crate) enum ScheduledOp {
     /// the load is an instruction worth doing once per call rather than
     /// once per batch. The offset is a `UniformId`'s slot, at its width.
     Uniform(ValueId, u64),
-    /// The `k`-th pointer of the context the kernel is called with: a
-    /// buffer's base for `k` below the buffer count, the link's uniform
-    /// block and the origin block after. The definition of every
+    /// A base pointer in the immutable directory of discrete inputs.
+    Table(u16),
+    /// Call-local uniform and origin blocks occupy slots zero and one. Each
     /// pointer value; no operands, variance `CONST`,
     /// so it is placed in the per-call scope and carried into the loops
     /// inside by `plan_carries` on the strength of its reads there — one
@@ -541,6 +541,7 @@ pub(crate) fn operands(sop: &ScheduledOp) -> impl Iterator<Item = ValueId> + use
         ScheduledOp::Var(_)
         | ScheduledOp::Lanes
         | ScheduledOp::Const(_)
+        | ScheduledOp::Table(_)
         | ScheduledOp::Context(_)
         | ScheduledOp::Uniform(..)
         | ScheduledOp::Seq(..) => (None, None, None),

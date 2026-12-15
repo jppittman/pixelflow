@@ -481,5 +481,5 @@ plane for static two-dimensional scalar bodies under moving coordinates.
 The caller declares every varying input and supplies a grid, filter margins
 and expected reuse count. Bilinear reconstruction clamps at the grid edge.
 Storage is allocated once per selected body. Pricing conservatively charges
-setup per site. Ordinary scene compilation keeps exact sampling. CPU scenes
-remain subject to the frame's buffer limit.
+setup per site. Ordinary scene compilation keeps exact sampling. CPU programs retain captured tables in a shared directory and accept
+discrete snapshots independently of uniforms. There is no four-table limit.

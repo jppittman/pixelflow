@@ -131,11 +131,7 @@ fn disjoint_characters_do_not_disturb_each_other() {
     );
 }
 
-/// **One table for the run, however long it is.** A per-character table
-/// would need a bound buffer slot each, and `Manifold::compile` refuses more
-/// than `MAX_BOUND_BUFFERS` — so this is not a tidiness property, it is what
-/// makes a run of more than four characters compile at all. It regressed
-/// exactly once, the first time `text()` folded per character.
+/// Longer runs keep one shared coefficient table.
 #[test]
 fn a_long_run_binds_one_buffer_slot() {
     let font = font();

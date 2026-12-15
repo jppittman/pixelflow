@@ -309,13 +309,6 @@ impl Plan<'_> {
             }
             cuts.push(c.id);
             let rest = reachable(&self.arena, self.root, &cuts);
-            let buffers = rest
-                .iter()
-                .filter(|&&id| matches!(self.arena.node(id), ExprNode::Buffer(_)))
-                .count();
-            if buffers >= crate::MAX_BOUND_BUFFERS {
-                continue;
-            }
             let remaining: usize = rest
                 .iter()
                 .map(|&id| self.arena.kind(id).default_cost())
