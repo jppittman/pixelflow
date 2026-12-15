@@ -23,7 +23,7 @@
 #[path = "common/exact_area.rs"]
 mod exact_area;
 
-use exact_area::{coverage, screen_pieces, signed_area, Grid};
+use exact_area::{Grid, coverage, screen_pieces, signed_area};
 use pixelflow_graphics::fonts::{Affine, Font, Outline};
 
 // ─────────────────────────────── the font ───────────────────────────────

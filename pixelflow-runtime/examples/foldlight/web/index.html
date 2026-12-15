@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Foldlight · PixelFlow</title>
+<link rel="icon" href="data:,">
+<style>
+*{box-sizing:border-box}
+body{margin:0;min-height:100svh;display:grid;place-items:center;background:radial-gradient(ellipse at 50% 35%,#252342,transparent 72%),#0c0c19;color:#faf1dc;font:15px system-ui,sans-serif}
+main{width:min(94vw,960px, max(520px, (100svh - 260px)*16/9));padding-block:24px}
+header,footer,nav,.controls{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header,footer{justify-content:space-between}
+h1{margin:0;font:italic 500 clamp(32px,6vw,50px) Georgia,serif;letter-spacing:-2px}
+small,output{font:12px ui-monospace,monospace;color:#b5b1ce;letter-spacing:.05em}
+small{color:#f6bf85;text-transform:uppercase;letter-spacing:.2em}
+nav{background:#100f20;padding:4px;border:1px solid #393750;gap:2px;border-radius:12px}
+button{cursor:pointer;font:inherit;color:#cbc7de;padding:8px 12px;border:0;border-radius:8px;background:transparent;touch-action:manipulation}
+button:hover{color:white;background:#312d49}
+button[aria-pressed=true]{background:#ffcf93;color:#211928}
+section{margin:16px 0;aspect-ratio:16/9;background:#13133c;border-radius:14px;overflow:hidden;box-shadow:0 18px 48px #0005;position:relative}
+canvas{width:100%;height:100%;display:block}
+[hidden]{display:none}
+p{color:#cdc9dd;line-height:1.5;margin:8px 0 0}
+.controls{margin-top:14px;gap:6px}
+.controls button{border:1px solid #3a3850;font-size:13px;padding:6px 9px}
+b{color:#ffcf93;margin-right:5px}
+pre{white-space:pre-wrap;color:#ffce9f}
+@media(max-width:600px){header{gap:10px}button{font-size:13px}main{padding:14px 0}section{margin:12px 0}}
+</style>
+<main>
+<header><div><small>PixelFlow</small><h1>Foldlight</h1></div>
+<nav aria-label="Renderer"><button data-mode="simd">WASM SIMD</button><button data-mode="gpu">WebGPU</button></nav></header>
+<section aria-label="Foldlight playfield"></section>
+<footer><span id="room"></span><output>Loading scene…</output></footer>
+<p>Hop to the portal. Bend the world mid-jump to bring the next island within reach.</p>
+<div class="controls">
+<button data-key="a"><b>A</b> Left</button><button data-key="d"><b>D</b> Right</button>
+<button data-key="w"><b>W</b> Bend up</button><button data-key="s"><b>S</b> Bend down</button>
+<button data-key=" "><b>Space</b> Flatten</button><button data-key="r"><b>R</b> Restart</button>
+<button data-key="m"><b>M</b> Music</button>
+<button data-key="l"><b>L</b> Light</button><button data-key="o"><b>O</b> AO</button>
+</div>
+<pre role="alert"></pre>
+</main>
+<script type="module" src="play.js"></script>
+</html>

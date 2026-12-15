@@ -28,14 +28,13 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use clap::Parser;
-use pixelflow_ir::arena::{
-    BufferDecl, BufferId, BufferIdentity, ExprNode, UniformDecl, UniformIdentity,
-};
+use pixelflow_ir::arena::ExprNode;
 use pixelflow_ir::variance::LatticeShape;
 use pixelflow_ir::{Bound, ExprArena, ExprId, Lit, OpKind};
 use pixelflow_pipeline::collapse_bench::{self, lanes};
 use pixelflow_pipeline::shader_bench::{NAMED_KERNEL_NAMES, SHADERTOY_KERNEL_NAMES, named_kernel};
 use pixelflow_pipeline::training::{bezier_family, sh_family};
+use pixelflow_search::arena_corpus::load_arena_dump as load_arena;
 use pixelflow_search::egraph::{
     Budget, CostModel, InputSize, KeepJournal, Optimizer, RuleSet, Vocabulary,
     collect_rule_templates, insert,
@@ -183,7 +182,9 @@ fn shadertoy_kernels() -> Vec<Kernel> {
     SHADERTOY_KERNEL_NAMES
         .iter()
         .map(|name| {
-            let (arena, root) = named_kernel(name).expect("shadertoy kernel");
+            let kernel = named_kernel(name).expect("shadertoy kernel");
+            let (arena, root) = kernel.parts();
+            let arena = arena.clone();
             Kernel {
                 name: format!("shader:{name}"),
                 group: "shader".to_string(),
@@ -194,95 +195,6 @@ fn shadertoy_kernels() -> Vec<Kernel> {
             }
         })
         .collect()
-}
-
-/// Inverse of the dumpers' `dump_arena` (the `production_telemetry` loader
-/// in `pixelflow-search/src/runtime.rs`, plus the `uni`/`Un` lines the scene
-/// dumper writes for uniform-bearing kernels).
-fn load_arena(path: &Path) -> (String, ExprArena, ExprId) {
-    let text =
-        std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    let mut lines = text.lines();
-    assert_eq!(
-        lines.next(),
-        Some("# pixelflow arena dump v1"),
-        "{}: bad header",
-        path.display()
-    );
-    let mut name = None;
-    let mut arena = ExprArena::new();
-    let mut idents: Vec<BufferIdentity> = Vec::new();
-    let mut uniform_ids = Vec::new();
-    let mut root = None;
-    let mut next_id: u32 = 0;
-    let op = |s: &str| -> OpKind {
-        OpKind::all()
-            .find(|k| format!("{k:?}") == s)
-            .unwrap_or_else(|| panic!("{}: unknown OpKind {s:?}", path.display()))
-    };
-    let id = |s: &str| -> ExprId {
-        ExprId(
-            s.parse()
-                .unwrap_or_else(|e| panic!("{}: bad id {s:?}: {e}", path.display())),
-        )
-    };
-    for line in lines {
-        let f: Vec<&str> = line.split_whitespace().collect();
-        let pushed = match f.as_slice() {
-            ["name", n] => {
-                name = Some((*n).to_string());
-                continue;
-            }
-            ["buf", ord, w, h] => {
-                let ord: usize = ord.parse().expect("buf ordinal");
-                while idents.len() <= ord {
-                    idents.push(BufferIdentity::mint());
-                }
-                arena.declare_buffer(BufferDecl {
-                    id: idents[ord],
-                    width: w.parse().expect("buf width"),
-                    height: h.parse().expect("buf height"),
-                });
-                continue;
-            }
-            ["uni", bits] => {
-                let default = f32::from_bits(bits.parse().expect("uniform default bits"));
-                uniform_ids.push(arena.declare_uniform(UniformDecl {
-                    id: UniformIdentity::mint(),
-                    default,
-                }));
-                continue;
-            }
-            ["root", r] => {
-                root = Some(id(r));
-                continue;
-            }
-            ["V", i] => arena.push_var(i.parse().expect("var index")),
-            ["C", bits] => arena.push_const(f32::from_bits(bits.parse().expect("const bits"))),
-            ["B", slot] => arena.push_buffer(BufferId(slot.parse().expect("buffer slot"))),
-            ["Un", slot] => {
-                let slot: usize = slot.parse().expect("uniform slot");
-                let uid = *uniform_ids.get(slot).unwrap_or_else(|| {
-                    panic!("{}: Un {slot} without a uni declaration", path.display())
-                });
-                arena.push_uniform(uid)
-            }
-            ["U", k, a] => arena.push_unary(op(k), id(a)),
-            ["Bi", k, a, b] => arena.push_binary(op(k), id(a), id(b)),
-            ["T", k, a, b, c] => arena.push_ternary(op(k), id(a), id(b), id(c)),
-            other => panic!("{}: unparseable line {other:?}", path.display()),
-        };
-        assert_eq!(
-            pushed,
-            ExprId(next_id),
-            "{}: replay drifted from dumped ids",
-            path.display()
-        );
-        next_id += 1;
-    }
-    let name = name.unwrap_or_else(|| panic!("{}: no name line", path.display()));
-    let root = root.unwrap_or_else(|| panic!("{}: no root line", path.display()));
-    (name, arena, root)
 }
 
 fn synthetic_kernels(n: usize, seed: u64) -> Vec<Kernel> {
@@ -371,7 +283,9 @@ fn synthetic_kernels(n: usize, seed: u64) -> Vec<Kernel> {
     }
     // The five original named production kernels (gen_bench_corpus FINAL tier).
     for name in NAMED_KERNEL_NAMES {
-        let (arena, root) = named_kernel(name).expect("named kernel");
+        let kernel = named_kernel(name).expect("named kernel");
+        let (arena, root) = kernel.parts();
+        let arena = arena.clone();
         out.push(synth(
             format!("named:{name}"),
             "named",

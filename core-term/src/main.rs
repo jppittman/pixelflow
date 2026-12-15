@@ -205,7 +205,7 @@ fn main() -> anyhow::Result<()> {
     {
         use core_term::io::event_monitor_actor::PtyTroupe;
         use core_term::io::pty::{NixPty, PtyConfig};
-        use core_term::terminal_app::{spawn_terminal_app, TerminalAppParams, TerminalAppSender};
+        use core_term::terminal_app::{TerminalAppParams, TerminalAppSender, spawn_terminal_app};
 
         // Spawn PTY
         let shell_args_refs: Vec<&str> = shell_args.iter().map(String::as_str).collect();

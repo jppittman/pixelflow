@@ -9,7 +9,7 @@ use actor_scheduler::{
 use core_term::ansi::commands::CsiCommand;
 use core_term::ansi::{AnsiCommand, AnsiParser, AnsiProcessor, AnsiSink};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;

@@ -1,7 +1,7 @@
 //! The driver: from an arena and a lattice's shape to machine code.
 //!
 //! The stages are [`Pass`] values, run as one chain: the arena is legalized
-//! around the lattice's folds ([`Front`], [`Collapse`], [`Back`];
+//! around the lattice's folds ([`Front`], [`FactorDemand`], [`Collapse`], [`Back`];
 //! the traversal is this backend's, the halves are `pixelflow_ir::passes`'),
 //! lowered to a flat schedule ([`Lower`]), split into its nest, with the lattice factored around it ([`Nest`]), its
 //! arms' ownership read off backward ([`Own`]) and their blocks laid out
@@ -12,7 +12,9 @@
 use crate::emit::{self, CompileResult};
 use crate::error::CompileError;
 use crate::pass::Pass;
-use crate::program::{Collapse, Domain, Factored, Layout, Lowered, Nest, Own, arena_to_schedule};
+use crate::program::{
+    Collapse, Domain, FactorDemand, Factored, Layout, Lowered, Nest, Own, arena_to_schedule,
+};
 use core::marker::PhantomData;
 use pixelflow_ir::LatticeShape;
 use pixelflow_ir::arena::{ExprArena, ExprId, UniformDecl, UniformId, UniformIdentity};
@@ -96,6 +98,7 @@ fn legalization<'a>(
         origin: origin(),
     };
     Front(PhantomData)
+        .then(FactorDemand)
         .then(Collapse { domain, lanes })
         .then(Back)
 }

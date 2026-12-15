@@ -1,20 +1,13 @@
 //! Withheld real-shader benchmark set — ShaderToy / iquilezles.org ports for
 //! the `FINAL` (publication-only) corpus tier.
 //!
-//! docs/archive/plans/2026-08-05-egraph-nnue-research-workflow.md §0.2 defines
-//! `FINAL` as "real pixelflow kernels (the 5 named production kernels + real
-//! `kernel!` call sites harvested from the repo + validated ShaderToy
-//! imports) + one synthetic family. Never used for any selection decision;
-//! touched only for the paper's claimed numbers." The twelve kernels below
-//! are that "validated ShaderToy imports" line item. They are registered in
-//! `corpus_split.toml`'s `[final].kernels` exactly the way the five original
-//! named kernels (`swirl`, `circle_sdf`, `poly`, `redundant`, `normalize`,
-//! defined beside `gen_bench_corpus`'s `named_kernel`) are — same discipline:
-//! **selection runs (the DEV tier, no `--final-eval`) never see these.**
+//! The twelve ports are reserved for final evaluation. Training and
+//! model selection use separate kernels. All fields use the public kernel
+//! API, with shared builder terms for the two fractal recurrences.
 //!
 //! # What "port" means here
 //!
-//! A pixelflow kernel is pure arithmetic over coordinates X/Y/Z/W — no
+//! A pixelflow kernel is pure arithmetic over coordinates X/Y and uniforms — no
 //! texture sampling, no buffers/gather, no data-dependent loops. That rules
 //! out transcribing a raymarch loop or a texture-backed hash/noise verbatim.
 //! Every port below is therefore an honest *computational kernel* of the
@@ -68,140 +61,29 @@
 //! a simplification of it. `domain_warp_fbm` below keeps one warp level and
 //! two fbm octaves instead.
 
-use pixelflow_ir::{ExprArena, ExprId, OpKind};
+use pixelflow_ir::kernel::{BuiltTerm, KernelBuilder};
+use pixelflow_ir::library::Terms;
+use pixelflow_ir::{Kernel, Uniform};
 use std::f32::consts::TAU;
 
-/// Minimal builder sugar over [`ExprArena`]'s `push_*` calls, so the ports
-/// below read close to the cited GLSL instead of a wall of `push_binary`.
-/// Every method is a direct one-line wrapper — no new semantics.
-trait Build {
-    fn k(&mut self, v: f32) -> ExprId;
-    fn var(&mut self, i: u8) -> ExprId;
-    fn add(&mut self, x: ExprId, y: ExprId) -> ExprId;
-    fn sub(&mut self, x: ExprId, y: ExprId) -> ExprId;
-    fn mul(&mut self, x: ExprId, y: ExprId) -> ExprId;
-    fn div(&mut self, x: ExprId, y: ExprId) -> ExprId;
-    fn sqrt(&mut self, x: ExprId) -> ExprId;
-    fn abs(&mut self, x: ExprId) -> ExprId;
-    fn floor(&mut self, x: ExprId) -> ExprId;
-    fn minv(&mut self, x: ExprId, y: ExprId) -> ExprId;
-    fn maxv(&mut self, x: ExprId, y: ExprId) -> ExprId;
-    fn sin(&mut self, x: ExprId) -> ExprId;
-    fn cos(&mut self, x: ExprId) -> ExprId;
-    fn atan2(&mut self, y: ExprId, x: ExprId) -> ExprId;
-    fn ln(&mut self, x: ExprId) -> ExprId;
-    fn log2(&mut self, x: ExprId) -> ExprId;
-    fn gt(&mut self, x: ExprId, y: ExprId) -> ExprId;
-    fn ge(&mut self, x: ExprId, y: ExprId) -> ExprId;
-    fn mul_add(&mut self, x: ExprId, y: ExprId, z: ExprId) -> ExprId;
-    fn select(&mut self, cond: ExprId, t: ExprId, f: ExprId) -> ExprId;
-
-    /// `x * x`.
-    fn sq(&mut self, x: ExprId) -> ExprId {
-        self.mul(x, x)
-    }
-    /// `max(min(v, hi), lo)`.
-    fn clampf(&mut self, v: ExprId, lo: f32, hi: f32) -> ExprId {
-        let lo = self.k(lo);
-        let hi = self.k(hi);
-        let h = self.minv(v, hi);
-        self.maxv(h, lo)
-    }
-    /// Coordinate `i`, clamped into `[-half, half]` — the "scale coordinates
-    /// into a sensible viewport" step every port below starts with, so a
-    /// quarantine grid point at magnitude 1e4 still lands somewhere sane
-    /// (CLAUDE.md "Floating point at the edges": stay inside `TRIG_DOMAIN`
-    /// and avoid NaN-producing regions by construction, not by hoping the
-    /// input is small).
-    fn viewport(&mut self, i: u8, half: f32) -> ExprId {
-        let v = self.var(i);
-        self.clampf(v, -half, half)
-    }
-    /// A lattice-invariant scalar the caller supplies: the plane a 3-D
-    /// shader is cut at, or a shader's clock. It was the Z coordinate until
-    /// a lattice became two axes — the ports below always sampled it at one
-    /// value per call, which is what a uniform is. Never folded, so the
-    /// expression keeps its shape.
-    fn arg(&mut self, default: f32) -> ExprId;
-    /// `x*x + y*y`.
-    fn length2(&mut self, x: ExprId, y: ExprId) -> ExprId {
-        let xx = self.sq(x);
-        let yy = self.sq(y);
-        self.add(xx, yy)
-    }
-    /// `sqrt(x*x + y*y)` — always a non-negative radicand (sum of two
-    /// squares), so `Sqrt` never sees a negative input here.
-    fn length(&mut self, x: ExprId, y: ExprId) -> ExprId {
-        let l2 = self.length2(x, y);
-        self.sqrt(l2)
-    }
+// Keep the recurrence state shared. Building these fractals by composing
+// whole Kernel values repeatedly copies the previous iterations.
+fn norm_squared(a: &mut KernelBuilder, x: BuiltTerm, y: BuiltTerm) -> BuiltTerm {
+    let xx = a.mul(x, x);
+    let yy = a.mul(y, y);
+    a.add(xx, yy)
 }
 
-impl Build for ExprArena {
-    fn k(&mut self, v: f32) -> ExprId {
-        self.push_const(v)
-    }
-    fn var(&mut self, i: u8) -> ExprId {
-        self.push_var(i)
-    }
-    fn arg(&mut self, default: f32) -> ExprId {
-        let slot = self.declare_uniform(pixelflow_ir::Uniform::new(default).decl());
-        self.push_uniform(slot)
-    }
-    fn add(&mut self, x: ExprId, y: ExprId) -> ExprId {
-        self.push_binary(OpKind::Add, x, y)
-    }
-    fn sub(&mut self, x: ExprId, y: ExprId) -> ExprId {
-        self.push_binary(OpKind::Sub, x, y)
-    }
-    fn mul(&mut self, x: ExprId, y: ExprId) -> ExprId {
-        self.push_binary(OpKind::Mul, x, y)
-    }
-    fn div(&mut self, x: ExprId, y: ExprId) -> ExprId {
-        self.push_binary(OpKind::Div, x, y)
-    }
-    fn sqrt(&mut self, x: ExprId) -> ExprId {
-        self.push_unary(OpKind::Sqrt, x)
-    }
-    fn abs(&mut self, x: ExprId) -> ExprId {
-        self.push_unary(OpKind::Abs, x)
-    }
-    fn floor(&mut self, x: ExprId) -> ExprId {
-        self.push_unary(OpKind::Floor, x)
-    }
-    fn minv(&mut self, x: ExprId, y: ExprId) -> ExprId {
-        self.push_binary(OpKind::Min, x, y)
-    }
-    fn maxv(&mut self, x: ExprId, y: ExprId) -> ExprId {
-        self.push_binary(OpKind::Max, x, y)
-    }
-    fn sin(&mut self, x: ExprId) -> ExprId {
-        self.push_unary(OpKind::Sin, x)
-    }
-    fn cos(&mut self, x: ExprId) -> ExprId {
-        self.push_unary(OpKind::Cos, x)
-    }
-    fn atan2(&mut self, y: ExprId, x: ExprId) -> ExprId {
-        self.push_binary(OpKind::Atan2, y, x)
-    }
-    fn ln(&mut self, x: ExprId) -> ExprId {
-        self.push_unary(OpKind::Ln, x)
-    }
-    fn log2(&mut self, x: ExprId) -> ExprId {
-        self.push_unary(OpKind::Log2, x)
-    }
-    fn gt(&mut self, x: ExprId, y: ExprId) -> ExprId {
-        self.push_binary(OpKind::Gt, x, y)
-    }
-    fn ge(&mut self, x: ExprId, y: ExprId) -> ExprId {
-        self.push_binary(OpKind::Ge, x, y)
-    }
-    fn mul_add(&mut self, x: ExprId, y: ExprId, z: ExprId) -> ExprId {
-        self.push_ternary(OpKind::MulAdd, x, y, z)
-    }
-    fn select(&mut self, cond: ExprId, t: ExprId, f: ExprId) -> ExprId {
-        self.push_ternary(OpKind::If, cond, t, f)
-    }
+fn viewport(coord: Kernel, half: f32) -> Kernel {
+    coord.min(&k(half)).max(&k(-half))
+}
+
+fn length2(x: &Kernel, y: &Kernel) -> Kernel {
+    x.mul(x).add(&y.mul(y))
+}
+
+fn k(value: f32) -> Kernel {
+    Kernel::constant(value)
 }
 
 /// iq's cosine colour palette — `color(t) = a + b*cos(2*pi*(c*t+d))` — summed
@@ -221,27 +103,25 @@ impl Build for ExprArena {
 ///   clamped) rather than a 1D gradient parameter; the three RGB channels
 ///   are summed into one scalar rather than returned as a vec3 — this
 ///   corpus's kernels are single-channel.
-fn cosine_palette() -> (ExprArena, ExprId) {
-    fn channel(a: &mut ExprArena, t: ExprId, d: f32) -> ExprId {
-        let dk = a.k(d);
-        let td = a.add(t, dk);
-        let two_pi = a.k(TAU);
-        let arg = a.mul(td, two_pi);
-        let c = a.cos(arg);
-        let half = a.k(0.5);
-        let hc = a.mul(c, half);
-        a.add(hc, half)
+fn cosine_palette() -> Kernel {
+    fn channel(t: &Kernel, d: f32) -> Kernel {
+        let dk = k(d);
+        let td = t.add(&dk);
+        let two_pi = k(TAU);
+        let arg = td.mul(&two_pi);
+        let c = arg.cos();
+        let half = k(0.5);
+        let hc = c.mul(&half);
+        hc.add(&half)
     }
-    let mut a = ExprArena::new();
-    let x = a.viewport(0, 2.0);
-    let y = a.viewport(1, 2.0);
-    let t = a.length(x, y);
-    let r = channel(&mut a, t, 0.0);
-    let g = channel(&mut a, t, 0.33);
-    let b = channel(&mut a, t, 0.67);
-    let rg = a.add(r, g);
-    let sum = a.add(rg, b);
-    (a, sum)
+    let x = viewport(Kernel::x(), 2.0);
+    let y = viewport(Kernel::y(), 2.0);
+    let t = length2(&x, &y).sqrt();
+    let r = channel(&t, 0.0);
+    let g = channel(&t, 0.33);
+    let b = channel(&t, 0.67);
+    let rg = r.add(&g);
+    rg.add(&b)
 }
 
 /// iq's quadratic polynomial smooth-minimum, unioning two circle SDFs at
@@ -258,42 +138,40 @@ fn cosine_palette() -> (ExprArena, ExprId) {
 /// - Simplified: the two circle SDFs are this corpus's own primitive (same
 ///   form as the existing `circle_sdf` named kernel) rather than iq's own
 ///   demo shapes; only the `smin` formula itself is transcribed verbatim.
-fn smooth_min_scene() -> (ExprArena, ExprId) {
+fn smooth_min_scene() -> Kernel {
     // `circle_at`: (center_x, center_y, radius), grouped into one tuple so
     // the builder stays under clippy's/CLAUDE.md's argument-count limit.
-    fn circle(a: &mut ExprArena, x: ExprId, y: ExprId, circle_at: (f32, f32, f32)) -> ExprId {
+    fn circle(x: &Kernel, y: &Kernel, circle_at: (f32, f32, f32)) -> Kernel {
         let (cx, cy, r) = circle_at;
-        let cxk = a.k(cx);
-        let cyk = a.k(cy);
-        let dx = a.sub(x, cxk);
-        let dy = a.sub(y, cyk);
-        let d = a.length(dx, dy);
-        let rk = a.k(r);
-        a.sub(d, rk)
+        let cxk = k(cx);
+        let cyk = k(cy);
+        let dx = x.sub(&cxk);
+        let dy = y.sub(&cyk);
+        let d = length2(&dx, &dy).sqrt();
+        let rk = k(r);
+        d.sub(&rk)
     }
     // iq: k *= 4.0; h = max(k-|a-b|,0)/k; return min(a,b) - h*h*k*(1/4).
-    fn smin(a: &mut ExprArena, x: ExprId, y: ExprId, k: f32) -> ExprId {
-        let kk = a.k(k * 4.0);
-        let diff = a.sub(x, y);
-        let ad = a.abs(diff);
-        let kmad = a.sub(kk, ad);
-        let zero = a.k(0.0);
-        let hn = a.maxv(kmad, zero);
-        let h = a.div(hn, kk);
-        let h2 = a.sq(h);
-        let h2k = a.mul(h2, kk);
-        let quarter = a.k(0.25);
-        let term = a.mul(h2k, quarter);
-        let m = a.minv(x, y);
-        a.sub(m, term)
+    fn smin(x: &Kernel, y: &Kernel, smoothing: f32) -> Kernel {
+        let kk = k(smoothing * 4.0);
+        let diff = x.sub(y);
+        let ad = diff.abs();
+        let kmad = kk.sub(&ad);
+        let zero = k(0.0);
+        let hn = kmad.max(&zero);
+        let h = hn.div(&kk);
+        let h2 = h.mul(&h);
+        let h2k = h2.mul(&kk);
+        let quarter = k(0.25);
+        let term = h2k.mul(&quarter);
+        let m = x.min(y);
+        m.sub(&term)
     }
-    let mut a = ExprArena::new();
-    let x = a.viewport(0, 2.0);
-    let y = a.viewport(1, 2.0);
-    let c1 = circle(&mut a, x, y, (-0.35, 0.0, 0.55));
-    let c2 = circle(&mut a, x, y, (0.35, 0.05, 0.5));
-    let root = smin(&mut a, c1, c2, 0.3);
-    (a, root)
+    let x = viewport(Kernel::x(), 2.0);
+    let y = viewport(Kernel::y(), 2.0);
+    let c1 = circle(&x, &y, (-0.35, 0.0, 0.55));
+    let c2 = circle(&x, &y, (0.35, 0.05, 0.5));
+    smin(&c1, &c2, 0.3)
 }
 
 /// Distance estimate to the Mandelbrot set via the Hubbard-Douady potential
@@ -316,24 +194,24 @@ fn smooth_min_scene() -> (ExprArena, ExprId) {
 ///   iterate until escape or a few hundred steps); escape is an `If`
 ///   freeze rather than an early `break`; `c` is the pixel position clamped
 ///   into `[-2,2]^2` rather than driven by a pan/zoom camera transform.
-fn mandelbrot_distance() -> (ExprArena, ExprId) {
+fn mandelbrot_distance() -> Kernel {
     const ITERS: usize = 5;
     const BAILOUT2: f32 = 100.0;
 
-    let mut a = ExprArena::new();
-    let cx = a.viewport(0, 2.0);
-    let cy = a.viewport(1, 2.0);
+    let mut a = KernelBuilder::default();
+    let cx = a.graft(&viewport(Kernel::x(), 2.0));
+    let cy = a.graft(&viewport(Kernel::y(), 2.0));
 
-    let mut zx = a.k(0.0);
-    let mut zy = a.k(0.0);
-    let mut dzx = a.k(0.0);
-    let mut dzy = a.k(0.0);
-    let bail = a.k(BAILOUT2);
-    let two = a.k(2.0);
-    let one = a.k(1.0);
+    let mut zx = a.constant(0.0);
+    let mut zy = a.constant(0.0);
+    let mut dzx = a.constant(0.0);
+    let mut dzy = a.constant(0.0);
+    let bail = a.constant(BAILOUT2);
+    let two = a.constant(2.0);
+    let one = a.constant(1.0);
 
     for _ in 0..ITERS {
-        let r2 = a.length2(zx, zy);
+        let r2 = norm_squared(&mut a, zx, zy);
         let escaped = a.ge(r2, bail);
 
         // dz' = 2*(z*dz) + 1 (complex derivative recurrence).
@@ -349,8 +227,8 @@ fn mandelbrot_distance() -> (ExprArena, ExprId) {
         let new_dzy = a.mul(im, two);
 
         // z = z*z + c.
-        let zx2 = a.sq(zx);
-        let zy2 = a.sq(zy);
+        let zx2 = a.mul(zx, zx);
+        let zy2 = a.mul(zy, zy);
         let re_z = a.sub(zx2, zy2);
         let new_zx = a.add(re_z, cx);
         let zxzy = a.mul(zx, zy);
@@ -363,18 +241,18 @@ fn mandelbrot_distance() -> (ExprArena, ExprId) {
         dzy = a.select(escaped, dzy, new_dzy);
     }
 
-    let m2 = a.length2(zx, zy);
-    let eps = a.k(1e-6);
-    let m2s = a.maxv(m2, eps);
-    let dz2 = a.length2(dzx, dzy);
-    let dz2s = a.maxv(dz2, eps);
+    let m2 = norm_squared(&mut a, zx, zy);
+    let eps = a.constant(1e-6);
+    let m2s = a.max(m2, eps);
+    let dz2 = norm_squared(&mut a, dzx, dzy);
+    let dz2s = a.max(dz2, eps);
     let ratio = a.div(m2s, dz2s);
     let sr = a.sqrt(ratio);
     let lm = a.ln(m2s);
-    let half = a.k(0.5);
+    let half = a.constant(0.5);
     let hl = a.mul(lm, half);
     let root = a.mul(sr, hl);
-    (a, root)
+    a.finish(root)
 }
 
 /// `sdPentagram` — a five-pointed star SDF, built from two reflections
@@ -392,21 +270,21 @@ fn mandelbrot_distance() -> (ExprArena, ExprId) {
 ///   `Ge`+`If` producing +-1 — GLSL's `sign(0)==0` becomes `+1` here, a
 ///   difference only on the measure-zero set where the argument is exactly
 ///   zero.
-fn star_sdf() -> (ExprArena, ExprId) {
+fn star_sdf() -> Kernel {
     // p -= 2*max(dot(v,p),0)*v.
-    fn fold(a: &mut ExprArena, px: ExprId, py: ExprId, vx: f32, vy: f32) -> (ExprId, ExprId) {
-        let vxk = a.k(vx);
-        let vyk = a.k(vy);
-        let dpx = a.mul(px, vxk);
-        let dpy = a.mul(py, vyk);
-        let dot = a.add(dpx, dpy);
-        let zero = a.k(0.0);
-        let m = a.maxv(dot, zero);
-        let two = a.k(2.0);
-        let m2 = a.mul(m, two);
-        let ox = a.mul(m2, vxk);
-        let oy = a.mul(m2, vyk);
-        (a.sub(px, ox), a.sub(py, oy))
+    fn fold(px: &Kernel, py: &Kernel, vx: f32, vy: f32) -> (Kernel, Kernel) {
+        let vxk = k(vx);
+        let vyk = k(vy);
+        let dpx = px.mul(&vxk);
+        let dpy = py.mul(&vyk);
+        let dot = dpx.add(&dpy);
+        let zero = k(0.0);
+        let m = dot.max(&zero);
+        let two = k(2.0);
+        let m2 = m.mul(&two);
+        let ox = m2.mul(&vxk);
+        let oy = m2.mul(&vyk);
+        (px.sub(&ox), py.sub(&oy))
     }
 
     const K1X: f32 = 0.809_017;
@@ -416,39 +294,37 @@ fn star_sdf() -> (ExprArena, ExprId) {
     const K1Z: f32 = 0.726_542_53;
     const R: f32 = 0.6;
 
-    let mut a = ExprArena::new();
-    let x0 = a.viewport(0, 2.0);
-    let y0 = a.viewport(1, 2.0);
-    let px0 = a.abs(x0);
+    let x0 = viewport(Kernel::x(), 2.0);
+    let y0 = viewport(Kernel::y(), 2.0);
+    let px0 = x0.abs();
 
-    let (px1, py1) = fold(&mut a, px0, y0, K1X, -K1Y);
-    let (px2, py2) = fold(&mut a, px1, py1, -K1X, -K1Y);
-    let px3 = a.abs(px2);
-    let rk = a.k(R);
-    let py3 = a.sub(py2, rk);
+    let (px1, py1) = fold(&px0, &y0, K1X, -K1Y);
+    let (px2, py2) = fold(&px1, &py1, -K1X, -K1Y);
+    let px3 = px2.abs();
+    let rk = k(R);
+    let py3 = py2.sub(&rk);
 
-    let v3xk = a.k(K2X);
-    let v3yk = a.k(-K2Y);
-    let dpx3 = a.mul(px3, v3xk);
-    let dpy3 = a.mul(py3, v3yk);
-    let dot3 = a.add(dpx3, dpy3);
-    let clamped = a.clampf(dot3, 0.0, K1Z * R);
-    let ox = a.mul(clamped, v3xk);
-    let oy = a.mul(clamped, v3yk);
-    let qx = a.sub(px3, ox);
-    let qy = a.sub(py3, oy);
-    let len = a.length(qx, qy);
+    let v3xk = k(K2X);
+    let v3yk = k(-K2Y);
+    let dpx3 = px3.mul(&v3xk);
+    let dpy3 = py3.mul(&v3yk);
+    let dot3 = dpx3.add(&dpy3);
+    let clamped = dot3.min(&k(K1Z * R)).max(&k(0.0));
+    let ox = clamped.mul(&v3xk);
+    let oy = clamped.mul(&v3yk);
+    let qx = px3.sub(&ox);
+    let qy = py3.sub(&oy);
+    let len = length2(&qx, &qy).sqrt();
 
-    let t1 = a.mul(py3, v3xk);
-    let t2 = a.mul(px3, v3yk);
-    let cross = a.sub(t1, t2);
-    let zero = a.k(0.0);
-    let pos = a.ge(cross, zero);
-    let one = a.k(1.0);
-    let negone = a.k(-1.0);
-    let sgn = a.select(pos, one, negone);
-    let root = a.mul(len, sgn);
-    (a, root)
+    let t1 = py3.mul(&v3xk);
+    let t2 = px3.mul(&v3yk);
+    let cross = t1.sub(&t2);
+    let zero = k(0.0);
+    let pos = cross.ge(&zero);
+    let one = k(1.0);
+    let negone = k(-1.0);
+    let sgn = pos.select(&one, &negone);
+    len.mul(&sgn)
 }
 
 /// Gyroid triply-periodic minimal surface, evaluated directly as a
@@ -472,37 +348,35 @@ fn star_sdf() -> (ExprArena, ExprId) {
 ///   gyroid term is layered in as detail (a common technique in gyroid
 ///   infill shaders). The raw implicit value is returned rather than the
 ///   corrected pseudo-distance some implementations multiply in.
-fn gyroid_slice() -> (ExprArena, ExprId) {
-    fn gyroid(a: &mut ExprArena, x: ExprId, y: ExprId, z: ExprId) -> ExprId {
-        let sx = a.sin(x);
-        let cy = a.cos(y);
-        let sy = a.sin(y);
-        let cz = a.cos(z);
-        let sz = a.sin(z);
-        let cx = a.cos(x);
-        let t1 = a.mul(sx, cy);
-        let t2 = a.mul(sy, cz);
-        let t3 = a.mul(sz, cx);
-        let s = a.add(t1, t2);
-        a.add(s, t3)
+fn gyroid_slice() -> Kernel {
+    fn gyroid(x: &Kernel, y: &Kernel, z: &Kernel) -> Kernel {
+        let sx = x.sin();
+        let cy = y.cos();
+        let sy = y.sin();
+        let cz = z.cos();
+        let sz = z.sin();
+        let cx = x.cos();
+        let t1 = sx.mul(&cy);
+        let t2 = sy.mul(&cz);
+        let t3 = sz.mul(&cx);
+        let s = t1.add(&t2);
+        s.add(&t3)
     }
-    let mut a = ExprArena::new();
-    let x = a.viewport(0, 6.0);
-    let y = a.viewport(1, 6.0);
-    let z = a.arg(0.0);
+    let x = viewport(Kernel::x(), 6.0);
+    let y = viewport(Kernel::y(), 6.0);
+    let z = Uniform::new(0.0).kernel();
 
-    let g1 = gyroid(&mut a, x, y, z);
+    let g1 = gyroid(&x, &y, &z);
 
-    let detail_f = a.k(3.0);
-    let xd = a.mul(x, detail_f);
-    let yd = a.mul(y, detail_f);
-    let zd = a.mul(z, detail_f);
-    let g2 = gyroid(&mut a, xd, yd, zd);
+    let detail_f = k(3.0);
+    let xd = x.mul(&detail_f);
+    let yd = y.mul(&detail_f);
+    let zd = z.mul(&detail_f);
+    let g2 = gyroid(&xd, &yd, &zd);
 
-    let amp = a.k(0.25);
-    let g2s = a.mul(g2, amp);
-    let root = a.add(g1, g2s);
-    (a, root)
+    let amp = k(0.25);
+    let g2s = g2.mul(&amp);
+    g1.add(&g2s)
 }
 
 /// Classic multi-sine "plasma" effect: axis-aligned, diagonal, and radial
@@ -521,40 +395,38 @@ fn gyroid_slice() -> (ExprArena, ExprId) {
 ///   its specific palette/post-processing. The kernel's clock — a uniform,
 ///   because it is one value for a whole frame — stands in for ShaderToy's
 ///   `iTime`.
-fn plasma() -> (ExprArena, ExprId) {
-    let mut a = ExprArena::new();
-    let x = a.viewport(0, 6.0);
-    let y = a.viewport(1, 6.0);
-    let t = a.arg(0.0);
+fn plasma() -> Kernel {
+    let x = viewport(Kernel::x(), 6.0);
+    let y = viewport(Kernel::y(), 6.0);
+    let t = Uniform::new(0.0).kernel();
 
-    let f1 = a.k(1.0);
-    let xt = a.mul(x, f1);
-    let term1arg = a.add(xt, t);
-    let term1 = a.sin(term1arg);
+    let f1 = k(1.0);
+    let xt = x.mul(&f1);
+    let term1arg = xt.add(&t);
+    let term1 = term1arg.sin();
 
-    let f2 = a.k(1.3);
-    let yt = a.mul(y, f2);
-    let term2arg = a.add(yt, t);
-    let term2 = a.sin(term2arg);
+    let f2 = k(1.3);
+    let yt = y.mul(&f2);
+    let term2arg = yt.add(&t);
+    let term2 = term2arg.sin();
 
-    let f3 = a.k(0.7);
-    let xy = a.add(x, y);
-    let xyt = a.mul(xy, f3);
-    let term3arg = a.add(xyt, t);
-    let term3 = a.sin(term3arg);
+    let f3 = k(0.7);
+    let xy = x.add(&y);
+    let xyt = xy.mul(&f3);
+    let term3arg = xyt.add(&t);
+    let term3 = term3arg.sin();
 
-    let r = a.length(x, y);
-    let f4 = a.k(1.7);
-    let rt = a.mul(r, f4);
-    let term4arg = a.add(rt, t);
-    let term4 = a.sin(term4arg);
+    let r = length2(&x, &y).sqrt();
+    let f4 = k(1.7);
+    let rt = r.mul(&f4);
+    let term4arg = rt.add(&t);
+    let term4 = term4arg.sin();
 
-    let s12 = a.add(term1, term2);
-    let s123 = a.add(s12, term3);
-    let s1234 = a.add(s123, term4);
-    let quarter = a.k(0.25);
-    let root = a.mul(s1234, quarter);
-    (a, root)
+    let s12 = term1.add(&term2);
+    let s123 = s12.add(&term3);
+    let s1234 = s123.add(&term4);
+    let quarter = k(0.25);
+    s1234.mul(&quarter)
 }
 
 /// Domain-warped fractional-Brownian-motion pattern:
@@ -593,54 +465,52 @@ fn plasma() -> (ExprArena, ExprId) {
 ///   module doc has the full bisection against an independent `f64`
 ///   reference, and which is the check to consult — or extend — before
 ///   treating a large `same_form`/`cross_form` number here as a miscompile).
-fn domain_warp_fbm() -> (ExprArena, ExprId) {
-    fn hash(a: &mut ExprArena, x: ExprId, y: ExprId) -> ExprId {
-        let kx = a.k(127.1);
-        let ky = a.k(311.7);
-        let xkx = a.mul(x, kx);
-        let yky = a.mul(y, ky);
-        let d = a.add(xkx, yky);
-        let s = a.sin(d);
-        let c = a.k(43_758.547);
-        let v = a.mul(s, c);
-        let f = a.floor(v);
-        a.sub(v, f) // fract(v) in [0, 1).
+fn domain_warp_fbm() -> Kernel {
+    fn hash(x: &Kernel, y: &Kernel) -> Kernel {
+        let kx = k(127.1);
+        let ky = k(311.7);
+        let xkx = x.mul(&kx);
+        let yky = y.mul(&ky);
+        let d = xkx.add(&yky);
+        let s = d.sin();
+        let c = k(43_758.547);
+        let v = s.mul(&c);
+        let f = v.floor();
+        v.sub(&f) // fract(v) in [0, 1).
     }
-    fn fbm2(a: &mut ExprArena, x: ExprId, y: ExprId) -> ExprId {
-        let n0 = hash(a, x, y);
-        let two = a.k(2.0);
-        let x2 = a.mul(x, two);
-        let y2 = a.mul(y, two);
-        let ox = a.k(7.3);
-        let oy = a.k(1.7);
-        let x2o = a.add(x2, ox);
-        let y2o = a.add(y2, oy);
-        let n1 = hash(a, x2o, y2o);
-        let half = a.k(0.5);
-        let quarter = a.k(0.25);
-        let n0h = a.mul(n0, half);
-        let n1q = a.mul(n1, quarter);
-        a.add(n0h, n1q)
+    fn fbm2(x: &Kernel, y: &Kernel) -> Kernel {
+        let n0 = hash(x, y);
+        let two = k(2.0);
+        let x2 = x.mul(&two);
+        let y2 = y.mul(&two);
+        let ox = k(7.3);
+        let oy = k(1.7);
+        let x2o = x2.add(&ox);
+        let y2o = y2.add(&oy);
+        let n1 = hash(&x2o, &y2o);
+        let half = k(0.5);
+        let quarter = k(0.25);
+        let n0h = n0.mul(&half);
+        let n1q = n1.mul(&quarter);
+        n0h.add(&n1q)
     }
-    let mut a = ExprArena::new();
-    let x = a.viewport(0, 4.0);
-    let y = a.viewport(1, 4.0);
+    let x = viewport(Kernel::x(), 4.0);
+    let y = viewport(Kernel::y(), 4.0);
 
-    let ox = a.k(5.2);
-    let oy = a.k(1.3);
-    let xo = a.add(x, ox);
-    let yo = a.add(y, oy);
-    let q = fbm2(&mut a, xo, yo);
+    let ox = k(5.2);
+    let oy = k(1.3);
+    let xo = x.add(&ox);
+    let yo = y.add(&oy);
+    let q = fbm2(&xo, &yo);
 
-    let kwarp = a.k(4.0);
-    let qk = a.mul(q, kwarp);
-    let wx = a.add(x, qk);
-    let oy2 = a.k(3.1);
-    let qk_oy = a.add(qk, oy2);
-    let wy = a.add(y, qk_oy);
+    let kwarp = k(4.0);
+    let qk = q.mul(&kwarp);
+    let wx = x.add(&qk);
+    let oy2 = k(3.1);
+    let qk_oy = qk.add(&oy2);
+    let wy = y.add(&qk_oy);
 
-    let root = fbm2(&mut a, wx, wy);
-    (a, root)
+    fbm2(&wx, &wy)
 }
 
 /// N-fold kaleidoscope: fold the polar angle into a repeating wedge (mirror
@@ -660,54 +530,52 @@ fn domain_warp_fbm() -> (ExprArena, ExprId) {
 ///   mod-folded into a wedge, then mirrored) the cited shader teaches, with
 ///   its own simple striped/thresholded pattern in place of a sampled
 ///   texture.
-fn kaleidoscope_fold() -> (ExprArena, ExprId) {
+fn kaleidoscope_fold() -> Kernel {
     const SEGMENTS: f32 = 6.0;
 
-    let mut a = ExprArena::new();
-    let x = a.viewport(0, 4.0);
-    let y = a.viewport(1, 4.0);
+    let x = viewport(Kernel::x(), 4.0);
+    let y = viewport(Kernel::y(), 4.0);
 
-    let r = a.length(x, y);
-    let theta = a.atan2(y, x);
+    let r = length2(&x, &y).sqrt();
+    let theta = y.atan2(&x);
 
     // Fold theta into [-seg/2, seg/2]: theta - seg*floor(theta/seg + 0.5).
-    let seg = a.k(TAU / SEGMENTS);
-    let half = a.k(0.5);
-    let ts = a.div(theta, seg);
-    let tsh = a.add(ts, half);
-    let n = a.floor(tsh);
-    let ns = a.mul(n, seg);
-    let folded = a.sub(theta, ns);
-    let mirrored = a.abs(folded);
+    let seg = k(TAU / SEGMENTS);
+    let half = k(0.5);
+    let ts = theta.div(&seg);
+    let tsh = ts.add(&half);
+    let n = tsh.floor();
+    let ns = n.mul(&seg);
+    let folded = theta.sub(&ns);
+    let mirrored = folded.abs();
 
-    let cm = a.cos(mirrored);
-    let sm = a.sin(mirrored);
-    let fx = a.mul(r, cm);
-    let fy = a.mul(r, sm);
+    let cm = mirrored.cos();
+    let sm = mirrored.sin();
+    let fx = r.mul(&cm);
+    let fy = r.mul(&sm);
 
-    let freq = a.k(8.0);
-    let fxf = a.mul(fx, freq);
-    let fyf = a.mul(fy, freq);
-    let sp = a.sin(fxf);
-    let cp = a.cos(fyf);
-    let pattern = a.mul(sp, cp);
+    let freq = k(8.0);
+    let fxf = fx.mul(&freq);
+    let fyf = fy.mul(&freq);
+    let sp = fxf.sin();
+    let cp = fyf.cos();
+    let pattern = sp.mul(&cp);
 
-    let zero = a.k(0.0);
-    let branch_cond = a.gt(pattern, zero);
-    let one = a.k(1.0);
-    let negone = a.k(-1.0);
-    let branch = a.select(branch_cond, one, negone);
-    let stripe = a.mul(branch, pattern); // == |pattern|, via a genuine If.
+    let zero = k(0.0);
+    let branch_cond = pattern.gt(&zero);
+    let one = k(1.0);
+    let negone = k(-1.0);
+    let branch = branch_cond.select(&one, &negone);
+    let stripe = branch.mul(&pattern); // == |pattern|, via a genuine If.
 
-    let ring_f = a.k(5.0);
-    let rf = a.mul(r, ring_f);
-    let ring = a.sin(rf);
+    let ring_f = k(5.0);
+    let rf = r.mul(&ring_f);
+    let ring = rf.sin();
 
-    let blend = a.k(0.5);
-    let stripe_h = a.mul(stripe, blend);
-    let ring_h = a.mul(ring, blend);
-    let root = a.add(stripe_h, ring_h);
-    (a, root)
+    let blend = k(0.5);
+    let stripe_h = stripe.mul(&blend);
+    let ring_h = ring.mul(&blend);
+    stripe_h.add(&ring_h)
 }
 
 /// Three-ball metaball field: sum of inverse-square "energy" contributions,
@@ -726,50 +594,48 @@ fn kaleidoscope_fold() -> (ExprArena, ExprId) {
 ///   technique (which the cited shader is one of many modern examples of)
 ///   rather than transcribing the cited shader's exact GLSL (not
 ///   fetchable).
-fn metaballs() -> (ExprArena, ExprId) {
+fn metaballs() -> Kernel {
     // `ball_at`: (center_x, center_y, radius_squared), grouped into one
     // tuple so the builder stays under clippy's/CLAUDE.md's argument-count
     // limit.
-    fn ball(a: &mut ExprArena, x: ExprId, y: ExprId, ball_at: (f32, f32, f32)) -> ExprId {
+    fn ball(x: &Kernel, y: &Kernel, ball_at: (f32, f32, f32)) -> Kernel {
         let (cx, cy, r2) = ball_at;
-        let cxk = a.k(cx);
-        let cyk = a.k(cy);
-        let dx = a.sub(x, cxk);
-        let dy = a.sub(y, cyk);
-        let d2 = a.length2(dx, dy);
-        let eps = a.k(1e-3);
-        let d2s = a.maxv(d2, eps);
-        let r2k = a.k(r2);
-        a.div(r2k, d2s)
+        let cxk = k(cx);
+        let cyk = k(cy);
+        let dx = x.sub(&cxk);
+        let dy = y.sub(&cyk);
+        let d2 = length2(&dx, &dy);
+        let eps = k(1e-3);
+        let d2s = d2.max(&eps);
+        let r2k = k(r2);
+        r2k.div(&d2s)
     }
-    let mut a = ExprArena::new();
-    let x = a.viewport(0, 3.0);
-    let y = a.viewport(1, 3.0);
+    let x = viewport(Kernel::x(), 3.0);
+    let y = viewport(Kernel::y(), 3.0);
 
-    let e1 = ball(&mut a, x, y, (-0.6, 0.0, 0.25));
-    let e2 = ball(&mut a, x, y, (0.5, 0.3, 0.2));
-    let e3 = ball(&mut a, x, y, (0.0, -0.5, 0.18));
-    let e12 = a.add(e1, e2);
-    let field = a.add(e12, e3);
+    let e1 = ball(&x, &y, (-0.6, 0.0, 0.25));
+    let e2 = ball(&x, &y, (0.5, 0.3, 0.2));
+    let e3 = ball(&x, &y, (0.0, -0.5, 0.18));
+    let e12 = e1.add(&e2);
+    let field = e12.add(&e3);
 
-    let threshold = a.k(1.0);
-    let hard_cond = a.ge(field, threshold);
-    let one = a.k(1.0);
-    let zero = a.k(0.0);
-    let hard = a.select(hard_cond, one, zero);
+    let threshold = k(1.0);
+    let hard_cond = field.ge(&threshold);
+    let one = k(1.0);
+    let zero = k(0.0);
+    let hard = hard_cond.select(&one, &zero);
 
     // Poor-man's smoothstep-ish soft blend: clamp((field-thr)*4+0.5, 0, 1).
-    let diff = a.sub(field, threshold);
-    let four = a.k(4.0);
-    let scaled = a.mul(diff, four);
-    let halfk = a.k(0.5);
-    let biased = a.add(scaled, halfk);
-    let soft = a.clampf(biased, 0.0, 1.0);
+    let diff = field.sub(&threshold);
+    let four = k(4.0);
+    let scaled = diff.mul(&four);
+    let halfk = k(0.5);
+    let biased = scaled.add(&halfk);
+    let soft = biased.min(&k(1.0)).max(&k(0.0));
 
-    let hardh = a.mul(hard, halfk);
-    let softh = a.mul(soft, halfk);
-    let root = a.add(hardh, softh);
-    (a, root)
+    let hardh = hard.mul(&halfk);
+    let softh = soft.mul(&halfk);
+    hardh.add(&softh)
 }
 
 /// Cubic Julia set (`z -> z^3 + c` for FIXED c, `z0` = pixel position), fixed
@@ -789,27 +655,27 @@ fn metaballs() -> (ExprArena, ExprId) {
 ///   kernel has no loop-carried iteration counter to make that exact).
 ///   Exact GLSL was not transcribed (ShaderToy fetch blocked) — this
 ///   reimplements the standard cubic-Julia escape-time algorithm.
-fn julia_set() -> (ExprArena, ExprId) {
+fn julia_set() -> Kernel {
     const ITERS: usize = 5;
     const BAILOUT2: f32 = 100.0;
     const CX: f32 = -0.4;
     const CY: f32 = 0.6;
 
-    let mut a = ExprArena::new();
-    let mut zx = a.viewport(0, 1.6);
-    let mut zy = a.viewport(1, 1.6);
-    let cx = a.k(CX);
-    let cy = a.k(CY);
-    let bail = a.k(BAILOUT2);
-    let two = a.k(2.0);
+    let mut a = KernelBuilder::default();
+    let mut zx = a.graft(&viewport(Kernel::x(), 1.6));
+    let mut zy = a.graft(&viewport(Kernel::y(), 1.6));
+    let cx = a.constant(CX);
+    let cy = a.constant(CY);
+    let bail = a.constant(BAILOUT2);
+    let two = a.constant(2.0);
 
     for _ in 0..ITERS {
-        let r2 = a.length2(zx, zy);
+        let r2 = norm_squared(&mut a, zx, zy);
         let escaped = a.ge(r2, bail);
 
         // z^2 = (zx^2 - zy^2, 2*zx*zy).
-        let zx2 = a.sq(zx);
-        let zy2 = a.sq(zy);
+        let zx2 = a.mul(zx, zx);
+        let zy2 = a.mul(zy, zy);
         let z2x = a.sub(zx2, zy2);
         let zxzy = a.mul(zx, zy);
         let z2y = a.mul(zxzy, two);
@@ -829,18 +695,18 @@ fn julia_set() -> (ExprArena, ExprId) {
         zy = a.select(escaped, zy, new_zy);
     }
 
-    let r2f = a.length2(zx, zy);
-    let eps = a.k(1.0001);
-    let r2s = a.maxv(r2f, eps);
+    let r2f = norm_squared(&mut a, zx, zy);
+    let eps = a.constant(1.0001);
+    let r2s = a.max(r2f, eps);
     let l1 = a.log2(r2s);
-    let halfk = a.k(0.5);
+    let halfk = a.constant(0.5);
     let l1h = a.mul(l1, halfk);
-    let floor_eps = a.k(0.0001);
-    let l1he = a.maxv(l1h, floor_eps);
+    let floor_eps = a.constant(0.0001);
+    let l1he = a.max(l1h, floor_eps);
     let l2 = a.log2(l1he);
-    let itersk = a.k(ITERS as f32);
+    let itersk = a.constant(ITERS as f32);
     let root = a.sub(itersk, l2);
-    (a, root)
+    a.finish(root)
 }
 
 /// Radial vignette plus a thin highlight ring, both built from the standard
@@ -858,42 +724,40 @@ fn julia_set() -> (ExprArena, ExprId) {
 ///   as a radial falloff and a ring, not transcribed from any single
 ///   specific ShaderToy vignette shader — `smoothstep`-as-vignette is the
 ///   standard, widely-taught technique the glossary entry itself describes.
-fn smoothstep_vignette() -> (ExprArena, ExprId) {
+fn smoothstep_vignette() -> Kernel {
     // smoothstep(e0, e1, x) = let t = clamp((x-e0)/(e1-e0), 0, 1) in
     // t*t*(3-2t), with (3-2t) computed as MulAdd(t, -2, 3).
-    fn smoothstep(a: &mut ExprArena, e0: f32, e1: f32, x: ExprId) -> ExprId {
-        let e0k = a.k(e0);
-        let e1k = a.k(e1);
-        let num = a.sub(x, e0k);
-        let den = a.sub(e1k, e0k);
-        let raw = a.div(num, den);
-        let t = a.clampf(raw, 0.0, 1.0);
-        let negtwo = a.k(-2.0);
-        let three = a.k(3.0);
-        let poly = a.mul_add(t, negtwo, three); // 3 - 2t
-        let t2 = a.sq(t);
-        a.mul(t2, poly)
+    fn smoothstep(e0: f32, e1: f32, x: &Kernel) -> Kernel {
+        let e0k = k(e0);
+        let e1k = k(e1);
+        let num = x.sub(&e0k);
+        let den = e1k.sub(&e0k);
+        let raw = num.div(&den);
+        let t = raw.min(&k(1.0)).max(&k(0.0));
+        let negtwo = k(-2.0);
+        let three = k(3.0);
+        let poly = t.mul_add(&negtwo, &three); // 3 - 2t
+        let t2 = t.mul(&t);
+        t2.mul(&poly)
     }
 
-    let mut a = ExprArena::new();
-    let x = a.viewport(0, 3.0);
-    let y = a.viewport(1, 3.0);
-    let r = a.length(x, y);
+    let x = viewport(Kernel::x(), 3.0);
+    let y = viewport(Kernel::y(), 3.0);
+    let r = length2(&x, &y).sqrt();
 
-    let vig_ss = smoothstep(&mut a, 0.6, 1.8, r);
-    let one = a.k(1.0);
-    let vig = a.sub(one, vig_ss);
+    let vig_ss = smoothstep(0.6, 1.8, &r);
+    let one = k(1.0);
+    let vig = one.sub(&vig_ss);
 
-    let ring_in = smoothstep(&mut a, 0.9, 1.0, r);
-    let ring_out = smoothstep(&mut a, 1.0, 1.1, r);
-    let ring = a.sub(ring_in, ring_out);
+    let ring_in = smoothstep(0.9, 1.0, &r);
+    let ring_out = smoothstep(1.0, 1.1, &r);
+    let ring = ring_in.sub(&ring_out);
 
-    let vig_w = a.k(0.7);
-    let ring_w = a.k(0.3);
-    let vigw = a.mul(vig, vig_w);
-    let ringw = a.mul(ring, ring_w);
-    let root = a.add(vigw, ringw);
-    (a, root)
+    let vig_w = k(0.7);
+    let ring_w = k(0.3);
+    let vigw = vig.mul(&vig_w);
+    let ringw = ring.mul(&ring_w);
+    vigw.add(&ringw)
 }
 
 /// Torus SDF (`sdTorus`), evaluated as a genuine 3-input field over (X, Y,
@@ -914,38 +778,33 @@ fn smoothstep_vignette() -> (ExprArena, ExprId) {
 ///   (x, y, z) as a genuine 3-variable field, in place of stepping a ray
 ///   through it; the second torus (union) is this port's own addition for
 ///   scene composition, not part of the cited article.
-fn torus_slice() -> (ExprArena, ExprId) {
+fn torus_slice() -> Kernel {
     // `p`: (x, y, z); `radii`: (major, minor) — grouped into tuples so the
     // builder stays under clippy's/CLAUDE.md's argument-count limit.
-    fn torus(a: &mut ExprArena, p: (ExprId, ExprId, ExprId), radii: (f32, f32)) -> ExprId {
+    fn torus(p: (&Kernel, &Kernel, &Kernel), radii: (f32, f32)) -> Kernel {
         let (x, y, z) = p;
         let (major, minor) = radii;
-        let qx = a.length(x, z);
-        let majork = a.k(major);
-        let qx2 = a.sub(qx, majork);
-        let d = a.length(qx2, y);
-        let minork = a.k(minor);
-        a.sub(d, minork)
+        let qx = length2(x, z).sqrt();
+        let majork = k(major);
+        let qx2 = qx.sub(&majork);
+        let d = length2(&qx2, y).sqrt();
+        let minork = k(minor);
+        d.sub(&minork)
     }
-    let mut a = ExprArena::new();
-    let x = a.viewport(0, 3.0);
-    let y = a.viewport(1, 3.0);
-    let z = a.arg(0.0);
+    let x = viewport(Kernel::x(), 3.0);
+    let y = viewport(Kernel::y(), 3.0);
+    let z = Uniform::new(0.0).kernel();
 
-    let t1 = torus(&mut a, (x, y, z), (1.0, 0.35));
+    let t1 = torus((&x, &y, &z), (1.0, 0.35));
 
-    let zoff = a.k(0.8);
-    let z2 = a.sub(z, zoff);
-    let t2 = torus(&mut a, (x, y, z2), (0.5, 0.15));
+    let zoff = k(0.8);
+    let z2 = z.sub(&zoff);
+    let t2 = torus((&x, &y, &z2), (0.5, 0.15));
 
-    let root = a.minv(t1, t2);
-    (a, root)
+    t1.min(&t2)
 }
 
-/// Names this module's kernels are registered under in
-/// `corpus_split.toml`'s `[final].kernels` and `gen_bench_corpus`'s
-/// `named_kernel()` — the same touch points the five original named kernels
-/// use.
+/// Held-out shader names in manifest order.
 pub const SHADERTOY_KERNEL_NAMES: [&str; 12] = [
     "cosine_palette",
     "smooth_min_scene",
@@ -961,99 +820,81 @@ pub const SHADERTOY_KERNEL_NAMES: [&str; 12] = [
     "torus_slice",
 ];
 
-// ============================================================================
-// The five original named production kernels (FINAL tier). They predate the
-// ShaderToy set — `pixelflow-search/examples/rule_report.rs` carries the
-// same five — and were duplicated into `gen_bench_corpus` until the
-// structural-gap inventory (`corpus_gaps`) needed them too; one definition
-// here now serves every harness.
-// ============================================================================
-
 /// The five original named production kernels, in manifest order.
 pub const NAMED_KERNEL_NAMES: [&str; 5] = ["swirl", "circle_sdf", "poly", "redundant", "normalize"];
 
 /// sin(sqrt(x*x + y*y) * freq) * amp + bias — the swirl shader core.
-fn swirl() -> (ExprArena, ExprId) {
-    let mut a = ExprArena::new();
-    let x = a.push_var(0);
-    let y = a.push_var(1);
-    let xx = a.push_binary(OpKind::Mul, x, x);
-    let yy = a.push_binary(OpKind::Mul, y, y);
-    let d = a.push_binary(OpKind::Add, xx, yy);
-    let s = a.push_unary(OpKind::Sqrt, d);
-    let kf = a.push_const(3.0);
-    let sf = a.push_binary(OpKind::Mul, s, kf);
-    let sn = a.push_unary(OpKind::Sin, sf);
-    let ka = a.push_const(0.5);
-    let prod = a.push_binary(OpKind::Mul, sn, ka);
-    let kb = a.push_const(0.5);
-    let out = a.push_binary(OpKind::Add, prod, kb);
-    (a, out)
+fn swirl() -> Kernel {
+    let x = Kernel::x();
+    let y = Kernel::y();
+    let xx = x.mul(&x);
+    let yy = y.mul(&y);
+    let d = xx.add(&yy);
+    let s = d.sqrt();
+    let kf = k(3.0);
+    let sf = s.mul(&kf);
+    let sn = sf.sin();
+    let ka = k(0.5);
+    let prod = sn.mul(&ka);
+    let kb = k(0.5);
+    prod.add(&kb)
 }
 
 /// Circle SDF: sqrt((x-cx)^2 + (y-cy)^2) - r.
-fn circle_sdf() -> (ExprArena, ExprId) {
-    let mut a = ExprArena::new();
-    let x = a.push_var(0);
-    let y = a.push_var(1);
-    let cx = a.push_const(0.3);
-    let cy = a.push_const(-0.2);
-    let dx = a.push_binary(OpKind::Sub, x, cx);
-    let dy = a.push_binary(OpKind::Sub, y, cy);
-    let dx2 = a.push_binary(OpKind::Mul, dx, dx);
-    let dy2 = a.push_binary(OpKind::Mul, dy, dy);
-    let sum = a.push_binary(OpKind::Add, dx2, dy2);
-    let dist = a.push_unary(OpKind::Sqrt, sum);
-    let r = a.push_const(0.5);
-    let out = a.push_binary(OpKind::Sub, dist, r);
-    (a, out)
+fn circle_sdf() -> Kernel {
+    let x = Kernel::x();
+    let y = Kernel::y();
+    let cx = k(0.3);
+    let cy = k(-0.2);
+    let dx = x.sub(&cx);
+    let dy = y.sub(&cy);
+    let dx2 = dx.mul(&dx);
+    let dy2 = dy.mul(&dy);
+    let sum = dx2.add(&dy2);
+    let dist = sum.sqrt();
+    let r = k(0.5);
+    dist.sub(&r)
 }
 
 /// FMA-bait polynomial: a*x*x + b*x + c (Horner-able, fusion-able).
-fn poly() -> (ExprArena, ExprId) {
-    let mut a = ExprArena::new();
-    let x = a.push_var(0);
-    let ka = a.push_const(2.0);
-    let kb = a.push_const(-3.0);
-    let kc = a.push_const(1.0);
-    let xx = a.push_binary(OpKind::Mul, x, x);
-    let ax2 = a.push_binary(OpKind::Mul, ka, xx);
-    let bx = a.push_binary(OpKind::Mul, kb, x);
-    let s1 = a.push_binary(OpKind::Add, ax2, bx);
-    let out = a.push_binary(OpKind::Add, s1, kc);
-    (a, out)
+fn poly() -> Kernel {
+    let x = Kernel::x();
+    let ka = k(2.0);
+    let kb = k(-3.0);
+    let kc = k(1.0);
+    let xx = x.mul(&x);
+    let ax2 = ka.mul(&xx);
+    let bx = kb.mul(&x);
+    let s1 = ax2.add(&bx);
+    s1.add(&kc)
 }
 
 /// Redundancy bait: (x+y)*(x+y) + 2*(x+y) — CSE + distribution territory.
-fn redundant() -> (ExprArena, ExprId) {
-    let mut a = ExprArena::new();
-    let x = a.push_var(0);
-    let y = a.push_var(1);
-    let s = a.push_binary(OpKind::Add, x, y);
-    let s2 = a.push_binary(OpKind::Mul, s, s);
-    let two = a.push_const(2.0);
-    let ts = a.push_binary(OpKind::Mul, two, s);
-    let out = a.push_binary(OpKind::Add, s2, ts);
-    (a, out)
+fn redundant() -> Kernel {
+    let x = Kernel::x();
+    let y = Kernel::y();
+    let s = x.add(&y);
+    let s2 = s.mul(&s);
+    let two = k(2.0);
+    let ts = two.mul(&s);
+    s2.add(&ts)
 }
 
 /// Division/sqrt bait: x / sqrt(x*x + y*y) (normalize — rsqrt rewrites).
-fn normalize() -> (ExprArena, ExprId) {
-    let mut a = ExprArena::new();
-    let x = a.push_var(0);
-    let y = a.push_var(1);
-    let xx = a.push_binary(OpKind::Mul, x, x);
-    let yy = a.push_binary(OpKind::Mul, y, y);
-    let d = a.push_binary(OpKind::Add, xx, yy);
-    let s = a.push_unary(OpKind::Sqrt, d);
-    let out = a.push_binary(OpKind::Div, x, s);
-    (a, out)
+fn normalize() -> Kernel {
+    let x = Kernel::x();
+    let y = Kernel::y();
+    let xx = x.mul(&x);
+    let yy = y.mul(&y);
+    let d = xx.add(&yy);
+    let s = d.sqrt();
+    x.div(&s)
 }
 
 /// Resolve any manifest kernel name — one of [`NAMED_KERNEL_NAMES`] or of
-/// [`SHADERTOY_KERNEL_NAMES`] — to its arena builder.
+/// [`SHADERTOY_KERNEL_NAMES`] — to its kernel.
 #[must_use]
-pub fn named_kernel(name: &str) -> Option<(ExprArena, ExprId)> {
+pub fn named_kernel(name: &str) -> Option<Kernel> {
     match name {
         "swirl" => Some(swirl()),
         "circle_sdf" => Some(circle_sdf()),
@@ -1064,11 +905,11 @@ pub fn named_kernel(name: &str) -> Option<(ExprArena, ExprId)> {
     }
 }
 
-/// Resolve a name from [`SHADERTOY_KERNEL_NAMES`] to its arena builder.
+/// Resolve a name from [`SHADERTOY_KERNEL_NAMES`] to its kernel.
 /// [`named_kernel`] falls back to this for any name outside the five
 /// original production kernels.
 #[must_use]
-pub fn named_shadertoy_kernel(name: &str) -> Option<(ExprArena, ExprId)> {
+pub fn named_shadertoy_kernel(name: &str) -> Option<Kernel> {
     match name {
         "cosine_palette" => Some(cosine_palette()),
         "smooth_min_scene" => Some(smooth_min_scene()),
@@ -1137,7 +978,8 @@ mod tests {
         // combinatorially (a fully-unrolled-tree count) on exactly this
         // pattern without describing anything real about compiled cost.
         for name in SHADERTOY_KERNEL_NAMES {
-            let (arena, _root) = named_shadertoy_kernel(name).expect("known kernel");
+            let kernel = named_shadertoy_kernel(name).expect("known kernel");
+            let (arena, _) = kernel.parts();
             let n = arena.len();
             assert!(
                 (15..=400).contains(&n),
