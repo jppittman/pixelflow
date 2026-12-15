@@ -1,7 +1,7 @@
 //! Scenes for tests that care about which port fired, not what is drawn.
 
 use pixelflow_core::Kernel;
-use pixelflow_graphics::render::scene::{compile_platform_packed, Scene};
+use pixelflow_graphics::render::scene::{Scene, compile_platform_packed};
 use pixelflow_graphics::scene3d::Rgba;
 
 /// A solid opaque colour as a packed program over a `frame[0] × frame[1]`

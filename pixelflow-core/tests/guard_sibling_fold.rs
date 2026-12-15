@@ -167,7 +167,7 @@ fn a_guard_keeps_a_fold_a_sibling_fold_reads_mask_true_on_the_left() {
     let w = w_of_x();
     let k = x()
         .lt(&c(THRESHOLD))
-        .select(&heavy_of(&w), &c(0.0))
+        .select(heavy_of(&w), c(0.0))
         .add(&sibling_of(&w));
     check("mask true on the left", &k, |x, _| {
         let w = w_ref(x);
@@ -184,7 +184,7 @@ fn a_guard_keeps_a_fold_a_sibling_fold_reads_mask_true_on_the_right() {
     let w = w_of_x();
     let k = x()
         .ge(&c(THRESHOLD))
-        .select(&heavy_of(&w), &c(0.0))
+        .select(heavy_of(&w), c(0.0))
         .add(&sibling_of(&w));
     check("mask true on the right", &k, |x, _| {
         let w = w_ref(x);
@@ -200,7 +200,7 @@ fn a_guard_keeps_a_fold_a_sibling_fold_reads_heavy_false_arm() {
     let w = w_of_x();
     let k = x()
         .lt(&c(THRESHOLD))
-        .select(&c(0.0), &heavy_of(&w))
+        .select(c(0.0), heavy_of(&w))
         .add(&sibling_of(&w));
     check("heavy false arm", &k, |x, _| {
         let w = w_ref(x);
@@ -213,7 +213,7 @@ fn a_guard_keeps_a_fold_a_sibling_fold_reads_heavy_false_arm() {
 #[test]
 fn a_guard_keeps_a_fold_a_sibling_fold_reads_sibling_first() {
     let w = w_of_x();
-    let k = sibling_of(&w).add(&x().lt(&c(THRESHOLD)).select(&heavy_of(&w), &c(0.0)));
+    let k = sibling_of(&w).add(&x().lt(&c(THRESHOLD)).select(heavy_of(&w), c(0.0)));
     check("sibling first", &k, |x, _| {
         let w = w_ref(x);
         let arm = if x < THRESHOLD { heavy_ref(w, x) } else { 0.0 };
@@ -230,7 +230,7 @@ fn a_guard_keeps_a_fold_a_sibling_fold_reads_sibling_first() {
 #[test]
 fn clustering_keeps_a_folds_input_ahead_of_the_fold() {
     let w = w_of_x_plus_y();
-    let k = x().lt(&c(THRESHOLD)).select(&heavy_of(&w), &c(0.0));
+    let k = x().lt(&c(THRESHOLD)).select(heavy_of(&w), c(0.0));
     check("fold input moved after the fold", &k, |x, y| {
         if x < THRESHOLD {
             heavy_ref(w_ref(x + y), x)
@@ -252,7 +252,7 @@ fn a_guard_keeps_a_fold_a_sibling_fold_reads_in_a_remainder_batch() {
     let w = w_of_x();
     let k = x()
         .lt(&c(THRESHOLD))
-        .select(&heavy_of(&w), &c(0.0))
+        .select(heavy_of(&w), c(0.0))
         .add(&sibling_of(&w));
     check_at("remainder batch", RAGGED_WIDTH, &k, |x, _| {
         let w = w_ref(x);
@@ -277,7 +277,7 @@ fn a_guard_keeps_a_fold_a_nested_fold_reads() {
         let e = Kernel::sum_over(NESTED_TRIPS, |m| w.sub(&m.mul(&c(INNER_STEP))).sub(k).abs());
         e.sub(&k.mul(&c(D_STEP))).abs()
     });
-    let k = x().lt(&c(THRESHOLD)).select(&heavy_of(&w), &c(0.0)).add(&d);
+    let k = x().lt(&c(THRESHOLD)).select(heavy_of(&w), c(0.0)).add(&d);
     check("nested reader", &k, |x, _| {
         let w = w_ref(x);
         let d: f64 = (0..NESTED_TRIPS)
@@ -304,7 +304,7 @@ fn clustering_keeps_a_nested_folds_input_ahead_of_the_fold() {
         let e = Kernel::sum_over(NESTED_TRIPS, |m| s.sub(m).sub(&j.mul(&c(INNER_STEP))).abs());
         e.sub(&j.mul(&c(W_STEP))).abs()
     });
-    let k = x().lt(&c(THRESHOLD)).select(&heavy_of(&w), &c(0.0));
+    let k = x().lt(&c(THRESHOLD)).select(heavy_of(&w), c(0.0));
     check("nested input", &k, |x, y| {
         let w: f64 = (0..NESTED_TRIPS)
             .map(f64::from)
@@ -336,7 +336,7 @@ fn a_guard_keeps_a_fold_the_mask_fold_reads() {
     let mask = Kernel::any_over(MASK_TRIPS, |j| {
         w.gt(&j.mul(&c(MASK_STEP)).add(&c(MASK_BASE)))
     });
-    let k = mask.select(&heavy_of(&w), &c(0.0));
+    let k = mask.select(heavy_of(&w), c(0.0));
     check("mask fold", &k, |x, _| {
         let w = w_ref(x);
         let any = (0..MASK_TRIPS).any(|j| w > MASK_STEP * f64::from(j) + MASK_BASE);
@@ -352,7 +352,7 @@ fn a_guard_keeps_a_fold_the_other_arm_reads() {
     let cos = x().mul(&c(PHASE)).cos();
     let k = x()
         .lt(&c(THRESHOLD))
-        .select(&heavy_of(&w), &sibling_of(&w).mul(&cos));
+        .select(heavy_of(&w), sibling_of(&w).mul(&cos));
     check("other arm", &k, |x, _| {
         let w = w_ref(x);
         if x < THRESHOLD {
@@ -379,7 +379,7 @@ fn a_guard_in_a_folds_body_keeps_a_fold_a_sibling_fold_reads() {
         let v = Kernel::sum_over(INNER_TRIPS, |m| xj.sub(&m.mul(&c(W_STEP))).abs());
         let u = Kernel::sum_over(INNER_TRIPS, |k| v.sub(&k.mul(&c(D_STEP))).abs());
         xj.lt(&c(THRESHOLD))
-            .select(&v.mul(&xj.mul(&c(PHASE)).sin()), &c(0.0))
+            .select(v.mul(&xj.mul(&c(PHASE)).sin()), c(0.0))
             .add(&u)
     });
     check("guard in a fold's body", &k, |x, _| {
@@ -438,7 +438,7 @@ fn control_an_arm_that_owns_nothing() {
     let w = w_of_x_plus_y();
     let k = x()
         .lt(&c(THRESHOLD))
-        .select(&w, &c(0.0))
+        .select(&w, c(0.0))
         .add(&sibling_of(&w));
     check("arm owning nothing", &k, |x, y| {
         let w = w_ref(x + y);
@@ -456,7 +456,7 @@ fn control_an_arm_that_owns_nothing() {
 fn control_a_sibling_reading_through_a_parked_value() {
     let w = w_of_x();
     let d = Kernel::sum_over(TRIPS, |k| w.add(&Kernel::y()).sub(&k.mul(&c(D_STEP))).abs());
-    let k = x().lt(&c(THRESHOLD)).select(&heavy_of(&w), &c(0.0)).add(&d);
+    let k = x().lt(&c(THRESHOLD)).select(heavy_of(&w), c(0.0)).add(&d);
     check("sibling through a parked value", &k, |x, y| {
         let w = w_ref(x);
         let arm = if x < THRESHOLD { heavy_ref(w, x) } else { 0.0 };

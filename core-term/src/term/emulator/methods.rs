@@ -6,9 +6,9 @@ use super::TerminalEmulator; // Bring the struct into scope from the parent modu
 use crate::{
     glyph::Attributes,
     term::{
+        DEFAULT_TAB_INTERVAL,
         modes::{DecPrivateModes, EraseMode},
         screen::{ScrollHistory, TabClearMode},
-        DEFAULT_TAB_INTERVAL,
     },
 };
 

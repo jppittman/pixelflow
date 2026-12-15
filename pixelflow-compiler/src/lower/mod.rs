@@ -99,7 +99,7 @@ use syn::Ident;
 pub(crate) use site::Expansion;
 #[cfg(test)]
 pub(crate) use site::Lowered;
-pub(crate) use walk::lower_entry;
+pub(crate) use walk::{lower_entry, lower_with};
 
 /// One bound as lowering knows it: a literal or a term read per call or trip.
 pub(crate) enum FoldBound<T> {
@@ -120,6 +120,12 @@ pub(crate) trait Site {
     /// What a kernel-typed parameter is bound to here.
     type Argument: Clone;
 
+    /// Lift a literal into a library field at expression construction.
+    fn field_literal(
+        &mut self,
+        ty: &Ident,
+        lit: &crate::ast::LiteralExpr,
+    ) -> syn::Result<Self::Term>;
     /// The literal `value`.
     fn constant(&mut self, value: f32) -> Self::Term;
     /// The coordinate `axis`.

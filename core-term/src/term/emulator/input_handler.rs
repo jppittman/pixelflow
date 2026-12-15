@@ -1,11 +1,11 @@
 // src/term/emulator/input_handler.rs
 
-use super::{key_translator, FocusState, TerminalEmulator};
+use super::{FocusState, TerminalEmulator, key_translator};
 use crate::term::{
+    ControlEvent, MIN_GRID_DIMENSION,
     action::{EmulatorAction, Selection, UserInputAction},
     layout::Zoom,
     snapshot::{Point, SelectionMode},
-    ControlEvent, MIN_GRID_DIMENSION,
 };
 use log::{debug, trace};
 
@@ -96,10 +96,7 @@ fn fit_to_window(emulator: &mut TerminalEmulator, width_px: u16, height_px: u16)
     let rows = rows.max(MIN_GRID_DIMENSION);
     trace!(
         "TerminalEmulator: fitting {}x{} cells to {}x{} logical px",
-        cols,
-        rows,
-        width_px,
-        height_px
+        cols, rows, width_px, height_px
     );
     emulator.resize(cols, rows);
     EmulatorAction::ResizePty {
@@ -183,13 +180,13 @@ fn handle_extend_selection(
 }
 
 fn handle_initiate_copy(emulator: &mut TerminalEmulator) -> Option<EmulatorAction> {
-    if let Some(text) = emulator.get_selected_text() {
-        if !text.is_empty() {
-            return Some(EmulatorAction::Copy {
-                selection: Selection::Clipboard,
-                text,
-            });
-        }
+    if let Some(text) = emulator.get_selected_text()
+        && !text.is_empty()
+    {
+        return Some(EmulatorAction::Copy {
+            selection: Selection::Clipboard,
+            text,
+        });
     }
     debug!("UserInputAction: InitiateCopy called but no text selected or selection empty.");
     None
@@ -242,8 +239,8 @@ pub(super) fn process_control_event(
 mod tests {
     use super::*;
     use crate::ansi::commands::AnsiCommand;
-    use crate::term::emulator::TerminalEmulator;
     use crate::term::EmulatorInput;
+    use crate::term::emulator::TerminalEmulator;
 
     fn create_test_emu_for_input() -> TerminalEmulator {
         TerminalEmulator::new(80, 24)

@@ -41,7 +41,7 @@ fn y_times_10() -> Kernel {
 
 #[test]
 fn frame_coord_generation() {
-    let lattice = Lattice { extent: [4, 3] };
+    let lattice = Lattice::new([4, 3]);
 
     assert_eq!(lattice.len(), 12);
     assert!(!lattice.is_empty());
@@ -613,7 +613,7 @@ mod uniforms {
             .abs()
             .lt(&Kernel::constant(0.5));
         let background = Kernel::y().mul(&Kernel::constant(0.25)).add(&Kernel::x());
-        let k = under.select(&Kernel::constant(-1.0), &background);
+        let k = under.select(Kernel::constant(-1.0), &background);
         let (w, h) = (9usize, 3usize);
         let lattice = Lattice::frame(w, h);
         let program = Manifold::compile(&k, lattice.extent);
@@ -651,7 +651,7 @@ mod uniforms {
     fn binding_follows_the_link_and_the_block_follows_the_buffers() {
         let (a, b) = (BufferIdentity::mint(), BufferIdentity::mint());
         let read =
-            |id| DiscreteManifold::kernel_for(id, 4, 1).at(&Kernel::x(), &Kernel::constant(0.0));
+            |id| DiscreteManifold::kernel_for(id, 4, 1).at(Kernel::x(), Kernel::constant(0.0));
         let scale = Uniform::new(10.0);
         // `b` is declared first (the receiver's arena) and read second.
         let k = read(b).add(&read(a).mul(&scale.kernel()));
@@ -685,7 +685,7 @@ mod uniforms_link_and_oracle {
         let (cx, phase) = (Uniform::new(1.0), Uniform::new(0.0));
         // Reads X and cx only; Y is warped by `phase` and never read.
         let circle = Kernel::x().sub(&cx.kernel()).abs();
-        let moving = circle.at(&Kernel::x(), &phase.kernel());
+        let moving = circle.at(Kernel::x(), phase.kernel());
         assert_eq!(
             moving.parts().0.uniforms().len(),
             2,
@@ -705,5 +705,60 @@ mod uniforms_link_and_oracle {
         block.set(cx, 2.0).expect("cx is read");
         let plane = Lattice::frame(4, 1).collapse(&program.bind(&[]).with_uniforms(&block));
         assert_eq!(plane.buffer(), &[2.0, 1.0, 0.0, 1.0]);
+    }
+}
+
+#[test]
+fn traversal_across_a_large_column_and_a_partial_batch() {
+    let width = (1 << 16) + parallelism() + 1;
+    let domain = Lattice::frame(width, 2).on(Cpu);
+    let field = Kernel::x().add(&Kernel::y().mul(&Kernel::constant(width as f32)));
+    let samples = domain.bake(&field);
+    for (index, &sample) in samples.buffer().iter().enumerate() {
+        assert_eq!(sample, index as f32);
+    }
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+mod metal_tests {
+    use super::*;
+    #[test]
+    fn backend_is_chosen_only_when_the_composed_field_is_demanded() {
+        let field = x_plus_y().mul(&Kernel::x());
+        for domain in [Lattice::frame(37, 11), Lattice::frame(0, 4)] {
+            let cpu = domain.bake(&field);
+            let metal = domain.on(Metal);
+            assert_eq!(metal.extent, domain.extent);
+            let result = metal.bake(&field).expect("Metal lattice bake");
+            assert_eq!(result.buffer(), cpu.buffer());
+        }
+    }
+}
+
+#[test]
+fn shared_shading_respects_overlaps_mixed_batches_and_tail() {
+    let x = Kernel::x();
+    let shared = x.mul(&x);
+    let mask = |lo, hi| {
+        x.ge(&Kernel::constant(lo))
+            .and(&x.lt(&Kernel::constant(hi)))
+    };
+    let first = shared.add(&Kernel::constant(1.));
+    let second = shared.add(&Kernel::constant(2.));
+    let third = shared.add(&Kernel::constant(3.));
+    let field = mask(18., 27.).select(
+        first,
+        mask(23., 42.).select(second, mask(39., 52.).select(third, -1.)),
+    );
+    let grid = Lattice::frame(69, 1).bake(&field);
+    for (i, &value) in grid.buffer().iter().enumerate() {
+        let square = (i * i) as f32;
+        let expected = match i {
+            18..=26 => square + 1.,
+            27..=41 => square + 2.,
+            42..=51 => square + 3.,
+            _ => -1.,
+        };
+        assert_eq!(value, expected, "column {i}");
     }
 }

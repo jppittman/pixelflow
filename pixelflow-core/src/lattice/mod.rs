@@ -14,7 +14,7 @@
 //! with a different signature: it answers one value, not a domain to
 //! tabulate.
 //!
-//! There is one `Lattice` type, not one per shape. An axis with extent 1 is
+//! `Lattice<B>` selects a backend statically. The extent remains data. An axis with extent 1 is
 //! fixed; an axis with extent > 1 is a loop dimension. The constructors
 //! (`frame`, `index2`, `index`) are sugar for common shapes -- the shape is
 //! data, not a type. Extents only need to be static at JIT-compile time,
@@ -135,6 +135,22 @@ impl DiscreteManifold {
 // Lattice: a finite box domain over the two coordinate axes
 // ============================================================================
 
+/// The offset from a pixel index to its center on each axis.
+pub const PIXEL_CENTER: f32 = 0.5;
+
+/// Native CPU tabulation. The default keeps ordinary lattice construction allocation-free.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Cpu;
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod backend;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub mod materialize;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub use backend::LatticeBackend;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub use backend::Metal;
+
 /// A finite box domain over the two coordinate axes (X, Y): the indices
 /// `[0, extent[0]) × [0, extent[1])` and nothing else.
 ///
@@ -159,7 +175,8 @@ impl DiscreteManifold {
 /// four axes; Z and W left the same way, one stage earlier, because an axis
 /// that never varies is a [`Uniform`](pixelflow_ir::Uniform), not an axis.
 #[derive(Copy, Clone, Debug, PartialEq)]
-pub struct Lattice {
+pub struct Lattice<B = Cpu> {
+    backend: B,
     /// Samples per axis: `[x, y]`. Extent 1 = fixed axis.
     pub extent: [u32; AXES],
 }
@@ -168,29 +185,32 @@ pub struct Lattice {
 pub const AXES: usize = pixelflow_ir::arena::COORD_AXES;
 
 impl Lattice {
+    /// A CPU lattice with the given sample counts.
+    #[must_use]
+    pub const fn new(extent: [u32; AXES]) -> Self {
+        Self {
+            extent,
+            backend: Cpu,
+        }
+    }
+
     /// A 2D pixel frame: X varies per pixel, Y per scanline.
     #[must_use]
     pub fn frame(width: usize, height: usize) -> Self {
-        Self {
-            extent: [width as u32, height as u32],
-        }
+        Self::new([width as u32, height as u32])
     }
 
     /// A 1D index range `[0, len)` over X. Feature indices, not pixels.
     #[must_use]
     pub fn index(len: usize) -> Self {
-        Self {
-            extent: [len as u32, 1],
-        }
+        Self::new([len as u32, 1])
     }
 
     /// A 2D index range `[0, width) x [0, height)` over X and Y.
     /// Weight-matrix indices: X = input dim, Y = output dim.
     #[must_use]
     pub fn index2(width: usize, height: usize) -> Self {
-        Self {
-            extent: [width as u32, height as u32],
-        }
+        Self::new([width as u32, height as u32])
     }
 
     /// Collapse one row of `kernel`: X loops across `width`, Y is fixed at
@@ -240,6 +260,18 @@ impl Lattice {
             .bind(&[])
             .eval_at(x, y)
     }
+}
+
+impl<B> Lattice<B> {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))] // cfg-encapsulation: backend selection requires the native JIT trait
+    /// Select how this domain will be evaluated. No field is sampled here.
+    #[must_use]
+    pub fn on<T: LatticeBackend>(self, backend: T) -> Lattice<T> {
+        Lattice {
+            extent: self.extent,
+            backend,
+        }
+    }
 
     // ───────────────────── domain queries ──────────────────────
 
@@ -286,7 +318,8 @@ impl Lattice {
         let y = index / ex;
         (x as f32, y as f32)
     }
-
+}
+impl Lattice {
     // ─────────────────────── collapse ────────────────────────
 
     /// **Tabulate a bound manifold over this domain**: the one verb, and the
@@ -343,9 +376,9 @@ impl Lattice {
     /// `DiscreteManifold::kernel_for` alone (a shape with no data seeded
     /// yet) does not — compile such a kernel yourself and bind its memory.
     /// Also panics if compilation fails.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))] // cfg-encapsulation: CPU baking delegates to the native manifold compiler
     #[must_use]
-    pub fn bake(&self, kernel: &pixelflow_ir::Kernel) -> DiscreteManifold {
+    fn bake_cpu(&self, kernel: &pixelflow_ir::Kernel) -> DiscreteManifold {
         if self.is_empty() {
             // No samples, so no code: there is no lattice for the JIT to
             // specialize to, and `Manifold::compile` refuses the degenerate
@@ -353,7 +386,7 @@ impl Lattice {
             let [ex, ey] = self.extent.map(|e| e as usize);
             return DiscreteManifold::new(Vec::new(), ex, ey);
         }
-        self.collapse(&manifold::Manifold::compile(kernel, self.extent).bind(&[]))
+        self.collapse(&self.compile(kernel).bind(&[]))
     }
 }
 

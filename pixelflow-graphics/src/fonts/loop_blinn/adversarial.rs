@@ -310,7 +310,7 @@ fn c(v: f32) -> Kernel {
 
 /// `k` translated so the frame's first texel is `origin`'s pixel.
 fn placed(k: &Kernel, [ox, oy]: [&Kernel; 2]) -> Kernel {
-    k.at(&Kernel::x().add(ox), &Kernel::y().add(oy))
+    k.at(Kernel::x().add(ox), Kernel::y().add(oy))
 }
 
 /// Whether a node `is` names is reachable from `root`.
@@ -880,7 +880,7 @@ fn table_contours(name: &str, seed: u64, steps: Steps) {
     let id = BufferIdentity::mint();
     let table = DiscreteManifold::kernel_for(id, PIECE_ROW_COLS as u32, TABLE_ROWS as u32);
     let glyph = Kernel::sum_over(TABLE_ROWS as u32, |p| {
-        piece_term(&|k| table.at(&c(steps.read_as(k) as f32), p))
+        piece_term(&|k| table.at(c(steps.read_as(k) as f32), p))
     });
     let origin = [Uniform::new(0.0), Uniform::new(0.0)];
     let kernel = placed(&glyph, [&origin[0].kernel(), &origin[1].kernel()]);
