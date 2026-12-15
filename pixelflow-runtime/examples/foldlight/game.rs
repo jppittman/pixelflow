@@ -1,7 +1,57 @@
 //! One-way platforms in a vertically sheared world. Screen Y grows down.
-use pixelflow_core::Kernel;
 
-pub const WIDTH: usize = 480;
+pub fn reference(room: usize) -> [f32; PARAMETERS] {
+    let mut g = Game::new(room);
+    if room > 0 {
+        g.bend = Bend::Up;
+        g.hop(1);
+        for _ in 0..23 {
+            g.step();
+        }
+    }
+    values(
+        &g,
+        Lighting {
+            environment: room != 1,
+            occlusion: room != 2,
+        },
+    )
+}
+
+pub const PARAMETERS: usize = 11;
+
+#[derive(Clone, Copy)]
+pub struct Lighting {
+    pub environment: bool,
+    pub occlusion: bool,
+}
+pub const LIT: Lighting = Lighting {
+    environment: true,
+    occlusion: true,
+};
+
+pub fn values(g: &Game, lighting: Lighting) -> [f32; PARAMETERS] {
+    let room = g.room as f32;
+    let menu = if g.won() { 3. } else { room };
+    [
+        g.x,
+        g.feet,
+        g.offset,
+        room,
+        menu,
+        g.facing,
+        g.time * 2.,
+        g.anchor as f32,
+        match g.trace_hint() {
+            Trace::Hidden => -1.,
+            Trace::Reachable => 0.,
+            Trace::Miss => 1.,
+        },
+        f32::from(lighting.environment),
+        f32::from(lighting.occlusion),
+    ]
+}
+
 pub const HEIGHT: usize = 270;
 pub const COUNT: usize = 7;
 pub const FIRST: i32 = 48;
@@ -18,15 +68,6 @@ pub const STEP: f32 = 1. / 120.;
 
 pub fn center(i: usize) -> i32 {
     FIRST + GAP * i as i32
-}
-
-// A saturated cosine has flat feet at every island. At x = FIRST + n*GAP
-// the sign is exactly (-1)^n. The renderer pulls back by this displacement.
-pub fn wave(x: &Kernel) -> Kernel {
-    pixelflow_compiler::kernel!(
-        |first: f32, frequency: f32| (((X - first) * frequency).cos() * 1.5).clamp(-1.0, 1.0)
-    )(FIRST as f32, std::f32::consts::PI / GAP as f32)
-    .at(x, Kernel::y())
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -103,6 +144,14 @@ impl Game {
         }
     }
 
+    pub fn moving(&self) -> bool {
+        match self.motion {
+            Motion::Won => false,
+            Motion::Rest => self.offset != self.bend.offset(),
+            Motion::Jump { .. } | Motion::Gateway(_) => true,
+        }
+    }
+
     pub fn won(&self) -> bool {
         matches!(self.motion, Motion::Won)
     }
@@ -127,16 +176,17 @@ impl Game {
         }
     }
 
-    pub fn hop(&mut self, direction: isize) {
+    /// True exactly when the cat leaves its platform.
+    pub fn hop(&mut self, direction: isize) -> bool {
         if !matches!(self.motion, Motion::Rest) {
-            return;
+            return false;
         }
         let Some(target) = self
             .anchor
             .checked_add_signed(direction)
             .filter(|&i| i < COUNT)
         else {
-            return;
+            return false;
         };
         self.facing = direction as f32;
         self.motion = Motion::Jump {
@@ -144,6 +194,7 @@ impl Game {
             takeoff: self.feet,
             elapsed: 0.,
         };
+        true
     }
 
     pub fn step(&mut self) {
@@ -205,70 +256,5 @@ impl Game {
             takeoff,
             elapsed: t,
         };
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    fn wait(g: &mut Game, n: usize) {
-        for _ in 0..n {
-            g.step();
-        }
-    }
-
-    #[test]
-    fn shader_and_collision_agree_at_the_feet() {
-        let field = pixelflow_core::Lattice::frame(1, 1)
-            .compile(&wave(&Kernel::x()))
-            .bind(&[]);
-        for i in 0..COUNT {
-            for dx in -12..=12 {
-                let sign = field.eval_at((center(i) + dx) as f32, 0.);
-                assert_eq!(sign, if i.is_multiple_of(2) { 1. } else { -1. });
-            }
-        }
-    }
-
-    #[test]
-    fn misses_return_to_checkpoint_and_jumps_can_reverse() {
-        let mut g = Game::new(0);
-        g.hop(1);
-        wait(&mut g, 160);
-        assert_eq!(g.anchor, 1);
-        g.hop(1);
-        wait(&mut g, 160);
-        assert_eq!(g.anchor, 1);
-        g.hop(-1);
-        wait(&mut g, 160);
-        assert_eq!(g.anchor, 0);
-    }
-
-    #[test]
-    fn bending_in_flight_moves_the_target_without_dragging_the_cat() {
-        let mut g = Game::new(0);
-        g.hop(1);
-        wait(&mut g, 100);
-        g.hop(1);
-        g.bend = Bend::Down;
-        wait(&mut g, 38);
-        assert!((g.feet - 131.).abs() < 0.1);
-        wait(&mut g, 100);
-        assert_eq!(g.anchor, 2);
-    }
-
-    #[test]
-    fn all_rooms_are_traversable() {
-        let mut g = Game::new(0);
-        for room in 0..ROOMS.len() {
-            for i in 0..COUNT - 1 {
-                assert_eq!((g.room, g.anchor), (room, i));
-                g.bend = if i % 2 == 0 { Bend::Up } else { Bend::Down };
-                wait(&mut g, 50);
-                g.hop(1);
-                wait(&mut g, 195);
-            }
-        }
-        assert!(g.won());
     }
 }

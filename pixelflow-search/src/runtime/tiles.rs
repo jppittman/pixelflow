@@ -1,10 +1,11 @@
-//! Experimental extraction for rectangular pixel-center domains. One frozen
+//! Schedule extraction for rectangular pixel-center domains. One frozen
 //! problem supplies every inner lattice. Quotient identities hold only on
 //! that lattice and are never unioned into the common graph.
 
 mod applications;
-use super::{Frozen, Vocabulary, insert, runtime_optimizer};
+use super::{Frozen, Job, Run, runtime_optimizer, saturated_for};
 use crate::egraph::CostModel;
+pub(super) use applications::frame;
 pub use applications::{ApplicationPlan, applications};
 use pixelflow_ir::{
     ExprArena, ExprId, ExprNode, LatticeShape, Lit, OpKind,
@@ -21,10 +22,82 @@ pub struct TilePlan {
     pub root: ExprId,
     /// Inner lattice.
     pub tile: [u32; 2],
-    /// Source axis of each tile-index parameter in uniform slot order.
+    /// Source axis of each tile-index parameter. These slots precede caller uniforms.
     pub axes: Vec<usize>,
     /// Static latency prior summed over distinct scheduled operations.
     pub cost: u128,
+}
+
+// Fold binders and differentiation require the unit walk before
+// pointwise search can substitute any coordinates.
+fn pointwise(a: &ExprArena, root: ExprId) -> bool {
+    let (linked, r) = pixelflow_ir::passes::expand_refs_owned(a, root);
+    let (linked, _) = linked.compact(r);
+    linked.nodes().all(|(_, n)| {
+        !matches!(
+            n,
+            ExprNode::Reduce { .. } | ExprNode::Binary(OpKind::Dwrt, ..)
+        )
+    })
+}
+
+/// Backend pricing for a complete pixel domain. The frame is always legal.
+pub trait PixelCost {
+    /// Price the ordinary full-frame traversal.
+    fn frame_cost(&self, frame: &TilePlan) -> u128;
+    /// Return no price for tilings this backend cannot execute.
+    fn tile_cost(&self, tile: &TilePlan) -> Option<u128>;
+}
+
+/// Select a cheaper complete factorization of a pixel-center domain.
+/// No candidate is legal outside this domain. A tie keeps the row traversal.
+pub fn pixel_tile(
+    target: &impl PixelCost,
+    a: &ExprArena,
+    root: ExprId,
+    extent: [u32; 2],
+) -> Result<Option<TilePlan>, super::OptimizationError> {
+    if !extent.iter().all(|n| (1..=1 << 23).contains(n))
+        || !a
+            .nodes()
+            .any(|(_, n)| matches!(n, ExprNode::Unary(OpKind::Floor, _)))
+    {
+        return Ok(None);
+    }
+    if !pointwise(a, root) {
+        return Ok(None);
+    }
+    let plans = if a.names_a_kernel() {
+        let variance = compute_arena_variance(a);
+        let candidate = a.nodes().any(|(_, n)| {
+            let ExprNode::Apply(_, x, y) = n else {
+                return false;
+            };
+            [x, y]
+                .into_iter()
+                .any(|id| applications::partition(a, id, variance[id.0 as usize], extent).is_some())
+        });
+        if !candidate {
+            return Ok(None);
+        }
+        applications::search(a, root, extent, applications::partition)?
+            .into_iter()
+            .map(|c| c.plan)
+            .collect()
+    } else {
+        flat(a, root, extent)?
+    };
+    if plans.len() == 1 {
+        return Ok(None);
+    }
+    let frame_cost = target.frame_cost(&plans[0]);
+    Ok(plans
+        .into_iter()
+        .filter(|p| !p.axes.is_empty())
+        .filter_map(|p| Some((target.tile_cost(&p)?, p)))
+        .filter(|(cost, _)| *cost < frame_cost)
+        .min_by_key(|(cost, _)| *cost)
+        .map(|(_, plan)| plan))
 }
 
 /// Recognize floor(axis * scale). Verify every coordinate instead of
@@ -53,7 +126,13 @@ fn quotient(a: &ExprArena, id: ExprId, extent: [u32; 2]) -> Option<(usize, u32)>
         .then_some((axis, step))
 }
 
-fn lower(a: &ExprArena, root: ExprId, extent: [u32; 2], tile: [u32; 2]) -> TilePlan {
+fn lower(
+    a: &ExprArena,
+    root: ExprId,
+    extent: [u32; 2],
+    tile: [u32; 2],
+    inputs: &[UniformDecl],
+) -> TilePlan {
     let mut arena = ExprArena::new();
     let mut axes = Vec::new();
     let mut bindings = [None; 2];
@@ -74,6 +153,9 @@ fn lower(a: &ExprArena, root: ExprId, extent: [u32; 2], tile: [u32; 2]) -> TileP
             arena.push_uniform(slot)
         });
         cuts.push((id, index));
+    }
+    for &decl in inputs {
+        arena.declare_uniform(decl);
     }
     let root = arena.splice_replacing(a, root, &cuts);
     score(arena, root, extent, tile, axes)
@@ -107,7 +189,7 @@ fn score(
     }
 }
 
-/// Saturate one closed, uniform-free, pointwise expression. Extract the
+/// Saturate one flat pointwise expression. Extract the
 /// frame first, then each exact Cartesian factorization exposed by its
 /// coordinate quotients. First plan is the original row traversal.
 #[must_use]
@@ -117,28 +199,29 @@ pub fn discover(a: &ExprArena, root: ExprId, extent: [u32; 2]) -> Vec<TilePlan> 
         "pixel centers must be exact"
     );
     assert!(
-        a.uniforms().is_empty(),
-        "tile search expects static geometry"
-    );
-    assert!(
         a.nodes().all(|(_, n)| !matches!(
             n,
             ExprNode::Reduce { .. } | ExprNode::Ref { .. } | ExprNode::Apply(..)
         )),
         "requires a flat pointwise program"
     );
-    let mut optimizer = runtime_optimizer(LatticeShape::new(extent));
-    let mut graph = optimizer.egraph();
-    let class = insert(a, root, &mut graph, Vocabulary::Runtime).expect("tile search admission");
-    let stats = optimizer.saturate_term(&mut graph);
-    let frozen = Frozen::new(graph.into_graph().freeze(), class);
-    let problem = frozen.problem();
-    let extract = |tile| {
-        runtime_optimizer(LatticeShape::new(tile))
-            .extract_over(problem, stats.clone())
-            .to_arena_over(problem.egraph(), problem.root())
+    flat(a, root, extent).expect("flat tile search admission")
+}
+
+fn flat(
+    a: &ExprArena,
+    root: ExprId,
+    extent: [u32; 2],
+) -> Result<Vec<TilePlan>, super::OptimizationError> {
+    // Use the same frozen graph and slot remapping as ordinary extraction.
+    let job = Job {
+        arena: a,
+        root,
+        leaves: &std::collections::BTreeMap::new(),
+        alternatives: &[],
     };
-    let (frame, output) = extract(extent);
+    let extract = |tile| job.optimize(Run::new(LatticeShape::new(tile), saturated_for), None);
+    let (frame, output) = extract(extent)?;
     let mut widths = [vec![extent[0]], vec![extent[1]]];
     for (id, _) in frame.nodes() {
         if let Some((axis, step)) = quotient(&frame, id, extent)
@@ -147,18 +230,18 @@ pub fn discover(a: &ExprArena, root: ExprId, extent: [u32; 2]) -> Vec<TilePlan> 
             widths[axis].push(step);
         }
     }
-    let mut plans = vec![lower(&frame, output, extent, extent)];
+    let mut plans = vec![lower(&frame, output, extent, extent, a.uniforms())];
     for &w in &widths[0] {
         for &h in &widths[1] {
             let tile = [w, h];
             if tile == extent {
                 continue;
             }
-            let (body, result) = extract(tile);
-            plans.push(lower(&body, result, extent, tile));
+            let (body, result) = extract(tile)?;
+            plans.push(lower(&body, result, extent, tile, a.uniforms()));
         }
     }
-    plans
+    Ok(plans)
 }
 
 #[cfg(test)]
@@ -184,6 +267,24 @@ mod tests {
         assert_eq!(cell.axes.len(), 2);
         assert!(compute_arena_variance(&cell.arena)[cell.root.0 as usize].is_const());
         assert!(plans[0].axes.is_empty());
+    }
+
+    #[test]
+    fn caller_uniforms_follow_tile_indices_and_never_prove_a_period() {
+        use pixelflow_ir::{Kernel, Uniform};
+        let scale = Uniform::new(0.25).kernel();
+        let bias = Uniform::new(0.25).kernel();
+        let dynamic = Kernel::x().mul(&scale).floor();
+        let fixed = Kernel::y().mul(&Kernel::constant(0.5)).floor();
+        let field = bias.add(&fixed).add(&dynamic);
+        let (a, r) = field.parts();
+        let plans = applications(a, r, [16, 8]);
+        assert_eq!(plans.len(), 2);
+        for p in plans {
+            assert_eq!(p.calls, 0);
+            assert_eq!(p.plan.tile[0], 16);
+            assert_eq!(&p.plan.arena.uniforms()[p.plan.axes.len()..], a.uniforms());
+        }
     }
 
     #[test]

@@ -70,6 +70,26 @@ canonicalize each optimization unit
   It retains the frozen graph, candidates and dependency index. The lattice and
   extraction prices stay out of this key. Guided search can change the graph
   and needs its own identity before it can safely participate in that cache.
+- A [frame request](../pixelflow-runtime/src/display/messages.rs) ties
+  drawable geometry to its generation. The [window keeper](../pixelflow-runtime/src/display/window_keeper.rs)
+  waits for demand before allocating the latest pool. Applications can
+  defer size-dependent compilation until a frame is requested.
+- **Local.** [Audio](../pixelflow-runtime/src/audio.rs) pulls one-row
+  rectangles through the same [bound manifold](../pixelflow-core/src/lattice/manifold.rs)
+  traversal as graphics. Known region shapes can be compiled before demand.
+  An exact whole-sample [X period](../pixelflow-ir/src/kernel.rs) permits
+  integer wraparound. Small cycles become discrete manifolds whose kernels
+  use the same traversal as live fields.
+  An [audio window](../pixelflow-runtime/src/audio.rs) receives bound sounds
+  through an ordered SPSC port. Each device pull snapshots pending presentations
+  per window. The latest one establishes a new origin on the sample clock.
+  The zero field and an expired finite field both contribute silence. Multiple
+  windows can traverse one prepared field at independent offsets.
+  The [time domain](../pixelflow-runtime/src/audio/domain.rs) becomes a
+  half-open sample range at device preparation. Each pull clips to that
+  range before wrapping the kernel's phase. The [driver](../pixelflow-runtime/src/audio/management.rs)
+  can grant and retire reserved ports through the engine management lane.
+  A generation change invalidates both the last presentation and queued ones.
 - The [CPU JIT cache](../pixelflow-codegen/src/jit_cache.rs) includes extent
   and optimization boundaries. A resize can reuse saturation if the structure
   survives. Baking new constants or changing a buffer declaration can change
@@ -125,11 +145,19 @@ three experiments that can be evaluated independently.
    [SDF composition](../pixelflow-graphics/src/sdf.rs) to derive conservative
    bounds from the reach of fills, strokes and glows. These bounds supply
    ordinary guards. [Lighting](../pixelflow-graphics/src/lighting.rs) evaluates
-   low-order spherical harmonics and approximates visibility from local blockers.
+   low-order spherical harmonics for diffuse fill. Moonlight intersects
+   the cat's plane and samples the same silhouette used to paint it.
+   Contact darkening approximates ambient occlusion with distance to that
+   contour. See the [Foldlight measurements](results/2026-12-14-foldlight.md).
 2. The [lattice backend](../pixelflow-core/src/lattice/backend.rs) selects CPU
    or Metal. Both use the runtime optimizer. [Metal](../pixelflow-codegen/src/metal/mod.rs)
    emits a per-thread shader, with a separate pipeline and surface path.
-   Sharing extraction also means sharing its current CPU-oriented pricing.
+   Expression extraction shares a CPU-oriented prior. Each backend prices the resulting traversal candidates separately.
+   The local [Foldlight browser build](../pixelflow-runtime/examples/foldlight/web/README.md)
+   uses [web::pixels](../pixelflow-codegen/src/web/mod.rs) to link one packed field
+   and emit [WASM SIMD128](../pixelflow-codegen/src/emit/wasm.rs) and
+   [WGSL](../pixelflow-codegen/src/wgsl.rs) at build time. A browser host drives
+   the shared simulation and selects either target without rebuilding the scene.
 3. [Transducers](../actor-scheduler/src/mealy.rs) compose simulation and drawing.
    The [platform](../pixelflow-runtime/src/display/platform.rs) feeds refresh
    observations to [pacing policy](../pixelflow-runtime/src/vsync_actor.rs).
@@ -137,9 +165,24 @@ three experiments that can be evaluated independently.
    separates CPU wall time, Metal wall time and GPU execution. It measures
    neither presented frame rate nor energy consumption.
 
+The [browser scheduler adapter](../actor-scheduler-web/intent.md) drives the
+main actor from browser callbacks. Its [shared-memory probe](../actor-scheduler-web/examples/shared/mod.rs)
+launches the same `troupe!` topology machinery as native applications. Two
+dedicated workers exchange owned Rust buffers with each other and the main
+actor through SPSC mailboxes. The [browser host](../pixelflow-runtime/web/README.md) links a scene and optional cues through the [exporter](../pixelflow-runtime/src/platform/export.rs).
+The [WASI driver](../pixelflow-runtime/src/platform/web.rs) runs Foldlight through the same EngineTroupe, simulation, draw transducer,
+window keeper and coordinator. SIMD stripes use actor inboxes and the shared
+frame. The browser principal submits WebGPU commands. Both platforms skip
+unchanged scene bindings. An AudioWorklet pulls the shared Rust mixer at
+the device rate and evaluates finite effects and repeating music as SIMD fields.
+For unlimited cues the exporter extracts the first X cycle. The worklet
+[checks its sample count](../pixelflow-runtime/src/audio/backend/cycle.rs)
+at device startup and the existing mixer wraps integer offsets.
+Browser graphics still use build-time specializations at a fixed extent.
+
 ## Extracting alternative traversals
 
-**Experiment, 2026-12-14.** [Tile search](../pixelflow-search/src/runtime/tiles.rs)
+**CPU and Metal pixel lattices, 2026-12-14.** [Tile search](../pixelflow-search/src/runtime/tiles.rs)
 saturates a flat pointwise kernel once and freezes the extraction problem.
 The full-frame extraction suggests axis periods from `floor(axis * k)`.
 For a proposed period `d`, every pixel center along that axis must give
@@ -147,7 +190,7 @@ the exact bits of the integer quotient `i / d`, and `d` must divide the extent.
 This check rejects rounded reciprocals that drift across a boundary.
 
 Each candidate reuses that graph and runs ordinary extraction priced for its
-inner extent. Then the experiment substitutes the proved quotients with
+inner extent. Then search substitutes the proved quotients with
 outer tile indices, recomputes variance and ranks the resulting DAGs by
 latency prior times evaluation counts across all tiles. The common graph
 contains no tile-local equalities. The inner DP sees the smaller extent,
@@ -159,7 +202,7 @@ with `cargo test --release -p core-term --lib terminal_tile_search -- --ignored 
 The current version exercises application search as described below.
 It uses actual terminal cells and atlas data, verifies all 1,920,000 packed
 pixels per schedule against the shipping renderer, then rotates the order
-over 40 frames per schedule. Medians in milliseconds on the development Mac
+over 40 frames per schedule. Historical medians in milliseconds on the development Mac
 with a 200×60 terminal at 1× density were
 
 | Traversal | 1 worker | 12 workers | Placement of ten cell gathers |
@@ -174,39 +217,150 @@ The prior chose 10×16. Discovery and four extractions took 6.88 ms before
 native emission. The experimental driver divides the frame into equal
 worker bands, splitting tall tiles at band boundaries. Production uses
 dynamic stripe assignment. Both measurements exclude scene building and
-presentation. The experiment needs complete tiles, exact pixel centers and
-fixed inputs apart from buffers. The shipping renderer is unchanged.
+presentation. The experiment needs complete tiles and exact pixel centers. Caller
+uniforms remain dynamic. The proof never substitutes their defaults, and
+tile indices occupy a prefix of the uniform block. The shipping renderer at the time used the row kernel throughout.
 
 ### Inlining during extraction
 
-The [application experiment](../pixelflow-search/src/runtime/tiles/applications.rs)
-starts with a named, buffer-backed function for each cell channel. Its two
-arguments are logical coordinates. It checks the values of these arguments
-at pixel centers before choosing any algebra. It currently recognizes
-complete, equal-width runs whose values are the integer tile indices.
+In a standard build, [Kernel::at](../pixelflow-ir/src/kernel.rs) keeps
+nontrivial pointwise composition as an application by default. Identity
+warps and leaves simplify immediately. Open binders, folds, derivatives
+and builds without the store still use substitution. This applies to the
+Rust kernel combinator. Static macro lowering and Rust closures such as
+`KernelFn` can still produce a flat expression directly.
 
-For every application, the caller graph unions a reference to the closed
-composite with its expansion. This equality holds for every schedule. There
-is one caller saturation. Each schedule gets a private copy of the frozen
-graph with projected reference variance. Child kernels use the runtime's
-separate saturation cache. Within this search, a table keyed by child,
-tile and argument dependencies holds the selected body, its projected
-variance and its estimated work. The estimate charges for the arguments
-and the child. It can overcount shared argument work at decision time.
-Ranking the linked DAG counts shared nodes once.
+[Runtime extraction](../pixelflow-search/src/runtime/tiles/applications.rs)
+unions each named composite with its expansion before saturating the
+caller. Nested arguments can have their own alternatives. The child
+is separately optimized for the domain its arguments present. The caller
+prices the child and its arguments using projected variance and the latency
+prior. This can overcount argument work shared by several calls. A held
+application links to the selected body before emission. There is no
+machine call per pixel.
 
-Holding a reference postpones expansion until linking. It does not emit
-a machine call. The search currently accepts one level of two-coordinate
-applications with static geometry. Both alternatives consume graph space,
-even when a large child would be better left opaque. General N-ary calls,
-nested scheduling and a persistent cache of child prices remain open.
+Both backends request this choice for their supplied lattice through the
+[shared JIT](../pixelflow-codegen/src/jit_cache.rs). The JIT pairs a
+structural application key with the expanded graph for slot aliasing.
+Callers with alternatives use concrete identities in the saturation cache
+because their arguments can alias captured slots. Changing only the lattice
+shape reuses the saturation. The process-wide store retains named code.
+Automatic application names keep table payloads on the owning kernel.
 
-On the same terminal workload, extraction inlined all ten reads for the
-frame and 2000×16 strips, and retained all ten for 10×960 strips and 10×16
-cells. It picked cells. The measured search took 8.85 ms before native
-emission. Shipping versus cells took 14.77 versus 7.63 ms with one worker
-and 1.72 versus 1.19 ms with twelve. These timings compare traversals,
-not the incremental effect of inlining alone.
+### What reaches search from a game
+
+Run `cargo run --release -p pixelflow-pipeline --example shader_search`.
+The [probe](../pixelflow-pipeline/examples/shader_search.rs) compares
+ordinary extraction with eager substitution of the same inputs. At
+1920×1080 on the development Mac, medians for 15 rotated single-worker
+renders of the starting pose were
+
+| Field | Held / sites | Eager | Default | Differing pixels |
+|---|---:|---:|---:|---:|
+| Foldlight before baking | 3 / 138 | 64.618 ms | 64.555 ms | 58, max channel delta 1 |
+| Foldlight after baking | 0 / 119 | 19.219 ms | 19.229 ms | 0 |
+
+All three held applications were the sky's ridge function. Materialization
+discovers static fields on the linked graph, then restores applications
+whose inputs and bodies do not cross a selected plane. Psychedelic and
+the 17 scalar benchmarks had no surviving applications and produced
+identical CPU code. These measurements cover a single pose and exclude
+compilation, plane construction and presentation.
+
+### Shared search and target decisions
+
+The [CPU JIT cache](../pixelflow-codegen/src/jit_cache.rs) stores the
+row kernel and the result of searching for a cheaper pixel traversal.
+[BoundManifold](../pixelflow-core/src/lattice/manifold.rs) advertises the
+selected band height and runs complete aligned bands with global tile indices.
+It uses the row kernel for partial bands or arbitrary sample coordinates.
+
+Both packed pixel backends request the same proven alternatives through
+`Backend::schedule`. The compiler compares the full frame with each legal
+candidate using the target's `PixelCost`. A tie keeps the frame. The inner
+expression extractor still uses the shared latency prior.
+
+[Metal](../pixelflow-codegen/src/metal/mod.rs) can assign four consecutive
+rows of one column to a thread when a proven Y partition has a height
+divisible by four. Adjacent lanes write adjacent columns. Tile indices
+come from the thread's global origin. The unrolled loop exposes reuse to
+the Metal compiler within the thread. There is no inter-thread sharing.
+Pricing counts Y-invariant expressions once per run and other expressions
+four times. This estimate omits register pressure and occupancy. An initial
+policy accepting X-only strips selected 48×1080 on unbaked Foldlight and
+regressed from 694 to 925 µs GPU time. A column partition alone proves
+no additional reuse across rows, so the vertical lowering requires Y.
+
+### Metal schedule measurements
+
+On a static 2000×960 terminal snapshot, both targets chose 10×16. Median
+Metal GPU time fell from 303.75 to 116.75 µs and synchronous wall time
+from 515.04 to 324.83 µs. Tables were resident. This excludes construction,
+upload, compilation and presentation. The terminal application's normal
+renderer remains CPU. The packed Metal plane and BGRA surface share the
+lowering. The comparison measures the plane.
+
+The benchmark checks all packed pixels before timing 40 alternating pairs
+after four warmups. At 1920×1080 both Foldlight variants, psychedelic and
+17 scalar kernels kept the frame. The scalar probes pack clamped absolute
+values into one byte. Each comparison uses fixed inputs.
+
+```sh
+cargo test --release -p core-term --features metal-schedule-bench --lib terminal_tile_search -- --ignored --nocapture
+cargo run --release -p pixelflow-pipeline --features metal-schedule-bench --example shader_search
+```
+
+### Other candidate traversals
+
+Search tests complete pixel-center partitions. For unbaked Foldlight it
+considered a 48-pixel strip and preferred the full frame. The separate
+outlining probe recovers six table functions of two floor expressions,
+checking that linking reconstructs the input first. Only that variant
+exposed 80- and 64-pixel strips. The shader passes an already linearized
+index to its samplers, so retaining source calls alone misses these cuts.
+
+The [terminal probe](../core-term/src/terminal_app/tile_bench.rs) now
+uses the ordinary specialized channel builder. Of eleven calls it kept
+zero for the frame and ten for 10×16 cells. The winning traversal moves ten cell
+gathers outside the pixel loops and leaves four atlas gathers inside.
+All schedules agreed on every packed pixel at one and twelve workers.
+
+| CPU render median, 2000×960 | 1 worker | 12 workers |
+|---|---:|---:|
+| Ordinary renderer before automatic scheduling (earlier run) | 14.77 ms | 1.91 ms |
+| Ordinary renderer with automatic scheduling | 7.60 ms | 1.09 ms |
+| Forced 10×16, equal worker bands (same run) | 7.52 ms | 1.34 ms |
+
+The ordinary renderer assigns bands dynamically. The timings exclude
+compilation, scene construction and presentation. The full comparison
+driver remains available to inspect rejected schedules.
+
+Flat search still discovers periods from one extracted spelling,
+so a fused multiply-add can hide a quotient. Keep schedule-specific proofs
+local to the selected domain. A target must price the traversal and
+implement its launch and bindings before it can use a tiled answer.
+
+### Deferred compiler work
+
+1. **Backend legalization.** Keep reference expansion and differentiation
+   shared. Let a target policy preserve semantic sin and cos for native
+   MSL emission. Keep CPU expansion, audit other transcendentals including
+   atan2 separately, and guard value bounds last. Inspect emitted source
+   and verify numerical tolerance before comparing timings.
+2. **FactorDemand during extraction.** Offer
+   `(A | B).select(A.select(p, q), r)` alongside
+   `A.select(p, B.select(q, r))` in a bounded search. Preserve first-match
+   priority. Exclude unsafe reads and expensive loops in speculative B.
+   Check visibility relative to reference expansion and differentiation.
+   Price extra predicates and saved shared work per target. Retain the
+   [CPU pass](../pixelflow-codegen/src/program/demand.rs) as the regression
+   baseline and remove its mandatory rewrite when extraction takes over.
+3. **Shared demand and ownership.** Find the least enclosing safe region of
+   uses in the selected DAG. Let Metal reuse values within that guard
+   across cloned arm scopes. Keep placement, duplication and branch costs
+   local to each target. Compare each change separately on the same
+   Foldlight trace, recording source duplication, CPU, GPU and wall time
+   and checking pixel parity.
 
 ## Three different jobs for learning
 

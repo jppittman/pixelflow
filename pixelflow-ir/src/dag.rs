@@ -846,7 +846,7 @@ mod tests {
         let mut sc = g.scratch();
         let mut sizes = g.side_table(0usize);
 
-        let g = Box::new(g); // moves the Dag; its address changes
+        let g = alloc::boxed::Box::new(g); // moves the Dag; its address changes
 
         assert_eq!(g.entry().descendants_in(&mut sc).count(), 4);
         for n in g.iter() {

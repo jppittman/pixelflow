@@ -1,6 +1,15 @@
 # PixelFlow documentation
 
-Start with the [PixelFlow master plan](MASTER_PLAN.md) to follow a shader through the compiler and runtime, see which pieces are experimental, and understand the research direction. Linear tracks open work and priorities.
+## Where to start
+
+- [Play Foldlight](../README.md#play-foldlight) or [try a windowless example](../pixelflow-core/examples/lattice_eval.rs).
+- [Write a kernel](../pixelflow-compiler/README.md), [sample it on a lattice](../pixelflow-core/README.md), then [compose a scene](../pixelflow-graphics/README.md).
+- [Run an application](../pixelflow-runtime/README.md), [render sound](../pixelflow-runtime/README.md#audio) or [compose transducers](../actor-scheduler/README.md).
+- [Reproduce the Foldlight measurements](results/2026-12-14-foldlight.md) or [explore the optimizer](../pixelflow-search/README.md).
+
+## Architecture and design records
+
+Follow a shader through the compiler and runtime in the [PixelFlow master plan](MASTER_PLAN.md). It distinguishes production behavior, local experiments and open research questions. The dated records below describe decisions made at the time. Read the crate guides first for the current API.
 
 - **[`DENOTATION.md`](DENOTATION.md)** — what every object *means*: the type grammar, the laws, what is not a concept. Where any other document disagrees with it, the other document is history.
 - **Each module's `intent.md`**, beside its `mod.rs` (or `Cargo.toml` for a crate) — what that module owns, never does, and is behind on, in its own words (`process/2026-10-15-intent-lives-with-the-module.md`). The ontology (`.claude/skills/ontology/`) says per term what the code treats it as and cites both.
@@ -58,8 +67,8 @@ A live document is one that still decides something. Its status is one of the te
 *drivers, the engine troupe, the scheduler.*
 
 - [`runtime/2026-09-03-wayland-driver.md`](runtime/2026-09-03-wayland-driver.md) — `Proposed`. Proposes a Wayland display driver on wayland-client with a staged DriverOut; phase 1 spike done, phases 2-5 unbuilt and undecided.
-- [`runtime/2026-12-11-zero-copy-presentation.md`](runtime/2026-12-11-zero-copy-presentation.md) — `Proposed`. The collapse writes into OS-readable memory (X11 MIT-SHM, macOS IOSurface) and presenting is one request; no presenter thread. Three stacked PRs, none built.
-- [`docs/runtime/actor-scheduler-mealy-transducer.md`](runtime/actor-scheduler-mealy-transducer.md) — `Plan of record`. Actor design of record: effects-as-return-values Mealy transducer; scheduler primitives (Credit, Transducer lanes, Host, ports!) are built, the pixelflow-runtime engine migration in §9 is still open.
+- [`runtime/2026-12-11-zero-copy-presentation.md`](runtime/2026-12-11-zero-copy-presentation.md) — `Proposed`. The original presentation proposal. See the [Linux](../pixelflow-runtime/src/platform/linux/intent.md) and [macOS](../pixelflow-runtime/src/platform/macos/intent.md) drivers for current MIT-SHM and IOSurface support.
+- [`docs/runtime/actor-scheduler-mealy-transducer.md`](runtime/actor-scheduler-mealy-transducer.md) — `Plan of record`. The original design for returning effects from Mealy transducers. The [scheduler guide](../actor-scheduler/README.md) covers the current separation between composition and priority lanes.
 - [`docs/runtime/pixelflow-runtime-engine-mesh-migration.md`](runtime/pixelflow-runtime-engine-mesh-migration.md) — `Plan of record`. Engine-to-mesh runtime plan: rollout steps 1-3 and most of 5 are in the tree, but EngineHandler, the driver/PlatformOps conversion and the Known-unsettled items remain open.
 
 ### How we work

@@ -42,6 +42,10 @@ impl EngineCore {
 
     fn step_app_data(&mut self, app_data: AppData, out: &mut EngineOut) {
         match app_data {
+            AppData::RenderFrame { target, scene } => {
+                out.driver_control = Some(DisplayControl::Pacing(VsyncCommand::ReturnToken));
+                out.coordinator = Some(CoordinatorData::SubmitFor(target.generation, scene));
+            }
             AppData::RenderSurface(scene) => {
                 log::debug!("Engine: Received RenderSurface from app");
                 // The app has provided its compute graph, so permit VSync to request another
@@ -58,10 +62,7 @@ impl EngineCore {
 
     fn step_driver_event(&mut self, event: DisplayEvent, out: &mut EngineOut) {
         match event {
-            // Both window-lifecycle events are pure relays: the driver has already built the
-            // buffer for the new geometry by the time this arrives, so there is nothing here to
-            // take delivery of, stamp, or retire. What is left is telling the app its size, and
-            // nudging the coordinator in case a buffer can now exist to draw into.
+            // Geometry is observable before a frame pool is needed.
             DisplayEvent::WindowCreated { surface } => {
                 log::debug!(
                     "Relaying WindowCreated: id={}, {}x{}, scale={}",
@@ -207,12 +208,14 @@ impl EngineCore {
             EngineData::FromApp(app_data) => self.step_app_data(app_data, &mut out),
             EngineData::FromDriver(event) => self.step_driver_event(event, &mut out),
             EngineData::VSync {
+                target,
                 timestamp,
                 target_timestamp,
                 refresh_interval,
             } => {
                 // The platform consumed a frame credit before issuing this request.
                 out.app = Some(EngineEvent::Data(EngineEventData::RequestFrame {
+                    target,
                     timestamp,
                     target_timestamp,
                     refresh_interval,
@@ -292,6 +295,7 @@ impl EngineCore {
                     cursor: icon,
                 });
             }
+            AppManagement::Audio(command) => out.driver_mgmt = Some(DisplayMgmt::Audio(command)),
             AppManagement::CreateWindow(descriptor) => {
                 // Engine assigns the window ID (for now, just use PRIMARY for single window)
                 let id = WindowId::PRIMARY;
@@ -367,6 +371,17 @@ mod tests {
         let mut core = EngineCore::new();
         let out = core
             .step(EngineInput::Event(EngineData::VSync {
+                target: crate::display::messages::FrameTarget {
+                    surface: crate::display::messages::Surface {
+                        id: crate::display::messages::WindowId::PRIMARY,
+                        width_px: 800,
+                        height_px: 600,
+                        frame_width: 800,
+                        frame_height: 600,
+                        scale: 1.,
+                    },
+                    generation: crate::display::messages::Generation::NONE.next(),
+                },
                 timestamp: Instant::now(),
                 target_timestamp: Instant::now(),
                 refresh_interval: Duration::from_millis(16),

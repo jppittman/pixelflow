@@ -77,6 +77,15 @@ fn binding_and_collapsing_allocate_nothing_per_frame() {
     }
     setting_a_sole_holders_block_allocates_nothing();
     rebinding_a_sole_holders_block_by_position_allocates_nothing();
+
+    let bound = Manifold::compile_regions(&Kernel::x(), [512, 1], [[257, 1]]).bind(&[]);
+    let mut block = [0.; 257];
+    let region = pixelflow_core::IndexRange::new(17, 0, 257, 1);
+    assert_eq!(
+        allocations_during(|| bound.collapse_rows(region.into(), &mut block, 257)),
+        0
+    );
+    assert_eq!(block[256], 273.);
 }
 
 /// Setting a value while no frame holds the previous ones writes in place:

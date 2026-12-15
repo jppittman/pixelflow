@@ -1,15 +1,15 @@
 # actor-scheduler
 
-`actor-scheduler` is a priority-aware actor runtime for workloads where control traffic must
-remain responsive while data traffic is busy. It provides two layers that share the same
-three-lane scheduling model:
+PixelFlow uses this crate to keep input responsive while frames are being
+rendered. Start with a [transducer](#composing-transducers) for state you
+want to step directly or compose with another machine. When you need a
+queue between steps, a `Node` supplies scheduling and delivery. A node
+can run on its own OS thread or share a [host](#hosting-several-nodes)
+with other nodes.
 
-1. Dedicated OS-thread actors backed by producer-sharded SPSC queues.
-2. Hosted Mealy transducers (“green actors”) that run one transition at a time inside an
-   ordinary actor.
-
-The runtime crate uses `std` plus the workspace `actor-scheduler-macros` proc-macro crate.
-Criterion is used by its benchmark targets.
+The crate also supports dedicated-thread `Actor` implementations with
+separate handlers for each lane and a hook for native event loops. Both
+scheduling paths use the same three priorities and bounded queues.
 
 ## Dedicated-thread scheduler
 
@@ -19,13 +19,15 @@ isolating a full shard to its producer.
 
 | Lane | Priority | Typical use |
 |---|---|---|
-| Control | Highest | Keystrokes, resize, close |
-| Management | Middle | Configuration and lifecycle |
+| Control | Highest | Resize, close |
+| Management | Middle | Key presses, configuration and lifecycle |
 | Data | Lowest | PTY bytes and frame data |
 
-One scheduling cycle visits Control, Management, Control again, then Data. Every visit is
-burst-limited: Control gets lower latency without being allowed to prevent Data from making
-forward progress.
+One scheduling cycle visits Control, Management, Control again, then Data.
+Burst limits give Data a turn under sustained Control traffic. The sender
+also sees backpressure. `ActorHandle::send` yields while a Data queue is
+full. Control and Management retry with backoff and can return
+`SendError::Timeout`. All three can return `SendError::Disconnected`.
 
 ```text
 producer A ── SPSC shards ──┐
@@ -61,23 +63,25 @@ impl Actor<u64, (), ()> for Counter {
         Ok(())
     }
 
-    fn park(&mut self, _status: SystemStatus) -> Result<ActorStatus, HandlerError> {
+    fn handle_os(&mut self, _status: SystemStatus) -> Result<ActorStatus, HandlerError> {
         Ok(ActorStatus::Idle)
     }
 }
 
-let (handle, mut scheduler) = ActorScheduler::<u64, (), ()>::new(100, 1024);
-
-std::thread::spawn(move || {
-    let mut counter = Counter(0);
-    let exit = scheduler.run(&mut counter);
-    assert!(!exit.is_failed(), "counter stopped: {exit}");
-});
-
-handle.send(Message::Data(1)).unwrap();
+fn main() {
+    let (handle, mut scheduler) = ActorScheduler::<u64, (), ()>::new(100, 1024);
+    let worker = std::thread::spawn(move || {
+        let mut counter = Counter(0);
+        scheduler.run(&mut counter);
+        counter.0
+    });
+    handle.send(Message::Data(1)).expect("deliver increment");
+    drop(handle);
+    assert_eq!(worker.join().expect("counter thread failed"), 1);
+}
 ```
 
-For multiple producers, register each one explicitly:
+To register multiple producers, add each one before building the scheduler.
 
 ```rust
 use actor_scheduler::ActorBuilder;
@@ -89,7 +93,7 @@ let scheduler = builder.build();
 ```
 
 `troupe!` builds statically declared actor groups on top of this layer. It creates the actor
-directory and dedicated SPSC handles at startup; it is not a dynamic actor registry.
+directory and dedicated SPSC handles at startup.
 
 ## Composing transducers
 
@@ -107,8 +111,10 @@ pub trait Transducer {
 `a.then(b)` moves each result of `a` directly into `b`. Both machines retain state.
 An error stops the step without rolling back earlier state changes. When `a` emits
 `Option<B::Input>`, use `a.then(b.on_some())` to leave `b` untouched on `None`.
-The [Foldlight example](../pixelflow-runtime/examples/foldlight.rs) uses this to
-advance gameplay on input events and draw only on frame requests.
+The [Foldlight example](../pixelflow-runtime/examples/foldlight.rs) uses
+`simulation.then(draw.on_some())`. Input updates the game. A frame
+request advances the simulation and emits a snapshot if the window has
+a nonzero drawable extent. Only snapshots reach the drawing step.
 
 ### Migrating a lane-based machine
 
@@ -155,10 +161,10 @@ ports! {
 `Topology` validates the static graph before it runs. A cycle made entirely of blocking edges
 is rejected. A self-continuation has a reserved slot and cannot block.
 
-## Host: green actors on the existing runtime
+## Hosting several nodes
 
-`Host` is an ordinary dedicated-thread `Actor` whose `handle_os` method sweeps owned `Node`s. There
-is no second thread pool or coroutine runtime:
+`Host` implements `Actor`. Its `handle_os` method polls each owned node
+once per sweep.
 
 ```text
 ActorScheduler on one OS thread
@@ -170,31 +176,30 @@ ActorScheduler on one OS thread
 ```
 
 The host owns a heterogeneous set of green actors. They do not migrate between threads and
-therefore do not need to be `Send`; sweep order is adoption order. Adopting a pipeline in
+therefore do not need to be `Send`. Sweep order is adoption order. Adopting a pipeline in
 topological order lets one host sweep carry a message through several local stages.
 
 External producers use `green_channel`/`GreenSender`, which first pushes the message and then
 wakes the host. A quiet host reports `Idle`, allowing its OS thread to sleep on the ordinary
 scheduler doorbell.
 
-Because a `Host` is itself an actor, a green actor may conceptually contain another host. That
-recursive placement is preserved as a deferred capability for future larger static systems.
-The current scope does not add dynamic spawning, migration, work stealing, or automatic
-hierarchical topology construction.
+`Host` also implements `Transducer<Input = RunSweep, Output = HostOut>`.
+`GreenThread` drives this form using a continuation to request another
+sweep after progress.
 
 The full design and its non-goals are recorded in
 [`docs/runtime/actor-scheduler-mealy-transducer.md`](../docs/runtime/actor-scheduler-mealy-transducer.md).
 
 ## Lifecycle and shutdown
 
-Green actors return `Exit` values when they halt. A host records those exits, but restart
-policy belongs to a supervisor rather than the host itself.
+A node reports `Step::Halted` when all input lanes have disconnected and
+their queues have drained. The host removes that node. A failed transition
+or disconnected output during a flush panics the scheduling thread.
 
-Dedicated-thread schedulers support:
-
-- `ShutdownMode::Immediate`
-- `ShutdownMode::DrainControl`
-- `ShutdownMode::DrainAll { timeout }`
+`ActorScheduler::run` returns `()` on normal termination. Dropping every
+producer and waker lets it drain buffered messages, as in the counter
+example. Sending `Message::Shutdown` sets a latch that takes precedence
+over queued work. The only shutdown mode is `ShutdownMode::Immediate`.
 
 ## Tuning and benchmarks
 
@@ -216,9 +221,8 @@ cargo bench -p actor-scheduler --bench bench_optimize
 - Register dedicated-thread producers during initialization.
 - Keep hosted topology static while a host is running.
 - Apply coalescing policy before a machine emits a value for delivery.
-- Keep transition handlers run-to-completion; suspension state belongs in the outbox.
-- Validate cyclic backpressure at topology construction rather than discovering deadlock at
-  runtime.
+- Run each transition to completion. Store pending delivery in the outbox.
+- Check for blocking cycles when constructing the topology.
 
 ## License
 
