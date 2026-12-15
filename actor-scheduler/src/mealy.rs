@@ -186,11 +186,18 @@ pub trait Wiring {
 ///
 /// The scheduler owns send policy — a caller names a *target* (a lane's [`SpscSender`], an
 /// [`ActorHandle`](crate::ActorHandle), a [`GreenSender`](crate::host::GreenSender)), never a
-/// policy — so this is one trait implemented for all three rather than three `send_port`-shaped
+/// policy — so this is one trait implemented for each transport rather than three `send_port`-shaped
 /// functions, one per target kind.
 pub trait PortTarget<T> {
     /// Try once. Hand the message back on refusal — the target was full or gone.
     fn try_deliver(&self, msg: T) -> Result<(), TrySendError<T>>;
+}
+
+impl<T> PortTarget<T> for std::sync::mpsc::Sender<T> {
+    fn try_deliver(&self, msg: T) -> Result<(), TrySendError<T>> {
+        self.send(msg)
+            .map_err(|err| TrySendError::Disconnected(err.0))
+    }
 }
 
 impl<T> PortTarget<T> for SpscSender<T> {

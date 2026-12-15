@@ -20,16 +20,16 @@ use actor_scheduler::host::{GreenThread, Host};
 use actor_scheduler::mealy::{Flush, send_port};
 use actor_scheduler::mealy::{Lanes, NoLane, Node, Transducer};
 use actor_scheduler::{
-    Actor, ActorBuilder, ActorHandle, ActorScheduler, ActorStatus, ActorTypes, GreenSender,
-    HandlerError, HandlerResult, Message, SchedulerParams, SendError, SystemStatus, TroupeActor,
-    green_channel,
+    Actor, ActorBuilder, ActorHandle, ActorStatus, ActorTypes, GreenSender, HandlerError,
+    HandlerResult, Message, SchedulerParams, SendError, SystemStatus, TroupeActor, green_channel,
 };
-use pixelflow_graphics::render::renderer::{RenderResponse, RendererActor, RendererHandle};
+use pixelflow_graphics::render::renderer::{RenderResponse, RendererActor};
 use std::convert::Infallible;
 use std::sync::Arc;
 #[cfg(test)]
 use std::time::Duration;
 
+mod launch;
 enum Registered {
     External(Arc<dyn Application + Send + Sync>),
     Inline(Box<crate::api::public::SceneApp>),
@@ -107,7 +107,7 @@ impl Actor<EngineData, EngineControl, AppManagement> for EngineHandler {
                 } = *bundle;
                 self.coordinator = Some(coordinator);
                 self.green_host = Some(host);
-                self.renderer_forwarder = Some(forwarder);
+                self.renderer_forwarder = forwarder;
                 return Ok(());
             }
             other => other,
@@ -154,91 +154,6 @@ impl Actor<EngineData, EngineControl, AppManagement> for EngineHandler {
     fn handle_os(&mut self, _status: SystemStatus) -> Result<ActorStatus, HandlerError> {
         // engine has no external channels which might be busy
         Ok(ActorStatus::Idle)
-    }
-}
-
-/// Bridges the renderer's response channel straight into the render coordinator's own green
-/// node — no engine round-trip (step 5c of the mesh migration doc).
-///
-/// [`RendererActor`] hands completed frames back over a bare `mpsc::Sender` so
-/// pixelflow-graphics stays decoupled from any particular consumer's message enum. This actor
-/// is the one place that channel meets the coordinator's management lane — `handle_os` blocking
-/// on `response_rx.recv()` *is* the actor, the same way `PtyReader::handle_os` blocking on
-/// `epoll_wait` is that actor's entire job.
-///
-/// The forward to `coordinator` uses [`GreenSender::send`], not the scheduler's port sender:
-/// this is a handler pushing into another actor's inbox, not a `Wiring::flush`, so the
-/// bounded-backoff-then-loud-timeout posture is the right one — `mealy::send_port` is reserved
-/// for flush (see its doc).
-///
-/// The scheduler only calls `handle_os` after the doorbell has woken at least once, so — same
-/// as `PtyReader` waiting for its first `Bind` — this actor needs one doorbell ring to start its
-/// loop; `spawn_renderer` rings it right after spawning the thread. Once `handle_os` returns
-/// `Busy` the scheduler keeps re-entering it without waiting on the doorbell again, so from then
-/// on the loop is self-sustaining.
-struct RasterizerForwarder {
-    response_rx:
-        std::sync::mpsc::Receiver<RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>>,
-    coordinator: GreenSender<RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>>,
-    /// Sends itself `Shutdown` once the renderer drops its sender, so the scheduler loop
-    /// (and the OS thread underneath it) actually exits instead of parking on an empty
-    /// doorbell forever. `Quit`/`AppManagement::Quit`/`CloseRequested` also send `Shutdown`
-    /// here directly; this is the fallback for whichever signal arrives second.
-    self_handle: Option<ActorHandle<Infallible, Infallible, Infallible>>,
-}
-
-impl ActorTypes for RasterizerForwarder {
-    type Data = Infallible;
-    type Control = Infallible;
-    type Management = Infallible;
-}
-
-impl Actor<Infallible, Infallible, Infallible> for RasterizerForwarder {
-    fn handle_data(&mut self, msg: Infallible) -> HandlerResult {
-        match msg {}
-    }
-
-    fn handle_control(&mut self, msg: Infallible) -> HandlerResult {
-        match msg {}
-    }
-
-    fn handle_management(&mut self, msg: Infallible) -> HandlerResult {
-        match msg {}
-    }
-
-    fn handle_os(&mut self, _status: SystemStatus) -> Result<ActorStatus, HandlerError> {
-        match self.response_rx.recv() {
-            Ok(response) => match self.coordinator.send(response) {
-                Ok(()) => Ok(ActorStatus::Busy),
-                Err(SendError::Disconnected) => {
-                    log::warn!("Coordinator gone; renderer forwarder shutting down");
-                    self.shut_down();
-                    Ok(ActorStatus::Idle)
-                }
-                // The render credit bounds this edge to one in flight, so the ring should never
-                // stay full past the backoff window — a timeout means the host is wedged, and
-                // the answer is a loud crash, not quiet retrying.
-                Err(SendError::Timeout) => {
-                    panic!("green host unresponsive: coordinator forward relay timed out")
-                }
-            },
-            Err(_) => {
-                // The renderer shut down and dropped its sender; there is nothing left to
-                // forward, so this actor's work is done too.
-                self.shut_down();
-                Ok(ActorStatus::Idle)
-            }
-        }
-    }
-}
-
-impl RasterizerForwarder {
-    fn shut_down(&mut self) {
-        if let Some(handle) = self.self_handle.take()
-            && let Err(e) = handle.send(Message::Shutdown)
-        {
-            log::debug!("Renderer forwarder self-shutdown send failed: {}", e);
-        }
     }
 }
 
@@ -370,66 +285,6 @@ impl EngineHandler {
     }
 }
 
-/// Spawn the renderer actor with its bootstrap handshake, and the forwarder that turns its
-/// bare `mpsc` responses into direct sends on the coordinator's management lane.
-///
-/// A free function, not a method on `EngineHandler`: nothing here needs the engine any more once
-/// the forwarder's target is the coordinator instead of it (step 5c of the mesh migration doc).
-/// Called once from `Troupe::with_config`, before the green-host thread spawns — it needs only
-/// `render_threads` from config and the coordinator's already-built management-lane sender.
-///
-/// Returns the renderer's own handle (which goes straight into `CoordinatorWiring`, never to
-/// the engine — see `GreenReadyBundle`'s doc for why it can't be shared) and the forwarder's
-/// handle (which the engine keeps for its shutdown cascade).
-fn spawn_renderer(
-    render_threads: usize,
-    coordinator: GreenSender<RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>>,
-) -> (
-    RendererHandle<PlatformPixel, WindowMeta, PlatformMemory>,
-    ActorHandle<Infallible, Infallible, Infallible>,
-) {
-    // Step 1: Spawn renderer with setup handle
-    let (setup_handle, _rasterizer_thread) =
-        RendererActor::<PlatformPixel, WindowMeta, PlatformMemory>::spawn_with_setup(
-            render_threads,
-        );
-
-    // Step 2: Create response channel (the forwarder receives render results here)
-    let (response_tx, response_rx) =
-        std::sync::mpsc::channel::<RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>>();
-
-    // Step 3: Run the forwarder as a real actor rather than a bare thread — it is addressable (a
-    // real Shutdown on the Quit paths, not an implicit exit whenever the renderer happens to
-    // drop its sender), managed the same way the rest of the troupe is. Its lanes are
-    // `Infallible`: nothing but `Shutdown` and the doorbell ever reaches it, so
-    // `data_buffer_size` of 1 is a formality.
-    let mut builder = ActorBuilder::new(1, None);
-    let self_handle = builder.add_producer();
-    let forwarder_handle = builder.add_producer();
-    let mut forwarder_scheduler: ActorScheduler<Infallible, Infallible, Infallible> =
-        builder.build();
-    let mut forwarder = RasterizerForwarder {
-        response_rx,
-        coordinator,
-        self_handle: Some(self_handle),
-    };
-    std::thread::Builder::new()
-        .name("renderer-forwarder".into())
-        .spawn(move || {
-            forwarder_scheduler.run(&mut forwarder);
-        })
-        .expect("failed to spawn renderer forwarder thread");
-    // The scheduler blocks on its doorbell until woken; with `Infallible` lanes there is no
-    // message to send, so ring the doorbell directly to start the loop.
-    forwarder_handle.waker().wake();
-
-    // Step 4: Complete bootstrap - register response channel and get full handle
-    let rasterizer_handle = setup_handle.register(response_tx);
-
-    log::info!("Renderer actor initialized via bootstrap");
-    (rasterizer_handle, forwarder_handle)
-}
-
 // Implement TroupeActor for EngineHandler — takes ownership of per-actor Directory
 impl TroupeActor<Directory> for EngineHandler {
     fn new(dir: Directory) -> Self {
@@ -448,53 +303,14 @@ impl TroupeActor<Directory> for EngineHandler {
 // Implement TroupeActor for DriverActor — takes ownership of per-actor Directory
 impl TroupeActor<Directory> for DriverActor<ActivePlatform> {
     fn new(dir: Directory) -> Self {
-        #[cfg(target_os = "macos")]
-        {
-            use crate::platform::MetalOps;
-            let ops = MetalOps::new().expect("Failed to create Metal ops");
-            let platform = PlatformActor::new(ops, dir.engine);
-            DriverActor::new(platform)
-        }
-        #[cfg(target_os = "linux")]
-        {
-            use crate::platform::linux::LinuxOps;
-            let ops = LinuxOps::new().expect("Failed to create Linux ops");
-            let platform = PlatformActor::new(ops, dir.engine);
-            DriverActor::new(platform)
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        {
-            let _ = dir;
-            panic!("Unsupported platform");
-        }
+        DriverActor::new(PlatformActor::new(launch::ops(), dir.engine))
     }
 }
 
 impl Troupe {
     /// Start the platform and host the render coordinator on a green thread.
     pub fn with_config(config: EngineConfig) -> Result<Self, RuntimeError> {
-        // The JIT's ISA tier is decided here, once, before any window opens: a
-        // CPU below the floor is refused now, naming the feature it lacks,
-        // rather than by the first frame's kernel faulting on an instruction
-        // it cannot execute.
-        log::info!("JIT ISA tier: {}", pixelflow_codegen::isa::detect().name());
-
-        // Create troupe with platform-specific waker for the main (driver) actor
-        #[cfg(target_os = "macos")]
-        let mut troupe = {
-            use crate::platform::waker::CocoaWaker;
-            Self::new_with_waker(Some(std::sync::Arc::new(CocoaWaker::new())))
-        };
-        #[cfg(target_os = "linux")]
-        let mut troupe = {
-            use crate::platform::linux::set_shared_waker;
-            use crate::platform::waker::X11Waker;
-            let waker = X11Waker::new();
-            set_shared_waker(waker.clone());
-            Self::new_with_waker(Some(std::sync::Arc::new(waker)))
-        };
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        let mut troupe = Self::new();
+        let mut troupe = launch::troupe();
 
         // Create SPSC handles for initialization (each exposed() creates unique channels).
         // `init.driver` is the coordinator's own driver handle — grabbed here rather than with a
@@ -536,7 +352,7 @@ impl Troupe {
         // sender as the forwarder's target, so the `SetRasterizerForwardHandle` round trip that
         // used to gate `Configure` is gone entirely.
         let (renderer, forwarder) =
-            spawn_renderer(config.performance.render_threads, coordinator_mgmt_tx);
+            launch::spawn_renderer(config.performance.render_threads, coordinator_mgmt_tx);
 
         init.engine
             .send(Message::Control(EngineControl::GreenReady(Box::new(
@@ -933,7 +749,7 @@ mod tests {
         let starter_handle = builder.add_producer();
         let mut forwarder_sched: ActorScheduler<Infallible, Infallible, Infallible> =
             builder.build();
-        let mut forwarder = RasterizerForwarder {
+        let mut forwarder = launch::RasterizerForwarder {
             response_rx,
             coordinator,
             self_handle: Some(self_handle),

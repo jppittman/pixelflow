@@ -143,12 +143,29 @@ three experiments that can be evaluated independently.
    or Metal. Both use the runtime optimizer. [Metal](../pixelflow-codegen/src/metal/mod.rs)
    emits a per-thread shader, with a separate pipeline and surface path.
    Expression extraction shares a CPU-oriented prior. Each backend prices the resulting traversal candidates separately.
+   The local [Foldlight browser build](../pixelflow-runtime/examples/foldlight/web/README.md)
+   uses [web::pixels](../pixelflow-codegen/src/web/mod.rs) to link one packed field
+   and emit [WASM SIMD128](../pixelflow-codegen/src/emit/wasm.rs) and
+   [WGSL](../pixelflow-codegen/src/wgsl.rs) at build time. A browser host drives
+   the shared simulation and selects either target without rebuilding the scene.
 3. [Transducers](../actor-scheduler/src/mealy.rs) compose simulation and drawing.
    The [platform](../pixelflow-runtime/src/display/platform.rs) feeds refresh
    observations to [pacing policy](../pixelflow-runtime/src/vsync_actor.rs).
    The [offscreen benchmark](../pixelflow-runtime/examples/foldlight/bench.rs)
    separates CPU wall time, Metal wall time and GPU execution. It measures
    neither presented frame rate nor energy consumption.
+
+The [browser scheduler adapter](../actor-scheduler-web/intent.md) drives the
+main actor from browser callbacks. Its [shared-memory probe](../actor-scheduler-web/examples/shared/mod.rs)
+launches the same `troupe!` topology machinery as native applications. Two
+dedicated workers exchange owned Rust buffers with each other and the main
+actor through SPSC mailboxes. The [browser host](../pixelflow-runtime/web/README.md) links a scene and optional finite cues through the [exporter](../pixelflow-runtime/src/platform/export.rs).
+The [WASI driver](../pixelflow-runtime/src/platform/web.rs) runs Foldlight through the same EngineTroupe, simulation, draw transducer,
+window keeper and coordinator. SIMD stripes use actor inboxes and the shared
+frame. The browser principal submits WebGPU commands. Both platforms skip
+unchanged scene bindings. An AudioWorklet pulls the shared Rust mixer at
+the device rate and evaluates the compiled SIMD takeoff field on demand.
+Browser graphics still use build-time specializations at a fixed extent.
 
 ## Extracting alternative traversals
 

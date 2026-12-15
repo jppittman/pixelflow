@@ -122,10 +122,12 @@ pub struct GreenReadyBundle {
         std::convert::Infallible,
         std::convert::Infallible,
     >,
-    pub(crate) forwarder: actor_scheduler::ActorHandle<
-        std::convert::Infallible,
-        std::convert::Infallible,
-        std::convert::Infallible,
+    pub(crate) forwarder: Option<
+        actor_scheduler::ActorHandle<
+            std::convert::Infallible,
+            std::convert::Infallible,
+            std::convert::Infallible,
+        >,
     >,
 }
 

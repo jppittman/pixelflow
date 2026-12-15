@@ -1,5 +1,5 @@
 //! Distances are measured in game units. Only coverage depends on the drawable.
-use super::game::{self, COUNT, FIRST, GAP, HEIGHT, ROOMS, WIDTH, wave};
+use super::game::{self, COUNT, FIRST, GAP, HEIGHT, ROOMS};
 use pixelflow_compiler::kernel;
 use pixelflow_core::{DiscreteManifold, Kernel};
 use pixelflow_graphics::lighting::{CutoutLight, DiffuseSh, Normal, contact_visibility, diffuse};
@@ -336,4 +336,14 @@ fn hud(scene: &Rgba, scale: f32, [x, y]: [&Kernel; 2], progress: &Kernel, label:
     });
     let text = Rgba::rgb(0xffe7b3).mix(label, &marks.color);
     Rgba::rgb(0x08091b).mix(&outside, &text)
+}
+
+const WIDTH: usize = 480;
+// A saturated cosine has flat feet at every island. At x = FIRST + n*GAP
+// the sign is exactly (-1)^n. The renderer pulls back by this displacement.
+pub(super) fn wave(x: &Kernel) -> Kernel {
+    pixelflow_compiler::kernel!(
+        |first: f32, frequency: f32| (((X - first) * frequency).cos() * 1.5).clamp(-1.0, 1.0)
+    )(FIRST as f32, std::f32::consts::PI / GAP as f32)
+    .at(x, Kernel::y())
 }

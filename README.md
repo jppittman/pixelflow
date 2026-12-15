@@ -24,6 +24,7 @@ Tap **A/D** to hop. When the next island is out of reach, try **W/S** to bend th
 | Metal graphics and sound on macOS | `--features metal,audio` |
 | CPU graphics without an audio device | Omit `--features audio` |
 | Metal graphics without an audio device | `--features metal` |
+| Browser with WASM SIMD or WebGPU | [Web build](pixelflow-runtime/examples/foldlight/web/README.md) |
 
 ## How a jump makes a sound
 
