@@ -14,6 +14,9 @@ use super::AudioScene;
 #[cfg(all(feature = "audio", not(target_os = "wasi")))]
 use super::AudioTarget;
 #[cfg(all(test, feature = "audio", not(target_os = "wasi")))]
-use super::PENDING_STARTS;
+use super::PENDING_PRESENTATIONS;
 #[cfg(all(test, not(target_os = "wasi")))]
 mod tests;
+
+#[cfg(any(test, target_os = "wasi"))]
+mod cycle;

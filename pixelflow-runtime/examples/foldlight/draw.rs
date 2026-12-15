@@ -10,10 +10,10 @@ pub(super) struct Shader<P> {
 
 /// Compose the application once for desktop, browser and replay.
 pub(super) fn application<P: SceneProgram<PARAMETERS>>(
-    jump: Option<pixelflow_runtime::audio::Cue>,
+    audio: Option<super::simulation::Audio>,
     compile: fn([u32; 2]) -> Shader<P>,
 ) -> impl Transducer<Input = pixelflow_runtime::EngineEvent, Output = Option<Scene>> {
-    super::simulation::Simulation::new(jump).then(
+    super::simulation::Simulation::new(audio).then(
         Draw {
             compile,
             view: None,

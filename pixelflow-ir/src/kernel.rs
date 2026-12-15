@@ -8,10 +8,11 @@
 //! monomorphized by our codegen at `compile` time, never encoded in Rust's
 //! type system.
 //!
-//! Composition is arena splicing: every method clones the receiver's arena,
-//! splices the operands in (DAG-preserving), and appends the new node. Values
-//! are immutable and cheaply cloned (`Arc`); the deep copy happens only when a
-//! new node is built, which is construction/bake time, not per pixel.
+//! Composition shares: a combinator holds its operands by handle and builds
+//! one node, so building a kernel costs its size, never the square of it. The
+//! term is laid out as one graph the first time something reads it, and once
+//! (docs/language/2026-12-14-composition-shares.md). Values are immutable and
+//! cheaply cloned (`Arc`).
 
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
@@ -22,7 +23,7 @@ use crate::arena::{
     Axis, BufferDecl, BufferIdentity, ExprArena, ExprId, FoldTerms, IndexSpaceFull, UniformDecl,
     UniformIdentity,
 };
-use crate::dag::{Builder, Dag, Node, Rooted};
+use crate::dag::{Builder, Dag, Id, Node, Rooted};
 use crate::expr::{
     Environment, ExprBuilderExt, ExprData, copy_subgraph, from_arena, splice, substitute_vars,
     to_arena, to_arena_roots,
@@ -145,9 +146,15 @@ pub struct LinkSignature {
 struct KernelData {
     #[cfg(feature = "std")]
     signature: std::sync::OnceLock<alloc::boxed::Box<LinkSignature>>,
-    rooted: Rooted<ExprData>,
+    term: Term,
+    /// The term as one graph: given for a [`Term::Piece`], laid out from the
+    /// operands for a [`Term::Apply`] (docs/language/2026-12-14-composition-shares.md).
+    layout: Memo<Rooted<ExprData>>,
+    /// Every declaration the term makes, in positional order: the receiver's,
+    /// then each operand's in turn. Merged when the kernel is built, so the
+    /// layout only assigns slots.
     env: Environment,
-    legacy: ArenaForm,
+    legacy: Memo<(ExprArena, ExprId)>,
     /// Tabulations this kernel carries, by the [`BufferIdentity`] each was
     /// seeded under — the data travelling with the value, so a consumer
     /// never carries a binding beside the kernel that needs it
@@ -159,47 +166,116 @@ struct KernelData {
     buffers: BTreeMap<BufferIdentity, Arc<[f32]>>,
 }
 
-/// The `(ExprArena, ExprId)` form of a kernel, for [`Kernel::parts`].
-///
-/// Composition builds a kernel's DAG only; the arena is a second spelling of
-/// the same term that only `parts`' readers want, so it is built on the first
-/// demand rather than at every combinator — a scene composed a node at a time
-/// was converting its whole graph once per node. Building on demand through
-/// `&self` needs a lock, which `core` lacks, so a `no_std` build has no cell
-/// and builds the arena with the kernel, as every build once did.
-#[cfg(feature = "std")]
-struct ArenaForm(std::sync::OnceLock<(ExprArena, ExprId)>);
-#[cfg(not(feature = "std"))]
-struct ArenaForm((ExprArena, ExprId));
+/// What a kernel is built as (docs/language/2026-12-14-composition-shares.md).
+enum Term {
+    /// A graph built in one piece — a leaf, a closed fold, a warp, an adopted
+    /// arena — held in the kernel's layout.
+    Piece,
+    /// An operation over kernels, held by handle: building one walks no
+    /// operand, and one operand used twice is one subterm.
+    Apply(OpKind, Vec<Kernel>),
+}
 
-#[cfg(feature = "std")]
-impl ArenaForm {
-    fn pending(_rooted: &Rooted<ExprData>, _env: &Environment) -> Self {
-        Self(std::sync::OnceLock::new())
-    }
-
-    fn built(arena: ExprArena, root: ExprId) -> Self {
-        Self(std::sync::OnceLock::from((arena, root)))
-    }
-
-    fn get(&self, rooted: &Rooted<ExprData>, env: &Environment) -> &(ExprArena, ExprId) {
-        self.0.get_or_init(|| to_arena(rooted.entry(), env))
+impl Drop for KernelData {
+    /// A chain of thirty thousand `add`s is a kernel, and dropping it the
+    /// default way recurses once per link. Unlink it onto a heap stack.
+    fn drop(&mut self) {
+        let Term::Apply(_, operands) = &mut self.term else {
+            return;
+        };
+        let mut unlinked = core::mem::take(operands);
+        while let Some(kernel) = unlinked.pop() {
+            let Some(mut data) = Arc::into_inner(kernel.inner) else {
+                continue;
+            };
+            if let Term::Apply(_, operands) = &mut data.term {
+                unlinked.append(operands);
+            }
+        }
     }
 }
 
-#[cfg(not(feature = "std"))]
-impl ArenaForm {
-    fn pending(rooted: &Rooted<ExprData>, env: &Environment) -> Self {
-        Self(to_arena(rooted.entry(), env))
+/// A value derived from a kernel's term, built on first demand and once.
+///
+/// The same lazy path with and without `std`: `once_cell`'s `OnceBox`
+/// publishes the value with one atomic compare-and-swap, so it needs atomics
+/// and an allocator, not a lock. Two threads racing on an unbuilt cell may
+/// both build it — the value is a pure function of the term, so either is
+/// the value — and the loser's is dropped. A build that panics publishes
+/// nothing, so the next reader builds it again rather than finding the cell
+/// stranded.
+struct Memo<T>(once_cell::race::OnceBox<T>);
+
+impl<T> Memo<T> {
+    fn empty() -> Self {
+        Self(once_cell::race::OnceBox::new())
     }
 
-    fn built(arena: ExprArena, root: ExprId) -> Self {
-        Self((arena, root))
+    fn built(value: T) -> Self {
+        Self(once_cell::race::OnceBox::with_value(
+            alloc::boxed::Box::new(value),
+        ))
     }
 
-    fn get(&self, _rooted: &Rooted<ExprData>, _env: &Environment) -> &(ExprArena, ExprId) {
-        &self.0
+    fn get(&self, build: impl FnOnce() -> T) -> &T {
+        self.0.get_or_init(|| alloc::boxed::Box::new(build()))
     }
+
+    #[cfg(test)]
+    fn is_built(&self) -> bool {
+        self.0.get().is_some()
+    }
+}
+
+/// `op` over `operands` as one graph declaring `env`: each operand laid out
+/// once however often it recurs, by an iterative walk so a deep chain cannot
+/// overflow the stack.
+///
+/// # Panics
+///
+/// Panics if an operand declares something `env` does not: the declarations
+/// are merged when an `Apply` is built, and laying out only assigns slots.
+fn lay_out(op: OpKind, operands: &[Kernel], env: &Environment) -> Rooted<ExprData> {
+    let mut b = Builder::new();
+    let mut slots = env.clone();
+    let mut placed: BTreeMap<*const KernelData, Id> = BTreeMap::new();
+    let mut stack: Vec<(&Kernel, bool)> = operands.iter().rev().map(|k| (k, false)).collect();
+    while let Some((kernel, expanded)) = stack.pop() {
+        let at = Arc::as_ptr(&kernel.inner);
+        if placed.contains_key(&at) {
+            continue;
+        }
+        let id = match &kernel.inner.term {
+            Term::Piece => splice(&mut b, &mut slots, kernel.root(), &kernel.inner.env),
+            Term::Apply(op, operands) if expanded => {
+                let children: Vec<Id> = operands
+                    .iter()
+                    .map(|k| placed[&Arc::as_ptr(&k.inner)])
+                    .collect();
+                b.push_nary(*op, &children)
+            }
+            Term::Apply(_, operands) => {
+                stack.push((kernel, true));
+                stack.extend(operands.iter().rev().map(|k| (k, false)));
+                continue;
+            }
+        };
+        placed.insert(at, id);
+    }
+    // `slot_for_*` only ever appends, so a length that grew is a declaration
+    // the merge missed. (Lengths, not `==`: a uniform's default may be NaN.)
+    assert!(
+        slots.buffers.len() == env.buffers.len() && slots.uniforms.len() == env.uniforms.len(),
+        "Kernel: an operand declares {} buffers and {} uniforms the composite never merged",
+        slots.buffers.len() - env.buffers.len(),
+        slots.uniforms.len() - env.uniforms.len(),
+    );
+    let children: Vec<Id> = operands
+        .iter()
+        .map(|k| placed[&Arc::as_ptr(&k.inner)])
+        .collect();
+    let root = b.push_nary(op, &children);
+    b.finish(&[root])
 }
 
 /// Merge `other`'s tabulations into `base`. An identity new to `base` is
@@ -227,9 +303,9 @@ fn merge_buffer_data(
 }
 
 /// Kernel values as a place to build [`library`] terms: a node is a
-/// `Kernel`, built as every combinator builds one — the receiver copied,
-/// the operand spliced in, one node on top — so a composite built through
-/// the one definition lays out its arena as the combinators always did.
+/// `Kernel`, built as every combinator builds one — one node over its
+/// operands — so a composite built through the one definition lays out as
+/// the combinators always do.
 struct Values;
 
 impl library::sealed::Sealed for Values {}
@@ -260,9 +336,8 @@ pub struct BuiltTerm(ExprId);
 
 /// Somewhere a kernel is built node by node, in one arena.
 ///
-/// `Kernel`'s own methods copy both operands' whole graph per node, so a
-/// term of a few hundred nodes built a method at a time costs the square of
-/// its size. A builder is the other way to compose: kernels are grafted in
+/// A builder lays a term out as it goes, where `Kernel`'s own methods defer
+/// that to the first read: kernels are grafted in
 /// once ([`graft`](Self::graft)), the [`Terms`] vocabulary builds on top of
 /// them, and [`finish`](Self::finish) makes the kernel — carrying the
 /// tabulations the grafted kernels carried, as a composition of kernel
@@ -316,12 +391,13 @@ impl Kernel {
         env: Environment,
         buffers: BTreeMap<BufferIdentity, Arc<[f32]>>,
     ) -> Self {
-        let legacy = ArenaForm::pending(&rooted, &env);
+        let legacy = Memo::empty();
         Self {
             inner: Arc::new(KernelData {
                 #[cfg(feature = "std")]
                 signature: std::sync::OnceLock::new(),
-                rooted,
+                term: Term::Piece,
+                layout: Memo::built(rooted),
                 env,
                 legacy,
                 buffers,
@@ -352,22 +428,32 @@ impl Kernel {
         Self::wrap(rooted, env, BTreeMap::new())
     }
 
-    /// The root expression node handle.
+    /// The root expression node handle. Lays the term out as one graph on
+    /// the first call ([`Kernel::rooted`]).
     #[must_use]
     pub fn root(&self) -> Node<'_, ExprData> {
-        self.inner.rooted.entry()
+        self.layout().entry()
     }
 
     /// The DAG structure.
     #[must_use]
     pub fn dag(&self) -> &Dag<ExprData> {
-        &self.inner.rooted
+        self.layout()
     }
 
     /// The rooted DAG.
     #[must_use]
     pub fn rooted(&self) -> &Rooted<ExprData> {
-        &self.inner.rooted
+        self.layout()
+    }
+
+    /// The term as one graph, laid out on first demand.
+    fn layout(&self) -> &Rooted<ExprData> {
+        let data = &*self.inner;
+        data.layout.get(|| match &data.term {
+            Term::Apply(op, operands) => lay_out(*op, operands, &data.env),
+            Term::Piece => unreachable!("a piece is built with its graph"),
+        })
     }
 
     /// Buffer declarations.
@@ -468,9 +554,10 @@ impl Kernel {
             inner: Arc::new(KernelData {
                 #[cfg(feature = "std")]
                 signature: std::sync::OnceLock::new(),
-                rooted,
+                term: Term::Piece,
+                layout: Memo::built(rooted),
                 env,
-                legacy: ArenaForm::built(arena, root),
+                legacy: Memo::built((arena, root)),
                 buffers,
             }),
         }
@@ -478,49 +565,57 @@ impl Kernel {
 
     // ───────────────────── the builder seam ───────────────────────
     //
-    // Every splice below is one of these four methods (`combine`,
-    // `combine3`, `sum`, `at`), so they are the chokepoint: each merges the
-    // operands' buffer tables (`merge_buffer_data`) alongside the arena
-    // splice it already did. `map`/`dwrt`/`Bits::shl` touch only `self`'s
-    // arena, so they carry `self`'s table forward unchanged, and `over`
+    // Every operation over kernels is `apply`, the chokepoint: it merges the
+    // operands' declarations and buffer tables and holds the operands. A
+    // warp (`at`) splices its coordinates and merges theirs, and `over`
     // carries its `body`'s.
+
+    /// `op` over `operands`, the first the receiver: the operands are held,
+    /// not copied, and only their declarations and tabulations are merged.
+    fn apply(op: OpKind, operands: Vec<Kernel>) -> Self {
+        let (receiver, rest) = operands
+            .split_first()
+            .expect("an operation has at least one operand");
+        let mut env = receiver.inner.env.clone();
+        let mut buffers = receiver.inner.buffers.clone();
+        for operand in rest {
+            for &decl in &operand.inner.env.buffers {
+                env.slot_for_buffer(decl);
+            }
+            for &decl in &operand.inner.env.uniforms {
+                env.slot_for_uniform(decl);
+            }
+            merge_buffer_data(&mut buffers, &operand.inner.buffers);
+        }
+        let term = Term::Apply(op, operands);
+        let layout = Memo::empty();
+        let legacy = Memo::empty();
+        Self {
+            inner: Arc::new(KernelData {
+                #[cfg(feature = "std")]
+                signature: std::sync::OnceLock::new(),
+                term,
+                layout,
+                env,
+                legacy,
+                buffers,
+            }),
+        }
+    }
 
     /// Apply a unary node.
     fn map(&self, op: OpKind) -> Self {
-        let mut b = Builder::new();
-        let r = copy_subgraph(&mut b, self.root());
-        let root = b.push_unary(op, r);
-        Self::wrap(
-            b.finish(&[root]),
-            self.inner.env.clone(),
-            self.inner.buffers.clone(),
-        )
+        Self::apply(op, alloc::vec![self.clone()])
     }
 
-    /// Apply a binary node with `self` on the left and `rhs` spliced in.
+    /// Apply a binary node with `self` on the left and `rhs` on the right.
     fn combine(&self, rhs: &Kernel, op: OpKind) -> Self {
-        let mut b = Builder::new();
-        let mut env = self.inner.env.clone();
-        let lhs_root = copy_subgraph(&mut b, self.root());
-        let rhs_root = splice(&mut b, &mut env, rhs.root(), &rhs.inner.env);
-        let root = b.push_binary(op, lhs_root, rhs_root);
-        let mut buffers = self.inner.buffers.clone();
-        merge_buffer_data(&mut buffers, &rhs.inner.buffers);
-        Self::wrap(b.finish(&[root]), env, buffers)
+        Self::apply(op, alloc::vec![self.clone(), rhs.clone()])
     }
 
-    /// Apply a ternary node with `self` first and `b`, `c` spliced in.
+    /// Apply a ternary node with `self` first, then `b` and `c`.
     fn combine3(&self, b: &Kernel, c: &Kernel, op: OpKind) -> Self {
-        let mut builder = Builder::new();
-        let mut env = self.inner.env.clone();
-        let a_root = copy_subgraph(&mut builder, self.root());
-        let b_root = splice(&mut builder, &mut env, b.root(), &b.inner.env);
-        let c_root = splice(&mut builder, &mut env, c.root(), &c.inner.env);
-        let root = builder.push_ternary(op, a_root, b_root, c_root);
-        let mut buffers = self.inner.buffers.clone();
-        merge_buffer_data(&mut buffers, &b.inner.buffers);
-        merge_buffer_data(&mut buffers, &c.inner.buffers);
-        Self::wrap(builder.finish(&[root]), env, buffers)
+        Self::apply(op, alloc::vec![self.clone(), b.clone(), c.clone()])
     }
 
     // ───────────────────────── arithmetic ─────────────────────────
@@ -764,19 +859,8 @@ impl Kernel {
     /// `Σ kernels`, empty summing to `0` — the variadic monoid fold the
     /// fixed-arity operators cannot express (glyph outlines, text runs).
     ///
-    /// Builds into ONE arena in a single pass: clone the first term's arena
-    /// once, then splice each remaining term once and chain an `Add`. A naive
-    /// `fold(acc.add(k))` would re-clone the *growing* accumulator arena every
-    /// step — O(n²) for a glyph's thousands of leaves — so the fold is written
-    /// out explicitly to stay O(total nodes).
-    ///
-    // DEFERRED (shared-store direction): the deeper fix is one hash-consed arena
-    // that all `Kernel`s index by `ExprId`, so composition interns instead of
-    // splicing (copies vanish, structural sharing is automatic). Not taken yet:
-    // it changes the `Kernel` representation and wants the same store P7–P9's
-    // discrete domains/typed fields will live in — land it there, deliberately,
-    // rather than as a silent representation swap. The compile cache already
-    // dedups at the compile boundary, so only construction-time copies remain.
+    /// A chain of `Add`s over the terms, each held by handle: O(terms) to
+    /// build, and laid out once.
     #[must_use]
     pub fn sum(kernels: &[Kernel]) -> Self {
         Self::fold(Monoid::SUM, kernels)
@@ -798,24 +882,11 @@ impl Kernel {
     /// `((k₀ ⊕ k₁) ⊕ k₂) ⊕ …`.
     #[must_use]
     pub fn fold(monoid: Monoid, kernels: &[Kernel]) -> Self {
-        let Some((head, tail)) = kernels.split_first() else {
-            return Self::literal(monoid.identity());
-        };
-        let mut b = Builder::new();
-        let mut env = head.inner.env.clone();
-        let mut buffers = head.inner.buffers.clone();
         let mut chain = Chain::new(monoid);
-        // The first term's tables are the fold's, so its subgraph is copied
-        // as it stands; each later term is spliced against them.
-        let first = copy_subgraph(&mut b, head.root());
-        chain.push(first, |op, folded, term| b.push_binary(op, folded, term));
-        for k in tail {
-            let term = splice(&mut b, &mut env, k.root(), &k.inner.env);
-            chain.push(term, |op, folded, term| b.push_binary(op, folded, term));
-            merge_buffer_data(&mut buffers, &k.inner.buffers);
+        for term in kernels {
+            chain.push(term.clone(), |op, folded, term| folded.combine(&term, op));
         }
-        let root = chain.finish(|identity| b.push_lit(identity));
-        Self::wrap(b.finish(&[root]), env, buffers)
+        chain.finish(Self::literal)
     }
 
     /// `⊕_{i ∈ range} body(i)` — **the** reduction binder: fold `body` over
@@ -1256,7 +1327,9 @@ impl Kernel {
     #[must_use]
     pub fn parts(&self) -> (&ExprArena, ExprId) {
         let data = &*self.inner;
-        let (arena, root) = data.legacy.get(&data.rooted, &data.env);
+        let (arena, root) = data
+            .legacy
+            .get(|| to_arena(self.layout().entry(), &data.env));
         (arena, *root)
     }
 
@@ -1391,7 +1464,27 @@ impl Kernel {
     pub fn with_buffer_data(&self, id: BufferIdentity, data: Arc<[f32]>) -> Self {
         let mut buffers = self.inner.buffers.clone();
         merge_buffer_data(&mut buffers, &BTreeMap::from([(id, data)]));
-        Self::wrap(self.inner.rooted.clone(), self.inner.env.clone(), buffers)
+        let data = &*self.inner;
+        let (term, layout) = match &data.term {
+            Term::Piece => (Term::Piece, Memo::built(self.layout().clone())),
+            Term::Apply(op, operands) => {
+                let term = Term::Apply(*op, operands.clone());
+                let layout = Memo::empty();
+                (term, layout)
+            }
+        };
+        let legacy = Memo::empty();
+        Self {
+            inner: Arc::new(KernelData {
+                #[cfg(feature = "std")]
+                signature: std::sync::OnceLock::new(),
+                term,
+                layout,
+                env: data.env.clone(),
+                legacy,
+                buffers,
+            }),
+        }
     }
 
     /// The tabulations this kernel carries, by the [`BufferIdentity`] each
@@ -2286,6 +2379,7 @@ mod tests {
 
     /// Nested folds may read an enclosing index, and the resulting kernel is
     /// closed enough to name through the public API.
+    #[cfg(feature = "std")]
     #[test]
     fn nested_fold_capture_is_lawful() {
         let nested = Kernel::sum_over(2, |i| Kernel::sum_over(3, |j| i.add(j)));
@@ -2295,6 +2389,7 @@ mod tests {
     /// Keeping an index past its fold does not let a later fold acquire that
     /// index. The later result remains open and is refused where the public API
     /// requires a closed kernel.
+    #[cfg(feature = "std")]
     #[test]
     #[should_panic(expected = "an index no fold in it binds")]
     fn a_later_fold_refuses_an_escaped_index() {
@@ -2466,15 +2561,131 @@ mod tests {
         let composed = leaf.add(&Kernel::constant(1.0)).sqrt().select(&leaf, 0.0);
         for k in [&leaf, &composed] {
             assert!(
-                k.inner.legacy.0.get().is_none(),
+                !k.inner.legacy.is_built(),
                 "composition built the arena form"
             );
         }
         let first: *const ExprArena = composed.parts().0;
-        assert!(composed.inner.legacy.0.get().is_some());
+        assert!(composed.inner.legacy.is_built());
         assert!(
             core::ptr::eq(first, composed.parts().0),
             "the arena form is built once"
+        );
+    }
+
+    /// L2: one kernel value is one subgraph, however often it is an operand.
+    #[test]
+    fn an_operand_used_twice_is_laid_out_once() {
+        let shared = Kernel::x().mul(&Kernel::y()).sqrt();
+        let twice = shared.add(&shared).mul(&shared);
+        let sqrts = twice
+            .dag()
+            .iter()
+            .filter(|n| matches!(**n, ExprData::Op(OpKind::Sqrt)))
+            .count();
+        assert_eq!(sqrts, 1, "a shared operand was laid out more than once");
+    }
+
+    /// L3: the layout is kept with the value.
+    #[test]
+    fn a_kernel_is_laid_out_once() {
+        let k = Kernel::x().add(&Kernel::y()).abs();
+        let first: *const Rooted<ExprData> = k.rooted();
+        assert!(core::ptr::eq(first, k.rooted()));
+        assert!(core::ptr::eq(first, k.clone().rooted()), "clones share it");
+    }
+
+    /// L4: building walks no operand. A chain far deeper than any stack
+    /// frame budget builds and drops (both iteratively), and nothing on the
+    /// way was laid out — a walk per link would have been quadratic. Not
+    /// gated on `std`: the lazy path is the same on both targets.
+    #[test]
+    fn composing_walks_no_operand() {
+        const LINKS: usize = 200_000;
+        let one = Kernel::constant(1.0);
+        let mut chain = Kernel::x();
+        let mut middle = None;
+        for link in 0..LINKS {
+            chain = chain.add(&one);
+            if link == LINKS / 2 {
+                middle = Some(chain.clone());
+            }
+        }
+        let middle = middle.expect("the chain has a middle");
+        assert!(
+            !middle.inner.layout.is_built(),
+            "composition laid out an operand"
+        );
+        assert!(!chain.inner.layout.is_built());
+        assert_eq!(
+            chain.dag().len(),
+            LINKS + 2,
+            "X, one shared 1.0, one add per link"
+        );
+        assert!(
+            !middle.inner.layout.is_built(),
+            "laying out the whole lays out no part"
+        );
+        drop(chain);
+        drop(middle);
+    }
+
+    /// How many applications reachable from `k` hold a built layout: the
+    /// graphs a caller keeps alive by keeping `k` (a leaf is built with its
+    /// one node and is not counted).
+    fn retained_layouts(k: &Kernel) -> usize {
+        let mut seen = alloc::collections::BTreeSet::new();
+        let mut pending = alloc::vec![k];
+        let mut built = 0;
+        while let Some(k) = pending.pop() {
+            if !seen.insert(Arc::as_ptr(&k.inner)) {
+                continue;
+            }
+            if let Term::Apply(_, operands) = &k.inner.term {
+                built += usize::from(k.inner.layout.is_built());
+                pending.extend(operands);
+            }
+        }
+        built
+    }
+
+    /// Keeping only the last of N applications keeps one layout, not the N
+    /// prefixes: a chain of N retains O(N) nodes once observed, not Θ(N²),
+    /// at N and at 2N, with or without `std`.
+    #[test]
+    fn observing_a_chain_keeps_one_layout_at_any_length() {
+        const N: usize = 2_000;
+        let one = Kernel::constant(1.0);
+        for links in [N, 2 * N] {
+            let mut chain = Kernel::x();
+            for _ in 0..links {
+                chain = chain.add(&one);
+            }
+            assert_eq!(retained_layouts(&chain), 0, "building laid out nothing");
+            assert_eq!(chain.dag().len(), links + 2);
+            assert_eq!(
+                retained_layouts(&chain),
+                1,
+                "observing the root laid out no prefix ({links} links)"
+            );
+        }
+    }
+
+    /// The receiver's declarations, then each operand's in its own order,
+    /// each once: a positional binding is unchanged by sharing.
+    #[test]
+    fn declarations_keep_the_receiver_then_operand_order() {
+        let [a, b, c] = [1.0, 2.0, 3.0].map(Uniform::new);
+        let left = a.kernel().add(&b.kernel());
+        let right = c.kernel().mul(&a.kernel());
+        let both = left.sub(&right);
+        let order: Vec<_> = both.uniforms().iter().map(|d| d.id).collect();
+        assert_eq!(order, [a.identity(), b.identity(), c.identity()]);
+        let (arena, _) = both.parts();
+        assert_eq!(
+            arena.uniforms(),
+            both.uniforms(),
+            "layout assigns the declared slots"
         );
     }
 }

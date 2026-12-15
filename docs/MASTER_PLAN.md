@@ -80,6 +80,16 @@ canonicalize each optimization unit
   An exact whole-sample [X period](../pixelflow-ir/src/kernel.rs) permits
   integer wraparound. Small cycles become discrete manifolds whose kernels
   use the same traversal as live fields.
+  An [audio window](../pixelflow-runtime/src/audio.rs) receives bound sounds
+  through an ordered SPSC port. Each device pull snapshots pending presentations
+  per window. The latest one establishes a new origin on the sample clock.
+  The zero field and an expired finite field both contribute silence. Multiple
+  windows can traverse one prepared field at independent offsets.
+  The [time domain](../pixelflow-runtime/src/audio/domain.rs) becomes a
+  half-open sample range at device preparation. Each pull clips to that
+  range before wrapping the kernel's phase. The [driver](../pixelflow-runtime/src/audio/management.rs)
+  can grant and retire reserved ports through the engine management lane.
+  A generation change invalidates both the last presentation and queued ones.
 - The [CPU JIT cache](../pixelflow-codegen/src/jit_cache.rs) includes extent
   and optimization boundaries. A resize can reuse saturation if the structure
   survives. Baking new constants or changing a buffer declaration can change
@@ -159,12 +169,15 @@ The [browser scheduler adapter](../actor-scheduler-web/intent.md) drives the
 main actor from browser callbacks. Its [shared-memory probe](../actor-scheduler-web/examples/shared/mod.rs)
 launches the same `troupe!` topology machinery as native applications. Two
 dedicated workers exchange owned Rust buffers with each other and the main
-actor through SPSC mailboxes. The [browser host](../pixelflow-runtime/web/README.md) links a scene and optional finite cues through the [exporter](../pixelflow-runtime/src/platform/export.rs).
+actor through SPSC mailboxes. The [browser host](../pixelflow-runtime/web/README.md) links a scene and optional cues through the [exporter](../pixelflow-runtime/src/platform/export.rs).
 The [WASI driver](../pixelflow-runtime/src/platform/web.rs) runs Foldlight through the same EngineTroupe, simulation, draw transducer,
 window keeper and coordinator. SIMD stripes use actor inboxes and the shared
 frame. The browser principal submits WebGPU commands. Both platforms skip
 unchanged scene bindings. An AudioWorklet pulls the shared Rust mixer at
-the device rate and evaluates the compiled SIMD takeoff field on demand.
+the device rate and evaluates finite effects and repeating music as SIMD fields.
+For unlimited cues the exporter extracts the first X cycle. The worklet
+[checks its sample count](../pixelflow-runtime/src/audio/backend/cycle.rs)
+at device startup and the existing mixer wraps integer offsets.
 Browser graphics still use build-time specializations at a fixed extent.
 
 ## Extracting alternative traversals

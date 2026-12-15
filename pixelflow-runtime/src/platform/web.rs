@@ -294,7 +294,7 @@ impl PlatformOps for WebOps {
 }
 
 mod session;
-pub use session::Bundle;
+pub use session::{Bundle, with_engine};
 
 /// Include the host compiler's scene data in the WASI application.
 #[macro_export]

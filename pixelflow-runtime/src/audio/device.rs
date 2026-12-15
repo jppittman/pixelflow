@@ -61,22 +61,22 @@ fn device_pulls_silent_blocks() {
         pixelflow_core::Kernel::constant(0.),
         Duration::from_millis(10),
     );
-    for _ in 0..super::PENDING_STARTS {
+    for _ in 0..super::PENDING_PRESENTATIONS {
         cue.play().unwrap();
     }
     let stream = scene.start().unwrap();
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        match cue.0.try_send(()) {
+        match actor_scheduler::mealy::PortTarget::try_deliver(&cue.window, cue.sound) {
             Ok(()) => break,
-            Err(actor_scheduler::TrySendError::Full(())) => {
+            Err(actor_scheduler::TrySendError::Full(_)) => {
                 assert!(
                     Instant::now() < deadline,
                     "audio callback never consumed a block"
                 );
                 std::thread::sleep(Duration::from_millis(5));
             }
-            Err(actor_scheduler::TrySendError::Disconnected(())) => panic!("audio stream closed"),
+            Err(actor_scheduler::TrySendError::Disconnected(_)) => panic!("audio stream closed"),
         }
     }
     drop(stream);

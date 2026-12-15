@@ -1101,5 +1101,11 @@ jobs:
         env:
           RUSTFLAGS: "-D warnings"
 
+      # The lib's own tests, built without `std`: a `no_std` kernel takes the
+      # same lazy layout path as a `std` one, and this is where that is
+      # checked (composition-shares, PR #1543's review).
+      - name: cargo test -p pixelflow-ir --no-default-features --lib
+        run: cargo test -p pixelflow-ir --no-default-features --lib
+
       - name: cargo check -p pixelflow-search --no-default-features
         run: cargo check -p pixelflow-search --no-default-features

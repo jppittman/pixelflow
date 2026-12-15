@@ -2,16 +2,51 @@
 use super::game::{Bend, Game, LIT, Lighting, STEP};
 use actor_scheduler::{HandlerError, mealy::Transducer};
 use pixelflow_runtime::api::public::{EngineEvent, EngineEventData, EngineEventManagement};
+use pixelflow_runtime::audio::{AudioScene, AudioWindow, Sound};
 use pixelflow_runtime::display::messages::Generation;
 use pixelflow_runtime::input::KeySymbol;
 use std::time::Instant;
+
+pub struct Audio {
+    effects: AudioWindow,
+    jump: Sound,
+    music: AudioWindow,
+    theme: Sound,
+    muted: bool,
+}
+
+impl Audio {
+    pub(super) fn new(
+        scene: &mut AudioScene,
+        jump: Sound,
+        theme: Sound,
+    ) -> Result<Self, HandlerError> {
+        let music = scene.window();
+        music.present(theme)?;
+        Ok(Self {
+            effects: scene.window(),
+            jump,
+            music,
+            theme,
+            muted: false,
+        })
+    }
+
+    fn toggle_music(&mut self) -> Result<(), HandlerError> {
+        self.music
+            .present(if self.muted { self.theme } else { Sound::ZERO })?;
+        self.muted = !self.muted;
+        Ok(())
+    }
+}
+
 pub(super) struct Snapshot {
     pub(super) extent: [u32; 2],
     pub(super) values: [f32; super::game::PARAMETERS],
 }
 
 pub(super) struct Simulation {
-    jump: Option<pixelflow_runtime::audio::Cue>,
+    audio: Option<Audio>,
     game: Game,
     lighting: Lighting,
     last: Option<Instant>,
@@ -20,9 +55,9 @@ pub(super) struct Simulation {
 }
 
 impl Simulation {
-    pub(super) fn new(jump: Option<pixelflow_runtime::audio::Cue>) -> Self {
+    pub(super) fn new(audio: Option<Audio>) -> Self {
         Self {
-            jump,
+            audio,
             game: Game::new(0),
             lighting: LIT,
             last: None,
@@ -34,6 +69,11 @@ impl Simulation {
     pub(super) fn key(&mut self, key: KeySymbol) -> Result<(), HandlerError> {
         let g = &mut self.game;
         match key {
+            KeySymbol::Char('m' | 'M') => {
+                if let Some(audio) = &mut self.audio {
+                    audio.toggle_music()?;
+                }
+            }
             KeySymbol::Char('l' | 'L') => self.lighting.environment = !self.lighting.environment,
             KeySymbol::Char('o' | 'O') => self.lighting.occlusion = !self.lighting.occlusion,
             KeySymbol::Left | KeySymbol::Char('a' | 'A') => return self.hop(-1),
@@ -50,8 +90,8 @@ impl Simulation {
         if !self.game.hop(direction) {
             return Ok(());
         }
-        if let Some(jump) = &self.jump {
-            jump.play()?;
+        if let Some(audio) = &self.audio {
+            audio.effects.present(audio.jump)?;
         }
         Ok(())
     }
