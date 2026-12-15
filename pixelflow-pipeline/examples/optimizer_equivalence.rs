@@ -40,12 +40,13 @@ fn main() {
     );
     let mut all = FNV_OFFSET;
     for name in SHADERTOY_KERNEL_NAMES {
-        let Some((arena, root)) = named_shadertoy_kernel(name) else {
+        let Some(kernel) = named_shadertoy_kernel(name) else {
             panic!("shader_bench no longer provides kernel {name:?}");
         };
+        let (arena, root) = kernel.parts();
         let input_nodes = arena.len();
         let started = std::time::Instant::now();
-        let optimized = optimize_runtime_arena(&arena, root, LatticeShape::POINT);
+        let optimized = optimize_runtime_arena(arena, root, LatticeShape::POINT);
         let elapsed = started.elapsed();
         let optimized = match optimized {
             Ok(optimized) => optimized,
@@ -71,7 +72,7 @@ fn main() {
         let mut optimizer = Optimizer::production();
         let mut eg = optimizer.egraph();
         let root_class = pixelflow_search::egraph::insert(
-            &arena,
+            arena,
             root,
             &mut eg,
             pixelflow_search::egraph::Vocabulary::Templates,

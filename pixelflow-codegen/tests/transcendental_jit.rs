@@ -202,7 +202,7 @@ fn a_folded_mask_blends_like_a_computed_one() {
     let k = Kernel::x()
         .gt(&Kernel::constant(0.0))
         .and(&folded)
-        .select(&Kernel::constant(7.0), &Kernel::constant(9.0));
+        .select(Kernel::constant(7.0), Kernel::constant(9.0));
     let jit = jit_cache::compile(&k, pixelflow_ir::LatticeShape::POINT)
         .expect("mask kernel compiles")
         .kernel;

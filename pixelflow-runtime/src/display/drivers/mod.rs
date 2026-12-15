@@ -14,8 +14,3 @@ pub use metal::MetalDisplayDriver;
 // pub mod x11;
 // #[cfg(use_x11_display)]
 // pub use x11::X11DisplayDriver;
-
-#[cfg(use_web_display)]
-pub mod web;
-#[cfg(use_web_display)]
-pub use web::WebDisplayDriver;

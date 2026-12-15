@@ -122,6 +122,9 @@ impl Method {
         if name == CLONE && arity == 0 {
             return Some(Self::Clone);
         }
+        if name == "trunc_to_int" && arity == 0 {
+            return Some(Self::Op(OpKind::TruncToInt));
+        }
         if name == "at" && arity == 2 {
             return Some(Self::At);
         }
@@ -145,7 +148,8 @@ impl Method {
         let libraries = LibraryMethod::ALL
             .into_iter()
             .map(|(_, spelling, arguments)| (spelling, arguments));
-        ops.chain(libraries).chain([(CLONE, 0), ("at", 2)])
+        ops.chain(libraries)
+            .chain([(CLONE, 0), ("at", 2), ("trunc_to_int", 0)])
     }
 }
 

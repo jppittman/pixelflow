@@ -47,6 +47,17 @@ fn application_send_delivers_each_engine_event_on_the_lane_of_its_variant() {
     Application::send(
         &handle,
         EngineEvent::Data(EngineEventData::RequestFrame {
+            target: pixelflow_runtime::display::messages::FrameTarget {
+                surface: pixelflow_runtime::display::messages::Surface {
+                    id: pixelflow_runtime::display::messages::WindowId::PRIMARY,
+                    width_px: 800,
+                    height_px: 600,
+                    frame_width: 800,
+                    frame_height: 600,
+                    scale: 1.,
+                },
+                generation: pixelflow_runtime::display::messages::Generation::NONE.next(),
+            },
             timestamp: now,
             target_timestamp: now + Duration::from_millis(16),
             refresh_interval: Duration::from_millis(16),

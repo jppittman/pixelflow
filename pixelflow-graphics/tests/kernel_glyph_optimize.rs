@@ -14,10 +14,10 @@
 //! exact stages `Lattice::bake` runs — so a regression in CSE or extraction
 //! shows up as a hard number, not a benchmark whisper.
 
-use pixelflow_graphics::fonts::{loop_blinn, Contour, Font, Outline, Segment};
+use pixelflow_graphics::fonts::{Contour, Font, Outline, Segment, loop_blinn};
+use pixelflow_ir::OpKind;
 use pixelflow_ir::arena::{ExprArena, ExprId, ExprNode};
 use pixelflow_ir::passes::lower_dwrt_owned;
-use pixelflow_ir::OpKind;
 
 const FONT_DATA: &[u8] = include_bytes!("../assets/DejaVuSansMono-Fallback.ttf");
 
@@ -215,10 +215,10 @@ fn lowered_glyph_ops_are_all_egraph_representable() {
             }
             _ => None,
         };
-        if let Some(k) = kind {
-            if !pixelflow_search::runtime::is_egraph_representable(k) {
-                missing.insert(format!("{k:?}"));
-            }
+        if let Some(k) = kind
+            && !pixelflow_search::runtime::is_egraph_representable(k)
+        {
+            missing.insert(format!("{k:?}"));
         }
         stack.extend(lowered.children(id));
     }

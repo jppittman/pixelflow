@@ -23,15 +23,14 @@ pub fn y() -> Kernel {
     Kernel::y()
 }
 
-/// Whether two kernels are one program: the same canonical key, which is what
-/// the JIT cache keys on. The tables beside it say which argument each slot
+/// Compare the canonical expressions after linking call boundaries. The tables beside it say which argument each slot
 /// binds, and two instances of one argument are two identities.
 pub fn assert_same_program(written: &Kernel, built: &Kernel) {
-    let (written_arena, written_root) = written.parts();
-    let (built_arena, built_root) = built.parts();
+    let (written_arena, written_root) = written.linked_parts();
+    let (built_arena, built_root) = built.linked_parts();
     assert_eq!(
-        canonical(written_arena, written_root).key,
-        canonical(built_arena, built_root).key,
+        canonical(&written_arena, written_root).key,
+        canonical(&built_arena, built_root).key,
         "written: {}\nbuilt:   {}",
         written_arena.display(written_root),
         built_arena.display(built_root),

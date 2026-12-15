@@ -90,10 +90,10 @@
 #[path = "common/exact_area.rs"]
 mod exact_area;
 
-use exact_area::{coverage, screen_pieces, signed_area, Grid, Piece, Point};
+use exact_area::{Grid, Piece, Point, coverage, screen_pieces, signed_area};
 use pixelflow_core::{Kernel, Lattice, Manifold, Uniform};
 use pixelflow_graphics::fonts::{
-    loop_blinn, Contour, Font, FontPrograms, GlyphAtlas, GlyphRows, Outline, Segment,
+    Contour, Font, FontPrograms, GlyphAtlas, GlyphRows, Outline, Segment, loop_blinn,
 };
 use std::sync::OnceLock;
 
@@ -549,8 +549,8 @@ fn the_renderer_and_the_reference_share_a_pixel() {
     let (width, height) = (9, 10);
     let glyph = loop_blinn::glyph(&outline);
     let centred = glyph.kernel().at(
-        &Kernel::x().add(&Kernel::constant(0.5)),
-        &Kernel::y().add(&Kernel::constant(0.5)),
+        Kernel::x().add(&Kernel::constant(0.5)),
+        Kernel::y().add(&Kernel::constant(0.5)),
     );
     let ours = glyph
         .bake(&centred, Lattice::frame(width, height))
@@ -650,8 +650,8 @@ fn id_tree(id: &Kernel, glyphs: &[Kernel], first: usize) -> Kernel {
     }
     let half = glyphs.len() / 2;
     id.lt(&Kernel::constant((first + half) as f32)).select(
-        &id_tree(id, &glyphs[..half], first),
-        &id_tree(id, &glyphs[half..], first + half),
+        id_tree(id, &glyphs[..half], first),
+        id_tree(id, &glyphs[half..], first + half),
     )
 }
 
@@ -682,8 +682,8 @@ fn a_program_of_glyph_units_draws_each_glyph() {
                 .expect("an ASCII glyph")
                 .kernel()
                 .at(
-                    &Kernel::x().add(&Kernel::constant(0.5)),
-                    &Kernel::y().add(&Kernel::constant(0.5)),
+                    Kernel::x().add(&Kernel::constant(0.5)),
+                    Kernel::y().add(&Kernel::constant(0.5)),
                 )
         })
         .collect();

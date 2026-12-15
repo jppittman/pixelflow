@@ -60,6 +60,14 @@ pub(crate) fn emit_kernel(
                 items.extend(emit_const(c, analyzed.consts[&Name::of(&c.name)]));
             }
             for entry in fns.iter().filter(|f| f.role() == Role::Entry) {
+                if let Some(field) = entry.field_result() {
+                    items.extend(Staged::field(entry, field, analyzed)?);
+                    continue;
+                }
+                if entry.returns_word() {
+                    items.extend(Staged::word(entry, analyzed)?);
+                    continue;
+                }
                 if entry.takes_a_kernel() {
                     let body = Staged::lower(entry.callable(), analyzed)?;
                     items.extend(emit_entry(entry, &body, analyzed));
@@ -179,7 +187,7 @@ fn emit_entry(entry: &FnItem, body: &TokenStream, analyzed: &AnalyzedKernel) -> 
     let params = entry.params.iter().map(|p| {
         let (name, ty) = (&p.name, &p.ty);
         match p.is_kernel() {
-            true => quote!(#name: &::pixelflow_core::Kernel),
+            true => quote!(#name: impl ::core::convert::Into<::pixelflow_core::Kernel>),
             false => quote!(#name: #ty),
         }
     });

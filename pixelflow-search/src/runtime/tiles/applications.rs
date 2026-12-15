@@ -1,0 +1,435 @@
+//! Pointwise call search. Each call class contains a named composite and
+//! its expansion. Only the extractor sees tile-local facts and prices.
+use super::super::{Job, OptimizationError, canonical, saturated_for};
+use super::{Frozen, TilePlan, runtime_optimizer, score};
+use crate::egraph::{
+    CostFunction, CostModel, ENode,
+    extract::{Pricing, extract_dag_over},
+};
+use pixelflow_ir::{
+    ExprArena, ExprId, ExprNode, Kernel, KernelKey, KernelStore, LatticeShape, Lit, OpKind,
+    Variance,
+    arena::{UniformDecl, UniformIdentity},
+    variance::compute_arena_variance,
+};
+use std::collections::BTreeMap;
+
+/// A candidate and the decisions that survived parent extraction.
+pub struct ApplicationPlan {
+    /// Fully linked code ready for emission.
+    pub plan: TilePlan,
+    /// Distinct call sites before optimization.
+    pub calls: usize,
+    /// Named sites still reachable at link time.
+    pub held: usize,
+    /// Referent of each retained application, once per call site.
+    pub retained_callees: Vec<KernelKey>,
+}
+
+struct Prices {
+    base: CostModel,
+    calls: BTreeMap<KernelKey, usize>,
+}
+impl CostFunction for Prices {
+    fn node_cost(&self, node: &ENode, parent: Option<OpKind>) -> usize {
+        match node {
+            ENode::Ref { key } => self.calls[key],
+            _ => self.base.node_cost(node, parent),
+        }
+    }
+}
+
+// Check actual argument values, independent of the syntax extraction might
+// later select. Unknown operations give no proof and remain in the expression.
+fn sample(a: &ExprArena, id: ExprId, axis: u8, x: f32) -> Option<Lit> {
+    let at = |id| sample(a, id, axis, x);
+    match a.node(id) {
+        ExprNode::Var(v) if v == axis => Some(Lit::Real(x)),
+        ExprNode::Const(v) => Some(v),
+        ExprNode::Unary(op @ OpKind::Floor, u) => op.eval_unary(at(u)?),
+        ExprNode::Binary(op @ (OpKind::Mul | OpKind::Div | OpKind::Add | OpKind::Sub), u, v) => {
+            op.eval_binary(at(u)?, at(v)?)
+        }
+        _ => None,
+    }
+}
+pub(super) fn partition(
+    a: &ExprArena,
+    id: ExprId,
+    v: Variance,
+    extent: [u32; 2],
+) -> Option<(usize, u32)> {
+    let axis = if v == Variance::X {
+        0
+    } else if v == Variance::Y {
+        1
+    } else {
+        return None;
+    };
+    let n = extent[axis];
+    let at = |i: u32| {
+        sample(a, id, axis as u8, i as f32 + 0.5)?
+            .real()
+            .map(f32::to_bits)
+    };
+    let step = (1..n).find(|&i| at(i) != Some(0f32.to_bits()))?;
+    if step < 2 || !n.is_multiple_of(step) {
+        return None;
+    }
+    (0..n)
+        .all(|i| at(i) == Some(((i / step) as f32).to_bits()))
+        .then_some((axis, step))
+}
+
+struct Call {
+    callee: KernelKey,
+    args: [ExprId; 2],
+}
+struct Body {
+    arena: ExprArena,
+    root: ExprId,
+    work: u128,
+    variance: Variance,
+}
+
+/// Compare early expansion with late linking in the same e-class.
+/// Caller and child may capture uniforms and tables. Nested calls in
+/// arguments have their own e-classes. Each child is also extracted for
+/// its projected argument domain. Only complete pointwise tiles are legal.
+pub fn applications(a: &ExprArena, root: ExprId, extent: [u32; 2]) -> Vec<ApplicationPlan> {
+    assert!(extent.iter().all(|n| (1..=1 << 23).contains(n)));
+    if !a.names_a_kernel() {
+        return super::discover(a, root, extent)
+            .into_iter()
+            .map(|plan| ApplicationPlan {
+                plan,
+                calls: 0,
+                held: 0,
+                retained_callees: Vec::new(),
+            })
+            .collect();
+    }
+    search(a, root, extent, partition).expect("application search admission")
+}
+
+// The renderer supplies one physical traversal. Tile-local substitutions
+// require an outer driver and must never leak into that program.
+pub(in crate::runtime) fn frame(
+    a: &ExprArena,
+    root: ExprId,
+    shape: LatticeShape,
+) -> Option<Result<(ExprArena, ExprId), OptimizationError>> {
+    if !a.nodes().any(|(_, n)| matches!(n, ExprNode::Apply(..))) {
+        return None;
+    }
+    if !super::pointwise(a, root) {
+        return None;
+    }
+    Some(
+        search(a, root, shape.extent(), |_, _, _, _| None).map(|plans| {
+            let p = plans.into_iter().next().expect("frame traversal").plan;
+            (p.arena, p.root)
+        }),
+    )
+}
+
+pub(super) fn search(
+    a: &ExprArena,
+    root: ExprId,
+    extent: [u32; 2],
+    factor: impl Fn(&ExprArena, ExprId, Variance, [u32; 2]) -> Option<(usize, u32)>,
+) -> Result<Vec<ApplicationPlan>, OptimizationError> {
+    let mut optimizer = runtime_optimizer(LatticeShape::new(extent));
+    let (a, root) = a.compact(root);
+    let a = &a;
+    let var = compute_arena_variance(a);
+    let mut calls = BTreeMap::new();
+    let mut partitions = BTreeMap::new();
+    let mut widths = [vec![extent[0]], vec![extent[1]]];
+    let mut caller = ExprArena::new();
+    let mut cuts = vec![];
+    let mut leaves = BTreeMap::new();
+    let mut alternatives = vec![];
+    for (id, node) in a.nodes() {
+        if let ExprNode::Ref(key) = node {
+            let k = KernelStore::resolve(key).expect("named body");
+            let (body, r) = k.linked_parts();
+            cuts.push((id, caller.splice(&body, r)));
+            continue;
+        }
+        let ExprNode::Apply(callee, x, y) = node else {
+            continue;
+        };
+        for arg in [x, y] {
+            let proof = partitions
+                .entry(arg)
+                .or_insert_with(|| factor(a, arg, var[arg.0 as usize], extent));
+            if let Some((axis, d)) = *proof
+                && !widths[axis].contains(&d)
+            {
+                widths[axis].push(d);
+            }
+        }
+        let mut unit = ExprArena::new();
+        let entry = unit.splice(a, id);
+        let key = KernelStore::intern(&Kernel::from_parts(unit, entry));
+        leaves.insert(key, var[id.0 as usize]);
+        let leaf = caller.push_ref(key);
+        let args = [x, y].map(|arg| caller.splice_replacing(a, arg, &cuts));
+        let k = KernelStore::resolve(callee).expect("application body");
+        let (body, r) = k.linked_parts();
+        let r = caller.splice(&body, r);
+        let expansion = caller.warp(r, args);
+        alternatives.push((leaf, expansion));
+        cuts.push((id, leaf));
+        calls.insert(
+            key,
+            Call {
+                callee,
+                args: [x, y],
+            },
+        );
+    }
+    let outer = caller.splice_replacing(a, root, &cuts);
+    let job = Job {
+        arena: &caller,
+        root: outer,
+        leaves: &leaves,
+        alternatives: &alternatives,
+    };
+    let canon = canonical(&caller, outer);
+    let obtained = saturated_for(&job, &canon, &mut optimizer)
+        .map_err(|reason| OptimizationError::Admission { unit: None, reason })?;
+    let frozen = obtained.saturated.frozen.problem();
+    let graph = frozen.egraph();
+    let class = frozen.root();
+    // Key the child selection by the surviving formal axes and the caller's
+    // traversal. Equal extents alone cannot distinguish a transpose.
+    // Several sites can share a coordinate. Expand it once across all
+    // schedules, even when the coordinate itself contains applications.
+    let mut expanded = a.clone();
+    let coordinates: BTreeMap<_, _> = partitions
+        .keys()
+        .map(|&arg| (arg, pixelflow_ir::passes::expand_refs(&mut expanded, arg)))
+        .collect();
+    let mut bodies = BTreeMap::new();
+    let mut plans = vec![];
+    for &w in &widths[0] {
+        for &h in &widths[1] {
+            let tile = [w, h];
+            let shape = LatticeShape::new(tile);
+            let mut prices = Prices {
+                base: CostModel::latency_prior(),
+                calls: BTreeMap::new(),
+            };
+            let mut facts = vec![];
+            let mut blocks = BTreeMap::new();
+            let mut links = BTreeMap::new();
+            for (&key, call) in &calls {
+                let mut body = ExprArena::new();
+                let args = call.args.map(|arg| {
+                    if let Some((axis, step)) = partitions[&arg]
+                        && tile[axis] == step
+                    {
+                        let decl = *blocks.entry(axis).or_insert_with(|| UniformDecl {
+                            id: UniformIdentity::mint(),
+                            default: 0.,
+                        });
+                        let slot = body.declare_uniform(decl);
+                        return body.push_uniform(slot);
+                    }
+                    body.splice(&expanded, coordinates[&arg])
+                });
+                let deps = compute_arena_variance(&body);
+                let actual = args.map(|arg| deps[arg.0 as usize]);
+                let pullback = |formal: Variance| {
+                    let mut v = Variance::CONST;
+                    for (axis, arg) in actual.iter().enumerate() {
+                        if formal.depends_on(axis as u8) {
+                            v = v.union(*arg);
+                        }
+                    }
+                    v
+                };
+                let child = bodies
+                    .entry((call.callee, tile, actual.map(Variance::bits)))
+                    .or_insert_with(|| -> Result<Body, OptimizationError> {
+                        let k = KernelStore::resolve(call.callee).expect("interned child");
+                        let (src, r) = k.parts();
+                        let optimized = super::super::optimize_runtime_arena(
+                            src,
+                            r,
+                            child_shape(shape, actual),
+                        )?;
+                        let (arena, root) = &*optimized;
+                        let formal = compute_arena_variance(arena);
+                        let work = arena
+                            .nodes()
+                            .map(|(id, _)| {
+                                let scope = pullback(formal[id.0 as usize]);
+                                prices.base.cost(arena.kind(id)) as u128
+                                    * u128::from(shape.evals(scope))
+                            })
+                            .sum();
+                        Ok(Body {
+                            arena: arena.clone(),
+                            root: *root,
+                            work,
+                            variance: pullback(formal[root.0 as usize]),
+                        })
+                    })
+                    .as_ref()
+                    .map_err(|e| *e)?;
+                facts.push((key, child.variance));
+                let arguments: u128 = body
+                    .nodes()
+                    .map(|(id, _)| {
+                        prices.base.cost(body.kind(id)) as u128
+                            * u128::from(shape.evals(deps[id.0 as usize]))
+                    })
+                    .sum();
+                // The DP multiplies a leaf's unit cost by its frequency.
+                let price =
+                    (child.work + arguments).div_ceil(u128::from(shape.evals(child.variance)));
+                prices
+                    .calls
+                    .insert(key, usize::try_from(price).expect("call price overflow"));
+                let r = body.splice(&child.arena, child.root);
+                let result = body.warp(r, args);
+                links.insert(key, (body, result));
+            }
+            let view = graph.projected(facts);
+            let problem = Frozen::new(&view, class);
+            let dag = extract_dag_over(
+                problem.problem(),
+                &Pricing {
+                    costs: &prices,
+                    shape,
+                },
+            );
+            let (mut out, r) = dag.materialize(&view);
+            #[cfg(feature = "saturation-telemetry")]
+            if tile == extent {
+                obtained.record(dag.report, &out, r);
+            }
+            let retained_callees: Vec<_> = out
+                .nodes()
+                .filter_map(|(_, n)| match n {
+                    ExprNode::Ref(key) => Some(calls[&key].callee),
+                    _ => None,
+                })
+                .collect();
+            let linked = pixelflow_ir::passes::link(&mut out, r, &links);
+            let mut clean = ExprArena::new();
+            let root = clean.splice(&out, linked);
+            let mut axes = Vec::new();
+            let mut uniforms = Vec::new();
+            for (&axis, block) in &blocks {
+                if clean.uniforms().iter().any(|u| u.id == block.id) {
+                    axes.push(axis);
+                    uniforms.push(*block);
+                }
+            }
+            uniforms.extend_from_slice(a.uniforms());
+            for &decl in clean.uniforms() {
+                if !uniforms.iter().any(|u| u.id == decl.id) {
+                    uniforms.push(decl);
+                }
+            }
+            let (clean, root) = clean.relink(root, clean.buffers(), &uniforms);
+            plans.push(ApplicationPlan {
+                plan: score(clean, root, extent, tile, axes),
+                calls: calls.len(),
+                held: retained_callees.len(),
+                retained_callees,
+            });
+        }
+    }
+    Ok(plans)
+}
+
+// The child DP needs a rectangle. Independent axes can be permuted
+// directly. For coupled arguments preserve the number of joint visits
+// and the outer argument's frequency. Never take a Cartesian product
+// of two projections of the same traversal. Individual nodes are priced
+// with their exact pulled-back dependencies above.
+fn child_shape(parent: LatticeShape, [a, b]: [Variance; 2]) -> LatticeShape {
+    let [w, h] = parent.extent();
+    let independent = |v| match v {
+        Variance::CONST => Some(1),
+        Variance::X => Some(w),
+        Variance::Y => Some(h),
+        _ => None,
+    };
+    if a.intersection(b) == Variance::CONST
+        && let (Some(x), Some(y)) = (independent(a), independent(b))
+    {
+        return LatticeShape::new([x, y]);
+    }
+    let visits = parent.evals(a.union(b));
+    let outer = parent.evals(b);
+    // A large two-dimensional frame may not fit on a single u32 axis.
+    // Its original factorization still preserves the joint visit count.
+    match (u32::try_from(visits / outer), u32::try_from(outer)) {
+        (Ok(x), Ok(y)) => LatticeShape::new([x, y]),
+        _ => parent,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pixelflow_ir::arena::{BufferDecl, BufferIdentity};
+
+    #[test]
+    fn nested_warps_share_their_callers_domain() {
+        let xy = Variance::COORDS;
+        for extent in [[1920, 1080], [100_000, 100_000]] {
+            let frame = LatticeShape::new(extent);
+            let mut domain = frame;
+            for _ in 0..4 {
+                domain = child_shape(domain, [xy, xy]);
+                assert_eq!(domain.evals(xy), frame.evals(xy));
+            }
+        }
+        let frame = LatticeShape::new([1920, 1080]);
+        assert_eq!(child_shape(frame, [xy, Variance::Y]), frame);
+        assert_eq!(
+            child_shape(frame, [Variance::Y, Variance::Y]).extent(),
+            [1, 1080]
+        );
+        assert_eq!(
+            child_shape(frame, [Variance::Y, Variance::X]).extent(),
+            [1080, 1920]
+        );
+    }
+
+    #[test]
+    fn application_survives_only_where_its_coordinates_repeat() {
+        let mut a = ExprArena::new();
+        let slot = a.declare_buffer(BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 16,
+            height: 8,
+        });
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let r = a.push_gather(slot, x, y);
+        let lookup = Kernel::from_parts(a, r);
+        let bucket = |k: Kernel, n| k.div(&Kernel::constant(n)).floor();
+        let call = lookup.at(bucket(Kernel::x(), 7.), bucket(Kernel::y(), 3.));
+        let call = pixelflow_ir::Uniform::new(3.).kernel().add(&call);
+        let (arena, root) = call.parts();
+        let plans = applications(arena, root, [112, 24]);
+        let cell = plans
+            .iter()
+            .find(|p| p.plan.tile == [7, 3])
+            .expect("coordinate partition");
+        assert_eq!(cell.held, 1);
+        assert_eq!(cell.plan.arena.buffers().len(), 1);
+        assert_eq!(cell.plan.axes.len(), 2);
+        assert_eq!(&cell.plan.arena.uniforms()[2..], arena.uniforms());
+        assert!(cell.plan.cost < plans[0].plan.cost);
+        assert!(!cell.plan.arena.names_a_kernel());
+    }
+}

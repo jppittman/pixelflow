@@ -1,7 +1,7 @@
 [package]
 name = "pixelflow-codegen"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
 rust-version.workspace = true
 description = "Expression graphs to machine code: per-ISA emitters, executable memory, and the compile cache"
 
@@ -13,12 +13,15 @@ bench = false
 workspace = true
 
 [features]
+schedule-experiment = []
+metal = ["dep:cc"]
 # Forwards to `pixelflow-search/saturation-telemetry`: `jit_cache::compile`
 # calls into `pixelflow_search::runtime::optimize_runtime_arena`, whose
 # telemetry hook is what this actually enables.
 saturation-telemetry = ["pixelflow-search/saturation-telemetry"]
 
 [dependencies]
+wasm-encoder = { version = "0.240", default-features = false }
 pixelflow-ir = { path = "../pixelflow-ir" }
 # The compile entries own the optimize-then-emit pipeline, which is the reason
 # this crate sits ABOVE the e-graph rather than beside it. Callers ask for a
@@ -35,3 +38,6 @@ pixelflow-ir = { path = "../pixelflow-ir" }
 [[bench]]
 name = "collapse_overhead"
 harness = false
+
+[build-dependencies]
+cc = { version = "1", optional = true }

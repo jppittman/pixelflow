@@ -3,8 +3,8 @@
 use super::TerminalEmulator;
 use crate::{
     ansi::commands::{
-        AnsiCommand, C0Control, CsiCommand, EscCommand, DA1_RESPONSE_VT102, DSR_DEFAULT,
-        DSR_REPORT_CURSOR_POSITION, DSR_RESPONSE_OK, DSR_STATUS_OK,
+        AnsiCommand, C0Control, CsiCommand, DA1_RESPONSE_VT102, DSR_DEFAULT,
+        DSR_REPORT_CURSOR_POSITION, DSR_RESPONSE_OK, DSR_STATUS_OK, EscCommand,
     },
     term::{
         action::EmulatorAction,

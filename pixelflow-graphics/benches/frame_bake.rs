@@ -17,11 +17,11 @@
 //! row copy — so the bench measures the shipped path rather than a
 //! reconstruction of it.
 
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{Criterion, black_box, criterion_group, criterion_main};
 use pixelflow_core::{CellGridMetrics, CellGridProgram, CellGridShape, IndexRange};
+use pixelflow_graphics::render::Pixel;
 use pixelflow_graphics::render::color::Rgba8;
 use pixelflow_graphics::render::scene::compile_cell_grid_for;
-use pixelflow_graphics::render::Pixel;
 use std::sync::Arc;
 
 /// A 2560x1584 frame of 12x24 cells: 213x66 — a full-screen terminal.
