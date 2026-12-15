@@ -1,7 +1,7 @@
 //! The backend is chosen at the point that demands the field. The field
 //! itself remains composable without a device, an allocation or a schedule.
 
-use super::{Cpu, Lattice, manifold::Manifold};
+use super::Lattice;
 use pixelflow_ir::Kernel;
 
 /// Specialize a field once at the requested extent. Implementations retain
@@ -51,68 +51,18 @@ impl<B: LatticeBackend> Lattice<B> {
     }
 }
 
-impl LatticeBackend for Cpu {
-    type Baked = super::DiscreteManifold;
-
-    fn bake(&self, kernel: &Kernel, extent: [u32; 2]) -> Self::Baked {
-        Lattice::new(extent).bake_cpu(kernel)
-    }
-
-    type Real = Manifold;
-    type Pixels = Manifold;
-
-    fn compile(&self, kernel: &Kernel, extent: [u32; 2]) -> Manifold {
-        Manifold::compile(kernel, extent)
-    }
-
-    fn compile_pixels(&self, kernel: &Kernel, extent: [u32; 2]) -> Manifold {
-        Manifold::compile_pixels(kernel, extent)
-    }
-}
-
-#[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: device export
-pub use device::Metal;
-
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod cpu;
 #[cfg(all(feature = "metal", target_os = "macos"))]
-mod device {
-    use super::*;
-    use alloc::boxed::Box;
-    use pixelflow_codegen::metal::{Program, Surface};
-    use pixelflow_ir::LatticeShape;
+mod metal;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub use metal::Metal;
 
-    /// Tabulate on the default Metal device.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub struct Metal;
+mod wasm;
+pub use wasm::LinkedLine;
 
-    impl LatticeBackend for Metal {
-        type Baked = Result<pixelflow_codegen::metal::Plane, Box<dyn core::error::Error>>;
-
-        fn bake(&self, kernel: &Kernel, extent: [u32; 2]) -> Self::Baked {
-            if extent.contains(&0) {
-                return Ok(Default::default());
-            }
-            self.compile(kernel, extent)?.into_plane()
-        }
-
-        type Real = Result<Program<f32>, Box<dyn core::error::Error>>;
-        type Pixels = Result<Program<u32>, Box<dyn core::error::Error>>;
-
-        fn compile(&self, kernel: &Kernel, extent: [u32; 2]) -> Self::Real {
-            Program::compile(kernel, LatticeShape::new(extent))
-        }
-
-        fn compile_pixels(&self, kernel: &Kernel, extent: [u32; 2]) -> Self::Pixels {
-            Program::pixels(kernel, LatticeShape::new(extent))
-        }
-    }
-
-    impl Lattice<Metal> {
-        /// Prepare packed BGRA output for a platform-owned texture.
-        pub fn compile_surface(
-            &self,
-            kernel: &Kernel,
-        ) -> Result<Program<Surface>, Box<dyn core::error::Error>> {
-            Program::bgra(kernel, self.extent)
-        }
-    }
+/// A prepared, index-sampled row. Preparation and linking precede the pull.
+pub trait SampleLine {
+    /// Fill exactly one row at the requested sample indices.
+    fn collapse_into(&mut self, range: crate::IndexRange, out: &mut [f32]);
 }

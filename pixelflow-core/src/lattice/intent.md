@@ -6,6 +6,8 @@
 `Manifold` is the kernel compiled at a lattice's shape.
 
 ## Owns
+- Portable ranges and cycle lengths. The native and linked row backends
+  consume the same `IndexRange` through `SampleLine`.
 - The law: `Lattice` has one field, so no origin turns it into `f ∘ shift`.
 - Where a sample is taken. `PlaneRegion`'s origin is private; each constructor
   fixes one convention: `at_index` (the raw index, for `collapse` and

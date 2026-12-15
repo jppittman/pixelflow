@@ -397,6 +397,7 @@ fn bake_lays_the_plane_out_row_major() {
 mod bilinear_sampler {
     use super::*;
     use crate::BilinearSampler;
+    use alloc::vec;
 
     /// One point of the sampler, read the way its production caller composes
     /// it: the blend as a `Kernel`, compiled at a shape and collapsed with
@@ -761,4 +762,32 @@ fn shared_shading_respects_overlaps_mixed_batches_and_tail() {
         };
         assert_eq!(value, expected, "column {i}");
     }
+}
+
+#[test]
+fn linked_row_respects_nonzero_origins_and_partial_tails() {
+    use crate::IndexRange;
+    use alloc::boxed::Box;
+    let mut line = LinkedLine::<4>::with_context((), Box::new([2., 0.]), 1, |(), args, out| {
+        *out = core::array::from_fn(|i| (args[1] + i as f32) * args[0]);
+    });
+    let mut out = [-1.; 8];
+    line.collapse_into(IndexRange::new(3, 0, 6, 1), &mut out[1..7]);
+    assert_eq!(out, [-1., 6., 8., 10., 12., 14., 16., -1.]);
+    line.collapse_into(IndexRange::new(0, 0, 1, 1), &mut out[..1]);
+    assert_eq!(out[0], 0.);
+}
+
+#[test]
+fn portable_uniform_block_matches_native_link_order() {
+    use crate::{Uniform, UniformBlock};
+    let a = Uniform::new(3.);
+    let b = Uniform::new(5.);
+    let field = b.kernel().sub(&a.kernel());
+    let native = Lattice::index(4).compile(&field);
+    let mut portable = UniformBlock::for_kernel(&field);
+    assert_eq!(portable.values(), native.block().values());
+    portable.set(a, 7.).unwrap();
+    assert_eq!(portable.get(a).unwrap(), 7.);
+    assert_eq!(portable.get(b).unwrap(), 5.);
 }

@@ -402,6 +402,15 @@ impl OpKind {
         Self::ALL.into_iter()
     }
 
+    /// Whether a node of this operation may have `count` children: its own
+    /// arity, or any count for `Tuple`, the one operation of variable arity
+    /// (its [`Self::arity`] is 0). A node's arity view is its child count, so
+    /// a two-child `Tuple` is read, written and rebuilt as a binary node.
+    #[must_use]
+    pub fn takes(self, count: usize) -> bool {
+        self.arity() == count || self == Self::Tuple
+    }
+
     /// Get the arity of the operation.
     #[must_use]
     pub const fn arity(self) -> usize {

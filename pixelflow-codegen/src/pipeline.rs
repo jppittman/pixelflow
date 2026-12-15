@@ -16,8 +16,8 @@ use crate::program::{
     Collapse, Domain, FactorDemand, Factored, Layout, Lowered, Nest, Own, arena_to_schedule,
 };
 use core::marker::PhantomData;
-use pixelflow_ir::LatticeShape;
 use pixelflow_ir::arena::{ExprArena, ExprId, UniformDecl, UniformId, UniformIdentity};
+use pixelflow_ir::{LatticeShape, Term};
 
 /// The two per-call scalars every collapse reads: where the lattice's sample
 /// `(0, 0)` lies, `x0` then `y0`.
@@ -56,14 +56,21 @@ fn origin_slots(arena: &ExprArena) -> [UniformId; 2] {
 }
 
 /// `passes::legalize_front`: names and derivatives, before the lattice.
-struct Front<'a>(PhantomData<&'a ExprArena>);
+///
+/// The front of the chain and the one place a term enters the open phase:
+/// `legalize_front` is an arena pass (`pixelflow-ir` owns it), so the term is
+/// spliced into an arena of its own here, once, and every stage below
+/// works on that.
+struct Front<'a>(PhantomData<Term<'a>>);
 
 impl<'a> Pass for Front<'a> {
-    type Input = (&'a ExprArena, ExprId);
+    type Input = Term<'a>;
     type Output = (ExprArena, ExprId);
 
-    fn run(self, (arena, root): Self::Input) -> Result<Self::Output, CompileError> {
-        pixelflow_ir::passes::legalize_front(arena, root).map_err(CompileError::Legalize)
+    fn run(self, term: Self::Input) -> Result<Self::Output, CompileError> {
+        let mut arena = ExprArena::new();
+        let root = arena.splice_term(term);
+        pixelflow_ir::passes::legalize_front(&arena, root).map_err(CompileError::Legalize)
     }
 }
 
@@ -92,7 +99,7 @@ impl Pass for Back {
 fn legalization<'a>(
     shape: LatticeShape,
     lanes: u32,
-) -> impl Pass<Input = (&'a ExprArena, ExprId), Output = Factored> {
+) -> impl Pass<Input = Term<'a>, Output = Factored> {
     let domain = Domain {
         shape,
         origin: origin(),
@@ -141,8 +148,39 @@ pub fn legalize(
     shape: LatticeShape,
 ) -> Result<(ExprArena, ExprId), CompileError> {
     let lanes = (crate::jit_vector_bytes() / core::mem::size_of::<f32>()) as u32;
-    let factored = legalization(shape, lanes).run((arena, root))?;
+    let factored = legalization(shape, lanes).run(arena.term(root))?;
     Ok((factored.arena, factored.root))
+}
+
+/// [`legalize`] of a term: what a compile runs before scheduling, read from the
+/// term itself (docs/compiler/2026-12-14-one-term-two-phases.md §2).
+///
+/// # Errors
+///
+/// As [`legalize`].
+pub fn legalize_term(
+    term: Term<'_>,
+    shape: LatticeShape,
+) -> Result<(ExprArena, ExprId), CompileError> {
+    let lanes = (crate::jit_vector_bytes() / core::mem::size_of::<f32>()) as u32;
+    let factored = legalization(shape, lanes).run(term)?;
+    Ok((factored.arena, factored.root))
+}
+
+/// [`compile`] of a term: the term spliced into an arena of its own, then
+/// compiled (docs/compiler/2026-12-14-one-term-two-phases.md §2).
+///
+/// # Errors
+///
+/// As [`compile`].
+///
+/// # Panics
+///
+/// As [`compile`].
+pub fn compile_term(term: Term<'_>, shape: LatticeShape) -> Result<CompileResult, CompileError> {
+    let mut arena = ExprArena::new();
+    let root = arena.splice_term(term);
+    compile(&arena, root, shape)
 }
 
 /// Compile an [`ExprArena`] DAG into a
@@ -201,7 +239,7 @@ pub fn compile(
             .then(Own)
             .then(Layout)
     };
-    emit::native(front, (arena, root))
+    emit::native(front, arena.term(root))
 }
 
 #[cfg(test)]
@@ -211,14 +249,9 @@ pub(crate) mod tests {
 
     /// The stages that make a schedule, at a width a test chooses: everything
     /// a compile runs before scoping.
-    pub(crate) fn schedule_for(
-        a: &ExprArena,
-        root: ExprId,
-        shape: LatticeShape,
-        lanes: u32,
-    ) -> Lowered {
+    pub(crate) fn schedule_for(term: Term<'_>, shape: LatticeShape, lanes: u32) -> Lowered {
         let schedule = legalization(shape, lanes).then(Lower);
-        schedule.run((a, root)).expect("legalize")
+        schedule.run(term).expect("legalize")
     }
 
     /// Where the stages put a fold whose bound is a count: a lattice of two
@@ -232,8 +265,7 @@ pub(crate) mod tests {
     fn nest_of(kernel: &pixelflow_ir::Kernel) -> crate::program::ScopedSchedule<()> {
         use crate::program::Nest;
 
-        let (a, root) = kernel.parts();
-        let schedule = schedule_for(a, root, TWO_BATCHES, FOUR_LANES);
+        let schedule = schedule_for(kernel.term(), TWO_BATCHES, FOUR_LANES);
         Nest.run(schedule).expect("the schedule nests")
     }
 
@@ -424,7 +456,7 @@ pub(crate) mod tests {
             root: new_root,
             ..
         } = legalization(LatticeShape::new([4, 1]), FOUR_LANES)
-            .run((&a, root))
+            .run(a.term(root))
             .expect("legalize");
         // The arena holds the kernel's two folds and no loop of the lattice's.
         assert_eq!(
@@ -482,7 +514,7 @@ pub(crate) mod tests {
             root: new_root,
             ..
         } = legalization(LatticeShape::new([4, 2]), FOUR_LANES)
-            .run((&a, root))
+            .run(a.term(root))
             .expect("legalize");
 
         // An arena keeps the nodes a rebuild replaced, so only what the root
@@ -523,7 +555,7 @@ pub(crate) mod tests {
         };
         assert_eq!(fold, valued[0]);
 
-        let lowered = schedule_for(&a, root, LatticeShape::new([4, 2]), FOUR_LANES);
+        let lowered = schedule_for(a.term(root), LatticeShape::new([4, 2]), FOUR_LANES);
         let scoped = Nest.run(lowered).expect("the schedule nests");
         let schedule: Vec<&Def> = core::iter::once(&scoped.body)
             .map(|region| &region.schedule)
