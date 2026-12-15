@@ -55,6 +55,8 @@ pub fn scene(dir: &Path, size: [u32; 2], color: &Rgba, params: &[Uniform]) -> Re
         dir.join("rows.wasm"),
         pixelflow_codegen::web::row_dispatch(),
     )?;
+    let pixel_pages = p.minimum_pages()?;
+    let table_pages = p.tables.len().div_ceil(65536);
     fs::write(dir.join("tables.bin"), p.tables)?;
     fs::write(
         dir.join("bindings.rs"),
@@ -63,7 +65,7 @@ pub fn scene(dir: &Path, size: [u32; 2], color: &Rgba, params: &[Uniform]) -> Re
     fs::write(
         dir.join("layout.json"),
         format!(
-            r#"{{"extent":{size:?},"slots":{:?},"defaults":{:?}}}"#,
+            r#"{{"extent":{size:?},"tablePages":{table_pages},"pixelPages":{pixel_pages},"slots":{:?},"defaults":{:?}}}"#,
             p.slots, p.defaults
         ),
     )?;

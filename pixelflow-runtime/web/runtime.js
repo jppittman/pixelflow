@@ -60,8 +60,12 @@ export async function openRuntime({mount,signal,fail,onRenderer=()=>{}}) {
         },
         collapse() { throw Error("Audio execution outside the worklet"); },
     };
+    // Both modules import the same memory. The reactor embeds the scene
+    // tables, and the pixel module also needs one output plane and arguments.
+    const runtimePages=256;
+    const initial=Math.max(runtimePages+layout.tablePages,layout.pixelPages);
     runShared(module,signal,{
-        initial:256, modules:{pixels,...voices}, principal:{display,kernel},
+        initial, modules:{pixels,...voices}, principal:{display,kernel},
         started(exports,heap) {app=exports;memory=heap;exports.start();},
     }).then(()=>fail(Error("Engine exited")),fail);
     const startup=setTimeout(()=>fail(Error("Browser driver did not start")),15000);

@@ -26,6 +26,12 @@ struct Graph {
 }
 
 impl Pixels {
+    /// Shared memory required by the SIMD module, in 64 KiB Wasm pages.
+    pub fn minimum_pages(&self) -> Result<u64, Error> {
+        let g = &self.graph;
+        wasm::minimum_pages(g.extent, g.words, g.arena.uniforms().len())
+    }
+
     /// Emit a SIMD128 module importing shared env.memory. The exported
     /// collapse(first_row, exclusive_end, tables, args, output) takes byte
     /// addresses. Output begins at the first pixel of the supplied stripe.
@@ -42,7 +48,13 @@ impl Pixels {
                 other => Err(format!("unsupported SIMD variance {other:?}")),
             })
             .collect::<Result<Vec<_>, _>>()?;
-        wasm::pixels((&g.arena, g.root), g.extent, &g.tables, g.words, &placement)
+        wasm::pixels(
+            (&g.arena, g.root),
+            g.extent,
+            &g.tables,
+            self.minimum_pages()?,
+            &placement,
+        )
     }
 
     /// Emit a fullscreen triangle and fragment shader. The low byte is red.
@@ -142,6 +154,14 @@ mod tests {
         assert!(linked.wasm().unwrap().starts_with(b"\0asm"));
         assert!(linked.wgsl().unwrap().contains("@fragment"));
         assert!(pixels(&k, [8, 2], &[Uniform::new(7.)]).is_err());
+    }
+
+    #[test]
+    fn shared_memory_includes_the_uniform_after_a_full_plane() {
+        let u = Uniform::new(1.);
+        let k = Kernel::x().add(&u.kernel());
+        let linked = pixels(&k, [2048, 2048], &[u]).unwrap();
+        assert_eq!(linked.minimum_pages().unwrap(), 257);
     }
 
     #[test]
