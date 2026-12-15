@@ -77,7 +77,7 @@ fn main() {
             / PIECE_ROW_COLS;
         let t1 = Instant::now();
         let (legal, legal_root) =
-            pixelflow_codegen::legalize_term(kernel.term(), MEASURE_SHAPE).expect("legalize");
+            pixelflow_codegen::legalize(kernel.term(), MEASURE_SHAPE).expect("legalize");
         let legalize_t = t1.elapsed();
         println!(
             "{n:>5}  {:>12}  {:>9}  {:>9}  {pieces:>6}  {:>15}  {:>19}  {:>11}",

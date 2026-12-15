@@ -60,9 +60,8 @@ fn cancel(a: &mut ExprArena) -> ExprId {
 }
 
 fn opt_root(a: &ExprArena, root: ExprId) -> ExprNode {
-    let out = pixelflow_search::runtime::optimize_runtime_arena(
-        a,
-        root,
+    let out = pixelflow_search::runtime::optimize_runtime(
+        a.term(root),
         pixelflow_ir::LatticeShape::POINT,
     )
     .expect("pure arithmetic must optimize");

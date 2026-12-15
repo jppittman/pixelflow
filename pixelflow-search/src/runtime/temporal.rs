@@ -121,7 +121,7 @@ pub fn extract(
             shape,
         },
     );
-    let (a, r) = dag.materialize(problem.egraph());
+    let (a, r) = dag.to_arena(problem.egraph());
     #[cfg(feature = "saturation-telemetry")]
     obtained.record(dag.report, &a, r);
     Ok(job.restore_names(&obtained.saturated, &canon, a, r))

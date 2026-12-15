@@ -2,7 +2,7 @@
 //! (docs/results/2026-09-01-production-saturation-telemetry.md): write the
 //! glyph arenas core-term actually bakes, so the measurer in
 //! `pixelflow-search/src/runtime.rs` (`production_telemetry`) can replay
-//! `optimize_runtime_arena`'s calls on them and keep the `SaturationResult`
+//! `optimize_runtime`'s calls on them and keep the `SaturationResult`
 //! production discards.
 //!
 //! What core-term bakes (`core-term/src/terminal_app.rs`):
@@ -83,7 +83,7 @@ fn dump_production_glyph_arenas() {
             // shape (docs/archive/plans/2026-09-16-collapse-is-a-fold.md) — at
             // whatever shape production bakes this glyph at, `tile_px ×
             // tile_px`.
-            let (arena, root) = pixelflow_codegen::legalize_term(
+            let (arena, root) = pixelflow_codegen::legalize(
                 coverage.term(),
                 LatticeShape::new([tile_px as u32, tile_px as u32]),
             )
@@ -160,9 +160,17 @@ fn dump_arena(arena: &ExprArena, root: ExprId, name: &str, path: &std::path::Pat
             ExprNode::Buffer(b) => writeln!(out, "B {}", b.0),
             ExprNode::Uniform(u) => writeln!(out, "Un {}", u.0),
             ExprNode::Unary(k, a) => writeln!(out, "U {k:?} {}", d(&dense, a)),
-            ExprNode::Binary(k, a, b) => writeln!(out, "Bi {k:?} {} {}", d(&dense, a), d(&dense, b)),
+            ExprNode::Binary(k, a, b) => {
+                writeln!(out, "Bi {k:?} {} {}", d(&dense, a), d(&dense, b))
+            }
             ExprNode::Ternary(k, a, b, c) => {
-                writeln!(out, "T {k:?} {} {} {}", d(&dense, a), d(&dense, b), d(&dense, c))
+                writeln!(
+                    out,
+                    "T {k:?} {} {} {}",
+                    d(&dense, a),
+                    d(&dense, b),
+                    d(&dense, c)
+                )
             }
             // A value bound's child follows the body, as the header's marker
             // says (`FoldHeader::to_bits`).
@@ -183,7 +191,9 @@ fn dump_arena(arena: &ExprArena, root: ExprId, name: &str, path: &std::path::Pat
             | ExprNode::Nary(..)
             | ExprNode::Ref(_)
             | ExprNode::Apply(..)) => {
-                panic!("{name}: production arena contains {other:?}, which optimize_runtime_arena bails on")
+                panic!(
+                    "{name}: production arena contains {other:?}, which optimize_runtime bails on"
+                )
             }
         }
         .expect("fmt");

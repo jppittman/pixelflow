@@ -18,19 +18,18 @@
 
 use pixelflow_ir::LatticeShape;
 use pixelflow_ir::arena::{ExprArena, ExprId};
-use pixelflow_ir::key::KernelKey;
 use pixelflow_pipeline::shader_bench::{SHADERTOY_KERNEL_NAMES, named_shadertoy_kernel};
 use pixelflow_search::egraph::Optimizer;
 use pixelflow_search::runtime::optimize_runtime;
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 
-/// `KernelKey::of` is exactly this digest — a canonical, reachability-scoped
+/// A term's `key()` is exactly this digest — a canonical, reachability-scoped
 /// fingerprint of the arena — so this example uses that shared definition
 /// instead of restating FNV-1a over `nodes_raw()`'s debug string
 /// (docs/archive/plans/2026-09-09-exprarena-on-dag.md, Stage A).
 fn digest(arena: &ExprArena, root: ExprId) -> u64 {
-    KernelKey::of(arena, root).bits()
+    arena.term(root).key().bits()
 }
 
 fn main() {

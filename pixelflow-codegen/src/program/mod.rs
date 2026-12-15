@@ -58,7 +58,7 @@ pub(crate) struct Def {
     /// The operation that computes it.
     pub(super) op: ScheduledOp,
     /// What the value varies with: the variance of the arena node it was
-    /// lowered from (`compute_arena_variance`), which scoping places it by.
+    /// lowered from (`variance::table`), which scoping places it by.
     pub(super) variance: Variance,
 }
 

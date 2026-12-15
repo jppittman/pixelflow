@@ -65,7 +65,7 @@ pub trait PixelCost {
 ///
 /// [`OptimizationError`](super::OptimizationError) when the e-graph declines
 /// a term the search saturates.
-pub fn pixel_tile_term(
+pub fn pixel_tile(
     target: &impl PixelCost,
     term: Term<'_>,
     extent: [u32; 2],
@@ -111,16 +111,6 @@ pub fn pixel_tile_term(
         .filter(|(cost, _)| *cost < frame_cost)
         .min_by_key(|(cost, _)| *cost)
         .map(|(_, plan)| plan))
-}
-
-/// [`pixel_tile_term`] of an open arena's term.
-pub fn pixel_tile(
-    target: &impl PixelCost,
-    a: &ExprArena,
-    root: ExprId,
-    extent: [u32; 2],
-) -> Result<Option<TilePlan>, super::OptimizationError> {
-    pixel_tile_term(target, a.term(root), extent)
 }
 
 /// Recognize floor(axis * scale). Verify every coordinate instead of
