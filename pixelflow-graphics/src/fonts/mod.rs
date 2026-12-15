@@ -12,7 +12,7 @@
 //!      │
 //! Cache Layer (GlyphCache, CachedGlyph)
 //!      ↓
-//!      │  Lattice::bake'd f32 AA coverage + bilinear read-back
+//!      │  Lattice::bake_pixels f32 AA coverage + bilinear read-back
 //!      │
 //! Coverage Layer (loop_blinn)
 //!      ↓
@@ -78,8 +78,8 @@
 //!
 //! ## Layer 4: Text Layout (`text` module and `CachedText`)
 //!
-//! [`text()`](text::text) lays out a string as one fused `Kernel` — a sum
-//! of advance-translated glyph kernels. [`CachedText::new`] composes baked
+//! [`text()`](text::text) places outlines into one run and sums signed areas
+//! before clamping coverage. [`CachedText::new`] composes baked
 //! glyph samplers instead (with kerning), and is a `Kernel` just the same:
 //!
 //! ```ignore
@@ -92,10 +92,9 @@
 //! let text = CachedText::new(&font, &mut cache, "Hello, World!", 16.0, 1.0);
 //! ```
 //!
-//! Both produce **coverage** (values in `[0, 1]`), not colors. Map coverage
-//! to pixels with `render::color::Grayscale`, or blend foreground/background
-//! per channel the way `core-term`'s cell renderer does.
-//!
+//! Both produce coverage in `[0, 1]`. Use [`Glyph::paint`] to blend two
+//! colors, or `lattice.bake_pixels(&glyph.kernel())` to cache coverage.
+
 //! ## Supported Formats
 //!
 //! - **TTF** (TrueType): quadratic Bézier outlines, cmap formats 4 and 12,
@@ -113,15 +112,7 @@ pub mod outline;
 pub mod text;
 pub mod ttf;
 
-/// The rasterizer's pixel-center convention, shared by every module in this
-/// crate that bakes or samples at one: texel/pixel `(i, j)` corresponds to
-/// continuous coordinate `(i + PIXEL_CENTER, j + PIXEL_CENTER)`. One
-/// definition, so `atlas.rs`, `cache.rs` and `text.rs` cannot drift onto
-/// different halves — `pixelflow-core`'s own `SAMPLE_CENTER`
-/// (`lattice/manifold.rs`) is the same value for the same reason, restated
-/// there rather than imported because it is on the other side of the crate
-/// boundary and predates this module.
-pub(crate) const PIXEL_CENTER: f32 = 0.5;
+pub(crate) use pixelflow_core::lattice::PIXEL_CENTER;
 
 // Re-export font types (user-facing only)
 pub use loop_blinn::{FontPrograms, Glyph, GlyphRows, Support};

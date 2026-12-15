@@ -23,6 +23,3 @@ pub use drivers::MetalDisplayDriver;
 
 // #[cfg(use_x11_display)]
 // pub use drivers::X11DisplayDriver;
-
-#[cfg(use_web_display)]
-pub use drivers::WebDisplayDriver;

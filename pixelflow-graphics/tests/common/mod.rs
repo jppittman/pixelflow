@@ -95,7 +95,7 @@ fn read_ppm<P: AsRef<Path>>(path: P) -> std::io::Result<Ppm> {
 
 fn frame_to_rgb(frame: &Frame<Rgba8>) -> Vec<u8> {
     let mut rgb = Vec::with_capacity(frame.data.len() * 3);
-    for pixel in &frame.data {
+    for pixel in frame.as_slice() {
         rgb.extend_from_slice(&[pixel.r(), pixel.g(), pixel.b()]);
     }
     rgb
@@ -186,16 +186,16 @@ pub fn assert_golden(
     let actual_path = out_dir.join(format!("{name}.actual.ppm"));
     let diff_path = out_dir.join(format!("{name}.diff.ppm"));
     write_ppm(&actual_path, frame).expect("write actual");
-    let diff_frame = Frame {
-        width: frame.width,
-        height: frame.height,
-        data: diff_rgb
+    let diff_frame = Frame::from_data(
+        diff_rgb
             .as_chunks::<3>()
             .0
             .iter()
             .map(|c| Rgba8::new(c[0], c[1], c[2], 255))
             .collect(),
-    };
+        frame.width as u32,
+        frame.height as u32,
+    );
     write_ppm(&diff_path, &diff_frame).expect("write diff");
 
     panic!(

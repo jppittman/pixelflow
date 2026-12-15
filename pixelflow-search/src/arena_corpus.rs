@@ -17,6 +17,7 @@ use std::path::Path;
 /// replays reachable nodes in original id order through the public
 /// `push_*` API, which never hash-conses, so the rebuilt arena has
 /// exactly the dumped node multiset.
+#[must_use]
 pub fn load_arena_dump(path: &Path) -> (String, ExprArena, ExprId) {
     let text =
         std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
@@ -30,6 +31,7 @@ pub fn load_arena_dump(path: &Path) -> (String, ExprArena, ExprId) {
     let mut name = None;
     let mut arena = ExprArena::new();
     let mut idents: Vec<BufferIdentity> = Vec::new();
+    let mut uniforms = Vec::new();
     let mut root = None;
     let mut next_id: u32 = 0;
     let mut buf_count: u16 = 0;
@@ -70,6 +72,18 @@ pub fn load_arena_dump(path: &Path) -> (String, ExprArena, ExprId) {
                 buf_count += 1;
                 continue;
             }
+            ["uni", bits] => {
+                let default = f32::from_bits(bits.parse().expect("uniform default bits"));
+                uniforms.push(arena.declare_uniform(pixelflow_ir::Uniform::new(default).decl()));
+                continue;
+            }
+            ["Un", slot] => {
+                let index: usize = slot.parse().expect("uniform slot");
+                let slot = uniforms
+                    .get(index)
+                    .unwrap_or_else(|| panic!("{}: undeclared uniform {index}", path.display()));
+                arena.push_uniform(*slot)
+            }
             ["root", r] => {
                 root = Some(id(r));
                 continue;
@@ -96,7 +110,8 @@ pub fn load_arena_dump(path: &Path) -> (String, ExprArena, ExprId) {
 }
 
 /// Which dumper produced a file, read off its name.
-pub fn category_of(filename: &str) -> &'static str {
+#[cfg(test)]
+pub(crate) fn category_of(filename: &str) -> &'static str {
     if filename.starts_with("cellgrid_") {
         "cellgrid"
     } else if filename.starts_with("shader_") {
@@ -111,7 +126,8 @@ pub fn category_of(filename: &str) -> &'static str {
 }
 
 /// Median of `xs`, sorting in place. NaN for an empty slice.
-pub fn median(xs: &mut [f64]) -> f64 {
+#[cfg(test)]
+pub(crate) fn median(xs: &mut [f64]) -> f64 {
     if xs.is_empty() {
         return f64::NAN;
     }
@@ -125,7 +141,8 @@ pub fn median(xs: &mut [f64]) -> f64 {
 }
 
 /// Nearest-rank percentile of `xs`, sorting in place. NaN for an empty slice.
-pub fn percentile(xs: &mut [f64], p: f64) -> f64 {
+#[cfg(test)]
+pub(crate) fn percentile(xs: &mut [f64], p: f64) -> f64 {
     if xs.is_empty() {
         return f64::NAN;
     }

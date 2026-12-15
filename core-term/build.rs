@@ -105,10 +105,10 @@ fn find_workspace_root(manifest_dir: &std::path::Path) -> std::path::PathBuf {
     let mut current = manifest_dir.to_path_buf();
     loop {
         let cargo_toml = current.join("Cargo.toml");
-        if let Ok(contents) = std::fs::read_to_string(&cargo_toml) {
-            if contents.contains("[workspace]") {
-                return current;
-            }
+        if let Ok(contents) = std::fs::read_to_string(&cargo_toml)
+            && contents.contains("[workspace]")
+        {
+            return current;
         }
         if !current.pop() {
             panic!(
@@ -154,7 +154,7 @@ fn create_macos_app_bundle() {
     <key>CFBundleShortVersionString</key>
     <string>0.1.0</string>
     <key>LSMinimumSystemVersion</key>
-    <string>10.13</string>
+    <string>14.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>LSUIElement</key>

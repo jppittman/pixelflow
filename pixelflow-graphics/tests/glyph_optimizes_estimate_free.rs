@@ -26,7 +26,7 @@
 //! whole font in a debug build.
 
 use pixelflow_core::Kernel;
-use pixelflow_graphics::fonts::{text, Font, Glyph};
+use pixelflow_graphics::fonts::{Font, Glyph, text};
 use pixelflow_ir::arena::{ExprArena, ExprId, ExprNode};
 use pixelflow_ir::{LatticeShape, OpKind};
 use pixelflow_search::runtime::optimize_runtime_arena;
@@ -40,8 +40,8 @@ const PIXEL_CENTER: f32 = 0.5;
 /// `(i + ½, j + ½)`.
 fn at_texel_centres(glyph: &Glyph) -> Kernel {
     glyph.kernel().at(
-        &Kernel::x().add(&Kernel::constant(PIXEL_CENTER)),
-        &Kernel::y().add(&Kernel::constant(PIXEL_CENTER)),
+        Kernel::x().add(&Kernel::constant(PIXEL_CENTER)),
+        Kernel::y().add(&Kernel::constant(PIXEL_CENTER)),
     )
 }
 

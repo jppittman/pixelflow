@@ -18,7 +18,8 @@ pub enum RuntimeError {
     XInitThreadsFailed,
     XOpenDisplayFailed,
     XCreateImageFailed,
-    MetalDeviceError,
+    XShmPutImageFailed,
+    XUnsupportedVisual(String),
     EventSendError(String),
     InitError(String),
 }
@@ -45,7 +46,8 @@ impl fmt::Display for RuntimeError {
             Self::XInitThreadsFailed => write!(f, "XInitThreads failed"),
             Self::XOpenDisplayFailed => write!(f, "Failed to open X display"),
             Self::XCreateImageFailed => write!(f, "XCreateImage failed"),
-            Self::MetalDeviceError => write!(f, "Failed to create Metal device"),
+            Self::XShmPutImageFailed => write!(f, "XShmPutImage failed"),
+            Self::XUnsupportedVisual(why) => write!(f, "{why}"),
             Self::EventSendError(s) => write!(f, "Failed to send event to application: {}", s),
             Self::InitError(s) => write!(f, "Failed to init: {}", s),
         }

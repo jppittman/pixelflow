@@ -5,8 +5,8 @@
 // Use the AnsiProcessor, which combines lexer and parser
 // Corrected imports using commands submodule path
 use super::{
-    commands::{AnsiCommand, Attribute, C0Control, CsiCommand, EscCommand},
     AnsiParser, AnsiProcessor, AnsiSink,
+    commands::{AnsiCommand, Attribute, C0Control, CsiCommand, EscCommand},
 };
 use crate::color::{Color, NamedColor};
 use test_log::test; // Ensure test_log is a dev-dependency for log capturing in tests
@@ -952,7 +952,7 @@ fn it_should_dispatch_non_esc_c0_control_received_in_escape_state() {
 
 #[cfg(test)]
 mod unicode_wide_tests {
-    use super::{parse, Char, Command, Parsed};
+    use super::{Char, Command, Parsed, parse};
     use crate::ansi::{AnsiCommand, AnsiProcessor};
     use std::char; // For char::REPLACEMENT_CHARACTER
 
@@ -1250,7 +1250,6 @@ mod unicode_wide_tests {
             commands,
             vec![
                 Char(char::REPLACEMENT_CHARACTER), // For the invalid E2 84 41 sequence
-
                 Char('A'),
             ],
             "0x84, when consumed by Utf8Decoder as part of an invalid sequence, should lead to REPLACEMENT_CHARACTER for the sequence, then 'A'"
@@ -1555,7 +1554,7 @@ fn it_should_reject_space_as_charset_designator() {
 mod mutation_tests {
     use super::{
         super::commands::{AnsiCommand, Attribute, CsiCommand, EscCommand},
-        process_bytes, Char, Command,
+        Char, Command, process_bytes,
     };
     use crate::color::{Color, NamedColor};
     use test_log::test;

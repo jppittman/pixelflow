@@ -41,7 +41,7 @@ fn allocations_during(f: impl FnOnce()) -> usize {
 /// `gather(buf, x) · scale + cx`, over one buffer and (optionally) two
 /// uniforms — the terminal's shape and a moving scene's, in one kernel.
 fn kernel(buffer: BufferIdentity, with_uniforms: bool) -> Kernel {
-    let read = DiscreteManifold::kernel_for(buffer, 4, 1).at(&Kernel::x(), &Kernel::constant(0.0));
+    let read = DiscreteManifold::kernel_for(buffer, 4, 1).at(Kernel::x(), Kernel::constant(0.0));
     if with_uniforms {
         read.mul(&Uniform::new(2.0).kernel())
             .add(&Uniform::new(0.5).kernel())
@@ -77,6 +77,15 @@ fn binding_and_collapsing_allocate_nothing_per_frame() {
     }
     setting_a_sole_holders_block_allocates_nothing();
     rebinding_a_sole_holders_block_by_position_allocates_nothing();
+
+    let bound = Manifold::compile_regions(&Kernel::x(), [512, 1], [[257, 1]]).bind(&[]);
+    let mut block = [0.; 257];
+    let region = pixelflow_core::IndexRange::new(17, 0, 257, 1);
+    assert_eq!(
+        allocations_during(|| bound.collapse_rows(region.into(), &mut block, 257)),
+        0
+    );
+    assert_eq!(block[256], 273.);
 }
 
 /// Setting a value while no frame holds the previous ones writes in place:
@@ -91,7 +100,7 @@ fn setting_a_sole_holders_block_allocates_nothing() {
     let buffer = BufferIdentity::mint();
     let cx = Uniform::new(0.5);
     let k = DiscreteManifold::kernel_for(buffer, 4, 1)
-        .at(&Kernel::x(), &Kernel::constant(0.0))
+        .at(Kernel::x(), Kernel::constant(0.0))
         .add(&cx.kernel());
     let program = Manifold::compile(&k, [4, 1]);
     let mut block = program.block();
@@ -122,7 +131,7 @@ fn rebinding_a_sole_holders_block_by_position_allocates_nothing() {
     let buffer = BufferIdentity::mint();
     let (scale, offset) = (Uniform::new(1.0), Uniform::new(0.0));
     let k = DiscreteManifold::kernel_for(buffer, 4, 1)
-        .at(&Kernel::x(), &Kernel::constant(0.0))
+        .at(Kernel::x(), Kernel::constant(0.0))
         .mul(&scale.kernel())
         .add(&offset.kernel());
     let program = Manifold::compile(&k, [4, 1]);

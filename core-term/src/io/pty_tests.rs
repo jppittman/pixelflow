@@ -1,7 +1,7 @@
 // src/os/pty_tests.rs
 
 use super::pty::{NixPty, PtyChannel, PtyConfig};
-use nix::sys::signal::{kill, Signal};
+use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use std::io::{ErrorKind, Read, Write};
 use std::thread;
@@ -270,7 +270,7 @@ fn pty_resize_returns_ok_for_a_running_child() {
         Err(e) => {
             panic!("test_pty_resize_successful: Failed to resize PTY: {:?}", e);
         }
-    }
+    };
     // NixPty instance is dropped here.
 }
 

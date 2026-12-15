@@ -67,7 +67,7 @@ fn main() {
     let half = Kernel::constant(0.5);
     let warped = glyph
         .kernel()
-        .at(&Kernel::x().add(&half), &Kernel::y().add(&half));
+        .at(Kernel::x().add(&half), Kernel::y().add(&half));
     report("glyph 8", &warped, LatticeShape::new([32, 32]));
 
     let shape = CellGridShape {

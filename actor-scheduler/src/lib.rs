@@ -444,6 +444,27 @@ pub trait TroupeActor<Dir>:
     fn new(dir: Dir) -> Self;
 }
 
+/// The scheduler for the three lanes declared by a troupe actor.
+pub type SchedulerFor<A> = ActorScheduler<
+    <A as ActorTypes>::Data,
+    <A as ActorTypes>::Control,
+    <A as ActorTypes>::Management,
+>;
+
+/// Starts each non-main actor on its own execution resource. The closure
+/// constructs the actor there, so only its directory and scheduler must move.
+/// Implementations own worker lifetime and must surface startup failures.
+pub trait WorkerSpawner {
+    /// Start a worker without waiting for its actor loop to finish.
+    fn spawn(&self, worker: impl FnOnce() + Send + 'static);
+}
+
+impl<'scope, 'env> WorkerSpawner for &'scope std::thread::Scope<'scope, 'env> {
+    fn spawn(&self, worker: impl FnOnce() + Send + 'static) {
+        std::thread::Scope::spawn(self, worker);
+    }
+}
+
 /// Builder for multi-producer actor channels.
 ///
 /// Each call to [`add_producer`](ActorBuilder::add_producer) creates a dedicated
@@ -548,6 +569,7 @@ impl<D, C, M> ActorBuilder<D, C, M> {
     ) -> ActorScheduler<D, C, M> {
         ActorScheduler {
             doorbell: self.doorbell.expect("ActorBuilder::build called twice"),
+            wake_handler: self.wake_handler,
             rx_data: self.data_inbox.build(),
             rx_control: self.control_inbox.build(),
             rx_mgmt: self.mgmt_inbox.build(),
@@ -578,8 +600,29 @@ impl<D, C, M> ActorBuilder<D, C, M> {
         wiring: W,
     ) -> DedicatedThread<T, W, ShardedInbox<D>, ShardedInbox<C>, ShardedInbox<M>>
     where
-        T: mealy::Transducer<Data = D, Control = C, Management = M>,
-        W: mealy::Wiring<Out = T::Out>,
+        T: mealy::Transducer<Input = mealy::Lane<C, M, D>>,
+        W: mealy::Wiring<Out = T::Output>,
+    {
+        self.build_routed_thread(
+            actor,
+            wiring,
+            mealy::Routes {
+                control: mealy::Lane::Control,
+                management: mealy::Lane::Management,
+                data: mealy::Lane::Data,
+            },
+        )
+    }
+    /// Schedule a machine with application-specific constructors for each input lane.
+    pub fn build_routed_thread<T, W>(
+        self,
+        actor: T,
+        wiring: W,
+        routes: mealy::Routes<C, M, D, T::Input>,
+    ) -> DedicatedThread<T, W, ShardedInbox<D>, ShardedInbox<C>, ShardedInbox<M>>
+    where
+        T: mealy::Transducer,
+        W: mealy::Wiring<Out = T::Output>,
     {
         // One doorbell visit's worth of lane work, mirroring the classic scheduler's
         // per-wake burst budget (two control half-bursts + management + data).
@@ -587,7 +630,7 @@ impl<D, C, M> ActorBuilder<D, C, M> {
             + self.params.management_burst_limit()
             + self.params.default_data_burst_limit)
             .max(1);
-        let node = mealy::Node::new_with_lanes(
+        let node = mealy::Node::routed(
             actor,
             mealy::Lanes {
                 control: self.control_inbox.build(),
@@ -596,6 +639,7 @@ impl<D, C, M> ActorBuilder<D, C, M> {
             },
             wiring,
             self.params,
+            routes,
         );
         DedicatedThread {
             node,
@@ -616,8 +660,8 @@ pub trait WakeHandler: Send + Sync {
     /// Wake the scheduler from a blocked state.
     ///
     /// Called automatically when Data/Management/Control messages are sent.
-    /// Platform implementations might send events to wake up event loops,
-    /// while the default implementation sends a Wake message through the control channel.
+    /// Callback drivers also request a wake for unfinished work and final disconnect.
+    /// Queue a future callback. Never re-enter the scheduler inline.
     fn wake(&self);
 }
 
@@ -664,12 +708,12 @@ fn backoff_with_jitter(attempt: u32, params: &SchedulerParams) -> Result<Duratio
 /// Not `Clone` — use [`ActorBuilder::add_producer`] to create additional handles.
 /// This eliminates all send-side contention: each producer gets its own wait-free path.
 pub struct ActorHandle<D, C, M> {
-    // Doorbell producer end - wake (level) and shutdown (latch) signals
-    doorbell: Ring,
     // Each lane is a dedicated SPSC channel (one producer per handle)
     tx_data: SpscSender<D>,
     tx_control: SpscSender<C>,
     tx_mgmt: SpscSender<M>,
+    // Drop after the lanes so the last wake observes their disconnection.
+    doorbell: Ring,
     // Optional custom wake handler for platform-specific wake mechanisms
     wake_handler: Option<Arc<dyn WakeHandler>>,
     // Tunable parameters for backoff/retry behavior
@@ -976,6 +1020,7 @@ impl<D, C, M> ActorHandle<D, C, M> {
 /// a dedicated SPSC ring buffer, and the scheduler drains all shards with
 /// round-robin fairness. The MPSC doorbell channel is kept for wake/shutdown signals.
 pub struct ActorScheduler<D, C, M> {
+    wake_handler: Option<Arc<dyn WakeHandler>>,
     doorbell: Doorbell, // Wake (level) and shutdown (latch) signals
     rx_data: ShardedInbox<D>,
     rx_control: ShardedInbox<C>,
@@ -1163,70 +1208,83 @@ impl<D, C, M> ActorScheduler<D, C, M> {
     where
         A: Actor<D, C, M>,
     {
-        match self.doorbell.poll() {
-            Chime::Shutdown => {
-                if let Err(e) = self.handle_shutdown(actor) {
-                    e.panic();
-                }
-                true
-            }
+        self.dispatch_pending(actor).is_none()
+    }
 
-            Chime::Work | Chime::Quiet => match self.handle_wake(actor) {
-                Ok(Some(_)) => false, // still running
-                Ok(None) => true,     // all disconnected
-                Err(e) => e.panic(),
-            },
-
-            Chime::Orphaned => {
-                // All handles dropped — drain one batch, report done when empty
-                match self.handle_wake(actor) {
-                    Ok(Some(_)) => false, // more buffered work; caller polls again
-                    Ok(None) => true,
-                    Err(e) => e.panic(),
-                }
-            }
+    /// Drive an actor from an external event loop. Invoke once at startup and
+    /// again on each wake, consuming any coalesced wake token before entry.
+    /// Each invocation drains one burst and requests another callback through
+    /// the configured [`WakeHandler`] if work remains. All handlers, including
+    /// [`Actor::handle_os`], must return without blocking the event loop.
+    ///
+    /// Remove the callback on [`std::ops::ControlFlow::Break`] (shutdown or
+    /// all lanes disconnected). A queued callback must never re-enter this one.
+    ///
+    /// # Panics
+    /// Panics without a configured wake handler or on a handler failure.
+    pub fn dispatch<A>(&mut self, actor: &mut A) -> std::ops::ControlFlow<()>
+    where
+        A: Actor<D, C, M>,
+    {
+        use std::ops::ControlFlow;
+        let waker = self
+            .wake_handler
+            .as_ref()
+            .expect("dispatch requires a WakeHandler");
+        self.doorbell.wake_on_disconnect(waker);
+        let Some(status) = self.dispatch_pending(actor) else {
+            return ControlFlow::Break(());
+        };
+        // A short final batch can report Idle because it delivered a value.
+        // The next drain observes all lanes disconnected, even if the last
+        // producer's wake coalesced with the one we just consumed.
+        if matches!(status, SchedulerLoopStatus::Working) || self.doorbell.is_orphaned() {
+            self.wake_handler
+                .as_ref()
+                .expect("registered wake handler")
+                .wake();
         }
+        ControlFlow::Continue(())
+    }
+
+    fn dispatch_pending<A>(&mut self, actor: &mut A) -> Option<SchedulerLoopStatus>
+    where
+        A: Actor<D, C, M>,
+    {
+        let chime = self.doorbell.poll();
+        self.dispatch_chime(actor, chime)
+            .unwrap_or_else(|error| error.panic())
+    }
+
+    fn dispatch_chime<A>(
+        &mut self,
+        actor: &mut A,
+        chime: Chime,
+    ) -> Result<Option<SchedulerLoopStatus>, HandlerError>
+    where
+        A: Actor<D, C, M>,
+    {
+        if chime == Chime::Shutdown {
+            self.handle_shutdown(actor)?;
+            return Ok(None);
+        }
+        // Even a quiet doorbell can have a continuation or a partial burst.
+        // Orphaned lanes drain until every sender is observed disconnected.
+        self.handle_wake(actor)
     }
 
     fn run_inner<A>(&mut self, actor: &mut A) -> Result<(), HandlerError>
     where
         A: Actor<D, C, M>,
     {
-        let mut working = false;
-
-        loop {
-            let chime = if working {
-                self.doorbell.poll()
-            } else {
-                self.doorbell.wait()
+        let mut chime = self.doorbell.wait();
+        while let Some(status) = self.dispatch_chime(actor, chime)? {
+            chime = match status {
+                SchedulerLoopStatus::Working => self.doorbell.poll(),
+                SchedulerLoopStatus::Idle => self.doorbell.wait(),
             };
-
-            match chime {
-                Chime::Shutdown => {
-                    self.handle_shutdown(actor)?;
-                    return Ok(());
-                }
-                Chime::Work | Chime::Quiet => {
-                    match self.handle_wake(actor)? {
-                        Some(status) => {
-                            working = matches!(status, SchedulerLoopStatus::Working);
-                        }
-                        None => return Ok(()), // All channels disconnected
-                    }
-                }
-                Chime::Orphaned => {
-                    // Doorbell orphaned — all handles and wakers dropped.
-                    // SPSC shards may still have buffered messages.
-                    // Drain until all shards report Disconnected.
-                    loop {
-                        match self.handle_wake(actor)? {
-                            Some(_) => {} // keep draining
-                            None => return Ok(()),
-                        }
-                    }
-                }
-            }
         }
+        Ok(())
     }
 }
 
@@ -1244,12 +1302,12 @@ impl<D, C, M> ActorScheduler<D, C, M> {
 pub struct DedicatedThread<
     T,
     W,
-    RD,
-    RC = mealy::NoLane<<T as mealy::Transducer>::Control>,
-    RM = mealy::NoLane<<T as mealy::Transducer>::Management>,
+    RD: mealy::Inbox,
+    RC: mealy::Inbox = mealy::NoLane<std::convert::Infallible>,
+    RM: mealy::Inbox = mealy::NoLane<std::convert::Infallible>,
 > where
     T: mealy::Transducer,
-    W: mealy::Wiring<Out = T::Out>,
+    W: mealy::Wiring<Out = T::Output>,
 {
     node: mealy::Node<T, W, RD, RC, RM>,
     /// Lane polls allowed per sweep before the driver revisits the doorbell — the same role
@@ -1263,11 +1321,22 @@ pub struct DedicatedThread<
 impl<T, W, RD, RC, RM> DedicatedThread<T, W, RD, RC, RM>
 where
     T: mealy::Transducer,
-    W: mealy::Wiring<Out = T::Out>,
-    RD: mealy::Inbox<Item = T::Data>,
-    RC: mealy::Inbox<Item = T::Control>,
-    RM: mealy::Inbox<Item = T::Management>,
+    W: mealy::Wiring<Out = T::Output>,
+    RD: mealy::Inbox,
+    RC: mealy::Inbox,
+    RM: mealy::Inbox,
 {
+    /// Attach the native wait operation to this driver.
+    pub fn with_os(mut self, os: mealy::OsStep<T>) -> Self {
+        self.node = self.node.with_os(os);
+        self
+    }
+    /// Route self-addressed results before delivery.
+    pub fn with_continuation(mut self, resume: fn(&mut T::Output) -> Option<T::Input>) -> Self {
+        self.node = self.node.with_continuation(resume);
+        self
+    }
+
     /// Drain a bounded burst of lane work, then give `step_os` a turn. One "sweep" of the
     /// doorbell loop below.
     ///

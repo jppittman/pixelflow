@@ -95,6 +95,19 @@ pub(crate) struct FrozenGraph {
 }
 
 impl FrozenGraph {
+    /// Extraction-only view of named leaves under a local coordinate map.
+    /// Keep the saturation facts unchanged for every other extraction.
+    pub(crate) fn projected(&self, facts: impl IntoIterator<Item = (KernelKey, Variance)>) -> Self {
+        let mut view = self.clone();
+        for (key, var) in facts {
+            *view
+                .units
+                .get_mut(&key)
+                .expect("projection of an undeclared leaf") = var;
+        }
+        view
+    }
+
     /// [`EGraph::find`], on the frozen graph.
     pub(crate) fn find(&self, id: EClassId) -> EClassId {
         self.columns.root(id).id()
