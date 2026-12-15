@@ -70,9 +70,9 @@
 use std::io::{self, Write};
 use std::path::Path;
 
-use pixelflow_ir::fold::{Bound, FoldHeader};
+use pixelflow_ir::fold::FoldHeader;
 use pixelflow_ir::kind::OpCode;
-use pixelflow_ir::{ExprArena, ExprId, ExprNode, Lit, OpKind};
+use pixelflow_ir::{ExprArena, ExprData, ExprId, Lit, Node, OpKind, SideTable};
 
 use crate::schema::{SchemaIdentity, fnv1a64_const, identity_mismatch};
 
@@ -225,77 +225,82 @@ const TAG_BUFFER: u8 = 7;
 /// Panics if the reachable subgraph contains a `Buffer` node.
 #[must_use]
 pub fn reachable_subtree(arena: &ExprArena, root: ExprId) -> (ExprArena, ExprId) {
-    enum Task {
-        Descend(ExprId),
-        Emit(ExprId),
+    enum Task<'a> {
+        Descend(Node<'a, ExprData>),
+        Emit(Node<'a, ExprData>),
     }
 
-    let mut id_map: Vec<Option<ExprId>> = vec![None; arena.len()];
+    let root_node = arena.at(root);
+    let mut id_map: SideTable<Option<ExprId>> = arena.dag().side_table(None);
     let mut out_arena = ExprArena::new();
-    let mut work: Vec<Task> = vec![Task::Descend(root)];
+    let mut work: Vec<Task> = vec![Task::Descend(root_node)];
 
     while let Some(task) = work.pop() {
         match task {
-            Task::Descend(id) => {
-                if id_map[id.0 as usize].is_some() {
+            Task::Descend(node) => {
+                if id_map[node].is_some() {
                     continue;
                 }
-                work.push(Task::Emit(id));
-                let children: Vec<ExprId> = arena.children(id).collect();
+                work.push(Task::Emit(node));
+                let children: Vec<_> = node.children().collect();
                 for child in children.into_iter().rev() {
                     work.push(Task::Descend(child));
                 }
             }
-            Task::Emit(id) => {
-                if id_map[id.0 as usize].is_some() {
+            Task::Emit(node) => {
+                if id_map[node].is_some() {
                     continue;
                 }
-                let map = |old: ExprId| -> ExprId {
-                    id_map[old.0 as usize]
-                        .expect("reachable_subtree: child must be emitted before its parent")
+                let map = |old: Node<'_, ExprData>| -> ExprId {
+                    id_map[old].expect("reachable_subtree: child must be emitted before its parent")
                 };
-                let new_id = match arena.node(id) {
-                    ExprNode::Placeholder(identity) => panic!(
+                let kids = node.kids();
+                let new_id = match (*node, &*kids) {
+                    (ExprData::Placeholder(identity), _) => panic!(
                         "reachable_subtree: fold index scope {identity} escaped without its binder"
                     ),
-                    ExprNode::Var(i) => out_arena.push_var(i),
-                    ExprNode::Const(v) => out_arena.push_lit(v),
-                    ExprNode::Param(i) => out_arena.push_param(i),
-                    ExprNode::Buffer(b) => panic!(
+                    (ExprData::Var(i), _) => out_arena.push_var(i),
+                    (ExprData::Const(v), _) => out_arena.push_lit(v),
+                    (ExprData::Param(i), _) => out_arena.push_param(i),
+                    (ExprData::Buffer(b), _) => panic!(
                         "reachable_subtree: expression references Buffer({}), whose declaration \
                          the corpus format does not serialize — writing it would store a node \
                          that cannot be read back correctly",
                         b.0
                     ),
-                    ExprNode::Uniform(u) => panic!(
+                    (ExprData::Uniform(u), _) => panic!(
                         "reachable_subtree: expression references Uniform({}), whose declaration \
                          the corpus format does not serialize",
                         u.0
                     ),
-                    ExprNode::Ref(k) | ExprNode::Apply(k, ..) => panic!(
+                    (ExprData::Ref(k) | ExprData::Apply(k), _) => panic!(
                         "reachable_subtree: expression references Ref({k:?}), which names a \
                          kernel interned in this process — a corpus outlives the process, so \
                          the key would read back naming nothing"
                     ),
-                    ExprNode::Unary(op, a) => out_arena.push_unary(op, map(a)),
-                    ExprNode::Binary(op, a, b) => out_arena.push_binary(op, map(a), map(b)),
-                    ExprNode::Ternary(op, a, b, c) => {
+                    (ExprData::Op(op), &[a]) => out_arena.push_unary(op, map(a)),
+                    (ExprData::Op(op), &[a, b]) => out_arena.push_binary(op, map(a), map(b)),
+                    (ExprData::Op(op), &[a, b, c]) => {
                         out_arena.push_ternary(op, map(a), map(b), map(c))
                     }
-                    ExprNode::Reduce { fold, lo, hi, body } => {
-                        out_arena.push_reduce(fold, lo.map(map), hi.map(map), map(body))
+                    (ExprData::Reduce(header), &[body, ref values @ ..]) => {
+                        let (lo, hi) = header.attach(values.iter().map(|&v| map(v)));
+                        out_arena.push_reduce(header.fold(), lo, hi, map(body))
                     }
-                    ExprNode::Nary(op, _) => {
-                        let mapped_children: Vec<ExprId> = arena.children(id).map(map).collect();
+                    (ExprData::Op(op), kids @ ([] | [_, _, _, _, ..])) => {
+                        let mapped_children: Vec<ExprId> = kids.iter().map(|&c| map(c)).collect();
                         out_arena.push_nary(op, &mapped_children)
                     }
+                    (ExprData::Reduce(_), kids) => {
+                        panic!("reachable_subtree: a fold with no body: {kids:?}")
+                    }
                 };
-                id_map[id.0 as usize] = Some(new_id);
+                id_map[node] = Some(new_id);
             }
         }
     }
 
-    let new_root = id_map[root.0 as usize].expect("reachable_subtree: root was never emitted");
+    let new_root = id_map[root_node].expect("reachable_subtree: root was never emitted");
     (out_arena, new_root)
 }
 
@@ -338,93 +343,105 @@ fn write_entry(w: &mut impl Write, name: &str, arena: &ExprArena, root: ExprId) 
     // Compact first: the caller's arena is generator scratch space and its
     // dead nodes are not part of this expression (format v3).
     let (compact, compact_root) = reachable_subtree(arena, root);
-    let count = compact.len();
+    let dag = compact.dag();
+    let count = dag.len();
+
+    // What the format stores for an edge is the child's position in the
+    // compacted arena, which is the order the nodes are written in.
+    let mut position = dag.side_table(0u32);
+    for (i, node) in dag.iter().enumerate() {
+        position[node] = u32::try_from(i).expect("write_entry: node position exceeds u32");
+    }
 
     w.write_all(&(name_bytes.len() as u16).to_le_bytes())?;
     w.write_all(name_bytes)?;
     w.write_all(&(count as u32).to_le_bytes())?;
-    w.write_all(&compact_root.0.to_le_bytes())?;
+    w.write_all(&position[compact.at(compact_root)].to_le_bytes())?;
 
     // Nodes
-    for idx in 0..count {
-        let id = ExprId(idx as u32);
-        write_node(w, &compact, id)?;
+    for node in dag.iter() {
+        write_node(w, node, &position)?;
     }
 
     Ok(())
 }
 
-fn write_node(w: &mut impl Write, arena: &ExprArena, id: ExprId) -> io::Result<()> {
-    match arena.node(id) {
-        ExprNode::Placeholder(identity) => {
+fn write_node(
+    w: &mut impl Write,
+    node: Node<'_, ExprData>,
+    position: &SideTable<u32>,
+) -> io::Result<()> {
+    let kids = node.kids();
+    let at = |child: Node<'_, ExprData>| position[child].to_le_bytes();
+    match (*node, &*kids) {
+        (ExprData::Placeholder(identity), _) => {
             panic!("write_node: fold index scope {identity} escaped without its binder")
         }
-        ExprNode::Var(i) => {
+        (ExprData::Var(i), _) => {
             w.write_all(&[TAG_VAR, i])?;
         }
-        ExprNode::Const(Lit::Real(v)) => {
+        (ExprData::Const(Lit::Real(v)), _) => {
             w.write_all(&[TAG_CONST])?;
             w.write_all(&v.to_le_bytes())?;
         }
         // The format has one constant tag, a real's. A mask would come back
         // as the NaN sharing its lane: refuse rather than write it.
-        ExprNode::Const(Lit::Mask(m)) => {
+        (ExprData::Const(Lit::Mask(m)), _) => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("the corpus format holds real constants only; found a mask literal ({m})"),
             ));
         }
-        ExprNode::Param(i) => {
+        (ExprData::Param(i), _) => {
             w.write_all(&[TAG_PARAM, i])?;
         }
-        ExprNode::Unary(op, a) => {
+        (ExprData::Op(op), &[a]) => {
             w.write_all(&[TAG_UNARY])?;
             w.write_all(&op.marshal().to_bytes())?;
-            w.write_all(&a.0.to_le_bytes())?;
+            w.write_all(&at(a))?;
         }
-        ExprNode::Binary(op, a, b) => {
+        (ExprData::Op(op), &[a, b]) => {
             w.write_all(&[TAG_BINARY])?;
             w.write_all(&op.marshal().to_bytes())?;
-            w.write_all(&a.0.to_le_bytes())?;
-            w.write_all(&b.0.to_le_bytes())?;
+            w.write_all(&at(a))?;
+            w.write_all(&at(b))?;
         }
-        ExprNode::Ternary(op, a, b, c) => {
+        (ExprData::Op(op), &[a, b, c]) => {
             w.write_all(&[TAG_TERNARY])?;
             w.write_all(&op.marshal().to_bytes())?;
-            w.write_all(&a.0.to_le_bytes())?;
-            w.write_all(&b.0.to_le_bytes())?;
-            w.write_all(&c.0.to_le_bytes())?;
+            w.write_all(&at(a))?;
+            w.write_all(&at(b))?;
+            w.write_all(&at(c))?;
         }
-        ExprNode::Nary(op, _) => {
+        (ExprData::Op(op), children @ ([] | [_, _, _, _, ..])) => {
             w.write_all(&[TAG_NARY])?;
             w.write_all(&op.marshal().to_bytes())?;
-            let children = arena.children(id);
             let len = children.len();
             assert!(
                 len <= u16::MAX as usize,
                 "write_node: Nary children count exceeds u16::MAX"
             );
             w.write_all(&(len as u16).to_le_bytes())?;
-            for child in children {
-                w.write_all(&child.0.to_le_bytes())?;
+            for &child in children {
+                w.write_all(&at(child))?;
             }
         }
-        ExprNode::Buffer(b) => {
+        (ExprData::Buffer(b), _) => {
             w.write_all(&[TAG_BUFFER])?;
             w.write_all(&b.0.to_le_bytes())?;
         }
         // The fold's header as opaque bits: a literal bound travels in them, a
         // bound that is a value is marked there and its child follows the body,
         // `lo`'s first.
-        ExprNode::Reduce { lo, hi, body, .. } => {
+        (ExprData::Reduce(header), &[body, ref values @ ..]) => {
             w.write_all(&[TAG_REDUCE])?;
-            w.write_all(&arena.fold_header(id).to_bits().to_le_bytes())?;
-            w.write_all(&body.0.to_le_bytes())?;
-            for child in [lo, hi].into_iter().filter_map(Bound::value) {
-                w.write_all(&child.0.to_le_bytes())?;
+            w.write_all(&header.to_bits().to_le_bytes())?;
+            w.write_all(&at(body))?;
+            for &child in values {
+                w.write_all(&at(child))?;
             }
         }
-        ExprNode::Uniform(u) => {
+        (ExprData::Uniform(u), _) => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
@@ -436,11 +453,14 @@ fn write_node(w: &mut impl Write, arena: &ExprArena, id: ExprId) -> io::Result<(
         // A key names an entry in *this* process's `KernelStore`, and a
         // corpus outlives the process — encoding one would store a name
         // nothing can resolve on the way back in. Expand refs before writing.
-        ExprNode::Ref(k) | ExprNode::Apply(k, ..) => {
+        (ExprData::Ref(k) | ExprData::Apply(k), _) => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("Ref({k:?}) has no corpus encoding: it names a process-local kernel"),
             ));
+        }
+        (ExprData::Reduce(_), children) => {
+            panic!("write_node: a fold with no body: {children:?}")
         }
     }
     Ok(())
@@ -744,6 +764,7 @@ impl<'a> Cursor<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pixelflow_ir::fold::Bound;
     use pixelflow_ir::fold::{Binder, Fold, Monoid};
 
     // Per-process path: concurrent `cargo test` runs must not share corpus files,
@@ -780,14 +801,16 @@ mod tests {
         let hi = arena.push_const(2.5);
         let fold = read_node_into(&mut Cursor::new(&bytes), &mut arena, &[body, hi])
             .expect("a value bound's child follows the body");
+        let fold = arena.at(fold);
+        let kids = fold.kids();
         assert!(
             matches!(
-                arena.node(fold),
-                ExprNode::Reduce {
-                    lo: Bound::Lit(3),
-                    hi: Bound::Value(child),
-                    ..
-                } if child == hi
+                (*fold, &*kids),
+                (ExprData::Reduce(header), &[_, child])
+                    if matches!(
+                        header.attach([child]),
+                        (Bound::Lit(3), Bound::Value(value)) if value == arena.at(hi)
+                    )
             ),
             "the record names a fold over [3, 2.5)"
         );
@@ -920,8 +943,9 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].0, "sqrt_pi");
         // Check the const value round-trips
-        match loaded[0].1.node(ExprId(0)) {
-            ExprNode::Const(Lit::Real(v)) => assert!(
+        let first = loaded[0].1.dag().iter().next().expect("a first node");
+        match *first {
+            ExprData::Const(Lit::Real(v)) => assert!(
                 (v - std::f32::consts::PI).abs() < 1e-6,
                 "const mismatch: {v}"
             ),
@@ -948,8 +972,9 @@ mod tests {
         let loaded = read_corpus(&tmp).expect("read");
 
         assert_eq!(loaded.len(), 1);
-        match loaded[0].1.node(loaded[0].2) {
-            ExprNode::Ternary(OpKind::If, _, _, _) => {}
+        let root = loaded[0].1.at(loaded[0].2);
+        match (*root, root.child_count()) {
+            (ExprData::Op(OpKind::If), 3) => {}
             other => panic!("expected Ternary(If,...), got {other:?}"),
         }
 
@@ -969,8 +994,8 @@ mod tests {
             write_corpus(&tmp, &entries).expect("write");
             let loaded = read_corpus(&tmp).unwrap_or_else(|e| panic!("a {len}-tuple reloads: {e}"));
             let (_, arena, root) = &loaded[0];
-            assert_eq!(arena.kind(*root), OpKind::Tuple, "{len}-tuple");
-            assert_eq!(arena.children(*root).count(), len, "{len}-tuple");
+            assert_eq!(arena.at(*root).kind(), OpKind::Tuple, "{len}-tuple");
+            assert_eq!(arena.at(*root).children().count(), len, "{len}-tuple");
             if let Err(error) = std::fs::remove_file(&tmp) {
                 panic!("remove {}: {error}", tmp.display());
             }
@@ -1005,9 +1030,10 @@ mod tests {
         let loaded = read_corpus(&tmp).expect("read");
 
         assert_eq!(loaded.len(), 1);
-        match loaded[0].1.node(loaded[0].2) {
-            ExprNode::Nary(OpKind::Tuple, _) => {
-                let children: Vec<_> = loaded[0].1.children(loaded[0].2).collect();
+        let root = loaded[0].1.at(loaded[0].2);
+        match (*root, root.child_count()) {
+            (ExprData::Op(OpKind::Tuple), 4) => {
+                let children: Vec<_> = root.children().collect();
                 assert_eq!(children.len(), 4);
             }
             other => panic!("expected Nary(Tuple,...), got {other:?}"),
@@ -1193,8 +1219,9 @@ mod tests {
 
         let (compact, compact_root) = reachable_subtree(&arena, root);
         assert_eq!(compact.len(), 3, "shared node must be emitted once");
-        match compact.node(compact_root) {
-            ExprNode::Binary(OpKind::Add, a, b) => {
+        let root = compact.at(compact_root);
+        match (*root, &*root.kids()) {
+            (ExprData::Op(OpKind::Add), &[a, b]) => {
                 assert_eq!(a, b, "both operands must reference the same node");
             }
             other => panic!("expected Binary(Add, ..), got {other:?}"),
