@@ -18,9 +18,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use pixelflow_ir::OpKind;
-use pixelflow_ir::arena::{BufferDecl, BufferId, BufferIdentity, ExprArena, ExprId, ExprNode};
-use pixelflow_ir::fold::{Bound, FoldHeader};
+use pixelflow_ir::arena::{BufferDecl, BufferId, BufferIdentity, ExprArena, ExprId};
+use pixelflow_ir::fold::FoldHeader;
+use pixelflow_ir::{ExprData, Node, OpKind, SideTable};
 
 /// One kernel and the lattice it is baked at.
 pub struct CollapseKernel {
@@ -186,14 +186,10 @@ pub fn encode(kernel: &CollapseKernel) -> String {
     use std::fmt::Write as _;
 
     let (arena, root) = (&kernel.arena, kernel.root);
-    let len = arena.len();
-    let mut reachable = vec![false; len];
-    let mut stack = vec![root];
-    while let Some(id) = stack.pop() {
-        if std::mem::replace(&mut reachable[id.0 as usize], true) {
-            continue;
-        }
-        stack.extend(arena.children(id));
+    let dag = arena.dag();
+    let mut reachable = dag.side_table(false);
+    for n in arena.at(root).descendants() {
+        reachable[n] = true;
     }
 
     let mut out = String::new();
@@ -203,10 +199,10 @@ pub fn encode(kernel: &CollapseKernel) -> String {
     let [ex, ey] = kernel.extent;
     writeln!(out, "extent {ex} {ey}").expect("fmt");
 
-    let mut dense: Vec<u32> = vec![u32::MAX; len];
+    let mut dense = dag.side_table(u32::MAX);
     let mut next = 0u32;
-    let d = |dense: &[u32], id: ExprId| -> u32 {
-        let v = dense[id.0 as usize];
+    let d = |dense: &SideTable<u32>, n: Node<'_, ExprData>| -> u32 {
+        let v = dense[n];
         assert_ne!(v, u32::MAX, "child dumped before parent");
         v
     };
@@ -215,16 +211,16 @@ pub fn encode(kernel: &CollapseKernel) -> String {
     // arm below. Its `D` line is data, not shape, so it must not repeat
     // `n` times too; this tracks which slots already got theirs.
     let mut buffer_data_emitted: HashSet<u16> = HashSet::new();
-    for idx in 0..len {
-        if !reachable[idx] {
+    for n in dag.iter() {
+        if !reachable[n] {
             continue;
         }
-        let id = ExprId(idx as u32);
-        match arena.node(id) {
-            ExprNode::Placeholder(identity) => {
+        let kids = n.kids();
+        match (*n, &*kids) {
+            (ExprData::Placeholder(identity), _) => {
                 panic!("corpus: fold index scope {identity} escaped without its binder")
             }
-            ExprNode::Var(i) => writeln!(out, "V {i}"),
+            (ExprData::Var(i), _) => writeln!(out, "V {i}"),
             // A kernel argument. The format knows about one because, with
             // two coordinate axes, a `Uniform` is the *only* leaf that is
             // both invariant across the lattice and beyond the constant
@@ -232,10 +228,10 @@ pub fn encode(kernel: &CollapseKernel) -> String {
             // family needs to give LICM's frame prologue something to lift.
             // The Z axis used to serve that role; it was the same thing
             // wearing a coordinate's name.
-            ExprNode::Uniform(u) => {
+            (ExprData::Uniform(u), _) => {
                 writeln!(out, "A {}", arena.uniform_decl(u).default.to_bits())
             }
-            ExprNode::Const(v) => writeln!(out, "C {}", v.bits()),
+            (ExprData::Const(v), _) => writeln!(out, "C {}", v.bits()),
             // A declared buffer slot. `id.0` is the *arena's* slot index, not
             // a [`BufferIdentity`] — identities are minted and mean nothing
             // across a decode, but the slot index is what lets several
@@ -244,7 +240,7 @@ pub fn encode(kernel: &CollapseKernel) -> String {
             // minting its own on decode, which would change the arena's
             // shape (`ExprArena::buffers().len()`, and with it every
             // `Uniform`'s context slot).
-            ExprNode::Buffer(id) => {
+            (ExprData::Buffer(id), _) => {
                 let decl = arena.buffer_decl(id);
                 writeln!(out, "B {} {} {}", id.0, decl.width, decl.height).expect("fmt");
                 // Only the first occurrence of this slot writes its data —
@@ -254,11 +250,11 @@ pub fn encode(kernel: &CollapseKernel) -> String {
                 }
                 Ok(())
             }
-            ExprNode::Unary(k, a) => writeln!(out, "U {k:?} {}", d(&dense, a)),
-            ExprNode::Binary(k, a, b) => {
+            (ExprData::Op(k), &[a]) => writeln!(out, "U {k:?} {}", d(&dense, a)),
+            (ExprData::Op(k), &[a, b]) => {
                 writeln!(out, "Bi {k:?} {} {}", d(&dense, a), d(&dense, b))
             }
-            ExprNode::Ternary(k, a, b, c) => writeln!(
+            (ExprData::Op(k), &[a, b, c]) => writeln!(
                 out,
                 "T {k:?} {} {} {}",
                 d(&dense, a),
@@ -270,8 +266,8 @@ pub fn encode(kernel: &CollapseKernel) -> String {
             // body]`. The three `Const` children round trip through the `C`
             // arm above like any other constant; this arm only has to spell
             // the child list itself, whatever its length.
-            ExprNode::Nary(k, ..) => {
-                let ids: Vec<u32> = arena.children(id).map(|c| d(&dense, c)).collect();
+            (ExprData::Op(k), children @ ([] | [_, _, _, _, ..])) => {
+                let ids: Vec<u32> = children.iter().map(|&c| d(&dense, c)).collect();
                 write!(out, "N {k:?}").expect("fmt");
                 for id in ids {
                     write!(out, " {id}").expect("fmt");
@@ -282,37 +278,34 @@ pub fn encode(kernel: &CollapseKernel) -> String {
             // so it travels as one field rather than as three serialized
             // nodes. A bound that is a value is marked in those bits and its
             // child follows the body, `lo`'s first.
-            ExprNode::Reduce { lo, hi, body, .. } => {
-                let values: String = [lo, hi]
-                    .into_iter()
-                    .filter_map(Bound::value)
-                    .map(|child| format!(" {}", d(&dense, child)))
+            (ExprData::Reduce(header), &[body, ref values @ ..]) => {
+                let values: String = values
+                    .iter()
+                    .map(|&child| format!(" {}", d(&dense, child)))
                     .collect();
-                writeln!(
-                    out,
-                    "R {} {}{values}",
-                    arena.fold_header(id).to_bits(),
-                    d(&dense, body)
-                )
+                writeln!(out, "R {} {}{values}", header.to_bits(), d(&dense, body))
             }
-            ExprNode::Param(i) => panic!(
+            (ExprData::Reduce(_), children) => {
+                panic!("{}: a fold with no body: {children:?}", kernel.name)
+            }
+            (ExprData::Param(i), _) => panic!(
                 "{}: corpus kernels must be bakeable, but this one holds Param({i}) — a \
                  slot with no value, never present in a compiled kernel",
                 kernel.name
             ),
             // A key names an entry in this process's `KernelStore`, which a
             // corpus file outlives; expand references before dumping one.
-            ExprNode::Ref(k) | ExprNode::Apply(k, ..) => panic!(
+            (ExprData::Ref(k) | ExprData::Apply(k), _) => panic!(
                 "{}: corpus kernels must be self-contained, but this one holds Ref({k:?}) — \
                  a name for a kernel interned in this process only",
                 kernel.name
             ),
         }
         .expect("fmt");
-        dense[idx] = next;
+        dense[n] = next;
         next += 1;
     }
-    writeln!(out, "root {}", d(&dense, root)).expect("fmt");
+    writeln!(out, "root {}", d(&dense, arena.at(root))).expect("fmt");
     out
 }
 
@@ -369,7 +362,9 @@ fn decode(path: &Path) -> CollapseKernel {
     let mut extent = None;
     let mut root = None;
     let mut arena = ExprArena::new();
-    let mut next_id = 0u32;
+    // The id each dumped line's push returned, in dump order: a line names its
+    // children by position, and the arena is the authority on what id that is.
+    let mut pushed_ids: Vec<ExprId> = Vec::new();
     // Original arena slot index -> the slot this decode declared for it. A
     // buffer with `n` gathers into it dumps `n` separate `B` lines (one per
     // `Buffer` leaf — the arena has no hash-consing), all naming the same
@@ -402,11 +397,17 @@ fn decode(path: &Path) -> CollapseKernel {
         );
         k
     };
-    let id = |s: &str| -> ExprId {
-        ExprId(
-            s.parse()
-                .unwrap_or_else(|e| panic!("{}: bad id {s:?}: {e}", path.display())),
-        )
+    let id = |ids: &[ExprId], s: &str| -> ExprId {
+        let position: usize = s
+            .parse()
+            .unwrap_or_else(|e| panic!("{}: bad id {s:?}: {e}", path.display()));
+        *ids.get(position).unwrap_or_else(|| {
+            panic!(
+                "{}: id {position} names a line not yet replayed ({} so far)",
+                path.display(),
+                ids.len()
+            )
+        })
     };
     let dim = |s: &str| -> u32 {
         s.parse()
@@ -429,7 +430,7 @@ fn decode(path: &Path) -> CollapseKernel {
                 continue;
             }
             ["root", r] => {
-                root = Some(id(r));
+                root = Some(id(&pushed_ids, r));
                 continue;
             }
             ["V", i] => arena.push_var(i.parse().expect("var index")),
@@ -497,13 +498,20 @@ fn decode(path: &Path) -> CollapseKernel {
                 buffer_data.insert(slot, Arc::new(data));
                 continue;
             }
-            ["U", k, a] => arena.push_unary(op_of_arity(k, 1, "unary"), id(a)),
-            ["Bi", k, a, b] => arena.push_binary(op_of_arity(k, 2, "binary"), id(a), id(b)),
-            ["T", k, a, b, c] => {
-                arena.push_ternary(op_of_arity(k, 3, "ternary"), id(a), id(b), id(c))
-            }
+            ["U", k, a] => arena.push_unary(op_of_arity(k, 1, "unary"), id(&pushed_ids, a)),
+            ["Bi", k, a, b] => arena.push_binary(
+                op_of_arity(k, 2, "binary"),
+                id(&pushed_ids, a),
+                id(&pushed_ids, b),
+            ),
+            ["T", k, a, b, c] => arena.push_ternary(
+                op_of_arity(k, 3, "ternary"),
+                id(&pushed_ids, a),
+                id(&pushed_ids, b),
+                id(&pushed_ids, c),
+            ),
             ["N", k, children @ ..] => {
-                let children: Vec<ExprId> = children.iter().map(|c| id(c)).collect();
+                let children: Vec<ExprId> = children.iter().map(|c| id(&pushed_ids, c)).collect();
                 arena.push_nary(op(k), &children)
             }
             ["R", bits, body, values @ ..] => {
@@ -521,18 +529,18 @@ fn decode(path: &Path) -> CollapseKernel {
                     header.arity() - 1,
                     values.len()
                 );
-                let (lo, hi) = header.attach(values.iter().map(|v| id(v)));
-                arena.push_reduce(header.fold(), lo, hi, id(body))
+                let (lo, hi) = header.attach(values.iter().map(|v| id(&pushed_ids, v)));
+                arena.push_reduce(header.fold(), lo, hi, id(&pushed_ids, body))
             }
             other => panic!("{}: unparseable line {other:?}", path.display()),
         };
         assert_eq!(
-            pushed,
-            ExprId(next_id),
+            arena.len(),
+            pushed_ids.len() + 1,
             "{}: replay drifted from dumped ids",
             path.display()
         );
-        next_id += 1;
+        pushed_ids.push(pushed);
     }
 
     // Aligned by `BufferId` — `arena.buffers()[i]` is slot `i`'s
@@ -715,6 +723,7 @@ fn invariants(a: &mut ExprArena, n: usize) -> ExprId {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pixelflow_ir::fold::Bound;
     use pixelflow_ir::fold::{Binder, Fold, Monoid};
 
     #[test]
@@ -874,14 +883,13 @@ mod tests {
             encode(decoded),
             "a value-bounded kernel did not round trip"
         );
+        let root = decoded.arena.at(decoded.root);
         assert!(
             matches!(
-                decoded.arena.node(decoded.root),
-                ExprNode::Reduce {
-                    lo: Bound::Lit(0),
-                    hi: Bound::Value(_),
-                    ..
-                }
+                *root,
+                ExprData::Reduce(header)
+                    if matches!(header.lo(), Bound::Lit(0))
+                        && matches!(header.hi(), Bound::Value(()))
             ),
             "the bound is still a value after the round trip"
         );
