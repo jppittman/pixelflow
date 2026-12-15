@@ -618,8 +618,10 @@ mod tests {
             exact.bind([offset]).render(&mut b, 1);
             for (x, y) in a
                 .as_bytes()
-                .chunks_exact(68)
-                .zip(b.as_bytes().chunks_exact(68))
+                .as_chunks::<68>()
+                .0
+                .iter()
+                .zip(b.as_bytes().as_chunks::<68>().0.iter())
             {
                 assert_eq!(&x[..60], &y[..60]);
             }
