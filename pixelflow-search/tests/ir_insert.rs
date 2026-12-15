@@ -6,10 +6,11 @@
 //! nodes?" were properties of whichever helper a call site happened to call.
 //! Naming the boundary is what makes them assertable.
 
-use pixelflow_ir::arena::{BufferDecl, BufferIdentity, ExprNode, UniformDecl, UniformIdentity};
-use pixelflow_ir::{Children, ExprArena, Ir, Kernel, KernelStore, Lit, OpKind, Shape};
+use pixelflow_ir::arena::{BufferDecl, BufferIdentity, UniformDecl, UniformIdentity};
+use pixelflow_ir::{Children, ExprArena, ExprData, Ir, Kernel, KernelStore, Lit, OpKind, Shape};
 use pixelflow_search::egraph::{
     Declined, EGraph, Vocabulary, insert, insert_term, inserted_class_count,
+    inserted_class_count_term,
 };
 use pixelflow_search::runtime::optimize_runtime;
 
@@ -29,24 +30,34 @@ fn uniform_inserts_and_hash_conses_by_identity() {
     let same = uniform(1.0);
     let other = uniform(1.0);
     let mut arena = ExprArena::new();
-    let a = arena.embed(Shape::Uniform(same));
-    let b = arena.embed(Shape::Uniform(same));
-    let c = arena.embed(Shape::Uniform(other));
+    let a = {
+        let slot = arena.declare_uniform(same);
+        arena.push_uniform(slot)
+    };
+    let b = {
+        let slot = arena.declare_uniform(same);
+        arena.push_uniform(slot)
+    };
+    let c = {
+        let slot = arena.declare_uniform(other);
+        arena.push_uniform(slot)
+    };
     assert_eq!(arena.uniforms().len(), 2, "one slot per identity");
     let ab = arena.push_binary(OpKind::Add, a, b);
     let root = arena.push_binary(OpKind::Add, ab, c);
 
     let mut eg = EGraph::new();
-    let class = insert(&arena, root, &mut eg, Vocabulary::Runtime).expect("uniforms insert");
-    let ca = insert(&arena, a, &mut eg, Vocabulary::Runtime).expect("insert");
-    let cb = insert(&arena, b, &mut eg, Vocabulary::Runtime).expect("insert");
-    let cc = insert(&arena, c, &mut eg, Vocabulary::Runtime).expect("insert");
+    let class =
+        insert_term(arena.term(root), &mut eg, Vocabulary::Runtime).expect("uniforms insert");
+    let ca = insert_term(arena.term(a), &mut eg, Vocabulary::Runtime).expect("insert");
+    let cb = insert_term(arena.term(b), &mut eg, Vocabulary::Runtime).expect("insert");
+    let cc = insert_term(arena.term(c), &mut eg, Vocabulary::Runtime).expect("insert");
     assert_eq!(eg.find(ca), eg.find(cb), "one instance is one e-class");
     assert_ne!(eg.find(ca), eg.find(cc), "two instances are two e-classes");
     let _ = class;
     // The macro tier holds it too: a uniform is not a runtime-only op.
     let mut eg = EGraph::new();
-    assert!(insert(&arena, root, &mut eg, Vocabulary::Templates).is_ok());
+    assert!(insert_term(arena.term(root), &mut eg, Vocabulary::Templates).is_ok());
 }
 
 /// The macro tier must not hold mask or integer-domain ops.
@@ -115,13 +126,13 @@ fn insertion_ignores_unreachable_nodes() {
 
     assert_eq!(arena.len(), 5, "arena holds the garbage");
     assert_eq!(
-        inserted_class_count(&arena, root),
+        inserted_class_count_term(arena.term(root)),
         3,
         "but only 3 are reachable"
     );
 
     let mut eg = EGraph::new();
-    let _ = insert(&arena, root, &mut eg, Vocabulary::Templates).expect("insert");
+    let _ = insert_term(arena.term(root), &mut eg, Vocabulary::Templates).expect("insert");
     assert_eq!(
         eg.num_classes(),
         3,
@@ -139,7 +150,7 @@ fn unrepresentable_input_declines_rather_than_panicking() {
     let masked = arena.push_binary(OpKind::BitAnd, x, x);
     let mut eg = EGraph::new();
     assert_eq!(
-        insert(&arena, masked, &mut eg, Vocabulary::Templates),
+        insert_term(arena.term(masked), &mut eg, Vocabulary::Templates),
         Err(Declined::Op(OpKind::BitAnd))
     );
 }
@@ -161,13 +172,13 @@ fn a_param_is_held_by_the_macro_vocabulary_and_declined_by_the_runtime_one() {
 
     let mut templates = EGraph::new();
     assert!(
-        insert(&arena, p, &mut templates, Vocabulary::Templates).is_ok(),
+        insert_term(arena.term(p), &mut templates, Vocabulary::Templates).is_ok(),
         "`Templates` must hold an unbound slot"
     );
 
     let mut runtime = EGraph::new();
     assert_eq!(
-        insert(&arena, p, &mut runtime, Vocabulary::Runtime),
+        insert_term(arena.term(p), &mut runtime, Vocabulary::Runtime),
         Err(Declined::Param(3)),
         "`Runtime` must decline a `Param`: it has no value"
     );
@@ -208,9 +219,9 @@ fn the_runtime_pipeline_optimizes_a_named_body() {
     let (opt, opt_root) = &*optimized;
     // X·0 + Y folds to Y, which it could not do without seeing the body.
     assert!(
-        matches!(opt.node(*opt_root), ExprNode::Var(1)),
+        matches!(*opt.at(*opt_root), ExprData::Var(1)),
         "expected the referent's body to be folded to bare Y, got {:?}",
-        opt.node(*opt_root)
+        *opt.at(*opt_root)
     );
 }
 
@@ -261,8 +272,14 @@ fn embed_declares_one_slot_per_buffer_identity() {
         height: 4,
     };
     let mut arena = ExprArena::new();
-    let a = arena.embed(Shape::Buffer(decl));
-    let b = arena.embed(Shape::Buffer(decl));
+    let a = {
+        let slot = arena.declare_buffer(decl);
+        arena.push_buffer(slot)
+    };
+    let b = {
+        let slot = arena.declare_buffer(decl);
+        arena.push_buffer(slot)
+    };
     assert_eq!(
         arena.buffers().len(),
         1,
@@ -342,6 +359,6 @@ fn a_pushed_arena_inserts_to_as_many_classes_as_it_reaches() {
     let _unreached = arena.push_binary(OpKind::Sub, x, y);
 
     let mut eg = EGraph::new();
-    insert(&arena, acc, &mut eg, Vocabulary::Runtime).expect("every op is modelled");
-    assert_eq!(eg.num_classes(), inserted_class_count(&arena, acc));
+    insert_term(arena.term(acc), &mut eg, Vocabulary::Runtime).expect("every op is modelled");
+    assert_eq!(eg.num_classes(), inserted_class_count_term(arena.term(acc)));
 }

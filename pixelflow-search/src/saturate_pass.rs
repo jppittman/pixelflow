@@ -10,7 +10,7 @@ use pixelflow_ir::LatticeShape;
 use pixelflow_ir::arena::{ExprArena, ExprId};
 use pixelflow_ir::optimize::{Optimize, Rewritten};
 
-use crate::egraph::{Optimizer, RuleSet, Vocabulary, insert};
+use crate::egraph::{Optimizer, RuleSet, Vocabulary, insert_term};
 #[cfg(feature = "saturation-telemetry")]
 use crate::tier::Tier;
 
@@ -71,7 +71,7 @@ impl Saturate {
 impl Optimize for Saturate {
     fn optimize(&mut self, arena: &ExprArena, root: ExprId) -> Rewritten {
         let mut egraph = self.optimizer.egraph();
-        let Ok(root_class) = insert(arena, root, &mut egraph, self.vocab) else {
+        let Ok(root_class) = insert_term(arena.term(root), &mut egraph, self.vocab) else {
             return Rewritten::Declined;
         };
 

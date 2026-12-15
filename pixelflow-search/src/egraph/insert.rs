@@ -489,6 +489,43 @@ pub fn inserted_class_count<I: Ir>(term: &I, root: I::Ref) -> usize {
     seen.len()
 }
 
+/// [`inserted_class_count`] of a [`Term`]: the classes [`insert_term`] makes
+/// from it, counted without making them, over the same reachability.
+pub fn inserted_class_count_term(term: Term<'_>) -> usize {
+    let root = term.node();
+    let mut seen: SideTable<bool> = root.dag().side_table(false);
+    let mut count = 0;
+    let mut stack = alloc::vec![root];
+    while let Some(n) = stack.pop() {
+        if core::mem::replace(&mut seen[n], true) {
+            continue;
+        }
+        count += 1;
+        match *n.get() {
+            // A shift's count is read, not visited, as in `insert_term`.
+            ExprData::Op(kind) if ShiftDirection::of(kind).is_some() => {
+                match shift::spelled_node(n) {
+                    Some((operand, _)) => stack.push(operand),
+                    None => stack.extend(n.children()),
+                }
+            }
+            ExprData::Op(_) => stack.extend(n.children()),
+            // A value bound's class counts, as `insert_term` makes it; one
+            // read as a literal makes none. A mask, which `insert_term`
+            // refuses, counts as the class it would be: a measure, not a check.
+            ExprData::Reduce(header) => {
+                let (body, lo, hi) = fold_parts(n, header);
+                stack.push(body);
+                let (lo, hi) = Bound::discover(lo, hi, node_literal).unwrap_or((lo, hi));
+                stack.extend(lo.value());
+                stack.extend(hi.value());
+            }
+            _ => {}
+        }
+    }
+    count
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -564,8 +601,10 @@ mod tests {
         let (arena, root, reference, key) = named_times_y();
         let mut eg = EGraph::new();
         eg.admit_unit(key, Variance::X);
-        let product = insert(&arena, root, &mut eg, Vocabulary::Runtime).expect("admitted");
-        let leaf = insert(&arena, reference, &mut eg, Vocabulary::Runtime).expect("admitted");
+        let product =
+            insert_term(arena.term(root), &mut eg, Vocabulary::Runtime).expect("admitted");
+        let leaf =
+            insert_term(arena.term(reference), &mut eg, Vocabulary::Runtime).expect("admitted");
         assert!(
             eg.nodes(leaf)
                 .any(|n| matches!(n, ENode::Ref { key: k } if *k == key)),
@@ -594,12 +633,12 @@ mod tests {
         let mut admitted = EGraph::new();
         admitted.admit_unit(key, Variance::X);
         assert_eq!(
-            insert(&arena, root, &mut admitted, Vocabulary::Templates),
+            insert_term(arena.term(root), &mut admitted, Vocabulary::Templates),
             Err(Declined::Ref(key))
         );
         let mut untold = EGraph::new();
         assert_eq!(
-            insert(&arena, root, &mut untold, Vocabulary::Runtime),
+            insert_term(arena.term(root), &mut untold, Vocabulary::Runtime),
             Err(Declined::Ref(key))
         );
     }
@@ -620,7 +659,7 @@ mod tests {
             let root = arena.push_nary(op, &alloc::vec![x; operands]);
             let mut eg = EGraph::new();
             assert_eq!(
-                insert(&arena, root, &mut eg, Vocabulary::Runtime),
+                insert_term(arena.term(root), &mut eg, Vocabulary::Runtime),
                 Err(Declined::Arity { op, operands }),
             );
             assert_eq!(eg.num_classes(), 0, "{op:?}: nothing was built");
@@ -638,9 +677,10 @@ mod tests {
         let three = arena.push_const(3.0);
         let shifted = arena.push_binary(OpKind::Shl, x, three);
         let mut eg = EGraph::new();
-        let class = insert(&arena, shifted, &mut eg, Vocabulary::Runtime).expect("a valid shift");
+        let class =
+            insert_term(arena.term(shifted), &mut eg, Vocabulary::Runtime).expect("a valid shift");
         assert_eq!(eg.num_classes(), 2);
-        assert_eq!(inserted_class_count(&arena, shifted), 2);
+        assert_eq!(inserted_class_count_term(arena.term(shifted)), 2);
         assert!(matches!(
             eg.nodes(class).collect::<Vec<_>>().as_slice(),
             [ENode::Shift {
@@ -653,13 +693,13 @@ mod tests {
         let scaled = arena.push_binary(OpKind::Mul, x, three);
         let both = arena.push_binary(OpKind::Add, shifted, scaled);
         let mut eg = EGraph::new();
-        insert(&arena, both, &mut eg, Vocabulary::Runtime).expect("valid");
+        insert_term(arena.term(both), &mut eg, Vocabulary::Runtime).expect("valid");
         assert_eq!(
             eg.num_classes(),
             5,
             "x, the shift, the literal (made by the Mul), the Mul, the Add"
         );
-        assert_eq!(inserted_class_count(&arena, both), 5);
+        assert_eq!(inserted_class_count_term(arena.term(both)), 5);
     }
 
     /// Two shifts of one operand by one count are one node; by two counts,
@@ -673,7 +713,7 @@ mod tests {
         let b = arena.push_binary(OpKind::Shr, x, three);
         let root = arena.push_binary(OpKind::Add, a, b);
         let mut eg = EGraph::new();
-        insert(&arena, root, &mut eg, Vocabulary::Runtime).expect("valid");
+        insert_term(arena.term(root), &mut eg, Vocabulary::Runtime).expect("valid");
         assert_eq!(eg.num_classes(), 4, "x, two shifts, the sum");
     }
 
@@ -688,8 +728,8 @@ mod tests {
             let by_negative = arena.push_binary(op, x, negative);
             let by_positive = arena.push_binary(op, x, positive);
             let mut eg = EGraph::new();
-            let class =
-                insert(&arena, by_negative, &mut eg, Vocabulary::Runtime).expect("-0.0 is a count");
+            let class = insert_term(arena.term(by_negative), &mut eg, Vocabulary::Runtime)
+                .expect("-0.0 is a count");
             assert_eq!(
                 eg.num_classes(),
                 2,
@@ -699,8 +739,8 @@ mod tests {
                 eg.nodes(class).collect::<Vec<_>>().as_slice(),
                 [ENode::Shift { count, .. }] if count.bits() == 0
             ));
-            let same =
-                insert(&arena, by_positive, &mut eg, Vocabulary::Runtime).expect("+0.0 is a count");
+            let same = insert_term(arena.term(by_positive), &mut eg, Vocabulary::Runtime)
+                .expect("+0.0 is a count");
             assert_eq!(same, class, "{op:?}: one node, whichever zero spelled it");
             assert_eq!(eg.num_classes(), 2);
         }
@@ -720,7 +760,7 @@ mod tests {
                 let root = arena.push_binary(op, x, count_node);
                 let mut eg = EGraph::new();
                 assert_eq!(
-                    insert(&arena, root, &mut eg, Vocabulary::Runtime),
+                    insert_term(arena.term(root), &mut eg, Vocabulary::Runtime),
                     Err(Declined::ShiftCount(direction)),
                     "{op:?} by {count}"
                 );
@@ -748,7 +788,7 @@ mod tests {
                 let root = arena.push_binary(op, x, count);
                 let mut eg = EGraph::new();
                 assert_eq!(
-                    insert(&arena, root, &mut eg, Vocabulary::Runtime),
+                    insert_term(arena.term(root), &mut eg, Vocabulary::Runtime),
                     Err(Declined::ShiftCount(direction)),
                 );
                 assert_eq!(eg.num_classes(), 0, "nothing was built");
@@ -765,7 +805,7 @@ mod tests {
         let root = arena.push_nary(OpKind::Tuple, &[x, x]);
         for vocabulary in [Vocabulary::Templates, Vocabulary::Runtime] {
             assert_eq!(
-                insert(&arena, root, &mut EGraph::new(), vocabulary),
+                insert_term(arena.term(root), &mut EGraph::new(), vocabulary),
                 Err(Declined::Op(OpKind::Tuple)),
             );
         }

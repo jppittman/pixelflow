@@ -182,9 +182,8 @@ pub fn run_anytime_curve(
     // `egraph::insert` is reachable-only, so the property now holds by
     // construction and the budget is keyed on exactly what was inserted.
     let mut egraph = optimizer.egraph();
-    let root_class = crate::egraph::insert(
-        arena,
-        root,
+    let root_class = crate::egraph::insert_term(
+        arena.term(root),
         &mut egraph,
         crate::egraph::Vocabulary::Templates,
     )
