@@ -1333,9 +1333,12 @@ mod tests {
     fn fixture_under(opt: Optimizer) -> (Optimizer, Saturation, EClassId) {
         let (arena, root) = fixture_arena();
         let mut eg = opt.egraph();
-        let root_class =
-            crate::egraph::insert(&arena, root, &mut eg, crate::egraph::Vocabulary::Templates)
-                .expect("insert into e-graph");
+        let root_class = crate::egraph::insert_term(
+            arena.term(root),
+            &mut eg,
+            crate::egraph::Vocabulary::Templates,
+        )
+        .expect("insert into e-graph");
         (opt, eg, root_class)
     }
 

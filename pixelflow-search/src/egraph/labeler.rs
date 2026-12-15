@@ -349,9 +349,8 @@ pub fn run_episode(
     rules: Vec<Box<dyn Rewrite>>,
 ) -> EpisodeResult {
     let mut egraph = Saturation::over(RuleSet::new(rules));
-    let root_class = crate::egraph::insert(
-        arena,
-        root,
+    let root_class = crate::egraph::insert_term(
+        arena.term(root),
         &mut egraph,
         crate::egraph::Vocabulary::Templates,
     )
@@ -636,9 +635,8 @@ mod tests {
         let root = arena.push_binary(pixelflow_ir::OpKind::Sub, doubled, doubled);
 
         let mut egraph = Saturation::over(RuleSet::new(crate::egraph::all_rules()));
-        let root_class = crate::egraph::insert(
-            &arena,
-            root,
+        let root_class = crate::egraph::insert_term(
+            arena.term(root),
             &mut egraph,
             crate::egraph::Vocabulary::Templates,
         )

@@ -26,7 +26,7 @@ use alloc::vec::Vec;
 use libm::fabsf;
 use pixelflow_ir::Lit;
 use pixelflow_ir::kind::OpMap;
-use pixelflow_ir::term::{Children, Ir, Shape};
+use pixelflow_ir::{ExprData, Node, SideTable};
 
 /// Re-export canonical IR types as the source of truth.
 pub use pixelflow_ir::{ExprArena, ExprId, ExprNode, OpKind};
@@ -55,6 +55,9 @@ pub use factored::{ArenaRuleTemplates, EMBED_DIM, MLP_HIDDEN, RuleTemplates};
 // Arena-native Pattern Match + Substitute
 // ============================================================================
 
+/// Each node's payload with its children's dense positions.
+type Snapshot = Vec<(ExprData, Vec<usize>)>;
+
 /// Arena-native pattern match.
 ///
 /// Matches the subtree rooted at `expr_id` in `arena` against the template
@@ -73,15 +76,16 @@ pub fn pattern_match_arena(
 ) -> Option<BTreeMap<u8, ExprId>> {
     let mut bindings: BTreeMap<u8, ExprId> = BTreeMap::new();
     // Work stack: pairs of (expr node in `arena`, template node in `template`).
-    let mut stack: Vec<(ExprId, ExprId)> = Vec::with_capacity(16);
-    stack.push((expr_id, template_root));
+    let mut stack: Vec<(Node<'_, ExprData>, Node<'_, ExprData>)> = Vec::with_capacity(16);
+    stack.push((arena.at(expr_id), template.at(template_root)));
 
-    while let Some((e_id, t_id)) = stack.pop() {
-        let t_node = template.node(t_id);
-        match t_node {
-            ExprNode::Placeholder(_) => return None,
+    while let Some((e, t)) = stack.pop() {
+        let t_kids = t.kids();
+        match (*t, &*t_kids) {
+            (ExprData::Placeholder(_), _) => return None,
             // Var(n) is a metavariable: bind or check consistency.
-            ExprNode::Var(n) => {
+            (ExprData::Var(n), _) => {
+                let e_id = arena.id_of(e);
                 if let Some(&existing) = bindings.get(&n) {
                     // Already bound — the subtrees must be structurally equal.
                     // Compare arena-native to avoid Arc allocation.
@@ -93,86 +97,101 @@ pub fn pattern_match_arena(
                 }
             }
             // A real must match within epsilon; a mask must match exactly.
-            ExprNode::Const(c) => match (c, arena.node(e_id)) {
-                (Lit::Real(c), ExprNode::Const(Lit::Real(e))) => {
+            (ExprData::Const(c), _) => match (c, *e) {
+                (Lit::Real(c), ExprData::Const(Lit::Real(e))) => {
                     if fabsf(e - c) >= 1e-6 {
                         return None;
                     }
                 }
-                (Lit::Mask(_), ExprNode::Const(e)) if e == c => {}
+                (Lit::Mask(_), ExprData::Const(e)) if e == c => {}
                 _ => return None,
             },
             // Param must match the same index.
-            ExprNode::Param(i) => match arena.node(e_id) {
-                ExprNode::Param(j) if i == j => {}
+            (ExprData::Param(i), _) => match *e {
+                ExprData::Param(j) if i == j => {}
                 _ => return None,
             },
             // Buffer must match the same slot.
-            ExprNode::Buffer(b) => match arena.node(e_id) {
-                ExprNode::Buffer(c) if b == c => {}
+            (ExprData::Buffer(b), _) => match *e {
+                ExprData::Buffer(c) if b == c => {}
                 _ => return None,
             },
             // Uniform likewise.
-            ExprNode::Uniform(u) => match arena.node(e_id) {
-                ExprNode::Uniform(w) if u == w => {}
+            (ExprData::Uniform(u), _) => match *e {
+                ExprData::Uniform(w) if u == w => {}
                 _ => return None,
             },
             // A reference matches the reference to the same kernel: a key IS
             // the content, so equal keys are equal terms without resolving
             // either.
-            ExprNode::Ref(k) => match arena.node(e_id) {
-                ExprNode::Ref(e_k) if k == e_k => {}
+            (ExprData::Ref(k), _) => match *e {
+                ExprData::Ref(e_k) if k == e_k => {}
                 _ => return None,
             },
             // The same name at warps that match.
-            ExprNode::Apply(k, t_x, t_y) => match arena.node(e_id) {
-                ExprNode::Apply(e_k, e_x, e_y) if k == e_k => {
-                    stack.push((e_x, t_x));
-                    stack.push((e_y, t_y));
+            (ExprData::Apply(k), &[t_x, t_y]) => {
+                let e_kids = e.kids();
+                match (*e, &*e_kids) {
+                    (ExprData::Apply(e_k), &[e_x, e_y]) if k == e_k => {
+                        stack.push((e_x, t_x));
+                        stack.push((e_y, t_y));
+                    }
+                    _ => return None,
                 }
-                _ => return None,
-            },
+            }
             // Structural match: op must match, push children onto the stack.
-            ExprNode::Unary(t_op, t_a) => match arena.node(e_id) {
-                ExprNode::Unary(e_op, e_a) if e_op == t_op => {
-                    stack.push((e_a, t_a));
+            (ExprData::Op(t_op), &[t_a]) => {
+                let e_kids = e.kids();
+                match (*e, &*e_kids) {
+                    (ExprData::Op(e_op), &[e_a]) if e_op == t_op => {
+                        stack.push((e_a, t_a));
+                    }
+                    _ => return None,
                 }
-                _ => return None,
-            },
-            ExprNode::Binary(t_op, t_a, t_b) => match arena.node(e_id) {
-                ExprNode::Binary(e_op, e_a, e_b) if e_op == t_op => {
-                    stack.push((e_a, t_a));
-                    stack.push((e_b, t_b));
+            }
+            (ExprData::Op(t_op), &[t_a, t_b]) => {
+                let e_kids = e.kids();
+                match (*e, &*e_kids) {
+                    (ExprData::Op(e_op), &[e_a, e_b]) if e_op == t_op => {
+                        stack.push((e_a, t_a));
+                        stack.push((e_b, t_b));
+                    }
+                    _ => return None,
                 }
-                _ => return None,
-            },
-            ExprNode::Ternary(t_op, t_a, t_b, t_c) => match arena.node(e_id) {
-                ExprNode::Ternary(e_op, e_a, e_b, e_c) if e_op == t_op => {
-                    stack.push((e_a, t_a));
-                    stack.push((e_b, t_b));
-                    stack.push((e_c, t_c));
+            }
+            (ExprData::Op(t_op), &[t_a, t_b, t_c]) => {
+                let e_kids = e.kids();
+                match (*e, &*e_kids) {
+                    (ExprData::Op(e_op), &[e_a, e_b, e_c]) if e_op == t_op => {
+                        stack.push((e_a, t_a));
+                        stack.push((e_b, t_b));
+                        stack.push((e_c, t_c));
+                    }
+                    _ => return None,
                 }
-                _ => return None,
-            },
-            ExprNode::Nary(t_op, _) => match arena.node(e_id) {
-                ExprNode::Nary(e_op, _) if e_op == t_op => {
-                    let e_children = arena.children(e_id);
-                    let t_children = template.children(t_id);
-                    if e_children.len() == t_children.len() {
-                        for (ec, tc) in e_children.zip(t_children) {
+            }
+            (ExprData::Op(t_op), t_children @ ([] | [_, _, _, _, ..])) => {
+                let e_kids = e.kids();
+                match (*e, &*e_kids) {
+                    (ExprData::Op(e_op), e_children @ ([] | [_, _, _, _, ..]))
+                        if e_op == t_op && e_children.len() == t_children.len() =>
+                    {
+                        for (&ec, &tc) in e_children.iter().zip(t_children) {
                             stack.push((ec, tc));
                         }
-                    } else {
-                        return None;
                     }
+                    _ => return None,
                 }
-                _ => return None,
-            },
+            }
             // No template contains a fold: templates are arithmetic, and the
             // decompositions of a fold are rules with their own constructors
             // rather than a pattern to match. A fold in the *target* still
             // matches nothing, which is what this arm says.
-            ExprNode::Reduce { .. } => return None,
+            (ExprData::Reduce(_), _) => return None,
+            (data, kids) => panic!(
+                "pattern_match_arena: template node {data:?} has {} children, a shape no builder makes",
+                kids.len()
+            ),
         }
     }
 
@@ -194,26 +213,25 @@ pub fn substitute_template_arena(
     bindings: &BTreeMap<u8, ExprId>,
 ) -> Option<ExprId> {
     // Post-order traversal: collect nodes reachable from template_root.
-    let t_n = template.len();
-    // Remap: template node index → target_arena ExprId (u32::MAX = not yet mapped).
-    let mut remap: Vec<u32> = alloc::vec![u32::MAX; t_n];
+    let root = template.at(template_root);
+    // Remap: template node -> target_arena ExprId (None = not yet mapped).
+    let mut remap: SideTable<Option<ExprId>> = template.dag().side_table(None);
 
     // Collect post-order traversal order.
-    let mut order: Vec<ExprId> = Vec::with_capacity(t_n.min(32));
+    let mut order: Vec<Node<'_, ExprData>> = Vec::with_capacity(template.len().min(32));
     {
-        let mut visit_stack: Vec<ExprId> = Vec::with_capacity(16);
-        let mut pushed: Vec<bool> = alloc::vec![false; t_n];
-        visit_stack.push(template_root);
-        while let Some(id) = visit_stack.pop() {
-            let idx = id.0 as usize;
-            if pushed[idx] {
-                order.push(id);
+        let mut visit_stack: Vec<Node<'_, ExprData>> = Vec::with_capacity(16);
+        let mut pushed: SideTable<bool> = template.dag().side_table(false);
+        visit_stack.push(root);
+        while let Some(n) = visit_stack.pop() {
+            if pushed[n] {
+                order.push(n);
             } else {
-                pushed[idx] = true;
+                pushed[n] = true;
                 // Push self again for post-order emission, then push children first.
-                visit_stack.push(id);
-                for child in template.children(id) {
-                    if !pushed[child.0 as usize] {
+                visit_stack.push(n);
+                for child in n.children() {
+                    if !pushed[child] {
                         visit_stack.push(child);
                     }
                 }
@@ -221,60 +239,61 @@ pub fn substitute_template_arena(
         }
     }
 
+    let mapped_child = |remap: &SideTable<Option<ExprId>>, c: Node<'_, ExprData>| {
+        remap[c].expect("post-order maps a child before its parent")
+    };
+
     // Process in post-order: children are mapped before their parent.
-    for id in &order {
-        let idx = id.0 as usize;
-        let node = template.node(*id).clone();
-        let mapped = match node {
-            ExprNode::Placeholder(_) => return None,
-            ExprNode::Var(n) => {
+    for &n in &order {
+        let kids = n.kids();
+        let mapped = match (*n, &*kids) {
+            (ExprData::Placeholder(_), _) => return None,
+            (ExprData::Var(v), _) => {
                 // Fail if the variable has no binding.
-                *bindings.get(&n)?
+                *bindings.get(&v)?
             }
-            ExprNode::Const(c) => target_arena.push_lit(c),
-            ExprNode::Param(i) => target_arena.push_param(i),
-            ExprNode::Buffer(b) => panic!(
-                "ExprNode::Buffer({}) in a rewrite template — memory ops are not rewritable yet",
+            (ExprData::Const(c), _) => target_arena.push_lit(c),
+            (ExprData::Param(i), _) => target_arena.push_param(i),
+            (ExprData::Buffer(b), _) => panic!(
+                "ExprData::Buffer({}) in a rewrite template — memory ops are not rewritable yet",
                 b.0
             ),
-            ExprNode::Uniform(u) => panic!(
-                "ExprNode::Uniform({}) in a rewrite template — uniforms are not rewritable",
+            (ExprData::Uniform(u), _) => panic!(
+                "ExprData::Uniform({}) in a rewrite template — uniforms are not rewritable",
                 u.0
             ),
-            ExprNode::Ref(k) | ExprNode::Apply(k, ..) => panic!(
+            (ExprData::Ref(k) | ExprData::Apply(k), _) => panic!(
                 "{k:?} in a rewrite template — a reference names a                  kernel this rewrite cannot see; expand_refs first"
             ),
-            ExprNode::Reduce { .. } => panic!(
+            (ExprData::Reduce(_), _) => panic!(
                 "a fold in a rewrite template — templates are arithmetic, and a \
                  fold binds; its decompositions are rules of their own"
             ),
-            ExprNode::Unary(op, t_a) => {
-                let a = ExprId(remap[t_a.0 as usize]);
+            (ExprData::Op(op), &[t_a]) => {
+                let a = mapped_child(&remap, t_a);
                 target_arena.push_unary(op, a)
             }
-            ExprNode::Binary(op, t_a, t_b) => {
-                let a = ExprId(remap[t_a.0 as usize]);
-                let b = ExprId(remap[t_b.0 as usize]);
+            (ExprData::Op(op), &[t_a, t_b]) => {
+                let a = mapped_child(&remap, t_a);
+                let b = mapped_child(&remap, t_b);
                 target_arena.push_binary(op, a, b)
             }
-            ExprNode::Ternary(op, t_a, t_b, t_c) => {
-                let a = ExprId(remap[t_a.0 as usize]);
-                let b = ExprId(remap[t_b.0 as usize]);
-                let c = ExprId(remap[t_c.0 as usize]);
+            (ExprData::Op(op), &[t_a, t_b, t_c]) => {
+                let a = mapped_child(&remap, t_a);
+                let b = mapped_child(&remap, t_b);
+                let c = mapped_child(&remap, t_c);
                 target_arena.push_ternary(op, a, b, c)
             }
-            ExprNode::Nary(op, _) => {
-                let t_children: Vec<ExprId> = template
-                    .children(*id)
-                    .map(|tc| ExprId(remap[tc.0 as usize]))
-                    .collect();
+            (ExprData::Op(op), t_kids @ ([] | [_, _, _, _, ..])) => {
+                let t_children: Vec<ExprId> =
+                    t_kids.iter().map(|&tc| mapped_child(&remap, tc)).collect();
                 target_arena.push_nary(op, &t_children)
             }
         };
-        remap[idx] = mapped.0;
+        remap[n] = Some(mapped);
     }
 
-    Some(ExprId(remap[template_root.0 as usize]))
+    Some(mapped_child(&remap, root))
 }
 
 // ============================================================================
@@ -867,58 +886,61 @@ impl BwdGenerator {
         budget: usize,
         root_op_set: &OpMap<bool>,
     ) -> (ExprId, usize) {
-        let n = self.arena.len();
-        // Identity remap: every node maps to itself initially.
-        let mut remap: Vec<ExprId> = (0..n as u32).map(ExprId).collect();
+        // Snapshot first: the pass pushes into the arena it reads, so no
+        // `Node` may be held across a push. Children are recorded as their
+        // dense position, which is how `remap` is indexed.
+        let (snapshot, mut remap, root_pos): (Snapshot, Vec<ExprId>, usize) = {
+            let dag = self.arena.dag();
+            let mut pos = dag.side_table(0usize);
+            for (i, node) in dag.iter().enumerate() {
+                pos.set(node, i);
+            }
+            let snapshot = dag
+                .iter()
+                .map(|node| (*node, node.children().map(|c| pos[c]).collect()))
+                .collect();
+            let identity = dag.iter().map(|node| self.arena.id_of(node)).collect();
+            (snapshot, identity, pos[self.arena.at(root)])
+        };
+        let n = snapshot.len();
         let mut applied = 0;
         let mut remaining_budget = budget;
 
         for idx in 0..n {
-            let id = ExprId(idx as u32);
+            let (data, kid_positions) = &snapshot[idx];
+            let kids: Vec<ExprId> = kid_positions.iter().map(|&k| remap[k]).collect();
 
             // Remap children to point to their (possibly junkified) versions.
             // Push the remapped copy into the arena. This is the "base" version;
             // if junkification succeeds below we'll overwrite the remap entry.
-            let base_id = match self.arena.project(id) {
-                Shape::Var(v) => self.arena.push_var(v),
-                Shape::Const(c) => self.arena.push_lit(c),
-                Shape::Param(p) => self.arena.push_param(p),
-                Shape::Buffer(decl) => self.arena.embed(Shape::Buffer(decl)),
-                Shape::Uniform(decl) => self.arena.embed(Shape::Uniform(decl)),
+            let base_id = match (*data, &*kids) {
+                (ExprData::Var(v), _) => self.arena.push_var(v),
+                (ExprData::Const(c), _) => self.arena.push_lit(c),
+                (ExprData::Param(p), _) => self.arena.push_param(p),
+                (ExprData::Buffer(b), _) => self.arena.push_buffer(b),
+                (ExprData::Uniform(u), _) => self.arena.push_uniform(u),
+                (ExprData::Placeholder(identity), _) => {
+                    panic!("junkify: fold index scope {identity} escaped without its binder")
+                }
                 // A key names a kernel interned in *this* process, and a
                 // corpus outlives the process — same refusal `corpus.rs`
                 // makes when it serializes one.
-                Shape::Ref(k) | Shape::Apply(k, ..) => {
+                (ExprData::Ref(k) | ExprData::Apply(k), _) => {
                     panic!("junkify: {k:?} names a kernel in a corpus expression")
                 }
-                Shape::Reduce { fold, lo, hi, body } => {
-                    let remapped = |r: ExprId| remap[r.0 as usize];
-                    self.arena.embed(Shape::Reduce {
-                        fold,
-                        lo: lo.map(remapped),
-                        hi: hi.map(remapped),
-                        body: remapped(body),
-                    })
+                (ExprData::Reduce(header), &[body, ref values @ ..]) => {
+                    let (lo, hi) = header.attach(values.iter().copied());
+                    self.arena.push_reduce(header.fold(), lo, hi, body)
                 }
-                Shape::Op(op, children) => match children {
-                    Children::Zero => panic!("junkify: op with 0 children"),
-                    Children::One(a) => self.arena.push_unary(op, remap[a.0 as usize]),
-                    Children::Two(a, b) => {
-                        self.arena
-                            .push_binary(op, remap[a.0 as usize], remap[b.0 as usize])
-                    }
-                    Children::Three(a, b, c) => self.arena.push_ternary(
-                        op,
-                        remap[a.0 as usize],
-                        remap[b.0 as usize],
-                        remap[c.0 as usize],
-                    ),
-                    Children::Many(s) => {
-                        let remapped_children: Vec<ExprId> =
-                            s.iter().map(|c| remap[c.0 as usize]).collect();
-                        self.arena.push_nary(op, &remapped_children)
-                    }
-                },
+                (ExprData::Op(op), &[]) => panic!("junkify: {op:?} with 0 children"),
+                (ExprData::Op(op), &[a]) => self.arena.push_unary(op, a),
+                (ExprData::Op(op), &[a, b]) => self.arena.push_binary(op, a, b),
+                (ExprData::Op(op), &[a, b, c]) => self.arena.push_ternary(op, a, b, c),
+                (ExprData::Op(op), many @ [_, _, _, _, ..]) => self.arena.push_nary(op, many),
+                (data, kids) => panic!(
+                    "junkify: node {data:?} with {} children, a shape no builder makes",
+                    kids.len()
+                ),
             };
             remap[idx] = base_id;
 
@@ -933,7 +955,7 @@ impl BwdGenerator {
             }
 
             // Op filter: skip if no template can match this node's root op.
-            let node_op = self.arena.kind(base_id);
+            let node_op = self.arena.at(base_id).kind();
             if !root_op_set[node_op] {
                 continue;
             }
@@ -1013,7 +1035,7 @@ impl BwdGenerator {
             // else: remap[idx] already points to base_id (the remapped copy).
         }
 
-        (remap[root.0 as usize], applied)
+        (remap[root_pos], applied)
     }
 }
 
@@ -1069,12 +1091,12 @@ mod tests {
         let mut total_fused = 0;
         for _ in 0..20 {
             let pair = generator.generate_arena();
-            let mut stack = alloc::vec![pair.optimized];
-            while let Some(id) = stack.pop() {
-                if pair.arena.kind(id) == OpKind::MulAdd {
+            let mut stack = alloc::vec![pair.arena.at(pair.optimized)];
+            while let Some(n) = stack.pop() {
+                if n.kind() == OpKind::MulAdd {
                     total_fused += 1;
                 }
-                stack.extend(pair.arena.children(id));
+                stack.extend(n.children());
             }
         }
 

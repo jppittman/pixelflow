@@ -36,9 +36,8 @@ fn busy_expression() -> (ExprArena, ExprId) {
 
 fn egraph_of(arena: &ExprArena, root: ExprId) -> Saturation {
     let mut eg = Saturation::over(RuleSet::new(all_rules()));
-    pixelflow_search::egraph::insert(
-        arena,
-        root,
+    pixelflow_search::egraph::insert_term(
+        arena.term(root),
         &mut eg,
         pixelflow_search::egraph::Vocabulary::Templates,
     )
@@ -156,9 +155,8 @@ fn deadline_elapsing_inside_a_rule_apply_is_timeout() {
     let mut a = ExprArena::new();
     let root = a.push_var(0);
     let mut eg = Saturation::over(RuleSet::new(vec![Box::new(SleepyRule)]));
-    pixelflow_search::egraph::insert(
-        &a,
-        root,
+    pixelflow_search::egraph::insert_term(
+        a.term(root),
         &mut eg,
         pixelflow_search::egraph::Vocabulary::Templates,
     )
