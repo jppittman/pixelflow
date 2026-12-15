@@ -110,14 +110,7 @@ fn main() {
     let color = chrome();
     let build_time = built.elapsed();
     let nodes: usize = color.fold(
-        &|channels: &[Kernel; 4]| {
-            channels
-                .iter()
-                .map(|c| {
-                    c.term().node_count()
-                })
-                .sum()
-        },
+        &|channels: &[Kernel; 4]| channels.iter().map(|c| c.term().node_count()).sum(),
         &|mask: &Kernel, if_true: usize, if_false: usize| {
             mask.term().node_count() + if_true + if_false
         },
