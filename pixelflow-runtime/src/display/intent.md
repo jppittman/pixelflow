@@ -6,6 +6,8 @@ extent, lends them to the renderer and presents the result. Backends
 return observations to the platform actor, which sends them to the engine.
 
 ## Owns
+- `PlatformActor` handles audio window management before OS dispatch. Audio
+  presentations bypass visual frame credit and go directly to the device.
 - The seam: `PlatformOps` and `DriverOut`/`DriverEmit`, the effects a step returns.
 - The adapter `PlatformActor<Ops>`, the only holder of the engine handle here and
   so the only place a `DriverEmit` becomes a send; `DriverActor<P>` is the troupe's

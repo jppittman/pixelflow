@@ -3,7 +3,11 @@ use pixelflow_compiler::kernel;
 use pixelflow_runtime::audio::{AudioScene, Cue};
 use std::time::Duration;
 
-pub(super) const TAKEOFF: Duration = Duration::from_millis(160);
+pub(super) const TAKEOFF: std::ops::RangeTo<Duration> = ..Duration::from_millis(160);
+
+pub(super) fn jump_field() -> pixelflow_core::Kernel {
+    takeoff(TAKEOFF.end.as_secs_f32())
+}
 
 kernel! {
     pub fn takeoff(seconds: f32) -> f32 {
@@ -16,8 +20,16 @@ kernel! {
     }
 }
 
+pub fn windows(
+    scene: &mut AudioScene,
+) -> Result<super::simulation::Audio, actor_scheduler::HandlerError> {
+    let jump = scene.bind(jump_field(), TAKEOFF);
+    let music = scene.bind(tune(), ..);
+    super::simulation::Audio::new(scene, jump, music)
+}
+
 pub fn jump(scene: &mut AudioScene) -> Cue {
-    scene.add(takeoff(TAKEOFF.as_secs_f32()), TAKEOFF)
+    scene.add(jump_field(), TAKEOFF)
 }
 
 // Traditional "Au clair de la lune", melody as published in Widor's
@@ -88,7 +100,7 @@ pub(super) fn tune() -> pixelflow_core::Kernel {
 }
 
 pub fn music(scene: &mut AudioScene) -> Cue {
-    scene.add(tune(), None)
+    scene.add(tune(), ..)
 }
 
 #[test]
@@ -118,7 +130,8 @@ fn only_accepted_hops_emit_a_complete_jump() {
 
     for rate in [44_100u32, 48_000] {
         let mut scene = AudioScene::default();
-        let mut sim = Simulation::new(Some(jump(&mut scene)));
+        let mut sim = Simulation::new(Some(windows(&mut scene).unwrap()));
+        sim.key(KeySymbol::Char('m')).unwrap();
         let mut target = scene.prepare(rate.try_into().unwrap());
         let mut silence = [1.; 128];
         sim.key(KeySymbol::Left).unwrap();

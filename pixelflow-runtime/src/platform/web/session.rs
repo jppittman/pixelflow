@@ -71,7 +71,7 @@ impl<T: Transducer<Input = EngineEvent, Output = Option<Scene>>> Transducer for 
 struct Session {
     inbox: SchedulerFor<PlatformDriver>,
     driver: PlatformDriver,
-    _app: EngineHandle,
+    app: EngineHandle,
     audio: Option<AudioScene>,
     requests: SpscSender<Request>,
     skipped: SpscReceiver<()>,
@@ -84,6 +84,12 @@ thread_local! {
 
 fn session<R>(f: impl FnOnce(&mut Session) -> R) -> R {
     SESSION.with_borrow_mut(|slot| f(slot.as_mut().expect("browser session not started")))
+}
+
+/// Access the registered application on the browser principal after launch.
+/// Use its management lane for window requests outside a driver callback.
+pub fn with_engine<R>(f: impl FnOnce(&EngineHandle) -> R) -> R {
+    session(|state| f(&state.app))
 }
 
 /// Static output of the host compiler shared by both browser renderers.
@@ -162,7 +168,7 @@ impl<const N: usize> Bundle<N> {
                 slot.replace(Session {
                     inbox,
                     driver,
-                    _app: handle,
+                    app: handle,
                     audio: Some(audio),
                     requests,
                     skipped,

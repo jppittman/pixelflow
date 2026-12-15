@@ -14,15 +14,16 @@ Open [Foldlight](http://127.0.0.1:8770/). Start with WASM SIMD or use
 [WebGPU](http://127.0.0.1:8770/?renderer=gpu). Switch during play with the
 buttons above the canvas. Both render the same Rust simulation at 960 × 540.
 Use A/D to hop, W/S to bend, space to flatten, L/O for lighting and ambient
-occlusion, and R to restart. Arrow keys and the on-screen buttons also work.
+occlusion, M to silence or restart music, and R to restart the game. Arrow keys and the on-screen buttons also work.
 
 [Run parity checks](http://127.0.0.1:8770/?test) in a browser with WebGPU.
 The test renders two 16-second cycles on an offline 48 kHz device. It
 triggers a jump during the first cycle, checks for exact repetition outside
 the jump and compares the difference to the takeoff formula.
 Use [44.1 kHz](http://127.0.0.1:8770/?test&rate=44100) to
-exercise a cycle boundary inside a worklet block. The test compares
-both renderers to three native RGBA frames including two moving poses and independent lighting
+exercise a cycle boundary inside a worklet block. It also silences and
+restarts the music window and checks the samples after each command.
+The test compares both renderers to three native RGBA frames including two moving poses and independent lighting
 changes. Any channel difference over one fails. Readback is test-only.
 
 ## Concurrent startup
@@ -89,8 +90,8 @@ On first input the browser opens Web Audio. The principal prepares the Rust audi
 sample rate and hands its target to one AudioWorkletProcessor. The processor
 instantiates the same runtime with shared memory and a private linear stack.
 It never starts WASI or enters the actor scheduler. Each pull calls the same
-`AudioTarget::render` as the offline path. It drains the simulation’s SPSC
-cue, evaluates active samples and mixes them independently of presentation.
+`AudioTarget::render` as the offline path. It drains the music and effect
+windows’ SPSC queues and mixes active fields independently of display refresh.
 The device and stack have page lifetime. The music continues independently
 of animation. The mixer wraps at the exact sample count for the device rate.
 

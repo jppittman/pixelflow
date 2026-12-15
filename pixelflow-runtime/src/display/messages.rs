@@ -395,8 +395,10 @@ pub enum DisplayControl {
 /// - **Ordering**: Messages must respect window lifecycle (can't present before create)
 ///
 /// # Management Message Types
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum DisplayMgmt {
+    /// Handled by the platform actor before OS-specific display operations.
+    Audio(crate::audio::AudioManagement),
     /// Create a new window.
     ///
     /// # Contract
