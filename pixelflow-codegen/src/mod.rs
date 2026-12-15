@@ -25,7 +25,9 @@ pub mod jit_cache;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub use isa::jit_vector_bytes;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub use pipeline::{legalize, legalize_term};
+pub use pipeline::legalize;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub use pipeline::legalize_term;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub mod metal;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
