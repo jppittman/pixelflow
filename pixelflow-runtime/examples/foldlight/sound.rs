@@ -3,7 +3,7 @@ use pixelflow_compiler::kernel;
 use pixelflow_runtime::audio::{AudioScene, Cue};
 use std::time::Duration;
 
-const TAKEOFF: Duration = Duration::from_millis(160);
+pub(super) const TAKEOFF: Duration = Duration::from_millis(160);
 
 kernel! {
     pub fn takeoff(seconds: f32) -> f32 {
@@ -110,7 +110,7 @@ fn music_wraps_across_device_blocks_and_mixes_with_jump() {
 
 #[test]
 fn only_accepted_hops_emit_a_complete_jump() {
-    use super::{KeySymbol, Simulation};
+    use super::{native::KeySymbol, simulation::Simulation};
 
     for rate in [44_100u32, 48_000] {
         let mut scene = AudioScene::default();

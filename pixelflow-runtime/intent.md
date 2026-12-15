@@ -5,6 +5,14 @@ extent from the OS (a frame request captures size and generation, DENOTATION §5
 lends the frame a `collapse` writes into, and shows the result. It carries no
 language: it is the actors, threads and drivers around a collapse.
 
+## Browser
+
+The [browser host](web/README.md) drives [WebOps](src/platform/web.rs) from
+callbacks. The [session](src/platform/web/session.rs) retains the last scene
+for renderer changes. The [worklet](src/audio/backend/worklet.rs) pulls the
+Rust mixer at device rate. [Foldlight](examples/foldlight/web/README.md)
+exercises both renderers and the cue channel.
+
 ## Owns
 - Audio output. `AudioScene` binds finite or repeating mono fields to cues. `AudioTarget`
   pulls the active intervals of prepared fields on the device sample clock.
@@ -17,8 +25,8 @@ language: it is the actors, threads and drivers around a collapse.
   `platform::PlatformMemory` is where a frame's pixels live, chosen per OS beside it;
   `PlatformFrame` is the two together. `pixel` re-exports all three;
   `testing::frame` makes one with no platform running.
-- The frame pool and pacing policy. On a surface change `PlatformActor`
-  asks the driver to allocate `PlatformOps::FRAMES` buffers. Its
+- The frame pool and pacing policy. On the first loan after a surface change
+  `PlatformActor` asks the driver to allocate `PlatformOps::FRAMES` buffers. Its
   [`PlatformCore`](src/display/platform.rs) composes the `WindowKeeper`
   and `VsyncCore` transducers. Native refresh events drive pacing.
 - The engine's wiring, including the driver on the main thread, the engine,
@@ -64,9 +72,6 @@ build), and sets `x11_display_tests` when `PIXELFLOW_X11_DISPLAY_TESTS` is set; 
   yet a mesh (mesh-migration design, Draft 2026-07-25, §8).
 - `traits.rs` holds an `EngineEvent` nothing imports, shadowing
   `api::public::EngineEvent`.
-- `lib.rs` carries two `wasm_bindgen` entry points its own comment says belong in
-  the platform. The web driver does not build (no wasm32 JIT backend), keeps the
-  legacy `DisplayDriver` trait, and discards send results (`display/drivers/web/mod.rs`).
 
 ## Decided in
 `docs/runtime/pixelflow-runtime-engine-mesh-migration.md`,

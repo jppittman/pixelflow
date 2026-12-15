@@ -40,11 +40,7 @@ pub trait SceneLattice {
     ) -> Result<Self::Program<N>, Box<dyn std::error::Error>>;
 }
 
-/// Rebind a compiled scene without changing its lattice.
-pub trait SceneProgram<const N: usize> {
-    /// Capture the input values for one queued frame.
-    fn bind(&mut self, values: [f32; N]) -> Scene;
-}
+pub use super::contract::SceneProgram;
 
 /// CPU scene compiled for the platform pixel layout.
 pub struct CpuScene<const N: usize> {
