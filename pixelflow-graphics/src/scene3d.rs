@@ -116,7 +116,7 @@ enum Node {
 }
 
 fn same_constant(a: &Kernel, b: &Kernel) -> bool {
-    matches!((a.root().data().as_f32(), b.root().data().as_f32()), (Some(x),Some(y)) if x == y)
+    matches!((a.as_constant(), b.as_constant()), (Some(x), Some(y)) if x == y)
 }
 
 impl Rgba {
