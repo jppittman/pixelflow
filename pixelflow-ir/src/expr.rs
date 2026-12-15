@@ -120,7 +120,6 @@ pub(crate) trait ExprBuilderExt {
     fn push_uniform(&mut self, uni: UniformId) -> Id;
     fn push_unary(&mut self, op: OpKind, child: Id) -> Id;
     fn push_binary(&mut self, op: OpKind, a: Id, b: Id) -> Id;
-    fn push_ternary(&mut self, op: OpKind, a: Id, b: Id, c: Id) -> Id;
     fn push_nary(&mut self, op: OpKind, children: &[Id]) -> Id;
     fn push_reduce(&mut self, header: FoldHeader, children: &[Id]) -> Id;
     fn push_ref(&mut self, key: KernelKey) -> Id;
@@ -170,11 +169,6 @@ impl ExprBuilderExt for Builder<ExprData> {
     #[inline]
     fn push_binary(&mut self, op: OpKind, a: Id, b: Id) -> Id {
         self.push_unique(ExprData::Op(op), &[a, b])
-    }
-
-    #[inline]
-    fn push_ternary(&mut self, op: OpKind, a: Id, b: Id, c: Id) -> Id {
-        self.push_unique(ExprData::Op(op), &[a, b, c])
     }
 
     #[inline]

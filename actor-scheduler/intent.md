@@ -17,6 +17,10 @@ crate is where the application's effects run.
 - Send policy: Data yields until the ring has room; Control and Management
   spin, yield, then sleep with jittered backoff and return `SendError::Timeout`.
 - Drain order, burst limits, the sleep decision (`SchedulerParams`).
+- `ActorScheduler::dispatch` runs one burst for an external event loop. The
+  loop consumes its wake token before entry. The scheduler uses `WakeHandler`
+  to request another callback for remaining work or a final disconnect check.
+  The actor must keep all handlers nonblocking. `Break` ends the registration.
 
 ## Never
 - No application type in the API: the one workspace dependency is
@@ -33,7 +37,7 @@ crate is where the application's effects run.
 
 ## Contract
 `src/lib.rs`: `Message<D, C, M>`, `Actor`, `ActorTypes`, `TroupeActor`,
-`ActorBuilder`, `ActorHandle`, `Waker`, `ActorScheduler`, `DedicatedThread`,
+`WorkerSpawner`, `SchedulerFor`, `ActorBuilder`, `ActorHandle`, `Waker`, `ActorScheduler`, `DedicatedThread`,
 `WakeHandler`, `ActorStatus`, `SystemStatus`, `SchedulerParams`, `SendError`,
 `troupe!`, `ports!` re-exported. `mealy.rs`: `Transducer`, `Wiring`, `Node`.
 `host.rs`: `Host`, `GreenThread`. `actors/`: `Timer`. An actor implements
@@ -45,6 +49,7 @@ crate is where the application's effects run.
   signature supplies no sender, but Rust permits a machine to hold one
   in its own state.
 - desloppify `actor-lane-choice` (its paths include `actor-scheduler/**`).
+- `tests/callback.rs` (coalesced wakes, busy handlers, shutdown and disconnect).
 - `tests/priority_and_order.rs` (drain order), `tests/dedicated_thread.rs`
   (`a_flooded_lane_does_not_starve_shutdown`, a gone wiring target panics),
   `tests/stress_tests.rs` (`burst_limit_prevents_data_starvation`).

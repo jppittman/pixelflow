@@ -19,16 +19,20 @@
 ## Never
 - No coordinate on the index: `Lattice::collapse` and `IndexRange::bake` use
   `PlaneRegion::at_index` only, and `at_index` and `at_point` are `pub(crate)`.
-- A collapse writes rows or a prepared index interval into caller-owned memory.
-  `PreparedLine` pins its row and point code before any request.
+- A collapse writes a rectangular region into caller-owned memory.
+  `Manifold::compile_regions` keeps known shapes resident for lock-free
+  lookups. The same `collapse_rows` traverses one row or many.
+- `Lattice::sample_x` may tabulate a certified whole-sample cycle. Its
+  `DiscreteManifold::kernel` follows the same traversal as a live kernel.
+  The caller reduces the absolute integer origin before float conversion.
 - No lane, width or ISA name in the code here; the batch and tail are the JIT's.
 - No unchecked plane. `BoundManifold::check` checks strided regions.
-  `PreparedLine::collapse_into` splits the destination at each compiled extent.
+  Converting an `IndexRange` to a `PlaneRegion` checks exact sample indices.
 
 ## Contract
 `mod.rs`: `Lattice` (`frame`, `index`, `index2`, `scanline`, `eval_at`, `coord`,
-`collapse`, `bake`), `AXES`, `DiscreteManifold`, `BilinearSampler`. `manifold.rs`:
-`Manifold`, `UniformBlock`, `PlaneRegion`, `BoundManifold`, `PreparedLine`. `union.rs`: `IndexRange`;
+`collapse`, `bake`, `sample_x`), `AXES`, `DiscreteManifold`, `BilinearSampler`. `manifold.rs`:
+`Manifold`, `UniformBlock`, `PlaneRegion`, `BoundManifold`. `union.rs`: `IndexRange`;
 `cell_grid.rs`: `CellGrid*`.
 
 ## Enforced by

@@ -46,19 +46,13 @@
 //! [`Color::to_f32_rgba`] supplies the channel values. [`Rgba8`] and
 //! [`Bgra8`] describe storage. [`PlatformPixel`] selects the native layout.
 
-pub mod fonts;
-pub mod lighting;
+mod components;
+pub use components::*;
 pub mod render;
-pub mod scene3d;
-pub mod sdf;
 #[cfg(test)]
 mod test_support;
-
-// Re-export fonts (user-facing types only)
-pub use fonts::{CachedGlyph, CachedText, Font, GlyphCache};
 
 // Re-export render
 pub use render::color::{
     AttrFlags, Bgra8, Color, NamedColor, Pixel, PlatformPixel, Rgba8, WebPixel, X11Pixel,
 };
-pub use render::frame::Frame;

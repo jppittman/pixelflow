@@ -18,7 +18,7 @@ actor's output ports and yields its output word and its wiring.
 ## Never
 - No policy. Lanes, backoff, burst limits and drain order stay in
   `actor-scheduler`; generated code only calls `ActorBuilder`, `add_producer`,
-  `build`, `ActorScheduler::run` and `mealy::send_port`.
+  `build`, `WorkerSpawner::spawn`, `ActorScheduler::run` and `mealy::send_port`.
 - No application type, no dependency (`Cargo.toml` has none); every
   generated path starts `::actor_scheduler::`.
 - No expansion of a troupe without exactly one `[main]`, or of `ports!` with
@@ -30,11 +30,14 @@ actor's output ports and yields its output word and its wiring.
 
 ## Contract
 `src/lib.rs`. `troupe!` generates `Directory`, `ExposedHandles`, `Wakers`, `run`
-and `Troupe` (`new`, `new_with_wakers`, `new_with_waker`, `exposed`, `play`).
+and `Troupe` (`new`, `new_with_wakers`, `new_with_waker`, `exposed`, `launch`, `play`).
+`launch` seals the directories and returns the main scheduler and actor.
+`play` uses a native thread scope and drives that pair synchronously.
 `ports!` generates `{Actor}Out`, `{Actor}Wiring`, `impl Wiring`, and
 `take_continuation` for a `[self]` port. Callers use `actor_scheduler::{troupe, ports}`.
 
 ## Enforced by
+- `actor-scheduler/tests/launch.rs` covers worker placement and scoped execution.
 - `actor-scheduler/tests/simple_type.rs`, `generic_type.rs`: a `troupe!`
   expansion compiles against the real traits, generic actors included.
 - `actor-scheduler/tests/ports.rs`: generated flush parks on a full target
@@ -51,7 +54,7 @@ and `Troupe` (`new`, `new_with_wakers`, `new_with_waker`, `exposed`, `play`).
   or Linear issue).
 - Generated `Directory::shutdown` discards each send with `let _ =`, which
   `let_underscore_must_use` denies in hand-written code.
-- The `troupe!` doc says `exposed(&self)` (code: `&mut self`) and omits
+- The `troupe!` doc omits
   `Wakers` and `[waker]`.
 
 ## Decided in

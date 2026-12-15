@@ -295,6 +295,7 @@ impl PlatformOps for LinuxOps {
                 }
             }
             // Answered by `PlatformActor` from its keeper; the ops hold no buffer.
+            DisplayMgmt::Audio(_) => unreachable!("audio management belongs to PlatformActor"),
             DisplayMgmt::RequestWindow => {}
         }
         Ok(())

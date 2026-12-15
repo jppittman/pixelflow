@@ -61,3 +61,5 @@ pub mod metal_bench {
         Err("the Metal schedule benchmark requires macOS".into())
     }
 }
+pub mod web;
+mod wgsl;

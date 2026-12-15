@@ -146,8 +146,9 @@ impl KernelKey {
     }
 
     /// A key with these exact bits — the collision test's only way to force
-    /// two different canonical forms onto one key.
-    #[cfg(test)]
+    /// two different canonical forms onto one key. The store's tests use it,
+    /// and the store is `std`.
+    #[cfg(all(test, feature = "std"))]
     pub(crate) const fn from_bits(bits: u64) -> Self {
         Self(bits)
     }

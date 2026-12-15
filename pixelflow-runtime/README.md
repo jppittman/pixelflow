@@ -30,8 +30,9 @@ changes. Allow a moment for that work.
 | O | Toggle ambient contact darkening |
 | R | Restart the room, or return to the first room after winning |
 
-Add `--features audio` for the jump effect. On macOS you can also choose
-Metal or combine both features.
+Add `--features audio` for jump effects and a looping rendition of
+“Au clair de la lune” drawn from Widor’s 1883 edition. On macOS you can
+also choose Metal or combine both features.
 
 ```sh
 cargo run --release -p pixelflow-runtime --example foldlight --features audio
@@ -72,10 +73,9 @@ let _handle = troupe
 ```
 
 1. `Simulation` consumes an `EngineEvent`. Key presses change game state.
-   `WindowCreated` and `Resized` supply the drawable's `frame_extent` in
-   device pixels, including any backing scale.
-2. On `RequestFrame`, the simulation advances in fixed steps using the
-   request timestamp. It produces a snapshot when the extent is nonzero.
+2. Each `RequestFrame` carries a timestamp and a `FrameTarget` with the
+   drawable size in device pixels and its generation. The simulation
+   advances in fixed steps and snapshots the game at that size.
    `on_some()` skips the drawing step when there is no snapshot.
 3. `Draw` compiles [the scene](examples/foldlight/art.rs) for that extent.
    On subsequent requests at the same size, it binds the current values
@@ -90,15 +90,25 @@ The [platform actor](src/display/platform.rs) owns the frame pool and
 [pacing policy](src/vsync_actor.rs). A native refresh can grant at most
 one frame request. The platform recycles a buffer once it is available
 again. A buffer release and a display refresh are separate observations.
+During a resize, each geometry event retires the previous generation.
+At the end of the batch, outstanding demand triggers allocation for the
+latest nonempty surface. The engine rejects late replies from older
+generations even if their dimensions match.
 
 ## Audio
 
-An [`AudioScene`](src/audio.rs) holds finite mono fields. Each field
+An [`AudioScene`](src/audio.rs) holds finite and repeating mono fields. Each field
 uses X for elapsed seconds and Y = 0. `add` returns a `Cue`. Calling
 `Cue::play()` queues a start or restart for the next audio block and
 returns an error if the cue queue is full or disconnected.
 
 `prepare(sample_rate)` compiles each field at the requested rate.
+For a loop, use `scene.add(field.periodic_x(seconds), None)`. Preparation
+requires a provable whole-sample period of at most 2²⁴ samples for
+unlimited playback. A cycle that fits in 4 MiB is baked once. Larger
+cycles run live. Both wrap the integer sample offset before converting
+to floating point, so playback retains sample precision across cycles.
+
 `AudioTarget::render` evaluates active intervals on demand with bounded
 scratch space, mixes overlapping voices and clips the mono sum to
 `[-1, 1]`. The target tracks the device position as an integer sample
