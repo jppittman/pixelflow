@@ -116,7 +116,9 @@ packs the leaves and emits one word-valued conditional. The
 [pixel type](../pixelflow-graphics/src/render/color.rs) owns byte order.
 
 [Color composition](../pixelflow-graphics/README.md#compose-a-scene) is
-shared by 2-D and 3-D scenes. A fractional SDF hit mixes channels.
+shared by 2-D and 3-D scenes. A fractional SDF hit mixes channels. Each input
+projects its choices independently before the blend. This keeps the compiler
+from receiving a copy of the blend for every pair of leaves.
 A surface selects the finished material or the background using its
 conservative support. The CPU [demand pass](../pixelflow-codegen/src/program/demand.rs)
 factors a root chain of selects before traversal. When the first and a
