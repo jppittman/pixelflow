@@ -1029,7 +1029,7 @@ fn measure(subject: Subject<'_>, limits: SearchLimits) -> Measured {
         budget,
         label: budget_label,
     } = regime;
-    // What `optimize_runtime_arena_uncached` hands the e-graph for a term
+    // What `optimize_runtime_uncached` hands the e-graph for a term
     // with no reference: the arena as written (`expand_refs` is the identity
     // on it; one that held a reference is measured here whole rather than
     // unit by unit, as production would optimize it). Legalization

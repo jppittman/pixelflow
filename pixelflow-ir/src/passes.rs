@@ -58,6 +58,7 @@
 //! Nothing re-fuses `mul`+`add` into `MulAdd` afterwards — see `horner_step`.
 
 use crate::arena::{Axis, ExprArena, ExprId, ExprNode};
+use crate::dag::SideTable;
 use crate::kind::OpKind;
 use crate::lit::Lit;
 use crate::variance::Variance;
@@ -679,8 +680,8 @@ fn differentiate(arena: &mut ExprArena, expr: ExprId, var: u8) -> Result<ExprId,
             ExprNode::Ternary(OpKind::Gather, _, _, _) | ExprNode::Binary(OpKind::RawGather, _, _)
         )
     });
-    let table = reads_memory.then(|| crate::variance::compute_arena_variance(arena));
-    let variance = table.as_deref().unwrap_or(&[]);
+    let table = reads_memory.then(|| crate::variance::table(arena.dag()));
+    let variance = table.as_ref();
 
     // Pass 2: bottom-up compute in topological (id) order — the set iterates
     // ascending, and the arena is append-only, so children precede parents.
@@ -706,9 +707,9 @@ fn differentiate(arena: &mut ExprArena, expr: ExprId, var: u8) -> Result<ExprId,
 struct Rules<'a> {
     var: u8,
     memo: &'a BTreeMap<ExprId, ExprId>,
-    /// Variance for every primal node, or empty when no tabulation is
+    /// Variance for every primal node, or `None` when no tabulation is
     /// reachable and the question is never asked.
-    variance: &'a [Variance],
+    variance: Option<&'a SideTable<Variance>>,
 }
 
 impl Rules<'_> {
@@ -721,12 +722,12 @@ impl Rules<'_> {
     /// needs the code the tabulation replaced, and a bound buffer does not
     /// carry it (docs/archive/plans/2026-09-09-the-graph-differentiates.md §3).
     fn tabulation(&self, arena: &mut ExprArena, index: &[ExprId]) -> Result<ExprId, &'static str> {
-        let moves = index.iter().any(|id| {
-            !self
-                .variance
-                .get(id.0 as usize)
-                .is_some_and(|v| v.is_invariant_in(self.var))
-        });
+        let variance = self
+            .variance
+            .expect("lower_dwrt: a tabulation is reached only where its variance was computed");
+        let moves = index
+            .iter()
+            .any(|&id| !variance[arena.at(id)].is_invariant_in(self.var));
         match moves {
             true => Err("lower_dwrt: cannot differentiate a bound-memory read"),
             false => Ok(arena.push_const(0.0)),

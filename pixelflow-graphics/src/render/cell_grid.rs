@@ -1023,13 +1023,13 @@ mod tests {
                 let (out, out_root) = &*optimized;
                 // Cell boundaries depend on exact reciprocals. The scheduler
                 // must be able to compute them outside both traversal axes.
-                use pixelflow_ir::{OpKind, variance::compute_arena_variance};
-                let variance = compute_arena_variance(out);
+                use pixelflow_ir::OpKind;
+                let variance = pixelflow_ir::variance::table(out.dag());
                 let mut divisions = 0;
                 for (id, _) in out.nodes() {
                     assert_ne!(out.kind(id), OpKind::Recip);
                     if out.kind(id) == OpKind::Div {
-                        assert!(variance[id.0 as usize].is_const());
+                        assert!(variance[out.at(id)].is_const());
                         divisions += 1;
                     }
                 }

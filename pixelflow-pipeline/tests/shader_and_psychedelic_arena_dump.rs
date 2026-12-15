@@ -13,7 +13,6 @@ use pixelflow_ir::{ExprArena, ExprId, Uniform};
 use pixelflow_pipeline::shader_bench::{SHADERTOY_KERNEL_NAMES, named_shadertoy_kernel};
 
 fn dump_arena(arena: &ExprArena, root: ExprId, name: &str, path: &std::path::Path) {
-    use pixelflow_ir::key::canonical;
     use std::fmt::Write as _;
     let len = arena.len();
     let mut reachable = vec![false; len];
@@ -75,8 +74,8 @@ fn dump_arena(arena: &ExprArena, root: ExprId, name: &str, path: &std::path::Pat
     assert_eq!(loaded_name, name);
     // Replay mints fresh uniform identities. Check structure and values in
     // canonical slot order, independent of those process-local identities.
-    let original = canonical(arena, root);
-    let replay = canonical(&loaded, loaded_root);
+    let original = arena.term(root).canonical();
+    let replay = loaded.term(loaded_root).canonical();
     assert_eq!(
         original.key, replay.key,
         "{name}: replay changed the kernel"

@@ -1460,7 +1460,7 @@ pub struct CompileCostResult {
 /// Median wall-clock cost of one *production* cache-miss compile through
 /// [`pixelflow_codegen::jit_cache::compile`]. On a miss that entry
 /// point runs canonical-key construction, the cache lock,
-/// `optimize_runtime_arena` (e-graph saturation + extraction, itself keyed by
+/// `optimize_runtime` (e-graph saturation + extraction, itself keyed by
 /// the same structure and therefore also a miss for a distinct kernel),
 /// `compile`, and cache insertion. This is what one distinct kernel
 /// actually costs at runtime; [`benchmark_compile_fresh`] times only the emit

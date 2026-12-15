@@ -409,7 +409,7 @@ fn search_with(
                     shape,
                 },
             );
-            let (mut out, r) = dag.materialize(&view);
+            let (mut out, r) = dag.to_arena(&view);
             #[cfg(feature = "saturation-telemetry")]
             if tile == extent {
                 obtained.record(dag.report, &out, r);

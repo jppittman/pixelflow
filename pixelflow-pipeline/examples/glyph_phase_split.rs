@@ -9,7 +9,7 @@
 //! startup.
 //!
 //! **Where the time goes.** `compile_as_baked` is two phases —
-//! `optimize_runtime_arena` (saturate, then extract) and `compile` (emit) —
+//! `optimize_runtime` (saturate, then extract) and `compile` (emit) —
 //! and which of them dominates decides which backlog item is worth doing.
 //! `emit` is ~O(n^1.6) in straight-line instruction count, so if it dominates
 //! then keeping a fold as a loop is the lever; if optimization dominates then
@@ -145,12 +145,10 @@ fn main() {
             let optimized = pixelflow_search::runtime::optimize_runtime(
                 coverage.term(),
                 pixelflow_ir::LatticeShape::new([tile, tile]),
-            );
+            )
+            .unwrap_or_else(|declined| panic!("the optimizer declined a glyph: {declined:?}"));
             let opt = started.elapsed().as_secs_f64() * 1e3;
-            let (oarena, oroot) = optimized
-                .as_deref()
-                .map(|(a, r)| (a, *r))
-                .unwrap_or((&arena, root));
+            let (oarena, oroot) = (&optimized.0, optimized.1);
             let nodes_out = oarena.len();
 
             // Phase 2: emit. Compiled through the same entry the bake uses,

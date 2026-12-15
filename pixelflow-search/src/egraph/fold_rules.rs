@@ -891,7 +891,6 @@ mod tests {
     use crate::egraph::{Vocabulary, insert};
     use pixelflow_ir::arena::{UniformDecl, UniformIdentity};
     use pixelflow_ir::fold::KNOWN_RANGE;
-    use pixelflow_ir::variance::compute_arena_variance;
     use pixelflow_ir::{ExprArena, ExprId, ExprNode, OpKind, Variance};
 
     fn binder(slot: u8) -> Binder {
@@ -1934,7 +1933,7 @@ mod tests {
         SaturationConfig::compatibility(50).run(&mut eg);
         let (out, out_root, _) = extract(&eg, class, &CostModel::latency_prior());
 
-        let variance = compute_arena_variance(&out);
+        let variance = pixelflow_ir::variance::table(out.dag());
         let outer_index = Variance::from_var(binder(1).var());
         let inner_bounds = nested_bounds(&out, out_root, inner);
         assert!(
@@ -1946,7 +1945,7 @@ mod tests {
             match hi {
                 Bound::Lit(_) => {}
                 Bound::Value(bound) => assert!(
-                    variance[bound.0 as usize].without(outer_index).is_const(),
+                    variance[out.at(bound)].without(outer_index).is_const(),
                     "an inner bound reads the outer index and nothing else: {}",
                     out.display(out_root)
                 ),
@@ -2350,13 +2349,11 @@ mod tests {
                 );
 
                 let (out, out_root, _) = extract(&eg, class, &CostModel::latency_prior());
-                let variance = compute_arena_variance(&out);
+                let variance = pixelflow_ir::variance::table(out.dag());
                 for hi in nested_bounds(&out, out_root, inner) {
                     if let Bound::Value(bound_term) = hi {
                         assert!(
-                            variance[bound_term.0 as usize]
-                                .without(outer_index)
-                                .is_const(),
+                            variance[out.at(bound_term)].without(outer_index).is_const(),
                             "{bound:?} {junk:?}: an extracted bound reads more than the outer \
                              index: {}",
                             out.display(out_root)
@@ -2683,7 +2680,7 @@ mod tests {
             );
 
             let (out, out_root, _) = extract(&eg, class, &CostModel::latency_prior());
-            let variance = compute_arena_variance(&out);
+            let variance = pixelflow_ir::variance::table(out.dag());
             let bounds = nested_bounds(&out, out_root, inner);
             assert!(
                 !bounds.is_empty(),
@@ -2693,7 +2690,7 @@ mod tests {
             for hi in bounds {
                 if let Bound::Value(bound) = hi {
                     assert!(
-                        variance[bound.0 as usize].without(outer_index).is_const(),
+                        variance[out.at(bound)].without(outer_index).is_const(),
                         "n = {n}: an extracted bound reads more than the outer index: {}",
                         out.display(out_root)
                     );
@@ -2818,7 +2815,7 @@ mod production_shape_tests {
     fn a_table_reading_fold_unrolls() {
         let (eg, class, stats) = saturated_table_fold();
         let dag = extract_dag(&eg, class, &LoopsCostMore(CostModel::latency_prior()));
-        let (out, _out_root) = dag.to_arena(&eg);
+        let (out, _out_root) = dag.to_arena(eg.as_frozen());
 
         assert!(
             !has_fold(&out),
@@ -2837,7 +2834,7 @@ mod production_shape_tests {
     fn production_keeps_the_loop_over_a_table_fold() {
         let (eg, class, stats) = saturated_table_fold();
         let dag = extract_dag(&eg, class, &CostModel::latency_prior());
-        let (out, _out_root) = dag.to_arena(&eg);
+        let (out, _out_root) = dag.to_arena(eg.as_frozen());
 
         assert!(
             has_fold(&out),

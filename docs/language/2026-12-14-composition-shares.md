@@ -136,6 +136,13 @@ suite, which lays kernels out and compares what they compute.
 
 ## Stage 1: no arena from a kernel
 
+**Status:** done, as `docs/compiler/2026-12-14-one-term-two-phases.md` U0–U6
+(2026-12-14). No public API maps a kernel to an `ExprArena`: a term enters an
+arena by `ExprArena::splice_term(k.term())`, a pass's own boundary, and
+readers take a `Term`. That plan's optional U7 (an opaque `ExprId`, deleting
+`ExprNode`) is not done. The inventory and staging below are the record of
+how it was planned.
+
 JP, 2026-12-14: *"please finish removing that api. they can't have it if they
 do ask for it."* `Kernel::parts()` and `Kernel::linked_parts()` go, and so does
 the `(ExprArena, ExprId)` form a kernel carries for them. A kernel has one

@@ -8,9 +8,9 @@
 //!
 //! The identity is also whether a derivative may pass through a read the fold
 //! addresses: that reads the arena's variance, in which a fold over nothing is
-//! `CONST` (`compute_arena_variance`).
+//! `CONST` (`variance::table`).
 //! `the_derivative_of_a_read_addressed_by_a_fold_over_nothing_is_zero` fails
-//! when `compute_arena_variance`'s empty-fold arm
+//! when `variance::table`'s empty-fold arm
 //! (`pixelflow-ir/src/variance.rs`) is reverted.
 
 #![cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
