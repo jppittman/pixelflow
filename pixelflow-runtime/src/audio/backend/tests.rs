@@ -5,9 +5,10 @@ use std::time::Duration;
 #[test]
 fn cycles_wrap_before_float_conversion_across_odd_device_blocks() {
     let mut scene = AudioScene::default();
-    let cue = scene.add(Kernel::x().periodic_x(0.375), None);
+    let window = scene.window();
+    let sound = scene.bind(Kernel::x().periodic_x(0.375), None);
     let mut target = scene.prepare(8.try_into().unwrap());
-    cue.play().unwrap();
+    window.present(sound).unwrap();
     target.render(&mut [0.; 1]);
     target.cursor = 1 << 40;
     let mut samples = [0.; 7];
@@ -24,9 +25,10 @@ fn cycles_wrap_before_float_conversion_across_odd_device_blocks() {
     let ramp = Kernel::x()
         .periodic_x(PERIOD_SECONDS as f32)
         .mul(&Kernel::constant(GAIN));
-    let cue = scene.add(ramp, None);
+    let window = scene.window();
+    let sound = scene.bind(ramp, None);
     let mut target = scene.prepare(RATE.try_into().unwrap());
-    cue.play().unwrap();
+    window.present(sound).unwrap();
     target.render(&mut [0.; 1]);
     let start = PERIOD * 1_000_000 - 32;
     target.cursor = start;
@@ -42,10 +44,11 @@ fn cycles_wrap_before_float_conversion_across_odd_device_blocks() {
 #[test]
 fn seconds_cross_block_boundaries_and_a_closed_producer_finishes() {
     let mut scene = AudioScene::default();
-    let cue = scene.add(Kernel::x(), Duration::from_millis(501));
+    let window = scene.window();
+    let sound = scene.bind(Kernel::x(), Duration::from_millis(501));
     let mut target = scene.prepare(8.try_into().unwrap());
-    cue.play().unwrap();
-    drop(cue);
+    window.present(sound).unwrap();
+    drop(window);
     let mut samples = [0.; 7];
     for part in samples.chunks_mut(3) {
         target.render(part);
@@ -58,12 +61,13 @@ fn a_pull_only_evaluates_the_requested_time_interval() {
     let mut scene = AudioScene::default();
     // Values beyond one second exceed the amplitude contract. Neither
     // preparation nor an early request may evaluate and validate them.
-    let cue = scene.add(Kernel::x(), Duration::from_secs(2));
+    let window = scene.window();
+    let sound = scene.bind(Kernel::x(), Duration::from_secs(2));
     let mut target = scene.prepare(512.try_into().unwrap());
     let mut block = [1.; 513];
     target.render(&mut block);
     assert_eq!(block, [0.; 513]);
-    cue.play().unwrap();
+    window.present(sound).unwrap();
     target.render(&mut []);
     target.render(&mut block[..127]);
     target.render(&mut block[127..]);
@@ -77,9 +81,10 @@ fn a_pull_only_evaluates_the_requested_time_interval() {
 #[should_panic(expected = "audio field outside")]
 fn invalid_amplitude_is_reported_on_the_pull_that_reaches_it() {
     let mut scene = AudioScene::default();
-    let cue = scene.add(Kernel::x(), Duration::from_secs(2));
+    let window = scene.window();
+    let sound = scene.bind(Kernel::x(), Duration::from_secs(2));
     let mut target = scene.prepare(4.try_into().unwrap());
-    cue.play().unwrap();
+    window.present(sound).unwrap();
     target.render(&mut [0.; 5]);
     target.render(&mut [0.; 1]);
 }
@@ -87,62 +92,57 @@ fn invalid_amplitude_is_reported_on_the_pull_that_reaches_it() {
 #[test]
 fn mixes_and_restarts_at_block_boundaries_in_stereo() {
     let mut scene = AudioScene::default();
-    let a = scene.add(Kernel::constant(0.75), Duration::from_secs(1));
-    let b = scene.add(Kernel::constant(0.5), Duration::from_secs(1));
+    let a_window = scene.window();
+    let a = scene.bind(Kernel::constant(0.75), Duration::from_secs(1));
+    let b_window = scene.window();
+    let b = scene.bind(Kernel::constant(0.5), Duration::from_secs(1));
     let mut target = scene.prepare(2.try_into().unwrap());
-    a.play().unwrap();
-    b.play().unwrap();
+    a_window.present(a).unwrap();
+    b_window.present(b).unwrap();
     let mut frame = [0.; 2];
     target.render_frames(&mut frame, 2, |v| v);
     assert_eq!(frame, [1., 1.]);
-    b.play().unwrap();
+    b_window.present(b).unwrap();
     let mut output = [0.; 6];
     target.render_frames(&mut output, 2, |v| v);
     assert_eq!(output, [1., 1., 0.5, 0.5, 0., 0.]);
     drop(target);
-    assert!(b.play().is_err());
+    assert!(b_window.present(b).is_err());
 }
 
 #[test]
 fn queue_overflow_is_reported() {
     let mut scene = AudioScene::default();
-    let cue = scene.add(Kernel::constant(0.), Duration::from_secs(1));
+    let window = scene.window();
+    let sound = scene.bind(Kernel::constant(0.), Duration::from_secs(1));
     for _ in 0..PENDING_PRESENTATIONS {
-        cue.play().unwrap();
+        window.present(sound).unwrap();
     }
-    assert!(cue.play().is_err());
+    assert!(window.present(sound).is_err());
 }
 
 #[test]
-fn linked_cycle_uses_the_native_device_period() {
-    for rate in [44_100u32, 48_000] {
-        let rate = rate.try_into().unwrap();
-        let field = Kernel::x().periodic_x(16.);
-        let (_, native) = pixelflow_core::Lattice::sample_x(&field, rate);
-        assert_eq!(
-            Some(super::cycle::samples(field.x_period().unwrap(), rate)),
-            native
-        );
-    }
+#[should_panic(expected = "exact whole-sample period")]
+fn unlimited_field_requires_a_proven_cycle() {
+    let mut scene = AudioScene::default();
+    let _sound = scene.bind(Kernel::x(), None);
+    let _target = scene.prepare(48_000.try_into().unwrap());
 }
 
 #[test]
-#[should_panic(expected = "cannot wrap exactly")]
-fn linked_cycle_rejects_a_fractional_sample() {
-    super::cycle::samples(0.375, 44_100.try_into().unwrap());
+#[should_panic(expected = "exact whole-sample period")]
+fn unlimited_cycle_rejects_fractional_samples() {
+    let mut scene = AudioScene::default();
+    let _sound = scene.bind(Kernel::x().periodic_x(0.375), None);
+    let _target = scene.prepare(44_100.try_into().unwrap());
 }
 
 #[test]
-#[should_panic(expected = "cannot wrap exactly")]
-fn linked_cycle_rejects_inexact_float_indices() {
-    super::cycle::samples(512., 48_000.try_into().unwrap());
-}
-
-#[test]
-fn unlimited_export_requires_a_proven_cycle() {
-    let err = crate::platform::export::cue(&std::env::temp_dir(), "unwrapped", &Kernel::x(), None)
-        .unwrap_err();
-    assert!(err.to_string().contains("proven X period"));
+#[should_panic(expected = "exact whole-sample period")]
+fn unlimited_cycle_rejects_inexact_float_indices() {
+    let mut scene = AudioScene::default();
+    let _sound = scene.bind(Kernel::x().periodic_x(512.), None);
+    let _target = scene.prepare(48_000.try_into().unwrap());
 }
 
 #[test]
@@ -245,17 +245,62 @@ fn finite_domain_clips_a_periodic_field_across_a_mixer_block() {
 }
 
 #[test]
-fn browser_compiler_preserves_finite_constant_fields_and_clock_slots() {
-    let program =
-        super::browser::compile(&Kernel::constant(0.25), Duration::from_secs(1).into()).unwrap();
-    let [origin, period] = program.slots;
-    assert_ne!(origin, period);
-    assert!(
-        program
-            .slots
-            .iter()
-            .all(|&slot| slot < program.defaults.len())
+fn captured_table_survives_preparation_and_partial_device_pulls() {
+    let mut scene = AudioScene::default();
+    let data = vec![0.125, 0.25, -0.5, 0.375];
+    let field = pixelflow_core::DiscreteManifold::new(data, 4, 1).kernel();
+    let window = scene.window();
+    let sound = scene.bind(
+        field.at(Kernel::x().mul(&Kernel::constant(8.)), 0.),
+        Duration::from_millis(500),
     );
-    assert_eq!(program.cycle_seconds, None);
-    assert!(program.bytes.starts_with(b"\0asm"));
+    let mut target = scene.prepare(8.try_into().unwrap());
+    window.present(sound).unwrap();
+    let mut out = [1.; 7];
+    target.render(&mut out[..3]);
+    target.render(&mut out[3..]);
+    assert_eq!(out, [0.125, 0.25, -0.5, 0.375, 0., 0., 0.]);
+}
+
+#[test]
+fn one_image_rebinds_tables_and_specializes_multiple_clocks() {
+    fn scene(value: f32) -> (AudioScene, AudioWindow, Sound) {
+        let mut scene = AudioScene::default();
+        let table = pixelflow_core::DiscreteManifold::new(vec![value, 0.5], 2, 1).kernel();
+        let field = table
+            .at(Kernel::x().mul(&Kernel::constant(4.)), 0.)
+            .periodic_x(0.5);
+        let window = scene.window();
+        let sound = scene.bind(field, None);
+        (scene, window, sound)
+    }
+    let image = scene(0.).0.export().leak();
+    for rate in [8, 16] {
+        let (scene, window, sound) = scene(0.25);
+        let mut target = scene.with_image(image).prepare(rate.try_into().unwrap());
+        window.present(sound).unwrap();
+        let mut output = [0.; 259];
+        target.render(&mut output);
+        for (i, v) in output.into_iter().enumerate() {
+            assert_eq!(
+                v,
+                if i % (rate as usize / 2) < rate as usize / 4 {
+                    0.25
+                } else {
+                    0.5
+                }
+            );
+        }
+    }
+}
+
+#[test]
+#[should_panic(expected = "build image does not match")]
+fn stale_image_cannot_play_the_wrong_field() {
+    let mut scene = AudioScene::default();
+    let _sound = scene.bind(Kernel::x(), Duration::from_secs(1));
+    let image = scene.export().leak();
+    let mut other = AudioScene::default();
+    let _sound = other.bind(Kernel::constant(0.25), Duration::from_secs(1));
+    let _target = other.with_image(image).prepare(8.try_into().unwrap());
 }
