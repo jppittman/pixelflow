@@ -30,11 +30,28 @@ impl Size {
 }
 
 kernel! {
+    pub fn cut(w: f32, h: f32, inset: f32) -> f32 {
+        let u=X.abs()-w;
+        let v=Y.abs()-h;
+        u.max(v).max((u+v+inset)*0.70710677)
+    }
+
     pub fn window(w: f32, h: f32, child: Surface, outside: Surface) -> Surface {
         let horizontal = (X >= -w) & (X < w);
         let vertical = (Y >= -h) & (Y < h);
         (horizontal & vertical).select(child, outside)
     }
+}
+
+/// A centered rectangle with equal 45-degree corner cuts. Negative inside.
+/// Use the same field for border insets, coverage and surface selection.
+/// The cut is measured along an edge in local units.
+#[must_use]
+pub fn chamfer(size: Size, inset: f32) -> Kernel {
+    let w = size.width() * 0.5;
+    let h = size.height() * 0.5;
+    assert!((0.0..=w.min(h)).contains(&inset), "invalid menu corner cut");
+    cut(w, h, inset)
 }
 
 impl Surface {
