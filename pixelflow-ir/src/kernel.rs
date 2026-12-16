@@ -1679,6 +1679,21 @@ mod tests {
         (arena, root)
     }
 
+    #[test]
+    fn shared_joins_keep_the_common_input_once() {
+        let scale = Uniform::new(1.);
+        let bias = Uniform::new(1.);
+        let mut k = Kernel::x().mul(&scale.kernel()).add(&bias.kernel());
+        let params = k.uniforms().to_vec();
+        let initial = k.term().node_count();
+        let mask = Kernel::y().lt(&Kernel::constant(2.));
+        for step in 1..=16 {
+            k = mask.select(k.sin(), k.cos());
+            assert!(k.term().node_count() <= initial + 3 + step * 3);
+            assert_eq!(k.uniforms(), params);
+        }
+    }
+
     /// The count is still checked at runtime; the OPERAND no longer needs
     /// checking, because `Kernel::x().shl(32)` does not compile at all now —
     /// `shl` exists only on [`Bits`], which only `trunc_to_int` produces.
