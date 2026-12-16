@@ -83,8 +83,10 @@ canonicalize each optimization unit
   An [audio window](../pixelflow-runtime/src/audio.rs) receives bound sounds
   through an ordered SPSC port. Each device pull snapshots pending presentations
   per window. The latest one establishes a new origin on the sample clock.
-  The zero field and an expired finite field both contribute silence. Multiple
-  windows can traverse one prepared field at independent offsets.
+  Windows mix in creation order. An active overlay scales the accumulated
+  samples by its local gain before adding its own field. Even a silent overlay
+  can attenuate earlier windows. Expired overlays leave the mix unchanged.
+  Multiple windows can traverse one prepared field at independent offsets.
   The [time domain](../pixelflow-runtime/src/audio/domain.rs) becomes a
   half-open sample range at device preparation. Each pull clips to that
   range before wrapping the kernel's phase. The [driver](../pixelflow-runtime/src/audio/management.rs)
@@ -136,7 +138,9 @@ device tables remain proposed.
 or chooses both in `kernel!`. A frame demands color. A pointer batch
 demands a [CPU collapse](../pixelflow-graphics/src/ui/input.rs) of the
 reply at those positions. The application folds occurrences into state
-and actions. See the [menu example](../pixelflow-graphics/examples/menu.rs)
+and actions. A [catalog](../pixelflow-graphics/src/ui/catalog.rs) gives one
+ordered page of alternatives for both layout and keyboard selection. Its
+discrete choice values are decoded after collapse. See the [menu example](../pixelflow-graphics/examples/menu.rs)
 and [composition rules](../pixelflow-graphics/README.md#menus-and-huds).
 
 [Color composition](../pixelflow-graphics/README.md#compose-a-scene) is
