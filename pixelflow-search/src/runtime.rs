@@ -114,12 +114,11 @@
 //! `PIXELFLOW_SATURATION_TELEMETRY=/path/to/log.jsonl cargo run --features saturation-telemetry`,
 //! or leave it unset to see records on stderr.
 
+mod alternatives;
+pub mod temporal;
 pub mod tiles;
 use crate::egraph::and_or::Frozen;
-use crate::egraph::{
-    Declined, FrozenGraph, Optimizer, OptimizerStats, RuleSet, SaturationKey, Vocabulary,
-    insert_term,
-};
+use crate::egraph::{Declined, FrozenGraph, Optimizer, OptimizerStats, RuleSet, SaturationKey};
 #[cfg(test)]
 use pixelflow_ir::ExprNode;
 use pixelflow_ir::LatticeShape;
@@ -646,6 +645,16 @@ impl Job<'_> {
         #[cfg(feature = "saturation-telemetry")]
         obtained.record(optimized.extraction, &extracted, extracted_root);
 
+        self.restore_names(saturated, canon, extracted, extracted_root)
+    }
+
+    fn restore_names(
+        &self,
+        saturated: &Saturated,
+        canon: &Canonical,
+        extracted: ExprArena,
+        extracted_root: ExprId,
+    ) -> (ExprArena, ExprId) {
         // Names. The graph's are the saturating composition's, in extraction
         // order; this caller's go in their slots, in this caller's own order.
         let (in_canonical_order, extracted_root) =
@@ -815,7 +824,7 @@ type Slot = Arc<OnceLock<Result<Arc<Saturated>, Declined>>>;
 
 /// What the saturation cache keys on: a term's canonical structure and the
 /// configuration that saturated it.
-type CacheKey = (Vec<u8>, Option<KernelKey>, SaturationKey);
+type CacheKey = (Vec<u8>, Option<(KernelKey, Vec<KernelKey>)>, SaturationKey);
 
 /// The saturated graph for `canon`'s structure, saturating `job`'s term if
 /// this process has not seen the structure before. The decline is memoized
@@ -846,7 +855,14 @@ fn saturated_for(
         canon.key.clone(),
         // Named alternatives can alias slots in the surrounding caller.
         // Reuse their concrete graph only with the same binding identities.
-        (!job.alternatives.is_empty()).then(|| KernelKey::of_canonical(canon)),
+        // A nested application exposed under an expanded Ref can differ
+        // even when the outer expression has the same canonical form.
+        (!job.alternatives.is_empty()).then(|| {
+            (
+                KernelKey::of_canonical(canon),
+                job.leaves.keys().copied().collect(),
+            )
+        }),
         optimizer
             .saturation_key()
             .expect("the runtime tier's optimizer is cacheable: it sets no guide and no mask"),
@@ -893,18 +909,7 @@ fn saturate(
     optimizer: &mut Optimizer,
 ) -> Result<Saturated, Declined> {
     let mut egraph = optimizer.egraph();
-    for (&key, &variance) in job.leaves {
-        egraph.admit_unit(key, variance);
-    }
-    for &(leaf, expansion) in job.alternatives {
-        let named = insert_term(job.term.at(leaf), &mut egraph, Vocabulary::Runtime)?;
-        let inline = insert_term(job.term.at(expansion), &mut egraph, Vocabulary::Runtime)?;
-        egraph.union(named, inline);
-    }
-    let root_class = insert_term(job.term, &mut egraph, Vocabulary::Runtime)?;
-    if !job.alternatives.is_empty() {
-        egraph.rebuild();
-    }
+    let root_class = alternatives::seed(job, &mut egraph)?;
     #[cfg(feature = "saturation-telemetry")]
     let inserted_classes = egraph.num_classes();
     #[cfg(feature = "saturation-telemetry")]

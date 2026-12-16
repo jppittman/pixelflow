@@ -971,8 +971,7 @@ mod tests {
         // pattern without describing anything real about compiled cost.
         for name in SHADERTOY_KERNEL_NAMES {
             let kernel = named_shadertoy_kernel(name).expect("known kernel");
-            let (arena, _) = kernel.parts();
-            let n = arena.len();
+            let n = kernel.term().node_count();
             assert!(
                 (15..=400).contains(&n),
                 "{name}: {n} arena nodes outside the corpus's realistic band \

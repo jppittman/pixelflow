@@ -1,0 +1,323 @@
+//! Seed equalities once, before saturation. No tile, ISA, or price belongs
+//! to discovery. The same frozen problem serves every extraction context.
+use super::Job;
+use crate::egraph::{Declined, EClassId, EGraph, ENode, Vocabulary, insert_term};
+use pixelflow_ir::OpKind;
+use std::collections::BTreeSet;
+
+pub(super) fn seed(job: &Job<'_>, graph: &mut EGraph) -> Result<EClassId, Declined> {
+    for (&key, &variance) in job.leaves {
+        graph.admit_unit(key, variance);
+    }
+    for &(leaf, expansion) in job.alternatives {
+        let named = insert_term(job.term.at(leaf), graph, Vocabulary::Runtime)?;
+        let inline = insert_term(job.term.at(expansion), graph, Vocabulary::Runtime)?;
+        graph.union(named, inline);
+    }
+    let root = insert_term(job.term, graph, Vocabulary::Runtime)?;
+    // Snapshot chain heads before adding any synthetic selects. A suffix
+    // used only as the next miss belongs to its enclosing chain.
+    let heads = chain_heads(graph, root);
+    let mut changed = !job.alternatives.is_empty();
+    for head in heads {
+        if let Some(other) = factor_demand(graph, head) {
+            graph.union(head, other);
+            changed = true;
+        }
+    }
+    if changed {
+        graph.rebuild();
+    }
+    Ok(graph.find(root))
+}
+
+fn chain_heads(graph: &EGraph, root: EClassId) -> Vec<EClassId> {
+    let mut heads = vec![false; graph.num_classes()];
+    heads[graph.find(root).index()] = true;
+    for id in graph.class_ids() {
+        for node in graph.nodes(id) {
+            let inputs = node.children_slice();
+            let visible = match node.op() {
+                Some(OpKind::If) if factored_body(graph, inputs[0], inputs[1]) => &inputs[..1],
+                Some(OpKind::If) => &inputs[..2],
+                _ => inputs,
+            };
+            for &child in visible {
+                heads[graph.find(child).index()] = true;
+            }
+        }
+    }
+    graph
+        .class_ids()
+        .filter(|&id| heads[id.index()] && conditional(graph, id).is_some())
+        .collect()
+}
+
+const MAX_ARMS: usize = 32;
+
+// A second extraction can receive the first one's answer. In
+// (A | (B | C)) ? (A ? p : B ? q : r) : bg, the hit is the body
+// of the existing guard. Factoring it again builds A | B inside
+// A | (B | C). Skip only this edge. Another reader can still name
+// the body as a chain head. Match the whole chain in priority order.
+fn factored_body(graph: &EGraph, mut guard: EClassId, mut body: EClassId) -> bool {
+    for matched in 0..MAX_ARMS {
+        let Some([test, _, next]) = conditional(graph, graph.find(body)) else {
+            return matched > 0;
+        };
+        let test = graph.find(test);
+        let tail = graph.nodes(graph.find(guard)).find_map(|node| {
+            if node.op() != Some(OpKind::BitOr) {
+                return None;
+            }
+            let args = node.children_slice();
+            match (graph.find(args[0]), graph.find(args[1])) {
+                (a, b) if a == test => Some(b),
+                (a, b) if b == test => Some(a),
+                _ => None,
+            }
+        });
+        let Some(tail) = tail else { return false };
+        guard = tail;
+        body = next;
+    }
+    false
+}
+
+fn conditional(graph: &EGraph, id: EClassId) -> Option<[EClassId; 3]> {
+    let node = graph.nodes(id).find(|node| node.op() == Some(OpKind::If))?;
+    Some(node.children_slice().try_into().expect("If arity"))
+}
+
+// Only work shared across the first split can move inside the guard.
+// Follow alternative spellings too. This is a discovery filter, not a
+// price or a claim that a particular spelling will survive extraction.
+fn reachable(graph: &EGraph, roots: impl IntoIterator<Item = EClassId>) -> BTreeSet<EClassId> {
+    let mut pending: Vec<_> = roots.into_iter().collect();
+    let mut seen = BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        let id = graph.find(id);
+        if seen.insert(id) {
+            for node in graph.nodes(id) {
+                pending.extend_from_slice(node.children_slice());
+            }
+        }
+    }
+    seen
+}
+
+fn eligible(graph: &EGraph, arms: &[(EClassId, EClassId)], fallback: EClassId) -> bool {
+    let later = &arms[1..];
+    let mut outside = reachable(graph, later.iter().map(|&(mask, _)| mask));
+    // A union speculates later masks. An opaque call could hide a loop.
+    // For a retained application its expansion is already in this class
+    // and the walk above visited its inputs. Gather is the bounded sampler.
+    for &id in &outside {
+        if graph
+            .nodes(id)
+            .all(|node| matches!(node, ENode::Ref { .. }))
+            || graph.nodes(id).any(|node| {
+                matches!(node, ENode::Reduce { .. })
+                    || matches!(node.op(), Some(OpKind::RawGather | OpKind::Dwrt))
+            })
+        {
+            return false;
+        }
+    }
+    let (mask, first) = arms[0];
+    outside.extend(reachable(graph, [mask, fallback]));
+    let left = reachable(graph, [first]);
+    let right = reachable(graph, later.iter().map(|&(_, hit)| hit));
+    left.intersection(&right).any(|&id| {
+        !outside.contains(&id)
+            && graph
+                .nodes(id)
+                .any(|n| n.op().is_some() || matches!(n, ENode::Reduce { .. }))
+    })
+}
+
+/// A ? p : (B ? q : r) = (A | B) ? (A ? p : q) : r.
+/// Offer just the maximal chain once. Reapplying the equality to its
+/// own output produces redundant unions of masks. Keep growth bounded.
+fn factor_demand(graph: &mut EGraph, root: EClassId) -> Option<EClassId> {
+    let mut arms = Vec::new();
+    let mut fallback = root;
+    while let Some([mask, hit, miss]) = conditional(graph, fallback) {
+        if arms.len() == MAX_ARMS {
+            return None;
+        }
+        arms.push((mask, hit));
+        fallback = miss;
+    }
+    if arms.len() < 2 || !eligible(graph, &arms, fallback) {
+        return None;
+    }
+    let (mut guard, mut body) = arms.pop().expect("at least two arms");
+    for (mask, hit) in arms.into_iter().rev() {
+        guard = graph.add(ENode::apply(OpKind::BitOr, &[guard, mask]));
+        body = graph.add(ENode::apply(OpKind::If, &[mask, hit, body]));
+    }
+    Some(graph.add(ENode::apply(OpKind::If, &[guard, body, fallback])))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::egraph::{
+        CostModel,
+        extract::{Pricing, extract_dag_over},
+    };
+    use crate::runtime::{runtime_optimizer, saturated_for};
+    use pixelflow_ir::{ExprNode, Kernel, LatticeShape};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn one_saturation_two_prices() {
+        check_prices(0);
+    }
+
+    #[test]
+    fn guard_choice_survives_enclosing_expressions() {
+        check_prices(3);
+    }
+
+    fn check_prices(depth: usize) {
+        let x = Kernel::x();
+        let y = Kernel::y();
+        let shared = x.mul(&y).sqrt();
+        let a = x.lt(&Kernel::constant(2.));
+        let b = x.lt(&Kernel::constant(4.));
+        let field = a.select(shared.neg(), b.select(shared.abs(), 0.));
+        let field = (0..depth).fold(field, |f, _| f.sin());
+        let term = field.term();
+        let job = Job {
+            term,
+            leaves: &BTreeMap::new(),
+            alternatives: &[],
+        };
+        let shape = LatticeShape::new([1920, 1080]);
+        let obtained =
+            saturated_for(&job, &term.canonical(), &mut runtime_optimizer(shape)).unwrap();
+        let problem = obtained.saturated.frozen.problem();
+        let choose = |price| {
+            let mut costs = CostModel::latency_prior();
+            costs.set_cost(OpKind::BitOr, price);
+            costs.set_cost(OpKind::Sqrt, 100);
+            let dag = extract_dag_over(
+                problem,
+                &Pricing {
+                    costs: &costs,
+                    shape,
+                },
+            );
+            let (a, r) = dag.materialize(problem.egraph());
+            guard(&a, r, depth)
+        };
+        assert_eq!(choose(1), OpKind::BitOr);
+        assert_eq!(choose(1000), OpKind::Lt);
+    }
+
+    fn guard(arena: &pixelflow_ir::ExprArena, mut r: pixelflow_ir::ExprId, depth: usize) -> OpKind {
+        for _ in 0..depth {
+            let ExprNode::Unary(OpKind::Sin, arg) = arena.node(r) else {
+                panic!("expected enclosing sine")
+            };
+            r = arg;
+        }
+        let ExprNode::Ternary(OpKind::If, m, ..) = arena.node(r) else {
+            panic!("expected select")
+        };
+        arena.kind(m)
+    }
+
+    fn offered(field: &Kernel) -> bool {
+        let term = field.term();
+        let mut graph = EGraph::new();
+        let root = insert_term(term, &mut graph, Vocabulary::Runtime).unwrap();
+        factor_demand(&mut graph, root).is_some()
+    }
+
+    #[test]
+    fn repeated_extraction_respects_a_guard_per_use() {
+        let x = Kernel::x();
+        let a = x.lt(&Kernel::constant(2.));
+        let b = x.lt(&Kernel::constant(4.));
+        let c = x.lt(&Kernel::constant(6.));
+        let shared = x.sin();
+        let body = a.select(shared.neg(), b.select(shared.abs(), 0.));
+        assert!(offered(&body));
+        let guarded = b.or(&c).or(&a).select(&body, 1.);
+        let offered_again = |field: &Kernel| {
+            let mut graph = EGraph::new();
+            let root = insert_term(field.term(), &mut graph, Vocabulary::Runtime).unwrap();
+            let hit = insert_term(body.term(), &mut graph, Vocabulary::Runtime).unwrap();
+            chain_heads(&graph, root).contains(&graph.find(hit))
+        };
+        assert!(!offered_again(&guarded));
+        assert!(!offered_again(&a.or(&b.or(&c)).select(&body, 1.)));
+        assert!(offered_again(&guarded.add(&body)));
+        assert!(offered_again(&a.or(&c).select(&body, 1.)));
+    }
+
+    #[test]
+    fn skips_unshared_unavoidable_and_speculative_work() {
+        let x = Kernel::x();
+        let heavy = x.sin();
+        let a = x.lt(&Kernel::constant(2.));
+        let b = x.lt(&Kernel::constant(4.));
+        let p = heavy.neg();
+        let q = heavy.abs();
+        let costly_mask = Kernel::sum_over(5, |i| x.add(i)).lt(&Kernel::constant(30.));
+        assert!(offered(&a.select(&p, b.select(&q, 0.))));
+        for field in [
+            a.select(&p, b.select(x.cos(), 0.)),
+            a.select(&p, b.select(&q, &heavy)),
+            a.select(&p, heavy.lt(&x).select(&q, 0.)),
+            a.select(&p, costly_mask.select(&q, 0.)),
+        ] {
+            assert!(!offered(&field));
+        }
+    }
+
+    #[test]
+    fn same_frozen_problem_changes_guard_with_lattice_shape() {
+        check_shape(0);
+        check_shape(3);
+    }
+
+    fn check_shape(depth: usize) {
+        let x = Kernel::x();
+        let y = Kernel::y();
+        let shared = x.mul(&y).sin();
+        let a = x.lt(&Kernel::constant(2.));
+        let b = y.sin().cos().sin().cos().lt(&Kernel::constant(0.5));
+        let field = a.select(shared.neg(), b.select(shared.abs(), 0.));
+        let field = (0..depth).fold(field, |f, _| f.sin());
+        let term = field.term();
+        let job = Job {
+            term,
+            leaves: &BTreeMap::new(),
+            alternatives: &[],
+        };
+        let obtained = saturated_for(
+            &job,
+            &term.canonical(),
+            &mut runtime_optimizer(LatticeShape::new([1, 64])),
+        )
+        .unwrap();
+        let problem = obtained.saturated.frozen.problem();
+        let choose = |w| {
+            let dag = extract_dag_over(
+                problem,
+                &Pricing {
+                    costs: &CostModel::latency_prior(),
+                    shape: LatticeShape::new([w, 64]),
+                },
+            );
+            let (a, r) = dag.materialize(problem.egraph());
+            guard(&a, r, depth)
+        };
+        assert_eq!(choose(1), OpKind::Lt);
+        assert_eq!(choose(1920), OpKind::BitOr);
+    }
+}

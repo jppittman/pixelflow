@@ -87,7 +87,7 @@
 
 use super::monotone::MonotoneQuad;
 use super::outline::{Outline, Point, Segment};
-use pixelflow_core::{BoundManifold, DiscreteManifold, Kernel, Lattice, Manifold, Monoid, Uniform};
+use pixelflow_core::{DiscreteManifold, Kernel, Lattice, Manifold, Monoid, Uniform};
 
 /// How far coverage can reach past the outline, in the frame the kernel is
 /// built in. The pixel is a unit square about the sample, so half a unit is
@@ -248,8 +248,8 @@ impl Glyph {
     /// Bind the supplied glyph field at its default uniforms. Its coefficient
     /// table travels with it through coordinate changes.
     #[must_use]
-    pub fn bound(&self, kernel: &Kernel, extent: [u32; 2]) -> BoundManifold {
-        Manifold::compile(kernel, extent).bind(&[])
+    pub fn bound(&self, kernel: &Kernel, extent: [u32; 2]) -> Manifold {
+        Manifold::compile(kernel, extent)
     }
 
     /// Tabulate `kernel` over `lattice`: compile at its extent, bind
@@ -364,11 +364,7 @@ pub fn glyph(outline: &Outline) -> Glyph {
 ///
 /// **One table, not one per outline.** A piece table is a tabulation of
 /// *pieces*; which outline a piece came from is a row range, not a separate
-/// buffer. Giving each character its own table is what a frame cannot afford
-/// — `Manifold` binds at most `MAX_BOUND_BUFFERS` slots without allocating,
-/// so a five-character run would not compile
-/// (docs/language/2026-09-09-composition-is-linking.md §4 named this limit as
-/// the cost of naming memory a slot at a time). Concatenating the rows and
+/// buffer. Concatenating the rows and
 /// folding each outline over its own range of them binds one slot however
 /// long the run is.
 ///
@@ -1116,7 +1112,7 @@ mod tests {
             let table = DiscreteManifold::new(flat, PIECE_ROW_COLS, rows.len()).kernel();
             let count = u32::try_from(rows.len()).expect("test row counts fit u32");
             let area = Kernel::sum_over(count, |i| piece_term(&row_at(&table, i)));
-            let bound = Manifold::compile(&area, [4, 4]).bind(&[]);
+            let bound = Manifold::compile(&area, [4, 4]);
             Lattice::frame(4, 4).collapse(&bound).into_buffer()
         };
 
