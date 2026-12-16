@@ -56,6 +56,89 @@ pub fn legalize(term: Term<'_>, shape: LatticeShape) -> Result<(ExprArena, ExprI
 /// refused too, by name (`BoundSort`), at either end and on every tier alike: a
 /// mask names no count.
 pub fn compile_term(term: Term<'_>, shape: LatticeShape) -> Result<CompileResult, CompileError> {
+    compile_with_product(term, shape, None)
+}
+
+use crate::program::{Flow, Item, Looping, ScheduledOp, Scope, ScopedSchedule};
+use pixelflow_search::runtime::ProductFold;
+struct AttachProduct(Option<ProductFold>);
+
+impl Pass for AttachProduct {
+    type Input = ScopedSchedule<Flow>;
+    type Output = Self::Input;
+    fn run(self, mut scoped: Self::Input) -> Result<Self::Output, CompileError> {
+        // Factoring may have moved the reduction outside the column loop.
+        // A merged guard must never speculate a memory access.
+        scoped.product = self.0.filter(|product| {
+            let mut reductions = scoped.folds.iter().enumerate().flat_map(|(j, f)| {
+                f.schedule.iter().filter_map(move |d| match d.op {
+                    ScheduledOp::Reduce {
+                        looping: Looping::Fold(fold),
+                        lo,
+                        hi,
+                        body,
+                    } => Some((j, d.value, fold, lo, hi, body)),
+                    _ => None,
+                })
+            });
+            let Some((j, value, fold, lo, hi, body)) = reductions.next() else {
+                return false;
+            };
+            let (source, start, end) = product.domain();
+            if reductions.next().is_some()
+                || source != fold
+                || lo.lit() != Some(start)
+                || hi.lit() != Some(end)
+            {
+                return false;
+            }
+            let col = &scoped.folds[j];
+            let Some(binder) = col.schedule.iter().find_map(|d| match d.op {
+                ScheduledOp::Write { col, .. } => Some(col),
+                _ => None,
+            }) else {
+                return false;
+            };
+            let inner = scoped
+                .folds
+                .iter()
+                .find(|f| f.parent == Scope::Fold(j) && f.reduce == value)
+                .expect("reduction scope");
+            if !inner.schedule.iter().any(|d| d.value == body) {
+                return false;
+            }
+            // Product guards can share a broadcast only if its address
+            // and the guards inside the reduction agree across vectors.
+            if col.analysis.arms.iter().any(|arm|arm.items.iter().any(|item|matches!(*item,Item::Def(at) if matches!(col.schedule[at].op,ScheduledOp::Gather(..)|ScheduledOp::Broadcast(..))))){return false}
+            if !inner
+                .schedule
+                .iter()
+                .any(|d| matches!(d.op, ScheduledOp::Gather(..) | ScheduledOp::Broadcast(..)))
+            {
+                return true;
+            }
+            inner.schedule.iter().all(|d| match d.op {
+                ScheduledOp::Gather(..) => false,
+                ScheduledOp::Broadcast(..) => d.variance.is_invariant_in(binder.var()),
+                _ => true,
+            }) && inner.analysis.arms.iter().all(|arm| {
+                inner
+                    .schedule
+                    .iter()
+                    .chain(&col.schedule)
+                    .find(|d| d.value == arm.mask)
+                    .is_none_or(|d| d.variance.is_invariant_in(binder.var()))
+            })
+        });
+        Ok(scoped)
+    }
+}
+
+pub(crate) fn compile_with_product(
+    term: Term<'_>,
+    shape: LatticeShape,
+    product: Option<ProductFold>,
+) -> Result<CompileResult, CompileError> {
     let retired = term.node().retired_axis();
     assert!(
         retired.is_none(),
@@ -67,7 +150,7 @@ pub fn compile_term(term: Term<'_>, shape: LatticeShape) -> Result<CompileResult
         "emit::compile: degenerate extent {:?}",
         shape.extent()
     );
-    let front = |lanes| schedule(shape, lanes);
+    let front = |lanes| schedule(shape, lanes).then(AttachProduct(product));
     let mut result = emit::native(front, term)?;
     result.code.tables = term.env().buffers.len();
     Ok(result)
@@ -446,5 +529,68 @@ pub(crate) mod tests {
         let z = a.push_var(2);
         let root = a.push_binary(pixelflow_ir::OpKind::Add, x, z);
         let _refused = super::compile(&a, root, LatticeShape::new([4, 4]));
+    }
+
+    #[test]
+    fn product_preserves_mixed_masks_and_pitched_rows() {
+        use pixelflow_ir::{
+            Kernel, OpKind,
+            fold::{Binder, Bound, Fold, Monoid},
+        };
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let index = Binder::from_slot(0).unwrap();
+        let i = a.push_var(index.var());
+        let c = a.push_unary(OpKind::Sqrt, i);
+        let v = a.push_binary(OpKind::Sub, x, c);
+        let mask = a.push_binary(OpKind::Lt, x, i);
+        let value = a.push_ternary(OpKind::If, mask, v, c);
+        let root = a.push_reduce(
+            Fold::new(Monoid::SUM, index),
+            Bound::Lit(0),
+            Bound::Lit(128),
+            value,
+        );
+        let low = a.push_const(9.0);
+        let high = a.push_const(42.0);
+        let before = a.push_binary(OpKind::Lt, x, low);
+        let inside = a.push_binary(OpKind::Lt, x, high);
+        let guarded = a.push_ternary(OpKind::If, inside, root, high);
+        let root = a.push_ternary(OpKind::If, before, low, guarded);
+        let kernel = Kernel::from_parts(a, root);
+        let shape = LatticeShape::new([64, 3]);
+        let selected = pixelflow_search::runtime::optimize_columns(
+            kernel.term(),
+            shape,
+            core::num::NonZeroU32::new(4).unwrap(),
+        )
+        .unwrap();
+        assert!(selected.product.is_some(), "no product selected");
+        let (arena, root) = selected.term.as_ref();
+        let scoped = schedule(shape, 4)
+            .then(AttachProduct(selected.product))
+            .run(arena.term(*root))
+            .unwrap();
+        assert!(scoped.product.is_some());
+        let reference = compile(arena, *root, shape).unwrap();
+        let linked = crate::jit_cache::compile(&kernel, shape).unwrap();
+        if crate::isa::detect() == crate::isa::Isa::Neon {
+            assert_ne!(
+                reference.code.as_bytes(),
+                linked.kernel.as_bytes(),
+                "the JIT must actually lower the product"
+            );
+        }
+        let origin = [2.0f32, 5.0];
+        let ctx = [core::ptr::null(), origin.as_ptr()];
+        let mut expected = [-1.0; 3 * 67];
+        let mut actual = expected;
+        // SAFETY: no buffers or uniforms. The origin and pitched rows
+        // outlive both calls, including the last full SIMD store.
+        unsafe {
+            reference.code.call(ctx.as_ptr(), expected.as_mut_ptr(), 67);
+            linked.kernel.call(ctx.as_ptr(), actual.as_mut_ptr(), 67);
+        }
+        assert_eq!(actual, expected);
     }
 }
