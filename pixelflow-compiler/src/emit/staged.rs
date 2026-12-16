@@ -51,24 +51,18 @@ pub(super) struct Staged {
 }
 
 impl Staged {
-    /// The host function's body for `entry`, an entry that takes a kernel:
-    /// statements building its kernel when it is called.
-    ///
-    /// # Errors
-    ///
-    /// When the body has a construct lowering cannot express.
+    /// Build the arena once when the caller supplies the kernel arguments.
     pub(super) fn lower(
         entry: Callable<'_>,
         analyzed: &AnalyzedKernel,
     ) -> syn::Result<TokenStream> {
         let mut site = Staged::default();
-        let root = lower_entry(entry, analyzed, &mut site)?;
+        let result = kernel_from(lower_entry(entry, analyzed, &mut site)?);
         let statements = site.statements;
-        let kernel = kernel_from(&emitted!((__arena, #root)));
         Ok(emitted! {
             let mut __arena = ::pixelflow_core::__macro::ir::arena::ExprArena::new();
             #(#statements)*
-            #kernel
+            #result
         })
     }
 
@@ -99,7 +93,8 @@ impl Staged {
         }
         let root = crate::lower::lower_with(entry.callable(), analyzed, &mut site, |_, name| {
             bindings[name].clone()
-        })?;
+        })?
+        .term();
         let statements = site.statements;
         let attrs = &entry.attrs;
         let vis = &entry.vis;
@@ -112,6 +107,20 @@ impl Staged {
                 #(#statements)*
                 #root
             }
+        })
+    }
+
+    /// Reify a coordinate or mask for a library operation, retaining
+    /// captured tables from the scalar arguments in this scope.
+    fn scalar_field(&self, root: &Ident) -> TokenStream {
+        let inputs = &self.inputs;
+        emitted!({
+            let mut __field = ::pixelflow_core::Kernel::from_parts(
+                ::core::clone::Clone::clone(&__arena), #root);
+            #(for (__id, __data) in #inputs.buffer_data() {
+                __field = __field.with_buffer_data(__id, ::core::clone::Clone::clone(__data));
+            })*
+            __field
         })
     }
 
@@ -129,7 +138,8 @@ impl Staged {
         let mut site = Staged::default();
         let root = crate::lower::lower_with(entry.callable(), analyzed, &mut site, |_, name| {
             name.clone()
-        })?;
+        })?
+        .term();
         let statements = site.statements;
         let names: Vec<_> = entry.params.iter().map(|p| &p.name).collect();
         let n = names.len();
@@ -242,14 +252,8 @@ impl Site for Staged {
                 pixelflow_ir::OpKind::If,
                 "field values require a choice"
             );
-            let inputs = &self.inputs;
-            let code = emitted!({
-                let mut __mask=::pixelflow_core::Kernel::from_parts(::core::clone::Clone::clone(&__arena),#a);
-                #(for (__id,__data) in #inputs.buffer_data() {
-                    __mask=__mask.with_buffer_data(__id,::core::clone::Clone::clone(__data));
-                })*
-                #ty::select(&#b,&__mask,&#c)
-            });
+            let mask = self.scalar_field(&a);
+            let code = emitted!(#ty::select(&#b, &#mask, &#c));
             return self.field_step(&ty, code);
         }
         let op = opkind_to_tokens(op);
@@ -331,6 +335,11 @@ impl Site for Staged {
     }
 
     fn warp(&mut self, field: Ident, [x, y]: [Ident; 2]) -> Ident {
+        if let Some(ty) = self.fields.get(&field).cloned() {
+            let x = self.scalar_field(&x);
+            let y = self.scalar_field(&y);
+            return self.field_step(&ty, emitted!(#ty::at(&#field, &#x, &#y)));
+        }
         self.step(emitted!(__arena.warp(#field, [#x, #y])))
     }
 }
