@@ -69,7 +69,7 @@ pub enum ExprData {
     /// of the three that can be resolved back into graph.
     Ref(KernelKey),
     /// A named kernel evaluated at warped coordinates: `⟦k⟧[X := cx, Y := cy]`.
-    /// Two children, the warp. See [`ExprNode::Apply`](crate::arena::ExprNode::Apply).
+    /// Two children, the warp. See [`ExprData::Apply`].
     Apply(KernelKey),
 }
 
@@ -88,6 +88,39 @@ impl ExprData {
         match self {
             Self::Const(Lit::Real(v)) => Some(v),
             _ => None,
+        }
+    }
+
+    /// The [`OpKind`] this node computes.
+    ///
+    /// Leaves map to: `Var`/`Placeholder -> OpKind::Var`,
+    /// `Const`/`Param -> OpKind::Const`, `Buffer -> OpKind::Buffer`,
+    /// `Uniform -> OpKind::Uniform`; a fold to `OpKind::Reduce`.
+    ///
+    /// # Panics
+    ///
+    /// Panics on a `Ref` or an `Apply`. A reference is a *name*, not an
+    /// operation: giving it an `OpKind` would let it into every cost model,
+    /// vocabulary and emitter that dispatches on one, and each of those would
+    /// then price or emit a kernel it cannot see. Expand it first.
+    #[inline]
+    #[must_use]
+    pub fn kind(&self) -> OpKind {
+        match *self {
+            Self::Var(_) | Self::Placeholder(_) => OpKind::Var,
+            Self::Const(_) | Self::Param(_) => OpKind::Const,
+            Self::Buffer(_) => OpKind::Buffer,
+            Self::Uniform(_) => OpKind::Uniform,
+            Self::Ref(key) => panic!(
+                "ExprData::kind: {key:?} is a reference to a kernel, not an \
+                 operation; run passes::expand_refs before asking for a kind"
+            ),
+            Self::Op(op) => op,
+            Self::Apply(key) => panic!(
+                "ExprData::kind: {key:?} applied to a warp is a reference to a kernel, \
+                 not an operation; run passes::expand_refs before asking for a kind"
+            ),
+            Self::Reduce(_) => OpKind::Reduce,
         }
     }
 
@@ -120,8 +153,6 @@ pub(crate) trait ExprBuilderExt {
     fn push_param(&mut self, param: u8) -> Id;
     fn push_buffer(&mut self, buf: BufferId) -> Id;
     fn push_uniform(&mut self, uni: UniformId) -> Id;
-    fn push_unary(&mut self, op: OpKind, child: Id) -> Id;
-    fn push_binary(&mut self, op: OpKind, a: Id, b: Id) -> Id;
     fn push_nary(&mut self, op: OpKind, children: &[Id]) -> Id;
     fn push_reduce(&mut self, header: FoldHeader, children: &[Id]) -> Id;
     fn push_ref(&mut self, key: KernelKey) -> Id;
@@ -156,16 +187,6 @@ impl ExprBuilderExt for Builder<ExprData> {
     #[inline]
     fn push_uniform(&mut self, uni: UniformId) -> Id {
         self.push_unique(ExprData::Uniform(uni), &[])
-    }
-
-    #[inline]
-    fn push_unary(&mut self, op: OpKind, child: Id) -> Id {
-        self.push_unique(ExprData::Op(op), &[child])
-    }
-
-    #[inline]
-    fn push_binary(&mut self, op: OpKind, a: Id, b: Id) -> Id {
-        self.push_unique(ExprData::Op(op), &[a, b])
     }
 
     #[inline]
@@ -333,79 +354,70 @@ pub(crate) fn close_placeholder(
     table[root].expect("root must have been copied")
 }
 
-// ────────────────────────────────────────── Legacy Arena Bridge ───────────────
+// ───────────────────────────────── Between the two phases ─────────────────────
 
-/// Convert an `ExprArena` and root `ExprId` into a `(Rooted<ExprData>, Environment)`.
-#[must_use]
-pub fn from_arena(
-    arena: &crate::arena::ExprArena,
-    root: crate::arena::ExprId,
-) -> (crate::dag::Rooted<ExprData>, Environment) {
-    from_arena_roots(arena, &[root])
-}
-
-/// Convert an `ExprArena` and slice of root `ExprId`s into a `(Rooted<ExprData>, Environment)`.
-#[must_use]
-pub fn from_arena_roots(
+/// The graph `roots` reach in an open arena, as a finished layout with the
+/// arena's declarations, every one of them, slot for slot: what
+/// [`Kernel::from_parts`](crate::Kernel::from_parts) adopts and a fold is
+/// closed through. Crate-private, with [`arena_of`]: outside this crate a term
+/// enters an arena only by `ExprArena::splice_term`, and an arena becomes a
+/// kernel only by `from_parts` (docs/compiler/2026-12-14-one-term-two-phases.md).
+pub(crate) fn layout_of(
     arena: &crate::arena::ExprArena,
     roots: &[crate::arena::ExprId],
 ) -> (crate::dag::Rooted<ExprData>, Environment) {
-    use crate::arena::ExprNode;
     let mut b = Builder::new();
-    let mut map: Vec<Option<Id>> = alloc::vec![None; arena.len()];
+    let mut map = arena.dag().side_table(None::<Id>);
 
-    enum Task {
-        Descend(crate::arena::ExprId),
-        Emit(crate::arena::ExprId),
+    enum Task<'a> {
+        Descend(Node<'a, ExprData>),
+        Emit(Node<'a, ExprData>),
     }
     let mut stack = Vec::new();
     for &r in roots.iter().rev() {
-        stack.push(Task::Descend(r));
+        stack.push(Task::Descend(arena.at(r)));
     }
 
     while let Some(task) = stack.pop() {
         match task {
-            Task::Descend(id) => {
-                if map[id.0 as usize].is_some() {
+            Task::Descend(n) => {
+                if map[n].is_some() {
                     continue;
                 }
-                stack.push(Task::Emit(id));
-                let children: Vec<crate::arena::ExprId> = arena.children(id).collect();
+                stack.push(Task::Emit(n));
+                let children: Vec<Node<'_, ExprData>> = n.children().collect();
                 for c in children.into_iter().rev() {
                     stack.push(Task::Descend(c));
                 }
             }
-            Task::Emit(id) => {
-                if map[id.0 as usize].is_some() {
+            Task::Emit(n) => {
+                if map[n].is_some() {
                     continue;
                 }
-                let child_ids: Vec<Id> = arena
-                    .children(id)
-                    .map(|c| map[c.0 as usize].expect("child must be emitted before parent"))
+                let child_ids: Vec<Id> = n
+                    .children()
+                    .map(|c| map[c].expect("child must be emitted before parent"))
                     .collect();
-                let new_id = match arena.node(id) {
-                    ExprNode::Var(i) => b.push_var(i),
-                    ExprNode::Placeholder(identity) => b.push_placeholder(identity),
-                    ExprNode::Const(v) => b.push_lit(v),
-                    ExprNode::Param(i) => b.push_param(i),
-                    ExprNode::Buffer(buf) => b.push_buffer(buf),
-                    ExprNode::Uniform(uni) => b.push_uniform(uni),
-                    ExprNode::Ref(key) => b.push_ref(key),
-                    ExprNode::Apply(key, _, _) => b.push_apply(key, child_ids[0], child_ids[1]),
-                    ExprNode::Reduce { .. } => b.push_reduce(arena.fold_header(id), &child_ids),
-                    ExprNode::Unary(op, _)
-                    | ExprNode::Binary(op, _, _)
-                    | ExprNode::Ternary(op, _, _, _)
-                    | ExprNode::Nary(op, _) => b.push_nary(op, &child_ids),
+                let new_id = match *n {
+                    ExprData::Var(i) => b.push_var(i),
+                    ExprData::Placeholder(identity) => b.push_placeholder(identity),
+                    ExprData::Const(v) => b.push_lit(v),
+                    ExprData::Param(i) => b.push_param(i),
+                    ExprData::Buffer(buf) => b.push_buffer(buf),
+                    ExprData::Uniform(uni) => b.push_uniform(uni),
+                    ExprData::Ref(key) => b.push_ref(key),
+                    ExprData::Apply(key) => b.push_apply(key, child_ids[0], child_ids[1]),
+                    ExprData::Reduce(header) => b.push_reduce(header, &child_ids),
+                    ExprData::Op(op) => b.push_nary(op, &child_ids),
                 };
-                map[id.0 as usize] = Some(new_id);
+                map[n] = Some(new_id);
             }
         }
     }
 
     let rooted_ids: Vec<Id> = roots
         .iter()
-        .map(|&r| map[r.0 as usize].expect("root must be mapped"))
+        .map(|&r| map[arena.at(r)].expect("root must be mapped"))
         .collect();
     let env = Environment {
         buffers: arena.buffers().to_vec(),
@@ -414,19 +426,10 @@ pub fn from_arena_roots(
     (b.finish(&rooted_ids), env)
 }
 
-/// Convert a `Node<'_, ExprData>` and `Environment` into an `(ExprArena, ExprId)`.
-#[must_use]
-pub fn to_arena(
-    root: Node<'_, ExprData>,
-    env: &Environment,
-) -> (crate::arena::ExprArena, crate::arena::ExprId) {
-    let (arena, roots) = to_arena_roots(root.dag(), &[root], env);
-    (arena, roots[0])
-}
-
-/// Convert a `Dag<ExprData>`, root nodes, and `Environment` into an `(ExprArena, Vec<ExprId>)`.
-#[must_use]
-pub fn to_arena_roots(
+/// A finished layout's `roots` as an open arena declaring `env`, slot for
+/// slot: [`layout_of`]'s inverse on a graph with no garbage, for the passes
+/// in this crate that build on an arena.
+pub(crate) fn arena_of(
     dag: &Dag<ExprData>,
     roots: &[Node<'_, ExprData>],
     env: &Environment,
@@ -842,8 +845,7 @@ mod tests {
     /// What a term graph stores per node, in either phase, pinned as a byte
     /// count: measured, not budgeted. `ExprData` is a `FoldHeader` packed
     /// into the widest variant of its own. A change that still fits the
-    /// stored width fails here with a number. `ExprNode`, the arena's view,
-    /// is held by its tripwire and by nothing tighter.
+    /// stored width fails here with a number.
     #[test]
     fn what_a_node_costs_is_measured_not_budgeted() {
         assert_eq!(
@@ -858,8 +860,8 @@ mod tests {
         let mut b = Builder::new();
         let x = b.push_var(0);
         let c = b.push_lit(Lit::Real(2.0));
-        let mul = b.push_binary(OpKind::Mul, x, c);
-        let add = b.push_binary(OpKind::Add, mul, x);
+        let mul = b.push_nary(OpKind::Mul, &[x, c]);
+        let add = b.push_nary(OpKind::Add, &[mul, x]);
         let rooted = b.finish(&[add]);
 
         let root = rooted.entry();
@@ -875,13 +877,13 @@ mod tests {
         let mut b1 = Builder::new();
         let x1 = b1.push_var(0);
         let c1 = b1.push_lit(Lit::Real(42.0));
-        let add1 = b1.push_binary(OpKind::Add, x1, c1);
+        let add1 = b1.push_nary(OpKind::Add, &[x1, c1]);
         let r1 = b1.finish(&[add1]);
 
         let mut b2 = Builder::new();
         let x2 = b2.push_var(0);
         let c2 = b2.push_lit(Lit::Real(42.0));
-        let add2 = b2.push_binary(OpKind::Add, x2, c2);
+        let add2 = b2.push_nary(OpKind::Add, &[x2, c2]);
         let r2 = b2.finish(&[add2]);
 
         assert!(subtree_eq(r1.entry(), r2.entry()));
@@ -892,7 +894,7 @@ mod tests {
         let mut b1 = Builder::new();
         let x = b1.push_var(0);
         let c = b1.push_lit(Lit::Real(10.0));
-        let root1 = b1.push_binary(OpKind::Mul, x, c);
+        let root1 = b1.push_nary(OpKind::Mul, &[x, c]);
         let r1 = b1.finish(&[root1]);
 
         let mut b2 = Builder::new();
@@ -917,7 +919,7 @@ mod tests {
         let u_id = donor_env.slot_for_uniform(u_decl);
         let u_node = donor_b.push_uniform(u_id);
         let x = donor_b.push_var(0);
-        let donor_root = donor_b.push_binary(OpKind::Add, x, u_node);
+        let donor_root = donor_b.push_nary(OpKind::Add, &[x, u_node]);
         let donor_rooted = donor_b.finish(&[donor_root]);
 
         let mut target_b = Builder::new();
@@ -948,7 +950,7 @@ mod tests {
         let [sa, _sb, sc] = [a, b, c].map(|decl| donor_env.slot_for_uniform(decl));
         // `c` is reached first, `a` second, and `b` never.
         let (uc, ua) = (donor_b.push_uniform(sc), donor_b.push_uniform(sa));
-        let donor_root = donor_b.push_binary(OpKind::Sub, uc, ua);
+        let donor_root = donor_b.push_nary(OpKind::Sub, &[uc, ua]);
         let donor_rooted = donor_b.finish(&[donor_root]);
 
         let mut target_b = Builder::new();
@@ -980,18 +982,18 @@ mod tests {
     }
 
     #[test]
-    fn from_arena_to_arena_roundtrip() {
+    fn an_arena_and_its_layout_roundtrip() {
         let mut arena = crate::arena::ExprArena::new();
         let x = arena.push_var(0);
         let c = arena.push_const(7.5);
         let add = arena.push_binary(OpKind::Add, x, c);
 
-        let (rooted, env) = from_arena(&arena, add);
+        let (rooted, env) = layout_of(&arena, &[add]);
         let root = rooted.entry();
         assert_eq!(root.op(), Some(OpKind::Add));
         assert_eq!(root.depth(), 2);
 
-        let (arena2, root2) = to_arena(root, &env);
-        assert_eq!(arena2.depth(root2), 2);
+        let (arena2, roots) = arena_of(&rooted, &[root], &env);
+        assert_eq!(arena2.depth(roots[0]), 2);
     }
 }

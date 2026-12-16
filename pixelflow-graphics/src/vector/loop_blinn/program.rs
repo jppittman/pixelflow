@@ -7,8 +7,8 @@
 //! §1.7). Every value a glyph holds is a uniform, so two glyphs with the
 //! same number of pieces are the same program over different blocks: the
 //! font at a tile size is the program for each piece count its glyphs have,
-//! and drawing a glyph is writing its block ([`GlyphRows`]) into its count's
-//! program and calling it ([`FontPrograms::draw`]). JP, 2026-10-09: *the
+//! and drawing a glyph is writing its block ([`PathRows`]) into its count's
+//! program and calling it ([`PathPrograms::draw`]). JP, 2026-10-09: *the
 //! "atlas" becomes the kernel for that number of control points, everything
 //! else is a uniform.*
 //!
@@ -17,13 +17,13 @@
 //! written per call.
 //!
 //! What stays host Rust: the outline's monotone split and each piece's
-//! rounding to a row ([`pieces`], [`piece_row`]), which [`GlyphRows::of`]
+//! rounding to a row ([`pieces`], [`piece_row`]), which [`PathRows::of`]
 //! reads, as the builder's [`super::glyph`] does.
 
 use super::{COL_E0X, COL_E0Y, COL_E1X, COL_E1Y, COL_ROWS_HI, COL_ROWS_LO, COL_S, COL_SIGMA};
 use super::{COL_X0, COL_Y0};
 use super::{PIECE_ROW_COLS, piece_row, pieces};
-use crate::fonts::outline::Outline;
+use crate::vector::outline::Outline;
 use pixelflow_compiler::kernel;
 use pixelflow_core::{DiscreteManifold, Kernel, Lattice, Manifold};
 use std::collections::BTreeMap;
@@ -51,7 +51,7 @@ kernel! {
 
     /// `τ(δ) = δ / max(step + √max(step² + bend·δ, 0), ROOT_FLOOR)`: the
     /// parameter at which the rise `t·(2·step + bend·t)` reaches the height
-    /// `δ`, the reciprocal exact — `fonts/loop_blinn.rs`'s
+    /// `δ`, the reciprocal exact — `vector/loop_blinn.rs`'s
     /// `Rise::monotone_root`, which carries its law.
     fn monotone_root(delta: f32, step: f32, bend: f32) -> f32 {
         delta * (1.0 / (step + (step * step + bend * delta).max(0.0).sqrt()).max(ROOT_FLOOR))
@@ -64,7 +64,7 @@ kernel! {
     }
 
     /// The area of the pixel about `(x, y)` left of the arc, within its
-    /// band, in closed form: `fonts/loop_blinn.rs`'s
+    /// band, in closed form: `vector/loop_blinn.rs`'s
     /// `RisingArc::pixel_area`, which carries the derivation.
     fn piece_area(p: Row, x: f32, y: f32) -> f32 {
         let b = p.e0y.max(0.0);
@@ -148,12 +148,12 @@ kernel! {
 /// order. A glyph with no pieces has an empty block, since `blank` reads
 /// nothing.
 #[derive(Clone, Debug, PartialEq)]
-pub struct GlyphRows {
+pub struct PathRows {
     pieces: usize,
     block: Vec<f32>,
 }
 
-impl GlyphRows {
+impl PathRows {
     /// `outline`'s block: its pieces split and oriented as the builder's are
     /// (`pieces`), each rounded to its row (`piece_row`), under its box.
     #[must_use]
@@ -177,6 +177,44 @@ impl GlyphRows {
         }
     }
 
+    /// Restrict the signed-area sum to a band of whole pixel rows, in
+    /// band-local coordinates. Keep every arc that reaches a row, including
+    /// arcs to the right of the tile. Rounding up the count lets consecutive
+    /// poses share programs when an arc enters or leaves the band.
+    #[must_use]
+    fn band(&self, top: u32, height: u32) -> Self {
+        assert!(height > 0, "empty coverage band");
+        if self.pieces == 0 {
+            return self.clone();
+        }
+        let y = top as f32;
+        let mut block = self.block[..4].to_vec();
+        block[1] -= y;
+        block[3] -= y;
+        for row in self.block[4..].as_chunks::<PIECE_ROW_COLS>().0 {
+            if row[COL_ROWS_HI] <= y + 0.5 || row[COL_ROWS_LO] >= y + height as f32 - 0.5 {
+                continue;
+            }
+            let i = block.len();
+            block.extend_from_slice(row);
+            block[i + COL_Y0] -= row[COL_S] * y;
+            block[i + COL_ROWS_LO] -= y;
+            block[i + COL_ROWS_HI] -= y;
+        }
+        let n = (block.len() - 4) / PIECE_ROW_COLS;
+        if n == 0 {
+            return Self {
+                pieces: 0,
+                block: Vec::new(),
+            };
+        }
+        let pieces = n.next_power_of_two();
+        for _ in n..pieces {
+            block.extend(super::padding_row());
+        }
+        Self { pieces, block }
+    }
+
     /// How many pieces the glyph has: which program draws it.
     #[must_use]
     pub fn pieces(&self) -> usize {
@@ -184,14 +222,14 @@ impl GlyphRows {
     }
 }
 
-/// The programs a font's glyphs are drawn by at one tile extent: one per
-/// piece count, compiled when a glyph first needs it.
-pub struct FontPrograms {
+/// The programs that draw oriented paths at one tile extent, one per
+/// piece count, compiled when a path first needs it.
+pub struct PathPrograms {
     extent: [u32; 2],
     programs: BTreeMap<usize, Manifold>,
 }
 
-impl FontPrograms {
+impl PathPrograms {
     /// No programs yet, at `extent` (texels across, texels down).
     ///
     /// # Panics
@@ -202,11 +240,53 @@ impl FontPrograms {
     pub fn new(extent: [u32; 2]) -> Self {
         assert!(
             extent.iter().all(|&side| side > 0),
-            "FontPrograms::new: a tile of {extent:?} texels has none to draw"
+            "PathPrograms::new: a tile of {extent:?} texels has none to draw"
         );
         Self {
             extent,
             programs: BTreeMap::new(),
+        }
+    }
+
+    /// Visit nonzero coverage in a drawing with this program's width and
+    /// the requested height. The second program extent is the band height.
+    /// The callback receives pixel indices, then coverage, in scan order.
+    /// Visit each material separately in painter order.
+    pub fn visit_coverage(
+        &mut self,
+        path: &Outline,
+        height: u32,
+        mut visit: impl FnMut(usize, usize, f32),
+    ) {
+        let Some([x0, y0, x1, y1]) = path.bounds() else {
+            return;
+        };
+        let [width, band] = self.extent;
+        let lo = x0.floor() as usize;
+        let hi = (x1.ceil() as usize).min(width as usize);
+        let top = (y0.floor() as u32 / band) * band;
+        let end = (y1.ceil() as u32).min(height);
+        if lo >= hi || top >= end {
+            return;
+        }
+        let rows = PathRows::of(path);
+        for y in (top..end).step_by(band as usize) {
+            let local = rows.band(y, band);
+            if local.pieces() == 0 {
+                continue;
+            }
+            let mask = self.draw(&local).into_buffer();
+            for (j, line) in mask
+                .chunks_exact(width as usize)
+                .take((end - y) as usize)
+                .enumerate()
+            {
+                for (i, &coverage) in line[lo..hi].iter().enumerate() {
+                    if coverage != 0. {
+                        visit(lo + i, y as usize + j, coverage);
+                    }
+                }
+            }
         }
     }
 
@@ -218,9 +298,9 @@ impl FontPrograms {
     ///
     /// If its count's program fails to compile, which is a compiler bug:
     /// every count's program is pinned to optimize. Never over the block,
-    /// since a [`GlyphRows`] only comes from [`GlyphRows::of`], whose block
+    /// since a [`PathRows`] only comes from [`PathRows::of`], whose block
     /// is its count's program's arguments by construction.
-    pub fn draw(&mut self, glyph: &GlyphRows) -> DiscreteManifold {
+    pub fn draw(&mut self, glyph: &PathRows) -> DiscreteManifold {
         let extent = self.extent;
         let program = self
             .programs
@@ -290,5 +370,7 @@ fn ink(terms: &[Kernel]) -> Kernel {
     }
 }
 
+#[cfg(test)]
+use self::{PathPrograms as FontPrograms, PathRows as GlyphRows};
 #[cfg(test)]
 mod tests;

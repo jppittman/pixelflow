@@ -1,7 +1,6 @@
 // src/os/pty.rs
 
 use anyhow::{Context, Result};
-use std::ffi::{CString, OsStr};
 use std::io::{Read, Result as IoResult, Write};
 use std::os::unix::io::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
@@ -12,14 +11,9 @@ use nix::sys::signal::{Signal, kill};
 use nix::sys::termios;
 use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::Pid;
-use std::io::{Error as IoError, ErrorKind as IoErrorKind};
 
-/// `POSIX_SPAWN_SETSID` — the libc crate doesn't expose it for Apple targets.
-/// Value from macOS `<spawn.h>` (available since 10.13).
-#[cfg(target_os = "macos")]
-const POSIX_SPAWN_SETSID: libc::c_int = 0x0400;
-#[cfg(not(target_os = "macos"))]
-use libc::POSIX_SPAWN_SETSID;
+use super::held_child::HeldChild;
+use std::io::{Error as IoError, ErrorKind as IoErrorKind};
 
 /// Upholds [`NixPty::spawn_with_config`]'s single-threaded contract inside
 /// the test binary, where libtest runs the crate's PTY-spawning tests as
@@ -101,7 +95,8 @@ impl NixPty {
     /// is a kernel-side spawn, on Linux glibc a vfork-style `clone` executing
     /// only direct syscalls — no atfork handlers ever fire.
     ///
-    /// The old `pre_exec` work maps onto spawn-native mechanisms:
+    /// The old `pre_exec` work maps onto spawn-native mechanisms
+    /// (`held_child.rs`):
     /// - `setsid()`   → `POSIX_SPAWN_SETSID` attribute flag
     /// - `TIOCSCTTY`  → the child *opens the slave path* as fd 0 after
     ///   `setsid`: a session leader's first tty open acquires it as the
@@ -128,6 +123,20 @@ impl NixPty {
     /// # Returns
     /// * A new `NixPty` instance in the parent process.
     pub fn spawn_with_config(config: &PtyConfig) -> Result<Self> {
+        let (master_fd, held) = Self::open_held(config)?;
+        let child_pid = held.release()?;
+        Ok(NixPty {
+            master_fd: Arc::new(master_fd),
+            child_pid: Some(child_pid),
+        })
+    }
+
+    /// Opens the PTY, configures it, and spawns the child on its slave side.
+    ///
+    /// The slave fd goes *into* the [`HeldChild`] and does not come back: the
+    /// child's pid is obtainable only from [`HeldChild::release`], which closes
+    /// that fd first. See [`HeldChild`] for what the ordering protects.
+    fn open_held(config: &PtyConfig) -> Result<(OwnedFd, HeldChild)> {
         let pty_results = {
             #[cfg(test)]
             let _guard = OPENPTY_TEST_LOCK.lock().expect(
@@ -159,150 +168,23 @@ impl NixPty {
         Self::set_pty_size_internal(&slave_fd, config.initial_cols, config.initial_rows)
             .with_context(|| "Failed to set initial PTY size")?;
 
+        // Everything fallible on the parent's side happens before the spawn:
+        // past it there is a held child, and the only step left is releasing it.
+        Self::set_fd_nonblocking(&master_fd)
+            .with_context(|| "Parent: Failed to set master PTY to non-blocking")?;
+
         log::debug!(
             "Spawning command: {} with args {:?}",
             config.command_executable,
             config.args
         );
 
-        let child_pid = Self::posix_spawn_child(config, &slave_fd)?;
+        let held = HeldChild::spawn(config, slave_fd)?;
         log::debug!(
-            "Parent: Spawned child with PID {}, PTY master FD {}",
-            child_pid,
+            "Parent: Spawned held child, PTY master FD {}",
             master_fd.as_raw_fd()
         );
-
-        Self::set_fd_nonblocking(&master_fd)
-            .with_context(|| "Parent: Failed to set master PTY to non-blocking")?;
-
-        // slave_fd is dropped here, closing the parent's handle to the slave PTY.
-        // The child has its own copies (0, 1, 2).
-
-        Ok(NixPty {
-            master_fd: Arc::new(master_fd),
-            child_pid: Some(child_pid),
-        })
-    }
-
-    /// Spawn the PTY child via `posix_spawnp`. See [`spawn_with_config`]
-    /// for why this must not fork.
-    ///
-    /// [`spawn_with_config`]: Self::spawn_with_config
-    fn posix_spawn_child(config: &PtyConfig, slave_fd: &OwnedFd) -> Result<Pid> {
-        use std::os::unix::ffi::OsStringExt;
-
-        // All heap work happens here in the parent, before the spawn call.
-        let slave_path =
-            nix::unistd::ttyname(slave_fd.as_fd()).context("Failed to resolve PTY slave path")?;
-        let slave_path = CString::new(slave_path.into_os_string().into_vec())
-            .context("PTY slave path contains NUL")?;
-        let exe =
-            CString::new(config.command_executable).context("Command executable contains NUL")?;
-        let working_directory = config
-            .working_directory
-            .map(|dir| CString::new(dir.as_os_str().to_owned().into_vec()))
-            .transpose()
-            .context("Working directory contains NUL")?;
-        let mut argv: Vec<CString> = Vec::with_capacity(config.args.len() + 1);
-        argv.push(exe.clone());
-        for arg in config.args {
-            argv.push(CString::new(*arg).context("Command argument contains NUL")?);
-        }
-        // Inherit the parent environment, but advertise CoreTerm's capabilities
-        // instead of inheriting the launcher's TERM (which may be "dumb").
-        let mut env: Vec<CString> = std::env::vars_os()
-            .filter(|(key, _)| key != OsStr::new("TERM"))
-            .map(|(key, value)| {
-                let mut kv = key.into_vec();
-                kv.push(b'=');
-                kv.extend(value.into_vec());
-                CString::new(kv).context("Environment variable contains NUL")
-            })
-            .collect::<Result<_>>()?;
-        env.push(CString::new("TERM=screen-256color").expect("static TERM value contains no NUL"));
-
-        let mut argv_ptrs: Vec<*mut libc::c_char> = argv
-            .iter()
-            .map(|s| s.as_ptr() as *mut libc::c_char)
-            .collect();
-        argv_ptrs.push(std::ptr::null_mut());
-        let mut env_ptrs: Vec<*mut libc::c_char> = env
-            .iter()
-            .map(|s| s.as_ptr() as *mut libc::c_char)
-            .collect();
-        env_ptrs.push(std::ptr::null_mut());
-
-        let mut pid: libc::pid_t = 0;
-        let rc = unsafe {
-            let mut actions: libc::posix_spawn_file_actions_t = std::mem::zeroed();
-            let mut attr: libc::posix_spawnattr_t = std::mem::zeroed();
-            libc::posix_spawn_file_actions_init(&mut actions);
-            libc::posix_spawnattr_init(&mut attr);
-
-            // Child (in order): setsid via attr flag, then open the slave as
-            // stdin — the open is what acquires the controlling terminal,
-            // since by then the child is a session leader — then clone it to
-            // stdout/stderr.
-            libc::posix_spawn_file_actions_addopen(
-                &mut actions,
-                libc::STDIN_FILENO,
-                slave_path.as_ptr(),
-                libc::O_RDWR,
-                0,
-            );
-            libc::posix_spawn_file_actions_adddup2(
-                &mut actions,
-                libc::STDIN_FILENO,
-                libc::STDOUT_FILENO,
-            );
-            libc::posix_spawn_file_actions_adddup2(
-                &mut actions,
-                libc::STDIN_FILENO,
-                libc::STDERR_FILENO,
-            );
-            // A directory that cannot be entered fails the spawn itself, so
-            // the error surfaces below rather than as a shell in the wrong place.
-            if let Some(dir) = &working_directory {
-                super::spawn::add_chdir(&mut actions, dir.as_ptr());
-            }
-
-            // Reset every signal disposition and unblock everything. Rust
-            // sets SIGPIPE to SIG_IGN, and ignored dispositions survive
-            // exec — without this, `foo | head` pipelines in the shell
-            // would never terminate on a closed pipe.
-            let mut default_signals: libc::sigset_t = std::mem::zeroed();
-            libc::sigfillset(&mut default_signals);
-            libc::posix_spawnattr_setsigdefault(&mut attr, &default_signals);
-            let mut empty_mask: libc::sigset_t = std::mem::zeroed();
-            libc::sigemptyset(&mut empty_mask);
-            libc::posix_spawnattr_setsigmask(&mut attr, &empty_mask);
-            libc::posix_spawnattr_setflags(
-                &mut attr,
-                (POSIX_SPAWN_SETSID | libc::POSIX_SPAWN_SETSIGDEF | libc::POSIX_SPAWN_SETSIGMASK)
-                    as libc::c_short,
-            );
-
-            let rc = libc::posix_spawnp(
-                &mut pid,
-                exe.as_ptr(),
-                &actions,
-                &attr,
-                argv_ptrs.as_ptr(),
-                env_ptrs.as_ptr(),
-            );
-
-            libc::posix_spawn_file_actions_destroy(&mut actions);
-            libc::posix_spawnattr_destroy(&mut attr);
-            rc
-        };
-
-        if rc != 0 {
-            // posix_spawn reports errors as a return value, not via errno.
-            return Err(IoError::from_raw_os_error(rc)).with_context(|| {
-                format!("Failed to spawn command '{}'", config.command_executable)
-            });
-        }
-        Ok(Pid::from_raw(pid))
+        Ok((master_fd, held))
     }
 
     /// Creates a clone of the PTY handle for reading.
@@ -531,5 +413,62 @@ impl PtyChannel for NixPty {
 
     fn child_pid(&self) -> Pid {
         self.child_pid.unwrap_or_else(|| Pid::from_raw(0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Long enough for `/bin/sh -c printf` to run to completion if it is
+    /// (wrongly) allowed to.
+    const CHILD_HEAD_START: Duration = Duration::from_millis(200);
+    const READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// Everything the master yields up to EOF.
+    fn read_to_eof(pty: &mut NixPty) -> Vec<u8> {
+        let mut output = Vec::new();
+        let mut buffer = [0u8; 1024];
+        let deadline = Instant::now() + READ_TIMEOUT;
+        loop {
+            match pty.read(&mut buffer) {
+                Ok(0) => return output,
+                Ok(len) => output.extend_from_slice(&buffer[..len]),
+                Err(e) if e.kind() == IoErrorKind::WouldBlock => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "no EOF from the PTY within {READ_TIMEOUT:?}; read so far: {:?}",
+                        String::from_utf8_lossy(&output)
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("PTY read failed: {e}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_childs_output_survives_a_parent_that_is_slow_to_close_its_slave_fd() {
+        let (master_fd, held) = NixPty::open_held(&PtyConfig {
+            command_executable: "/bin/sh",
+            args: &["-c", "printf 'held-output'"],
+            initial_cols: 80,
+            initial_rows: 24,
+            working_directory: None,
+        })
+        .expect("spawn held child");
+
+        // The parent descheduled between the spawn and closing its slave fd:
+        // an unheld child would have printed and exited by now.
+        std::thread::sleep(CHILD_HEAD_START);
+
+        let child_pid = held.release().expect("release held child");
+        let mut pty = NixPty {
+            master_fd: Arc::new(master_fd),
+            child_pid: Some(child_pid),
+        };
+        let output = read_to_eof(&mut pty);
+        assert_eq!(String::from_utf8_lossy(&output), "held-output");
     }
 }

@@ -1029,7 +1029,7 @@ fn measure(subject: Subject<'_>, limits: SearchLimits) -> Measured {
         budget,
         label: budget_label,
     } = regime;
-    // What `optimize_runtime_arena_uncached` hands the e-graph for a term
+    // What `optimize_runtime_uncached` hands the e-graph for a term
     // with no reference: the arena as written (`expand_refs` is the identity
     // on it; one that held a reference is measured here whole rather than
     // unit by unit, as production would optimize it). Legalization
@@ -1038,11 +1038,11 @@ fn measure(subject: Subject<'_>, limits: SearchLimits) -> Measured {
     // that no longer exists, on an arena an order of magnitude larger than
     // production's.
     let (arena, root) = pixelflow_ir::passes::expand_refs_owned(arena, root);
-    let node_count = inserted_class_count(&arena, root);
+    let node_count = inserted_class_count(arena.term(root));
 
     let mut optimizer = Optimizer::production().budget(budget);
     let mut egraph = optimizer.egraph();
-    let root_class = insert(&arena, root, &mut egraph, Vocabulary::Runtime)
+    let root_class = insert(arena.term(root), &mut egraph, Vocabulary::Runtime)
         .ok()
         .unwrap_or_else(|| panic!("{name}: arena_to_egraph returned None (unsupported node)"));
     let optimized = optimizer.run(&mut egraph, root_class);
@@ -2836,8 +2836,7 @@ mod self_check {
             let pair = generator.generate_arena();
             let mut egraph = Optimizer::production().egraph();
             let Some(root) = insert(
-                &pair.arena,
-                pair.unoptimized,
+                pair.arena.term(pair.unoptimized),
                 &mut egraph,
                 Vocabulary::Runtime,
             )

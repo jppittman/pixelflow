@@ -131,7 +131,7 @@ impl Pass for Lower {
     }
 }
 
-/// The kernel at `root` as the CPU compiles it for a lattice of `shape`, one
+/// The term as the CPU compiles it for a lattice of `shape`, one
 /// step before scheduling: spelled through the traversal's binders at this
 /// host's lane width, every op legal. For tools that read the arena a compile would
 /// lower (telemetry dumps, cost examples) without emitting it.
@@ -139,48 +139,13 @@ impl Pass for Lower {
 /// # Errors
 ///
 /// [`CompileError::Legalize`] for an expression with no derivative rule.
-pub fn legalize(
-    arena: &ExprArena,
-    root: ExprId,
-    shape: LatticeShape,
-) -> Result<(ExprArena, ExprId), CompileError> {
-    let lanes = (crate::jit_vector_bytes() / core::mem::size_of::<f32>()) as u32;
-    let factored = legalization(shape, lanes).run(arena.term(root))?;
-    Ok((factored.arena, factored.root))
-}
-
-/// [`legalize`] of a term: what a compile runs before scheduling, read from the
-/// term itself (docs/compiler/2026-12-14-one-term-two-phases.md §2).
-///
-/// # Errors
-///
-/// As [`legalize`].
-pub fn legalize_term(
-    term: Term<'_>,
-    shape: LatticeShape,
-) -> Result<(ExprArena, ExprId), CompileError> {
+pub fn legalize(term: Term<'_>, shape: LatticeShape) -> Result<(ExprArena, ExprId), CompileError> {
     let lanes = (crate::jit_vector_bytes() / core::mem::size_of::<f32>()) as u32;
     let factored = legalization(shape, lanes).run(term)?;
     Ok((factored.arena, factored.root))
 }
 
-/// [`compile`] of a term: the term spliced into an arena of its own, then
-/// compiled (docs/compiler/2026-12-14-one-term-two-phases.md §2).
-///
-/// # Errors
-///
-/// As [`compile`].
-///
-/// # Panics
-///
-/// As [`compile`].
-pub fn compile_term(term: Term<'_>, shape: LatticeShape) -> Result<CompileResult, CompileError> {
-    let mut arena = ExprArena::new();
-    let root = arena.splice_term(term);
-    compile(&arena, root, shape)
-}
-
-/// Compile an [`ExprArena`] DAG into a
+/// Compile a term into a
 /// **collapse** kernel for a lattice of `shape`: the kernel is wrapped in the
 /// lattice's folds by
 /// `legalization`, and every fold is emitted as a loop
@@ -188,9 +153,9 @@ pub fn compile_term(term: Term<'_>, shape: LatticeShape) -> Result<CompileResult
 /// per-batch Rust↔JIT boundary. Matches the
 /// `KernelFn` ABI `(ctx, out, pitch)`.
 ///
-/// The context is one base pointer per declared buffer, in the arena's slot
+/// The context is one base pointer per declared buffer, in the term's slot
 /// order, followed by the uniform block's base pointer (`f32` values in the
-/// arena's uniform-slot order, read once per call) and then the origin
+/// term's uniform-slot order, read once per call) and then the origin
 /// block's: `x0`, `y0`.
 ///
 /// A fold's bound may be a value rather than a literal: the fold is then
@@ -201,7 +166,7 @@ pub fn compile_term(term: Term<'_>, shape: LatticeShape) -> Result<CompileResult
 ///
 /// # Panics
 ///
-/// Panics if the arena names a retired coordinate axis (`Var(2)`/`Var(3)`,
+/// Panics if the term names a retired coordinate axis (`Var(2)`/`Var(3)`,
 /// the old Z and W). This is the boundary the check belongs on, because it
 /// is the *only* one every route to machine code passes through — the
 /// shape-keyed cache is one caller, and the benchmark harnesses, the corpus
@@ -213,16 +178,12 @@ pub fn compile_term(term: Term<'_>, shape: LatticeShape) -> Result<CompileResult
 /// comparison, or a bitwise and/or of two such: `ScheduledOp::is_mask`) is
 /// refused too, by name (`BoundSort`), at either end and on every tier alike: a
 /// mask names no count.
-pub fn compile(
-    arena: &ExprArena,
-    root: ExprId,
-    shape: LatticeShape,
-) -> Result<CompileResult, CompileError> {
+pub fn compile_term(term: Term<'_>, shape: LatticeShape) -> Result<CompileResult, CompileError> {
+    let retired = term.node().retired_axis();
     assert!(
-        arena.retired_axis(root).is_none(),
-        "emit::compile: the arena names Var({:?}), a coordinate axis a \
-         lattice no longer has; a per-call scalar is a Uniform",
-        arena.retired_axis(root)
+        retired.is_none(),
+        "emit::compile: the term names Var({retired:?}), a coordinate axis a \
+         lattice no longer has; a per-call scalar is a Uniform"
     );
     assert!(
         shape.extent().iter().all(|&e| e > 0),
@@ -236,9 +197,26 @@ pub fn compile(
             .then(Own)
             .then(Layout)
     };
-    let mut result = emit::native(front, arena.term(root))?;
-    result.code.tables = arena.buffers().len();
+    let mut result = emit::native(front, term)?;
+    result.code.tables = term.env().buffers.len();
     Ok(result)
+}
+
+/// [`compile_term`] of the term at `root` in an open arena.
+///
+/// # Errors
+///
+/// As [`compile_term`].
+///
+/// # Panics
+///
+/// As [`compile_term`].
+pub fn compile(
+    arena: &ExprArena,
+    root: ExprId,
+    shape: LatticeShape,
+) -> Result<CompileResult, CompileError> {
+    compile_term(arena.term(root), shape)
 }
 
 #[cfg(test)]
@@ -397,23 +375,22 @@ pub(crate) mod tests {
     }
 
     use crate::program::{Def, ScheduledOp};
-    use pixelflow_ir::arena::ExprNode;
     use pixelflow_ir::fold::{Binder, Bound, Fold, KNOWN_RANGE, Monoid};
-    use pixelflow_ir::{Lit, OpKind};
+    use pixelflow_ir::{ExprData, Lit, Node, OpKind};
 
     /// Every `Reduce` reachable from `root`.
     fn reachable_reduces(arena: &ExprArena, root: ExprId) -> usize {
-        let mut seen = vec![false; arena.len()];
-        let mut stack = vec![root];
+        let mut seen = arena.dag().side_table(false);
+        let mut stack = vec![arena.at(root)];
         let mut count = 0;
-        while let Some(id) = stack.pop() {
-            if std::mem::replace(&mut seen[id.0 as usize], true) {
+        while let Some(n) = stack.pop() {
+            if std::mem::replace(&mut seen[n], true) {
                 continue;
             }
-            if matches!(arena.node(id), ExprNode::Reduce { .. }) {
+            if matches!(*n, ExprData::Reduce(_)) {
                 count += 1;
             }
-            stack.extend(arena.children(id));
+            stack.extend(n.children());
         }
         count
     }
@@ -463,24 +440,25 @@ pub(crate) mod tests {
             2,
             "both folds must survive legalization, and the traversal adds none"
         );
-        let ExprNode::Reduce { fold, .. } = legalized.node(new_root) else {
+        let ExprData::Reduce(header) = *legalized.at(new_root) else {
             panic!("root must be the kernel's outer fold");
         };
-        assert_eq!(fold.monoid(), Monoid::SUM);
+        assert_eq!(header.fold().monoid(), Monoid::SUM);
         // A fold's range is read through the arena, which panics on any other
         // node: keep the shape check first.
-        let ranges_over = |id: ExprId, range: std::ops::Range<u64>| {
-            matches!(legalized.node(id), ExprNode::Reduce { .. })
-                && legalized.known_range(id).expect(KNOWN_RANGE).range() == range
+        let ranges_over = |n: Node<'_, ExprData>, range: std::ops::Range<u64>| {
+            matches!(*n, ExprData::Reduce(_))
+                && n.known_range().expect(KNOWN_RANGE).range() == range
         };
-        let outer = (0..legalized.len())
-            .map(|k| ExprId(k as u32))
-            .find(|id| ranges_over(*id, 0..2))
+        let outer = legalized
+            .dag()
+            .iter()
+            .find(|&n| ranges_over(n, 0..2))
             .expect("the outer kernel fold survives");
-        let ExprNode::Reduce { body, .. } = legalized.node(outer) else {
+        let (ExprData::Reduce(_), &[body, ..]) = (*outer, &*outer.kids()) else {
             unreachable!()
         };
-        let ExprNode::Binary(OpKind::Add, lhs, _) = legalized.node(body) else {
+        let (ExprData::Op(OpKind::Add), &[lhs, _]) = (*body, &*body.kids()) else {
             panic!("the outer body must still be `inner + j`");
         };
         assert!(
@@ -518,38 +496,39 @@ pub(crate) mod tests {
 
         // An arena keeps the nodes a rebuild replaced, so only what the root
         // reaches is the legalized kernel.
-        let mut seen = vec![false; legalized.len()];
-        let mut stack = vec![new_root];
+        let mut seen = legalized.dag().side_table(false);
+        let mut stack = vec![legalized.at(new_root)];
         let mut reachable = Vec::new();
-        while let Some(id) = stack.pop() {
-            if !std::mem::replace(&mut seen[id.0 as usize], true) {
-                reachable.push(id);
-                stack.extend(legalized.children(id));
+        while let Some(n) = stack.pop() {
+            if !std::mem::replace(&mut seen[n], true) {
+                reachable.push(n);
+                stack.extend(n.children());
             }
         }
-        let valued: Vec<ExprId> = reachable
+        let valued: Vec<Node<'_, ExprData>> = reachable
             .iter()
             .copied()
-            .filter(|id| matches!(legalized.node(*id), ExprNode::Reduce { .. }))
+            .filter(|n| matches!(**n, ExprData::Reduce(_)))
             .collect();
         assert_eq!(
             valued.len(),
             1,
             "the kernel's fold is the one whose range is a value"
         );
-        assert!(legalized.known_range(valued[0]).is_none());
+        assert!(valued[0].known_range().is_none());
 
-        let ExprNode::Binary(OpKind::Add, _, guarded) = legalized.node(new_root) else {
+        let new_root = legalized.at(new_root);
+        let (ExprData::Op(OpKind::Add), &[_, guarded]) = (*new_root, &*new_root.kids()) else {
             panic!("the kernel's value is `x + sum`");
         };
-        let ExprNode::Ternary(OpKind::If, _, ran, nan) = legalized.node(guarded) else {
+        let (ExprData::Op(OpKind::If), &[_, ran, nan]) = (*guarded, &*guarded.kids()) else {
             panic!("the sum reaches the store through its guard");
         };
         assert!(matches!(
-            legalized.node(nan),
-            ExprNode::Const(Lit::Real(v)) if v.is_nan()
+            *nan,
+            ExprData::Const(Lit::Real(v)) if v.is_nan()
         ));
-        let ExprNode::Ternary(OpKind::If, _, fold, _) = legalized.node(ran) else {
+        let (ExprData::Op(OpKind::If), &[_, fold, _]) = (*ran, &*ran.kids()) else {
             panic!("the guard's true arm is the range test");
         };
         assert_eq!(fold, valued[0]);
@@ -585,7 +564,7 @@ pub(crate) mod tests {
     /// its own metavariables would hand it one past that refusal. So the
     /// arena goes straight in here, and the refusal is this function's own.
     #[test]
-    #[should_panic(expected = "emit::compile: the arena names Var")]
+    #[should_panic(expected = "emit::compile: the term names Var")]
     fn an_arena_naming_a_retired_axis_never_reaches_the_emitter() {
         let mut a = pixelflow_ir::arena::ExprArena::new();
         let x = a.push_var(0);

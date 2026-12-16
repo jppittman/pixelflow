@@ -27,8 +27,8 @@
 
 use crate::egraph::{EGraph, ENode, RuleSet, Saturation, extract_dag, saturate_with_budget};
 use crate::math::all_rules;
-use pixelflow_ir::arena::{ExprArena, ExprId, ExprNode};
-use pixelflow_ir::{Lit, OpKind};
+use pixelflow_ir::arena::{ExprArena, ExprId};
+use pixelflow_ir::{ExprData, Lit, OpKind};
 
 // ============================================================================
 // Pairwise covering-array generator (see the ANSI/SGR POC for the annotated
@@ -113,30 +113,34 @@ fn named_op(kind: OpKind) -> OpKind {
 }
 
 fn expr_to_egraph(arena: &ExprArena, id: ExprId, egraph: &mut EGraph) -> crate::egraph::EClassId {
-    match arena.node(id) {
-        ExprNode::Placeholder(identity) => {
+    let n = arena.at(id);
+    let id_of = |c| arena.id_of(c);
+    match (*n, &*n.kids()) {
+        (ExprData::Placeholder(identity), _) => {
             panic!("fold index scope {identity} reached the pict rewrite tests")
         }
-        ExprNode::Var(idx) => egraph.add(ENode::Var(idx)),
-        ExprNode::Const(val) => egraph.add(ENode::Const(val)),
-        ExprNode::Ref(k) | ExprNode::Apply(k, ..) => panic!("{k:?} reached the pict rewrite tests"),
-        ExprNode::Reduce { .. } => panic!("a bounded fold reached the pict rewrite tests"),
-        ExprNode::Unary(kind, a) => {
-            let ca = expr_to_egraph(arena, a, egraph);
+        (ExprData::Var(idx), _) => egraph.add(ENode::Var(idx)),
+        (ExprData::Const(val), _) => egraph.add(ENode::Const(val)),
+        (ExprData::Ref(k) | ExprData::Apply(k), _) => {
+            panic!("{k:?} reached the pict rewrite tests")
+        }
+        (ExprData::Reduce(_), _) => panic!("a bounded fold reached the pict rewrite tests"),
+        (ExprData::Op(kind), &[a]) => {
+            let ca = expr_to_egraph(arena, id_of(a), egraph);
             egraph.add(ENode::apply(named_op(kind), &[ca]))
         }
-        ExprNode::Binary(kind, a, b) => {
-            let ca = expr_to_egraph(arena, a, egraph);
-            let cb = expr_to_egraph(arena, b, egraph);
+        (ExprData::Op(kind), &[a, b]) => {
+            let ca = expr_to_egraph(arena, id_of(a), egraph);
+            let cb = expr_to_egraph(arena, id_of(b), egraph);
             egraph.add(ENode::apply(named_op(kind), &[ca, cb]))
         }
-        ExprNode::Ternary(kind, a, b, c) => {
-            let ca = expr_to_egraph(arena, a, egraph);
-            let cb = expr_to_egraph(arena, b, egraph);
-            let cc = expr_to_egraph(arena, c, egraph);
+        (ExprData::Op(kind), &[a, b, c]) => {
+            let ca = expr_to_egraph(arena, id_of(a), egraph);
+            let cb = expr_to_egraph(arena, id_of(b), egraph);
+            let cc = expr_to_egraph(arena, id_of(c), egraph);
             egraph.add(ENode::apply(named_op(kind), &[ca, cb, cc]))
         }
-        ExprNode::Param(_) | ExprNode::Buffer(_) | ExprNode::Uniform(_) | ExprNode::Nary(..) => {
+        (ExprData::Param(_) | ExprData::Buffer(_) | ExprData::Uniform(_) | ExprData::Op(_), _) => {
             panic!("unsupported node in rewrite POC")
         }
     }
@@ -159,17 +163,18 @@ fn expr_to_egraph(arena: &ExprArena, id: ExprId, egraph: &mut EGraph) -> crate::
 /// host-only crate (e-graph + NNUE training), so std math here is fine — it is
 /// a test oracle, never a runtime path.
 fn eval_arena(arena: &ExprArena, id: ExprId, vars: &[f32; 4]) -> f32 {
-    let rec = |c| eval_arena(arena, c, vars);
-    match arena.node(id) {
-        ExprNode::Var(i) => vars[i as usize],
-        ExprNode::Const(Lit::Real(c)) => c,
-        ExprNode::Unary(op, a) => exact_unary(op, rec(a)),
-        ExprNode::Binary(op, a, b) => exact_binary(op, rec(a), rec(b)),
-        ExprNode::Ternary(op, a, b, c) => op
+    let rec = |c: pixelflow_ir::Node<'_, ExprData>| eval_arena(arena, arena.id_of(c), vars);
+    let n = arena.at(id);
+    match (*n, &*n.kids()) {
+        (ExprData::Var(i), _) => vars[i as usize],
+        (ExprData::Const(Lit::Real(c)), _) => c,
+        (ExprData::Op(op), &[a]) => exact_unary(op, rec(a)),
+        (ExprData::Op(op), &[a, b]) => exact_binary(op, rec(a), rec(b)),
+        (ExprData::Op(op), &[a, b, c]) => op
             .eval_ternary(Lit::Real(rec(a)), Lit::Real(rec(b)), Lit::Real(rec(c)))
             .and_then(Lit::real)
             .unwrap_or_else(|| panic!("exact oracle: ternary {op:?}")),
-        ref other => panic!("exact oracle: unsupported node {other:?}"),
+        (ref other, _) => panic!("exact oracle: unsupported node {other:?}"),
     }
 }
 
@@ -418,7 +423,7 @@ fn pict_rewrite_rules_preserve_semantics() {
         for (model_name, costs) in adversarial_cost_models() {
             let dag = extract_dag(&eg, canon_root, &costs);
             let (opt_arena, opt_root) =
-                dag.to_arena(&eg);
+                dag.to_arena(eg.as_frozen());
             let opt_str = opt_arena.display(opt_root).to_string();
             if opt_str != orig_str {
                 changed += 1;

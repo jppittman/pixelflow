@@ -21,11 +21,12 @@
 //! not carry.
 
 use super::{expand_applies, rebuild_arena};
-use crate::arena::{ExprArena, ExprId, ExprNode};
+use crate::arena::{ExprArena, ExprId};
+use crate::expr::ExprData;
 use crate::kernel::Kernel;
 use crate::key::KernelKey;
 use crate::store::KernelStore;
-use crate::variance::{Variance, compute_arena_variance};
+use crate::variance::{self, Variance};
 
 /// An `Apply` held as a leaf.
 pub struct Lifted {
@@ -36,20 +37,20 @@ pub struct Lifted {
     pub apply: (ExprArena, ExprId),
 }
 
-/// Replace every liftable [`ExprNode::Apply`] reachable from `root` with a
+/// Replace every liftable [`ExprData::Apply`] reachable from `root` with a
 /// `Ref` to its composite, returning the new root and what each leaf stands
 /// for. An `Apply` that cannot be lifted stays one.
 pub fn lift_applies(arena: &mut ExprArena, root: ExprId) -> (ExprId, Vec<Lifted>) {
     let mut lifted = Vec::new();
-    let new_root = rebuild_arena(arena, root, |arena, node, m| {
-        let ExprNode::Apply(key, cx, cy) = *node else {
+    let new_root = rebuild_arena(arena, root, |arena, data, kids| {
+        let (ExprData::Apply(key), &[cx, cy]) = (data, kids) else {
             return None;
         };
         let referent = KernelStore::resolve(key)?;
         if !referent.uniforms().is_empty() || !referent.buffers().is_empty() {
             return None;
         }
-        let (mut apply, wx, wy) = closed_warp(arena, m(cx), m(cy))?;
+        let (mut apply, wx, wy) = closed_warp(arena, cx, cy)?;
         let apply_root = apply.push_apply(key, wx, wy);
         let mut composite = apply.clone();
         let composite_root = expand_applies(&mut composite, apply_root);
@@ -70,13 +71,13 @@ fn closed_warp(arena: &ExprArena, cx: ExprId, cy: ExprId) -> Option<(ExprArena, 
     let mut warp = ExprArena::new();
     let wx = warp.splice(arena, cx);
     let wy = warp.splice(arena, cy);
-    let variance = compute_arena_variance(&warp);
+    let variance = variance::table(warp.dag());
     let plain = !warp.names_a_kernel()
         && warp.uniforms().is_empty()
         && warp.buffers().is_empty()
         && [wx, wy].into_iter().all(|w| {
             warp.free_index(w).is_none()
-                && variance[w.0 as usize].without(Variance::COORDS).is_const()
+                && variance[warp.at(w)].without(Variance::COORDS).is_const()
         });
     plain.then_some((warp, wx, wy))
 }
