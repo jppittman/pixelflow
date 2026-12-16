@@ -153,6 +153,11 @@ fn render_chosen(eg: &EGraph, choices: &[Option<usize>], class: EClassId) -> Str
         .nth(idx)
         .expect("a choice indexes its class's e-nodes")
     {
+        n @ (ENode::Extent(_)
+        | ENode::Collect { .. }
+        | ENode::Pair(_)
+        | ENode::At { .. }
+        | ENode::Lift { .. }) => format!("{n:?}"),
         ENode::Var(v) => format!("v{v}"),
         ENode::Const(lit) => format!("{lit}"),
         ENode::Buffer(_) => "buf".to_string(),

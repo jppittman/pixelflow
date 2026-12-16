@@ -60,6 +60,7 @@ pub mod rules;
 pub mod saturate;
 mod shift;
 pub mod template;
+pub(crate) mod traversal;
 // Research only: the read-only half of the extraction-witness instrument
 // (docs/archive/plans/2026-09-08-extraction-witnesses.md). Gated behind the feature
 // every `pixelflow-pipeline` harness already builds with, so nothing here

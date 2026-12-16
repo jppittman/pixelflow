@@ -1817,6 +1817,7 @@ fn plan_shape<S: NodeSink>(sink: &mut S, plan: &super::fold_rules::Plan) -> Opti
     };
     for entry in &plan.nodes {
         let id = match entry {
+            HeadNode::Pair(ids) => sink.make(ENode::Pair(ids.map(|v| resolve(v, &planned)))),
             HeadNode::Const(lit) => sink.make(ENode::Const(*lit)),
             HeadNode::Op { op, children } => {
                 let operands: Vec<EClassId> =
@@ -1858,6 +1859,11 @@ fn plan_shape<S: NodeSink>(sink: &mut S, plan: &super::fold_rules::Plan) -> Opti
 /// saturation as the jet fallback.
 fn derivative_shape<S: NodeSink>(sink: &mut S, inner: &ENode, var: u8) -> EClassId {
     let (op, children) = match inner {
+        ENode::Collect { .. }
+        | ENode::At { .. }
+        | ENode::Pair(_)
+        | ENode::Lift { .. }
+        | ENode::Extent(_) => unreachable!("a collection cannot occur inside a scalar expression"),
         ENode::Const(_) => return sink.make(ENode::constant(0.0)),
         ENode::Var(i) => {
             return sink.make(ENode::constant(if *i == var { 1.0 } else { 0.0 }));

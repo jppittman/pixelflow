@@ -21,10 +21,11 @@ Every region belongs to the instance that created it.
 ## Enforced by
 The ancestor tests in `tree.rs` and the sibling, nesting and polarity
 tests in `../program/layout.rs` cover the relation and its CPU consumer.
+The Metal source tests in `../metal/mod.rs` check placement and reuse.
 
 ## Behind
-The CPU supplies schedule value IDs. Other targets need their own mask
-identities and rules for placing work.
+Guard paths use schedule value IDs. Structurally different predicates
+need a separate proof of equivalence.
 
 ## Decided in
 [Denotation §4](../../../docs/DENOTATION.md).
