@@ -9,7 +9,7 @@ use pixelflow_core::{Kernel, Manifold};
 /// Read a buffer at one coordinate: its nearest-neighbour gather compiled at
 /// a one-sample lattice, with the buffer bound, then collapsed.
 fn read(dm: &DiscreteManifold, x: f32, y: f32) -> f32 {
-    let bound = Manifold::compile(&dm.kernel(), [1, 1]).bind(&[dm.binding()]);
+    let bound = Manifold::compile(&dm.kernel(), [1, 1]);
     bound.eval_at(x, y)
 }
 

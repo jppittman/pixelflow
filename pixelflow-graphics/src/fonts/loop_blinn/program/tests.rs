@@ -31,9 +31,8 @@ use crate::fonts::{Font, PIXEL_CENTER};
 use crate::test_support::program_digest;
 use pixelflow_core::Uniform;
 use pixelflow_ir::arena::{ExprArena, ExprId, ExprNode};
-use pixelflow_ir::key::canonical;
 use pixelflow_ir::{LatticeShape, OpKind};
-use pixelflow_search::runtime::optimize_runtime_arena;
+use pixelflow_search::runtime::optimize_runtime;
 use std::collections::BTreeSet;
 
 /// The crate's font.
@@ -62,6 +61,13 @@ fn outline(font: &Font, ch: char, size: u32) -> Outline {
         .unwrap_or_else(|| panic!("the font has no outline for {ch:?}"))
 }
 
+/// The kernel's term in an arena of its own, to print it.
+fn owned(kernel: &Kernel) -> (ExprArena, ExprId) {
+    let mut arena = ExprArena::new();
+    let root = arena.splice_term(kernel.term());
+    (arena, root)
+}
+
 /// One piece's term through either definition is one program: the same
 /// canonical key, and the same value in each uniform slot. A curve and a
 /// line, since only values differ between them.
@@ -77,10 +83,9 @@ fn a_piece_is_one_term_through_either_definition() {
         let columns: [Uniform; PIECE_ROW_COLS] = core::array::from_fn(|k| Uniform::new(row[k]));
         let built = super::super::piece_term(&|k| columns[k].kernel());
         let written = one_piece(record(row));
-        let (built_arena, built_root) = built.parts();
-        let (written_arena, written_root) = written.parts();
-        let built_form = canonical(built_arena, built_root);
-        let written_form = canonical(written_arena, written_root);
+        let (built_form, written_form) = (built.term().canonical(), written.term().canonical());
+        let (built_arena, built_root) = owned(&built);
+        let (written_arena, written_root) = owned(&written);
         assert_eq!(
             built_form.key,
             written_form.key,
@@ -198,11 +203,13 @@ fn every_count_s_program_optimizes_estimate_free() {
             .map(|ch| GlyphRows::of(&outline(&font, ch, size)).pieces())
             .collect();
         for &count in &counts {
-            let (arena, root) = program(count).linked_parts();
-            let optimized = optimize_runtime_arena(&arena, root, LatticeShape::new([size, size]))
-                .unwrap_or_else(|_| {
-                    panic!("{count} pieces at {size} px: the runtime tier declined the program")
-                });
+            let optimized = optimize_runtime(
+                program(count).linked().term(),
+                LatticeShape::new([size, size]),
+            )
+            .unwrap_or_else(|_| {
+                panic!("{count} pieces at {size} px: the runtime tier declined the program")
+            });
             let (out, out_root) = &*optimized;
             assert_eq!(
                 estimates_and_derivatives(out, *out_root),
@@ -266,9 +273,11 @@ fn the_optimizer_selects_what_it_selected() {
         .into_iter()
         .flat_map(|count| SHAPES.map(|side| (count, side)))
         .map(|(count, side)| {
-            let (arena, root) = program(count).linked_parts();
-            let optimized = optimize_runtime_arena(&arena, root, LatticeShape::new([side, side]))
-                .unwrap_or_else(|_| panic!("{count} pieces at {side} px: the program declined"));
+            let optimized = optimize_runtime(
+                program(count).linked().term(),
+                LatticeShape::new([side, side]),
+            )
+            .unwrap_or_else(|_| panic!("{count} pieces at {side} px: the program declined"));
             let (out, out_root) = &*optimized;
             (count, side, program_digest(out, *out_root))
         })
@@ -285,11 +294,12 @@ fn the_optimizer_selects_what_it_selected() {
 /// 16 px program went from 4034 nodes / 61,764 bytes to 3953 / 57,664 (−6.6%),
 /// the 2 px one from 3874 / 57,152 to 3953 / 57,664 (+0.9%), and the two now
 /// agree, which past a side of four they already did.
+// Re-recorded for demand-aware extraction across cyclic components.
 const SELECTED_PROGRAM_DIGESTS: [(usize, u32, u64); 6] = [
-    (2, 1, 0x3ca5_a4e1_9eb8_0b09),
-    (2, 2, 0xe91d_3bf3_3c80_3ac0),
-    (2, 16, 0x22ad_8819_7984_61a6),
-    (40, 1, 0x43f2_b8d9_85a2_0ab3),
-    (40, 2, 0x3aa3_8d75_abbf_a3c4),
-    (40, 16, 0x3aa3_8d75_abbf_a3c4),
+    (2, 1, 0xf3dd_e1a3_b702_3cf4),
+    (2, 2, 0xc270_da52_e948_11e4),
+    (2, 16, 0x1b7d_e842_ce24_4ae0),
+    (40, 1, 0xb512_4ae1_6a95_4133),
+    (40, 2, 0x9ca1_2333_84ce_9993),
+    (40, 16, 0xfbfb_17b4_d5ac_9b13),
 ];

@@ -21,6 +21,7 @@ saturation-telemetry = ["pixelflow-codegen/saturation-telemetry"]
 pixelflow-ir = { path = "../pixelflow-ir" }
 
 [target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
+pixelflow-search = { path = "../pixelflow-search" }
 pixelflow-codegen = { path = "../pixelflow-codegen" }
 
 [[test]]
@@ -32,6 +33,3 @@ required-features = ["saturation-telemetry"]
 
 [dev-dependencies]
 pixelflow-ir = { path = "../pixelflow-ir" }
-# tests/fold_factoring.rs reads the runtime tier's extraction for the kernels
-# it bakes, so it can pin that the texels it judges are the factored form.
-pixelflow-search = { path = "../pixelflow-search" }

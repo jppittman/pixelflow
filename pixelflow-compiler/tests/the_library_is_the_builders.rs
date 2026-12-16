@@ -1,7 +1,7 @@
 //! What the IR defines, `kernel!` builds through, and so does the builder:
 //! a library method or a derivative written in the syntax is the one
 //! `Kernel`'s method builds — the same arena, by
-//! `pixelflow_ir::key::canonical` — because both call
+//! `Term::canonical` — because both call
 //! `pixelflow_ir::library`'s one definition of it
 //! (docs/language/2026-09-25-the-language-is-kernel.md §1.1, B5).
 //!
@@ -14,7 +14,6 @@
 
 use pixelflow_compiler::kernel_raw;
 use pixelflow_core::Kernel;
-use pixelflow_ir::key::canonical;
 
 mod common;
 use common::{assert_same_program, x, y};
@@ -82,11 +81,9 @@ fn the_hessian_is_the_derivative_twice() {
 
     let written = kernel_raw!(|| DXY(X * X * Y * Y));
     let swapped = e().dy().dx();
-    let (arena, root) = written.parts();
-    let (swapped_arena, swapped_root) = swapped.parts();
     assert_ne!(
-        canonical(arena, root).key,
-        canonical(swapped_arena, swapped_root).key,
+        written.term().canonical().key,
+        swapped.term().canonical().key,
         "DXY differentiates by X first"
     );
 }

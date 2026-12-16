@@ -1,7 +1,7 @@
 //! What the runtime tier costs on a production glyph: how long saturation
 //! takes, and how big the arena it hands the emitter is.
 //!
-//! The measurement the pipeline *order* turns on. `optimize_runtime_arena` is
+//! The measurement the pipeline *order* turns on. `optimize_runtime` is
 //! a composition — link, saturate, legalize — and moving the legalizing steps
 //! from before the e-graph to after it changes both columns without changing
 //! the pixels, so neither goldens nor `kernel_glyph_optimize` can tell you
@@ -63,12 +63,11 @@ fn main() {
                 continue;
             };
             let coverage = glyph.kernel();
-            let (arena, root) = coverage.parts();
-            let built = reachable(arena, root);
+            let built = coverage.term().node_count();
             let shape = LatticeShape::new([size as u32, size as u32]);
 
             let t0 = Instant::now();
-            let optimized = pixelflow_search::runtime::optimize_runtime_arena(arena, root, shape);
+            let optimized = pixelflow_search::runtime::optimize_runtime(coverage.term(), shape);
             let ms = t0.elapsed().as_secs_f64() * 1e3;
 
             let (out, out_root) = match optimized.as_deref() {

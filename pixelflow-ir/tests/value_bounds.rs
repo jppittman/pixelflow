@@ -10,10 +10,9 @@
 
 use pixelflow_ir::arena::{Axis, ExprArena, ExprId, ExprNode};
 use pixelflow_ir::fold::{Binder, Bound, Fold, Monoid};
-use pixelflow_ir::key::canonical;
 use pixelflow_ir::passes::{legalize_back, legalize_front};
-use pixelflow_ir::variance::{Variance, compute_arena_variance};
-use pixelflow_ir::{Kernel, KernelKey, Lit, OpKind, Uniform};
+use pixelflow_ir::variance::Variance;
+use pixelflow_ir::{Kernel, Lit, OpKind, Uniform};
 
 /// The `slot`-th binder.
 fn binder(slot: u8) -> Binder {
@@ -163,18 +162,18 @@ fn substituting_a_coordinate_leaves_a_bound_alone() {
 fn a_value_bounded_kernel_has_a_key() {
     let (one, other) = (fixture_counting(2.0), fixture_counting(9.0));
     let (shape_one, shape_other) = (
-        canonical(&one.arena, one.outer),
-        canonical(&other.arena, other.outer),
+        one.arena.term(one.outer).canonical(),
+        other.arena.term(other.outer).canonical(),
     );
     assert_eq!(shape_one.key, shape_other.key);
     assert_ne!(shape_one.uniforms, shape_other.uniforms);
     assert_ne!(
-        KernelKey::of(&one.arena, one.outer),
-        KernelKey::of(&other.arena, other.outer)
+        one.arena.term(one.outer).key(),
+        other.arena.term(other.outer).key()
     );
     assert_eq!(
-        KernelKey::of(&one.arena, one.outer),
-        KernelKey::of(&one.arena, one.outer),
+        one.arena.term(one.outer).key(),
+        one.arena.term(one.outer).key(),
         "and a key is a function of its kernel"
     );
 }
@@ -195,12 +194,12 @@ fn a_bound_reading_a_free_binder_makes_the_term_open() {
 #[test]
 fn variance_follows_l4_at_the_public_api() {
     let f = fixture();
-    let v = compute_arena_variance(&f.arena);
+    let v = pixelflow_ir::variance::table(f.arena.dag());
     assert_eq!(
-        v[f.inner.0 as usize],
+        v[f.arena.at(f.inner)],
         Variance::Y.union(Variance::from_var(binder(1).var()))
     );
-    assert_eq!(v[f.outer.0 as usize], Variance::Y);
+    assert_eq!(v[f.arena.at(f.outer)], Variance::Y);
 }
 
 /// A constant that names a count is the fold's data however the caller spelled

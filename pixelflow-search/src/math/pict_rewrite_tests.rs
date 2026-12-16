@@ -351,7 +351,7 @@ fn pict_rewrite_rules_preserve_semantics() {
         for (model_name, costs) in adversarial_cost_models() {
             let dag = extract_dag(&eg, canon_root, &costs);
             let (opt_arena, opt_root) =
-                dag.to_arena(&eg);
+                dag.to_arena(eg.as_frozen());
             let opt_str = opt_arena.display(opt_root).to_string();
             if opt_str != orig_str {
                 changed += 1;
