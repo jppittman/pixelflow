@@ -122,15 +122,43 @@ impl Pass for AttachProduct {
                 ScheduledOp::Broadcast(..) => d.variance.is_invariant_in(binder.var()),
                 _ => true,
             }) && inner.analysis.arms.iter().all(|arm| {
-                inner
+                let invariant = |mask| inner
                     .schedule
                     .iter()
                     .chain(&col.schedule)
-                    .find(|d| d.value == arm.mask)
-                    .is_none_or(|d| d.variance.is_invariant_in(binder.var()))
+                    .find(|d| d.value == mask)
+                    .is_none_or(|d| d.variance.is_invariant_in(binder.var()));
+                match &arm.guard {
+                    crate::program::Guard::Edge(mask, _) => invariant(*mask),
+                    crate::program::Guard::Any(paths) => paths.keys().copied().all(invariant),
+                }
             })
         });
         Ok(scoped)
+    }
+}
+
+impl crate::jit_cache::Cpu {
+    pub(crate) fn compile_rows(
+        &self,
+        kernel: &pixelflow_ir::Kernel,
+        shape: LatticeShape,
+        buffers: &[pixelflow_ir::arena::BufferDecl],
+        uniforms: &[pixelflow_ir::arena::UniformDecl],
+    ) -> Result<CompileResult, CompileError> {
+        use crate::backend::Backend;
+        let lanes =
+            core::num::NonZeroU32::new((crate::jit_vector_bytes() / 4) as u32).expect("SIMD width");
+        if crate::isa::detect() != crate::isa::Isa::Neon
+            || !shape.extent()[0].is_multiple_of(2 * lanes.get())
+        {
+            return self.compile(kernel, shape, buffers, uniforms);
+        }
+        let program = pixelflow_search::runtime::optimize_columns(kernel.term(), shape, lanes)
+            .map_err(CompileError::Optimization)?;
+        crate::backend::with_linked(&program.term, buffers, uniforms, |arena, root| {
+            compile_with_product(arena.term(root), shape, program.product)
+        })
     }
 }
 
@@ -556,8 +584,27 @@ pub(crate) mod tests {
         let before = a.push_binary(OpKind::Lt, x, low);
         let inside = a.push_binary(OpKind::Lt, x, high);
         let guarded = a.push_ternary(OpKind::If, inside, root, high);
-        let root = a.push_ternary(OpKind::If, before, low, guarded);
-        let kernel = Kernel::from_parts(a, root);
+        let nested = a.push_ternary(OpKind::If, before, low, guarded);
+        check_product(Kernel::from_parts(a.clone(), nested));
+
+        // The fold is needed on either outer interval. Adjacent vectors
+        // can disagree about which interval, or whether either is active.
+        let left = a.push_ternary(OpKind::If, before, root, low);
+        let right = a.push_ternary(OpKind::If, inside, high, root);
+        let siblings = a.push_binary(OpKind::Add, left, right);
+        let scoped = schedule(LatticeShape::new([64, 3]), 4)
+            .run(a.term(siblings))
+            .unwrap();
+        assert!(scoped.folds.iter().any(|f| {
+            f.analysis
+                .arms
+                .iter()
+                .any(|arm| matches!(arm.guard, crate::program::Guard::Any(_)))
+        }));
+        check_product(Kernel::from_parts(a, siblings));
+    }
+
+    fn check_product(kernel: pixelflow_ir::Kernel) {
         let shape = LatticeShape::new([64, 3]);
         let selected = pixelflow_search::runtime::optimize_columns(
             kernel.term(),

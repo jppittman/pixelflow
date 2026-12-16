@@ -2,15 +2,17 @@
 //! sits among the scope's values.
 //!
 //! **What gets a block.** An arm region that owns a value of this scope
-//! (`ownership`; an `If` nested in it is one). There is no price: an arm is
+//! (`ownership`; an `If` nested in it is one). A single arm is
 //! skipped when no lane selects it, however little it holds. Where its mask
 //! was computed does not matter, since selection reads the mask from whichever
 //! enclosing scope defined it. An arm with nothing of its own has no block.
+//! Selection prices additional union guards after adjacent definitions
+//! have been grouped, so each block pays for one predicate and branch.
 //!
 //! **Where a block goes.** Sibling selects can share an arm region even
 //! when a later sibling depends on an earlier result. Flush the region's
-//! pending work before each consumer. A definition is emitted once, in
-//! construction order within its region. Later siblings reuse the result
+//! pending work before each consumer. A definition is emitted once, after
+//! its inputs and any predicates needed for a union. Later siblings reuse the result
 //! under the same guard. A skipped block leaves only values those siblings
 //! also skip or mask out.
 //!
@@ -21,7 +23,7 @@ use alloc::vec::Vec;
 use crate::error::CompileError;
 use crate::pass::Pass;
 use crate::program::ownership::Ownership;
-use crate::program::{ArmBlock, Def, Flow, Item, ScopedSchedule};
+use crate::program::{ArmBlock, Def, Flow, Guard, Item, ScopedSchedule};
 
 /// Every scope's [`Flow`], from its [`Ownership`]: the last stage before
 /// selection, which walks what it makes.
@@ -45,7 +47,11 @@ impl Flow {
         let mut items = alloc::vec![Vec::new(); own.region_count()];
         let mut arms = Vec::new();
         let mut pending = own.arms().iter().peekable();
-        for pos in 0..schedule.len() {
+        for slot in 0..schedule.len() {
+            let pos = match own.unions.order.as_slice() {
+                [] => slot,
+                order => order[slot],
+            };
             let here = own.region_of(pos).0;
             while let Some(arm) = pending.next_if(|arm| arm.at == pos) {
                 let work = core::mem::take(&mut items[arm.region.0]);
@@ -54,12 +60,26 @@ impl Flow {
                 }
                 items[here].push(Item::Arm(arms.len()));
                 arms.push(ArmBlock {
-                    arm: arm.arm,
-                    mask: arm.mask,
+                    guard: Guard::Edge(arm.mask, arm.arm),
                     items: work,
                 });
             }
-            items[here].push(Item::Def(pos));
+            let Some(paths) = own.unions.guards.get(&pos) else {
+                items[here].push(Item::Def(pos));
+                continue;
+            };
+            if let Some(&Item::Arm(index)) = items[here].last()
+                && let Guard::Any(previous) = &arms[index].guard
+                && previous == paths
+            {
+                arms[index].items.push(Item::Def(pos));
+                continue;
+            }
+            items[here].push(Item::Arm(arms.len()));
+            arms.push(ArmBlock {
+                guard: Guard::Any(paths.clone()),
+                items: alloc::vec![Item::Def(pos)],
+            });
         }
         assert!(pending.next().is_none(), "every arm is spliced at its If");
         let mut blocks = items.into_iter();
@@ -104,8 +124,7 @@ mod tests {
             [Item::Arm(0), Item::Def(3), Item::Def(4)]
         ));
         assert_eq!(f.arms.len(), 1);
-        assert_eq!(f.arms[0].mask, mask);
-        assert_eq!(f.arms[0].arm, IfArm::True);
+        assert_eq!(f.arms[0].guard, Guard::Edge(mask, IfArm::True));
         assert!(matches!(
             f.arms[0].items[..],
             [Item::Def(0), Item::Def(1), Item::Def(2)]
@@ -129,7 +148,7 @@ mod tests {
         assert!(
             f.arms
                 .iter()
-                .all(|arm| arm.mask == mask && arm.arm == IfArm::False)
+                .all(|arm| arm.guard == Guard::Edge(mask, IfArm::False))
         );
         assert!(matches!(f.arms[0].items[..], [Item::Def(0)]));
         assert!(matches!(f.arms[1].items[..], [Item::Def(2)]));
