@@ -102,7 +102,23 @@ impl AudioWindow {
     }
 }
 
+/// A sound paired with its own window for repeated triggers.
+pub struct Cue {
+    window: AudioWindow,
+    sound: Sound,
+}
+impl Cue {
+    /// Start or restart this sound at the next device pull.
+    ///
+    /// # Errors
+    /// Returns an error if the window inbox is full or disconnected.
+    pub fn play(&self) -> Result<(), HandlerError> {
+        self.window.present(self.sound)
+    }
+}
+
 struct Source {
+    gain: Option<Kernel>,
     field: Kernel,
     domain: AudioDomain,
 }
@@ -138,6 +154,9 @@ impl AudioScene {
         let mut image = b"PFA1".to_vec();
         for source in &self.sources {
             Lattice::export_x(&source.field, MIX_SAMPLES as u32, &mut image);
+            if let Some(gain) = &source.gain {
+                Lattice::export_x(gain, MIX_SAMPLES as u32, &mut image);
+            }
         }
         image
     }
@@ -172,16 +191,59 @@ impl AudioScene {
     #[must_use]
     pub fn bind(&mut self, field: Kernel, domain: impl Into<AudioDomain>) -> Sound {
         let domain = domain.into();
+        self.register(field, domain, None)
+    }
+
+    fn register(&mut self, field: Kernel, domain: AudioDomain, gain: Option<Kernel>) -> Sound {
         assert!(
             !matches!(domain,AudioDomain::Until(range) if range.end.is_zero()),
             "audio field needs positive duration"
         );
-        if field.root().data().as_f32() == Some(0.) {
+        if gain.is_none() && field.root().data().as_f32() == Some(0.) {
             return Sound::ZERO;
         }
         let index = self.sources.len();
-        self.sources.push(Source { field, domain });
+        self.sources.push(Source {
+            field,
+            domain,
+            gain,
+        });
         Sound(Some((self.id, index)))
+    }
+
+    /// Bind a field and dedicate a window to it.
+    #[must_use = "keep the cue to trigger this sound"]
+    pub fn add(&mut self, field: Kernel, domain: impl Into<AudioDomain>) -> Cue {
+        let sound = self.bind(field, domain);
+        Cue {
+            window: self.window(),
+            sound,
+        }
+    }
+
+    /// Create a finite cue that ducks all windows created before it.
+    ///
+    /// At each sample the mixer replaces the accumulated value with
+    /// `gain(t) * mix + field(t)`. Both fields start at local time zero on
+    /// each play. Later windows mix normally. A silent overlay still ducks.
+    /// When the duration ends, earlier windows continue at their current phase.
+    ///
+    /// # Panics
+    /// A zero duration panics at registration. Rendering panics if any sampled
+    /// gain is outside the inclusive range 0 to 1.
+    #[must_use = "keep the cue to trigger this sound"]
+    pub fn add_overlay(
+        &mut self,
+        field: Kernel,
+        duration: std::time::Duration,
+        gain: Kernel,
+    ) -> Cue {
+        let domain = duration.into();
+        let sound = self.register(field, domain, Some(gain));
+        Cue {
+            window: self.window(),
+            sound,
+        }
     }
 
     /// Compile at the device rate. The lattice may tabulate a proven cycle.
@@ -195,10 +257,16 @@ impl AudioScene {
             .sources
             .into_iter()
             .map(|source| {
-                let (field, period) = prepare_field(&source.field, sample_rate, image.as_mut());
+                let mut prepare = |field: Kernel| {
+                    let (field, period) = prepare_field(&field, sample_rate, image.as_mut());
+                    Signal {
+                        field,
+                        domain: source.domain.sample(sample_rate, period),
+                    }
+                };
                 Prepared {
-                    field,
-                    domain: source.domain.sample(sample_rate, period),
+                    signal: prepare(source.field),
+                    gain: source.gain.map(prepare),
                 }
             })
             .collect();
@@ -225,6 +293,11 @@ fn prepare_field(
 }
 
 struct Prepared {
+    signal: Signal,
+    gain: Option<Signal>,
+}
+
+struct Signal {
     field: Manifold,
     domain: SampleDomain,
 }
@@ -273,8 +346,8 @@ impl Window {
         };
         let sound = &mut sounds[index];
         let offset = cursor - origin;
-        let range = sound.domain.restrict(offset, mix.len());
-        let finished = range.end == sound.domain.support.end;
+        let range = sound.signal.domain.restrict(offset, mix.len());
+        let finished = range.end == sound.signal.domain.support.end;
         sound.mix_into(range, mix);
         if finished {
             self.current = None;
@@ -282,11 +355,9 @@ impl Window {
     }
 }
 
-impl Prepared {
-    fn mix_into(&mut self, range: std::ops::Range<u64>, mix: &mut [f32]) {
-        let mut scratch = [0.; MIX_SAMPLES];
-        let samples = &mut scratch[..(range.end - range.start) as usize];
-        let mut x = (range.start % self.domain.traversal.width() as u64) as usize;
+impl Signal {
+    fn pull(&mut self, offset: u64, samples: &mut [f32]) {
+        let mut x = (offset % self.domain.traversal.width() as u64) as usize;
         let mut remaining = &mut samples[..];
         while !remaining.is_empty() {
             let pull = IndexRange::new(x, 0, remaining.len(), 1);
@@ -299,6 +370,21 @@ impl Prepared {
                 x = 0;
             }
         }
+    }
+}
+
+impl Prepared {
+    fn mix_into(&mut self, range: std::ops::Range<u64>, mix: &mut [f32]) {
+        let mut scratch = [0.; MIX_SAMPLES];
+        let samples = &mut scratch[..(range.end - range.start) as usize];
+        if let Some(gain) = &mut self.gain {
+            gain.pull(range.start, samples);
+            for (dst, &level) in mix.iter_mut().zip(samples.iter()) {
+                assert!((0.0..=1.0).contains(&level), "overlay gain outside [0, 1]");
+                *dst *= level;
+            }
+        }
+        self.signal.pull(range.start, samples);
         for (dst, &sample) in mix.iter_mut().zip(samples.iter()) {
             assert!(
                 (-1.0..=1.0).contains(&sample),
