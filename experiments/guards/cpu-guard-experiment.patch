@@ -1,0 +1,502 @@
+--- a/pixelflow-codegen/src/mod.rs
++++ b/pixelflow-codegen/src/mod.rs
+@@ -59,3 +59,4 @@
+ mod wgsl;
+ pub use error::CompileError;
+ pub use pixelflow_ir::key::fnv1a64;
++mod guards;
+--- /dev/null
++++ b/pixelflow-codegen/src/guards/mod.rs
+@@ -0,0 +1,46 @@
++//! Conditional demand in one binding scope of a selected DAG.
++//! A region is a path of (mask, polarity) decisions. Equal paths denote the
++//! same demand even at distinct selects. Their common prefix is a conservative
++//! enclosure of the union, not a proof that either path is always taken.
++
++mod tree;
++use alloc::collections::BTreeMap;
++use tree::Tree;
++
++#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
++pub(crate) struct Region(pub(crate) usize);
++
++impl Region {
++    pub(crate) const SCOPE: Self = Self(0);
++}
++
++pub(crate) struct Guards<M> {
++    paths: Tree,
++    children: BTreeMap<(Region, M), [Region; 2]>,
++}
++
++impl<M: Ord> Guards<M> {
++    pub(crate) fn new() -> Self {
++        Self {
++            paths: Tree::rooted(),
++            children: BTreeMap::new(),
++        }
++    }
++
++    /// Demand of the true and false operands, respectively. The mask itself
++    /// is read in the parent region.
++    pub(crate) fn split(&mut self, parent: Region, mask: M) -> [Region; 2] {
++        *self
++            .children
++            .entry((parent, mask))
++            .or_insert_with(|| [(); 2].map(|()| Region(self.paths.grow(parent.0))))
++    }
++
++    pub(crate) fn enclosing(&self, a: Region, b: Region) -> Region {
++        Region(self.paths.common_ancestor(a.0, b.0))
++    }
++
++    pub(crate) fn len(&self) -> usize {
++        self.paths.len()
++    }
++}
+--- /dev/null
++++ b/pixelflow-codegen/src/guards/tree.rs
+@@ -0,0 +1,123 @@
++//! A tree grown a leaf at a time, with ancestor queries in O(log depth).
++//!
++//! Regions of a scope nest as `If`s do, and nest as deeply as a program
++//! writes them: an `else if` ladder a thousand rungs long is a tree a thousand
++//! deep. A plain climb to the common ancestor then costs a thousand steps per
++//! read, and the scope costs the square of its length. Each node therefore
++//! carries one skip pointer, placed by Myers' skew-binary rule so that a
++//! climb to any depth takes O(log depth) hops — one word per node, where a
++//! table of every power-of-two ancestor would cost a word per level.
++//!
++//! Nodes are numbered in the order they are added, so a parent's number is
++//! always smaller than its children's, and the root is node 0.
++
++use alloc::vec::Vec;
++
++/// A tree of nodes `0..len()`, rooted at 0.
++pub(super) struct Tree {
++    parent: Vec<usize>,
++    depth: Vec<usize>,
++    /// A proper ancestor, chosen so climbs by jumps stay logarithmic.
++    jump: Vec<usize>,
++}
++
++impl Tree {
++    /// A tree of the root alone.
++    pub(super) fn rooted() -> Self {
++        Self {
++            parent: alloc::vec![0],
++            depth: alloc::vec![0],
++            jump: alloc::vec![0],
++        }
++    }
++
++    /// Add a leaf under `parent` and return its number.
++    pub(super) fn grow(&mut self, parent: usize) -> usize {
++        let node = self.parent.len();
++        let near = self.jump[parent];
++        let far = self.jump[near];
++        // Skew-binary rule: jump from the parent's jump target's own target
++        // when the two hops are the same length, else just to the parent.
++        let jump = if self.depth[parent] - self.depth[near] == self.depth[near] - self.depth[far] {
++            far
++        } else {
++            parent
++        };
++        self.parent.push(parent);
++        self.depth.push(self.depth[parent] + 1);
++        self.jump.push(jump);
++        node
++    }
++
++    /// How many nodes there are.
++    pub(super) fn len(&self) -> usize {
++        self.parent.len()
++    }
++
++    /// `node`'s ancestor at `depth`, which must not be deeper than `node`.
++    pub(super) fn ancestor_at(&self, mut node: usize, depth: usize) -> usize {
++        while self.depth[node] > depth {
++            node = if self.depth[self.jump[node]] >= depth {
++                self.jump[node]
++            } else {
++                self.parent[node]
++            };
++        }
++        node
++    }
++
++    /// The deepest node that is an ancestor of both `a` and `b` (or either).
++    pub(super) fn common_ancestor(&self, a: usize, b: usize) -> usize {
++        let (mut a, mut b) = match self.depth[a].cmp(&self.depth[b]) {
++            core::cmp::Ordering::Greater => (self.ancestor_at(a, self.depth[b]), b),
++            core::cmp::Ordering::Less => (a, self.ancestor_at(b, self.depth[a])),
++            core::cmp::Ordering::Equal => (a, b),
++        };
++        while a != b {
++            (a, b) = if self.jump[a] != self.jump[b] {
++                (self.jump[a], self.jump[b])
++            } else {
++                (self.parent[a], self.parent[b])
++            };
++        }
++        a
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// A chain `n` deep: node `k` is the child of node `k - 1`.
++    fn chain(n: usize) -> Tree {
++        let mut tree = Tree::rooted();
++        for k in 1..=n {
++            tree.grow(k - 1);
++        }
++        tree
++    }
++
++    #[test]
++    fn the_common_ancestor_of_two_branches_is_where_they_split() {
++        let mut tree = Tree::rooted();
++        let left = tree.grow(0);
++        let right = tree.grow(0);
++        let deep = tree.grow(left);
++        let deeper = tree.grow(deep);
++        assert_eq!(tree.common_ancestor(deeper, right), 0);
++        assert_eq!(tree.common_ancestor(deeper, deep), deep);
++        assert_eq!(tree.common_ancestor(deeper, left), left);
++        assert_ne!(
++            tree.common_ancestor(right, left),
++            left,
++            "right is not below left"
++        );
++    }
++
++    #[test]
++    fn climbing_a_deep_chain_is_logarithmic() {
++        let tree = chain(1 << 12);
++        let deepest = 1 << 12;
++        assert_eq!(tree.ancestor_at(deepest, 7), 7);
++    }
++}
+--- a/pixelflow-codegen/src/program/layout.rs
++++ b/pixelflow-codegen/src/program/layout.rs
+@@ -7,15 +7,12 @@
+ //! was computed does not matter, since selection reads the mask from whichever
+ //! enclosing scope defined it. An arm with nothing of its own has no block.
+ //!
+-//! **Where a block goes.** Every value stays in the order it was constructed,
+-//! within the block that owns it. An `If`'s arms that own work go immediately
+-//! before the `If`, the true arm first. That is always after everything an arm reads:
+-//! an arm-owned value is read only inside its arm, by a loop whose `Reduce` the
+-//! arm holds, or by its `If`, so what it reads from the region around it was
+-//! constructed before it, hence before the `If`; and the mask is read by the
+-//! `If`. The same holds one level up for
+-//! anything the arm's own region owns, since its block goes before its own
+-//! `If`.
++//! **Where a block goes.** Sibling selects can share an arm region even
++//! when a later sibling depends on an earlier result. Flush the region's
++//! pending work before each consumer. A definition is emitted once, in
++//! construction order within its region. Later siblings reuse the result
++//! under the same guard. A skipped block leaves only values those siblings
++//! also skip or mask out.
+ //!
+ //! Selection walks the [`Flow`]; the schedule itself is never reordered.
+ 
+@@ -23,7 +20,7 @@
+ 
+ use crate::error::CompileError;
+ use crate::pass::Pass;
+-use crate::program::ownership::{Arm, Ownership};
++use crate::program::ownership::Ownership;
+ use crate::program::{ArmBlock, Def, Flow, Item, ScopedSchedule};
+ 
+ /// Every scope's [`Flow`], from its [`Ownership`]: the last stage before
+@@ -45,44 +42,118 @@
+ impl Flow {
+     /// The flow of `schedule`, from the ownership of its values.
+     fn of(schedule: &[Def], own: &Ownership) -> Self {
+-        let mut owns = alloc::vec![false; own.regions().len()];
+-        for pos in 0..schedule.len() {
+-            owns[own.region_of(pos).0] = true;
+-        }
+-        let earning: Vec<&Arm> = own.arms().iter().filter(|arm| owns[arm.region.0]).collect();
+-        // The items of each region's block: the scope's is block 0, and an arm
+-        // that owns work is one past its index in `earning`.
+-        let mut block = alloc::vec![0; owns.len()];
+-        for (i, arm) in earning.iter().enumerate() {
+-            block[arm.region.0] = i + 1;
+-        }
+-        let mut items: Vec<Vec<Item>> = alloc::vec![Vec::new(); earning.len() + 1];
+-
+-        // The arms are in `If` order, true arm first, so they are met in the
+-        // order they are spliced.
++        let mut items = alloc::vec![Vec::new(); own.region_count()];
++        let mut arms = Vec::new();
+         let mut pending = own.arms().iter().peekable();
+         for pos in 0..schedule.len() {
+-            let here = block[own.region_of(pos).0];
++            let here = own.region_of(pos).0;
+             while let Some(arm) = pending.next_if(|arm| arm.at == pos) {
+-                if owns[arm.region.0] {
+-                    items[here].push(Item::Arm(block[arm.region.0] - 1));
++                let work = core::mem::take(&mut items[arm.region.0]);
++                if work.is_empty() {
++                    continue;
+                 }
++                items[here].push(Item::Arm(arms.len()));
++                arms.push(ArmBlock {
++                    arm: arm.arm,
++                    mask: arm.mask,
++                    items: work,
++                });
+             }
+             items[here].push(Item::Def(pos));
+         }
+         debug_assert!(pending.next().is_none(), "every arm is spliced at its If");
++        let mut blocks = items.into_iter();
++        let items = blocks.next().expect("the scope is block 0");
++        debug_assert!(blocks.all(|block| block.is_empty()), "unconsumed arm work");
++        Self { items, arms }
++    }
++}
+ 
+-        let mut items = items.into_iter();
+-        let top = items.next().expect("the scope is block 0");
+-        let arms = earning
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::program::ownership::FoldReads;
++    use crate::program::{IfArm, ScheduledOp, ValueId as V, Variance};
++
++    fn flow(ops: impl IntoIterator<Item = ScheduledOp>) -> Flow {
++        let schedule: Vec<_> = ops
+             .into_iter()
+-            .zip(items)
+-            .map(|(arm, items)| ArmBlock {
+-                arm: arm.arm,
+-                mask: arm.mask,
+-                items,
++            .zip(0..)
++            .map(|(op, id)| Def {
++                value: V(id),
++                op,
++                variance: Variance::X,
+             })
+             .collect();
+-        Self { items: top, arms }
++        Flow::of(&schedule, &Ownership::of(&schedule, &FoldReads::new()))
++    }
++
++    #[test]
++    fn siblings_share_one_guard_for_their_common_and_exclusive_work() {
++        use ScheduledOp::{Gather, If, MulAdd};
++        let mask = V(10);
++        let f = flow([
++            Gather(V(11), V(12)),
++            MulAdd(V(0), V(13), V(14)),
++            MulAdd(V(0), V(15), V(16)),
++            If(mask, V(1), V(14)),
++            If(mask, V(2), V(16)),
++        ]);
++        assert!(matches!(
++            f.items[..],
++            [Item::Arm(0), Item::Def(3), Item::Def(4)]
++        ));
++        assert_eq!(f.arms.len(), 1);
++        assert_eq!(f.arms[0].mask, mask);
++        assert_eq!(f.arms[0].arm, IfArm::True);
++        assert!(matches!(
++            f.arms[0].items[..],
++            [Item::Def(0), Item::Def(1), Item::Def(2)]
++        ));
++    }
++
++    #[test]
++    fn later_sibling_can_depend_on_the_first_select() {
++        use ScheduledOp::{Gather, If, MulAdd};
++        let mask = V(10);
++        let f = flow([
++            Gather(V(11), V(12)),
++            If(mask, V(13), V(0)),
++            MulAdd(V(0), V(1), V(14)),
++            If(mask, V(1), V(2)),
++        ]);
++        assert!(matches!(
++            f.items[..],
++            [Item::Arm(0), Item::Def(1), Item::Arm(1), Item::Def(3)]
++        ));
++        assert!(
++            f.arms
++                .iter()
++                .all(|arm| arm.mask == mask && arm.arm == IfArm::False)
++        );
++        assert!(matches!(f.arms[0].items[..], [Item::Def(0)]));
++        assert!(matches!(f.arms[1].items[..], [Item::Def(2)]));
++    }
++
++    #[test]
++    fn opposite_polarities_and_different_parents_keep_shared_reads_live() {
++        use ScheduledOp::{Gather, If};
++        let mask = V(10);
++        let opposite = flow([
++            Gather(V(11), V(12)),
++            If(mask, V(0), V(13)),
++            If(mask, V(14), V(0)),
++        ]);
++        assert!(opposite.arms.is_empty());
++        let nested = flow([
++            Gather(V(11), V(12)),
++            If(mask, V(0), V(13)),
++            If(mask, V(0), V(14)),
++            If(V(15), V(1), V(2)),
++        ]);
++        assert!(matches!(
++            nested.items[..],
++            [Item::Def(0), Item::Arm(_), Item::Arm(_), Item::Def(3)]
++        ));
+     }
+ }
+--- a/pixelflow-codegen/src/program/ownership.rs
++++ b/pixelflow-codegen/src/program/ownership.rs
+@@ -7,12 +7,12 @@
+ //! it. So it is stated here once, as a function of the reads, instead of being
+ //! recovered from the order the values happen to sit in.
+ //!
+-//! The denotation. Every `If` opens two **regions**, one per arm, nested in
+-//! the region the `If` itself belongs to. The `If` reads its mask in its own
++//! The denotation. Sibling `If`s testing the same mask share two **regions**,
++//! one per polarity, under their common parent. The `If` reads its mask in its own
+ //! region and each arm's operand in that arm's region. A value belongs to the
+-//! **lowest common ancestor** of the regions that read it: if only one arm
+-//! reads it, it is that arm's; if both arms, or the mask, or anything outside
+-//! the `If`, read it, it belongs to the region around the `If`. A loop reads
++//! **lowest common ancestor** of the regions that read it. Reads in matching
++//! sibling arms keep a value guarded. Opposite arms or a use by the mask
++//! itself require the value in the enclosing region. A loop reads
+ //! what it reads at its `Reduce` ([`FoldReads`]), so a value only the loops in
+ //! one arm read is that arm's, and a batch that skips them skips it too.
+ //!
+@@ -20,31 +20,18 @@
+ //! schedule: every reader of a value comes after it, so by the time the pass
+ //! reaches a value every region that reads it is known.
+ //!
+-//! One pass, O(reads × log depth): the lowest common ancestor is a climb on
+-//! skip pointers, so a ladder of `else if`s a thousand deep costs what a flat
+-//! scope does.
++//! One pass, O(reads × log depth + selects × log regions). Skip pointers
++//! bound the cost of ancestor queries on deep `else if` ladders.
+ 
+ use alloc::collections::BTreeMap;
+ use alloc::vec::Vec;
+ 
+ use crate::error::CompileError;
++use crate::guards::{Guards, Region};
+ use crate::pass::Pass;
+-use crate::program::tree::Tree;
+ use crate::program::{Def, IfArm, ScheduledOp, ScopedSchedule, ValueId, all_operands};
+ 
+-/// A region of one scope: the scope itself, or one arm of one `If` in it.
+-///
+-/// Regions are numbered in the order the reverse pass meets them, so a
+-/// parent's number is always smaller than its children's.
+-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+-pub(super) struct Region(pub(super) usize);
+-
+-impl Region {
+-    /// The scope itself: what no arm owns.
+-    const SCOPE: Self = Self(0);
+-}
+-
+-/// One arm of one `If`, as a region.
++/// One use of an arm region by an `If`.
+ #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+ pub(super) struct Arm {
+     /// The position of the `If` in the schedule.
+@@ -125,7 +112,7 @@
+     /// The region each schedule position belongs to.
+     region_of: Vec<Region>,
+     /// The regions, nested as the `If`s are.
+-    regions: Tree,
++    regions: usize,
+     /// Every arm of every `If`, in schedule order, true arm first.
+     arms: Vec<Arm>,
+ }
+@@ -163,32 +150,32 @@
+         let positions = Positions::of(schedule);
+         let mut me = Self {
+             region_of: alloc::vec![Region::SCOPE; schedule.len()],
+-            regions: Tree::rooted(),
++            regions: 0,
+             arms: Vec::new(),
+         };
+         // The region every reader of each position agrees on so far.
+         let mut readers: Vec<Option<Region>> = alloc::vec![None; schedule.len()];
+ 
++        let mut guards = Guards::new();
+         for (pos, def) in schedule.iter().enumerate().rev() {
+             // A value nothing reads is the scope's own: the scope's result, or
+             // an effect.
+             let here = readers[pos].unwrap_or(Region::SCOPE);
+             me.region_of[pos] = here;
+ 
+-            let mut read = |me: &mut Self, value: ValueId, region: Region| {
++            let mut read = |guards: &Guards<ValueId>, value: ValueId, region: Region| {
+                 let Some(at) = positions.get(value) else {
+                     return;
+                 };
+                 readers[at] = Some(match readers[at] {
+                     None => region,
+-                    Some(known) => Region(me.regions.common_ancestor(known.0, region.0)),
++                    Some(known) => guards.enclosing(known, region),
+                 });
+             };
+ 
+             match &def.op {
+                 ScheduledOp::If(mask, if_true, if_false) => {
+-                    let on_true = Region(me.regions.grow(here.0));
+-                    let on_false = Region(me.regions.grow(here.0));
++                    let [on_true, on_false] = guards.split(here, *mask);
+                     // Pushed false arm first: the sweep meets the `If`s
+                     // last-to-first and the list is reversed once at the end.
+                     me.arms.push(Arm {
+@@ -203,18 +190,19 @@
+                         arm: IfArm::True,
+                         region: on_true,
+                     });
+-                    read(&mut me, *mask, here);
+-                    read(&mut me, *if_true, on_true);
+-                    read(&mut me, *if_false, on_false);
++                    read(&guards, *mask, here);
++                    read(&guards, *if_true, on_true);
++                    read(&guards, *if_false, on_false);
+                 }
+                 _ => {
+                     for value in reads(folds, def) {
+-                        read(&mut me, value, here);
++                        read(&guards, value, here);
+                     }
+                 }
+             }
+         }
+ 
++        me.regions = guards.len();
+         me.arms.reverse();
+         me
+     }
+@@ -229,8 +217,8 @@
+         self.region_of[pos]
+     }
+ 
+-    /// The regions, for a stage that nests something in them.
+-    pub(super) fn regions(&self) -> &Tree {
+-        &self.regions
+-    }
+-}
++    /// Number of region queues needed by layout.
++    pub(super) fn region_count(&self) -> usize {
++        self.regions
++    }
++}

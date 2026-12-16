@@ -1,0 +1,92 @@
+--- a/pixelflow-search/src/runtime/alternatives.rs
++++ b/pixelflow-search/src/runtime/alternatives.rs
+@@ -37,10 +37,10 @@
+     for id in graph.class_ids() {
+         for node in graph.nodes(id) {
+             let inputs = node.children_slice();
+-            let visible = if node.op() == Some(OpKind::If) {
+-                &inputs[..2]
+-            } else {
+-                inputs
++            let visible = match node.op() {
++                Some(OpKind::If) if factored_body(graph, inputs[0], inputs[1]) => &inputs[..1],
++                Some(OpKind::If) => &inputs[..2],
++                _ => inputs,
+             };
+             for &child in visible {
+                 heads[graph.find(child).index()] = true;
+@@ -51,6 +51,37 @@
+         .class_ids()
+         .filter(|&id| heads[id.index()] && conditional(graph, id).is_some())
+         .collect()
++}
++
++const MAX_ARMS: usize = 32;
++
++// A second extraction can receive the first one's answer. In
++// (A | (B | C)) ? (A ? p : B ? q : r) : bg, the hit is the body
++// of the existing guard. Factoring it again builds A | B inside
++// A | (B | C). Skip only this edge. Another reader can still name
++// the body as a chain head. Match the whole chain in priority order.
++fn factored_body(graph: &EGraph, mut guard: EClassId, mut body: EClassId) -> bool {
++    for matched in 0..MAX_ARMS {
++        let Some([test, _, next]) = conditional(graph, graph.find(body)) else {
++            return matched > 0;
++        };
++        let test = graph.find(test);
++        let tail = graph.nodes(graph.find(guard)).find_map(|node| {
++            if node.op() != Some(OpKind::BitOr) {
++                return None;
++            }
++            let args = node.children_slice();
++            match (graph.find(args[0]), graph.find(args[1])) {
++                (a, b) if a == test => Some(b),
++                (a, b) if b == test => Some(a),
++                _ => None,
++            }
++        });
++        let Some(tail) = tail else { return false };
++        guard = tail;
++        body = next;
++    }
++    false
+ }
+ 
+ fn conditional(graph: &EGraph, id: EClassId) -> Option<[EClassId; 3]> {
+@@ -109,7 +140,6 @@
+ /// Offer just the maximal chain once. Reapplying the equality to its
+ /// own output produces redundant unions of masks. Keep growth bounded.
+ fn factor_demand(graph: &mut EGraph, root: EClassId) -> Option<EClassId> {
+-    const MAX_ARMS: usize = 32;
+     let mut arms = Vec::new();
+     let mut fallback = root;
+     while let Some([mask, hit, miss]) = conditional(graph, fallback) {
+@@ -208,6 +238,28 @@
+     }
+ 
+     #[test]
++    fn repeated_extraction_respects_a_guard_per_use() {
++        let x = Kernel::x();
++        let a = x.lt(&Kernel::constant(2.));
++        let b = x.lt(&Kernel::constant(4.));
++        let c = x.lt(&Kernel::constant(6.));
++        let shared = x.sin();
++        let body = a.select(shared.neg(), b.select(shared.abs(), 0.));
++        assert!(offered(&body));
++        let guarded = b.or(&c).or(&a).select(&body, 1.);
++        let offered_again = |field: &Kernel| {
++            let mut graph = EGraph::new();
++            let root = insert_term(field.term(), &mut graph, Vocabulary::Runtime).unwrap();
++            let hit = insert_term(body.term(), &mut graph, Vocabulary::Runtime).unwrap();
++            chain_heads(&graph, root).contains(&graph.find(hit))
++        };
++        assert!(!offered_again(&guarded));
++        assert!(!offered_again(&a.or(&b.or(&c)).select(&body, 1.)));
++        assert!(offered_again(&guarded.add(&body)));
++        assert!(offered_again(&a.or(&c).select(&body, 1.)));
++    }
++
++    #[test]
+     fn skips_unshared_unavoidable_and_speculative_work() {
+         let x = Kernel::x();
+         let heavy = x.sin();

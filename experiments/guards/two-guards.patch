@@ -1,0 +1,389 @@
+--- a/pixelflow-runtime/examples/foldlight.rs
++++ b/pixelflow-runtime/examples/foldlight.rs
+@@ -441,3 +441,58 @@
+ #[cfg(all(test, feature = "metal", target_os = "macos"))]
+ #[path = "foldlight/bench.rs"]
+ mod bench;
++
++#[path = "foldlight/plain.rs"]
++mod plain;
++#[test]
++fn compare_cats() {
++    use pixelflow_graphics::render::{Frame, color::PlatformPixel};
++    let extent = [1920, 1080];
++    let params = std::array::from_fn(|_| Uniform::new(0.));
++    let color = plain::scene(extent, params.map(Uniform::kernel));
++    let mut views = [
++        Shader::new(Lattice::new(extent)),
++        Shader {
++            program: Lattice::new(extent).compile_scene(&color, params).unwrap(),
++            extent,
++        },
++    ];
++    let mut frames = [
++        Frame::<PlatformPixel>::new(1920, 1080),
++        Frame::<PlatformPixel>::new(1920, 1080),
++    ];
++    let mut times = [Vec::new(), Vec::new()];
++    let mut game = Game::new(0);
++    for i in 0..330usize {
++        if i % 100 == 0 {
++            game = Game::new((i / 100) % 3);
++        }
++        game.bend = [Bend::Flat, Bend::Up, Bend::Down][(i / 25) % 3];
++        if i % 40 == 0 {
++            game.hop(1);
++        }
++        game.step();
++        game.step();
++        for j in [i % 2, 1 - i % 2] {
++            let start = Instant::now();
++            views[j].draw(&game).render(&mut frames[j], 12);
++            if i >= 30 {
++                times[j].push(start.elapsed());
++            }
++        }
++        if i % 10 == 0 {
++            let max = frames[0]
++                .as_bytes()
++                .iter()
++                .zip(frames[1].as_bytes())
++                .map(|(a, b)| a.abs_diff(*b))
++                .max()
++                .unwrap();
++            assert!(max <= 1, "frame {i} differs by {max}");
++        }
++    }
++    for (name, mut t) in ["derived", "two guards"].into_iter().zip(times) {
++        t.sort();
++        eprintln!("{name} {:?} p95 {:?}", t[150], t[285]);
++    }
++}
+--- /dev/null
++++ b/pixelflow-runtime/examples/foldlight/plain.rs
+@@ -0,0 +1,307 @@
++//! Distances are measured in game units. Only coverage depends on the drawable.
++use super::game::{self, COUNT, FIRST, GAP, HEIGHT, ROOMS, WIDTH, wave};
++use pixelflow_compiler::kernel;
++use pixelflow_core::{DiscreteManifold, Kernel};
++use pixelflow_graphics::lighting::{DiffuseSh, Normal};
++use pixelflow_graphics::scene3d::Rgba;
++use pixelflow_graphics::sdf::{Paint, circle, diamond, ellipse, rectangle};
++
++#[path = "sky.rs"]
++mod sky;
++
++kernel! {
++    pub fn world_axis(n: f32, size: f32, scale: f32) -> f32 {
++        (X + (0.5 - n * 0.5)) / scale + size * 0.5
++    }
++    pub fn ramp(offset: f32, slope: f32) -> f32 {
++        ((X + offset) * slope).clamp(0.0, 1.0)
++    }
++    pub fn rim_light() -> f32 {
++        (X + 1.45).clamp(0.0, 1.0) * (Y * 0.14).clamp(0.0, 1.0)
++    }
++
++    pub fn index_of(first: f32, spacing: f32, last: f32) -> f32 {
++        ((X - first) / spacing).round().clamp(0.0, last)
++    }
++}
++
++fn k(v: f32) -> Kernel {
++    Kernel::constant(v)
++}
++
++struct Brush {
++    scale: f32,
++    sky: DiffuseSh,
++    environment: Kernel,
++    occlusion: Kernel,
++}
++impl Brush {
++    fn irradiance(&self, normal: &Normal) -> [Kernel; 3] {
++        self.sky
++            .evaluate(normal)
++            .map(|gain| kernel!(|| if Y > 0.0 { X } else { 1.0 }).at(&gain, &self.environment))
++    }
++    fn visibility(&self, normal: &Normal, offset: [Kernel; 3], radius: f32) -> Kernel {
++        kernel!(|| if Y > 0.0 { X } else { 1.0 })
++            .at(&normal.visibility(offset, radius), &self.occlusion)
++    }
++    fn cat(
++        &self,
++        p: &mut Paint,
++        [cx, y]: [&Kernel; 2],
++        face: &Kernel,
++        clock: &Kernel,
++    ) -> (Kernel, Kernel, Paint) {
++        let x = cx.mul(face);
++        let xy = |f: Kernel| f.at(&x, y);
++        let fade = kernel!(|s: f32| (0.5 - X * s).clamp(0.0, 1.0))(self.scale);
++        let fill = |d: &Kernel| fade.at(d, y);
++        let fringe = 1. / self.scale;
++        let near = xy(kernel!(
++            |f: f32| (X.abs() <= 22.0 + f) & ((Y + 16.0).abs() <= 18.0 + f)
++        )(fringe));
++        let top = xy(kernel!(|f: f32| (X.abs() <= 12.0 + f) & (Y <= -10.0 + f))(
++            fringe,
++        ));
++
++        let body = xy(kernel!(|| {
++            let v = (Y + 7.0) * 0.94;
++            (X * X + v * v).sqrt() - 6.1
++        }));
++        let tail = xy(kernel!(|| {
++            let u = X + 10.0;
++            let v = Y + 8.0;
++            let t = X + 16.0;
++            let arc = (((u * u + v * v).sqrt() - 6.0).abs() - 2.0)
++                .max(X + 6.0)
++                .max(-8.0 - Y);
++            arc.min((t * t + v * v).sqrt() - 2.0)
++        }));
++        let feet = xy(kernel!(|| {
++            let u = X.abs() - 3.8;
++            let v = Y + 2.5;
++            (u * u + v * v).sqrt() - 2.5
++        }));
++        let fur = body.min(&tail).min(&feet);
++        p.tint(0x9586bd, fill(&fur.sub(&k(0.6))));
++        let chest = Normal::dome(
++            &kernel!(|| X / 7.0).at(cx, y),
++            &kernel!(|| (Y + 7.0) / 7.0).at(cx, y),
++        );
++        let chin = self.visibility(
++            &chest,
++            [cx.neg(), kernel!(|| -20.0 - Y).at(cx, y), k(2.)],
++            9.,
++        );
++        let diffuse = self
++            .irradiance(&chest)
++            .map(|c| kernel!(|| X * (0.3 + 0.7 * Y)).at(&c, &chin));
++
++        p.lit_direct(0xffecd2, diffuse, fill(&fur));
++        p.tint(0xc8b4d4, fill(&body).mul(&ramp(5., -0.15).at(y, &x)));
++        let flutter = kernel!(|| (X * 0.32 + Y).sin() * 1.65).at(&x, clock);
++        let ribbon = kernel!(|| ((Y + 12.0).abs() - 1.65).max((X + 12.0).abs() - 10.0))
++            .at(&x, &y.add(&flutter));
++        p.tint(0xf43e51, fill(&ribbon));
++        let collar = xy(kernel!(|| {
++            let u = (X.abs() - 5.0).max(0.0);
++            let v = Y + 11.0;
++            (u * u + v * v).sqrt() - 2.2
++        }));
++        p.tint(0xc92550, fill(&collar));
++        p.tint(0xff8852, fill(&collar.add(&k(0.7))));
++        p.tint(0xff4351, fill(&collar.add(&k(0.25))).mul(&k(0.65)));
++        let lower = p.clone();
++        let head = xy(kernel!(|| {
++            let v = (Y + 20.0) * 1.22;
++            (X * X + v * v).sqrt() - 11.0
++        }));
++        let ears = xy(kernel!(|| {
++            let u = (X.abs() - 7.4).abs();
++            let v = (Y + 30.0).min(0.0);
++            ((u * u + v * v).sqrt() - 1.9)
++                .max(u - (Y + 31.0) * 0.35)
++                .max(Y + 23.0)
++                - 0.85
++        }));
++        let d = head.min(&ears);
++        p.tint(0x775886, fill(&d.sub(&k(0.55))));
++        let face_normal = Normal::dome(
++            &kernel!(|| X / 11.0).at(cx, y),
++            &kernel!(|| (Y + 20.0) * 1.22 / 11.0).at(cx, y),
++        );
++
++        p.lit_direct(0xfffbea, self.irradiance(&face_normal), fill(&d));
++        p.tint(0xdbb7ca, fill(&d).mul(&ramp(20., 0.1).at(y, &x)));
++        p.tint(0xff9791, fill(&ears.add(&k(1.1)).max(&k(0.6).sub(&head))));
++        p.tint(0xffda8c, fill(&d).mul(&rim_light().at(&d, &x)));
++        let eyes = xy(kernel!(|| {
++            let u = (X - 2.0).abs() - 4.0;
++            let v = (Y + 20.0) * 0.76;
++            (u * u + v * v).sqrt()
++        }));
++        p.tint(
++            0xff908c,
++            xy(kernel!(|| {
++                let u = (X - 2.0).abs() - 6.0;
++                let v = Y + 17.0;
++                let w = (1.0 - (u * u + v * v).sqrt() / 2.6).max(0.0);
++                w * w
++            })),
++        );
++        p.tint(0x281e42, fill(&eyes.sub(&k(1.5))));
++        p.tint(0xffffff, fill(&eyes.sub(&k(0.85)).max(&y.add(&k(20.2)))));
++        p.tint(
++            0x873952,
++            fill(&xy(kernel!(|| {
++                let u = X - 2.0;
++                let v = (Y + 17.8) * 1.4;
++                (u * u + v * v).sqrt() - 0.93
++            }))),
++        );
++        (near, top, lower)
++    }
++    fn island(&self, p: &mut Paint, u: &Kernel, v: &Kernel) -> Kernel {
++        let mut island = p.layer(u, v, self.scale);
++        let stone = ellipse(21., 1.21).at(0., 4.).below(1.);
++        island.fill(&stone, 0x231d4b);
++        let rock = Normal::dome(
++            &kernel!(|| X / 21.0).at(u, v),
++            &kernel!(|| (Y - 4.0) * 1.21 / 21.0).at(u, v),
++        );
++        let ledge = self.visibility(&rock, [u.neg(), v.neg(), k(4.)], 7.);
++        island.lit(
++            &stone.expand(-0.65),
++            0x534483,
++            self.irradiance(&rock)
++                .map(|c| kernel!(|| X * (0.4 + 0.6 * Y)).at(&c, &ledge)),
++        );
++
++        let cap = ellipse(22., 4.).metric(0.25).at(0., 3.);
++        island.fill(&cap, 0x287fa2);
++        island.shade(&cap.expand(-0.7), 0x55ebcf, |_| {
++            kernel!(|| (1.0 - X * 0.13).clamp(0.0, 1.0)).at(v, u)
++        });
++        island.fill(&ellipse(21., 6.).metric(1. / 6.), 0xfff6c3);
++        let lip = ellipse(19., 6.).metric(1. / 6.);
++        island.fill(&lip, 0x78edcb);
++        island.shade(&lip, 0xd4ffdc, |_| {
++            kernel!(|| (X * 0.033 + 0.38).clamp(0.0, 1.0)).at(u, v)
++        });
++
++        let gem = diamond(0., 0.74).at(0., 13.);
++        island.glow(&gem, 0x65f5e7, 9.);
++        island.fill(&gem.expand(1.7), 0xffefbd);
++        island.mask()
++    }
++}
++
++pub fn scene([w, h]: [u32; 2], params: [Kernel; super::PARAMETERS]) -> Rgba {
++    let [
++        px,
++        py,
++        shift,
++        level,
++        menu,
++        face,
++        clock,
++        progress,
++        trace,
++        environment,
++        occlusion,
++    ] = params;
++    let scale = (w as f32 / WIDTH as f32).min(h as f32 / HEIGHT as f32);
++    // y grows downward. Warm sunset, cool sky and mint light from below.
++    let sunset = DiffuseSh::ambient([0.29, 0.22, 0.41])
++        .directional([0.85, -0.6, 0.4], [1.25, 0.73, 0.25])
++        .directional([-0.6, -0.9, 0.2], [0.28, 0.35, 0.78])
++        .directional([0.0, 1.0, 0.15], [0.08, 0.52, 0.39])
++        .directional([0., 0., 1.], [0.31, 0.27, 0.25]);
++    let brush = Brush {
++        scale,
++        sky: sunset,
++        environment,
++        occlusion,
++    };
++    let x = world_axis(w as f32, WIDTH as f32, scale);
++    let y = world_axis(h as f32, HEIGHT as f32, scale).at(&Kernel::y(), &Kernel::x());
++    let background = Paint::from_rgb8(sky::background(w, h, scale));
++    let mut p = background.clone();
++    let dx = x.sub(&k(FIRST as f32));
++    let i = index_of(FIRST as f32, GAP as f32, (COUNT - 1) as f32).at(&x, &y);
++    let heights = DiscreteManifold::new(
++        ROOMS.into_iter().flatten().map(|n| n as f32).collect(),
++        COUNT,
++        ROOMS.len(),
++    )
++    .kernel();
++    let u = dx.sub(&i.mul(&k(GAP as f32)));
++    let v = y.sub(&wave(&x).mul(&shift)).sub(&heights.at(&i, &level));
++    let portal_x = x.sub(&k(game::center(COUNT - 1) as f32));
++    let mut portal = p.layer(&portal_x, &v, scale);
++    let ring = circle(16.).at(0., -19.);
++    portal.glow_weighted(&ring, 0xffad48, 14., &k(0.68));
++    portal.fill(&ring.stroke(1.1), 0xfff8bf);
++    let near_portal = portal.mask();
++    let near_island = brush.island(&mut p, &u, &v);
++
++    let cx = x.sub(&px);
++    let cy = y.sub(&py);
++    let mut shadow = p.layer(&u, &v, scale);
++    // The platform's top is foreshortened 6:1. The body proxy follows
++    // the jumping cat in screen space, independent of the island shear.
++    let up = Normal::from_direction([k(0.), k(-1.), k(0.)]);
++    let blocked = brush.visibility(
++        &up,
++        [
++            cx.neg(),
++            kernel!(|| Y - X - 6.5).at(&cy, &v),
++            kernel!(|| -6.0 * Y).at(&u, &v),
++        ],
++        6.5,
++    );
++    shadow.shade(&ellipse(21., 6.).metric(1. / 6.), 0x18204a, |_| {
++        kernel!(|| 0.84 * (1.0 - X)).at(&blocked, &v)
++    });
++    let near_shadow = shadow.mask();
++
++    let points: Vec<_> = (2..=8).map(|n| game::flight(n as f32 / 8.)).collect();
++    let j = index_of(19., 7.5, 6.).at(&cx, &cy);
++    let dot = circle(1.2).indexed(&points, &j);
++    let mut guide = p.layer(&cx, &cy, scale);
++    guide.shade(&dot, 0xfffbe0, |_| ramp(1., 1.).at(&trace, &cx));
++    guide.shade(&dot, 0xff4569, |_| ramp(0., 1.).at(&trace, &cx));
++    let near_trace = trace.ge(&k(0.)).and(&guide.mask());
++    let mut with_cat = p.clone();
++    let (near_cat, top, lower) = brush.cat(&mut with_cat, [&cx, &cy], &face, &clock);
++    let index = index_of(367., 16., 6.).at(&x, &y);
++    let mark_x = kernel!(|| X - 367.0 - Y * 16.0).at(&x, &index);
++    let mark = diamond(3.8, 1.).at(0., 16.);
++    let label = sky::labels(scale, [w, h], &menu);
++    let viewport = rectangle(WIDTH as f32 * 0.5, HEIGHT as f32 * 0.5)
++        .at(WIDTH as f32 * 0.5, HEIGHT as f32 * 0.5);
++    let outside = kernel!(|s: f32| (0.5 + X * s).clamp(0.0, 1.0))(scale)
++        .at(&viewport.sample(&x, &y, 0.5 / scale).distance, &y);
++    let finish = |mut p: Paint| {
++        let mut hud = p.layer(&mark_x, &y, scale);
++        hud.fill(&mark, 0x968bb7);
++        hud.fill(&mark.expand(-1.2), 0x171835);
++        hud.shade(&mark, 0x80ffe1, |_| {
++            kernel!(|| (X - Y + 1.0).clamp(0.0, 1.0)).at(&progress, &index)
++        });
++        p.tint(0xffe7b3, label.clone());
++        p.tint(0x08091b, outside.clone());
++        p.rgba()
++    };
++    // The parent covers the union of its children. Even when several
++    // overlap, the colours inside are still composed in painter's order.
++    let foreground = near_island
++        .or(&near_portal)
++        .or(&near_shadow)
++        .or(&near_trace)
++        .or(&near_cat);
++    finish(with_cat)
++        .select(&top, &finish(lower))
++        .select(&near_cat, &finish(p))
++        .select(&foreground, &finish(background))
++}
+--- a/pixelflow-graphics/src/sdf.rs
++++ b/pixelflow-graphics/src/sdf.rs
+@@ -393,6 +393,15 @@
+ pub struct Paint([Kernel; 3]);
+ 
+ impl Paint {
++    /// Experimental raw-alpha version for the Foldlight comparison.
++    pub fn lit_direct(&mut self, rgb: u32, gain: [Kernel; 3], alpha: Kernel) {
++        for ((channel, light), shift) in self.0.iter_mut().zip(gain).zip([16, 8, 0]) {
++            let albedo = k(((rgb >> shift) & 255u32) as f32);
++            let surface = kernel!(|| (Y * X.max(0.0).sqrt()).min(255.0)).at(&light, &albedo);
++            *channel = channel.mul(&k(1.).sub(&alpha)).add(&surface.mul(&alpha));
++        }
++    }
++
+     /// Start with three unquantized channels in [0,255].
+     #[must_use]
+     pub fn from_rgb8(channels: [Kernel; 3]) -> Self {
