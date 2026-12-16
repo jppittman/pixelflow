@@ -136,7 +136,9 @@ device tables remain proposed.
 or chooses both in `kernel!`. A frame demands color. A pointer batch
 demands a [CPU collapse](../pixelflow-graphics/src/ui/input.rs) of the
 reply at those positions. The application folds occurrences into state
-and actions. See the [menu example](../pixelflow-graphics/examples/menu.rs)
+and actions. A [catalog](../pixelflow-graphics/src/ui/catalog.rs) gives one
+ordered page of alternatives for both layout and keyboard selection. Its
+discrete choice values are decoded after collapse. See the [menu example](../pixelflow-graphics/examples/menu.rs)
 and [composition rules](../pixelflow-graphics/README.md#menus-and-huds).
 
 [Color composition](../pixelflow-graphics/README.md#compose-a-scene) is
