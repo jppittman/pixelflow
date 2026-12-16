@@ -21,7 +21,11 @@ pub(crate) struct Device {
 impl Device {
     /// Publish the resident modules on the principal, then transfer the device once.
     pub(crate) fn publish(target: AudioTarget) {
-        for signal in &target.sounds {
+        for signal in target
+            .sounds
+            .iter()
+            .flat_map(|s| std::iter::once(&s.signal).chain(&s.gain))
+        {
             for entry in signal.field.resident_entries() {
                 let (id, bytes) = entry.module();
                 // SAFETY: the browser copies the module before returning.
