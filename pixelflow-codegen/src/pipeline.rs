@@ -1,7 +1,7 @@
 //! The driver: from an arena and a lattice's shape to machine code.
 //!
 //! The stages are [`Pass`] values, run as one chain: the arena is legalized
-//! around the lattice's folds ([`Front`], [`FactorDemand`], [`Collapse`], [`Back`];
+//! around the lattice's folds ([`Front`], [`Collapse`], [`Back`];
 //! the traversal is this backend's, the halves are `pixelflow_ir::passes`'),
 //! lowered to a flat schedule ([`Lower`]), split into its nest, with the lattice factored around it ([`Nest`]), its
 //! arms' ownership read off backward ([`Own`]) and their blocks laid out
@@ -12,9 +12,7 @@
 use crate::emit::{self, CompileResult};
 use crate::error::CompileError;
 use crate::pass::Pass;
-use crate::program::{
-    Collapse, Domain, FactorDemand, Factored, Layout, Lowered, Nest, Own, arena_to_schedule,
-};
+use crate::program::{Collapse, Domain, Factored, Layout, Lowered, Nest, Own, arena_to_schedule};
 use core::marker::PhantomData;
 use pixelflow_ir::arena::{ExprArena, ExprId, UniformDecl, UniformId, UniformIdentity};
 use pixelflow_ir::{LatticeShape, Term};
@@ -105,7 +103,6 @@ fn legalization<'a>(
         origin: origin(),
     };
     Front(PhantomData)
-        .then(FactorDemand)
         .then(Collapse { domain, lanes })
         .then(Back)
 }
@@ -134,7 +131,7 @@ impl Pass for Lower {
     }
 }
 
-/// The kernel at `root` as the CPU compiles it for a lattice of `shape`, one
+/// The term as the CPU compiles it for a lattice of `shape`, one
 /// step before scheduling: spelled through the traversal's binders at this
 /// host's lane width, every op legal. For tools that read the arena a compile would
 /// lower (telemetry dumps, cost examples) without emitting it.
@@ -142,48 +139,13 @@ impl Pass for Lower {
 /// # Errors
 ///
 /// [`CompileError::Legalize`] for an expression with no derivative rule.
-pub fn legalize(
-    arena: &ExprArena,
-    root: ExprId,
-    shape: LatticeShape,
-) -> Result<(ExprArena, ExprId), CompileError> {
-    let lanes = (crate::jit_vector_bytes() / core::mem::size_of::<f32>()) as u32;
-    let factored = legalization(shape, lanes).run(arena.term(root))?;
-    Ok((factored.arena, factored.root))
-}
-
-/// [`legalize`] of a term: what a compile runs before scheduling, read from the
-/// term itself (docs/compiler/2026-12-14-one-term-two-phases.md §2).
-///
-/// # Errors
-///
-/// As [`legalize`].
-pub fn legalize_term(
-    term: Term<'_>,
-    shape: LatticeShape,
-) -> Result<(ExprArena, ExprId), CompileError> {
+pub fn legalize(term: Term<'_>, shape: LatticeShape) -> Result<(ExprArena, ExprId), CompileError> {
     let lanes = (crate::jit_vector_bytes() / core::mem::size_of::<f32>()) as u32;
     let factored = legalization(shape, lanes).run(term)?;
     Ok((factored.arena, factored.root))
 }
 
-/// [`compile`] of a term: the term spliced into an arena of its own, then
-/// compiled (docs/compiler/2026-12-14-one-term-two-phases.md §2).
-///
-/// # Errors
-///
-/// As [`compile`].
-///
-/// # Panics
-///
-/// As [`compile`].
-pub fn compile_term(term: Term<'_>, shape: LatticeShape) -> Result<CompileResult, CompileError> {
-    let mut arena = ExprArena::new();
-    let root = arena.splice_term(term);
-    compile(&arena, root, shape)
-}
-
-/// Compile an [`ExprArena`] DAG into a
+/// Compile a term into a
 /// **collapse** kernel for a lattice of `shape`: the kernel is wrapped in the
 /// lattice's folds by
 /// `legalization`, and every fold is emitted as a loop
@@ -191,9 +153,9 @@ pub fn compile_term(term: Term<'_>, shape: LatticeShape) -> Result<CompileResult
 /// per-batch Rust↔JIT boundary. Matches the
 /// `KernelFn` ABI `(ctx, out, pitch)`.
 ///
-/// The context is one base pointer per declared buffer, in the arena's slot
+/// The context is one base pointer per declared buffer, in the term's slot
 /// order, followed by the uniform block's base pointer (`f32` values in the
-/// arena's uniform-slot order, read once per call) and then the origin
+/// term's uniform-slot order, read once per call) and then the origin
 /// block's: `x0`, `y0`.
 ///
 /// A fold's bound may be a value rather than a literal: the fold is then
@@ -204,7 +166,7 @@ pub fn compile_term(term: Term<'_>, shape: LatticeShape) -> Result<CompileResult
 ///
 /// # Panics
 ///
-/// Panics if the arena names a retired coordinate axis (`Var(2)`/`Var(3)`,
+/// Panics if the term names a retired coordinate axis (`Var(2)`/`Var(3)`,
 /// the old Z and W). This is the boundary the check belongs on, because it
 /// is the *only* one every route to machine code passes through — the
 /// shape-keyed cache is one caller, and the benchmark harnesses, the corpus
@@ -216,16 +178,12 @@ pub fn compile_term(term: Term<'_>, shape: LatticeShape) -> Result<CompileResult
 /// comparison, or a bitwise and/or of two such: `ScheduledOp::is_mask`) is
 /// refused too, by name (`BoundSort`), at either end and on every tier alike: a
 /// mask names no count.
-pub fn compile(
-    arena: &ExprArena,
-    root: ExprId,
-    shape: LatticeShape,
-) -> Result<CompileResult, CompileError> {
+pub fn compile_term(term: Term<'_>, shape: LatticeShape) -> Result<CompileResult, CompileError> {
+    let retired = term.node().retired_axis();
     assert!(
-        arena.retired_axis(root).is_none(),
-        "emit::compile: the arena names Var({:?}), a coordinate axis a \
-         lattice no longer has; a per-call scalar is a Uniform",
-        arena.retired_axis(root)
+        retired.is_none(),
+        "emit::compile: the term names Var({retired:?}), a coordinate axis a \
+         lattice no longer has; a per-call scalar is a Uniform"
     );
     assert!(
         shape.extent().iter().all(|&e| e > 0),
@@ -239,7 +197,26 @@ pub fn compile(
             .then(Own)
             .then(Layout)
     };
-    emit::native(front, arena.term(root))
+    let mut result = emit::native(front, term)?;
+    result.code.tables = term.env().buffers.len();
+    Ok(result)
+}
+
+/// [`compile_term`] of the term at `root` in an open arena.
+///
+/// # Errors
+///
+/// As [`compile_term`].
+///
+/// # Panics
+///
+/// As [`compile_term`].
+pub fn compile(
+    arena: &ExprArena,
+    root: ExprId,
+    shape: LatticeShape,
+) -> Result<CompileResult, CompileError> {
+    compile_term(arena.term(root), shape)
 }
 
 #[cfg(test)]
@@ -586,7 +563,7 @@ pub(crate) mod tests {
     /// its own metavariables would hand it one past that refusal. So the
     /// arena goes straight in here, and the refusal is this function's own.
     #[test]
-    #[should_panic(expected = "emit::compile: the arena names Var")]
+    #[should_panic(expected = "emit::compile: the term names Var")]
     fn an_arena_naming_a_retired_axis_never_reaches_the_emitter() {
         let mut a = pixelflow_ir::arena::ExprArena::new();
         let x = a.push_var(0);

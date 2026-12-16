@@ -9,7 +9,7 @@
 //!
 //! The whole scene is ONE compiled program per color channel — cell-index
 //! arithmetic, per-cell data gathers, a 4-tap atlas read, and the color
-//! blend — over two bound buffers (the per-cell data and the atlas). The
+//! blend — over two discrete inputs (the per-cell data and the atlas). The
 //! per-frame update rewrites the cell buffer. This replaces the only
 //! alternative the combinator layer offered — a per-frame tree of boxed
 //! `If`s sized by the runtime grid — with a program whose size is
@@ -73,10 +73,10 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use super::manifold::{BoundManifold, Manifold, PlaneRegion, UniformBlock, UnknownUniform};
+use super::manifold::{Manifold, PlaneRegion, UniformBlock, UnknownUniform};
 use super::union::IndexRange;
-use super::{BilinearSampler, DiscreteManifold};
-use pixelflow_ir::arena::BufferIdentity;
+
+use crate::DiscreteParam;
 use pixelflow_ir::{Kernel, Uniform};
 
 /// `f32`s per cell in the cell-data buffer.
@@ -313,7 +313,7 @@ impl CellGridShape {
 
     /// The four channel kernels this shape denotes — everything from a point
     /// coordinate to a blended channel value — over freshly minted identities
-    /// for the two buffers they read and freshly minted slots for the metric
+    /// for the two inputs they read and freshly minted slots for the metric
     /// they are parameterized by.
     ///
     /// This is the whole of the cell grid as a *program*: what a consumer does
@@ -331,11 +331,11 @@ impl CellGridShape {
     #[must_use]
     pub fn channel_kernels(&self) -> CellGridKernels {
         assert_compilable(self);
-        let buffers = CellGridBuffers::mint();
+        let inputs = CellGridInputs::new(self);
         let slots = CellGridSlots::mint();
         CellGridKernels {
-            channels: grid_channels(self, buffers, &slots, |slot| slot.kernel()),
-            buffers,
+            channels: grid_channels(inputs, &slots, |slot| slot.kernel()),
+            inputs,
             slots,
         }
     }
@@ -347,13 +347,13 @@ impl CellGridShape {
         self.specialized_channels(metrics)
     }
 
-    /// Fix the metric for this program. Only the two buffers remain live.
+    /// Fix the metric for this program. Only the two inputs remain live.
     /// Panics on invalid shape or metrics.
     #[must_use]
     pub fn specialized_channels(&self, metrics: CellGridMetrics) -> CellGridKernels<()> {
         assert_compilable(self);
         metrics.assert_writable();
-        let buffers = CellGridBuffers::mint();
+        let inputs = CellGridInputs::new(self);
         let values = CellGridSlots {
             scale: metrics.scale,
             cell_w: metrics.cell_w,
@@ -363,8 +363,8 @@ impl CellGridShape {
             tile_h: metrics.tile_h as f32,
         };
         CellGridKernels {
-            channels: grid_channels(self, buffers, &values, Kernel::constant),
-            buffers,
+            channels: grid_channels(inputs, &values, Kernel::constant),
+            inputs,
             slots: (),
         }
     }
@@ -387,7 +387,7 @@ impl CellGridSlots {
     /// point, no display scale — so a program collapsed without a block is
     /// well defined and visibly not the caller's grid. Nothing production
     /// reads them: [`CellGridProgram::frame`] takes a block, and
-    /// `PackedManifold::bind` refuses a program that has arguments.
+    /// `PackedManifold::frame` refuses a program that has arguments.
     fn mint() -> Self {
         Self {
             scale: Uniform::new(1.0),
@@ -443,8 +443,7 @@ impl CellGridSlots {
 
 /// Project device samples into a cell and its tile once for all channels.
 fn grid_channels<T: Copy>(
-    shape: &CellGridShape,
-    bufs: CellGridBuffers,
+    bufs: CellGridInputs,
     slots: &CellGridSlots<T>,
     metric: impl Fn(T) -> Kernel,
 ) -> [Kernel; 4] {
@@ -465,7 +464,7 @@ fn grid_channels<T: Copy>(
     // Per-cell data. The gathers clamp to the buffer edge, which is why the
     // grid's own index range is the frame's business: a query outside it
     // would read the border cell rather than the background, so nothing asks.
-    let cells = DiscreteManifold::kernel_for(bufs.cells, shape.cells_row_width(), shape.rows);
+    let cells = bufs.cells.nearest();
     let cx = Kernel::x().mul(&k(CELL_STRIDE as f32));
     let field = |offset: usize| {
         let idx = if offset == 0 {
@@ -490,7 +489,7 @@ fn grid_channels<T: Copy>(
             .add(&local.mul(&density).min(&last))
             .sub(&k(PIXEL_CENTER))
     };
-    let atlas = BilinearSampler::kernel_for(bufs.atlas, shape.atlas_width, shape.atlas_height);
+    let atlas = bufs.atlas.bilinear();
     let cov = atlas.at(texel(u0, lx, slots.tile_w), texel(v0, ly, slots.tile_h));
 
     // blended = bg + cov·(fg − bg). What lies outside the grid is not this
@@ -506,31 +505,31 @@ fn grid_channels<T: Copy>(
 /// composing many reads of one buffer still merges to one slot, and so binding
 /// can say which slot is which without inferring it from extents.
 #[derive(Clone, Copy, Debug)]
-pub struct CellGridBuffers {
+pub struct CellGridInputs {
     /// The per-cell data buffer: [`CELL_STRIDE`] `f32`s per cell, row-major.
-    pub cells: BufferIdentity,
+    pub cells: DiscreteParam,
     /// The coverage atlas, row-major texels.
-    pub atlas: BufferIdentity,
+    pub atlas: DiscreteParam,
 }
 
-impl CellGridBuffers {
+impl CellGridInputs {
     /// Two identities distinct from every other in this process.
     #[must_use]
-    pub fn mint() -> Self {
+    fn new(shape: &CellGridShape) -> Self {
         Self {
-            cells: BufferIdentity::mint(),
-            atlas: BufferIdentity::mint(),
+            cells: DiscreteParam::new([shape.cells_row_width(), shape.rows]),
+            atlas: DiscreteParam::new([shape.atlas_width, shape.atlas_height]),
         }
     }
 }
 
-/// A shape's four channel kernels, the buffers they read, and the slots their
+/// A shape's four channel kernels, the inputs they read, and the slots their
 /// metric is written through ([`CellGridShape::channel_kernels`]).
 pub struct CellGridKernels<S = CellGridSlots> {
     /// One kernel per channel, in `(r, g, b, a)` order.
     pub channels: [Kernel; 4],
     /// The identities those kernels declared, for binding data to them.
-    pub buffers: CellGridBuffers,
+    pub inputs: CellGridInputs,
     /// Uniform handles for animated metrics, or `()` for fixed geometry.
     pub slots: S,
 }
@@ -577,7 +576,7 @@ fn assert_compilable(shape: &CellGridShape) {
 /// there before.
 pub struct CellGridProgram {
     shape: CellGridShape,
-    buffers: CellGridBuffers,
+    inputs: CellGridInputs,
     slots: CellGridSlots,
     default_bg: [f32; 4],
     channels: [Manifold; 4],
@@ -624,13 +623,13 @@ impl CellGridProgram {
     pub fn compile(shape: CellGridShape, default_bg: [f32; 4]) -> Self {
         let CellGridKernels {
             channels,
-            buffers,
+            inputs,
             slots,
         } = shape.channel_kernels();
         let extent = [shape.frame_w, shape.frame_h];
         Self {
             shape,
-            buffers,
+            inputs,
             slots,
             default_bg,
             channels: channels.map(|kernel| Manifold::compile(&kernel, extent)),
@@ -684,11 +683,14 @@ impl CellGridProgram {
         cells: Arc<Vec<f32>>,
         atlas: Arc<Vec<f32>>,
     ) -> CellGridFrame {
-        let bound = [(self.buffers.cells, cells), (self.buffers.atlas, atlas)];
+        let bound = [
+            self.inputs.cells.snapshot(cells),
+            self.inputs.atlas.snapshot(atlas),
+        ];
         CellGridFrame {
             channels: core::array::from_fn(|c| {
                 self.channels[c]
-                    .bind(&bound)
+                    .with_inputs(&bound)
                     .with_uniforms(&params.blocks[c])
             }),
             grid: params.grid,
@@ -702,7 +704,7 @@ impl CellGridProgram {
 /// Cheap to clone.
 #[derive(Clone)]
 pub struct CellGridFrame {
-    channels: [BoundManifold; 4],
+    channels: [Manifold; 4],
     /// The grid's device-pixel extent — see [`CellGridShape::grid_extent`]
     /// for why a frame holds an extent rather than the range itself.
     grid: [u32; crate::lattice::AXES],
@@ -758,7 +760,6 @@ impl CellGridFrame {
 mod tests {
     use super::*;
     use alloc::vec;
-    use pixelflow_ir::ExprArena;
 
     /// The 2x1 grid's shape: a 2-tile atlas of 4x4-content tiles with
     /// 1-texel aprons, laid out side by side (12x6 texels), over a 12x6
@@ -837,24 +838,24 @@ mod tests {
             ..TINY_SHAPE
         };
         let CellGridKernels {
-            channels, buffers, ..
+            channels, inputs, ..
         } = shape.channel_kernels();
-        let (arena, root) = channels[0].linked_parts();
+        let linked = channels[0].linked();
 
-        let slots = arena.buffers();
+        let slots = linked.buffers();
         assert_eq!(
-            slots.iter().filter(|d| d.id == buffers.cells).count(),
+            slots.iter().filter(|d| inputs.cells.matches(d)).count(),
             1,
             "five cell reads, one buffer, one slot"
         );
         assert_eq!(
-            slots.iter().filter(|d| d.id == buffers.atlas).count(),
+            slots.iter().filter(|d| inputs.atlas.matches(d)).count(),
             1,
             "one slot for the atlas"
         );
         assert_eq!(slots.len(), 2, "exactly {{Cells, Atlas}}, nothing else");
         assert_eq!(
-            reachable_nodes(&arena, root),
+            linked.root().descendants().count(),
             CHANNEL_NODES,
             "composed node count"
         );
@@ -868,20 +869,6 @@ mod tests {
     /// Six raw slots replace eight derived ones. Three divisions and two
     /// tile offsets now live in the graph, all independent of X and Y.
     pub(crate) const CHANNEL_NODES: usize = 72;
-
-    fn reachable_nodes(arena: &ExprArena, root: pixelflow_ir::ExprId) -> usize {
-        let mut seen = vec![false; arena.len()];
-        let mut stack = vec![root];
-        let mut count = 0;
-        while let Some(id) = stack.pop() {
-            if core::mem::replace(&mut seen[id.0 as usize], true) {
-                continue;
-            }
-            count += 1;
-            stack.extend(arena.children(id));
-        }
-        count
-    }
 
     /// Row-major index into an 8-wide plane.
     fn px(row: usize, col: usize) -> usize {
@@ -1047,7 +1034,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "floats bound to slot")]
+    #[should_panic(expected = "wrong discrete snapshot length")]
     fn mismatched_cell_buffer_is_refused() {
         let (program, _, atlas) = tiny_scene();
         // Binding satisfies unused_must_use; the call panics first.
@@ -1392,7 +1379,7 @@ mod tests {
     }
 
     /// Every channel reads the whole metric, which is what makes
-    /// `Manifold::bind` without a block — and `PackedManifold::bind`, which
+    /// `Manifold::with_inputs` without a block — and `PackedManifold::frame`, which
     /// refuses a program with arguments outright — the wrong call for a
     /// cell grid.
     #[test]
@@ -1559,7 +1546,7 @@ mod tests {
             // `If` used to carry, evaluated over the whole frame.
             let CellGridKernels {
                 channels,
-                buffers,
+                inputs,
                 slots,
             } = shape.channel_kernels();
             let k = Kernel::constant;
@@ -1569,7 +1556,7 @@ mod tests {
                 .and(&x.lt(&k(cols as f32 * cell_w * scale)))
                 .and(&y.ge(&k(0.0)))
                 .and(&y.lt(&k(rows as f32 * cell_h * scale)));
-            let bound = [(buffers.cells, cells), (buffers.atlas, atlas)];
+            let bound = [inputs.cells.snapshot(cells), inputs.atlas.snapshot(atlas)];
             let (w, h) = (frame_w as usize, frame_h as usize);
             for (c, channel) in channels.iter().enumerate() {
                 let masked = in_grid.select(channel, k(default_bg[c]));
@@ -1577,11 +1564,10 @@ mod tests {
                 let mut block = manifold.block();
                 slots.write(&mut block, &metrics).expect("same slots");
                 let mut want = vec![0.0f32; w * h];
-                manifold.bind(&bound).with_uniforms(&block).collapse_rows(
-                    PlaneRegion::rows(w, 0, h),
-                    &mut want,
-                    w,
-                );
+                manifold
+                    .with_inputs(&bound)
+                    .with_uniforms(&block)
+                    .collapse_rows(PlaneRegion::rows(w, 0, h), &mut want, w);
 
                 let got = plane(&ranged, c, w, h);
                 assert_eq!(

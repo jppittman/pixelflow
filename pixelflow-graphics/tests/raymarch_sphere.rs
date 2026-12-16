@@ -55,7 +55,7 @@ fn matte_world(ray: &Ray) -> Rgba {
 fn render(color: &Rgba) -> Frame<Rgba8> {
     let program = compile_packed_for::<Rgba8>(color, [W as u32, H as u32]);
     let mut frame = Frame::<Rgba8>::new(W as u32, H as u32);
-    Scene::Packed(program.bind(&[])).render(&mut frame, 1);
+    Scene::Packed(program.frame()).render(&mut frame, 1);
     frame
 }
 

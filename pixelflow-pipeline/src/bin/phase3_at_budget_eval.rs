@@ -40,7 +40,7 @@
 //! literally run. For every evaluated expression this binary ALSO runs the
 //! exact production saturation step
 //! ([`pixelflow_search::runtime::production_saturation_probe`] — the same
-//! function body `optimize_runtime_arena` runs, not a copy) and records its
+//! function body `optimize_runtime` runs, not a copy) and records its
 //! stop reason (read, not inferred), provenance application count at stop, and
 //! latency-prior cost, then locates that cost on the unguided anytime curve.
 //! Wall-clock is a stop condition of that call only; `Timeout` stops are
@@ -2505,7 +2505,7 @@ Strict-oracle arm: not run (see the harness module doc — no cheap provenance r
     md.push_str(
         "## Production-units context (exact production saturation call per expression)\n\n",
     );
-    md.push_str("`production_saturation_probe` = the same function body `optimize_runtime_arena` runs (`config_for_node_count` → `saturate_with_full_budget`), stop reason READ from the loop. Wall-clock is a stop condition of that call only; `timeout` stops are machine-dependent.\n\n");
+    md.push_str("`production_saturation_probe` = the same function body `optimize_runtime` runs (`config_for_node_count` → `saturate_with_full_budget`), stop reason READ from the loop. Wall-clock is a stop condition of that call only; `timeout` stops are machine-dependent.\n\n");
     for p in &report.production {
         md.push_str(&format!(
             "### {} (n = {}, probe returned None for {})\n\n",

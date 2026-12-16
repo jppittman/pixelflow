@@ -1,14 +1,14 @@
 # pixelflow-ir
 
-**Is.** A kernel is an arrow represented by a rooted term in a hash-consed
-arena (DENOTATION §1). This crate defines the arena, operations, folds,
+**Is.** A kernel is an arrow represented by a rooted term, a `Dag<ExprData>`
+(DENOTATION §1). This crate defines the arena, operations, folds,
 content keys and IR passes. Only the global reference store and the lazy
 link signature shared by kernel clones require `std`.
 
 ## Owns
-- The representation of a term: `ExprArena` over `Dag`, interning, the
-  dense `ExprId`, the identity tables, and what reachability means. Nothing
-  else may depend on how a node is stored.
+- The representation of a term: one `Dag<ExprData>` in two phases, open
+  (`ExprArena`, `ExprId`) and finished (a kernel's layout, read as a `Term`),
+  and what reachability means. Nothing else may depend on how a node is stored.
 - The meaning of a fold (`Fold`: monoid, binder, stride; `Bound`: a literal or a
   child; NaN unless each bound is a count in `0..=2²⁴`), of a constant (`Lit`: a
   real by its bits or a mask by its truth, never a lane whose bits mean one or
@@ -39,9 +39,10 @@ link signature shared by kernel clones require `std`.
 ## Contract
 `src/lib.rs` re-exports the surface: `Kernel`, `Uniform`, `Bits`, `OpKind`,
 `Fold`/`FoldHeader`/`Bound`/`KnownRange`/`Monoid`/`Binder`, `KernelKey`, `KernelStore`, `Variance`/`LatticeShape`,
-`ExprArena`/`ExprId`/`ExprNode`, `Dag`/`Node`/`Rooted`, `Ir`/`Shape`/`Children`,
-`Optimize`/`Identity`/`Then`, `passes`, `dyadic`, `library`. Only compiler
-crates depend on it (`pixelflow-codegen`, `pixelflow-search`,
+`ExprArena`/`ExprId`/`ExprNode`, `Dag`/`Node`/`Rooted`, `Term`, `Ir`/`Shape`/`Children`,
+`Optimize`/`Identity`/`Then`, `passes`, `dyadic`, `library`. Readers take a
+`Term`; nothing public maps a `Kernel` to an `ExprArena` (one-term-two-phases).
+Only compiler crates depend on it (`pixelflow-codegen`, `pixelflow-search`,
 `pixelflow-compiler`, `pixelflow-pipeline`); `pixelflow-core` re-exports
 `Kernel` to everyone else.
 
@@ -61,10 +62,8 @@ crates depend on it (`pixelflow-codegen`, `pixelflow-search`,
   e-classes.
 
 ## Behind
-- `ExprId(pub u32)` is public and forgeable, and `ExprArena`/`ExprNode` are
-  re-exported, so the arena is visible to consumers; `pixelflow-graphics`
-  uses `pixelflow_ir` directly in `fonts/loop_blinn.rs` (`ExprArena`) and
-  `render/packed.rs` (exprarena-on-dag Stage D, not started; D16).
+- `ExprId(pub u32)` is public and forgeable, and `ExprNode` is a second read
+  API beside `Node`: one-term-two-phases U7 (optional, not done).
 - A constant is typed (`Lit`), but a node is not: a lane is a real or an integer
   by convention, a computed mask a lane like any other. Node sorts and `Lit::Int`
   are ruled (kernels-evaluate-kernels §2) and wait on the arena-is-typed T3.
@@ -77,4 +76,4 @@ crates depend on it (`pixelflow-codegen`, `pixelflow-search`,
 `docs/DENOTATION.md` §1–§3, `docs/language/2026-09-25-the-language-is-kernel.md`,
 `docs/archive/plans/2026-09-09-exprarena-on-dag.md`, `docs/archive/plans/2026-09-09-a-fold-is-a-node.md`,
 `docs/language/2026-09-09-composition-is-linking.md`, `docs/language/2026-10-15-kernels-evaluate-kernels.md` §2–§3,
-`docs/language/2026-12-14-composition-shares.md`.
+`docs/language/2026-12-14-composition-shares.md`, `docs/compiler/2026-12-14-one-term-two-phases.md`.

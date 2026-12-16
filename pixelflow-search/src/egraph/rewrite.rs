@@ -7,8 +7,6 @@ use super::node::{EClassId, ENode};
 use super::ops::Vocabulary;
 use pixelflow_ir::arena::{ExprArena, ExprId};
 
-use pixelflow_ir::OpKind;
-use pixelflow_ir::Rooted;
 /// A rewrite RHS pattern, shared.
 ///
 /// [`ExprArena`] has no `Debug` impl (it is not a debugging-facing type
@@ -18,10 +16,48 @@ use pixelflow_ir::Rooted;
 /// which would be a wider API surface change than this justifies.
 use pixelflow_ir::expr::ExprData;
 use pixelflow_ir::kind::OpSet;
+use pixelflow_ir::{Node, OpKind};
 
-/// A rewrite RHS pattern, shared.
+/// A rewrite pattern, shared: the arena it was built in and the root of each
+/// of its entries. Read node by node; nothing is copied out of the arena.
 #[derive(Clone)]
-pub struct TemplatePattern(pub Arc<Rooted<ExprData>>);
+pub struct TemplatePattern {
+    arena: Arc<ExprArena>,
+    roots: Arc<[ExprId]>,
+}
+
+impl TemplatePattern {
+    /// The pattern whose entries are `roots`, in `arena`.
+    #[must_use]
+    pub fn new(arena: ExprArena, roots: &[ExprId]) -> Self {
+        Self {
+            arena: Arc::new(arena),
+            roots: roots.into(),
+        }
+    }
+
+    /// How many entries the pattern has.
+    #[must_use]
+    pub fn entries(&self) -> usize {
+        self.roots.len()
+    }
+
+    /// The root of entry `entry`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the pattern has no such entry.
+    #[must_use]
+    pub fn entry_at(&self, entry: usize) -> Node<'_, ExprData> {
+        let root = *self.roots.get(entry).unwrap_or_else(|| {
+            panic!(
+                "TemplatePattern: no entry {entry} (it has {})",
+                self.roots.len()
+            )
+        });
+        self.arena.at(root)
+    }
+}
 
 pub type TemplateArena = TemplatePattern;
 

@@ -26,7 +26,7 @@ use pixelflow_codegen::emit;
 use pixelflow_core::{CellGridShape, Kernel};
 use pixelflow_graphics::fonts::Font;
 use pixelflow_ir::LatticeShape;
-use pixelflow_search::runtime::optimize_runtime_arena;
+use pixelflow_search::runtime::optimize_runtime;
 
 const FONT_DATA: &[u8] = include_bytes!("../assets/DejaVuSansMono-Fallback.ttf");
 
@@ -34,12 +34,10 @@ const FONT_DATA: &[u8] = include_bytes!("../assets/DejaVuSansMono-Fallback.ttf")
 const STRIPE_ROWS: u32 = 8;
 
 fn report(label: &str, kernel: &Kernel, shape: LatticeShape) {
-    let (arena, root) = kernel.linked_parts();
-    let optimized = optimize_runtime_arena(&arena, root, shape);
-    let (a, r) = optimized
-        .as_deref()
-        .map_or((&arena, root), |(a, r)| (a, *r));
-    let result = emit::compile(a, r, shape).expect("emit");
+    let optimized =
+        optimize_runtime(kernel.linked().term(), shape).expect("the runtime tier declined");
+    let (a, r) = &*optimized;
+    let result = emit::compile(a, *r, shape).expect("emit");
     let t = &result.traffic;
     let [w, h] = shape.extent();
     println!(
