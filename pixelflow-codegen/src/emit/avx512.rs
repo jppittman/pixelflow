@@ -403,7 +403,7 @@ impl X86 for Avx512 {
         }
     }
 
-    fn lane(b: &mut Builder<Self>, op: LaneOp<Self>) -> Result<Lane, CompileError> {
+    fn lane(b: &mut Builder<Self>, op: LaneOp<Lane>) -> Result<Lane, CompileError> {
         Ok(match op {
             LaneOp::Const(value) => Lane::Vector(x86_64::constant(b, value)?),
             // The bytes `0..16` in through two general registers, widened to
@@ -613,7 +613,7 @@ mod tests {
     /// is a mask, value 0 of the schedule being the one mask operand.
     fn is_where_is_mask_says(
         b: &mut Builder<Avx512>,
-        selected: LaneOp<Avx512>,
+        selected: LaneOp<Lane>,
         scheduled: &ScheduledOp,
     ) -> bool {
         let lane = <Avx512 as X86>::lane(b, selected).expect("the op selects");
@@ -640,7 +640,7 @@ mod tests {
 
         // The schedule's view of the same two values.
         let operands = [(mask, ValueId(0)), (number, ValueId(1))];
-        let mut every = |selected: LaneOp<Avx512>, scheduled: ScheduledOp| {
+        let mut every = |selected: LaneOp<Lane>, scheduled: ScheduledOp| {
             assert!(
                 is_where_is_mask_says(&mut b, selected, &scheduled),
                 "{scheduled:?}"

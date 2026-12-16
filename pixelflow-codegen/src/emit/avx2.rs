@@ -189,7 +189,10 @@ impl X86 for Avx2 {
         }
     }
 
-    fn lane(b: &mut Builder<Self>, op: LaneOp<Self>) -> Result<Value<Vector>, CompileError> {
+    fn lane(
+        b: &mut Builder<Self>,
+        op: LaneOp<Value<Vector>>,
+    ) -> Result<Value<Vector>, CompileError> {
         Ok(match op {
             LaneOp::Const(value) => x86_64::constant(b, value)?,
             // The bytes `0..8` in through a general register, widened to

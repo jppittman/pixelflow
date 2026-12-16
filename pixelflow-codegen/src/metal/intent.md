@@ -3,8 +3,9 @@
 **Is.** The macOS device backend for compiled scalar and packed grids.
 
 ## Owns
-- Lowering optimized expressions to Metal shading language, resource binding,
-  command submission and GPU execution timing.
+- Metal syntax, grid and tile coordinates, resource binding, output stores,
+  command submission and GPU execution timing. The shared selector in
+  [shader.rs](../shader.rs) emits the sample body for Metal and WGSL.
 - The native bridge in `device.m` and its Rust lifetime wrappers.
 
 ## Never

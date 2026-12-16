@@ -4,19 +4,26 @@
 
 ## Owns
 Canonical uniform slots, captured defaults and contiguous table bytes.
-The Wasm emitter also links runtime row programs through a typed indirect call.
+The SIMD128 emitter supports contiguous images and JIT table directories.
+
+The common selector supplies all loops and guarded blocks. SIMD128 reuses
+locals by type and keeps outer values live across loop back edges. WGSL
+specializes the traversal to one fragment at its sample position.
 
 ## Never
 Do not feed browser compilation through native ISA detection.
 
 ## Contract
-Both emitters consume the same linked graph. SIMD writes a row interval and WGSL shades a fullscreen triangle.
+The JIT preserves the caller's buffer and uniform order. Output rows obey
+the supplied pitch and a partial final batch stores only live lanes.
+When no lane chooses an arm, its owned computations do not execute.
+Mixed masks evaluate both needed arms before blending their results.
 
 ## Enforced by
-The canonical argument and unsupported tail tests in mod.rs plus Foldlight parity checks.
+The directory, canonical argument and tail tests in mod.rs and Foldlight parity checks.
 
 ## Behind
-SIMD requires widths divisible by four. Private tile inputs are unsupported.
+- The SIMD execution tests require Node.js and run only when ignored tests are enabled.
 
 ## Decided in
 [PixelFlow architecture](../../../docs/MASTER_PLAN.md).
