@@ -40,17 +40,7 @@ const PIECE_ROW_COLS: usize = 10;
 const MEASURE_SHAPE: LatticeShape = LatticeShape::new([64, 64]);
 
 fn reachable(arena: &ExprArena, root: ExprId) -> usize {
-    let mut seen = vec![false; arena.len()];
-    let mut stack = vec![root];
-    let mut n = 0;
-    while let Some(id) = stack.pop() {
-        if std::mem::replace(&mut seen[id.0 as usize], true) {
-            continue;
-        }
-        n += 1;
-        stack.extend(arena.children(id));
-    }
-    n
+    arena.at(root).node_count()
 }
 
 fn main() {
@@ -77,7 +67,7 @@ fn main() {
             / PIECE_ROW_COLS;
         let t1 = Instant::now();
         let (legal, legal_root) =
-            pixelflow_codegen::legalize_term(kernel.term(), MEASURE_SHAPE).expect("legalize");
+            pixelflow_codegen::legalize(kernel.term(), MEASURE_SHAPE).expect("legalize");
         let legalize_t = t1.elapsed();
         println!(
             "{n:>5}  {:>12}  {:>9}  {:>9}  {pieces:>6}  {:>15}  {:>19}  {:>11}",

@@ -4,7 +4,7 @@
 //!
 //! # Why a side channel, not a return value
 //!
-//! `EGraph::optimize_runtime_arena` (this crate's [`crate::runtime`]) and
+//! `EGraph::optimize_runtime` (this crate's [`crate::runtime`]) and
 //! `pixelflow_compiler::optimize::optimize` keep their existing signatures
 //! and return types unchanged — telemetry is never threaded through what
 //! either function hands back. Each production call site calls
@@ -46,7 +46,8 @@ use std::io::Write as _;
 use std::time::Duration;
 
 use crate::egraph::{CostModel, Declined, ExtractionReport, OptimizerStats, SaturationStop};
-use pixelflow_ir::arena::{ExprArena, ExprId, ExprNode};
+use pixelflow_ir::ExprData;
+use pixelflow_ir::arena::{ExprArena, ExprId};
 
 pub use crate::tier::Tier;
 
@@ -234,39 +235,35 @@ fn escape_json(s: &str) -> String {
 /// `crate::runtime`'s own arena walk.
 fn latency_prior_cost(arena: &ExprArena, root: ExprId) -> usize {
     let costs = CostModel::latency_prior();
-    let len = arena.len();
-    let mut seen = vec![false; len];
-    let mut stack = vec![root];
+    let mut seen = arena.dag().side_table(false);
+    let mut stack = vec![arena.at(root)];
     let mut total = 0usize;
-    while let Some(id) = stack.pop() {
-        if core::mem::replace(&mut seen[id.0 as usize], true) {
+    while let Some(n) = stack.pop() {
+        if core::mem::replace(&mut seen[n], true) {
             continue;
         }
-        let op = match arena.node(id) {
-            ExprNode::Unary(op, _)
-            | ExprNode::Binary(op, _, _)
-            | ExprNode::Ternary(op, _, _, _)
-            | ExprNode::Nary(op, _) => Some(op),
-            ExprNode::Var(_)
-            | ExprNode::Placeholder(_)
-            | ExprNode::Const(_)
-            | ExprNode::Param(_)
-            | ExprNode::Buffer(_)
-            | ExprNode::Uniform(_) => None,
+        let op = match *n {
+            ExprData::Op(op) => Some(op),
+            ExprData::Var(_)
+            | ExprData::Placeholder(_)
+            | ExprData::Const(_)
+            | ExprData::Param(_)
+            | ExprData::Buffer(_)
+            | ExprData::Uniform(_) => None,
             // A unit: a leaf of the term this saturation held, its body
             // optimized and recorded by a saturation of its own
             // (`crate::runtime`'s units). The record is of this term, so the
             // unit costs nothing here — exactly as `CostModel` priced it to
             // the extraction being recorded — and its own record carries
             // what it costs.
-            ExprNode::Ref(_) => None,
+            ExprData::Ref(_) => None,
             // A fold survives extraction; the legalizer unrolls it after.
             // Priced as the node it is, which is what `CostModel` says about
             // it — see `node_op_cost`'s note on why that is a sentinel.
-            ExprNode::Reduce { .. } => Some(pixelflow_ir::OpKind::Reduce),
+            ExprData::Reduce(_) => Some(pixelflow_ir::OpKind::Reduce),
             // An `Apply`: `insert` declines one, and the runtime tier
             // expands every `Apply` before it walks its units.
-            ExprNode::Apply(key, ..) => panic!(
+            ExprData::Apply(key) => panic!(
                 "latency_prior_cost: {key:?} applied at a warp — insert declines an \
                  Apply, so one here means this arena never went through the pipeline"
             ),
@@ -274,7 +271,7 @@ fn latency_prior_cost(arena: &ExprArena, root: ExprId) -> usize {
         if let Some(op) = op {
             total += costs.cost(op);
         }
-        stack.extend(arena.children(id));
+        stack.extend(n.children());
     }
     total
 }

@@ -13,7 +13,7 @@
 //! tile 32) — carrying the compile time through the same path `Lattice::bake`
 //! takes (`compile_as_baked`: runtime optimization at the bake shape, then
 //! emit), the emitted byte count, and a hash of the emitted bytes. Each kernel
-//! is compiled **once**: `optimize_runtime_arena` memoizes per process, so a
+//! is compiled **once**: `optimize_runtime` memoizes per process, so a
 //! second pass in the same process would time the emitter alone. Repeat the
 //! process and take medians per kernel. Two builds' rows diffed on the hash
 //! column say *which* glyph kernels a change touched; diffed on the time

@@ -11,9 +11,9 @@ and to the baked tiles a frame reads today.
   every affine map in a font (em scale, screen flip, component placement, pen
   position), applied to control points on the host so the kernel is built in
   the frame it is evaluated in.
-- The monotone split (`MonotoneQuad::split`), which makes the kernel's
-  `max(step, 0)` certificate the glyph's own geometry; the piece row; the snap
-  to exactly 0 or 1.
+- The adapter converts TrueType points to closed quadratic contours. Shared
+  [vector geometry](../vector/intent.md) handles monotone splitting, winding
+  and pixel coverage. Font clients continue to use the font re-exports.
 
 ## Never
 - No coverage is a ramp on a distance, no term an integral, and no coverages

@@ -170,25 +170,24 @@
   `runtime()` (`pixelflow-search/src/egraph/rules.rs`) and `enum Vocabulary`
   (`pixelflow-search/src/egraph/ops.rs`) still exist.
 
-### E-graph (e-node, e-class, IR trait)
+### E-graph (e-node, e-class)
 
 - **Is:** an e-node's children are classes, not nodes: "That indirection is
   the e-graph." "An e-class is a semantic equivalence class and `add` is a
   homomorphism from the term algebra onto the e-graph quotient." The graph
-  is an audit log. "An IR is a term language that can be destructured into,
-  and rebuilt from, the signature the e-graph speaks" (`Ir`: project and
-  embed over `Shape<R>`).
-- **Is not:** mergeable with `ExprNode` through a generic `Node<I>`. Not a
-  place for metadata kept as child classes. `EClassId` is not stable under
+  is an audit log. A term enters it as a `Term` of either phase, read
+  through its `Node`s (the `Ir` trait that once named this boundary is
+  deleted, one-term-two-phases U7).
+- **Is not:** a place for metadata kept as child classes. `EClassId` is not stable under
   union.
 - **Follows:** hash-consing is identity. Leaves that carry identity (a discrete
   kernel, Uniform, Param, a Ref unit) are hash-consed by it, and no rule matches
-  them. There is one reachable-only `insert<I: Ir>` that declines rather
+  them. There is one reachable-only `insert(Term)` that declines rather
   than panics. `add` is total: the over-limit `EClassId(0)` sentinel
   asserted false unions and is fixed.
 - **Lives:** `pixelflow-search/src/egraph/{node,graph,insert}.rs`;
-  `pixelflow-ir/src/term.rs` (`trait Ir`, `Shape`); the 2026-09-04
-  ir-as-a-trait plan; a-fold-is-a-node §6. `EClassId(pub(crate) u32)` is
+  `pixelflow-ir/src/term.rs` (`Term`); the 2026-09-04
+  ir-as-a-trait plan (superseded); a-fold-is-a-node §6. `EClassId(pub(crate) u32)` is
   narrower than the 64-bit rule, with a measured reason in its own doc
   (`egraph/node.rs`).
 
@@ -405,7 +404,7 @@
 - **Is:** the set of binders (coordinates and fold binders) a value depends
   on, as a `u64` bitset. Law: if `b ∉ var(v)`, then `⟦v⟧` is constant along
   `b`. Children union; "a fold removes its own index". In
-  `compute_arena_variance` a fold over nothing is its identity, `CONST`; the
+  `variance::table` a fold over nothing is its identity, `CONST`; the
   e-graph reaches the same `CONST` for such a node through `EmptyFold` and the
   class meet, not through its per-node transfer. It is the Boolean
   shadow of the forward derivative. For an e-class, `var(C) = ⋂ var(n)`, a
@@ -426,7 +425,7 @@
   - A unit's leaf carries its variance.
   - Retired bits 2–3 must be refused.
 - **Lives:** `pixelflow_ir::Variance(u64)` (`pixelflow-ir/src/variance.rs`),
-  computed per node by `compute_arena_variance` and carried onto every
+  computed per node by `variance::table` and carried onto every
   scheduled `Def` by lowering (`pixelflow-codegen/src/program/lower.rs`),
   `EGraph::variance` (`pub(crate)`, `pixelflow-search/src/egraph/graph.rs`),
   `Extraction::chosen_variance` (`extract.rs`); one-name-bound-later §2;

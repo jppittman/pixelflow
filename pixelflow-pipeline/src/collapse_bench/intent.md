@@ -18,7 +18,7 @@ it. The clock is the outcome; the traffic is a column.
 
 ## Never
 - No second compile path: every kernel is built by `compile_as_baked`
-  (`optimize_runtime_arena`, then `emit::compile`).
+  (`optimize_runtime`, then `emit::compile`).
 - No static quantity is a verdict: a `Predictor` is a closed-form
   `fn(&Row) -> f64`, nothing fitted or captured, scored against the clock.
 - No lane count or tier of its own: `lanes()` is `jit_vector_bytes() / 4`,

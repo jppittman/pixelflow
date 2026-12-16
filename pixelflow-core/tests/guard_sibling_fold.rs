@@ -466,3 +466,40 @@ fn control_a_sibling_reading_through_a_parked_value() {
         arm + d
     });
 }
+
+#[test]
+fn sibling_selects_share_a_fold_across_uniform_mixed_and_tail_batches() {
+    let w = w_of_x();
+    let mask = x().lt(&c(37.));
+    let first = mask.select(w.mul(&x()), c(2.));
+    let second = mask.select(w.add(&first), c(5.));
+    check_at("sibling selects", 83, &first.add(&second), |x, _| {
+        if x < 37. {
+            w_ref(x) * (2. * x + 1.)
+        } else {
+            7.
+        }
+    });
+}
+
+/// Both siblings read the same fold below an outer guard. The second
+/// uses the first blend as well, so their blocks cannot be concatenated.
+#[test]
+fn nested_siblings_reuse_a_fold_only_below_their_common_parent() {
+    let w = w_of_x_plus_y();
+    let outer = x().ge(&c(11.));
+    let inner = x().lt(&c(71.));
+    let first = inner.select(w.add(&x()), c(2.));
+    let second = inner.select(w.mul(&first), c(3.));
+    let field = outer.select(first.add(&second), c(13.));
+    check_at("nested siblings", 83, &field, |x, y| {
+        if x < 11. {
+            return 13.;
+        }
+        if x >= 71. {
+            return 5.;
+        }
+        let w = w_ref(x + y);
+        (w + x) * (1. + w)
+    });
+}

@@ -71,7 +71,7 @@ impl Saturate {
 impl Optimize for Saturate {
     fn optimize(&mut self, arena: &ExprArena, root: ExprId) -> Rewritten {
         let mut egraph = self.optimizer.egraph();
-        let Ok(root_class) = insert(arena, root, &mut egraph, self.vocab) else {
+        let Ok(root_class) = insert(arena.term(root), &mut egraph, self.vocab) else {
             return Rewritten::Declined;
         };
 

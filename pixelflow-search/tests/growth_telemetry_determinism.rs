@@ -65,8 +65,7 @@ fn insert_and_run(
         eg.enable_growth_telemetry();
     }
     let root_class = pixelflow_search::egraph::insert(
-        arena,
-        root,
+        arena.term(root),
         &mut eg,
         pixelflow_search::egraph::Vocabulary::Templates,
     )

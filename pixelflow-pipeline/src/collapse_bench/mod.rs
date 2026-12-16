@@ -117,18 +117,19 @@ pub fn tier() -> &'static str {
 /// emitter's report.
 ///
 /// # Panics
-/// If the kernel does not compile. A corpus entry that cannot be baked is a
-/// corpus bug, and continuing past it would silently change which kernels the
-/// two sides of a comparison share.
+/// If the optimizer declines the kernel or it does not compile. A corpus
+/// entry that cannot be baked is a corpus bug, and continuing past it — with
+/// the unoptimized term in the optimized one's place — would silently change
+/// which kernels the two sides of a comparison share.
 #[must_use]
 pub fn compile_as_baked(arena: &ExprArena, root: ExprId, extent: [u32; 2]) -> CompileResult {
     let shape = LatticeShape::new(extent);
-    let optimized = pixelflow_search::runtime::optimize_runtime_arena(arena, root, shape);
-    let (arena, root) = optimized
-        .as_deref()
-        .map(|(a, r)| (a, *r))
-        .unwrap_or((arena, root));
-    compile(arena, root, shape).expect("corpus kernel failed to compile")
+    let optimized = pixelflow_search::runtime::optimize_runtime(arena.term(root), shape)
+        .unwrap_or_else(|declined| {
+            panic!("corpus kernel: the optimizer declined it: {declined:?}")
+        });
+    let (arena, root) = &*optimized;
+    compile(arena, *root, shape).expect("corpus kernel failed to compile")
 }
 
 /// A measurement run: owns the sentinel calibration and the output buffer.

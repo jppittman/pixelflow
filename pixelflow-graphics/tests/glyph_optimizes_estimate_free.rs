@@ -27,7 +27,8 @@
 
 use pixelflow_core::Kernel;
 use pixelflow_graphics::fonts::{Font, Glyph, text};
-use pixelflow_ir::arena::{ExprArena, ExprId, ExprNode};
+use pixelflow_ir::ExprData;
+use pixelflow_ir::arena::{ExprArena, ExprId};
 use pixelflow_ir::{LatticeShape, OpKind};
 use pixelflow_search::runtime::optimize_runtime;
 
@@ -48,21 +49,16 @@ fn at_texel_centres(glyph: &Glyph) -> Kernel {
 /// How many nodes reachable from `root` are a reciprocal estimate or a
 /// `Dwrt`.
 fn estimates_and_derivatives(arena: &ExprArena, root: ExprId) -> usize {
-    let mut seen = vec![false; arena.len()];
-    let mut stack = vec![root];
-    let mut n = 0;
-    while let Some(id) = stack.pop() {
-        if std::mem::replace(&mut seen[id.0 as usize], true) {
-            continue;
-        }
-        n += usize::from(matches!(
-            arena.node(id),
-            ExprNode::Unary(OpKind::Recip | OpKind::Rsqrt, _)
-                | ExprNode::Binary(OpKind::Dwrt, _, _)
-        ));
-        stack.extend(arena.children(id));
-    }
-    n
+    arena
+        .at(root)
+        .descendants()
+        .filter(|n| {
+            matches!(
+                (**n, n.child_count()),
+                (ExprData::Op(OpKind::Recip | OpKind::Rsqrt), 1) | (ExprData::Op(OpKind::Dwrt), 2)
+            )
+        })
+        .count()
 }
 
 /// Every claim of the module docs, for `glyph` at a `tile × tile` lattice.
