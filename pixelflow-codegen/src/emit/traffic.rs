@@ -23,7 +23,7 @@ use super::asm::Assembled;
 use super::regalloc::{Allocated, Origin};
 use super::{FileId, IsaBackend};
 use crate::program::DEFAULT_UNKNOWN_TRIPS;
-use crate::program::Scope;
+
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -241,12 +241,7 @@ impl EmitTraffic {
 }
 
 /// The index a scope's count is kept under: the body first, then the folds.
-pub(super) fn scope_ix(scope: Scope) -> usize {
-    match scope {
-        Scope::Body => 0,
-        Scope::Fold(j) => j + 1,
-    }
-}
+pub(super) use crate::selection::scope_ix;
 
 #[cfg(test)]
 mod tests {
