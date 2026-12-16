@@ -296,6 +296,38 @@ with `cargo run --release -p pixelflow-runtime --example settings`.
   for focus, hover and press feedback. A slider's current value and a
   meter's count can also be uniform kernels.
 
+### Browse a shop
+
+A catalog is an ordered slice, the current cursor and a page size. Its
+visible listings supply the shortcut order and the materials for the shelf.
+This example maps item colors to buttons and keeps the application index
+as each button's answer.
+
+```rust
+use pixelflow_graphics::{
+    colors::Rgba,
+    ui::{Browse, Catalog, Choices, Hit, Size, column},
+};
+
+let goods = [0x91354b, 0x204836, 0x292c76];
+let catalog = Catalog::new(&goods, 0, 5);
+let mut choices = Choices::default();
+let shelf = column(Size::new(220., 60.), catalog.visible().map(|row| {
+    let ink = Rgba::rgb(*row.item);
+    choices.choice(row.index, ink).clip(Size::new(216., 54.))
+})).center(150., 120.);
+let hit = shelf.pointers(1).sample(&[[150., 120.]])[0];
+let Hit::Button(id) = hit else { panic!("expected a row") };
+assert_eq!(*choices.get(id), catalog.browse(Browse::Next));
+```
+
+The application stores that cursor. `Catalog::current` supplies the item to
+preview. An explicit confirmation can then apply the game's purchase rules.
+Keep the choices with the corresponding picker. Rebuild both if a new page
+changes the mapping. A change in price or balance alone can reuse them.
+Use `chamfer` for a cut-corner border and select on its distance to share
+the same silhouette with the pointer reply.
+
 ### Drive an input stream
 
 1. Compile `screen.color()` for the drawable. Cache `screen.pointers(n)`

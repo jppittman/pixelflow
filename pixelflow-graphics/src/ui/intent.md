@@ -6,6 +6,9 @@ an optional action.
 
 ## Owns
 - `mod.rs` pairs a color with a record, places both and composes layers.
+- `catalog.rs` enumerates the visible alternatives and pairs discrete controls
+  with application values. Browsing only moves a cursor. An application owns
+  its items, buying rules and persistence.
 - `layout.rs` folds centered cells into placements and whole-surface choices.
 - `paint.rs` supplies feedback, captions and HUD materials.
 - `input.rs` compiles pointer batches and defines the pure interaction step.
@@ -24,7 +27,7 @@ The flat control list defines keyboard order and unambiguous identities.
 The application owns the state, device identities and any action mapping.
 
 ## Enforced by
-[Menu tests](../../tests/menu.rs) and the [example](../../examples/menu.rs).
+[Catalog tests](../../tests/catalog.rs), [menu tests](../../tests/menu.rs) and the [example](../../examples/menu.rs).
 
 ## Behind
 The color uses the ordinary packed renderer. The input projection uses CPU

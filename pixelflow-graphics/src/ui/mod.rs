@@ -12,11 +12,13 @@ use pixelflow_compiler::kernel;
 use pixelflow_core::{Kernel, RecordKernel};
 use std::num::NonZeroU16;
 
+mod catalog;
 mod input;
 mod layout;
 mod paint;
+pub use catalog::{Browse, Catalog, Choices, Listing};
 pub use input::{Action, Direction, Hit, Input, Key, Phase, Picker, Pointer, State};
-pub use layout::{Size, column, row};
+pub use layout::{Size, chamfer, column, row};
 pub use paint::{Button, Style, label, meter};
 
 /// The on-lattice representation of a menu answer. Tags and identifiers
