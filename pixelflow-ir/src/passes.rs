@@ -57,7 +57,9 @@
 //!
 //! Nothing re-fuses `mul`+`add` into `MulAdd` afterwards — see `horner_step`.
 
-use crate::arena::{Axis, ExprArena, ExprId, ExprNode};
+use crate::arena::{Axis, ExprArena, ExprId};
+use crate::dag::SideTable;
+use crate::expr::ExprData;
 use crate::kind::OpKind;
 use crate::lit::Lit;
 use crate::variance::Variance;
@@ -147,18 +149,20 @@ fn is_transcendental_binary(op: OpKind) -> bool {
 
 /// Post-order rebuild of the arena reachable from `root`, one lowering pass.
 ///
-/// For each node (children first), `lower(arena, node, map)` may return
-/// `Some(new)` to replace it — using `map(old_child)` to look up an
-/// already-lowered child — or `None` to keep it as a plain structural copy.
-/// Shared subexpressions are rebuilt once (`id_map` dedups), so a DAG stays a
-/// DAG. This is the single skeleton behind [`expand_transcendentals`],
+/// For each node (children first), `lower(arena, data, kids)` may return
+/// `Some(new)` to replace it — `kids` being the node's children *already
+/// lowered*, in order — or `None` to keep it as a plain structural copy.
+/// Shared subexpressions are rebuilt once (the side table dedups), so a DAG
+/// stays a DAG. This is the single skeleton behind [`expand_transcendentals`],
 /// [`expand_gather`], and [`expand_refs`]; each supplies only its `lower`
 /// hook. Mirrors [`ExprArena::substitute_vars_with`].
 fn rebuild_arena<F>(arena: &mut ExprArena, root: ExprId, mut lower: F) -> ExprId
 where
-    F: FnMut(&mut ExprArena, &ExprNode, &dyn Fn(ExprId) -> ExprId) -> Option<ExprId>,
+    F: FnMut(&mut ExprArena, ExprData, &[ExprId]) -> Option<ExprId>,
 {
-    let Ok(id) = try_rebuild_arena::<!, _>(arena, root, |arena, node, m| Ok(lower(arena, node, m)));
+    let Ok(id) = try_rebuild_arena::<!, _>(arena, root, |arena, data, kids| {
+        Ok(lower(arena, data, kids))
+    });
     id
 }
 
@@ -166,10 +170,11 @@ where
 /// operator [`lower_dwrt`] cannot differentiate), aborting the whole pass.
 fn try_rebuild_arena<E, F>(arena: &mut ExprArena, root: ExprId, mut lower: F) -> Result<ExprId, E>
 where
-    F: FnMut(&mut ExprArena, &ExprNode, &dyn Fn(ExprId) -> ExprId) -> Result<Option<ExprId>, E>,
+    F: FnMut(&mut ExprArena, ExprData, &[ExprId]) -> Result<Option<ExprId>, E>,
 {
-    let old_len = arena.len();
-    let mut id_map: Vec<Option<ExprId>> = alloc::vec![None; old_len];
+    // Sized for the nodes the walk reads. It grows the arena, and only ever
+    // indexes the nodes that were there when it began.
+    let mut id_map = arena.dag().side_table(None::<ExprId>);
 
     enum Task {
         Descend(ExprId),
@@ -180,73 +185,76 @@ where
     while let Some(task) = work.pop() {
         match task {
             Task::Descend(id) => {
-                if id_map[id.0 as usize].is_some() {
+                if id_map[arena.at(id)].is_some() {
                     continue;
                 }
                 work.push(Task::Emit(id));
                 // Descend children reversed so they emit left-to-right.
-                let children: Vec<ExprId> = arena.children(id).collect();
+                let children: Vec<ExprId> =
+                    arena.at(id).children().map(|c| arena.id_of(c)).collect();
                 for child in children.into_iter().rev() {
                     work.push(Task::Descend(child));
                 }
             }
             Task::Emit(id) => {
-                if id_map[id.0 as usize].is_some() {
+                if id_map[arena.at(id)].is_some() {
                     continue;
                 }
-                let node = arena.node(id);
-                let m = |old: ExprId| id_map[old.0 as usize].expect("child lowered before parent");
-                let new_id = match lower(arena, &node, &m)? {
-                    Some(new) => new,
-                    None => copy_node(arena, id, &node, &m),
+                // The payload and the lowered children, read before the hook
+                // pushes: a `Node` borrows the arena the hook needs mutably.
+                let (data, kids): (ExprData, Vec<ExprId>) = {
+                    let n = arena.at(id);
+                    let kids = n
+                        .children()
+                        .map(|c| id_map[c].expect("child lowered before parent"))
+                        .collect();
+                    (*n, kids)
                 };
-                id_map[id.0 as usize] = Some(new_id);
+                let new_id = match lower(arena, data, &kids)? {
+                    Some(new) => new,
+                    None => copy_node(arena, data, &kids),
+                };
+                let slot = arena.at(id);
+                id_map[slot] = Some(new_id);
             }
         }
     }
 
-    Ok(id_map[root.0 as usize].expect("root lowered"))
+    Ok(id_map[arena.at(root)].expect("root lowered"))
 }
 
-/// Structural copy of `node` into `arena` with its children remapped by `m`.
-/// The default action for any node a lowering hook does not replace.
-///
-/// `source` is `node`'s own id — needed only for the `Nary` arm, to read its
-/// children through [`ExprArena::children`] rather than the n-ary slab's raw
-/// offsets (docs/archive/plans/2026-09-09-exprarena-on-dag.md, Stage A).
-fn copy_node(
-    arena: &mut ExprArena,
-    source: ExprId,
-    node: &ExprNode,
-    m: &dyn Fn(ExprId) -> ExprId,
-) -> ExprId {
-    match node {
-        ExprNode::Var(i) => arena.push_var(*i),
-        ExprNode::Placeholder(identity) => arena.push_placeholder(*identity),
-        ExprNode::Const(v) => arena.push_lit(*v),
-        ExprNode::Param(i) => arena.push_param(*i),
+/// Structural copy of a node into `arena`: its payload, over `kids` — its
+/// children already remapped. The default action for any node a lowering
+/// hook does not replace.
+fn copy_node(arena: &mut ExprArena, data: ExprData, kids: &[ExprId]) -> ExprId {
+    match (data, kids) {
+        (ExprData::Var(i), _) => arena.push_var(i),
+        (ExprData::Placeholder(identity), _) => arena.push_placeholder(identity),
+        (ExprData::Const(v), _) => arena.push_lit(v),
+        (ExprData::Param(i), _) => arena.push_param(i),
         // Same arena, so the buffer and uniform tables (and ids) stay valid.
-        ExprNode::Buffer(b) => arena.push_buffer(*b),
-        ExprNode::Uniform(u) => arena.push_uniform(*u),
-        ExprNode::Ref(k) => arena.push_ref(*k),
-        ExprNode::Apply(k, cx, cy) => arena.push_apply(*k, m(*cx), m(*cy)),
-        ExprNode::Unary(op, a) => arena.push_unary(*op, m(*a)),
-        ExprNode::Binary(op, a, b) => arena.push_binary(*op, m(*a), m(*b)),
-        ExprNode::Ternary(op, a, b, c) => arena.push_ternary(*op, m(*a), m(*b), m(*c)),
-        ExprNode::Nary(op, ..) => {
-            let children: Vec<ExprId> = arena.children(source).collect();
-            let mapped: Vec<ExprId> = children.into_iter().map(&m).collect();
-            arena.push_nary(*op, &mapped)
+        (ExprData::Buffer(b), _) => arena.push_buffer(b),
+        (ExprData::Uniform(u), _) => arena.push_uniform(u),
+        (ExprData::Ref(k), _) => arena.push_ref(k),
+        (ExprData::Apply(k), &[cx, cy]) => arena.push_apply(k, cx, cy),
+        (ExprData::Op(op), &[a]) => arena.push_unary(op, a),
+        (ExprData::Op(op), &[a, b]) => arena.push_binary(op, a, b),
+        (ExprData::Op(op), &[a, b, c]) => arena.push_ternary(op, a, b, c),
+        (ExprData::Op(op), kids @ ([] | [_, _, _, _, ..])) => arena.push_nary(op, kids),
+        (ExprData::Reduce(header), &[body, ref values @ ..]) => {
+            let (lo, hi) = header.attach(values.iter().copied());
+            arena.push_reduce(header.fold(), lo, hi, body)
         }
-        ExprNode::Reduce { fold, lo, hi, body } => {
-            arena.push_reduce(*fold, lo.map(m), hi.map(m), m(*body))
-        }
+        (data, kids) => panic!(
+            "copy_node: {data:?} has {} children, which no node of its kind has",
+            kids.len()
+        ),
     }
 }
 
 // ──────────────────────────────── Ref expansion ──────────────────────────────
 
-/// Replace every [`ExprNode::Ref`] reachable from `root` with its referent,
+/// Replace every [`ExprData::Ref`] reachable from `root` with its referent,
 /// spliced in, returning the (possibly new) root in the same arena.
 ///
 /// This is [`link`] with every body the [`KernelStore`](crate::store::KernelStore)'s,
@@ -296,26 +304,26 @@ pub fn open_calls(
     mut site: impl FnMut(crate::KernelKey, [ExprId; 2], ExprId),
 ) -> ExprId {
     let mut bodies = BTreeMap::new();
-    rebuild_arena(arena, root, |a, n, m| {
-        let key = match *n {
-            ExprNode::Apply(key, ..) | ExprNode::Ref(key) => key,
+    rebuild_arena(arena, root, |a, data, kids| {
+        let key = match data {
+            ExprData::Apply(key) | ExprData::Ref(key) => key,
             _ => return None,
         };
         let body = *bodies.entry(key).or_insert_with(|| {
             let k = crate::KernelStore::resolve(key).expect("unresolved call");
             a.splice_term(k.term())
         });
-        let ExprNode::Apply(_, x, y) = *n else {
+        let (ExprData::Apply(_), &[x, y]) = (data, kids) else {
             return Some(body);
         };
-        let args = [m(x), m(y)];
+        let args = [x, y];
         let expanded = a.warp(body, args);
         site(key, args, expanded);
         Some(expanded)
     })
 }
 
-/// Replace every [`ExprNode::Ref`] reachable from `root` whose key `bodies`
+/// Replace every [`ExprData::Ref`] reachable from `root` whose key `bodies`
 /// holds with that body, spliced in, returning the (possibly new) root in
 /// the same arena. A key `bodies` does not hold stays a reference.
 ///
@@ -351,9 +359,9 @@ pub fn link(
 /// Which names a linker walk resolves.
 #[derive(Clone, Copy)]
 enum Names {
-    /// Every [`ExprNode::Ref`] and [`ExprNode::Apply`].
+    /// Every [`ExprData::Ref`] and [`ExprData::Apply`].
     All,
-    /// Only an [`ExprNode::Apply`]: a bare `Ref` stays a name — and, in the
+    /// Only an [`ExprData::Apply`]: a bare `Ref` stays a name — and, in the
     /// runtime tier, a unit.
     Applied,
 }
@@ -375,26 +383,25 @@ fn link_with<'b>(
     mut referent: impl FnMut(crate::key::KernelKey) -> Option<(Cow<'b, ExprArena>, ExprId)>,
 ) -> ExprId {
     let mut spliced: BTreeMap<crate::key::KernelKey, Option<ExprId>> = BTreeMap::new();
-    rebuild_arena(arena, root, |arena, node, m| {
+    rebuild_arena(arena, root, |arena, data, kids| {
         let mut body_of = |arena: &mut ExprArena, key: crate::key::KernelKey| {
             *spliced.entry(key).or_insert_with(|| {
                 referent(key).map(|(body, body_root)| arena.splice(&body, body_root))
             })
         };
-        match (node, names) {
-            (ExprNode::Ref(key), Names::All) => body_of(arena, *key),
-            (ExprNode::Apply(key, cx, cy), _) => body_of(arena, *key).map(|body| {
-                arena
-                    .substitute_vars_with(body, &[(Axis::X.var(), m(*cx)), (Axis::Y.var(), m(*cy))])
+        match ((data, kids), names) {
+            ((ExprData::Ref(key), _), Names::All) => body_of(arena, key),
+            ((ExprData::Apply(key), &[cx, cy]), _) => body_of(arena, key).map(|body| {
+                arena.substitute_vars_with(body, &[(Axis::X.var(), cx), (Axis::Y.var(), cy)])
             }),
             _ => None,
         }
     })
 }
 
-/// Replace every [`ExprNode::Apply`] reachable from `root` with its referent
+/// Replace every [`ExprData::Apply`] reachable from `root` with its referent
 /// at the warp — [`expand_refs`] for the names that are read at warped
-/// coordinates, leaving a bare [`ExprNode::Ref`] a name.
+/// coordinates, leaving a bare [`ExprData::Ref`] a name.
 ///
 /// The "expand" lowering of `Apply`
 /// (docs/language/2026-09-09-composition-is-linking.md §8), and the only one
@@ -463,12 +470,10 @@ pub fn expand_refs_owned(arena: &ExprArena, root: ExprId) -> (ExprArena, ExprId)
 /// arithmetic subgraph, returning the (possibly new) root in the same arena.
 /// Non-transcendental nodes are copied unchanged (see [`rebuild_arena`]).
 pub fn expand_transcendentals(arena: &mut ExprArena, root: ExprId) -> ExprId {
-    rebuild_arena(arena, root, |arena, node, m| match node {
-        ExprNode::Unary(op, a) if is_transcendental_unary(*op) => {
-            Some(expand_unary(arena, *op, m(*a)))
-        }
-        ExprNode::Binary(op, a, b) if is_transcendental_binary(*op) => {
-            Some(expand_binary(arena, *op, m(*a), m(*b)))
+    rebuild_arena(arena, root, |arena, data, kids| match (data, kids) {
+        (ExprData::Op(op), &[a]) if is_transcendental_unary(op) => Some(expand_unary(arena, op, a)),
+        (ExprData::Op(op), &[a, b]) if is_transcendental_binary(op) => {
+            Some(expand_binary(arena, op, a, b))
         }
         _ => None,
     })
@@ -487,9 +492,9 @@ pub(crate) fn expand_transcendentals_owned(arena: &ExprArena, root: ExprId) -> (
     // re-order / re-dedup nodes), which would perturb register allocation for
     // transcendental-free kernels; skipping it keeps lowering a true no-op for
     // them.
-    if !arena.nodes().any(|(_, n)| match n {
-        ExprNode::Unary(op, _) => is_transcendental_unary(op),
-        ExprNode::Binary(op, _, _) => is_transcendental_binary(op),
+    if !arena.dag().iter().any(|n| match (*n, n.child_count()) {
+        (ExprData::Op(op), 1) => is_transcendental_unary(op),
+        (ExprData::Op(op), 2) => is_transcendental_binary(op),
         _ => false,
     }) {
         return (arena.clone(), root);
@@ -511,10 +516,8 @@ pub(crate) fn expand_transcendentals_owned(arena: &ExprArena, root: ExprId) -> (
 /// (`Floor`, `Clamp`, `Mul`, `Add`) plus the single `RawGather` primitive.
 /// This is the analogue of [`expand_transcendentals`] for memory reads.
 pub fn expand_gather(arena: &mut ExprArena, root: ExprId) -> ExprId {
-    rebuild_arena(arena, root, |arena, node, m| match node {
-        ExprNode::Ternary(OpKind::Gather, buf, x, y) => {
-            Some(lower_gather(arena, m(*buf), m(*x), m(*y)))
-        }
+    rebuild_arena(arena, root, |arena, data, kids| match (data, kids) {
+        (ExprData::Op(OpKind::Gather), &[buf, x, y]) => Some(lower_gather(arena, buf, x, y)),
         _ => None,
     })
 }
@@ -524,8 +527,9 @@ pub fn expand_gather(arena: &mut ExprArena, root: ExprId) -> ExprId {
 #[must_use]
 pub(crate) fn expand_gather_owned(arena: &ExprArena, root: ExprId) -> (ExprArena, ExprId) {
     if !arena
-        .nodes()
-        .any(|(_, n)| matches!(n, ExprNode::Ternary(OpKind::Gather, _, _, _)))
+        .dag()
+        .iter()
+        .any(|n| matches!((*n, n.child_count()), (ExprData::Op(OpKind::Gather), 3)))
     {
         return (arena.clone(), root);
     }
@@ -540,8 +544,8 @@ pub(crate) fn expand_gather_owned(arena: &ExprArena, root: ExprId) -> (ExprArena
 /// Produces `RawGather(buf, clamp(floor(y),0,h-1) * width + clamp(floor(x),0,w-1))`,
 /// matching `DiscreteManifold::eval`.
 fn lower_gather(arena: &mut ExprArena, buf: ExprId, x: ExprId, y: ExprId) -> ExprId {
-    let decl = match arena.node(buf) {
-        ExprNode::Buffer(id) => *arena.buffer_decl(id),
+    let decl = match *arena.at(buf) {
+        ExprData::Buffer(id) => *arena.buffer_decl(id),
         other => panic!("lower_gather: first child must be a Buffer leaf, got {other:?}"),
     };
 
@@ -589,20 +593,20 @@ fn lower_gather(arena: &mut ExprArena, buf: ExprId, x: ExprId, y: ExprId) -> Exp
 /// reductions, and a bound-memory read whose *index* moves with the variable)
 /// rather than silently miscompiling.
 pub fn lower_dwrt(arena: &mut ExprArena, root: ExprId) -> Result<ExprId, &'static str> {
-    try_rebuild_arena(arena, root, |arena, node, m| match node {
-        ExprNode::Binary(OpKind::Dwrt, expr, var) => {
-            let var_idx = match arena.node(m(*var)) {
-                ExprNode::Const(Lit::Real(v)) => v as u8,
+    try_rebuild_arena(arena, root, |arena, data, kids| match (data, kids) {
+        (ExprData::Op(OpKind::Dwrt), &[expr, var]) => {
+            let var_idx = match *arena.at(var) {
+                ExprData::Const(Lit::Real(v)) => v as u8,
                 _ => return Err("lower_dwrt: Dwrt's variable operand must be a real Const"),
             };
-            differentiate(arena, m(*expr), var_idx).map(Some)
+            differentiate(arena, expr, var_idx).map(Some)
         }
         // `push_nary` is the one builder that does not check arity, so it is
         // the one way left to build a `Dwrt` whose child count is not two —
         // viewed, by that count, as a `Unary`, a `Ternary` or a `Nary`.
-        ExprNode::Unary(OpKind::Dwrt, _)
-        | ExprNode::Ternary(OpKind::Dwrt, ..)
-        | ExprNode::Nary(OpKind::Dwrt, _) => {
+        (ExprData::Op(OpKind::Dwrt), &[_])
+        | (ExprData::Op(OpKind::Dwrt), &[_, _, _])
+        | (ExprData::Op(OpKind::Dwrt), [] | [_, _, _, _, ..]) => {
             Err("lower_dwrt: malformed Dwrt node (must be Binary(expr, var))")
         }
         _ => Ok(None),
@@ -626,15 +630,10 @@ pub fn lower_dwrt_owned(
 /// Whether a `Dwrt`, well-formed or not, is anywhere in `arena` — the test
 /// every `Dwrt` fast path here makes.
 fn holds_dwrt(arena: &ExprArena) -> bool {
-    arena.nodes().any(|(_, n)| {
-        matches!(
-            n,
-            ExprNode::Unary(OpKind::Dwrt, _)
-                | ExprNode::Binary(OpKind::Dwrt, _, _)
-                | ExprNode::Ternary(OpKind::Dwrt, ..)
-                | ExprNode::Nary(OpKind::Dwrt, _)
-        )
-    })
+    arena
+        .dag()
+        .iter()
+        .any(|n| matches!(*n, ExprData::Op(OpKind::Dwrt)))
 }
 
 /// Build `∂(expr)/∂(Var(var))` as new nodes in `arena`, sharing the primal
@@ -662,7 +661,7 @@ fn differentiate(arena: &mut ExprArena, expr: ExprId, var: u8) -> Result<ExprId,
         if !marked.insert(id) {
             continue;
         }
-        push_deriv_children(&arena.node(id), &mut stack);
+        push_deriv_children(arena, id, &mut stack);
     }
 
     // A tabulation is the one rule that asks about *dependence* rather than
@@ -674,13 +673,14 @@ fn differentiate(arena: &mut ExprArena, expr: ExprId, var: u8) -> Result<ExprId,
     // Computed *before* pass 2 appends: every node `diff_node` asks about is
     // primal and so predates this point.
     let reads_memory = marked.iter().any(|id| {
+        let n = arena.at(*id);
         matches!(
-            arena.node(*id),
-            ExprNode::Ternary(OpKind::Gather, _, _, _) | ExprNode::Binary(OpKind::RawGather, _, _)
+            (*n, n.child_count()),
+            (ExprData::Op(OpKind::Gather), 3) | (ExprData::Op(OpKind::RawGather), 2)
         )
     });
-    let table = reads_memory.then(|| crate::variance::compute_arena_variance(arena));
-    let variance = table.as_deref().unwrap_or(&[]);
+    let table = reads_memory.then(|| crate::variance::table(arena.dag()));
+    let variance = table.as_ref();
 
     // Pass 2: bottom-up compute in topological (id) order — the set iterates
     // ascending, and the arena is append-only, so children precede parents.
@@ -706,9 +706,9 @@ fn differentiate(arena: &mut ExprArena, expr: ExprId, var: u8) -> Result<ExprId,
 struct Rules<'a> {
     var: u8,
     memo: &'a BTreeMap<ExprId, ExprId>,
-    /// Variance for every primal node, or empty when no tabulation is
+    /// Variance for every primal node, or `None` when no tabulation is
     /// reachable and the question is never asked.
-    variance: &'a [Variance],
+    variance: Option<&'a SideTable<Variance>>,
 }
 
 impl Rules<'_> {
@@ -721,12 +721,12 @@ impl Rules<'_> {
     /// needs the code the tabulation replaced, and a bound buffer does not
     /// carry it (docs/archive/plans/2026-09-09-the-graph-differentiates.md §3).
     fn tabulation(&self, arena: &mut ExprArena, index: &[ExprId]) -> Result<ExprId, &'static str> {
-        let moves = index.iter().any(|id| {
-            !self
-                .variance
-                .get(id.0 as usize)
-                .is_some_and(|v| v.is_invariant_in(self.var))
-        });
+        let variance = self
+            .variance
+            .expect("lower_dwrt: a tabulation is reached only where its variance was computed");
+        let moves = index
+            .iter()
+            .any(|&id| !variance[arena.at(id)].is_invariant_in(self.var));
         match moves {
             true => Err("lower_dwrt: cannot differentiate a bound-memory read"),
             false => Ok(arena.push_const(0.0)),
@@ -738,24 +738,28 @@ impl Rules<'_> {
 /// lockstep with [`diff_node`]: a child pushed here is differentiated eagerly;
 /// a child omitted here must not be read from the memo there. Ops with no
 /// rule push nothing — [`diff_node`] raises the error for the node itself.
-fn push_deriv_children(node: &ExprNode, stack: &mut Vec<ExprId>) {
-    match *node {
-        ExprNode::Var(_)
-        | ExprNode::Placeholder(_)
-        | ExprNode::Const(_)
-        | ExprNode::Param(_)
-        | ExprNode::Buffer(_)
-        | ExprNode::Uniform(_)
-        | ExprNode::Ref(_)
-        | ExprNode::Apply(..) => {}
-        ExprNode::Unary(op, a) => match op {
+fn push_deriv_children(arena: &ExprArena, id: ExprId, stack: &mut Vec<ExprId>) {
+    let n = arena.at(id);
+    match (*n, &*n.kids()) {
+        (
+            ExprData::Var(_)
+            | ExprData::Placeholder(_)
+            | ExprData::Const(_)
+            | ExprData::Param(_)
+            | ExprData::Buffer(_)
+            | ExprData::Uniform(_)
+            | ExprData::Ref(_)
+            | ExprData::Apply(_),
+            _,
+        ) => {}
+        (ExprData::Op(op), &[a]) => match op {
             // d = 0 without touching the operand.
             OpKind::Floor | OpKind::Ceil | OpKind::Round => {}
             // No rule: the error surfaces at the node, not its children.
             OpKind::TruncToInt | OpKind::IntToFloat | OpKind::Bits | OpKind::Float => {}
-            _ => stack.push(a),
+            _ => stack.push(arena.id_of(a)),
         },
-        ExprNode::Binary(op, a, b) => match op {
+        (ExprData::Op(op), &[a, b]) => match op {
             OpKind::Add
             | OpKind::Sub
             | OpKind::Mul
@@ -764,50 +768,59 @@ fn push_deriv_children(node: &ExprNode, stack: &mut Vec<ExprId>) {
             | OpKind::Max
             | OpKind::Atan2
             | OpKind::Pow => {
-                stack.push(a);
-                stack.push(b);
+                stack.push(arena.id_of(a));
+                stack.push(arena.id_of(b));
             }
             // Masks: d = 0 without touching the operands.
             OpKind::Lt | OpKind::Le | OpKind::Gt | OpKind::Ge | OpKind::Eq | OpKind::Ne => {}
             _ => {}
         },
-        ExprNode::Ternary(op, a, b, c) => match op {
+        (ExprData::Op(op), &[a, b, c]) => match op {
             OpKind::MulAdd => {
-                stack.push(a);
-                stack.push(b);
-                stack.push(c);
+                stack.push(arena.id_of(a));
+                stack.push(arena.id_of(b));
+                stack.push(arena.id_of(c));
             }
             // The mask is never differentiated.
             OpKind::If => {
-                stack.push(b);
-                stack.push(c);
+                stack.push(arena.id_of(b));
+                stack.push(arena.id_of(c));
             }
             _ => {}
         },
-        ExprNode::Nary(_, _) => {}
+        (ExprData::Op(_), [] | [_, _, _, _, ..]) => {}
         // No rule: `diff_node` raises the error for the fold itself.
-        ExprNode::Reduce { .. } => {}
+        (ExprData::Reduce(_), _) => {}
     }
 }
 
 fn diff_node(arena: &mut ExprArena, id: ExprId, rules: &Rules) -> Result<ExprId, &'static str> {
     let Rules { var, memo, .. } = *rules;
-    match arena.node(id).clone() {
-        ExprNode::Var(i) => Ok(arena.push_const(if i == var { 1.0 } else { 0.0 })),
-        ExprNode::Placeholder(_) => Err("lower_dwrt: an open fold index has no derivative"),
+    // Read whole before any rule pushes: a `Node` borrows the arena.
+    let (data, kids): (ExprData, Vec<ExprId>) = {
+        let n = arena.at(id);
+        (*n, n.children().map(|c| arena.id_of(c)).collect())
+    };
+    match (data, &kids[..]) {
+        (ExprData::Var(i), _) => Ok(arena.push_const(if i == var { 1.0 } else { 0.0 })),
+        (ExprData::Placeholder(_), _) => Err("lower_dwrt: an open fold index has no derivative"),
         // Constants, scalar params (baked before evaluation) and uniforms
         // (invariant across the lattice) are coordinate-independent.
-        ExprNode::Const(_) | ExprNode::Param(_) | ExprNode::Uniform(_) => Ok(arena.push_const(0.0)),
-        ExprNode::Buffer(_) => Err("lower_dwrt: cannot differentiate a bound-memory read"),
+        (ExprData::Const(_) | ExprData::Param(_) | ExprData::Uniform(_), _) => {
+            Ok(arena.push_const(0.0))
+        }
+        (ExprData::Buffer(_), _) => Err("lower_dwrt: cannot differentiate a bound-memory read"),
         // You cannot differentiate a name. Give the reference a resolvable
         // referent — `expand_refs`, which every pipeline runs before this —
         // and you differentiate the referent instead.
-        ExprNode::Ref(_) => Err("lower_dwrt: cannot differentiate a Ref; run expand_refs first"),
-        ExprNode::Apply(..) => {
+        (ExprData::Ref(_), _) => {
+            Err("lower_dwrt: cannot differentiate a Ref; run expand_refs first")
+        }
+        (ExprData::Apply(_), _) => {
             Err("lower_dwrt: cannot differentiate an Apply; run expand_refs first")
         }
 
-        ExprNode::Unary(op, a) => {
+        (ExprData::Op(op), &[a]) => {
             // Step functions and int-domain ops never mark their operand in
             // pass 1, so the memo read must stay behind the match.
             match op {
@@ -917,7 +930,7 @@ fn diff_node(arena: &mut ExprArena, id: ExprId, rules: &Rules) -> Result<ExprId,
             }
         }
 
-        ExprNode::Binary(op, a, b) => match op {
+        (ExprData::Op(op), &[a, b]) => match op {
             OpKind::Add => {
                 let da = dchild(memo, a);
                 let db = dchild(memo, b);
@@ -1005,7 +1018,7 @@ fn diff_node(arena: &mut ExprArena, id: ExprId, rules: &Rules) -> Result<ExprId,
             _ => Err("lower_dwrt: no derivative rule for this binary op"),
         },
 
-        ExprNode::Ternary(op, a, b, c) => match op {
+        (ExprData::Op(op), &[a, b, c]) => match op {
             // d(a·b + c) = a'·b + a·b' + c'.
             OpKind::MulAdd => {
                 let da = dchild(memo, a);
@@ -1026,13 +1039,15 @@ fn diff_node(arena: &mut ExprArena, id: ExprId, rules: &Rules) -> Result<ExprId,
             _ => Err("lower_dwrt: no derivative rule for this ternary op"),
         },
 
-        ExprNode::Nary(_, _) => Err("lower_dwrt: cannot differentiate an Nary op (Tuple)"),
+        (ExprData::Op(_), [] | [_, _, _, _, ..]) => {
+            Err("lower_dwrt: cannot differentiate an Nary op (Tuple)")
+        }
         // Linearity — `d(⊕_k f) = ⊕_k d(f)` — holds for `Σ` and for nothing
         // else in the monoid set: `Π` needs the product rule, and `min`/`max`
         // are selections, not sums. The rule is not written here because
         // this lowering is a *fallback*; the place for it is the rule set,
         // where the e-graph can also decline it.
-        ExprNode::Reduce { .. } => Err("lower_dwrt: no derivative rule for a bounded fold"),
+        (ExprData::Reduce(_), _) => Err("lower_dwrt: no derivative rule for a bounded fold"),
     }
 }
 
@@ -1054,11 +1069,11 @@ fn sqrt_one_minus_sq(arena: &mut ExprArena, u: ExprId) -> ExprId {
 }
 
 fn is_const_zero(arena: &ExprArena, id: ExprId) -> bool {
-    matches!(arena.node(id), ExprNode::Const(Lit::Real(v)) if v == 0.0)
+    matches!(*arena.at(id), ExprData::Const(Lit::Real(v)) if v == 0.0)
 }
 
 fn is_const_one(arena: &ExprArena, id: ExprId) -> bool {
-    matches!(arena.node(id), ExprNode::Const(Lit::Real(v)) if v == 1.0)
+    matches!(*arena.at(id), ExprData::Const(Lit::Real(v)) if v == 1.0)
 }
 
 // Peephole constructors for derivative arithmetic. Most leaf derivatives are
@@ -1636,7 +1651,11 @@ mod dwrt_tests {
         let root = a.push_binary(OpKind::Dwrt, e, v0);
         let (out, out_root) = lower_dwrt_owned(&a, root).expect("lower_dwrt");
         assert!(out.len() > a.len());
-        assert!((out_root.0 as usize) < out.len());
+        assert_eq!(
+            out.id_of(out.at(out_root)),
+            out_root,
+            "the root is a node of the output"
+        );
     }
 
     #[test]
@@ -1674,13 +1693,13 @@ mod dwrt_tests {
             Bound::Lit(4),
             body,
         );
-        let ExprNode::Reduce { .. } = a.node(red) else {
+        let ExprData::Reduce(_) = *a.at(red) else {
             panic!("expected a range fold");
         };
-        assert_eq!(a.known_range(red).expect(KNOWN_RANGE).len(), 4);
+        assert_eq!(a.at(red).known_range().expect(KNOWN_RANGE).len(), 4);
         // The trip count is not reachable from the node's children, so no
         // rewrite can substitute anything for it.
-        assert_eq!(a.children(red).count(), 1);
+        assert_eq!(a.at(red).children().count(), 1);
     }
 
     /// A bound that is a value *is* a child, after the body: the term a rewrite
@@ -1698,8 +1717,8 @@ mod dwrt_tests {
             Bound::Value(count),
             body,
         );
-        assert_eq!(a.children(red).collect::<Vec<_>>(), [body, count]);
-        assert_eq!(a.known_range(red), None);
+        assert_eq!(&*a.at(red).kids(), &[a.at(body), a.at(count)]);
+        assert_eq!(a.at(red).known_range(), None);
     }
 
     /// `is_err()` alone can't tell a specific "no rule for this op" message
@@ -1841,9 +1860,9 @@ mod dwrt_tests {
         let (lowered, lroot) =
             lower_dwrt_owned(&a, root).expect("a binder-indexed read is a constant");
         assert!(
-            matches!(lowered.node(lroot), ExprNode::Const(Lit::Real(v)) if v == 0.0),
+            matches!(*lowered.at(lroot), ExprData::Const(Lit::Real(v)) if v == 0.0),
             "expected Const(0.0), got {:?}",
-            lowered.node(lroot)
+            *lowered.at(lroot)
         );
 
         // The same read, one pass later: `RawGather` over the lowered address,
@@ -1855,9 +1874,9 @@ mod dwrt_tests {
         let (lowered, lroot) =
             lower_dwrt_owned(&a, root).expect("a binder-indexed read is a constant");
         assert!(
-            matches!(lowered.node(lroot), ExprNode::Const(Lit::Real(v)) if v == 0.0),
+            matches!(*lowered.at(lroot), ExprData::Const(Lit::Real(v)) if v == 0.0),
             "expected Const(0.0), got {:?}",
-            lowered.node(lroot)
+            *lowered.at(lroot)
         );
 
         // Indexed by X: the address moves, and there is no rule for that.
@@ -1877,43 +1896,42 @@ mod dwrt_tests {
         let (lowered, lroot) =
             lower_dwrt_owned(&a, root).expect("an X-indexed read is constant in Y");
         assert!(
-            matches!(lowered.node(lroot), ExprNode::Const(Lit::Real(v)) if v == 0.0),
+            matches!(*lowered.at(lroot), ExprData::Const(Lit::Real(v)) if v == 0.0),
             "expected Const(0.0), got {:?}",
-            lowered.node(lroot)
+            *lowered.at(lroot)
         );
     }
 
     #[test]
-    fn rebuild_copies_nary_children_slice_correctly() {
-        // `copy_node`'s Nary arm reads `arena.children(source)` — a second
-        // Nary node makes the first's internal slab offset nonzero, which is
-        // what would expose an off-by-one in that slice if one existed. Four
-        // children each: a node's view is read off its child count, and only
-        // a count past three is a `Nary`.
+    fn rebuild_copies_variadic_children_in_order() {
+        // `copy_node`'s variadic arm copies its remapped children, in order,
+        // with a second four-child node before it in the arena so that its
+        // edges do not start at the arena's first.
         let mut a = ExprArena::new();
         let p = a.push_var(0);
-        let _throwaway = a.push_nary(OpKind::Tuple, &[p, p, p, p]); // start=0, len=4
+        let _throwaway = a.push_nary(OpKind::Tuple, &[p, p, p, p]);
 
         let x = a.push_var(0);
         let y = a.push_var(1);
         let i = a.push_var(4);
         let j = a.push_var(5);
-        let root = a.push_nary(OpKind::Tuple, &[x, y, i, j]); // start=4, len=4
+        let root = a.push_nary(OpKind::Tuple, &[x, y, i, j]);
 
         // Any rebuild pass runs every reachable node through `copy_node` for
         // its non-matching arms; `expand_transcendentals` is the simplest
         // public one and this arena has nothing for it to actually lower.
         let new_root = expand_transcendentals(&mut a, root);
+        let tuple = a.at(new_root);
         assert!(
-            matches!(a.node(new_root), ExprNode::Nary(OpKind::Tuple, ..)),
+            matches!(*tuple, ExprData::Op(OpKind::Tuple)),
             "expected a rebuilt Tuple, got {:?}",
-            a.node(new_root)
+            *tuple
         );
-        let children: Vec<ExprId> = a.children(new_root).collect();
+        let children = tuple.kids();
         assert_eq!(children.len(), 4, "wrong slice length");
         for (child, expected_var) in children.iter().zip([0u8, 1, 4, 5]) {
             assert!(
-                matches!(a.node(*child), ExprNode::Var(v) if v == expected_var),
+                matches!(**child, ExprData::Var(v) if v == expected_var),
                 "child {child:?} should be Var({expected_var})"
             );
         }
@@ -2092,19 +2110,23 @@ mod ref_expansion_tests {
         let root = linked.splice_term(program.term());
         let root = link(&mut linked, root, &bodies);
 
-        let ExprNode::Binary(OpKind::Add, product, rest) = linked.node(root) else {
+        let sum = linked.at(root);
+        let (ExprData::Op(OpKind::Add), &[product, rest]) = (*sum, &*sum.kids()) else {
             panic!("expected a sum, got {}", linked.display(root));
         };
-        assert_eq!(linked.node(rest), ExprNode::Ref(key_of(&unlinked)));
-        let ExprNode::Binary(OpKind::Mul, a, b) = linked.node(product) else {
-            panic!("expected a product, got {}", linked.display(product));
+        assert_eq!(*rest, ExprData::Ref(key_of(&unlinked)));
+        let (ExprData::Op(OpKind::Mul), &[a, b]) = (*product, &*product.kids()) else {
+            panic!(
+                "expected a product, got {}",
+                linked.display(linked.id_of(product))
+            );
         };
         assert_eq!(a, b, "one name is one node, however often it is read");
-        let ExprNode::Binary(OpKind::Add, x, c) = linked.node(a) else {
-            panic!("expected X + 7, got {}", linked.display(a));
+        let (ExprData::Op(OpKind::Add), &[x, c]) = (*a, &*a.kids()) else {
+            panic!("expected X + 7, got {}", linked.display(linked.id_of(a)));
         };
-        assert_eq!(linked.node(x), ExprNode::Var(0));
-        assert_eq!(linked.node(c), ExprNode::Const(Lit::Real(7.0)));
+        assert_eq!(*x, ExprData::Var(0));
+        assert_eq!(*c, ExprData::Const(Lit::Real(7.0)));
     }
 
     /// `lower_dwrt` on its own refuses a reference rather than inventing a

@@ -215,26 +215,24 @@ fn legalize_keeps_a_bare_reduce_and_its_size_does_not_track_the_extent() {
         // Legalized for a lattice, as a compile does. The lattice's loops are
         // the backend's, not the arena's, so every `Reduce` left is the
         // kernel's own.
-        let (legalized, new_root) = pixelflow_codegen::legalize_term(
-            kernel.term(),
-            pixelflow_ir::LatticeShape::new([1, 1]),
-        )
-        .expect("legalize");
+        let (legalized, new_root) =
+            pixelflow_codegen::legalize(kernel.term(), pixelflow_ir::LatticeShape::new([1, 1]))
+                .expect("legalize");
         let after = legalized.len();
         // From the root, not over every node: each rewrite appends and leaves
         // what it replaced behind, so the raw array still holds the pre-pass
         // `Reduce` as garbage. Reachability is the question being asked.
-        let mut seen = vec![false; legalized.len()];
-        let mut stack = vec![new_root];
+        let mut seen = legalized.dag().side_table(false);
+        let mut stack = vec![legalized.at(new_root)];
         let mut reduces = 0usize;
-        while let Some(id) = stack.pop() {
-            if std::mem::replace(&mut seen[id.0 as usize], true) {
+        while let Some(n) = stack.pop() {
+            if std::mem::replace(&mut seen[n], true) {
                 continue;
             }
-            if let pixelflow_ir::arena::ExprNode::Reduce { .. } = legalized.node(id) {
+            if let pixelflow_ir::ExprData::Reduce(_) = *n {
                 reduces += 1;
             }
-            stack.extend(legalized.children(id));
+            stack.extend(n.children());
         }
         (before, after, reduces)
     };

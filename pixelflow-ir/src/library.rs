@@ -184,8 +184,19 @@ pub fn derivative<T: Terms>(terms: &mut T, e: T::Term, axis: Axis) -> T::Term {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arena::ExprNode;
+    use crate::expr::ExprData;
     use crate::lit::Lit;
+    use alloc::vec::Vec;
+
+    /// The children of the node at `id`, which must apply `op` to exactly
+    /// `N` of them.
+    fn operands<const N: usize>(a: &ExprArena, id: ExprId, op: OpKind) -> [ExprId; N] {
+        let n = a.at(id);
+        assert_eq!(*n, ExprData::Op(op), "{op:?}, got {}", a.display(id));
+        let kids: Vec<ExprId> = n.children().map(|c| a.id_of(c)).collect();
+        kids.try_into()
+            .unwrap_or_else(|kids: Vec<ExprId>| panic!("{op:?} over {} operands", kids.len()))
+    }
 
     /// Each composite is the nodes its doc says, over an arena.
     #[test]
@@ -194,29 +205,21 @@ mod tests {
         let (x, y) = (a.push_var(Axis::X.var()), a.push_var(Axis::Y.var()));
 
         let f = fract(&mut a, x);
-        let ExprNode::Binary(OpKind::Sub, minuend, floor) = a.node(f) else {
-            panic!("x − ⌊x⌋, got {}", a.display(f));
-        };
+        let [minuend, floor] = operands(&a, f, OpKind::Sub);
         assert_eq!(minuend, x);
-        assert_eq!(a.node(floor), ExprNode::Unary(OpKind::Floor, x));
+        assert_eq!(operands(&a, floor, OpKind::Floor), [x]);
 
         let h = hypot(&mut a, [x, y]);
-        let ExprNode::Unary(OpKind::Sqrt, sum) = a.node(h) else {
-            panic!("√(x² + y²), got {}", a.display(h));
-        };
-        let ExprNode::Binary(OpKind::Add, xx, yy) = a.node(sum) else {
-            panic!("x² + y², got {}", a.display(sum));
-        };
-        assert_eq!(a.node(xx), ExprNode::Binary(OpKind::Mul, x, x));
-        assert_eq!(a.node(yy), ExprNode::Binary(OpKind::Mul, y, y));
+        let [sum] = operands(&a, h, OpKind::Sqrt);
+        let [xx, yy] = operands(&a, sum, OpKind::Add);
+        assert_eq!(operands(&a, xx, OpKind::Mul), [x, x]);
+        assert_eq!(operands(&a, yy, OpKind::Mul), [y, y]);
 
         let (lo, hi) = (a.push_const(0.0), a.push_const(1.0));
         let c = clamp(&mut a, x, [lo, hi]);
-        let ExprNode::Binary(OpKind::Min, floored, upper) = a.node(c) else {
-            panic!("min(max(x, lo), hi), got {}", a.display(c));
-        };
+        let [floored, upper] = operands(&a, c, OpKind::Min);
         assert_eq!(upper, hi);
-        assert_eq!(a.node(floored), ExprNode::Binary(OpKind::Max, x, lo));
+        assert_eq!(operands(&a, floored, OpKind::Max), [x, lo]);
     }
 
     /// A derivative's axis is its `Var` index as a `Const`, the encoding
@@ -227,16 +230,14 @@ mod tests {
         let (x, y) = (a.push_var(Axis::X.var()), a.push_var(Axis::Y.var()));
         let xy = a.push_binary(OpKind::Mul, x, y);
         let d = derivative(&mut a, xy, Axis::Y);
-        let ExprNode::Binary(OpKind::Dwrt, e, axis) = a.node(d) else {
-            panic!("Dwrt(e, axis), got {}", a.display(d));
-        };
+        let [e, axis] = operands(&a, d, OpKind::Dwrt);
         assert_eq!(e, xy);
-        assert_eq!(a.node(axis), ExprNode::Const(Lit::Real(1.0)));
+        assert_eq!(*a.at(axis), ExprData::Const(Lit::Real(1.0)));
         let lowered = crate::passes::lower_dwrt(&mut a, d).expect("lowers");
-        let mut stack = alloc::vec![lowered];
-        while let Some(id) = stack.pop() {
-            assert_ne!(a.kind(id), OpKind::Dwrt, "{}", a.display(lowered));
-            stack.extend(a.children(id));
+        let mut stack = alloc::vec![a.at(lowered)];
+        while let Some(n) = stack.pop() {
+            assert_ne!(n.kind(), OpKind::Dwrt, "{}", a.display(lowered));
+            stack.extend(n.children());
         }
     }
 }

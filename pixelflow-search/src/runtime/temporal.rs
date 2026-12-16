@@ -7,7 +7,7 @@ use crate::egraph::{
     and_or::Problem,
     extract::{Pricing, extract_dag_over},
 };
-use pixelflow_ir::{ExprArena, ExprId, ExprNode, LatticeShape, OpKind, arena::UniformIdentity};
+use pixelflow_ir::{ExprArena, ExprData, ExprId, LatticeShape, OpKind, arena::UniformIdentity};
 
 /// Bounded support lattice. One key may feed arbitrarily many operations.
 /// A join of different keys no longer fits the single-binding cache.
@@ -121,7 +121,7 @@ pub fn extract(
             shape,
         },
     );
-    let (a, r) = dag.materialize(problem.egraph());
+    let (a, r) = dag.to_arena(problem.egraph());
     #[cfg(feature = "saturation-telemetry")]
     obtained.record(dag.report, &a, r);
     Ok(job.restore_names(&obtained.saturated, &canon, a, r))
@@ -133,23 +133,22 @@ pub fn extract(
 #[must_use]
 pub fn keys(arena: &ExprArena) -> Vec<UniformIdentity> {
     let spatial = pixelflow_ir::variance::table(arena.dag());
-    let mut support = vec![Support::Fixed; arena.len()];
+    let mut support = arena.dag().side_table(Support::Fixed);
     let mut work = std::collections::BTreeMap::new();
-    for (id, node) in arena.nodes() {
-        let fact = match node {
-            ExprNode::Uniform(slot) => Support::One(arena.uniform_decl(slot).id),
-            ExprNode::Buffer(_) | ExprNode::Param(_) | ExprNode::Placeholder(_) => Support::Many,
-            _ => arena
-                .children(id)
-                .fold(Support::Fixed, |s, c| s.join(support[c.0 as usize])),
+    for node in arena.dag().iter() {
+        let fact = match *node {
+            ExprData::Uniform(slot) => Support::One(arena.uniform_decl(slot).id),
+            ExprData::Buffer(_) | ExprData::Param(_) | ExprData::Placeholder(_) => Support::Many,
+            _ => node
+                .children()
+                .fold(Support::Fixed, |s, c| s.join(support[c])),
         };
-        let i = id.0 as usize;
-        support[i] = fact;
+        support[node] = fact;
         if let Support::One(key) = fact
-            && spatial[arena.at(id)].depends_on_x()
-            && spatial[arena.at(id)].depends_on_y()
+            && spatial[node].depends_on_x()
+            && spatial[node].depends_on_y()
         {
-            *work.entry(key).or_insert(0usize) += arena.kind(id).default_cost();
+            *work.entry(key).or_insert(0usize) += node.kind().default_cost();
         }
     }
     let mut keys: Vec<_> = work.into_iter().collect();
@@ -163,8 +162,10 @@ mod tests {
     use pixelflow_ir::{Kernel, Uniform};
 
     fn groups_cosine_and_root(arena: &ExprArena) -> bool {
-        arena.nodes().any(|(_,node)|matches!(node,ExprNode::Binary(OpKind::Add,l,r)
-            if matches!((arena.kind(l),arena.kind(r)),(OpKind::Cos,OpKind::Sqrt)|(OpKind::Sqrt,OpKind::Cos))))
+        arena.dag().iter().any(|n| {
+            matches!((*n, &*n.kids()), (ExprData::Op(OpKind::Add), &[l, r])
+                if matches!((l.kind(), r.kind()), (OpKind::Cos, OpKind::Sqrt) | (OpKind::Sqrt, OpKind::Cos)))
+        })
     }
 
     #[test]

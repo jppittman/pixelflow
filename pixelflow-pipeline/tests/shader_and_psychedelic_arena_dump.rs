@@ -8,21 +8,15 @@
 //!
 //! Use the live kernel definitions. The scalar psychedelic probe sums RGB.
 use pixelflow_graphics::render::psychedelic;
-use pixelflow_ir::arena::ExprNode;
-use pixelflow_ir::{ExprArena, ExprId, Uniform};
+use pixelflow_ir::{ExprArena, ExprData, ExprId, Node, SideTable, Uniform};
 use pixelflow_pipeline::shader_bench::{SHADERTOY_KERNEL_NAMES, named_shadertoy_kernel};
 
 fn dump_arena(arena: &ExprArena, root: ExprId, name: &str, path: &std::path::Path) {
-    use pixelflow_ir::key::canonical;
     use std::fmt::Write as _;
-    let len = arena.len();
-    let mut reachable = vec![false; len];
-    let mut stack = vec![root];
-    while let Some(id) = stack.pop() {
-        if std::mem::replace(&mut reachable[id.0 as usize], true) {
-            continue;
-        }
-        stack.extend(arena.children(id));
+    let dag = arena.dag();
+    let mut reachable = dag.side_table(false);
+    for n in arena.at(root).descendants() {
+        reachable[n] = true;
     }
     let mut out = String::new();
     writeln!(out, "# pixelflow arena dump v1").expect("fmt");
@@ -35,48 +29,48 @@ fn dump_arena(arena: &ExprArena, root: ExprId, name: &str, path: &std::path::Pat
     for decl in arena.uniforms() {
         writeln!(out, "uni {}", decl.default.to_bits()).expect("fmt");
     }
-    let mut dense: Vec<u32> = vec![u32::MAX; len];
+    let mut dense = dag.side_table(u32::MAX);
     let mut next = 0u32;
-    let d = |dense: &[u32], id: ExprId| -> u32 {
-        let v = dense[id.0 as usize];
+    let d = |dense: &SideTable<u32>, n: Node<'_, ExprData>| -> u32 {
+        let v = dense[n];
         assert_ne!(v, u32::MAX, "child dumped before parent");
         v
     };
-    for idx in 0..len {
-        if !reachable[idx] {
+    for n in dag.iter() {
+        if !reachable[n] {
             continue;
         }
-        let id = ExprId(idx as u32);
-        match arena.node(id) {
-            ExprNode::Var(i) => writeln!(out, "V {i}"),
-            ExprNode::Const(v) => writeln!(out, "C {}", v.bits()),
-            ExprNode::Buffer(b) => writeln!(out, "B {}", b.0),
-            ExprNode::Uniform(u) => writeln!(out, "Un {}", u.0),
-            ExprNode::Unary(k, a) => writeln!(out, "U {k:?} {}", d(&dense, a)),
-            ExprNode::Binary(k, a, b) => {
+        let kids = n.kids();
+        match (*n, &*kids) {
+            (ExprData::Var(i), _) => writeln!(out, "V {i}"),
+            (ExprData::Const(v), _) => writeln!(out, "C {}", v.bits()),
+            (ExprData::Buffer(b), _) => writeln!(out, "B {}", b.0),
+            (ExprData::Uniform(u), _) => writeln!(out, "Un {}", u.0),
+            (ExprData::Op(k), &[a]) => writeln!(out, "U {k:?} {}", d(&dense, a)),
+            (ExprData::Op(k), &[a, b]) => {
                 writeln!(out, "Bi {k:?} {} {}", d(&dense, a), d(&dense, b))
             }
-            ExprNode::Ternary(k, a, b, c) => writeln!(
+            (ExprData::Op(k), &[a, b, c]) => writeln!(
                 out,
                 "T {k:?} {} {} {}",
                 d(&dense, a),
                 d(&dense, b),
                 d(&dense, c)
             ),
-            other => panic!("{name}: unsupported node in dump: {other:?}"),
+            (other, _) => panic!("{name}: unsupported node in dump: {other:?}"),
         }
         .expect("fmt");
-        dense[idx] = next;
+        dense[n] = next;
         next += 1;
     }
-    writeln!(out, "root {}", d(&dense, root)).expect("fmt");
+    writeln!(out, "root {}", d(&dense, arena.at(root))).expect("fmt");
     std::fs::write(path, out).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
     let (loaded_name, loaded, loaded_root) = pixelflow_search::arena_corpus::load_arena_dump(path);
     assert_eq!(loaded_name, name);
     // Replay mints fresh uniform identities. Check structure and values in
     // canonical slot order, independent of those process-local identities.
-    let original = canonical(arena, root);
-    let replay = canonical(&loaded, loaded_root);
+    let original = arena.term(root).canonical();
+    let replay = loaded.term(loaded_root).canonical();
     assert_eq!(
         original.key, replay.key,
         "{name}: replay changed the kernel"
@@ -92,18 +86,7 @@ fn dump_arena(arena: &ExprArena, root: ExprId, name: &str, path: &std::path::Pat
 }
 
 fn reachable_count(arena: &ExprArena, root: ExprId) -> usize {
-    let len = arena.len();
-    let mut seen = vec![false; len];
-    let mut stack = vec![root];
-    let mut n = 0;
-    while let Some(id) = stack.pop() {
-        if std::mem::replace(&mut seen[id.0 as usize], true) {
-            continue;
-        }
-        n += 1;
-        stack.extend(arena.children(id));
-    }
-    n
+    arena.at(root).node_count()
 }
 
 #[test]

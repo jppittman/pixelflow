@@ -3,7 +3,7 @@ use super::*;
 use crate::ansi::{AnsiCommand, commands::CsiCommand};
 use pixelflow_codegen::emit::{CompiledKernel, compile};
 use pixelflow_graphics::render::{Frame, Pixel, color::PlatformPixel, packed::packed_kernel};
-use pixelflow_ir::{LatticeShape, OpKind, variance::compute_arena_variance};
+use pixelflow_ir::{LatticeShape, OpKind};
 use pixelflow_search::runtime::tiles::{TilePlan, applications};
 use std::time::Instant;
 
@@ -162,11 +162,11 @@ fn terminal_tile_search() {
             axes,
             cost,
         } = plan;
-        let variance = compute_arena_variance(arena);
+        let variance = pixelflow_ir::variance::table(arena.dag());
         let mut gathers = [0; 3];
-        for (id, _) in arena.nodes() {
-            if arena.kind(id) == OpKind::Gather {
-                let v = variance[id.0 as usize];
+        for node in arena.dag().iter() {
+            if node.kind() == OpKind::Gather {
+                let v = variance[node];
                 gathers[if v.is_const() {
                     0
                 } else if v.is_x_invariant() {
