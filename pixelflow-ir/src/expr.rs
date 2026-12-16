@@ -120,8 +120,6 @@ pub(crate) trait ExprBuilderExt {
     fn push_param(&mut self, param: u8) -> Id;
     fn push_buffer(&mut self, buf: BufferId) -> Id;
     fn push_uniform(&mut self, uni: UniformId) -> Id;
-    fn push_unary(&mut self, op: OpKind, child: Id) -> Id;
-    fn push_binary(&mut self, op: OpKind, a: Id, b: Id) -> Id;
     fn push_nary(&mut self, op: OpKind, children: &[Id]) -> Id;
     fn push_reduce(&mut self, header: FoldHeader, children: &[Id]) -> Id;
     fn push_ref(&mut self, key: KernelKey) -> Id;
@@ -156,16 +154,6 @@ impl ExprBuilderExt for Builder<ExprData> {
     #[inline]
     fn push_uniform(&mut self, uni: UniformId) -> Id {
         self.push_unique(ExprData::Uniform(uni), &[])
-    }
-
-    #[inline]
-    fn push_unary(&mut self, op: OpKind, child: Id) -> Id {
-        self.push_unique(ExprData::Op(op), &[child])
-    }
-
-    #[inline]
-    fn push_binary(&mut self, op: OpKind, a: Id, b: Id) -> Id {
-        self.push_unique(ExprData::Op(op), &[a, b])
     }
 
     #[inline]
@@ -333,20 +321,15 @@ pub(crate) fn close_placeholder(
     table[root].expect("root must have been copied")
 }
 
-// ────────────────────────────────────────── Legacy Arena Bridge ───────────────
+// ───────────────────────────────── Between the two phases ─────────────────────
 
-/// Convert an `ExprArena` and root `ExprId` into a `(Rooted<ExprData>, Environment)`.
-#[must_use]
-pub fn from_arena(
-    arena: &crate::arena::ExprArena,
-    root: crate::arena::ExprId,
-) -> (crate::dag::Rooted<ExprData>, Environment) {
-    from_arena_roots(arena, &[root])
-}
-
-/// Convert an `ExprArena` and slice of root `ExprId`s into a `(Rooted<ExprData>, Environment)`.
-#[must_use]
-pub fn from_arena_roots(
+/// The graph `roots` reach in an open arena, as a finished layout with the
+/// arena's declarations, every one of them, slot for slot: what
+/// [`Kernel::from_parts`](crate::Kernel::from_parts) adopts and a fold is
+/// closed through. Crate-private, with [`arena_of`]: outside this crate a term
+/// enters an arena only by `ExprArena::splice_term`, and an arena becomes a
+/// kernel only by `from_parts` (docs/compiler/2026-12-14-one-term-two-phases.md).
+pub(crate) fn layout_of(
     arena: &crate::arena::ExprArena,
     roots: &[crate::arena::ExprId],
 ) -> (crate::dag::Rooted<ExprData>, Environment) {
@@ -414,19 +397,10 @@ pub fn from_arena_roots(
     (b.finish(&rooted_ids), env)
 }
 
-/// Convert a `Node<'_, ExprData>` and `Environment` into an `(ExprArena, ExprId)`.
-#[must_use]
-pub fn to_arena(
-    root: Node<'_, ExprData>,
-    env: &Environment,
-) -> (crate::arena::ExprArena, crate::arena::ExprId) {
-    let (arena, roots) = to_arena_roots(root.dag(), &[root], env);
-    (arena, roots[0])
-}
-
-/// Convert a `Dag<ExprData>`, root nodes, and `Environment` into an `(ExprArena, Vec<ExprId>)`.
-#[must_use]
-pub fn to_arena_roots(
+/// A finished layout's `roots` as an open arena declaring `env`, slot for
+/// slot: [`layout_of`]'s inverse on a graph with no garbage, for the passes
+/// in this crate that build on an arena.
+pub(crate) fn arena_of(
     dag: &Dag<ExprData>,
     roots: &[Node<'_, ExprData>],
     env: &Environment,
@@ -858,8 +832,8 @@ mod tests {
         let mut b = Builder::new();
         let x = b.push_var(0);
         let c = b.push_lit(Lit::Real(2.0));
-        let mul = b.push_binary(OpKind::Mul, x, c);
-        let add = b.push_binary(OpKind::Add, mul, x);
+        let mul = b.push_nary(OpKind::Mul, &[x, c]);
+        let add = b.push_nary(OpKind::Add, &[mul, x]);
         let rooted = b.finish(&[add]);
 
         let root = rooted.entry();
@@ -875,13 +849,13 @@ mod tests {
         let mut b1 = Builder::new();
         let x1 = b1.push_var(0);
         let c1 = b1.push_lit(Lit::Real(42.0));
-        let add1 = b1.push_binary(OpKind::Add, x1, c1);
+        let add1 = b1.push_nary(OpKind::Add, &[x1, c1]);
         let r1 = b1.finish(&[add1]);
 
         let mut b2 = Builder::new();
         let x2 = b2.push_var(0);
         let c2 = b2.push_lit(Lit::Real(42.0));
-        let add2 = b2.push_binary(OpKind::Add, x2, c2);
+        let add2 = b2.push_nary(OpKind::Add, &[x2, c2]);
         let r2 = b2.finish(&[add2]);
 
         assert!(subtree_eq(r1.entry(), r2.entry()));
@@ -892,7 +866,7 @@ mod tests {
         let mut b1 = Builder::new();
         let x = b1.push_var(0);
         let c = b1.push_lit(Lit::Real(10.0));
-        let root1 = b1.push_binary(OpKind::Mul, x, c);
+        let root1 = b1.push_nary(OpKind::Mul, &[x, c]);
         let r1 = b1.finish(&[root1]);
 
         let mut b2 = Builder::new();
@@ -917,7 +891,7 @@ mod tests {
         let u_id = donor_env.slot_for_uniform(u_decl);
         let u_node = donor_b.push_uniform(u_id);
         let x = donor_b.push_var(0);
-        let donor_root = donor_b.push_binary(OpKind::Add, x, u_node);
+        let donor_root = donor_b.push_nary(OpKind::Add, &[x, u_node]);
         let donor_rooted = donor_b.finish(&[donor_root]);
 
         let mut target_b = Builder::new();
@@ -948,7 +922,7 @@ mod tests {
         let [sa, _sb, sc] = [a, b, c].map(|decl| donor_env.slot_for_uniform(decl));
         // `c` is reached first, `a` second, and `b` never.
         let (uc, ua) = (donor_b.push_uniform(sc), donor_b.push_uniform(sa));
-        let donor_root = donor_b.push_binary(OpKind::Sub, uc, ua);
+        let donor_root = donor_b.push_nary(OpKind::Sub, &[uc, ua]);
         let donor_rooted = donor_b.finish(&[donor_root]);
 
         let mut target_b = Builder::new();
@@ -980,18 +954,18 @@ mod tests {
     }
 
     #[test]
-    fn from_arena_to_arena_roundtrip() {
+    fn an_arena_and_its_layout_roundtrip() {
         let mut arena = crate::arena::ExprArena::new();
         let x = arena.push_var(0);
         let c = arena.push_const(7.5);
         let add = arena.push_binary(OpKind::Add, x, c);
 
-        let (rooted, env) = from_arena(&arena, add);
+        let (rooted, env) = layout_of(&arena, &[add]);
         let root = rooted.entry();
         assert_eq!(root.op(), Some(OpKind::Add));
         assert_eq!(root.depth(), 2);
 
-        let (arena2, root2) = to_arena(root, &env);
-        assert_eq!(arena2.depth(root2), 2);
+        let (arena2, roots) = arena_of(&rooted, &[root], &env);
+        assert_eq!(arena2.depth(roots[0]), 2);
     }
 }

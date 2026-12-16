@@ -116,14 +116,16 @@ packs the leaves and emits one word-valued conditional. The
 [pixel type](../pixelflow-graphics/src/render/color.rs) owns byte order.
 
 [Color composition](../pixelflow-graphics/README.md#compose-a-scene) is
-shared by 2-D and 3-D scenes. A fractional SDF hit mixes channels.
+shared by 2-D and 3-D scenes. A fractional SDF hit mixes channels. Each input
+projects its choices independently before the blend. This keeps the compiler
+from receiving a copy of the blend for every pair of leaves.
 A surface selects the finished material or the background using its
-conservative support. The CPU [demand pass](../pixelflow-codegen/src/program/demand.rs)
-factors a root chain of selects before traversal. When the first and a
-later hit share per-pixel work unused by the masks and final fallback,
-their enclosing guard is the union of all hit masks. The inner selects
-retain first-match priority. This is one restricted case of backward
-demand analysis. Metal still sees the original choices. The [Foldlight sky](../pixelflow-runtime/examples/foldlight/sky.rs)
+conservative support. The [runtime search](../pixelflow-search/src/runtime/alternatives.rs)
+offers guards around shared work in nested priority chains. Extraction
+prices the original and guarded forms. A second optimization recognizes
+the ordered union guarding that use of the chain. A separate reader can
+still benefit from factoring the same body. CPU scheduling respects the
+selected form. The [Foldlight sky](../pixelflow-runtime/examples/foldlight/sky.rs)
 is written as ordinary scalar fields. The [materialization pass](../pixelflow-core/src/lattice/materialize.rs)
 in `compile_scene` discovers its three channels and caches them together.
 The level label stays live. The compiler
@@ -280,7 +282,7 @@ compilation, plane construction and presentation.
 
 The [CPU JIT cache](../pixelflow-codegen/src/jit_cache.rs) stores the
 row kernel and the result of searching for a cheaper pixel traversal.
-[BoundManifold](../pixelflow-core/src/lattice/manifold.rs) advertises the
+[Manifold](../pixelflow-core/src/lattice/manifold.rs) advertises the
 selected band height and runs complete aligned bands with global tile indices.
 It uses the row kernel for partial bands or arbitrary sample coordinates.
 
@@ -356,14 +358,10 @@ implement its launch and bindings before it can use a tiled answer.
    MSL emission. Keep CPU expansion, audit other transcendentals including
    atan2 separately, and guard value bounds last. Inspect emitted source
    and verify numerical tolerance before comparing timings.
-2. **FactorDemand during extraction.** Offer
-   `(A | B).select(A.select(p, q), r)` alongside
-   `A.select(p, B.select(q, r))` in a bounded search. Preserve first-match
-   priority. Exclude unsafe reads and expensive loops in speculative B.
-   Check visibility relative to reference expansion and differentiation.
-   Price extra predicates and saved shared work per target. Retain the
-   [CPU pass](../pixelflow-codegen/src/program/demand.rs) as the regression
-   baseline and remove its mandatory rewrite when extraction takes over.
+2. **Measure demand pricing across targets.** Shared search now offers
+   bounded FactorDemand alternatives and reprices finite choices within
+   cyclic components. Compare the chosen guards and backend placement
+   on representative CPU and Metal workloads.
 3. **Shared demand and ownership.** Find the least enclosing safe region of
    uses in the selected DAG. Let Metal reuse values within that guard
    across cloned arm scopes. Keep placement, duplication and branch costs
@@ -443,20 +441,35 @@ uniform and externally supplied buffer dynamic, propagating that mark to
 its readers. A table carried by the kernel is immutable. Derivatives defer
 the entire optimization until a future pass can lower them first.
 
-Consider expensive two-dimensional scalar expressions feeding dynamic
-consumers, or the root of a static scalar field. Rank by distinct operator
-cost, stopping at static inputs that already justify their own plane.
-Try prefixes of that ranking and count what actually disappears
-from the residual DAG, charging ten times the default gather cost per
-plane as an experimental margin. Reject plans outside the buffer-slot
-or exact float-index budgets. The CPU builds one float atlas for the
-selected planes at scene compilation. Both renderers read it on the same
-grid. Resizing recompiles the scene. One-shot packing remains available.
+The [scene schedule](../pixelflow-graphics/src/render/packed.rs) compiles a
+general program and may extract a specialization for one stable argument.
+The specialized program runs only when its guard matches the exact argument
+bits. Both programs use the same [planner](../pixelflow-core/src/lattice/materialize.rs)
+for exact pixel-center cuts. It prices distinct work removed from the
+residual graph against table reads.
 
-This is a scheduling heuristic ahead of the e-graph. Branch probabilities,
-amortization, backend-specific costs and caching across changes to only
-some uniforms remain open. A different sampling grid would need a new
-proof. Never replace a continuous function before a downstream warp.
+For moving local coordinates, `compile_scene_with` accepts a reconstruction
+contract. Name every varying uniform and supply a reuse horizon. Other uniforms
+may be captured at their defaults. Permit bilinear reconstruction on a fixed
+grid or let `Automatic` infer bounded demand and spacing per site. Search
+prices sampled and exact implementations before coordinate substitution.
+
+The [plane cache](../pixelflow-core/src/lattice/manifold/cache.rs) retains
+selected producers. A CPU worker projects its region into each needed plane.
+Workers evaluate footprints in private stack scratch. Unknown footprints
+and projections exceeding 2048 nodes require all samples. Workers can
+compute the same missing tile concurrently. They store identical bits in
+aligned atomic words and publish readiness after the final row. Only the
+first publication increments the resident sample count. An acquire of the
+ready flag or completed count makes the requested samples visible.
+
+The native JIT must preserve aligned word gathers because masked lanes
+can overlap unrelated fills. Producers require deterministic arithmetic
+and a consistent floating-point environment. Plane addresses stay fixed
+until the last reader drops its handle. Metal and export capture complete
+planes up front.
+A closed `Manifold` owns its table directory. Changing tables use shaped
+`DiscreteParam` snapshots. Resize recompiles at the new extent.
 
 Run `cargo run --release -p pixelflow-pipeline --example static_fields`
 for the 17 scalar benchmarks and the packed psychedelic field. The scores

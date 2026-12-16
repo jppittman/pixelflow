@@ -310,7 +310,6 @@ impl core::fmt::Display for Variance {
 // ───────────────────── Arena-level variance analysis ─────────────────────
 
 use alloc::collections::BTreeMap;
-use alloc::vec::Vec;
 
 use crate::arena::{Axis, ExprArena, ExprId};
 use crate::dag::{Dag, Node, SideTable};
@@ -480,14 +479,6 @@ impl Node<'_, ExprData> {
     }
 }
 
-/// Compute variance for every node in an `ExprArena`: [`table`] over its
-/// graph, as a `Vec` indexed by `ExprId`.
-#[must_use]
-pub fn compute_arena_variance(arena: &ExprArena) -> Vec<Variance> {
-    let variance = table(arena.dag());
-    arena.dag().iter().map(|n| variance[n]).collect()
-}
-
 /// What the term at `root` varies with: [`Node::variance`] of it.
 #[must_use]
 pub(crate) fn variance_from(arena: &ExprArena, root: ExprId) -> Variance {
@@ -575,11 +566,6 @@ impl LatticeShape {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // Several tests below call `compute_arena_variance` directly. That is
-    // testing the public API, not an exception to it: the function is `pub`,
-    // and `pixelflow-search`'s `nnue::factored` calls it from outside this
-    // crate (see its doc).
 
     #[test]
     fn verify_from_var() {
@@ -704,16 +690,13 @@ mod tests {
         let mixed = Kernel::x().sqrt().by_ref().add(&Kernel::y());
         assert_eq!(mixed.root().variance(), Variance::X.union(Variance::Y));
 
-        // An unresolvable key claims nothing. `KernelKey::of` on a kernel
+        // An unresolvable key claims nothing. A term's `key()` on a kernel
         // nobody interned is the honest way to get one: no store entry, so
         // no referent to read a variance off.
         let never = Kernel::x().mul(&Kernel::constant(1.0e-27));
         let mut orphaned = ExprArena::new();
         let orphan = orphaned.push_ref(never.term().key());
-        assert_eq!(
-            super::compute_arena_variance(&orphaned)[orphan.0 as usize],
-            Variance::ALL
-        );
+        assert_eq!(table(orphaned.dag())[orphaned.at(orphan)], Variance::ALL);
     }
 
     /// An `Apply` varies as its referent does *at the warp*: the axes the
@@ -758,7 +741,7 @@ mod tests {
     }
 
     #[test]
-    fn verify_compute_arena_variance() {
+    fn verify_variance_table() {
         use crate::arena::ExprArena;
         use crate::kind::OpKind;
 
@@ -775,17 +758,17 @@ mod tests {
         let x_add_y = arena.push_binary(OpKind::Add, x, y); // X+Y → {X,Y}
         let result = arena.push_binary(OpKind::Mul, sin_z, x_add_y); // → {X,Y}
 
-        let v = super::compute_arena_variance(&arena);
+        let v = table(arena.dag());
 
-        assert_eq!(v[z.0 as usize], Variance::CONST);
-        assert_eq!(v[c03.0 as usize], Variance::CONST);
-        assert_eq!(v[z_mul.0 as usize], Variance::CONST);
-        assert_eq!(v[sin_z.0 as usize], Variance::CONST);
-        assert!(v[sin_z.0 as usize].is_x_invariant());
-        assert_eq!(v[x.0 as usize], Variance::X);
-        assert_eq!(v[y.0 as usize], Variance::Y);
-        assert_eq!(v[x_add_y.0 as usize], Variance::X.union(Variance::Y));
-        assert_eq!(v[result.0 as usize], Variance::X.union(Variance::Y));
+        assert_eq!(v[arena.at(z)], Variance::CONST);
+        assert_eq!(v[arena.at(c03)], Variance::CONST);
+        assert_eq!(v[arena.at(z_mul)], Variance::CONST);
+        assert_eq!(v[arena.at(sin_z)], Variance::CONST);
+        assert!(v[arena.at(sin_z)].is_x_invariant());
+        assert_eq!(v[arena.at(x)], Variance::X);
+        assert_eq!(v[arena.at(y)], Variance::Y);
+        assert_eq!(v[arena.at(x_add_y)], Variance::X.union(Variance::Y));
+        assert_eq!(v[arena.at(result)], Variance::X.union(Variance::Y));
     }
 
     /// `deps(⊕_{i∈D} body) = deps(body) \ {i}` — REDUCTIONS_AND_FOLDS.md:32.
@@ -949,20 +932,23 @@ mod tests {
         let by_index = arena.push_reduce(fold, Bound::Lit(0), Bound::Value(enclosing), body);
         let empty = arena.push_reduce(fold, Bound::Lit(2), Bound::Lit(2), body);
 
-        let v = compute_arena_variance(&arena);
-        assert_eq!(v[by_uniform.0 as usize], Variance::X);
+        let v = table(arena.dag());
+        assert_eq!(v[arena.at(by_uniform)], Variance::X);
         assert_eq!(
-            v[by_index.0 as usize],
+            v[arena.at(by_index)],
             Variance::X.union(Variance::from_var(5))
         );
-        assert_eq!(v[empty.0 as usize], Variance::CONST);
+        assert_eq!(v[arena.at(empty)], Variance::CONST);
     }
 
     /// Whether the rooted walk gives, at every node of `arena`, what the
     /// forward pass does.
     fn rooted_agrees_with_forward(arena: &ExprArena) -> bool {
-        let forward = compute_arena_variance(arena);
-        (0..arena.len()).all(|i| variance_from(arena, ExprId(i as u32)) == forward[i])
+        let forward = table(arena.dag());
+        (0..arena.len()).all(|i| {
+            let id = ExprId(i as u32);
+            variance_from(arena, id) == forward[arena.at(id)]
+        })
     }
 
     /// Whether the rooted walk gives, at every node of `dag`, what its forward

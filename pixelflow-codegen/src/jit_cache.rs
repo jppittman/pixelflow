@@ -6,7 +6,7 @@
 //! every structurally identical glyph kernel in a bake sweep, produces a
 //! byte-identical schedule.
 //!
-//! The key is [`pixelflow_ir::key::canonical`]'s — a kernel's identity is not
+//! The key is [`Term::canonical`](pixelflow_ir::Term::canonical)'s — a kernel's identity is not
 //! codegen's private business, so it lives at the bottom of the dependency
 //! graph where a `Ref` can name into it too
 //! (docs/language/2026-09-09-composition-is-linking.md §2). This cache is one
@@ -92,7 +92,7 @@ pub struct Linked {
 
 use pixelflow_ir::{ExprArena, ExprId, Kernel};
 
-use pixelflow_search::runtime::tiles::{PixelCost, TilePlan, pixel_tile_term};
+use pixelflow_search::runtime::tiles::{PixelCost, TilePlan, pixel_tile};
 
 use crate::backend::Backend;
 pub(crate) trait Schedule: PixelCost {
@@ -108,8 +108,8 @@ pub(crate) trait Schedule: PixelCost {
     where
         Self: Sized,
     {
-        let Some(mut plan) = pixel_tile_term(self, kernel.term(), shape.extent())
-            .map_err(CompileError::Optimization)?
+        let Some(mut plan) =
+            pixel_tile(self, kernel.term(), shape.extent()).map_err(CompileError::Optimization)?
         else {
             return Ok(None);
         };

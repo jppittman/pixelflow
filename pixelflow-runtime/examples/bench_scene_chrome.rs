@@ -66,7 +66,7 @@ fn chrome() -> Rgba {
 }
 
 fn packed_scene(color: &Rgba) -> Scene {
-    Scene::Packed(compile_packed_for::<Rgba8>(color, [WIDTH as u32, HEIGHT as u32]).bind(&[]))
+    Scene::Packed(compile_packed_for::<Rgba8>(color, [WIDTH as u32, HEIGHT as u32]).frame())
 }
 
 /// What fraction of the frame the sphere covers — the area whose reflected
@@ -110,28 +110,19 @@ fn main() {
     let color = chrome();
     let build_time = built.elapsed();
     let nodes: usize = color.fold(
-        &|channels: &[Kernel; 4]| {
-            channels
-                .iter()
-                .map(|c| {
-                    let (arena, root) = c.parts();
-                    arena.node_count_subtree(root)
-                })
-                .sum()
-        },
+        &|channels: &[Kernel; 4]| channels.iter().map(|c| c.term().node_count()).sum(),
         &|mask: &Kernel, if_true: usize, if_false: usize| {
-            let (arena, root) = mask.parts();
-            arena.node_count_subtree(root) + if_true + if_false
+            mask.term().node_count() + if_true + if_false
         },
     );
     let compiled = Instant::now();
     let program = compile_packed_for::<Rgba8>(&color, [WIDTH as u32, HEIGHT as u32]);
     let compile_time = compiled.elapsed();
-    let packed = Scene::Packed(program.bind(&[]));
+    let packed = Scene::Packed(program.frame());
 
     println!("chrome sphere as a Scene, {WIDTH}x{HEIGHT}, median of {RUNS} frames (ns/pixel)\n");
     println!(
-        "  compile: {nodes} arena nodes over four channels, built in {build_time:?}, \
+        "  compile: {nodes} distinct nodes over four channels, built in {build_time:?}, \
          compiled in {compile_time:?}"
     );
     println!(

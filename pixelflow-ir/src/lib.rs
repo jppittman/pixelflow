@@ -73,31 +73,28 @@ pub use store::KernelStore;
 /// A generic arena-backed DAG whose consumers never see the arena: nodes
 /// are named by a borrowed [`dag::Node`] handle, never a raw index.
 ///
-/// `ExprArena` predates this and still keeps its own index-based storage.
-/// What holds it back is representation coupling, not lifecycle — its
-/// mutating methods take `&mut self` but are already pure at every call
-/// site, so `Builder` would serve them. See
-/// `docs/archive/plans/2026-09-09-exprarena-on-dag.md` for the actual blockers and
-/// the staging around them.
-///
-/// A *new* graph should reach for this rather than hand-roll another `Vec`
-/// plus index-newtype.
+/// Both phases of a term are built on it: an `ExprArena`, the open phase, is
+/// a `Builder` plus its declarations, and a kernel's layout, the finished
+/// phase, is a `Rooted` (docs/compiler/2026-12-14-one-term-two-phases.md).
 ///
 /// Only the consumption vocabulary — `Dag`, `Node`, `Rooted`, `Scratch`,
 /// `SideTable` — is public at all. `Id`, `Key`, and `Builder` (which builds
 /// a `Dag`) are `pub(crate)`: invisible outside this crate, not merely
 /// unexported at the root. Memory management is a `Dag`'s own business —
-/// `kernel.rs` and `expr.rs` build DAGs because they *are* this crate's
-/// construction machinery, the same standing `arena.rs`'s own callers have;
-/// nothing further out ever needs to. A caller that only ever reads a `Dag`
-/// someone handed it never notices the difference.
+/// `kernel.rs`, `expr.rs` and `arena.rs` build DAGs because they *are* this
+/// crate's construction machinery; nothing further out ever needs to. A
+/// caller that only ever reads a `Dag` someone handed it never notices the
+/// difference.
+///
+/// A *new* graph should reach for this rather than hand-roll another `Vec`
+/// plus index-newtype.
 pub mod dag;
 pub use dag::{Dag, Node, Rooted, Scratch, SideTable};
 
 pub mod expr;
 pub use expr::{
-    Environment, ExprData, compute_dag_depth, depth, from_arena, has_degenerate, has_var,
-    node_count_subtree, retired_axis, subtree_eq, to_arena,
+    Environment, ExprData, compute_dag_depth, depth, has_degenerate, has_var, node_count_subtree,
+    retired_axis, subtree_eq,
 };
 
 /// IR-to-IR transforms: each takes an expression graph and returns another.

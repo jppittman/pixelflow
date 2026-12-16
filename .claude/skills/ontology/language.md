@@ -444,7 +444,7 @@
     refuses, including its target, is not a node in the language").
 - **Follows:**
   - The empty fold is the monoid's identity, so its variance is `CONST`
-    (`compute_arena_variance`) and lowering schedules the identity
+    (`variance::table`) and lowering schedules the identity
     (`arena_to_schedule`).
   - Peel and halve are e-graph rules, so unrolling is extraction's choice.
   - A fold costs `len × body`, and its size for budgeting is also

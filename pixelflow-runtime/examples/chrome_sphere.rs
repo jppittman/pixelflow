@@ -46,7 +46,7 @@ fn scene() -> (Scene, std::time::Duration) {
     let start = Instant::now();
     let program = compile_platform_packed(&color, [W as u32, H as u32]);
     let compile = start.elapsed();
-    (Scene::Packed(program.bind(&[])), compile)
+    (Scene::Packed(program.frame()), compile)
 }
 
 fn save(name: &str, frame: &Frame<PlatformPixel>) {
