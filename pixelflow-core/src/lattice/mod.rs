@@ -36,7 +36,7 @@
 //! One kernel is compiled for the whole domain and the loop nest lives inside
 //! the emitted code, so the compiler owns the hoisting and the register
 //! allocation across all of it. [`Lattice::bake`] is that line for a kernel
-//! that reads no memory. Reductions are a binder in the kernel
+//! whose inputs are closed. Reductions are a binder in the kernel
 //! (`Kernel::over` and friends), not a fold the lattice performs.
 //!
 //! [`Kernel`]: pixelflow_ir::Kernel
@@ -144,6 +144,8 @@ pub struct Cpu;
 mod backend;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub mod materialize;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub mod active;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub use backend::Metal;
 pub use backend::{LatticeBackend, LinkedLine, SampleLine};
@@ -289,7 +291,7 @@ mod tests;
 /// Where the discrete manifold's gather snaps a continuous coordinate to the
 /// containing lattice cell, the sampler reads the four surrounding
 /// integer-grid texels and blends them with the fractional coordinate
-/// weights. The blend is a bound-memory kernel — four `Gather`s plus the
+/// weights. The blend is a kernel over discrete samples — four `Gather`s plus the
 /// weight arithmetic in one arena — that a caller composes into a larger
 /// kernel ([`Self::kernel`]) and compiles at the shape it will collapse over.
 ///
@@ -383,7 +385,7 @@ impl BilinearSampler {
         width: u32,
         height: u32,
     ) -> pixelflow_ir::Kernel {
-        // Clamping a tap to zero needs at least one sample.
+        // Clamping requires a real edge sample on each axis.
         assert!(
             width > 0 && height > 0,
             "BilinearSampler::kernel_for: empty buffer ({width}x{height})"
@@ -420,7 +422,7 @@ impl DiscreteManifold {
     ///
     /// One `Gather` applies the sampling rules in order. Floor each index,
     /// clamp to the declared extents, index row-major. Takes extents rather
-    /// than `&self` for the same reason as the bilinear sampler —
+    /// than `&self` for the same reason as [`BilinearSampler::kernel_for`] —
     /// extents are what the IR holds, the data binds later.
     ///
     /// # Panics
@@ -448,8 +450,7 @@ impl DiscreteManifold {
     /// buffer's own contents seeded into the result
     /// ([`Kernel::with_buffer_data`](pixelflow_ir::Kernel::with_buffer_data)) — the data travels with the value
     /// from here, so a caller composing this into a larger kernel never
-    /// gathers a binding for it separately (see the underlying gather for
-    /// the shape-only fragment this builds on). A refcount clone of this
+    /// gathers a binding for it separately. A refcount clone of this
     /// manifold's own `Arc`, not a copy, and the same pointer every call —
     /// which is what lets two reads of one buffer (a repeated glyph in a
     /// run) merge by `Arc::ptr_eq` instead of by comparing contents.
