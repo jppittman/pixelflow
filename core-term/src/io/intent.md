@@ -12,10 +12,11 @@ scheduler can interrupt. It moves bytes and a window size; what they mean is
   and the child's fate (SIGHUP on drop, SIGWINCH on resize).
 - How the child starts: `posix_spawnp`, `POSIX_SPAWN_SETSID`, the slave opened
   as fd 0 to acquire the controlling terminal, default signal dispositions.
-- The order the slave side closes in: the child is spawned held (`HeldChild`)
-  and released only after the parent's slave fd is closed, so the child is
-  always the slave's last closer. On macOS the other order discards output
-  the master has not read.
+- The order the slave side closes in: the parent's slave fd closes, then the
+  child runs, so the child is always the slave's last closer. On macOS the
+  other order discards output the master has not read. `held_child.rs` owns
+  the spawn and the release; nothing else can hold a slave fd beside a
+  running child.
 - The platform poll (`EventMonitor` over epoll or kqueue) and the `Event` /
   `EventFlags` names both answer to, so a poll loop is written once.
 - The wake protocol between the scheduler's fd-less doorbell and a blocked
@@ -29,6 +30,8 @@ scheduler can interrupt. It moves bytes and a window size; what they mean is
   no `ansi`, `term` or `surface`; only `traits.rs` names `AnsiBatch`.
 - No second spawner and no concurrent `spawn_with_config` (`openpty(3)` is not
   thread-safe on macOS): `main` spawns the one PTY before the troupe's threads.
+- No `posix_spawn` and no child pid outside `held_child.rs` before
+  `HeldChild::release` has returned it.
 - No drain of the waker pipe outside `disarm()`; no blocking poll without
   `arm()`, and a `false` from `arm()` returns `Busy`.
 
@@ -36,11 +39,15 @@ scheduler can interrupt. It moves bytes and a window size; what they mean is
 `mod.rs`: `Resize`; `pty` (`PtyConfig`, `PtyChannel`, `NixPty`); `traits`
 (`EventSource`, `PtySender`); `waker` (`FdWaker`); `event` (`EventMonitor`,
 `Event`, `EventFlags`, aliasing `epoll` or `kqueue`); `event_monitor_actor`
-(the three-actor pipeline, its own `intent.md`). `spawn_linux.rs` and
+(the three-actor pipeline, its own `intent.md`). `held_child` is private to
+`io`. `spawn_linux.rs` and
 `spawn_macos.rs` are selected once at `mod spawn`.
 
 ## Enforced by
-- Types: `OwnedFd` closes the master on the last drop; `FdWaker::arm` is
+- Types: `HeldChild::spawn` takes the slave fd by value and `release(self)`
+  is the only source of the child's pid, so a running child beside a
+  parent-held slave fd has no spelling; a held child dropped unreleased is
+  killed and reaped. `OwnedFd` closes the master on the last drop; `FdWaker::arm` is
   `#[must_use]`; a clone has `child_pid: None`, so only the original signals.
 - `io/pty_tests.rs`: controlling terminal, default SIGPIPE, an `Err` for a
   missing command or unenterable directory, child ended on drop.
