@@ -33,6 +33,12 @@
 //! intersects spheres and planes. [`scene3d::Hit::select`] chooses the
 //! material or the background.
 //!
+//! ## Menus and HUDs
+//!
+//! [`ui::Surface`] pairs a premultiplied picture with a field of replies.
+//! One placement governs both. Compile the color for display and collapse
+//! only the input projection at the active pointer positions.
+//!
 //! ## Text and grids
 //!
 //! [`fonts::text()`] combines signed areas across a run of TrueType glyphs.
