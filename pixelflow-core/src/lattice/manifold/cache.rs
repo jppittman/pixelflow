@@ -172,18 +172,44 @@ impl PlaneCache {
     pub fn capture(&self, field: &Kernel) -> Kernel {
         let mut result = field.clone();
         let linked = field.linked();
-        for p in self.0.iter() {
-            if linked.buffers().iter().any(|d| p.param.matches(d)) {
+        let needed: Vec<_> = self
+            .0
+            .iter()
+            .map(Arc::as_ref)
+            .filter(|p| linked.buffers().iter().any(|d| p.param.matches(d)))
+            .collect();
+        // Only full-table consumers need a barrier here. Row rendering
+        // continues to publish individual tiles on demand.
+        let pending: Vec<_> = needed.iter().copied().filter(|p| !p.full()).collect();
+        let fill = |planes: &[&Plane]| {
+            for p in planes {
                 let [w, h] = p.param.extent.map(|n| n as usize);
                 p.fill(IndexRange::new(0, 0, w, h), |i| p.finish(i));
-                result = p.param.capture(
-                    result,
-                    p.pixels
-                        .iter()
-                        .map(|word| f32::from_bits(word.load(Ordering::Relaxed)))
-                        .collect(),
-                );
             }
+        };
+        if pending.len() < 2 {
+            fill(&pending);
+        } else {
+            let workers = std::thread::available_parallelism()
+                .expect("capture worker count")
+                .get();
+            std::thread::scope(|scope| {
+                let mut jobs = pending.chunks(pending.len().div_ceil(workers));
+                let first = jobs.next().expect("nonempty capture");
+                for chunk in jobs {
+                    scope.spawn(move || fill(chunk));
+                }
+                fill(first);
+            });
+        }
+        for p in needed {
+            result = p.param.capture(
+                result,
+                p.pixels
+                    .iter()
+                    .map(|word| f32::from_bits(word.load(Ordering::Relaxed)))
+                    .collect(),
+            );
         }
         result
     }
@@ -281,6 +307,25 @@ impl Manifold {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_fills_only_referenced_planes_and_preserves_their_slots() {
+        let grid = [37, 43];
+        let [x, y, unused] = [(); 3].map(|_| DiscreteParam::new(grid));
+        let cache = PlaneCache::new(&[
+            (y, Kernel::y(), grid),
+            (unused, Kernel::constant(-1.), grid),
+            (x, Kernel::x(), grid),
+        ]);
+        let field = x.nearest().sub(&y.nearest());
+        for _ in 0..2 {
+            let captured = cache.capture(&field);
+            assert_eq!(cache.samples(), (2 * 37 * 43, 3 * 37 * 43));
+            let m = Manifold::compile(&captured, [1, 1]);
+            assert_eq!(m.eval_at(36.5, 42.5), -6.);
+            assert_eq!(m.eval_at(20.5, 0.5), 20.);
+        }
+    }
 
     #[test]
     fn abandoned_starts_finish_in_bounded_batches_including_the_tail() {

@@ -212,7 +212,11 @@ impl PackedManifold {
     pub(super) fn on_lattice(field: &Kernel, shifts: [u32; 4], lattice: &Lattice) -> Self {
         Self {
             shifts,
-            program: lattice.compile_pixels(field),
+            program: Manifold::compile_pixel_bands(
+                field,
+                lattice.extent,
+                Manifold::DEFAULT_BAND_ROWS,
+            ),
         }
     }
 

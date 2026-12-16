@@ -284,7 +284,15 @@ The [CPU JIT cache](../pixelflow-codegen/src/jit_cache.rs) stores the
 row kernel and the result of searching for a cheaper pixel traversal.
 [Manifold](../pixelflow-core/src/lattice/manifold.rs) advertises the
 selected band height and runs complete aligned bands with global tile indices.
-It uses the row kernel for partial bands or arbitrary sample coordinates.
+CPU scene setup searches the frame extent once and prepares the complete
+worker band and any short tail before dispatch. A tile that covers the
+complete bands needs no row entry for them. Other regions compile on demand.
+Concurrent requests share one build per shape and entry kind. Failed builds
+return the error and may be retried.
+
+Backends that capture whole tables at link time can fill independent referenced
+planes concurrently. CPU row workers retain demand-driven tile publication.
+Both paths preserve the projected grids and binding order.
 
 Both packed pixel backends request the same proven alternatives through
 `Backend::schedule`. The compiler compares the full frame with each legal
