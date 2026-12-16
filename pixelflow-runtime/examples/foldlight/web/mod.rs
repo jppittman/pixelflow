@@ -16,6 +16,10 @@ const SCENE: Bundle<{ game::PARAMETERS }> = web_scene!();
 pub extern "C" fn start() {
     let mut audio = AudioScene::default();
     let playback = sound::windows(&mut audio).expect("start audio");
+    let audio = audio.with_image(include_bytes!(concat!(
+        env!("PIXELFLOW_BUILD"),
+        "/audio.pfl"
+    )));
     let app = draw::application(Some(playback), |extent| draw::Shader {
         extent,
         program: SCENE.program(extent),
