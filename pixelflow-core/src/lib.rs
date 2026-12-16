@@ -94,8 +94,10 @@ pub use pixelflow_ir::{Bits, Kernel, Monoid, Uniform};
 // Lattice types: the compiled object, what binding it produces, the domain,
 // and the buffer a collapse fills.
 pub use lattice::BilinearSampler;
-pub use lattice::LatticeBackend;
 pub use lattice::exports::*;
+pub use lattice::{
+    Collapse, LatticeBackend, LatticeKernel, Record, RecordField, RecordKernel, RecordTable,
+};
 pub use lattice::{Cpu, DiscreteManifold, Lattice};
 
 // Macro plumbing, serde-`__private`-style: a `kernel!` expansion runs in the

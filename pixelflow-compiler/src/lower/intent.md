@@ -9,7 +9,7 @@ walk run at expansion or when the host function is called, or the first refusal.
   `AnalyzedKernel::parameters` order, kernel parameters admitted next, then the
   body children-first; a `let` one shared node, a helper inlined (β) in a frame
   of its own, a `const` the value sema gave it, each fold one `Reduce`.
-- Local records carry field handles in declaration order. The same walk
+- Records carry field handles in declaration order through the entry boundary. The same walk
   distributes `.at` and selection over them and projects one term at a time.
   [The slider](../../tests/slider.rs) compares the result to scalar kernels.
 - Where a term is built (`Site`, `mod.rs`): each step of the walk as a call.

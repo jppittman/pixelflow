@@ -79,7 +79,7 @@
 //!     /// Whether a parameter is kernel-typed.
 //!     fn takes_a_kernel(&self) -> bool;
 //!     /// Params non-empty and none kernel-typed.
-//!     fn has_args_record(&self) -> bool;
+//!     fn has_args_record(&self, def: &KernelDef) -> bool;
 //!     /// The name in UpperCamelCase, then `Args`; a leading digit gains one `_`.
 //!     fn args_record(&self) -> Ident;
 //! }

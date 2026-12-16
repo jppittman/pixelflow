@@ -1,6 +1,7 @@
 # Product types in the kernel language
 
-**Status:** Proposed
+**Status** · Flat real records through CPU collapse are implemented locally.
+The remaining sections describe the proposed extensions.
 
 **Created:** 2026-12-15
 
@@ -18,9 +19,20 @@ today's scalar pipeline. Asking for the whole record adds a contract for binding
 and tabulating several results together. Sharing a traversal is a further
 optimization.
 
-This is a proposed amendment to [DENOTATION](../DENOTATION.md), following
+This extends [DENOTATION](../DENOTATION.md), following
 [the language plan](2026-09-25-the-language-is-kernel.md) §1.3 and D7.
 The design test is [Every material has an origin](../graphics/2026-12-15-every-material-has-an-origin.md).
+
+The [working slider](../../pixelflow-compiler/tests/slider.rs) exercises the
+first two rows of [the acceptance tests](#6-what-would-prove-each-capability).
+The host types are `RecordKernel<R>`, `RecordManifold<R>` and `RecordTable<R>`.
+[Record projections](../../pixelflow-core/src/lattice/record.rs) share handles.
+The [CPU implementation](../../pixelflow-core/src/lattice/manifold/record.rs)
+names common decisions after placement, then binds each program through its
+own link. A shared predicate that reads a surrounding fold index or is
+reached by a symbolic derivative cannot remain a closed optimization unit.
+The split refuses those cases. A single projection can still compile.
+Both compiler sites retain ordered roots. The scalar ABI is unchanged.
 
 For the implementation delta, start with the [inventory](#3-inventory-at-the-verified-revision),
 then follow the [compiler](#4-from-syntax-to-a-set-of-roots) and

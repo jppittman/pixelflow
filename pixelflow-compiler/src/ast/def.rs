@@ -243,11 +243,11 @@ impl FnItem {
     /// its program declares the kernel's uniforms after its own, and the
     /// record could rebind only a program whose argument declares none.
     /// Binding a composed program is O3 of the plan.
-    pub(crate) fn has_args_record(&self) -> bool {
+    pub(crate) fn has_args_record(&self, def: &KernelDef) -> bool {
         !self.params.is_empty()
             && !self.takes_a_kernel()
             && !self.returns_word()
-            && self.field_result().is_none()
+            && self.field_result(def).is_none()
     }
 
     /// Word entries compose fields in the host through their generated .at method.
@@ -257,7 +257,10 @@ impl FnItem {
 
     /// A named, library-defined field in an item signature. The library
     /// supplies literal interpretation and whole-value selection.
-    pub(crate) fn field_result(&self) -> Option<&Ident> {
+    pub(crate) fn field_result(&self, def: &KernelDef) -> Option<&Ident> {
+        if def.record_named(&self.ret).is_some() {
+            return None;
+        }
         super::bare_name(&self.ret).filter(|name| name.to_string().starts_with(char::is_uppercase))
     }
 

@@ -376,7 +376,7 @@ impl<'a> Items<'a> {
     fn refuse_a_taken_args_record(&self) -> syn::Result<()> {
         let mut taken: HashMap<Name, &Ident> = HashMap::with_capacity(self.def.fns().len());
         let entries = self.def.fns().iter().filter(|f| f.role() == Role::Entry);
-        for entry in entries.filter(|f| f.has_args_record()) {
+        for entry in entries.filter(|f| f.has_args_record(self.def)) {
             let args = Name::of(&entry.args_record());
             let clash = match taken.get(&args) {
                 Some(other) => Some(format!("the `Args` record of `{other}`")),
@@ -455,7 +455,7 @@ impl<'a> Items<'a> {
                 self.def
                     .fns()
                     .iter()
-                    .position(|f| f.field_result() == Some(name))
+                    .position(|f| f.field_result(self.def) == Some(name))
                     .map(Ty::Field)
             })
     }
@@ -465,7 +465,7 @@ impl<'a> Items<'a> {
         match ty {
             Ty::Record(record) => self.def.record(record).name.to_string(),
             Ty::Field(index) => self.def.fns()[index]
-                .field_result()
+                .field_result(self.def)
                 .expect("registered field")
                 .to_string(),
             Ty::F32 | Ty::U32 | Ty::Bool | Ty::Usize | Ty::Kernel => ty.name().to_string(),
@@ -508,7 +508,7 @@ impl<'a> Items<'a> {
         Ok(Signature { role, params, ret })
     }
 
-    /// Inlined helpers may return a record. Each public entry still has a single result.
+    /// An entry may expose the same nonempty product a helper constructs.
     fn return_type(&self, ty: &Type, role: Role) -> syn::Result<Ty> {
         if FunctionType::of(ty) != FunctionType::NotOne {
             return Err(syn::Error::new_spanned(
@@ -523,17 +523,13 @@ impl<'a> Items<'a> {
             ));
         }
         if let Some(record) = self.def.record_named(ty) {
-            if role == Role::Helper {
-                return Ok(Ty::Record(record));
+            if role == Role::Entry && self.def.record(record).fields.is_empty() {
+                return Err(syn::Error::new_spanned(
+                    ty,
+                    "an entry result needs at least one field",
+                ));
             }
-            return Err(syn::Error::new_spanned(
-                ty,
-                format!(
-                    "an entry cannot return the record `{}`\n\
-                     help: return the record from a private helper and project a field in the entry",
-                    self.def.record(record).name
-                ),
-            ));
+            return Ok(Ty::Record(record));
         }
         if let Some(field @ Ty::Field(_)) = self.declared(ty) {
             return Ok(field);

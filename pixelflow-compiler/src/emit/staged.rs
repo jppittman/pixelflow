@@ -51,24 +51,18 @@ pub(super) struct Staged {
 }
 
 impl Staged {
-    /// The host function's body for `entry`, an entry that takes a kernel:
-    /// statements building its kernel when it is called.
-    ///
-    /// # Errors
-    ///
-    /// When the body has a construct lowering cannot express.
+    /// Build the arena once when the caller supplies the kernel arguments.
     pub(super) fn lower(
         entry: Callable<'_>,
         analyzed: &AnalyzedKernel,
     ) -> syn::Result<TokenStream> {
         let mut site = Staged::default();
-        let root = lower_entry(entry, analyzed, &mut site)?;
+        let result = kernel_from(lower_entry(entry, analyzed, &mut site)?);
         let statements = site.statements;
-        let kernel = kernel_from(&emitted!((__arena, #root)));
         Ok(emitted! {
             let mut __arena = ::pixelflow_core::__macro::ir::arena::ExprArena::new();
             #(#statements)*
-            #kernel
+            #result
         })
     }
 
@@ -99,7 +93,8 @@ impl Staged {
         }
         let root = crate::lower::lower_with(entry.callable(), analyzed, &mut site, |_, name| {
             bindings[name].clone()
-        })?;
+        })?
+        .term();
         let statements = site.statements;
         let attrs = &entry.attrs;
         let vis = &entry.vis;
@@ -129,7 +124,8 @@ impl Staged {
         let mut site = Staged::default();
         let root = crate::lower::lower_with(entry.callable(), analyzed, &mut site, |_, name| {
             name.clone()
-        })?;
+        })?
+        .term();
         let statements = site.statements;
         let names: Vec<_> = entry.params.iter().map(|p| &p.name).collect();
         let n = names.len();

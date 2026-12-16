@@ -50,26 +50,32 @@ enum Binding<T, A> {
     Kernel(A),
 }
 
-/// A product is an ordered set of handles into the same site. Only a
-/// single term crosses the entry boundary.
+/// A product is an ordered set of handles into the same site.
 #[derive(Debug, Clone)]
-enum Value<T> {
+pub(crate) enum Value<T> {
     Term(T),
     Record(RecordId, Rc<[T]>),
 }
 
 impl<T: Clone> Value<T> {
-    fn term(self) -> T {
+    pub(crate) fn term(self) -> T {
         let Self::Term(term) = self else {
             unreachable!("sema requires one term in a scalar position");
         };
         term
     }
 
-    fn map(self, mut f: impl FnMut(T) -> T) -> Self {
+    pub(crate) fn terms(&self) -> &[T] {
         match self {
-            Self::Term(term) => Self::Term(f(term)),
-            Self::Record(id, fields) => Self::Record(id, fields.iter().cloned().map(f).collect()),
+            Self::Term(term) => core::slice::from_ref(term),
+            Self::Record(_, fields) => fields,
+        }
+    }
+
+    pub(crate) fn map<U>(self, mut f: impl FnMut(T) -> U) -> Value<U> {
+        match self {
+            Self::Term(term) => Value::Term(f(term)),
+            Self::Record(id, fields) => Value::Record(id, fields.iter().cloned().map(f).collect()),
         }
     }
 
@@ -117,7 +123,7 @@ pub(crate) fn lower_entry<S: Site>(
     entry: Callable<'_>,
     analyzed: &AnalyzedKernel,
     site: &mut S,
-) -> syn::Result<S::Term> {
+) -> syn::Result<Value<S::Term>> {
     lower_with(entry, analyzed, site, |site, name| {
         site.uniform(Scalar::Param(name.clone()))
     })
@@ -129,7 +135,7 @@ pub(crate) fn lower_with<S: Site>(
     analyzed: &AnalyzedKernel,
     site: &mut S,
     scalar: impl Fn(&mut S, &Ident) -> S::Term,
-) -> syn::Result<S::Term> {
+) -> syn::Result<Value<S::Term>> {
     let helpers = analyzed
         .def
         .fns()
@@ -168,7 +174,7 @@ pub(crate) fn lower_with<S: Site>(
         site,
         open_folds: 0,
     };
-    lowering.lower(entry.body)
+    lowering.value(entry.body)
 }
 
 /// The block's items: what every body can name besides its own scope.

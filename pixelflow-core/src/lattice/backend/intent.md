@@ -3,7 +3,9 @@
 **Is.** The boundary between choosing an evaluation domain and executing a field.
 
 ## Owns
-- `LatticeBackend` specializes kernels for a selected target.
+- `LatticeBackend` specializes scalar kernels for a selected target.
+  `LatticeKernel<B>` associates a supported result with its program and
+  table. `Collapse` tabulates a prepared CPU demand.
 - `SampleLine` executes a prepared row on the CPU or through a linked entry point.
 
 ## Never

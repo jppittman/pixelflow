@@ -64,7 +64,7 @@ use pixelflow_search::Saturate;
 use proc_macro::TokenStream;
 
 /// The `kernel!` macro: the language, as a block of items or as a closure. An
-/// entry with no kernel-typed parameter and no `Dwrt` is
+/// scalar entry with no kernel-typed parameter and no `Dwrt` is
 /// saturated at macro-expansion time; any other entry is optimized when it is
 /// baked (see *Pipeline*).
 ///
@@ -75,7 +75,7 @@ use proc_macro::TokenStream;
 ///
 /// - A `pub fn name(params) -> f32 { body }` is an **entry**: the macro
 ///   emits a host `pub fn name(params) -> Kernel`, taking its parameters by
-///   their declared types — a kernel-typed one as a `&Kernel` — and, when
+///   their declared types (`impl Into<Kernel>` for kernel inputs) and, when
 ///   it has uniform parameters and no kernel-typed one, its `Args` record
 ///   (see *Binding times* below).
 /// - A `pub fn Pack(r: f32, g: f32) -> u32` declares a word-valued field
@@ -99,8 +99,9 @@ use proc_macro::TokenStream;
 ///   visibility, its attributes kept. A body can construct `R { a: x, b: y }`,
 ///   pass it to a helper, or return it from a helper. `.at` moves every
 ///   field together. `if` and `.select` choose between two records of the
-///   same type. Project a field such as `p.a` before arithmetic or returning
-///   from a public entry.
+///   same type. Project a field such as `p.a` before arithmetic. A public
+///   entry returning `R` gives the host a `RecordKernel<R>`. Its generated
+///   `R::A` and `R::B` selectors work on the kernel and on the CPU table.
 /// - A `const NAME: f32 = expr;` is evaluated at expansion, per operation in
 ///   `f32`, from literals, other consts, `+ - * /`, unary `-` and
 ///   parentheses. A `const NAME: usize = expr;` is a count, evaluated from
@@ -334,7 +335,8 @@ use proc_macro::TokenStream;
 /// 3. **Arena lowering**: each entry's body becomes an `ExprArena`, helpers
 ///    inlined, its parameters declared as uniforms
 /// 4. **Optimization**: e-graph saturation + latency-prior extraction, on
-///    the arena. A kernel carrying a `Dwrt` declines here and is optimized
+///    a scalar result. A record waits for the requested outputs at compile
+///    time. A kernel carrying a `Dwrt` declines here and is optimized
 ///    at bake time instead, so composition still gets the chain rule.
 /// 5. **Emission**: the arena becomes code that rebuilds it at load time,
 ///    the call's values as its uniforms' defaults

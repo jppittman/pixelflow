@@ -18,6 +18,7 @@ link signature shared by kernel clones require `std`.
 - Composition: `Kernel::at` as substitution into `Var` leaves, `by_ref` and
   the linker; it never evaluates or optimizes. An operation holds its
   operands by handle and is laid out once, on first read (composition-shares).
+  A projection holds one entry of a shared rooted graph until that same demand.
 - The exact constant domain the folder uses (`dyadic`), so folding cannot
   contradict the algebraic rewrites.
 

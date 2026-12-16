@@ -105,7 +105,7 @@
 //! /// Implemented by `sema::analyze` and the types below.
 //! trait Analyze {
 //!     /// `def` checked and its consts evaluated: every name bound in scope; every expression
-//!     /// typed, every record complete, local records projected before output, a kernel only
+//!     /// typed, every record complete, record outputs nonempty, a kernel only
 //!     /// applied or passed on once per path; every call a helper at its arity; the call graph
 //!     /// acyclic; every `const` the value rustc gives; every fold's bounds admitted at their
 //!     /// binding times; at least one entry. Returns `def` unchanged. Err: the first refusal, at its

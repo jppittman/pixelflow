@@ -120,12 +120,14 @@ revisits `Surface` and `PathJet`. A caller should be able to place and
 occlude an interactive material once, with the same coordinates and
 choices governing both its appearance and its response to input.
 
-**Local.** The [slider](../pixelflow-compiler/tests/slider.rs) exercises the
-first part of [product types in the kernel language](language/2026-12-15-product-types.md).
-A `kernel!` helper returns a record of distance and volume. `.at` places
-the record and `.select` chooses the nearer slider. The entry projects
-volume for the scalar compiler. Returning a record from a public entry
-and collapsing several outputs together remain proposed.
+**Local.** The [slider](../pixelflow-compiler/tests/slider.rs) exercises
+[flat real products](language/2026-12-15-product-types.md) through CPU
+collapse. `pub fn slider() -> Contact` returns a `RecordKernel<Contact>`.
+Place it with `.at` and choose the entire contact with one mask. Project
+`Contact::VOLUME` before compile to request one field or after collapse
+to reuse its plane. The CPU runs one scalar program per distinct output
+with one argument snapshot. Fused traversal, mixed sorts and whole-record
+device tables remain proposed.
 
 [Color composition](../pixelflow-graphics/README.md#compose-a-scene) is
 shared by 2-D and 3-D scenes. A fractional SDF hit mixes channels. Each input

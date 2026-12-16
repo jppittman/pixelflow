@@ -6,6 +6,9 @@
 `Manifold` is the kernel compiled at a lattice's shape.
 
 ## Owns
+- `RecordKernel<R>` and `RecordTable<R>` project existing scalar handles.
+  `RecordManifold<R>` compiles distinct CPU planes at one extent, shares
+  comparison units and binds a single argument snapshot to every plane.
 - Portable ranges and cycle lengths. The native and linked row backends
   consume the same `IndexRange` through `SampleLine`.
 - The law: `Lattice` has one field, so no origin turns it into `f ∘ shift`.

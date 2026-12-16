@@ -328,7 +328,7 @@ pub(crate) fn close_placeholder(
 /// [`Kernel::from_parts`](crate::Kernel::from_parts) adopts and a fold is
 /// closed through. Crate-private, with [`arena_of`]: outside this crate a term
 /// enters an arena only by `ExprArena::splice_term`, and an arena becomes a
-/// kernel only by `from_parts` (docs/compiler/2026-12-14-one-term-two-phases.md).
+/// kernel through `from_parts` or `from_roots` (docs/compiler/2026-12-14-one-term-two-phases.md).
 pub(crate) fn layout_of(
     arena: &crate::arena::ExprArena,
     roots: &[crate::arena::ExprId],

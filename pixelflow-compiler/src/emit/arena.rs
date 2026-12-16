@@ -68,7 +68,7 @@ pub(super) fn fold_from_bits(fold: Fold) -> TokenStream {
 /// positional binding cannot shift.
 pub(super) fn arena_to_tokens(
     arena: &ExprArena,
-    root: ExprId,
+    result: crate::lower::Value<ExprId>,
     context: &EntryContext,
 ) -> TokenStream {
     assert_eq!(
@@ -81,19 +81,19 @@ pub(super) fn arena_to_tokens(
         .iter()
         .enumerate()
         .map(|(slot, value)| declare_uniform(&uniform_var(slot as u64), value));
-    let nodes = reached(arena, root).into_iter().map(|id| {
+    let nodes = reached(arena, result.terms()).into_iter().map(|id| {
         let var = node_var(id);
         let expr = node(arena, id, context);
         emitted! {
             let #var = #expr;
         }
     });
-    let root_ident = node_var(root);
+    let kernel = super::host::kernel_from(result.map(node_var));
     emitted! {{
         let mut __arena = ::pixelflow_core::__macro::ir::arena::ExprArena::new();
         #(#decls)*
         #(#nodes)*
-        (__arena, #root_ident)
+        #kernel
     }}
 }
 
@@ -108,12 +108,12 @@ fn node_var(id: ExprId) -> Ident {
     local("__e", u64::from(id.0))
 }
 
-/// The nodes `root` reaches, in the arena's order, children before parents:
+/// The nodes `roots` reach, in the arena's order, children before parents:
 /// what the emitted code builds. A node nothing reads — an unread
 /// parameter's leaf — is not rebuilt; its uniform is still declared.
-fn reached(arena: &ExprArena, root: ExprId) -> Vec<ExprId> {
+fn reached(arena: &ExprArena, roots: &[ExprId]) -> Vec<ExprId> {
     let mut reached = vec![false; arena.len()];
-    let mut stack = vec![root];
+    let mut stack = roots.to_vec();
     while let Some(id) = stack.pop() {
         if std::mem::replace(&mut reached[id.0 as usize], true) {
             continue;

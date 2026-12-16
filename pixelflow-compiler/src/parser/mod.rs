@@ -102,7 +102,7 @@
 //! **uniform**: an `f32` or `usize` is one, a record is
 //! one per field, and the host function's arguments are their values for
 //! that call — never constants folded in. A record literal supplies every
-//! field once. A helper can return a record. Any record expression can be
+//! field once. A helper or entry can return a record. Any record expression can be
 //! placed with `.at`, chosen by `if` or `.select` and projected by field.
 //!
 //! The language has no collection types (plan §1.3, §1.6): no array, slice,
@@ -155,7 +155,7 @@
 //! Parsed, and refused by `sema`: an unbound name, `Z` and `W` among them; a coordinate in
 //! a helper; a call to an entry or to an unknown function; recursion; a
 //! type error, including a record field of any type other than `f32`,
-//! a missing, duplicate or unknown field, a record returned by a public
+//! a missing, duplicate or unknown field, an empty record returned by an
 //! entry, or arithmetic or comparison on a record; an `as` of anything but a
 //! `usize` name; an integer an `f32` does not hold exactly where a value is
 //! expected; a `const` whose initializer is not a `cexpr` or an `iexpr`; a

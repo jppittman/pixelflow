@@ -163,7 +163,7 @@ impl<'a> FnAnalyzer<'a> {
         let lift = match want {
             Ty::Field(i) => LiteralLift::Field(
                 self.items.def.fns()[i]
-                    .field_result()
+                    .field_result(self.items.def)
                     .expect("registered field")
                     .clone(),
             ),

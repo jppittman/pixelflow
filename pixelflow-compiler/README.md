@@ -68,11 +68,11 @@ fn main() {
 ```
 
 `HALF_WIDTH` is a program constant. The initial center is a uniform default.
-For scalar entries, each `f32` parameter takes one slot and a record takes
+For scalar and record entries, each `f32` parameter takes one slot and a record takes
 one slot per field. The closure form uses `block.set_declared([...])` for
 positional binding. See [binding tests](tests/binding_times.rs).
 
-## Place a record, choose it, then project a field
+## Place a record, choose it, then request one field or the whole table
 
 A helper can build and return a record of `f32` fields. Here each slider
 runs from −1 to 1 in its own coordinates. The upper slider runs backwards.
@@ -80,7 +80,7 @@ The two distances decide which volume to return.
 
 ```rust
 use pixelflow_compiler::kernel;
-use pixelflow_core::Lattice;
+use pixelflow_core::{Kernel, Lattice};
 
 kernel! {
     pub struct Contact { pub distance: f32, pub volume: f32 }
@@ -98,6 +98,8 @@ kernel! {
         (a.distance <= b.distance).select(a, b)
     }
 
+    pub fn slider() -> Contact { track_at(X, Y) }
+
     pub fn requested_volume() -> f32 {
         let track = track_at(X, Y);
         let upper = track.at(2.0 - X, Y - 1.0);
@@ -107,6 +109,17 @@ kernel! {
 }
 
 fn main() {
+    let line = Lattice::index(5);
+    let track = slider().at(Kernel::constant(2.).sub(&Kernel::x()), 0.);
+    let volume = line.bake(&track.project(Contact::VOLUME));
+    assert_eq!(volume.buffer(), &[1., 1., 0.5, 0., 0.]);
+
+    let program = line.compile(&track);
+    let table = line.collapse(&program);
+    assert_eq!(table.project(Contact::DISTANCE).buffer(), &[1., 0., 0., 0., 1.]);
+    let again = line.bake(&table.kernel());
+    assert_eq!(again.project(Contact::VOLUME).buffer(), volume.buffer());
+
     let grid = Lattice::frame(5, 5);
     let volumes = grid.bake(&requested_volume());
     // At Y = 2 the tracks tie. The upper one wins.
@@ -115,10 +128,23 @@ fn main() {
 ```
 
 `.at` substitutes the same coordinates into every field. `if` and `.select`
-choose two records of the same type with one mask. A public entry must
-project before returning. Asking for `track_at(X, Y).volume` alone drops
-the distance calculation. The [slider tests](tests/slider.rs) verify
-both cases with `kernel!` and `kernel_raw!`.
+choose two records of the same type with one mask. A public entry returning
+`Contact` gives the host a `RecordKernel<Contact>`. The macro also generates
+typed selectors from the uppercase field names. Projecting before compilation
+gives a `Kernel` and drops the other fields' work. Projecting a `RecordTable`
+shares the selected `DiscreteManifold`'s storage.
+
+Whole records currently use the CPU. `line.bake(&track)` compiles and collapses
+one scalar program per distinct root. A `RecordManifold` accepts one uniform
+block and one set of discrete inputs for all its programs. Shared comparisons
+are named after placement so the optimizer sees the same test for every
+field. A shared test that reads an enclosing fold index or sits under a
+symbolic derivative cannot be split. Single-field projections still work.
+The [slider tests](tests/slider.rs) cover both macros and rebinding.
+For input, `a_pointer_batch_samples_the_placed_slider_without_a_frame`
+uses a lattice with one index per pointer. It supplies the coordinates via
+`DiscreteParam`, moves the track with a uniform, and reuses the program.
+Projecting volume alone drops the dependency on pointer heights.
 
 ## Pass fields and fold over samples
 

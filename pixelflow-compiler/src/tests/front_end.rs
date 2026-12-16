@@ -183,6 +183,36 @@ impl Optimize for Offered {
 }
 
 #[test]
+fn a_record_defers_optimization_until_the_requested_fields_are_known() {
+    let mut offered = Offered(0);
+    front_end(
+        quote! {
+            pub struct Sample { pub value: f32, pub slope: f32 }
+            pub fn field() -> Sample { Sample { value: X, slope: Y } }
+        },
+        &mut offered,
+    )
+    .expect("record entry expands");
+    assert_eq!(offered.0, 0);
+}
+
+#[test]
+fn a_result_refuses_ambiguous_host_selectors() {
+    let err = front_end(
+        quote! {
+            pub struct Sample { pub x: f32, pub X: f32 }
+            pub fn field(p: Sample) -> Sample { p }
+        },
+        &mut Identity,
+    )
+    .expect_err("the selectors would have the same name");
+    assert!(
+        err.to_string().contains("duplicate result selector"),
+        "{err}"
+    );
+}
+
+#[test]
 fn only_a_reachable_derivative_defers_optimization() {
     for (field, expected) in [(quote!(value), 1), (quote!(slope), 0)] {
         let mut optimizer = crate::DwrtFree(Offered(0));

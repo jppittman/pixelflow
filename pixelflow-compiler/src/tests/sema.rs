@@ -823,11 +823,13 @@ fn scalar_operations_still_require_a_projection() {
         let err = refusal(with_row(body));
         assert!(err.contains("expected `f32`, found `Row`"), "got: {err}");
     }
-    let err = refusal(with_row(quote! { pub fn f(p: Row) -> Row { p } }));
-    assert!(
-        err.contains("an entry cannot return the record `Row`"),
-        "got: {err}"
-    );
+}
+
+#[test]
+fn a_result_record_needs_at_least_one_field() {
+    accepted(with_row(quote! { pub fn f(p: Row) -> Row { p } }));
+    let err = refusal(quote! { pub struct Empty {} pub fn empty() -> Empty { Empty {} } });
+    assert!(err.contains("at least one field"), "got: {err}");
 }
 
 #[test]
