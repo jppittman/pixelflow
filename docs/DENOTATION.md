@@ -45,6 +45,11 @@ T ::= R | D → T                      a kernel is a value of arrow type
   `D`, `(D → A × B) ≅ (D → A) × (D → B)`. Placing a record precomposes
   every projection with the same map. Choosing a record uses one mask
   for all its fields. The first implementation supports flat real records.
+- **An entry call inside a block is substitution.** Calling `slider(g)`
+  binds the argument to `g` and preserves the entry's free `X` and `Y`.
+  The resulting field can be placed. For example, `slider(X).at(Y, X)`
+  supplies `Y` to the parameter as well as to the slider's first axis.
+  Only calling a generated entry from Rust declares its host arguments.
 - **A constant is a kernel.** `5` is `λ_. 5 : D → Real` for every `D`: the
   global element `1 → Real` composed with the unique `D → 1`. There is no
   scalar sort of value; a scalar is a kernel that does not read its argument.

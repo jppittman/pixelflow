@@ -1,7 +1,7 @@
 //! # Semantic Analysis
 //!
 //! Analyzes the AST for semantic correctness: every name resolves, every
-//! expression has a type, every call is to a helper with the right arity, and
+//! expression has a type, every call has the right arity, and
 //! the call graph is a DAG.
 //!
 //! ## Responsibilities
@@ -23,8 +23,8 @@
 //!    (docs/language/2026-09-25-the-language-is-kernel.md §1.3, §1.6).
 //!    A record is a nominal product of `f32` fields. Literal initializers
 //!    are checked even for fields the entry never projects.
-//! 4. **Calls**: a helper is called at its arity with arguments of its
-//!    parameters' types; an entry is not callable; recursion is refused.
+//! 4. **Calls**: entries and helpers share the same call graph. Each call
+//!    checks its signature. Cycles and index-dependent counts are refused.
 //! 5. **Folds**: bounds are known counts or unchanged entry count
 //!    parameters ([`range_bounds`]) — never an enclosing fold's index, so a
 //!    user fold is rectangular; known bounds run
@@ -106,7 +106,7 @@
 //! trait Analyze {
 //!     /// `def` checked and its consts evaluated: every name bound in scope; every expression
 //!     /// typed, every record complete, record outputs nonempty, a kernel only
-//!     /// applied or passed on once per path; every call a helper at its arity; the call graph
+//!     /// applied or passed on once per path; every call at its declared arity; the call graph
 //!     /// acyclic; every `const` the value rustc gives; every fold's bounds admitted at their
 //!     /// binding times; at least one entry. Returns `def` unchanged. Err: the first refusal, at its
 //!     /// construct (a block with no entry has none, and is refused at the invocation).

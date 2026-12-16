@@ -86,10 +86,12 @@ use proc_macro::TokenStream;
 ///   Import its PascalCase type name at the invocation. Define `From<u32>`
 ///   for integer literals, `From<f32>` for float literals as needed, and
 ///   `fn select(&self, mask: &Kernel, other: &Self) -> Self` for choices.
+///   For placement, supply `fn at(&self, x: &Kernel, y: &Kernel) -> Self`.
 ///   The field type determines the meaning of a literal. Scalar parameters
 ///   of these entries accept values convertible to `Kernel`.
 /// - A private `fn` is a **helper**: type-checked once, inlined at each call.
-///   Helpers may call helpers; a cycle is refused, because the language is a
+///   Entries and helpers in the same block may call each other without cycles.
+///   The call binds expressions and creates no uniforms. The language is a
 ///   DAG. `X` and `Y` appear only in entries — a helper takes its
 ///   coordinates as arguments, so that applying it to a shifted coordinate
 ///   warps it.

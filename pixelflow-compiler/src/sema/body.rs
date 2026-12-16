@@ -388,17 +388,10 @@ impl<'a> FnAnalyzer<'a> {
         }
     }
 
-    /// `(a..b).map(|i| e).sum()` and its siblings: the bounds are constant
-    /// and run forwards, and the body is a term of the fold's monoid, typed
-    /// in a scope of its own where the closure's parameter is the index. No
-    /// bound is an enclosing fold's index: a user fold is rectangular. The
-    /// body sees every enclosing binding, an enclosing fold's index among
-    /// them, as a Rust closure does.
-    fn type_of_fold(&mut self, fold: &FoldExpr) -> syn::Result<Ty> {
-        for name in bound_names(&fold.range.lo)
-            .into_iter()
-            .chain(bound_names(&fold.range.hi))
-        {
+    /// Calling a counted entry inside a fold must not turn its bounds
+    /// into a function of the enclosing index.
+    fn check_count_names(&self, expr: &Expr) -> syn::Result<()> {
+        for name in bound_names(expr) {
             let Some(symbol) = self.symbols.lookup(&Name::of(name)) else {
                 return Err(syn::Error::new(
                     name.span(),
@@ -427,6 +420,18 @@ impl<'a> FnAnalyzer<'a> {
                 ));
             }
         }
+        Ok(())
+    }
+
+    /// `(a..b).map(|i| e).sum()` and its siblings: the bounds are constant
+    /// and run forwards, and the body is a term of the fold's monoid, typed
+    /// in a scope of its own where the closure's parameter is the index. No
+    /// bound is an enclosing fold's index: a user fold is rectangular. The
+    /// body sees every enclosing binding, an enclosing fold's index among
+    /// them, as a Rust closure does.
+    fn type_of_fold(&mut self, fold: &FoldExpr) -> syn::Result<Ty> {
+        self.check_count_names(&fold.range.lo)?;
+        self.check_count_names(&fold.range.hi)?;
         let bounds = range_bounds(&fold.range, self.range_scope())?;
         if matches!(
             fold.reduction,
@@ -665,18 +670,12 @@ impl<'a> FnAnalyzer<'a> {
         };
         let field = self.type_of(&call.receiver)?;
         match field {
-            Ty::F32 | Ty::U32 | Ty::Bool | Ty::Record(_) => {}
+            Ty::F32 | Ty::U32 | Ty::Bool | Ty::Record(_) | Ty::Field(_) => {}
             Ty::Usize => unreachable!("a count is refused when named in a value position"),
             Ty::Kernel => {
                 return Err(syn::Error::new(
                     call.name.span(),
                     "a kernel is observed by applying it: `k(x, y)` is `k` at `(x, y)`, which is what `k.at(x, y)` would mean",
-                ));
-            }
-            Ty::Field(_) => {
-                return Err(syn::Error::new(
-                    call.name.span(),
-                    "sample the scalar coordinates before composing the field",
                 ));
             }
         }
@@ -737,7 +736,7 @@ impl<'a> FnAnalyzer<'a> {
         self.expect(&project.arg, Ty::F32, "a projection takes an `f32`")
     }
 
-    /// A free function call: a kernel applied, a helper inlined by
+    /// A free function call: a kernel applied, a function inlined by
     /// lowering, or a projection. A name in scope is resolved first, as
     /// lowering resolves it: a kernel-typed parameter is applied, and any
     /// other binding is not a function.
@@ -760,7 +759,7 @@ impl<'a> FnAnalyzer<'a> {
         }
         let items = self.items;
         if let Some(signature) = items.fns.get(&name) {
-            return self.type_of_helper_call(call, signature);
+            return self.type_of_item_call(call, signature);
         }
         if name == *RETIRED_PROJECTION {
             return Err(syn::Error::new(
@@ -780,7 +779,7 @@ impl<'a> FnAnalyzer<'a> {
             call.func.span(),
             format!(
                 "cannot find a function `{name}` in this `kernel!` block\n\
-                 note: a body calls the block's helpers (private `fn`s) and the projections \
+                 note: a body calls the block's functions and the projections \
                  V, DX, DY, DXX, DXY, DYY\n\
                  note: a function from the enclosing Rust scope is not captured"
             ),
@@ -892,23 +891,10 @@ impl<'a> FnAnalyzer<'a> {
         Err(err)
     }
 
-    /// A call to one of the block's `fn`s: a helper, at its arity, with
-    /// arguments of its parameters' types.
-    fn type_of_helper_call(&mut self, call: &CallExpr, signature: &Signature) -> syn::Result<Ty> {
+    /// All calls within the block use the declared signature. Visibility
+    /// controls which bodies can name coordinates and get host wrappers.
+    fn type_of_item_call(&mut self, call: &CallExpr, signature: &Signature) -> syn::Result<Ty> {
         let name = Name::of(&call.func);
-        if signature.role == Role::Entry {
-            return Err(syn::Error::new(
-                call.func.span(),
-                format!(
-                    "`{name}` is an entry, not a helper\n\
-                     \n\
-                     note: a `pub fn` is a program of its own, over `X` and `Y`; a body \
-                     calls helpers, the block's private `fn`s, which take their coordinates \
-                     as arguments\n\
-                     help: make `{name}` private, or move what this call needs into a helper"
-                ),
-            ));
-        }
         if call.args.len() != signature.params.len() {
             let arity = Arity {
                 want: signature.params.len(),
@@ -922,6 +908,11 @@ impl<'a> FnAnalyzer<'a> {
                 position + 1,
                 self.items.name_of(want)
             );
+            if want == Ty::Usize {
+                self.check_count_names(arg)?;
+                self.range_scope().argument(arg)?;
+                continue;
+            }
             if want == Ty::Kernel {
                 self.pass_a_kernel(arg, &what)?;
                 continue;

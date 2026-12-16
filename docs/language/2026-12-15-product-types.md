@@ -138,8 +138,8 @@ kernel! {
 }
 ```
 
-Only the last entry needs a public product handle. Entries call private
-helpers, which take their coordinates explicitly.
+Only the last entry needs a public product handle. Entries may also call
+other entries in the same block. Private helpers take coordinates explicitly.
 
 At `(1, 2)` both distances are 1. The upper track wins the tie and
 requests 1. The lower track would request 0. Taking the minimum of each

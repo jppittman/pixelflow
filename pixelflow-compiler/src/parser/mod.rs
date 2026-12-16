@@ -153,7 +153,7 @@
 //! for a later stage to refuse: the AST holds only what the language means.
 //!
 //! Parsed, and refused by `sema`: an unbound name, `Z` and `W` among them; a coordinate in
-//! a helper; a call to an entry or to an unknown function; recursion; a
+//! a helper; a call to an unknown function; recursion; a
 //! type error, including a record field of any type other than `f32`,
 //! a missing, duplicate or unknown field, an empty record returned by an
 //! entry, or arithmetic or comparison on a record; an `as` of anything but a

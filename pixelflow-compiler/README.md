@@ -72,6 +72,20 @@ For scalar and record entries, each `f32` parameter takes one slot and a record 
 one slot per field. The closure form uses `block.set_declared([...])` for
 positional binding. See [binding tests](tests/binding_times.rs).
 
+## Compose entries inside one block
+
+An entry can call another entry in the same `kernel!` block. The inner
+call binds its arguments to fields in the caller. Only the outer signature
+declares host uniforms. A later `.at` remaps the complete result, including
+any coordinate dependence of those arguments. Each entry can still be
+called from Rust on its own. Calls are acyclic. A count argument must be
+known or an unchanged count parameter, just like a fold bound.
+
+Library fields can implement `at(&self, x: &Kernel, y: &Kernel) -> Self`
+alongside `select`. The macro supplies the coordinate expressions and any
+captured tables. The library moves the entire value, including its masks.
+See [the captured-table test](tests/library_field.rs).
+
 ## Place a record, choose it, then request one field or the whole table
 
 A helper can build and return a record of `f32` fields. Here each slider
@@ -101,7 +115,7 @@ kernel! {
     pub fn slider() -> Contact { track_at(X, Y) }
 
     pub fn requested_volume() -> f32 {
-        let track = track_at(X, Y);
+        let track = slider();
         let upper = track.at(2.0 - X, Y - 1.0);
         let lower = track.at(X - 2.0, Y - 3.0);
         nearer(upper, lower).volume

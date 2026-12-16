@@ -110,6 +110,20 @@ impl Staged {
         })
     }
 
+    /// Reify a coordinate or mask for a library operation, retaining
+    /// captured tables from the scalar arguments in this scope.
+    fn scalar_field(&self, root: &Ident) -> TokenStream {
+        let inputs = &self.inputs;
+        emitted!({
+            let mut __field = ::pixelflow_core::Kernel::from_parts(
+                ::core::clone::Clone::clone(&__arena), #root);
+            #(for (__id, __data) in #inputs.buffer_data() {
+                __field = __field.with_buffer_data(__id, ::core::clone::Clone::clone(__data));
+            })*
+            __field
+        })
+    }
+
     fn field_step(&mut self, ty: &Ident, code: TokenStream) -> Ident {
         let value = self.step(code);
         self.fields.insert(value.clone(), ty.clone());
@@ -238,14 +252,8 @@ impl Site for Staged {
                 pixelflow_ir::OpKind::If,
                 "field values require a choice"
             );
-            let inputs = &self.inputs;
-            let code = emitted!({
-                let mut __mask=::pixelflow_core::Kernel::from_parts(::core::clone::Clone::clone(&__arena),#a);
-                #(for (__id,__data) in #inputs.buffer_data() {
-                    __mask=__mask.with_buffer_data(__id,::core::clone::Clone::clone(__data));
-                })*
-                #ty::select(&#b,&__mask,&#c)
-            });
+            let mask = self.scalar_field(&a);
+            let code = emitted!(#ty::select(&#b, &#mask, &#c));
             return self.field_step(&ty, code);
         }
         let op = opkind_to_tokens(op);
@@ -327,6 +335,11 @@ impl Site for Staged {
     }
 
     fn warp(&mut self, field: Ident, [x, y]: [Ident; 2]) -> Ident {
+        if let Some(ty) = self.fields.get(&field).cloned() {
+            let x = self.scalar_field(&x);
+            let y = self.scalar_field(&y);
+            return self.field_step(&ty, emitted!(#ty::at(&#field, &#x, &#y)));
+        }
         self.step(emitted!(__arena.warp(#field, [#x, #y])))
     }
 }

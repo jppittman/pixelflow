@@ -357,8 +357,7 @@ fn recursion_is_refused() {
     );
 }
 
-/// A call is checked at its arity and its parameters' types; an entry
-/// is not callable; an unknown function is not captured.
+/// Calls to entries and helpers check arity and types inside the block.
 #[test]
 fn a_call_is_checked() {
     let cases: [(TokenStream, &str); 5] = [
@@ -371,8 +370,8 @@ fn a_call_is_checked() {
             "parameter 1 of `h` is a `f32`",
         ),
         (
-            quote! { pub fn e() -> f32 { X } pub fn f() -> f32 { e() } },
-            "`e` is an entry, not a helper",
+            quote! { pub fn e() -> f32 { X } pub fn f() -> f32 { e(Y) } },
+            "`e` takes 0 arguments, but 1 was supplied",
         ),
         (
             quote! { pub fn f() -> f32 { outside(X) } },
@@ -1250,5 +1249,30 @@ fn words_are_distinct_from_numbers_and_masks() {
         quote! { pub fn W(x:f32) -> u32 { x << 8 } },
     ] {
         refusal(input);
+    }
+}
+
+#[test]
+fn entry_calls_obey_the_call_graph_and_rectangular_bounds() {
+    for (tokens, expected) in [
+        (
+            quote! { pub fn a() -> f32 { b() } pub fn b() -> f32 { a() } },
+            "recursion",
+        ),
+        (
+            quote! {
+                pub fn f(n: usize) -> f32 { (0..n).map(|j| X).sum() }
+                pub fn g() -> f32 { (0..3).map(|i| f(i)).sum() }
+            },
+            "fold index",
+        ),
+        (
+            quote! { pub fn f(n: usize) -> f32 { n as f32 }
+            pub fn g() -> f32 { f(16777217) } },
+            "exceeds the exact",
+        ),
+    ] {
+        let message = refusal(tokens);
+        assert!(message.contains(expected), "{message}");
     }
 }

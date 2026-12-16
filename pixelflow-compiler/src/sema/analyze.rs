@@ -280,7 +280,6 @@ pub(super) const RETIRED_PROJECTION: &str = "DZ";
 /// A `fn`'s declared types.
 #[derive(Debug)]
 pub(super) struct Signature {
-    pub(super) role: Role,
     pub(super) params: Vec<Ty>,
     pub(super) ret: Ty,
 }
@@ -505,7 +504,7 @@ impl<'a> Items<'a> {
                 "a packed entry accepts only f32 field arguments",
             ));
         }
-        Ok(Signature { role, params, ret })
+        Ok(Signature { params, ret })
     }
 
     /// An entry may expose the same nonempty product a helper constructs.

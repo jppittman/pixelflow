@@ -4,7 +4,7 @@ use crate::ast::{BlockExpr, Expr, FnItem, Name, Stmt};
 use proc_macro2::Span;
 use std::collections::HashMap;
 
-/// The call graph over the block's `fn`s is a DAG: a helper is inlined at
+/// The call graph over the block's `fn`s is a DAG: a function is inlined at
 /// each call, and a cycle would inline forever.
 pub(super) fn refuse_recursion(fns: &[FnItem]) -> syn::Result<()> {
     let names: Vec<Name> = fns.iter().map(|f| Name::of(&f.name)).collect();
@@ -56,7 +56,7 @@ impl CallGraphWalk<'_> {
                         "recursion is refused: the language is a DAG\n\
                          \n\
                          note: `{cycle}` calls `{callee}`\n\
-                         note: a helper is inlined at each call, so a cycle would inline \
+                         note: a function is inlined at each call, so a cycle would inline \
                          forever; a bounded reduction is a fold, `(a..b).map(|i| e).sum()`"
                     ),
                 ));

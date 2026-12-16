@@ -123,7 +123,9 @@ choices governing both its appearance and its response to input.
 **Local.** The [slider](../pixelflow-compiler/tests/slider.rs) exercises
 [flat real products](language/2026-12-15-product-types.md) through CPU
 collapse. `pub fn slider() -> Contact` returns a `RecordKernel<Contact>`.
-Place it with `.at` and choose the entire contact with one mask. Project
+[Entry calls](../pixelflow-compiler/tests/entry_calls.rs) compose fields
+inside one `kernel!` block. Only the outer call declares uniforms. Place
+the returned contact with `.at` and choose it with one mask. Project
 `Contact::VOLUME` before compile to request one field or after collapse
 to reuse its plane. The CPU runs one scalar program per distinct output
 with one argument snapshot. Fused traversal, mixed sorts and whole-record

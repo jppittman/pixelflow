@@ -1,5 +1,5 @@
 //! The one walk from an entry's AST to a term at a [`Site`]: bindings in
-//! scope, helpers inlined, `const`s folded, each fold one `Reduce`.
+//! scope, calls inlined, `const`s folded, each fold one `Reduce`.
 
 use super::{FoldBound, Site};
 use crate::ast::{
@@ -109,7 +109,7 @@ fn monoid(reduction: Reduction) -> Monoid {
     }
 }
 
-/// Lower an entry's body at `site`, inlining the block's helpers and folding
+/// Lower an entry's body at `site`, inlining the block's calls and folding
 /// its `const`s. Its uniform parameters are declared first, in
 /// [`AnalyzedKernel::parameters`]' order, then its kernel-typed parameters
 /// are admitted, in [`Callable::kernel_parameters`]' — each
@@ -136,11 +136,10 @@ pub(crate) fn lower_with<S: Site>(
     site: &mut S,
     scalar: impl Fn(&mut S, &Ident) -> S::Term,
 ) -> syn::Result<Value<S::Term>> {
-    let helpers = analyzed
+    let functions = analyzed
         .def
         .fns()
         .iter()
-        .filter(|f| f.role() == Role::Helper)
         .map(|f| (Name::of(&f.name), f))
         .collect();
     let mut locals = Scopes::default();
@@ -166,7 +165,10 @@ pub(crate) fn lower_with<S: Site>(
         locals.bind(Name::of(name), Binding::Kernel(argument));
     }
     let mut lowering = Lowering {
-        program: Program { analyzed, helpers },
+        program: Program {
+            analyzed,
+            functions,
+        },
         frame: Frame {
             role: entry.role,
             locals,
@@ -181,7 +183,7 @@ pub(crate) fn lower_with<S: Site>(
 struct Program<'a> {
     /// The block, analyzed: its records and its `const`s' values.
     analyzed: &'a AnalyzedKernel,
-    helpers: HashMap<Name, &'a FnItem>,
+    functions: HashMap<Name, &'a FnItem>,
 }
 
 /// The function being lowered: the bindings
@@ -295,10 +297,10 @@ impl<S: Site> Lowering<'_, S> {
                     let kernel = kernel.clone();
                     return self.apply(kernel, &call.args).map(Value::Term);
                 }
-                let helper = self.program.helpers.get(&func).copied().expect(
-                    "`sema` refuses a call to anything but a kernel, a helper or a projection",
+                let callee = self.program.functions.get(&func).copied().expect(
+                    "`sema` refuses a call to anything but a kernel, a block function or a projection",
                 );
-                self.inline(helper, &call.args)
+                self.inline(callee, &call.args)
             }
 
             Expr::If(choice) => {
@@ -348,22 +350,7 @@ impl<S: Site> Lowering<'_, S> {
         let bound = |count: Count| -> syn::Result<FoldBound<S::Term>> {
             match count {
                 Count::Known(value) => Ok(FoldBound::Known(value)),
-                Count::Name(name) => {
-                    let Binding::Count(term) =
-                        self.frame.locals.lookup(&Name::of(&name)).ok_or_else(|| {
-                            syn::Error::new(
-                                name.span(),
-                                format!("`{name}` is not bound as a count"),
-                            )
-                        })?
-                    else {
-                        return Err(syn::Error::new(
-                            name.span(),
-                            format!("`{name}` is not a count bound"),
-                        ));
-                    };
-                    Ok(FoldBound::Value(term.clone()))
-                }
+                Count::Name(name) => self.count_term(&name).map(FoldBound::Value),
             }
         };
         let [lo, hi] = counts;
@@ -388,6 +375,16 @@ impl<S: Site> Lowering<'_, S> {
         self.open_folds -= 1;
         self.frame.locals.pop_scope();
         Ok(self.site.close_fold(body?))
+    }
+
+    fn count_term(&self, name: &Ident) -> syn::Result<S::Term> {
+        match self.frame.locals.lookup(&Name::of(name)) {
+            Some(Binding::Count(term)) => Ok(term.clone()),
+            _ => Err(syn::Error::new(
+                name.span(),
+                format!("`{name}` is not bound as a count"),
+            )),
+        }
     }
 
     /// `i as f32`. A fold's index is an `f32` lane already, so its
@@ -518,32 +515,30 @@ impl<S: Site> Lowering<'_, S> {
         Ok(e)
     }
 
-    /// β-reduction: `helper(args)` is the helper's body with each parameter
-    /// bound to its argument's node, to a record argument's fields, or to
-    /// the kernel passed to it.
-    ///
-    /// The arguments are lowered in the caller's frame, once each, so an
-    /// argument used twice in the body is one node. The body is lowered in a
-    /// frame of its own: the helper's parameters are its base scope, and
-    /// nothing of the caller's — no local or entry parameter
-    /// parameter — is visible.
-    fn inline(&mut self, helper: &FnItem, args: &[Expr]) -> syn::Result<Value<S::Term>> {
-        assert_eq!(
-            args.len(),
-            helper.params.len(),
-            "sema refuses a call to `{}` at another arity",
-            helper.name
-        );
+    /// Bind arguments in the caller, then lower the body in its own frame.
+    /// An entry called here contributes its axes, but no fresh uniforms.
+    fn inline(&mut self, function: &FnItem, args: &[Expr]) -> syn::Result<Value<S::Term>> {
+        assert_eq!(args.len(), function.params.len(), "sema checks call arity");
         let mut locals = Scopes::default();
-        for (param, arg) in helper.params.iter().zip(args) {
-            let binding = match self.kernel_named(arg) {
-                Some(kernel) => Binding::Kernel(kernel),
-                None => Binding::Value(self.value(arg)?),
+        for (param, arg) in function.params.iter().zip(args) {
+            let binding = if crate::ast::bare_name(&param.ty).is_some_and(|ty| ty == "usize") {
+                let scope = RangeScope {
+                    consts: &self.program.analyzed.consts,
+                };
+                let count = match scope.argument(arg)? {
+                    Count::Known(n) => self.site.constant(n as f32),
+                    Count::Name(name) => self.count_term(&name)?,
+                };
+                Binding::Count(count)
+            } else if let Some(kernel) = self.kernel_named(arg) {
+                Binding::Kernel(kernel)
+            } else {
+                Binding::Value(self.value(arg)?)
             };
             locals.bind(Name::of(&param.name), binding);
         }
         let callee = Frame {
-            role: Role::Helper,
+            role: function.role(),
             locals,
         };
         // The frame is swapped and the fold depth is not: a helper's fold
@@ -551,7 +546,7 @@ impl<S: Site> Lowering<'_, S> {
         // not be the caller's, or its rename would reach the caller's index
         // through the argument (pinned against rustc and the builder).
         let caller = std::mem::replace(&mut self.frame, callee);
-        let body = self.value(&helper.body);
+        let body = self.value(&function.body);
         self.frame = caller;
         body
     }
