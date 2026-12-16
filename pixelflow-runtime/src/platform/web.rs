@@ -9,29 +9,33 @@ use crate::{
     input::{KeySymbol, Modifiers},
     vsync_actor::Refresh,
 };
-use actor_scheduler::{
-    Actor, ActorHandle, ActorScheduler, ActorStatus, HandlerError, HandlerResult, Message,
-    SystemStatus, WorkerSpawner,
-};
+use actor_scheduler::{ActorStatus, HandlerError, HandlerResult, SystemStatus};
 use actor_scheduler_web::{WebWaker, WebWorkers};
+use pixelflow_core::lattice::manifold::image::Drawing;
+use pixelflow_graphics::render::raster::Rasterizers;
 use pixelflow_graphics::render::scene::{Backend, RenderTarget, Scene};
 use std::{
     cell::RefCell,
     ops::{Deref, DerefMut},
-    sync::{Arc, Barrier},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 #[link(wasm_import_module = "display")]
 unsafe extern "C" {
     safe fn ready();
-    safe fn present(pixels: *const PlatformPixel, args: *const f32, count: usize, gpu: bool);
+    safe fn present(
+        pixels: *const PlatformPixel,
+        args: *const f32,
+        count: usize,
+        gpu: bool,
+        tables: *const u8,
+        length: usize,
+        resident: usize,
+        used: usize,
+        total: usize,
+    );
 }
-#[link(wasm_import_module = "pixels")]
-unsafe extern "C" {
-    fn collapse(first: u32, end: u32, tables: usize, args: usize, output: usize);
-}
-
 thread_local! {
     static WAKER:Arc<WebWaker>=Arc::new(WebWaker::new(0));
     static TIMELINE:std::cell::Cell<Option<Instant>>=const {std::cell::Cell::new(None)};
@@ -45,13 +49,13 @@ pub(crate) fn waker() -> Arc<WebWaker> {
 
 struct Program {
     extent: [u32; 2],
-    tables: &'static [u8],
+    image: &'static [u8],
     arguments: usize,
     threads: usize,
 }
 
 /// Link the program before the platform grants its first frame.
-pub fn link(extent: [u32; 2], tables: &'static [u8], arguments: usize, threads: usize) {
+fn link(extent: [u32; 2], image: &'static [u8], arguments: usize, threads: usize) {
     assert!(
         extent[0]
             .checked_mul(extent[1])
@@ -63,7 +67,7 @@ pub fn link(extent: [u32; 2], tables: &'static [u8], arguments: usize, threads: 
         assert!(
             p.replace(Program {
                 extent,
-                tables,
+                image,
                 arguments,
                 threads
             })
@@ -115,48 +119,15 @@ pub fn dispatch(
     WAKER.with(|w| w.dispatch(inbox, driver))
 }
 
-struct Job {
-    args: usize,
-    output: usize,
-}
-struct Stripe {
-    first: u32,
-    end: u32,
-    tables: &'static [u8],
-    done: Arc<Barrier>,
-}
-impl Actor<Job, (), ()> for Stripe {
-    fn handle_data(&mut self, job: Job) -> HandlerResult {
-        // SAFETY: the renderer owns this frame through the barrier. Each
-        // actor receives a disjoint row slice and read-only arguments.
-        unsafe {
-            collapse(
-                self.first,
-                self.end,
-                self.tables.as_ptr() as usize,
-                job.args,
-                job.output,
-            );
-        }
-        self.done.wait();
-        Ok(())
-    }
-    fn handle_control(&mut self, (): ()) -> HandlerResult {
-        panic!("unexpected stripe control")
-    }
-    fn handle_management(&mut self, (): ()) -> HandlerResult {
-        panic!("unexpected stripe management")
-    }
-    fn handle_os(&mut self, _: SystemStatus) -> Result<ActorStatus, HandlerError> {
-        Ok(ActorStatus::Idle)
-    }
-}
-
-/// Storage and stripe endpoints travel together with the unique window loan.
+/// Storage and raster endpoints travel together with the unique window loan.
 pub struct PlatformMemory {
     pixels: Vec<PlatformPixel>,
-    stripes: Vec<(usize, ActorHandle<Job, (), ()>)>,
-    done: Arc<Barrier>,
+    extent: [u32; 2],
+    image: &'static [u8],
+    drawing: Option<Box<Drawing>>,
+    tables: Option<Vec<f32>>,
+    stats: [usize; 3],
+    raster: Rasterizers,
     args: Box<[f32]>,
     backend: Backend,
 }
@@ -183,57 +154,64 @@ impl PlatformMemory {
     fn new(
         Program {
             extent: [width, height],
-            tables,
+            image,
             arguments,
             threads,
         }: Program,
     ) -> Self {
-        let done = Arc::new(Barrier::new(threads + 1));
-        let row = |i: usize| (height as usize * i / threads) as u32;
-        let stripes = (0..threads)
-            .map(|i| {
-                let (first, end) = (row(i), row(i + 1));
-                let mut actor = Stripe {
-                    first,
-                    end,
-                    tables,
-                    done: done.clone(),
-                };
-                let (handle, mut inbox) = ActorScheduler::new(1, 2);
-                WebWorkers.spawn(move || {
-                    inbox.run(&mut actor);
-                });
-                ((first * width) as usize, handle)
-            })
-            .collect();
         Self {
             pixels: vec![PlatformPixel::default(); (width * height) as usize],
-            stripes,
-            done,
+            extent: [width, height],
+            image,
+            drawing: None,
+            tables: None,
+            stats: [0; 3],
+            raster: Rasterizers::new(threads, WebWorkers),
             args: vec![0.; arguments].into_boxed_slice(),
             backend: Backend::Simd,
         }
     }
 }
+fn upload(drawing: &Drawing, raster: &mut Rasterizers) -> Vec<f32> {
+    let closed = drawing.capture(|n, claim| raster.run(n, 1, |range| claim(range.start)));
+    let mut tables = Vec::new();
+    for b in &closed.link_signature().expanded.buffers {
+        let (_, data) = closed
+            .buffer_data()
+            .find(|(id, _)| *id == b.id)
+            .expect("missing GPU table");
+        tables.extend_from_slice(data);
+    }
+    tables
+}
 impl RenderTarget<PlatformPixel> for PlatformMemory {
     fn render_scene(mut frame: PlatformFrame, scene: &Scene, threads: usize) -> PlatformFrame {
         let memory = &mut frame.data;
-        assert_eq!(threads, memory.stripes.len());
+        assert_eq!(threads, memory.raster.threads());
         memory.backend = scene.backend;
         memory.args.copy_from_slice(&scene.args);
+        let [w, h] = memory.extent;
+        let drawing = memory
+            .drawing
+            .get_or_insert_with(|| Box::new(Drawing::new(memory.image)));
         if scene.backend == Backend::WebGpu {
-            return frame;
+            memory
+                .tables
+                .get_or_insert_with(|| upload(drawing, &mut memory.raster));
+        } else {
+            let bound = drawing.bind([w, h], &scene.args);
+            let mut target = pixelflow_graphics::render::Frame::<PlatformPixel, _>::from_memory(
+                memory.pixels.as_mut_slice(),
+                w,
+                h,
+                w,
+            );
+            let pitch = w as usize;
+            memory
+                .raster
+                .pixels(&bound, target.as_u32_slice_mut(), pitch, pitch);
         }
-        let output = memory.pixels.as_mut_ptr();
-        for (offset, worker) in &memory.stripes {
-            worker
-                .send(Message::Data(Job {
-                    args: memory.args.as_ptr() as usize,
-                    output: output.wrapping_add(*offset) as usize,
-                }))
-                .expect("stripe actor unavailable");
-        }
-        memory.done.wait();
+        memory.stats = drawing.residency();
         frame
     }
 }
@@ -259,6 +237,13 @@ impl PlatformOps for WebOps {
             m.args.as_ptr(),
             m.args.len(),
             m.backend == Backend::WebGpu,
+            m.tables
+                .as_ref()
+                .map_or(std::ptr::null(), |v| v.as_ptr().cast()),
+            m.tables.as_ref().map_or(0, |v| v.len() * 4),
+            m.stats[0],
+            m.stats[1],
+            m.stats[2],
         );
         out.blitted(window);
         Ok(())
@@ -305,7 +290,7 @@ macro_rules! web_scene {
             size,
             slots,
             defaults,
-            tables: include_bytes!(concat!(env!("PIXELFLOW_BUILD"), "/tables.bin")),
+            image: include_bytes!(concat!(env!("PIXELFLOW_BUILD"), "/scene.pfl")),
         }
     }};
 }

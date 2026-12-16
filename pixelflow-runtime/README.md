@@ -98,12 +98,13 @@ generations even if their dimensions match.
 ## Audio
 
 An [`AudioScene`](src/audio.rs) holds finite and repeating mono fields. Each field
-uses X for elapsed seconds and Y = 0. `add` returns a `Cue`. Calling
-`Cue::play()` queues a start or restart for the next audio block and
-returns an error if the cue queue is full or disconnected.
+uses X for elapsed seconds and Y = 0. Bind a field with `scene.bind` and
+open a window with `scene.window()`. Calling `window.present(sound)`
+replaces or restarts the sound at the next audio block and returns an
+error if the queue is full or disconnected. Present `Sound::ZERO` to stop.
 
 `prepare(sample_rate)` compiles each field at the requested rate.
-For a loop, use `scene.add(field.periodic_x(seconds), None)`. Preparation
+For a loop, use `scene.bind(field.periodic_x(seconds), ..)`. Preparation
 requires a provable whole-sample period of at most 2²⁴ samples for
 unlimited playback. A cycle that fits in 4 MiB is baked once. Larger
 cycles run live. Both wrap the integer sample offset before converting
@@ -118,7 +119,7 @@ works offline without the `audio` feature.
 With `audio`, `EngineTroupe::play_with_audio` opens the default device
 through [CPAL](src/audio/device.rs). Its callback advances the audio clock
 and copies the mono mix to each output channel. Display requests never
-advance sound. See the [jump cue](examples/foldlight/sound.rs) and the
+advance sound. See the [jump sound](examples/foldlight/sound.rs) and the
 [game's registration code](examples/foldlight.rs).
 
 ## Verify and measure

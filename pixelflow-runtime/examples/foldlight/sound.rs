@@ -1,6 +1,6 @@
 //! A live takeoff effect and a periodic music field.
 use pixelflow_compiler::kernel;
-use pixelflow_runtime::audio::{AudioScene, Cue};
+use pixelflow_runtime::audio::AudioScene;
 use std::time::Duration;
 
 pub(super) const TAKEOFF: std::ops::RangeTo<Duration> = ..Duration::from_millis(160);
@@ -26,10 +26,6 @@ pub fn windows(
     let jump = scene.bind(jump_field(), TAKEOFF);
     let music = scene.bind(tune(), ..);
     super::simulation::Audio::new(scene, jump, music)
-}
-
-pub fn jump(scene: &mut AudioScene) -> Cue {
-    scene.add(jump_field(), TAKEOFF)
 }
 
 // Traditional "Au clair de la lune", melody as published in Widor's
@@ -99,16 +95,14 @@ pub(super) fn tune() -> pixelflow_core::Kernel {
     tune.periodic_x(16.)
 }
 
-pub fn music(scene: &mut AudioScene) -> Cue {
-    scene.add(tune(), ..)
-}
-
 #[test]
 fn music_wraps_across_device_blocks_and_mixes_with_jump() {
     let mut scene = AudioScene::default();
-    let tune = music(&mut scene);
-    let hop = jump(&mut scene);
-    tune.play().unwrap();
+    let music = scene.window();
+    let theme = scene.bind(tune(), ..);
+    music.present(theme).unwrap();
+    let effects = scene.window();
+    let hop = scene.bind(jump_field(), TAKEOFF);
     let mut target = scene.prepare(44100.try_into().unwrap());
     let mut samples = vec![0.; 16 * 44100 + 8192];
     for part in samples.chunks_mut(127) {
@@ -118,7 +112,7 @@ fn music_wraps_across_device_blocks_and_mixes_with_jump() {
     assert_eq!(&cycle[..next.len()], next);
     assert!(cycle.iter().any(|s| s.abs() > 0.05));
     assert!(cycle.iter().all(|s| s.abs() < 0.13));
-    hop.play().unwrap();
+    effects.present(hop).unwrap();
     let mut mixed = [0.; 4096];
     target.render(&mut mixed);
     assert!(mixed.iter().any(|s| s.abs() > 0.2));
