@@ -68,7 +68,7 @@ fn late_finite_guard_beats_the_first_exit_from_a_cycle() {
     for answer in [tree, shared] {
         assert_eq!(answer.dag_cost, 52);
         assert_eq!(answer.total_cost, 52);
-        assert_eq!(answer.materialize(g.as_frozen()).0.len(), 5);
+        assert_eq!(answer.to_arena(g.as_frozen()).0.len(), 5);
     }
 }
 
@@ -90,7 +90,7 @@ fn demand_changes_which_representation_wins() {
     prices.set_cost(OpKind::Abs, 40);
     let picked = extract_dag(&g, g.find(root), &prices);
     assert_eq!(picked.dag_cost, 40);
-    let (arena, id) = picked.materialize(g.as_frozen());
+    let (arena, id) = picked.to_arena(g.as_frozen());
     assert_eq!(arena.kind(id), OpKind::Abs);
 }
 
@@ -113,7 +113,7 @@ fn a_discounted_back_edge_cannot_purchase_recursion() {
     let (tree, shared) = extract_dag_objectives(&g, g.find(root), &prices, LatticeShape::POINT);
     for answer in [tree, shared] {
         assert_eq!(answer.dag_cost, 60);
-        let (arena, id) = answer.materialize(g.as_frozen());
+        let (arena, id) = answer.to_arena(g.as_frozen());
         assert_eq!(arena.kind(id), OpKind::Abs);
     }
 }
@@ -178,6 +178,6 @@ fn interval_proof_changes_the_winner_without_deleting_either_arm() {
     prices.set_cost(OpKind::Abs, 40);
     let answer = extract_dag(&g, g.find(root), &prices);
     assert_eq!(answer.dag_cost, 40);
-    let (arena, id) = answer.materialize(g.as_frozen());
+    let (arena, id) = answer.to_arena(g.as_frozen());
     assert_eq!(arena.kind(id), OpKind::Abs);
 }

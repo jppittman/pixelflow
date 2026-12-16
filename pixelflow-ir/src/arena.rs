@@ -537,7 +537,7 @@ impl<'a> Iterator for ExprChildren<'a> {
 impl ExactSizeIterator for ExprChildren<'_> {}
 
 // From the back as well, for a walk that pushes children onto a stack and
-// wants to pop the first one first — `key::canonical`'s post-order — without
+// wants to pop the first one first — `Term::canonical`'s post-order — without
 // collecting them into a `Vec` at every node on the way.
 impl DoubleEndedIterator for ExprChildren<'_> {
     fn next_back(&mut self) -> Option<ExprId> {
@@ -1813,8 +1813,8 @@ impl ExprArena {
         let binder = self.lowest_free_binder(&roots).ok_or(IndexSpaceFull)?;
         let fold = Fold::new(monoid, binder);
 
-        use crate::expr::{ExprBuilderExt, close_placeholder, from_arena_roots, to_arena_roots};
-        let (open, tables) = from_arena_roots(self, &roots);
+        use crate::expr::{ExprBuilderExt, arena_of, close_placeholder, layout_of};
+        let (open, tables) = layout_of(self, &roots);
         let mut closed = Builder::new();
         let index = closed.push_var(binder.var());
         // Every root renamed, the body first: a bound that reads this fold's own
@@ -1826,7 +1826,7 @@ impl ExprArena {
             .collect();
         let closed = closed.finish(&renamed);
         let entries: Vec<_> = closed.entries().collect();
-        let (mut arena, ids) = to_arena_roots(&closed, &entries, &tables);
+        let (mut arena, ids) = arena_of(&closed, &entries, &tables);
         // The value bounds' ids follow the body's, `lo`'s before `hi`'s, as the
         // roots did.
         let mut values = ids[1..].iter().copied();

@@ -28,17 +28,16 @@
 //! rather than paid for up front.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use pixelflow_ir::arena::{ExprArena, ExprId, ExprNode};
 
 use super::graph::EGraph;
 use super::node::{EClassId, ENode};
-use super::rewrite::{Rewrite, RewriteAction, RootShapes};
+use super::rewrite::{Rewrite, RewriteAction, RootShapes, TemplatePattern};
 
 use pixelflow_ir::OpKind;
 use pixelflow_ir::expr::ExprData;
-use pixelflow_ir::{Node, Rooted};
+use pixelflow_ir::{Node, Term};
 
 /// Metavariable → canonical e-class bindings accumulated while matching one
 /// pattern.
@@ -200,7 +199,7 @@ fn collect_metavars_arena(arena: &ExprArena, id: ExprId, out: &mut std::collecti
 /// combinator. See the module docs for the matching contract.
 pub struct TemplateRewrite {
     name: String,
-    rooted: Arc<Rooted<ExprData>>,
+    pattern: TemplatePattern,
     /// One past the highest metavariable index used in `lhs`/`rhs` — the
     /// fixed length every produced `bindings` vector has.
     metavar_count: u8,
@@ -210,21 +209,15 @@ pub struct TemplateRewrite {
 }
 
 impl TemplateRewrite {
-    /// Build a template rule directly from an LHS/RHS pair in `rooted`.
-    /// `rooted` must have exactly 2 entries: `[lhs, rhs]`.
+    /// Build a template rule from an LHS/RHS pair built in `arena`.
     ///
     /// # Panics
     ///
     /// Panics if `rhs` uses a metavariable that never appears in `lhs`.
     #[must_use]
-    pub fn new(name: impl Into<String>, rooted: Rooted<ExprData>) -> Self {
-        assert_eq!(
-            rooted.entries().len(),
-            2,
-            "TemplateRewrite requires 2 entries: [lhs, rhs]"
-        );
-        let lhs = rooted.entry_at(0);
-        let rhs = rooted.entry_at(1);
+    pub fn new(name: impl Into<String>, arena: ExprArena, lhs: ExprId, rhs: ExprId) -> Self {
+        let pattern = TemplatePattern::new(arena, &[lhs, rhs]);
+        let (lhs, rhs) = (pattern.entry_at(0), pattern.entry_at(1));
         let mut lhs_vars = std::collections::BTreeSet::new();
         collect_metavars(lhs, &mut lhs_vars);
         let mut rhs_vars = std::collections::BTreeSet::new();
@@ -243,31 +236,19 @@ impl TemplateRewrite {
         Self {
             name: name.into(),
             root_shapes: root_shapes_of(lhs),
-            rooted: Arc::new(rooted),
+            pattern,
             metavar_count,
         }
     }
 
-    /// Construct from legacy arena + expr IDs.
-    #[must_use]
-    pub fn from_arena(name: impl Into<String>, arena: ExprArena, lhs: ExprId, rhs: ExprId) -> Self {
-        let (rooted, _) = pixelflow_ir::expr::from_arena_roots(&arena, &[lhs, rhs]);
-        Self::new(name, rooted)
-    }
-
-    #[must_use]
-    pub fn rooted(&self) -> &Rooted<ExprData> {
-        &self.rooted
-    }
-
     #[must_use]
     pub fn lhs<'a>(&'a self) -> Node<'a, ExprData> {
-        self.rooted.entry_at(0)
+        self.pattern.entry_at(0)
     }
 
     #[must_use]
     pub fn rhs<'a>(&'a self) -> Node<'a, ExprData> {
-        self.rooted.entry_at(1)
+        self.pattern.entry_at(1)
     }
 }
 
@@ -282,7 +263,7 @@ impl Rewrite for TemplateRewrite {
 
     fn apply(&self, egraph: &EGraph, _id: EClassId, node: &ENode) -> Option<RewriteAction> {
         let mut bindings = Bindings::new();
-        let lhs = self.rooted.entry_at(0);
+        let lhs = self.pattern.entry_at(0);
         if !match_root(egraph, lhs, node, &mut bindings) {
             return None;
         }
@@ -300,24 +281,18 @@ impl Rewrite for TemplateRewrite {
             }));
         }
         Some(RewriteAction::Instantiate {
-            template: super::rewrite::TemplatePattern(Arc::clone(&self.rooted)),
+            template: self.pattern.clone(),
             entry: 1,
             bindings: binding_vec,
         })
     }
 
     fn lhs_template(&self, out: &mut ExprArena) -> Option<ExprId> {
-        let env = pixelflow_ir::expr::Environment::default();
-        let (arena, roots) =
-            pixelflow_ir::expr::to_arena_roots(&self.rooted, &[self.rooted.entry_at(0)], &env);
-        Some(out.splice(&arena, roots[0]))
+        Some(out.splice_term(Term::closed(self.pattern.entry_at(0))))
     }
 
     fn rhs_template(&self, out: &mut ExprArena) -> Option<ExprId> {
-        let env = pixelflow_ir::expr::Environment::default();
-        let (arena, roots) =
-            pixelflow_ir::expr::to_arena_roots(&self.rooted, &[self.rooted.entry_at(1)], &env);
-        Some(out.splice(&arena, roots[0]))
+        Some(out.splice_term(Term::closed(self.pattern.entry_at(1))))
     }
 }
 
@@ -590,9 +565,7 @@ impl TemplateRewrite {
         }
 
         let name = format!("{}\u{2218}{}@{position:?}", a.name(), b.name());
-        Some(TemplateRewrite::from_arena(
-            name, arena, final_lhs, final_rhs,
-        ))
+        Some(TemplateRewrite::new(name, arena, final_lhs, final_rhs))
     }
 }
 
@@ -619,7 +592,7 @@ mod tests {
         let v1b = a.push_var(1);
         let neg = a.push_unary(OpKind::Neg, v1b);
         let rhs = a.push_binary(OpKind::Add, v0b, neg);
-        TemplateRewrite::from_arena("test_sub_to_add_neg", a, lhs, rhs)
+        TemplateRewrite::new("test_sub_to_add_neg", a, lhs, rhs)
     }
 
     #[test]
@@ -646,7 +619,7 @@ mod tests {
         let v0b = a.push_var(0);
         let lhs = a.push_binary(OpKind::Sub, v0, v0b);
         let zero = a.push_const(0.0);
-        let rule = TemplateRewrite::from_arena("test_self_sub", a, lhs, zero);
+        let rule = TemplateRewrite::new("test_self_sub", a, lhs, zero);
 
         let mut eg = EGraph::new();
         let x = eg.add(ENode::Var(0));
@@ -664,28 +637,5 @@ mod tests {
             rule.apply(&eg, other_root, &other_node).is_none(),
             "repeated metavariable must refuse two different classes"
         );
-    }
-
-    #[test]
-    fn dag_builder_template_rewrite() {
-        // `x - y`, `x + (-y)`, built directly via `dag::Builder` rather than
-        // derived from an `ExprArena` — the thing this test exists to
-        // exercise. `Builder`/`Id` are `pub(crate)` to `pixelflow_ir`, so
-        // this crate can no longer build that shape itself; the fixture
-        // lives in `pixelflow_ir::internal_test_support`, the one place
-        // still allowed to.
-        let rooted = pixelflow_ir::internal_test_support::template_rewrite_sub_fixture();
-        let rule = TemplateRewrite::new("test_dag_sub", rooted);
-        assert_eq!(rule.lhs().child_count(), 2);
-        assert_eq!(rule.rhs().child_count(), 2);
-
-        let mut eg = EGraph::new();
-        let x = eg.add(ENode::Var(0));
-        let y = eg.add(ENode::Var(1));
-        let sub = eg.add(ENode::apply(OpKind::Sub, &[x, y]));
-        let sub_root = eg.find(sub);
-        let sub_node = first_member(&eg, sub_root);
-        let action = rule.apply(&eg, sub_root, &sub_node).expect("must match");
-        matches!(action, RewriteAction::Instantiate { .. });
     }
 }

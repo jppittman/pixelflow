@@ -1,7 +1,7 @@
 //! What the runtime tier costs on a production glyph: how long saturation
 //! takes, and how big the arena it hands the emitter is.
 //!
-//! The measurement the pipeline *order* turns on. `optimize_runtime_arena` is
+//! The measurement the pipeline *order* turns on. `optimize_runtime` is
 //! a composition — link, saturate, legalize — and moving the legalizing steps
 //! from before the e-graph to after it changes both columns without changing
 //! the pixels, so neither goldens nor `kernel_glyph_optimize` can tell you

@@ -215,11 +215,9 @@ fn legalize_keeps_a_bare_reduce_and_its_size_does_not_track_the_extent() {
         // Legalized for a lattice, as a compile does. The lattice's loops are
         // the backend's, not the arena's, so every `Reduce` left is the
         // kernel's own.
-        let (legalized, new_root) = pixelflow_codegen::legalize_term(
-            kernel.term(),
-            pixelflow_ir::LatticeShape::new([1, 1]),
-        )
-        .expect("legalize");
+        let (legalized, new_root) =
+            pixelflow_codegen::legalize(kernel.term(), pixelflow_ir::LatticeShape::new([1, 1]))
+                .expect("legalize");
         let after = legalized.len();
         // From the root, not over every node: each rewrite appends and leaves
         // what it replaced behind, so the raw array still holds the pre-pass
