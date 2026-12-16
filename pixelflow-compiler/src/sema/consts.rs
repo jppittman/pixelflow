@@ -226,6 +226,25 @@ pub(crate) struct RangeScope<'a> {
     pub(crate) consts: &'a HashMap<Name, ConstValue>,
 }
 
+impl RangeScope<'_> {
+    /// An inlined count obeys the same exactness limit as a host argument.
+    pub(crate) fn argument(mut self, expr: &Expr) -> syn::Result<Count> {
+        let count = self.eval_usize(expr)?;
+        if let Count::Known(n) = count
+            && n > Fold::EXACT_BOUND
+        {
+            return Err(syn::Error::new(
+                expr.span(),
+                format!(
+                    "count argument {n} exceeds the exact f32 bound {}",
+                    Fold::EXACT_BOUND
+                ),
+            ));
+        }
+        Ok(count)
+    }
+}
+
 impl UsizeScope for RangeScope<'_> {
     fn usize_named(&mut self, name: &Ident) -> syn::Result<Count> {
         match self.consts.get(&Name::of(name)) {

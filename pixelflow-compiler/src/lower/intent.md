@@ -7,8 +7,11 @@ walk run at expansion or when the host function is called, or the first refusal.
 ## Owns
 - The one walk (`walk.rs`): `lower_entry` — uniforms declared first in
   `AnalyzedKernel::parameters` order, kernel parameters admitted next, then the
-  body children-first; a `let` one shared node, a helper inlined (β) in a frame
+  body children-first; a `let` one shared node, an entry or helper inlined (β) in a frame
   of its own, a `const` the value sema gave it, each fold one `Reduce`.
+- Records carry field handles in declaration order through the entry boundary. The same walk
+  distributes `.at` and selection over them and projects one term at a time.
+  [The slider](../../tests/slider.rs) compares the result to scalar kernels.
 - Where a term is built (`Site`, `mod.rs`): each step of the walk as a call.
 - The expansion site (`site.rs`): `Expansion`, an `ExprArena` at macro
   expansion for entries with no kernel parameters, and its
