@@ -30,8 +30,8 @@ use crate::fonts::loop_blinn::{MonotoneQuad, Piece};
 use crate::fonts::{Font, PIXEL_CENTER};
 use crate::test_support::program_digest;
 use pixelflow_core::Uniform;
-use pixelflow_ir::arena::{ExprArena, ExprId, ExprNode};
-use pixelflow_ir::{LatticeShape, OpKind};
+use pixelflow_ir::arena::{ExprArena, ExprId};
+use pixelflow_ir::{ExprData, LatticeShape, OpKind};
 use pixelflow_search::runtime::optimize_runtime;
 use std::collections::BTreeSet;
 
@@ -223,21 +223,16 @@ fn every_count_s_program_optimizes_estimate_free() {
 /// How many nodes reachable from `root` are a reciprocal estimate or a
 /// `Dwrt`.
 fn estimates_and_derivatives(arena: &ExprArena, root: ExprId) -> usize {
-    let mut seen = vec![false; arena.len()];
-    let mut stack = vec![root];
-    let mut n = 0;
-    while let Some(id) = stack.pop() {
-        if std::mem::replace(&mut seen[id.0 as usize], true) {
-            continue;
-        }
-        n += usize::from(matches!(
-            arena.node(id),
-            ExprNode::Unary(OpKind::Recip | OpKind::Rsqrt, _)
-                | ExprNode::Binary(OpKind::Dwrt, _, _)
-        ));
-        stack.extend(arena.children(id));
-    }
-    n
+    arena
+        .at(root)
+        .descendants()
+        .filter(|n| {
+            matches!(
+                (**n, n.child_count()),
+                (ExprData::Op(OpKind::Recip | OpKind::Rsqrt), 1) | (ExprData::Op(OpKind::Dwrt), 2)
+            )
+        })
+        .count()
 }
 
 /// The closed form's error bound at texel `(i, j)` of a `size`-px tile,
@@ -303,3 +298,24 @@ const SELECTED_PROGRAM_DIGESTS: [(usize, u32, u64); 6] = [
     (40, 2, 0x9ca1_2333_84ce_9993),
     (40, 16, 0xfbfb_17b4_d5ac_9b13),
 ];
+
+#[test]
+fn bands_match_an_unbroken_tile_across_clipped_and_reflected_curves() {
+    use crate::vector::Affine;
+    let font = Font::parse(FONT_DATA).unwrap();
+    let mut full = PathPrograms::new([33, 29]);
+    let mut bands = PathPrograms::new([33, 8]);
+    for ch in [' ', 'B', 'g', 'O'] {
+        let path = outline(&font, ch, 32).transformed(Affine([-1.2, 0.35, 0.2, 1.05, 16., -4.]));
+        let reference = full.draw(&PathRows::of(&path)).into_buffer();
+        let mut tiled = vec![0.; reference.len()];
+        bands.visit_coverage(&path, 29, |x, y, a| {
+            assert!((0.0..=1.).contains(&a) && a > 0.);
+            assert_eq!(tiled[y * 33 + x], 0.);
+            tiled[y * 33 + x] = a;
+        });
+        for (i, (&v, r)) in tiled.iter().zip(reference).enumerate() {
+            assert!((v - r).abs() < 0.0001, "{ch} pixel {i}: {v} vs {r}");
+        }
+    }
+}

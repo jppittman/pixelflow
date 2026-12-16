@@ -510,7 +510,7 @@ is `cargo run -p pixelflow-codegen --example byte_probe`, parent against head, u
 `PIXELFLOW_ISA=avx512` and `=avx2`, and NEON under qemu where an emitter changes.
 
 **Collisions.** #1431 (T1) touches, in the IR, `fold.rs`, `arena.rs`, `kernel.rs`,
-`key.rs`, `expr.rs`, `kind.rs`, a new lit.rs, `passes.rs`, `term.rs`, `term_arena.rs`,
+`key.rs`, `expr.rs`, `kind.rs`, a new lit.rs, `passes.rs`, `term.rs`, `term_arena.rs` (deleted in U7),
 `library.rs`, `lib.rs` and `intent.md`; in search, `fold_rules.rs`, `egraph/node.rs`,
 `graph.rs`, `graph/columns.rs`, `insert.rs`, `extract.rs`, `shift.rs`, `template.rs`,
 `witness.rs`, `math/algebra.rs`, `math/fusion.rs`, `math/trig.rs`, `nnue/mod.rs`; in

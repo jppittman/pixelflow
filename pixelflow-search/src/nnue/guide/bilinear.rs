@@ -168,10 +168,10 @@ fn pool_template_side(
         return [0.0; EMBED_DIM];
     };
     let mut bound: Vec<[f32; K]> = Vec::new();
-    let mut stack = alloc::vec![(root, 0usize)];
-    while let Some((id, depth)) = stack.pop() {
-        bound.push(shift_by(embeddings.get(arena.kind(id)), depth));
-        stack.extend(arena.children(id).map(|child| (child, depth + 1)));
+    let mut stack = alloc::vec![(arena.at(root), 0usize)];
+    while let Some((n, depth)) = stack.pop() {
+        bound.push(shift_by(embeddings.get(n.kind()), depth));
+        stack.extend(n.children().map(|child| (child, depth + 1)));
     }
     let scale = 1.0 / libm::sqrtf(bound.len() as f32);
     let mut out = [0.0f32; EMBED_DIM];

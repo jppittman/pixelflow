@@ -286,7 +286,7 @@ pub fn constant_platform_scene(rgba: [f32; 4], frame: [u32; 2]) -> Scene {
 /// # Panics
 ///
 /// Panics for a `P` with no packed RGBA form.
-pub(super) fn packed_shifts_of<P: Pixel>(what: &str) -> [u32; 4] {
+pub(crate) fn packed_shifts_of<P: Pixel>(what: &str) -> [u32; 4] {
     P::packed_shifts().unwrap_or_else(|| {
         panic!(
             "{what}: {} has no byte lanes to pack RGBA into",
