@@ -138,6 +138,30 @@ impl Pass for AttachProduct {
     }
 }
 
+impl crate::jit_cache::Cpu {
+    pub(crate) fn compile_rows(
+        &self,
+        kernel: &pixelflow_ir::Kernel,
+        shape: LatticeShape,
+        buffers: &[pixelflow_ir::arena::BufferDecl],
+        uniforms: &[pixelflow_ir::arena::UniformDecl],
+    ) -> Result<CompileResult, CompileError> {
+        use crate::backend::Backend;
+        let lanes =
+            core::num::NonZeroU32::new((crate::jit_vector_bytes() / 4) as u32).expect("SIMD width");
+        if crate::isa::detect() != crate::isa::Isa::Neon
+            || !shape.extent()[0].is_multiple_of(2 * lanes.get())
+        {
+            return self.compile(kernel, shape, buffers, uniforms);
+        }
+        let program = pixelflow_search::runtime::optimize_columns(kernel.term(), shape, lanes)
+            .map_err(CompileError::Optimization)?;
+        crate::backend::with_linked(&program.term, buffers, uniforms, |arena, root| {
+            compile_with_product(arena.term(root), shape, program.product)
+        })
+    }
+}
+
 pub(crate) fn compile_with_product(
     term: Term<'_>,
     shape: LatticeShape,
