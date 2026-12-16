@@ -26,11 +26,20 @@ pub(crate) trait Backend {
     ) -> Result<Self::Program, Self::Error> {
         let optimized = pixelflow_search::runtime::optimize_runtime(kernel.term(), shape)
             .map_err(CompileError::Optimization)?;
-        let (arena, root) = optimized.as_ref();
-        if buffers.is_empty() && uniforms.is_empty() {
-            return self.emit(arena, *root, shape);
-        }
-        let (linked, root) = arena.relink(*root, buffers, uniforms);
-        self.emit(&linked, root, shape)
+        with_linked(&optimized, buffers, uniforms, |arena, root| {
+            self.emit(arena, root, shape)
+        })
     }
+}
+pub(crate) fn with_linked<T>(
+    (arena, root): &(ExprArena, ExprId),
+    buffers: &[BufferDecl],
+    uniforms: &[UniformDecl],
+    emit: impl FnOnce(&ExprArena, ExprId) -> T,
+) -> T {
+    if buffers.is_empty() && uniforms.is_empty() {
+        return emit(arena, *root);
+    }
+    let (linked, root) = arena.relink(*root, buffers, uniforms);
+    emit(&linked, root)
 }
