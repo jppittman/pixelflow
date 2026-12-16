@@ -15,7 +15,7 @@ use std::collections::HashMap;
 /// built from a [`Manifold`](crate::Manifold) with every argument at its default
 /// ([`Manifold::block`](crate::Manifold::block)), written through the handles the scene kept
 /// ([`UniformBlock::set`]), and handed to
-/// [`BoundManifold::with_uniforms`](crate::BoundManifold::with_uniforms) — stripes on separate threads all read
+/// [`Manifold::with_uniforms`](crate::Manifold::with_uniforms) — stripes on separate threads all read
 /// one block immutably, and nothing is ambient. Setting a value touches no
 /// arena, runs no saturation, and compiles nothing.
 ///

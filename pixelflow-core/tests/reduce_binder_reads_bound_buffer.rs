@@ -33,8 +33,8 @@
 
 use std::sync::Arc;
 
-use pixelflow_core::{DiscreteManifold, Kernel, Lattice, Manifold};
-use pixelflow_ir::arena::BufferIdentity;
+use pixelflow_core::{DiscreteArgument, DiscreteParam};
+use pixelflow_core::{Kernel, Lattice, Manifold};
 
 /// Columns in the host table — distinct per column so a transposed
 /// (row, col) swap cannot pass by accident.
@@ -62,24 +62,24 @@ fn flatten_table() -> Vec<f32> {
 }
 
 /// Mint a fresh buffer identity, bind [`TABLE`] to it, and return both the
-/// identity/data pair ([`Manifold::bind`]'s shape) and the single-tap gather
-/// [`Kernel`] that reads it ([`DiscreteManifold::kernel_for`] — nearest-
+/// snapshot and the single-tap gather
+/// [`Kernel`] that reads it ([`DiscreteParam::nearest`] — nearest-
 /// neighbour, exact at in-range integer indices per the crate's own
 /// `floor`-then-`clamp` addressing).
-fn bind_table() -> ((BufferIdentity, Arc<Vec<f32>>), Kernel) {
-    let id = BufferIdentity::mint();
+fn bind_table() -> (DiscreteArgument, Kernel) {
+    let id = DiscreteParam::new([TABLE_COLS as u32, TABLE_ROWS as u32]);
     let data = Arc::new(flatten_table());
-    let table = DiscreteManifold::kernel_for(id, TABLE_COLS as u32, TABLE_ROWS as u32);
-    ((id, data), table)
+    let table = id.nearest();
+    (id.snapshot(data), table)
 }
 
 /// Compile `kernel` (which must read nothing but the buffer in `binding`),
 /// bind it, and collapse it to the single resulting scalar. The kernel is
 /// independent of X/Y here — the reduce binder is the only varying index —
 /// so a 1x1 lattice is enough to pull the one value out.
-fn collapse_scalar(kernel: &Kernel, binding: (BufferIdentity, Arc<Vec<f32>>)) -> f32 {
+fn collapse_scalar(kernel: &Kernel, binding: DiscreteArgument) -> f32 {
     let program = Manifold::compile(kernel, [1, 1]);
-    let bound = program.bind(&[binding]);
+    let bound = program.with_inputs(&[binding]);
     let out = Lattice::frame(1, 1).collapse(&bound);
     out.buffer()[0]
 }
@@ -211,14 +211,15 @@ fn legalize_keeps_a_bare_reduce_and_its_size_does_not_track_the_extent() {
     let legalized = |extent: u32| {
         let (_binding, table) = bind_table();
         let kernel = Kernel::sum_over(extent, |i| table.at(Kernel::constant(0.0), i));
-        let (arena, root) = kernel.parts();
-        let before = arena.len();
+        let before = kernel.term().node_count();
         // Legalized for a lattice, as a compile does. The lattice's loops are
         // the backend's, not the arena's, so every `Reduce` left is the
         // kernel's own.
-        let (legalized, new_root) =
-            pixelflow_codegen::legalize(arena, root, pixelflow_ir::LatticeShape::new([1, 1]))
-                .expect("legalize");
+        let (legalized, new_root) = pixelflow_codegen::legalize_term(
+            kernel.term(),
+            pixelflow_ir::LatticeShape::new([1, 1]),
+        )
+        .expect("legalize");
         let after = legalized.len();
         // From the root, not over every node: each rewrite appends and leaves
         // what it replaced behind, so the raw array still holds the pre-pass
@@ -314,7 +315,7 @@ fn a_second_composition_at_a_second_shape_reads_its_own_table() {
             table.at(Kernel::constant(col as f32), i).mul(i)
         });
         let program = Manifold::compile(&kernel, [3, 2]);
-        let bound = program.bind(&[binding]);
+        let bound = program.with_inputs(&[binding]);
         let out = Lattice::frame(3, 2).collapse(&bound);
         let want = host_column_weighted_sum(col);
         for (k, got) in out.buffer().iter().enumerate() {

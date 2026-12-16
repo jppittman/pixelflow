@@ -592,13 +592,11 @@ impl Optimizer {
 
     /// The cost model extraction aims at.
     ///
-    /// Read "aims at" literally: `extract_dag` is a heuristic, not an argmin.
-    /// It sums children's costs, which prices a tree — a shared
-    /// subexpression is charged once per use in the objective and once in
-    /// total in the emitted code. Extraction settles classes in cost order,
-    /// so a class is admitted only after the children of the candidate it
-    /// settles on, but the sum is still taken over a tree. Use
-    /// [`Optimizer::rerank`] for an objective that needs a guarantee.
+    /// Extraction compares a tree objective and a budgeted sharing-aware
+    /// objective by the resulting DAG cost. Both fold dependency components
+    /// bottom-up, refining finite witnesses within cycles until no single
+    /// improvement leaves every reader at least as cheap. Joint choices
+    /// across parents remain heuristic.
     #[must_use]
     pub fn cost(mut self, cost: CostModel) -> Self {
         self.cost = cost;
@@ -775,8 +773,8 @@ impl Optimizer {
         );
         // Both the cost and the term are those of the settlement — the DP's
         // table is priced after settlement rather than read off the DP
-        // (#1111) — and the term is well-founded by construction (settled in
-        // cost order).
+        // (#1111) — and the term is well-founded by construction (children chosen
+        // before their consumers).
         let dag = super::extract::extract_dag_over(
             problem,
             &Pricing {

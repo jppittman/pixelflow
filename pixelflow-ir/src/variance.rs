@@ -696,25 +696,20 @@ mod tests {
         ];
         for (referent, expected) in cases {
             let named = referent.by_ref();
-            let (arena, root) = named.parts();
-            let v = super::compute_arena_variance(arena);
-            assert_eq!(v[root.0 as usize], expected);
+            assert_eq!(named.root().variance(), expected);
         }
 
         // And it composes: a reference to an X-only kernel plus Y varies in
         // both, exactly as the spliced form would.
         let mixed = Kernel::x().sqrt().by_ref().add(&Kernel::y());
-        let (arena, root) = mixed.parts();
-        let v = super::compute_arena_variance(arena);
-        assert_eq!(v[root.0 as usize], Variance::X.union(Variance::Y));
+        assert_eq!(mixed.root().variance(), Variance::X.union(Variance::Y));
 
         // An unresolvable key claims nothing. `KernelKey::of` on a kernel
         // nobody interned is the honest way to get one: no store entry, so
         // no referent to read a variance off.
         let never = Kernel::x().mul(&Kernel::constant(1.0e-27));
-        let (never_arena, never_root) = never.parts();
         let mut orphaned = ExprArena::new();
-        let orphan = orphaned.push_ref(crate::key::KernelKey::of(never_arena, never_root));
+        let orphan = orphaned.push_ref(never.term().key());
         assert_eq!(
             super::compute_arena_variance(&orphaned)[orphan.0 as usize],
             Variance::ALL
@@ -758,9 +753,7 @@ mod tests {
         ];
         for (referent, cx, cy, expected) in cases {
             let applied = referent.by_ref().at(&cx, &cy);
-            let (arena, root) = applied.parts();
-            let v = super::compute_arena_variance(arena);
-            assert_eq!(v[root.0 as usize], expected, "{}", arena.display(root));
+            assert_eq!(applied.root().variance(), expected);
         }
     }
 
@@ -803,20 +796,16 @@ mod tests {
 
         // Σ_{i<4} (i + X) depends on X, not on the index it binds.
         let k = Kernel::sum_over(4, |i| i.add(&Kernel::x()));
-        let (arena, root) = k.parts();
-        let v = super::compute_arena_variance(arena);
-        assert_eq!(v[root.0 as usize], Variance::X);
+        assert_eq!(k.root().variance(), Variance::X);
 
         // Σ_{i<4} i depends on nothing at all: the index is bound, and it was
         // the body's only variable. This is the case that used to come back as
         // ALL — the analysis claimed maximal dependency for a closed term.
         let closed = Kernel::sum_over(4, Clone::clone);
-        let (arena, root) = closed.parts();
-        let v = super::compute_arena_variance(arena);
         assert!(
-            v[root.0 as usize].is_const(),
+            closed.root().variance().is_const(),
             "Σ_i i has no free variables, got {:?}",
-            v[root.0 as usize]
+            closed.root().variance()
         );
     }
 
@@ -825,18 +814,17 @@ mod tests {
     #[test]
     fn binder_index_is_a_variable_like_any_other() {
         use crate::Kernel;
-        use crate::arena::ExprNode;
 
         // Σ_{i<4} (i · Y): the product depends on both the index and Y.
         let k = Kernel::sum_over(4, |i| i.mul(&Kernel::y()));
-        let (arena, root) = k.parts();
-        let v = super::compute_arena_variance(arena);
 
         // The body — a fold's one child.
-        let ExprNode::Reduce { body, .. } = arena.node(root) else {
-            panic!("expected a Reduce at the root");
-        };
-        let body_v = v[body.0 as usize];
+        assert!(
+            matches!(*k.root(), crate::expr::ExprData::Reduce(_)),
+            "expected a Reduce at the root"
+        );
+        let body = k.root().children().next().expect("a fold has its body");
+        let body_v = body.variance();
 
         assert!(
             body_v.depends_on_binder(),
@@ -850,7 +838,7 @@ mod tests {
             "a value that changes per fold step cannot lift to frame scope"
         );
         // The result, by contrast, has lost the index.
-        assert_eq!(v[root.0 as usize], Variance::Y);
+        assert_eq!(k.root().variance(), Variance::Y);
     }
 
     /// Nested binders occupy distinct slots, and each consumes exactly its own.
@@ -863,9 +851,7 @@ mod tests {
             let i = i.clone();
             Kernel::sum_over(4, move |j| i.add(j).add(&Kernel::x()))
         });
-        let (arena, root) = k.parts();
-        let v = super::compute_arena_variance(arena);
-        assert_eq!(v[root.0 as usize], Variance::X);
+        assert_eq!(k.root().variance(), Variance::X);
     }
 
     /// Folds nest past four. Each level takes the lowest free slot, so six
@@ -875,7 +861,7 @@ mod tests {
     #[test]
     fn six_nested_binders_each_take_a_slot() {
         use crate::Kernel;
-        use crate::arena::ExprNode;
+        use crate::expr::ExprData;
 
         // Past four: the depth the byte-wide bitset could not hold.
         const DEPTH: usize = 6;
@@ -884,17 +870,17 @@ mod tests {
             let inner = k.clone();
             k = Kernel::sum_over(2, move |i| inner.add(i));
         }
-        let (arena, root) = k.parts();
-        let v = super::compute_arena_variance(arena);
         assert_eq!(
-            v[root.0 as usize],
+            k.root().variance(),
             Variance::X,
             "every binder is bound at the root"
         );
 
-        let mut slots: alloc::vec::Vec<u8> = (0..arena.len())
-            .filter_map(|i| match arena.node(crate::arena::ExprId(i as u32)) {
-                ExprNode::Reduce { fold, .. } => Some(fold.binder().slot()),
+        let mut slots: alloc::vec::Vec<u8> = k
+            .dag()
+            .iter()
+            .filter_map(|n| match *n {
+                ExprData::Reduce(header) => Some(header.fold().binder().slot()),
                 _ => None,
             })
             .collect();
@@ -909,25 +895,19 @@ mod tests {
         // inner index too — `Σ_i Σ_j f(i, j)` as `Σ_i Σ_j f(i, i)` — and
         // nothing downstream could tell. The placeholders sit past the whole
         // binder space, and this is the check that keeps them there.
-        for i in 0..arena.len() {
-            let id = crate::arena::ExprId(i as u32);
-            let ExprNode::Reduce { fold, body, .. } = arena.node(id) else {
+        for n in k.dag().iter() {
+            let ExprData::Reduce(header) = *n else {
                 continue;
             };
-            let own = fold.binder().var();
-            let mut reads_own = false;
-            let mut stack = alloc::vec![body];
-            while let Some(n) = stack.pop() {
-                if matches!(arena.node(n), ExprNode::Var(v) if v == own) {
-                    reads_own = true;
-                    break;
-                }
-                stack.extend(arena.children(n));
-            }
+            let own = header.fold().binder().var();
+            let body = n.children().next().expect("a fold has its body");
+            let reads_own = body
+                .descendants()
+                .any(|d| matches!(*d, ExprData::Var(v) if v == own));
             assert!(
                 reads_own,
                 "the fold binding slot {} lost its own index",
-                fold.binder().slot()
+                header.fold().binder().slot()
             );
         }
     }
@@ -985,6 +965,13 @@ mod tests {
         (0..arena.len()).all(|i| variance_from(arena, ExprId(i as u32)) == forward[i])
     }
 
+    /// Whether the rooted walk gives, at every node of `dag`, what its forward
+    /// table does.
+    fn dag_agrees_with_table(dag: &crate::dag::Dag<crate::expr::ExprData>) -> bool {
+        let forward = table(dag);
+        dag.iter().all(|n| n.variance() == forward[n])
+    }
+
     /// The rooted walk and the forward pass are one transfer function in two
     /// traversal orders, so they agree at every node: a fold with a value bound,
     /// a store, nested binders, and a name.
@@ -998,7 +985,7 @@ mod tests {
             let i = i.clone();
             Kernel::sum_over(4, move |j| i.add(j).add(&Kernel::x()))
         });
-        assert!(rooted_agrees_with_forward(nested.parts().0));
+        assert!(dag_agrees_with_table(nested.dag()));
 
         let slot = |s: u8| Binder::from_slot(s).expect("a binder slot");
         let mut folds = ExprArena::new();
@@ -1014,7 +1001,7 @@ mod tests {
         #[cfg(feature = "std")]
         {
             let named = Kernel::x().sqrt().by_ref().add(&Kernel::y());
-            assert!(rooted_agrees_with_forward(named.parts().0));
+            assert!(dag_agrees_with_table(named.dag()));
         }
     }
 }

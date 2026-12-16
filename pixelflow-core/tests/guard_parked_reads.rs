@@ -194,7 +194,7 @@ fn check_per_call(
     let mut block = program.block();
     for &v in values {
         block.set(u, v as f32).expect("u is this kernel's argument");
-        let bound = program.bind(&[]).with_uniforms(&block);
+        let bound = program.with_uniforms(&block);
         let baked = Lattice::frame(WIDTH, HEIGHT).collapse(&bound);
         compare(
             &format!("{name}, u = {v}"),

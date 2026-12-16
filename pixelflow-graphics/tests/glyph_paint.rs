@@ -16,7 +16,7 @@ fn painted_glyph_preserves_fractional_coverage() {
     let coverage = Lattice::frame(40, 40).bake_pixels(&glyph.kernel());
     let program = compile_packed_for::<Rgba8>(&glyph.paint(0xffffff, 0x000000), [40, 40]);
     let mut frame = Frame::<Rgba8>::new(40, 40);
-    Scene::Packed(program.bind_with(&[], &program.block())).render(&mut frame, 1);
+    Scene::Packed(program.frame_with(&program.block())).render(&mut frame, 1);
     assert!(coverage.buffer().iter().any(|&v| v > 0. && v < 1.));
     for (pixel, &v) in frame
         .as_bytes()

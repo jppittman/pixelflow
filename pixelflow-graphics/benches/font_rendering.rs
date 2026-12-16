@@ -108,7 +108,7 @@ fn bench_pixelflow_with_caching(c: &mut Criterion) {
         // Every glyph's coverage buffer travels with `centered` itself
         // (`Kernel::with_buffer_data`, seeded by `BilinearSampler::kernel`),
         // so there is nothing left to gather into a binding list here.
-        let bound = Manifold::compile(&centered, lattice.extent).bind(&[]);
+        let bound = Manifold::compile(&centered, lattice.extent);
 
         b.iter(|| black_box(lattice.collapse(black_box(&bound))));
     });

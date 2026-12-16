@@ -1,8 +1,9 @@
 //! # Color composition for 2-D and 3-D scenes
 //!
 //! A material returns an [`Rgba`]. Use [`Rgba::mix`] for fractional coverage
-//! and [`Rgba::select`] for a region where one entire color wins. Both
-//! preserve choices until the renderer packs the leaves. A ray [`Hit`] and
+//! and [`Rgba::select`] for a region where one entire color wins. A blend
+//! reads each input in channels. A choice reaching the packer directly
+//! selects between whole words. A ray [`Hit`] and
 //! an [SDF surface](crate::sdf::Surface) use the same color algebra.
 //!
 //! ## Analytic 3-D geometry
@@ -144,24 +145,24 @@ impl Rgba {
     /// Interpolate all four channels using coverage in [0, 1].
     /// Zero chooses the background, one chooses self. Coverage is independent
     /// of material alpha. This is linear interpolation, not source-over.
-    /// Existing whole-color choices remain outside the channel arithmetic.
     #[must_use]
     pub fn mix(&self, coverage: impl Into<Kernel>, background: &Self) -> Self {
-        let coverage = &coverage.into();
+        let coverage = coverage.into();
+        let front = self.channels();
+        let back = background.channels();
+        // b + (a - b) * t keeps equal channels (especially opaque alpha) exact.
+        Self::from(core::array::from_fn(|i| {
+            back[i].add(&front[i].sub(&back[i]).mul(&coverage))
+        }))
+    }
+
+    // A channel consumer projects each input independently. Distributing a
+    // binary operation through both choice trees would build their Cartesian
+    // product before the compiler even sees the shared predicates.
+    fn channels(&self) -> [Kernel; 4] {
         self.fold(
-            &|front| {
-                background.map_channels(&|back| {
-                    // `b + (a − b)·c`, not `b·(1 − c) + a·c`: where the two
-                    // channels are equal, `a − b` is exactly zero, so an
-                    // opaque alpha stays exactly opaque across repeated
-                    // layers, and two equal constants fold to themselves.
-                    core::array::from_fn(|i| {
-                        let (a, b) = (&front[i], &back[i]);
-                        b.add(&a.sub(b).mul(coverage))
-                    })
-                })
-            },
-            &|mask, yes: Rgba, no| yes.select(mask, &no),
+            &|channels| channels.clone(),
+            &|mask, yes: [Kernel; 4], no| core::array::from_fn(|i| mask.select(&yes[i], &no[i])),
         )
     }
 
@@ -576,16 +577,35 @@ mod tests {
     }
 
     #[test]
-    fn fractional_coverage_preserves_choices_and_interpolates_alpha() {
+    fn fractional_coverage_interpolates_selected_colors_and_alpha() {
         let mask = Kernel::x().lt(&k(1.));
         let front = Rgba::new(1., 0., 0., 0.5).select(&mask, &Rgba::rgb(0x00ff00));
         let back = Rgba::rgb(0x0000ff);
         let mixed = front.mix(0.25, &back);
-        assert_eq!(mixed.fold(&|_| 0, &|_, a, b| a + b + 1), 1);
+
         let field = crate::render::packed::packed_kernel(&mixed, [0, 8, 16, 24]);
         let pixels = bake(&field, 2, 1);
         assert_eq!(pixels[0].to_bits(), 0xdfbf003f);
         assert_eq!(pixels[1].to_bits(), 0xffbf3f00);
+    }
+
+    #[test]
+    fn mixing_independent_choices_avoids_the_product_of_their_leaves() {
+        let x = Kernel::x();
+        let y = Kernel::y();
+        let front = Rgba::rgb(0xff0000).select(&x.lt(&k(3.)), &Rgba::rgb(0x00ff00));
+        let back = Rgba::rgb(0x0000ff).select(&y.lt(&k(1.)), &Rgba::rgb(0));
+        let mixed = front.mix(0.5, &back);
+        assert_eq!(mixed.fold(&|_| 1, &|_, a, b| a + b), 1);
+        for shifts in [[0, 8, 16, 24], [16, 8, 0, 24]] {
+            let field = crate::render::packed::packed_kernel(&mixed, shifts);
+            for (i, pixel) in bake(&field, 9, 2).iter().enumerate() {
+                let (r, g) = if i % 9 < 3 { (127, 0) } else { (0, 127) };
+                let b = if i < 9 { 127 } else { 0 };
+                let expected = (r << shifts[0]) | (g << shifts[1]) | (b << shifts[2]) | (255 << 24);
+                assert_eq!(pixel.to_bits(), expected, "pixel {i}, shifts {shifts:?}");
+            }
+        }
     }
 
     /// The camera's rays are unit length.

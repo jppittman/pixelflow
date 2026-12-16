@@ -1,10 +1,10 @@
 //! # The cell grid as a packed program
 //!
 //! [`pixelflow_core::CellGridShape`] denotes four channel kernels over two
-//! bound buffers — cell data and a coverage atlas — and knows nothing about
+//! bound inputs — cell data and a coverage atlas — and knows nothing about
 //! bytes or pixel formats. This is the instance that turns them into a frame:
 //! the four channels packed to one `u32` pixel in IR ([`PackedManifold`]) for a
-//! given byte order, with the two buffers bound per frame.
+//! given byte order, with the two inputs bound per frame.
 //!
 //! [`CellGridView`] specializes geometry until resize. For animated geometry,
 //! [`CellGridPackedManifold`] accepts a uniform block. Both compile the same
@@ -16,7 +16,7 @@
 use std::sync::Arc;
 
 use pixelflow_core::{
-    CellGridBuffers, CellGridKernels, CellGridMetrics, CellGridShape, CellGridSlots, IndexRange,
+    CellGridInputs, CellGridKernels, CellGridMetrics, CellGridShape, CellGridSlots, IndexRange,
     PlaneRegion, UniformBlock,
 };
 
@@ -35,7 +35,7 @@ struct Specialization {
     metrics: CellGridMetrics,
     grid: [u32; 2],
     packed: PackedManifold,
-    buffers: CellGridBuffers,
+    inputs: CellGridInputs,
     border: u32,
 }
 
@@ -78,7 +78,7 @@ impl CellGridView {
                     shape,
                     metrics,
                     packed,
-                    buffers: kernels.buffers,
+                    inputs: kernels.inputs,
                     border,
                     grid,
                 })
@@ -86,9 +86,10 @@ impl CellGridView {
         };
         view.border = border;
         CellGridPackedFrame {
-            frame: view
-                .packed
-                .bind(&[(view.buffers.cells, cells), (view.buffers.atlas, atlas)]),
+            frame: view.packed.frame_for(&[
+                view.inputs.cells.snapshot(cells),
+                view.inputs.atlas.snapshot(atlas),
+            ]),
             grid: view.grid,
             border,
         }
@@ -103,7 +104,7 @@ impl CellGridView {
 /// [`CellGridPackedManifold::frame`].
 pub struct CellGridPackedManifold {
     shape: CellGridShape,
-    buffers: CellGridBuffers,
+    inputs: CellGridInputs,
     slots: CellGridSlots,
     /// The word painted over the frame indices outside the grid, packed for
     /// this program's shifts. Not in the kernel: a constant on a range is
@@ -136,28 +137,7 @@ fn compile_channels<S>(
     kernels: &CellGridKernels<S>,
     shifts: [u32; 4],
 ) -> PackedManifold {
-    let packed = PackedManifold::compile(&Rgba::from(&kernels.channels), shifts, extent);
-    // Identity-merge across the four channels' splices is load-bearing:
-    // all cell reads and atlas taps must land in the same two slots a
-    // frame binds. A third slot means splice stopped merging — refuse.
-    let decls = packed.buffers();
-    assert_eq!(
-        decls
-            .iter()
-            .filter(|d| d.id == kernels.buffers.cells)
-            .count(),
-        1,
-        "packed cell-grid kernel did not merge its cell reads to one slot"
-    );
-    assert_eq!(
-        decls
-            .iter()
-            .filter(|d| d.id == kernels.buffers.atlas)
-            .count(),
-        1,
-        "packed cell-grid kernel did not merge its atlas taps to one slot"
-    );
-    packed
+    PackedManifold::compile(&Rgba::from(&kernels.channels), shifts, extent)
 }
 
 impl CellGridPackedManifold {
@@ -176,10 +156,10 @@ impl CellGridPackedManifold {
     pub fn compile(shape: CellGridShape, default_bg: [f32; 4], shifts: [u32; 4]) -> Self {
         let kernels = shape.channel_kernels();
         let packed = compile_channels([shape.frame_w, shape.frame_h], &kernels, shifts);
-        let CellGridKernels { buffers, slots, .. } = kernels;
+        let CellGridKernels { inputs, slots, .. } = kernels;
         Self {
             shape,
-            buffers,
+            inputs,
             slots,
             border: pack_scalar(default_bg, shifts),
             packed,
@@ -223,7 +203,7 @@ impl CellGridPackedManifold {
     /// prepares the next one.
     ///
     /// `params` is required rather than defaulted, and goes through
-    /// [`PackedManifold::bind_with`]: the plain `bind` **refuses** a program
+    /// [`PackedManifold::frame_with`]: the plain `bind` **refuses** a program
     /// that has arguments, precisely so a frame cannot silently render at the
     /// slots' defaults — a one-point-cell grid is a picture, and a plausible
     /// wrong picture is the worst kind.
@@ -240,8 +220,11 @@ impl CellGridPackedManifold {
         atlas: Arc<Vec<f32>>,
     ) -> CellGridPackedFrame {
         CellGridPackedFrame {
-            frame: self.packed.bind_with(
-                &[(self.buffers.cells, cells), (self.buffers.atlas, atlas)],
+            frame: self.packed.frame_with_inputs(
+                &[
+                    self.inputs.cells.snapshot(cells),
+                    self.inputs.atlas.snapshot(atlas),
+                ],
                 &params.block,
             ),
             grid: params.grid,
@@ -545,7 +528,7 @@ mod tests {
             let frame = view.frame(TINY_SHAPE, metrics, border, [cells.clone(), atlas.clone()]);
             let program = &view.current.as_ref().unwrap().packed;
             assert!(program.uniforms().is_empty());
-            assert_eq!(program.buffers().len(), 2);
+
             let expected =
                 reference.frame(&reference.params(&metrics), cells.clone(), atlas.clone());
             assert_eq!(
@@ -560,7 +543,7 @@ mod tests {
     #[test]
     fn fixed_geometry_folds_metric_arithmetic() {
         use pixelflow_ir::{ExprNode, LatticeShape, OpKind};
-        use pixelflow_search::runtime::optimize_runtime_arena;
+        use pixelflow_search::runtime::optimize_runtime;
         let shape = CellGridShape {
             cols: 200,
             rows: 60,
@@ -585,10 +568,8 @@ mod tests {
                 &Rgba::from(&channels),
                 super::super::scene::packed_shifts_of::<super::super::color::PlatformPixel>("test"),
             );
-            let (arena, root) = kernel.parts();
-            let optimized = optimize_runtime_arena(
-                arena,
-                root,
+            let optimized = optimize_runtime(
+                kernel.term(),
                 LatticeShape::new([shape.frame_w, shape.frame_h]),
             )
             .expect("grid optimization");
@@ -960,18 +941,18 @@ mod tests {
             ..TINY_SHAPE
         };
         let CellGridKernels {
-            channels, buffers, ..
+            channels, inputs, ..
         } = shape.channel_kernels();
         let kernel = packed_kernel(&Rgba::from(&channels), RGBA_SHIFTS);
-        let (linked, _) = kernel.linked_parts();
+        let linked = kernel.linked();
         let slots = linked.buffers();
         assert_eq!(
-            slots.iter().filter(|d| d.id == buffers.cells).count(),
+            slots.iter().filter(|d| inputs.cells.matches(d)).count(),
             1,
             "all four channels' cell reads, one buffer, one slot"
         );
         assert_eq!(
-            slots.iter().filter(|d| d.id == buffers.atlas).count(),
+            slots.iter().filter(|d| inputs.atlas.matches(d)).count(),
             1,
             "all four channels' atlas taps, one slot"
         );
@@ -1000,9 +981,8 @@ mod tests {
             ..TINY_SHAPE
         };
         let kernel = packed_kernel(&Rgba::from(&shape.channel_kernels().channels), RGBA_SHIFTS);
-        let (arena, root) = kernel.linked_parts();
         assert_eq!(
-            reachable_nodes(&arena, root),
+            kernel.linked().term().node_count(),
             125,
             "composed packed node count (4 channels, hash-consed, plus the pack)"
         );
@@ -1022,7 +1002,7 @@ mod tests {
     #[test]
     fn the_cell_grid_program_selects_what_it_selected() {
         use crate::test_support::program_digest;
-        use pixelflow_search::runtime::optimize_runtime_arena;
+        use pixelflow_search::runtime::optimize_runtime;
 
         const FRAME_SHAPE: CellGridShape = CellGridShape {
             cols: 80,
@@ -1036,10 +1016,9 @@ mod tests {
             .map(|shifts| {
                 let channels = FRAME_SHAPE.channel_kernels().channels;
                 let kernel = packed_kernel(&Rgba::from(&channels), shifts);
-                let (arena, root) = kernel.parts();
                 let lattice =
                     pixelflow_ir::LatticeShape::new([FRAME_SHAPE.frame_w, FRAME_SHAPE.frame_h]);
-                let optimized = optimize_runtime_arena(arena, root, lattice)
+                let optimized = optimize_runtime(kernel.term(), lattice)
                     .unwrap_or_else(|_| panic!("shifts {shifts:?}: the program declined"));
                 let (out, out_root) = &*optimized;
                 // Cell boundaries depend on exact reciprocals. The scheduler
@@ -1066,9 +1045,10 @@ mod tests {
 
     /// `(shifts, digest)` under `RGBA_SHIFTS` then `BGRA_SHIFTS`: the
     /// selection the production optimizer makes for the cell-grid program.
+    // Re-recorded for demand-aware extraction across cyclic components.
     const SELECTED_CELL_GRID_DIGESTS: [([u32; 4], u64); 2] = [
-        (RGBA_SHIFTS, 0x90c1_2d8c_a780_f376),
-        (BGRA_SHIFTS, 0xa8a7_df29_0f74_96d1),
+        (RGBA_SHIFTS, 0xfcb7_d746_5185_b813),
+        (BGRA_SHIFTS, 0xb5f9_0e95_9ce1_433e),
     ];
 
     #[test]
@@ -1121,8 +1101,8 @@ mod tests {
     }
 
     /// **The metric cannot arrive by default.** The packed program declares
-    /// arguments, and `PackedManifold::bind` refuses a program that has any —
-    /// so the only way to a frame is `bind_with` and a block, which is what
+    /// arguments, and `PackedManifold::frame` refuses a program that has any —
+    /// so the only way to a frame is `frame_with` and a block, which is what
     /// `CellGridPackedManifold::frame` requires a `CellGridPackedParams` for.
     /// Without that refusal, a caller who forgot the metric would get a grid
     /// of one-point cells: a picture, and a plausible one.
@@ -1137,7 +1117,7 @@ mod tests {
         let CellGridKernels { channels, .. } = shape.channel_kernels();
         let packed = PackedManifold::compile(&Rgba::from(&channels), RGBA_SHIFTS, [8, 4]);
         assert_eq!(packed.uniforms().len(), 6, "one slot per metric");
-        let _refused = packed.bind(&[]);
+        let _refused = packed.frame();
     }
 
     /// Production saturation telemetry, stage 1 of 2
@@ -1145,7 +1125,7 @@ mod tests {
     /// the packed cell-grid arena core-term actually compiles, for the
     /// geometries it actually compiles it at, so the measurer in
     /// `pixelflow-search/src/runtime.rs` (`production_telemetry`) can replay
-    /// `optimize_runtime_arena`'s calls on it and keep the `SaturationResult`
+    /// `optimize_runtime`'s calls on it and keep the `SaturationResult`
     /// production discards. Lives here because `packed_kernel` is private to
     /// this crate, and stays private itself.
     ///
@@ -1196,13 +1176,13 @@ mod tests {
                 frame_h: (rows as f32 * cell_h).round() as u32,
             };
             let kernel = packed_kernel(&Rgba::from(&shape.channel_kernels().channels), RGBA_SHIFTS);
-            let (arena, root) = kernel.parts();
+            let (arena, root) = crate::test_support::owned_term(&kernel);
             let name = format!("cellgrid:{label}");
             let path = dir.join(format!("cellgrid_{label}.arena"));
-            dump_arena(arena, root, &name, &path);
+            dump_arena(&arena, root, &name, &path);
             println!(
                 "{name}: {} reachable nodes -> {}",
-                reachable_nodes(arena, root),
+                reachable_nodes(&arena, root),
                 path.display()
             );
         }
@@ -1294,13 +1274,13 @@ mod tests {
 
         for (label, color) in [("chrome", &chrome), ("psychedelic", &psychedelic)] {
             let kernel = packed_kernel(color, RGBA_SHIFTS);
-            let (arena, root) = kernel.parts();
+            let (arena, root) = crate::test_support::owned_term(&kernel);
             let name = format!("scene:{label}");
             let path = dir.join(format!("scene_{label}.arena"));
-            dump_arena(arena, root, &name, &path);
+            dump_arena(&arena, root, &name, &path);
             println!(
                 "{name}: {} reachable nodes, {} tree nodes -> {}",
-                reachable_nodes(arena, root),
+                reachable_nodes(&arena, root),
                 arena.node_count_subtree(root),
                 path.display()
             );
@@ -1317,14 +1297,14 @@ mod tests {
             Kernel::over_values(Monoid::SUM, &Kernel::constant(0.0), &count.kernel(), |i| {
                 Kernel::x().mul(i)
             });
-        let (arena, root) = kernel.parts();
+        let (arena, root) = crate::test_support::owned_term(&kernel);
         // Per-process, as the corpus tests' paths are: two test processes at
         // once must not write and remove one file between them.
         let path = std::env::temp_dir().join(format!(
             "the_dump_writes_a_value_bounds_child_{}.arena",
             std::process::id()
         ));
-        dump_arena(arena, root, "value-bound", &path);
+        dump_arena(&arena, root, "value-bound", &path);
         let text = std::fs::read_to_string(&path).expect("read the dump back");
         std::fs::remove_file(&path).expect("remove the dump");
 
@@ -1451,7 +1431,7 @@ mod tests {
                 | ExprNode::Nary(..)
                 | ExprNode::Ref(_)
                 | ExprNode::Apply(..)) => {
-                    panic!("{name}: production arena contains {other:?}, which optimize_runtime_arena bails on")
+                    panic!("{name}: production arena contains {other:?}, which optimize_runtime bails on")
                 }
             }
             .expect("fmt");

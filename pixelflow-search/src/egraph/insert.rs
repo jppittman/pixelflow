@@ -10,7 +10,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use pixelflow_ir::fold::{Bound, FoldHeader};
-use pixelflow_ir::{Children, Ir, Lit, Shape};
+use pixelflow_ir::{Children, ExprData, Ir, Lit, Node, Shape, SideTable, Term};
 
 use super::graph::EGraph;
 use super::node::{EClassId, ENode};
@@ -244,21 +244,203 @@ fn literal<I: Ir>(term: &I, r: I::Ref) -> Option<Lit> {
     }
 }
 
-/// [`insert`] of a term: the term spliced into an arena of its own, then
-/// inserted (docs/compiler/2026-12-14-one-term-two-phases.md §2). The arena
-/// is the walk's and is dropped; the e-class is the graph's.
+/// [`insert`] of a term, read straight from its [`Node`]s: nothing is copied
+/// (docs/compiler/2026-12-14-one-term-two-phases.md §2). Either phase's term
+/// goes in the same way — an open arena's `term(id)` or a kernel's `term()`.
+///
+/// The same walk as [`insert`], with the same declines and the same classes:
+/// memoized on the node (a [`SideTable`] over the term's graph, so a shared
+/// node is walked once), iterative, and reachable-only.
 ///
 /// # Errors
 ///
 /// As [`insert`].
+///
+/// # Panics
+///
+/// As [`insert`]: on a fold index that escaped its builder (a placeholder),
+/// and on a value bound that is a mask literal.
 pub fn insert_term(
-    term: pixelflow_ir::Term<'_>,
+    term: Term<'_>,
     egraph: &mut EGraph,
     vocab: Vocabulary,
 ) -> Result<EClassId, Declined> {
-    let mut arena = pixelflow_ir::ExprArena::new();
-    let root = arena.splice_term(term);
-    insert(&arena, root, egraph, vocab)
+    enum Task<'a> {
+        /// Resolve children first, then build this node.
+        Visit(Node<'a, ExprData>),
+        /// Children are on the result stack; pop and build.
+        Complete(Node<'a, ExprData>),
+    }
+
+    let root = term.node();
+    let mut memo: SideTable<Option<EClassId>> = root.dag().side_table(None);
+    let mut tasks: Vec<Task<'_>> = alloc::vec![Task::Visit(root)];
+    let mut built: Vec<EClassId> = Vec::new();
+
+    while let Some(task) = tasks.pop() {
+        match task {
+            Task::Visit(n) => {
+                if let Some(class) = memo[n] {
+                    built.push(class);
+                    continue;
+                }
+                let class = match *n.get() {
+                    ExprData::Var(i) => egraph.add(ENode::Var(i)),
+                    ExprData::Placeholder(identity) => {
+                        panic!(
+                            "insert_term: fold index scope {identity} escaped without its binder"
+                        )
+                    }
+                    ExprData::Const(v) => egraph.add(ENode::Const(v)),
+                    ExprData::Param(i) => match vocab {
+                        Vocabulary::Templates => egraph.add(ENode::Param(i)),
+                        Vocabulary::Runtime => return Err(Declined::Param(i)),
+                    },
+                    ExprData::Ref(key) => match (vocab, egraph.unit_variance(key)) {
+                        (Vocabulary::Runtime, Some(_)) => egraph.add(ENode::Ref { key }),
+                        _ => return Err(Declined::Ref(key)),
+                    },
+                    ExprData::Apply(key) => return Err(Declined::Apply(key)),
+                    ExprData::Buffer(b) => {
+                        let decl = term.env().buffers.get(usize::from(b.0)).unwrap_or_else(|| {
+                            panic!("insert: Buffer({}) is not declared by its term", b.0)
+                        });
+                        egraph.add(ENode::Buffer(*decl))
+                    }
+                    ExprData::Uniform(u) => {
+                        let decl = usize::try_from(u.0)
+                            .ok()
+                            .and_then(|slot| term.env().uniforms.get(slot))
+                            .unwrap_or_else(|| {
+                                panic!("insert: Uniform({}) is not declared by its term", u.0)
+                            });
+                        egraph.add(ENode::Uniform(*decl))
+                    }
+                    ExprData::Op(kind) => {
+                        // Check before descending so an unrepresentable op
+                        // is reported at the node that carries it.
+                        if !vocab.admits(kind) {
+                            return Err(Declined::Op(kind));
+                        }
+                        if n.child_count() != kind.arity() {
+                            return Err(Declined::Arity {
+                                op: kind,
+                                operands: n.child_count(),
+                            });
+                        }
+                        tasks.push(Task::Complete(n));
+                        // A shift's count is the shift's own parameter, not
+                        // a term to visit: only its operand is.
+                        if let Some(direction) = ShiftDirection::of(kind) {
+                            let Some((operand, _)) = shift::spelled_node(n) else {
+                                return Err(Declined::ShiftCount(direction));
+                            };
+                            tasks.push(Task::Visit(operand));
+                            continue;
+                        }
+                        // Reverse, so children pop in operand order.
+                        let children: Vec<_> = n.children().collect();
+                        tasks.extend(children.into_iter().rev().map(Task::Visit));
+                        continue;
+                    }
+                    // No vocabulary check: a fold is not an op, so there is
+                    // nothing for a vocabulary to admit or refuse. It enters
+                    // as itself, under either.
+                    ExprData::Reduce(header) => {
+                        // Constness discovered as `push_reduce` discovers it: a
+                        // value bound whose term is a literal naming a count
+                        // is the node's data, neither visited nor made a
+                        // class. Refused before anything is built.
+                        let (body, lo, hi) = fold_parts(n, header);
+                        let (lo, hi) = Bound::discover(lo, hi, node_literal)
+                            .unwrap_or_else(|refusal| panic!("{refusal}: {:?}", header.fold()));
+                        tasks.push(Task::Complete(n));
+                        // Reverse, so children pop in `children()` order: the
+                        // body, then `lo`'s, then `hi`'s.
+                        for child in [hi.value(), lo.value()].into_iter().flatten() {
+                            tasks.push(Task::Visit(child));
+                        }
+                        tasks.push(Task::Visit(body));
+                        continue;
+                    }
+                };
+                memo[n] = Some(class);
+                built.push(class);
+            }
+            Task::Complete(n) => {
+                if let Some(class) = memo[n] {
+                    built.push(class);
+                    continue;
+                }
+                let class = match *n.get() {
+                    ExprData::Op(kind) => match ShiftDirection::of(kind) {
+                        Some(direction) => {
+                            let (_, count) = shift::spelled_node(n)
+                                .expect("the count was checked when the shift was visited");
+                            let operand = built.pop().expect("the operand was visited first");
+                            egraph.add(ENode::Shift {
+                                direction,
+                                count,
+                                operand,
+                            })
+                        }
+                        None => {
+                            let start = built.len() - n.child_count();
+                            let node = ENode::apply(kind, &built[start..]);
+                            built.truncate(start);
+                            egraph.add(node)
+                        }
+                    },
+                    ExprData::Reduce(header) => {
+                        let (_, lo, hi) = fold_parts(n, header);
+                        let (lo, hi) = Bound::discover(lo, hi, node_literal)
+                            .expect("a fold's bounds were discovered when it was visited");
+                        // The header refuses a value bound its fold cannot
+                        // take before `built` is touched.
+                        let header = FoldHeader::new(header.fold(), lo.erased(), hi.erased());
+                        let start = built.len() - header.arity();
+                        let (lo, hi) = header.attach(built[start + 1..].iter().copied());
+                        let node = ENode::reduce(header.fold(), lo, hi, built[start]);
+                        built.truncate(start);
+                        egraph.add(node)
+                    }
+                    _ => unreachable!("Complete is scheduled only for compound shapes"),
+                };
+                memo[n] = Some(class);
+                built.push(class);
+            }
+        }
+    }
+
+    Ok(built.pop().expect("insert_term: root produced no e-class"))
+}
+
+/// A fold node's body and its bounds, each a literal or the child that
+/// computes it: the node's children after the body are the value bounds, in
+/// the header's order.
+fn fold_parts<'a>(
+    n: Node<'a, ExprData>,
+    header: FoldHeader,
+) -> (
+    Node<'a, ExprData>,
+    Bound<Node<'a, ExprData>>,
+    Bound<Node<'a, ExprData>>,
+) {
+    let mut children = n.children();
+    let body = children
+        .next()
+        .expect("a Reduce node has its body as its first child");
+    let (lo, hi) = header.attach(children);
+    (body, lo, hi)
+}
+
+/// The literal `n` is, if it is one: how a fold's value bound is read for
+/// the count it may name (`Bound::discover`).
+fn node_literal(n: Node<'_, ExprData>) -> Option<Lit> {
+    match *n.get() {
+        ExprData::Const(lit) => Some(lit),
+        _ => None,
+    }
 }
 
 /// The classes [`insert`] makes from `root`, without making them — the size
@@ -325,6 +507,52 @@ mod tests {
         let y = arena.push_var(1);
         let root = arena.push_binary(OpKind::Mul, reference, y);
         (arena, root, reference, key)
+    }
+
+    /// **One walk, two readings.** `insert_term` reads a kernel's layout in
+    /// place and `insert` reads the arena spliced from it; a graph that took
+    /// the first finds the second already there — the same class, no class
+    /// added — and a term one declines the other declines the same way.
+    #[test]
+    fn insert_term_agrees_with_insert_on_the_equivalent_arena() {
+        let n = pixelflow_ir::Uniform::new(8.0);
+        let shared = Kernel::x().mul(&Kernel::y());
+        let kernels = [
+            shared
+                .add(&shared)
+                .mul_add(&Kernel::constant(2.5), &Kernel::x()),
+            Kernel::sum_over(4, |i| Kernel::x().mul(i)),
+            Kernel::over_values(
+                pixelflow_ir::Monoid::SUM,
+                &Kernel::constant(0.0),
+                &n.kernel(),
+                |i| Kernel::x().mul(i),
+            ),
+            Kernel::x().mul(&n.kernel()).sqrt(),
+        ];
+        for kernel in &kernels {
+            let mut arena = ExprArena::new();
+            let root = arena.splice_term(kernel.term());
+            let mut eg = EGraph::new();
+            let by_term = insert_term(kernel.term(), &mut eg, Vocabulary::Runtime).expect("term");
+            let classes = eg.num_classes();
+            let by_arena = insert(&arena, root, &mut eg, Vocabulary::Runtime).expect("arena");
+            assert_eq!(eg.find(by_term), eg.find(by_arena));
+            assert_eq!(eg.num_classes(), classes, "the arena added nothing new");
+        }
+
+        let named = Kernel::x().mul(&Kernel::constant(5.5));
+        let key = KernelStore::intern(&named);
+        for declining in [named.by_ref().add(&Kernel::y()), Kernel::x().by_ref().dx()] {
+            let mut arena = ExprArena::new();
+            let root = arena.splice_term(declining.term());
+            for vocab in [Vocabulary::Runtime, Vocabulary::Templates] {
+                let by_arena = insert(&arena, root, &mut EGraph::new(), vocab);
+                let by_term = insert_term(declining.term(), &mut EGraph::new(), vocab);
+                assert_eq!(by_term, by_arena);
+                assert!(by_term.is_err(), "{key:?} was never admitted");
+            }
+        }
     }
 
     /// A unit the graph admitted inserts as one opaque leaf, its key and
