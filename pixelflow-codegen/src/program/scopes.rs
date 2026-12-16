@@ -59,6 +59,7 @@ impl Pass for Nest {
         }
         let (body, pending) = extract_folds(schedule, &variance);
         let mut scoped = ScopedSchedule {
+            product: None,
             body: ScopeRegion {
                 schedule: body,
                 analysis: (),

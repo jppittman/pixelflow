@@ -968,6 +968,13 @@ impl Selection {
                     .map(|&operand| ids[operand]),
             );
             let id = match self.node(egraph, position) {
+                ENode::Collect { .. }
+                | ENode::At { .. }
+                | ENode::Pair(_)
+                | ENode::Lift { .. }
+                | ENode::Extent(_) => {
+                    unreachable!("a collection cannot occur inside a scalar expression")
+                }
                 ENode::Var(var) => arena.push_var(*var),
                 ENode::Const(lit) => arena.push_lit(*lit),
                 // One slot per distinct identity, and the assertion that a
@@ -1041,8 +1048,16 @@ impl Selection {
         problem: Problem<'_>,
         pricing: &Pricing<'_, C>,
     ) -> ChoiceCost {
+        self.price_evaluations(problem, pricing.costs, |v| pricing.shape.evals(v))
+    }
+
+    pub(super) fn price_evaluations<C: CostFunction>(
+        &self,
+        problem: Problem<'_>,
+        costs: &C,
+        evals: impl Fn(Variance) -> u64,
+    ) -> ChoiceCost {
         let egraph = problem.egraph();
-        let Pricing { costs, shape } = *pricing;
         let mut tree: Vec<usize> = Vec::with_capacity(self.len());
         let mut variance: Vec<Variance> = Vec::with_capacity(self.len());
         let mut owns: Vec<usize> = Vec::with_capacity(self.len());
@@ -1068,7 +1083,7 @@ impl Selection {
             // the same literals.
             let twin = node.literal_twin(|class| self.node(egraph, pick_of(class)).literal());
             let form = twin.as_ref().unwrap_or(node);
-            let own = weighted_own(costs, form, shape.evals(node_variance));
+            let own = weighted_own(costs, form, evals(node_variance));
             // Saturating throughout: a tree cost is exponential in the sharing
             // it refuses to price, so it reaches the ceiling on real inputs,
             // and a fold whose monoid has no combiner is priced
@@ -2266,6 +2281,13 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder> Settling for TreePricer<'_,
         let form = twin.as_ref().unwrap_or(node);
         let own = weighted_own(self.dp.costs, form, self.dp.shape.evals(var));
         let cost = match node {
+            ENode::Collect { .. }
+            | ENode::At { .. }
+            | ENode::Pair(_)
+            | ENode::Lift { .. }
+            | ENode::Extent(_) => {
+                unreachable!("a collection cannot occur inside a scalar expression")
+            }
             ENode::Var(_)
             | ENode::Const(_)
             | ENode::Buffer(_)
@@ -3127,6 +3149,13 @@ mod tests {
                 let node_var = node_variance(egraph.as_frozen(), node, &best_var, canonical);
                 let own = weighted_own(costs, node, shape.evals(node_var));
                 let this_node_cost = match node {
+                    ENode::Collect { .. }
+                    | ENode::At { .. }
+                    | ENode::Pair(_)
+                    | ENode::Lift { .. }
+                    | ENode::Extent(_) => {
+                        unreachable!("a collection cannot occur inside a scalar expression")
+                    }
                     ENode::Var(_)
                     | ENode::Const(_)
                     | ENode::Buffer(_)
@@ -4026,6 +4055,13 @@ mod tests {
     impl CostFunction for VarAboveTwoNegs {
         fn node_cost(&self, node: &ENode, _parent: Option<pixelflow_ir::OpKind>) -> usize {
             match node {
+                ENode::Collect { .. }
+                | ENode::At { .. }
+                | ENode::Pair(_)
+                | ENode::Lift { .. }
+                | ENode::Extent(_) => {
+                    unreachable!("a collection cannot occur inside a scalar expression")
+                }
                 ENode::Var(_) => VAR_ABOVE_TWO_NEGS,
                 ENode::Op { .. } | ENode::Shift { .. } | ENode::Reduce { .. } => 1,
                 ENode::Const(_)
@@ -4654,6 +4690,13 @@ mod tests {
     impl CostFunction for SinAboveTheCycleSentinel {
         fn node_cost(&self, node: &ENode, _parent: Option<pixelflow_ir::OpKind>) -> usize {
             match node {
+                ENode::Collect { .. }
+                | ENode::At { .. }
+                | ENode::Pair(_)
+                | ENode::Lift { .. }
+                | ENode::Extent(_) => {
+                    unreachable!("a collection cannot occur inside a scalar expression")
+                }
                 ENode::Op { op, .. } if *op == pixelflow_ir::OpKind::Sin => usize::MAX / 2,
                 ENode::Op { .. } | ENode::Shift { .. } | ENode::Reduce { .. } => 1,
                 ENode::Var(_)

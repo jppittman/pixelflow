@@ -1,0 +1,414 @@
+//! An ordered collection is a fold with [] as identity and concatenation
+//! as combiner. Split its body into adjacent pairs. Push pairing down
+//! pointwise operators and commute pairs of equal-domain folds.
+use super::fold_rules::{HeadNode, HeadRef, Plan};
+use super::{
+    EClassId as Id, EGraph, ENode as N, FrozenGraph, Rewrite, RewriteAction, RootShapes, Saturation,
+};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    vec,
+    vec::Vec,
+};
+use pixelflow_ir::fold::{Bound, Fold};
+
+pub(super) struct PairFolds;
+impl Rewrite for PairFolds {
+    fn name(&self) -> &str {
+        "pair-folds"
+    }
+    fn root_shapes(&self) -> RootShapes {
+        RootShapes::Any
+    }
+    fn apply(&self, eg: &EGraph, _: Id, node: &N) -> Option<RewriteAction> {
+        let N::Pair([a, b]) = *node else { return None };
+        for left in eg.nodes(a) {
+            let Some((f, Bound::Lit(lo), Bound::Lit(hi), x)) = left.as_reduce() else {
+                continue;
+            };
+            for right in eg.nodes(b) {
+                let Some((g, l, h, y)) = right.as_reduce() else {
+                    continue;
+                };
+                if (f, Bound::Lit(lo), Bound::Lit(hi)) != (g, l, h) {
+                    continue;
+                }
+                return Some(RewriteAction::Plan(Plan {
+                    nodes: vec![
+                        HeadNode::Pair([HeadRef::Class(x), HeadRef::Class(y)]),
+                        HeadNode::Reduce {
+                            fold: f,
+                            lo: Bound::Lit(lo),
+                            hi: Bound::Lit(hi),
+                            body: HeadRef::Plan(0),
+                        },
+                    ],
+                    root: HeadRef::Plan(1),
+                }));
+            }
+        }
+        None
+    }
+}
+
+pub(crate) struct Walk {
+    row: Id,
+    packs: BTreeMap<(Id, u32, u32), Id>,
+}
+
+fn pack(
+    eg: &mut EGraph,
+    table: &mut BTreeMap<(Id, u32, u32), Id>,
+    id: Id,
+    start: u32,
+    count: u32,
+) -> Id {
+    let key = (id, start, count);
+    if let Some(&v) = table.get(&key) {
+        return v;
+    }
+    let n = if count == 1 {
+        N::At {
+            offset: start,
+            body: id,
+        }
+    } else {
+        let h = count / 2;
+        let a = pack(eg, table, id, start, h);
+        let b = pack(eg, table, id, start + h, h);
+        N::Pair([a, b])
+    };
+    let v = eg.add(n);
+    table.insert(key, v);
+    v
+}
+
+pub(crate) fn derive(eg: &mut Saturation, root: Id, rule: super::RuleIdx) -> Option<Walk> {
+    // Leave the scalar fallback intact on a graph without room for a
+    // product. Each visited operation introduces at most four operands
+    // (including itself) with seven tree nodes and three lifted uses.
+    const SPINE_LIMIT: usize = 256;
+    if eg.num_classes() + 64 * SPINE_LIMIT >= super::HARD_MINTED_LIMIT {
+        return None;
+    }
+    let root = eg.find(root);
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![root];
+    let mut spine = Vec::new();
+    // Only distribute as far as the outer reductions. The inside of
+    // a reduction is an arbitrary scalar expression, shared by At leaves.
+    while let Some(id) = stack.pop() {
+        let id = eg.find(id);
+        if !visited.insert(id) {
+            continue;
+        }
+        for n in eg.nodes(id) {
+            let node = eg.canonical_node(*n);
+            if let N::Op { .. } = node {
+                stack.extend_from_slice(node.children_slice());
+            }
+            if matches!(node, N::Op { .. } | N::Reduce { .. }) {
+                if spine.len() == SPINE_LIMIT {
+                    return None;
+                }
+                spine.push((id, node));
+            }
+        }
+    }
+    let w = eg.add(N::Extent(0));
+    let h = eg.add(N::Extent(1));
+    let col = eg.add(N::Collect {
+        axis: 0,
+        block: 1,
+        children: [root, w],
+    });
+    let row = eg.add(N::Collect {
+        axis: 1,
+        block: 1,
+        children: [col, h],
+    });
+    let mut packs = BTreeMap::new();
+    let mut folds = BTreeSet::new();
+    for &(id, node) in &spine {
+        if let Some((f, l, h, body)) = node.as_reduce() {
+            if !matches!((l, h), (Bound::Lit(_), Bound::Lit(_))) {
+                continue;
+            }
+            folds.insert(id);
+            // At(i, reduce(s,b)) = reduce(s, At(i,b)).
+            for offset in 0..4 {
+                let a = pack(eg, &mut packs, id, offset, 1);
+                let b = pack(eg, &mut packs, body, offset, 1);
+                let r = eg.add(N::reduce(f, l, h, b));
+                eg.union(a, r);
+            }
+        }
+    }
+    eg.rebuild();
+    for count in [2, 4] {
+        let body = pack(eg, &mut packs, root, 0, count);
+        let grouped = eg.add(N::Collect {
+            axis: 0,
+            block: count,
+            children: [body, w],
+        });
+        eg.union(col, grouped);
+        for start in (0..4).step_by(count as usize) {
+            for &(id, node) in &spine {
+                let N::Op { op, mut children } = node else {
+                    continue;
+                };
+                // Pair(f(a,b),f(c,d)) = Lift(f,Pair(a,c),Pair(b,d)).
+                for c in children.iter_mut() {
+                    *c = pack(eg, &mut packs, *c, start, count);
+                }
+                let pair = pack(eg, &mut packs, id, start, count);
+                let lift = eg.add(N::Lift { op, children });
+                eg.union(pair, lift);
+            }
+            eg.rebuild();
+            for &id in &folds {
+                let pair = pack(eg, &mut packs, id, start, count);
+                let tags: Vec<_> = eg.tags(pair).collect();
+                for tag in tags {
+                    eg.apply_single_rule(rule, pair, tag);
+                }
+            }
+        }
+    }
+    eg.rebuild();
+    Some(Walk { row, packs })
+}
+
+#[derive(Clone, Debug)]
+/// A reduction over a product of adjacent SIMD batches. The component
+/// offsets are read in order from the selected tree of pairs.
+pub struct ProductFold {
+    pub(crate) fold: Fold,
+    pub(crate) lo: u64,
+    pub(crate) hi: u64,
+    pub(crate) offsets: Vec<u32>,
+}
+fn offsets(graph: &FrozenGraph, id: Id, body: Id, depth: u32) -> Option<Vec<u32>> {
+    for node in graph.nodes(id) {
+        match *node {
+            N::At { offset, body: b } if graph.find(b) == graph.find(body) && depth == 1 => {
+                return Some(vec![offset]);
+            }
+            N::Pair([a, b]) if depth > 1 => {
+                if let (Some(mut left), Some(right)) = (
+                    offsets(graph, a, body, depth / 2),
+                    offsets(graph, b, body, depth / 2),
+                ) {
+                    left.extend(right);
+                    return Some(left);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+impl Walk {
+    pub(crate) fn choose(
+        &self,
+        problem: super::and_or::Problem<'_>,
+        selected: &super::optimizer::Optimized,
+        optimizer: &super::optimizer::Optimizer,
+        lanes: u32,
+    ) -> Option<ProductFold> {
+        let shape = optimizer.lattice();
+        let g = problem.egraph();
+        let N::Collect {
+            axis: 1,
+            children: [col, h],
+            ..
+        } = *g.nodes(self.row).next().expect("row")
+        else {
+            unreachable!("row collection")
+        };
+        let bound = |id| {
+            let N::Extent(axis) = *g.nodes(id).next().expect("extent") else {
+                unreachable!("symbolic extent")
+            };
+            shape.extent()[axis as usize]
+        };
+        assert_eq!(bound(h), shape.extent()[1]);
+        g.nodes(col)
+            .filter_map(|n| {
+                let N::Collect {
+                    axis: 0,
+                    block,
+                    children: [body, w],
+                } = *n
+                else {
+                    unreachable!("column collection")
+                };
+                let width = block.checked_mul(lanes)?;
+                if !bound(w).is_multiple_of(width) {
+                    return None;
+                }
+                let reduction = if block == 1 {
+                    None
+                } else {
+                    Some(self.product(g, selected, body, block)?)
+                };
+                let price = optimizer.product_price(problem, selected, lanes, block);
+                // Amortize one group's startup per row. Pure work count alone
+                // always prefers the widest product, even on a one-trip row.
+                let cost = price as u128 * (u128::from(bound(w)) + u128::from(width));
+                Some((cost, block, reduction))
+            })
+            .min_by_key(|(cost, block, _)| (*cost, *block))
+            .and_then(|(_, _, fold)| fold)
+    }
+
+    fn product(
+        &self,
+        g: &FrozenGraph,
+        selected: &super::optimizer::Optimized,
+        packed: Id,
+        block: u32,
+    ) -> Option<ProductFold> {
+        let map: BTreeMap<_, _> = selected
+            .selection
+            .picks()
+            .map(|(id, tag)| (id, *g.node_for_tag(id, tag).unwrap()))
+            .collect();
+        let lookup = |id| self.packs.get(&(g.find(id), 0, block)).map(|&v| g.find(v));
+        let mut pending = vec![(selected.selection.root(), g.find(packed))];
+        let mut seen = BTreeSet::new();
+        let mut found = None;
+        while let Some((scalar, tuple)) = pending.pop() {
+            if !seen.insert(scalar) {
+                continue;
+            }
+            if lookup(scalar)? != tuple {
+                return None;
+            }
+            let node = g.canonical_node(map[&scalar]);
+            if let Some((fold, Bound::Lit(lo), Bound::Lit(hi), body)) = node.as_reduce() {
+                if found.is_some() {
+                    return None;
+                }
+                let product = g.nodes(tuple).find_map(|p| {
+                    let (f, l, h, b) = p.as_reduce()?;
+                    if (f, l, h) != (fold, Bound::Lit(lo), Bound::Lit(hi)) {
+                        return None;
+                    }
+                    let offsets = offsets(g, b, body, block)?;
+                    Some(ProductFold {
+                        fold,
+                        lo,
+                        hi,
+                        offsets,
+                    })
+                })?;
+                found = Some(product);
+            } else if let N::Op { op, children } = node {
+                let expected: Vec<_> =
+                    children.iter().map(|&v| lookup(v)).collect::<Option<_>>()?;
+                let lifted = g.nodes(tuple).find_map(|n| match g.canonical_node(*n) {
+                    N::Lift { op: o, children: c } if op == o && c[..] == expected[..] => Some(c),
+                    _ => None,
+                })?;
+                pending.extend(children.iter().copied().zip(lifted.iter().copied()));
+            } else if !node.children_slice().is_empty() {
+                return None;
+            }
+        }
+        found
+    }
+}
+impl ProductFold {
+    /// The component algebra and its common static index interval.
+    #[must_use]
+    pub fn domain(&self) -> (Fold, u64, u64) {
+        (self.fold, self.lo, self.hi)
+    }
+    /// Vector indices in output order relative to the column group.
+    #[must_use]
+    pub fn offsets(&self) -> &[u32] {
+        &self.offsets
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::RuleSet;
+    use super::*;
+    use pixelflow_ir::fold::{Binder, Monoid};
+
+    fn reductions(hi: u64, op: Monoid) -> (Saturation, Id) {
+        let mut eg = Saturation::over(RuleSet::products());
+        let i = Binder::from_slot(0).unwrap();
+        let x = eg.add(N::Var(0));
+        let y = eg.add(N::Var(1));
+        let l = eg.add(N::reduce(
+            Fold::new(Monoid::SUM, i),
+            Bound::Lit(0),
+            Bound::Lit(7),
+            x,
+        ));
+        let r = eg.add(N::reduce(
+            Fold::new(op, i),
+            Bound::Lit(0),
+            Bound::Lit(hi),
+            y,
+        ));
+        let pair = eg.add(N::Pair([l, r]));
+        let rule = eg
+            .rules()
+            .indices()
+            .find(|&i| eg.rules().rule(i).name() == "pair-folds")
+            .unwrap();
+        let tag = eg.tags(pair).next().unwrap();
+        eg.apply_single_rule(rule, pair, tag);
+        (eg, pair)
+    }
+    #[test]
+    fn same_domain_derives_reduce_of_a_pair() {
+        let (eg, pair) = reductions(7, Monoid::SUM);
+        let (_, _, _, body) = eg.nodes(pair).find_map(N::as_reduce).expect("product fold");
+        let N::Pair([a, b]) = *eg.nodes(body).next().unwrap() else {
+            panic!("not a pair")
+        };
+        assert_eq!(eg.nodes(a).next(), Some(&N::Var(0)));
+        assert_eq!(eg.nodes(b).next(), Some(&N::Var(1)));
+    }
+    #[test]
+    fn differing_bounds_or_monoids_keep_separate_loops() {
+        for (hi, op) in [(6, Monoid::SUM), (7, Monoid::MAX)] {
+            let (eg, pair) = reductions(hi, op);
+            assert!(!eg.nodes(pair).any(|n| n.as_reduce().is_some()));
+        }
+    }
+    #[test]
+    fn symbolic_collection_extracts_for_the_lattice() {
+        use pixelflow_ir::{ExprArena, LatticeShape, OpKind};
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let idx = Binder::from_slot(0).unwrap();
+        let i = a.push_var(idx.var());
+        let c = a.push_unary(OpKind::Sqrt, i);
+        let v = a.push_binary(OpKind::Sub, x, c);
+        let f = a.push_reduce(
+            Fold::new(Monoid::SUM, idx),
+            Bound::Lit(0),
+            Bound::Lit(64),
+            v,
+        );
+        let at = |w| {
+            crate::runtime::optimize_columns(
+                a.term(f),
+                LatticeShape::new([w, 32]),
+                core::num::NonZeroU32::new(4).unwrap(),
+            )
+            .unwrap()
+            .product
+        };
+        assert!(at(12).is_none());
+        assert_eq!(at(64).unwrap().offsets(), [0, 1, 2, 3]);
+    }
+}
