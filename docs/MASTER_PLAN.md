@@ -457,8 +457,12 @@ prices sampled and exact implementations before coordinate substitution.
 The [plane cache](../pixelflow-core/src/lattice/manifold/cache.rs) retains
 selected producers. A CPU worker projects its region into each needed plane.
 Workers evaluate footprints in private stack scratch. Unknown footprints
-and projections exceeding 2048 nodes require all samples. Workers can
-compute the same missing tile concurrently. They store identical bits in
+and projections exceeding 2048 nodes require all samples. A tile moves
+from cold to started to ready. A worker encountering a started tile tries
+other requested tiles first. It rechecks up to 64 deferred requests at a
+time on the stack and completes any still missing before consuming them.
+No reader waits for the worker that started a tile. Concurrent workers
+can therefore compute the same tile. They store identical bits in
 aligned atomic words and publish readiness after the final row. Only the
 first publication increments the resident sample count. An acquire of the
 ready flag or completed count makes the requested samples visible.
