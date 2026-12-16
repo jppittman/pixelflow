@@ -869,7 +869,7 @@ impl<'m, B: IsaBackend> Pass for Assemble<'m, B> {
 mod tests {
     use super::*;
     use crate::pipeline::tests::schedule_for;
-    use crate::program::{Layout, Nest, Own};
+    use crate::program::{BinaryOp, Layout, Nest, Own};
     use pixelflow_ir::LatticeShape;
     use pixelflow_ir::arena::{ExprArena, ExprId};
     use pixelflow_ir::kind::OpKind;
