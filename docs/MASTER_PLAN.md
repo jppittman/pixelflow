@@ -371,6 +371,23 @@ so a fused multiply-add can hide a quotient. Keep schedule-specific proofs
 local to the selected domain. A target must price the traversal and
 implement its launch and bindings before it can use a tiled answer.
 
+### Adjacent columns as a product fold
+
+For an aligned NEON row with one static reduction, the [row JIT](../pixelflow-codegen/src/jit_cache.rs)
+can ask [search](../pixelflow-search/src/runtime.rs) to keep the lattice extents
+symbolic through saturation. The [traversal rules](../pixelflow-search/src/egraph/traversal.rs)
+group ordered samples into pairs and commute matching folds through pairing.
+The resulting loop advances one index and carries a separate accumulator for
+each vector. Every component still visits its samples in the original order.
+
+Extraction prices one, two and four vectors at the requested shape, with a
+heuristic for startup and shared work. The [native pipeline](../pixelflow-codegen/src/pipeline.rs)
+checks placement and memory guards after scheduling. [Selection](../pixelflow-codegen/src/selection.rs)
+shares definitions independent of the column binder. Dynamic bounds, nested
+reductions, tails and unsupported schedules retain the ordinary traversal.
+The grouping rule is specialized to ordered collection. Extending it to other
+targets requires target-specific pricing and execution tests.
+
 ### Deferred compiler work
 
 1. **Backend legalization.** Keep reference expansion and differentiation

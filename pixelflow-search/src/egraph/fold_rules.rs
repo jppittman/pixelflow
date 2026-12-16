@@ -109,6 +109,8 @@ pub enum HeadRef {
 /// op the graph holds (`Gather`, the masks), not only those a template may name.
 #[derive(Clone, Debug)]
 pub enum HeadNode {
+    /// Product of two subexpressions in the plan.
+    Pair([HeadRef; 2]),
     /// A literal.
     Const(Lit),
     Op {

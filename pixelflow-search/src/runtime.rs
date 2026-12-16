@@ -127,7 +127,7 @@ use pixelflow_ir::arena::{BufferDecl, ExprArena, ExprId, UniformDecl};
 use pixelflow_ir::key::Canonical;
 use pixelflow_ir::{ExprData, Kernel, KernelKey, KernelStore, Node, Term, Variance};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -250,6 +250,70 @@ pub fn optimize_runtime(
     Program::of(term)
         .optimize(Run::new(shape, saturated_for))
         .map(Arc::new)
+}
+
+pub use crate::egraph::traversal::ProductFold;
+
+/// A scalar expression and the optional product derived for its traversal.
+pub struct ColumnProgram {
+    /// Expression in the caller's argument order.
+    pub term: Arc<(ExprArena, ExprId)>,
+    /// Static reduction carried across a group of adjacent vectors.
+    pub product: Option<ProductFold>,
+}
+
+/// Extract one expression and price column products on the same frozen graph.
+/// A backend requests this only when it supports product accumulators.
+///
+/// # Errors
+/// Reports the same admission and derivative errors as [`optimize_runtime`].
+pub fn optimize_columns(
+    term: Term<'_>,
+    shape: LatticeShape,
+    lanes: NonZeroU32,
+) -> Result<ColumnProgram, OptimizationError> {
+    let mut folds = term.node().descendants().filter_map(|n| match *n.get() {
+        ExprData::Reduce(header) => Some(header),
+        _ => None,
+    });
+    // Keep the usual linker and tile search for named units, derivatives,
+    // pointwise programs and folds needing a dynamic or nested domain.
+    if !folds.next().is_some_and(|h| h.known_range().is_some())
+        || folds.next().is_some()
+        || term.node().names_a_kernel()
+        || term
+            .node()
+            .descendants()
+            .any(|n| matches!(*n.get(), ExprData::Op(OpKind::Dwrt)))
+    {
+        return Ok(ColumnProgram {
+            term: optimize_runtime(term, shape)?,
+            product: None,
+        });
+    }
+    let job = Job {
+        term,
+        leaves: &BTreeMap::new(),
+        alternatives: &[],
+    };
+    let canon = term.canonical();
+    let mut optimizer = runtime_optimizer(shape).rules(RuleSet::products());
+    let obtained = saturated_for(&job, &canon, &mut optimizer)
+        .map_err(|reason| OptimizationError::Admission { unit: None, reason })?;
+    let saturated = &obtained.saturated;
+    let problem = saturated.frozen.problem();
+    let selected = optimizer.extract_over(problem, saturated.stats.clone());
+    let product = saturated
+        .walk
+        .as_ref()
+        .and_then(|walk| walk.choose(problem, &selected, &optimizer, lanes.get()));
+    let (arena, root) = job.materialize(&obtained, &canon, selected);
+    let linked = pixelflow_ir::passes::lower_dwrt_owned(&arena, root)
+        .map_err(OptimizationError::Derivative)?;
+    Ok(ColumnProgram {
+        term: Arc::new(linked),
+        product,
+    })
 }
 
 /// [`optimize_runtime`] with the cache bypassed: a fresh saturation
@@ -630,6 +694,17 @@ impl Job<'_> {
         let saturated = &obtained.saturated;
         let problem = saturated.frozen.problem();
         let optimized = optimizer.extract_over(problem, saturated.stats.clone());
+        self.materialize(obtained, canon, optimized)
+    }
+
+    fn materialize(
+        &self,
+        obtained: &Obtained,
+        canon: &Canonical,
+        optimized: crate::egraph::optimizer::Optimized,
+    ) -> (ExprArena, ExprId) {
+        let saturated = &obtained.saturated;
+        let problem = saturated.frozen.problem();
         let (extracted, extracted_root) = optimized.to_arena_over(problem.egraph(), problem.root());
         #[cfg(feature = "saturation-telemetry")]
         obtained.record(optimized.extraction, &extracted, extracted_root);
@@ -723,6 +798,7 @@ impl Run {
 
 /// A term saturated once, for every lattice it is later extracted at.
 struct Saturated {
+    walk: Option<crate::egraph::traversal::Walk>,
     /// The saturated graph beside what extraction needs of it that no lattice
     /// changes — the classes the root reaches, their candidates and who
     /// depends on whom — read off once here, so each shape's extraction adds
@@ -905,7 +981,12 @@ fn saturate(
     let started = std::time::Instant::now();
     let stats = optimizer.saturate_term(&mut egraph);
 
+    let walk = optimizer
+        .rule_set()
+        .product_rule()
+        .and_then(|rule| crate::egraph::traversal::derive(&mut egraph, root_class, rule));
     Ok(Saturated {
+        walk,
         frozen: Frozen::new(egraph.into_graph().freeze(), root_class),
         stats,
         buffers: canon.buffers.clone(),
