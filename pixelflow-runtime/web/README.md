@@ -10,11 +10,7 @@ shared Rust. The browser links a program at build time and uses its
 
 1. In the native example's `--web <directory>` path, call
    [`platform::export::scene`](../src/platform/export.rs) with the extent,
-   RGBA field and ordered uniforms. For optional build-time sound fields, call
-   `export::cue` once per name. Pass `..end` with a
-   `Duration` for finite support or `..` for a kernel with a proven X cycle. Unlimited cues
-   require a whole number of samples per period at the device rate, up to
-   2²⁴ samples. The device rejects an inexact period before playback.
+   RGBA field and ordered uniforms.
 2. Add a WASI `cdylib` example named `<example>-web`. In its
    [entry point](../examples/foldlight/web/mod.rs), load `web_scene!()`
    into a `Bundle<N>` where N is the number of application uniforms.
@@ -32,11 +28,20 @@ shared Rust. The browser links a program at build time and uses its
 Create windows and bind their possible sounds before launch. Send a sound
 to a window to start it at the next device pull. Each window contributes
 one field to the mix. Presenting another sound replaces the previous one.
-Use the native `AudioScene::bind` or `add` API in the browser entry point.
-The Rust compiler optimizes each kernel and emits SIMD Wasm during startup.
-The browser compiles the modules before opening the device. The worklet
-links them once, then calls the selected function directly from Wasm.
-A program using the host exporter can still use `web_sound!` or `web_cue!`.
+Bind kernels with `AudioScene::bind` or `add`. Pass `..end` for a finite
+duration or `..` for a proven whole-sample period of at most 2²⁴ samples.
+The device prepares the same sampled manifolds on native and WASI.
+For fixed scenes, call `audio.export()` in the host exporter and write the
+bytes to `audio.pfl`. Build the same bindings in the app and pass
+`audio.with_image(include_bytes!(concat!(env!("PIXELFLOW_BUILD"), "/audio.pfl")))`
+to launch. Search runs once per continuous field during export. Device
+preparation verifies the source expressions and binds local tables and
+uniforms before specializing the sample clock and block widths. The image
+is specific to this build. Dynamic scenes can still prepare directly.
+A short-lived Rust worker prepares the browser device while rendering continues.
+Presentations queued before the first pull follow the usual last-write rule.
+The worklet links the resident modules once and reads captured tables
+from the shared heap. Silent scenes do not open an audio context.
 
 ```rust
 let music = audio.window();

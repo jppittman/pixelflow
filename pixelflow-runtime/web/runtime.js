@@ -14,10 +14,6 @@ export async function openRuntime({mount,signal,fail,onRenderer=()=>{}}) {
         WebAssembly.compileStreaming(asset("play.wasm")),
         WebAssembly.compileStreaming(asset("pixels.wasm")),
     ]);
-    const names=new Set(WebAssembly.Module.imports(module)
-        .map(i=>i.module).filter(name=>name.startsWith("audio_")));
-    const voices=Object.fromEntries(await Promise.all([...names].map(async name=>
-        [name,await WebAssembly.compileStreaming(asset(name+".wasm"))])));
     const {extent:[width,height],slots,defaults} = layout;
     const args = new Float32Array(defaults.length);
     const online = Promise.withResolvers();
@@ -49,34 +45,28 @@ export async function openRuntime({mount,signal,fail,onRenderer=()=>{}}) {
             pending=null;
         },
     };
-    // Rust binds every source during startup. Copy while the compiler still
-    // owns its Vec and await browser compilation before exposing the device.
-    let pendingPrograms=[];
+    // The device links all resident entries before the worklet starts pulling.
+    const entries=new Map();
+    const prepared=Promise.withResolvers();
     const kernel={
-        compile(address,size) {
-            if (!pendingPrograms) throw Error("Compilation after scene startup");
+        ready: prepared.resolve,
+        prepare(id,address,size) {
+            if (entries.has(id)) return;
             const bytes=new Uint8Array(memory.buffer,address,size).slice();
-            return pendingPrograms.push(bytes)-1;
+            entries.set(id,WebAssembly.compile(bytes));
         },
-        collapse() { throw Error("Audio execution outside the worklet"); },
     };
     // Both modules import the same memory. The reactor embeds the scene
     // tables, and the pixel module also needs one output plane and arguments.
     const runtimePages=256;
     const initial=Math.max(runtimePages+layout.tablePages,layout.pixelPages);
     runShared(module,signal,{
-        initial, modules:{pixels,...voices}, principal:{display,kernel},
+        initial, modules:{pixels}, principal:{display,kernel},
         started(exports,heap) {app=exports;memory=heap;exports.start();},
     }).then(()=>fail(Error("Engine exited")),fail);
     const startup=setTimeout(()=>fail(Error("Browser driver did not start")),15000);
     try { await wait(online.promise); }
     finally { clearTimeout(startup); }
-    const bytes=pendingPrograms;
-    pendingPrograms=null;
-    const [dispatcher,...programs]=bytes.length ? await wait(Promise.all([
-        WebAssembly.compileStreaming(asset("rows.wasm")),
-        ...bytes.map(program=>WebAssembly.compile(program)),
-    ])) : [];
     const renderers = new Map();
     async function draw(mode,fixture=0,interval=1000/60) {
         if (mode!=="gpu" && mode!=="simd") throw Error("Unknown renderer "+mode);
@@ -117,11 +107,14 @@ export async function openRuntime({mount,signal,fail,onRenderer=()=>{}}) {
     }
     async function connect(context) {
         await context.audioWorklet.addModule("./worklet.js");
-        const device=app.audio_open(context.sampleRate);
+        app.audio_open(context.sampleRate);
+        const device=await wait(prepared.promise);
+        const programs=await Promise.all(Array.from(entries,async ([id,code])=>[id,await code]));
+        entries.clear();
         const stack=app.audio_stack();
         const node=new AudioWorkletNode(context,"pixelflow",{
             numberOfInputs:0,outputChannelCount:[1],
-            processorOptions:{module,memory,voices,dispatcher,programs,device,stack},
+            processorOptions:{module,memory,programs,device,stack},
         });
         node.onprocessorerror=e=>fail(Error("Audio worklet failed: "+e.message));
         node.connect(context.destination);
@@ -151,7 +144,7 @@ export async function openRuntime({mount,signal,fail,onRenderer=()=>{}}) {
         }
         let audio;
         function input(k) {
-            if ((names.size || programs.length) && !audio) {
+            if (!audio && app.has_audio()) {
                 audio=new AudioContext();
                 connect(audio).catch(fail);
                 signal.addEventListener("abort",()=>audio.close().catch(console.error),{once:true});

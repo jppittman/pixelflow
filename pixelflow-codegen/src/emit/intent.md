@@ -8,9 +8,9 @@ Values are names, registers are resources, `encode` makes no choice; a lane is
 
 ## Owns
 - The backend: `IsaBackend` (instructions, `RegisterFile`, constant pool,
-  `Lane`), impls `Avx2`, `Avx512`, `Neon`, and the `Select`, `LinearScan`,
+  `Lane`), impls `Avx2`, `Avx512`, `Neon`, and the `Select<Native<B>>`, `LinearScan`,
   `Assemble` chain `native` runs on the host's tier.
-- Selection: what a `ScheduledOp` becomes on a tier, every opcode and encoding
+- Native selection: what a shared `LaneOp` becomes on a tier, every opcode and encoding
   field, as `Inst<Stage>` enums; the vector width (`RegisterFile::vector_bytes`,
   read out as `jit_vector_bytes()` through `vector_bytes(isa)`).
 - Label resolution (`asm.rs`), the constant pool, executable memory (`executable.rs`).

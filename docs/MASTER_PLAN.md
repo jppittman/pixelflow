@@ -153,10 +153,17 @@ three experiments that can be evaluated independently.
    contour. See the [Foldlight measurements](results/2026-12-14-foldlight.md).
 2. The [lattice backend](../pixelflow-core/src/lattice/backend/mod.rs) selects CPU
    or Metal for native compilation. Both use the runtime optimizer.
-   The domain, index ranges and cycle lengths also build for Wasm. Native
-   and [linked](../pixelflow-core/src/lattice/backend/wasm.rs) row programs
-   implement the same `SampleLine` operation over an `IndexRange`. [Metal](../pixelflow-codegen/src/metal/mod.rs)
-   emits a per-thread shader, with a separate pipeline and surface path.
+   Native and WASI share the [Manifold](../pixelflow-core/src/lattice/manifold.rs)
+   region compiler, table directory and index ranges. The WASI JIT emits
+   SIMD128 entries with a sample origin and output pitch.
+   Native CPU, SIMD128, WGSL and Metal share [scheduling](../pixelflow-codegen/src/schedule.rs)
+   and [instruction selection](../pixelflow-codegen/src/selection.rs).
+   The schedule owns the guarded work of each select. Native targets allocate
+   physical registers and Wasm reuses typed locals. The [GPU selector](../pixelflow-codegen/src/shader.rs)
+   emits one scalar sample with typed arithmetic, branch scopes and reductions.
+   [WGSL](../pixelflow-codegen/src/wgsl.rs) wraps it in a fragment entry point.
+   [Metal](../pixelflow-codegen/src/metal/mod.rs) wraps it in a compute grid
+   with optional vertical runs, tile arguments and plane or texture stores.
    Expression extraction shares a CPU-oriented prior. Each backend prices the resulting traversal candidates separately.
    The local [Foldlight browser build](../pixelflow-runtime/examples/foldlight/web/README.md)
    uses [web::pixels](../pixelflow-codegen/src/web/mod.rs) to link one packed field
@@ -167,7 +174,9 @@ three experiments that can be evaluated independently.
    The [platform](../pixelflow-runtime/src/display/platform.rs) feeds refresh
    observations to [pacing policy](../pixelflow-runtime/src/vsync_actor.rs).
    The [offscreen benchmark](../pixelflow-runtime/examples/foldlight/bench.rs)
-   separates CPU wall time, Metal wall time and GPU execution. It measures
+   separates CPU wall time, Metal wall time and GPU execution. The
+   [Metal comparison](results/2026-12-15-foldlight-metal.md) also measures
+   setup for fresh and repeated shader sources. The benchmark measures
    neither presented frame rate nor energy consumption.
 
 The [browser scheduler adapter](../actor-scheduler-web/intent.md) drives the
@@ -180,15 +189,17 @@ window keeper and coordinator. SIMD stripes use actor inboxes and the shared
 frame. The browser principal submits WebGPU commands. Both platforms skip
 unchanged scene bindings. An AudioWorklet pulls the shared Rust mixer at
 the device rate and evaluates finite effects and repeating music as SIMD fields.
-Foldlight binds its audio kernels at startup in the browser. The portable
-[compiler](../pixelflow-codegen/src/backend.rs) optimizes them, restores
-canonical slots and emits Wasm. The browser compiles the bytes before
-opening the device. The worklet links the resulting modules into a function
-table so the mixer can call each row directly. The host exporter remains
-available for static cues. Both paths extract the first X cycle for
-unlimited sounds. The worklet
-[checks its sample count](../pixelflow-runtime/src/audio/backend/cycle.rs)
-at device startup and the existing mixer wraps integer offsets.
+Audio sources keep their kernels and captured inputs until the device rate
+is known. The browser starts a short-lived Rust worker at device open.
+It returns the prepared target over an SPSC queue and wakes the principal.
+The host can extract each continuous field once with `AudioScene::export`.
+The build image stores linked expressions and their source signatures.
+`Lattice::compile_x` binds the application's tables and uniforms, specializes
+the clock and emits resident regions without repeating search. Scenes
+without an image use ordinary JIT optimization. A short exact
+cycle becomes a table-backed kernel. The [worklet driver](../pixelflow-runtime/src/audio/backend/worklet.rs)
+links every resident shape against the shared heap before the first pull.
+The mixer reads the same table directory for live and tabulated fields.
 Browser graphics still use build-time specializations at a fixed extent.
 
 ## Extracting alternative traversals

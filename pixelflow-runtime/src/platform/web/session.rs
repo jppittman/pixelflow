@@ -2,11 +2,11 @@
 use super::{Backend, Scene, WebWorkers};
 use crate::{
     EngineConfig, EngineEvent, EngineEventData, EngineHandle, EngineTroupe, WindowDescriptor,
-    audio::{AudioScene, backend::worklet::Device},
+    audio::{AudioScene, AudioTarget, backend::worklet::Device},
     platform::PlatformDriver,
 };
 use actor_scheduler::{
-    HandlerError, SchedulerFor,
+    HandlerError, SchedulerFor, WakeHandler, WorkerSpawner,
     mealy::Transducer,
     spsc::{SpscReceiver, SpscSender, TryRecvError, spsc_channel},
 };
@@ -68,11 +68,31 @@ impl<T: Transducer<Input = EngineEvent, Output = Option<Scene>>> Transducer for 
     }
 }
 
+enum Audio {
+    Inactive,
+    Configured(AudioScene),
+    Preparing(SpscReceiver<AudioTarget>),
+}
+
+impl Audio {
+    fn publish(&mut self) {
+        let Self::Preparing(rx) = self else { return };
+        match rx.try_recv() {
+            Ok(target) => {
+                *self = Self::Inactive;
+                Device::publish(target);
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => panic!("audio preparation worker disconnected"),
+        }
+    }
+}
+
 struct Session {
     inbox: SchedulerFor<PlatformDriver>,
     driver: PlatformDriver,
     app: EngineHandle,
-    audio: Option<AudioScene>,
+    audio: Audio,
     requests: SpscSender<Request>,
     skipped: SpscReceiver<()>,
     tables: &'static [u8],
@@ -169,7 +189,11 @@ impl<const N: usize> Bundle<N> {
                     inbox,
                     driver,
                     app: handle,
-                    audio: Some(audio),
+                    audio: if audio.has_sources() {
+                        Audio::Configured(audio)
+                    } else {
+                        Audio::Inactive
+                    },
                     requests,
                     skipped,
                     tables,
@@ -185,6 +209,7 @@ impl<const N: usize> Bundle<N> {
 extern "C" fn dispatch() -> bool {
     session(|s| {
         let running = super::dispatch(&mut s.inbox, &mut s.driver);
+        s.audio.publish();
         match s.skipped.try_recv() {
             Ok(()) => skipped(),
             Err(TryRecvError::Empty) => {}
@@ -218,11 +243,24 @@ extern "C" fn table_bytes() -> usize {
     session(|s| s.tables.len())
 }
 #[unsafe(no_mangle)]
-extern "C" fn audio_open(rate: u32) -> *mut Device {
-    session(|s| {
-        Device::open(
-            s.audio.take().expect("audio already open"),
-            rate.try_into().expect("zero sample rate"),
-        )
-    })
+extern "C" fn has_audio() -> bool {
+    session(|s| matches!(s.audio, Audio::Configured(_)))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn audio_open(rate: u32) {
+    let rate = rate.try_into().expect("zero sample rate");
+    let (tx, rx) = spsc_channel(1);
+    let scene = session(|s| {
+        let Audio::Configured(scene) = std::mem::replace(&mut s.audio, Audio::Preparing(rx)) else {
+            panic!("audio is absent or already open");
+        };
+        scene
+    });
+    let waker = super::waker();
+    WebWorkers.spawn(move || {
+        let target = scene.prepare(rate);
+        assert!(tx.try_send(target).is_ok(), "cannot deliver prepared audio");
+        waker.wake();
+    });
 }

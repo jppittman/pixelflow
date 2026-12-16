@@ -82,13 +82,12 @@ return frame credit. A skip also completes the browser callback without a
 canvas update. The browser stops scheduling animation callbacks at rest or
 in a hidden tab. Input, renderer changes and visibility changes wake it.
 
-The browser runs the desktop example’s Rust sound constructor. Binding
-each kernel optimizes its graph and emits a four-lane SIMD program.
-WebAssembly.compile runs during startup. The worklet links the results
-in a function table before the first pull. The music uses the traditional
-*Au clair de la lune* melody from Widor’s 1883 collection. The mixer receives the cycle length in seconds alongside the program.
-On first input the browser opens Web Audio. The principal prepares the Rust audio scene at the context
-sample rate and hands its target to one AudioWorkletProcessor. The processor
+The browser uses the desktop sound constructor and device-rate lattice.
+On first input, the principal opens Web Audio. A short-lived Rust worker
+prepares the scene at the context sample rate and wakes the principal
+through the scheduler. The principal transfers the resident JIT modules and the
+shared Rust mixer to the worklet. The music uses the traditional
+*Au clair de la lune* melody from Widor’s 1883 collection. The processor
 instantiates the same runtime with shared memory and a private linear stack.
 It never starts WASI or enters the actor scheduler. Each pull calls the same
 `AudioTarget::render` as the offline path. It drains the music and effect

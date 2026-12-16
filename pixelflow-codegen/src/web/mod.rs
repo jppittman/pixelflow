@@ -1,9 +1,8 @@
 //! Cross-compile packed pixel kernels. Both targets share one optimized DAG,
 //! canonical argument order and contiguous, read-only f32 table image.
 mod wasm;
-use crate::{CompileError, backend::Backend};
+use crate::backend::Backend;
 use pixelflow_ir::{ExprArena, ExprId, Kernel, LatticeShape, Uniform};
-pub use wasm::row_dispatch;
 type Error = Box<dyn std::error::Error>;
 
 /// A browser program with its linked input data.
@@ -37,25 +36,14 @@ impl Pixels {
     /// addresses. Output begins at the first pixel of the supplied stripe.
     pub fn wasm(&self) -> Result<Vec<u8>, Error> {
         let g = &self.graph;
-        use pixelflow_ir::{Variance, variance};
-        use wasm::Scope;
-        let dag = g.arena.dag();
-        let table = variance::table(dag);
-        let placement = dag
-            .iter()
-            .map(|node| match table[node] {
-                Variance::CONST => Ok(Scope::Call),
-                Variance::Y => Ok(Scope::Row),
-                Variance::X | Variance::COORDS => Ok(Scope::Batch),
-                other => Err(format!("unsupported SIMD variance {other:?}")),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
         wasm::pixels(
-            (&g.arena, g.root),
+            "collapse",
+            (&g.arena, &[g.root], &[0]),
             g.extent,
             &g.tables,
-            self.minimum_pages()?,
-            &placement,
+            wasm::Abi::Linear {
+                pages: self.minimum_pages()?,
+            },
         )
     }
 
@@ -77,10 +65,6 @@ impl Backend for Browser {
         root: ExprId,
         shape: LatticeShape,
     ) -> Result<Self::Program, Error> {
-        let (arena, root) =
-            pixelflow_ir::passes::legalize_front(arena, root).map_err(CompileError::Legalize)?;
-        let (arena, root) = pixelflow_ir::passes::legalize_back(&arena, root);
-        let (arena, root) = arena.compact(root);
         let mut words = 0u32;
         let mut tables = Vec::new();
         for b in arena.buffers() {
@@ -93,7 +77,7 @@ impl Backend for Browser {
             words = words.checked_add(len).ok_or("table overflow")?;
         }
         Ok(Graph {
-            arena,
+            arena: arena.clone(),
             root,
             extent: shape.extent(),
             tables,
@@ -137,9 +121,200 @@ pub fn pixels(kernel: &Kernel, extent: [u32; 2], args: &[Uniform]) -> Result<Pix
     })
 }
 
+/// Emit the JIT entry for a table directory, sample origin and row stride.
+pub fn executable(arena: &ExprArena, root: ExprId, shape: LatticeShape) -> Result<Vec<u8>, Error> {
+    let tables = arena
+        .buffers()
+        .iter()
+        .map(|b| (0, b.width.checked_mul(b.height).expect("table overflow")))
+        .collect::<Vec<_>>();
+    wasm::pixels(
+        "collapse",
+        (arena, &[root], &[0]),
+        shape.extent(),
+        &tables,
+        wasm::Abi::Directory,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run_simd(bytes: &[u8], script: &str) {
+        use std::{
+            io::Write,
+            process::{Command, Stdio},
+        };
+        let mut child = Command::new("node")
+            .args(["-e", script])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(bytes).unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+
+    fn nested_select() -> (ExprArena, ExprId) {
+        use pixelflow_ir::{
+            OpKind,
+            arena::{BufferDecl, BufferIdentity},
+        };
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let y = a.push_const(0.);
+        let [left, middle, right] = [(); 3].map(|_| {
+            let table = a.declare_buffer(BufferDecl {
+                id: BufferIdentity::mint(),
+                width: 16,
+                height: 1,
+            });
+            a.push_gather(table, x, y)
+        });
+        let four = a.push_const(4.);
+        let eight = a.push_const(8.);
+        let lt4 = a.push_binary(OpKind::Lt, x, four);
+        let lt8 = a.push_binary(OpKind::Lt, x, eight);
+        let rest = a.push_ternary(OpKind::If, lt8, middle, right);
+        let root = a.push_ternary(OpKind::If, lt4, left, rest);
+        (a, root)
+    }
+
+    #[test]
+    fn fragment_keeps_float_math_and_mask_logic_typed() {
+        use pixelflow_ir::OpKind;
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let sum = a.push_binary(OpKind::Add, x, y);
+        let less = a.push_binary(OpKind::Lt, x, y);
+        let greater = a.push_binary(OpKind::Gt, sum, y);
+        for (logic, symbol) in [(OpKind::BitAnd, " && "), (OpKind::BitOr, " || ")] {
+            let both = a.push_binary(logic, less, greater);
+            let root = a.push_ternary(OpKind::If, both, sum, x);
+            let shader = crate::wgsl::pixels(&a, root, &[]).unwrap();
+            assert!(shader.contains(symbol), "{shader}");
+            assert!(!shader.contains("0xffffffffu"), "{shader}");
+            assert_eq!(shader.matches("bitcast<u32>").count(), 1, "{shader}");
+            let mixed = a.push_binary(logic, both, sum);
+            let shader = crate::wgsl::pixels(&a, mixed, &[]).unwrap();
+            assert!(shader.contains("0xffffffffu"), "{shader}");
+        }
+    }
+
+    #[test]
+    fn quantifier_feedback_keeps_mask_bits() {
+        for field in [
+            Kernel::any_over(8, |i| i.lt(&Kernel::x())),
+            Kernel::all_over(8, |i| i.lt(&Kernel::x())),
+        ] {
+            let shader = pixels(&field, [4, 1], &[]).unwrap().wgsl().unwrap();
+            assert!(shader.contains("loop {"), "{shader}");
+            assert!(shader.contains("0xffffffffu"), "{shader}");
+            assert!(!shader.contains("bitcast<f32>(select("), "{shader}");
+        }
+    }
+
+    #[test]
+    fn repeated_sentinel_joins_keep_their_float_representation() {
+        use pixelflow_ir::OpKind;
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let limit = a.push_const(0.125);
+        let sentinel = a.push_const(f32::NAN);
+        let mut result = x;
+        for coord in [x, y] {
+            let mask = a.push_binary(OpKind::Lt, coord, limit);
+            result = a.push_ternary(OpKind::If, mask, result, sentinel);
+        }
+        let root = a.push_unary(OpKind::TruncToInt, result);
+        let shader = crate::wgsl::pixels(&a, root, &[]).unwrap();
+        assert_eq!(shader.matches("bitcast<f32>").count(), 1, "{shader}");
+        assert!(!shader.contains("bitcast<u32>"), "{shader}");
+    }
+
+    #[test]
+    fn fragment_loads_stay_inside_their_select_arms() {
+        let (a, root) = nested_select();
+        let shader = crate::wgsl::pixels(&a, root, &[(0, 16), (16, 16), (32, 16)]).unwrap();
+        let mut depth = 0;
+        let mut loads = Vec::new();
+        for line in shader.lines() {
+            if line.starts_with("if (") {
+                depth += 1;
+            }
+            if line.contains("tables[") {
+                loads.push(depth);
+            }
+            if line == "}" && depth > 0 {
+                depth -= 1;
+            }
+        }
+        assert_eq!(loads, [1, 2, 2]);
+    }
+
+    #[test]
+    #[ignore = "requires Node.js with Wasm SIMD"]
+    fn nested_select_skips_unreachable_tables() {
+        let (a, root) = nested_select();
+        let bytes = executable(&a, root, LatticeShape::new([4, 1])).unwrap();
+        run_simd(
+            &bytes,
+            r#"
+            const assert = require("node:assert/strict");
+            const memory = new WebAssembly.Memory({initial:1, maximum:1, shared:true});
+            const code = new WebAssembly.Module(require("node:fs").readFileSync(0));
+            const {collapse} = new WebAssembly.Instance(code,{env:{memory}}).exports;
+            const origin = new Float32Array(memory.buffer,0,2);
+            const dir = new Uint32Array(memory.buffer,8,3);
+            const out = new Float32Array(memory.buffer,512,4);
+            for(let j=0;j<3;j++){
+                const data=new Float32Array(memory.buffer,64+j*64,16);
+                for(let i=0;i<16;i++)data[i]=100*j+i;
+            }
+            for(const x of [0,4,8,2,6]){
+                origin[0]=x;
+                dir.fill(memory.buffer.byteLength);
+                for(let i=x;i<x+4;i++) dir[i>>2]=64+64*(i>>2);
+                collapse(0,4,8,0,512);
+                assert.deepEqual([...out],[x,x+1,x+2,x+3].map(i=>100*(i>>2)+i));
+            }
+            dir.fill(memory.buffer.byteLength);
+            assert.throws(()=>collapse(0,4,8,0,512),WebAssembly.RuntimeError);
+        "#,
+        );
+    }
+
+    #[test]
+    #[ignore = "requires Node.js with Wasm SIMD"]
+    fn directory_preserves_pitch_origin_and_tail() {
+        use pixelflow_ir::arena::{BufferDecl, BufferIdentity};
+        let mut arena = ExprArena::new();
+        let table = arena.declare_buffer(BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 16,
+            height: 4,
+        });
+        let x = arena.push_var(0);
+        let y = arena.push_var(1);
+        let root = arena.push_gather(table, x, y);
+        let bytes = executable(&arena, root, LatticeShape::new([7, 2])).unwrap();
+        let script = r#"
+            const assert = require("node:assert/strict");
+            const memory = new WebAssembly.Memory({initial:1, maximum:1, shared:true});
+            const code = new WebAssembly.Module(require("node:fs").readFileSync(0));
+            const {collapse} = new WebAssembly.Instance(code,{env:{memory}}).exports;
+            new Float32Array(memory.buffer,0,2).set([3,1]);
+            new Uint32Array(memory.buffer,8,1)[0] = 64;
+            const data = new Float32Array(memory.buffer,64,64);
+            for (let i=0; i<data.length; i++) data[i]=i;
+            const out = new Float32Array(memory.buffer,512,20).fill(-1);
+            collapse(0,10,8,0,512);
+            assert.deepEqual([...out],[19,20,21,22,23,24,25,-1,-1,-1,35,36,37,38,39,40,41,-1,-1,-1]);
+        "#;
+        run_simd(&bytes, script);
+    }
 
     #[test]
     fn canonical_arguments_keep_captured_defaults() {
@@ -167,10 +342,10 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_simd_tail_does_not_prevent_gpu_compilation() {
+    fn partial_batches_compile_on_both_targets() {
         let k = Kernel::x().trunc_to_int().into_kernel();
         let linked = pixels(&k, [7, 2], &[]).unwrap();
-        assert!(linked.wasm().unwrap_err().to_string().contains("divisible"));
+        linked.wasm().unwrap();
         linked.wgsl().unwrap();
         assert!(pixels(&k, [0, 2], &[]).is_err());
     }

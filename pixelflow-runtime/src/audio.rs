@@ -27,23 +27,17 @@
 
 use actor_scheduler::spsc::{SpscReceiver, SpscSender, spsc_channel};
 use actor_scheduler::{HandlerError, mealy::PortTarget, spsc::TrySendError};
-pub mod backend;
+pub(crate) mod backend;
 mod domain;
 mod management;
-use backend::Field;
 pub use domain::AudioDomain;
 use domain::SampleDomain;
 pub(crate) use management::AudioWindows;
 pub use management::{AudioManagement, WindowError, WindowGrant, WindowLease};
-use pixelflow_core::{IndexRange, lattice::SampleLine};
+use pixelflow_core::{IndexRange, Kernel, Lattice, Manifold};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-
-trait SoundField {
-    type Line: SampleLine;
-    fn prepare(self, rate: NonZeroU32) -> (Self::Line, Option<usize>);
-}
 
 const PENDING_PRESENTATIONS: usize = 16;
 const MIX_SAMPLES: usize = 256;
@@ -121,7 +115,7 @@ impl Cue {
 }
 
 struct Source {
-    field: Field,
+    field: Kernel,
     domain: AudioDomain,
 }
 
@@ -129,6 +123,7 @@ struct Source {
 pub struct AudioScene {
     id: NonZeroUsize,
     sources: Vec<Source>,
+    image: Option<&'static [u8]>,
     windows: Vec<Window>,
 }
 
@@ -142,12 +137,30 @@ impl Default for AudioScene {
         Self {
             id: NonZeroUsize::new(id).expect("zero audio scene identifier"),
             sources: Vec::new(),
+            image: None,
             windows: Vec::new(),
         }
     }
 }
 
 impl AudioScene {
+    /// Extract all bound fields before the output clock is known.
+    #[must_use]
+    pub fn export(&self) -> Vec<u8> {
+        let mut image = b"PFA1".to_vec();
+        for source in &self.sources {
+            Lattice::export_x(&source.field, MIX_SAMPLES as u32, &mut image);
+        }
+        image
+    }
+
+    /// Use the matching build's extracted fields at device preparation.
+    #[must_use]
+    pub fn with_image(mut self, bytes: &'static [u8]) -> Self {
+        self.image = Some(bytes.strip_prefix(b"PFA1").expect("invalid audio image"));
+        self
+    }
+
     /// Create an initially silent window. Its last presentation survives
     /// a dropped sender, just as a triggered cue can finish after app exit.
     #[must_use]
@@ -169,20 +182,15 @@ impl AudioScene {
 
     /// Bind a kernel at Y = 0. The device supplies the sample rate.
     #[must_use]
-    pub fn bind(&mut self, field: pixelflow_core::Kernel, domain: impl Into<AudioDomain>) -> Sound {
+    pub fn bind(&mut self, field: Kernel, domain: impl Into<AudioDomain>) -> Sound {
         let domain = domain.into();
-        let audible = field.root().data().as_f32() != Some(0.);
-        self.register(audible.then(|| backend::bind(field, domain)), domain)
-    }
-
-    fn register(&mut self, field: Option<Field>, domain: AudioDomain) -> Sound {
         assert!(
             !matches!(domain,AudioDomain::Until(range) if range.end.is_zero()),
             "audio field needs positive duration"
         );
-        let Some(field) = field else {
+        if field.root().data().as_f32() == Some(0.) {
             return Sound::ZERO;
-        };
+        }
         let index = self.sources.len();
         self.sources.push(Source { field, domain });
         Sound(Some((self.id, index)))
@@ -190,7 +198,7 @@ impl AudioScene {
 
     /// Bind a field and dedicate a window to it.
     #[must_use = "keep the cue to trigger this sound"]
-    pub fn add(&mut self, field: pixelflow_core::Kernel, domain: impl Into<AudioDomain>) -> Cue {
+    pub fn add(&mut self, field: Kernel, domain: impl Into<AudioDomain>) -> Cue {
         let sound = self.bind(field, domain);
         Cue {
             window: self.window(),
@@ -204,17 +212,22 @@ impl AudioScene {
     /// If a nonperiodic field exceeds 2²⁴ samples or a kernel cannot be prepared.
     #[must_use]
     pub fn prepare(self, sample_rate: NonZeroU32) -> AudioTarget {
+        let mut image = self.image;
         let sounds = self
             .sources
             .into_iter()
             .map(|source| {
-                let (field, period) = source.field.prepare(sample_rate);
+                let (field, period) = prepare_field(&source.field, sample_rate, image.as_mut());
                 Prepared {
                     field,
                     domain: source.domain.sample(sample_rate, period),
                 }
             })
             .collect();
+        assert!(
+            image.is_none_or(|bytes| bytes.is_empty()),
+            "trailing audio fields"
+        );
         AudioTarget {
             sounds,
             windows: self.windows,
@@ -223,8 +236,18 @@ impl AudioScene {
     }
 }
 
+fn prepare_field(
+    field: &Kernel,
+    rate: NonZeroU32,
+    image: Option<&mut &[u8]>,
+) -> (Manifold, Option<usize>) {
+    // Each shorter pull decomposes into distinct powers of two.
+    let regions = (0..MIX_SAMPLES.ilog2()).map(|shift| [1u32 << shift, 1]);
+    Lattice::compile_x(field, rate, MIX_SAMPLES as u32, regions, image)
+}
+
 struct Prepared {
-    field: <Field as SoundField>::Line,
+    field: Manifold,
     domain: SampleDomain,
 }
 

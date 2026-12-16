@@ -114,35 +114,27 @@ fn queue_overflow_is_reported() {
 }
 
 #[test]
-fn linked_cycle_uses_the_native_device_period() {
-    for rate in [44_100u32, 48_000] {
-        let rate = rate.try_into().unwrap();
-        let field = Kernel::x().periodic_x(16.);
-        let (_, native) = pixelflow_core::Lattice::sample_x(&field, rate);
-        assert_eq!(
-            Some(super::cycle::samples(field.x_period().unwrap(), rate)),
-            native
-        );
-    }
+#[should_panic(expected = "exact whole-sample period")]
+fn unlimited_field_requires_a_proven_cycle() {
+    let mut scene = AudioScene::default();
+    let _cue = scene.add(Kernel::x(), None);
+    let _target = scene.prepare(48_000.try_into().unwrap());
 }
 
 #[test]
-#[should_panic(expected = "cannot wrap exactly")]
-fn linked_cycle_rejects_a_fractional_sample() {
-    super::cycle::samples(0.375, 44_100.try_into().unwrap());
+#[should_panic(expected = "exact whole-sample period")]
+fn unlimited_cycle_rejects_fractional_samples() {
+    let mut scene = AudioScene::default();
+    let _cue = scene.add(Kernel::x().periodic_x(0.375), None);
+    let _target = scene.prepare(44_100.try_into().unwrap());
 }
 
 #[test]
-#[should_panic(expected = "cannot wrap exactly")]
-fn linked_cycle_rejects_inexact_float_indices() {
-    super::cycle::samples(512., 48_000.try_into().unwrap());
-}
-
-#[test]
-fn unlimited_export_requires_a_proven_cycle() {
-    let err = crate::platform::export::cue(&std::env::temp_dir(), "unwrapped", &Kernel::x(), None)
-        .unwrap_err();
-    assert!(err.to_string().contains("proven X period"));
+#[should_panic(expected = "exact whole-sample period")]
+fn unlimited_cycle_rejects_inexact_float_indices() {
+    let mut scene = AudioScene::default();
+    let _cue = scene.add(Kernel::x().periodic_x(512.), None);
+    let _target = scene.prepare(48_000.try_into().unwrap());
 }
 
 #[test]
@@ -245,17 +237,60 @@ fn finite_domain_clips_a_periodic_field_across_a_mixer_block() {
 }
 
 #[test]
-fn browser_compiler_preserves_finite_constant_fields_and_clock_slots() {
-    let program =
-        super::browser::compile(&Kernel::constant(0.25), Duration::from_secs(1).into()).unwrap();
-    let [origin, period] = program.slots;
-    assert_ne!(origin, period);
-    assert!(
-        program
-            .slots
-            .iter()
-            .all(|&slot| slot < program.defaults.len())
+fn captured_table_survives_preparation_and_partial_device_pulls() {
+    let mut scene = AudioScene::default();
+    let data = vec![0.125, 0.25, -0.5, 0.375];
+    let field = pixelflow_core::DiscreteManifold::new(data, 4, 1).kernel();
+    let cue = scene.add(
+        field.at(Kernel::x().mul(&Kernel::constant(8.)), 0.),
+        Duration::from_millis(500),
     );
-    assert_eq!(program.cycle_seconds, None);
-    assert!(program.bytes.starts_with(b"\0asm"));
+    let mut target = scene.prepare(8.try_into().unwrap());
+    cue.play().unwrap();
+    let mut out = [1.; 7];
+    target.render(&mut out[..3]);
+    target.render(&mut out[3..]);
+    assert_eq!(out, [0.125, 0.25, -0.5, 0.375, 0., 0., 0.]);
+}
+
+#[test]
+fn one_image_rebinds_tables_and_specializes_multiple_clocks() {
+    fn scene(value: f32) -> (AudioScene, Cue) {
+        let mut scene = AudioScene::default();
+        let table = pixelflow_core::DiscreteManifold::new(vec![value, 0.5], 2, 1).kernel();
+        let field = table
+            .at(Kernel::x().mul(&Kernel::constant(4.)), 0.)
+            .periodic_x(0.5);
+        let cue = scene.add(field, None);
+        (scene, cue)
+    }
+    let image = scene(0.).0.export().leak();
+    for rate in [8, 16] {
+        let (scene, cue) = scene(0.25);
+        let mut target = scene.with_image(image).prepare(rate.try_into().unwrap());
+        cue.play().unwrap();
+        let mut output = [0.; 259];
+        target.render(&mut output);
+        for (i, v) in output.into_iter().enumerate() {
+            assert_eq!(
+                v,
+                if i % (rate as usize / 2) < rate as usize / 4 {
+                    0.25
+                } else {
+                    0.5
+                }
+            );
+        }
+    }
+}
+
+#[test]
+#[should_panic(expected = "build image does not match")]
+fn stale_image_cannot_play_the_wrong_field() {
+    let mut scene = AudioScene::default();
+    let _cue = scene.add(Kernel::x(), Duration::from_secs(1));
+    let image = scene.export().leak();
+    let mut other = AudioScene::default();
+    let _cue = other.add(Kernel::constant(0.25), Duration::from_secs(1));
+    let _target = other.with_image(image).prepare(8.try_into().unwrap());
 }
