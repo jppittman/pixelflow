@@ -355,6 +355,11 @@ fn node_label(egraph: &EGraph, class: EClassId, idx: usize) -> String {
         return format!("<idx {idx} of {}>", egraph.nodes(class).count());
     };
     match node {
+        ENode::Extent(_)
+        | ENode::Collect { .. }
+        | ENode::Pair(_)
+        | ENode::At { .. }
+        | ENode::Lift { .. } => format!("{node:?}"),
         ENode::Var(i) => format!("Var({i})"),
         ENode::Const(lit) => format!("Const({lit})"),
         ENode::Buffer(_) => "Buffer".into(),
