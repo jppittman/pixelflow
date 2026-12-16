@@ -100,14 +100,12 @@ pub use expr::{
 /// IR-to-IR transforms: each takes an expression graph and returns another.
 /// Target-blind by construction — nothing here knows which ISA it is feeding.
 pub mod passes;
-pub use arena::{ExprArena, ExprId, ExprNode};
+pub use arena::{ExprArena, ExprId};
 
-/// The term language the e-graph speaks: destructure a node, rebuild a node.
-/// Naming it is what makes an optimizer expressible as an endomorphism on the
-/// IR rather than as a hand-rolled conversion per tier.
+/// One rooted term, read the same way in either phase: a node and the
+/// declarations its leaves name.
 pub mod term;
-mod term_arena;
-pub use term::{Children, Ir, Shape, Term};
+pub use term::Term;
 
 /// Optimization as an endomorphism on the IR — including the identity, which
 /// is what `kernel_raw!` means and what a measurement's control arm needs.

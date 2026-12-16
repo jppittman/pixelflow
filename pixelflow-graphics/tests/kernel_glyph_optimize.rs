@@ -15,35 +15,25 @@
 //! shows up as a hard number, not a benchmark whisper.
 
 use pixelflow_graphics::fonts::{Contour, Font, Outline, Segment, loop_blinn};
-use pixelflow_ir::arena::{ExprArena, ExprId, ExprNode};
+use pixelflow_ir::arena::{ExprArena, ExprId};
 use pixelflow_ir::passes::lower_dwrt_owned;
+use pixelflow_ir::{ExprData, Node};
 use pixelflow_ir::{OpKind, Term};
 
 const FONT_DATA: &[u8] = include_bytes!("../assets/DejaVuSansMono-Fallback.ttf");
 
 /// Count reachable nodes matching `pred` from `root`.
-fn count_reachable(arena: &ExprArena, root: ExprId, pred: impl Fn(&ExprNode) -> bool) -> usize {
-    let len = arena.len();
-    let mut seen = vec![false; len];
-    let mut stack = vec![root];
-    let mut count = 0;
-    while let Some(id) = stack.pop() {
-        if std::mem::replace(&mut seen[id.0 as usize], true) {
-            continue;
-        }
-        if pred(&arena.node(id)) {
-            count += 1;
-        }
-        stack.extend(arena.children(id));
-    }
-    count
+fn count_reachable(
+    arena: &ExprArena,
+    root: ExprId,
+    pred: impl Fn(Node<'_, ExprData>) -> bool,
+) -> usize {
+    arena.at(root).descendants().filter(|&n| pred(n)).count()
 }
 
 fn count_op(arena: &ExprArena, root: ExprId, op: OpKind) -> usize {
-    count_reachable(arena, root, |n| match n {
-        ExprNode::Unary(k, _) => *k == op,
-        ExprNode::Binary(k, _, _) => *k == op,
-        ExprNode::Ternary(k, _, _, _) => *k == op,
+    count_reachable(arena, root, |n| match (*n, n.child_count()) {
+        (ExprData::Op(k), 1..=3) => k == op,
         _ => false,
     })
 }
@@ -202,18 +192,10 @@ fn lowered_glyph_ops_are_all_egraph_representable() {
     let (arena, root) = owned(&glyph.kernel().linked());
     let (lowered, lroot) = lower_dwrt_owned(&arena, root).expect("lower");
     let mut missing = std::collections::BTreeSet::new();
-    let len = lowered.len();
-    let mut seen = vec![false; len];
-    let mut stack = vec![lroot];
-    while let Some(id) = stack.pop() {
-        if std::mem::replace(&mut seen[id.0 as usize], true) {
-            continue;
-        }
-        let kind = match lowered.node(id) {
-            ExprNode::Unary(k, _) => Some(k),
-            ExprNode::Binary(k, _, _) => Some(k),
-            ExprNode::Ternary(k, _, _, _) => Some(k),
-            ExprNode::Param(i) => {
+    for n in lowered.at(lroot).descendants() {
+        let kind = match (*n, n.child_count()) {
+            (ExprData::Op(k), 1..=3) => Some(k),
+            (ExprData::Param(i), _) => {
                 missing.insert(format!("Param({i})"));
                 None
             }
@@ -224,7 +206,6 @@ fn lowered_glyph_ops_are_all_egraph_representable() {
         {
             missing.insert(format!("{k:?}"));
         }
-        stack.extend(lowered.children(id));
     }
     assert!(
         missing.is_empty(),

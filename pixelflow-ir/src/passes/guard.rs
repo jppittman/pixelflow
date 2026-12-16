@@ -37,7 +37,8 @@
 //! the inner does). [`super::legalize`] runs it once.
 
 use super::rebuild_arena;
-use crate::arena::{ExprArena, ExprId, ExprNode};
+use crate::arena::{ExprArena, ExprId};
+use crate::expr::ExprData;
 use crate::fold::{Bound, Fold};
 use crate::kind::OpKind;
 
@@ -46,26 +47,27 @@ use crate::kind::OpKind;
 /// node of the arena is such a fold) moves it back untouched, with no clone and
 /// no rebuild to re-order its nodes.
 pub(crate) fn guard_value_bounds_owned(mut arena: ExprArena, root: ExprId) -> (ExprArena, ExprId) {
-    if !arena.nodes().any(|(_, node)| has_a_value_bound(&node)) {
+    if !arena.dag().iter().any(|node| has_a_value_bound(*node)) {
         return (arena, root);
     }
-    let root = rebuild_arena(&mut arena, root, |arena, node, m| {
-        let &ExprNode::Reduce { fold, lo, hi, body } = node else {
+    let root = rebuild_arena(&mut arena, root, |arena, data, kids| {
+        let (ExprData::Reduce(header), &[body, ref values @ ..]) = (data, kids) else {
             return None;
         };
-        if !has_a_value_bound(node) {
+        if !has_a_value_bound(data) {
             return None;
         }
-        let folded = arena.push_reduce(fold, lo.map(m), hi.map(m), m(body));
+        let (lo, hi) = header.attach(values.iter().copied());
+        let folded = arena.push_reduce(header.fold(), lo, hi, body);
         Some(guard(arena, folded))
     });
     (arena, root)
 }
 
 /// Whether `node` is a fold with a bound that is a value.
-fn has_a_value_bound(node: &ExprNode) -> bool {
+fn has_a_value_bound(node: ExprData) -> bool {
     match node {
-        ExprNode::Reduce { lo, hi, .. } => lo.value().is_some() || hi.value().is_some(),
+        ExprData::Reduce(header) => header.lo().value().is_some() || header.hi().value().is_some(),
         _ => false,
     }
 }
@@ -77,8 +79,13 @@ fn has_a_value_bound(node: &ExprNode) -> bool {
 fn guard(arena: &mut ExprArena, folded: ExprId) -> ExprId {
     // `push_reduce` discovers constness again, so the bounds are read from the
     // node it kept, and a pair that came out literal needs no guard.
-    let ExprNode::Reduce { fold, lo, hi, .. } = arena.node(folded) else {
-        unreachable!("push_reduce pushes a Reduce");
+    let (fold, lo, hi) = {
+        let n = arena.at(folded);
+        let (ExprData::Reduce(header), &[_, ref values @ ..]) = (*n, &*n.kids()) else {
+            unreachable!("push_reduce pushes a Reduce");
+        };
+        let (lo, hi) = header.attach(values.iter().map(|v| arena.id_of(*v)));
+        (header.fold(), lo, hi)
     };
     let domain = match (lo.value(), hi.value()) {
         (Some(low), Some(high)) if low != high => {
@@ -149,15 +156,15 @@ mod tests {
 
     /// The nodes reachable from `root`.
     fn reachable(arena: &ExprArena, root: ExprId) -> Vec<ExprId> {
-        let mut seen = alloc::vec![false; arena.len()];
-        let mut stack = alloc::vec![root];
+        let mut seen = arena.dag().side_table(false);
+        let mut stack = alloc::vec![arena.at(root)];
         let mut order = Vec::new();
-        while let Some(id) = stack.pop() {
-            if core::mem::replace(&mut seen[id.0 as usize], true) {
+        while let Some(n) = stack.pop() {
+            if core::mem::replace(&mut seen[n], true) {
                 continue;
             }
-            order.push(id);
-            stack.extend(arena.children(id));
+            order.push(arena.id_of(n));
+            stack.extend(n.children());
         }
         order
     }
@@ -166,7 +173,13 @@ mod tests {
     fn readers(arena: &ExprArena, root: ExprId, id: ExprId) -> usize {
         reachable(arena, root)
             .into_iter()
-            .map(|parent| arena.children(parent).filter(|child| *child == id).count())
+            .map(|parent| {
+                arena
+                    .at(parent)
+                    .children()
+                    .filter(|child| arena.id_of(*child) == id)
+                    .count()
+            })
             .sum()
     }
 
@@ -174,11 +187,12 @@ mod tests {
     fn count_of(arena: &ExprArena, root: ExprId, op: OpKind) -> usize {
         reachable(arena, root)
             .into_iter()
-            .filter(|id| match arena.node(*id) {
-                ExprNode::Unary(o, ..) | ExprNode::Binary(o, ..) | ExprNode::Ternary(o, ..) => {
-                    o == op
+            .filter(|id| {
+                let n = arena.at(*id);
+                match (*n, n.child_count()) {
+                    (ExprData::Op(o), 1..=3) => o == op,
+                    _ => false,
                 }
-                _ => false,
             })
             .count()
     }
@@ -194,18 +208,19 @@ mod tests {
 
     impl Guard {
         fn of(arena: &ExprArena, guarded: ExprId) -> Self {
-            let ExprNode::Ternary(OpKind::If, domain, ran, nan) = arena.node(guarded) else {
+            let n = arena.at(guarded);
+            let (ExprData::Op(OpKind::If), &[domain, ran, nan]) = (*n, &*n.kids()) else {
                 panic!("the guard is an If");
             };
-            let ExprNode::Ternary(OpKind::If, runs, fold, identity) = arena.node(ran) else {
+            let (ExprData::Op(OpKind::If), &[runs, fold, identity]) = (*ran, &*ran.kids()) else {
                 panic!("the guard's true arm is an If");
             };
             Self {
-                domain,
-                runs,
-                fold,
-                identity,
-                nan,
+                domain: arena.id_of(domain),
+                runs: arena.id_of(runs),
+                fold: arena.id_of(fold),
+                identity: arena.id_of(identity),
+                nan: arena.id_of(nan),
             }
         }
     }
@@ -233,16 +248,17 @@ mod tests {
         let guard = Guard::of(&arena, root);
         assert_eq!(guard.fold, fold, "the fold is the original node");
         assert_eq!(readers(&arena, root, fold), 1, "and has one reader");
-        assert_eq!(arena.node(guard.identity), ExprNode::Const(Lit::Real(0.0)));
+        assert_eq!(*arena.at(guard.identity), ExprData::Const(Lit::Real(0.0)));
         assert!(matches!(
-            arena.node(guard.nan),
-            ExprNode::Const(Lit::Real(v)) if v.is_nan()
+            *arena.at(guard.nan),
+            ExprData::Const(Lit::Real(v)) if v.is_nan()
         ));
-        let ExprNode::Binary(OpKind::Lt, start, end) = arena.node(guard.runs) else {
+        let runs = arena.at(guard.runs);
+        let (ExprData::Op(OpKind::Lt), &[start, end]) = (*runs, &*runs.kids()) else {
             panic!("the arm runs while lo < hi");
         };
-        assert_eq!(arena.node(start), ExprNode::Const(Lit::Real(0.0)));
-        assert_eq!(end, u);
+        assert_eq!(*start, ExprData::Const(Lit::Real(0.0)));
+        assert_eq!(end, arena.at(u));
     }
 
     /// A literal bound is a count already: only a value is tested, so `[0, u)`
@@ -278,11 +294,12 @@ mod tests {
         assert_eq!(count_of(&arena, guard.domain, OpKind::Floor), 1);
         assert_eq!(count_of(&arena, guard.domain, OpKind::Eq), 1);
         assert_eq!(count_of(&arena, guard.domain, OpKind::BitAnd), 2);
-        let ExprNode::Binary(OpKind::Lt, start, end) = arena.node(guard.runs) else {
+        let runs = arena.at(guard.runs);
+        let (ExprData::Op(OpKind::Lt), &[start, end]) = (*runs, &*runs.kids()) else {
             panic!("the arm runs while lo < hi");
         };
-        assert_eq!(start, u);
-        assert_eq!(arena.node(end), ExprNode::Const(Lit::Real(8.0)));
+        assert_eq!(start, arena.at(u));
+        assert_eq!(*end, ExprData::Const(Lit::Real(8.0)));
     }
 
     /// Each value bound is tested, once however often it is read: `[m, n)` tests
@@ -295,12 +312,15 @@ mod tests {
         let both = counted(Monoid::SUM, &mut arena, Bound::Value(m), Bound::Value(n));
         let (arena, root) = guard_value_bounds_owned(arena, both);
         let guard = Guard::of(&arena, root);
-        let ExprNode::Binary(OpKind::BitAnd, low, high) = arena.node(guard.domain) else {
+        let domain = arena.at(guard.domain);
+        let (ExprData::Op(OpKind::BitAnd), &[low, high]) = (*domain, &*domain.kids()) else {
             panic!("the two tests are joined");
         };
-        assert_eq!(count_of(&arena, low, OpKind::Floor), 1);
-        assert_eq!(count_of(&arena, high, OpKind::Floor), 1);
-        assert_eq!(arena.node(guard.runs), ExprNode::Binary(OpKind::Lt, m, n));
+        assert_eq!(count_of(&arena, arena.id_of(low), OpKind::Floor), 1);
+        assert_eq!(count_of(&arena, arena.id_of(high), OpKind::Floor), 1);
+        let runs = arena.at(guard.runs);
+        assert_eq!(*runs, ExprData::Op(OpKind::Lt));
+        assert_eq!(&*runs.kids(), &[arena.at(m), arena.at(n)]);
         assert_eq!(count_of(&arena, guard.domain, OpKind::Le), 4);
 
         let mut arena = ExprArena::new();
@@ -342,10 +362,11 @@ mod tests {
         let root = arena.push_reduce(fold, Bound::Lit(0), Bound::Lit(8), inner);
         let (arena, root) = guard_value_bounds_owned(arena, root);
 
-        let ExprNode::Reduce { body, .. } = arena.node(root) else {
+        let outer_fold = arena.at(root);
+        let (ExprData::Reduce(_), &[body, ..]) = (*outer_fold, &*outer_fold.kids()) else {
             panic!("the outer fold stays the root");
         };
-        let guard = Guard::of(&arena, body);
+        let guard = Guard::of(&arena, arena.id_of(body));
         assert_eq!(guard.fold, inner);
         assert_eq!(readers(&arena, root, inner), 1);
         let variance = crate::variance::table(arena.dag());
@@ -365,10 +386,11 @@ mod tests {
         let (arena, root) = guard_value_bounds_owned(arena, fold);
         let guard = Guard::of(&arena, root);
         assert_eq!(count_of(&arena, guard.domain, OpKind::Floor), 1);
-        let ExprNode::Binary(OpKind::Lt, _, end) = arena.node(guard.runs) else {
+        let runs = arena.at(guard.runs);
+        let (ExprData::Op(OpKind::Lt), &[_, end]) = (*runs, &*runs.kids()) else {
             panic!("the arm runs while lo < hi");
         };
-        assert_eq!(end, half);
+        assert_eq!(end, arena.at(half));
     }
 
     /// The arm that is not the loop is the monoid's identity, whatever the
@@ -386,7 +408,7 @@ mod tests {
             let fold = counted(monoid, &mut arena, Bound::Lit(0), Bound::Value(u));
             let (arena, root) = guard_value_bounds_owned(arena, fold);
             let arm = Guard::of(&arena, root).identity;
-            assert_eq!(arena.node(arm), ExprNode::Const(Lit::Real(identity)));
+            assert_eq!(*arena.at(arm), ExprData::Const(Lit::Real(identity)));
         }
     }
 
@@ -400,10 +422,11 @@ mod tests {
         let two = arena.push_const(2.0);
         let product = arena.push_binary(OpKind::Mul, fold, two);
         let (arena, root) = guard_value_bounds_owned(arena, product);
-        let ExprNode::Binary(OpKind::Mul, guarded, _) = arena.node(root) else {
+        let product = arena.at(root);
+        let (ExprData::Op(OpKind::Mul), &[guarded, _]) = (*product, &*product.kids()) else {
             panic!("the product survives");
         };
-        assert_eq!(Guard::of(&arena, guarded).fold, fold);
+        assert_eq!(Guard::of(&arena, arena.id_of(guarded)).fold, fold);
         assert_eq!(readers(&arena, root, fold), 1);
         assert_eq!(count_of(&arena, root, OpKind::If), 2);
     }
