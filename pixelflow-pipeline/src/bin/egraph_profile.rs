@@ -5,7 +5,7 @@
 //! arenas of increasing node count (same SDF-shaped op mix as
 //! `bench_jit_compile_cost`'s `build_kernel_arena`, so results are
 //! comparable to the existing G0 numbers) and runs each through
-//! `pixelflow_search::runtime::optimize_runtime_arena` — saturate + extract,
+//! `pixelflow_search::runtime::optimize_runtime` — saturate + extract,
 //! the same call `Lattice::bake` makes — reporting wall time and bytes
 //! allocated per call, plus an optional pprof CPU flamegraph.
 //!
@@ -24,7 +24,7 @@ static GLOBAL: CountingAlloc = CountingAlloc;
 /// Same shape as `bench_jit_compile_cost::build_kernel_arena`: an SDF-style
 /// core plus a repeating 8-op mix (`If`, sqrt, mul, add, mul_add, max,
 /// sub, square) until `target_nodes` is reached. `salt` keeps two calls
-/// canonically distinct so `optimize_runtime_arena`'s cache never hits.
+/// canonically distinct so `optimize_runtime`'s cache never hits.
 fn build_kernel_arena(target_nodes: usize, salt: f32) -> (ExprArena, ExprId) {
     assert!(target_nodes >= 8);
     let mut arena = ExprArena::new();
@@ -80,11 +80,8 @@ fn main() {
 
             alloc_probe::reset();
             let start = std::time::Instant::now();
-            let out = pixelflow_search::runtime::optimize_runtime_arena(
-                &arena,
-                root,
-                LatticeShape::POINT,
-            );
+            let out =
+                pixelflow_search::runtime::optimize_runtime(arena.term(root), LatticeShape::POINT);
             let elapsed = start.elapsed();
             std::hint::black_box(&out);
 
@@ -119,11 +116,8 @@ fn main() {
             salt_counter += 1;
             let salt = 0.25 + (salt_counter as f32) * (1.0 / 65536.0);
             let (arena, root) = build_kernel_arena(4096, salt);
-            let out = pixelflow_search::runtime::optimize_runtime_arena(
-                &arena,
-                root,
-                LatticeShape::POINT,
-            );
+            let out =
+                pixelflow_search::runtime::optimize_runtime(arena.term(root), LatticeShape::POINT);
             std::hint::black_box(&out);
         }
         let elapsed = start.elapsed();

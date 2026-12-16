@@ -17,7 +17,7 @@ use pixelflow_graphics::scene3d::Rgba;
 #[must_use]
 pub fn constant_scene(rgba: [f32; 4], frame: [u32; 2]) -> Scene {
     let color = Rgba::from(rgba.map(Kernel::constant));
-    Scene::Packed(compile_platform_packed(&color, frame).bind(&[]))
+    Scene::Packed(compile_platform_packed(&color, frame).frame())
 }
 
 /// [`constant_scene`] in opaque black — what a test that only cares about the

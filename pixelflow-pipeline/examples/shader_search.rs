@@ -169,6 +169,13 @@ fn compare_strips(
         );
     }
 }
+/// The kernel's term in an arena of its own.
+fn owned(kernel: &Kernel) -> (ExprArena, ExprId) {
+    let mut arena = ExprArena::new();
+    let root = arena.splice_term(kernel.term());
+    (arena, root)
+}
+
 fn report(name: &str, k: &Kernel, (a, root): (&ExprArena, ExprId)) {
     let (expanded, r) = pixelflow_ir::passes::expand_refs_owned(a, root);
     let (expanded, r) = expanded.compact(r);
@@ -177,7 +184,7 @@ fn report(name: &str, k: &Kernel, (a, root): (&ExprArena, ExprId)) {
         .filter(|(_, n)| matches!(n, ExprNode::Unary(OpKind::Floor, _)))
         .count();
     let shape = pixelflow_ir::LatticeShape::new(FRAME);
-    let live = pixelflow_search::runtime::optimize_runtime_arena(a, root, shape).expect("live");
+    let live = pixelflow_search::runtime::optimize_runtime(a.term(root), shape).expect("live");
     let emit = |src: &pixelflow_ir::ExprArena, id| {
         let (src, id) = src.relink(id, expanded.buffers(), expanded.uniforms());
         pixelflow_codegen::emit::compile(&src, id, shape)
@@ -186,7 +193,7 @@ fn report(name: &str, k: &Kernel, (a, root): (&ExprArena, ExprId)) {
     };
     let baseline = emit(&live.0, live.1);
     let eager =
-        pixelflow_search::runtime::optimize_runtime_arena(&expanded, r, shape).expect("eager");
+        pixelflow_search::runtime::optimize_runtime(expanded.term(r), shape).expect("eager");
     let eager_code = emit(&eager.0, eager.1);
     println!(
         "{name} production {} eager {} same {}",
@@ -205,7 +212,7 @@ fn report(name: &str, k: &Kernel, (a, root): (&ExprArena, ExprId)) {
             );
             for &key in &choice.retained_callees {
                 let callee = KernelStore::resolve(key).expect("retained body");
-                let (body, r) = callee.linked_parts();
+                let (body, r) = owned(&callee.linked());
                 println!(
                     "    {}",
                     body.display(r)
@@ -272,12 +279,16 @@ fn main() {
             );
         }
     }
-    report("foldlight", &k, k.parts());
-    let (expanded, r) = k.linked_parts();
+    let (arena, root) = owned(&k);
+    report("foldlight", &k, (&arena, root));
+    let (expanded, r) = owned(&k.linked());
     let (expanded, r) = expanded.compact(r);
     let (a, r) = outline(&expanded, r);
     report("foldlight outlined", &k, (&a, r));
-    let report = |name: &str, k: Kernel| report(name, &k, k.parts());
+    let report = |name: &str, k: Kernel| {
+        let (arena, root) = owned(&k);
+        report(name, &k, (&arena, root));
+    };
     report("foldlight baked", Plan::discover(&k).pixel_program(FRAME));
     let c = pixelflow_graphics::render::psychedelic::channels(1920, 1080, Uniform::new(0.));
     report("psychedelic", packed_kernel(&c.into(), shifts));

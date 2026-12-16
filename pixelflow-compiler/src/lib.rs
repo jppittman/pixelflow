@@ -320,7 +320,7 @@ use proc_macro::TokenStream;
 /// let program = Manifold::compile(&rings(4, b, 1.0, 0.0), lattice.extent);
 /// let mut block = program.block();
 /// RingsArgs { count: 4, b, fg: 0.5, bg: 0.25 }.write_into(&mut block)?;
-/// let again = lattice.collapse(&program.bind(&[]).with_uniforms(&block));
+/// let again = lattice.collapse(&program.with_uniforms(&block));
 /// # Ok::<(), pixelflow_core::ArityMismatch>(())
 /// ```
 ///

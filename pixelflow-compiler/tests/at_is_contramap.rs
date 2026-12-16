@@ -30,8 +30,7 @@
 
 use pixelflow_compiler::{kernel, kernel_raw};
 use pixelflow_core::{Kernel, Lattice};
-use pixelflow_ir::ExprNode;
-use pixelflow_ir::key::canonical;
+use pixelflow_ir::expr::ExprData;
 
 /// The sample every value is read at: `X = 3`, `Y = 5`.
 const AT: (f32, f32) = (3.0, 5.0);
@@ -42,14 +41,11 @@ fn bake(k: &Kernel) -> f32 {
 
 /// Compare the canonical expressions after linking call boundaries.
 fn assert_same_program(written: &Kernel, built: &Kernel) {
-    let (written_arena, written_root) = written.linked_parts();
-    let (built_arena, built_root) = built.linked_parts();
+    let (written, built) = (written.linked(), built.linked());
     assert_eq!(
-        canonical(&written_arena, written_root).key,
-        canonical(&built_arena, built_root).key,
-        "written: {}\nbuilt:   {}",
-        written_arena.display(written_root),
-        built_arena.display(built_root),
+        written.term().canonical().key,
+        built.term().canonical().key,
+        "written and built are different programs",
     );
 }
 
@@ -91,10 +87,9 @@ kernel! {
 
 /// Whether `k`'s program still holds a name: a `Ref` reachable from its root.
 fn holds_a_name(k: &Kernel) -> bool {
-    let (arena, _) = k.parts();
-    arena
-        .nodes()
-        .any(|(_, node)| matches!(node, ExprNode::Ref(_)))
+    k.root()
+        .descendants()
+        .any(|node| matches!(*node, ExprData::Ref(_)))
 }
 
 // ───────────────────────────────── meaning ─────────────────────────────────

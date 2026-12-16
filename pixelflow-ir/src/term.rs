@@ -328,10 +328,9 @@ mod tests {
     use super::Term;
     use crate::arena::{BufferDecl, BufferIdentity, ExprArena};
     use crate::dag::Builder;
-    use crate::expr::{ExprBuilderExt, to_arena};
+    use crate::expr::{ExprBuilderExt, arena_of};
     use crate::fold::Monoid;
     use crate::kernel::{Kernel, Uniform};
-    use crate::key::{self, KernelKey};
     use crate::kind::OpKind;
     use crate::lit::Lit;
     use crate::variance;
@@ -406,33 +405,31 @@ mod tests {
         kernels
     }
 
-    /// Every reader of a `Term` gives the arena's answer, over every way a
-    /// kernel's layout is built: the layout and the arena are two graphs of
-    /// one term (docs/compiler/2026-12-14-one-term-two-phases.md, P5).
+    /// Every reader of a `Term` gives one answer in either phase: a kernel's
+    /// layout and the open arena it is spliced into are two graphs of one
+    /// term, over every way a layout is built
+    /// (docs/compiler/2026-12-14-one-term-two-phases.md, P5).
     #[test]
-    fn term_readers_agree_with_the_arena() {
+    fn term_readers_agree_in_either_phase() {
         for (what, k) in battery() {
-            let (arena, root) = k.parts();
-            let term = k.term();
-            assert_eq!(
-                term.canonical(),
-                key::canonical(arena, root),
-                "{what}: canonical"
-            );
-            assert_eq!(term.key(), KernelKey::of(arena, root), "{what}: key");
+            let mut arena = ExprArena::new();
+            let root = arena.splice_term(k.term());
+            let (term, open) = (k.term(), arena.term(root));
+            assert_eq!(term.canonical(), open.canonical(), "{what}: canonical");
+            assert_eq!(term.key(), open.key(), "{what}: key");
             assert_eq!(
                 variance::table(k.dag())[k.root()],
-                variance::compute_arena_variance(arena)[root.0 as usize],
+                variance::table(arena.dag())[arena.at(root)],
                 "{what}: variance table"
             );
             assert_eq!(
                 k.root().variance(),
-                variance::compute_arena_variance(arena)[root.0 as usize],
+                arena.at(root).variance(),
                 "{what}: rooted variance"
             );
             assert_eq!(
                 k.root().free_index(),
-                arena.free_index(root),
+                arena.at(root).free_index(),
                 "{what}: free index"
             );
             assert_eq!(
@@ -440,20 +437,15 @@ mod tests {
                 arena.at(root).names_a_kernel(),
                 "{what}: names a kernel"
             );
-            assert_eq!(
-                term.node_count(),
-                arena.compact(root).0.len(),
-                "{what}: node count"
-            );
-            assert_eq!(term.env(), k.env(), "{what}: declarations");
+            assert_eq!(term.node_count(), open.node_count(), "{what}: node count");
+            assert_eq!(term.env(), open.env(), "{what}: declarations");
             #[cfg(feature = "std")]
             {
                 assert_eq!(
                     term.composition_key(),
-                    key::composition_key(arena, root),
+                    open.composition_key(),
                     "{what}: composition key"
                 );
-                // The differential guard in `link_signature` runs here too.
                 let _signature = k.link_signature();
             }
         }
@@ -505,8 +497,8 @@ mod tests {
             compared.push(what);
             let mut fresh = ExprArena::new();
             let root = fresh.splice_term(k.term());
-            let (converted, converted_root) = to_arena(k.root(), k.env());
-            assert_eq!(root, converted_root, "{what}: root");
+            let (converted, converted_roots) = arena_of(k.dag(), &[k.root()], k.env());
+            assert_eq!(root, converted_roots[0], "{what}: root");
             assert!(
                 fresh.nodes().eq(converted.nodes()),
                 "{what}: node positions"
@@ -558,7 +550,7 @@ mod tests {
         let one = b.push_lit(Lit::Real(1.0));
         let mut acc = x;
         for _ in 0..LINKS {
-            acc = b.push_binary(OpKind::Add, acc, one);
+            acc = b.push_nary(OpKind::Add, &[acc, one]);
         }
         let chain = b.finish(&[acc]);
         let root = chain.entry();

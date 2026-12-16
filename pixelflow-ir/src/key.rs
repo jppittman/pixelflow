@@ -1,6 +1,6 @@
 //! What it means for two kernels to be *the same kernel*.
 //!
-//! [`canonical`] walks the subgraph reachable from a root in post-order from
+//! [`Term::canonical`] walks the subgraph reachable from a root in post-order from
 //! that root, hash-consing structurally equal subterms, and encodes each node
 //! by its tag, its payload and its children's canonical ids — buffer and
 //! uniform leaves by dense slot rather than by minted identity, so two
@@ -31,7 +31,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::arena::{BufferDecl, ExprArena, ExprId, UniformDecl, UniformIdentity};
+use crate::arena::{BufferDecl, UniformDecl, UniformIdentity};
 use crate::dag::{Memo, Node};
 use crate::expr::ExprData;
 use crate::lit::Lit;
@@ -123,13 +123,6 @@ impl core::hash::Hasher for Fnv1a {
 }
 
 impl KernelKey {
-    /// The key of the kernel rooted at `root` in `arena` — its whole
-    /// canonical form, shape and link alike.
-    #[must_use]
-    pub fn of(arena: &ExprArena, root: ExprId) -> Self {
-        arena.term(root).key()
-    }
-
     /// The key of an already-computed canonical form.
     #[must_use]
     pub fn of_canonical(form: &Canonical) -> Self {
@@ -177,52 +170,38 @@ pub struct Canonical {
     pub uniforms: Vec<UniformDecl>,
 }
 
-/// Canonical serialization of the subgraph reachable from `root`: a
-/// post-order walk from the root, children first to last, in which
-/// structurally equal subterms are hash-consed — a node's canonical id is a
-/// function of its tag, its payload bits and its children's canonical ids,
-/// and of nothing else. Buffer and uniform leaves are numbered by dense slot
-/// by first occurrence in that same walk — never by identity, which is what
-/// lets two compositions of one shape share code.
-///
-/// The arena's own ids do not enter the result. An id is where a builder
-/// happened to push a node, and two constructions of one kernel push in two
-/// orders: `X + Y` with its leaves pushed either way round, or a
-/// [`Kernel::sum`](crate::Kernel::sum) whose head is copied and whose tail is
-/// spliced, so that every leaf the pieces share is interned at the head's
-/// position and sorts to the front of every later piece's ascending-id walk
-/// but not the head's own — which is how N summed pieces keyed as `N−1` of one
-/// form and `1` of another. Walking from the root instead makes the bytes a
-/// function of the term the root *denotes* — its tree unfolding — and a
-/// duplicated subterm and a shared one unfold alike.
-///
-/// **Why no two programs share a key.** Each emitted node names its children
-/// by canonical ids smaller than its own, every tag has a fixed encoding
-/// length given its payload (an n-ary node carries its count, a fold's header
-/// says how many children follow it,
-/// [`FoldHeader::arity`](crate::fold::FoldHeader::arity)), and the root is the
-/// last node emitted: it cannot equal an earlier one, because that one would
-/// be its own descendant. So the bytes parse back into exactly one tree over
-/// (tag, payload, dense slot), and two programs with different unfoldings have
-/// different bytes. What is deliberately *not* in the bytes — which memory a
-/// slot binds — is the two tables beside them.
-#[must_use]
-pub fn canonical(arena: &ExprArena, root: ExprId) -> Canonical {
-    arena.term(root).canonical()
-}
-
-/// Application layout for the JIT cache: [`Term::composition_key`] of the
-/// term at `root`.
-#[cfg(feature = "std")]
-#[must_use]
-pub fn composition_key(arena: &ExprArena, root: ExprId) -> Vec<u8> {
-    arena.term(root).composition_key()
-}
-
 impl Term<'_> {
-    /// The canonical form of the subgraph this term reaches: see
-    /// [`canonical`], whose definition this is. Byte-identical whichever
-    /// phase the term is read from (P5).
+    /// Canonical serialization of the subgraph this term reaches: a
+    /// post-order walk from the root, children first to last, in which
+    /// structurally equal subterms are hash-consed — a node's canonical id is a
+    /// function of its tag, its payload bits and its children's canonical ids,
+    /// and of nothing else. Buffer and uniform leaves are numbered by dense slot
+    /// by first occurrence in that same walk — never by identity, which is what
+    /// lets two compositions of one shape share code.
+    ///
+    /// The arena's own ids do not enter the result. An id is where a builder
+    /// happened to push a node, and two constructions of one kernel push in two
+    /// orders: `X + Y` with its leaves pushed either way round, or a
+    /// [`Kernel::sum`](crate::Kernel::sum) whose head is copied and whose tail is
+    /// spliced, so that every leaf the pieces share is interned at the head's
+    /// position and sorts to the front of every later piece's ascending-id walk
+    /// but not the head's own — which is how N summed pieces keyed as `N−1` of one
+    /// form and `1` of another. Walking from the root instead makes the bytes a
+    /// function of the term the root *denotes* — its tree unfolding — and a
+    /// duplicated subterm and a shared one unfold alike.
+    ///
+    /// **Why no two programs share a key.** Each emitted node names its children
+    /// by canonical ids smaller than its own, every tag has a fixed encoding
+    /// length given its payload (an n-ary node carries its count, a fold's header
+    /// says how many children follow it,
+    /// [`FoldHeader::arity`](crate::fold::FoldHeader::arity)), and the root is the
+    /// last node emitted: it cannot equal an earlier one, because that one would
+    /// be its own descendant. So the bytes parse back into exactly one tree over
+    /// (tag, payload, dense slot), and two programs with different unfoldings have
+    /// different bytes. What is deliberately *not* in the bytes — which memory a
+    /// slot binds — is the two tables beside them.
+    ///
+    /// Byte-identical whichever phase the term is read from (P5).
     #[must_use]
     pub fn canonical(self) -> Canonical {
         let mut walk = Walk::new(self);
@@ -267,7 +246,7 @@ impl Term<'_> {
 // `ExprId`'s; widening `ExprId` widens these and the key's child references.
 const UNVISITED: u32 = u32::MAX;
 
-/// What [`canonical`]'s post-order walk carries: the bytes so far, the
+/// What [`Term::canonical`]'s post-order walk carries: the bytes so far, the
 /// hash-cons table over them, and the two link tables the bytes number by.
 ///
 /// The table is the classic one: open addressing over canonical ids, probed
@@ -579,7 +558,7 @@ fn dense_slot<T: PartialEq + Copy>(table: &mut Vec<T>, decl: T) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arena::ExprNode;
+    use crate::arena::{ExprArena, ExprId, ExprNode};
     use crate::kind::OpKind;
 
     /// Pins `canonical`'s bytes for a root that reaches an `Nary` node — the
@@ -618,7 +597,7 @@ mod tests {
             // [0, 3, 1], canonical 4
             5, 37, 0, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0,
         ];
-        assert_eq!(canonical(&arena, root).key, expected);
+        assert_eq!(arena.term(root).canonical().key, expected);
     }
 
     /// `X + Y` with its two leaves pushed in either order is one program, and
@@ -642,12 +621,12 @@ mod tests {
             "the two roots really name their children by different ids"
         );
         assert_eq!(
-            canonical(&x_first, root_x_first),
-            canonical(&y_first, root_y_first)
+            x_first.term(root_x_first).canonical(),
+            y_first.term(root_y_first).canonical()
         );
         assert_eq!(
-            KernelKey::of(&x_first, root_x_first),
-            KernelKey::of(&y_first, root_y_first)
+            x_first.term(root_x_first).key(),
+            y_first.term(root_y_first).key()
         );
     }
 
@@ -683,12 +662,12 @@ mod tests {
             "the duplicated arena really holds a second leaf and a second product"
         );
         assert_eq!(
-            canonical(&duplicated, root_duplicated),
-            canonical(&shared, root_shared)
+            duplicated.term(root_duplicated).canonical(),
+            shared.term(root_shared).canonical()
         );
         assert_eq!(
-            KernelKey::of(&duplicated, root_duplicated),
-            KernelKey::of(&shared, root_shared)
+            duplicated.term(root_duplicated).key(),
+            shared.term(root_shared).key()
         );
     }
 
@@ -765,13 +744,13 @@ mod tests {
             let mut a = ExprArena::new();
             let (x, y) = (a.push_var(0), a.push_var(1));
             let r = a.push_binary(OpKind::Sub, x, y);
-            KernelKey::of(&a, r)
+            a.term(r).key()
         };
         let y_minus_x = {
             let mut a = ExprArena::new();
             let (x, y) = (a.push_var(0), a.push_var(1));
             let r = a.push_binary(OpKind::Sub, y, x);
-            KernelKey::of(&a, r)
+            a.term(r).key()
         };
         assert_ne!(x_minus_y, y_minus_x, "X − Y is not Y − X");
 
@@ -780,7 +759,7 @@ mod tests {
             let u = a.declare_uniform(crate::Uniform::new(0.0).decl());
             let leaf = a.push_uniform(u);
             let r = a.push_binary(OpKind::Add, leaf, leaf);
-            canonical(&a, r).key
+            a.term(r).canonical().key
         };
         let two_arguments = {
             let mut a = ExprArena::new();
@@ -788,7 +767,7 @@ mod tests {
             let v = a.declare_uniform(crate::Uniform::new(0.0).decl());
             let (lu, lv) = (a.push_uniform(u), a.push_uniform(v));
             let r = a.push_binary(OpKind::Add, lu, lv);
-            canonical(&a, r).key
+            a.term(r).canonical().key
         };
         assert_ne!(
             one_argument_read_twice, two_arguments,
@@ -801,7 +780,7 @@ mod tests {
             let x = a.push_var(0);
             let body = a.push_binary(OpKind::Mul, x, x);
             let r = a.push_reduce(fold, Bound::Lit(0), Bound::Lit(hi), body);
-            KernelKey::of(&a, r)
+            a.term(r).key()
         };
         let over_three = folded(Fold::new(Monoid::SUM, slot(0)), 3);
         let over_four = folded(Fold::new(Monoid::SUM, slot(0)), 4);
@@ -833,7 +812,7 @@ mod tests {
         );
         let mut record = vec![10u8];
         record.extend_from_slice(&0x0000_0000_0001_0201_0000_0003_0000_000bu128.to_le_bytes());
-        let key = canonical(&a, r).key;
+        let key = a.term(r).canonical().key;
         assert!(
             key.windows(record.len()).any(|window| window == record),
             "no tag-ten record in {key:?}"
@@ -880,7 +859,7 @@ mod tests {
         // The body (canonical 0), then the bound (canonical 1).
         want.extend_from_slice(&0u32.to_le_bytes());
         want.extend_from_slice(&1u32.to_le_bytes());
-        assert_eq!(canonical(&a, r).key, want);
+        assert_eq!(a.term(r).canonical().key, want);
     }
 
     /// A count is not part of the program: two uniform instances bounding one
@@ -894,11 +873,11 @@ mod tests {
 
         let (a, ra) = counted(Bound::Lit(0), Bound::Value(crate::Uniform::new(0.0).decl()));
         let (b, rb) = counted(Bound::Lit(0), Bound::Value(crate::Uniform::new(7.0).decl()));
-        let (shape_a, shape_b) = (canonical(&a, ra), canonical(&b, rb));
+        let (shape_a, shape_b) = (a.term(ra).canonical(), b.term(rb).canonical());
         assert_eq!(shape_a.key, shape_b.key);
         assert_eq!(shape_a.uniforms.len(), 1);
         assert_ne!(shape_a.uniforms, shape_b.uniforms);
-        assert_ne!(KernelKey::of(&a, ra), KernelKey::of(&b, rb));
+        assert_ne!(a.term(ra).key(), b.term(rb).key());
     }
 
     /// Which end is a value, and whether the other is the literal 0 or a value
@@ -910,7 +889,7 @@ mod tests {
         let u = crate::Uniform::new(4.0).decl();
         let shape = |lo, hi| {
             let (a, r) = counted(lo, hi);
-            canonical(&a, r).key
+            a.term(r).canonical().key
         };
         let value_below = shape(Bound::Value(u), Bound::Lit(4));
         let value_above = shape(Bound::Lit(0), Bound::Value(u));
@@ -944,8 +923,8 @@ mod tests {
     fn same_content_is_the_same_key() {
         let (a, ra) = circle(false);
         let (b, rb) = circle(false);
-        assert_eq!(KernelKey::of(&a, ra), KernelKey::of(&b, rb));
-        assert_eq!(canonical(&a, ra).key, canonical(&b, rb).key);
+        assert_eq!(a.term(ra).key(), b.term(rb).key());
+        assert_eq!(a.term(ra).canonical().key, b.term(rb).canonical().key);
     }
 
     #[test]
@@ -955,7 +934,7 @@ mod tests {
         let x = b.push_var(0);
         let y = b.push_var(1);
         let rb = b.push_binary(OpKind::Sub, x, y);
-        assert_ne!(KernelKey::of(&a, ra), KernelKey::of(&b, rb));
+        assert_ne!(a.term(ra).key(), b.term(rb).key());
     }
 
     /// Construction garbage and a different id ordering for the *same*
@@ -971,8 +950,11 @@ mod tests {
             "the littered arena must actually hold more nodes"
         );
         assert_ne!(rc, rl, "and its root must sit at a different id");
-        assert_eq!(canonical(&clean, rc).key, canonical(&littered, rl).key);
-        assert_eq!(KernelKey::of(&clean, rc), KernelKey::of(&littered, rl));
+        assert_eq!(
+            clean.term(rc).canonical().key,
+            littered.term(rl).canonical().key
+        );
+        assert_eq!(clean.term(rc).key(), littered.term(rl).key());
     }
 
     /// The shape bytes are *deliberately* blind to which memory a slot binds
@@ -999,13 +981,13 @@ mod tests {
         let (b, rb) = read(shape(crate::arena::BufferIdentity::mint()));
 
         assert_eq!(
-            canonical(&a, ra).key,
-            canonical(&b, rb).key,
+            a.term(ra).canonical().key,
+            b.term(rb).canonical().key,
             "one shape, so one compiled region — this is the compile cache's              whole point and must not change"
         );
         assert_ne!(
-            KernelKey::of(&a, ra),
-            KernelKey::of(&b, rb),
+            a.term(ra).key(),
+            b.term(rb).key(),
             "but two memories, so two kernels"
         );
     }
@@ -1024,8 +1006,8 @@ mod tests {
         };
         let (a, ra) = read(crate::Uniform::new(0.25).decl());
         let (b, rb) = read(crate::Uniform::new(0.25).decl());
-        assert_eq!(canonical(&a, ra).key, canonical(&b, rb).key);
-        assert_ne!(KernelKey::of(&a, ra), KernelKey::of(&b, rb));
+        assert_eq!(a.term(ra).canonical().key, b.term(rb).canonical().key);
+        assert_ne!(a.term(ra).key(), b.term(rb).key());
     }
 
     /// A `Ref` leaf is keyed by the identity it names, and two references to
@@ -1038,19 +1020,19 @@ mod tests {
         let rb = b.push_unary(OpKind::Neg, x);
 
         let mut host = ExprArena::new();
-        let ref_a = host.push_ref(KernelKey::of(&a, ra));
-        let ref_b = host.push_ref(KernelKey::of(&b, rb));
+        let ref_a = host.push_ref(a.term(ra).key());
+        let ref_b = host.push_ref(b.term(rb).key());
         assert_ne!(
-            canonical(&host, ref_a).key,
-            canonical(&host, ref_b).key,
+            host.term(ref_a).canonical().key,
+            host.term(ref_b).canonical().key,
             "two references naming different kernels are different content"
         );
 
         let mut twin = ExprArena::new();
-        let ref_a_again = twin.push_ref(KernelKey::of(&a, ra));
+        let ref_a_again = twin.push_ref(a.term(ra).key());
         assert_eq!(
-            canonical(&host, ref_a).key,
-            canonical(&twin, ref_a_again).key
+            host.term(ref_a).canonical().key,
+            twin.term(ref_a_again).canonical().key
         );
     }
 
@@ -1061,13 +1043,13 @@ mod tests {
     #[test]
     fn an_apply_is_keyed_by_its_name_and_its_warp() {
         let (a, ra) = circle(false);
-        let key = KernelKey::of(&a, ra);
+        let key = a.term(ra).key();
 
         let build = |warp: &dyn Fn(&mut ExprArena) -> [ExprId; 2]| {
             let mut host = ExprArena::new();
             let [cx, cy] = warp(&mut host);
             let root = host.push_apply(key, cx, cy);
-            canonical(&host, root).key
+            host.term(root).canonical().key
         };
         let shifted = |host: &mut ExprArena| {
             let (x, y) = (host.push_var(0), host.push_var(1));
@@ -1081,7 +1063,7 @@ mod tests {
 
         let mut host = ExprArena::new();
         let bare = host.push_ref(key);
-        assert_ne!(build(&shifted), canonical(&host, bare).key);
+        assert_ne!(build(&shifted), host.term(bare).canonical().key);
     }
 
     /// Nothing bounds a program's argument count — a glyph carries ten
@@ -1131,7 +1113,7 @@ mod tests {
 
         let (arena, root) = sum_of_all(LAST);
         assert_eq!(arena.uniforms().len(), ARGUMENTS, "every argument declared");
-        let linked = canonical(&arena, root);
+        let linked = arena.term(root).canonical();
         assert_eq!(
             linked.uniforms.len(),
             ARGUMENTS,
@@ -1145,7 +1127,7 @@ mod tests {
         let (aliased, aliased_root) = sum_of_all(LAST_WRAPPED);
         assert_ne!(
             linked.key,
-            canonical(&aliased, aliased_root).key,
+            aliased.term(aliased_root).canonical().key,
             "slot {LAST} must not key as slot {LAST_WRAPPED}"
         );
 

@@ -41,7 +41,7 @@ fn chrome_color(width: usize, height: usize) -> Rgba {
 fn render(color: &Rgba, width: usize, height: usize) -> Frame<Rgba8> {
     let program = compile_packed_for::<Rgba8>(color, [width as u32, height as u32]);
     let mut frame = Frame::<Rgba8>::new(width as u32, height as u32);
-    Scene::Packed(program.bind(&[])).render(&mut frame, 1);
+    Scene::Packed(program.frame()).render(&mut frame, 1);
     frame
 }
 
@@ -56,7 +56,7 @@ fn color_chrome_sphere() {
 
     let color = chrome_color(W, H);
     let program = compile_packed_for::<Rgba8>(&color, [W as u32, H as u32]);
-    let scene = Scene::Packed(program.bind(&[]));
+    let scene = Scene::Packed(program.frame());
     let mut frame = Frame::<Rgba8>::new(W as u32, H as u32);
     let start = std::time::Instant::now();
     scene.render(&mut frame, 1);
@@ -185,7 +185,7 @@ fn work_stealing_matches_single_threaded() {
     const H: usize = 64;
 
     let program = compile_packed_for::<Rgba8>(&chrome_color(W, H), [W as u32, H as u32]);
-    let scene = Scene::Packed(program.bind(&[]));
+    let scene = Scene::Packed(program.frame());
     let mut one = Frame::<Rgba8>::new(W as u32, H as u32);
     let mut many = Frame::<Rgba8>::new(W as u32, H as u32);
     scene.render(&mut one, 1);

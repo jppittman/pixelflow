@@ -23,12 +23,16 @@
 //! from one another: the pair owns the frozen graph it read, or borrows one
 //! for as long as the problem lives, and a frozen graph has no way to change it.
 
+mod demand;
+mod interval;
 use super::graph::FrozenGraph;
 use super::node::EClassId;
 use super::provenance::ENodeId;
 use alloc::vec::Vec;
 use core::borrow::Borrow;
 use core::ops::{Index, IndexMut};
+pub(crate) use demand::Demand;
+pub use interval::Interval;
 
 /// The position a class holds in the root's reach: the index into
 /// [`AndOrGraph::classes`].
@@ -117,8 +121,8 @@ impl Candidate {
 /// The orders are part of the value, because settlement is order-sensitive
 /// where costs tie, and a tie decides which node a class keeps:
 ///
-/// - **classes** are the root's reach in DFS post-order, so the initial
-///   relaxation visits them in the order it always has;
+/// - **classes** are the root's reach in DFS post-order, which supplies
+///   the finish order for component discovery;
 /// - **candidates** of a class are in e-node order;
 /// - **children** of a candidate are distinct, in first-occurrence order;
 /// - **parents** of a class are in the order the building loop meets them:
@@ -148,6 +152,8 @@ pub(crate) struct AndOrGraph {
     /// `parents[first_parent[i]..first_parent[i + 1]]`.
     first_parent: Vec<usize>,
     parents: Vec<Parent>,
+    components: Components,
+    guards: demand::Guards,
 }
 
 /// A candidate that needs some class, by position: its own class and its
@@ -156,6 +162,42 @@ pub(crate) struct AndOrGraph {
 struct Parent {
     live: Live,
     idx: usize,
+}
+
+/// Strongly connected classes, packed by component in consumer-first order.
+/// The reverse walk is the second half of Kosaraju. The first half is
+/// already the DFS finish order used to assign Live indices.
+struct Components {
+    members: Vec<Live>,
+    offsets: Vec<usize>,
+}
+
+impl Components {
+    fn build(first_parent: &[usize], parents: &[Parent]) -> Self {
+        let count = first_parent.len() - 1;
+        let mut seen = alloc::vec![false; count];
+        let mut members = Vec::with_capacity(count);
+        let mut offsets = alloc::vec![0];
+        for start in (0..count).rev() {
+            if core::mem::replace(&mut seen[start], true) {
+                continue;
+            }
+            let mut cursor = members.len();
+            members.push(Live(start));
+            while cursor < members.len() {
+                let i = members[cursor].0;
+                cursor += 1;
+                for parent in &parents[first_parent[i]..first_parent[i + 1]] {
+                    if !core::mem::replace(&mut seen[parent.live.0], true) {
+                        members.push(parent.live);
+                    }
+                }
+            }
+            offsets.push(members.len());
+        }
+        offsets.shrink_to_fit();
+        Self { members, offsets }
+    }
 }
 
 impl AndOrGraph {
@@ -245,16 +287,20 @@ impl AndOrGraph {
         children.shrink_to_fit();
         node_of_slot.shrink_to_fit();
 
-        Self {
+        let mut graph = Self {
+            guards: demand::Guards::default(),
             root,
             classes,
             first_candidate,
             first_child,
             children,
             node_of_slot,
+            components: Components::build(&first_parent, &parents),
             first_parent,
             parents,
-        }
+        };
+        graph.guards = graph.guards(egraph, &live_of);
+        graph
     }
 
     /// The canonical class extraction starts from.
@@ -279,8 +325,7 @@ impl AndOrGraph {
         self.classes.len()
     }
 
-    /// Every live class, in post-order: the order the initial relaxation
-    /// visits them.
+    /// Every live class in DFS post-order.
     pub(crate) fn lives(&self) -> impl Iterator<Item = Live> + use<> {
         (0..self.classes.len()).map(Live)
     }
@@ -323,7 +368,6 @@ impl AndOrGraph {
 
     /// How many candidates there are in all: the length of a table keyed by
     /// [`Self::slot`].
-    #[cfg(test)]
     pub(crate) fn slot_count(&self) -> usize {
         self.first_child.len() - 1
     }
@@ -345,10 +389,13 @@ impl AndOrGraph {
         &self.children[self.first_child[slot]..self.first_child[slot + 1]]
     }
 
-    /// How many distinct classes each candidate needs, by [`Self::slot`]:
-    /// the counters a settlement counts down.
-    pub(crate) fn child_counts(&self) -> Vec<usize> {
-        self.first_child.windows(2).map(|w| w[1] - w[0]).collect()
+    /// Every dependency outside a component occurs in an earlier slice.
+    pub(crate) fn components(&self) -> impl DoubleEndedIterator<Item = &[Live]> {
+        self.components
+            .offsets
+            .windows(2)
+            .rev()
+            .map(|w| &self.components.members[w[0]..w[1]])
     }
 
     /// The candidates that need live class `live`, in the order the build

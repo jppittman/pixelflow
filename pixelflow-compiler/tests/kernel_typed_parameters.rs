@@ -23,7 +23,6 @@
 
 use pixelflow_compiler::{kernel, kernel_raw};
 use pixelflow_core::{DiscreteManifold, Kernel, Uniform};
-use pixelflow_ir::key::canonical;
 use pixelflow_ir::{ExprArena, OpKind};
 
 mod common;
@@ -256,11 +255,7 @@ fn a_staged_entry_refuses_a_count_past_the_domain() {
 fn a_count_beside_a_kernel_is_one_program_for_every_count() {
     let k = kernel!(|s: f32| X * s)(2.0);
     let (three, five) = (columns_to(&k, 3), columns_to(&k, 5));
-    let ((three_arena, three_root), (five_arena, five_root)) = (three.parts(), five.parts());
-    assert_eq!(
-        canonical(three_arena, three_root).key,
-        canonical(five_arena, five_root).key
-    );
+    assert_eq!(three.term().canonical().key, five.term().canonical().key);
     let defaults: Vec<f32> = three.uniforms().iter().map(|u| u.default).collect();
     assert_eq!(
         defaults,
@@ -297,11 +292,10 @@ fn the_entrys_uniforms_come_first_then_each_arguments_in_order() {
     let b = {
         let read = read_backwards(&[b0.decl(), b1.decl()]);
         let mut arena = ExprArena::new();
-        let (read_arena, read_root) = read.parts();
         for u in [b0, b1, b2] {
             arena.declare_uniform(u.decl());
         }
-        let root = arena.splice(read_arena, read_root);
+        let root = arena.splice_term(read.term());
         Kernel::from_parts(arena, root)
     };
     assert_eq!(b.uniforms(), [b0.decl(), b1.decl(), b2.decl()]);

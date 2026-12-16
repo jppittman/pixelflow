@@ -58,24 +58,17 @@ impl Lattice {
     /// Panics if `kernel` **declares a buffer it carries no data for** (see
     /// [`Lattice::bake`]'s panics for the distinction) — compile and bind it
     /// yourself, then call
-    /// [`BoundManifold::eval_at`](crate::BoundManifold::eval_at). Also
+    /// [`Manifold::eval_at`](crate::Manifold::eval_at). Also
     /// panics if compilation fails.
     #[must_use]
     pub fn eval_at(kernel: &pixelflow_ir::Kernel, x: f32, y: f32) -> f32 {
-        manifold::Manifold::compile(kernel, [1, 1])
-            .bind(&[])
-            .eval_at(x, y)
+        manifold::Manifold::compile(kernel, [1, 1]).eval_at(x, y)
     }
 }
 impl Lattice {
     // ─────────────────────── collapse ────────────────────────
 
-    /// **Tabulate a bound manifold over this domain**: the one verb, and the
-    /// only way a compiled kernel becomes a buffer of numbers.
-    ///
-    /// The manifold must have been compiled at this lattice's extents
-    /// ([`Manifold::compile`](crate::Manifold::compile)) and had every buffer
-    /// slot it declared bound ([`Manifold::bind`](crate::Manifold::bind)).
+    /// Tabulate a compiled manifold with its inputs supplied.
     /// Samples are taken at the index itself on every axis — a plain
     /// coordinate frame is nowhere to be found.
     ///
@@ -87,7 +80,7 @@ impl Lattice {
     ///
     /// An empty domain collapses to an empty buffer without calling anything.
     #[must_use]
-    pub fn collapse(&self, manifold: &manifold::BoundManifold) -> DiscreteManifold {
+    pub fn collapse(&self, manifold: &manifold::Manifold) -> DiscreteManifold {
         let [ex, ey] = self.extent.map(|e| e as usize);
         let mut buffer = vec![0.0f32; self.len()];
         if !self.is_empty() {
@@ -97,32 +90,8 @@ impl Lattice {
         DiscreteManifold::new(buffer, ex, ey)
     }
 
-    /// Compile a [`Kernel`](pixelflow_ir::Kernel) at this lattice's shape, bind
-    /// nothing, and collapse it: `collapse(compile(k).bind(&[]))` in one line,
-    /// for the buffer-free case that is most of the tree. Every uniform
-    /// argument the kernel has is bound at its default; bit for bit the same
-    /// bake as a block holding those defaults.
-    ///
-    /// Compilation goes through the global cache, and the compile entry runs
-    /// the optimizer itself, so a runtime-composed kernel
-    /// (`Kernel::over`/`.at()`/arithmetic) — which never sees the
-    /// `kernel!` macro's e-graph saturation — still reaches the
-    /// backend optimized, with no caller having to remember to ask. `Dwrt`
-    /// derivatives are resolved during codegen.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the kernel **declares a buffer it carries no data for**:
-    /// binding nothing (beyond what the kernel itself carried into
-    /// [`Manifold::compile`](crate::Manifold::compile)) leaves that slot
-    /// empty, and [`Manifold::bind`](crate::Manifold::bind) refuses it by
-    /// name rather than letting the gathers load a base pointer out of an
-    /// unbound context. A kernel built over bound memory
-    /// (`DiscreteManifold::kernel`, `BilinearSampler::kernel`) carries its
-    /// own data and bakes here just fine; one built from
-    /// `DiscreteManifold::kernel_for` alone (a shape with no data seeded
-    /// yet) does not — compile such a kernel yourself and bind its memory.
-    /// Also panics if compilation fails.
+    /// Compile and collapse a closed field at the default uniform values.
+    /// Open fields require explicit snapshots through [`Manifold::with_inputs`].
     #[must_use]
     fn bake_cpu(&self, kernel: &pixelflow_ir::Kernel) -> DiscreteManifold {
         if self.is_empty() {
@@ -132,7 +101,7 @@ impl Lattice {
             let [ex, ey] = self.extent.map(|e| e as usize);
             return DiscreteManifold::new(Vec::new(), ex, ey);
         }
-        self.collapse(&self.compile(kernel).bind(&[]))
+        self.collapse(&self.compile(kernel))
     }
 }
 
@@ -146,8 +115,7 @@ impl IndexRange {
     ///
     /// # Panics
     ///
-    /// Panics if the range is empty, or whatever [`Manifold::compile`] and
-    /// [`Manifold::bind`] panic for.
+    /// Panics on empty ranges, compilation failure or missing inputs.
     ///
     /// **Not public API** (`#[doc(hidden)]`):
     /// [`Lattice::scanline`](crate::Lattice::scanline) is the one caller.
@@ -155,7 +123,7 @@ impl IndexRange {
     #[must_use]
     pub fn bake(&self, kernel: &Kernel) -> DiscreteManifold {
         assert!(!self.is_empty(), "IndexRange::bake: {self:?} is empty");
-        let bound = Manifold::compile(kernel, [self.width() as u32, self.rows() as u32]).bind(&[]);
+        let bound = Manifold::compile(kernel, [self.width() as u32, self.rows() as u32]);
         let mut buffer = vec![0.0f32; self.width() * self.rows()];
         bound.collapse_rows(
             PlaneRegion::at_index(self.width(), self.rows(), self.x0(), self.y0()),
@@ -166,7 +134,7 @@ impl IndexRange {
     }
 }
 
-impl super::SampleLine for crate::BoundManifold {
+impl super::SampleLine for crate::Manifold {
     fn collapse_into(&mut self, range: IndexRange, out: &mut [f32]) {
         assert_eq!(range.rows(), 1);
         assert_eq!(range.width(), out.len());

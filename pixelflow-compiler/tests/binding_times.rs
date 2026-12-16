@@ -18,7 +18,6 @@
 
 use pixelflow_compiler::kernel;
 use pixelflow_core::{ArityMismatch, Kernel, Lattice, Manifold, Uniform};
-use pixelflow_ir::key::canonical;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
@@ -85,8 +84,7 @@ const UNIT: Bounds = Bounds {
 /// which number a kernel's arguments by slot and hold neither their
 /// identities nor their values.
 fn program_key(k: &Kernel) -> Vec<u8> {
-    let (arena, root) = k.parts();
-    canonical(arena, root).key
+    k.term().canonical().key
 }
 
 /// The address of the code `k` compiles to at `FRAME`'s shape: one compiled
@@ -140,7 +138,7 @@ fn every_call_of_an_entry_is_one_program() {
 fn a_program_compiled_once_is_rebound_from_args() {
     let lattice = Lattice::frame(FRAME.0, FRAME.1);
     let program = Manifold::compile(&boxed(Bounds::default(), 0.0, 0.0), lattice.extent);
-    let bound = program.bind(&[]);
+    let bound = &program;
     let calls = [
         BoxedArgs {
             b: UNIT,
@@ -171,7 +169,7 @@ fn a_program_compiled_once_is_rebound_from_args() {
     RampArgs { scale: 2.0 }
         .write_into(&mut block)
         .expect("ramp's own argument");
-    let rebound = lattice.collapse(&program.bind(&[]).with_uniforms(&block));
+    let rebound = lattice.collapse(&program.with_uniforms(&block));
     assert_eq!(rebound.buffer(), lattice.bake(&ramp(2.0)).buffer());
 }
 
@@ -202,7 +200,7 @@ fn a_program_compiled_at_one_count_is_rebound_to_another() {
 
     let lattice = Lattice::frame(FRAME.0, FRAME.1);
     let program = Manifold::compile(&sum_to(0), lattice.extent);
-    let bound = program.bind(&[]);
+    let bound = &program;
     let mut block = program.block();
     for n in [7, 0, 3] {
         SumToArgs { n }
@@ -278,7 +276,7 @@ fn within<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
 fn a_count_written_raw_outside_the_domain_is_nan() {
     let values = within(|| {
         let program = Manifold::compile(&sum_to(0), [1, 1]);
-        let bound = program.bind(&[]);
+        let bound = &program;
         let mut block = program.block();
         [16_777_218.0, f32::NAN, -1.0, 2.5, f32::INFINITY, 1e30]
             .into_iter()
@@ -311,7 +309,7 @@ fn an_unread_parameter_binds_positionally() {
     .write_into(&mut block)
     .expect("skips's own arguments");
     assert_eq!(
-        program.bind(&[]).with_uniforms(&block).eval_at(0.0, 0.0),
+        program.with_uniforms(&block).eval_at(0.0, 0.0),
         25.0,
         "a = 2 and c = 5; a shifted binding would give 42 · 10 + 2"
     );
@@ -392,7 +390,7 @@ fn the_entrys_args_rebind_a_kernel_it_is_composed_into() {
         let mut block = program.block();
         args.write_into(&mut block)
             .expect("the entry's arguments, in its order");
-        let rebound = lattice.collapse(&program.bind(&[]).with_uniforms(&block));
+        let rebound = lattice.collapse(&program.with_uniforms(&block));
         let baked = lattice.bake(&compose(&boxed(args.b, args.fg, args.bg)));
         assert_eq!(rebound.buffer(), baked.buffer(), "composition {i}");
     }
@@ -409,7 +407,7 @@ fn the_entrys_args_rebind_a_kernel_it_is_composed_into() {
     .write_into(&mut block)
     .expect("skips's own arguments");
     assert_eq!(
-        program.bind(&[]).with_uniforms(&block).eval_at(0.0, 0.0),
+        program.with_uniforms(&block).eval_at(0.0, 0.0),
         26.0,
         "1 + a·10 + c with a = 2 and c = 5"
     );
@@ -456,6 +454,6 @@ fn the_macro_docs_example_bakes_and_rebinds() {
     }
     .write_into(&mut block)
     .expect("rings' own arguments");
-    let again = lattice.collapse(&program.bind(&[]).with_uniforms(&block));
+    let again = lattice.collapse(&program.with_uniforms(&block));
     assert_eq!(again.buffer(), lattice.bake(&rings(b, 0.5, 0.25)).buffer());
 }
