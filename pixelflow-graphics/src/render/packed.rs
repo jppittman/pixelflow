@@ -294,8 +294,8 @@ pub struct PackedFrame {
 }
 
 impl PackedFrame {
-    pub(super) fn band_rows(&self) -> usize {
-        self.frame.preferred_band_rows()
+    pub(super) fn manifold(&self) -> &Manifold {
+        &self.frame
     }
 
     /// The byte lanes these words are packed into.

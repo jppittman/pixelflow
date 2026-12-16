@@ -254,7 +254,7 @@ pub struct CellGridPackedFrame {
 
 impl CellGridPackedFrame {
     pub(super) fn band_rows(&self) -> usize {
-        self.frame.band_rows()
+        self.frame.manifold().preferred_band_rows()
     }
 
     /// The byte lanes these words are packed into.
