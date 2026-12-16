@@ -326,6 +326,12 @@ impl<B: IsaBackend> Selector<'_, B> {
                     if_false,
                 })?
             }
+            ScheduledOp::Table(slot) => {
+                let directory = B::context(&mut self.b, self.entry.ctx, 2)?;
+                let pointer = B::context(&mut self.b, directory, u64::from(*slot))?;
+                self.frame().pointers.insert(def.value, pointer);
+                return Ok(());
+            }
             ScheduledOp::Context(slot) => {
                 let ctx = self.entry.ctx;
                 let pointer = B::context(&mut self.b, ctx, u64::from(*slot))?;

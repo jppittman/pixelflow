@@ -21,20 +21,16 @@
 
 use pixelflow_compiler::{kernel, kernel_raw};
 use pixelflow_core::{Kernel, Lattice, Uniform};
-use pixelflow_ir::key::canonical;
-use pixelflow_ir::{ExprArena, ExprId, ExprNode, LatticeShape, Monoid};
-use pixelflow_search::runtime::optimize_runtime_arena;
+use pixelflow_ir::expr::ExprData;
+use pixelflow_ir::{LatticeShape, Monoid, Term};
+use pixelflow_search::runtime::optimize_runtime;
 
 /// Whether two kernels are one program: the same canonical key.
 fn assert_same_program(written: &Kernel, built: &Kernel) {
-    let (written_arena, written_root) = written.parts();
-    let (built_arena, built_root) = built.parts();
     assert_eq!(
-        canonical(written_arena, written_root),
-        canonical(built_arena, built_root),
-        "written: {}\nbuilt:   {}",
-        written_arena.display(written_root),
-        built_arena.display(built_root),
+        written.term().canonical(),
+        built.term().canonical(),
+        "written and built are different programs",
     );
 }
 
@@ -121,13 +117,12 @@ fn a_nested_fold_is_nested_over_and_captures_nothing() {
     assert_same_program(&written, &built);
 
     let captured = Kernel::sum_over(3, |_| Kernel::sum_over(4, |j| j.mul(&x()).add(j)));
-    let (arena, root) = written.parts();
-    let (captured_arena, captured_root) = captured.parts();
-    assert_ne!(
-        canonical(arena, root),
-        canonical(captured_arena, captured_root)
+    assert_ne!(written.term().canonical(), captured.term().canonical());
+    assert_eq!(
+        binders(written.term()),
+        [5, 4],
+        "outer slot 1, inner slot 0"
     );
-    assert_eq!(binders(arena, root), [5, 4], "outer slot 1, inner slot 0");
 }
 
 /// A fold's binder is free of every fold its body reaches, including one
@@ -189,13 +184,12 @@ fn a_helpers_fold_inside_a_fold_is_nested_over_and_captures_nothing() {
     assert_same_program(&written, &built);
 
     let captured = Kernel::sum_over(3, |_| Kernel::sum_over(2, |j| j.mul(&ten).add(j)).mul(&x()));
-    let (arena, root) = written.parts();
-    let (captured_arena, captured_root) = captured.parts();
-    assert_ne!(
-        canonical(arena, root),
-        canonical(captured_arena, captured_root)
+    assert_ne!(written.term().canonical(), captured.term().canonical());
+    assert_eq!(
+        binders(written.term()),
+        [5, 4],
+        "outer slot 1, inner slot 0"
     );
-    assert_eq!(binders(arena, root), [5, 4], "outer slot 1, inner slot 0");
 }
 
 kernel_raw! {
@@ -217,18 +211,10 @@ fn a_per_call_count_is_over_values() {
         &Uniform::new(3.0).kernel(),
         |i| x().mul(i).add(&y()),
     );
-    let (written_arena, written_root) = written.parts();
-    let (built_arena, built_root) = built.parts();
-    let (written_key, built_key) = (
-        canonical(written_arena, written_root),
-        canonical(built_arena, built_root),
-    );
+    let (written_key, built_key) = (written.term().canonical(), built.term().canonical());
     assert_eq!(
-        written_key.key,
-        built_key.key,
-        "written: {}\nbuilt:   {}",
-        written_arena.display(written_root),
-        built_arena.display(built_root),
+        written_key.key, built_key.key,
+        "written and built are different programs",
     );
     let defaults = |uniforms: &[pixelflow_ir::arena::UniformDecl]| -> Vec<u32> {
         uniforms.iter().map(|u| u.default.to_bits()).collect()
@@ -249,31 +235,26 @@ fn independent_nested_folds_are_over_inside_over() {
         Kernel::over(Monoid::SUM, 0..3, |j| x().mul(j).add(i).add(&y()))
     });
     assert_same_program(&written, &built);
-    let (arena, root) = written.parts();
-    assert_eq!(binders(arena, root), [5, 4], "outer slot 1, inner slot 0");
+    assert_eq!(
+        binders(written.term()),
+        [5, 4],
+        "outer slot 1, inner slot 0"
+    );
 }
 
-/// The `Var` index of the binder of every `Reduce` reachable from `root`,
+/// The `Var` index of the binder of every `Reduce` reachable from `term`,
 /// each fold before the folds in its body.
-fn binders(arena: &ExprArena, root: ExprId) -> Vec<u8> {
-    let mut seen = vec![false; arena.len()];
-    let mut stack = vec![root];
-    let mut out = Vec::new();
-    while let Some(id) = stack.pop() {
-        if std::mem::replace(&mut seen[id.0 as usize], true) {
-            continue;
-        }
-        if let ExprNode::Reduce { fold, .. } = arena.node(id) {
-            out.push(fold.binder().var());
-        }
-        stack.extend(arena.children(id));
-    }
-    out
+fn binders(term: Term<'_>) -> Vec<u8> {
+    term.node()
+        .descendants()
+        .filter(|node| matches!(**node, ExprData::Reduce(_)))
+        .map(|node| node.fold_header().fold().binder().var())
+        .collect()
 }
 
-/// The number of `Reduce` nodes reachable from `root`.
-fn folds(arena: &ExprArena, root: ExprId) -> usize {
-    binders(arena, root).len()
+/// The number of `Reduce` nodes reachable from `term`.
+fn folds(term: Term<'_>) -> usize {
+    binders(term).len()
 }
 
 /// The lattice the unrolling is read over, wider than a vector of lanes on
@@ -300,15 +281,18 @@ fn a_baked_fold_is_its_terms_written_out() {
     let optimized = kernel!(|| (0..4).map(|i| X * (i as f32)).sum());
     let written_out = kernel!(|| X * 0.0 + X * 1.0 + X * 2.0 + X * 3.0);
     for k in [&raw, &optimized] {
-        let (arena, root) = k.parts();
-        assert_eq!(folds(arena, root), 1, "{}", arena.display(root));
+        assert_eq!(folds(k.term()), 1);
     }
 
     // What the bake compiles: the runtime tier's optimization, at the
     // lattice's shape.
-    let (arena, root) = raw.parts();
-    let baked = optimize_runtime_arena(arena, root, frame_shape()).expect("the runtime tier");
-    assert_eq!(folds(&baked.0, baked.1), 0, "{}", baked.0.display(baked.1));
+    let baked = optimize_runtime(raw.term(), frame_shape()).expect("the runtime tier");
+    assert_eq!(
+        folds(baked.0.term(baked.1)),
+        0,
+        "{}",
+        baked.0.display(baked.1)
+    );
 
     let lattice = Lattice::frame(FRAME.0, FRAME.1);
     let unrolled = lattice.bake(&written_out);
@@ -336,10 +320,9 @@ fn a_baked_fold_is_its_terms_written_out_whichever_extraction_chooses() {
     // Σ_{i<64} (X·i + Y) = 2016·X + 64·Y, every partial sum an exact integer.
     let written_out = kernel!(|| X * 2016.0 + Y * 64.0);
 
-    let (arena, root) = raw.parts();
-    let baked = optimize_runtime_arena(arena, root, frame_shape()).expect("the runtime tier");
+    let baked = optimize_runtime(raw.term(), frame_shape()).expect("the runtime tier");
     assert_eq!(
-        folds(&baked.0, baked.1),
+        folds(baked.0.term(baked.1)),
         1,
         "extraction kept this fold as a loop when this test was written: {}",
         baked.0.display(baked.1)

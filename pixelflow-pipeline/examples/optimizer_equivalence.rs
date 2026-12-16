@@ -21,7 +21,7 @@ use pixelflow_ir::arena::{ExprArena, ExprId};
 use pixelflow_ir::key::KernelKey;
 use pixelflow_pipeline::shader_bench::{SHADERTOY_KERNEL_NAMES, named_shadertoy_kernel};
 use pixelflow_search::egraph::Optimizer;
-use pixelflow_search::runtime::optimize_runtime_arena;
+use pixelflow_search::runtime::optimize_runtime;
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 
@@ -43,10 +43,11 @@ fn main() {
         let Some(kernel) = named_shadertoy_kernel(name) else {
             panic!("shader_bench no longer provides kernel {name:?}");
         };
-        let (arena, root) = kernel.parts();
+        let mut arena = ExprArena::new();
+        let root = arena.splice_term(kernel.term());
         let input_nodes = arena.len();
         let started = std::time::Instant::now();
-        let optimized = optimize_runtime_arena(arena, root, LatticeShape::POINT);
+        let optimized = optimize_runtime(kernel.term(), LatticeShape::POINT);
         let elapsed = started.elapsed();
         let optimized = match optimized {
             Ok(optimized) => optimized,
@@ -72,7 +73,7 @@ fn main() {
         let mut optimizer = Optimizer::production();
         let mut eg = optimizer.egraph();
         let root_class = pixelflow_search::egraph::insert(
-            arena,
+            &arena,
             root,
             &mut eg,
             pixelflow_search::egraph::Vocabulary::Templates,

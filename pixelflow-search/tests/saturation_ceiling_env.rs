@@ -35,7 +35,7 @@ fn fixture() -> (ExprArena, ExprId) {
 }
 
 fn arena_shape(arena: &ExprArena, root: ExprId) -> Vec<u8> {
-    pixelflow_ir::key::canonical(arena, root).key
+    arena.term(root).canonical().key
 }
 
 fn optimize(arena: &ExprArena, root: ExprId) -> (ExprArena, ExprId) {

@@ -30,6 +30,7 @@ use std::time::Instant;
 
 use pixelflow_codegen::fnv1a64;
 use pixelflow_graphics::fonts::{Font, GlyphAtlas};
+use pixelflow_ir::ExprArena;
 use pixelflow_pipeline::collapse_bench::compile_as_baked;
 
 /// core-term's font asset (`terminal_app.rs`: `FONT_FILENAME`).
@@ -82,9 +83,10 @@ fn kernels(font: &Font) {
                 continue;
             };
             let coverage = glyph.kernel();
-            let (arena, root) = coverage.parts();
+            let mut arena = ExprArena::new();
+            let root = arena.splice_term(coverage.term());
             let started = Instant::now();
-            let result = compile_as_baked(arena, root, [tile, tile]);
+            let result = compile_as_baked(&arena, root, [tile, tile]);
             let ms = started.elapsed().as_secs_f64() * 1e3;
             let bytes = result.code.as_bytes().len();
             println!(

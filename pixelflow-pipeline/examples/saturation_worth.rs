@@ -5,7 +5,7 @@
 
 use pixelflow_pipeline::jit_bench::{BenchMode, BenchSession};
 use pixelflow_pipeline::shader_bench::{SHADERTOY_KERNEL_NAMES, named_shadertoy_kernel};
-use pixelflow_search::runtime::optimize_runtime_arena;
+use pixelflow_search::runtime::optimize_runtime;
 
 fn main() {
     println!(
@@ -19,12 +19,13 @@ fn main() {
     for name in SHADERTOY_KERNEL_NAMES {
         let kernel =
             named_shadertoy_kernel(name).unwrap_or_else(|| panic!("missing shader {name}"));
-        let (arena, root) = kernel.parts();
-        let optimized = optimize_runtime_arena(arena, root, mode.shape())
+        let mut arena = pixelflow_ir::ExprArena::new();
+        let root = arena.splice_term(kernel.term());
+        let optimized = optimize_runtime(kernel.term(), mode.shape())
             .unwrap_or_else(|e| panic!("{name}: optimization failed: {e:?}"));
         let (opt, opt_root) = optimized.as_ref();
         let identity = session
-            .benchmark_arena(arena, root, mode)
+            .benchmark_arena(&arena, root, mode)
             .unwrap_or_else(|e| panic!("{name}: identity measurement failed: {e}"));
         let saturated = session
             .benchmark_arena(opt, *opt_root, mode)

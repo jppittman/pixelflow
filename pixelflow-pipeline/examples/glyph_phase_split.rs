@@ -135,22 +135,22 @@ fn main() {
                 continue;
             };
             let coverage = glyph.kernel();
-            let (arena, root) = coverage.parts();
+            let mut arena = ExprArena::new();
+            let root = arena.splice_term(coverage.term());
             let nodes_in = arena.len();
-            let trips = trip_counts(arena, root);
+            let trips = trip_counts(&arena, root);
 
             // Phase 1: saturate and extract.
             let started = Instant::now();
-            let optimized = pixelflow_search::runtime::optimize_runtime_arena(
-                arena,
-                root,
+            let optimized = pixelflow_search::runtime::optimize_runtime(
+                coverage.term(),
                 pixelflow_ir::LatticeShape::new([tile, tile]),
             );
             let opt = started.elapsed().as_secs_f64() * 1e3;
             let (oarena, oroot) = optimized
                 .as_deref()
                 .map(|(a, r)| (a, *r))
-                .unwrap_or((arena, root));
+                .unwrap_or((&arena, root));
             let nodes_out = oarena.len();
 
             // Phase 2: emit. Compiled through the same entry the bake uses,

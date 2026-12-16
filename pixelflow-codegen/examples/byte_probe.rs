@@ -166,8 +166,9 @@ fn cases() -> Vec<(&'static str, ExprArena, ExprId)> {
     {
         let tint = Uniform::new(0.75).kernel();
         let k = Kernel::x().mul(&tint).add(&Kernel::y());
-        let (a, r) = k.parts();
-        out.push(("uniform_tint", a.clone(), r));
+        let mut a = ExprArena::new();
+        let r = a.splice_term(k.term());
+        out.push(("uniform_tint", a, r));
     }
 
     // A named kernel beside other work: a reference the optimizer sees.
@@ -179,8 +180,9 @@ fn cases() -> Vec<(&'static str, ExprArena, ExprId)> {
             .mul(&Kernel::constant(3.7))
             .sin();
         let k = body.by_ref().add(&Kernel::y().mul(&Kernel::constant(2.0)));
-        let (a, r) = k.parts();
-        out.push(("named_beside", a.clone(), r));
+        let mut a = ExprArena::new();
+        let r = a.splice_term(k.term());
+        out.push(("named_beside", a, r));
     }
 
     // Two named kernels as the arms of a choice over a uniform: a font's id
@@ -193,8 +195,9 @@ fn cases() -> Vec<(&'static str, ExprArena, ExprId)> {
             .by_ref();
         let upper = Kernel::y().mul(&Kernel::y()).sub(&Kernel::x()).by_ref();
         let k = id.lt(&Kernel::constant(1.0)).select(&lower, &upper);
-        let (a, r) = k.parts();
-        out.push(("named_arms", a.clone(), r));
+        let mut a = ExprArena::new();
+        let r = a.splice_term(k.term());
+        out.push(("named_arms", a, r));
     }
 
     out

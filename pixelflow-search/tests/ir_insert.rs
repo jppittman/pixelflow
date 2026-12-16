@@ -8,8 +8,10 @@
 
 use pixelflow_ir::arena::{BufferDecl, BufferIdentity, ExprNode, UniformDecl, UniformIdentity};
 use pixelflow_ir::{Children, ExprArena, Ir, Kernel, KernelStore, Lit, OpKind, Shape};
-use pixelflow_search::egraph::{Declined, EGraph, Vocabulary, insert, inserted_class_count};
-use pixelflow_search::runtime::optimize_runtime_arena;
+use pixelflow_search::egraph::{
+    Declined, EGraph, Vocabulary, insert, insert_term, inserted_class_count,
+};
+use pixelflow_search::runtime::optimize_runtime;
 
 /// A fresh uniform declaration with the given default.
 fn uniform(default: f32) -> UniformDecl {
@@ -181,13 +183,12 @@ fn a_param_is_held_by_the_macro_vocabulary_and_declined_by_the_runtime_one() {
 #[test]
 fn a_reference_is_declined_by_every_vocabulary() {
     let named = Kernel::x().mul(&Kernel::constant(3.0)).by_ref();
-    let (arena, root) = named.parts();
     let key = KernelStore::intern(&Kernel::x().mul(&Kernel::constant(3.0)));
 
     for vocab in [Vocabulary::Runtime, Vocabulary::Templates] {
         let mut eg = EGraph::new();
         assert_eq!(
-            insert(arena, root, &mut eg, vocab),
+            insert_term(named.term(), &mut eg, vocab),
             Err(Declined::Ref(key)),
             "{vocab:?} must decline a reference"
         );
@@ -202,8 +203,7 @@ fn a_reference_is_declined_by_every_vocabulary() {
 fn the_runtime_pipeline_optimizes_a_named_body() {
     let body = Kernel::x().mul(&Kernel::constant(0.0)).add(&Kernel::y());
     let named = body.by_ref();
-    let (arena, root) = named.parts();
-    let optimized = optimize_runtime_arena(arena, root, pixelflow_ir::LatticeShape::POINT)
+    let optimized = optimize_runtime(named.term(), pixelflow_ir::LatticeShape::POINT)
         .expect("a named kernel must optimize, not bail");
     let (opt, opt_root) = &*optimized;
     // X·0 + Y folds to Y, which it could not do without seeing the body.

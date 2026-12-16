@@ -24,8 +24,7 @@ pub(crate) trait Backend {
         buffers: &[BufferDecl],
         uniforms: &[UniformDecl],
     ) -> Result<Self::Program, Self::Error> {
-        let (arena, root) = kernel.parts();
-        let optimized = pixelflow_search::runtime::optimize_runtime_arena(arena, root, shape)
+        let optimized = pixelflow_search::runtime::optimize_runtime(kernel.term(), shape)
             .map_err(CompileError::Optimization)?;
         let (arena, root) = optimized.as_ref();
         if buffers.is_empty() && uniforms.is_empty() {
