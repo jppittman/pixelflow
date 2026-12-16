@@ -8,11 +8,11 @@
 
 use alloc::vec::Vec;
 
-use pixelflow_ir::arena::{ExprId, ExprNode, UniformId};
+use pixelflow_ir::arena::UniformId;
 use pixelflow_ir::fold::{Binder, Bound, BoundEnd, BoundRefusal, KnownRange};
 use pixelflow_ir::kind::OpKind;
-use pixelflow_ir::variance::{Variance, compute_arena_variance};
-use pixelflow_ir::{Lit, ShiftCount};
+use pixelflow_ir::variance::Variance;
+use pixelflow_ir::{ExprData, Lit, Node, ShiftCount, SideTable};
 
 use super::lattice::Traversal;
 use super::{CompareOp, Def, Legal, Looping, ScheduledOp, ValueId, lane_pattern, legal, not_legal};
@@ -22,47 +22,41 @@ use super::{CompareOp, Def, Legal, Looping, ScheduledOp, ValueId, lane_pattern, 
 /// The arena may contain garbage nodes from junkify passes; only nodes
 /// transitively referenced by `root` should appear in the schedule, except
 /// through an empty fold, whose body is never evaluated.
-fn mark_reachable(
-    arena: &pixelflow_ir::arena::ExprArena,
-    root: pixelflow_ir::arena::ExprId,
-    reachable: &mut [bool],
-) {
+fn mark_reachable<'a>(root: Node<'a, ExprData>, reachable: &mut SideTable<bool>) {
     let mut stack = alloc::vec![root];
-    while let Some(id) = stack.pop() {
-        let idx = id.0 as usize;
-        if reachable[idx] {
+    while let Some(n) = stack.pop() {
+        if reachable[n] {
             continue;
         }
-        reachable[idx] = true;
+        reachable[n] = true;
         // An empty fold is its identity whatever its body says (see `arena_to_schedule`).
-        if is_empty_fold(arena, id) {
+        if is_empty_fold(n) {
             continue;
         }
-        for child in arena.children(id) {
-            if !reachable[child.0 as usize] {
+        for child in n.children() {
+            if !reachable[child] {
                 stack.push(child);
             }
         }
     }
 }
 
-/// Whether `id` is a fold over nothing: its monoid's identity, whatever its
+/// Whether `n` is a fold over nothing: its monoid's identity, whatever its
 /// body says. A range that is not known is not known to be empty, so it is
 /// not one.
-fn is_empty_fold(arena: &pixelflow_ir::arena::ExprArena, id: pixelflow_ir::arena::ExprId) -> bool {
-    matches!(arena.node(id), pixelflow_ir::arena::ExprNode::Reduce { .. })
-        && arena.known_range(id).is_some_and(KnownRange::is_empty)
+fn is_empty_fold(n: Node<'_, ExprData>) -> bool {
+    matches!(*n, ExprData::Reduce(_)) && n.known_range().is_some_and(KnownRange::is_empty)
 }
 
 /// What reads a fold whose bound is a value, as far as a schedule has met it.
 #[derive(Clone, Copy)]
-enum ValueFold {
+enum ValueFold<'a> {
     /// Not such a fold.
     Not,
     /// Such a fold that nothing reachable has read yet.
     Unread,
     /// Such a fold, and the node that read it first.
-    ReadBy(ExprId),
+    ReadBy(Node<'a, ExprData>),
 }
 
 /// The folds whose bound is a value that the schedule reaches, and who reads
@@ -76,24 +70,30 @@ enum ValueFold {
 /// fold at the two readers' lowest common ancestor, outside the arm, and the
 /// loop would run unguarded: a bound of `+∞` or `2²⁴ + 2` stalls its counter
 /// at `2²⁴`, which never reaches the end.
-struct ValueFolds {
-    /// By arena id; empty when no reachable fold has a value bound.
-    readers: Vec<ValueFold>,
+struct ValueFolds<'a> {
+    /// By node; `None` when no reachable fold has a value bound.
+    readers: Option<SideTable<ValueFold<'a>>>,
+    /// The folds with a value bound, in arena order.
+    folds: Vec<Node<'a, ExprData>>,
 }
 
-impl ValueFolds {
-    /// The folds `ids`, in an arena of `len` nodes, none read yet.
-    fn unread(len: usize, ids: &[ExprId]) -> Self {
-        if ids.is_empty() {
+impl<'a> ValueFolds<'a> {
+    /// The folds `folds`, none read yet.
+    fn unread(folds: Vec<Node<'a, ExprData>>) -> Self {
+        let Some(&first) = folds.first() else {
             return Self {
-                readers: Vec::new(),
+                readers: None,
+                folds,
             };
+        };
+        let mut readers = first.dag().side_table(ValueFold::Not);
+        for &fold in &folds {
+            readers[fold] = ValueFold::Unread;
         }
-        let mut readers = alloc::vec![ValueFold::Not; len];
-        for id in ids {
-            readers[id.0 as usize] = ValueFold::Unread;
+        Self {
+            readers: Some(readers),
+            folds,
         }
-        Self { readers }
     }
 
     /// Record `reader`'s reads of these folds, and check each.
@@ -104,24 +104,27 @@ impl ValueFolds {
     /// the true arm of an `If` (not the mask, and not the false arm too):
     /// the arena was not legalized, which is a pipeline bug and not a
     /// kernel's.
-    fn read_by(&mut self, arena: &pixelflow_ir::arena::ExprArena, reader: ExprId) {
+    fn read_by(&mut self, reader: Node<'a, ExprData>) {
         // An empty fold's children are not reached (`mark_reachable`).
-        if self.readers.is_empty() || is_empty_fold(arena, reader) {
+        let Some(readers) = self.readers.as_mut() else {
+            return;
+        };
+        if is_empty_fold(reader) {
             return;
         }
-        for fold in arena.children(reader) {
-            match self.readers[fold.0 as usize] {
+        for fold in reader.children() {
+            match readers[fold] {
                 ValueFold::Not => continue,
                 ValueFold::ReadBy(first) => panic!(
                     "arena_to_schedule: {fold:?}, a fold whose bound is a value, is read by \
                      {first:?} and by {reader:?}: exactly one reader, an If's true arm, is the \
                      guard that owns it (passes::legalize_back ends with the guard, L5)"
                 ),
-                ValueFold::Unread => self.readers[fold.0 as usize] = ValueFold::ReadBy(reader),
+                ValueFold::Unread => readers[fold] = ValueFold::ReadBy(reader),
             }
             let as_an_arm = matches!(
-                arena.node(reader),
-                ExprNode::Ternary(OpKind::If, mask, if_true, if_false)
+                (*reader, &*reader.kids()),
+                (ExprData::Op(OpKind::If), &[mask, if_true, if_false])
                     if if_true == fold && mask != fold && if_false != fold
             );
             assert!(
@@ -140,13 +143,16 @@ impl ValueFolds {
     /// If a fold was read by nothing: it is the root, or its readers were not
     /// reached, and either way no guard owns it.
     fn assert_every_fold_was_read(&self) {
+        let Some(readers) = &self.readers else {
+            return;
+        };
         let unread = self
-            .readers
+            .folds
             .iter()
-            .position(|fold| matches!(fold, ValueFold::Unread));
+            .find(|&&fold| matches!(readers[fold], ValueFold::Unread));
         if let Some(fold) = unread {
             panic!(
-                "arena_to_schedule: ExprId({fold}), a fold whose bound is a value, is read by \
+                "arena_to_schedule: {fold:?}, a fold whose bound is a value, is read by \
                  nothing: an arena that was not legalized (passes::legalize_back ends with the \
                  guard that owns such a fold, L5)"
             );
@@ -221,7 +227,7 @@ fn shift_immediate(op: OpKind, count: f32) -> u8 {
 ///
 /// The arena stores nodes in topological order (children before parents by
 /// construction). We filter to reachable nodes, remap `ExprId` to `ValueId`,
-/// and translate `ExprNode` to `ScheduledOp`.
+/// and translate each node to a `ScheduledOp`.
 ///
 /// The arena is a legalized one with no coordinate `Var` left; `traversal`
 /// is how the CPU walks the lattice it is spelled through, which lowering
@@ -270,25 +276,24 @@ pub(crate) fn arena_to_schedule(
     origin: [UniformId; 2],
     traversal: Option<&Traversal>,
 ) -> (Vec<Def>, ValueId) {
-    let len = arena.len();
-    let mut reachable = alloc::vec![false; len];
-    mark_reachable(arena, root, &mut reachable);
+    let root_node = arena.at(root);
+    let mut reachable = arena.dag().side_table(false);
+    mark_reachable(root_node, &mut reachable);
 
     // The lane binder and the binders the lattice's loops bind, from the
     // traversal; and the folds that have a bound that is a value, from a scan.
     let lane = traversal.map(|t| t.lane);
     let lattice = traversal.map_or(Variance::CONST, Traversal::variance);
     let mut value_folds = Vec::new();
-    for (idx, _) in reachable.iter().enumerate().filter(|(_, r)| **r) {
-        let id = ExprId(idx as u32);
-        match arena.node(id) {
-            ExprNode::Reduce { lo, hi, .. } if lo.value().is_some() || hi.value().is_some() => {
-                value_folds.push(id);
+    for n in arena.dag().iter().filter(|&n| reachable[n]) {
+        if let ExprData::Reduce(header) = *n {
+            let (lo, hi) = header.attach(n.children().skip(1));
+            if lo.value().is_some() || hi.value().is_some() {
+                value_folds.push(n);
             }
-            _ => {}
         }
     }
-    let mut folds = ValueFolds::unread(len, &value_folds);
+    let mut folds = ValueFolds::unread(value_folds);
     let mut masks = MaskValues(Vec::new());
 
     // What every value varies with, read once: each def carries its
@@ -296,12 +301,12 @@ pub(crate) fn arena_to_schedule(
     // one load broadcast, not a gather. No lane fold (an arena `collapse`
     // never wrapped, the emit tests' raw arenas) means nothing is known to
     // be lane-uniform, and every read stays a gather.
-    let variance = compute_arena_variance(arena);
+    let variance = pixelflow_ir::variance::table(arena.dag());
     let lane_uniform =
-        |idx: ExprId| lane.is_some_and(|lane| variance[idx.0 as usize].is_invariant_in(lane.var()));
+        |n: Node<'_, ExprData>| lane.is_some_and(|lane| variance[n].is_invariant_in(lane.var()));
 
-    // ExprId to ValueId mapping. u64::MAX = unmapped (unreachable).
-    let mut id_map = alloc::vec![ValueId(u64::MAX); len];
+    // Node to ValueId mapping. u64::MAX = unmapped (unreachable).
+    let mut id_map = arena.dag().side_table(ValueId(u64::MAX));
     let mut schedule = Vec::new();
     let mut next_id = 0;
 
@@ -311,30 +316,28 @@ pub(crate) fn arena_to_schedule(
     let mut blocks: alloc::collections::BTreeMap<u16, ValueId> =
         alloc::collections::BTreeMap::new();
 
-    for idx in 0..len {
-        if !reachable[idx] {
+    for n in arena.dag().iter() {
+        if !reachable[n] {
             continue;
         }
-        let expr_id = ExprId(idx as u32);
-        let node = arena.node(expr_id);
-        folds.read_by(arena, expr_id);
+        let kids = n.kids();
+        folds.read_by(n);
 
-        let map_child = |child: ExprId| -> ValueId {
-            let mapped = id_map[child.0 as usize];
+        let map_child = |child: Node<'_, ExprData>| -> ValueId {
+            let mapped = id_map[child];
             assert!(
                 mapped.0 != u64::MAX,
-                "arena_to_schedule: child ExprId({}) not yet mapped -- \
-                 arena is not in topological order or child is unreachable",
-                child.0
+                "arena_to_schedule: child {child:?} not yet mapped -- \
+                 arena is not in topological order or child is unreachable"
             );
             mapped
         };
 
-        let sched_op = match node {
-            ExprNode::Placeholder(identity) => {
+        let sched_op = match (*n, &*kids) {
+            (ExprData::Placeholder(identity), _) => {
                 panic!("arena_to_schedule: fold index scope {identity} escaped without its binder")
             }
-            ExprNode::Var(i) => match Binder::from_var(i) {
+            (ExprData::Var(i), _) => match Binder::from_var(i) {
                 None if i < Variance::VARIABLES => panic!(
                     "arena_to_schedule: Var({i}) is a coordinate or a retired axis, which \
                      the lowering pipeline substitutes away or refuses -- this schedule was \
@@ -348,13 +351,13 @@ pub(crate) fn arena_to_schedule(
                 Some(b) if lane == Some(b) => ScheduledOp::Lanes,
                 Some(b) => ScheduledOp::Var(b),
             },
-            ExprNode::Const(lit) => ScheduledOp::Const(lane_pattern(lit)),
-            ExprNode::Param(i) => {
-                panic!("ExprNode::Param({i}) reached the JIT emitter: a `Param` has no value")
+            (ExprData::Const(lit), _) => ScheduledOp::Const(lane_pattern(lit)),
+            (ExprData::Param(i), _) => {
+                panic!("ExprData::Param({i}) reached the JIT emitter: a `Param` has no value")
             }
-            ExprNode::Buffer(id) => ScheduledOp::Table(id.0),
+            (ExprData::Buffer(id), _) => ScheduledOp::Table(id.0),
             // Per-call arguments occupy fixed offsets regardless of table count.
-            ExprNode::Uniform(u) => {
+            (ExprData::Uniform(u), _) => {
                 let (ctx_slot, offset) = match origin.iter().position(|&o| o == u) {
                     Some(axis) => (1, axis as u64),
                     None => (0, u.0),
@@ -376,19 +379,19 @@ pub(crate) fn arena_to_schedule(
             // other sort. It defines nothing and takes no `ValueId`; whatever
             // reads it reads the operand, so no backend sees it and no `mov`
             // is spent on it.
-            ExprNode::Unary(OpKind::Bits | OpKind::Float, child) => {
+            (ExprData::Op(OpKind::Bits | OpKind::Float), &[child]) => {
                 let operand = map_child(child);
-                id_map[idx] = operand;
+                id_map[n] = operand;
                 continue;
             }
-            ExprNode::Unary(op, child) => ScheduledOp::Unary(legal(op), map_child(child)),
+            (ExprData::Op(op), &[child]) => ScheduledOp::Unary(legal(op), map_child(child)),
             // Shl/Shr fold their Const shift-count operand into an immediate, so
             // the count never becomes a scheduled value (matching the imm-only
             // hardware shift encoders). The count const may still appear as its
             // own schedule entry (harmless/unused) if shared.
-            ExprNode::Binary(op @ (OpKind::Shl | OpKind::Shr), a, b) => {
-                let amount = match arena.node(b) {
-                    ExprNode::Const(Lit::Real(v)) => shift_immediate(op, v),
+            (ExprData::Op(op @ (OpKind::Shl | OpKind::Shr)), &[a, b]) => {
+                let amount = match *b {
+                    ExprData::Const(Lit::Real(v)) => shift_immediate(op, v),
                     _ => panic!(
                         "{:?} shift count must be a real Const (lowering guarantees this)",
                         op
@@ -400,11 +403,11 @@ pub(crate) fn arena_to_schedule(
             // any other child. An index the lane binder does not reach is one
             // address for the whole batch, and the read is a broadcast load
             // rather than a gather (see `ScheduledOp::Broadcast`).
-            ExprNode::Binary(OpKind::RawGather, buf, idx) => {
+            (ExprData::Op(OpKind::RawGather), &[buf, idx]) => {
                 assert!(
-                    matches!(arena.node(buf), ExprNode::Buffer(_)),
+                    matches!(*buf, ExprData::Buffer(_)),
                     "RawGather's first child must be a Buffer leaf, got {:?}",
-                    arena.node(buf)
+                    *buf
                 );
                 if lane_uniform(idx) {
                     ScheduledOp::Broadcast(map_child(idx), map_child(buf))
@@ -418,23 +421,23 @@ pub(crate) fn arena_to_schedule(
             // loudly on an op it cannot differentiate. A `Dwrt` here means a
             // caller bypassed that pipeline. Fail loudly rather than as a
             // cryptic instruction-emit panic.
-            ExprNode::Binary(OpKind::Dwrt, _, _) => panic!(
+            (ExprData::Op(OpKind::Dwrt), &[_, _]) => panic!(
                 "arena_to_schedule: a Dwrt (autodiff) node reached the JIT \
                  emitter. lower_dwrt runs in every compile entry point and \
                  either eliminates Dwrt or refuses to compile, so a survivor \
                  means this schedule was built without the lowering pipeline."
             ),
-            ExprNode::Binary(op, a, b) => match CompareOp::of(op) {
+            (ExprData::Op(op), &[a, b]) => match CompareOp::of(op) {
                 Some(compare) => ScheduledOp::Compare(compare, map_child(a), map_child(b)),
                 None => ScheduledOp::Binary(legal(op), map_child(a), map_child(b)),
             },
-            ExprNode::Ternary(OpKind::MulAdd, a, b, c) => {
+            (ExprData::Op(OpKind::MulAdd), &[a, b, c]) => {
                 ScheduledOp::MulAdd(map_child(a), map_child(b), map_child(c))
             }
-            ExprNode::Ternary(OpKind::If, a, b, c) => {
+            (ExprData::Op(OpKind::If), &[a, b, c]) => {
                 ScheduledOp::If(map_child(a), map_child(b), map_child(c))
             }
-            ExprNode::Ternary(op, ..) => not_legal(op),
+            (ExprData::Op(op), &[_, _, _]) => not_legal(op),
             // Same unreachable precondition as `Dwrt` above: `passes::legalize_back`
             // runs `expand_refs` first in every compile entry point, so a
             // reference here means this schedule was built without the
@@ -442,20 +445,20 @@ pub(crate) fn arena_to_schedule(
             // surviving reference is a *call*, and codegen emits one flat
             // function per kernel with no ABI for one
             // (docs/language/2026-09-09-composition-is-linking.md §5.2).
-            ExprNode::Ref(key) | ExprNode::Apply(key, ..) => panic!(
+            (ExprData::Ref(key) | ExprData::Apply(key), _) => panic!(
                 "arena_to_schedule: {key:?} names a kernel whose body is not in \
                  this arena. expand_refs runs first in every compile entry \
                  point, so a survivor means this schedule was built without \
                  the lowering pipeline."
             ),
-            ExprNode::Nary(op, _) => panic!(
+            (ExprData::Op(op), [] | [_, _, _, _, ..]) => panic!(
                 "arena_to_schedule: {op:?} has four or more operands, and no op the JIT \
                  emits takes that many"
             ),
             // Its body was not reached (`mark_reachable`), and the arena's
             // variance for it is `CONST` already: the identity's.
-            ExprNode::Reduce { fold, .. } if is_empty_fold(arena, expr_id) => {
-                ScheduledOp::Const(lane_pattern(fold.monoid().identity()))
+            (ExprData::Reduce(header), _) if is_empty_fold(n) => {
+                ScheduledOp::Const(lane_pattern(header.fold().monoid().identity()))
             }
             // A surviving fold: `body` was already walked above (it is an
             // ordinary child, scheduled before its parent by the arena's own
@@ -465,10 +468,12 @@ pub(crate) fn arena_to_schedule(
             // that resolves it as an operand (see `ScheduledOp::Reduce`). A
             // value bound is an operand of its fold (`operands`): `lo` seeds
             // the loop and `hi` is read at its latch.
-            ExprNode::Reduce { fold, lo, hi, body } => {
+            (ExprData::Reduce(header), &[body, ref values @ ..]) => {
+                let fold = header.fold();
+                let (lo, hi) = header.attach(values.iter().copied());
                 for (end, bound) in [(BoundEnd::Lo, lo), (BoundEnd::Hi, hi)] {
                     let Bound::Value(term) = bound else { continue };
-                    let reads = variance[term.0 as usize];
+                    let reads = variance[term];
                     if let Err(refusal) = fold.admits_bound(end, reads) {
                         panic!("arena_to_schedule: {refusal}");
                     }
@@ -492,27 +497,30 @@ pub(crate) fn arena_to_schedule(
                     body: map_child(body),
                 }
             }
+            (ExprData::Reduce(_), &[]) => {
+                panic!("arena_to_schedule: a Reduce node has its body as its first child")
+            }
         };
         // Numbered after the op is built: a `Uniform` may have pushed its
         // block's `Context` def just above, and ids follow schedule order.
         let vid = ValueId(next_id);
         next_id += 1;
-        id_map[idx] = vid;
+        id_map[n] = vid;
         schedule.push(Def {
             value: vid,
             op: sched_op,
-            variance: variance[idx],
+            variance: variance[n],
         });
     }
     folds.assert_every_fold_was_read();
-    (schedule, id_map[root.0 as usize])
+    (schedule, id_map[root_node])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::program::operands;
-    use pixelflow_ir::arena::ExprArena;
+    use pixelflow_ir::arena::{ExprArena, ExprId};
     use pixelflow_ir::fold::{Fold, Monoid};
 
     /// The uniform slots a schedule built by hand names for the origin.

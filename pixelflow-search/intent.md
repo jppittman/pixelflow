@@ -32,7 +32,7 @@ meaning, and a non-additive cost enters only as a `Reranker`.
 ## Contract
 `src/lib.rs`: `egraph` (`Optimizer`, `Budget`, `EGraph`, `insert`, `CostModel`,
 `Reranker`, `SaturationConfig`), `math` (rules), `nnue` (the Guide, research),
-`runtime` (`optimize_runtime(Term)`, and `optimize_runtime_arena` over it; an error when declined), `saturate_pass`
+`runtime` (`optimize_runtime(Term)`; an error when declined), `saturate_pass`
 (`Saturate`, the `Optimize` both front ends run), `tier`, `telemetry` (feature
 `saturation-telemetry`).
 
