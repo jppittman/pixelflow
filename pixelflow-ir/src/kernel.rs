@@ -149,7 +149,8 @@ struct KernelData {
     signature: std::sync::OnceLock<alloc::boxed::Box<LinkSignature>>,
     built: Built,
     /// The term as one graph: given for a [`Built::Piece`], laid out from the
-    /// operands for a [`Built::Apply`] (docs/language/2026-12-14-composition-shares.md).
+    /// operands for a [`Built::Apply`], sliced from the shared layout for a
+    /// [`Built::Projection`] (docs/language/2026-12-14-composition-shares.md).
     layout: Memo<Rooted<ExprData>>,
     /// Every declaration the term makes, in positional order: the receiver's,
     /// then each operand's in turn. Merged when the kernel is built, so the
@@ -171,6 +172,9 @@ enum Built {
     /// A graph built in one piece — a leaf, a closed fold, a warp, an adopted
     /// arena — held in the kernel's layout.
     Piece,
+    /// One result of a graph shared by several outputs. Only demanded
+    /// projections acquire a scalar layout.
+    Projection(Arc<Rooted<ExprData>>, usize),
     /// An operation over kernels, held by handle: building one walks no
     /// operand, and one operand used twice is one subterm.
     Apply(OpKind, Vec<Kernel>),
@@ -246,7 +250,9 @@ fn lay_out(op: OpKind, operands: &[Kernel], env: &Environment) -> Rooted<ExprDat
             continue;
         }
         let id = match &kernel.inner.built {
-            Built::Piece => splice(&mut b, &mut slots, kernel.root(), &kernel.inner.env),
+            Built::Piece | Built::Projection(..) => {
+                splice(&mut b, &mut slots, kernel.root(), &kernel.inner.env)
+            }
             Built::Apply(op, operands) if expanded => {
                 let children: Vec<Id> = operands
                     .iter()
@@ -394,6 +400,11 @@ impl Kernel {
     fn layout(&self) -> &Rooted<ExprData> {
         let data = &*self.inner;
         data.layout.get(|| match &data.built {
+            Built::Projection(graph, index) => {
+                let mut builder = Builder::new();
+                let root = copy_subgraph(&mut builder, graph.entry_at(*index));
+                builder.finish(&[root])
+            }
             Built::Apply(op, operands) => lay_out(*op, operands, &data.env),
             Built::Piece => unreachable!("a piece is built with its graph"),
         })
@@ -475,6 +486,34 @@ impl Kernel {
         Self::from_parts_carrying(arena, root, BTreeMap::new())
     }
 
+    /// Freeze the union of the requested roots once. Each scalar handle
+    /// retains the declaration order and acquires its own reachable layout
+    /// on first demand. Repeated entries and entries with parents are legal.
+    ///
+    /// # Panics
+    ///
+    /// The result must be nonempty. As for [`Self::from_parts`], every root
+    /// must exist and use live axes.
+    #[must_use]
+    pub fn from_roots(arena: ExprArena, roots: &[ExprId]) -> Vec<Self> {
+        assert!(!roots.is_empty(), "Kernel::from_roots: empty result");
+        let (graph, env) = layout_of(&arena, roots);
+        assert!(
+            graph.entries().all(|entry| entry.retired_axis().is_none()),
+            "Kernel::from_roots: retired coordinate axis"
+        );
+        let graph = Arc::new(graph);
+        (0..roots.len())
+            .map(|index| {
+                Self::deferred(
+                    Built::Projection(Arc::clone(&graph), index),
+                    env.clone(),
+                    BTreeMap::new(),
+                )
+            })
+            .collect()
+    }
+
     /// [`Kernel::from_parts`], carrying `buffers`.
     fn from_parts_carrying(
         arena: ExprArena,
@@ -534,7 +573,14 @@ impl Kernel {
             }
             merge_buffer_data(&mut buffers, &operand.inner.buffers);
         }
-        let term = Built::Apply(op, operands);
+        Self::deferred(Built::Apply(op, operands), env, buffers)
+    }
+
+    fn deferred(
+        term: Built,
+        env: Environment,
+        buffers: BTreeMap<BufferIdentity, Arc<[f32]>>,
+    ) -> Self {
         let layout = Memo::empty();
         Self {
             inner: Arc::new(KernelData {
@@ -1422,6 +1468,9 @@ impl Kernel {
         let data = &*self.inner;
         let (term, layout) = match &data.built {
             Built::Piece => (Built::Piece, Memo::built(self.layout().clone())),
+            Built::Projection(graph, index) => {
+                (Built::Projection(Arc::clone(graph), *index), Memo::empty())
+            }
             Built::Apply(op, operands) => {
                 let term = Built::Apply(*op, operands.clone());
                 let layout = Memo::empty();
