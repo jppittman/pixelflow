@@ -119,28 +119,44 @@ fn axes(a: &ExprArena) -> Vec<Axis> {
     axes
 }
 
-fn domain([x, y]: [Axis; 2], span: [f32; 2], uniform_guards: usize) -> Option<Domain> {
-    use Axis::*;
-    let pitch = match (x, y) {
-        (Linear(i, d), Linear(j, e)) if i != j => [d, e],
-        (Rotated(i, d, u, s), Rotated(j, e, v, t)) if i != j && u == v && s != t => [d, e],
-        _ => return None,
-    };
-    const MAX_SIDE: f32 = 16384.;
-    const MAX_SAMPLES: u32 = 1 << 24;
-    let mut grid = [0; 2];
-    for i in 0..2 {
-        let n = (span[i] / pitch[i].abs()).ceil();
-        if !(1.0..=MAX_SIDE).contains(&n) {
+/// Evidence at a call site, before the callee projects its arguments.
+/// A missing bound matters only if that formal coordinate is used.
+pub(super) struct Footprint {
+    arguments: [Axis; 2],
+    bounds: [Option<f32>; 2],
+    uniform_guards: usize,
+}
+
+impl Footprint {
+    pub(super) fn domain(&self, deps: Variance) -> Option<Domain> {
+        use Axis::*;
+        let [Some(w), Some(h)] = deps.project_coordinates(self.bounds, Some(1.)) else {
             return None;
+        };
+        let span = [w, h];
+        let pitch = match deps.project_coordinates(self.arguments, Flat) {
+            [Linear(_, d), Flat] if deps == Variance::X => [d, 1.],
+            [Flat, Linear(_, d)] if deps == Variance::Y => [1., d],
+            [Linear(i, d), Linear(j, e)] if i != j => [d, e],
+            [Rotated(i, d, u, s), Rotated(j, e, v, t)] if i != j && u == v && s != t => [d, e],
+            _ => return None,
+        };
+        const MAX_SIDE: f32 = 16384.;
+        const MAX_SAMPLES: u32 = 1 << 24;
+        let mut grid = [0; 2];
+        for i in 0..2 {
+            let n = (span[i] / pitch[i].abs()).ceil();
+            if !(1.0..=MAX_SIDE).contains(&n) {
+                return None;
+            }
+            grid[i] = n as u32;
         }
-        grid[i] = n as u32;
+        (grid[0] * grid[1] <= MAX_SAMPLES).then_some(Domain {
+            grid,
+            span,
+            uniform_guards: self.uniform_guards,
+        })
     }
-    (grid[0] * grid[1] <= MAX_SAMPLES).then_some(Domain {
-        grid,
-        span,
-        uniform_guards,
-    })
 }
 
 #[derive(Clone, Default)]
@@ -150,7 +166,7 @@ struct Demand {
     guards: BTreeMap<ExprId, bool>,
 }
 
-pub(super) fn infer(field: &Kernel) -> BTreeMap<Site, Domain> {
+pub(super) fn infer(field: &Kernel) -> BTreeMap<Site, Footprint> {
     let mut a = ExprArena::new();
     use pixelflow_ir::passes::{expand_refs, open_calls};
     let mut root = a.splice_term(field.term());
@@ -173,14 +189,17 @@ pub(super) fn infer(field: &Kernel) -> BTreeMap<Site, Domain> {
         let bounds = &required.bounds;
         if let Some(calls) = sites.get(&id) {
             for &(key, [x, y]) in calls {
-                if let (Some(&w), Some(&h)) = (bounds.get(&x), bounds.get(&y))
-                    && let Some(d) = domain(
-                        [x, y].map(|p| axes[p.0 as usize]),
-                        [w, h],
-                        required.guards.len(),
-                    )
-                {
-                    result.insert((key, [x, y].map(|p| a.term(p).key())), d);
+                let args = [x, y];
+                let bounds = args.map(|p| bounds.get(&p).copied());
+                if bounds.iter().any(Option::is_some) {
+                    result.insert(
+                        (key, args.map(|p| a.term(p).key())),
+                        Footprint {
+                            arguments: args.map(|p| axes[p.0 as usize]),
+                            bounds,
+                            uniform_guards: required.guards.len(),
+                        },
+                    );
                 }
             }
         }

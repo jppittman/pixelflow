@@ -328,13 +328,8 @@ fn search_with(
                 let deps = variance::table(body.dag());
                 let actual = args.map(|arg| deps[body.at(arg)]);
                 let pullback = |formal: Variance| {
-                    let mut v = Variance::CONST;
-                    for (axis, arg) in actual.iter().enumerate() {
-                        if formal.depends_on(axis as u8) {
-                            v = v.union(*arg);
-                        }
-                    }
-                    v
+                    let [x, y] = formal.project_coordinates(actual, Variance::CONST);
+                    x.union(y)
                 };
                 let measure = |arena: &ExprArena, root: ExprId| {
                     let formal = variance::table(arena.dag());
