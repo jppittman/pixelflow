@@ -45,7 +45,7 @@ connects those two decisions.
 | Compose | Substitution binds coordinates. A uniform stays fixed for one call. A reduction introduces a bound index. A named reference can remain a separate optimization unit. | [Application laws](DENOTATION.md#2-application-names-and-parameters), [Kernel](../pixelflow-ir/src/kernel.rs), [composition and linking](language/2026-09-09-composition-is-linking.md) |
 | Discover | Equality saturation adds equivalent forms under deterministic limits. A budget can end the search before a fixpoint. | [Rules](../pixelflow-search/src/math/), [saturation](../pixelflow-search/src/egraph/saturate.rs), [budget tests](../pixelflow-search/tests/production_budget_determinism.rs) |
 | Choose | The extractor prices candidate operations by latency and evaluation count. It compares tree and sharing-aware candidates under a common DAG price. If the shared pass exhausts its memory budget, the tree result survives. Neither greedy pass guarantees a global minimum. | [Optimizer](../pixelflow-search/src/egraph/optimizer.rs), [extract_dag_over](../pixelflow-search/src/egraph/extract.rs), [cost table](../pixelflow-search/src/egraph/cost.rs) |
-| Schedule | CPU codegen factors the traversal into rows, batches and lanes. Variance places work across these and user folds. Arm ownership determines which work a conditional can skip. | [Schedule proposal](codegen/2026-10-15-a-schedule-is-a-factorization.md), [traversal](../pixelflow-codegen/src/program/lattice.rs), [scopes](../pixelflow-codegen/src/program/scopes.rs), [ownership](../pixelflow-codegen/src/program/ownership.rs) |
+| Schedule | CPU codegen factors the traversal into rows, batches and lanes. Variance places work across these and user folds. Sibling selects on the same mask share [guard paths](../pixelflow-codegen/src/guards/intent.md). Arm ownership determines which work a conditional can skip. | [Schedule proposal](codegen/2026-10-15-a-schedule-is-a-factorization.md), [traversal](../pixelflow-codegen/src/program/lattice.rs), [scopes](../pixelflow-codegen/src/program/scopes.rs), [ownership](../pixelflow-codegen/src/program/ownership.rs) |
 | Execute | Compile at an extent, bind buffers and uniforms, then collapse into output storage. The graphics layer chooses the pixel format. The runtime arranges frame requests and presentation. | [Lattice](../pixelflow-core/src/lattice/mod.rs), [manifold](../pixelflow-core/src/lattice/manifold.rs), [scene](../pixelflow-graphics/src/render/scene.rs), [presentation](runtime/2026-12-11-zero-copy-presentation.md) |
 
 ## What gets reused
@@ -362,8 +362,8 @@ implement its launch and bindings before it can use a tiled answer.
    bounded FactorDemand alternatives and reprices finite choices within
    cyclic components. Compare the chosen guards and backend placement
    on representative CPU and Metal workloads.
-3. **Shared demand and ownership.** Find the least enclosing safe region of
-   uses in the selected DAG. Let Metal reuse values within that guard
+3. **Shared demand and ownership.** CPU ownership finds the least enclosing
+   guard path of each value's uses. Let Metal reuse values within that guard
    across cloned arm scopes. Keep placement, duplication and branch costs
    local to each target. Compare each change separately on the same
    Foldlight trace, recording source duplication, CPU, GPU and wall time

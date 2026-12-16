@@ -13,10 +13,11 @@ for (§4); that is the input of `select` (§10).
 - The vocabulary every stage between the arena and the machine shares.
 - Which scope computes a value: the outermost one binding every binder in its
   variance. Hoisting is this, the apply rule, for every fold at once (`Nest`).
-- Who a value is computed for: the lowest common ancestor of the arm regions
-  that read it; a loop reads at its `Reduce` (`Own`).
-- Where a block goes: an `If`'s arms that own work, true arm first, go
-  immediately before the `If`; values stay in construction order (`Layout`).
+- `Own` places a value at the lowest common ancestor of the
+  [guard paths](../guards/intent.md) that read it. A loop reads at its `Reduce`.
+- `Layout` flushes each region's pending work before its next select, true arm
+  first. A later sibling may depend on the earlier blend and reopen the same
+  region. Definitions stay in construction order within each region.
 - Which nodes define a value: a `Bits`/`Float` reinterpretation defines none
   and takes no `ValueId` — lowering maps it to its operand, so no backend
   meets it and it is zero instructions on every target (`lower.rs`).
