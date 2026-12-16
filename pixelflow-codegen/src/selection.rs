@@ -101,6 +101,24 @@ pub(crate) trait Selection: Sized {
         start: Self::Lane,
         identity: Self::Lane,
     ) -> (Self::Loop, Self::Lane, Self::Lane);
+    fn begin_product(
+        &mut self,
+        _scope: LoopScope,
+        _start: Self::Lane,
+        _identity: Self::Lane,
+        _count: usize,
+    ) -> (Self::Loop, Self::Lane, Vec<Self::Lane>) {
+        unreachable!("target does not request products")
+    }
+    fn next_product(
+        &mut self,
+        _head: Self::Loop,
+        _done: Self::Lane,
+        _step: Self::Lane,
+        _sums: &[Self::Lane],
+    ) {
+        unreachable!("target does not request products")
+    }
     fn next_fold(&mut self, head: Self::Loop, done: Self::Lane, step: Self::Lane, sum: Self::Lane);
     fn finish(self, scheduled: Vec<u64>, batches: u32) -> Self::Output;
 }
@@ -280,7 +298,12 @@ impl<B: Selection> Selector<'_, B> {
                 let column = if i == 0 {
                     index
                 } else {
-                    self.b.advance(index, i * stride)
+                    let offset = self
+                        .scoped
+                        .product
+                        .as_ref()
+                        .map_or(i, |p| p.offsets()[i as usize]);
+                    self.b.advance(index, offset * stride)
                 };
                 (column, Frame::new())
             })
@@ -288,24 +311,161 @@ impl<B: Selection> Selector<'_, B> {
         self.batches = self.batches.max(factor);
         // Traverse the schedule once. Each item has one independent binding
         // frame per vector. A guarded arm stays intact under its own mask.
-        for item in &flow.items {
-            for (column, frame) in &mut batches {
-                self.binders.push((binder, Binding::Index(*column)));
-                self.frames.push(core::mem::replace(frame, Frame::new()));
-                match *item {
-                    Item::Def(at) => self.definition(scope, &fold.schedule[at])?,
-                    Item::Arm(_) => {
-                        self.items(scope, &fold.schedule, flow, core::slice::from_ref(item))?
+        if self.scoped.product.is_some() {
+            self.product_body(j, binder, &mut batches)?;
+        } else {
+            for item in &flow.items {
+                for (column, frame) in &mut batches {
+                    self.binders.push((binder, Binding::Index(*column)));
+                    self.frames.push(core::mem::replace(frame, Frame::new()));
+                    match *item {
+                        Item::Def(at) => self.definition(scope, &fold.schedule[at])?,
+                        Item::Arm(_) => {
+                            self.items(scope, &fold.schedule, flow, core::slice::from_ref(item))?
+                        }
                     }
+                    *frame = self.frames.pop().expect("batch frame");
+                    self.binders.pop();
                 }
-                *frame = self.frames.pop().expect("batch frame");
-                self.binders.pop();
             }
         }
         Ok(batches
             .into_iter()
             .map(|(_, frame)| frame.lanes[&body])
             .collect())
+    }
+
+    // A single induction variable drives all components. A value independent
+    // of the column binder has just one definition in that iteration.
+    fn product_body(
+        &mut self,
+        j: usize,
+        binder: Binder,
+        batches: &mut [(B::Index, Frame<B>)],
+    ) -> Result<(), CompileError> {
+        let scope = Scope::Fold(j);
+        let fold = &self.scoped.folds[j];
+        let mut open = alloc::vec![(fold.analysis.items.iter(), None, Vec::new())];
+        while let Some((items, _, parents)) = open.last_mut() {
+            let Some(&item) = items.next() else {
+                let (_, past, _) = open.pop().expect("open block");
+                if let Some(past) = past {
+                    self.b.close_arm(past);
+                }
+                continue;
+            };
+            match item {
+                Item::Arm(k) => {
+                    let arm = &fold.analysis.arms[k];
+                    // Intersect each component's path before joining them.
+                    // Different batches may satisfy disjoint parts of a path.
+                    let mut active = Vec::with_capacity(batches.len());
+                    let mut mask = None;
+                    for (i, (_, values)) in batches.iter().enumerate() {
+                        let cond = values
+                            .lanes
+                            .get(&arm.mask)
+                            .copied()
+                            .unwrap_or_else(|| self.lookup(arm.mask));
+                        let next = match (arm.arm, parents.get(i).copied()) {
+                            (IfArm::True, None) => cond,
+                            (IfArm::True, Some(parent)) => {
+                                self.binary(BinaryOp::BitAnd, parent, cond)?
+                            }
+                            (IfArm::False, parent) => {
+                                let zero = self.constant(0.0)?;
+                                let enabled = match parent {
+                                    Some(v) => v,
+                                    None => self.constant(f32::from_bits(u32::MAX))?,
+                                };
+                                self.lane(LaneOp::Blend {
+                                    cond,
+                                    if_true: zero,
+                                    if_false: enabled,
+                                })?
+                            }
+                        };
+                        active.push(next);
+                        mask = Some(match mask {
+                            None => next,
+                            Some(prev) => self.binary(BinaryOp::BitOr, prev, next)?,
+                        });
+                    }
+                    let past = self
+                        .b
+                        .open_arm(scope, mask.expect("nonempty product"), IfArm::True);
+                    open.push((arm.items.iter(), Some(past), active));
+                }
+                Item::Def(at) => {
+                    let d = &fold.schedule[at];
+                    if let ScheduledOp::Reduce { body, .. } = d.op {
+                        let (source, lo, hi) = self
+                            .scoped
+                            .product
+                            .as_ref()
+                            .expect("selected product")
+                            .domain();
+                        let child = self
+                            .scoped
+                            .folds
+                            .iter()
+                            .position(|f| f.parent == scope && f.reduce == d.value)
+                            .expect("product body");
+                        let range = Looping::Fold(source)
+                            .range(Bound::Lit(lo), Bound::Lit(hi))
+                            .expect("static domain");
+                        self.scheduled[scope_ix(scope)] += 1;
+                        let start = self.constant(lo as f32)?;
+                        let identity = self.constant(lane_pattern(source.monoid().identity()))?;
+                        let (head, lane, acc) = self.b.begin_product(
+                            LoopScope {
+                                fold: child,
+                                parent: scope,
+                                trips: Some(range.trips),
+                            },
+                            start,
+                            identity,
+                            batches.len(),
+                        );
+                        self.binders.push((source.binder(), Binding::Sample(lane)));
+                        self.product_body(child, binder, batches)?;
+                        self.binders.pop();
+                        let mut sums = Vec::with_capacity(acc.len());
+                        for (a, (_, frame)) in acc.into_iter().zip(batches.iter_mut()) {
+                            let sum =
+                                self.binary(legal(source.combine_op()), a, frame.lanes[&body])?;
+                            assert!(frame.lanes.insert(d.value, sum).is_none());
+                            sums.push(sum);
+                        }
+                        let stride = self.constant(range.stride as f32)?;
+                        let step = self.binary(BinaryOp::Add, lane, stride)?;
+                        let end = self.constant(hi as f32)?;
+                        let done = self.lane(LaneOp::Compare(CompareOp::Ge, step, end))?;
+                        self.b.next_product(head, done, step, &sums);
+
+                        continue;
+                    }
+                    let shared = d.variance.is_invariant_in(binder.var())
+                        && !matches!(d.op, ScheduledOp::Seq(..) | ScheduledOp::Write { .. });
+                    let mut common = None;
+                    for (column, outer) in batches.iter_mut() {
+                        if let Some(lane) = common {
+                            assert!(outer.lanes.insert(d.value, lane).is_none());
+                            continue;
+                        }
+                        self.binders.push((binder, Binding::Index(*column)));
+                        self.frames.push(core::mem::replace(outer, Frame::new()));
+                        self.definition(scope, d)?;
+                        *outer = self.frames.pop().expect("column frame");
+                        if shared {
+                            common = Some(outer.lanes[&d.value]);
+                        }
+                        self.binders.pop();
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Select `def`, a def of `scope`'s schedule, and bind the value it
@@ -487,7 +647,9 @@ impl<B: Selection> Selector<'_, B> {
                     let batches = (end - start) / stride;
                     // The remainder has its own one-trip scope. Keep nested
                     // reductions single so their loops and feedback stay intact.
-                    let factor = if batches.is_multiple_of(B::COLUMN_BATCHES)
+                    let factor = if let Some(product) = &self.scoped.product {
+                        product.offsets().len() as u32
+                    } else if batches.is_multiple_of(B::COLUMN_BATCHES)
                         && !self.scoped.folds[j]
                             .schedule
                             .iter()

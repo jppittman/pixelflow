@@ -371,6 +371,23 @@ so a fused multiply-add can hide a quotient. Keep schedule-specific proofs
 local to the selected domain. A target must price the traversal and
 implement its launch and bindings before it can use a tiled answer.
 
+### Adjacent columns as a product fold
+
+For an aligned NEON row with one static reduction, the [row JIT](../pixelflow-codegen/src/jit_cache.rs)
+can ask [search](../pixelflow-search/src/runtime.rs) to keep the lattice extents
+symbolic through saturation. The [traversal rules](../pixelflow-search/src/egraph/traversal.rs)
+group ordered samples into pairs and commute matching folds through pairing.
+The resulting loop advances one index and carries a separate accumulator for
+each vector. Every component still visits its samples in the original order.
+
+Extraction prices one, two and four vectors at the requested shape, with a
+heuristic for startup and shared work. The [native pipeline](../pixelflow-codegen/src/pipeline.rs)
+checks placement and memory guards after scheduling. [Selection](../pixelflow-codegen/src/selection.rs)
+shares definitions independent of the column binder. Dynamic bounds, nested
+reductions, tails and unsupported schedules retain the ordinary traversal.
+The grouping rule is specialized to ordered collection. Extending it to other
+targets requires target-specific pricing and execution tests.
+
 ### Deferred compiler work
 
 1. **Backend legalization.** Keep reference expansion and differentiation
@@ -382,12 +399,12 @@ implement its launch and bindings before it can use a tiled answer.
    bounded FactorDemand alternatives and reprices finite choices within
    cyclic components. Compare the chosen guards and backend placement
    on representative CPU and Metal workloads.
-3. **Shared demand and ownership.** CPU ownership finds the least enclosing
-   guard path of each value's uses. Let Metal reuse values within that guard
-   across cloned arm scopes. Keep placement, duplication and branch costs
-   local to each target. Compare each change separately on the same
-   Foldlight trace, recording source duplication, CPU, GPU and wall time
-   and checking pixel parity.
+3. **Shared demand and ownership.** CPU and Metal share the
+   [guard paths](../pixelflow-codegen/src/guards/intent.md) and instruction
+   selector. Ownership places each definition at the nearest common
+   ancestor of its uses. Sibling selects with the same mask and polarity
+   can reuse guarded work. Opposite polarities require the value in the
+   parent. The Metal source tests check placement within nested guards.
 
 ## Three different jobs for learning
 

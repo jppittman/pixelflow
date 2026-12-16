@@ -205,8 +205,23 @@ impl RuleSet {
     /// whether extraction is priced against a lattice).
     #[must_use]
     pub fn runtime() -> Self {
+        Self::new(Self::runtime_rules())
+    }
+
+    fn runtime_rules() -> Vec<Box<dyn Rewrite>> {
         let mut rules = super::all_rules();
         rules.extend(super::fold_rules::fold_rules());
+        rules
+    }
+
+    pub(crate) fn product_rule(&self) -> Option<RuleIdx> {
+        let product = RuleId::of(&super::traversal::PairFolds);
+        self.ids.iter().position(|&id| id == product).map(RuleIdx)
+    }
+
+    pub(crate) fn products() -> Self {
+        let mut rules = Self::runtime_rules();
+        rules.push(Box::new(super::traversal::PairFolds));
         Self::new(rules)
     }
 
