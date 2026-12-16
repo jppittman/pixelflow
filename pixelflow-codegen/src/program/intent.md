@@ -1,6 +1,6 @@
 # pixelflow-codegen/src/program
 
-**Is.** The schedule of the CPU backend: how `apply(f, s)` factors the domain
+**Is.** The schedule shared by the selectors: how `apply(f, s)` factors the domain
 (DENOTATION §7), as the front of its typed `Pass` chain. It takes a legalized
 arena to a `ScopedSchedule` that evaluates each value at the coarsest scope it
 factors through, each scope's arms laid out as the blocks the `If` shape asks
@@ -15,9 +15,13 @@ for (§4); that is the input of `select` (§10).
   variance. Hoisting is this, the apply rule, for every fold at once (`Nest`).
 - `Own` places a value at the lowest common ancestor of the
   [guard paths](../guards/intent.md) that read it. A loop reads at its `Reduce`.
-- `Layout` flushes each region's pending work before its next select, true arm
-  first. A later sibling may depend on the earlier blend and reopen the same
-  region. Definitions stay in construction order within each region.
+  [Demand](demand.rs) combines sibling masks when predicates are available
+  and no reader requires the value throughout the region.
+- `Layout` flushes pending work before each select, true arm first. It can
+  advance pure predicates within a region while preserving blend and fold order.
+- Selection guards shared arithmetic when its latency exceeds mask construction
+  plus 16 cycles. Ordinary arms, table reads and folds keep their guards.
+  Every select still joins its arms with a blend.
 - Which nodes define a value: a `Bits`/`Float` reinterpretation defines none
   and takes no `ValueId` — lowering maps it to its operand, so no backend
   meets it and it is zero instructions on every target (`lower.rs`).
