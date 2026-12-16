@@ -28,6 +28,7 @@
 //! involved.
 
 pub(crate) mod and_or;
+pub use and_or::Interval;
 pub mod anytime;
 pub mod candidate;
 pub(crate) mod cost;

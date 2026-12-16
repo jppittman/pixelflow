@@ -698,7 +698,7 @@ fn a_program_of_glyph_units_draws_each_glyph() {
             .set(id, which as f32)
             .expect("id is the program's argument");
         Lattice::frame(SIZE, SIZE)
-            .collapse(&program.bind(&[]).with_uniforms(&block))
+            .collapse(&program.with_uniforms(&block))
             .into_buffer()
     };
     let mut failures = Vec::new();
@@ -714,7 +714,7 @@ fn a_program_of_glyph_units_draws_each_glyph() {
         .map(coverage)
         .collect();
         let alone = Lattice::frame(SIZE, SIZE)
-            .collapse(&Manifold::compile(&glyphs[which], extent).bind(&[]))
+            .collapse(&Manifold::compile(&glyphs[which], extent))
             .into_buffer();
         for (name, program) in [("units", &units), ("inlined", &inlined)] {
             let drawn = draw(program, which);

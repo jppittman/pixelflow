@@ -2,7 +2,7 @@
 //! (docs/results/2026-09-01-production-saturation-telemetry.md): write the
 //! glyph arenas core-term actually bakes, so the measurer in
 //! `pixelflow-search/src/runtime.rs` (`production_telemetry`) can replay
-//! `optimize_runtime_arena`'s calls on them and keep the `SaturationResult`
+//! `optimize_runtime`'s calls on them and keep the `SaturationResult`
 //! production discards.
 //!
 //! What core-term bakes (`core-term/src/terminal_app.rs`):
@@ -14,7 +14,7 @@
 //! - `atlas.warm(&font, ' '..='~')` (`:205,244`), which bakes
 //!   `font.glyph_kernel_scaled(ch, tile_px)` through `Lattice::bake`
 //!   (`pixelflow-graphics/src/fonts/atlas.rs:168-184`), and `Lattice::bake`
-//!   hands `kernel.parts()` to `jit_cache::compile` unchanged
+//!   hands the kernel's term to the compile unchanged
 //!   (`pixelflow-core/src/lattice/mod.rs:402`).
 //!
 //! Also cross-checks the atlas arithmetic the cell-grid dumper in
@@ -71,7 +71,6 @@ fn dump_production_glyph_arenas() {
                 continue;
             };
             let coverage = glyph.kernel();
-            let (arena, root) = coverage.parts();
             // `glyph.kernel()`'s winding sum is a `Kernel::sum_over` (S1a): the
             // raw arena still carries the `Nary(Reduce, ..)` node this
             // dumper panics on below, same as the JIT would see it before
@@ -85,8 +84,7 @@ fn dump_production_glyph_arenas() {
             // whatever shape production bakes this glyph at, `tile_px ×
             // tile_px`.
             let (arena, root) = pixelflow_codegen::legalize(
-                arena,
-                root,
+                coverage.term(),
                 LatticeShape::new([tile_px as u32, tile_px as u32]),
             )
             .expect("legalize glyph arena");
@@ -162,9 +160,17 @@ fn dump_arena(arena: &ExprArena, root: ExprId, name: &str, path: &std::path::Pat
             ExprNode::Buffer(b) => writeln!(out, "B {}", b.0),
             ExprNode::Uniform(u) => writeln!(out, "Un {}", u.0),
             ExprNode::Unary(k, a) => writeln!(out, "U {k:?} {}", d(&dense, a)),
-            ExprNode::Binary(k, a, b) => writeln!(out, "Bi {k:?} {} {}", d(&dense, a), d(&dense, b)),
+            ExprNode::Binary(k, a, b) => {
+                writeln!(out, "Bi {k:?} {} {}", d(&dense, a), d(&dense, b))
+            }
             ExprNode::Ternary(k, a, b, c) => {
-                writeln!(out, "T {k:?} {} {} {}", d(&dense, a), d(&dense, b), d(&dense, c))
+                writeln!(
+                    out,
+                    "T {k:?} {} {} {}",
+                    d(&dense, a),
+                    d(&dense, b),
+                    d(&dense, c)
+                )
             }
             // A value bound's child follows the body, as the header's marker
             // says (`FoldHeader::to_bits`).
@@ -185,7 +191,9 @@ fn dump_arena(arena: &ExprArena, root: ExprId, name: &str, path: &std::path::Pat
             | ExprNode::Nary(..)
             | ExprNode::Ref(_)
             | ExprNode::Apply(..)) => {
-                panic!("{name}: production arena contains {other:?}, which optimize_runtime_arena bails on")
+                panic!(
+                    "{name}: production arena contains {other:?}, which optimize_runtime bails on"
+                )
             }
         }
         .expect("fmt");
@@ -205,14 +213,15 @@ fn the_dump_writes_a_value_bounds_child() {
     let kernel = Kernel::over_values(Monoid::SUM, &Kernel::constant(0.0), &count.kernel(), |i| {
         Kernel::x().mul(i)
     });
-    let (arena, root) = kernel.parts();
+    let mut arena = ExprArena::new();
+    let root = arena.splice_term(kernel.term());
     // Per-process, as the corpus tests' paths are: two test processes at once
     // must not write and remove one file between them.
     let path = std::env::temp_dir().join(format!(
         "production_glyph_arena_dump_a_value_bounds_child_{}.arena",
         std::process::id()
     ));
-    dump_arena(arena, root, "value-bound", &path);
+    dump_arena(&arena, root, "value-bound", &path);
     let text = std::fs::read_to_string(&path).expect("read the dump back");
     std::fs::remove_file(&path).expect("remove the dump");
 

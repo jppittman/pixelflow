@@ -298,7 +298,7 @@ successor program, the saturation Guide (docs/archive/plans/2026-08-31-guide-des
 
 ### ExprArena
 
-`ExprArena` is the sole IR representation everywhere. The old `Expr` (Arc-based tree) is deleted. All paths use arena-based expressions: e-graph extraction, the edge walker, compiler codegen, rewrite rule templates.
+One term representation, two phases (docs/compiler/2026-12-14-one-term-two-phases.md). `ExprArena` is the **open** phase: a graph still being built or rewritten — e-graph extraction, the passes, codegen's lowering, rewrite rule templates. A kernel's layout (`Rooted<ExprData>` plus its declarations) is the **finished** phase. A reader of a term takes a `Term` — `k.term()` or `arena.term(id)` — and gets one answer from either phase. Nothing maps a `Kernel` to an arena: a kernel enters an open pass by `ExprArena::splice_term(k.term())`, at that pass's own boundary, and an arena becomes a kernel by `Kernel::from_parts`. The old `Expr` (Arc-based tree) is deleted.
 
 ## Development Workflow
 

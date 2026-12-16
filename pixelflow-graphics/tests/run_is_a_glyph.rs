@@ -28,7 +28,7 @@ fn font() -> Font<'static> {
 /// tables the run reads must have travelled with its kernel.
 fn render(glyph: &loop_blinn::Glyph) -> Vec<f32> {
     let kernel = glyph.kernel();
-    let bound = Manifold::compile(&kernel, EXTENT).bind(&[]);
+    let bound = Manifold::compile(&kernel, EXTENT);
     Lattice::frame(EXTENT[0] as usize, EXTENT[1] as usize)
         .collapse(&bound)
         .buffer()
@@ -131,16 +131,12 @@ fn disjoint_characters_do_not_disturb_each_other() {
     );
 }
 
-/// **One table for the run, however long it is.** A per-character table
-/// would need a bound buffer slot each, and `Manifold::compile` refuses more
-/// than `MAX_BOUND_BUFFERS` — so this is not a tidiness property, it is what
-/// makes a run of more than four characters compile at all. It regressed
-/// exactly once, the first time `text()` folded per character.
+/// One table for the run, however long it is.
 #[test]
 fn a_long_run_binds_one_buffer_slot() {
     let font = font();
     let long = text(&font, "HELLO WORLD", 16.0);
-    let program = Manifold::compile(&long.kernel(), EXTENT);
+    let program = long.kernel().linked();
     assert_eq!(
         program.buffers().len(),
         1,
@@ -178,7 +174,7 @@ fn a_box_is_a_glyph() {
     assert!(coverage.contains(&0.0), "and bounded");
     // Composes as an ordinary kernel: doubling coverage is just arithmetic.
     let doubled = one.kernel().mul(&Kernel::constant(2.0));
-    let bound = Manifold::compile(&doubled, EXTENT).bind(&[]);
+    let bound = Manifold::compile(&doubled, EXTENT);
     let out = Lattice::frame(EXTENT[0] as usize, EXTENT[1] as usize)
         .collapse(&bound)
         .buffer()

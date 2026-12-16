@@ -13,7 +13,7 @@
 //! tile 32) — carrying the compile time through the same path `Lattice::bake`
 //! takes (`compile_as_baked`: runtime optimization at the bake shape, then
 //! emit), the emitted byte count, and a hash of the emitted bytes. Each kernel
-//! is compiled **once**: `optimize_runtime_arena` memoizes per process, so a
+//! is compiled **once**: `optimize_runtime` memoizes per process, so a
 //! second pass in the same process would time the emitter alone. Repeat the
 //! process and take medians per kernel. Two builds' rows diffed on the hash
 //! column say *which* glyph kernels a change touched; diffed on the time
@@ -30,6 +30,7 @@ use std::time::Instant;
 
 use pixelflow_codegen::fnv1a64;
 use pixelflow_graphics::fonts::{Font, GlyphAtlas};
+use pixelflow_ir::ExprArena;
 use pixelflow_pipeline::collapse_bench::compile_as_baked;
 
 /// core-term's font asset (`terminal_app.rs`: `FONT_FILENAME`).
@@ -82,9 +83,10 @@ fn kernels(font: &Font) {
                 continue;
             };
             let coverage = glyph.kernel();
-            let (arena, root) = coverage.parts();
+            let mut arena = ExprArena::new();
+            let root = arena.splice_term(coverage.term());
             let started = Instant::now();
-            let result = compile_as_baked(arena, root, [tile, tile]);
+            let result = compile_as_baked(&arena, root, [tile, tile]);
             let ms = started.elapsed().as_secs_f64() * 1e3;
             let bytes = result.code.as_bytes().len();
             println!(

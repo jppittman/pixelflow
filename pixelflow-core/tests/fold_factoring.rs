@@ -25,7 +25,7 @@
 
 use pixelflow_core::{Kernel, Lattice, Monoid};
 use pixelflow_ir::{ExprArena, ExprId, ExprNode, LatticeShape, OpKind};
-use pixelflow_search::runtime::optimize_runtime_arena;
+use pixelflow_search::runtime::optimize_runtime;
 
 /// Columns of the test lattice — deliberately not a multiple of any lane
 /// count.
@@ -140,9 +140,8 @@ fn reachable(arena: &ExprArena, root: ExprId) -> Vec<ExprId> {
 /// put the fold's own combiner outside it, never `⊗`, so only `FactorFold`
 /// can have produced the shape.
 fn assert_extracts_factored(name: &str, kernel: &Kernel, distributor: OpKind, monoid: Monoid) {
-    let (arena, root) = kernel.parts();
     let shape = LatticeShape::new([WIDTH as u32, HEIGHT as u32]);
-    let optimized = optimize_runtime_arena(arena, root, shape)
+    let optimized = optimize_runtime(kernel.term(), shape)
         .unwrap_or_else(|_| panic!("{name}: the runtime tier declined the kernel"));
     let (arena, root) = (&optimized.0, optimized.1);
     let is_fold = |id: ExprId| matches!(arena.node(id), ExprNode::Reduce { fold, .. } if fold.monoid() == monoid);

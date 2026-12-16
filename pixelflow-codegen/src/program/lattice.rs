@@ -283,7 +283,6 @@ mod tests {
     use super::*;
     use pixelflow_ir::Kernel;
     use pixelflow_ir::arena::{BufferDecl, BufferIdentity, UniformIdentity};
-    use pixelflow_ir::variance::compute_arena_variance;
 
     /// Two uniforms, freshly minted, for `Domain::origin` — no test cares
     /// about their default beyond "some value", so `0.0` throughout.
@@ -353,7 +352,7 @@ mod tests {
         assert!(!reachable_var(&arena, body, 1), "Y is substituted away");
         assert_eq!((t.extent, t.lanes), ([8, 3], 4));
 
-        let v = compute_arena_variance(&arena)[body.0 as usize];
+        let v = pixelflow_ir::variance::table(arena.dag())[arena.at(body)];
         assert_eq!(
             v,
             t.variance(),
@@ -414,12 +413,12 @@ mod tests {
         let root = arena.push_binary(OpKind::Add, row_only, all_three_read);
         let (body, t) = collapse(&mut arena, root, domain([4, 4]), 4);
 
-        let v = compute_arena_variance(&arena);
+        let v = pixelflow_ir::variance::table(arena.dag());
         let ExprNode::Binary(OpKind::Add, row_read, full_read) = arena.node(body) else {
             panic!("the sum survives collapse");
         };
-        assert_eq!(v[row_read.0 as usize], Variance::from_var(t.row.var()));
-        assert_eq!(v[full_read.0 as usize], t.variance());
+        assert_eq!(v[arena.at(row_read)], Variance::from_var(t.row.var()));
+        assert_eq!(v[arena.at(full_read)], t.variance());
     }
 
     /// An exact multiple of the lanes is all full batches: no remainder.

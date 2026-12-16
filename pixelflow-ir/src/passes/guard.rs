@@ -125,7 +125,7 @@ mod tests {
     use super::*;
     use crate::fold::{Binder, Monoid};
     use crate::lit::Lit;
-    use crate::variance::{Variance, compute_arena_variance};
+    use crate::variance::Variance;
     use alloc::vec::Vec;
 
     /// A fresh uniform's leaf in `arena`.
@@ -320,9 +320,9 @@ mod tests {
         let u = uniform(&mut arena, 8.0);
         let fold = counted(Monoid::SUM, &mut arena, Bound::Lit(0), Bound::Value(u));
         let (arena, root) = guard_value_bounds_owned(arena, fold);
-        let variance = compute_arena_variance(&arena);
+        let variance = crate::variance::table(arena.dag());
         let guard = Guard::of(&arena, root);
-        let at = |id: ExprId| variance[id.0 as usize];
+        let at = |id: ExprId| variance[arena.at(id)];
         assert_eq!(at(guard.domain), Variance::CONST);
         assert_eq!(at(guard.runs), Variance::CONST);
         assert_eq!(at(guard.fold), Variance::X, "the body reads X");
@@ -348,9 +348,9 @@ mod tests {
         let guard = Guard::of(&arena, body);
         assert_eq!(guard.fold, inner);
         assert_eq!(readers(&arena, root, inner), 1);
-        let variance = compute_arena_variance(&arena);
+        let variance = crate::variance::table(arena.dag());
         assert_eq!(
-            variance[guard.domain.0 as usize],
+            variance[arena.at(guard.domain)],
             Variance::from_var(outer.var())
         );
     }

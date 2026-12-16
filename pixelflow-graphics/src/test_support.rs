@@ -1,6 +1,15 @@
 //! Helpers that more than one module's tests share.
 
-use pixelflow_ir::{ExprArena, ExprId, ExprNode, OpKind};
+use pixelflow_ir::{ExprArena, ExprId, ExprNode, Kernel, OpKind};
+
+/// The kernel's term in an arena of its own, for the readers that index one
+/// (a dump, a digest, an op census). The kernel stays the value; this is a
+/// copy of what it reaches.
+pub(crate) fn owned_term(kernel: &Kernel) -> (ExprArena, ExprId) {
+    let mut arena = ExprArena::new();
+    let root = arena.splice_term(kernel.term());
+    (arena, root)
+}
 
 /// FNV-1a over every node of `arena` in arena order, then `root`: the
 /// optimized program as a sequence, not as a canonical key. The key is
