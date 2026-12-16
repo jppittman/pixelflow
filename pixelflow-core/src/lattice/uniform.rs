@@ -82,7 +82,7 @@ impl Link {
         }
     }
 
-    fn offset(&self, id: UniformIdentity) -> Result<usize, UnknownUniform> {
+    pub(super) fn offset(&self, id: UniformIdentity) -> Result<usize, UnknownUniform> {
         self.offsets.get(&id).copied().ok_or(UnknownUniform(id))
     }
 }

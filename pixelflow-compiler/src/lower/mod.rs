@@ -12,6 +12,9 @@
 //! parameters, the block's `const`s and nothing of the caller's, which is
 //! what lexical scoping means. A `const` lowers to the value `sema` gave it.
 //! An `if` lowers to [`OpKind::If`], the same node `.select` does.
+//! A record holds terms in declaration order. `.at` applies the same
+//! substitution to each term, and a choice uses one mask across the
+//! corresponding fields. A projection takes the field's existing term.
 //!
 //! **What the IR defines, lowering calls; it restates none of it** (plan
 //! §1.1, B5). The library methods (`fract`, `hypot`, `clamp`) and the
@@ -78,12 +81,12 @@
 //!     /// `kernel_parameters()` order; then the body, children first, helpers inlined (β), consts
 //!     /// folded, each fold one `Reduce`, a `let` one shared node. Err: a coordinate in a helper;
 //!     /// a fold at depth `KERNEL_BINDER_CAPACITY` counting inlined ones.
-//!     fn lower_entry<S: Site>(entry: Callable<'_>, analyzed: &AnalyzedKernel, site: &mut S) -> syn::Result<S::Term>;
+//!     fn lower_entry<S: Site>(entry: Callable<'_>, analyzed: &AnalyzedKernel, site: &mut S) -> syn::Result<Value<S::Term>>;
 //!     /// `lower_entry` at a fresh arena. Err: `lower_entry`'s, and an entry that takes a kernel.
 //!     fn Expansion::lower(entry: Callable<'_>, analyzed: &AnalyzedKernel) -> syn::Result<Lowered>;
 //! }
 //! /// An entry lowered at expansion: its arena and root, its uniform scalars in declaration order.
-//! struct Lowered { pub(crate) arena: ExprArena, pub(crate) root: ExprId, pub(crate) scalars: Vec<Scalar> }
+//! struct Lowered { pub(crate) arena: ExprArena, pub(crate) root: Value<ExprId>, pub(crate) scalars: Vec<Scalar> }
 //! /// The site an entry that takes no kernel parameter is lowered at.
 //! struct Expansion;   // Default; its fields are private
 //! ```
@@ -99,7 +102,7 @@ use syn::Ident;
 pub(crate) use site::Expansion;
 #[cfg(test)]
 pub(crate) use site::Lowered;
-pub(crate) use walk::{lower_entry, lower_with};
+pub(crate) use walk::{Value, lower_entry, lower_with};
 
 /// One bound as lowering knows it: a literal or a term read per call or trip.
 pub(crate) enum FoldBound<T> {
