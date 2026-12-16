@@ -13,6 +13,8 @@
 //! On macOS with the `metal` feature, the runtime's [`RenderTarget`]
 //! implementation can also submit a Metal scene to a BGRA surface.
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+use crate::colors::Rgba;
 use crate::render::Pixel;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::render::cell_grid::{CellGridPackedFrame, CellGridPackedManifold};
@@ -20,9 +22,7 @@ use crate::render::cell_grid::{CellGridPackedFrame, CellGridPackedManifold};
 use crate::render::color::PlatformPixel;
 use crate::render::frame::Frame;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-use crate::render::packed::{PackedFrame, PackedManifold};
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-use crate::scene3d::Rgba;
+use crate::render::packed::{PackedFrame, PackedManifold, Schedule};
 use core::ops::DerefMut;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use pixelflow_core::{CellGridShape, FastMathGuard, IndexRange, PlaneRegion};
@@ -57,7 +57,7 @@ pub use super::contract::SceneProgram;
 
 /// CPU scene compiled for the platform pixel layout.
 pub struct CpuScene<const N: usize> {
-    schedule: super::packed::Schedule<(PackedManifold, pixelflow_core::UniformBlock)>,
+    schedule: Schedule<(PackedManifold, pixelflow_core::UniformBlock)>,
     params: [pixelflow_core::Uniform; N],
 }
 impl SceneLattice for pixelflow_core::Lattice {
@@ -70,13 +70,15 @@ impl SceneLattice for pixelflow_core::Lattice {
     ) -> Result<Self::Program<N>, Box<dyn std::error::Error>> {
         let shifts = packed_shifts_of::<PlatformPixel>("compile_scene");
         let field = super::packed::packed_kernel(color, shifts);
-        let schedule = super::packed::Schedule::compile(
+        let schedule = Schedule::compile(
             &field,
             self.extent,
             &params,
             sampling,
-            |kernel, cache| -> Result<_, Box<dyn std::error::Error>> {
-                let program = PackedManifold::on_lattice(kernel, shifts, self).with_cache(cache);
+            |plan, common| -> Result<_, Box<dyn std::error::Error>> {
+                let (kernel, decisions) = plan.deferred_pixels(self.extent);
+                let cache = decisions.prepare().sharing(common);
+                let program = PackedManifold::on_lattice(&kernel, shifts, self).with_cache(&cache);
                 let block = program.block();
                 Ok((program, block))
             },
@@ -121,7 +123,7 @@ mod metal {
     /// Compiled lattice shared by queued frames, with fixed uniform identities.
     pub struct MetalScene<const N: usize> {
         extent: [u32; 2],
-        schedule: crate::render::packed::Schedule<Arc<Mutex<Program<Surface>>>>,
+        schedule: super::Schedule<Arc<Mutex<Program<Surface>>>>,
         params: [Uniform; N],
     }
     impl super::SceneLattice for pixelflow_core::Lattice<pixelflow_core::Metal> {
@@ -133,16 +135,11 @@ mod metal {
             sampling: Option<impl Into<super::Sampling>>,
         ) -> Result<Self::Program<N>, Box<dyn std::error::Error>> {
             let field = crate::render::packed::surface_kernel(color);
-            let schedule = crate::render::packed::Schedule::compile(
-                &field,
-                self.extent,
-                &params,
-                sampling,
-                |kernel, cache| {
-                    self.compile_surface(&cache.capture(kernel))
+            let schedule =
+                super::Schedule::compile(&field, self.extent, &params, sampling, |plan, cache| {
+                    self.compile_surface(&cache.capture(&plan.pixel_program(self.extent)))
                         .map(|p| Arc::new(Mutex::new(p)))
-                },
-            )?;
+                })?;
             Ok(MetalScene {
                 extent: self.extent,
                 schedule,
@@ -603,7 +600,7 @@ mod tests {
         use pixelflow_core::{Uniform, lattice::materialize::Plan};
         let (x, y) = (Kernel::x(), Kernel::y());
         let shift = Uniform::new(0.);
-        let ink = |v: Kernel| (0..24).fold(v, |p, _| p.sin());
+        let ink = |v: Kernel| Rgba::new((0..24).fold(v, |p, _| p.sin()), 0., 0., 1.);
         let first = ink(x.add(&y));
         let second = ink(x.mul(&y));
         let exact = ink(x.sub(&y));
@@ -611,12 +608,12 @@ mod tests {
         let bounded =
             |v: &Kernel, r: f32| v.sub(&Kernel::constant(r)).abs().lt(&Kernel::constant(r));
         let guard = bounded(&u, 4.).and(&bounded(&y, 8.));
-        let color = |k: Kernel| Rgba::new(k, 0., 0., 1.);
-        let layer = color(first.at(&u, &y))
-            .mix(0.5, &color(second.at(&y, &u)))
-            .select(&guard, &color(exact.at(&u, &y)));
+        let layer = first
+            .at(&u, &y)
+            .mix(0.5, &second.at(&y, &u))
+            .select(&guard, &exact.at(&u, &y));
         let (field, decisions) = Plan::repeated(
-            &crate::render::packed::packed_kernel(&layer, PlatformPixel::packed_shifts().unwrap()),
+            &layer.packed_for::<PlatformPixel>(),
             [32, 32],
             &[shift],
             Automatic {
@@ -659,13 +656,10 @@ mod tests {
             exact.bind([offset]).render(&mut b, 1);
             for (x, y) in a
                 .as_bytes()
-                .as_chunks::<68>()
-                .0
-                .iter()
-                .zip(b.as_bytes().as_chunks::<68>().0.iter())
+                .chunks_exact(68)
+                .zip(b.as_bytes().chunks_exact(68))
             {
-                let valid = (17 - offset as usize) * 4;
-                assert_eq!(&x[..valid], &y[..valid]);
+                assert_eq!(&x[..60], &y[..60]);
             }
         }
     }

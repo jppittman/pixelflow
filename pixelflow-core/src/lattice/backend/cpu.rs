@@ -56,7 +56,7 @@ impl Lattice {
     /// # Panics
     ///
     /// Panics if `kernel` **declares a buffer it carries no data for** (see
-    /// [`Lattice::bake`]'s panics for the distinction) — compile and bind it
+    /// [`Lattice::bake`]'s panics for the distinction) — compile and supply its inputs
     /// yourself, then call
     /// [`Manifold::eval_at`](crate::Manifold::eval_at). Also
     /// panics if compilation fails.
@@ -66,33 +66,6 @@ impl Lattice {
     }
 }
 impl Lattice {
-    // ─────────────────────── collapse ────────────────────────
-
-    /// Tabulate a compiled manifold with its inputs supplied.
-    /// Samples are taken at the index itself on every axis — a plain
-    /// coordinate frame is nowhere to be found.
-    ///
-    /// The X/Y loop nest lives *inside* the emitted code, so the whole domain
-    /// is one call rather than one `extern "C"` call per row or SIMD batch.
-    /// The result is a [`DiscreteManifold`] of `extent[0]` columns and
-    /// `extent[1]` rows — the buffer that IS a manifold, which closes
-    /// `index(collapse(f)) = f`.
-    ///
-    /// An empty domain collapses to an empty buffer without calling anything.
-    #[must_use]
-    pub fn collapse(&self, manifold: &manifold::Manifold) -> DiscreteManifold {
-        let [ex, ey] = self.extent.map(|e| e as usize);
-        let mut buffer = vec![0.0f32; self.len()];
-        if !self.is_empty() {
-            let band = manifold::PlaneRegion::at_index(ex, ey, 0, 0);
-            manifold.collapse_rows(band, &mut buffer, ex);
-        }
-        DiscreteManifold::new(buffer, ex, ey)
-    }
-
-    /// Compile and collapse a closed field at the default uniform values.
-    /// Open fields require explicit snapshots through [`Manifold::with_inputs`].
-    #[must_use]
     fn bake_cpu(&self, kernel: &pixelflow_ir::Kernel) -> DiscreteManifold {
         if self.is_empty() {
             // No samples, so no code: there is no lattice for the JIT to
@@ -115,7 +88,7 @@ impl IndexRange {
     ///
     /// # Panics
     ///
-    /// Panics on empty ranges, compilation failure or missing inputs.
+    /// Panics if the range is empty, or whatever [`Manifold::compile`] panics for.
     ///
     /// **Not public API** (`#[doc(hidden)]`):
     /// [`Lattice::scanline`](crate::Lattice::scanline) is the one caller.

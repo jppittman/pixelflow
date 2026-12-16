@@ -91,7 +91,7 @@ impl<P> Schedule<P> {
         params: &[pixelflow_core::Uniform],
         sampling: Option<impl Into<pixelflow_core::lattice::materialize::Sampling>>,
         compile: impl Fn(
-            &Kernel,
+            &pixelflow_core::lattice::materialize::Plan,
             &pixelflow_core::lattice::manifold::PlaneCache,
         ) -> Result<P, Box<dyn std::error::Error>>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
@@ -105,16 +105,12 @@ impl<P> Schedule<P> {
             (field, Default::default())
         };
         let plan = Plan::discover(field);
-        let build = |plan: &Plan<'_>| {
-            let (kernel, decisions) = plan.deferred_pixels(extent);
-            compile(&kernel, &decisions.prepare().sharing(&cache))
-        };
-        let general = build(&plan)?;
+        let general = compile(&plan, &cache)?;
         let temporal = match plan
             .temporal_field(extent, params)
             .map_err(|e| format!("temporal extraction: {e:?}"))?
         {
-            Some((guard, k)) => Some((guard, build(&Plan::discover(&k))?)),
+            Some((guard, k)) => Some((guard, compile(&Plan::discover(&k), &cache)?)),
             None => None,
         };
         Ok(Self { general, temporal })
@@ -166,7 +162,7 @@ pub(crate) fn pack_scalar(rgba: [f32; 4], shifts: [u32; 4]) -> u32 {
 /// with four channels, whose root is a packed `u32` pixel, so the collapse
 /// loop stores finished pixels directly.
 ///
-/// Compile once per field, pixel format and extent. Capture inputs per frame.
+/// Compile once per field, format and extent. Closed tables remain resident.
 pub struct PackedManifold {
     /// The byte lanes this kernel packs into. A frame stores raw words, so
     /// whoever consumes them must confirm their format agrees.
@@ -185,7 +181,7 @@ impl PackedManifold {
     ///
     /// Panics on shifts that are not a permutation of the four byte lanes
     /// (channels would overlap), on a degenerate extent, or for anything
-    /// [`Manifold::compile`] refuses — too many buffer slots, a buffer
+    /// [`Manifold::compile`] refuses — a table
     /// past exact `f32` indexing, a `Field` width that does not match the
     /// JIT's, or a compile failure.
     #[must_use]
@@ -212,7 +208,11 @@ impl PackedManifold {
     pub(super) fn on_lattice(field: &Kernel, shifts: [u32; 4], lattice: &Lattice) -> Self {
         Self {
             shifts,
-            program: lattice.compile_pixels(field),
+            program: Manifold::compile_pixel_bands(
+                field,
+                lattice.extent,
+                Manifold::DEFAULT_BAND_ROWS,
+            ),
         }
     }
 
@@ -345,6 +345,47 @@ mod tests {
 
     const RGBA: [u32; 4] = [0, 8, 16, 24];
     const BGRA: [u32; 4] = [16, 8, 0, 24];
+
+    #[test]
+    fn static_color_channels_keep_their_own_spatial_factors() {
+        use pixelflow_core::{PlaneRegion, lattice::materialize::Plan};
+        let ink = |axis: Kernel| (0..12).fold(axis, |v, _| v.sin()).abs();
+        let color = Rgba::new(ink(Kernel::y()), ink(Kernel::x()), 0.25, 1.);
+        let size = [960, 540];
+        let lattice = Lattice::new(size);
+        for shifts in [RGBA, BGRA] {
+            let packed = packed_kernel(&color, shifts);
+            let plan = Plan::discover(&packed);
+            let (open, choices) = plan.deferred_pixels(size);
+            let cache = choices.prepare();
+            assert_eq!(cache.samples(), (0, 1500));
+            let closed = plan.pixel_program(size);
+            assert_eq!(
+                closed
+                    .buffer_data()
+                    .map(|(_, data)| data.len())
+                    .sum::<usize>(),
+                1500
+            );
+            let browser = pixelflow_codegen::web::pixels(&closed, size, &[]).unwrap();
+            assert_eq!(browser.tables.len(), 1500 * size_of::<f32>());
+            assert!(browser.wasm().unwrap().starts_with(b"\0asm"));
+            assert!(browser.wgsl().unwrap().contains("@fragment"));
+            let [live, eager, deferred] = [
+                lattice.compile(&packed),
+                lattice.compile(&closed),
+                lattice.compile(&open).with_cache(&cache),
+            ]
+            .map(|program| {
+                let mut pixels = vec![0; 960 * 540];
+                program.collapse_int_rows(PlaneRegion::rows(960, 0, 540), &mut pixels, 960);
+                pixels
+            });
+            assert!(live == eager && live == deferred);
+            assert!(live.iter().all(|word| word >> 24 == 255));
+            assert_eq!(cache.samples(), (1500, 1500));
+        }
+    }
 
     #[test]
     fn color_cube_applies_directly_to_fields() {
@@ -480,7 +521,7 @@ mod tests {
                 [17, 3],
                 &params,
                 None::<crate::render::scene::Reconstruction>,
-                |kernel, _| Ok(kernel.uniforms().len()),
+                |plan, _| Ok(plan.deferred_pixels([17, 3]).0.uniforms().len()),
             )
             .unwrap();
             for offset in [0., 0.25, -0., -1., 0.] {
@@ -514,6 +555,12 @@ mod tests {
             mask.select(&ca[3], &cb[3]),
         );
         let one_if = a.select(&mask, &b);
+        for shifts in [RGBA, BGRA] {
+            assert_eq!(
+                words(&packed_kernel(&one_if.over(&Rgba::clear()), shifts), 9),
+                words(&packed_kernel(&one_if, shifts), 9)
+            );
+        }
 
         for shifts in [RGBA, BGRA] {
             assert_eq!(
@@ -644,7 +691,6 @@ mod tests {
     /// `(colour, shifts, digest)` in [`pinned_colours`] order, each under
     /// `RGBA` then `BGRA`: the selection the production optimizer makes for
     /// these programs.
-    // Re-recorded for demand-aware extraction across cyclic components.
     const SELECTED_PACKED_DIGESTS: [(usize, [u32; 4], u64); 6] = [
         (0, RGBA, 0x1d81_d146_6fb1_7245),
         (0, BGRA, 0x6c1a_f343_6e85_cc43),
@@ -656,7 +702,7 @@ mod tests {
 
     /// A scene whose clock is an argument at its default draws a plausible
     /// picture — frozen at time zero — so nothing downstream can notice it.
-    /// `frame` refuses it instead, and this is the check that keeps the
+    /// `bind` refuses it instead, and this is the check that keeps the
     /// refusal: without it the mistake is invisible to every job we run.
     #[test]
     #[should_panic(expected = "this program has 1 argument(s)")]

@@ -119,11 +119,20 @@ fn axes(a: &ExprArena) -> Vec<Axis> {
     axes
 }
 
-fn domain([x, y]: [Axis; 2], span: [f32; 2], uniform_guards: usize) -> Option<Domain> {
+fn domain(
+    spatial: Spatial,
+    [x, y]: [Axis; 2],
+    span: [f32; 2],
+    uniform_guards: usize,
+) -> Option<Domain> {
     use Axis::*;
-    let pitch = match (x, y) {
-        (Linear(i, d), Linear(j, e)) if i != j => [d, e],
-        (Rotated(i, d, u, s), Rotated(j, e, v, t)) if i != j && u == v && s != t => [d, e],
+    let pitch = match (spatial, x, y) {
+        (Spatial::X, Linear(_, d), _) => [d, 1.],
+        (Spatial::Y, _, Linear(_, d)) => [1., d],
+        (Spatial::XY, Linear(i, d), Linear(j, e)) if i != j => [d, e],
+        (Spatial::XY, Rotated(i, d, u, s), Rotated(j, e, v, t)) if i != j && u == v && s != t => {
+            [d, e]
+        }
         _ => return None,
     };
     const MAX_SIDE: f32 = 16384.;
@@ -169,12 +178,25 @@ pub(super) fn infer(field: &Kernel) -> BTreeMap<Site, Domain> {
     }
     let axes = axes(&a);
     let mut result = BTreeMap::new();
+    let mut dependencies = BTreeMap::new();
     visit(&a, root, &axes, |id, required| {
         let bounds = &required.bounds;
         if let Some(calls) = sites.get(&id) {
             for &(key, [x, y]) in calls {
-                if let (Some(&w), Some(&h)) = (bounds.get(&x), bounds.get(&y))
+                let spans = [x, y].map(|p| bounds.get(&p).copied());
+                if spans == [None, None] {
+                    continue;
+                }
+                let Some(spatial) = *dependencies.entry(key).or_insert_with(|| {
+                    let body =
+                        pixelflow_ir::KernelStore::resolve(key).expect("unresolved local producer");
+                    Spatial::of(body.root().variance())
+                }) else {
+                    continue;
+                };
+                if let [Some(w), Some(h)] = spatial.project(spans, Some(1.))
                     && let Some(d) = domain(
+                        spatial,
                         [x, y].map(|p| axes[p.0 as usize]),
                         [w, h],
                         required.guards.len(),

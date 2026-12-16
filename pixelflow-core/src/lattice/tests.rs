@@ -1,17 +1,10 @@
 use super::*;
-use crate::lattice::manifold::Manifold;
 use pixelflow_ir::Kernel;
 
 /// Lanes in one batch at the tier the JIT selected for this host — the only
 /// width there is, and it is the JIT's, not this crate's.
 fn parallelism() -> usize {
     pixelflow_codegen::jit_vector_bytes() / core::mem::size_of::<f32>()
-}
-
-/// Sample the closed field at a point.
-fn sample_bound(kernel: &Kernel, x: f32, y: f32) -> f32 {
-    let bound = Manifold::compile(kernel, [1, 1]);
-    bound.eval_at(x, y)
 }
 
 // The kernels the tabulation tests bake. Written as `Kernel` arithmetic —
@@ -129,7 +122,7 @@ fn discrete_manifold_round_trip() {
     // Now read the DiscreteManifold back by coordinate — the other half of
     // `index(collapse(f)) = f`. Querying at (2.0, 1.0) returns
     // buffer[1*8 + 2] = 3.0.
-    let got = sample_bound(&discrete.kernel(), 2.0, 1.0);
+    let got = Lattice::eval_at(&discrete.kernel(), 2.0, 1.0);
     assert!((got - 3.0).abs() < 1e-5, "expected 3.0, got {got}");
 }
 
@@ -172,7 +165,7 @@ fn index_of_collapse_is_the_kernel_everywhere() {
     for i in 0..lattice.len() {
         let (x, y) = lattice.coord(i);
         // The left-hand side: the buffer read back at the index.
-        let indexed = sample_bound(&index, x, y);
+        let indexed = Lattice::eval_at(&index, x, y);
         // The right-hand side: the kernel itself, at the same point.
         let direct = Lattice::eval_at(&k, x, y);
         // A sign flip puts the two bit patterns astronomically far apart, so
@@ -225,14 +218,14 @@ fn discrete_manifold_clamp_oob_coords() {
     let read = dm.kernel();
 
     // Negative coords should clamp to 0.
-    let got = sample_bound(&read, -5.0, -5.0);
+    let got = Lattice::eval_at(&read, -5.0, -5.0);
     assert!(
         (got - 10.0).abs() < 1e-5,
         "expected 10.0 (clamped to 0,0), got {got}"
     );
 
     // Coords beyond max should clamp.
-    let got = sample_bound(&read, 100.0, 100.0);
+    let got = Lattice::eval_at(&read, 100.0, 100.0);
     assert!(
         (got - 40.0).abs() < 1e-5,
         "expected 40.0 (clamped to 1,1), got {got}"
@@ -276,11 +269,12 @@ fn frame_zero_dimensions() {
     assert_eq!(discrete.height(), 0);
 }
 
-/// An open input needs a snapshot before any read.
+/// A discrete parameter needs a snapshot before evaluation.
 #[test]
 #[should_panic(expected = "missing discrete arguments")]
-fn baking_with_a_missing_discrete_argument_is_refused() {
-    let dataless = crate::DiscreteParam::new([2, 2]).nearest();
+fn baking_a_kernel_over_bound_memory_names_the_slot_it_cannot_fill() {
+    let id = crate::DiscreteParam::new([2, 2]);
+    let dataless = id.nearest();
     let _refused = Lattice::frame(2, 2).bake(&dataless);
 }
 
@@ -389,7 +383,7 @@ mod bilinear_sampler {
     /// the texture bound. `Lattice::bake` cannot do this, because the
     /// texture is bound memory and `bake` binds none.
     fn sample(s: &BilinearSampler, x: f32, y: f32) -> f32 {
-        sample_bound(&s.kernel(), x, y)
+        Lattice::eval_at(&s.kernel(), x, y)
     }
 
     #[test]
@@ -642,8 +636,8 @@ mod uniforms {
         let k = read(b).add(&read(a).mul(&scale.kernel()));
         let program = Manifold::compile(&k, [4, 1]);
         let bound = program.with_inputs(&[
-            a.snapshot(Arc::new(vec![1.; 4])),
-            b.snapshot(Arc::new(vec![2.; 4])),
+            a.snapshot(Arc::new(vec![1.0; 4])),
+            b.snapshot(Arc::new(vec![2.0; 4])),
         ]);
         let mut out = vec![0.0f32; 4];
         bound.collapse_rows(PlaneRegion::rows(4, 0, 1), &mut out, 4);

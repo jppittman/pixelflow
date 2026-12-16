@@ -13,6 +13,32 @@ use pixelflow_ir::{
     variance,
 };
 
+/// Factor an axis into complete resident blocks using the same quotient
+/// proof as application extraction. A prime extent can require a tail.
+#[must_use]
+pub fn resident_step(length: u32, limit: u32) -> u32 {
+    assert!(length > 0 && limit > 0, "empty tile axis");
+    if length <= limit {
+        return length;
+    }
+    let mut arena = ExprArena::new();
+    let x = arena.push_var(0);
+    for step in (limit.div_ceil(2).max(2)..=limit).rev() {
+        if !length.is_multiple_of(step) {
+            continue;
+        }
+        let scale = arena.push_const(step as f32);
+        let q = arena.push_binary(OpKind::Div, x, scale);
+        let bucket = arena.push_unary(OpKind::Floor, q);
+        if let Some((_, size)) =
+            applications::partition(arena.at(bucket), variance::Variance::X, [length, 1])
+        {
+            return size;
+        }
+    }
+    limit
+}
+
 /// A complete tiling. Invoke the inner program at each tile's global pixel
 /// center origin, supplying the integer tile indices in block order.
 pub struct TilePlan {
@@ -250,31 +276,6 @@ fn flat(term: Term<'_>, extent: [u32; 2]) -> Result<Vec<TilePlan>, super::Optimi
         }
     }
     Ok(plans)
-}
-
-/// Pick a resident tile step for one grid axis.
-#[must_use]
-pub fn resident_step(length: u32, limit: u32) -> u32 {
-    assert!(length > 0 && limit > 0, "empty tile axis");
-    if length <= limit {
-        return length;
-    }
-    let mut arena = ExprArena::new();
-    let x = arena.push_var(0);
-    for step in (limit.div_ceil(2).max(2)..=limit).rev() {
-        if !length.is_multiple_of(step) {
-            continue;
-        }
-        let scale = arena.push_const(step as f32);
-        let q = arena.push_binary(OpKind::Div, x, scale);
-        let bucket = arena.push_unary(OpKind::Floor, q);
-        if let Some((_, size)) =
-            applications::partition(arena.at(bucket), variance::Variance::X, [length, 1])
-        {
-            return size;
-        }
-    }
-    limit
 }
 
 #[cfg(test)]

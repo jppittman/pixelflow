@@ -352,15 +352,72 @@ impl Manifold {
         Self::from_link(kernel, shape, linked, tile)
     }
 
+    /// Default height of a worker claim when no tile wins.
+    pub const DEFAULT_BAND_ROWS: u32 = jit_cache::DEFAULT_BAND_ROWS;
+
+    /// Prepare the shapes a row scheduler will actually submit. The whole
+    /// extent determines tile legality and sample coordinates. Complete
+    /// tiles need no row entry. A final short band has its own traversal.
+    ///
+    /// # Panics
+    /// Panics on an empty extent, zero band height or compilation failure.
+    #[must_use]
+    pub fn compile_pixel_bands(kernel: &Kernel, extent: [u32; 2], rows: u32) -> Self {
+        let [width, height] = extent;
+        assert!(
+            width > 0 && height > 0 && rows > 0,
+            "empty pixel band schedule"
+        );
+        let linked = jit_cache::plan_pixels(kernel, LatticeShape::new(extent))
+            .expect("plan CPU pixel traversal");
+        let band = linked.kernel.as_ref().map_or(rows, |tile| {
+            assert!(
+                (width as usize).is_multiple_of(tile.extent[0]),
+                "tile does not cover row"
+            );
+            tile.extent[1] as u32
+        });
+        let full = (linked.kernel.is_none() && height >= band).then_some([width, band]);
+        let tail = (!height.is_multiple_of(band)).then_some([width, height % band]);
+        let mut program = Self::from_entries(kernel, extent, linked, Vec::new());
+        let codes = Arc::get_mut(&mut program.codes).expect("fresh pixel program");
+        codes.band_rows = band as usize;
+        for region in full.into_iter().chain(tail) {
+            codes.with(LatticeShape::new(region), |_| ());
+        }
+        codes.make_resident();
+        program
+    }
+
     fn from_link(
         kernel: &Kernel,
         shape: LatticeShape,
         linked: jit_cache::Linked,
         tile: Option<Arc<PixelTile>>,
     ) -> Self {
-        let extent = shape.extent();
-        let compiled = alloc::vec![(shape, linked.kernel)];
-        let band_rows = tile.as_ref().map_or(8, |t| t.extent[1]);
+        let pixels = jit_cache::Linked {
+            kernel: tile,
+            buffers: linked.buffers,
+            uniforms: linked.uniforms,
+        };
+        Self::from_entries(
+            kernel,
+            shape.extent(),
+            pixels,
+            alloc::vec![(shape, linked.kernel)],
+        )
+    }
+
+    fn from_entries(
+        kernel: &Kernel,
+        extent: [u32; 2],
+        linked: jit_cache::Linked<Option<Arc<PixelTile>>>,
+        compiled: Vec<(LatticeShape, Arc<CompiledKernel>)>,
+    ) -> Self {
+        let tile = linked.kernel;
+        let band_rows = tile
+            .as_ref()
+            .map_or(jit_cache::DEFAULT_BAND_ROWS as usize, |t| t.extent[1]);
 
         let defaults: Vec<f32> = linked.uniforms.iter().map(|d| d.default).collect();
         let values: HashMap<_, _> = kernel.buffer_data().collect();
@@ -767,7 +824,25 @@ impl Manifold {
 }
 
 impl crate::Lattice {
-    /// Sample a line at its exact period when available.
+    /// Tabulate a compiled field at integer indices on this lattice.
+    /// The returned table owns its samples. An empty domain runs no code.
+    ///
+    /// # Panics
+    /// All discrete parameters must have values before evaluation.
+    #[must_use]
+    pub fn collapse(&self, manifold: &Manifold) -> super::DiscreteManifold {
+        let [w, h] = self.extent.map(|e| e as usize);
+        let mut samples = alloc::vec![0.; self.len()];
+        if !self.is_empty() {
+            manifold.collapse_rows(PlaneRegion::at_index(w, h, 0, 0), &mut samples, w);
+        }
+        super::DiscreteManifold::new(samples, w, h)
+    }
+
+    /// Sample X in physical units with Y fixed at zero. Return an ordinary
+    /// index kernel and its proven whole-sample period, when one exists.
+    /// Small cycles use an immutable table with uniforms fixed at defaults.
+    /// The caller reduces integer origins before constructing each region.
     #[must_use]
     pub fn sample_x(field: &Kernel, rate: core::num::NonZeroU32) -> (Kernel, Option<usize>) {
         const TABLE_BYTES: usize = 4 * 1024 * 1024;
@@ -798,6 +873,39 @@ mod tests {
     /// difference.
     fn coordinate_kernel() -> Kernel {
         Kernel::x().mul(&Kernel::constant(100.0)).add(&Kernel::y())
+    }
+
+    #[test]
+    fn worker_shapes_are_resident_before_the_first_claim() {
+        for (height, expected) in [(3, &[3][..]), (10, &[5][..]), (13, &[5, 3][..])] {
+            let program = Manifold::compile_pixel_bands(&coordinate_kernel(), [17, height], 5);
+            let shapes: Vec<_> = program
+                .codes
+                .resident
+                .iter()
+                .map(|(s, _)| s.extent())
+                .collect();
+            assert_eq!(
+                shapes,
+                expected.iter().map(|&h| [17, h]).collect::<Vec<_>>()
+            );
+            let bound = &program;
+            assert_eq!(bound.extent(), [17, height]);
+            let rows = bound.preferred_band_rows();
+            assert_eq!(rows, 5);
+            for y in (0..height as usize).step_by(rows) {
+                let count = rows.min(height as usize - y);
+                let mut out = [-1.; 5 * 19];
+                bound.collapse_rows(PlaneRegion::rows(17, y, count), &mut out, 19);
+                for (j, row) in out.as_chunks::<19>().0.iter().take(count).enumerate() {
+                    for (x, &v) in row[..17].iter().enumerate() {
+                        assert_eq!(v, (x as f32 + 0.5) * 100. + (y + j) as f32 + 0.5);
+                    }
+                    assert_eq!(&row[17..], &[-1.; 2]);
+                }
+            }
+            assert!(program.codes.compiled.read().unwrap().is_empty());
+        }
     }
 
     #[test]
@@ -878,7 +986,7 @@ mod tests {
                     Kernel::y().div(&Kernel::constant(3.)).floor(),
                 )
                 .add(&delta.kernel());
-            let program = Manifold::compile_pixels(&field, extent);
+            let program = Manifold::compile_pixel_bands(&field, extent, 8);
             assert!(program.codes.resident.is_empty());
             let frame = Lattice::new(extent).compile_pixels(&field);
             assert!(Arc::ptr_eq(
