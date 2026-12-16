@@ -14,6 +14,19 @@ pub struct CompileResult {
     pub code: CompiledKernel,
 }
 
+impl crate::jit_cache::Cpu {
+    pub(crate) fn compile_rows(
+        &self,
+        kernel: &pixelflow_ir::Kernel,
+        shape: LatticeShape,
+        buffers: &[pixelflow_ir::arena::BufferDecl],
+        uniforms: &[pixelflow_ir::arena::UniformDecl],
+    ) -> Result<CompileResult, CompileError> {
+        use crate::backend::Backend;
+        self.compile(kernel, shape, buffers, uniforms)
+    }
+}
+
 pub(crate) fn compile(
     arena: &ExprArena,
     root: ExprId,
