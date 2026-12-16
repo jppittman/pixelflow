@@ -389,6 +389,47 @@ mod tests {
     const BGRA: [u32; 4] = [16, 8, 0, 24];
 
     #[test]
+    fn static_color_channels_keep_their_own_spatial_factors() {
+        use pixelflow_core::{PlaneRegion, lattice::materialize::Plan};
+        let ink = |axis: Kernel| (0..12).fold(axis, |v, _| v.sin()).abs();
+        let color = Rgba::new(ink(Kernel::y()), ink(Kernel::x()), 0.25, 1.);
+        let size = [960, 540];
+        let lattice = Lattice::new(size);
+        for shifts in [RGBA, BGRA] {
+            let packed = packed_kernel(&color, shifts);
+            let plan = Plan::discover(&packed);
+            let (open, choices) = plan.deferred_pixels(size);
+            let cache = choices.prepare();
+            assert_eq!(cache.samples(), (0, 1500));
+            let closed = plan.pixel_program(size);
+            assert_eq!(
+                closed
+                    .buffer_data()
+                    .map(|(_, data)| data.len())
+                    .sum::<usize>(),
+                1500
+            );
+            let browser = pixelflow_codegen::web::pixels(&closed, size, &[]).unwrap();
+            assert_eq!(browser.tables.len(), 1500 * size_of::<f32>());
+            assert!(browser.wasm().unwrap().starts_with(b"\0asm"));
+            assert!(browser.wgsl().unwrap().contains("@fragment"));
+            let [live, eager, deferred] = [
+                lattice.compile(&packed),
+                lattice.compile(&closed),
+                lattice.compile(&open).with_cache(&cache),
+            ]
+            .map(|program| {
+                let mut pixels = vec![0; 960 * 540];
+                program.collapse_int_rows(PlaneRegion::rows(960, 0, 540), &mut pixels, 960);
+                pixels
+            });
+            assert!(live == eager && live == deferred);
+            assert!(live.iter().all(|word| word >> 24 == 255));
+            assert_eq!(cache.samples(), (1500, 1500));
+        }
+    }
+
+    #[test]
     fn color_cube_applies_directly_to_fields() {
         let [r, g, b, a] = leaf(&two_colours()[0]);
         let rgba = ColorCube.at(&r, &g, &b, &a);

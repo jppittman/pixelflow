@@ -3,17 +3,23 @@
 use super::super::materialize::domain::{Reader, readers};
 use super::*;
 use crate::IndexRange;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use pixelflow_search::runtime::tiles::resident_step;
 
 const SIDE: usize = 16;
+
+// Monotone for the lifetime of a plane. STARTED is a scheduling hint,
+// never exclusive ownership. Any reader can finish an abandoned tile.
+const COLD: u8 = 0;
+const STARTED: u8 = 1;
+const READY: u8 = 2;
 
 struct Plane {
     param: DiscreteParam,
     source: Manifold,
     tile: [usize; 2],
     pixels: Vec<AtomicU32>,
-    ready: Vec<AtomicBool>,
+    states: Vec<AtomicU8>,
     count: AtomicUsize,
 }
 
@@ -35,8 +41,8 @@ impl Plane {
             source: Manifold::compile_regions(body, step, shapes),
             tile: [tw, th],
             pixels: (0..w * h).map(|_| AtomicU32::new(0)).collect(),
-            ready: (0..w.div_ceil(tw) * h.div_ceil(th))
-                .map(|_| AtomicBool::new(false))
+            states: (0..w.div_ceil(tw) * h.div_ceil(th))
+                .map(|_| AtomicU8::new(COLD))
                 .collect(),
             count: AtomicUsize::new(0),
         }
@@ -45,7 +51,7 @@ impl Plane {
         self.count.load(Ordering::Acquire) == self.pixels.len()
     }
 
-    fn fill(&self, rect: IndexRange) {
+    fn fill(&self, rect: IndexRange, mut defer: impl FnMut(usize)) {
         let [w, h] = self.param.extent.map(|n| n as usize);
         let [tw, th] = self.tile;
         let rect = rect.intersect(&IndexRange::new(0, 0, w, h));
@@ -55,40 +61,59 @@ impl Plane {
         for row in rect.y0() / th..(rect.y0() + rect.rows()).div_ceil(th) {
             for col in rect.x0() / tw..(rect.x0() + rect.width()).div_ceil(tw) {
                 let index = row * w.div_ceil(tw) + col;
-                let ready = &self.ready[index];
-                if ready.load(Ordering::Acquire) {
+                let state = &self.states[index];
+                if state.load(Ordering::Acquire) == READY {
                     continue;
                 }
-                let (x, y) = (col * tw, row * th);
-                let width = tw.min(w - x);
-                let rows = th.min(h - y);
-                let region = PlaneRegion {
-                    width,
-                    rows,
-                    origin: [x as f32 + PIXEL_CENTER, y as f32 + PIXEL_CENTER],
-                    pixel_row: None,
-                };
-                let mut scratch = [0.; SIDE * SIDE];
-                self.source.collapse_rows(region, &mut scratch, width);
-                if ready.load(Ordering::Acquire) {
-                    continue;
-                }
-                // Concurrent misses evaluate the same closed program at the
-                // same origin. They can repeat identical stores. Even masked
-                // JIT lanes can gather a cold word, so every store is atomic.
-                for dy in 0..rows {
-                    let base = (y + dy) * w + x;
-                    for dx in 0..width {
-                        self.pixels[base + dx]
-                            .store(scratch[dy * width + dx].to_bits(), Ordering::Relaxed);
-                    }
-                }
-                // Publish only after all rows. The count's acquire/release
-                // chain carries every tile's writes to the full-plane shortcut.
-                if !ready.swap(true, Ordering::AcqRel) {
-                    self.count.fetch_add(width * rows, Ordering::AcqRel);
+                match state.compare_exchange(COLD, STARTED, Ordering::Acquire, Ordering::Acquire) {
+                    Ok(_) => self.compute(index),
+                    Err(STARTED) => defer(index),
+                    Err(READY) => {}
+                    Err(_) => unreachable!("invalid tile state"),
                 }
             }
+        }
+    }
+
+    fn finish(&self, index: usize) {
+        if self.states[index].load(Ordering::Acquire) != READY {
+            self.compute(index);
+        }
+    }
+
+    fn compute(&self, index: usize) {
+        let [w, h] = self.param.extent.map(|n| n as usize);
+        let [tw, th] = self.tile;
+        let cols = w.div_ceil(tw);
+        let (col, row) = (index % cols, index / cols);
+        let state = &self.states[index];
+        let (x, y) = (col * tw, row * th);
+        let width = tw.min(w - x);
+        let rows = th.min(h - y);
+        let region = PlaneRegion {
+            width,
+            rows,
+            origin: [x as f32 + PIXEL_CENTER, y as f32 + PIXEL_CENTER],
+            pixel_row: None,
+        };
+        let mut scratch = [0.; SIDE * SIDE];
+        self.source.collapse_rows(region, &mut scratch, width);
+        if state.load(Ordering::Acquire) == READY {
+            return;
+        }
+        // Concurrent misses evaluate the same closed program at the
+        // same origin. They can repeat identical stores. Even masked
+        // JIT lanes can gather a cold word, so every store is atomic.
+        for dy in 0..rows {
+            let base = (y + dy) * w + x;
+            for dx in 0..width {
+                self.pixels[base + dx].store(scratch[dy * width + dx].to_bits(), Ordering::Relaxed);
+            }
+        }
+        // Publish only after all rows. The count's acquire/release
+        // chain carries every tile's writes to the full-plane shortcut.
+        if state.swap(READY, Ordering::AcqRel) != READY {
+            self.count.fetch_add(width * rows, Ordering::AcqRel);
         }
     }
 }
@@ -150,7 +175,7 @@ impl PlaneCache {
         for p in self.0.iter() {
             if linked.buffers().iter().any(|d| p.param.matches(d)) {
                 let [w, h] = p.param.extent.map(|n| n as usize);
-                p.fill(IndexRange::new(0, 0, w, h));
+                p.fill(IndexRange::new(0, 0, w, h), |i| p.finish(i));
                 result = p.param.capture(
                     result,
                     p.pixels
@@ -171,18 +196,46 @@ pub(super) struct Resident {
 
 impl Resident {
     pub(super) fn bases(&self, values: &[f32], region: PlaneRegion) -> *const *const f32 {
-        for input in &self.inputs {
-            let plane = &input.plane;
+        if let Some(first) = self
+            .inputs
+            .iter()
+            .position(|p| !p.plane.full() && p.needed(values))
+        {
+            self.populate(first, values, region);
+        }
+        self.bases.as_ptr().cast()
+    }
+
+    #[inline(never)]
+    fn populate(&self, first: usize, values: &[f32], region: PlaneRegion) {
+        // Continue across planes before rechecking overlapping requests.
+        // A full batch drains in encounter order so the oldest tile gets
+        // checked first. No allocation, waiting or repeated projection.
+        const BATCH: usize = 64;
+        let mut pending = [None; BATCH];
+        let mut len = 0;
+        for input in &self.inputs[first..] {
+            let plane = input.plane.as_ref();
             if plane.full() || !input.needed(values) {
                 continue;
             }
             let extent = plane.param.extent.map(|n| n as usize);
-            input
-                .reader
-                .window
-                .visit(region, values, extent, |rect| plane.fill(rect));
+            input.reader.window.visit(region, values, extent, |rect| {
+                plane.fill(rect, |index| {
+                    pending[len] = Some((plane, index));
+                    len += 1;
+                    if len == BATCH {
+                        for (p, i) in pending.iter().flatten() {
+                            p.finish(*i);
+                        }
+                        len = 0;
+                    }
+                });
+            });
         }
-        self.bases.as_ptr().cast()
+        for (p, i) in pending[..len].iter().flatten() {
+            p.finish(*i);
+        }
     }
 }
 
@@ -228,6 +281,42 @@ impl Manifold {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn abandoned_starts_finish_in_bounded_batches_including_the_tail() {
+        // Simulate every other producer being descheduled after announcing
+        // work. This region needs more than one batch and includes short edges.
+        let grid = [137, 139];
+        let p = DiscreteParam::new(grid);
+        let cache = PlaneCache::new(&[(p, Kernel::x().add(&Kernel::y()), grid)]);
+        for tile in &cache.0[0].states {
+            tile.store(STARTED, Ordering::Relaxed);
+        }
+        let program = Manifold::compile(&p.nearest(), grid).with_cache(&cache);
+        let mut out = alloc::vec![0.; 137 * 139];
+        program.collapse_rows(PlaneRegion::rows(137, 0, 139), &mut out, 137);
+        assert_eq!(cache.samples(), (out.len(), out.len()));
+        for (i, &value) in out.iter().enumerate() {
+            assert_eq!(value, (i % 137 + i / 137 + 1) as f32);
+        }
+    }
+
+    #[test]
+    fn a_busy_tile_leaves_other_tiles_available() {
+        let grid = [32, 16];
+        let plane = Plane::new(DiscreteParam::new(grid), &Kernel::x(), grid);
+        plane.states[0].store(STARTED, Ordering::Relaxed);
+        let mut deferred = None;
+        plane.fill(IndexRange::new(0, 0, 32, 16), |i| {
+            assert!(deferred.replace(i).is_none());
+        });
+        assert_eq!(deferred, Some(0));
+        assert_eq!(plane.states[1].load(Ordering::Acquire), READY);
+        assert_eq!(plane.count.load(Ordering::Acquire), 256);
+        plane.finish(0);
+        plane.finish(0);
+        assert!(plane.full());
+    }
 
     #[test]
     fn overlapping_workers_publish_one_copy_of_each_tail_tile() {

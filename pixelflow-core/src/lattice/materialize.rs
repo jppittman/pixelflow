@@ -1,18 +1,27 @@
 //! Discover reusable expressions on the final grid and on local sampling grids.
 use alloc::{vec, vec::Vec};
-use pixelflow_ir::{ExprArena, ExprData, ExprId, ExprNode, Kernel, OpKind};
+use pixelflow_ir::{ExprArena, ExprData, ExprId, ExprNode, Kernel, OpKind, Variance};
 
-/// A static two-dimensional expression read by the frame program.
+/// A static spatial expression read by the frame program.
 #[derive(Debug)]
 pub struct Candidate {
     /// Node in the linked arena.
     id: ExprId,
+    spatial: Variance,
     /// Outermost operation.
     pub op: OpKind,
     /// Distinct work up to other independently cacheable frontier nodes.
     pub cost: usize,
     /// Incoming operand edges in the shared graph.
     pub readers: usize,
+}
+
+impl Candidate {
+    /// Number of samples along each axis of the producer, before tiling.
+    #[must_use]
+    pub fn grid(&self, extent: [u32; 2]) -> [u32; 2] {
+        self.spatial.project_coordinates(extent, 1)
+    }
 }
 
 /// A binding equality required by a temporal alternative. Keep the exact
@@ -192,22 +201,6 @@ impl<'a> Plan<'a> {
         };
         let mut planes = BTreeMap::new();
         let chosen = repeated(field.term(), extent, |key, a, args| {
-            let (grid, span, frames) = match sampling {
-                Sampling::Fixed(r) => (r.grid, r.grid.map(|n| n as f32), r.frames.get()),
-                Sampling::Inferred(r) => {
-                    let d = domains.get(&(key, args.map(|p| a.term(p).key())))?;
-                    // Prior for a distinct frame-wide predicate, until measured
-                    // pose frequencies are available. Shared readers retain
-                    // only guards required by every path to this application.
-                    let frames = r.frames.get() >> d.uniform_guards.min(31);
-                    (d.grid, d.span, frames)
-                }
-            };
-            let [w, h] = grid.map(|n| n as usize);
-            assert!(w > 0 && h > 0, "empty sampling domain");
-            if frames <= 1 {
-                return None;
-            }
             let local = KernelStore::resolve(key)
                 .expect("unresolved application")
                 .linked();
@@ -216,28 +209,54 @@ impl<'a> Plan<'a> {
                     .buffers()
                     .iter()
                     .any(|b| !field.buffer_data().any(|(id, _)| id == b.id))
-                || !args.iter().any(|&arg| {
-                    a.at(arg).descendants().any(|n| match *n {
-                        ExprData::Uniform(id) => {
-                            varying.iter().any(|u| u.decl() == *a.uniform_decl(id))
-                        }
-                        _ => false,
-                    })
-                })
             {
                 return None;
             }
             let mut body = ExprArena::new();
             let r = body.splice_term(local.term());
             let v = pixelflow_ir::variance::table(body.dag())[body.at(r)];
-            if !v.depends_on_x()
-                || !v.depends_on_y()
-                || v.depends_on_binder()
+            if !matches!(v, Variance::X | Variance::Y | Variance::COORDS) {
+                return None;
+            }
+            let used = v.project_coordinates(args.map(Some), None);
+            let moves = used.into_iter().flatten().any(|arg| {
+                a.at(arg).descendants().any(|n| match *n {
+                    ExprData::Uniform(id) => {
+                        varying.iter().any(|u| u.decl() == *a.uniform_decl(id))
+                    }
+                    _ => false,
+                })
+            });
+            if !moves
                 || !continuous(&body, r)
                 || body
                     .nodes()
                     .any(|(_, n)| matches!(n, ExprNode::Param(_) | ExprNode::Placeholder(_)))
             {
+                return None;
+            }
+            let [w, h] = extent;
+            let area = u128::from(w) * u128::from(h);
+            let (grid, span, frames, demanded) = match sampling {
+                Sampling::Fixed(r) => {
+                    assert!(!r.grid.contains(&0), "empty sampling domain");
+                    let grid = v.project_coordinates(r.grid, 1);
+                    (grid, grid.map(|n| n as f32), r.frames.get(), area)
+                }
+                Sampling::Inferred(policy) => {
+                    let site = domains.get(&(key, args.map(|p| a.term(p).key())))?;
+                    let d = site.domain(v)?;
+                    // Each distinct shared guard halves the expected active frames.
+                    let frames = policy.frames.get() >> d.uniform_guards.min(31);
+                    (
+                        d.grid,
+                        d.span,
+                        frames,
+                        area.min(u128::from(d.grid[0]) * u128::from(d.grid[1])),
+                    )
+                }
+            };
+            if frames <= 1 {
                 return None;
             }
             let cost: usize = body
@@ -246,12 +265,7 @@ impl<'a> Plan<'a> {
                 .sum();
             // The extractor prices opaque calls across the drawable. Normalize
             // one setup charge over the pixels that can actually use this grid.
-            let area = u128::from(extent[0]) * u128::from(extent[1]);
-            let samples = (w * h) as u128;
-            let demanded = match sampling {
-                Sampling::Fixed(_) => area,
-                Sampling::Inferred(_) => area.min(samples),
-            };
+            let samples = u128::from(grid[0]) * u128::from(grid[1]);
             const WRITE_COST: u128 = 1;
             let setup = ((cost as u128 + WRITE_COST) * samples * area)
                 .div_ceil(u128::from(frames) * demanded);
@@ -273,13 +287,14 @@ impl<'a> Plan<'a> {
                     (DiscreteParam::new(grid), body, grid)
                 });
             let half = Kernel::constant(0.5);
-            let read = param
-                .bilinear()
-                .at(
+            let [x, y] = v.project_coordinates(
+                [
                     scaled(0, scale(0)).sub(&half),
                     scaled(1, scale(1)).sub(&half),
-                )
-                .linked();
+                ],
+                Kernel::constant(0.),
+            );
+            let read = param.bilinear().at(x, y).linked();
             Some(Bake { read, setup })
         })?;
         let mut decisions = Decisions {
@@ -339,7 +354,12 @@ impl<'a> Plan<'a> {
             dynamic[id.0 as usize] = varying;
             for c in arena.children(id) {
                 readers[c.0 as usize] += 1;
-                boundary[c.0 as usize] |= varying;
+                // A scalar can vary less than its consumer. Its last real
+                // value before integer conversion is also a possible cut.
+                // A branch alone does not create a new dependency.
+                boundary[c.0 as usize] |= varying
+                    || spatial[arena.at(c)] != spatial[arena.at(id)]
+                    || matches!(node, ExprNode::Unary(OpKind::TruncToInt, _));
             }
         }
         let mut candidates = Vec::new();
@@ -349,9 +369,7 @@ impl<'a> Plan<'a> {
             let v = spatial[arena.at(id)];
             if dynamic[i]
                 || !boundary[i]
-                || v.depends_on_binder()
-                || !v.depends_on_x()
-                || !v.depends_on_y()
+                || !matches!(v, Variance::X | Variance::Y | Variance::COORDS)
             {
                 continue;
             }
@@ -371,6 +389,7 @@ impl<'a> Plan<'a> {
             }
             candidates.push(Candidate {
                 id,
+                spatial: v,
                 op,
                 cost,
                 readers: readers[i],
@@ -412,7 +431,8 @@ impl Plan<'_> {
         let mut count = 0;
         let mut cuts = Vec::new();
         for c in &self.candidates {
-            if c.cost <= price || area > EXACT_INDICES {
+            let [cols, rows] = c.grid([w, h]);
+            if c.cost <= price || u64::from(cols) * u64::from(rows) > EXACT_INDICES {
                 break;
             }
             cuts.push(c.id);
@@ -561,11 +581,16 @@ impl Plan<'_> {
         }
         let mut replacements = Vec::new();
         for candidate in chosen {
-            let param = super::manifold::DiscreteParam::new(extent);
+            let grid = candidate.grid(extent);
+            let param = super::manifold::DiscreteParam::new(grid);
             let body = self.fragment(candidate);
             decisions.planes.push(body.term().key());
-            decisions.recipes.push((param, body, extent));
-            replacements.push((candidate.id, out.splice_term(param.nearest().term())));
+            decisions.recipes.push((param, body, grid));
+            let [x, y] = candidate
+                .spatial
+                .project_coordinates([Kernel::x(), Kernel::y()], Kernel::constant(0.));
+            let read = param.nearest().at(x, y).linked();
+            replacements.push((candidate.id, out.splice_term(read.term())));
         }
         self.keep_applications(&mut out, &mut replacements);
         let root = out.splice_replacing(&self.arena, self.root, &replacements);
@@ -620,6 +645,151 @@ mod tests {
 
     fn expensive(input: Kernel) -> Kernel {
         (0..12).fold(input, |v, _| v.sin())
+    }
+
+    #[test]
+    fn static_fields_reserve_only_their_spatial_factors() {
+        let size = [960, 540];
+        let t = Uniform::new(0.);
+        let alpha = Kernel::constant(1.);
+        let y = expensive(Kernel::y());
+        let x = expensive(Kernel::x());
+        for (field, n) in [
+            (alpha.clone(), 0),
+            (Kernel::y().mul(&Kernel::constant(0.01)), 0),
+            (expensive(Kernel::y().add(&t.kernel())), 0),
+            (y.clone(), 540),
+            (x.clone(), 960),
+            (y.add(&x), 1500),
+            (expensive(Kernel::y().add(&Kernel::x())), 960 * 540),
+        ] {
+            let plan = Plan::discover(&field);
+            let (_, choices) = plan.deferred_pixels(size);
+            assert_eq!(choices.prepare().samples(), (0, n));
+            assert_eq!(
+                plan.pixel_program(size)
+                    .buffer_data()
+                    .map(|(_, v)| v.len())
+                    .sum::<usize>(),
+                n
+            );
+        }
+        assert_eq!(Plan::discover(&y).selected([8192; 2]).len(), 1);
+    }
+
+    #[test]
+    fn projected_reads_preserve_mixed_axes_tails_and_frame_inputs() {
+        let t = Uniform::new(0.);
+        let x = Kernel::x();
+        let y = Kernel::y();
+        let a = expensive(x.clone());
+        let b = expensive(y.clone());
+        let c = expensive(x.mul(&Kernel::constant(0.01)));
+        let d = expensive(x.mul(&y));
+        let f = a
+            .mul(&t.kernel())
+            .add(&b.mul(&t.kernel()))
+            .add(&c.mul(&t.kernel()))
+            .add(&d);
+        let size = [37, 43];
+        let plan = Plan::discover(&f);
+        let (open, choices) = plan.deferred_pixels(size);
+        let cache = choices.prepare();
+        let expected = 37 * 2 + 43 + 37 * 43;
+        assert_eq!(cache.samples(), (0, expected));
+        let eager = plan.pixel_program(size);
+        let lattice = Lattice::new(size);
+        let programs = [
+            lattice.compile(&f),
+            lattice.compile(&eager),
+            lattice.compile(&open).with_cache(&cache),
+        ];
+        for value in [0., 1.25, -2.] {
+            let [reference, baked, deferred] = programs.each_ref().map(|program| {
+                let mut block = program.block();
+                block.set(t, value).unwrap();
+                let mut out = vec![0.; 37 * 43];
+                program.with_uniforms(&block).collapse_rows(
+                    PlaneRegion::rows(37, 0, 43),
+                    &mut out,
+                    37,
+                );
+                out
+            });
+            for (a, (b, c)) in reference.into_iter().zip(baked.into_iter().zip(deferred)) {
+                assert!(
+                    (a - b).abs() < 1e-5 && (a - c).abs() < 1e-5,
+                    "{a} vs {b} and {c}"
+                );
+            }
+            assert_eq!(cache.samples(), (expected, expected));
+        }
+    }
+
+    #[test]
+    fn only_motion_in_a_used_argument_justifies_local_reconstruction() {
+        let t = Uniform::new(0.);
+        let size = [64, 32];
+        let samples = |f: Kernel| {
+            let contract = Reconstruction {
+                grid: size,
+                frames: 120.try_into().unwrap(),
+            };
+            let (_, choices) = Plan::repeated(&f, size, &[t], contract).unwrap();
+            choices.prepare().samples()
+        };
+        let x = Kernel::x();
+        let y = Kernel::y();
+        let u = x.add(&t.kernel());
+        let v = y.add(&t.kernel());
+        let row = expensive(x.clone());
+        let column = expensive(y.clone());
+        assert_eq!(samples(row.at(&u, &y)), (0, 64));
+        assert_eq!(samples(column.at(&x, &v)), (0, 32));
+        assert_eq!(samples(row.at(&x, &v)), (0, 0));
+        assert_eq!(samples(column.at(&u, &y)), (0, 0));
+    }
+
+    #[test]
+    fn moving_line_needs_only_its_used_axis_bounded() {
+        let t = Uniform::new(0.);
+        let y = Kernel::y().add(&t.kernel());
+        let art = expensive(Kernel::y());
+        let mask = y
+            .sub(&Kernel::constant(16.))
+            .abs()
+            .lt(&Kernel::constant(16.));
+        let moving = art.at(Kernel::x(), &y);
+        let field = mask.select(&moving, 0.);
+        let frames = 120.try_into().unwrap();
+        let size = [64, 32];
+        let (open, decisions) = Plan::repeated(&field, size, &[t], Automatic { frames }).unwrap();
+        let cache = decisions.prepare();
+        assert_eq!(cache.samples(), (0, 32));
+        assert_eq!(
+            Plan::repeated(&moving, size, &[t], Automatic { frames })
+                .unwrap()
+                .1
+                .planes
+                .len(),
+            0
+        );
+        let lattice = Lattice::new(size);
+        let programs = [
+            lattice.compile(&field),
+            lattice.compile(&open).with_cache(&cache),
+        ];
+        for v in [0., 4., -2.] {
+            let [a, b] = programs.each_ref().map(|p| {
+                let mut args = p.block();
+                args.set(t, v).unwrap();
+                let mut out = vec![0.; 64 * 32];
+                p.with_uniforms(&args)
+                    .collapse_rows(PlaneRegion::rows(64, 0, 32), &mut out, 64);
+                out
+            });
+            assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5));
+        }
     }
 
     #[test]

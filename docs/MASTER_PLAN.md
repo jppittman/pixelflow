@@ -448,17 +448,36 @@ bits. Both programs use the same [planner](../pixelflow-core/src/lattice/materia
 for exact pixel-center cuts. It prices distinct work removed from the
 residual graph against table reads.
 
+[Variance](../pixelflow-ir/src/variance.rs) determines the spatial
+projection independently of the choice to store a value. If a coordinate
+is absent, changing it leaves the result unchanged. Use one sample on
+that axis in the producer and coordinate zero in its reader. The same
+projection removes unused argument dependencies during application
+pricing. This is the [factorization law](DENOTATION.md#7-variance-is-factorization-the-schedule-is-a-factorization-of-the-domain).
+
+A constant needs no plane. An expensive static `f(x) + g(y)` can use
+`W + H` samples. A changing binding still rules out persistent storage
+unless specialization fixes it. The exact planner ranks cuts in the
+linked DAG. Filtered local calls compete with exact alternatives in
+extraction. Both eager capture and deferred evaluation use those same
+producer recipes.
+
 For moving local coordinates, `compile_scene_with` accepts a reconstruction
 contract. Name every varying uniform and supply a reuse horizon. Other uniforms
 may be captured at their defaults. Permit bilinear reconstruction on a fixed
-grid or let `Automatic` infer bounded demand and spacing per site. Search
+grid or let `Automatic` infer bounded demand and spacing per site.
+Only arguments the body uses need bounds and proven spacing. Search
 prices sampled and exact implementations before coordinate substitution.
 
 The [plane cache](../pixelflow-core/src/lattice/manifold/cache.rs) retains
 selected producers. A CPU worker projects its region into each needed plane.
 Workers evaluate footprints in private stack scratch. Unknown footprints
-and projections exceeding 2048 nodes require all samples. Workers can
-compute the same missing tile concurrently. They store identical bits in
+and projections exceeding 2048 nodes require all samples. A tile moves
+from cold to started to ready. A worker encountering a started tile tries
+other requested tiles first. It rechecks up to 64 deferred requests at a
+time on the stack and completes any still missing before consuming them.
+No reader waits for the worker that started a tile. Concurrent workers
+can therefore compute the same tile. They store identical bits in
 aligned atomic words and publish readiness after the final row. Only the
 first publication increments the resident sample count. An acquire of the
 ready flag or completed count makes the requested samples visible.
