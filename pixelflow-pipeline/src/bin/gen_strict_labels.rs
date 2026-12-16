@@ -346,8 +346,7 @@ fn mint_split(
 
         let mut egraph = Saturation::over(RuleSet::new(all_rules()));
         let root_class = pixelflow_search::egraph::insert(
-            arena,
-            *root,
+            arena.term(*root),
             &mut egraph,
             pixelflow_search::egraph::Vocabulary::Templates,
         )

@@ -2,7 +2,7 @@
 //! their lexical context. Unknown geometry leaves the exact alternatives.
 use super::*;
 use alloc::collections::BTreeMap;
-use pixelflow_ir::KernelKey;
+use pixelflow_ir::{KernelKey, SideTable};
 
 type Bounds = BTreeMap<ExprId, f32>;
 type Site = (KernelKey, [KernelKey; 2]);
@@ -14,8 +14,8 @@ pub(super) struct Domain {
     pub uniform_guards: usize,
 }
 
-fn literal(a: &ExprArena, id: ExprId) -> Option<f32> {
-    let ExprNode::Const(v) = a.node(id) else {
+fn literal(n: Node<'_, ExprData>) -> Option<f32> {
+    let ExprData::Const(v) = *n else {
         return None;
     };
     v.real()
@@ -23,23 +23,23 @@ fn literal(a: &ExprArena, id: ExprId) -> Option<f32> {
 
 // Recognize the open interval (0, 2r). Never infer a crop from one
 // consumer if another can demand the same expression outside that crop.
-fn restrict(a: &ExprArena, id: ExprId, demand: &mut Demand) {
-    match a.node(id) {
-        ExprNode::Binary(OpKind::BitAnd, l, r) => {
+fn restrict(a: &ExprArena, n: Node<'_, ExprData>, demand: &mut Demand) {
+    match (*n, &*n.kids()) {
+        (ExprData::Op(OpKind::BitAnd), &[l, r]) => {
             restrict(a, l, demand);
             restrict(a, r, demand);
         }
-        ExprNode::Binary(OpKind::Lt, lhs, radius) => {
-            if let ExprNode::Unary(OpKind::Abs, d) = a.node(lhs)
-                && let Some(r) = literal(a, radius)
+        (ExprData::Op(OpKind::Lt), &[lhs, radius]) => {
+            if let (ExprData::Op(OpKind::Abs), &[d]) = (*lhs, &*lhs.kids())
+                && let Some(r) = literal(radius)
                 && r > 0.
                 && r.is_finite()
             {
-                demand.bands.insert(d, r);
-                if let ExprNode::Binary(OpKind::Sub, x, center) = a.node(d)
-                    && literal(a, center) == Some(r)
+                demand.bands.insert(a.id_of(d), r);
+                if let (ExprData::Op(OpKind::Sub), &[x, center]) = (*d, &*d.kids())
+                    && literal(center) == Some(r)
                 {
-                    demand.bounds.insert(x, 2. * r);
+                    demand.bounds.insert(a.id_of(x), 2. * r);
                 }
             }
         }
@@ -68,22 +68,22 @@ impl Axis {
 
 // Constant translations and uniform rotations preserve spacing. The
 // products must be the two orthogonal components of the same rotation.
-fn axes(a: &ExprArena) -> Vec<Axis> {
+fn axes(a: &ExprArena) -> SideTable<Axis> {
     use Axis::*;
     use OpKind::{Add, Cos, Div, Mul, Sin, Sub};
     let variance = pixelflow_ir::variance::table(a.dag());
-    let mut axes = vec![Unknown; a.len()];
-    for (id, node) in a.nodes() {
-        let v = variance[a.at(id)];
-        let get = |i: ExprId| axes[i.0 as usize];
+    let mut axes = a.dag().side_table(Unknown);
+    for node in a.dag().iter() {
+        let v = variance[node];
+        let get = |n: Node<'_, ExprData>| axes[n];
         let axis = if v.depends_on_binder() {
             Unknown
         } else if !v.depends_on_x() && !v.depends_on_y() {
             Flat
         } else {
-            match node {
-                ExprNode::Var(i @ 0..=1) => Linear(i, 1.),
-                ExprNode::Binary(op @ (Add | Sub), l, r) => match (get(l), get(r)) {
+            match (*node, &*node.kids()) {
+                (ExprData::Var(i @ 0..=1), _) => Linear(i, 1.),
+                (ExprData::Op(op @ (Add | Sub)), &[l, r]) => match (get(l), get(r)) {
                     (x, Flat) => x,
                     (Flat, x) if op == Add => x,
                     (Product(i, d, Cos, u), Product(j, e, Sin, v))
@@ -93,54 +93,70 @@ fn axes(a: &ExprArena) -> Vec<Axis> {
                     }
                     _ => Unknown,
                 },
-                ExprNode::Binary(Div, l, r) => {
-                    literal(a, r).map_or(Unknown, |n| get(l).scale(1. / n))
+                (ExprData::Op(Div), &[l, r]) => {
+                    literal(r).map_or(Unknown, |n| get(l).scale(1. / n))
                 }
-                ExprNode::Binary(Mul, l, r) => {
+                (ExprData::Op(Mul), &[l, r]) => {
                     let (x, k) = if matches!(get(l), Flat) {
                         (get(r), l)
                     } else {
                         (get(l), r)
                     };
-                    match (x, a.node(k)) {
-                        (Linear(i, d), ExprNode::Unary(op @ (Cos | Sin), u))
+                    match (x, *k, &*k.kids()) {
+                        (Linear(i, d), ExprData::Op(op @ (Cos | Sin)), &[u])
                             if matches!(get(u), Flat) =>
                         {
-                            Product(i, d, op, u)
+                            Product(i, d, op, a.id_of(u))
                         }
-                        _ => literal(a, k).map_or(Unknown, |n| x.scale(n)),
+                        _ => literal(k).map_or(Unknown, |n| x.scale(n)),
                     }
                 }
                 _ => Unknown,
             }
         };
-        axes[id.0 as usize] = axis;
+        axes[node] = axis;
     }
     axes
 }
 
-fn domain([x, y]: [Axis; 2], span: [f32; 2], uniform_guards: usize) -> Option<Domain> {
-    use Axis::*;
-    let pitch = match (x, y) {
-        (Linear(i, d), Linear(j, e)) if i != j => [d, e],
-        (Rotated(i, d, u, s), Rotated(j, e, v, t)) if i != j && u == v && s != t => [d, e],
-        _ => return None,
-    };
-    const MAX_SIDE: f32 = 16384.;
-    const MAX_SAMPLES: u32 = 1 << 24;
-    let mut grid = [0; 2];
-    for i in 0..2 {
-        let n = (span[i] / pitch[i].abs()).ceil();
-        if !(1.0..=MAX_SIDE).contains(&n) {
+/// Evidence at a call site, before the callee projects its arguments.
+/// A missing bound matters only if that formal coordinate is used.
+pub(super) struct Footprint {
+    arguments: [Axis; 2],
+    bounds: [Option<f32>; 2],
+    uniform_guards: usize,
+}
+
+impl Footprint {
+    pub(super) fn domain(&self, deps: Variance) -> Option<Domain> {
+        use Axis::*;
+        let [Some(w), Some(h)] = deps.project_coordinates(self.bounds, Some(1.)) else {
             return None;
+        };
+        let span = [w, h];
+        let pitch = match deps.project_coordinates(self.arguments, Flat) {
+            [Linear(_, d), Flat] if deps == Variance::X => [d, 1.],
+            [Flat, Linear(_, d)] if deps == Variance::Y => [1., d],
+            [Linear(i, d), Linear(j, e)] if i != j => [d, e],
+            [Rotated(i, d, u, s), Rotated(j, e, v, t)] if i != j && u == v && s != t => [d, e],
+            _ => return None,
+        };
+        const MAX_SIDE: f32 = 16384.;
+        const MAX_SAMPLES: u32 = 1 << 24;
+        let mut grid = [0; 2];
+        for i in 0..2 {
+            let n = (span[i] / pitch[i].abs()).ceil();
+            if !(1.0..=MAX_SIDE).contains(&n) {
+                return None;
+            }
+            grid[i] = n as u32;
         }
-        grid[i] = n as u32;
+        (grid[0] * grid[1] <= MAX_SAMPLES).then_some(Domain {
+            grid,
+            span,
+            uniform_guards: self.uniform_guards,
+        })
     }
-    (grid[0] * grid[1] <= MAX_SAMPLES).then_some(Domain {
-        grid,
-        span,
-        uniform_guards,
-    })
 }
 
 #[derive(Clone, Default)]
@@ -150,7 +166,7 @@ struct Demand {
     guards: BTreeMap<ExprId, bool>,
 }
 
-pub(super) fn infer(field: &Kernel) -> BTreeMap<Site, Domain> {
+pub(super) fn infer(field: &Kernel) -> BTreeMap<Site, Footprint> {
     let mut a = ExprArena::new();
     use pixelflow_ir::passes::{expand_refs, open_calls};
     let mut root = a.splice_term(field.term());
@@ -173,14 +189,17 @@ pub(super) fn infer(field: &Kernel) -> BTreeMap<Site, Domain> {
         let bounds = &required.bounds;
         if let Some(calls) = sites.get(&id) {
             for &(key, [x, y]) in calls {
-                if let (Some(&w), Some(&h)) = (bounds.get(&x), bounds.get(&y))
-                    && let Some(d) = domain(
-                        [x, y].map(|p| axes[p.0 as usize]),
-                        [w, h],
-                        required.guards.len(),
-                    )
-                {
-                    result.insert((key, [x, y].map(|p| a.term(p).key())), d);
+                let args = [x, y];
+                let bounds = args.map(|p| bounds.get(&p).copied());
+                if bounds.iter().any(Option::is_some) {
+                    result.insert(
+                        (key, args.map(|p| a.term(p).key())),
+                        Footprint {
+                            arguments: args.map(|p| axes[a.at(p)]),
+                            bounds,
+                            uniform_guards: required.guards.len(),
+                        },
+                    );
                 }
             }
         }
@@ -188,29 +207,36 @@ pub(super) fn infer(field: &Kernel) -> BTreeMap<Site, Domain> {
     result
 }
 
-fn visit(a: &ExprArena, root: ExprId, axes: &[Axis], mut inspect: impl FnMut(ExprId, &Demand)) {
-    let mut demand = vec![None; a.len()];
-    demand[root.0 as usize] = Some(Demand::default());
-    for (id, node) in a.nodes().rev() {
-        let Some(required) = demand[id.0 as usize].take() else {
+fn visit(
+    a: &ExprArena,
+    root: ExprId,
+    axes: &SideTable<Axis>,
+    mut inspect: impl FnMut(ExprId, &Demand),
+) {
+    let mut demand = a.dag().side_table(None::<Demand>);
+    demand[a.at(root)] = Some(Demand::default());
+    for node in a.dag().iter().rev() {
+        let Some(required) = demand[node].take() else {
             continue;
         };
-        inspect(id, &required);
-        for (i, child) in a.children(id).enumerate() {
+        inspect(a.id_of(node), &required);
+        let guard = match (*node, &*node.kids()) {
+            (ExprData::Op(OpKind::If), &[guard, _, _]) => Some(guard),
+            _ => None,
+        };
+        for (i, child) in node.children().enumerate() {
             let mut incoming = required.clone();
             if i != 0
-                && let ExprNode::Ternary(OpKind::If, guard, _, _) = node
+                && let Some(guard) = guard
             {
                 if i == 1 {
                     restrict(a, guard, &mut incoming);
                 }
-                if matches!(axes[guard.0 as usize], Axis::Flat)
-                    && !matches!(a.node(guard), ExprNode::Const(_))
-                {
-                    incoming.guards.insert(guard, i == 1);
+                if matches!(axes[guard], Axis::Flat) && !matches!(*guard, ExprData::Const(_)) {
+                    incoming.guards.insert(a.id_of(guard), i == 1);
                 }
             }
-            let slot = &mut demand[child.0 as usize];
+            let slot = &mut demand[child];
             if let Some(previous) = slot {
                 previous
                     .bands
@@ -255,7 +281,7 @@ pub(crate) fn readers(
     let root = a.splice_term(kernel.linked().term());
     let mut result = BTreeMap::new();
     visit(&a, root, &axes(&a), |id, d| {
-        let ExprNode::Buffer(b) = a.node(id) else {
+        let ExprData::Buffer(b) = *a.at(id) else {
             return;
         };
         let key = a.buffer_decl(b).id;
@@ -266,22 +292,25 @@ pub(crate) fn readers(
             .guards
             .iter()
             .filter_map(|(&guard, &arm)| {
-                let ExprNode::Binary(OpKind::Lt, l, r) = a.node(guard) else {
+                let guard = a.at(guard);
+                let (ExprData::Op(OpKind::Lt), &[l, r]) = (*guard, &*guard.kids()) else {
                     return None;
                 };
-                let ExprNode::Uniform(u) = a.node(l) else {
+                let ExprData::Uniform(u) = *l else {
                     return None;
                 };
                 let slot = uniforms.iter().position(|v| v.id == a.uniform_decl(u).id)?;
                 Some(Gate {
                     slot,
-                    limit: literal(&a, r)?,
+                    limit: literal(r)?,
                     arm,
                 })
             })
             .collect();
-        let reads = a.nodes().filter_map(|(_, n)| match n {
-            ExprNode::Ternary(OpKind::Gather, buf, x, y) if buf == id => Some([x, y]),
+        let reads = a.dag().iter().filter_map(|n| match (*n, &*n.kids()) {
+            (ExprData::Op(OpKind::Gather), &[buf, x, y]) if a.id_of(buf) == id => {
+                Some([a.id_of(x), a.id_of(y)])
+            }
             _ => None,
         });
         let window = super::window::Window::new(&a, reads, &d.bands, uniforms);

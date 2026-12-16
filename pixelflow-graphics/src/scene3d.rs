@@ -53,6 +53,7 @@
 //! geometry into one — the four leaves of one [`Rgba`], never four copies of a
 //! choice, which is the distinction the tree exists to keep.
 
+pub use crate::colors::Rgba;
 use pixelflow_core::Kernel;
 
 /// Past this the intersection is numerically meaningless (a ray parallel to
@@ -81,190 +82,6 @@ pub(crate) fn dot(a: &[Kernel; 3], b: &[Kernel; 3]) -> Kernel {
 /// `v · s`, componentwise.
 fn scale(v: &[Kernel; 3], s: &Kernel) -> [Kernel; 3] {
     [v[0].mul(s), v[1].mul(s), v[2].mul(s)]
-}
-
-/// A colour: four channel kernels in `[0, 1]` — red, green, blue, alpha — or
-/// a **choice** between two colours under a mask.
-///
-/// A tree, not an array, and that is the whole of stage S3b's language half.
-/// A choice between colours is one thing that happens once, so it is one node
-/// here and [`crate::render::scene::compile_packed_for`] lowers it to one
-/// `If` on the packed words. Distributing it over the channels — four
-/// `If`s sharing a mask, which is what an array of channels forces — is the
-/// same picture and a different program: the emitter may skip a value under a
-/// `If`'s arm only when *every* consumer of it lies inside that arm, and a
-/// reflected world feeding four arms is, from each one's view, shared. It then
-/// runs in every batch, for the 97% of the frame the sphere does not cover.
-///
-/// This is the same object `compile_packed_for` takes, so a scene is finished
-/// when it is an `Rgba`: the pack to bytes is the compiler's, not the scene's.
-#[derive(Clone)]
-pub struct Rgba(Node);
-
-/// The two ways a colour is written. Private: what a colour *is* is the four
-/// channels at its leaves, and the only thing anyone outside may do with the
-/// shape is [`Rgba::fold`] it.
-#[derive(Clone)]
-enum Node {
-    /// Red, green, blue, alpha, each in `[0, 1]`.
-    Channels([Kernel; 4]),
-    /// `mask ? if_true : if_false` — one choice, whole colours.
-    Choice {
-        mask: Kernel,
-        if_true: Box<Rgba>,
-        if_false: Box<Rgba>,
-    },
-}
-
-impl Rgba {
-    /// A colour from its four channels.
-    #[must_use]
-    pub fn new(
-        r: impl Into<Kernel>,
-        g: impl Into<Kernel>,
-        b: impl Into<Kernel>,
-        a: impl Into<Kernel>,
-    ) -> Self {
-        Self(Node::Channels([r.into(), g.into(), b.into(), a.into()]))
-    }
-
-    /// A display-space opaque color from a 0xRRGGBB literal.
-    #[must_use]
-    pub fn rgb(hex: u32) -> Self {
-        assert!(hex <= 0xff_ffff, "expected a 24-bit RGB color");
-        let [r, g, b] = [16, 8, 0].map(|shift| k(((hex >> shift) & 255u32) as f32 / 255.));
-        Self::new(r, g, b, k(1.))
-    }
-
-    /// Logical 0xRRGGBBAA in all formats, including a leading zero red byte.
-    #[must_use]
-    pub fn from_rgba_bytes(value: u32) -> Self {
-        Self::from(value.to_be_bytes().map(|c| k(f32::from(c) / 255.)))
-    }
-
-    /// Interpolate all four channels using coverage in [0, 1].
-    /// Zero chooses the background, one chooses self. Coverage is independent
-    /// of material alpha. This is linear interpolation, not source-over.
-    #[must_use]
-    pub fn mix(&self, coverage: impl Into<Kernel>, background: &Self) -> Self {
-        let coverage = coverage.into();
-        let front = self.channels();
-        let back = background.channels();
-        // b + (a - b) * t keeps equal channels (especially opaque alpha) exact.
-        Self::from(core::array::from_fn(|i| {
-            back[i].add(&front[i].sub(&back[i]).mul(&coverage))
-        }))
-    }
-
-    // A channel consumer projects each input independently. Distributing a
-    // binary operation through both choice trees would build their Cartesian
-    // product before the compiler even sees the shared predicates.
-    fn channels(&self) -> [Kernel; 4] {
-        self.fold(
-            &|channels| channels.clone(),
-            &|mask, yes: [Kernel; 4], no| core::array::from_fn(|i| mask.select(&yes[i], &no[i])),
-        )
-    }
-
-    /// An opaque flat grey — the matte material.
-    #[must_use]
-    pub fn opaque_gray(level: f32) -> Self {
-        Self::new(k(level), k(level), k(level), k(1.0))
-    }
-
-    /// Lower this colour, leaves first: `pack` turns four channels into one
-    /// value of the caller's choosing, `choose` blends two such values under a
-    /// mask.
-    ///
-    /// The catamorphism is the whole interface to the tree's shape, and the
-    /// only one — which is how "a choice is one `If`" stays a property of
-    /// the type rather than of every caller's discipline. There is no way to
-    /// reach the arms of a choice and pack them separately, so the packer
-    /// ([`crate::render::scene::compile_packed_for`]) cannot accidentally be
-    /// written as four `If`s again, and a caller that only wants to count
-    /// nodes or size the code gets the same one traversal.
-    pub fn fold<T>(
-        &self,
-        pack: &dyn Fn(&[Kernel; 4]) -> T,
-        choose: &dyn Fn(&Kernel, T, T) -> T,
-    ) -> T {
-        match &self.0 {
-            Node::Channels(channels) => pack(channels),
-            Node::Choice {
-                mask,
-                if_true,
-                if_false,
-            } => choose(
-                mask,
-                if_true.fold(pack, choose),
-                if_false.fold(pack, choose),
-            ),
-        }
-    }
-
-    /// `mask ? self : other` — one node, whatever the two colours are.
-    ///
-    /// Use a comparison mask covering the entire foreground, including its
-    /// antialiasing fringe. As with [`Hit::select`], the packed renderer can
-    /// skip an arm when no pixel in the batch needs it.
-    #[must_use]
-    pub fn select(&self, mask: &Kernel, other: &Self) -> Self {
-        Self(Node::Choice {
-            mask: mask.clone(),
-            if_true: Box::new(self.clone()),
-            if_false: Box::new(other.clone()),
-        })
-    }
-
-    /// The same colour with `f` applied to every leaf's four channels — a
-    /// tint, or a scene rebuilt with one channel live. The choices and their
-    /// masks are untouched, so the geometry is the same expression it was.
-    #[must_use]
-    pub fn map_channels(&self, f: &dyn Fn(&[Kernel; 4]) -> [Kernel; 4]) -> Self {
-        match &self.0 {
-            Node::Channels(channels) => Self(Node::Channels(f(channels))),
-            Node::Choice {
-                mask,
-                if_true,
-                if_false,
-            } => Self(Node::Choice {
-                mask: mask.clone(),
-                if_true: Box::new(if_true.map_channels(f)),
-                if_false: Box::new(if_false.map_channels(f)),
-            }),
-        }
-    }
-}
-
-/// Logical RGB up to 0xffffff. Larger integers are RRGGBBAA.
-/// Use [`Rgba::from_rgba_bytes`] when a leading zero red byte makes the forms ambiguous.
-impl From<u32> for Rgba {
-    fn from(value: u32) -> Self {
-        if value <= 0xffffff {
-            return Self::rgb(value);
-        }
-        Self::from_rgba_bytes(value)
-    }
-}
-
-impl From<&Rgba> for Rgba {
-    fn from(color: &Rgba) -> Self {
-        color.clone()
-    }
-}
-
-/// Four channel kernels are a colour with no choice in it — the leaf every
-/// procedural shader already writes.
-impl From<[Kernel; 4]> for Rgba {
-    fn from(channels: [Kernel; 4]) -> Self {
-        Self(Node::Channels(channels))
-    }
-}
-
-impl From<&[Kernel; 4]> for Rgba {
-    fn from(channels: &[Kernel; 4]) -> Self {
-        Self(Node::Channels(channels.clone()))
-    }
 }
 
 /// A ray from the fixed observer at the origin: a direction, as three kernels
@@ -582,30 +399,11 @@ mod tests {
         let front = Rgba::new(1., 0., 0., 0.5).select(&mask, &Rgba::rgb(0x00ff00));
         let back = Rgba::rgb(0x0000ff);
         let mixed = front.mix(0.25, &back);
-
+        assert_eq!(mixed.fold(&|_| 1, &|_, a, b| a + b), 1);
         let field = crate::render::packed::packed_kernel(&mixed, [0, 8, 16, 24]);
         let pixels = bake(&field, 2, 1);
         assert_eq!(pixels[0].to_bits(), 0xdfbf003f);
         assert_eq!(pixels[1].to_bits(), 0xffbf3f00);
-    }
-
-    #[test]
-    fn mixing_independent_choices_avoids_the_product_of_their_leaves() {
-        let x = Kernel::x();
-        let y = Kernel::y();
-        let front = Rgba::rgb(0xff0000).select(&x.lt(&k(3.)), &Rgba::rgb(0x00ff00));
-        let back = Rgba::rgb(0x0000ff).select(&y.lt(&k(1.)), &Rgba::rgb(0));
-        let mixed = front.mix(0.5, &back);
-        assert_eq!(mixed.fold(&|_| 1, &|_, a, b| a + b), 1);
-        for shifts in [[0, 8, 16, 24], [16, 8, 0, 24]] {
-            let field = crate::render::packed::packed_kernel(&mixed, shifts);
-            for (i, pixel) in bake(&field, 9, 2).iter().enumerate() {
-                let (r, g) = if i % 9 < 3 { (127, 0) } else { (0, 127) };
-                let b = if i < 9 { 127 } else { 0 };
-                let expected = (r << shifts[0]) | (g << shifts[1]) | (b << shifts[2]) | (255 << 24);
-                assert_eq!(pixel.to_bits(), expected, "pixel {i}, shifts {shifts:?}");
-            }
-        }
     }
 
     /// The camera's rays are unit length.

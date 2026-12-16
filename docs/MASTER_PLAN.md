@@ -45,7 +45,7 @@ connects those two decisions.
 | Compose | Substitution binds coordinates. A uniform stays fixed for one call. A reduction introduces a bound index. A named reference can remain a separate optimization unit. | [Application laws](DENOTATION.md#2-application-names-and-parameters), [Kernel](../pixelflow-ir/src/kernel.rs), [composition and linking](language/2026-09-09-composition-is-linking.md) |
 | Discover | Equality saturation adds equivalent forms under deterministic limits. A budget can end the search before a fixpoint. | [Rules](../pixelflow-search/src/math/), [saturation](../pixelflow-search/src/egraph/saturate.rs), [budget tests](../pixelflow-search/tests/production_budget_determinism.rs) |
 | Choose | The extractor prices candidate operations by latency and evaluation count. It compares tree and sharing-aware candidates under a common DAG price. If the shared pass exhausts its memory budget, the tree result survives. Neither greedy pass guarantees a global minimum. | [Optimizer](../pixelflow-search/src/egraph/optimizer.rs), [extract_dag_over](../pixelflow-search/src/egraph/extract.rs), [cost table](../pixelflow-search/src/egraph/cost.rs) |
-| Schedule | CPU codegen factors the traversal into rows, batches and lanes. Variance places work across these and user folds. Arm ownership determines which work a conditional can skip. | [Schedule proposal](codegen/2026-10-15-a-schedule-is-a-factorization.md), [traversal](../pixelflow-codegen/src/program/lattice.rs), [scopes](../pixelflow-codegen/src/program/scopes.rs), [ownership](../pixelflow-codegen/src/program/ownership.rs) |
+| Schedule | CPU codegen factors the traversal into rows, batches and lanes. Variance places work across these and user folds. Sibling selects on the same mask share [guard paths](../pixelflow-codegen/src/guards/intent.md). Arm ownership determines which work a conditional can skip. | [Schedule proposal](codegen/2026-10-15-a-schedule-is-a-factorization.md), [traversal](../pixelflow-codegen/src/program/lattice.rs), [scopes](../pixelflow-codegen/src/program/scopes.rs), [ownership](../pixelflow-codegen/src/program/ownership.rs) |
 | Execute | Compile at an extent, bind buffers and uniforms, then collapse into output storage. The graphics layer chooses the pixel format. The runtime arranges frame requests and presentation. | [Lattice](../pixelflow-core/src/lattice/mod.rs), [manifold](../pixelflow-core/src/lattice/manifold.rs), [scene](../pixelflow-graphics/src/render/scene.rs), [presentation](runtime/2026-12-11-zero-copy-presentation.md) |
 
 ## What gets reused
@@ -284,7 +284,15 @@ The [CPU JIT cache](../pixelflow-codegen/src/jit_cache.rs) stores the
 row kernel and the result of searching for a cheaper pixel traversal.
 [Manifold](../pixelflow-core/src/lattice/manifold.rs) advertises the
 selected band height and runs complete aligned bands with global tile indices.
-It uses the row kernel for partial bands or arbitrary sample coordinates.
+CPU scene setup searches the frame extent once and prepares the complete
+worker band and any short tail before dispatch. A tile that covers the
+complete bands needs no row entry for them. Other regions compile on demand.
+Concurrent requests share one build per shape and entry kind. Failed builds
+return the error and may be retried.
+
+Backends that capture whole tables at link time can fill independent referenced
+planes concurrently. CPU row workers retain demand-driven tile publication.
+Both paths preserve the projected grids and binding order.
 
 Both packed pixel backends request the same proven alternatives through
 `Backend::schedule`. The compiler compares the full frame with each legal
@@ -362,8 +370,8 @@ implement its launch and bindings before it can use a tiled answer.
    bounded FactorDemand alternatives and reprices finite choices within
    cyclic components. Compare the chosen guards and backend placement
    on representative CPU and Metal workloads.
-3. **Shared demand and ownership.** Find the least enclosing safe region of
-   uses in the selected DAG. Let Metal reuse values within that guard
+3. **Shared demand and ownership.** CPU ownership finds the least enclosing
+   guard path of each value's uses. Let Metal reuse values within that guard
    across cloned arm scopes. Keep placement, duplication and branch costs
    local to each target. Compare each change separately on the same
    Foldlight trace, recording source duplication, CPU, GPU and wall time
@@ -432,6 +440,16 @@ qualification with a durable reference and refresh the verification commit.
 Keep measurements with their [evidence](results/) and link the result from
 the decision it informs.
 
+## Vector artwork and text
+
+[Vector coverage](../pixelflow-graphics/src/vector/intent.md) accepts oriented
+quadratic contours. Fonts supply TrueType outlines. The [wardrobe](../pixelflow-graphics/examples/vesper_wardrobe.rs)
+supplies path layers and composes gradients in local coordinates. Both use
+[continuous colors](../pixelflow-graphics/src/colors.rs) before packing.
+[Space](../pixelflow-graphics/src/space.rs) maps pivots forward and samples
+fields through the inverse. The example shows outfit composition at rest.
+Animation and the game remain separate.
+
 ## Automatic materialization in repeated scenes
 
 At scene compilation the final packed field has a known pixel-center grid.
@@ -448,17 +466,36 @@ bits. Both programs use the same [planner](../pixelflow-core/src/lattice/materia
 for exact pixel-center cuts. It prices distinct work removed from the
 residual graph against table reads.
 
+[Variance](../pixelflow-ir/src/variance.rs) determines the spatial
+projection independently of the choice to store a value. If a coordinate
+is absent, changing it leaves the result unchanged. Use one sample on
+that axis in the producer and coordinate zero in its reader. The same
+projection removes unused argument dependencies during application
+pricing. This is the [factorization law](DENOTATION.md#7-variance-is-factorization-the-schedule-is-a-factorization-of-the-domain).
+
+A constant needs no plane. An expensive static `f(x) + g(y)` can use
+`W + H` samples. A changing binding still rules out persistent storage
+unless specialization fixes it. The exact planner ranks cuts in the
+linked DAG. Filtered local calls compete with exact alternatives in
+extraction. Both eager capture and deferred evaluation use those same
+producer recipes.
+
 For moving local coordinates, `compile_scene_with` accepts a reconstruction
 contract. Name every varying uniform and supply a reuse horizon. Other uniforms
 may be captured at their defaults. Permit bilinear reconstruction on a fixed
-grid or let `Automatic` infer bounded demand and spacing per site. Search
+grid or let `Automatic` infer bounded demand and spacing per site.
+Only arguments the body uses need bounds and proven spacing. Search
 prices sampled and exact implementations before coordinate substitution.
 
 The [plane cache](../pixelflow-core/src/lattice/manifold/cache.rs) retains
 selected producers. A CPU worker projects its region into each needed plane.
 Workers evaluate footprints in private stack scratch. Unknown footprints
-and projections exceeding 2048 nodes require all samples. Workers can
-compute the same missing tile concurrently. They store identical bits in
+and projections exceeding 2048 nodes require all samples. A tile moves
+from cold to started to ready. A worker encountering a started tile tries
+other requested tiles first. It rechecks up to 64 deferred requests at a
+time on the stack and completes any still missing before consuming them.
+No reader waits for the worker that started a tile. Concurrent workers
+can therefore compute the same tile. They store identical bits in
 aligned atomic words and publish readiness after the final row. Only the
 first publication increments the resident sample count. An acquire of the
 ready flag or completed count makes the requested samples visible.

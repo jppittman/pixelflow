@@ -45,7 +45,7 @@
   (`LatticeShape`, "Lattice with origin erased and nothing else erased"):
   "The extent is baked." "Performance does not argue for baking; the
   language does." Other senses: `Shape<'a, R>`, the pattern functor the
-  e-graph speaks (ir-as-a-trait); production shapes A (one scene kernel per
+  e-graph spoke (ir-as-a-trait; deleted in one-term-two-phases U7); production shapes A (one scene kernel per
   frame) and B (many small glyph kernels at startup), which any pipeline
   result must hold on; and informal "kernel shape".
 - **Is not:** a runtime bound ("a band of a different height is a different
@@ -56,8 +56,7 @@
   band height costs one extraction and one emit, not a saturation. A frame
   stripes into at most two heights. An extent that is not a lane multiple
   adds a remainder arm.
-- **Lives:** `LatticeShape` (`pixelflow-ir/src/variance.rs`), `Shape<'a, R>`
-  (`pixelflow-ir/src/term.rs`), `pixelflow-codegen/src/jit_cache.rs`, the
+- **Lives:** `LatticeShape` (`pixelflow-ir/src/variance.rs`), `pixelflow-codegen/src/jit_cache.rs`, the
   structure-keyed saturation cache in `pixelflow-search/src/runtime.rs`,
   `Manifold::compile(extent)`. Decided in collapse-is-a-fold §2.5 and
   one-pipeline §4.

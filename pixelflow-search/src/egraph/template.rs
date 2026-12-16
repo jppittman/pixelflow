@@ -16,7 +16,7 @@
 //! rule's own root, handed in by the sweep — `match_root`) or an
 //! [`EClassId`] (every other position, where the pattern may need to try
 //! more than one of that class's representatives — `match_class`). Both
-//! read metavariables (`ExprNode::Var`) the same way every existing template
+//! read metavariables (`ExprData::Var`) the same way every existing template
 //! does: `Var(0)` = A, `Var(1)` = B, etc. A repeated metavariable must bind
 //! to the same **canonical** class everywhere it appears — `Bindings`
 //! enforces that via `egraph.find`.
@@ -29,7 +29,7 @@
 
 use std::collections::BTreeMap;
 
-use pixelflow_ir::arena::{ExprArena, ExprId, ExprNode};
+use pixelflow_ir::arena::{ExprArena, ExprId};
 
 use super::graph::EGraph;
 use super::node::{EClassId, ENode};
@@ -178,17 +178,19 @@ fn collect_metavars(node: Node<'_, ExprData>, out: &mut std::collections::BTreeS
     }
 }
 
+/// The ids of the node at `id`'s children, in operand order.
+fn child_ids(arena: &ExprArena, id: ExprId) -> impl Iterator<Item = ExprId> + '_ {
+    arena.at(id).children().map(|c| arena.id_of(c))
+}
+
 fn collect_metavars_arena(arena: &ExprArena, id: ExprId, out: &mut std::collections::BTreeSet<u8>) {
-    match arena.node(id) {
-        pixelflow_ir::arena::ExprNode::Var(mv) => {
+    match *arena.at(id) {
+        ExprData::Var(mv) => {
             out.insert(mv);
         }
-        pixelflow_ir::arena::ExprNode::Const(_)
-        | pixelflow_ir::arena::ExprNode::Param(_)
-        | pixelflow_ir::arena::ExprNode::Buffer(_)
-        | pixelflow_ir::arena::ExprNode::Uniform(_) => {}
+        ExprData::Const(_) | ExprData::Param(_) | ExprData::Buffer(_) | ExprData::Uniform(_) => {}
         _ => {
-            for c in arena.children(id) {
+            for c in child_ids(arena, id) {
                 collect_metavars_arena(arena, c, out);
             }
         }
@@ -328,7 +330,7 @@ fn push_by_arity(arena: &mut ExprArena, kind: pixelflow_ir::OpKind, children: &[
 /// proper subterm, addressed by the path of child indices to reach it.
 pub(crate) fn positions(arena: &ExprArena, root: ExprId) -> Vec<Vec<u8>> {
     let mut out = vec![Vec::new()];
-    for (i, c) in arena.children(root).enumerate() {
+    for (i, c) in child_ids(arena, root).enumerate() {
         for mut sub in positions(arena, c) {
             let mut path = vec![i as u8];
             path.append(&mut sub);
@@ -341,8 +343,7 @@ pub(crate) fn positions(arena: &ExprArena, root: ExprId) -> Vec<Vec<u8>> {
 fn walk_position(arena: &ExprArena, root: ExprId, position: &[u8]) -> ExprId {
     let mut cur = root;
     for &i in position {
-        cur = arena
-            .children(cur)
+        cur = child_ids(arena, cur)
             .nth(i as usize)
             .expect("walk_position: path index out of bounds for this arena's arity");
     }
@@ -354,11 +355,11 @@ fn replace_at(arena: &mut ExprArena, root: ExprId, position: &[u8], replacement:
     let Some((&i, rest)) = position.split_first() else {
         return replacement;
     };
-    let children: Vec<ExprId> = arena.children(root).collect();
+    let children: Vec<ExprId> = child_ids(arena, root).collect();
     let idx = i as usize;
     let mut new_children = children.clone();
     new_children[idx] = replace_at(arena, children[idx], rest, replacement);
-    let kind = arena.kind(root);
+    let kind = arena.at(root).kind();
     push_by_arity(arena, kind, &new_children)
 }
 
@@ -384,25 +385,23 @@ fn occurs(arena: &ExprArena, mv: u8, id: ExprId, subst: &BTreeMap<u8, ExprId>, d
         // unbounded walk on a construction bug.
         return true;
     }
-    match arena.node(id) {
-        ExprNode::Var(v) => {
+    match *arena.at(id) {
+        ExprData::Var(v) => {
             v == mv
                 || subst
                     .get(&v)
                     .is_some_and(|&t| occurs(arena, mv, t, subst, depth + 1))
         }
-        ExprNode::Const(_) | ExprNode::Param(_) | ExprNode::Buffer(_) | ExprNode::Uniform(_) => {
+        ExprData::Const(_) | ExprData::Param(_) | ExprData::Buffer(_) | ExprData::Uniform(_) => {
             false
         }
-        _ => arena
-            .children(id)
-            .any(|c| occurs(arena, mv, c, subst, depth + 1)),
+        _ => child_ids(arena, id).any(|c| occurs(arena, mv, c, subst, depth + 1)),
     }
 }
 
 fn resolve(arena: &ExprArena, id: ExprId, subst: &BTreeMap<u8, ExprId>) -> ExprId {
     let mut cur = id;
-    while let ExprNode::Var(v) = arena.node(cur) {
+    while let ExprData::Var(v) = *arena.at(cur) {
         match subst.get(&v) {
             Some(&t) => cur = t,
             None => break,
@@ -417,32 +416,32 @@ fn resolve(arena: &ExprArena, id: ExprId, subst: &BTreeMap<u8, ExprId>) -> ExprI
 fn unify(arena: &ExprArena, x: ExprId, y: ExprId, subst: &mut BTreeMap<u8, ExprId>) -> bool {
     let x = resolve(arena, x, subst);
     let y = resolve(arena, y, subst);
-    match (arena.node(x), arena.node(y)) {
-        (ExprNode::Var(a), ExprNode::Var(b)) if a == b => true,
-        (ExprNode::Var(a), _) => {
+    match (*arena.at(x), *arena.at(y)) {
+        (ExprData::Var(a), ExprData::Var(b)) if a == b => true,
+        (ExprData::Var(a), _) => {
             if occurs(arena, a, y, subst, 0) {
                 return false;
             }
             subst.insert(a, y);
             true
         }
-        (_, ExprNode::Var(b)) => {
+        (_, ExprData::Var(b)) => {
             if occurs(arena, b, x, subst, 0) {
                 return false;
             }
             subst.insert(b, x);
             true
         }
-        (ExprNode::Const(cx), ExprNode::Const(cy)) => cx == cy,
-        (ExprNode::Param(_), _) | (_, ExprNode::Param(_)) => false,
-        (ExprNode::Buffer(_), _) | (_, ExprNode::Buffer(_)) => false,
-        (ExprNode::Uniform(_), _) | (_, ExprNode::Uniform(_)) => false,
+        (ExprData::Const(cx), ExprData::Const(cy)) => cx == cy,
+        (ExprData::Param(_), _) | (_, ExprData::Param(_)) => false,
+        (ExprData::Buffer(_), _) | (_, ExprData::Buffer(_)) => false,
+        (ExprData::Uniform(_), _) | (_, ExprData::Uniform(_)) => false,
         _ => {
-            if arena.kind(x) != arena.kind(y) {
+            if arena.at(x).kind() != arena.at(y).kind() {
                 return false;
             }
-            let cx: Vec<ExprId> = arena.children(x).collect();
-            let cy: Vec<ExprId> = arena.children(y).collect();
+            let cx: Vec<ExprId> = child_ids(arena, x).collect();
+            let cy: Vec<ExprId> = child_ids(arena, y).collect();
             if cx.len() != cy.len() {
                 return false;
             }
@@ -458,15 +457,15 @@ fn unify(arena: &ExprArena, x: ExprId, y: ExprId, subst: &mut BTreeMap<u8, ExprI
 /// walks the whole subtree so a bound metavariable is replaced everywhere it
 /// occurs, including inside sibling structure.
 fn apply_subst_deep(arena: &mut ExprArena, id: ExprId, subst: &BTreeMap<u8, ExprId>) -> ExprId {
-    match arena.node(id).clone() {
-        ExprNode::Var(mv) => match subst.get(&mv) {
+    match *arena.at(id) {
+        ExprData::Var(mv) => match subst.get(&mv) {
             Some(&t) => apply_subst_deep(arena, t, subst),
             None => id,
         },
-        ExprNode::Const(_) | ExprNode::Param(_) | ExprNode::Buffer(_) | ExprNode::Uniform(_) => id,
+        ExprData::Const(_) | ExprData::Param(_) | ExprData::Buffer(_) | ExprData::Uniform(_) => id,
         _ => {
-            let kind = arena.kind(id);
-            let children: Vec<ExprId> = arena.children(id).collect();
+            let kind = arena.at(id).kind();
+            let children: Vec<ExprId> = child_ids(arena, id).collect();
             let new_children: Vec<ExprId> = children
                 .iter()
                 .map(|&c| apply_subst_deep(arena, c, subst))

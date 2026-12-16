@@ -468,8 +468,7 @@ fn build_expr_context(
         .hard_ceiling(SATURATE_TIMEOUT);
     let mut egraph = optimizer.egraph();
     let root_class = pixelflow_search::egraph::insert(
-        &arena,
-        root,
+        arena.term(root),
         &mut egraph,
         pixelflow_search::egraph::Vocabulary::Templates,
     )
@@ -657,8 +656,7 @@ fn masked_replay(
         .hard_ceiling(SATURATE_TIMEOUT);
     let mut egraph = optimizer.egraph();
     let root_class = pixelflow_search::egraph::insert(
-        &ctx.arena,
-        ctx.root,
+        ctx.arena.term(ctx.root),
         &mut egraph,
         pixelflow_search::egraph::Vocabulary::Templates,
     )

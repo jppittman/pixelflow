@@ -256,7 +256,7 @@ fn no_rule_matches_a_node_outside_its_root_shapes() {
 
     let mut eg = Saturation::over(RuleSet::new(every_rule()));
     for root in roots {
-        insert(&arena, root, &mut eg, Vocabulary::Runtime).expect("every term inserts");
+        insert(arena.term(root), &mut eg, Vocabulary::Runtime).expect("every term inserts");
     }
 
     let mut fired: BTreeSet<RuleIdx> = BTreeSet::new();

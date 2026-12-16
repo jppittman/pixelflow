@@ -24,7 +24,7 @@
 #![cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 
 use pixelflow_core::{Kernel, Lattice, Monoid};
-use pixelflow_ir::{ExprArena, ExprId, ExprNode, LatticeShape, OpKind};
+use pixelflow_ir::{ExprArena, ExprData, ExprId, LatticeShape, Node, OpKind};
 use pixelflow_search::runtime::optimize_runtime;
 
 /// Columns of the test lattice — deliberately not a multiple of any lane
@@ -118,16 +118,16 @@ fn assert_matches(name: &str, kernel: &Kernel, reference: impl Fn(f64, f64) -> R
 }
 
 /// Every node reachable from `root`.
-fn reachable(arena: &ExprArena, root: ExprId) -> Vec<ExprId> {
-    let mut seen = vec![false; arena.len()];
-    let mut stack = vec![root];
+fn reachable(arena: &ExprArena, root: ExprId) -> Vec<Node<'_, ExprData>> {
+    let mut seen = arena.dag().side_table(false);
+    let mut stack = vec![arena.at(root)];
     let mut found = Vec::new();
-    while let Some(id) = stack.pop() {
-        if std::mem::replace(&mut seen[id.0 as usize], true) {
+    while let Some(n) = stack.pop() {
+        if std::mem::replace(&mut seen[n], true) {
             continue;
         }
-        found.push(id);
-        stack.extend(arena.children(id));
+        found.push(n);
+        stack.extend(n.children());
     }
     found
 }
@@ -144,9 +144,9 @@ fn assert_extracts_factored(name: &str, kernel: &Kernel, distributor: OpKind, mo
     let optimized = optimize_runtime(kernel.term(), shape)
         .unwrap_or_else(|_| panic!("{name}: the runtime tier declined the kernel"));
     let (arena, root) = (&optimized.0, optimized.1);
-    let is_fold = |id: ExprId| matches!(arena.node(id), ExprNode::Reduce { fold, .. } if fold.monoid() == monoid);
-    let factored = reachable(arena, root).into_iter().any(|id| {
-        matches!(arena.node(id), ExprNode::Binary(op, a, b)
+    let is_fold = |n: Node<'_, ExprData>| matches!(*n, ExprData::Reduce(header) if header.fold().monoid() == monoid);
+    let factored = reachable(arena, root).into_iter().any(|n| {
+        matches!((*n, &*n.kids()), (ExprData::Op(op), &[a, b])
             if op == distributor && (is_fold(a) || is_fold(b)))
     });
     assert!(

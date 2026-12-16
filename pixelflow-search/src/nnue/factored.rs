@@ -37,8 +37,9 @@ use libm::{logf, sqrtf};
 use crate::egraph::Rewrite;
 use crate::egraph::cost::latency_prior_cycles;
 pub use pixelflow_ir::OpKind;
-use pixelflow_ir::arena::{ExprArena, ExprId, ExprNode};
+use pixelflow_ir::arena::{ExprArena, ExprId};
 use pixelflow_ir::kind::OpMap;
+use pixelflow_ir::{ExprData, Node, SideTable};
 
 // ============================================================================
 // Constants
@@ -212,17 +213,17 @@ impl ArenaRuleTemplate {
         let rhs = rule.rhs_template(&mut arena);
 
         let lhs_op = lhs.and_then(|id| {
-            if matches!(arena.node(id), ExprNode::Var(_)) {
+            if matches!(*arena.at(id), ExprData::Var(_)) {
                 None
             } else {
-                Some(arena.kind(id))
+                Some(arena.at(id).kind())
             }
         });
         let rhs_op = rhs.and_then(|id| {
-            if matches!(arena.node(id), ExprNode::Var(_)) {
+            if matches!(*arena.at(id), ExprData::Var(_)) {
                 None
             } else {
-                Some(arena.kind(id))
+                Some(arena.at(id).kind())
             }
         });
 
@@ -601,10 +602,10 @@ impl EdgeTrace {
     ///
     /// # Panics
     ///
-    /// Panics if the subtree contains `ExprNode::Param`, which has no value.
+    /// Panics if the subtree contains `ExprData::Param`, which has no value.
     #[must_use]
     pub fn from_arena_dag(arena: &ExprArena, root: ExprId) -> Self {
-        Self::walk(&ArenaCostDag { arena, root })
+        Self::walk(&ArenaCostDag::new(arena, root))
     }
 
     /// The recorded edges, in the walk's emission order.
@@ -758,34 +759,55 @@ trait CostDag {
 
 /// An [`ExprArena`] subtree as a [`CostDag`].
 struct ArenaCostDag<'a> {
-    arena: &'a ExprArena,
-    root: ExprId,
+    /// The arena's nodes in dense order: a canonical id is a position here.
+    nodes: Vec<Node<'a, ExprData>>,
+    /// Each node's canonical id.
+    position: SideTable<u32>,
+    root: u32,
+}
+
+impl<'a> ArenaCostDag<'a> {
+    fn new(arena: &'a ExprArena, root: ExprId) -> Self {
+        let dag = arena.dag();
+        let mut position = dag.side_table(0u32);
+        let nodes: Vec<Node<'a, ExprData>> = dag.iter().collect();
+        for (i, &n) in nodes.iter().enumerate() {
+            let at = u32::try_from(i).expect("an arena past u32::MAX nodes");
+            position.set(n, at);
+        }
+        let root = position[arena.at(root)];
+        Self {
+            nodes,
+            position,
+            root,
+        }
+    }
 }
 
 impl CostDag for ArenaCostDag<'_> {
     fn id_bound(&self) -> usize {
-        self.arena.len()
+        self.nodes.len()
     }
 
     fn root(&self) -> u32 {
-        self.root.0
+        self.root
     }
 
     fn resolve(&self, id: u32, out: &mut Vec<u32>) -> Option<OpKind> {
-        let eid = ExprId(id);
-        if let ExprNode::Param(i) = self.arena.node(eid) {
-            panic!("ExprNode::Param({i}) reached the edge walker: a `Param` has no value");
+        let n = self.nodes[id as usize];
+        if let ExprData::Param(i) = *n {
+            panic!("ExprData::Param({i}) reached the edge walker: a `Param` has no value");
         }
-        for child in self.arena.children(eid) {
-            out.push(child.0);
+        for child in n.children() {
+            out.push(self.position[child]);
         }
-        Some(self.arena.kind(eid))
+        Some(n.kind())
     }
 
     fn child_kind(&self, id: u32) -> Option<OpKind> {
-        // `arena.kind` maps Param to Const; the child itself is expanded (and
+        // `kind` maps Param to Const; the child itself is expanded (and
         // `resolve` panics) right after, so a Param still fails loudly.
-        Some(self.arena.kind(ExprId(id)))
+        Some(self.nodes[id as usize].kind())
     }
 }
 

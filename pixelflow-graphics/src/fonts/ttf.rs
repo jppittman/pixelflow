@@ -14,6 +14,60 @@
 use super::loop_blinn::{self, Glyph};
 use super::outline::{Affine, Contour, Outline};
 
+impl Contour {
+    /// A contour from TrueType's point list — `(x, y, on_curve)` in order —
+    /// with the format's implicit on-curve points made explicit: two
+    /// consecutive off-curve points imply an on-curve point at their
+    /// midpoint. The contour starts at its first on-curve point, so every
+    /// segment has on-curve endpoints. `None` for an empty point list —
+    /// there is no contour to build.
+    #[must_use]
+    pub fn from_truetype_points(points: &[(f32, f32, bool)]) -> Option<Self> {
+        let expanded: Vec<([f32; 2], bool)> = points
+            .iter()
+            .enumerate()
+            .flat_map(|(i, &(x, y, on))| {
+                let (nx, ny, next_on) = points[(i + 1) % points.len()];
+                if !on && !next_on {
+                    vec![([x, y], on), ([(x + nx) / 2.0, (y + ny) / 2.0], true)]
+                } else {
+                    vec![([x, y], on)]
+                }
+            })
+            .collect();
+        let start = expanded.iter().position(|p| p.1)?;
+        let at = |j: usize| expanded[(start + j) % expanded.len()];
+        let mut segments = Vec::with_capacity(expanded.len());
+        let mut i = 0;
+        while i < expanded.len() {
+            let (from, _) = at(i);
+            let (next, next_on) = at(i + 1);
+            if next_on {
+                segments.push(crate::vector::Segment::Line { from, to: next });
+                i += 1;
+            } else {
+                let (to, _) = at(i + 2);
+                segments.push(crate::vector::Segment::Quad {
+                    from,
+                    control: next,
+                    to,
+                });
+                i += 2;
+            }
+        }
+        // Every segment's endpoints are read from `expanded` by index
+        // (`at(j)` for a shared `j`, never recomputed), so consecutive
+        // segments always share one bit-identical `Point` and this cannot
+        // fail for a non-empty `expanded` — which `start` having been found
+        // already proves.
+        Some(
+            Self::new(segments).expect(
+                "from_truetype_points shares endpoints by array index, so it always closes",
+            ),
+        )
+    }
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Reader
 // ═══════════════════════════════════════════════════════════════════════════
