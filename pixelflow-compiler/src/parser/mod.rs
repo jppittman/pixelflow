@@ -42,6 +42,7 @@
 //! expr    ::= expr binop expr
 //!           | '-' expr
 //!           | expr '.' METHOD '(' (expr (',' expr)*)? ')'
+//!           | RECORD '{' (init (',' init)* ','?)? '}'
 //!           | expr '.' IDENT                       -- a record's field
 //!           | PROJECTION '(' expr ')'
 //!           | IDENT '(' (expr (',' expr)*)? ')'    -- a helper, inlined
@@ -57,6 +58,7 @@
 //!           | IDENT                    -- X, Y (in an entry), a parameter, an
 //!                                      -- `f32` const, or a `let` in scope
 //!           | LITERAL                  -- an integer or a float, as its f32
+//! init    ::= IDENT (':' expr)?        -- shorthand uses the binding of that name
 //! fold    ::= range '.map' '(' binder expr ')' '.sum' F32? '(' ')'       -- Σ
 //!           | range '.map' '(' binder expr ')' '.product' F32? '(' ')'   -- Π
 //!           | range '.map' '(' binder expr ')'
@@ -81,7 +83,7 @@
 //!
 //! VIS        -- `pub`, `pub(crate)`, …: a visibility, kept on the host item
 //! RECORD     -- the name of one of the block's records
-//! METHOD     -- an `OpKind` method, a `LibraryMethod` composition, or `clone`
+//! METHOD     -- an `OpKind` method, a `LibraryMethod` composition, `at` or `clone`
 //! PROJECTION -- V, DX, DY, DXX, DXY, DYY
 //! KERNEL     -- a kernel-typed parameter in scope
 //! ```
@@ -99,9 +101,9 @@
 //! Binding times (plan §1.4). Every scalar or count parameter is a
 //! **uniform**: an `f32` or `usize` is one, a record is
 //! one per field, and the host function's arguments are their values for
-//! that call — never constants folded in. A record is written by name: a
-//! parameter, a `let` alias of one (`let q = p;`), an argument passed on, or
-//! the base of a field read.
+//! that call — never constants folded in. A record literal supplies every
+//! field once. A helper can return a record. Any record expression can be
+//! placed with `.at`, chosen by `if` or `.select` and projected by field.
 //!
 //! The language has no collection types (plan §1.3, §1.6): no array, slice,
 //! list or table, as a parameter, a value or a thing to iterate. Several
@@ -126,7 +128,7 @@
 //! `else` or an `if let`; `loop`/`while`/`for`; assignment; `return`; a
 //! closure anywhere but a fold's; a tuple
 //! anywhere but a tuple `let`'s value, and a tuple's field (a tuple value is
-//! Phase D, D7); a record literal (Phase D, D7); every spelling of a
+//! Phase D, D7); a record update with `..`; every spelling of a
 //! collection — a parameter typed as an array or a slice, an array literal,
 //! indexing and slicing, `.into_iter()` and `.iter()`, and `.map`, `.any` or
 //! `.all` over anything but a range (no collection types, §1.3, §1.6); a
@@ -138,7 +140,7 @@
 //! (`::<f32>` on `.sum` and `.product` excepted); an `as` to any type but
 //! `f32`; a path or a call from outside the block; a method the language
 //! does not have, a known one at the wrong arity, and the `Kernel` methods
-//! `.at()`, `.constant()` and `.collapse()`; `%` and `!` (no IR op);
+//! `.constant()` and `.collapse()`; `%` and `!` (no IR op);
 //! a `let` whose pattern is neither a plain name nor a tuple of them (`mut`,
 //! `ref`, `@`, a record's pattern); a tuple `let` whose value is not a tuple
 //! of as many expressions, with a pattern within its pattern, a `_` or a
@@ -152,10 +154,9 @@
 //!
 //! Parsed, and refused by `sema`: an unbound name, `Z` and `W` among them; a coordinate in
 //! a helper; a call to an entry or to an unknown function; recursion; a
-//! type error (every expression is an `f32` or a `bool`; a `usize` is used only as `i as f32`; a record only by name);
-//! a record's field that is not an `f32` (§1.3); a
-//! record returned, built, chosen by an `if`, or used in arithmetic or a
-//! comparison (Phase D, D7); an unknown field; an `as` of anything but a
+//! type error, including a record field of any type other than `f32`,
+//! a missing, duplicate or unknown field, a record returned by a public
+//! entry, or arithmetic or comparison on a record; an `as` of anything but a
 //! `usize` name; an integer an `f32` does not hold exactly where a value is
 //! expected; a `const` whose initializer is not a `cexpr` or an `iexpr`; a
 //! negated `usize`; a range whose bounds are not constant or that runs

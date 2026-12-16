@@ -12,6 +12,9 @@
 //! parameters, the block's `const`s and nothing of the caller's, which is
 //! what lexical scoping means. A `const` lowers to the value `sema` gave it.
 //! An `if` lowers to [`OpKind::If`], the same node `.select` does.
+//! A record holds terms in declaration order. `.at` applies the same
+//! substitution to each term, and a choice uses one mask across the
+//! corresponding fields. A projection takes the field's existing term.
 //!
 //! **What the IR defines, lowering calls; it restates none of it** (plan
 //! §1.1, B5). The library methods (`fract`, `hypot`, `clamp`) and the

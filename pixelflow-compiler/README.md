@@ -72,6 +72,54 @@ For scalar entries, each `f32` parameter takes one slot and a record takes
 one slot per field. The closure form uses `block.set_declared([...])` for
 positional binding. See [binding tests](tests/binding_times.rs).
 
+## Place a record, choose it, then project a field
+
+A helper can build and return a record of `f32` fields. Here each slider
+runs from −1 to 1 in its own coordinates. The upper slider runs backwards.
+The two distances decide which volume to return.
+
+```rust
+use pixelflow_compiler::kernel;
+use pixelflow_core::Lattice;
+
+kernel! {
+    pub struct Contact { pub distance: f32, pub volume: f32 }
+
+    fn track_at(x: f32, y: f32) -> Contact {
+        let u = x.clamp(-1.0, 1.0);
+        let dx = x - u;
+        Contact {
+            distance: (dx * dx + y * y).sqrt(),
+            volume: (u + 1.0) * 0.5,
+        }
+    }
+
+    fn nearer(a: Contact, b: Contact) -> Contact {
+        (a.distance <= b.distance).select(a, b)
+    }
+
+    pub fn requested_volume() -> f32 {
+        let track = track_at(X, Y);
+        let upper = track.at(2.0 - X, Y - 1.0);
+        let lower = track.at(X - 2.0, Y - 3.0);
+        nearer(upper, lower).volume
+    }
+}
+
+fn main() {
+    let grid = Lattice::frame(5, 5);
+    let volumes = grid.bake(&requested_volume());
+    // At Y = 2 the tracks tie. The upper one wins.
+    assert_eq!(&volumes.buffer()[10..15], &[1., 1., 0.5, 0., 0.]);
+}
+```
+
+`.at` substitutes the same coordinates into every field. `if` and `.select`
+choose two records of the same type with one mask. A public entry must
+project before returning. Asking for `track_at(X, Y).volume` alone drops
+the distance calculation. The [slider tests](tests/slider.rs) verify
+both cases with `kernel!` and `kernel_raw!`.
+
 ## Pass fields and fold over samples
 
 An item can accept another field via `impl Fn(f32, f32) -> f32`. Pass

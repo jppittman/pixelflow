@@ -57,7 +57,8 @@ mod sema;
 mod tests;
 
 use pixelflow_ir::OpKind;
-use pixelflow_ir::arena::{ExprArena, ExprId, ExprNode};
+use pixelflow_ir::arena::{ExprArena, ExprId};
+use pixelflow_ir::expr::ExprData;
 use pixelflow_ir::optimize::{Identity, Optimize, Rewritten};
 use pixelflow_search::Saturate;
 use proc_macro::TokenStream;
@@ -95,10 +96,11 @@ use proc_macro::TokenStream;
 ///   warps it.
 /// - A `struct R { a: f32, b: f32 }` is a **record** (§1.3): named `f32`
 ///   fields, emitted as a host `#[repr(C)]` struct of the same name and
-///   visibility, its attributes kept. A record is the type of an entry's or
-///   a helper's parameter; a body reads a field, `p.a`, aliases a record,
-///   `let q = p;`, and passes one on by name. Building, returning, choosing
-///   between or computing with whole records is Phase D (D7), and refused.
+///   visibility, its attributes kept. A body can construct `R { a: x, b: y }`,
+///   pass it to a helper, or return it from a helper. `.at` moves every
+///   field together. `if` and `.select` choose between two records of the
+///   same type. Project a field such as `p.a` before arithmetic or returning
+///   from a public entry.
 /// - A `const NAME: f32 = expr;` is evaluated at expansion, per operation in
 ///   `f32`, from literals, other consts, `+ - * /`, unary `-` and
 ///   parentheses. A `const NAME: usize = expr;` is a count, evaluated from
@@ -395,9 +397,11 @@ struct DwrtFree<P>(P);
 
 impl<P: Optimize> Optimize for DwrtFree<P> {
     fn optimize(&mut self, arena: &ExprArena, root: ExprId) -> Rewritten {
+        // A derivative in a discarded field must not veto the selected program.
         let carries_dwrt = arena
-            .nodes()
-            .any(|(_, n)| matches!(n, ExprNode::Binary(OpKind::Dwrt, _, _)));
+            .at(root)
+            .descendants()
+            .any(|node| matches!(*node, ExprData::Op(OpKind::Dwrt)));
         if carries_dwrt {
             return Rewritten::Declined;
         }

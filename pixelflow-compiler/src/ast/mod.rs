@@ -40,6 +40,7 @@
 //!   ├── If(cond, then, else)           // if c { a } else { b }
 //!   ├── Fold(reduction, range, binder, body) // (0..N).map(|i| e).sum()
 //!   ├── Cast(operand)                  // i as f32
+//!   ├── Record(name, fields)           // Pair { a: X, b: Y }
 //!   ├── Field(base, member)            // p.x0, a record's field
 //!   ├── Block(stmts, expr)             // { let dx = ...; dx * dx }
 //!   └── Paren(inner)                   // (a + b)
@@ -64,9 +65,11 @@
 //!     fn records(&self) -> &[RecordItem];  fn consts(&self) -> &[ConstItem];  fn fns(&self) -> &[FnItem];
 //!     /// The one resolution of a record's name: the record `ty` names bare, if it is one of the block's.
 //!     fn record_named(&self, ty: &Type) -> Option<RecordId>;
+//!     fn record_id(&self, name: &Ident) -> Option<RecordId>;
 //!     /// The record `id` names.
 //!     fn record(&self, id: RecordId) -> &RecordItem;
 //! }
+//! impl RecordItem { fn field_index(&self, name: &Ident) -> Option<usize>; }
 //! /// The view of a function sema and lowering read, from either spelling.
 //! impl ClosureEntry { fn callable(&self) -> Callable<'_>; }
 //! impl FnItem {
@@ -146,8 +149,8 @@ pub(crate) use def::{
 };
 pub(crate) use expr::{
     Arity, BinaryExpr, BinaryOp, BlockExpr, CallExpr, CastExpr, Expr, FieldExpr, FoldExpr, IfExpr,
-    LetStmt, Literal, LiteralExpr, LiteralLift, MethodCallExpr, ProjectExpr, RangeExpr, Reduction,
-    Stmt, UnaryExpr, UnaryOp, arity_mismatch,
+    LetStmt, Literal, LiteralExpr, LiteralLift, MethodCallExpr, ProjectExpr, RangeExpr, RecordExpr,
+    Reduction, Stmt, UnaryExpr, UnaryOp, arity_mismatch,
 };
 pub(crate) use name::{LibraryMethod, Method, Name, Projection, same_name};
 pub(crate) use scopes::Scopes;

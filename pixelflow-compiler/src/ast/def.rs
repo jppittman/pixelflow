@@ -64,7 +64,11 @@ impl KernelDef {
     /// it, and lowering and emission lay a record parameter out by it, so no
     /// two stages can disagree about which record a type is.
     pub(crate) fn record_named(&self, ty: &Type) -> Option<RecordId> {
-        let name = bare_name(ty)?;
+        self.record_id(bare_name(ty)?)
+    }
+
+    /// Resolve a name in either a type or a record literal.
+    pub(crate) fn record_id(&self, name: &Ident) -> Option<RecordId> {
         self.records()
             .iter()
             .position(|record| same_name(&record.name, name))
@@ -150,6 +154,13 @@ pub(crate) struct RecordItem {
     /// The fields, in declaration order: the order a record parameter's
     /// uniforms are declared in.
     pub(crate) fields: Vec<RecordField>,
+}
+
+impl RecordItem {
+    /// A field has the same position in a parameter, literal and projection.
+    pub(crate) fn field_index(&self, name: &Ident) -> Option<usize> {
+        self.fields.iter().position(|f| same_name(&f.name, name))
+    }
 }
 
 /// One named field of a record. `sema` requires its type to be `f32`.

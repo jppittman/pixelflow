@@ -182,6 +182,25 @@ impl Optimize for Offered {
     }
 }
 
+#[test]
+fn only_a_reachable_derivative_defers_optimization() {
+    for (field, expected) in [(quote!(value), 1), (quote!(slope), 0)] {
+        let mut optimizer = crate::DwrtFree(Offered(0));
+        front_end(
+            quote! {
+                struct Sample { value: f32, slope: f32 }
+                pub fn projected() -> f32 {
+                    Sample { value: X * X, slope: DX(X * X) }.#field
+                }
+            },
+            &mut optimizer,
+        )
+        .expect("record projection expands");
+        let crate::DwrtFree(Offered(calls)) = optimizer;
+        assert_eq!(calls, expected);
+    }
+}
+
 /// An optimizer sees an entry with a per-call count because its bound is
 /// represented as a value child; a kernel argument is staged until the
 /// host call. A plain entry is offered too.

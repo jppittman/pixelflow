@@ -3,9 +3,9 @@
 
 use super::{FoldBound, Site};
 use crate::ast::{
-    BinaryOp, BlockExpr, Callable, CastExpr, Expr, FieldExpr, FnItem, FoldExpr, LetStmt,
-    LibraryMethod, Method, MethodCallExpr, Name, ProjectExpr, Projection, RecordId, Reduction,
-    Role, Scopes, Stmt, UnaryOp, same_name,
+    BinaryOp, BlockExpr, Callable, CastExpr, Expr, FieldExpr, FnItem, FoldExpr, LibraryMethod,
+    Method, MethodCallExpr, Name, ProjectExpr, Projection, RecordExpr, RecordId, Reduction, Role,
+    Scopes, Stmt, UnaryOp, same_name,
 };
 use crate::sema::{
     AnalyzedKernel, ConstValue, Count, Parameter, RangeScope, Scalar, folds_nested_too_deep,
@@ -40,25 +40,56 @@ impl Projection {
 /// A name in scope while a body is lowered.
 #[derive(Debug, Clone)]
 enum Binding<T, A> {
-    /// A value: a `let`'s node, an entry's parameter's uniform, or a
-    /// helper's parameter bound to its argument's node.
-    Value(T),
+    Value(Value<T>),
     /// A fold's index, a `usize`: its placeholder `Var` while the fold's
     /// body is built. A body reads it only as `i as f32`.
     Count(T),
-    /// A record: its fields' nodes, in field order — an entry's record
-    /// parameter's uniforms, a helper's record argument, or a `let` alias of
-    /// either. A record has no node of its own.
-    Record(RecordId, Rc<[T]>),
     /// A kernel: an entry's kernel-typed parameter, admitted, or a helper's
     /// bound to the one passed to it. It has no node of its own either; each
     /// application builds one.
     Kernel(A),
 }
 
-/// A record as a binding holds it: which record, and its fields' terms in
-/// field order.
-type RecordFields<T> = (RecordId, Rc<[T]>);
+/// A product is an ordered set of handles into the same site. Only a
+/// single term crosses the entry boundary.
+#[derive(Debug, Clone)]
+enum Value<T> {
+    Term(T),
+    Record(RecordId, Rc<[T]>),
+}
+
+impl<T: Clone> Value<T> {
+    fn term(self) -> T {
+        let Self::Term(term) = self else {
+            unreachable!("sema requires one term in a scalar position");
+        };
+        term
+    }
+
+    fn map(self, mut f: impl FnMut(T) -> T) -> Self {
+        match self {
+            Self::Term(term) => Self::Term(f(term)),
+            Self::Record(id, fields) => Self::Record(id, fields.iter().cloned().map(f).collect()),
+        }
+    }
+
+    fn zip(self, other: Self, mut f: impl FnMut(T, T) -> T) -> Self {
+        match (self, other) {
+            (Self::Term(a), Self::Term(b)) => Self::Term(f(a, b)),
+            (Self::Record(id, a), Self::Record(other_id, b)) => {
+                assert_eq!(id, other_id, "sema checks the nominal type of each arm");
+                assert_eq!(a.len(), b.len(), "each record supplies every field");
+                let fields = a
+                    .iter()
+                    .cloned()
+                    .zip(b.iter().cloned())
+                    .map(|(a, b)| f(a, b));
+                Self::Record(id, fields.collect())
+            }
+            _ => unreachable!("sema requires both arms to have the same type"),
+        }
+    }
+}
 
 /// The monoid a fold's spelling names.
 fn monoid(reduction: Reduction) -> Monoid {
@@ -109,7 +140,7 @@ pub(crate) fn lower_with<S: Site>(
     let mut locals = Scopes::default();
     for parameter in analyzed.parameters(entry.params) {
         let (name, binding) = match parameter {
-            Parameter::Scalar(name) => (name, Binding::Value(scalar(site, name))),
+            Parameter::Scalar(name) => (name, Binding::Value(Value::Term(scalar(site, name)))),
             Parameter::Count(name) => (
                 name,
                 Binding::Count(site.uniform(Scalar::Count(name.clone()))),
@@ -119,7 +150,7 @@ pub(crate) fn lower_with<S: Site>(
                     .iter()
                     .map(|field| site.uniform(Scalar::Field(name.clone(), field.name.clone())))
                     .collect();
-                (name, Binding::Record(id, uniforms))
+                (name, Binding::Value(Value::Record(id, uniforms)))
             }
         };
         locals.bind(Name::of(name), binding);
@@ -169,11 +200,11 @@ struct Lowering<'a, S: Site> {
 }
 
 impl<S: Site> Lowering<'_, S> {
-    /// Translate an AST node into a term at the site, resolving `let`-bound
-    /// locals via the frame's scopes. Each binding maps to a single term, so
-    /// a local used twice is one node and the arena is a DAG rather than
-    /// duplicated subtrees.
     fn lower(&mut self, expr: &Expr) -> syn::Result<S::Term> {
+        Ok(self.value(expr)?.term())
+    }
+
+    fn value(&mut self, expr: &Expr) -> syn::Result<Value<S::Term>> {
         match expr {
             Expr::Ident(name) => self.resolve(name),
 
@@ -181,25 +212,27 @@ impl<S: Site> Lowering<'_, S> {
                 use crate::ast::LiteralLift;
                 if let Some(lift) = lit.lift.get() {
                     let word = match lift {
-                        LiteralLift::Field(ty) => return self.site.field_literal(ty, lit),
+                        LiteralLift::Field(ty) => {
+                            return self.site.field_literal(ty, lit).map(Value::Term);
+                        }
                         LiteralLift::Word(word) => *word,
                     };
                     // Each half is exactly representable by a scalar literal.
                     let lo = self.site.constant((word & 0xffff) as f32);
                     let low = self.site.unary(OpKind::TruncToInt, lo);
                     if word <= 0xffff {
-                        return Ok(low);
+                        return Ok(Value::Term(low));
                     }
                     let hi = self.site.constant((word >> 16) as f32);
                     let high = self.site.unary(OpKind::TruncToInt, hi);
                     let shift = self.site.constant(16.);
                     let shifted = self.site.binary(OpKind::Shl, [high, shift]);
-                    return Ok(self.site.binary(OpKind::BitOr, [shifted, low]));
+                    return Ok(Value::Term(self.site.binary(OpKind::BitOr, [shifted, low])));
                 }
                 let value = lit
                     .f32_value()
                     .expect("sema refuses a literal that is no `f32`");
-                Ok(self.site.constant(value))
+                Ok(Value::Term(self.site.constant(value)))
             }
 
             Expr::Binary(binary) => {
@@ -225,7 +258,7 @@ impl<S: Site> Lowering<'_, S> {
                     BinaryOp::Shl => OpKind::Shl,
                 };
 
-                Ok(self.site.binary(op, [lhs, rhs]))
+                Ok(Value::Term(self.site.binary(op, [lhs, rhs])))
             }
 
             Expr::Unary(unary) => {
@@ -233,12 +266,12 @@ impl<S: Site> Lowering<'_, S> {
                 let op = match unary.op {
                     UnaryOp::Neg => OpKind::Neg,
                 };
-                Ok(self.site.unary(op, operand))
+                Ok(Value::Term(self.site.unary(op, operand)))
             }
 
             Expr::MethodCall(call) => self.lower_method_call(call),
 
-            Expr::Project(project) => self.lower_projection(project),
+            Expr::Project(project) => self.lower_projection(project).map(Value::Term),
 
             // A name in scope is resolved first, as `sema` resolves it: a
             // kernel is applied, and any other binding is not a function.
@@ -254,7 +287,7 @@ impl<S: Site> Lowering<'_, S> {
                         unreachable!("sema refuses applying a name that is not a kernel");
                     };
                     let kernel = kernel.clone();
-                    return self.apply(kernel, &call.args);
+                    return self.apply(kernel, &call.args).map(Value::Term);
                 }
                 let helper = self.program.helpers.get(&func).copied().expect(
                     "`sema` refuses a call to anything but a kernel, a helper or a projection",
@@ -262,22 +295,22 @@ impl<S: Site> Lowering<'_, S> {
                 self.inline(helper, &call.args)
             }
 
-            // The choice, the same node `.select` lowers to: `If(m, a, b)`
-            // is `if m then a else b`.
             Expr::If(choice) => {
                 let cond = self.lower(&choice.cond)?;
                 let then = self.lower_block(&choice.then_branch)?;
-                let otherwise = self.lower(&choice.else_branch)?;
-                Ok(self.site.ternary(OpKind::If, [cond, then, otherwise]))
+                let otherwise = self.value(&choice.else_branch)?;
+                Ok(self.select(cond, then, otherwise))
             }
 
-            Expr::Fold(fold) => self.lower_fold(fold),
+            Expr::Fold(fold) => self.lower_fold(fold).map(Value::Term),
 
-            Expr::Cast(cast) => self.lower_cast(cast),
+            Expr::Cast(cast) => self.lower_cast(cast).map(Value::Term),
 
-            Expr::Field(field) => Ok(self.lower_field(field)),
+            Expr::Record(record) => self.lower_record(record),
 
-            Expr::Paren(inner) => self.lower(inner),
+            Expr::Field(field) => self.lower_field(field).map(Value::Term),
+
+            Expr::Paren(inner) => self.value(inner),
 
             Expr::Block(block) => self.lower_block(block),
         }
@@ -371,32 +404,46 @@ impl<S: Site> Lowering<'_, S> {
         Ok(self.site.constant(count as f32))
     }
 
-    /// `p.x0`: the node of one field of a record binding.
-    ///
-    /// A record is only ever written by name, and read at a field it has
-    /// (`sema` refuses anything else).
-    fn lower_field(&self, field: &FieldExpr) -> S::Term {
-        let (record, fields) = self
-            .record_named(&field.base)
-            .expect("sema refuses a field read of anything but a record by name");
+    fn lower_record(&mut self, literal: &RecordExpr) -> syn::Result<Value<S::Term>> {
+        let def = &self.program.analyzed.def;
+        let id = def
+            .record_id(&literal.name)
+            .expect("sema resolves every record");
+        let fields = def
+            .record(id)
+            .fields
+            .iter()
+            .map(|field| {
+                let (_, init) = literal
+                    .fields
+                    .iter()
+                    .find(|(name, _)| same_name(name, &field.name))
+                    .expect("sema checks every field is initialized once");
+                self.lower(init)
+            })
+            .collect::<syn::Result<_>>()?;
+        Ok(Value::Record(id, fields))
+    }
+
+    fn lower_field(&mut self, field: &FieldExpr) -> syn::Result<S::Term> {
+        let Value::Record(id, fields) = self.value(&field.base)? else {
+            unreachable!("sema checks the base of every field projection");
+        };
         let index = self
             .program
             .analyzed
             .def
-            .record(record)
-            .fields
-            .iter()
-            .position(|f| same_name(&f.name, &field.member))
-            .expect("sema refuses a field the record does not have");
-        fields[index].clone()
+            .record(id)
+            .field_index(&field.member)
+            .expect("sema checks that the record has this field");
+        Ok(fields[index].clone())
     }
 
-    /// The record binding `expr` names, if it names one.
-    fn record_named(&self, expr: &Expr) -> Option<RecordFields<S::Term>> {
-        match self.frame.locals.lookup(&Name::of(expr.named()?))? {
-            Binding::Record(record, fields) => Some((*record, Rc::clone(fields))),
-            Binding::Value(_) | Binding::Count(_) | Binding::Kernel(_) => None,
-        }
+    /// Both `if` and `.select` distribute the same mask over the chosen fields.
+    fn select(&mut self, mask: S::Term, yes: Value<S::Term>, no: Value<S::Term>) -> Value<S::Term> {
+        yes.zip(no, |a, b| {
+            self.site.ternary(OpKind::If, [mask.clone(), a, b])
+        })
     }
 
     /// The kernel binding `expr` names, if it names one: a kernel is only
@@ -404,39 +451,51 @@ impl<S: Site> Lowering<'_, S> {
     fn kernel_named(&self, expr: &Expr) -> Option<S::Argument> {
         match self.frame.locals.lookup(&Name::of(expr.named()?))? {
             Binding::Kernel(kernel) => Some(kernel.clone()),
-            Binding::Value(_) | Binding::Count(_) | Binding::Record(..) => None,
+            Binding::Value(_) | Binding::Count(_) => None,
         }
     }
 
-    /// `receiver.method(args)`: the operands are lowered in order, receiver
-    /// first, then the method builds its one node. The parser resolved the
-    /// method at this arity, so a method always finds the operands it takes.
-    fn lower_method_call(&mut self, call: &MethodCallExpr) -> syn::Result<S::Term> {
-        let receiver = self.lower(&call.receiver)?;
-        let mut args = Vec::with_capacity(call.args.len());
-        for arg in &call.args {
-            args.push(self.lower(arg)?);
-        }
-        let mut args = args.into_iter();
+    fn lower_method_call(&mut self, call: &MethodCallExpr) -> syn::Result<Value<S::Term>> {
+        let receiver = self.value(&call.receiver)?;
+        let mut args = call.args.iter();
         let mut operand = || args.next().expect(RESOLVED_AT_ITS_ARITY);
         Ok(match call.method {
-            // Arena expressions are values, so `.clone()` is the identity.
             Method::Clone => receiver,
-            Method::At => self.site.warp(receiver, [operand(), operand()]),
+            Method::At => {
+                let at = [self.lower(operand())?, self.lower(operand())?];
+                receiver.map(|field| self.site.warp(field, at.clone()))
+            }
+            Method::Op(OpKind::If) => {
+                let yes = self.value(operand())?;
+                let no = self.value(operand())?;
+                self.select(receiver.term(), yes, no)
+            }
             // Primitive ops: one `OpKind` per (name, arity), read from the
             // single table `OpKind::from_method_call` resolves against.
-            Method::Op(op) => match call.args.len() {
-                0 => self.site.unary(op, receiver),
-                1 => self.site.binary(op, [receiver, operand()]),
-                2 => self.site.ternary(op, [receiver, operand(), operand()]),
-                _ => unreachable!("OpKind::from_method_call only resolves ops of arity 1..=3"),
-            },
-            // Library, not primitives: the IR's one definition of each,
-            // which `Kernel`'s method of the same name builds too.
-            Method::Library(LibraryMethod::Fract) => self.site.fract(receiver),
-            Method::Library(LibraryMethod::Hypot) => self.site.hypot([receiver, operand()]),
+            Method::Op(op) => {
+                let a = receiver.term();
+                Value::Term(match call.args.len() {
+                    0 => self.site.unary(op, a),
+                    1 => {
+                        let b = self.lower(operand())?;
+                        self.site.binary(op, [a, b])
+                    }
+                    2 => {
+                        let b = self.lower(operand())?;
+                        let c = self.lower(operand())?;
+                        self.site.ternary(op, [a, b, c])
+                    }
+                    _ => unreachable!("OpKind::from_method_call only resolves ops of arity 1..=3"),
+                })
+            }
+            Method::Library(LibraryMethod::Fract) => Value::Term(self.site.fract(receiver.term())),
+            Method::Library(LibraryMethod::Hypot) => {
+                let other = self.lower(operand())?;
+                Value::Term(self.site.hypot([receiver.term(), other]))
+            }
             Method::Library(LibraryMethod::Clamp) => {
-                self.site.clamp(receiver, [operand(), operand()])
+                let bounds = [self.lower(operand())?, self.lower(operand())?];
+                Value::Term(self.site.clamp(receiver.term(), bounds))
             }
         })
     }
@@ -462,7 +521,7 @@ impl<S: Site> Lowering<'_, S> {
     /// frame of its own: the helper's parameters are its base scope, and
     /// nothing of the caller's — no local or entry parameter
     /// parameter — is visible.
-    fn inline(&mut self, helper: &FnItem, args: &[Expr]) -> syn::Result<S::Term> {
+    fn inline(&mut self, helper: &FnItem, args: &[Expr]) -> syn::Result<Value<S::Term>> {
         assert_eq!(
             args.len(),
             helper.params.len(),
@@ -471,10 +530,9 @@ impl<S: Site> Lowering<'_, S> {
         );
         let mut locals = Scopes::default();
         for (param, arg) in helper.params.iter().zip(args) {
-            let binding = match (self.record_named(arg), self.kernel_named(arg)) {
-                (Some((record, fields)), _) => Binding::Record(record, fields),
-                (None, Some(kernel)) => Binding::Kernel(kernel),
-                (None, None) => Binding::Value(self.lower(arg)?),
+            let binding = match self.kernel_named(arg) {
+                Some(kernel) => Binding::Kernel(kernel),
+                None => Binding::Value(self.value(arg)?),
             };
             locals.bind(Name::of(&param.name), binding);
         }
@@ -487,7 +545,7 @@ impl<S: Site> Lowering<'_, S> {
         // not be the caller's, or its rename would reach the caller's index
         // through the argument (pinned against rustc and the builder).
         let caller = std::mem::replace(&mut self.frame, callee);
-        let body = self.lower(&helper.body);
+        let body = self.value(&helper.body);
         self.frame = caller;
         body
     }
@@ -503,11 +561,11 @@ impl<S: Site> Lowering<'_, S> {
     /// lowering that is right only because an earlier stage refused its
     /// input is one refactor away from that bug. For the same reason a
     /// coordinate in a helper is refused here too, not only in `sema`.
-    fn resolve(&mut self, ident: &Ident) -> syn::Result<S::Term> {
+    fn resolve(&mut self, ident: &Ident) -> syn::Result<Value<S::Term>> {
         let name = &Name::of(ident);
         if let Some(binding) = self.frame.locals.lookup(name) {
             let Binding::Value(id) = binding else {
-                unreachable!("sema refuses `{name}` read as a value: it is no `f32` or `bool`");
+                unreachable!("sema refuses `{name}` read as a value");
             };
             return Ok(id.clone());
         }
@@ -516,7 +574,7 @@ impl<S: Site> Lowering<'_, S> {
         // parameter named X or Y, so the two stages agree without one
         // relying on the other's refusal.
         match self.program.analyzed.consts.get(name) {
-            Some(&ConstValue::F32(value)) => return Ok(self.site.constant(value)),
+            Some(&ConstValue::F32(value)) => return Ok(Value::Term(self.site.constant(value))),
             Some(ConstValue::Usize(_)) => {
                 unreachable!("sema refuses the `usize` const `{name}` read as a value")
             }
@@ -526,7 +584,7 @@ impl<S: Site> Lowering<'_, S> {
             .coordinate()
             .unwrap_or_else(|| unreachable!("sema refuses the unknown name `{name}`"));
         match self.frame.role {
-            Role::Entry => Ok(self.site.coordinate(axis)),
+            Role::Entry => Ok(Value::Term(self.site.coordinate(axis))),
             Role::Helper => Err(syn::Error::new(
                 ident.span(),
                 format!("`{name}` in a helper: a helper takes its coordinates as arguments"),
@@ -535,25 +593,14 @@ impl<S: Site> Lowering<'_, S> {
     }
 
     /// A block's `let`s live in a scope of their own, which ends with it.
-    fn lower_block(&mut self, block: &BlockExpr) -> syn::Result<S::Term> {
+    fn lower_block(&mut self, block: &BlockExpr) -> syn::Result<Value<S::Term>> {
         self.frame.locals.push_scope();
         let value = self.lower_block_contents(block);
         self.frame.locals.pop_scope();
         value
     }
 
-    /// What a `let` binds its name to: its initializer's node, or — a record
-    /// being aliased — the same fields.
-    fn let_binding(&mut self, let_stmt: &LetStmt) -> syn::Result<Binding<S::Term, S::Argument>> {
-        match self.record_named(&let_stmt.init) {
-            Some((record, fields)) => Ok(Binding::Record(record, fields)),
-            None => Ok(Binding::Value(self.lower(&let_stmt.init)?)),
-        }
-    }
-
-    /// A block's statements in order, then its value, in the scope the
-    /// caller opened for it.
-    fn lower_block_contents(&mut self, block: &BlockExpr) -> syn::Result<S::Term> {
+    fn lower_block_contents(&mut self, block: &BlockExpr) -> syn::Result<Value<S::Term>> {
         for stmt in &block.stmts {
             match stmt {
                 // Every initializer before any name: `let (a, b) = (b, a);`
@@ -562,7 +609,7 @@ impl<S: Site> Lowering<'_, S> {
                 Stmt::Let(lets) => {
                     let mut bindings = Vec::with_capacity(lets.len());
                     for let_stmt in lets {
-                        bindings.push(self.let_binding(let_stmt)?);
+                        bindings.push(Binding::Value(self.value(&let_stmt.init)?));
                     }
                     for (let_stmt, binding) in lets.iter().zip(bindings) {
                         self.frame.locals.bind(Name::of(&let_stmt.name), binding);
@@ -571,7 +618,7 @@ impl<S: Site> Lowering<'_, S> {
                 // A non-binding statement has no value to thread; lower it so
                 // any nested error surfaces, then discard the id.
                 Stmt::Expr(e) => {
-                    self.lower(e)?;
+                    self.value(e)?;
                 }
             }
         }
@@ -579,6 +626,6 @@ impl<S: Site> Lowering<'_, S> {
             .expr
             .as_ref()
             .expect("sema refuses a block with no final expression");
-        self.lower(value)
+        self.value(value)
     }
 }

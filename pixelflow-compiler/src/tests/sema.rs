@@ -798,59 +798,69 @@ fn a_record_is_named_aliased_passed_and_read_by_field() {
     }));
 }
 
-/// A record where a value is expected — in arithmetic, a comparison, a
-/// method, a fold, a statement — or computed, chosen or returned, is
-/// refused, naming Phase D (D7).
 #[test]
-fn a_record_used_as_a_value_or_computed_is_refused_naming_phase_d() {
-    let cases: [(TokenStream, &str); 9] = [
-        (
-            quote! { pub fn f(p: Row) -> f32 { p + 1.0 } },
-            "the record `Row` where a value is expected",
-        ),
-        (
-            quote! { pub fn f(p: Row, q: Row) -> bool { p == q } },
-            "the record `Row` where a value is expected",
-        ),
-        (
-            quote! { pub fn f(p: Row) -> f32 { p.sqrt() } },
-            "the record `Row` where a value is expected",
-        ),
-        (
-            quote! { pub fn f(p: Row) -> f32 { (0..2).map(|i| p).sum() } },
-            "the record `Row` where a value is expected",
-        ),
-        (
-            quote! { pub fn f(p: Row) -> f32 { p; X } },
-            "the record `Row` where a value is expected",
-        ),
-        (
-            quote! { pub fn f(p: Row, q: Row) -> f32 { (if X < Y { p } else { q }).x0 } },
-            "an `if` choosing between records",
-        ),
-        (
-            quote! { pub fn f(p: Row) -> f32 { ({ p }).x0 } },
-            "a record computed by an expression",
-        ),
-        (
-            quote! {
-                fn h(p: Row) -> f32 { p.x0 }
-                pub fn f(p: Row) -> f32 { h(p.clone()) }
-            },
-            "a record computed by an expression",
-        ),
-        (
-            quote! { pub fn f(p: Row) -> Row { p } },
-            "a `fn` returning the record `Row`",
-        ),
-    ];
-    for (body, expected) in cases {
+fn a_record_can_be_computed_and_projected_in_a_body() {
+    accepted(with_row(quote! {
+        fn make(s: f32) -> Row { Row { s, x0: s + 1.0 } }
+        fn h(p: Row) -> f32 { p.x0 }
+        pub fn f(p: Row, q: Row) -> f32 {
+            let r: Row = if X < Y { p } else { make(Y) };
+            let v = (X < Y).select(r, q).at(Y, X);
+            h(v.clone()) + ({ p }).x0 + make(X).s
+        }
+    }));
+}
+
+#[test]
+fn scalar_operations_still_require_a_projection() {
+    for body in [
+        quote! { pub fn f(p: Row) -> f32 { p + 1.0 } },
+        quote! { pub fn f(p: Row, q: Row) -> bool { p == q } },
+        quote! { pub fn f(p: Row) -> f32 { p.sqrt() } },
+        quote! { pub fn f(p: Row) -> f32 { (0..2).map(|i| p).sum() } },
+        quote! { pub fn f(p: Row) -> f32 { p.at(p, Y).s } },
+    ] {
         let err = refusal(with_row(body));
-        assert!(
-            err.contains(expected) && err.contains("D7"),
-            "expected `{expected}` and `D7`, got: {err}"
-        );
+        assert!(err.contains("expected `f32`, found `Row`"), "got: {err}");
     }
+    let err = refusal(with_row(quote! { pub fn f(p: Row) -> Row { p } }));
+    assert!(
+        err.contains("an entry cannot return the record `Row`"),
+        "got: {err}"
+    );
+}
+
+#[test]
+fn a_projection_checks_even_unused_initializers_and_both_arms() {
+    for (value, expected) in [
+        (quote! { Missing { x0: X } }, "unknown record `Missing`"),
+        (quote! { Row { x0: X } }, "missing field `s`"),
+        (
+            quote! { Row { x0: X, s: Y, s: X } },
+            "field `s` specified twice",
+        ),
+        (quote! { Row { x0: X, bad: Y } }, "no field `bad`"),
+        (quote! { Row { x0: X, s: X < Y } }, "field `Row.s`"),
+        (
+            quote! { if X < Y { p } else { q } },
+            "expected `Row`, found `Col`",
+        ),
+        (
+            quote! { (X < Y).select(p, q) },
+            "expected `Row`, found `Col`",
+        ),
+    ] {
+        let err = refusal(with_row(quote! {
+            struct Col { x0: f32, s: f32 }
+            pub fn f(p: Row, q: Col) -> f32 { (#value).x0 }
+        }));
+        assert!(err.contains(expected), "expected `{expected}`, got: {err}");
+    }
+    let err = refusal(with_row(quote! {
+        fn recursive(x: f32) -> Row { Row { x0: x, s: recursive(x).s } }
+        pub fn f() -> f32 { recursive(X).x0 }
+    }));
+    assert!(err.contains("recursion is refused"), "got: {err}");
 }
 
 /// A field is one of the record's, and only a record has fields; a

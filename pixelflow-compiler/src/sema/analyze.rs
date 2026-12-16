@@ -28,11 +28,8 @@ use super::consts::evaluate_consts;
 /// to nothing, but writing it is what keeps index arithmetic out of the
 /// language.
 ///
-/// A record is its `f32` fields under one name (§1.3). It has
-/// no lane of its own: lowering flattens it, so a record is written only by
-/// name — a parameter, a `let` alias, an argument passed on — and read only
-/// by field. Anything that would compute one, choose one or return one is
-/// Phase D (D7).
+/// A record denotes its named `f32` fields. A helper can return one, and
+/// an entry projects the fields it needs before handing the IR one root.
 ///
 /// A kernel is a function of the two coordinates the host
 /// supplies at run time: a parameter typed `impl Fn(f32, f32) -> f32`
@@ -484,7 +481,7 @@ impl<'a> Items<'a> {
         for param in &f.params {
             params.push(self.param_type(param, role)?);
         }
-        let ret = self.return_type(&f.ret)?;
+        let ret = self.return_type(&f.ret, role)?;
         if role == Role::Entry
             && matches!(ret, Ty::Field(_))
             && params
@@ -511,9 +508,8 @@ impl<'a> Items<'a> {
         Ok(Signature { role, params, ret })
     }
 
-    /// What a `fn` returns: an `f32`, a `u32` or a `bool`. A record return is Phase
-    /// D (D7): it lowers to one program per field, or to a packed word.
-    fn return_type(&self, ty: &Type) -> syn::Result<Ty> {
+    /// Inlined helpers may return a record. Each public entry still has a single result.
+    fn return_type(&self, ty: &Type, role: Role) -> syn::Result<Ty> {
         if FunctionType::of(ty) != FunctionType::NotOne {
             return Err(syn::Error::new_spanned(
                 ty,
@@ -527,14 +523,14 @@ impl<'a> Items<'a> {
             ));
         }
         if let Some(record) = self.def.record_named(ty) {
+            if role == Role::Helper {
+                return Ok(Ty::Record(record));
+            }
             return Err(syn::Error::new_spanned(
                 ty,
                 format!(
-                    "a `fn` returning the record `{}`\n\
-                     \n\
-                     note: a kernel `fn` returns an `f32`, a `u32` or a `bool`; a record parameter's \
-                     fields are read by name, `p.x0`\n\
-                     note: returning a record (`-> Rgba`) is Phase D (D7 of {PLAN})",
+                    "an entry cannot return the record `{}`\n\
+                     help: return the record from a private helper and project a field in the entry",
                     self.def.record(record).name
                 ),
             ));
