@@ -137,7 +137,7 @@ pub(crate) trait Schedule: PixelCost {
     }
 }
 impl<T: PixelCost> Schedule for T {}
-struct Cpu;
+pub(crate) struct Cpu;
 impl PixelCost for Cpu {
     fn frame_cost(&self, frame: &TilePlan) -> u128 {
         frame.cost
@@ -241,23 +241,9 @@ fn rows(
         uniforms,
     } = link;
     let code = entry.rows.get(|| {
-        let lanes =
-            core::num::NonZeroU32::new((crate::jit_vector_bytes() / 4) as u32).expect("SIMD width");
-        if crate::isa::detect() != crate::isa::Isa::Neon
-            || !shape.extent()[0].is_multiple_of(2 * lanes.get())
-        {
-            return Ok(Arc::new(
-                Cpu.compile(kernel, shape, &buffers, &uniforms)?.code,
-            ));
-        }
-        let program = pixelflow_search::runtime::optimize_columns(kernel.term(), shape, lanes)
-            .map_err(CompileError::Optimization)?;
-        crate::backend::with_linked(&program.term, &buffers, &uniforms, |arena, root| {
-            Ok(Arc::new(
-                crate::pipeline::compile_with_product(arena.term(root), shape, program.product)?
-                    .code,
-            ))
-        })
+        Ok(Arc::new(
+            Cpu.compile_rows(kernel, shape, &buffers, &uniforms)?.code,
+        ))
     })?;
     Ok(Linked {
         kernel: code,
