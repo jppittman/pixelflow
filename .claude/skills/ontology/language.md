@@ -137,7 +137,7 @@
   A uniform's default stays out of the key, while
   a discrete kernel's lattice is in it, as an extent is. The instruction chosen for a binding time
   (gather, broadcast, uniform load) is codegen's business.
-- **Lives:** `ExprNode::{Var, Uniform, Ref}` (no `Buffer`: bound buffers are retired, kernels-evaluate-kernels §2)
+- **Lives:** `ExprData::{Var, Uniform, Ref}` (no `Buffer`: bound buffers are retired, kernels-evaluate-kernels §2)
   (`pixelflow-ir/src/arena.rs`); `Variance` (`pixelflow-ir/src/variance.rs`).
   Decided in `2026-09-10-one-name-bound-later.md` §1–§5 (status Draft) and
   the-language-is-kernel §1.4, D1. `pixelflow-compiler/tests/binding_times.rs`.
@@ -196,7 +196,7 @@
   - A font holds about 16k uniforms, so the uniform chain is 64-bit.
   - `uniform_slot_for`'s linear search is quadratic on the zoom path, so how
     the host finds each instance's slots is open (O3).
-- **Lives:** `ExprNode::Uniform(UniformId)`, `UniformId(pub u64)`,
+- **Lives:** `ExprData::Uniform(UniformId)`, `UniformId(pub u64)`,
   `UniformIdentity(u64)`, `UniformDecl`, `ExprArena::uniform_slot_for`
   (`pixelflow-ir/src/arena.rs`); `pixelflow_ir::Uniform`
   (`pixelflow-ir/src/kernel.rs`); `UniformBlock`
@@ -342,7 +342,7 @@
     past lowering the schedule's `Var` holds one (`ScheduledOp::Var(Binder)`),
     so codegen decodes no range.
   - Once collapse has run, the axiom ranges have no reason to exist.
-- **Lives:** `ExprNode::Var(u8)` (`pixelflow-ir/src/arena.rs`), whose doc
+- **Lives:** `ExprData::Var(u8)` (`pixelflow-ir/src/expr.rs`), whose doc
   still lists "a parameter placeholder"; `ENode::Var(u8)`
   (`pixelflow-search/src/egraph/node.rs`), whose doc still says
   "0=X, 1=Y, 2=Z, 3=W". Decided in lattice-is-the-index §9.1 and
@@ -365,7 +365,7 @@
 - **Follows:** with "everything not structural is a uniform" (2026-09-25),
   Param's job is gone. `ENode::Param` and the macro tier's saturation are
   "deleted, not completed" (one-pipeline M1–M5, F4).
-- **Lives:** `ExprNode::Param(u8)` (`pixelflow-ir/src/arena.rs`),
+- **Lives:** `ExprData::Param(u8)` (`pixelflow-ir/src/expr.rs`),
   `ENode::Param(u8)` (`pixelflow-search/src/egraph/node.rs`),
   `Declined::Param` (`pixelflow-search/src/egraph/insert.rs`). Decided in
   macro-tier-is-arena-native and `2026-09-10-a-surviving-reduce-is-a-loop.md`
@@ -440,7 +440,7 @@
   - The style sense of "fold".
   - Superseded: "**a `Reduce` is not a loop** … emitted as `len()` copies"
     (a-fold-is-a-node §9, retracted 2026-09-10); `expand_reduce` (deleted
-    2026-10-03); `ExprNode::Acc` (built and reverted: "A node every consumer
+    2026-10-03); `ExprData::Acc` (built and reverted: "A node every consumer
     refuses, including its target, is not a node in the language").
 - **Follows:**
   - The empty fold is the monoid's identity, so its variance is `CONST`
@@ -456,7 +456,7 @@
   - Walkers must ask `children_slice` rather than match a case: "Thirty
     walkers matched a case to read a property", and a new variant was
     silently skipped.
-- **Lives:** `ExprNode::Reduce` (`pixelflow-ir/src/arena.rs`),
+- **Lives:** `ExprData::Reduce` (`pixelflow-ir/src/expr.rs`),
   `pixelflow_ir::fold::Fold { monoid, binder, lo, hi, stride }`
   (`pixelflow-ir/src/fold.rs`), `ENode::Reduce`
   (`pixelflow-search/src/egraph/node.rs`), `ScheduledOp::Reduce`,
@@ -508,7 +508,7 @@
   The allocator estimates trips when the range is unknown.
 - **Lives:** `Fold { monoid, binder, stride }`, `Bound`, `FoldHeader`,
   `Fold::EXACT_BOUND` and `KnownRange` (`pixelflow-ir/src/fold.rs`); bounds
-  belong to `ExprNode::Reduce`. Decided in a-fold-is-a-node §3,
+  belong to `ExprData::Reduce`. Decided in a-fold-is-a-node §3,
   a-surviving-reduce-is-a-loop §1 and §5, the-language-is-kernel §1.5,
   and a-bound-is-a-value §3.1.
 
@@ -669,7 +669,7 @@
     above cannot be constructed.
   - Crossing domains needs an explicit op (`TruncToInt`/`IntToFloat`).
   - In codegen a constant is a value (see Constant pool).
-- **Lives:** `ExprNode::Const(f32)` and the private `NodeData::Const(u32)`
+- **Lives:** `ExprData::Const(f32)` and the private `NodeData::Const(u32)`
   (`pixelflow-ir/src/arena.rs`), `ENode::Const(u32)`
   (`pixelflow-search/src/egraph/node.rs`), `pixelflow_ir::dyadic::Dyadic`
   (`pixelflow-ir/src/dyadic.rs`); decided in
@@ -751,7 +751,7 @@
     (see Compile cache key).
   - A loop body is "a reference to a DAG section", so peeling a fold whose
     body is a `Ref` needs L4 and L5.
-- **Lives:** `ExprNode::Ref(KernelKey)` (`pixelflow-ir/src/arena.rs`),
+- **Lives:** `ExprData::Ref(KernelKey)` (`pixelflow-ir/src/expr.rs`),
   `Kernel::by_ref` (`pixelflow-ir/src/kernel.rs`), `KernelStore`
   (`pixelflow-ir/src/store.rs`), `passes::{expand_refs, link}`
   (`pixelflow-ir/src/passes.rs`), the unit leaf `ENode::Ref` and
@@ -793,7 +793,7 @@
   (`pixelflow-search/src/egraph/rules.rs`). Decided in composition-is-linking
   §2 and §2.1, uniform-slot-identity §2.1 and §3.1, and
   `2026-09-02-optimizer-api.md` §6.1. Today `KernelKey`'s doc justifies 64
-  bits by a 16-byte `ExprNode` cap that is now `<= 32`. The reason is
+  bits by a 16-byte node cap that is now `<= 32`. The reason is
   stale; the width is correct.
 
 ### Table, Buffer, Gather, Broadcast (not language ops)
@@ -805,7 +805,7 @@
   (kernels-evaluate-kernels §2). The language has no read of memory. Evaluating
   a discrete kernel at `(u, v)` is the one operation; the backend realizes it as
   a broadcast, a contiguous load or a gather, chosen from variance. The IR has no
-  gather and no bound buffer; the backend does. Today `ExprNode::Buffer` and
+  gather and no bound buffer; the backend does. Today `ExprData::Buffer` and
   `OpKind::Gather` still exist (see Lives).
 - **Is not:**
   - Something an author writes: "You should not know that you are doing a
@@ -835,7 +835,7 @@
     stands: "the API for bounding a kernel to a range should *require* the
     value outside it". Clamp-to-edge is "the instruction's answer, not the
     denotation's".
-- **Lives:** `ExprNode::Buffer(BufferId)`, `BufferDecl`
+- **Lives:** `ExprData::Buffer(BufferId)`, `BufferDecl`
   (`pixelflow-ir/src/arena.rs`), `OpKind::{Gather, RawGather}`
   (`pixelflow-ir/src/kind.rs`), `passes::expand_gather`,
   `ScheduledOp::{Gather, Broadcast}` (`pixelflow-codegen/src/program/mod.rs`),
@@ -923,7 +923,7 @@
   `2026-09-09-exprarena-on-dag.md` §1–§3 and `2026-08-17-cost-model-domain.md`
   J1. Today `ExprId(pub u32)` is public and forgeable. Retiring it for
   `Node`/`Rooted` is Stage D, not started, and `ExprId` is narrower than the
-  64-bit rule. `ExprArena`, `ExprNode` and `pub mod arena` are re-exported
+  64-bit rule. `ExprArena`, `ExprId` and `pub mod arena` are re-exported
   publicly from `pixelflow-ir/src/lib.rs`, so the arena is visible to
   consumers.
 

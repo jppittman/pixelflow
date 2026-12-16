@@ -374,17 +374,7 @@ mod tests {
     }
 
     fn reachable_nodes(arena: &ExprArena, root: ExprId) -> usize {
-        let mut seen = vec![false; arena.len()];
-        let mut stack = vec![root];
-        let mut count = 0;
-        while let Some(id) = stack.pop() {
-            if std::mem::replace(&mut seen[id.0 as usize], true) {
-                continue;
-            }
-            count += 1;
-            stack.extend(arena.children(id));
-        }
-        count
+        arena.at(root).node_count()
     }
 
     /// Research harness: dump the packed kernel's machine code and hot-loop
@@ -542,7 +532,7 @@ mod tests {
 
     #[test]
     fn fixed_geometry_folds_metric_arithmetic() {
-        use pixelflow_ir::{ExprNode, LatticeShape, OpKind};
+        use pixelflow_ir::{ExprData, LatticeShape, OpKind};
         use pixelflow_search::runtime::optimize_runtime;
         let shape = CellGridShape {
             cols: 200,
@@ -576,11 +566,9 @@ mod tests {
             let (out, root) = &*optimized;
             let mut counts = std::collections::BTreeMap::new();
             let mut constants = Vec::new();
-            for (id, node) in out.nodes() {
-                *counts
-                    .entry(format!("{:?}", out.kind(id)))
-                    .or_insert(0usize) += 1;
-                if let ExprNode::Const(v) = node {
+            for node in out.dag().iter() {
+                *counts.entry(format!("{:?}", node.kind())).or_insert(0usize) += 1;
+                if let ExprData::Const(v) = *node {
                     constants.push(f32::from_bits(v.bits()));
                 }
             }
@@ -590,8 +578,9 @@ mod tests {
             );
             if label == "fixed" {
                 assert!(
-                    out.nodes()
-                        .all(|(id, _)| !matches!(out.kind(id), OpKind::Div | OpKind::Recip))
+                    out.dag()
+                        .iter()
+                        .all(|n| !matches!(n.kind(), OpKind::Div | OpKind::Recip))
                 );
                 for value in [0.1, 0.0625, 16.5] {
                     assert!(constants.contains(&value), "missing {value}");
@@ -1026,10 +1015,10 @@ mod tests {
                 use pixelflow_ir::OpKind;
                 let variance = pixelflow_ir::variance::table(out.dag());
                 let mut divisions = 0;
-                for (id, _) in out.nodes() {
-                    assert_ne!(out.kind(id), OpKind::Recip);
-                    if out.kind(id) == OpKind::Div {
-                        assert!(variance[out.at(id)].is_const());
+                for node in out.dag().iter() {
+                    assert_ne!(node.kind(), OpKind::Recip);
+                    if node.kind() == OpKind::Div {
+                        assert!(variance[node].is_const());
                         divisions += 1;
                     }
                 }
@@ -1346,16 +1335,11 @@ mod tests {
         path: &std::path::Path,
     ) {
         use core::fmt::Write as _;
-        use pixelflow_ir::Bound;
-        use pixelflow_ir::arena::ExprNode;
-        let len = arena.len();
-        let mut reachable = vec![false; len];
-        let mut stack = vec![root];
-        while let Some(id) = stack.pop() {
-            if core::mem::replace(&mut reachable[id.0 as usize], true) {
-                continue;
-            }
-            stack.extend(arena.children(id));
+        use pixelflow_ir::{ExprData, Node, SideTable};
+        let dag = arena.dag();
+        let mut reachable = dag.side_table(false);
+        for n in arena.at(root).descendants() {
+            reachable[n] = true;
         }
         let mut out = std::string::String::new();
         writeln!(out, "# pixelflow arena dump v1").expect("fmt");
@@ -1378,67 +1362,57 @@ mod tests {
         for decl in arena.uniforms() {
             writeln!(out, "uni {}", decl.default.to_bits()).expect("fmt");
         }
-        let mut dense: Vec<u32> = vec![u32::MAX; len];
+        let mut dense = dag.side_table(u32::MAX);
         let mut next = 0u32;
-        let d = |dense: &[u32], id: pixelflow_ir::ExprId| -> u32 {
-            let v = dense[id.0 as usize];
+        let d = |dense: &SideTable<u32>, n: Node<'_, ExprData>| -> u32 {
+            let v = dense[n];
             assert_ne!(v, u32::MAX, "child dumped before parent");
             v
         };
-        for idx in 0..len {
-            if !reachable[idx] {
+        for n in dag.iter() {
+            if !reachable[n] {
                 continue;
             }
-            let id = pixelflow_ir::ExprId(idx as u32);
-            match arena.node(id) {
-                ExprNode::Placeholder(identity) => {
+            let kids = n.kids();
+            match (*n, &*kids) {
+                (ExprData::Placeholder(identity), _) => {
                     panic!("snapshot: fold index scope {identity} escaped without its binder")
                 }
-                ExprNode::Var(i) => writeln!(out, "V {i}"),
-                ExprNode::Const(v) => writeln!(out, "C {}", v.bits()),
-                ExprNode::Buffer(b) => writeln!(out, "B {}", b.0),
-                ExprNode::Uniform(u) => writeln!(out, "Un {}", u.0),
-                ExprNode::Unary(k, a) => writeln!(out, "U {k:?} {}", d(&dense, a)),
-                ExprNode::Binary(k, a, b) => {
+                (ExprData::Var(i), _) => writeln!(out, "V {i}"),
+                (ExprData::Const(v), _) => writeln!(out, "C {}", v.bits()),
+                (ExprData::Buffer(b), _) => writeln!(out, "B {}", b.0),
+                (ExprData::Uniform(u), _) => writeln!(out, "Un {}", u.0),
+                (ExprData::Op(k), &[a]) => writeln!(out, "U {k:?} {}", d(&dense, a)),
+                (ExprData::Op(k), &[a, b]) => {
                     writeln!(out, "Bi {k:?} {} {}", d(&dense, a), d(&dense, b))
                 }
-                ExprNode::Ternary(k, a, b, c) => writeln!(
+                (ExprData::Op(k), &[a, b, c]) => writeln!(
                     out,
                     "T {k:?} {} {} {}",
                     d(&dense, a),
                     d(&dense, b),
                     d(&dense, c)
                 ),
-                // A fold survives the runtime tier now — it is representable
-                // in the e-graph and legalized after extraction — so the dump
-                // has a line for it rather than a panic.
                 // A value bound's child follows the body, as the header's
                 // marker says (`FoldHeader::to_bits`).
-                ExprNode::Reduce { lo, hi, body, .. } => {
-                    let values: std::string::String = [lo, hi]
-                        .into_iter()
-                        .filter_map(Bound::value)
-                        .map(|child| format!(" {}", d(&dense, child)))
+                (ExprData::Reduce(header), &[body, ref values @ ..]) => {
+                    let values: std::string::String = values
+                        .iter()
+                        .map(|&child| format!(" {}", d(&dense, child)))
                         .collect();
-                    writeln!(
-                        out,
-                        "R {} {}{values}",
-                        arena.fold_header(id).to_bits(),
-                        d(&dense, body)
-                    )
+                    writeln!(out, "R {} {}{values}", header.to_bits(), d(&dense, body))
                 }
-                other @ (ExprNode::Param(_)
-                | ExprNode::Nary(..)
-                | ExprNode::Ref(_)
-                | ExprNode::Apply(..)) => {
-                    panic!("{name}: production arena contains {other:?}, which optimize_runtime bails on")
+                (other, _) => {
+                    panic!(
+                        "{name}: production arena contains {other:?}, which optimize_runtime bails on"
+                    )
                 }
             }
             .expect("fmt");
-            dense[idx] = next;
+            dense[n] = next;
             next += 1;
         }
-        writeln!(out, "root {}", d(&dense, root)).expect("fmt");
+        writeln!(out, "root {}", d(&dense, arena.at(root))).expect("fmt");
         std::fs::write(path, out).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
     }
 }

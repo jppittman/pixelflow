@@ -13,16 +13,15 @@ use pixelflow_search::runtime::optimize_runtime;
 
 /// Collect the OpKinds reachable from `root`.
 fn reachable_kinds(arena: &ExprArena, root: ExprId) -> Vec<OpKind> {
-    let mut seen = vec![false; arena.len()];
-    let mut stack = vec![root];
+    let mut seen = arena.dag().side_table(false);
+    let mut stack = vec![arena.at(root)];
     let mut kinds = Vec::new();
-    while let Some(id) = stack.pop() {
-        let idx = id.0 as usize;
-        if std::mem::replace(&mut seen[idx], true) {
+    while let Some(n) = stack.pop() {
+        if std::mem::replace(&mut seen[n], true) {
             continue;
         }
-        kinds.push(arena.kind(id));
-        stack.extend(arena.children(id));
+        kinds.push(n.kind());
+        stack.extend(n.children());
     }
     kinds
 }

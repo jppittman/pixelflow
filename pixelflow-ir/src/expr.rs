@@ -69,7 +69,7 @@ pub enum ExprData {
     /// of the three that can be resolved back into graph.
     Ref(KernelKey),
     /// A named kernel evaluated at warped coordinates: `⟦k⟧[X := cx, Y := cy]`.
-    /// Two children, the warp. See [`ExprNode::Apply`](crate::arena::ExprNode::Apply).
+    /// Two children, the warp. See [`ExprData::Apply`].
     Apply(KernelKey),
 }
 
@@ -88,6 +88,39 @@ impl ExprData {
         match self {
             Self::Const(Lit::Real(v)) => Some(v),
             _ => None,
+        }
+    }
+
+    /// The [`OpKind`] this node computes.
+    ///
+    /// Leaves map to: `Var`/`Placeholder -> OpKind::Var`,
+    /// `Const`/`Param -> OpKind::Const`, `Buffer -> OpKind::Buffer`,
+    /// `Uniform -> OpKind::Uniform`; a fold to `OpKind::Reduce`.
+    ///
+    /// # Panics
+    ///
+    /// Panics on a `Ref` or an `Apply`. A reference is a *name*, not an
+    /// operation: giving it an `OpKind` would let it into every cost model,
+    /// vocabulary and emitter that dispatches on one, and each of those would
+    /// then price or emit a kernel it cannot see. Expand it first.
+    #[inline]
+    #[must_use]
+    pub fn kind(&self) -> OpKind {
+        match *self {
+            Self::Var(_) | Self::Placeholder(_) => OpKind::Var,
+            Self::Const(_) | Self::Param(_) => OpKind::Const,
+            Self::Buffer(_) => OpKind::Buffer,
+            Self::Uniform(_) => OpKind::Uniform,
+            Self::Ref(key) => panic!(
+                "ExprData::kind: {key:?} is a reference to a kernel, not an \
+                 operation; run passes::expand_refs before asking for a kind"
+            ),
+            Self::Op(op) => op,
+            Self::Apply(key) => panic!(
+                "ExprData::kind: {key:?} applied to a warp is a reference to a kernel, \
+                 not an operation; run passes::expand_refs before asking for a kind"
+            ),
+            Self::Reduce(_) => OpKind::Reduce,
         }
     }
 
@@ -333,62 +366,58 @@ pub(crate) fn layout_of(
     arena: &crate::arena::ExprArena,
     roots: &[crate::arena::ExprId],
 ) -> (crate::dag::Rooted<ExprData>, Environment) {
-    use crate::arena::ExprNode;
     let mut b = Builder::new();
-    let mut map: Vec<Option<Id>> = alloc::vec![None; arena.len()];
+    let mut map = arena.dag().side_table(None::<Id>);
 
-    enum Task {
-        Descend(crate::arena::ExprId),
-        Emit(crate::arena::ExprId),
+    enum Task<'a> {
+        Descend(Node<'a, ExprData>),
+        Emit(Node<'a, ExprData>),
     }
     let mut stack = Vec::new();
     for &r in roots.iter().rev() {
-        stack.push(Task::Descend(r));
+        stack.push(Task::Descend(arena.at(r)));
     }
 
     while let Some(task) = stack.pop() {
         match task {
-            Task::Descend(id) => {
-                if map[id.0 as usize].is_some() {
+            Task::Descend(n) => {
+                if map[n].is_some() {
                     continue;
                 }
-                stack.push(Task::Emit(id));
-                let children: Vec<crate::arena::ExprId> = arena.children(id).collect();
+                stack.push(Task::Emit(n));
+                let children: Vec<Node<'_, ExprData>> = n.children().collect();
                 for c in children.into_iter().rev() {
                     stack.push(Task::Descend(c));
                 }
             }
-            Task::Emit(id) => {
-                if map[id.0 as usize].is_some() {
+            Task::Emit(n) => {
+                if map[n].is_some() {
                     continue;
                 }
-                let child_ids: Vec<Id> = arena
-                    .children(id)
-                    .map(|c| map[c.0 as usize].expect("child must be emitted before parent"))
+                let child_ids: Vec<Id> = n
+                    .children()
+                    .map(|c| map[c].expect("child must be emitted before parent"))
                     .collect();
-                let new_id = match arena.node(id) {
-                    ExprNode::Var(i) => b.push_var(i),
-                    ExprNode::Placeholder(identity) => b.push_placeholder(identity),
-                    ExprNode::Const(v) => b.push_lit(v),
-                    ExprNode::Param(i) => b.push_param(i),
-                    ExprNode::Buffer(buf) => b.push_buffer(buf),
-                    ExprNode::Uniform(uni) => b.push_uniform(uni),
-                    ExprNode::Ref(key) => b.push_ref(key),
-                    ExprNode::Apply(key, _, _) => b.push_apply(key, child_ids[0], child_ids[1]),
-                    ExprNode::Reduce { .. } => b.push_reduce(arena.fold_header(id), &child_ids),
-                    ExprNode::Unary(op, _)
-                    | ExprNode::Binary(op, _, _)
-                    | ExprNode::Ternary(op, _, _, _)
-                    | ExprNode::Nary(op, _) => b.push_nary(op, &child_ids),
+                let new_id = match *n {
+                    ExprData::Var(i) => b.push_var(i),
+                    ExprData::Placeholder(identity) => b.push_placeholder(identity),
+                    ExprData::Const(v) => b.push_lit(v),
+                    ExprData::Param(i) => b.push_param(i),
+                    ExprData::Buffer(buf) => b.push_buffer(buf),
+                    ExprData::Uniform(uni) => b.push_uniform(uni),
+                    ExprData::Ref(key) => b.push_ref(key),
+                    ExprData::Apply(key) => b.push_apply(key, child_ids[0], child_ids[1]),
+                    ExprData::Reduce(header) => b.push_reduce(header, &child_ids),
+                    ExprData::Op(op) => b.push_nary(op, &child_ids),
                 };
-                map[id.0 as usize] = Some(new_id);
+                map[n] = Some(new_id);
             }
         }
     }
 
     let rooted_ids: Vec<Id> = roots
         .iter()
-        .map(|&r| map[r.0 as usize].expect("root must be mapped"))
+        .map(|&r| map[arena.at(r)].expect("root must be mapped"))
         .collect();
     let env = Environment {
         buffers: arena.buffers().to_vec(),
@@ -816,8 +845,7 @@ mod tests {
     /// What a term graph stores per node, in either phase, pinned as a byte
     /// count: measured, not budgeted. `ExprData` is a `FoldHeader` packed
     /// into the widest variant of its own. A change that still fits the
-    /// stored width fails here with a number. `ExprNode`, the arena's view,
-    /// is held by its tripwire and by nothing tighter.
+    /// stored width fails here with a number.
     #[test]
     fn what_a_node_costs_is_measured_not_budgeted() {
         assert_eq!(

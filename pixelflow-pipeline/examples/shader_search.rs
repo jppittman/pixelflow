@@ -1,7 +1,7 @@
 //! Inspect the experimental tile and application search on real shader inputs.
 use pixelflow_core::{Kernel, Uniform, lattice::materialize::Plan};
 use pixelflow_graphics::render::{Pixel, color::PlatformPixel, packed::packed_kernel};
-use pixelflow_ir::{ExprArena, ExprId, ExprNode, KernelStore, OpKind};
+use pixelflow_ir::{ExprArena, ExprData, ExprId, KernelStore, OpKind};
 use pixelflow_pipeline::shader_bench::*;
 #[path = "../../pixelflow-runtime/examples/foldlight/art.rs"]
 mod art;
@@ -19,32 +19,34 @@ const FRAME: [u32; 2] = [1920, 1080];
 fn outline(a: &ExprArena, root: ExprId) -> (ExprArena, ExprId) {
     let mut caller = ExprArena::new();
     let mut cuts = vec![];
-    for (id, _) in a.nodes().filter(|(id, _)| a.kind(*id) == OpKind::Gather) {
-        let mut pending = vec![id];
+    for gather in a.dag().iter().filter(|n| n.kind() == OpKind::Gather) {
+        let id = a.id_of(gather);
+        let mut pending = vec![gather];
         let mut seen = std::collections::HashSet::new();
         let mut args = vec![];
         while let Some(i) = pending.pop() {
             if !seen.insert(i) {
                 continue;
             }
-            if a.kind(i) == OpKind::Floor {
+            if i.kind() == OpKind::Floor {
                 args.push(i);
                 continue;
             }
-            pending.extend(a.children(i));
+            pending.extend(i.children());
         }
         let [x, y] = args.as_slice() else {
             continue;
         };
+        let (x, y) = (a.id_of(*x), a.id_of(*y));
         let mut body = ExprArena::new();
-        let replacements = [(*x, body.push_var(0)), (*y, body.push_var(1))];
+        let replacements = [(x, body.push_var(0)), (y, body.push_var(1))];
         let r = body.splice_replacing(a, id, &replacements);
         if !body.uniforms().is_empty() {
             continue;
         }
         let key = KernelStore::intern(&Kernel::from_parts(body, r));
-        let x = caller.splice(a, *x);
-        let y = caller.splice(a, *y);
+        let x = caller.splice(a, x);
+        let y = caller.splice(a, y);
         let call = caller.push_apply(key, x, y);
         cuts.push((id, call));
     }
@@ -180,8 +182,9 @@ fn report(name: &str, k: &Kernel, (a, root): (&ExprArena, ExprId)) {
     let (expanded, r) = pixelflow_ir::passes::expand_refs_owned(a, root);
     let (expanded, r) = expanded.compact(r);
     let floors = a
-        .nodes()
-        .filter(|(_, n)| matches!(n, ExprNode::Unary(OpKind::Floor, _)))
+        .dag()
+        .iter()
+        .filter(|n| matches!((**n, n.child_count()), (ExprData::Op(OpKind::Floor), 1)))
         .count();
     let shape = pixelflow_ir::LatticeShape::new(FRAME);
     let live = pixelflow_search::runtime::optimize_runtime(a.term(root), shape).expect("live");

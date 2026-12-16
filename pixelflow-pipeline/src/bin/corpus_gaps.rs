@@ -28,9 +28,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use clap::Parser;
-use pixelflow_ir::arena::ExprNode;
 use pixelflow_ir::variance::LatticeShape;
-use pixelflow_ir::{Bound, ExprArena, ExprId, Lit, OpKind};
+use pixelflow_ir::{ExprArena, ExprData, ExprId, Lit, Node, OpKind, SideTable};
 use pixelflow_pipeline::collapse_bench::{self, lanes};
 use pixelflow_pipeline::shader_bench::{NAMED_KERNEL_NAMES, SHADERTOY_KERNEL_NAMES, named_kernel};
 use pixelflow_pipeline::training::{bezier_family, sh_family};
@@ -350,14 +349,10 @@ fn existing_names(path: &Path) -> HashSet<String> {
 /// multiset the e-graph's own interning sees. Buffers and uniforms keep
 /// their declarations (identity-equal slots stay one node).
 fn hash_cons(arena: &ExprArena, root: ExprId) -> (ExprArena, ExprId) {
-    let len = arena.len();
-    let mut reachable = vec![false; len];
-    let mut stack = vec![root];
-    while let Some(id) = stack.pop() {
-        if std::mem::replace(&mut reachable[id.0 as usize], true) {
-            continue;
-        }
-        stack.extend(arena.children(id));
+    let dag = arena.dag();
+    let mut reachable = dag.side_table(false);
+    for n in arena.at(root).descendants() {
+        reachable[n] = true;
     }
     let mut out = ExprArena::new();
     for decl in arena.buffers() {
@@ -373,50 +368,42 @@ fn hash_cons(arena: &ExprArena, root: ExprId) -> (ExprArena, ExprId) {
         Param(u8),
         Buffer(u16),
         Uniform(u64),
-        Op(OpKind, Vec<u32>),
+        Op(OpKind, Vec<ExprId>),
         /// A fold's identity is its metadata plus its children: the bits are
         /// the metadata, and the ids are its body and each bound that is a
         /// value, in that order.
-        Reduce(u128, Vec<u32>),
+        Reduce(u128, Vec<ExprId>),
     }
     type Build = Box<dyn Fn(&mut ExprArena) -> ExprId>;
     let mut interned: HashMap<Key, ExprId> = HashMap::new();
-    let mut map: Vec<u32> = vec![u32::MAX; len];
-    for idx in 0..len {
-        if !reachable[idx] {
+    let mut map: SideTable<Option<ExprId>> = dag.side_table(None);
+    for node in dag.iter() {
+        if !reachable[node] {
             continue;
         }
-        let id = ExprId(idx as u32);
-        let m = |c: ExprId, map: &[u32]| {
-            let d = map[c.0 as usize];
-            assert_ne!(d, u32::MAX, "hash_cons: child after parent");
-            d
+        let m = |c: Node<'_, ExprData>, map: &SideTable<Option<ExprId>>| -> ExprId {
+            map[c].expect("hash_cons: child after parent")
         };
-        let (key, build): (Key, Build) = match arena.node(id) {
-            ExprNode::Placeholder(identity) => {
+        let kids = node.kids();
+        let (key, build): (Key, Build) = match (*node, &*kids) {
+            (ExprData::Placeholder(identity), _) => {
                 panic!("hash_cons: fold index scope {identity} escaped without its binder")
             }
-            ExprNode::Var(i) => (Key::Var(i), Box::new(move |a| a.push_var(i))),
-            ExprNode::Const(v) => (Key::Const(v), Box::new(move |a| a.push_lit(v))),
-            ExprNode::Param(i) => (Key::Param(i), Box::new(move |a| a.push_param(i))),
-            ExprNode::Buffer(b) => (Key::Buffer(b.0), Box::new(move |a| a.push_buffer(b))),
-            ExprNode::Uniform(u) => (Key::Uniform(u.0), Box::new(move |a| a.push_uniform(u))),
-            ExprNode::Ref(k) | ExprNode::Apply(k, ..) => panic!(
+            (ExprData::Var(i), _) => (Key::Var(i), Box::new(move |a| a.push_var(i))),
+            (ExprData::Const(v), _) => (Key::Const(v), Box::new(move |a| a.push_lit(v))),
+            (ExprData::Param(i), _) => (Key::Param(i), Box::new(move |a| a.push_param(i))),
+            (ExprData::Buffer(b), _) => (Key::Buffer(b.0), Box::new(move |a| a.push_buffer(b))),
+            (ExprData::Uniform(u), _) => (Key::Uniform(u.0), Box::new(move |a| a.push_uniform(u))),
+            (ExprData::Ref(k) | ExprData::Apply(k), _) => panic!(
                 "hash_cons: Ref({k:?}) names a kernel interned in this process; \
                  corpus arenas are self-contained, so expand_refs first"
             ),
-            ExprNode::Reduce { lo, hi, body, .. } => {
-                let body = ExprId(m(body, &map));
-                let header = arena.fold_header(id);
-                let values: Vec<ExprId> = [lo, hi]
-                    .into_iter()
-                    .filter_map(Bound::value)
-                    .map(|child| ExprId(m(child, &map)))
-                    .collect();
+            (ExprData::Reduce(header), &[body, ref values @ ..]) => {
+                let body = m(body, &map);
+                let values: Vec<ExprId> = values.iter().map(|&child| m(child, &map)).collect();
                 // The key is the header's bits and the children's ids.
                 let ids = std::iter::once(body)
                     .chain(values.iter().copied())
-                    .map(|child| child.0)
                     .collect();
                 let (lo, hi) = header.attach(values);
                 (
@@ -424,46 +411,46 @@ fn hash_cons(arena: &ExprArena, root: ExprId) -> (ExprArena, ExprId) {
                     Box::new(move |a: &mut ExprArena| a.push_reduce(header.fold(), lo, hi, body)),
                 )
             }
-            ExprNode::Unary(k, c) => {
-                let c = ExprId(m(c, &map));
-                (Key::Op(k, vec![c.0]), Box::new(move |a| a.push_unary(k, c)))
+            (ExprData::Reduce(_), children) => {
+                panic!("hash_cons: a fold with no body: {children:?}")
             }
-            ExprNode::Binary(k, x, y) => {
-                let (x, y) = (ExprId(m(x, &map)), ExprId(m(y, &map)));
+            (ExprData::Op(k), &[c]) => {
+                let c = m(c, &map);
+                (Key::Op(k, vec![c]), Box::new(move |a| a.push_unary(k, c)))
+            }
+            (ExprData::Op(k), &[x, y]) => {
+                let (x, y) = (m(x, &map), m(y, &map));
                 (
-                    Key::Op(k, vec![x.0, y.0]),
+                    Key::Op(k, vec![x, y]),
                     Box::new(move |a| a.push_binary(k, x, y)),
                 )
             }
-            ExprNode::Ternary(k, x, y, z) => {
-                let (x, y, z) = (ExprId(m(x, &map)), ExprId(m(y, &map)), ExprId(m(z, &map)));
+            (ExprData::Op(k), &[x, y, z]) => {
+                let (x, y, z) = (m(x, &map), m(y, &map), m(z, &map));
                 (
-                    Key::Op(k, vec![x.0, y.0, z.0]),
+                    Key::Op(k, vec![x, y, z]),
                     Box::new(move |a| a.push_ternary(k, x, y, z)),
                 )
             }
-            ExprNode::Nary(k, ..) => {
-                let kids: Vec<ExprId> = arena.children(id).map(|c| ExprId(m(c, &map))).collect();
-                let raw: Vec<u32> = kids.iter().map(|c| c.0).collect();
-                (Key::Op(k, raw), Box::new(move |a| a.push_nary(k, &kids)))
+            (ExprData::Op(k), kids @ ([] | [_, _, _, _, ..])) => {
+                let kids: Vec<ExprId> = kids.iter().map(|&c| m(c, &map)).collect();
+                (
+                    Key::Op(k, kids.clone()),
+                    Box::new(move |a| a.push_nary(k, &kids)),
+                )
             }
         };
         let new_id = *interned.entry(key).or_insert_with(|| build(&mut out));
-        map[idx] = new_id.0;
+        map[node] = Some(new_id);
     }
-    (out, ExprId(map[root.0 as usize]))
+    (
+        out,
+        map[arena.at(root)].expect("hash_cons: root was never built"),
+    )
 }
 
-fn reach_set(arena: &ExprArena, root: ExprId) -> HashSet<u32> {
-    let mut seen = HashSet::new();
-    let mut stack = vec![root];
-    while let Some(id) = stack.pop() {
-        if !seen.insert(id.0) {
-            continue;
-        }
-        stack.extend(arena.children(id));
-    }
-    seen
+fn reach_set(arena: &ExprArena, root: ExprId) -> HashSet<Node<'_, ExprData>> {
+    arena.at(root).descendants().collect()
 }
 
 fn median_usize(v: &mut [usize]) -> f64 {
@@ -482,38 +469,29 @@ fn median_usize(v: &mut [usize]) -> f64 {
 /// Tree count with multiplicity (a spliced subterm counted once per use)
 /// and the latency-prior tree cost, both saturating.
 fn tree_figures(arena: &ExprArena, root: ExprId, costs: &CostModel) -> (u128, u128) {
-    let len = arena.len();
-    let mut memo: Vec<Option<(u128, u128)>> = vec![None; len];
-    let mut order = Vec::new();
-    let mut stack = vec![root];
-    let mut seen = vec![false; len];
-    while let Some(id) = stack.pop() {
-        if std::mem::replace(&mut seen[id.0 as usize], true) {
-            continue;
-        }
-        order.push(id);
-        stack.extend(arena.children(id));
-    }
+    let root = arena.at(root);
+    let mut memo: SideTable<Option<(u128, u128)>> = arena.dag().side_table(None);
+    let mut order: Vec<_> = root.descendants().collect();
     // Children have smaller ids than parents (push order), so ascending id
     // is a valid evaluation order.
     order.sort_unstable();
-    for id in order {
+    for node in order {
         let mut count: u128 = 1;
-        let mut cost: u128 = costs.cost(arena.kind(id)) as u128;
-        for c in arena.children(id) {
-            let (cc, cs) = memo[c.0 as usize].expect("child before parent");
+        let mut cost: u128 = costs.cost(node.kind()) as u128;
+        for c in node.children() {
+            let (cc, cs) = memo[c].expect("child before parent");
             count = count.saturating_add(cc);
             cost = cost.saturating_add(cs);
         }
-        memo[id.0 as usize] = Some((count, cost));
+        memo[node] = Some((count, cost));
     }
-    memo[root.0 as usize].expect("root")
+    memo[root].expect("root")
 }
 
 fn dag_cost(arena: &ExprArena, root: ExprId, costs: &CostModel) -> u128 {
     reach_set(arena, root)
         .into_iter()
-        .map(|i| costs.cost(arena.kind(ExprId(i))) as u128)
+        .map(|n| costs.cost(n.kind()) as u128)
         .sum()
 }
 
@@ -566,9 +544,8 @@ fn census(arena: &ExprArena, root: ExprId) -> Census {
     let mut compares = 0;
     let mut gathers = 0;
     let mut transcendentals = 0;
-    for &i in &nodes {
-        let id = ExprId(i);
-        let k = arena.kind(id);
+    for &node in &nodes {
+        let k = node.kind();
         *hist.entry(format!("{k:?}")).or_default() += 1;
         if is_compare(k) {
             compares += 1;
@@ -579,11 +556,12 @@ fn census(arena: &ExprArena, root: ExprId) -> Census {
         if k == OpKind::Gather || k == OpKind::RawGather {
             gathers += 1;
         }
-        if let ExprNode::Ternary(OpKind::If, m, a, b) = arena.node(id) {
+        let kids = node.kids();
+        if let (ExprData::Op(OpKind::If), &[m, a, b]) = (*node, &*kids) {
             selects.push((m, a, b));
         }
     }
-    let mut mask_uses: HashMap<u32, usize> = HashMap::new();
+    let mut mask_uses: HashMap<Node<'_, ExprData>, usize> = HashMap::new();
     let mut cfs = 0;
     let mut arm_t = Vec::new();
     let mut arm_f = Vec::new();
@@ -592,12 +570,12 @@ fn census(arena: &ExprArena, root: ExprId) -> Census {
     let mut ex_total = 0usize;
     let mut arm_total = 0usize;
     for &(m, a, b) in &selects {
-        *mask_uses.entry(m.0).or_default() += 1;
-        if is_compare(arena.kind(m)) {
+        *mask_uses.entry(m).or_default() += 1;
+        if is_compare(m.kind()) {
             cfs += 1;
         }
-        let ra = reach_set(arena, a);
-        let rb = reach_set(arena, b);
+        let ra: HashSet<_> = a.descendants().collect();
+        let rb: HashSet<_> = b.descendants().collect();
         let ea = ra.difference(&rb).count();
         let eb = rb.difference(&ra).count();
         arm_total += ra.len() + rb.len();
@@ -691,7 +669,7 @@ fn measure(k: &Kernel, rules: &RuleSet) -> String {
         .for_lattice(LatticeShape::new(k.extent))
         .observe(Some(Box::new(KeepJournal)));
     let mut egraph = optimizer.egraph();
-    let root_class = insert(&lowered, lowered_root, &mut egraph, Vocabulary::Runtime)
+    let root_class = insert(lowered.term(lowered_root), &mut egraph, Vocabulary::Runtime)
         .unwrap_or_else(|_| panic!("{}: not e-graph representable", k.name));
     let limits = Budget::Production.limits(InputSize {
         classes: egraph.num_classes(),
@@ -832,6 +810,7 @@ fn measure(k: &Kernel, rules: &RuleSet) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pixelflow_ir::Bound;
     use pixelflow_ir::{Binder, Fold, Monoid, Uniform};
 
     /// `Σ_{i<count} i`, the bound a uniform's slot.
@@ -859,18 +838,17 @@ mod tests {
 
         let (consed, root) = hash_cons(&arena, root);
 
-        let ExprNode::Binary(OpKind::Add, a, b) = consed.node(root) else {
+        let root = consed.at(root);
+        let kids = root.kids();
+        let (ExprData::Op(OpKind::Add), &[a, b]) = (*root, &*kids) else {
             panic!("the root is still the sum of the two folds");
         };
         assert_ne!(a, b, "folds over different counts merged");
         for fold in [a, b] {
             assert!(
                 matches!(
-                    consed.node(fold),
-                    ExprNode::Reduce {
-                        hi: Bound::Value(_),
-                        ..
-                    }
+                    *fold,
+                    ExprData::Reduce(header) if matches!(header.hi(), Bound::Value(()))
                 ),
                 "a fold kept its value bound"
             );

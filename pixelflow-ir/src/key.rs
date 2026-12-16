@@ -53,10 +53,9 @@ use crate::term::Term;
 /// needed: the store keyed on this compares the *full* canonical bytes on
 /// every lookup and panics on a mismatch, so a collision is a loud
 /// programming-error-class event, never a kernel silently resolving to the
-/// wrong body. (This was once argued from `ExprNode`'s width as well, a
-/// 16-byte static assertion in [`arena`](crate::arena); that assertion is a
-/// tripwire and not a requirement, and the choice stands on the collision
-/// argument alone.)
+/// wrong body. (This was once argued from a node view's width as well, a
+/// 16-byte static assertion that was a tripwire and not a requirement; the
+/// choice stands on the collision argument alone.)
 ///
 /// The digest is computed here rather than through `core::hash` so that it is
 /// a fixed function of the bytes: `DefaultHasher`'s algorithm is explicitly
@@ -558,7 +557,8 @@ fn dense_slot<T: PartialEq + Copy>(table: &mut Vec<T>, decl: T) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arena::{ExprArena, ExprId, ExprNode};
+    use crate::arena::{ExprArena, ExprId};
+    use crate::expr::ExprData;
     use crate::kind::OpKind;
 
     /// Pins `canonical`'s bytes for a root that reaches an `Nary` node — the
@@ -615,9 +615,12 @@ mod tests {
         let x = y_first.push_var(0);
         let root_y_first = y_first.push_binary(OpKind::Add, x, y);
 
+        let operands = |a: &ExprArena, root: ExprId| -> Vec<ExprId> {
+            a.at(root).children().map(|c| a.id_of(c)).collect()
+        };
         assert_ne!(
-            x_first.node(root_x_first),
-            y_first.node(root_y_first),
+            operands(&x_first, root_x_first),
+            operands(&y_first, root_y_first),
             "the two roots really name their children by different ids"
         );
         assert_eq!(
@@ -631,10 +634,10 @@ mod tests {
     }
 
     /// A duplicated subterm and a shared one unfold to the same tree, so they
-    /// are one key. Construction interns by slot, so the only duplicate an
-    /// arena can carry is a second slot naming the same uniform instance — a
-    /// leaf interning cannot see through, and exactly what `relink` folds
-    /// back to one slot by identity.
+    /// are one key. Construction interns by slot, and declaring one uniform
+    /// instance twice is one slot, so a subterm written twice is the shared
+    /// one by construction: there is no second leaf for the key to see
+    /// through.
     #[test]
     fn a_duplicated_subterm_and_a_shared_one_are_one_key() {
         let decl = crate::Uniform::new(0.25).decl();
@@ -658,8 +661,8 @@ mod tests {
 
         assert_eq!(
             duplicated.len(),
-            shared.len() + 2,
-            "the duplicated arena really holds a second leaf and a second product"
+            shared.len(),
+            "declaring the instance twice is one slot, so the duplicate interns onto the shared term"
         );
         assert_eq!(
             duplicated.term(root_duplicated).canonical(),
@@ -1137,8 +1140,9 @@ mod tests {
         assert_eq!(relinked.uniforms().len(), ARGUMENTS);
         assert!(
             relinked
-                .nodes()
-                .any(|(_, node)| node == ExprNode::Uniform(UniformId(LAST as u64))),
+                .dag()
+                .iter()
+                .any(|node| *node == ExprData::Uniform(UniformId(LAST as u64))),
             "the last argument is read at slot {LAST}"
         );
     }

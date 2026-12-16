@@ -263,6 +263,21 @@ impl Variance {
         self.0 & Self::BINDERS.0 != 0
     }
 
+    /// Project axis-indexed values onto the coordinates read by this term.
+    /// An unused axis has extent one, read coordinate zero, or no argument
+    /// dependencies, according to the caller. Free fold indices are separate.
+    #[must_use]
+    pub fn project_coordinates<T: Clone>(self, [x, y]: [T; 2], unused: T) -> [T; 2] {
+        [
+            if self.depends_on_x() {
+                x
+            } else {
+                unused.clone()
+            },
+            if self.depends_on_y() { y } else { unused },
+        ]
+    }
+
     /// True if depends on Y.
     #[inline]
     #[must_use]
@@ -566,6 +581,22 @@ impl LatticeShape {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projecting_twice_keeps_the_intersection_of_the_axes() {
+        let axes = [Variance::CONST, Variance::X, Variance::Y, Variance::COORDS];
+        for a in axes {
+            for b in axes {
+                let shape = [37, 43];
+                assert_eq!(
+                    a.project_coordinates(b.project_coordinates(shape, 1), 1),
+                    a.intersection(b).project_coordinates(shape, 1)
+                );
+            }
+        }
+        assert_eq!(Variance::Y.project_coordinates([37, 43], 1), [1, 43]);
+        assert_eq!(Variance::X.project_coordinates([7, 9], 0), [7, 0]);
+    }
 
     #[test]
     fn verify_from_var() {
@@ -945,10 +976,10 @@ mod tests {
     /// forward pass does.
     fn rooted_agrees_with_forward(arena: &ExprArena) -> bool {
         let forward = table(arena.dag());
-        (0..arena.len()).all(|i| {
-            let id = ExprId(i as u32);
-            variance_from(arena, id) == forward[arena.at(id)]
-        })
+        arena
+            .dag()
+            .iter()
+            .all(|n| variance_from(arena, arena.id_of(n)) == forward[n])
     }
 
     /// Whether the rooted walk gives, at every node of `dag`, what its forward
