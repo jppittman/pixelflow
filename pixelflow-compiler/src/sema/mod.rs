@@ -1,7 +1,7 @@
 //! # Semantic Analysis
 //!
 //! Analyzes the AST for semantic correctness: every name resolves, every
-//! expression has a type, every call is to a helper with the right arity, and
+//! expression has a type, every call has the right arity, and
 //! the call graph is a DAG.
 //!
 //! ## Responsibilities
@@ -12,7 +12,7 @@
 //! 2. **Symbol Resolution**: match identifiers to their definitions, with
 //!    Rust's lexical scoping ([`crate::ast::Scopes`], which lowering
 //!    resolves through too).
-//! 3. **Types**: every expression is an `f32` or a `bool` ([`analyze::Ty`]). The IR
+//! 3. **Types**: every expression has a type ([`analyze::Ty`]). The IR
 //!    keeps its lanes — a `bool` is a mask lane — so the type lives here and
 //!    nowhere downstream; what it buys is that `X.select(Y, 7.0)`, which
 //!    blended a number as a mask, is a type error rather than plausible
@@ -20,11 +20,11 @@
 //!    const or an entry's count parameter.
 //!    A body names one only as a fold bound or to convert it, `i as f32` —
 //!    because nothing in the language computes with an index
-//!    (docs/language/2026-09-25-the-language-is-kernel.md §1.3, §1.6). A
-//!    fourth, a record, is a name for its `f32` fields: written by name,
-//!    read by field, and never computed (Phase D, D7).
-//! 4. **Calls**: a helper is called at its arity with arguments of its
-//!    parameters' types; an entry is not callable; recursion is refused.
+//!    (docs/language/2026-09-25-the-language-is-kernel.md §1.3, §1.6).
+//!    A record is a nominal product of `f32` fields. Literal initializers
+//!    are checked even for fields the entry never projects.
+//! 4. **Calls**: entries and helpers share the same call graph. Each call
+//!    checks its signature. Cycles and index-dependent counts are refused.
 //! 5. **Folds**: bounds are known counts or unchanged entry count
 //!    parameters ([`range_bounds`]) — never an enclosing fold's index, so a
 //!    user fold is rectangular; known bounds run
@@ -105,8 +105,8 @@
 //! /// Implemented by `sema::analyze` and the types below.
 //! trait Analyze {
 //!     /// `def` checked and its consts evaluated: every name bound in scope; every expression
-//!     /// `f32` or `bool`, a `usize` only as `i as f32`, a record only by name, a kernel only
-//!     /// applied or passed on once per path; every call a helper at its arity; the call graph
+//!     /// typed, every record complete, record outputs nonempty, a kernel only
+//!     /// applied or passed on once per path; every call at its declared arity; the call graph
 //!     /// acyclic; every `const` the value rustc gives; every fold's bounds admitted at their
 //!     /// binding times; at least one entry. Returns `def` unchanged. Err: the first refusal, at its
 //!     /// construct (a block with no entry has none, and is refused at the invocation).
