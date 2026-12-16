@@ -467,7 +467,7 @@ mod tests {
         let red = Kernel::x().mul(&Kernel::constant(1.0 / width as f32));
         let green = Kernel::y().mul(&Kernel::constant(1.0 / height as f32));
         let color = Rgba::from([red, green, Kernel::constant(0.5), Kernel::constant(1.0)]);
-        Scene::Packed(compile_platform_packed(&color, [width, height]).bind(&[]))
+        Scene::Packed(compile_platform_packed(&color, [width, height]).frame())
     }
 
     #[test]
@@ -583,7 +583,7 @@ mod metal_tests {
         let raw = memory.as_io_surface();
         let cpu = compile_platform_packed(&color, extent);
         let mut frame = Frame::<PlatformPixel>::new(37, 11);
-        pixelflow_graphics::render::scene::Scene::Packed(cpu.bind_with(&[], &cpu.block()))
+        pixelflow_graphics::render::scene::Scene::Packed(cpu.frame_with(&cpu.block()))
             .render(&mut frame, 1);
         for _ in 0..2 {
             (memory, _) = memory.render_metal(&mut program)?;

@@ -7,14 +7,12 @@
 //! produces and what allocation and emission consume, which is why it lives
 //! under neither. The stages that build it are [`Nest`], [`Own`] and [`Layout`].
 
-mod demand;
 mod lattice;
 mod layout;
 mod lower;
 mod ownership;
 mod scopes;
 mod tree;
-pub(crate) use demand::FactorDemand;
 pub(crate) use lattice::{Collapse, Domain, Factored};
 pub(crate) use layout::Layout;
 pub(crate) use lower::arena_to_schedule;
@@ -94,7 +92,7 @@ pub(crate) enum ScheduledOp {
     /// Table gather: read the buffer whose base is the second operand
     /// at the lane index computed by the first. Lowered from
     /// `RawGather(Buffer(slot), index)`; the `Buffer` leaf *is* the base — a
-    /// [`ScheduledOp::Context`] def, a pointer value
+    /// [`ScheduledOp::Table`] def, a pointer value
     /// the allocator places like any other — so the index is the one vector
     /// operand and the base the one pointer operand.
     Gather(ValueId, ValueId),
@@ -115,9 +113,9 @@ pub(crate) enum ScheduledOp {
     /// the load is an instruction worth doing once per call rather than
     /// once per batch. The offset is a `UniformId`'s slot, at its width.
     Uniform(ValueId, u64),
-    /// The `k`-th pointer of the context the kernel is called with: a
-    /// buffer's base for `k` below the buffer count, the link's uniform
-    /// block and the origin block after. The definition of every
+    /// A base pointer in the immutable directory of discrete inputs.
+    Table(u16),
+    /// The uniform or origin block in the per-call context. The definition of every
     /// pointer value; no operands, variance `CONST`,
     /// so it is placed in the per-call scope and carried into the loops
     /// inside by `plan_carries` on the strength of its reads there — one
@@ -541,6 +539,7 @@ pub(crate) fn operands(sop: &ScheduledOp) -> impl Iterator<Item = ValueId> + use
         ScheduledOp::Var(_)
         | ScheduledOp::Lanes
         | ScheduledOp::Const(_)
+        | ScheduledOp::Table(_)
         | ScheduledOp::Context(_)
         | ScheduledOp::Uniform(..)
         | ScheduledOp::Seq(..) => (None, None, None),

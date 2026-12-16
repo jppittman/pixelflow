@@ -48,10 +48,9 @@ signed-area coverage and [render](src/render/intent.md) describes frame output.
 
 ## Behind
 - Depends on `pixelflow-ir` directly, which D16 forbids: `fonts/loop_blinn.rs`
-  builds `ExprArena`, `render/packed.rs` names `BufferDecl`; no CI job checks
+  builds `ExprArena`, `render/packed.rs` names `UniformDecl`; no CI job checks
   D16 (exprarena-on-dag Stage D).
-- `PackedFrame` holds a `BoundManifold`; bind is not a concept (DENOTATION §11,
-  kernels-evaluate-kernels §2). `GlyphAtlas`, `GlyphCache`, `CachedGlyph` and
+- `GlyphAtlas`, `GlyphCache`, `CachedGlyph` and
   `CachedText` are live; D10 deletes them after C2 measures (the-language-is-kernel, O4).
 - Terminal vocabulary lives here (ANSI palette, `AttrFlags`, `render/cell_grid.rs`); D13 moves only core's half.
 - CPU rendering spawns workers per call when parallelism is requested.

@@ -35,7 +35,7 @@ fn scene() -> Scene {
     let sphere = Sphere::new([k(0.0), k(0.0), k(4.0)], k(1.0)).hit(&ray);
     let mirrored = ray.reflected(sphere.normal());
     let color = sphere.select(&world(&mirrored), &world(&ray));
-    Scene::Packed(compile_platform_packed(&color, [W, H]).bind(&[]))
+    Scene::Packed(compile_platform_packed(&color, [W, H]).frame())
 }
 
 fn main() -> anyhow::Result<()> {

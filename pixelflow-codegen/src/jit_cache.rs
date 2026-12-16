@@ -92,7 +92,7 @@ pub struct Linked {
 
 use pixelflow_ir::{ExprArena, ExprId, Kernel};
 
-use pixelflow_search::runtime::tiles::{PixelCost, TilePlan, pixel_tile};
+use pixelflow_search::runtime::tiles::{PixelCost, TilePlan, pixel_tile_term};
 
 use crate::backend::Backend;
 pub(crate) trait Schedule: PixelCost {
@@ -108,9 +108,8 @@ pub(crate) trait Schedule: PixelCost {
     where
         Self: Sized,
     {
-        let (a, root) = kernel.parts();
-        let Some(mut plan) =
-            pixel_tile(self, a, root, shape.extent()).map_err(CompileError::Optimization)?
+        let Some(mut plan) = pixel_tile_term(self, kernel.term(), shape.extent())
+            .map_err(CompileError::Optimization)?
         else {
             return Ok(None);
         };
@@ -300,7 +299,7 @@ mod tests {
     use pixelflow_ir::Kernel;
     use pixelflow_ir::arena::{BufferIdentity, ExprArena, UniformIdentity};
     use pixelflow_ir::fold::{Binder, Bound, Fold, Monoid};
-    use pixelflow_ir::key::{Canonical, canonical};
+    use pixelflow_ir::key::Canonical;
     use pixelflow_ir::kind::OpKind;
 
     const TEST_SHAPE: LatticeShape = LatticeShape::new([64, 64]);
@@ -480,8 +479,7 @@ mod tests {
     /// `canonical` over a whole kernel — its fragment is already linked in
     /// these tests, so the arena and root are just its parts.
     fn canon(k: &Kernel) -> Canonical {
-        let (arena, root) = k.parts();
-        canonical(arena, root)
+        k.term().canonical()
     }
 
     fn circle_of(declared_first: bool) -> (Kernel, [UniformDecl; 3]) {
@@ -585,7 +583,8 @@ mod tests {
         assert_eq!(k.uniforms(), &[r, cy, cx], "declared in the other order");
         let Canonical { uniforms, .. } = canon(&k);
         assert_eq!(uniforms, [cx, r, cy]);
-        let (a, root) = k.parts();
+        let mut a = ExprArena::new();
+        let root = a.splice_term(k.term());
         let (linked, lroot) = a.relink(root, &[], &uniforms);
         assert_eq!(linked.uniforms(), &[cx, r, cy]);
         let k_linked = Kernel::from_parts(linked, lroot);

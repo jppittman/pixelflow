@@ -708,14 +708,12 @@ mod tests {
         sigma.mul(&folds)
     }
 
-    /// Every fold reachable in `arena`, by id.
-    fn folds(arena: &ExprArena) -> Vec<ExprId> {
-        arena
-            .nodes()
-            .filter_map(|(id, node)| match node {
-                ExprNode::Reduce { .. } => Some(id),
-                _ => None,
-            })
+    /// Every fold of `k`'s graph, as the term it roots.
+    fn folds(k: &crate::Kernel) -> Vec<Term<'_>> {
+        k.dag()
+            .iter()
+            .filter(|n| matches!(**n, ExprData::Reduce(_)))
+            .map(|n| Term::new(n, k.env()))
             .collect()
     }
 
@@ -729,23 +727,22 @@ mod tests {
     fn every_instance_of_a_summed_piece_has_one_fold_key() {
         const PIECES: usize = 3;
         let pieces: Vec<crate::Kernel> = (0..PIECES).map(|_| piece()).collect();
-        let (alone, _) = pieces[0].parts();
+        let alone = &pieces[0];
         let alone_folds: Vec<Vec<u8>> = folds(alone)
             .into_iter()
-            .map(|id| canonical(alone, id).key)
+            .map(|fold| fold.canonical().key)
             .collect();
         assert_eq!(alone_folds.len(), 2, "the piece is two nested folds");
         assert_ne!(alone_folds[0], alone_folds[1], "the inner and the outer");
 
         let sum = crate::Kernel::sum(&pieces);
-        let (arena, _) = sum.parts();
         assert!(
-            arena.len() < PIECES * alone.len(),
+            sum.term().node_count() < PIECES * alone.term().node_count(),
             "the sum really shares leaves between its pieces"
         );
-        let summed_folds: Vec<Vec<u8>> = folds(arena)
+        let summed_folds: Vec<Vec<u8>> = folds(&sum)
             .into_iter()
-            .map(|id| canonical(arena, id).key)
+            .map(|fold| fold.canonical().key)
             .collect();
         assert_eq!(summed_folds.len(), PIECES * alone_folds.len());
         for fold in &alone_folds {

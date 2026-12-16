@@ -122,14 +122,13 @@ fn a_glyph_costs_no_more_than_it_did() {
             .glyph_kernel_scaled(ch, px as f32)
             .unwrap_or_else(|| panic!("the font has no glyph for {ch:?}"));
         let coverage = glyph.kernel();
-        let (arena, root) = coverage.parts();
         let shape = LatticeShape::new([px as u32, px as u32]);
 
         // The whole tier, as production runs it: link, legalize, saturate.
         // `None` is not a pass — it means the pipeline declined, and the
         // caller would then compile an arena that still holds a fold, which
         // the emitter has no instruction for.
-        let optimized = pixelflow_search::runtime::optimize_runtime_arena(arena, root, shape)
+        let optimized = pixelflow_search::runtime::optimize_runtime(coverage.term(), shape)
             .unwrap_or_else(|_| panic!("{ch}@{px}: the runtime pipeline declined"));
         let (out, out_root) = &*optimized;
         let nodes = reachable(out, *out_root);
@@ -176,11 +175,10 @@ fn the_egraph_is_fed_a_program_it_can_reason_about() {
             .glyph_kernel_scaled(ch, 16.0)
             .unwrap_or_else(|| panic!("the font has no glyph for {ch:?}"));
         let kernel = glyph.kernel();
-        // `Kernel::linked_parts` is the pipeline's one step before
+        // `Kernel::linked` is the pipeline's one step before
         // `Saturate`: a `Ref` has no structure for the e-graph to read, so
         // it is resolved first. Everything after it is saturation's input.
-        let (linked, lroot) = kernel.linked_parts();
-        sizes.push((ch, reachable(&linked, lroot)));
+        sizes.push((ch, kernel.linked().term().node_count()));
     }
 
     let report: String = sizes

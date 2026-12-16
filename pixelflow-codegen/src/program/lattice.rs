@@ -281,9 +281,9 @@ fn reachable_taken_binders(arena: &ExprArena, root: ExprId) -> [bool; Binder::CO
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pixelflow_ir::Kernel;
     use pixelflow_ir::arena::{BufferDecl, BufferIdentity, UniformIdentity};
     use pixelflow_ir::variance::compute_arena_variance;
-    use pixelflow_ir::{Kernel, key::KernelKey};
 
     /// Two uniforms, freshly minted, for `Domain::origin` — no test cares
     /// about their default beyond "some value", so `0.0` throughout.
@@ -344,8 +344,8 @@ mod tests {
     #[test]
     fn collapse_spells_the_coordinates_through_the_binders() {
         let k = Kernel::x().add(&Kernel::y());
-        let (arena, root) = k.parts();
-        let mut arena = arena.clone();
+        let mut arena = ExprArena::new();
+        let root = arena.splice_term(k.term());
         let (body, t) = collapse(&mut arena, root, domain([8, 3]), 4);
 
         assert!(!matches!(arena.node(body), ExprNode::Reduce { .. }));
@@ -364,8 +364,8 @@ mod tests {
     #[test]
     fn collapse_takes_the_slots_the_kernel_leaves_free() {
         let k = Kernel::sum_over(4, |i| Kernel::x().add(i));
-        let (arena, root) = k.parts();
-        let mut arena = arena.clone();
+        let mut arena = ExprArena::new();
+        let root = arena.splice_term(k.term());
 
         let ExprNode::Reduce { fold, .. } = arena.node(root) else {
             panic!("sum_over must build a Reduce root");
@@ -460,8 +460,7 @@ mod tests {
     #[should_panic(expected = "is a Ref reachable from root")]
     fn collapse_refuses_a_ref() {
         let named = Kernel::x();
-        let (named_arena, named_root) = named.parts();
-        let key = KernelKey::of(named_arena, named_root);
+        let key = named.term().key();
 
         let mut arena = ExprArena::new();
         let r = arena.push_ref(key);
