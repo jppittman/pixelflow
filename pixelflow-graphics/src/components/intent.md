@@ -3,7 +3,7 @@
 **Is.** The graphics crate’s target-dependent public exports.
 
 ## Owns
-Native fonts, lighting, scene construction and SDF module selection.
+Native fonts, lighting, scene construction, menus and SDF module selection.
 
 ## Never
 Keep the native compiler out of the WASI dependency graph.
