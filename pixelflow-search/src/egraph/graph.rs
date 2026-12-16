@@ -1011,7 +1011,7 @@ impl EGraph {
                 entry,
                 bindings,
             } => self.predict(pending, |s| {
-                instantiate_template(s, template.0.entry_at(*entry), bindings);
+                instantiate_template(s, template.entry_at(*entry), bindings);
             }),
             RewriteAction::Distribute {
                 outer,
@@ -1168,7 +1168,7 @@ impl EGraph {
                 entry,
                 bindings,
             } => {
-                let node = template.0.entry_at(entry);
+                let node = template.entry_at(entry);
                 let result_id = instantiate_template(self, node, &bindings);
                 self.union_counted(class_id, result_id)
             }
@@ -1817,6 +1817,7 @@ fn plan_shape<S: NodeSink>(sink: &mut S, plan: &super::fold_rules::Plan) -> Opti
     };
     for entry in &plan.nodes {
         let id = match entry {
+            HeadNode::Pair(ids) => sink.make(ENode::Pair(ids.map(|v| resolve(v, &planned)))),
             HeadNode::Const(lit) => sink.make(ENode::Const(*lit)),
             HeadNode::Op { op, children } => {
                 let operands: Vec<EClassId> =
@@ -1858,6 +1859,11 @@ fn plan_shape<S: NodeSink>(sink: &mut S, plan: &super::fold_rules::Plan) -> Opti
 /// saturation as the jet fallback.
 fn derivative_shape<S: NodeSink>(sink: &mut S, inner: &ENode, var: u8) -> EClassId {
     let (op, children) = match inner {
+        ENode::Collect { .. }
+        | ENode::At { .. }
+        | ENode::Pair(_)
+        | ENode::Lift { .. }
+        | ENode::Extent(_) => unreachable!("a collection cannot occur inside a scalar expression"),
         ENode::Const(_) => return sink.make(ENode::constant(0.0)),
         ENode::Var(i) => {
             return sink.make(ENode::constant(if *i == var { 1.0 } else { 0.0 }));
@@ -2853,7 +2859,7 @@ mod tests {
         // Extract and verify structure
         let costs = CostModel::default();
         let dag = extract_dag(&eg, result, &costs);
-        let (arena, root) = dag.to_arena(&eg);
+        let (arena, root) = dag.to_arena(eg.as_frozen());
         eprintln!("Extracted arena: root={:?} len={}", root, arena.len());
         assert!(arena.node_count_subtree(root) > 0);
     }
@@ -2875,7 +2881,7 @@ mod tests {
 
         let costs = CostModel::default();
         let dag = extract_dag(&eg, result, &costs);
-        let (arena, root) = dag.to_arena(&eg);
+        let (arena, root) = dag.to_arena(eg.as_frozen());
         eprintln!("Extracted arena: root={:?} len={}", root, arena.len());
         assert!(arena.node_count_subtree(root) > 0);
     }
@@ -2896,7 +2902,7 @@ mod tests {
 
         let costs = CostModel::default();
         let dag = extract_dag(&eg, result, &costs);
-        let (arena, root) = dag.to_arena(&eg);
+        let (arena, root) = dag.to_arena(eg.as_frozen());
         eprintln!(
             "Extracted arena with vars: root={:?} len={}",
             root,
@@ -2922,7 +2928,7 @@ mod tests {
         // Use default costs like the kernel! macro does
         let costs = CostModel::new();
         let dag = extract_dag(&eg, result, &costs);
-        let (arena, root) = dag.to_arena(&eg);
+        let (arena, root) = dag.to_arena(eg.as_frozen());
         eprintln!(
             "Extracted arena with FMA costs: root={:?} len={}",
             root,
@@ -2953,7 +2959,7 @@ mod tests {
 
         let costs = CostModel::new();
         let dag = extract_dag(&eg, result, &costs);
-        let (arena, root) = dag.to_arena(&eg);
+        let (arena, root) = dag.to_arena(eg.as_frozen());
         eprintln!("Discriminant arena: root={:?} len={}", root, arena.len());
         assert!(arena.node_count_subtree(root) > 0);
     }
@@ -3000,7 +3006,7 @@ mod tests {
         // Extract with default costs (high threshold)
         let default_costs = CostModel::default();
         let dag = extract_dag(&eg, current, &default_costs);
-        let (arena, root) = dag.to_arena(&eg);
+        let (arena, root) = dag.to_arena(eg.as_frozen());
         assert!(arena.node_count_subtree(root) > 0);
 
         // Extract with shallow costs (low threshold)
@@ -3008,7 +3014,7 @@ mod tests {
         shallow_costs.depth_threshold = 3;
         shallow_costs.depth_penalty = 1000;
         let dag = extract_dag(&eg, current, &shallow_costs);
-        let (arena2, root2) = dag.to_arena(&eg);
+        let (arena2, root2) = dag.to_arena(eg.as_frozen());
         assert!(arena2.node_count_subtree(root2) > 0);
     }
 

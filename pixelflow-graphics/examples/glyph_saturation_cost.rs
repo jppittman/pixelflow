@@ -1,7 +1,7 @@
 //! What the runtime tier costs on a production glyph: how long saturation
 //! takes, and how big the arena it hands the emitter is.
 //!
-//! The measurement the pipeline *order* turns on. `optimize_runtime_arena` is
+//! The measurement the pipeline *order* turns on. `optimize_runtime` is
 //! a composition — link, saturate, legalize — and moving the legalizing steps
 //! from before the e-graph to after it changes both columns without changing
 //! the pixels, so neither goldens nor `kernel_glyph_optimize` can tell you
@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use pixelflow_graphics::fonts::Font;
 use pixelflow_ir::arena::{ExprArena, ExprId};
-use pixelflow_ir::{ExprNode, LatticeShape};
+use pixelflow_ir::{ExprData, LatticeShape};
 
 const FONT_BYTES: &[u8] = include_bytes!("../assets/DejaVuSansMono-Fallback.ttf");
 
@@ -24,34 +24,16 @@ const CHARS: [char; 5] = ['A', 'O', 'S', '8', 'g'];
 const SIZES: [usize; 2] = [16, 32];
 
 fn reachable(arena: &ExprArena, root: ExprId) -> usize {
-    let mut seen = vec![false; arena.len()];
-    let mut stack = vec![root];
-    let mut n = 0;
-    while let Some(id) = stack.pop() {
-        if std::mem::replace(&mut seen[id.0 as usize], true) {
-            continue;
-        }
-        n += 1;
-        stack.extend(arena.children(id));
-    }
-    n
+    arena.at(root).node_count()
 }
 
 /// Whether a binder survived to the emitter's input. It must not: codegen has
 /// no iteration binder, so a fold here is a legalizer that did not run.
 fn has_fold(arena: &ExprArena, root: ExprId) -> bool {
-    let mut seen = vec![false; arena.len()];
-    let mut stack = vec![root];
-    while let Some(id) = stack.pop() {
-        if std::mem::replace(&mut seen[id.0 as usize], true) {
-            continue;
-        }
-        if matches!(arena.node(id), ExprNode::Reduce { .. }) {
-            return true;
-        }
-        stack.extend(arena.children(id));
-    }
-    false
+    arena
+        .at(root)
+        .descendants()
+        .any(|n| matches!(*n, ExprData::Reduce(_)))
 }
 
 fn main() {
@@ -63,12 +45,11 @@ fn main() {
                 continue;
             };
             let coverage = glyph.kernel();
-            let (arena, root) = coverage.parts();
-            let built = reachable(arena, root);
+            let built = coverage.term().node_count();
             let shape = LatticeShape::new([size as u32, size as u32]);
 
             let t0 = Instant::now();
-            let optimized = pixelflow_search::runtime::optimize_runtime_arena(arena, root, shape);
+            let optimized = pixelflow_search::runtime::optimize_runtime(coverage.term(), shape);
             let ms = t0.elapsed().as_secs_f64() * 1e3;
 
             let (out, out_root) = match optimized.as_deref() {

@@ -48,7 +48,7 @@ fn placed(path: &Outline, [a, b, c, d]: [f32; 4]) -> Outline {
     let det = a * d - b * c;
     path.transformed(Affine([d / det, -b / det, -c / det, a / det, 32., 32.]))
 }
-fn render(m: &pixelflow_core::BoundManifold, out: &mut [f32]) {
+fn render(m: &Manifold, out: &mut [f32]) {
     m.collapse_rows(PlaneRegion::rows(N, 0, N), out, N);
 }
 fn compile(k: &Kernel) -> Manifold {
@@ -92,7 +92,7 @@ fn rebind_affine_without_recompiling() {
             for (param, v) in params.into_iter().zip(pose) {
                 block.set(param, v).unwrap();
             }
-            render(&program.bind(&[]).with_uniforms(&block), &mut out);
+            render(&program.with_uniforms(&block), &mut out);
             let err = max_error(&placed(&path, pose), &out);
             eprintln!("{pose:?} max {err:.6}");
             assert!(err < 0.0011, "{pose:?}: {err}");
@@ -117,7 +117,7 @@ fn through_joint_and_zoom() {
         let z = 0.4 + i as f32 * 0.05;
         block.set(angle, radians).unwrap();
         block.set(zoom, z).unwrap();
-        render(&program.bind(&[]).with_uniforms(&block), &mut pixels);
+        render(&program.with_uniforms(&block), &mut pixels);
         let (s, c) = radians.sin_cos();
         let err = max_error(&placed(&path, [c / z, s / z, -s / z, c / z]), &pixels);
         assert!(err < 0.0011, "pose {i} error {err}");
@@ -185,10 +185,10 @@ fn compare() {
             let mut out = vec![0.; N * N];
             let start = Instant::now();
             let program = compile(&k);
-            render(&program.bind(&[]), &mut out);
+            render(&program, &mut out);
             let first = start.elapsed();
             let time = median_us(|| {
-                render(&program.bind(&[]), &mut out);
+                render(&program, &mut out);
                 std::hint::black_box(&out);
             });
             eprintln!(

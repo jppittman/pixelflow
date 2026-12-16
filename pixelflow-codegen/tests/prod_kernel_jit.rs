@@ -14,7 +14,7 @@
 //!              ->  transcendental lowering + register allocation + codegen
 //!              ->  native machine code, executed on real coordinates.
 //!
-//! Optimization is `pixelflow_search::runtime::optimize_runtime_arena`, the
+//! Optimization is `pixelflow_search::runtime::optimize_runtime`, the
 //! entry `jit_cache::compile` takes for every runtime kernel — its budget,
 //! its rule set and its extraction policy — so this exercises the shipped
 //! optimizer rather than one assembled for the test. The point is the
@@ -22,7 +22,7 @@
 
 use pixelflow_codegen::emit::compile;
 use pixelflow_ir::{ExprArena, ExprId, LatticeShape, OpKind};
-use pixelflow_search::runtime::optimize_runtime_arena;
+use pixelflow_search::runtime::optimize_runtime;
 
 /// Build `sin(sqrt(x*x + y*y) * freq) * amp + bias` as an arena.
 fn build_swirl(freq: f32, amp: f32, bias: f32) -> (ExprArena, ExprId) {
@@ -73,7 +73,7 @@ fn egraph_extraction_preserves_the_swirl_kernels_values_on_the_jit() {
     let (freq, amp, bias) = (3.0_f32, 0.5, 0.5);
 
     let (orig, orig_root) = build_swirl(freq, amp, bias);
-    let optimized = optimize_runtime_arena(&orig, orig_root, LatticeShape::POINT)
+    let optimized = optimize_runtime(orig.term(orig_root), LatticeShape::POINT)
         .expect("the e-graph models every op in the swirl");
     let (opt, opt_root) = &*optimized;
 

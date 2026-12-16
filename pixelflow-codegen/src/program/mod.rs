@@ -13,8 +13,6 @@ mod layout;
 mod lower;
 mod ownership;
 mod scopes;
-mod tree;
-pub(crate) use demand::FactorDemand;
 pub(crate) use lattice::{Collapse, Domain, Factored};
 pub(crate) use layout::Layout;
 pub(crate) use lower::arena_to_schedule;
@@ -60,13 +58,14 @@ pub(crate) struct Def {
     /// The operation that computes it.
     pub(super) op: ScheduledOp,
     /// What the value varies with: the variance of the arena node it was
-    /// lowered from (`compute_arena_variance`), which scoping places it by.
+    /// lowered from (`variance::table`), which scoping places it by.
     pub(super) variance: Variance,
 }
 
 /// The trips a loop of unknown count is priced at: the cost model's pick, which
 /// the emitter's traffic report carries as an estimate. Named here, outside
 /// `emit`, which does not name the search crate.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub(crate) use pixelflow_search::egraph::DEFAULT_UNKNOWN_TRIPS;
 
 /// Info about an operation in the schedule.
@@ -94,7 +93,7 @@ pub(crate) enum ScheduledOp {
     /// Table gather: read the buffer whose base is the second operand
     /// at the lane index computed by the first. Lowered from
     /// `RawGather(Buffer(slot), index)`; the `Buffer` leaf *is* the base — a
-    /// [`ScheduledOp::Context`] def, a pointer value
+    /// [`ScheduledOp::Table`] def, a pointer value
     /// the allocator places like any other — so the index is the one vector
     /// operand and the base the one pointer operand.
     Gather(ValueId, ValueId),
@@ -117,7 +116,7 @@ pub(crate) enum ScheduledOp {
     Uniform(ValueId, u64),
     /// A base pointer in the immutable directory of discrete inputs.
     Table(u16),
-    /// Call-local uniform and origin blocks occupy slots zero and one. Each
+    /// The uniform or origin block in the per-call context. The definition of every
     /// pointer value; no operands, variance `CONST`,
     /// so it is placed in the per-call scope and carried into the loops
     /// inside by `plan_carries` on the strength of its reads there — one
@@ -257,6 +256,12 @@ macro_rules! legal_ops {
             pub(crate) const ALL: &'static [Self] = &[$(Self::$op),+];
         }
 
+        impl From<$name> for OpKind {
+            fn from(op: $name) -> Self {
+                match op { $($name::$op => Self::$op,)+ }
+            }
+        }
+
         impl Legal for $name {
             fn of(kind: OpKind) -> Option<Self> {
                 match kind {
@@ -372,6 +377,7 @@ pub(crate) enum Scope {
 /// [`Flow`] ([`Layout`]). A stage cannot be handed a nest its predecessor has
 /// not run on.
 pub(crate) struct ScopedSchedule<A> {
+    pub(super) product: Option<pixelflow_search::runtime::ProductFold>,
     /// What runs once per call.
     pub(super) body: ScopeRegion<A>,
     /// The surviving folds, in [`Scope::Fold`] order — every one of them,
@@ -450,7 +456,11 @@ impl<A> ScopedSchedule<A> {
                 analysis,
             })
             .collect();
-        ScopedSchedule { body, folds }
+        ScopedSchedule {
+            body,
+            folds,
+            product: self.product,
+        }
     }
 }
 
@@ -463,15 +473,13 @@ pub(crate) enum IfArm {
     False,
 }
 
-/// How a scope's schedule runs: its defs in order, with each arm that owns
-/// work nested as the block it is, immediately before its `If` (`layout`).
-/// Selection walks it and emits the guard and the block after it around each
-/// arm; nothing recovers a region from a position.
+/// How a scope runs. Each `If` flushes pending work under its guard path
+/// before the blend. Later selects can reuse values from that path.
 #[derive(Debug)]
 pub(crate) struct Flow {
     /// What the scope runs, outermost.
     pub(super) items: Vec<Item>,
-    /// Every arm that owns work, in the order of their `If`s.
+    /// Nonempty blocks in flush order. One guard may open several blocks.
     pub(super) arms: Vec<ArmBlock>,
 }
 
@@ -484,14 +492,17 @@ pub(crate) enum Item {
     Arm(usize),
 }
 
-/// An arm of an `If` that owns work of its own: skipped when no lane of the
-/// mask selects it.
+/// A single select edge or the demand shared by sibling edges.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Guard {
+    Edge(ValueId, IfArm),
+    Any(demand::Paths),
+}
+
+/// A block that can be skipped when no lane needs its definitions.
 #[derive(Debug)]
 pub(crate) struct ArmBlock {
-    /// Which arm of its `If`.
-    pub(super) arm: IfArm,
-    /// The `If`'s mask, bound before the block begins.
-    pub(super) mask: ValueId,
+    pub(super) guard: Guard,
     /// What the arm runs.
     pub(super) items: Vec<Item>,
 }

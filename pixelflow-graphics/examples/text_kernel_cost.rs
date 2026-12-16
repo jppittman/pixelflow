@@ -40,17 +40,7 @@ const PIECE_ROW_COLS: usize = 10;
 const MEASURE_SHAPE: LatticeShape = LatticeShape::new([64, 64]);
 
 fn reachable(arena: &ExprArena, root: ExprId) -> usize {
-    let mut seen = vec![false; arena.len()];
-    let mut stack = vec![root];
-    let mut n = 0;
-    while let Some(id) = stack.pop() {
-        if std::mem::replace(&mut seen[id.0 as usize], true) {
-            continue;
-        }
-        n += 1;
-        stack.extend(arena.children(id));
-    }
-    n
+    arena.at(root).node_count()
 }
 
 fn main() {
@@ -70,23 +60,21 @@ fn main() {
             Kernel::y().add(&Kernel::constant(0.5)),
         );
         let construct = t0.elapsed();
-        let (arena, root) = kernel.parts();
         let pieces: usize = kernel
             .buffer_data()
             .map(|(_, data)| data.len())
             .sum::<usize>()
             / PIECE_ROW_COLS;
-        let (linked, linked_root) = kernel.linked_parts();
         let t1 = Instant::now();
         let (legal, legal_root) =
-            pixelflow_codegen::legalize(arena, root, MEASURE_SHAPE).expect("legalize");
+            pixelflow_codegen::legalize(kernel.term(), MEASURE_SHAPE).expect("legalize");
         let legalize_t = t1.elapsed();
         println!(
             "{n:>5}  {:>12}  {:>9}  {:>9}  {pieces:>6}  {:>15}  {:>19}  {:>11}",
             construct.as_micros(),
-            arena.len(),
-            reachable(arena, root),
-            reachable(&linked, linked_root),
+            kernel.dag().len(),
+            kernel.term().node_count(),
+            kernel.linked().term().node_count(),
             reachable(&legal, legal_root),
             legalize_t.as_micros(),
         );

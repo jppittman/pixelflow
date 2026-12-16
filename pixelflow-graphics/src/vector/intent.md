@@ -1,29 +1,34 @@
-# pixelflow-graphics/src/vector
+# Vector coverage
 
-**Is.** A field giving the area of an oriented outline inside each pixel.
+**Is.** An outline is a collection of closed oriented contours in a common coordinate
+frame. Its coverage is the absolute sum of signed pixel areas, saturated at
+one with the existing endpoint snap. A line or quadratic contributes through
+its monotone pieces. Application layers own paint, order and source formats.
 
 ## Owns
-- Geometry, affine placement, splitting at extrema and analytic coverage.
-- PathPrograms caches a uniform program per piece count at a fixed extent.
-- Space in the graphics crate supplies forward and inverse joint transforms.
+- `outline` owns the geometry and affine placement.
+- `monotone` splits at extrema after placement.
+- `loop_blinn` owns the coverage kernel and the experimental derivative-based
+  `coverage_at` for invertible coordinate maps.
 
 ## Never
-- No font parsing or paint ordering. Each path contributes signed areas.
-  Clamp only after the entire sum, including all contours and holes.
+- Do not interpret fonts or choose paints here. The font adapter owns TrueType
+  interpretation. The wardrobe example supplies contours and ordered materials.
 
 ## Contract
-`outline.rs` defines closed contours. `monotone.rs` splits them after
-placement. `loop_blinn.rs` builds a kernel or a reusable program. A band
-includes every piece that reaches its rows, even outside its x range.
-The experimental coverage_at derives a pixel footprint from a locally
-invertible coordinate map. A nonlinear map uses its local tangent.
+- `PathPrograms` caches one uniform program per piece count at a fixed extent.
+  `visit_coverage` restricts the signed sum to horizontal bands. All pieces
+  reaching a row contribute to winding even if their x range misses the tile.
+  The sum is clamped once per path. Different paints stay separate.
 
 ## Enforced by
-- bands_match_an_unbroken_tile_across_clipped_and_reflected_curves checks band visits.
-- The glyph footprint integration test compares against independent area oracles.
+`bands_match_an_unbroken_tile_across_clipped_and_reflected_curves` compares
+bands with full coverage. The graphics integration tests compare both font
+paths against independent area oracles.
 
 ## Behind
-- Band visits allocate temporary rows and masks.
+Programs compile on first use and
+band visits currently allocate temporary rows and masks.
 
 ## Decided in
-- [Master plan](../../../docs/MASTER_PLAN.md)
+`docs/MASTER_PLAN.md`, `docs/archive/plans/2026-09-23-a-glyph-is-a-formula.md`.

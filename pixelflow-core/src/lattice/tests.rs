@@ -8,11 +8,9 @@ fn parallelism() -> usize {
     pixelflow_codegen::jit_vector_bytes() / core::mem::size_of::<f32>()
 }
 
-/// Read one sample of a bound-memory kernel: compile it at a one-sample
-/// lattice, bind the buffer it declares, collapse. A test owns its loop; this
-/// is the same three steps every consumer takes, at the degenerate shape.
-fn sample_bound(kernel: &Kernel, buffer: &DiscreteManifold, x: f32, y: f32) -> f32 {
-    let bound = Manifold::compile(kernel, [1, 1]).bind(&[buffer.binding()]);
+/// Sample the closed field at a point.
+fn sample_bound(kernel: &Kernel, x: f32, y: f32) -> f32 {
+    let bound = Manifold::compile(kernel, [1, 1]);
     bound.eval_at(x, y)
 }
 
@@ -131,7 +129,7 @@ fn discrete_manifold_round_trip() {
     // Now read the DiscreteManifold back by coordinate — the other half of
     // `index(collapse(f)) = f`. Querying at (2.0, 1.0) returns
     // buffer[1*8 + 2] = 3.0.
-    let got = sample_bound(&discrete.kernel(), &discrete, 2.0, 1.0);
+    let got = sample_bound(&discrete.kernel(), 2.0, 1.0);
     assert!((got - 3.0).abs() < 1e-5, "expected 3.0, got {got}");
 }
 
@@ -174,7 +172,7 @@ fn index_of_collapse_is_the_kernel_everywhere() {
     for i in 0..lattice.len() {
         let (x, y) = lattice.coord(i);
         // The left-hand side: the buffer read back at the index.
-        let indexed = sample_bound(&index, &collapsed, x, y);
+        let indexed = sample_bound(&index, x, y);
         // The right-hand side: the kernel itself, at the same point.
         let direct = Lattice::eval_at(&k, x, y);
         // A sign flip puts the two bit patterns astronomically far apart, so
@@ -227,14 +225,14 @@ fn discrete_manifold_clamp_oob_coords() {
     let read = dm.kernel();
 
     // Negative coords should clamp to 0.
-    let got = sample_bound(&read, &dm, -5.0, -5.0);
+    let got = sample_bound(&read, -5.0, -5.0);
     assert!(
         (got - 10.0).abs() < 1e-5,
         "expected 10.0 (clamped to 0,0), got {got}"
     );
 
     // Coords beyond max should clamp.
-    let got = sample_bound(&read, &dm, 100.0, 100.0);
+    let got = sample_bound(&read, 100.0, 100.0);
     assert!(
         (got - 40.0).abs() < 1e-5,
         "expected 40.0 (clamped to 1,1), got {got}"
@@ -278,24 +276,11 @@ fn frame_zero_dimensions() {
     assert_eq!(discrete.height(), 0);
 }
 
-/// `bake` binds nothing itself, so a kernel that declares a buffer it does
-/// not *carry* data for cannot be baked — and the refusal has to **name the
-/// slot it could not fill**, not read a null base pointer and hand back
-/// plausible numbers. The rule lives in `Manifold::bind`, which is the only
-/// place that can state it once for both callers; this pins that `bake`
-/// still reaches it.
-///
-/// `DiscreteManifold::kernel_for`, not `.kernel()`: the latter seeds the
-/// kernel with its own buffer (the data travelling with the value), so
-/// `bake` now succeeds on it without a caller binding anything — see
-/// [`a_kernel_carrying_its_own_buffer_bakes_with_no_explicit_binding`]. This
-/// is the genuinely unbound case: an identity a kernel names but no data was
-/// ever seeded under.
+/// An open input needs a snapshot before any read.
 #[test]
-#[should_panic(expected = "nothing bound to slot")]
-fn baking_a_kernel_over_bound_memory_names_the_slot_it_cannot_fill() {
-    let id = pixelflow_ir::arena::BufferIdentity::mint();
-    let dataless = DiscreteManifold::kernel_for(id, 2, 2);
+#[should_panic(expected = "missing discrete arguments")]
+fn baking_with_a_missing_discrete_argument_is_refused() {
+    let dataless = crate::DiscreteParam::new([2, 2]).nearest();
     let _refused = Lattice::frame(2, 2).bake(&dataless);
 }
 
@@ -404,7 +389,7 @@ mod bilinear_sampler {
     /// the texture bound. `Lattice::bake` cannot do this, because the
     /// texture is bound memory and `bake` binds none.
     fn sample(s: &BilinearSampler, x: f32, y: f32) -> f32 {
-        sample_bound(&s.kernel(), s.texture(), x, y)
+        sample_bound(&s.kernel(), x, y)
     }
 
     #[test]
@@ -502,11 +487,11 @@ mod bilinear_sampler {
 
 mod uniforms {
     use super::*;
+    use crate::DiscreteParam;
     use crate::lattice::manifold::{Manifold, PlaneRegion};
     use alloc::sync::Arc;
     use alloc::vec;
     use pixelflow_ir::Uniform;
-    use pixelflow_ir::arena::BufferIdentity;
 
     /// `√((x − cx)² + (y − cy)²) − r` over three handles.
     fn circle() -> (Kernel, [Uniform; 3]) {
@@ -530,7 +515,7 @@ mod uniforms {
         let baked = lattice.bake(&k);
         let program = Manifold::compile(&k, lattice.extent);
         assert_eq!(program.uniforms().len(), 3);
-        let blocked = lattice.collapse(&program.bind(&[]).with_uniforms(&program.block()));
+        let blocked = lattice.collapse(&program.with_uniforms(&program.block()));
         let (a, b) = (baked.buffer(), blocked.buffer());
         assert_eq!(a.len(), b.len());
         for (i, (x, y)) in a.iter().zip(b).enumerate() {
@@ -564,7 +549,7 @@ mod uniforms {
             block.set(cy, values[1]).expect("cy is an argument");
             block.set(r, values[2]).expect("r is an argument");
             assert_eq!(block.get(r), Ok(values[2]));
-            let plane = lattice.collapse(&p1.bind(&[]).with_uniforms(&block));
+            let plane = lattice.collapse(&p1.with_uniforms(&block));
             for (i, got) in plane.buffer().iter().enumerate() {
                 let (x, y) = ((i % 16) as f32, (i / 16) as f32);
                 let want = circle_at(x, y, values);
@@ -600,7 +585,7 @@ mod uniforms {
         let (k2, _) = circle();
         let p1 = Manifold::compile(&k1, [4, 4]);
         let p2 = Manifold::compile(&k2, [4, 4]);
-        let _refused = p1.bind(&[]).with_uniforms(&p2.block());
+        let _refused = p1.with_uniforms(&p2.block());
     }
 
     /// A cursor: a column lit where `|x − cx| < ½`, over a background that
@@ -622,7 +607,7 @@ mod uniforms {
         let frame_at = |col: f32| {
             let mut block = program.block();
             block.set(cx, col).expect("cx is the argument");
-            lattice.collapse(&program.bind(&[]).with_uniforms(&block))
+            lattice.collapse(&program.with_uniforms(&block))
         };
         let (here, there) = (frame_at(2.0), frame_at(5.0));
         for row in 0..h {
@@ -650,16 +635,16 @@ mod uniforms {
     /// order, and the block pointer follows the buffer slots.
     #[test]
     fn binding_follows_the_link_and_the_block_follows_the_buffers() {
-        let (a, b) = (BufferIdentity::mint(), BufferIdentity::mint());
-        let read =
-            |id| DiscreteManifold::kernel_for(id, 4, 1).at(Kernel::x(), Kernel::constant(0.0));
+        let (a, b) = (DiscreteParam::new([4, 1]), DiscreteParam::new([4, 1]));
+        let read = |id: DiscreteParam| id.nearest().at(Kernel::x(), Kernel::constant(0.0));
         let scale = Uniform::new(10.0);
         // `b` is declared first (the receiver's arena) and read second.
         let k = read(b).add(&read(a).mul(&scale.kernel()));
         let program = Manifold::compile(&k, [4, 1]);
-        assert_eq!(program.buffers()[0].id, b, "slot 0 is the first read");
-        assert_eq!(program.buffers()[1].id, a);
-        let bound = program.bind(&[(a, Arc::new(vec![1.0; 4])), (b, Arc::new(vec![2.0; 4]))]);
+        let bound = program.with_inputs(&[
+            a.snapshot(Arc::new(vec![1.; 4])),
+            b.snapshot(Arc::new(vec![2.; 4])),
+        ]);
         let mut out = vec![0.0f32; 4];
         bound.collapse_rows(PlaneRegion::rows(4, 0, 1), &mut out, 4);
         assert_eq!(out, [12.0; 4], "b + 10·a at the default");
@@ -688,7 +673,7 @@ mod uniforms_link_and_oracle {
         let circle = Kernel::x().sub(&cx.kernel()).abs();
         let moving = circle.at(Kernel::x(), phase.kernel());
         assert_eq!(
-            moving.parts().0.uniforms().len(),
+            moving.env().uniforms.len(),
             2,
             "the table names the phantom — that is the shape being tested"
         );
@@ -704,7 +689,7 @@ mod uniforms_link_and_oracle {
             Err(crate::UnknownUniform(phase.identity()))
         );
         block.set(cx, 2.0).expect("cx is read");
-        let plane = Lattice::frame(4, 1).collapse(&program.bind(&[]).with_uniforms(&block));
+        let plane = Lattice::frame(4, 1).collapse(&program.with_uniforms(&block));
         assert_eq!(plane.buffer(), &[2.0, 1.0, 0.0, 1.0]);
     }
 }
@@ -765,12 +750,13 @@ fn shared_shading_respects_overlaps_mixed_batches_and_tail() {
 }
 
 #[test]
-fn linked_row_respects_nonzero_origins_and_partial_tails() {
-    use crate::IndexRange;
-    use alloc::boxed::Box;
-    let mut line = LinkedLine::<4>::with_context((), Box::new([2., 0.]), 1, |(), args, out| {
-        *out = core::array::from_fn(|i| (args[1] + i as f32) * args[0]);
-    });
+fn resident_row_respects_nonzero_origins_and_partial_tails() {
+    use crate::{IndexRange, Kernel, Manifold};
+    let line = Manifold::compile_regions(
+        &Kernel::x().mul(&Kernel::constant(2.)),
+        [4, 1],
+        [[1, 1], [2, 1]],
+    );
     let mut out = [-1.; 8];
     line.collapse_into(IndexRange::new(3, 0, 6, 1), &mut out[1..7]);
     assert_eq!(out, [-1., 6., 8., 10., 12., 14., 16., -1.]);

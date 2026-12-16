@@ -56,9 +56,9 @@ mod sema;
 #[cfg(test)]
 mod tests;
 
-use pixelflow_ir::OpKind;
-use pixelflow_ir::arena::{ExprArena, ExprId, ExprNode};
+use pixelflow_ir::arena::{ExprArena, ExprId};
 use pixelflow_ir::optimize::{Identity, Optimize, Rewritten};
+use pixelflow_ir::{ExprData, OpKind};
 use pixelflow_search::Saturate;
 use proc_macro::TokenStream;
 
@@ -320,7 +320,7 @@ use proc_macro::TokenStream;
 /// let program = Manifold::compile(&rings(4, b, 1.0, 0.0), lattice.extent);
 /// let mut block = program.block();
 /// RingsArgs { count: 4, b, fg: 0.5, bg: 0.25 }.write_into(&mut block)?;
-/// let again = lattice.collapse(&program.bind(&[]).with_uniforms(&block));
+/// let again = lattice.collapse(&program.with_uniforms(&block));
 /// # Ok::<(), pixelflow_core::ArityMismatch>(())
 /// ```
 ///
@@ -396,8 +396,9 @@ struct DwrtFree<P>(P);
 impl<P: Optimize> Optimize for DwrtFree<P> {
     fn optimize(&mut self, arena: &ExprArena, root: ExprId) -> Rewritten {
         let carries_dwrt = arena
-            .nodes()
-            .any(|(_, n)| matches!(n, ExprNode::Binary(OpKind::Dwrt, _, _)));
+            .dag()
+            .iter()
+            .any(|n| matches!((*n, n.child_count()), (ExprData::Op(OpKind::Dwrt), 2)));
         if carries_dwrt {
             return Rewritten::Declined;
         }

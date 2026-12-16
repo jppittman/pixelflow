@@ -39,11 +39,15 @@
 // the table of shapes it is kept in needs a lock, which is `std`'s too.
 extern crate std;
 
+mod cache;
+pub mod image;
+mod term;
 use super::EXACT_F32_INDEX;
 use super::uniform::Link;
 pub use super::uniform::{ArityMismatch, UniformBlock, UnknownUniform};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+pub use cache::PlaneCache;
 use std::collections::HashMap;
 use std::sync::RwLock;
 
@@ -226,6 +230,10 @@ impl From<crate::IndexRange> for PlaneRegion {
 }
 
 impl PlaneRegion {
+    pub(super) fn origin(self) -> [f32; 2] {
+        self.origin
+    }
+
     /// A band of pixel rows `y0 .. y0 + rows` on the origin plane, sampled at
     /// pixel centers: sample `(i, j)` is taken at `(i + ½, j + ½)`.
     #[must_use]
@@ -276,8 +284,7 @@ use super::PIXEL_CENTER;
 /// Collapse directly or specialize execution arguments for a frame.
 #[derive(Clone)]
 pub struct Manifold {
-    /// The code at this manifold's own extent, compiled up front, and every
-    /// other shape's, as they are asked for.
+    /// The resident traversal shapes and any additional shapes requested later.
     codes: Arc<Codes>,
     /// The lattice shape this manifold was compiled for, `[x, y]`: the shape
     /// [`Lattice::collapse`](crate::Lattice::collapse) fills.
@@ -285,10 +292,8 @@ pub struct Manifold {
     link: Arc<Link>,
     uniforms: Arc<Vec<f32>>,
     directory: Directory,
+    cache: Option<Arc<cache::Resident>>,
 }
-
-/// Compatibility name for a manifold with supplied inputs.
-pub type BoundManifold = Manifold;
 
 impl Manifold {
     /// JIT-compile `kernel` in collapse mode at a lattice of these extents.
@@ -329,14 +334,31 @@ impl Manifold {
         extent: [u32; 2],
         regions: impl IntoIterator<Item = [u32; 2]>,
     ) -> Self {
-        let mut program = Self::compile(kernel, extent);
-        let codes =
-            Arc::get_mut(&mut program.codes).expect("fresh program has unique code storage");
-        for shape in regions {
-            assert!(!shape.contains(&0), "empty resident region");
-            codes.with(LatticeShape::new(shape), |_| ());
-        }
+        Self::regions_with(kernel, extent, regions, jit_cache::compile)
+    }
+
+    fn regions_with(
+        kernel: &Kernel,
+        extent: [u32; 2],
+        regions: impl IntoIterator<Item = [u32; 2]>,
+        compile: RegionCompiler,
+    ) -> Self {
+        assert!(!extent.contains(&0), "empty resident extent");
+        let shape = LatticeShape::new(extent);
+        let linked = compile(kernel, shape).expect("compile region");
+        let mut program = Self::from_link(kernel, shape, linked, None);
+        let codes = Arc::get_mut(&mut program.codes).expect("fresh region program");
         codes.make_resident();
+        for size in regions {
+            assert!(!size.contains(&0), "empty resident region");
+            let shape = LatticeShape::new(size);
+            if codes.resident.iter().any(|(s, _)| *s == shape) {
+                continue;
+            }
+            let entry = compile(kernel, shape).expect("compile edge region");
+            codes.check_link(&entry);
+            codes.resident.push((shape, entry.kernel));
+        }
         program
     }
 
@@ -348,14 +370,83 @@ impl Manifold {
         Self::from_link(kernel, shape, linked, tile)
     }
 
+    /// Default height of a worker claim when no tile wins.
+    pub const DEFAULT_BAND_ROWS: u32 = jit_cache::DEFAULT_BAND_ROWS;
+
+    /// Prepare the shapes a row scheduler will actually submit. The whole
+    /// extent determines tile legality and sample coordinates. Complete
+    /// tiles need no row entry. A final short band has its own traversal.
+    ///
+    /// # Panics
+    /// Panics on an empty extent, zero band height or compilation failure.
+    #[must_use]
+    pub fn compile_pixel_bands(kernel: &Kernel, extent: [u32; 2], rows: u32) -> Self {
+        assert!(
+            !extent.contains(&0) && rows > 0,
+            "empty pixel band schedule"
+        );
+        let linked = jit_cache::plan_pixels(kernel, LatticeShape::new(extent))
+            .expect("plan CPU pixel traversal");
+        Self::pixel_bands(kernel, extent, rows, linked, |shape| {
+            jit_cache::compile(kernel, shape).expect("compile pixel band")
+        })
+    }
+
+    fn pixel_bands(
+        kernel: &Kernel,
+        extent: [u32; 2],
+        rows: u32,
+        linked: jit_cache::Linked<Option<Arc<PixelTile>>>,
+        compile: impl Fn(LatticeShape) -> jit_cache::Linked,
+    ) -> Self {
+        let [width, height] = extent;
+        let band = linked.kernel.as_ref().map_or(rows, |tile| {
+            assert!(
+                (width as usize).is_multiple_of(tile.extent[0]),
+                "tile does not cover row"
+            );
+            tile.extent[1] as u32
+        });
+        let full = (linked.kernel.is_none() && height >= band).then_some([width, band]);
+        let tail = (!height.is_multiple_of(band)).then_some([width, height % band]);
+        let mut program = Self::from_entries(kernel, extent, linked, Vec::new());
+        let codes = Arc::get_mut(&mut program.codes).expect("fresh pixel program");
+        codes.band_rows = band as usize;
+        for region in full.into_iter().chain(tail) {
+            let shape = LatticeShape::new(region);
+            let entry = compile(shape);
+            codes.check_link(&entry);
+            codes.resident.push((shape, entry.kernel));
+        }
+        program
+    }
+
     fn from_link(
         kernel: &Kernel,
         shape: LatticeShape,
         linked: jit_cache::Linked,
         tile: Option<Arc<PixelTile>>,
     ) -> Self {
-        let extent = shape.extent();
-        let compiled = alloc::vec![(shape, linked.kernel)];
+        let pixels = jit_cache::Linked {
+            kernel: tile,
+            buffers: linked.buffers,
+            uniforms: linked.uniforms,
+        };
+        Self::from_entries(
+            kernel,
+            shape.extent(),
+            pixels,
+            alloc::vec![(shape, linked.kernel)],
+        )
+    }
+
+    fn from_entries(
+        kernel: &Kernel,
+        extent: [u32; 2],
+        linked: jit_cache::Linked<Option<Arc<PixelTile>>>,
+        compiled: Vec<(LatticeShape, Arc<CompiledKernel>)>,
+    ) -> Self {
+        let tile = linked.kernel;
         let band_rows = tile
             .as_ref()
             .map_or(jit_cache::DEFAULT_BAND_ROWS as usize, |t| t.extent[1]);
@@ -412,6 +503,7 @@ impl Manifold {
             }),
             extent,
             directory,
+            cache: None,
             link,
             uniforms: Arc::new(defaults),
         }
@@ -443,30 +535,6 @@ impl Manifold {
         }
     }
 
-    /// The discrete inputs in declaration order.
-    #[must_use]
-    pub fn buffers(&self) -> &[BufferDecl] {
-        &self.codes.slots
-    }
-
-    /// Compatibility adapter for programs taking buffer identities.
-    /// Captured tables already belong to the compiled manifold.
-    #[must_use]
-    pub fn bind(&self, buffers: &[(BufferIdentity, Arc<Vec<f32>>)]) -> Self {
-        if self.codes.parameters == 0 {
-            return self.clone();
-        }
-        let mut frame = self.clone();
-        frame.fill_inputs(|decl| {
-            buffers
-                .iter()
-                .find(|(id, _)| *id == decl.id)
-                .map(|(_, v)| v)
-                .unwrap_or_else(|| panic!("Manifold::bind: nothing bound to slot {decl:?}"))
-        });
-        frame
-    }
-
     /// Apply discrete arguments and keep this program available for other calls.
     #[must_use]
     pub fn with_inputs(&self, values: &[DiscreteArgument]) -> Self {
@@ -481,6 +549,10 @@ impl Manifold {
     /// # Panics
     /// Each open parameter must receive exactly one value of its declared shape.
     pub fn set_inputs(&mut self, values: &[DiscreteArgument]) {
+        if self.cache.is_some() {
+            assert!(values.is_empty(), "cached inputs already supplied");
+            return;
+        }
         if values.is_empty() {
             assert_eq!(self.codes.parameters, 0, "missing discrete arguments");
             return;
@@ -490,16 +562,6 @@ impl Manifold {
             self.codes.parameters,
             "expected one value per discrete parameter"
         );
-        self.fill_inputs(|decl| {
-            &values
-                .iter()
-                .find(|v| v.param.matches(decl))
-                .expect("missing discrete argument or wrong domain")
-                .samples
-        });
-    }
-
-    fn fill_inputs<'a>(&mut self, value: impl Fn(&BufferDecl) -> &'a Arc<Vec<f32>>) {
         // On a caught panic a partially updated directory must never be callable.
         let mut directory = core::mem::replace(&mut self.directory, Directory::Open);
         let (bases, owners) = directory.writable(self.codes.slots.len());
@@ -508,14 +570,17 @@ impl Manifold {
                 bases[slot] = base;
                 continue;
             }
-            let samples = value(decl);
+            let arg = values
+                .iter()
+                .find(|v| v.param.matches(decl))
+                .expect("missing discrete argument or wrong domain");
             assert_eq!(
-                samples.len(),
+                arg.samples.len(),
                 buffer_len(decl),
-                "Manifold::bind: wrong number of floats bound to slot {decl:?}"
+                "invalid discrete argument length"
             );
-            owners[slot] = Some(Arc::clone(samples));
-            bases[slot] = samples.as_ptr().expose_provenance();
+            owners[slot] = Some(Arc::clone(&arg.samples));
+            bases[slot] = arg.samples.as_ptr().expose_provenance();
         }
         self.directory = directory;
     }
@@ -556,7 +621,17 @@ struct Codes {
     compiled: RwLock<Vec<(LatticeShape, Arc<CompiledKernel>)>>,
 }
 
+type RegionCompiler =
+    fn(&Kernel, LatticeShape) -> Result<jit_cache::Linked, pixelflow_codegen::CompileError>;
+
 impl Codes {
+    fn check_link(&self, linked: &jit_cache::Linked) {
+        assert!(
+            linked.buffers[..] == self.slots[..] && linked.uniforms[..] == self.link.decls[..],
+            "Manifold: a kernel's link changed with the shape it was compiled at"
+        );
+    }
+
     fn make_resident(&mut self) {
         self.resident =
             core::mem::take(self.compiled.get_mut().expect("fresh shape cache poisoned"));
@@ -576,10 +651,7 @@ impl Codes {
         }
         let linked = pixelflow_codegen::jit_cache::compile(&self.kernel, shape)
             .expect("Manifold: kernel failed to compile at a band's shape");
-        assert!(
-            linked.buffers[..] == self.slots[..] && linked.uniforms[..] == self.link.decls[..],
-            "Manifold: a kernel's link changed with the shape it was compiled at"
-        );
+        self.check_link(&linked);
         let mut table = self
             .compiled
             .write()
@@ -594,6 +666,12 @@ impl Codes {
 }
 
 impl Manifold {
+    /// Code for the shapes prepared up front. A second agent can link these
+    /// entries before it takes ownership of a real-time device.
+    pub fn resident_entries(&self) -> impl Iterator<Item = &CompiledKernel> {
+        self.codes.resident.iter().map(|(_, code)| code.as_ref())
+    }
+
     /// Height of a complete pixel band for the worker scheduler.
     #[must_use]
     pub fn preferred_band_rows(&self) -> usize {
@@ -726,7 +804,10 @@ impl Manifold {
     /// elements — which [`Manifold::check`] asserted for the slice it
     /// came from.
     unsafe fn collapse(&self, region: PlaneRegion, out: *mut f32, stride: usize) {
-        let tables = self.directory.bases();
+        let tables = self.cache.as_ref().map_or_else(
+            || self.directory.bases(),
+            |c| c.bases(&self.uniforms, region),
+        );
         if let Some((tile, y0)) = self.pixel_band(region) {
             let [w, h] = tile.extent;
             let prefix = tile.axes.len();
@@ -788,24 +869,79 @@ impl Manifold {
 }
 
 impl crate::Lattice {
-    /// Sample X in physical units with Y fixed at zero. Return an ordinary
-    /// index kernel and its proven whole-sample period, when one exists.
-    /// Small cycles use an immutable table with uniforms fixed at defaults.
-    /// The caller reduces integer origins before constructing each region.
+    /// Extract one continuous field for a family of index regions. The
+    /// sampling clock and captured data are supplied when linking the image.
+    pub fn export_x(field: &Kernel, width: u32, out: &mut Vec<u8>) {
+        let cycle = field.x_cycle();
+        let body = cycle.as_ref().map_or(field, |(_, b)| b);
+        let slots = &body.link_signature().expanded;
+        term::word(out, slots.key.len());
+        out.extend_from_slice(&slots.key);
+        let extracted =
+            pixelflow_search::runtime::optimize_runtime(body.term(), LatticeShape::new([width, 1]))
+                .expect("extract continuous field");
+        let (arena, root) = extracted.as_ref();
+        let (arena, root) = arena.relink(*root, &slots.buffers, &slots.uniforms);
+        term::write(out, &arena, root);
+    }
+
+    /// Bind an optional build image and specialize every resident region
+    /// for this clock. A mismatched image is a build error.
+    pub fn compile_x(
+        field: &Kernel,
+        rate: core::num::NonZeroU32,
+        width: u32,
+        regions: impl IntoIterator<Item = [u32; 2]>,
+        image: Option<&mut &[u8]>,
+    ) -> (Manifold, Option<usize>) {
+        let compile: RegionCompiler = if image.is_some() {
+            jit_cache::compile_extracted
+        } else {
+            jit_cache::compile
+        };
+        let (sampled, period) = Self::sample_with(field, rate, compile, image);
+        (
+            Manifold::regions_with(&sampled, [width, 1], regions, compile),
+            period,
+        )
+    }
+
+    /// Sample a line at its exact period when available.
     #[must_use]
     pub fn sample_x(field: &Kernel, rate: core::num::NonZeroU32) -> (Kernel, Option<usize>) {
+        Self::sample_with(field, rate, jit_cache::compile, None)
+    }
+
+    fn sample_with(
+        field: &Kernel,
+        rate: core::num::NonZeroU32,
+        compile: RegionCompiler,
+        image: Option<&mut &[u8]>,
+    ) -> (Kernel, Option<usize>) {
         const TABLE_BYTES: usize = 4 * 1024 * 1024;
-        let cycle = field
-            .x_cycle()
-            .and_then(|(p, body)| Self::cycle_len(p, rate).map(|n| (body, n)));
-        let (body, period) = match &cycle {
-            Some((body, n)) => (body, Some(*n)),
-            None => (field, None),
+        let cycle = field.x_cycle();
+        let period = cycle.as_ref().and_then(|(p, _)| Self::cycle_len(*p, rate));
+        let body = cycle.as_ref().map_or(field, |(_, b)| b);
+        // Keep the proof from the source even when extraction folds away X.
+        let restored;
+        let body = if let Some(input) = image {
+            let linked = term::bind(body, input);
+            restored = match (&cycle, period) {
+                (Some((p, _)), None) => linked.periodic_x(*p),
+                _ => linked,
+            };
+            &restored
+        } else if period.is_some() {
+            body
+        } else {
+            field
         };
         let x = Kernel::x().mul(&Kernel::constant(1. / rate.get() as f32));
         let sampled = body.at(x, Kernel::constant(0.));
         if let Some(n) = period.filter(|&n| n <= TABLE_BYTES / size_of::<f32>()) {
-            return (Self::index(n).bake(&sampled).kernel(), period);
+            let lattice = Self::index(n);
+            let program = Manifold::regions_with(&sampled, lattice.extent, [], compile);
+            return (lattice.collapse(&program).kernel(), period);
         }
         (sampled, period)
     }
@@ -825,6 +961,39 @@ mod tests {
     }
 
     #[test]
+    fn worker_shapes_are_resident_before_the_first_claim() {
+        for (height, expected) in [(3, &[3][..]), (10, &[5][..]), (13, &[5, 3][..])] {
+            let program = Manifold::compile_pixel_bands(&coordinate_kernel(), [17, height], 5);
+            let shapes: Vec<_> = program
+                .codes
+                .resident
+                .iter()
+                .map(|(s, _)| s.extent())
+                .collect();
+            assert_eq!(
+                shapes,
+                expected.iter().map(|&h| [17, h]).collect::<Vec<_>>()
+            );
+            let bound = &program;
+            assert_eq!(bound.extent(), [17, height]);
+            let rows = bound.preferred_band_rows();
+            assert_eq!(rows, 5);
+            for y in (0..height as usize).step_by(rows) {
+                let count = rows.min(height as usize - y);
+                let mut out = [-1.; 5 * 19];
+                bound.collapse_rows(PlaneRegion::rows(17, y, count), &mut out, 19);
+                for (j, row) in out.as_chunks::<19>().0.iter().take(count).enumerate() {
+                    for (x, &v) in row[..17].iter().enumerate() {
+                        assert_eq!(v, (x as f32 + 0.5) * 100. + (y + j) as f32 + 0.5);
+                    }
+                    assert_eq!(&row[17..], &[-1.; 2]);
+                }
+            }
+            assert!(program.codes.compiled.read().unwrap().is_empty());
+        }
+    }
+
+    #[test]
     fn resident_regions_use_the_common_collapse_without_dynamic_lookup() {
         use crate::{DiscreteManifold, IndexRange};
         let table = DiscreteManifold::new((0..64).map(|n| n as f32).collect(), 32, 2);
@@ -833,7 +1002,7 @@ mod tests {
         let program = Manifold::compile_regions(&field, [8, 2], [[1, 1], [19, 1], [7, 2]]);
         let mut block = program.block();
         block.set(offset, 0.5).unwrap();
-        let bound = program.bind(&[]).with_uniforms(&block);
+        let bound = program.with_uniforms(&block);
         // Any fallback lookup must fail loudly rather than deadlock this test.
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = program.codes.compiled.write().unwrap();
@@ -890,21 +1059,27 @@ mod tests {
     /// destination whose rows are exactly as wide as the samples, in one.
     #[test]
     fn pixel_tiles_rebind_tables_and_uniforms_without_moving_the_origin() {
-        use crate::{DiscreteManifold, Lattice};
+        use crate::Lattice;
         let extent = [112, 24];
         let make = || {
-            let id = BufferIdentity::mint();
+            let id = DiscreteParam::new([16, 8]);
             let delta = Uniform::new(-1.);
-            let cell = DiscreteManifold::kernel_for(id, 16, 8);
+            let cell = id.nearest();
             let field = cell
                 .at(
                     Kernel::x().div(&Kernel::constant(7.)).floor(),
                     Kernel::y().div(&Kernel::constant(3.)).floor(),
                 )
                 .add(&delta.kernel());
-            let program = Lattice::new(extent).compile_pixels(&field);
+            let program = Manifold::compile_pixel_bands(&field, extent, 8);
+            assert!(program.codes.resident.is_empty());
+            let frame = Lattice::new(extent).compile_pixels(&field);
+            assert!(Arc::ptr_eq(
+                frame.codes.tile.as_ref().unwrap(),
+                program.codes.tile.as_ref().unwrap()
+            ));
             assert_eq!(program.uniforms().len(), 1);
-            assert_eq!(program.buffers()[0].id, id);
+            assert!(id.matches(&program.codes.slots[0]));
             (program, id, delta)
         };
         let (first, _, _) = make();
@@ -919,7 +1094,9 @@ mod tests {
             let mut uniforms = program.block();
             uniforms.set(delta, offset).expect("bind offset");
             let data = Arc::new((0..128).map(|i| offset + i as f32).collect());
-            let bound = program.bind(&[(id, data)]).with_uniforms(&uniforms);
+            let bound = program
+                .with_inputs(&[id.snapshot(data)])
+                .with_uniforms(&uniforms);
             for (w, y, h) in [(112, 0, 24), (105, 6, 9), (111, 4, 7), (112, 1, 6)] {
                 let stride = w + 3;
                 let mut pixels = vec![-1.; stride * h];
@@ -948,7 +1125,7 @@ mod tests {
     #[test]
     fn a_band_collapses_its_absolute_rows_at_sample_centers() {
         let program = Manifold::compile(&coordinate_kernel(), [8, 8]);
-        let frame = program.bind(&[]);
+        let frame = &program;
         let (width, y0, rows) = (5, 4, 3);
         let mut out = vec![0.0f32; rows * width];
         frame.collapse_rows(PlaneRegion::rows(width, y0, rows), &mut out, width);
@@ -975,7 +1152,7 @@ mod tests {
     #[test]
     fn a_band_lands_at_the_stride_the_caller_asked_for() {
         let program = Manifold::compile(&coordinate_kernel(), [16, 8]);
-        let frame = program.bind(&[]);
+        let frame = &program;
         let (width, stride, rows) = (9, 61, 4);
         const UNTOUCHED: f32 = -1.0;
         let mut out = vec![UNTOUCHED; (rows + 1) * stride];
@@ -1012,7 +1189,7 @@ mod tests {
         let field = x
             .gt(&Kernel::constant(lanes as f32))
             .select(&positive, &negative);
-        let frame = Manifold::compile(&field, [(lanes * 5) as u32, 9]).bind(&[]);
+        let frame = Manifold::compile(&field, [(lanes * 5) as u32, 9]);
         for width in 1..=lanes * 5 {
             let pitch = width + 7;
             let mut out = vec![-999.; pitch * 3 + 2];
@@ -1040,7 +1217,7 @@ mod tests {
     #[test]
     fn a_partial_last_batch_collapses_the_same_samples_at_any_stride() {
         let program = Manifold::compile(&coordinate_kernel(), [32, 8]);
-        let frame = program.bind(&[]);
+        let frame = &program;
         let (width, rows) = (31, 3);
         let padded = 32;
         let mut packed = vec![0.0f32; rows * width];
@@ -1061,7 +1238,7 @@ mod tests {
     #[test]
     fn a_band_of_a_new_shape_compiles_once_and_is_reused() {
         let program = Manifold::compile(&coordinate_kernel(), [16, 24]);
-        let frame = program.bind(&[]);
+        let frame = &program;
         let mut out = vec![0.0f32; 16 * 24];
         for stripe in 0..3 {
             frame.collapse_rows(
@@ -1098,7 +1275,7 @@ mod tests {
             .into_kernel();
         let width = 17;
         let program = Manifold::compile(&kernel, [width as u32, 4]);
-        let frame = program.bind(&[]);
+        let frame = &program;
         let mut out = vec![0u32; 2 * width];
         frame.collapse_int_rows(PlaneRegion::rows(width, 0, 2), &mut out, width);
         for row in 0..2u32 {
@@ -1116,31 +1293,25 @@ mod tests {
     #[should_panic(expected = "narrower than")]
     fn a_stride_below_the_sampled_width_is_refused() {
         let program = Manifold::compile(&coordinate_kernel(), [8, 8]);
-        let frame = program.bind(&[]);
+        let frame = &program;
         let mut out = vec![0.0f32; 32];
         frame.collapse_rows(PlaneRegion::rows(5, 0, 2), &mut out, 4);
     }
 
-    /// The same object with one channel and no pack: a kernel whose root is a
-    /// gather over a declared buffer, compiled at the buffer's shape, bound by
-    /// identity, and collapsed into one `f32` field. `Lattice::bake` cannot do
-    /// this — it binds nothing and refuses a kernel that declares slots — so
-    /// this is how a buffer-backed sampler (a glyph's coverage, a texture)
-    /// reaches numbers.
+    /// The parameter's domain and the traversal extent are independent.
     #[test]
-    fn a_kernel_over_bound_memory_collapses_its_samples() {
-        let buffer = BufferIdentity::mint();
+    fn a_discrete_argument_collapses_its_samples() {
+        let buffer = DiscreteParam::new([4, 3]);
         let (bw, bh) = (4u32, 3u32);
         let data: Vec<f32> = (0..bw * bh).map(|i| i as f32 * 0.25).collect();
-        let kernel = crate::lattice::DiscreteManifold::kernel_for(buffer, bw, bh)
-            .at(Kernel::x(), Kernel::y());
+        let kernel = buffer.nearest().at(Kernel::x(), Kernel::y());
         let program = Manifold::compile(&kernel, [bw, bh]);
         assert_eq!(
-            program.buffers().len(),
+            program.codes.slots.len(),
             1,
             "the sampler's slot must survive to the compiled program"
         );
-        let frame = program.bind(&[(buffer, Arc::new(data.clone()))]);
+        let frame = program.with_inputs(&[buffer.snapshot(Arc::new(data.clone()))]);
         let (width, rows) = (bw as usize, bh as usize);
         let mut out = vec![0.0f32; rows * width];
         frame.collapse_rows(PlaneRegion::rows(width, 0, rows), &mut out, width);
@@ -1148,23 +1319,40 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "nothing bound to slot")]
+    #[should_panic(expected = "missing discrete arguments")]
     fn a_declared_slot_with_no_buffer_is_refused() {
-        let buffer = BufferIdentity::mint();
-        let kernel =
-            crate::lattice::DiscreteManifold::kernel_for(buffer, 4, 4).at(Kernel::x(), Kernel::y());
+        let buffer = DiscreteParam::new([4, 4]);
+        let kernel = buffer.nearest().at(Kernel::x(), Kernel::y());
         let program = Manifold::compile(&kernel, [4, 4]);
-        let _refused = program.bind(&[]);
+        let _refused = program.eval_at(0., 0.);
     }
 
     #[test]
-    #[should_panic(expected = "floats bound to slot")]
+    #[should_panic(expected = "wrong discrete snapshot length")]
     fn a_buffer_of_the_wrong_length_is_refused() {
-        let buffer = BufferIdentity::mint();
-        let kernel =
-            crate::lattice::DiscreteManifold::kernel_for(buffer, 4, 4).at(Kernel::x(), Kernel::y());
+        let buffer = DiscreteParam::new([4, 4]);
+        let kernel = buffer.nearest().at(Kernel::x(), Kernel::y());
         let program = Manifold::compile(&kernel, [4, 4]);
-        let _refused = program.bind(&[(buffer, Arc::new(vec![0.0f32; 15]))]);
+        let _refused = program.with_inputs(&[buffer.snapshot(Arc::new(vec![0.0f32; 15]))]);
+    }
+
+    #[test]
+    #[should_panic(expected = "missing discrete argument or wrong domain")]
+    fn duplicate_inputs_cannot_replace_another_parameter() {
+        let [a, b] = [(); 2].map(|_| DiscreteParam::new([1, 1]));
+        let field = a.nearest().add(&b.nearest());
+        let mut program = Manifold::compile(&field, [1, 1]);
+        let input = a.snapshot(Arc::new(vec![1.]));
+        program.set_inputs(&[input.clone(), input]);
+    }
+
+    #[test]
+    #[should_panic(expected = "missing discrete arguments")]
+    fn empty_update_cannot_replay_previous_values() {
+        let a = DiscreteParam::new([1, 1]);
+        let mut program = Manifold::compile(&a.nearest(), [1, 1]);
+        program.set_inputs(&[a.snapshot(Arc::new(vec![1.]))]);
+        program.set_inputs(&[]);
     }
 
     /// Nothing bounds a program's argument count, so a block past the 65,535
@@ -1240,7 +1428,7 @@ mod tests {
         let program = Manifold::compile(&kernel, [1, 1]);
         assert_eq!(kernel.uniforms().len(), 3);
         assert_eq!(program.uniforms().len(), 2, "the code reads a and c");
-        let bound = program.bind(&[]);
+        let bound = &program;
         assert_eq!(bound.eval_at(0.5, 0.5), 31.0, "defaults: 3·10 + 1");
         let mut block = program.block();
         block.set_declared([4.0, 99.0, 7.0]).expect("three values");
@@ -1298,7 +1486,7 @@ mod tests {
         let unknown = (0..3).filter(|_| true).map(|i| i as f32);
         block.set_declared(unknown).expect("three values");
         assert_eq!(
-            program.bind(&[]).with_uniforms(&block).eval_at(0.5, 0.5),
+            program.with_uniforms(&block).eval_at(0.5, 0.5),
             20.0,
             "a = 0, b = 1 unread, c = 2"
         );
@@ -1332,7 +1520,7 @@ mod tests {
         for u in &handles {
             block.set(*u, 1.0).expect("declared");
         }
-        let bound = program.bind(&[]);
+        let bound = &program;
         assert_eq!(
             bound.clone().with_uniforms(&block).eval_at(0.5, 0.5),
             ARGUMENTS as f32,

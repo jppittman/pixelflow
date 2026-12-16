@@ -273,7 +273,7 @@ pub struct Optimized {
     pub choices: Vec<Option<usize>>,
     /// The term: the classes the root reaches through [`Self::choices`],
     /// well-founded and in the order it materializes in.
-    selection: Selection,
+    pub(super) selection: Selection,
     /// What the term costs, in both the shape the extraction DP minimizes
     /// ([`ChoiceCost::tree`]) and the shape the emitted kernel pays
     /// ([`ChoiceCost::dag`]): the price of the selected term, so it holds
@@ -592,13 +592,11 @@ impl Optimizer {
 
     /// The cost model extraction aims at.
     ///
-    /// Read "aims at" literally: `extract_dag` is a heuristic, not an argmin.
-    /// It sums children's costs, which prices a tree — a shared
-    /// subexpression is charged once per use in the objective and once in
-    /// total in the emitted code. Extraction settles classes in cost order,
-    /// so a class is admitted only after the children of the candidate it
-    /// settles on, but the sum is still taken over a tree. Use
-    /// [`Optimizer::rerank`] for an objective that needs a guarantee.
+    /// Extraction compares a tree objective and a budgeted sharing-aware
+    /// objective by the resulting DAG cost. Both fold dependency components
+    /// bottom-up, refining finite witnesses within cycles until no single
+    /// improvement leaves every reader at least as cheap. Joint choices
+    /// across parents remain heuristic.
     #[must_use]
     pub fn cost(mut self, cost: CostModel) -> Self {
         self.cost = cost;
@@ -775,8 +773,8 @@ impl Optimizer {
         );
         // Both the cost and the term are those of the settlement — the DP's
         // table is priced after settlement rather than read off the DP
-        // (#1111) — and the term is well-founded by construction (settled in
-        // cost order).
+        // (#1111) — and the term is well-founded by construction (children chosen
+        // before their consumers).
         let dag = super::extract::extract_dag_over(
             problem,
             &Pricing {
@@ -792,6 +790,31 @@ impl Optimizer {
             extraction: dag.report,
             stats,
         }
+    }
+
+    pub(super) fn lattice(&self) -> LatticeShape {
+        self.shape
+    }
+    pub(super) fn product_price(
+        &self,
+        problem: Problem<'_>,
+        selected: &Optimized,
+        lanes: u32,
+        block: u32,
+    ) -> usize {
+        selected
+            .selection
+            .price_evaluations(problem, &self.cost, |deps| {
+                let count = self.shape.evals(deps);
+                if deps.depends_on_x() {
+                    return count / u64::from(lanes);
+                }
+                if deps.depends_on_binder() {
+                    return count / (u64::from(lanes) * u64::from(block));
+                }
+                count
+            })
+            .dag
     }
 
     /// The reranker's extraction. Its search has its own scale entirely, so

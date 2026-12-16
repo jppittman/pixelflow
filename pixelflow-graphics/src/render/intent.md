@@ -21,7 +21,8 @@ both CPU and Metal. `SceneProgram::bind` supplies changing values.
 
 ## Never
 - Keep device-specific scheduling in the backend. CPU `Packed` and `CellGrid`
-  scenes use `render_bands`. The `metal` feature on macOS adds `Scene::Metal`
+  scenes use `render_bands`. Native and WASI [raster transducers](raster/mod.rs)
+  claim disjoint pitched rows. A frame stays borrowed until all loans return. The `metal` feature on macOS adds `Scene::Metal`
   for surface rendering through `RenderTarget`.
 - CPU `render_bands` rejects a mismatch between `P::packed_shifts()` and
   the compiled program. Metal surfaces use the platform's BGRA layout.
@@ -47,10 +48,9 @@ both CPU and Metal. `SceneProgram::bind` supplies changing values.
 - desloppify `simd-is-codegens`, `per-frame-allocation`, `no-terminal-logic-in-pixelflow`.
 
 ## Behind
-- `packed.rs` imports `pixelflow_ir` (`BufferDecl`, `UniformDecl`, `Bits`,
+- `packed.rs` imports `pixelflow_ir` (`UniformDecl`, `Bits`,
   `Kernel`), which D16 reserves to compiler crates; no CI job checks it
   (the-language-is-kernel D16; exprarena-on-dag Stage D).
-- `PackedFrame` holds a `BoundManifold`; bind is not a concept (DENOTATION §11).
 - `color.rs` holds the ANSI palette (`NamedColor`, the 256-colour cube) and
   `AttrFlags`, terminal vocabulary used by `core-term`, against "no terminal
   logic in PixelFlow"; `cell_grid.rs` names the terminal as its production

@@ -1,6 +1,15 @@
 //! Helpers that more than one module's tests share.
 
-use pixelflow_ir::{ExprArena, ExprId, ExprNode, OpKind};
+use pixelflow_ir::{ExprArena, ExprData, ExprId, Kernel, OpKind};
+
+/// The kernel's term in an arena of its own, for the readers that index one
+/// (a dump, a digest, an op census). The kernel stays the value; this is a
+/// copy of what it reaches.
+pub(crate) fn owned_term(kernel: &Kernel) -> (ExprArena, ExprId) {
+    let mut arena = ExprArena::new();
+    let root = arena.splice_term(kernel.term());
+    (arena, root)
+}
 
 /// FNV-1a over every node of `arena` in arena order, then `root`: the
 /// optimized program as a sequence, not as a canonical key. The key is
@@ -22,30 +31,34 @@ pub(crate) fn program_digest(arena: &ExprArena, root: ExprId) -> u64 {
             hash = (hash ^ u64::from(b)).wrapping_mul(FNV_PRIME);
         }
     };
-    for (id, node) in arena.nodes() {
-        let (variant, op, payload): (u8, Option<OpKind>, u128) = match node {
-            ExprNode::Placeholder(identity) => (9, None, u128::from(identity)),
-            ExprNode::Var(i) => (0, None, u128::from(i)),
-            ExprNode::Const(v) => (1, None, u128::from(v.bits())),
-            ExprNode::Param(i) => (2, None, u128::from(i)),
-            ExprNode::Buffer(b) => (3, None, u128::from(b.0)),
-            ExprNode::Uniform(u) => (4, None, u128::from(u.0)),
-            ExprNode::Ref(key) => (5, None, u128::from(key.bits())),
-            ExprNode::Apply(key, ..) => (9, None, u128::from(key.bits())),
-            ExprNode::Unary(op, _)
-            | ExprNode::Binary(op, ..)
-            | ExprNode::Ternary(op, ..)
-            | ExprNode::Nary(op, _) => (6, Some(op), 0),
-            ExprNode::Reduce { .. } => (7, None, arena.fold_header(id).to_bits()),
+    // A position is what the digest writes for an edge: the node's place in
+    // arena order, which is the order walked below.
+    let dag = arena.dag();
+    let mut position = dag.side_table(0u32);
+    for (i, node) in dag.iter().enumerate() {
+        position[node] = u32::try_from(i).expect("an arena position fits u32");
+    }
+    for node in dag.iter() {
+        let (variant, op, payload): (u8, Option<OpKind>, u128) = match *node {
+            ExprData::Placeholder(identity) => (9, None, u128::from(identity)),
+            ExprData::Var(i) => (0, None, u128::from(i)),
+            ExprData::Const(v) => (1, None, u128::from(v.bits())),
+            ExprData::Param(i) => (2, None, u128::from(i)),
+            ExprData::Buffer(b) => (3, None, u128::from(b.0)),
+            ExprData::Uniform(u) => (4, None, u128::from(u.0)),
+            ExprData::Ref(key) => (5, None, u128::from(key.bits())),
+            ExprData::Apply(key) => (9, None, u128::from(key.bits())),
+            ExprData::Op(op) => (6, Some(op), 0),
+            ExprData::Reduce(header) => (7, None, header.to_bits()),
         };
         feed(&[variant]);
         feed(&op.map_or(0, |op| op as u64).to_le_bytes());
         feed(&payload.to_le_bytes());
-        for child in arena.children(id) {
-            feed(&child.0.to_le_bytes());
+        for child in node.children() {
+            feed(&position[child].to_le_bytes());
         }
     }
-    feed(&root.0.to_le_bytes());
+    feed(&position[arena.at(root)].to_le_bytes());
     hash
 }
 

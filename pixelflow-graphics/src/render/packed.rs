@@ -20,50 +20,14 @@
 //! one channel and no pack — it knows lattices, buffers and bit patterns and
 //! nothing about colour. This is where byte lanes and pixel formats begin.
 
-use std::sync::Arc;
+use pixelflow_core::{Lattice, Manifold, PlaneRegion, UniformBlock};
+use pixelflow_ir::Kernel;
+use pixelflow_ir::arena::UniformDecl;
 
-use pixelflow_core::{BoundManifold, KernelFn, Lattice, Manifold, PlaneRegion, UniformBlock};
-use pixelflow_ir::arena::{BufferDecl, BufferIdentity, UniformDecl};
-use pixelflow_ir::{Bits, Kernel};
-
-use crate::scene3d::Rgba;
-
-pixelflow_compiler::kernel! {
-    fn byte(value: f32) -> u32 {
-        (value * 255.0).clamp(0.0, 255.0).trunc_to_int()
-    }
-
-    /// Pack normalized channels in physical byte order, low byte first.
-    pub fn ColorCube(r: f32, g: f32, b: f32, a: f32) -> u32 {
-        byte(r) | (byte(g) << 8) | (byte(b) << 16) | (byte(a) << 24)
-    }
-}
-
-/// Pack logical RGBA fields for a particular pixel format.
-///
-/// # Panics
-/// If the format does not assign four distinct byte lanes.
-pub fn color_cube_for<P: super::Pixel>() -> KernelFn<4, impl Fn([Kernel; 4]) -> Bits> {
-    ColorCube
-        .kernel()
-        .at(byte_order(super::scene::packed_shifts_of::<P>(
-            "color_cube_for",
-        )))
-}
-
-fn byte_order(shifts: [u32; 4]) -> KernelFn<4, impl Fn([Kernel; 4]) -> [Kernel; 4]> {
-    let mut slots = [0, 1, 2, 3];
-    slots.sort_unstable_by_key(|&i| shifts[i]);
-    assert_eq!(
-        slots.map(|i| shifts[i]),
-        [0, 8, 16, 24],
-        "shifts {shifts:?} must be a permutation of the byte lanes"
-    );
-    KernelFn::new(move |rgba| {
-        let mut channels = rgba.map(Some);
-        slots.map(|i| channels[i].take().expect("validated channel permutation"))
-    })
-}
+use crate::colors::Rgba;
+pub use crate::colors::{ColorCube, color_cube_for};
+#[cfg(test)]
+use pixelflow_core::KernelFn;
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
 mod surface {
@@ -110,35 +74,73 @@ pub(super) use surface::surface_kernel;
 /// (`selecting_packed_words_is_selecting_the_channels`).
 #[must_use]
 pub fn packed_kernel(color: &Rgba, shifts: [u32; 4]) -> Kernel {
-    let cube = ColorCube.kernel().at(byte_order(shifts));
-    color
-        .fold(
-            &|channels| cube.apply(channels.clone()),
-            &|mask, if_true: Bits, if_false: Bits| Bits::select(mask, &if_true, &if_false),
+    color.packed(shifts)
+}
+
+/// At most two compiled programs. Choose the schedule before binding, once
+/// per frame. The general field remains valid for every binding.
+pub(super) struct Schedule<P> {
+    general: P,
+    temporal: Option<(pixelflow_core::lattice::materialize::BindingGuard, P)>,
+}
+
+impl<P> Schedule<P> {
+    pub(super) fn compile(
+        field: &Kernel,
+        extent: [u32; 2],
+        params: &[pixelflow_core::Uniform],
+        sampling: Option<impl Into<pixelflow_core::lattice::materialize::Sampling>>,
+        compile: impl Fn(
+            &Kernel,
+            &pixelflow_core::lattice::manifold::PlaneCache,
+        ) -> Result<P, Box<dyn std::error::Error>>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        use pixelflow_core::lattice::materialize::Plan;
+        let selected;
+        let (field, cache) = if let Some(contract) = sampling {
+            selected = Plan::repeated(field, extent, params, contract)
+                .map_err(|e| format!("application extraction failed {e:?}"))?;
+            (&selected.0, selected.1.prepare())
+        } else {
+            (field, Default::default())
+        };
+        let plan = Plan::discover(field);
+        let build = |plan: &Plan<'_>| {
+            let (kernel, decisions) = plan.deferred_pixels(extent);
+            compile(&kernel, &decisions.prepare().sharing(&cache))
+        };
+        let general = build(&plan)?;
+        let temporal = match plan
+            .temporal_field(extent, params)
+            .map_err(|e| format!("temporal extraction: {e:?}"))?
+        {
+            Some((guard, k)) => Some((guard, build(&Plan::discover(&k))?)),
+            None => None,
+        };
+        Ok(Self { general, temporal })
+    }
+
+    pub(super) fn select<const N: usize>(
+        &mut self,
+        params: [pixelflow_core::Uniform; N],
+        values: [f32; N],
+    ) -> (
+        &mut P,
+        impl Iterator<Item = (pixelflow_core::Uniform, f32)> + use<P, N>,
+    ) {
+        let (program, constant) = match &mut self.temporal {
+            Some((guard, program)) if guard.matches(&values) => (program, Some(guard.slot())),
+            _ => (&mut self.general, None),
+        };
+        (
+            program,
+            params
+                .into_iter()
+                .zip(values)
+                .enumerate()
+                .filter_map(move |(i, pair)| (Some(i) != constant).then_some(pair)),
         )
-        // The single named exit from the bit domain: the packed pattern IS the
-        // kernel's output.
-        .into_kernel()
-}
-
-pub(super) fn reconstruct(
-    field: Kernel,
-    extent: [u32; 2],
-    params: &[pixelflow_core::Uniform],
-    sampling: Option<super::scene::Reconstruction>,
-) -> Result<Kernel, Box<dyn std::error::Error>> {
-    let Some(contract) = sampling else {
-        return Ok(field);
-    };
-    let (field, _) =
-        pixelflow_core::lattice::materialize::Plan::repeated(&field, extent, params, contract)
-            .map_err(|e| format!("application extraction failed {e:?}"))?;
-    Ok(field)
-}
-
-/// Schedule a repeated scene after all coordinate substitutions and color choices.
-pub(super) fn schedule_scene(field: &Kernel, extent: [u32; 2]) -> Kernel {
-    pixelflow_core::lattice::materialize::Plan::discover(field).pixel_program(extent)
+    }
 }
 
 /// The scalar half of [`packed_kernel`]'s pack: one `[0, 1]` RGBA value as
@@ -164,8 +166,7 @@ pub(crate) fn pack_scalar(rgba: [f32; 4], shifts: [u32; 4]) -> u32 {
 /// with four channels, whose root is a packed `u32` pixel, so the collapse
 /// loop stores finished pixels directly.
 ///
-/// Compile once per (channels, format, frame extent); bind whatever memory the
-/// channels read per frame ([`PackedManifold::bind`]).
+/// Compile once per field, pixel format and extent. Capture inputs per frame.
 pub struct PackedManifold {
     /// The byte lanes this kernel packs into. A frame stores raw words, so
     /// whoever consumes them must confirm their format agrees.
@@ -189,29 +190,34 @@ impl PackedManifold {
     /// JIT's, or a compile failure.
     #[must_use]
     pub fn compile(color: &Rgba, shifts: [u32; 4], extent: [u32; 2]) -> Self {
+        Self::compile_field(&packed_kernel(color, shifts), shifts, extent)
+    }
+
+    /// Compile a previously packed field with its pixel layout.
+    #[must_use]
+    pub fn compile_field(field: &Kernel, shifts: [u32; 4], extent: [u32; 2]) -> Self {
         Self {
             shifts,
-            program: Lattice::new(extent).compile_pixels(&packed_kernel(color, shifts)),
+            program: Lattice::new(extent).compile_pixels(field),
         }
     }
 
-    pub(super) fn on_lattice(
-        color: &Rgba,
-        shifts: [u32; 4],
-        lattice: &Lattice,
-        params: &[pixelflow_core::Uniform],
-        sampling: Option<super::scene::Reconstruction>,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
-        let field = reconstruct(
-            packed_kernel(color, shifts),
-            lattice.extent,
-            params,
-            sampling,
-        )?;
-        Ok(Self {
+    /// Supply the selected local producers before taking frame snapshots.
+    #[must_use]
+    pub fn with_cache(mut self, cache: &pixelflow_core::lattice::manifold::PlaneCache) -> Self {
+        self.program = self.program.with_cache(cache);
+        self
+    }
+
+    pub(super) fn on_lattice(field: &Kernel, shifts: [u32; 4], lattice: &Lattice) -> Self {
+        Self {
             shifts,
-            program: lattice.compile_pixels(&schedule_scene(&field, lattice.extent)),
-        })
+            program: Manifold::compile_pixel_bands(
+                field,
+                lattice.extent,
+                Manifold::DEFAULT_BAND_ROWS,
+            ),
+        }
     }
 
     /// The byte lanes this program's kernel packs into.
@@ -226,14 +232,6 @@ impl PackedManifold {
         self.program.extent()
     }
 
-    /// The memory the composed kernel declared, in slot order — how a caller
-    /// that minted the identities checks that its reads merged the way it
-    /// intended.
-    #[must_use]
-    pub fn buffers(&self) -> &[BufferDecl] {
-        self.program.buffers()
-    }
-
     /// The kernel's arguments, in the order the block holds them.
     #[must_use]
     pub fn uniforms(&self) -> &[UniformDecl] {
@@ -241,55 +239,48 @@ impl PackedManifold {
     }
 
     /// A block with every argument at its default — set what moved through
-    /// the handles the scene kept, then [`PackedManifold::bind_with`].
+    /// the handles the scene kept, then [`PackedManifold::frame_with`].
     #[must_use]
     pub fn block(&self) -> UniformBlock {
         self.program.block()
     }
 
-    /// Bind one frame's memory, by buffer identity — see
-    /// [`Manifold::bind`]. A program whose channels read nothing (a
-    /// procedural shader) binds the empty slice.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a declared slot has no buffer bound to it, if a bound
-    /// buffer's length is not the one its declaration promised, or if the
-    /// program **has arguments**: binding them at their defaults would draw a
-    /// scene frozen at time zero, which is a plausible picture and so the
-    /// worst kind of wrong. Such a program is bound with
-    /// [`PackedManifold::bind_with`].
+    /// Prepare a closed scene with no scalar arguments.
     #[must_use]
-    pub fn bind(&self, buffers: &[(BufferIdentity, Arc<Vec<f32>>)]) -> PackedFrame {
+    pub fn frame(&self) -> PackedFrame {
+        self.frame_for(&[])
+    }
+
+    /// Apply discrete snapshots to a program with fixed geometry.
+    #[must_use]
+    pub fn frame_for(&self, inputs: &[pixelflow_core::DiscreteArgument]) -> PackedFrame {
         assert!(
             self.program.uniforms().is_empty(),
-            "PackedManifold::bind: this program has {} argument(s); bind them \
-             with `bind_with` and a block, or the frame renders at their defaults",
+            "this program has {} argument(s); supply a uniform block",
             self.program.uniforms().len()
         );
         PackedFrame {
             shifts: self.shifts,
-            frame: self.program.bind(buffers),
+            frame: self.program.with_inputs(inputs),
         }
     }
 
-    /// Bind one frame's memory *and* the values of its arguments — the
-    /// per-frame call for an animated scene, which compiles once and takes a
-    /// new block each frame.
-    ///
-    /// # Panics
-    ///
-    /// Panics for [`PackedManifold::bind`]'s memory reasons, or if `block`
-    /// was laid out for a different program.
+    /// Apply the execution arguments for an animated scene.
     #[must_use]
-    pub fn bind_with(
+    pub fn frame_with(&self, block: &UniformBlock) -> PackedFrame {
+        self.frame_with_inputs(&[], block)
+    }
+
+    /// Apply both discrete and scalar arguments in the same frame.
+    #[must_use]
+    pub fn frame_with_inputs(
         &self,
-        buffers: &[(BufferIdentity, Arc<Vec<f32>>)],
+        inputs: &[pixelflow_core::DiscreteArgument],
         block: &UniformBlock,
     ) -> PackedFrame {
         PackedFrame {
             shifts: self.shifts,
-            frame: self.program.bind(buffers).with_uniforms(block),
+            frame: self.program.with_inputs(inputs).with_uniforms(block),
         }
     }
 }
@@ -299,12 +290,12 @@ impl PackedManifold {
 #[derive(Clone)]
 pub struct PackedFrame {
     shifts: [u32; 4],
-    frame: BoundManifold,
+    frame: Manifold,
 }
 
 impl PackedFrame {
-    pub(super) fn band_rows(&self) -> usize {
-        self.frame.preferred_band_rows()
+    pub(super) fn manifold(&self) -> &Manifold {
+        &self.frame
     }
 
     /// The byte lanes these words are packed into.
@@ -350,14 +341,56 @@ impl PackedFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::program_digest;
+    use crate::test_support::{owned_term, program_digest};
     use pixelflow_core::Lattice;
+    use pixelflow_ir::ExprData;
     use pixelflow_ir::OpKind;
-    use pixelflow_ir::arena::{ExprArena, ExprId, ExprNode};
-    use pixelflow_search::runtime::optimize_runtime_arena;
+    use pixelflow_ir::arena::{ExprArena, ExprId};
+    use pixelflow_search::runtime::optimize_runtime;
 
     const RGBA: [u32; 4] = [0, 8, 16, 24];
     const BGRA: [u32; 4] = [16, 8, 0, 24];
+
+    #[test]
+    fn static_color_channels_keep_their_own_spatial_factors() {
+        use pixelflow_core::{PlaneRegion, lattice::materialize::Plan};
+        let ink = |axis: Kernel| (0..12).fold(axis, |v, _| v.sin()).abs();
+        let color = Rgba::new(ink(Kernel::y()), ink(Kernel::x()), 0.25, 1.);
+        let size = [960, 540];
+        let lattice = Lattice::new(size);
+        for shifts in [RGBA, BGRA] {
+            let packed = packed_kernel(&color, shifts);
+            let plan = Plan::discover(&packed);
+            let (open, choices) = plan.deferred_pixels(size);
+            let cache = choices.prepare();
+            assert_eq!(cache.samples(), (0, 1500));
+            let closed = plan.pixel_program(size);
+            assert_eq!(
+                closed
+                    .buffer_data()
+                    .map(|(_, data)| data.len())
+                    .sum::<usize>(),
+                1500
+            );
+            let browser = pixelflow_codegen::web::pixels(&closed, size, &[]).unwrap();
+            assert_eq!(browser.tables.len(), 1500 * size_of::<f32>());
+            assert!(browser.wasm().unwrap().starts_with(b"\0asm"));
+            assert!(browser.wgsl().unwrap().contains("@fragment"));
+            let [live, eager, deferred] = [
+                lattice.compile(&packed),
+                lattice.compile(&closed),
+                lattice.compile(&open).with_cache(&cache),
+            ]
+            .map(|program| {
+                let mut pixels = vec![0; 960 * 540];
+                program.collapse_int_rows(PlaneRegion::rows(960, 0, 540), &mut pixels, 960);
+                pixels
+            });
+            assert!(live == eager && live == deferred);
+            assert!(live.iter().all(|word| word >> 24 == 255));
+            assert_eq!(cache.samples(), (1500, 1500));
+        }
+    }
 
     #[test]
     fn color_cube_applies_directly_to_fields() {
@@ -409,11 +442,12 @@ mod tests {
     fn color_cube_keeps_one_packed_choice() {
         let [_, color] = two_colours();
         let field = packed_kernel(&color, BGRA);
-        let (arena, _) = field.parts();
+        let (arena, _) = owned_term(&field);
         assert_eq!(
             arena
-                .nodes()
-                .filter(|(_, node)| matches!(node, ExprNode::Ternary(OpKind::If, ..)))
+                .dag()
+                .iter()
+                .filter(|n| matches!((**n, n.child_count()), (ExprData::Op(OpKind::If), 3)))
                 .count(),
             1
         );
@@ -441,7 +475,7 @@ mod tests {
             let extent = [17, 7];
             let mut expected = vec![0; 17 * 7];
             PackedManifold::compile(&color, BGRA, extent)
-                .bind(&[])
+                .frame()
                 .collapse_rows(PlaneRegion::rows(17, 0, 7), &mut expected, 17);
             let mut gpu = Lattice::new(extent)
                 .on(pixelflow_core::Metal)
@@ -481,6 +515,34 @@ mod tests {
     /// are masked away whole. Bit-exact, under both byte orders — which is
     /// why one `If` over a whole colour draws the same picture as four, and
     /// why no golden moves when the colour becomes a tree.
+    #[test]
+    fn temporal_program_requires_exact_binding_bits() {
+        for default in [0., 0.25, -1.] {
+            let params = [(); 2].map(|_| pixelflow_core::Uniform::new(default));
+            let input = Kernel::x().mul(&Kernel::y()).mul(&params[1].kernel());
+            let heavy = (0..12).fold(input, |v, _| v.sin());
+            let field = heavy.add(&params[0].kernel());
+            let mut schedule = Schedule::compile(
+                &field,
+                [17, 3],
+                &params,
+                None::<crate::render::scene::Reconstruction>,
+                |kernel, _| Ok(kernel.uniforms().len()),
+            )
+            .unwrap();
+            for offset in [0., 0.25, -0., -1., 0.] {
+                let (arity, args) = schedule.select(params, [7., offset]);
+                let repeated = offset.to_bits() == default.to_bits();
+                let values: Vec<_> = args.map(|(_, v)| v.to_bits()).collect();
+                assert_eq!(*arity, values.len());
+                assert_eq!(
+                    values,
+                    [7f32.to_bits(), offset.to_bits()][..if repeated { 1 } else { 2 }]
+                );
+            }
+        }
+    }
+
     #[test]
     fn selecting_packed_words_is_selecting_the_channels() {
         let k = Kernel::constant;
@@ -535,20 +597,15 @@ mod tests {
     /// The counts of every `Shl` the program reaches from `root`, one entry per
     /// shift node, ascending.
     fn shift_counts(arena: &ExprArena, root: ExprId) -> Vec<u32> {
-        let mut seen = std::collections::BTreeSet::new();
-        let mut stack = vec![root];
         let mut counts = Vec::new();
-        while let Some(id) = stack.pop() {
-            if !seen.insert(id) {
-                continue;
-            }
-            if let ExprNode::Binary(OpKind::Shl, _, count) = arena.node(id) {
-                match arena.node(count) {
-                    ExprNode::Const(pixelflow_ir::Lit::Real(c)) => counts.push(c as u32),
+        for n in arena.at(root).descendants() {
+            let n_kids = n.kids();
+            if let (ExprData::Op(OpKind::Shl), &[_, count]) = (*n, &*n_kids) {
+                match *count {
+                    ExprData::Const(pixelflow_ir::Lit::Real(c)) => counts.push(c as u32),
                     other => panic!("a shift's count is {other:?}, not a real literal"),
                 }
             }
-            stack.extend(arena.children(id));
         }
         counts.sort_unstable();
         counts
@@ -566,7 +623,7 @@ mod tests {
     /// colour, a choice between two, and the chrome sphere over a checker
     /// floor, whose saturation stops at the class cap. Each is pinned as the
     /// arena the choices materialize to, through the runtime tier's entry on
-    /// `Kernel::parts()` (what `jit_cache::compile` hands the optimizer), as
+    /// the kernel's term (what `jit_cache::compile` hands the optimizer), as
     /// a structural digest rather than machine-code bytes: the same program
     /// on every ISA tier.
     ///
@@ -582,15 +639,15 @@ mod tests {
             .flat_map(|(which, color)| [RGBA, BGRA].map(|shifts| (which, color, shifts)))
             .map(|(which, color, shifts)| {
                 let kernel = packed_kernel(color, shifts);
-                let (arena, root) = kernel.parts();
+                let (arena, root) = owned_term(&kernel);
                 let optimized =
-                    optimize_runtime_arena(arena, root, pixelflow_ir::LatticeShape::new(FRAME))
+                    optimize_runtime(kernel.term(), pixelflow_ir::LatticeShape::new(FRAME))
                         .unwrap_or_else(|_| {
                             panic!("colour {which}, shifts {shifts:?}: the program declined")
                         });
                 let (out, out_root) = &*optimized;
                 for (side, counts) in [
-                    ("handed in", shift_counts(arena, root)),
+                    ("handed in", shift_counts(&arena, root)),
                     ("selected", shift_counts(out, *out_root)),
                 ] {
                     assert_eq!(
@@ -629,18 +686,19 @@ mod tests {
     /// `(colour, shifts, digest)` in [`pinned_colours`] order, each under
     /// `RGBA` then `BGRA`: the selection the production optimizer makes for
     /// these programs.
+    // Re-recorded for demand-aware extraction across cyclic components.
     const SELECTED_PACKED_DIGESTS: [(usize, [u32; 4], u64); 6] = [
         (0, RGBA, 0x1d81_d146_6fb1_7245),
         (0, BGRA, 0x6c1a_f343_6e85_cc43),
         (1, RGBA, 0xe5e3_11b4_6c97_35ac),
         (1, BGRA, 0x83ea_109e_93ce_a90c),
-        (2, RGBA, 0x5bee_bd07_d114_e8ab),
-        (2, BGRA, 0xe8f2_b95d_8664_c7c5),
+        (2, RGBA, 0x3d13_73ca_9d89_427c),
+        (2, BGRA, 0x58d2_7b92_78f3_46b8),
     ];
 
     /// A scene whose clock is an argument at its default draws a plausible
     /// picture — frozen at time zero — so nothing downstream can notice it.
-    /// `bind` refuses it instead, and this is the check that keeps the
+    /// `frame` refuses it instead, and this is the check that keeps the
     /// refusal: without it the mistake is invisible to every job we run.
     #[test]
     #[should_panic(expected = "this program has 1 argument(s)")]
@@ -648,7 +706,7 @@ mod tests {
         let clock = pixelflow_core::Uniform::new(0.0);
         let k = Kernel::constant;
         let color = Rgba::new(clock.kernel(), k(0.0), k(0.0), k(1.0));
-        let _refused = PackedManifold::compile(&color, RGBA, [4, 1]).bind(&[]);
+        let _refused = PackedManifold::compile(&color, RGBA, [4, 1]).frame();
     }
 
     /// The other half: the same program binds once a block carries the
@@ -662,7 +720,7 @@ mod tests {
         let program = PackedManifold::compile(&color, RGBA, [4, 1]);
         let mut block = program.block();
         block.set(clock, 1.0).expect("the clock is the argument");
-        assert_eq!(program.bind_with(&[], &block).shifts(), RGBA);
+        assert_eq!(program.frame_with(&block).shifts(), RGBA);
     }
 
     /// The two byte orders are the same pixels in a different arrangement, so
@@ -797,7 +855,7 @@ mod tests {
                 .expect("write schedule candidate");
             }
             let program = PackedManifold::compile(&color, RGBA, FRAME);
-            let frame = program.bind_with(&[], &program.block());
+            let frame = program.frame_with(&program.block());
             let mut samples = Vec::new();
             for i in 0..35 {
                 let start = Instant::now();
@@ -908,7 +966,7 @@ mod cpu_comparison {
             let mut samples = Vec::with_capacity(SAMPLES);
             for i in 0..WARM + SAMPLES {
                 args.set(time, i as f32 / 60.)?;
-                let bound = cpu.bind_with(&[], &args);
+                let bound = cpu.frame_with(&args);
                 let start = Instant::now();
                 if count == 1 {
                     bound
@@ -993,7 +1051,7 @@ mod comparison {
             let t = i as f32 / 60.;
             args.set(time, t)?;
             gpu.set(time, t)?;
-            let bound = cpu.bind_with(&[], &args);
+            let bound = cpu.frame_with(&args);
             let start = Instant::now();
             bound
                 .frame
@@ -1080,7 +1138,7 @@ mod comparison {
         for (frame, t) in times.into_iter().enumerate() {
             args.set(time, t)?;
             gpu.set(time, t)?;
-            cpu.bind(&[]).with_uniforms(&args).collapse_int_rows(
+            cpu.with_uniforms(&args).collapse_int_rows(
                 PlaneRegion::rows(w as usize, 0, h as usize),
                 &mut plane,
                 w as usize,

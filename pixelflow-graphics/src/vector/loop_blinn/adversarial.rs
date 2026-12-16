@@ -63,10 +63,10 @@
 use std::sync::Arc;
 
 use super::*;
-use pixelflow_core::{FastMathGuard, PlaneRegion, Uniform, UniformBlock};
-use pixelflow_ir::arena::BufferIdentity;
-use pixelflow_ir::{ExprArena, ExprId, ExprNode, LatticeShape, OpKind};
-use pixelflow_search::runtime::optimize_runtime_arena;
+use pixelflow_core::{DiscreteArgument, DiscreteParam};
+use pixelflow_core::{FastMathGuard, Manifold, PlaneRegion, Uniform, UniformBlock};
+use pixelflow_ir::{ExprArena, ExprData, ExprId, LatticeShape, Node, OpKind};
+use pixelflow_search::runtime::optimize_runtime;
 
 /// Texels per frame row.
 const WIDTH: usize = 16;
@@ -314,30 +314,21 @@ fn placed(k: &Kernel, [ox, oy]: [&Kernel; 2]) -> Kernel {
 }
 
 /// Whether a node `is` names is reachable from `root`.
-fn reaches(arena: &ExprArena, root: ExprId, is: impl Fn(ExprNode) -> bool) -> bool {
-    let mut seen = vec![false; arena.len()];
-    let mut stack = vec![root];
-    while let Some(id) = stack.pop() {
-        if std::mem::replace(&mut seen[id.0 as usize], true) {
-            continue;
-        }
-        if is(arena.node(id)) {
-            return true;
-        }
-        stack.extend(arena.children(id));
-    }
-    false
+fn reaches(arena: &ExprArena, root: ExprId, is: impl Fn(Node<'_, ExprData>) -> bool) -> bool {
+    arena.at(root).descendants().any(is)
 }
 
 /// Asserts the runtime tier optimizes `kernel` at the frame's shape to a
 /// term that holds no reciprocal estimate.
 fn assert_no_estimate(name: &str, kernel: &Kernel) {
-    let (arena, root) = kernel.linked_parts();
     let shape = LatticeShape::new([WIDTH as u32, ROWS as u32]);
-    let optimized = optimize_runtime_arena(&arena, root, shape)
+    let optimized = optimize_runtime(kernel.linked().term(), shape)
         .unwrap_or_else(|_| panic!("{name}: the runtime tier declined the term"));
     let estimate = reaches(&optimized.0, optimized.1, |node| {
-        matches!(node, ExprNode::Unary(OpKind::Recip | OpKind::Rsqrt, _))
+        matches!(
+            (*node, node.child_count()),
+            (ExprData::Op(OpKind::Recip | OpKind::Rsqrt), 1)
+        )
     });
     assert!(
         !estimate,
@@ -397,12 +388,12 @@ impl Program {
     fn collapse(
         &self,
         origin: [f32; 2],
-        tables: &[(BufferIdentity, Arc<Vec<f32>>)],
+        tables: &[DiscreteArgument],
         denormals: Denormals,
     ) -> Frame {
         let mut values = vec![f32::NAN; WIDTH * ROWS];
         let region = PlaneRegion::rows(WIDTH, 0, ROWS);
-        let bound = self.manifold.bind(tables);
+        let bound = self.manifold.with_inputs(tables);
         let bound = bound.with_uniforms(&self.block);
         match denormals {
             Denormals::Kept => bound.collapse_rows(region, &mut values, WIDTH),
@@ -877,8 +868,8 @@ impl Contour {
 /// [`Steps::OneReadTwice`] every row is a line whose one step column is
 /// read as both — the bend the algebra can prove zero, per row.
 fn table_contours(name: &str, seed: u64, steps: Steps) {
-    let id = BufferIdentity::mint();
-    let table = DiscreteManifold::kernel_for(id, PIECE_ROW_COLS as u32, TABLE_ROWS as u32);
+    let id = DiscreteParam::new([PIECE_ROW_COLS as u32, TABLE_ROWS as u32]);
+    let table = id.nearest();
     let glyph = Kernel::sum_over(TABLE_ROWS as u32, |p| {
         piece_term(&|k| table.at(c(steps.read_as(k) as f32), p))
     });
@@ -912,7 +903,7 @@ fn table_contours(name: &str, seed: u64, steps: Steps) {
         for (k, row) in rows.iter().enumerate() {
             data[k * PIECE_ROW_COLS..(k + 1) * PIECE_ROW_COLS].copy_from_slice(&row.0);
         }
-        let frame = program.collapse(at, &[(id, Arc::new(data))], Denormals::Kept);
+        let frame = program.collapse(at, &[id.snapshot(Arc::new(data))], Denormals::Kept);
         worst.frame(&(name, index, &rows), &frame, &rows);
     }
     worst.report(name);
@@ -1061,11 +1052,13 @@ impl ChordTerm {
             _ => columns[k].kernel(),
         };
         let kernel = piece_term(&read);
-        let (arena, root) = kernel.linked_parts();
-        let optimized = optimize_runtime_arena(&arena, root, LatticeShape::new([1, 1]))
+        let optimized = optimize_runtime(kernel.linked().term(), LatticeShape::new([1, 1]))
             .unwrap_or_else(|_| panic!("{name}: the runtime tier declined the term"));
         let estimate = reaches(&optimized.0, optimized.1, |node| {
-            matches!(node, ExprNode::Unary(OpKind::Recip | OpKind::Rsqrt, _))
+            matches!(
+                (*node, node.child_count()),
+                (ExprData::Op(OpKind::Recip | OpKind::Rsqrt), 1)
+            )
         });
         assert!(
             !estimate,
@@ -1099,11 +1092,7 @@ impl ChordTerm {
                     .expect("a column the term reads");
             }
         }
-        let got = self
-            .manifold
-            .bind(&[])
-            .with_uniforms(&self.block)
-            .eval_at(x, y);
+        let got = self.manifold.with_uniforms(&self.block).eval_at(x, y);
         (got, read)
     }
 }

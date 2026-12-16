@@ -8,7 +8,7 @@ use crate::egraph::CostModel;
 pub(super) use applications::frame;
 pub use applications::{ApplicationPlan, Bake, applications, repeated};
 use pixelflow_ir::{
-    ExprArena, ExprData, ExprId, ExprNode, LatticeShape, Lit, Node, OpKind, Term,
+    ExprArena, ExprData, ExprId, LatticeShape, Lit, Node, OpKind, Term,
     arena::{UniformDecl, UniformIdentity},
     variance,
 };
@@ -65,7 +65,7 @@ pub trait PixelCost {
 ///
 /// [`OptimizationError`](super::OptimizationError) when the e-graph declines
 /// a term the search saturates.
-pub fn pixel_tile_term(
+pub fn pixel_tile(
     target: &impl PixelCost,
     term: Term<'_>,
     extent: [u32; 2],
@@ -113,27 +113,23 @@ pub fn pixel_tile_term(
         .map(|(_, plan)| plan))
 }
 
-/// [`pixel_tile_term`] of an open arena's term.
-pub fn pixel_tile(
-    target: &impl PixelCost,
-    a: &ExprArena,
-    root: ExprId,
-    extent: [u32; 2],
-) -> Result<Option<TilePlan>, super::OptimizationError> {
-    pixel_tile_term(target, a.term(root), extent)
-}
-
 /// Recognize floor(axis * scale). Verify every coordinate instead of
 /// assuming that a rounded reciprocal implements integer division.
-fn quotient(a: &ExprArena, id: ExprId, extent: [u32; 2]) -> Option<(usize, u32)> {
-    let ExprNode::Unary(OpKind::Floor, arg) = a.node(id) else {
+fn quotient(n: Node<'_, ExprData>, extent: [u32; 2]) -> Option<(usize, u32)> {
+    let ExprData::Op(OpKind::Floor) = *n else {
         return None;
     };
-    let ExprNode::Binary(OpKind::Mul, x, y) = a.node(arg) else {
+    let &[arg] = &*n.kids() else {
         return None;
     };
-    let (ExprNode::Var(axis), ExprNode::Const(Lit::Real(scale))) = (match (a.node(x), a.node(y)) {
-        (v @ ExprNode::Var(_), c) => (v, c),
+    let ExprData::Op(OpKind::Mul) = *arg else {
+        return None;
+    };
+    let &[x, y] = &*arg.kids() else {
+        return None;
+    };
+    let (ExprData::Var(axis), ExprData::Const(Lit::Real(scale))) = (match (*x, *y) {
+        (v @ ExprData::Var(_), c) => (v, c),
         (c, v) => (v, c),
     }) else {
         return None;
@@ -160,8 +156,8 @@ fn lower(
     let mut axes = Vec::new();
     let mut bindings = [None; 2];
     let mut cuts = Vec::new();
-    for (id, _) in a.nodes() {
-        let Some((axis, step)) = quotient(a, id, extent) else {
+    for n in a.dag().iter() {
+        let Some((axis, step)) = quotient(n, extent) else {
             continue;
         };
         if step != tile[axis] {
@@ -175,7 +171,7 @@ fn lower(
             });
             arena.push_uniform(slot)
         });
-        cuts.push((id, index));
+        cuts.push((a.id_of(n), index));
     }
     for &decl in inputs {
         arena.declare_uniform(decl);
@@ -196,11 +192,9 @@ fn score(
     let costs = CostModel::latency_prior();
     let calls = u64::from(extent[0] / tile[0]) * u64::from(extent[1] / tile[1]);
     let cost = arena
-        .nodes()
-        .map(|(id, _)| {
-            u128::from(costs.cost(arena.kind(id)) as u64)
-                * u128::from(shape.evals(var[arena.at(id)]))
-        })
+        .dag()
+        .iter()
+        .map(|n| u128::from(costs.cost(n.kind()) as u64) * u128::from(shape.evals(var[n])))
         .sum::<u128>()
         * u128::from(calls);
     TilePlan {
@@ -222,9 +216,9 @@ pub fn discover(a: &ExprArena, root: ExprId, extent: [u32; 2]) -> Vec<TilePlan> 
         "pixel centers must be exact"
     );
     assert!(
-        a.nodes().all(|(_, n)| !matches!(
-            n,
-            ExprNode::Reduce { .. } | ExprNode::Ref { .. } | ExprNode::Apply(..)
+        a.dag().iter().all(|n| !matches!(
+            *n,
+            ExprData::Reduce(_) | ExprData::Ref(_) | ExprData::Apply(_)
         )),
         "requires a flat pointwise program"
     );
@@ -241,8 +235,8 @@ fn flat(term: Term<'_>, extent: [u32; 2]) -> Result<Vec<TilePlan>, super::Optimi
     let extract = |tile| job.optimize(Run::new(LatticeShape::new(tile), saturated_for), None);
     let (frame, output) = extract(extent)?;
     let mut widths = [vec![extent[0]], vec![extent[1]]];
-    for (id, _) in frame.nodes() {
-        if let Some((axis, step)) = quotient(&frame, id, extent)
+    for n in frame.dag().iter() {
+        if let Some((axis, step)) = quotient(n, extent)
             && !widths[axis].contains(&step)
         {
             widths[axis].push(step);
@@ -260,6 +254,31 @@ fn flat(term: Term<'_>, extent: [u32; 2]) -> Result<Vec<TilePlan>, super::Optimi
         }
     }
     Ok(plans)
+}
+
+/// Pick a resident tile step for one grid axis.
+#[must_use]
+pub fn resident_step(length: u32, limit: u32) -> u32 {
+    assert!(length > 0 && limit > 0, "empty tile axis");
+    if length <= limit {
+        return length;
+    }
+    let mut arena = ExprArena::new();
+    let x = arena.push_var(0);
+    for step in (limit.div_ceil(2).max(2)..=limit).rev() {
+        if !length.is_multiple_of(step) {
+            continue;
+        }
+        let scale = arena.push_const(step as f32);
+        let q = arena.push_binary(OpKind::Div, x, scale);
+        let bucket = arena.push_unary(OpKind::Floor, q);
+        if let Some((_, size)) =
+            applications::partition(arena.at(bucket), variance::Variance::X, [length, 1])
+        {
+            return size;
+        }
+    }
+    limit
 }
 
 #[cfg(test)]
@@ -310,8 +329,8 @@ mod tests {
     fn rejects_partial_tiles_and_drifting_reciprocals() {
         let mut a = ExprArena::new();
         let exact = bucket(&mut a, 0, 0.1);
-        assert_eq!(quotient(&a, exact, [99, 10]), None);
+        assert_eq!(quotient(a.at(exact), [99, 10]), None);
         let drifting = bucket(&mut a, 0, 0.101);
-        assert_eq!(quotient(&a, drifting, [100, 10]), None);
+        assert_eq!(quotient(a.at(drifting), [100, 10]), None);
     }
 }

@@ -1,7 +1,7 @@
 //! Inspect the experimental tile and application search on real shader inputs.
 use pixelflow_core::{Kernel, Uniform, lattice::materialize::Plan};
 use pixelflow_graphics::render::{Pixel, color::PlatformPixel, packed::packed_kernel};
-use pixelflow_ir::{ExprArena, ExprId, ExprNode, KernelStore, OpKind};
+use pixelflow_ir::{ExprArena, ExprData, ExprId, KernelStore, OpKind};
 use pixelflow_pipeline::shader_bench::*;
 #[path = "../../pixelflow-runtime/examples/foldlight/art.rs"]
 mod art;
@@ -19,32 +19,34 @@ const FRAME: [u32; 2] = [1920, 1080];
 fn outline(a: &ExprArena, root: ExprId) -> (ExprArena, ExprId) {
     let mut caller = ExprArena::new();
     let mut cuts = vec![];
-    for (id, _) in a.nodes().filter(|(id, _)| a.kind(*id) == OpKind::Gather) {
-        let mut pending = vec![id];
+    for gather in a.dag().iter().filter(|n| n.kind() == OpKind::Gather) {
+        let id = a.id_of(gather);
+        let mut pending = vec![gather];
         let mut seen = std::collections::HashSet::new();
         let mut args = vec![];
         while let Some(i) = pending.pop() {
             if !seen.insert(i) {
                 continue;
             }
-            if a.kind(i) == OpKind::Floor {
+            if i.kind() == OpKind::Floor {
                 args.push(i);
                 continue;
             }
-            pending.extend(a.children(i));
+            pending.extend(i.children());
         }
         let [x, y] = args.as_slice() else {
             continue;
         };
+        let (x, y) = (a.id_of(*x), a.id_of(*y));
         let mut body = ExprArena::new();
-        let replacements = [(*x, body.push_var(0)), (*y, body.push_var(1))];
+        let replacements = [(x, body.push_var(0)), (y, body.push_var(1))];
         let r = body.splice_replacing(a, id, &replacements);
         if !body.uniforms().is_empty() {
             continue;
         }
         let key = KernelStore::intern(&Kernel::from_parts(body, r));
-        let x = caller.splice(a, *x);
-        let y = caller.splice(a, *y);
+        let x = caller.splice(a, x);
+        let y = caller.splice(a, y);
         let call = caller.push_apply(key, x, y);
         cuts.push((id, call));
     }
@@ -169,15 +171,23 @@ fn compare_strips(
         );
     }
 }
+/// The kernel's term in an arena of its own.
+fn owned(kernel: &Kernel) -> (ExprArena, ExprId) {
+    let mut arena = ExprArena::new();
+    let root = arena.splice_term(kernel.term());
+    (arena, root)
+}
+
 fn report(name: &str, k: &Kernel, (a, root): (&ExprArena, ExprId)) {
     let (expanded, r) = pixelflow_ir::passes::expand_refs_owned(a, root);
     let (expanded, r) = expanded.compact(r);
     let floors = a
-        .nodes()
-        .filter(|(_, n)| matches!(n, ExprNode::Unary(OpKind::Floor, _)))
+        .dag()
+        .iter()
+        .filter(|n| matches!((**n, n.child_count()), (ExprData::Op(OpKind::Floor), 1)))
         .count();
     let shape = pixelflow_ir::LatticeShape::new(FRAME);
-    let live = pixelflow_search::runtime::optimize_runtime_arena(a, root, shape).expect("live");
+    let live = pixelflow_search::runtime::optimize_runtime(a.term(root), shape).expect("live");
     let emit = |src: &pixelflow_ir::ExprArena, id| {
         let (src, id) = src.relink(id, expanded.buffers(), expanded.uniforms());
         pixelflow_codegen::emit::compile(&src, id, shape)
@@ -186,7 +196,7 @@ fn report(name: &str, k: &Kernel, (a, root): (&ExprArena, ExprId)) {
     };
     let baseline = emit(&live.0, live.1);
     let eager =
-        pixelflow_search::runtime::optimize_runtime_arena(&expanded, r, shape).expect("eager");
+        pixelflow_search::runtime::optimize_runtime(expanded.term(r), shape).expect("eager");
     let eager_code = emit(&eager.0, eager.1);
     println!(
         "{name} production {} eager {} same {}",
@@ -205,7 +215,7 @@ fn report(name: &str, k: &Kernel, (a, root): (&ExprArena, ExprId)) {
             );
             for &key in &choice.retained_callees {
                 let callee = KernelStore::resolve(key).expect("retained body");
-                let (body, r) = callee.linked_parts();
+                let (body, r) = owned(&callee.linked());
                 println!(
                     "    {}",
                     body.display(r)
@@ -272,12 +282,16 @@ fn main() {
             );
         }
     }
-    report("foldlight", &k, k.parts());
-    let (expanded, r) = k.linked_parts();
+    let (arena, root) = owned(&k);
+    report("foldlight", &k, (&arena, root));
+    let (expanded, r) = owned(&k.linked());
     let (expanded, r) = expanded.compact(r);
     let (a, r) = outline(&expanded, r);
     report("foldlight outlined", &k, (&a, r));
-    let report = |name: &str, k: Kernel| report(name, &k, k.parts());
+    let report = |name: &str, k: Kernel| {
+        let (arena, root) = owned(&k);
+        report(name, &k, (&arena, root));
+    };
     report("foldlight baked", Plan::discover(&k).pixel_program(FRAME));
     let c = pixelflow_graphics::render::psychedelic::channels(1920, 1080, Uniform::new(0.));
     report("psychedelic", packed_kernel(&c.into(), shifts));

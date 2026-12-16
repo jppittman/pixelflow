@@ -10,40 +10,30 @@
 //! fixed budget per piece.
 //!
 //! These tests count surviving operations through the runtime pipeline
-//! (`optimize_runtime_arena`, which saturates, extracts and lowers) — the
+//! (`optimize_runtime`, which saturates, extracts and lowers) — the
 //! exact stages `Lattice::bake` runs — so a regression in CSE or extraction
 //! shows up as a hard number, not a benchmark whisper.
 
 use pixelflow_graphics::fonts::{Contour, Font, Outline, Segment, loop_blinn};
-use pixelflow_ir::OpKind;
-use pixelflow_ir::arena::{ExprArena, ExprId, ExprNode};
+use pixelflow_ir::arena::{ExprArena, ExprId};
 use pixelflow_ir::passes::lower_dwrt_owned;
+use pixelflow_ir::{ExprData, Node};
+use pixelflow_ir::{OpKind, Term};
 
 const FONT_DATA: &[u8] = include_bytes!("../assets/DejaVuSansMono-Fallback.ttf");
 
 /// Count reachable nodes matching `pred` from `root`.
-fn count_reachable(arena: &ExprArena, root: ExprId, pred: impl Fn(&ExprNode) -> bool) -> usize {
-    let len = arena.len();
-    let mut seen = vec![false; len];
-    let mut stack = vec![root];
-    let mut count = 0;
-    while let Some(id) = stack.pop() {
-        if std::mem::replace(&mut seen[id.0 as usize], true) {
-            continue;
-        }
-        if pred(&arena.node(id)) {
-            count += 1;
-        }
-        stack.extend(arena.children(id));
-    }
-    count
+fn count_reachable(
+    arena: &ExprArena,
+    root: ExprId,
+    pred: impl Fn(Node<'_, ExprData>) -> bool,
+) -> usize {
+    arena.at(root).descendants().filter(|&n| pred(n)).count()
 }
 
 fn count_op(arena: &ExprArena, root: ExprId, op: OpKind) -> usize {
-    count_reachable(arena, root, |n| match n {
-        ExprNode::Unary(k, _) => *k == op,
-        ExprNode::Binary(k, _, _) => *k == op,
-        ExprNode::Ternary(k, _, _, _) => *k == op,
+    count_reachable(arena, root, |n| match (*n, n.child_count()) {
+        (ExprData::Op(k), 1..=3) => k == op,
         _ => false,
     })
 }
@@ -60,15 +50,12 @@ fn total_reachable(arena: &ExprArena, root: ExprId) -> usize {
 /// When the runtime tier declines the glyph. That used to fall back to the
 /// arena as written — which is exactly what a bake would compile then, so a
 /// fallback here measured the unoptimized glyph and passed.
-fn bake_pipeline(arena: &ExprArena, root: ExprId, shape: [u32; 2]) -> (ExprArena, ExprId) {
-    let optimized = pixelflow_search::runtime::optimize_runtime_arena(
-        arena,
-        root,
-        pixelflow_ir::LatticeShape::new(shape),
-    )
-    .unwrap_or_else(|_| {
-        panic!("the runtime tier declined the glyph; a bake would compile it unoptimized")
-    });
+fn bake_pipeline(term: Term<'_>, shape: [u32; 2]) -> (ExprArena, ExprId) {
+    let optimized =
+        pixelflow_search::runtime::optimize_runtime(term, pixelflow_ir::LatticeShape::new(shape))
+            .unwrap_or_else(|_| {
+                panic!("the runtime tier declined the glyph; a bake would compile it unoptimized")
+            });
     let (a, r) = &*optimized;
     eprintln!(
         "  post-egraph: total={} sqrt={} div={} recip={} dwrt={}",
@@ -79,6 +66,13 @@ fn bake_pipeline(arena: &ExprArena, root: ExprId, shape: [u32; 2]) -> (ExprArena
         count_op(a, *r, OpKind::Dwrt),
     );
     (a.clone(), *r)
+}
+
+/// The kernel's term in an arena of its own, for the readers that walk one.
+fn owned(kernel: &pixelflow_ir::Kernel) -> (ExprArena, ExprId) {
+    let mut arena = ExprArena::new();
+    let root = arena.splice_term(kernel.term());
+    (arena, root)
 }
 
 /// A closed polygon of `n` straight edges: no curves, so every piece's bend
@@ -135,13 +129,10 @@ const SQRT_PER_PIECE: usize = 4;
 #[test]
 fn a_glyph_is_one_body_and_a_fixed_budget_per_piece() {
     let (small, large) = (5usize, 11usize);
-    let build = |n: usize| {
-        loop_blinn::glyph(&regular_polygon(n))
-            .kernel()
-            .linked_parts()
-    };
-    let (few, few_root) = build(small);
-    let (many, many_root) = build(large);
+    let build = |n: usize| loop_blinn::glyph(&regular_polygon(n)).kernel().linked();
+    let (few_kernel, many_kernel) = (build(small), build(large));
+    let (few, few_root) = owned(&few_kernel);
+    let (many, many_root) = owned(&many_kernel);
 
     // The body is one. A different piece count changes the fold's extent
     // and the table's height, never the arena's shape.
@@ -158,8 +149,11 @@ fn a_glyph_is_one_body_and_a_fixed_budget_per_piece() {
          count is data in a table, not structure in the graph"
     );
 
-    for (n, arena, root) in [(small, &few, few_root), (large, &many, many_root)] {
-        let (opt, opt_root) = bake_pipeline(arena, root, [32, 32]);
+    for (n, kernel, arena, root) in [
+        (small, &few_kernel, &few, few_root),
+        (large, &many_kernel, &many, many_root),
+    ] {
+        let (opt, opt_root) = bake_pipeline(kernel.term(), [32, 32]);
         let opt_sqrt = count_op(&opt, opt_root, OpKind::Sqrt);
         eprintln!(
             "{n}-gon: raw total={} sqrt={} -> optimized total={} sqrt={opt_sqrt}",
@@ -195,21 +189,13 @@ fn a_glyph_is_one_body_and_a_fixed_budget_per_piece() {
 fn lowered_glyph_ops_are_all_egraph_representable() {
     let font = Font::parse(FONT_DATA).unwrap();
     let glyph = font.glyph_kernel_scaled('g', 16.0).expect("glyph");
-    let (arena, root) = glyph.kernel().linked_parts();
+    let (arena, root) = owned(&glyph.kernel().linked());
     let (lowered, lroot) = lower_dwrt_owned(&arena, root).expect("lower");
     let mut missing = std::collections::BTreeSet::new();
-    let len = lowered.len();
-    let mut seen = vec![false; len];
-    let mut stack = vec![lroot];
-    while let Some(id) = stack.pop() {
-        if std::mem::replace(&mut seen[id.0 as usize], true) {
-            continue;
-        }
-        let kind = match lowered.node(id) {
-            ExprNode::Unary(k, _) => Some(k),
-            ExprNode::Binary(k, _, _) => Some(k),
-            ExprNode::Ternary(k, _, _, _) => Some(k),
-            ExprNode::Param(i) => {
+    for n in lowered.at(lroot).descendants() {
+        let kind = match (*n, n.child_count()) {
+            (ExprData::Op(k), 1..=3) => Some(k),
+            (ExprData::Param(i), _) => {
                 missing.insert(format!("Param({i})"));
                 None
             }
@@ -220,7 +206,6 @@ fn lowered_glyph_ops_are_all_egraph_representable() {
         {
             missing.insert(format!("{k:?}"));
         }
-        stack.extend(lowered.children(id));
     }
     assert!(
         missing.is_empty(),

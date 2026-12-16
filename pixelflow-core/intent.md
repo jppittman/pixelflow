@@ -35,8 +35,8 @@ or platform code.
 
 ## Contract
 `src/lib.rs` re-exports `Lattice`, `DiscreteManifold`, `IndexRange`,
-`BilinearSampler`, `Manifold`, `UniformBlock`, `PlaneRegion`, `BoundManifold`,
-`MAX_BOUND_BUFFERS`, `ArityMismatch`, `UnknownUniform`, `CellGridProgram` and
+`BilinearSampler`, `Manifold`, `UniformBlock`, `PlaneRegion`, `DiscreteParam`,
+`DiscreteArgument`, `ArityMismatch`, `UnknownUniform`, `CellGridProgram` and
 its `CellGrid*` companions, `FastMathGuard`, and `Kernel`, `Uniform`, `Bits`,
 `Monoid` from `pixelflow-ir`. The module is `lattice`; `__macro` is doc-hidden
 plumbing so a `kernel!` expansion resolves from the two-crate surface. A new
@@ -54,14 +54,10 @@ language op goes in `pixelflow-ir`, not here.
 - desloppify `simd-is-codegens`, `no-terminal-logic-in-pixelflow`.
 
 ## Behind
-- `BoundManifold`, `Manifold::bind` and `MAX_BOUND_BUFFERS` are public and
-  `collapse` takes the bound form, though a bound buffer is not a concept
-  (DENOTATION §6, §11); closed by kernels-evaluate-kernels §2 (JP-22).
 - `CellGridProgram` is terminal-shaped geometry in a crate that may hold none;
   it leaves core (the-language-is-kernel D13).
 - `#![no_std]` is not whole: `src/lattice/manifold.rs` takes `extern crate std`
-  for its native `RwLock` and `HashMap`. Wasm builds the portable lattice and
-  linked rows without the native compiler.
+  for its `RwLock` and `HashMap` on native and WASI.
 - `Lattice::extent` is `[u32; 2]`, against the 64-bit control plane; no plan
   or Linear issue closes it.
 - The traversal reaches the kernel as IR folds; it moves into the CPU backend

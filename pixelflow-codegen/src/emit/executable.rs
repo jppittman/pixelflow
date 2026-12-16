@@ -78,6 +78,11 @@ impl CompiledKernel {
     /// # Safety
     /// As for [`Self::call`], with the table bases, uniforms and origin
     /// supplied separately. All three must remain live through the call.
+    /// Native table gathers read one aligned 32-bit word per lane (AArch64
+    /// scalar loads or x86 VGATHERDPS). Preserve relaxed atomic word access
+    /// even for masked lanes. Concurrent producers must use aligned atomic
+    /// word stores and publish demanded samples before this call. No table
+    /// may be accessed through a Rust float slice while being populated.
     #[inline(always)]
     pub unsafe fn call_tables(
         &self,

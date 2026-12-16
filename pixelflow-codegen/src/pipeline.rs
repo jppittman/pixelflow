@@ -1,140 +1,14 @@
-//! The driver: from an arena and a lattice's shape to machine code.
-//!
-//! The stages are [`Pass`] values, run as one chain: the arena is legalized
-//! around the lattice's folds ([`Front`], [`FactorDemand`], [`Collapse`], [`Back`];
-//! the traversal is this backend's, the halves are `pixelflow_ir::passes`'),
-//! lowered to a flat schedule ([`Lower`]), split into its nest, with the lattice factored around it ([`Nest`]), its
-//! arms' ownership read off backward ([`Own`]) and their blocks laid out
-//! ([`Layout`]); then the emitter selects, allocates and assembles it
-//! ([`emit::native`]). Nothing here is the emitter's: `emit/` is handed the
-//! stages above it as a value and names none of them.
+//! The native driver composes the portable schedule with instruction
+//! selection, register allocation and assembly for the host ISA.
 
 use crate::emit::{self, CompileResult};
-use crate::error::CompileError;
-use crate::pass::Pass;
-use crate::program::{
-    Collapse, Domain, FactorDemand, Factored, Layout, Lowered, Nest, Own, arena_to_schedule,
+use crate::{
+    error::CompileError,
+    pass::Pass,
+    schedule::{legalization, schedule},
 };
-use core::marker::PhantomData;
-use pixelflow_ir::arena::{ExprArena, ExprId, UniformDecl, UniformId, UniformIdentity};
-use pixelflow_ir::{LatticeShape, Term};
-
-/// The two per-call scalars every collapse reads: where the lattice's sample
-/// `(0, 0)` lies, `x0` then `y0`.
-///
-/// Declared as uniforms by `program::lattice::collapse`, so the arena names
-/// them the way it names any per-call scalar and the emitter loads them the
-/// way it loads any uniform — once per call, broadcast. What is particular
-/// to them is *where*: not in the link's block, whose layout is the
-/// caller's, but in a block of their own, the context entry after the
-/// link's (see `KernelFn`). One identity
-/// per axis for the whole process, minted once, so every arena declares the
-/// same two instances and [`origin_slots`] can find them by identity
-/// afterwards.
-fn origin() -> [UniformDecl; 2] {
-    static ORIGIN: std::sync::OnceLock<[UniformDecl; 2]> = std::sync::OnceLock::new();
-    *ORIGIN.get_or_init(|| {
-        [0.0, 0.0].map(|default| UniformDecl {
-            id: UniformIdentity::mint(),
-            default,
-        })
-    })
-}
-
-/// The uniform slots [`origin`]'s two instances hold in a legalized arena —
-/// the two `program::lattice::collapse` declared, which is why they are always
-/// present.
-fn origin_slots(arena: &ExprArena) -> [UniformId; 2] {
-    origin().map(|decl| {
-        let slot = arena
-            .uniforms()
-            .iter()
-            .position(|d| d.id == decl.id)
-            .unwrap_or_else(|| panic!("a legalized arena declares the origin; this one does not"));
-        UniformId(slot as u64)
-    })
-}
-
-/// `passes::legalize_front`: names and derivatives, before the lattice.
-///
-/// The front of the chain and the one place a term enters the open phase:
-/// `legalize_front` is an arena pass (`pixelflow-ir` owns it), so the term is
-/// spliced into an arena of its own here, once, and every stage below
-/// works on that.
-struct Front<'a>(PhantomData<Term<'a>>);
-
-impl<'a> Pass for Front<'a> {
-    type Input = Term<'a>;
-    type Output = (ExprArena, ExprId);
-
-    fn run(self, term: Self::Input) -> Result<Self::Output, CompileError> {
-        let mut arena = ExprArena::new();
-        let root = arena.splice_term(term);
-        pixelflow_ir::passes::legalize_front(&arena, root).map_err(CompileError::Legalize)
-    }
-}
-
-/// `passes::legalize_back`: reads, transcendentals and the value-bound guard,
-/// after the lattice.
-struct Back;
-
-impl Pass for Back {
-    type Input = Factored;
-    type Output = Factored;
-
-    fn run(self, factored: Self::Input) -> Result<Self::Output, CompileError> {
-        let (arena, root) = pixelflow_ir::passes::legalize_back(&factored.arena, factored.root);
-        Ok(Factored {
-            arena,
-            root,
-            ..factored
-        })
-    }
-}
-
-/// The CPU's legalization of a collapse of a lattice of `shape` on a target of
-/// `lanes` lanes: the kernel comes back spelled through the CPU's traversal,
-/// every op a backend can emit. The traversal sits between the IR's two
-/// halves of legalization (`pixelflow_ir::passes`'s module doc for why).
-fn legalization<'a>(
-    shape: LatticeShape,
-    lanes: u32,
-) -> impl Pass<Input = Term<'a>, Output = Factored> {
-    let domain = Domain {
-        shape,
-        origin: origin(),
-    };
-    Front(PhantomData)
-        .then(FactorDemand)
-        .then(Collapse { domain, lanes })
-        .then(Back)
-}
-
-/// `arena_to_schedule`: a legalized arena to the flat schedule the later
-/// stages read.
-struct Lower;
-
-impl Pass for Lower {
-    type Input = Factored;
-    type Output = Lowered;
-
-    fn run(self, factored: Self::Input) -> Result<Self::Output, CompileError> {
-        let Factored {
-            arena,
-            root,
-            traversal,
-        } = factored;
-        let (schedule, value) =
-            arena_to_schedule(&arena, root, origin_slots(&arena), Some(&traversal));
-        Ok(Lowered {
-            schedule,
-            value,
-            traversal,
-        })
-    }
-}
-
-/// The kernel at `root` as the CPU compiles it for a lattice of `shape`, one
+use pixelflow_ir::{ExprArena, ExprId, LatticeShape, Term};
+/// The term as the CPU compiles it for a lattice of `shape`, one
 /// step before scheduling: spelled through the traversal's binders at this
 /// host's lane width, every op legal. For tools that read the arena a compile would
 /// lower (telemetry dumps, cost examples) without emitting it.
@@ -142,48 +16,13 @@ impl Pass for Lower {
 /// # Errors
 ///
 /// [`CompileError::Legalize`] for an expression with no derivative rule.
-pub fn legalize(
-    arena: &ExprArena,
-    root: ExprId,
-    shape: LatticeShape,
-) -> Result<(ExprArena, ExprId), CompileError> {
-    let lanes = (crate::jit_vector_bytes() / core::mem::size_of::<f32>()) as u32;
-    let factored = legalization(shape, lanes).run(arena.term(root))?;
-    Ok((factored.arena, factored.root))
-}
-
-/// [`legalize`] of a term: what a compile runs before scheduling, read from the
-/// term itself (docs/compiler/2026-12-14-one-term-two-phases.md §2).
-///
-/// # Errors
-///
-/// As [`legalize`].
-pub fn legalize_term(
-    term: Term<'_>,
-    shape: LatticeShape,
-) -> Result<(ExprArena, ExprId), CompileError> {
+pub fn legalize(term: Term<'_>, shape: LatticeShape) -> Result<(ExprArena, ExprId), CompileError> {
     let lanes = (crate::jit_vector_bytes() / core::mem::size_of::<f32>()) as u32;
     let factored = legalization(shape, lanes).run(term)?;
     Ok((factored.arena, factored.root))
 }
 
-/// [`compile`] of a term: the term spliced into an arena of its own, then
-/// compiled (docs/compiler/2026-12-14-one-term-two-phases.md §2).
-///
-/// # Errors
-///
-/// As [`compile`].
-///
-/// # Panics
-///
-/// As [`compile`].
-pub fn compile_term(term: Term<'_>, shape: LatticeShape) -> Result<CompileResult, CompileError> {
-    let mut arena = ExprArena::new();
-    let root = arena.splice_term(term);
-    compile(&arena, root, shape)
-}
-
-/// Compile an [`ExprArena`] DAG into a
+/// Compile a term into a
 /// **collapse** kernel for a lattice of `shape`: the kernel is wrapped in the
 /// lattice's folds by
 /// `legalization`, and every fold is emitted as a loop
@@ -191,9 +30,9 @@ pub fn compile_term(term: Term<'_>, shape: LatticeShape) -> Result<CompileResult
 /// per-batch Rust↔JIT boundary. Matches the
 /// `KernelFn` ABI `(ctx, out, pitch)`.
 ///
-/// The context is one base pointer per declared buffer, in the arena's slot
+/// The context is one base pointer per declared buffer, in the term's slot
 /// order, followed by the uniform block's base pointer (`f32` values in the
-/// arena's uniform-slot order, read once per call) and then the origin
+/// term's uniform-slot order, read once per call) and then the origin
 /// block's: `x0`, `y0`.
 ///
 /// A fold's bound may be a value rather than a literal: the fold is then
@@ -204,7 +43,7 @@ pub fn compile_term(term: Term<'_>, shape: LatticeShape) -> Result<CompileResult
 ///
 /// # Panics
 ///
-/// Panics if the arena names a retired coordinate axis (`Var(2)`/`Var(3)`,
+/// Panics if the term names a retired coordinate axis (`Var(2)`/`Var(3)`,
 /// the old Z and W). This is the boundary the check belongs on, because it
 /// is the *only* one every route to machine code passes through — the
 /// shape-keyed cache is one caller, and the benchmark harnesses, the corpus
@@ -216,38 +55,160 @@ pub fn compile_term(term: Term<'_>, shape: LatticeShape) -> Result<CompileResult
 /// comparison, or a bitwise and/or of two such: `ScheduledOp::is_mask`) is
 /// refused too, by name (`BoundSort`), at either end and on every tier alike: a
 /// mask names no count.
-pub fn compile(
-    arena: &ExprArena,
-    root: ExprId,
+pub fn compile_term(term: Term<'_>, shape: LatticeShape) -> Result<CompileResult, CompileError> {
+    compile_with_product(term, shape, None)
+}
+
+use crate::program::{Flow, Item, Looping, ScheduledOp, Scope, ScopedSchedule};
+use pixelflow_search::runtime::ProductFold;
+struct AttachProduct(Option<ProductFold>);
+
+impl Pass for AttachProduct {
+    type Input = ScopedSchedule<Flow>;
+    type Output = Self::Input;
+    fn run(self, mut scoped: Self::Input) -> Result<Self::Output, CompileError> {
+        // Factoring may have moved the reduction outside the column loop.
+        // A merged guard must never speculate a memory access.
+        scoped.product = self.0.filter(|product| {
+            let mut reductions = scoped.folds.iter().enumerate().flat_map(|(j, f)| {
+                f.schedule.iter().filter_map(move |d| match d.op {
+                    ScheduledOp::Reduce {
+                        looping: Looping::Fold(fold),
+                        lo,
+                        hi,
+                        body,
+                    } => Some((j, d.value, fold, lo, hi, body)),
+                    _ => None,
+                })
+            });
+            let Some((j, value, fold, lo, hi, body)) = reductions.next() else {
+                return false;
+            };
+            let (source, start, end) = product.domain();
+            if reductions.next().is_some()
+                || source != fold
+                || lo.lit() != Some(start)
+                || hi.lit() != Some(end)
+            {
+                return false;
+            }
+            let col = &scoped.folds[j];
+            let Some(binder) = col.schedule.iter().find_map(|d| match d.op {
+                ScheduledOp::Write { col, .. } => Some(col),
+                _ => None,
+            }) else {
+                return false;
+            };
+            let inner = scoped
+                .folds
+                .iter()
+                .find(|f| f.parent == Scope::Fold(j) && f.reduce == value)
+                .expect("reduction scope");
+            if !inner.schedule.iter().any(|d| d.value == body) {
+                return false;
+            }
+            // Product guards can share a broadcast only if its address
+            // and the guards inside the reduction agree across vectors.
+            if col.analysis.arms.iter().any(|arm|arm.items.iter().any(|item|matches!(*item,Item::Def(at) if matches!(col.schedule[at].op,ScheduledOp::Gather(..)|ScheduledOp::Broadcast(..))))){return false}
+            if !inner
+                .schedule
+                .iter()
+                .any(|d| matches!(d.op, ScheduledOp::Gather(..) | ScheduledOp::Broadcast(..)))
+            {
+                return true;
+            }
+            inner.schedule.iter().all(|d| match d.op {
+                ScheduledOp::Gather(..) => false,
+                ScheduledOp::Broadcast(..) => d.variance.is_invariant_in(binder.var()),
+                _ => true,
+            }) && inner.analysis.arms.iter().all(|arm| {
+                let invariant = |mask| inner
+                    .schedule
+                    .iter()
+                    .chain(&col.schedule)
+                    .find(|d| d.value == mask)
+                    .is_none_or(|d| d.variance.is_invariant_in(binder.var()));
+                match &arm.guard {
+                    crate::program::Guard::Edge(mask, _) => invariant(*mask),
+                    crate::program::Guard::Any(paths) => paths.keys().copied().all(invariant),
+                }
+            })
+        });
+        Ok(scoped)
+    }
+}
+
+impl crate::jit_cache::Cpu {
+    pub(crate) fn compile_rows(
+        &self,
+        kernel: &pixelflow_ir::Kernel,
+        shape: LatticeShape,
+        buffers: &[pixelflow_ir::arena::BufferDecl],
+        uniforms: &[pixelflow_ir::arena::UniformDecl],
+    ) -> Result<CompileResult, CompileError> {
+        use crate::backend::Backend;
+        let lanes =
+            core::num::NonZeroU32::new((crate::jit_vector_bytes() / 4) as u32).expect("SIMD width");
+        if crate::isa::detect() != crate::isa::Isa::Neon
+            || !shape.extent()[0].is_multiple_of(2 * lanes.get())
+        {
+            return self.compile(kernel, shape, buffers, uniforms);
+        }
+        let program = pixelflow_search::runtime::optimize_columns(kernel.term(), shape, lanes)
+            .map_err(CompileError::Optimization)?;
+        crate::backend::with_linked(&program.term, buffers, uniforms, |arena, root| {
+            compile_with_product(arena.term(root), shape, program.product)
+        })
+    }
+}
+
+pub(crate) fn compile_with_product(
+    term: Term<'_>,
     shape: LatticeShape,
+    product: Option<ProductFold>,
 ) -> Result<CompileResult, CompileError> {
+    let retired = term.node().retired_axis();
     assert!(
-        arena.retired_axis(root).is_none(),
-        "emit::compile: the arena names Var({:?}), a coordinate axis a \
-         lattice no longer has; a per-call scalar is a Uniform",
-        arena.retired_axis(root)
+        retired.is_none(),
+        "emit::compile: the term names Var({retired:?}), a coordinate axis a \
+         lattice no longer has; a per-call scalar is a Uniform"
     );
     assert!(
         shape.extent().iter().all(|&e| e > 0),
         "emit::compile: degenerate extent {:?}",
         shape.extent()
     );
-    let front = |lanes| {
-        legalization(shape, lanes)
-            .then(Lower)
-            .then(Nest)
-            .then(Own)
-            .then(Layout)
-    };
-    let mut result = emit::native(front, arena.term(root))?;
-    result.code.tables = arena.buffers().len();
+    let front = |lanes| schedule(shape, lanes).then(AttachProduct(product));
+    let mut result = emit::native(front, term)?;
+    result.code.tables = term.env().buffers.len();
     Ok(result)
+}
+
+/// [`compile_term`] of the term at `root` in an open arena.
+///
+/// # Errors
+///
+/// As [`compile_term`].
+///
+/// # Panics
+///
+/// As [`compile_term`].
+pub fn compile(
+    arena: &ExprArena,
+    root: ExprId,
+    shape: LatticeShape,
+) -> Result<CompileResult, CompileError> {
+    compile_term(arena.term(root), shape)
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::pass::Pass;
+    use crate::{
+        program::{Factored, Lowered, Nest},
+        schedule::Lower,
+    };
 
     /// The stages that make a schedule, at a width a test chooses: everything
     /// a compile runs before scoping.
@@ -400,23 +361,22 @@ pub(crate) mod tests {
     }
 
     use crate::program::{Def, ScheduledOp};
-    use pixelflow_ir::arena::ExprNode;
     use pixelflow_ir::fold::{Binder, Bound, Fold, KNOWN_RANGE, Monoid};
-    use pixelflow_ir::{Lit, OpKind};
+    use pixelflow_ir::{ExprData, Lit, Node, OpKind};
 
     /// Every `Reduce` reachable from `root`.
     fn reachable_reduces(arena: &ExprArena, root: ExprId) -> usize {
-        let mut seen = vec![false; arena.len()];
-        let mut stack = vec![root];
+        let mut seen = arena.dag().side_table(false);
+        let mut stack = vec![arena.at(root)];
         let mut count = 0;
-        while let Some(id) = stack.pop() {
-            if std::mem::replace(&mut seen[id.0 as usize], true) {
+        while let Some(n) = stack.pop() {
+            if std::mem::replace(&mut seen[n], true) {
                 continue;
             }
-            if matches!(arena.node(id), ExprNode::Reduce { .. }) {
+            if matches!(*n, ExprData::Reduce(_)) {
                 count += 1;
             }
-            stack.extend(arena.children(id));
+            stack.extend(n.children());
         }
         count
     }
@@ -466,24 +426,25 @@ pub(crate) mod tests {
             2,
             "both folds must survive legalization, and the traversal adds none"
         );
-        let ExprNode::Reduce { fold, .. } = legalized.node(new_root) else {
+        let ExprData::Reduce(header) = *legalized.at(new_root) else {
             panic!("root must be the kernel's outer fold");
         };
-        assert_eq!(fold.monoid(), Monoid::SUM);
+        assert_eq!(header.fold().monoid(), Monoid::SUM);
         // A fold's range is read through the arena, which panics on any other
         // node: keep the shape check first.
-        let ranges_over = |id: ExprId, range: std::ops::Range<u64>| {
-            matches!(legalized.node(id), ExprNode::Reduce { .. })
-                && legalized.known_range(id).expect(KNOWN_RANGE).range() == range
+        let ranges_over = |n: Node<'_, ExprData>, range: std::ops::Range<u64>| {
+            matches!(*n, ExprData::Reduce(_))
+                && n.known_range().expect(KNOWN_RANGE).range() == range
         };
-        let outer = (0..legalized.len())
-            .map(|k| ExprId(k as u32))
-            .find(|id| ranges_over(*id, 0..2))
+        let outer = legalized
+            .dag()
+            .iter()
+            .find(|&n| ranges_over(n, 0..2))
             .expect("the outer kernel fold survives");
-        let ExprNode::Reduce { body, .. } = legalized.node(outer) else {
+        let (ExprData::Reduce(_), &[body, ..]) = (*outer, &*outer.kids()) else {
             unreachable!()
         };
-        let ExprNode::Binary(OpKind::Add, lhs, _) = legalized.node(body) else {
+        let (ExprData::Op(OpKind::Add), &[lhs, _]) = (*body, &*body.kids()) else {
             panic!("the outer body must still be `inner + j`");
         };
         assert!(
@@ -521,38 +482,39 @@ pub(crate) mod tests {
 
         // An arena keeps the nodes a rebuild replaced, so only what the root
         // reaches is the legalized kernel.
-        let mut seen = vec![false; legalized.len()];
-        let mut stack = vec![new_root];
+        let mut seen = legalized.dag().side_table(false);
+        let mut stack = vec![legalized.at(new_root)];
         let mut reachable = Vec::new();
-        while let Some(id) = stack.pop() {
-            if !std::mem::replace(&mut seen[id.0 as usize], true) {
-                reachable.push(id);
-                stack.extend(legalized.children(id));
+        while let Some(n) = stack.pop() {
+            if !std::mem::replace(&mut seen[n], true) {
+                reachable.push(n);
+                stack.extend(n.children());
             }
         }
-        let valued: Vec<ExprId> = reachable
+        let valued: Vec<Node<'_, ExprData>> = reachable
             .iter()
             .copied()
-            .filter(|id| matches!(legalized.node(*id), ExprNode::Reduce { .. }))
+            .filter(|n| matches!(**n, ExprData::Reduce(_)))
             .collect();
         assert_eq!(
             valued.len(),
             1,
             "the kernel's fold is the one whose range is a value"
         );
-        assert!(legalized.known_range(valued[0]).is_none());
+        assert!(valued[0].known_range().is_none());
 
-        let ExprNode::Binary(OpKind::Add, _, guarded) = legalized.node(new_root) else {
+        let new_root = legalized.at(new_root);
+        let (ExprData::Op(OpKind::Add), &[_, guarded]) = (*new_root, &*new_root.kids()) else {
             panic!("the kernel's value is `x + sum`");
         };
-        let ExprNode::Ternary(OpKind::If, _, ran, nan) = legalized.node(guarded) else {
+        let (ExprData::Op(OpKind::If), &[_, ran, nan]) = (*guarded, &*guarded.kids()) else {
             panic!("the sum reaches the store through its guard");
         };
         assert!(matches!(
-            legalized.node(nan),
-            ExprNode::Const(Lit::Real(v)) if v.is_nan()
+            *nan,
+            ExprData::Const(Lit::Real(v)) if v.is_nan()
         ));
-        let ExprNode::Ternary(OpKind::If, _, fold, _) = legalized.node(ran) else {
+        let (ExprData::Op(OpKind::If), &[_, fold, _]) = (*ran, &*ran.kids()) else {
             panic!("the guard's true arm is the range test");
         };
         assert_eq!(fold, valued[0]);
@@ -588,12 +550,94 @@ pub(crate) mod tests {
     /// its own metavariables would hand it one past that refusal. So the
     /// arena goes straight in here, and the refusal is this function's own.
     #[test]
-    #[should_panic(expected = "emit::compile: the arena names Var")]
+    #[should_panic(expected = "emit::compile: the term names Var")]
     fn an_arena_naming_a_retired_axis_never_reaches_the_emitter() {
         let mut a = pixelflow_ir::arena::ExprArena::new();
         let x = a.push_var(0);
         let z = a.push_var(2);
         let root = a.push_binary(pixelflow_ir::OpKind::Add, x, z);
         let _refused = super::compile(&a, root, LatticeShape::new([4, 4]));
+    }
+
+    #[test]
+    fn product_preserves_mixed_masks_and_pitched_rows() {
+        use pixelflow_ir::{
+            Kernel, OpKind,
+            fold::{Binder, Bound, Fold, Monoid},
+        };
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let index = Binder::from_slot(0).unwrap();
+        let i = a.push_var(index.var());
+        let c = a.push_unary(OpKind::Sqrt, i);
+        let v = a.push_binary(OpKind::Sub, x, c);
+        let mask = a.push_binary(OpKind::Lt, x, i);
+        let value = a.push_ternary(OpKind::If, mask, v, c);
+        let root = a.push_reduce(
+            Fold::new(Monoid::SUM, index),
+            Bound::Lit(0),
+            Bound::Lit(128),
+            value,
+        );
+        let low = a.push_const(9.0);
+        let high = a.push_const(42.0);
+        let before = a.push_binary(OpKind::Lt, x, low);
+        let inside = a.push_binary(OpKind::Lt, x, high);
+        let guarded = a.push_ternary(OpKind::If, inside, root, high);
+        let nested = a.push_ternary(OpKind::If, before, low, guarded);
+        check_product(Kernel::from_parts(a.clone(), nested));
+
+        // The fold is needed on either outer interval. Adjacent vectors
+        // can disagree about which interval, or whether either is active.
+        let left = a.push_ternary(OpKind::If, before, root, low);
+        let right = a.push_ternary(OpKind::If, inside, high, root);
+        let siblings = a.push_binary(OpKind::Add, left, right);
+        let scoped = schedule(LatticeShape::new([64, 3]), 4)
+            .run(a.term(siblings))
+            .unwrap();
+        assert!(scoped.folds.iter().any(|f| {
+            f.analysis
+                .arms
+                .iter()
+                .any(|arm| matches!(arm.guard, crate::program::Guard::Any(_)))
+        }));
+        check_product(Kernel::from_parts(a, siblings));
+    }
+
+    fn check_product(kernel: pixelflow_ir::Kernel) {
+        let shape = LatticeShape::new([64, 3]);
+        let selected = pixelflow_search::runtime::optimize_columns(
+            kernel.term(),
+            shape,
+            core::num::NonZeroU32::new(4).unwrap(),
+        )
+        .unwrap();
+        assert!(selected.product.is_some(), "no product selected");
+        let (arena, root) = selected.term.as_ref();
+        let scoped = schedule(shape, 4)
+            .then(AttachProduct(selected.product))
+            .run(arena.term(*root))
+            .unwrap();
+        assert!(scoped.product.is_some());
+        let reference = compile(arena, *root, shape).unwrap();
+        let linked = crate::jit_cache::compile(&kernel, shape).unwrap();
+        if crate::isa::detect() == crate::isa::Isa::Neon {
+            assert_ne!(
+                reference.code.as_bytes(),
+                linked.kernel.as_bytes(),
+                "the JIT must actually lower the product"
+            );
+        }
+        let origin = [2.0f32, 5.0];
+        let ctx = [core::ptr::null(), origin.as_ptr()];
+        let mut expected = [-1.0; 3 * 67];
+        let mut actual = expected;
+        // SAFETY: no buffers or uniforms. The origin and pitched rows
+        // outlive both calls, including the last full SIMD store.
+        unsafe {
+            reference.code.call(ctx.as_ptr(), expected.as_mut_ptr(), 67);
+            linked.kernel.call(ctx.as_ptr(), actual.as_mut_ptr(), 67);
+        }
+        assert_eq!(actual, expected);
     }
 }

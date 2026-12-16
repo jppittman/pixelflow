@@ -81,7 +81,7 @@ use regalloc::resource::{FrameBytes, FrameSlot, In, InOut, Lease, Lent, Out, Slo
 use register_file::RegisterFile;
 
 use crate::pass::Pass;
-use crate::program::{BinaryOp, CompareOp, Flow, IfArm, Scope, ScopedSchedule, ShiftOp, UnaryOp};
+use crate::program::{Flow, IfArm, Scope, ScopedSchedule};
 
 use alloc::vec::Vec;
 use core::marker::PhantomData;
@@ -571,7 +571,8 @@ struct Constant {
 ///   or leave a loop.
 ///
 /// **Dominance is relaxed in one way, and only one.**
-/// - A value an `If` arm defines is read by that `If`'s select.
+/// - A guarded value may feed several selects on the same path of masks
+///   and polarities. Each later block on that path takes the same branches.
 /// - On the path where the arm's guard skipped it (no lane selects the arm),
 ///   the select still runs, and reads a register nothing wrote there. It takes
 ///   every lane from the arm that ran, so that register is never observed.
@@ -621,7 +622,10 @@ trait IsaBackend: Sized + 'static {
     const COLUMN_BATCHES: u32 = 1;
 
     // Selection. Operands are values; the driver resolved them.
-    fn lane(b: &mut build::Builder<Self>, op: LaneOp<Self>) -> Result<Self::Lane, CompileError>;
+    fn lane(
+        b: &mut build::Builder<Self>,
+        op: LaneOp<Self::Lane>,
+    ) -> Result<Self::Lane, CompileError>;
     /// The name of `lane`, for a branch to pass it and a block to take its
     /// class.
     fn lane_name(lane: Self::Lane) -> ValueName;
@@ -704,42 +708,7 @@ trait IsaBackend: Sized + 'static {
     fn constant_bytes(constant: Self::Constant) -> Vec<u8>;
 }
 
-/// An operation producing one lane value, with its operands already lanes.
-/// Its ops are the closed set a program carries, so a backend's `match` over
-/// one is exhaustive. A `Compare`'s result and `BitAnd`/`BitOr`'s operands
-/// are masks: which file they live in is the backend's choice.
-enum LaneOp<B: IsaBackend> {
-    Const(f32),
-    /// `[0, 1, …, L−1]`.
-    Lanes,
-    Unary(UnaryOp, B::Lane),
-    Binary(BinaryOp, B::Lane, B::Lane),
-    Compare(CompareOp, B::Lane, B::Lane),
-    /// `a·b + c`: one rounding, every target.
-    MulAdd(B::Lane, B::Lane, B::Lane),
-    /// The `If`'s select: the mask picks each lane from the two arms, after
-    /// both arms' guards have run.
-    Blend {
-        cond: B::Lane,
-        if_true: B::Lane,
-        if_false: B::Lane,
-    },
-    Shift(ShiftOp, B::Lane, u8),
-    /// `base[index]`, one element per lane.
-    Gather {
-        base: Value<Pointer>,
-        index: B::Lane,
-    },
-    /// `base[index]` for lane 0's index, in every lane.
-    Broadcast {
-        base: Value<Pointer>,
-        index: B::Lane,
-    },
-    Uniform {
-        base: Value<Pointer>,
-        element: u64,
-    },
-}
+type LaneOp<L> = crate::selection::LaneOp<L, Value<Pointer>>;
 
 /// Write the first `lanes` samples at the current column cursor.
 struct Store<B: IsaBackend> {
@@ -847,7 +816,7 @@ where
     let mut frame = regalloc::resource::Frame::empty(B::FILE.vector_bytes());
     let frame_bytes = FrameBytes::pending();
     front(lanes_of::<B>())
-        .then(select::Select::<B>(PhantomData))
+        .then(crate::selection::Select(select::Native::<B>::new()))
         .then(regalloc::LinearScan {
             pool: &pool,
             frame: &mut frame,

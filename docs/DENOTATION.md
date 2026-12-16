@@ -221,12 +221,21 @@ If(m, a, b)  =  if any(m)  { a's own block }
 ```
 
 The guards are read at runtime per batch; a mixed batch runs both arms, and
-the select is a bitwise blend. An arm's own block is the nodes only that arm
-reads; an arm that owns nothing has no block and no guard. Both arms stay
-live until the select, so `If` is dispatch, not a fold. There is no
-uniform-only path, no blend-only path, no mispredict pricing, no decision
-about whether a block deserves its guard, and nothing estimates how often
-`m` is true.
+the select is a bitwise blend. Within one binding scope the shared schedule identifies
+a region by its path of masks and polarities. Sibling selects testing the
+same mask under the same parent share both arm regions. Each value belongs
+to the longest common prefix of its readers' paths. A select emits a block
+only for pending work in its region. Later siblings may reuse those values
+and compute more under the same guard after the first blend. Both arms stay
+live until the select, so `If` is dispatch, not a fold. Every ordinary
+arm with work keeps its guard.
+
+Shared definitions in the common region can have an additional guard.
+If two siblings need a value on masks `m` and `n`, the batch can skip it
+when no lane of `m | n` is set. Selection keeps this extra guard for
+table reads and folds. For pure arithmetic it compares the block's latency
+with mask construction and a branch allowance. This changes only the work
+performed in the common region. The extractor still prices an `If` as follows.
 
 ```
 cost(If(m, a, b)) = cost(m) + (cost(a) + cost(b)) / 2 + cost(select)
@@ -236,9 +245,8 @@ The cost chooses among equivalent forms; it never changes which batches run
 which arm. **No arm can fault**: on inactive lanes an arm runs on garbage,
 arithmetic on garbage is NaN and the select discards it; a discrete kernel's
 value outside its lattice is defined by its type (§6), not by memory. A
-value an arm defines is read by that `If`'s select, so a definition
-dominates every read that *observes* it, not every syntactic read, and no
-phi is inserted for it.
+value skipped by a guard can reach later blends only on lanes that discard
+it. Its definition dominates every read that *observes* it. No phi is needed.
 
 Decided in: `language/2026-10-15-kernels-evaluate-kernels.md` §1,
 `archive/plans/2026-10-08-selection-is-a-phase.md` §0.12–§0.13, CLAUDE.md

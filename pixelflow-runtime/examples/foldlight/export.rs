@@ -8,6 +8,9 @@ pub fn build(dir: &Path) -> anyhow::Result<()> {
     use pixelflow_runtime::platform::export;
     let (color, params) = field(SIZE);
     export::scene(dir, SIZE, &color, &params).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let mut audio = pixelflow_runtime::audio::AudioScene::default();
+    let _playback = sound::windows(&mut audio).map_err(|e| anyhow::anyhow!("{e}"))?;
+    fs::write(dir.join("audio.pfl"), audio.export())?;
     let cpu = compile_packed_for::<Rgba8>(&color, SIZE);
     let mut block = cpu.block();
     let mut frame = Frame::<Rgba8>::new(SIZE[0], SIZE[1]);
@@ -16,7 +19,7 @@ pub fn build(dir: &Path) -> anyhow::Result<()> {
         for (arg, v) in params.into_iter().zip(args) {
             block.set(arg, v).expect("reference uniform");
         }
-        Scene::Packed(cpu.bind_with(&[], &block)).render(&mut frame, 2);
+        Scene::Packed(cpu.frame_with(&block)).render(&mut frame, 2);
         fs::write(dir.join(format!("room{room}.rgba")), frame.as_bytes())?;
     }
     Ok(())

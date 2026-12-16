@@ -87,7 +87,7 @@
 
 use super::monotone::MonotoneQuad;
 use super::outline::{Outline, Point, Segment};
-use pixelflow_core::{BoundManifold, DiscreteManifold, Kernel, Lattice, Manifold, Monoid, Uniform};
+use pixelflow_core::{DiscreteManifold, Kernel, Lattice, Monoid, Uniform};
 
 /// How far coverage can reach past the outline, in the frame the kernel is
 /// built in. The pixel is a unit square about the sample, so half a unit is
@@ -245,15 +245,7 @@ impl Glyph {
         }
     }
 
-    /// Bind the supplied glyph field at its default uniforms. Its coefficient
-    /// table travels with it through coordinate changes.
-    #[must_use]
-    pub fn bound(&self, kernel: &Kernel, extent: [u32; 2]) -> BoundManifold {
-        Manifold::compile(kernel, extent).bind(&[])
-    }
-
-    /// Tabulate `kernel` over `lattice`: compile at its extent, bind
-    /// (trivially — see [`Self::bound`]), collapse.
+    /// Tabulate the glyph field, including its captured coefficients.
     #[must_use]
     pub fn bake(&self, kernel: &Kernel, lattice: Lattice) -> DiscreteManifold {
         lattice.bake(kernel)
@@ -362,7 +354,8 @@ pub fn glyph(outline: &Outline) -> Glyph {
 /// The coverage of several outlines as ONE [`Glyph`], each keeping its own
 /// bounding box so a sample pays only for the outlines whose box contains it.
 ///
-/// All outlines share one coefficient table. Each fold uses its own row range.
+/// Outlines share one coefficient table. Each fold ranges over its own
+/// rows so repeated glyphs can reuse the same data and expression body.
 ///
 /// **One body, not one per outline.** Where an outline's rows start is its
 /// fold's range, not an offset inside the body, so every outline's fold
@@ -1003,7 +996,8 @@ fn padding_row() -> [f32; PIECE_ROW_COLS] {
 mod adversarial;
 
 mod program;
-pub use program::{PathPrograms, PathPrograms as FontPrograms, PathRows, PathRows as GlyphRows};
+pub use program::{PathPrograms, PathRows};
+pub use program::{PathPrograms as FontPrograms, PathRows as GlyphRows};
 mod footprint;
 pub use footprint::coverage_at;
 
@@ -1110,7 +1104,7 @@ mod tests {
             let table = DiscreteManifold::new(flat, PIECE_ROW_COLS, rows.len()).kernel();
             let count = u32::try_from(rows.len()).expect("test row counts fit u32");
             let area = Kernel::sum_over(count, |i| piece_term(&row_at(&table, i)));
-            let bound = Manifold::compile(&area, [4, 4]).bind(&[]);
+            let bound = pixelflow_core::Manifold::compile(&area, [4, 4]);
             Lattice::frame(4, 4).collapse(&bound).into_buffer()
         };
 

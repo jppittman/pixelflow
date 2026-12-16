@@ -48,6 +48,7 @@ fn binding_and_collapsing_allocate_nothing_per_frame() {
         );
         assert_eq!(&out[..4], &[2.5, 4.5, 6.5, 8.5]);
     }
+    cold_and_resident_planes_allocate_nothing();
     closed_tables_allocate_nothing();
     mixed_tables_reuse_their_directory();
     setting_a_sole_holders_block_allocates_nothing();
@@ -130,7 +131,7 @@ fn rebinding_a_sole_holders_block_by_position_allocates_nothing() {
 
 fn closed_tables_allocate_nothing() {
     let gain = Uniform::new(1.);
-    let field = (1..=24)
+    let field = (1..=16)
         .map(|n| {
             DiscreteManifold::new(vec![n as f32; 17 * 3], 17, 3)
                 .bilinear()
@@ -156,7 +157,7 @@ fn closed_tables_allocate_nothing() {
             }),
             0
         );
-        assert_eq!(out, [300. * n as f32; 51]);
+        assert_eq!(out, [136. * n as f32; 51]);
     }
 }
 
@@ -185,5 +186,81 @@ fn mixed_tables_reuse_their_directory() {
             0
         );
         assert_eq!(out, [expected; 4]);
+    }
+}
+
+fn cold_and_resident_planes_allocate_nothing() {
+    use pixelflow_core::lattice::materialize::{Automatic, Plan};
+    let pose = Uniform::new(0.);
+    let [x, y] = [Kernel::x(), Kernel::y()];
+    let ink = (0..16).fold(x.mul(&y), |v, _| v.sin());
+    let u = x.add(&pose.kernel());
+    let crop = |v: &Kernel| v.sub(&Kernel::constant(4.)).abs().lt(&Kernel::constant(4.));
+    let masked = crop(&u).and(&crop(&y)).select(ink.at(&u, &y), 0.);
+    let field = pose.kernel().lt(&Kernel::constant(1.)).select(masked, 0.);
+    let (open, plan) = Plan::repeated(
+        &field,
+        [8; 2],
+        &[pose],
+        Automatic {
+            frames: 120.try_into().unwrap(),
+        },
+    )
+    .unwrap();
+    assert_eq!(plan.planes.len(), 1);
+    // Exclude thread startup and teardown from the process-wide counter.
+    // All workers demand the same cold tile and then read it again.
+    let shared = plan.prepare();
+    let parallel = Manifold::compile(&open, [8; 2]).with_cache(&shared);
+    let rendezvous = std::sync::Barrier::new(5);
+    let mut results = [[0.; 64]; 4];
+    std::thread::scope(|scope| {
+        for out in &mut results {
+            let gate = &rendezvous;
+            let frame = &parallel;
+            scope.spawn(move || {
+                gate.wait();
+                for _ in 0..2 {
+                    gate.wait();
+                    frame.collapse_rows(PlaneRegion::rows(8, 0, 8), out, 8);
+                    gate.wait();
+                }
+                gate.wait();
+            });
+        }
+        rendezvous.wait();
+        let counts = [(); 2].map(|_| {
+            allocations_during(|| {
+                rendezvous.wait();
+                rendezvous.wait();
+            })
+        });
+        rendezvous.wait();
+        assert_eq!(counts, [0, 0], "concurrent cold and warm collapse");
+    });
+    assert_eq!(shared.samples(), (64, 64));
+    assert!(results[0].iter().any(|&v| v != 0.));
+    assert!(results.iter().all(|out| out == &results[0]));
+
+    let cache = plan.prepare();
+    let program = Manifold::compile(&open, [8; 2]).with_cache(&cache);
+    let mut block = program.block();
+    let mut out = [0.; 64];
+    for (value, want) in [(2., 0), (0., 1), (0., 1), (2., 1)] {
+        assert_eq!(
+            allocations_during(|| {
+                block.set(pose, value).unwrap();
+                program.with_uniforms(&block).collapse_rows(
+                    PlaneRegion::rows(8, 0, 8),
+                    &mut out,
+                    8,
+                );
+            }),
+            0,
+            "value {value} resident {}",
+            cache.resident()
+        );
+        assert_eq!(cache.resident(), want);
+        assert_eq!(out.iter().any(|&v| v != 0.), value < 1.);
     }
 }

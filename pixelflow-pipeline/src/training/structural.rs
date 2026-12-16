@@ -34,7 +34,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use pixelflow_ir::{ExprArena, ExprId, OpKind};
+use pixelflow_ir::{ExprArena, ExprData, ExprId, Node, OpKind};
 
 /// One node of a [`FenceKey`]: the node's [`OpKind`] identity plus the
 /// key-local ids of its children, in deterministic post-order. No literal
@@ -60,15 +60,15 @@ impl FenceKey {
     /// of the featurizer's own view, not a re-implementation of it.
     #[must_use]
     pub fn of(arena: &ExprArena, root: ExprId) -> Self {
-        enum Task {
-            Visit(ExprId),
-            Emit(ExprId),
+        enum Task<'a> {
+            Visit(Node<'a, ExprData>),
+            Emit(Node<'a, ExprData>),
         }
 
-        let mut work = vec![Task::Visit(root)];
+        let mut work = vec![Task::Visit(arena.at(root))];
         let mut visited = HashSet::new();
         let mut nodes = Vec::new();
-        let mut ids = HashMap::<ExprId, u32>::new();
+        let mut ids = HashMap::<Node<'_, ExprData>, u32>::new();
 
         while let Some(task) = work.pop() {
             match task {
@@ -77,15 +77,15 @@ impl FenceKey {
                         continue;
                     }
                     work.push(Task::Emit(id));
-                    let children: Vec<ExprId> = arena.children(id).collect();
+                    let children: Vec<_> = id.children().collect();
                     for child in children.into_iter().rev() {
                         work.push(Task::Visit(child));
                     }
                 }
                 Task::Emit(id) => {
-                    let children: Box<[u32]> = arena.children(id).map(|c| ids[&c]).collect();
+                    let children: Box<[u32]> = id.children().map(|c| ids[&c]).collect();
                     let node = QuotientNode {
-                        op: arena.kind(id),
+                        op: id.kind(),
                         children,
                     };
                     let key_id = nodes.len() as u32;

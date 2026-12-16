@@ -24,7 +24,8 @@
 //! (docs/archive/plans/2026-09-09-a-run-is-a-glyph.md).
 //!
 //! The *coefficient table* is still shared, though: one table for the run,
-//! with each character folding over its own row range.
+//! with each character folding over its own row range. This keeps the number
+//! of table addresses constant as the run grows.
 
 use super::loop_blinn::{self, Glyph};
 use super::outline::Outline;

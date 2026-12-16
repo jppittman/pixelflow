@@ -14,7 +14,7 @@
 //! `Kernel` values composed directly at runtime — `Kernel::over`, `.at()`,
 //! `.select()`, arithmetic — never go through that macro, so their arenas hit
 //! `pixelflow_codegen::jit_cache::compile` raw:
-//! no CSE, no FMA fusion, no algebraic simplification. [`optimize_runtime_arena`]
+//! no CSE, no FMA fusion, no algebraic simplification. [`optimize_runtime`]
 //! is the same pipeline applied to an arena directly, for exactly that gap —
 //! today's highest-volume instance is the font glyph bake
 //! (`pixelflow-graphics`'s `Font::glyph_kernel_scaled`, cached per
@@ -29,7 +29,7 @@
 //!
 //! # Units: a name is an optimization boundary
 //!
-//! A kernel named by content (`Kernel::by_ref`, an `ExprNode::Ref`) is a
+//! A kernel named by content (`Kernel::by_ref`, an `ExprData::Ref`) is a
 //! **unit**: it is saturated and extracted by itself, held in the term that
 //! reads it as an opaque leaf, and linked back in after extraction. That is
 //! how a program too big for one e-graph — a font, about 160k classes
@@ -114,21 +114,20 @@
 //! `PIXELFLOW_SATURATION_TELEMETRY=/path/to/log.jsonl cargo run --features saturation-telemetry`,
 //! or leave it unset to see records on stderr.
 
+mod alternatives;
+pub mod temporal;
 pub mod tiles;
 use crate::egraph::and_or::Frozen;
-use crate::egraph::{
-    Declined, FrozenGraph, Optimizer, OptimizerStats, RuleSet, SaturationKey, Vocabulary,
-    insert_term,
-};
 #[cfg(test)]
-use pixelflow_ir::ExprNode;
+use crate::egraph::insert;
+use crate::egraph::{Declined, FrozenGraph, Optimizer, OptimizerStats, RuleSet, SaturationKey};
 use pixelflow_ir::LatticeShape;
 use pixelflow_ir::OpKind;
 use pixelflow_ir::arena::{BufferDecl, ExprArena, ExprId, UniformDecl};
 use pixelflow_ir::key::Canonical;
 use pixelflow_ir::{ExprData, Kernel, KernelKey, KernelStore, Node, Term, Variance};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -234,23 +233,13 @@ pub enum OptimizationError {
 ///
 /// With `--features saturation-telemetry`, one record per *saturation* —
 /// a cache hit extracts and records nothing, since nothing was saturated.
-pub fn optimize_runtime_arena(
-    arena: &ExprArena,
-    root: ExprId,
-    shape: LatticeShape,
-) -> Result<Arc<(ExprArena, ExprId)>, OptimizationError> {
-    optimize_runtime(arena.term(root), shape)
-}
-
-/// [`optimize_runtime_arena`] of a term, read where it is: a kernel's
-/// `term()` or an open arena's `term(id)` (docs/compiler/2026-12-14-one-term-two-phases.md
-/// §2). A term that names no kernel is read in place and copied nowhere; one
-/// that does has its linked outer arena built as the unit walk always built it.
-/// The result is the same shape, an arena and its root.
 ///
-/// # Errors
+/// # Reading the term
 ///
-/// As [`optimize_runtime_arena`].
+/// The term is read where it is: a kernel's `term()` or an open arena's
+/// `term(id)` (docs/compiler/2026-12-14-one-term-two-phases.md §2). A term
+/// that names no kernel is read in place and copied nowhere; one that does
+/// has its linked outer arena built as the unit walk always built it.
 pub fn optimize_runtime(
     term: Term<'_>,
     shape: LatticeShape,
@@ -263,11 +252,75 @@ pub fn optimize_runtime(
         .map(Arc::new)
 }
 
-/// [`optimize_runtime_arena`] with the cache bypassed: a fresh saturation
+pub use crate::egraph::traversal::ProductFold;
+
+/// A scalar expression and the optional product derived for its traversal.
+pub struct ColumnProgram {
+    /// Expression in the caller's argument order.
+    pub term: Arc<(ExprArena, ExprId)>,
+    /// Static reduction carried across a group of adjacent vectors.
+    pub product: Option<ProductFold>,
+}
+
+/// Extract one expression and price column products on the same frozen graph.
+/// A backend requests this only when it supports product accumulators.
+///
+/// # Errors
+/// Reports the same admission and derivative errors as [`optimize_runtime`].
+pub fn optimize_columns(
+    term: Term<'_>,
+    shape: LatticeShape,
+    lanes: NonZeroU32,
+) -> Result<ColumnProgram, OptimizationError> {
+    let mut folds = term.node().descendants().filter_map(|n| match *n.get() {
+        ExprData::Reduce(header) => Some(header),
+        _ => None,
+    });
+    // Keep the usual linker and tile search for named units, derivatives,
+    // pointwise programs and folds needing a dynamic or nested domain.
+    if !folds.next().is_some_and(|h| h.known_range().is_some())
+        || folds.next().is_some()
+        || term.node().names_a_kernel()
+        || term
+            .node()
+            .descendants()
+            .any(|n| matches!(*n.get(), ExprData::Op(OpKind::Dwrt)))
+    {
+        return Ok(ColumnProgram {
+            term: optimize_runtime(term, shape)?,
+            product: None,
+        });
+    }
+    let job = Job {
+        term,
+        leaves: &BTreeMap::new(),
+        alternatives: &[],
+    };
+    let canon = term.canonical();
+    let mut optimizer = runtime_optimizer(shape).rules(RuleSet::products());
+    let obtained = saturated_for(&job, &canon, &mut optimizer)
+        .map_err(|reason| OptimizationError::Admission { unit: None, reason })?;
+    let saturated = &obtained.saturated;
+    let problem = saturated.frozen.problem();
+    let selected = optimizer.extract_over(problem, saturated.stats.clone());
+    let product = saturated
+        .walk
+        .as_ref()
+        .and_then(|walk| walk.choose(problem, &selected, &optimizer, lanes.get()));
+    let (arena, root) = job.materialize(&obtained, &canon, selected);
+    let linked = pixelflow_ir::passes::lower_dwrt_owned(&arena, root)
+        .map_err(OptimizationError::Derivative)?;
+    Ok(ColumnProgram {
+        term: Arc::new(linked),
+        product,
+    })
+}
+
+/// [`optimize_runtime`] with the cache bypassed: a fresh saturation
 /// whatever this process has seen, for a measurement that must not report a
 /// cached answer as its own.
 #[cfg(test)]
-fn optimize_runtime_arena_uncached(
+fn optimize_runtime_uncached(
     arena: &ExprArena,
     root: ExprId,
     shape: LatticeShape,
@@ -365,7 +418,7 @@ impl<'a> Program<'a> {
             }
             let referent = KernelStore::resolve(key).unwrap_or_else(|| {
                 panic!(
-                    "optimize_runtime_arena: {key:?} names no interned kernel — every \
+                    "optimize_runtime: {key:?} names no interned kernel — every \
                      Ref is minted by Kernel::by_ref, which interns first"
                 )
             });
@@ -378,14 +431,14 @@ impl<'a> Program<'a> {
             let variance = body_node.variance();
             assert!(
                 variance.without(Variance::COORDS).is_const(),
-                "optimize_runtime_arena: the unit {key:?} varies as {variance:?}. A unit \
+                "optimize_runtime: the unit {key:?} varies as {variance:?}. A unit \
                  is optimized out of its context, which is sound only for a term closed \
                  over the coordinates: no rewrite outside it can substitute a binder \
                  inside it"
             );
             if let Some(index) = body_node.free_index() {
                 panic!(
-                    "optimize_runtime_arena: the unit {key:?} reads Var({index}), an index \
+                    "optimize_runtime: the unit {key:?} reads Var({index}), an index \
                      no fold inside it binds — a fold index that escaped its builder. A unit \
                      is optimized out of its context, which is sound only for a closed \
                      term: no rewrite outside it can substitute an index inside it"
@@ -506,9 +559,8 @@ fn with_differentiated_refs_linked(
     let bodies: BTreeMap<KernelKey, (ExprArena, ExprId)> = differentiated
         .into_iter()
         .map(|key| {
-            let referent = KernelStore::resolve(key).unwrap_or_else(|| {
-                panic!("optimize_runtime_arena: {key:?} names no interned kernel")
-            });
+            let referent = KernelStore::resolve(key)
+                .unwrap_or_else(|| panic!("optimize_runtime: {key:?} names no interned kernel"));
             let mut body = ExprArena::new();
             let body_root = body.splice_term(referent.linked().term());
             (key, (body, body_root))
@@ -642,10 +694,31 @@ impl Job<'_> {
         let saturated = &obtained.saturated;
         let problem = saturated.frozen.problem();
         let optimized = optimizer.extract_over(problem, saturated.stats.clone());
+        self.materialize(obtained, canon, optimized)
+    }
+
+    fn materialize(
+        &self,
+        obtained: &Obtained,
+        canon: &Canonical,
+        optimized: crate::egraph::optimizer::Optimized,
+    ) -> (ExprArena, ExprId) {
+        let saturated = &obtained.saturated;
+        let problem = saturated.frozen.problem();
         let (extracted, extracted_root) = optimized.to_arena_over(problem.egraph(), problem.root());
         #[cfg(feature = "saturation-telemetry")]
         obtained.record(optimized.extraction, &extracted, extracted_root);
 
+        self.restore_names(saturated, canon, extracted, extracted_root)
+    }
+
+    fn restore_names(
+        &self,
+        saturated: &Saturated,
+        canon: &Canonical,
+        extracted: ExprArena,
+        extracted_root: ExprId,
+    ) -> (ExprArena, ExprId) {
         // Names. The graph's are the saturating composition's, in extraction
         // order; this caller's go in their slots, in this caller's own order.
         let (in_canonical_order, extracted_root) =
@@ -725,6 +798,7 @@ impl Run {
 
 /// A term saturated once, for every lattice it is later extracted at.
 struct Saturated {
+    walk: Option<crate::egraph::traversal::Walk>,
     /// The saturated graph beside what extraction needs of it that no lattice
     /// changes — the classes the root reaches, their candidates and who
     /// depends on whom — read off once here, so each shape's extraction adds
@@ -900,25 +974,19 @@ fn saturate(
     optimizer: &mut Optimizer,
 ) -> Result<Saturated, Declined> {
     let mut egraph = optimizer.egraph();
-    for (&key, &variance) in job.leaves {
-        egraph.admit_unit(key, variance);
-    }
-    for &(leaf, expansion) in job.alternatives {
-        let named = insert_term(job.term.at(leaf), &mut egraph, Vocabulary::Runtime)?;
-        let inline = insert_term(job.term.at(expansion), &mut egraph, Vocabulary::Runtime)?;
-        egraph.union(named, inline);
-    }
-    let root_class = insert_term(job.term, &mut egraph, Vocabulary::Runtime)?;
-    if !job.alternatives.is_empty() {
-        egraph.rebuild();
-    }
+    let root_class = alternatives::seed(job, &mut egraph)?;
     #[cfg(feature = "saturation-telemetry")]
     let inserted_classes = egraph.num_classes();
     #[cfg(feature = "saturation-telemetry")]
     let started = std::time::Instant::now();
     let stats = optimizer.saturate_term(&mut egraph);
 
+    let walk = optimizer
+        .rule_set()
+        .product_rule()
+        .and_then(|rule| crate::egraph::traversal::derive(&mut egraph, root_class, rule));
     Ok(Saturated {
+        walk,
         frozen: Frozen::new(egraph.into_graph().freeze(), root_class),
         stats,
         buffers: canon.buffers.clone(),
@@ -944,16 +1012,16 @@ pub fn is_egraph_representable(kind: OpKind) -> bool {
 /// size, which is not [`crate::egraph::inserted_class_count`] (that is the
 /// classes the graph would hold, and leaves out a shift's count literal).
 #[cfg(test)]
-fn reachable_ids(arena: &ExprArena, root: ExprId) -> Vec<ExprId> {
-    let mut seen = vec![false; arena.len()];
-    let mut stack = vec![root];
+fn reachable_ids(arena: &ExprArena, root: ExprId) -> Vec<Node<'_, ExprData>> {
+    let mut seen = arena.dag().side_table(false);
+    let mut stack = vec![arena.at(root)];
     let mut out = Vec::new();
-    while let Some(id) = stack.pop() {
-        if core::mem::replace(&mut seen[id.0 as usize], true) {
+    while let Some(n) = stack.pop() {
+        if core::mem::replace(&mut seen[n], true) {
             continue;
         }
-        out.push(id);
-        stack.extend(arena.children(id));
+        out.push(n);
+        stack.extend(n.children());
     }
     out
 }
@@ -967,7 +1035,7 @@ mod tests {
     #[test]
     fn repeated_bake_of_the_same_kernel_hits_the_cache() {
         // The exact regression this cache exists to close: Lattice::bake
-        // calls optimize_runtime_arena on EVERY bake of a Kernel, but real
+        // calls optimize_runtime on EVERY bake of a Kernel, but real
         // callers (GlyphCache, and criterion benches that measure "the JIT
         // compile is cached, so iterations measure tabulation") bake the
         // *same* kernel repeatedly. Without caching, every one of those
@@ -997,7 +1065,7 @@ mod tests {
 
         let (a1, r1) = build_arena();
         let cold_start = std::time::Instant::now();
-        let arc1 = optimize_runtime_arena(&a1, r1, pixelflow_ir::LatticeShape::POINT)
+        let arc1 = optimize_runtime(a1.term(r1), pixelflow_ir::LatticeShape::POINT)
             .expect("must optimize");
         let opt1 = &arc1.0;
         let cold = cold_start.elapsed();
@@ -1006,7 +1074,7 @@ mod tests {
         // proves the cache keys on shape, not on the first call's identity.
         let (a2, r2) = build_arena();
         let warm_start = std::time::Instant::now();
-        let arc2 = optimize_runtime_arena(&a2, r2, pixelflow_ir::LatticeShape::POINT)
+        let arc2 = optimize_runtime(a2.term(r2), pixelflow_ir::LatticeShape::POINT)
             .expect("must optimize");
         let opt2 = &arc2.0;
         let warm = warm_start.elapsed();
@@ -1019,7 +1087,7 @@ mod tests {
         assert!(
             warm < cold / 2 || warm < std::time::Duration::from_micros(200),
             "expected the second call to hit the cache (warm {warm:?} vs cold {cold:?}) — \
-             a regression here means optimize_runtime_arena is re-saturating every bake"
+             a regression here means optimize_runtime is re-saturating every bake"
         );
     }
 
@@ -1029,9 +1097,9 @@ mod tests {
         root: ExprId,
     ) -> std::collections::BTreeSet<pixelflow_ir::arena::BufferIdentity> {
         reachable_ids(arena, root)
-            .iter()
-            .filter_map(|&id| match arena.node(id) {
-                ExprNode::Buffer(b) => Some(arena.buffer_decl(b).id),
+            .into_iter()
+            .filter_map(|n| match *n {
+                ExprData::Buffer(b) => Some(arena.buffer_decl(b).id),
                 _ => None,
             })
             .collect()
@@ -1062,7 +1130,7 @@ mod tests {
         let ga = a.push_gather(buf_a, x, y);
         let root = a.push_binary(OpKind::Add, gb, ga);
 
-        let out = optimize_runtime_arena(&a, root, pixelflow_ir::LatticeShape::POINT)
+        let out = optimize_runtime(a.term(root), pixelflow_ir::LatticeShape::POINT)
             .expect("buffer kernel must optimize");
         let input: Vec<_> = a.buffers().iter().map(|d| d.id).collect();
         let output: Vec<_> = out.0.buffers().iter().map(|d| d.id).collect();
@@ -1099,7 +1167,7 @@ mod tests {
             for (count, (arena, root)) in &declined {
                 for ask in ["first", "memoized"] {
                     assert!(
-                        optimize_runtime_arena(arena, *root, shape).is_err(),
+                        optimize_runtime(arena.term(*root), shape).is_err(),
                         "{op:?} by {count}, {ask} ask: the decline must be reported"
                     );
                 }
@@ -1107,7 +1175,7 @@ mod tests {
 
             let (arena, root) = shifted_by(&|a| a.push_const(3.0));
             assert!(
-                optimize_runtime_arena(&arena, root, shape).is_ok(),
+                optimize_runtime(arena.term(root), shape).is_ok(),
                 "{op:?} by 3 is a shift the graph holds"
             );
         }
@@ -1151,8 +1219,8 @@ mod tests {
         let shape = pixelflow_ir::LatticeShape::new([8, 2]);
         let (first, first_root) = composition(1.5);
         let (second, second_root) = composition(-2.0);
-        let out1 = optimize_runtime_arena(&first, first_root, shape).expect("optimizes");
-        let out2 = optimize_runtime_arena(&second, second_root, shape).expect("optimizes");
+        let out1 = optimize_runtime(first.term(first_root), shape).expect("optimizes");
+        let out2 = optimize_runtime(second.term(second_root), shape).expect("optimizes");
 
         for (input, out) in [(&first, &out1.0), (&second, &out2.0)] {
             let want: Vec<_> = input
@@ -1274,13 +1342,19 @@ mod tests {
                 })
                 .expect("the program optimizes")
         };
+        // Each node with the positions of its edges: the data alone would
+        // not tell two wirings of the same nodes apart.
+        let shape = |arena: &ExprArena| {
+            arena
+                .dag()
+                .iter()
+                .map(|n| (*n, n.children().map(|c| arena.id_of(c)).collect::<Vec<_>>()))
+                .collect::<Vec<_>>()
+        };
         let (one, one_root) = run(1);
         let (four, four_root) = run(4);
         assert_eq!(one_root, four_root);
-        assert_eq!(
-            one.nodes().collect::<Vec<_>>(),
-            four.nodes().collect::<Vec<_>>()
-        );
+        assert_eq!(shape(&one), shape(&four));
         assert_eq!(one.uniforms(), four.uniforms());
         assert_eq!(one.buffers(), four.buffers());
     }
@@ -1332,30 +1406,30 @@ mod tests {
         let unit = around.push_ref(KernelStore::intern(&open));
         let x = around.push_var(0);
         let root = around.push_binary(OpKind::Add, unit, x);
-        let _refused = optimize_runtime_arena(&around, root, LatticeShape::POINT);
+        let _refused = optimize_runtime(around.term(root), LatticeShape::POINT);
     }
 
     /// Whether some fold reachable from `root` has a body that reaches
     /// `Var(var)`.
     fn a_fold_reads(arena: &ExprArena, root: ExprId, var: u8) -> bool {
-        let reaches = |from: ExprId| {
-            let mut seen = vec![false; arena.len()];
+        let reaches = |from: Node<'_, ExprData>| {
+            let mut seen = arena.dag().side_table(false);
             let mut stack = vec![from];
-            while let Some(id) = stack.pop() {
-                if core::mem::replace(&mut seen[id.0 as usize], true) {
+            while let Some(n) = stack.pop() {
+                if core::mem::replace(&mut seen[n], true) {
                     continue;
                 }
-                if arena.node(id) == ExprNode::Var(var) {
+                if *n == ExprData::Var(var) {
                     return true;
                 }
-                stack.extend(arena.children(id));
+                stack.extend(n.children());
             }
             false
         };
         reachable_ids(arena, root)
             .into_iter()
-            .any(|id| match arena.node(id) {
-                ExprNode::Reduce { body, .. } => reaches(body),
+            .any(|n| match (*n, &*n.kids()) {
+                (ExprData::Reduce(_), &[body, ..]) => reaches(body),
                 _ => false,
             })
     }
@@ -1413,7 +1487,7 @@ mod tests {
 ///
 /// Everything here is offline: it clones the post-saturation e-graph and
 /// runs a from-scratch upward-closure sweep to fixpoint on the clone. It
-/// changes nothing about production `optimize_runtime_arena` or `all_rules()`
+/// changes nothing about production `optimize_runtime` or `all_rules()`
 /// ordering — this is measurement only, not the fix.
 #[cfg(test)]
 mod congruence_gap_probe {
@@ -1518,24 +1592,21 @@ mod congruence_gap_probe {
     /// quantity this computes; the arena walk is kept as the independent
     /// check that they agree.
     fn arena_static_cost(model: &CostModel, arena: &ExprArena, root: ExprId) -> usize {
-        let len = arena.len();
-        let mut seen = vec![false; len];
-        let mut stack = vec![root];
+        let mut seen = arena.dag().side_table(false);
+        let mut stack = vec![arena.at(root)];
         let mut total = 0usize;
-        while let Some(id) = stack.pop() {
-            if core::mem::replace(&mut seen[id.0 as usize], true) {
+        while let Some(n) = stack.pop() {
+            if core::mem::replace(&mut seen[n], true) {
                 continue;
             }
-            let kind = match arena.node(id) {
-                ExprNode::Unary(k, _)
-                | ExprNode::Binary(k, _, _)
-                | ExprNode::Ternary(k, _, _, _) => Some(k),
+            let kind = match (*n, &*n.kids()) {
+                (ExprData::Op(k), &[_] | &[_, _] | &[_, _, _]) => Some(k),
                 _ => None,
             };
             if let Some(k) = kind {
                 total += model.cost(k);
             }
-            stack.extend(arena.children(id));
+            stack.extend(n.children());
         }
         total
     }
@@ -1603,7 +1674,7 @@ mod congruence_gap_probe {
 
     /// Run the production regime — `config_for_node_count` +
     /// `saturate_with_full_budget`, exactly as
-    /// `optimize_runtime_arena_uncached` calls them — under rule order
+    /// `optimize_runtime_uncached` calls them — under rule order
     /// `order`, and extract. Every probe in this module goes through here:
     /// a second transcription of the production call sequence is a future
     /// divergence, and the whole point of these measurements is that they
@@ -1614,7 +1685,7 @@ mod congruence_gap_probe {
         arena: &ExprArena,
         root: ExprId,
     ) -> ProductionRun {
-        // What `optimize_runtime_arena_uncached` hands the e-graph for a
+        // What `optimize_runtime_uncached` hands the e-graph for a
         // term with no reference: the arena as written (`expand_refs` is the
         // identity on it; a corpus arena holds none, and one that did is
         // measured here whole rather than unit by unit, as production would
@@ -1625,10 +1696,10 @@ mod congruence_gap_probe {
         // more (stage 2c): the graph reasons about it directly and a
         // surviving one is legal all the way to codegen.
         let (arena, root) = pixelflow_ir::passes::expand_refs_owned(arena, root);
-        let node_count = crate::egraph::inserted_class_count(&arena, root);
+        let node_count = crate::egraph::inserted_class_count(arena.term(root));
 
         // THE production regime, through the one entry point
-        // `optimize_runtime_arena_uncached` itself now calls
+        // `optimize_runtime_uncached` itself now calls
         // (pixelflow-search#1108, "one optimizer entry point"):
         // `Optimizer::production()` bundles the rule set, `Budget::Production`
         // (== `config_for_node_count`'s tiers), `CostModel::latency_prior`,
@@ -1639,9 +1710,8 @@ mod congruence_gap_probe {
             other => Optimizer::production().rules(RuleSet::new(build_rule_set(other))),
         };
         let mut egraph = optimizer.egraph();
-        let root_class = crate::egraph::insert(
-            &arena,
-            root,
+        let root_class = insert(
+            arena.term(root),
             &mut egraph,
             crate::egraph::Vocabulary::Runtime,
         )
@@ -1701,7 +1771,7 @@ mod congruence_gap_probe {
             &model,
             LatticeShape::POINT,
         );
-        let (extracted_after, extracted_after_root) = dag_after.to_arena(&closure_graph);
+        let (extracted_after, extracted_after_root) = dag_after.to_arena(closure_graph.as_frozen());
         let cost_after = arena_static_cost(&model, &extracted_after, extracted_after_root);
 
         let reduction_frac = if live_before > 0 {
@@ -2233,7 +2303,7 @@ mod congruence_gap_probe {
             out,
             "Read-only offline probe: after production saturation \
              (`config_for_node_count` + `saturate_with_full_budget`, exactly as \
-             `optimize_runtime_arena_uncached` calls them), clone the e-graph and \
+             `optimize_runtime_uncached` calls them), clone the e-graph and \
              run a full upward-congruence-closure sweep to fixpoint. Reports how \
              much congruence production's `union`/`rebuild_budgeted` missed \
              because no e-node parent list exists.\n"
@@ -2429,30 +2499,26 @@ pub(crate) mod production_telemetry {
     /// (#1111) is this same number read off the choices instead of the
     /// materialized arena; this walk stays as the independent check.
     fn arena_cost(arena: &ExprArena, root: ExprId, costs: &CostModel) -> usize {
-        let len = arena.len();
-        let mut seen = vec![false; len];
-        let mut stack = vec![root];
+        let mut seen = arena.dag().side_table(false);
+        let mut stack = vec![arena.at(root)];
         let mut total = 0usize;
-        while let Some(id) = stack.pop() {
-            if core::mem::replace(&mut seen[id.0 as usize], true) {
+        while let Some(n) = stack.pop() {
+            if core::mem::replace(&mut seen[n], true) {
                 continue;
             }
-            let kind = match arena.node(id) {
-                ExprNode::Var(_)
-                | ExprNode::Const(_)
-                | ExprNode::Buffer(_)
-                | ExprNode::Uniform(_) => None,
-                ExprNode::Unary(k, _)
-                | ExprNode::Binary(k, _, _)
-                | ExprNode::Ternary(k, _, _, _) => Some(k),
+            let kind = match (*n, &*n.kids()) {
+                (
+                    ExprData::Var(_)
+                    | ExprData::Const(_)
+                    | ExprData::Buffer(_)
+                    | ExprData::Uniform(_),
+                    _,
+                ) => None,
+                (ExprData::Op(k), &[_] | &[_, _] | &[_, _, _]) => Some(k),
                 // A fold survives extraction now; the legalizer unrolls it
                 // afterwards, and this walk prices the node it is.
-                ExprNode::Reduce { .. } => Some(OpKind::Reduce),
-                other @ (ExprNode::Param(_)
-                | ExprNode::Placeholder(_)
-                | ExprNode::Nary(..)
-                | ExprNode::Ref(_)
-                | ExprNode::Apply(..)) => {
+                (ExprData::Reduce(_), _) => Some(OpKind::Reduce),
+                (other, _) => {
                     panic!("extracted arena contains {other:?}")
                 }
             };
@@ -2460,7 +2526,7 @@ pub(crate) mod production_telemetry {
                 assert_ne!(k, OpKind::Dwrt, "Dwrt survived extraction");
                 total += costs.cost(k);
             }
-            stack.extend(arena.children(id));
+            stack.extend(n.children());
         }
         total
     }
@@ -2492,7 +2558,7 @@ pub(crate) mod production_telemetry {
         }
     }
 
-    /// The production sequence of `optimize_runtime_arena_uncached`
+    /// The production sequence of `optimize_runtime_uncached`
     /// (`runtime.rs:106-137`) from the e-graph build onward, with the budget
     /// as parameters so the same function runs the production tier and both
     /// generous runs. `lower_dwrt_owned` (`:120`) and `config_for_node_count`
@@ -2526,9 +2592,12 @@ pub(crate) mod production_telemetry {
             .hard_ceiling(timeout);
 
         let mut egraph = optimizer.egraph();
-        let root_class =
-            crate::egraph::insert(arena, root, &mut egraph, crate::egraph::Vocabulary::Runtime)
-                .expect("production arena must be e-graph representable (no Param/Nary)");
+        let root_class = insert(
+            arena.term(root),
+            &mut egraph,
+            crate::egraph::Vocabulary::Runtime,
+        )
+        .expect("production arena must be e-graph representable (no Param/Nary)");
 
         let started = Instant::now();
         let optimized = optimizer.run(&mut egraph, root_class);
@@ -2684,7 +2753,7 @@ pub(crate) mod production_telemetry {
             let (arena, root) = pixelflow_ir::passes::lower_dwrt_owned(&raw_arena, raw_root)
                 .unwrap_or_else(|e| panic!("{name}: lower_dwrt failed: {e:?}"));
             // runtime.rs:126-127
-            let node_count = crate::egraph::inserted_class_count(&arena, root);
+            let node_count = crate::egraph::inserted_class_count(arena.term(root));
             let config = crate::egraph::saturate::config_for_node_count(node_count);
 
             let prod = run(
@@ -2969,28 +3038,75 @@ mod production_equivalence {
     /// reason: it has to be reproducible by a different build.
     fn digest(arena: &ExprArena, root: ExprId) -> String {
         let mut text = String::new();
-        let len = arena.len();
-        let mut reachable = vec![false; len];
-        let mut stack = vec![root];
-        while let Some(id) = stack.pop() {
-            if core::mem::replace(&mut reachable[id.0 as usize], true) {
+        let mut reachable = arena.dag().side_table(false);
+        let mut stack = vec![arena.at(root)];
+        while let Some(n) = stack.pop() {
+            if core::mem::replace(&mut reachable[n], true) {
                 continue;
             }
-            stack.extend(arena.children(id));
+            stack.extend(n.children());
         }
         let mut nodes = 0usize;
-        for (idx, live) in reachable.iter().enumerate() {
-            if !*live {
+        // Where the retired n-ary slab put each node's children: it grew by a
+        // node's child count when that node was interned, so its offset is
+        // the running total over the earlier ones in arena order.
+        let mut slab = 0usize;
+        for (idx, n) in arena.dag().iter().enumerate() {
+            let nary_start = slab;
+            if matches!(*n, ExprData::Op(_)) && !(1..=3).contains(&n.child_count()) {
+                slab += n.child_count();
+            }
+            if !reachable[n] {
                 continue;
             }
             nodes += 1;
-            writeln!(text, "{idx} {:?}", arena.node(ExprId(idx as u32))).expect("fmt");
+            writeln!(text, "{idx} {}", node_text(arena, n, nary_start)).expect("fmt");
         }
-        writeln!(text, "root {}", root.0).expect("fmt");
+        writeln!(
+            text,
+            "root {}",
+            arena
+                .dag()
+                .iter()
+                .position(|n| arena.id_of(n) == root)
+                .expect("the root is a node of its arena")
+        )
+        .expect("fmt");
         format!(
             "{:016x}\t{nodes}",
             pixelflow_ir::key::fnv1a64(text.as_bytes())
         )
+    }
+
+    /// One node as the digest has always spelled it — the Debug text of the
+    /// node view it was first written against (`Unary`/`Binary`/`Ternary`/
+    /// `Nary` by edge count, children as `ExprId(i)`, a `Nary`'s as its
+    /// offset and length in the retired slab), so digests stay comparable
+    /// across the view's deletion.
+    fn node_text(arena: &ExprArena, n: Node<'_, ExprData>, nary_start: usize) -> String {
+        let ids: Vec<ExprId> = n.children().map(|c| arena.id_of(c)).collect();
+        match (*n, ids.as_slice()) {
+            (ExprData::Apply(k), [cx, cy]) => format!("Apply({k:?}, {cx:?}, {cy:?})"),
+            (ExprData::Op(op), [a]) => format!("Unary({op:?}, {a:?})"),
+            (ExprData::Op(op), [a, b]) => format!("Binary({op:?}, {a:?}, {b:?})"),
+            (ExprData::Op(op), [a, b, c]) => format!("Ternary({op:?}, {a:?}, {b:?}, {c:?})"),
+            (ExprData::Op(op), kids) => format!(
+                "Nary({op:?}, NaryChildren {{ start: {nary_start}, len: {} }})",
+                kids.len()
+            ),
+            (ExprData::Reduce(header), [body, values @ ..]) => {
+                let (lo, hi) = header.attach(values.iter().copied());
+                format!(
+                    "Reduce {{ fold: {:?}, lo: {lo:?}, hi: {hi:?}, body: {body:?} }}",
+                    header.fold()
+                )
+            }
+            (leaf, []) => format!("{leaf:?}"),
+            (data, kids) => panic!(
+                "digest: {data:?} with {} children has no spelling",
+                kids.len()
+            ),
+        }
     }
 
     #[test]
@@ -3016,7 +3132,7 @@ mod production_equivalence {
             // The production entry point itself, uncached — a static cache
             // would make the second kernel with an equal arena report the
             // first one's answer rather than recomputing it.
-            let line = match optimize_runtime_arena_uncached(&arena, root, LatticeShape::POINT) {
+            let line = match optimize_runtime_uncached(&arena, root, LatticeShape::POINT) {
                 Ok((opt, opt_root)) => digest(&opt, opt_root),
                 // A decline is a real production outcome and must stay the same
                 // outcome across the change, so it is a row, not a skip.

@@ -75,18 +75,19 @@ of several fields, [`KernelFn`](src/kernel_fn.rs) accepts an array of
 arguments at construction time. Four color channels can all vary over the
 same two screen coordinates.
 
-### Compile once and bind inputs
+### Compile once and supply changing inputs
 
-On CPU, `grid.compile(&field)` returns a `Manifold` specialized to the extent.
-`program.bind(&[])` uses any data already carried by the kernel.
-A table built with `DiscreteManifold::kernel_for` only declares its storage.
-Pass the matching buffer identities and data to `bind` in that case.
-Missing inputs and compilation failures panic on the CPU path.
+On CPU, `let program = grid.compile(&field);` specializes a `Manifold` to
+the extent. `grid.collapse(&program)` samples a closed program directly.
+A discrete field carries its immutable data into compilation.
 
-`grid.collapse(&bound)` samples the bound program at integer indices.
-For changing parameters, reuse a `UniformBlock` from `program.block()` and
-apply it with `bound.with_uniforms(&block)`. See the
-[manifold API](src/lattice/manifold.rs) for row regions and output strides.
+For a changing table, declare `let input = DiscreteParam::new([w, h]);`
+and compose `input.nearest()` or `input.bilinear()` into the field.
+Supply a snapshot with `program.with_inputs(&[input.snapshot(samples)])`,
+where `samples` is an `Arc<Vec<f32>>`. Use `set_inputs` to reuse owned storage.
+Each parameter requires one matching snapshot. Missing or mismatched inputs
+fail before execution. Reuse a `UniformBlock` from `program.block()` for
+scalars and apply it with `program.with_uniforms(&block)`.
 
 ### Choose a backend
 
@@ -99,9 +100,9 @@ the GPU. Its `bake` returns a `Result` containing a shared Metal plane.
 Handle compilation and dispatch errors explicitly. See
 [the backend interface](src/lattice/backend/mod.rs).
 
-On Wasm, `Lattice`, `IndexRange` and `LatticeBackend` are available without
-the native compiler. A `lattice::LinkedLine` executes an already linked
-row entry point. The caller supplies its arguments and origin slot.
+On WASI, `Manifold` uses the SIMD128 JIT with the same table directory,
+uniforms and sample origins as native. `compile_regions` prepares known
+shapes up front. `collapse_into` covers a row with power-of-two regions.
 
 For packed output use [PixelFlow Graphics](../pixelflow-graphics/README.md).
 It handles channel order, composition and pixel storage. Both CPU and Metal

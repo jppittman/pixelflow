@@ -3,7 +3,7 @@
 //! Three objects and one verb, and nothing else is an evaluation API:
 //!
 //! ```text
-//! Kernel ──Manifold::compile(extent)──▶ Manifold ──bind(&[(id, buf)])──▶ BoundManifold
+//! Kernel ──Manifold::compile(extent)──▶ Manifold
 //!        ──Lattice::collapse──▶ DiscreteManifold
 //! ```
 //!
@@ -53,9 +53,8 @@
 //!
 //! ## Execution notes
 //!
-//! - **Targets**: portable domains and linked programs. Native x86-64 and
-//!   aarch64 rendering goes through the JIT,
-//!   with an optional Metal backend on macOS.
+//! - **Targets**: the JIT supports x86-64, aarch64 and WASI SIMD128.
+//!   Metal is optional on macOS.
 //! - **Zero per-frame allocation**: a bound manifold binds buffers by
 //!   identity and a band collapse allocates nothing.
 

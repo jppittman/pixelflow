@@ -109,6 +109,8 @@ pub enum HeadRef {
 /// op the graph holds (`Gather`, the masks), not only those a template may name.
 #[derive(Clone, Debug)]
 pub enum HeadNode {
+    /// Product of two subexpressions in the plan.
+    Pair([HeadRef; 2]),
     /// A literal.
     Const(Lit),
     Op {
@@ -891,8 +893,7 @@ mod tests {
     use crate::egraph::{Vocabulary, insert};
     use pixelflow_ir::arena::{UniformDecl, UniformIdentity};
     use pixelflow_ir::fold::KNOWN_RANGE;
-    use pixelflow_ir::variance::compute_arena_variance;
-    use pixelflow_ir::{ExprArena, ExprId, ExprNode, OpKind, Variance};
+    use pixelflow_ir::{ExprArena, ExprData, ExprId, OpKind, Variance};
 
     fn binder(slot: u8) -> Binder {
         Binder::from_slot(slot).expect("a live binder")
@@ -906,14 +907,14 @@ mod tests {
             if !seen.insert(id) {
                 continue;
             }
-            if let ExprNode::Reduce {
-                fold: found, hi, ..
-            } = arena.node(id)
-                && found == fold
+            let n = arena.at(id);
+            if let (ExprData::Reduce(h), &[_, ref values @ ..]) = (*n, &*n.kids())
+                && h.fold() == fold
             {
+                let (_, hi) = h.attach(values.iter().map(|&v| arena.id_of(v)));
                 bounds.push(hi);
             }
-            stack.extend(arena.children(id));
+            stack.extend(n.children().map(|c| arena.id_of(c)));
         }
         bounds
     }
@@ -978,7 +979,7 @@ mod tests {
         );
 
         let mut eg = Saturation::over(RuleSet::new(fold_rules()));
-        let class = insert(&a, root, &mut eg, Vocabulary::Runtime).expect("a fold inserts");
+        let class = insert(a.term(root), &mut eg, Vocabulary::Runtime).expect("a fold inserts");
         let body_class = match eg.nodes(class).next() {
             Some(node @ ENode::Reduce { .. }) => eg.find(body_of(node)),
             other => panic!("expected a fold, got {other:?}"),
@@ -1040,7 +1041,7 @@ mod tests {
             x,
         );
         let mut eg = Saturation::over(RuleSet::new(fold_rules()));
-        let class = insert(&a, even, &mut eg, Vocabulary::Runtime).expect("a fold inserts");
+        let class = insert(a.term(even), &mut eg, Vocabulary::Runtime).expect("a fold inserts");
         let node = eg.nodes(class).next().cloned().expect("a fold");
         assert!(
             PeelFold.apply(&eg, class, &node).is_none(),
@@ -1054,7 +1055,7 @@ mod tests {
             x,
         );
         let mut eg2 = Saturation::over(RuleSet::new(fold_rules()));
-        let class2 = insert(&a, odd, &mut eg2, Vocabulary::Runtime).expect("a fold inserts");
+        let class2 = insert(a.term(odd), &mut eg2, Vocabulary::Runtime).expect("a fold inserts");
         let node2 = eg2.nodes(class2).next().cloned().expect("a fold");
         assert!(
             PeelFold.apply(&eg2, class2, &node2).is_some(),
@@ -1078,7 +1079,7 @@ mod tests {
         );
 
         let mut eg = Saturation::over(RuleSet::new(fold_rules()));
-        let class = insert(&a, root, &mut eg, Vocabulary::Runtime).expect("a fold inserts");
+        let class = insert(a.term(root), &mut eg, Vocabulary::Runtime).expect("a fold inserts");
         let body_class = match eg.nodes(class).next() {
             Some(node @ ENode::Reduce { .. }) => eg.find(body_of(node)),
             other => panic!("expected a fold, got {other:?}"),
@@ -1150,7 +1151,8 @@ mod tests {
                 );
 
                 let mut eg = Saturation::over(RuleSet::new(fold_rules()));
-                let class = insert(&a, root, &mut eg, Vocabulary::Runtime).expect("a fold inserts");
+                let class =
+                    insert(a.term(root), &mut eg, Vocabulary::Runtime).expect("a fold inserts");
                 let node = *eg.nodes(class).next().expect("a fold");
 
                 let Some(RewriteAction::Plan(plan)) = rule.apply(&eg, class, &node) else {
@@ -1658,7 +1660,7 @@ mod tests {
     fn a_peel_substitutes_into_a_nested_folds_bound() {
         let (a, root) = tri(3);
         let mut eg = Saturation::over(RuleSet::new(fold_rules()));
-        let class = insert(&a, root, &mut eg, Vocabulary::Runtime).expect("a fold inserts");
+        let class = insert(a.term(root), &mut eg, Vocabulary::Runtime).expect("a fold inserts");
         let outer = *eg.nodes(class).next().expect("a fold");
 
         let Some(RewriteAction::Plan(plan)) = PeelFold.apply(&eg, class, &outer) else {
@@ -1726,7 +1728,7 @@ mod tests {
     fn a_peel_makes_an_inner_bound_known() {
         let (a, root) = tri(3);
         let mut eg = Saturation::over(RuleSet::new(fold_rules()));
-        insert(&a, root, &mut eg, Vocabulary::Runtime).expect("a fold inserts");
+        insert(a.term(root), &mut eg, Vocabulary::Runtime).expect("a fold inserts");
         SaturationConfig::compatibility(2).run(&mut eg);
 
         let inner = Fold::new(Monoid::SUM, binder(0));
@@ -1896,7 +1898,7 @@ mod tests {
     fn a_triangular_fold_halves_with_a_rule_made_bound() {
         let (a, root) = tri(4);
         let mut eg = Saturation::over(RuleSet::new(fold_rules()));
-        let class = insert(&a, root, &mut eg, Vocabulary::Runtime).expect("a fold inserts");
+        let class = insert(a.term(root), &mut eg, Vocabulary::Runtime).expect("a fold inserts");
         let outer = *eg.nodes(class).next().expect("a fold");
         let i = eg.add(ENode::Var(binder(1).var()));
 
@@ -1934,7 +1936,7 @@ mod tests {
         SaturationConfig::compatibility(50).run(&mut eg);
         let (out, out_root, _) = extract(&eg, class, &CostModel::latency_prior());
 
-        let variance = compute_arena_variance(&out);
+        let variance = pixelflow_ir::variance::table(out.dag());
         let outer_index = Variance::from_var(binder(1).var());
         let inner_bounds = nested_bounds(&out, out_root, inner);
         assert!(
@@ -1946,7 +1948,7 @@ mod tests {
             match hi {
                 Bound::Lit(_) => {}
                 Bound::Value(bound) => assert!(
-                    variance[bound.0 as usize].without(outer_index).is_const(),
+                    variance[out.at(bound)].without(outer_index).is_const(),
                     "an inner bound reads the outer index and nothing else: {}",
                     out.display(out_root)
                 ),
@@ -2335,7 +2337,7 @@ mod tests {
             for junk in [JunkAt::Before, JunkAt::After] {
                 let (a, root) = a_triangular_sum_beside(bound, junk);
                 let mut eg = Saturation::over(RuleSet::runtime());
-                let class = insert(&a, root, &mut eg, Vocabulary::Runtime).expect("inserts");
+                let class = insert(a.term(root), &mut eg, Vocabulary::Runtime).expect("inserts");
                 SaturationConfig::compatibility(12).run(&mut eg);
                 let made: usize = eg
                     .class_ids()
@@ -2350,13 +2352,11 @@ mod tests {
                 );
 
                 let (out, out_root, _) = extract(&eg, class, &CostModel::latency_prior());
-                let variance = compute_arena_variance(&out);
+                let variance = pixelflow_ir::variance::table(out.dag());
                 for hi in nested_bounds(&out, out_root, inner) {
                     if let Bound::Value(bound_term) = hi {
                         assert!(
-                            variance[bound_term.0 as usize]
-                                .without(outer_index)
-                                .is_const(),
+                            variance[out.at(bound_term)].without(outer_index).is_const(),
                             "{bound:?} {junk:?}: an extracted bound reads more than the outer \
                              index: {}",
                             out.display(out_root)
@@ -2683,7 +2683,7 @@ mod tests {
             );
 
             let (out, out_root, _) = extract(&eg, class, &CostModel::latency_prior());
-            let variance = compute_arena_variance(&out);
+            let variance = pixelflow_ir::variance::table(out.dag());
             let bounds = nested_bounds(&out, out_root, inner);
             assert!(
                 !bounds.is_empty(),
@@ -2693,7 +2693,7 @@ mod tests {
             for hi in bounds {
                 if let Bound::Value(bound) = hi {
                     assert!(
-                        variance[bound.0 as usize].without(outer_index).is_const(),
+                        variance[out.at(bound)].without(outer_index).is_const(),
                         "n = {n}: an extracted bound reads more than the outer index: {}",
                         out.display(out_root)
                     );
@@ -2737,7 +2737,7 @@ mod production_shape_tests {
     use crate::egraph::{CostFunction, CostModel, ENode, Vocabulary, insert};
     use crate::egraph::{RuleSet, Saturation};
     use pixelflow_ir::arena::{BufferDecl, BufferIdentity};
-    use pixelflow_ir::{ExprArena, ExprNode, OpKind};
+    use pixelflow_ir::{ExprArena, ExprData, OpKind};
 
     fn binder(slot: u8) -> Binder {
         Binder::from_slot(slot).expect("a live binder")
@@ -2774,8 +2774,9 @@ mod production_shape_tests {
 
     fn has_fold(arena: &ExprArena) -> bool {
         arena
-            .nodes()
-            .any(|(_, n)| matches!(n, ExprNode::Reduce { .. }))
+            .dag()
+            .iter()
+            .any(|n| matches!(*n, ExprData::Reduce(_)))
     }
 
     /// A glyph's winding is `Σ_i table[i]`-shaped: the body reads a *bound
@@ -2806,7 +2807,7 @@ mod production_shape_tests {
         );
 
         let mut eg = Saturation::over(RuleSet::new(fold_rules()));
-        let class = insert(&a, root, &mut eg, Vocabulary::Runtime).expect("a fold inserts");
+        let class = insert(a.term(root), &mut eg, Vocabulary::Runtime).expect("a fold inserts");
         let stats = SaturationConfig::compatibility(200).run(&mut eg);
         (eg, class, stats)
     }
@@ -2818,7 +2819,7 @@ mod production_shape_tests {
     fn a_table_reading_fold_unrolls() {
         let (eg, class, stats) = saturated_table_fold();
         let dag = extract_dag(&eg, class, &LoopsCostMore(CostModel::latency_prior()));
-        let (out, _out_root) = dag.to_arena(&eg);
+        let (out, _out_root) = dag.to_arena(eg.as_frozen());
 
         assert!(
             !has_fold(&out),
@@ -2837,7 +2838,7 @@ mod production_shape_tests {
     fn production_keeps_the_loop_over_a_table_fold() {
         let (eg, class, stats) = saturated_table_fold();
         let dag = extract_dag(&eg, class, &CostModel::latency_prior());
-        let (out, _out_root) = dag.to_arena(&eg);
+        let (out, _out_root) = dag.to_arena(eg.as_frozen());
 
         assert!(
             has_fold(&out),
@@ -2884,7 +2885,7 @@ mod production_shape_tests {
         );
 
         let mut eg = Saturation::over(RuleSet::new(fold_rules()));
-        let class = insert(&a, root, &mut eg, Vocabulary::Runtime).expect("a fold inserts");
+        let class = insert(a.term(root), &mut eg, Vocabulary::Runtime).expect("a fold inserts");
         SaturationConfig::compatibility(200).run(&mut eg);
 
         // The audit inside is the assertion: it is a `debug_assert`, and it

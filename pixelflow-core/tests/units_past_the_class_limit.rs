@@ -49,8 +49,8 @@ fn plain(index: usize, scale: &Kernel) -> Kernel {
 /// arena (composing them as kernels would copy the chain at every level).
 fn padded(index: usize, scale: &Kernel) -> Kernel {
     let unpadded = plain(index, scale);
-    let (arena, root) = unpadded.parts();
-    let mut arena = arena.clone();
+    let mut arena = pixelflow_ir::ExprArena::new();
+    let root = arena.splice_term(unpadded.term());
     let root = (0..PADDING).fold(root, |acc, _| {
         let once = arena.push_unary(OpKind::Neg, acc);
         arena.push_unary(OpKind::Neg, once)
@@ -126,9 +126,8 @@ fn a_program_past_the_class_limit_compiles_unit_by_unit() {
 
     // Inlined, the program is past the e-graph's hard limit before any rule
     // fires: one saturation could not have optimized it.
-    let (inlined, inlined_root) = program.linked_parts();
     let mut graph = EGraph::new();
-    let _root_class = insert(&inlined, inlined_root, &mut graph, Vocabulary::Runtime)
+    let _root_class = insert(program.linked().term(), &mut graph, Vocabulary::Runtime)
         .expect("the inlined program inserts");
     assert!(
         graph.num_classes() > HARD_MINTED_LIMIT,
@@ -167,7 +166,7 @@ fn a_program_past_the_class_limit_compiles_unit_by_unit() {
         block
             .set(id, unit as f32)
             .expect("id is the program's argument");
-        let bound = manifold.bind(&[]).with_uniforms(&block);
+        let bound = manifold.with_uniforms(&block);
         let frame = Lattice::frame(FRAME, FRAME).collapse(&bound);
         let drawn = frame.buffer();
         for row in 0..FRAME {

@@ -1,23 +1,27 @@
 # pixelflow-codegen/src/program
 
-**Is.** The schedule of the CPU backend: how `apply(f, s)` factors the domain
+**Is.** The schedule shared by the selectors: how `apply(f, s)` factors the domain
 (DENOTATION §7), as the front of its typed `Pass` chain. It takes a legalized
 arena to a `ScopedSchedule` that evaluates each value at the coarsest scope it
 factors through, each scope's arms laid out as the blocks the `If` shape asks
 for (§4); that is the input of `select` (§10).
 
 ## Owns
-- At the root of a priority chain, `FactorDemand` creates a common region
-  for work shared by the first and later hits. The union tests later masks
-  eagerly. Decline if that would speculate a fold or raw gather. This runs
-  after linking and differentiation and before traversal and fold guards.
+- Schedule the guards chosen by runtime search. Search offers common
+  guards for priority chains before extraction in
+  [alternatives.rs](../../../pixelflow-search/src/runtime/alternatives.rs).
 - The vocabulary every stage between the arena and the machine shares.
 - Which scope computes a value: the outermost one binding every binder in its
   variance. Hoisting is this, the apply rule, for every fold at once (`Nest`).
-- Who a value is computed for: the lowest common ancestor of the arm regions
-  that read it; a loop reads at its `Reduce` (`Own`).
-- Where a block goes: an `If`'s arms that own work, true arm first, go
-  immediately before the `If`; values stay in construction order (`Layout`).
+- `Own` places a value at the lowest common ancestor of the
+  [guard paths](../guards/intent.md) that read it. A loop reads at its `Reduce`.
+  [Demand](demand.rs) combines sibling masks when predicates are available
+  and no reader requires the value throughout the region.
+- `Layout` flushes pending work before each select, true arm first. It can
+  advance pure predicates within a region while preserving blend and fold order.
+- Selection guards shared arithmetic when its latency exceeds mask construction
+  plus 16 cycles. Ordinary arms, table reads and folds keep their guards.
+  Every select still joins its arms with a blend.
 - Which nodes define a value: a `Bits`/`Float` reinterpretation defines none
   and takes no `ValueId` — lowering maps it to its operand, so no backend
   meets it and it is zero instructions on every target (`lower.rs`).
@@ -46,7 +50,7 @@ for (§4); that is the input of `select` (§10).
 `UnaryOp`, `BinaryOp` and its `on_masks` and `MaskOp`, `CompareOp`, `ShiftOp`,
 `Legal`, `legal`), `Scope`,
 `ScopedSchedule`/`ScopeRegion`/`ScopeFold`, `Flow`/`Item`/`ArmBlock`/`IfArm`,
-`operands`, `pointer_operand`, `all_operands`; and the stages `FactorDemand` (`demand.rs`), `arena_to_schedule`
+`operands`, `pointer_operand`, `all_operands`; and the stages `arena_to_schedule`
 (`lower.rs`), `Nest` (`scopes.rs`), `Own` (`ownership.rs`), `Layout` (`layout.rs`).
 
 ## Enforced by

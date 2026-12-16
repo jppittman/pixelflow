@@ -3,7 +3,7 @@
 **Is.** PixelFlow Graphics owns the [scene conventions](README.md#compose-a-scene).
 A color field is a tree of whole-color choices with four normalized channels
 per leaf. The library supplies literal conversions and packing. The compiler
-works with field operations and words. [Fonts](src/fonts/intent.md) describes
+works with field operations and words. [Vector paths](src/vector/intent.md) describe
 signed-area coverage and [render](src/render/intent.md) describes frame output.
 
 ## Owns
@@ -31,7 +31,7 @@ signed-area coverage and [render](src/render/intent.md) describes frame output.
   and `render` asserts the frame's `P` packs the shifts the kernel compiled for.
 
 ## Contract
-`src/lib.rs` declares `fonts`, `lighting`, `render`, `scene3d`, `sdf` and re-exports `Font`, `GlyphCache`,
+`src/components/mod.rs` declares `colors`, `space`, `vector`, `fonts`, `lighting`, `render`, `scene3d`, `sdf` and re-exports `Font`, `GlyphCache`,
 `CachedGlyph`, `CachedText`, `Color`, `NamedColor`, `AttrFlags`, `Pixel`, `Rgba8`,
 `Bgra8`, `PlatformPixel`, `Frame`. `render::scene` exposes `SceneLattice`, `SceneProgram`, `RenderTarget`, `Scene`, `compile_packed_for`,
 `compile_cell_grid_for`, `constant_scene_for`. `scene3d`: `Rgba`, `Ray`, `Hit`,
@@ -47,11 +47,10 @@ signed-area coverage and [render](src/render/intent.md) describes frame output.
   `.github/workflows/rust.yaml`); `tests/freetype_oracle.rs`.
 
 ## Behind
-- Depends on `pixelflow-ir` directly, which D16 forbids: `fonts/loop_blinn.rs`
-  builds `ExprArena`, `render/packed.rs` names `BufferDecl`; no CI job checks
+- Depends on `pixelflow-ir` directly, which D16 forbids: `vector/loop_blinn.rs`
+  builds `ExprArena`, `render/packed.rs` names `UniformDecl`; no CI job checks
   D16 (exprarena-on-dag Stage D).
-- `PackedFrame` holds a `BoundManifold`; bind is not a concept (DENOTATION §11,
-  kernels-evaluate-kernels §2). `GlyphAtlas`, `GlyphCache`, `CachedGlyph` and
+- `GlyphAtlas`, `GlyphCache`, `CachedGlyph` and
   `CachedText` are live; D10 deletes them after C2 measures (the-language-is-kernel, O4).
 - Terminal vocabulary lives here (ANSI palette, `AttrFlags`, `render/cell_grid.rs`); D13 moves only core's half.
 - CPU rendering spawns workers per call when parallelism is requested.

@@ -373,6 +373,13 @@ impl CostModel {
     #[must_use]
     pub fn node_op_cost(&self, node: &ENode) -> usize {
         match node {
+            ENode::Collect { .. }
+            | ENode::At { .. }
+            | ENode::Pair(_)
+            | ENode::Lift { .. }
+            | ENode::Extent(_) => {
+                unreachable!("a collection cannot occur inside a scalar expression")
+            }
             // Buffer is a leaf like Var/Const: the cost of the read lives on
             // the Gather that consumes it. A uniform's load is per call, not
             // per sample.
@@ -810,7 +817,7 @@ mod cost_model_accessors {
         let root = a.push_reduce(fold, Bound::Lit(0), Bound::Lit(40), body);
 
         let mut egraph = EGraph::new();
-        let class = insert(&a, root, &mut egraph, Vocabulary::Runtime).expect("a fold inserts");
+        let class = insert(a.term(root), &mut egraph, Vocabulary::Runtime).expect("a fold inserts");
         let model = CostModel::latency_prior();
         let dag = extract_dag(&egraph, class, &model);
         let cost = dag.total_cost;
@@ -853,7 +860,7 @@ mod cost_model_accessors {
         let root = a.push_reduce(fold, Bound::Lit(0), Bound::Value(bound), body);
 
         let mut egraph = EGraph::new();
-        let class = insert(&a, root, &mut egraph, Vocabulary::Runtime).expect("a fold inserts");
+        let class = insert(a.term(root), &mut egraph, Vocabulary::Runtime).expect("a fold inserts");
         let model = CostModel::latency_prior();
         let body_cost = model.cost(OpKind::Sub) + model.cost(OpKind::Abs);
 

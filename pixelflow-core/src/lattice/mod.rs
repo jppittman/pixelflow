@@ -30,7 +30,7 @@
 //! A kernel with a lattice is the evaluation API:
 //!
 //! ```text
-//! kernel ──compile(shape)──▶ manifold ──bind(buffers)──▶ bound ──collapse──▶ buffer
+//! kernel ──compile(shape)──▶ manifold ──collapse──▶ buffer
 //! ```
 //!
 //! One kernel is compiled for the whole domain and the loop nest lives inside
@@ -142,11 +142,11 @@ pub const PIXEL_CENTER: f32 = 0.5;
 pub struct Cpu;
 
 mod backend;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_os = "wasi"))]
 pub mod materialize;
+pub use backend::LatticeBackend;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub use backend::Metal;
-pub use backend::{LatticeBackend, LinkedLine, SampleLine};
 
 /// A finite box domain over the two coordinate axes (X, Y): the indices
 /// `[0, extent[0]) × [0, extent[1])` and nothing else.
@@ -267,10 +267,10 @@ impl<B> Lattice<B> {
         (x as f32, y as f32)
     }
 }
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_os = "wasi"))]
 pub mod cell_grid;
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_os = "wasi"))]
 pub mod manifold;
 
 mod uniform;
@@ -378,16 +378,12 @@ impl BilinearSampler {
     /// from its geometry alone. `bilinear` compiles from this same builder,
     /// so the composed and called forms cannot drift apart.
     #[must_use]
-    pub fn kernel_for(
+    fn kernel_for(
         id: pixelflow_ir::arena::BufferIdentity,
         width: u32,
         height: u32,
     ) -> pixelflow_ir::Kernel {
-        // Same guard as `DiscreteManifold::kernel_for`, for the same reason:
-        // `Manifold::bind` accepts an empty buffer against an empty
-        // declaration, and gather lowering's `saturating_sub(1)` then clamps
-        // every tap to index 0 — so an empty extent reaches the JIT and
-        // dereferences a zero-length buffer instead of failing here.
+        // Clamping a tap to zero needs at least one sample.
         assert!(
             width > 0 && height > 0,
             "BilinearSampler::kernel_for: empty buffer ({width}x{height})"
@@ -424,7 +420,7 @@ impl DiscreteManifold {
     ///
     /// One `Gather` applies the sampling rules in order. Floor each index,
     /// clamp to the declared extents, index row-major. Takes extents rather
-    /// than `&self` for the same reason as [`BilinearSampler::kernel_for`] —
+    /// than `&self` for the same reason as the bilinear sampler —
     /// extents are what the IR holds, the data binds later.
     ///
     /// # Panics
@@ -432,7 +428,7 @@ impl DiscreteManifold {
     /// Panics on a zero extent, which would make every gather clamp onto an
     /// empty buffer.
     #[must_use]
-    pub fn kernel_for(
+    fn kernel_for(
         id: pixelflow_ir::arena::BufferIdentity,
         width: u32,
         height: u32,
@@ -448,29 +444,11 @@ impl DiscreteManifold {
         pixelflow_ir::Kernel::from_parts(a, root)
     }
 
-    /// This buffer paired with the identity [`Self::kernel`] declared, ready
-    /// for [`Manifold::bind`](crate::Manifold::bind).
-    ///
-    /// A kernel over a buffer names its memory by identity and nothing else,
-    /// so the two halves have to travel together to reach a collapse; this is
-    /// the other half. The buffer is copied into the `Arc` a bound manifold
-    /// holds — once per bind, not once per band — because a collapsed lattice
-    /// owns its samples outright.
-    #[must_use]
-    pub fn binding(
-        &self,
-    ) -> (
-        pixelflow_ir::arena::BufferIdentity,
-        alloc::sync::Arc<Vec<f32>>,
-    ) {
-        (self.id, alloc::sync::Arc::new(self.buffer.to_vec()))
-    }
-
     /// This buffer's nearest-neighbour read as a composable fragment, this
     /// buffer's own contents seeded into the result
     /// ([`Kernel::with_buffer_data`](pixelflow_ir::Kernel::with_buffer_data)) — the data travels with the value
     /// from here, so a caller composing this into a larger kernel never
-    /// gathers a binding for it separately (see [`Self::kernel_for`] for
+    /// gathers a binding for it separately (see the underlying gather for
     /// the shape-only fragment this builds on). A refcount clone of this
     /// manifold's own `Arc`, not a copy, and the same pointer every call —
     /// which is what lets two reads of one buffer (a repeated glyph in a
@@ -516,14 +494,14 @@ impl DiscreteManifold {
     }
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_os = "wasi"))]
 mod native_exports;
 
 /// Platform-specific exports for the crate root.
 pub(crate) mod exports {
     #[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: device export
     pub use super::Metal;
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_os = "wasi"))]
     pub use super::native_exports::*;
     pub use super::uniform::{ArityMismatch, UniformBlock, UnknownUniform};
     pub use super::union::IndexRange;

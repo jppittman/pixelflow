@@ -2,7 +2,7 @@
 //! (docs/results/2026-09-01-production-saturation-telemetry.md): write the
 //! glyph arenas core-term actually bakes, so the measurer in
 //! `pixelflow-search/src/runtime.rs` (`production_telemetry`) can replay
-//! `optimize_runtime_arena`'s calls on them and keep the `SaturationResult`
+//! `optimize_runtime`'s calls on them and keep the `SaturationResult`
 //! production discards.
 //!
 //! What core-term bakes (`core-term/src/terminal_app.rs`):
@@ -14,7 +14,7 @@
 //! - `atlas.warm(&font, ' '..='~')` (`:205,244`), which bakes
 //!   `font.glyph_kernel_scaled(ch, tile_px)` through `Lattice::bake`
 //!   (`pixelflow-graphics/src/fonts/atlas.rs:168-184`), and `Lattice::bake`
-//!   hands `kernel.parts()` to `jit_cache::compile` unchanged
+//!   hands the kernel's term to the compile unchanged
 //!   (`pixelflow-core/src/lattice/mod.rs:402`).
 //!
 //! Also cross-checks the atlas arithmetic the cell-grid dumper in
@@ -22,8 +22,8 @@
 //! cannot drift apart silently.
 
 use pixelflow_graphics::fonts::{Font, GlyphAtlas};
-use pixelflow_ir::arena::{ExprArena, ExprId, ExprNode};
-use pixelflow_ir::{Bound, LatticeShape};
+use pixelflow_ir::arena::{ExprArena, ExprId};
+use pixelflow_ir::{ExprData, LatticeShape, Node, SideTable};
 
 const FONT_PATH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -71,7 +71,6 @@ fn dump_production_glyph_arenas() {
                 continue;
             };
             let coverage = glyph.kernel();
-            let (arena, root) = coverage.parts();
             // `glyph.kernel()`'s winding sum is a `Kernel::sum_over` (S1a): the
             // raw arena still carries the `Nary(Reduce, ..)` node this
             // dumper panics on below, same as the JIT would see it before
@@ -85,8 +84,7 @@ fn dump_production_glyph_arenas() {
             // whatever shape production bakes this glyph at, `tile_px ×
             // tile_px`.
             let (arena, root) = pixelflow_codegen::legalize(
-                arena,
-                root,
+                coverage.term(),
                 LatticeShape::new([tile_px as u32, tile_px as u32]),
             )
             .expect("legalize glyph arena");
@@ -118,14 +116,10 @@ fn dump_production_glyph_arenas() {
 /// which must not grow a test-only serializer.
 fn dump_arena(arena: &ExprArena, root: ExprId, name: &str, path: &std::path::Path) {
     use std::fmt::Write as _;
-    let len = arena.len();
-    let mut reachable = vec![false; len];
-    let mut stack = vec![root];
-    while let Some(id) = stack.pop() {
-        if std::mem::replace(&mut reachable[id.0 as usize], true) {
-            continue;
-        }
-        stack.extend(arena.children(id));
+    let dag = arena.dag();
+    let mut reachable = dag.side_table(false);
+    for n in arena.at(root).descendants() {
+        reachable[n] = true;
     }
     let mut out = String::new();
     writeln!(out, "# pixelflow arena dump v1").expect("fmt");
@@ -141,58 +135,57 @@ fn dump_arena(arena: &ExprArena, root: ExprId, name: &str, path: &std::path::Pat
         };
         writeln!(out, "buf {ord} {} {}", decl.width, decl.height).expect("fmt");
     }
-    let mut dense: Vec<u32> = vec![u32::MAX; len];
+    let mut dense = dag.side_table(u32::MAX);
     let mut next = 0u32;
-    let d = |dense: &[u32], id: ExprId| -> u32 {
-        let v = dense[id.0 as usize];
+    let d = |dense: &SideTable<u32>, n: Node<'_, ExprData>| -> u32 {
+        let v = dense[n];
         assert_ne!(v, u32::MAX, "child dumped before parent");
         v
     };
-    for idx in 0..len {
-        if !reachable[idx] {
+    for n in dag.iter() {
+        if !reachable[n] {
             continue;
         }
-        let id = ExprId(idx as u32);
-        match arena.node(id) {
-            ExprNode::Placeholder(identity) => {
+        let kids = n.kids();
+        match (*n, &*kids) {
+            (ExprData::Placeholder(identity), _) => {
                 panic!("dump: fold index scope {identity} escaped without its binder")
             }
-            ExprNode::Var(i) => writeln!(out, "V {i}"),
-            ExprNode::Const(v) => writeln!(out, "C {}", v.bits()),
-            ExprNode::Buffer(b) => writeln!(out, "B {}", b.0),
-            ExprNode::Uniform(u) => writeln!(out, "Un {}", u.0),
-            ExprNode::Unary(k, a) => writeln!(out, "U {k:?} {}", d(&dense, a)),
-            ExprNode::Binary(k, a, b) => writeln!(out, "Bi {k:?} {} {}", d(&dense, a), d(&dense, b)),
-            ExprNode::Ternary(k, a, b, c) => {
-                writeln!(out, "T {k:?} {} {} {}", d(&dense, a), d(&dense, b), d(&dense, c))
+            (ExprData::Var(i), _) => writeln!(out, "V {i}"),
+            (ExprData::Const(v), _) => writeln!(out, "C {}", v.bits()),
+            (ExprData::Buffer(b), _) => writeln!(out, "B {}", b.0),
+            (ExprData::Uniform(u), _) => writeln!(out, "Un {}", u.0),
+            (ExprData::Op(k), &[a]) => writeln!(out, "U {k:?} {}", d(&dense, a)),
+            (ExprData::Op(k), &[a, b]) => {
+                writeln!(out, "Bi {k:?} {} {}", d(&dense, a), d(&dense, b))
             }
-            // A value bound's child follows the body, as the header's marker
-            // says (`FoldHeader::to_bits`).
-            ExprNode::Reduce { lo, hi, body, .. } => {
-                let values: String = [lo, hi]
-                    .into_iter()
-                    .filter_map(Bound::value)
-                    .map(|child| format!(" {}", d(&dense, child)))
+            (ExprData::Op(k), &[a, b, c]) => writeln!(
+                out,
+                "T {k:?} {} {} {}",
+                d(&dense, a),
+                d(&dense, b),
+                d(&dense, c)
+            ),
+            // A value bound's child follows the body, as the header's
+            // marker says (`FoldHeader::to_bits`).
+            (ExprData::Reduce(header), &[body, ref values @ ..]) => {
+                let values: String = values
+                    .iter()
+                    .map(|&child| format!(" {}", d(&dense, child)))
                     .collect();
-                writeln!(
-                    out,
-                    "R {} {}{values}",
-                    arena.fold_header(id).to_bits(),
-                    d(&dense, body)
-                )
+                writeln!(out, "R {} {}{values}", header.to_bits(), d(&dense, body))
             }
-            other @ (ExprNode::Param(_)
-            | ExprNode::Nary(..)
-            | ExprNode::Ref(_)
-            | ExprNode::Apply(..)) => {
-                panic!("{name}: production arena contains {other:?}, which optimize_runtime_arena bails on")
+            (other, _) => {
+                panic!(
+                    "{name}: production arena contains {other:?}, which optimize_runtime bails on"
+                )
             }
         }
         .expect("fmt");
-        dense[idx] = next;
+        dense[n] = next;
         next += 1;
     }
-    writeln!(out, "root {}", d(&dense, root)).expect("fmt");
+    writeln!(out, "root {}", d(&dense, arena.at(root))).expect("fmt");
     std::fs::write(path, out).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
 }
 
@@ -205,14 +198,15 @@ fn the_dump_writes_a_value_bounds_child() {
     let kernel = Kernel::over_values(Monoid::SUM, &Kernel::constant(0.0), &count.kernel(), |i| {
         Kernel::x().mul(i)
     });
-    let (arena, root) = kernel.parts();
+    let mut arena = ExprArena::new();
+    let root = arena.splice_term(kernel.term());
     // Per-process, as the corpus tests' paths are: two test processes at once
     // must not write and remove one file between them.
     let path = std::env::temp_dir().join(format!(
         "production_glyph_arena_dump_a_value_bounds_child_{}.arena",
         std::process::id()
     ));
-    dump_arena(arena, root, "value-bound", &path);
+    dump_arena(&arena, root, "value-bound", &path);
     let text = std::fs::read_to_string(&path).expect("read the dump back");
     std::fs::remove_file(&path).expect("remove the dump");
 

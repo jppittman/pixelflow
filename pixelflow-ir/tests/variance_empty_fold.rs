@@ -8,7 +8,7 @@
 //! `y + ·` would inherit them.
 
 use pixelflow_ir::fold::{Binder, Bound, Fold, Monoid};
-use pixelflow_ir::variance::{Variance, compute_arena_variance};
+use pixelflow_ir::variance::Variance;
 use pixelflow_ir::{ExprArena, OpKind};
 
 /// A fold over nothing is a constant and adds nothing to its reader; a fold
@@ -26,8 +26,8 @@ fn a_fold_over_nothing_varies_with_nothing() {
     let some = arena.push_reduce(fold, Bound::Lit(0), Bound::Lit(3), body);
     let read = arena.push_binary(OpKind::Add, y, none);
 
-    let variance = compute_arena_variance(&arena);
-    assert_eq!(variance[none.0 as usize], Variance::CONST);
-    assert_eq!(variance[read.0 as usize], Variance::Y);
-    assert_eq!(variance[some.0 as usize], Variance::X);
+    let variance = pixelflow_ir::variance::table(arena.dag());
+    assert_eq!(variance[arena.at(none)], Variance::CONST);
+    assert_eq!(variance[arena.at(read)], Variance::Y);
+    assert_eq!(variance[arena.at(some)], Variance::X);
 }

@@ -29,7 +29,7 @@ use pixelflow_graphics::render::{packed::packed_kernel, psychedelic};
 use pixelflow_graphics::scene3d::{Hit, Plane, Ray, Rgba, Sphere, checker, sky};
 use pixelflow_ir::optimize::{Optimize, Rewritten};
 use pixelflow_ir::passes::LowerDwrt;
-use pixelflow_ir::{ExprArena, ExprId, ExprNode, LatticeShape};
+use pixelflow_ir::{ExprArena, ExprData, ExprId, LatticeShape};
 use pixelflow_pipeline::shader_bench::{SHADERTOY_KERNEL_NAMES, named_shadertoy_kernel};
 use pixelflow_search::egraph::optimizer::KeepJournal;
 use pixelflow_search::egraph::provenance::{ApplicationId, Origin};
@@ -182,31 +182,16 @@ fn corpus(cli: &Cli) -> Vec<Case> {
 // Costs
 // ---------------------------------------------------------------------------
 
-fn reachable(arena: &ExprArena, root: ExprId) -> Vec<ExprId> {
-    let mut seen = vec![false; arena.len()];
-    let mut stack = vec![root];
-    let mut out = Vec::new();
-    while let Some(id) = stack.pop() {
-        if std::mem::replace(&mut seen[id.0 as usize], true) {
-            continue;
-        }
-        out.push(id);
-        stack.extend(arena.children(id));
-    }
-    out
-}
-
 /// The sweep's column: the latency prior over the emitted arena's reachable
 /// op nodes, each once, **unweighted**. A property of a term, so exact and
 /// reproducible.
 fn dag_cost(arena: &ExprArena, root: ExprId) -> usize {
     let model = CostModel::latency_prior();
-    reachable(arena, root)
-        .into_iter()
-        .filter_map(|id| match arena.node(id) {
-            ExprNode::Unary(k, _) | ExprNode::Binary(k, _, _) | ExprNode::Ternary(k, _, _, _) => {
-                Some(model.cost(k))
-            }
+    arena
+        .at(root)
+        .descendants()
+        .filter_map(|n| match (*n, n.child_count()) {
+            (ExprData::Op(k), 1..=3) => Some(model.cost(k)),
             _ => None,
         })
         .sum()
@@ -324,7 +309,7 @@ fn saturate_at(
     shape: LatticeShape,
     class_cap: usize,
 ) -> Saturated {
-    let node_count = inserted_class_count(arena, root);
+    let node_count = inserted_class_count(arena.term(root));
     let tier = config_for_node_count(node_count);
     let mut optimizer = Optimizer::production()
         .for_lattice(shape)
@@ -339,7 +324,7 @@ fn saturate_at(
         .no_ceiling()
         .observe(Some(Box::new(KeepJournal)));
     let mut egraph = optimizer.egraph();
-    let root_class = insert(arena, root, &mut egraph, Vocabulary::Runtime)
+    let root_class = insert(arena.term(root), &mut egraph, Vocabulary::Runtime)
         .unwrap_or_else(|d| panic!("kernel not representable: {d:?}"));
     let inserted = egraph.num_classes();
     let optimized = optimizer.run(&mut egraph, root_class);
@@ -370,6 +355,11 @@ fn node_label(egraph: &EGraph, class: EClassId, idx: usize) -> String {
         return format!("<idx {idx} of {}>", egraph.nodes(class).count());
     };
     match node {
+        ENode::Extent(_)
+        | ENode::Collect { .. }
+        | ENode::Pair(_)
+        | ENode::At { .. }
+        | ENode::Lift { .. } => format!("{node:?}"),
         ENode::Var(i) => format!("Var({i})"),
         ENode::Const(lit) => format!("Const({lit})"),
         ENode::Buffer(_) => "Buffer".into(),
@@ -452,21 +442,24 @@ fn analyse(p: &Pair<'_>, distractors: &mut BTreeMap<String, usize>) -> Option<Wi
     } = *p;
     let (b_lo, b_hi) = (lo.class_cap, hi.class_cap);
     let egraph = &sat.egraph;
-    let induced =
-        match witness::induce(egraph, &witness_term.0, witness_term.1, Vocabulary::Runtime) {
-            Ok(i) => i,
-            Err(miss) => {
-                // Monotonicity says this cannot happen. Loud, and the pair is
-                // dropped rather than analysed against a term that is not there.
-                eprintln!(
-                    "extraction_witnesses: {} b_lo={b_lo} b_hi={b_hi}: witness subterm {} absent \
+    let induced = match witness::induce(
+        egraph,
+        witness_term.0.term(witness_term.1),
+        Vocabulary::Runtime,
+    ) {
+        Ok(i) => i,
+        Err(miss) => {
+            // Monotonicity says this cannot happen. Loud, and the pair is
+            // dropped rather than analysed against a term that is not there.
+            eprintln!(
+                "extraction_witnesses: {} b_lo={b_lo} b_hi={b_hi}: witness subterm {} absent \
                  from the bigger graph after {} mapped nodes — monotonicity violated, or the \
                  two runs normalized differently",
-                    case.name, miss.node, miss.mapped
-                );
-                return None;
-            }
-        };
+                case.name, miss.node, miss.mapped
+            );
+            return None;
+        }
+    };
     assert_eq!(
         egraph.find(induced.root),
         egraph.find(sat.root),
@@ -698,8 +691,9 @@ fn main() {
     for case in &cases {
         let shape = LatticeShape::new(case.extent);
         let held = case.kernel.clone();
-        let (arena, root) = held.parts();
-        let (la, lr) = legalize(arena, root);
+        let mut arena = ExprArena::new();
+        let root = arena.splice_term(held.term());
+        let (la, lr) = legalize(&arena, root);
 
         // Ascending: at each budget the smaller budgets' terms are already
         // in hand, so each graph is built once and analysed against every

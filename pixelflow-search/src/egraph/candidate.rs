@@ -415,8 +415,7 @@ mod tests {
 
         let mut egraph = Saturation::over(RuleSet::new(crate::egraph::all_rules()));
         let root_class = crate::egraph::insert(
-            &arena,
-            root,
+            arena.term(root),
             &mut egraph,
             crate::egraph::Vocabulary::Templates,
         )

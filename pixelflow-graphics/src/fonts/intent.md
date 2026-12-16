@@ -11,8 +11,9 @@ and to the baked tiles a frame reads today.
   every affine map in a font (em scale, screen flip, component placement, pen
   position), applied to control points on the host so the kernel is built in
   the frame it is evaluated in.
-- The TrueType point list conversion, including implicit on-curve points.
-  [Vector](../vector/intent.md) owns the geometry and coverage algorithms.
+- The adapter converts TrueType points to closed quadratic contours. Shared
+  [vector geometry](../vector/intent.md) handles monotone splitting, winding
+  and pixel coverage. Font clients continue to use the font re-exports.
 
 ## Never
 - No coverage is a ramp on a distance, no term an integral, and no coverages
@@ -22,11 +23,11 @@ and to the baked tiles a frame reads today.
 - No lane, width, intrinsic or ISA; no terminal vocabulary in the formula.
 
 ## Contract
-The font API re-exports `vector::outline` and `vector::loop_blinn`.
-`FontPrograms` and `GlyphRows` remain aliases of `PathPrograms` and
-`PathRows`. Text layout, parsing, metrics and glyph caches remain here.
-`loop_blinn::{glyph, run}` build a `Glyph`. `FontPrograms::draw` is the
-table-free path with a program per piece count.
+`mod.rs` declares `atlas`, `cache`, `loader`, `loop_blinn`, `outline`, `text`,
+`ttf` and private `monotone`; re-exports `Font`, the `FontSource` family,
+`Outline`, `Glyph`, `Support`, `FontPrograms`, `GlyphRows`, `text`, `GlyphAtlas`,
+`GlyphCache`, `CachedGlyph`, `CachedText`. `loop_blinn::{glyph, run}` build a
+`Glyph`; `FontPrograms::draw` is the table-free path (a program per piece count).
 
 ## Enforced by
 - Types: `MonotoneQuad::split` is its one constructor; `GlyphRows::of` the

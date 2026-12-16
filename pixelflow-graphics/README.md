@@ -48,7 +48,7 @@ fn main() {
     let color = moon(&x, &y, 1., &Rgba::rgb(0x251553));
     let program = compile_packed_for::<Rgba8>(&color, [64, 48]);
     let mut frame = Frame::<Rgba8>::new(64, 48);
-    Scene::Packed(program.bind(&[])).render(&mut frame, 2);
+    Scene::Packed(program.frame()).render(&mut frame, 2);
     assert_ne!(frame.as_slice()[0], frame.as_slice()[24 * 64 + 32]);
 }
 ```
@@ -71,7 +71,9 @@ the glow and the half-pixel antialiasing fringe. `moon.select(sky)` uses
 that box to skip the material outside it. Paint over the same sky inside
 the box so the result agrees at its edges. In a stack of layers, blend
 over the layers below, then select the finished colors in painter priority
-order. Mixing independent choice trees can multiply their leaf counts.
+order. A blend reads each input as four continuous channels. This keeps
+independent choices from multiplying their leaf counts. A choice passed
+directly to the packer still selects between complete words.
 
 ### Lighting a moving silhouette
 
@@ -235,9 +237,31 @@ mix their storage patterns. When both colors are still expressions, use
 [`Rgba::select`](src/scene3d.rs) to keep a single whole-color choice
 through packing.
 
+## Render the Vesper wardrobe
+
+The [wardrobe example](examples/vesper_wardrobe.rs) composes the starter
+and plate outfits from 30 shared or interchangeable vector layers.
+[Drawing](examples/vesper_wardrobe/drawing.rs) turns quadratic contours
+and gradient stops into coverage and color fields. A motif samples both
+through the inverse placement. The head uses a separate 1254-unit drawing
+placed at (109, 13) in a 60-unit square. The same [coverage implementation](src/vector/mod.rs)
+serves font outlines and the wardrobe.
+
+Run from the workspace root. Choose `starter` or `plate` and hand pose
+0 through 3. The result is 560 × 640 pixels in RGBA8 order.
+
+```sh
+cargo run --release -p pixelflow-graphics --example vesper_wardrobe -- starter 0 /tmp/elf.rgba
+magick -size 560x640 -depth 8 rgba:/tmp/elf.rgba /tmp/elf.png
+```
+
+The example renders the bind pose. The [outfit skill](../.agents/skills/vesper-outfits/SKILL.md)
+covers painter order and fit checks. Editable concept art and SVGs stay
+outside this checkout.
+
 ## Text and changing grids
 
-[TrueType outlines](src/fonts/loop_blinn.rs) become kernels that compute
+[TrueType outlines](src/vector/loop_blinn.rs) become kernels that compute
 signed pixel areas from line and quadratic segments. The host places
 the outlines at the requested size before building the field.
 `fonts::text` lays out a run with character advances. It sums signed
