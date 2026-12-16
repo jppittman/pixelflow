@@ -1,5 +1,5 @@
 //! SIMD128 target. Wasm locals are virtual registers. The browser allocates them.
-use pixelflow_ir::{ExprArena, ExprId, ExprNode, Lit, OpKind as Op};
+use pixelflow_ir::{ExprArena, ExprData as E, ExprId, Lit, Node, OpKind as Op, SideTable};
 use wasm_encoder::{Instruction::*, *};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -30,54 +30,57 @@ fn vector(values: [f32; 4]) -> Instruction<'static> {
     let bits = values.map(f32::to_le_bytes);
     V128Const(i128::from_le_bytes(bits.as_flattened().try_into().unwrap()))
 }
-fn get(id: ExprId) -> Instruction<'static> {
-    LocalGet(FIRST + id.0)
+/// The node's position in the arena's dag: the wasm local that holds its value.
+type Positions = SideTable<u32>;
+
+fn get(pos: &Positions, n: Node<'_, E>) -> Instruction<'static> {
+    LocalGet(FIRST + pos[n])
 }
 
 fn select(
     f: &mut Function,
-    arena: &ExprArena,
-    node: ExprNode,
+    pos: &Positions,
+    n: Node<'_, E>,
     tables: &[(u32, u32)],
 ) -> Result<(), Error> {
-    use ExprNode::*;
-    match node {
-        Buffer(_) => return Ok(()),
-        Var(0) => {
+    let kids = n.kids();
+    match (*n, &*kids) {
+        (E::Buffer(_), _) => return Ok(()),
+        (E::Var(0), _) => {
             f.instruction(&LocalGet(X))
                 .instruction(&F32ConvertI32U)
                 .instruction(&F32x4Splat)
                 .instruction(&vector([0.5, 1.5, 2.5, 3.5]))
                 .instruction(&F32x4Add);
         }
-        Var(1) => {
+        (E::Var(1), _) => {
             f.instruction(&LocalGet(ROW))
                 .instruction(&F32ConvertI32U)
                 .instruction(&F32x4Splat)
                 .instruction(&vector([0.5; 4]))
                 .instruction(&F32x4Add);
         }
-        Uniform(slot) => {
+        (E::Uniform(slot), _) => {
             f.instruction(&LocalGet(ARGS))
                 .instruction(&V128Load32Splat(mem(u32::try_from(slot.0)? * 4)));
         }
-        Const(Lit::Real(v)) => {
+        (E::Const(Lit::Real(v)), _) => {
             f.instruction(&vector([v; 4]));
         }
-        Const(Lit::Mask(m)) => {
+        (E::Const(Lit::Mask(m)), _) => {
             f.instruction(&V128Const(-i128::from(m)));
         }
-        Unary(Op::Bits | Op::Float, a) => {
-            f.instruction(&get(a));
+        (E::Op(Op::Bits | Op::Float), &[a]) => {
+            f.instruction(&get(pos, a));
         }
-        Unary(op @ (Op::Recip | Op::Rsqrt), a) => {
-            f.instruction(&vector([1.; 4])).instruction(&get(a));
+        (E::Op(op @ (Op::Recip | Op::Rsqrt)), &[a]) => {
+            f.instruction(&vector([1.; 4])).instruction(&get(pos, a));
             if op == Op::Rsqrt {
                 f.instruction(&F32x4Sqrt);
             }
             f.instruction(&F32x4Div);
         }
-        Unary(op, a) => {
+        (E::Op(op), &[a]) => {
             let inst = match op {
                 Op::Neg => F32x4Neg,
                 Op::Abs => F32x4Abs,
@@ -88,15 +91,15 @@ fn select(
                 Op::TruncToInt => I32x4TruncSatF32x4S,
                 _ => return Err(format!("unsupported SIMD unary {op:?}").into()),
             };
-            f.instruction(&get(a)).instruction(&inst);
+            f.instruction(&get(pos, a)).instruction(&inst);
         }
-        Binary(Op::RawGather, b, i) => {
-            let Buffer(slot) = arena.node(b) else {
+        (E::Op(Op::RawGather), &[b, i]) => {
+            let E::Buffer(slot) = *b else {
                 return Err("expected table".into());
             };
             let (base, len) = tables[usize::from(slot.0)];
             // Clamp after conversion. A large last index can round up as f32.
-            f.instruction(&get(i))
+            f.instruction(&get(pos, i))
                 .instruction(&I32x4TruncSatF32x4U)
                 .instruction(&I32Const((len - 1) as i32))
                 .instruction(&I32x4Splat)
@@ -114,18 +117,18 @@ fn select(
                     .instruction(&I32x4ReplaceLane(lane));
             }
         }
-        Binary(op @ (Op::Shl | Op::Shr), a, b) => {
-            let Const(Lit::Real(n)) = arena.node(b) else {
+        (E::Op(op @ (Op::Shl | Op::Shr)), &[a, b]) => {
+            let E::Const(Lit::Real(n)) = *b else {
                 return Err("expected literal shift".into());
             };
             if !(0.0..32.).contains(&n) || n.fract() != 0. {
                 return Err("invalid shift".into());
             }
-            f.instruction(&get(a))
+            f.instruction(&get(pos, a))
                 .instruction(&I32Const(n as i32))
                 .instruction(&if op == Op::Shl { I32x4Shl } else { I32x4ShrU });
         }
-        Binary(op, a, b) => {
+        (E::Op(op), &[a, b]) => {
             let inst = match op {
                 Op::Add => F32x4Add,
                 Op::Sub => F32x4Sub,
@@ -144,24 +147,24 @@ fn select(
                 Op::IAdd => I32x4Add,
                 _ => return Err(format!("unsupported SIMD binary {op:?}").into()),
             };
-            f.instruction(&get(a))
-                .instruction(&get(b))
+            f.instruction(&get(pos, a))
+                .instruction(&get(pos, b))
                 .instruction(&inst);
         }
-        Ternary(Op::If, m, a, b) => {
-            f.instruction(&get(a))
-                .instruction(&get(b))
-                .instruction(&get(m))
+        (E::Op(Op::If), &[m, a, b]) => {
+            f.instruction(&get(pos, a))
+                .instruction(&get(pos, b))
+                .instruction(&get(pos, m))
                 .instruction(&V128Bitselect);
         }
-        Ternary(Op::MulAdd, a, b, c) => {
-            f.instruction(&get(a))
-                .instruction(&get(b))
+        (E::Op(Op::MulAdd), &[a, b, c]) => {
+            f.instruction(&get(pos, a))
+                .instruction(&get(pos, b))
                 .instruction(&F32x4Mul)
-                .instruction(&get(c))
+                .instruction(&get(pos, c))
                 .instruction(&F32x4Add);
         }
-        other => return Err(format!("unsupported SIMD node {other:?}").into()),
+        (other, _) => return Err(format!("unsupported SIMD node {other:?}").into()),
     }
     Ok(())
 }
@@ -205,6 +208,10 @@ pub(crate) fn pixels(
     ));
     module.section(FunctionSection::new().function(0));
     module.section(ExportSection::new().export("collapse", ExportKind::Func, 0));
+    let mut pos: Positions = arena.dag().side_table(0);
+    for (i, n) in arena.dag().iter().enumerate() {
+        pos[n] = u32::try_from(i)?;
+    }
     let mut f = Function::new([
         (1, ValType::I32),
         (u32::try_from(arena.len())? + 1, ValType::V128),
@@ -228,16 +235,16 @@ pub(crate) fn pixels(
         if scope == Scope::Batch {
             f.instruction(&Loop(BlockType::Empty));
         }
-        for (id, node) in arena.nodes() {
-            if placement[id.0 as usize] != scope || matches!(node, ExprNode::Buffer(_)) {
+        for (i, n) in arena.dag().iter().enumerate() {
+            if placement[i] != scope || matches!(*n, E::Buffer(_)) {
                 continue;
             }
-            select(&mut f, arena, node, tables)?;
-            f.instruction(&LocalSet(FIRST + id.0));
+            select(&mut f, &pos, n, tables)?;
+            f.instruction(&LocalSet(FIRST + u32::try_from(i)?));
         }
     }
     f.instruction(&LocalGet(PTR))
-        .instruction(&get(root))
+        .instruction(&get(&pos, arena.at(root)))
         .instruction(&V128Store(mem(0)));
     f.instruction(&LocalGet(PTR))
         .instruction(&I32Const(16))

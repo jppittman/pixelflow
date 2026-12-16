@@ -1,12 +1,13 @@
 //! `Kernel` — the language's runtime value.
 //!
-//! A `Kernel` is a handle to an expression fragment: an [`ExprArena`] plus its
-//! root. It is the value the front end (the `kernel!` macro) produces and the
-//! thing consumers compose — `sum`, `at`, `select`, arithmetic — with the
-//! arena hidden entirely behind the methods. This is the "JIT-first" surface:
-//! programs are built as `Kernel` values (our own AST), type-checked and
-//! monomorphized by our codegen at `compile` time, never encoded in Rust's
-//! type system.
+//! A `Kernel` is a handle to a term: its graph, laid out as a
+//! [`Rooted`](crate::Rooted), with its declarations. It is the value the front
+//! end (the `kernel!` macro) produces and the thing consumers compose — `sum`,
+//! `at`, `select`, arithmetic — and read through [`Kernel::term`]; it has no
+//! arena form (docs/compiler/2026-12-14-one-term-two-phases.md). This is the
+//! "JIT-first" surface: programs are built as `Kernel` values (our own AST),
+//! type-checked and monomorphized by our codegen at `compile` time, never
+//! encoded in Rust's type system.
 //!
 //! Composition shares: a combinator holds its operands by handle and builds
 //! one node, so building a kernel costs its size, never the square of it. The
@@ -25,8 +26,8 @@ use crate::arena::{
 };
 use crate::dag::{Builder, Dag, Id, Node, Rooted};
 use crate::expr::{
-    Environment, ExprBuilderExt, ExprData, copy_subgraph, from_arena, splice, substitute_vars,
-    to_arena, to_arena_roots,
+    Environment, ExprBuilderExt, ExprData, arena_of, copy_subgraph, layout_of, splice,
+    substitute_vars,
 };
 use crate::fold::{Binder, Bound, BoundEnd, BoundRefusal, Chain, Fold, Monoid, Placeholder};
 use crate::kind::OpKind;
@@ -154,7 +155,6 @@ struct KernelData {
     /// then each operand's in turn. Merged when the kernel is built, so the
     /// layout only assigns slots.
     env: Environment,
-    legacy: Memo<(ExprArena, ExprId)>,
     /// Tabulations this kernel carries, by the [`BufferIdentity`] each was
     /// seeded under — the data travelling with the value, so a consumer
     /// never carries a binding beside the kernel that needs it
@@ -336,7 +336,6 @@ impl Kernel {
         env: Environment,
         buffers: BTreeMap<BufferIdentity, Arc<[f32]>>,
     ) -> Self {
-        let legacy = Memo::empty();
         Self {
             inner: Arc::new(KernelData {
                 #[cfg(feature = "std")]
@@ -344,7 +343,6 @@ impl Kernel {
                 built: Built::Piece,
                 layout: Memo::built(rooted),
                 env,
-                legacy,
                 buffers,
             }),
         }
@@ -501,25 +499,15 @@ impl Kernel {
         kernel
     }
 
-    /// The kernel `arena`'s `root` is, carrying `buffers`: the arena as it
-    /// stands is the one [`Kernel::parts`] hands out, node for node.
+    /// The kernel `arena`'s `root` is, carrying `buffers`: what `root`
+    /// reaches, laid out, with every declaration the arena makes.
     fn adopt(
         arena: ExprArena,
         root: ExprId,
         buffers: BTreeMap<BufferIdentity, Arc<[f32]>>,
     ) -> Self {
-        let (rooted, env) = from_arena(&arena, root);
-        Self {
-            inner: Arc::new(KernelData {
-                #[cfg(feature = "std")]
-                signature: std::sync::OnceLock::new(),
-                built: Built::Piece,
-                layout: Memo::built(rooted),
-                env,
-                legacy: Memo::built((arena, root)),
-                buffers,
-            }),
-        }
+        let (rooted, env) = layout_of(&arena, &[root]);
+        Self::wrap(rooted, env, buffers)
     }
 
     // ───────────────────── the builder seam ───────────────────────
@@ -548,7 +536,6 @@ impl Kernel {
         }
         let term = Built::Apply(op, operands);
         let layout = Memo::empty();
-        let legacy = Memo::empty();
         Self {
             inner: Arc::new(KernelData {
                 #[cfg(feature = "std")]
@@ -556,7 +543,6 @@ impl Kernel {
                 built: term,
                 layout,
                 env,
-                legacy,
                 buffers,
             }),
         }
@@ -1011,7 +997,7 @@ impl Kernel {
         let hi_root = splice(&mut b, &mut env, hi.root(), &hi.inner.env);
         let rooted = b.finish(&[body_root, lo_root, hi_root]);
         let entries: Vec<_> = rooted.entries().collect();
-        let (arena, ids) = to_arena_roots(&rooted, &entries, &env);
+        let (arena, ids) = arena_of(&rooted, &entries, &env);
         let terms = FoldTerms {
             monoid,
             lo: Bound::Value(ids[1]),
@@ -1107,7 +1093,8 @@ impl Kernel {
     /// An unwrapped X or an opaque identity reference invalidates the proof.
     #[must_use]
     pub fn x_period(&self) -> Option<f32> {
-        self.x_wrap().map(|(period, _)| period)
+        let (arena, root) = self.interned();
+        x_wrap(&arena, root).map(|(period, _)| period)
     }
 
     /// The field restricted to its first cycle, paired with its X period.
@@ -1115,58 +1102,70 @@ impl Kernel {
     /// remainder can round the last sample onto the next cycle.
     #[must_use]
     pub fn x_cycle(&self) -> Option<(f32, Self)> {
-        let (period, wrap) = self.x_wrap()?;
-        let (source, root) = self.parts();
+        let (source, root) = self.interned();
+        let (period, wrap) = x_wrap(&source, root)?;
         let mut arena = ExprArena::new();
         let x = arena.push_var(0);
-        let root = arena.splice_replacing(source, root, &[(wrap, x)]);
+        let root = arena.splice_replacing(&source, root, &[(wrap, x)]);
         Some((period, Self::adopt(arena, root, self.inner.buffers.clone())))
     }
 
-    fn x_wrap(&self) -> Option<(f32, ExprId)> {
-        use crate::arena::ExprNode::*;
-        let (arena, root) = self.parts();
-        let wrapped = |id| {
-            let Binary(OpKind::Sub, x, product) = arena.node(id) else {
-                return None;
-            };
-            let Var(0) = arena.node(x) else { return None };
-            let Binary(OpKind::Mul, floor, p) = arena.node(product) else {
-                return None;
-            };
-            let Unary(OpKind::Floor, quotient) = arena.node(floor) else {
-                return None;
-            };
-            let Binary(OpKind::Div, numerator, denominator) = arena.node(quotient) else {
-                return None;
-            };
-            let Const(Lit::Real(period)) = arena.node(p) else {
-                return None;
-            };
-            (numerator == x && denominator == p && period.is_finite() && period > 0.)
-                .then_some(period)
-        };
-        let mut period = None;
-        let mut pending = alloc::vec![root];
-        let mut seen = alloc::collections::BTreeSet::new();
-        while let Some(id) = pending.pop() {
-            if !seen.insert(id) {
-                continue;
-            }
-            if let Some(p) = wrapped(id) {
-                if period.replace((p, id)).is_some_and(|old| old != (p, id)) {
-                    return None;
-                }
-                continue;
-            }
-            if matches!(arena.node(id), Var(0) | Ref(_)) {
-                return None;
-            }
-            pending.extend(arena.children(id));
-        }
-        period
+    /// The term in an interning arena, where structurally equal subterms are
+    /// one id: the X-period proof matches `X − ⌊X/p⌋·p` by comparing ids, and
+    /// a layout built from two `Kernel::x()` calls holds two X nodes.
+    fn interned(&self) -> (ExprArena, ExprId) {
+        let (arena, roots) = crate::expr::arena_of(self.dag(), &[self.root()], &self.inner.env);
+        (arena, roots[0])
     }
+}
 
+/// The one X-modulo warp `arena` reaches from `root`, as `(period, its id)`:
+/// `None` if there is none, if two disagree, or if X or an opaque reference
+/// is read outside one.
+fn x_wrap(arena: &ExprArena, root: ExprId) -> Option<(f32, ExprId)> {
+    let wrapped = |n: Node<'_, ExprData>| {
+        let (ExprData::Op(OpKind::Sub), &[x, product]) = (*n, &*n.kids()) else {
+            return None;
+        };
+        let ExprData::Var(0) = *x else { return None };
+        let (ExprData::Op(OpKind::Mul), &[floor, p]) = (*product, &*product.kids()) else {
+            return None;
+        };
+        let (ExprData::Op(OpKind::Floor), &[quotient]) = (*floor, &*floor.kids()) else {
+            return None;
+        };
+        let (ExprData::Op(OpKind::Div), &[numerator, denominator]) = (*quotient, &*quotient.kids())
+        else {
+            return None;
+        };
+        let ExprData::Const(Lit::Real(period)) = *p else {
+            return None;
+        };
+        (numerator == x && denominator == p && period.is_finite() && period > 0.).then_some(period)
+    };
+    let mut period = None;
+    let mut pending = alloc::vec![arena.at(root)];
+    let mut seen = arena.dag().side_table(false);
+    while let Some(n) = pending.pop() {
+        if core::mem::replace(&mut seen[n], true) {
+            continue;
+        }
+        if let Some(p) = wrapped(n) {
+            let id = arena.id_of(n);
+            if period.replace((p, id)).is_some_and(|old| old != (p, id)) {
+                return None;
+            }
+            continue;
+        }
+        if matches!(*n, ExprData::Var(0) | ExprData::Ref(_)) {
+            return None;
+        }
+        pending.extend(n.children());
+    }
+    period
+}
+
+impl Kernel {
     /// Sample `self` at warped coordinates — contramap / `.at()`. Each of
     /// `cx`, `cy` is itself a kernel of the outer coordinates; the inner's
     /// `X`/`Y` are substituted by them.
@@ -1290,40 +1289,12 @@ impl Kernel {
 
     // ───────────────────────── back end ───────────────────────────
 
-    /// The underlying fragment — for the lattice bake and inspection. Not part
-    /// of the composition surface; consumers use the methods above.
-    #[must_use]
-    pub fn parts(&self) -> (&ExprArena, ExprId) {
-        let data = &*self.inner;
-        let (arena, root) = data
-            .legacy
-            .get(|| to_arena(self.layout().entry(), &data.env));
-        (arena, *root)
-    }
-
     /// The link depends only on the immutable term and its named bodies.
     /// Share it across clones, lattice extents and compilation targets.
     #[cfg(feature = "std")]
     #[must_use]
     pub fn link_signature(&self) -> &LinkSignature {
         self.inner.signature.get_or_init(|| {
-            // Until the arena form goes (docs/compiler/2026-12-14-one-term-two-phases.md,
-            // U6), the term's readers are checked against the arena's: the
-            // layout and the arena are two graphs of one term, so their keys
-            // (P5) and their root's variance must agree.
-            if cfg!(debug_assertions) {
-                let (arena, root) = self.parts();
-                debug_assert_eq!(
-                    self.term().canonical(),
-                    arena.term(root).canonical(),
-                    "Kernel: the layout's canonical form differs from the arena's"
-                );
-                debug_assert_eq!(
-                    crate::variance::table(self.dag())[self.root()],
-                    crate::variance::compute_arena_variance(arena)[root.0 as usize],
-                    "Kernel: the layout's variance differs from the arena's"
-                );
-            }
             let linked = self.root().names_a_kernel().then(|| self.linked());
             alloc::boxed::Box::new(LinkSignature {
                 expanded: linked
@@ -1332,22 +1303,6 @@ impl Kernel {
                 composition: linked.as_ref().map(|_| self.term().composition_key()),
             })
         })
-    }
-
-    /// [`Kernel::parts`] with every [`Ref`](ExprData::Ref) and
-    /// [`Apply`](ExprData::Apply) resolved to its referent — the linker's one direction (`expand_refs`), at the arena
-    /// level `parts` already returns. A consumer that walks or lowers the
-    /// fragment directly instead of composing more `Kernel` (a node-count
-    /// measurement, `lower_dwrt_owned`, `arena.buffers()`) wants this one: a
-    /// name has no derivative and declares no buffer, so the raw fragment
-    /// `parts()` hands out is not enough for either. Composition does not
-    /// link — `Kernel::at` carries a name through its warp as an `Apply`
-    /// — so this is where the expansion happens, for the caller that stops
-    /// composing.
-    #[must_use]
-    pub fn linked_parts(&self) -> (ExprArena, ExprId) {
-        let (arena, root) = self.parts();
-        crate::passes::expand_refs_owned(arena, root)
     }
 
     /// This kernel with every [`Ref`](ExprData::Ref) and
@@ -1386,7 +1341,7 @@ impl Kernel {
     /// the key.
     ///
     /// **A name is an optimization unit.** The runtime tier
-    /// (`pixelflow_search::runtime::optimize_runtime_arena`) saturates and
+    /// (`pixelflow_search::runtime::optimize_runtime`) saturates and
     /// extracts a referent by itself, holds it in the referring term as an
     /// opaque leaf no rewrite reaches inside, and links the two after
     /// extraction ([`link`](crate::passes::link)), so the emitter still sees
@@ -1473,7 +1428,6 @@ impl Kernel {
                 (term, layout)
             }
         };
-        let legacy = Memo::empty();
         Self {
             inner: Arc::new(KernelData {
                 #[cfg(feature = "std")]
@@ -1481,7 +1435,6 @@ impl Kernel {
                 built: term,
                 layout,
                 env: data.env.clone(),
-                legacy,
                 buffers,
             }),
         }
@@ -1591,7 +1544,7 @@ impl ExprArena {
     /// reads off its parameters (D-a and O3 of
     /// docs/language/2026-09-25-the-language-is-kernel.md).
     ///
-    /// [`Ref`]: crate::arena::ExprNode::Ref
+    /// [`Ref`]: crate::expr::ExprData::Ref
     pub fn apply(&mut self, argument: &Argument<'_>, [u, v]: [ExprId; 2]) -> ExprId {
         let Argument(kernel) = *argument;
         let declared = |decl: &UniformDecl| self.uniforms().iter().any(|d| d.id == decl.id);
@@ -1716,7 +1669,6 @@ impl Bits {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arena::ExprNode;
     use crate::fold::{Bound, Fold, FoldHeader};
 
     /// `k`'s term built in an open arena of its own — the form a builder
@@ -1783,25 +1735,22 @@ mod tests {
     fn a_literal_equal_to_a_bound_lands_after_its_fold() {
         let mean = Kernel::sum_over(4, |i| Kernel::x().mul(i)).div(&Kernel::constant(4.0));
         let (arena, root) = opened(&mean);
-        let mut reached = alloc::vec![false; arena.len()];
-        let mut stack = alloc::vec![root];
-        while let Some(id) = stack.pop() {
-            if !core::mem::replace(&mut reached[id.0 as usize], true) {
-                stack.extend(arena.children(id));
-            }
+        let mut reached = arena.dag().side_table(false);
+        for n in arena.at(root).descendants() {
+            reached[n] = true;
         }
-        let live = |id: &ExprId| reached[id.0 as usize];
+        let live = |n: &Node<'_, ExprData>| reached[*n];
         let fold = arena
-            .nodes()
-            .filter(|(id, _)| live(id))
-            .find_map(|(id, node)| matches!(node, ExprNode::Reduce { .. }).then_some(id))
+            .dag()
+            .iter()
+            .filter(live)
+            .find(|n| matches!(**n, ExprData::Reduce(_)))
             .expect("a live fold");
-        let fours: Vec<ExprId> = arena
-            .nodes()
-            .filter(|(id, _)| live(id))
-            .filter_map(|(id, node)| {
-                matches!(node, ExprNode::Const(Lit::Real(v)) if v == 4.0).then_some(id)
-            })
+        let fours: Vec<Node<'_, ExprData>> = arena
+            .dag()
+            .iter()
+            .filter(live)
+            .filter(|n| matches!(**n, ExprData::Const(Lit::Real(v)) if v == 4.0))
             .collect();
         assert_eq!(
             fours.len(),
@@ -1814,11 +1763,7 @@ mod tests {
             "the divisor follows the fold: {}",
             arena.display(root)
         );
-        assert_eq!(
-            arena.children(fold).count(),
-            1,
-            "the fold's one child is its body"
-        );
+        assert_eq!(fold.child_count(), 1, "the fold's one child is its body");
     }
 
     /// A hand-built arena that names the retired Z axis is refused where it
@@ -2051,7 +1996,7 @@ mod tests {
             .close_fold(open, body, terms)
             .expect("a binder is free");
         assert_eq!(arena.uniforms(), k.uniforms());
-        assert!(matches!(arena.node(fold), ExprNode::Reduce { .. }));
+        assert!(matches!(*arena.at(fold), ExprData::Reduce(_)));
     }
 
     /// At the sample the term is spliced as it stands, so a name in it
@@ -2538,29 +2483,6 @@ mod tests {
             |i| i.lt(&Kernel::x()),
         );
         assert_eq!(k.root().known_range().expect("literals").range(), 0..3);
-    }
-
-    /// Composition builds the DAG and nothing else: the arena form is built
-    /// the first time `parts` is asked for it, and once. A combinator that
-    /// built it eagerly made a scene composed a node at a time convert its
-    /// whole graph per node: 10.8 s of a 15.9 s scene build.
-    #[cfg(feature = "std")]
-    #[test]
-    fn composing_does_not_build_the_arena_form() {
-        let leaf = Kernel::x().mul(&Kernel::y());
-        let composed = leaf.add(&Kernel::constant(1.0)).sqrt().select(&leaf, 0.0);
-        for k in [&leaf, &composed] {
-            assert!(
-                !k.inner.legacy.is_built(),
-                "composition built the arena form"
-            );
-        }
-        let first: *const ExprArena = composed.parts().0;
-        assert!(composed.inner.legacy.is_built());
-        assert!(
-            core::ptr::eq(first, composed.parts().0),
-            "the arena form is built once"
-        );
     }
 
     /// L2: one kernel value is one subgraph, however often it is an operand.

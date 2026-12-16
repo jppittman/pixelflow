@@ -1,6 +1,11 @@
 # One term representation, two phases (Stage D for a kernel's consumers)
 
-**Status:** decided, implementing. **Date:** 2026-12-14.
+**Status:** done through U6 (2026-12-14): `Kernel::{parts, linked_parts}`,
+the kernel's arena form and `expr::{to_arena, from_arena}` are gone, and every
+reader takes a `Term`. U7 (2026-12-15): `ExprId` is opaque, and
+`ExprNode`/`ExprChildren`/`NaryChildren` and the `Ir` trait are deleted; `Node`
+is the one read API (§2).
+**Date:** 2026-12-14.
 **Follows:** `docs/language/2026-12-14-composition-shares.md` ("Stage 1"), and
 `docs/archive/plans/2026-09-09-exprarena-on-dag.md` §3–§6 (Stage D).
 **Owner's decision:** `Kernel::parts()`, `Kernel::linked_parts()` and the
@@ -81,27 +86,36 @@ the arity-tag distinction, `compute_arena_variance`'s `Vec` indexed by
 
 ## 2. API (pixelflow-ir unless noted)
 
-**New, additive; nothing is widened:**
+**New, additive; nothing is widened.** The public surface as merged, after the
+owner's review ("what are we exposing and why?") cut four items: `Term::
+composition_key`, `Term::buffer_decl`/`uniform_decl` (`env()` covers them),
+`ExprArena::env` (`arena.term(id).env()`), and `ExprArena::finish` (a rewrite
+template now holds its arena and roots, `TemplatePattern::new`).
 
 ```rust
 pub struct Term<'a> { node: Node<'a, ExprData>, env: &'a Environment }  // Copy
 impl<'a> Term<'a> {
-    pub fn new(node, env) -> Self; pub fn node(self); pub fn env(self);
-    pub fn buffer_decl(self, BufferId) -> &'a BufferDecl;
-    pub fn uniform_decl(self, UniformId) -> &'a UniformDecl;
+    pub fn node(self); pub fn env(self);
+    pub fn at(self, Node) -> Self;      // another node of the same graph; refuses a foreign one
+    pub fn closed(Node) -> Self;        // declares nothing; refuses a leaf that reads a declaration
     pub fn canonical(self) -> key::Canonical;          // was key::canonical(arena, root)
-    #[cfg(feature = "std")] pub fn composition_key(self) -> Vec<u8>;
     pub fn key(self) -> KernelKey;                     // was KernelKey::of(arena, root)
     pub fn node_count(self) -> usize;                  // distinct structural nodes
-}
-impl Node<'_, ExprData> { free_index, known_range, fold_header, names_a_kernel, variance }
+}   // `Term::new` is crate-private: nothing can check a node and an environment belong together
+impl Node<'_, ExprData> { free_index, known_range, fold_header, names_a_kernel, variance,
+                          kids() -> dag::Kids /* derefs to [Node]: match (*n, &*n.kids()) */ }
+impl ExprData { kind(self) -> OpKind }   // was ExprArena::kind(id)
 pub fn variance::table(&Dag<ExprData>) -> SideTable<Variance>;   // was compute_arena_variance
-impl ExprArena { term(id), at(id), id_of(node) /* checks DagIdentity */, dag(), env(),
+pub fn OpKind::takes(self, count) -> bool;   // the one arity rule: its own, or any for Tuple
+impl ExprArena { term(id), at(id), id_of(node) /* checks DagIdentity */, dag(),
                  splice_term(Term) -> ExprId /* interns; dag.iter() order, reachable only */ }
+pub struct ExprId(u32);   // after U7: field private; only the arena mints or reads one
 impl Kernel { term(), env(), #[cfg(feature = "std")] linked() -> Kernel }
 ```
 
-- **pixelflow-search:** `insert_term(Term, ..)`,
+- **pixelflow-search:** `insert(Term, ..)` and `inserted_class_count(Term)`
+  (named `insert_term`/`inserted_class_count_term` until U7 deleted the
+  generic ones), `witness::induce(egraph, Term, ..)`,
   `optimize_runtime(Term, shape)`, `pixel_tile_term(target, Term, extent)`.
 - **pixelflow-codegen:** `pipeline::{compile_term, legalize_term}`.
 - **In U0 these are one-line wrappers:** `splice_term` into a fresh arena,
@@ -118,7 +132,7 @@ impl Kernel { term(), env(), #[cfg(feature = "std")] linked() -> Kernel }
 | `ExprArena::splice(&ExprArena, ExprId)` | `splice_term(other.term(r))` |
 | `ExprArena::compact` | `Kernel::from_parts(arena, root)` (keeps what `root` reaches) |
 | `ExprArena::{free_index, known_range, names_a_kernel}` | the `Node` methods |
-| e-graph `insert<I: Ir>` from a kernel | `insert_term(Term)`, reading the kernel's DAG directly |
+| e-graph `insert<I: Ir>` from a kernel | `insert(Term)`, reading the kernel's DAG directly |
 | `optimize_runtime_arena` | `optimize_runtime(t, shape)`: `Program::of(Term)`, zero-copy when no ref; `Unit` holds `Kernel` |
 | `Backend::{compile, schedule}`, `schedule_for`, `pixel_tile` | take `Term` |
 | `kernel!` staged `#input.parts()` + `__arena.splice` | `__arena.splice_term(#input.term())`; `from_parts` without `compact` |
@@ -128,8 +142,13 @@ impl Kernel { term(), env(), #[cfg(feature = "std")] linked() -> Kernel }
 **Removed in U6:** `Kernel::{parts, linked_parts}`;
 `expr::{to_arena, to_arena_roots, from_arena, from_arena_roots}` (or
 crate-private); and the old free functions and entries above, whose `*_term`
-replacements are then renamed to the old names. **Optional U7**, which needs
-sign-off: an opaque `ExprId`, and deleting `ExprNode`/`ExprChildren`/`NaryChildren`.
+replacements are then renamed to the old names.
+
+**Removed in U7:** `ExprNode`, `ExprChildren`, `NaryChildren`,
+`ExprArena::{node, nodes, children, kind, known_range, fold_header, rebuild_into}`,
+`ExprId`'s public field, `term::{Ir, Shape, Children}`, and in search the generic
+`insert<I: Ir>`/`inserted_class_count<I: Ir>` (the `*_term` versions took the
+names). `Node` is the one read API.
 
 ## 3. Units
 

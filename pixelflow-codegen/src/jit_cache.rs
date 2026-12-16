@@ -6,7 +6,7 @@
 //! every structurally identical glyph kernel in a bake sweep, produces a
 //! byte-identical schedule.
 //!
-//! The key is [`pixelflow_ir::key::canonical`]'s — a kernel's identity is not
+//! The key is [`Term::canonical`](pixelflow_ir::Term::canonical)'s — a kernel's identity is not
 //! codegen's private business, so it lives at the bottom of the dependency
 //! graph where a `Ref` can name into it too
 //! (docs/language/2026-09-09-composition-is-linking.md §2). This cache is one
@@ -42,9 +42,9 @@
 //! shapes are different code, since the shape is what the address arithmetic
 //! was folded against.
 //!
-//! The cache is unbounded: entries are one executable-memory region each and
-//! the population is the program's distinct kernel set, which is bounded by
-//! construction (kernels are made at load/composition time, not per frame).
+//! Each key has independent lazy slots for rows and pixel tiles. A scene
+//! can search a frame shape without emitting a row entry for that shape.
+//! Entries live for the process lifetime.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -56,9 +56,24 @@ use crate::error::CompileError;
 use pixelflow_ir::LatticeShape;
 use pixelflow_ir::arena::{BufferDecl, UniformDecl};
 
+// Only callers of the same entry wait for compilation. A failed attempt
+// returns its error and leaves the slot available for a retry.
+struct Slot<T>(Mutex<Option<T>>);
+impl<T: Clone> Slot<T> {
+    fn get(&self, build: impl FnOnce() -> Result<T, CompileError>) -> Result<T, CompileError> {
+        let mut slot = self.0.lock().expect("jit_cache: poisoned compilation slot");
+        if let Some(value) = slot.as_ref() {
+            return Ok(value.clone());
+        }
+        let value = build()?;
+        *slot = Some(value.clone());
+        Ok(value)
+    }
+}
+
 struct CpuEntry {
-    rows: Arc<CompiledKernel>,
-    pixels: OnceLock<Option<Arc<PixelTile>>>,
+    rows: Slot<Arc<CompiledKernel>>,
+    pixels: Slot<Option<Arc<PixelTile>>>,
 }
 static CACHE: OnceLock<Mutex<HashMap<CacheKey, Arc<CpuEntry>>>> = OnceLock::new();
 
@@ -81,9 +96,9 @@ pub struct PixelTile {
 /// `buffers` in slot order, and the block from `uniforms` in offset order —
 /// the block pointer goes in the context entry after the last buffer, and
 /// only when `uniforms` is non-empty.
-pub struct Linked {
+pub struct Linked<T = Arc<CompiledKernel>> {
     /// The shared code.
-    pub kernel: Arc<CompiledKernel>,
+    pub kernel: T,
     /// The buffer each context slot binds, in slot order.
     pub buffers: Vec<BufferDecl>,
     /// The uniform each block offset holds, in offset order.
@@ -92,7 +107,7 @@ pub struct Linked {
 
 use pixelflow_ir::{ExprArena, ExprId, Kernel};
 
-use pixelflow_search::runtime::tiles::{PixelCost, TilePlan, pixel_tile_term};
+use pixelflow_search::runtime::tiles::{PixelCost, TilePlan, pixel_tile};
 
 use crate::backend::Backend;
 pub(crate) trait Schedule: PixelCost {
@@ -108,8 +123,8 @@ pub(crate) trait Schedule: PixelCost {
     where
         Self: Sized,
     {
-        let Some(mut plan) = pixel_tile_term(self, kernel.term(), shape.extent())
-            .map_err(CompileError::Optimization)?
+        let Some(mut plan) =
+            pixel_tile(self, kernel.term(), shape.extent()).map_err(CompileError::Optimization)?
         else {
             return Ok(None);
         };
@@ -187,44 +202,54 @@ pub(crate) fn plan(kernel: &Kernel, shape: LatticeShape) -> Plan {
 /// [`emit::compile`], because that is the boundary every route to machine code
 /// passes through and this is only one of them.
 pub fn compile(kernel: &pixelflow_ir::Kernel, shape: LatticeShape) -> Result<Linked, CompileError> {
-    lookup(kernel, shape).map(|(_, linked)| linked)
+    rows(lookup(kernel, shape), kernel, shape)
 }
 
-fn lookup(kernel: &Kernel, shape: LatticeShape) -> Result<(Arc<CpuEntry>, Linked), CompileError> {
+fn rows(
+    link: Linked<Arc<CpuEntry>>,
+    kernel: &Kernel,
+    shape: LatticeShape,
+) -> Result<Linked, CompileError> {
+    let Linked {
+        kernel: entry,
+        buffers,
+        uniforms,
+    } = link;
+    let code = entry.rows.get(|| {
+        Ok(Arc::new(
+            Cpu.compile(kernel, shape, &buffers, &uniforms)?.code,
+        ))
+    })?;
+    Ok(Linked {
+        kernel: code,
+        buffers,
+        uniforms,
+    })
+}
+
+fn lookup(kernel: &Kernel, shape: LatticeShape) -> Linked<Arc<CpuEntry>> {
     let Plan {
         buffers,
         uniforms,
         key,
     } = plan(kernel, shape);
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let hit = cache
+    let entry = cache
         .lock()
         .expect("jit_cache: lock poisoned")
-        .get(&key)
-        .cloned();
-    let entry = match hit {
-        Some(entry) => entry,
-        None => {
-            // Compile outside the lock. A concurrent winner has the same ABI.
-            let result = Cpu.compile(kernel, shape, &buffers, &uniforms)?;
-            let mut guard = cache.lock().expect("jit_cache: lock poisoned");
-            guard
-                .entry(key)
-                .or_insert_with(|| {
-                    Arc::new(CpuEntry {
-                        rows: Arc::new(result.code),
-                        pixels: OnceLock::new(),
-                    })
-                })
-                .clone()
-        }
-    };
-    let linked = Linked {
-        kernel: entry.rows.clone(),
+        .entry(key)
+        .or_insert_with(|| {
+            Arc::new(CpuEntry {
+                rows: Slot(Mutex::new(None)),
+                pixels: Slot(Mutex::new(None)),
+            })
+        })
+        .clone();
+    Linked {
+        kernel: entry,
         buffers,
         uniforms,
-    };
-    Ok((entry, linked))
+    }
 }
 
 /// Compile the general row entry and, for pixel sampling, a profitable tile.
@@ -236,28 +261,52 @@ pub fn compile_pixels(
     kernel: &Kernel,
     shape: LatticeShape,
 ) -> Result<(Linked, Option<Arc<PixelTile>>), CompileError> {
-    let (entry, linked) = lookup(kernel, shape)?;
-    if let Some(tile) = entry.pixels.get() {
-        return Ok((linked, tile.clone()));
-    }
-    let tile = Cpu
-        .schedule(kernel, shape, &linked.buffers, &linked.uniforms)?
-        .map(|p| -> Result<_, CompileError> {
-            let mut extent = p.tile;
-            // A vertical strip has no Y quotient. Split it into independent
-            // bands so the full height never becomes one worker's ticket.
-            if !p.axes.contains(&1) {
-                extent[1] = extent[1].min(DEFAULT_BAND_ROWS);
-            }
-            let code = Cpu.emit(&p.arena, p.root, LatticeShape::new(extent))?.code;
-            Ok(Arc::new(PixelTile {
-                code,
-                extent: extent.map(|n| n as usize),
-                axes: p.axes,
-            }))
-        })
-        .transpose()?;
-    Ok((linked, entry.pixels.get_or_init(|| tile).clone()))
+    let link = lookup(kernel, shape);
+    let tile = pixel_tile_for(&link, kernel, shape)?;
+    Ok((rows(link, kernel, shape)?, tile))
+}
+
+/// Search the whole image for a profitable tile without demanding a
+/// full-frame row entry. The scheduler supplies row shapes independently.
+///
+/// # Errors
+/// Returns the optimizer or tile emission error.
+pub fn plan_pixels(
+    kernel: &Kernel,
+    shape: LatticeShape,
+) -> Result<Linked<Option<Arc<PixelTile>>>, CompileError> {
+    let link = lookup(kernel, shape);
+    let tile = pixel_tile_for(&link, kernel, shape)?;
+    Ok(Linked {
+        kernel: tile,
+        buffers: link.buffers,
+        uniforms: link.uniforms,
+    })
+}
+
+fn pixel_tile_for(
+    link: &Linked<Arc<CpuEntry>>,
+    kernel: &Kernel,
+    shape: LatticeShape,
+) -> Result<Option<Arc<PixelTile>>, CompileError> {
+    link.kernel.pixels.get(|| {
+        Cpu.schedule(kernel, shape, &link.buffers, &link.uniforms)?
+            .map(|p| -> Result<_, CompileError> {
+                let mut extent = p.tile;
+                // A vertical strip has no Y quotient. Split it into independent
+                // bands so the full height never becomes one worker's ticket.
+                if !p.axes.contains(&1) {
+                    extent[1] = extent[1].min(DEFAULT_BAND_ROWS);
+                }
+                let code = Cpu.emit(&p.arena, p.root, LatticeShape::new(extent))?.code;
+                Ok(Arc::new(PixelTile {
+                    code,
+                    extent: extent.map(|n| n as usize),
+                    axes: p.axes,
+                }))
+            })
+            .transpose()
+    })
 }
 
 /// Default CPU claim height for an unconstrained row traversal.
@@ -303,6 +352,37 @@ mod tests {
     use pixelflow_ir::kind::OpKind;
 
     const TEST_SHAPE: LatticeShape = LatticeShape::new([64, 64]);
+
+    #[test]
+    fn failed_build_can_retry_and_a_negative_tile_decision_is_cached() {
+        let slot = Slot::<Option<usize>>(Mutex::new(None));
+        assert!(matches!(
+            slot.get(|| Err(CompileError::Mmap)),
+            Err(CompileError::Mmap)
+        ));
+        assert_eq!(slot.get(|| Ok(None)).unwrap(), None);
+        assert_eq!(slot.get(|| panic!("already decided")).unwrap(), None);
+    }
+
+    #[test]
+    fn concurrent_requests_build_one_entry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let builds = AtomicUsize::new(0);
+        let start = std::sync::Barrier::new(8);
+        let slot = Slot(Mutex::new(None));
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    let value = slot
+                        .get(|| Ok(builds.fetch_add(1, Ordering::Relaxed)))
+                        .unwrap();
+                    assert_eq!(value, 0);
+                });
+            }
+        });
+        assert_eq!(builds.load(Ordering::Relaxed), 1);
+    }
 
     fn kernel_of(kernel: &Kernel) -> Arc<CompiledKernel> {
         compile(kernel, TEST_SHAPE).expect("compile").kernel

@@ -98,17 +98,7 @@ const SPREAD: [char; 3] = ['A', 'O', '8'];
 const EGRAPH_INPUT_CEILING: usize = 167;
 
 fn reachable(arena: &ExprArena, root: ExprId) -> usize {
-    let mut seen = vec![false; arena.len()];
-    let mut stack = vec![root];
-    let mut n = 0;
-    while let Some(id) = stack.pop() {
-        if std::mem::replace(&mut seen[id.0 as usize], true) {
-            continue;
-        }
-        n += 1;
-        stack.extend(arena.children(id));
-    }
-    n
+    arena.at(root).node_count()
 }
 
 #[test]

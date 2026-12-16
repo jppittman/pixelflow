@@ -1,4 +1,4 @@
-//! The content-addressed store a [`Ref`](crate::arena::ExprNode::Ref) names
+//! The content-addressed store a [`Ref`](crate::expr::ExprData::Ref) names
 //! into.
 //!
 //! Process-global, the way [`BufferIdentity::mint`](crate::arena::BufferIdentity::mint)

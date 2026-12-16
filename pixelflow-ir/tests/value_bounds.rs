@@ -8,12 +8,12 @@
 //! asks the public API about it. The rooted variance walk is pinned in the
 //! crate's own unit tests.
 
-use pixelflow_ir::arena::{Axis, ExprArena, ExprId, ExprNode};
+use pixelflow_ir::ExprData;
+use pixelflow_ir::arena::{Axis, ExprArena, ExprId};
 use pixelflow_ir::fold::{Binder, Bound, Fold, Monoid};
-use pixelflow_ir::key::canonical;
 use pixelflow_ir::passes::{legalize_back, legalize_front};
-use pixelflow_ir::variance::{Variance, compute_arena_variance};
-use pixelflow_ir::{Kernel, KernelKey, Lit, OpKind, Uniform};
+use pixelflow_ir::variance::Variance;
+use pixelflow_ir::{Kernel, Lit, OpKind, Uniform};
 
 /// The `slot`-th binder.
 fn binder(slot: u8) -> Binder {
@@ -67,12 +67,14 @@ fn fixture_counting(default: f32) -> Fixture {
 /// Whether `copy`'s `root` is the fixture's term and its inner fold's upper
 /// bound is still a value.
 fn is_the_fixture(copy: &ExprArena, root: ExprId, fixture: &Fixture) -> bool {
-    let ExprNode::Reduce { body, .. } = copy.node(root) else {
+    let outer = copy.at(root);
+    let (ExprData::Reduce(_), &[body, ..]) = (*outer, &*outer.kids()) else {
         return false;
     };
-    let ExprNode::Reduce { hi, .. } = copy.node(body) else {
+    let (ExprData::Reduce(header), &[_, ref values @ ..]) = (*body, &*body.kids()) else {
         return false;
     };
+    let (_, hi) = header.attach(values.iter().copied());
     matches!(hi, Bound::Value(_)) && copy.subtree_eq(root, &fixture.arena, fixture.outer)
 }
 
@@ -115,8 +117,8 @@ fn every_walker_takes_a_value_bound() {
     assert!(is_the_fixture(&compact, root, &f), "compact");
 
     let mut rebuilt = ExprArena::new();
-    let root = a.rebuild_into(f.outer, &mut rebuilt);
-    assert!(is_the_fixture(&rebuilt, root, &f), "rebuild_into");
+    let root = rebuilt.splice_term(a.term(f.outer));
+    assert!(is_the_fixture(&rebuilt, root, &f), "splice_term of a term");
 
     let kernel = Kernel::from_parts(a.clone(), f.outer);
     let mut reopened = ExprArena::new();
@@ -143,14 +145,20 @@ fn substituting_a_coordinate_leaves_a_bound_alone() {
     let mut f = fixture();
     let c = f.arena.push_const(5.0);
     let root = f.arena.substitute_vars_with(f.outer, &[(Axis::Y.var(), c)]);
-    let ExprNode::Reduce { body: inner, .. } = f.arena.node(root) else {
+    let outer = f.arena.at(root);
+    let (ExprData::Reduce(_), &[inner, ..]) = (*outer, &*outer.kids()) else {
         panic!("a fold, got {}", f.arena.display(root));
     };
-    let ExprNode::Reduce { hi, body, .. } = f.arena.node(inner) else {
-        panic!("a fold, got {}", f.arena.display(inner));
+    let (ExprData::Reduce(header), &[body, ref values @ ..]) = (*inner, &*inner.kids()) else {
+        panic!("a fold, got {}", f.arena.display(f.arena.id_of(inner)));
     };
-    assert_eq!(hi, Bound::Value(f.bound), "the bound is the same node");
-    assert_ne!(body, f.body, "the body read Y");
+    let (_, hi) = header.attach(values.iter().copied());
+    assert_eq!(
+        hi,
+        Bound::Value(f.arena.at(f.bound)),
+        "the bound is the same node"
+    );
+    assert_ne!(body, f.arena.at(f.body), "the body read Y");
     assert!(!f.arena.has_var(c));
 }
 
@@ -163,18 +171,18 @@ fn substituting_a_coordinate_leaves_a_bound_alone() {
 fn a_value_bounded_kernel_has_a_key() {
     let (one, other) = (fixture_counting(2.0), fixture_counting(9.0));
     let (shape_one, shape_other) = (
-        canonical(&one.arena, one.outer),
-        canonical(&other.arena, other.outer),
+        one.arena.term(one.outer).canonical(),
+        other.arena.term(other.outer).canonical(),
     );
     assert_eq!(shape_one.key, shape_other.key);
     assert_ne!(shape_one.uniforms, shape_other.uniforms);
     assert_ne!(
-        KernelKey::of(&one.arena, one.outer),
-        KernelKey::of(&other.arena, other.outer)
+        one.arena.term(one.outer).key(),
+        other.arena.term(other.outer).key()
     );
     assert_eq!(
-        KernelKey::of(&one.arena, one.outer),
-        KernelKey::of(&one.arena, one.outer),
+        one.arena.term(one.outer).key(),
+        one.arena.term(one.outer).key(),
         "and a key is a function of its kernel"
     );
 }
@@ -195,12 +203,12 @@ fn a_bound_reading_a_free_binder_makes_the_term_open() {
 #[test]
 fn variance_follows_l4_at_the_public_api() {
     let f = fixture();
-    let v = compute_arena_variance(&f.arena);
+    let v = pixelflow_ir::variance::table(f.arena.dag());
     assert_eq!(
-        v[f.inner.0 as usize],
+        v[f.arena.at(f.inner)],
         Variance::Y.union(Variance::from_var(binder(1).var()))
     );
-    assert_eq!(v[f.outer.0 as usize], Variance::Y);
+    assert_eq!(v[f.arena.at(f.outer)], Variance::Y);
 }
 
 /// A constant that names a count is the fold's data however the caller spelled
@@ -216,7 +224,7 @@ fn a_constant_bound_is_read_where_it_is_pushed() {
     let half = a.push_lit(Lit::Real(0.5));
     let kept = a.push_reduce(sum(0), Bound::Lit(0), Bound::Value(half), body);
     assert_ne!(kept, by_literal);
-    assert_eq!(a.known_range(kept), None);
+    assert_eq!(a.at(kept).known_range(), None);
 }
 
 /// `over_values` is the user's door to a value bound: a uniform count is one
@@ -261,13 +269,11 @@ fn legalize_guards_what_over_values_built() {
         .iter()
         .copied()
         .filter(|id| {
-            matches!(
-                legalized.node(*id),
-                ExprNode::Reduce {
-                    hi: Bound::Value(_),
-                    ..
-                }
-            )
+            let n = legalized.at(*id);
+            let ExprData::Reduce(header) = *n else {
+                return false;
+            };
+            matches!(header.hi(), Bound::Value(_))
         })
         .collect();
     let [fold] = valued[..] else {
@@ -276,29 +282,36 @@ fn legalize_guards_what_over_values_built() {
     let readers: Vec<ExprId> = reachable
         .iter()
         .copied()
-        .filter(|id| legalized.children(*id).any(|child| child == fold))
+        .filter(|id| {
+            legalized
+                .at(*id)
+                .children()
+                .any(|child| legalized.id_of(child) == fold)
+        })
         .collect();
     let [reader] = readers[..] else {
         panic!("the fold has one reader, got {readers:?}");
     };
-    let ExprNode::Ternary(OpKind::If, _, arm, _) = legalized.node(reader) else {
+    let guard = legalized.at(reader);
+    let (ExprData::Op(OpKind::If), &[_, arm, _]) = (*guard, &*guard.kids()) else {
         panic!("read by {}", legalized.display(reader));
     };
     assert_eq!(
-        arm, fold,
+        arm,
+        legalized.at(fold),
         "as the true arm of the guard around the range test"
     );
 }
 
 /// The nodes reachable from `root`.
 fn reachable(arena: &ExprArena, root: ExprId) -> Vec<ExprId> {
-    let mut seen = vec![false; arena.len()];
-    let mut stack = vec![root];
+    let mut seen = arena.dag().side_table(false);
+    let mut stack = vec![arena.at(root)];
     let mut order = Vec::new();
-    while let Some(id) = stack.pop() {
-        if !std::mem::replace(&mut seen[id.0 as usize], true) {
-            order.push(id);
-            stack.extend(arena.children(id));
+    while let Some(n) = stack.pop() {
+        if !std::mem::replace(&mut seen[n], true) {
+            order.push(arena.id_of(n));
+            stack.extend(n.children());
         }
     }
     order

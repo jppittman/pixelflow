@@ -15,18 +15,27 @@ enum Step {
     MulAdd(usize, usize, usize),
 }
 
+/// A frame-wide node, read once per bind: its payload over the positions of
+/// its operands.
+#[derive(Clone, Copy)]
+enum Fixed {
+    Const(Lit),
+    Uniform(usize),
+    Unary(OpKind, usize),
+    Binary(OpKind, usize, usize),
+    Ternary(OpKind, usize, usize, usize),
+    /// A node `bind` has no value for.
+    Opaque,
+}
+
 #[derive(Default)]
 pub(crate) struct Window {
-    fixed: Vec<(usize, ExprNode)>,
+    fixed: Vec<(usize, Fixed)>,
     moving: Vec<(usize, Step)>,
     slots: Vec<usize>,
     nodes: usize,
     tests: Vec<(usize, Interval)>,
     reads: Vec<[usize; 2]>,
-}
-
-fn index(id: ExprId) -> usize {
-    id.0 as usize
 }
 
 fn point(x: f32) -> Option<Interval> {
@@ -67,13 +76,13 @@ impl Window {
             let mut fragment = ExprArena::new();
             let root = fragment.splice(src, id);
             let root = pixelflow_ir::passes::expand_transcendentals(&mut fragment, root);
-            index(a.splice(&fragment, root))
+            a.splice(&fragment, root)
         };
-        let reads: Vec<_> = reads.map(|p| p.map(&mut lower)).collect();
+        let reads: Vec<[ExprId; 2]> = reads.map(|p| p.map(&mut lower)).collect();
         if reads.is_empty() {
             return Self::default();
         }
-        let tests = bounds
+        let tests: Vec<(ExprId, Interval)> = bounds
             .iter()
             .map(|(&id, &limit)| {
                 (
@@ -82,9 +91,22 @@ impl Window {
                 )
             })
             .collect();
+        // A node's place in the walk below, which the value and range tables
+        // are indexed by.
+        let mut position = a.dag().side_table(0_usize);
+        for (i, n) in a.dag().iter().enumerate() {
+            position[n] = i;
+        }
+        let index = |n: Node<'_, ExprData>| position[n];
         let mut w = Self {
-            reads,
-            tests,
+            reads: reads
+                .into_iter()
+                .map(|p| p.map(|id| index(a.at(id))))
+                .collect(),
+            tests: tests
+                .into_iter()
+                .map(|(id, crop)| (index(a.at(id)), crop))
+                .collect(),
             nodes: a.len(),
             ..Self::default()
         };
@@ -95,31 +117,41 @@ impl Window {
             w.slots.push(slot);
         }
         let deps = variance::table(a.dag());
-        for (id, n) in a.nodes() {
-            let v = deps[a.at(id)];
+        for n in a.dag().iter() {
+            let v = deps[n];
             if v.depends_on_binder() {
                 return Self::default();
             }
+            let kids = n.kids();
             if !v.depends_on_x() && !v.depends_on_y() {
-                w.fixed.push((index(id), n));
+                let fixed = match (*n, &*kids) {
+                    (ExprData::Const(lit), _) => Fixed::Const(lit),
+                    (ExprData::Uniform(u), _) => Fixed::Uniform(u.0 as usize),
+                    (ExprData::Op(op), &[i]) => Fixed::Unary(op, index(i)),
+                    (ExprData::Op(op), &[l, r]) => Fixed::Binary(op, index(l), index(r)),
+                    (ExprData::Op(op), &[x, y, z]) => {
+                        Fixed::Ternary(op, index(x), index(y), index(z))
+                    }
+                    _ => Fixed::Opaque,
+                };
+                w.fixed.push((index(n), fixed));
                 continue;
             }
-            let step = match n {
-                ExprNode::Var(0) => Step::X,
-                ExprNode::Var(1) => Step::Y,
-                ExprNode::Ternary(OpKind::MulAdd, l, r, c) => {
+            let step = match (*n, &*kids) {
+                (ExprData::Var(0), _) => Step::X,
+                (ExprData::Var(1), _) => Step::Y,
+                (ExprData::Op(OpKind::MulAdd), &[l, r, c]) => {
                     Step::MulAdd(index(l), index(r), index(c))
                 }
-                ExprNode::Unary(OpKind::Neg, i) => Step::Neg(index(i)),
-                ExprNode::Unary(OpKind::Floor, i) => Step::Floor(index(i)),
-                ExprNode::Binary(
-                    op @ (OpKind::Add | OpKind::Sub | OpKind::Mul | OpKind::Div),
-                    l,
-                    r,
+                (ExprData::Op(OpKind::Neg), &[i]) => Step::Neg(index(i)),
+                (ExprData::Op(OpKind::Floor), &[i]) => Step::Floor(index(i)),
+                (
+                    ExprData::Op(op @ (OpKind::Add | OpKind::Sub | OpKind::Mul | OpKind::Div)),
+                    &[l, r],
                 ) => Step::Binary(op, index(l), index(r)),
                 _ => return Self::default(),
             };
-            w.moving.push((index(id), step));
+            w.moving.push((index(n), step));
         }
         w
     }
@@ -166,15 +198,15 @@ struct Evaluation<'a> {
 
 impl Evaluation<'_> {
     fn bind(&mut self, values: &[f32]) -> Option<()> {
-        for &(id, ref n) in &self.plan.fixed {
-            let get = |i: ExprId| self.values[index(i)];
-            let lit = match *n {
-                ExprNode::Const(v) => v,
-                ExprNode::Uniform(u) => Lit::Real(values[self.plan.slots[u.0 as usize]]),
-                ExprNode::Unary(op, i) => op.eval_unary(get(i)?)?,
-                ExprNode::Binary(op, l, r) => op.eval_binary(get(l)?, get(r)?)?,
-                ExprNode::Ternary(op, x, y, z) => op.eval_ternary(get(x)?, get(y)?, get(z)?)?,
-                _ => return None,
+        for &(id, n) in &self.plan.fixed {
+            let get = |i: usize| self.values[i];
+            let lit = match n {
+                Fixed::Const(v) => v,
+                Fixed::Uniform(u) => Lit::Real(values[self.plan.slots[u]]),
+                Fixed::Unary(op, i) => op.eval_unary(get(i)?)?,
+                Fixed::Binary(op, l, r) => op.eval_binary(get(l)?, get(r)?)?,
+                Fixed::Ternary(op, x, y, z) => op.eval_ternary(get(x)?, get(y)?, get(z)?)?,
+                Fixed::Opaque => return None,
             };
             self.values[id] = Some(lit);
             self.ranges[id] = lit.real().and_then(point);
