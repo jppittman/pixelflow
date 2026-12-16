@@ -1,4 +1,4 @@
-export async function webgpu(canvas, args, tables, fail) {
+export async function webgpu(canvas, args, tableBytes, fail) {
     const adapter = await navigator.gpu?.requestAdapter();
     if (!adapter) throw Error("WebGPU adapter unavailable. Try WASM SIMD.");
     const device = await adapter.requestDevice();
@@ -23,12 +23,18 @@ export async function webgpu(canvas, args, tables, fail) {
     context.configure({device,format,usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.COPY_SRC});
     const storage = size => device.createBuffer({size:Math.max(4,size),usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST});
     const params = storage(args.byteLength);
-    const data = storage(tables.byteLength);
-    if (tables.length) device.queue.writeBuffer(data,0,tables);
+    const data = storage(tableBytes);
+    let uploaded=false;
     const group = device.createBindGroup({layout,
         entries:[params,data].map((buffer,binding)=>({binding,resource:{buffer}}))});
     const {width,height} = canvas;
-    return async function draw(readback = false) {
+    return async function draw(readback, tables) {
+        // The first frame loan publishes the completed immutable tables.
+        if (!uploaded) {
+            if (tables.byteLength!==tableBytes) throw Error("Unexpected scene table size");
+            if (tableBytes) device.queue.writeBuffer(data,0,tables.slice());
+            uploaded=true;
+        }
         if (args.length) device.queue.writeBuffer(params,0,args);
         const texture = context.getCurrentTexture();
         const encoder = device.createCommandEncoder();

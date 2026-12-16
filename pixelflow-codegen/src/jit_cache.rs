@@ -42,8 +42,9 @@
 //! shapes are different code, since the shape is what the address arithmetic
 //! was folded against.
 //!
-//! Each key has independent lazy slots for rows and pixel tiles. A scene
-//! can search a frame shape without emitting a row entry for that shape.
+//! Each key has independent lazy slots for source rows, extracted rows and
+//! pixel tiles. A scene can search a frame shape without emitting a row entry
+//! for that shape.
 //! Entries live for the process lifetime.
 
 use std::collections::HashMap;
@@ -73,6 +74,7 @@ impl<T: Clone> Slot<T> {
 
 struct CpuEntry {
     rows: Slot<Arc<CompiledKernel>>,
+    extracted: Slot<Arc<CompiledKernel>>,
     pixels: Slot<Option<Arc<PixelTile>>>,
 }
 static CACHE: OnceLock<Mutex<HashMap<CacheKey, Arc<CpuEntry>>>> = OnceLock::new();
@@ -205,6 +207,29 @@ pub fn compile(kernel: &pixelflow_ir::Kernel, shape: LatticeShape) -> Result<Lin
     rows(lookup(kernel, shape), kernel, shape)
 }
 
+/// Specialize a previously extracted expression without repeating search.
+///
+/// # Errors
+/// Returns the target emitter's error.
+pub fn compile_extracted(kernel: &Kernel, shape: LatticeShape) -> Result<Linked, CompileError> {
+    let Linked {
+        kernel: entry,
+        buffers,
+        uniforms,
+    } = lookup(kernel, shape);
+    let code = entry.extracted.get(|| {
+        let mut arena = ExprArena::new();
+        let root = arena.splice_term(kernel.linked().term());
+        let (arena, root) = arena.relink(root, &buffers, &uniforms);
+        Ok(Arc::new(Cpu.emit(&arena, root, shape)?.code))
+    })?;
+    Ok(Linked {
+        kernel: code,
+        buffers,
+        uniforms,
+    })
+}
+
 fn rows(
     link: Linked<Arc<CpuEntry>>,
     kernel: &Kernel,
@@ -241,6 +266,7 @@ fn lookup(kernel: &Kernel, shape: LatticeShape) -> Linked<Arc<CpuEntry>> {
         .or_insert_with(|| {
             Arc::new(CpuEntry {
                 rows: Slot(Mutex::new(None)),
+                extracted: Slot(Mutex::new(None)),
                 pixels: Slot(Mutex::new(None)),
             })
         })
@@ -290,23 +316,63 @@ fn pixel_tile_for(
     shape: LatticeShape,
 ) -> Result<Option<Arc<PixelTile>>, CompileError> {
     link.kernel.pixels.get(|| {
-        Cpu.schedule(kernel, shape, &link.buffers, &link.uniforms)?
-            .map(|p| -> Result<_, CompileError> {
-                let mut extent = p.tile;
-                // A vertical strip has no Y quotient. Split it into independent
-                // bands so the full height never becomes one worker's ticket.
-                if !p.axes.contains(&1) {
-                    extent[1] = extent[1].min(DEFAULT_BAND_ROWS);
-                }
-                let code = Cpu.emit(&p.arena, p.root, LatticeShape::new(extent))?.code;
-                Ok(Arc::new(PixelTile {
-                    code,
-                    extent: extent.map(|n| n as usize),
-                    axes: p.axes,
-                }))
-            })
+        extract_tile(kernel, shape)?
+            .map(|tile| tile.emit().map(Arc::new))
             .transpose()
     })
+}
+
+/// A tile selected at the full image extent, before target code emission.
+pub struct TileShader {
+    pub arena: ExprArena,
+    pub root: ExprId,
+    pub extent: [u32; 2],
+    pub axes: Vec<usize>,
+}
+impl TileShader {
+    /// Compile the already selected traversal with its private uniform prefix.
+    pub fn emit(&self) -> Result<PixelTile, CompileError> {
+        let code = Cpu
+            .emit(&self.arena, self.root, LatticeShape::new(self.extent))?
+            .code;
+        Ok(PixelTile {
+            code,
+            extent: self.extent.map(|n| n as usize),
+            axes: self.axes.clone(),
+        })
+    }
+}
+
+/// Select a tile once, using the same slot order as ordinary row code.
+pub fn extract_tile(
+    kernel: &Kernel,
+    shape: LatticeShape,
+) -> Result<Option<TileShader>, CompileError> {
+    let link = &kernel.link_signature().expanded;
+    Ok(Cpu
+        .schedule(kernel, shape, &link.buffers, &link.uniforms)?
+        .map(|p| {
+            let mut extent = p.tile;
+            // A vertical strip has no Y quotient. Split it into worker claims.
+            if !p.axes.contains(&1) {
+                extent[1] = extent[1].min(DEFAULT_BAND_ROWS);
+            }
+            TileShader {
+                arena: p.arena,
+                root: p.root,
+                extent,
+                axes: p.axes,
+            }
+        }))
+}
+
+/// Emit an extracted row expression in an already linked slot order.
+pub fn emit_rows(
+    arena: &ExprArena,
+    root: ExprId,
+    shape: LatticeShape,
+) -> Result<Arc<CompiledKernel>, CompileError> {
+    Ok(Arc::new(Cpu.emit(arena, root, shape)?.code))
 }
 
 /// Default CPU claim height for an unconstrained row traversal.
@@ -397,6 +463,17 @@ mod tests {
         let s = a.push_binary(OpKind::Add, x2, y2);
         let root = a.push_unary(OpKind::Sqrt, s);
         Kernel::from_parts(a, root)
+    }
+
+    #[test]
+    fn extracted_rows_are_reused_independently_of_source_rows() {
+        let field = circle_arena();
+        let extracted = || compile_extracted(&field, TEST_SHAPE).unwrap().kernel;
+        let first = extracted();
+        let source = kernel_of(&field);
+        assert!(!Arc::ptr_eq(&first, &source));
+        assert!(Arc::ptr_eq(&first, &extracted()));
+        assert!(Arc::ptr_eq(&source, &kernel_of(&field)));
     }
 
     #[test]

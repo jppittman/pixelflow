@@ -453,7 +453,7 @@ pub(super) trait X86: Sized + 'static {
     }
 
     /// [`IsaBackend::lane`].
-    fn lane(b: &mut Builder<Self>, op: LaneOp<Self>) -> Result<Self::Held, CompileError>;
+    fn lane(b: &mut Builder<Self>, op: LaneOp<Self::Held>) -> Result<Self::Held, CompileError>;
     /// [`IsaBackend::lane_name`].
     fn lane_name(lane: Self::Held) -> ValueName;
     /// [`IsaBackend::param_lane`].
@@ -504,7 +504,7 @@ impl<B: X86> IsaBackend for B {
     );
     const POOL_REACH: u64 = i32::MAX as u64 / 4;
 
-    fn lane(b: &mut Builder<Self>, op: LaneOp<Self>) -> Result<B::Held, CompileError> {
+    fn lane(b: &mut Builder<Self>, op: LaneOp<B::Held>) -> Result<B::Held, CompileError> {
         B::lane(b, op)
     }
 
