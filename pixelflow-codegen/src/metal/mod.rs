@@ -572,73 +572,11 @@ pub fn compare_pixels(name: &str, kernel: &Kernel, shape: LatticeShape) -> Resul
     Ok(())
 }
 
-#[cfg(test)]
-mod guard_tests {
-    use super::*;
-    use pixelflow_ir::OpKind as Op;
-
-    fn source(arena: &ExprArena, root: ExprId) -> String {
+#[test]
+fn metal_guard_placement() {
+    crate::guard_tests::check(|arena, root| {
         sample(arena, root, Msl { arena, axes: &[] }, Sort::Real)
             .unwrap()
             .body
-    }
-
-    #[test]
-    fn matching_siblings_reuse_a_guarded_input_without_speculation() {
-        let mut a = ExprArena::new();
-        let x = a.push_var(0);
-        let y = a.push_var(1);
-        let mask = a.push_binary(Op::Gt, x, y);
-        let v = a.push_unary(Op::Sqrt, x);
-        let w = a.push_binary(Op::Mul, v, y);
-        let first = a.push_ternary(Op::If, mask, v, y);
-        let second = a.push_ternary(Op::If, mask, w, x);
-        let sum = a.push_binary(Op::Add, first, second);
-        let code = source(&a, sum);
-        assert_eq!(code.matches("sqrt(").count(), 1, "{code}");
-        assert!(
-            code.find("if (").unwrap() < code.find("sqrt(").unwrap(),
-            "{code}"
-        );
-    }
-
-    #[test]
-    fn common_strict_work_stays_under_the_outer_guard() {
-        let mut a = ExprArena::new();
-        let x = a.push_var(0);
-        let y = a.push_var(1);
-        let outer = a.push_binary(Op::Gt, x, y);
-        let inner = a.push_binary(Op::Lt, x, y);
-        let v = a.push_unary(Op::Sqrt, x);
-        let w = a.push_binary(Op::Mul, v, y);
-        let blend = a.push_ternary(Op::If, inner, w, v);
-        let root = a.push_ternary(Op::If, outer, blend, y);
-        let code = source(&a, root);
-        let branches: Vec<_> = code.match_indices("if (").map(|(i, _)| i).collect();
-        assert_eq!(branches.len(), 2, "{code}");
-        assert_eq!(code.matches("sqrt(").count(), 1, "{code}");
-        assert!(
-            (branches[0]..branches[1]).contains(&code.find("sqrt(").unwrap()),
-            "{code}"
-        );
-    }
-
-    #[test]
-    fn opposite_arms_require_the_value_in_the_parent() {
-        let mut a = ExprArena::new();
-        let x = a.push_var(0);
-        let y = a.push_var(1);
-        let mask = a.push_binary(Op::Gt, x, y);
-        let v = a.push_unary(Op::Sqrt, x);
-        let w = a.push_binary(Op::Mul, v, y);
-        let left = a.push_ternary(Op::If, mask, w, y);
-        let right = a.push_ternary(Op::If, mask, x, v);
-        let sum = a.push_binary(Op::Add, left, right);
-        let code = source(&a, sum);
-        assert_eq!(code.matches("sqrt(").count(), 1, "{code}");
-        assert!(
-            code.find("sqrt(").unwrap() < code.find("if (").unwrap(),
-            "{code}"
-        );
-    }
+    });
 }
