@@ -122,12 +122,16 @@ impl Pass for AttachProduct {
                 ScheduledOp::Broadcast(..) => d.variance.is_invariant_in(binder.var()),
                 _ => true,
             }) && inner.analysis.arms.iter().all(|arm| {
-                inner
+                let invariant = |mask| inner
                     .schedule
                     .iter()
                     .chain(&col.schedule)
-                    .find(|d| d.value == arm.mask)
-                    .is_none_or(|d| d.variance.is_invariant_in(binder.var()))
+                    .find(|d| d.value == mask)
+                    .is_none_or(|d| d.variance.is_invariant_in(binder.var()));
+                match &arm.guard {
+                    crate::program::Guard::Edge(mask, _) => invariant(*mask),
+                    crate::program::Guard::Any(paths) => paths.keys().copied().all(invariant),
+                }
             })
         });
         Ok(scoped)
@@ -556,8 +560,27 @@ pub(crate) mod tests {
         let before = a.push_binary(OpKind::Lt, x, low);
         let inside = a.push_binary(OpKind::Lt, x, high);
         let guarded = a.push_ternary(OpKind::If, inside, root, high);
-        let root = a.push_ternary(OpKind::If, before, low, guarded);
-        let kernel = Kernel::from_parts(a, root);
+        let nested = a.push_ternary(OpKind::If, before, low, guarded);
+        check_product(Kernel::from_parts(a.clone(), nested));
+
+        // The fold is needed on either outer interval. Adjacent vectors
+        // can disagree about which interval, or whether either is active.
+        let left = a.push_ternary(OpKind::If, before, root, low);
+        let right = a.push_ternary(OpKind::If, inside, high, root);
+        let siblings = a.push_binary(OpKind::Add, left, right);
+        let scoped = schedule(LatticeShape::new([64, 3]), 4)
+            .run(a.term(siblings))
+            .unwrap();
+        assert!(scoped.folds.iter().any(|f| {
+            f.analysis
+                .arms
+                .iter()
+                .any(|arm| matches!(arm.guard, crate::program::Guard::Any(_)))
+        }));
+        check_product(Kernel::from_parts(a, siblings));
+    }
+
+    fn check_product(kernel: pixelflow_ir::Kernel) {
         let shape = LatticeShape::new([64, 3]);
         let selected = pixelflow_search::runtime::optimize_columns(
             kernel.term(),
