@@ -16,12 +16,9 @@
 //! what it reads at its `Reduce` ([`FoldReads`]), so a value only the loops in
 //! one arm read is that arm's, and a batch that skips them skips it too.
 //!
-//! That is the whole relation. It is computed in one reverse pass over the
-//! schedule: every reader of a value comes after it, so by the time the pass
-//! reaches a value every region that reads it is known.
-//!
-//! One pass, O(reads × log depth + selects × log regions). Skip pointers
-//! bound the cost of ancestor queries on deep `else if` ladders.
+//! One reverse pass finds these regions. Skip pointers bound the cost of
+//! ancestor queries on deep ladders. Within a region, [demand](super::demand)
+//! then guards work shared by distinct siblings if their masks are available.
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -109,6 +106,7 @@ pub(super) fn reads<'a>(folds: &'a FoldReads, def: &'a Def) -> impl Iterator<Ite
 
 /// Ownership of one scope's schedule.
 pub(crate) struct Ownership {
+    pub(super) unions: super::demand::Unions,
     /// The region each schedule position belongs to.
     region_of: Vec<Region>,
     /// The regions, nested as the `If`s are.
@@ -149,6 +147,7 @@ impl Ownership {
     pub(super) fn of(schedule: &[Def], folds: &FoldReads) -> Self {
         let positions = Positions::of(schedule);
         let mut me = Self {
+            unions: Default::default(),
             region_of: alloc::vec![Region::SCOPE; schedule.len()],
             regions: 0,
             arms: Vec::new(),
@@ -204,6 +203,7 @@ impl Ownership {
 
         me.regions = guards.len();
         me.arms.reverse();
+        me.unions = super::demand::Unions::of(schedule, folds, &positions, &me);
         me
     }
 
