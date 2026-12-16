@@ -6,12 +6,16 @@ use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use std::ffi::{c_char, c_int};
 
+/// `POSIX_SPAWN_SETSID`: the libc crate doesn't expose it for Apple targets.
+/// Value from macOS `<spawn.h>` (available since 10.13).
+pub(crate) const SETSID: c_int = 0x0400;
+
 /// Spawn flag that leaves the child stopped before its first instruction, with
 /// its file actions already applied, until [`release`].
 ///
 /// macOS needs the hold: the last close of a PTY's slave side discards output
 /// the master has not read, so the child must not be able to exit while the
-/// parent still holds a slave fd (see `HeldChild` in `pty.rs`).
+/// parent still holds a slave fd (see `held_child.rs`).
 pub(crate) const START_HELD: c_int = libc::POSIX_SPAWN_START_SUSPENDED;
 
 /// Lets a child spawned with [`START_HELD`] run.

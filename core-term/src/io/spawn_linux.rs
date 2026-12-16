@@ -5,9 +5,12 @@
 use nix::unistd::Pid;
 use std::ffi::{c_char, c_int};
 
+/// `POSIX_SPAWN_SETSID`.
+pub(crate) const SETSID: c_int = libc::POSIX_SPAWN_SETSID;
+
 /// No hold on Linux, and none needed: a slave's output is queued on the
 /// master's side as it is written, and stays readable there after every slave
-/// fd has closed, whichever process closes last (see `HeldChild` in `pty.rs`).
+/// fd has closed, whichever process closes last (see `held_child.rs`).
 pub(crate) const START_HELD: c_int = 0;
 
 /// A child spawned with [`START_HELD`] is already running.
