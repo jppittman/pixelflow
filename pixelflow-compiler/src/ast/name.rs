@@ -82,7 +82,7 @@ pub(crate) enum Method {
     /// `.clone()`: the identity. An arena expression is a value, so a copy of
     /// one is itself.
     Clone,
-    /// Observe an `f32` or `bool` field at two other coordinates.
+    /// Observe a field or a whole record at two other coordinates.
     At,
     /// A primitive: one [`OpKind`], at the arity `OpKind::from_method_call`
     /// admits it.
