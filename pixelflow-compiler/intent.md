@@ -32,7 +32,7 @@ is the `# Contract` of its `mod.rs`, which re-exports exactly:
 - `src/ast/mod.rs`, the vocabulary: `PLAN`; `KernelDef`, `ClosureEntry`, `Callable`,
   `RecordId`, `RecordItem`, `RecordField`, `ConstItem`, `FnItem`, `Role`, `Param`;
   `FunctionType`, `bare_name`, `is_f32`; `Name`, `same_name`, `Method`,
-  `LibraryMethod`, `Projection`; `Scopes`; `Expr`, `FieldExpr`, `LiteralExpr`, `Literal`,
+  `LibraryMethod`, `Projection`; `Scopes`; `Expr`, `RecordExpr`, `FieldExpr`, `LiteralExpr`, `Literal`,
   `BinaryOp`, `BinaryExpr`, `UnaryOp`, `UnaryExpr`, `MethodCallExpr`, `ProjectExpr`,
   `CallExpr`, `Arity`, `arity_mismatch`, `IfExpr`, `FoldExpr`, `RangeExpr`, `Reduction`,
   `CastExpr`, `Stmt`, `LetStmt`, `BlockExpr`.

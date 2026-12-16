@@ -43,6 +43,9 @@ pub(crate) enum Expr {
     /// A conversion: `i as f32`.
     Cast(CastExpr),
 
+    /// A record constructed from expressions in source order.
+    Record(RecordExpr),
+
     /// A record's field: `p.x0`.
     Field(FieldExpr),
 
@@ -68,6 +71,7 @@ impl Expr {
             Expr::If(e) => e.span,
             Expr::Fold(e) => e.span,
             Expr::Cast(e) => e.span,
+            Expr::Record(e) => e.name.span(),
             Expr::Field(e) => e.member.span(),
             Expr::Block(e) => e.span,
             Expr::Paren(inner) => inner.span(),
@@ -75,9 +79,7 @@ impl Expr {
     }
 
     /// The name this expression is, through any parentheses, or `None` if
-    /// it is not a name. A `usize` and a record are both written only by
-    /// name: nothing in a body computes a count (plan §1.6) or builds a
-    /// record (Phase D, D7).
+    /// it is not a name.
     pub(crate) fn named(&self) -> Option<&Ident> {
         match self {
             Expr::Paren(inner) => inner.named(),
@@ -87,9 +89,14 @@ impl Expr {
     }
 }
 
-/// `base.member`: one field of a record. The base is a record by name — a
-/// parameter or a `let` alias of one — which `sema` checks, with the
-/// member one of the record's fields.
+/// A flat record literal. Semantic analysis checks each initializer.
+#[derive(Debug, Clone)]
+pub(crate) struct RecordExpr {
+    pub(crate) name: Ident,
+    pub(crate) fields: Vec<(Ident, Expr)>,
+}
+
+/// `base.member` projects a named field from a record expression.
 #[derive(Debug, Clone)]
 pub(crate) struct FieldExpr {
     pub(crate) base: Box<Expr>,

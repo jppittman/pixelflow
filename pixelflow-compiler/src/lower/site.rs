@@ -1,7 +1,7 @@
 //! The site an entry that takes no kernel is lowered at: an [`ExprArena`] at
 //! macro expansion.
 
-use super::walk::lower_entry;
+use super::walk::{Value, lower_entry};
 use super::{FoldBound, Site};
 use crate::ast::{Callable, PLAN};
 use crate::sema::{AnalyzedKernel, Scalar};
@@ -21,7 +21,7 @@ const UNBOUND: f32 = f32::NAN;
 /// An entry lowered at expansion: its arena, root, and declared scalars.
 pub(crate) struct Lowered {
     pub(crate) arena: ExprArena,
-    pub(crate) root: ExprId,
+    pub(crate) root: Value<ExprId>,
     /// The entry's uniform scalars, in the order the arena's uniform table
     /// declares them: the host function's argument each defaults to.
     pub(crate) scalars: Vec<Scalar>,
