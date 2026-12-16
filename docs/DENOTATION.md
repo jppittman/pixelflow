@@ -34,12 +34,22 @@ a value.
 S ::= Real | Int | Mask              base sorts: what one point of the range holds
 D ::= S | D × D | Lattice(w, h)      domains: R² = Real × Real, Z² = Int × Int,
                                      a lattice L is a bounded Z²
-T ::= S | D → T                      a kernel is a value of arrow type
+R ::= S | R × R                      ranges include finite nonempty products
+T ::= R | D → T                      a kernel is a value of arrow type
 ```
 
-- A continuous kernel is `R² → Real`. A **discrete kernel** is `L → Real`.
-  A comparison is `R² → Mask`. `floor` is `Real → Int`. They differ in their
-  domain and in nothing else; there is no subtype relation among them.
+- A continuous real kernel is `R² → Real`. A discrete real kernel is `L → Real`.
+  A comparison is `R² → Mask`. `floor` is `Real → Int`. Their arrow types
+  specify both domain and range. There is no subtype relation among them.
+- **A record names the projections of a product.** For a common domain
+  `D`, `(D → A × B) ≅ (D → A) × (D → B)`. Placing a record precomposes
+  every projection with the same map. Choosing a record uses one mask
+  for all its fields. The first implementation supports flat real records.
+- **An entry call inside a block is substitution.** Calling `slider(g)`
+  binds the argument to `g` and preserves the entry's free `X` and `Y`.
+  The resulting field can be placed. For example, `slider(X).at(Y, X)`
+  supplies `Y` to the parameter as well as to the slider's first axis.
+  Only calling a generated entry from Rust declares its host arguments.
 - **A constant is a kernel.** `5` is `λ_. 5 : D → Real` for every `D`: the
   global element `1 → Real` composed with the unique `D → 1`. There is no
   scalar sort of value; a scalar is a kernel that does not read its argument.
@@ -282,6 +292,11 @@ The law holds without a side condition only because the lattice has no
 origin: with one, `index ∘ collapse = f ∘ shift`, and the lattice stops
 being the representing object. The law is pinned by a test that fails if a
 coordinate is put back on the index.
+
+For every field `p`, `project(p, collapse(f)) = collapse(project(p, f))`
+at the same indices and argument snapshot. A record table can therefore
+share each projected plane and become a record kernel again. The
+[product plan](language/2026-12-15-product-types.md) describes the CPU split.
 
 **Writing is application.** Neither the language nor a backend has a write.
 

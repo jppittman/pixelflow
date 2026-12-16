@@ -64,7 +64,11 @@ impl KernelDef {
     /// it, and lowering and emission lay a record parameter out by it, so no
     /// two stages can disagree about which record a type is.
     pub(crate) fn record_named(&self, ty: &Type) -> Option<RecordId> {
-        let name = bare_name(ty)?;
+        self.record_id(bare_name(ty)?)
+    }
+
+    /// Resolve a name in either a type or a record literal.
+    pub(crate) fn record_id(&self, name: &Ident) -> Option<RecordId> {
         self.records()
             .iter()
             .position(|record| same_name(&record.name, name))
@@ -152,6 +156,13 @@ pub(crate) struct RecordItem {
     pub(crate) fields: Vec<RecordField>,
 }
 
+impl RecordItem {
+    /// A field has the same position in a parameter, literal and projection.
+    pub(crate) fn field_index(&self, name: &Ident) -> Option<usize> {
+        self.fields.iter().position(|f| same_name(&f.name, name))
+    }
+}
+
 /// One named field of a record. `sema` requires its type to be `f32`.
 #[derive(Debug, Clone)]
 pub(crate) struct RecordField {
@@ -232,11 +243,11 @@ impl FnItem {
     /// its program declares the kernel's uniforms after its own, and the
     /// record could rebind only a program whose argument declares none.
     /// Binding a composed program is O3 of the plan.
-    pub(crate) fn has_args_record(&self) -> bool {
+    pub(crate) fn has_args_record(&self, def: &KernelDef) -> bool {
         !self.params.is_empty()
             && !self.takes_a_kernel()
             && !self.returns_word()
-            && self.field_result().is_none()
+            && self.field_result(def).is_none()
     }
 
     /// Word entries compose fields in the host through their generated .at method.
@@ -246,7 +257,10 @@ impl FnItem {
 
     /// A named, library-defined field in an item signature. The library
     /// supplies literal interpretation and whole-value selection.
-    pub(crate) fn field_result(&self) -> Option<&Ident> {
+    pub(crate) fn field_result(&self, def: &KernelDef) -> Option<&Ident> {
+        if def.record_named(&self.ret).is_some() {
+            return None;
+        }
         super::bare_name(&self.ret).filter(|name| name.to_string().starts_with(char::is_uppercase))
     }
 
