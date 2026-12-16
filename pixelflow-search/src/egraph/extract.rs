@@ -1384,14 +1384,10 @@ impl ClaimAudit {
 }
 
 impl ExtractedDAG {
-    pub(crate) fn materialize(&self, graph: &FrozenGraph) -> (ExprArena, ExprId) {
-        self.selection.to_arena(graph)
-    }
-
-    /// Materialise the term as an arena, in `egraph`, the graph it was
+    /// Materialise the term as an arena, in `graph`, the graph it was
     /// extracted from.
-    pub(crate) fn to_arena(&self, egraph: &EGraph) -> (ExprArena, ExprId) {
-        self.selection.to_arena(egraph.as_frozen())
+    pub(crate) fn to_arena(&self, graph: &FrozenGraph) -> (ExprArena, ExprId) {
+        self.selection.to_arena(graph)
     }
 
     /// The two reported costs as the pair they are.
@@ -1477,7 +1473,7 @@ pub fn extract<C: CostFunction>(
     costs: &C,
 ) -> (pixelflow_ir::ExprArena, pixelflow_ir::ExprId, usize) {
     let dag = extract_dag(egraph, root, costs);
-    let (arena, arena_root) = dag.to_arena(egraph);
+    let (arena, arena_root) = dag.to_arena(egraph.as_frozen());
     (arena, arena_root, dag.total_cost)
 }
 
@@ -3759,7 +3755,7 @@ mod tests {
         let costs = CostModel::default();
         let dag = extract_dag(&egraph, x, &costs);
         let cost = dag.total_cost;
-        let (arena, root) = dag.to_arena(&egraph);
+        let (arena, root) = dag.to_arena(egraph.as_frozen());
 
         assert_eq!(arena.len(), 1);
         assert_eq!(root.0, 0);
@@ -3775,7 +3771,7 @@ mod tests {
 
         let costs = CostModel::default();
         let dag = extract_dag(&egraph, sum, &costs);
-        let (arena, root) = dag.to_arena(&egraph);
+        let (arena, root) = dag.to_arena(egraph.as_frozen());
 
         assert_eq!(arena.len(), 3); // Add + X + Y
         assert_eq!(root.0, 2);
@@ -3808,7 +3804,7 @@ mod tests {
 
         let dag = extract_dag(&egraph, egraph.find(x_plus_x), &costs);
         let cost = dag.total_cost;
-        let (arena, root) = dag.to_arena(&egraph);
+        let (arena, root) = dag.to_arena(egraph.as_frozen());
 
         // Cheapest form is `x + x`: Add(4) + Var(0) + Var(0) = 4.
         assert_eq!(cost, costs.cost(pixelflow_ir::OpKind::Add));
@@ -4036,7 +4032,7 @@ mod tests {
         assert_eq!(dag.choices[egraph.find(merged).index()], Some(var_idx));
         assert_eq!(dag.total_cost, VAR_ABOVE_TWO_NEGS);
         assert_eq!(dag.dag_cost, VAR_ABOVE_TWO_NEGS);
-        let (arena, root) = dag.to_arena(&egraph);
+        let (arena, root) = dag.to_arena(egraph.as_frozen());
         assert!(matches!(
             arena.node(root),
             pixelflow_ir::arena::ExprNode::Var(_)
@@ -4073,7 +4069,7 @@ mod tests {
                 "distinct classes of the term"
             );
             assert_eq!(
-                dag.to_arena(&egraph).0.len(),
+                dag.to_arena(egraph.as_frozen()).0.len(),
                 distinct,
                 "one node per class"
             );
@@ -4415,7 +4411,7 @@ mod tests {
         let extraction = Extraction::from_backfill(&egraph, add, choices);
         let (arena, root_id) = extraction.to_selection().to_arena(egraph.as_frozen());
         let dag = extract_dag(&egraph, add, &CostModel::default());
-        let (extracted_arena, extracted_root) = dag.to_arena(&egraph);
+        let (extracted_arena, extracted_root) = dag.to_arena(egraph.as_frozen());
         assert_eq!(arena.len(), extracted_arena.len());
         assert_eq!(root_id, extracted_root);
     }
@@ -4572,7 +4568,7 @@ mod tests {
         let costs = CostModel::latency_prior();
         let dag = extract_dag(&egraph, root, &costs);
 
-        let (arena, arena_root) = dag.to_arena(&egraph);
+        let (arena, arena_root) = dag.to_arena(egraph.as_frozen());
 
         assert_eq!(
             dag.dag_cost,
@@ -4704,7 +4700,7 @@ mod tests {
         );
 
         // The whole term still materializes.
-        let (arena, arena_root) = dag.to_arena(&egraph);
+        let (arena, arena_root) = dag.to_arena(egraph.as_frozen());
         assert!(matches!(
             arena.node(arena_root),
             pixelflow_ir::arena::ExprNode::Unary(pixelflow_ir::OpKind::Sin, _)

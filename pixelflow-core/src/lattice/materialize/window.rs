@@ -20,8 +20,7 @@ pub(crate) struct Window {
     fixed: Vec<(usize, ExprNode)>,
     moving: Vec<(usize, Step)>,
     slots: Vec<usize>,
-    values: Vec<Option<Lit>>,
-    ranges: Vec<Option<Interval>>,
+    nodes: usize,
     tests: Vec<(usize, Interval)>,
     reads: Vec<[usize; 2]>,
 }
@@ -86,8 +85,7 @@ impl Window {
         let mut w = Self {
             reads,
             tests,
-            values: vec![None; a.len()],
-            ranges: vec![None; a.len()],
+            nodes: a.len(),
             ..Self::default()
         };
         for u in a.uniforms() {
@@ -126,12 +124,53 @@ impl Window {
         w
     }
 
+    pub(crate) fn visit(
+        &self,
+        region: crate::PlaneRegion,
+        values: &[f32],
+        extent: [usize; 2],
+        mut request: impl FnMut(IndexRange),
+    ) {
+        // A worker owns its interval scratch for this walk. As with unknown
+        // projections, over-budget projections demand the complete plane.
+        match self.nodes {
+            1..=128 => self.evaluate::<128>(region, values, extent, request),
+            129..=512 => self.evaluate::<512>(region, values, extent, request),
+            513..=2048 => self.evaluate::<2048>(region, values, extent, request),
+            _ => request(IndexRange::new(0, 0, extent[0], extent[1])),
+        }
+    }
+
+    #[inline(never)]
+    fn evaluate<const N: usize>(
+        &self,
+        region: crate::PlaneRegion,
+        values: &[f32],
+        extent: [usize; 2],
+        request: impl FnMut(IndexRange),
+    ) {
+        Evaluation {
+            plan: self,
+            values: &mut [None; N][..self.nodes],
+            ranges: &mut [None; N][..self.nodes],
+        }
+        .visit(region, values, extent, request);
+    }
+}
+
+struct Evaluation<'a> {
+    plan: &'a Window,
+    values: &'a mut [Option<Lit>],
+    ranges: &'a mut [Option<Interval>],
+}
+
+impl Evaluation<'_> {
     fn bind(&mut self, values: &[f32]) -> Option<()> {
-        for &(id, ref n) in &self.fixed {
+        for &(id, ref n) in &self.plan.fixed {
             let get = |i: ExprId| self.values[index(i)];
             let lit = match *n {
                 ExprNode::Const(v) => v,
-                ExprNode::Uniform(u) => Lit::Real(values[self.slots[u.0 as usize]]),
+                ExprNode::Uniform(u) => Lit::Real(values[self.plan.slots[u.0 as usize]]),
                 ExprNode::Unary(op, i) => op.eval_unary(get(i)?)?,
                 ExprNode::Binary(op, l, r) => op.eval_binary(get(l)?, get(r)?)?,
                 ExprNode::Ternary(op, x, y, z) => op.eval_ternary(get(x)?, get(y)?, get(z)?)?,
@@ -144,13 +183,14 @@ impl Window {
     }
 
     fn direct(&self) -> bool {
-        self.moving
+        self.plan
+            .moving
             .iter()
             .all(|(_, s)| matches!(s, Step::X | Step::Y))
     }
 
     fn project(&mut self, axes: [Interval; 2], extent: [usize; 2]) -> Option<Option<IndexRange>> {
-        for &(id, ref step) in &self.moving {
+        for &(id, ref step) in &self.plan.moving {
             let get = |i: usize| self.ranges[i];
             let interval = match *step {
                 Step::X => axes[0],
@@ -169,7 +209,7 @@ impl Window {
         }
         // Allow for contraction and reassociation between interval and JIT code.
         const MARGIN: f32 = 1.;
-        for &(id, crop) in &self.tests {
+        for &(id, crop) in &self.plan.tests {
             let [lo, hi] = self.ranges[id]?.endpoints()?;
             if point(lo - MARGIN)?
                 .hull(point(hi + MARGIN)?)
@@ -182,7 +222,7 @@ impl Window {
         }
         let mut lo = extent;
         let mut hi = [0; 2];
-        for read in &self.reads {
+        for read in &self.plan.reads {
             for axis in 0..2 {
                 let [a, b] = self.ranges[read[axis]]?.endpoints()?;
                 let margin = if self.direct() { 0. } else { MARGIN };
@@ -198,7 +238,7 @@ impl Window {
         )))
     }
 
-    pub(crate) fn visit(
+    fn visit(
         &mut self,
         region: crate::PlaneRegion,
         values: &[f32],
@@ -207,7 +247,7 @@ impl Window {
     ) {
         let origin = region.origin();
         let full = IndexRange::new(0, 0, extent[0], extent[1]);
-        if self.reads.is_empty() || self.bind(values).is_none() {
+        if self.plan.reads.is_empty() || self.bind(values).is_none() {
             return request(full);
         }
         if origin.iter().any(|v| !v.is_finite()) {
@@ -245,7 +285,7 @@ impl Window {
         const BLOCK: usize = 16;
         if (r.width() <= BLOCK && r.rows() <= BLOCK)
             || (rect.width() <= BLOCK && rect.rows() <= BLOCK)
-            || self.tests.is_empty() && self.direct()
+            || self.plan.tests.is_empty() && self.direct()
         {
             return request(rect);
         }

@@ -1,6 +1,6 @@
 //! A fold written in `kernel!` is the fold `Kernel::over` (or, for a bound that
 //! is a value, `Kernel::over_values`) builds: the same
-//! arena, by `pixelflow_ir::key::canonical`, for every monoid
+//! arena, by `Term::canonical`, for every monoid
 //! (docs/language/2026-09-25-the-language-is-kernel.md §1.5; B7's equivalence
 //! gate, in miniature).
 //!
@@ -263,7 +263,7 @@ const FRAME: (usize, usize) = (40, 4);
 
 /// The shape a bake compiles a kernel for: the frame's. `Lattice::bake`
 /// compiles at `LatticeShape::new(extent)` (`Manifold::compile`), and the
-/// JIT cache optimizes with `optimize_runtime_arena` at that shape, the call
+/// JIT cache optimizes with `optimize_runtime` at that shape, the call
 /// the tests below make. `Lattice` exposes neither its extent nor the arena
 /// it compiled, so this restates the one and repeats the other.
 fn frame_shape() -> LatticeShape {

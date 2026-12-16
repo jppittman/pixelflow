@@ -210,7 +210,7 @@ mod tests {
                     shape,
                 },
             );
-            let (a, r) = dag.materialize(problem.egraph());
+            let (a, r) = dag.to_arena(problem.egraph());
             guard(&a, r, depth)
         };
         assert_eq!(choose(1), OpKind::BitOr);
@@ -314,7 +314,7 @@ mod tests {
                     shape: LatticeShape::new([w, 64]),
                 },
             );
-            let (a, r) = dag.materialize(problem.egraph());
+            let (a, r) = dag.to_arena(problem.egraph());
             guard(&a, r, depth)
         };
         assert_eq!(choose(1), OpKind::Lt);

@@ -466,8 +466,18 @@ prices sampled and exact implementations before coordinate substitution.
 
 The [plane cache](../pixelflow-core/src/lattice/manifold/cache.rs) retains
 selected producers. A CPU worker projects its region into each needed plane.
-Unknown footprints require all samples. A read lease keeps published data
-stable during execution. Metal and export capture complete planes up front.
+Workers evaluate footprints in private stack scratch. Unknown footprints
+and projections exceeding 2048 nodes require all samples. Workers can
+compute the same missing tile concurrently. They store identical bits in
+aligned atomic words and publish readiness after the final row. Only the
+first publication increments the resident sample count. An acquire of the
+ready flag or completed count makes the requested samples visible.
+
+The native JIT must preserve aligned word gathers because masked lanes
+can overlap unrelated fills. Producers require deterministic arithmetic
+and a consistent floating-point environment. Plane addresses stay fixed
+until the last reader drops its handle. Metal and export capture complete
+planes up front.
 A closed `Manifold` owns its table directory. Changing tables use shaped
 `DiscreteParam` snapshots. Resize recompiles at the new extent.
 

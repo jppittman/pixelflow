@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use pixelflow_ir::arena::{ExprId, ExprNode, UniformId};
 use pixelflow_ir::fold::{Binder, Bound, BoundEnd, BoundRefusal, KnownRange};
 use pixelflow_ir::kind::OpKind;
-use pixelflow_ir::variance::{Variance, compute_arena_variance};
+use pixelflow_ir::variance::Variance;
 use pixelflow_ir::{Lit, ShiftCount};
 
 use super::lattice::Traversal;
@@ -296,9 +296,9 @@ pub(crate) fn arena_to_schedule(
     // one load broadcast, not a gather. No lane fold (an arena `collapse`
     // never wrapped, the emit tests' raw arenas) means nothing is known to
     // be lane-uniform, and every read stays a gather.
-    let variance = compute_arena_variance(arena);
+    let variance = pixelflow_ir::variance::table(arena.dag());
     let lane_uniform =
-        |idx: ExprId| lane.is_some_and(|lane| variance[idx.0 as usize].is_invariant_in(lane.var()));
+        |idx: ExprId| lane.is_some_and(|lane| variance[arena.at(idx)].is_invariant_in(lane.var()));
 
     // ExprId to ValueId mapping. u64::MAX = unmapped (unreachable).
     let mut id_map = alloc::vec![ValueId(u64::MAX); len];
@@ -468,7 +468,7 @@ pub(crate) fn arena_to_schedule(
             ExprNode::Reduce { fold, lo, hi, body } => {
                 for (end, bound) in [(BoundEnd::Lo, lo), (BoundEnd::Hi, hi)] {
                     let Bound::Value(term) = bound else { continue };
-                    let reads = variance[term.0 as usize];
+                    let reads = variance[arena.at(term)];
                     if let Err(refusal) = fold.admits_bound(end, reads) {
                         panic!("arena_to_schedule: {refusal}");
                     }
@@ -501,7 +501,7 @@ pub(crate) fn arena_to_schedule(
         schedule.push(Def {
             value: vid,
             op: sched_op,
-            variance: variance[idx],
+            variance: variance[arena.at(expr_id)],
         });
     }
     folds.assert_every_fold_was_read();

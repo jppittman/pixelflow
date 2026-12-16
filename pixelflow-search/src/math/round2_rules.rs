@@ -36,8 +36,6 @@
 //! (`N1`..`N28`); the Rust identifiers are descriptive, not `N`-numbered,
 //! matching the rest of this crate's style (`FmaFusion`, not `Rule27`).
 
-use alloc::sync::Arc;
-
 use crate::arena_pat;
 use crate::egraph::{EClassId, EGraph, ENode, Rewrite, RewriteAction, RootShapes, TemplatePattern};
 use core::f32::consts::{LN_2, LOG2_E, LOG10_2};
@@ -73,9 +71,8 @@ fn instantiate_rhs(rule: &dyn Rewrite, bindings: Vec<EClassId>) -> RewriteAction
             rule.name()
         )
     });
-    let (rooted, _) = pixelflow_ir::expr::from_arena(&arena, root);
     RewriteAction::Instantiate {
-        template: TemplatePattern(Arc::new(rooted)),
+        template: TemplatePattern::new(arena, &[root]),
         entry: 0,
         bindings,
     }
@@ -1321,9 +1318,8 @@ impl Rewrite for DivByLiteral {
         // shape, with a representative literal, for the oracle test.
         let mut arena = ExprArena::new();
         let root = arena_pat!(arena, bin OpKind::Mul, (var 0), (cst 1.0 / k));
-        let (rooted, _) = pixelflow_ir::expr::from_arena(&arena, root);
         Some(RewriteAction::Instantiate {
-            template: TemplatePattern(Arc::new(rooted)),
+            template: TemplatePattern::new(arena, &[root]),
             entry: 0,
             bindings: vec![children[0]],
         })
@@ -1469,7 +1465,7 @@ mod tests {
             // absorption reducing the whole expression to a bare Var, whose
             // latency_prior cost is 0), not a failure.
             let dag = extract_dag(&eg, eg.find(root), &costs);
-            let (arena, id) = dag.to_arena(&eg);
+            let (arena, id) = dag.to_arena(eg.as_frozen());
             assert!(
                 !format!("{}", arena.display(id)).is_empty(),
                 "{case_name}: extraction produced an empty expression"

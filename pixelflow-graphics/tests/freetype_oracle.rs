@@ -225,8 +225,7 @@ impl Renderer {
         match self {
             Renderer::Builder => {
                 let glyph = font.glyph_kernel_scaled(ch, size as f32).expect("glyph");
-                // The shipped path: `Manifold::compile` compiles through
-                // `optimize_runtime_arena` and binds the piece table the folds
+                // Manifold::compile runs optimize_runtime and binds the piece table the folds
                 // read, so this asks the JIT the same question a frame does.
                 // `eval_at` takes texel centres directly, which is why the
                 // manifold is compiled at a 1x1 extent rather than the glyph's.

@@ -25,7 +25,7 @@ use crate::arena::{ExprArena, ExprId, ExprNode};
 use crate::kernel::Kernel;
 use crate::key::KernelKey;
 use crate::store::KernelStore;
-use crate::variance::{Variance, compute_arena_variance};
+use crate::variance::{self, Variance};
 
 /// An `Apply` held as a leaf.
 pub struct Lifted {
@@ -70,13 +70,13 @@ fn closed_warp(arena: &ExprArena, cx: ExprId, cy: ExprId) -> Option<(ExprArena, 
     let mut warp = ExprArena::new();
     let wx = warp.splice(arena, cx);
     let wy = warp.splice(arena, cy);
-    let variance = compute_arena_variance(&warp);
+    let variance = variance::table(warp.dag());
     let plain = !warp.names_a_kernel()
         && warp.uniforms().is_empty()
         && warp.buffers().is_empty()
         && [wx, wy].into_iter().all(|w| {
             warp.free_index(w).is_none()
-                && variance[w.0 as usize].without(Variance::COORDS).is_const()
+                && variance[warp.at(w)].without(Variance::COORDS).is_const()
         });
     plain.then_some((warp, wx, wy))
 }
