@@ -370,6 +370,7 @@ pub(crate) enum Scope {
 /// [`Flow`] ([`Layout`]). A stage cannot be handed a nest its predecessor has
 /// not run on.
 pub(crate) struct ScopedSchedule<A> {
+    pub(super) product: Option<pixelflow_search::runtime::ProductFold>,
     /// What runs once per call.
     pub(super) body: ScopeRegion<A>,
     /// The surviving folds, in [`Scope::Fold`] order — every one of them,
@@ -448,7 +449,11 @@ impl<A> ScopedSchedule<A> {
                 analysis,
             })
             .collect();
-        ScopedSchedule { body, folds }
+        ScopedSchedule {
+            body,
+            folds,
+            product: self.product,
+        }
     }
 }
 
