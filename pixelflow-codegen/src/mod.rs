@@ -62,3 +62,6 @@ pub mod web;
 mod wgsl;
 pub use error::CompileError;
 pub use pixelflow_ir::key::fnv1a64;
+
+#[cfg(test)]
+mod guard_tests;

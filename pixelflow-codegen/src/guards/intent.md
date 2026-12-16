@@ -20,12 +20,12 @@ Every region belongs to the instance that created it.
 
 ## Enforced by
 The ancestor tests in `tree.rs` and the sibling, nesting and polarity
-tests in `../program/layout.rs` cover the relation and its CPU consumer.
-The Metal source tests in `../metal/mod.rs` check placement and reuse.
+tests in `../program/layout.rs` cover the relation and its shared consumer.
+The [shader tests](../guard_tests.rs) check placement and reuse in Metal and WGSL.
 
 ## Behind
-Guard paths use schedule value IDs. Structurally different predicates
-need a separate proof of equivalence.
+The shared ownership pass supplies schedule value IDs. It combines sibling
+demands in [demand.rs](../program/demand.rs) after finding their common region.
 
 ## Decided in
 [Denotation §4](../../../docs/DENOTATION.md).

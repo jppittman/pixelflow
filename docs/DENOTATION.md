@@ -221,16 +221,21 @@ If(m, a, b)  =  if any(m)  { a's own block }
 ```
 
 The guards are read at runtime per batch; a mixed batch runs both arms, and
-the select is a bitwise blend. Within one binding scope the CPU identifies
+the select is a bitwise blend. Within one binding scope the shared schedule identifies
 a region by its path of masks and polarities. Sibling selects testing the
 same mask under the same parent share both arm regions. Each value belongs
 to the longest common prefix of its readers' paths. A select emits a block
 only for pending work in its region. Later siblings may reuse those values
 and compute more under the same guard after the first blend. Both arms stay
-live until the select, so `If` is dispatch, not a fold. There is no
-uniform-only path, no blend-only path, no mispredict pricing, no decision
-about whether a block deserves its guard, and nothing estimates how often
-`m` is true.
+live until the select, so `If` is dispatch, not a fold. Every ordinary
+arm with work keeps its guard.
+
+Shared definitions in the common region can have an additional guard.
+If two siblings need a value on masks `m` and `n`, the batch can skip it
+when no lane of `m | n` is set. Selection keeps this extra guard for
+table reads and folds. For pure arithmetic it compares the block's latency
+with mask construction and a branch allowance. This changes only the work
+performed in the common region. The extractor still prices an `If` as follows.
 
 ```
 cost(If(m, a, b)) = cost(m) + (cost(a) + cost(b)) / 2 + cost(select)
