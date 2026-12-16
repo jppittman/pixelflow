@@ -42,7 +42,7 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use serde::Serialize;
 
-use pixelflow_ir::{ExprArena, ExprNode, Lit};
+use pixelflow_ir::{ExprArena, ExprData, Lit};
 use pixelflow_pipeline::training::corpus::read_corpus;
 use pixelflow_search::egraph::{
     APP_CHECKPOINT_GRID, AnytimeCurveOutput, ApplicationId, Budget, CostModel, EClassId, EGraph,
@@ -153,6 +153,11 @@ fn render_chosen(eg: &EGraph, choices: &[Option<usize>], class: EClassId) -> Str
         .nth(idx)
         .expect("a choice indexes its class's e-nodes")
     {
+        n @ (ENode::Extent(_)
+        | ENode::Collect { .. }
+        | ENode::Pair(_)
+        | ENode::At { .. }
+        | ENode::Lift { .. }) => format!("{n:?}"),
         ENode::Var(v) => format!("v{v}"),
         ENode::Const(lit) => format!("{lit}"),
         ENode::Buffer(_) => "buf".to_string(),
@@ -246,9 +251,10 @@ fn origin_label(eg: &EGraph, rules: &RuleSet, tag: ENodeId) -> String {
 }
 
 fn seed_has_const_one(arena: &ExprArena) -> bool {
-    arena.nodes().any(
-        |(_, n)| matches!(n, ExprNode::Const(Lit::Real(v)) if v.to_bits() == 1.0_f32.to_bits()),
-    )
+    arena
+        .dag()
+        .iter()
+        .any(|n| matches!(*n, ExprData::Const(Lit::Real(v)) if v.to_bits() == 1.0_f32.to_bits()))
 }
 
 struct Labels {

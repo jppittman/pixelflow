@@ -15,7 +15,8 @@
 //! (the ℝ answer winning outright) is the planned f64 constant-domain
 //! follow-up; this valve is the soundness floor it builds on.
 
-use pixelflow_ir::arena::{ExprArena, ExprId, ExprNode};
+use pixelflow_ir::ExprData;
+use pixelflow_ir::arena::{ExprArena, ExprId};
 use pixelflow_ir::{Lit, OpKind};
 
 /// A true mask and the NaN that shares its lane are two constants: two
@@ -59,13 +60,13 @@ fn cancel(a: &mut ExprArena) -> ExprId {
     a.push_binary(OpKind::Sub, s, y)
 }
 
-fn opt_root(a: &ExprArena, root: ExprId) -> ExprNode {
+fn opt_root(a: &ExprArena, root: ExprId) -> ExprData {
     let out = pixelflow_search::runtime::optimize_runtime(
         a.term(root),
         pixelflow_ir::LatticeShape::POINT,
     )
     .expect("pure arithmetic must optimize");
-    out.0.node(out.1).clone()
+    *out.0.at(out.1)
 }
 
 /// The collision leaves ONE constant owning the class — whichever prover
@@ -80,7 +81,7 @@ fn cancellation_extracts_one_consistent_constant() {
     let d = cancel(&mut a);
     assert_eq!(
         opt_root(&a, d),
-        ExprNode::Const(Lit::Real(X)),
+        ExprData::Const(Lit::Real(X)),
         "the class must hold exactly one constant (currently the symbolic \
          ℝ answer); two constants tie-breaking arbitrarily is the bug"
     );
@@ -91,7 +92,7 @@ fn cancellation_extracts_one_consistent_constant() {
     let m = a.push_binary(OpKind::Mul, d, c);
     assert_eq!(
         opt_root(&a, m),
-        ExprNode::Const(Lit::Real(128.0)),
+        ExprData::Const(Lit::Real(128.0)),
         "downstream arithmetic must fold from the class's single constant"
     );
 }
@@ -105,8 +106,7 @@ fn refused_union_is_journaled() {
     let d = cancel(&mut a);
     let mut eg = Saturation::over(RuleSet::new(all_rules()));
     let root = pixelflow_search::egraph::insert(
-        &a,
-        d,
+        a.term(d),
         &mut eg,
         pixelflow_search::egraph::Vocabulary::Templates,
     )
@@ -126,13 +126,13 @@ fn exact_and_ordinary_folds_still_fold() {
     let p = a.push_const(3.0);
     let q = a.push_const(2.0);
     let m = a.push_binary(OpKind::Mul, p, q);
-    assert_eq!(opt_root(&a, m), ExprNode::Const(Lit::Real(6.0)));
+    assert_eq!(opt_root(&a, m), ExprData::Const(Lit::Real(6.0)));
 
     let mut a = ExprArena::new();
     let x = a.push_const(X);
     let c = a.push_const(255.0);
     let m = a.push_binary(OpKind::Mul, x, c);
-    assert_eq!(opt_root(&a, m), ExprNode::Const(Lit::Real(128.0)));
+    assert_eq!(opt_root(&a, m), ExprData::Const(Lit::Real(128.0)));
 }
 
 /// The refusal guard must hold during REBUILD, not just during rule

@@ -45,7 +45,7 @@ connects those two decisions.
 | Compose | Substitution binds coordinates. A uniform stays fixed for one call. A reduction introduces a bound index. A named reference can remain a separate optimization unit. | [Application laws](DENOTATION.md#2-application-names-and-parameters), [Kernel](../pixelflow-ir/src/kernel.rs), [composition and linking](language/2026-09-09-composition-is-linking.md) |
 | Discover | Equality saturation adds equivalent forms under deterministic limits. A budget can end the search before a fixpoint. | [Rules](../pixelflow-search/src/math/), [saturation](../pixelflow-search/src/egraph/saturate.rs), [budget tests](../pixelflow-search/tests/production_budget_determinism.rs) |
 | Choose | The extractor prices candidate operations by latency and evaluation count. It compares tree and sharing-aware candidates under a common DAG price. If the shared pass exhausts its memory budget, the tree result survives. Neither greedy pass guarantees a global minimum. | [Optimizer](../pixelflow-search/src/egraph/optimizer.rs), [extract_dag_over](../pixelflow-search/src/egraph/extract.rs), [cost table](../pixelflow-search/src/egraph/cost.rs) |
-| Schedule | CPU codegen factors the traversal into rows, batches and lanes. Variance places work across these and user folds. Arm ownership determines which work a conditional can skip. | [Schedule proposal](codegen/2026-10-15-a-schedule-is-a-factorization.md), [traversal](../pixelflow-codegen/src/program/lattice.rs), [scopes](../pixelflow-codegen/src/program/scopes.rs), [ownership](../pixelflow-codegen/src/program/ownership.rs) |
+| Schedule | CPU codegen factors the traversal into rows, batches and lanes. Variance places work across these and user folds. Sibling selects on the same mask share [guard paths](../pixelflow-codegen/src/guards/intent.md). Distinct sibling masks can guard shared work with a [demand union](../pixelflow-codegen/src/program/demand.rs). | [Schedule proposal](codegen/2026-10-15-a-schedule-is-a-factorization.md), [traversal](../pixelflow-codegen/src/program/lattice.rs), [scopes](../pixelflow-codegen/src/program/scopes.rs), [ownership](../pixelflow-codegen/src/program/ownership.rs) |
 | Execute | Compile at an extent, bind buffers and uniforms, then collapse into output storage. The graphics layer chooses the pixel format. The runtime arranges frame requests and presentation. | [Lattice](../pixelflow-core/src/lattice/mod.rs), [manifold](../pixelflow-core/src/lattice/manifold.rs), [scene](../pixelflow-graphics/src/render/scene.rs), [presentation](runtime/2026-12-11-zero-copy-presentation.md) |
 
 ## What gets reused
@@ -167,42 +167,54 @@ three experiments that can be evaluated independently.
    contour. See the [Foldlight measurements](results/2026-12-14-foldlight.md).
 2. The [lattice backend](../pixelflow-core/src/lattice/backend/mod.rs) selects CPU
    or Metal for native compilation. Both use the runtime optimizer.
-   The domain, index ranges and cycle lengths also build for Wasm. Native
-   and [linked](../pixelflow-core/src/lattice/backend/wasm.rs) row programs
-   implement the same `SampleLine` operation over an `IndexRange`. [Metal](../pixelflow-codegen/src/metal/mod.rs)
-   emits a per-thread shader, with a separate pipeline and surface path.
+   Native and WASI share the [Manifold](../pixelflow-core/src/lattice/manifold.rs)
+   region compiler, table directory and index ranges. The WASI JIT emits
+   SIMD128 entries with a sample origin and output pitch.
+   Native CPU, SIMD128, WGSL and Metal share [scheduling](../pixelflow-codegen/src/schedule.rs)
+   and [instruction selection](../pixelflow-codegen/src/selection.rs).
+   The schedule owns the guarded work of each select. Native targets allocate
+   physical registers and Wasm reuses typed locals. The [GPU selector](../pixelflow-codegen/src/shader.rs)
+   emits one scalar sample with typed arithmetic, branch scopes and reductions.
+   [WGSL](../pixelflow-codegen/src/wgsl.rs) wraps it in a fragment entry point.
+   [Metal](../pixelflow-codegen/src/metal/mod.rs) wraps it in a compute grid
+   with optional vertical runs, tile arguments and plane or texture stores.
    Expression extraction shares a CPU-oriented prior. Each backend prices the resulting traversal candidates separately.
    The local [Foldlight browser build](../pixelflow-runtime/examples/foldlight/web/README.md)
-   uses [web::pixels](../pixelflow-codegen/src/web/mod.rs) to link one packed field
-   and emit [WASM SIMD128](../pixelflow-codegen/src/web/wasm.rs) and
-   [WGSL](../pixelflow-codegen/src/wgsl.rs) at build time. A browser host drives
-   the shared simulation and selects either target without rebuilding the scene.
+   extracts one row expression for both renderers. The [scene image](../pixelflow-core/src/lattice/manifold/image.rs)
+   stores it alongside the tile plan and deferred producers. The exporter emits
+   [WGSL](../pixelflow-codegen/src/wgsl.rs) from the same expression.
+   The WASI JIT specializes SIMD128 loops at load time.
 3. [Transducers](../actor-scheduler/src/mealy.rs) compose simulation and drawing.
    The [platform](../pixelflow-runtime/src/display/platform.rs) feeds refresh
    observations to [pacing policy](../pixelflow-runtime/src/vsync_actor.rs).
    The [offscreen benchmark](../pixelflow-runtime/examples/foldlight/bench.rs)
-   separates CPU wall time, Metal wall time and GPU execution. It measures
+   separates CPU wall time, Metal wall time and GPU execution. The
+   [Metal comparison](results/2026-12-15-foldlight-metal.md) also measures
+   setup for fresh and repeated shader sources. The benchmark measures
    neither presented frame rate nor energy consumption.
 
 The [browser scheduler adapter](../actor-scheduler-web/intent.md) drives the
 main actor from browser callbacks. Its [shared-memory probe](../actor-scheduler-web/examples/shared/mod.rs)
 launches the same `troupe!` topology machinery as native applications. Two
 dedicated workers exchange owned Rust buffers with each other and the main
-actor through SPSC mailboxes. The [browser host](../pixelflow-runtime/web/README.md) links a scene and optional cues through the [exporter](../pixelflow-runtime/src/platform/export.rs).
+actor through SPSC mailboxes. The [browser host](../pixelflow-runtime/web/README.md) links a scene and optional audio windows through the [exporter](../pixelflow-runtime/src/platform/export.rs).
 The [WASI driver](../pixelflow-runtime/src/platform/web.rs) runs Foldlight through the same EngineTroupe, simulation, draw transducer,
-window keeper and coordinator. SIMD stripes use actor inboxes and the shared
-frame. The browser principal submits WebGPU commands. Both platforms skip
+window keeper and coordinator. Native and WASI use the same [persistent raster transducers](../pixelflow-graphics/src/render/raster/mod.rs)
+to claim bands and populate PlaneCache tiles on demand. WebGPU captures
+complete tables from that cache for its first upload. The browser principal submits WebGPU commands. Both platforms skip
 unchanged scene bindings. An AudioWorklet pulls the shared Rust mixer at
 the device rate and evaluates finite effects and repeating music as SIMD fields.
-Foldlight binds its audio kernels at startup in the browser. The portable
-[compiler](../pixelflow-codegen/src/backend.rs) optimizes them, restores
-canonical slots and emits Wasm. The browser compiles the bytes before
-opening the device. The worklet links the resulting modules into a function
-table so the mixer can call each row directly. The host exporter remains
-available for static cues. Both paths extract the first X cycle for
-unlimited sounds. The worklet
-[checks its sample count](../pixelflow-runtime/src/audio/backend/cycle.rs)
-at device startup and the existing mixer wraps integer offsets.
+Audio sources keep their kernels and captured inputs until the device rate
+is known. The browser starts a short-lived Rust worker at device open.
+It returns the prepared target over an SPSC queue and wakes the principal.
+The host can extract each continuous field once with `AudioScene::export`.
+The build image stores linked expressions and their source signatures.
+`Lattice::compile_x` binds the application's tables and uniforms, specializes
+the clock and emits resident regions without repeating search. Scenes
+without an image use ordinary JIT optimization. A short exact
+cycle becomes a table-backed kernel. The [worklet driver](../pixelflow-runtime/src/audio/backend/worklet.rs)
+links every resident shape against the shared heap before the first pull.
+The mixer reads the same table directory for live and tabulated fields.
 Browser graphics still use build-time specializations at a fixed extent.
 
 ## Extracting alternative traversals
@@ -298,7 +310,15 @@ The [CPU JIT cache](../pixelflow-codegen/src/jit_cache.rs) stores the
 row kernel and the result of searching for a cheaper pixel traversal.
 [Manifold](../pixelflow-core/src/lattice/manifold.rs) advertises the
 selected band height and runs complete aligned bands with global tile indices.
-It uses the row kernel for partial bands or arbitrary sample coordinates.
+CPU scene setup searches the frame extent once and prepares the complete
+worker band and any short tail before dispatch. A tile that covers the
+complete bands needs no row entry for them. Other regions compile on demand.
+Concurrent requests share one build per shape and entry kind. Failed builds
+return the error and may be retried.
+
+Backends that capture whole tables at link time can fill independent referenced
+planes concurrently. CPU row workers retain demand-driven tile publication.
+Both paths preserve the projected grids and binding order.
 
 Both packed pixel backends request the same proven alternatives through
 `Backend::schedule`. The compiler compares the full frame with each legal
@@ -365,6 +385,23 @@ so a fused multiply-add can hide a quotient. Keep schedule-specific proofs
 local to the selected domain. A target must price the traversal and
 implement its launch and bindings before it can use a tiled answer.
 
+### Adjacent columns as a product fold
+
+For an aligned NEON row with one static reduction, the [row JIT](../pixelflow-codegen/src/jit_cache.rs)
+can ask [search](../pixelflow-search/src/runtime.rs) to keep the lattice extents
+symbolic through saturation. The [traversal rules](../pixelflow-search/src/egraph/traversal.rs)
+group ordered samples into pairs and commute matching folds through pairing.
+The resulting loop advances one index and carries a separate accumulator for
+each vector. Every component still visits its samples in the original order.
+
+Extraction prices one, two and four vectors at the requested shape, with a
+heuristic for startup and shared work. The [native pipeline](../pixelflow-codegen/src/pipeline.rs)
+checks placement and memory guards after scheduling. [Selection](../pixelflow-codegen/src/selection.rs)
+shares definitions independent of the column binder. Dynamic bounds, nested
+reductions, tails and unsupported schedules retain the ordinary traversal.
+The grouping rule is specialized to ordered collection. Extending it to other
+targets requires target-specific pricing and execution tests.
+
 ### Deferred compiler work
 
 1. **Backend legalization.** Keep reference expansion and differentiation
@@ -376,12 +413,12 @@ implement its launch and bindings before it can use a tiled answer.
    bounded FactorDemand alternatives and reprices finite choices within
    cyclic components. Compare the chosen guards and backend placement
    on representative CPU and Metal workloads.
-3. **Shared demand and ownership.** Find the least enclosing safe region of
-   uses in the selected DAG. Let Metal reuse values within that guard
-   across cloned arm scopes. Keep placement, duplication and branch costs
-   local to each target. Compare each change separately on the same
-   Foldlight trace, recording source duplication, CPU, GPU and wall time
-   and checking pixel parity.
+3. **Shared demand and ownership.** Native, Wasm, Metal and WGSL share
+   guard placement. [Foldlight measurements](results/2026-12-15-foldlight-demand-unions.md)
+   show that [pricing extra guards](results/2026-12-15-foldlight-demand-unions.md#pricing-union-guards)
+   recovers most of the cost of guarding short arithmetic chains. Keep placement,
+   duplication and branch costs local to each target. Compare each change
+   on the same Foldlight trace and check pixel parity.
 
 ## Three different jobs for learning
 
@@ -445,6 +482,16 @@ the corresponding link here. When a prototype lands, replace its local
 qualification with a durable reference and refresh the verification commit.
 Keep measurements with their [evidence](results/) and link the result from
 the decision it informs.
+
+## Vector artwork and text
+
+[Vector coverage](../pixelflow-graphics/src/vector/intent.md) accepts oriented
+quadratic contours. Fonts supply TrueType outlines. The [wardrobe](../pixelflow-graphics/examples/vesper_wardrobe.rs)
+supplies path layers and composes gradients in local coordinates. Both use
+[continuous colors](../pixelflow-graphics/src/colors.rs) before packing.
+[Space](../pixelflow-graphics/src/space.rs) maps pivots forward and samples
+fields through the inverse. The example shows outfit composition at rest.
+Animation and the game remain separate.
 
 ## Automatic materialization in repeated scenes
 

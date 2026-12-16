@@ -223,6 +223,20 @@ impl DerefMut for Operands {
 /// three binaries (`FoldHeader`'s doc).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ENode {
+    /// A symbolic extent, bound only by extraction.
+    Extent(u8),
+    /// Left fold of ordered concatenation over blocks of adjacent samples.
+    Collect {
+        axis: u8,
+        block: u32,
+        children: [EClassId; 2],
+    },
+    /// Evaluate an expression at X plus offset (in native batches).
+    At { offset: u32, body: EClassId },
+    /// Ordered binary product of two values.
+    Pair([EClassId; 2]),
+    /// Pointwise lifting of a scalar operation to a product.
+    Lift { op: OpKind, children: Operands },
     /// Variable with index (0=X, 1=Y, 2=Z, 3=W, etc.)
     Var(u8),
     /// A literal, keyed by its typed value: a real by its bits, a mask by
@@ -490,7 +504,12 @@ impl ENode {
             ENode::Param(_) => Some(OpKind::Param),
             ENode::Reduce { .. } => Some(OpKind::Reduce),
             ENode::Op { .. } | ENode::Shift { .. } => self.op(),
-            ENode::Ref { .. } => None,
+            ENode::Extent(_)
+            | ENode::Collect { .. }
+            | ENode::At { .. }
+            | ENode::Pair(_)
+            | ENode::Lift { .. }
+            | ENode::Ref { .. } => None,
         }
     }
 
@@ -532,7 +551,11 @@ impl ENode {
     #[must_use]
     pub fn children_slice(&self) -> &[EClassId] {
         match self {
-            ENode::Var(_)
+            ENode::Collect { children, .. } | ENode::Pair(children) => children,
+            ENode::At { body, .. } => core::slice::from_ref(body),
+            ENode::Lift { children, .. } => children,
+            ENode::Extent(_)
+            | ENode::Var(_)
             | ENode::Const(_)
             | ENode::Buffer(_)
             | ENode::Uniform(_)
@@ -547,7 +570,11 @@ impl ENode {
     /// the only reason a caller should want it.
     pub fn children_slice_mut(&mut self) -> &mut [EClassId] {
         match self {
-            ENode::Var(_)
+            ENode::Collect { children, .. } | ENode::Pair(children) => children,
+            ENode::At { body, .. } => core::slice::from_mut(body),
+            ENode::Lift { children, .. } => children,
+            ENode::Extent(_)
+            | ENode::Var(_)
             | ENode::Const(_)
             | ENode::Buffer(_)
             | ENode::Uniform(_)
@@ -594,6 +621,15 @@ impl ENode {
         mut child: impl FnMut(EClassId) -> Variance,
     ) -> Variance {
         match self {
+            ENode::Extent(_) => Variance::CONST,
+            ENode::At { body, .. } => child(*body),
+            ENode::Pair([l, r]) => child(*l).union(child(*r)),
+            ENode::Lift { children, .. } => children
+                .iter()
+                .fold(Variance::CONST, |v, &id| v.union(child(id))),
+            ENode::Collect { axis, children, .. } => child(children[0])
+                .without(Variance::from_var(*axis))
+                .union(child(children[1])),
             ENode::Var(v) => Variance::of_var(*v),
             // A buffer's contents are fixed for the kernel's lifetime — a
             // read of one varies with its index, which is the `Gather`'s

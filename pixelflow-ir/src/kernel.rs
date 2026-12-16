@@ -1169,43 +1169,44 @@ impl Kernel {
 /// `None` if there is none, if two disagree, or if X or an opaque reference
 /// is read outside one.
 fn x_wrap(arena: &ExprArena, root: ExprId) -> Option<(f32, ExprId)> {
-    use crate::arena::ExprNode::*;
-    let wrapped = |id| {
-        let Binary(OpKind::Sub, x, product) = arena.node(id) else {
+    let wrapped = |n: Node<'_, ExprData>| {
+        let (ExprData::Op(OpKind::Sub), &[x, product]) = (*n, &*n.kids()) else {
             return None;
         };
-        let Var(0) = arena.node(x) else { return None };
-        let Binary(OpKind::Mul, floor, p) = arena.node(product) else {
+        let ExprData::Var(0) = *x else { return None };
+        let (ExprData::Op(OpKind::Mul), &[floor, p]) = (*product, &*product.kids()) else {
             return None;
         };
-        let Unary(OpKind::Floor, quotient) = arena.node(floor) else {
+        let (ExprData::Op(OpKind::Floor), &[quotient]) = (*floor, &*floor.kids()) else {
             return None;
         };
-        let Binary(OpKind::Div, numerator, denominator) = arena.node(quotient) else {
+        let (ExprData::Op(OpKind::Div), &[numerator, denominator]) = (*quotient, &*quotient.kids())
+        else {
             return None;
         };
-        let Const(Lit::Real(period)) = arena.node(p) else {
+        let ExprData::Const(Lit::Real(period)) = *p else {
             return None;
         };
         (numerator == x && denominator == p && period.is_finite() && period > 0.).then_some(period)
     };
     let mut period = None;
-    let mut pending = alloc::vec![root];
-    let mut seen = alloc::collections::BTreeSet::new();
-    while let Some(id) = pending.pop() {
-        if !seen.insert(id) {
+    let mut pending = alloc::vec![arena.at(root)];
+    let mut seen = arena.dag().side_table(false);
+    while let Some(n) = pending.pop() {
+        if core::mem::replace(&mut seen[n], true) {
             continue;
         }
-        if let Some(p) = wrapped(id) {
+        if let Some(p) = wrapped(n) {
+            let id = arena.id_of(n);
             if period.replace((p, id)).is_some_and(|old| old != (p, id)) {
                 return None;
             }
             continue;
         }
-        if matches!(arena.node(id), Var(0) | Ref(_)) {
+        if matches!(*n, ExprData::Var(0) | ExprData::Ref(_)) {
             return None;
         }
-        pending.extend(arena.children(id));
+        pending.extend(n.children());
     }
     period
 }
@@ -1592,7 +1593,7 @@ impl ExprArena {
     /// reads off its parameters (D-a and O3 of
     /// docs/language/2026-09-25-the-language-is-kernel.md).
     ///
-    /// [`Ref`]: crate::arena::ExprNode::Ref
+    /// [`Ref`]: crate::expr::ExprData::Ref
     pub fn apply(&mut self, argument: &Argument<'_>, [u, v]: [ExprId; 2]) -> ExprId {
         let Argument(kernel) = *argument;
         let declared = |decl: &UniformDecl| self.uniforms().iter().any(|d| d.id == decl.id);
@@ -1717,7 +1718,6 @@ impl Bits {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arena::ExprNode;
     use crate::fold::{Bound, Fold, FoldHeader};
 
     /// `k`'s term built in an open arena of its own — the form a builder
@@ -1784,25 +1784,22 @@ mod tests {
     fn a_literal_equal_to_a_bound_lands_after_its_fold() {
         let mean = Kernel::sum_over(4, |i| Kernel::x().mul(i)).div(&Kernel::constant(4.0));
         let (arena, root) = opened(&mean);
-        let mut reached = alloc::vec![false; arena.len()];
-        let mut stack = alloc::vec![root];
-        while let Some(id) = stack.pop() {
-            if !core::mem::replace(&mut reached[id.0 as usize], true) {
-                stack.extend(arena.children(id));
-            }
+        let mut reached = arena.dag().side_table(false);
+        for n in arena.at(root).descendants() {
+            reached[n] = true;
         }
-        let live = |id: &ExprId| reached[id.0 as usize];
+        let live = |n: &Node<'_, ExprData>| reached[*n];
         let fold = arena
-            .nodes()
-            .filter(|(id, _)| live(id))
-            .find_map(|(id, node)| matches!(node, ExprNode::Reduce { .. }).then_some(id))
+            .dag()
+            .iter()
+            .filter(live)
+            .find(|n| matches!(**n, ExprData::Reduce(_)))
             .expect("a live fold");
-        let fours: Vec<ExprId> = arena
-            .nodes()
-            .filter(|(id, _)| live(id))
-            .filter_map(|(id, node)| {
-                matches!(node, ExprNode::Const(Lit::Real(v)) if v == 4.0).then_some(id)
-            })
+        let fours: Vec<Node<'_, ExprData>> = arena
+            .dag()
+            .iter()
+            .filter(live)
+            .filter(|n| matches!(**n, ExprData::Const(Lit::Real(v)) if v == 4.0))
             .collect();
         assert_eq!(
             fours.len(),
@@ -1815,11 +1812,7 @@ mod tests {
             "the divisor follows the fold: {}",
             arena.display(root)
         );
-        assert_eq!(
-            arena.children(fold).count(),
-            1,
-            "the fold's one child is its body"
-        );
+        assert_eq!(fold.child_count(), 1, "the fold's one child is its body");
     }
 
     /// A hand-built arena that names the retired Z axis is refused where it
@@ -2052,7 +2045,7 @@ mod tests {
             .close_fold(open, body, terms)
             .expect("a binder is free");
         assert_eq!(arena.uniforms(), k.uniforms());
-        assert!(matches!(arena.node(fold), ExprNode::Reduce { .. }));
+        assert!(matches!(*arena.at(fold), ExprData::Reduce(_)));
     }
 
     /// At the sample the term is spliced as it stands, so a name in it

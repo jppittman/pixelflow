@@ -144,11 +144,11 @@ pub struct Cpu;
 mod backend;
 mod record;
 pub use record::{Record, RecordField, RecordKernel, RecordTable};
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_os = "wasi"))]
 pub mod materialize;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub use backend::Metal;
-pub use backend::{Collapse, LatticeBackend, LatticeKernel, LinkedLine, SampleLine};
+pub use backend::{Collapse, LatticeBackend, LatticeKernel};
 
 /// A finite box domain over the two coordinate axes (X, Y): the indices
 /// `[0, extent[0]) × [0, extent[1])` and nothing else.
@@ -269,10 +269,10 @@ impl<B> Lattice<B> {
         (x as f32, y as f32)
     }
 }
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_os = "wasi"))]
 pub mod cell_grid;
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_os = "wasi"))]
 pub mod manifold;
 
 mod uniform;
@@ -496,14 +496,14 @@ impl DiscreteManifold {
     }
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_os = "wasi"))]
 mod native_exports;
 
 /// Platform-specific exports for the crate root.
 pub(crate) mod exports {
     #[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: device export
     pub use super::Metal;
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_os = "wasi"))]
     pub use super::native_exports::*;
     pub use super::uniform::{ArityMismatch, UniformBlock, UnknownUniform};
     pub use super::union::IndexRange;

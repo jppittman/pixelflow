@@ -60,6 +60,7 @@ pub mod rules;
 pub mod saturate;
 mod shift;
 pub mod template;
+pub(crate) mod traversal;
 // Research only: the read-only half of the extraction-witness instrument
 // (docs/archive/plans/2026-09-08-extraction-witnesses.md). Gated behind the feature
 // every `pixelflow-pipeline` harness already builds with, so nothing here
@@ -89,7 +90,7 @@ pub use graph::{
 };
 #[cfg(feature = "saturation-telemetry")]
 pub use growth::{GrowthTelemetry, RuleGrowth};
-pub use insert::{Declined, insert, insert_term, inserted_class_count};
+pub use insert::{Declined, insert, inserted_class_count};
 #[cfg(feature = "provenance-journal")]
 pub use labeler::{EpisodeLabels, EpisodeResult, Label, RuleStats, run_episode};
 pub use node::{EClassId, ENode, Operands};

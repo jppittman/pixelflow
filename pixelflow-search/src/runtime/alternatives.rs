@@ -1,7 +1,7 @@
 //! Seed equalities once, before saturation. No tile, ISA, or price belongs
 //! to discovery. The same frozen problem serves every extraction context.
 use super::Job;
-use crate::egraph::{Declined, EClassId, EGraph, ENode, Vocabulary, insert_term};
+use crate::egraph::{Declined, EClassId, EGraph, ENode, Vocabulary, insert};
 use pixelflow_ir::OpKind;
 use std::collections::BTreeSet;
 
@@ -10,11 +10,11 @@ pub(super) fn seed(job: &Job<'_>, graph: &mut EGraph) -> Result<EClassId, Declin
         graph.admit_unit(key, variance);
     }
     for &(leaf, expansion) in job.alternatives {
-        let named = insert_term(job.term.at(leaf), graph, Vocabulary::Runtime)?;
-        let inline = insert_term(job.term.at(expansion), graph, Vocabulary::Runtime)?;
+        let named = insert(job.term.at(leaf), graph, Vocabulary::Runtime)?;
+        let inline = insert(job.term.at(expansion), graph, Vocabulary::Runtime)?;
         graph.union(named, inline);
     }
-    let root = insert_term(job.term, graph, Vocabulary::Runtime)?;
+    let root = insert(job.term, graph, Vocabulary::Runtime)?;
     // Snapshot chain heads before adding any synthetic selects. A suffix
     // used only as the next miss belongs to its enclosing chain.
     let heads = chain_heads(graph, root);
@@ -168,7 +168,7 @@ mod tests {
         extract::{Pricing, extract_dag_over},
     };
     use crate::runtime::{runtime_optimizer, saturated_for};
-    use pixelflow_ir::{ExprNode, Kernel, LatticeShape};
+    use pixelflow_ir::{ExprData, Kernel, LatticeShape};
     use std::collections::BTreeMap;
 
     #[test]
@@ -217,23 +217,24 @@ mod tests {
         assert_eq!(choose(1000), OpKind::Lt);
     }
 
-    fn guard(arena: &pixelflow_ir::ExprArena, mut r: pixelflow_ir::ExprId, depth: usize) -> OpKind {
+    fn guard(arena: &pixelflow_ir::ExprArena, r: pixelflow_ir::ExprId, depth: usize) -> OpKind {
+        let mut n = arena.at(r);
         for _ in 0..depth {
-            let ExprNode::Unary(OpKind::Sin, arg) = arena.node(r) else {
+            let (ExprData::Op(OpKind::Sin), &[arg]) = (*n, &*n.kids()) else {
                 panic!("expected enclosing sine")
             };
-            r = arg;
+            n = arg;
         }
-        let ExprNode::Ternary(OpKind::If, m, ..) = arena.node(r) else {
+        let (ExprData::Op(OpKind::If), &[m, _, _]) = (*n, &*n.kids()) else {
             panic!("expected select")
         };
-        arena.kind(m)
+        m.kind()
     }
 
     fn offered(field: &Kernel) -> bool {
         let term = field.term();
         let mut graph = EGraph::new();
-        let root = insert_term(term, &mut graph, Vocabulary::Runtime).unwrap();
+        let root = insert(term, &mut graph, Vocabulary::Runtime).unwrap();
         factor_demand(&mut graph, root).is_some()
     }
 
@@ -249,8 +250,8 @@ mod tests {
         let guarded = b.or(&c).or(&a).select(&body, 1.);
         let offered_again = |field: &Kernel| {
             let mut graph = EGraph::new();
-            let root = insert_term(field.term(), &mut graph, Vocabulary::Runtime).unwrap();
-            let hit = insert_term(body.term(), &mut graph, Vocabulary::Runtime).unwrap();
+            let root = insert(field.term(), &mut graph, Vocabulary::Runtime).unwrap();
+            let hit = insert(body.term(), &mut graph, Vocabulary::Runtime).unwrap();
             chain_heads(&graph, root).contains(&graph.find(hit))
         };
         assert!(!offered_again(&guarded));

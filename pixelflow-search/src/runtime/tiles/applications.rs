@@ -7,8 +7,8 @@ use crate::egraph::{
     extract::{Pricing, extract_dag_over},
 };
 use pixelflow_ir::{
-    ExprArena, ExprData, ExprId, ExprNode, Kernel, KernelKey, KernelStore, LatticeShape, Lit, Node,
-    OpKind, Term, Variance,
+    ExprArena, ExprData, ExprId, Kernel, KernelKey, KernelStore, LatticeShape, Lit, Node, OpKind,
+    Term, Variance,
     arena::{UniformDecl, UniformIdentity},
     variance,
 };
@@ -199,8 +199,8 @@ fn search_with(
     let root = source.splice_term(term);
     // A parent expansion can expose another call. Give that subexpression
     // its own exact alternative in caller coordinates, even under a Ref.
-    if source.nodes().any(|(_, n)| match n {
-        ExprNode::Apply(k, ..) | ExprNode::Ref(k) => KernelStore::resolve(k)
+    if source.dag().iter().any(|n| match *n {
+        ExprData::Apply(k) | ExprData::Ref(k) => KernelStore::resolve(k)
             .expect("named body")
             .root()
             .names_a_kernel(),
@@ -233,15 +233,17 @@ fn search_with(
     let mut cuts = vec![];
     let mut leaves = BTreeMap::new();
     let mut alternatives = vec![];
-    for (id, node) in a.nodes() {
-        if let ExprNode::Ref(key) = node {
+    for n in a.dag().iter() {
+        let id = a.id_of(n);
+        if let ExprData::Ref(key) = *n {
             let k = KernelStore::resolve(key).expect("named body");
             cuts.push((id, caller.splice_term(k.linked().term())));
             continue;
         }
-        let ExprNode::Apply(callee, x, y) = node else {
+        let (ExprData::Apply(callee), &[x, y]) = (*n, &*n.kids()) else {
             continue;
         };
+        let [x, y] = [x, y].map(|arg| a.id_of(arg));
         for arg in [x, y] {
             let proof = partitions
                 .entry(arg)
@@ -340,8 +342,7 @@ fn search_with(
                         .descendants()
                         .map(|node| {
                             let scope = pullback(formal[node]);
-                            prices.base.cost(arena.kind(arena.id_of(node))) as u128
-                                * u128::from(shape.evals(scope))
+                            prices.base.cost(node.kind()) as u128 * u128::from(shape.evals(scope))
                         })
                         .sum::<u128>();
                     (work, pullback(formal[arena.at(root)]))
@@ -364,11 +365,9 @@ fn search_with(
                     .map_err(|e| *e)?;
                 facts.push((key, child.variance));
                 let arguments: u128 = body
-                    .nodes()
-                    .map(|(id, _)| {
-                        prices.base.cost(body.kind(id)) as u128
-                            * u128::from(shape.evals(deps[body.at(id)]))
-                    })
+                    .dag()
+                    .iter()
+                    .map(|n| prices.base.cost(n.kind()) as u128 * u128::from(shape.evals(deps[n])))
                     .sum();
                 // The DP multiplies a leaf's unit cost by its frequency.
                 let mut work = child.work;
@@ -413,9 +412,10 @@ fn search_with(
                 obtained.record(dag.report, &out, r);
             }
             let (sampled, retained): (Vec<_>, Vec<_>) = out
-                .nodes()
-                .filter_map(|(_, n)| match n {
-                    ExprNode::Ref(key) => Some(key),
+                .dag()
+                .iter()
+                .filter_map(|n| match *n {
+                    ExprData::Ref(key) => Some(key),
                     _ => None,
                 })
                 .partition(|k| sampled.contains(k));

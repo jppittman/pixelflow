@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use pixelflow_graphics::fonts::Font;
 use pixelflow_ir::arena::{ExprArena, ExprId};
-use pixelflow_ir::{ExprNode, LatticeShape};
+use pixelflow_ir::{ExprData, LatticeShape};
 
 const FONT_BYTES: &[u8] = include_bytes!("../assets/DejaVuSansMono-Fallback.ttf");
 
@@ -24,34 +24,16 @@ const CHARS: [char; 5] = ['A', 'O', 'S', '8', 'g'];
 const SIZES: [usize; 2] = [16, 32];
 
 fn reachable(arena: &ExprArena, root: ExprId) -> usize {
-    let mut seen = vec![false; arena.len()];
-    let mut stack = vec![root];
-    let mut n = 0;
-    while let Some(id) = stack.pop() {
-        if std::mem::replace(&mut seen[id.0 as usize], true) {
-            continue;
-        }
-        n += 1;
-        stack.extend(arena.children(id));
-    }
-    n
+    arena.at(root).node_count()
 }
 
 /// Whether a binder survived to the emitter's input. It must not: codegen has
 /// no iteration binder, so a fold here is a legalizer that did not run.
 fn has_fold(arena: &ExprArena, root: ExprId) -> bool {
-    let mut seen = vec![false; arena.len()];
-    let mut stack = vec![root];
-    while let Some(id) = stack.pop() {
-        if std::mem::replace(&mut seen[id.0 as usize], true) {
-            continue;
-        }
-        if matches!(arena.node(id), ExprNode::Reduce { .. }) {
-            return true;
-        }
-        stack.extend(arena.children(id));
-    }
-    false
+    arena
+        .at(root)
+        .descendants()
+        .any(|n| matches!(*n, ExprData::Reduce(_)))
 }
 
 fn main() {

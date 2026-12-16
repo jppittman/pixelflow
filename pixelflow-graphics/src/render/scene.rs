@@ -24,9 +24,6 @@ use crate::render::packed::{PackedFrame, PackedManifold};
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::scene3d::Rgba;
 use core::ops::DerefMut;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-use pixelflow_core::{CellGridShape, FastMathGuard, IndexRange, PlaneRegion};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub use pixelflow_core::lattice::materialize::{Automatic, Reconstruction, Sampling};
 
@@ -286,7 +283,7 @@ pub fn constant_platform_scene(rgba: [f32; 4], frame: [u32; 2]) -> Scene {
 /// # Panics
 ///
 /// Panics for a `P` with no packed RGBA form.
-pub(super) fn packed_shifts_of<P: Pixel>(what: &str) -> [u32; 4] {
+pub(crate) fn packed_shifts_of<P: Pixel>(what: &str) -> [u32; 4] {
     P::packed_shifts().unwrap_or_else(|| {
         panic!(
             "{what}: {} has no byte lanes to pack RGBA into",
@@ -314,7 +311,7 @@ pub(super) fn packed_shifts_of<P: Pixel>(what: &str) -> [u32; 4] {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[must_use]
 pub fn compile_cell_grid_for<P: Pixel>(
-    shape: CellGridShape,
+    shape: pixelflow_core::CellGridShape,
     default_bg: [f32; 4],
 ) -> CellGridPackedManifold {
     CellGridPackedManifold::compile(
@@ -329,7 +326,7 @@ pub fn compile_cell_grid_for<P: Pixel>(
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[must_use]
 pub fn compile_platform_cell_grid(
-    shape: CellGridShape,
+    shape: pixelflow_core::CellGridShape,
     default_bg: [f32; 4],
 ) -> CellGridPackedManifold {
     compile_cell_grid_for::<PlatformPixel>(shape, default_bg)
@@ -365,15 +362,11 @@ impl Scene {
             Self::Packed(packed) => {
                 render_bands(
                     packed.shifts(),
-                    packed.band_rows(),
+                    packed.manifold().preferred_band_rows(),
                     frame,
                     num_threads,
-                    &|band, out, stride| {
-                        packed.collapse_rows(
-                            PlaneRegion::rows(band.width(), band.y0(), band.rows()),
-                            out,
-                            stride,
-                        );
+                    |pool, pixels, width, pitch| {
+                        pool.pixels(packed.manifold(), pixels, width, pitch)
                     },
                 );
             }
@@ -384,8 +377,14 @@ impl Scene {
                     grid.band_rows(),
                     frame,
                     num_threads,
-                    &|band, out, stride| {
-                        grid.collapse_rows(band, out, stride);
+                    |pool, pixels, width, pitch| {
+                        pool.render(pixels, pitch, grid.band_rows(), |rows, out| {
+                            grid.collapse_rows(
+                                pixelflow_core::IndexRange::new(0, rows.start, width, rows.len()),
+                                out,
+                                pitch,
+                            );
+                        })
                     },
                 );
             }
@@ -396,27 +395,16 @@ impl Scene {
 #[cfg(test)]
 const STRIPE_ROWS: usize = pixelflow_codegen::jit_cache::DEFAULT_BAND_ROWS as usize;
 
-/// Collapse a scene over the frame, stripe-parallel, through whatever
-/// `collapse` does with one index band.
+/// Check the packed format and lend a frame to the rendering thread’s team.
 ///
-/// The band is an [`IndexRange`] rather than a `PlaneRegion` because this is
-/// the domain side: the loop chooses *which* indices a worker claims, and
-/// what coordinate a frame samples them at belongs to the collapse it calls.
-///
-/// Workers pull fixed-height stripes from one shared cursor until the frame is
-/// done. The compiled traversal fills each claim with one row loop or
-/// a sequence of complete tiles, all with the same output pitch.
-///
-/// Pulling rather than partitioning is what makes a slow stripe survivable —
-/// a row band over a glyph-dense region costs more than one over background,
-/// and with a static split the whole frame waits for whoever drew it.
+/// The pool dynamically claims work because band costs vary across a frame.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn render_bands<P: Pixel + Send, M: DerefMut<Target = [P]>>(
     shifts: [u32; 4],
     stripe_rows: usize,
     frame: &mut Frame<P, M>,
     num_threads: usize,
-    collapse: &(dyn Fn(IndexRange, &mut [u32], usize) + Sync),
+    draw: impl FnOnce(&mut super::raster::Rasterizers, &mut [u32], usize, usize),
 ) {
     let (width, height, pitch) = (frame.width, frame.height, frame.pitch());
     if width == 0 || height == 0 {
@@ -437,78 +425,8 @@ fn render_bands<P: Pixel + Send, M: DerefMut<Target = [P]>>(
     // computed and what `packed_shifts` above just agreed on. The slice is
     // the frame's whole storage, `height` rows `pitch` words apart.
     let pixels: &mut [u32] = frame.as_u32_slice_mut();
-    // Keep claim local so only the bounded worker loop can issue tickets.
-    /// An exclusive frame partitioned into whole pitched rows.
-    struct Stripes<'a> {
-        next: AtomicUsize,
-        words: &'a std::cell::UnsafeCell<[u32]>,
-        len: usize,
-        stride: usize,
-    }
-
-    // SAFETY: claim is the only access to the frame. Each stripe has one owner,
-    // and the exclusive frame borrow outlives every worker and every returned band.
-    unsafe impl Sync for Stripes<'_> {}
-
-    impl<'a> Stripes<'a> {
-        fn new(words: &'a mut [u32], stride: usize) -> Self {
-            assert!(stride > 0, "a stripe must contain pixels");
-            Self {
-                next: AtomicUsize::new(0),
-                len: words.len(),
-                words: std::cell::UnsafeCell::from_mut(words),
-                stride,
-            }
-        }
-
-        fn claim(&self) -> Option<(usize, &'a mut [u32])> {
-            // The counter assigns ownership only. The scoped join publishes pixels.
-            let stripe = self.next.fetch_add(1, Ordering::Relaxed);
-            if stripe >= self.len.div_ceil(self.stride) {
-                return None;
-            }
-            let start = stripe * self.stride;
-            let count = self.stride.min(self.len - start);
-            // SAFETY: unique tickets select disjoint in-bounds ranges. At most one
-            // final failed claim per worker, with workers capped at the number of
-            // stripes, keeps the counter below twice the u32 slice length.
-            let band = unsafe {
-                std::slice::from_raw_parts_mut(self.words.get().cast::<u32>().add(start), count)
-            };
-            Some((stripe, band))
-        }
-    }
-
-    let stripes = Stripes::new(pixels, stripe_rows * pitch);
-
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                // Denormals cost up to 100x a normal operation, and a shader
-                // that decays toward zero — an exponential falloff, a
-                // reciprocal of something large — produces them by the
-                // batch. FTZ/DAZ is per-thread CPU state (MXCSR on x86, FPCR
-                // on aarch64, saved and restored across context switches), so
-                // it has to be set on the thread that runs the kernel: a
-                // guard held where the workers are spawned would not reach
-                // them. One guard covers every stripe this worker claims and
-                // restores the mode before the scope joins.
-                //
-                // SAFETY: this thread was spawned to collapse stripes and does
-                // nothing else, so nothing here depends on denormals being
-                // preserved; the guard restores the caller's mode on drop,
-                // and the scope joins before `render` returns.
-                let _fast_math = unsafe { FastMathGuard::new() };
-                while let Some((stripe, band)) = stripes.claim() {
-                    let rows = band.len() / pitch;
-                    collapse(
-                        IndexRange::new(0, stripe * stripe_rows, width, rows),
-                        band,
-                        pitch,
-                    );
-                }
-            });
-        }
+    super::raster::render(workers, |pool| {
+        draw(pool, pixels, width, pitch);
     });
 }
 
@@ -546,7 +464,7 @@ mod tests {
                 atlas[(1 + r) * aw + slot + 1 + c] = 0.5; // tile 1: half
             }
         }
-        let shape = CellGridShape {
+        let shape = pixelflow_core::CellGridShape {
             cols: 2,
             rows: 2,
             atlas_width: aw as u32,
@@ -718,7 +636,7 @@ mod tests {
     fn platform_wrapper_needs_no_shifts_from_the_caller() {
         let (aw, ah) = (12usize, 6usize);
         let atlas = vec![0.0f32; aw * ah];
-        let shape = CellGridShape {
+        let shape = pixelflow_core::CellGridShape {
             cols: 2,
             rows: 2,
             atlas_width: aw as u32,

@@ -10,6 +10,7 @@
 //! [`event_monitor_actor`].
 
 pub mod event_monitor_actor;
+mod held_child;
 pub mod pty;
 pub mod traits;
 pub mod waker;

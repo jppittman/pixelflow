@@ -14,7 +14,7 @@ const COLD: u8 = 0;
 const STARTED: u8 = 1;
 const READY: u8 = 2;
 
-struct Plane {
+pub(super) struct Plane {
     param: DiscreteParam,
     source: Manifold,
     tile: [usize; 2],
@@ -24,8 +24,12 @@ struct Plane {
 }
 
 impl Plane {
-    fn new(param: DiscreteParam, body: &Kernel, grid: [u32; 2]) -> Self {
-        let step = grid.map(|n| resident_step(n, SIDE as u32));
+    pub(super) fn step(grid: [u32; 2]) -> [u32; 2] {
+        grid.map(|n| resident_step(n, SIDE as u32))
+    }
+
+    fn new(param: DiscreteParam, body: &Kernel, grid: [u32; 2], compile: RegionCompiler) -> Self {
+        let step = Self::step(grid);
         let [w, h] = grid.map(|n| n as usize);
         let [tw, th] = step.map(|n| n as usize);
         let mut shapes = Vec::new();
@@ -38,7 +42,7 @@ impl Plane {
         }
         Self {
             param,
-            source: Manifold::compile_regions(body, step, shapes),
+            source: Manifold::regions_with(body, step, shapes, compile),
             tile: [tw, th],
             pixels: (0..w * h).map(|_| AtomicU32::new(0)).collect(),
             states: (0..w.div_ceil(tw) * h.div_ceil(th))
@@ -135,10 +139,18 @@ pub struct PlaneCache(Arc<[Arc<Plane>]>);
 
 impl PlaneCache {
     pub(crate) fn new(recipes: &[(DiscreteParam, Kernel, [u32; 2])]) -> Self {
+        Self::build(recipes, jit_cache::compile)
+    }
+
+    pub(super) fn extracted(recipes: &[(DiscreteParam, Kernel, [u32; 2])]) -> Self {
+        Self::build(recipes, jit_cache::compile_extracted)
+    }
+
+    fn build(recipes: &[(DiscreteParam, Kernel, [u32; 2])], compile: RegionCompiler) -> Self {
         Self(
             recipes
                 .iter()
-                .map(|(p, k, g)| Arc::new(Plane::new(*p, k, *g)))
+                .map(|(p, k, g)| Arc::new(Plane::new(*p, k, *g, compile)))
                 .collect(),
         )
     }
@@ -170,20 +182,63 @@ impl PlaneCache {
     /// Supply complete tables to a backend that copies them at link time.
     #[must_use]
     pub fn capture(&self, field: &Kernel) -> Kernel {
+        self.capture_with(field, |count, fill| {
+            if count == 1 {
+                fill(0);
+                return;
+            }
+            let workers = std::thread::available_parallelism()
+                .expect("capture worker count")
+                .get()
+                .min(count);
+            std::thread::scope(|scope| {
+                let run = |i| (i..count).step_by(workers).for_each(fill);
+                for i in 1..workers {
+                    scope.spawn(move || run(i));
+                }
+                run(0);
+            });
+        })
+    }
+
+    pub(super) fn capture_with(
+        &self,
+        field: &Kernel,
+        dispatch: impl FnOnce(usize, &(dyn Fn(usize) + Sync)),
+    ) -> Kernel {
         let mut result = field.clone();
         let linked = field.linked();
-        for p in self.0.iter() {
-            if linked.buffers().iter().any(|d| p.param.matches(d)) {
+        let needed: Vec<_> = self
+            .0
+            .iter()
+            .map(Arc::as_ref)
+            .filter(|p| linked.buffers().iter().any(|d| p.param.matches(d)))
+            .collect();
+        // Only full-table consumers need a barrier here. Row rendering
+        // continues to publish individual tiles on demand.
+        let pending: Vec<_> = needed.iter().copied().filter(|p| !p.full()).collect();
+        if !pending.is_empty() {
+            dispatch(pending.len(), &|index| {
+                let p = pending[index];
                 let [w, h] = p.param.extent.map(|n| n as usize);
                 p.fill(IndexRange::new(0, 0, w, h), |i| p.finish(i));
-                result = p.param.capture(
-                    result,
-                    p.pixels
-                        .iter()
-                        .map(|word| f32::from_bits(word.load(Ordering::Relaxed)))
-                        .collect(),
-                );
-            }
+            });
+            // Publication precedes the accounting increment on a racing worker.
+            assert!(
+                pending
+                    .iter()
+                    .all(|p| p.states.iter().all(|s| s.load(Ordering::Acquire) == READY)),
+                "incomplete GPU capture"
+            );
+        }
+        for p in needed {
+            result = p.param.capture(
+                result,
+                p.pixels
+                    .iter()
+                    .map(|word| f32::from_bits(word.load(Ordering::Relaxed)))
+                    .collect(),
+            );
         }
         result
     }
@@ -283,6 +338,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn capture_fills_only_referenced_planes_and_preserves_their_slots() {
+        let grid = [37, 43];
+        let [x, y, unused] = [(); 3].map(|_| DiscreteParam::new(grid));
+        let cache = PlaneCache::new(&[
+            (y, Kernel::y(), grid),
+            (unused, Kernel::constant(-1.), grid),
+            (x, Kernel::x(), grid),
+        ]);
+        let field = x.nearest().sub(&y.nearest());
+        for _ in 0..2 {
+            let captured = cache.capture(&field);
+            assert_eq!(cache.samples(), (2 * 37 * 43, 3 * 37 * 43));
+            let m = Manifold::compile(&captured, [1, 1]);
+            assert_eq!(m.eval_at(36.5, 42.5), -6.);
+            assert_eq!(m.eval_at(20.5, 0.5), 20.);
+        }
+    }
+
+    #[test]
     fn abandoned_starts_finish_in_bounded_batches_including_the_tail() {
         // Simulate every other producer being descheduled after announcing
         // work. This region needs more than one batch and includes short edges.
@@ -304,7 +378,12 @@ mod tests {
     #[test]
     fn a_busy_tile_leaves_other_tiles_available() {
         let grid = [32, 16];
-        let plane = Plane::new(DiscreteParam::new(grid), &Kernel::x(), grid);
+        let plane = Plane::new(
+            DiscreteParam::new(grid),
+            &Kernel::x(),
+            grid,
+            jit_cache::compile,
+        );
         plane.states[0].store(STARTED, Ordering::Relaxed);
         let mut deferred = None;
         plane.fill(IndexRange::new(0, 0, 32, 16), |i| {

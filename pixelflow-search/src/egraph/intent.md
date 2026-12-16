@@ -5,6 +5,7 @@ meaning, grown by rewrite rules under a budget counted in rule applications, and
 under a cost. `Optimizer::run` is its one entry; the five laws of §8 are its contract.
 
 ## Owns
+- `traversal.rs` derives ordered products of adjacent batches on the saturated scalar graph and checks which products realize the extracted term.
 - The store and the runner: `EGraph` (hash-consing, `union`, `rebuild`; a node arena whose index is the
   node's id and its provenance tag, a member list per class threaded through the arena (`next` per node,
   `head` and `tail` per class) and the live set the store restates at each write that can change it, the per-class
@@ -36,7 +37,7 @@ under a cost. `Optimizer::run` is its one entry; the five laws of §8 are its co
 
 ## Contract
 `mod.rs` declares the modules and re-exports `Optimizer`, `Budget`, `Optimized`, `EGraph`, `Saturation`,
-`Limits`, `SaturationStop`, `insert`, `Declined`, `Vocabulary`, `Rewrite`, `RewriteAction`, `RuleSet`,
+`Limits`, `SaturationStop`, `insert`/`inserted_class_count` (over a `Term`), `Declined`, `Vocabulary`, `Rewrite`, `RewriteAction`, `RuleSet`,
 `SaturationConfig`, `CostModel`, `CostFunction`, `extract_dag`, `ExtractedDAG`, `Provenance`.
 
 ## Enforced by

@@ -567,8 +567,7 @@ fn run_trajectory(
         .hard_ceiling(SATURATE_TIMEOUT);
     let mut egraph = optimizer.egraph();
     let root_class = pixelflow_search::egraph::insert(
-        arena,
-        root,
+        arena.term(root),
         &mut egraph,
         pixelflow_search::egraph::Vocabulary::Templates,
     )

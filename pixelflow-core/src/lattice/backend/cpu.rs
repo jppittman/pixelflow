@@ -132,11 +132,12 @@ impl IndexRange {
     }
 }
 
-impl super::SampleLine for crate::Manifold {
-    fn collapse_into(&mut self, range: IndexRange, out: &mut [f32]) {
+impl crate::Manifold {
+    /// Fill one row using the power-of-two regions prepared for a device pull.
+    pub fn collapse_into(&self, range: IndexRange, out: &mut [f32]) {
         assert_eq!(range.rows(), 1);
         assert_eq!(range.width(), out.len());
-        // A native caller can precompile just the powers of two and cover
+        // A caller can precompile just the powers of two and cover
         // every shorter pull without a compile on the device thread.
         let mut x = range.x0();
         let mut remaining = out;

@@ -5,8 +5,14 @@
 //! [`Point::surface`] groups hits in one local space. Each [`Hit`]
 //! supplies continuous coverage. [`Surface::select`] uses their combined
 //! support to skip the complete material outside its antialiasing fringe.
-use crate::scene3d::Rgba;
+use crate::colors::Rgba;
 use pixelflow_core::{DiscreteManifold, Kernel};
+/// Paint a signed distance measured in pixels with a one-pixel antialiasing ramp.
+#[must_use]
+pub fn paint(material: impl Into<Rgba>, distance: &Kernel, back: &Rgba) -> Rgba {
+    crate::colors::tint(material, k(0.5).sub(distance), back)
+}
+
 mod fields {
     use pixelflow_compiler::kernel;
     kernel! {

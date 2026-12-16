@@ -371,3 +371,30 @@ fn control_the_fold_without_the_if() {
     let k = fold_of(&x()).add(&y());
     check("no select", &k, |x, y| fold_ref(x) + y);
 }
+
+/// The first mask overlaps the second and third. Check all hit paths and
+/// the final fallback, including batches which cross a boundary.
+#[test]
+fn priority_chain_preserves_the_first_match_and_the_tail() {
+    let common = x().add(&y()).add(&c(1.)).sqrt();
+    let first = x().lt(&c(13.));
+    let second = x().lt(&c(37.));
+    let third = x().lt(&c(66.));
+    let field = first.select(
+        common.neg(),
+        second.select(common.add(&c(4.)), third.select(common.mul(&c(3.)), -100.)),
+    );
+    check_at("priority chain", 83, &field, |x, y| {
+        let s = (x + y + 1.).sqrt();
+        if x < 13. {
+            return -s;
+        }
+        if x < 37. {
+            return s + 4.;
+        }
+        if x < 66. {
+            return s * 3.;
+        }
+        -100.
+    });
+}

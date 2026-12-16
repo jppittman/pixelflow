@@ -56,10 +56,9 @@ mod sema;
 #[cfg(test)]
 mod tests;
 
-use pixelflow_ir::OpKind;
 use pixelflow_ir::arena::{ExprArena, ExprId};
-use pixelflow_ir::expr::ExprData;
 use pixelflow_ir::optimize::{Identity, Optimize, Rewritten};
+use pixelflow_ir::{ExprData, OpKind};
 use pixelflow_search::Saturate;
 use proc_macro::TokenStream;
 

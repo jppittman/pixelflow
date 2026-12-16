@@ -23,9 +23,9 @@ link signature shared by kernel clones require `std`.
   contradict the algebraic rewrites.
 
 ## Never
-- No consumer knows the arena's layout. A walker asks `children` and
-  `ExprNode`, never a variant's raw offsets or arity; `Nary`'s offsets are
-  not published, and a `push_*` is never assumed to return a fresh id.
+- No consumer knows the arena's layout. A reader takes a `Node` (`at`,
+  `kids`, `children`, `dag().iter()`, `side_table`); an `ExprId` is minted and
+  read only by the arena, and a `push_*` is never assumed to return a fresh id.
 - No evaluation, no interpreter, no per-batch entry, no vector, no width, no
   memory read: there is no `eval`, `Gather` is not a language op, and a
   table is a discrete kernel evaluated by the backend.
@@ -33,14 +33,14 @@ link signature shared by kernel clones require `std`.
   construction unchanged, so the chain rule holds under a warp and a fold's
   shape is extraction's to choose.
 - No schedule: the lattice's traversal is the backend's (`pixelflow-codegen`
-  writes the loops; `ExprNode::Write` is gone). `OpKind::Seq`/`Monoid::SEQ`
+  writes the loops; a `Write` node is gone). `OpKind::Seq`/`Monoid::SEQ`
   remain, the unit monoid those loops are over (DENOTATION §7).
 - No `std` outside `store`.
 
 ## Contract
 `src/lib.rs` re-exports the surface: `Kernel`, `Uniform`, `Bits`, `OpKind`,
 `Fold`/`FoldHeader`/`Bound`/`KnownRange`/`Monoid`/`Binder`, `KernelKey`, `KernelStore`, `Variance`/`LatticeShape`,
-`ExprArena`/`ExprId`/`ExprNode`, `Dag`/`Node`/`Rooted`, `Term`, `Ir`/`Shape`/`Children`,
+`ExprArena`/`ExprId`/`ExprData`, `Dag`/`Node`/`Rooted`/`SideTable`, `Term`,
 `Optimize`/`Identity`/`Then`, `passes`, `dyadic`, `library`. Readers take a
 `Term`; nothing public maps a `Kernel` to an `ExprArena` (one-term-two-phases).
 Only compiler crates depend on it (`pixelflow-codegen`, `pixelflow-search`,
@@ -52,19 +52,19 @@ Only compiler crates depend on it (`pixelflow-codegen`, `pixelflow-search`,
   std-feature-off builds").
 - `pixelflow-compiler/tests/derivative_under_warp.rs` (a `Dwrt` survives
   composition); `pixelflow-search/tests/ir_insert.rs` (names and folds reach
-  the e-graph intact).
+  the e-graph intact); `tests/node_kids.rs` (`Node` as the read API).
 - desloppify `invariant-in-comment` (`overloaded_type`: one lane carrying
   real, integer and mask), `mask-is-not-a-number`, `control-plane-64-bit`.
-- The `ExprNode` size assertion is a tripwire against an accident, not a
-  width to design against (CLAUDE.md).
+- `expr.rs`'s `ExprData` size test measures a node; it is not a width to
+  design against (CLAUDE.md).
 - `pixelflow-ir/src/lit.rs`'s tests, and `pixelflow-search/tests/fold_exactness.rs`
   (`a_mask_and_the_nan_sharing_its_lane_are_two_classes`): a true mask and
   the NaN that shares its lane are two literals, two arena nodes and two
   e-classes.
 
 ## Behind
-- `ExprId(pub u32)` is public and forgeable, and `ExprNode` is a second read
-  API beside `Node`: one-term-two-phases U7 (optional, not done).
+- The id width (u32) is against the 64-bit control-plane rule; it is now
+  private to the arena and dag, and widening it is an open decision.
 - A constant is typed (`Lit`), but a node is not: a lane is a real or an integer
   by convention, a computed mask a lane like any other. Node sorts and `Lit::Int`
   are ruled (kernels-evaluate-kernels §2) and wait on the arena-is-typed T3.

@@ -18,9 +18,13 @@ mod error;
 // Select native host services separately from the portable browser compiler.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub mod emit;
+#[cfg(target_os = "wasi")]
+#[path = "web/executable.rs"]
+pub mod emit;
+mod guards;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub mod isa;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_os = "wasi"))]
 pub mod jit_cache;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub use isa::jit_vector_bytes;
@@ -28,12 +32,13 @@ pub use isa::jit_vector_bytes;
 pub use pipeline::legalize;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub mod metal;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod pass;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod pipeline;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod program;
+mod schedule;
+mod selection;
+mod shader;
 
 /// Device comparison entry point for the opt-in schedule benchmarks.
 #[cfg(all(feature = "metal", feature = "schedule-experiment"))]
@@ -57,3 +62,6 @@ pub mod web;
 mod wgsl;
 pub use error::CompileError;
 pub use pixelflow_ir::key::fnv1a64;
+
+#[cfg(test)]
+mod guard_tests;

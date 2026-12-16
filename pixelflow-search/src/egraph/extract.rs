@@ -13,7 +13,7 @@ use super::provenance::ENodeId;
 use alloc::collections::BinaryHeap;
 use alloc::vec::Vec;
 use core::cmp::Reverse;
-use pixelflow_ir::{Children, ExprArena, ExprId, Ir, LatticeShape, Lit, OpKind, Shape, Variance};
+use pixelflow_ir::{ExprArena, ExprId, LatticeShape, Lit, OpKind, Variance};
 
 /// A witnessed choice map: an e-graph, a root e-class, and a well-founded
 /// choice function from every e-class reachable from `root` to the node
@@ -578,6 +578,27 @@ fn choices_have_cycle_from(egraph: &EGraph, root: EClassId, choices: &[Option<us
     false
 }
 
+/// Push `op` over `operands` into `arena`, at the count the operands give.
+///
+/// One to three operands are the arena's unary, binary and ternary builders,
+/// which check the arity; any other count goes to `push_nary`, which checks
+/// none, so the arity is asserted here (`Tuple` takes any count).
+fn push_op(arena: &mut ExprArena, op: OpKind, operands: &[ExprId]) -> ExprId {
+    match *operands {
+        [a] => arena.push_unary(op, a),
+        [a, b] => arena.push_binary(op, a, b),
+        [a, b, c] => arena.push_ternary(op, a, b, c),
+        _ => {
+            assert!(
+                op.takes(operands.len()),
+                "extraction: {op:?} given {} operands",
+                operands.len()
+            );
+            arena.push_nary(op, operands)
+        }
+    }
+}
+
 /// The operand classes of an operation node, a shift's one operand included;
 /// none for any other node, which is what the reachability walks below follow.
 fn operation_operands(node: Option<&ENode>) -> &[EClassId] {
@@ -946,42 +967,50 @@ impl Selection {
                     .iter()
                     .map(|&operand| ids[operand]),
             );
-            let shape = match self.node(egraph, position) {
-                ENode::Var(var) => Shape::Var(*var),
-                ENode::Const(lit) => Shape::Const(*lit),
+            let id = match self.node(egraph, position) {
+                ENode::Collect { .. }
+                | ENode::At { .. }
+                | ENode::Pair(_)
+                | ENode::Lift { .. }
+                | ENode::Extent(_) => {
+                    unreachable!("a collection cannot occur inside a scalar expression")
+                }
+                ENode::Var(var) => arena.push_var(*var),
+                ENode::Const(lit) => arena.push_lit(*lit),
                 // One slot per distinct identity, and the assertion that a
                 // repeat identity agrees on extents, both live in
-                // `ExprArena`'s `embed`: declaring a buffer is what the
+                // `declare_buffer`: declaring a buffer is what the
                 // destination representation does, not what the selection does.
-                ENode::Buffer(decl) => Shape::Buffer(*decl),
+                ENode::Buffer(decl) => {
+                    let slot = arena.declare_buffer(*decl);
+                    arena.push_buffer(slot)
+                }
                 // Same rule: the decl (identity and default) is redeclared by
                 // the destination arena, one slot per identity.
-                ENode::Uniform(decl) => Shape::Uniform(*decl),
+                ENode::Uniform(decl) => {
+                    let slot = arena.declare_uniform(*decl);
+                    arena.push_uniform(slot)
+                }
                 // The slot index is the whole node; it means the same thing in
                 // the destination arena.
-                ENode::Param(slot) => Shape::Param(*slot),
+                ENode::Param(slot) => arena.push_param(*slot),
                 // A unit comes back as its name: its body is optimized by
                 // itself and linked after extraction
                 // (`pixelflow_ir::passes::link`).
-                ENode::Ref { key } => Shape::Ref(*key),
-                ENode::Op { op, .. } => Shape::Op(*op, Children::Many(&operand_ids)),
+                ENode::Ref { key } => arena.push_ref(*key),
+                ENode::Op { op, .. } => push_op(&mut arena, *op, &operand_ids),
                 ENode::Shift {
                     direction, count, ..
                 } => {
-                    operand_ids.push(arena.embed(Shape::Const(Lit::Real(count.literal()))));
-                    Shape::Op(direction.op(), Children::Many(&operand_ids))
+                    operand_ids.push(arena.push_lit(Lit::Real(count.literal())));
+                    push_op(&mut arena, direction.op(), &operand_ids)
                 }
                 ENode::Reduce { header, .. } => {
                     let (lo, hi) = header.attach(operand_ids[1..].iter().copied());
-                    Shape::Reduce {
-                        fold: header.fold(),
-                        lo,
-                        hi,
-                        body: operand_ids[0],
-                    }
+                    arena.push_reduce(header.fold(), lo, hi, operand_ids[0])
                 }
             };
-            ids.push(arena.embed(shape));
+            ids.push(id);
         }
         let root = *ids.last().expect("a selection holds at least its root");
         (arena, root)
@@ -1019,8 +1048,16 @@ impl Selection {
         problem: Problem<'_>,
         pricing: &Pricing<'_, C>,
     ) -> ChoiceCost {
+        self.price_evaluations(problem, pricing.costs, |v| pricing.shape.evals(v))
+    }
+
+    pub(super) fn price_evaluations<C: CostFunction>(
+        &self,
+        problem: Problem<'_>,
+        costs: &C,
+        evals: impl Fn(Variance) -> u64,
+    ) -> ChoiceCost {
         let egraph = problem.egraph();
-        let Pricing { costs, shape } = *pricing;
         let mut tree: Vec<usize> = Vec::with_capacity(self.len());
         let mut variance: Vec<Variance> = Vec::with_capacity(self.len());
         let mut owns: Vec<usize> = Vec::with_capacity(self.len());
@@ -1046,7 +1083,7 @@ impl Selection {
             // the same literals.
             let twin = node.literal_twin(|class| self.node(egraph, pick_of(class)).literal());
             let form = twin.as_ref().unwrap_or(node);
-            let own = weighted_own(costs, form, shape.evals(node_variance));
+            let own = weighted_own(costs, form, evals(node_variance));
             // Saturating throughout: a tree cost is exponential in the sharing
             // it refuses to price, so it reaches the ceiling on real inputs,
             // and a fold whose monoid has no combiner is priced
@@ -2244,6 +2281,13 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder> Settling for TreePricer<'_,
         let form = twin.as_ref().unwrap_or(node);
         let own = weighted_own(self.dp.costs, form, self.dp.shape.evals(var));
         let cost = match node {
+            ENode::Collect { .. }
+            | ENode::At { .. }
+            | ENode::Pair(_)
+            | ENode::Lift { .. }
+            | ENode::Extent(_) => {
+                unreachable!("a collection cannot occur inside a scalar expression")
+            }
             ENode::Var(_)
             | ENode::Const(_)
             | ENode::Buffer(_)
@@ -3105,6 +3149,13 @@ mod tests {
                 let node_var = node_variance(egraph.as_frozen(), node, &best_var, canonical);
                 let own = weighted_own(costs, node, shape.evals(node_var));
                 let this_node_cost = match node {
+                    ENode::Collect { .. }
+                    | ENode::At { .. }
+                    | ENode::Pair(_)
+                    | ENode::Lift { .. }
+                    | ENode::Extent(_) => {
+                        unreachable!("a collection cannot occur inside a scalar expression")
+                    }
                     ENode::Var(_)
                     | ENode::Const(_)
                     | ENode::Buffer(_)
@@ -3231,9 +3282,12 @@ mod tests {
                 applications: Some(20_000),
             });
         let mut egraph = optimizer.egraph();
-        let root =
-            super::super::insert(&arena, cur, &mut egraph, super::super::Vocabulary::Runtime)
-                .expect("the SDF arena is representable");
+        let root = super::super::insert(
+            arena.term(cur),
+            &mut egraph,
+            super::super::Vocabulary::Runtime,
+        )
+        .expect("the SDF arena is representable");
         let optimized = optimizer.run(&mut egraph, root);
         assert!(
             optimized.stats.classes > 500,
@@ -3415,7 +3469,7 @@ mod tests {
         // chosen literal into the fold.
         let (out, out_root, _) = extract(&alone, value, &costs);
         assert_eq!(
-            out.known_range(out_root).map(|range| range.range()),
+            out.at(out_root).known_range().map(|range| range.range()),
             Some(0..40)
         );
     }
@@ -3758,7 +3812,7 @@ mod tests {
         let (arena, root) = dag.to_arena(egraph.as_frozen());
 
         assert_eq!(arena.len(), 1);
-        assert_eq!(root.0, 0);
+        assert_eq!(*arena.at(root), pixelflow_ir::ExprData::Var(0));
         assert_eq!(cost, 0); // Leaf nodes (Var/Const) have cost 0
     }
 
@@ -3774,7 +3828,7 @@ mod tests {
         let (arena, root) = dag.to_arena(egraph.as_frozen());
 
         assert_eq!(arena.len(), 3); // Add + X + Y
-        assert_eq!(root.0, 2);
+        assert_eq!(*arena.at(root), pixelflow_ir::ExprData::Op(OpKind::Add));
     }
 
     #[test]
@@ -3809,12 +3863,12 @@ mod tests {
         // Cheapest form is `x + x`: Add(4) + Var(0) + Var(0) = 4.
         assert_eq!(cost, costs.cost(pixelflow_ir::OpKind::Add));
 
-        let root_node = arena.node(root);
+        let root_node = *arena.at(root);
         assert!(
             matches!(
                 root_node,
-                pixelflow_ir::arena::ExprNode::Binary(pixelflow_ir::OpKind::Add, _, _)
-            ),
+                pixelflow_ir::ExprData::Op(pixelflow_ir::OpKind::Add)
+            ) && arena.at(root).child_count() == 2,
             "extraction with the latency-prior cost model should pick the Add form, got {root_node:?}"
         );
     }
@@ -3837,9 +3891,8 @@ mod tests {
     impl Reranker for TableReranker<'_> {
         fn score(&self, _extraction: &Extraction<'_>, arena: &pixelflow_ir::ExprArena) -> f64 {
             let mut total = 0.0f64;
-            for i in 0..arena.len() {
-                let id = pixelflow_ir::ExprId(i as u32);
-                total += self.costs.cost(arena.kind(id)) as f64;
+            for n in arena.dag().iter() {
+                total += self.costs.cost(n.kind()) as f64;
             }
             total
         }
@@ -3873,12 +3926,12 @@ mod tests {
             search_cost, dag.total_cost as f64,
             "swap-refinement search must reach the same additive cost as extract_dag's DP"
         );
-        let root_node = arena.node(root);
+        let root_node = *arena.at(root);
         assert!(
             matches!(
                 root_node,
-                pixelflow_ir::arena::ExprNode::Binary(pixelflow_ir::OpKind::Add, _, _)
-            ),
+                pixelflow_ir::ExprData::Op(pixelflow_ir::OpKind::Add)
+            ) && arena.at(root).child_count() == 2,
             "swap search should have converged on the Add form, got {root_node:?}"
         );
     }
@@ -3898,8 +3951,7 @@ mod tests {
         let extractor = IncrementalExtractor::new(&reranker, 8);
         let (_cost, extraction) = extractor.extract_choices_only(&egraph, merged);
         let (arena, root) = extraction.to_selection().to_arena(egraph.as_frozen());
-        assert!(!arena.is_empty());
-        assert!(root.0 < arena.len() as u32);
+        assert!(arena.term(root).node_count() <= arena.len());
     }
 
     // ========================================================================
@@ -4003,6 +4055,13 @@ mod tests {
     impl CostFunction for VarAboveTwoNegs {
         fn node_cost(&self, node: &ENode, _parent: Option<pixelflow_ir::OpKind>) -> usize {
             match node {
+                ENode::Collect { .. }
+                | ENode::At { .. }
+                | ENode::Pair(_)
+                | ENode::Lift { .. }
+                | ENode::Extent(_) => {
+                    unreachable!("a collection cannot occur inside a scalar expression")
+                }
                 ENode::Var(_) => VAR_ABOVE_TWO_NEGS,
                 ENode::Op { .. } | ENode::Shift { .. } | ENode::Reduce { .. } => 1,
                 ENode::Const(_)
@@ -4033,10 +4092,7 @@ mod tests {
         assert_eq!(dag.total_cost, VAR_ABOVE_TWO_NEGS);
         assert_eq!(dag.dag_cost, VAR_ABOVE_TWO_NEGS);
         let (arena, root) = dag.to_arena(egraph.as_frozen());
-        assert!(matches!(
-            arena.node(root),
-            pixelflow_ir::arena::ExprNode::Var(_)
-        ));
+        assert!(matches!(*arena.at(root), pixelflow_ir::ExprData::Var(_)));
     }
 
     // ========================================================================
@@ -4286,7 +4342,11 @@ mod tests {
 
         assert_eq!(arena.len(), 3, "X + Y should have exactly 3 arena nodes");
         // Root should be the last node (post-order: X, Y, Add)
-        assert_eq!(root_id.0, 2, "root ExprId should be 2 (the Add node)");
+        assert_eq!(
+            arena.dag().iter().position(|n| arena.id_of(n) == root_id),
+            Some(2),
+            "root ExprId should be 2 (the Add node)"
+        );
     }
 
     /// A shift reaches the arena as the arena spells it, its count a `Const`
@@ -4323,8 +4383,8 @@ mod tests {
         let eroot = expected.push_binary(OpKind::Add, eshl, emul);
         assert_eq!(arena_root, eroot);
         assert_eq!(
-            arena.nodes().collect::<Vec<_>>(),
-            expected.nodes().collect::<Vec<_>>(),
+            nodes_of(&arena),
+            nodes_of(&expected),
             "the count is emitted at the shift, and the Mul reuses it"
         );
     }
@@ -4362,8 +4422,8 @@ mod tests {
         let eroot = expected.push_binary(OpKind::Add, ereduce, e3);
         assert_eq!(arena_root, eroot);
         assert_eq!(
-            arena.nodes().collect::<Vec<_>>(),
-            expected.nodes().collect::<Vec<_>>(),
+            nodes_of(&arena),
+            nodes_of(&expected),
             "the count is the Const under the fold and beside it"
         );
     }
@@ -4389,7 +4449,11 @@ mod tests {
             2,
             "X * X should have exactly 2 arena nodes (X shared)"
         );
-        assert_eq!(root_id.0, 1, "root ExprId should be 1 (the Mul node)");
+        assert_eq!(
+            arena.dag().iter().position(|n| arena.id_of(n) == root_id),
+            Some(1),
+            "root ExprId should be 1 (the Mul node)"
+        );
     }
 
     /// A hand-built full choice map sealed by `from_backfill` materializes the
@@ -4420,6 +4484,15 @@ mod tests {
     // The reported cost describes the returned term (#1111)
     // ========================================================================
 
+    /// Every node with the ids of its children, in construction order.
+    fn nodes_of(arena: &ExprArena) -> Vec<(pixelflow_ir::ExprData, Vec<pixelflow_ir::ExprId>)> {
+        arena
+            .dag()
+            .iter()
+            .map(|n| (*n, n.children().map(|c| arena.id_of(c)).collect()))
+            .collect()
+    }
+
     /// Latency-prior DAG cost of a materialized arena: every reachable
     /// operation priced once, leaves free — the independent statement of
     /// what [`ExtractedDAG::dag_cost`] claims, computed from the arena
@@ -4431,28 +4504,29 @@ mod tests {
         root: pixelflow_ir::ExprId,
         costs: &CostModel,
     ) -> usize {
-        use pixelflow_ir::arena::ExprNode;
-        let mut seen = alloc::vec![false; arena.len()];
-        let mut stack = alloc::vec![root];
+        use pixelflow_ir::ExprData;
+        let mut seen = arena.dag().side_table(false);
+        let mut stack = alloc::vec![arena.at(root)];
         let mut total = 0usize;
-        while let Some(id) = stack.pop() {
-            if core::mem::replace(&mut seen[id.0 as usize], true) {
+        while let Some(n) = stack.pop() {
+            if core::mem::replace(&mut seen[n], true) {
                 continue;
             }
-            let kind = match arena.node(id) {
-                ExprNode::Var(_)
-                | ExprNode::Const(_)
-                | ExprNode::Buffer(_)
-                | ExprNode::Uniform(_) => None,
-                ExprNode::Unary(k, _)
-                | ExprNode::Binary(k, _, _)
-                | ExprNode::Ternary(k, _, _, _) => Some(k),
-                other => panic!("unexpected extracted node {other:?}"),
+            let kind = match (*n, n.child_count()) {
+                (
+                    ExprData::Var(_)
+                    | ExprData::Const(_)
+                    | ExprData::Buffer(_)
+                    | ExprData::Uniform(_),
+                    _,
+                ) => None,
+                (ExprData::Op(k), 1..=3) => Some(k),
+                (other, _) => panic!("unexpected extracted node {other:?}"),
             };
             if let Some(k) = kind {
                 total = total.saturating_add(costs.cost(k));
             }
-            stack.extend(arena.children(id));
+            stack.extend(n.children());
         }
         total
     }
@@ -4616,6 +4690,13 @@ mod tests {
     impl CostFunction for SinAboveTheCycleSentinel {
         fn node_cost(&self, node: &ENode, _parent: Option<pixelflow_ir::OpKind>) -> usize {
             match node {
+                ENode::Collect { .. }
+                | ENode::At { .. }
+                | ENode::Pair(_)
+                | ENode::Lift { .. }
+                | ENode::Extent(_) => {
+                    unreachable!("a collection cannot occur inside a scalar expression")
+                }
                 ENode::Op { op, .. } if *op == pixelflow_ir::OpKind::Sin => usize::MAX / 2,
                 ENode::Op { .. } | ENode::Shift { .. } | ENode::Reduce { .. } => 1,
                 ENode::Var(_)
@@ -4701,10 +4782,12 @@ mod tests {
 
         // The whole term still materializes.
         let (arena, arena_root) = dag.to_arena(egraph.as_frozen());
-        assert!(matches!(
-            arena.node(arena_root),
-            pixelflow_ir::arena::ExprNode::Unary(pixelflow_ir::OpKind::Sin, _)
-        ));
+        assert!(
+            matches!(
+                *arena.at(arena_root),
+                pixelflow_ir::ExprData::Op(pixelflow_ir::OpKind::Sin)
+            ) && arena.at(arena_root).child_count() == 1
+        );
     }
 
     /// A cyclic map names no term, so it has no price: pricing is a fold over

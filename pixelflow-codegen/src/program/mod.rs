@@ -7,12 +7,12 @@
 //! produces and what allocation and emission consume, which is why it lives
 //! under neither. The stages that build it are [`Nest`], [`Own`] and [`Layout`].
 
+mod demand;
 mod lattice;
 mod layout;
 mod lower;
 mod ownership;
 mod scopes;
-mod tree;
 pub(crate) use lattice::{Collapse, Domain, Factored};
 pub(crate) use layout::Layout;
 pub(crate) use lower::arena_to_schedule;
@@ -65,6 +65,7 @@ pub(crate) struct Def {
 /// The trips a loop of unknown count is priced at: the cost model's pick, which
 /// the emitter's traffic report carries as an estimate. Named here, outside
 /// `emit`, which does not name the search crate.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub(crate) use pixelflow_search::egraph::DEFAULT_UNKNOWN_TRIPS;
 
 /// Info about an operation in the schedule.
@@ -255,6 +256,12 @@ macro_rules! legal_ops {
             pub(crate) const ALL: &'static [Self] = &[$(Self::$op),+];
         }
 
+        impl From<$name> for OpKind {
+            fn from(op: $name) -> Self {
+                match op { $($name::$op => Self::$op,)+ }
+            }
+        }
+
         impl Legal for $name {
             fn of(kind: OpKind) -> Option<Self> {
                 match kind {
@@ -370,6 +377,7 @@ pub(crate) enum Scope {
 /// [`Flow`] ([`Layout`]). A stage cannot be handed a nest its predecessor has
 /// not run on.
 pub(crate) struct ScopedSchedule<A> {
+    pub(super) product: Option<pixelflow_search::runtime::ProductFold>,
     /// What runs once per call.
     pub(super) body: ScopeRegion<A>,
     /// The surviving folds, in [`Scope::Fold`] order — every one of them,
@@ -448,7 +456,11 @@ impl<A> ScopedSchedule<A> {
                 analysis,
             })
             .collect();
-        ScopedSchedule { body, folds }
+        ScopedSchedule {
+            body,
+            folds,
+            product: self.product,
+        }
     }
 }
 
@@ -461,15 +473,13 @@ pub(crate) enum IfArm {
     False,
 }
 
-/// How a scope's schedule runs: its defs in order, with each arm that owns
-/// work nested as the block it is, immediately before its `If` (`layout`).
-/// Selection walks it and emits the guard and the block after it around each
-/// arm; nothing recovers a region from a position.
+/// How a scope runs. Each `If` flushes pending work under its guard path
+/// before the blend. Later selects can reuse values from that path.
 #[derive(Debug)]
 pub(crate) struct Flow {
     /// What the scope runs, outermost.
     pub(super) items: Vec<Item>,
-    /// Every arm that owns work, in the order of their `If`s.
+    /// Nonempty blocks in flush order. One guard may open several blocks.
     pub(super) arms: Vec<ArmBlock>,
 }
 
@@ -482,14 +492,17 @@ pub(crate) enum Item {
     Arm(usize),
 }
 
-/// An arm of an `If` that owns work of its own: skipped when no lane of the
-/// mask selects it.
+/// A single select edge or the demand shared by sibling edges.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Guard {
+    Edge(ValueId, IfArm),
+    Any(demand::Paths),
+}
+
+/// A block that can be skipped when no lane needs its definitions.
 #[derive(Debug)]
 pub(crate) struct ArmBlock {
-    /// Which arm of its `If`.
-    pub(super) arm: IfArm,
-    /// The `If`'s mask, bound before the block begins.
-    pub(super) mask: ValueId,
+    pub(super) guard: Guard,
     /// What the arm runs.
     pub(super) items: Vec<Item>,
 }

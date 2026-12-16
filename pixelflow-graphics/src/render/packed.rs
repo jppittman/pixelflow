@@ -20,48 +20,14 @@
 //! one channel and no pack — it knows lattices, buffers and bit patterns and
 //! nothing about colour. This is where byte lanes and pixel formats begin.
 
-use pixelflow_core::{KernelFn, Lattice, Manifold, PlaneRegion, UniformBlock};
+use pixelflow_core::{Lattice, Manifold, PlaneRegion, UniformBlock};
+use pixelflow_ir::Kernel;
 use pixelflow_ir::arena::UniformDecl;
-use pixelflow_ir::{Bits, Kernel};
 
-use crate::scene3d::Rgba;
-
-pixelflow_compiler::kernel! {
-    fn byte(value: f32) -> u32 {
-        (value * 255.0).clamp(0.0, 255.0).trunc_to_int()
-    }
-
-    /// Pack normalized channels in physical byte order, low byte first.
-    pub fn ColorCube(r: f32, g: f32, b: f32, a: f32) -> u32 {
-        byte(r) | (byte(g) << 8) | (byte(b) << 16) | (byte(a) << 24)
-    }
-}
-
-/// Pack logical RGBA fields for a particular pixel format.
-///
-/// # Panics
-/// If the format does not assign four distinct byte lanes.
-pub fn color_cube_for<P: super::Pixel>() -> KernelFn<4, impl Fn([Kernel; 4]) -> Bits> {
-    ColorCube
-        .kernel()
-        .at(byte_order(super::scene::packed_shifts_of::<P>(
-            "color_cube_for",
-        )))
-}
-
-fn byte_order(shifts: [u32; 4]) -> KernelFn<4, impl Fn([Kernel; 4]) -> [Kernel; 4]> {
-    let mut slots = [0, 1, 2, 3];
-    slots.sort_unstable_by_key(|&i| shifts[i]);
-    assert_eq!(
-        slots.map(|i| shifts[i]),
-        [0, 8, 16, 24],
-        "shifts {shifts:?} must be a permutation of the byte lanes"
-    );
-    KernelFn::new(move |rgba| {
-        let mut channels = rgba.map(Some);
-        slots.map(|i| channels[i].take().expect("validated channel permutation"))
-    })
-}
+use crate::colors::Rgba;
+pub use crate::colors::{ColorCube, color_cube_for};
+#[cfg(test)]
+use pixelflow_core::KernelFn;
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
 mod surface {
@@ -108,15 +74,7 @@ pub(super) use surface::surface_kernel;
 /// (`selecting_packed_words_is_selecting_the_channels`).
 #[must_use]
 pub fn packed_kernel(color: &Rgba, shifts: [u32; 4]) -> Kernel {
-    let cube = ColorCube.kernel().at(byte_order(shifts));
-    color
-        .fold(
-            &|channels| cube.apply(channels.clone()),
-            &|mask, if_true: Bits, if_false: Bits| Bits::select(mask, &if_true, &if_false),
-        )
-        // The single named exit from the bit domain: the packed pattern IS the
-        // kernel's output.
-        .into_kernel()
+    color.packed(shifts)
 }
 
 /// At most two compiled programs. Choose the schedule before binding, once
@@ -254,7 +212,11 @@ impl PackedManifold {
     pub(super) fn on_lattice(field: &Kernel, shifts: [u32; 4], lattice: &Lattice) -> Self {
         Self {
             shifts,
-            program: lattice.compile_pixels(field),
+            program: Manifold::compile_pixel_bands(
+                field,
+                lattice.extent,
+                Manifold::DEFAULT_BAND_ROWS,
+            ),
         }
     }
 
@@ -332,8 +294,8 @@ pub struct PackedFrame {
 }
 
 impl PackedFrame {
-    pub(super) fn band_rows(&self) -> usize {
-        self.frame.preferred_band_rows()
+    pub(super) fn manifold(&self) -> &Manifold {
+        &self.frame
     }
 
     /// The byte lanes these words are packed into.
@@ -381,8 +343,9 @@ mod tests {
     use super::*;
     use crate::test_support::{owned_term, program_digest};
     use pixelflow_core::Lattice;
+    use pixelflow_ir::ExprData;
     use pixelflow_ir::OpKind;
-    use pixelflow_ir::arena::{ExprArena, ExprId, ExprNode};
+    use pixelflow_ir::arena::{ExprArena, ExprId};
     use pixelflow_search::runtime::optimize_runtime;
 
     const RGBA: [u32; 4] = [0, 8, 16, 24];
@@ -482,8 +445,9 @@ mod tests {
         let (arena, _) = owned_term(&field);
         assert_eq!(
             arena
-                .nodes()
-                .filter(|(_, node)| matches!(node, ExprNode::Ternary(OpKind::If, ..)))
+                .dag()
+                .iter()
+                .filter(|n| matches!((**n, n.child_count()), (ExprData::Op(OpKind::If), 3)))
                 .count(),
             1
         );
@@ -633,20 +597,15 @@ mod tests {
     /// The counts of every `Shl` the program reaches from `root`, one entry per
     /// shift node, ascending.
     fn shift_counts(arena: &ExprArena, root: ExprId) -> Vec<u32> {
-        let mut seen = std::collections::BTreeSet::new();
-        let mut stack = vec![root];
         let mut counts = Vec::new();
-        while let Some(id) = stack.pop() {
-            if !seen.insert(id) {
-                continue;
-            }
-            if let ExprNode::Binary(OpKind::Shl, _, count) = arena.node(id) {
-                match arena.node(count) {
-                    ExprNode::Const(pixelflow_ir::Lit::Real(c)) => counts.push(c as u32),
+        for n in arena.at(root).descendants() {
+            let n_kids = n.kids();
+            if let (ExprData::Op(OpKind::Shl), &[_, count]) = (*n, &*n_kids) {
+                match *count {
+                    ExprData::Const(pixelflow_ir::Lit::Real(c)) => counts.push(c as u32),
                     other => panic!("a shift's count is {other:?}, not a real literal"),
                 }
             }
-            stack.extend(arena.children(id));
         }
         counts.sort_unstable();
         counts

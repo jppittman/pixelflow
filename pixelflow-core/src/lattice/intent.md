@@ -9,8 +9,7 @@
 - `RecordKernel<R>` and `RecordTable<R>` project existing scalar handles.
   `RecordManifold<R>` compiles distinct CPU planes at one extent, shares
   comparison units and binds a single argument snapshot to every plane.
-- Portable ranges and cycle lengths. The native and linked row backends
-  consume the same `IndexRange` through `SampleLine`.
+- Native and WASI consume the same `IndexRange` through `Manifold::collapse_into`.
 - The law: `Lattice` has one field, so no origin turns it into `f ∘ shift`.
 - Where a sample is taken. `PlaneRegion`'s origin is private; each constructor
   fixes one convention: `at_index` (the raw index, for `collapse` and
@@ -30,13 +29,17 @@
 - `Lattice::sample_x` may tabulate a certified whole-sample cycle. Its
   `DiscreteManifold::kernel` follows the same traversal as a live kernel.
   The caller reduces the absolute integer origin before float conversion.
+- `Lattice::export_x` extracts the continuous body before sampling.
+  `compile_x` checks the source signature and binds local slots before
+  specializing the device clock and resident regions. Both the cycle
+  bake and the live field skip search when an image is supplied.
 - No lane, width or ISA name in the code here; the batch and tail are the JIT's.
 - No unchecked plane. `Manifold::check` checks strided regions.
   Converting an `IndexRange` to a `PlaneRegion` checks exact sample indices.
 
 ## Contract
 `mod.rs`: `Lattice` (`frame`, `index`, `index2`, `scanline`, `eval_at`, `coord`,
-`collapse`, `bake`, `sample_x`), `AXES`, `DiscreteManifold`, `BilinearSampler`. `manifold.rs`:
+`collapse`, `bake`, `sample_x`, `export_x`, `compile_x`), `AXES`, `DiscreteManifold`, `BilinearSampler`. `manifold.rs`:
 `Manifold`, `UniformBlock`, `PlaneRegion`, `DiscreteParam`, `DiscreteArgument`, `PlaneCache`. `union.rs`: `IndexRange`;
 `cell_grid.rs`: `CellGrid*`.
 

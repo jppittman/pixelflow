@@ -13,12 +13,12 @@ interrupts that platform's blocking poll from another thread. No logic of its ow
   (`Bgra8` on Linux and macOS, else `Rgba8`), also re-exported through `pixel.rs`.
 - `PlatformMemory`, one dispatch line per OS from the sub-module that defines it
   (`linux::memory::X11Memory`, a shared segment or a heap block; a BGRA `IOSurface` on
-  macOS, or a shared WASI frame with stripe endpoints), and `PlatformFrame`, the frame of the two.
+  macOS, or a shared WASI frame with raster endpoints), and `PlatformFrame`, the frame of the two.
 - `EventLoopWaker` and its implementations (`X11Waker`, `CocoaWaker`,
   `NoOpWaker`), and the macOS wake-token coalescing (`consume_wake_token`).
 
 - The [WASI session](web/session.rs) drives `PlatformDriver` from callbacks.
-  The [native exporter](export.rs) links the fixed scene and cue layouts.
+  The [native exporter](export.rs) links the scene image and shader bindings.
 
 ## Never
 - No X11, Cocoa or Metal call in `mod.rs`; outside the wakers they live in
