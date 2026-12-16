@@ -103,12 +103,16 @@ fn rebind_affine_without_recompiling() {
 fn through_joint_and_zoom() {
     let path = pendant();
     let angle = Uniform::new(0.);
-    let zoom = Uniform::new(1.);
+    // The reciprocal zoom, computed once in scalar f32. Dividing by the zoom
+    // per sample costs a `Recip` estimate, about 12 bits on AVX2 (~14 on
+    // AVX-512), and at zoom 0.4 that alone is a 0.0047 coverage error on
+    // AVX2. That is the tier's precision, not this program's.
+    let inverse_zoom = Uniform::new(1.);
     let origin = [Kernel::constant(32.), Kernel::constant(32.)];
     let [x, y] = [Kernel::x(), Kernel::y()];
     let joint = Space::root([&x, &y], origin, [0., 0.], Kernel::constant(0.))
         .joint([0., 0.], angle.kernel());
-    let [u, v] = joint.local().map(|coord| coord.div(&zoom.kernel()));
+    let [u, v] = joint.local().map(|coord| coord.mul(&inverse_zoom.kernel()));
     let program = compile(&loop_blinn::coverage_at(&path, [&u, &v]));
     let mut block = program.block();
     let mut pixels = vec![0.; N * N];
@@ -116,7 +120,7 @@ fn through_joint_and_zoom() {
         let radians = i as f32 * 0.21;
         let z = 0.4 + i as f32 * 0.05;
         block.set(angle, radians).unwrap();
-        block.set(zoom, z).unwrap();
+        block.set(inverse_zoom, z.recip()).unwrap();
         render(&program.with_uniforms(&block), &mut pixels);
         let (s, c) = radians.sin_cos();
         let err = max_error(&placed(&path, [c / z, s / z, -s / z, c / z]), &pixels);

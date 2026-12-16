@@ -203,6 +203,16 @@ impl<R: Record> RecordManifold<R> {
         }
     }
 
+    /// Does any prepared output read this open table? A projection or
+    /// a constant coordinate can erase a parameter at compile time.
+    #[must_use]
+    pub fn requires(&self, param: crate::DiscreteParam) -> bool {
+        self.planes
+            .outputs
+            .iter()
+            .any(|(_, plane)| plane.inputs().any(|decl| param.matches(decl)))
+    }
+
     /// Bind one snapshot per distinct open table, in any order.
     ///
     /// # Panics
