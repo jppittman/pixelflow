@@ -41,6 +41,7 @@ extern crate std;
 
 mod cache;
 pub mod image;
+mod record;
 mod term;
 use super::EXACT_F32_INDEX;
 use super::uniform::Link;
@@ -48,6 +49,7 @@ pub use super::uniform::{ArityMismatch, UniformBlock, UnknownUniform};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 pub use cache::PlaneCache;
+pub use record::RecordManifold;
 use std::collections::HashMap;
 use std::sync::RwLock;
 
@@ -309,6 +311,10 @@ impl Manifold {
     /// or if compilation fails.
     #[must_use]
     pub fn compile(kernel: &Kernel, extent: [u32; crate::lattice::AXES]) -> Self {
+        Self::compile_output(kernel, extent, "scalar")
+    }
+
+    fn compile_output(kernel: &Kernel, extent: [u32; 2], output: &str) -> Self {
         assert!(
             extent.iter().all(|&e| e > 0),
             "Manifold::compile: degenerate extent {extent:?}"
@@ -320,8 +326,9 @@ impl Manifold {
         // against. That order, not the arena's declaration order, is the
         // one used to lay out the directory.
         let shape = LatticeShape::new(extent);
-        let linked = pixelflow_codegen::jit_cache::compile(kernel, shape)
-            .expect("Manifold: kernel failed to compile");
+        let linked = pixelflow_codegen::jit_cache::compile(kernel, shape).unwrap_or_else(|error| {
+            panic!("Manifold: CPU output `{output}` failed to compile: {error:?}")
+        });
         Self::from_link(kernel, shape, linked, None)
     }
 

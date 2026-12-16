@@ -142,11 +142,13 @@ pub const PIXEL_CENTER: f32 = 0.5;
 pub struct Cpu;
 
 mod backend;
+mod record;
+pub use record::{Record, RecordField, RecordKernel, RecordTable};
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_os = "wasi"))]
 pub mod materialize;
-pub use backend::LatticeBackend;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub use backend::Metal;
+pub use backend::{Collapse, LatticeBackend, LatticeKernel};
 
 /// A finite box domain over the two coordinate axes (X, Y): the indices
 /// `[0, extent[0]) × [0, extent[1])` and nothing else.

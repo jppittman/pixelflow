@@ -36,14 +36,14 @@ which method a name is at an arity, which binding a written name means.
 `RecordField`, `ConstItem`, `FnItem`, `Role`, `Param`. `types.rs`:
 `FunctionType`, `bare_name`, `is_f32`. `name.rs`: `Name`,
 `same_name`, `Method`, `LibraryMethod`, `Projection`. `scopes.rs`: `Scopes`.
-`expr.rs`: `Expr`, `FieldExpr`, `LiteralExpr`, `Literal`, `BinaryOp`,
+`expr.rs`: `Expr`, `RecordExpr`, `FieldExpr`, `LiteralExpr`, `Literal`, `BinaryOp`,
 `BinaryExpr`, `UnaryOp`, `UnaryExpr`, `MethodCallExpr`, `ProjectExpr`,
 `CallExpr`, `Arity`, `arity_mismatch`, `IfExpr`, `FoldExpr`, `RangeExpr`,
 `Reduction`, `CastExpr`, `Stmt`, `LetStmt`, `BlockExpr`. And `PLAN`, defined there.
 
 ## Enforced by
 - Types: `Name` is the key of every map of names and `Name::of` its one
-  constructor; `RecordId` is made only by `KernelDef::record_named`; a
+  constructor; `RecordId` is made only by `KernelDef::record_id`; a
   `MethodCallExpr` stores a `Method`, so no later stage reads the spelling;
   `Scopes<V>` is generic in what is bound, so it cannot depend on sema's kinds.
 - Visibility: every field is `pub(crate)`; every helper the contract does not

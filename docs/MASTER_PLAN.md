@@ -115,6 +115,22 @@ over the entire color. The [packer](../pixelflow-graphics/src/render/packed.rs)
 packs the leaves and emits one word-valued conditional. The
 [pixel type](../pixelflow-graphics/src/render/color.rs) owns byte order.
 
+**Design goal.** [Every material has an origin](graphics/2026-12-15-every-material-has-an-origin.md)
+revisits `Surface` and `PathJet`. A caller should be able to place and
+occlude an interactive material once, with the same coordinates and
+choices governing both its appearance and its response to input.
+
+**Local.** The [slider](../pixelflow-compiler/tests/slider.rs) exercises
+[flat real products](language/2026-12-15-product-types.md) through CPU
+collapse. `pub fn slider() -> Contact` returns a `RecordKernel<Contact>`.
+[Entry calls](../pixelflow-compiler/tests/entry_calls.rs) compose fields
+inside one `kernel!` block. Only the outer call declares uniforms. Place
+the returned contact with `.at` and choose it with one mask. Project
+`Contact::VOLUME` before compile to request one field or after collapse
+to reuse its plane. The CPU runs one scalar program per distinct output
+with one argument snapshot. Fused traversal, mixed sorts and whole-record
+device tables remain proposed.
+
 [Color composition](../pixelflow-graphics/README.md#compose-a-scene) is
 shared by 2-D and 3-D scenes. A fractional SDF hit mixes channels. Each input
 projects its choices independently before the blend. This keeps the compiler

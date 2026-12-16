@@ -28,11 +28,8 @@ use super::consts::evaluate_consts;
 /// to nothing, but writing it is what keeps index arithmetic out of the
 /// language.
 ///
-/// A record is its `f32` fields under one name (§1.3). It has
-/// no lane of its own: lowering flattens it, so a record is written only by
-/// name — a parameter, a `let` alias, an argument passed on — and read only
-/// by field. Anything that would compute one, choose one or return one is
-/// Phase D (D7).
+/// A record denotes its named `f32` fields. A helper can return one, and
+/// an entry projects the fields it needs before handing the IR one root.
 ///
 /// A kernel is a function of the two coordinates the host
 /// supplies at run time: a parameter typed `impl Fn(f32, f32) -> f32`
@@ -283,7 +280,6 @@ pub(super) const RETIRED_PROJECTION: &str = "DZ";
 /// A `fn`'s declared types.
 #[derive(Debug)]
 pub(super) struct Signature {
-    pub(super) role: Role,
     pub(super) params: Vec<Ty>,
     pub(super) ret: Ty,
 }
@@ -379,7 +375,7 @@ impl<'a> Items<'a> {
     fn refuse_a_taken_args_record(&self) -> syn::Result<()> {
         let mut taken: HashMap<Name, &Ident> = HashMap::with_capacity(self.def.fns().len());
         let entries = self.def.fns().iter().filter(|f| f.role() == Role::Entry);
-        for entry in entries.filter(|f| f.has_args_record()) {
+        for entry in entries.filter(|f| f.has_args_record(self.def)) {
             let args = Name::of(&entry.args_record());
             let clash = match taken.get(&args) {
                 Some(other) => Some(format!("the `Args` record of `{other}`")),
@@ -458,7 +454,7 @@ impl<'a> Items<'a> {
                 self.def
                     .fns()
                     .iter()
-                    .position(|f| f.field_result() == Some(name))
+                    .position(|f| f.field_result(self.def) == Some(name))
                     .map(Ty::Field)
             })
     }
@@ -468,7 +464,7 @@ impl<'a> Items<'a> {
         match ty {
             Ty::Record(record) => self.def.record(record).name.to_string(),
             Ty::Field(index) => self.def.fns()[index]
-                .field_result()
+                .field_result(self.def)
                 .expect("registered field")
                 .to_string(),
             Ty::F32 | Ty::U32 | Ty::Bool | Ty::Usize | Ty::Kernel => ty.name().to_string(),
@@ -484,7 +480,7 @@ impl<'a> Items<'a> {
         for param in &f.params {
             params.push(self.param_type(param, role)?);
         }
-        let ret = self.return_type(&f.ret)?;
+        let ret = self.return_type(&f.ret, role)?;
         if role == Role::Entry
             && matches!(ret, Ty::Field(_))
             && params
@@ -508,12 +504,11 @@ impl<'a> Items<'a> {
                 "a packed entry accepts only f32 field arguments",
             ));
         }
-        Ok(Signature { role, params, ret })
+        Ok(Signature { params, ret })
     }
 
-    /// What a `fn` returns: an `f32`, a `u32` or a `bool`. A record return is Phase
-    /// D (D7): it lowers to one program per field, or to a packed word.
-    fn return_type(&self, ty: &Type) -> syn::Result<Ty> {
+    /// An entry may expose the same nonempty product a helper constructs.
+    fn return_type(&self, ty: &Type, role: Role) -> syn::Result<Ty> {
         if FunctionType::of(ty) != FunctionType::NotOne {
             return Err(syn::Error::new_spanned(
                 ty,
@@ -527,17 +522,13 @@ impl<'a> Items<'a> {
             ));
         }
         if let Some(record) = self.def.record_named(ty) {
-            return Err(syn::Error::new_spanned(
-                ty,
-                format!(
-                    "a `fn` returning the record `{}`\n\
-                     \n\
-                     note: a kernel `fn` returns an `f32`, a `u32` or a `bool`; a record parameter's \
-                     fields are read by name, `p.x0`\n\
-                     note: returning a record (`-> Rgba`) is Phase D (D7 of {PLAN})",
-                    self.def.record(record).name
-                ),
-            ));
+            if role == Role::Entry && self.def.record(record).fields.is_empty() {
+                return Err(syn::Error::new_spanned(
+                    ty,
+                    "an entry result needs at least one field",
+                ));
+            }
+            return Ok(Ty::Record(record));
         }
         if let Some(field @ Ty::Field(_)) = self.declared(ty) {
             return Ok(field);
