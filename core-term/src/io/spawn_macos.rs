@@ -1,8 +1,23 @@
 // src/io/spawn_macos.rs
 
-//! Spawn-time file actions macOS provides but POSIX does not name.
+//! Spawn-time file actions and attributes macOS provides but POSIX does not name.
 
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::Pid;
 use std::ffi::{c_char, c_int};
+
+/// Spawn flag that leaves the child stopped before its first instruction, with
+/// its file actions already applied, until [`release`].
+///
+/// macOS needs the hold: the last close of a PTY's slave side discards output
+/// the master has not read, so the child must not be able to exit while the
+/// parent still holds a slave fd (see `HeldChild` in `pty.rs`).
+pub(crate) const START_HELD: c_int = libc::POSIX_SPAWN_START_SUSPENDED;
+
+/// Lets a child spawned with [`START_HELD`] run.
+pub(crate) fn release(pid: Pid) -> nix::Result<()> {
+    kill(pid, Signal::SIGCONT)
+}
 
 unsafe extern "C" {
     // In libSystem since macOS 10.15; the libc crate does not bind it for Apple targets.
