@@ -8,8 +8,16 @@ use pixelflow_pipeline::shader_bench::*;
 fn report(name: &str, k: Kernel, extent: [u32; 2]) {
     let plan = Plan::discover(&k);
     let costs = plan.candidates().iter().map(|c| c.cost).collect::<Vec<_>>();
+    let samples: u64 = plan
+        .selected(extent)
+        .iter()
+        .map(|c| {
+            let [w, h] = c.grid(extent);
+            u64::from(w) * u64::from(h)
+        })
+        .sum();
     println!(
-        "{name:24} {:>8} {:>8}  {costs:?}",
+        "{name:24} {:>8} {:>8} {samples:>9}  {costs:?}",
         k.uniforms().len(),
         plan.selected(extent).len()
     );
@@ -17,7 +25,7 @@ fn report(name: &str, k: Kernel, extent: [u32; 2]) {
 fn main() {
     let frame = [1920, 1080];
     let shifts = Bgra8::packed_shifts().expect("packed BGRA");
-    println!("shader                   uniforms selected  static 2D frontier costs");
+    println!("shader                   uniforms selected   samples  static frontier costs");
     for name in SHADERTOY_KERNEL_NAMES.into_iter().chain(NAMED_KERNEL_NAMES) {
         report(name, named_kernel(name).expect("registered shader"), frame);
     }

@@ -15,7 +15,7 @@ const FONT_BYTES: &[u8] = include_bytes!("../assets/DejaVuSansMono-Fallback.ttf"
 /// bound piece table — S1a of
 /// docs/graphics/2026-09-09-glyph-as-a-fold-execution.md).
 fn sample(glyph: &Glyph, x: f32, y: f32) -> f32 {
-    glyph.bound(&glyph.kernel(), [1, 1]).eval_at(x, y)
+    pixelflow_core::Manifold::compile(&glyph.kernel(), [1, 1]).eval_at(x, y)
 }
 
 /// Bake `kernel` (derived from `glyph` by a coordinate contramap, so it

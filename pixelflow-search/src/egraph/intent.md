@@ -36,7 +36,7 @@ under a cost. `Optimizer::run` is its one entry; the five laws of §8 are its co
 
 ## Contract
 `mod.rs` declares the modules and re-exports `Optimizer`, `Budget`, `Optimized`, `EGraph`, `Saturation`,
-`Limits`, `SaturationStop`, `insert`, `Declined`, `Vocabulary`, `Rewrite`, `RewriteAction`, `RuleSet`,
+`Limits`, `SaturationStop`, `insert`/`inserted_class_count` (over a `Term`), `Declined`, `Vocabulary`, `Rewrite`, `RewriteAction`, `RuleSet`,
 `SaturationConfig`, `CostModel`, `CostFunction`, `extract_dag`, `ExtractedDAG`, `Provenance`.
 
 ## Enforced by

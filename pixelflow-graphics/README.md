@@ -237,9 +237,31 @@ mix their storage patterns. When both colors are still expressions, use
 [`Rgba::select`](src/scene3d.rs) to keep a single whole-color choice
 through packing.
 
+## Render the Vesper wardrobe
+
+The [wardrobe example](examples/vesper_wardrobe.rs) composes the starter
+and plate outfits from 30 shared or interchangeable vector layers.
+[Drawing](examples/vesper_wardrobe/drawing.rs) turns quadratic contours
+and gradient stops into coverage and color fields. A motif samples both
+through the inverse placement. The head uses a separate 1254-unit drawing
+placed at (109, 13) in a 60-unit square. The same [coverage implementation](src/vector/mod.rs)
+serves font outlines and the wardrobe.
+
+Run from the workspace root. Choose `starter` or `plate` and hand pose
+0 through 3. The result is 560 × 640 pixels in RGBA8 order.
+
+```sh
+cargo run --release -p pixelflow-graphics --example vesper_wardrobe -- starter 0 /tmp/elf.rgba
+magick -size 560x640 -depth 8 rgba:/tmp/elf.rgba /tmp/elf.png
+```
+
+The example renders the bind pose. The [outfit skill](../.agents/skills/vesper-outfits/SKILL.md)
+covers painter order and fit checks. Editable concept art and SVGs stay
+outside this checkout.
+
 ## Text and changing grids
 
-[TrueType outlines](src/fonts/loop_blinn.rs) become kernels that compute
+[TrueType outlines](src/vector/loop_blinn.rs) become kernels that compute
 signed pixel areas from line and quadratic segments. The host places
 the outlines at the requested size before building the field.
 `fonts::text` lays out a run with character advances. It sums signed

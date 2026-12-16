@@ -810,7 +810,7 @@ mod cost_model_accessors {
         let root = a.push_reduce(fold, Bound::Lit(0), Bound::Lit(40), body);
 
         let mut egraph = EGraph::new();
-        let class = insert(&a, root, &mut egraph, Vocabulary::Runtime).expect("a fold inserts");
+        let class = insert(a.term(root), &mut egraph, Vocabulary::Runtime).expect("a fold inserts");
         let model = CostModel::latency_prior();
         let dag = extract_dag(&egraph, class, &model);
         let cost = dag.total_cost;
@@ -853,7 +853,7 @@ mod cost_model_accessors {
         let root = a.push_reduce(fold, Bound::Lit(0), Bound::Value(bound), body);
 
         let mut egraph = EGraph::new();
-        let class = insert(&a, root, &mut egraph, Vocabulary::Runtime).expect("a fold inserts");
+        let class = insert(a.term(root), &mut egraph, Vocabulary::Runtime).expect("a fold inserts");
         let model = CostModel::latency_prior();
         let body_cost = model.cost(OpKind::Sub) + model.cost(OpKind::Abs);
 

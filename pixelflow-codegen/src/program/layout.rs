@@ -7,15 +7,12 @@
 //! was computed does not matter, since selection reads the mask from whichever
 //! enclosing scope defined it. An arm with nothing of its own has no block.
 //!
-//! **Where a block goes.** Every value stays in the order it was constructed,
-//! within the block that owns it. An `If`'s arms that own work go immediately
-//! before the `If`, the true arm first. That is always after everything an arm reads:
-//! an arm-owned value is read only inside its arm, by a loop whose `Reduce` the
-//! arm holds, or by its `If`, so what it reads from the region around it was
-//! constructed before it, hence before the `If`; and the mask is read by the
-//! `If`. The same holds one level up for
-//! anything the arm's own region owns, since its block goes before its own
-//! `If`.
+//! **Where a block goes.** Sibling selects can share an arm region even
+//! when a later sibling depends on an earlier result. Flush the region's
+//! pending work before each consumer. A definition is emitted once, in
+//! construction order within its region. Later siblings reuse the result
+//! under the same guard. A skipped block leaves only values those siblings
+//! also skip or mask out.
 //!
 //! Selection walks the [`Flow`]; the schedule itself is never reordered.
 
@@ -23,7 +20,7 @@ use alloc::vec::Vec;
 
 use crate::error::CompileError;
 use crate::pass::Pass;
-use crate::program::ownership::{Arm, Ownership};
+use crate::program::ownership::Ownership;
 use crate::program::{ArmBlock, Def, Flow, Item, ScopedSchedule};
 
 /// Every scope's [`Flow`], from its [`Ownership`]: the last stage before
@@ -45,44 +42,118 @@ impl Pass for Layout {
 impl Flow {
     /// The flow of `schedule`, from the ownership of its values.
     fn of(schedule: &[Def], own: &Ownership) -> Self {
-        let mut owns = alloc::vec![false; own.regions().len()];
-        for pos in 0..schedule.len() {
-            owns[own.region_of(pos).0] = true;
-        }
-        let earning: Vec<&Arm> = own.arms().iter().filter(|arm| owns[arm.region.0]).collect();
-        // The items of each region's block: the scope's is block 0, and an arm
-        // that owns work is one past its index in `earning`.
-        let mut block = alloc::vec![0; owns.len()];
-        for (i, arm) in earning.iter().enumerate() {
-            block[arm.region.0] = i + 1;
-        }
-        let mut items: Vec<Vec<Item>> = alloc::vec![Vec::new(); earning.len() + 1];
-
-        // The arms are in `If` order, true arm first, so they are met in the
-        // order they are spliced.
+        let mut items = alloc::vec![Vec::new(); own.region_count()];
+        let mut arms = Vec::new();
         let mut pending = own.arms().iter().peekable();
         for pos in 0..schedule.len() {
-            let here = block[own.region_of(pos).0];
+            let here = own.region_of(pos).0;
             while let Some(arm) = pending.next_if(|arm| arm.at == pos) {
-                if owns[arm.region.0] {
-                    items[here].push(Item::Arm(block[arm.region.0] - 1));
+                let work = core::mem::take(&mut items[arm.region.0]);
+                if work.is_empty() {
+                    continue;
                 }
+                items[here].push(Item::Arm(arms.len()));
+                arms.push(ArmBlock {
+                    arm: arm.arm,
+                    mask: arm.mask,
+                    items: work,
+                });
             }
             items[here].push(Item::Def(pos));
         }
-        debug_assert!(pending.next().is_none(), "every arm is spliced at its If");
+        assert!(pending.next().is_none(), "every arm is spliced at its If");
+        let mut blocks = items.into_iter();
+        let items = blocks.next().expect("the scope is block 0");
+        assert!(blocks.all(|block| block.is_empty()), "unconsumed arm work");
+        Self { items, arms }
+    }
+}
 
-        let mut items = items.into_iter();
-        let top = items.next().expect("the scope is block 0");
-        let arms = earning
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::program::ownership::FoldReads;
+    use crate::program::{IfArm, ScheduledOp, ValueId as V, Variance};
+
+    fn flow(ops: impl IntoIterator<Item = ScheduledOp>) -> Flow {
+        let schedule: Vec<_> = ops
             .into_iter()
-            .zip(items)
-            .map(|(arm, items)| ArmBlock {
-                arm: arm.arm,
-                mask: arm.mask,
-                items,
+            .zip(0..)
+            .map(|(op, id)| Def {
+                value: V(id),
+                op,
+                variance: Variance::X,
             })
             .collect();
-        Self { items: top, arms }
+        Flow::of(&schedule, &Ownership::of(&schedule, &FoldReads::new()))
+    }
+
+    #[test]
+    fn siblings_share_one_guard_for_their_common_and_exclusive_work() {
+        use ScheduledOp::{Gather, If, MulAdd};
+        let mask = V(10);
+        let f = flow([
+            Gather(V(11), V(12)),
+            MulAdd(V(0), V(13), V(14)),
+            MulAdd(V(0), V(15), V(16)),
+            If(mask, V(1), V(14)),
+            If(mask, V(2), V(16)),
+        ]);
+        assert!(matches!(
+            f.items[..],
+            [Item::Arm(0), Item::Def(3), Item::Def(4)]
+        ));
+        assert_eq!(f.arms.len(), 1);
+        assert_eq!(f.arms[0].mask, mask);
+        assert_eq!(f.arms[0].arm, IfArm::True);
+        assert!(matches!(
+            f.arms[0].items[..],
+            [Item::Def(0), Item::Def(1), Item::Def(2)]
+        ));
+    }
+
+    #[test]
+    fn later_sibling_can_depend_on_the_first_select() {
+        use ScheduledOp::{Gather, If, MulAdd};
+        let mask = V(10);
+        let f = flow([
+            Gather(V(11), V(12)),
+            If(mask, V(13), V(0)),
+            MulAdd(V(0), V(1), V(14)),
+            If(mask, V(1), V(2)),
+        ]);
+        assert!(matches!(
+            f.items[..],
+            [Item::Arm(0), Item::Def(1), Item::Arm(1), Item::Def(3)]
+        ));
+        assert!(
+            f.arms
+                .iter()
+                .all(|arm| arm.mask == mask && arm.arm == IfArm::False)
+        );
+        assert!(matches!(f.arms[0].items[..], [Item::Def(0)]));
+        assert!(matches!(f.arms[1].items[..], [Item::Def(2)]));
+    }
+
+    #[test]
+    fn opposite_polarities_and_different_parents_keep_shared_reads_live() {
+        use ScheduledOp::{Gather, If};
+        let mask = V(10);
+        let opposite = flow([
+            Gather(V(11), V(12)),
+            If(mask, V(0), V(13)),
+            If(mask, V(14), V(0)),
+        ]);
+        assert!(opposite.arms.is_empty());
+        let nested = flow([
+            Gather(V(11), V(12)),
+            If(mask, V(0), V(13)),
+            If(mask, V(0), V(14)),
+            If(V(15), V(1), V(2)),
+        ]);
+        assert!(matches!(
+            nested.items[..],
+            [Item::Def(0), Item::Arm(_), Item::Arm(_), Item::Def(3)]
+        ));
     }
 }

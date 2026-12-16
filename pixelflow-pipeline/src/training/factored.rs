@@ -8,8 +8,7 @@
 
 use std::collections::HashMap;
 
-use pixelflow_ir::arena::ExprNode;
-use pixelflow_ir::{ExprArena, ExprId, Lit, OpKind};
+use pixelflow_ir::{ExprArena, ExprData, ExprId, Lit, Node, OpKind};
 
 // ============================================================================
 // Expression Parsing (for loading training data)
@@ -536,7 +535,7 @@ impl<'a> ArenaKernelParser<'a> {
 /// Parse kernel code directly into an [`ExprArena`] (DAG) with structural sharing.
 ///
 /// Identical subexpressions map to the same [`ExprId`], so the returned arena is
-/// a true DAG rather than a duplicated tree.  The dedup key is `ExprNode` equality:
+/// a true DAG rather than a duplicated tree.  The dedup key is node equality:
 /// two nodes are shared iff they have the same [`OpKind`] and the same child
 /// [`ExprId`]s (or the same leaf value).
 ///
@@ -571,20 +570,23 @@ fn parse_ident(input: &str) -> Option<(&str, &str)> {
 /// Convert an [`ExprArena`] subtree into kernel code syntax.
 #[must_use]
 pub fn arena_to_kernel_code(arena: &ExprArena, root: ExprId) -> String {
-    enum Task {
-        Visit(ExprId),
-        Emit { node: ExprId, arity: usize },
+    enum Task<'a> {
+        Visit(Node<'a, ExprData>),
+        Emit {
+            node: Node<'a, ExprData>,
+            arity: usize,
+        },
     }
 
-    let mut stack = vec![Task::Visit(root)];
+    let mut stack = vec![Task::Visit(arena.at(root))];
     let mut result_stack: Vec<String> = Vec::new();
 
     while let Some(task) = stack.pop() {
         match task {
-            Task::Visit(id) => {
-                let arity = arena.children(id).len();
-                stack.push(Task::Emit { node: id, arity });
-                let children: Vec<ExprId> = arena.children(id).collect();
+            Task::Visit(node) => {
+                let arity = node.child_count();
+                stack.push(Task::Emit { node, arity });
+                let children: Vec<_> = node.children().collect();
                 for child in children.into_iter().rev() {
                     stack.push(Task::Visit(child));
                 }
@@ -592,48 +594,46 @@ pub fn arena_to_kernel_code(arena: &ExprArena, root: ExprId) -> String {
             Task::Emit { node, arity } => {
                 let start = result_stack.len().saturating_sub(arity);
                 let args: Vec<String> = result_stack.drain(start..).collect();
-                let emitted = match arena.node(node) {
-                    ExprNode::Placeholder(identity) => panic!(
+                let emitted = match (*node, node.child_count()) {
+                    (ExprData::Placeholder(identity), _) => panic!(
                         "arena_to_kernel_code: fold index scope {identity} escaped without its binder"
                     ),
-                    ExprNode::Var(0) => "X".into(),
-                    ExprNode::Var(1) => "Y".into(),
-                    ExprNode::Var(2) => "Z".into(),
-                    ExprNode::Var(3) => "W".into(),
-                    ExprNode::Var(i) => panic!(
+                    (ExprData::Var(0), _) => "X".into(),
+                    (ExprData::Var(1), _) => "Y".into(),
+                    (ExprData::Var(2), _) => "Z".into(),
+                    (ExprData::Var(3), _) => "W".into(),
+                    (ExprData::Var(i), _) => panic!(
                         "arena_to_kernel_code: variable index {} exceeds X/Y/Z/W range",
                         i
                     ),
-                    ExprNode::Const(Lit::Real(v)) => format_const_kc(v),
-                    ExprNode::Const(Lit::Mask(m)) => panic!(
+                    (ExprData::Const(Lit::Real(v)), _) => format_const_kc(v),
+                    (ExprData::Const(Lit::Mask(m)), _) => panic!(
                         "arena_to_kernel_code: a mask literal ({m}) has no `kernel!` spelling"
                     ),
-                    ExprNode::Param(i) => panic!(
-                        "ExprNode::Param({}) reached arena_to_kernel_code: a `Param` has no value",
+                    (ExprData::Param(i), _) => panic!(
+                        "ExprData::Param({}) reached arena_to_kernel_code: a `Param` has no value",
                         i
                     ),
-                    ExprNode::Buffer(b) => panic!(
-                        "ExprNode::Buffer({}) reached arena_to_kernel_code — memory ops require \
+                    (ExprData::Buffer(b), _) => panic!(
+                        "ExprData::Buffer({}) reached arena_to_kernel_code — memory ops require \
                          a binding table, not yet wired (M2, see KERNELS_AND_LATTICES.md)",
                         b.0
                     ),
-                    ExprNode::Uniform(u) => panic!(
-                        "ExprNode::Uniform({}) reached arena_to_kernel_code — kernel code has \
+                    (ExprData::Uniform(u), _) => panic!(
+                        "ExprData::Uniform({}) reached arena_to_kernel_code — kernel code has \
                          no block to read it from",
                         u.0
                     ),
-                    ExprNode::Ref(k) | ExprNode::Apply(k, ..) => panic!(
-                        "ExprNode::Ref({k:?}) reached arena_to_kernel_code — kernel code has \
+                    (ExprData::Ref(k) | ExprData::Apply(k), _) => panic!(
+                        "ExprData::Ref({k:?}) reached arena_to_kernel_code — kernel code has \
                          no syntax for a reference; expand_refs first"
                     ),
-                    ExprNode::Reduce { .. } => panic!(
+                    (ExprData::Reduce(_), _) => panic!(
                         "a bounded fold reached arena_to_kernel_code — kernel code has no \
                          syntax for a binder"
                     ),
-                    ExprNode::Unary(op, _)
-                    | ExprNode::Binary(op, _, _)
-                    | ExprNode::Ternary(op, _, _, _) => emit_op_kc(op, &args),
-                    ExprNode::Nary(op, _) => panic!(
+                    (ExprData::Op(op), 1..=3) => emit_op_kc(op, &args),
+                    (ExprData::Op(op), _) => panic!(
                         "arena_to_kernel_code: Nary({}) not representable in kernel code syntax",
                         op.name()
                     ),
@@ -841,12 +841,10 @@ mod tests {
             let (reparsed, reparsed_root) = parse_kernel_code_arena(&code)
                 .unwrap_or_else(|| panic!("{op:?} printed as {code:?}, which does not parse"));
 
-            assert_eq!(reparsed.kind(reparsed_root), op, "{code:?}");
-            let children: Vec<ExprNode> = reparsed
-                .children(reparsed_root)
-                .map(|c| reparsed.node(c))
-                .collect();
-            let expected: Vec<ExprNode> = axes.iter().map(|&i| ExprNode::Var(i)).collect();
+            let reparsed_root = reparsed.at(reparsed_root);
+            assert_eq!(reparsed_root.kind(), op, "{code:?}");
+            let children: Vec<ExprData> = reparsed_root.children().map(|c| *c).collect();
+            let expected: Vec<ExprData> = axes.iter().map(|&i| ExprData::Var(i)).collect();
             assert_eq!(children, expected, "{code:?}");
         }
     }

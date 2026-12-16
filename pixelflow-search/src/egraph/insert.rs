@@ -1,16 +1,16 @@
 //! Inserting a term into an e-graph.
 //!
-//! One function, over any [`Ir`]. It replaces two hand-rolled arena→e-graph
-//! conversions (`EGraph::add_arena` and `runtime::arena_to_egraph`) that
-//! existed for the *same* IR and disagreed about panicking, about which ops
-//! were representable, and about whether unreachable nodes were inserted —
-//! see docs/archive/plans/2026-09-04-ir-as-a-trait.md §2.
+//! One function, over a [`Term`] of either phase. It replaces two hand-rolled
+//! arena→e-graph conversions (`EGraph::add_arena` and `runtime::arena_to_egraph`)
+//! that disagreed about panicking, about which ops were representable, and
+//! about whether unreachable nodes were inserted — see
+//! docs/archive/plans/2026-09-04-ir-as-a-trait.md §2 — and then the generic
+//! walk over an `Ir` trait that replaced those (one-term-two-phases U7).
 
-use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use pixelflow_ir::fold::{Bound, FoldHeader};
-use pixelflow_ir::{Children, ExprData, Ir, Lit, Node, Shape, SideTable, Term};
+use pixelflow_ir::{ExprData, Lit, Node, SideTable, Term};
 
 use super::graph::EGraph;
 use super::node::{EClassId, ENode};
@@ -75,192 +75,41 @@ pub enum Declined {
     Apply(pixelflow_ir::KernelKey),
 }
 
-/// Insert the subgraph reachable from `root` into `egraph`, returning the
-/// e-class the root lands in.
+/// Insert the subgraph reachable from `term`'s node into `egraph`, returning
+/// the e-class the root lands in. The term is read straight from its
+/// [`Node`]s, so nothing is copied, and either phase's term goes in the same
+/// way — an open arena's `term(id)` or a kernel's `term()`
+/// (docs/compiler/2026-12-14-one-term-two-phases.md §2).
 ///
-/// Memoized on `I::Ref` (on top of the e-graph's own hash-consing by node
-/// shape) so a DAG-shared term is walked once per node, not once per
-/// reference. Iterative: term depth is unbounded in principle (`Dwrt`
-/// chain-rule expansion, deep composition), so this must not blow the Rust
-/// stack.
+/// Memoized on the node (a [`SideTable`] over the term's graph, on top of the
+/// e-graph's own hash-consing by node shape) so a DAG-shared term is walked
+/// once per node, not once per reference. Iterative: term depth is unbounded
+/// in principle (`Dwrt` chain-rule expansion, deep composition), so this must
+/// not blow the Rust stack.
 ///
 /// `Buffer` and `Uniform` leaves insert as themselves, carrying their
 /// declarations, and under [`Vocabulary::Templates`] so does `Param`. Under
 /// [`Vocabulary::Runtime`] a `Param` declines: the term then compiles as
 /// written, and the JIT emitter panics on the slot. Which vocabulary may hold
-/// which leaf is the
-/// job `Vocabulary` exists for. A `Ref` inserts as an opaque [`ENode::Ref`]
-/// leaf under [`Vocabulary::Runtime`] when the graph has admitted it as a
-/// unit (`EGraph::admit_unit`, which carries the variance its body is not
-/// here to give), and declines otherwise.
+/// which leaf is the job `Vocabulary` exists for. A `Ref` inserts as an
+/// opaque [`ENode::Ref`] leaf under [`Vocabulary::Runtime`] when the graph has
+/// admitted it as a unit (`EGraph::admit_unit`, which carries the variance its
+/// body is not here to give), and declines otherwise.
 ///
-/// **Reachable-only.** A term representation may hold nodes no longer reached
-/// from `root` — an arena accumulates construction garbage — and inserting
-/// those would spend `max_minted`, a budget dimension, on nodes the budget's
-/// own `node_count` never counted.
-pub fn insert<I: Ir>(
-    term: &I,
-    root: I::Ref,
-    egraph: &mut EGraph,
-    vocab: Vocabulary,
-) -> Result<EClassId, Declined> {
-    enum Task<R> {
-        /// Resolve children first, then build this node.
-        Visit(R),
-        /// Children are on the result stack; pop and build.
-        Complete(R),
-    }
-
-    let mut memo: BTreeMap<I::Ref, EClassId> = BTreeMap::new();
-    let mut tasks: Vec<Task<I::Ref>> = alloc::vec![Task::Visit(root)];
-    let mut built: Vec<EClassId> = Vec::new();
-
-    while let Some(task) = tasks.pop() {
-        match task {
-            Task::Visit(r) => {
-                if let Some(&class) = memo.get(&r) {
-                    built.push(class);
-                    continue;
-                }
-                let class = match term.project(r) {
-                    Shape::Var(i) => egraph.add(ENode::Var(i)),
-                    Shape::Const(v) => egraph.add(ENode::Const(v)),
-                    Shape::Param(i) => match vocab {
-                        Vocabulary::Templates => egraph.add(ENode::Param(i)),
-                        Vocabulary::Runtime => return Err(Declined::Param(i)),
-                    },
-                    Shape::Ref(key) => match (vocab, egraph.unit_variance(key)) {
-                        (Vocabulary::Runtime, Some(_)) => egraph.add(ENode::Ref { key }),
-                        _ => return Err(Declined::Ref(key)),
-                    },
-                    Shape::Apply(key, ..) => return Err(Declined::Apply(key)),
-                    Shape::Buffer(decl) => egraph.add(ENode::Buffer(decl)),
-                    Shape::Uniform(decl) => egraph.add(ENode::Uniform(decl)),
-                    Shape::Op(kind, children) => {
-                        // Check before descending so an unrepresentable op
-                        // is reported at the node that carries it.
-                        if !vocab.admits(kind) {
-                            return Err(Declined::Op(kind));
-                        }
-                        if children.len() != kind.arity() {
-                            return Err(Declined::Arity {
-                                op: kind,
-                                operands: children.len(),
-                            });
-                        }
-                        tasks.push(Task::Complete(r));
-                        // A shift's count is the shift's own parameter, not
-                        // a term to visit: only its operand is.
-                        if let Some(direction) = ShiftDirection::of(kind) {
-                            let Some((operand, _)) = shift::spelled(term, children) else {
-                                return Err(Declined::ShiftCount(direction));
-                            };
-                            tasks.push(Task::Visit(operand));
-                            continue;
-                        }
-                        // Reverse, so children pop in operand order.
-                        for i in (0..children.len()).rev() {
-                            let child = children.get(i).expect("index < len");
-                            tasks.push(Task::Visit(child));
-                        }
-                        continue;
-                    }
-                    // No vocabulary check: a fold is not an op, so there is
-                    // nothing for a vocabulary to admit or refuse. It enters
-                    // as itself, under either.
-                    Shape::Reduce { fold, body, lo, hi } => {
-                        // Constness discovered as `push_reduce` discovers it: a
-                        // value bound whose term is a literal naming a count
-                        // is the node's data, neither visited nor made a
-                        // class. Refused before anything is built.
-                        let (lo, hi) = Bound::discover(lo, hi, |r| literal(term, r))
-                            .unwrap_or_else(|refusal| panic!("{refusal}: {fold:?}"));
-                        tasks.push(Task::Complete(r));
-                        // Reverse, so children pop in `children()` order: the
-                        // body, then `lo`'s, then `hi`'s.
-                        for child in [hi.value(), lo.value()].into_iter().flatten() {
-                            tasks.push(Task::Visit(child));
-                        }
-                        tasks.push(Task::Visit(body));
-                        continue;
-                    }
-                };
-                memo.insert(r, class);
-                built.push(class);
-            }
-            Task::Complete(r) => {
-                if let Some(&class) = memo.get(&r) {
-                    built.push(class);
-                    continue;
-                }
-                let class = match term.project(r) {
-                    Shape::Op(kind, children) => match ShiftDirection::of(kind) {
-                        Some(direction) => {
-                            let (_, count) = shift::spelled(term, children)
-                                .expect("the count was checked when the shift was visited");
-                            let operand = built.pop().expect("the operand was visited first");
-                            egraph.add(ENode::Shift {
-                                direction,
-                                count,
-                                operand,
-                            })
-                        }
-                        None => {
-                            let start = built.len() - children.len();
-                            let node = ENode::apply(kind, &built[start..]);
-                            built.truncate(start);
-                            egraph.add(node)
-                        }
-                    },
-                    Shape::Reduce { fold, lo, hi, .. } => {
-                        let (lo, hi) = Bound::discover(lo, hi, |r| literal(term, r))
-                            .expect("a fold's bounds were discovered when it was visited");
-                        // The header refuses a value bound its fold cannot
-                        // take before `built` is touched.
-                        let header = FoldHeader::new(fold, lo.erased(), hi.erased());
-                        let start = built.len() - header.arity();
-                        let (lo, hi) = header.attach(built[start + 1..].iter().copied());
-                        let node = ENode::reduce(fold, lo, hi, built[start]);
-                        built.truncate(start);
-                        egraph.add(node)
-                    }
-                    _ => unreachable!("Complete is scheduled only for compound shapes"),
-                };
-                memo.insert(r, class);
-                built.push(class);
-            }
-        }
-    }
-
-    Ok(built.pop().expect("insert: root produced no e-class"))
-}
-
-/// The literal `r` is in `term`, if it is one: how a fold's value bound is read
-/// for the count it may name (`Bound::discover`).
-fn literal<I: Ir>(term: &I, r: I::Ref) -> Option<Lit> {
-    match term.project(r) {
-        Shape::Const(lit) => Some(lit),
-        _ => None,
-    }
-}
-
-/// [`insert`] of a term, read straight from its [`Node`]s: nothing is copied
-/// (docs/compiler/2026-12-14-one-term-two-phases.md §2). Either phase's term
-/// goes in the same way — an open arena's `term(id)` or a kernel's `term()`.
-///
-/// The same walk as [`insert`], with the same declines and the same classes:
-/// memoized on the node (a [`SideTable`] over the term's graph, so a shared
-/// node is walked once), iterative, and reachable-only.
+/// **Reachable-only.** A term's graph may hold nodes no longer reached from
+/// its root — an arena accumulates construction garbage — and inserting those
+/// would spend `max_minted`, a budget dimension, on nodes the budget's own
+/// `node_count` never counted.
 ///
 /// # Errors
 ///
-/// As [`insert`].
+/// [`Declined`], naming the node that cannot be held.
 ///
 /// # Panics
 ///
-/// As [`insert`]: on a fold index that escaped its builder (a placeholder),
-/// and on a value bound that is a mask literal.
-pub fn insert_term(
+/// On a fold index that escaped its builder (a placeholder), and on a value
+/// bound that is a mask literal.
+pub fn insert(
     term: Term<'_>,
     egraph: &mut EGraph,
     vocab: Vocabulary,
@@ -287,9 +136,7 @@ pub fn insert_term(
                 let class = match *n.get() {
                     ExprData::Var(i) => egraph.add(ENode::Var(i)),
                     ExprData::Placeholder(identity) => {
-                        panic!(
-                            "insert_term: fold index scope {identity} escaped without its binder"
-                        )
+                        panic!("insert: fold index scope {identity} escaped without its binder")
                     }
                     ExprData::Const(v) => egraph.add(ENode::Const(v)),
                     ExprData::Param(i) => match vocab {
@@ -332,7 +179,7 @@ pub fn insert_term(
                         // A shift's count is the shift's own parameter, not
                         // a term to visit: only its operand is.
                         if let Some(direction) = ShiftDirection::of(kind) {
-                            let Some((operand, _)) = shift::spelled_node(n) else {
+                            let Some((operand, _)) = shift::spelled(n) else {
                                 return Err(Declined::ShiftCount(direction));
                             };
                             tasks.push(Task::Visit(operand));
@@ -375,7 +222,7 @@ pub fn insert_term(
                 let class = match *n.get() {
                     ExprData::Op(kind) => match ShiftDirection::of(kind) {
                         Some(direction) => {
-                            let (_, count) = shift::spelled_node(n)
+                            let (_, count) = shift::spelled(n)
                                 .expect("the count was checked when the shift was visited");
                             let operand = built.pop().expect("the operand was visited first");
                             egraph.add(ENode::Shift {
@@ -412,7 +259,7 @@ pub fn insert_term(
         }
     }
 
-    Ok(built.pop().expect("insert_term: root produced no e-class"))
+    Ok(built.pop().expect("insert: root produced no e-class"))
 }
 
 /// A fold node's body and its bounds, each a literal or the child that
@@ -443,7 +290,7 @@ fn node_literal(n: Node<'_, ExprData>) -> Option<Lit> {
     }
 }
 
-/// The classes [`insert`] makes from `root`, without making them — the size
+/// The classes [`insert`] makes from `term`, without making them — the size
 /// measure saturation budgets key on.
 ///
 /// Shares [`insert`]'s reachability so a budget cannot be picked from one node
@@ -451,42 +298,37 @@ fn node_literal(n: Node<'_, ExprData>) -> Option<Lit> {
 /// in the term: a shift's count is read, not visited, so its literal is
 /// counted only if something else reaches it. A measure of the term itself
 /// is a walk of the term.
-pub fn inserted_class_count<I: Ir>(term: &I, root: I::Ref) -> usize {
-    let mut seen: BTreeSet<I::Ref> = BTreeSet::new();
+pub fn inserted_class_count(term: Term<'_>) -> usize {
+    let root = term.node();
+    let mut seen: SideTable<bool> = root.dag().side_table(false);
+    let mut count = 0;
     let mut stack = alloc::vec![root];
-    while let Some(r) = stack.pop() {
-        if !seen.insert(r) {
+    while let Some(n) = stack.pop() {
+        if core::mem::replace(&mut seen[n], true) {
             continue;
         }
-        match term.project(r) {
+        count += 1;
+        match *n.get() {
             // A shift's count is read, not visited, as in `insert`.
-            Shape::Op(kind, children) if ShiftDirection::of(kind).is_some() => {
-                match shift::spelled(term, children) {
-                    Some((operand, _)) => stack.push(operand),
-                    None => stack.extend((0..children.len()).filter_map(|i| children.get(i))),
-                }
-            }
-            Shape::Op(_, children) => match children {
-                Children::Many(s) => stack.extend_from_slice(s),
-                other => {
-                    for i in 0..other.len() {
-                        stack.push(other.get(i).expect("index < len"));
-                    }
-                }
+            ExprData::Op(kind) if ShiftDirection::of(kind).is_some() => match shift::spelled(n) {
+                Some((operand, _)) => stack.push(operand),
+                None => stack.extend(n.children()),
             },
+            ExprData::Op(_) => stack.extend(n.children()),
             // A value bound's class counts, as `insert` makes it; one read as
             // a literal makes none. A mask, which `insert` refuses, counts as
-            // the class it would be: this is a measure, not a check.
-            Shape::Reduce { body, lo, hi, .. } => {
+            // the class it would be: a measure, not a check.
+            ExprData::Reduce(header) => {
+                let (body, lo, hi) = fold_parts(n, header);
                 stack.push(body);
-                let (lo, hi) = Bound::discover(lo, hi, |r| literal(term, r)).unwrap_or((lo, hi));
+                let (lo, hi) = Bound::discover(lo, hi, node_literal).unwrap_or((lo, hi));
                 stack.extend(lo.value());
                 stack.extend(hi.value());
             }
             _ => {}
         }
     }
-    seen.len()
+    count
 }
 
 #[cfg(test)]
@@ -495,7 +337,7 @@ mod tests {
     use pixelflow_ir::arena::{UniformDecl, UniformIdentity};
     use pixelflow_ir::fold::{Binder, Fold, Monoid};
     use pixelflow_ir::{
-        Bound, ExprArena, ExprId, Kernel, KernelKey, KernelStore, Lit, OpKind, Variance,
+        Bound, ExprArena, ExprId, Kernel, KernelKey, KernelStore, OpKind, Variance,
     };
 
     /// `Ref(named)·Y` over a fresh arena, the reference, and the key it names.
@@ -509,12 +351,12 @@ mod tests {
         (arena, root, reference, key)
     }
 
-    /// **One walk, two readings.** `insert_term` reads a kernel's layout in
-    /// place and `insert` reads the arena spliced from it; a graph that took
-    /// the first finds the second already there — the same class, no class
-    /// added — and a term one declines the other declines the same way.
+    /// **One walk, either phase.** `insert` reads a kernel's layout in place
+    /// and the arena spliced from it the same way; a graph that took the first
+    /// finds the second already there — the same class, no class added — and a
+    /// term one declines the other declines the same way.
     #[test]
-    fn insert_term_agrees_with_insert_on_the_equivalent_arena() {
+    fn a_kernel_and_its_spliced_arena_insert_as_one_class() {
         let n = pixelflow_ir::Uniform::new(8.0);
         let shared = Kernel::x().mul(&Kernel::y());
         let kernels = [
@@ -534,9 +376,9 @@ mod tests {
             let mut arena = ExprArena::new();
             let root = arena.splice_term(kernel.term());
             let mut eg = EGraph::new();
-            let by_term = insert_term(kernel.term(), &mut eg, Vocabulary::Runtime).expect("term");
+            let by_term = insert(kernel.term(), &mut eg, Vocabulary::Runtime).expect("term");
             let classes = eg.num_classes();
-            let by_arena = insert(&arena, root, &mut eg, Vocabulary::Runtime).expect("arena");
+            let by_arena = insert(arena.term(root), &mut eg, Vocabulary::Runtime).expect("arena");
             assert_eq!(eg.find(by_term), eg.find(by_arena));
             assert_eq!(eg.num_classes(), classes, "the arena added nothing new");
         }
@@ -547,8 +389,8 @@ mod tests {
             let mut arena = ExprArena::new();
             let root = arena.splice_term(declining.term());
             for vocab in [Vocabulary::Runtime, Vocabulary::Templates] {
-                let by_arena = insert(&arena, root, &mut EGraph::new(), vocab);
-                let by_term = insert_term(declining.term(), &mut EGraph::new(), vocab);
+                let by_arena = insert(arena.term(root), &mut EGraph::new(), vocab);
+                let by_term = insert(declining.term(), &mut EGraph::new(), vocab);
                 assert_eq!(by_term, by_arena);
                 assert!(by_term.is_err(), "{key:?} was never admitted");
             }
@@ -564,8 +406,8 @@ mod tests {
         let (arena, root, reference, key) = named_times_y();
         let mut eg = EGraph::new();
         eg.admit_unit(key, Variance::X);
-        let product = insert(&arena, root, &mut eg, Vocabulary::Runtime).expect("admitted");
-        let leaf = insert(&arena, reference, &mut eg, Vocabulary::Runtime).expect("admitted");
+        let product = insert(arena.term(root), &mut eg, Vocabulary::Runtime).expect("admitted");
+        let leaf = insert(arena.term(reference), &mut eg, Vocabulary::Runtime).expect("admitted");
         assert!(
             eg.nodes(leaf)
                 .any(|n| matches!(n, ENode::Ref { key: k } if *k == key)),
@@ -594,12 +436,12 @@ mod tests {
         let mut admitted = EGraph::new();
         admitted.admit_unit(key, Variance::X);
         assert_eq!(
-            insert(&arena, root, &mut admitted, Vocabulary::Templates),
+            insert(arena.term(root), &mut admitted, Vocabulary::Templates),
             Err(Declined::Ref(key))
         );
         let mut untold = EGraph::new();
         assert_eq!(
-            insert(&arena, root, &mut untold, Vocabulary::Runtime),
+            insert(arena.term(root), &mut untold, Vocabulary::Runtime),
             Err(Declined::Ref(key))
         );
     }
@@ -620,7 +462,7 @@ mod tests {
             let root = arena.push_nary(op, &alloc::vec![x; operands]);
             let mut eg = EGraph::new();
             assert_eq!(
-                insert(&arena, root, &mut eg, Vocabulary::Runtime),
+                insert(arena.term(root), &mut eg, Vocabulary::Runtime),
                 Err(Declined::Arity { op, operands }),
             );
             assert_eq!(eg.num_classes(), 0, "{op:?}: nothing was built");
@@ -638,9 +480,10 @@ mod tests {
         let three = arena.push_const(3.0);
         let shifted = arena.push_binary(OpKind::Shl, x, three);
         let mut eg = EGraph::new();
-        let class = insert(&arena, shifted, &mut eg, Vocabulary::Runtime).expect("a valid shift");
+        let class =
+            insert(arena.term(shifted), &mut eg, Vocabulary::Runtime).expect("a valid shift");
         assert_eq!(eg.num_classes(), 2);
-        assert_eq!(inserted_class_count(&arena, shifted), 2);
+        assert_eq!(inserted_class_count(arena.term(shifted)), 2);
         assert!(matches!(
             eg.nodes(class).collect::<Vec<_>>().as_slice(),
             [ENode::Shift {
@@ -653,13 +496,13 @@ mod tests {
         let scaled = arena.push_binary(OpKind::Mul, x, three);
         let both = arena.push_binary(OpKind::Add, shifted, scaled);
         let mut eg = EGraph::new();
-        insert(&arena, both, &mut eg, Vocabulary::Runtime).expect("valid");
+        insert(arena.term(both), &mut eg, Vocabulary::Runtime).expect("valid");
         assert_eq!(
             eg.num_classes(),
             5,
             "x, the shift, the literal (made by the Mul), the Mul, the Add"
         );
-        assert_eq!(inserted_class_count(&arena, both), 5);
+        assert_eq!(inserted_class_count(arena.term(both)), 5);
     }
 
     /// Two shifts of one operand by one count are one node; by two counts,
@@ -673,7 +516,7 @@ mod tests {
         let b = arena.push_binary(OpKind::Shr, x, three);
         let root = arena.push_binary(OpKind::Add, a, b);
         let mut eg = EGraph::new();
-        insert(&arena, root, &mut eg, Vocabulary::Runtime).expect("valid");
+        insert(arena.term(root), &mut eg, Vocabulary::Runtime).expect("valid");
         assert_eq!(eg.num_classes(), 4, "x, two shifts, the sum");
     }
 
@@ -688,8 +531,8 @@ mod tests {
             let by_negative = arena.push_binary(op, x, negative);
             let by_positive = arena.push_binary(op, x, positive);
             let mut eg = EGraph::new();
-            let class =
-                insert(&arena, by_negative, &mut eg, Vocabulary::Runtime).expect("-0.0 is a count");
+            let class = insert(arena.term(by_negative), &mut eg, Vocabulary::Runtime)
+                .expect("-0.0 is a count");
             assert_eq!(
                 eg.num_classes(),
                 2,
@@ -699,8 +542,8 @@ mod tests {
                 eg.nodes(class).collect::<Vec<_>>().as_slice(),
                 [ENode::Shift { count, .. }] if count.bits() == 0
             ));
-            let same =
-                insert(&arena, by_positive, &mut eg, Vocabulary::Runtime).expect("+0.0 is a count");
+            let same = insert(arena.term(by_positive), &mut eg, Vocabulary::Runtime)
+                .expect("+0.0 is a count");
             assert_eq!(same, class, "{op:?}: one node, whichever zero spelled it");
             assert_eq!(eg.num_classes(), 2);
         }
@@ -720,7 +563,7 @@ mod tests {
                 let root = arena.push_binary(op, x, count_node);
                 let mut eg = EGraph::new();
                 assert_eq!(
-                    insert(&arena, root, &mut eg, Vocabulary::Runtime),
+                    insert(arena.term(root), &mut eg, Vocabulary::Runtime),
                     Err(Declined::ShiftCount(direction)),
                     "{op:?} by {count}"
                 );
@@ -748,7 +591,7 @@ mod tests {
                 let root = arena.push_binary(op, x, count);
                 let mut eg = EGraph::new();
                 assert_eq!(
-                    insert(&arena, root, &mut eg, Vocabulary::Runtime),
+                    insert(arena.term(root), &mut eg, Vocabulary::Runtime),
                     Err(Declined::ShiftCount(direction)),
                 );
                 assert_eq!(eg.num_classes(), 0, "nothing was built");
@@ -765,7 +608,7 @@ mod tests {
         let root = arena.push_nary(OpKind::Tuple, &[x, x]);
         for vocabulary in [Vocabulary::Templates, Vocabulary::Runtime] {
             assert_eq!(
-                insert(&arena, root, &mut EGraph::new(), vocabulary),
+                insert(arena.term(root), &mut EGraph::new(), vocabulary),
                 Err(Declined::Op(OpKind::Tuple)),
             );
         }
@@ -780,47 +623,19 @@ mod tests {
         EGraph::new().admit_unit(key, Variance::Y.union(Variance::BINDERS));
     }
 
-    /// A fold whose `lo` is a term, the one at ref 2: a constant, a uniform or
-    /// a mask. The arena reads a constant bound into the fold when it pushes
-    /// it and refuses a mask, so a term whose bound is still a constant is a
-    /// test's own, as another representation's might be.
-    enum ValueBounded {
-        Constant,
-        Uniform(UniformDecl),
-        Mask,
-    }
-
-    impl Ir for ValueBounded {
-        type Ref = u8;
-
-        fn project(&self, r: u8) -> Shape<'_, u8> {
-            let binder = Binder::from_slot(0).expect("a binder");
-            match r {
-                0 => Shape::Var(0),
-                2 => match self {
-                    Self::Constant => Shape::Const(Lit::Real(1.0)),
-                    Self::Uniform(decl) => Shape::Uniform(*decl),
-                    Self::Mask => Shape::Const(Lit::Mask(true)),
-                },
-                _ => Shape::Reduce {
-                    fold: Fold::new(Monoid::SUM, binder),
-                    lo: Bound::Value(2),
-                    hi: Bound::Lit(4),
-                    body: 0,
-                },
-            }
-        }
-
-        fn embed(&mut self, _: Shape<'_, u8>) -> u8 {
-            unreachable!("insert reads a term and never writes one")
-        }
-    }
-
-    fn a_uniform() -> ValueBounded {
-        ValueBounded::Uniform(UniformDecl {
+    /// A fold over X, `lo` a uniform and `hi` the literal 4: the arena and
+    /// the fold's root.
+    fn over_a_uniform() -> (ExprArena, ExprId) {
+        let mut arena = ExprArena::new();
+        let slot = arena.declare_uniform(UniformDecl {
             id: UniformIdentity::mint(),
             default: 3.0,
-        })
+        });
+        let lo = arena.push_uniform(slot);
+        let body = arena.push_var(0);
+        let fold = Fold::new(Monoid::SUM, Binder::from_slot(0).expect("a binder"));
+        let root = arena.push_reduce(fold, Bound::Value(lo), Bound::Lit(4), body);
+        (arena, root)
     }
 
     /// The fold `class` holds, and the class of its body.
@@ -833,50 +648,21 @@ mod tests {
         (*node, body)
     }
 
-    /// Constness is discovered at the fold, as the arena's `push_reduce`
-    /// discovers it: a value bound whose term is a literal naming a count is
-    /// the node's data, and no class is made for it. One that is not a literal
-    /// stays a child, and its class counts.
+    /// A value bound that is not a literal stays a child, and its class
+    /// counts.
     #[test]
-    fn insert_reads_a_literal_bound_into_the_node() {
-        let fold = Fold::new(Monoid::SUM, Binder::from_slot(0).expect("a binder"));
-
+    fn a_value_bound_is_a_child_of_the_fold() {
+        let (arena, root) = over_a_uniform();
         let mut eg = EGraph::new();
-        let class = insert(&ValueBounded::Constant, 1, &mut eg, Vocabulary::Runtime)
-            .expect("a fold inserts");
-        let (node, body) = the_fold(&eg, class);
-        assert_eq!(
-            node,
-            ENode::reduce(fold, Bound::Lit(1), Bound::Lit(4), body),
-            "the fold over the literal, as the arena builds it"
-        );
-        assert_eq!(inserted_class_count(&ValueBounded::Constant, 1), 2);
-        assert_eq!(eg.num_classes(), 2, "the fold and its body");
-
-        let uniform = a_uniform();
-        let mut eg = EGraph::new();
-        let class = insert(&uniform, 1, &mut eg, Vocabulary::Runtime).expect("a fold inserts");
+        let class = insert(arena.term(root), &mut eg, Vocabulary::Runtime).expect("a fold inserts");
         let (node, body) = the_fold(&eg, class);
         let (_, lo, hi, _) = node.as_reduce().expect("a fold");
         assert!(matches!(lo, Bound::Value(_)), "a uniform is no literal");
         assert_eq!(hi, Bound::Lit(4));
         assert_eq!(node.children_slice().len(), 2);
         assert_ne!(node.children_slice()[1], body);
-        assert_eq!(inserted_class_count(&uniform, 1), 3);
+        assert_eq!(inserted_class_count(arena.term(root)), 3);
         assert_eq!(eg.num_classes(), 3, "the fold, its body and its bound");
-    }
-
-    /// A mask names no count, whatever the fold: refused before anything is
-    /// built, as `push_reduce` refuses one.
-    #[test]
-    #[should_panic(expected = "BoundSort")]
-    fn insert_refuses_a_mask_bound() {
-        let _refused = insert(
-            &ValueBounded::Mask,
-            1,
-            &mut EGraph::new(),
-            Vocabulary::Runtime,
-        );
     }
 
     /// A key names one referent, so it has one variance: admitting it again
