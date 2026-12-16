@@ -19,7 +19,7 @@
 //! expansions — so the Horner arm here IS production's shape, not a
 //! restatement of it.
 
-use pixelflow_ir::{ExprArena, ExprId, OpKind};
+use pixelflow_ir::{ExprArena, ExprId, OpKind, SideTable};
 
 /// Which schedule to emit for the same coefficient list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,36 +187,36 @@ fn solve(mut a: Vec<Vec<f64>>, mut y: Vec<f64>) -> Vec<f64> {
 /// the same table read two ways, and they disagree about Estrin.
 #[must_use]
 pub fn critical_path(arena: &ExprArena, root: ExprId, cost: impl Fn(OpKind) -> f64) -> f64 {
-    let mut memo: Vec<Option<f64>> = vec![None; arena.len()];
+    let root = arena.at(root);
+    let mut memo: SideTable<Option<f64>> = arena.dag().side_table(None);
     // Explicit stack: a polynomial DAG is O(degree) deep, and recursion here
     // would blow the stack for the same reason the degree sweep exists.
     let mut stack = vec![(root, false)];
-    while let Some((id, expanded)) = stack.pop() {
-        let idx = id.0 as usize;
-        if memo[idx].is_some() {
+    while let Some((node, expanded)) = stack.pop() {
+        if memo[node].is_some() {
             continue;
         }
         if !expanded {
-            stack.push((id, true));
-            for child in arena.children(id) {
-                if memo[child.0 as usize].is_none() {
+            stack.push((node, true));
+            for child in node.children() {
+                if memo[child].is_none() {
                     stack.push((child, false));
                 }
             }
             continue;
         }
-        let kind = arena.kind(id);
+        let kind = node.kind();
         let own = match kind {
             OpKind::Var | OpKind::Const | OpKind::Buffer => 0.0,
             k => cost(k),
         };
-        let deepest_child = arena
-            .children(id)
-            .map(|c| memo[c.0 as usize].expect("children resolved before parent"))
+        let deepest_child = node
+            .children()
+            .map(|c| memo[c].expect("children resolved before parent"))
             .fold(0.0f64, f64::max);
-        memo[idx] = Some(own + deepest_child);
+        memo[node] = Some(own + deepest_child);
     }
-    memo[root.0 as usize].expect("root resolved")
+    memo[root].expect("root resolved")
 }
 
 #[cfg(all(test, feature = "training"))]
@@ -304,19 +304,10 @@ mod tests {
     }
 
     fn op_nodes(arena: &ExprArena, root: ExprId) -> usize {
-        let mut visited = vec![false; arena.len()];
-        let mut stack = vec![root];
-        let mut n = 0;
-        while let Some(id) = stack.pop() {
-            if visited[id.0 as usize] {
-                continue;
-            }
-            visited[id.0 as usize] = true;
-            if !matches!(arena.kind(id), OpKind::Var | OpKind::Const | OpKind::Buffer) {
-                n += 1;
-            }
-            stack.extend(arena.children(id));
-        }
-        n
+        arena
+            .at(root)
+            .descendants()
+            .filter(|n| !matches!(n.kind(), OpKind::Var | OpKind::Const | OpKind::Buffer))
+            .count()
     }
 }

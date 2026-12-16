@@ -106,7 +106,7 @@ fn hand_unrolled_sum(n: u32) -> (ExprArena, ExprId) {
 /// cheapest term with loops priced out — the chain halving built.
 fn unroll_by_halving(arena: &ExprArena, root: ExprId, iterations: usize) -> (ExprArena, ExprId) {
     let mut eg = Saturation::over(RuleSet::new(fold_rules()));
-    let class = insert(arena, root, &mut eg, Vocabulary::Runtime).expect("a fold inserts");
+    let class = insert(arena.term(root), &mut eg, Vocabulary::Runtime).expect("a fold inserts");
     SaturationConfig::compatibility(iterations).run(&mut eg);
     let (extracted, extracted_root, _cost) =
         extract(&eg, class, &LoopsCostMore(CostModel::latency_prior()));

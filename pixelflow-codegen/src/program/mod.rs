@@ -12,7 +12,6 @@ mod layout;
 mod lower;
 mod ownership;
 mod scopes;
-mod tree;
 pub(crate) use lattice::{Collapse, Domain, Factored};
 pub(crate) use layout::Layout;
 pub(crate) use lower::arena_to_schedule;
@@ -461,15 +460,13 @@ pub(crate) enum IfArm {
     False,
 }
 
-/// How a scope's schedule runs: its defs in order, with each arm that owns
-/// work nested as the block it is, immediately before its `If` (`layout`).
-/// Selection walks it and emits the guard and the block after it around each
-/// arm; nothing recovers a region from a position.
+/// How a scope runs. Each `If` flushes pending work under its guard path
+/// before the blend. Later selects can reuse values from that path.
 #[derive(Debug)]
 pub(crate) struct Flow {
     /// What the scope runs, outermost.
     pub(super) items: Vec<Item>,
-    /// Every arm that owns work, in the order of their `If`s.
+    /// Nonempty blocks in flush order. One guard may open several blocks.
     pub(super) arms: Vec<ArmBlock>,
 }
 

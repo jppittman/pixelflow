@@ -571,7 +571,8 @@ struct Constant {
 ///   or leave a loop.
 ///
 /// **Dominance is relaxed in one way, and only one.**
-/// - A value an `If` arm defines is read by that `If`'s select.
+/// - A guarded value may feed several selects on the same path of masks
+///   and polarities. Each later block on that path takes the same branches.
 /// - On the path where the arm's guard skipped it (no lane selects the arm),
 ///   the select still runs, and reads a register nothing wrote there. It takes
 ///   every lane from the arm that ran, so that register is never observed.

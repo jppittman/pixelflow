@@ -91,7 +91,7 @@ fn demand_changes_which_representation_wins() {
     let picked = extract_dag(&g, g.find(root), &prices);
     assert_eq!(picked.dag_cost, 40);
     let (arena, id) = picked.to_arena(g.as_frozen());
-    assert_eq!(arena.kind(id), OpKind::Abs);
+    assert_eq!(arena.at(id).kind(), OpKind::Abs);
 }
 
 #[test]
@@ -114,7 +114,7 @@ fn a_discounted_back_edge_cannot_purchase_recursion() {
     for answer in [tree, shared] {
         assert_eq!(answer.dag_cost, 60);
         let (arena, id) = answer.to_arena(g.as_frozen());
-        assert_eq!(arena.kind(id), OpKind::Abs);
+        assert_eq!(arena.at(id).kind(), OpKind::Abs);
     }
 }
 
@@ -179,5 +179,5 @@ fn interval_proof_changes_the_winner_without_deleting_either_arm() {
     let answer = extract_dag(&g, g.find(root), &prices);
     assert_eq!(answer.dag_cost, 40);
     let (arena, id) = answer.to_arena(g.as_frozen());
-    assert_eq!(arena.kind(id), OpKind::Abs);
+    assert_eq!(arena.at(id).kind(), OpKind::Abs);
 }

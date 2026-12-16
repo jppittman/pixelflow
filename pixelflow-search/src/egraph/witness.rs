@@ -20,7 +20,7 @@
 
 use std::collections::HashMap;
 
-use pixelflow_ir::{Ir, LatticeShape, Shape, ShiftCount};
+use pixelflow_ir::{ExprData, LatticeShape, Node, ShiftCount, SideTable, Term};
 
 use super::and_or::Frozen;
 use super::cost::CostFunction;
@@ -334,10 +334,9 @@ pub struct InducedChoices {
 /// # Errors
 ///
 /// [`TermMiss`] when a subterm of `term` has no e-class in `egraph`.
-pub fn induce<I: Ir>(
+pub fn induce(
     egraph: &EGraph,
-    term: &I,
-    root: I::Ref,
+    term: Term<'_>,
     vocab: Vocabulary,
 ) -> Result<InducedChoices, TermMiss> {
     let mut table: HashMap<ENode, (EClassId, usize)> = HashMap::new();
@@ -360,92 +359,113 @@ pub fn induce<I: Ir>(
         }
     }
 
+    let root = term.node();
     let mut choices: Vec<Option<usize>> = vec![None; egraph.num_classes()];
-    let mut memo: std::collections::BTreeMap<I::Ref, EClassId> = std::collections::BTreeMap::new();
+    let mut memo: SideTable<Option<EClassId>> = root.dag().side_table(None);
+    let mut mapped = 0usize;
     let mut merges = 0usize;
     let mut occupied = 0usize;
     let mut root_class = None;
 
-    for r in post_order_term(term, root) {
-        if memo.contains_key(&r) {
+    for n in post_order_term(root) {
+        if memo[n].is_some() {
             continue;
         }
-        let node = match term.project(r) {
-            Shape::Var(i) => ENode::Var(i),
-            Shape::Const(v) => ENode::Const(v),
-            Shape::Param(i) => ENode::Param(i),
-            Shape::Buffer(d) => ENode::Buffer(d),
-            Shape::Uniform(d) => ENode::Uniform(d),
-            Shape::Op(kind, children) => {
+        let class_of = |c: Node<'_, ExprData>| memo[c].expect("post-order maps children first");
+        let node = match *n.get() {
+            ExprData::Var(i) => ENode::Var(i),
+            ExprData::Const(v) => ENode::Const(v),
+            ExprData::Param(i) => ENode::Param(i),
+            ExprData::Buffer(b) => ENode::Buffer(
+                *term.env().buffers.get(usize::from(b.0)).unwrap_or_else(|| {
+                    panic!("induce: Buffer({}) is not declared by its term", b.0)
+                }),
+            ),
+            ExprData::Uniform(u) => ENode::Uniform(
+                *usize::try_from(u.0)
+                    .ok()
+                    .and_then(|slot| term.env().uniforms.get(slot))
+                    .unwrap_or_else(|| {
+                        panic!("induce: Uniform({}) is not declared by its term", u.0)
+                    }),
+            ),
+            ExprData::Placeholder(identity) => {
+                panic!("induce: fold index scope {identity} escaped without its binder")
+            }
+            ExprData::Op(kind) => {
                 if !vocab.admits(kind) {
                     return Err(TermMiss {
                         node: format!("{kind:?} (not in vocabulary)"),
-                        mapped: memo.len(),
+                        mapped,
                     });
                 }
-                if children.len() != kind.arity() {
+                if n.child_count() != kind.arity() {
                     return Err(TermMiss {
-                        node: format!("{kind:?} (applied to {} operands)", children.len()),
-                        mapped: memo.len(),
+                        node: format!("{kind:?} (applied to {} operands)", n.child_count()),
+                        mapped,
                     });
                 }
                 match ShiftDirection::of(kind) {
                     Some(direction) => {
-                        let Some((operand, count)) = shift::spelled(term, children) else {
+                        let Some((operand, count)) = shift::spelled(n) else {
                             return Err(TermMiss {
                                 node: format!(
                                     "{kind:?} (its count is not a literal integer in 0..{})",
                                     ShiftCount::WORD_BITS
                                 ),
-                                mapped: memo.len(),
+                                mapped,
                             });
                         };
-                        let operand = *memo.get(&operand).expect("post-order maps children first");
                         ENode::Shift {
                             direction,
                             count,
-                            operand,
+                            operand: class_of(operand),
                         }
                     }
                     None => {
-                        let mut operands = Vec::with_capacity(children.len());
-                        for i in 0..children.len() {
-                            let c = children.get(i).expect("index < len");
-                            let class = *memo.get(&c).expect("post-order maps children first");
-                            operands.push(class);
-                        }
+                        let operands: Vec<EClassId> = n.children().map(class_of).collect();
                         ENode::apply(kind, &operands)
                     }
                 }
             }
-            Shape::Reduce { fold, lo, hi, body } => {
-                let class = |r| *memo.get(&r).expect("post-order maps children first");
-                ENode::reduce(fold, lo.map(class), hi.map(class), class(body))
+            ExprData::Reduce(header) => {
+                let mut children = n.children();
+                let body = children
+                    .next()
+                    .expect("a Reduce node has its body as its first child");
+                let (lo, hi) = header.attach(children);
+                ENode::reduce(
+                    header.fold(),
+                    lo.map(class_of),
+                    hi.map(class_of),
+                    class_of(body),
+                )
             }
             // Not a term a witness graph holds: only the runtime tier's
             // unit walk admits a reference (as a unit's opaque leaf), so a
             // witness term carrying one came from somewhere that skipped
             // the pipeline.
-            Shape::Ref(key) => {
+            ExprData::Ref(key) => {
                 return Err(TermMiss {
                     node: format!("{key:?} (a reference; expand_refs first)"),
-                    mapped: memo.len(),
+                    mapped,
                 });
             }
-            Shape::Apply(key, ..) => {
+            ExprData::Apply(key) => {
                 return Err(TermMiss {
                     node: format!("{key:?} (an apply; expand_refs first)"),
-                    mapped: memo.len(),
+                    mapped,
                 });
             }
         };
         let Some(&(class, idx)) = table.get(&node) else {
             return Err(TermMiss {
                 node: format!("{node:?}"),
-                mapped: memo.len(),
+                mapped,
             });
         };
-        memo.insert(r, class);
+        memo[n] = Some(class);
+        mapped += 1;
         match choices[class.index()] {
             Some(_) => merges += 1,
             None => {
@@ -465,34 +485,32 @@ pub fn induce<I: Ir>(
 }
 
 /// The term's nodes, children before parents, each once.
-fn post_order_term<I: Ir>(term: &I, root: I::Ref) -> Vec<I::Ref> {
-    enum Task<R> {
-        Visit(R),
-        Emit(R),
+fn post_order_term(root: Node<'_, ExprData>) -> Vec<Node<'_, ExprData>> {
+    enum Task<'a> {
+        Visit(Node<'a, ExprData>),
+        Emit(Node<'a, ExprData>),
     }
     let mut out = Vec::new();
-    let mut seen: std::collections::BTreeSet<I::Ref> = std::collections::BTreeSet::new();
+    let mut seen: SideTable<bool> = root.dag().side_table(false);
     let mut stack = vec![Task::Visit(root)];
     while let Some(t) = stack.pop() {
         match t {
-            Task::Visit(r) => {
-                if seen.contains(&r) {
+            Task::Visit(n) => {
+                if seen[n] {
                     continue;
                 }
-                stack.push(Task::Emit(r));
-                match term.project(r) {
-                    Shape::Op(kind, children) => {
+                stack.push(Task::Emit(n));
+                match *n.get() {
+                    ExprData::Op(kind) => {
                         // A shift's count is a parameter of the node, as in
                         // `insert`; a shift that cannot be read that way
                         // is visited whole and missed by `induce`.
-                        let shift =
-                            ShiftDirection::of(kind).and_then(|_| shift::spelled(term, children));
+                        let shift = ShiftDirection::of(kind).and_then(|_| shift::spelled(n));
                         match shift {
                             Some((operand, _)) => stack.push(Task::Visit(operand)),
                             None => {
-                                for i in (0..children.len()).rev() {
-                                    stack.push(Task::Visit(children.get(i).expect("index < len")));
-                                }
+                                let children: Vec<_> = n.children().collect();
+                                stack.extend(children.into_iter().rev().map(Task::Visit));
                             }
                         }
                     }
@@ -500,18 +518,16 @@ fn post_order_term<I: Ir>(term: &I, root: I::Ref) -> Vec<I::Ref> {
                     // Missing one would leave it unmapped and the fold
                     // unmatchable. Reverse, as for an op, so they pop in
                     // `children()` order: the body, then `lo`'s, then `hi`'s.
-                    Shape::Reduce { body, lo, hi, .. } => {
-                        for child in [hi.value(), lo.value()].into_iter().flatten() {
-                            stack.push(Task::Visit(child));
-                        }
-                        stack.push(Task::Visit(body));
+                    ExprData::Reduce(_) => {
+                        let children: Vec<_> = n.children().collect();
+                        stack.extend(children.into_iter().rev().map(Task::Visit));
                     }
                     _ => {}
                 }
             }
-            Task::Emit(r) => {
-                if seen.insert(r) {
-                    out.push(r);
+            Task::Emit(n) => {
+                if !core::mem::replace(&mut seen[n], true) {
+                    out.push(n);
                 }
             }
         }
