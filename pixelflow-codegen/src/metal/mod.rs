@@ -1,10 +1,11 @@
 //! Opt-in, synchronous Metal tabulation of scalar kernels on macOS.
 //! The grid covers either single samples or complete vertical runs within tiles.
+use crate::guards::{Guards, Region};
 use crate::{CompileError, backend::Backend, jit_cache::Schedule};
 use pixelflow_ir::{ExprArena, ExprId, ExprNode, Kernel, LatticeShape, Lit, OpKind};
 use pixelflow_search::runtime::tiles::{PixelCost, TilePlan};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::{CStr, CString, c_char, c_void},
     ptr::NonNull,
 };
@@ -467,7 +468,7 @@ impl Metal {
             }
         }
         code.push_str(&format!("const float2 xy=float2(p)+{origin};\n"));
-        let result = expression(&arena, root, self.sort, &mut scope, &mut code)?;
+        let result = expression(&arena, root, self.sort, &scope, &mut code)?;
         match self.destination {
             Destination::Plane => code.push_str(&format!("out[p.y*{w}u+p.x] = {result};\n}}")),
             Destination::Texture => code.push_str(&format!(
@@ -504,19 +505,96 @@ impl Sort {
     }
 }
 
+type Inputs = HashMap<(ExprId, Sort), String>;
+
+/// Each fold iteration has its own values. Only grid bindings survive a
+/// change of binder. Declarations can span sibling braces, assignments stay
+/// inside the path that demands them.
 fn expression(
     arena: &ExprArena,
     id: ExprId,
     want: Sort,
-    scope: &mut HashMap<(ExprId, Sort), String>,
+    inputs: &Inputs,
     code: &mut String,
 ) -> Result<String, Error> {
-    if let Some(name) = scope.get(&(id, want)) {
+    let mut scope = Scope {
+        inputs,
+        guards: Guards::new(),
+        definitions: HashMap::new(),
+        declarations: String::new(),
+    };
+    let mut body = String::new();
+    let result = emit(arena, (id, want), Region::SCOPE, &mut scope, &mut body)?;
+    code.push_str(&scope.declarations);
+    code.push_str(&body);
+    Ok(result)
+}
+
+struct Scope<'a> {
+    inputs: &'a Inputs,
+    guards: Guards<ExprId>,
+    definitions: HashMap<(ExprId, Sort), Vec<(Region, String)>>,
+    declarations: String,
+}
+
+impl Scope<'_> {
+    fn lookup(&self, id: ExprId, sort: Sort, here: Region) -> Option<&String> {
+        let key = (id, sort);
+        self.inputs.get(&key).or_else(|| {
+            // An earlier assignment is available exactly when its path is
+            // a prefix of this one. Never speculate a read across masks.
+            self.definitions
+                .get(&key)?
+                .iter()
+                .find_map(|(at, name)| (self.guards.enclosing(*at, here) == *at).then_some(name))
+        })
+    }
+}
+
+/// Follow only strict operands. A nested choice always reads its predicate
+/// but may skip either arm. A fold body belongs to another binding scope.
+fn required(
+    arena: &ExprArena,
+    root: (ExprId, Sort),
+    here: Region,
+    scope: &Scope<'_>,
+) -> HashSet<(ExprId, Sort)> {
+    use ExprNode::*;
+    use OpKind as Op;
+    let mut pending = vec![root];
+    let mut seen = HashSet::new();
+    while let Some((id, sort)) = pending.pop() {
+        if scope.lookup(id, sort, here).is_some() || !seen.insert((id, sort)) {
+            continue;
+        }
+        match arena.node(id) {
+            Ternary(Op::If, mask, ..) => pending.push((mask, Sort::Mask)),
+            Reduce { .. } => {}
+            Unary(Op::IntToFloat | Op::Float, a) => pending.push((a, Sort::Word)),
+            Binary(Op::RawGather, _, index) => pending.push((index, Sort::Real)),
+            Binary(Op::Shl | Op::Shr, a, _) => pending.push((a, Sort::Word)),
+            Binary(Op::BitAnd | Op::BitOr | Op::IAdd, a, b) => {
+                pending.extend([(a, sort), (b, sort)])
+            }
+            _ => pending.extend(arena.children(id).map(|child| (child, Sort::Real))),
+        }
+    }
+    seen
+}
+
+fn emit(
+    arena: &ExprArena,
+    (id, want): (ExprId, Sort),
+    here: Region,
+    scope: &mut Scope<'_>,
+    code: &mut String,
+) -> Result<String, Error> {
+    if let Some(name) = scope.lookup(id, want, here) {
         return Ok(name.clone());
     }
     use ExprNode::*;
     use OpKind as Op;
-    let name = format!("v{}_{}", id.0, want.msl());
+    let name = format!("v{}_{}_{}", id.0, want.msl(), here.0);
     let node = arena.node(id);
     let actual = match node {
         Const(Lit::Mask(_)) | Binary(Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::Eq | Op::Ne, ..) => {
@@ -534,7 +612,15 @@ fn expression(
     if actual != want {
         return Err(format!("Metal expected {want:?} at {id:?}, got {node:?}").into());
     }
-    let mut child = |i| expression(arena, i, Sort::Real, scope, code);
+    scope
+        .declarations
+        .push_str(&format!("{} {name};\n", want.msl()));
+    scope
+        .definitions
+        .entry((id, want))
+        .or_default()
+        .push((here, name.clone()));
+    let mut child = |i| emit(arena, (i, Sort::Real), here, scope, code);
     let value = match node {
         Var(0) => "xy.x".into(),
         Var(1) => "xy.y".into(),
@@ -545,11 +631,11 @@ fn expression(
         Const(Lit::Mask(m)) => m.to_string(),
         Unary(Op::IntToFloat, a) => format!(
             "float(as_type<int>({}))",
-            expression(arena, a, Sort::Word, scope, code)?
+            emit(arena, (a, Sort::Word), here, scope, code)?
         ),
         Unary(Op::Float, a) => format!(
             "as_type<float>({})",
-            expression(arena, a, Sort::Word, scope, code)?
+            emit(arena, (a, Sort::Word), here, scope, code)?
         ),
         Unary(op, a) => {
             let x = child(a)?;
@@ -576,7 +662,7 @@ fn expression(
             format!("table{}[min(uint({}), {last}u)]", slot.0, child(idx)?)
         }
         Binary(op, a, b) if want == Sort::Word => {
-            let x = expression(arena, a, Sort::Word, scope, code)?;
+            let x = emit(arena, (a, Sort::Word), here, scope, code)?;
             let symbol = match op {
                 Op::Shl => "<<",
                 Op::Shr => ">>",
@@ -594,13 +680,13 @@ fn expression(
                 }
                 format!("{}u", n as u32)
             } else {
-                expression(arena, b, Sort::Word, scope, code)?
+                emit(arena, (b, Sort::Word), here, scope, code)?
             };
             format!("{x} {symbol} {y}")
         }
         Binary(op @ (Op::BitAnd | Op::BitOr), a, b) => {
-            let x = expression(arena, a, Sort::Mask, scope, code)?;
-            let y = expression(arena, b, Sort::Mask, scope, code)?;
+            let x = emit(arena, (a, Sort::Mask), here, scope, code)?;
+            let y = emit(arena, (b, Sort::Mask), here, scope, code)?;
             let symbol = if op == Op::BitAnd { "&&" } else { "||" };
             format!("{x} {symbol} {y}")
         }
@@ -629,14 +715,22 @@ fn expression(
         }
         Ternary(Op::MulAdd, a, b, c) => format!("fma({},{},{})", child(a)?, child(b)?, child(c)?),
         Ternary(Op::If, m, a, b) => {
-            let mask = expression(arena, m, Sort::Mask, scope, code)?;
-            let ty = want.msl();
-            code.push_str(&format!("{ty} {name};\nif ({mask}) {{\n"));
-            let yes = expression(arena, a, want, &mut scope.clone(), code)?;
+            let mask = emit(arena, (m, Sort::Mask), here, scope, code)?;
+            // Both arms require these values, e.g. the background in
+            // select(mask, mix(ink, alpha, back), back). Emit once here.
+            let left = required(arena, (a, want), here, scope);
+            let right = required(arena, (b, want), here, scope);
+            let mut common: Vec<_> = left.intersection(&right).copied().collect();
+            common.sort_unstable_by_key(|(id, sort)| (*id, *sort as u8));
+            for (shared, sort) in common {
+                emit(arena, (shared, sort), here, scope, code)?;
+            }
+            let [on_true, on_false] = scope.guards.split(here, m);
+            code.push_str(&format!("if ({mask}) {{\n"));
+            let yes = emit(arena, (a, want), on_true, scope, code)?;
             code.push_str(&format!("{name}={yes};\n}} else {{\n"));
-            let no = expression(arena, b, want, &mut scope.clone(), code)?;
+            let no = emit(arena, (b, want), on_false, scope, code)?;
             code.push_str(&format!("{name}={no};\n}}\n"));
-            scope.insert((id, want), name.clone());
             return Ok(name);
         }
         Reduce {
@@ -648,17 +742,15 @@ fn expression(
             let stride = arena.known_range(id).expect("literal range").stride();
             let i = fold.binder().var();
             code.push_str(&format!(
-                "float {name}=0.0f;\nfor(uint i{i}={lo}u;i{i}<{hi}u;i{i}+={stride}u) {{\n"
+                "{name}=0.0f;\nfor(uint i{i}={lo}u;i{i}<{hi}u;i{i}+={stride}u) {{\n"
             ));
-            let term = expression(arena, body, Sort::Real, &mut HashMap::new(), code)?;
+            let term = expression(arena, body, Sort::Real, scope.inputs, code)?;
             code.push_str(&format!("{name}+={term};\n}}\n"));
-            scope.insert((id, want), name.clone());
             return Ok(name);
         }
         other => return Err(format!("unsupported Metal expression {other:?}").into()),
     };
-    code.push_str(&format!("const auto {name}={value};\n"));
-    scope.insert((id, want), name.clone());
+    code.push_str(&format!("{name}={value};\n"));
     Ok(name)
 }
 

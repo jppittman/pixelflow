@@ -466,3 +466,18 @@ fn control_a_sibling_reading_through_a_parked_value() {
         arm + d
     });
 }
+
+#[test]
+fn sibling_selects_share_a_fold_across_uniform_mixed_and_tail_batches() {
+    let w = w_of_x();
+    let mask = x().lt(&c(37.));
+    let first = mask.select(w.mul(&x()), c(2.));
+    let second = mask.select(w.add(&first), c(5.));
+    check_at("sibling selects", 83, &first.add(&second), |x, _| {
+        if x < 37. {
+            w_ref(x) * (2. * x + 1.)
+        } else {
+            7.
+        }
+    });
+}
