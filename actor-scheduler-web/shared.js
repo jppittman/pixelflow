@@ -4,10 +4,13 @@ import {reactorImports,linkModules} from "./wasi.js";
 // Each WASI thread spawn starts one dedicated worker. All workers use the
 // same Rust heap, with distinct stacks and TLS established by wasi-libc.
 export async function runShared(module, signal, {
-    initial=128, modules={}, principal={}, started,
+    initial=128, growthPages=1024, modules={}, principal={}, started,
 } = {}) {
     if (!crossOriginIsolated) throw new Error("Shared Wasm needs cross-origin isolation");
-    const memory = new WebAssembly.Memory({initial, maximum: 1024, shared: true});
+    // Reserve growth for WASI thread stacks and the heap independently of
+    // the application's static tables. Only initial pages are committed here.
+    const maximum = Math.min(65536, initial + growthPages);
+    const memory = new WebAssembly.Memory({initial, maximum, shared: true});
     const workers = [];
     const reserved = Object.fromEntries(Object.entries(principal).map(([name,obj])=>[name,Object.keys(obj)]));
     const failure = Promise.withResolvers();

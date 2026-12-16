@@ -11,7 +11,20 @@ export function reactorImports(memory, spawn) {
         && self instanceof DedicatedWorkerGlobalScope
         ? new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT))
         : null;
+    const programs = new Map();
     return {
+        jit: {
+            invoke(id,ptr,len,origin,pitch,tables,args,out) {
+                let collapse=programs.get(id);
+                if (!collapse) {
+                    const bytes=new Uint8Array(memory.buffer,ptr>>>0,len>>>0).slice();
+                    const module=new WebAssembly.Module(bytes);
+                    collapse=new WebAssembly.Instance(module,{env:{memory}}).exports.collapse;
+                    programs.set(id,collapse);
+                }
+                collapse(origin,pitch,tables,args,out);
+            },
+        },
         env: {memory},
         wasi: {"thread-spawn": spawn},
         wasi_snapshot_preview1: {
