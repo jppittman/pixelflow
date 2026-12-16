@@ -53,22 +53,28 @@ impl<B: IsaBackend> Native<B> {
         count: Option<u64>,
         seeds: [ValueName; N],
     ) -> (Loop, [ValueName; N]) {
+        let (head, params) = self.loop_params(j, parent_scope, count, seeds.into());
+        (head, params.try_into().expect("one parameter per seed"))
+    }
+    fn loop_params(
+        &mut self,
+        j: usize,
+        parent_scope: Scope,
+        count: Option<u64>,
+        seeds: Vec<ValueName>,
+    ) -> (Loop, Vec<ValueName>) {
         let exit = self.b.block(&[], parent_scope);
         let trips = Trips::of(count).nested_in(self.loops.last().map_or(Trips::ONCE, |&(_, t)| t));
-        let head = self.b.block(&seeds.map(|seed| seed.class), Scope::Fold(j));
+        let head = self.b.block(
+            &seeds.iter().map(|seed| seed.class).collect::<Vec<_>>(),
+            Scope::Fold(j),
+        );
         let label = head.label();
-        let params = head.params().try_into().expect("one parameter per seed");
+        let params = head.params().to_vec();
         let parent = self.loops.last().map(|&(index, _)| index);
         let index = self.b.open_loop(label, parent, trips);
         self.loops.push((index, trips));
-        B::jump(
-            &mut self.b,
-            Target {
-                label,
-                args: seeds.into(),
-            },
-            label,
-        );
+        B::jump(&mut self.b, Target { label, args: seeds }, label);
         self.b.enter(head);
         (Loop { head: label, exit }, params)
     }
@@ -165,13 +171,42 @@ impl<B: IsaBackend> Selection for Native<B> {
         (head, B::param_lane(i), B::param_lane(acc))
     }
     fn next_fold(&mut self, head: Loop, done: Self::Lane, step: Self::Lane, sum: Self::Lane) {
+        self.next_product(head, done, step, &[sum])
+    }
+    fn begin_product(
+        &mut self,
+        scope: LoopScope,
+        start: Self::Lane,
+        identity: Self::Lane,
+        count: usize,
+    ) -> (Loop, Self::Lane, Vec<Self::Lane>) {
+        let mut seeds = alloc::vec![B::lane_name(identity);count+1];
+        seeds[0] = B::lane_name(start);
+        let (head, params) = self.loop_params(scope.fold, scope.parent, scope.trips, seeds);
+        (
+            head,
+            B::param_lane(params[0]),
+            params[1..].iter().copied().map(B::param_lane).collect(),
+        )
+    }
+    fn next_product(
+        &mut self,
+        head: Loop,
+        done: Self::Lane,
+        step: Self::Lane,
+        sums: &[Self::Lane],
+    ) {
+        let args = core::iter::once(step)
+            .chain(sums.iter().copied())
+            .map(B::lane_name)
+            .collect();
         B::branch(
             &mut self.b,
             Test {
                 cond: done,
                 dead: IfArm::True,
             },
-            head.edges(alloc::vec![B::lane_name(step), B::lane_name(sum)]),
+            head.edges(args),
         );
         self.end_loop(head)
     }
