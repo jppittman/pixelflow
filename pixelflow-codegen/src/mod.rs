@@ -19,6 +19,8 @@ mod error;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub mod emit;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod guards;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub mod isa;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub mod jit_cache;
