@@ -112,7 +112,11 @@ pub fn label(font: &Font<'_>, caption: &str, height: f32, density: f32) -> Kerne
     let advance: f32 = caption
         .chars()
         .map(|ch| {
-            font.advance_scaled(ch, size)
+            let id = font
+                .cmap_lookup(ch)
+                .filter(|&id| id != 0)
+                .unwrap_or_else(|| panic!("missing menu glyph {ch:?}"));
+            font.advance_scaled_by_id(id, size)
                 .unwrap_or_else(|| panic!("missing glyph advance for {ch:?}"))
         })
         .sum();

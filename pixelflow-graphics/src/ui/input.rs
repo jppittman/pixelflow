@@ -3,7 +3,9 @@ use super::{
     Id, Surface,
     fields::{self, Reply},
 };
-use pixelflow_core::{DiscreteParam, Lattice, RecordKernel, RecordManifold, UniformBlock};
+use pixelflow_core::{
+    DiscreteArgument, DiscreteParam, Lattice, RecordKernel, RecordManifold, UniformBlock,
+};
 use std::collections::BTreeMap;
 
 /// A device's stable pointer or touch identity.
@@ -49,7 +51,7 @@ impl Hit {
 /// Supply each new batch in the coordinate system of the presented surface.
 pub struct Picker {
     grid: Lattice,
-    axes: [DiscreteParam; 2],
+    axes: [Option<DiscreteParam>; 2],
     program: RecordManifold<Reply>,
 }
 
@@ -85,7 +87,7 @@ impl Picker {
         let program = grid.compile(&field.at(axes[0].nearest(), axes[1].nearest()));
         Self {
             grid,
-            axes,
+            axes: axes.map(|axis| program.requires(axis).then_some(axis)),
             program,
         }
     }
@@ -102,10 +104,22 @@ impl Picker {
         self.program = self.program.with_uniforms(block);
     }
 
-    /// Collapse the reply columns in input order. A constant or a slider
-    /// depending on one axis needs only the tables that survived lowering.
+    /// Does the input projection read this open scene table?
+    #[must_use]
+    pub fn requires(&self, table: DiscreteParam) -> bool {
+        self.program.requires(table)
+    }
+
+    /// Collapse the reply columns in input order.
     #[must_use]
     pub fn sample(&self, points: &[[f32; 2]]) -> Vec<Hit> {
+        self.sample_with_inputs(points, &[])
+    }
+
+    /// Supply the same open scene tables as the presented frame for
+    /// masks and coordinate maps. Include each required table exactly once.
+    #[must_use]
+    pub fn sample_with_inputs(&self, points: &[[f32; 2]], tables: &[DiscreteArgument]) -> Vec<Hit> {
         assert_eq!(points.len(), self.grid.len(), "wrong pointer batch length");
         assert!(
             points.iter().flatten().all(|v| v.is_finite()),
@@ -115,8 +129,12 @@ impl Picker {
             .axes
             .iter()
             .enumerate()
-            .filter(|(_, axis)| self.program.requires(**axis))
-            .map(|(i, axis)| axis.snapshot(points.iter().map(|p| p[i]).collect::<Vec<_>>().into()))
+            .filter_map(|(i, axis)| {
+                let param = (*axis)?;
+                let values = points.iter().map(|p| p[i]).collect::<Vec<_>>();
+                Some(param.snapshot(values.into()))
+            })
+            .chain(tables.iter().cloned())
             .collect::<Vec<_>>();
         let table = self.grid.collapse(&self.program.with_inputs(&inputs));
         let tags = table.project(Reply::TAG);

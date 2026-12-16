@@ -1,6 +1,6 @@
 //! Exercise the public menu algebra through packed frames and pointer batches.
 use pixelflow_compiler::kernel;
-use pixelflow_core::{Kernel, Uniform};
+use pixelflow_core::{DiscreteParam, Kernel, Uniform};
 use pixelflow_graphics::{
     Bgra8, Frame, Pixel, Rgba8,
     colors::Rgba,
@@ -19,6 +19,10 @@ const D: Id = Id::new(3);
 kernel! {
     // Library fields compose inside the language, including a supplied
     // background that stays in its original coordinates.
+    pub fn stencil(mask: f32, front: Surface, back: Surface) -> Surface {
+        (mask > 0.5).select(front, back)
+    }
+
     pub fn dial(slider: Surface) -> Surface {
         slider.at(20. * X.atan2(-Y), X.hypot(Y) - 20.)
     }
@@ -299,4 +303,39 @@ fn bind_press_feedback_without_rebuilding_a_label_or_changing_its_hit() {
     assert_ne!(idle[0], hover[0]);
     assert_ne!(hover[0], pressed[0]);
     assert_eq!(hits, picker.sample(&points));
+}
+
+#[test]
+fn one_live_stencil_controls_the_packed_frame_and_pointer_batch() {
+    let mask = DiscreteParam::new([2, 1]);
+    let menu = stencil(
+        mask.nearest(),
+        Surface::choice(A, Rgba::rgb(0xff0000)),
+        Surface::choice(S, Rgba::rgb(0x0000ff)),
+    );
+    let picker = menu.pointers(2);
+    assert!(picker.requires(mask));
+    let program = compile_packed_for::<Rgba8>(menu.color(), [2, 1]);
+    let mut frame = Frame::<Rgba8>::new(2, 1);
+    for values in [[1., 0.], [0., 1.]] {
+        let inputs = [mask.snapshot(values.to_vec().into())];
+        let hits = picker.sample_with_inputs(&[[0.5, 0.5], [1.5, 0.5]], &inputs);
+        Scene::Packed(program.frame_with_inputs(&inputs, &program.block())).render(&mut frame, 1);
+        for (i, alpha) in values.into_iter().enumerate() {
+            let (id, pixel) = if alpha > 0.5 {
+                (A, Rgba8::new(255, 0, 0, 255))
+            } else {
+                (S, Rgba8::new(0, 0, 255, 255))
+            };
+            assert_eq!(hits[i], Hit::Button(id));
+            assert_eq!(frame.as_slice()[i], pixel);
+        }
+    }
+}
+
+#[test]
+#[should_panic(expected = "missing menu glyph")]
+fn a_missing_label_character_is_an_error() {
+    let font = Font::parse(include_bytes!("../assets/DejaVuSansMono-Fallback.ttf")).unwrap();
+    let _caption = label(&font, "\u{ffff}", 12., 1.);
 }

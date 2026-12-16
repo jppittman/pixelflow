@@ -312,7 +312,10 @@ with `cargo run --release -p pixelflow-runtime --example settings`.
    Send `Input::Cancel(pointer)` when the device cancels a contact.
 4. For animated placement, update each picker's own `block()` and `bind` it
    from the same model snapshot used for the visible frame. A static pose
-   needs no rebinding. Map keys or a gamepad to `Key::Focus`, `Submit`,
+   needs no rebinding. For a live texture mask, pass the same table
+   snapshots to `frame_with_inputs` and `sample_with_inputs`. Use the
+   picker's `requires` to supply just the tables its projection reads.
+5. Map keys or a gamepad to `Key::Focus`, `Submit`,
    `Adjust`, `Shortcut` and `Cancel`. The application chooses the nudge size.
 
 ## Render the Vesper wardrobe
