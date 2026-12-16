@@ -120,7 +120,7 @@ revisits `Surface` and `PathJet`. A caller should be able to place and
 occlude an interactive material once, with the same coordinates and
 choices governing both its appearance and its response to input.
 
-**Local.** The [slider](../pixelflow-compiler/tests/slider.rs) exercises
+**Implemented.** The [slider](../pixelflow-compiler/tests/slider.rs) exercises
 [flat real products](language/2026-12-15-product-types.md) through CPU
 collapse. `pub fn slider() -> Contact` returns a `RecordKernel<Contact>`.
 [Entry calls](../pixelflow-compiler/tests/entry_calls.rs) compose fields
@@ -130,6 +130,14 @@ the returned contact with `.at` and choose it with one mask. Project
 to reuse its plane. The CPU runs one scalar program per distinct output
 with one argument snapshot. Fused traversal, mixed sorts and whole-record
 device tables remain proposed.
+
+**Menus.** A [surface](../pixelflow-graphics/src/ui/) pairs a whole
+`Rgba` with a `RecordKernel<Reply>`. A single `.at` or `.select` places
+or chooses both in `kernel!`. A frame demands color. A pointer batch
+demands a [CPU collapse](../pixelflow-graphics/src/ui/input.rs) of the
+reply at those positions. The application folds occurrences into state
+and actions. See the [menu example](../pixelflow-graphics/examples/menu.rs)
+and [composition rules](../pixelflow-graphics/README.md#menus-and-huds).
 
 [Color composition](../pixelflow-graphics/README.md#compose-a-scene) is
 shared by 2-D and 3-D scenes. A fractional SDF hit mixes channels. Each input

@@ -14,6 +14,9 @@ pub mod scene3d;
 #[path = "../sdf.rs"]
 pub mod sdf;
 #[cfg(not(target_os = "wasi"))]
+#[path = "../ui/mod.rs"]
+pub mod ui;
+#[cfg(not(target_os = "wasi"))]
 #[path = "../vector/mod.rs"]
 pub mod vector;
 

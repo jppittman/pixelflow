@@ -1,6 +1,6 @@
 # Product types in the kernel language
 
-**Status** · Flat real records through CPU collapse are implemented locally.
+**Status** · Flat real records through CPU collapse are implemented.
 The remaining sections describe the proposed extensions.
 
 **Created:** 2026-12-15
