@@ -399,12 +399,12 @@ targets requires target-specific pricing and execution tests.
    bounded FactorDemand alternatives and reprices finite choices within
    cyclic components. Compare the chosen guards and backend placement
    on representative CPU and Metal workloads.
-3. **Shared demand and ownership.** CPU ownership finds the least enclosing
-   guard path of each value's uses. Let Metal reuse values within that guard
-   across cloned arm scopes. Keep placement, duplication and branch costs
-   local to each target. Compare each change separately on the same
-   Foldlight trace, recording source duplication, CPU, GPU and wall time
-   and checking pixel parity.
+3. **Shared demand and ownership.** CPU and Metal share the
+   [guard paths](../pixelflow-codegen/src/guards/intent.md) and instruction
+   selector. Ownership places each definition at the nearest common
+   ancestor of its uses. Sibling selects with the same mask and polarity
+   can reuse guarded work. Opposite polarities require the value in the
+   parent. The Metal source tests check placement within nested guards.
 
 ## Three different jobs for learning
 
