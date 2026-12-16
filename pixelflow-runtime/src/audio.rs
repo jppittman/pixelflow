@@ -102,18 +102,6 @@ impl AudioWindow {
     }
 }
 
-/// A sound paired with its own window for repeated triggers.
-pub struct Cue {
-    window: AudioWindow,
-    sound: Sound,
-}
-impl Cue {
-    /// Start or restart this sound.
-    pub fn play(&self) -> Result<(), HandlerError> {
-        self.window.present(self.sound)
-    }
-}
-
 struct Source {
     field: Kernel,
     domain: AudioDomain,
@@ -194,16 +182,6 @@ impl AudioScene {
         let index = self.sources.len();
         self.sources.push(Source { field, domain });
         Sound(Some((self.id, index)))
-    }
-
-    /// Bind a field and dedicate a window to it.
-    #[must_use = "keep the cue to trigger this sound"]
-    pub fn add(&mut self, field: Kernel, domain: impl Into<AudioDomain>) -> Cue {
-        let sound = self.bind(field, domain);
-        Cue {
-            window: self.window(),
-            sound,
-        }
     }
 
     /// Compile at the device rate. The lattice may tabulate a proven cycle.

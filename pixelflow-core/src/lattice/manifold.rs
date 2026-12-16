@@ -40,6 +40,7 @@
 extern crate std;
 
 mod cache;
+pub mod image;
 mod term;
 use super::EXACT_F32_INDEX;
 use super::uniform::Link;
@@ -380,13 +381,25 @@ impl Manifold {
     /// Panics on an empty extent, zero band height or compilation failure.
     #[must_use]
     pub fn compile_pixel_bands(kernel: &Kernel, extent: [u32; 2], rows: u32) -> Self {
-        let [width, height] = extent;
         assert!(
-            width > 0 && height > 0 && rows > 0,
+            !extent.contains(&0) && rows > 0,
             "empty pixel band schedule"
         );
         let linked = jit_cache::plan_pixels(kernel, LatticeShape::new(extent))
             .expect("plan CPU pixel traversal");
+        Self::pixel_bands(kernel, extent, rows, linked, |shape| {
+            jit_cache::compile(kernel, shape).expect("compile pixel band")
+        })
+    }
+
+    fn pixel_bands(
+        kernel: &Kernel,
+        extent: [u32; 2],
+        rows: u32,
+        linked: jit_cache::Linked<Option<Arc<PixelTile>>>,
+        compile: impl Fn(LatticeShape) -> jit_cache::Linked,
+    ) -> Self {
+        let [width, height] = extent;
         let band = linked.kernel.as_ref().map_or(rows, |tile| {
             assert!(
                 (width as usize).is_multiple_of(tile.extent[0]),
@@ -400,9 +413,11 @@ impl Manifold {
         let codes = Arc::get_mut(&mut program.codes).expect("fresh pixel program");
         codes.band_rows = band as usize;
         for region in full.into_iter().chain(tail) {
-            codes.with(LatticeShape::new(region), |_| ());
+            let shape = LatticeShape::new(region);
+            let entry = compile(shape);
+            codes.check_link(&entry);
+            codes.resident.push((shape, entry.kernel));
         }
-        codes.make_resident();
         program
     }
 

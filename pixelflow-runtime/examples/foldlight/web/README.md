@@ -53,11 +53,10 @@ Cross-Origin-Embedder-Policy: require-corp
 
 ## Compilation and execution
 
-The native Foldlight example exports the existing scene using the RGBA8
-packer, static plane materialization and runtime optimizer. The two target
-emitters consume one linked program. Its layout records the canonical slot
-of each game input and preserves captured defaults. Chrome compiles
-the resulting SIMD128 module and WGSL shader on demand.
+The native exporter packs RGBA8 and extracts one row expression. It emits
+WGSL and embeds the row expression, tile plan and deferred producers in
+`scene.pfl`. Both renderers use the same canonical uniform slots and captured
+defaults. The WASI JIT emits SIMD128 for the required traversal shapes.
 
 The browser runs the same `EngineTroupe`, `Simulation.then(Draw.on_some())`,
 frame pacing, window keeper, green coordinator and renderer actor as the
@@ -66,10 +65,10 @@ It starts three dedicated WASI threads for the engine, coordinator host and
 renderer. The renderer returns responses directly to the coordinator's
 management lane. This avoids a synchronous setup handshake on the UI thread.
 
-The driver grants one reusable Rust frame. For SIMD the renderer sends
-disjoint row jobs through eight persistent stripe actors' SPSC inboxes.
-Only the dedicated rendering threads rendezvous at the completion barrier.
-The generated kernel imports the same shared memory as the Rust runtime.
+The driver grants one reusable Rust frame. Eight persistent raster actors
+claim row bands dynamically as on native. SIMD reads populate only demanded
+cache tiles. The first WebGPU draw completes the required tables on the
+same workers before uploading them. The renderer waits for every loan.
 The principal copies the completed pixels to Canvas 2D while it owns the
 frame. For WebGPU the renderer returns bound arguments with the loan and
 the principal submits the shader to the canvas. JavaScript worker messages

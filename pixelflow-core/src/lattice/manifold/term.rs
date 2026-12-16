@@ -95,7 +95,12 @@ pub(super) fn op(b: &mut &[u8]) -> OpKind {
     OpKind::unmarshal(OpCode::from_bytes([byte(b)])).expect("unknown scene opcode")
 }
 
-pub(super) fn read(input: &mut &[u8], mut a: ExprArena) -> Kernel {
+pub(super) fn read(input: &mut &[u8], a: ExprArena) -> Kernel {
+    let (a, root) = read_arena(input, a);
+    Kernel::from_parts(a, root)
+}
+
+pub(super) fn read_arena(input: &mut &[u8], mut a: ExprArena) -> (ExprArena, ExprId) {
     let n = number(input) as usize;
     assert!(n <= input.len(), "truncated term");
     let mut ids: Vec<ExprId> = Vec::with_capacity(n);
@@ -135,7 +140,7 @@ pub(super) fn read(input: &mut &[u8], mut a: ExprArena) -> Kernel {
         };
         ids.push(x);
     }
-    Kernel::from_parts(a, ids[number(input) as usize])
+    (a, ids[number(input) as usize])
 }
 
 pub(super) fn bind(body: &Kernel, input: &mut &[u8]) -> Kernel {

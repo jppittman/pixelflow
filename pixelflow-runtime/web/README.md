@@ -23,12 +23,20 @@ shared Rust. The browser links a program at build time and uses its
    sets `PIXELFLOW_BUILD` and packages the runtime in
    `target.noindex/<example>-web`. Add your HTML and page module there.
 
+## Scene images
+
+The host exports a fixed extent and one argument layout. Both the image
+embedded in the WASI build and the WGSL fragment use the same extracted
+rows. The first SIMD draw links a Manifold to the image's PlaneCache.
+The first WebGPU draw completes the tables required for immutable storage.
+Rebuild the reactor, shader and layout together after changing a scene.
+
 ## Present sounds
 
 Create windows and bind their possible sounds before launch. Send a sound
 to a window to start it at the next device pull. Each window contributes
 one field to the mix. Presenting another sound replaces the previous one.
-Bind kernels with `AudioScene::bind` or `add`. Pass `..end` for a finite
+Bind kernels with `AudioScene::bind`. Pass `..end` for a finite
 duration or `..` for a proven whole-sample period of at most 2²⁴ samples.
 The device prepares the same sampled manifolds on native and WASI.
 For fixed scenes, call `audio.export()` in the host exporter and write the

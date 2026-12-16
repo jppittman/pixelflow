@@ -316,23 +316,63 @@ fn pixel_tile_for(
     shape: LatticeShape,
 ) -> Result<Option<Arc<PixelTile>>, CompileError> {
     link.kernel.pixels.get(|| {
-        Cpu.schedule(kernel, shape, &link.buffers, &link.uniforms)?
-            .map(|p| -> Result<_, CompileError> {
-                let mut extent = p.tile;
-                // A vertical strip has no Y quotient. Split it into independent
-                // bands so the full height never becomes one worker's ticket.
-                if !p.axes.contains(&1) {
-                    extent[1] = extent[1].min(DEFAULT_BAND_ROWS);
-                }
-                let code = Cpu.emit(&p.arena, p.root, LatticeShape::new(extent))?.code;
-                Ok(Arc::new(PixelTile {
-                    code,
-                    extent: extent.map(|n| n as usize),
-                    axes: p.axes,
-                }))
-            })
+        extract_tile(kernel, shape)?
+            .map(|tile| tile.emit().map(Arc::new))
             .transpose()
     })
+}
+
+/// A tile selected at the full image extent, before target code emission.
+pub struct TileShader {
+    pub arena: ExprArena,
+    pub root: ExprId,
+    pub extent: [u32; 2],
+    pub axes: Vec<usize>,
+}
+impl TileShader {
+    /// Compile the already selected traversal with its private uniform prefix.
+    pub fn emit(&self) -> Result<PixelTile, CompileError> {
+        let code = Cpu
+            .emit(&self.arena, self.root, LatticeShape::new(self.extent))?
+            .code;
+        Ok(PixelTile {
+            code,
+            extent: self.extent.map(|n| n as usize),
+            axes: self.axes.clone(),
+        })
+    }
+}
+
+/// Select a tile once, using the same slot order as ordinary row code.
+pub fn extract_tile(
+    kernel: &Kernel,
+    shape: LatticeShape,
+) -> Result<Option<TileShader>, CompileError> {
+    let link = &kernel.link_signature().expanded;
+    Ok(Cpu
+        .schedule(kernel, shape, &link.buffers, &link.uniforms)?
+        .map(|p| {
+            let mut extent = p.tile;
+            // A vertical strip has no Y quotient. Split it into worker claims.
+            if !p.axes.contains(&1) {
+                extent[1] = extent[1].min(DEFAULT_BAND_ROWS);
+            }
+            TileShader {
+                arena: p.arena,
+                root: p.root,
+                extent,
+                axes: p.axes,
+            }
+        }))
+}
+
+/// Emit an extracted row expression in an already linked slot order.
+pub fn emit_rows(
+    arena: &ExprArena,
+    root: ExprId,
+    shape: LatticeShape,
+) -> Result<Arc<CompiledKernel>, CompileError> {
+    Ok(Arc::new(Cpu.emit(arena, root, shape)?.code))
 }
 
 /// Default CPU claim height for an unconstrained row traversal.

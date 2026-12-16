@@ -85,6 +85,50 @@ impl Backend for Browser {
         })
     }
 }
+/// Fragment code and its binding layout. The driver supplies table data on first use.
+pub struct Fragment {
+    /// WGSL for the packed field.
+    pub source: String,
+    /// Byte length of the immutable storage binding.
+    pub table_bytes: usize,
+    /// Argument positions in the canonical block.
+    pub slots: Vec<usize>,
+    /// Captured uniform values.
+    pub defaults: Vec<f32>,
+}
+
+fn slots(
+    uniforms: &[pixelflow_ir::arena::UniformDecl],
+    args: &[Uniform],
+) -> Result<Vec<usize>, Error> {
+    args.iter()
+        .map(|a| {
+            uniforms
+                .iter()
+                .position(|u| a.identity() == u.id)
+                .ok_or_else(|| "missing browser uniform".into())
+        })
+        .collect()
+}
+
+/// Emit directly from the extracted row term, before its tables are populated.
+pub fn fragment(
+    rows: &(ExprArena, ExprId),
+    extent: [u32; 2],
+    args: &[Uniform],
+) -> Result<Fragment, Error> {
+    let (arena, root) = rows;
+    let graph = Browser.emit(arena, *root, LatticeShape::new(extent))?;
+    Ok(Fragment {
+        source: crate::wgsl::pixels(arena, *root, &graph.tables)?,
+        table_bytes: (graph.words as usize)
+            .checked_mul(4)
+            .ok_or("table byte count overflow")?,
+        slots: slots(arena.uniforms(), args)?,
+        defaults: arena.uniforms().iter().map(|u| u.default).collect(),
+    })
+}
+
 /// Compile a packed-word field sampled at pixel centers. Arguments are linked by identity.
 pub fn pixels(kernel: &Kernel, extent: [u32; 2], args: &[Uniform]) -> Result<Pixels, Error> {
     if extent.contains(&0) {
@@ -92,15 +136,7 @@ pub fn pixels(kernel: &Kernel, extent: [u32; 2], args: &[Uniform]) -> Result<Pix
     }
     let shape = LatticeShape::new(extent);
     let plan = &kernel.link_signature().expanded;
-    let slots = args
-        .iter()
-        .map(|a| {
-            plan.uniforms
-                .iter()
-                .position(|u| a.identity() == u.id)
-                .ok_or("missing browser uniform")
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let slots = slots(&plan.uniforms, args)?;
     let mut tables = Vec::new();
     for b in &plan.buffers {
         let (_, data) = kernel

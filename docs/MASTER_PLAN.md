@@ -166,10 +166,10 @@ three experiments that can be evaluated independently.
    with optional vertical runs, tile arguments and plane or texture stores.
    Expression extraction shares a CPU-oriented prior. Each backend prices the resulting traversal candidates separately.
    The local [Foldlight browser build](../pixelflow-runtime/examples/foldlight/web/README.md)
-   uses [web::pixels](../pixelflow-codegen/src/web/mod.rs) to link one packed field
-   and emit [WASM SIMD128](../pixelflow-codegen/src/web/wasm.rs) and
-   [WGSL](../pixelflow-codegen/src/wgsl.rs) at build time. A browser host drives
-   the shared simulation and selects either target without rebuilding the scene.
+   extracts one row expression for both renderers. The [scene image](../pixelflow-core/src/lattice/manifold/image.rs)
+   stores it alongside the tile plan and deferred producers. The exporter emits
+   [WGSL](../pixelflow-codegen/src/wgsl.rs) from the same expression.
+   The WASI JIT specializes SIMD128 loops at load time.
 3. [Transducers](../actor-scheduler/src/mealy.rs) compose simulation and drawing.
    The [platform](../pixelflow-runtime/src/display/platform.rs) feeds refresh
    observations to [pacing policy](../pixelflow-runtime/src/vsync_actor.rs).
@@ -183,10 +183,11 @@ The [browser scheduler adapter](../actor-scheduler-web/intent.md) drives the
 main actor from browser callbacks. Its [shared-memory probe](../actor-scheduler-web/examples/shared/mod.rs)
 launches the same `troupe!` topology machinery as native applications. Two
 dedicated workers exchange owned Rust buffers with each other and the main
-actor through SPSC mailboxes. The [browser host](../pixelflow-runtime/web/README.md) links a scene and optional cues through the [exporter](../pixelflow-runtime/src/platform/export.rs).
+actor through SPSC mailboxes. The [browser host](../pixelflow-runtime/web/README.md) links a scene and optional audio windows through the [exporter](../pixelflow-runtime/src/platform/export.rs).
 The [WASI driver](../pixelflow-runtime/src/platform/web.rs) runs Foldlight through the same EngineTroupe, simulation, draw transducer,
-window keeper and coordinator. SIMD stripes use actor inboxes and the shared
-frame. The browser principal submits WebGPU commands. Both platforms skip
+window keeper and coordinator. Native and WASI use the same [persistent raster transducers](../pixelflow-graphics/src/render/raster/mod.rs)
+to claim bands and populate PlaneCache tiles on demand. WebGPU captures
+complete tables from that cache for its first upload. The browser principal submits WebGPU commands. Both platforms skip
 unchanged scene bindings. An AudioWorklet pulls the shared Rust mixer at
 the device rate and evaluates finite effects and repeating music as SIMD fields.
 Audio sources keep their kernels and captured inputs until the device rate

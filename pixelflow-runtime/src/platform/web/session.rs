@@ -95,7 +95,6 @@ struct Session {
     audio: Audio,
     requests: SpscSender<Request>,
     skipped: SpscReceiver<()>,
-    tables: &'static [u8],
     previews: Vec<Scene>,
 }
 thread_local! {
@@ -115,7 +114,7 @@ pub fn with_engine<R>(f: impl FnOnce(&EngineHandle) -> R) -> R {
 /// Static output of the host compiler shared by both browser renderers.
 pub struct Bundle<const N: usize> {
     pub size: [u32; 2],
-    pub tables: &'static [u8],
+    pub image: &'static [u8],
     pub slots: [usize; N],
     pub defaults: &'static [f32],
 }
@@ -142,7 +141,7 @@ impl<const N: usize> Bundle<N> {
         T: Transducer<Input = EngineEvent, Output = Option<Scene>> + Send + 'static,
     {
         let [width, height] = self.size;
-        let tables = self.tables;
+
         let mut program = self.program(self.size);
         let previews = inputs
             .into_iter()
@@ -164,7 +163,7 @@ impl<const N: usize> Bundle<N> {
         config.performance.target_fps = 1000;
         super::link(
             [width, height],
-            tables,
+            self.image,
             self.defaults.len(),
             config.performance.render_threads,
         );
@@ -196,7 +195,6 @@ impl<const N: usize> Bundle<N> {
                     },
                     requests,
                     skipped,
-                    tables,
                     previews
                 })
                 .is_none(),
@@ -233,14 +231,6 @@ extern "C" fn refresh(gpu: bool, preview: usize, period_ms: f64) {
     });
     super::refresh(Duration::from_secs_f64(period_ms / 1000.));
     assert!(dispatch(), "driver stopped during refresh");
-}
-#[unsafe(no_mangle)]
-extern "C" fn tables() -> *const u8 {
-    session(|s| s.tables.as_ptr())
-}
-#[unsafe(no_mangle)]
-extern "C" fn table_bytes() -> usize {
-    session(|s| s.tables.len())
 }
 #[unsafe(no_mangle)]
 extern "C" fn has_audio() -> bool {
