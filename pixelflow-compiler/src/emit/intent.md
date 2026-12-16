@@ -10,13 +10,16 @@ push — or lowering's refusal.
   or `Staged::lower`, the optimizer's answer when the entry may be read, then the host items: an
   expression for the closure form; a `#[repr(C)]` struct per record, a `const`
   per `pub const`, a `#[must_use]` host `fn` and its `Args` record per entry.
-- Which entries an optimizer sees (`entry_arena`): none with a
-  kernel-typed parameter; a `Changed` arena relinked to declaration order.
-- The arena's replay (`arena.rs`): every node the root reaches, children first,
+- Scalar results can optimize at expansion. Record results and entries with
+  kernel parameters wait for demand. Both emission sites preserve the ordered
+  roots and generate typed selectors for public record results.
+- The arena's replay (`arena.rs`): every node the roots reach, children first,
   each a push; a uniform declared per argument with the call's value as its
   default. Count parameters are uniforms and may bound a fold by value.
 - The snippets (`arena.rs`): `emitted!`, the mixed-site `quote!` every emitted
   local is spelled with, so `__arena`, `__t3`, `__lo` never meet a user's name.
+- For library fields, pass scalar masks and coordinate kernels with their
+  captured tables to the library’s `select` and `at` operations.
 - The second `Site` (`staged.rs`): `Staged`, lowering's steps as the statements
   that take them, for entries with kernel parameters.
 

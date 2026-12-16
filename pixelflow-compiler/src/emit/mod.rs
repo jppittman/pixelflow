@@ -16,7 +16,7 @@
 //! ([`KernelDef`](crate::ast::KernelDef)). The closure form is an expression:
 //! a `Kernel`, or a closure over its parameters' `f32`s returning one. The
 //! items form is items: a host `#[repr(C)]` struct per record, a host `const`
-//! per `pub const`, and per entry a host `fn` returning a `Kernel` and, when
+//! per `pub const`, and per entry a host `fn` returning a `Kernel` or `RecordKernel<R>` and, when
 //! it has uniform parameters and no kernel-typed one, its `Args` record. A
 //! helper is inlined and a private `const` is folded, so neither leaves a
 //! trace.

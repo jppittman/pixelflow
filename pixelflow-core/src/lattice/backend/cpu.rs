@@ -1,4 +1,4 @@
-use super::{Kernel, LatticeBackend};
+use super::{Collapse, Kernel, LatticeBackend};
 use crate::{Cpu, DiscreteManifold, IndexRange, Lattice, Manifold, PlaneRegion, lattice::manifold};
 use alloc::{vec, vec::Vec};
 impl LatticeBackend for Cpu {
@@ -65,29 +65,27 @@ impl Lattice {
         manifold::Manifold::compile(kernel, [1, 1]).eval_at(x, y)
     }
 }
-impl Lattice {
-    // ─────────────────────── collapse ────────────────────────
+impl Collapse for Manifold {
+    type Table = DiscreteManifold;
 
-    /// Tabulate a compiled manifold with its inputs supplied.
-    /// Samples are taken at the index itself on every axis — a plain
-    /// coordinate frame is nowhere to be found.
-    ///
-    /// The X/Y loop nest lives *inside* the emitted code, so the whole domain
-    /// is one call rather than one `extern "C"` call per row or SIMD batch.
-    /// The result is a [`DiscreteManifold`] of `extent[0]` columns and
-    /// `extent[1]` rows — the buffer that IS a manifold, which closes
-    /// `index(collapse(f)) = f`.
-    ///
-    /// An empty domain collapses to an empty buffer without calling anything.
-    #[must_use]
-    pub fn collapse(&self, manifold: &manifold::Manifold) -> DiscreteManifold {
-        let [ex, ey] = self.extent.map(|e| e as usize);
-        let mut buffer = vec![0.0f32; self.len()];
-        if !self.is_empty() {
+    fn collapse_on(&self, grid: &Lattice) -> DiscreteManifold {
+        let [ex, ey] = grid.extent.map(|e| e as usize);
+        let mut buffer = vec![0.0f32; grid.len()];
+        if !grid.is_empty() {
             let band = manifold::PlaneRegion::at_index(ex, ey, 0, 0);
-            manifold.collapse_rows(band, &mut buffer, ex);
+            self.collapse_rows(band, &mut buffer, ex);
         }
         DiscreteManifold::new(buffer, ex, ey)
+    }
+}
+
+impl Lattice {
+    /// Tabulate a compiled demand with its inputs supplied. Each distinct
+    /// output runs one whole-domain loop, sampling at integer indices.
+    /// An empty domain yields empty planes without entering generated code.
+    #[must_use]
+    pub fn collapse<M: Collapse>(&self, manifold: &M) -> M::Table {
+        manifold.collapse_on(self)
     }
 
     /// Compile and collapse a closed field at the default uniform values.

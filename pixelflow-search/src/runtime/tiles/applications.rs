@@ -335,12 +335,14 @@ fn search_with(
                 };
                 let measure = |arena: &ExprArena, root: ExprId| {
                     let formal = variance::table(arena.dag());
+                    // Linking leaves the old Ref nodes in the arena. Only
+                    // the extracted root's descendants execute or have a cost.
                     let work = arena
-                        .dag()
-                        .iter()
-                        .map(|n| {
-                            let scope = pullback(formal[n]);
-                            prices.base.cost(n.kind()) as u128 * u128::from(shape.evals(scope))
+                        .at(root)
+                        .descendants()
+                        .map(|node| {
+                            let scope = pullback(formal[node]);
+                            prices.base.cost(node.kind()) as u128 * u128::from(shape.evals(scope))
                         })
                         .sum::<u128>();
                     (work, pullback(formal[arena.at(root)]))
@@ -525,6 +527,17 @@ mod tests {
             assert!(plan.sampled.is_empty());
             assert!(plan.plan.arena.buffers().is_empty());
         }
+    }
+
+    #[test]
+    fn pricing_a_warp_ignores_the_names_left_behind_by_linking() {
+        let x = Kernel::x();
+        let mask = x.lt(&Kernel::constant(3.)).by_ref();
+        let field = mask.select(&x, 0.).at(x.add(&Kernel::constant(1.)), 0.);
+        let plan = frame(field.term(), LatticeShape::new([19, 1]))
+            .expect("a closed application")
+            .expect("linked predicate has a price");
+        assert!(!plan.0.at(plan.1).names_a_kernel());
     }
 
     #[test]

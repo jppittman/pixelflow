@@ -11,7 +11,8 @@ use super::fold::{
 use super::items::no_collection_types;
 use crate::ast::{
     Arity, BinaryExpr, BinaryOp, CallExpr, Expr, FieldExpr, IfExpr, LiteralExpr, Method,
-    MethodCallExpr, Name, PLAN, ProjectExpr, Projection, UnaryExpr, UnaryOp, arity_mismatch,
+    MethodCallExpr, Name, PLAN, ProjectExpr, Projection, RecordExpr, UnaryExpr, UnaryOp,
+    arity_mismatch,
 };
 use proc_macro2::Span;
 use syn::spanned::Spanned;
@@ -67,6 +68,7 @@ fn head_span(expr: &syn::Expr) -> Span {
         syn::Expr::If(expr_if) => expr_if.if_token.span,
         syn::Expr::Paren(paren) => paren.paren_token.span.join(),
         syn::Expr::Field(field) => field.member.span(),
+        syn::Expr::Struct(record) => record.brace_token.span.join(),
         syn::Expr::Cast(cast) => cast.as_token.span,
         syn::Expr::Block(block) => block.block.brace_token.span.join(),
         _ => Span::call_site(),
@@ -91,6 +93,12 @@ fn drop_rejected_chain(expr: syn::Expr) {
                 pending.extend(call.args);
             }
             syn::Expr::Field(field) => pending.push(*field.base),
+            syn::Expr::Struct(record) => {
+                pending.extend(record.fields.into_iter().map(|field| field.expr));
+                if let Some(rest) = record.rest {
+                    pending.push(*rest);
+                }
+            }
             syn::Expr::If(expr_if) => {
                 pending.push(*expr_if.cond);
                 if let Some((_, otherwise)) = expr_if.else_branch {
@@ -133,6 +141,7 @@ pub(super) fn convert_expr(expr: syn::Expr, nesting: Nesting) -> syn::Result<Exp
         syn::Expr::If(expr_if) => convert_if(expr_if, nesting),
         syn::Expr::Paren(expr_paren) => convert_paren(expr_paren, nesting),
         syn::Expr::Field(expr_field) => convert_field(expr_field, nesting),
+        syn::Expr::Struct(record) => convert_record_literal(record, nesting),
         syn::Expr::Cast(expr_cast) => convert_cast(expr_cast, nesting),
         syn::Expr::Block(expr_block) => convert_labeled_block(expr_block, nesting),
         refused => Err(refuse_expression(&refused)),
@@ -237,17 +246,6 @@ fn refuse_expression(expr: &syn::Expr) -> syn::Error {
             "several values are several parameters, or several `let`s",
         ),
 
-        syn::Expr::Struct(expr_struct) => syn::Error::new_spanned(
-            &expr_struct.path,
-            format!(
-                "a record literal in a kernel body\n\
-                 \n\
-                 note: a record enters a kernel as a parameter, one uniform per field, and a \
-                 body reads its fields, `p.x0`\n\
-                 note: building a record, and returning one, are Phase D (D7 of {PLAN})"
-            ),
-        ),
-
         syn::Expr::Range(expr_range) => syn::Error::new_spanned(
             expr_range,
             format!(
@@ -308,6 +306,41 @@ fn refuse_expression(expr: &syn::Expr) -> syn::Error {
             ),
         ),
     }
+}
+
+fn convert_record_literal(record: syn::ExprStruct, nesting: Nesting) -> syn::Result<Expr> {
+    let Some(name) = record.path.get_ident().filter(|_| record.qself.is_none()) else {
+        return Err(syn::Error::new_spanned(
+            record.path,
+            "a record literal names a record declared in this kernel block",
+        ));
+    };
+    if let Some(rest) = record.dot2_token {
+        return Err(syn::Error::new_spanned(
+            rest,
+            "record update syntax is unsupported, supply every field",
+        ));
+    }
+    let mut fields = Vec::with_capacity(record.fields.len());
+    for field in record.fields {
+        if let Some(attr) = field.attrs.first() {
+            return Err(syn::Error::new_spanned(
+                attr,
+                "attributes on record initializers are unsupported",
+            ));
+        }
+        let syn::Member::Named(member) = field.member else {
+            return Err(syn::Error::new_spanned(
+                field.member,
+                "a record field must have a name",
+            ));
+        };
+        fields.push((member, convert_expr(field.expr, nesting)?));
+    }
+    Ok(Expr::Record(RecordExpr {
+        name: name.clone(),
+        fields,
+    }))
 }
 
 /// `p.x0`: a named field. Which record `p` is, and whether it has the field,

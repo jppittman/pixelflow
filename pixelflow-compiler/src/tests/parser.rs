@@ -163,15 +163,9 @@ fn a_path_from_outside_the_block_is_refused_by_name() {
     assert!(err.contains("a qualified call"), "got: {err}");
 }
 
-/// A value with parts built or taken apart in a body, anywhere but a
-/// tuple `let`, is refused where it is written: a record's pattern
-/// naming §1.3, since a record is read by field; a tuple as a value and
-/// a tuple's field naming Phase D (D7), since a tuple is taken apart
-/// where it is written and so is never one; a record literal naming
-/// Phase D (D7).
 #[test]
-fn a_record_pattern_a_tuple_value_and_a_record_literal_are_refused_naming_their_phase() {
-    let cases: [(TokenStream, &str, &str); 4] = [
+fn a_record_pattern_a_tuple_value_and_a_tuple_field_are_refused() {
+    let cases: [(TokenStream, &str, &str); 3] = [
         (
             quote! { || { let Row { x0, .. } = p; x0 } },
             "a pattern",
@@ -179,7 +173,6 @@ fn a_record_pattern_a_tuple_value_and_a_record_literal_are_refused_naming_their_
         ),
         (quote! { || (X, Y) }, "a tuple in a kernel body", "D7"),
         (quote! { |p: f32| p.0 }, "a tuple's field", "D7"),
-        (quote! { || Row { x0: X }.x0 }, "a record literal", "D7"),
     ];
     for (input, expected, phase) in cases {
         let err = refusal(input);
@@ -187,6 +180,25 @@ fn a_record_pattern_a_tuple_value_and_a_record_literal_are_refused_naming_their_
             err.contains(expected) && err.contains(phase),
             "expected `{expected}` and `{phase}`, got: {err}"
         );
+    }
+}
+
+#[test]
+fn a_record_literal_supplies_named_initializers_in_this_block() {
+    for (input, expected) in [
+        (
+            quote! { || other::Row { x0: X }.x0 },
+            "declared in this kernel block",
+        ),
+        (quote! { || Row { x0: X, ..p }.x0 }, "record update syntax"),
+        (quote! { || Row { 0: X } }, "must have a name"),
+        (
+            quote! { || Row { #[cfg(test)] x0: X } },
+            "attributes on record initializers",
+        ),
+    ] {
+        let err = refusal(input);
+        assert!(err.contains(expected), "expected `{expected}`, got: {err}");
     }
 }
 
