@@ -14,7 +14,7 @@
 //! - `atlas.warm(&font, ' '..='~')` (`:205,244`), which bakes
 //!   `font.glyph_kernel_scaled(ch, tile_px)` through `Lattice::bake`
 //!   (`pixelflow-graphics/src/fonts/atlas.rs:168-184`), and `Lattice::bake`
-//!   hands `kernel.parts()` to `jit_cache::compile` unchanged
+//!   hands the kernel's term to the compile unchanged
 //!   (`pixelflow-core/src/lattice/mod.rs:402`).
 //!
 //! Also cross-checks the atlas arithmetic the cell-grid dumper in
@@ -71,7 +71,6 @@ fn dump_production_glyph_arenas() {
                 continue;
             };
             let coverage = glyph.kernel();
-            let (arena, root) = coverage.parts();
             // `glyph.kernel()`'s winding sum is a `Kernel::sum_over` (S1a): the
             // raw arena still carries the `Nary(Reduce, ..)` node this
             // dumper panics on below, same as the JIT would see it before
@@ -84,9 +83,8 @@ fn dump_production_glyph_arenas() {
             // shape (docs/archive/plans/2026-09-16-collapse-is-a-fold.md) — at
             // whatever shape production bakes this glyph at, `tile_px ×
             // tile_px`.
-            let (arena, root) = pixelflow_codegen::legalize(
-                arena,
-                root,
+            let (arena, root) = pixelflow_codegen::legalize_term(
+                coverage.term(),
                 LatticeShape::new([tile_px as u32, tile_px as u32]),
             )
             .expect("legalize glyph arena");
@@ -205,14 +203,15 @@ fn the_dump_writes_a_value_bounds_child() {
     let kernel = Kernel::over_values(Monoid::SUM, &Kernel::constant(0.0), &count.kernel(), |i| {
         Kernel::x().mul(i)
     });
-    let (arena, root) = kernel.parts();
+    let mut arena = ExprArena::new();
+    let root = arena.splice_term(kernel.term());
     // Per-process, as the corpus tests' paths are: two test processes at once
     // must not write and remove one file between them.
     let path = std::env::temp_dir().join(format!(
         "production_glyph_arena_dump_a_value_bounds_child_{}.arena",
         std::process::id()
     ));
-    dump_arena(arena, root, "value-bound", &path);
+    dump_arena(&arena, root, "value-bound", &path);
     let text = std::fs::read_to_string(&path).expect("read the dump back");
     std::fs::remove_file(&path).expect("remove the dump");
 

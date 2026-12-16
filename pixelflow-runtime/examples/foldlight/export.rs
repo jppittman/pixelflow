@@ -16,7 +16,7 @@ pub fn build(dir: &Path) -> anyhow::Result<()> {
         for (arg, v) in params.into_iter().zip(args) {
             block.set(arg, v).expect("reference uniform");
         }
-        Scene::Packed(cpu.bind_with(&[], &block)).render(&mut frame, 2);
+        Scene::Packed(cpu.frame_with(&block)).render(&mut frame, 2);
         fs::write(dir.join(format!("room{room}.rgba")), frame.as_bytes())?;
     }
     Ok(())

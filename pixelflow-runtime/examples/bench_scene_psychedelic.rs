@@ -78,7 +78,7 @@ fn packed_scene() -> Scene {
     // §5.3) that an extraction change must report on both production shapes.
     println!("  packed kernel: compiled in {compile_time:?}");
     let block = program.block();
-    Scene::Packed(program.bind_with(&[], &block))
+    Scene::Packed(program.frame_with(&block))
 }
 
 /// Median ns/pixel over `runs` frames, after `warm` warm-up frames.

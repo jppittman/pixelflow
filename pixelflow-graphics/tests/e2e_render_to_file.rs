@@ -26,7 +26,7 @@ fn grayscale(value: &Kernel) -> Rgba {
 /// Compile `color` at `[w, h]` and render it single-threaded.
 fn render(color: &Rgba, w: u32, h: u32) -> Frame<Rgba8> {
     let mut frame = Frame::<Rgba8>::new(w, h);
-    Scene::Packed(compile_packed_for::<Rgba8>(color, [w, h]).bind(&[])).render(&mut frame, 1);
+    Scene::Packed(compile_packed_for::<Rgba8>(color, [w, h]).frame()).render(&mut frame, 1);
     frame
 }
 

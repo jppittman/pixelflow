@@ -63,12 +63,11 @@ fn main() {
                 continue;
             };
             let coverage = glyph.kernel();
-            let (arena, root) = coverage.parts();
-            let built = reachable(arena, root);
+            let built = coverage.term().node_count();
             let shape = LatticeShape::new([size as u32, size as u32]);
 
             let t0 = Instant::now();
-            let optimized = pixelflow_search::runtime::optimize_runtime_arena(arena, root, shape);
+            let optimized = pixelflow_search::runtime::optimize_runtime(coverage.term(), shape);
             let ms = t0.elapsed().as_secs_f64() * 1e3;
 
             let (out, out_root) = match optimized.as_deref() {

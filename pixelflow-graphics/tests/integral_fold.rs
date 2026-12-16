@@ -102,7 +102,7 @@ fn compare_guarded_folds() {
     let extent = [1920, 1080];
     let tile = kernel!(|| (X / 40.0).fract() * 40.0);
     let row = kernel!(|| (Y / 24.0).fract() * 24.0);
-    let compile = |f: Kernel| Manifold::compile(&f.at(&tile, &row), extent).bind(&[]);
+    let compile = |f: Kernel| Manifold::compile(&f.at(&tile, &row), extent);
     let rule = Midpoint::new(8);
     let dense = compile(rule.pixel_average(&ink()));
     let guarded = compile(scene(rule));
