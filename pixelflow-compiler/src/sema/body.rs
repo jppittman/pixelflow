@@ -1,11 +1,9 @@
-//! One `fn` body, typed: every name resolved to its binding, every
-//! expression an `f32` or a `bool`, every kernel applied or passed on once per
-//! path.
+//! Check bindings, expression types and kernel moves along each path through a body.
 
 use crate::ast::{
     Arity, BinaryExpr, BinaryOp, BlockExpr, CallExpr, Callable, CastExpr, Expr, FieldExpr,
     FoldExpr, FunctionType, IfExpr, LetStmt, Method, MethodCallExpr, Name, PLAN, Param,
-    ProjectExpr, Projection, RecordId, Role, Scopes, Stmt, UnaryOp, arity_mismatch, same_name,
+    ProjectExpr, Projection, RecordExpr, Role, Scopes, Stmt, UnaryOp, arity_mismatch,
 };
 use pixelflow_ir::OpKind;
 use pixelflow_ir::arena::KERNEL_BINDER_CAPACITY;
@@ -165,7 +163,7 @@ impl<'a> FnAnalyzer<'a> {
         let lift = match want {
             Ty::Field(i) => LiteralLift::Field(
                 self.items.def.fns()[i]
-                    .field_result()
+                    .field_result(self.items.def)
                     .expect("registered field")
                     .clone(),
             ),
@@ -273,9 +271,7 @@ impl<'a> FnAnalyzer<'a> {
         Ok(())
     }
 
-    /// The type of an expression, with every name in it resolved: an `f32`
-    /// or a `bool`, never a `usize` — a `usize` name is refused here unless
-    /// [`Self::type_of_cast`] is converting it.
+    /// Resolve names and check the type of every expression, including unprojected fields.
     fn type_of(&mut self, expr: &Expr) -> syn::Result<Ty> {
         match expr {
             Expr::Ident(name) => self.resolve_ident(name),
@@ -303,6 +299,8 @@ impl<'a> FnAnalyzer<'a> {
 
             Expr::Cast(cast) => self.type_of_cast(cast),
 
+            Expr::Record(record) => self.type_of_record(record),
+
             Expr::Field(field) => self.type_of_field(field),
 
             Expr::Block(block) => self.type_of_block(block, None),
@@ -311,8 +309,46 @@ impl<'a> FnAnalyzer<'a> {
         }
     }
 
-    /// `p.x0`: the base is a record, by name, and the member one of its
-    /// fields, an `f32`.
+    fn type_of_record(&mut self, literal: &RecordExpr) -> syn::Result<Ty> {
+        let name = &literal.name;
+        let id = self.items.def.record_id(name).ok_or_else(|| {
+            syn::Error::new(
+                name.span(),
+                format!("unknown record `{name}` in this kernel block"),
+            )
+        })?;
+        let record = self.items.def.record(id);
+        let mut seen = vec![false; record.fields.len()];
+        for (member, value) in &literal.fields {
+            let index = record.field_index(member).ok_or_else(|| {
+                syn::Error::new(
+                    member.span(),
+                    format!("no field `{member}` on the record `{name}`"),
+                )
+            })?;
+            if seen[index] {
+                return Err(syn::Error::new(
+                    member.span(),
+                    format!("field `{member}` specified twice"),
+                ));
+            }
+            seen[index] = true;
+            self.expect(
+                value,
+                Ty::F32,
+                &format!("field `{name}.{member}` is an `f32`"),
+            )?;
+        }
+        if let Some(index) = seen.iter().position(|present| !present) {
+            let missing = &record.fields[index].name;
+            return Err(syn::Error::new(
+                name.span(),
+                format!("missing field `{missing}` in `{name}`"),
+            ));
+        }
+        Ok(Ty::Record(id))
+    }
+
     fn type_of_field(&mut self, field: &FieldExpr) -> syn::Result<Ty> {
         let found = self.type_of(&field.base)?;
         let Ty::Record(record) = found else {
@@ -320,16 +356,13 @@ impl<'a> FnAnalyzer<'a> {
                 field.base.span(),
                 format!(
                     "a field of a `{}`\n\
-                     \n\
-                     note: only a record has fields; every other value in a kernel body is an \
-                     `f32` or a `bool`",
+                     note: only a record declared in this block has named fields",
                     self.items.name_of(found)
                 ),
             ));
         };
-        Self::require_named_record(&field.base)?;
         let def = self.items.def.record(record);
-        if def.fields.iter().any(|f| same_name(&f.name, &field.member)) {
+        if def.field_index(&field.member).is_some() {
             return Ok(Ty::F32);
         }
         let fields: Vec<String> = def.fields.iter().map(|f| format!("`{}`", f.name)).collect();
@@ -346,26 +379,6 @@ impl<'a> FnAnalyzer<'a> {
         ))
     }
 
-    /// A record-typed expression is a name: a parameter or a `let` alias
-    /// of one. Anything else that has a record's type — a block ending in
-    /// one, a `.clone()` of one — computes a record, and a record is never
-    /// computed until Phase D (D7).
-    fn require_named_record(expr: &Expr) -> syn::Result<()> {
-        if expr.named().is_some() {
-            return Ok(());
-        }
-        Err(syn::Error::new(
-            expr.span(),
-            format!(
-                "a record computed by an expression, where a record is named\n\
-                 \n\
-                 note: a record is a parameter or a `let` alias of one, written by its name, \
-                 and read by field, `p.x0`\n\
-                 note: choosing, building or returning a record is Phase D (D7 of {PLAN})"
-            ),
-        ))
-    }
-
     /// The bounds a fold's range may name: the block's `usize` consts and
     /// entry count parameters. An enclosing fold's index is refused before
     /// this scope is asked, by [`Self::type_of_fold`].
@@ -375,17 +388,10 @@ impl<'a> FnAnalyzer<'a> {
         }
     }
 
-    /// `(a..b).map(|i| e).sum()` and its siblings: the bounds are constant
-    /// and run forwards, and the body is a term of the fold's monoid, typed
-    /// in a scope of its own where the closure's parameter is the index. No
-    /// bound is an enclosing fold's index: a user fold is rectangular. The
-    /// body sees every enclosing binding, an enclosing fold's index among
-    /// them, as a Rust closure does.
-    fn type_of_fold(&mut self, fold: &FoldExpr) -> syn::Result<Ty> {
-        for name in bound_names(&fold.range.lo)
-            .into_iter()
-            .chain(bound_names(&fold.range.hi))
-        {
+    /// Calling a counted entry inside a fold must not turn its bounds
+    /// into a function of the enclosing index.
+    fn check_count_names(&self, expr: &Expr) -> syn::Result<()> {
+        for name in bound_names(expr) {
             let Some(symbol) = self.symbols.lookup(&Name::of(name)) else {
                 return Err(syn::Error::new(
                     name.span(),
@@ -414,6 +420,18 @@ impl<'a> FnAnalyzer<'a> {
                 ));
             }
         }
+        Ok(())
+    }
+
+    /// `(a..b).map(|i| e).sum()` and its siblings: the bounds are constant
+    /// and run forwards, and the body is a term of the fold's monoid, typed
+    /// in a scope of its own where the closure's parameter is the index. No
+    /// bound is an enclosing fold's index: a user fold is rectangular. The
+    /// body sees every enclosing binding, an enclosing fold's index among
+    /// them, as a Rust closure does.
+    fn type_of_fold(&mut self, fold: &FoldExpr) -> syn::Result<Ty> {
+        self.check_count_names(&fold.range.lo)?;
+        self.check_count_names(&fold.range.hi)?;
         let bounds = range_bounds(&fold.range, self.range_scope())?;
         if matches!(
             fold.reduction,
@@ -555,19 +573,6 @@ impl<'a> FnAnalyzer<'a> {
                 "an arm of an `if`",
             ));
         }
-        if let Ty::Record(record) = then {
-            return Err(syn::Error::new(
-                choice.span,
-                format!(
-                    "an `if` choosing between records of `{}`\n\
-                     \n\
-                     note: a record is its fields, and an `if` chooses between values; choose \
-                     each field, `if m {{ p.x0 }} else {{ q.x0 }}`\n\
-                     note: choosing a whole record is Phase D (D7 of {PLAN})",
-                    self.items.def.record(record).name
-                ),
-            ));
-        }
         let moved_by_then = core::mem::replace(&mut self.moved, before_the_arms);
         let ty = self.expect(
             &choice.else_branch,
@@ -665,7 +670,7 @@ impl<'a> FnAnalyzer<'a> {
         };
         let field = self.type_of(&call.receiver)?;
         match field {
-            Ty::F32 | Ty::U32 | Ty::Bool => {}
+            Ty::F32 | Ty::U32 | Ty::Bool | Ty::Record(_) | Ty::Field(_) => {}
             Ty::Usize => unreachable!("a count is refused when named in a value position"),
             Ty::Kernel => {
                 return Err(syn::Error::new(
@@ -673,13 +678,6 @@ impl<'a> FnAnalyzer<'a> {
                     "a kernel is observed by applying it: `k(x, y)` is `k` at `(x, y)`, which is what `k.at(x, y)` would mean",
                 ));
             }
-            Ty::Field(_) => {
-                return Err(syn::Error::new(
-                    call.name.span(),
-                    "sample the scalar coordinates before composing the field",
-                ));
-            }
-            Ty::Record(record) => return Err(self.record_is_not_a_value(&call.receiver, record)),
         }
         let what = "`.at` observes a field at two `f32` coordinates";
         self.expect(x, Ty::F32, what)?;
@@ -738,7 +736,7 @@ impl<'a> FnAnalyzer<'a> {
         self.expect(&project.arg, Ty::F32, "a projection takes an `f32`")
     }
 
-    /// A free function call: a kernel applied, a helper inlined by
+    /// A free function call: a kernel applied, a function inlined by
     /// lowering, or a projection. A name in scope is resolved first, as
     /// lowering resolves it: a kernel-typed parameter is applied, and any
     /// other binding is not a function.
@@ -761,7 +759,7 @@ impl<'a> FnAnalyzer<'a> {
         }
         let items = self.items;
         if let Some(signature) = items.fns.get(&name) {
-            return self.type_of_helper_call(call, signature);
+            return self.type_of_item_call(call, signature);
         }
         if name == *RETIRED_PROJECTION {
             return Err(syn::Error::new(
@@ -781,7 +779,7 @@ impl<'a> FnAnalyzer<'a> {
             call.func.span(),
             format!(
                 "cannot find a function `{name}` in this `kernel!` block\n\
-                 note: a body calls the block's helpers (private `fn`s) and the projections \
+                 note: a body calls the block's functions and the projections \
                  V, DX, DY, DXX, DXY, DYY\n\
                  note: a function from the enclosing Rust scope is not captured"
             ),
@@ -893,23 +891,10 @@ impl<'a> FnAnalyzer<'a> {
         Err(err)
     }
 
-    /// A call to one of the block's `fn`s: a helper, at its arity, with
-    /// arguments of its parameters' types.
-    fn type_of_helper_call(&mut self, call: &CallExpr, signature: &Signature) -> syn::Result<Ty> {
+    /// All calls within the block use the declared signature. Visibility
+    /// controls which bodies can name coordinates and get host wrappers.
+    fn type_of_item_call(&mut self, call: &CallExpr, signature: &Signature) -> syn::Result<Ty> {
         let name = Name::of(&call.func);
-        if signature.role == Role::Entry {
-            return Err(syn::Error::new(
-                call.func.span(),
-                format!(
-                    "`{name}` is an entry, not a helper\n\
-                     \n\
-                     note: a `pub fn` is a program of its own, over `X` and `Y`; a body \
-                     calls helpers, the block's private `fn`s, which take their coordinates \
-                     as arguments\n\
-                     help: make `{name}` private, or move what this call needs into a helper"
-                ),
-            ));
-        }
         if call.args.len() != signature.params.len() {
             let arity = Arity {
                 want: signature.params.len(),
@@ -923,6 +908,11 @@ impl<'a> FnAnalyzer<'a> {
                 position + 1,
                 self.items.name_of(want)
             );
+            if want == Ty::Usize {
+                self.check_count_names(arg)?;
+                self.range_scope().argument(arg)?;
+                continue;
+            }
             if want == Ty::Kernel {
                 self.pass_a_kernel(arg, &what)?;
                 continue;
@@ -950,14 +940,11 @@ impl<'a> FnAnalyzer<'a> {
         for stmt in &block.stmts {
             match stmt {
                 Stmt::Let(lets) => self.analyze_let(lets)?,
-                // A record as a statement is a value lowering has no lane
-                // for, so it is refused here rather than there.
                 Stmt::Expr(expr) => match self.type_of(expr)? {
-                    Ty::Record(record) => return Err(self.record_is_not_a_value(expr, record)),
                     Ty::Kernel => {
                         return Err(Self::kernel_is_not_a_value(expr.span(), "a statement"));
                     }
-                    Ty::Field(_) | Ty::F32 | Ty::U32 | Ty::Bool | Ty::Usize => {}
+                    Ty::Record(_) | Ty::Field(_) | Ty::F32 | Ty::U32 | Ty::Bool | Ty::Usize => {}
                 },
             }
         }
@@ -1012,14 +999,9 @@ impl<'a> FnAnalyzer<'a> {
         self.refuse_shadowing_an_item(&let_stmt.name, "`let`")?;
 
         // The initializer is analyzed before the binding exists, so it sees
-        // whatever the name meant before: `let a = a + 1.0;`. A record is
-        // aliased, `let q = p;`, and so is written by name.
+        // whatever the name meant before: `let a = a + 1.0;`.
         let found = match &let_stmt.ty {
             None => match self.type_of(&let_stmt.init)? {
-                record @ Ty::Record(_) => {
-                    Self::require_named_record(&let_stmt.init)?;
-                    record
-                }
                 Ty::Kernel => {
                     return Err(Self::kernel_is_not_a_value(let_stmt.init.span(), "a `let`"));
                 }
@@ -1057,8 +1039,7 @@ impl<'a> FnAnalyzer<'a> {
 
     /// Type `expr`, and refuse it unless it is `want`, saying what `what`
     /// needed. Every position of the language that needs one type goes
-    /// through here, so a type error reads the same everywhere. A record is
-    /// accepted only by name ([`Self::require_named_record`]).
+    /// through here, so a type error reads the same everywhere.
     fn expect(&mut self, expr: &Expr, want: Ty, what: &str) -> syn::Result<Ty> {
         if matches!(want, Ty::Field(_) | Ty::U32) {
             match expr {
@@ -1093,13 +1074,7 @@ impl<'a> FnAnalyzer<'a> {
         }
         let found = self.type_of(expr)?;
         if found == want {
-            if matches!(want, Ty::Record(_)) {
-                Self::require_named_record(expr)?;
-            }
             return Ok(found);
-        }
-        if let (Ty::Record(record), Ty::F32 | Ty::Bool) = (found, want) {
-            return Err(self.record_is_not_a_value(expr, record));
         }
         if found == Ty::Kernel {
             return Err(Self::kernel_is_not_a_value(expr.span(), what));
@@ -1130,23 +1105,6 @@ impl<'a> FnAnalyzer<'a> {
                  body applies it, `k(x, y)` — its value at `(x, y)`, an `f32` — or passes it by \
                  name to a helper's kernel-typed parameter (Phase D-a of {PLAN})\n\
                  help: `k(X, Y)` is its value at the sample"
-            ),
-        )
-    }
-
-    /// A record where a value is expected: in arithmetic, a comparison, a
-    /// method's operand, a fold's body. A record is its fields, and a whole
-    /// record as one value is Phase D (D7).
-    fn record_is_not_a_value(&self, expr: &Expr, record: RecordId) -> syn::Error {
-        syn::Error::new(
-            expr.span(),
-            format!(
-                "mismatched types: the record `{}` where a value is expected\n\
-                 \n\
-                 note: a record is its fields, each an `f32`: read one by name, `p.x0`\n\
-                 note: arithmetic, comparison or a choice over whole records is Phase D (D7 of \
-                 {PLAN})",
-                self.items.def.record(record).name
             ),
         )
     }
