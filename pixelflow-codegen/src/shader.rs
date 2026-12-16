@@ -1,0 +1,418 @@
+//! One sample of a shader. The device supplies xy, bindings and the final
+//! store. Arm ownership, loop structure and scalar operations come from the
+//! same selector as native code and SIMD128.
+use crate::{
+    CompileError,
+    pass::Pass,
+    program::{BinaryOp, CompareOp, IfArm, MaskOp, Scope, ShiftOp, UnaryOp},
+    schedule::schedule,
+    selection::{LaneOp, LoopScope, Select, Selection},
+};
+use pixelflow_ir::{ExprArena, ExprId, LatticeShape};
+use std::fmt::Write;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub(crate) enum Sort {
+    Real,
+    Mask,
+    Word,
+}
+
+/// Target spellings and resource addressing for one invocation.
+pub(crate) trait Dialect {
+    const LET: &'static str;
+    const VAR: &'static str;
+    const LOOP: &'static str;
+    const ROUND: &'static str;
+    const RSQRT: &'static str;
+    fn trunc(value: String) -> String;
+    fn int_to_float(bits: String) -> String;
+    const TO_BITS: &'static str;
+    const TO_REAL: &'static str;
+    fn declare(line: usize, sort: Sort) -> String;
+    fn select(no: String, yes: String, cond: String) -> String;
+    fn uniform(&self, slot: usize) -> String;
+    fn gather(&self, slot: usize, index: String) -> String;
+}
+
+pub(crate) struct Sample {
+    pub body: String,
+    pub value: String,
+}
+
+pub(crate) fn sample<D: Dialect>(
+    arena: &ExprArena,
+    root: ExprId,
+    dialect: D,
+    want: Sort,
+) -> Result<Sample, Box<dyn std::error::Error>> {
+    let target = Shader {
+        dialect,
+        lines: Vec::new(),
+        declarations: String::new(),
+        blocks: vec![0],
+        output: None,
+    };
+    let (body, lane) = schedule(LatticeShape::new([1, 1]), 1)
+        .then(Select(target))
+        .run(arena.term(root))?;
+    let value = match want {
+        Sort::Real if lane.sort == Sort::Mask => {
+            return Err("shader expected Real, got Mask".into());
+        }
+        Sort::Real => lane.real::<D>(),
+        Sort::Word => lane.bits::<D>(),
+        Sort::Mask => lane.mask::<D>(),
+    };
+    Ok(Sample { body, value })
+}
+
+struct Shader<D> {
+    dialect: D,
+    output: Option<Lane>,
+    lines: Vec<String>,
+    declarations: String,
+    blocks: Vec<usize>,
+}
+
+#[derive(Clone, Copy)]
+enum Address {
+    Arguments,
+    Origin,
+    Table(usize),
+    Output,
+}
+#[derive(Clone, Copy)]
+struct Lane {
+    line: usize,
+    depth: usize,
+    sort: Sort,
+}
+
+impl Lane {
+    fn name(self) -> String {
+        format!("v{}", self.line)
+    }
+    fn opmask(self) -> Option<Self> {
+        (self.sort == Sort::Mask).then_some(self)
+    }
+    fn bits<D: Dialect>(self) -> String {
+        let v = self.name();
+        match self.sort {
+            Sort::Word => v,
+            Sort::Real => format!("{}({v})", D::TO_BITS),
+            Sort::Mask => D::select("0u".into(), "0xffffffffu".into(), v),
+        }
+    }
+    fn real<D: Dialect>(self) -> String {
+        match self.sort {
+            Sort::Real => self.name(),
+            Sort::Word | Sort::Mask => format!("{}({})", D::TO_REAL, self.bits::<D>()),
+        }
+    }
+    fn mask<D: Dialect>(self) -> String {
+        match self.sort {
+            Sort::Mask => self.name(),
+            Sort::Real | Sort::Word => format!("({} != 0u)", self.bits::<D>()),
+        }
+    }
+}
+
+impl<D: Dialect> Shader<D> {
+    fn define(&mut self, sort: Sort, expr: String) -> Lane {
+        let line = self.lines.len();
+        self.lines.push(format!("{}v{line} = {expr};", D::LET));
+        Lane {
+            line,
+            depth: self.blocks.len() - 1,
+            sort,
+        }
+    }
+    fn word(&mut self, expr: String) -> Lane {
+        self.define(Sort::Word, expr)
+    }
+    // A later arm can reuse a value from an earlier sibling under the
+    // same mask. The definition is visible if its original block is still
+    // open. Otherwise lift only the declaration, keeping the work guarded.
+    fn read(&mut self, word: Lane) {
+        if self
+            .blocks
+            .get(word.depth)
+            .is_some_and(|start| *start <= word.line)
+        {
+            return;
+        }
+        let statement = &mut self.lines[word.line];
+        if let Some(assignment) = statement.strip_prefix(D::LET) {
+            writeln!(self.declarations, "{}", D::declare(word.line, word.sort)).unwrap();
+            *statement = assignment.to_owned();
+        }
+    }
+    fn real(&mut self, expr: String) -> Lane {
+        self.define(Sort::Real, expr)
+    }
+    fn feedback(&mut self, sort: Sort, value: String) -> Lane {
+        let line = self.lines.len();
+        self.lines.push(format!("{}v{line} = {value};", D::VAR));
+        Lane {
+            sort,
+            line,
+            depth: self.blocks.len() - 1,
+        }
+    }
+}
+
+enum Loop {
+    Sample,
+    Fold(Lane, Lane),
+}
+
+impl<D: Dialect> Selection for Shader<D> {
+    type Output = (String, Lane);
+    type Index = u32;
+    type Lane = Lane;
+    type Pointer = Address;
+    type Loop = Loop;
+    type Arm = ();
+    fn index(&mut self, v: u32) -> u32 {
+        v
+    }
+    fn coordinate(&mut self, i: u32) -> Lane {
+        self.real(format!("{i}.0f"))
+    }
+    fn advance(&mut self, i: u32, stride: u32) -> u32 {
+        i + stride
+    }
+    fn context(&mut self, slot: u32) -> Result<Address, CompileError> {
+        Ok(match slot {
+            0 => Address::Arguments,
+            1 => Address::Origin,
+            _ => panic!("unknown context slot {slot}"),
+        })
+    }
+    fn table(&mut self, slot: u16) -> Result<Address, CompileError> {
+        Ok(Address::Table(usize::from(slot)))
+    }
+    fn lane(&mut self, op: LaneOp<Lane, Address>) -> Result<Lane, CompileError> {
+        let expr = match op {
+            LaneOp::Const(v) if v.is_finite() && !v.is_subnormal() => literal(v),
+            // WGSL constant expressions cannot denote NaN or infinity.
+            // Materialize the sentinel once, before any joins that use it.
+            LaneOp::Const(v) if v.is_infinite() || v.to_bits() == f32::NAN.to_bits() => {
+                let bits = self.word(format!("{}u", v.to_bits()));
+                bits.real::<D>()
+            }
+            // Other NaN payloads include all-ones masks and packed words.
+            LaneOp::Const(v) => return Ok(self.word(format!("{}u", v.to_bits()))),
+            LaneOp::Lanes => "0.0f".into(),
+            LaneOp::Unary(op, a) => {
+                self.read(a);
+                let x = a.real::<D>();
+                match op {
+                    UnaryOp::Abs => format!("abs({x})"),
+                    UnaryOp::Neg => format!("-{x}"),
+                    UnaryOp::Sqrt => format!("sqrt({x})"),
+                    UnaryOp::Floor => format!("floor({x})"),
+                    UnaryOp::Ceil => format!("ceil({x})"),
+                    UnaryOp::Round => format!("{}({x})", D::ROUND),
+                    UnaryOp::Recip => format!("1.0f / {x}"),
+                    UnaryOp::Rsqrt => format!("{}({x})", D::RSQRT),
+                    UnaryOp::TruncToInt => return Ok(self.word(D::trunc(x))),
+                    UnaryOp::IntToFloat => D::int_to_float(a.bits::<D>()),
+                }
+            }
+            LaneOp::Binary(op, a, b) => {
+                self.read(a);
+                self.read(b);
+                if let Some((logic, x, y)) = op.on_masks(a.opmask(), b.opmask()) {
+                    let symbol = match logic {
+                        MaskOp::And => "&&",
+                        MaskOp::Or => "||",
+                    };
+                    return Ok(
+                        self.define(Sort::Mask, format!("{} {symbol} {}", x.name(), y.name()))
+                    );
+                }
+                let (x, y) = (a.real::<D>(), b.real::<D>());
+                match op {
+                    BinaryOp::Add => format!("{x} + {y}"),
+                    BinaryOp::Sub => format!("{x} - {y}"),
+                    BinaryOp::Mul => format!("{x} * {y}"),
+                    BinaryOp::Div => format!("{x} / {y}"),
+                    BinaryOp::Min => format!("min({x},{y})"),
+                    BinaryOp::Max => format!("max({x},{y})"),
+                    BinaryOp::IAdd => {
+                        return Ok(self.word(format!("{} + {}", a.bits::<D>(), b.bits::<D>())));
+                    }
+                    BinaryOp::BitAnd => {
+                        return Ok(self.word(format!("{} & {}", a.bits::<D>(), b.bits::<D>())));
+                    }
+                    BinaryOp::BitOr => {
+                        return Ok(self.word(format!("{} | {}", a.bits::<D>(), b.bits::<D>())));
+                    }
+                }
+            }
+            LaneOp::Compare(op, a, b) => {
+                self.read(a);
+                self.read(b);
+                let cmp = match op {
+                    CompareOp::Eq => "==",
+                    CompareOp::Ne => "!=",
+                    CompareOp::Lt => "<",
+                    CompareOp::Le => "<=",
+                    CompareOp::Gt => ">",
+                    CompareOp::Ge => ">=",
+                };
+                return Ok(self.define(
+                    Sort::Mask,
+                    format!("{} {cmp} {}", a.real::<D>(), b.real::<D>()),
+                ));
+            }
+            LaneOp::Shift(op, a, n) => {
+                self.read(a);
+                let shift = match op {
+                    ShiftOp::Shl => "<<",
+                    ShiftOp::Shr => ">>",
+                };
+                return Ok(self.word(format!("{} {shift} {n}u", a.bits::<D>())));
+            }
+            LaneOp::MulAdd(a, b, c) => {
+                self.read(a);
+                self.read(b);
+                self.read(c);
+                format!("fma({},{},{})", a.real::<D>(), b.real::<D>(), c.real::<D>())
+            }
+            LaneOp::Blend {
+                cond,
+                if_true,
+                if_false,
+            } => {
+                self.read(cond);
+                self.read(if_true);
+                self.read(if_false);
+                if (if_true.sort, if_false.sort) == (Sort::Real, Sort::Real) {
+                    return Ok(self.real(D::select(
+                        if_false.name(),
+                        if_true.name(),
+                        cond.mask::<D>(),
+                    )));
+                }
+                return Ok(self.word(D::select(
+                    if_false.bits::<D>(),
+                    if_true.bits::<D>(),
+                    cond.mask::<D>(),
+                )));
+            }
+            LaneOp::Uniform { base, element } => match base {
+                Address::Arguments => self
+                    .dialect
+                    .uniform(usize::try_from(element).expect("shader uniform slot overflow")),
+                Address::Origin => match element {
+                    0 => "xy.x".into(),
+                    1 => "xy.y".into(),
+                    _ => panic!("invalid axis"),
+                },
+                _ => panic!("invalid uniform base"),
+            },
+            LaneOp::Gather { base, index } | LaneOp::Broadcast { base, index } => {
+                self.read(index);
+                let Address::Table(slot) = base else {
+                    panic!("expected a table")
+                };
+                self.dialect.gather(slot, index.real::<D>())
+            }
+        };
+        Ok(self.real(expr))
+    }
+    fn constant_is_rematerializable(&self) -> bool {
+        false
+    }
+    fn open_arm(&mut self, _: Scope, cond: Lane, arm: IfArm) {
+        self.read(cond);
+        let invert = match arm {
+            IfArm::True => "",
+            IfArm::False => "!",
+        };
+        self.lines
+            .push(format!("if ({invert}{}) {{", cond.mask::<D>()));
+        self.blocks.push(self.lines.len());
+    }
+    fn close_arm(&mut self, (): ()) {
+        self.lines.push("}".into());
+        self.blocks.pop().expect("missing shader block");
+    }
+    fn begin_rows(&mut self, scope: LoopScope, index: u32) -> (Loop, u32) {
+        assert_eq!(scope.trips, Some(1));
+        (Loop::Sample, index)
+    }
+    fn begin_columns(&mut self, scope: LoopScope, row: u32, index: u32) -> (Loop, u32, Address) {
+        assert_eq!((scope.trips, row), (Some(1), 0));
+        (Loop::Sample, index, Address::Output)
+    }
+    fn repeat(&mut self, head: Loop, step: u32, end: u32, _: Option<Address>) {
+        assert!(matches!(head, Loop::Sample) && step == end);
+    }
+    fn store(&mut self, out: Address, values: &[Lane], lanes: u32) -> Address {
+        assert!(matches!(out, Address::Output));
+        assert_eq!((values.len(), lanes), (1, 1));
+        self.read(values[0]);
+        assert!(
+            self.output.replace(values[0]).is_none(),
+            "multiple shader results"
+        );
+        out
+    }
+    fn begin_fold(&mut self, _: LoopScope, start: Lane, identity: Lane) -> (Loop, Lane, Lane) {
+        self.read(start);
+        self.read(identity);
+        let index = self.feedback(Sort::Real, start.real::<D>());
+        // A zero seed can mean SUM or ANY. Preserve every bit on the
+        // back edge, including the all-ones mask produced by a quantifier.
+        let acc = self.feedback(Sort::Word, identity.bits::<D>());
+        self.lines.push(D::LOOP.into());
+        self.blocks.push(self.lines.len());
+        (Loop::Fold(index, acc), index, acc)
+    }
+    fn next_fold(&mut self, head: Loop, done: Lane, step: Lane, sum: Lane) {
+        let Loop::Fold(index, acc) = head else {
+            panic!("expected a reduction")
+        };
+        self.read(sum);
+        self.read(step);
+        self.read(done);
+        self.lines.push(format!(
+            "{} = {}; {} = {}; if ({}) {{ break; }} }}",
+            index.name(),
+            step.real::<D>(),
+            acc.name(),
+            sum.bits::<D>(),
+            done.mask::<D>()
+        ));
+        self.blocks.pop().expect("missing shader block");
+    }
+    fn finish(self, _: Vec<u64>, _: u32) -> Self::Output {
+        assert_eq!(self.blocks, [0]);
+        (
+            self.declarations + &self.lines.join("\n"),
+            self.output.expect("shader has no result"),
+        )
+    }
+}
+
+// Both languages accept hexadecimal float literals. Spell the exact f32
+// significand without a decimal round trip or an integer reinterpretation.
+fn literal(v: f32) -> String {
+    if v == 0. {
+        return if v.is_sign_negative() {
+            "-0.0f"
+        } else {
+            "0.0f"
+        }
+        .into();
+    }
+    let bits = v.to_bits();
+    let sign = if v.is_sign_negative() { "-" } else { "" };
+    let exp = ((bits >> 23) & 255) as i32 - 127;
+    let fraction = (bits & 0x7fffff) << 1;
+    format!("{sign}0x1.{fraction:06x}p{exp}f")
+}

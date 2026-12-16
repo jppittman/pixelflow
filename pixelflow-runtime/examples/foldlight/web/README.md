@@ -53,11 +53,10 @@ Cross-Origin-Embedder-Policy: require-corp
 
 ## Compilation and execution
 
-The native Foldlight example exports the existing scene using the RGBA8
-packer, static plane materialization and runtime optimizer. The two target
-emitters consume one linked program. Its layout records the canonical slot
-of each game input and preserves captured defaults. Chrome compiles
-the resulting SIMD128 module and WGSL shader on demand.
+The native exporter packs RGBA8 and extracts one row expression. It emits
+WGSL and embeds the row expression, tile plan and deferred producers in
+`scene.pfl`. Both renderers use the same canonical uniform slots and captured
+defaults. The WASI JIT emits SIMD128 for the required traversal shapes.
 
 The browser runs the same `EngineTroupe`, `Simulation.then(Draw.on_some())`,
 frame pacing, window keeper, green coordinator and renderer actor as the
@@ -66,10 +65,10 @@ It starts three dedicated WASI threads for the engine, coordinator host and
 renderer. The renderer returns responses directly to the coordinator's
 management lane. This avoids a synchronous setup handshake on the UI thread.
 
-The driver grants one reusable Rust frame. For SIMD the renderer sends
-disjoint row jobs through eight persistent stripe actors' SPSC inboxes.
-Only the dedicated rendering threads rendezvous at the completion barrier.
-The generated kernel imports the same shared memory as the Rust runtime.
+The driver grants one reusable Rust frame. Eight persistent raster actors
+claim row bands dynamically as on native. SIMD reads populate only demanded
+cache tiles. The first WebGPU draw completes the required tables on the
+same workers before uploading them. The renderer waits for every loan.
 The principal copies the completed pixels to Canvas 2D while it owns the
 frame. For WebGPU the renderer returns bound arguments with the loan and
 the principal submits the shader to the canvas. JavaScript worker messages
@@ -82,13 +81,12 @@ return frame credit. A skip also completes the browser callback without a
 canvas update. The browser stops scheduling animation callbacks at rest or
 in a hidden tab. Input, renderer changes and visibility changes wake it.
 
-The browser runs the desktop example’s Rust sound constructor. Binding
-each kernel optimizes its graph and emits a four-lane SIMD program.
-WebAssembly.compile runs during startup. The worklet links the results
-in a function table before the first pull. The music uses the traditional
-*Au clair de la lune* melody from Widor’s 1883 collection. The mixer receives the cycle length in seconds alongside the program.
-On first input the browser opens Web Audio. The principal prepares the Rust audio scene at the context
-sample rate and hands its target to one AudioWorkletProcessor. The processor
+The browser uses the desktop sound constructor and device-rate lattice.
+On first input, the principal opens Web Audio. A short-lived Rust worker
+prepares the scene at the context sample rate and wakes the principal
+through the scheduler. The principal transfers the resident JIT modules and the
+shared Rust mixer to the worklet. The music uses the traditional
+*Au clair de la lune* melody from Widor’s 1883 collection. The processor
 instantiates the same runtime with shared memory and a private linear stack.
 It never starts WASI or enters the actor scheduler. Each pull calls the same
 `AudioTarget::render` as the offline path. It drains the music and effect

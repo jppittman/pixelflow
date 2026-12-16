@@ -1,0 +1,133 @@
+//! From a term to a guarded loop nest at the target vector width.
+use crate::error::CompileError;
+use crate::pass::Pass;
+use crate::program::{Collapse, Domain, Factored, Layout, Lowered, Nest, Own, arena_to_schedule};
+use core::marker::PhantomData;
+use pixelflow_ir::arena::{ExprArena, ExprId, UniformDecl, UniformId, UniformIdentity};
+use pixelflow_ir::{LatticeShape, Term};
+
+/// The two per-call scalars every collapse reads: where the lattice's sample
+/// `(0, 0)` lies, `x0` then `y0`.
+///
+/// Declared as uniforms by `program::lattice::collapse`, so the arena names
+/// them the way it names any per-call scalar and the emitter loads them the
+/// way it loads any uniform — once per call, broadcast. What is particular
+/// to them is *where*: not in the link's block, whose layout is the
+/// caller's, but in a block of their own, the context entry after the
+/// link's (see `KernelFn`). One identity
+/// per axis for the whole process, minted once, so every arena declares the
+/// same two instances and [`origin_slots`] can find them by identity
+/// afterwards.
+fn origin() -> [UniformDecl; 2] {
+    static ORIGIN: std::sync::OnceLock<[UniformDecl; 2]> = std::sync::OnceLock::new();
+    *ORIGIN.get_or_init(|| {
+        [0.0, 0.0].map(|default| UniformDecl {
+            id: UniformIdentity::mint(),
+            default,
+        })
+    })
+}
+
+/// The uniform slots [`origin`]'s two instances hold in a legalized arena —
+/// the two `program::lattice::collapse` declared, which is why they are always
+/// present.
+fn origin_slots(arena: &ExprArena) -> [UniformId; 2] {
+    origin().map(|decl| {
+        let slot = arena
+            .uniforms()
+            .iter()
+            .position(|d| d.id == decl.id)
+            .unwrap_or_else(|| panic!("a legalized arena declares the origin; this one does not"));
+        UniformId(slot as u64)
+    })
+}
+
+/// `passes::legalize_front`: names and derivatives, before the lattice.
+///
+/// The front of the chain and the one place a term enters the open phase:
+/// `legalize_front` is an arena pass (`pixelflow-ir` owns it), so the term is
+/// spliced into an arena of its own here, once, and every stage below
+/// works on that.
+struct Front<'a>(PhantomData<Term<'a>>);
+
+impl<'a> Pass for Front<'a> {
+    type Input = Term<'a>;
+    type Output = (ExprArena, ExprId);
+
+    fn run(self, term: Self::Input) -> Result<Self::Output, CompileError> {
+        let mut arena = ExprArena::new();
+        let root = arena.splice_term(term);
+        pixelflow_ir::passes::legalize_front(&arena, root).map_err(CompileError::Legalize)
+    }
+}
+
+/// `passes::legalize_back`: reads, transcendentals and the value-bound guard,
+/// after the lattice.
+struct Back;
+
+impl Pass for Back {
+    type Input = Factored;
+    type Output = Factored;
+
+    fn run(self, factored: Self::Input) -> Result<Self::Output, CompileError> {
+        let (arena, root) = pixelflow_ir::passes::legalize_back(&factored.arena, factored.root);
+        Ok(Factored {
+            arena,
+            root,
+            ..factored
+        })
+    }
+}
+
+/// Legalization of a collapse of a lattice of `shape` on a target of
+/// `lanes` lanes: the kernel comes back spelled through the target's traversal,
+/// every op a backend can emit. The traversal sits between the IR's two
+/// halves of legalization (`pixelflow_ir::passes`'s module doc for why).
+pub(crate) fn legalization<'a>(
+    shape: LatticeShape,
+    lanes: u32,
+) -> impl Pass<Input = Term<'a>, Output = Factored> {
+    let domain = Domain {
+        shape,
+        origin: origin(),
+    };
+    Front(PhantomData)
+        .then(Collapse { domain, lanes })
+        .then(Back)
+}
+
+/// `arena_to_schedule`: a legalized arena to the flat schedule the later
+/// stages read.
+pub(crate) struct Lower;
+
+impl Pass for Lower {
+    type Input = Factored;
+    type Output = Lowered;
+
+    fn run(self, factored: Self::Input) -> Result<Self::Output, CompileError> {
+        let Factored {
+            arena,
+            root,
+            traversal,
+        } = factored;
+        let (schedule, value) =
+            arena_to_schedule(&arena, root, origin_slots(&arena), Some(&traversal));
+        Ok(Lowered {
+            schedule,
+            value,
+            traversal,
+        })
+    }
+}
+
+/// Every target enters selection with the same ownership and arm layout.
+pub(crate) fn schedule<'a>(
+    shape: LatticeShape,
+    lanes: u32,
+) -> impl Pass<Input = Term<'a>, Output = crate::program::ScopedSchedule<crate::program::Flow>> {
+    legalization(shape, lanes)
+        .then(Lower)
+        .then(Nest)
+        .then(Own)
+        .then(Layout)
+}

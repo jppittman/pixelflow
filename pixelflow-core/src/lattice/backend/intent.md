@@ -4,24 +4,21 @@
 
 ## Owns
 - `LatticeBackend` specializes kernels for a selected target.
-- `SampleLine` executes a prepared row on the CPU or through a linked entry point.
+- `Manifold::collapse_into` partitions a row into power-of-two regions.
 
 ## Never
 - No device clock, actor messages or application state.
-- No native compiler dependency for linked row execution.
 
 ## Contract
-- `cpu.rs` keeps native compilation and collapse together. `metal.rs` owns device compilation.
-- `wasm.rs` binds private arguments before the first pull. A partial final
-  batch writes only the requested samples.
+- `cpu.rs` keeps native and WASI compilation and collapse together.
+- `metal.rs` owns Metal compilation. Every target respects the requested extent.
 
 ## Enforced by
-- `linked_row_respects_nonzero_origins_and_partial_tails` in `../tests.rs`.
-- Native lattice tests in `../tests.rs` and the workspace Wasm build check.
+- `resident_row_respects_nonzero_origins_and_partial_tails` in `../tests.rs`.
+- Native lattice tests and the workspace WASI build check.
 
 ## Behind
-- Browser programs are compiled by the host exporter. The browser can run
-  linked programs but cannot yet lower a new kernel in process.
+- Resident regions require the caller to supply the shapes before device startup.
 
 ## Decided in
 `docs/DENOTATION.md` §5 and §6.

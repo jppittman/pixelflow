@@ -1179,7 +1179,10 @@ impl IsaBackend for Neon {
         },
     };
 
-    fn lane(b: &mut Builder<Self>, op: LaneOp<Self>) -> Result<Value<Vector>, CompileError> {
+    fn lane(
+        b: &mut Builder<Self>,
+        op: LaneOp<Value<Vector>>,
+    ) -> Result<Value<Vector>, CompileError> {
         Ok(match op {
             LaneOp::Const(value) => splat(b, value)?,
             LaneOp::Lanes => pooled(b, IOTA)?,
