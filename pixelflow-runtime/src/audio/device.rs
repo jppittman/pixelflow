@@ -57,17 +57,18 @@ fn connect<T: SizedSample + FromSample<f32>>(
 fn device_pulls_silent_blocks() {
     use std::time::{Duration, Instant};
     let mut scene = AudioScene::default();
-    let cue = scene.add(
+    let window = scene.window();
+    let sound = scene.bind(
         pixelflow_core::Kernel::constant(0.),
         Duration::from_millis(10),
     );
     for _ in 0..super::PENDING_PRESENTATIONS {
-        cue.play().unwrap();
+        window.present(sound).unwrap();
     }
     let stream = scene.start().unwrap();
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        match actor_scheduler::mealy::PortTarget::try_deliver(&cue.window, cue.sound) {
+        match actor_scheduler::mealy::PortTarget::try_deliver(&window, sound) {
             Ok(()) => break,
             Err(actor_scheduler::TrySendError::Full(_)) => {
                 assert!(

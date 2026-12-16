@@ -57,8 +57,7 @@ language op goes in `pixelflow-ir`, not here.
 - `CellGridProgram` is terminal-shaped geometry in a crate that may hold none;
   it leaves core (the-language-is-kernel D13).
 - `#![no_std]` is not whole: `src/lattice/manifold.rs` takes `extern crate std`
-  for its native `RwLock` and `HashMap`. Wasm builds the portable lattice and
-  linked rows without the native compiler.
+  for its `RwLock` and `HashMap` on native and WASI.
 - `Lattice::extent` is `[u32; 2]`, against the 64-bit control plane; no plan
   or Linear issue closes it.
 - The traversal reaches the kernel as IR folds; it moves into the CPU backend
