@@ -18,6 +18,8 @@ exercises both renderers and separate music and effect windows.
   It can also reserve a pool for driver-managed window creation and destruction.
   The device clock maps each field's time domain to a half-open sample range.
   `AudioTarget` samples the latest presentation on each window at the device rate.
+  A cue owns a dedicated window. An overlay applies its gain to the accumulated
+  mix in window creation order, then adds the cue at its own level.
   With `audio`, `EngineTroupe::play_with_audio` owns the CPAL stream.
 - The windowing platform: `PlatformOps` behind `PlatformActor`, `ActivePlatform`,
   the event loop, and the OS's pixel format (`PlatformPixel`). The driver is the
