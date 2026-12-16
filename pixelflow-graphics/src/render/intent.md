@@ -47,10 +47,9 @@ both CPU and Metal. `SceneProgram::bind` supplies changing values.
 - desloppify `simd-is-codegens`, `per-frame-allocation`, `no-terminal-logic-in-pixelflow`.
 
 ## Behind
-- `packed.rs` imports `pixelflow_ir` (`BufferDecl`, `UniformDecl`, `Bits`,
+- `packed.rs` imports `pixelflow_ir` (`UniformDecl`, `Bits`,
   `Kernel`), which D16 reserves to compiler crates; no CI job checks it
   (the-language-is-kernel D16; exprarena-on-dag Stage D).
-- `PackedFrame` holds a `BoundManifold`; bind is not a concept (DENOTATION §11).
 - `color.rs` holds the ANSI palette (`NamedColor`, the 256-colour cube) and
   `AttrFlags`, terminal vocabulary used by `core-term`, against "no terminal
   logic in PixelFlow"; `cell_grid.rs` names the terminal as its production

@@ -265,7 +265,7 @@ pub enum EngineEventData {
     ///
     /// Use `target_timestamp` to animate content that should be time-accurate.
     /// Write that timestamp into the compiled scene's block
-    /// (`PackedManifold::bind_with`) rather than recompiling it per frame.
+    /// (`PackedManifold::frame_with`) rather than recompiling it per frame.
     RequestFrame {
         /// Drawable sampled at this tick.
         target: crate::display::messages::FrameTarget,

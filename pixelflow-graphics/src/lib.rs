@@ -15,7 +15,7 @@
 //! let color = Rgba::rgb(0xffba68);
 //! let program = compile_packed_for::<Rgba8>(&color, [64, 48]);
 //! let mut frame = Frame::<Rgba8>::new(64, 48);
-//! Scene::Packed(program.bind(&[])).render(&mut frame, 2);
+//! Scene::Packed(program.frame()).render(&mut frame, 2);
 //! assert_eq!(&frame.as_bytes()[..4], &[255, 186, 104, 255]);
 //! ```
 //!

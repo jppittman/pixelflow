@@ -120,10 +120,11 @@ fn assert_halving_matches_peeling(n: u32) {
     let want: f32 = (0..n).sum::<u32>() as f32;
 
     let kernel = sum_kernel(n);
-    let (arena, root) = kernel.parts();
+    let mut arena = ExprArena::new();
+    let root = arena.splice_term(kernel.term());
     // Halving needs `O(log n)` rounds; 64 is generous headroom for every `n`
     // this test uses.
-    let (halve_arena, halve_root) = unroll_by_halving(arena, root, 64);
+    let (halve_arena, halve_root) = unroll_by_halving(&arena, root, 64);
     let halve_value = eval_point(&halve_arena, halve_root);
 
     let (ref_arena, ref_root) = hand_unrolled_sum(n);

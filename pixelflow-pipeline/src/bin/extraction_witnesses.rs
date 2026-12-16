@@ -698,8 +698,9 @@ fn main() {
     for case in &cases {
         let shape = LatticeShape::new(case.extent);
         let held = case.kernel.clone();
-        let (arena, root) = held.parts();
-        let (la, lr) = legalize(arena, root);
+        let mut arena = ExprArena::new();
+        let root = arena.splice_term(held.term());
+        let (la, lr) = legalize(&arena, root);
 
         // Ascending: at each budget the smaller budgets' terms are already
         // in hand, so each graph is built once and analysed against every

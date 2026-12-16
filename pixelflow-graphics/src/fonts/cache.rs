@@ -508,7 +508,7 @@ mod tests {
     /// (trivially — every buffer slot `kernel` declares carries its own data
     /// now), collapse. The whole evaluation API.
     fn collapse(kernel: &Kernel, lattice: Lattice) -> Vec<f32> {
-        let bound = Manifold::compile(kernel, lattice.extent).bind(&[]);
+        let bound = Manifold::compile(kernel, lattice.extent);
         lattice.collapse(&bound).into_buffer()
     }
 
@@ -532,7 +532,7 @@ mod tests {
     /// since a lattice carries no coordinate; a bound manifold answers a
     /// point directly.
     fn sample(g: &CachedGlyph, x: f32, y: f32) -> f32 {
-        let bound = Manifold::compile(&g.kernel(), [1, 1]).bind(&[]);
+        let bound = Manifold::compile(&g.kernel(), [1, 1]);
         bound.eval_at(x, y)
     }
 

@@ -907,13 +907,16 @@ impl Kernel {
             Self::wrap(b.finish(&[r]), Environment::new(), BTreeMap::new())
         };
         let body = body(&index);
-        let (arena, root) = body.parts();
+        // The fold closes over an open arena: the body's term is spliced into
+        // one, the design's one sanctioned copy.
+        let mut open = ExprArena::new();
+        let root = open.splice_term(body.term());
         let terms = FoldTerms {
             monoid,
             lo: Bound::Lit(u64::from(range.start)),
             hi: Bound::Lit(u64::from(range.end)),
         };
-        let closed = arena.close_over(root, scope.placeholder, terms);
+        let closed = open.close_over(root, scope.placeholder, terms);
         let (arena, root) = closed.unwrap_or_else(|IndexSpaceFull| {
             panic!(
                 "more than {} live nested reductions: the index space is full",
@@ -1178,33 +1181,37 @@ impl Kernel {
         let (cx, cy) = (&cx.into(), &cy.into());
         #[cfg(feature = "std")]
         {
-            use crate::arena::ExprNode;
-            let (a, r) = self.parts();
+            let root = self.root();
             let identity =
                 matches!(*cx.root(), ExprData::Var(0)) && matches!(*cy.root(), ExprData::Var(1));
             if identity
                 || matches!(
-                    a.node(r),
-                    ExprNode::Ref(_) | ExprNode::Const(_) | ExprNode::Var(_) | ExprNode::Uniform(_)
+                    *root,
+                    ExprData::Ref(_) | ExprData::Const(_) | ExprData::Var(_) | ExprData::Uniform(_)
                 )
             {
                 return self.substitute_at(cx, cy);
             }
-            // A warp must enter Dwrt before differentiation and expose
-            // fold binders before an enclosing fold chooses its index.
-            if a.free_index(r).is_some()
-                || a.nodes().any(|(_, n)| {
-                    matches!(
-                        n,
-                        ExprNode::Reduce { .. } | ExprNode::Binary(OpKind::Dwrt, ..)
-                    )
+            // A moving pullback of a closed reduction is a candidate for
+            // local tabulation. Never hide an open index or differentiate
+            // through a sampled replacement. Keep static fold warps eager.
+            let moving_closed = core::cell::LazyCell::new(|| {
+                (!cx.uniforms().is_empty() || !cy.uniforms().is_empty())
+                    && cx.root().free_index().is_none()
+                    && cy.root().free_index().is_none()
+            });
+            if root.free_index().is_some()
+                || self.dag().iter().any(|n| match *n {
+                    ExprData::Reduce(_) => !*moving_closed,
+                    ExprData::Op(OpKind::Dwrt) => true,
+                    _ => false,
                 })
             {
                 return self.substitute_at(cx, cy);
             }
             // Preserve both sides of a composition unless the two warps
             // cancel, in which case the original name is canonical.
-            if matches!(a.node(r), ExprNode::Apply(..)) {
+            if matches!(*root, ExprData::Apply(_)) {
                 let composed = self.substitute_at(cx, cy);
                 if matches!(*composed.root(), ExprData::Ref(_)) {
                     return composed;
@@ -1215,7 +1222,9 @@ impl Kernel {
             let code = if self.inner.buffers.is_empty() {
                 self.clone()
             } else {
-                Self::adopt(a.clone(), r, BTreeMap::new())
+                let mut open = ExprArena::new();
+                let r = open.splice_term(self.term());
+                Self::adopt(open, r, BTreeMap::new())
             };
             let key = crate::store::KernelStore::intern(&code);
             self.reference(key).substitute_at(cx, cy)
@@ -1298,28 +1307,29 @@ impl Kernel {
     #[must_use]
     pub fn link_signature(&self) -> &LinkSignature {
         self.inner.signature.get_or_init(|| {
-            let (arena, root) = self.parts();
             // Until the arena form goes (docs/compiler/2026-12-14-one-term-two-phases.md,
             // U6), the term's readers are checked against the arena's: the
             // layout and the arena are two graphs of one term, so their keys
             // (P5) and their root's variance must agree.
-            debug_assert_eq!(
-                self.term().canonical(),
-                arena.term(root).canonical(),
-                "Kernel: the layout's canonical form differs from the arena's"
-            );
-            debug_assert_eq!(
-                crate::variance::table(self.dag())[self.root()],
-                crate::variance::compute_arena_variance(arena)[root.0 as usize],
-                "Kernel: the layout's variance differs from the arena's"
-            );
-            let linked = arena.names_a_kernel().then(|| self.linked_parts());
-            let (body, entry) = linked.as_ref().map_or((arena, root), |(a, r)| (a, *r));
+            if cfg!(debug_assertions) {
+                let (arena, root) = self.parts();
+                debug_assert_eq!(
+                    self.term().canonical(),
+                    arena.term(root).canonical(),
+                    "Kernel: the layout's canonical form differs from the arena's"
+                );
+                debug_assert_eq!(
+                    crate::variance::table(self.dag())[self.root()],
+                    crate::variance::compute_arena_variance(arena)[root.0 as usize],
+                    "Kernel: the layout's variance differs from the arena's"
+                );
+            }
+            let linked = self.root().names_a_kernel().then(|| self.linked());
             alloc::boxed::Box::new(LinkSignature {
-                expanded: crate::key::canonical(body, entry),
-                composition: linked
+                expanded: linked
                     .as_ref()
-                    .map(|_| crate::key::composition_key(arena, root)),
+                    .map_or_else(|| self.term().canonical(), |k| k.term().canonical()),
+                composition: linked.as_ref().map(|_| self.term().composition_key()),
             })
         })
     }
@@ -1352,7 +1362,9 @@ impl Kernel {
         if !self.root().names_a_kernel() {
             return self.clone();
         }
-        let (arena, root) = self.linked_parts();
+        let mut open = ExprArena::new();
+        let root = open.splice_term(self.term());
+        let (arena, root) = crate::passes::expand_refs_owned(&open, root);
         Self::from_parts_carrying(arena, root, self.inner.buffers.clone())
     }
 
@@ -1403,8 +1415,7 @@ impl Kernel {
     #[cfg(feature = "std")]
     #[must_use]
     pub fn by_ref(&self) -> Self {
-        let (arena, root) = self.parts();
-        let open = arena.free_index(root);
+        let open = self.root().free_index();
         assert!(
             open.is_none(),
             "Kernel::by_ref: this kernel reads Var({}), an index no fold in it \
@@ -1547,8 +1558,7 @@ impl ExprArena {
              docs/language/2026-09-25-the-language-is-kernel.md): pass a kernel over \
              uniforms",
         );
-        let (arena, root) = kernel.parts();
-        let open = arena.free_index(root);
+        let open = kernel.root().free_index();
         assert!(
             open.is_none(),
             "a kernel-typed argument reads Var({}), an index no fold in it binds, which \
@@ -1591,8 +1601,7 @@ impl ExprArena {
              uniforms would be declared in the order this application reads them, not \
              its own (D-a of docs/language/2026-09-25-the-language-is-kernel.md)",
         );
-        let (arena, root) = kernel.parts();
-        let spliced = self.splice(arena, root);
+        let spliced = self.splice_term(kernel.term());
         self.warp(spliced, [u, v])
     }
 }
@@ -1628,8 +1637,7 @@ impl Bits {
         let mut tables = BTreeMap::new();
         let args = fields.map(|field| {
             merge_buffer_data(&mut tables, &field.inner.buffers);
-            let (from, root) = field.parts();
-            arena.splice(from, root)
+            arena.splice_term(field.term())
         });
         let (arena, root) = body(arena, args);
         Self {
@@ -1709,7 +1717,15 @@ impl Bits {
 mod tests {
     use super::*;
     use crate::arena::ExprNode;
-    use crate::fold::{Bound, Fold};
+    use crate::fold::{Bound, Fold, FoldHeader};
+
+    /// `k`'s term built in an open arena of its own — the form a builder
+    /// works in, for the tests that pin node positions.
+    fn opened(k: &Kernel) -> (ExprArena, ExprId) {
+        let mut arena = ExprArena::new();
+        let root = arena.splice_term(k.term());
+        (arena, root)
+    }
 
     /// The count is still checked at runtime; the OPERAND no longer needs
     /// checking, because `Kernel::x().shl(32)` does not compile at all now —
@@ -1733,35 +1749,27 @@ mod tests {
         let _refused = Kernel::over(Monoid::SUM, 16_777_100..past, |i| i.clone());
     }
 
-    /// A fold is laid out as the builder always laid one out — the binder's
-    /// index first, then the body copied from its root, last child first,
-    /// then the fold — now that it is closed by `ExprArena::close_over`, the
-    /// definition `kernel!`'s lowering closes through too. A layout, not a
-    /// meaning: pinned because a compile is not promised to be blind to it,
-    /// and B5 moved the construction without moving a node.
+    /// A fold's layout — the graph a kernel is, in `dag.iter()` order, each
+    /// node with its children's positions: the body from its root, first
+    /// child first, then the fold. A layout, not a meaning, pinned because a
+    /// compile is not promised to be blind to it. (It was pinned on the arena
+    /// form, `close_over`'s own order — the binder's index first, then `Y`,
+    /// then `X` — which is not what a kernel is once it is laid out.)
     #[test]
-    fn a_fold_is_laid_out_as_the_builder_always_laid_it_out() {
+    fn a_fold_is_laid_out_body_first_then_the_fold() {
         let fold = Kernel::sum_over(4, |i| Kernel::x().mul(i).add(&Kernel::y()));
-        let (arena, root) = fold.parts();
         let binder = Binder::from_slot(0).expect("slot 0");
-        let nodes: Vec<ExprNode> = arena.nodes().map(|(_, node)| node).collect();
+        let header = FoldHeader::new(Fold::new(Monoid::SUM, binder), Bound::Lit(0), Bound::Lit(4));
         assert_eq!(
-            nodes,
+            nodes_of(&fold),
             [
-                ExprNode::Var(binder.var()),
-                ExprNode::Var(Axis::Y.var()),
-                ExprNode::Var(Axis::X.var()),
-                ExprNode::Binary(OpKind::Mul, ExprId(2), ExprId(0)),
-                ExprNode::Binary(OpKind::Add, ExprId(3), ExprId(1)),
-                ExprNode::Reduce {
-                    fold: Fold::new(Monoid::SUM, binder),
-                    lo: Bound::Lit(0),
-                    hi: Bound::Lit(4),
-                    body: ExprId(4),
-                },
+                (ExprData::Var(Axis::X.var()), alloc::vec![]),
+                (ExprData::Var(binder.var()), alloc::vec![]),
+                (ExprData::Op(OpKind::Mul), alloc::vec![0, 1]),
+                (ExprData::Var(Axis::Y.var()), alloc::vec![]),
+                (ExprData::Op(OpKind::Add), alloc::vec![2, 3]),
+                (ExprData::Reduce(header), alloc::vec![4]),
             ],
-            "{}",
-            arena.display(root)
         );
     }
 
@@ -1774,7 +1782,7 @@ mod tests {
     #[test]
     fn a_literal_equal_to_a_bound_lands_after_its_fold() {
         let mean = Kernel::sum_over(4, |i| Kernel::x().mul(i)).div(&Kernel::constant(4.0));
-        let (arena, root) = mean.parts();
+        let (arena, root) = opened(&mean);
         let mut reached = alloc::vec![false; arena.len()];
         let mut stack = alloc::vec![root];
         while let Some(id) = stack.pop() {
@@ -1950,9 +1958,19 @@ mod tests {
         Kernel::from_parts(arena, root)
     }
 
+    /// `k`'s canonical form with every name expanded. Without `std` there is
+    /// no store, so nothing can be named and the kernel is its own linking.
+    #[cfg(feature = "std")]
+    fn linked_canonical(k: &Kernel) -> crate::key::Canonical {
+        k.linked().term().canonical()
+    }
+    #[cfg(not(feature = "std"))]
+    fn linked_canonical(k: &Kernel) -> crate::key::Canonical {
+        k.term().canonical()
+    }
+
     fn key(k: &Kernel) -> crate::key::Canonical {
-        let (arena, root) = k.parts();
-        crate::key::canonical(arena, root)
+        k.term().canonical()
     }
 
     /// Applied under a warp, an argument is `Kernel::at`'s term: one
@@ -1973,8 +1991,7 @@ mod tests {
             Kernel::x().add(&Kernel::constant(1.0)),
             Kernel::y().mul(&Kernel::y()),
         );
-        let (a, r) = at.linked_parts();
-        assert_eq!(key(&warped), crate::key::canonical(&a, r));
+        assert_eq!(key(&warped), linked_canonical(&at));
     }
 
     /// A derivative in the argument survives the application, to be taken
@@ -1989,15 +2006,13 @@ mod tests {
             [a.push_binary(OpKind::Mul, x, two), y]
         });
         let at = k.at(Kernel::x().mul(&Kernel::constant(2.0)), Kernel::y());
-        let (a, r) = at.linked_parts();
-        assert_eq!(key(&warped), crate::key::canonical(&a, r));
-        let (arena, root) = warped.parts();
+        assert_eq!(key(&warped), linked_canonical(&at));
         assert!(
-            arena
-                .nodes()
-                .any(|(_, n)| matches!(n, ExprNode::Binary(OpKind::Dwrt, ..))),
-            "the derivative is still to be taken: {}",
-            arena.display(root)
+            warped
+                .dag()
+                .iter()
+                .any(|n| matches!((*n, n.child_count()), (ExprData::Op(OpKind::Dwrt), 2))),
+            "the derivative is still to be taken"
         );
     }
 
@@ -2050,21 +2065,19 @@ mod tests {
         let here = applied(&named, |a| {
             [a.push_var(Axis::X.var()), a.push_var(Axis::Y.var())]
         });
-        let (arena, root) = here.parts();
         assert!(
-            matches!(arena.node(root), ExprNode::Ref(_)),
-            "{}",
-            arena.display(root)
+            matches!(*here.root(), ExprData::Ref(_)),
+            "{:?}",
+            *here.root()
         );
         let moved = applied(&named, |a| {
             let x = a.push_var(Axis::X.var());
             [x, x]
         });
-        let (arena, root) = moved.parts();
         assert!(
-            matches!(arena.node(root), ExprNode::Apply(..)),
-            "under a warp the name is applied, not expanded: {}",
-            arena.display(root)
+            matches!(*moved.root(), ExprData::Apply(_)),
+            "under a warp the name is applied, not expanded: {:?}",
+            *moved.root()
         );
     }
 
@@ -2078,20 +2091,16 @@ mod tests {
         let body = Kernel::x().mul(&Kernel::constant(3.0)).add(&Kernel::y());
         let (cx, cy) = (Kernel::y().add(&Kernel::constant(1.0)), Kernel::x());
         let named = body.at(&cx, &cy);
-        let (arena, root) = named.parts();
         assert!(
-            matches!(arena.node(root), ExprNode::Apply(key, ..) if key == crate::store::KernelStore::intern(&body)),
-            "{}",
-            arena.display(root)
+            matches!(*named.root(), ExprData::Apply(key) if key == crate::store::KernelStore::intern(&body)),
+            "{:?}",
+            *named.root()
         );
         let inlined = body.substitute_at(&cx, &cy);
-        let (want, want_root) = inlined.parts();
-        let (got, got_root) = named.linked_parts();
+        let got = named.linked();
         assert!(
-            got.subtree_eq(got_root, want, want_root),
-            "expanded {} but inlining gives {}",
-            got.display(got_root),
-            want.display(want_root)
+            got.root().subtree_eq(inlined.root()),
+            "expanding the name does not give what inlining does"
         );
     }
 
@@ -2107,8 +2116,7 @@ mod tests {
         let link = first.link_signature();
         assert!(core::ptr::eq(link, first.clone().link_signature()));
         assert!(link.composition.is_some());
-        let (arena, root) = first.linked_parts();
-        assert_eq!(link.expanded, crate::key::canonical(&arena, root));
+        assert_eq!(link.expanded, first.linked().term().canonical());
         let other = second.link_signature();
         assert_eq!(link.expanded.key, other.expanded.key);
         assert_ne!(link.expanded.uniforms, other.expanded.uniforms);
@@ -2126,14 +2134,11 @@ mod tests {
             .by_ref()
             .at(&first.0, &first.1)
             .at(&second.0, &second.1);
-        let (arena, root) = named.parts();
-        assert!(matches!(arena.node(root), ExprNode::Apply(..)));
+        assert!(matches!(*named.root(), ExprData::Apply(_)));
         let inlined = body
             .substitute_at(&first.0, &first.1)
             .substitute_at(&second.0, &second.1);
-        let (want, want_root) = inlined.parts();
-        let (got, got_root) = named.linked_parts();
-        assert!(got.subtree_eq(got_root, want, want_root));
+        assert!(named.linked().root().subtree_eq(inlined.root()));
     }
 
     /// `Apply(k, X, Y)` is `Ref(k)`: the identity warp is one node.
@@ -2142,8 +2147,7 @@ mod tests {
     fn the_identity_warp_is_the_reference() {
         let named = Kernel::x().add(&Kernel::y()).by_ref();
         let same = named.at(Kernel::x(), Kernel::y());
-        let (arena, root) = same.parts();
-        assert!(matches!(arena.node(root), ExprNode::Ref(_)));
+        assert!(matches!(*same.root(), ExprData::Ref(_)));
     }
 
     /// Warps that compose to the identity give the bare name back: the swap
@@ -2154,14 +2158,12 @@ mod tests {
         let named = Kernel::x().sub(&Kernel::y()).by_ref();
         let swap = |k: &Kernel| k.at(Kernel::y(), Kernel::x());
         let once = swap(&named);
-        let (arena, root) = once.parts();
-        assert!(matches!(arena.node(root), ExprNode::Apply(..)));
+        assert!(matches!(*once.root(), ExprData::Apply(_)));
         let twice = swap(&once);
-        let (arena, root) = twice.parts();
         assert!(
-            matches!(arena.node(root), ExprNode::Ref(_)),
-            "{}",
-            arena.display(root)
+            matches!(*twice.root(), ExprData::Ref(_)),
+            "{:?}",
+            *twice.root()
         );
     }
 
@@ -2175,9 +2177,7 @@ mod tests {
         let (cx, cy) = (Kernel::y(), Kernel::x());
         let warped = term.at(&cx, &cy);
         let inlined = body.add(&Kernel::x()).substitute_at(&cx, &cy);
-        let (want, want_root) = inlined.parts();
-        let (got, got_root) = warped.linked_parts();
-        assert!(got.subtree_eq(got_root, want, want_root));
+        assert!(warped.linked().root().subtree_eq(inlined.root()));
     }
 
     /// The arena's own declarations first, then each argument's in its
@@ -2266,18 +2266,20 @@ mod tests {
         Kernel::x().mul(i).add(&Kernel::y())
     }
 
-    /// The nodes of `kernel`'s arena, in order.
-    fn nodes_of(kernel: &Kernel) -> Vec<ExprNode> {
-        kernel.parts().0.nodes().map(|(_, node)| node).collect()
+    /// The nodes of `kernel`'s graph, in order, each with its children's
+    /// positions.
+    fn nodes_of(kernel: &Kernel) -> Vec<(ExprData, Vec<u32>)> {
+        kernel
+            .dag()
+            .iter()
+            .map(|n| (*n, n.children().map(Node::index).collect()))
+            .collect()
     }
 
-    /// The root's fold, with its two bounds.
-    fn root_fold(kernel: &Kernel) -> (Bound<ExprId>, Bound<ExprId>) {
-        let (arena, root) = kernel.parts();
-        let ExprNode::Reduce { lo, hi, .. } = arena.node(root) else {
-            panic!("a fold at the root, got {}", arena.display(root));
-        };
-        (lo, hi)
+    /// The root's fold, with how its two bounds are held.
+    fn root_fold(kernel: &Kernel) -> (Bound<()>, Bound<()>) {
+        let header = kernel.root().fold_header();
+        (header.lo(), header.hi())
     }
 
     /// L1: a bound that is a constant naming a count is the fold's data, so
@@ -2296,7 +2298,7 @@ mod tests {
         assert!(
             !nodes_of(&by_values)
                 .iter()
-                .any(|node| matches!(node, ExprNode::Const(_))),
+                .any(|(data, _)| matches!(data, ExprData::Const(_))),
             "the bounds were read into the header"
         );
     }
@@ -2311,8 +2313,7 @@ mod tests {
             &Kernel::constant(3.0),
             affine,
         );
-        let (arena, root) = k.parts();
-        let range = arena.known_range(root).expect("two constants are known");
+        let range = k.root().known_range().expect("two constants are known");
         assert_eq!(range.range(), 5..5);
         assert!(range.is_empty());
         assert_eq!(
@@ -2341,14 +2342,16 @@ mod tests {
         let k = Kernel::over_values(Monoid::SUM, &Kernel::constant(0.0), &n.kernel(), |i| {
             i.mul(&m.kernel())
         });
-        let (arena, root) = k.parts();
-        assert_eq!(arena.known_range(root), None);
+        assert_eq!(k.root().known_range(), None);
         let (lo, hi) = root_fold(&k);
         assert_eq!(lo, Bound::Lit(0));
-        let Bound::Value(count) = hi else {
-            panic!("a value bound, got {hi:?}");
-        };
-        assert!(matches!(arena.node(count), ExprNode::Uniform(_)));
+        assert!(matches!(hi, Bound::Value(())), "a value bound, got {hi:?}");
+        let count = k
+            .root()
+            .children()
+            .nth(1)
+            .expect("the bound follows the body");
+        assert!(matches!(*count, ExprData::Uniform(_)));
         assert_eq!(k.uniforms(), [m.decl(), n.decl()]);
     }
 
@@ -2402,13 +2405,14 @@ mod tests {
         assert_eq!(hi, Bound::Lit(6));
 
         let k = Kernel::over_values(Monoid::SUM, &n.kernel(), &n.kernel(), affine);
-        let (arena, root) = k.parts();
         let (lo, hi) = root_fold(&k);
-        let (Bound::Value(lo), Bound::Value(hi)) = (lo, hi) else {
-            panic!("two value bounds, got {}", arena.display(root));
+        let (Bound::Value(()), Bound::Value(())) = (lo, hi) else {
+            panic!("two value bounds, got {lo:?} and {hi:?}");
         };
-        assert_eq!(arena.node(lo), arena.node(hi));
-        assert_eq!(arena.known_range(root), None);
+        let mut bounds = k.root().children().skip(1);
+        let (lo, hi) = (bounds.next().expect("lo"), bounds.next().expect("hi"));
+        assert_eq!(*lo, *hi);
+        assert_eq!(k.root().known_range(), None);
         assert_eq!(k.uniforms(), [n.decl()]);
     }
 
@@ -2533,8 +2537,7 @@ mod tests {
             &Kernel::constant(3.0),
             |i| i.lt(&Kernel::x()),
         );
-        let (arena, root) = k.parts();
-        assert_eq!(arena.known_range(root).expect("literals").range(), 0..3);
+        assert_eq!(k.root().known_range().expect("literals").range(), 0..3);
     }
 
     /// Composition builds the DAG and nothing else: the arena form is built
@@ -2668,7 +2671,7 @@ mod tests {
         let both = left.sub(&right);
         let order: Vec<_> = both.uniforms().iter().map(|d| d.id).collect();
         assert_eq!(order, [a.identity(), b.identity(), c.identity()]);
-        let (arena, _) = both.parts();
+        let (arena, _) = opened(&both);
         assert_eq!(
             arena.uniforms(),
             both.uniforms(),

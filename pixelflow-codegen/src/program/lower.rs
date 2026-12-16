@@ -305,8 +305,6 @@ pub(crate) fn arena_to_schedule(
     let mut schedule = Vec::new();
     let mut next_id = 0;
 
-    let buffers = u16::try_from(arena.buffers().len())
-        .expect("buffer table index fits the context slot immediate");
     // The uniform blocks' base pointers, one `Context` def each, made on
     // first use: a block has no arena node to map, unlike a buffer, whose
     // `Buffer` leaf is its `Context` def.
@@ -354,21 +352,12 @@ pub(crate) fn arena_to_schedule(
             ExprNode::Param(i) => {
                 panic!("ExprNode::Param({i}) reached the JIT emitter: a `Param` has no value")
             }
-            // A buffer's base pointer: the `k`-th context entry, a pointer
-            // value the gathers reading the buffer take as an operand.
-            ExprNode::Buffer(id) => ScheduledOp::Context(id.0),
-            // The link's block sits in the context entry after the buffer
-            // slots and the origin's in the one after that; a value's offset
-            // is its slot index within its block — the link step
-            // (`jit_cache`) renumbers the table into dense first-occurrence
-            // order before anything reaches here, and the two origin slots
-            // are the last two, declared by `collapse` after the relink.
-            // The block's base is a `Context` def made here on first use,
-            // ahead of this def so the schedule stays topological.
+            ExprNode::Buffer(id) => ScheduledOp::Table(id.0),
+            // Per-call arguments occupy fixed offsets regardless of table count.
             ExprNode::Uniform(u) => {
                 let (ctx_slot, offset) = match origin.iter().position(|&o| o == u) {
-                    Some(axis) => (buffers + 1, axis as u64),
-                    None => (buffers, u.0),
+                    Some(axis) => (1, axis as u64),
+                    None => (0, u.0),
                 };
                 let block = *blocks.entry(ctx_slot).or_insert_with(|| {
                     let base = ValueId(next_id);
@@ -459,7 +448,10 @@ pub(crate) fn arena_to_schedule(
                  point, so a survivor means this schedule was built without \
                  the lowering pipeline."
             ),
-            ExprNode::Nary(_, _) => panic!("Nary not supported in JIT arena compilation"),
+            ExprNode::Nary(op, _) => panic!(
+                "arena_to_schedule: {op:?} has four or more operands, and no op the JIT \
+                 emits takes that many"
+            ),
             // Its body was not reached (`mark_reachable`), and the arena's
             // variance for it is `CONST` already: the identity's.
             ExprNode::Reduce { fold, .. } if is_empty_fold(arena, expr_id) => {
@@ -571,8 +563,9 @@ mod tests {
         let named = pixelflow_ir::Kernel::x()
             .mul(&pixelflow_ir::Kernel::constant(3.0))
             .by_ref();
-        let (arena, root) = named.parts();
-        let _ = arena_to_schedule(arena, root, RAW_ORIGIN, None);
+        let mut arena = ExprArena::new();
+        let root = arena.splice_term(named.term());
+        let _ = arena_to_schedule(&arena, root, RAW_ORIGIN, None);
     }
 
     /// The uniform slots after the one a test below declares for a count, so
