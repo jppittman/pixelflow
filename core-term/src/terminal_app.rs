@@ -15,7 +15,7 @@ use actor_scheduler::{
 use pixelflow_core::{CellGridMetrics, CellGridShape, GridCell};
 use pixelflow_graphics::render::cell_grid::CellGridView;
 use pixelflow_graphics::render::scene::{Scene, constant_platform_scene};
-use pixelflow_runtime::display::messages::{FrameTarget, Generation};
+use pixelflow_runtime::display::{FrameHistory, messages::FrameTarget};
 
 /// Adapter to send PTY commands to TerminalApp actor.
 pub struct TerminalAppSender {
@@ -171,7 +171,7 @@ pub struct TerminalApp {
     density: f32,
     /// The actual render target in device pixels, separate from logical cell layout.
     frame_px: [u32; 2],
-    last_drawable: Generation,
+    last_drawable: FrameHistory<()>,
 }
 
 /// Persistent packed cell buffer reused across incremental frames via
@@ -438,7 +438,7 @@ impl TerminalApp {
             background: None,
             has_presented: false,
             frame_px: [0, 0],
-            last_drawable: Generation::NONE,
+            last_drawable: FrameHistory::default(),
             pressed_mouse_button: None,
             pty_actions: Vec::new(),
             clipboard_reads: VecDeque::new(),
@@ -503,10 +503,10 @@ impl TerminalApp {
     /// `None` means nothing has changed since the last frame and the engine
     /// should be answered with [`AppData::Skipped`] rather than a scene.
     pub fn build_scene(&mut self) -> Option<Scene> {
-        self.scene_for(self.last_drawable)
+        self.scene_for(None)
     }
 
-    fn scene_for(&mut self, generation: Generation) -> Option<Scene> {
+    fn scene_for(&mut self, target: Option<FrameTarget>) -> Option<Scene> {
         let (dbg_r, dbg_g, dbg_b, dbg_a) = self.config.colors.background.to_f32_rgba();
 
         // Get terminal snapshot
@@ -570,7 +570,7 @@ impl TerminalApp {
             atlas_width: atlas.width() as u32,
             atlas_height: atlas.height() as u32,
         };
-        if generation == self.last_drawable
+        if target.is_none_or(|t| self.last_drawable.matches(t, &()))
             && nothing_drawn_changed
             && self.scene.matches(shape(&self.atlas), metrics, border)
         {
@@ -660,7 +660,7 @@ impl TerminalApp {
         self.frame_px = extent;
         self.set_density(surface.scale);
         let data = self
-            .scene_for(target.generation)
+            .scene_for(Some(target))
             .map_or(AppData::Skipped, |scene| AppData::RenderFrame {
                 scene,
                 target,
@@ -669,10 +669,10 @@ impl TerminalApp {
     }
 
     fn deliver_frame(&mut self, data: AppData) {
-        let generation = match &data {
-            AppData::RenderFrame { target, .. } => Some(target.generation),
-            AppData::RenderSurface(_) => Some(self.last_drawable),
-            AppData::Skipped => None,
+        let rendered = !matches!(&data, AppData::Skipped);
+        let target = match &data {
+            AppData::RenderFrame { target, .. } => Some(*target),
+            AppData::RenderSurface(_) | AppData::Skipped => None,
         };
         match self
             .engine_tx
@@ -682,12 +682,19 @@ impl TerminalApp {
             // last frame", which must mean one that actually reached the
             // engine.
             Ok(()) => {
-                if let Some(generation) = generation {
+                if rendered {
                     self.has_presented = true;
-                    self.last_drawable = generation;
+                    match target {
+                        Some(t) => self.last_drawable.submitted(t, ()),
+                        None => self.last_drawable.invalidate(),
+                    }
                 }
             }
-            Err(e) => log::warn!("Failed to send frame to engine: {}", e),
+            Err(e) => {
+                // The snapshot may already have consumed the dirty rows.
+                self.last_drawable.invalidate();
+                log::warn!("Failed to send frame to engine: {}", e);
+            }
         }
     }
 }

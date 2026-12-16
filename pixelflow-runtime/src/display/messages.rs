@@ -78,7 +78,7 @@ impl Window {
 /// appears on hardware the author may not have. Carrying both is what lets the driver allocate
 /// the right buffer and the coordinator derive the point→pixel warp from the buffer it is
 /// handed, rather than from a scale factor tracked somewhere on the side.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Surface {
     pub id: WindowId,
     /// Logical width in points — what the app lays out in.
@@ -94,7 +94,7 @@ pub struct Surface {
 }
 
 /// Geometry and pool identity sampled together at the display tick.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FrameTarget {
     /// Logical layout, density and physical lattice.
     pub surface: Surface,

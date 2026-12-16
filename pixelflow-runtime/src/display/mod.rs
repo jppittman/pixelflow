@@ -11,7 +11,9 @@ pub mod window_keeper;
 
 pub mod driver;
 pub mod drivers;
+mod history;
 pub mod messages;
+pub use history::FrameHistory;
 
 pub use driver::DriverActor;
 pub use messages::DisplayEvent;
