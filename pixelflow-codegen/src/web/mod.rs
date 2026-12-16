@@ -324,6 +324,64 @@ mod tests {
 
     #[test]
     #[ignore = "requires Node.js with Wasm SIMD"]
+    fn shared_gather_runs_only_when_a_sibling_needs_it() {
+        use pixelflow_ir::{
+            OpKind as Op,
+            arena::{BufferDecl, BufferIdentity},
+        };
+        let mut a = ExprArena::new();
+        let table = a.declare_buffer(BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 16,
+            height: 1,
+        });
+        let x = a.push_var(0);
+        let zero = a.push_const(0.);
+        let four = a.push_const(4.);
+        let eight = a.push_const(8.);
+        let value = a.push_gather(table, x, zero);
+        for (lo, hi) in [(Op::Lt, Op::Ge), (Op::Lt, Op::Lt), (Op::Ge, Op::Lt)] {
+            let left = a.push_binary(lo, x, four);
+            let first = if lo == Op::Lt {
+                a.push_ternary(Op::If, left, value, zero)
+            } else {
+                a.push_ternary(Op::If, left, zero, value)
+            };
+            let right = a.push_binary(hi, x, eight);
+            let second = if hi == Op::Ge {
+                a.push_ternary(Op::If, right, value, zero)
+            } else {
+                a.push_ternary(Op::If, right, zero, value)
+            };
+            let root = a.push_binary(Op::Add, first, second);
+            let bytes = executable(&a, root, LatticeShape::new([4, 1])).unwrap();
+            run_simd(
+                &bytes,
+                r#"
+                const assert = require("node:assert/strict");
+                const memory = new WebAssembly.Memory({initial:1,maximum:1,shared:true});
+                const code = new WebAssembly.Module(require("node:fs").readFileSync(0));
+                const {collapse}=new WebAssembly.Instance(code,{env:{memory}}).exports;
+                const origin=new Float32Array(memory.buffer,0,2);
+                const dir=new Uint32Array(memory.buffer,8,1);
+                const data=new Float32Array(memory.buffer,64,16);
+                const out=new Float32Array(memory.buffer,512,4);
+                for(let i=0;i<16;i++)data[i]=i+1;
+                for(const x of [0,2,4,6,8]){
+                    origin[0]=x;
+                    dir[0]=x===4?memory.buffer.byteLength:64;
+                    collapse(0,4,8,0,512);
+                    assert.deepEqual([...out],[x,x+1,x+2,x+3].map(i=>i<4||i>=8?i+1:0));
+                }
+                dir[0]=memory.buffer.byteLength;
+                assert.throws(()=>collapse(0,4,8,0,512),WebAssembly.RuntimeError);
+            "#,
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Node.js with Wasm SIMD"]
     fn directory_preserves_pitch_origin_and_tail() {
         use pixelflow_ir::arena::{BufferDecl, BufferIdentity};
         let mut arena = ExprArena::new();
