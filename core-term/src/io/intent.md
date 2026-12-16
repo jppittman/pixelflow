@@ -12,6 +12,10 @@ scheduler can interrupt. It moves bytes and a window size; what they mean is
   and the child's fate (SIGHUP on drop, SIGWINCH on resize).
 - How the child starts: `posix_spawnp`, `POSIX_SPAWN_SETSID`, the slave opened
   as fd 0 to acquire the controlling terminal, default signal dispositions.
+- The order the slave side closes in: the child is spawned held (`HeldChild`)
+  and released only after the parent's slave fd is closed, so the child is
+  always the slave's last closer. On macOS the other order discards output
+  the master has not read.
 - The platform poll (`EventMonitor` over epoll or kqueue) and the `Event` /
   `EventFlags` names both answer to, so a poll loop is written once.
 - The wake protocol between the scheduler's fd-less doorbell and a blocked
@@ -40,6 +44,8 @@ scheduler can interrupt. It moves bytes and a window size; what they mean is
   `#[must_use]`; a clone has `child_pid: None`, so only the original signals.
 - `io/pty_tests.rs`: controlling terminal, default SIGPIPE, an `Err` for a
   missing command or unenterable directory, child ended on drop.
+- `pty.rs` tests: a child's output reaches the master however long the parent
+  takes to close its slave fd.
 - `waker.rs` tests: a wake unblocks an armed monitor; a disarmed wake writes
   no byte and fails the next `arm`.
 - `scripts/check-cfg-encapsulation.sh` (CI job `cfg-encapsulation`): the

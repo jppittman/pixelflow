@@ -72,6 +72,49 @@ pub struct NixPty {
     child_pid: Option<Pid>,
 }
 
+/// A spawned child that has not run yet, with the parent's slave fd still open.
+///
+/// The two must end in one order: **the parent's slave fd closes, then the
+/// child runs.** On macOS the last close of a PTY's slave side discards
+/// whatever the master has not read yet. A child that outlives the parent's
+/// slave fd is the last closer itself, at its own exit, and that close keeps
+/// its output for the master. A child that exits *before* the parent closes
+/// (a `printf` on a loaded machine does, between `posix_spawnp` returning and
+/// the parent's fd dropping) leaves the parent holding the last slave fd, and
+/// closing it throws the child's whole output away: the master then reads EOF
+/// and nothing else. Holding the child until the fd is closed removes the
+/// second ordering instead of racing it.
+struct HeldChild {
+    master_fd: OwnedFd,
+    slave_fd: OwnedFd,
+    pid: Pid,
+}
+
+impl HeldChild {
+    /// Closes the parent's slave fd, then lets the child run.
+    fn release(self) -> Result<NixPty> {
+        let Self {
+            master_fd,
+            slave_fd,
+            pid,
+        } = self;
+        drop(slave_fd);
+
+        if let Err(release_error) = super::spawn::release(pid) {
+            // A child that cannot be released would stay stopped forever.
+            let killed = kill(pid, Some(Signal::SIGKILL)).and_then(|()| waitpid(pid, None));
+            return Err(anyhow::anyhow!(
+                "Failed to release held PTY child {pid}: {release_error} (kill and reap: {killed:?})"
+            ));
+        }
+
+        Ok(NixPty {
+            master_fd: Arc::new(master_fd),
+            child_pid: Some(pid),
+        })
+    }
+}
+
 impl NixPty {
     fn set_pty_size_internal<Fd: AsFd>(fd: Fd, cols: u16, rows: u16) -> anyhow::Result<()> {
         use nix::pty::Winsize;
@@ -128,6 +171,13 @@ impl NixPty {
     /// # Returns
     /// * A new `NixPty` instance in the parent process.
     pub fn spawn_with_config(config: &PtyConfig) -> Result<Self> {
+        Self::spawn_held(config)?.release()
+    }
+
+    /// Opens the PTY and spawns the child on its slave side, **held**: the
+    /// child does not run until [`HeldChild::release`] has closed the parent's
+    /// slave fd. See [`HeldChild`] for what that ordering protects.
+    fn spawn_held(config: &PtyConfig) -> Result<HeldChild> {
         let pty_results = {
             #[cfg(test)]
             let _guard = OPENPTY_TEST_LOCK.lock().expect(
@@ -159,28 +209,28 @@ impl NixPty {
         Self::set_pty_size_internal(&slave_fd, config.initial_cols, config.initial_rows)
             .with_context(|| "Failed to set initial PTY size")?;
 
+        // Everything fallible on the parent's side happens before the spawn:
+        // past it there is a held child, and the only step left is releasing it.
+        Self::set_fd_nonblocking(&master_fd)
+            .with_context(|| "Parent: Failed to set master PTY to non-blocking")?;
+
         log::debug!(
             "Spawning command: {} with args {:?}",
             config.command_executable,
             config.args
         );
 
-        let child_pid = Self::posix_spawn_child(config, &slave_fd)?;
+        let pid = Self::posix_spawn_child(config, &slave_fd)?;
         log::debug!(
             "Parent: Spawned child with PID {}, PTY master FD {}",
-            child_pid,
+            pid,
             master_fd.as_raw_fd()
         );
 
-        Self::set_fd_nonblocking(&master_fd)
-            .with_context(|| "Parent: Failed to set master PTY to non-blocking")?;
-
-        // slave_fd is dropped here, closing the parent's handle to the slave PTY.
-        // The child has its own copies (0, 1, 2).
-
-        Ok(NixPty {
-            master_fd: Arc::new(master_fd),
-            child_pid: Some(child_pid),
+        Ok(HeldChild {
+            master_fd,
+            slave_fd,
+            pid,
         })
     }
 
@@ -278,8 +328,10 @@ impl NixPty {
             libc::posix_spawnattr_setsigmask(&mut attr, &empty_mask);
             libc::posix_spawnattr_setflags(
                 &mut attr,
-                (POSIX_SPAWN_SETSID | libc::POSIX_SPAWN_SETSIGDEF | libc::POSIX_SPAWN_SETSIGMASK)
-                    as libc::c_short,
+                (POSIX_SPAWN_SETSID
+                    | libc::POSIX_SPAWN_SETSIGDEF
+                    | libc::POSIX_SPAWN_SETSIGMASK
+                    | super::spawn::START_HELD) as libc::c_short,
             );
 
             let rc = libc::posix_spawnp(
@@ -531,5 +583,58 @@ impl PtyChannel for NixPty {
 
     fn child_pid(&self) -> Pid {
         self.child_pid.unwrap_or_else(|| Pid::from_raw(0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Long enough for `/bin/sh -c printf` to run to completion if it is
+    /// (wrongly) allowed to.
+    const CHILD_HEAD_START: Duration = Duration::from_millis(200);
+    const READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// Everything the master yields up to EOF.
+    fn read_to_eof(pty: &mut NixPty) -> Vec<u8> {
+        let mut output = Vec::new();
+        let mut buffer = [0u8; 1024];
+        let deadline = Instant::now() + READ_TIMEOUT;
+        loop {
+            match pty.read(&mut buffer) {
+                Ok(0) => return output,
+                Ok(len) => output.extend_from_slice(&buffer[..len]),
+                Err(e) if e.kind() == IoErrorKind::WouldBlock => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "no EOF from the PTY within {READ_TIMEOUT:?}; read so far: {:?}",
+                        String::from_utf8_lossy(&output)
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("PTY read failed: {e}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_childs_output_survives_a_parent_that_is_slow_to_close_its_slave_fd() {
+        let held = NixPty::spawn_held(&PtyConfig {
+            command_executable: "/bin/sh",
+            args: &["-c", "printf 'held-output'"],
+            initial_cols: 80,
+            initial_rows: 24,
+            working_directory: None,
+        })
+        .expect("spawn held child");
+
+        // The parent descheduled between the spawn and closing its slave fd:
+        // an unheld child would have printed and exited by now.
+        std::thread::sleep(CHILD_HEAD_START);
+
+        let mut pty = held.release().expect("release held child");
+        let output = read_to_eof(&mut pty);
+        assert_eq!(String::from_utf8_lossy(&output), "held-output");
     }
 }
