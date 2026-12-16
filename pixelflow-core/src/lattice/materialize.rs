@@ -147,6 +147,12 @@ pub struct Decisions {
 }
 
 impl Decisions {
+    /// Transfer the selected producers into a build-local scene image.
+    #[must_use]
+    pub fn into_recipes(self) -> Vec<(super::manifold::DiscreteParam, Kernel, [u32; 2])> {
+        self.recipes
+    }
+
     /// Link the selected producers and reserve their destinations without
     /// sampling. One cache can serve several specialized frame programs.
     #[must_use]
