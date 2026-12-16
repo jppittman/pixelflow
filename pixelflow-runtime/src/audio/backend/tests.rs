@@ -304,3 +304,64 @@ fn stale_image_cannot_play_the_wrong_field() {
     let _sound = other.bind(Kernel::constant(0.25), Duration::from_secs(1));
     let _target = other.with_image(image).prepare(8.try_into().unwrap());
 }
+
+#[test]
+fn overlay_restarts_locally_and_releases_mid_block_without_pausing_earlier_windows() {
+    let mut scene = AudioScene::default();
+    let earlier = scene.add(Kernel::x().periodic_x(1.), ..);
+    let overlay = scene.add_overlay(
+        Kernel::constant(0.125),
+        Duration::from_millis(375),
+        Kernel::x(),
+    );
+    let later = scene.add(Kernel::constant(0.0625), Duration::from_secs(2));
+    let mut target = scene.prepare(8.try_into().unwrap());
+    earlier.play().unwrap();
+    later.play().unwrap();
+    target.render(&mut [0.; 1]);
+    overlay.play().unwrap();
+    let mut first = [0.; 2];
+    target.render(&mut first);
+    assert_eq!(first, [0.1875, 0.21875]);
+    overlay.play().unwrap();
+    let mut next = [0.; 4];
+    target.render(&mut next);
+    assert_eq!(next, [0.1875, 0.25, 0.34375, 0.8125]);
+}
+
+#[test]
+fn exported_silent_overlays_compose_across_scratch_blocks() {
+    let mut scene = AudioScene::default();
+    let base = scene.add(Kernel::constant(0.5), Duration::from_secs(2));
+    let half = scene.add_overlay(
+        Kernel::constant(0.),
+        Duration::from_secs(1),
+        Kernel::constant(0.5),
+    );
+    let fade = scene.add_overlay(Kernel::constant(0.), Duration::from_secs(1), Kernel::x());
+    let image = scene.export().leak();
+    let mut target = scene.with_image(image).prepare(512.try_into().unwrap());
+    base.play().unwrap();
+    half.play().unwrap();
+    fade.play().unwrap();
+    let mut output = [0.; 513];
+    target.render(&mut output);
+    for (i, sample) in output[..512].iter().enumerate() {
+        assert_eq!(*sample, i as f32 / 2048.);
+    }
+    assert_eq!(output[512], 0.5);
+}
+
+#[test]
+#[should_panic(expected = "overlay gain outside")]
+fn invalid_overlay_gain_is_rejected_before_clipping() {
+    let mut scene = AudioScene::default();
+    let cue = scene.add_overlay(
+        Kernel::constant(0.),
+        Duration::from_secs(1),
+        Kernel::constant(1.1),
+    );
+    let mut target = scene.prepare(8.try_into().unwrap());
+    cue.play().unwrap();
+    target.render(&mut [0.; 1]);
+}
