@@ -750,12 +750,13 @@ fn shared_shading_respects_overlaps_mixed_batches_and_tail() {
 }
 
 #[test]
-fn linked_row_respects_nonzero_origins_and_partial_tails() {
-    use crate::IndexRange;
-    use alloc::boxed::Box;
-    let mut line = LinkedLine::<4>::with_context((), Box::new([2., 0.]), 1, |(), args, out| {
-        *out = core::array::from_fn(|i| (args[1] + i as f32) * args[0]);
-    });
+fn resident_row_respects_nonzero_origins_and_partial_tails() {
+    use crate::{IndexRange, Kernel, Manifold};
+    let line = Manifold::compile_regions(
+        &Kernel::x().mul(&Kernel::constant(2.)),
+        [4, 1],
+        [[1, 1], [2, 1]],
+    );
     let mut out = [-1.; 8];
     line.collapse_into(IndexRange::new(3, 0, 6, 1), &mut out[1..7]);
     assert_eq!(out, [-1., 6., 8., 10., 12., 14., 16., -1.]);

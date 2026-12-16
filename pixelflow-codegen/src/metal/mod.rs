@@ -1,12 +1,13 @@
 //! Opt-in, synchronous Metal tabulation of scalar kernels on macOS.
 //! The grid covers either single samples or complete vertical runs within tiles.
-use crate::{CompileError, backend::Backend, jit_cache::Schedule};
-use pixelflow_ir::{
-    ExprArena, ExprData, ExprId, Kernel, LatticeShape, Lit, Node, OpKind, SideTable,
+use crate::{
+    backend::Backend,
+    jit_cache::Schedule,
+    shader::{Dialect, Sort, sample},
 };
+use pixelflow_ir::{ExprArena, ExprId, Kernel, LatticeShape};
 use pixelflow_search::runtime::tiles::{PixelCost, TilePlan};
 use std::{
-    collections::HashMap,
     ffi::{CStr, CString, c_char, c_void},
     ptr::NonNull,
 };
@@ -420,9 +421,6 @@ impl Metal {
         shape: LatticeShape,
         grid: Grid,
     ) -> Result<Pipeline, Error> {
-        let (arena, root) =
-            pixelflow_ir::passes::legalize_front(arena, root).map_err(CompileError::Legalize)?;
-        let (arena, root) = pixelflow_ir::passes::legalize_back(&arena, root);
         let ty = self.sort.msl();
         let origin = match self.sampling {
             Sampling::Indices => "0.0f",
@@ -441,37 +439,30 @@ impl Metal {
         let mut code = format!(
             "#include <metal_stdlib>\nusing namespace metal;\nkernel void collapse({output}, device const float* u [[buffer(1)]], {tables}uint2 tid [[thread_position_in_grid]]) {{\n"
         );
-        let mut scope = HashMap::new();
         let rows = grid.rows();
         let threads = h / rows;
         code.push_str(&format!(
             "if(tid.x >= {w}u || tid.y >= {threads}u) return;\n"
         ));
-        match &grid {
-            Grid::Frame => code.push_str("const uint2 p=tid;\n"),
+        let axes: &[usize] = match &grid {
+            Grid::Frame => {
+                code.push_str("const uint2 p=tid;\n");
+                &[]
+            }
             Grid::Runs {
                 tile: [tw, th],
                 axes,
             } => {
                 code.push_str(&format!("const uint2 base=uint2(tid.x,tid.y*{rows}u);\nconst uint2 tile=base/uint2({tw}u,{th}u);\n"));
-                // Private quotient arguments come from the grid. User slots
-                // retain their original offsets in the device argument block.
-                for (position, n) in arena.dag().iter().enumerate() {
-                    if let ExprData::Uniform(slot) = *n {
-                        let i = usize::try_from(slot.0)?;
-                        let value = match axes.get(i) {
-                            Some(axis) => format!("float(tile[{axis}])"),
-                            None => format!("u[{}]", i - axes.len()),
-                        };
-                        scope.insert((position, Sort::Real), value);
-                    }
-                }
                 code.push_str(&format!("#pragma unroll\nfor(uint row=0;row<{rows}u;++row) {{\nconst uint2 p=base+uint2(0,row);\n"));
+                axes
             }
-        }
+        };
         code.push_str(&format!("const float2 xy=float2(p)+{origin};\n"));
-        let source = Source::new(&arena);
-        let result = source.expression(arena.at(root), self.sort, &mut scope, &mut code)?;
+        let shader = sample(arena, root, Msl { arena, axes }, self.sort)?;
+        code.push_str(&shader.body);
+        code.push('\n');
+        let result = shader.value;
         match self.destination {
             Destination::Plane => code.push_str(&format!("out[p.y*{w}u+p.x] = {result};\n}}")),
             Destination::Texture => code.push_str(&format!(
@@ -492,12 +483,6 @@ impl Metal {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-enum Sort {
-    Real,
-    Mask,
-    Word,
-}
 impl Sort {
     fn msl(self) -> &'static str {
         match self {
@@ -508,188 +493,42 @@ impl Sort {
     }
 }
 
-/// An arena and each node's position in it: the name a node's value is
-/// emitted under.
-struct Source<'a> {
+struct Msl<'a> {
     arena: &'a ExprArena,
-    position: SideTable<usize>,
+    axes: &'a [usize],
 }
 
-impl<'a> Source<'a> {
-    fn new(arena: &'a ExprArena) -> Self {
-        let mut position = arena.dag().side_table(0usize);
-        for (index, n) in arena.dag().iter().enumerate() {
-            position[n] = index;
-        }
-        Self { arena, position }
+impl Dialect for Msl<'_> {
+    const LET: &str = "const auto ";
+    const VAR: &str = "auto ";
+    const LOOP: &str = "while (true) {";
+    const ROUND: &str = "rint";
+    const RSQRT: &str = "rsqrt";
+    const TO_BITS: &str = "as_type<uint>";
+    const TO_REAL: &str = "as_type<float>";
+    fn trunc(value: String) -> String {
+        format!("uint(int({value}))")
     }
-
-    fn expression(
-        &self,
-        n: Node<'a, ExprData>,
-        want: Sort,
-        scope: &mut HashMap<(usize, Sort), String>,
-        code: &mut String,
-    ) -> Result<String, Error> {
-        let id = self.position[n];
-        let arena = self.arena;
-        if let Some(name) = scope.get(&(id, want)) {
-            return Ok(name.clone());
+    fn int_to_float(bits: String) -> String {
+        format!("float(as_type<int>({bits}))")
+    }
+    fn declare(line: usize, sort: Sort) -> String {
+        format!("{} v{line}{{}};", sort.msl())
+    }
+    fn select(no: String, yes: String, cond: String) -> String {
+        format!("({cond} ? {yes} : {no})")
+    }
+    fn uniform(&self, slot: usize) -> String {
+        // The tile quotient precedes user slots in a runs program.
+        match self.axes.get(slot) {
+            Some(axis) => format!("float(tile[{axis}])"),
+            None => format!("u[{}]", slot - self.axes.len()),
         }
-        use ExprData as D;
-        use OpKind as Op;
-        let name = format!("v{}_{}", id, want.msl());
-        let kids = n.kids();
-        let node = *n;
-        let actual = match (node, &*kids) {
-            (D::Const(Lit::Mask(_)), _)
-            | (D::Op(Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::Eq | Op::Ne), &[_, _]) => Sort::Mask,
-            (D::Op(Op::TruncToInt | Op::Bits), &[_])
-            | (D::Op(Op::Shl | Op::Shr | Op::IAdd), &[_, _]) => Sort::Word,
-            (D::Op(Op::BitAnd | Op::BitOr), &[_, _]) if want == Sort::Word => Sort::Word,
-            (D::Op(Op::BitAnd | Op::BitOr), &[_, _]) => Sort::Mask,
-            (D::Const(Lit::Real(_)), _) if want == Sort::Word => Sort::Word,
-            (D::Op(Op::If), &[_, _, _]) => want,
-            _ => Sort::Real,
-        };
-        if actual != want {
-            return Err(format!("Metal expected {want:?} at node {id}, got {node:?}").into());
-        }
-        let mut child = |i| self.expression(i, Sort::Real, scope, code);
-        let value = match (node, &*kids) {
-            (D::Var(0), _) => "xy.x".into(),
-            (D::Var(1), _) => "xy.y".into(),
-            (D::Var(i), _) => format!("float(i{i})"),
-            (D::Uniform(slot), _) => format!("u[{}]", slot.0),
-            (D::Const(Lit::Real(x)), _) if want == Sort::Word => format!("{}u", x.to_bits()),
-            (D::Const(Lit::Real(x)), _) => format!("as_type<float>({}u)", x.to_bits()),
-            (D::Const(Lit::Mask(m)), _) => m.to_string(),
-            (D::Op(Op::IntToFloat), &[a]) => format!(
-                "float(as_type<int>({}))",
-                self.expression(a, Sort::Word, scope, code)?
-            ),
-            (D::Op(Op::Float), &[a]) => format!(
-                "as_type<float>({})",
-                self.expression(a, Sort::Word, scope, code)?
-            ),
-            (D::Op(op), &[a]) => {
-                let x = child(a)?;
-                match op {
-                    Op::TruncToInt => format!("uint(int({x}))"),
-                    Op::Bits => format!("as_type<uint>({x})"),
-                    Op::Neg => format!("-{x}"),
-                    Op::Abs => format!("abs({x})"),
-                    Op::Recip => format!("(1.0f / ({x}))"),
-                    Op::Sqrt => format!("sqrt({x})"),
-                    Op::Rsqrt => format!("rsqrt({x})"),
-                    Op::Floor => format!("floor({x})"),
-                    Op::Round => format!("rint({x})"),
-                    Op::Ceil => format!("ceil({x})"),
-                    _ => return Err(format!("unsupported Metal unary {op:?}").into()),
-                }
-            }
-            (D::Op(Op::RawGather), &[buf, idx]) => {
-                let D::Buffer(slot) = *buf else {
-                    return Err("Metal gather requires a buffer".into());
-                };
-                let decl = &arena.buffers()[usize::from(slot.0)];
-                let last = u64::from(decl.width) * u64::from(decl.height) - 1;
-                format!("table{}[min(uint({}), {last}u)]", slot.0, child(idx)?)
-            }
-            (D::Op(op), &[a, b]) if want == Sort::Word => {
-                let x = self.expression(a, Sort::Word, scope, code)?;
-                let symbol = match op {
-                    Op::Shl => "<<",
-                    Op::Shr => ">>",
-                    Op::IAdd => "+",
-                    Op::BitOr => "|",
-                    Op::BitAnd => "&",
-                    _ => return Err(format!("unsupported Metal word op {op:?}").into()),
-                };
-                let y = if matches!(op, Op::Shl | Op::Shr) {
-                    let D::Const(Lit::Real(n)) = *b else {
-                        return Err("expected constant shift".into());
-                    };
-                    if !(0.0..32.0).contains(&n) || n.fract() != 0.0 {
-                        return Err("invalid shift".into());
-                    }
-                    format!("{}u", n as u32)
-                } else {
-                    self.expression(b, Sort::Word, scope, code)?
-                };
-                format!("{x} {symbol} {y}")
-            }
-            (D::Op(op @ (Op::BitAnd | Op::BitOr)), &[a, b]) => {
-                let x = self.expression(a, Sort::Mask, scope, code)?;
-                let y = self.expression(b, Sort::Mask, scope, code)?;
-                let symbol = if op == Op::BitAnd { "&&" } else { "||" };
-                format!("{x} {symbol} {y}")
-            }
-            (D::Op(op), &[a, b]) => {
-                let (x, y) = (child(a)?, child(b)?);
-                match op {
-                    Op::Min => format!("min({x},{y})"),
-                    Op::Max => format!("max({x},{y})"),
-                    _ => {
-                        let symbol = match op {
-                            Op::Add => "+",
-                            Op::Sub => "-",
-                            Op::Mul => "*",
-                            Op::Div => "/",
-                            Op::Lt => "<",
-                            Op::Gt => ">",
-                            Op::Le => "<=",
-                            Op::Ge => ">=",
-                            Op::Eq => "==",
-                            Op::Ne => "!=",
-                            _ => return Err(format!("unsupported Metal binary {op:?}").into()),
-                        };
-                        format!("{x} {symbol} {y}")
-                    }
-                }
-            }
-            (D::Op(Op::MulAdd), &[a, b, c]) => {
-                format!("fma({},{},{})", child(a)?, child(b)?, child(c)?)
-            }
-            (D::Op(Op::If), &[m, a, b]) => {
-                let mask = self.expression(m, Sort::Mask, scope, code)?;
-                let ty = want.msl();
-                code.push_str(&format!("{ty} {name};\nif ({mask}) {{\n"));
-                let yes = self.expression(a, want, &mut scope.clone(), code)?;
-                code.push_str(&format!("{name}={yes};\n}} else {{\n"));
-                let no = self.expression(b, want, &mut scope.clone(), code)?;
-                code.push_str(&format!("{name}={no};\n}}\n"));
-                scope.insert((id, want), name.clone());
-                return Ok(name);
-            }
-            (D::Reduce(header), &[body, ref values @ ..])
-                if header.fold().combine_op() == Op::Add
-                    && matches!(
-                        header.attach(values.iter().copied()),
-                        (pixelflow_ir::Bound::Lit(_), pixelflow_ir::Bound::Lit(_))
-                    ) =>
-            {
-                let fold = header.fold();
-                let (pixelflow_ir::Bound::Lit(lo), pixelflow_ir::Bound::Lit(hi)) =
-                    header.attach(values.iter().copied())
-                else {
-                    unreachable!("the guard matched literal bounds")
-                };
-                let stride = n.known_range().expect("literal range").stride();
-                let i = fold.binder().var();
-                code.push_str(&format!(
-                    "float {name}=0.0f;\nfor(uint i{i}={lo}u;i{i}<{hi}u;i{i}+={stride}u) {{\n"
-                ));
-                let term = self.expression(body, Sort::Real, &mut HashMap::new(), code)?;
-                code.push_str(&format!("{name}+={term};\n}}\n"));
-                scope.insert((id, want), name.clone());
-                return Ok(name);
-            }
-            _ => return Err(format!("unsupported Metal expression {node:?}").into()),
-        };
-        code.push_str(&format!("const auto {name}={value};\n"));
-        scope.insert((id, want), name.clone());
-        Ok(name)
+    }
+    fn gather(&self, slot: usize, index: String) -> String {
+        let decl = &self.arena.buffers()[slot];
+        let last = u64::from(decl.width) * u64::from(decl.height) - 1;
+        format!("table{slot}[min(uint({index}),{last}u)]")
     }
 }
 

@@ -40,6 +40,8 @@
 extern crate std;
 
 mod cache;
+pub mod image;
+mod term;
 use super::EXACT_F32_INDEX;
 use super::uniform::Link;
 pub use super::uniform::{ArityMismatch, UniformBlock, UnknownUniform};
@@ -332,14 +334,31 @@ impl Manifold {
         extent: [u32; 2],
         regions: impl IntoIterator<Item = [u32; 2]>,
     ) -> Self {
-        let mut program = Self::compile(kernel, extent);
-        let codes =
-            Arc::get_mut(&mut program.codes).expect("fresh program has unique code storage");
-        for shape in regions {
-            assert!(!shape.contains(&0), "empty resident region");
-            codes.with(LatticeShape::new(shape), |_| ());
-        }
+        Self::regions_with(kernel, extent, regions, jit_cache::compile)
+    }
+
+    fn regions_with(
+        kernel: &Kernel,
+        extent: [u32; 2],
+        regions: impl IntoIterator<Item = [u32; 2]>,
+        compile: RegionCompiler,
+    ) -> Self {
+        assert!(!extent.contains(&0), "empty resident extent");
+        let shape = LatticeShape::new(extent);
+        let linked = compile(kernel, shape).expect("compile region");
+        let mut program = Self::from_link(kernel, shape, linked, None);
+        let codes = Arc::get_mut(&mut program.codes).expect("fresh region program");
         codes.make_resident();
+        for size in regions {
+            assert!(!size.contains(&0), "empty resident region");
+            let shape = LatticeShape::new(size);
+            if codes.resident.iter().any(|(s, _)| *s == shape) {
+                continue;
+            }
+            let entry = compile(kernel, shape).expect("compile edge region");
+            codes.check_link(&entry);
+            codes.resident.push((shape, entry.kernel));
+        }
         program
     }
 
@@ -362,13 +381,25 @@ impl Manifold {
     /// Panics on an empty extent, zero band height or compilation failure.
     #[must_use]
     pub fn compile_pixel_bands(kernel: &Kernel, extent: [u32; 2], rows: u32) -> Self {
-        let [width, height] = extent;
         assert!(
-            width > 0 && height > 0 && rows > 0,
+            !extent.contains(&0) && rows > 0,
             "empty pixel band schedule"
         );
         let linked = jit_cache::plan_pixels(kernel, LatticeShape::new(extent))
             .expect("plan CPU pixel traversal");
+        Self::pixel_bands(kernel, extent, rows, linked, |shape| {
+            jit_cache::compile(kernel, shape).expect("compile pixel band")
+        })
+    }
+
+    fn pixel_bands(
+        kernel: &Kernel,
+        extent: [u32; 2],
+        rows: u32,
+        linked: jit_cache::Linked<Option<Arc<PixelTile>>>,
+        compile: impl Fn(LatticeShape) -> jit_cache::Linked,
+    ) -> Self {
+        let [width, height] = extent;
         let band = linked.kernel.as_ref().map_or(rows, |tile| {
             assert!(
                 (width as usize).is_multiple_of(tile.extent[0]),
@@ -382,9 +413,11 @@ impl Manifold {
         let codes = Arc::get_mut(&mut program.codes).expect("fresh pixel program");
         codes.band_rows = band as usize;
         for region in full.into_iter().chain(tail) {
-            codes.with(LatticeShape::new(region), |_| ());
+            let shape = LatticeShape::new(region);
+            let entry = compile(shape);
+            codes.check_link(&entry);
+            codes.resident.push((shape, entry.kernel));
         }
-        codes.make_resident();
         program
     }
 
@@ -588,7 +621,17 @@ struct Codes {
     compiled: RwLock<Vec<(LatticeShape, Arc<CompiledKernel>)>>,
 }
 
+type RegionCompiler =
+    fn(&Kernel, LatticeShape) -> Result<jit_cache::Linked, pixelflow_codegen::CompileError>;
+
 impl Codes {
+    fn check_link(&self, linked: &jit_cache::Linked) {
+        assert!(
+            linked.buffers[..] == self.slots[..] && linked.uniforms[..] == self.link.decls[..],
+            "Manifold: a kernel's link changed with the shape it was compiled at"
+        );
+    }
+
     fn make_resident(&mut self) {
         self.resident =
             core::mem::take(self.compiled.get_mut().expect("fresh shape cache poisoned"));
@@ -608,10 +651,7 @@ impl Codes {
         }
         let linked = pixelflow_codegen::jit_cache::compile(&self.kernel, shape)
             .expect("Manifold: kernel failed to compile at a band's shape");
-        assert!(
-            linked.buffers[..] == self.slots[..] && linked.uniforms[..] == self.link.decls[..],
-            "Manifold: a kernel's link changed with the shape it was compiled at"
-        );
+        self.check_link(&linked);
         let mut table = self
             .compiled
             .write()
@@ -626,6 +666,12 @@ impl Codes {
 }
 
 impl Manifold {
+    /// Code for the shapes prepared up front. A second agent can link these
+    /// entries before it takes ownership of a real-time device.
+    pub fn resident_entries(&self) -> impl Iterator<Item = &CompiledKernel> {
+        self.codes.resident.iter().map(|(_, code)| code.as_ref())
+    }
+
     /// Height of a complete pixel band for the worker scheduler.
     #[must_use]
     pub fn preferred_band_rows(&self) -> usize {
@@ -823,21 +869,79 @@ impl Manifold {
 }
 
 impl crate::Lattice {
+    /// Extract one continuous field for a family of index regions. The
+    /// sampling clock and captured data are supplied when linking the image.
+    pub fn export_x(field: &Kernel, width: u32, out: &mut Vec<u8>) {
+        let cycle = field.x_cycle();
+        let body = cycle.as_ref().map_or(field, |(_, b)| b);
+        let slots = &body.link_signature().expanded;
+        term::word(out, slots.key.len());
+        out.extend_from_slice(&slots.key);
+        let extracted =
+            pixelflow_search::runtime::optimize_runtime(body.term(), LatticeShape::new([width, 1]))
+                .expect("extract continuous field");
+        let (arena, root) = extracted.as_ref();
+        let (arena, root) = arena.relink(*root, &slots.buffers, &slots.uniforms);
+        term::write(out, &arena, root);
+    }
+
+    /// Bind an optional build image and specialize every resident region
+    /// for this clock. A mismatched image is a build error.
+    pub fn compile_x(
+        field: &Kernel,
+        rate: core::num::NonZeroU32,
+        width: u32,
+        regions: impl IntoIterator<Item = [u32; 2]>,
+        image: Option<&mut &[u8]>,
+    ) -> (Manifold, Option<usize>) {
+        let compile: RegionCompiler = if image.is_some() {
+            jit_cache::compile_extracted
+        } else {
+            jit_cache::compile
+        };
+        let (sampled, period) = Self::sample_with(field, rate, compile, image);
+        (
+            Manifold::regions_with(&sampled, [width, 1], regions, compile),
+            period,
+        )
+    }
+
     /// Sample a line at its exact period when available.
     #[must_use]
     pub fn sample_x(field: &Kernel, rate: core::num::NonZeroU32) -> (Kernel, Option<usize>) {
+        Self::sample_with(field, rate, jit_cache::compile, None)
+    }
+
+    fn sample_with(
+        field: &Kernel,
+        rate: core::num::NonZeroU32,
+        compile: RegionCompiler,
+        image: Option<&mut &[u8]>,
+    ) -> (Kernel, Option<usize>) {
         const TABLE_BYTES: usize = 4 * 1024 * 1024;
-        let cycle = field
-            .x_cycle()
-            .and_then(|(p, body)| Self::cycle_len(p, rate).map(|n| (body, n)));
-        let (body, period) = match &cycle {
-            Some((body, n)) => (body, Some(*n)),
-            None => (field, None),
+        let cycle = field.x_cycle();
+        let period = cycle.as_ref().and_then(|(p, _)| Self::cycle_len(*p, rate));
+        let body = cycle.as_ref().map_or(field, |(_, b)| b);
+        // Keep the proof from the source even when extraction folds away X.
+        let restored;
+        let body = if let Some(input) = image {
+            let linked = term::bind(body, input);
+            restored = match (&cycle, period) {
+                (Some((p, _)), None) => linked.periodic_x(*p),
+                _ => linked,
+            };
+            &restored
+        } else if period.is_some() {
+            body
+        } else {
+            field
         };
         let x = Kernel::x().mul(&Kernel::constant(1. / rate.get() as f32));
         let sampled = body.at(x, Kernel::constant(0.));
         if let Some(n) = period.filter(|&n| n <= TABLE_BYTES / size_of::<f32>()) {
-            return (Self::index(n).bake(&sampled).kernel(), period);
+            let lattice = Self::index(n);
+            let program = Manifold::regions_with(&sampled, lattice.extent, [], compile);
+            return (lattice.collapse(&program).kernel(), period);
         }
         (sampled, period)
     }
