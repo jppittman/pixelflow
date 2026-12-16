@@ -4,8 +4,8 @@
 use crate::error::CompileError;
 use crate::pass::Pass;
 use crate::program::{
-    BinaryOp, CompareOp, Def, Flow, IfArm, Item, Looping, ScheduledOp, Scope, ScopedSchedule,
-    ValueId, lane_pattern, legal,
+    BinaryOp, CompareOp, Def, Flow, Guard, IfArm, Item, Looping, ScheduledOp, Scope,
+    ScopedSchedule, ValueId, lane_pattern, legal,
 };
 use crate::program::{ShiftOp, UnaryOp};
 use alloc::collections::BTreeMap;
@@ -246,6 +246,53 @@ impl<B: Selection> Selector<'_, B> {
         Ok(result)
     }
 
+    fn guard(
+        &mut self,
+        guard: &Guard,
+        component: Option<&Frame<B>>,
+    ) -> Result<(B::Lane, IfArm), CompileError> {
+        let lookup = |selector: &Self, id| {
+            component
+                .and_then(|f| f.lanes.get(&id).copied())
+                .unwrap_or_else(|| selector.lookup(id))
+        };
+        let paths = match guard {
+            Guard::Edge(mask, arm) => return Ok((lookup(self, *mask), *arm)),
+            Guard::Any(paths) => paths,
+        };
+        let mut masks = [None, None];
+        for (&id, &arm) in paths.iter() {
+            let entry = &mut masks[usize::from(arm == IfArm::False)];
+            let value = lookup(self, id);
+            let op = if arm == IfArm::True {
+                BinaryOp::BitOr
+            } else {
+                BinaryOp::BitAnd
+            };
+            *entry = Some(match *entry {
+                None => value,
+                Some(previous) => self.lane(LaneOp::Binary(op, previous, value))?,
+            });
+        }
+        // A | !B is true outside B, and A inside it.
+        Ok(match masks {
+            [Some(a), None] => (a, IfArm::True),
+            [None, Some(b)] => (b, IfArm::False),
+            [Some(a), Some(b)] => {
+                let ones = self.constant(f32::from_bits(u32::MAX))?;
+                (
+                    self.lane(LaneOp::Blend {
+                        cond: b,
+                        if_true: a,
+                        if_false: ones,
+                    })?,
+                    IfArm::True,
+                )
+            }
+            [None, None] => unreachable!("empty demand union"),
+        })
+    }
+
     fn items(
         &mut self,
         scope: Scope,
@@ -269,8 +316,12 @@ impl<B: Selection> Selector<'_, B> {
                 Item::Def(at) => self.definition(scope, &schedule[at])?,
                 Item::Arm(arm) => {
                     let arm = &flow.arms[arm];
-                    let cond = self.lookup(arm.mask);
-                    let past = self.b.open_arm(scope, cond, arm.arm);
+                    if !arm.needs_guard(schedule) {
+                        open.push((arm.items.iter(), None));
+                        continue;
+                    }
+                    let (cond, polarity) = self.guard(&arm.guard, None)?;
+                    let past = self.b.open_arm(scope, cond, polarity);
                     open.push((arm.items.iter(), Some(past)));
                 }
             }
@@ -357,17 +408,18 @@ impl<B: Selection> Selector<'_, B> {
             match item {
                 Item::Arm(k) => {
                     let arm = &fold.analysis.arms[k];
+                    if !arm.needs_guard(&fold.schedule) {
+                        let inherited = parents.clone();
+                        open.push((arm.items.iter(), None, inherited));
+                        continue;
+                    }
                     // Intersect each component's path before joining them.
                     // Different batches may satisfy disjoint parts of a path.
                     let mut active = Vec::with_capacity(batches.len());
                     let mut mask = None;
                     for (i, (_, values)) in batches.iter().enumerate() {
-                        let cond = values
-                            .lanes
-                            .get(&arm.mask)
-                            .copied()
-                            .unwrap_or_else(|| self.lookup(arm.mask));
-                        let next = match (arm.arm, parents.get(i).copied()) {
+                        let (cond, polarity) = self.guard(&arm.guard, Some(values))?;
+                        let next = match (polarity, parents.get(i).copied()) {
                             (IfArm::True, None) => cond,
                             (IfArm::True, Some(parent)) => {
                                 self.binary(BinaryOp::BitAnd, parent, cond)?

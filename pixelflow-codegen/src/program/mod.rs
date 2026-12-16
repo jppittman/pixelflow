@@ -7,6 +7,7 @@
 //! produces and what allocation and emission consume, which is why it lives
 //! under neither. The stages that build it are [`Nest`], [`Own`] and [`Layout`].
 
+mod demand;
 mod lattice;
 mod layout;
 mod lower;
@@ -255,6 +256,12 @@ macro_rules! legal_ops {
             pub(crate) const ALL: &'static [Self] = &[$(Self::$op),+];
         }
 
+        impl From<$name> for OpKind {
+            fn from(op: $name) -> Self {
+                match op { $($name::$op => Self::$op,)+ }
+            }
+        }
+
         impl Legal for $name {
             fn of(kind: OpKind) -> Option<Self> {
                 match kind {
@@ -485,14 +492,17 @@ pub(crate) enum Item {
     Arm(usize),
 }
 
-/// An arm of an `If` that owns work of its own: skipped when no lane of the
-/// mask selects it.
+/// A single select edge or the demand shared by sibling edges.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Guard {
+    Edge(ValueId, IfArm),
+    Any(demand::Paths),
+}
+
+/// A block that can be skipped when no lane needs its definitions.
 #[derive(Debug)]
 pub(crate) struct ArmBlock {
-    /// Which arm of its `If`.
-    pub(super) arm: IfArm,
-    /// The `If`'s mask, bound before the block begins.
-    pub(super) mask: ValueId,
+    pub(super) guard: Guard,
     /// What the arm runs.
     pub(super) items: Vec<Item>,
 }
