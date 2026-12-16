@@ -31,6 +31,7 @@ A live document is one that still decides something. Its status is one of the te
 - [`language/2026-10-15-kernels-evaluate-kernels.md`](language/2026-10-15-kernels-evaluate-kernels.md) — `Accepted`. the binding rulings: If has one shape, kernels evaluate kernels, the schedule is per backend; everything is a kernel
 - [`language/2026-10-17-the-arena-is-typed.md`](language/2026-10-17-the-arena-is-typed.md) — `Proposed`. Implements §2's types in the IR: a signature per op, a type column and typed handles on the arena, typed constants, explicit reinterpretation; deletes the mask and bitwise-domain conventions. Six CLs, byte-identical but the fold binder's.
 - [`language/2026-10-20-a-bound-is-a-value.md`](language/2026-10-20-a-bound-is-a-value.md) — `Plan of record`. A fold's bounds are values placed by their variance, never a function of a coordinate; an index is a discrete kernel's application; a font at a tile extent is one program. Reverses the 2026-10-09 one-program-per-piece-count ruling and CLAUDE.md's recompile-per-count rule.
+- [Product types in the kernel language](language/2026-12-15-product-types.md) — `Proposed`. How a kernel can return a record, how projection determines the work, and what changes through collapse.
 
 ### The compiler and the search
 
@@ -57,8 +58,9 @@ A live document is one that still decides something. Its status is one of the te
 
 ### Graphics
 
-*glyphs and the frame.*
+*glyphs, materials and the frame.*
 
+- [Every material has an origin](graphics/2026-12-15-every-material-has-an-origin.md) — `Proposed`. What to preserve from `Surface` and `PathJet` if we revisit `Manifold<T>`.
 - [`graphics/2026-09-09-a-glyph-is-a-circle.md`](graphics/2026-09-09-a-glyph-is-a-circle.md) — `Superseded`. Glyph-as-two-folds denotation; partly superseded by 2026-10-15 kernels ruling; §B hoist is still referenced from the CPU-backend work (JP-16).
 - [`graphics/2026-09-09-glyph-as-a-fold-execution.md`](graphics/2026-09-09-glyph-as-a-fold-execution.md) — `Plan of record`. Staged plan to make a glyph one reduce-fold over a piece table; S0/S1 landed, S3 done, S2 cells-deletion is tracked in Linear.
 

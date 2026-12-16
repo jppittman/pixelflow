@@ -68,9 +68,97 @@ fn main() {
 ```
 
 `HALF_WIDTH` is a program constant. The initial center is a uniform default.
-For scalar entries, each `f32` parameter takes one slot and a record takes
+For scalar and record entries, each `f32` parameter takes one slot and a record takes
 one slot per field. The closure form uses `block.set_declared([...])` for
 positional binding. See [binding tests](tests/binding_times.rs).
+
+## Compose entries inside one block
+
+An entry can call another entry in the same `kernel!` block. The inner
+call binds its arguments to fields in the caller. Only the outer signature
+declares host uniforms. A later `.at` remaps the complete result, including
+any coordinate dependence of those arguments. Each entry can still be
+called from Rust on its own. Calls are acyclic. A count argument must be
+known or an unchanged count parameter, just like a fold bound.
+
+Library fields can implement `at(&self, x: &Kernel, y: &Kernel) -> Self`
+alongside `select`. The macro supplies the coordinate expressions and any
+captured tables. The library moves the entire value, including its masks.
+See [the captured-table test](tests/library_field.rs).
+
+## Place a record, choose it, then request one field or the whole table
+
+A helper can build and return a record of `f32` fields. Here each slider
+runs from −1 to 1 in its own coordinates. The upper slider runs backwards.
+The two distances decide which volume to return.
+
+```rust
+use pixelflow_compiler::kernel;
+use pixelflow_core::{Kernel, Lattice};
+
+kernel! {
+    pub struct Contact { pub distance: f32, pub volume: f32 }
+
+    fn track_at(x: f32, y: f32) -> Contact {
+        let u = x.clamp(-1.0, 1.0);
+        let dx = x - u;
+        Contact {
+            distance: (dx * dx + y * y).sqrt(),
+            volume: (u + 1.0) * 0.5,
+        }
+    }
+
+    fn nearer(a: Contact, b: Contact) -> Contact {
+        (a.distance <= b.distance).select(a, b)
+    }
+
+    pub fn slider() -> Contact { track_at(X, Y) }
+
+    pub fn requested_volume() -> f32 {
+        let track = slider();
+        let upper = track.at(2.0 - X, Y - 1.0);
+        let lower = track.at(X - 2.0, Y - 3.0);
+        nearer(upper, lower).volume
+    }
+}
+
+fn main() {
+    let line = Lattice::index(5);
+    let track = slider().at(Kernel::constant(2.).sub(&Kernel::x()), 0.);
+    let volume = line.bake(&track.project(Contact::VOLUME));
+    assert_eq!(volume.buffer(), &[1., 1., 0.5, 0., 0.]);
+
+    let program = line.compile(&track);
+    let table = line.collapse(&program);
+    assert_eq!(table.project(Contact::DISTANCE).buffer(), &[1., 0., 0., 0., 1.]);
+    let again = line.bake(&table.kernel());
+    assert_eq!(again.project(Contact::VOLUME).buffer(), volume.buffer());
+
+    let grid = Lattice::frame(5, 5);
+    let volumes = grid.bake(&requested_volume());
+    // At Y = 2 the tracks tie. The upper one wins.
+    assert_eq!(&volumes.buffer()[10..15], &[1., 1., 0.5, 0., 0.]);
+}
+```
+
+`.at` substitutes the same coordinates into every field. `if` and `.select`
+choose two records of the same type with one mask. A public entry returning
+`Contact` gives the host a `RecordKernel<Contact>`. The macro also generates
+typed selectors from the uppercase field names. Projecting before compilation
+gives a `Kernel` and drops the other fields' work. Projecting a `RecordTable`
+shares the selected `DiscreteManifold`'s storage.
+
+Whole records currently use the CPU. `line.bake(&track)` compiles and collapses
+one scalar program per distinct root. A `RecordManifold` accepts one uniform
+block and one set of discrete inputs for all its programs. Shared comparisons
+are named after placement so the optimizer sees the same test for every
+field. A shared test that reads an enclosing fold index or sits under a
+symbolic derivative cannot be split. Single-field projections still work.
+The [slider tests](tests/slider.rs) cover both macros and rebinding.
+For input, `a_pointer_batch_samples_the_placed_slider_without_a_frame`
+uses a lattice with one index per pointer. It supplies the coordinates via
+`DiscreteParam`, moves the track with a uniform, and reuses the program.
+Projecting volume alone drops the dependency on pointer heights.
 
 ## Pass fields and fold over samples
 
