@@ -106,9 +106,7 @@
 pub mod atlas;
 pub mod cache;
 pub mod loader;
-pub mod loop_blinn;
-mod monotone;
-pub mod outline;
+pub use crate::vector::{loop_blinn, outline};
 pub mod text;
 pub mod ttf;
 

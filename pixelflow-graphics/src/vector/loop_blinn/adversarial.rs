@@ -64,7 +64,7 @@ use std::sync::Arc;
 
 use super::*;
 use pixelflow_core::{DiscreteArgument, DiscreteParam};
-use pixelflow_core::{FastMathGuard, PlaneRegion, Uniform, UniformBlock};
+use pixelflow_core::{FastMathGuard, Manifold, PlaneRegion, Uniform, UniformBlock};
 use pixelflow_ir::{ExprArena, ExprId, ExprNode, LatticeShape, OpKind};
 use pixelflow_search::runtime::optimize_runtime;
 

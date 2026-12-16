@@ -303,3 +303,24 @@ const SELECTED_PROGRAM_DIGESTS: [(usize, u32, u64); 6] = [
     (40, 2, 0x9ca1_2333_84ce_9993),
     (40, 16, 0xfbfb_17b4_d5ac_9b13),
 ];
+
+#[test]
+fn bands_match_an_unbroken_tile_across_clipped_and_reflected_curves() {
+    use crate::vector::Affine;
+    let font = Font::parse(FONT_DATA).unwrap();
+    let mut full = PathPrograms::new([33, 29]);
+    let mut bands = PathPrograms::new([33, 8]);
+    for ch in [' ', 'B', 'g', 'O'] {
+        let path = outline(&font, ch, 32).transformed(Affine([-1.2, 0.35, 0.2, 1.05, 16., -4.]));
+        let reference = full.draw(&PathRows::of(&path)).into_buffer();
+        let mut tiled = vec![0.; reference.len()];
+        bands.visit_coverage(&path, 29, |x, y, a| {
+            assert!((0.0..=1.).contains(&a) && a > 0.);
+            assert_eq!(tiled[y * 33 + x], 0.);
+            tiled[y * 33 + x] = a;
+        });
+        for (i, (&v, r)) in tiled.iter().zip(reference).enumerate() {
+            assert!((v - r).abs() < 0.0001, "{ch} pixel {i}: {v} vs {r}");
+        }
+    }
+}

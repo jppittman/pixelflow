@@ -432,6 +432,16 @@ qualification with a durable reference and refresh the verification commit.
 Keep measurements with their [evidence](results/) and link the result from
 the decision it informs.
 
+## Vector artwork and text
+
+[Vector coverage](../pixelflow-graphics/src/vector/intent.md) accepts oriented
+quadratic contours. Fonts supply TrueType outlines. The [wardrobe](../pixelflow-graphics/examples/vesper_wardrobe.rs)
+supplies path layers and composes gradients in local coordinates. Both use
+[continuous colors](../pixelflow-graphics/src/colors.rs) before packing.
+[Space](../pixelflow-graphics/src/space.rs) maps pivots forward and samples
+fields through the inverse. The example shows outfit composition at rest.
+Animation and the game remain separate.
+
 ## Automatic materialization in repeated scenes
 
 At scene compilation the final packed field has a known pixel-center grid.
