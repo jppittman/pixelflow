@@ -14,7 +14,9 @@ fn metal_matches_cpu_at_each_point_after_rebinding() {
         .and(&x.lt(&Kernel::constant(26.)))
         .select(slope.add(&offset.kernel()), &y);
     let sum = Kernel::sum_over(97, |i| x.add(i).min(&y));
-    for kernel in [field, sum] {
+    let minimum = Kernel::min_over(17, |i| x.sub(i).abs());
+    let inside = Kernel::any_over(9, |i| x.lt(i)).select(&x, &y);
+    for kernel in [field, sum, minimum, inside] {
         let cpu = jit_cache::compile(&kernel, shape).unwrap();
         let mut gpu = Program::compile(&kernel, shape).unwrap();
         let mut address = None;
