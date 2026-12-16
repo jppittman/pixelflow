@@ -6,6 +6,7 @@ rust-version.workspace = true
 
 [lib]
 path="src/mod.rs"
+bench = false
 
 [lints]
 workspace = true
