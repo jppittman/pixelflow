@@ -14,10 +14,10 @@ Rust mixer at device rate. [Foldlight](examples/foldlight/web/README.md)
 exercises both renderers and separate music and effect windows.
 
 ## Owns
-- Audio output. `AudioScene` binds sounds and creates independent `AudioWindow` ports.
-  It can also reserve a pool for driver-managed window creation and destruction.
+- `AudioScene` binds sounds and creates or pools independent `AudioWindow` ports.
   The device clock maps each field's time domain to a half-open sample range.
-  `AudioTarget` samples the latest presentation on each window at the device rate.
+  `AudioTarget` samples each window's latest presentation at the device rate.
+  A cue owns a window. An overlay scales the mix of earlier windows, then adds its cue.
   With `audio`, `EngineTroupe::play_with_audio` owns the CPAL stream.
 - The windowing platform: `PlatformOps` behind `PlatformActor`, `ActivePlatform`,
   the event loop, and the OS's pixel format (`PlatformPixel`). The driver is the
