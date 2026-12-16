@@ -183,8 +183,7 @@ pub fn run_anytime_curve(
     // construction and the budget is keyed on exactly what was inserted.
     let mut egraph = optimizer.egraph();
     let root_class = crate::egraph::insert(
-        arena,
-        root,
+        arena.term(root),
         &mut egraph,
         crate::egraph::Vocabulary::Templates,
     )

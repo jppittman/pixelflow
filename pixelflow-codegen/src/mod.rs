@@ -19,6 +19,8 @@ mod error;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub mod emit;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod guards;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub mod isa;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub mod jit_cache;
@@ -26,8 +28,6 @@ pub mod jit_cache;
 pub use isa::jit_vector_bytes;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub use pipeline::legalize;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub use pipeline::legalize_term;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub mod metal;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]

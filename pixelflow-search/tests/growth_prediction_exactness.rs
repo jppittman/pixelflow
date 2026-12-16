@@ -134,7 +134,7 @@ fn predicted_growth_matches_measured_growth_on_real_shaders() {
         let mut eg = optimizer.egraph();
         eg.enable_growth_telemetry();
         let root_class =
-            insert(&arena, root, &mut eg, Vocabulary::Templates).expect("insert into e-graph");
+            insert(arena.term(root), &mut eg, Vocabulary::Templates).expect("insert into e-graph");
         let out = optimizer.run(&mut eg, root_class);
 
         let growth = eg

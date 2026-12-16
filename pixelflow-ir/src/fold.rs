@@ -182,7 +182,7 @@ impl<R> Chain<R> {
 /// literal for it would replace every `X` in the body and produce plausible,
 /// wrong pixels.
 ///
-/// [`Var`]: crate::arena::ExprNode::Var
+/// [`Var`]: crate::expr::ExprData::Var
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Binder(u8);
 
@@ -197,7 +197,7 @@ impl Binder {
         ((slot as usize) < Self::COUNT).then_some(Self(slot))
     }
 
-    /// The binder a [`Var`](crate::arena::ExprNode::Var) index names, or
+    /// The binder a [`Var`](crate::expr::ExprData::Var) index names, or
     /// `None` if that index is a lattice coordinate, a retired axis, a
     /// [`Placeholder`] (a fold index before its fold is closed), or past the
     /// index space.
@@ -282,17 +282,16 @@ const _: () = assert!(Placeholder::COUNT >= Binder::COUNT);
 /// a child term.
 ///
 /// One type for every representation that holds a fold, parametrized by how
-/// that representation names a child: `ExprId` in [`ExprNode`], `R` in
-/// [`Shape`], `EClassId` in the e-graph, `ValueId` in the schedule, a rule
-/// plan's `HeadRef` — and `()` in a stored [`FoldHeader`], where a value
-/// bound's child is the node's next edge after the body rather than a field.
+/// that representation names a child: `ExprId` in an arena's push,
+/// [`Node`](crate::dag::Node) in a reader, `EClassId` in the e-graph,
+/// `ValueId` in the schedule, a rule plan's `HeadRef` — and `()` in a stored
+/// [`FoldHeader`], where a value bound's child is the node's next edge after
+/// the body rather than a field.
 ///
 /// A known bound is node data, as a shift's count is: no `Const` is interned
 /// for it, so no literal elsewhere in the kernel can share its id or its
 /// class (docs/language/2026-10-20-a-bound-is-a-value.md, L1 and §3.1).
-///
-/// [`ExprNode`]: crate::arena::ExprNode
-/// [`Shape`]: crate::term::Shape
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub enum Bound<R> {
     /// Known: an integer in `0..=Fold::EXACT_BOUND`, held at the control
@@ -508,8 +507,8 @@ impl core::fmt::Display for BoundRefusal {
 }
 
 /// The fold a [`Reduce`] performs: a monoid, the index it binds, and the step
-/// that index takes. Its bounds are the node's (`ExprNode::Reduce`'s `lo` and
-/// `hi`), not the fold's: a bound is a term, which a known one is stored as
+/// that index takes. Its bounds are the node's (the `lo` and `hi` its
+/// [`FoldHeader`] holds or its children compute), not the fold's: a bound is a term, which a known one is stored as
 /// (docs/language/2026-10-20-a-bound-is-a-value.md §3.1).
 ///
 /// `⟦Reduce { fold, lo, hi, body }⟧ = ⊕_{k ∈ lo, lo+s, lo+2s, …, hi-s} ⟦body⟧[fold.binder() := k]`
@@ -523,13 +522,13 @@ impl core::fmt::Display for BoundRefusal {
 /// [`KnownRange::len`] is the count that stays exact.
 ///
 /// **A range is read through the node that holds the bounds** —
-/// [`ExprArena::known_range`](crate::arena::ExprArena::known_range), the
+/// [`Node::known_range`](crate::dag::Node::known_range), the
 /// e-graph node's, or the schedule's — which share one reader,
 /// [`KnownRange::of`]. Nothing else that reasons about a range reads a bound
 /// (serializing and naming a fold do), so when a bound becomes a value, those
 /// readers change and their callers do not.
 ///
-/// [`Reduce`]: crate::arena::ExprNode::Reduce
+/// [`Reduce`]: crate::expr::ExprData::Reduce
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub struct Fold {
     monoid: Monoid,
@@ -953,7 +952,7 @@ impl FoldHeader {
     /// This header as opaque bits, and [`FoldHeader::from_bits`] back.
     ///
     /// Three callers need exactly this and nothing else: the runtime tier's
-    /// JIT-cache key, [`canonical`](crate::key::canonical)'s content digest,
+    /// JIT-cache key, [`canonical`](crate::Term::canonical)'s content digest,
     /// and the `kernel!` macro, which emits an arena as tokens that rebuild
     /// it at load time. Each of them is *serializing* a fold rather than
     /// reasoning about one, so this is what they get — not an accessor for
@@ -2375,11 +2374,6 @@ mod tests {
             core::mem::size_of::<crate::expr::ExprData>(),
             16,
             "ExprData: the FoldHeader's 16 bytes and no more; the tag fits its niches"
-        );
-        assert!(
-            core::mem::size_of::<crate::arena::ExprNode>() <= 64,
-            "see arena.rs's assertion: a tripwire against an accident, not a \
-             width anything depends on"
         );
     }
 }

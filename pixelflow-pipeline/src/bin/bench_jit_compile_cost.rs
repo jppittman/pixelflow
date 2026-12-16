@@ -5,7 +5,7 @@
 //! - **full miss** (headline, `miss ns`): one `jit_cache::compile_cached`
 //!   call whose canonical key has never been seen — the production cache-miss
 //!   path. On a miss that entry point runs canonical-key construction, the
-//!   cache lock, `optimize_runtime_arena` (e-graph saturation + extraction,
+//!   cache lock, `optimize_runtime` (e-graph saturation + extraction,
 //!   itself keyed by the same structure and therefore also a miss for a
 //!   distinct kernel), `compile` (mmap + emit + mprotect), and
 //!   cache insertion. This is what one *distinct* kernel actually costs at

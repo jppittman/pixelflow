@@ -1,4 +1,7 @@
 #[cfg(not(target_os = "wasi"))]
+#[path = "../colors.rs"]
+pub mod colors;
+#[cfg(not(target_os = "wasi"))]
 #[path = "../fonts/mod.rs"]
 pub mod fonts;
 #[cfg(not(target_os = "wasi"))]
@@ -10,6 +13,13 @@ pub mod scene3d;
 #[cfg(not(target_os = "wasi"))]
 #[path = "../sdf.rs"]
 pub mod sdf;
+#[cfg(not(target_os = "wasi"))]
+#[path = "../vector/mod.rs"]
+pub mod vector;
+
+#[cfg(not(target_os = "wasi"))]
+#[path = "../space.rs"]
+pub mod space;
 
 // Re-export fonts (user-facing types only)
 #[cfg(not(target_os = "wasi"))]

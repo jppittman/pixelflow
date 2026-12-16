@@ -54,9 +54,8 @@
   profiler. The data plane (`f32` lanes, `u32` pixels, ISA encoding fields)
   is deliberately narrow, because the hardware or the format dictates it.
 - **Is not:** about memory being free ("It is about **which mistake is
-  recoverable**"). Not a byte budget either: the `ExprNode` size assertion
-  is "a tripwire against an accident and explicitly not a width to design
-  against".
+  recoverable**"). Not a byte budget either: `ExprData`'s size test
+  "measures a node and is explicitly not a width to design against".
 - **Follows:** a width chosen to fit the biggest program so far becomes a
   limit on what the language can say. `Fold`'s `u16` ends "capped a
   reduction at 65,535 terms … tuned on a psychedelic shader and broke on a

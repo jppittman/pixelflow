@@ -167,38 +167,22 @@ fn measure(
 
 /// Op nodes reachable from `root` — what the extraction cost model sums over.
 fn nodes(arena: &ExprArena, root: ExprId) -> usize {
-    let mut visited = vec![false; arena.len()];
-    let mut stack = vec![root];
-    let mut n = 0;
-    while let Some(id) = stack.pop() {
-        if visited[id.0 as usize] {
-            continue;
-        }
-        visited[id.0 as usize] = true;
-        if !matches!(arena.kind(id), OpKind::Var | OpKind::Const | OpKind::Buffer) {
-            n += 1;
-        }
-        stack.extend(arena.children(id));
-    }
-    n
+    arena
+        .at(root)
+        .descendants()
+        .filter(|n| !matches!(n.kind(), OpKind::Var | OpKind::Const | OpKind::Buffer))
+        .count()
 }
 
 /// Sum of the latency prior over reachable nodes: what
 /// `CostModel::latency_prior` charges an extraction.
 fn prior_sum(arena: &ExprArena, root: ExprId, model: &CostModel) -> f64 {
-    let mut visited = vec![false; arena.len()];
-    let mut stack = vec![root];
     let mut total = 0.0;
-    while let Some(id) = stack.pop() {
-        if visited[id.0 as usize] {
-            continue;
-        }
-        visited[id.0 as usize] = true;
-        let kind = arena.kind(id);
+    for node in arena.at(root).descendants() {
+        let kind = node.kind();
         if !matches!(kind, OpKind::Var | OpKind::Const | OpKind::Buffer) {
             total += model.cost(kind) as f64;
         }
-        stack.extend(arena.children(id));
     }
     total
 }

@@ -116,7 +116,7 @@ fn main() {
         let mut eg = optimizer.egraph();
         eg.enable_growth_telemetry();
         let root_class =
-            insert(&arena, root, &mut eg, Vocabulary::Templates).expect("insert into e-graph");
+            insert(arena.term(root), &mut eg, Vocabulary::Templates).expect("insert into e-graph");
         let node_count = arena.len();
         let out = optimizer.run(&mut eg, root_class);
 

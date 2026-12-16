@@ -9,7 +9,7 @@
 //! startup.
 //!
 //! **Where the time goes.** `compile_as_baked` is two phases —
-//! `optimize_runtime_arena` (saturate, then extract) and `compile` (emit) —
+//! `optimize_runtime` (saturate, then extract) and `compile` (emit) —
 //! and which of them dominates decides which backlog item is worth doing.
 //! `emit` is ~O(n^1.6) in straight-line instruction count, so if it dominates
 //! then keeping a fold as a loop is the lever; if optimization dominates then
@@ -19,7 +19,7 @@
 //! it is measured rather than reasoned about.
 //!
 //! **How many programs.** A fold's trip count is read off its node's bounds
-//! (`ExprArena::known_range`, through the node's `FoldHeader`), and a literal
+//! (`ExprData::known_range`, through the node's `FoldHeader`), and a literal
 //! bound is part of the header bits (`FoldHeader::to_bits`, a `u128`) that the
 //! `KernelKey` the JIT cache keys on writes for the node, so a different literal
 //! trip count is a different program. One program for the whole font therefore
@@ -41,7 +41,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use pixelflow_graphics::fonts::{Font, GlyphAtlas};
-use pixelflow_ir::arena::{ExprArena, ExprId, ExprNode};
+use pixelflow_ir::ExprData;
+use pixelflow_ir::arena::{ExprArena, ExprId};
 use pixelflow_ir::fold::KNOWN_RANGE;
 use pixelflow_pipeline::schema::fnv1a64_hex;
 
@@ -68,19 +69,13 @@ fn tile_for(density: f32) -> u32 {
 /// program only if they agree on this whole multiset, so it — not the piece
 /// count, which is a proxy for it — is what a cache key partitions on.
 fn trip_counts(arena: &ExprArena, root: ExprId) -> Vec<u64> {
-    let mut seen = vec![false; arena.len()];
-    let mut stack = vec![root];
     let mut trips = Vec::new();
-    while let Some(id) = stack.pop() {
-        if core::mem::replace(&mut seen[id.0 as usize], true) {
-            continue;
-        }
-        if let ExprNode::Reduce { .. } = arena.node(id) {
+    for node in arena.at(root).descendants() {
+        if let ExprData::Reduce(_) = *node {
             // A production glyph's folds are all literal until B2 lets a glyph
             // bound a fold by a value (`KNOWN_RANGE` names this reason).
-            trips.push(arena.known_range(id).expect(KNOWN_RANGE).len());
+            trips.push(node.known_range().expect(KNOWN_RANGE).len());
         }
-        stack.extend(arena.children(id));
     }
     trips.sort_unstable_by(|a, b| b.cmp(a));
     trips
@@ -145,12 +140,10 @@ fn main() {
             let optimized = pixelflow_search::runtime::optimize_runtime(
                 coverage.term(),
                 pixelflow_ir::LatticeShape::new([tile, tile]),
-            );
+            )
+            .unwrap_or_else(|declined| panic!("the optimizer declined a glyph: {declined:?}"));
             let opt = started.elapsed().as_secs_f64() * 1e3;
-            let (oarena, oroot) = optimized
-                .as_deref()
-                .map(|(a, r)| (a, *r))
-                .unwrap_or((&arena, root));
+            let (oarena, oroot) = (&optimized.0, optimized.1);
             let nodes_out = oarena.len();
 
             // Phase 2: emit. Compiled through the same entry the bake uses,

@@ -33,18 +33,20 @@ pub fn load_arena_dump(path: &Path) -> (String, ExprArena, ExprId) {
     let mut idents: Vec<BufferIdentity> = Vec::new();
     let mut uniforms = Vec::new();
     let mut root = None;
-    let mut next_id: u32 = 0;
+    // The ids the arena returned, in dump order: a dumped id is a position here.
+    let mut ids: Vec<ExprId> = Vec::new();
     let mut buf_count: u16 = 0;
     let op = |s: &str| -> OpKind {
         OpKind::all()
             .find(|k| format!("{k:?}") == s)
             .unwrap_or_else(|| panic!("{}: unknown OpKind {s:?}", path.display()))
     };
-    let id = |s: &str| -> ExprId {
-        ExprId(
-            s.parse()
-                .unwrap_or_else(|e| panic!("{}: bad id {s:?}: {e}", path.display())),
-        )
+    let id = |ids: &[ExprId], s: &str| -> ExprId {
+        let position: usize = s
+            .parse()
+            .unwrap_or_else(|e| panic!("{}: bad id {s:?}: {e}", path.display()));
+        *ids.get(position)
+            .unwrap_or_else(|| panic!("{}: id {s:?} names no pushed node", path.display()))
     };
     for line in lines {
         let f: Vec<&str> = line.split_whitespace().collect();
@@ -85,24 +87,26 @@ pub fn load_arena_dump(path: &Path) -> (String, ExprArena, ExprId) {
                 arena.push_uniform(*slot)
             }
             ["root", r] => {
-                root = Some(id(r));
+                root = Some(id(&ids, r));
                 continue;
             }
             ["V", i] => arena.push_var(i.parse().expect("var index")),
             ["C", bits] => arena.push_const(f32::from_bits(bits.parse().expect("const bits"))),
             ["B", slot] => arena.push_buffer(BufferId(slot.parse().expect("buffer slot"))),
-            ["U", k, a] => arena.push_unary(op(k), id(a)),
-            ["Bi", k, a, b] => arena.push_binary(op(k), id(a), id(b)),
-            ["T", k, a, b, c] => arena.push_ternary(op(k), id(a), id(b), id(c)),
+            ["U", k, a] => arena.push_unary(op(k), id(&ids, a)),
+            ["Bi", k, a, b] => arena.push_binary(op(k), id(&ids, a), id(&ids, b)),
+            ["T", k, a, b, c] => arena.push_ternary(op(k), id(&ids, a), id(&ids, b), id(&ids, c)),
             other => panic!("{}: unparseable line {other:?}", path.display()),
         };
+        // A push that hash-consed onto an existing node grows nothing: the
+        // replay no longer matches the dump's numbering.
+        ids.push(pushed);
         assert_eq!(
-            pushed,
-            ExprId(next_id),
+            arena.len(),
+            ids.len(),
             "{}: replay drifted from dumped ids",
             path.display()
         );
-        next_id += 1;
     }
     let name = name.unwrap_or_else(|| panic!("{}: no name line", path.display()));
     let root = root.unwrap_or_else(|| panic!("{}: no root line", path.display()));
