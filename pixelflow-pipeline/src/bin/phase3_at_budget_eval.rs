@@ -40,7 +40,7 @@
 //! literally run. For every evaluated expression this binary ALSO runs the
 //! exact production saturation step
 //! ([`pixelflow_search::runtime::production_saturation_probe`] — the same
-//! function body `optimize_runtime_arena` runs, not a copy) and records its
+//! function body `optimize_runtime` runs, not a copy) and records its
 //! stop reason (read, not inferred), provenance application count at stop, and
 //! latency-prior cost, then locates that cost on the unguided anytime curve.
 //! Wall-clock is a stop condition of that call only; `Timeout` stops are
@@ -90,7 +90,7 @@ use std::time::Duration;
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 
-use pixelflow_ir::{ExprArena, ExprId, ExprNode, OpKind, ShiftCount};
+use pixelflow_ir::{ExprArena, ExprData, ExprId, OpKind, ShiftCount};
 use pixelflow_pipeline::journal::append_record;
 use pixelflow_pipeline::schema::fnv1a64_hex;
 use pixelflow_pipeline::training::corpus::read_corpus;
@@ -425,24 +425,21 @@ const POLY_OPS: &[OpKind] = &[
     OpKind::Neg,
 ];
 
-/// The op of a non-leaf `ExprNode`, or `None` for a leaf
+/// The op of a non-leaf node, or `None` for a leaf
 /// (`Var`/`Const`/`Param`/`Buffer`/`Uniform`/`Ref` — excluded from the
 /// stratification rule).
-fn non_leaf_op(node: &ExprNode) -> Option<OpKind> {
+fn non_leaf_op(node: ExprData) -> Option<OpKind> {
     match node {
-        ExprNode::Var(_)
-        | ExprNode::Placeholder(_)
-        | ExprNode::Const(_)
-        | ExprNode::Param(_)
-        | ExprNode::Buffer(_)
-        | ExprNode::Uniform(_)
-        | ExprNode::Ref(_)
-        | ExprNode::Apply(..) => None,
-        ExprNode::Unary(op, _)
-        | ExprNode::Binary(op, _, _)
-        | ExprNode::Ternary(op, _, _, _)
-        | ExprNode::Nary(op, _) => Some(*op),
-        ExprNode::Reduce { .. } => Some(OpKind::Reduce),
+        ExprData::Var(_)
+        | ExprData::Placeholder(_)
+        | ExprData::Const(_)
+        | ExprData::Param(_)
+        | ExprData::Buffer(_)
+        | ExprData::Uniform(_)
+        | ExprData::Ref(_)
+        | ExprData::Apply(..) => None,
+        ExprData::Op(op) => Some(op),
+        ExprData::Reduce(_) => Some(OpKind::Reduce),
     }
 }
 
@@ -456,8 +453,8 @@ fn ops_stratum(arena: &ExprArena) -> &'static str {
     let mut trans = 0usize;
     let mut root = 0usize;
     let mut poly_only = true;
-    for (_, node) in arena.nodes() {
-        let Some(op) = non_leaf_op(&node) else {
+    for node in arena.dag().iter() {
+        let Some(op) = non_leaf_op(*node) else {
             continue;
         };
         if TRIG_OPS.contains(&op) {
@@ -1276,8 +1273,7 @@ fn production_probe(arena: &ExprArena, root: ExprId, costs: &CostModel) -> Produ
     let mut optimizer = Optimizer::production().cost(costs.clone());
     let mut egraph = optimizer.egraph();
     let root_class = pixelflow_search::egraph::insert(
-        arena,
-        root,
+        arena.term(root),
         &mut egraph,
         pixelflow_search::egraph::Vocabulary::Templates,
     )
@@ -2534,7 +2530,7 @@ Strict-oracle arm: not run (see the harness module doc — no cheap provenance r
     md.push_str(
         "## Production-units context (exact production saturation call per expression)\n\n",
     );
-    md.push_str("`production_saturation_probe` = the same function body `optimize_runtime_arena` runs (`config_for_node_count` → `saturate_with_full_budget`), stop reason READ from the loop. Wall-clock is a stop condition of that call only; `timeout` stops are machine-dependent.\n\n");
+    md.push_str("`production_saturation_probe` = the same function body `optimize_runtime` runs (`config_for_node_count` → `saturate_with_full_budget`), stop reason READ from the loop. Wall-clock is a stop condition of that call only; `timeout` stops are machine-dependent.\n\n");
     for p in &report.production {
         md.push_str(&format!(
             "### {} (n = {}, probe returned None for {})\n\n",

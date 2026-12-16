@@ -316,22 +316,11 @@ fn assert_plausible(raw_ns: f64, op_count: usize) {
 /// legitimately-instant constant-folded expressions for the plausibility
 /// floor (audit M4).
 fn op_count(arena: &ExprArena, root: ExprId) -> usize {
-    let mut visited = vec![false; arena.len()];
-    let mut stack = vec![root];
-    let mut count = 0usize;
-    while let Some(id) = stack.pop() {
-        let idx = id.0 as usize;
-        if visited[idx] {
-            continue;
-        }
-        visited[idx] = true;
-        match arena.kind(id) {
-            OpKind::Var | OpKind::Const | OpKind::Buffer => {}
-            _ => count += 1,
-        }
-        stack.extend(arena.children(id));
-    }
-    count
+    arena
+        .at(root)
+        .descendants()
+        .filter(|n| !matches!(n.kind(), OpKind::Var | OpKind::Const | OpKind::Buffer))
+        .count()
 }
 
 /// Whether any `Var` node is reachable from `root` — i.e. whether the kernel
@@ -351,20 +340,10 @@ fn op_count(arena: &ExprArena, root: ExprId) -> usize {
 /// of expressions from checking.
 #[cfg(test)]
 fn has_reachable_var(arena: &ExprArena, root: ExprId) -> bool {
-    let mut visited = vec![false; arena.len()];
-    let mut stack = vec![root];
-    while let Some(id) = stack.pop() {
-        let idx = id.0 as usize;
-        if visited[idx] {
-            continue;
-        }
-        visited[idx] = true;
-        if arena.kind(id) == OpKind::Var {
-            return true;
-        }
-        stack.extend(arena.children(id));
-    }
-    false
+    arena
+        .at(root)
+        .descendants()
+        .any(|n| n.kind() == OpKind::Var)
 }
 
 /// The fixed input-coordinate buffer (audit H3/H1): 64 deterministic tuples
@@ -1460,7 +1439,7 @@ pub struct CompileCostResult {
 /// Median wall-clock cost of one *production* cache-miss compile through
 /// [`pixelflow_codegen::jit_cache::compile`]. On a miss that entry
 /// point runs canonical-key construction, the cache lock,
-/// `optimize_runtime_arena` (e-graph saturation + extraction, itself keyed by
+/// `optimize_runtime` (e-graph saturation + extraction, itself keyed by
 /// the same structure and therefore also a miss for a distinct kernel),
 /// `compile`, and cache insertion. This is what one distinct kernel
 /// actually costs at runtime; [`benchmark_compile_fresh`] times only the emit

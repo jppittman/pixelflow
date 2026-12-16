@@ -37,11 +37,13 @@ impl Pixels {
     /// addresses. Output begins at the first pixel of the supplied stripe.
     pub fn wasm(&self) -> Result<Vec<u8>, Error> {
         let g = &self.graph;
-        use pixelflow_ir::{Variance, variance::compute_arena_variance};
+        use pixelflow_ir::{Variance, variance};
         use wasm::Scope;
-        let placement = compute_arena_variance(&g.arena)
-            .into_iter()
-            .map(|v| match v {
+        let dag = g.arena.dag();
+        let table = variance::table(dag);
+        let placement = dag
+            .iter()
+            .map(|node| match table[node] {
                 Variance::CONST => Ok(Scope::Call),
                 Variance::Y => Ok(Scope::Row),
                 Variance::X | Variance::COORDS => Ok(Scope::Batch),

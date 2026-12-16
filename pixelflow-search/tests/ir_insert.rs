@@ -1,4 +1,4 @@
-//! What the [`Ir`] boundary is entitled to, pinned.
+//! What inserting a term into an e-graph is entitled to, pinned.
 //!
 //! These are the tests that had nowhere to live before: insertion was two
 //! private functions with different failure modes, so "which ops may a
@@ -6,11 +6,9 @@
 //! nodes?" were properties of whichever helper a call site happened to call.
 //! Naming the boundary is what makes them assertable.
 
-use pixelflow_ir::arena::{BufferDecl, BufferIdentity, ExprNode, UniformDecl, UniformIdentity};
-use pixelflow_ir::{Children, ExprArena, Ir, Kernel, KernelStore, Lit, OpKind, Shape};
-use pixelflow_search::egraph::{
-    Declined, EGraph, Vocabulary, insert, insert_term, inserted_class_count,
-};
+use pixelflow_ir::arena::{BufferDecl, BufferIdentity, UniformDecl, UniformIdentity};
+use pixelflow_ir::{ExprArena, ExprData, Kernel, KernelStore, OpKind};
+use pixelflow_search::egraph::{Declined, EGraph, Vocabulary, insert, inserted_class_count};
 use pixelflow_search::runtime::optimize_runtime;
 
 /// A fresh uniform declaration with the given default.
@@ -29,24 +27,33 @@ fn uniform_inserts_and_hash_conses_by_identity() {
     let same = uniform(1.0);
     let other = uniform(1.0);
     let mut arena = ExprArena::new();
-    let a = arena.embed(Shape::Uniform(same));
-    let b = arena.embed(Shape::Uniform(same));
-    let c = arena.embed(Shape::Uniform(other));
+    let a = {
+        let slot = arena.declare_uniform(same);
+        arena.push_uniform(slot)
+    };
+    let b = {
+        let slot = arena.declare_uniform(same);
+        arena.push_uniform(slot)
+    };
+    let c = {
+        let slot = arena.declare_uniform(other);
+        arena.push_uniform(slot)
+    };
     assert_eq!(arena.uniforms().len(), 2, "one slot per identity");
     let ab = arena.push_binary(OpKind::Add, a, b);
     let root = arena.push_binary(OpKind::Add, ab, c);
 
     let mut eg = EGraph::new();
-    let class = insert(&arena, root, &mut eg, Vocabulary::Runtime).expect("uniforms insert");
-    let ca = insert(&arena, a, &mut eg, Vocabulary::Runtime).expect("insert");
-    let cb = insert(&arena, b, &mut eg, Vocabulary::Runtime).expect("insert");
-    let cc = insert(&arena, c, &mut eg, Vocabulary::Runtime).expect("insert");
+    let class = insert(arena.term(root), &mut eg, Vocabulary::Runtime).expect("uniforms insert");
+    let ca = insert(arena.term(a), &mut eg, Vocabulary::Runtime).expect("insert");
+    let cb = insert(arena.term(b), &mut eg, Vocabulary::Runtime).expect("insert");
+    let cc = insert(arena.term(c), &mut eg, Vocabulary::Runtime).expect("insert");
     assert_eq!(eg.find(ca), eg.find(cb), "one instance is one e-class");
     assert_ne!(eg.find(ca), eg.find(cc), "two instances are two e-classes");
     let _ = class;
     // The macro tier holds it too: a uniform is not a runtime-only op.
     let mut eg = EGraph::new();
-    assert!(insert(&arena, root, &mut eg, Vocabulary::Templates).is_ok());
+    assert!(insert(arena.term(root), &mut eg, Vocabulary::Templates).is_ok());
 }
 
 /// The macro tier must not hold mask or integer-domain ops.
@@ -115,13 +122,13 @@ fn insertion_ignores_unreachable_nodes() {
 
     assert_eq!(arena.len(), 5, "arena holds the garbage");
     assert_eq!(
-        inserted_class_count(&arena, root),
+        inserted_class_count(arena.term(root)),
         3,
         "but only 3 are reachable"
     );
 
     let mut eg = EGraph::new();
-    let _ = insert(&arena, root, &mut eg, Vocabulary::Templates).expect("insert");
+    let _ = insert(arena.term(root), &mut eg, Vocabulary::Templates).expect("insert");
     assert_eq!(
         eg.num_classes(),
         3,
@@ -139,7 +146,7 @@ fn unrepresentable_input_declines_rather_than_panicking() {
     let masked = arena.push_binary(OpKind::BitAnd, x, x);
     let mut eg = EGraph::new();
     assert_eq!(
-        insert(&arena, masked, &mut eg, Vocabulary::Templates),
+        insert(arena.term(masked), &mut eg, Vocabulary::Templates),
         Err(Declined::Op(OpKind::BitAnd))
     );
 }
@@ -161,13 +168,13 @@ fn a_param_is_held_by_the_macro_vocabulary_and_declined_by_the_runtime_one() {
 
     let mut templates = EGraph::new();
     assert!(
-        insert(&arena, p, &mut templates, Vocabulary::Templates).is_ok(),
+        insert(arena.term(p), &mut templates, Vocabulary::Templates).is_ok(),
         "`Templates` must hold an unbound slot"
     );
 
     let mut runtime = EGraph::new();
     assert_eq!(
-        insert(&arena, p, &mut runtime, Vocabulary::Runtime),
+        insert(arena.term(p), &mut runtime, Vocabulary::Runtime),
         Err(Declined::Param(3)),
         "`Runtime` must decline a `Param`: it has no value"
     );
@@ -188,7 +195,7 @@ fn a_reference_is_declined_by_every_vocabulary() {
     for vocab in [Vocabulary::Runtime, Vocabulary::Templates] {
         let mut eg = EGraph::new();
         assert_eq!(
-            insert_term(named.term(), &mut eg, vocab),
+            insert(named.term(), &mut eg, vocab),
             Err(Declined::Ref(key)),
             "{vocab:?} must decline a reference"
         );
@@ -208,61 +215,32 @@ fn the_runtime_pipeline_optimizes_a_named_body() {
     let (opt, opt_root) = &*optimized;
     // X·0 + Y folds to Y, which it could not do without seeing the body.
     assert!(
-        matches!(opt.node(*opt_root), ExprNode::Var(1)),
+        matches!(*opt.at(*opt_root), ExprData::Var(1)),
         "expected the referent's body to be folded to bare Y, got {:?}",
-        opt.node(*opt_root)
+        *opt.at(*opt_root)
     );
 }
 
-/// L3a, materialisation: `embed` after `project` reconstructs the same term.
-///
-/// The optimizer-api plan recorded this law as UNREPRESENTABLE AS STATED
-/// (docs/archive/plans/2026-09-02-optimizer-api.md:188) because there was no boundary
-/// to state it against. There is one now, and it is generic over any `Ir`.
+/// One slot per distinct buffer identity, however many leaves name it — and,
+/// because the arena hash-conses, two leaves naming the *same* identity are
+/// the same value (`Buffer(slot)`, slot equal both times) and so land on the
+/// very same node, not merely the same slot.
 #[test]
-fn project_then_embed_round_trips() {
-    let mut src = ExprArena::new();
-    let x = src.push_var(0);
-    let y = src.push_var(1);
-    let c = src.push_const(2.5);
-    let shared = src.push_binary(OpKind::Mul, x, y);
-    // `shared` used twice: the round trip must preserve sharing, not expand it.
-    let sum = src.push_binary(OpKind::Add, shared, shared);
-    let root = src.push_ternary(OpKind::MulAdd, sum, c, x);
-
-    let mut dst = ExprArena::new();
-    let dst_root = src.rebuild_into(root, &mut dst);
-
-    assert_eq!(
-        dst.len(),
-        inserted_class_count(&src, root),
-        "sharing must survive the round trip — a re-expanded DAG would be larger"
-    );
-    // Same term: both sides insert into an e-graph as the same single class.
-    let mut eg = EGraph::new();
-    let a = insert(&src, root, &mut eg, Vocabulary::Templates).expect("src");
-    let b = insert(&dst, dst_root, &mut eg, Vocabulary::Templates).expect("dst");
-    assert_eq!(
-        eg.find(a),
-        eg.find(b),
-        "the rebuilt term must hash-cons into the original's e-class"
-    );
-}
-
-/// `embed` owns buffer declaration: one slot per distinct identity, however
-/// many leaves name it — and, because the arena hash-conses, two leaves
-/// naming the *same* identity are the same value (`Buffer(slot)`, slot equal
-/// both times) and so land on the very same node, not merely the same slot.
-#[test]
-fn embed_declares_one_slot_per_buffer_identity() {
+fn one_buffer_identity_is_one_slot_and_one_node() {
     let decl = BufferDecl {
         id: BufferIdentity::mint(),
         width: 8,
         height: 4,
     };
     let mut arena = ExprArena::new();
-    let a = arena.embed(Shape::Buffer(decl));
-    let b = arena.embed(Shape::Buffer(decl));
+    let a = {
+        let slot = arena.declare_buffer(decl);
+        arena.push_buffer(slot)
+    };
+    let b = {
+        let slot = arena.declare_buffer(decl);
+        arena.push_buffer(slot)
+    };
     assert_eq!(
         arena.buffers().len(),
         1,
@@ -273,44 +251,6 @@ fn embed_declares_one_slot_per_buffer_identity() {
         "two Buffer leaves over the same identity are structurally identical \
          (the same slot both times), so hash-consing interns them to one node"
     );
-}
-
-/// Projection reports the arity the node actually has, so a caller rebuilding
-/// through `embed` cannot silently drop an operand.
-#[test]
-fn projection_reports_arity() {
-    let mut arena = ExprArena::new();
-    let x = arena.push_var(0);
-    let u = arena.push_unary(OpKind::Sqrt, x);
-    let b = arena.push_binary(OpKind::Add, x, u);
-    let t = arena.push_ternary(OpKind::MulAdd, x, u, b);
-
-    let arity = |id| match arena.project(id) {
-        Shape::Op(_, kids) => kids.len(),
-        _ => 0,
-    };
-    assert_eq!((arity(x), arity(u), arity(b), arity(t)), (0, 1, 2, 3));
-
-    match arena.project(t) {
-        Shape::Op(OpKind::MulAdd, kids) => {
-            assert_eq!(
-                kids.iter().collect::<Vec<_>>(),
-                alloc_vec(&[x, u, b]),
-                "operands must project in order"
-            );
-        }
-        other => panic!("expected MulAdd, got {other:?}"),
-    }
-
-    // Leaves project as leaves, carrying their payload.
-    assert!(matches!(arena.project(x), Shape::Var(0)));
-    let c = arena.push_const(1.5);
-    assert!(matches!(arena.project(c), Shape::Const(Lit::Real(v)) if v == 1.5));
-    let _ = Children::<pixelflow_ir::ExprId>::Zero;
-}
-
-fn alloc_vec(ids: &[pixelflow_ir::ExprId]) -> Vec<pixelflow_ir::ExprId> {
-    ids.to_vec()
 }
 
 /// The size a budget is read from is the class count the term inserts to, and
@@ -342,6 +282,6 @@ fn a_pushed_arena_inserts_to_as_many_classes_as_it_reaches() {
     let _unreached = arena.push_binary(OpKind::Sub, x, y);
 
     let mut eg = EGraph::new();
-    insert(&arena, acc, &mut eg, Vocabulary::Runtime).expect("every op is modelled");
-    assert_eq!(eg.num_classes(), inserted_class_count(&arena, acc));
+    insert(arena.term(acc), &mut eg, Vocabulary::Runtime).expect("every op is modelled");
+    assert_eq!(eg.num_classes(), inserted_class_count(arena.term(acc)));
 }

@@ -201,7 +201,7 @@ op_table! {
 
     // --- Reduction (lattice fold) ---
     /// Fold a body over a bounded domain: the kind of an
-    /// `ExprNode::Reduce { fold, lo, hi, body }`, whose children are `body`,
+    /// `ExprData::Reduce(header)` node, whose children are `body`,
     /// then each bound that is a value. The monoid it folds under, the binder
     /// `body` reads through its `Var`, and the step are a
     /// [`Fold`](crate::fold::Fold) in the node, and a known bound is the node's

@@ -4,7 +4,7 @@
 use crate::ast::Role;
 use crate::lower::{Expansion, Lowered};
 use crate::parser::parse;
-use pixelflow_ir::arena::ExprNode;
+use pixelflow_ir::ExprData;
 use pixelflow_ir::arena::KERNEL_BINDER_CAPACITY;
 use quote::quote;
 
@@ -32,9 +32,10 @@ fn a_helper_fold_nests_inside_the_callers_and_is_refused_past_collapse_capacity(
     let Ok(Lowered { arena, root, .. }) = through_sema(program(KERNEL_BINDER_CAPACITY - 1)) else {
         panic!("as deep as collapse has binders lowers");
     };
-    let ExprNode::Reduce { fold: outer, .. } = arena.node(root) else {
+    let ExprData::Reduce(header) = *arena.at(root) else {
         panic!("expected a fold");
     };
+    let outer = header.fold();
     assert_eq!(
         usize::from(outer.binder().slot()),
         KERNEL_BINDER_CAPACITY - 1

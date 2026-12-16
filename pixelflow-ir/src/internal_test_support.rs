@@ -14,7 +14,7 @@
 //! how a `Dag` is built.
 
 use crate::dag::{Builder, Rooted};
-use crate::expr::{ExprBuilderExt, ExprData};
+
 use crate::kind::OpKind;
 
 /// The shared node payload for the two generic-`Dag` fixtures below. Its
@@ -90,20 +90,4 @@ pub fn scratch_allocation_fixture() -> Rooted<Payload> {
     let add = b.intern(Payload::Op(OpKind::Add), &[x, y]);
     let root = b.intern(Payload::Op(OpKind::Mul), &[add, x]);
     b.finish(&[root])
-}
-
-/// `pixelflow-search/src/egraph/template.rs`'s `dag_builder_template_rewrite`
-/// test: `(lhs, rhs) = (x - y, x + (-y))`, built directly via `Builder`
-/// rather than derived from an `ExprArena` — the thing that test exists to
-/// exercise, so this has to construct it the same way, not delegate to
-/// `from_arena`.
-#[must_use]
-pub fn template_rewrite_sub_fixture() -> Rooted<ExprData> {
-    let mut b: Builder<ExprData> = Builder::new();
-    let v0 = b.push_var(0);
-    let v1 = b.push_var(1);
-    let lhs = b.push_binary(OpKind::Sub, v0, v1);
-    let neg_v1 = b.push_unary(OpKind::Neg, v1);
-    let rhs = b.push_binary(OpKind::Add, v0, neg_v1);
-    b.finish(&[lhs, rhs])
 }
