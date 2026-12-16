@@ -16,8 +16,6 @@ signed-area coverage and [render](src/render/intent.md) describes frame output.
 - [SDFs](src/sdf.rs) propagate conservative support at scene construction.
   [Lighting](src/lighting.rs) evaluates diffuse spherical harmonics and
   queries the same composed contour for contact and directional visibility.
-- [Menus](src/ui/) compose paint and input in shared local coordinates.
-  The application supplies pointer batches, keyboard events and state.
 - [Scene compilation](src/render/scene.rs) binds a pixel format and backend.
   CPU workers write directly into row bands. The macOS runtime supplies
   a BGRA surface for Metal scenes.
@@ -33,7 +31,7 @@ signed-area coverage and [render](src/render/intent.md) describes frame output.
   and `render` asserts the frame's `P` packs the shifts the kernel compiled for.
 
 ## Contract
-`src/components/mod.rs` declares `colors`, `space`, `vector`, `fonts`, `lighting`, `render`, `scene3d`, `ui`, `sdf` and re-exports `Font`, `GlyphCache`,
+`src/components/mod.rs` declares `colors`, `space`, `vector`, `fonts`, `lighting`, `render`, `scene3d`, `sdf` and re-exports `Font`, `GlyphCache`,
 `CachedGlyph`, `CachedText`, `Color`, `NamedColor`, `AttrFlags`, `Pixel`, `Rgba8`,
 `Bgra8`, `PlatformPixel`, `Frame`. `render::scene` exposes `SceneLattice`, `SceneProgram`, `RenderTarget`, `Scene`, `compile_packed_for`,
 `compile_cell_grid_for`, `constant_scene_for`. `scene3d`: `Rgba`, `Ray`, `Hit`,

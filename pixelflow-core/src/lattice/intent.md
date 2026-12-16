@@ -9,7 +9,6 @@
 - `RecordKernel<R>` and `RecordTable<R>` project existing scalar handles.
   `RecordManifold<R>` compiles distinct CPU planes at one extent, shares
   comparison units and binds a single argument snapshot to every plane.
-  `requires` reports which open input tables survived compilation.
 - Native and WASI consume the same `IndexRange` through `Manifold::collapse_into`.
 - The law: `Lattice` has one field, so no origin turns it into `f ∘ shift`.
 - Where a sample is taken. `PlaneRegion`'s origin is private; each constructor

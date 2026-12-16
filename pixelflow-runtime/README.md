@@ -58,19 +58,6 @@ For an offscreen introduction to the renderer, run
 It writes `chrome_sphere_single.ppm` in the working directory and times the
 rendering work without opening a window.
 
-## Try the settings menu
-
-[Settings](examples/settings.rs) drives a [menu](../pixelflow-graphics/README.md#menus-and-huds)
-from runtime events. Drag across the slider or press Tab and adjust with
-the arrow keys. Press R to reset. Resize the window to see how the same
-fitted surface handles device pixels and logical pointer coordinates.
-The application updates its state on input and supplies scenes on frame requests.
-
-```sh
-cargo run --release -p pixelflow-runtime --example settings
-cargo test --release -p pixelflow-runtime --example settings
-```
-
 ## Follow a frame
 
 [Foldlight](examples/foldlight.rs) composes two stateful
