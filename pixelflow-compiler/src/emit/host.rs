@@ -5,12 +5,13 @@
 use super::arena::{arena_to_tokens, emitted};
 use super::staged::Staged;
 use crate::ast::{Callable, ClosureEntry, ConstItem, FnItem, KernelDef, Name, RecordItem, Role};
-use crate::lower::Expansion;
+use crate::lower::{Expansion, Value};
 use crate::sema::{AnalyzedKernel, ConstValue, Scalar};
 use pixelflow_ir::optimize::Optimize;
 use proc_macro2::TokenStream;
 use quote::quote;
 use syn::Ident;
+use syn::ext::IdentExt;
 
 /// Emit arena-backend code for an analyzed kernel.
 ///
@@ -24,8 +25,7 @@ use syn::Ident;
 ///
 /// For the items form: one struct per record, one `const` per `pub const`,
 /// and for each entry its host `fn`, taking its parameters by their declared
-/// types — a kernel-typed one as
-/// a `&Kernel` — and its `Args` record. An entry with kernel parameters is
+/// types (`impl Into<Kernel>` for a kernel parameter) and its `Args` record. An entry with kernel parameters is
 /// [`Staged`]: lowered when its host function is called.
 ///
 /// `optimizer` rewrites each lowered arena before it is emitted. It is a
@@ -55,12 +55,19 @@ pub(crate) fn emit_kernel(
             let mut items = TokenStream::new();
             for record in records {
                 items.extend(emit_record(record));
+                let id = analyzed.def.record_id(&record.name);
+                if fns
+                    .iter()
+                    .any(|f| f.role() == Role::Entry && analyzed.def.record_named(&f.ret) == id)
+                {
+                    items.extend(emit_selectors(record)?);
+                }
             }
             for c in consts.iter().filter(|c| is_pub(&c.vis)) {
                 items.extend(emit_const(c, analyzed.consts[&Name::of(&c.name)]));
             }
             for entry in fns.iter().filter(|f| f.role() == Role::Entry) {
-                if let Some(field) = entry.field_result() {
+                if let Some(field) = entry.field_result(&analyzed.def) {
                     items.extend(Staged::field(entry, field, analyzed)?);
                     continue;
                 }
@@ -73,20 +80,25 @@ pub(crate) fn emit_kernel(
                     items.extend(emit_entry(entry, &body, analyzed));
                     continue;
                 }
-                let (arena_code, scalars) = entry_arena(entry.callable(), analyzed, optimizer)?;
-                items.extend(emit_entry(entry, &kernel_from(&arena_code), analyzed));
-                items.extend(emit_args(entry, &scalars));
+                let (body, scalars) = entry_arena(entry.callable(), analyzed, optimizer)?;
+                items.extend(emit_entry(entry, &body, analyzed));
+                if entry.has_args_record(&analyzed.def) {
+                    items.extend(emit_args(entry, &scalars));
+                }
             }
             Ok(items)
         }
     }
 }
 
-/// The `Kernel` made of the `(arena, root)` that `arena_code` evaluates to.
-pub(super) fn kernel_from(arena_code: &TokenStream) -> TokenStream {
-    emitted! {
-        let (__arena, __root) = #arena_code;
-        ::pixelflow_core::Kernel::from_parts(__arena, __root)
+/// Finish both emission sites with the same result handles.
+pub(super) fn kernel_from(result: Value<Ident>) -> TokenStream {
+    match result {
+        Value::Term(root) => emitted!(::pixelflow_core::Kernel::from_parts(__arena, #root)),
+        Value::Record(_, fields) => {
+            let roots = fields.iter();
+            emitted!(::pixelflow_core::RecordKernel::from_parts(__arena, &[#(#roots),*]))
+        }
     }
 }
 
@@ -94,8 +106,7 @@ fn is_pub(vis: &syn::Visibility) -> bool {
     !matches!(vis, syn::Visibility::Inherited)
 }
 
-/// Lower an entry, run the optimizer over it, and emit the code that
-/// rebuilds the arena: an expression evaluating to `(arena, root)`, and the
+/// Lower an entry and emit the code that rebuilds the arena and the
 /// scalars the lowering declared its uniforms for, which the host function
 /// and its `Args` record supply by position.
 ///
@@ -110,12 +121,18 @@ fn entry_arena(
         arguments: lowered.scalars.iter().map(argument).collect(),
     };
 
+    // The runtime will optimize just the demanded fields. Rebuild the
+    // union of these roots once, preserving aliases and declaration order.
+    let Value::Term(root) = lowered.root else {
+        return Ok((
+            arena_to_tokens(&lowered.arena, lowered.root, &context),
+            lowered.scalars,
+        ));
+    };
+
     // Declining is ordinary and needs no arm: the lowered term stands, and a
     // kernel that reaches the runtime tier unoptimized is optimized there.
-    let rewritten = match optimizer
-        .optimize(&lowered.arena, lowered.root)
-        .into_changed()
-    {
+    let rewritten = match optimizer.optimize(&lowered.arena, root).into_changed() {
         // Extraction declares the uniforms it reaches in its own walk order
         // and drops the ones it does not; relinking puts back the entry's
         // declaration order, every scalar in it, which is the order a
@@ -131,10 +148,8 @@ fn entry_arena(
     };
     let (arena, root) = rewritten
         .as_ref()
-        .map_or((&lowered.arena, lowered.root), |(arena, root)| {
-            (arena, *root)
-        });
-    let tokens = arena_to_tokens(arena, root, &context);
+        .map_or((&lowered.arena, root), |(arena, root)| (arena, *root));
+    let tokens = arena_to_tokens(arena, Value::Term(root), &context);
     Ok((tokens, lowered.scalars))
 }
 
@@ -155,8 +170,7 @@ pub(super) struct EntryContext {
 }
 
 /// The closure form's expansion: a `Kernel`, or a closure over `f32`s.
-fn emit_closure(entry: &ClosureEntry, arena_code: &TokenStream) -> TokenStream {
-    let body = kernel_from(arena_code);
+fn emit_closure(entry: &ClosureEntry, body: &TokenStream) -> TokenStream {
     if entry.params.is_empty() {
         return quote! {{ #body }};
     }
@@ -169,17 +183,9 @@ fn emit_closure(entry: &ClosureEntry, arena_code: &TokenStream) -> TokenStream {
     }
 }
 
-/// An entry's expansion: a host function returning a `Kernel` — `body`,
-/// statements that build it — taking its parameters by their declared types,
-/// with the entry's
-/// visibility and doc comments.
-///
-/// A kernel-typed parameter is taken as a `&Kernel`, not a `Kernel`: the
-/// host function only reads it, splicing a copy of its term into the
-/// program it builds, and a borrow passes one instance to two parameters,
-/// `sum2(&a, &a)`, as `Kernel::at` and `Lattice::bake` take theirs. Owning it would buy the
-/// argument's arena only by building on top of it, which would declare its
-/// uniforms before the entry's own.
+/// Preserve the entry's visibility and docs on the host function. The
+/// declared return type selects `Kernel` or `RecordKernel<R>`. Kernel
+/// parameters accept owned and borrowed handles through `Into<Kernel>`.
 fn emit_entry(entry: &FnItem, body: &TokenStream, analyzed: &AnalyzedKernel) -> TokenStream {
     let attrs = &entry.attrs;
     let vis = &entry.vis;
@@ -191,6 +197,13 @@ fn emit_entry(entry: &FnItem, body: &TokenStream, analyzed: &AnalyzedKernel) -> 
             false => quote!(#name: #ty),
         }
     });
+    let result = match analyzed.def.record_named(&entry.ret) {
+        Some(id) => {
+            let name = &analyzed.def.record(id).name;
+            quote!(::pixelflow_core::RecordKernel<#name>)
+        }
+        None => quote!(::pixelflow_core::Kernel),
+    };
     let guards = analyzed
         .parameters(&entry.params)
         .into_iter()
@@ -207,7 +220,7 @@ fn emit_entry(entry: &FnItem, body: &TokenStream, analyzed: &AnalyzedKernel) -> 
     quote! {
         #(#attrs)*
         #[must_use]
-        #vis fn #name ( #(#params),* ) -> ::pixelflow_core::Kernel {
+        #vis fn #name ( #(#params),* ) -> #result {
             #(#guards)*
             #body
         }
@@ -222,9 +235,6 @@ fn emit_entry(entry: &FnItem, body: &TokenStream, analyzed: &AnalyzedKernel) -> 
 /// counts. An entry with no parameters has none, and neither has one that
 /// takes a kernel ([`FnItem::has_args_record`]).
 fn emit_args(entry: &FnItem, scalars: &[Scalar]) -> TokenStream {
-    if !entry.has_args_record() {
-        return TokenStream::new();
-    }
     let vis = &entry.vis;
     let args = entry.args_record();
     let entry_name = entry.name.to_string();
@@ -317,6 +327,40 @@ fn emit_record(record: &RecordItem) -> TokenStream {
             #(#fields)*
         }
     }
+}
+
+/// Emit selectors only for records that cross an entry's result boundary.
+fn emit_selectors(record: &RecordItem) -> syn::Result<TokenStream> {
+    let name = &record.name;
+    let mut selectors = TokenStream::new();
+    let mut names = std::collections::HashSet::new();
+    let mut fields = Vec::new();
+    for (index, field) in record.fields.iter().enumerate() {
+        let vis = &field.vis;
+        let label = field.name.unraw().to_string();
+        let upper = label.to_uppercase();
+        if !names.insert(upper.clone()) {
+            return Err(syn::Error::new(
+                field.name.span(),
+                format!("duplicate result selector `{upper}`"),
+            ));
+        }
+        let selector = syn::parse_str::<Ident>(&upper)
+            .map_err(|_| syn::Error::new(field.name.span(), "invalid result selector"))?;
+        let doc = format!("Select the `{label}` plane of `{name}`.");
+        selectors.extend(quote! {
+            #[doc = #doc]
+            #vis const #selector: ::pixelflow_core::RecordField<Self> =
+                ::pixelflow_core::RecordField::new(#index);
+        });
+        fields.push(label);
+    }
+    Ok(quote! {
+        impl ::pixelflow_core::Record for #name {
+            const FIELDS: &'static [&'static str] = &[#(#fields),*];
+        }
+        impl #name { #selectors }
+    })
 }
 
 /// A `pub const`'s host twin, holding the value `sema` evaluated. An `f32`
