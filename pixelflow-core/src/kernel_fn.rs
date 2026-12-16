@@ -54,8 +54,8 @@ mod tests {
     use alloc::vec::Vec;
     use pixelflow_ir::{
         OpKind,
-        arena::ExprNode,
-        variance::{Variance, compute_arena_variance},
+        expr::ExprData,
+        variance::{self, Variance},
     };
 
     #[test]
@@ -68,13 +68,12 @@ mod tests {
             ([t.kernel(), Kernel::x(), Kernel::y()], Variance::CONST),
         ] {
             let field = f.apply(args);
-            let (arena, _) = field.parts();
-            let variance = compute_arena_variance(arena);
-            let exp = arena
-                .nodes()
-                .filter_map(|(id, node)| {
-                    matches!(node, ExprNode::Unary(OpKind::Exp, _))
-                        .then_some(variance[id.0 as usize])
+            let variance = variance::table(field.dag());
+            let exp = field
+                .root()
+                .descendants()
+                .filter_map(|node| {
+                    matches!(*node, ExprData::Op(OpKind::Exp)).then_some(variance[node])
                 })
                 .collect::<Vec<_>>();
             assert_eq!(exp, [expected]);
