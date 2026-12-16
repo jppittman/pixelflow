@@ -273,7 +273,7 @@ pub struct Optimized {
     pub choices: Vec<Option<usize>>,
     /// The term: the classes the root reaches through [`Self::choices`],
     /// well-founded and in the order it materializes in.
-    selection: Selection,
+    pub(super) selection: Selection,
     /// What the term costs, in both the shape the extraction DP minimizes
     /// ([`ChoiceCost::tree`]) and the shape the emitted kernel pays
     /// ([`ChoiceCost::dag`]): the price of the selected term, so it holds
@@ -790,6 +790,31 @@ impl Optimizer {
             extraction: dag.report,
             stats,
         }
+    }
+
+    pub(super) fn lattice(&self) -> LatticeShape {
+        self.shape
+    }
+    pub(super) fn product_price(
+        &self,
+        problem: Problem<'_>,
+        selected: &Optimized,
+        lanes: u32,
+        block: u32,
+    ) -> usize {
+        selected
+            .selection
+            .price_evaluations(problem, &self.cost, |deps| {
+                let count = self.shape.evals(deps);
+                if deps.depends_on_x() {
+                    return count / u64::from(lanes);
+                }
+                if deps.depends_on_binder() {
+                    return count / (u64::from(lanes) * u64::from(block));
+                }
+                count
+            })
+            .dag
     }
 
     /// The reranker's extraction. Its search has its own scale entirely, so
