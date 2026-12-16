@@ -72,9 +72,7 @@ fn selected_scalar_shaders_agree_with_live_pixel_samples() {
     let render = |kernel: &Kernel| {
         let program = lattice.compile(kernel);
         let mut result = vec![0.; 127 * 73];
-        program
-            .bind(&[])
-            .collapse_rows(PlaneRegion::rows(127, 0, 73), &mut result, 127);
+        program.collapse_rows(PlaneRegion::rows(127, 0, 73), &mut result, 127);
         result
     };
     let mut checked = 0;

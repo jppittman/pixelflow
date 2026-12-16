@@ -953,7 +953,7 @@ impl FoldHeader {
     /// This header as opaque bits, and [`FoldHeader::from_bits`] back.
     ///
     /// Three callers need exactly this and nothing else: the runtime tier's
-    /// JIT-cache key, [`canonical`](crate::key::canonical)'s content digest,
+    /// JIT-cache key, [`canonical`](crate::Term::canonical)'s content digest,
     /// and the `kernel!` macro, which emits an arena as tokens that rebuild
     /// it at load time. Each of them is *serializing* a fold rather than
     /// reasoning about one, so this is what they get — not an accessor for

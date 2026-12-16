@@ -11,7 +11,7 @@
 //! every printable glyph as one run at 16, each composed and shaped as the
 //! atlas bakes it (texel centres, `tile_px × tile_px`):
 //!
-//! - `optimize_runtime_arena` optimizes it — `None` would mean the tier
+//! - `optimize_runtime` optimizes it — `None` would mean the tier
 //!   declined, and the arena compiled would be the one written;
 //! - and the optimized term holds no reciprocal estimate and no `Dwrt`.
 //!
@@ -29,7 +29,7 @@ use pixelflow_core::Kernel;
 use pixelflow_graphics::fonts::{Font, Glyph, text};
 use pixelflow_ir::arena::{ExprArena, ExprId, ExprNode};
 use pixelflow_ir::{LatticeShape, OpKind};
-use pixelflow_search::runtime::optimize_runtime_arena;
+use pixelflow_search::runtime::optimize_runtime;
 
 const FONT_DATA: &[u8] = include_bytes!("../assets/DejaVuSansMono-Fallback.ttf");
 
@@ -70,9 +70,8 @@ fn estimates_and_derivatives(arena: &ExprArena, root: ExprId) -> usize {
 /// 0 and still optimizes.
 fn assert_optimizes_estimate_free(name: &str, glyph: &Glyph, tile: u32) {
     let kernel = at_texel_centres(glyph);
-    let (arena, root) = kernel.linked_parts();
     let shape = LatticeShape::new([tile, tile]);
-    let optimized = optimize_runtime_arena(&arena, root, shape)
+    let optimized = optimize_runtime(kernel.linked().term(), shape)
         .unwrap_or_else(|_| panic!("{name}: the runtime tier declined the glyph"));
     let (out, out_root) = &*optimized;
     assert_eq!(

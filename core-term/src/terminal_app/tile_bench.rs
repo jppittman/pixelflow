@@ -3,7 +3,7 @@ use super::*;
 use crate::ansi::{AnsiCommand, commands::CsiCommand};
 use pixelflow_codegen::emit::{CompiledKernel, compile};
 use pixelflow_graphics::render::{Frame, Pixel, color::PlatformPixel, packed::packed_kernel};
-use pixelflow_ir::{LatticeShape, OpKind, variance::compute_arena_variance};
+use pixelflow_ir::{LatticeShape, OpKind};
 use pixelflow_search::runtime::tiles::{TilePlan, applications};
 use std::time::Instant;
 
@@ -112,9 +112,14 @@ fn terminal_tile_search() {
     );
     #[cfg(feature = "metal-schedule-bench")]
     {
-        let snapshot = kernel
-            .with_buffer_data(kernels.buffers.cells, cells.as_slice().into())
-            .with_buffer_data(kernels.buffers.atlas, atlas.as_slice().into());
+        let snapshot = kernels
+            .inputs
+            .cells
+            .capture(kernel.clone(), cells.as_slice().into());
+        let snapshot = kernels
+            .inputs
+            .atlas
+            .capture(snapshot, atlas.as_slice().into());
         pixelflow_codegen::metal_bench::compare_pixels(
             "terminal",
             &snapshot,
@@ -122,9 +127,10 @@ fn terminal_tile_search() {
         )
         .expect("terminal Metal schedule comparison");
     }
-    let (a, root) = kernel.parts();
+    let mut a = pixelflow_ir::ExprArena::new();
+    let root = a.splice_term(kernel.term());
     let start = Instant::now();
-    let alternatives = applications(a, root, extent);
+    let alternatives = applications(&a, root, extent);
     let elapsed = start.elapsed();
     let plans: Vec<_> = alternatives
         .into_iter()
@@ -156,11 +162,11 @@ fn terminal_tile_search() {
             axes,
             cost,
         } = plan;
-        let variance = compute_arena_variance(arena);
+        let variance = pixelflow_ir::variance::table(arena.dag());
         let mut gathers = [0; 3];
         for (id, _) in arena.nodes() {
             if arena.kind(id) == OpKind::Gather {
-                let v = variance[id.0 as usize];
+                let v = variance[arena.at(id)];
                 gathers[if v.is_const() {
                     0
                 } else if v.is_x_invariant() {
@@ -192,10 +198,10 @@ fn terminal_tile_search() {
                     .buffers()
                     .iter()
                     .map(|d| {
-                        let data = if d.id == kernels.buffers.cells {
+                        let data = if kernels.inputs.cells.matches(d) {
                             cells.as_slice()
                         } else {
-                            assert_eq!(d.id, kernels.buffers.atlas);
+                            assert!(kernels.inputs.atlas.matches(d));
                             atlas.as_slice()
                         };
                         assert_eq!(data.len(), d.width as usize * d.height as usize);

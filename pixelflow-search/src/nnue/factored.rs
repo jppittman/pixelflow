@@ -820,14 +820,14 @@ impl CostDag for ArenaCostDag<'_> {
 /// materialises the chosen DAG and classifies that —
 /// one definition, imported, not restated.
 pub(crate) fn variance_histogram(arena: &ExprArena) -> [f32; SCALAR_FEATURE_COUNT] {
-    let variance = pixelflow_ir::variance::compute_arena_variance(arena);
-    let total = variance.len() as f32;
+    let table = pixelflow_ir::variance::table(arena.dag());
+    let total = arena.len() as f32;
     if total == 0.0 {
         return [0.0; SCALAR_FEATURE_COUNT];
     }
 
     let (mut n_const, mut n_frame, mut n_scanline, mut n_pixel) = (0u32, 0u32, 0u32, 0u32);
-    for v in &variance {
+    for v in arena.dag().iter().map(|n| table[n]) {
         if v.is_const() {
             n_const += 1;
         } else if v.is_x_invariant() && !v.depends_on_y() {

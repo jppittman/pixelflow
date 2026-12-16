@@ -62,7 +62,7 @@ fn main() {
     let program = grid.compile(&band(0.0));
     let mut block = program.block();
     BandArgs { center: 2.0 }.write_into(&mut block).expect("band arguments");
-    let bound = program.bind(&[]).with_uniforms(&block);
+    let bound = program.with_uniforms(&block);
     assert_eq!(grid.collapse(&bound).buffer(), &[0., 0., 1., 0.]);
 }
 ```

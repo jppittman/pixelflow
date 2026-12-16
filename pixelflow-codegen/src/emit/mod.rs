@@ -912,7 +912,10 @@ mod tests {
         shape: LatticeShape,
     ) -> Result<CompileResult, CompileError> {
         let scoped = Nest.then(Own).then(Layout);
-        compile_on::<B, _, _>(|_| scoped, schedule_for(term, shape, lanes_of::<B>()))
+        let mut result =
+            compile_on::<B, _, _>(|_| scoped, schedule_for(term, shape, lanes_of::<B>()))?;
+        result.code.tables = term.env().buffers.len();
+        Ok(result)
     }
 
     /// Lanes in one SIMD batch at the tier this host selected.

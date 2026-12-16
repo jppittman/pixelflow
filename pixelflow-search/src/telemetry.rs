@@ -4,7 +4,7 @@
 //!
 //! # Why a side channel, not a return value
 //!
-//! `EGraph::optimize_runtime_arena` (this crate's [`crate::runtime`]) and
+//! `EGraph::optimize_runtime` (this crate's [`crate::runtime`]) and
 //! `pixelflow_compiler::optimize::optimize` keep their existing signatures
 //! and return types unchanged — telemetry is never threaded through what
 //! either function hands back. Each production call site calls

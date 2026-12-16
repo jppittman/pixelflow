@@ -197,7 +197,7 @@ mod shared {
         let red = Kernel::x().mul(&Kernel::constant(1.0 / width as f32));
         let green = Kernel::y().mul(&Kernel::constant(1.0 / height as f32));
         let color = Rgba::from([red, green, Kernel::constant(0.25), Kernel::constant(1.0)]);
-        Scene::Packed(compile_platform_packed(&color, [width, height]).bind(&[]))
+        Scene::Packed(compile_platform_packed(&color, [width, height]).frame())
     }
 
     /// The segment's pixels as the server reads them: put into a pixmap through MIT-SHM and

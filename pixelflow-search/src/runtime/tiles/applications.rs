@@ -1,4 +1,4 @@
-//! Pointwise call search. Each call class contains a named composite and
+//! Application search. Each call class contains a named composite and
 //! its expansion. Only the extractor sees tile-local facts and prices.
 use super::super::{Job, OptimizationError, optimize_runtime, saturated_for};
 use super::{Frozen, TilePlan, runtime_optimizer, score};
@@ -24,6 +24,10 @@ pub struct ApplicationPlan {
     pub held: usize,
     /// Referent of each retained application, once per call site.
     pub retained_callees: Vec<KernelKey>,
+    /// Applications linked to sampled storage, once per surviving site.
+    pub sampled: Vec<KernelKey>,
+    #[cfg(test)]
+    saturation: Option<std::sync::Arc<super::super::Saturated>>,
 }
 
 struct Prices {
@@ -107,6 +111,9 @@ pub fn applications(a: &ExprArena, root: ExprId, extent: [u32; 2]) -> Vec<Applic
                 calls: 0,
                 held: 0,
                 retained_callees: Vec::new(),
+                sampled: vec![],
+                #[cfg(test)]
+                saturation: None,
             })
             .collect();
     }
@@ -126,7 +133,9 @@ pub(in crate::runtime) fn frame(
     {
         return None;
     }
-    if !super::pointwise(term) {
+    // Closed reductions can move as a unit. Never lift a call out of a
+    // binder it reads, or substitute before symbolic differentiation.
+    if !closed_calls(term) {
         return None;
     }
     Some(search(term, shape.extent(), |_, _, _| None).map(|plans| {
@@ -135,16 +144,86 @@ pub(in crate::runtime) fn frame(
     }))
 }
 
+fn closed_calls(term: Term<'_>) -> bool {
+    !term
+        .node()
+        .descendants()
+        .any(|n| matches!(*n, ExprData::Apply(_)) && n.free_index().is_some())
+        && super::linked_all(term, |n| !matches!(*n, ExprData::Op(OpKind::Dwrt)))
+}
+
 pub(super) fn search(
     term: Term<'_>,
     extent: [u32; 2],
     factor: impl Fn(Node<'_, ExprData>, Variance, [u32; 2]) -> Option<(usize, u32)>,
+) -> Result<Vec<ApplicationPlan>, OptimizationError> {
+    search_with(term, extent, factor, |_, _, _| None)
+}
+
+/// An authorized implementation of a named call in its local coordinates.
+pub struct Bake {
+    /// Filtered read from a prospective plane.
+    pub read: Kernel,
+    /// Amortized setup cost per frame.
+    pub setup: u128,
+}
+
+/// Offer filtered implementations only after exact saturation.
+/// The callback sees each site's actual arguments in frame coordinates.
+///
+/// # Errors
+/// Returns the same admission errors as exact application search.
+pub fn repeated(
+    term: Term<'_>,
+    extent: [u32; 2],
+    offer: impl FnMut(KernelKey, &ExprArena, [ExprId; 2]) -> Option<Bake>,
+) -> Result<ApplicationPlan, OptimizationError> {
+    assert!(
+        closed_calls(term),
+        "reconstruction requires closed calls after differentiation"
+    );
+    let mut plans = search_with(term, extent, |_, _, _| None, offer)?;
+    Ok(plans.pop().expect("frame traversal"))
+}
+
+fn search_with(
+    term: Term<'_>,
+    extent: [u32; 2],
+    factor: impl Fn(Node<'_, ExprData>, Variance, [u32; 2]) -> Option<(usize, u32)>,
+    mut offer: impl FnMut(KernelKey, &ExprArena, [ExprId; 2]) -> Option<Bake>,
 ) -> Result<Vec<ApplicationPlan>, OptimizationError> {
     let mut optimizer = runtime_optimizer(LatticeShape::new(extent));
     // The search builds, so it builds in an arena of its own: the term, and
     // what it reaches, spliced once.
     let mut source = ExprArena::new();
     let root = source.splice_term(term);
+    // A parent expansion can expose another call. Give that subexpression
+    // its own exact alternative in caller coordinates, even under a Ref.
+    if source.nodes().any(|(_, n)| match n {
+        ExprNode::Apply(k, ..) | ExprNode::Ref(k) => KernelStore::resolve(k)
+            .expect("named body")
+            .root()
+            .names_a_kernel(),
+        _ => false,
+    }) {
+        use pixelflow_ir::passes::{expand_refs, open_calls};
+        let mut opened = source.clone();
+        let mut r = open_calls(&mut opened, root, |_, _, _| {});
+        while opened.at(r).names_a_kernel() {
+            let mut inner = vec![];
+            r = open_calls(&mut opened, r, |k, args, _| inner.push((k, args)));
+            for (k, args) in inner {
+                if args.iter().any(|&arg| opened.free_index(arg).is_some()) {
+                    continue;
+                }
+                let [x, y] = args.map(|arg| {
+                    let arg = expand_refs(&mut opened, arg);
+                    source.splice(&opened, arg)
+                });
+                source.push_apply(k, x, y);
+            }
+        }
+    }
     let a = &source;
     let var = variance::table(a.dag());
     let mut calls = BTreeMap::new();
@@ -229,6 +308,7 @@ pub(super) fn search(
             };
             let mut facts = vec![];
             let mut blocks = BTreeMap::new();
+            let mut sampled = std::collections::BTreeSet::new();
             let mut links = BTreeMap::new();
             for (&key, call) in &calls {
                 let mut body = ExprArena::new();
@@ -256,26 +336,30 @@ pub(super) fn search(
                     }
                     v
                 };
+                let measure = |arena: &ExprArena, root: ExprId| {
+                    let formal = variance::table(arena.dag());
+                    let work = arena
+                        .nodes()
+                        .map(|(id, _)| {
+                            let scope = pullback(formal[arena.at(id)]);
+                            prices.base.cost(arena.kind(id)) as u128
+                                * u128::from(shape.evals(scope))
+                        })
+                        .sum::<u128>();
+                    (work, pullback(formal[arena.at(root)]))
+                };
                 let child = bodies
                     .entry((call.callee, tile, actual.map(Variance::bits)))
                     .or_insert_with(|| -> Result<Body, OptimizationError> {
                         let k = KernelStore::resolve(call.callee).expect("interned child");
                         let optimized = optimize_runtime(k.term(), child_shape(shape, actual))?;
                         let (arena, root) = &*optimized;
-                        let formal = variance::table(arena.dag());
-                        let work = arena
-                            .nodes()
-                            .map(|(id, _)| {
-                                let scope = pullback(formal[arena.at(id)]);
-                                prices.base.cost(arena.kind(id)) as u128
-                                    * u128::from(shape.evals(scope))
-                            })
-                            .sum();
+                        let (work, variance) = measure(arena, *root);
                         Ok(Body {
                             arena: arena.clone(),
                             root: *root,
                             work,
-                            variance: pullback(formal[arena.at(*root)]),
+                            variance,
                         })
                     })
                     .as_ref()
@@ -289,12 +373,30 @@ pub(super) fn search(
                     })
                     .sum();
                 // The DP multiplies a leaf's unit cost by its frequency.
-                let price =
-                    (child.work + arguments).div_ceil(u128::from(shape.evals(child.variance)));
+                let mut work = child.work;
+                let mut implementation = None;
+                if let Some(bake) = offer(call.callee, &body, args) {
+                    let mut read = ExprArena::new();
+                    let r = read.splice_term(bake.read.term());
+                    let (lookup, variance) = measure(&read, r);
+                    let cost = lookup + bake.setup;
+                    // Both implementations occupy the same opaque leaf.
+                    // Keep only the cheaper price for the DAG competition
+                    // with expansion. Never assert filtered equality.
+                    if cost < work && variance == child.variance {
+                        sampled.insert(key);
+                        work = cost;
+                        implementation = Some(bake.read);
+                    }
+                }
+                let price = (work + arguments).div_ceil(u128::from(shape.evals(child.variance)));
                 prices
                     .calls
                     .insert(key, usize::try_from(price).expect("call price overflow"));
-                let r = body.splice(&child.arena, child.root);
+                let r = match implementation {
+                    Some(read) => body.splice_term(read.term()),
+                    None => body.splice(&child.arena, child.root),
+                };
                 let result = body.warp(r, args);
                 links.insert(key, (body, result));
             }
@@ -307,18 +409,20 @@ pub(super) fn search(
                     shape,
                 },
             );
-            let (mut out, r) = dag.materialize(&view);
+            let (mut out, r) = dag.to_arena(&view);
             #[cfg(feature = "saturation-telemetry")]
             if tile == extent {
                 obtained.record(dag.report, &out, r);
             }
-            let retained_callees: Vec<_> = out
+            let (sampled, retained): (Vec<_>, Vec<_>) = out
                 .nodes()
                 .filter_map(|(_, n)| match n {
-                    ExprNode::Ref(key) => Some(calls[&key].callee),
+                    ExprNode::Ref(key) => Some(key),
                     _ => None,
                 })
-                .collect();
+                .partition(|k| sampled.contains(k));
+            let callee = |key| calls[&key].callee;
+            let retained_callees: Vec<_> = retained.into_iter().map(callee).collect();
             let linked = pixelflow_ir::passes::link(&mut out, r, &links);
             let mut clean = ExprArena::new();
             let root = clean.splice(&out, linked);
@@ -342,6 +446,9 @@ pub(super) fn search(
                 calls: calls.len(),
                 held: retained_callees.len(),
                 retained_callees,
+                sampled: sampled.into_iter().map(callee).collect(),
+                #[cfg(test)]
+                saturation: Some(obtained.saturated.clone()),
             });
         }
     }
@@ -380,6 +487,49 @@ fn child_shape(parent: LatticeShape, [a, b]: [Variance; 2]) -> LatticeShape {
 mod tests {
     use super::*;
     use pixelflow_ir::arena::{BufferDecl, BufferIdentity};
+
+    #[test]
+    fn one_saturation_with_and_without_reconstruction() {
+        let x = Kernel::x();
+        let y = Kernel::y();
+        let art = Kernel::sum_over(3, |i| (0..12).fold(x.mul(&y).add(i), |v, _| v.sin()));
+        let moving = art.at(x.add(&pixelflow_ir::Uniform::new(0.).kernel()), y);
+        let mut a = ExprArena::new();
+        let slot = a.declare_buffer(BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 32,
+            height: 32,
+        });
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let r = a.push_gather(slot, x, y);
+        let read = Kernel::from_parts(a, r);
+        let priced = |setup| {
+            repeated(moving.term(), [32; 2], |_, _, _| {
+                Some(Bake {
+                    read: read.clone(),
+                    setup,
+                })
+            })
+            .unwrap()
+        };
+        let cheap = priced(1);
+        let exact = search(moving.term(), [32; 2], |_, _, _| None)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let costly = priced(1_000_000_000);
+        assert_eq!(cheap.sampled.len(), 1);
+        assert_eq!(cheap.plan.arena.buffers().len(), 1);
+        for plan in [exact, costly] {
+            assert!(std::sync::Arc::ptr_eq(
+                plan.saturation.as_ref().unwrap(),
+                cheap.saturation.as_ref().unwrap()
+            ));
+            assert!(plan.sampled.is_empty());
+            assert!(plan.plan.arena.buffers().is_empty());
+        }
+    }
 
     #[test]
     fn nested_warps_share_their_callers_domain() {

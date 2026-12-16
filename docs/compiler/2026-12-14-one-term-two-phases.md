@@ -1,6 +1,10 @@
 # One term representation, two phases (Stage D for a kernel's consumers)
 
-**Status:** decided, implementing. **Date:** 2026-12-14.
+**Status:** done through U6 (2026-12-14): `Kernel::{parts, linked_parts}`,
+the kernel's arena form and `expr::{to_arena, from_arena}` are gone, and every
+reader takes a `Term`. Optional U7 (an opaque `ExprId`, deleting
+`ExprNode`/`ExprChildren`/`NaryChildren`) is not done and needs sign-off.
+**Date:** 2026-12-14.
 **Follows:** `docs/language/2026-12-14-composition-shares.md` ("Stage 1"), and
 `docs/archive/plans/2026-09-09-exprarena-on-dag.md` §3–§6 (Stage D).
 **Owner's decision:** `Kernel::parts()`, `Kernel::linked_parts()` and the
@@ -81,22 +85,26 @@ the arity-tag distinction, `compute_arena_variance`'s `Vec` indexed by
 
 ## 2. API (pixelflow-ir unless noted)
 
-**New, additive; nothing is widened:**
+**New, additive; nothing is widened.** The public surface as merged, after the
+owner's review ("what are we exposing and why?") cut four items: `Term::
+composition_key`, `Term::buffer_decl`/`uniform_decl` (`env()` covers them),
+`ExprArena::env` (`arena.term(id).env()`), and `ExprArena::finish` (a rewrite
+template now holds its arena and roots, `TemplatePattern::new`).
 
 ```rust
 pub struct Term<'a> { node: Node<'a, ExprData>, env: &'a Environment }  // Copy
 impl<'a> Term<'a> {
-    pub fn new(node, env) -> Self; pub fn node(self); pub fn env(self);
-    pub fn buffer_decl(self, BufferId) -> &'a BufferDecl;
-    pub fn uniform_decl(self, UniformId) -> &'a UniformDecl;
+    pub fn node(self); pub fn env(self);
+    pub fn at(self, Node) -> Self;      // another node of the same graph; refuses a foreign one
+    pub fn closed(Node) -> Self;        // declares nothing; refuses a leaf that reads a declaration
     pub fn canonical(self) -> key::Canonical;          // was key::canonical(arena, root)
-    #[cfg(feature = "std")] pub fn composition_key(self) -> Vec<u8>;
     pub fn key(self) -> KernelKey;                     // was KernelKey::of(arena, root)
     pub fn node_count(self) -> usize;                  // distinct structural nodes
-}
+}   // `Term::new` is crate-private: nothing can check a node and an environment belong together
 impl Node<'_, ExprData> { free_index, known_range, fold_header, names_a_kernel, variance }
 pub fn variance::table(&Dag<ExprData>) -> SideTable<Variance>;   // was compute_arena_variance
-impl ExprArena { term(id), at(id), id_of(node) /* checks DagIdentity */, dag(), env(),
+pub fn OpKind::takes(self, count) -> bool;   // the one arity rule: its own, or any for Tuple
+impl ExprArena { term(id), at(id), id_of(node) /* checks DagIdentity */, dag(),
                  splice_term(Term) -> ExprId /* interns; dag.iter() order, reachable only */ }
 impl Kernel { term(), env(), #[cfg(feature = "std")] linked() -> Kernel }
 ```
