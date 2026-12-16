@@ -1,0 +1,122 @@
+name: Core Term macOS release
+on:
+  workflow_run:
+    workflows: [Core Term release notification]
+    types: [completed]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  authorize:
+    if: >-
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      (github.event_name == 'workflow_dispatch' || github.event_name == 'push' ||
+       (github.event.workflow_run.event == 'release' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        github.event.workflow_run.head_sha == github.sha))
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github
+      - if: github.event_name == 'workflow_run'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I .github/release_gate.py
+
+      - name: Exercise release gates with synthetic events
+        run: python3 -B .github/test_release.py -v ReleaseTests.test_notification ReleaseTests.test_metadata
+
+  package:
+    needs: authorize
+    outputs:
+      digest: ${{ steps.binary.outputs.digest }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          lfs: true
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check revision and assemble arm64 bundle
+        shell: bash
+        id: binary
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(uname -m)" = arm64
+          app=CoreTerm.app/Contents
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/unsigned-target"
+          cargo rustc --locked --release -p core-term --bin core-term -- -C link-arg=-Wl,-no_adhoc_codesign
+          install -m755 "$CARGO_TARGET_DIR/release/core-term" "$app/MacOS/CoreTerm"
+          install -m644 assets/icons/icon.icns pixelflow-graphics/assets/NotoSansMono-Regular.ttf "$app/Resources/"
+          plutil -lint "$app/Info.plist"
+          test -x "$app/MacOS/CoreTerm"
+          for src in assets/icons/icon.icns pixelflow-graphics/assets/NotoSansMono-Regular.ttf; do
+            hash=$(git show "HEAD:$src" | awk -F: '/^oid sha256:/{print $2}')
+            echo "$hash  $app/Resources/${src##*/}" | shasum -a 256 -c -
+          done
+          digest=$(shasum -a 256 "$app/MacOS/CoreTerm" | cut -d' ' -f1)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "CoreTerm $GITHUB_SHA SHA-256 $digest" >> "$GITHUB_STEP_SUMMARY"
+      - name: Test package rejection and release gates
+        run: python3 -B -m unittest discover -v -s .github -p 'test_*.py'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        id: upload
+        with:
+          name: macos-input-${{ github.run_attempt }}
+          path: CoreTerm.app/Contents/MacOS/CoreTerm
+          if-no-files-found: error
+          retention-days: 2
+
+  dry-run:
+    needs: package
+    permissions:
+      contents: read
+      actions: read
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          lfs: true
+          sparse-checkout: |
+            /.gitattributes
+            /.github/
+            /core-term/build.rs
+            /assets/icons/icon.icns
+            /pixelflow-graphics/assets/NotoSansMono-Regular.ttf
+          sparse-checkout-cone-mode: false
+      - name: Receive and reconstruct without signing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT: ${{ needs.package.outputs.artifact }}
+          DIGEST: ${{ needs.package.outputs.digest }}
+        run: bash .github/receive_core_term.sh
+      - name: Verify dry run has no signature
+        shell: bash
+        run: |
+          set -euo pipefail
+          otool -l "$RUNNER_TEMP/payload/CoreTerm.app/Contents/MacOS/CoreTerm" |
+            awk '/LC_CODE_SIGNATURE/{exit 1} END{if (!NR) exit 1}'
+          echo "Unsigned CoreTerm reconstruction passed" >> "$GITHUB_STEP_SUMMARY"
+
+  distribute:
+    needs: [package, dry-run]
+    if: github.event_name == 'workflow_run' && vars.MACOS_SIGNING == 'true'
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/developer-id.yaml
+    with:
+      digest: ${{ needs.package.outputs.digest }}
+      artifact: ${{ needs.package.outputs.artifact }}
