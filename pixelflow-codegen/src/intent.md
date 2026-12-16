@@ -3,6 +3,7 @@
 **Is.** The target selection boundary of the compiler.
 
 ## Owns
+- `pipeline.rs` validates extracted column products against the scheduled reduction and its memory guards before native selection.
 - `mod.rs` routes native ISA selection, executable storage and the JIT cache.
 - `backend.rs` runs the optimizer and restores canonical argument order for every target.
 - `schedule.rs` legalizes a lattice traversal and determines loop nesting and arm ownership.
