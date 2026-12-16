@@ -140,6 +140,20 @@ fn atan2_takes_y_as_the_receiver_and_x_as_the_argument_in_every_quadrant() {
 }
 
 #[test]
+fn atan2_measures_steep_angles_from_the_signed_vertical_axis() {
+    let angle = kernel!(|| Y.atan2(X));
+    let row = Lattice::index(5);
+    let x = Kernel::x().sub(&2.0.into());
+    for y in [-4.0_f32, 4.0] {
+        let measured = row.bake(&angle.at(&x, y));
+        for (i, &v) in measured.buffer().iter().enumerate() {
+            let expected = y.atan2(i as f32 - 2.0);
+            assert_within("steep atan2", v, expected, 0.001);
+        }
+    }
+}
+
+#[test]
 fn atan_asin_and_acos_match_std_inside_their_polynomial_range() {
     let atan = kernel!(|| X.atan());
     let asin = kernel!(|| X.asin());
