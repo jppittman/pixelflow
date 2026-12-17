@@ -18,6 +18,14 @@ function point(canvas,e) {
     return [pixel(e.clientX-left,width,canvas.width), pixel(e.clientY-top,height,canvas.height)];
 }
 
+// Check at swap time: focus may change while a GPU renderer initializes.
+export function replaceCanvas(mount,canvas) {
+    const previous=mount.querySelector("canvas");
+    const transfer=previous && previous===mount.getRootNode().activeElement;
+    mount.replaceChildren(canvas);
+    if (transfer) canvas.focus({preventScroll:true});
+}
+
 // Listen on the stable mount because changing renderers replaces the canvas.
 export function installInput({mount,app,signal,fail,activate,invalidate}) {
     function listen(target,type,handle) {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {installInput} from "./input.js";
+import {installInput,replaceCanvas} from "./input.js";
 
 class Canvas {
     width=960;
@@ -95,4 +95,41 @@ test("gameplay keys belong to the focused mount",()=>{
     assert.deepEqual(calls,[]);
     fire("keydown",{key:"p"});
     assert.deepEqual(calls,[["key",112,0]]);
+});
+
+function rendererFixture() {
+    const root={activeElement:null};
+    const mount={
+        querySelector() { return this.canvas; },
+        getRootNode() { return root; },
+        replaceChildren(canvas) {
+            if (root.activeElement===this.canvas) root.activeElement=null;
+            this.canvas=canvas;
+        },
+    };
+    const canvas=()=>({focus() { root.activeElement=this; }});
+    const simd=canvas(), gpu=canvas();
+    replaceCanvas(mount,simd);
+    assert.equal(root.activeElement,null);
+    return {root,mount,simd,gpu};
+}
+
+test("renderer swaps transfer canvas focus in both directions",()=>{
+    const {root,mount,simd,gpu}=rendererFixture();
+    simd.focus();
+    replaceCanvas(mount,gpu);
+    assert.equal(root.activeElement,gpu);
+    replaceCanvas(mount,simd);
+    assert.equal(root.activeElement,simd);
+});
+
+test("renderer swaps preserve focus on external controls and the mount",()=>{
+    const {root,mount,simd,gpu}=rendererFixture();
+    const selector={};
+    root.activeElement=selector;
+    replaceCanvas(mount,gpu);
+    assert.equal(root.activeElement,selector);
+    root.activeElement=mount;
+    replaceCanvas(mount,simd);
+    assert.equal(root.activeElement,mount);
 });
