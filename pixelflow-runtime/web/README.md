@@ -102,8 +102,9 @@ const runtime = await openRuntime({
 const {input, select} = runtime.play();
 ```
 
-With `browserInput` enabled, the driver forwards character and navigation
-keys, canvas mouse buttons, motion, wheel and focus through `EngineEvent`.
+With `browserInput` enabled, keyboard events are scoped to the mount and
+its descendants. Make the mount focusable with `tabindex="0"`. The driver
+forwards keys, canvas mouse buttons, motion, wheel and focus through `EngineEvent`.
 Tab stays with the browser unless the focused application reports that
 its current screen uses Tab. Shift+Tab always navigates backward. Escape
 still reaches the application and releases the next Tab. Explain this

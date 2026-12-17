@@ -29,11 +29,11 @@ export function installInput({mount,app,signal,fail,activate,invalidate}) {
 
     let releaseTab=false;
     listen(mount,"focusin",()=>{ releaseTab=false; });
-    listen(window,"keydown",e=>{
+    listen(mount,"keydown",e=>{
         if (e.defaultPrevented || e.isComposing || e.ctrlKey || e.altKey || e.metaKey) return;
         if (e.target.isContentEditable || e.target.closest?.("input,textarea,select,button,a")) return;
         if (e.key==="Tab") {
-            if (!mount.contains(e.target) || e.shiftKey || releaseTab || !app.wants_tab?.()) return;
+            if (e.shiftKey || releaseTab || !app.wants_tab?.()) return;
         }
         // Escape still reaches the application (cancel, back, pause).
         releaseTab=e.key==="Escape";

@@ -13,7 +13,9 @@ function fixture(usesTab=false) {
     globalThis.HTMLCanvasElement=Canvas;
     const listeners=new Map(), calls=[];
     const canvas=new Canvas();
-    const mount=globalThis.window={
+    const globalListeners=new Map();
+    globalThis.window={addEventListener(type,fn) { globalListeners.set(type,fn); }};
+    const mount={
         addEventListener(type,fn) { listeners.set(type,fn); },
         querySelector() { return canvas; },
         contains(target) { return target===canvas; },
@@ -25,8 +27,10 @@ function fixture(usesTab=false) {
         (...args)=>calls.push([name,...args])});
     installInput({mount,app,activate(){},invalidate(){},fail(error){throw error;}});
     function fire(type,props={}) {
-        listeners.get(type)({target:canvas,clientX:181,clientY:266.5,pointerId:1,
-            isPrimary:true,pointerType:"mouse",button:0,preventDefault(){},...props});
+        const event={target:canvas,clientX:181,clientY:266.5,pointerId:1,
+            isPrimary:true,pointerType:"mouse",button:0,preventDefault(){},...props};
+        if (mount.contains(event.target)) listeners.get(type)?.(event);
+        globalListeners.get(type)?.(event);
     }
     return {fire,calls};
 }
@@ -81,4 +85,14 @@ test("only opted-in plain Tab is captured and Escape releases browser focus",()=
         assert.equal(prevented,Number(usesTab));
         assert.deepEqual(calls,usesTab ? [["key",-4,0],["key",-2,0]] : [["key",-2,0]]);
     }
+});
+
+test("gameplay keys belong to the focused mount",()=>{
+    const {fire,calls}=fixture(true);
+    for (const key of ["p","Tab","Escape","ArrowDown"," "]) {
+        fire("keydown",{key,target:{},preventDefault(){assert.fail("captured "+key);}});
+    }
+    assert.deepEqual(calls,[]);
+    fire("keydown",{key:"p"});
+    assert.deepEqual(calls,[["key",112,0]]);
 });
