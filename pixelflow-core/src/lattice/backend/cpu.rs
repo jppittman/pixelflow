@@ -140,6 +140,12 @@ impl Lattice {
             let [ex, ey] = self.extent.map(|e| e as usize);
             return DiscreteManifold::new(Vec::new(), ex, ey);
         }
+        if self.extent[1] == 1
+            && self.extent[0] >= 8192
+            && let Some(schedule) = crate::lattice::quotient::Quotient::choose(kernel, self.len())
+        {
+            return schedule.collapse(&[]);
+        }
         self.collapse(&self.compile(kernel))
     }
 }

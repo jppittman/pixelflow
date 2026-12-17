@@ -638,3 +638,6 @@ mod tests {
         );
     }
 }
+
+mod monoid;
+pub use monoid::MonoidRewrite;

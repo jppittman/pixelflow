@@ -423,6 +423,23 @@ reductions, tails and unsupported schedules retain the ordinary traversal.
 The grouping rule is specialized to ordered collection. Extending it to other
 targets requires target-specific pricing and execution tests.
 
+### Products of a finite demand and reduction
+
+For large one-dimensional CPU bakes, [domain search](../pixelflow-search/src/egraph/quotient.rs)
+can factor a unit-stride reduction whose predicate compares the binder with
+the output index and whose excluded terms are the identity. An isolated
+graph starts with the direct demand. Bisection introduces ordered pairs
+with identity padding. Reassociation combines adjacent factors. The
+[occurrence matcher](../pixelflow-search/src/egraph/occurrences.rs) also
+serves associative and commutative expression templates.
+
+The DAG extractor uses a heuristic for setup and tabulation. The
+[lattice schedule](../pixelflow-core/src/lattice/quotient.rs) can lower
+up to one residual word of output digits per stage. Floating-point terms
+can regroup. The [whole-demand example](../pixelflow-core/examples/whole_demand.rs)
+compares first use, and [choices](../pixelflow-core/examples/choices.rs)
+checks prepared execution. Nonbinary factors and GPU execution remain open.
+
 ### Deferred compiler work
 
 1. **Backend legalization.** Keep reference expansion and differentiation

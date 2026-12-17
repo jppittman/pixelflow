@@ -1817,6 +1817,19 @@ fn plan_shape<S: NodeSink>(sink: &mut S, plan: &super::fold_rules::Plan) -> Opti
     };
     for entry in &plan.nodes {
         let id = match entry {
+            HeadNode::Partition {
+                width,
+                demand,
+                cells,
+                radix,
+                inner,
+            } => sink.make(ENode::Partition {
+                width: *width,
+                demand: *demand,
+                cells: *cells,
+                radix: *radix,
+                inner: inner.map(|i| resolve(i, &planned)),
+            }),
             HeadNode::Pair(ids) => sink.make(ENode::Pair(ids.map(|v| resolve(v, &planned)))),
             HeadNode::Const(lit) => sink.make(ENode::Const(*lit)),
             HeadNode::Op { op, children } => {
@@ -1859,7 +1872,8 @@ fn plan_shape<S: NodeSink>(sink: &mut S, plan: &super::fold_rules::Plan) -> Opti
 /// saturation as the jet fallback.
 fn derivative_shape<S: NodeSink>(sink: &mut S, inner: &ENode, var: u8) -> EClassId {
     let (op, children) = match inner {
-        ENode::Collect { .. }
+        ENode::Partition { .. }
+        | ENode::Collect { .. }
         | ENode::At { .. }
         | ENode::Pair(_)
         | ENode::Lift { .. }

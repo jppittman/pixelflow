@@ -373,7 +373,8 @@ impl CostModel {
     #[must_use]
     pub fn node_op_cost(&self, node: &ENode) -> usize {
         match node {
-            ENode::Collect { .. }
+            ENode::Partition { .. }
+            | ENode::Collect { .. }
             | ENode::At { .. }
             | ENode::Pair(_)
             | ENode::Lift { .. }

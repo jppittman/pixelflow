@@ -223,6 +223,15 @@ impl DerefMut for Operands {
 /// three binaries (`FoldHeader`'s doc).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ENode {
+    /// Equivalent decompositions of a closed domain within one family.
+    /// The outer demand fixes the body and algebra for this scheduling graph.
+    Partition {
+        width: u32,
+        demand: u32,
+        cells: u8,
+        radix: u32,
+        inner: Option<EClassId>,
+    },
     /// A symbolic extent, bound only by extraction.
     Extent(u8),
     /// Left fold of ordered concatenation over blocks of adjacent samples.
@@ -504,7 +513,8 @@ impl ENode {
             ENode::Param(_) => Some(OpKind::Param),
             ENode::Reduce { .. } => Some(OpKind::Reduce),
             ENode::Op { .. } | ENode::Shift { .. } => self.op(),
-            ENode::Extent(_)
+            ENode::Partition { .. }
+            | ENode::Extent(_)
             | ENode::Collect { .. }
             | ENode::At { .. }
             | ENode::Pair(_)
@@ -551,6 +561,7 @@ impl ENode {
     #[must_use]
     pub fn children_slice(&self) -> &[EClassId] {
         match self {
+            ENode::Partition { inner, .. } => inner.as_slice(),
             ENode::Collect { children, .. } | ENode::Pair(children) => children,
             ENode::At { body, .. } => core::slice::from_ref(body),
             ENode::Lift { children, .. } => children,
@@ -570,6 +581,7 @@ impl ENode {
     /// the only reason a caller should want it.
     pub fn children_slice_mut(&mut self) -> &mut [EClassId] {
         match self {
+            ENode::Partition { inner, .. } => inner.as_mut_slice(),
             ENode::Collect { children, .. } | ENode::Pair(children) => children,
             ENode::At { body, .. } => core::slice::from_mut(body),
             ENode::Lift { children, .. } => children,
@@ -623,6 +635,7 @@ impl ENode {
         match self {
             ENode::Extent(_) => Variance::CONST,
             ENode::At { body, .. } => child(*body),
+            ENode::Partition { .. } => Variance::CONST,
             ENode::Pair([l, r]) => child(*l).union(child(*r)),
             ENode::Lift { children, .. } => children
                 .iter()
