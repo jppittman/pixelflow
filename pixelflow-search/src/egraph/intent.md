@@ -5,6 +5,7 @@ meaning, grown by rewrite rules under a budget counted in rule applications, and
 under a cost. `Optimizer::run` is its one entry; the five laws of §8 are its contract.
 
 ## Owns
+- The demand-local domain graph in `quotient.rs` rewrites masked finite reductions by bisection and ordered product associativity. Expression templates and domain cells share the multiset matcher in `occurrences.rs`. The normal DAG extractor prices the alternatives. Only exact unit-stride order comparisons with a binder-only payload and identity padding qualify.
 - `traversal.rs` derives ordered products of adjacent batches on the saturated scalar graph and checks which products realize the extracted term.
 - The store and the runner: `EGraph` (hash-consing, `union`, `rebuild`; a node arena whose index is the
   node's id and its provenance tag, a member list per class threaded through the arena (`next` per node,

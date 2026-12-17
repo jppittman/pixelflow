@@ -51,9 +51,11 @@ mod live;
 #[cfg(feature = "provenance-journal")]
 mod labeler;
 mod node;
+mod occurrences;
 pub mod ops;
 pub mod optimizer;
 pub mod provenance;
+pub mod quotient;
 pub mod rewrite;
 pub mod rule_order;
 pub mod rules;

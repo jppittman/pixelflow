@@ -6,6 +6,7 @@
 `Manifold` is the kernel compiled at a lattice's shape.
 
 ## Owns
+- `quotient.rs` compiles the extracted product factors into ordinary lattice collapses. Whole one-dimensional CPU bakes can compare direct evaluation with staged execution. Prepared schedules accept immutable input snapshots. Floating-point reductions can regroup terms.
 - `RecordKernel<R>` and `RecordTable<R>` project existing scalar handles.
   `RecordManifold<R>` compiles distinct CPU planes at one extent, shares
   comparison units and binds a single argument snapshot to every plane.

@@ -109,6 +109,14 @@ pub enum HeadRef {
 /// op the graph holds (`Gather`, the masks), not only those a template may name.
 #[derive(Clone, Debug)]
 pub enum HeadNode {
+    /// An ordered product with an optional quotient family.
+    Partition {
+        width: u32,
+        demand: u32,
+        cells: u8,
+        radix: u32,
+        inner: Option<HeadRef>,
+    },
     /// Product of two subexpressions in the plan.
     Pair([HeadRef; 2]),
     /// A literal.
@@ -144,7 +152,7 @@ pub struct Plan {
 
 /// A [`Plan`] under construction.
 #[derive(Default)]
-struct PlanBuilder {
+pub(crate) struct PlanBuilder {
     nodes: Vec<HeadNode>,
 }
 
@@ -165,12 +173,12 @@ impl PlanBuilder {
     }
 
     /// A literal.
-    fn constant(&mut self, value: f32) -> HeadRef {
+    pub(crate) fn constant(&mut self, value: f32) -> HeadRef {
         self.push(HeadNode::Const(Lit::Real(value)))
     }
 
     /// An operation over earlier entries or existing classes.
-    fn op(&mut self, op: OpKind, children: Vec<HeadRef>) -> HeadRef {
+    pub(crate) fn op(&mut self, op: OpKind, children: Vec<HeadRef>) -> HeadRef {
         self.push(HeadNode::Op { op, children })
     }
 
@@ -187,7 +195,7 @@ impl PlanBuilder {
     }
 
     /// The finished plan, rooted at `root`.
-    fn finish(self, root: HeadRef) -> Plan {
+    pub(crate) fn finish(self, root: HeadRef) -> Plan {
         Plan {
             nodes: self.nodes,
             root,
