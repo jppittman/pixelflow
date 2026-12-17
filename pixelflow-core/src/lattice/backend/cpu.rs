@@ -1,5 +1,5 @@
-use super::{Collapse, Kernel, LatticeBackend};
-use crate::{Cpu, DiscreteManifold, IndexRange, Lattice, Manifold, PlaneRegion, lattice::manifold};
+use super::{Borrowed, Collapse, Kernel, LatticeBackend};
+use crate::{Cpu, DiscreteManifold, IndexRange, Lattice, Manifold, lattice::manifold};
 use alloc::{vec, vec::Vec};
 impl LatticeBackend for Cpu {
     type Baked = DiscreteManifold;
@@ -68,24 +68,56 @@ impl Lattice {
 impl Collapse for Manifold {
     type Table = DiscreteManifold;
 
-    fn collapse_on(&self, grid: &Lattice) -> DiscreteManifold {
+    fn collapse_on(&self, grid: Lattice) -> DiscreteManifold {
         let [ex, ey] = grid.extent.map(|e| e as usize);
-        let mut buffer = vec![0.0f32; grid.len()];
-        if !grid.is_empty() {
-            let band = manifold::PlaneRegion::at_index(ex, ey, 0, 0);
-            self.collapse_rows(band, &mut buffer, ex);
+        IndexRange::new(0, 0, ex, ey).tabulate(self)
+    }
+}
+
+impl Collapse<Borrowed<'_>> for Manifold {
+    type Table = ();
+
+    fn collapse_on(&self, grid: Lattice<Borrowed<'_>>) {
+        let [width, rows] = grid.extent.map(|e| e as usize);
+        let Borrowed {
+            origin: [x, y],
+            words,
+        } = grid.backend;
+        assert_eq!(
+            width.checked_mul(rows),
+            Some(words.len()),
+            "invalid dense raster length"
+        );
+        if !words.is_empty() {
+            crate::raster::rasterize(self, IndexRange::new(x, y, width, rows), words);
         }
-        DiscreteManifold::new(buffer, ex, ey)
+    }
+}
+
+impl<B> Lattice<B> {
+    /// Tabulate a prepared demand into this lattice's storage.
+    pub fn collapse<M: Collapse<B>>(self, manifold: &M) -> M::Table {
+        manifold.collapse_on(self)
     }
 }
 
 impl Lattice {
-    /// Tabulate a compiled demand with its inputs supplied. Each distinct
-    /// output runs one whole-domain loop, sampling at integer indices.
-    /// An empty domain yields empty planes without entering generated code.
+    /// Borrow dense storage for a range of global integer indices.
     #[must_use]
-    pub fn collapse<M: Collapse>(&self, manifold: &M) -> M::Table {
-        manifold.collapse_on(self)
+    pub fn from_buffer(range: IndexRange, words: &mut [f32]) -> Lattice<Borrowed<'_>> {
+        assert_eq!(
+            range.width().checked_mul(range.rows()),
+            Some(words.len()),
+            "invalid dense raster length"
+        );
+        Lattice {
+            extent: [range.width(), range.rows()]
+                .map(|n| u32::try_from(n).expect("range exceeds lattice extent")),
+            backend: Borrowed {
+                origin: [range.x0(), range.y0()],
+                words,
+            },
+        }
     }
 
     /// Compile and collapse a closed field at the default uniform values.
@@ -122,35 +154,16 @@ impl IndexRange {
     pub fn bake(&self, kernel: &Kernel) -> DiscreteManifold {
         assert!(!self.is_empty(), "IndexRange::bake: {self:?} is empty");
         let bound = Manifold::compile(kernel, [self.width() as u32, self.rows() as u32]);
-        let mut buffer = vec![0.0f32; self.width() * self.rows()];
-        bound.collapse_rows(
-            PlaneRegion::at_index(self.width(), self.rows(), self.x0(), self.y0()),
-            &mut buffer,
-            self.width(),
-        );
-        DiscreteManifold::new(buffer, self.width(), self.rows())
+        self.tabulate(&bound)
     }
-}
 
-impl crate::Manifold {
-    /// Fill one row using the power-of-two regions prepared for a device pull.
-    pub fn collapse_into(&self, range: IndexRange, out: &mut [f32]) {
-        assert_eq!(range.rows(), 1);
-        assert_eq!(range.width(), out.len());
-        // A caller can precompile just the powers of two and cover
-        // every shorter pull without a compile on the device thread.
-        let mut x = range.x0();
-        let mut remaining = out;
-        while !remaining.is_empty() {
-            let width = 1usize << remaining.len().ilog2();
-            let (chunk, rest) = remaining.split_at_mut(width);
-            self.collapse_rows(
-                IndexRange::new(x, range.y0(), width, 1).into(),
-                chunk,
-                width,
-            );
-            x += width;
-            remaining = rest;
-        }
+    fn tabulate(self, program: &Manifold) -> DiscreteManifold {
+        let len = self
+            .width()
+            .checked_mul(self.rows())
+            .expect("dense raster length overflow");
+        let mut buffer = vec![0.0f32; len];
+        Lattice::from_buffer(self, &mut buffer).collapse(program);
+        DiscreteManifold::new(buffer, self.width(), self.rows())
     }
 }

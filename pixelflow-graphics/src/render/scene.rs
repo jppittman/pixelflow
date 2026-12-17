@@ -362,7 +362,12 @@ impl Scene {
             Self::Packed(packed) => {
                 render_bands(
                     packed.shifts(),
-                    packed.manifold().preferred_band_rows(),
+                    super::raster::Rasterizers::pixel_claims(
+                        packed.manifold(),
+                        frame.width,
+                        frame.pitch(),
+                        frame.height,
+                    ),
                     frame,
                     num_threads,
                     |pool, pixels, width, pitch| {
@@ -374,11 +379,13 @@ impl Scene {
             Self::CellGrid(grid) => {
                 render_bands(
                     grid.shifts(),
-                    grid.band_rows(),
+                    frame.height.div_ceil(grid.band_rows()),
                     frame,
                     num_threads,
                     |pool, pixels, width, pitch| {
                         pool.render(pixels, pitch, grid.band_rows(), |rows, out| {
+                            // SAFETY: restore the worker's mode before returning the loan.
+                            let _guard = unsafe { pixelflow_core::FastMathGuard::new() };
                             grid.collapse_rows(
                                 pixelflow_core::IndexRange::new(0, rows.start, width, rows.len()),
                                 out,
@@ -401,7 +408,7 @@ const STRIPE_ROWS: usize = pixelflow_codegen::jit_cache::DEFAULT_BAND_ROWS as us
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn render_bands<P: Pixel + Send, M: DerefMut<Target = [P]>>(
     shifts: [u32; 4],
-    stripe_rows: usize,
+    claims: usize,
     frame: &mut Frame<P, M>,
     num_threads: usize,
     draw: impl FnOnce(&mut super::raster::Rasterizers, &mut [u32], usize, usize),
@@ -420,7 +427,7 @@ fn render_bands<P: Pixel + Send, M: DerefMut<Target = [P]>>(
         "packed frame format does not match the shifts its kernel packed \
          for — compile it with `compile_packed_for::<P>`"
     );
-    let workers = worker_count(num_threads, height.div_ceil(stripe_rows));
+    let workers = worker_count(num_threads, claims);
     // A packed pixel IS a `u32` word here — that is what the kernel's root
     // computed and what `packed_shifts` above just agreed on. The slice is
     // the frame's whole storage, `height` rows `pitch` words apart.

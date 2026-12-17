@@ -363,7 +363,7 @@ impl Signal {
             let pull = IndexRange::new(x, 0, remaining.len(), 1);
             let region = pull.intersect(&self.domain.traversal);
             let (out, rest) = remaining.split_at_mut(region.width());
-            self.field.collapse_into(region, out);
+            Lattice::from_buffer(region, out).collapse(&self.field);
             remaining = rest;
             x += region.width();
             if self.domain.traversal.width() == x {

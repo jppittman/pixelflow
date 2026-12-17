@@ -228,16 +228,13 @@ unsafe fn handle_selection_notify(
     Some(DisplayEvent::PasteData { selection, text })
 }
 
-fn x11_button_to_mouse_button(button: u32) -> MouseButton {
+fn map_button(button: u32) -> MouseButton {
     match button {
         1 => MouseButton::Left,
         2 => MouseButton::Middle,
         3 => MouseButton::Right,
-        other => {
-            let n = u8::try_from(other)
-                .unwrap_or_else(|_| panic!("X11 mouse button {other} exceeds u8::MAX"));
-            MouseButton::Other(n)
-        }
+        4..=7 => unreachable!("wheel events use MouseScroll"),
+        other => MouseButton::Other(u8::try_from(other).expect("X11 button exceeds one byte")),
     }
 }
 
@@ -278,7 +275,7 @@ fn handle_button_press(e: xlib::XButtonEvent, id: WindowId, state: u32) -> Optio
         }),
         _ => Some(DisplayEvent::MouseButtonPress {
             id,
-            button: x11_button_to_mouse_button(e.button),
+            button: map_button(e.button),
             x: e.x,
             y: e.y,
             modifiers,
@@ -293,7 +290,7 @@ fn handle_button_release(e: xlib::XButtonEvent, id: WindowId, state: u32) -> Opt
     let modifiers = extract_modifiers(state);
     Some(DisplayEvent::MouseButtonRelease {
         id,
-        button: x11_button_to_mouse_button(e.button),
+        button: map_button(e.button),
         x: e.x,
         y: e.y,
         modifiers,
@@ -426,6 +423,14 @@ fn named_key(keysym_val: u32) -> Option<KeySymbol> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn x11_mouse_buttons() {
+        assert_eq!(map_button(1), MouseButton::Left);
+        assert_eq!(map_button(2), MouseButton::Middle);
+        assert_eq!(map_button(3), MouseButton::Right);
+        assert_eq!(map_button(8), MouseButton::Other(8));
+    }
+
     fn key(keysym_val: u32, text: &str) -> KeySymbol {
         xkeysym_to_keysymbol(xlib::KeySym::from(keysym_val), text)
     }
@@ -537,8 +542,8 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "exceeds u8::MAX")]
+    #[should_panic(expected = "X11 button exceeds one byte")]
     fn x11_button_above_u8_max_panics() {
-        let _ = x11_button_to_mouse_button(256);
+        let _ = map_button(256);
     }
 }

@@ -254,7 +254,7 @@ impl<R: Record> RecordManifold<R> {
 impl<R: Record> Collapse for RecordManifold<R> {
     type Table = RecordTable<R>;
 
-    fn collapse_on(&self, grid: &Lattice) -> Self::Table {
+    fn collapse_on(&self, grid: Lattice) -> Self::Table {
         assert_eq!(
             grid.extent, self.extent,
             "record compiled for a different extent"

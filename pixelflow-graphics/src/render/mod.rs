@@ -9,7 +9,7 @@ pub mod pixel;
 #[cfg(not(target_os = "wasi"))]
 pub mod psychedelic;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", target_os = "wasi"))]
-pub mod raster;
+pub use pixelflow_core::raster;
 pub mod renderer;
 #[cfg(not(target_os = "wasi"))]
 pub mod scene;
