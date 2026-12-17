@@ -104,8 +104,8 @@ fn long_single_row_preserves_centres_and_padding() {
         let pitch = width + 13;
         let mut pixels = vec![u32::MAX; pitch];
         team.pixels(&program, &mut pixels, width, pitch);
-        for x in 0..width {
-            assert_eq!(f32::from_bits(pixels[x]), x as f32 + 1.);
+        for (x, &pixel) in pixels[..width].iter().enumerate() {
+            assert_eq!(f32::from_bits(pixel), x as f32 + 1.);
         }
         assert_eq!(pixels[width..], [u32::MAX; 13]);
     });

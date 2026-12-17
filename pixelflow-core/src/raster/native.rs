@@ -77,3 +77,19 @@ fn dense_bakes_reuse_the_renderers_workers_across_sizes() {
     render(1, |pool| assert_eq!(pool.threads(), 1));
     assert_eq!(ids(), grown);
 }
+
+pub(super) fn dispatch(raster: &super::Raster<'_>, out: &mut [f32]) {
+    const MIN_WORDS: usize = 16 * super::Manifold::SPAN_WORDS;
+    let capacity = (out.len() / MIN_WORDS).min(raster.claims(out.len() / raster.width));
+    if capacity < 2 {
+        return raster.fill(0, out);
+    }
+    let workers = std::thread::available_parallelism()
+        .expect("CPU lattice worker count")
+        .get()
+        .min(capacity);
+    if workers == 1 {
+        return raster.fill(0, out);
+    }
+    render(workers, |pool| raster.dispatch(pool, out));
+}

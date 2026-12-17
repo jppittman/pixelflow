@@ -37,7 +37,6 @@ impl Sample for f32 {
 impl Sample for u32 {
     fn write(program: &Manifold, range: IndexRange, out: &mut [Self], pitch: usize) {
         // SAFETY: restore the worker's mode before returning the loan.
-        #[cfg(not(target_os = "wasi"))]
         let _guard = unsafe { crate::FastMathGuard::new() };
         program.collapse_int_rows(
             PlaneRegion::pixels(range.x0(), range.y0(), range.width(), range.rows()),
@@ -121,22 +120,15 @@ impl<'a> Raster<'a> {
 
 pub(crate) fn bake(program: &Manifold, width: usize, out: &mut [f32]) {
     let raster = Raster::new(program, width, width, out.len() / width);
-    #[cfg(not(target_os = "wasi"))]
-    {
-        const MIN_WORDS: usize = 16 * Manifold::SPAN_WORDS;
-        let capacity = (out.len() / MIN_WORDS).min(raster.claims(out.len() / width));
-        if capacity > 1 {
-            let workers = std::thread::available_parallelism()
-                .expect("CPU lattice worker count")
-                .get()
-                .min(capacity);
-            if workers > 1 {
-                return render(workers, |pool| raster.dispatch(pool, out));
-            }
-        }
-    }
-    raster.fill(0, out);
+    host::dispatch(&raster, out);
 }
+
+#[cfg(target_os = "wasi")]
+mod wasi;
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+use native as host;
+#[cfg(target_os = "wasi")]
+use wasi as host;
 
 struct Pass<'a> {
     next: AtomicUsize,
@@ -282,6 +274,7 @@ impl Rasterizers {
     }
 
     /// Number of independent tickets for a packed frame.
+    #[must_use]
     pub fn pixel_claims(program: &Manifold, width: usize, pitch: usize, height: usize) -> usize {
         Raster::new(program, width, pitch, height).claims(height)
     }
