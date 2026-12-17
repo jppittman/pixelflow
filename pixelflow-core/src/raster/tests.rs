@@ -1,4 +1,5 @@
 use super::*;
+use alloc::vec;
 use std::thread;
 
 #[test]
@@ -58,7 +59,7 @@ fn reuse_pitched_outputs_with_short_last_bands() {
 
 #[test]
 fn extracted_producers_share_the_team_and_publish_before_sampling() {
-    use pixelflow_core::{
+    use crate::{
         Kernel,
         lattice::manifold::{DiscreteParam, image},
     };
@@ -90,4 +91,32 @@ fn extracted_producers_share_the_team_and_publish_before_sampling() {
             }
         }
     });
+}
+
+#[test]
+fn long_single_row_preserves_centres_and_padding() {
+    let width = 4 * Manifold::SPAN_WORDS + 7;
+    let field = crate::Kernel::x().add(&crate::Kernel::y());
+    let program = Manifold::compile_pixel_bands(&field, [width as u32, 1], 8);
+    assert_eq!(Rasterizers::pixel_claims(&program, width, width, 1), 5);
+    thread::scope(|scope| {
+        let mut team = Rasterizers::new(4, scope);
+        let pitch = width + 13;
+        let mut pixels = vec![u32::MAX; pitch];
+        team.pixels(&program, &mut pixels, width, pitch);
+        for x in 0..width {
+            assert_eq!(f32::from_bits(pixels[x]), x as f32 + 1.);
+        }
+        assert_eq!(pixels[width..], [u32::MAX; 13]);
+    });
+}
+#[test]
+fn flat_interval_covers_partial_rows_around_a_complete_band() {
+    let field = crate::Kernel::x().add(&crate::Kernel::y().mul(&crate::Kernel::constant(7.)));
+    let program = Manifold::compile(&field, [7, 4]);
+    let mut words = [f32::NAN; 21];
+    Raster::new(&program, 7, 7, 4).fill(3, &mut words);
+    for (i, word) in words.into_iter().enumerate() {
+        assert_eq!(word, (i + 3) as f32);
+    }
 }

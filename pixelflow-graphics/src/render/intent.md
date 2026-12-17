@@ -21,7 +21,7 @@ both CPU and Metal. `SceneProgram::bind` supplies changing values.
 
 ## Never
 - Keep device-specific scheduling in the backend. CPU `Packed` and `CellGrid`
-  scenes use `render_bands`. Native and WASI [raster transducers](raster/mod.rs)
+  scenes use `render_bands`. Native and WASI [raster transducers](../../../pixelflow-core/src/raster/mod.rs)
   claim disjoint pitched rows. A frame stays borrowed until all loans return. The `metal` feature on macOS adds `Scene::Metal`
   for surface rendering through `RenderTarget`.
 - CPU `render_bands` rejects a mismatch between `P::packed_shifts()` and

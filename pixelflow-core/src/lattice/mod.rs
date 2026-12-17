@@ -33,9 +33,9 @@
 //! kernel ──compile(shape)──▶ manifold ──collapse──▶ buffer
 //! ```
 //!
-//! One kernel is compiled for the whole domain and the loop nest lives inside
-//! the emitted code, so the compiler owns the hoisting and the register
-//! allocation across all of it. [`Lattice::bake`] is that line for a kernel
+//! The backend schedules the domain. CPU workers use compiled region loops
+//! with global origins, so the compiler owns hoisting and register allocation
+//! within each region. [`Lattice::bake`] is that line for a kernel
 //! that reads no memory. Reductions are a binder in the kernel
 //! (`Kernel::over` and friends), not a fold the lattice performs.
 //!

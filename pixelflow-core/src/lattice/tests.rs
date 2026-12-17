@@ -777,3 +777,14 @@ fn portable_uniform_block_matches_native_link_order() {
     assert_eq!(portable.get(a).unwrap(), 7.);
     assert_eq!(portable.get(b).unwrap(), 5.);
 }
+
+#[test]
+fn dense_bake_preserves_global_indices_across_worker_boundaries() {
+    for (width, height) in [(131_079, 1), (65_539, 3), (97, 1025), (1, 65_537)] {
+        let field = Kernel::x().add(&Kernel::y().mul(&Kernel::constant(width as f32)));
+        let result = Lattice::frame(width, height).bake(&field);
+        for (i, &sample) in result.buffer().iter().enumerate() {
+            assert_eq!(sample, i as f32, "{width}x{height} index {i}");
+        }
+    }
+}

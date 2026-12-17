@@ -1,4 +1,4 @@
-# pixelflow-graphics/src/render/raster
+# pixelflow-core/src/raster
 
 **Is.** A reusable team of raster transducers for one renderer.
 
@@ -13,7 +13,7 @@ A worker cannot retain a row or the borrowed callback after returning a loan.
 The renderer must join every loan even if dispatch unwinds.
 
 ## Contract
-Each row belongs to exactly one ticket. The kernel writes the logical width
+Each output element belongs to exactly one ticket. Long single rows split into contiguous spans with global column indices. The kernel writes the logical width
 and leaves padding alone. An abandoned loan fails the pass.
 
 ## Enforced by
@@ -24,4 +24,4 @@ and deferred producers shared by repeated frames.
 A blocking renderer waits for the slowest outstanding loan.
 
 ## Decided in
-[PixelFlow architecture](../../../../docs/MASTER_PLAN.md).
+[PixelFlow architecture](../../../docs/MASTER_PLAN.md).

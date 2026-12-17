@@ -1,9 +1,12 @@
 //! Persistent raster transducers. The sender lends one synchronous pass;
 //! workers dynamically claim disjoint bands until the lattice is covered.
+extern crate std;
+use crate::lattice::manifold::Manifold;
 use actor_scheduler::{
     ActorBuilder, ActorHandle, HandlerError, Message, WorkerSpawner,
     mealy::{Flush, Lane, Transducer, Wiring},
 };
+use alloc::vec::Vec;
 use std::{
     convert::Infallible,
     ops::Range,
@@ -16,7 +19,124 @@ use std::{
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 mod native;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-pub(super) use native::render;
+pub use native::render;
+
+use crate::{IndexRange, PlaneRegion};
+
+/// A destination word determines the sample convention and store ABI.
+trait Sample: Send + Sized {
+    fn write(program: &Manifold, range: IndexRange, out: &mut [Self], pitch: usize);
+}
+
+impl Sample for f32 {
+    fn write(program: &Manifold, range: IndexRange, out: &mut [Self], pitch: usize) {
+        program.collapse_rows(range.into(), out, pitch);
+    }
+}
+
+impl Sample for u32 {
+    fn write(program: &Manifold, range: IndexRange, out: &mut [Self], pitch: usize) {
+        // SAFETY: restore the worker's mode before returning the loan.
+        #[cfg(not(target_os = "wasi"))]
+        let _guard = unsafe { crate::FastMathGuard::new() };
+        program.collapse_int_rows(
+            PlaneRegion::pixels(range.x0(), range.y0(), range.width(), range.rows()),
+            out,
+            pitch,
+        );
+    }
+}
+
+struct Raster<'a> {
+    program: &'a Manifold,
+    width: usize,
+    pitch: usize,
+    chunk: usize,
+}
+
+impl<'a> Raster<'a> {
+    fn new(program: &'a Manifold, width: usize, pitch: usize, height: usize) -> Self {
+        // A shallow dense plane can expose fewer bands than workers.
+        // Pitched planes keep whole rows so no claim starts in padding.
+        let wide = width == pitch
+            && width >= 16 * Manifold::SPAN_WORDS
+            && height <= program.preferred_band_rows();
+        let chunk = if height == 1 || wide {
+            Manifold::SPAN_WORDS
+        } else {
+            pitch
+                .checked_mul(program.preferred_band_rows().min(height.max(1)))
+                .expect("raster band overflow")
+        };
+        Self {
+            program,
+            width,
+            pitch,
+            chunk,
+        }
+    }
+
+    fn claims(&self, height: usize) -> usize {
+        self.len(height).div_ceil(self.chunk)
+    }
+
+    fn len(&self, height: usize) -> usize {
+        if height == 1 {
+            return self.width;
+        }
+        self.pitch
+            .checked_mul(height)
+            .expect("raster length overflow")
+    }
+
+    fn dispatch<T: Sample>(&self, pool: &mut Rasterizers, output: &mut [T]) {
+        let len = self.len(output.len() / self.pitch);
+        pool.render(&mut output[..len], 1, self.chunk, |range, out| {
+            self.fill(range.start, out)
+        });
+    }
+
+    fn fill<T: Sample>(&self, mut start: usize, mut out: &mut [T]) {
+        while !out.is_empty() {
+            let x = start % self.pitch;
+            let y = start / self.pitch;
+            let complete = if x == 0 { out.len() / self.pitch } else { 0 };
+            let count = if complete > 0 {
+                complete * self.pitch
+            } else {
+                out.len().min(self.pitch - x)
+            };
+            let (region, rest) = out.split_at_mut(count);
+            T::write(
+                self.program,
+                IndexRange::new(x, y, count.min(self.width - x), complete.max(1)),
+                region,
+                self.pitch,
+            );
+            start += count;
+            out = rest;
+        }
+    }
+}
+
+pub(crate) fn bake(program: &Manifold, width: usize, out: &mut [f32]) {
+    let raster = Raster::new(program, width, width, out.len() / width);
+    #[cfg(not(target_os = "wasi"))]
+    {
+        const MIN_WORDS: usize = 16 * Manifold::SPAN_WORDS;
+        let capacity = (out.len() / MIN_WORDS).min(raster.claims(out.len() / width));
+        if capacity > 1 {
+            let workers = std::thread::available_parallelism()
+                .expect("CPU lattice worker count")
+                .get()
+                .min(capacity);
+            if workers > 1 {
+                return render(workers, |pool| raster.dispatch(pool, out));
+            }
+        }
+    }
+    raster.fill(0, out);
+}
 
 struct Pass<'a> {
     next: AtomicUsize,
@@ -127,6 +247,7 @@ impl Wiring for Return {
 /// A single producer and its dedicated raster actors. Dropping the producer
 /// closes each worker's inbox. The host owns the execution resources.
 pub struct Rasterizers {
+    active: usize,
     actors: Vec<ActorHandle<Loan, Infallible, Infallible>>,
     fence: Arc<Fence>,
 }
@@ -134,43 +255,44 @@ pub struct Rasterizers {
 impl Rasterizers {
     /// Start persistent workers on the supplied platform host.
     pub fn new(count: usize, host: impl WorkerSpawner) -> Self {
-        assert!(count > 0);
-        let actors = (0..count)
-            .map(|_| {
-                let mut builder = ActorBuilder::new(2, None);
-                let tx = builder.add_producer();
-                let mut worker = builder.build_dedicated_thread(Rasterizer, Return);
-                host.spawn(move || worker.run());
-                tx
-            })
-            .collect();
-        Self {
-            actors,
+        let mut pool = Self {
+            active: count,
+            actors: Vec::new(),
             fence: Arc::default(),
-        }
+        };
+        pool.resize(count, host);
+        pool
     }
-    /// Number of live endpoints allocated for this renderer.
+
+    fn resize(&mut self, count: usize, host: impl WorkerSpawner) {
+        assert!(count > 0);
+        self.active = count;
+        self.actors.extend((self.actors.len()..count).map(|_| {
+            let mut builder = ActorBuilder::new(2, None);
+            let tx = builder.add_producer();
+            let mut worker = builder.build_dedicated_thread(Rasterizer, Return);
+            host.spawn(move || worker.run());
+            tx
+        }));
+    }
+    /// Number of workers available to the current pass.
     #[must_use]
     pub fn threads(&self) -> usize {
-        self.actors.len()
+        self.active
+    }
+
+    /// Number of independent tickets for a packed frame.
+    pub fn pixel_claims(program: &Manifold, width: usize, pitch: usize, height: usize) -> usize {
+        Raster::new(program, width, pitch, height).claims(height)
     }
 
     /// Collapse a bound pixel manifold over disjoint pitched bands.
-    pub fn pixels(
-        &mut self,
-        program: &pixelflow_core::lattice::manifold::Manifold,
-        pixels: &mut [u32],
-        width: usize,
-        pitch: usize,
-    ) {
-        assert!(pitch >= width && width > 0, "invalid pixel width");
-        self.render(pixels, pitch, program.preferred_band_rows(), |rows, out| {
-            program.collapse_int_rows(
-                pixelflow_core::PlaneRegion::rows(width, rows.start, rows.len()),
-                out,
-                pitch,
-            );
-        });
+    pub fn pixels(&mut self, program: &Manifold, pixels: &mut [u32], width: usize, pitch: usize) {
+        assert!(
+            pitch >= width && width > 0 && pixels.len().is_multiple_of(pitch),
+            "invalid pitched raster"
+        );
+        Raster::new(program, width, pitch, pixels.len() / pitch).dispatch(self, pixels);
     }
 
     /// Render one pitched output. Each callback receives exclusive rows,
@@ -214,7 +336,7 @@ impl Rasterizers {
             fence: &self.fence,
             pass: &pass,
         };
-        for actor in self.actors.iter().take(rows.div_ceil(band)) {
+        for actor in self.actors[..self.active].iter().take(rows.div_ceil(band)) {
             let mut state = self
                 .fence
                 .progress

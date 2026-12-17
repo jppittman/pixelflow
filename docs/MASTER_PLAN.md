@@ -181,6 +181,7 @@ three experiments that can be evaluated independently.
    contour. See the [Foldlight measurements](results/2026-12-14-foldlight.md).
 2. The [lattice backend](../pixelflow-core/src/lattice/backend/mod.rs) selects CPU
    or Metal for native compilation. Both use the runtime optimizer.
+   Native CPU bake shares the calling thread’s persistent raster pool with graphics. It partitions dense storage into contiguous worker ranges and recovers global lattice coordinates at each row boundary. Metal owns its dispatch independently.
    Native and WASI share the [Manifold](../pixelflow-core/src/lattice/manifold.rs)
    region compiler, table directory and index ranges. The WASI JIT emits
    SIMD128 entries with a sample origin and output pitch.
@@ -213,8 +214,8 @@ launches the same `troupe!` topology machinery as native applications. Two
 dedicated workers exchange owned Rust buffers with each other and the main
 actor through SPSC mailboxes. The [browser host](../pixelflow-runtime/web/README.md) links a scene and optional audio windows through the [exporter](../pixelflow-runtime/src/platform/export.rs).
 The [WASI driver](../pixelflow-runtime/src/platform/web.rs) runs Foldlight through the same EngineTroupe, simulation, draw transducer,
-window keeper and coordinator. Native and WASI use the same [persistent raster transducers](../pixelflow-graphics/src/render/raster/mod.rs)
-to claim bands and populate PlaneCache tiles on demand. WebGPU captures
+window keeper and coordinator. Native and WASI use the same [persistent raster transducers](../pixelflow-core/src/raster/mod.rs)
+to claim bands and populate PlaneCache tiles on demand. Single-row packed frames claim contiguous spans of 1024 words, preserving global X and excluding padding. WebGPU captures
 complete tables from that cache for its first upload. The browser principal submits WebGPU commands. Both platforms skip
 unchanged scene bindings. An AudioWorklet pulls the shared Rust mixer at
 the device rate and evaluates finite effects and repeating music as SIMD fields.

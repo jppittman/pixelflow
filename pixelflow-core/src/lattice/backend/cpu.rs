@@ -72,16 +72,15 @@ impl Collapse for Manifold {
         let [ex, ey] = grid.extent.map(|e| e as usize);
         let mut buffer = vec![0.0f32; grid.len()];
         if !grid.is_empty() {
-            let band = manifold::PlaneRegion::at_index(ex, ey, 0, 0);
-            self.collapse_rows(band, &mut buffer, ex);
+            crate::raster::bake(self, ex, &mut buffer);
         }
         DiscreteManifold::new(buffer, ex, ey)
     }
 }
 
 impl Lattice {
-    /// Tabulate a compiled demand with its inputs supplied. Each distinct
-    /// output runs one whole-domain loop, sampling at integer indices.
+    /// Tabulate a compiled demand with its inputs supplied. Each output
+    /// samples global integer indices across disjoint row-major intervals.
     /// An empty domain yields empty planes without entering generated code.
     #[must_use]
     pub fn collapse<M: Collapse>(&self, manifold: &M) -> M::Table {
