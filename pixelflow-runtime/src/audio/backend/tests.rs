@@ -365,3 +365,121 @@ fn invalid_overlay_gain_is_rejected_before_clipping() {
     cue.play().unwrap();
     target.render(&mut [0.; 1]);
 }
+
+#[test]
+fn sampled_rows_interpolate_across_rows_and_wrap_on_a_coprime_clock() {
+    let data = vec![0., 0.5, -0.5, 1., 0., -1.];
+    let mut scene = AudioScene::default();
+    let window = scene.window();
+    let sound = scene.bind_loop(pixelflow_core::DiscreteManifold::new(data.clone(), 3, 2));
+    window.present(sound).unwrap();
+    let mut target = scene.prepare(7.try_into().unwrap());
+    let mut output = [0.; 513];
+    target.render(&mut output);
+    for (i, value) in output.into_iter().enumerate() {
+        let left = i * 3 / 7 % data.len();
+        let fraction = (i * 3 % 7) as f32 / 7.;
+        let expected = data[left] * (1. - fraction) + data[(left + 1) % data.len()] * fraction;
+        assert!(
+            (value - expected).abs() < 1e-6,
+            "sample {i}: {value} != {expected}"
+        );
+    }
+}
+
+#[test]
+fn crossfade_uses_local_time_and_preserves_other_windows() {
+    let mut scene = AudioScene::default();
+    let bed = scene.add(Kernel::constant(0.125), Duration::from_secs(2));
+    let window = scene.crossfade_window(Duration::from_millis(20));
+    let a = scene.bind(Kernel::constant(0.5), Duration::from_secs(1));
+    let b = scene.bind(Kernel::constant(-0.5), Duration::from_secs(1));
+    let mut target = scene.prepare(48_000.try_into().unwrap());
+    bed.play().unwrap();
+    window.present(a).unwrap();
+    let mut lead = [0.; 17];
+    target.render(&mut lead);
+    assert_eq!(lead, [0.625; 17]);
+    window.present(b).unwrap();
+    let mut samples = [0.; 1021];
+    target.render(&mut samples[..191]);
+    window.present(a).unwrap();
+    target.render(&mut samples[191..]);
+    for (i, x) in samples.into_iter().enumerate() {
+        let expected = -0.375 + i.abs_diff(960) as f32 / 960.;
+        assert!((x - expected).abs() < 1e-6, "frame {i}: {x} vs {expected}");
+    }
+    target.render(&mut samples);
+    assert!((samples[0] - (-0.375 + 61. / 960.)).abs() < 1e-6);
+    assert_eq!(samples[960], 0.625);
+    window.present(Sound::ZERO).unwrap();
+    target.render(&mut lead);
+    assert_eq!(lead, [0.125; 17]);
+}
+
+#[test]
+fn alternating_loop_is_independent_of_device_pull_partition() {
+    for hz in [44_100u32, 48_000, 96_000, 192_000] {
+        let mut scene = AudioScene::default();
+        let window = scene.window();
+        let data = [-0.5, 0.5].repeat(24_000);
+        let track = scene.bind_loop(pixelflow_core::DiscreteManifold::new(data, 24_000, 2));
+        let mut target = scene.prepare(hz.try_into().unwrap());
+        let mut reference = vec![0_f32; 2 * hz as usize + 1025];
+        for size in [128, 191, 1021] {
+            window.present(track).unwrap();
+            let mut block = [0.; 1021];
+            for (j, chunk) in reference.chunks_mut(size).enumerate() {
+                target.render(&mut block[..chunk.len()]);
+                for (k, (saved, &actual)) in chunk.iter_mut().zip(&block).enumerate() {
+                    let n = (j * size + k) as u64 * 24_000;
+                    let frac = (n % u64::from(hz)) as f64 / f64::from(hz);
+                    let expected = if n / u64::from(hz) % 2 == 0 {
+                        frac - 0.5
+                    } else {
+                        0.5 - frac
+                    };
+                    assert!((f64::from(actual) - expected).abs() < 1e-6);
+                    if size == 128 {
+                        *saved = actual;
+                    } else {
+                        assert_eq!(saved.to_bits(), actual.to_bits());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rapid_replacements_follow_the_same_sample_clock_across_pull_sizes() {
+    let render = |size| {
+        let mut scene = AudioScene::default();
+        let window = scene.crossfade_window(Duration::from_millis(20));
+        let [a, b, c, d] = [0.25, 0.5, -0.25, -0.5]
+            .map(|v| scene.bind(Kernel::constant(v), Duration::from_secs(1)));
+        let mut target = scene.prepare(44_100.try_into().unwrap());
+        let mut out = vec![0.; 3000];
+        for (sound, range) in [
+            (a, 0..13),
+            (b, 13..99),
+            (c, 99..500),
+            (d, 500..1100),
+            (a, 1100..3000),
+        ] {
+            window.present(sound).unwrap();
+            for chunk in out[range].chunks_mut(size) {
+                target.render(chunk);
+            }
+        }
+        out
+    };
+    let expected = render(1);
+    assert_eq!(expected[13], 0.25);
+    assert_eq!(expected[895], 0.5);
+    assert_eq!(expected[1777], -0.5);
+    assert_eq!(expected[2659], 0.25);
+    for size in [63, 128, 191, 513, 1021] {
+        assert_eq!(expected, render(size), "pull size {size}");
+    }
+}
