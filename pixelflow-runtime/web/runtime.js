@@ -1,3 +1,4 @@
+import {installInput} from "./input.js";
 import {runShared} from "./shared.js";
 import {webgpu} from "./gpu.js";
 
@@ -8,7 +9,7 @@ async function asset(path) {
 }
 
 // One page owns one reactor and one outstanding frame loan.
-export async function openRuntime({mount,signal,fail,onRenderer=()=>{}}) {
+export async function openRuntime({mount,signal,fail,browserInput=false,onRenderer=()=>{}}) {
     const manifest=asset("layout.json").then(r=>r.json());
     const [layout,module] = await Promise.all([
         manifest,
@@ -78,6 +79,10 @@ export async function openRuntime({mount,signal,fail,onRenderer=()=>{}}) {
         if (mode!=="gpu" && mode!=="simd") throw Error("Unknown renderer "+mode);
         if (!renderers.has(mode)) {
             const canvas = document.createElement("canvas");
+            if (browserInput) {
+                canvas.style.touchAction="none";
+                canvas.tabIndex=-1;
+            }
             canvas.width=width;
             canvas.height=height;
             if (mode==="gpu") {
@@ -127,10 +132,10 @@ export async function openRuntime({mount,signal,fail,onRenderer=()=>{}}) {
     }
     function key(k) {
         if (k.length!==1 || k.charCodeAt(0)>127) throw Error("Expected a single ASCII key");
-        app.key(k.charCodeAt(0));
+        app.key(k.charCodeAt(0),0);
     }
     function play(requested="simd",onFrame=()=>{}) {
-        let busy=false, dirty=false, previous;
+        let busy=false, dirty=false, previous, listening=false;
         function invalidate() {
             dirty=true;
             if (busy || document.hidden || signal.aborted) return;
@@ -144,18 +149,25 @@ export async function openRuntime({mount,signal,fail,onRenderer=()=>{}}) {
             const interval=previous===undefined ? 1000/60 : Math.max(1,time-previous);
             const presented=await draw(mode,0,interval);
             previous=presented && !document.hidden ? time : undefined;
+            if (presented && browserInput && !listening) {
+                installInput({mount,app,signal,fail,activate,invalidate});
+                listening=true;
+            }
             onFrame({mode,time,presented,width,height,args,slots});
             busy=false;
             if (dirty || presented) invalidate();
         }
         let audio;
-        function input(k) {
+        function activate() {
             if (!audio && app.has_audio()) {
                 audio=new AudioContext();
                 connect(audio).catch(fail);
                 signal.addEventListener("abort",()=>audio.close().catch(console.error),{once:true});
             }
             if (audio && audio.state!=="running") audio.resume().catch(fail);
+        }
+        function input(k) {
+            activate();
             key(k);
             invalidate();
         }

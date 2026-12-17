@@ -1,0 +1,68 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {installInput} from "./input.js";
+
+class Canvas {
+    width=960;
+    height=540;
+    getBoundingClientRect() { return {left:20,top:10,width:480,height:270}; }
+    focus() { this.focused=true; }
+}
+
+function fixture() {
+    globalThis.HTMLCanvasElement=Canvas;
+    const listeners=new Map(), calls=[];
+    const canvas=new Canvas();
+    const mount=globalThis.window={
+        addEventListener(type,fn) { listeners.set(type,fn); },
+        querySelector() { return canvas; },
+        contains(target) { return target===canvas; },
+        setPointerCapture(id) { this.capture=id; },
+        hasPointerCapture(id) { return this.capture===id; },
+        releasePointerCapture() { this.capture=null; },
+    };
+    const app=new Proxy({}, {get:(_,name)=>(...args)=>calls.push([name,...args])});
+    installInput({mount,app,activate(){},invalidate(){},fail(error){throw error;}});
+    function fire(type,props={}) {
+        listeners.get(type)({target:canvas,clientX:181,clientY:266.5,pointerId:1,
+            isPrimary:true,pointerType:"mouse",button:0,preventDefault(){},...props});
+    }
+    return {fire,calls};
+}
+
+test("mouse coordinates use the canvas extent and preserve DOM button numbers",()=>{
+    const {fire,calls}=fixture();
+    fire("pointerdown",{button:2});
+    fire("pointermove",{clientX:199});
+    fire("pointerup",{button:2,clientX:199});
+    fire("lostpointercapture");
+    assert.deepEqual(calls,[
+        ["mouse_button",true,2,322,513,0],
+        ["mouse_move",358,513,0],
+        ["mouse_button",false,2,358,513,0],
+    ]);
+});
+
+test("one touch activates once and cancellation releases capture",()=>{
+    const {fire,calls}=fixture();
+    const touch={pointerType:"touch"};
+    fire("pointerdown",touch);
+    fire("pointerdown",{...touch,pointerId:2,isPrimary:false});
+    fire("pointerup",{...touch,pointerId:2,isPrimary:false});
+    fire("pointercancel",touch);
+    fire("lostpointercapture",touch);
+    fire("pointerdown",touch);
+    fire("pointerup",touch);
+    const press=[true,false].map(down=>["mouse_button",down,0,322,513,0]);
+    assert.deepEqual(calls,[...press,...press]);
+});
+
+test("keyboard preserves Unicode and navigation and skips repeats and browser shortcuts",()=>{
+    const {fire,calls}=fixture();
+    fire("keydown",{key:"A",shiftKey:true});
+    fire("keydown",{key:"é"});
+    fire("keydown",{key:"ArrowRight"});
+    fire("keydown",{key:"p",repeat:true});
+    fire("keydown",{key:"r",metaKey:true});
+    assert.deepEqual(calls,[["key",65,1],["key",233,0],["key",-6,0]]);
+});

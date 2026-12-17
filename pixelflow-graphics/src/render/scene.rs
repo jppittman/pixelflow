@@ -278,19 +278,7 @@ pub fn constant_platform_scene(rgba: [f32; 4], frame: [u32; 2]) -> Scene {
     constant_scene_for::<PlatformPixel>(rgba, frame)
 }
 
-/// The byte lanes `P` packs into.
-///
-/// # Panics
-///
-/// Panics for a `P` with no packed RGBA form.
-pub(crate) fn packed_shifts_of<P: Pixel>(what: &str) -> [u32; 4] {
-    P::packed_shifts().unwrap_or_else(|| {
-        panic!(
-            "{what}: {} has no byte lanes to pack RGBA into",
-            core::any::type_name::<P>()
-        )
-    })
-}
+pub(crate) use super::pixel::packed_shifts_of;
 
 /// Compose the cell grid's four channel kernels and compile them at its
 /// frame's shape for the pixel format `P`, taking byte order from `P` itself

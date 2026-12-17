@@ -217,10 +217,6 @@ extern "C" fn dispatch() -> bool {
     })
 }
 #[unsafe(no_mangle)]
-extern "C" fn key(ascii: u8) {
-    super::key(char::from(ascii));
-}
-#[unsafe(no_mangle)]
 extern "C" fn refresh(gpu: bool, preview: usize, period_ms: f64) {
     let backend = if gpu { Backend::WebGpu } else { Backend::Simd };
     session(|s| {
