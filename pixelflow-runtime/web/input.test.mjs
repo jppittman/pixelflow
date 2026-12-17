@@ -9,7 +9,7 @@ class Canvas {
     focus() { this.focused=true; }
 }
 
-function fixture() {
+function fixture(usesTab=false) {
     globalThis.HTMLCanvasElement=Canvas;
     const listeners=new Map(), calls=[];
     const canvas=new Canvas();
@@ -21,7 +21,8 @@ function fixture() {
         hasPointerCapture(id) { return this.capture===id; },
         releasePointerCapture() { this.capture=null; },
     };
-    const app=new Proxy({}, {get:(_,name)=>(...args)=>calls.push([name,...args])});
+    const app=new Proxy({}, {get:(_,name)=>name==="wants_tab" ? ()=>usesTab :
+        (...args)=>calls.push([name,...args])});
     installInput({mount,app,activate(){},invalidate(){},fail(error){throw error;}});
     function fire(type,props={}) {
         listeners.get(type)({target:canvas,clientX:181,clientY:266.5,pointerId:1,
@@ -66,4 +67,18 @@ test("keyboard preserves Unicode and navigation and skips repeats and browser sh
     fire("keydown",{key:"p",repeat:true});
     fire("keydown",{key:"r",metaKey:true});
     assert.deepEqual(calls,[["key",65,1],["key",233,0],["key",-6,0],["key",-16,0]]);
+});
+
+test("only opted-in plain Tab is captured and Escape releases browser focus",()=>{
+    for (const usesTab of [true,false]) {
+        const {fire,calls}=fixture(usesTab);
+        let prevented=0;
+        const tab=shiftKey=>fire("keydown",{key:"Tab",shiftKey,preventDefault(){prevented++;}});
+        tab(false);
+        tab(true);
+        fire("keydown",{key:"Escape"});
+        tab(false);
+        assert.equal(prevented,Number(usesTab));
+        assert.deepEqual(calls,usesTab ? [["key",-4,0],["key",-2,0]] : [["key",-2,0]]);
+    }
 });

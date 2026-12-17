@@ -24,7 +24,17 @@ struct Request {
     preview: Option<Scene>,
 }
 
+// The application actor publishes the visible screen's keyboard policy.
+// The DOM needs a synchronous answer before it can cancel a default action.
+static WANTS_TAB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[unsafe(no_mangle)]
+extern "C" fn wants_tab() -> bool {
+    WANTS_TAB.load(std::sync::atomic::Ordering::Acquire)
+}
+
 struct View<T> {
+    uses_tab: fn(&T) -> bool,
     app: T,
     requests: SpscReceiver<Request>,
     skipped: SpscSender<()>,
@@ -52,6 +62,10 @@ impl<T: Transducer<Input = EngineEvent, Output = Option<Scene>>> Transducer for 
             return Ok(Some(scene));
         }
         let next = self.app.step(event)?;
+        WANTS_TAB.store(
+            (self.uses_tab)(&self.app),
+            std::sync::atomic::Ordering::Release,
+        );
         let changed = self.backend.replace(backend) != Some(backend);
         if let Some(scene) = next {
             self.last = Some(scene);
@@ -150,7 +164,7 @@ impl<const N: usize> Bundle<N> {
         start(
             title,
             [width, height],
-            app,
+            (app, |_| false),
             audio,
             previews,
             self.image,
@@ -160,17 +174,18 @@ impl<const N: usize> Bundle<N> {
 }
 
 /// Start a fixed-size application that supplies its own packed scenes.
-pub fn launch<T>(title: &str, size: [u32; 2], app: T, audio: AudioScene)
+/// The application indicates when plain Tab navigates the displayed content.
+pub fn launch<T>(title: &str, size: [u32; 2], app: T, audio: AudioScene, uses_tab: fn(&T) -> bool)
 where
     T: Transducer<Input = EngineEvent, Output = Option<Scene>> + Send + 'static,
 {
-    start(title, size, app, audio, vec![], &[], 0);
+    start(title, size, (app, uses_tab), audio, vec![], &[], 0);
 }
 
 fn start<T>(
     title: &str,
     [width, height]: [u32; 2],
-    app: T,
+    (app, uses_tab): (T, fn(&T) -> bool),
     audio: AudioScene,
     previews: Vec<Scene>,
     image: &'static [u8],
@@ -202,6 +217,7 @@ fn start<T>(
     let (requests, rx) = spsc_channel(1);
     let (tx, skipped) = spsc_channel(1);
     let view = View {
+        uses_tab,
         app,
         requests: rx,
         skipped: tx,

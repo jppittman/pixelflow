@@ -5,7 +5,7 @@ The [browser session](../src/platform/web/session.rs) accepts the same
 `EngineHandle::register_transducer`. Keep the application constructor in
 shared Rust. Applications that compile scenes dynamically use the ordinary
 `SceneLattice` and `SceneProgram::bind`. Start them with
-`platform::web::launch(title, size, app, audio)` and use the SIMD renderer.
+`platform::web::launch(title, size, app, audio, uses_tab)` and use the SIMD renderer.
 The driver passes packed frames to the same raster pool as linked scenes.
 For a single fixed scene the host can also link a program at build time
 for both SIMD and WebGPU.
@@ -104,6 +104,10 @@ const {input, select} = runtime.play();
 
 With `browserInput` enabled, the driver forwards character and navigation
 keys, canvas mouse buttons, motion, wheel and focus through `EngineEvent`.
+Tab stays with the browser unless the focused application reports that
+its current screen uses Tab. Shift+Tab always navigates backward. Escape
+still reaches the application and releases the next Tab. Explain this
+shortcut next to the stage and reference it with `aria-describedby`.
 One primary touch acts as a left press. Release, cancellation and lost
 capture end the press. The driver maps CSS coordinates to logical pixels
 even when changing renderers. Use `input("a")` for an accessible HTML

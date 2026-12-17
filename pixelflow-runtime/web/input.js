@@ -27,11 +27,16 @@ export function installInput({mount,app,signal,fail,activate,invalidate}) {
         },{signal,passive:false});
     }
 
+    let releaseTab=false;
+    listen(mount,"focusin",()=>{ releaseTab=false; });
     listen(window,"keydown",e=>{
         if (e.defaultPrevented || e.isComposing || e.ctrlKey || e.altKey || e.metaKey) return;
-        if (e.target.isContentEditable || e.target.closest?.("input,textarea,select")) return;
-        if (e.target.closest?.("button,a") && [" ","Enter"].includes(e.key)) return;
-        if (e.key==="Tab" && !mount.contains(e.target)) return;
+        if (e.target.isContentEditable || e.target.closest?.("input,textarea,select,button,a")) return;
+        if (e.key==="Tab") {
+            if (!mount.contains(e.target) || e.shiftKey || releaseTab || !app.wants_tab?.()) return;
+        }
+        // Escape still reaches the application (cancel, back, pause).
+        releaseTab=e.key==="Escape";
         const code = named.get(e.key) ?? ([...e.key].length===1 ? e.key.codePointAt(0) : undefined);
         if (code===undefined) return;
         e.preventDefault();
