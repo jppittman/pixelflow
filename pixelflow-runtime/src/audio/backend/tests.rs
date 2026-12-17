@@ -434,7 +434,7 @@ fn alternating_loop_is_independent_of_device_pull_partition() {
                 for (k, (saved, &actual)) in chunk.iter_mut().zip(&block).enumerate() {
                     let n = (j * size + k) as u64 * 24_000;
                     let frac = (n % u64::from(hz)) as f64 / f64::from(hz);
-                    let expected = if n / u64::from(hz) % 2 == 0 {
+                    let expected = if (n / u64::from(hz)).is_multiple_of(2) {
                         frac - 0.5
                     } else {
                         0.5 - frac
