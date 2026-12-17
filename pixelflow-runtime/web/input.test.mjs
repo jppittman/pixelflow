@@ -62,7 +62,8 @@ test("keyboard preserves Unicode and navigation and skips repeats and browser sh
     fire("keydown",{key:"A",shiftKey:true});
     fire("keydown",{key:"é"});
     fire("keydown",{key:"ArrowRight"});
+    fire("keydown",{key:"F2"});
     fire("keydown",{key:"p",repeat:true});
     fire("keydown",{key:"r",metaKey:true});
-    assert.deepEqual(calls,[["key",65,1],["key",233,0],["key",-6,0]]);
+    assert.deepEqual(calls,[["key",65,1],["key",233,0],["key",-6,0],["key",-16,0]]);
 });

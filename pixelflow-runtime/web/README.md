@@ -3,8 +3,12 @@
 The [browser session](../src/platform/web/session.rs) accepts the same
 `Transducer<Input = EngineEvent, Output = Option<Scene>>` as
 `EngineHandle::register_transducer`. Keep the application constructor in
-shared Rust. The browser links a program at build time and uses its
-`SceneProgram::bind` implementation at each draw.
+shared Rust. Applications that compile scenes dynamically use the ordinary
+`SceneLattice` and `SceneProgram::bind`. Start them with
+`platform::web::launch(title, size, app, audio)` and use the SIMD renderer.
+The driver passes packed frames to the same raster pool as linked scenes.
+For a single fixed scene the host can also link a program at build time
+for both SIMD and WebGPU.
 
 ## Build a pair of examples
 

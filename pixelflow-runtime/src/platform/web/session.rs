@@ -48,7 +48,7 @@ impl<T: Transducer<Input = EngineEvent, Output = Option<Scene>>> Transducer for 
             .expect("frame without a browser request");
         if let Some(mut scene) = preview {
             self.backend = None;
-            scene.backend = backend;
+            scene.select(backend);
             return Ok(Some(scene));
         }
         let next = self.app.step(event)?;
@@ -63,7 +63,7 @@ impl<T: Transducer<Input = EngineEvent, Output = Option<Scene>>> Transducer for 
             return Ok(None);
         }
         let mut scene = self.last.clone().expect("missing bound scene");
-        scene.backend = backend;
+        scene.select(backend);
         Ok(Some(scene))
     }
 }
@@ -147,61 +147,91 @@ impl<const N: usize> Bundle<N> {
             .into_iter()
             .map(|values| program.bind(values))
             .collect();
-        let mut config = EngineConfig::default();
-        config.window.width = width;
-        config.window.height = height;
-        config.window.title = title.into();
-        config.performance.render_threads = 8.min(height as usize);
-        let window = WindowDescriptor {
-            width,
-            height,
-            title: config.window.title.clone(),
-            resizable: false,
-            ..Default::default()
-        };
-        // RAF already paces the single outstanding request.
-        config.performance.target_fps = 1000;
-        super::link(
+        start(
+            title,
             [width, height],
+            app,
+            audio,
+            previews,
             self.image,
             self.defaults.len(),
-            config.performance.render_threads,
         );
-        let mut troupe = EngineTroupe::with_config(config).expect("web engine");
-        let (requests, rx) = spsc_channel(1);
-        let (tx, skipped) = spsc_channel(1);
-        let view = View {
-            app,
-            requests: rx,
-            skipped: tx,
-            last: None,
-            backend: None,
-        };
-        let handle = troupe
-            .engine_handle()
-            .register_transducer(view, window)
-            .expect("register web application");
-        let (inbox, driver) = troupe.launch(WebWorkers);
-        SESSION.with_borrow_mut(|slot| {
-            assert!(
-                slot.replace(Session {
-                    inbox,
-                    driver,
-                    app: handle,
-                    audio: if audio.has_sources() {
-                        Audio::Configured(audio)
-                    } else {
-                        Audio::Inactive
-                    },
-                    requests,
-                    skipped,
-                    previews
-                })
-                .is_none(),
-                "duplicate session"
-            )
-        });
     }
+}
+
+/// Start a fixed-size application that supplies its own packed scenes.
+pub fn launch<T>(title: &str, size: [u32; 2], app: T, audio: AudioScene)
+where
+    T: Transducer<Input = EngineEvent, Output = Option<Scene>> + Send + 'static,
+{
+    start(title, size, app, audio, vec![], &[], 0);
+}
+
+fn start<T>(
+    title: &str,
+    [width, height]: [u32; 2],
+    app: T,
+    audio: AudioScene,
+    previews: Vec<Scene>,
+    image: &'static [u8],
+    arguments: usize,
+) where
+    T: Transducer<Input = EngineEvent, Output = Option<Scene>> + Send + 'static,
+{
+    let mut config = EngineConfig::default();
+    config.window.width = width;
+    config.window.height = height;
+    config.window.title = title.into();
+    config.performance.render_threads = 8.min(height as usize);
+    let window = WindowDescriptor {
+        width,
+        height,
+        title: config.window.title.clone(),
+        resizable: false,
+        ..Default::default()
+    };
+    // RAF already paces the single outstanding request.
+    config.performance.target_fps = 1000;
+    super::link(
+        [width, height],
+        image,
+        arguments,
+        config.performance.render_threads,
+    );
+    let mut troupe = EngineTroupe::with_config(config).expect("web engine");
+    let (requests, rx) = spsc_channel(1);
+    let (tx, skipped) = spsc_channel(1);
+    let view = View {
+        app,
+        requests: rx,
+        skipped: tx,
+        last: None,
+        backend: None,
+    };
+    let handle = troupe
+        .engine_handle()
+        .register_transducer(view, window)
+        .expect("register web application");
+    let (inbox, driver) = troupe.launch(WebWorkers);
+    SESSION.with_borrow_mut(|slot| {
+        assert!(
+            slot.replace(Session {
+                inbox,
+                driver,
+                app: handle,
+                audio: if audio.has_sources() {
+                    Audio::Configured(audio)
+                } else {
+                    Audio::Inactive
+                },
+                requests,
+                skipped,
+                previews
+            })
+            .is_none(),
+            "duplicate session"
+        )
+    });
 }
 #[unsafe(no_mangle)]
 extern "C" fn dispatch() -> bool {

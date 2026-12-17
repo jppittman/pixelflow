@@ -4,6 +4,7 @@ const named = new Map([
     ["ArrowLeft",-5], ["ArrowRight",-6], ["ArrowUp",-7], ["ArrowDown",-8],
     ["Home",-9], ["End",-10], ["PageUp",-11], ["PageDown",-12],
     ["Delete",-13], ["Insert",-14],
+    ...Array.from({length:12},(_,i)=>["F"+(i+1),-15-i]),
 ]);
 
 function mods(e) {
