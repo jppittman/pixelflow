@@ -48,6 +48,7 @@ impl Sample for u32 {
 
 struct Raster<'a> {
     program: &'a Manifold,
+    origin: [usize; 2],
     width: usize,
     pitch: usize,
     chunk: usize,
@@ -69,6 +70,7 @@ impl<'a> Raster<'a> {
         };
         Self {
             program,
+            origin: [0, 0],
             width,
             pitch,
             chunk,
@@ -105,10 +107,20 @@ impl<'a> Raster<'a> {
             } else {
                 out.len().min(self.pitch - x)
             };
+            let count = if complete <= 1 && self.pitch == self.width {
+                self.program.row_prefix(count)
+            } else {
+                count
+            };
             let (region, rest) = out.split_at_mut(count);
             T::write(
                 self.program,
-                IndexRange::new(x, y, count.min(self.width - x), complete.max(1)),
+                IndexRange::new(
+                    self.origin[0].checked_add(x).expect("raster X overflow"),
+                    self.origin[1].checked_add(y).expect("raster Y overflow"),
+                    count.min(self.width - x),
+                    complete.max(1),
+                ),
                 region,
                 self.pitch,
             );
@@ -118,8 +130,11 @@ impl<'a> Raster<'a> {
     }
 }
 
-pub(crate) fn bake(program: &Manifold, width: usize, out: &mut [f32]) {
-    let raster = Raster::new(program, width, width, out.len() / width);
+pub(crate) fn rasterize(program: &Manifold, range: IndexRange, out: &mut [f32]) {
+    let raster = Raster {
+        origin: [range.x0(), range.y0()],
+        ..Raster::new(program, range.width(), range.width(), range.rows())
+    };
     host::dispatch(&raster, out);
 }
 

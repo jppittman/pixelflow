@@ -689,6 +689,24 @@ impl Manifold {
     /// Group multiple cache lines per ticket to amortize dispatch and kernel setup.
     pub const SPAN_WORDS: usize = 4096 / size_of::<u32>();
 
+    /// Use a prepared row prefix when it can cover a short device pull.
+    /// A resident singleton guarantees every remainder can be covered.
+    pub(crate) fn row_prefix(&self, width: usize) -> usize {
+        let mut best = 0;
+        let mut singleton = false;
+        for (shape, _) in &self.codes.resident {
+            let [w, h] = shape.extent();
+            if h == 1 && w as usize <= width {
+                best = best.max(w as usize);
+                singleton |= w == 1;
+            }
+        }
+        if singleton {
+            return best;
+        }
+        width
+    }
+
     /// Height of a complete pixel band for the worker scheduler.
     #[must_use]
     pub fn preferred_band_rows(&self) -> usize {

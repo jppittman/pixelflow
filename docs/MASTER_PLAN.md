@@ -181,6 +181,7 @@ three experiments that can be evaluated independently.
    contour. See the [Foldlight measurements](results/2026-12-14-foldlight.md).
 2. The [lattice backend](../pixelflow-core/src/lattice/backend/mod.rs) selects CPU
    or Metal for native compilation. Both use the runtime optimizer.
+   CPU bake compiles the field and calls `collapse`. Owned tables and borrowed ranges use the same `Lattice::from_buffer(range, out).collapse(&program)` traversal.
    Native CPU bake shares the calling thread’s persistent raster pool with graphics. It partitions dense storage into contiguous worker ranges and recovers global lattice coordinates at each row boundary. Metal owns its dispatch independently.
    Native and WASI share the [Manifold](../pixelflow-core/src/lattice/manifold.rs)
    region compiler, table directory and index ranges. The WASI JIT emits

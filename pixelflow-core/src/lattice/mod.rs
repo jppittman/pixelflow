@@ -148,7 +148,7 @@ pub use record::{Record, RecordField, RecordKernel, RecordTable};
 pub mod materialize;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub use backend::Metal;
-pub use backend::{Collapse, LatticeBackend, LatticeKernel};
+pub use backend::{Borrowed, Collapse, LatticeBackend, LatticeKernel};
 
 /// A finite box domain over the two coordinate axes (X, Y): the indices
 /// `[0, extent[0]) × [0, extent[1])` and nothing else.

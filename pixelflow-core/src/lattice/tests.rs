@@ -758,9 +758,9 @@ fn resident_row_respects_nonzero_origins_and_partial_tails() {
         [[1, 1], [2, 1]],
     );
     let mut out = [-1.; 8];
-    line.collapse_into(IndexRange::new(3, 0, 6, 1), &mut out[1..7]);
+    Lattice::from_buffer(IndexRange::new(3, 0, 6, 1), &mut out[1..7]).collapse(&line);
     assert_eq!(out, [-1., 6., 8., 10., 12., 14., 16., -1.]);
-    line.collapse_into(IndexRange::new(0, 0, 1, 1), &mut out[..1]);
+    Lattice::from_buffer(IndexRange::new(0, 0, 1, 1), &mut out[..1]).collapse(&line);
     assert_eq!(out[0], 0.);
 }
 
@@ -786,5 +786,23 @@ fn dense_bake_preserves_global_indices_across_worker_boundaries() {
         for (i, &sample) in result.buffer().iter().enumerate() {
             assert_eq!(sample, i as f32, "{width}x{height} index {i}");
         }
+    }
+}
+
+#[test]
+fn borrowed_ranges_and_owned_bakes_share_global_indices() {
+    let field = Kernel::x().add(&Kernel::y().mul(&Kernel::constant(100_000.)));
+    let width = 65_539;
+    let program = Manifold::compile(&field, [width as u32, 3]);
+    let mut out = alloc::vec![-1.; width * 3 + 2];
+    Lattice::from_buffer(
+        crate::IndexRange::new(11, 7, width, 3),
+        &mut out[1..=width * 3],
+    )
+    .collapse(&program);
+    assert_eq!(out[0], -1.);
+    assert_eq!(out[width * 3 + 1], -1.);
+    for (i, &v) in out[1..=width * 3].iter().enumerate() {
+        assert_eq!(v, (11 + i % width + (7 + i / width) * 100_000) as f32);
     }
 }
