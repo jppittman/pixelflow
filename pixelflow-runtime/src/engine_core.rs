@@ -9,7 +9,6 @@ use crate::api::public::{
 };
 use crate::coordinator_node::CoordinatorData;
 use crate::display::messages::{DisplayControl, DisplayEvent, DisplayMgmt};
-use crate::input::MouseButton;
 use crate::vsync_actor::VsyncCommand;
 use actor_scheduler::HandlerError;
 use actor_scheduler::mealy::Transducer;
@@ -117,7 +116,7 @@ impl EngineCore {
                 out.app = Some(EngineEvent::Management(EngineEventManagement::MouseClick {
                     x: x as u32,
                     y: y as u32,
-                    button: convert_mouse_button(button),
+                    button,
                 }));
             }
             DisplayEvent::MouseButtonRelease { button, x, y, .. } => {
@@ -125,7 +124,7 @@ impl EngineCore {
                     EngineEventManagement::MouseRelease {
                         x: x as u32,
                         y: y as u32,
-                        button: convert_mouse_button(button),
+                        button,
                     },
                 ));
             }
@@ -314,16 +313,6 @@ impl EngineCore {
             AppManagement::Quit => out.quit = true,
         }
         Ok(out)
-    }
-}
-
-/// Convert raw mouse button code to MouseButton enum
-fn convert_mouse_button(button: u8) -> MouseButton {
-    match button {
-        0 => MouseButton::Left,
-        1 => MouseButton::Middle,
-        2 => MouseButton::Right,
-        _ => MouseButton::Other(button),
     }
 }
 

@@ -1,7 +1,7 @@
 //! Event mapping for X11 -> DisplayEvent.
 
 use crate::display::messages::{DisplayEvent, Surface, WindowId};
-use crate::input::{KeySymbol, Modifiers};
+use crate::input::{KeySymbol, Modifiers, MouseButton};
 use std::ffi::c_int;
 use std::ptr;
 use x11::{keysym, xlib};
@@ -228,6 +228,16 @@ unsafe fn handle_selection_notify(
     Some(DisplayEvent::PasteData { selection, text })
 }
 
+fn map_button(button: u32) -> MouseButton {
+    match button {
+        1 => MouseButton::Left,
+        2 => MouseButton::Middle,
+        3 => MouseButton::Right,
+        4..=7 => unreachable!("wheel events use MouseScroll"),
+        other => MouseButton::Other(u8::try_from(other).expect("X11 button exceeds one byte")),
+    }
+}
+
 fn handle_button_press(e: xlib::XButtonEvent, id: WindowId, state: u32) -> Option<DisplayEvent> {
     let modifiers = extract_modifiers(state);
     match e.button {
@@ -265,7 +275,7 @@ fn handle_button_press(e: xlib::XButtonEvent, id: WindowId, state: u32) -> Optio
         }),
         _ => Some(DisplayEvent::MouseButtonPress {
             id,
-            button: e.button as u8,
+            button: map_button(e.button),
             x: e.x,
             y: e.y,
             modifiers,
@@ -280,7 +290,7 @@ fn handle_button_release(e: xlib::XButtonEvent, id: WindowId, state: u32) -> Opt
     let modifiers = extract_modifiers(state);
     Some(DisplayEvent::MouseButtonRelease {
         id,
-        button: e.button as u8,
+        button: map_button(e.button),
         x: e.x,
         y: e.y,
         modifiers,
@@ -412,6 +422,14 @@ fn named_key(keysym_val: u32) -> Option<KeySymbol> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn x11_mouse_buttons() {
+        assert_eq!(map_button(1), MouseButton::Left);
+        assert_eq!(map_button(2), MouseButton::Middle);
+        assert_eq!(map_button(3), MouseButton::Right);
+        assert_eq!(map_button(8), MouseButton::Other(8));
+    }
 
     fn key(keysym_val: u32, text: &str) -> KeySymbol {
         xkeysym_to_keysymbol(xlib::KeySym::from(keysym_val), text)
