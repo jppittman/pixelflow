@@ -51,6 +51,33 @@ impl Rewrite for PairFolds {
     }
 }
 
+pub(super) mod products;
+
+/// The same row and column collection heads serve symbolic SIMD grouping
+/// and bound, whole-demand product search. Extents stay symbolic in the
+/// scalar cache. Only the graph owned by a finite demand binds its column.
+struct Ordered {
+    row: Id,
+    col: Id,
+    w: Id,
+}
+fn ordered(eg: &mut EGraph, root: Id) -> Ordered {
+    let w = eg.add(N::Extent(0));
+    let h = eg.add(N::Extent(1));
+    let col = eg.add(N::Collect {
+        axis: 0,
+        block: 1,
+        children: [root, w],
+    });
+    let row = eg.add(N::Collect {
+        axis: 1,
+        block: 1,
+        children: [col, h],
+    });
+
+    Ordered { row, col, w }
+}
+
 pub(crate) struct Walk {
     row: Id,
     packs: BTreeMap<(Id, u32, u32), Id>,
@@ -115,18 +142,7 @@ pub(crate) fn derive(eg: &mut Saturation, root: Id, rule: super::RuleIdx) -> Opt
             }
         }
     }
-    let w = eg.add(N::Extent(0));
-    let h = eg.add(N::Extent(1));
-    let col = eg.add(N::Collect {
-        axis: 0,
-        block: 1,
-        children: [root, w],
-    });
-    let row = eg.add(N::Collect {
-        axis: 1,
-        block: 1,
-        children: [col, h],
-    });
+    let Ordered { row, col, w } = ordered(eg, root);
     let mut packs = BTreeMap::new();
     let mut folds = BTreeSet::new();
     for &(id, node) in &spine {

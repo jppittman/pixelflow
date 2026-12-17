@@ -223,12 +223,11 @@ impl DerefMut for Operands {
 /// three binaries (`FoldHeader`'s doc).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ENode {
-    /// Equivalent decompositions of a closed domain within one family.
-    /// The outer demand fixes the body and algebra for this scheduling graph.
+    /// An ordered finite index, optionally expressed as quotient × digit.
+    /// Its consumer supplies the algebra. A radix of zero is the unsplit index.
     Partition {
         width: u32,
         demand: u32,
-        cells: u8,
         radix: u32,
         inner: Option<EClassId>,
     },

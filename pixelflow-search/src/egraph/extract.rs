@@ -2282,14 +2282,11 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder> Settling for TreePricer<'_,
         let form = twin.as_ref().unwrap_or(node);
         let own = weighted_own(self.dp.costs, form, self.dp.shape.evals(var));
         let cost = match node {
-            ENode::Collect { .. }
-            | ENode::At { .. }
-            | ENode::Pair(_)
-            | ENode::Lift { .. }
-            | ENode::Extent(_) => {
+            ENode::At { .. } | ENode::Pair(_) | ENode::Lift { .. } => {
                 unreachable!("a collection cannot occur inside a scalar expression")
             }
-            ENode::Var(_)
+            ENode::Extent(_)
+            | ENode::Var(_)
             | ENode::Const(_)
             | ENode::Buffer(_)
             | ENode::Uniform(_)
@@ -2299,7 +2296,8 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder> Settling for TreePricer<'_,
             // sentinel (the `usize::MAX / 4` `CostModel::node_op_cost` gives
             // a fold whose monoid has no combiner), so a node with several
             // such children overflows a plain `usize` sum.
-            ENode::Partition { .. }
+            ENode::Collect { .. }
+            | ENode::Partition { .. }
             | ENode::Op { .. }
             | ENode::Shift { .. }
             | ENode::Reduce { .. } => {
