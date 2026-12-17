@@ -6,7 +6,7 @@
 - `LatticeBackend` specializes scalar kernels for a selected target.
   `LatticeKernel<B>` associates a supported result with its program and
   table. `Collapse` tabulates a prepared CPU demand.
-- `Manifold::collapse_into` partitions a row into power-of-two regions.
+- Native CPU bake and collapse partition dense output by linear offset. Each worker recovers global indices for partial rows and complete bands. WASI keeps one range on the calling thread.
 
 ## Never
 - No device clock, actor messages or application state.

@@ -240,11 +240,15 @@ impl PlaneRegion {
     /// pixel centers: sample `(i, j)` is taken at `(i + ½, j + ½)`.
     #[must_use]
     pub fn rows(width: usize, y0: usize, rows: usize) -> Self {
+        Self::pixels(0, y0, width, rows)
+    }
+
+    pub(crate) fn pixels(x: usize, y: usize, width: usize, rows: usize) -> Self {
         Self {
             width,
             rows,
-            pixel_row: Some(y0),
-            origin: [PIXEL_CENTER, y0 as f32 + PIXEL_CENTER],
+            pixel_row: (x == 0).then_some(y),
+            origin: [x as f32 + PIXEL_CENTER, y as f32 + PIXEL_CENTER],
         }
     }
 
@@ -419,7 +423,10 @@ impl Manifold {
         let mut program = Self::from_entries(kernel, extent, linked, Vec::new());
         let codes = Arc::get_mut(&mut program.codes).expect("fresh pixel program");
         codes.band_rows = band as usize;
-        for region in full.into_iter().chain(tail) {
+        let span = Self::SPAN_WORDS as u32;
+        let spans = (height == 1 && width > span).then_some([span, 1]);
+        let remainder = (spans.is_some() && width % span != 0).then_some([width % span, 1]);
+        for region in full.into_iter().chain(tail).chain(spans).chain(remainder) {
             let shape = LatticeShape::new(region);
             let entry = compile(shape);
             codes.check_link(&entry);
@@ -677,6 +684,27 @@ impl Manifold {
     /// entries before it takes ownership of a real-time device.
     pub fn resident_entries(&self) -> impl Iterator<Item = &CompiledKernel> {
         self.codes.resident.iter().map(|(_, code)| code.as_ref())
+    }
+
+    /// Group multiple cache lines per ticket to amortize dispatch and kernel setup.
+    pub const SPAN_WORDS: usize = 4096 / size_of::<u32>();
+
+    /// Use a prepared row prefix when it can cover a short device pull.
+    /// A resident singleton guarantees every remainder can be covered.
+    pub(crate) fn row_prefix(&self, width: usize) -> usize {
+        let mut best = 0;
+        let mut singleton = false;
+        for (shape, _) in &self.codes.resident {
+            let [w, h] = shape.extent();
+            if h == 1 && w as usize <= width {
+                best = best.max(w as usize);
+                singleton |= w == 1;
+            }
+        }
+        if singleton {
+            return best;
+        }
+        width
     }
 
     /// Height of a complete pixel band for the worker scheduler.
