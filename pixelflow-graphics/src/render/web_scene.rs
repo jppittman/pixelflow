@@ -1,5 +1,5 @@
-//! A linked browser pixel program applied to its arguments.
-pub use super::contract::SceneProgram;
+//! Packed frames and prelinked programs presented by the browser driver.
+pub use super::contract::*;
 use super::{Frame, Pixel};
 use core::ops::DerefMut;
 /// Storage that can surrender exclusive ownership of a frame during a render.
@@ -15,11 +15,38 @@ pub enum Backend {
     WebGpu,
 }
 
-/// A single program is linked into the browser host at startup.
-#[derive(Debug, Clone)]
-pub struct Scene {
-    pub backend: Backend,
-    pub args: std::sync::Arc<[f32]>,
+/// A frame carries a packed program or bindings for the installed image.
+#[derive(Clone)]
+pub enum Scene {
+    Linked {
+        backend: Backend,
+        args: std::sync::Arc<[f32]>,
+    },
+    Packed(super::packed::PackedFrame),
+}
+impl core::fmt::Debug for Scene {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Packed(_) => f.write_str("Packed"),
+            Self::Linked { backend, args } => {
+                f.debug_tuple("Linked").field(backend).field(args).finish()
+            }
+        }
+    }
+}
+impl From<super::packed::PackedFrame> for Scene {
+    fn from(frame: super::packed::PackedFrame) -> Self {
+        Self::Packed(frame)
+    }
+}
+impl Scene {
+    /// Select a compatible presentation backend for this frame.
+    pub fn select(&mut self, requested: Backend) {
+        match self {
+            Self::Linked { backend, .. } => *backend = requested,
+            Self::Packed(_) => assert_eq!(requested, Backend::Simd, "packed frames require SIMD"),
+        }
+    }
 }
 
 /// A linked program's canonical arguments. Keep the previous block available
@@ -45,7 +72,7 @@ impl<const N: usize> SceneProgram<N> for LinkedProgram<N> {
         for (slot, value) in self.slots.into_iter().zip(values) {
             args[slot] = value;
         }
-        Scene {
+        Scene::Linked {
             args: self.blocks[0].clone(),
             backend: Backend::Simd,
         }

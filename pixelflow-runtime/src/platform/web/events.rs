@@ -39,6 +39,18 @@ extern "C" fn key(code: i32, mods: u8) {
         -12 => KeySymbol::PageDown,
         -13 => KeySymbol::Delete,
         -14 => KeySymbol::Insert,
+        -15 => KeySymbol::F1,
+        -16 => KeySymbol::F2,
+        -17 => KeySymbol::F3,
+        -18 => KeySymbol::F4,
+        -19 => KeySymbol::F5,
+        -20 => KeySymbol::F6,
+        -21 => KeySymbol::F7,
+        -22 => KeySymbol::F8,
+        -23 => KeySymbol::F9,
+        -24 => KeySymbol::F10,
+        -25 => KeySymbol::F11,
+        -26 => KeySymbol::F12,
         c => KeySymbol::Char(char::from_u32(c as u32).expect("invalid browser key")),
     };
     send_key(symbol, mods);

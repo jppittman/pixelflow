@@ -3,7 +3,6 @@ pub mod cell_grid;
 pub mod color;
 mod contract;
 pub mod frame;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub mod packed;
 pub mod pixel;
 #[cfg(not(target_os = "wasi"))]

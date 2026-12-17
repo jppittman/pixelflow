@@ -24,7 +24,17 @@ struct Request {
     preview: Option<Scene>,
 }
 
+// The application actor publishes the visible screen's keyboard policy.
+// The DOM needs a synchronous answer before it can cancel a default action.
+static WANTS_TAB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[unsafe(no_mangle)]
+extern "C" fn wants_tab() -> bool {
+    WANTS_TAB.load(std::sync::atomic::Ordering::Acquire)
+}
+
 struct View<T> {
+    uses_tab: fn(&T) -> bool,
     app: T,
     requests: SpscReceiver<Request>,
     skipped: SpscSender<()>,
@@ -48,10 +58,14 @@ impl<T: Transducer<Input = EngineEvent, Output = Option<Scene>>> Transducer for 
             .expect("frame without a browser request");
         if let Some(mut scene) = preview {
             self.backend = None;
-            scene.backend = backend;
+            scene.select(backend);
             return Ok(Some(scene));
         }
         let next = self.app.step(event)?;
+        WANTS_TAB.store(
+            (self.uses_tab)(&self.app),
+            std::sync::atomic::Ordering::Release,
+        );
         let changed = self.backend.replace(backend) != Some(backend);
         if let Some(scene) = next {
             self.last = Some(scene);
@@ -63,7 +77,7 @@ impl<T: Transducer<Input = EngineEvent, Output = Option<Scene>>> Transducer for 
             return Ok(None);
         }
         let mut scene = self.last.clone().expect("missing bound scene");
-        scene.backend = backend;
+        scene.select(backend);
         Ok(Some(scene))
     }
 }
@@ -147,61 +161,93 @@ impl<const N: usize> Bundle<N> {
             .into_iter()
             .map(|values| program.bind(values))
             .collect();
-        let mut config = EngineConfig::default();
-        config.window.width = width;
-        config.window.height = height;
-        config.window.title = title.into();
-        config.performance.render_threads = 8.min(height as usize);
-        let window = WindowDescriptor {
-            width,
-            height,
-            title: config.window.title.clone(),
-            resizable: false,
-            ..Default::default()
-        };
-        // RAF already paces the single outstanding request.
-        config.performance.target_fps = 1000;
-        super::link(
+        start(
+            title,
             [width, height],
+            (app, |_| false),
+            audio,
+            previews,
             self.image,
             self.defaults.len(),
-            config.performance.render_threads,
         );
-        let mut troupe = EngineTroupe::with_config(config).expect("web engine");
-        let (requests, rx) = spsc_channel(1);
-        let (tx, skipped) = spsc_channel(1);
-        let view = View {
-            app,
-            requests: rx,
-            skipped: tx,
-            last: None,
-            backend: None,
-        };
-        let handle = troupe
-            .engine_handle()
-            .register_transducer(view, window)
-            .expect("register web application");
-        let (inbox, driver) = troupe.launch(WebWorkers);
-        SESSION.with_borrow_mut(|slot| {
-            assert!(
-                slot.replace(Session {
-                    inbox,
-                    driver,
-                    app: handle,
-                    audio: if audio.has_sources() {
-                        Audio::Configured(audio)
-                    } else {
-                        Audio::Inactive
-                    },
-                    requests,
-                    skipped,
-                    previews
-                })
-                .is_none(),
-                "duplicate session"
-            )
-        });
     }
+}
+
+/// Start a fixed-size application that supplies its own packed scenes.
+/// The application indicates when plain Tab navigates the displayed content.
+pub fn launch<T>(title: &str, size: [u32; 2], app: T, audio: AudioScene, uses_tab: fn(&T) -> bool)
+where
+    T: Transducer<Input = EngineEvent, Output = Option<Scene>> + Send + 'static,
+{
+    start(title, size, (app, uses_tab), audio, vec![], &[], 0);
+}
+
+fn start<T>(
+    title: &str,
+    [width, height]: [u32; 2],
+    (app, uses_tab): (T, fn(&T) -> bool),
+    audio: AudioScene,
+    previews: Vec<Scene>,
+    image: &'static [u8],
+    arguments: usize,
+) where
+    T: Transducer<Input = EngineEvent, Output = Option<Scene>> + Send + 'static,
+{
+    let mut config = EngineConfig::default();
+    config.window.width = width;
+    config.window.height = height;
+    config.window.title = title.into();
+    config.performance.render_threads = 8.min(height as usize);
+    let window = WindowDescriptor {
+        width,
+        height,
+        title: config.window.title.clone(),
+        resizable: false,
+        ..Default::default()
+    };
+    // RAF already paces the single outstanding request.
+    config.performance.target_fps = 1000;
+    super::link(
+        [width, height],
+        image,
+        arguments,
+        config.performance.render_threads,
+    );
+    let mut troupe = EngineTroupe::with_config(config).expect("web engine");
+    let (requests, rx) = spsc_channel(1);
+    let (tx, skipped) = spsc_channel(1);
+    let view = View {
+        uses_tab,
+        app,
+        requests: rx,
+        skipped: tx,
+        last: None,
+        backend: None,
+    };
+    let handle = troupe
+        .engine_handle()
+        .register_transducer(view, window)
+        .expect("register web application");
+    let (inbox, driver) = troupe.launch(WebWorkers);
+    SESSION.with_borrow_mut(|slot| {
+        assert!(
+            slot.replace(Session {
+                inbox,
+                driver,
+                app: handle,
+                audio: if audio.has_sources() {
+                    Audio::Configured(audio)
+                } else {
+                    Audio::Inactive
+                },
+                requests,
+                skipped,
+                previews
+            })
+            .is_none(),
+            "duplicate session"
+        )
+    });
 }
 #[unsafe(no_mangle)]
 extern "C" fn dispatch() -> bool {

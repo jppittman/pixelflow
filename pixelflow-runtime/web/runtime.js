@@ -1,4 +1,4 @@
-import {installInput} from "./input.js";
+import {installInput,replaceCanvas} from "./input.js";
 import {runShared} from "./shared.js";
 import {webgpu} from "./gpu.js";
 
@@ -101,7 +101,7 @@ export async function openRuntime({mount,signal,fail,browserInput=false,onRender
         }
         const renderer=renderers.get(mode);
         if (!renderer.canvas.isConnected) {
-            mount.replaceChildren(renderer.canvas);
+            replaceCanvas(mount,renderer.canvas);
             onRenderer(mode);
         }
         if (pending) throw Error("Overlapping frame requests");

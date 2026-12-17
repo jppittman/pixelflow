@@ -294,7 +294,9 @@ pub struct PackedFrame {
 }
 
 impl PackedFrame {
-    pub(super) fn manifold(&self) -> &Manifold {
+    /// The bound pixel program for a driver-owned raster pool.
+    #[must_use]
+    pub fn manifold(&self) -> &Manifold {
         &self.frame
     }
 

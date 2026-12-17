@@ -12,6 +12,7 @@ use crate::{
 use actor_scheduler::{ActorStatus, HandlerError, HandlerResult, SystemStatus};
 use actor_scheduler_web::{WebWaker, WebWorkers};
 use pixelflow_core::lattice::manifold::image::Drawing;
+use pixelflow_graphics::Pixel;
 use pixelflow_graphics::render::raster::Rasterizers;
 use pixelflow_graphics::render::scene::{Backend, RenderTarget, Scene};
 use std::{
@@ -183,30 +184,42 @@ impl RenderTarget<PlatformPixel> for PlatformMemory {
     fn render_scene(mut frame: PlatformFrame, scene: &Scene, threads: usize) -> PlatformFrame {
         let memory = &mut frame.data;
         assert_eq!(threads, memory.raster.threads());
-        memory.backend = scene.backend;
-        memory.args.copy_from_slice(&scene.args);
         let [w, h] = memory.extent;
-        let drawing = memory
-            .drawing
-            .get_or_insert_with(|| Box::new(Drawing::new(memory.image)));
-        if scene.backend == Backend::WebGpu {
-            memory
-                .tables
-                .get_or_insert_with(|| upload(drawing, &mut memory.raster));
-        } else {
-            let bound = drawing.bind([w, h], &scene.args);
-            let mut target = pixelflow_graphics::render::Frame::<PlatformPixel, _>::from_memory(
-                memory.pixels.as_mut_slice(),
-                w,
-                h,
-                w,
-            );
-            let pitch = w as usize;
-            memory
-                .raster
-                .pixels(&bound, target.as_u32_slice_mut(), pitch, pitch);
-        }
-        memory.stats = drawing.residency();
+        let bound;
+        let program = match scene {
+            Scene::Packed(packed) => {
+                assert_eq!(Some(packed.shifts()), PlatformPixel::packed_shifts());
+                memory.backend = Backend::Simd;
+                packed.manifold()
+            }
+            Scene::Linked { backend, args } => {
+                memory.backend = *backend;
+                memory.args.copy_from_slice(args);
+                let drawing = memory
+                    .drawing
+                    .get_or_insert_with(|| Box::new(Drawing::new(memory.image)));
+                if *backend == Backend::WebGpu {
+                    memory
+                        .tables
+                        .get_or_insert_with(|| upload(drawing, &mut memory.raster));
+                    memory.stats = drawing.residency();
+                    return frame;
+                }
+                bound = drawing.bind([w, h], args);
+                memory.stats = drawing.residency();
+                &bound
+            }
+        };
+        let mut target = pixelflow_graphics::render::Frame::<PlatformPixel, _>::from_memory(
+            memory.pixels.as_mut_slice(),
+            w,
+            h,
+            w,
+        );
+        let pitch = w as usize;
+        memory
+            .raster
+            .pixels(program, target.as_u32_slice_mut(), pitch, pitch);
         frame
     }
 }
@@ -274,7 +287,7 @@ impl PlatformOps for WebOps {
 }
 
 mod session;
-pub use session::{Bundle, with_engine};
+pub use session::{Bundle, launch, with_engine};
 
 /// Include the host compiler's scene data in the WASI application.
 #[macro_export]

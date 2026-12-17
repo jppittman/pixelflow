@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {installInput} from "./input.js";
+import {installInput,replaceCanvas} from "./input.js";
 
 class Canvas {
     width=960;
@@ -9,11 +9,13 @@ class Canvas {
     focus() { this.focused=true; }
 }
 
-function fixture() {
+function fixture(usesTab=false) {
     globalThis.HTMLCanvasElement=Canvas;
     const listeners=new Map(), calls=[];
     const canvas=new Canvas();
-    const mount=globalThis.window={
+    const globalListeners=new Map();
+    globalThis.window={addEventListener(type,fn) { globalListeners.set(type,fn); }};
+    const mount={
         addEventListener(type,fn) { listeners.set(type,fn); },
         querySelector() { return canvas; },
         contains(target) { return target===canvas; },
@@ -21,11 +23,14 @@ function fixture() {
         hasPointerCapture(id) { return this.capture===id; },
         releasePointerCapture() { this.capture=null; },
     };
-    const app=new Proxy({}, {get:(_,name)=>(...args)=>calls.push([name,...args])});
+    const app=new Proxy({}, {get:(_,name)=>name==="wants_tab" ? ()=>usesTab :
+        (...args)=>calls.push([name,...args])});
     installInput({mount,app,activate(){},invalidate(){},fail(error){throw error;}});
     function fire(type,props={}) {
-        listeners.get(type)({target:canvas,clientX:181,clientY:266.5,pointerId:1,
-            isPrimary:true,pointerType:"mouse",button:0,preventDefault(){},...props});
+        const event={target:canvas,clientX:181,clientY:266.5,pointerId:1,
+            isPrimary:true,pointerType:"mouse",button:0,preventDefault(){},...props};
+        if (mount.contains(event.target)) listeners.get(type)?.(event);
+        globalListeners.get(type)?.(event);
     }
     return {fire,calls};
 }
@@ -62,7 +67,69 @@ test("keyboard preserves Unicode and navigation and skips repeats and browser sh
     fire("keydown",{key:"A",shiftKey:true});
     fire("keydown",{key:"é"});
     fire("keydown",{key:"ArrowRight"});
+    fire("keydown",{key:"F2"});
     fire("keydown",{key:"p",repeat:true});
     fire("keydown",{key:"r",metaKey:true});
-    assert.deepEqual(calls,[["key",65,1],["key",233,0],["key",-6,0]]);
+    assert.deepEqual(calls,[["key",65,1],["key",233,0],["key",-6,0],["key",-16,0]]);
+});
+
+test("only opted-in plain Tab is captured and Escape releases browser focus",()=>{
+    for (const usesTab of [true,false]) {
+        const {fire,calls}=fixture(usesTab);
+        let prevented=0;
+        const tab=shiftKey=>fire("keydown",{key:"Tab",shiftKey,preventDefault(){prevented++;}});
+        tab(false);
+        tab(true);
+        fire("keydown",{key:"Escape"});
+        tab(false);
+        assert.equal(prevented,Number(usesTab));
+        assert.deepEqual(calls,usesTab ? [["key",-4,0],["key",-2,0]] : [["key",-2,0]]);
+    }
+});
+
+test("gameplay keys belong to the focused mount",()=>{
+    const {fire,calls}=fixture(true);
+    for (const key of ["p","Tab","Escape","ArrowDown"," "]) {
+        fire("keydown",{key,target:{},preventDefault(){assert.fail("captured "+key);}});
+    }
+    assert.deepEqual(calls,[]);
+    fire("keydown",{key:"p"});
+    assert.deepEqual(calls,[["key",112,0]]);
+});
+
+function rendererFixture() {
+    const root={activeElement:null};
+    const mount={
+        querySelector() { return this.canvas; },
+        getRootNode() { return root; },
+        replaceChildren(canvas) {
+            if (root.activeElement===this.canvas) root.activeElement=null;
+            this.canvas=canvas;
+        },
+    };
+    const canvas=()=>({focus() { root.activeElement=this; }});
+    const simd=canvas(), gpu=canvas();
+    replaceCanvas(mount,simd);
+    assert.equal(root.activeElement,null);
+    return {root,mount,simd,gpu};
+}
+
+test("renderer swaps transfer canvas focus in both directions",()=>{
+    const {root,mount,simd,gpu}=rendererFixture();
+    simd.focus();
+    replaceCanvas(mount,gpu);
+    assert.equal(root.activeElement,gpu);
+    replaceCanvas(mount,simd);
+    assert.equal(root.activeElement,simd);
+});
+
+test("renderer swaps preserve focus on external controls and the mount",()=>{
+    const {root,mount,simd,gpu}=rendererFixture();
+    const selector={};
+    root.activeElement=selector;
+    replaceCanvas(mount,gpu);
+    assert.equal(root.activeElement,selector);
+    root.activeElement=mount;
+    replaceCanvas(mount,simd);
+    assert.equal(root.activeElement,mount);
 });

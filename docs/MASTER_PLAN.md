@@ -80,6 +80,11 @@ canonicalize each optimization unit
   An exact whole-sample [X period](../pixelflow-ir/src/kernel.rs) permits
   integer wraparound. Small cycles become discrete manifolds whose kernels
   use the same traversal as live fields.
+  Sampled loops use a row per second. The [resampling field](../pixelflow-core/src/lattice/manifold.rs)
+  keeps the source tap and fractional phase separate. [Periodic pulls](../pixelflow-core/src/lattice/backend/cpu.rs)
+  use the existing raster fill for partial rows and cycle boundaries.
+  Crossfade windows pull complementary gain fields on the same clock.
+  A replacement received during a fade starts on its end sample.
   An [audio window](../pixelflow-runtime/src/audio.rs) receives bound sounds
   through an ordered SPSC port. Each device pull snapshots pending presentations
   per window. The latest one establishes a new origin on the sample clock.

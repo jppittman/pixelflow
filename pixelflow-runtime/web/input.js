@@ -4,6 +4,7 @@ const named = new Map([
     ["ArrowLeft",-5], ["ArrowRight",-6], ["ArrowUp",-7], ["ArrowDown",-8],
     ["Home",-9], ["End",-10], ["PageUp",-11], ["PageDown",-12],
     ["Delete",-13], ["Insert",-14],
+    ...Array.from({length:12},(_,i)=>["F"+(i+1),-15-i]),
 ]);
 
 function mods(e) {
@@ -17,6 +18,14 @@ function point(canvas,e) {
     return [pixel(e.clientX-left,width,canvas.width), pixel(e.clientY-top,height,canvas.height)];
 }
 
+// Check at swap time: focus may change while a GPU renderer initializes.
+export function replaceCanvas(mount,canvas) {
+    const previous=mount.querySelector("canvas");
+    const transfer=previous && previous===mount.getRootNode().activeElement;
+    mount.replaceChildren(canvas);
+    if (transfer) canvas.focus({preventScroll:true});
+}
+
 // Listen on the stable mount because changing renderers replaces the canvas.
 export function installInput({mount,app,signal,fail,activate,invalidate}) {
     function listen(target,type,handle) {
@@ -26,11 +35,16 @@ export function installInput({mount,app,signal,fail,activate,invalidate}) {
         },{signal,passive:false});
     }
 
-    listen(window,"keydown",e=>{
+    let releaseTab=false;
+    listen(mount,"focusin",()=>{ releaseTab=false; });
+    listen(mount,"keydown",e=>{
         if (e.defaultPrevented || e.isComposing || e.ctrlKey || e.altKey || e.metaKey) return;
-        if (e.target.isContentEditable || e.target.closest?.("input,textarea,select")) return;
-        if (e.target.closest?.("button,a") && [" ","Enter"].includes(e.key)) return;
-        if (e.key==="Tab" && !mount.contains(e.target)) return;
+        if (e.target.isContentEditable || e.target.closest?.("input,textarea,select,button,a")) return;
+        if (e.key==="Tab") {
+            if (e.shiftKey || releaseTab || !app.wants_tab?.()) return;
+        }
+        // Escape still reaches the application (cancel, back, pause).
+        releaseTab=e.key==="Escape";
         const code = named.get(e.key) ?? ([...e.key].length===1 ? e.key.codePointAt(0) : undefined);
         if (code===undefined) return;
         e.preventDefault();

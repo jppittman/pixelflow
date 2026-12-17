@@ -11,6 +11,7 @@ export function reactorImports(memory, spawn) {
         && self instanceof DedicatedWorkerGlobalScope
         ? new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT))
         : null;
+    let yieldStarted, lastYield;
     const programs = new Map();
     return {
         jit: {
@@ -46,16 +47,25 @@ export function reactorImports(memory, spawn) {
             environ_get() { return 0; }, // zero entries
             proc_exit(code) { throw new Error("WASI exit " + code); },
             clock_time_get(id, precision, out) {
-                if (id !== 1) unsupported("clock " + id);
+                if (id !== 0 && id !== 1) unsupported("clock " + id);
                 // Workers have different time origins. Use one monotonic timeline.
-                const ms = performance.timeOrigin + performance.now();
+                const ms = id === 0 ? Date.now() : performance.timeOrigin + performance.now();
                 const ns = BigInt(Math.floor(ms))*1000000n + BigInt(Math.round((ms%1)*1e6));
                 new DataView(memory.buffer).setBigUint64(out, ns, true);
                 return 0;
             },
             poll_oneoff() { unsupported("poll_oneoff"); },
             sched_yield() {
-                if (!yieldWord) unsupported("sched_yield on main thread");
+                if (!yieldWord) {
+                    // Only a continuous burst indicates contention. Work between
+                    // separate allocator waits can occur in one JS turn.
+                    const now=performance.now();
+                    if (lastYield===undefined || now-lastYield>1) yieldStarted=now;
+                    lastYield=now;
+                    if (now-yieldStarted>100) throw Error("WASI principal stalled on contention");
+                    if (typeof Atomics.pause==="function") Atomics.pause();
+                    return 0;
+                }
                 const result = Atomics.wait(yieldWord, 0, 0, 0.1);
                 if (result !== "timed-out") throw new Error("unexpected yield result " + result);
                 return 0;
