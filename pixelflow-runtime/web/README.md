@@ -92,13 +92,19 @@ function fail(error) {
 const runtime = await openRuntime({
     mount: document.querySelector("section"),
     signal: controller.signal,
+    browserInput: true,
     fail,
 });
 const {input, select} = runtime.play();
-window.addEventListener("keydown", event => {
-    if (/^[a-z ]$/i.test(event.key)) input(event.key);
-});
 ```
+
+With `browserInput` enabled, the driver forwards character and navigation
+keys, canvas mouse buttons, motion, wheel and focus through `EngineEvent`.
+One primary touch acts as a left press. Release, cancellation and lost
+capture end the press. The driver maps CSS coordinates to logical pixels
+even when changing renderers. Use `input("a")` for an accessible HTML
+shortcut. Avoid a second keyboard listener. Existing pages that supply
+their own input can leave `browserInput` off (the default).
 
 Call `select("gpu")` or `select("simd")` to present the current scene with
 either renderer. The principal accepts one frame at a time. Returning
@@ -107,7 +113,7 @@ change or a visibility event. Return a scene while animation needs another
 tick, even when a fixed simulation step has yet to elapse.
 
 The current host supports one fixed-size surface with a width divisible by
-four, ASCII key presses, and table-free sound fields. The first input
+four and table-free sound fields. The first input
 opens the audio device if the application binds or imports any sounds. See
 [Foldlight](../examples/foldlight/web/README.md) for native image comparisons,
 offline audio verification and concurrent startup checks.

@@ -6,7 +6,7 @@ use crate::{
         messages::*,
         ops::{DriverOut, PlatformOps},
     },
-    input::{KeySymbol, Modifiers},
+    input::KeySymbol,
     vsync_actor::Refresh,
 };
 use actor_scheduler::{ActorStatus, HandlerError, HandlerResult, SystemStatus};
@@ -77,16 +77,11 @@ fn link(extent: [u32; 2], image: &'static [u8], arguments: usize, threads: usize
     });
 }
 
-/// Queue a browser key for the driver's next scheduler turn.
+mod events;
+
+/// Queue a character for the driver's next scheduler turn.
 pub fn key(c: char) {
-    EVENTS.with_borrow_mut(|out| {
-        out.event(DisplayEvent::Key {
-            id: WindowId::PRIMARY,
-            symbol: KeySymbol::Char(c),
-            modifiers: Modifiers::empty(),
-            text: None,
-        })
-    });
+    events::send_key(KeySymbol::Char(c), 0);
 }
 
 /// One observation per browser animation callback.

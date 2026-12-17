@@ -12,14 +12,18 @@ use pixelflow_compiler::kernel;
 use pixelflow_core::{Kernel, RecordKernel};
 use std::num::NonZeroU16;
 
+#[cfg(not(target_os = "wasi"))]
+mod caption;
 mod catalog;
 mod input;
 mod layout;
 mod paint;
+#[cfg(not(target_os = "wasi"))]
+pub use caption::label;
 pub use catalog::{Browse, Catalog, Choices, Listing};
 pub use input::{Action, Direction, Hit, Input, Key, Phase, Picker, Pointer, State};
 pub use layout::{Size, chamfer, column, row};
-pub use paint::{Button, Style, label, meter};
+pub use paint::{Button, Style, meter};
 
 /// The on-lattice representation of a menu answer. Tags and identifiers
 /// are exact small integers in the flat real record ABI.

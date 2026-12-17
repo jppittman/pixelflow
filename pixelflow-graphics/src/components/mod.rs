@@ -1,4 +1,3 @@
-#[cfg(not(target_os = "wasi"))]
 #[path = "../colors.rs"]
 pub mod colors;
 #[cfg(not(target_os = "wasi"))]
@@ -10,10 +9,8 @@ pub mod lighting;
 #[cfg(not(target_os = "wasi"))]
 #[path = "../scene3d.rs"]
 pub mod scene3d;
-#[cfg(not(target_os = "wasi"))]
 #[path = "../sdf.rs"]
 pub mod sdf;
-#[cfg(not(target_os = "wasi"))]
 #[path = "../ui/mod.rs"]
 pub mod ui;
 #[cfg(not(target_os = "wasi"))]
