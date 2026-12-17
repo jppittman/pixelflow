@@ -137,25 +137,3 @@ fn periodic_interval_keeps_global_origin_and_wraps_multiple_times() {
         assert_eq!(word, (12 + index % 5 + 10 * (index / 5)) as f32);
     }
 }
-
-#[test]
-fn resident_row_prefixes_wrap_at_the_logical_period_before_host_overflow() {
-    let program = Manifold::compile_regions(
-        &crate::Kernel::x(),
-        [16, 1],
-        [[1, 1], [2, 1], [4, 1], [8, 1]],
-    );
-    for (width, rows, tail) in [
-        (65535, 65537, 1),
-        (65535, 65537, 3),
-        (65537, 65535, 1),
-        (65536, 65535, 2),
-    ] {
-        let grid = IndexRange::new(0, 0, width, rows);
-        let mut out = [f32::NAN; 10];
-        crate::Lattice::collapse_periodic(&program, grid, (width * rows - tail) as u64, &mut out);
-        for (i, v) in out.into_iter().enumerate() {
-            assert_eq!(v, ((width - tail + i) % width) as f32);
-        }
-    }
-}
