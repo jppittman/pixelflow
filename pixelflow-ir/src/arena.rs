@@ -556,11 +556,26 @@ impl ExprArena {
         from_dag_id(self.builder.intern(data, &dag_children))
     }
 
+    /// Take ownership of the kernel `key` names, for as long as this arena
+    /// holds a node naming it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `key` names no interned kernel. A name is only ever minted
+    /// from a kernel the store holds, so a key with nothing behind it means
+    /// its last owner was dropped while the key was still being carried
+    /// around as bare data. That is refused here, where the name enters a
+    /// graph, and not later when something tries to read through it.
     #[cfg(feature = "std")]
     fn pin_key(&mut self, key: KernelKey) {
-        if let alloc::collections::btree_map::Entry::Vacant(slot) = self.refs.entry(key)
-            && let Some(pin) = crate::store::KernelStore::pin(key)
-        {
+        if let alloc::collections::btree_map::Entry::Vacant(slot) = self.refs.entry(key) {
+            let pin = crate::store::KernelStore::pin(key).unwrap_or_else(|| {
+                panic!(
+                    "ExprArena: {key:?} names no interned kernel — its last owner was \
+                     dropped before the name was pushed here. Keep the `Kernel` or \
+                     `KernelPin` that owns it alive until an arena holds the name"
+                )
+            });
             slot.insert(pin);
         }
     }

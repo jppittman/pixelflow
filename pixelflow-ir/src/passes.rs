@@ -2145,13 +2145,14 @@ mod ref_expansion_tests {
         }
     }
 
-    /// A key that names nothing is a corrupt graph, reported where it can be
-    /// named rather than expanded into whatever happened to be at that slot.
+    /// A key that names nothing never enters a graph: the arena refuses it
+    /// where it is pushed, before any pass could expand it into whatever
+    /// happened to be at that slot.
     #[test]
-    #[should_panic(expected = "names no interned kernel")]
+    #[should_panic(expected = "ExprArena: KernelKey")]
     fn an_unresolvable_key_is_refused() {
-        // A key nothing interned: `resolve` says so, and expansion cannot
-        // proceed on a name with no referent.
+        // A key nothing interned: `resolve` says so, and a name with no
+        // referent has no owner for the arena to take.
         let never = Kernel::x().add(&Kernel::constant(3.0e-28));
         let orphan = never.term().key();
         assert!(KernelStore::resolve(orphan).is_none(), "must be unknown");

@@ -299,7 +299,14 @@ impl KernelStore {
     }
 }
 
-/// Collect strong pins for every resident [`KernelKey`] referenced directly in `rooted`.
+/// One strong pin for every [`KernelKey`] `rooted` names directly.
+///
+/// # Panics
+///
+/// Panics if a key names no interned kernel: a graph is only finished from
+/// an arena that owned every name in it, so a name with nothing behind it
+/// here was built around the store, and a kernel that carried it would fail
+/// at whichever later read happened to reach it.
 pub(crate) fn collect_pins(rooted: &Rooted<ExprData>) -> Vec<KernelPin> {
     let mut keys = Vec::new();
     for node in rooted.iter() {
@@ -312,17 +319,28 @@ pub(crate) fn collect_pins(rooted: &Rooted<ExprData>) -> Vec<KernelPin> {
     if keys.is_empty() {
         return Vec::new();
     }
-    let Some(store) = STORE.get() else {
-        return Vec::new();
+    let pins: Vec<Option<KernelPin>> = {
+        let guard = store().lock().expect("KernelStore: lock poisoned");
+        keys.iter()
+            .map(|key| {
+                guard
+                    .entries
+                    .get(key)
+                    .and_then(Weak::upgrade)
+                    .map(KernelPin)
+            })
+            .collect()
     };
-    let guard = store.lock().expect("KernelStore: lock poisoned");
+    // Panic outside the lock, so a refusal never poisons the store.
     keys.into_iter()
-        .filter_map(|key| {
-            guard
-                .entries
-                .get(&key)
-                .and_then(Weak::upgrade)
-                .map(KernelPin)
+        .zip(pins)
+        .map(|(key, pin)| {
+            pin.unwrap_or_else(|| {
+                panic!(
+                    "Kernel: {key:?} names no interned kernel — the graph was finished \
+                     with a name whose owner had already been dropped"
+                )
+            })
         })
         .collect()
 }

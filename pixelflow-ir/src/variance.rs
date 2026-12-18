@@ -697,7 +697,6 @@ mod tests {
     #[cfg(feature = "std")]
     #[test]
     fn a_reference_varies_as_its_referent_does() {
-        use crate::arena::ExprArena;
         use crate::kernel::Kernel;
 
         // X-only, Y-only, and constant referents: each must come back with
@@ -725,9 +724,13 @@ mod tests {
         // nobody interned is the honest way to get one: no store entry, so
         // no referent to read a variance off.
         let never = Kernel::x().mul(&Kernel::constant(1.0e-27));
-        let mut orphaned = ExprArena::new();
+        // An arena refuses the name outright, so this is a bare graph: the
+        // one place a name with no owner can still be written down.
+        use crate::expr::ExprBuilderExt;
+        let mut orphaned = crate::dag::Builder::new();
         let orphan = orphaned.push_ref(never.term().key());
-        assert_eq!(table(orphaned.dag())[orphaned.at(orphan)], Variance::ALL);
+        let orphaned = orphaned.finish(&[orphan]);
+        assert_eq!(table(&orphaned)[orphaned.entry()], Variance::ALL);
     }
 
     /// An `Apply` varies as its referent does *at the warp*: the axes the

@@ -461,6 +461,8 @@ mod tests {
     fn collapse_refuses_a_ref() {
         let named = Kernel::x();
         let key = named.term().key();
+        // A name enters an arena only while something owns its referent.
+        let _owner = named.by_ref();
 
         let mut arena = ExprArena::new();
         let r = arena.push_ref(key);
