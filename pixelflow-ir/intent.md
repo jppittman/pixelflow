@@ -17,8 +17,8 @@ link signature shared by kernel clones require `std`.
   (`is_bitwise_domain`), and of a name (`KernelKey`, `Ref`).
 - Composition: `Kernel::at` (substitution into `Var`), `by_ref`, and the linker;
   never evaluates or optimizes. Operations lay out on demand (composition-shares);
-  projections slice a shared rooted graph. `KernelStore` keeps weak entries pinned
-  by live `Kernel`/`KernelPin` handles plus a bounded unpinned LRU for bare `intern`.
+  projections slice a shared rooted graph. `KernelStore` keeps weak entries
+  pinned by live `Kernel`/`ExprArena`/`KernelPin` plus a bounded unpinned LRU.
 - The exact constant domain the folder uses (`dyadic`), so folding cannot
   contradict the algebraic rewrites.
 

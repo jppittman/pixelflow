@@ -17,13 +17,14 @@
 //!
 //! **Ownership and reclamation.** Live entries are held via [`Weak`] pointers
 //! in the global index and kept alive by [`KernelPin`] handles owned by every
-//! live [`Kernel`] whose graph names them (the same ownership discipline
-//! [`Kernel`] already uses for carried discrete buffers). When the last
-//! referencing [`Kernel`] or [`KernelPin`] drops, its store entry is reclaimed
-//! automatically without ever invalidating any live reference. Bare
-//! [`KernelStore::intern`] calls that do not take a [`KernelPin`] retain a
-//! bounded LRU of unpinned entries (default 256, tunable at build time via
-//! `PF_KERNEL_STORE_UNPINNED_CAPACITY`).
+//! live [`Kernel`] and open [`ExprArena`](crate::arena::ExprArena) whose graph
+//! names them (the same ownership discipline [`Kernel`] already uses for
+//! carried discrete buffers). When the last referencing [`Kernel`],
+//! [`ExprArena`](crate::arena::ExprArena), or [`KernelPin`] drops, its store
+//! entry is reclaimed automatically without ever invalidating any live
+//! reference. Bare [`KernelStore::intern`] calls that do not take a
+//! [`KernelPin`] retain a bounded LRU of unpinned entries (default 256,
+//! tunable at build time via `PF_KERNEL_STORE_UNPINNED_CAPACITY`).
 //!
 //! **This module is the `std` feature**, and that is the whole of what the
 //! feature buys: a global map needs a lock, `core` has none, and a
@@ -228,6 +229,18 @@ impl KernelStore {
         // Drop any evicted pin outside the global lock.
         drop(evicted);
         key
+    }
+
+    /// Acquire a strong [`KernelPin`] for `key` if it is currently resident.
+    #[must_use]
+    pub fn pin(key: KernelKey) -> Option<KernelPin> {
+        let store = STORE.get()?;
+        let guard = store.lock().expect("KernelStore: lock poisoned");
+        guard
+            .entries
+            .get(&key)
+            .and_then(Weak::upgrade)
+            .map(KernelPin)
     }
 
     /// The kernel `key` names, or `None` if nothing is currently resident under it.
@@ -500,5 +513,100 @@ mod tests {
 
         drop(pinned_kernel);
         assert!(KernelStore::resolve(pinned_key).is_none());
+    }
+
+    #[test]
+    fn expr_arena_pins_spliced_refs_after_source_kernel_drops() {
+        let u = crate::Uniform::new(123.5).kernel();
+        let body = Kernel::x().mul(&u).add(&Kernel::y());
+        let key = body.term().key();
+
+        let mut arena = crate::arena::ExprArena::new();
+        let root = {
+            let unit = body.by_ref();
+            arena.splice_term(unit.term())
+        };
+        assert!(
+            KernelStore::resolve(key).is_some(),
+            "open ExprArena must keep spliced Ref pinned after source Kernel drops"
+        );
+
+        let cloned = arena.clone();
+        arena.clear();
+        assert!(
+            KernelStore::resolve(key).is_some(),
+            "cloned ExprArena must keep Ref pinned after original is cleared"
+        );
+
+        let rebuilt = Kernel::from_parts(cloned, root);
+        assert!(
+            KernelStore::resolve(key).is_some(),
+            "Kernel built from ExprArena must retain pin after ExprArena drops"
+        );
+        let linked = rebuilt.linked();
+        assert!(linked.root().subtree_eq(body.root()));
+
+        drop(rebuilt);
+        assert!(
+            KernelStore::resolve(key).is_none(),
+            "dropping final Kernel must reclaim the store entry"
+        );
+    }
+
+    #[test]
+    fn expr_arena_clear_releases_pinned_refs() {
+        let u = crate::Uniform::new(456.25).kernel();
+        let body = Kernel::x().add(&u);
+        let key = body.term().key();
+
+        let mut arena = crate::arena::ExprArena::new();
+        {
+            let unit = body.by_ref();
+            let _ = arena.splice_term(unit.term());
+        }
+        assert!(KernelStore::resolve(key).is_some());
+        arena.clear();
+        assert!(
+            KernelStore::resolve(key).is_none(),
+            "clearing ExprArena must release its KernelPins"
+        );
+    }
+
+    #[test]
+    fn lift_applies_pins_leaves_in_arena_past_unpinned_lru_capacity() {
+        let u_body = Kernel::x().mul(&Kernel::y()).add(&Kernel::constant(777.5));
+        let named = u_body.by_ref();
+        let mut arena = crate::arena::ExprArena::new();
+        let mut acc = arena.push_const(0.0);
+        // Exceed the default 256-entry unpinned LRU capacity to verify lifted
+        // composites are pinned by the arena rather than the unpinned LRU.
+        for i in 0..270u32 {
+            let shifted = named.at(
+                Kernel::x().add(&Kernel::constant(10_000.0 + i as f32)),
+                Kernel::y(),
+            );
+            let node = arena.splice_term(shifted.term());
+            acc = arena.push_binary(crate::kind::OpKind::Add, acc, node);
+        }
+        drop(named);
+
+        let (_new_root, lifted) = crate::passes::lift_applies(&mut arena, acc);
+        assert_eq!(lifted.len(), 270);
+        let keys: Vec<KernelKey> = lifted.iter().map(|l| l.leaf).collect();
+        for &key in &keys {
+            assert!(
+                KernelStore::resolve(key).is_some(),
+                "lifted leaf {key:?} must stay pinned while arena is alive"
+            );
+        }
+
+        drop(lifted);
+        drop(arena);
+        for &key in &keys {
+            assert!(
+                KernelStore::resolve(key).is_none(),
+                "lifted leaf {key:?} must be reclaimed once arena drops"
+            );
+        }
     }
 }

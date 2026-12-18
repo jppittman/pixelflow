@@ -54,12 +54,15 @@ pub fn lift_applies(arena: &mut ExprArena, root: ExprId) -> (ExprId, Vec<Lifted>
         let apply_root = apply.push_apply(key, wx, wy);
         let mut composite = apply.clone();
         let composite_root = expand_applies(&mut composite, apply_root);
-        let leaf = KernelStore::intern(&Kernel::from_parts(composite, composite_root));
+        let (leaf, pin) =
+            KernelStore::intern_pinned(&Kernel::from_parts(composite, composite_root));
+        let id = arena.push_ref(leaf);
+        drop(pin);
         lifted.push(Lifted {
             leaf,
             apply: (apply, apply_root),
         });
-        Some(arena.push_ref(leaf))
+        Some(id)
     });
     (new_root, lifted)
 }

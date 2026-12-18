@@ -165,7 +165,7 @@ struct KernelData {
     /// merges two of these by cloning the `Arc` — a refcount bump, never a
     /// deep copy.
     buffers: BTreeMap<BufferIdentity, Arc<[f32]>>,
-    /// Strong pins for every [`KernelKey`] referenced directly in this
+    /// Strong pins for every [`KernelKey`](crate::key::KernelKey) referenced directly in this
     /// kernel's layout (`Built::Piece` and `Built::Projection`). For
     /// `Built::Apply`, the held `operands` already pin their subtrees.
     #[cfg(feature = "std")]
