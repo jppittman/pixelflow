@@ -11,7 +11,7 @@ cost and compile time, never meaning. Trained offline; inert in production.
 - `CandidateSummary`, all a guide may know of a candidate, built only by `::new`.
 - The deployed policies, and the refusal to deploy weights against a rule
   vocabulary they were not trained on (`GuideError`, `Fingerprint`), and the
-  head's private representation (`scoring.rs`, `accumulator.rs`).
+  head's private representation (`scoring.rs`).
 
 ## Never
 - A guide is never handed an e-graph: `CandidateSummary` holds owned values,
@@ -30,7 +30,7 @@ cost and compile time, never meaning. Trained offline; inert in production.
 `linear`: `LinearWeights`, `LinearCandidateGuide`, `LinearReturnGuide`,
 `PerRuleRateGuide` (control arm), `GuideError`. `bilinear`: `BilinearWeights`,
 `BilinearCandidateGuide`, `BilinearTrainer`. `diversity`: `UniformRandomGuide`,
-`uniform_unit_score`. `accumulator`, `scoring` (with `backward`) are private.
+`uniform_unit_score`. `scoring` (with `backward`) is private.
 
 ## Enforced by
 - Types: the trait signature is the neutrality argument. `egraph/guided.rs`
@@ -49,8 +49,6 @@ cost and compile time, never meaning. Trained offline; inert in production.
 - `mod.rs` still reads "Phase 3 — wiring in progress". The Guide's value
   claims were retracted 2026-09-07 (ledger L047, L087); it is an instrument
   until `benchmark-correction` §E item 5 is taken in DAG units.
-- `accumulator.rs` and `scoring.rs` carry `#![allow(dead_code)]`: tests-only
-  callers, the whole-graph Judge seam (J10, ROADMAP-ADMITTED).
 
 ## Decided in
 `docs/DENOTATION.md` §8, `docs/archive/plans/2026-09-02-optimizer-api.md` §1 (L4),

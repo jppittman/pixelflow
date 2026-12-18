@@ -23,11 +23,8 @@
 //! the registration (§4) names it, rather than as a free per-rule table.
 //!
 //! **Frozen, deliberately:** the [`OpEmbeddings`] the neighborhood is pooled
-//! in, and the `graph_*` tower (which the candidate path never reads at all,
-//! so it has no gradient here to freeze — it is simply absent from
-//! [`HeadGradients`], which is why that struct is not shaped like the head).
-//! The op-embedding decision is stated in [`super::super::bilinear`]'s module
-//! doc, where the trainer that acts on it lives.
+//! in. The op-embedding decision is stated in [`super::super::bilinear`]'s
+//! module doc, where the trainer that acts on it lives.
 //!
 //! # Why the gradients are checked numerically, not read
 //!
@@ -156,12 +153,8 @@ impl Activations {
     }
 }
 
-/// Accumulated gradients for the tensors on the candidate-scoring path.
-///
-/// Not shaped like [`SaturationHead`]: the `graph_*` tower is absent because
-/// `score_candidate` never reads it, and a zero gradient array for a tensor
-/// nothing differentiates is 8,448 floats of invitation to "train" it by
-/// accident.
+/// Accumulated gradients for every tensor in [`SaturationHead`] on the
+/// candidate-scoring path.
 pub(crate) struct HeadGradients {
     pub(crate) candidate_w1: [[f32; HIDDEN_DIM]; CANDIDATE_INPUT_DIM],
     pub(crate) candidate_b1: [f32; HIDDEN_DIM],
@@ -557,10 +550,7 @@ impl SaturationHead {
     /// the day they disagree the checkpoint still loads — as a transposed,
     /// silently wrong model.
     ///
-    /// The set is exactly [`HeadGradients`]'s tensors: the `graph_*` tower
-    /// is not a trained parameter of this head (nothing on the
-    /// candidate-scoring path reads it), so it is not in a checkpoint of
-    /// one.
+    /// The set is exactly [`HeadGradients`]'s tensors.
     fn for_each_trained_parameter(&mut self, f: &mut impl FnMut(&mut f32)) {
         for row in &mut self.candidate_w1 {
             for w in row {
