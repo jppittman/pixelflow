@@ -15,10 +15,10 @@ link signature shared by kernel clones require `std`.
   the other by convention), of a reinterpretation (`Bits`/`Float`: the same bits
   read as the other sort, compiling to nothing), of the bitwise domain
   (`is_bitwise_domain`), and of a name (`KernelKey`, `Ref`).
-- Composition: `Kernel::at` as substitution into `Var` leaves, `by_ref` and
-  the linker; it never evaluates or optimizes. An operation holds its
-  operands by handle and is laid out once, on first read (composition-shares).
-  A projection holds one entry of a shared rooted graph until that same demand.
+- Composition: `Kernel::at` (substitution into `Var`), `by_ref`, and the linker;
+  never evaluates or optimizes. Operations lay out on demand (composition-shares);
+  projections slice a shared rooted graph. `KernelStore` keeps weak entries pinned
+  by live `Kernel`/`KernelPin` handles plus a bounded unpinned LRU for bare `intern`.
 - The exact constant domain the folder uses (`dyadic`), so folding cannot
   contradict the algebraic rewrites.
 
@@ -39,7 +39,7 @@ link signature shared by kernel clones require `std`.
 
 ## Contract
 `src/lib.rs` re-exports the surface: `Kernel`, `Uniform`, `Bits`, `OpKind`,
-`Fold`/`FoldHeader`/`Bound`/`KnownRange`/`Monoid`/`Binder`, `KernelKey`, `KernelStore`, `Variance`/`LatticeShape`,
+`Fold`/`FoldHeader`/`Bound`/`KnownRange`/`Monoid`/`Binder`, `KernelKey`, `KernelStore`/`KernelPin`/`StoreStats`, `Variance`/`LatticeShape`,
 `ExprArena`/`ExprId`/`ExprData`, `Dag`/`Node`/`Rooted`/`SideTable`, `Term`,
 `Optimize`/`Identity`/`Then`, `passes`, `dyadic`, `library`. Readers take a
 `Term`; nothing public maps a `Kernel` to an `ExprArena` (one-term-two-phases).

@@ -132,6 +132,13 @@ impl FrozenGraph {
             .unwrap_or_else(|| panic!("EGraph: a Ref to {key:?}, which no unit walk admitted"))
     }
 
+    /// Backing heap bytes owned by this frozen e-graph.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.columns.heap_bytes()
+            + self.units.len()
+                * (core::mem::size_of::<KernelKey>() + core::mem::size_of::<Variance>())
+    }
+
     /// [`EGraph::nodes`], on the frozen graph.
     pub(crate) fn nodes(&self, id: EClassId) -> impl Iterator<Item = &ENode> + Clone + '_ {
         let class = self.columns.root(id);

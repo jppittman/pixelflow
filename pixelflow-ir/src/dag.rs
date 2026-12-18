@@ -222,6 +222,13 @@ impl<T> Dag<T> {
         self.nodes.is_empty()
     }
 
+    /// Backing heap bytes owned by this DAG's node and edge vectors.
+    #[cfg(feature = "std")]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.nodes.capacity() * core::mem::size_of::<Slot<T>>()
+            + self.edges.capacity() * core::mem::size_of::<u32>()
+    }
+
     /// Whether `node` is one of this DAG's own nodes: the same minted
     /// identity, not merely a position in range. A handle into a clone, or
     /// into any other DAG, is refused, as [`Scratch`] and [`SideTable`]
@@ -664,6 +671,12 @@ impl<T> Rooted<T> {
             dag: &self.dag,
             ix: self.entries[idx],
         }
+    }
+
+    /// Backing heap bytes owned by this rooted DAG.
+    #[cfg(feature = "std")]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.dag.heap_bytes() + self.entries.capacity() * core::mem::size_of::<u32>()
     }
 }
 

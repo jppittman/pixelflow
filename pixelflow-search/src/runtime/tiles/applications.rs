@@ -233,6 +233,8 @@ fn search_with(
     let mut cuts = vec![];
     let mut leaves = BTreeMap::new();
     let mut alternatives = vec![];
+    // Keep temporary application leaf entries pinned only for this search pass.
+    let mut _leaf_pins = Vec::new();
     for n in a.dag().iter() {
         let id = a.id_of(n);
         if let ExprData::Ref(key) = *n {
@@ -256,7 +258,8 @@ fn search_with(
         }
         let mut unit = ExprArena::new();
         let entry = unit.splice(a, id);
-        let key = KernelStore::intern(&Kernel::from_parts(unit, entry));
+        let (key, pin) = KernelStore::intern_pinned(&Kernel::from_parts(unit, entry));
+        _leaf_pins.push(pin);
         leaves.insert(key, var[a.at(id)]);
         let leaf = caller.push_ref(key);
         let args = [x, y].map(|arg| caller.splice_replacing(a, arg, &cuts));

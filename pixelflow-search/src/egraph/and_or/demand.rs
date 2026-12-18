@@ -30,6 +30,12 @@ impl Demand {
 #[derive(Default)]
 pub(super) struct Guards(BTreeMap<ENodeId, Demand>);
 
+impl Guards {
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.0.len() * (core::mem::size_of::<ENodeId>() + core::mem::size_of::<Demand>())
+    }
+}
+
 impl AndOrGraph {
     pub(crate) fn demand(&self, node: ENodeId) -> Demand {
         self.guards.0.get(&node).copied().unwrap_or_default()

@@ -169,6 +169,15 @@ pub struct Canonical {
     pub uniforms: Vec<UniformDecl>,
 }
 
+#[cfg(feature = "std")]
+impl Canonical {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.key.capacity()
+            + self.buffers.capacity() * core::mem::size_of::<BufferDecl>()
+            + self.uniforms.capacity() * core::mem::size_of::<UniformDecl>()
+    }
+}
+
 impl Term<'_> {
     /// Canonical serialization of the subgraph this term reaches: a
     /// post-order walk from the root, children first to last, in which
