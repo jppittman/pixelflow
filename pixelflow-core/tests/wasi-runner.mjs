@@ -5,7 +5,9 @@ import {WASI} from "node:wasi";
 import {reactorImports} from "../../actor-scheduler-web/wasi.js";
 
 const [path, ...args] = process.argv.slice(2);
-const wasi = new WASI({version:"preview1", args:[path, "--test-threads=1", ...args], returnOnExit:true});
+// A standalone example accepts its own arguments after the separator.
+const argv = args[0] === "--" ? args.slice(1) : ["--test-threads=1", ...args];
+const wasi = new WASI({version:"preview1", args:[path, ...argv], returnOnExit:true});
 const memory = new WebAssembly.Memory({initial:512, maximum:16384, shared:true});
 const imports = reactorImports(memory, () => { throw Error("unexpected test thread"); });
 const {instance} = await WebAssembly.instantiate(await readFile(path), {

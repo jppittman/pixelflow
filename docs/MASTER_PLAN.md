@@ -444,10 +444,15 @@ every radix. The [lattice schedule](../pixelflow-core/src/lattice/quotient.rs)
 lowers each group and residual to a field with a finite fold. Floating-point
 terms can regroup.
 
-Native and WASI one-dimensional bakes compare setup and tabulation against a
-direct traversal for large demands. [Whole demand](../pixelflow-core/examples/whole_demand.rs)
-compares first use, and [choices](../pixelflow-core/examples/choices.rs) checks
-prepared execution. Target calibration and staged GPU execution remain open.
+The same `Lattice::bake` decision compares setup and tabulation with direct
+evaluation on native SIMD, WASI SIMD and Metal. For repeated use, request
+`Lattice::prepare_product`. An unsupported field returns `Ok(None)`. Compile
+and device failures remain errors. The graph, dependency order and argument
+identities are shared. Only [target prices](results/2026-12-17-product-pricing.md)
+and binding storage differ. Each Metal stage binds immutable outputs from
+earlier stages without host readback. The [whole demand example](../pixelflow-core/examples/whole_demand.rs)
+measures first use, and [choices](../pixelflow-core/examples/choices.rs) checks
+prepared execution.
 
 ### Deferred compiler work
 

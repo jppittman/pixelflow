@@ -75,6 +75,10 @@ pub use crate::pipeline::{compile, compile_term};
 pub use executable::CompiledKernel;
 pub use traffic::{EmitTraffic, ScopeTraffic, Trips};
 
+use pixelflow_search::egraph::quotient::Rates;
+/// Relative compilation and tabulation prices for this emitter.
+pub const PRODUCT_RATES: Rates = Rates::SIMD;
+
 use asm::{Encoding, Label, Labels, Patch};
 use encoded::EncodedInst;
 use regalloc::resource::{FrameBytes, FrameSlot, In, InOut, Lease, Lent, Out, SlotName};

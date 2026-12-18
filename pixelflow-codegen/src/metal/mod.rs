@@ -5,7 +5,7 @@ use crate::{
     jit_cache::Schedule,
     shader::{Dialect, Sort, sample},
 };
-use pixelflow_ir::{ExprArena, ExprId, Kernel, LatticeShape};
+use pixelflow_ir::{ExprArena, ExprId, Kernel, LatticeShape, arena::BufferDecl};
 use pixelflow_search::runtime::tiles::{PixelCost, TilePlan};
 use std::{
     ffi::{CStr, CString, c_char, c_void},
@@ -16,6 +16,9 @@ type Error = Box<dyn std::error::Error>;
 unsafe extern "C" {
     fn pf_compile(source: *const c_char, message: *mut c_char, capacity: usize) -> *mut c_void;
     fn pf_add_table(handle: *mut c_void, data: *const f32, bytes: usize) -> bool;
+    fn pf_add_parameter(handle: *mut c_void) -> bool;
+    fn pf_bind_plane(handle: *mut c_void, slot: usize, storage: *mut c_void) -> bool;
+    fn pf_take_plane(handle: *mut c_void) -> *mut c_void;
     fn pf_release(handle: *mut c_void);
     fn pf_texture(surface: *mut c_void, message: *mut c_char, capacity: usize) -> *mut c_void;
     fn pf_dispatch(
@@ -103,22 +106,80 @@ impl Drop for Surface {
     }
 }
 
+/// A single retained buffer, independent of its producing pipeline.
+struct Storage {
+    handle: NonNull<c_void>,
+    samples: NonNull<[f32]>,
+    extent: [u32; 2],
+}
+impl Drop for Storage {
+    fn drop(&mut self) {
+        // SAFETY: pf_take_plane transferred one strong reference.
+        unsafe { pf_release(self.handle.as_ptr()) }
+    }
+}
+
 /// Immutable shared storage for a completed scalar tabulation.
 #[derive(Default)]
 pub struct Plane {
-    storage: Option<(Pipeline, NonNull<[f32]>)>,
+    storage: Option<Storage>,
 }
 
 impl Plane {
-    /// Borrow the completed output without copying the pixels into host storage.
+    /// Borrow the completed output without copying samples to host storage.
     #[must_use]
     pub fn buffer(&self) -> &[f32] {
-        let Some((_, samples)) = &self.storage else {
+        let Some(storage) = &self.storage else {
             return &[];
         };
-        // SAFETY: the pipeline owns this fully initialized Metal buffer.
-        // Consuming its program made future dispatches into it impossible.
-        unsafe { samples.as_ref() }
+        // SAFETY: storage owns the detached, fully initialized Metal buffer.
+        // Subsequent programs can only bind it as a read-only input.
+        unsafe { storage.samples.as_ref() }
+    }
+}
+
+/// A reusable real-valued program with GPU-resident input slots. Every
+/// dispatch must provide all open slots. Captured tables remain fixed.
+pub struct Staged {
+    program: Program,
+    slots: Vec<(usize, BufferDecl)>,
+}
+impl Staged {
+    /// Prepare exactly the unbound tables as plane parameters.
+    pub fn compile(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
+        let mut slots = vec![];
+        let program = Program::link(kernel, shape, Metal::indices(), Some(&mut slots))?;
+        Ok(Self { program, slots })
+    }
+
+    /// Supply one immutable snapshot per declared parameter, in any order.
+    /// The returned storage remains valid across all subsequent pulls.
+    pub fn collapse(&mut self, inputs: &[(BufferDecl, &Plane)]) -> Result<Plane, Error> {
+        if inputs.len() != self.slots.len() {
+            return Err("expected one Metal plane per open parameter".into());
+        }
+        for &(slot, decl) in &self.slots {
+            let (_, plane) = inputs
+                .iter()
+                .find(|(d, _)| *d == decl)
+                .ok_or_else(|| format!("missing Metal plane {:?}", decl.id))?;
+            let storage = plane.storage.as_ref().ok_or("empty Metal input")?;
+            if storage.extent != [decl.width, decl.height] {
+                return Err(format!("wrong Metal plane extent for {:?}", decl.id).into());
+            }
+            // SAFETY: both handles are live, the index belongs to this
+            // program, and the array retains the immutable buffer on success.
+            if !unsafe {
+                pf_bind_plane(
+                    self.program.pipeline.0.as_ptr(),
+                    slot,
+                    storage.handle.as_ptr(),
+                )
+            } {
+                return Err(format!("failed to bind Metal plane {:?}", decl.id).into());
+            }
+        }
+        self.program.take_plane()
     }
 }
 
@@ -133,23 +194,27 @@ pub struct Program<T = f32> {
 impl Program {
     /// Demand one complete plane, keeping its shared storage immutable.
     pub fn into_plane(mut self) -> Result<Plane, Error> {
+        self.take_plane()
+    }
+
+    fn take_plane(&mut self) -> Result<Plane, Error> {
         let samples = NonNull::from(self.collapse()?);
+        // SAFETY: dispatch completed synchronously and initialized the
+        // full buffer. Detachment prevents writes after this transfer.
+        let handle = NonNull::new(unsafe { pf_take_plane(self.pipeline.0.as_ptr()) })
+            .ok_or("completed Metal program has no output")?;
         Ok(Plane {
-            storage: Some((self.pipeline, samples)),
+            storage: Some(Storage {
+                handle,
+                samples,
+                extent: self.extent,
+            }),
         })
     }
 
     /// Compile a real-valued kernel. Unsupported operations and inputs are errors.
     pub fn compile(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
-        Self::build(
-            kernel,
-            shape,
-            Metal {
-                sort: Sort::Real,
-                destination: Destination::Plane,
-                sampling: Sampling::Indices,
-            },
-        )
+        Self::build(kernel, shape, Metal::indices())
     }
 }
 
@@ -217,6 +282,15 @@ impl Program<Surface> {
 
 impl<T> Program<T> {
     fn build(kernel: &Kernel, shape: LatticeShape, metal: Metal) -> Result<Self, Error> {
+        Self::link(kernel, shape, metal, None)
+    }
+
+    fn link(
+        kernel: &Kernel,
+        shape: LatticeShape,
+        metal: Metal,
+        mut slots: Option<&mut Vec<(usize, BufferDecl)>>,
+    ) -> Result<Self, Error> {
         let extent = shape.extent();
         let [w, h] = extent;
         if w == 0 || h == 0 || w.checked_mul(h).is_none() {
@@ -245,11 +319,18 @@ impl<T> Program<T> {
             )?,
             None => metal.compile(kernel, shape, &plan.buffers, &plan.uniforms)?,
         };
-        for decl in &plan.buffers {
-            let (_, data) = kernel
-                .buffer_data()
-                .find(|(id, _)| *id == decl.id)
-                .ok_or_else(|| format!("missing Metal input {:?}", decl.id))?;
+        for (slot, decl) in plan.buffers.iter().enumerate() {
+            let Some((_, data)) = kernel.buffer_data().find(|(id, _)| *id == decl.id) else {
+                let parameters = slots
+                    .as_deref_mut()
+                    .ok_or_else(|| format!("missing Metal input {:?}", decl.id))?;
+                // SAFETY: the new placeholder belongs to this live program.
+                if !unsafe { pf_add_parameter(pipeline.0.as_ptr()) } {
+                    return Err(format!("failed to reserve Metal parameter {:?}", decl.id).into());
+                }
+                parameters.push((slot, *decl));
+                continue;
+            };
             if data.is_empty()
                 || decl.width.checked_mul(decl.height) != Some(u32::try_from(data.len())?)
             {
@@ -414,6 +495,14 @@ impl Backend for Metal {
 }
 
 impl Metal {
+    fn indices() -> Self {
+        Self {
+            sort: Sort::Real,
+            destination: Destination::Plane,
+            sampling: Sampling::Indices,
+        }
+    }
+
     fn emit_grid(
         &self,
         arena: &ExprArena,

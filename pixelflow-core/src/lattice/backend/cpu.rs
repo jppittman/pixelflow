@@ -1,6 +1,16 @@
 use super::{Borrowed, Collapse, Kernel, LatticeBackend};
+use crate::lattice::quotient::{ProductBackend, Rates};
 use crate::{Cpu, DiscreteManifold, IndexRange, Lattice, Manifold, lattice::manifold};
 use alloc::{vec, vec::Vec};
+impl ProductBackend for Cpu {
+    type Program = Manifold;
+    type Error = core::convert::Infallible;
+    const RATES: Rates = pixelflow_codegen::emit::PRODUCT_RATES;
+    fn stage(&self, kernel: &Kernel, extent: [u32; 2]) -> Result<Manifold, Self::Error> {
+        Ok(self.compile(kernel, extent))
+    }
+}
+
 impl LatticeBackend for Cpu {
     type Baked = DiscreteManifold;
 
@@ -140,11 +150,9 @@ impl Lattice {
             let [ex, ey] = self.extent.map(|e| e as usize);
             return DiscreteManifold::new(Vec::new(), ex, ey);
         }
-        if self.extent[1] == 1
-            && self.extent[0] >= 8192
-            && let Some(schedule) = crate::lattice::quotient::Quotient::choose(kernel, self.len())
-        {
-            return schedule.collapse(&[]);
+        let Ok(product) = self.once(kernel);
+        if let Some(plan) = product {
+            return plan.collapse(&[]);
         }
         self.collapse(&self.compile(kernel))
     }

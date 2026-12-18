@@ -78,7 +78,7 @@ fn changing_snapshots_keep_log_depth_and_linear_tabulation() {
     let z = K::constant(0.);
     let k = K::sum_over(n, |i| i.lt(&K::x()).select(p.nearest().at(i, &z), &z));
     let plan = Quotient::compile(&k, n as usize).unwrap();
-    assert_eq!(plan.stages(), 2 * plan.radices().len());
+    assert_eq!(plan.stages() + 1, 2 * plan.radices().len());
     assert!(plan.stages() <= 2 * n.ilog2() as usize + 2);
     assert!(plan.points() < 5 * n as usize);
     for seed in [7, 19] {
@@ -269,5 +269,30 @@ fn clamped_padding_propagates_the_identity_through_partial_groups() {
             };
             assert_eq!(v, expected, "x={x}");
         }
+    }
+}
+
+#[test]
+fn indexed_inputs_are_reused_but_their_coordinates_and_captures_survive() {
+    let n = 64;
+    let p = DiscreteParam::new([11, 2]);
+    let table: Vec<f32> = (0..22).map(|x| x as f32).collect();
+    let y = K::constant(1.);
+    let k = K::sum_over(n, |i| {
+        i.le(&K::x()).select(p.nearest().at(i, &y), K::constant(0.))
+    });
+    let grid = Lattice::index(n as usize);
+    let open = grid.prepare_product(&k).unwrap().unwrap();
+    assert_eq!(open.stages() + 1, 2 * open.radices().len());
+    let captured = p.capture(k, Arc::from(table.clone()));
+    let closed = grid.prepare_product(&captured).unwrap().unwrap();
+    assert_eq!(open.stages(), closed.stages());
+    let a = open.collapse(&[p.snapshot(Arc::new(table.clone()))]);
+    let b = closed.collapse(&[]);
+    let mut expected = 0.;
+    for x in 0..n as usize {
+        expected += table[11 + x.min(10)];
+        assert_eq!(a.buffer()[x], expected);
+        assert_eq!(b.buffer()[x], expected);
     }
 }
