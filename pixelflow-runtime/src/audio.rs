@@ -34,7 +34,7 @@ pub use domain::AudioDomain;
 use domain::SampleDomain;
 pub(crate) use management::AudioWindows;
 pub use management::{AudioManagement, WindowError, WindowGrant, WindowLease};
-use pixelflow_core::{IndexRange, Kernel, Lattice, Manifold};
+use pixelflow_core::{Kernel, Lattice, Manifold};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -117,10 +117,13 @@ impl Cue {
     }
 }
 
-struct Source {
-    gain: Option<Kernel>,
-    field: Kernel,
-    domain: AudioDomain,
+enum Source {
+    Continuous {
+        field: Kernel,
+        domain: AudioDomain,
+        gain: Option<Kernel>,
+    },
+    Loop(pixelflow_core::DiscreteManifold),
 }
 
 /// Sounds are prepared once and may be presented on independent windows.
@@ -153,9 +156,16 @@ impl AudioScene {
     pub fn export(&self) -> Vec<u8> {
         let mut image = b"PFA1".to_vec();
         for source in &self.sources {
-            Lattice::export_x(&source.field, MIX_SAMPLES as u32, &mut image);
-            if let Some(gain) = &source.gain {
-                Lattice::export_x(gain, MIX_SAMPLES as u32, &mut image);
+            let mut export =
+                |field: &Kernel| Lattice::export_x(field, MIX_SAMPLES as u32, &mut image);
+            match source {
+                Source::Continuous { field, gain, .. } => {
+                    export(field);
+                    if let Some(gain) = gain {
+                        export(gain);
+                    }
+                }
+                Source::Loop(samples) => export(&samples.kernel()),
             }
         }
         image
@@ -172,11 +182,34 @@ impl AudioScene {
     /// a dropped sender, just as a triggered cue can finish after app exit.
     #[must_use]
     pub fn window(&mut self) -> AudioWindow {
+        self.make_window(None)
+    }
+
+    /// Blend successive nonzero sounds on the device clock. Initial playback
+    /// and explicit stops are immediate. During a blend the newest pending
+    /// replacement starts at the exact sample where the blend completes.
+    /// Use for ordinary tracks, not overlays that modify earlier windows.
+    #[must_use]
+    pub fn crossfade_window(&mut self, duration: std::time::Duration) -> AudioWindow {
+        assert!(!duration.is_zero(), "empty crossfade");
+        let one = Kernel::constant(1.);
+        let t = Kernel::x()
+            .mul(&Kernel::constant(duration.as_secs_f32().recip()))
+            .min(&one);
+        let ramps = [one.sub(&t), t]
+            .map(|field| self.bind(field, duration).0.expect("nonzero transition").1);
+        self.make_window(Some(ramps))
+    }
+
+    fn make_window(&mut self, ramp: Option<[usize; 2]>) -> AudioWindow {
         let (tx, inbox) = spsc_channel(PENDING_PRESENTATIONS);
         let generation = Arc::new(AtomicUsize::new(0));
         self.windows.push(Window {
             inbox,
             current: None,
+            ramp,
+            outgoing: None,
+            pending: None,
             generation: generation.clone(),
             observed: 0,
         });
@@ -194,6 +227,23 @@ impl AudioScene {
         self.register(field, domain, None)
     }
 
+    /// Repeat a sampled line with one second per row. The width is the
+    /// source rate. Interpolation wraps across the final sample.
+    #[must_use]
+    pub fn bind_loop(&mut self, samples: pixelflow_core::DiscreteManifold) -> Sound {
+        assert!(
+            samples.width() > 0 && samples.height() > 0,
+            "empty sampled loop"
+        );
+        self.push(Source::Loop(samples))
+    }
+
+    fn push(&mut self, source: Source) -> Sound {
+        let index = self.sources.len();
+        self.sources.push(source);
+        Sound(Some((self.id, index)))
+    }
+
     fn register(&mut self, field: Kernel, domain: AudioDomain, gain: Option<Kernel>) -> Sound {
         assert!(
             !matches!(domain,AudioDomain::Until(range) if range.end.is_zero()),
@@ -202,13 +252,11 @@ impl AudioScene {
         if gain.is_none() && field.root().data().as_f32() == Some(0.) {
             return Sound::ZERO;
         }
-        let index = self.sources.len();
-        self.sources.push(Source {
+        self.push(Source::Continuous {
             field,
             domain,
             gain,
-        });
-        Sound(Some((self.id, index)))
+        })
     }
 
     /// Bind a field and dedicate a window to it.
@@ -257,16 +305,50 @@ impl AudioScene {
             .sources
             .into_iter()
             .map(|source| {
-                let mut prepare = |field: Kernel| {
-                    let (field, period) = prepare_field(&field, sample_rate, image.as_mut());
-                    Signal {
+                // Every shorter demand decomposes into powers of two.
+                let regions = (0..MIX_SAMPLES.ilog2()).map(|shift| [1u32 << shift, 1]);
+                let width = MIX_SAMPLES as u32;
+                match source {
+                    Source::Continuous {
                         field,
-                        domain: source.domain.sample(sample_rate, period),
+                        domain,
+                        gain,
+                    } => {
+                        let mut prepare = |field: Kernel| {
+                            let (field, period) = Lattice::compile_x(
+                                &field,
+                                sample_rate,
+                                width,
+                                regions.clone(),
+                                image.as_mut(),
+                            );
+                            Signal {
+                                field,
+                                domain: domain.sample(sample_rate, period),
+                            }
+                        };
+                        Prepared {
+                            signal: prepare(field),
+                            gain: gain.map(prepare),
+                        }
                     }
-                };
-                Prepared {
-                    signal: prepare(source.field),
-                    gain: source.gain.map(prepare),
+                    Source::Loop(samples) => {
+                        let (field, traversal) = Lattice::compile_resampled(
+                            &samples,
+                            sample_rate,
+                            width,
+                            regions,
+                            image.as_mut(),
+                        );
+                        let domain = SampleDomain {
+                            support: ..u64::MAX,
+                            traversal,
+                        };
+                        Prepared {
+                            signal: Signal { field, domain },
+                            gain: None,
+                        }
+                    }
                 }
             })
             .collect();
@@ -280,16 +362,6 @@ impl AudioScene {
             cursor: 0,
         }
     }
-}
-
-fn prepare_field(
-    field: &Kernel,
-    rate: NonZeroU32,
-    image: Option<&mut &[u8]>,
-) -> (Manifold, Option<usize>) {
-    // Each shorter pull decomposes into distinct powers of two.
-    let regions = (0..MIX_SAMPLES.ilog2()).map(|shift| [1u32 << shift, 1]);
-    Lattice::compile_x(field, rate, MIX_SAMPLES as u32, regions, image)
 }
 
 struct Prepared {
@@ -312,6 +384,9 @@ struct Window {
     generation: Arc<AtomicUsize>,
     observed: usize,
     current: Option<Playback>,
+    ramp: Option<[usize; 2]>,
+    outgoing: Option<Playback>,
+    pending: Option<usize>,
 }
 
 impl Window {
@@ -323,6 +398,8 @@ impl Window {
         let generation = self.generation.load(Ordering::Acquire);
         if self.observed != generation {
             self.current = None;
+            self.outgoing = None;
+            self.pending = None;
             self.observed = generation;
         }
         for _ in 0..count {
@@ -333,48 +410,98 @@ impl Window {
             if presentation.generation != generation {
                 continue;
             }
-            self.current = presentation.sound.0.map(|(_, index)| Playback {
+            self.pending = presentation.sound.0.map(|(_, index)| index);
+            if self.pending.is_none() {
+                self.outgoing = None;
+                self.current = None;
+            }
+        }
+        self.begin_pending(cursor);
+    }
+
+    fn begin_pending(&mut self, cursor: u64) {
+        if self.outgoing.is_none()
+            && let Some(index) = self.pending.take()
+        {
+            let previous = self.current.replace(Playback {
                 index,
                 origin: cursor,
             });
+            if self.ramp.is_some() {
+                self.outgoing = previous;
+            }
         }
     }
 
     fn mix_into(&mut self, sounds: &mut [Prepared], cursor: u64, mix: &mut [f32]) {
+        // A queued replacement is due at an absolute sample, independent
+        // of both device callbacks and scratch block boundaries.
+        if self.pending.is_some() {
+            let current = self
+                .current
+                .as_ref()
+                .expect("pending without current sound");
+            let [fall, _] = self.ramp.expect("pending without transition");
+            let remaining = sounds[fall].signal.domain.support.end - (cursor - current.origin);
+            if remaining <= mix.len() as u64 {
+                let (first, rest) = mix.split_at_mut(remaining as usize);
+                self.mix_span(sounds, cursor, first);
+                let next = cursor.checked_add(remaining).expect("audio clock overflow");
+                self.begin_pending(next);
+                if !rest.is_empty() {
+                    self.mix_span(sounds, next, rest);
+                }
+                return;
+            }
+        }
+        self.mix_span(sounds, cursor, mix);
+    }
+
+    fn mix_span(&mut self, sounds: &mut [Prepared], cursor: u64, mix: &mut [f32]) {
         let Some(Playback { index, origin }) = self.current else {
             return;
         };
-        let sound = &mut sounds[index];
         let offset = cursor - origin;
-        let range = sound.signal.domain.restrict(offset, mix.len());
-        let finished = range.end == sound.signal.domain.support.end;
-        sound.mix_into(range, mix);
-        if finished {
+        let mut levels = [1.; MIX_SAMPLES];
+        if let Some(previous) = &self.outgoing {
+            let [fall, rise] = self.ramp.expect("missing blend fields");
+            let ramp = &sounds[fall].signal;
+            let range = ramp.domain.restrict(offset, mix.len());
+            let count = (range.end - offset) as usize;
+            let done = range.end == ramp.domain.support.end;
+            ramp.pull(offset, &mut levels[..count]);
+            let old = &mut sounds[previous.index];
+            let elapsed = cursor - previous.origin;
+            if elapsed < old.signal.domain.support.end {
+                let tail = old.signal.domain.restrict(elapsed, count);
+                old.mix_into(tail, mix, &levels);
+            }
+            sounds[rise].signal.pull(offset, &mut levels[..count]);
+            if done {
+                self.outgoing = None;
+            }
+        }
+        let sound = &mut sounds[index];
+        let end = sound.signal.domain.support.end;
+        if offset < end {
+            let range = sound.signal.domain.restrict(offset, mix.len());
+            sound.mix_into(range, mix, &levels);
+        }
+        // A short incoming cue may end while the previous track still fades.
+        if self.outgoing.is_none() && offset.saturating_add(mix.len() as u64) >= end {
             self.current = None;
         }
     }
 }
 
 impl Signal {
-    fn pull(&mut self, offset: u64, samples: &mut [f32]) {
-        let mut x = (offset % self.domain.traversal.width() as u64) as usize;
-        let mut remaining = &mut samples[..];
-        while !remaining.is_empty() {
-            let pull = IndexRange::new(x, 0, remaining.len(), 1);
-            let region = pull.intersect(&self.domain.traversal);
-            let (out, rest) = remaining.split_at_mut(region.width());
-            self.field.collapse_into(region, out);
-            remaining = rest;
-            x += region.width();
-            if self.domain.traversal.width() == x {
-                x = 0;
-            }
-        }
+    fn pull(&self, offset: u64, samples: &mut [f32]) {
+        Lattice::collapse_periodic(&self.field, self.domain.traversal, offset, samples);
     }
 }
 
 impl Prepared {
-    fn mix_into(&mut self, range: std::ops::Range<u64>, mix: &mut [f32]) {
+    fn mix_into(&mut self, range: std::ops::Range<u64>, mix: &mut [f32], levels: &[f32]) {
         let mut scratch = [0.; MIX_SAMPLES];
         let samples = &mut scratch[..(range.end - range.start) as usize];
         if let Some(gain) = &mut self.gain {
@@ -385,12 +512,12 @@ impl Prepared {
             }
         }
         self.signal.pull(range.start, samples);
-        for (dst, &sample) in mix.iter_mut().zip(samples.iter()) {
+        for ((dst, &sample), level) in mix.iter_mut().zip(samples.iter()).zip(levels) {
             assert!(
                 (-1.0..=1.0).contains(&sample),
                 "audio field outside [-1, 1]"
             );
-            *dst += sample;
+            *dst += sample * level;
         }
     }
 }

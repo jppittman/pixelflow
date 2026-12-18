@@ -40,8 +40,3 @@ pub mod web;
 pub use web::PlatformMemory;
 #[cfg(target_os = "wasi")]
 pub type ActivePlatform = crate::display::platform::PlatformActor<web::WebOps>;
-
-pub(crate) mod support;
-
-#[cfg(not(target_os = "wasi"))]
-pub mod export;

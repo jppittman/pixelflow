@@ -82,6 +82,7 @@ pub use kernel_fn::KernelFn;
 
 /// Lattice: representable functor for kernel evaluation.
 pub mod lattice;
+pub mod raster;
 
 // ============================================================================
 // Re-exports (The "Prelude")

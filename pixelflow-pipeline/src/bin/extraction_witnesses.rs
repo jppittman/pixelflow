@@ -355,7 +355,8 @@ fn node_label(egraph: &EGraph, class: EClassId, idx: usize) -> String {
         return format!("<idx {idx} of {}>", egraph.nodes(class).count());
     };
     match node {
-        ENode::Extent(_)
+        ENode::Partition { .. }
+        | ENode::Extent(_)
         | ENode::Collect { .. }
         | ENode::Pair(_)
         | ENode::At { .. }

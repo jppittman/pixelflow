@@ -476,6 +476,13 @@ docs/codegen/2026-09-22-the-isa-is-decided-at-startup.md.
   (CI job `cfg-encapsulation`), baselined against pre-existing violations in
   `scripts/cfg_encapsulation_baseline.txt` — new violations fail, old ones
   are tracked, not silently regenerated as debt.
+- **No new platform/web forks or target checks without explicit human authorization** -
+  Do not write platform-gnostic code or introduce new `wasi`/`wasm32`/`target_os`/`target_arch`
+  checks outside the three target-selection seams:
+  1. `pixelflow-codegen/src/mod.rs` (CPU ISA and GPU codegen: `x86_64`/`aarch64`/`wasm32`, `metal`/`webgpu`),
+  2. `pixelflow-core/src/lattice/` (`lattice/backend/mod.rs`, `lattice/mod.rs` — `LatticeBackend`),
+  3. `pixelflow-runtime/src/platform/` and `pixelflow-runtime/src/engine_troupe/launch/` (OS drivers: `linux/`, `macos/`, `web/`).
+  Do not add a web-only crate, file, or API without a Linux **and** macOS parallel, and never gate out the JIT, threads, rasterizer, or shared graphics/runtime modules on a platform ("no-JIT / no-threads" exclusions are forbidden). All browser host glue lives inside `pixelflow-runtime/src/platform/web/`.
 - **New implementation of an existing category → trait first** - Before
   adding a second way of doing something the codebase already does one way,
   check whether that category is already a trait. If it is, implement the new

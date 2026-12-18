@@ -1,8 +1,8 @@
 //! Cross-compile packed pixel kernels. Both targets share one optimized DAG,
 //! canonical argument order and contiguous, read-only f32 table image.
 mod wasm;
-use crate::backend::Backend;
 use pixelflow_ir::{ExprArena, ExprId, Kernel, LatticeShape, Uniform};
+pub use wasm::simd_bytes;
 type Error = Box<dyn std::error::Error>;
 
 /// A browser program with its linked input data.
@@ -56,7 +56,7 @@ impl Pixels {
 }
 
 struct Browser;
-impl Backend for Browser {
+impl crate::backend::Backend for Browser {
     type Program = Graph;
     type Error = Error;
     fn emit(
@@ -85,18 +85,6 @@ impl Backend for Browser {
         })
     }
 }
-/// Fragment code and its binding layout. The driver supplies table data on first use.
-pub struct Fragment {
-    /// WGSL for the packed field.
-    pub source: String,
-    /// Byte length of the immutable storage binding.
-    pub table_bytes: usize,
-    /// Argument positions in the canonical block.
-    pub slots: Vec<usize>,
-    /// Captured uniform values.
-    pub defaults: Vec<f32>,
-}
-
 fn slots(
     uniforms: &[pixelflow_ir::arena::UniformDecl],
     args: &[Uniform],
@@ -109,24 +97,6 @@ fn slots(
                 .ok_or_else(|| "missing browser uniform".into())
         })
         .collect()
-}
-
-/// Emit directly from the extracted row term, before its tables are populated.
-pub fn fragment(
-    rows: &(ExprArena, ExprId),
-    extent: [u32; 2],
-    args: &[Uniform],
-) -> Result<Fragment, Error> {
-    let (arena, root) = rows;
-    let graph = Browser.emit(arena, *root, LatticeShape::new(extent))?;
-    Ok(Fragment {
-        source: crate::wgsl::pixels(arena, *root, &graph.tables)?,
-        table_bytes: (graph.words as usize)
-            .checked_mul(4)
-            .ok_or("table byte count overflow")?,
-        slots: slots(arena.uniforms(), args)?,
-        defaults: arena.uniforms().iter().map(|u| u.default).collect(),
-    })
 }
 
 /// Compile a packed-word field sampled at pixel centers. Arguments are linked by identity.
@@ -148,7 +118,8 @@ pub fn pixels(kernel: &Kernel, extent: [u32; 2], args: &[Uniform]) -> Result<Pix
         }
         tables.extend(data.iter().flat_map(|x| x.to_le_bytes()));
     }
-    let graph = Browser.compile(kernel, shape, &plan.buffers, &plan.uniforms)?;
+    let graph =
+        crate::backend::Backend::compile(&Browser, kernel, shape, &plan.buffers, &plan.uniforms)?;
     Ok(Pixels {
         graph,
         tables,

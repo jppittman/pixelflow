@@ -1,0 +1,478 @@
+import {installInput,replaceCanvas} from "./input.js";
+import {runShared} from "./shared.js";
+
+async function asset(path) {
+    const response = await fetch(path);
+    if (!response.ok) throw Error(path+" HTTP "+response.status);
+    return response;
+}
+
+function createWebGpuBridge({width, height, getMemory, browserInput, fail}) {
+    let devicePromise;
+    let gpuCanvas;
+    let gpuContext;
+    let format;
+    let nextHandle = 1;
+    const pipelines = new Map();
+
+    async function ensureDevice() {
+        if (!devicePromise) {
+            devicePromise = (async () => {
+                const adapter = await navigator.gpu?.requestAdapter();
+                if (!adapter) throw Error("WebGPU adapter unavailable");
+                const device = await adapter.requestDevice();
+                device.lost.then(info => fail(Error("GPU device lost: " + info.message)));
+                device.onuncapturederror = event => fail(event.error);
+                format = navigator.gpu.getPreferredCanvasFormat();
+                gpuCanvas = document.createElement("canvas");
+                if (browserInput) {
+                    gpuCanvas.style.touchAction = "none";
+                    gpuCanvas.tabIndex = -1;
+                }
+                gpuCanvas.width = width;
+                gpuCanvas.height = height;
+                gpuContext = gpuCanvas.getContext("webgpu");
+                gpuContext.configure({
+                    device,
+                    format,
+                    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+                });
+                return device;
+            })();
+        }
+        return devicePromise;
+    }
+
+    function writeDiagnostic(msgPtr, cap, text) {
+        const ptr = msgPtr >>> 0;
+        const limit = cap >>> 0;
+        if (!ptr || !limit) return;
+        const bytes = new TextEncoder().encode(String(text));
+        const dest = new Uint8Array(getMemory().buffer, ptr, limit);
+        const count = Math.min(bytes.length, limit - 1);
+        dest.set(bytes.subarray(0, count));
+        dest[count] = 0;
+    }
+
+    function createStorage(device, size, usage) {
+        return device.createBuffer({size: Math.max(4, size), usage});
+    }
+
+    return {
+        canvas() {
+            return gpuCanvas;
+        },
+        bridge: {
+            async pf_wg_compile(kind, srcPtr, srcLen, tablesPtr, tableWords, msgPtr, cap) {
+                try {
+                    const device = await ensureDevice();
+                    const memory = getMemory();
+                    const code = new TextDecoder().decode(
+                        new Uint8Array(memory.buffer, srcPtr >>> 0, srcLen >>> 0).slice(),
+                    );
+                    const module = device.createShaderModule({code});
+                    const {messages} = await module.getCompilationInfo();
+                    const errors = messages.filter(m => m.type === "error");
+                    if (errors.length) {
+                        writeDiagnostic(
+                            msgPtr,
+                            cap,
+                            errors.map(m => m.lineNum + ": " + m.message).join("\n"),
+                        );
+                        return 0;
+                    }
+                    const wordCount = tableWords >>> 0;
+                    const tablesBuffer = createStorage(
+                        device,
+                        wordCount * 4,
+                        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+                    );
+                    if (wordCount > 0) {
+                        const words = new Float32Array(memory.buffer, tablesPtr >>> 0, wordCount).slice();
+                        device.queue.writeBuffer(tablesBuffer, 0, words);
+                    }
+                    let pipeline, layout;
+                    if ((kind >>> 0) === 0) {
+                        layout = device.createBindGroupLayout({
+                            entries: [0, 1].map(binding => ({
+                                binding,
+                                visibility: GPUShaderStage.FRAGMENT,
+                                buffer: {type: "read-only-storage"},
+                            })),
+                        });
+                        pipeline = await device.createRenderPipelineAsync({
+                            layout: device.createPipelineLayout({bindGroupLayouts: [layout]}),
+                            vertex: {module, entryPoint: "triangle"},
+                            fragment: {module, entryPoint: "pixels", targets: [{format}]},
+                        });
+                    } else {
+                        layout = device.createBindGroupLayout({
+                            entries: [
+                                {binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: {type: "storage"}},
+                                {binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: {type: "read-only-storage"}},
+                                {binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: {type: "read-only-storage"}},
+                            ],
+                        });
+                        pipeline = await device.createComputePipelineAsync({
+                            layout: device.createPipelineLayout({bindGroupLayouts: [layout]}),
+                            compute: {module, entryPoint: "collapse"},
+                        });
+                    }
+                    const handle = nextHandle++;
+                    pipelines.set(handle, {
+                        kind: kind >>> 0,
+                        pipeline,
+                        layout,
+                        tablesBuffer,
+                        argsBuffer: null,
+                        argsCap: 0,
+                        outBuffer: null,
+                        outCap: 0,
+                    });
+                    return handle;
+                } catch (error) {
+                    writeDiagnostic(msgPtr, cap, error?.message ?? error);
+                    return 0;
+                }
+            },
+            async pf_wg_render(handle, w, h, argsPtr, argsLen, readbackPtr, readbackLen, msgPtr, cap) {
+                try {
+                    const entry = pipelines.get(handle >>> 0);
+                    if (!entry || entry.kind !== 0) {
+                        writeDiagnostic(msgPtr, cap, "invalid WebGPU surface pipeline");
+                        return 0;
+                    }
+                    const device = await ensureDevice();
+                    const memory = getMemory();
+                    const argCount = argsLen >>> 0;
+                    const argBytes = Math.max(4, argCount * 4);
+                    if (!entry.argsBuffer || entry.argsCap < argBytes) {
+                        entry.argsBuffer?.destroy();
+                        entry.argsBuffer = createStorage(
+                            device,
+                            argBytes,
+                            GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+                        );
+                        entry.argsCap = argBytes;
+                    }
+                    if (argCount > 0) {
+                        const args = new Float32Array(memory.buffer, argsPtr >>> 0, argCount).slice();
+                        device.queue.writeBuffer(entry.argsBuffer, 0, args);
+                    }
+                    const group = device.createBindGroup({
+                        layout: entry.layout,
+                        entries: [
+                            {binding: 0, resource: {buffer: entry.argsBuffer}},
+                            {binding: 1, resource: {buffer: entry.tablesBuffer}},
+                        ],
+                    });
+                    const texture = gpuContext.getCurrentTexture();
+                    const encoder = device.createCommandEncoder();
+                    const pass = encoder.beginRenderPass({
+                        colorAttachments: [{
+                            view: texture.createView(),
+                            loadOp: "clear",
+                            storeOp: "store",
+                            clearValue: [0, 0, 0, 1],
+                        }],
+                    });
+                    pass.setPipeline(entry.pipeline);
+                    pass.setBindGroup(0, group);
+                    pass.draw(3);
+                    pass.end();
+
+                    const rw = w >>> 0;
+                    const rh = h >>> 0;
+                    const rLen = readbackLen >>> 0;
+                    let readBuf = null;
+                    const row = rw * 4;
+                    const bytesPerRow = Math.ceil(row / 256) * 256;
+                    if (rLen > 0) {
+                        readBuf = device.createBuffer({
+                            size: bytesPerRow * rh,
+                            usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+                        });
+                        encoder.copyTextureToBuffer({texture}, {buffer: readBuf, bytesPerRow}, [rw, rh]);
+                    }
+                    device.queue.submit([encoder.finish()]);
+                    if (readBuf) {
+                        await readBuf.mapAsync(GPUMapMode.READ);
+                        const mapped = new Uint8Array(readBuf.getMappedRange());
+                        const dest = new Uint8Array(memory.buffer, readbackPtr >>> 0, rLen);
+                        for (let y = 0; y < rh; y++) {
+                            dest.set(mapped.subarray(y * bytesPerRow, y * bytesPerRow + row), y * row);
+                        }
+                        readBuf.destroy();
+                        if (format === "bgra8unorm") {
+                            for (let i = 0; i < rLen; i += 4) {
+                                const blue = dest[i];
+                                dest[i] = dest[i + 2];
+                                dest[i + 2] = blue;
+                            }
+                        }
+                    }
+                    return 1;
+                } catch (error) {
+                    writeDiagnostic(msgPtr, cap, error?.message ?? error);
+                    return 0;
+                }
+            },
+            async pf_wg_compute(handle, w, h, argsPtr, argsLen, outPtr, outBytes, msgPtr, cap) {
+                try {
+                    const entry = pipelines.get(handle >>> 0);
+                    if (!entry || entry.kind === 0) {
+                        writeDiagnostic(msgPtr, cap, "invalid WebGPU compute pipeline");
+                        return 0;
+                    }
+                    const device = await ensureDevice();
+                    const memory = getMemory();
+                    const argCount = argsLen >>> 0;
+                    const argBytes = Math.max(4, argCount * 4);
+                    if (!entry.argsBuffer || entry.argsCap < argBytes) {
+                        entry.argsBuffer?.destroy();
+                        entry.argsBuffer = createStorage(
+                            device,
+                            argBytes,
+                            GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+                        );
+                        entry.argsCap = argBytes;
+                    }
+                    if (argCount > 0) {
+                        const args = new Float32Array(memory.buffer, argsPtr >>> 0, argCount).slice();
+                        device.queue.writeBuffer(entry.argsBuffer, 0, args);
+                    }
+                    const bytes = outBytes >>> 0;
+                    if (!entry.outBuffer || entry.outCap < bytes) {
+                        entry.outBuffer?.destroy();
+                        entry.outBuffer = createStorage(
+                            device,
+                            bytes,
+                            GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+                        );
+                        entry.outCap = bytes;
+                    }
+                    const staging = device.createBuffer({
+                        size: Math.max(4, bytes),
+                        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+                    });
+                    const group = device.createBindGroup({
+                        layout: entry.layout,
+                        entries: [
+                            {binding: 0, resource: {buffer: entry.outBuffer}},
+                            {binding: 1, resource: {buffer: entry.argsBuffer}},
+                            {binding: 2, resource: {buffer: entry.tablesBuffer}},
+                        ],
+                    });
+                    const total = (w >>> 0) * (h >>> 0);
+                    const encoder = device.createCommandEncoder();
+                    const pass = encoder.beginComputePass();
+                    pass.setPipeline(entry.pipeline);
+                    pass.setBindGroup(0, group);
+                    pass.dispatchWorkgroups(Math.ceil(total / 64));
+                    pass.end();
+                    encoder.copyBufferToBuffer(entry.outBuffer, 0, staging, 0, bytes);
+                    device.queue.submit([encoder.finish()]);
+                    await staging.mapAsync(GPUMapMode.READ);
+                    const mapped = new Uint8Array(staging.getMappedRange(), 0, bytes);
+                    new Uint8Array(memory.buffer, outPtr >>> 0, bytes).set(mapped);
+                    staging.destroy();
+                    return 1;
+                } catch (error) {
+                    writeDiagnostic(msgPtr, cap, error?.message ?? error);
+                    return 0;
+                }
+            },
+            pf_wg_release(handle) {
+                const entry = pipelines.get(handle >>> 0);
+                if (!entry) return 0;
+                entry.tablesBuffer?.destroy();
+                entry.argsBuffer?.destroy();
+                entry.outBuffer?.destroy();
+                pipelines.delete(handle >>> 0);
+                return 0;
+            },
+        },
+    };
+}
+
+// One page owns one reactor and one outstanding frame loan.
+export async function openRuntime({mount,signal,fail,browserInput=false,onRenderer=()=>{}}) {
+    const manifest=asset("layout.json").then(r=>r.json());
+    const [layout,module] = await Promise.all([
+        manifest,
+        WebAssembly.compileStreaming(asset("play.wasm")),
+    ]);
+    const {extent:[width,height]} = layout;
+    const online = Promise.withResolvers();
+    async function wait(promise) {
+        signal.throwIfAborted();
+        const interrupted=Promise.withResolvers();
+        const reject=()=>interrupted.reject(signal.reason);
+        signal.addEventListener("abort",reject,{once:true});
+        try {
+            return await Promise.race([promise,interrupted.promise]);
+        } finally {
+            signal.removeEventListener("abort",reject);
+        }
+    }
+    let app, memory, pending;
+    let onPresent = () => {};
+    let simdCanvas, simdCtx, simdImage;
+    let activeMode;
+    const webgpuHost = createWebGpuBridge({
+        width,
+        height,
+        getMemory: () => memory,
+        browserInput,
+        fail,
+    });
+
+    function ensureSimdRenderer() {
+        if (!simdCanvas) {
+            simdCanvas = document.createElement("canvas");
+            if (browserInput) {
+                simdCanvas.style.touchAction = "none";
+                simdCanvas.tabIndex = -1;
+            }
+            simdCanvas.width = width;
+            simdCanvas.height = height;
+            simdCtx = simdCanvas.getContext("2d", {alpha: false});
+            simdImage = simdCtx.createImageData(width, height);
+        }
+        return simdCanvas;
+    }
+
+    const display = {
+        ready: online.resolve,
+        present(address, gpu) {
+            const mode = gpu ? "gpu" : "simd";
+            const canvas = gpu ? webgpuHost.canvas() : ensureSimdRenderer();
+            if (!canvas) throw Error("WebGPU surface unavailable");
+            if (!canvas.isConnected || activeMode !== mode) {
+                replaceCanvas(mount, canvas);
+                activeMode = mode;
+                onRenderer(mode);
+            }
+            if (!gpu) {
+                const bytes = new Uint8ClampedArray(memory.buffer, address >>> 0, width * height * 4);
+                simdImage.data.set(bytes);
+                simdCtx.putImageData(simdImage, 0, 0);
+            }
+            if (pending) {
+                pending.resolve(true);
+                pending = null;
+            }
+            onPresent(mode);
+        },
+    };
+    // The device links all resident entries before the worklet starts pulling.
+    const entries=new Map();
+    const prepared=Promise.withResolvers();
+    const kernel={
+        ready: prepared.resolve,
+        prepare(id,address,size) {
+            if (entries.has(id)) return;
+            const bytes=new Uint8Array(memory.buffer,address >>> 0,size >>> 0).slice();
+            entries.set(id,WebAssembly.compile(bytes));
+        },
+    };
+    // Static image and tables determine the initial heap. Give the optimizer
+    // up to 512 MiB of additional address space, committed as needed.
+    const runtimePages=256;
+    const growthPages=8192;
+    const initial=runtimePages+(layout.tablePages??0)+(layout.imagePages??0);
+    runShared(module,signal,{
+        initial,
+        growthPages,
+        principal:{display,kernel},
+        bridge:{webgpu: webgpuHost.bridge},
+        started(exports,heap) {
+            app=exports;
+            memory=heap;
+            exports.start();
+        },
+    }).then(()=>fail(Error("Engine exited")),fail);
+    const startup=setTimeout(()=>fail(Error("Browser driver did not start")),15000);
+    try { await wait(online.promise); }
+    finally { clearTimeout(startup); }
+
+    async function draw(interval=1000/60) {
+        if (pending) throw Error("Overlapping frame requests");
+        const frame=Promise.withResolvers();
+        pending={resolve:frame.resolve};
+        const timeout=setTimeout(()=>fail(Error("No frame returned by the runtime")),15000);
+        try {
+            app.refresh(interval);
+            return await wait(frame.promise);
+        } finally {
+            clearTimeout(timeout);
+        }
+    }
+    async function connect(context) {
+        await context.audioWorklet.addModule("./worklet.js");
+        app.audio_open(context.sampleRate);
+        const device=await wait(prepared.promise);
+        const programs=await Promise.all(Array.from(entries,async ([id,code])=>[id,await code]));
+        entries.clear();
+        const stack=app.audio_stack();
+        const node=new AudioWorkletNode(context,"pixelflow",{
+            numberOfInputs:0,outputChannelCount:[1],
+            processorOptions:{module,memory,programs,device,stack},
+        });
+        node.onprocessorerror=e=>fail(Error("Audio worklet failed: "+e.message));
+        node.connect(context.destination);
+    }
+    function key(k) {
+        if (k.length!==1 || k.charCodeAt(0)>127) throw Error("Expected a single ASCII key");
+        app.key(k.charCodeAt(0),0);
+    }
+    function play(onFrame = () => {}) {
+        let scheduled = false, previous, listening = false;
+        let audio;
+        function activate() {
+            if (!audio && app.has_audio()) {
+                audio = new AudioContext();
+                connect(audio).catch(fail);
+                signal.addEventListener("abort", () => audio.close().catch(console.error), {once: true});
+            }
+            if (audio && audio.state !== "running") audio.resume().catch(fail);
+        }
+        function schedule() {
+            if (scheduled || document.hidden || signal.aborted) return;
+            scheduled = true;
+            requestAnimationFrame(tick);
+        }
+        function tick(time) {
+            scheduled = false;
+            if (document.hidden || signal.aborted) return;
+            const interval = previous === undefined ? 1000 / 60 : Math.max(1, time - previous);
+            previous = time;
+            try {
+                app.refresh(interval);
+            } catch (error) {
+                fail(error);
+                return;
+            }
+            schedule();
+        }
+        onPresent = mode => {
+            if (browserInput && !listening) {
+                installInput({mount, app, signal, fail, activate, invalidate: schedule});
+                listening = true;
+            }
+            onFrame({mode, time: performance.now(), presented: true, width, height});
+        };
+        function input(k) {
+            activate();
+            key(k);
+            schedule();
+        }
+        document.addEventListener("visibilitychange", () => {
+            previous = undefined;
+            schedule();
+        }, {signal});
+        schedule();
+        return {input};
+    }
+    return {play,draw,key,connect,wait};
+}

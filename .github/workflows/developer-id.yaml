@@ -1,0 +1,108 @@
+name: Developer ID for a single macOS app
+on:
+  workflow_call:
+    inputs:
+      digest:
+        required: true
+        type: string
+      artifact:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  sign:
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.event == 'release' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.head_sha == github.sha &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      github.workflow_ref == format('{0}/.github/workflows/core-term-release.yaml@{1}', github.repository, github.ref) &&
+      vars.MACOS_SIGNING == 'true'
+    environment: macos-release
+    runs-on: macos-latest
+    env:
+      APP: CoreTerm.app
+      POLICY: .github/core-term.plist
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          lfs: true
+          sparse-checkout: |
+            /.gitattributes
+            /.github/
+            /core-term/build.rs
+            /assets/icons/icon.icns
+            /pixelflow-graphics/assets/NotoSansMono-Regular.ttf
+          sparse-checkout-cone-mode: false
+      - name: Recheck release after approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I .github/release_gate.py
+      - name: Receive and reconstruct reviewed bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT: ${{ inputs.artifact }}
+          DIGEST: ${{ inputs.digest }}
+        run: bash .github/receive_core_term.sh
+      - name: Sign with temporary keychain
+        env:
+          P12: ${{ secrets.MACOS_P12_BASE64 }}
+          PASSWORD: ${{ secrets.MACOS_P12_PASSWORD }}
+          IDENTITY: ${{ vars.MACOS_CERT_SHA1 }}
+        run: |
+          set -euo pipefail
+          : "${P12:?}" "${PASSWORD:?}" "${IDENTITY:?}"
+          [[ "$IDENTITY" =~ ^[A-Fa-f0-9]{40}$ ]]
+          umask 077
+          cd "$RUNNER_TEMP/payload"
+          kc="$RUNNER_TEMP/signing.keychain-db"
+          pass=$(openssl rand -hex 32)
+          security create-keychain -p "$pass" "$kc"
+          trap 'rm -f "$RUNNER_TEMP/key.p12" && security delete-keychain "$kc"' EXIT
+          security unlock-keychain -p "$pass" "$kc"
+          printf '%s' "$P12" | base64 -D > "$RUNNER_TEMP/key.p12"
+          security import "$RUNNER_TEMP/key.p12" -k "$kc" -P "$PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/key.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$pass" "$kc"
+          security list-keychains -d user -s "$kc"
+          codesign --force --keychain "$kc" --sign "$IDENTITY" --timestamp --options runtime --entitlements "$GITHUB_WORKSPACE/$POLICY" "$APP"
+          codesign --verify --strict --verbose=2 "$APP"
+          ditto -c -k --keepParent "$APP" "$RUNNER_TEMP/signed.zip"
+      - name: Submit to Apple and staple accepted ticket
+        if: vars.MACOS_NOTARIZE == 'true'
+        env:
+          KEY: ${{ secrets.NOTARY_P8_BASE64 }}
+          KEY_ID: ${{ vars.NOTARY_KEY_ID }}
+          ISSUER: ${{ vars.NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          : "${KEY:?}" "${KEY_ID:?}" "${ISSUER:?}"
+          umask 077
+          cd "$RUNNER_TEMP"
+          trap 'rm -f notary.p8' EXIT
+          printf '%s' "$KEY" | base64 -D > notary.p8
+          xcrun notarytool submit signed.zip --key notary.p8 --key-id "$KEY_ID" --issuer "$ISSUER" --wait --timeout 30m --output-format json > result.json
+          cat result.json
+          test "$(plutil -extract status raw result.json)" = Accepted
+          xcrun stapler staple "payload/$APP"
+          xcrun stapler validate "payload/$APP"
+          codesign --verify --strict "payload/$APP"
+          spctl --assess --type execute --verbose "payload/$APP"
+          ditto -c -k --keepParent "payload/$APP" notarized.zip
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ vars.MACOS_NOTARIZE == 'true' && 'notarized' || 'signed-only' }}-CoreTerm.app
+          path: ${{ runner.temp }}/${{ vars.MACOS_NOTARIZE == 'true' && 'notarized' || 'signed' }}.zip
+          if-no-files-found: error
+          retention-days: 7

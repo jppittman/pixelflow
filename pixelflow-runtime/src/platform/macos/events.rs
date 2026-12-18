@@ -4,8 +4,16 @@
 
 use crate::api::private::WindowId;
 use crate::display::messages::DisplayEvent;
-use crate::input::{KeySymbol, Modifiers};
+use crate::input::{KeySymbol, Modifiers, MouseButton};
 use crate::platform::macos::cocoa::{NSEvent, event_type};
+
+fn map_button(ty: u64) -> MouseButton {
+    match ty {
+        event_type::LEFT_MOUSE_DOWN | event_type::LEFT_MOUSE_UP => MouseButton::Left,
+        event_type::RIGHT_MOUSE_DOWN | event_type::RIGHT_MOUSE_UP => MouseButton::Right,
+        _ => panic!("unexpected mouse button event {ty}"),
+    }
+}
 
 /// Maps an `NSEvent` to a `DisplayEvent`, if applicable.
 /// `window_height` is needed to flip Y coordinates (macOS origin is bottom-left).
@@ -29,14 +37,9 @@ pub fn map_event(event: NSEvent, window_height: f64) -> Option<DisplayEvent> {
         }
         event_type::LEFT_MOUSE_DOWN | event_type::RIGHT_MOUSE_DOWN => {
             let pos = event.location_in_window();
-            let button = match ty {
-                event_type::LEFT_MOUSE_DOWN => 1,
-                event_type::RIGHT_MOUSE_DOWN => 3,
-                _ => 1,
-            };
             Some(DisplayEvent::MouseButtonPress {
                 id: WindowId::PRIMARY,
-                button,
+                button: map_button(ty),
                 x: pos.x as i32,
                 y: (window_height - pos.y) as i32,
                 modifiers: map_modifiers(event.modifier_flags()),
@@ -44,14 +47,9 @@ pub fn map_event(event: NSEvent, window_height: f64) -> Option<DisplayEvent> {
         }
         event_type::LEFT_MOUSE_UP | event_type::RIGHT_MOUSE_UP => {
             let pos = event.location_in_window();
-            let button = match ty {
-                event_type::LEFT_MOUSE_UP => 1,
-                event_type::RIGHT_MOUSE_UP => 3,
-                _ => 1,
-            };
             Some(DisplayEvent::MouseButtonRelease {
                 id: WindowId::PRIMARY,
-                button,
+                button: map_button(ty),
                 x: pos.x as i32,
                 y: (window_height - pos.y) as i32,
                 modifiers: map_modifiers(event.modifier_flags()),
@@ -218,5 +216,18 @@ fn map_key(code: u16) -> KeySymbol {
         0x39 => KeySymbol::CapsLock,
         0x6E => KeySymbol::Menu, // kVK_ContextualMenu
         _ => KeySymbol::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mouse_buttons_match_on_press_and_release() {
+        assert_eq!(map_button(event_type::LEFT_MOUSE_DOWN), MouseButton::Left);
+        assert_eq!(map_button(event_type::LEFT_MOUSE_UP), MouseButton::Left);
+        assert_eq!(map_button(event_type::RIGHT_MOUSE_DOWN), MouseButton::Right);
+        assert_eq!(map_button(event_type::RIGHT_MOUSE_UP), MouseButton::Right);
     }
 }

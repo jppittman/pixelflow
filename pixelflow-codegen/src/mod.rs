@@ -18,18 +18,19 @@ mod error;
 // Select native host services separately from the portable browser compiler.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub mod emit;
-#[cfg(target_os = "wasi")]
+#[cfg(target_arch = "wasm32")]
 #[path = "web/executable.rs"]
 pub mod emit;
 mod guards;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub mod isa;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_os = "wasi"))]
 pub mod jit_cache;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub use isa::jit_vector_bytes;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub use pipeline::legalize;
+#[cfg(target_arch = "wasm32")]
+pub use web::simd_bytes as jit_vector_bytes;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub mod metal;
 mod pass;
@@ -39,6 +40,8 @@ mod program;
 mod schedule;
 mod selection;
 mod shader;
+#[cfg(target_arch = "wasm32")]
+pub mod webgpu;
 
 /// Device comparison entry point for the opt-in schedule benchmarks.
 #[cfg(all(feature = "metal", feature = "schedule-experiment"))]
