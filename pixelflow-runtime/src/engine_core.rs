@@ -329,6 +329,7 @@ mod tests {
 
     use super::*;
     use crate::display::messages::{Generation, Surface, Window, WindowMeta};
+    use crate::input::{Modifiers, MouseButton};
     use std::time::{Duration, Instant};
 
     /// The lattice the fixture scene is compiled for. These tests never bake
@@ -632,5 +633,62 @@ mod tests {
             ),
             "the app must be told the window is closing"
         );
+    }
+
+    #[test]
+    fn mouse_button_press_and_release_forward_typed_buttons_unchanged() {
+        let mut core = EngineCore::new();
+
+        for button in [
+            MouseButton::Left,
+            MouseButton::Middle,
+            MouseButton::Right,
+            MouseButton::Back,
+            MouseButton::Forward,
+            MouseButton::Auxiliary(0),
+            MouseButton::Auxiliary(255),
+        ] {
+            let press_out = core
+                .step(EngineInput::Event(EngineData::FromDriver(
+                    DisplayEvent::MouseButtonPress {
+                        id: WindowId::PRIMARY,
+                        button,
+                        x: 12,
+                        y: 34,
+                        modifiers: Modifiers::empty(),
+                    },
+                )))
+                .unwrap();
+            assert!(matches!(
+                press_out.app,
+                Some(EngineEvent::Management(EngineEventManagement::MouseClick {
+                    x: 12,
+                    y: 34,
+                    button: got,
+                })) if got == button
+            ));
+
+            let release_out = core
+                .step(EngineInput::Event(EngineData::FromDriver(
+                    DisplayEvent::MouseButtonRelease {
+                        id: WindowId::PRIMARY,
+                        button,
+                        x: 12,
+                        y: 34,
+                        modifiers: Modifiers::empty(),
+                    },
+                )))
+                .unwrap();
+            assert!(matches!(
+                release_out.app,
+                Some(EngineEvent::Management(
+                    EngineEventManagement::MouseRelease {
+                        x: 12,
+                        y: 34,
+                        button: got,
+                    }
+                )) if got == button
+            ));
+        }
     }
 }
