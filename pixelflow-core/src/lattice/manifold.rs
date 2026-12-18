@@ -78,10 +78,20 @@ impl DiscreteParam {
             extent,
         }
     }
+    /// The binding identity and extent, independent of storage or device.
+    #[must_use]
+    pub fn declaration(self) -> BufferDecl {
+        let [width, height] = self.extent;
+        BufferDecl {
+            id: self.id,
+            width,
+            height,
+        }
+    }
     /// Whether a linked declaration describes this parameter.
     #[must_use]
     pub fn matches(self, decl: &BufferDecl) -> bool {
-        decl.id == self.id && [decl.width, decl.height] == self.extent
+        *decl == self.declaration()
     }
     /// Close this argument over a fixed value before compilation.
     #[must_use]
@@ -124,6 +134,14 @@ impl DiscreteParam {
 pub struct DiscreteArgument {
     param: DiscreteParam,
     samples: Arc<Vec<f32>>,
+}
+
+impl DiscreteArgument {
+    pub(super) fn into_table(self) -> super::DiscreteManifold {
+        let [width, height] = self.param.extent;
+        let data = Arc::into_inner(self.samples).expect("root retained by another stage");
+        super::DiscreteManifold::new(data, width as usize, height as usize)
+    }
 }
 
 // The JIT reads native addresses. Codes retains captured tables. For

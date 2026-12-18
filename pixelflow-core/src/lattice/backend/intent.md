@@ -14,6 +14,8 @@
 ## Contract
 - `cpu.rs` keeps native and WASI compilation and collapse together.
 - `metal.rs` owns Metal compilation. Every target respects the requested extent.
+- `ProductBackend` in `../quotient.rs` assigns prices and prepares an ordered
+  set of fields. Layout and per-pull argument resolution stay shared.
 
 ## Enforced by
 - `resident_row_respects_nonzero_origins_and_partial_tails` in `../tests.rs`.

@@ -1,11 +1,15 @@
 use super::Rasterizers;
 use super::std;
+use crate::lattice::quotient::Rates;
 use actor_scheduler::WorkerSpawner;
 use alloc::vec::Vec;
 use std::{
     cell::RefCell,
     thread::{self, JoinHandle},
 };
+
+/// Relative compilation and tabulation prices for this raster target.
+pub(crate) const PRODUCT_RATES: Rates = Rates::SIMD;
 
 #[derive(Default)]
 struct Host(RefCell<Vec<JoinHandle<()>>>);

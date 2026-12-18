@@ -266,27 +266,64 @@ pub enum Use {
     Prepared,
 }
 
+/// Relative work in units of one term of the unfactored field. The
+/// target supplies these values. They affect preference only, never
+/// which products are lawful. Each charge is per emitted lattice.
+#[derive(Clone, Copy, Debug)]
+pub struct Rates {
+    /// Fixed first-use compilation cost.
+    pub setup: u64,
+    /// Extra first-use cost from specializing a small finite loop.
+    pub expansion: u32,
+    /// Fixed cost of dispatching a prepared program.
+    pub launch: u32,
+    /// Equivalent unused lanes of a short dispatch.
+    pub occupancy: u32,
+    /// Cost per visited low digit, including load and comparison.
+    pub digit: u32,
+    /// Per-output indexing work.
+    pub index: u32,
+    /// Relative cost of aggregating one source sample.
+    pub group: u32,
+}
+
+impl Rates {
+    /// Reference prices for a SIMD lattice with a native JIT.
+    pub const SIMD: Self = Self {
+        setup: 0,
+        expansion: 2_600_000,
+        launch: 500,
+        occupancy: 0,
+        digit: 5,
+        index: 10,
+        group: 6,
+    };
+}
+
 struct Price {
+    rates: Rates,
     direct: Option<u64>,
-    setup: u64,
 }
 impl ProductCost for Price {
     fn direct(&self) -> Option<u64> {
         self.direct
     }
     fn factor(&self, width: u32, demand: u32, radix: u32) -> u64 {
-        let r = u64::from(radix);
-        let launch = 500u128 + u128::from(self.setup) * u128::from(r).pow(2);
-        let adjust = if radix.is_power_of_two() { 0 } else { 6 };
-        // Keep the quadratic compilation prior out of host-size arithmetic.
-        let work = u128::from(demand) * (5 * u128::from(r) + 10 + adjust);
-        let cost = launch
-            + work
-            + if width > radix {
-                launch + u128::from(width) * 6
-            } else {
-                0
-            };
+        let rates = self.rates;
+        let r = u128::from(radix);
+        let idle = u128::from(rates.occupancy);
+        let launch = u128::from(rates.launch)
+            + u128::from(rates.setup)
+            + u128::from(rates.expansion) * r * r;
+        // Reciprocal correction needs two comparisons, two selects,
+        // a subtraction and an addition on each nonbinary output.
+        let correction = if radix.is_power_of_two() { 0 } else { 6 };
+        let visits = (u128::from(demand) + idle) * r;
+        let addressing = u128::from(demand) * (u128::from(rates.index) + correction);
+        let mut cost = launch + visits * u128::from(rates.digit) + addressing;
+        if width > radix {
+            cost += launch + (u128::from(width) + idle * r) * u128::from(rates.group);
+        }
         cost.min(u128::from(u64::MAX)) as u64
     }
 }
@@ -295,11 +332,24 @@ impl Family {
     /// The direct traversal has no factors.
     #[must_use]
     pub fn schedule(&self, usage: Use) -> Vec<u32> {
-        let once = usage == Use::Once;
-        self.choose(&Price {
-            direct: once.then_some(self.terms as u64 * u64::from(self.products.demand())),
-            setup: if once { 2_600_000 } else { 0 },
-        })
+        self.at_rates(usage, Rates::SIMD)
+    }
+
+    /// Compare all orders including setup only for first-use decisions.
+    #[must_use]
+    pub fn at_rates(&self, usage: Use, mut rates: Rates) -> Vec<u32> {
+        let direct = match usage {
+            Use::Once => {
+                let rows = u64::from(self.products.demand()) + u64::from(rates.occupancy);
+                Some(rows * self.terms as u64)
+            }
+            Use::Prepared => {
+                rates.setup = 0;
+                rates.expansion = 0;
+                None
+            }
+        };
+        self.choose(&Price { rates, direct })
     }
 
     /// Reprice the same saturated traversal without rebuilding its domain.

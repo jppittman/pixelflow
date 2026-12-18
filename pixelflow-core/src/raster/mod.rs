@@ -171,6 +171,8 @@ use native as host;
 #[cfg(target_os = "wasi")]
 use wasi as host;
 
+pub(crate) use host::PRODUCT_RATES;
+
 struct Pass<'a> {
     next: AtomicUsize,
     rows: usize,
