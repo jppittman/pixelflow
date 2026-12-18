@@ -143,11 +143,11 @@ pub trait ProductCost {
 }
 
 const LIMIT: usize = usize::MAX / 2;
-struct Price<'a, P> {
+struct Price<'a, P: ?Sized> {
     policy: &'a P,
     shift: u32,
 }
-impl<P: ProductCost> CostFunction for Price<'_, P> {
+impl<P: ProductCost + ?Sized> CostFunction for Price<'_, P> {
     fn node_cost(&self, node: &N, _: Option<OpKind>) -> usize {
         let cost = match *node {
             N::Extent(0) => self.policy.direct(),
@@ -241,7 +241,7 @@ impl Products {
         })
     }
 
-    pub(crate) fn choose(&self, cost: &impl ProductCost) -> Vec<u32> {
+    pub(crate) fn choose<P: ProductCost + ?Sized>(&self, cost: &P) -> Vec<u32> {
         let g = &self.graph;
         // Clamping each large price independently could leave a whole
         // quadratic traversal tied with a much cheaper chain on wasm32.

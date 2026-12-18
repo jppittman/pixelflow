@@ -1,6 +1,7 @@
 //! Factor a family of masked reductions by simultaneous quotient of
 //! the demand and binder. For distinct quotient classes, comparison is
 //! independent of both remainders. Coincident classes retain the predicate.
+pub mod polynomial;
 use super::{EClassId, EGraph, ENode, Vocabulary, insert};
 use pixelflow_ir::{ExprArena, ExprData, Fold, Kernel, Monoid, OpKind};
 
@@ -406,7 +407,7 @@ impl Family {
 
     /// Reprice the same saturated traversal without rebuilding its domain.
     #[must_use]
-    pub fn choose(&self, prices: &impl ProductCost) -> Vec<u32> {
+    pub fn choose<P: ProductCost + ?Sized>(&self, prices: &P) -> Vec<u32> {
         self.products.choose(prices)
     }
 }

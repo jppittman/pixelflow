@@ -14,6 +14,14 @@ type Error = Box<dyn core::error::Error>;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Metal;
 
+impl crate::lattice::quotient::BakeProduct for Metal {
+    fn bake_product(
+        plan: Result<crate::lattice::quotient::Stages<Self::Program>, Self::Error>,
+    ) -> Self::Baked {
+        plan?.collapse(&[])
+    }
+}
+
 impl LatticeBackend for Metal {
     type Baked = Result<pixelflow_codegen::metal::Plane, Box<dyn core::error::Error>>;
 

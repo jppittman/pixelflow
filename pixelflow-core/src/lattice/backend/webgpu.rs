@@ -14,6 +14,14 @@ type Error = Box<dyn core::error::Error>;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WebGpu;
 
+impl crate::lattice::quotient::BakeProduct for WebGpu {
+    fn bake_product(
+        plan: Result<crate::lattice::quotient::Stages<Self::Program>, Self::Error>,
+    ) -> Self::Baked {
+        plan?.collapse(&[])
+    }
+}
+
 impl LatticeBackend for WebGpu {
     type Baked = Result<Plane, Error>;
 
