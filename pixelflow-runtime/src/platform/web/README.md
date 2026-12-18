@@ -116,7 +116,9 @@ With `browserInput` enabled, keyboard events are scoped to the mount and
 its descendants. Make the mount focusable with `tabindex="0"`. The driver
 forwards keys, canvas mouse buttons, motion, wheel and focus through `EngineEvent`.
 Tab stays with the browser unless the focused application reports that
-its current screen uses Tab. Shift+Tab always navigates backward. Escape
+its current screen uses Tab. Before registration, pass the transducer through
+`troupe.with_tab_navigation(app, |app| app.uses_tab())` to publish this
+decision after each successful step. Shift+Tab always navigates backward. Escape
 still reaches the application and releases the next Tab. Explain this
 shortcut next to the stage and reference it with `aria-describedby`.
 One primary touch acts as a left press. Release, cancellation and lost
