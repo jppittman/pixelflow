@@ -1,15 +1,5 @@
 //! A JIT entry owns immutable module bytes in the shared heap. Each agent
 //! links an instance against that heap before execution.
-use pixelflow_search::egraph::quotient::Rates;
-/// Relative compilation and tabulation prices for this emitter.
-pub const PRODUCT_RATES: Rates = Rates {
-    expansion: 1_200_000,
-    digit: 12,
-    index: 2,
-    group: 3,
-    ..Rates::SIMD
-};
-
 use crate::CompileError;
 use pixelflow_ir::{ExprArena, ExprId, LatticeShape};
 use std::sync::atomic::{AtomicUsize, Ordering};

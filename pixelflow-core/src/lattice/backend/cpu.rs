@@ -5,7 +5,7 @@ use alloc::{vec, vec::Vec};
 impl ProductBackend for Cpu {
     type Program = Manifold;
     type Error = core::convert::Infallible;
-    const RATES: Rates = pixelflow_codegen::emit::PRODUCT_RATES;
+    const RATES: Rates = crate::raster::PRODUCT_RATES;
     fn stage(&self, kernel: &Kernel, extent: [u32; 2]) -> Result<Manifold, Self::Error> {
         Ok(self.compile(kernel, extent))
     }
