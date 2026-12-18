@@ -848,6 +848,95 @@ pub fn blocked_by_either(
     dev.contains(&key) || final_fence.contains(&key)
 }
 
+/// Parse `gen_bench_corpus`'s `{tier}_b{band:02}_f{seed:02}_{idx:05}` name
+/// format back into a [`Family`].
+///
+/// # Panics
+///
+/// Panics if `name` does not match `{tier}_b{band}_f{seed}_{idx}` or if the
+/// band/seed tokens are not valid integers.
+#[must_use]
+pub fn parse_family(name: &str) -> Family {
+    let parts: Vec<&str> = name.split('_').collect();
+    assert!(
+        parts.len() >= 3,
+        "corpus entry name '{name}' does not match the expected \
+         `{{tier}}_b{{band}}_f{{seed}}_{{idx}}` format (too few '_'-separated parts)"
+    );
+    let band_tok = parts[1].strip_prefix('b').unwrap_or_else(|| {
+        panic!(
+            "corpus entry name '{name}' has no 'b<NN>' band token where expected (got '{}')",
+            parts[1]
+        )
+    });
+    let seed_tok = parts[2].strip_prefix('f').unwrap_or_else(|| {
+        panic!(
+            "corpus entry name '{name}' has no 'f<NN>' seed token where expected (got '{}')",
+            parts[2]
+        )
+    });
+    let band: usize = band_tok.parse().unwrap_or_else(|e| {
+        panic!("corpus entry name '{name}' band token '{band_tok}' is not a number: {e}")
+    });
+    let seed: u64 = seed_tok.parse().unwrap_or_else(|e| {
+        panic!("corpus entry name '{name}' seed token '{seed_tok}' is not a number: {e}")
+    });
+    Family::new(band, seed)
+}
+
+/// Load every [`FenceKey`] from `corpus_dir/corpus_train.bin`.
+///
+/// # Panics
+///
+/// Panics if `corpus_train.bin` does not exist or cannot be read.
+#[must_use]
+pub fn train_fence_keys(corpus_dir: &Path) -> HashSet<FenceKey> {
+    let path = corpus_dir.join("corpus_train.bin");
+    assert!(
+        path.exists(),
+        "TRAIN corpus not found at {} — the fence check cannot run without it",
+        path.display()
+    );
+    let entries = crate::training::corpus::read_corpus(&path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+    entries
+        .iter()
+        .map(|(_, arena, root)| FenceKey::of(arena, *root))
+        .collect()
+}
+
+/// Hard-fail if any entry in `entries` shares a feature-quotient structure
+/// with `train_keys`.
+///
+/// # Panics
+///
+/// Panics if one or more entries collide with `train_keys`, listing up to 10
+/// colliding entry names.
+pub fn assert_train_fence(
+    entries: &[(String, ExprArena, ExprId)],
+    train_keys: &HashSet<FenceKey>,
+    source: &str,
+) {
+    let collisions: Vec<&str> = entries
+        .iter()
+        .filter(|(_, arena, root)| train_keys.contains(&FenceKey::of(arena, *root)))
+        .map(|(name, _, _)| name.as_str())
+        .collect();
+    assert!(
+        collisions.is_empty(),
+        "TRAIN-fence violation in {source}: {} of {} entries share a feature-quotient structure \
+         with corpus_train.bin: {:?}{}",
+        collisions.len(),
+        entries.len(),
+        &collisions[..collisions.len().min(10)],
+        if collisions.len() > 10 {
+            ", ... (truncated)"
+        } else {
+            ""
+        },
+    );
+}
+
 // ── Tests ───────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -1355,5 +1444,61 @@ kernels = ["swirl"]
             "round 1b registers `bezier` as the polynomial-only DEV-only OOD control family: {:?}",
             m.dev_families
         );
+    }
+
+    #[test]
+    fn parse_family_valid_and_invalid() {
+        assert_eq!(parse_family("train_b02_f17_00042"), Family::new(2, 17));
+        assert_eq!(parse_family("dev_b00_f00_00000"), Family::new(0, 0));
+    }
+
+    #[test]
+    #[should_panic(expected = "band token")]
+    fn parse_family_panics_on_bad_band() {
+        std::hint::black_box(parse_family("train_x02_f17_00042"));
+    }
+
+    #[test]
+    fn train_fence_keys_and_assert_train_fence_detect_collisions() {
+        let dir = scratch_dir("train_fence_helper");
+        let mut train_arena = ExprArena::new();
+        let x = train_arena.push_var(0);
+        let c = train_arena.push_const(2.0);
+        let train_root = train_arena.push_binary(OpKind::Mul, x, c);
+        crate::training::corpus::write_corpus(
+            &dir.join("corpus_train.bin"),
+            &[("train_b00_f00_00000".to_string(), train_arena, train_root)],
+        )
+        .expect("write corpus_train.bin");
+
+        let train_keys = train_fence_keys(&dir);
+        assert_eq!(train_keys.len(), 1);
+
+        // Distinct structure passes
+        let mut ok_arena = ExprArena::new();
+        let ox = ok_arena.push_var(0);
+        let oc = ok_arena.push_const(5.0);
+        let ok_root = ok_arena.push_binary(OpKind::Add, ox, oc);
+        assert_train_fence(
+            &[("dev_ok".to_string(), ok_arena, ok_root)],
+            &train_keys,
+            "test_ok",
+        );
+
+        // Same structure with different literal collides
+        let mut dup_arena = ExprArena::new();
+        let dx = dup_arena.push_var(0);
+        let dc = dup_arena.push_const(3.0);
+        let dup_root = dup_arena.push_binary(OpKind::Mul, dx, dc);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert_train_fence(
+                &[("dev_dup".to_string(), dup_arena, dup_root)],
+                &train_keys,
+                "test_dup",
+            );
+        }));
+        assert!(caught.is_err(), "colliding entry must panic");
+
+        std::fs::remove_dir_all(&dir).expect("clean up scratch dir");
     }
 }

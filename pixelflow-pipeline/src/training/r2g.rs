@@ -28,7 +28,7 @@
 
 use std::collections::HashMap;
 
-use pixelflow_search::egraph::{Fingerprint, RuleId, RuleSet};
+use pixelflow_search::egraph::RuleSet;
 use pixelflow_search::nnue::guide::linear::{LinearReturnGuide, LinearWeights, ReturnObjective};
 use serde::Deserialize;
 
@@ -1060,6 +1060,35 @@ impl crate::schema::SchemaIdentity for R2gCheckpoint {
         weight values";
 }
 
+impl crate::training::guide_linear::LinearCheckpoint for R2gCheckpoint {
+    const KIND: &'static str = "r2g guide checkpoint";
+    const REGEN_CMD: &'static str =
+        "cargo run --release -p pixelflow-pipeline --features training --bin train_guide_r2g";
+
+    fn schema_identity_str(&self) -> &str {
+        &self.schema_identity
+    }
+
+    fn weights_fnv64_str(&self) -> &str {
+        &self.weights_fnv64
+    }
+
+    fn linear_fields(&self) -> crate::training::guide_linear::LinearCheckpointFields<'_> {
+        crate::training::guide_linear::LinearCheckpointFields {
+            rule_names: &self.rule_names,
+            rule_fingerprint: &self.rule_fingerprint,
+            op_names: &self.op_names,
+            bias: self.bias,
+            w_rule: &self.w_rule,
+            w_op: &self.w_op,
+            w_budget: self.w_budget,
+            w_match_class: self.w_match_class,
+            w_neighborhood: self.w_neighborhood,
+            w_expr_size: self.w_expr_size,
+        }
+    }
+}
+
 impl R2gCheckpoint {
     #[must_use]
     pub fn current_schema_identity() -> String {
@@ -1071,58 +1100,19 @@ impl R2gCheckpoint {
 
     #[must_use]
     pub fn weights_fingerprint(&self) -> String {
-        let mut buf = String::new();
-        buf.push_str(&format!("{:.9}\n", self.bias));
-        for w in &self.w_rule {
-            buf.push_str(&format!("{w:.9}\n"));
-        }
-        for w in &self.w_op {
-            buf.push_str(&format!("{w:.9}\n"));
-        }
-        buf.push_str(&format!(
-            "{:.9}\n{:.9}\n{:.9}\n{:.9}\n",
-            self.w_budget, self.w_match_class, self.w_neighborhood, self.w_expr_size
-        ));
-        crate::schema::fnv1a64_hex(buf.as_bytes())
+        crate::training::guide_linear::linear_weights_fingerprint(
+            &<Self as crate::training::guide_linear::LinearCheckpoint>::linear_fields(self),
+        )
     }
 
     pub fn write(&mut self, path: &std::path::Path) -> std::io::Result<()> {
         self.schema_identity = Self::current_schema_identity();
         self.weights_fnv64 = self.weights_fingerprint();
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        std::fs::write(path, json)
+        crate::training::guide_linear::write_linear_checkpoint(self, path)
     }
 
     pub fn read(path: &std::path::Path) -> std::io::Result<Self> {
-        let text = std::fs::read_to_string(path)?;
-        let meta: Self = serde_json::from_str(&text)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let expected = Self::current_schema_identity();
-        if meta.schema_identity != expected {
-            let stored = u64::from_str_radix(&meta.schema_identity, 16).unwrap_or(0);
-            return Err(crate::schema::identity_mismatch(
-                "r2g guide checkpoint",
-                stored,
-                <Self as crate::schema::SchemaIdentity>::SCHEMA_IDENTITY,
-                "cargo run --release -p pixelflow-pipeline --features training --bin \
-                 train_guide_r2g",
-            ));
-        }
-        let actual = meta.weights_fingerprint();
-        if meta.weights_fnv64 != actual {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "r2g guide checkpoint {}: metadata/weights mismatch: recorded hash {}, \
-                     actual {}",
-                    path.display(),
-                    meta.weights_fnv64,
-                    actual
-                ),
-            ));
-        }
-        Ok(meta)
+        crate::training::guide_linear::read_linear_checkpoint(path)
     }
 }
 
@@ -1155,43 +1145,10 @@ impl R2gCheckpoint {
     /// disagree with their name tables.
     #[must_use]
     pub fn to_weights(&self) -> LinearWeights {
-        assert_eq!(
-            self.rule_names.len(),
-            self.w_rule.len(),
-            "r2g checkpoint: rule_names and w_rule disagree in length"
-        );
-        assert_eq!(
-            self.op_names.len(),
-            self.w_op.len(),
-            "r2g checkpoint: op_names and w_op disagree in length"
-        );
-        let digest = u64::from_str_radix(&self.rule_fingerprint, 16).unwrap_or_else(|e| {
-            panic!(
-                "r2g checkpoint: rule_fingerprint {:?} is not 16 hex digits ({e}) — a \
-                 checkpoint without a readable vocabulary fingerprint cannot be deployed",
-                self.rule_fingerprint
-            )
-        });
-        LinearWeights {
-            bias: self.bias,
-            w_rule: self
-                .rule_names
-                .iter()
-                .zip(&self.w_rule)
-                .map(|(label, &w)| (RuleId::from_label(label), w))
-                .collect(),
-            w_op: self
-                .op_names
-                .iter()
-                .cloned()
-                .zip(self.w_op.iter().copied())
-                .collect(),
-            w_budget: self.w_budget,
-            w_match_class: self.w_match_class,
-            w_neighborhood: self.w_neighborhood,
-            w_expr_size: self.w_expr_size,
-            fingerprint: Fingerprint::from_raw(digest),
-        }
+        crate::training::guide_linear::linear_to_weights(
+            &<Self as crate::training::guide_linear::LinearCheckpoint>::linear_fields(self),
+            "r2g checkpoint",
+        )
     }
 
     /// The trainer-side model these weights came from — the side of the skew
@@ -1202,25 +1159,10 @@ impl R2gCheckpoint {
     /// If the dense arrays disagree with their name tables.
     #[must_use]
     pub fn to_model(&self) -> Model {
-        assert_eq!(
-            self.rule_names.len(),
-            self.w_rule.len(),
-            "r2g checkpoint: rule_names and w_rule disagree in length"
-        );
-        assert_eq!(
-            self.op_names.len(),
-            self.w_op.len(),
-            "r2g checkpoint: op_names and w_op disagree in length"
-        );
-        Model {
-            bias: self.bias,
-            w_rule: self.w_rule.clone(),
-            w_op: self.w_op.clone(),
-            w_budget: self.w_budget,
-            w_match_class: self.w_match_class,
-            w_neighborhood: self.w_neighborhood,
-            w_expr_size: self.w_expr_size,
-        }
+        crate::training::guide_linear::linear_to_model(
+            &<Self as crate::training::guide_linear::LinearCheckpoint>::linear_fields(self),
+            "r2g checkpoint",
+        )
     }
 }
 
