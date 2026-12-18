@@ -57,8 +57,8 @@ pub enum EngineEventControl {
     /// # Arguments
     ///
     /// - `id`: Window identifier for future references
-    /// - `width_px`: Logical width for layout and input
-    /// - `height_px`: Logical height for layout and input
+    /// - `width_px`: Logical width in points — what the app lays out and hit-tests in
+    /// - `height_px`: Logical height in points
     /// - `frame_extent`: Actual [width, height] in device pixels for scene compilation
     /// - `scale`: DPI scale factor
     WindowCreated {
@@ -81,8 +81,8 @@ pub enum EngineEventControl {
     /// # Arguments
     ///
     /// - `id`: Window identifier
-    /// - `width_px`: Logical width for layout and input
-    /// - `height_px`: Logical height for layout and input
+    /// - `width_px`: Logical width in points — what the app lays out and hit-tests in
+    /// - `height_px`: Logical height in points
     /// - `frame_extent`: Actual [width, height] in device pixels for scene compilation
     Resized {
         id: WindowId,
