@@ -11,6 +11,15 @@ impl ProductBackend for Cpu {
     }
 }
 
+impl crate::lattice::quotient::BakeProduct for Cpu {
+    fn bake_product(
+        plan: Result<crate::lattice::quotient::Stages<Self::Program>, Self::Error>,
+    ) -> Self::Baked {
+        let Ok(plan) = plan;
+        plan.collapse(&[])
+    }
+}
+
 impl LatticeBackend for Cpu {
     type Baked = DiscreteManifold;
 

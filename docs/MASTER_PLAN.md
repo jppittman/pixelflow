@@ -455,6 +455,15 @@ every radix. The [lattice schedule](../pixelflow-core/src/lattice/quotient.rs)
 lowers each group and residual to a field with a finite fold. Floating-point
 terms can regroup.
 
+[Periodic actions](../pixelflow-core/src/lattice/quotient/action.rs)
+supply another proof for exact products. If translating a source index
+by b makes its exponent difference periodic in the query with period n/b,
+each intermediate can forget the other query digits. The [integer
+proof](../pixelflow-search/src/egraph/quotient/polynomial.rs) checks
+the mixed coefficients. The same matcher cancels common occurrences.
+The caller supplies the action law and the ordinary lattice tabulates
+its component expressions. See [the derivation and measurements](results/2026-12-17-periodic-actions.md).
+
 The same `Lattice::bake` decision compares setup and tabulation with direct
 evaluation on native SIMD, WASI SIMD and Metal. For repeated use, request
 `Lattice::prepare_product`. An unsupported field returns `Ok(None)`. Compile
