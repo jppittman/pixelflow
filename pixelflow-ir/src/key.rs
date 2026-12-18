@@ -1030,7 +1030,9 @@ mod tests {
         let mut b = ExprArena::new();
         let x = b.push_var(0);
         let rb = b.push_unary(OpKind::Neg, x);
-        // A name enters an arena only while something owns its referent.
+        // A name enters an arena only while something owns its referent
+        // (the store, and so the ownership check, is the `std` feature).
+        #[cfg(feature = "std")]
         let _owners = [
             crate::Kernel::from_parts(a.clone(), ra).by_ref(),
             crate::Kernel::from_parts(b.clone(), rb).by_ref(),
@@ -1061,7 +1063,9 @@ mod tests {
     fn an_apply_is_keyed_by_its_name_and_its_warp() {
         let (a, ra) = circle(false);
         let key = a.term(ra).key();
-        // A name enters an arena only while something owns its referent.
+        // A name enters an arena only while something owns its referent
+        // (the store, and so the ownership check, is the `std` feature).
+        #[cfg(feature = "std")]
         let _owner = crate::Kernel::from_parts(a.clone(), ra).by_ref();
 
         let build = |warp: &dyn Fn(&mut ExprArena) -> [ExprId; 2]| {
