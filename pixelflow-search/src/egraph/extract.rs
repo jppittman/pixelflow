@@ -968,7 +968,8 @@ impl Selection {
                     .map(|&operand| ids[operand]),
             );
             let id = match self.node(egraph, position) {
-                ENode::Collect { .. }
+                ENode::Partition { .. }
+                | ENode::Collect { .. }
                 | ENode::At { .. }
                 | ENode::Pair(_)
                 | ENode::Lift { .. }
@@ -2281,14 +2282,11 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder> Settling for TreePricer<'_,
         let form = twin.as_ref().unwrap_or(node);
         let own = weighted_own(self.dp.costs, form, self.dp.shape.evals(var));
         let cost = match node {
-            ENode::Collect { .. }
-            | ENode::At { .. }
-            | ENode::Pair(_)
-            | ENode::Lift { .. }
-            | ENode::Extent(_) => {
+            ENode::At { .. } | ENode::Pair(_) | ENode::Lift { .. } => {
                 unreachable!("a collection cannot occur inside a scalar expression")
             }
-            ENode::Var(_)
+            ENode::Extent(_)
+            | ENode::Var(_)
             | ENode::Const(_)
             | ENode::Buffer(_)
             | ENode::Uniform(_)
@@ -2298,7 +2296,11 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder> Settling for TreePricer<'_,
             // sentinel (the `usize::MAX / 4` `CostModel::node_op_cost` gives
             // a fold whose monoid has no combiner), so a node with several
             // such children overflows a plain `usize` sum.
-            ENode::Op { .. } | ENode::Shift { .. } | ENode::Reduce { .. } => {
+            ENode::Collect { .. }
+            | ENode::Partition { .. }
+            | ENode::Op { .. }
+            | ENode::Shift { .. }
+            | ENode::Reduce { .. } => {
                 let (egraph, graph) = (self.problem.egraph(), self.problem.graph());
                 // The row holds the candidate's distinct children; an operand
                 // finds its entry by class, so a class named twice is read
@@ -3149,7 +3151,8 @@ mod tests {
                 let node_var = node_variance(egraph.as_frozen(), node, &best_var, canonical);
                 let own = weighted_own(costs, node, shape.evals(node_var));
                 let this_node_cost = match node {
-                    ENode::Collect { .. }
+                    ENode::Partition { .. }
+                    | ENode::Collect { .. }
                     | ENode::At { .. }
                     | ENode::Pair(_)
                     | ENode::Lift { .. }
@@ -4055,7 +4058,8 @@ mod tests {
     impl CostFunction for VarAboveTwoNegs {
         fn node_cost(&self, node: &ENode, _parent: Option<pixelflow_ir::OpKind>) -> usize {
             match node {
-                ENode::Collect { .. }
+                ENode::Partition { .. }
+                | ENode::Collect { .. }
                 | ENode::At { .. }
                 | ENode::Pair(_)
                 | ENode::Lift { .. }
@@ -4690,7 +4694,8 @@ mod tests {
     impl CostFunction for SinAboveTheCycleSentinel {
         fn node_cost(&self, node: &ENode, _parent: Option<pixelflow_ir::OpKind>) -> usize {
             match node {
-                ENode::Collect { .. }
+                ENode::Partition { .. }
+                | ENode::Collect { .. }
                 | ENode::At { .. }
                 | ENode::Pair(_)
                 | ENode::Lift { .. }

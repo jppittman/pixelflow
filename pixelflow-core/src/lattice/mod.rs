@@ -33,9 +33,9 @@
 //! kernel ──compile(shape)──▶ manifold ──collapse──▶ buffer
 //! ```
 //!
-//! One kernel is compiled for the whole domain and the loop nest lives inside
-//! the emitted code, so the compiler owns the hoisting and the register
-//! allocation across all of it. [`Lattice::bake`] is that line for a kernel
+//! The backend schedules the domain. CPU workers use compiled region loops
+//! with global origins, so the compiler owns hoisting and register allocation
+//! within each region. [`Lattice::bake`] is that line for a kernel
 //! that reads no memory. Reductions are a binder in the kernel
 //! (`Kernel::over` and friends), not a fold the lattice performs.
 //!
@@ -144,11 +144,13 @@ pub struct Cpu;
 mod backend;
 mod record;
 pub use record::{Record, RecordField, RecordKernel, RecordTable};
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_os = "wasi"))]
 pub mod materialize;
+pub mod quotient;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub use backend::Metal;
-pub use backend::{Collapse, LatticeBackend, LatticeKernel};
+#[cfg(target_arch = "wasm32")]
+pub use backend::WebGpu;
+pub use backend::{Borrowed, Collapse, LatticeBackend, LatticeKernel};
 
 /// A finite box domain over the two coordinate axes (X, Y): the indices
 /// `[0, extent[0]) × [0, extent[1])` and nothing else.
@@ -269,10 +271,8 @@ impl<B> Lattice<B> {
         (x as f32, y as f32)
     }
 }
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_os = "wasi"))]
 pub mod cell_grid;
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_os = "wasi"))]
 pub mod manifold;
 
 mod uniform;
@@ -496,14 +496,14 @@ impl DiscreteManifold {
     }
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_os = "wasi"))]
 mod native_exports;
 
 /// Platform-specific exports for the crate root.
 pub(crate) mod exports {
     #[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: device export
     pub use super::Metal;
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_os = "wasi"))]
+    #[cfg(target_arch = "wasm32")] // cfg-encapsulation: device export
+    pub use super::WebGpu;
     pub use super::native_exports::*;
     pub use super::uniform::{ArityMismatch, UniformBlock, UnknownUniform};
     pub use super::union::IndexRange;

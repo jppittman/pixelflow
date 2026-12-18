@@ -104,7 +104,7 @@ impl From<DisplayEvent>
 ///
 /// Carries the coordinator's input and the two handles needed for the shutdown
 /// cascade. Named fields rather than a tuple because `host` and `forwarder` share a type
-/// (`ActorHandle<Infallible, Infallible, Infallible>`) and a positional tuple would let them be
+/// (`ActorHandle<!, !, !>`) and a positional tuple would let them be
 /// silently transposed.
 ///
 /// The renderer's own live handle is deliberately **not** here. `RendererHandle` is not
@@ -117,18 +117,8 @@ impl From<DisplayEvent>
 #[derive(Debug)]
 pub struct GreenReadyBundle {
     pub(crate) coordinator: actor_scheduler::GreenSender<crate::coordinator_node::CoordinatorData>,
-    pub(crate) host: actor_scheduler::ActorHandle<
-        std::convert::Infallible,
-        std::convert::Infallible,
-        std::convert::Infallible,
-    >,
-    pub(crate) forwarder: Option<
-        actor_scheduler::ActorHandle<
-            std::convert::Infallible,
-            std::convert::Infallible,
-            std::convert::Infallible,
-        >,
-    >,
+    pub(crate) host: actor_scheduler::ActorHandle<!, !, !>,
+    pub(crate) forwarder: Option<actor_scheduler::ActorHandle<!, !, !>>,
 }
 
 // Engine control message (low frequency, configuration/lifecycle)

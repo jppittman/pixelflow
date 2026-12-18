@@ -207,9 +207,9 @@ impl Glyph {
     #[must_use]
     pub fn paint(
         &self,
-        ink: impl Into<crate::scene3d::Rgba>,
-        paper: impl Into<crate::scene3d::Rgba>,
-    ) -> crate::scene3d::Rgba {
+        ink: impl Into<crate::colors::Rgba>,
+        paper: impl Into<crate::colors::Rgba>,
+    ) -> crate::colors::Rgba {
         let paper = paper.into();
         ink.into()
             .mix(coverage(&self.area), &paper)

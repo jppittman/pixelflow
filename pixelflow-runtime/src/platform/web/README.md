@@ -1,0 +1,111 @@
+# Running a PixelFlow application in the browser
+
+The [browser session](session.rs) drives the same `EngineTroupe` API
+(`EngineTroupe::with_config`, `register_transducer`, `play`, and
+`play_with_audio`) as Linux and macOS. Keep the application constructor in
+shared Rust. Compile scenes with `SceneLattice` using `Lattice::new(extent)`
+for Wasm SIMD or `Lattice::new(extent).on(pixelflow_core::WebGpu)` for WebGPU.
+
+## Build an example
+
+1. Optional: if your application uses `AudioScene::export()`, generate `audio.pfl`
+   in `--web <directory>` (as in [Foldlight](../../../examples/foldlight.rs)).
+2. Add a WASI `cdylib` example named `<example>-web`. In its
+   [entry point](../../../examples/foldlight/web/mod.rs), compile the scene through
+   `Lattice` (`Cpu` or `WebGpu`), export `start` with the C ABI, and launch via
+   `EngineTroupe::with_config`, `register_transducer`, and `play` / `play_with_audio`.
+3. Install `wasm32-wasip1-threads` with rustup. From the workspace root run
+   `bash pixelflow-runtime/src/platform/web/build.sh <package> <example>`. The script
+   packages the runtime in `target.noindex/<example>-web`. Add your HTML and
+   page module there.
+
+## Present sounds
+
+Create windows and bind their possible sounds before launch. Send a sound
+to a window to start it at the next device pull. Each window contributes
+one field to the mix. Presenting another sound replaces the previous one.
+Bind kernels with `AudioScene::bind`. Pass `..end` for a finite
+duration or `..` for a proven whole-sample period of at most 2²⁴ samples.
+The device prepares the same sampled manifolds on native and WASI.
+For fixed scenes, call `audio.export()` in the host exporter and write the
+bytes to `audio.pfl`. Build the same bindings in the app and pass
+`audio.with_image(include_bytes!(concat!(env!("PIXELFLOW_BUILD"), "/audio.pfl")))`
+to launch. Search runs once per continuous field during export. Device
+preparation verifies the source expressions and binds local tables and
+uniforms before specializing the sample clock and block widths. The image
+is specific to this build. Dynamic scenes can still prepare directly.
+A short-lived Rust worker prepares the browser device while rendering continues.
+Presentations queued before the first pull follow the usual last-write rule.
+The worklet links the resident modules once and reads captured tables
+from the shared heap. Silent scenes do not open an audio context.
+
+```rust
+let music = audio.window();
+let theme = audio.bind(tune(), ..);
+music.present(theme)?;
+```
+
+Keep the window and sound in the application. Send `music.present(Sound::ZERO)?`
+to silence that window and `music.present(theme)?` to restart it. Both messages
+use the same queue. If several arrive before the next pull, the last wins.
+A full queue reports an error. A dropped static sender leaves its last presentation
+in place until it expires or the device closes.
+
+For dynamic windows, call `audio.reserve_windows(count)` before launch and
+send the returned `AppManagement::Audio(command)` through the `EngineHandle`
+returned by `register_transducer`, identical to native desktop applications.
+Send the request from `AudioManagement::create()` the same way and poll its
+reply on a later turn. Present through the granted lease. Send
+`AudioManagement::destroy(lease)` for ordered retirement. A full presentation
+queue stays full until the device drains it, even after a new grant.
+Dropping a lease also retires its contents.
+
+## Mount the page
+
+Serve the directory over HTTPS or localhost. Use the included
+[development server](serve.py) from that directory with a port argument,
+or configure COOP `same-origin`, COEP `require-corp` and MIME type
+`application/wasm`. Put a section in the page and run this module.
+
+```js
+import {openRuntime} from "./runtime.js";
+
+const controller = new AbortController();
+function fail(error) {
+    if (controller.signal.aborted) return;
+    controller.abort(error);
+    console.error(error);
+    document.body.textContent = String(error);
+}
+const runtime = await openRuntime({
+    mount: document.querySelector("section"),
+    signal: controller.signal,
+    browserInput: true,
+    fail,
+});
+const {input} = runtime.play();
+```
+
+With `browserInput` enabled, keyboard events are scoped to the mount and
+its descendants. Make the mount focusable with `tabindex="0"`. The driver
+forwards keys, canvas mouse buttons, motion, wheel and focus through `EngineEvent`.
+Tab stays with the browser unless the focused application reports that
+its current screen uses Tab. Shift+Tab always navigates backward. Escape
+still reaches the application and releases the next Tab. Explain this
+shortcut next to the stage and reference it with `aria-describedby`.
+One primary touch acts as a left press. Release, cancellation and lost
+capture end the press. The driver maps CSS coordinates to logical pixels.
+Use `input("a")` for an accessible HTML
+shortcut. Avoid a second keyboard listener. Existing pages that supply
+their own input can leave `browserInput` off (the default).
+
+The principal accepts one frame at a time. Returning
+`None` on a frame request lets the browser sleep until input or a
+visibility event. Return a scene while animation needs another
+tick, even when a fixed simulation step has yet to elapse.
+
+The current host supports one fixed-size surface with a width divisible by
+four and table-free sound fields. The first input
+opens the audio device if the application binds or imports any sounds. See
+[Foldlight](../../../examples/foldlight/web/README.md) for native image comparisons,
+offline audio verification and concurrent startup checks.

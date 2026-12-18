@@ -7,11 +7,11 @@ language: it is the actors, threads and drivers around a collapse.
 
 ## Browser
 
-The [browser host](web/README.md) drives [WebOps](src/platform/web.rs) from
-callbacks. The [session](src/platform/web/session.rs) retains the last scene
-for renderer changes. The [worklet](src/audio/backend/worklet.rs) pulls the
+The [browser host](src/platform/web/README.md) drives [WebOps](src/platform/web/mod.rs) from
+callbacks (`WebWaker` and `WebWorkers`). The [session](src/platform/web/session.rs)
+submits `Scene::Packed` and `Scene::WebGpu` frames. The [worklet](src/audio/backend/worklet.rs) pulls the
 Rust mixer at device rate. [Foldlight](examples/foldlight/web/README.md)
-exercises both renderers and separate music and effect windows.
+exercises CPU and WebGPU scenes with separate music and effect windows.
 
 ## Owns
 - `AudioScene` binds sounds and creates or pools independent `AudioWindow` ports.

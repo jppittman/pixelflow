@@ -298,6 +298,14 @@ impl EGraph {
         self.graph.canonical_node(node)
     }
 
+    /// Is this canonical head already a member? A miss during a rebuild
+    /// can only cause an idempotent addition through the same memo.
+    pub(super) fn holds(&self, id: EClassId, node: ENode) -> bool {
+        self.memo
+            .get(&self.canonical_node(node))
+            .is_some_and(|&found| self.find(found) == self.find(id))
+    }
+
     /// Tell this graph that `key` names a **unit** varying as `variance` says,
     /// so a reference to it inserts as an opaque leaf
     /// ([`ENode::Ref`]) rather than being declined.
@@ -1817,6 +1825,17 @@ fn plan_shape<S: NodeSink>(sink: &mut S, plan: &super::fold_rules::Plan) -> Opti
     };
     for entry in &plan.nodes {
         let id = match entry {
+            HeadNode::Partition {
+                width,
+                demand,
+                radix,
+                inner,
+            } => sink.make(ENode::Partition {
+                width: *width,
+                demand: *demand,
+                radix: *radix,
+                inner: inner.map(|i| resolve(i, &planned)),
+            }),
             HeadNode::Pair(ids) => sink.make(ENode::Pair(ids.map(|v| resolve(v, &planned)))),
             HeadNode::Const(lit) => sink.make(ENode::Const(*lit)),
             HeadNode::Op { op, children } => {
@@ -1859,7 +1878,8 @@ fn plan_shape<S: NodeSink>(sink: &mut S, plan: &super::fold_rules::Plan) -> Opti
 /// saturation as the jet fallback.
 fn derivative_shape<S: NodeSink>(sink: &mut S, inner: &ENode, var: u8) -> EClassId {
     let (op, children) = match inner {
-        ENode::Collect { .. }
+        ENode::Partition { .. }
+        | ENode::Collect { .. }
         | ENode::At { .. }
         | ENode::Pair(_)
         | ENode::Lift { .. }

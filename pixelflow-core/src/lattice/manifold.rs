@@ -78,10 +78,20 @@ impl DiscreteParam {
             extent,
         }
     }
+    /// The binding identity and extent, independent of storage or device.
+    #[must_use]
+    pub fn declaration(self) -> BufferDecl {
+        let [width, height] = self.extent;
+        BufferDecl {
+            id: self.id,
+            width,
+            height,
+        }
+    }
     /// Whether a linked declaration describes this parameter.
     #[must_use]
     pub fn matches(self, decl: &BufferDecl) -> bool {
-        decl.id == self.id && [decl.width, decl.height] == self.extent
+        *decl == self.declaration()
     }
     /// Close this argument over a fixed value before compilation.
     #[must_use]
@@ -124,6 +134,14 @@ impl DiscreteParam {
 pub struct DiscreteArgument {
     param: DiscreteParam,
     samples: Arc<Vec<f32>>,
+}
+
+impl DiscreteArgument {
+    pub(super) fn into_table(self) -> super::DiscreteManifold {
+        let [width, height] = self.param.extent;
+        let data = Arc::into_inner(self.samples).expect("root retained by another stage");
+        super::DiscreteManifold::new(data, width as usize, height as usize)
+    }
 }
 
 // The JIT reads native addresses. Codes retains captured tables. For
@@ -240,11 +258,15 @@ impl PlaneRegion {
     /// pixel centers: sample `(i, j)` is taken at `(i + ½, j + ½)`.
     #[must_use]
     pub fn rows(width: usize, y0: usize, rows: usize) -> Self {
+        Self::pixels(0, y0, width, rows)
+    }
+
+    pub(crate) fn pixels(x: usize, y: usize, width: usize, rows: usize) -> Self {
         Self {
             width,
             rows,
-            pixel_row: Some(y0),
-            origin: [PIXEL_CENTER, y0 as f32 + PIXEL_CENTER],
+            pixel_row: (x == 0).then_some(y),
+            origin: [x as f32 + PIXEL_CENTER, y as f32 + PIXEL_CENTER],
         }
     }
 
@@ -394,8 +416,12 @@ impl Manifold {
         );
         let linked = jit_cache::plan_pixels(kernel, LatticeShape::new(extent))
             .expect("plan CPU pixel traversal");
+        // Tile selection needs named applications. A physical row band has
+        // no remaining tile choices. Link once before optimizing its shapes
+        // so repeated calls share the same expanded expression graph.
+        let rows_kernel = kernel.linked();
         Self::pixel_bands(kernel, extent, rows, linked, |shape| {
-            jit_cache::compile(kernel, shape).expect("compile pixel band")
+            jit_cache::compile(&rows_kernel, shape).expect("compile pixel band")
         })
     }
 
@@ -419,7 +445,10 @@ impl Manifold {
         let mut program = Self::from_entries(kernel, extent, linked, Vec::new());
         let codes = Arc::get_mut(&mut program.codes).expect("fresh pixel program");
         codes.band_rows = band as usize;
-        for region in full.into_iter().chain(tail) {
+        let span = Self::SPAN_WORDS as u32;
+        let spans = (height == 1 && width > span).then_some([span, 1]);
+        let remainder = (spans.is_some() && width % span != 0).then_some([width % span, 1]);
+        for region in full.into_iter().chain(tail).chain(spans).chain(remainder) {
             let shape = LatticeShape::new(region);
             let entry = compile(shape);
             codes.check_link(&entry);
@@ -679,6 +708,27 @@ impl Manifold {
         self.codes.resident.iter().map(|(_, code)| code.as_ref())
     }
 
+    /// Group multiple cache lines per ticket to amortize dispatch and kernel setup.
+    pub const SPAN_WORDS: usize = 4096 / size_of::<u32>();
+
+    /// Use a prepared row prefix when it can cover a short device pull.
+    /// A resident singleton guarantees every remainder can be covered.
+    pub(crate) fn row_prefix(&self, width: usize) -> usize {
+        let mut best = 0;
+        let mut singleton = false;
+        for (shape, _) in &self.codes.resident {
+            let [w, h] = shape.extent();
+            if h == 1 && w as usize <= width {
+                best = best.max(w as usize);
+                singleton |= w == 1;
+            }
+        }
+        if singleton {
+            return best;
+        }
+        width
+    }
+
     /// Height of a complete pixel band for the worker scheduler.
     #[must_use]
     pub fn preferred_band_rows(&self) -> usize {
@@ -875,6 +925,40 @@ impl Manifold {
     }
 }
 
+/// Express X * numerator / denominator as two fields, an integer tap
+/// and a fraction. Build the product one bit at a time so a fractional
+/// tap never shares a float with a large integer, even at coprime rates.
+fn sample_phase(numerator: usize, denominator: usize) -> (Kernel, Kernel) {
+    let modulus = Kernel::constant(denominator as f32);
+    let zero = Kernel::constant(0.);
+    let one = Kernel::constant(1.);
+    let add = |whole: Kernel, rem: &Kernel, rhs: &Kernel| {
+        let gap = modulus.sub(rhs);
+        let carry = rem.ge(&gap);
+        (
+            whole.add(&carry.select(&one, &zero)),
+            carry.select(rem.sub(&gap), rem.add(rhs)),
+        )
+    };
+    let x = Kernel::x();
+    let (whole, rem) =
+        (0..numerator.ilog2())
+            .rev()
+            .fold((zero.clone(), x.clone()), |(whole, rem), bit| {
+                let (whole, rem) = add(whole.add(&whole), &rem, &rem);
+                if numerator & (1 << bit) == 0 {
+                    return (whole, rem);
+                }
+                add(whole, &rem, &x)
+            });
+    // The denominator is fixed at specialization. Round its reciprocal once
+    // here instead of asking a target to approximate a varying division.
+    (
+        whole,
+        rem.mul(&Kernel::constant((denominator as f32).recip())),
+    )
+}
+
 impl crate::Lattice {
     /// Extract one continuous field for a family of index regions. The
     /// sampling clock and captured data are supplied when linking the image.
@@ -910,6 +994,47 @@ impl crate::Lattice {
         (
             Manifold::regions_with(&sampled, [width, 1], regions, compile),
             period,
+        )
+    }
+
+    /// Resample a cyclic, row-major table to a different number of samples
+    /// per row. The output uses the ordinary two-dimensional index lattice.
+    /// Keep the integer tap and its fractional weight separate so the latter
+    /// never loses precision to the magnitude of an absolute sample index.
+    pub fn compile_resampled(
+        samples: &crate::DiscreteManifold,
+        density: core::num::NonZeroU32,
+        block: u32,
+        regions: impl IntoIterator<Item = [u32; 2]>,
+        image: Option<&mut &[u8]>,
+    ) -> (Manifold, crate::IndexRange) {
+        let field = samples.kernel();
+        let (width, rows) = (samples.width(), samples.height());
+        let n = density.get() as usize;
+        assert!(
+            [width, rows, n]
+                .into_iter()
+                .all(|v| (1..=EXACT_F32_INDEX).contains(&v)),
+            "inexact resampling extent"
+        );
+        let (source, compile): (_, RegionCompiler) = match image {
+            Some(bytes) => (term::bind(&field, bytes), jit_cache::compile_extracted),
+            None => (field, jit_cache::compile),
+        };
+        let (x, f) = sample_phase(width, n);
+        let y = Kernel::y();
+        let one = Kernel::constant(1.);
+        let zero = Kernel::constant(0.);
+        let next = x.add(&one);
+        let edge = next.ge(&Kernel::constant(width as f32));
+        let row = y.add(&one);
+        let wrap = row.ge(&Kernel::constant(rows as f32)).select(&zero, &row);
+        let a = source.at(&x, &y);
+        let b = source.at(edge.select(&zero, &next), edge.select(&wrap, &y));
+        let sampled = a.add(&f.mul(&b.sub(&a))).linked();
+        (
+            Manifold::regions_with(&sampled, [block, 1], regions, compile),
+            crate::IndexRange::new(0, 0, n, rows),
         )
     }
 

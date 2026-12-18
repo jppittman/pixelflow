@@ -6,11 +6,12 @@
 `Manifold` is the kernel compiled at a lattice's shape.
 
 ## Owns
+- `quotient.rs` compiles the extracted product factors into ordinary lattice collapses over mixed-radix groups and residuals. Native SIMD, WASI and Metal one-dimensional bakes can compare direct evaluation with staged execution. Prepared schedules accept immutable input snapshots. Floating-point reductions can regroup terms.
 - `RecordKernel<R>` and `RecordTable<R>` project existing scalar handles.
   `RecordManifold<R>` compiles distinct CPU planes at one extent, shares
   comparison units and binds a single argument snapshot to every plane.
   `requires` reports which open input tables survived compilation.
-- Native and WASI consume the same `IndexRange` through `Manifold::collapse_into`.
+- Native and WASI consume the same `IndexRange` through `Lattice::from_buffer(range, out).collapse(&program)`.
 - The law: `Lattice` has one field, so no origin turns it into `f ∘ shift`.
 - Where a sample is taken. `PlaneRegion`'s origin is private; each constructor
   fixes one convention: `at_index` (the raw index, for `collapse` and
