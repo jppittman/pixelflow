@@ -441,10 +441,10 @@ pub(crate) mod tests {
             .iter()
             .find(|&n| ranges_over(n, 0..2))
             .expect("the outer kernel fold survives");
-        let (ExprData::Reduce(_), &[body, ..]) = (*outer, &*outer.kids()) else {
+        let (ExprData::Reduce(_), &[body, ..]) = (outer.get(), &*outer.kids()) else {
             unreachable!()
         };
-        let (ExprData::Op(OpKind::Add), &[lhs, _]) = (*body, &*body.kids()) else {
+        let (ExprData::Op(OpKind::Add), &[lhs, _]) = (body.get(), &*body.kids()) else {
             panic!("the outer body must still be `inner + j`");
         };
         assert!(
@@ -504,17 +504,17 @@ pub(crate) mod tests {
         assert!(valued[0].known_range().is_none());
 
         let new_root = legalized.at(new_root);
-        let (ExprData::Op(OpKind::Add), &[_, guarded]) = (*new_root, &*new_root.kids()) else {
+        let (ExprData::Op(OpKind::Add), &[_, guarded]) = (new_root.get(), &*new_root.kids()) else {
             panic!("the kernel's value is `x + sum`");
         };
-        let (ExprData::Op(OpKind::If), &[_, ran, nan]) = (*guarded, &*guarded.kids()) else {
+        let (ExprData::Op(OpKind::If), &[_, ran, nan]) = (guarded.get(), &*guarded.kids()) else {
             panic!("the sum reaches the store through its guard");
         };
         assert!(matches!(
             *nan,
             ExprData::Const(Lit::Real(v)) if v.is_nan()
         ));
-        let (ExprData::Op(OpKind::If), &[_, fold, _]) = (*ran, &*ran.kids()) else {
+        let (ExprData::Op(OpKind::If), &[_, fold, _]) = (ran.get(), &*ran.kids()) else {
             panic!("the guard's true arm is the range test");
         };
         assert_eq!(fold, valued[0]);

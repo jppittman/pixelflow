@@ -7,8 +7,8 @@ use crate::egraph::{
     extract::{Pricing, extract_dag_over},
 };
 use pixelflow_ir::{
-    ExprArena, ExprData, ExprId, Kernel, KernelKey, KernelStore, LatticeShape, Lit, Node, OpKind,
-    Term, Variance,
+    ExprArena, ExprData, ExprId, Kernel, KernelKey, KernelRef, KernelStore, LatticeShape, Lit,
+    Node, OpKind, Term, Variance,
     arena::{UniformDecl, UniformIdentity},
     variance,
 };
@@ -48,9 +48,9 @@ impl CostFunction for Prices {
 fn sample(n: Node<'_, ExprData>, axis: u8, x: f32) -> Option<Lit> {
     let at = |n| sample(n, axis, x);
     let mut operands = n.children();
-    match (*n.get(), n.child_count()) {
-        (ExprData::Var(v), _) if v == axis => Some(Lit::Real(x)),
-        (ExprData::Const(v), _) => Some(v),
+    match (n.get(), n.child_count()) {
+        (ExprData::Var(v), _) if *v == axis => Some(Lit::Real(x)),
+        (ExprData::Const(v), _) => Some(*v),
         (ExprData::Op(op @ OpKind::Floor), 1) => op.eval_unary(at(operands.next()?)?),
         (ExprData::Op(op @ (OpKind::Mul | OpKind::Div | OpKind::Add | OpKind::Sub)), 2) => {
             let (u, v) = (operands.next()?, operands.next()?);
@@ -87,7 +87,7 @@ pub(super) fn partition(
 }
 
 struct Call {
-    callee: KernelKey,
+    callee: KernelRef,
     args: [ExprId; 2],
 }
 struct Body {
@@ -176,7 +176,7 @@ pub struct Bake {
 pub fn repeated(
     term: Term<'_>,
     extent: [u32; 2],
-    offer: impl FnMut(KernelKey, &ExprArena, [ExprId; 2]) -> Option<Bake>,
+    offer: impl FnMut(&KernelRef, &ExprArena, [ExprId; 2]) -> Option<Bake>,
 ) -> Result<ApplicationPlan, OptimizationError> {
     assert!(
         closed_calls(term),
@@ -190,7 +190,7 @@ fn search_with(
     term: Term<'_>,
     extent: [u32; 2],
     factor: impl Fn(Node<'_, ExprData>, Variance, [u32; 2]) -> Option<(usize, u32)>,
-    mut offer: impl FnMut(KernelKey, &ExprArena, [ExprId; 2]) -> Option<Bake>,
+    mut offer: impl FnMut(&KernelRef, &ExprArena, [ExprId; 2]) -> Option<Bake>,
 ) -> Result<Vec<ApplicationPlan>, OptimizationError> {
     let mut optimizer = runtime_optimizer(LatticeShape::new(extent));
     // The search builds, so it builds in an arena of its own: the term, and
@@ -199,11 +199,8 @@ fn search_with(
     let root = source.splice_term(term);
     // A parent expansion can expose another call. Give that subexpression
     // its own exact alternative in caller coordinates, even under a Ref.
-    if source.dag().iter().any(|n| match *n {
-        ExprData::Apply(k) | ExprData::Ref(k) => KernelStore::resolve(k)
-            .expect("named body")
-            .root()
-            .names_a_kernel(),
+    if source.dag().iter().any(|n| match n.get() {
+        ExprData::Apply(r) | ExprData::Ref(r) => r.kernel().root().names_a_kernel(),
         _ => false,
     }) {
         use pixelflow_ir::passes::{expand_refs, open_calls};
@@ -211,8 +208,10 @@ fn search_with(
         let mut r = open_calls(&mut opened, root, |_, _, _| {});
         while opened.at(r).names_a_kernel() {
             let mut inner = vec![];
-            r = open_calls(&mut opened, r, |k, args, _| inner.push((k, args)));
-            for (k, args) in inner {
+            r = open_calls(&mut opened, r, |callee, args, _| {
+                inner.push((callee.clone(), args))
+            });
+            for (callee, args) in inner {
                 if args.iter().any(|&arg| opened.free_index(arg).is_some()) {
                     continue;
                 }
@@ -220,7 +219,7 @@ fn search_with(
                     let arg = expand_refs(&mut opened, arg);
                     source.splice(&opened, arg)
                 });
-                source.push_apply(k, x, y);
+                source.push_apply(callee, x, y);
             }
         }
     }
@@ -235,12 +234,11 @@ fn search_with(
     let mut alternatives = vec![];
     for n in a.dag().iter() {
         let id = a.id_of(n);
-        if let ExprData::Ref(key) = *n {
-            let k = KernelStore::resolve(key).expect("named body");
-            cuts.push((id, caller.splice_term(k.linked().term())));
+        if let ExprData::Ref(referent) = n.get() {
+            cuts.push((id, caller.splice_term(referent.kernel().linked().term())));
             continue;
         }
-        let (ExprData::Apply(callee), &[x, y]) = (*n, &*n.kids()) else {
+        let (ExprData::Apply(callee), &[x, y]) = (n.get(), &*n.kids()) else {
             continue;
         };
         let [x, y] = [x, y].map(|arg| a.id_of(arg));
@@ -256,20 +254,19 @@ fn search_with(
         }
         let mut unit = ExprArena::new();
         let entry = unit.splice(a, id);
-        let (key, pin) = KernelStore::intern_pinned(&Kernel::from_parts(unit, entry));
-        leaves.insert(key, var[a.at(id)]);
-        let leaf = caller.push_ref(key);
-        drop(pin);
+        let leaf_ref = KernelStore::intern(&Kernel::from_parts(unit, entry));
+        let key = leaf_ref.key();
+        leaves.insert(key, (leaf_ref.clone(), var[a.at(id)]));
+        let leaf = caller.push_ref(leaf_ref);
         let args = [x, y].map(|arg| caller.splice_replacing(a, arg, &cuts));
-        let k = KernelStore::resolve(callee).expect("application body");
-        let r = caller.splice_term(k.linked().term());
+        let r = caller.splice_term(callee.kernel().linked().term());
         let expansion = caller.warp(r, args);
         alternatives.push((leaf, expansion));
         cuts.push((id, leaf));
         calls.insert(
             key,
             Call {
-                callee,
+                callee: callee.clone(),
                 args: [x, y],
             },
         );
@@ -349,9 +346,9 @@ fn search_with(
                     (work, pullback(formal[arena.at(root)]))
                 };
                 let child = bodies
-                    .entry((call.callee, tile, actual.map(Variance::bits)))
+                    .entry((call.callee.key(), tile, actual.map(Variance::bits)))
                     .or_insert_with(|| -> Result<Body, OptimizationError> {
-                        let k = KernelStore::resolve(call.callee).expect("interned child");
+                        let k = call.callee.kernel();
                         let optimized = optimize_runtime(k.term(), child_shape(shape, actual))?;
                         let (arena, root) = &*optimized;
                         let (work, variance) = measure(arena, *root);
@@ -373,7 +370,7 @@ fn search_with(
                 // The DP multiplies a leaf's unit cost by its frequency.
                 let mut work = child.work;
                 let mut implementation = None;
-                if let Some(bake) = offer(call.callee, &body, args) {
+                if let Some(bake) = offer(&call.callee, &body, args) {
                     let mut read = ExprArena::new();
                     let r = read.splice_term(bake.read.term());
                     let (lookup, variance) = measure(&read, r);
@@ -407,7 +404,7 @@ fn search_with(
                     shape,
                 },
             );
-            let (mut out, r) = dag.to_arena(&view);
+            let (mut out, r) = dag.to_arena_with_refs(&view, |key| leaves[&key].0.clone());
             #[cfg(feature = "saturation-telemetry")]
             if tile == extent {
                 obtained.record(dag.report, &out, r);
@@ -415,12 +412,12 @@ fn search_with(
             let (sampled, retained): (Vec<_>, Vec<_>) = out
                 .dag()
                 .iter()
-                .filter_map(|n| match *n {
-                    ExprData::Ref(key) => Some(key),
+                .filter_map(|n| match n.get() {
+                    ExprData::Ref(r) => Some(r.key()),
                     _ => None,
                 })
                 .partition(|k| sampled.contains(k));
-            let callee = |key| calls[&key].callee;
+            let callee = |key| calls[&key].callee.key();
             let retained_callees: Vec<_> = retained.into_iter().map(callee).collect();
             let linked = pixelflow_ir::passes::link(&mut out, r, &links);
             let mut clean = ExprArena::new();

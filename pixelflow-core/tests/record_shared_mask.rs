@@ -14,8 +14,8 @@
 
 #![cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 
-use pixelflow_core::{Kernel, Lattice, Record, RecordField, RecordKernel};
-use pixelflow_ir::ExprArena;
+use pixelflow_core::{Kernel, Lattice, LatticeKernel, Record, RecordField, RecordKernel};
+use pixelflow_ir::{ExprArena, KernelStore};
 
 #[derive(Clone, Copy)]
 struct Pair;
@@ -38,14 +38,23 @@ fn constant_pair(first: f32, second: f32) -> RecordKernel<Pair> {
 
 #[test]
 fn a_mask_shared_by_two_outputs_survives_the_split() {
-    let mask = Kernel::x().lt(&Kernel::constant(SPLIT_AT));
-    let record = RecordKernel::select(&mask, &constant_pair(1.0, 10.0), &constant_pair(2.0, 20.0));
-
-    let table = Lattice::frame(WIDTH, 1).bake(&record);
+    let grid = Lattice::frame(WIDTH, 1);
+    let table = {
+        let mask = Kernel::x().lt(&Kernel::constant(SPLIT_AT));
+        let record =
+            RecordKernel::select(&mask, &constant_pair(1.0, 10.0), &constant_pair(2.0, 20.0));
+        let program = record.prepare(&grid);
+        grid.collapse(&program)
+    };
 
     assert_eq!(table.project(FIRST).buffer(), [1., 1., 1., 2., 2., 2.]);
     assert_eq!(
         table.project(SECOND).buffer(),
         [10., 10., 10., 20., 20., 20.]
+    );
+    assert_eq!(
+        KernelStore::stats().resident,
+        0,
+        "split() mask entry must be reclaimed once the prepared record drops"
     );
 }

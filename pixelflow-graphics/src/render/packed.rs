@@ -449,7 +449,7 @@ mod tests {
             arena
                 .dag()
                 .iter()
-                .filter(|n| matches!((**n, n.child_count()), (ExprData::Op(OpKind::If), 3)))
+                .filter(|n| matches!((n.get(), n.child_count()), (ExprData::Op(OpKind::If), 3)))
                 .count(),
             1
         );
@@ -602,9 +602,9 @@ mod tests {
         let mut counts = Vec::new();
         for n in arena.at(root).descendants() {
             let n_kids = n.kids();
-            if let (ExprData::Op(OpKind::Shl), &[_, count]) = (*n, &*n_kids) {
-                match *count {
-                    ExprData::Const(pixelflow_ir::Lit::Real(c)) => counts.push(c as u32),
+            if let (ExprData::Op(OpKind::Shl), &[_, count]) = (n.get(), &*n_kids) {
+                match count.get() {
+                    ExprData::Const(pixelflow_ir::Lit::Real(c)) => counts.push(*c as u32),
                     other => panic!("a shift's count is {other:?}, not a real literal"),
                 }
             }

@@ -8,12 +8,12 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
+use crate::KernelRef;
 use crate::arena::{
     Axis, BufferDecl, BufferId, REDUCE_BINDER_BASE, RETIRED_COORD_AXES, UniformDecl, UniformId,
 };
 use crate::dag::{Builder, Dag, Id, Node, SideTable};
 use crate::fold::{FoldHeader, KnownRange};
-use crate::key::KernelKey;
 use crate::kind::OpKind;
 use crate::lit::Lit;
 
@@ -25,7 +25,11 @@ use crate::lit::Lit;
 /// A constant is a [`Lit`], whose `Eq`/`Ord`/`Hash` are by typed value (a
 /// real bit-exactly, a mask by its truth) — what `dag::Key` needs for
 /// interning, and what an `f32`'s `NaN` would refuse.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+///
+/// [`Ref`](Self::Ref) and [`Apply`](Self::Apply) carry an owning [`KernelRef`],
+/// so any graph containing a reference owns its referent directly and a
+/// dangling reference is unrepresentable.
+#[derive(Clone, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub enum ExprData {
     /// Bound variable: coordinate (0 for X, 1 for Y), reduction binder (from
     /// 4, one per slot of the binder space), or rewrite rule metavariable.
@@ -60,17 +64,17 @@ pub enum ExprData {
     /// "Arity is a property of the edge count" still holds: the header's
     /// [`arity`](FoldHeader::arity) is that count.
     Reduce(FoldHeader),
-    /// A kernel named rather than spliced — the content-addressed key a
-    /// [`KernelStore`](crate::store) resolves.
+    /// A kernel named rather than spliced — an owning [`KernelRef`] into
+    /// [`KernelStore`](crate::store).
     ///
     /// A leaf, like [`Buffer`](Self::Buffer) and [`Uniform`](Self::Uniform),
     /// and for the same reason: it names something this graph does not
-    /// contain. What it names is a *kernel*, which is what makes it the one
-    /// of the three that can be resolved back into graph.
-    Ref(KernelKey),
+    /// contain. Holding `Ref` owns the interned referent directly, so it can
+    /// always be resolved back into graph without a fallible store lookup.
+    Ref(KernelRef),
     /// A named kernel evaluated at warped coordinates: `⟦k⟧[X := cx, Y := cy]`.
-    /// Two children, the warp. See [`ExprData::Apply`].
-    Apply(KernelKey),
+    /// Two children, the warp. Holds an owning [`KernelRef`].
+    Apply(KernelRef),
 }
 
 impl ExprData {
@@ -84,8 +88,8 @@ impl ExprData {
     /// Read the constant value if this is a `Const` node.
     #[inline]
     #[must_use]
-    pub const fn as_f32(self) -> Option<f32> {
-        match self {
+    pub const fn as_f32(&self) -> Option<f32> {
+        match *self {
             Self::Const(Lit::Real(v)) => Some(v),
             _ => None,
         }
@@ -106,18 +110,18 @@ impl ExprData {
     #[inline]
     #[must_use]
     pub fn kind(&self) -> OpKind {
-        match *self {
+        match self {
             Self::Var(_) | Self::Placeholder(_) => OpKind::Var,
             Self::Const(_) | Self::Param(_) => OpKind::Const,
             Self::Buffer(_) => OpKind::Buffer,
             Self::Uniform(_) => OpKind::Uniform,
-            Self::Ref(key) => panic!(
-                "ExprData::kind: {key:?} is a reference to a kernel, not an \
+            Self::Ref(referent) => panic!(
+                "ExprData::kind: {referent:?} is a reference to a kernel, not an \
                  operation; run passes::expand_refs before asking for a kind"
             ),
-            Self::Op(op) => op,
-            Self::Apply(key) => panic!(
-                "ExprData::kind: {key:?} applied to a warp is a reference to a kernel, \
+            Self::Op(op) => *op,
+            Self::Apply(referent) => panic!(
+                "ExprData::kind: {referent:?} applied to a warp is a reference to a kernel, \
                  not an operation; run passes::expand_refs before asking for a kind"
             ),
             Self::Reduce(_) => OpKind::Reduce,
@@ -127,8 +131,8 @@ impl ExprData {
     /// Read the operation if this is an `Op` node.
     #[inline]
     #[must_use]
-    pub const fn op(self) -> Option<OpKind> {
-        match self {
+    pub const fn op(&self) -> Option<OpKind> {
+        match *self {
             Self::Op(op) => Some(op),
             _ => None,
         }
@@ -137,8 +141,8 @@ impl ExprData {
     /// Read the variable index if this is a `Var` node.
     #[inline]
     #[must_use]
-    pub const fn var(self) -> Option<u8> {
-        match self {
+    pub const fn var(&self) -> Option<u8> {
+        match *self {
             Self::Var(v) => Some(v),
             _ => None,
         }
@@ -155,8 +159,8 @@ pub(crate) trait ExprBuilderExt {
     fn push_uniform(&mut self, uni: UniformId) -> Id;
     fn push_nary(&mut self, op: OpKind, children: &[Id]) -> Id;
     fn push_reduce(&mut self, header: FoldHeader, children: &[Id]) -> Id;
-    fn push_ref(&mut self, key: KernelKey) -> Id;
-    fn push_apply(&mut self, key: KernelKey, cx: Id, cy: Id) -> Id;
+    fn push_ref(&mut self, referent: KernelRef) -> Id;
+    fn push_apply(&mut self, referent: KernelRef, cx: Id, cy: Id) -> Id;
 }
 
 impl ExprBuilderExt for Builder<ExprData> {
@@ -207,18 +211,18 @@ impl ExprBuilderExt for Builder<ExprData> {
     }
 
     #[inline]
-    fn push_ref(&mut self, key: KernelKey) -> Id {
-        self.push_unique(ExprData::Ref(key), &[])
+    fn push_ref(&mut self, referent: KernelRef) -> Id {
+        self.push_unique(ExprData::Ref(referent), &[])
     }
 
     #[inline]
-    fn push_apply(&mut self, key: KernelKey, cx: Id, cy: Id) -> Id {
+    fn push_apply(&mut self, referent: KernelRef, cx: Id, cy: Id) -> Id {
         // `Apply(k, X, Y)` is `Ref(k)`: one meaning, one node.
         let reads = |id: Id, axis: Axis| matches!(*self.dag().get(id.index()).get(), ExprData::Var(v) if v == axis.var());
         if reads(cx, Axis::X) && reads(cy, Axis::Y) {
-            return self.push_ref(key);
+            return self.push_ref(referent);
         }
-        self.push_unique(ExprData::Apply(key), &[cx, cy])
+        self.push_unique(ExprData::Apply(referent), &[cx, cy])
     }
 }
 
@@ -246,7 +250,7 @@ pub(crate) fn copy_subgraph_in(
                 .children()
                 .map(|c| table[c].expect("child must have been copied"))
                 .collect();
-            let id = builder.push_unique(*node, &child_ids);
+            let id = builder.push_unique(node.get().clone(), &child_ids);
             table[node] = Some(id);
         } else {
             stack.push((node, true));
@@ -277,9 +281,9 @@ pub(crate) fn substitute_vars(
                 if let Some(&(_, repl)) = subs.iter().find(|(v, _)| *v == idx) {
                     repl
                 } else {
-                    builder.push_unique(*node, &[])
+                    builder.push_unique(node.get().clone(), &[])
                 }
-            } else if let ExprData::Ref(key) = *node {
+            } else if let ExprData::Ref(referent) = node.get() {
                 // A name reads the coordinates and nothing else, so under a
                 // warp it is `Apply` at the warped coordinates: the
                 // composite is named, not expanded. With no coordinate
@@ -290,8 +294,8 @@ pub(crate) fn substitute_vars(
                     None => builder.push_var(axis.var()),
                 };
                 let (cx, cy) = (at(Axis::X), at(Axis::Y));
-                builder.push_apply(key, cx, cy)
-            } else if let ExprData::Apply(key) = *node {
+                builder.push_apply(referent.clone(), cx, cy)
+            } else if let ExprData::Apply(referent) = node.get() {
                 // The warps compose, and a composite that is the identity
                 // is the bare name again: through `push_apply`, not copied.
                 let mut warp = node
@@ -299,13 +303,13 @@ pub(crate) fn substitute_vars(
                     .map(|c| table[c].expect("child must have been copied"));
                 let cx = warp.next().expect("an Apply node has two children");
                 let cy = warp.next().expect("an Apply node has two children");
-                builder.push_apply(key, cx, cy)
+                builder.push_apply(referent.clone(), cx, cy)
             } else {
                 let child_ids: Vec<Id> = node
                     .children()
                     .map(|c| table[c].expect("child must have been copied"))
                     .collect();
-                builder.push_unique(*node, &child_ids)
+                builder.push_unique(node.get().clone(), &child_ids)
             };
             table[node] = Some(id);
         } else {
@@ -346,7 +350,7 @@ pub(crate) fn close_placeholder(
             ExprData::Placeholder(identity) if identity == placeholder => replacement,
             _ => {
                 let children: Vec<_> = node.children().map(|child| table[child].unwrap()).collect();
-                builder.push_unique(*node, &children)
+                builder.push_unique(node.get().clone(), &children)
             }
         };
         table[node] = Some(id);
@@ -398,17 +402,19 @@ pub(crate) fn layout_of(
                     .children()
                     .map(|c| map[c].expect("child must be emitted before parent"))
                     .collect();
-                let new_id = match *n {
-                    ExprData::Var(i) => b.push_var(i),
-                    ExprData::Placeholder(identity) => b.push_placeholder(identity),
-                    ExprData::Const(v) => b.push_lit(v),
-                    ExprData::Param(i) => b.push_param(i),
-                    ExprData::Buffer(buf) => b.push_buffer(buf),
-                    ExprData::Uniform(uni) => b.push_uniform(uni),
-                    ExprData::Ref(key) => b.push_ref(key),
-                    ExprData::Apply(key) => b.push_apply(key, child_ids[0], child_ids[1]),
-                    ExprData::Reduce(header) => b.push_reduce(header, &child_ids),
-                    ExprData::Op(op) => b.push_nary(op, &child_ids),
+                let new_id = match n.get() {
+                    ExprData::Var(i) => b.push_var(*i),
+                    ExprData::Placeholder(identity) => b.push_placeholder(*identity),
+                    ExprData::Const(v) => b.push_lit(*v),
+                    ExprData::Param(i) => b.push_param(*i),
+                    ExprData::Buffer(buf) => b.push_buffer(*buf),
+                    ExprData::Uniform(uni) => b.push_uniform(*uni),
+                    ExprData::Ref(referent) => b.push_ref(referent.clone()),
+                    ExprData::Apply(referent) => {
+                        b.push_apply(referent.clone(), child_ids[0], child_ids[1])
+                    }
+                    ExprData::Reduce(header) => b.push_reduce(*header, &child_ids),
+                    ExprData::Op(op) => b.push_nary(*op, &child_ids),
                 };
                 map[n] = Some(new_id);
             }
@@ -448,24 +454,26 @@ pub(crate) fn arena_of(
             .children()
             .map(|c| map[c].expect("child already in arena"))
             .collect();
-        let id = match *node {
-            ExprData::Var(i) => arena.push_var(i),
-            ExprData::Placeholder(identity) => arena.push_placeholder(identity),
-            ExprData::Const(lit) => arena.push_lit(lit),
-            ExprData::Param(i) => arena.push_param(i),
-            ExprData::Buffer(b) => arena.push_buffer(b),
-            ExprData::Uniform(u) => arena.push_uniform(u),
-            ExprData::Ref(key) => arena.push_ref(key),
-            ExprData::Apply(key) => arena.push_apply(key, child_ids[0], child_ids[1]),
+        let id = match node.get() {
+            ExprData::Var(i) => arena.push_var(*i),
+            ExprData::Placeholder(identity) => arena.push_placeholder(*identity),
+            ExprData::Const(lit) => arena.push_lit(*lit),
+            ExprData::Param(i) => arena.push_param(*i),
+            ExprData::Buffer(b) => arena.push_buffer(*b),
+            ExprData::Uniform(u) => arena.push_uniform(*u),
+            ExprData::Ref(referent) => arena.push_ref(referent.clone()),
+            ExprData::Apply(referent) => {
+                arena.push_apply(referent.clone(), child_ids[0], child_ids[1])
+            }
             ExprData::Reduce(header) => {
                 let (lo, hi) = header.attach(child_ids[1..].iter().copied());
                 arena.push_reduce(header.fold(), lo, hi, child_ids[0])
             }
             ExprData::Op(op) => match child_ids.len() {
-                1 => arena.push_unary(op, child_ids[0]),
-                2 => arena.push_binary(op, child_ids[0], child_ids[1]),
-                3 => arena.push_ternary(op, child_ids[0], child_ids[1], child_ids[2]),
-                _ => arena.push_nary(op, &child_ids),
+                1 => arena.push_unary(*op, child_ids[0]),
+                2 => arena.push_binary(*op, child_ids[0], child_ids[1]),
+                3 => arena.push_ternary(*op, child_ids[0], child_ids[1], child_ids[2]),
+                _ => arena.push_nary(*op, &child_ids),
             },
         };
         map[node] = Some(id);
@@ -566,13 +574,13 @@ pub(crate) fn splice(
             continue;
         }
         if expanded {
-            let data = match *node {
+            let data = match node.get() {
                 ExprData::Buffer(b) => {
                     let slot = buf_map[b.0 as usize];
                     ExprData::Buffer(slot)
                 }
                 ExprData::Uniform(u) => ExprData::Uniform(uni_map[u.0 as usize]),
-                other => other,
+                other => other.clone(),
             };
             let child_ids: Vec<Id> = node
                 .children()

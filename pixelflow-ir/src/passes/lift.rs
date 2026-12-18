@@ -21,17 +21,17 @@
 //! not carry.
 
 use super::{expand_applies, rebuild_arena};
+use crate::KernelRef;
 use crate::arena::{ExprArena, ExprId};
 use crate::expr::ExprData;
 use crate::kernel::Kernel;
-use crate::key::KernelKey;
 use crate::store::KernelStore;
 use crate::variance::{self, Variance};
 
 /// An `Apply` held as a leaf.
 pub struct Lifted {
-    /// The name of the composite, which the term around holds as a `Ref`.
-    pub leaf: KernelKey,
+    /// The owning reference to the composite, which the term around holds as a `Ref`.
+    pub leaf: KernelRef,
     /// What the leaf links to after extraction: a term whose root is the
     /// `Apply`, over the warp spliced in beside it.
     pub apply: (ExprArena, ExprId),
@@ -43,21 +43,19 @@ pub struct Lifted {
 pub fn lift_applies(arena: &mut ExprArena, root: ExprId) -> (ExprId, Vec<Lifted>) {
     let mut lifted = Vec::new();
     let new_root = rebuild_arena(arena, root, |arena, data, kids| {
-        let (ExprData::Apply(key), &[cx, cy]) = (data, kids) else {
+        let (ExprData::Apply(referent), &[cx, cy]) = (data, kids) else {
             return None;
         };
-        let referent = KernelStore::resolve(key)?;
-        if !referent.uniforms().is_empty() || !referent.buffers().is_empty() {
+        let kernel = referent.kernel();
+        if !kernel.uniforms().is_empty() || !kernel.buffers().is_empty() {
             return None;
         }
         let (mut apply, wx, wy) = closed_warp(arena, cx, cy)?;
-        let apply_root = apply.push_apply(key, wx, wy);
+        let apply_root = apply.push_apply(referent.clone(), wx, wy);
         let mut composite = apply.clone();
         let composite_root = expand_applies(&mut composite, apply_root);
-        let (leaf, pin) =
-            KernelStore::intern_pinned(&Kernel::from_parts(composite, composite_root));
-        let id = arena.push_ref(leaf);
-        drop(pin);
+        let leaf = KernelStore::intern(&Kernel::from_parts(composite, composite_root));
+        let id = arena.push_ref(leaf.clone());
         lifted.push(Lifted {
             leaf,
             apply: (apply, apply_root),

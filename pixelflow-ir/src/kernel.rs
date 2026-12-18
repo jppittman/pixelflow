@@ -165,11 +165,6 @@ struct KernelData {
     /// merges two of these by cloning the `Arc` — a refcount bump, never a
     /// deep copy.
     buffers: BTreeMap<BufferIdentity, Arc<[f32]>>,
-    /// Strong pins for every [`KernelKey`](crate::key::KernelKey) referenced directly in this
-    /// kernel's layout (`Built::Piece` and `Built::Projection`). For
-    /// `Built::Apply`, the held `operands` already pin their subtrees.
-    #[cfg(feature = "std")]
-    refs: Option<Arc<[crate::store::KernelPin]>>,
 }
 
 /// What a kernel is built as (docs/language/2026-12-14-composition-shares.md).
@@ -418,26 +413,6 @@ impl Kernel {
         env: Environment,
         buffers: BTreeMap<BufferIdentity, Arc<[f32]>>,
     ) -> Self {
-        #[cfg(feature = "std")]
-        let refs = {
-            let pins = crate::store::collect_pins(&rooted);
-            (!pins.is_empty()).then(|| Arc::from(pins))
-        };
-        Self::wrap_with_refs(
-            rooted,
-            env,
-            buffers,
-            #[cfg(feature = "std")]
-            refs,
-        )
-    }
-
-    fn wrap_with_refs(
-        rooted: Rooted<ExprData>,
-        env: Environment,
-        buffers: BTreeMap<BufferIdentity, Arc<[f32]>>,
-        #[cfg(feature = "std")] refs: Option<Arc<[crate::store::KernelPin]>>,
-    ) -> Self {
         Self {
             inner: Arc::new(KernelData {
                 #[cfg(feature = "std")]
@@ -446,8 +421,6 @@ impl Kernel {
                 layout: Memo::built(rooted),
                 env,
                 buffers,
-                #[cfg(feature = "std")]
-                refs,
             }),
         }
     }
@@ -600,11 +573,6 @@ impl Kernel {
             graph.entries().all(|entry| entry.retired_axis().is_none()),
             "Kernel::from_roots: retired coordinate axis"
         );
-        #[cfg(feature = "std")]
-        let refs: Option<Arc<[crate::store::KernelPin]>> = {
-            let pins = crate::store::collect_pins(&graph);
-            (!pins.is_empty()).then(|| Arc::from(pins))
-        };
         let graph = Arc::new(graph);
         (0..roots.len())
             .map(|index| {
@@ -612,8 +580,6 @@ impl Kernel {
                     Built::Projection(Arc::clone(&graph), index),
                     env.clone(),
                     BTreeMap::new(),
-                    #[cfg(feature = "std")]
-                    refs.clone(),
                 )
             })
             .collect()
@@ -678,20 +644,13 @@ impl Kernel {
             }
             merge_buffer_data(&mut buffers, &operand.inner.buffers);
         }
-        Self::deferred(
-            Built::Apply(op, operands),
-            env,
-            buffers,
-            #[cfg(feature = "std")]
-            None,
-        )
+        Self::deferred(Built::Apply(op, operands), env, buffers)
     }
 
     fn deferred(
         term: Built,
         env: Environment,
         buffers: BTreeMap<BufferIdentity, Arc<[f32]>>,
-        #[cfg(feature = "std")] refs: Option<Arc<[crate::store::KernelPin]>>,
     ) -> Self {
         let layout = Memo::empty();
         Self {
@@ -702,8 +661,6 @@ impl Kernel {
                 layout,
                 env,
                 buffers,
-                #[cfg(feature = "std")]
-                refs,
             }),
         }
     }
@@ -1284,17 +1241,18 @@ impl Kernel {
 /// is read outside one.
 fn x_wrap(arena: &ExprArena, root: ExprId) -> Option<(f32, ExprId)> {
     let wrapped = |n: Node<'_, ExprData>| {
-        let (ExprData::Op(OpKind::Sub), &[x, product]) = (*n, &*n.kids()) else {
+        let (ExprData::Op(OpKind::Sub), &[x, product]) = (n.get(), &*n.kids()) else {
             return None;
         };
         let ExprData::Var(0) = *x else { return None };
-        let (ExprData::Op(OpKind::Mul), &[floor, p]) = (*product, &*product.kids()) else {
+        let (ExprData::Op(OpKind::Mul), &[floor, p]) = (product.get(), &*product.kids()) else {
             return None;
         };
-        let (ExprData::Op(OpKind::Floor), &[quotient]) = (*floor, &*floor.kids()) else {
+        let (ExprData::Op(OpKind::Floor), &[quotient]) = (floor.get(), &*floor.kids()) else {
             return None;
         };
-        let (ExprData::Op(OpKind::Div), &[numerator, denominator]) = (*quotient, &*quotient.kids())
+        let (ExprData::Op(OpKind::Div), &[numerator, denominator]) =
+            (quotient.get(), &*quotient.kids())
         else {
             return None;
         };
@@ -1385,8 +1343,8 @@ impl Kernel {
                 let r = open.splice_term(self.term());
                 Self::adopt(open, r, BTreeMap::new())
             };
-            let (key, pin) = crate::store::KernelStore::intern_pinned(&code);
-            self.reference(key, pin).substitute_at(cx, cy)
+            let referent = crate::store::KernelStore::intern(&code);
+            self.reference(referent).substitute_at(cx, cy)
         }
         #[cfg(not(feature = "std"))]
         self.substitute_at(cx, cy)
@@ -1539,19 +1497,18 @@ impl Kernel {
              to name it by",
             open.unwrap_or_default(),
         );
-        let (key, pin) = crate::store::KernelStore::intern_pinned(self);
-        self.reference(key, pin)
+        let referent = crate::store::KernelStore::intern(self);
+        self.reference(referent)
     }
 
     #[cfg(feature = "std")]
-    fn reference(&self, key: crate::key::KernelKey, pin: crate::store::KernelPin) -> Self {
+    fn reference(&self, referent: crate::KernelRef) -> Self {
         let mut b = Builder::new();
-        let r = b.push_ref(key);
-        Self::wrap_with_refs(
+        let r = b.push_ref(referent);
+        Self::wrap(
             b.finish(&[r]),
             self.inner.env.clone(),
             self.inner.buffers.clone(),
-            Some(Arc::from([pin])),
         )
     }
 
@@ -1601,8 +1558,6 @@ impl Kernel {
                 layout,
                 env: data.env.clone(),
                 buffers,
-                #[cfg(feature = "std")]
-                refs: data.refs.clone(),
             }),
         }
     }
@@ -2123,7 +2078,7 @@ mod tests {
             warped
                 .dag()
                 .iter()
-                .any(|n| matches!((*n, n.child_count()), (ExprData::Op(OpKind::Dwrt), 2))),
+                .any(|n| matches!((n.get(), n.child_count()), (ExprData::Op(OpKind::Dwrt), 2))),
             "the derivative is still to be taken"
         );
     }
@@ -2204,7 +2159,7 @@ mod tests {
         let (cx, cy) = (Kernel::y().add(&Kernel::constant(1.0)), Kernel::x());
         let named = body.at(&cx, &cy);
         assert!(
-            matches!(*named.root(), ExprData::Apply(key) if key == crate::store::KernelStore::intern(&body)),
+            matches!(named.root().get(), ExprData::Apply(r) if r.key() == body.term().key()),
             "{:?}",
             *named.root()
         );
@@ -2384,7 +2339,7 @@ mod tests {
         kernel
             .dag()
             .iter()
-            .map(|n| (*n, n.children().map(Node::index).collect()))
+            .map(|n| (n.get().clone(), n.children().map(Node::index).collect()))
             .collect()
     }
 

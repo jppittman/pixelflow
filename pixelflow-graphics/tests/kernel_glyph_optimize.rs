@@ -32,8 +32,8 @@ fn count_reachable(
 }
 
 fn count_op(arena: &ExprArena, root: ExprId, op: OpKind) -> usize {
-    count_reachable(arena, root, |n| match (*n, n.child_count()) {
-        (ExprData::Op(k), 1..=3) => k == op,
+    count_reachable(arena, root, |n| match (n.get(), n.child_count()) {
+        (ExprData::Op(k), 1..=3) => *k == op,
         _ => false,
     })
 }
@@ -193,8 +193,8 @@ fn lowered_glyph_ops_are_all_egraph_representable() {
     let (lowered, lroot) = lower_dwrt_owned(&arena, root).expect("lower");
     let mut missing = std::collections::BTreeSet::new();
     for n in lowered.at(lroot).descendants() {
-        let kind = match (*n, n.child_count()) {
-            (ExprData::Op(k), 1..=3) => Some(k),
+        let kind = match (n.get(), n.child_count()) {
+            (ExprData::Op(k), 1..=3) => Some(*k),
             (ExprData::Param(i), _) => {
                 missing.insert(format!("Param({i})"));
                 None

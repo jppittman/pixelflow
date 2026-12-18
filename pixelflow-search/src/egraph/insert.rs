@@ -133,21 +133,24 @@ pub fn insert(
                     built.push(class);
                     continue;
                 }
-                let class = match *n.get() {
-                    ExprData::Var(i) => egraph.add(ENode::Var(i)),
+                let class = match n.get() {
+                    ExprData::Var(i) => egraph.add(ENode::Var(*i)),
                     ExprData::Placeholder(identity) => {
                         panic!("insert: fold index scope {identity} escaped without its binder")
                     }
-                    ExprData::Const(v) => egraph.add(ENode::Const(v)),
+                    ExprData::Const(v) => egraph.add(ENode::Const(*v)),
                     ExprData::Param(i) => match vocab {
-                        Vocabulary::Templates => egraph.add(ENode::Param(i)),
-                        Vocabulary::Runtime => return Err(Declined::Param(i)),
+                        Vocabulary::Templates => egraph.add(ENode::Param(*i)),
+                        Vocabulary::Runtime => return Err(Declined::Param(*i)),
                     },
-                    ExprData::Ref(key) => match (vocab, egraph.unit_variance(key)) {
-                        (Vocabulary::Runtime, Some(_)) => egraph.add(ENode::Ref { key }),
-                        _ => return Err(Declined::Ref(key)),
-                    },
-                    ExprData::Apply(key) => return Err(Declined::Apply(key)),
+                    ExprData::Ref(referent) => {
+                        let key = referent.key();
+                        match (vocab, egraph.unit_variance(key)) {
+                            (Vocabulary::Runtime, Some(_)) => egraph.add(ENode::Ref { key }),
+                            _ => return Err(Declined::Ref(key)),
+                        }
+                    }
+                    ExprData::Apply(referent) => return Err(Declined::Apply(referent.key())),
                     ExprData::Buffer(b) => {
                         let decl = term.env().buffers.get(usize::from(b.0)).unwrap_or_else(|| {
                             panic!("insert: Buffer({}) is not declared by its term", b.0)
@@ -164,6 +167,7 @@ pub fn insert(
                         egraph.add(ENode::Uniform(*decl))
                     }
                     ExprData::Op(kind) => {
+                        let kind = *kind;
                         // Check before descending so an unrepresentable op
                         // is reported at the node that carries it.
                         if !vocab.admits(kind) {
@@ -194,6 +198,7 @@ pub fn insert(
                     // nothing for a vocabulary to admit or refuse. It enters
                     // as itself, under either.
                     ExprData::Reduce(header) => {
+                        let header = *header;
                         // Constness discovered as `push_reduce` discovers it: a
                         // value bound whose term is a literal naming a count
                         // is the node's data, neither visited nor made a
@@ -343,9 +348,10 @@ mod tests {
     /// `Ref(named)·Y` over a fresh arena, the reference, and the key it names.
     fn named_times_y() -> (ExprArena, ExprId, ExprId, KernelKey) {
         let named = Kernel::x().mul(&Kernel::constant(5.5));
-        let key = KernelStore::intern(&named);
+        let referent = KernelStore::intern(&named);
+        let key = referent.key();
         let mut arena = ExprArena::new();
-        let reference = arena.push_ref(key);
+        let reference = arena.push_ref(referent);
         let y = arena.push_var(1);
         let root = arena.push_binary(OpKind::Mul, reference, y);
         (arena, root, reference, key)
@@ -619,7 +625,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "a unit must be")]
     fn an_open_unit_is_refused() {
-        let key = KernelStore::intern(&Kernel::y().add(&Kernel::constant(0.75)));
+        let key = KernelStore::intern(&Kernel::y().add(&Kernel::constant(0.75))).key();
         EGraph::new().admit_unit(key, Variance::Y.union(Variance::BINDERS));
     }
 
@@ -670,7 +676,7 @@ mod tests {
     /// to give the graph two `Ref` nodes that disagree about one unit.
     #[test]
     fn a_unit_is_admitted_with_one_variance() {
-        let key = KernelStore::intern(&Kernel::x().add(&Kernel::constant(0.75)));
+        let key = KernelStore::intern(&Kernel::x().add(&Kernel::constant(0.75))).key();
         let mut eg = EGraph::new();
         eg.admit_unit(key, Variance::X);
         eg.admit_unit(key, Variance::X);
@@ -680,7 +686,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "is admitted again as")]
     fn a_unit_admitted_with_two_variances_is_refused() {
-        let key = KernelStore::intern(&Kernel::x().add(&Kernel::constant(0.75)));
+        let key = KernelStore::intern(&Kernel::x().add(&Kernel::constant(0.75))).key();
         let mut eg = EGraph::new();
         eg.admit_unit(key, Variance::X);
         eg.admit_unit(key, Variance::Y);

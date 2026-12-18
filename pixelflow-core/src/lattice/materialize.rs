@@ -91,7 +91,7 @@ impl From<Automatic> for Sampling {
 fn continuous(a: &ExprArena, r: ExprId) -> bool {
     let mut values = a.dag().side_table(false);
     for n in a.dag().iter() {
-        let value = match (*n, &*n.kids()) {
+        let value = match (n.get(), &*n.kids()) {
             (ExprData::Op(OpKind::If), &[_, l, r]) => values[l] && values[r],
             (ExprData::Const(pixelflow_ir::Lit::Mask(_)), _) => false,
             (ExprData::Reduce(header), _) => !header.fold().combine_op().is_bitwise_domain(),
@@ -178,7 +178,6 @@ impl<'a> Plan<'a> {
     ) -> Result<(Kernel, Decisions), pixelflow_search::runtime::OptimizationError> {
         use super::manifold::DiscreteParam;
         use alloc::collections::BTreeMap;
-        use pixelflow_ir::KernelStore;
         use pixelflow_search::runtime::tiles::{Bake, repeated};
         assert!(!extent.contains(&0), "empty drawable");
         if varying.is_empty() || !field.root().names_a_kernel() {
@@ -208,10 +207,9 @@ impl<'a> Plan<'a> {
             Sampling::Fixed(_) => BTreeMap::new(),
         };
         let mut planes = BTreeMap::new();
-        let chosen = repeated(field.term(), extent, |key, a, args| {
-            let local = KernelStore::resolve(key)
-                .expect("unresolved application")
-                .linked();
+        let chosen = repeated(field.term(), extent, |callee, a, args| {
+            let key = callee.key();
+            let local = callee.kernel().linked();
             if varying.iter().any(|u| local.uniforms().contains(&u.decl()))
                 || local
                     .buffers()
@@ -969,7 +967,7 @@ mod tests {
     fn baking_keeps_calls_outside_the_static_frontier() {
         let clock = Uniform::new(1.).kernel();
         let moving = Kernel::x().sin().at(&clock, Kernel::y());
-        let ExprData::Apply(key) = *moving.root() else {
+        let ExprData::Apply(key) = moving.root().get() else {
             panic!("expected an application")
         };
         let sky = expensive(Kernel::x().add(&Kernel::y()));
@@ -981,7 +979,7 @@ mod tests {
             frame
                 .root()
                 .descendants()
-                .any(|n| matches!(*n, ExprData::Apply(k) if k == key))
+                .any(|n| matches!(n.get(), ExprData::Apply(k) if k == key))
         );
     }
 
