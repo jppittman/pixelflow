@@ -1,54 +1,35 @@
 //! Saturation-head scoring: the mask MLP + bilinear (mask, rule) scorer,
-//! and the graph-state tower that feeds it from a [`GraphAccumulator`].
+//! and the candidate-local tower that feeds it.
 //!
 //! Private implementation detail of the [`super::SaturationGuide`] contract.
 //! See the module doc on [`super`] for why this is inert today.
-//!
-//! `#![allow(dead_code)]`: see the same note in `accumulator.rs` — every
-//! method here is exercised only by this module's characterization tests
-//! until Phase 3 (docs/compiler/2026-07-07-guided-saturation-redesign.md) trains
-//! it and a real caller reaches through [`super::Guide`].
-#![allow(dead_code)]
 
-extern crate alloc;
-
-use alloc::vec::Vec;
-use libm::{log2f, logf, sqrtf};
+use libm::{logf, sqrtf};
 
 use super::CandidateSummary;
-use super::accumulator::{GRAPH_ACC_DIM, GraphAccumulator};
 
 /// The representational contrast between this head's bilinear scorer and
 /// [`super::linear::LinearCandidateGuide`]'s additively separable one,
 /// stated and pinned. Lives in a child module so it can reach this head's
 /// private weights (a hand-set matrix is what makes the claim readable) —
-/// and in its own file so a 1,400-line module does not grow a sixth test
-/// section.
+/// and in its own file so this module does not grow another test section.
 #[cfg(test)]
 mod representation;
 
 pub(crate) mod backward;
-use crate::nnue::factored::{
-    EMBED_DIM, HIDDEN_DIM, K, MLP_HIDDEN, OpEmbeddings, SCALAR_FEATURE_COUNT,
-};
+use crate::nnue::factored::{EMBED_DIM, HIDDEN_DIM, K, MLP_HIDDEN, OpEmbeddings};
 
-/// Mask MLP input dimension: graph_embed / candidate_embed directly
-/// (`EMBED_DIM`). `value_pred` was removed — it is a deterministic
-/// function of the embedding and adds zero information.
+/// Mask MLP input dimension: candidate_embed directly (`EMBED_DIM`).
+/// `value_pred` was removed — it is a deterministic function of the embedding
+/// and adds zero information.
 pub(crate) const MASK_INPUT_DIM: usize = EMBED_DIM;
 
-/// Graph backbone input: `GRAPH_ACC_DIM` + 4 scalars (edge_count, node_count,
-/// node_budget, epoch_budget).
-pub(crate) const GRAPH_INPUT_DIM: usize = GRAPH_ACC_DIM + SCALAR_FEATURE_COUNT;
-
 /// Candidate-local tower input (design doc §4): a bag-of-embeddings pooling
-/// of the match's one-hop neighborhood ops (`K` dims, same op-embedding space
-/// [`GraphAccumulator`]'s marginal sections use) plus one scalar —
-/// `budget_fraction` (see
-/// [`crate::egraph::candidate::CandidateFeatures::budget_fraction`]).
-/// Deliberately much smaller than [`GRAPH_INPUT_DIM`]: the candidate tower
-/// scores one match's own local structure, not the whole graph's aggregate
-/// shape (§4's locality argument).
+/// of the match's one-hop neighborhood ops (`K` dims) plus
+/// [`CANDIDATE_SCALAR_COUNT`] scalars (starting with `budget_fraction`, see
+/// [`crate::egraph::candidate::CandidateFeatures::budget_fraction`]). The
+/// candidate tower scores one match's own local structure (§4's locality
+/// argument).
 pub(crate) const CANDIDATE_INPUT_DIM: usize = K + CANDIDATE_SCALAR_COUNT;
 
 /// The candidate tower's scalar rows, past the `K` pooled-op-embedding rows.
@@ -82,10 +63,9 @@ pub(crate) const ROW_LOG_NEIGHBORHOOD: usize = K + 2;
 pub(crate) const ROW_LOG_EXPR_SIZE: usize = K + 3;
 
 /// The candidate tower's input vector: the match's one-hop neighborhood ops
-/// bag-of-embeddings pooled into the first `K` rows (`1/sqrt(n)` scaled, the
-/// same way [`GraphAccumulator`]'s marginal child section pools — see
-/// [`SaturationHead::forward_graph`]'s doc for the variance rationale),
-/// followed by [`CANDIDATE_SCALAR_COUNT`] scalar rows.
+/// bag-of-embeddings pooled into the first `K` rows (`1/sqrt(n)` scaled to
+/// prevent variance explosion from summing `n` embeddings), followed by
+/// [`CANDIDATE_SCALAR_COUNT`] scalar rows.
 ///
 /// One definition, called by both [`SaturationHead::forward_candidate`] and
 /// the backward pass (`scoring::backward`): a second copy is a second thing
@@ -157,7 +137,7 @@ fn ln_1p_count(n: usize) -> f32 {
 pub(crate) const RULE_CONCAT_DIM: usize = 4 * EMBED_DIM;
 
 /// The saturation head's own weights: mask MLP, bilinear interaction, rule
-/// projection, the graph-state tower that feeds them, and the trunk the
+/// projection, the candidate-local tower that feeds them, and the trunk the
 /// tower routes through.
 ///
 /// These weights are untrained noise until Phase 3 gives them a training
@@ -165,8 +145,7 @@ pub(crate) const RULE_CONCAT_DIM: usize = 4 * EMBED_DIM;
 /// tower; that head's shape is gone (deleted 2026-09-01; its denotation is
 /// kept, see docs/compiler/2026-09-01-schedule-cost-model-denotation.md), so
 /// the trunk is this head's own. The only thing still shared across the
-/// crate is [`crate::nnue::factored::OpEmbeddings`], which a
-/// [`GraphAccumulator`] is built with before it reaches this struct.
+/// crate is [`crate::nnue::factored::OpEmbeddings`].
 #[derive(Clone)]
 pub(crate) struct SaturationHead {
     /// Mask MLP layer 1 weights: embed (32) → hidden (16).
@@ -189,19 +168,6 @@ pub(crate) struct SaturationHead {
     /// Learned bias projection: per-rule bias via `dot(mask_bias_proj, rule_embed)`.
     mask_bias_proj: [f32; EMBED_DIM],
 
-    /// Graph backbone weights: [`GRAPH_INPUT_DIM`] x `HIDDEN_DIM`. Kept —
-    /// unused by [`super::SaturationGuide`] as of the v2 candidate-local
-    /// contract (see `super`'s module doc, "Contract revision") but still
-    /// live for `mask_score_all_rules_graph`, the segregated seam for a
-    /// future whole-graph Judge.
-    graph_w1: [[f32; HIDDEN_DIM]; GRAPH_INPUT_DIM],
-    /// Graph backbone biases.
-    graph_b1: [f32; HIDDEN_DIM],
-    /// Graph → embed projection weights: `HIDDEN_DIM` x `EMBED_DIM`.
-    graph_proj_w: [[f32; EMBED_DIM]; HIDDEN_DIM],
-    /// Graph → embed projection bias.
-    graph_proj_b: [f32; EMBED_DIM],
-
     /// Candidate-local tower weights (design doc §4, the v2 contract's actual
     /// scoring path): [`CANDIDATE_INPUT_DIM`] x `HIDDEN_DIM`.
     candidate_w1: [[f32; HIDDEN_DIM]; CANDIDATE_INPUT_DIM],
@@ -213,7 +179,7 @@ pub(crate) struct SaturationHead {
     candidate_proj_b: [f32; EMBED_DIM],
 
     /// Trunk weights: `HIDDEN_DIM` x `HIDDEN_DIM`, applied (with ReLU) to the
-    /// graph tower's hidden state before projection. Initialized
+    /// candidate tower's hidden state before projection. Initialized
     /// near-identity so it preserves tower signal until training pulls it
     /// away.
     trunk_w: [[f32; HIDDEN_DIM]; HIDDEN_DIM],
@@ -240,10 +206,6 @@ impl SaturationHead {
             rule_proj_b: [0.0; EMBED_DIM],
             interaction: [[0.0; EMBED_DIM]; EMBED_DIM],
             mask_bias_proj: [0.0; EMBED_DIM],
-            graph_w1: [[0.0; HIDDEN_DIM]; GRAPH_INPUT_DIM],
-            graph_b1: [0.0; HIDDEN_DIM],
-            graph_proj_w: [[0.0; EMBED_DIM]; HIDDEN_DIM],
-            graph_proj_b: [0.0; EMBED_DIM],
             candidate_w1: [[0.0; HIDDEN_DIM]; CANDIDATE_INPUT_DIM],
             candidate_b1: [0.0; HIDDEN_DIM],
             candidate_proj_w: [[0.0; EMBED_DIM]; HIDDEN_DIM],
@@ -254,7 +216,7 @@ impl SaturationHead {
     }
 
     /// Randomize all saturation-head weights (mask MLP, rule proj,
-    /// interaction, graph backbone, candidate tower, trunk). Does not touch the op
+    /// interaction, candidate tower, trunk). Does not touch the op
     /// embeddings — those live on
     /// [`OpEmbeddings`](crate::nnue::factored::OpEmbeddings) and have their
     /// own `randomize`.
@@ -270,7 +232,6 @@ impl SaturationHead {
         let scale_mask_input = sqrtf(2.0 / MASK_INPUT_DIM as f32);
         let scale_hidden = sqrtf(2.0 / MLP_HIDDEN as f32);
         let scale_concat = sqrtf(2.0 / RULE_CONCAT_DIM as f32);
-        let scale_graph = sqrtf(2.0 / GRAPH_INPUT_DIM as f32);
         let scale_candidate = sqrtf(2.0 / CANDIDATE_INPUT_DIM as f32);
         let scale_proj = sqrtf(2.0 / HIDDEN_DIM as f32);
 
@@ -301,22 +262,6 @@ impl SaturationHead {
 
         // Bias projection: neutral
         self.mask_bias_proj.fill(0.0);
-
-        // Graph backbone: GRAPH_INPUT_DIM → HIDDEN_DIM
-        for w in self.graph_w1.as_flattened_mut() {
-            *w = next_f32() * scale_graph;
-        }
-        for b in &mut self.graph_b1 {
-            *b = next_f32().abs() * 0.1;
-        }
-
-        // Graph projection: HIDDEN_DIM → EMBED_DIM
-        for w in self.graph_proj_w.as_flattened_mut() {
-            *w = next_f32() * scale_proj;
-        }
-        for b in &mut self.graph_proj_b {
-            *b = next_f32().abs() * 0.1;
-        }
 
         // Candidate tower: CANDIDATE_INPUT_DIM → HIDDEN_DIM
         for w in self.candidate_w1.as_flattened_mut() {
@@ -358,64 +303,7 @@ impl SaturationHead {
         out
     }
 
-    /// Graph state forward pass: `GraphAccumulator` → hidden (`HIDDEN_DIM`).
-    ///
-    /// Uses `1/sqrt(node_count)` scaling and log2 scalars, then routes
-    /// through the trunk.
-    #[inline]
-    pub(crate) fn forward_graph(&self, gacc: &GraphAccumulator) -> [f32; HIDDEN_DIM] {
-        let mut hidden = self.graph_b1;
-
-        // Scale factor: 1/sqrt(N) prevents variance explosion from summing N embeddings.
-        let scale = if gacc.node_count > 0 {
-            1.0 / sqrtf(gacc.node_count as f32)
-        } else {
-            1.0
-        };
-
-        // Process graph accumulator (128 dims: 4K sections)
-        for (i, &val) in gacc.values.iter().enumerate() {
-            let scaled_val = val * scale;
-            for (j, h) in hidden.iter_mut().enumerate() {
-                *h += scaled_val * self.graph_w1[i][j];
-            }
-        }
-
-        // Process scalar features (4 dims: edge_count, node_count, node_budget, epoch_budget).
-        // Use log2 to compress the range for large e-graphs.
-        let base = GRAPH_ACC_DIM;
-        let ec = log2f(1.0 + gacc.edge_count as f32);
-        let nc = log2f(1.0 + gacc.node_count as f32);
-        let nb = log2f(1.0 + gacc.node_budget as f32);
-        let eb = log2f(1.0 + gacc.epoch_budget as f32);
-        for (j, h) in hidden.iter_mut().enumerate() {
-            *h += ec * self.graph_w1[base][j];
-            *h += nc * self.graph_w1[base + 1][j];
-            *h += nb * self.graph_w1[base + 2][j];
-            *h += eb * self.graph_w1[base + 3][j];
-        }
-
-        // ReLU activation
-        for h in &mut hidden {
-            *h = h.max(0.0);
-        }
-
-        self.apply_trunk(&hidden)
-    }
-
-    /// Project graph hidden to graph embedding (`EMBED_DIM`).
-    #[inline]
-    pub(crate) fn compute_graph_embed(&self, hidden: &[f32; HIDDEN_DIM]) -> [f32; EMBED_DIM] {
-        let mut embed = self.graph_proj_b;
-        for (&h, row) in hidden.iter().zip(&self.graph_proj_w) {
-            for (e, &w) in embed.iter_mut().zip(row) {
-                *e += h * w;
-            }
-        }
-        embed
-    }
-
-    /// Compute mask features from an embedding (expr or graph) for bilinear scoring.
+    /// Compute mask features from a candidate embedding for bilinear scoring.
     ///
     /// MLP: `MASK_INPUT_DIM` → `MLP_HIDDEN` (ReLU) → `EMBED_DIM`.
     #[inline]
@@ -439,34 +327,13 @@ impl SaturationHead {
         out
     }
 
-    /// Score all rules using graph state (not expression state).
-    ///
-    /// `forward_graph → compute_graph_embed → compute_mask_features → bilinear_score`.
-    #[must_use]
-    pub(crate) fn mask_score_all_rules_graph(
-        &self,
-        gacc: &GraphAccumulator,
-        rule_embeds: &[[f32; EMBED_DIM]],
-    ) -> Vec<f32> {
-        let hidden = self.forward_graph(gacc);
-        let graph_embed = self.compute_graph_embed(&hidden);
-        let mask_features = self.compute_mask_features(&graph_embed);
-        rule_embeds
-            .iter()
-            .map(|re| self.bilinear_score(&mask_features, re))
-            .collect()
-    }
-
     /// Candidate-local forward pass (design doc §4 — this is the v2
-    /// [`super::SaturationGuide`] contract's actual scoring path,
-    /// [`Self::forward_graph`]'s replacement for that purpose): the match's
-    /// one-hop neighborhood ops, bag-of-embeddings pooled the same way
-    /// [`GraphAccumulator`]'s marginal child section pools (`1/sqrt(n)`
-    /// scaling — same rationale, see [`Self::forward_graph`]'s doc), plus the
-    /// scalar `budget_fraction`, then routed through the trunk.
+    /// [`super::SaturationGuide`] contract's actual scoring path): the match's
+    /// one-hop neighborhood ops, bag-of-embeddings pooled (`1/sqrt(n)` scaled
+    /// to prevent variance explosion from summing `n` embeddings), plus the
+    /// candidate scalar features, then routed through the trunk.
     ///
-    /// `embeddings` are the op embeddings the neighborhood is pooled in —
-    /// the same [`OpEmbeddings`] a [`GraphAccumulator`] is built with.
+    /// `embeddings` are the op embeddings the neighborhood is pooled in.
     #[inline]
     pub(crate) fn forward_candidate(
         &self,
@@ -486,8 +353,7 @@ impl SaturationHead {
         self.apply_trunk(&hidden)
     }
 
-    /// Project candidate hidden to candidate embedding (`EMBED_DIM`). Same
-    /// structure as [`Self::compute_graph_embed`] with this tower's own
+    /// Project candidate hidden to candidate embedding (`EMBED_DIM`) via
     /// `candidate_proj_w`/`candidate_proj_b`.
     #[inline]
     pub(crate) fn compute_candidate_embed(&self, hidden: &[f32; HIDDEN_DIM]) -> [f32; EMBED_DIM] {
@@ -524,6 +390,7 @@ impl SaturationHead {
     /// / `z_rhs` from arena templates was the extraction head's expression
     /// tower and left with it; the candidate-context design supplies side
     /// embeddings from its own tower.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn encode_rule(
         &self,
@@ -536,7 +403,7 @@ impl SaturationHead {
     /// Project an already-built rule concatenation (see [`rule_concat`]) to
     /// an `EMBED_DIM` rule embedding.
     ///
-    /// Split out of [`Self::encode_rule`] because training needs the
+    /// Split out of `encode_rule` because training needs the
     /// concatenation itself — it is the input the `rule_proj` gradient is
     /// taken against — and recomputing it in the backward pass from the two
     /// side embeddings would be a second definition of the layout, i.e. a
@@ -654,28 +521,6 @@ mod tests {
     }
 
     #[test]
-    fn forward_graph_should_produce_finite_hidden_embed_and_scores() {
-        let emb = OpEmbeddings::new_random(42);
-        let mut head = SaturationHead::new();
-        head.randomize(7);
-
-        let mut gacc = GraphAccumulator::new();
-        gacc.add_edge(&emb, OpKind::Add, OpKind::Mul);
-        gacc.node_count = 2;
-        gacc.edge_count = 1;
-
-        let hidden = head.forward_graph(&gacc);
-        assert!(hidden.iter().all(|v| v.is_finite()));
-
-        let embed = head.compute_graph_embed(&hidden);
-        assert!(embed.iter().all(|v| v.is_finite()));
-
-        let scores = head.mask_score_all_rules_graph(&gacc, &[[0.5f32; EMBED_DIM]]);
-        assert_eq!(scores.len(), 1);
-        assert!(scores[0].is_finite());
-    }
-
-    #[test]
     fn encode_rule_should_be_deterministic_and_order_sensitive() {
         let mut head = SaturationHead::new();
         head.randomize(3);
@@ -716,19 +561,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn graph_input_dim_should_equal_graph_acc_dim_plus_the_scalar_feature_count() {
-        // GRAPH_ACC_DIM (128) + SCALAR_FEATURE_COUNT (4) = 132. Written as a
-        // literal (rather than re-deriving via `+`) so a `+` -> `*` mutation
-        // on the const declaration (128 * 4 = 512) is unambiguously wrong.
-        assert_eq!(GRAPH_INPUT_DIM, 132);
-        assert_eq!(GRAPH_ACC_DIM, 128);
-        assert_eq!(SCALAR_FEATURE_COUNT, 4);
-    }
-
     /// A zero head whose trunk is the identity (zero bias, identity weight
     /// matrix). `apply_trunk` then returns its input unchanged for any
-    /// non-negative vector, letting `forward_graph` tests assert an exact
+    /// non-negative vector, letting `forward_candidate` tests assert an exact
     /// pre-trunk hidden value without also having to hand-verify the trunk.
     fn identity_trunk_head() -> SaturationHead {
         let mut head = SaturationHead::new();
@@ -736,126 +571,6 @@ mod tests {
             row[i] = 1.0;
         }
         head
-    }
-
-    #[test]
-    fn forward_graph_should_index_the_weight_matrix_by_both_lane_and_hidden_column() {
-        // The hand-computed test below fills every accumulator lane and every
-        // weight row uniformly, which pins the arithmetic but not the
-        // indexing: with `values` all 2.0 and every row `[3.0; HIDDEN_DIM]`,
-        // reading `graph_w1[0][j]` or `graph_w1[i][0]` instead of
-        // `graph_w1[i][j]` produces the same answer. This one is sparse
-        // instead, so exactly one (lane, column) pair is live.
-        //
-        // Neither index is zero, so both substitutions read a zero and
-        // collapse the output.
-        const LANE: usize = 7;
-        const COLUMN: usize = 5;
-
-        let mut head = identity_trunk_head();
-        head.graph_w1[LANE][COLUMN] = 3.0;
-
-        let mut gacc = GraphAccumulator::new();
-        gacc.values[LANE] = 2.0;
-        gacc.node_count = 1; // scale = 1/sqrt(1) = 1
-
-        // Every scalar-feature row is left at zero, so `log2(1 + node_count)`
-        // being nonzero here contributes nothing either way.
-        let hidden = head.forward_graph(&gacc);
-
-        for (j, &h) in hidden.iter().enumerate() {
-            let want = if j == COLUMN { 6.0 } else { 0.0 };
-            assert!(
-                (h - want).abs() < 1e-6,
-                "hidden[{j}]: got {h}, expected {want}"
-            );
-        }
-    }
-
-    #[test]
-    fn forward_graph_should_match_a_hand_computed_value_when_node_count_is_positive() {
-        let mut head = identity_trunk_head();
-        head.graph_b1 = [10.0; HIDDEN_DIM];
-        head.graph_w1[..GRAPH_ACC_DIM].fill([3.0; HIDDEN_DIM]);
-        head.graph_w1[GRAPH_ACC_DIM] = [100.0; HIDDEN_DIM]; // edge_count row
-        head.graph_w1[GRAPH_ACC_DIM + 1] = [200.0; HIDDEN_DIM]; // node_count row
-        head.graph_w1[GRAPH_ACC_DIM + 2] = [300.0; HIDDEN_DIM]; // node_budget row
-        head.graph_w1[GRAPH_ACC_DIM + 3] = [400.0; HIDDEN_DIM]; // epoch_budget row
-
-        let mut gacc = GraphAccumulator::new();
-        gacc.values = [2.0; GRAPH_ACC_DIM];
-        gacc.node_count = 4; // sqrtf(4) = 2 -> scale = 0.5
-        gacc.edge_count = 2;
-        gacc.node_budget = 5;
-        gacc.epoch_budget = 6;
-
-        let hidden = head.forward_graph(&gacc);
-
-        let scale = 1.0 / sqrtf(4.0f32);
-        let main_sum = GRAPH_ACC_DIM as f32 * (2.0 * scale) * 3.0;
-        let ec = log2f(1.0 + 2.0f32);
-        let nc = log2f(1.0 + 4.0f32);
-        let nb = log2f(1.0 + 5.0f32);
-        let eb = log2f(1.0 + 6.0f32);
-        let expected = 10.0 + main_sum + ec * 100.0 + nc * 200.0 + nb * 300.0 + eb * 400.0;
-        assert!(
-            expected > 0.0,
-            "fixture must stay in the ReLU's positive branch"
-        );
-
-        for (j, &h) in hidden.iter().enumerate() {
-            assert!(
-                (h - expected).abs() < 1e-2,
-                "hidden[{j}]: got {h}, expected {expected}"
-            );
-        }
-    }
-
-    #[test]
-    fn forward_graph_should_use_a_scale_of_one_when_node_count_is_zero() {
-        let mut head = identity_trunk_head();
-        head.graph_b1 = [5.0; HIDDEN_DIM];
-        head.graph_w1[0] = [1.0; HIDDEN_DIM];
-
-        // One populated lane, so the output depends on the scale's *value* and
-        // not merely on its finiteness: an all-zero accumulator multiplies
-        // every candidate scale by 0.0 and lands on the bias either way, which
-        // would leave 0.0, 1.0 and 2.0 indistinguishable here.
-        let mut gacc = GraphAccumulator::new();
-        gacc.values[0] = 8.0;
-
-        // node_count stays 0, so `node_count > 0` is false and the scale is
-        // 1.0. Every scalar feature is log2(1 + 0) = 0 and contributes nothing.
-        // A `>` -> `>=`/`==` mutation takes the other branch and computes
-        // `1.0 / sqrtf(0.0)` = inf, sending the lane to inf rather than 13.0.
-        let expected = 5.0 + 8.0 * 1.0;
-
-        let hidden = head.forward_graph(&gacc);
-        for (j, &h) in hidden.iter().enumerate() {
-            assert!(
-                (h - expected).abs() < 1e-6,
-                "hidden[{j}]: got {h}, expected {expected}"
-            );
-        }
-    }
-
-    #[test]
-    fn compute_graph_embed_should_match_a_hand_computed_value_for_constant_inputs() {
-        let mut head = SaturationHead::new();
-        head.graph_proj_b = [1.0; EMBED_DIM];
-        head.graph_proj_w = [[4.0; EMBED_DIM]; HIDDEN_DIM];
-        let hidden = [2.0f32; HIDDEN_DIM];
-
-        let embed = head.compute_graph_embed(&hidden);
-
-        // expected[k] = b[k] + sum_j hidden[j] * w[j][k] = 1.0 + 64 * (2.0 * 4.0)
-        let expected = 1.0 + HIDDEN_DIM as f32 * (2.0 * 4.0);
-        for (k, &e) in embed.iter().enumerate() {
-            assert!(
-                (e - expected).abs() < 1e-2,
-                "embed[{k}]: got {e}, expected {expected}"
-            );
-        }
     }
 
     #[test]
@@ -1022,7 +737,6 @@ mod tests {
         let scale_mask_input = sqrtf(2.0 / MASK_INPUT_DIM as f32);
         let scale_hidden = sqrtf(2.0 / MLP_HIDDEN as f32);
         let scale_concat = sqrtf(2.0 / RULE_CONCAT_DIM as f32);
-        let scale_graph = sqrtf(2.0 / GRAPH_INPUT_DIM as f32);
         let scale_candidate = sqrtf(2.0 / CANDIDATE_INPUT_DIM as f32);
         let scale_proj = sqrtf(2.0 / HIDDEN_DIM as f32);
 
@@ -1053,23 +767,6 @@ mod tests {
             }
         }
         // mask_bias_proj: literal 0.0, no RNG consumed.
-
-        let mut exp_graph_w1 = [[0.0f32; HIDDEN_DIM]; GRAPH_INPUT_DIM];
-        for w in exp_graph_w1.iter_mut().flatten() {
-            *w = next_f32() * scale_graph;
-        }
-        let mut exp_graph_b1 = [0.0f32; HIDDEN_DIM];
-        for b in &mut exp_graph_b1 {
-            *b = next_f32().abs() * 0.1;
-        }
-        let mut exp_graph_proj_w = [[0.0f32; EMBED_DIM]; HIDDEN_DIM];
-        for w in exp_graph_proj_w.iter_mut().flatten() {
-            *w = next_f32() * scale_proj;
-        }
-        let mut exp_graph_proj_b = [0.0f32; EMBED_DIM];
-        for b in &mut exp_graph_proj_b {
-            *b = next_f32().abs() * 0.1;
-        }
 
         let mut exp_candidate_w1 = [[0.0f32; HIDDEN_DIM]; CANDIDATE_INPUT_DIM];
         for w in exp_candidate_w1.iter_mut().flatten() {
@@ -1102,10 +799,6 @@ mod tests {
         assert_vector_close("rule_proj_b", &head.rule_proj_b, &[0.0; EMBED_DIM]);
         assert_matrix_close("interaction", &head.interaction, &exp_interaction);
         assert_vector_close("mask_bias_proj", &head.mask_bias_proj, &[0.0; EMBED_DIM]);
-        assert_matrix_close("graph_w1", &head.graph_w1, &exp_graph_w1);
-        assert_vector_close("graph_b1", &head.graph_b1, &exp_graph_b1);
-        assert_matrix_close("graph_proj_w", &head.graph_proj_w, &exp_graph_proj_w);
-        assert_vector_close("graph_proj_b", &head.graph_proj_b, &exp_graph_proj_b);
         assert_matrix_close("candidate_w1", &head.candidate_w1, &exp_candidate_w1);
         assert_vector_close("candidate_b1", &head.candidate_b1, &exp_candidate_b1);
         assert_matrix_close(
@@ -1151,27 +844,6 @@ mod tests {
     // test below makes exactly one (index, index) pair live, with no index
     // equal to zero, so a substituted index reads a zero and collapses the
     // result.
-
-    #[test]
-    fn compute_graph_embed_should_index_the_projection_by_both_hidden_lane_and_column() {
-        const LANE: usize = 3;
-        const COLUMN: usize = 5;
-
-        let mut head = SaturationHead::new();
-        head.graph_proj_w[LANE][COLUMN] = 3.0;
-        let mut hidden = [0.0f32; HIDDEN_DIM];
-        hidden[LANE] = 2.0;
-
-        let embed = head.compute_graph_embed(&hidden);
-
-        for (k, &v) in embed.iter().enumerate() {
-            let want = if k == COLUMN { 6.0 } else { 0.0 };
-            assert!(
-                (v - want).abs() < 1e-6,
-                "embed[{k}]: got {v}, expected {want}"
-            );
-        }
-    }
 
     #[test]
     fn compute_mask_features_should_index_both_mlp_layers_by_lane_and_column() {
@@ -1228,30 +900,6 @@ mod tests {
     }
 
     #[test]
-    fn forward_graph_should_clamp_a_negative_preactivation_before_the_trunk() {
-        // `apply_trunk` ends in its own ReLU, so an identity trunk cannot
-        // separate the two stages — a negative lane is clamped either way.
-        // A negating trunk can: clamped-then-negated stays 0, while
-        // negated-without-clamping becomes positive and survives the trunk's
-        // own ReLU.
-        let mut head = SaturationHead::new();
-        for (i, row) in head.trunk_w.iter_mut().enumerate() {
-            row[i] = -1.0;
-        }
-        head.graph_b1 = [-1.0; HIDDEN_DIM];
-
-        let hidden = head.forward_graph(&GraphAccumulator::new());
-
-        for (j, &h) in hidden.iter().enumerate() {
-            assert!(
-                h.abs() < 1e-6,
-                "hidden[{j}]: got {h}, expected 0.0 — a -1.0 preactivation must be \
-                 clamped by the tower's ReLU before the negating trunk sees it"
-            );
-        }
-    }
-
-    #[test]
     fn encode_rule_should_start_the_projection_from_the_rule_bias() {
         // Every selector fixture above leaves `rule_proj_b` at zero, and
         // `randomize` deliberately zeroes it too, so replacing
@@ -1276,41 +924,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn mask_score_all_rules_graph_should_compose_the_graph_tower_projection_and_scorer() {
-        // `Guide::score_candidates` routes through this path; pin the exact
-        // composition so a rewiring of any stage cannot go unnoticed behind a
-        // length-and-finiteness check.
-        let mut head = SaturationHead::new();
-        head.randomize(7);
-
-        let mut gacc = GraphAccumulator::new();
-        let emb = OpEmbeddings::new_random(3);
-        gacc.add_edge(&emb, OpKind::Add, OpKind::Mul);
-        gacc.add_edge(&emb, OpKind::Sub, OpKind::Div);
-        gacc.node_count = 3;
-        gacc.edge_count = 2;
-
-        let (z_lhs, z_rhs) = sample_rule_embeddings();
-        let rule = head.encode_rule(&z_lhs, &z_rhs);
-        let rules = [rule];
-
-        let got = head.mask_score_all_rules_graph(&gacc, &rules);
-
-        let hidden = head.forward_graph(&gacc);
-        let graph_embed = head.compute_graph_embed(&hidden);
-        let mask_features = head.compute_mask_features(&graph_embed);
-        let want = head.bilinear_score(&mask_features, &rules[0]);
-
-        assert_eq!(got.len(), 1);
-        assert!(
-            (got[0] - want).abs() < 1e-3,
-            "graph scoring must be forward_graph -> compute_graph_embed -> \
-             compute_mask_features -> bilinear_score; got {}, want {want}",
-            got[0]
-        );
-    }
-
     // ========================================================================
     // Candidate-local tower (design doc §4, v2 SaturationGuide contract)
     // ========================================================================
@@ -1327,8 +940,7 @@ mod tests {
 
     #[test]
     fn forward_candidate_should_use_a_scale_of_one_when_the_neighborhood_is_empty() {
-        // Mirrors `forward_graph_should_use_a_scale_of_one_when_node_count_is_zero`:
-        // an empty neighborhood must not divide by `sqrtf(0)` (= inf/NaN). With
+        // An empty neighborhood must not divide by `sqrtf(0)` (= inf/NaN). With
         // no ops to sum, only the budget_fraction row and bias contribute.
         let emb = OpEmbeddings::new();
         let mut head = identity_trunk_head();
@@ -1348,8 +960,7 @@ mod tests {
 
     #[test]
     fn forward_candidate_should_index_the_op_weight_matrix_by_both_lane_and_column() {
-        // Sparse fixture (see the analogous `forward_graph` index-pinning
-        // test): exactly one (K-lane, hidden-column) pair is live, with
+        // Sparse fixture: exactly one (K-lane, hidden-column) pair is live, with
         // neither index zero, so a `candidate_w1[0][j]`/`candidate_w1[i][0]`
         // substitution collapses to zero instead of coincidentally matching.
         const LANE: usize = 5;
