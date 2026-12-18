@@ -111,7 +111,7 @@ impl Compute {
         }
         if extent
             .iter()
-            .any(|&n| u64::from(n) > pixelflow_ir::Fold::EXACT_BOUND)
+            .any(|&n| u64::from(n - 1) > pixelflow_ir::Fold::EXACT_BOUND)
         {
             return Err("WebGPU lattice coordinates must be exact in f32".into());
         }

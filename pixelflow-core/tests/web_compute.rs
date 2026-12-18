@@ -76,7 +76,16 @@ fn first_unused_slot_cannot_be_replaced_by_a_different_parameter() {
 
 #[test]
 fn dispatch_padding_and_large_rows_preserve_the_domain() {
-    for n in [1, 63, 64, 65, 65535 * 64, 65535 * 64 + 1, 1 << 24] {
+    for n in [
+        1,
+        63,
+        64,
+        65,
+        65535 * 64,
+        65535 * 64 + 1,
+        1 << 24,
+        (1 << 24) + 1,
+    ] {
         let graph = Lattice::index(n).on(WebGpu).compute(&K::x(), &[]).unwrap();
         let [x, y] = graph.dispatches[0].field.groups;
         assert!(x <= 65535 && y <= 65535);
