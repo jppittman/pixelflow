@@ -1,0 +1,85 @@
+//! Compare the compiled lattice against independent finite-domain oracles.
+use pixelflow_core::{Kernel as K, Lattice};
+use pixelflow_ir::{LatticeShape, Monoid, OpKind};
+use pixelflow_search::runtime::optimize_runtime;
+fn eq(a: &K, b: &K) -> K {
+    a.le(b).and(&a.ge(b))
+}
+fn check(k: K, count: usize, oracle: impl Fn(f32) -> f32) {
+    let values = Lattice::index(count).bake(&k);
+    for (x, &v) in values.buffer().iter().enumerate() {
+        assert_eq!(v, oracle(x as f32), "at {x}");
+    }
+}
+#[test]
+fn unique_index_respects_bounds_fractional_queries_and_identities() {
+    let q = K::x().mul(&K::constant(0.5)).sub(&K::constant(2.));
+    for (m, id) in [
+        (Monoid::SUM, 0.),
+        (Monoid::PRODUCT, 1.),
+        (Monoid::MIN, f32::INFINITY),
+        (Monoid::MAX, f32::NEG_INFINITY),
+    ] {
+        let k = K::over(m, 3..67, |i| {
+            eq(&q, i).select(&i.add(&K::constant(2.)), &K::constant(id))
+        });
+        check(k, 145, |x| {
+            let t = x * 0.5 - 2.;
+            if t.fract() == 0. && (3.0..67.).contains(&t) {
+                t + 2.
+            } else {
+                id
+            }
+        });
+    }
+}
+#[test]
+fn translated_index_with_distinct_ranges_and_both_binders() {
+    let q = K::x().mul(&K::constant(0.5)).sub(&K::constant(1.));
+    let k = K::over(Monoid::SUM, 2..35, |i| {
+        K::over(Monoid::SUM, 5..69, |j| {
+            eq(&j.add(i), &q).select(&j.sub(i), &K::constant(0.))
+        })
+    })
+    .linked();
+    let optimized = optimize_runtime(k.term(), LatticeShape::new([213, 1])).unwrap();
+    assert!(
+        optimized
+            .0
+            .dag()
+            .iter()
+            .filter(|n| n.kind() == OpKind::Reduce)
+            .count()
+            < 2,
+        "expected extraction to eliminate the inner dimension"
+    );
+    check(k, 213, |x| {
+        let mut s = 0.;
+        for i in 2..35 {
+            for j in 5..69 {
+                if (i + j) as f32 == x * 0.5 - 1. {
+                    s += (j - i) as f32;
+                }
+            }
+        }
+        s
+    });
+}
+#[test]
+fn multiple_preimages_and_nonidentity_terms_are_preserved() {
+    let q = K::x();
+    let two = K::constant(2.);
+    check(
+        K::sum_over(35, |i| eq(&q, &i.max(&two)).select(&two, &K::constant(0.))),
+        40,
+        |x| 2. * (0..35).filter(|i| (*i).max(2) as f32 == x).count() as f32,
+    );
+    check(K::sum_over(35, |i| eq(i, &q).select(i, &two)), 40, |x| {
+        (0..35).map(|i| if i as f32 == x { x } else { 2. }).sum()
+    });
+    check(
+        K::sum_over(35, |i| eq(i, &q.min(i)).select(&two, &K::constant(0.))),
+        40,
+        |x| 2. * (0..35).filter(|&i| i as f32 <= x).count() as f32,
+    );
+}

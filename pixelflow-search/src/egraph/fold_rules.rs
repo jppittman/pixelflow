@@ -81,6 +81,7 @@
 //! through a cycle does not terminate. The walk detects re-entry and declines
 //! the whole rewrite, which is always sound.
 
+mod fiber;
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
@@ -802,8 +803,9 @@ fn distributor(monoid: Monoid) -> Option<OpKind> {
 /// [`KnownRange::halve`](pixelflow_ir::KnownRange::halve) declines on
 /// outright), [`EmptyFold`] to close out, [`FactorFold`] to move an
 /// invariant factor out of the body, and [`KnownBound`] to make a range known
-/// when the graph discovers a bound's constant (L8). Inert for a kernel with
-/// no folds in it.
+/// when the graph discovers a bound's constant (L8). The unique-fiber rule
+/// pulls a masked body back to its sole possible contributing index.
+/// Inert for a kernel with no folds in it.
 #[must_use]
 pub fn fold_rules() -> Vec<Box<dyn Rewrite>> {
     alloc::vec![
@@ -812,6 +814,7 @@ pub fn fold_rules() -> Vec<Box<dyn Rewrite>> {
         Box::new(EmptyFold),
         Box::new(FactorFold),
         Box::new(KnownBound),
+        Box::new(fiber::UniqueFiber),
     ]
 }
 
@@ -1275,6 +1278,28 @@ mod tests {
         let node = ENode::reduce(fold, Bound::Lit(range.start), Bound::Lit(range.end), body);
         let class = eg.add(node);
         Factorable { eg, class, node }
+    }
+
+    #[test]
+    fn unique_fiber_needs_exact_sums_and_unit_inner_stride() {
+        // i in [0, outer_end), j in [0, 4). The greatest sum is outer_end + 2.
+        let eligible = |outer_end, stride| {
+            let Factorable { eg, class, node } =
+                folded(fold_rules(), over(Monoid::SUM, 0..outer_end), |g, i| {
+                    let inner = Fold::strided(Monoid::SUM, binder(1), stride);
+                    let j = g.add(ENode::Var(inner.binder().var()));
+                    let x = g.add(ENode::Var(0));
+                    let sum = g.add(ENode::apply(OpKind::Add, &[i, j]));
+                    let guard = g.add(ENode::apply(OpKind::Eq, &[sum, x]));
+                    let zero = g.add(ENode::constant(0.));
+                    let term = g.add(ENode::apply(OpKind::If, &[guard, j, zero]));
+                    g.add(ENode::reduce(inner, Bound::Lit(0), Bound::Lit(4), term))
+                });
+            fiber::UniqueFiber.apply(&eg, class, &node).is_some()
+        };
+        assert!(eligible(Fold::EXACT_BOUND - 2, 1));
+        assert!(!eligible(Fold::EXACT_BOUND - 1, 1));
+        assert!(!eligible(8, 2));
     }
 
     fn factor_only() -> Vec<Box<dyn Rewrite>> {
@@ -2710,13 +2735,13 @@ mod tests {
         }
     }
 
-    /// `KnownBound` is appended last, so every rule before it keeps its
+    /// `UniqueFiber` is appended last, so every rule before it keeps its
     /// position in the runtime set, and with it the `RuleIdx` a recorded
     /// application names.
     #[test]
-    fn known_bound_is_the_last_fold_rule() {
+    fn unique_fiber_is_the_last_fold_rule() {
         let rules = fold_rules();
-        assert_eq!(rules.last().expect("fold rules").name(), "known-bound");
+        assert_eq!(rules.last().expect("fold rules").name(), "unique-fiber");
 
         let mut before = crate::egraph::all_rules();
         before.extend([
@@ -2724,6 +2749,7 @@ mod tests {
             Box::new(PeelFold),
             Box::new(EmptyFold),
             Box::new(FactorFold),
+            Box::new(KnownBound),
         ]);
         let before = RuleSet::new(before);
         let runtime = RuleSet::runtime();
@@ -2731,7 +2757,7 @@ mod tests {
         assert_eq!(&runtime.ids()[..before.len()], before.ids());
         assert_eq!(
             runtime.id_of(before.len()),
-            Some(crate::egraph::RuleId::of(&KnownBound))
+            Some(crate::egraph::RuleId::of(&fiber::UniqueFiber))
         );
     }
 }
