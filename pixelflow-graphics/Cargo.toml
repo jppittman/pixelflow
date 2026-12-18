@@ -33,6 +33,9 @@ pixelflow-ir = { path = "../pixelflow-ir" }
 # Optional FreeType for benchmarking comparisons
 freetype-rs = { version = "0.32", optional = true }
 
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+pixelflow-codegen = { path = "../pixelflow-codegen" }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

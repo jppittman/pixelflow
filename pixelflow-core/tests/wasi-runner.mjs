@@ -2,7 +2,7 @@
 // CARGO_TARGET_WASM32_WASIP1_THREADS_RUNNER="node $PWD/pixelflow-core/tests/wasi-runner.mjs" cargo test --release -p pixelflow-core --target wasm32-wasip1-threads --test periodic
 import {readFile} from "node:fs/promises";
 import {WASI} from "node:wasi";
-import {reactorImports} from "../../actor-scheduler-web/wasi.js";
+import {reactorImports} from "../../pixelflow-runtime/src/platform/web/wasi.js";
 
 const [path, ...args] = process.argv.slice(2);
 // A standalone example accepts its own arguments after the separator.

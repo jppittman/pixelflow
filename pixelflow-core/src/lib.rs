@@ -82,7 +82,6 @@ pub use kernel_fn::KernelFn;
 
 /// Lattice: representable functor for kernel evaluation.
 pub mod lattice;
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64", target_os = "wasi"))]
 pub mod raster;
 
 // ============================================================================

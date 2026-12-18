@@ -8,7 +8,7 @@ only exports the one the cfg selects.
 
 ## Owns
 - The macOS display alias selected by `use_cocoa_display`. Linux and
-  [threaded WASI](../../platform/web.rs) select their ops in `platform/mod.rs`.
+  [threaded WASI](../../platform/web/mod.rs) select their ops in `platform/mod.rs`.
 
 ## Never
 - No Cocoa, X11 or JS call here: `metal.rs` and `mod.rs` name no `objc`, `x11` or

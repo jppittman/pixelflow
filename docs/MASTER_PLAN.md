@@ -214,13 +214,13 @@ three experiments that can be evaluated independently.
    setup for fresh and repeated shader sources. The benchmark measures
    neither presented frame rate nor energy consumption.
 
-The [browser scheduler adapter](../actor-scheduler-web/intent.md) drives the
-main actor from browser callbacks. Its [shared-memory probe](../actor-scheduler-web/examples/shared/mod.rs)
-launches the same `troupe!` topology machinery as native applications. Two
-dedicated workers exchange owned Rust buffers with each other and the main
-actor through SPSC mailboxes. The [browser host](../pixelflow-runtime/web/README.md) links a scene and optional audio windows through the [exporter](../pixelflow-runtime/src/platform/export.rs).
-The [WASI driver](../pixelflow-runtime/src/platform/web.rs) runs Foldlight through the same EngineTroupe, simulation, draw transducer,
-window keeper and coordinator. Native and WASI use the same [persistent raster transducers](../pixelflow-core/src/raster/mod.rs)
+The [WASI driver](../pixelflow-runtime/src/platform/web/mod.rs) drives the main
+actor from browser callbacks (`WebWaker`) and launches the same `troupe!`
+topology machinery as native applications (`WebWorkers`). The
+[browser host](../pixelflow-runtime/src/platform/web/README.md) runs scenes compiled through
+`Lattice<Cpu>` or `Lattice<WebGpu>` and optional audio windows, running Foldlight
+through the same EngineTroupe, simulation, draw transducer, window keeper and
+coordinator. Native and WASI use the same [persistent raster transducers](../pixelflow-core/src/raster/mod.rs)
 to claim bands and populate PlaneCache tiles on demand. Single-row packed frames claim contiguous spans of 1024 words, preserving global X and excluding padding. WebGPU captures
 complete tables from that cache for its first upload. The browser principal submits WebGPU commands. Both platforms skip
 unchanged scene bindings. An AudioWorklet pulls the shared Rust mixer at

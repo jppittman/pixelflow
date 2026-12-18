@@ -13,7 +13,7 @@
 
 ## Contract
 - `cpu.rs` keeps native and WASI compilation and collapse together.
-- `metal.rs` owns Metal compilation. Every target respects the requested extent.
+- `metal.rs` owns Metal compilation. `webgpu.rs` owns browser WebGPU compilation. Every target respects the requested extent.
 - `ProductBackend` in `../quotient.rs` assigns prices and prepares an ordered
   set of fields. Layout and per-pull argument resolution stay shared.
 

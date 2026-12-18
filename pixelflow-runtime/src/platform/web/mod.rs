@@ -9,33 +9,88 @@ use crate::{
     input::KeySymbol,
     vsync_actor::Refresh,
 };
-use actor_scheduler::{ActorStatus, HandlerError, HandlerResult, SystemStatus};
-use actor_scheduler_web::{WebWaker, WebWorkers};
-use pixelflow_core::lattice::manifold::image::Drawing;
+use actor_scheduler::{
+    Actor, ActorScheduler, ActorStatus, HandlerError, HandlerResult, SystemStatus, WakeHandler,
+    WorkerSpawner,
+};
 use pixelflow_graphics::Pixel;
 use pixelflow_graphics::render::raster::Rasterizers;
-use pixelflow_graphics::render::scene::{Backend, RenderTarget, Scene};
+use pixelflow_graphics::render::scene::{RenderTarget, Scene};
 use std::{
     cell::RefCell,
     ops::{Deref, DerefMut},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
+
+#[link(wasm_import_module = "scheduler")]
+unsafe extern "C" {
+    // No pointers cross the boundary. The host only queues a future task.
+    safe fn request_callback(destination: u32);
+}
+
+/// The receiving event loop's address, preserved when a sender runs in
+/// another worker. JavaScript owns the ports in each execution context.
+pub struct WebWaker {
+    destination: u32,
+    pending: AtomicBool,
+}
+
+impl WakeHandler for WebWaker {
+    fn wake(&self) {
+        if !self.pending.swap(true, Ordering::AcqRel) {
+            request_callback(self.destination);
+        }
+    }
+}
+
+impl WebWaker {
+    /// Construct one shared notification token per receiving scheduler.
+    #[must_use]
+    pub const fn new(destination: u32) -> Self {
+        Self {
+            destination,
+            pending: AtomicBool::new(false),
+        }
+    }
+
+    /// Consume this scheduler's notification before draining its mailboxes.
+    /// Return false when the browser should release the callback.
+    #[must_use]
+    pub fn dispatch<D, C, M>(
+        &self,
+        scheduler: &mut ActorScheduler<D, C, M>,
+        actor: &mut impl Actor<D, C, M>,
+    ) -> bool {
+        // A producer either published before this exchange and the drain sees
+        // its work, or it observes a free token and queues another callback.
+        self.pending.swap(false, Ordering::AcqRel);
+        scheduler.dispatch(actor).is_continue()
+    }
+}
+
+/// Launch a troupe's non-main actors through the browser's WASI thread host.
+/// JavaScript observes each worker exit after `wasi_thread_start` returns.
+pub struct WebWorkers;
+
+impl WorkerSpawner for WebWorkers {
+    fn spawn(&self, worker: impl FnOnce() + Send + 'static) {
+        // Joining on the browser main thread would prevent callback dispatch.
+        drop(
+            std::thread::Builder::new()
+                .spawn(worker)
+                .expect("cannot start troupe worker"),
+        );
+    }
+}
 
 #[link(wasm_import_module = "display")]
 unsafe extern "C" {
     safe fn ready();
-    safe fn present(
-        pixels: *const PlatformPixel,
-        args: *const f32,
-        count: usize,
-        gpu: bool,
-        tables: *const u8,
-        length: usize,
-        resident: usize,
-        used: usize,
-        total: usize,
-    );
+    safe fn present(pixels: *const PlatformPixel, gpu: bool);
 }
 thread_local! {
     static WAKER:Arc<WebWaker>=Arc::new(WebWaker::new(0));
@@ -50,13 +105,11 @@ pub(crate) fn waker() -> Arc<WebWaker> {
 
 struct Program {
     extent: [u32; 2],
-    image: &'static [u8],
-    arguments: usize,
     threads: usize,
 }
 
 /// Link the program before the platform grants its first frame.
-fn link(extent: [u32; 2], image: &'static [u8], arguments: usize, threads: usize) {
+pub(crate) fn link(extent: [u32; 2], threads: usize) {
     assert!(
         extent[0]
             .checked_mul(extent[1])
@@ -66,13 +119,7 @@ fn link(extent: [u32; 2], image: &'static [u8], arguments: usize, threads: usize
     assert!(threads > 0 && threads <= extent[1] as usize);
     PROGRAM.with_borrow_mut(|p| {
         assert!(
-            p.replace(Program {
-                extent,
-                image,
-                arguments,
-                threads
-            })
-            .is_none(),
+            p.replace(Program { extent, threads }).is_none(),
             "duplicate browser program"
         )
     });
@@ -118,14 +165,10 @@ pub fn dispatch(
 /// Storage and raster endpoints travel together with the unique window loan.
 pub struct PlatformMemory {
     pixels: Vec<PlatformPixel>,
+    surface: pixelflow_codegen::webgpu::Surface,
     extent: [u32; 2],
-    image: &'static [u8],
-    drawing: Option<Box<Drawing>>,
-    tables: Option<Vec<f32>>,
-    stats: [usize; 3],
     raster: Rasterizers,
-    args: Box<[f32]>,
-    backend: Backend,
+    gpu: bool,
 }
 impl std::fmt::Debug for PlatformMemory {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -150,76 +193,80 @@ impl PlatformMemory {
     fn new(
         Program {
             extent: [width, height],
-            image,
-            arguments,
             threads,
         }: Program,
     ) -> Self {
         Self {
             pixels: vec![PlatformPixel::default(); (width * height) as usize],
+            surface: pixelflow_codegen::webgpu::Surface::new(),
             extent: [width, height],
-            image,
-            drawing: None,
-            tables: None,
-            stats: [0; 3],
             raster: Rasterizers::new(threads, WebWorkers),
-            args: vec![0.; arguments].into_boxed_slice(),
-            backend: Backend::Simd,
+            gpu: false,
         }
     }
 }
-fn upload(drawing: &Drawing, raster: &mut Rasterizers) -> Vec<f32> {
-    let closed = drawing.capture(|n, claim| raster.run(n, 1, |range| claim(range.start)));
-    let mut tables = Vec::new();
-    for b in &closed.link_signature().expanded.buffers {
-        let (_, data) = closed
-            .buffer_data()
-            .find(|(id, _)| *id == b.id)
-            .expect("missing GPU table");
-        tables.extend_from_slice(data);
+
+impl crate::testing::TestMemory for PlatformMemory {
+    fn with_extent(width: u32, height: u32) -> (Self, u32) {
+        let memory = Self::new(Program {
+            extent: [width, height],
+            threads: 1,
+        });
+        (memory, width)
     }
-    tables
 }
+
 impl RenderTarget<PlatformPixel> for PlatformMemory {
     fn render_scene(mut frame: PlatformFrame, scene: &Scene, threads: usize) -> PlatformFrame {
         let memory = &mut frame.data;
         assert_eq!(threads, memory.raster.threads());
         let [w, h] = memory.extent;
-        let bound;
-        let program = match scene {
+        match scene {
+            Scene::WebGpu(submission) => {
+                memory.gpu = true;
+                submission
+                    .program()
+                    .render(&mut memory.surface)
+                    .expect("render WebGPU scene into canvas");
+            }
             Scene::Packed(packed) => {
+                memory.gpu = false;
                 assert_eq!(Some(packed.shifts()), PlatformPixel::packed_shifts());
-                memory.backend = Backend::Simd;
-                packed.manifold()
+                let mut target = pixelflow_graphics::render::Frame::<PlatformPixel, _>::from_memory(
+                    memory.pixels.as_mut_slice(),
+                    w,
+                    h,
+                    w,
+                );
+                let pitch = w as usize;
+                memory
+                    .raster
+                    .pixels(packed.manifold(), target.as_u32_slice_mut(), pitch, pitch);
             }
-            Scene::Linked { backend, args } => {
-                memory.backend = *backend;
-                memory.args.copy_from_slice(args);
-                let drawing = memory
-                    .drawing
-                    .get_or_insert_with(|| Box::new(Drawing::new(memory.image)));
-                if *backend == Backend::WebGpu {
-                    memory
-                        .tables
-                        .get_or_insert_with(|| upload(drawing, &mut memory.raster));
-                    memory.stats = drawing.residency();
-                    return frame;
-                }
-                bound = drawing.bind([w, h], args);
-                memory.stats = drawing.residency();
-                &bound
+            Scene::CellGrid(grid) => {
+                memory.gpu = false;
+                assert_eq!(Some(grid.shifts()), PlatformPixel::packed_shifts());
+                let mut target = pixelflow_graphics::render::Frame::<PlatformPixel, _>::from_memory(
+                    memory.pixels.as_mut_slice(),
+                    w,
+                    h,
+                    w,
+                );
+                let pitch = w as usize;
+                memory.raster.render(
+                    target.as_u32_slice_mut(),
+                    pitch,
+                    grid.band_rows(),
+                    |rows, out| {
+                        grid.collapse_rows(
+                            pixelflow_core::IndexRange::new(0, rows.start, pitch, rows.len()),
+                            out,
+                            pitch,
+                        );
+                    },
+                );
             }
-        };
-        let mut target = pixelflow_graphics::render::Frame::<PlatformPixel, _>::from_memory(
-            memory.pixels.as_mut_slice(),
-            w,
-            h,
-            w,
-        );
-        let pitch = w as usize;
-        memory
-            .raster
-            .pixels(program, target.as_u32_slice_mut(), pitch, pitch);
+        }
         frame
     }
 }
@@ -240,24 +287,32 @@ impl PlatformOps for WebOps {
         out: &mut DriverOut,
     ) -> HandlerResult {
         let m = &window.frame.data;
-        present(
-            m.pixels.as_ptr(),
-            m.args.as_ptr(),
-            m.args.len(),
-            m.backend == Backend::WebGpu,
-            m.tables
-                .as_ref()
-                .map_or(std::ptr::null(), |v| v.as_ptr().cast()),
-            m.tables.as_ref().map_or(0, |v| v.len() * 4),
-            m.stats[0],
-            m.stats[1],
-            m.stats[2],
-        );
+        present(m.pixels.as_ptr(), m.gpu);
         out.blitted(window);
         Ok(())
     }
-    fn handle_control(&mut self, c: DisplayControl, _: &mut DriverOut) -> HandlerResult {
-        panic!("unsupported Web control {c:?}")
+    fn handle_control(&mut self, c: DisplayControl, out: &mut DriverOut) -> HandlerResult {
+        match c {
+            DisplayControl::Pacing(_) | DisplayControl::Rendered(_) => {
+                unreachable!("platform consumes pacing events")
+            }
+            DisplayControl::RequestPaste { selection } => {
+                out.event(DisplayEvent::PasteData {
+                    selection,
+                    text: String::new(),
+                });
+                Ok(())
+            }
+            DisplayControl::SetTitle { .. }
+            | DisplayControl::SetSize { .. }
+            | DisplayControl::SetCursor { .. }
+            | DisplayControl::ShowWindow { .. }
+            | DisplayControl::HideWindow { .. }
+            | DisplayControl::RequestRedraw { .. }
+            | DisplayControl::Bell
+            | DisplayControl::Copy { .. }
+            | DisplayControl::ToggleFullscreen { .. } => Ok(()),
+        }
     }
     fn handle_management(&mut self, msg: DisplayMgmt, out: &mut DriverOut) -> HandlerResult {
         let DisplayMgmt::Create { settings } = msg else {
@@ -287,18 +342,4 @@ impl PlatformOps for WebOps {
 }
 
 mod session;
-pub use session::{Bundle, launch, with_engine};
-
-/// Include the host compiler's scene data in the WASI application.
-#[macro_export]
-macro_rules! web_scene {
-    () => {{
-        let (size, slots, defaults) = include!(concat!(env!("PIXELFLOW_BUILD"), "/bindings.rs"));
-        $crate::platform::web::Bundle {
-            size,
-            slots,
-            defaults,
-            image: include_bytes!(concat!(env!("PIXELFLOW_BUILD"), "/scene.pfl")),
-        }
-    }};
-}
+pub(crate) use session::start_session;

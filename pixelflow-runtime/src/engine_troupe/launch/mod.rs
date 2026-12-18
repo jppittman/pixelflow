@@ -12,13 +12,21 @@ mod native;
 #[cfg(all(test, not(target_os = "wasi")))]
 pub(super) use native::RasterizerForwarder;
 #[cfg(not(target_os = "wasi"))]
+pub(super) use native::configure;
+#[cfg(not(target_os = "wasi"))]
+pub(super) use native::play;
+#[cfg(not(target_os = "wasi"))]
 pub(super) use native::spawn_renderer;
 #[cfg(not(target_os = "wasi"))]
 pub(super) use native::troupe;
 #[cfg(target_os = "wasi")]
 mod browser;
 #[cfg(target_os = "wasi")]
+pub(super) use browser::configure;
+#[cfg(target_os = "wasi")]
 pub(super) use browser::ops;
+#[cfg(target_os = "wasi")]
+pub(super) use browser::play;
 #[cfg(target_os = "wasi")]
 pub(super) use browser::spawn_renderer;
 #[cfg(target_os = "wasi")]

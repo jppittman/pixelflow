@@ -15,13 +15,6 @@ name = "actor-scheduler-macros"
 version = "0.1.0"
 
 [[package]]
-name = "actor-scheduler-web"
-version = "0.1.0"
-dependencies = [
- "actor-scheduler",
-]
-
-[[package]]
 name = "addr2line"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1999,7 +1992,6 @@ name = "pixelflow-runtime"
 version = "0.1.0"
 dependencies = [
  "actor-scheduler",
- "actor-scheduler-web",
  "anyhow",
  "bitflags 2.11.0",
  "cpal",
