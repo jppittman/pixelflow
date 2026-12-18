@@ -1,15 +1,22 @@
 //! Browser event-loop session driven by `EngineTroupe::play` / `play_with_audio`.
 use super::WebWorkers;
 use crate::{
+    EngineTroupe,
     audio::{AudioScene, AudioTarget, backend::worklet::Device},
-    engine_troupe::Troupe,
     platform::PlatformDriver,
 };
 use actor_scheduler::{
     SchedulerFor, WakeHandler, WorkerSpawner,
     spsc::{SpscReceiver, TryRecvError, spsc_channel},
 };
-use std::{cell::RefCell, time::Duration};
+use std::{
+    cell::RefCell,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 enum Audio {
     Inactive,
@@ -35,6 +42,7 @@ struct Session {
     inbox: SchedulerFor<PlatformDriver>,
     driver: PlatformDriver,
     audio: Audio,
+    tab_navigation: Arc<AtomicBool>,
 }
 
 thread_local! {
@@ -45,12 +53,13 @@ fn session<R>(f: impl FnOnce(&mut Session) -> R) -> R {
     SESSION.with_borrow_mut(|slot| f(slot.as_mut().expect("browser session not started")))
 }
 
-pub(crate) fn start_session(troupe: Troupe, audio: AudioScene) {
-    let (inbox, driver) = troupe.launch(WebWorkers);
+pub(crate) fn start_session(engine: EngineTroupe, audio: AudioScene) {
+    let (inbox, driver) = engine.inner.launch(WebWorkers);
     SESSION.with_borrow_mut(|slot| {
         assert!(
             slot.replace(Session {
                 inbox,
+                tab_navigation: engine.tab_navigation,
                 driver,
                 audio: if audio.has_sources() {
                     Audio::Configured(audio)
@@ -66,7 +75,7 @@ pub(crate) fn start_session(troupe: Troupe, audio: AudioScene) {
 
 #[unsafe(no_mangle)]
 extern "C" fn wants_tab() -> bool {
-    false
+    session(|s| s.tab_navigation.load(Ordering::Acquire))
 }
 
 #[unsafe(no_mangle)]
