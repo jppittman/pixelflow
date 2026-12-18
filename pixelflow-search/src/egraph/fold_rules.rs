@@ -113,7 +113,6 @@ pub enum HeadNode {
     Partition {
         width: u32,
         demand: u32,
-        cells: u8,
         radix: u32,
         inner: Option<HeadRef>,
     },

@@ -121,8 +121,8 @@ fn rejects_unproved_sharing() {
 }
 
 #[test]
-fn full_residual_word_and_last_partial_block() {
-    let n = u16::BITS;
+fn residual_wider_than_a_word_and_last_partial_block() {
+    let n = 67;
     let p = DiscreteParam::new([n, 1]);
     let zero = K::constant(0.);
     let values: Vec<_> = (1..=n).map(|v| v as f32).collect();
@@ -131,14 +131,143 @@ fn full_residual_word_and_last_partial_block() {
         let k = K::sum_over(end, |i| {
             i.le(&K::x()).select(p.nearest().at(i, &zero), &zero)
         });
-        let plan = Quotient::compile(&k, n as usize).unwrap();
-        assert_eq!(plan.radices(), &[n as u8]);
+        struct Wide;
+        impl pixelflow_core::lattice::quotient::ProductCost for Wide {
+            fn direct(&self) -> Option<u64> {
+                None
+            }
+            fn factor(&self, n: u32, _: u32, r: u32) -> u64 {
+                u64::from(n) + if n == r { 0 } else { 1000 }
+            }
+        }
+        let plan = Quotient::priced(&k, n as usize, &Wide).unwrap();
+        assert_eq!(plan.radices(), &[n]);
         let out = plan.collapse(&args);
         for (j, &actual) in out.buffer().iter().enumerate() {
             assert_eq!(
                 actual,
                 values[..(j + 1).min(end as usize)].iter().sum::<f32>()
             );
+        }
+    }
+}
+
+#[test]
+fn all_nonbinary_orders_preserve_source_and_demand_coordinates() {
+    // Prefer one quotient at each width. Every requested radix still
+    // has to be discovered by the graph.
+    struct Order([u32; 3]);
+    impl pixelflow_core::lattice::quotient::ProductCost for Order {
+        fn direct(&self) -> Option<u64> {
+            None
+        }
+        fn factor(&self, n: u32, _: u32, r: u32) -> u64 {
+            let [a, b, c] = self.0;
+            if [(a * b * c, a), (b * c, b), (c, c)].contains(&(n, r)) {
+                1
+            } else {
+                1_000
+            }
+        }
+    }
+    for factors in [
+        [3, 4, 5],
+        [5, 3, 4],
+        [4, 5, 3],
+        [4, 3, 5],
+        [3, 5, 4],
+        [5, 4, 3],
+    ] {
+        let k = K::over(M::SUM, 7..60, |i| i.gt(&K::x()).select(i, K::constant(0.)));
+        let q = Quotient::priced(&k, 53, &Order(factors)).expect("a product is available");
+        assert_eq!(q.radices(), factors);
+        let out = q.collapse(&[]);
+        for (x, &actual) in out.buffer().iter().enumerate() {
+            let expected = (7..60).filter(|&i| i > x).sum::<usize>();
+            assert_eq!(actual, expected as f32, "{factors:?} at {x}");
+        }
+    }
+}
+
+#[test]
+fn large_one_shot_prices_keep_a_real_product_on_32_bit_targets() {
+    use pixelflow_search::egraph::quotient::{Family, Use};
+    for n in [65_537, 1 << 22, (1 << 24) - 1, 1 << 24] {
+        let k = K::sum_over(n, |i| i.lt(&K::x()).select(i, K::constant(0.)));
+        let f = Family::derive(&k, n as usize).expect("order cells");
+        for usage in [Use::Once, Use::Prepared] {
+            let path = f.schedule(usage);
+            let width = path.iter().product::<u32>();
+            assert!(width == n || width == n.next_power_of_two(), "{n} {path:?}");
+            assert!(path.len() > 1, "{n} {path:?}");
+            let work: u64 = path
+                .iter()
+                .scan(u64::from(width), |remaining, &r| {
+                    let work = *remaining * u64::from(r);
+                    *remaining /= u64::from(r);
+                    Some(work)
+                })
+                .sum();
+            assert!(work < 16 * u64::from(width), "{n} {path:?}, work {work}");
+        }
+    }
+}
+
+#[test]
+fn reprice_above_the_machine_word_in_common_units() {
+    use pixelflow_search::egraph::quotient::{Family, ProductCost};
+    struct Large;
+    impl ProductCost for Large {
+        fn direct(&self) -> Option<u64> {
+            Some(u64::MAX)
+        }
+        fn factor(&self, width: u32, _: u32, radix: u32) -> u64 {
+            if width == radix && radix > 3 {
+                u64::MAX
+            } else {
+                1 << 61
+            }
+        }
+    }
+    let k = K::sum_over(9, |i| i.le(&K::x()).select(i, K::constant(0.)));
+    assert_eq!(Family::derive(&k, 9).unwrap().choose(&Large), [3, 3]);
+}
+
+#[test]
+fn clamped_padding_propagates_the_identity_through_partial_groups() {
+    struct Pairs;
+    impl pixelflow_core::lattice::quotient::ProductCost for Pairs {
+        fn direct(&self) -> Option<u64> {
+            None
+        }
+        fn factor(&self, _: u32, _: u32, r: u32) -> u64 {
+            if r == 2 { 1 } else { 1000 }
+        }
+    }
+    // The final source element is alone in the upper half. It must
+    // appear once even after several reads past the end of the table.
+    for op in [M::SUM, M::PRODUCT, M::MIN, M::MAX] {
+        let unit = K::constant(op.identity().real().unwrap());
+        let k = K::over(op, 0..33, |i| {
+            let v = i
+                .ge(&K::constant(32.))
+                .select(K::constant(3.), K::constant(1.));
+            i.gt(&K::x()).select(v, &unit)
+        });
+        let q = Quotient::priced(&k, 33, &Pairs).expect("certified padded domain");
+        assert_eq!(q.radices(), &[2; 6]);
+        let out = q.collapse(&[]);
+        for (x, &v) in out.buffer().iter().enumerate() {
+            let expected = if x == 32 {
+                op.identity().real().unwrap()
+            } else if op == M::SUM {
+                (31 - x) as f32 + 3.
+            } else if op == M::MIN && x < 31 {
+                1.
+            } else {
+                3.
+            };
+            assert_eq!(v, expected, "x={x}");
         }
     }
 }

@@ -4,7 +4,7 @@
 Budgeted rewrites grow the graph and extraction chooses a term under a cost.
 
 ## Owns
-- The demand-local domain graph in `quotient.rs` rewrites masked finite reductions by bisection and ordered product associativity. Expression templates and domain cells share the multiset matcher in `occurrences.rs`.
+- `quotient.rs` proves order cells with the expression matcher in `occurrences.rs`. For a bound collection, `traversal/products.rs` generates prime splits, reassociates ordered products and extracts a path at the supplied prices.
 - `traversal.rs` derives ordered products of adjacent batches on the saturated scalar graph and checks which products realize the extracted term.
 - The store and the runner: `EGraph` (hash-consing, `union`, `rebuild`; a node arena whose index is the
   node's id and its provenance tag, a member list per class threaded through the arena (`next` per node,

@@ -3,6 +3,7 @@
 mod wasm;
 use crate::backend::Backend;
 use pixelflow_ir::{ExprArena, ExprId, Kernel, LatticeShape, Uniform};
+pub use wasm::simd_bytes;
 type Error = Box<dyn std::error::Error>;
 
 /// A browser program with its linked input data.

@@ -1,145 +1,79 @@
-//! Factor a requested family over finite product domains.
-//! Each stage is an ordinary compiled field over a smaller lattice.
-//! No host code evaluates a term or combines samples.
+//! Ordered products of finite demands. Each producer is an ordinary field
+//! over a lattice. The plan contains no samples, only immutable edges to
+//! earlier planes. The same stages accept fresh snapshots on every pull.
 use crate::{
     DiscreteArgument, DiscreteManifold, DiscreteParam, IndexRange, Kernel, Lattice, Manifold,
     Monoid,
 };
 use alloc::{sync::Arc, vec, vec::Vec};
-use pixelflow_search::egraph::quotient::{Cells, Family};
+pub use pixelflow_search::egraph::quotient::ProductCost;
+use pixelflow_search::egraph::quotient::{Cells, Family, Use};
 
-struct Stage {
-    program: Manifold,
+struct Stage<T> {
+    program: T,
     width: usize,
     inputs: Vec<usize>,
     output: DiscreteParam,
 }
 
-/// A candidate for a whole one-dimensional demand. Each slot is immutable
-/// during a collapse. The same code accepts fresh discrete arguments.
+/// A prepared alternative for a whole one-dimensional demand.
 pub struct Quotient {
-    op: Monoid,
-    stages: Vec<Stage>,
-    digits: Vec<u8>,
+    stages: Vec<Stage<Manifold>>,
+    digits: Vec<u32>,
 }
 
 impl Quotient {
-    /// Construct an alternative for the whole demand. No data are sampled.
+    /// Prepare a product for repeated execution without inspecting any samples.
     #[must_use]
     pub fn compile(k: &Kernel, width: usize) -> Option<Self> {
+        Self::prepare(k, width, |f| f.schedule(Use::Prepared))
+    }
+
+    /// Reprice the same legal alternatives for this target. Returns None if
+    /// direct evaluation wins or the field has no certified factorization.
+    #[must_use]
+    pub fn priced(k: &Kernel, width: usize, cost: &impl ProductCost) -> Option<Self> {
+        Self::prepare(k, width, |f| f.choose(cost))
+    }
+
+    pub(crate) fn choose(k: &Kernel, width: usize) -> Option<Self> {
+        Self::prepare(k, width, |f| f.schedule(Use::Once))
+    }
+    fn prepare(k: &Kernel, width: usize, select: impl FnOnce(&Family) -> Vec<u32>) -> Option<Self> {
         let family = Family::derive(k, width)?;
-        let digits = family.schedule(width, false);
-        Some(Self::build(family, width, digits))
+        let digits = select(&family);
+        if digits.is_empty() {
+            return None;
+        }
+        let plan = Plan::new(family, width, &digits);
+        let stages = plan
+            .stages
+            .into_iter()
+            .map(|stage| Stage {
+                program: Manifold::compile(&stage.program, [stage.width as u32, 1]),
+                width: stage.width,
+                inputs: stage.inputs,
+                output: stage.output,
+            })
+            .collect();
+        Some(Self { stages, digits })
     }
     /// Chosen factors from the finest to the coarsest domain.
     #[must_use]
-    pub fn radices(&self) -> &[u8] {
+    pub fn radices(&self) -> &[u32] {
         &self.digits
-    }
-    pub(crate) fn choose(k: &Kernel, width: usize) -> Option<Self> {
-        let family = Family::derive(k, width)?;
-        let digits = family.schedule(width, true);
-        (!digits.is_empty()).then(|| Self::build(family, width, digits))
-    }
-    fn build(family: Family, width: usize, digits: Vec<u8>) -> Self {
-        let mut plan = Self {
-            op: family.op,
-            stages: vec![],
-            digits,
-        };
-        let leaf = plan.push(family.values, family.width, vec![]);
-        plan.factor(leaf, width, family.selected, 0);
-        plan
-    }
-    fn push(&mut self, field: Kernel, width: usize, inputs: Vec<usize>) -> usize {
-        let extent = [width as u32, 1];
-        let program = Manifold::compile(&field, extent);
-        let index = self.stages.len();
-        self.stages.push(Stage {
-            program,
-            width,
-            inputs,
-            output: DiscreteParam::new(extent),
-        });
-        index
-    }
-    fn factor(&mut self, input: usize, demand: usize, mask: Cells, depth: usize) -> usize {
-        let n = self.stages[input].width;
-        let op = self.op;
-        let r = self.digits[depth] as usize;
-        let x = Kernel::x();
-        let z = Kernel::constant(0.);
-        let unit = Kernel::constant(op.identity().real().expect("real monoid"));
-        let source = self.stages[input].output.nearest();
-        let read = |i: &Kernel| {
-            let v = source.at(i, &z);
-            if n.is_multiple_of(r) {
-                v
-            } else {
-                i.lt(&Kernel::constant(n as f32)).select(v, &unit)
-            }
-        };
-        let scale = Kernel::constant(r as f32);
-        let parent = x.mul(&Kernel::constant(1. / r as f32)).floor();
-        let split = mask.split(r);
-        let mut inputs = vec![input];
-        let mut contributions = Vec::new();
-        if n > r {
-            let start = x.mul(&scale);
-            let terms: Vec<_> = (0..r)
-                .map(|u| read(&start.add(&Kernel::constant(u as f32))))
-                .collect();
-            let group = self.push(Kernel::fold(op, &terms), n.div_ceil(r), vec![input]);
-            let external = self.factor(group, demand.div_ceil(r), split.common, depth + 1);
-            inputs.push(external);
-            contributions.push(self.stages[external].output.nearest().at(&parent, &z));
-        }
-        let base = parent.mul(&scale);
-        // On an integer lattice a cut at k is x > base + (k-1).
-        // Reuse the same address expression as the corresponding sample.
-        let cut = |k: u32| x.gt(&base.add(&Kernel::constant((k - 1) as f32)));
-        for (digit, mut bits) in split.residual.into_iter().enumerate() {
-            if bits == 0 {
-                continue;
-            }
-            let v = read(&base.add(&Kernel::constant(digit as f32)));
-            if u32::from(bits) == (1u32 << r) - 1 {
-                contributions.push(v);
-                continue;
-            }
-            let mut predicate: Option<Kernel> = None;
-            while bits != 0 {
-                let lo = bits.trailing_zeros();
-                let hi = lo + (bits >> lo).trailing_ones();
-                bits &= !((1u32 << hi) - 1) as u16;
-                let below = |k: u32| x.le(&base.add(&Kernel::constant((k - 1) as f32)));
-                let interval = if lo == 0 {
-                    below(hi)
-                } else if hi == r as u32 {
-                    cut(lo)
-                } else {
-                    cut(lo).and(&below(hi))
-                };
-                predicate = Some(match predicate {
-                    None => interval,
-                    Some(p) => p.or(&interval),
-                });
-            }
-            contributions.push(predicate.expect("nonempty cell").select(v, &unit));
-        }
-        self.push(Kernel::fold(op, &contributions), demand, inputs)
     }
     /// Number of sequential lattice collapses on the dependency path.
     #[must_use]
     pub fn stages(&self) -> usize {
         self.stages.len()
     }
-    /// Total tabulated points, including the source and all intermediates.
+    /// Total tabulated points including all intermediate planes.
     #[must_use]
     pub fn points(&self) -> usize {
         self.stages.iter().map(|s| s.width).sum()
     }
-    /// Evaluate the prepared schedule against one immutable input snapshot.
+    /// Pull the complete demand against a single immutable input snapshot.
     #[must_use]
     pub fn collapse(&self, args: &[DiscreteArgument]) -> DiscreteManifold {
         let mut slots: Vec<DiscreteArgument> = Vec::with_capacity(self.stages.len());
@@ -156,5 +90,117 @@ impl Quotient {
             slots.push(stage.output.snapshot(Arc::new(out)));
         }
         unreachable!("a quotient always has a root")
+    }
+}
+
+struct Plan {
+    stages: Vec<Stage<Kernel>>,
+    op: Monoid,
+    extension: usize,
+}
+impl Plan {
+    fn new(family: Family, width: usize, digits: &[u32]) -> Self {
+        // One terminal identity implements every omitted point of a
+        // padded domain via the existing clamped lattice sampler. A group
+        // wholly beyond the input therefore reduces to another identity.
+        let capacity = digits.iter().product::<u32>() as usize;
+        assert!(capacity >= family.width);
+        let extension = usize::from(capacity > family.width);
+        let values = if extension == 0 {
+            family.values
+        } else {
+            let unit = Kernel::constant(family.op.identity().real().expect("real monoid"));
+            Kernel::x()
+                .lt(&Kernel::constant(family.width as f32))
+                .select(family.values, unit)
+        };
+        let mut plan = Self {
+            stages: vec![],
+            op: family.op,
+            extension,
+        };
+        let leaf = plan.push(values, family.width + extension, vec![]);
+        plan.factor(leaf, width, family.selected, digits);
+        plan
+    }
+    fn push(&mut self, program: Kernel, width: usize, inputs: Vec<usize>) -> usize {
+        let output = DiscreteParam::new([width as u32, 1]);
+        let i = self.stages.len();
+        self.stages.push(Stage {
+            program,
+            width,
+            inputs,
+            output,
+        });
+        i
+    }
+
+    fn factor(&mut self, input: usize, demand: usize, mask: Cells, digits: &[u32]) -> usize {
+        let (&radix, rest) = digits.split_first().expect("incomplete product");
+        let n = self.stages[input].width - self.extension;
+        let r = radix as usize;
+        assert_eq!(rest.is_empty(), n <= r, "invalid final factor");
+        let op = self.op;
+        let x = Kernel::x();
+        let z = Kernel::constant(0.);
+        let unit = Kernel::constant(op.identity().real().expect("real monoid"));
+        let source = self.stages[input].output.nearest();
+        let scale = Kernel::constant(radix as f32);
+        let parent = quotient(&x, radix);
+        let split = mask.split();
+        let mut inputs = vec![input];
+        let mut contributions = Vec::new();
+        if !rest.is_empty() {
+            let start = x.mul(&scale);
+            let merged = Kernel::over(op, 0..radix, |u| source.at(start.add(u), &z));
+            let group = self.push(merged, n.div_ceil(r) + self.extension, vec![input]);
+            let external = self.factor(group, demand.div_ceil(r), split.common, rest);
+            inputs.push(external);
+            contributions.push(self.stages[external].output.nearest().at(&parent, &z));
+        }
+        let base = parent.mul(&scale);
+        let residual = split.residual;
+        let local = Kernel::over(op, residual.support(radix), |u| {
+            let i = base.add(u);
+            residual.select(&i, &x, &source.at(&i, &z), &unit)
+        });
+        contributions.push(local);
+        self.push(Kernel::fold(op, &contributions), demand, inputs)
+    }
+}
+
+/// Euclidean quotient of lattice indices. A rounded reciprocal alone can
+/// cross a cell seam. For nonbinary r >= 3 and x < 2^24 the estimate misses
+/// by at most one (two roundings, each of relative error at most 2^-24).
+/// Compare in the exact integer domain. Even a product above the last
+/// representable index rounds to a value strictly greater than x.
+fn quotient(x: &Kernel, r: u32) -> Kernel {
+    let q = x.mul(&Kernel::constant(1. / r as f32)).floor();
+    if r.is_power_of_two() {
+        return q;
+    }
+    let scale = Kernel::constant(r as f32);
+    let base = q.mul(&scale);
+    let one = Kernel::constant(1.);
+    let up = x.sub(&base).ge(&scale).select(&one, Kernel::constant(0.));
+    let correction = base.gt(x).select(Kernel::constant(-1.), up);
+    q.add(&correction)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn quotient_at_high_and_low_seams() {
+        for r in [3, 5, 7, 19, 23, 43, 60, 113, 257, 12347, 65537] {
+            let k = quotient(&Kernel::x(), r);
+            for start in [0, 1 << 19, (1 << 23) - 257, (1 << 24) - 1024] {
+                let actual = IndexRange::new(start, 0, 1024, 1).bake(&k);
+                for (offset, &v) in actual.buffer().iter().enumerate() {
+                    let i = start + offset;
+                    assert_eq!(v, (i / r as usize) as f32, "{i}/{r}");
+                }
+            }
+        }
     }
 }

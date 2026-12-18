@@ -425,20 +425,29 @@ targets requires target-specific pricing and execution tests.
 
 ### Products of a finite demand and reduction
 
-For large one-dimensional CPU bakes, [domain search](../pixelflow-search/src/egraph/quotient.rs)
-can factor a unit-stride reduction whose predicate compares the binder with
-the output index and whose excluded terms are the identity. An isolated
-graph starts with the direct demand. Bisection introduces ordered pairs
-with identity padding. Reassociation combines adjacent factors. The
-[occurrence matcher](../pixelflow-search/src/egraph/occurrences.rs) also
-serves associative and commutative expression templates.
+An ordered column can have several equivalent implementations. The scalar
+cache keeps symbolic extents. [Binding a finite demand](../pixelflow-search/src/egraph/traversal/products.rs)
+uses the same collection heads in a graph owned by that demand. Prime factors
+generate smaller quotient domains. Reassociation discovers every composite
+radix, with shared subproblems for equal quotients. A producer with a neutral
+extension can also offer a padded root. No padding is introduced inside the
+product. [Domain shapes](../pixelflow-search/examples/domain_shapes.rs)
+measures the search separately from execution.
 
-The DAG extractor uses a heuristic for setup and tabulation. The
-[lattice schedule](../pixelflow-core/src/lattice/quotient.rs) can lower
-up to one residual word of output digits per stage. Floating-point terms
-can regroup. The [whole-demand example](../pixelflow-core/examples/whole_demand.rs)
-compares first use, and [choices](../pixelflow-core/examples/choices.rs)
-checks prepared execution. Nonbinary factors and GPU execution remain open.
+[Masked reductions](../pixelflow-search/src/egraph/quotient.rs) supply a proof
+when a unit-stride binder is compared with the index, the values are independent
+of the output and the excluded terms are the identity. The high digits settle
+the order unless they coincide. The [occurrence matcher](../pixelflow-search/src/egraph/occurrences.rs)
+used for expression templates separates whole groups from the residual over
+three possible order relations. Its representation has constant size for
+every radix. The [lattice schedule](../pixelflow-core/src/lattice/quotient.rs)
+lowers each group and residual to a field with a finite fold. Floating-point
+terms can regroup.
+
+Native and WASI one-dimensional bakes compare setup and tabulation against a
+direct traversal for large demands. [Whole demand](../pixelflow-core/examples/whole_demand.rs)
+compares first use, and [choices](../pixelflow-core/examples/choices.rs) checks
+prepared execution. Target calibration and staged GPU execution remain open.
 
 ### Deferred compiler work
 

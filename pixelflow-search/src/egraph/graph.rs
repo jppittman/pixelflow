@@ -298,6 +298,14 @@ impl EGraph {
         self.graph.canonical_node(node)
     }
 
+    /// Is this canonical head already a member? A miss during a rebuild
+    /// can only cause an idempotent addition through the same memo.
+    pub(super) fn holds(&self, id: EClassId, node: ENode) -> bool {
+        self.memo
+            .get(&self.canonical_node(node))
+            .is_some_and(|&found| self.find(found) == self.find(id))
+    }
+
     /// Tell this graph that `key` names a **unit** varying as `variance` says,
     /// so a reference to it inserts as an opaque leaf
     /// ([`ENode::Ref`]) rather than being declined.
@@ -1820,13 +1828,11 @@ fn plan_shape<S: NodeSink>(sink: &mut S, plan: &super::fold_rules::Plan) -> Opti
             HeadNode::Partition {
                 width,
                 demand,
-                cells,
                 radix,
                 inner,
             } => sink.make(ENode::Partition {
                 width: *width,
                 demand: *demand,
-                cells: *cells,
                 radix: *radix,
                 inner: inner.map(|i| resolve(i, &planned)),
             }),
