@@ -128,13 +128,13 @@ fn quotient(n: Node<'_, ExprData>, extent: [u32; 2]) -> Option<(usize, u32)> {
     let &[x, y] = &*arg.kids() else {
         return None;
     };
-    let (ExprData::Var(axis), ExprData::Const(Lit::Real(scale))) = (match (*x, *y) {
+    let (ExprData::Var(axis), ExprData::Const(Lit::Real(scale))) = (match (x.get(), y.get()) {
         (v @ ExprData::Var(_), c) => (v, c),
         (c, v) => (v, c),
     }) else {
         return None;
     };
-    let axis = axis as usize;
+    let axis = *axis as usize;
     let n = *extent.get(axis)?;
     let step = scale.recip().round() as u32;
     if step < 2 || step >= n || !n.is_multiple_of(step) {

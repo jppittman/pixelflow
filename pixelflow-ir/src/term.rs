@@ -140,7 +140,7 @@ impl<'a> Term<'a> {
         let mut class = dag.side_table(0u64);
         let mut classes: Memo<(ExprData, alloc::vec::Vec<u64>), u64> = Memo::new();
         for n in dag.iter().filter(|&n| reached[n]) {
-            let key = (*n, n.children().map(|c| class[c]).collect());
+            let key = (n.get().clone(), n.children().map(|c| class[c]).collect());
             let fresh = classes.len() as u64;
             class[n] = *classes.entry(key).or_insert(fresh);
         }
@@ -320,7 +320,7 @@ mod tests {
         fn positions(a: &ExprArena) -> Vec<(crate::ExprData, Vec<crate::ExprId>)> {
             a.dag()
                 .iter()
-                .map(|n| (*n, n.children().map(|c| a.id_of(c)).collect()))
+                .map(|n| (n.get().clone(), n.children().map(|c| a.id_of(c)).collect()))
                 .collect()
         }
         let mut compared = Vec::new();

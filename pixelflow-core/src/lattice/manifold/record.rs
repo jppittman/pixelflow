@@ -49,7 +49,7 @@ fn split<R: Record>(record: &RecordKernel<R>) -> RecordKernel<R> {
     let mut shared = BTreeMap::new();
     for &(name, root) in roots.outputs.iter() {
         for node in source.at(root).descendants() {
-            if let (ExprData::Op(OpKind::If), [condition, _, _]) = (*node, &*node.kids()) {
+            if let (ExprData::Op(OpKind::If), [condition, _, _]) = (node.get(), &*node.kids()) {
                 let mask = source.id_of(*condition);
                 if *first.entry(mask).or_insert(root) != root {
                     shared.insert(mask, name);
@@ -63,7 +63,7 @@ fn split<R: Record>(record: &RecordKernel<R>) -> RecordKernel<R> {
     // Symbolic differentiation opens every name it reaches. A split
     // cannot promise one extraction for a decision under that derivative.
     for node in source.dag().iter() {
-        if let (ExprData::Op(OpKind::Dwrt), [operand, _]) = (*node, &*node.kids()) {
+        if let (ExprData::Op(OpKind::Dwrt), [operand, _]) = (node.get(), &*node.kids()) {
             for child in operand.descendants() {
                 if let Some(name) = shared.get(&source.id_of(child)) {
                     panic!("cannot split CPU output `{name}`: derivative reaches a shared mask");

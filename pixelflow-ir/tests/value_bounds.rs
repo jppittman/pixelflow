@@ -68,10 +68,10 @@ fn fixture_counting(default: f32) -> Fixture {
 /// bound is still a value.
 fn is_the_fixture(copy: &ExprArena, root: ExprId, fixture: &Fixture) -> bool {
     let outer = copy.at(root);
-    let (ExprData::Reduce(_), &[body, ..]) = (*outer, &*outer.kids()) else {
+    let (ExprData::Reduce(_), &[body, ..]) = (outer.get(), &*outer.kids()) else {
         return false;
     };
-    let (ExprData::Reduce(header), &[_, ref values @ ..]) = (*body, &*body.kids()) else {
+    let (ExprData::Reduce(header), &[_, ref values @ ..]) = (body.get(), &*body.kids()) else {
         return false;
     };
     let (_, hi) = header.attach(values.iter().copied());
@@ -146,10 +146,10 @@ fn substituting_a_coordinate_leaves_a_bound_alone() {
     let c = f.arena.push_const(5.0);
     let root = f.arena.substitute_vars_with(f.outer, &[(Axis::Y.var(), c)]);
     let outer = f.arena.at(root);
-    let (ExprData::Reduce(_), &[inner, ..]) = (*outer, &*outer.kids()) else {
+    let (ExprData::Reduce(_), &[inner, ..]) = (outer.get(), &*outer.kids()) else {
         panic!("a fold, got {}", f.arena.display(root));
     };
-    let (ExprData::Reduce(header), &[body, ref values @ ..]) = (*inner, &*inner.kids()) else {
+    let (ExprData::Reduce(header), &[body, ref values @ ..]) = (inner.get(), &*inner.kids()) else {
         panic!("a fold, got {}", f.arena.display(f.arena.id_of(inner)));
     };
     let (_, hi) = header.attach(values.iter().copied());
@@ -293,7 +293,7 @@ fn legalize_guards_what_over_values_built() {
         panic!("the fold has one reader, got {readers:?}");
     };
     let guard = legalized.at(reader);
-    let (ExprData::Op(OpKind::If), &[_, arm, _]) = (*guard, &*guard.kids()) else {
+    let (ExprData::Op(OpKind::If), &[_, arm, _]) = (guard.get(), &*guard.kids()) else {
         panic!("read by {}", legalized.display(reader));
     };
     assert_eq!(

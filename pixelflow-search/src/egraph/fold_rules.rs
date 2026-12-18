@@ -931,7 +931,7 @@ mod tests {
                 continue;
             }
             let n = arena.at(id);
-            if let (ExprData::Reduce(h), &[_, ref values @ ..]) = (*n, &*n.kids())
+            if let (ExprData::Reduce(h), &[_, ref values @ ..]) = (n.get(), &*n.kids())
                 && h.fold() == fold
             {
                 let (_, hi) = h.attach(values.iter().map(|&v| arena.id_of(v)));

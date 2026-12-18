@@ -125,8 +125,8 @@ use pixelflow_ir::LatticeShape;
 use pixelflow_ir::OpKind;
 use pixelflow_ir::arena::{BufferDecl, ExprArena, ExprId, UniformDecl};
 use pixelflow_ir::key::Canonical;
-use pixelflow_ir::{ExprData, Kernel, KernelKey, KernelStore, Node, Term, Variance};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use pixelflow_ir::{ExprData, Kernel, KernelKey, KernelRef, Node, Term, Variance};
+use std::collections::{BTreeMap, HashMap};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -369,25 +369,26 @@ impl Held<'_> {
     }
 }
 
-/// One unit: its body, itself with the references a `Dwrt` reaches linked,
-/// and the variance its leaf carries.
+/// One unit: its owning reference, its body (itself with the references a
+/// `Dwrt` reaches linked), and the variance its leaf carries.
 struct Unit {
+    referent: KernelRef,
     body: Held<'static>,
     variance: Variance,
 }
 
 impl<'a> Program<'a> {
-    /// The units of `term`, resolved through the store.
+    /// The units of `term`, walked directly from the owning [`KernelRef`]s
+    /// embedded in the graph.
     ///
     /// # Panics
     ///
-    /// Panics if a key names no interned kernel (a corrupt graph, as
-    /// `passes::expand_refs` says), or if a unit is not closed — its
-    /// variance names a binder or a retired axis, or it reads an index no fold
-    /// in it binds, which no rewrite outside it could substitute (Law U,
-    /// step 2). `Kernel::by_ref` refuses the open term it can see;
-    /// `KernelStore::intern` and `ExprArena::push_ref` can name anything, so
-    /// the law is checked here, where it is used.
+    /// Panics if a unit is not closed — its variance names a binder or a
+    /// retired axis, or it reads an index no fold in it binds, which no
+    /// rewrite outside it could substitute (Law U, step 2). `Kernel::by_ref`
+    /// refuses the open term it can see; `KernelStore::intern` and
+    /// `ExprArena::push_ref` can name anything, so the law is checked here,
+    /// where it is used.
     ///
     /// Two checks, because variance cannot be the whole of closedness: a fold
     /// index that escaped its builder (a closure that kept a clone of it) is a
@@ -412,20 +413,16 @@ impl<'a> Program<'a> {
             None => Held::Borrowed(term),
         };
         let mut pending = refs_reachable(outer.term());
-        while let Some(key) = pending.pop() {
+        while let Some(referent) = pending.pop() {
+            let key = referent.key();
             if units.contains_key(&key) {
                 continue;
             }
-            let referent = KernelStore::resolve(key).unwrap_or_else(|| {
-                panic!(
-                    "optimize_runtime: {key:?} names no interned kernel — every \
-                     Ref is minted by Kernel::by_ref, which interns first"
-                )
-            });
-            let linked = with_differentiated_refs_linked(referent.term(), &mut applied);
+            let kernel = referent.kernel().clone();
+            let linked = with_differentiated_refs_linked(kernel.term(), &mut applied);
             let body = match linked {
                 Some((arena, root)) => Held::Owned(arena, root),
-                None => Held::Kernel(referent),
+                None => Held::Kernel(kernel),
             };
             let body_node = body.term().node();
             let variance = body_node.variance();
@@ -451,7 +448,14 @@ impl<'a> Program<'a> {
                 // referent is a unit too.
                 pending.extend(refs_reachable(apply.term(*apply_root)));
             }
-            units.insert(key, Unit { body, variance });
+            units.insert(
+                key,
+                Unit {
+                    referent,
+                    body,
+                    variance,
+                },
+            );
         }
         Self {
             outer,
@@ -467,8 +471,11 @@ impl<'a> Program<'a> {
     /// made, so a term without a reference is optimized exactly as before:
     /// an error when the e-graph declines it.
     fn optimize(&self, run: Run) -> Result<(ExprArena, ExprId), OptimizationError> {
-        let leaves: BTreeMap<KernelKey, Variance> =
-            self.units.iter().map(|(k, u)| (*k, u.variance)).collect();
+        let leaves: BTreeMap<KernelKey, (KernelRef, Variance)> = self
+            .units
+            .iter()
+            .map(|(k, u)| (*k, (u.referent.clone(), u.variance)))
+            .collect();
         let outer = Job {
             term: self.outer.term(),
             alternatives: &[],
@@ -528,21 +535,21 @@ impl<'a> Program<'a> {
     }
 }
 
-/// The keys of the references `term` reaches, each as often as it is found.
-fn refs_reachable(term: Term<'_>) -> Vec<KernelKey> {
+/// The owning references `term` reaches, each as often as it is found.
+fn refs_reachable(term: Term<'_>) -> Vec<KernelRef> {
     term.node()
         .descendants()
-        .filter_map(|n| match *n.get() {
-            ExprData::Ref(key) | ExprData::Apply(key) => Some(key),
+        .filter_map(|n| match n.get() {
+            ExprData::Ref(referent) | ExprData::Apply(referent) => Some(referent.clone()),
             _ => None,
         })
         .collect()
 }
 
-/// `term` with every reference a `Dwrt` reaches linked as written, from the
-/// store: a reference under a derivative is not a unit (module docs). The
-/// open arena that holds the result, or `None` when there was nothing to
-/// hold, link or expand and the term stands as it is.
+/// `term` with every reference a `Dwrt` reaches linked as written: a reference
+/// under a derivative is not a unit (module docs). The open arena that holds
+/// the result, or `None` when there was nothing to hold, link or expand and
+/// the term stands as it is.
 fn with_differentiated_refs_linked(
     term: Term<'_>,
     applied: &mut BTreeMap<KernelKey, (ExprArena, ExprId)>,
@@ -558,11 +565,9 @@ fn with_differentiated_refs_linked(
     }
     let bodies: BTreeMap<KernelKey, (ExprArena, ExprId)> = differentiated
         .into_iter()
-        .map(|key| {
-            let referent = KernelStore::resolve(key)
-                .unwrap_or_else(|| panic!("optimize_runtime: {key:?} names no interned kernel"));
+        .map(|(key, referent)| {
             let mut body = ExprArena::new();
-            let body_root = body.splice_term(referent.linked().term());
+            let body_root = body.splice_term(referent.kernel().linked().term());
             (key, (body, body_root))
         })
         .collect();
@@ -592,35 +597,36 @@ fn with_applies_held(
     let applies = term
         .node()
         .descendants()
-        .any(|n| matches!(*n.get(), ExprData::Apply(_)));
+        .any(|n| matches!(n.get(), ExprData::Apply(_)));
     if !applies {
         return None;
     }
     let mut held = ExprArena::new();
     let root = held.splice_term(term);
     let (held_root, lifted) = pixelflow_ir::passes::lift_applies(&mut held, root);
-    applied.extend(lifted.into_iter().map(|l| (l.leaf, l.apply)));
+    applied.extend(lifted.into_iter().map(|l| (l.leaf.key(), l.apply)));
     let expanded_root = pixelflow_ir::passes::expand_applies(&mut held, held_root);
     Some((held, expanded_root))
 }
 
-/// The keys of the references reachable from the operand of a `Dwrt`
-/// reachable from `term`. A node is visited at most twice — once outside
-/// every derivative and once inside one.
-fn differentiated_refs(term: Term<'_>) -> BTreeSet<KernelKey> {
+/// The references reachable from the operand of a `Dwrt` reachable from
+/// `term`. A node is visited at most twice — once outside every derivative
+/// and once inside one.
+fn differentiated_refs(term: Term<'_>) -> BTreeMap<KernelKey, KernelRef> {
     let root = term.node();
     let mut outside = root.dag().side_table(false);
     let mut inside = root.dag().side_table(false);
     let mut stack = vec![(root, false)];
-    let mut keys = BTreeSet::new();
+    let mut refs = BTreeMap::new();
     while let Some((n, under)) = stack.pop() {
         let seen = if under { &mut inside } else { &mut outside };
         if core::mem::replace(&mut seen[n], true) {
             continue;
         }
-        match *n.get() {
-            ExprData::Ref(key) if under => {
-                keys.insert(key);
+        match n.get() {
+            ExprData::Ref(referent) if under => {
+                refs.entry(referent.key())
+                    .or_insert_with(|| referent.clone());
             }
             ExprData::Op(pixelflow_ir::OpKind::Dwrt) if n.child_count() == 2 => {
                 let mut children = n.children();
@@ -632,18 +638,19 @@ fn differentiated_refs(term: Term<'_>) -> BTreeSet<KernelKey> {
             _ => stack.extend(n.children().map(|c| (c, under))),
         }
     }
-    keys
+    refs
 }
 
 // ─────────────────────────────── one term, one run ───────────────────────────
 
 /// One term the runtime tier saturates and extracts by itself: the term
 /// around the units, or one unit's body. `leaves` is every unit of the
-/// program with its variance; the graph admits them all, and the term holds
-/// the ones it reads.
+/// program with its owning reference and variance; the graph admits their
+/// keys and variances (so the saturation cache holds no owning references),
+/// and extraction restores the caller's owning [`KernelRef`]s.
 struct Job<'a> {
     term: Term<'a>,
-    leaves: &'a BTreeMap<KernelKey, Variance>,
+    leaves: &'a BTreeMap<KernelKey, (KernelRef, Variance)>,
     /// Pairs of equal nodes of `term`'s graph, unioned before it is inserted.
     alternatives: &'a [(Node<'a, ExprData>, Node<'a, ExprData>)],
 }
@@ -705,7 +712,10 @@ impl Job<'_> {
     ) -> (ExprArena, ExprId) {
         let saturated = &obtained.saturated;
         let problem = saturated.frozen.problem();
-        let (extracted, extracted_root) = optimized.to_arena_over(problem.egraph(), problem.root());
+        let (extracted, extracted_root) =
+            optimized.to_arena_over_with_refs(problem.egraph(), problem.root(), |key| {
+                self.leaves[&key].0.clone()
+            });
         #[cfg(feature = "saturation-telemetry")]
         obtained.record(optimized.extraction, &extracted, extracted_root);
 
@@ -1623,7 +1633,12 @@ mod tests {
             arena
                 .dag()
                 .iter()
-                .map(|n| (*n, n.children().map(|c| arena.id_of(c)).collect::<Vec<_>>()))
+                .map(|n| {
+                    (
+                        n.get().clone(),
+                        n.children().map(|c| arena.id_of(c)).collect::<Vec<_>>(),
+                    )
+                })
                 .collect::<Vec<_>>()
         };
         let (one, one_root) = run(1);
@@ -1641,16 +1656,20 @@ mod tests {
     fn a_differentiated_reference_is_linked_before_insertion() {
         let differentiated = Kernel::x().mul(&Kernel::x()).add(&Kernel::constant(0.125));
         let beside = Kernel::y().mul(&Kernel::constant(2.75));
+        let beside_key = beside.term().key();
         let program = differentiated.by_ref().dx().add(&beside.by_ref());
         let walked = Program::of(program.term());
         assert_eq!(
             walked.units.keys().copied().collect::<Vec<_>>(),
-            vec![KernelStore::intern(&beside)],
+            vec![beside_key],
             "only the reference no Dwrt reaches is a unit"
         );
         assert_eq!(
-            refs_reachable(walked.outer.term()),
-            vec![KernelStore::intern(&beside)],
+            refs_reachable(walked.outer.term())
+                .into_iter()
+                .map(|r| r.key())
+                .collect::<Vec<_>>(),
+            vec![beside_key],
             "the differentiated one is linked into the term itself"
         );
     }
@@ -1678,7 +1697,7 @@ mod tests {
         );
 
         let mut around = ExprArena::new();
-        let unit = around.push_ref(KernelStore::intern(&open));
+        let unit = around.push_ref(pixelflow_ir::KernelStore::intern(&open));
         let x = around.push_var(0);
         let root = around.push_binary(OpKind::Add, unit, x);
         let _refused = optimize_runtime(around.term(root), LatticeShape::POINT);
@@ -1703,7 +1722,7 @@ mod tests {
         };
         reachable_ids(arena, root)
             .into_iter()
-            .any(|n| match (*n, &*n.kids()) {
+            .any(|n| match (n.get(), &*n.kids()) {
                 (ExprData::Reduce(_), &[body, ..]) => reaches(body),
                 _ => false,
             })
@@ -1739,7 +1758,7 @@ mod tests {
         let y = sequenced.push_var(1);
         let tuple = sequenced.push_nary(OpKind::Tuple, &[x, y]);
         let declines = Kernel::from_parts(sequenced, tuple);
-        let declined_key = KernelStore::intern(&declines);
+        let declined_key = declines.term().key();
         // X·0 + Y: folds to Y, which only an optimized unit can say.
         let folds = Kernel::x().mul(&Kernel::constant(0.0)).add(&Kernel::y());
         let program = declines.by_ref().add(&folds.by_ref());
@@ -1874,8 +1893,8 @@ mod congruence_gap_probe {
             if core::mem::replace(&mut seen[n], true) {
                 continue;
             }
-            let kind = match (*n, &*n.kids()) {
-                (ExprData::Op(k), &[_] | &[_, _] | &[_, _, _]) => Some(k),
+            let kind = match (n.get(), &*n.kids()) {
+                (ExprData::Op(k), &[_] | &[_, _] | &[_, _, _]) => Some(*k),
                 _ => None,
             };
             if let Some(k) = kind {
@@ -2781,7 +2800,7 @@ pub(crate) mod production_telemetry {
             if core::mem::replace(&mut seen[n], true) {
                 continue;
             }
-            let kind = match (*n, &*n.kids()) {
+            let kind = match (n.get(), &*n.kids()) {
                 (
                     ExprData::Var(_)
                     | ExprData::Const(_)
@@ -2789,7 +2808,7 @@ pub(crate) mod production_telemetry {
                     | ExprData::Uniform(_),
                     _,
                 ) => None,
-                (ExprData::Op(k), &[_] | &[_, _] | &[_, _, _]) => Some(k),
+                (ExprData::Op(k), &[_] | &[_, _] | &[_, _, _]) => Some(*k),
                 // A fold survives extraction now; the legalizer unrolls it
                 // afterwards, and this walk prices the node it is.
                 (ExprData::Reduce(_), _) => Some(OpKind::Reduce),
@@ -3360,7 +3379,7 @@ mod production_equivalence {
     /// across the view's deletion.
     fn node_text(arena: &ExprArena, n: Node<'_, ExprData>, nary_start: usize) -> String {
         let ids: Vec<ExprId> = n.children().map(|c| arena.id_of(c)).collect();
-        match (*n, ids.as_slice()) {
+        match (n.get(), ids.as_slice()) {
             (ExprData::Apply(k), [cx, cy]) => format!("Apply({k:?}, {cx:?}, {cy:?})"),
             (ExprData::Op(op), [a]) => format!("Unary({op:?}, {a:?})"),
             (ExprData::Op(op), [a, b]) => format!("Binary({op:?}, {a:?}, {b:?})"),

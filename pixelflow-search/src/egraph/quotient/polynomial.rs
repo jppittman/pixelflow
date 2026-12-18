@@ -68,7 +68,7 @@ impl Polynomial {
         }
         for n in dag.iter().filter(|&n| reached[n]) {
             let mut out = Terms::new();
-            match (*n, &*n.kids()) {
+            match (n.get(), &*n.kids()) {
                 (ExprData::Var(0), []) => add(&mut out, ([0, 1, 0], 1), m)?,
                 (ExprData::Var(1), []) => add(&mut out, ([0, 0, 1], 1), m)?,
                 (ExprData::Const(lit), []) => {
@@ -92,7 +92,7 @@ impl Polynomial {
                     for (&key, &v) in &table[*y] {
                         add(
                             &mut out,
-                            (key, if op == OpKind::Add { v } else { m - v }),
+                            (key, if *op == OpKind::Add { v } else { m - v }),
                             m,
                         )?;
                     }

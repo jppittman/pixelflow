@@ -4,7 +4,7 @@
 //! Process-global, the way [`BufferIdentity::mint`](crate::arena::BufferIdentity::mint)
 //! is process-unique: a [`KernelKey`] means the same kernel everywhere in one
 //! program, and nothing outside a program can hold one. Interning is
-//! idempotent — the same content interns to the same key and is stored once —
+//! idempotent — the same content interns to the same entry and is stored once —
 //! so `by_ref` on a kernel a thousand times costs one entry.
 //!
 //! **A collision never resolves to the wrong kernel.** [`KernelKey`] is a
@@ -15,33 +15,29 @@
 //! kernels are both correct and one of them would silently become the other —
 //! so it panics rather than returning an error nobody could act on.
 //!
-//! **Ownership and reclamation.** Live entries are held via [`Weak`] pointers
-//! in the global index and kept alive by [`KernelPin`] handles owned by every
-//! live [`Kernel`] and open [`ExprArena`](crate::arena::ExprArena) whose graph
-//! names them (the same ownership discipline [`Kernel`] already uses for
-//! carried discrete buffers). When the last referencing [`Kernel`],
-//! [`ExprArena`](crate::arena::ExprArena), or [`KernelPin`] drops, its store
-//! entry is reclaimed automatically without ever invalidating any live
-//! reference. Bare [`KernelStore::intern`] calls that do not take a
-//! [`KernelPin`] retain a bounded LRU of unpinned entries (default 256,
-//! tunable at build time via `PF_KERNEL_STORE_UNPINNED_CAPACITY`).
+//! **Ownership is liveness.** [`KernelStore::intern`] returns an owning
+//! [`KernelRef`], and [`ExprData::Ref`](crate::expr::ExprData::Ref) /
+//! [`ExprData::Apply`](crate::expr::ExprData::Apply) carry [`KernelRef`]
+//! directly. The global index stores only [`Weak`] pointers: holding a name
+//! *is* holding the referent alive, so a dangling reference is unrepresentable
+//! and dropping the last [`KernelRef`] reclaims the store entry automatically
+//! with no side tables and no manual pin tracking.
 //!
 //! **This module is the `std` feature**, and that is the whole of what the
 //! feature buys: a global map needs a lock, `core` has none, and a
 //! hand-rolled spinlock is a synchronisation primitive the workspace has no
-//! other use for. So under `no_std` there is no store — and therefore no
-//! [`Kernel::by_ref`](crate::kernel::Kernel::by_ref), and therefore no way to
-//! mint a `Ref` at all. The language is the same minus the ability to *name*
-//! a kernel: composition still splices, which is what it did everywhere
-//! before a name existed.
+//! other use for. So under `no_std` there is no store, [`KernelRef`] is
+//! uninhabited, and there is no way to mint a `Ref` at all. The language is
+//! the same minus the ability to *name* a kernel: composition still splices,
+//! which is what it did everywhere before a name existed.
 
+use core::cmp::Ordering;
+use core::fmt;
+use core::hash::{Hash, Hasher};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use crate::dag::Rooted;
-use crate::expr::ExprData;
 use crate::kernel::{Kernel, KernelHeapMeasure};
 use crate::key::{Canonical, KernelKey};
 
@@ -50,15 +46,11 @@ use crate::key::{Canonical, KernelKey};
 pub struct StoreStats {
     /// Live entries currently retained by the store.
     pub resident: usize,
-    /// Resident entries currently held only by the bounded unpinned LRU.
-    pub unpinned_resident: usize,
-    /// Maximum entries kept in the bounded unpinned LRU.
-    pub unpinned_capacity: usize,
-    /// Total `intern` / `intern_pinned` calls (hits + admissions).
+    /// Total `intern` calls (hits + admissions).
     pub interns: u64,
     /// Intern calls that matched an already-resident entry.
     pub hits: u64,
-    /// Entries reclaimed after their callers dropped them.
+    /// Entries reclaimed after their last [`KernelRef`] dropped.
     pub reclaimed: u64,
     /// Heap bytes in resident [`Canonical`] forms.
     pub canonical_bytes: usize,
@@ -84,7 +76,7 @@ impl Drop for Interned {
     fn drop(&mut self) {
         // Remove the dead weak entry under the lock, then release the lock
         // before Rust drops `self.canonical` and `self.kernel` so nested
-        // `KernelPin` drops inside `self.kernel` never re-enter the lock.
+        // `KernelRef` drops inside `self.kernel` never re-enter the lock.
         if let Some(store) = STORE.get()
             && let Ok(mut guard) = store.lock()
         {
@@ -98,68 +90,70 @@ impl Drop for Interned {
     }
 }
 
-/// Strong ownership handle keeping an interned kernel resident in [`KernelStore`].
+/// An owning reference to a kernel interned in [`KernelStore`].
 ///
-/// Cloning a pin is an atomic reference-count increment. Dropping the last pin
-/// for a key reclaims its store entry automatically.
+/// Holding a `KernelRef` *is* keeping its referent alive: cloning increments
+/// the reference count, and dropping the last `KernelRef` for a key reclaims
+/// the store entry automatically. Because [`KernelStore`] refuses any digest
+/// collision among live entries, two live `KernelRef`s have equal [`key`](Self::key)
+/// iff they name the exact same canonical kernel.
 #[derive(Clone)]
-pub struct KernelPin(Arc<Interned>);
+pub struct KernelRef(Arc<Interned>);
 
-impl KernelPin {
-    /// The key kept alive by this pin.
+impl KernelRef {
+    /// The content-addressed key naming this interned kernel.
     #[must_use]
+    #[inline]
     pub fn key(&self) -> KernelKey {
         self.0.key
     }
-}
 
-struct UnpinnedLru {
-    entries: HashMap<KernelKey, (u64, KernelPin)>,
-    capacity: NonZeroUsize,
-    clock: u64,
-}
-
-impl UnpinnedLru {
-    fn new(capacity: NonZeroUsize) -> Self {
-        Self {
-            entries: HashMap::new(),
-            capacity,
-            clock: 0,
-        }
+    /// The interned kernel this reference owns and names.
+    #[must_use]
+    #[inline]
+    pub fn kernel(&self) -> &Kernel {
+        &self.0.kernel
     }
+}
 
-    fn touch(&mut self, key: KernelKey, pin: KernelPin) -> Option<KernelPin> {
-        self.clock = self
-            .clock
-            .checked_add(1)
-            .expect("KernelStore unpinned clock exhausted");
-        if let Some((last_use, existing)) = self.entries.get_mut(&key) {
-            *last_use = self.clock;
-            let previous = std::mem::replace(existing, pin);
-            return Some(previous);
-        }
-        let evicted = (self.entries.len() == self.capacity.get()).then(|| {
-            let oldest = self
-                .entries
-                .values()
-                .map(|(t, _)| *t)
-                .min()
-                .expect("full unpinned LRU must have an entry");
-            self.entries
-                .extract_if(|_, (t, _)| *t == oldest)
-                .next()
-                .expect("missing oldest unpinned KernelStore entry")
-                .1
-                .1
-        });
-        self.entries.insert(key, (self.clock, pin));
-        evicted
+impl PartialEq for KernelRef {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.0.key == other.0.key
+    }
+}
+
+impl Eq for KernelRef {}
+
+impl PartialOrd for KernelRef {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for KernelRef {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.key.cmp(&other.0.key)
+    }
+}
+
+impl Hash for KernelRef {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.key.hash(state);
+    }
+}
+
+impl fmt::Debug for KernelRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.0.key, f)
     }
 }
 
 struct StoreState {
     entries: HashMap<KernelKey, Weak<Interned>>,
-    unpinned: UnpinnedLru,
     interns: u64,
     hits: u64,
     reclaimed: u64,
@@ -169,13 +163,8 @@ static STORE: OnceLock<Mutex<StoreState>> = OnceLock::new();
 
 fn store() -> &'static Mutex<StoreState> {
     STORE.get_or_init(|| {
-        let capacity = option_env!("PF_KERNEL_STORE_UNPINNED_CAPACITY")
-            .unwrap_or("256")
-            .parse()
-            .expect("PF_KERNEL_STORE_UNPINNED_CAPACITY must be a positive integer");
         Mutex::new(StoreState {
             entries: HashMap::new(),
-            unpinned: UnpinnedLru::new(capacity),
             interns: 0,
             hits: 0,
             reclaimed: 0,
@@ -191,11 +180,10 @@ fn store() -> &'static Mutex<StoreState> {
 pub struct KernelStore;
 
 impl KernelStore {
-    /// Intern `kernel`, returning the key that names it and a [`KernelPin`]
-    /// that keeps the entry resident without consuming the unpinned LRU.
+    /// Intern `kernel`, returning an owning [`KernelRef`] that names it and
+    /// keeps the store entry resident for as long as any clone survives.
     ///
-    /// Idempotent: interning the same content twice yields the same key and
-    /// shares one resident entry.
+    /// Idempotent: interning the same content twice shares one resident entry.
     ///
     /// # Panics
     ///
@@ -203,44 +191,10 @@ impl KernelStore {
     /// a digest collision, which would otherwise silently rename one kernel
     /// to the other.
     #[must_use]
-    pub fn intern_pinned(kernel: &Kernel) -> (KernelKey, KernelPin) {
+    pub fn intern(kernel: &Kernel) -> KernelRef {
         let form = kernel.term().canonical();
         let key = KernelKey::of_canonical(&form);
-        let pin = intern_with(key, form, kernel);
-        (key, pin)
-    }
-
-    /// Intern `kernel`, returning the key that names it.
-    ///
-    /// Callers that do not hold a [`Kernel`] or [`KernelPin`] are kept alive
-    /// through the bounded unpinned LRU. Prefer [`Self::intern_pinned`] in
-    /// long-running code paths that only need the entry for a bounded scope.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a *different* live kernel is already interned under this key.
-    #[must_use]
-    pub fn intern(kernel: &Kernel) -> KernelKey {
-        let (key, pin) = Self::intern_pinned(kernel);
-        let evicted = {
-            let mut guard = store().lock().expect("KernelStore: lock poisoned");
-            guard.unpinned.touch(key, pin)
-        };
-        // Drop any evicted pin outside the global lock.
-        drop(evicted);
-        key
-    }
-
-    /// Acquire a strong [`KernelPin`] for `key` if it is currently resident.
-    #[must_use]
-    pub fn pin(key: KernelKey) -> Option<KernelPin> {
-        let store = STORE.get()?;
-        let guard = store.lock().expect("KernelStore: lock poisoned");
-        guard
-            .entries
-            .get(&key)
-            .and_then(Weak::upgrade)
-            .map(KernelPin)
+        intern_with(key, form, kernel)
     }
 
     /// The kernel `key` names, or `None` if nothing is currently resident under it.
@@ -264,18 +218,11 @@ impl KernelStore {
         let Some(store) = STORE.get() else {
             return StoreStats::default();
         };
-        let (live, unpinned_resident, unpinned_capacity, interns, hits, reclaimed) = {
+        let (live, interns, hits, reclaimed) = {
             let guard = store.lock().expect("KernelStore: lock poisoned");
             let live: Vec<Arc<Interned>> =
                 guard.entries.values().filter_map(Weak::upgrade).collect();
-            (
-                live,
-                guard.unpinned.entries.len(),
-                guard.unpinned.capacity.get(),
-                guard.interns,
-                guard.hits,
-                guard.reclaimed,
-            )
+            (live, guard.interns, guard.hits, guard.reclaimed)
         };
         let mut canonical_bytes = 0;
         let mut measure = KernelHeapMeasure::new();
@@ -287,8 +234,6 @@ impl KernelStore {
         drop(live);
         StoreStats {
             resident,
-            unpinned_resident,
-            unpinned_capacity,
             interns,
             hits,
             reclaimed,
@@ -299,59 +244,13 @@ impl KernelStore {
     }
 }
 
-/// One strong pin for every [`KernelKey`] `rooted` names directly.
-///
-/// # Panics
-///
-/// Panics if a key names no interned kernel: a graph is only finished from
-/// an arena that owned every name in it, so a name with nothing behind it
-/// here was built around the store, and a kernel that carried it would fail
-/// at whichever later read happened to reach it.
-pub(crate) fn collect_pins(rooted: &Rooted<ExprData>) -> Vec<KernelPin> {
-    let mut keys = Vec::new();
-    for node in rooted.iter() {
-        if let ExprData::Ref(key) | ExprData::Apply(key) = *node
-            && !keys.contains(&key)
-        {
-            keys.push(key);
-        }
-    }
-    if keys.is_empty() {
-        return Vec::new();
-    }
-    let pins: Vec<Option<KernelPin>> = {
-        let guard = store().lock().expect("KernelStore: lock poisoned");
-        keys.iter()
-            .map(|key| {
-                guard
-                    .entries
-                    .get(key)
-                    .and_then(Weak::upgrade)
-                    .map(KernelPin)
-            })
-            .collect()
-    };
-    // Panic outside the lock, so a refusal never poisons the store.
-    keys.into_iter()
-        .zip(pins)
-        .map(|(key, pin)| {
-            pin.unwrap_or_else(|| {
-                panic!(
-                    "Kernel: {key:?} names no interned kernel — the graph was finished \
-                     with a name whose owner had already been dropped"
-                )
-            })
-        })
-        .collect()
-}
-
 /// Insert `kernel` under `key`, verifying that `key` does not already name
 /// different live content.
 ///
-/// Separate from [`KernelStore::intern_pinned`] so the collision path can be
+/// Separate from [`KernelStore::intern`] so the collision path can be
 /// reached by a test: forcing two canonical byte strings onto one key is not
 /// something the digest will do on demand.
-fn intern_with(key: KernelKey, form: Canonical, kernel: &Kernel) -> KernelPin {
+fn intern_with(key: KernelKey, form: Canonical, kernel: &Kernel) -> KernelRef {
     let offered = form.key.len();
     // Detect collisions under the lock and panic *outside* it so the store
     // lock is never poisoned. Also drop any temporary `Arc` outside the lock.
@@ -372,7 +271,7 @@ fn intern_with(key: KernelKey, form: Canonical, kernel: &Kernel) -> KernelPin {
                     );
                 }
                 guard.hits += 1;
-                KernelPin(held)
+                KernelRef(held)
             } else {
                 let entry = Arc::new(Interned {
                     key,
@@ -380,7 +279,7 @@ fn intern_with(key: KernelKey, form: Canonical, kernel: &Kernel) -> KernelPin {
                     kernel: kernel.clone(),
                 });
                 slot.insert(Arc::downgrade(&entry));
-                KernelPin(entry)
+                KernelRef(entry)
             }
         }
         Entry::Vacant(slot) => {
@@ -390,7 +289,7 @@ fn intern_with(key: KernelKey, form: Canonical, kernel: &Kernel) -> KernelPin {
                 kernel: kernel.clone(),
             });
             slot.insert(Arc::downgrade(&entry));
-            KernelPin(entry)
+            KernelRef(entry)
         }
     }
 }
@@ -398,6 +297,7 @@ fn intern_with(key: KernelKey, form: Canonical, kernel: &Kernel) -> KernelPin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::expr::ExprData;
     use crate::kernel::Kernel;
 
     #[test]
@@ -405,14 +305,16 @@ mod tests {
         let k = Kernel::x().mul(&Kernel::y()).add(&Kernel::constant(7.5));
         let first = KernelStore::intern(&k);
         let again = KernelStore::intern(&k);
-        assert_eq!(first, again, "the same content interns to one key");
+        assert_eq!(first, again, "the same content interns to one entry");
+        assert!(Arc::ptr_eq(&first.0, &again.0));
 
-        // A structurally identical kernel built separately is the same kernel.
+        // A structurally identical kernel built separately shares the same entry.
         let twin = Kernel::x().mul(&Kernel::y()).add(&Kernel::constant(7.5));
         assert_eq!(KernelStore::intern(&twin), first);
 
-        let got = KernelStore::resolve(first).expect("interned kernels resolve");
+        let got = KernelStore::resolve(first.key()).expect("live interned kernels resolve");
         assert!(got.root().subtree_eq(k.root()));
+        assert!(first.kernel().root().subtree_eq(k.root()));
     }
 
     #[test]
@@ -455,13 +357,13 @@ mod tests {
             let named = body.by_ref();
             assert!(
                 KernelStore::resolve(expected_key).is_some(),
-                "live by_ref kernel must pin its store entry"
+                "live by_ref kernel must keep its store entry alive"
             );
             let shifted = named.at(Kernel::x().add(&Kernel::constant(1.0)), Kernel::y());
             drop(named);
             assert!(
                 KernelStore::resolve(expected_key).is_some(),
-                "warped kernel referencing the key must keep it pinned"
+                "warped kernel holding Apply(KernelRef) must keep the referent alive"
             );
             drop(shifted);
         }
@@ -481,8 +383,8 @@ mod tests {
         let keys: Vec<KernelKey> = outer
             .dag()
             .iter()
-            .filter_map(|n| match *n {
-                ExprData::Ref(k) | ExprData::Apply(k) => Some(k),
+            .filter_map(|n| match n.get() {
+                ExprData::Ref(r) | ExprData::Apply(r) => Some(r.key()),
                 _ => None,
             })
             .collect();
@@ -501,40 +403,7 @@ mod tests {
     }
 
     #[test]
-    fn unpinned_lru_evicts_bare_interns_without_evicting_live_kernels() {
-        let u = crate::Uniform::new(99.0).kernel();
-        let pinned_kernel = Kernel::x().add(&u).by_ref();
-        let ExprData::Ref(pinned_key) = *pinned_kernel.root() else {
-            panic!("by_ref must produce Ref");
-        };
-
-        // Churn past the default 256-entry unpinned LRU capacity.
-        let mut bare_keys = Vec::new();
-        for i in 0..300u32 {
-            let k = Kernel::x().add(&Kernel::constant(100_000.0 + i as f32));
-            bare_keys.push(KernelStore::intern(&k));
-        }
-
-        assert!(
-            KernelStore::resolve(pinned_key).is_some(),
-            "live pinned kernel must survive unpinned LRU churn"
-        );
-        assert!(
-            KernelStore::resolve(bare_keys[0]).is_none(),
-            "oldest bare intern should have been evicted by the unpinned LRU"
-        );
-        assert!(
-            KernelStore::resolve(*bare_keys.last().unwrap()).is_some(),
-            "most recent bare intern should remain resident"
-        );
-        assert!(KernelStore::stats().unpinned_resident <= KernelStore::stats().unpinned_capacity);
-
-        drop(pinned_kernel);
-        assert!(KernelStore::resolve(pinned_key).is_none());
-    }
-
-    #[test]
-    fn expr_arena_pins_spliced_refs_after_source_kernel_drops() {
+    fn expr_arena_owns_spliced_refs_after_source_kernel_drops() {
         let u = crate::Uniform::new(123.5).kernel();
         let body = Kernel::x().mul(&u).add(&Kernel::y());
         let key = body.term().key();
@@ -546,20 +415,20 @@ mod tests {
         };
         assert!(
             KernelStore::resolve(key).is_some(),
-            "open ExprArena must keep spliced Ref pinned after source Kernel drops"
+            "open ExprArena must own spliced Ref after source Kernel drops"
         );
 
         let cloned = arena.clone();
         arena.clear();
         assert!(
             KernelStore::resolve(key).is_some(),
-            "cloned ExprArena must keep Ref pinned after original is cleared"
+            "cloned ExprArena must keep Ref alive after original is cleared"
         );
 
         let rebuilt = Kernel::from_parts(cloned, root);
         assert!(
             KernelStore::resolve(key).is_some(),
-            "Kernel built from ExprArena must retain pin after ExprArena drops"
+            "Kernel built from ExprArena must own Ref after ExprArena drops"
         );
         let linked = rebuilt.linked();
         assert!(linked.root().subtree_eq(body.root()));
@@ -572,7 +441,7 @@ mod tests {
     }
 
     #[test]
-    fn expr_arena_clear_releases_pinned_refs() {
+    fn expr_arena_clear_releases_owned_refs() {
         let u = crate::Uniform::new(456.25).kernel();
         let body = Kernel::x().add(&u);
         let key = body.term().key();
@@ -586,18 +455,16 @@ mod tests {
         arena.clear();
         assert!(
             KernelStore::resolve(key).is_none(),
-            "clearing ExprArena must release its KernelPins"
+            "clearing ExprArena must drop its ExprData::Ref values"
         );
     }
 
     #[test]
-    fn lift_applies_pins_leaves_in_arena_past_unpinned_lru_capacity() {
+    fn lift_applies_reclaims_all_lifted_leaves_on_drop() {
         let u_body = Kernel::x().mul(&Kernel::y()).add(&Kernel::constant(777.5));
         let named = u_body.by_ref();
         let mut arena = crate::arena::ExprArena::new();
         let mut acc = arena.push_const(0.0);
-        // Exceed the default 256-entry unpinned LRU capacity to verify lifted
-        // composites are pinned by the arena rather than the unpinned LRU.
         for i in 0..270u32 {
             let shifted = named.at(
                 Kernel::x().add(&Kernel::constant(10_000.0 + i as f32)),
@@ -610,11 +477,11 @@ mod tests {
 
         let (_new_root, lifted) = crate::passes::lift_applies(&mut arena, acc);
         assert_eq!(lifted.len(), 270);
-        let keys: Vec<KernelKey> = lifted.iter().map(|l| l.leaf).collect();
+        let keys: Vec<KernelKey> = lifted.iter().map(|l| l.leaf.key()).collect();
         for &key in &keys {
             assert!(
                 KernelStore::resolve(key).is_some(),
-                "lifted leaf {key:?} must stay pinned while arena is alive"
+                "lifted leaf {key:?} must stay resident while arena/lifted own it"
             );
         }
 
@@ -623,7 +490,7 @@ mod tests {
         for &key in &keys {
             assert!(
                 KernelStore::resolve(key).is_none(),
-                "lifted leaf {key:?} must be reclaimed once arena drops"
+                "lifted leaf {key:?} must be reclaimed once all owners drop"
             );
         }
     }

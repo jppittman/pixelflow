@@ -190,8 +190,8 @@ fn dag_cost(arena: &ExprArena, root: ExprId) -> usize {
     arena
         .at(root)
         .descendants()
-        .filter_map(|n| match (*n, n.child_count()) {
-            (ExprData::Op(k), 1..=3) => Some(model.cost(k)),
+        .filter_map(|n| match (n.get(), n.child_count()) {
+            (ExprData::Op(k), 1..=3) => Some(model.cost(*k)),
             _ => None,
         })
         .sum()

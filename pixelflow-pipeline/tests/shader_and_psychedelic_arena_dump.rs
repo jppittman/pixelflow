@@ -41,7 +41,7 @@ fn dump_arena(arena: &ExprArena, root: ExprId, name: &str, path: &std::path::Pat
             continue;
         }
         let kids = n.kids();
-        match (*n, &*kids) {
+        match (n.get(), &*kids) {
             (ExprData::Var(i), _) => writeln!(out, "V {i}"),
             (ExprData::Const(v), _) => writeln!(out, "C {}", v.bits()),
             (ExprData::Buffer(b), _) => writeln!(out, "B {}", b.0),

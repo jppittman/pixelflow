@@ -1746,12 +1746,12 @@ fn instantiate_template<S: NodeSink>(
 ) -> EClassId {
     use pixelflow_ir::expr::ExprData;
 
-    match *node {
+    match node.get() {
         ExprData::Placeholder(identity) => {
             panic!("instantiate_template: open fold index scope {identity} in a rewrite template")
         }
         ExprData::Var(mv) => {
-            let mv = mv as usize;
+            let mv = *mv as usize;
             assert!(
                 mv < bindings.len(),
                 "instantiate_template: metavariable {mv} has no binding \
@@ -1761,7 +1761,7 @@ fn instantiate_template<S: NodeSink>(
             );
             bindings[mv]
         }
-        ExprData::Const(lit) => sink.make(ENode::Const(lit)),
+        ExprData::Const(lit) => sink.make(ENode::Const(*lit)),
         ExprData::Param(p) => {
             panic!("instantiate_template: Param({p}) in a rewrite RHS template")
         }
@@ -1791,6 +1791,7 @@ fn instantiate_template<S: NodeSink>(
             sink.make(ENode::reduce(header.fold(), lo, hi, body))
         }
         ExprData::Op(kind) => {
+            let kind = *kind;
             assert!(
                 ops::template_may_name(kind),
                 "instantiate_template: a template cannot name {kind:?}"
@@ -3572,8 +3573,8 @@ mod tests {
     /// the variance of a unit admitted before the freeze.
     #[test]
     fn a_frozen_graph_keeps_what_extraction_reads() {
-        let admitted = KernelStore::intern(&Kernel::x().add(&Kernel::constant(0.75)));
-        let never_admitted = KernelStore::intern(&Kernel::y().add(&Kernel::constant(0.75)));
+        let admitted = KernelStore::intern(&Kernel::x().add(&Kernel::constant(0.75))).key();
+        let never_admitted = KernelStore::intern(&Kernel::y().add(&Kernel::constant(0.75))).key();
         let mut eg = EGraph::new();
         eg.admit_unit(admitted, Variance::X);
         let one = eg.add(ENode::constant(1.0)); // 0
