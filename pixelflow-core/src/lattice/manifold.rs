@@ -137,6 +137,12 @@ pub struct DiscreteArgument {
 }
 
 impl DiscreteArgument {
+    /// Borrow this snapshot together with its full binding identity.
+    #[must_use]
+    pub fn binding(&self) -> (BufferDecl, &[f32]) {
+        (self.param.declaration(), &self.samples)
+    }
+
     pub(super) fn into_table(self) -> super::DiscreteManifold {
         let [width, height] = self.param.extent;
         let data = Arc::into_inner(self.samples).expect("root retained by another stage");

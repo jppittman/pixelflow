@@ -465,6 +465,13 @@ earlier stages without host readback. The [whole demand example](../pixelflow-co
 measures first use, and [choices](../pixelflow-core/examples/choices.rs) checks
 prepared execution.
 
+On [WebGPU](../pixelflow-core/src/lattice/backend/webgpu.rs), the same
+layout supplies the edges of a single GPU submission. The [browser
+driver](../pixelflow-runtime/src/platform/web/runtime.js) uploads fresh
+inputs, dispatches each field in order and reads back the demanded plane.
+See [prepared pulls](../pixelflow-runtime/src/platform/web/README.md)
+and [measurements](results/2026-12-17-product-webgpu.md).
+
 ### Deferred compiler work
 
 1. **Backend legalization.** Keep reference expansion and differentiation

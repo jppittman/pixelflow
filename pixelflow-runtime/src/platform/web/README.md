@@ -19,6 +19,32 @@ for Wasm SIMD or `Lattice::new(extent).on(pixelflow_core::WebGpu)` for WebGPU.
    packages the runtime in `target.noindex/<example>-web`. Add your HTML and
    page module there.
 
+## Pull a real-valued field
+
+On a worker, `Lattice::index(n).on(WebGpu).bake(&field)` compares the
+direct field with legal factorizations at first-use prices. To reuse
+a parameterized product, keep the same lattice and program across pulls.
+
+```rust
+let p = DiscreteParam::new([n as u32, 1]);
+let zero = Kernel::constant(0.);
+let field = Kernel::sum_over(n as u32, |i| {
+    i.le(&Kernel::x()).select(p.nearest().at(i, &zero), &zero)
+});
+let grid = Lattice::index(n).on(WebGpu);
+let mut plan = grid.prepare_product(&field)?.expect("ordered product");
+let plane = plan.collapse(&[p.snapshot(samples)])?;
+```
+
+Here `n` is the number of samples and `samples` is an `Arc<Vec<f32>>`.
+The default SIMD lattice accepts the same expression and snapshots.
+Its collapse returns its table directly. On WebGPU
+the driver submits all stages together and reads back the last plane.
+A later pull can change the samples without changing an earlier result.
+Missing or duplicate inputs, invalid grids, shader errors and device
+limits are reported. Deploy the WASI module and runtime files from the
+same build. The driver imports for linking and submitting have changed.
+
 ## Present sounds
 
 Create windows and bind their possible sounds before launch. Send a sound
