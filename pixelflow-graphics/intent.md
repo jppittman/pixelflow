@@ -33,8 +33,7 @@ signed-area coverage and [render](src/render/intent.md) describes frame output.
   and `render` asserts the frame's `P` packs the shifts the kernel compiled for.
 
 ## Contract
-`src/components/mod.rs` declares `colors`, `space`, `vector`, `fonts`, `lighting`, `render`, `scene3d`, `ui`, `sdf` and re-exports `Font`, `GlyphCache`,
-`CachedGlyph`, `CachedText`, `Color`, `NamedColor`, `AttrFlags`, `Pixel`, `Rgba8`,
+`src/components/mod.rs` declares `colors`, `space`, `vector`, `fonts`, `lighting`, `render`, `scene3d`, `ui`, `sdf` and re-exports `Font`, `Color`, `NamedColor`, `AttrFlags`, `Pixel`, `Rgba8`,
 `Bgra8`, `PlatformPixel`, `Frame`. `render::scene` exposes `SceneLattice`, `SceneProgram`, `RenderTarget`, `Scene`, `compile_packed_for`,
 `compile_cell_grid_for`, `constant_scene_for`. `scene3d`: `Rgba`, `Ray`, `Hit`,
 `Sphere`, `Plane`, `sky`, `checker`.
@@ -52,8 +51,7 @@ signed-area coverage and [render](src/render/intent.md) describes frame output.
 - Depends on `pixelflow-ir` directly, which D16 forbids: `vector/loop_blinn.rs`
   builds `ExprArena`, `render/packed.rs` names `UniformDecl`; no CI job checks
   D16 (exprarena-on-dag Stage D).
-- `GlyphAtlas`, `GlyphCache`, `CachedGlyph` and
-  `CachedText` are live; D10 deletes them after C2 measures (the-language-is-kernel, O4).
+- `GlyphAtlas` is live; D10 deletes it after C2 measures (the-language-is-kernel, O4).
 - Terminal vocabulary lives here (ANSI palette, `AttrFlags`, `render/cell_grid.rs`); D13 moves only core's half.
 - CPU rendering spawns workers per call when parallelism is requested.
   The compiled lattice supplies the preferred band height.

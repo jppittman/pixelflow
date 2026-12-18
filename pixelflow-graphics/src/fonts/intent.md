@@ -23,10 +23,9 @@ and to the baked tiles a frame reads today.
 - No lane, width, intrinsic or ISA; no terminal vocabulary in the formula.
 
 ## Contract
-`mod.rs` declares `atlas`, `cache`, `loader`, `loop_blinn`, `outline`, `text`,
+`mod.rs` declares `atlas`, `loader`, `loop_blinn`, `outline`, `text`,
 `ttf` and private `monotone`; re-exports `Font`, the `FontSource` family,
-`Outline`, `Glyph`, `Support`, `FontPrograms`, `GlyphRows`, `text`, `GlyphAtlas`,
-`GlyphCache`, `CachedGlyph`, `CachedText`. `loop_blinn::{glyph, run}` build a
+`Outline`, `Glyph`, `Support`, `FontPrograms`, `GlyphRows`, `text`, `GlyphAtlas`. `loop_blinn::{glyph, run}` build a
 `Glyph`; `FontPrograms::draw` is the table-free path (a program per piece count).
 
 ## Enforced by
@@ -40,11 +39,8 @@ and to the baked tiles a frame reads today.
   `no-terminal-logic-in-pixelflow` and `simd-is-codegens` (`pixelflow-*/**`).
 
 ## Behind
-- `GlyphCache`'s key is `(codepoint, size bucket, density)` with no font
-  identity, though `get` takes a `Font`: two fonts share entries. `GlyphAtlas`
-  documents its one-font limit; the cache does not.
-- The frame draws from `GlyphAtlas`; `CachedGlyph`, `CachedText` and
-  `BilinearSampler` read memory. `FontPrograms` remains experimental.
+- The frame draws from `GlyphAtlas`; `BilinearSampler` reads memory.
+  `FontPrograms` remains experimental.
   See `docs/language/2026-10-20-a-bound-is-a-value.md` for the dynamic extent work.
 - `loop_blinn::glyph` and `run` fold over a `DiscreteManifold` piece table and round
   counts to powers of two. The piece body still uses the IR library builder.

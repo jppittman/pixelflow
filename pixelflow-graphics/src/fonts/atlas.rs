@@ -10,11 +10,10 @@
 //! ## Tile layout
 //!
 //! Every tile is `tile_px × tile_px` texels of content (the glyph's square
-//! em-box bake, [`CachedGlyph`](super::cache::CachedGlyph)'s convention at
-//! texel centers) inside a `(tile_px + 2)²` slot: a one-texel zero apron on
-//! every side, which is exactly the reach of the cell-grid kernel's
-//! bilinear taps — coverage fades to zero at tile edges instead of bleeding
-//! into a neighbor.
+//! em-box baked at texel centers) inside a `(tile_px + 2)²` slot: a
+//! one-texel zero apron on every side, which is exactly the reach of the
+//! cell-grid kernel's bilinear taps — coverage fades to zero at tile edges
+//! instead of bleeding into a neighbor.
 //!
 //! ## Growth
 //!
