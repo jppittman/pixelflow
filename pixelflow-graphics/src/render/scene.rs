@@ -11,18 +11,15 @@
 //! metrics at resize. [`compile_cell_grid_for`] supports animated metrics.
 //!
 //! On macOS with the `metal` feature, the runtime's [`RenderTarget`]
-//! implementation can also submit a Metal scene to a BGRA surface.
+//! implementation can also submit a Metal scene to a BGRA surface. On WASI,
+//! it can submit a WebGPU scene to the browser canvas surface.
 
+use crate::colors::Rgba;
 use crate::render::Pixel;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::render::cell_grid::{CellGridPackedFrame, CellGridPackedManifold};
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::render::color::PlatformPixel;
 use crate::render::frame::Frame;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::render::packed::{PackedFrame, PackedManifold};
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-use crate::scene3d::Rgba;
 use core::ops::DerefMut;
 
 pub use super::contract::*;
@@ -36,7 +33,7 @@ pub trait RenderTarget<P: Pixel>: DerefMut<Target = [P]> + Sized {
     }
 }
 
-#[cfg(not(all(feature = "metal", target_os = "macos")))]
+#[cfg(not(any(all(feature = "metal", target_os = "macos"), target_arch = "wasm32")))] // cfg-encapsulation: fallback target impl
 mod host_targets {
     use super::*;
     impl<P: Pixel, M: DerefMut<Target = [P]>> RenderTarget<P> for M {}
@@ -121,6 +118,90 @@ mod metal {
 #[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: device exports
 pub use metal::{MetalFrame, MetalScene};
 
+#[cfg(target_arch = "wasm32")]
+mod webgpu {
+    use super::{Pixel, RenderTarget, Rgba, Scene};
+    use pixelflow_codegen::webgpu::{Program, Surface};
+    use pixelflow_core::Uniform;
+    use std::sync::{Arc, Mutex, MutexGuard};
+
+    impl<P: Pixel> RenderTarget<P> for Vec<P> {}
+    impl<P: Pixel> RenderTarget<P> for Box<[P]> {}
+
+    /// Compiled WebGPU lattice shared by queued frames, with fixed uniform identities.
+    pub struct WebGpuScene<const N: usize> {
+        extent: [u32; 2],
+        schedule: crate::render::packed::Schedule<Arc<Mutex<Program<Surface>>>>,
+        params: [Uniform; N],
+    }
+
+    impl super::SceneLattice for pixelflow_core::Lattice<pixelflow_core::WebGpu> {
+        type Program<const N: usize> = WebGpuScene<N>;
+        fn compile_scene_with<const N: usize>(
+            &self,
+            color: &Rgba,
+            params: [Uniform; N],
+            sampling: Option<impl Into<super::Sampling>>,
+        ) -> Result<Self::Program<N>, Box<dyn std::error::Error>> {
+            let field = crate::render::packed::packed_kernel(color, [0, 8, 16, 24]);
+            let schedule = crate::render::packed::Schedule::compile(
+                &field,
+                self.extent,
+                &params,
+                sampling,
+                |kernel, cache| {
+                    self.compile_surface(&cache.capture(kernel))
+                        .map(|p| Arc::new(Mutex::new(p)))
+                },
+            )?;
+            Ok(WebGpuScene {
+                extent: self.extent,
+                schedule,
+                params,
+            })
+        }
+    }
+
+    impl<const N: usize> super::SceneProgram<N> for WebGpuScene<N> {
+        /// Snapshot every changing input before submitting the scene.
+        fn bind(&mut self, values: [f32; N]) -> Scene {
+            let (program, args) = self.schedule.select(self.params, values);
+            Scene::WebGpu(WebGpuFrame {
+                extent: self.extent,
+                program: program.clone(),
+                args: args.collect(),
+            })
+        }
+    }
+
+    /// Immutable bindings for one WebGPU submission.
+    #[derive(Clone)]
+    pub struct WebGpuFrame {
+        extent: [u32; 2],
+        program: Arc<Mutex<Program<Surface>>>,
+        args: Vec<(Uniform, f32)>,
+    }
+
+    impl WebGpuFrame {
+        /// Surface size required by this submission.
+        #[must_use]
+        pub fn extent(&self) -> [u32; 2] {
+            self.extent
+        }
+
+        /// Bind on the rendering thread and retain exclusive access through completion.
+        pub fn program(&self) -> MutexGuard<'_, Program<Surface>> {
+            let mut program = self.program.lock().expect("WebGPU renderer poisoned");
+            for &(arg, value) in &self.args {
+                program.set(arg, value).expect("bind WebGPU scene uniform");
+            }
+            program
+        }
+    }
+}
+#[cfg(target_arch = "wasm32")] // cfg-encapsulation: device exports
+pub use webgpu::{WebGpuFrame, WebGpuScene};
+
 /// A frame's compiled program and input bindings. Use [`Scene::render`]
 /// for CPU scenes or submit to a compatible [`RenderTarget`].
 #[derive(Clone)]
@@ -128,26 +209,25 @@ pub enum Scene {
     /// A snapshot of a Metal surface program and its uniforms.
     #[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: Metal variant
     Metal(MetalFrame),
+    /// A snapshot of a WebGPU surface program and its uniforms.
+    #[cfg(target_arch = "wasm32")] // cfg-encapsulation: WebGPU variant
+    WebGpu(WebGpuFrame),
     /// A program that answers for the whole frame.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     Packed(PackedFrame),
     /// A cell grid: a program that answers for the grid's own index range,
     /// with a constant border over the rest of the frame.
     ///
     /// The grid may cover only part of the frame, even when the metrics
     /// are fixed. Its program and the border write disjoint regions.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     CellGrid(CellGridPackedFrame),
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 impl From<PackedFrame> for Scene {
     fn from(frame: PackedFrame) -> Self {
         Self::Packed(frame)
     }
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 impl From<CellGridPackedFrame> for Scene {
     fn from(frame: CellGridPackedFrame) -> Self {
         Self::CellGrid(frame)
@@ -155,7 +235,6 @@ impl From<CellGridPackedFrame> for Scene {
 }
 
 /// [`compile_packed_for`] with THIS platform's pixel byte order.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[must_use]
 pub fn compile_platform_packed(color: &Rgba, frame: [u32; 2]) -> PackedManifold {
     compile_packed_for::<PlatformPixel>(color, frame)
@@ -172,7 +251,6 @@ pub fn compile_platform_packed(color: &Rgba, frame: [u32; 2]) -> PackedManifold 
 ///
 /// Panics for a `P` with no packed RGBA form, on a degenerate frame extent,
 /// or if the kernel fails to compile.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[must_use]
 pub fn constant_scene_for<P: Pixel>(rgba: [f32; 4], frame: [u32; 2]) -> Scene {
     let color = Rgba::from(rgba.map(pixelflow_core::Kernel::constant));
@@ -184,13 +262,10 @@ pub fn constant_scene_for<P: Pixel>(rgba: [f32; 4], frame: [u32; 2]) -> Scene {
 /// # Panics
 ///
 /// Panics on a degenerate frame extent, or if the kernel fails to compile.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[must_use]
 pub fn constant_platform_scene(rgba: [f32; 4], frame: [u32; 2]) -> Scene {
     constant_scene_for::<PlatformPixel>(rgba, frame)
 }
-
-pub(crate) use super::pixel::packed_shifts_of;
 
 /// Compose the cell grid's four channel kernels and compile them at its
 /// frame's shape for the pixel format `P`, taking byte order from `P` itself
@@ -208,7 +283,6 @@ pub(crate) use super::pixel::packed_shifts_of;
 /// Panics for a `P` with no packed RGBA form ([`Pixel::packed_shifts`]
 /// returns `None`) — a grayscale or exotic format has no byte lanes to pack
 /// into, and silently packing RGBA into it would be garbage.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[must_use]
 pub fn compile_cell_grid_for<P: Pixel>(
     shape: pixelflow_core::CellGridShape,
@@ -217,13 +291,12 @@ pub fn compile_cell_grid_for<P: Pixel>(
     CellGridPackedManifold::compile(
         shape,
         default_bg,
-        packed_shifts_of::<P>("compile_cell_grid_for"),
+        super::pixel::packed_shifts_of::<P>("compile_cell_grid_for"),
     )
 }
 
 /// Compile the packed cell-grid program with THIS platform's pixel byte
 /// order, which [`PlatformPixel`] is the single statement of.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[must_use]
 pub fn compile_platform_cell_grid(
     shape: pixelflow_core::CellGridShape,
@@ -237,11 +310,108 @@ impl core::fmt::Debug for Scene {
         match self {
             #[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: Metal debug
             Self::Metal(_) => f.write_str("Scene::Metal"),
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            #[cfg(target_arch = "wasm32")] // cfg-encapsulation: WebGPU debug
+            Self::WebGpu(_) => f.write_str("Scene::WebGpu"),
             Self::Packed(_) => f.debug_tuple("Scene::Packed").finish(),
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             Self::CellGrid(_) => f.debug_tuple("Scene::CellGrid").finish(),
         }
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod packed_render {
+    use super::*;
+
+    pub(super) fn render<P: Pixel + Send, M: DerefMut<Target = [P]>>(
+        packed: &PackedFrame,
+        frame: &mut Frame<P, M>,
+        num_threads: usize,
+    ) {
+        render_bands(
+            packed.shifts(),
+            crate::render::raster::Rasterizers::pixel_claims(
+                packed.manifold(),
+                frame.width,
+                frame.pitch(),
+                frame.height,
+            ),
+            frame,
+            num_threads,
+            |pool, pixels, width, pitch| pool.pixels(packed.manifold(), pixels, width, pitch),
+        );
+    }
+
+    pub(super) fn render_cell_grid<P: Pixel + Send, M: DerefMut<Target = [P]>>(
+        grid: &CellGridPackedFrame,
+        frame: &mut Frame<P, M>,
+        num_threads: usize,
+    ) {
+        render_bands(
+            grid.shifts(),
+            frame.height.div_ceil(grid.band_rows()),
+            frame,
+            num_threads,
+            |pool, pixels, width, pitch| {
+                pool.render(pixels, pitch, grid.band_rows(), |rows, out| {
+                    // SAFETY: restore the worker's mode before returning the loan.
+                    let _guard = unsafe { pixelflow_core::FastMathGuard::new() };
+                    grid.collapse_rows(
+                        pixelflow_core::IndexRange::new(0, rows.start, width, rows.len()),
+                        out,
+                        pitch,
+                    );
+                })
+            },
+        );
+    }
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+mod packed_render {
+    use super::*;
+
+    pub(super) fn render<P: Pixel + Send, M: DerefMut<Target = [P]>>(
+        packed: &PackedFrame,
+        frame: &mut Frame<P, M>,
+        _num_threads: usize,
+    ) {
+        let (width, height, pitch) = (frame.width, frame.height, frame.pitch());
+        if width == 0 || height == 0 {
+            return;
+        }
+        assert_eq!(
+            P::packed_shifts(),
+            Some(packed.shifts()),
+            "packed frame format does not match the shifts its kernel packed \
+             for — compile it with `compile_packed_for::<P>`"
+        );
+        packed.manifold().collapse_int_rows(
+            pixelflow_core::PlaneRegion::rows(width, 0, height),
+            frame.as_u32_slice_mut(),
+            pitch,
+        );
+    }
+
+    pub(super) fn render_cell_grid<P: Pixel + Send, M: DerefMut<Target = [P]>>(
+        grid: &CellGridPackedFrame,
+        frame: &mut Frame<P, M>,
+        _num_threads: usize,
+    ) {
+        let (width, height, pitch) = (frame.width, frame.height, frame.pitch());
+        if width == 0 || height == 0 {
+            return;
+        }
+        assert_eq!(
+            P::packed_shifts(),
+            Some(grid.shifts()),
+            "packed frame format does not match the shifts its kernel packed \
+             for — compile it with `compile_cell_grid_for::<P>`"
+        );
+        grid.collapse_rows(
+            pixelflow_core::IndexRange::new(0, 0, width, height),
+            frame.as_u32_slice_mut(),
+            pitch,
+        );
     }
 }
 
@@ -258,43 +428,10 @@ impl Scene {
         match self {
             #[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: Metal guard
             Self::Metal(_) => panic!("Metal scenes require a Metal surface target"),
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            Self::Packed(packed) => {
-                render_bands(
-                    packed.shifts(),
-                    super::raster::Rasterizers::pixel_claims(
-                        packed.manifold(),
-                        frame.width,
-                        frame.pitch(),
-                        frame.height,
-                    ),
-                    frame,
-                    num_threads,
-                    |pool, pixels, width, pitch| {
-                        pool.pixels(packed.manifold(), pixels, width, pitch)
-                    },
-                );
-            }
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            Self::CellGrid(grid) => {
-                render_bands(
-                    grid.shifts(),
-                    frame.height.div_ceil(grid.band_rows()),
-                    frame,
-                    num_threads,
-                    |pool, pixels, width, pitch| {
-                        pool.render(pixels, pitch, grid.band_rows(), |rows, out| {
-                            // SAFETY: restore the worker's mode before returning the loan.
-                            let _guard = unsafe { pixelflow_core::FastMathGuard::new() };
-                            grid.collapse_rows(
-                                pixelflow_core::IndexRange::new(0, rows.start, width, rows.len()),
-                                out,
-                                pitch,
-                            );
-                        })
-                    },
-                );
-            }
+            #[cfg(target_arch = "wasm32")] // cfg-encapsulation: WebGPU guard
+            Self::WebGpu(_) => panic!("WebGPU scenes require a WebGPU surface target"),
+            Self::Packed(packed) => packed_render::render(packed, frame, num_threads),
+            Self::CellGrid(grid) => packed_render::render_cell_grid(grid, frame, num_threads),
         }
     }
 }

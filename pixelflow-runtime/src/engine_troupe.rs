@@ -24,7 +24,6 @@ use actor_scheduler::{
     HandlerResult, Message, SchedulerParams, SendError, SystemStatus, TroupeActor, green_channel,
 };
 use pixelflow_graphics::render::renderer::{RenderResponse, RendererActor};
-use std::convert::Infallible;
 use std::sync::Arc;
 #[cfg(test)]
 use std::time::Duration;
@@ -42,7 +41,7 @@ pub struct EngineHandler {
     /// A handle to the green host itself, for the shutdown cascade — sending it
     /// `Message::Shutdown` stops the render coordinator
     /// along with everything else the host owns.
-    green_host: Option<ActorHandle<Infallible, Infallible, Infallible>>,
+    green_host: Option<ActorHandle<!, !, !>>,
     /// The render coordinator's data lane (`coordinator_node.rs`): window grants, scene
     /// submissions, and advance nudges, relayed from the driver/app/vsync edges below. `None`
     /// until `EngineControl::GreenReady` arrives.
@@ -53,7 +52,7 @@ pub struct EngineHandler {
     /// green host, via the free `spawn_renderer` function; kept only for the shutdown
     /// cascade — the renderer's own live handle belongs to the coordinator's wiring now, see
     /// `GreenReadyBundle`'s doc).
-    renderer_forwarder: Option<ActorHandle<Infallible, Infallible, Infallible>>,
+    renderer_forwarder: Option<ActorHandle<!, !, !>>,
     /// Handle to the application (for event forwarding).
     app_handle: Option<Registered>,
     /// The pure mediator: decides what to do with each message and returns it as an
@@ -307,9 +306,15 @@ impl TroupeActor<Directory> for DriverActor<ActivePlatform> {
     }
 }
 
-impl Troupe {
+/// Running PixelFlow engine troupe — identical startup and play API across Linux, macOS, and Web.
+pub struct EngineTroupe {
+    pub(crate) inner: Troupe,
+}
+
+impl EngineTroupe {
     /// Start the platform and host the render coordinator on a green thread.
-    pub fn with_config(config: EngineConfig) -> Result<Self, RuntimeError> {
+    pub fn with_config(mut config: EngineConfig) -> Result<Self, RuntimeError> {
+        launch::configure(&mut config);
         let mut troupe = launch::troupe();
 
         // Create SPSC handles for initialization (each exposed() creates unique channels).
@@ -326,12 +331,12 @@ impl Troupe {
 
         // ── The green host: render coordinator ────────────────────────────
         //
-        // A host has no lanes of its own (all three types are `Infallible`); work reaches it by
+        // A host has no lanes of its own (all three types are `!`); work reaches it by
         // pushing straight into an adopted node's inbox with a `GreenSender` and ringing the
         // host's doorbell. `host_shutdown` is kept (handed to the engine below, for the shutdown
         // cascade); `host_kick` only lends its `Waker` to the green channels and gives the
         // scheduler its initial kick once the thread is running.
-        let mut host_builder = ActorBuilder::<Infallible, Infallible, Infallible>::new(1, None);
+        let mut host_builder = ActorBuilder::<!, !, !>::new(1, None);
         let host_shutdown = host_builder.add_producer();
         let host_kick = host_builder.add_producer();
         let mut host_sched = host_builder.build();
@@ -407,7 +412,7 @@ impl Troupe {
         // loop, the same kick `spawn_renderer`'s `RasterizerForwarder` gives itself.
         host_kick.waker().wake();
 
-        Ok(troupe)
+        Ok(Self { inner: troupe })
     }
 
     /// Get an unregistered engine handle.
@@ -415,7 +420,7 @@ impl Troupe {
     /// Creates a new SPSC producer for the engine actor.
     /// Must be called before `play()` (which consumes the builders).
     pub fn engine_handle(&mut self) -> crate::api::public::UnregisteredEngineHandle {
-        let handles = self.exposed();
+        let handles = self.inner.exposed();
         crate::api::public::UnregisteredEngineHandle::new(handles.engine)
     }
 
@@ -424,8 +429,13 @@ impl Troupe {
     /// Creates a new SPSC producer for the engine actor.
     /// Must be called before `play()` (which consumes the builders).
     pub fn raw_engine_handle(&mut self) -> crate::api::private::EngineActorHandle {
-        let handles = self.exposed();
+        let handles = self.inner.exposed();
         handles.engine
+    }
+
+    /// Drive the engine and platform actors using the active platform's event loop.
+    pub fn play(self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        launch::play(self.inner)
     }
 }
 
@@ -497,8 +507,7 @@ mod tests {
             let (driver, driver_sched) = ActorScheduler::new(LANE_BURST, LANE_BUFFER);
 
             let waker = {
-                let (handle, _sched) =
-                    ActorScheduler::<Infallible, Infallible, Infallible>::new(1, 1);
+                let (handle, _sched) = ActorScheduler::<!, !, !>::new(1, 1);
                 handle.waker()
             };
             let (coordinator_tx, coordinator_rx) = spsc_channel::<CoordinatorData>(capacity);
@@ -763,7 +772,7 @@ mod tests {
         use crate::display::messages::Generation;
 
         let waker = {
-            let (handle, _sched) = ActorScheduler::<Infallible, Infallible, Infallible>::new(1, 1);
+            let (handle, _sched) = ActorScheduler::<!, !, !>::new(1, 1);
             handle.waker()
         };
         let (coordinator_tx, mut coordinator_rx) =
@@ -775,8 +784,7 @@ mod tests {
         let mut builder = ActorBuilder::new(1, None);
         let self_handle = builder.add_producer();
         let starter_handle = builder.add_producer();
-        let mut forwarder_sched: ActorScheduler<Infallible, Infallible, Infallible> =
-            builder.build();
+        let mut forwarder_sched: ActorScheduler<!, !, !> = builder.build();
         let mut forwarder = launch::RasterizerForwarder {
             response_rx,
             coordinator,
@@ -877,15 +885,15 @@ mod tests {
     }
 
     struct Never;
-    impl Actor<Infallible, Infallible, Infallible> for Never {
-        fn handle_data(&mut self, msg: Infallible) -> HandlerResult {
-            match msg {}
+    impl Actor<!, !, !> for Never {
+        fn handle_data(&mut self, msg: !) -> HandlerResult {
+            msg
         }
-        fn handle_control(&mut self, msg: Infallible) -> HandlerResult {
-            match msg {}
+        fn handle_control(&mut self, msg: !) -> HandlerResult {
+            msg
         }
-        fn handle_management(&mut self, msg: Infallible) -> HandlerResult {
-            match msg {}
+        fn handle_management(&mut self, msg: !) -> HandlerResult {
+            msg
         }
         fn handle_os(&mut self, _status: SystemStatus) -> Result<ActorStatus, HandlerError> {
             Ok(ActorStatus::Idle)
@@ -911,10 +919,8 @@ mod tests {
     fn quit_shuts_down_the_driver_and_every_configured_handle() {
         let (driver, mut driver_sched) = ActorScheduler::new(LANE_BURST, LANE_BUFFER);
         let (self_handle, mut self_sched) = ActorScheduler::new(LANE_BURST, LANE_BUFFER);
-        let (green_host, mut green_sched) =
-            ActorScheduler::<Infallible, Infallible, Infallible>::new(1, 1);
-        let (forwarder, mut forwarder_sched) =
-            ActorScheduler::<Infallible, Infallible, Infallible>::new(1, 1);
+        let (green_host, mut green_sched) = ActorScheduler::<!, !, !>::new(1, 1);
+        let (forwarder, mut forwarder_sched) = ActorScheduler::<!, !, !>::new(1, 1);
 
         let mut engine = EngineHandler {
             driver,

@@ -30,6 +30,10 @@ trait Sample: Send + Sized {
 
 impl Sample for f32 {
     fn write(program: &Manifold, range: IndexRange, out: &mut [Self], pitch: usize) {
+        // SAFETY: restore the worker's mode before returning the loan. Both
+        // destinations run under the same denormal mode, so one manifold
+        // renders to the same values whichever word it lands in.
+        let _guard = unsafe { crate::FastMathGuard::new() };
         program.collapse_rows(range.into(), out, pitch);
     }
 }
@@ -164,11 +168,11 @@ pub(crate) fn rasterize(program: &Manifold, range: IndexRange, out: &mut [f32]) 
     host::dispatch(&raster, out);
 }
 
-#[cfg(target_os = "wasi")]
+#[cfg(target_arch = "wasm32")]
 mod wasi;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 use native as host;
-#[cfg(target_os = "wasi")]
+#[cfg(target_arch = "wasm32")]
 use wasi as host;
 
 pub(crate) use host::PRODUCT_RATES;

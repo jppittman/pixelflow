@@ -64,7 +64,7 @@ impl CellGridView {
         border: [f32; 4],
         [cells, atlas]: [Arc<Vec<f32>>; 2],
     ) -> CellGridPackedFrame {
-        let shifts = super::scene::packed_shifts_of::<super::color::PlatformPixel>("CellGridView");
+        let shifts = super::pixel::packed_shifts_of::<super::color::PlatformPixel>("CellGridView");
         let border = pack_scalar(border, shifts);
         let view = match self.current.as_mut() {
             Some(view) if view.shape == shape && view.metrics == metrics => view,
@@ -253,7 +253,8 @@ pub struct CellGridPackedFrame {
 }
 
 impl CellGridPackedFrame {
-    pub(super) fn band_rows(&self) -> usize {
+    #[must_use]
+    pub fn band_rows(&self) -> usize {
         self.frame.manifold().preferred_band_rows()
     }
 
@@ -556,7 +557,7 @@ mod tests {
         ] {
             let kernel = packed_kernel(
                 &Rgba::from(&channels),
-                super::super::scene::packed_shifts_of::<super::super::color::PlatformPixel>("test"),
+                super::super::pixel::packed_shifts_of::<super::super::color::PlatformPixel>("test"),
             );
             let optimized = optimize_runtime(
                 kernel.term(),

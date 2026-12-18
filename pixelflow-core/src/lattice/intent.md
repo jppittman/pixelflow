@@ -6,7 +6,7 @@
 `Manifold` is the kernel compiled at a lattice's shape.
 
 ## Owns
-- `quotient.rs` compiles the extracted product factors into ordinary lattice collapses over mixed-radix groups and residuals. Native SIMD, WASI and Metal one-dimensional bakes can compare direct evaluation with staged execution. Prepared schedules accept immutable input snapshots. Floating-point reductions can regroup terms. `quotient/web.rs` links that same schedule to WebGPU dispatches for a remote device.
+- `quotient.rs` compiles the extracted product factors into ordinary lattice collapses over mixed-radix groups and residuals. Native SIMD, WASI, Metal and WebGPU one-dimensional bakes can compare direct evaluation with staged execution. Prepared schedules accept immutable input snapshots. Floating-point reductions can regroup terms.
 - `RecordKernel<R>` and `RecordTable<R>` project existing scalar handles.
   `RecordManifold<R>` compiles distinct CPU planes at one extent, shares
   comparison units and binds a single argument snapshot to every plane.

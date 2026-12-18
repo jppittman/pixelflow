@@ -6,7 +6,7 @@ a lattice of (`PlatformPixel`, DENOTATION §5), and the `EventLoopWaker` that
 interrupts that platform's blocking poll from another thread. No logic of its own.
 
 ## Owns
-- The selection of `linux/`, `macos/` or `web.rs`, as `#[cfg]` on `mod` items and on
+- The selection of `linux/`, `macos/` or `web/`, as `#[cfg]` on `mod` items and on
   single-line `pub use` and `pub type` items in `mod.rs`.
 - `ActivePlatform` (`PlatformActor<LinuxOps>`, `<MetalOps>` or `<WebOps>`), `PlatformDriver`
   (the `DriverActor` over it), and the re-export of graphics' `PlatformPixel`
@@ -17,8 +17,10 @@ interrupts that platform's blocking poll from another thread. No logic of its ow
 - `EventLoopWaker` and its implementations (`X11Waker`, `CocoaWaker`,
   `NoOpWaker`), and the macOS wake-token coalescing (`consume_wake_token`).
 
-- The [WASI session](web/session.rs) drives `PlatformDriver` from callbacks.
-  The [native exporter](export.rs) links the scene image and shader bindings.
+- The [WASI driver](web/mod.rs) owns `WebWaker`, `WebWorkers`, `WebOps`, the
+  [WASI session](web/session.rs), and the browser host JS shims, behind the same
+  `EngineTroupe` API as Linux and macOS, submitting `Scene::Packed`, `Scene::CellGrid`,
+  and `Scene::WebGpu` frames.
 
 ## Never
 - No X11, Cocoa or Metal call in `mod.rs`; outside the wakers they live in

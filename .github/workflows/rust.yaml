@@ -979,8 +979,8 @@ jobs:
   # always resolves to one of them there). Nothing above ever targets wasm32,
   # so use_web_display has never been compiled by CI at all.
   #
-  # The native JIT still blocks pixelflow-core and the display driver.
-  # The independent scheduler adapter can run in Chrome today.
+  # The native JIT still blocks bare wasm32-unknown-unknown for pixelflow-graphics/runtime.
+  # The WASI browser driver builds on wasm32-wasip1-threads (CPU and WebGPU).
   wasm32-status:
     name: WASM target status (informational, non-blocking)
     needs: change-scope
@@ -1029,12 +1029,12 @@ jobs:
         shell: bash
         run: bash scripts/check-wasm-status.sh
 
-      - name: Exercise callbacks and shared SPSC mailboxes in Chrome
+      - name: Check WASI browser driver and JS unit tests
         if: ${{ !cancelled() }}
         run: |
-          cargo build --locked --release --target wasm32-unknown-unknown -p actor-scheduler-web --example callback
-          cargo build --locked --release --target wasm32-wasip1-threads -p actor-scheduler-web --example shared
-          node actor-scheduler-web/tests/run.mjs target.noindex/wasm32-unknown-unknown/release/examples/callback.wasm target.noindex/wasm32-wasip1-threads/release/examples/shared.wasm
+          cargo check --locked --target wasm32-wasip1-threads -p pixelflow-core -p pixelflow-graphics -p pixelflow-runtime
+          cargo check --locked --target wasm32-wasip1-threads -p pixelflow-core -p pixelflow-graphics -p pixelflow-runtime --features webgpu
+          node --test pixelflow-runtime/src/platform/web/*.test.mjs
 
   # `pixelflow-ir` compiles with `std` off. That is a real guarantee now, not
   # an aspiration, so it is enforced rather than reported: the crate is the

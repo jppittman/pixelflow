@@ -1,30 +1,38 @@
 # WebGPU prices for finite demands
 
-I measured the [ordered field](../../pixelflow-runtime/examples/product_export.rs)
-in headless Chrome on an Apple Metal 3 adapter. I used one device per run
-and a local HTTP server. I compared direct evaluation with the same field
-at four dispatch prices using `price_compute`. Each cell gives the median
-of eleven sequential pulls in milliseconds, including queue submission,
-input upload, final readback and a fresh result array. The measurements
-exclude network setup, pipeline creation and host compilation. Every pull
-was checked point by point against an independent running total of the
-integer input `i % 19 - 9` after timing.
+I ran a release WASI worker through the [shared browser driver](../../pixelflow-runtime/src/platform/web/runtime.js)
+in headless Chrome on Apple Metal 3. The field sums the entries up to
+and including each index of an immutable table with value `i % 19 - 9`.
+I compiled it with `grid.compile` and `grid.prepare_product` on the
+same [WebGPU lattice](../../pixelflow-core/src/lattice/backend/webgpu.rs).
+The direct path visits the original domain for each output.
 
-| Points | Direct | 1 million | 5 million | 20 million | 70 million |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 8,192 | 2.695 | 0.660 | 0.670 | 0.380 | 0.400 |
-| 44,100 | 14.080 | 0.750 | 0.765 | 0.910 | 0.885 |
-| 65,537 | 23.500 | 0.825 | 0.695 | 1.035 | 1.155 |
-| 262,144 | 314.745 | 1.300 | 1.345 | 1.390 | 1.880 |
+Each pull column is a median of eleven full pulls in milliseconds after
+one warm-up. I alternated which program ran first and checked every
+output against an independent integer running total outside the timer.
+Pull times include the worker bridge, dispatch and final readback.
+Compilation columns show one setup measurement per program after device
+creation. Both programs use the same captured table.
 
-The [device prices](../../pixelflow-core/src/lattice/quotient/web.rs)
-charge five million relative units per launch. At these widths the chosen
-radices were 64×128, 21×30×70, 32×32×128 and 8×16×32×64. The third shape
-uses identity extension. Pipeline preparation for these four runs took
-17.5, 27.6, 18.6 and 14.3 ms. That cost is paid once per prepared program.
+| Points | Factors | Direct setup | Staged setup | Direct pull | Staged pull |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 8,192 | 64 × 128 | 8.120 | 28.224 | 3.515 | 0.459 |
+| 44,100 | 21 × 30 × 70 | 2.314 | 28.505 | 13.699 | 0.449 |
+| 65,537 | 32 × 32 × 128 | 2.479 | 29.125 | 23.960 | 0.475 |
 
-These are initial prices for repeated use on one device. The measurements
-vary even when two prices select the same product. Short fields can stay
-direct. Another adapter can supply its own prices without changing the
-legal shapes or the shaders for any given shape. The [browser example](../../pixelflow-runtime/web/README.md)
-also exercises nonaligned lengths, concurrent pulls and error reporting.
+The last shape includes identity padding. The initial device prices
+charge 1.3 billion relative units per cold stage and five million per
+launch. This keeps 44,100 direct on a single use and allows prepared
+products to amortize compilation. Prices are estimates for this adapter.
+During a larger run including a forced 262,144-point direct comparison,
+Metal stopped the command buffer for interactivity. No timing from that
+run is included. Automatic selection at 262,144 used a staged product and
+passed the pointwise check.
+
+A separate browser run checked the [input binding contract](../../pixelflow-core/src/lattice/backend/webgpu.rs)
+with dynamic inputs and retained results at 67, 44,100, 65,537 and
+4,194,305 points. The last grid crossed the workgroup limit on one
+axis. The driver submitted one command buffer per pull and read only
+the final result. Hardware tests require a WebGPU-capable browser.
+Host tests in [the shader emitter](../../pixelflow-codegen/src/wgsl.rs)
+cover the grid bounds and binding layout without a device.

@@ -1,4 +1,4 @@
-//! WebGPU entries. Fragments supply pixel centers, compute invocations supply integer indices.
+//! One shader dialect for pixel centers and integer lattice coordinates.
 use crate::shader::{Dialect, Sort, sample};
 use pixelflow_ir::{ExprArena, ExprId};
 const HEADER: &str = r#"
@@ -12,26 +12,13 @@ const HEADER: &str = r#"
 @fragment fn pixels(@builtin(position) xy:vec4f)->@location(0) vec4f {
 "#;
 
-/// Fragments bind a single read-only image. Compute stages bind individual
-/// planes so each output can be consumed in-place by subsequent dispatches.
-trait Tables {
-    fn address(&self, slot: usize) -> (String, u32);
+pub(super) struct Wgsl<'a> {
+    pub(super) tables: &'a [(u32, u32)],
+    // Canonical table indices backed by individual storage bindings.
+    pub(super) planes: &'a [usize],
 }
-struct Image<'a>(&'a [(u32, u32)]);
-impl Tables for Image<'_> {
-    fn address(&self, slot: usize) -> (String, u32) {
-        let (start, len) = self.0[slot];
-        (format!("tables[{start}u + "), len)
-    }
-}
-struct Planes<'a>(&'a [(u32, u32)]);
-impl Tables for Planes<'_> {
-    fn address(&self, slot: usize) -> (String, u32) {
-        (format!("plane{slot}["), self.0[slot].1)
-    }
-}
-struct Wgsl<T>(T);
-impl<T: Tables> Dialect for Wgsl<T> {
+
+impl Dialect for Wgsl<'_> {
     const LET: &str = "let ";
     const VAR: &str = "var ";
     const LOOP: &str = "loop {";
@@ -60,66 +47,229 @@ impl<T: Tables> Dialect for Wgsl<T> {
         format!("args[{slot}u]")
     }
     fn gather(&self, slot: usize, index: String) -> String {
-        let (address, len) = self.0.address(slot);
-        format!("{address}min(u32({index}),{}u)]", len - 1)
+        let (start, len) = self.tables[slot];
+        if let Some(p) = self.planes.iter().position(|&i| i == slot) {
+            return format!("plane{p}[min(u32({index}),{}u)]", len - 1);
+        }
+        format!("tables[{start}u + min(u32({index}),{}u)]", len - 1)
     }
 }
 
+#[allow(dead_code)]
 pub(super) fn pixels(
     arena: &ExprArena,
     root: ExprId,
     tables: &[(u32, u32)],
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let shader = sample(arena, root, Wgsl(Image(tables)), Sort::Word)?;
+    let shader = sample(
+        arena,
+        root,
+        Wgsl {
+            tables,
+            planes: &[],
+        },
+        Sort::Word,
+    )?;
     Ok(format!(
         "{HEADER}{}\nreturn unpack4x8unorm({});\n}}",
         shader.body, shader.value
     ))
 }
 
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+pub(super) enum ComputeKind {
+    RealIndices,
+    WordPixels,
+}
+
+// WebGPU guarantees 65,535 workgroups per axis. Both the shader and
+// host dispatch use this same row pitch, independent of lattice width.
+const LANES: u32 = 64;
+#[allow(dead_code)]
+pub(super) fn grid([w, h]: [u32; 2]) -> Result<[u32; 2], Box<dyn std::error::Error>> {
+    const LIMIT: u32 = 65_535;
+    let total = w
+        .checked_mul(h)
+        .filter(|&n| n > 0 && n <= u32::MAX / 4)
+        .ok_or("WebGPU output must fit a nonempty 32-bit byte range")?;
+    if u64::from(w.max(h) - 1) > pixelflow_ir::Fold::EXACT_BOUND {
+        return Err("WebGPU lattice coordinates must be exact in f32".into());
+    }
+    let groups = total.div_ceil(LANES);
+    let rows = groups.div_ceil(LIMIT);
+    Ok([groups.div_ceil(rows), rows])
+}
+
+#[allow(dead_code)]
 pub(super) fn compute(
     arena: &ExprArena,
     root: ExprId,
-    tables: &[(u32, u32)],
-    [width, height]: [u32; 2],
-) -> Result<(String, [u32; 2]), Box<dyn std::error::Error>> {
-    use std::fmt::Write;
-    const LANES: u32 = 64;
-    const MAX_GROUPS: u32 = 65535;
-    let count = width
-        .checked_mul(height)
-        .filter(|&n| n > 0 && n <= u32::MAX / 4)
-        .ok_or("WebGPU output must fit in a nonempty 32-bit byte range")?;
-    let groups = count.div_ceil(LANES);
-    let rows = groups.div_ceil(MAX_GROUPS);
-    let cols = groups.div_ceil(rows);
-    let shader = sample(arena, root, Wgsl(Planes(tables)), Sort::Real)?;
-    let mut source = String::from(
-        "@group(0) @binding(0) var<storage,read> args:array<f32>;\n\
-         @group(0) @binding(1) var<storage,read_write> result:array<f32>;\n",
-    );
-    for slot in 0..tables.len() {
+    extent: [u32; 2],
+    bindings: Wgsl<'_>,
+    kind: ComputeKind,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let [w, h] = extent;
+    let [cols, _] = grid(extent)?;
+    let total = w * h;
+    let stride = cols * LANES;
+    let mut declarations = String::new();
+    for p in 0..bindings.planes.len() {
+        use std::fmt::Write;
         writeln!(
-            source,
-            "@group(0) @binding({}) var<storage,read> plane{slot}:array<f32>;",
-            slot + 2
+            declarations,
+            "@group(0) @binding({}) var<storage,read> plane{p}: array<f32>;",
+            p + 3
         )?;
     }
-    // Independently of the device grid shape, invocation j is exactly the
-    // jth point of the row-major lattice. Padding performs no memory access.
-    writeln!(
-        source,
-        r#"@compute @workgroup_size({LANES})
-fn collapse(@builtin(global_invocation_id) id:vec3u) {{
-    let j = id.x + id.y * {stride}u;
-    if (j >= {count}u) {{ return; }}
-    let xy = vec4f(f32(j % {width}u), f32(j / {width}u), 0., 1.);
-    {body}
-    result[j] = {value};
-}}"#,
-        stride = cols * LANES,
-        body = shader.body,
-        value = shader.value
-    )?;
-    Ok((source, [cols, rows]))
+    let (sort, ty, offset) = match kind {
+        ComputeKind::RealIndices => (Sort::Real, "f32", "0.0"),
+        ComputeKind::WordPixels => (Sort::Word, "u32", "0.5"),
+    };
+    let shader = sample(arena, root, bindings, sort)?;
+    Ok(format!(
+        "@group(0) @binding(0) var<storage,read_write> out: array<{ty}>;\n\
+         @group(0) @binding(1) var<storage,read> args: array<f32>;\n\
+         @group(0) @binding(2) var<storage,read> tables: array<f32>;\n\
+         {declarations}@compute @workgroup_size({LANES}) fn collapse(@builtin(global_invocation_id) gid: vec3u) {{\n\
+         let idx = gid.x + gid.y * {stride}u;\n\
+         if (idx >= {total}u) {{ return; }}\n\
+         let xy = vec2f(f32(idx % {w}u) + {offset}, f32(idx / {w}u) + {offset});\n\
+         {}\n\
+         out[idx] = {};\n\
+         }}",
+        shader.body, shader.value
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pixelflow_ir::{
+        OpKind,
+        arena::{BufferDecl, BufferIdentity},
+    };
+
+    #[test]
+    fn compute_real_uses_index_coordinates_and_f32_output() {
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let slot = a.declare_uniform(pixelflow_ir::Uniform::new(1.5).decl());
+        let u = a.push_uniform(slot);
+        let sum = a.push_binary(OpKind::Add, x, y);
+        let root = a.push_binary(OpKind::Add, sum, u);
+        let wgsl = compute(
+            &a,
+            root,
+            [8, 4],
+            Wgsl {
+                tables: &[],
+                planes: &[],
+            },
+            ComputeKind::RealIndices,
+        )
+        .unwrap();
+        assert!(
+            wgsl.contains("var<storage,read_write> out: array<f32>;"),
+            "{wgsl}"
+        );
+        assert!(
+            wgsl.contains("@compute @workgroup_size(64) fn collapse"),
+            "{wgsl}"
+        );
+        assert!(wgsl.contains("if (idx >= 32u) { return; }"), "{wgsl}");
+        assert!(wgsl.contains("f32(idx % 8u) + 0.0"), "{wgsl}");
+        assert!(wgsl.contains("args[0u]"), "{wgsl}");
+    }
+
+    #[test]
+    fn compute_word_uses_pixel_centers_tables_and_u32_output() {
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let table = a.declare_buffer(BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 4,
+            height: 2,
+        });
+        let gathered = a.push_gather(table, x, y);
+        let root = a.push_unary(OpKind::TruncToInt, gathered);
+        let wgsl = compute(
+            &a,
+            root,
+            [5, 3],
+            Wgsl {
+                tables: &[(0, 8)],
+                planes: &[],
+            },
+            ComputeKind::WordPixels,
+        )
+        .unwrap();
+        assert!(
+            wgsl.contains("var<storage,read_write> out: array<u32>;"),
+            "{wgsl}"
+        );
+        assert!(wgsl.contains("if (idx >= 15u) { return; }"), "{wgsl}");
+        assert!(wgsl.contains("f32(idx % 5u) + 0.5"), "{wgsl}");
+        assert!(wgsl.contains("tables[0u + min(u32("), "{wgsl}");
+    }
+
+    #[test]
+    fn bound_and_open_tables_share_link_order() {
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let [left, right] = [7, 13].map(|width| {
+            let slot = a.declare_buffer(BufferDecl {
+                id: BufferIdentity::mint(),
+                width,
+                height: 1,
+            });
+            a.push_gather(slot, x, y)
+        });
+        let root = a.push_binary(OpKind::Add, left, right);
+        let source = compute(
+            &a,
+            root,
+            [4_194_305, 1],
+            Wgsl {
+                tables: &[(0, 7), (0, 13)],
+                planes: &[0],
+            },
+            ComputeKind::RealIndices,
+        )
+        .unwrap();
+        assert!(source.contains("@binding(3) var<storage,read> plane0"));
+        assert!(source.contains("plane0[min(u32("));
+        assert!(source.contains("tables[0u + min(u32("));
+        assert!(source.contains("gid.x + gid.y * 2097216u"));
+    }
+
+    #[test]
+    fn dispatch_covers_the_exact_half_open_domain() {
+        for n in [
+            1,
+            63,
+            64,
+            65,
+            65535 * 64,
+            65535 * 64 + 1,
+            1 << 24,
+            (1 << 24) + 1,
+        ] {
+            let [x, y] = grid([n, 1]).unwrap();
+            assert!(x <= 65535 && y <= 65535);
+            assert!(x * y * LANES >= n && x * y * LANES < n + y * LANES);
+        }
+        for extent in [
+            [0, 1],
+            [1, 0],
+            [1 << 22, 1 << 22],
+            [(1 << 24) + 2, 1],
+            [1, (1 << 24) + 2],
+        ] {
+            assert!(grid(extent).is_err());
+        }
+    }
 }

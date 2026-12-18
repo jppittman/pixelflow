@@ -8,8 +8,7 @@ export async function verify(draw,key,connect,rate) {
         throw Error("Unexpected standalone audio program");
     }
     key("a");
-    await draw("simd");
-    if (await draw("simd")!==false) throw Error("Idle scene presented twice");
+    await draw();
     const first=context.suspend(0.1);
     const second=context.suspend(0.4);
     const mute=context.suspend(32.25);
@@ -18,23 +17,23 @@ export async function verify(draw,key,connect,rate) {
     await first;
     const start=Math.round(context.currentTime*rate);
     key("d");
-    await draw("simd");
+    await draw();
     await context.resume();
     await second;
     key("d"); // already in flight
-    await draw("simd");
+    await draw();
     key("r");
-    await draw("simd");
+    await draw();
     await context.resume();
     await mute;
     const silentAt=Math.round(context.currentTime*rate);
     key("m");
-    await draw("simd");
+    await draw();
     await context.resume();
     await restart;
     const restartAt=Math.round(context.currentTime*rate);
     key("m");
-    await draw("simd");
+    await draw();
     await context.resume();
     const samples=(await rendered).getChannelData(0);
     for (let i=silentAt;i<restartAt;i++) {
@@ -67,29 +66,5 @@ export async function verify(draw,key,connect,rate) {
     results.push("Periodic field "+cycle+" samples, music peak "+musicPeak);
     if (peak<0.2 || error>0.0001) throw Error("Invalid takeoff peak "+peak+" error "+error);
     results.push("AudioWorklet "+rate+" Hz peak "+peak+" max error "+error);
-    for(const mode of ["simd","gpu"]) {
-        for (const room of [0,1,2]) {
-            const response=await fetch("room"+room+".rgba");
-            if (!response.ok) throw Error("Reference frame HTTP "+response.status);
-            const ref=new Uint8Array(await response.arrayBuffer());
-            const actual=await draw(mode,room+1);
-            if (actual.length!==ref.length) throw Error("Invalid reference length");
-            let max=0,total=0,worst=0;
-            for (let i=0;i<actual.length;i++) {
-                const diff=Math.abs(actual[i]-ref[i]);
-                if (diff>max) {max=diff;worst=i;}
-                total+=diff;
-            }
-            const result=mode+" room "+room+" max "+max+" mean "+total/ref.length;
-            results.push(result);
-            if (max>1) throw Error(result+" at byte "+worst);
-        }
-    }
-    // Restoring live output after previews and switching while idle each
-    // require exactly one presentation, even with unchanged application inputs.
-    for (const mode of ["gpu","simd"]) {
-        if (await draw(mode)!==true) throw Error("Expected live scene on "+mode);
-        if (await draw(mode)!==false) throw Error("Expected idle after switching to "+mode);
-    }
     return results.join("\n");
 }

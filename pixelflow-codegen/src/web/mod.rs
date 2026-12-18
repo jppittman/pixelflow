@@ -1,8 +1,6 @@
-//! Cross-compile packed pixel and real-valued fields. Targets share the
-//! optimizer and canonical argument order. Pixels use a read-only table
-//! image. Compute dispatches retain their inputs as separate planes.
+//! Cross-compile packed pixel kernels. Both targets share one optimized DAG,
+//! canonical argument order and contiguous, read-only f32 table image.
 mod wasm;
-use crate::backend::Backend;
 use pixelflow_ir::{ExprArena, ExprId, Kernel, LatticeShape, Uniform};
 pub use wasm::simd_bytes;
 type Error = Box<dyn std::error::Error>;
@@ -58,7 +56,7 @@ impl Pixels {
 }
 
 struct Browser;
-impl Backend for Browser {
+impl crate::backend::Backend for Browser {
     type Program = Graph;
     type Error = Error;
     fn emit(
@@ -87,65 +85,6 @@ impl Backend for Browser {
         })
     }
 }
-/// One real-valued WebGPU dispatch. Its binding order is canonical even
-/// if the optimizer eliminates a read. The driver supplies read-only inputs
-/// at bindings 2 and up, with defaults at 0 and a new output at 1.
-pub struct Compute {
-    /// Source of the collapse entry.
-    pub source: String,
-    /// Number of workgroups across and down.
-    pub groups: [u32; 2],
-    /// Exact output lattice, excluding dispatch padding.
-    pub extent: [u32; 2],
-    /// Captured argument values in link order.
-    pub defaults: Vec<f32>,
-    /// Input table identities and shapes in link order.
-    pub inputs: Vec<pixelflow_ir::arena::BufferDecl>,
-}
-
-impl Compute {
-    /// Compile an integer-indexed field through the ordinary browser backend.
-    pub fn compile(kernel: &Kernel, extent: [u32; 2]) -> Result<Self, Error> {
-        if extent.contains(&0) {
-            return Err("empty WebGPU lattice".into());
-        }
-        if extent
-            .iter()
-            .any(|&n| u64::from(n - 1) > pixelflow_ir::Fold::EXACT_BOUND)
-        {
-            return Err("WebGPU lattice coordinates must be exact in f32".into());
-        }
-        let plan = &kernel.link_signature().expanded;
-        let graph = Browser.compile(
-            kernel,
-            LatticeShape::new(extent),
-            &plan.buffers,
-            &plan.uniforms,
-        )?;
-        let (source, groups) =
-            crate::wgsl::compute(&graph.arena, graph.root, &graph.tables, extent)?;
-        Ok(Self {
-            source,
-            groups,
-            extent,
-            defaults: plan.uniforms.iter().map(|u| u.default).collect(),
-            inputs: plan.buffers.clone(),
-        })
-    }
-}
-
-/// Fragment code and its binding layout. The driver supplies table data on first use.
-pub struct Fragment {
-    /// WGSL for the packed field.
-    pub source: String,
-    /// Byte length of the immutable storage binding.
-    pub table_bytes: usize,
-    /// Argument positions in the canonical block.
-    pub slots: Vec<usize>,
-    /// Captured uniform values.
-    pub defaults: Vec<f32>,
-}
-
 fn slots(
     uniforms: &[pixelflow_ir::arena::UniformDecl],
     args: &[Uniform],
@@ -158,24 +97,6 @@ fn slots(
                 .ok_or_else(|| "missing browser uniform".into())
         })
         .collect()
-}
-
-/// Emit directly from the extracted row term, before its tables are populated.
-pub fn fragment(
-    rows: &(ExprArena, ExprId),
-    extent: [u32; 2],
-    args: &[Uniform],
-) -> Result<Fragment, Error> {
-    let (arena, root) = rows;
-    let graph = Browser.emit(arena, *root, LatticeShape::new(extent))?;
-    Ok(Fragment {
-        source: crate::wgsl::pixels(arena, *root, &graph.tables)?,
-        table_bytes: (graph.words as usize)
-            .checked_mul(4)
-            .ok_or("table byte count overflow")?,
-        slots: slots(arena.uniforms(), args)?,
-        defaults: arena.uniforms().iter().map(|u| u.default).collect(),
-    })
 }
 
 /// Compile a packed-word field sampled at pixel centers. Arguments are linked by identity.
@@ -197,7 +118,8 @@ pub fn pixels(kernel: &Kernel, extent: [u32; 2], args: &[Uniform]) -> Result<Pix
         }
         tables.extend(data.iter().flat_map(|x| x.to_le_bytes()));
     }
-    let graph = Browser.compile(kernel, shape, &plan.buffers, &plan.uniforms)?;
+    let graph =
+        crate::backend::Backend::compile(&Browser, kernel, shape, &plan.buffers, &plan.uniforms)?;
     Ok(Pixels {
         graph,
         tables,

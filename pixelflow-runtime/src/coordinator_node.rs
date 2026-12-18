@@ -172,13 +172,13 @@ pub(crate) enum CoordinatorInput {
     Completed(RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>),
 }
 pub(crate) fn coordinator_routes() -> actor_scheduler::mealy::Routes<
-    std::convert::Infallible,
+    !,
     RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>,
     CoordinatorData,
     CoordinatorInput,
 > {
     actor_scheduler::mealy::Routes {
-        control: |never| match never {},
+        control: |never| never,
         management: CoordinatorInput::Completed,
         data: CoordinatorInput::Command,
     }
@@ -476,7 +476,6 @@ mod node_tests {
     };
     use pixelflow_graphics::render::renderer::{RenderControl, RenderManagement};
     use std::collections::VecDeque;
-    use std::convert::Infallible;
 
     /// Scheduler tuning for the fixture: nothing here approaches the buffer, and the burst
     /// limit only has to be big enough that one pump drains a test's worth of messages.
@@ -601,7 +600,7 @@ mod node_tests {
         CoordinatorCore,
         CoordinatorWiring,
         SpscReceiver<CoordinatorData>,
-        NoLane<Infallible>,
+        NoLane<!>,
         SpscReceiver<RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>>,
     >;
 
