@@ -1,6 +1,6 @@
 # pixelflow-codegen/src/web
 
-**Is.** The common lowering and binding layout for browser pixel targets.
+**Is.** The common lowering and binding layout for browser targets.
 
 ## Owns
 Canonical uniform slots, captured defaults and contiguous table bytes.
@@ -8,7 +8,9 @@ The SIMD128 emitter supports contiguous images and JIT table directories.
 
 The common selector supplies all loops and guarded blocks. SIMD128 reuses
 locals by type and keeps outer values live across loop back edges. WGSL
-specializes the traversal to one fragment at its sample position.
+specializes the traversal to one fragment at its sample position or one
+real field value at an integer lattice point. Compute stages bind earlier
+outputs as read-only planes and guard the tail of the dispatch grid.
 
 ## Never
 Do not feed browser compilation through native ISA detection.

@@ -454,6 +454,12 @@ earlier stages without host readback. The [whole demand example](../pixelflow-co
 measures first use, and [choices](../pixelflow-core/examples/choices.rs) checks
 prepared execution.
 
+For a device in a browser, [WebGPU linkage](../pixelflow-core/src/lattice/quotient/web.rs)
+binds the same stages to slots at export. The [browser driver](../pixelflow-runtime/web/compute.js)
+uploads new inputs, dispatches all fields in order and reads back the final
+plane. See the [test page instructions](../pixelflow-runtime/web/README.md)
+and [measurements](results/2026-12-17-product-webgpu.md).
+
 ### Deferred compiler work
 
 1. **Backend legalization.** Keep reference expansion and differentiation

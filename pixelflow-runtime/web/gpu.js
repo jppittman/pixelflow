@@ -1,14 +1,19 @@
+export async function shader(device, path) {
+    const source = await fetch(path);
+    if (!source.ok) throw Error(path + " HTTP " + source.status);
+    const module = device.createShaderModule({code: await source.text()});
+    const {messages} = await module.getCompilationInfo();
+    if (messages.length) throw Error(messages.map(m => m.lineNum + ": " + m.message).join("\n"));
+    return module;
+}
+
 export async function webgpu(canvas, args, tableBytes, fail) {
     const adapter = await navigator.gpu?.requestAdapter();
     if (!adapter) throw Error("WebGPU adapter unavailable. Try WASM SIMD.");
     const device = await adapter.requestDevice();
     device.lost.then(info => fail(Error("GPU device lost: " + info.message)));
     device.onuncapturederror = event => fail(event.error);
-    const source = await fetch("pixels.wgsl");
-    if (!source.ok) throw Error("pixels.wgsl: HTTP " + source.status);
-    const module = device.createShaderModule({code: await source.text()});
-    const {messages} = await module.getCompilationInfo();
-    if (messages.length) throw Error(messages.map(m => m.lineNum + ": " + m.message).join("\n"));
+    const module = await shader(device, "pixels.wgsl");
     const format = navigator.gpu.getPreferredCanvasFormat();
     // Auto layout drops unused bindings for constant and table-free fields.
     const layout=device.createBindGroupLayout({entries:[0,1].map(binding=>({

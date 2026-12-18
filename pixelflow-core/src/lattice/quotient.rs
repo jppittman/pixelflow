@@ -1,6 +1,8 @@
 //! Ordered products of finite demands. Each producer is an ordinary field
 //! over a lattice. The plan contains no samples, only immutable edges to
 //! earlier planes. The same stages accept fresh snapshots on every pull.
+pub mod web;
+
 use crate::{
     DiscreteArgument, DiscreteManifold, DiscreteParam, IndexRange, Kernel, Lattice, Manifold,
     Monoid,

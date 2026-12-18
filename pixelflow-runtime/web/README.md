@@ -35,6 +35,41 @@ rows. The first SIMD draw links a Manifold to the image's PlaneCache.
 The first WebGPU draw completes the tables required for immutable storage.
 Rebuild the reactor, shader and layout together after changing a scene.
 
+## Pull a real-valued WebGPU field
+
+On the host, call `Lattice::index(n).on(WebGpu).compute(&field, &[parameter])`.
+Pass the graph to [`platform::export::compute`](../src/platform/export.rs).
+Serve the resulting manifest, binary data and shaders together with
+[`compute.js`](compute.js) and [`gpu.js`](gpu.js). A page with a WebGPU
+device can then use the exported field repeatedly.
+
+```js
+import {prepareCompute} from "./compute.js";
+const program = await prepareCompute(device, location.href);
+try {
+    const result = await program.pull([new Float32Array(n)]);
+    console.log(program.extent, result.length);
+} finally {
+    program.close();
+}
+```
+
+Each pull accepts a Float32Array per parameter in caller order. Uniform
+defaults and captured tables are fixed at export. Each returned array is
+an independent snapshot. Intermediate buffers stay on the GPU. The caller
+owns the device and its loss handler. Device limits, missing inputs,
+invalid lengths and shader failures reject the operation.
+
+To run the [example](../examples/product_export.rs) on loopback, execute
+these commands at the workspace root and open `http://127.0.0.1:8000/`.
+The [test page](compute.test.html) checks three concurrent pulls against
+an independent reference and verifies input and lifetime errors.
+
+```sh
+cargo run --locked --release -p pixelflow-runtime --example product_export -- target.noindex/product-web 44100
+(cd target.noindex/product-web && python3 ../../pixelflow-runtime/web/serve.py 8000)
+```
+
 ## Present sounds
 
 Create windows and bind their possible sounds before launch. Send a sound

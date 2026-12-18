@@ -1,4 +1,4 @@
-//! Emit a fixed-size RGBA scene for the browser.
+//! Emit fixed-size scenes and real-valued fields for the browser.
 use pixelflow_core::{Kernel, Uniform};
 use pixelflow_graphics::{
     render::{Pixel, Rgba8, packed::packed_kernel},
@@ -46,6 +46,49 @@ pub fn scene_with_planes(
         format!(
             r#"{{"tableBytes":{table_bytes},"extent":{size:?},"tablePages":{table_pages},"imagePages":{image_pages},"slots":{:?},"defaults":{:?}}}"#,
             p.slots, p.defaults
+        ),
+    )?;
+    Ok(())
+}
+
+/// Export real WebGPU stages. The index is the complete binding contract.
+/// Captured samples and defaults travel as little-endian bytes so that
+/// every bit pattern, including infinity, survives export.
+pub fn compute(dir: &Path, graph: &pixelflow_core::lattice::quotient::web::Graph) -> Result<()> {
+    use std::io::{BufWriter, Write};
+    fs::create_dir_all(dir)?;
+    let mut samples = BufWriter::new(fs::File::create(dir.join("compute.bin"))?);
+    let mut write = |table: &[f32]| -> Result<()> {
+        for x in table {
+            samples.write_all(&x.to_le_bytes())?;
+        }
+        Ok(())
+    };
+    let mut tables = vec![];
+    for data in &graph.tables {
+        tables.push(data.len());
+        write(data)?;
+    }
+    let mut steps = vec![];
+    for (i, dispatch) in graph.dispatches.iter().enumerate() {
+        let f = &dispatch.field;
+        fs::write(dir.join(format!("compute-{i}.wgsl")), &f.source)?;
+        write(&f.defaults)?;
+        steps.push(format!(
+            r#"{{"extent":{:?},"groups":{:?},"args":{},"inputs":{:?}}}"#,
+            f.extent,
+            f.groups,
+            f.defaults.len(),
+            dispatch.inputs
+        ));
+    }
+    samples.flush()?;
+    fs::write(
+        dir.join("compute.json"),
+        format!(
+            r#"{{"parameters":{:?},"tables":{tables:?},"steps":[{}]}}"#,
+            graph.parameters,
+            steps.join(",")
         ),
     )?;
     Ok(())

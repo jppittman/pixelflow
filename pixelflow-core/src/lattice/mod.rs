@@ -217,8 +217,10 @@ impl Lattice {
 
 impl<B> Lattice<B> {
     /// Select how this domain will be evaluated. No field is sampled here.
+    /// Operations require their own capability. A cross-compiler can
+    /// prepare stages without providing a local device to bake them.
     #[must_use]
-    pub fn on<T: LatticeBackend>(self, backend: T) -> Lattice<T> {
+    pub fn on<T>(self, backend: T) -> Lattice<T> {
         Lattice {
             extent: self.extent,
             backend,
