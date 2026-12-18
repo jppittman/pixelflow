@@ -1,6 +1,7 @@
-//! Linux executable code page implementation.
+//! Unix (Linux and macOS) executable code page implementation.
 //!
-//! Handles `mmap`, `mprotect`, and Linux ARM64 architectural instruction cache maintenance.
+//! Handles `mmap`, `mprotect`, and architecture/OS-specific instruction cache
+//! synchronization.
 
 use core::ptr;
 use libc::{
@@ -11,13 +12,13 @@ use libc::{
 use super::{CodePage, CompiledKernel};
 use crate::error::CompileError;
 
-/// A mapped, writable code page on Linux.
-pub(super) struct LinuxCodePage {
+/// A mapped, writable code page on Linux or macOS.
+pub(super) struct UnixCodePage {
     ptr: *mut u8,
     capacity: usize,
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn sync_instruction_cache(ptr: *mut u8, len: usize) {
     use core::arch::asm;
 
@@ -46,10 +47,18 @@ fn sync_instruction_cache(ptr: *mut u8, len: usize) {
     unsafe { asm!("dsb ish", "isb", options(nostack, preserves_flags)) };
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn sync_instruction_cache(ptr: *mut u8, len: usize) {
+    unsafe extern "C" {
+        fn sys_icache_invalidate(start: *mut core::ffi::c_void, size: usize);
+    }
+    unsafe { sys_icache_invalidate(ptr.cast::<core::ffi::c_void>(), len) };
+}
+
 #[cfg(not(target_arch = "aarch64"))]
 fn sync_instruction_cache(_ptr: *mut u8, _len: usize) {}
 
-impl CodePage for LinuxCodePage {
+impl CodePage for UnixCodePage {
     fn page_size() -> usize {
         let n = unsafe { sysconf(_SC_PAGESIZE) };
         assert!(n > 0, "sysconf(_SC_PAGESIZE) failed");
@@ -106,7 +115,7 @@ impl CodePage for LinuxCodePage {
     }
 }
 
-impl Drop for LinuxCodePage {
+impl Drop for UnixCodePage {
     fn drop(&mut self) {
         // As `CompiledKernel::drop`: the failure is a leak at best and nothing
         // can be done about it here, but it must not pass unremarked. This
@@ -120,12 +129,12 @@ impl Drop for LinuxCodePage {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::LinuxCodePage;
+    use super::UnixCodePage;
     use crate::emit::executable::CodePage;
 
-    /// `CompiledKernel`'s `Drop` (not this file's `LinuxCodePage::drop` —
+    /// `CompiledKernel`'s `Drop` (not this file's `UnixCodePage::drop` —
     /// `finish` wraps `self` in `ManuallyDrop` before that impl ever runs) is
     /// what owns unmapping the flipped page, and nothing in this crate reads
     /// it back to notice if that stopped happening: a `Drop` reduced to a
@@ -151,13 +160,13 @@ mod tests {
         // fresh page lands somewhere else. So a leak fails every attempt and
         // a race fails at most a few, which is what the bound is for.
         const ATTEMPTS: usize = 8;
-        let len = <LinuxCodePage as CodePage>::page_size();
+        let len = <UnixCodePage as CodePage>::page_size();
         let mut taken: Vec<*const u8> = Vec::new();
         for _ in 0..ATTEMPTS {
             // Content is irrelevant: this page is only ever mapped, never
             // executed.
             let code = [0x90u8];
-            let exec = LinuxCodePage::from_code(&code).expect("map + flip");
+            let exec = UnixCodePage::from_code(&code).expect("map + flip");
             let addr = exec.as_bytes().as_ptr();
             drop(exec);
 

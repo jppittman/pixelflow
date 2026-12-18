@@ -152,15 +152,10 @@ trait CodePage: Sized {
     }
 }
 
-#[cfg(target_os = "macos")]
-mod macos;
-#[cfg(target_os = "macos")]
-type NativeCodePage = macos::MacOsCodePage;
-
-#[cfg(target_os = "linux")]
-mod linux;
-#[cfg(target_os = "linux")]
-type NativeCodePage = linux::LinuxCodePage;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod unix;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+type NativeCodePage = unix::UnixCodePage;
 
 // =============================================================================
 // The one kernel ABI

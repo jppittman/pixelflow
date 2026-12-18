@@ -52,7 +52,7 @@ Values are names, registers are resources, `encode` makes no choice; a lane is
   `lanes_of::<B>()`: the CPU schedule is upstream of its backend (kernels-evaluate-kernels §3).
 - A branch displacement past its field panics (`DispField::write`,
   `patch_rel32`) rather than returning `Err`; no plan names it.
-- 11 item-level `cfg`s in `executable.rs`, its platform files and `mod.rs` are
+- 9 item-level `cfg`s in `executable.rs`, its platform file and `mod.rs` are
   baselined in `scripts/cfg_encapsulation_baseline.txt`.
 
 ## Decided in
