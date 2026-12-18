@@ -1,3 +1,5 @@
+//! Measure a weighted finite sum before and after extraction. The scalar
+//! reference below only verifies the outputs of the compiled lattice.
 use pixelflow_core::{DiscreteManifold as D, Kernel as K, Lattice};
 use pixelflow_ir::{LatticeShape, OpKind};
 use pixelflow_search::runtime::optimize_runtime;
@@ -12,7 +14,7 @@ fn main() {
                 let s = i.add(j);
                 s.le(&x)
                     .and(&s.ge(&x))
-                    .select(&a.at(i, &z).mul(&b.at(j, &z)), &z)
+                    .select(a.at(i, &z).mul(&b.at(j, &z)), &z)
             })
         })
         .linked();

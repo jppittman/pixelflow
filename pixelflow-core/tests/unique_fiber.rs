@@ -21,7 +21,7 @@ fn unique_index_respects_bounds_fractional_queries_and_identities() {
         (Monoid::MAX, f32::NEG_INFINITY),
     ] {
         let k = K::over(m, 3..67, |i| {
-            eq(&q, i).select(&i.add(&K::constant(2.)), &K::constant(id))
+            eq(&q, i).select(i.add(&K::constant(2.)), K::constant(id))
         });
         check(k, 145, |x| {
             let t = x * 0.5 - 2.;
@@ -38,7 +38,7 @@ fn translated_index_with_distinct_ranges_and_both_binders() {
     let q = K::x().mul(&K::constant(0.5)).sub(&K::constant(1.));
     let k = K::over(Monoid::SUM, 2..35, |i| {
         K::over(Monoid::SUM, 5..69, |j| {
-            eq(&j.add(i), &q).select(&j.sub(i), &K::constant(0.))
+            eq(&j.add(i), &q).select(j.sub(i), K::constant(0.))
         })
     })
     .linked();
@@ -70,7 +70,7 @@ fn multiple_preimages_and_nonidentity_terms_are_preserved() {
     let q = K::x();
     let two = K::constant(2.);
     check(
-        K::sum_over(35, |i| eq(&q, &i.max(&two)).select(&two, &K::constant(0.))),
+        K::sum_over(35, |i| eq(&q, &i.max(&two)).select(&two, K::constant(0.))),
         40,
         |x| 2. * (0..35).filter(|i| (*i).max(2) as f32 == x).count() as f32,
     );
@@ -78,8 +78,108 @@ fn multiple_preimages_and_nonidentity_terms_are_preserved() {
         (0..35).map(|i| if i as f32 == x { x } else { 2. }).sum()
     });
     check(
-        K::sum_over(35, |i| eq(i, &q.min(i)).select(&two, &K::constant(0.))),
+        K::sum_over(35, |i| eq(i, &q.min(i)).select(&two, K::constant(0.))),
         40,
         |x| 2. * (0..35).filter(|&i| i as f32 <= x).count() as f32,
     );
+}
+
+#[test]
+fn independent_inputs_weight_the_same_preimage_in_each_snapshot() {
+    use pixelflow_core::{DiscreteParam, IndexRange, Manifold};
+    use std::sync::Arc;
+    let (m, n) = (47u32, 71u32);
+    let size = (m + n + 3) as usize;
+    let a = DiscreteParam::new([m, 1]);
+    let b = DiscreteParam::new([n, 1]);
+    let z = K::constant(0.);
+    let k = K::sum_over(m, |i| {
+        K::sum_over(n, |j| {
+            let s = i.add(j);
+            let term = a.nearest().at(i, &z).mul(&b.nearest().at(j, &z));
+            K::x().le(&s).and(&s.le(&K::x())).select(term, &z)
+        })
+    })
+    .linked();
+    let shape = [size as u32, 1];
+    let (ref extracted, _) = *optimize_runtime(k.term(), LatticeShape::new(shape)).unwrap();
+    assert_eq!(
+        extracted
+            .dag()
+            .iter()
+            .filter(|node| node.kind() == OpKind::Reduce)
+            .count(),
+        1,
+        "one freely varying binder should survive"
+    );
+    let prepared = Manifold::compile(&k, shape);
+    for seed in [0, 7, 19] {
+        let left: Vec<_> = (0..m).map(|i| ((i + seed) % 9) as f32 - 4.).collect();
+        let right: Vec<_> = (0..n).map(|j| ((j * 3 + seed) % 11) as f32 - 5.).collect();
+        let mut expected = vec![0.; size];
+        for (i, x) in left.iter().enumerate() {
+            for (j, y) in right.iter().enumerate() {
+                expected[i + j] += x * y;
+            }
+        }
+        let bound =
+            prepared.with_inputs(&[b.snapshot(Arc::new(right)), a.snapshot(Arc::new(left))]);
+        let mut out = vec![f32::NAN; size];
+        Lattice::from_buffer(IndexRange::new(0, 0, size, 1), &mut out).collapse(&bound);
+        assert_eq!(out, expected, "seed={seed}");
+    }
+}
+
+#[test]
+fn translated_and_reflected_preimages_reject_fractional_queries_before_rounding() {
+    // With these offsets, adding a quarter can round into the binder range.
+    let q = K::x().mul(&K::constant(0.25)).sub(&K::constant(5.));
+    let lo = 4_194_304;
+    for reverse in [true, false] {
+        let k = K::over(Monoid::SUM, lo..lo + 13, |i| {
+            K::over(Monoid::MAX, lo..lo + 23, |j| {
+                let delta = if reverse { i.sub(j) } else { j.sub(i) };
+                let outside = delta.lt(&q).or(&q.lt(&delta));
+                outside.select(
+                    K::constant(f32::NEG_INFINITY),
+                    j.sub(&K::constant(lo as f32)),
+                )
+            })
+        });
+        check(k, 41, |x| {
+            let t = x * 0.25 - 5.;
+            (0..13)
+                .map(|i| {
+                    (0..23)
+                        .filter(|&j| (if reverse { i - j } else { j - i }) as f32 == t)
+                        .map(|j| j as f32)
+                        .fold(f32::NEG_INFINITY, f32::max)
+                })
+                .sum()
+        });
+    }
+}
+
+#[test]
+fn bounds_on_different_expressions_do_not_prove_equality() {
+    let one = K::constant(1.);
+    let k = K::sum_over(73, |i| {
+        i.ge(&K::x())
+            .and(&i.le(&K::x().add(&one)))
+            .select(&one, K::constant(0.))
+    });
+    check(k, 76, |x| {
+        (0..73)
+            .filter(|&i| (x..=x + 1.).contains(&(i as f32)))
+            .count() as f32
+    });
+}
+
+#[test]
+fn a_nested_body_keeps_its_own_index() {
+    let k = K::sum_over(31, |i| {
+        let nested = K::sum_over(11, |j| j.add(&i.mul(&K::constant(2.))));
+        eq(i, &K::x()).select(nested, K::constant(0.))
+    });
+    check(k, 35, |x| if x < 31. { 55. + 22. * x } else { 0. });
 }

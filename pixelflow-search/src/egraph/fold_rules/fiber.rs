@@ -1,31 +1,46 @@
-//! A fold masked by equality has at most one contributing index when
-//! the tested map is injective. Pull its body back to that index.
-//! Recognize the direct projection and a translation by an enclosing
-//! index. The latter needs both literal ranges to prove exact index sums.
+//! A fold restricted to a singleton preimage can evaluate its body at
+//! the inverse image. The mask still has to prove membership in the range.
+use super::super::quotient::{Comparison, variable};
 use super::*;
 
 pub(super) struct UniqueFiber;
 
-fn equality(g: &EGraph, mask: EClassId) -> Option<[EClassId; 2]> {
-    g.nodes(mask).find_map(|m| {
-        if let Some(pair) = binary(m, OpKind::Eq) {
-            return Some(pair);
-        }
-        let [a, b] = binary(m, OpKind::BitAnd)?;
-        for (l, r) in [(a, b), (b, a)] {
-            for pair in g.nodes(l).filter_map(|n| binary(n, OpKind::Le)) {
-                if g.nodes(r).any(|n| binary(n, OpKind::Ge) == Some(pair)) {
-                    return Some(pair);
-                }
-            }
-        }
-        None
+/// Invert a projection, a translation or a reflection. An enclosing
+/// literal range proves the offset exact. No assumption is made about
+/// the query's integrality, or the algebra of the selected term.
+fn inverse(
+    g: &EGraph,
+    [lhs, rhs]: [EClassId; 2],
+    binder: Binder,
+    outer: Option<Binder>,
+    plan: &mut PlanBuilder,
+) -> Option<(HeadRef, Variance)> {
+    let reads = g.variance(rhs);
+    if reads.depends_on(binder.var()) {
+        return None;
+    }
+    let target = HeadRef::Class(rhs);
+    let Some(parent) = outer else {
+        return variable(g, lhs, binder.var()).then_some((target, reads));
+    };
+    let reads = reads.union(Variance::from_var(parent.var()));
+    g.nodes(lhs).find_map(|n| {
+        let (a, b) = n.binary_operands()?;
+        let (offset, first) = if variable(g, a, parent.var()) && variable(g, b, binder.var()) {
+            (HeadRef::Class(a), true)
+        } else if variable(g, b, parent.var()) && variable(g, a, binder.var()) {
+            (HeadRef::Class(b), false)
+        } else {
+            return None;
+        };
+        let at = match n.op()? {
+            OpKind::Add => plan.op(OpKind::Sub, alloc::vec![target, offset]),
+            OpKind::Sub if first => plan.op(OpKind::Sub, alloc::vec![offset, target]),
+            OpKind::Sub => plan.op(OpKind::Add, alloc::vec![target, offset]),
+            _ => return None,
+        };
+        Some((at, reads))
     })
-}
-
-fn index(g: &EGraph, id: EClassId, b: Binder) -> bool {
-    g.nodes(id)
-        .any(|n| matches!(n,ENode::Var(v) if *v==b.var()))
 }
 
 fn solve(g: &EGraph, node: &ENode, outer: Option<(Fold, KnownRange)>) -> Option<RewriteAction> {
@@ -36,50 +51,46 @@ fn solve(g: &EGraph, node: &ENode, outer: Option<(Fold, KnownRange)>) -> Option<
     }
     let span = inner.range();
     let binder = fold.binder();
-    if let Some((b, range)) = outer {
-        if b.binder() == binder
+    if let Some((b, range)) = outer
+        && (b.binder() == binder
             || range.is_empty()
-            || range.range().end - 1 + (span.end - 1) > Fold::EXACT_BOUND
-        {
-            return None;
-        }
+            || range.range().end - 1 + (span.end - 1) > Fold::EXACT_BOUND)
+    {
+        return None;
     }
     g.nodes(body).find_map(|n| {
         if n.op() != Some(OpKind::If) {
             return None;
         }
-        let &[mask, term, unit] = n.children_slice() else {
+        let &[mask, yes, no] = n.children_slice() else {
             return None;
         };
-        if !g
-            .nodes(unit)
-            .any(|v| v.literal() == Some(fold.monoid().identity()))
-        {
+        let unit = |id| {
+            g.nodes(id)
+                .any(|v| v.literal() == Some(fold.monoid().identity()))
+        };
+        let (term, unit, inverted) = if unit(no) {
+            (yes, no, false)
+        } else if unit(yes) {
+            (no, yes, true)
+        } else {
             return None;
-        }
-        let [a, b] = equality(g, mask)?;
-        for (lhs, rhs) in [(a, b), (b, a)] {
-            if g.variance(rhs).depends_on(binder.var()) {
-                continue;
-            }
+        };
+        let [a, b] = Comparison::read(g, mask)?.equality(inverted)?;
+        for [lhs, rhs] in [[a, b], [b, a]] {
             let mut plan = PlanBuilder::default();
-            let target = HeadRef::Class(rhs);
-            let at = if let Some((parent, _)) = outer {
-                let offset = g.nodes(lhs).find_map(|n| {
-                    let [i, j] = binary(n, OpKind::Add)?;
-                    [(i, j), (j, i)].into_iter().find_map(|(i, j)| {
-                        (index(g, i, parent.binder()) && index(g, j, binder)).then_some(i)
-                    })
-                })?;
-                plan.op(OpKind::Sub, alloc::vec![target, HeadRef::Class(offset)])
-            } else {
-                if !index(g, lhs, binder) {
-                    continue;
-                }
-                target
+            let Some((at, introduces)) = inverse(
+                g,
+                [lhs, rhs],
+                binder,
+                outer.map(|(f, _)| f.binder()),
+                &mut plan,
+            ) else {
+                continue;
             };
-            // Check integrality before subtraction: a fractional target
-            // can round to an integer when shifted by a large index.
+            // Check integrality before inversion. A fractional query can
+            // round to an integer when shifted by a large offset.
+            let target = HeadRef::Class(rhs);
             let floor = plan.op(OpKind::Floor, alloc::vec![target]);
             let whole = plan.op(OpKind::Eq, alloc::vec![floor, target]);
             let lo = plan.constant(span.start as f32);
@@ -93,6 +104,7 @@ fn solve(g: &EGraph, node: &ENode, outer: Option<(Fold, KnownRange)>) -> Option<
                 term,
                 Substitution {
                     binder,
+                    introduces,
                     leaf: |_: &mut PlanBuilder, _| at,
                 },
             )?;

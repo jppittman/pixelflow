@@ -115,36 +115,88 @@ mod tests {
     }
 }
 
-fn classify(g: &EGraph, c: EClassId, i: u8, depth: u8) -> Option<Cells> {
-    if depth == 0 {
-        return None;
+impl Cells {
+    fn reverse(self) -> Self {
+        Self((self.0 & 1) << 2 | (self.0 & 2) | (self.0 & 4) >> 2)
     }
-    g.nodes(c).find_map(|node| {
-        let (a, b) = node.binary_operands()?;
-        let op = node.op()?;
-        if matches!(op, OpKind::BitAnd | OpKind::BitOr) {
-            let l = classify(g, a, i, depth - 1)?.0;
-            let r = classify(g, b, i, depth - 1)?.0;
-            return Some(Cells(if op == OpKind::BitAnd { l & r } else { l | r }));
-        }
-        let var = |id, v| g.nodes(id).any(|n| matches!(n,ENode::Var(j) if *j==v));
-        let bits = match op {
-            OpKind::Lt => 1,
-            OpKind::Eq => 2,
-            OpKind::Gt => 4,
-            OpKind::Le => 3,
-            OpKind::Ne => 5,
-            OpKind::Ge => 6,
-            _ => return None,
-        };
-        if var(a, i) && var(b, 0) {
-            Some(Cells(bits))
-        } else if var(a, 0) && var(b, i) {
-            Some(Cells((bits & 1) << 2 | (bits & 2) | (bits & 4) >> 2))
+}
+
+/// A set of order cells on one pair of expressions. Both exact preimages
+/// and product decomposition use this proof. Combining predicates on
+/// different operands would lose correlations and is never allowed.
+pub(super) struct Comparison {
+    operands: [EClassId; 2],
+    cells: Cells,
+}
+
+impl Comparison {
+    pub(super) fn read(g: &EGraph, mask: EClassId) -> Option<Self> {
+        // An e-class can refer back to itself after a merge. Bound both
+        // depth and total visits even on cyclic or heavily shared masks.
+        Self::visit(g, mask, 12, &mut 128)
+    }
+
+    fn visit(g: &EGraph, mask: EClassId, depth: u8, fuel: &mut u16) -> Option<Self> {
+        let next = depth.checked_sub(1)?;
+        g.nodes(mask).find_map(|n| {
+            *fuel = fuel.checked_sub(1)?;
+            let (a, b) = n.binary_operands()?;
+            let op = n.op()?;
+            if matches!(op, OpKind::BitAnd | OpKind::BitOr) {
+                let mut left = Self::visit(g, a, next, fuel)?;
+                let right = Self::visit(g, b, next, fuel)?;
+                let cells = right.orient(left.operands)?;
+                if op == OpKind::BitAnd {
+                    left.cells.0 &= cells.0;
+                } else {
+                    left.cells.0 |= cells.0;
+                }
+                return Some(left);
+            }
+            let cells = Cells(match op {
+                OpKind::Lt => 1,
+                OpKind::Eq => 2,
+                OpKind::Gt => 4,
+                OpKind::Le => 3,
+                OpKind::Ne => 5,
+                OpKind::Ge => 6,
+                _ => return None,
+            });
+            Some(Self {
+                operands: [g.find(a), g.find(b)],
+                cells,
+            })
+        })
+    }
+
+    fn orient(self, [a, b]: [EClassId; 2]) -> Option<Cells> {
+        if self.operands == [a, b] {
+            Some(self.cells)
+        } else if self.operands == [b, a] {
+            Some(self.cells.reverse())
         } else {
             None
         }
-    })
+    }
+
+    fn axes(self, graph: &EGraph, index: u8) -> Option<Cells> {
+        let [a, b] = self.operands;
+        if variable(graph, a, index) && variable(graph, b, 0) {
+            Some(self.cells)
+        } else if variable(graph, a, 0) && variable(graph, b, index) {
+            Some(self.cells.reverse())
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn equality(self, inverted: bool) -> Option<[EClassId; 2]> {
+        (self.cells.0 == if inverted { 5 } else { 2 }).then_some(self.operands)
+    }
+}
+
+pub(super) fn variable(g: &EGraph, id: EClassId, var: u8) -> bool {
+    g.nodes(id).any(|n| matches!(n,ENode::Var(j) if *j==var))
 }
 
 /// Common operands are identified by the same binder-only expression.
@@ -216,7 +268,7 @@ impl Family {
             .next()
             .expect("inserted predicate")
             .children_slice()[0];
-        let mut selected = classify(&graph, mask, binder, 12)?;
+        let mut selected = Comparison::read(&graph, mask)?.axes(&graph, binder)?;
         if invert {
             selected.0 ^= 7;
         }

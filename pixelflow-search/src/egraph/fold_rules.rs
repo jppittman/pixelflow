@@ -86,7 +86,7 @@ use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
-use pixelflow_ir::{Binder, Bound, Fold, KnownRange, Lit, Monoid, OpKind, ShiftCount};
+use pixelflow_ir::{Binder, Bound, Fold, KnownRange, Lit, Monoid, OpKind, ShiftCount, Variance};
 
 use super::graph::EGraph;
 use super::node::{EClassId, ENode};
@@ -161,6 +161,8 @@ pub(crate) struct PlanBuilder {
 struct Substitution<L> {
     /// The binder whose leaves are replaced.
     binder: Binder,
+    /// Free variables introduced by the replacement.
+    introduces: Variance,
     /// What a leaf becomes, given the builder to push onto and the leaf's
     /// own class.
     leaf: L,
@@ -207,9 +209,9 @@ impl PlanBuilder {
     /// and naming, unwalked, every class whose variance fact clears the
     /// binder.
     ///
-    /// Shared by both rules that substitute under a binder: `PeelFold`
-    /// (`binder := value`, a literal) and `HalveFold` (`binder := binder +
-    /// stride`), which differ only in what a leaf becomes. `leaf` receives
+    /// Shared by the rules that substitute under a binder: `PeelFold`
+    /// (a literal), `HalveFold` (binder plus stride), and `UniqueFiber`
+    /// (the inverse image of a query). `leaf` receives
     /// this builder (to push onto) and the binder leaf's own class (which
     /// `HalveFold` needs, to reference the unshifted binder in what it
     /// builds).
@@ -227,12 +229,11 @@ impl PlanBuilder {
     /// panicking inside saturation. The same holds of everything a bound is
     /// made of, so the walk keeps the site for every class under a bound.
     ///
-    /// The substitution itself adds no refused bit: a leaf becomes a literal or
-    /// the substituted binder plus its stride, and that binder is neither a
-    /// coordinate nor a nested fold's own (a fold that rebinds it is named
-    /// before it is entered), so a node this plan mints is as lawful as the
-    /// member it was read from. What the walk cannot see is the fact the graph
-    /// will read for it. A class's fact is seeded at birth and never repaired
+    /// A replacement cannot introduce free variables captured by a nested
+    /// binder or make one of its bounds read a forbidden variable. Peel
+    /// and halve introduce no new reads. The walk also cannot predict
+    /// the fact the graph will read for a rebuilt class. A class's fact is
+    /// seeded at birth and never repaired
     /// upward (`EGraph::variance` is what `add` reads), so a bound's class can
     /// be seeded wider than the bound as a term: because the bound resolves to
     /// a class that already exists, or because the plan mints a class for it
@@ -285,8 +286,18 @@ impl PlanBuilder {
                         return None;
                     }
                     let node = *site.member(egraph, class)?;
+                    if let Some((nested, ..)) = node.as_reduce()
+                        && substitution.introduces.depends_on(nested.binder().var())
+                    {
+                        return None;
+                    }
                     // The binder itself: the one place the substitution bites.
                     if matches!(node, ENode::Var(v) if v == binder.var()) {
+                        if let Site::Bound { fold } = site
+                            && !fold.bound_may_read(substitution.introduces)
+                        {
+                            return None;
+                        }
                         let at = (substitution.leaf)(self, class);
                         let done = Done { at, varies: true };
                         on_stack.remove(&class);
@@ -623,6 +634,7 @@ impl Rewrite for PeelFold {
             body,
             Substitution {
                 binder: fold.binder(),
+                introduces: Variance::CONST,
                 leaf: |plan: &mut PlanBuilder, _class| plan.constant(last as f32),
             },
         )?;
@@ -664,6 +676,7 @@ impl Rewrite for HalveFold {
             body,
             Substitution {
                 binder: fold.binder(),
+                introduces: Variance::CONST,
                 leaf: |plan: &mut PlanBuilder, class| {
                     let amount = plan.constant(stride as f32);
                     plan.op(OpKind::Add, alloc::vec![HeadRef::Class(class), amount])
@@ -1300,6 +1313,32 @@ mod tests {
         assert!(eligible(Fold::EXACT_BOUND - 2, 1));
         assert!(!eligible(Fold::EXACT_BOUND - 1, 1));
         assert!(!eligible(8, 2));
+    }
+
+    #[test]
+    fn pullback_cannot_capture_a_query_or_make_a_bound_vary() {
+        // Substitute i := t in a body containing a second fold.
+        let eligible = |query: u8, in_bound| {
+            let Factorable { eg, class, node } =
+                folded(fold_rules(), over(Monoid::SUM, 0..19), |g, i| {
+                    let inner = Fold::new(Monoid::SUM, binder(1));
+                    let t = g.add(ENode::Var(query));
+                    let hi = if in_bound {
+                        Bound::Value(i)
+                    } else {
+                        Bound::Lit(3)
+                    };
+                    let nested = g.add(ENode::reduce(inner, Bound::Lit(0), hi, i));
+                    let mask = g.add(ENode::apply(OpKind::Eq, &[t, i]));
+                    let z = g.add(ENode::constant(0.));
+                    g.add(ENode::apply(OpKind::If, &[mask, nested, z]))
+                });
+            fiber::UniqueFiber.apply(&eg, class, &node).is_some()
+        };
+        assert!(eligible(0, false));
+        assert!(!eligible(0, true));
+        assert!(!eligible(binder(1).var(), false));
+        assert!(eligible(binder(2).var(), true));
     }
 
     fn factor_only() -> Vec<Box<dyn Rewrite>> {

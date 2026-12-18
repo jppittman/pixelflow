@@ -423,6 +423,17 @@ reductions, tails and unsupported schedules retain the ordinary traversal.
 The grouping rule is specialized to ordered collection. Extending it to other
 targets requires target-specific pricing and execution tests.
 
+### Inverse images of a finite fold
+
+The [order analysis](../pixelflow-search/src/egraph/quotient.rs) describes
+a mask by its operands and a subset of less, equal and greater. Intersections
+and unions require the same pair, with their order corrected when necessary.
+The [fold rule](../pixelflow-search/src/egraph/fold_rules/fiber.rs)
+can pull the body back to one point when equality singles out a binder.
+A translation or reflection by an outer index works under a proof that
+the endpoint sums remain exact. The [example](../pixelflow-core/examples/fibers.rs)
+applies this law to two weighted inputs. See the [limits and timings](results/2026-12-17-inverse-images.md).
+
 ### Products of a finite demand and reduction
 
 An ordered column can have several equivalent implementations. The scalar
