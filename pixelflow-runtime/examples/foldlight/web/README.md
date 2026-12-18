@@ -1,6 +1,6 @@
 # Foldlight in a browser
 
-The [shared PixelFlow browser host](../../../web/README.md) handles startup, rendering and audio.
+The [shared PixelFlow browser host](../../../src/platform/web/README.md) handles startup, rendering and audio.
 Foldlight supplies its Rust application, controls and reference scenes.
 
 From the workspace root, install the stable Rust target once and run the local server.

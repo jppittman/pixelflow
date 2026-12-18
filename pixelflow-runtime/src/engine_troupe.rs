@@ -307,9 +307,15 @@ impl TroupeActor<Directory> for DriverActor<ActivePlatform> {
     }
 }
 
-impl Troupe {
+/// Running PixelFlow engine troupe — identical startup and play API across Linux, macOS, and Web.
+pub struct EngineTroupe {
+    pub(crate) inner: Troupe,
+}
+
+impl EngineTroupe {
     /// Start the platform and host the render coordinator on a green thread.
-    pub fn with_config(config: EngineConfig) -> Result<Self, RuntimeError> {
+    pub fn with_config(mut config: EngineConfig) -> Result<Self, RuntimeError> {
+        launch::configure(&mut config);
         let mut troupe = launch::troupe();
 
         // Create SPSC handles for initialization (each exposed() creates unique channels).
@@ -407,7 +413,7 @@ impl Troupe {
         // loop, the same kick `spawn_renderer`'s `RasterizerForwarder` gives itself.
         host_kick.waker().wake();
 
-        Ok(troupe)
+        Ok(Self { inner: troupe })
     }
 
     /// Get an unregistered engine handle.
@@ -415,7 +421,7 @@ impl Troupe {
     /// Creates a new SPSC producer for the engine actor.
     /// Must be called before `play()` (which consumes the builders).
     pub fn engine_handle(&mut self) -> crate::api::public::UnregisteredEngineHandle {
-        let handles = self.exposed();
+        let handles = self.inner.exposed();
         crate::api::public::UnregisteredEngineHandle::new(handles.engine)
     }
 
@@ -424,8 +430,13 @@ impl Troupe {
     /// Creates a new SPSC producer for the engine actor.
     /// Must be called before `play()` (which consumes the builders).
     pub fn raw_engine_handle(&mut self) -> crate::api::private::EngineActorHandle {
-        let handles = self.exposed();
+        let handles = self.inner.exposed();
         handles.engine
+    }
+
+    /// Drive the engine and platform actors using the active platform's event loop.
+    pub fn play(self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        launch::play(self.inner)
     }
 }
 

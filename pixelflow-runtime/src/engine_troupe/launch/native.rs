@@ -2,9 +2,15 @@ use super::super::*;
 use super::{Completion, Renderer};
 use actor_scheduler::ActorScheduler;
 
+pub(crate) fn configure(_config: &mut EngineConfig) {}
+
 pub(crate) fn troupe() -> Troupe {
     log::info!("JIT ISA tier: {}", pixelflow_codegen::isa::detect().name());
     Troupe::new_with_waker(Some(super::waker()))
+}
+
+pub(crate) fn play(troupe: Troupe) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    troupe.play()
 }
 
 /// Bridges the renderer's response channel straight into the render coordinator's own green

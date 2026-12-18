@@ -25,8 +25,6 @@ mod draw;
 use draw::Shader;
 
 use game::PARAMETERS;
-#[path = "foldlight/export.rs"]
-mod export;
 
 fn field(extent: [u32; 2]) -> (Rgba, [Uniform; PARAMETERS]) {
     let params = std::array::from_fn(|_| Uniform::new(0.));
@@ -53,12 +51,32 @@ mod simulation;
 
 fn main() -> anyhow::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("--web") {
-        return export::build(
-            std::env::args_os()
-                .nth(2)
-                .expect("--web needs an output directory")
-                .as_ref(),
+        let dir: std::path::PathBuf = std::env::args_os()
+            .nth(2)
+            .expect("--web needs an output directory")
+            .into();
+        std::fs::create_dir_all(&dir)?;
+        let mut audio = pixelflow_runtime::audio::AudioScene::default();
+        let _playback = sound::windows(&mut audio).map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        std::fs::write(dir.join("audio.pfl"), audio.export())?;
+        let (color, params) = field(SIZE);
+        let cpu = pixelflow_graphics::render::scene::compile_packed_for::<
+            pixelflow_graphics::render::Rgba8,
+        >(&color, SIZE);
+        let mut block = cpu.block();
+        let mut frame = pixelflow_graphics::render::Frame::<pixelflow_graphics::render::Rgba8>::new(
+            SIZE[0], SIZE[1],
         );
+        for room in 0..game::ROOMS.len() {
+            let args = game::reference(room);
+            for (arg, v) in params.into_iter().zip(args) {
+                block.set(arg, v).expect("reference uniform");
+            }
+            pixelflow_graphics::render::scene::Scene::Packed(cpu.frame_with(&block))
+                .render(&mut frame, 2);
+            std::fs::write(dir.join(format!("room{room}.rgba")), frame.as_bytes())?;
+        }
+        return Ok(());
     }
     let [width, height] = SIZE;
     let troupe = EngineTroupe::with_config(EngineConfig {

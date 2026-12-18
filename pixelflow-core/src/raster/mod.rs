@@ -164,11 +164,11 @@ pub(crate) fn rasterize(program: &Manifold, range: IndexRange, out: &mut [f32]) 
     host::dispatch(&raster, out);
 }
 
-#[cfg(target_os = "wasi")]
+#[cfg(target_arch = "wasm32")]
 mod wasi;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 use native as host;
-#[cfg(target_os = "wasi")]
+#[cfg(target_arch = "wasm32")]
 use wasi as host;
 
 pub(crate) use host::PRODUCT_RATES;

@@ -84,15 +84,6 @@ struct CpuEntry {
     pixels: Slot<Option<Arc<PixelTile>>>,
 }
 
-#[cfg(target_os = "wasi")]
-mod wasi {
-    impl super::CompiledKernel {
-        pub(super) fn as_bytes(&self) -> &[u8] {
-            self.module().1
-        }
-    }
-}
-
 impl CpuEntry {
     fn record(&self, code: &CompiledKernel) {
         let bytes = code.as_bytes().len();

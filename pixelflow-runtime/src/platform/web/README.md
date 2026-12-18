@@ -1,39 +1,23 @@
 # Running a PixelFlow application in the browser
 
-The [browser session](../src/platform/web/session.rs) accepts the same
-`Transducer<Input = EngineEvent, Output = Option<Scene>>` as
-`EngineHandle::register_transducer`. Keep the application constructor in
-shared Rust. Applications that compile scenes dynamically use the ordinary
-`SceneLattice` and `SceneProgram::bind`. Start them with
-`platform::web::launch(title, size, app, audio, uses_tab)` and use the SIMD renderer.
-The driver passes packed frames to the same raster pool as linked scenes.
-For a single fixed scene the host can also link a program at build time
-for both SIMD and WebGPU.
+The [browser session](session.rs) drives the same `EngineTroupe` API
+(`EngineTroupe::with_config`, `register_transducer`, `play`, and
+`play_with_audio`) as Linux and macOS. Keep the application constructor in
+shared Rust. Compile scenes with `SceneLattice` using `Lattice::new(extent)`
+for Wasm SIMD or `Lattice::new(extent).on(pixelflow_core::WebGpu)` for WebGPU.
 
-## Build a pair of examples
+## Build an example
 
-1. In the native example's `--web <directory>` path, call
-   [`platform::export::scene`](../src/platform/export.rs) with the extent,
-   RGBA field and ordered uniforms.
+1. Optional: if your application uses `AudioScene::export()`, generate `audio.pfl`
+   in `--web <directory>` (as in [Foldlight](../../../examples/foldlight.rs)).
 2. Add a WASI `cdylib` example named `<example>-web`. In its
-   [entry point](../examples/foldlight/web/mod.rs), load `web_scene!()`
-   into a `Bundle<N>` where N is the number of application uniforms.
-   Export `start` with the C ABI. Pass `bundle.program(extent)` into the
-   shared draw path and call `bundle.launch(title, app, audio, [])`.
-   Use an empty `AudioScene` for silent apps. The last argument accepts
-   optional preview input arrays for renderer comparisons.
+   [entry point](../../../examples/foldlight/web/mod.rs), compile the scene through
+   `Lattice` (`Cpu` or `WebGpu`), export `start` with the C ABI, and launch via
+   `EngineTroupe::with_config`, `register_transducer`, and `play` / `play_with_audio`.
 3. Install `wasm32-wasip1-threads` with rustup. From the workspace root run
-   `bash pixelflow-runtime/web/build.sh <package> <example>`. The script
-   sets `PIXELFLOW_BUILD` and packages the runtime in
-   `target.noindex/<example>-web`. Add your HTML and page module there.
-
-## Scene images
-
-The host exports a fixed extent and one argument layout. Both the image
-embedded in the WASI build and the WGSL fragment use the same extracted
-rows. The first SIMD draw links a Manifold to the image's PlaneCache.
-The first WebGPU draw completes the tables required for immutable storage.
-Rebuild the reactor, shader and layout together after changing a scene.
+   `bash pixelflow-runtime/src/platform/web/build.sh <package> <example>`. The script
+   packages the runtime in `target.noindex/<example>-web`. Add your HTML and
+   page module there.
 
 ## Present sounds
 
@@ -67,9 +51,9 @@ use the same queue. If several arrive before the next pull, the last wins.
 A full queue reports an error. A dropped static sender leaves its last presentation
 in place until it expires or the device closes.
 
-For dynamic windows, call `audio.reserve_windows(count)` before launch.
-On the browser principal after launch, use `web::with_engine` to send the
-returned command through `engine.send(Message::Management(AppManagement::Audio(command)))`.
+For dynamic windows, call `audio.reserve_windows(count)` before launch and
+send the returned `AppManagement::Audio(command)` through the `EngineHandle`
+returned by `register_transducer`, identical to native desktop applications.
 Send the request from `AudioManagement::create()` the same way and poll its
 reply on a later turn. Present through the granted lease. Send
 `AudioManagement::destroy(lease)` for ordered retirement. A full presentation
@@ -99,7 +83,7 @@ const runtime = await openRuntime({
     browserInput: true,
     fail,
 });
-const {input, select} = runtime.play();
+const {input} = runtime.play();
 ```
 
 With `browserInput` enabled, keyboard events are scoped to the mount and
@@ -110,19 +94,18 @@ its current screen uses Tab. Shift+Tab always navigates backward. Escape
 still reaches the application and releases the next Tab. Explain this
 shortcut next to the stage and reference it with `aria-describedby`.
 One primary touch acts as a left press. Release, cancellation and lost
-capture end the press. The driver maps CSS coordinates to logical pixels
-even when changing renderers. Use `input("a")` for an accessible HTML
+capture end the press. The driver maps CSS coordinates to logical pixels.
+Use `input("a")` for an accessible HTML
 shortcut. Avoid a second keyboard listener. Existing pages that supply
 their own input can leave `browserInput` off (the default).
 
-Call `select("gpu")` or `select("simd")` to present the current scene with
-either renderer. The principal accepts one frame at a time. Returning
-`None` on a frame request lets the browser sleep until input, a renderer
-change or a visibility event. Return a scene while animation needs another
+The principal accepts one frame at a time. Returning
+`None` on a frame request lets the browser sleep until input or a
+visibility event. Return a scene while animation needs another
 tick, even when a fixed simulation step has yet to elapse.
 
 The current host supports one fixed-size surface with a width divisible by
 four and table-free sound fields. The first input
 opens the audio device if the application binds or imports any sounds. See
-[Foldlight](../examples/foldlight/web/README.md) for native image comparisons,
+[Foldlight](../../../examples/foldlight/web/README.md) for native image comparisons,
 offline audio verification and concurrent startup checks.
