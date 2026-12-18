@@ -169,6 +169,15 @@ pub struct Canonical {
     pub uniforms: Vec<UniformDecl>,
 }
 
+#[cfg(feature = "std")]
+impl Canonical {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.key.capacity()
+            + self.buffers.capacity() * core::mem::size_of::<BufferDecl>()
+            + self.uniforms.capacity() * core::mem::size_of::<UniformDecl>()
+    }
+}
+
 impl Term<'_> {
     /// Canonical serialization of the subgraph this term reaches: a
     /// post-order walk from the root, children first to last, in which
@@ -1021,6 +1030,13 @@ mod tests {
         let mut b = ExprArena::new();
         let x = b.push_var(0);
         let rb = b.push_unary(OpKind::Neg, x);
+        // A name enters an arena only while something owns its referent
+        // (the store, and so the ownership check, is the `std` feature).
+        #[cfg(feature = "std")]
+        let _owners = [
+            crate::Kernel::from_parts(a.clone(), ra).by_ref(),
+            crate::Kernel::from_parts(b.clone(), rb).by_ref(),
+        ];
 
         let mut host = ExprArena::new();
         let ref_a = host.push_ref(a.term(ra).key());
@@ -1047,6 +1063,10 @@ mod tests {
     fn an_apply_is_keyed_by_its_name_and_its_warp() {
         let (a, ra) = circle(false);
         let key = a.term(ra).key();
+        // A name enters an arena only while something owns its referent
+        // (the store, and so the ownership check, is the `std` feature).
+        #[cfg(feature = "std")]
+        let _owner = crate::Kernel::from_parts(a.clone(), ra).by_ref();
 
         let build = |warp: &dyn Fn(&mut ExprArena) -> [ExprId; 2]| {
             let mut host = ExprArena::new();

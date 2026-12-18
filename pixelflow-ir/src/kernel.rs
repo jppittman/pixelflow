@@ -165,6 +165,11 @@ struct KernelData {
     /// merges two of these by cloning the `Arc` — a refcount bump, never a
     /// deep copy.
     buffers: BTreeMap<BufferIdentity, Arc<[f32]>>,
+    /// Strong pins for every [`KernelKey`](crate::key::KernelKey) referenced directly in this
+    /// kernel's layout (`Built::Piece` and `Built::Projection`). For
+    /// `Built::Apply`, the held `operands` already pin their subtrees.
+    #[cfg(feature = "std")]
+    refs: Option<Arc<[crate::store::KernelPin]>>,
 }
 
 /// What a kernel is built as (docs/language/2026-12-14-composition-shares.md).
@@ -225,9 +230,80 @@ impl<T> Memo<T> {
         self.0.get_or_init(|| alloc::boxed::Box::new(build()))
     }
 
+    #[cfg(feature = "std")]
+    fn peek(&self) -> Option<&T> {
+        self.0.get()
+    }
+
     #[cfg(test)]
     fn is_built(&self) -> bool {
         self.0.get().is_some()
+    }
+}
+
+#[cfg(feature = "std")]
+pub(crate) struct KernelHeapMeasure {
+    seen_kernels: std::collections::HashSet<usize>,
+    seen_rooted: std::collections::HashSet<usize>,
+    seen_buffers: std::collections::HashSet<usize>,
+    pub(crate) kernel_bytes: usize,
+    pub(crate) buffer_bytes: usize,
+}
+
+#[cfg(feature = "std")]
+impl KernelHeapMeasure {
+    pub(crate) fn new() -> Self {
+        Self {
+            seen_kernels: std::collections::HashSet::new(),
+            seen_rooted: std::collections::HashSet::new(),
+            seen_buffers: std::collections::HashSet::new(),
+            kernel_bytes: 0,
+            buffer_bytes: 0,
+        }
+    }
+
+    pub(crate) fn add(&mut self, root: &Kernel) {
+        let mut stack = alloc::vec![root];
+        while let Some(k) = stack.pop() {
+            let ptr = Arc::as_ptr(&k.inner) as usize;
+            if !self.seen_kernels.insert(ptr) {
+                continue;
+            }
+            let data = &*k.inner;
+            self.kernel_bytes += core::mem::size_of::<KernelData>()
+                + data.env.buffers.capacity() * core::mem::size_of::<BufferDecl>()
+                + data.env.uniforms.capacity() * core::mem::size_of::<UniformDecl>();
+            if let Some(layout) = data.layout.peek() {
+                self.kernel_bytes += core::mem::size_of::<Rooted<ExprData>>() + layout.heap_bytes();
+            }
+            if let Some(sig) = data.signature.get() {
+                self.kernel_bytes += core::mem::size_of::<LinkSignature>()
+                    + sig.expanded.heap_bytes()
+                    + sig.composition.as_ref().map_or(0, Vec::capacity);
+            }
+            for buf in data.buffers.values() {
+                let bptr = buf.as_ptr() as usize;
+                if self.seen_buffers.insert(bptr) {
+                    self.buffer_bytes += buf.len() * core::mem::size_of::<f32>();
+                }
+            }
+            match &data.built {
+                Built::Piece => {}
+                Built::Projection(rooted, _) => {
+                    let rptr = Arc::as_ptr(rooted) as usize;
+                    if self.seen_rooted.insert(rptr) {
+                        self.kernel_bytes +=
+                            core::mem::size_of::<Rooted<ExprData>>() + rooted.heap_bytes();
+                    }
+                }
+                Built::Apply(_, operands) => {
+                    self.kernel_bytes += operands.capacity() * core::mem::size_of::<Kernel>();
+                    for op in operands {
+                        stack.push(op);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -342,6 +418,26 @@ impl Kernel {
         env: Environment,
         buffers: BTreeMap<BufferIdentity, Arc<[f32]>>,
     ) -> Self {
+        #[cfg(feature = "std")]
+        let refs = {
+            let pins = crate::store::collect_pins(&rooted);
+            (!pins.is_empty()).then(|| Arc::from(pins))
+        };
+        Self::wrap_with_refs(
+            rooted,
+            env,
+            buffers,
+            #[cfg(feature = "std")]
+            refs,
+        )
+    }
+
+    fn wrap_with_refs(
+        rooted: Rooted<ExprData>,
+        env: Environment,
+        buffers: BTreeMap<BufferIdentity, Arc<[f32]>>,
+        #[cfg(feature = "std")] refs: Option<Arc<[crate::store::KernelPin]>>,
+    ) -> Self {
         Self {
             inner: Arc::new(KernelData {
                 #[cfg(feature = "std")]
@@ -350,6 +446,8 @@ impl Kernel {
                 layout: Memo::built(rooted),
                 env,
                 buffers,
+                #[cfg(feature = "std")]
+                refs,
             }),
         }
     }
@@ -502,6 +600,11 @@ impl Kernel {
             graph.entries().all(|entry| entry.retired_axis().is_none()),
             "Kernel::from_roots: retired coordinate axis"
         );
+        #[cfg(feature = "std")]
+        let refs: Option<Arc<[crate::store::KernelPin]>> = {
+            let pins = crate::store::collect_pins(&graph);
+            (!pins.is_empty()).then(|| Arc::from(pins))
+        };
         let graph = Arc::new(graph);
         (0..roots.len())
             .map(|index| {
@@ -509,6 +612,8 @@ impl Kernel {
                     Built::Projection(Arc::clone(&graph), index),
                     env.clone(),
                     BTreeMap::new(),
+                    #[cfg(feature = "std")]
+                    refs.clone(),
                 )
             })
             .collect()
@@ -573,13 +678,20 @@ impl Kernel {
             }
             merge_buffer_data(&mut buffers, &operand.inner.buffers);
         }
-        Self::deferred(Built::Apply(op, operands), env, buffers)
+        Self::deferred(
+            Built::Apply(op, operands),
+            env,
+            buffers,
+            #[cfg(feature = "std")]
+            None,
+        )
     }
 
     fn deferred(
         term: Built,
         env: Environment,
         buffers: BTreeMap<BufferIdentity, Arc<[f32]>>,
+        #[cfg(feature = "std")] refs: Option<Arc<[crate::store::KernelPin]>>,
     ) -> Self {
         let layout = Memo::empty();
         Self {
@@ -590,6 +702,8 @@ impl Kernel {
                 layout,
                 env,
                 buffers,
+                #[cfg(feature = "std")]
+                refs,
             }),
         }
     }
@@ -1271,8 +1385,8 @@ impl Kernel {
                 let r = open.splice_term(self.term());
                 Self::adopt(open, r, BTreeMap::new())
             };
-            let key = crate::store::KernelStore::intern(&code);
-            self.reference(key).substitute_at(cx, cy)
+            let (key, pin) = crate::store::KernelStore::intern_pinned(&code);
+            self.reference(key, pin).substitute_at(cx, cy)
         }
         #[cfg(not(feature = "std"))]
         self.substitute_at(cx, cy)
@@ -1425,17 +1539,19 @@ impl Kernel {
              to name it by",
             open.unwrap_or_default(),
         );
-        self.reference(crate::store::KernelStore::intern(self))
+        let (key, pin) = crate::store::KernelStore::intern_pinned(self);
+        self.reference(key, pin)
     }
 
     #[cfg(feature = "std")]
-    fn reference(&self, key: crate::key::KernelKey) -> Self {
+    fn reference(&self, key: crate::key::KernelKey, pin: crate::store::KernelPin) -> Self {
         let mut b = Builder::new();
         let r = b.push_ref(key);
-        Self::wrap(
+        Self::wrap_with_refs(
             b.finish(&[r]),
             self.inner.env.clone(),
             self.inner.buffers.clone(),
+            Some(Arc::from([pin])),
         )
     }
 
@@ -1485,6 +1601,8 @@ impl Kernel {
                 layout,
                 env: data.env.clone(),
                 buffers,
+                #[cfg(feature = "std")]
+                refs: data.refs.clone(),
             }),
         }
     }

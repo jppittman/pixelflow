@@ -367,6 +367,12 @@ pub struct ExprArena {
     /// static IR and contents are bound at JIT time; uniform values are
     /// bound per call.
     env: Environment,
+    /// Strong pins for every resident [`KernelKey`] pushed into this arena
+    /// (`ExprData::Ref` / `ExprData::Apply`), so open arenas keep their named
+    /// referents alive even after a temporary source [`Kernel`](crate::Kernel)
+    /// drops.
+    #[cfg(feature = "std")]
+    refs: alloc::collections::BTreeMap<KernelKey, crate::store::KernelPin>,
 }
 
 impl Default for ExprArena {
@@ -382,6 +388,8 @@ impl ExprArena {
         Self {
             builder: Builder::new(),
             env: Environment::new(),
+            #[cfg(feature = "std")]
+            refs: alloc::collections::BTreeMap::new(),
         }
     }
 
@@ -391,6 +399,8 @@ impl ExprArena {
         Self {
             builder: Builder::with_capacity(n, n),
             env: Environment::new(),
+            #[cfg(feature = "std")]
+            refs: alloc::collections::BTreeMap::new(),
         }
     }
 
@@ -399,6 +409,8 @@ impl ExprArena {
         self.builder.clear();
         self.env.buffers.clear();
         self.env.uniforms.clear();
+        #[cfg(feature = "std")]
+        self.refs.clear();
     }
 
     /// Number of nodes in the arena. This is the O(1) node count.
@@ -536,8 +548,36 @@ impl ExprArena {
     /// spends its arguments through. Structural: two pushes of equal `data`
     /// over equal `children` return the same id (see the module doc).
     fn intern(&mut self, data: ExprData, children: &[ExprId]) -> ExprId {
+        #[cfg(feature = "std")]
+        if let ExprData::Ref(key) | ExprData::Apply(key) = data {
+            self.pin_key(key);
+        }
         let dag_children: Vec<Id> = children.iter().copied().map(to_dag_id).collect();
         from_dag_id(self.builder.intern(data, &dag_children))
+    }
+
+    /// Take ownership of the kernel `key` names, for as long as this arena
+    /// holds a node naming it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `key` names no interned kernel. A name is only ever minted
+    /// from a kernel the store holds, so a key with nothing behind it means
+    /// its last owner was dropped while the key was still being carried
+    /// around as bare data. That is refused here, where the name enters a
+    /// graph, and not later when something tries to read through it.
+    #[cfg(feature = "std")]
+    fn pin_key(&mut self, key: KernelKey) {
+        if let alloc::collections::btree_map::Entry::Vacant(slot) = self.refs.entry(key) {
+            let pin = crate::store::KernelStore::pin(key).unwrap_or_else(|| {
+                panic!(
+                    "ExprArena: {key:?} names no interned kernel — its last owner was \
+                     dropped before the name was pushed here. Keep the `Kernel` or \
+                     `KernelPin` that owns it alive until an arena holds the name"
+                )
+            });
+            slot.insert(pin);
+        }
     }
 
     /// Push a `Var(i)` node.

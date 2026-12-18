@@ -256,9 +256,10 @@ fn search_with(
         }
         let mut unit = ExprArena::new();
         let entry = unit.splice(a, id);
-        let key = KernelStore::intern(&Kernel::from_parts(unit, entry));
+        let (key, pin) = KernelStore::intern_pinned(&Kernel::from_parts(unit, entry));
         leaves.insert(key, var[a.at(id)]);
         let leaf = caller.push_ref(key);
+        drop(pin);
         let args = [x, y].map(|arg| caller.splice_replacing(a, arg, &cuts));
         let k = KernelStore::resolve(callee).expect("application body");
         let r = caller.splice_term(k.linked().term());

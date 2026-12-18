@@ -68,7 +68,7 @@ pub use key::KernelKey;
 #[cfg(feature = "std")]
 pub mod store;
 #[cfg(feature = "std")]
-pub use store::KernelStore;
+pub use store::{KernelPin, KernelStore, StoreStats};
 
 /// A generic arena-backed DAG whose consumers never see the arena: nodes
 /// are named by a borrowed [`dag::Node`] handle, never a raw index.
