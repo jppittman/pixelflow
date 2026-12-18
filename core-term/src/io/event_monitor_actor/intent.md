@@ -33,7 +33,7 @@ private modules with `pub(super)` actors.
   `ReaderManagement`, `ParserManagement`, `WriterManagement` (one `Bind` each).
 
 ## Enforced by
-- Types: `PtyReader` has `type Control = Infallible`; `spawn(self)` and
+- Types: `PtyReader` has `type Control = !`; `spawn(self)` and
   `Troupe::play(self)` consume what they start; each actor's PTY is an
   `Option<Bound*>`, so no use precedes `Bind`.
 - Tests through the real surface in `mod.rs` (`troupe_delivers_output_and_child_exit`,

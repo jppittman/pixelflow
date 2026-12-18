@@ -40,26 +40,26 @@ pub(crate) struct RasterizerForwarder {
     /// (and the OS thread underneath it) actually exits instead of parking on an empty
     /// doorbell forever. `Quit`/`AppManagement::Quit`/`CloseRequested` also send `Shutdown`
     /// here directly; this is the fallback for whichever signal arrives second.
-    pub(crate) self_handle: Option<ActorHandle<Infallible, Infallible, Infallible>>,
+    pub(crate) self_handle: Option<ActorHandle<!, !, !>>,
 }
 
 impl ActorTypes for RasterizerForwarder {
-    type Data = Infallible;
-    type Control = Infallible;
-    type Management = Infallible;
+    type Data = !;
+    type Control = !;
+    type Management = !;
 }
 
-impl Actor<Infallible, Infallible, Infallible> for RasterizerForwarder {
-    fn handle_data(&mut self, msg: Infallible) -> HandlerResult {
-        match msg {}
+impl Actor<!, !, !> for RasterizerForwarder {
+    fn handle_data(&mut self, msg: !) -> HandlerResult {
+        msg
     }
 
-    fn handle_control(&mut self, msg: Infallible) -> HandlerResult {
-        match msg {}
+    fn handle_control(&mut self, msg: !) -> HandlerResult {
+        msg
     }
 
-    fn handle_management(&mut self, msg: Infallible) -> HandlerResult {
-        match msg {}
+    fn handle_management(&mut self, msg: !) -> HandlerResult {
+        msg
     }
 
     fn handle_os(&mut self, _status: SystemStatus) -> Result<ActorStatus, HandlerError> {
@@ -123,13 +123,12 @@ pub(crate) fn spawn_renderer(render_threads: usize, coordinator: Completion) -> 
     // Step 3: Run the forwarder as a real actor rather than a bare thread — it is addressable (a
     // real Shutdown on the Quit paths, not an implicit exit whenever the renderer happens to
     // drop its sender), managed the same way the rest of the troupe is. Its lanes are
-    // `Infallible`: nothing but `Shutdown` and the doorbell ever reaches it, so
+    // `!`: nothing but `Shutdown` and the doorbell ever reaches it, so
     // `data_buffer_size` of 1 is a formality.
     let mut builder = ActorBuilder::new(1, None);
     let self_handle = builder.add_producer();
     let forwarder_handle = builder.add_producer();
-    let mut forwarder_scheduler: ActorScheduler<Infallible, Infallible, Infallible> =
-        builder.build();
+    let mut forwarder_scheduler: ActorScheduler<!, !, !> = builder.build();
     let mut forwarder = RasterizerForwarder {
         response_rx,
         coordinator,
@@ -141,7 +140,7 @@ pub(crate) fn spawn_renderer(render_threads: usize, coordinator: Completion) -> 
             forwarder_scheduler.run(&mut forwarder);
         })
         .expect("failed to spawn renderer forwarder thread");
-    // The scheduler blocks on its doorbell until woken; with `Infallible` lanes there is no
+    // The scheduler blocks on its doorbell until woken; with `!` lanes there is no
     // message to send, so ring the doorbell directly to start the loop.
     forwarder_handle.waker().wake();
 

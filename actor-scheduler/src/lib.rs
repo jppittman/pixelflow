@@ -1302,8 +1302,8 @@ pub struct DedicatedThread<
     T,
     W,
     RD: mealy::Inbox,
-    RC: mealy::Inbox = mealy::NoLane<std::convert::Infallible>,
-    RM: mealy::Inbox = mealy::NoLane<std::convert::Infallible>,
+    RC: mealy::Inbox = mealy::NoLane<!>,
+    RM: mealy::Inbox = mealy::NoLane<!>,
 > where
     T: mealy::Transducer,
     W: mealy::Wiring<Out = T::Output>,
