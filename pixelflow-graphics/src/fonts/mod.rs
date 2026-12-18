@@ -6,13 +6,13 @@
 //! ## Architecture: Four Layers
 //!
 //! ```text
-//! Text Layer (text(), CachedText)
+//! Text Layer (text())
 //!      ↓
 //!      │  Layout: advances/kerning; one outline, placed
 //!      │
-//! Cache Layer (GlyphCache, CachedGlyph)
+//! Atlas Layer (GlyphAtlas)
 //!      ↓
-//!      │  Lattice::bake_pixels f32 AA coverage + bilinear read-back
+//!      │  Lattice::bake_pixels f32 AA coverage tiles in one buffer
 //!      │
 //! Coverage Layer (loop_blinn)
 //!      ↓
@@ -65,31 +65,27 @@
 //! one kernel over the whole plane, cut to an exact [`Support`]. Metrics
 //! come from `advance`/`kern` and their `*_by_id`/`*_scaled` variants.
 //!
-//! ## Layer 3: Glyph Caching (`cache` module)
+//! ## Layer 3: Glyph Atlas (`atlas` module)
 //!
-//! Analytical evaluation walks every curve per sample. `GlyphCache` bakes
-//! glyphs once per (character, size bucket): [`CachedGlyph::from_kernel`]
-//! JIT-compiles the fused kernel (global compile cache) and tabulates it
-//! over a `Lattice` into f32 coverage at pixel centers. Read-back goes
-//! through `pixelflow_core::BilinearSampler` — a JIT'd 4-tap gather kernel
-//! bound to the baked buffer — so fractional positions interpolate the
-//! baked AA coverage smoothly. See the `cache` module docs for the
-//! half-pixel coordinate convention.
+//! Analytical evaluation walks every curve per sample. [`GlyphAtlas`] bakes
+//! glyphs on first use into a uniform grid of square tiles in a single
+//! row-major `f32` coverage buffer (with a one-texel zero apron per tile so
+//! bilinear taps fade cleanly at tile edges). See the [`atlas`] module docs
+//! for the tile layout and growth protocol.
 //!
-//! ## Layer 4: Text Layout (`text` module and `CachedText`)
+//! ## Layer 4: Text Layout (`text` module)
 //!
 //! [`text()`](text::text) places outlines into one run and sums signed areas
-//! before clamping coverage. [`CachedText::new`] composes baked
-//! glyph samplers instead (with kerning), and is a `Kernel` just the same:
+//! before clamping coverage:
 //!
 //! ```ignore
-//! use pixelflow_graphics::fonts::{CachedText, Font, GlyphCache};
+//! use pixelflow_graphics::fonts::{Font, GlyphAtlas};
 //!
 //! let font = Font::parse(font_data).unwrap();
-//! let mut cache = GlyphCache::new();
-//! cache.warm_ascii(&font, 16.0, 1.0);
+//! let mut atlas = GlyphAtlas::new(16.0, 1.0, 128);
+//! atlas.warm(&font, ' '..='~');
 //!
-//! let text = CachedText::new(&font, &mut cache, "Hello, World!", 16.0, 1.0);
+//! let (u, v) = atlas.uv(&font, 'A');
 //! ```
 //!
 //! Both produce coverage in `[0, 1]`. Use [`Glyph::paint`] to blend two
@@ -104,13 +100,13 @@
 //! [`Support`]: loop_blinn::Support
 //!
 pub mod atlas;
-pub mod cache;
 #[cfg(any(unix, windows))]
 pub mod loader;
 pub use crate::vector::{loop_blinn, outline};
 pub mod text;
 pub mod ttf;
 
+#[cfg(test)]
 pub(crate) use pixelflow_core::lattice::PIXEL_CENTER;
 
 // Re-export font types (user-facing only)
@@ -133,6 +129,5 @@ pub use loader::MmapSource;
 // Re-export text
 pub use text::text;
 
-// Re-export cache
+// Re-export atlas
 pub use atlas::GlyphAtlas;
-pub use cache::{CachedGlyph, CachedText, GlyphCache};
