@@ -343,7 +343,10 @@ fn three_frames(ops: &mut MetalOps) {
             assert_eq!(w.frame.data.as_ptr().cast::<c_void>(), base.cast_const());
             assert_eq!(
                 (w.frame.width, w.frame.height),
-                (surface.frame_width as usize, surface.frame_height as usize)
+                (
+                    surface.physical.width as usize,
+                    surface.physical.height as usize
+                )
             );
             base
         })
@@ -509,8 +512,10 @@ fn no_leak_across_resizes(ops: &mut MetalOps) {
         // generation's resting frames, the renderer's comes back superseded, and the shown and
         // held ones are given back when displaced and dropped there.
         let resized = Surface {
-            frame_width: surface.frame_width + 40 * (step + 1),
-            frame_height: surface.frame_height + 20 * (step + 1),
+            physical: pixelflow_runtime::geometry::PhysicalSize::new(
+                surface.physical.width + 40 * (step + 1),
+                surface.physical.height + 20 * (step + 1),
+            ),
             ..surface
         };
         keeper.surface_changed(resized, |s| ops.allocate(s));

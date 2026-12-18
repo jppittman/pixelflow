@@ -81,7 +81,7 @@ impl Settings {
 
     fn frame(&mut self, target: FrameTarget) -> Option<Scene> {
         let s = target.surface;
-        let extent = [s.frame_width, s.frame_height];
+        let extent = s.physical.as_array();
         if self.view.as_ref().is_none_or(|v| v.extent != extent) {
             let [w, h] = extent.map(|n| n as f32);
             let screen = self
@@ -102,10 +102,13 @@ impl Settings {
             });
         }
         let view = self.view.as_mut().expect("compiled menu");
-        assert!(s.width_px > 0 && s.height_px > 0, "empty logical window");
+        assert!(
+            s.logical.width > 0 && s.logical.height > 0,
+            "empty logical window"
+        );
         view.pixels_per_point = [
-            s.frame_width as f32 / s.width_px as f32,
-            s.frame_height as f32 / s.height_px as f32,
+            s.physical.width as f32 / s.logical.width as f32,
+            s.physical.height as f32 / s.logical.height as f32,
         ];
         let values = [self.level, self.reset.value(&self.state)];
         let next = (target.generation, values);
@@ -134,16 +137,16 @@ impl Settings {
         let key = match event {
             Event::FocusLost => return Some(Input::Blur),
             Event::MouseClick {
-                x,
-                y,
+                position,
                 button: MouseButton::Left,
-            } => return self.pointer(Phase::Down, x, y),
+            } => return self.pointer(Phase::Down, position.x, position.y),
             Event::MouseRelease {
-                x,
-                y,
+                position,
                 button: MouseButton::Left,
-            } => return self.pointer(Phase::Up, x, y),
-            Event::MouseMove { x, y, .. } => return self.pointer(Phase::Move, x, y),
+            } => return self.pointer(Phase::Up, position.x, position.y),
+            Event::MouseMove { position, .. } => {
+                return self.pointer(Phase::Move, position.x, position.y);
+            }
             Event::KeyDown { key, .. } => key,
             _ => return None,
         };
@@ -214,16 +217,15 @@ fn main() -> anyhow::Result<()> {
 #[test]
 fn input_uses_the_presented_scale_and_only_frame_requests_draw() {
     use pixelflow_runtime::display::messages::{Surface as Window, WindowId};
+    use pixelflow_runtime::geometry::{LogicalPoint, LogicalSize, PhysicalSize};
     let mut app = Settings::new();
     let mut target = FrameTarget {
-        surface: Window {
-            id: WindowId::PRIMARY,
-            width_px: 320,
-            height_px: 180,
-            frame_width: 640,
-            frame_height: 360,
-            scale: 2.,
-        },
+        surface: Window::new(
+            WindowId::PRIMARY,
+            LogicalSize::new(320, 180),
+            PhysicalSize::new(640, 360),
+            2.,
+        ),
         generation: Generation::NONE.next(),
     };
     let mut pixels = pixelflow_graphics::Frame::<pixelflow_graphics::PlatformPixel>::new(640, 360);
@@ -240,8 +242,7 @@ fn input_uses_the_presented_scale_and_only_frame_requests_draw() {
     send(
         &mut app,
         Event::MouseClick {
-            x: 160,
-            y: 97,
+            position: LogicalPoint::new(160, 97),
             button: MouseButton::Left,
         },
     );
@@ -249,8 +250,7 @@ fn input_uses_the_presented_scale_and_only_frame_requests_draw() {
     send(
         &mut app,
         Event::MouseMove {
-            x: 310,
-            y: 0,
+            position: LogicalPoint::new(310, 0),
             mods: Default::default(),
         },
     );
@@ -258,8 +258,7 @@ fn input_uses_the_presented_scale_and_only_frame_requests_draw() {
     send(
         &mut app,
         Event::MouseRelease {
-            x: 10,
-            y: 0,
+            position: LogicalPoint::new(10, 0),
             button: MouseButton::Left,
         },
     );
@@ -281,14 +280,13 @@ fn input_uses_the_presented_scale_and_only_frame_requests_draw() {
     assert!(app.frame(target).is_some());
     target.generation = target.generation.next();
     assert!(app.frame(target).is_some());
-    target.surface.frame_width = 800;
-    target.surface.width_px = 400;
+    target.surface.physical.width = 800;
+    target.surface.logical.width = 400;
     assert!(app.frame(target).is_some());
     send(
         &mut app,
         Event::MouseClick {
-            x: 200,
-            y: 97,
+            position: LogicalPoint::new(200, 97),
             button: MouseButton::Left,
         },
     );

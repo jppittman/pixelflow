@@ -4,6 +4,7 @@ use pixelflow_runtime::display::messages::Surface;
 use pixelflow_runtime::display::messages::{DisplayControl, DisplayData, DisplayMgmt};
 use pixelflow_runtime::display::ops::{DriverOut, PlatformOps};
 use pixelflow_runtime::display::platform::PlatformActor;
+use pixelflow_runtime::geometry::{LogicalSize, PhysicalSize};
 use pixelflow_runtime::pixel::PlatformFrame;
 use std::sync::{Arc, Mutex};
 
@@ -33,7 +34,7 @@ impl PlatformOps for MockOps {
 
     fn allocate(&mut self, surface: &Surface) -> PlatformFrame {
         self.push_log("Allocate");
-        pixelflow_runtime::testing::frame(surface.frame_width, surface.frame_height)
+        pixelflow_runtime::testing::frame(surface.physical.width, surface.physical.height)
     }
 
     fn handle_data(&mut self, msg: DisplayData, _out: &mut DriverOut) -> HandlerResult {
@@ -111,8 +112,7 @@ fn platform_actor_delegation() {
             window: pixelflow_runtime::display::messages::Window {
                 id: pixelflow_runtime::api::private::WindowId(1),
                 frame: pixelflow_runtime::testing::frame(100, 100),
-                width_px: 100,
-                height_px: 100,
+                logical: LogicalSize::new(100, 100),
                 scale: 1.0,
                 generation: Default::default(),
             },
@@ -149,7 +149,7 @@ fn platform_ops_emit_without_an_engine() {
     impl PlatformOps for EmittingOps {
         const FRAMES: usize = 1;
         fn allocate(&mut self, surface: &Surface) -> PlatformFrame {
-            pixelflow_runtime::testing::frame(surface.frame_width, surface.frame_height)
+            pixelflow_runtime::testing::frame(surface.physical.width, surface.physical.height)
         }
         fn handle_data(&mut self, msg: DisplayData, out: &mut DriverOut) -> HandlerResult {
             let DisplayData::Present { window } = msg;
@@ -208,8 +208,7 @@ fn platform_ops_emit_without_an_engine() {
     let window = Window {
         id: WindowId(7),
         frame: pixelflow_runtime::testing::frame(4, 4),
-        width_px: 4,
-        height_px: 4,
+        logical: LogicalSize::new(4, 4),
         scale: 1.0,
         generation: Default::default(),
     };
@@ -239,15 +238,13 @@ fn check_demanded_pool<const N: usize>() {
     }
 
     impl<const N: usize> RetinaOps<N> {
-        fn surface(width: u32, height: u32) -> Surface {
-            Surface {
-                id: WindowId(1),
-                width_px: width,
-                height_px: height,
-                frame_width: width * 2,
-                frame_height: height * 2,
-                scale: 2.0,
-            }
+        fn surface(size: LogicalSize) -> Surface {
+            Surface::new(
+                WindowId(1),
+                size,
+                PhysicalSize::new(size.width * 2, size.height * 2),
+                2.0,
+            )
         }
     }
 
@@ -258,16 +255,16 @@ fn check_demanded_pool<const N: usize>() {
             self.allocated
                 .lock()
                 .unwrap()
-                .push((surface.frame_width, surface.frame_height));
-            pixelflow_runtime::testing::frame(surface.frame_width, surface.frame_height)
+                .push((surface.physical.width, surface.physical.height));
+            pixelflow_runtime::testing::frame(surface.physical.width, surface.physical.height)
         }
         fn handle_data(&mut self, _: DisplayData, _out: &mut DriverOut) -> HandlerResult {
             Ok(())
         }
         fn handle_control(&mut self, msg: DisplayControl, out: &mut DriverOut) -> HandlerResult {
-            if let DisplayControl::SetSize { width, height, .. } = msg {
+            if let DisplayControl::SetSize { size, .. } = msg {
                 out.event(DisplayEvent::Resized {
-                    surface: Self::surface(width, height),
+                    surface: Self::surface(size),
                 });
             }
             Ok(())
@@ -275,7 +272,7 @@ fn check_demanded_pool<const N: usize>() {
         fn handle_management(&mut self, msg: DisplayMgmt, out: &mut DriverOut) -> HandlerResult {
             if let DisplayMgmt::Create { settings } = msg {
                 out.event(DisplayEvent::WindowCreated {
-                    surface: Self::surface(settings.width, settings.height),
+                    surface: Self::surface(LogicalSize::new(settings.width, settings.height)),
                 });
             }
             Ok(())
@@ -320,15 +317,13 @@ fn check_demanded_pool<const N: usize>() {
     actor
         .handle_control(DisplayControl::SetSize {
             id: WindowId(1),
-            width: 45,
-            height: 25,
+            size: LogicalSize::new(45, 25),
         })
         .expect("intermediate resize");
     actor
         .handle_control(DisplayControl::SetSize {
             id: WindowId(1),
-            width: 50,
-            height: 20,
+            size: LogicalSize::new(50, 20),
         })
         .expect("resize");
     assert_eq!(*allocated.lock().unwrap(), vec![(80, 60); N]);
@@ -417,7 +412,7 @@ fn request_window_grants_spare_buffer_before_present_blits_in_same_pass() {
         const FRAMES: usize = 2;
 
         fn allocate(&mut self, surface: &Surface) -> PlatformFrame {
-            pixelflow_runtime::testing::frame(surface.frame_width, surface.frame_height)
+            pixelflow_runtime::testing::frame(surface.physical.width, surface.physical.height)
         }
 
         fn handle_data(&mut self, msg: DisplayData, out: &mut DriverOut) -> HandlerResult {
@@ -443,14 +438,7 @@ fn request_window_grants_spare_buffer_before_present_blits_in_same_pass() {
         fn handle_management(&mut self, msg: DisplayMgmt, out: &mut DriverOut) -> HandlerResult {
             if matches!(msg, DisplayMgmt::Create { .. }) {
                 out.event(DisplayEvent::WindowCreated {
-                    surface: Surface {
-                        id: WindowId(42),
-                        width_px: 100,
-                        height_px: 100,
-                        frame_width: 100,
-                        frame_height: 100,
-                        scale: 1.0,
-                    },
+                    surface: Surface::from_logical(WindowId(42), LogicalSize::new(100, 100), 1.0),
                 });
             }
             Ok(())

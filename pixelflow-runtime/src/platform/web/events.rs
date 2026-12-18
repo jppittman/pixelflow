@@ -2,6 +2,7 @@
 use super::EVENTS;
 use crate::{
     display::messages::{DisplayEvent, WindowId},
+    geometry::LogicalPoint,
     input::{KeySymbol, Modifiers, MouseButton},
 };
 
@@ -65,21 +66,20 @@ extern "C" fn mouse_button(down: bool, code: u8, x: i32, y: i32, mods: u8) {
         other => MouseButton::Other(other),
     };
     let id = WindowId::PRIMARY;
+    let position = LogicalPoint::from_logical_i32(x, y);
     let modifiers = Modifiers::from_bits(mods).expect("invalid browser button modifiers");
     send(if down {
         DisplayEvent::MouseButtonPress {
             id,
             button,
-            x,
-            y,
+            position,
             modifiers,
         }
     } else {
         DisplayEvent::MouseButtonRelease {
             id,
             button,
-            x,
-            y,
+            position,
             modifiers,
         }
     });
@@ -89,8 +89,7 @@ extern "C" fn mouse_button(down: bool, code: u8, x: i32, y: i32, mods: u8) {
 extern "C" fn mouse_move(x: i32, y: i32, mods: u8) {
     send(DisplayEvent::MouseMove {
         id: WindowId::PRIMARY,
-        x,
-        y,
+        position: LogicalPoint::from_logical_i32(x, y),
         modifiers: Modifiers::from_bits(mods).expect("invalid browser motion modifiers"),
     });
 }
@@ -101,8 +100,7 @@ extern "C" fn mouse_scroll(dx: f32, dy: f32, x: i32, y: i32, mods: u8) {
         id: WindowId::PRIMARY,
         dx,
         dy,
-        x,
-        y,
+        position: LogicalPoint::from_logical_i32(x, y),
         modifiers: Modifiers::from_bits(mods).expect("invalid browser scroll modifiers"),
     });
 }

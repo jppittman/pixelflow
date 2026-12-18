@@ -31,6 +31,7 @@
 //! - **Invariants**: Constraints that must always hold
 
 use crate::keys::{KeySymbol, Modifiers};
+use pixelflow_runtime::geometry::{LogicalPoint, LogicalSize};
 pub use pixelflow_runtime::input::Selection;
 use serde::{Deserialize, Serialize};
 
@@ -146,13 +147,13 @@ pub enum UserInputAction {
     ///
     /// # Fields
     ///
-    /// - `x_px`, `y_px`: Mouse position in logical pixels
+    /// - `position`: Mouse position in logical points
     ///
     /// # Coordinate System
     ///
-    /// Coordinates are in logical pixels (after DPI scaling). The emulator
+    /// Coordinates are in logical points (after DPI scaling). The emulator
     /// converts to cell coordinates (grid position) using its Layout.
-    StartSelection { x_px: u16, y_px: u16 },
+    StartSelection { position: LogicalPoint },
 
     /// Extend an ongoing selection.
     ///
@@ -169,8 +170,8 @@ pub enum UserInputAction {
     ///
     /// # Fields
     ///
-    /// - `x_px`, `y_px`: Mouse position in logical pixels (e.g., mouse drag)
-    ExtendSelection { x_px: u16, y_px: u16 },
+    /// - `position`: Mouse position in logical points (e.g., mouse drag)
+    ExtendSelection { position: LogicalPoint },
 
     /// Finalize and potentially clear a selection.
     ///
@@ -347,15 +348,14 @@ pub enum ControlEvent {
     ///
     /// # Fields
     ///
-    /// - `width_px`: New width in logical pixels
-    /// - `height_px`: New height in logical pixels
+    /// - `size`: New window size in logical points
     ///
     /// # Invariants
     ///
-    /// - The new grid size is derived deterministically from pixel dimensions
+    /// - The new grid size is derived deterministically from logical dimensions
     /// - Existing content is preserved (within new bounds) or truncated
     /// - Cursor is kept within valid bounds
-    Resize { width_px: u16, height_px: u16 },
+    Resize { size: LogicalSize },
 
     /// PTY has data ready to be read.
     ///

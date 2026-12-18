@@ -1,5 +1,6 @@
 pub use crate::api::private::WindowId;
 use crate::api::public::{CursorIcon, WindowDescriptor};
+use crate::geometry::{LogicalPoint, LogicalSize, PhysicalSize};
 use crate::input::{KeySymbol, Modifiers, MouseButton, Selection};
 use crate::pixel::PlatformFrame;
 
@@ -15,10 +16,8 @@ pub struct Window {
     pub id: WindowId,
     /// Current frame buffer for rendering.
     pub frame: PlatformFrame,
-    /// Width in physical pixels.
-    pub width_px: u32,
-    /// Height in physical pixels.
-    pub height_px: u32,
+    /// Logical layout extent in density-independent points.
+    pub logical: LogicalSize,
     /// Display scale factor (e.g., 2.0 for Retina).
     pub scale: f64,
     /// Which buffer this is. Carried by the buffer rather than tracked alongside it: a returned
@@ -39,8 +38,7 @@ impl Window {
         let Window {
             id,
             frame,
-            width_px,
-            height_px,
+            logical,
             scale,
             generation,
         } = self;
@@ -48,8 +46,7 @@ impl Window {
             frame,
             WindowMeta {
                 id,
-                width_px,
-                height_px,
+                logical,
                 scale,
                 generation,
             },
@@ -62,8 +59,7 @@ impl Window {
         Self {
             id: meta.id,
             frame,
-            width_px: meta.width_px,
-            height_px: meta.height_px,
+            logical: meta.logical,
             scale: meta.scale,
             generation: meta.generation,
         }
@@ -72,25 +68,60 @@ impl Window {
 
 /// The geometry the platform reported for a window.
 ///
-/// Two extents, deliberately both named: the scene is authored in **point space**, and the
-/// buffer is the platform's **sample lattice**, which is denser on a HiDPI display. They are
-/// equal on X11 and on a 1:1 Mac, which is exactly what makes conflating them a bug that only
-/// appears on hardware the author may not have. Carrying both is what lets the driver allocate
-/// the right buffer and the coordinator derive the point→pixel warp from the buffer it is
-/// handed, rather than from a scale factor tracked somewhere on the side.
-#[derive(Debug, Clone, Copy)]
+/// Two extents, deliberately both typed: the scene is laid out in **logical point space**
+/// ([`LogicalSize`]), and the buffer is the platform's **physical sample lattice**
+/// ([`PhysicalSize`]), which is denser on a HiDPI display. Carrying both as distinct types
+/// lets the driver allocate the exact device-pixel buffer and the app size its layout in
+/// points without unit confusion or fractional-DPI rounding drift.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Surface {
     pub id: WindowId,
-    /// Logical width in points — what the app lays out in.
-    pub width_px: u32,
-    /// Logical height in points.
-    pub height_px: u32,
-    /// Frame-buffer width in device pixels.
-    pub frame_width: u32,
-    /// Frame-buffer height in device pixels.
-    pub frame_height: u32,
+    /// Logical layout size in points — what the app lays out in.
+    pub logical: LogicalSize,
+    /// Authoritative frame-buffer size in device pixels.
+    pub physical: PhysicalSize,
     /// Display scale factor (e.g. 2.0 for Retina).
     pub scale: f64,
+}
+
+impl Surface {
+    /// Constructs a surface from explicit logical and physical extents.
+    #[must_use]
+    pub const fn new(
+        id: WindowId,
+        logical: LogicalSize,
+        physical: PhysicalSize,
+        scale: f64,
+    ) -> Self {
+        Self {
+            id,
+            logical,
+            physical,
+            scale,
+        }
+    }
+
+    /// Constructs a surface from an authoritative physical device-pixel extent (e.g. X11).
+    #[must_use]
+    pub fn from_physical(id: WindowId, physical: PhysicalSize, scale: f64) -> Self {
+        Self {
+            id,
+            logical: physical.to_logical(scale),
+            physical,
+            scale,
+        }
+    }
+
+    /// Constructs a surface from a logical point extent and display scale (e.g. macOS).
+    #[must_use]
+    pub fn from_logical(id: WindowId, logical: LogicalSize, scale: f64) -> Self {
+        Self {
+            id,
+            logical,
+            physical: logical.to_physical(scale),
+            scale,
+        }
+    }
 }
 
 /// Geometry and pool identity sampled together at the display tick.
@@ -140,8 +171,7 @@ impl std::fmt::Display for Generation {
 #[derive(Debug, Clone, Copy)]
 pub struct WindowMeta {
     pub id: WindowId,
-    pub width_px: u32,
-    pub height_px: u32,
+    pub logical: LogicalSize,
     pub scale: f64,
     /// Which buffer this render was aimed at, so a completion arriving after a resize can be
     /// recognised as aimed at a buffer that no longer exists.
@@ -263,11 +293,7 @@ pub enum DisplayControl {
     ///     height: 1080,
     /// }))?;
     /// ```
-    SetSize {
-        id: WindowId,
-        width: u32,
-        height: u32,
-    },
+    SetSize { id: WindowId, size: LogicalSize },
 
     /// Change the mouse cursor icon.
     ///
@@ -507,29 +533,25 @@ pub enum DisplayEvent {
     MouseButtonPress {
         id: WindowId,
         button: MouseButton,
-        x: i32,
-        y: i32,
+        position: LogicalPoint,
         modifiers: Modifiers,
     },
     MouseButtonRelease {
         id: WindowId,
         button: MouseButton,
-        x: i32,
-        y: i32,
+        position: LogicalPoint,
         modifiers: Modifiers,
     },
     MouseMove {
         id: WindowId,
-        x: i32,
-        y: i32,
+        position: LogicalPoint,
         modifiers: Modifiers,
     },
     MouseScroll {
         id: WindowId,
         dx: f32,
         dy: f32,
-        x: i32,
-        y: i32,
+        position: LogicalPoint,
         modifiers: Modifiers,
     },
     FocusGained {

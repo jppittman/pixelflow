@@ -9,6 +9,7 @@ pub mod display;
 pub(crate) mod engine_core;
 pub mod engine_troupe;
 pub mod error;
+pub mod geometry;
 pub mod input;
 pub mod pixel;
 pub mod platform;
