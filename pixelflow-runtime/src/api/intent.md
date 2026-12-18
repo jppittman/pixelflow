@@ -11,6 +11,9 @@ into that frame, or with `Skipped`. `public.rs` is what an application sees;
 - The application's lanes, by type: `EngineEvent` out (`Control`, `Management`,
   `Data`), `AppManagement` and `AppData` in. Which lane a message rides is
   decided once, by which enum holds it.
+- Mouse input uses the semantic `MouseButton` from [input.rs](../input.rs).
+  Native button numbers are decoded by the backend before the display message;
+  the engine forwards the enum unchanged. Scrolling has its own event.
 - The engine's own message set, handle types, burst and buffer sizes.
 - Registration order. Both entry points consume `UnregisteredEngineHandle`.
   `register` sends `RegisterApp` for an external application.

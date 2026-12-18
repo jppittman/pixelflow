@@ -74,6 +74,10 @@ canonicalize each optimization unit
   drawable geometry to its generation. The [window keeper](../pixelflow-runtime/src/display/window_keeper.rs)
   waits for demand before allocating the latest pool. Applications can
   defer size-dependent compilation until a frame is requested.
+- [Input](../pixelflow-runtime/src/input.rs) shares a semantic button vocabulary
+  across the Cocoa, X11 and web adapters. Only those adapters interpret native
+  button numbers. The [engine](../pixelflow-runtime/src/engine_core.rs) relays
+  typed input to the application; scrolling stays a separate event.
 - **Local.** [Audio](../pixelflow-runtime/src/audio.rs) pulls one-row
   rectangles through the same [bound manifold](../pixelflow-core/src/lattice/manifold.rs)
   traversal as graphics. Known region shapes can be compiled before demand.

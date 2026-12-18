@@ -156,7 +156,7 @@ pub enum EngineEventManagement {
     /// # Arguments
     ///
     /// - `x`, `y`: Click position in logical pixels
-    /// - `button`: Which button was clicked (left=0, right=1, middle=2, etc.)
+    /// - `button`: Platform-independent identity of the button pressed
     MouseClick { x: u32, y: u32, button: MouseButton },
 
     /// Mouse button released.
@@ -170,7 +170,7 @@ pub enum EngineEventManagement {
     /// # Arguments
     ///
     /// - `x`, `y`: Release position in logical pixels
-    /// - `button`: Which button was released
+    /// - `button`: Platform-independent identity of the button released
     MouseRelease { x: u32, y: u32, button: MouseButton },
 
     /// Mouse moved.

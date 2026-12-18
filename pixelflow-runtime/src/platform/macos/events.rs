@@ -7,14 +7,6 @@ use crate::display::messages::DisplayEvent;
 use crate::input::{KeySymbol, Modifiers, MouseButton};
 use crate::platform::macos::cocoa::{NSEvent, event_type};
 
-fn map_button(ty: u64) -> MouseButton {
-    match ty {
-        event_type::LEFT_MOUSE_DOWN | event_type::LEFT_MOUSE_UP => MouseButton::Left,
-        event_type::RIGHT_MOUSE_DOWN | event_type::RIGHT_MOUSE_UP => MouseButton::Right,
-        _ => panic!("unexpected mouse button event {ty}"),
-    }
-}
-
 /// Maps an `NSEvent` to a `DisplayEvent`, if applicable.
 /// `window_height` is needed to flip Y coordinates (macOS origin is bottom-left).
 #[must_use]
@@ -35,21 +27,23 @@ pub fn map_event(event: NSEvent, window_height: f64) -> Option<DisplayEvent> {
                 text: Some(text),
             })
         }
-        event_type::LEFT_MOUSE_DOWN | event_type::RIGHT_MOUSE_DOWN => {
+        event_type::LEFT_MOUSE_DOWN
+        | event_type::RIGHT_MOUSE_DOWN
+        | event_type::OTHER_MOUSE_DOWN => {
             let pos = event.location_in_window();
             Some(DisplayEvent::MouseButtonPress {
                 id: WindowId::PRIMARY,
-                button: map_button(ty),
+                button: map_mouse_button(event.button_number())?,
                 x: pos.x as i32,
                 y: (window_height - pos.y) as i32,
                 modifiers: map_modifiers(event.modifier_flags()),
             })
         }
-        event_type::LEFT_MOUSE_UP | event_type::RIGHT_MOUSE_UP => {
+        event_type::LEFT_MOUSE_UP | event_type::RIGHT_MOUSE_UP | event_type::OTHER_MOUSE_UP => {
             let pos = event.location_in_window();
             Some(DisplayEvent::MouseButtonRelease {
                 id: WindowId::PRIMARY,
-                button: map_button(ty),
+                button: map_mouse_button(event.button_number())?,
                 x: pos.x as i32,
                 y: (window_height - pos.y) as i32,
                 modifiers: map_modifiers(event.modifier_flags()),
@@ -57,7 +51,8 @@ pub fn map_event(event: NSEvent, window_height: f64) -> Option<DisplayEvent> {
         }
         event_type::MOUSE_MOVED
         | event_type::LEFT_MOUSE_DRAGGED
-        | event_type::RIGHT_MOUSE_DRAGGED => {
+        | event_type::RIGHT_MOUSE_DRAGGED
+        | event_type::OTHER_MOUSE_DRAGGED => {
             let pos = event.location_in_window();
             Some(DisplayEvent::MouseMove {
                 id: WindowId::PRIMARY,
@@ -81,6 +76,18 @@ pub fn map_event(event: NSEvent, window_height: f64) -> Option<DisplayEvent> {
         }
         _ => None,
     }
+}
+
+fn map_mouse_button(button_number: isize) -> Option<MouseButton> {
+    Some(match button_number {
+        0 => MouseButton::Left,
+        1 => MouseButton::Right,
+        2 => MouseButton::Middle,
+        3 => MouseButton::Back,
+        4 => MouseButton::Forward,
+        other @ 5.. => MouseButton::Auxiliary(u8::try_from(other - 5).ok()?),
+        _ => return None,
+    })
 }
 
 fn map_modifiers(flags: u64) -> Modifiers {
@@ -224,10 +231,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mouse_buttons_match_on_press_and_release() {
-        assert_eq!(map_button(event_type::LEFT_MOUSE_DOWN), MouseButton::Left);
-        assert_eq!(map_button(event_type::LEFT_MOUSE_UP), MouseButton::Left);
-        assert_eq!(map_button(event_type::RIGHT_MOUSE_DOWN), MouseButton::Right);
-        assert_eq!(map_button(event_type::RIGHT_MOUSE_UP), MouseButton::Right);
+    fn cocoa_mouse_buttons_map_to_platform_independent_identities() {
+        for (code, expected) in [
+            (0, MouseButton::Left),
+            (1, MouseButton::Right),
+            (2, MouseButton::Middle),
+            (3, MouseButton::Back),
+            (4, MouseButton::Forward),
+            (5, MouseButton::Auxiliary(0)),
+            (6, MouseButton::Auxiliary(1)),
+            (260, MouseButton::Auxiliary(255)),
+        ] {
+            assert_eq!(map_mouse_button(code), Some(expected));
+        }
+    }
+
+    #[test]
+    fn cocoa_invalid_button_numbers_are_ignored() {
+        for code in [-1, 261, isize::MAX] {
+            assert_eq!(map_mouse_button(code), None);
+        }
+    }
+
+    #[test]
+    fn cocoa_other_mouse_events_are_spatial() {
+        assert!(event_type::is_spatial(event_type::OTHER_MOUSE_DOWN));
+        assert!(event_type::is_spatial(event_type::OTHER_MOUSE_UP));
+        assert!(event_type::is_spatial(event_type::OTHER_MOUSE_DRAGGED));
+        assert!(!event_type::is_spatial(event_type::KEY_DOWN));
+        assert!(!event_type::is_spatial(event_type::SCROLL_WHEEL));
     }
 }
