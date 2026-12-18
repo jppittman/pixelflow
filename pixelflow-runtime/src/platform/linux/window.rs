@@ -5,6 +5,7 @@
 use super::connection::Connection;
 use super::memory::SharedSegment;
 use crate::api::public::{ColorSpace, CursorIcon, WindowDescriptor};
+use crate::display::messages::{Surface, WindowId};
 use crate::error::RuntimeError;
 use crate::input::Selection;
 use crate::platform::PlatformFrame;
@@ -21,6 +22,56 @@ use x11::{xlib, xshm};
 const XC_ARROW: u32 = 2;
 const XC_HAND2: u32 = 60;
 const XC_XTERM: u32 = 152;
+
+/// X11 reference DPI corresponding to a 1.0x logical-to-device scale factor.
+const STANDARD_DPI: f64 = 96.0;
+
+fn sanitize_scale(scale: f64) -> f64 {
+    if scale.is_normal() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
+}
+
+/// Parses an `Xft.dpi` resource string into a positive finite scale factor,
+/// falling back to `1.0` for missing, non-numeric, non-finite, or non-positive values.
+pub(super) fn scale_factor_from_dpi(dpi_str: &str) -> f64 {
+    let Ok(dpi) = dpi_str.trim().parse::<f64>() else {
+        return 1.0;
+    };
+    if !dpi.is_normal() || dpi <= 0.0 {
+        return 1.0;
+    }
+    sanitize_scale(dpi / STANDARD_DPI)
+}
+
+/// Converts a logical-point window dimension to X11 device pixels (minimum 1).
+pub(super) fn logical_to_physical(logical: u32, scale: f64) -> u32 {
+    let scale = sanitize_scale(scale);
+    (f64::from(logical) * scale)
+        .round()
+        .clamp(1.0, f64::from(u32::MAX)) as u32
+}
+
+/// Converts an X11 device-pixel window dimension to logical points (minimum 1).
+pub(super) fn physical_to_logical(physical: u32, scale: f64) -> u32 {
+    let scale = sanitize_scale(scale);
+    (f64::from(physical) / scale)
+        .round()
+        .clamp(1.0, f64::from(u32::MAX)) as u32
+}
+
+/// Converts an X11 device-pixel pointer coordinate to logical points.
+///
+/// Uses floor division so every device pixel inside a logical cell `[c, c+1)`
+/// maps into that cell rather than spilling into the next cell at its right/bottom edge.
+pub(super) fn physical_coord_to_logical(coord: i32, scale: f64) -> i32 {
+    let scale = sanitize_scale(scale);
+    (f64::from(coord) / scale)
+        .floor()
+        .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct SelectionAtoms {
@@ -80,6 +131,30 @@ impl X11Window {
         self.connection.display()
     }
 
+    /// Window logical dimensions in points, derived from its X11 device-pixel size.
+    #[must_use]
+    pub fn logical_size(&self) -> (u32, u32) {
+        (
+            physical_to_logical(self.width, self.scale_factor),
+            physical_to_logical(self.height, self.scale_factor),
+        )
+    }
+
+    /// Surface geometry reporting logical points in `width_px`/`height_px` and
+    /// raw X11 device pixels in `frame_width`/`frame_height`.
+    #[must_use]
+    pub fn surface(&self, id: WindowId) -> Surface {
+        let (width_px, height_px) = self.logical_size();
+        Surface {
+            id,
+            width_px,
+            height_px,
+            frame_width: self.width,
+            frame_height: self.height,
+            scale: self.scale_factor,
+        }
+    }
+
     pub fn new(
         settings: &WindowDescriptor,
         waker: &X11Waker,
@@ -90,6 +165,17 @@ impl X11Window {
         let ColorSpace::Srgb = settings.color_space;
         let display = connection.display();
         unsafe {
+            // Query Xft.dpi before creating the window so logical WindowDescriptor
+            // dimensions can be scaled to X11 device pixels.
+            xlib::XrmInitialize();
+            let resource_string = xlib::XResourceManagerString(display);
+            let xrm_db = if resource_string.is_null() {
+                None
+            } else {
+                Some(xlib::XrmGetStringDatabase(resource_string))
+            };
+            let scale_factor = Self::query_scale_factor(xrm_db);
+
             let screen = xlib::XDefaultScreen(display);
             let root = xlib::XRootWindow(display, screen);
 
@@ -101,8 +187,8 @@ impl X11Window {
             let black = xlib::XBlackPixel(display, screen);
             let white = xlib::XWhitePixel(display, screen);
 
-            let width = settings.width;
-            let height = settings.height;
+            let width = logical_to_physical(settings.width, scale_factor);
+            let height = logical_to_physical(settings.height, scale_factor);
 
             let window =
                 xlib::XCreateSimpleWindow(display, root, 0, 0, width, height, 0, white, black);
@@ -142,16 +228,7 @@ impl X11Window {
             xlib::XMapWindow(display, window);
             xlib::XFlush(display);
 
-            // XRM Database for DPI
-            xlib::XrmInitialize();
-            let resource_string = xlib::XResourceManagerString(display);
-            let xrm_db = if resource_string.is_null() {
-                None
-            } else {
-                Some(xlib::XrmGetStringDatabase(resource_string))
-            };
-
-            let mut win = Self {
+            Ok(Self {
                 connection: Arc::clone(connection),
                 screen,
                 window,
@@ -162,19 +239,16 @@ impl X11Window {
                 xrm_db,
                 width,
                 height,
-                scale_factor: 1.0,
+                scale_factor,
                 clipboard_data: String::new(),
                 primary_data: String::new(),
-            };
-
-            win.scale_factor = win.query_scale_factor();
-            Ok(win)
+            })
         }
     }
 
     /// Query Xft.dpi from X resources.
-    fn query_scale_factor(&self) -> f64 {
-        let Some(xrm_db) = self.xrm_db else {
+    fn query_scale_factor(xrm_db: Option<xlib::XrmDatabase>) -> f64 {
+        let Some(xrm_db) = xrm_db else {
             return 1.0;
         };
         unsafe {
@@ -192,10 +266,10 @@ impl X11Window {
             ) == xlib::True
                 && !value_return.addr.is_null()
                 && let Ok(dpi_str) = CStr::from_ptr(value_return.addr as *const c_char).to_str()
-                && let Ok(dpi) = dpi_str.parse::<f64>()
             {
-                info!("X11: Xft.dpi = {}, scale = {:.2}", dpi, dpi / 96.0);
-                return dpi / 96.0;
+                let scale = scale_factor_from_dpi(dpi_str);
+                info!("X11: Xft.dpi = {:?}, scale = {:.2}", dpi_str, scale);
+                return scale;
             }
             1.0
         }
@@ -288,8 +362,10 @@ impl X11Window {
     }
 
     pub fn set_size(&self, width: u32, height: u32) {
+        let physical_width = logical_to_physical(width, self.scale_factor);
+        let physical_height = logical_to_physical(height, self.scale_factor);
         unsafe {
-            xlib::XResizeWindow(self.display(), self.window, width, height);
+            xlib::XResizeWindow(self.display(), self.window, physical_width, physical_height);
             xlib::XFlush(self.display());
         }
     }
@@ -443,5 +519,100 @@ impl Drop for X11Window {
             xlib::XFlush(self.display());
         }
         info!("X11Window dropped - resources cleaned up");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scale_factor_from_valid_dpi_values() {
+        assert_eq!(scale_factor_from_dpi("96"), 1.0);
+        assert_eq!(scale_factor_from_dpi("120"), 1.25);
+        assert_eq!(scale_factor_from_dpi("144"), 1.5);
+        assert_eq!(scale_factor_from_dpi("192"), 2.0);
+        assert_eq!(scale_factor_from_dpi(" 192.0 \n"), 2.0);
+    }
+
+    #[test]
+    fn scale_factor_falls_back_to_one_for_invalid_or_non_positive_dpi() {
+        for invalid in [
+            "0",
+            "-0",
+            "-96",
+            "-192.5",
+            "NaN",
+            "inf",
+            "-inf",
+            "not-a-number",
+            "",
+            "   ",
+            "1e-320",
+        ] {
+            assert_eq!(
+                scale_factor_from_dpi(invalid),
+                1.0,
+                "expected fallback 1.0 for Xft.dpi = {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn logical_to_physical_scales_dimensions_across_dpi_factors() {
+        for (scale, expected_w, expected_h) in [
+            (1.0, 800, 600),
+            (1.25, 1000, 750),
+            (1.5, 1200, 900),
+            (2.0, 1600, 1200),
+        ] {
+            assert_eq!(logical_to_physical(800, scale), expected_w);
+            assert_eq!(logical_to_physical(600, scale), expected_h);
+        }
+        assert_eq!(logical_to_physical(0, 2.0), 1);
+    }
+
+    #[test]
+    fn physical_to_logical_scales_dimensions_and_enforces_minimum_one() {
+        for (scale, phys_w, phys_h, expected_w, expected_h) in [
+            (1.0, 800, 600, 800, 600),
+            (1.25, 1000, 750, 800, 600),
+            (1.5, 1200, 900, 800, 600),
+            (2.0, 1600, 1200, 800, 600),
+        ] {
+            assert_eq!(physical_to_logical(phys_w, scale), expected_w);
+            assert_eq!(physical_to_logical(phys_h, scale), expected_h);
+        }
+
+        // Minimum of 1 logical point for tiny or zero device sizes.
+        assert_eq!(physical_to_logical(0, 2.0), 1);
+        assert_eq!(physical_to_logical(1, 2.0), 1);
+
+        // Round-trip stability for fractional scales.
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            for logical in [1, 799, 800, 801, 1280] {
+                let physical = logical_to_physical(logical, scale);
+                assert_eq!(physical_to_logical(physical, scale), logical);
+            }
+        }
+    }
+
+    #[test]
+    fn physical_coord_to_logical_preserves_cell_boundaries() {
+        // At 2.0x with a 10pt cell, device pixels 0..=19 belong to cell 0 (logical 0..=9),
+        // and pixel 20 starts cell 1 (logical 10).
+        assert_eq!(physical_coord_to_logical(0, 2.0), 0);
+        assert_eq!(physical_coord_to_logical(19, 2.0), 9);
+        assert_eq!(physical_coord_to_logical(20, 2.0), 10);
+
+        // Fractional scales: 1.25x and 1.5x.
+        assert_eq!(physical_coord_to_logical(12, 1.25), 9);
+        assert_eq!(physical_coord_to_logical(13, 1.25), 10);
+        assert_eq!(physical_coord_to_logical(14, 1.5), 9);
+        assert_eq!(physical_coord_to_logical(15, 1.5), 10);
+
+        // 1.0x identity and negative coordinates during pointer drags outside window.
+        assert_eq!(physical_coord_to_logical(42, 1.0), 42);
+        assert_eq!(physical_coord_to_logical(-1, 2.0), -1);
     }
 }
