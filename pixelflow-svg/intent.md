@@ -25,7 +25,7 @@ one way to turn a kernel into bytes, and the bytes are read only by the CPU.
   `isa::detect` picks at startup.
 
 ## Contract
-`include_svg!("path", scale = f32, group = "id", library = "path")` expands
+`include_svg!("path", scale = f32, fit = u32, group = "id", library = "path")` expands
 to an expression of type `Svg`, usable as a `static` initializer; every
 argument after the path is optional. `Svg::place(x, y)` reads it in user
 units (the root `viewBox`'s), `Svg::at(u, v)` in its pixels. An unsupported

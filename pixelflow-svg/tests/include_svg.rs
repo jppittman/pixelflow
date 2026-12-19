@@ -114,6 +114,7 @@ fn a_moving_badge_stays_close_to_exact() {
 static BODY: Svg = include_svg!("tests/assets/rig.svg", group = "body", scale = 2.0, library = "tests/assets/motifs.svg");
 static WING: Svg = include_svg!("tests/assets/rig.svg", group = "wing", scale = 2.0, library = "tests/assets/motifs.svg");
 static RIG: Svg = include_svg!("tests/assets/rig.svg", scale = 2.0, library = "tests/assets/motifs.svg");
+static RIG_FIT: Svg = include_svg!("tests/assets/rig.svg", scale = 2.0, fit = 20, library = "tests/assets/motifs.svg");
 
 const RIG_SVG: &[u8] = include_bytes!("assets/rig.svg");
 const MOTIFS_SVG: &[u8] = include_bytes!("assets/motifs.svg");
@@ -129,6 +130,8 @@ fn a_group_is_framed_by_its_bounds_in_user_units() {
     );
     // The whole document is its viewBox, whatever its width says.
     assert_eq!(RIG.frame(), Frame { extent: [80, 40], origin: [0.0, 0.0], scale: 2.0 });
+    // `fit` caps the longer side: 40 user units at most 20 pixels.
+    assert_eq!(RIG_FIT.frame(), Frame { extent: [20, 10], origin: [0.0, 0.0], scale: 0.5 });
     assert_linked_is_compiled_view(&BODY, "body");
     assert_linked_is_compiled_view(&WING, "wing");
 }

@@ -31,6 +31,8 @@
 //! - `scale = <f32>`: pixels per user unit (default `1.0`). The drawing is
 //!   placed at this scale *before* compiling, because its coverage is exact
 //!   only under translation. User units are the root `viewBox`'s.
+//! - `fit = <pixels>`: lower the scale until the box's longer side, measured
+//!   in user units, is at most this many pixels.
 //! - `group = "<id>"`: read one `<g id>` alone, where the document places it,
 //!   in a box of its bounds plus a pixel (default: the whole viewport).
 //! - `library = "<path>"`: the document `<use href="<file name>#id">` may
@@ -69,6 +71,7 @@ pub fn include_svg(input: TokenStream) -> TokenStream {
 struct Request {
     path: LitStr,
     scale: f32,
+    fit: Option<u32>,
     group: Option<LitStr>,
     library: Option<LitStr>,
 }
@@ -79,6 +82,7 @@ impl Parse for Request {
         let mut request = Request {
             path,
             scale: 1.0,
+            fit: None,
             group: None,
             library: None,
         };
@@ -98,12 +102,20 @@ impl Parse for Request {
                     }
                     request.scale = scale;
                 }
+                "fit" => {
+                    let lit: syn::LitInt = input.parse()?;
+                    let fit: u32 = lit.base10_parse()?;
+                    if fit == 0 {
+                        return Err(syn::Error::new(lit.span(), "fit is a positive pixel count"));
+                    }
+                    request.fit = Some(fit);
+                }
                 "group" => request.group = Some(input.parse()?),
                 "library" => request.library = Some(input.parse()?),
                 other => {
                     return Err(syn::Error::new(
                         key.span(),
-                        format!("unknown argument `{other}`: expected `scale`, `group` or `library`"),
+                        format!("unknown argument `{other}`: expected `scale`, `fit`, `group` or `library`"),
                     ));
                 }
             }
@@ -153,13 +165,24 @@ fn expand(request: &Request) -> syn::Result<TokenStream2> {
         None => None,
     };
     let group = request.group.as_ref().map(LitStr::value);
-    let view = View {
-        scale: request.scale,
+    let view = |scale| View {
+        scale,
         group: group.as_deref(),
         library: library.as_ref().map(|(name, svg)| Library { name, svg }),
     };
-    let drawing = Drawing::read(&bytes, view)
-        .map_err(|e| fail(format!("{}: {e}", path.display())))?;
+    let read = |scale| {
+        Drawing::read(&bytes, view(scale)).map_err(|e| fail(format!("{}: {e}", path.display())))
+    };
+    // `fit` lowers the scale until the longer side of the box, measured in
+    // user units, is at most that many pixels.
+    let scale = match request.fit {
+        Some(fit) => {
+            let longest = read(1.0)?.frame().extent.into_iter().max().expect("two sides");
+            request.scale.min(fit as f32 / longest as f32)
+        }
+        None => request.scale,
+    };
+    let drawing = read(scale)?;
     let frame = drawing.frame();
     let mut producers = Vec::new();
     for (channel, kernel) in drawing.producers().iter().enumerate() {
