@@ -40,6 +40,7 @@
 extern crate std;
 
 mod cache;
+pub use cache::producer_shapes;
 pub mod image;
 mod record;
 mod term;

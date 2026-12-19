@@ -157,7 +157,40 @@ pub(super) fn search(
     extent: [u32; 2],
     factor: impl Fn(Node<'_, ExprData>, Variance, [u32; 2]) -> Option<(usize, u32)>,
 ) -> Result<Vec<ApplicationPlan>, OptimizationError> {
-    search_with(term, extent, factor, |_, _, _| None)
+    search_with(
+        term,
+        extent,
+        Hooks {
+            factor,
+            offer: |_: &KernelRef, _: &ExprArena, _: [ExprId; 2]| None,
+            opening: Opening::Every,
+        },
+    )
+}
+
+/// Which calls a search opens into the caller's graph, beside their opaque
+/// leaf.
+#[derive(Clone, Copy)]
+enum Opening {
+    /// Every call. The exact search compiles what it extracts, so a constant
+    /// argument folding through a callee is found here or nowhere.
+    Every,
+    /// Only a call whose expansion reaches another call. The planner prices
+    /// a call as its own optimized body or an offered read, and links that
+    /// body back into the residual it hands the compile, which then sees
+    /// through it. Opening a body with no call to reach only explores the
+    /// whole callee in the caller's graph — for a drawing, thousands of
+    /// classes, capped inside the first round (O1 of
+    /// docs/language/2026-09-09-composition-is-linking.md).
+    Reachable,
+}
+
+/// What varies between the searches over one term: how a coordinate
+/// factors, what a site may be replaced by, and which calls are opened.
+struct Hooks<F, O> {
+    factor: F,
+    offer: O,
+    opening: Opening,
 }
 
 /// An authorized implementation of a named call in its local coordinates.
@@ -182,21 +215,38 @@ pub fn repeated(
         closed_calls(term),
         "reconstruction requires closed calls after differentiation"
     );
-    let mut plans = search_with(term, extent, |_, _, _| None, offer)?;
+    let mut plans = search_with(
+        term,
+        extent,
+        Hooks {
+            factor: |_: Node<'_, ExprData>, _: Variance, _: [u32; 2]| None,
+            offer,
+            opening: Opening::Reachable,
+        },
+    )?;
     Ok(plans.pop().expect("frame traversal"))
 }
 
 fn search_with(
     term: Term<'_>,
     extent: [u32; 2],
-    factor: impl Fn(Node<'_, ExprData>, Variance, [u32; 2]) -> Option<(usize, u32)>,
-    mut offer: impl FnMut(&KernelRef, &ExprArena, [ExprId; 2]) -> Option<Bake>,
+    hooks: Hooks<
+        impl Fn(Node<'_, ExprData>, Variance, [u32; 2]) -> Option<(usize, u32)>,
+        impl FnMut(&KernelRef, &ExprArena, [ExprId; 2]) -> Option<Bake>,
+    >,
 ) -> Result<Vec<ApplicationPlan>, OptimizationError> {
+    let Hooks {
+        factor,
+        mut offer,
+        opening,
+    } = hooks;
     let mut optimizer = runtime_optimizer(LatticeShape::new(extent));
     // The search builds, so it builds in an arena of its own: the term, and
     // what it reaches, spliced once.
     let mut source = ExprArena::new();
     let root = source.splice_term(term);
+    // Calls this search exposed from inside another call's body.
+    let mut exposed = std::collections::BTreeSet::new();
     // A parent expansion can expose another call. Give that subexpression
     // its own exact alternative in caller coordinates, even under a Ref.
     if source.dag().iter().any(|n| match n.get() {
@@ -219,7 +269,7 @@ fn search_with(
                     let arg = expand_refs(&mut opened, arg);
                     source.splice(&opened, arg)
                 });
-                source.push_apply(callee, x, y);
+                exposed.insert(source.push_apply(callee, x, y));
             }
         }
     }
@@ -258,10 +308,26 @@ fn search_with(
         let key = leaf_ref.key();
         leaves.insert(key, (leaf_ref.clone(), var[a.at(id)]));
         let leaf = caller.push_ref(leaf_ref);
-        let args = [x, y].map(|arg| caller.splice_replacing(a, arg, &cuts));
-        let r = caller.splice_term(callee.kernel().linked().term());
-        let expansion = caller.warp(r, args);
-        alternatives.push((leaf, expansion));
+        // A call is an optimization unit, an opaque leaf; which calls are
+        // also opened is the search's `Opening`. A call indexed by a fold's
+        // binder is never a site (see the exposure above), so only a closed
+        // one is something to reach; and a call exposed inside another's
+        // body needs its expansion, since the union is what connects its
+        // leaf to the linked expansion around it.
+        let holds_a_call = callee.kernel().root().descendants().any(|n| {
+            matches!(*n, ExprData::Apply(_))
+                && n.kids().iter().all(|arg| arg.free_index().is_none())
+        });
+        let opened = match opening {
+            Opening::Every => true,
+            Opening::Reachable => holds_a_call || exposed.contains(&id),
+        };
+        if opened {
+            let args = [x, y].map(|arg| caller.splice_replacing(a, arg, &cuts));
+            let r = caller.splice_term(callee.kernel().linked().term());
+            let expansion = caller.warp(r, args);
+            alternatives.push((leaf, expansion));
+        }
         cuts.push((id, leaf));
         calls.insert(
             key,
@@ -485,7 +551,7 @@ mod tests {
     use pixelflow_ir::arena::{BufferDecl, BufferIdentity};
 
     #[test]
-    fn one_saturation_with_and_without_reconstruction() {
+    fn one_planner_saturation_with_and_without_reconstruction() {
         let x = Kernel::x();
         let y = Kernel::y();
         let art = Kernel::sum_over(3, |i| (0..12).fold(x.mul(&y).add(i), |v, _| v.sin()));
@@ -517,11 +583,14 @@ mod tests {
         let costly = priced(1_000_000_000);
         assert_eq!(cheap.sampled.len(), 1);
         assert_eq!(cheap.plan.arena.buffers().len(), 1);
+        // Whether the read is taken is extraction's choice, never
+        // saturation's: both planner runs share one graph. The exact search
+        // opens every call (`Opening::Every`), so its graph is its own.
+        assert!(std::sync::Arc::ptr_eq(
+            costly.saturation.as_ref().unwrap(),
+            cheap.saturation.as_ref().unwrap()
+        ));
         for plan in [exact, costly] {
-            assert!(std::sync::Arc::ptr_eq(
-                plan.saturation.as_ref().unwrap(),
-                cheap.saturation.as_ref().unwrap()
-            ));
             assert!(plan.sampled.is_empty());
             assert!(plan.plan.arena.buffers().is_empty());
         }
