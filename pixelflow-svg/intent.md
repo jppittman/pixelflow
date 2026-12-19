@@ -42,6 +42,9 @@ library is a compile error naming it. On WebAssembly no tier is linked
   binary carries no code for the running tier.
 
 ## Behind
+- A consumer must build proc macros optimized (`build-override`
+  `opt-level = 3`); nothing detects one that does not, and its builds are
+  merely slow.
 - Only the producers are linked. The scene's own frame program and the
   planner's decision are still compiled at startup (~0.3 s for a 137×114
   drawing).

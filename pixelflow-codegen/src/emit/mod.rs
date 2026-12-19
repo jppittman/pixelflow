@@ -910,7 +910,8 @@ mod tests {
     ) -> Result<CompileResult, CompileError> {
         let scoped = Nest.then(Own).then(Layout);
         let mut result =
-            compile_on::<B, _, _>(|_| scoped, schedule_for(term, shape, lanes_of::<B>()))?.load()?;
+            compile_on::<B, _, _>(|_| scoped, schedule_for(term, shape, lanes_of::<B>()))?
+                .load()?;
         result.code.tables = term.env().buffers.len();
         Ok(result)
     }

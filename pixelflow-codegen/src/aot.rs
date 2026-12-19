@@ -52,7 +52,12 @@ pub struct AotError {
 
 impl fmt::Display for AotError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "compiling for {} failed: {:?}", self.isa.name(), self.error)
+        write!(
+            f,
+            "compiling for {} failed: {:?}",
+            self.isa.name(),
+            self.error
+        )
     }
 }
 
@@ -114,12 +119,7 @@ pub fn compile(kernel: &Kernel, extent: [u32; 2]) -> Result<Artifact, AotError> 
 /// When `digest` is not this kernel's at this shape — the code was compiled
 /// for a different kernel, so linking it would run the wrong program — and
 /// when the binary carries no code for the running tier.
-pub fn link(
-    kernel: &Kernel,
-    shape: LatticeShape,
-    digest: u64,
-    tiers: &'static [LinkedTier],
-) {
+pub fn link(kernel: &Kernel, shape: LatticeShape, digest: u64, tiers: &'static [LinkedTier]) {
     let isa = crate::isa::detect();
     let code = tiers
         .iter()

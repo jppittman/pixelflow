@@ -23,13 +23,28 @@ fn assert_linked_is_compiled(svg: &Svg, source: &[u8], scale: f32) {
     assert_eq!(svg.extent(), drawing.extent());
     let producers = drawing.producers();
     let tier = isa::detect();
-    assert!(!svg.__producers().is_empty(), "the build linked no producer");
+    assert!(
+        !svg.__producers().is_empty(),
+        "the build linked no producer"
+    );
     for linked in svg.__producers() {
-        let compiled = aot::compile(&producers[linked.channel], linked.shape)
-            .expect("the producer compiles");
-        assert_eq!(compiled.digest, linked.digest, "channel {} at {:?}", linked.channel, linked.shape);
-        let (_, expected) = compiled.tiers.iter().find(|(t, _)| *t == tier).expect("every tier");
-        let (_, code) = linked.tiers.iter().find(|(t, _)| *t == tier).expect("the running tier is linked");
+        let compiled =
+            aot::compile(&producers[linked.channel], linked.shape).expect("the producer compiles");
+        assert_eq!(
+            compiled.digest, linked.digest,
+            "channel {} at {:?}",
+            linked.channel, linked.shape
+        );
+        let (_, expected) = compiled
+            .tiers
+            .iter()
+            .find(|(t, _)| *t == tier)
+            .expect("every tier");
+        let (_, code) = linked
+            .tiers
+            .iter()
+            .find(|(t, _)| *t == tier)
+            .expect("the running tier is linked");
         assert!(
             code.as_bytes() == expected.as_slice(),
             "channel {} at {:?}: linked code differs from this process's compile",
@@ -60,7 +75,10 @@ fn the_frozen_layers_are_the_document() {
         assert_eq!(a.brush, b.brush);
         assert_eq!(a.rule, b.rule);
         assert_eq!(a.opacity.to_bits(), b.opacity.to_bits());
-        assert_eq!(a.outline.segments().collect::<Vec<_>>(), b.outline.segments().collect::<Vec<_>>());
+        assert_eq!(
+            a.outline.segments().collect::<Vec<_>>(),
+            b.outline.segments().collect::<Vec<_>>()
+        );
     }
 }
 
@@ -71,13 +89,24 @@ const H: u32 = 19;
 /// scene cache, once evaluated exactly every frame.
 fn moved(svg: &Svg) -> [Box<dyn SceneProgram<1>>; 2] {
     let offset = Uniform::new(0.0);
-    let scene = svg.at(Kernel::x().sub(&offset.kernel()), Kernel::y().sub(&offset.kernel()));
+    let scene = svg.at(
+        Kernel::x().sub(&offset.kernel()),
+        Kernel::y().sub(&offset.kernel()),
+    );
     let scene = scene.over(&Rgba::clear());
     let lattice = Lattice::frame(W as usize, H as usize);
     let cached = lattice
-        .compile_scene_with(&scene, [offset], Some(Automatic { frames: 600.try_into().expect("positive") }))
+        .compile_scene_with(
+            &scene,
+            [offset],
+            Some(Automatic {
+                frames: 600.try_into().expect("positive"),
+            }),
+        )
         .expect("the scene compiles");
-    let exact = lattice.compile_scene(&scene, [offset]).expect("the scene compiles");
+    let exact = lattice
+        .compile_scene(&scene, [offset])
+        .expect("the scene compiles");
     [Box::new(cached), Box::new(exact)]
 }
 
@@ -94,7 +123,11 @@ fn a_placed_square_is_exactly_its_pixels() {
     // at every vector width and a partial plane tile on both axes.
     let [mut cached, mut exact] = moved(&SQUARE);
     for offset in [0.0, 3.0, 11.0] {
-        assert_eq!(render(&mut *cached, offset), render(&mut *exact, offset), "offset {offset}");
+        assert_eq!(
+            render(&mut *cached, offset),
+            render(&mut *exact, offset),
+            "offset {offset}"
+        );
     }
 }
 
@@ -105,16 +138,48 @@ fn a_moving_badge_stays_close_to_exact() {
     let [mut cached, mut exact] = moved(&BADGE);
     for offset in [0.0, 1.25, 4.5] {
         let (a, b) = (render(&mut *cached, offset), render(&mut *exact, offset));
-        let worst = a.iter().zip(&b).map(|(x, y)| x.abs_diff(*y)).max().expect("pixels");
-        let mean = a.iter().zip(&b).map(|(x, y)| f64::from(x.abs_diff(*y))).sum::<f64>() / a.len() as f64;
-        assert!(mean < 4.0 && worst < 160, "offset {offset}: mean {mean}, worst {worst}");
+        let worst = a
+            .iter()
+            .zip(&b)
+            .map(|(x, y)| x.abs_diff(*y))
+            .max()
+            .expect("pixels");
+        let mean = a
+            .iter()
+            .zip(&b)
+            .map(|(x, y)| f64::from(x.abs_diff(*y)))
+            .sum::<f64>()
+            / a.len() as f64;
+        assert!(
+            mean < 4.0 && worst < 160,
+            "offset {offset}: mean {mean}, worst {worst}"
+        );
     }
 }
 
-static BODY: Svg = include_svg!("tests/assets/rig.svg", group = "body", scale = 2.0, library = "tests/assets/motifs.svg");
-static WING: Svg = include_svg!("tests/assets/rig.svg", group = "wing", scale = 2.0, library = "tests/assets/motifs.svg");
-static RIG: Svg = include_svg!("tests/assets/rig.svg", scale = 2.0, library = "tests/assets/motifs.svg");
-static RIG_FIT: Svg = include_svg!("tests/assets/rig.svg", scale = 2.0, fit = 20, library = "tests/assets/motifs.svg");
+static BODY: Svg = include_svg!(
+    "tests/assets/rig.svg",
+    group = "body",
+    scale = 2.0,
+    library = "tests/assets/motifs.svg"
+);
+static WING: Svg = include_svg!(
+    "tests/assets/rig.svg",
+    group = "wing",
+    scale = 2.0,
+    library = "tests/assets/motifs.svg"
+);
+static RIG: Svg = include_svg!(
+    "tests/assets/rig.svg",
+    scale = 2.0,
+    library = "tests/assets/motifs.svg"
+);
+static RIG_FIT: Svg = include_svg!(
+    "tests/assets/rig.svg",
+    scale = 2.0,
+    fit = 20,
+    library = "tests/assets/motifs.svg"
+);
 
 const RIG_SVG: &[u8] = include_bytes!("assets/rig.svg");
 const MOTIFS_SVG: &[u8] = include_bytes!("assets/motifs.svg");
@@ -126,12 +191,30 @@ fn a_group_is_framed_by_its_bounds_in_user_units() {
     // unit its box is (8, 6)..(28, 18) pixels, one pixel of margin each side.
     assert_eq!(
         BODY.frame(),
-        Frame { extent: [22, 14], origin: [3.5, 2.5], scale: 2.0 }
+        Frame {
+            extent: [22, 14],
+            origin: [3.5, 2.5],
+            scale: 2.0
+        }
     );
     // The whole document is its viewBox, whatever its width says.
-    assert_eq!(RIG.frame(), Frame { extent: [80, 40], origin: [0.0, 0.0], scale: 2.0 });
+    assert_eq!(
+        RIG.frame(),
+        Frame {
+            extent: [80, 40],
+            origin: [0.0, 0.0],
+            scale: 2.0
+        }
+    );
     // `fit` caps the longer side: 40 user units at most 20 pixels.
-    assert_eq!(RIG_FIT.frame(), Frame { extent: [20, 10], origin: [0.0, 0.0], scale: 0.5 });
+    assert_eq!(
+        RIG_FIT.frame(),
+        Frame {
+            extent: [20, 10],
+            origin: [0.0, 0.0],
+            scale: 0.5
+        }
+    );
     assert_linked_is_compiled_view(&BODY, "body");
     assert_linked_is_compiled_view(&WING, "wing");
 }
@@ -143,7 +226,10 @@ fn assert_linked_is_compiled_view(svg: &Svg, group: &str) {
         View {
             scale: 2.0,
             group: Some(group),
-            library: Some(Library { name: "motifs.svg", svg: MOTIFS_SVG }),
+            library: Some(Library {
+                name: "motifs.svg",
+                svg: MOTIFS_SVG,
+            }),
         },
     )
     .expect("the rig reads");
@@ -162,7 +248,10 @@ fn placed_groups_are_the_document_in_user_space() {
     let lattice = Lattice::frame(80, 40);
     let user = |svg: &Svg| {
         let scene = svg
-            .place(Kernel::x().mul(&Kernel::constant(0.5)), Kernel::y().mul(&Kernel::constant(0.5)))
+            .place(
+                Kernel::x().mul(&Kernel::constant(0.5)),
+                Kernel::y().mul(&Kernel::constant(0.5)),
+            )
             .over(&Rgba::clear());
         let mut program = lattice.compile_scene(&scene, []).expect("compiles");
         let mut frame = Frame::<PlatformPixel>::new(80, 40);
@@ -175,19 +264,41 @@ fn placed_groups_are_the_document_in_user_space() {
         .zip(user(&WING))
         .map(|(a, b)| a.max(&b).to_owned())
         .collect();
-    let worst = whole.iter().zip(&parts).map(|(a, b)| a.abs_diff(*b)).max().expect("pixels");
+    let worst = whole
+        .iter()
+        .zip(&parts)
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .expect("pixels");
     assert!(worst <= 1, "groups differ from the document by {worst}");
-    assert!(whole.iter().any(|&b| b != 0), "the document paints something");
+    assert!(
+        whole.iter().any(|&b| b != 0),
+        "the document paints something"
+    );
 }
 
 #[test]
 fn an_unresolved_external_reference_is_refused() {
     use pixelflow_graphics::svg::{SvgError, View};
-    let refused = Drawing::read(RIG_SVG, View { scale: 1.0, group: None, library: None });
+    let refused = Drawing::read(
+        RIG_SVG,
+        View {
+            scale: 1.0,
+            group: None,
+            library: None,
+        },
+    );
     assert!(
         matches!(&refused, Err(SvgError::Unsupported(why)) if why.contains("motifs.svg#feather")),
         "{refused:?}"
     );
-    let missing = Drawing::read(RIG_SVG, View { scale: 1.0, group: Some("tail"), library: None });
+    let missing = Drawing::read(
+        RIG_SVG,
+        View {
+            scale: 1.0,
+            group: Some("tail"),
+            library: None,
+        },
+    );
     assert!(matches!(missing, Err(SvgError::Unsupported(_))));
 }

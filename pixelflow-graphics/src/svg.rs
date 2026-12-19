@@ -241,8 +241,12 @@ impl Drawing {
         };
         refuse_unrendered_elements(&text)?;
         let user = user_space(&text)?;
-        let tree = usvg::Tree::from_str(&text, &usvg::Options::default(), &usvg::Resolvers::default())
-            .map_err(|e| SvgError::Parse(e.to_string()))?;
+        let tree = usvg::Tree::from_str(
+            &text,
+            &usvg::Options::default(),
+            &usvg::Resolvers::default(),
+        )
+        .map_err(|e| SvgError::Parse(e.to_string()))?;
         let to_user = user
             .invert()
             .ok_or_else(|| unsupported("a singular viewBox"))?;
@@ -477,9 +481,7 @@ impl Svg {
                 .lt(&Kernel::constant(half))
         };
         let inside = within(&u, w).and(&within(&v, h));
-        self.painting()
-            .at(&u, &v)
-            .select(&inside, &Rgba::clear())
+        self.painting().at(&u, &v).select(&inside, &Rgba::clear())
     }
 }
 
@@ -490,9 +492,7 @@ impl Svg {
     #[must_use]
     pub fn place(&self, x: impl Into<Kernel>, y: impl Into<Kernel>) -> Rgba {
         let Frame { origin, scale, .. } = self.frame;
-        let pixel = |c: Kernel, o: f32| {
-            c.sub(&Kernel::constant(o)).mul(&Kernel::constant(scale))
-        };
+        let pixel = |c: Kernel, o: f32| c.sub(&Kernel::constant(o)).mul(&Kernel::constant(scale));
         self.at(pixel(x.into(), origin[0]), pixel(y.into(), origin[1]))
     }
 }
@@ -544,9 +544,7 @@ impl Layer {
     fn over(&self, back: &Rgba) -> Rgba {
         let coverage = glyph(&self.outline).kernel_for(self.rule);
         let [r, g, b, alpha] = self.brush.channels();
-        let ink = coverage
-            .mul(&alpha)
-            .mul(&Kernel::constant(self.opacity));
+        let ink = coverage.mul(&alpha).mul(&Kernel::constant(self.opacity));
         Rgba::new(r, g, b, 1.0).mix(ink, back)
     }
 }
@@ -724,7 +722,10 @@ fn inline_library(text: &str, library: Library<'_>) -> Result<String, SvgError> 
         if !copied.insert(id.clone()) {
             continue;
         }
-        if doc.descendants().any(|n| n.attribute("id") == Some(id.as_str())) {
+        if doc
+            .descendants()
+            .any(|n| n.attribute("id") == Some(id.as_str()))
+        {
             return Err(unsupported(format!(
                 "`{id}` is defined both here and in library `{}`",
                 library.name
@@ -858,7 +859,13 @@ fn painted(path: &usvg::Path, frame: Transform, layers: &mut Vec<Layer>) -> Resu
         let brush = brush(stroke.paint(), to_pixels, path.id())?;
         // A stroke's outline is filled under the non-zero rule: where its own
         // edges overlap, at joins and self-crossings, is still the stroke.
-        push(layers, outline, FillRule::NonZero, brush, stroke.opacity().get());
+        push(
+            layers,
+            outline,
+            FillRule::NonZero,
+            brush,
+            stroke.opacity().get(),
+        );
         Ok(())
     };
     match path.paint_order() {
@@ -956,7 +963,9 @@ fn brush(paint: &usvg::Paint, to_pixels: Transform, id: &str) -> Result<Brush, S
                 stops: Cow::Owned(stops),
             })
         }
-        usvg::Paint::Pattern(p) => Err(unsupported(format!("pattern paint `{}` on `{id}`", p.id()))),
+        usvg::Paint::Pattern(p) => {
+            Err(unsupported(format!("pattern paint `{}` on `{id}`", p.id())))
+        }
     }
 }
 
@@ -997,7 +1006,11 @@ fn rgb(c: usvg::Color, alpha: f32) -> Color {
 /// the exact point the last one ended — one value, shared — so the contour
 /// closes exactly ([`Contour::new`]'s condition); a cubic's pieces end at its
 /// own end point, never at a recomputed one.
-fn outline(path: tiny_skia_path::Path, to_pixels: Transform, id: &str) -> Result<Outline, SvgError> {
+fn outline(
+    path: tiny_skia_path::Path,
+    to_pixels: Transform,
+    id: &str,
+) -> Result<Outline, SvgError> {
     let placed = path
         .transform(to_pixels)
         .ok_or_else(|| unsupported(format!("a non-finite placement of `{id}`")))?;
@@ -1005,21 +1018,21 @@ fn outline(path: tiny_skia_path::Path, to_pixels: Transform, id: &str) -> Result
     let mut segments: Vec<Segment> = Vec::new();
     let mut start = [0.0; 2];
     let mut cursor = [0.0; 2];
-    let mut close = |segments: &mut Vec<Segment>, cursor: [f32; 2], start: [f32; 2]| {
-        if segments.is_empty() {
-            return;
-        }
-        if cursor != start {
-            segments.push(Segment::Line {
-                from: cursor,
-                to: start,
-            });
-        }
-        contours.push(
-            Contour::new(std::mem::take(segments))
-                .expect("every segment starts where the last ended, and the last ends at the start"),
-        );
-    };
+    let mut close =
+        |segments: &mut Vec<Segment>, cursor: [f32; 2], start: [f32; 2]| {
+            if segments.is_empty() {
+                return;
+            }
+            if cursor != start {
+                segments.push(Segment::Line {
+                    from: cursor,
+                    to: start,
+                });
+            }
+            contours.push(Contour::new(std::mem::take(segments)).expect(
+                "every segment starts where the last ended, and the last ends at the start",
+            ));
+        };
     for segment in placed.segments() {
         match segment {
             PathSegment::MoveTo(p) => {
@@ -1070,13 +1083,18 @@ fn cubic(p0: [f32; 2], p1: [f32; 2], p2: [f32; 2], p3: [f32; 2], out: &mut Vec<S
     let at = |t: f32| -> [f32; 2] {
         let s = 1.0 - t;
         [0, 1].map(|i| {
-            s * s * s * p0[i] + 3.0 * s * s * t * p1[i] + 3.0 * s * t * t * p2[i] + t * t * t * p3[i]
+            s * s * s * p0[i]
+                + 3.0 * s * s * t * p1[i]
+                + 3.0 * s * t * t * p2[i]
+                + t * t * t * p3[i]
         })
     };
     let tangent = |t: f32| -> [f32; 2] {
         let s = 1.0 - t;
         [0, 1].map(|i| {
-            3.0 * (s * s * (p1[i] - p0[i]) + 2.0 * s * t * (p2[i] - p1[i]) + t * t * (p3[i] - p2[i]))
+            3.0 * (s * s * (p1[i] - p0[i])
+                + 2.0 * s * t * (p2[i] - p1[i])
+                + t * t * (p3[i] - p2[i]))
         })
     };
     let mut from = p0;

@@ -315,7 +315,8 @@ fn search_with(
         // body needs its expansion, since the union is what connects its
         // leaf to the linked expansion around it.
         let holds_a_call = callee.kernel().root().descendants().any(|n| {
-            matches!(*n, ExprData::Apply(_)) && n.kids().iter().all(|arg| arg.free_index().is_none())
+            matches!(*n, ExprData::Apply(_))
+                && n.kids().iter().all(|arg| arg.free_index().is_none())
         });
         let opened = match opening {
             Opening::Every => true,

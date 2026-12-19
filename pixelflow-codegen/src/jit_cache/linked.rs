@@ -41,4 +41,3 @@ pub(crate) fn install(
     }
     cache.linked.insert(key, code);
 }
-

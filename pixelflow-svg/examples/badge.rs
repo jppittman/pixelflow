@@ -15,7 +15,9 @@ static BADGE: Svg = include_svg!("tests/assets/badge.svg", scale = 5.0);
 fn main() -> std::io::Result<()> {
     let output = std::env::args().nth(1).expect("usage: badge <output.rgba>");
     let [w, h] = BADGE.extent();
-    let channels = BADGE.at(Kernel::x(), Kernel::y()).over(&Rgba::rgb(0xffffff));
+    let channels = BADGE
+        .at(Kernel::x(), Kernel::y())
+        .over(&Rgba::rgb(0xffffff));
     let rgba = channels.packed_for::<pixelflow_graphics::Rgba8>();
     let pixels = Lattice::new([w, h]).bake(&rgba);
     let bytes: Vec<u8> = pixels

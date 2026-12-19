@@ -122,6 +122,26 @@ impl Drop for LinuxCodePage {
     }
 }
 
+/// Link build-time code into this platform's executable text section.
+///
+/// `$bytes` is one tier's `KernelFn` as `crate::aot` emitted it, as a byte
+/// string literal; the result is a [`StaticKernel`](crate::emit::StaticKernel)
+/// whose page the loader maps read-execute, like the binary's own functions.
+/// The section's name is the platform's, which is why this lives here.
+///
+/// Not public API: `__static_tiers!` is the one caller.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __static_text {
+    ($bytes:literal) => {{
+        #[unsafe(link_section = ".text")]
+        static CODE: $crate::emit::Page<{ $bytes.len() }> = $crate::emit::Page(*$bytes);
+        // SAFETY: `$bytes` is a whole kernel from `aot`, now in executable
+        // text on a 4 KiB boundary (`Page`).
+        unsafe { $crate::emit::StaticKernel::new(&CODE.0) }
+    }};
+}
+
 #[cfg(test)]
 mod tests {
     use super::LinuxCodePage;
@@ -187,24 +207,4 @@ mod tests {
         }
         panic!("every one of {ATTEMPTS} dropped pages is still mapped: {taken:?}");
     }
-}
-
-/// Link build-time code into this platform's executable text section.
-///
-/// `$bytes` is one tier's `KernelFn` as `crate::aot` emitted it, as a byte
-/// string literal; the result is a [`StaticKernel`](crate::emit::StaticKernel)
-/// whose page the loader maps read-execute, like the binary's own functions.
-/// The section's name is the platform's, which is why this lives here.
-///
-/// Not public API: `__static_tiers!` is the one caller.
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __static_text {
-    ($bytes:literal) => {{
-        #[unsafe(link_section = ".text")]
-        static CODE: $crate::emit::Page<{ $bytes.len() }> = $crate::emit::Page(*$bytes);
-        // SAFETY: `$bytes` is a whole kernel from `aot`, now in executable
-        // text on a 4 KiB boundary (`Page`).
-        unsafe { $crate::emit::StaticKernel::new(&CODE.0) }
-    }};
 }

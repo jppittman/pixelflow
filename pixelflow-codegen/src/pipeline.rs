@@ -147,7 +147,8 @@ impl crate::jit_cache::Cpu {
         buffers: &[pixelflow_ir::arena::BufferDecl],
         uniforms: &[pixelflow_ir::arena::UniformDecl],
     ) -> Result<CompileResult, CompileError> {
-        let (machine, tables) = rows_machine(crate::isa::detect(), kernel, shape, buffers, uniforms)?;
+        let (machine, tables) =
+            rows_machine(crate::isa::detect(), kernel, shape, buffers, uniforms)?;
         let mut result = machine.load()?;
         result.code.tables = tables;
         Ok(result)
@@ -166,7 +167,8 @@ pub(crate) fn rows_machine(
     buffers: &[pixelflow_ir::arena::BufferDecl],
     uniforms: &[pixelflow_ir::arena::UniformDecl],
 ) -> Result<(emit::Machine, usize), CompileError> {
-    let lanes = core::num::NonZeroU32::new((emit::vector_bytes(isa) / 4) as u32).expect("SIMD width");
+    let lanes =
+        core::num::NonZeroU32::new((emit::vector_bytes(isa) / 4) as u32).expect("SIMD width");
     if isa != Isa::Neon || !shape.extent()[0].is_multiple_of(2 * lanes.get()) {
         let optimized = pixelflow_search::runtime::optimize_runtime(kernel.term(), shape)
             .map_err(CompileError::Optimization)?;

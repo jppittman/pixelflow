@@ -39,6 +39,20 @@
 //!   reference; its referenced elements are copied in. Any other external
 //!   reference is a compile error.
 //!
+//! **Build it optimized.** The expansion runs the whole compiler. Cargo
+//! builds proc macros unoptimized unless told otherwise, which makes every
+//! expansion many times slower, so the workspace using this sets:
+//!
+//! ```toml
+//! [profile.dev.build-override]
+//! opt-level = 3
+//! [profile.release.build-override]
+//! opt-level = 3
+//! ```
+//!
+//! and keeps its `include_svg!` statics in a crate of their own, so they
+//! expand again only when the art changes.
+//!
 //! The path is relative to the invoking crate's `CARGO_MANIFEST_DIR`, and
 //! editing the file rebuilds the expansion. A document using a feature that
 //! cannot be painted exactly is a compile error naming the feature.
@@ -115,7 +129,9 @@ impl Parse for Request {
                 other => {
                     return Err(syn::Error::new(
                         key.span(),
-                        format!("unknown argument `{other}`: expected `scale`, `fit`, `group` or `library`"),
+                        format!(
+                            "unknown argument `{other}`: expected `scale`, `fit`, `group` or `library`"
+                        ),
                     ));
                 }
             }
@@ -127,14 +143,16 @@ impl Parse for Request {
 fn expand(request: &Request) -> syn::Result<TokenStream2> {
     let span = request.path.span();
     let fail = |message: String| syn::Error::new(span, message);
-    let root = PathBuf::from(
-        std::env::var_os("CARGO_MANIFEST_DIR")
-            .ok_or_else(|| fail("CARGO_MANIFEST_DIR is unset: include_svg! runs under Cargo".into()))?,
-    );
+    let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").ok_or_else(|| {
+        fail("CARGO_MANIFEST_DIR is unset: include_svg! runs under Cargo".into())
+    })?);
     let read = |relative: &LitStr| -> syn::Result<(PathBuf, Vec<u8>)> {
         let path = root.join(relative.value());
         let bytes = std::fs::read(&path).map_err(|e| {
-            syn::Error::new(relative.span(), format!("cannot read {}: {e}", path.display()))
+            syn::Error::new(
+                relative.span(),
+                format!("cannot read {}: {e}", path.display()),
+            )
         })?;
         Ok((path, bytes))
     };
@@ -142,7 +160,10 @@ fn expand(request: &Request) -> syn::Result<TokenStream2> {
         let source = path.to_str().ok_or_else(|| {
             syn::Error::new(
                 at,
-                format!("{} is not UTF-8, so it cannot be tracked for rebuilds", path.display()),
+                format!(
+                    "{} is not UTF-8, so it cannot be tracked for rebuilds",
+                    path.display()
+                ),
             )
         })?;
         // Editing a file rebuilds the expansion: rustc tracks the bytes an
@@ -177,7 +198,12 @@ fn expand(request: &Request) -> syn::Result<TokenStream2> {
     // user units, is at most that many pixels.
     let scale = match request.fit {
         Some(fit) => {
-            let longest = read(1.0)?.frame().extent.into_iter().max().expect("two sides");
+            let longest = read(1.0)?
+                .frame()
+                .extent
+                .into_iter()
+                .max()
+                .expect("two sides");
             request.scale.min(fit as f32 / longest as f32)
         }
         None => request.scale,
