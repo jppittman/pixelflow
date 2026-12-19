@@ -497,6 +497,7 @@ dependencies = [
  "pixelflow-core",
  "pixelflow-graphics",
  "pixelflow-ir",
+ "pixelflow-pict",
  "pixelflow-runtime",
  "pixelflow-search",
  "pkg-config",
@@ -2002,6 +2003,7 @@ dependencies = [
  "pixelflow-compiler",
  "pixelflow-core",
  "pixelflow-ir",
+ "pixelflow-pict",
  "pixelflow-search",
  "proptest",
  "serde",
@@ -2026,6 +2028,10 @@ version = "0.1.0"
 dependencies = [
  "pixelflow-core",
 ]
+
+[[package]]
+name = "pixelflow-pict"
+version = "0.1.0"
 
 [[package]]
 name = "pixelflow-pipeline"
@@ -2071,6 +2077,7 @@ version = "0.1.0"
 dependencies = [
  "libm",
  "pixelflow-ir",
+ "pixelflow-pict",
  "pixelflow-search",
  "rustc-hash",
 ]

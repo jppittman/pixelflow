@@ -48,6 +48,7 @@ windows-sys = { version = "0.59", features = ["Win32_System_Memory", "Win32_Foun
 
 [dev-dependencies]
 pixelflow-codegen = { path = "../pixelflow-codegen" }
+pixelflow-pict = { path = "../pixelflow-pict" }
 criterion = { version = "0.5", features = ["html_reports"] }
 proptest = "1.4"
 tempfile = "3.10"

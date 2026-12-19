@@ -1,6 +1,6 @@
 // src/render/pict_color_tests.rs
 
-//! Worked example for the PICT-style generator in [`super::pict`], applied to
+//! Worked example for the PICT-style generator in `pixelflow_pict`, applied to
 //! the renderer's color/pixel layer.
 //!
 //! Two models are exercised:
@@ -23,9 +23,9 @@
 
 use super::color::{Bgra8, Color, Rgba8};
 use super::frame::Frame;
-use super::pict::pairwise;
 use super::pixel::Pixel;
 use super::scene::constant_scene_for;
+use pixelflow_pict::pairwise;
 
 /// Representative channel values: the byte-range boundaries plus the midpoint
 /// split (127/128) where rounding and sign handling tend to break.

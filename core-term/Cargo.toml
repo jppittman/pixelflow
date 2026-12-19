@@ -51,6 +51,7 @@ default-features = false
 pkg-config = "0.3"
 
 [dev-dependencies]
+pixelflow-pict = { path = "../pixelflow-pict" }
 pixelflow-ir = { path = "../pixelflow-ir" }
 pixelflow-search = { path = "../pixelflow-search" }
 pixelflow-codegen = { path = "../pixelflow-codegen" }
