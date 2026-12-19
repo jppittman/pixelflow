@@ -33,6 +33,9 @@
 //!   only under translation. User units are the root `viewBox`'s.
 //! - `fit = <pixels>`: lower the scale until the box's longer side, measured
 //!   in user units, is at most this many pixels.
+//!
+//! The box is then grown to whole scene-cache tiles (`Drawing::tiled`), so
+//! each channel links one producer shape.
 //! - `group = "<id>"`: read one `<g id>` alone, where the document places it,
 //!   in a box of its bounds plus a pixel (default: the whole viewport).
 //! - `library = "<path>"`: the document `<use href="<file name>#id">` may
@@ -208,7 +211,7 @@ fn expand(request: &Request) -> syn::Result<TokenStream2> {
         }
         None => request.scale,
     };
-    let drawing = read(scale)?;
+    let drawing = read(scale)?.tiled();
     let frame = drawing.frame();
     let mut producers = Vec::new();
     for (channel, kernel) in drawing.producers().iter().enumerate() {

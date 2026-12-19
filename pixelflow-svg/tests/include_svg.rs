@@ -19,7 +19,9 @@ const BADGE_SVG: &[u8] = include_bytes!("assets/badge.svg");
 /// Each linked producer is, byte for byte and key for key, what compiling the
 /// same document's producer in this process gives on this process's tier.
 fn assert_linked_is_compiled(svg: &Svg, source: &[u8], scale: f32) {
-    let drawing = Drawing::parse(source, scale).expect("the test documents parse");
+    let drawing = Drawing::parse(source, scale)
+        .expect("the test documents parse")
+        .tiled();
     assert_eq!(svg.extent(), drawing.extent());
     let producers = drawing.producers();
     let tier = isa::detect();
@@ -68,7 +70,7 @@ fn the_frozen_layers_are_the_document() {
     for svg in [&SQUARE, &BADGE, &BADGE_LARGE] {
         let _painting = svg.painting();
     }
-    let parsed = Drawing::parse(BADGE_SVG, 1.0).expect("parses");
+    let parsed = Drawing::parse(BADGE_SVG, 1.0).expect("parses").tiled();
     let frozen = BADGE.drawing();
     assert_eq!(frozen.layers().len(), parsed.layers().len());
     for (a, b) in frozen.layers().iter().zip(parsed.layers()) {
@@ -232,7 +234,8 @@ fn assert_linked_is_compiled_view(svg: &Svg, group: &str) {
             }),
         },
     )
-    .expect("the rig reads");
+    .expect("the rig reads")
+    .tiled();
     assert_eq!(drawing.frame(), svg.frame());
     let producers = drawing.producers();
     for linked in svg.__producers() {
