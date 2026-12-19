@@ -13,6 +13,9 @@
 
 extern crate alloc;
 
+// Build-time emission for every tier needs the native emitters.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub mod aot;
 mod backend;
 mod error;
 // Select native host services separately from the portable browser compiler.

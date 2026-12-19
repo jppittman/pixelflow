@@ -3,7 +3,7 @@
 //! ## Phases
 //!
 //! A schedule becomes machine code in three phases, `Pass`es run in a row
-//! by `native` on the backend the host's tier selected:
+//! by `machine` on the backend of the tier it names:
 //! - **Selection** (`Select`) walks the scoped schedule and builds a
 //!   `Function`: blocks of instructions over values, which no register has
 //!   been chosen for.
@@ -72,7 +72,7 @@ mod x86_64;
 // The whole public surface: the driver (it lives in pipeline.rs, and keeps
 // this path), what it hands back, and the counts inside that.
 pub use crate::pipeline::{compile, compile_term};
-pub use executable::CompiledKernel;
+pub use executable::{CompiledKernel, Page, StaticKernel};
 pub use traffic::{EmitTraffic, ScopeTraffic, Trips};
 
 use asm::{Encoding, Label, Labels, Patch};
@@ -767,34 +767,34 @@ pub struct CompileResult {
 // =============================================================================
 
 /// Run `front`, the stages that make a scoped schedule, and then the emitter
-/// on it, on the backend the host's CPU selected.
+/// on it, on the backend of tier `isa`, stopping at the bytes ([`Machine`]).
 ///
 /// Every backend compiles on every host — emission is a pure function of the
 /// program into a `Vec<u8>`, and an x86 machine is perfectly capable of
 /// computing NEON instruction words. So the target does not decide which
-/// backends *exist*; it decides which one is *instantiated*, here, from the
-/// tier [`crate::isa::detect`] read off CPUID at startup. Each arm
-/// monomorphizes [`compile_on`] against one concrete backend: static dispatch
-/// inside the compile, no `dyn`, no vtable. The one `match` a compile takes is
-/// this, and it runs once per kernel, not once per instruction.
+/// backends *exist*; it decides which one is *instantiated*. The JIT names
+/// the tier [`crate::isa::detect`] read off CPUID at startup and maps the
+/// result ([`Machine::load`]); `crate::aot` names each tier in turn and links
+/// the bytes instead. Each arm monomorphizes [`compile_on`] against one
+/// concrete backend: static dispatch inside the compile, no `dyn`, no vtable.
+/// The one `match` a compile takes is this, and it runs once per kernel, not
+/// once per instruction.
 ///
 /// `front` is built once the backend is chosen, from the lane count its
 /// register file gives: the width of a vector is the backend's to state.
 ///
-/// `detect` answers `Neon` only on aarch64 and `Avx2`/`Avx512` only on x86-64,
-/// so no arm carries a `cfg`: the other architecture's backend is typechecked
-/// and unit-tested on this host, and its arm is never taken. There is no tier
-/// below AVX2+FMA on x86-64
+/// No arm carries a `cfg`: the other architecture's backend is typechecked
+/// and unit-tested on this host. There is no tier below AVX2+FMA on x86-64
 /// (docs/codegen/2026-09-22-the-isa-is-decided-at-startup.md).
 ///
 /// Genuinely host-bound code lives in [`executable`] (the `KernelFn` ABI types
 /// and the `mmap`/`mprotect` that makes bytes callable) and nowhere else.
-pub(crate) fn native<P, F>(front: F, input: P::Input) -> Result<CompileResult, CompileError>
+pub(crate) fn machine<P, F>(isa: Isa, front: F, input: P::Input) -> Result<Machine, CompileError>
 where
     P: Pass<Output = ScopedSchedule<Flow>>,
     F: FnOnce(u32) -> P,
 {
-    match crate::isa::detect() {
+    match isa {
         Isa::Avx2 => compile_on::<avx2::Avx2, P, F>(front, input),
         Isa::Avx512 => compile_on::<avx512::Avx512, P, F>(front, input),
         Isa::Neon => compile_on::<aarch64::Neon, P, F>(front, input),
@@ -802,7 +802,7 @@ where
 }
 
 /// Bytes in one vector register of `isa`'s backend: the batch the lattice's
-/// lane fold is executed by. The arms mirror [`native`]'s.
+/// lane fold is executed by. The arms mirror [`machine`]'s.
 #[must_use]
 pub(crate) fn vector_bytes(isa: Isa) -> usize {
     match isa {
@@ -819,7 +819,7 @@ fn lanes_of<B: IsaBackend>() -> u32 {
 
 /// `front` at `B`'s lane count, then select, allocate, assemble: the chain on
 /// one backend.
-fn compile_on<B, P, F>(front: F, input: P::Input) -> Result<CompileResult, CompileError>
+fn compile_on<B, P, F>(front: F, input: P::Input) -> Result<Machine, CompileError>
 where
     B: IsaBackend,
     P: Pass<Output = ScopedSchedule<Flow>>,
@@ -839,24 +839,52 @@ where
         .run(input)
 }
 
-/// Lay the allocated blocks out and encode them: a [`CompileResult`].
+/// Lay the allocated blocks out and encode them: a [`Machine`].
 struct Assemble<'m, B: IsaBackend>(PhantomData<&'m fn() -> B>);
 
 impl<'m, B: IsaBackend> Pass for Assemble<'m, B> {
     type Input = regalloc::Allocated<'m, B>;
-    type Output = CompileResult;
+    type Output = Machine;
 
-    fn run(self, mut allocated: Self::Input) -> Result<CompileResult, CompileError> {
+    fn run(self, mut allocated: Self::Input) -> Result<Machine, CompileError> {
         let program = allocated.program();
         let assembled = asm::assemble(&program, |emitted, out| B::encode(&emitted.inst, out));
         let traffic = EmitTraffic::of(&allocated, &assembled);
-        let code = unsafe { executable::CompiledKernel::from_code(&assembled.code)? };
-        Ok(CompileResult {
-            code,
+        Ok(Machine {
+            code: assembled.code,
             spill_count: allocated.slots,
             frame_bytes: allocated.frame_bytes,
             hoisted_values: allocated.hoisted,
             traffic,
+        })
+    }
+}
+
+/// One tier's assembled code, still bytes: a [`CompileResult`] before its
+/// code is mapped executable.
+///
+/// The bytes are position-independent with one condition, which whoever
+/// places them must keep: they start on a 4 KiB boundary. aarch64's `ADRP`
+/// reaches the constant pool by page, computed from buffer offsets (see
+/// `aarch64::Inst::AdrpAdd`), so a base off a page boundary is off by a page.
+pub(crate) struct Machine {
+    pub(crate) code: Vec<u8>,
+    spill_count: u64,
+    frame_bytes: u64,
+    hoisted_values: u64,
+    traffic: EmitTraffic,
+}
+
+impl Machine {
+    /// Map the code executable: the JIT's ending. Only for the host's tier.
+    pub(crate) fn load(self) -> Result<CompileResult, CompileError> {
+        let code = unsafe { executable::CompiledKernel::from_code(&self.code)? };
+        Ok(CompileResult {
+            code,
+            spill_count: self.spill_count,
+            frame_bytes: self.frame_bytes,
+            hoisted_values: self.hoisted_values,
+            traffic: self.traffic,
         })
     }
 }
@@ -882,7 +910,7 @@ mod tests {
     ) -> Result<CompileResult, CompileError> {
         let scoped = Nest.then(Own).then(Layout);
         let mut result =
-            compile_on::<B, _, _>(|_| scoped, schedule_for(term, shape, lanes_of::<B>()))?;
+            compile_on::<B, _, _>(|_| scoped, schedule_for(term, shape, lanes_of::<B>()))?.load()?;
         result.code.tables = term.env().buffers.len();
         Ok(result)
     }

@@ -2,6 +2,7 @@
 //! selection, register allocation and assembly for the host ISA.
 
 use crate::emit::{self, CompileResult};
+use crate::isa::Isa;
 use crate::{
     error::CompileError,
     pass::Pass,
@@ -146,20 +147,38 @@ impl crate::jit_cache::Cpu {
         buffers: &[pixelflow_ir::arena::BufferDecl],
         uniforms: &[pixelflow_ir::arena::UniformDecl],
     ) -> Result<CompileResult, CompileError> {
-        use crate::backend::Backend;
-        let lanes =
-            core::num::NonZeroU32::new((crate::jit_vector_bytes() / 4) as u32).expect("SIMD width");
-        if crate::isa::detect() != crate::isa::Isa::Neon
-            || !shape.extent()[0].is_multiple_of(2 * lanes.get())
-        {
-            return self.compile(kernel, shape, buffers, uniforms);
-        }
-        let program = pixelflow_search::runtime::optimize_columns(kernel.term(), shape, lanes)
-            .map_err(CompileError::Optimization)?;
-        crate::backend::with_linked(&program.term, buffers, uniforms, |arena, root| {
-            compile_with_product(arena.term(root), shape, program.product)
-        })
+        let (machine, tables) = rows_machine(crate::isa::detect(), kernel, shape, buffers, uniforms)?;
+        let mut result = machine.load()?;
+        result.code.tables = tables;
+        Ok(result)
     }
+}
+
+/// The row entry of `kernel` at `shape` on tier `isa`, as bytes, with the
+/// number of tables its context reads: optimize, relink to `buffers` and
+/// `uniforms` (the caller's ABI), schedule at `isa`'s lanes, emit. The JIT's
+/// [`Cpu::compile_rows`](crate::jit_cache::Cpu) is this on the host's tier;
+/// `crate::aot` is this on every tier.
+pub(crate) fn rows_machine(
+    isa: Isa,
+    kernel: &pixelflow_ir::Kernel,
+    shape: LatticeShape,
+    buffers: &[pixelflow_ir::arena::BufferDecl],
+    uniforms: &[pixelflow_ir::arena::UniformDecl],
+) -> Result<(emit::Machine, usize), CompileError> {
+    let lanes = core::num::NonZeroU32::new((emit::vector_bytes(isa) / 4) as u32).expect("SIMD width");
+    if isa != Isa::Neon || !shape.extent()[0].is_multiple_of(2 * lanes.get()) {
+        let optimized = pixelflow_search::runtime::optimize_runtime(kernel.term(), shape)
+            .map_err(CompileError::Optimization)?;
+        return crate::backend::with_linked(&optimized, buffers, uniforms, |arena, root| {
+            machine_with_product(isa, arena.term(root), shape, None)
+        });
+    }
+    let program = pixelflow_search::runtime::optimize_columns(kernel.term(), shape, lanes)
+        .map_err(CompileError::Optimization)?;
+    crate::backend::with_linked(&program.term, buffers, uniforms, |arena, root| {
+        machine_with_product(isa, arena.term(root), shape, program.product)
+    })
 }
 
 pub(crate) fn compile_with_product(
@@ -167,6 +186,18 @@ pub(crate) fn compile_with_product(
     shape: LatticeShape,
     product: Option<ProductFold>,
 ) -> Result<CompileResult, CompileError> {
+    let (machine, tables) = machine_with_product(crate::isa::detect(), term, shape, product)?;
+    let mut result = machine.load()?;
+    result.code.tables = tables;
+    Ok(result)
+}
+
+fn machine_with_product(
+    isa: Isa,
+    term: Term<'_>,
+    shape: LatticeShape,
+    product: Option<ProductFold>,
+) -> Result<(emit::Machine, usize), CompileError> {
     let retired = term.node().retired_axis();
     assert!(
         retired.is_none(),
@@ -179,9 +210,8 @@ pub(crate) fn compile_with_product(
         shape.extent()
     );
     let front = |lanes| schedule(shape, lanes).then(AttachProduct(product));
-    let mut result = emit::native(front, term)?;
-    result.code.tables = term.env().buffers.len();
-    Ok(result)
+    let machine = emit::machine(isa, front, term)?;
+    Ok((machine, term.env().buffers.len()))
 }
 
 /// [`compile_term`] of the term at `root` in an open arena.

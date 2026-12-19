@@ -17,7 +17,16 @@ pub struct CompiledKernel {
     pub(crate) tables: usize,
     ptr: *mut u8,
     len: usize,
-    capacity: usize,
+    pages: Pages,
+}
+
+/// Who maps the code's pages.
+#[derive(Clone, Copy)]
+enum Pages {
+    /// This process, by `mmap`: `capacity` bytes, unmapped on drop.
+    Mapped { capacity: usize },
+    /// The loader, as part of the binary's text: never unmapped.
+    Linked,
 }
 
 // SAFETY: The code is immutable after compilation and can be shared across threads.
@@ -104,20 +113,69 @@ impl CompiledKernel {
     }
 }
 
+/// One kernel's code for one tier, emitted at build time and linked into
+/// the binary's text: the bytes a [`CompiledKernel`] maps, already mapped.
+///
+/// Made only by `__static_text!`, which places the bytes `crate::aot`
+/// emitted in the executable text section on a 4 KiB boundary — the one
+/// placement condition emitted code has (`Machine`). Which tiers a binary
+/// carries is the target architecture's (`__static_tiers!`); which one runs is
+/// still [`crate::isa::detect`]'s, at startup. It is not called directly:
+/// [`crate::jit_cache::link`] makes it the compile of the kernel it was
+/// emitted from.
+#[derive(Clone, Copy, Debug)]
+pub struct StaticKernel(&'static [u8]);
+
+impl StaticKernel {
+    /// Name linked code.
+    ///
+    /// # Safety
+    /// `code` is a whole `KernelFn` `crate::aot` emitted, placed in an
+    /// executable section at a 4 KiB-aligned address. Not public API: only
+    /// `__static_text!` calls this.
+    #[doc(hidden)]
+    #[must_use]
+    pub const unsafe fn new(code: &'static [u8]) -> Self {
+        Self(code)
+    }
+
+    /// The linked bytes.
+    #[must_use]
+    pub fn as_bytes(self) -> &'static [u8] {
+        self.0
+    }
+
+    /// The code as a compiled kernel reading `tables` tables, without a copy.
+    pub(crate) fn compiled(self, tables: usize) -> CompiledKernel {
+        CompiledKernel {
+            tables,
+            ptr: self.0.as_ptr().cast_mut(),
+            len: self.0.len(),
+            pages: Pages::Linked,
+        }
+    }
+}
+
+/// Bytes on a 4 KiB boundary, so a page `ADRP` masks out of a buffer offset
+/// is the page it lands on. Not public API: `__static_text!`'s storage.
+#[doc(hidden)]
+#[repr(C, align(4096))]
+pub struct Page<const N: usize>(pub [u8; N]);
+
 impl Drop for CompiledKernel {
     fn drop(&mut self) {
+        let Pages::Mapped { capacity } = self.pages else {
+            // Linked text belongs to the binary.
+            return;
+        };
         #[cfg(unix)]
         unsafe {
-            let rc = libc::munmap(self.ptr as *mut libc::c_void, self.capacity);
+            let rc = libc::munmap(self.ptr as *mut libc::c_void, capacity);
             // A failing `munmap` means the mapping this type believed it owned
             // was not the mapping the kernel had — a leak at best. Nothing
             // useful can be done about it while unwinding, but it must not
             // pass unremarked.
-            debug_assert_eq!(
-                rc, 0,
-                "munmap failed for {:?} ({} bytes)",
-                self.ptr, self.capacity
-            );
+            debug_assert_eq!(rc, 0, "munmap failed for {:?} ({capacity} bytes)", self.ptr);
         }
     }
 }
