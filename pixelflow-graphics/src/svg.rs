@@ -28,8 +28,7 @@ use std::borrow::Cow;
 use std::fmt;
 use std::sync::OnceLock;
 
-use pixelflow_codegen::emit::StaticKernel;
-use pixelflow_codegen::isa::Isa;
+use pixelflow_codegen::aot::LinkedTier;
 use pixelflow_core::Kernel;
 use pixelflow_core::lattice::materialize::producer;
 use pixelflow_ir::LatticeShape;
@@ -153,53 +152,159 @@ pub struct Layer {
     pub opacity: f32,
 }
 
+/// Where a drawing's pixels are: `pixel = (user − origin) · scale`, over
+/// `extent` pixels. User units are the root viewport's (its `viewBox`), as
+/// in the SVG specification.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Frame {
+    /// The pixel box `[width, height]`.
+    pub extent: [u32; 2],
+    /// The user-space point at the box's top-left corner.
+    pub origin: [f32; 2],
+    /// Pixels per user unit.
+    pub scale: f32,
+}
+
+/// Which part of a document to read, and how.
+#[derive(Clone, Copy, Debug)]
+pub struct View<'a> {
+    /// Pixels per user unit.
+    pub scale: f32,
+    /// The `<g id>` to read alone, placed where the document places it; its
+    /// box is its bounds plus a pixel. `None` reads the whole viewport.
+    pub group: Option<&'a str>,
+    /// The one other document `<use>` may reference by file name.
+    pub library: Option<Library<'a>>,
+}
+
+/// A document `<use href="name#id">` references from outside.
+#[derive(Clone, Copy, Debug)]
+pub struct Library<'a> {
+    /// The file name the references use, as written before the `#`.
+    pub name: &'a str,
+    /// Its contents.
+    pub svg: &'a [u8],
+}
+
 /// An SVG document at one scale, resolved to ordered layers in pixel space.
 /// See the [module documentation](self).
 #[derive(Clone, Debug)]
 pub struct Drawing {
-    extent: [u32; 2],
+    frame: Frame,
     layers: Vec<Layer>,
 }
 
 impl Drawing {
-    /// Read `svg` at `scale` pixels per user unit of its viewport.
+    /// Read the whole of `svg` at `scale` pixels per user unit.
     ///
     /// # Errors
     ///
-    /// [`SvgError::Parse`] for a document that does not parse, and
-    /// [`SvgError::Unsupported`] for one that uses a feature this cannot
-    /// paint exactly.
+    /// As [`Self::read`].
     ///
     /// # Panics
     ///
     /// On a scale that is not finite and positive.
     pub fn parse(svg: &[u8], scale: f32) -> Result<Self, SvgError> {
+        Self::read(
+            svg,
+            View {
+                scale,
+                group: None,
+                library: None,
+            },
+        )
+    }
+
+    /// Read the part of `svg` that `view` names.
+    ///
+    /// # Errors
+    ///
+    /// [`SvgError::Parse`] for a document that does not parse, and
+    /// [`SvgError::Unsupported`] for one that uses a feature this cannot
+    /// paint exactly, references a document it was not given, or has no
+    /// group by the name asked for.
+    ///
+    /// # Panics
+    ///
+    /// On a scale that is not finite and positive.
+    pub fn read(svg: &[u8], view: View<'_>) -> Result<Self, SvgError> {
+        let scale = view.scale;
         assert!(
             scale.is_finite() && scale > 0.0,
             "an SVG scale is finite and positive, not {scale}"
         );
-        refuse_unrendered_elements(svg)?;
-        let tree = usvg::Tree::from_data(svg, &usvg::Options::default(), &usvg::Resolvers::default())
+        let text = std::str::from_utf8(svg)
+            .map_err(|_| SvgError::Parse("not UTF-8 (compressed .svgz is not read)".into()))?;
+        let text = match view.library {
+            Some(library) => inline_library(text, library)?,
+            None => text.to_owned(),
+        };
+        refuse_unrendered_elements(&text)?;
+        let user = user_space(&text)?;
+        let tree = usvg::Tree::from_str(&text, &usvg::Options::default(), &usvg::Resolvers::default())
             .map_err(|e| SvgError::Parse(e.to_string()))?;
-        let size = tree.size();
-        let extent = [size.width(), size.height()].map(|side| (side * scale).ceil() as u32);
-        if extent.contains(&0) {
+        let to_user = user
+            .invert()
+            .ok_or_else(|| unsupported("a singular viewBox"))?;
+        let (root, bounds) = match view.group {
+            None => {
+                let size = tree.size();
+                let corner = mapped(to_user, [0.0, 0.0]);
+                let far = mapped(to_user, [size.width(), size.height()]);
+                (tree.root(), [corner, far])
+            }
+            Some(id) => {
+                let g = selected(tree.root(), id)?;
+                let b = g
+                    .abs_stroke_bounding_box()
+                    .ok_or_else(|| unsupported(format!("group `{id}`, which paints nothing")))?;
+                let corner = mapped(to_user, [b.left(), b.top()]);
+                let far = mapped(to_user, [b.right(), b.bottom()]);
+                (g, [corner, far])
+            }
+        };
+        let frame = match view.group {
+            None => Frame {
+                extent: [0, 1].map(|i| ((bounds[1][i] - bounds[0][i]) * scale).ceil() as u32),
+                origin: bounds[0],
+                scale,
+            },
+            // A pixel of margin each side, so the box holds every pixel
+            // the group's ink touches.
+            Some(_) => {
+                let lo = bounds[0].map(|v| (v * scale).floor() - 1.0);
+                let hi = bounds[1].map(|v| (v * scale).ceil() + 1.0);
+                Frame {
+                    extent: [0, 1].map(|i| (hi[i] - lo[i]) as u32),
+                    origin: lo.map(|v| v / scale),
+                    scale,
+                }
+            }
+        };
+        if frame.extent.contains(&0) {
             return Err(unsupported(format!(
-                "a {}x{} viewport at scale {scale} has no pixel",
-                size.width(),
-                size.height()
+                "a box of {:?} user units at scale {scale} has no pixel",
+                [bounds[1][0] - bounds[0][0], bounds[1][1] - bounds[0][1]]
             )));
         }
+        let to_pixels = to_user
+            .post_translate(-frame.origin[0], -frame.origin[1])
+            .post_scale(scale, scale);
         let mut layers = Vec::new();
-        group(tree.root(), scale, &mut layers)?;
-        Ok(Self { extent, layers })
+        group(root, to_pixels, &mut layers)?;
+        Ok(Self { frame, layers })
     }
 
-    /// The pixel extent `[width, height]`: the viewport at this scale,
-    /// rounded up.
+    /// Where the drawing's pixels are.
+    #[must_use]
+    pub fn frame(&self) -> Frame {
+        self.frame
+    }
+
+    /// The pixel extent `[width, height]`.
     #[must_use]
     pub fn extent(&self) -> [u32; 2] {
-        self.extent
+        self.frame.extent
     }
 
     /// The paint operations, in painter's order.
@@ -235,8 +340,9 @@ impl Drawing {
     /// at its own density ([`producer`]).
     #[must_use]
     pub fn producers(&self) -> [Kernel; 4] {
-        let span = self.extent.map(|n| n as f32);
-        self.channels().map(|c| producer(&c, self.extent, span))
+        let extent = self.frame.extent;
+        let span = extent.map(|n| n as f32);
+        self.channels().map(|c| producer(&c, extent, span))
     }
 }
 
@@ -253,7 +359,7 @@ impl Drawing {
 /// density (`compile_scene_with` with `Automatic`) fills its planes with code
 /// that was in the binary at load.
 pub struct Svg {
-    extent: [u32; 2],
+    frame: Frame,
     layers: &'static [FrozenLayer],
     producers: &'static [Producer],
     channels: OnceLock<[Kernel; 4]>,
@@ -265,12 +371,12 @@ impl Svg {
     #[doc(hidden)]
     #[must_use]
     pub const fn __new(
-        extent: [u32; 2],
+        frame: Frame,
         layers: &'static [FrozenLayer],
         producers: &'static [Producer],
     ) -> Self {
         Self {
-            extent,
+            frame,
             layers,
             producers,
             channels: OnceLock::new(),
@@ -280,7 +386,13 @@ impl Svg {
     /// The pixel extent `[width, height]`.
     #[must_use]
     pub const fn extent(&self) -> [u32; 2] {
-        self.extent
+        self.frame.extent
+    }
+
+    /// Where the drawing's pixels are.
+    #[must_use]
+    pub const fn frame(&self) -> Frame {
+        self.frame
     }
 
     /// The linked producers. Not public API: the macro's tests read it.
@@ -317,7 +429,7 @@ impl Svg {
             })
             .collect();
         Drawing {
-            extent: self.extent,
+            frame: self.frame,
             layers,
         }
     }
@@ -358,7 +470,7 @@ impl Svg {
     #[must_use]
     pub fn at(&self, u: impl Into<Kernel>, v: impl Into<Kernel>) -> Rgba {
         let (u, v) = (u.into(), v.into());
-        let [w, h] = self.extent.map(|n| n as f32 / 2.0);
+        let [w, h] = self.frame.extent.map(|n| n as f32 / 2.0);
         let within = |c: &Kernel, half: f32| {
             c.sub(&Kernel::constant(half))
                 .abs()
@@ -371,10 +483,24 @@ impl Svg {
     }
 }
 
+impl Svg {
+    /// The painting placed in user space: the drawing read at the user-space
+    /// point `(x, y)` at each sample, and transparency outside its box.
+    /// [`Self::at`] after the frame's map from user units to pixels.
+    #[must_use]
+    pub fn place(&self, x: impl Into<Kernel>, y: impl Into<Kernel>) -> Rgba {
+        let Frame { origin, scale, .. } = self.frame;
+        let pixel = |c: Kernel, o: f32| {
+            c.sub(&Kernel::constant(o)).mul(&Kernel::constant(scale))
+        };
+        self.at(pixel(x.into(), origin[0]), pixel(y.into(), origin[1]))
+    }
+}
+
 impl fmt::Debug for Svg {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Svg")
-            .field("extent", &self.extent)
+            .field("frame", &self.frame)
             .field("layers", &self.layers.len())
             .field("producers", &self.producers.len())
             .finish_non_exhaustive()
@@ -402,7 +528,7 @@ pub struct Producer {
     /// The compile cache's key for that producer at that shape.
     pub digest: u64,
     /// The code, for each tier this target links.
-    pub tiers: &'static [(Isa, StaticKernel)],
+    pub tiers: &'static [LinkedTier],
 }
 
 /// What an `include_svg!` expansion names. Not public API.
@@ -461,25 +587,189 @@ fn ramp(t: &Kernel, stops: &[Stop]) -> [Kernel; 4] {
 
 /// usvg skips what it does not render without saying so — text, without its
 /// font machinery, and foreign content — so those are refused before it reads.
-fn refuse_unrendered_elements(svg: &[u8]) -> Result<(), SvgError> {
-    let text = std::str::from_utf8(svg)
-        .map_err(|_| SvgError::Parse("not UTF-8 (compressed .svgz is not read)".into()))?;
+fn refuse_unrendered_elements(text: &str) -> Result<(), SvgError> {
     let doc = usvg::roxmltree::Document::parse(text).map_err(|e| SvgError::Parse(e.to_string()))?;
     let refused = ["text", "foreignObject"];
-    match doc
+    if let Some(node) = doc
         .descendants()
         .find(|n| n.is_element() && refused.contains(&n.tag_name().name()))
     {
-        Some(node) => Err(unsupported(format!(
+        return Err(unsupported(format!(
             "<{}> (convert text to paths first)",
             node.tag_name().name()
+        )));
+    }
+    // usvg resolves `<use>` within the document and drops the rest without a
+    // word: a piece of the picture missing. Refuse what is left after the
+    // library was inlined.
+    match doc.descendants().find_map(|n| {
+        let href = href(&n)?;
+        (n.tag_name().name() == "use" && !href.starts_with('#')).then_some(href)
+    }) {
+        Some(href) => Err(unsupported(format!(
+            "<use href=\"{href}\">: a reference to another document (pass it as the library)"
         ))),
         None => Ok(()),
     }
 }
 
+/// `p` under `t`.
+fn mapped(t: Transform, [x, y]: [f32; 2]) -> [f32; 2] {
+    [t.sx * x + t.kx * y + t.tx, t.ky * x + t.sy * y + t.ty]
+}
+
+/// A node's `href` or `xlink:href`.
+fn href<'a>(n: &usvg::roxmltree::Node<'a, '_>) -> Option<&'a str> {
+    n.attributes()
+        .find(|a| a.name() == "href")
+        .map(|a| a.value())
+}
+
+/// The map from user space (the root `viewBox`) to the canvas usvg places
+/// paths in. Uniform only: a stretched viewBox scales the two axes apart,
+/// which no single pixel density can describe.
+fn user_space(text: &str) -> Result<Transform, SvgError> {
+    let doc = usvg::roxmltree::Document::parse(text).map_err(|e| SvgError::Parse(e.to_string()))?;
+    let root = doc.root_element();
+    let length = |name: &str| -> Option<f32> {
+        let v = root.attribute(name)?;
+        v.trim_end_matches("px").trim().parse().ok()
+    };
+    let Some(view_box) = root.attribute("viewBox") else {
+        return Ok(Transform::identity());
+    };
+    let v: Vec<f32> = view_box
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|t| !t.is_empty())
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .map_err(|_| SvgError::Parse(format!("viewBox `{view_box}`")))?;
+    let [x, y, w, h] = v[..] else {
+        return Err(SvgError::Parse(format!("viewBox `{view_box}`")));
+    };
+    let (sx, sy) = match (length("width"), length("height")) {
+        (Some(cw), Some(ch)) => (cw / w, ch / h),
+        (Some(cw), None) => (cw / w, cw / w),
+        (None, Some(ch)) => (ch / h, ch / h),
+        (None, None) => (1.0, 1.0),
+    };
+    if (sx - sy).abs() > f32::EPSILON * sx.abs().max(1.0) * 4.0 {
+        return Err(unsupported(format!(
+            "a viewBox scaled {sx} by {sy}: user units are not square pixels"
+        )));
+    }
+    Ok(Transform::from_row(sx, 0.0, 0.0, sx, -x * sx, -y * sx))
+}
+
+/// The group `id`, refusing one whose enclosing groups change how it looks:
+/// read alone it is drawn as if they did not.
+fn selected<'t>(root: &'t usvg::Group, id: &str) -> Result<&'t usvg::Group, SvgError> {
+    fn path<'t>(g: &'t usvg::Group, id: &str, chain: &mut Vec<&'t usvg::Group>) -> bool {
+        chain.push(g);
+        if g.id() == id {
+            return true;
+        }
+        for child in g.children() {
+            if let usvg::Node::Group(child) = child
+                && path(child, id, chain)
+            {
+                return true;
+            }
+        }
+        chain.pop();
+        false
+    }
+    let mut chain = Vec::new();
+    if !path(root, id, &mut chain) {
+        return Err(unsupported(format!("no group `{id}`")));
+    }
+    let (target, enclosing) = chain.split_last().expect("a found group is on its path");
+    for g in enclosing {
+        if g.opacity().get() < 1.0
+            || g.clip_path().is_some()
+            || g.mask().is_some()
+            || !g.filters().is_empty()
+            || g.blend_mode() != usvg::BlendMode::Normal
+        {
+            return Err(unsupported(format!(
+                "group `{id}` read alone inside `{}`, whose opacity, clip, mask, filter or \
+                 blend applies to it",
+                g.id()
+            )));
+        }
+    }
+    Ok(target)
+}
+
+/// `text` with every element `library` is referenced for (`name#id`),
+/// and everything those reference within the library, copied into a
+/// `<defs>` of its own, and the references made local.
+fn inline_library(text: &str, library: Library<'_>) -> Result<String, SvgError> {
+    let doc = usvg::roxmltree::Document::parse(text).map_err(|e| SvgError::Parse(e.to_string()))?;
+    let lib_text = std::str::from_utf8(library.svg)
+        .map_err(|_| SvgError::Parse(format!("library `{}` is not UTF-8", library.name)))?;
+    let lib = usvg::roxmltree::Document::parse(lib_text)
+        .map_err(|e| SvgError::Parse(format!("library `{}`: {e}", library.name)))?;
+    let prefix = format!("{}#", library.name);
+    let mut wanted: Vec<String> = doc
+        .descendants()
+        .filter_map(|n| href(&n)?.strip_prefix(prefix.as_str()).map(str::to_owned))
+        .collect();
+    if wanted.is_empty() {
+        return Ok(text.to_owned());
+    }
+    let mut copied = std::collections::BTreeSet::new();
+    let mut defs = String::new();
+    while let Some(id) = wanted.pop() {
+        if !copied.insert(id.clone()) {
+            continue;
+        }
+        if doc.descendants().any(|n| n.attribute("id") == Some(id.as_str())) {
+            return Err(unsupported(format!(
+                "`{id}` is defined both here and in library `{}`",
+                library.name
+            )));
+        }
+        let node = lib
+            .descendants()
+            .find(|n| n.attribute("id") == Some(id.as_str()))
+            .ok_or_else(|| unsupported(format!("library `{}` has no `{id}`", library.name)))?;
+        // What the copy itself references within the library comes along.
+        for inner in node.descendants() {
+            if let Some(local) = href(&inner).and_then(|h| h.strip_prefix('#')) {
+                wanted.push(local.to_owned());
+            }
+            for a in inner.attributes() {
+                let mut rest = a.value();
+                while let Some(at) = rest.find("url(#") {
+                    let tail = &rest[at + 5..];
+                    let end = tail.find(')').unwrap_or(tail.len());
+                    wanted.push(tail[..end].to_owned());
+                    rest = &tail[end..];
+                }
+            }
+        }
+        defs.push_str(&lib_text[node.range()]);
+    }
+    let root = doc.root_element();
+    let open_end = root
+        .first_child()
+        .map(|c| c.range().start)
+        .ok_or_else(|| SvgError::Parse("an empty <svg>".into()))?;
+    let mut out = String::with_capacity(text.len() + defs.len() + 16);
+    out.push_str(&text[..open_end]);
+    out.push_str("<defs>");
+    out.push_str(&defs);
+    out.push_str("</defs>");
+    out.push_str(&text[open_end..]);
+    for quote in ['"', '\''] {
+        out = out.replace(&format!("{quote}{prefix}"), &format!("{quote}#"));
+    }
+    Ok(out)
+}
+
 /// Every painted layer under `g`, in painter's order, appended to `layers`.
-fn group(g: &usvg::Group, scale: f32, layers: &mut Vec<Layer>) -> Result<(), SvgError> {
+fn group(g: &usvg::Group, frame: Transform, layers: &mut Vec<Layer>) -> Result<(), SvgError> {
     if g.clip_path().is_some() {
         return Err(unsupported(format!("clip-path on group `{}`", g.id())));
     }
@@ -499,8 +789,8 @@ fn group(g: &usvg::Group, scale: f32, layers: &mut Vec<Layer>) -> Result<(), Svg
     let mut inner = Vec::new();
     for child in g.children() {
         match child {
-            usvg::Node::Group(child) => group(child, scale, &mut inner)?,
-            usvg::Node::Path(path) => painted(path, scale, &mut inner)?,
+            usvg::Node::Group(child) => group(child, frame, &mut inner)?,
+            usvg::Node::Path(path) => painted(path, frame, &mut inner)?,
             usvg::Node::Image(image) => {
                 return Err(unsupported(format!("<image> `{}`", image.id())));
             }
@@ -527,11 +817,11 @@ fn group(g: &usvg::Group, scale: f32, layers: &mut Vec<Layer>) -> Result<(), Svg
 }
 
 /// The fill and stroke of `path`, in its paint order.
-fn painted(path: &usvg::Path, scale: f32, layers: &mut Vec<Layer>) -> Result<(), SvgError> {
+fn painted(path: &usvg::Path, frame: Transform, layers: &mut Vec<Layer>) -> Result<(), SvgError> {
     if !path.is_visible() {
         return Ok(());
     }
-    let to_pixels = path.abs_transform().post_scale(scale, scale);
+    let to_pixels = path.abs_transform().post_concat(frame);
     let fill = |layers: &mut Vec<Layer>| -> Result<(), SvgError> {
         let Some(fill) = path.fill() else {
             return Ok(());

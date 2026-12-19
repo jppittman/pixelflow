@@ -62,6 +62,10 @@ use crate::error::CompileError;
 use pixelflow_ir::LatticeShape;
 use pixelflow_ir::arena::{BufferDecl, UniformDecl};
 
+// Linked code exists only where native tiers do (`crate::aot`).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) mod linked;
+
 // Only callers of the same entry wait for compilation. A failed attempt
 // returns its error and leaves the slot available for a retry.
 struct Slot<T>(Mutex<Option<T>>);
@@ -584,40 +588,6 @@ impl CacheKey {
 #[must_use]
 pub fn key_digest(kernel: &Kernel, shape: LatticeShape) -> u64 {
     plan(kernel, shape).key.digest()
-}
-
-/// Answer every request for `kernel` at `shape` with `code` (see
-/// `crate::aot::link`).
-///
-/// # Panics
-///
-/// When `digest` is not the key's: the code is another kernel's.
-pub(crate) fn install(
-    kernel: &Kernel,
-    shape: LatticeShape,
-    digest: u64,
-    code: impl FnOnce(usize) -> CompiledKernel,
-) {
-    let Plan { buffers, key, .. } = plan(kernel, shape);
-    assert_eq!(
-        key.digest(),
-        digest,
-        "linked code for a {:?} lattice was compiled from a different kernel than the one \
-         linking it; rebuild the crate that emitted it",
-        shape.extent()
-    );
-    let code = Arc::new(code(buffers.len()));
-    let mut cache = cache();
-    if let Some(resident) = cache.entries.get(&key) {
-        let mut rows = resident
-            .entry
-            .rows
-            .0
-            .lock()
-            .expect("jit_cache: poisoned compilation slot");
-        rows.get_or_insert_with(|| Arc::clone(&code));
-    }
-    cache.linked.insert(key, code);
 }
 
 /// Cumulative admissions, including recompiled keys. Benchmarks use

@@ -2,7 +2,7 @@
 //!
 //! ```sh
 //! cargo run --release -p pixelflow-svg --example badge -- badge.rgba
-//! magick -size 185x115 -depth 8 rgba:badge.rgba badge.png
+//! magick -size 370x230 -depth 8 rgba:badge.rgba badge.png
 //! ```
 use pixelflow_core::{Kernel, Lattice};
 use pixelflow_graphics::colors::Rgba;

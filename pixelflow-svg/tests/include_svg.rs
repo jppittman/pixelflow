@@ -110,3 +110,81 @@ fn a_moving_badge_stays_close_to_exact() {
         assert!(mean < 4.0 && worst < 160, "offset {offset}: mean {mean}, worst {worst}");
     }
 }
+
+static BODY: Svg = include_svg!("tests/assets/rig.svg", group = "body", scale = 2.0, library = "tests/assets/motifs.svg");
+static WING: Svg = include_svg!("tests/assets/rig.svg", group = "wing", scale = 2.0, library = "tests/assets/motifs.svg");
+static RIG: Svg = include_svg!("tests/assets/rig.svg", scale = 2.0, library = "tests/assets/motifs.svg");
+
+const RIG_SVG: &[u8] = include_bytes!("assets/rig.svg");
+const MOTIFS_SVG: &[u8] = include_bytes!("assets/motifs.svg");
+
+#[test]
+fn a_group_is_framed_by_its_bounds_in_user_units() {
+    use pixelflow_graphics::svg::Frame;
+    // The body is the rect (4, 3)..(14, 9) in user units: at two pixels per
+    // unit its box is (8, 6)..(28, 18) pixels, one pixel of margin each side.
+    assert_eq!(
+        BODY.frame(),
+        Frame { extent: [22, 14], origin: [3.5, 2.5], scale: 2.0 }
+    );
+    // The whole document is its viewBox, whatever its width says.
+    assert_eq!(RIG.frame(), Frame { extent: [80, 40], origin: [0.0, 0.0], scale: 2.0 });
+    assert_linked_is_compiled_view(&BODY, "body");
+    assert_linked_is_compiled_view(&WING, "wing");
+}
+
+fn assert_linked_is_compiled_view(svg: &Svg, group: &str) {
+    use pixelflow_graphics::svg::{Library, View};
+    let drawing = Drawing::read(
+        RIG_SVG,
+        View {
+            scale: 2.0,
+            group: Some(group),
+            library: Some(Library { name: "motifs.svg", svg: MOTIFS_SVG }),
+        },
+    )
+    .expect("the rig reads");
+    assert_eq!(drawing.frame(), svg.frame());
+    let producers = drawing.producers();
+    for linked in svg.__producers() {
+        let compiled = aot::compile(&producers[linked.channel], linked.shape).expect("compiles");
+        assert_eq!(compiled.digest, linked.digest, "group {group}");
+    }
+}
+
+#[test]
+fn placed_groups_are_the_document_in_user_space() {
+    // Each group, placed in user space, paints what the whole document
+    // paints there: the frame is a change of coordinates, not of picture.
+    let lattice = Lattice::frame(80, 40);
+    let user = |svg: &Svg| {
+        let scene = svg
+            .place(Kernel::x().mul(&Kernel::constant(0.5)), Kernel::y().mul(&Kernel::constant(0.5)))
+            .over(&Rgba::clear());
+        let mut program = lattice.compile_scene(&scene, []).expect("compiles");
+        let mut frame = Frame::<PlatformPixel>::new(80, 40);
+        program.bind([]).render(&mut frame, 2);
+        frame.as_bytes().to_vec()
+    };
+    let whole = user(&RIG);
+    let parts: Vec<u8> = user(&BODY)
+        .iter()
+        .zip(user(&WING))
+        .map(|(a, b)| a.max(&b).to_owned())
+        .collect();
+    let worst = whole.iter().zip(&parts).map(|(a, b)| a.abs_diff(*b)).max().expect("pixels");
+    assert!(worst <= 1, "groups differ from the document by {worst}");
+    assert!(whole.iter().any(|&b| b != 0), "the document paints something");
+}
+
+#[test]
+fn an_unresolved_external_reference_is_refused() {
+    use pixelflow_graphics::svg::{SvgError, View};
+    let refused = Drawing::read(RIG_SVG, View { scale: 1.0, group: None, library: None });
+    assert!(
+        matches!(&refused, Err(SvgError::Unsupported(why)) if why.contains("motifs.svg#feather")),
+        "{refused:?}"
+    );
+    let missing = Drawing::read(RIG_SVG, View { scale: 1.0, group: Some("tail"), library: None });
+    assert!(matches!(missing, Err(SvgError::Unsupported(_))));
+}

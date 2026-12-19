@@ -24,6 +24,10 @@ use pixelflow_ir::{Kernel, LatticeShape};
 use crate::error::CompileError;
 use crate::isa::Isa;
 
+/// A tier of linked code: which tier, and its bytes in the binary's text.
+/// What `__static_tiers!` yields for each tier the target links.
+pub type LinkedTier = (Isa, crate::emit::StaticKernel);
+
 /// A kernel's row entry at one shape, compiled at build time for every tier.
 #[derive(Debug)]
 pub struct Artifact {
@@ -114,7 +118,7 @@ pub fn link(
     kernel: &Kernel,
     shape: LatticeShape,
     digest: u64,
-    tiers: &'static [(Isa, crate::emit::StaticKernel)],
+    tiers: &'static [LinkedTier],
 ) {
     let isa = crate::isa::detect();
     let code = tiers
@@ -126,5 +130,5 @@ pub fn link(
                 isa.name()
             )
         });
-    crate::jit_cache::install(kernel, shape, digest, |tables| code.compiled(tables));
+    crate::jit_cache::linked::install(kernel, shape, digest, |tables| code.compiled(tables));
 }

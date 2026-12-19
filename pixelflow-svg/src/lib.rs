@@ -27,9 +27,15 @@
 //!
 //! It is not a raster: the output of the build is a program.
 //!
-//! **Arguments**, after the path: `scale = <f32>`, pixels per user unit of
-//! the viewport (default `1.0`). The drawing is placed at this scale *before*
-//! compiling, because its coverage is exact only under translation.
+//! **Arguments**, after the path:
+//! - `scale = <f32>`: pixels per user unit (default `1.0`). The drawing is
+//!   placed at this scale *before* compiling, because its coverage is exact
+//!   only under translation. User units are the root `viewBox`'s.
+//! - `group = "<id>"`: read one `<g id>` alone, where the document places it,
+//!   in a box of its bounds plus a pixel (default: the whole viewport).
+//! - `library = "<path>"`: the document `<use href="<file name>#id">` may
+//!   reference; its referenced elements are copied in. Any other external
+//!   reference is a compile error.
 //!
 //! The path is relative to the invoking crate's `CARGO_MANIFEST_DIR`, and
 //! editing the file rebuilds the expansion. A document using a feature that
@@ -38,7 +44,7 @@
 use std::path::PathBuf;
 
 use proc_macro::TokenStream;
-use proc_macro2::{Literal, TokenStream as TokenStream2};
+use proc_macro2::{Literal, Span, TokenStream as TokenStream2};
 use quote::quote;
 use syn::parse::{Parse, ParseStream};
 use syn::{Ident, LitFloat, LitStr, Token};
@@ -46,7 +52,7 @@ use syn::{Ident, LitFloat, LitStr, Token};
 use pixelflow_codegen::aot;
 use pixelflow_codegen::isa::Isa;
 use pixelflow_graphics::svg::__macro::producer_shapes;
-use pixelflow_graphics::svg::{Brush, Drawing, Layer, Stop};
+use pixelflow_graphics::svg::{Brush, Drawing, Layer, Library, Stop, View};
 use pixelflow_graphics::vector::{FillRule, Segment};
 
 /// Compile an SVG document into a `pixelflow_graphics::svg::Svg` whose
@@ -63,12 +69,19 @@ pub fn include_svg(input: TokenStream) -> TokenStream {
 struct Request {
     path: LitStr,
     scale: f32,
+    group: Option<LitStr>,
+    library: Option<LitStr>,
 }
 
 impl Parse for Request {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         let path: LitStr = input.parse()?;
-        let mut request = Request { path, scale: 1.0 };
+        let mut request = Request {
+            path,
+            scale: 1.0,
+            group: None,
+            library: None,
+        };
         while !input.is_empty() {
             input.parse::<Token![,]>()?;
             if input.is_empty() {
@@ -76,18 +89,24 @@ impl Parse for Request {
             }
             let key: Ident = input.parse()?;
             input.parse::<Token![=]>()?;
-            if key != "scale" {
-                return Err(syn::Error::new(
-                    key.span(),
-                    format!("unknown argument `{key}`: expected `scale`"),
-                ));
+            match key.to_string().as_str() {
+                "scale" => {
+                    let lit: LitFloat = input.parse()?;
+                    let scale: f32 = lit.base10_parse()?;
+                    if !(scale.is_finite() && scale > 0.0) {
+                        return Err(syn::Error::new(lit.span(), "scale is finite and positive"));
+                    }
+                    request.scale = scale;
+                }
+                "group" => request.group = Some(input.parse()?),
+                "library" => request.library = Some(input.parse()?),
+                other => {
+                    return Err(syn::Error::new(
+                        key.span(),
+                        format!("unknown argument `{other}`: expected `scale`, `group` or `library`"),
+                    ));
+                }
             }
-            let lit: LitFloat = input.parse()?;
-            let scale: f32 = lit.base10_parse()?;
-            if !(scale.is_finite() && scale > 0.0) {
-                return Err(syn::Error::new(lit.span(), "scale is finite and positive"));
-            }
-            request.scale = scale;
         }
         Ok(request)
     }
@@ -96,37 +115,77 @@ impl Parse for Request {
 fn expand(request: &Request) -> syn::Result<TokenStream2> {
     let span = request.path.span();
     let fail = |message: String| syn::Error::new(span, message);
-    let root = std::env::var_os("CARGO_MANIFEST_DIR")
-        .ok_or_else(|| fail("CARGO_MANIFEST_DIR is unset: include_svg! runs under Cargo".into()))?;
-    let path = PathBuf::from(root).join(request.path.value());
-    let bytes = std::fs::read(&path)
-        .map_err(|e| fail(format!("cannot read {}: {e}", path.display())))?;
-    let drawing = Drawing::parse(&bytes, request.scale)
+    let root = PathBuf::from(
+        std::env::var_os("CARGO_MANIFEST_DIR")
+            .ok_or_else(|| fail("CARGO_MANIFEST_DIR is unset: include_svg! runs under Cargo".into()))?,
+    );
+    let read = |relative: &LitStr| -> syn::Result<(PathBuf, Vec<u8>)> {
+        let path = root.join(relative.value());
+        let bytes = std::fs::read(&path).map_err(|e| {
+            syn::Error::new(relative.span(), format!("cannot read {}: {e}", path.display()))
+        })?;
+        Ok((path, bytes))
+    };
+    let tracked = |path: &PathBuf, at: Span| -> syn::Result<TokenStream2> {
+        let source = path.to_str().ok_or_else(|| {
+            syn::Error::new(
+                at,
+                format!("{} is not UTF-8, so it cannot be tracked for rebuilds", path.display()),
+            )
+        })?;
+        // Editing a file rebuilds the expansion: rustc tracks the bytes an
+        // `include_bytes!` names as an input of the invoking crate.
+        Ok(quote! { const _: &[u8] = include_bytes!(#source); })
+    };
+    let (path, bytes) = read(&request.path)?;
+    let mut tracking = vec![tracked(&path, span)?];
+    let library = match &request.library {
+        Some(lit) => {
+            let (lib_path, lib_bytes) = read(lit)?;
+            tracking.push(tracked(&lib_path, lit.span())?);
+            let name = lib_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| syn::Error::new(lit.span(), "a library is a UTF-8 file name"))?
+                .to_owned();
+            Some((name, lib_bytes))
+        }
+        None => None,
+    };
+    let group = request.group.as_ref().map(LitStr::value);
+    let view = View {
+        scale: request.scale,
+        group: group.as_deref(),
+        library: library.as_ref().map(|(name, svg)| Library { name, svg }),
+    };
+    let drawing = Drawing::read(&bytes, view)
         .map_err(|e| fail(format!("{}: {e}", path.display())))?;
-    let source = path.to_str().ok_or_else(|| {
-        fail(format!(
-            "{} is not UTF-8, so it cannot be tracked for rebuilds",
-            path.display()
-        ))
-    })?;
-    let extent = drawing.extent();
+    let frame = drawing.frame();
     let mut producers = Vec::new();
     for (channel, kernel) in drawing.producers().iter().enumerate() {
-        for shape in producer_shapes(extent) {
+        for shape in producer_shapes(frame.extent) {
             let artifact = aot::compile(kernel, shape)
                 .map_err(|e| fail(format!("{}: {e}", path.display())))?;
             producers.push(producer(channel, &artifact));
         }
     }
-    // Editing the document rebuilds the expansion: rustc tracks the bytes an
-    // `include_bytes!` names as an input of the invoking crate.
     let layers = drawing.layers().iter().map(layer);
-    let [w, h] = extent;
+    let [w, h] = frame.extent;
+    let [ox, oy] = frame.origin.map(bits);
+    let scale = bits(frame.scale);
     Ok(quote! {{
-        const _: &[u8] = include_bytes!(#source);
+        #(#tracking)*
         static LAYERS: &[::pixelflow_graphics::svg::__macro::FrozenLayer] = &[#(#layers),*];
         static PRODUCERS: &[::pixelflow_graphics::svg::__macro::Producer] = &[#(#producers),*];
-        ::pixelflow_graphics::svg::__macro::Svg::__new([#w, #h], LAYERS, PRODUCERS)
+        ::pixelflow_graphics::svg::__macro::Svg::__new(
+            ::pixelflow_graphics::svg::Frame {
+                extent: [#w, #h],
+                origin: [#ox, #oy],
+                scale: #scale,
+            },
+            LAYERS,
+            PRODUCERS,
+        )
     }})
 }
 

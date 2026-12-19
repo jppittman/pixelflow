@@ -25,9 +25,13 @@ one way to turn a kernel into bytes, and the bytes are read only by the CPU.
   `isa::detect` picks at startup.
 
 ## Contract
-`include_svg!("path", scale = f32)` expands to an expression of type `Svg`,
-usable as a `static` initializer. An unsupported SVG feature is a compile
-error naming it.
+`include_svg!("path", scale = f32, group = "id", library = "path")` expands
+to an expression of type `Svg`, usable as a `static` initializer; every
+argument after the path is optional. `Svg::place(x, y)` reads it in user
+units (the root `viewBox`'s), `Svg::at(u, v)` in its pixels. An unsupported
+SVG feature, a missing group, or a `<use>` of a document other than the
+library is a compile error naming it. On WebAssembly no tier is linked
+(`aot::LinkedTier` is uninhabited there) and the producers compile at load.
 
 ## Enforced by
 - `tests/include_svg.rs`: linked code is byte-for-byte this process's
