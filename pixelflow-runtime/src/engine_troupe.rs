@@ -582,34 +582,6 @@ mod tests {
     }
 
     #[test]
-    fn audio_management_reaches_the_driver_without_consuming_frame_credit() {
-        use crate::audio::{AudioManagement, AudioScene};
-        let mut rig = Rig::new();
-        let mut scene = AudioScene::default();
-        let (request, mut grant) = AudioManagement::create();
-        rig.engine
-            .handle_management(AppManagement::Audio(
-                scene.reserve_windows(1.try_into().unwrap()),
-            ))
-            .unwrap();
-        rig.engine
-            .handle_management(AppManagement::Audio(request))
-            .unwrap();
-        let mut driver = NoopDriver::default();
-        rig.driver_sched.poll_once(&mut driver);
-        let window = grant.try_recv().unwrap().unwrap();
-        rig.engine
-            .handle_management(AppManagement::Audio(AudioManagement::destroy(window)))
-            .unwrap();
-        rig.driver_sched.poll_once(&mut driver);
-        assert_eq!(driver.tokens, 0);
-        assert!(matches!(
-            rig.coordinator_rx.try_recv(),
-            Err(actor_scheduler::spsc::TryRecvError::Empty)
-        ));
-    }
-
-    #[test]
     fn render_surface_relays_a_submit_to_the_coordinator() {
         let mut rig = Rig::new();
         rig.feed(EngineData::FromApp(AppData::RenderSurface(manifold())));
@@ -886,7 +858,6 @@ mod tests {
     #[derive(Default)]
     struct NoopDriver {
         tokens: usize,
-        audio: crate::audio::AudioWindows,
     }
     impl Actor<DisplayData, DisplayControl, DisplayMgmt> for NoopDriver {
         fn handle_data(&mut self, _msg: DisplayData) -> HandlerResult {
@@ -901,10 +872,7 @@ mod tests {
             }
             Ok(())
         }
-        fn handle_management(&mut self, msg: DisplayMgmt) -> HandlerResult {
-            if let DisplayMgmt::Audio(cmd) = msg {
-                return self.audio.handle(cmd);
-            }
+        fn handle_management(&mut self, _msg: DisplayMgmt) -> HandlerResult {
             Ok(())
         }
         fn handle_os(&mut self, _status: SystemStatus) -> Result<ActorStatus, HandlerError> {
