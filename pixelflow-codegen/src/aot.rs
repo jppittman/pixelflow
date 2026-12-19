@@ -3,7 +3,7 @@
 //! kernel again in the process that runs it.
 //!
 //! **What linked code means.** Nothing new. [`compile`] runs the JIT's own
-//! pipeline ([`crate::pipeline::rows_machine`]) with the tier named rather
+//! pipeline (`pipeline::rows_machine`) with the tier named rather
 //! than detected, so on the tier [`crate::isa::detect`] chooses the bytes are
 //! the JIT's row entry for the same kernel and shape, byte for byte. [`link`]
 //! puts them in the compile cache under that kernel's key. The bytes are the
