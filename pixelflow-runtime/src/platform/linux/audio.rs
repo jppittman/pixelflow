@@ -116,8 +116,8 @@ mod imp {
             } else {
                 48_000
             };
-            let channels = surface.frame_height.max(1);
-            let frames_per_buffer = surface.frame_width.max(64) as usize;
+            let channels = surface.physical.height.max(1);
+            let frames_per_buffer = surface.physical.width.max(64) as usize;
             let pcm = Self::open_pcm(rate, channels)? as usize;
 
             let stop = Arc::new(AtomicBool::new(false));
@@ -188,14 +188,12 @@ mod imp {
                 }
             });
 
-            let surface = Surface {
-                id: crate::api::private::WindowId::PRIMARY,
-                width_px: frames_per_buffer,
-                height_px: ch,
-                frame_width: frames_per_buffer,
-                frame_height: ch,
-                scale: f64::from(rate),
-            };
+            let surface = Surface::new(
+                crate::api::private::WindowId::PRIMARY,
+                crate::geometry::LogicalSize::new(frames_per_buffer, ch),
+                crate::geometry::PhysicalSize::new(frames_per_buffer, ch),
+                f64::from(rate),
+            );
             Ok(Self {
                 stop,
                 blocks: None,

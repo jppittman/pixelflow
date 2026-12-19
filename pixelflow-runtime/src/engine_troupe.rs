@@ -604,14 +604,14 @@ mod tests {
     #[test]
     fn window_granted_relays_to_the_coordinator() {
         use crate::display::messages::{Generation, Window, WindowMeta};
+        use crate::geometry::LogicalSize;
 
         let mut rig = Rig::new();
         let window = Window::rejoin(
             crate::testing::frame(100, 100),
             WindowMeta {
                 id: WindowId(1),
-                width_px: 100,
-                height_px: 100,
+                logical: LogicalSize::new(100, 100),
                 scale: 1.0,
                 generation: Generation::NONE,
             },
@@ -678,8 +678,7 @@ mod tests {
             crate::testing::frame(100, 100),
             WindowMeta {
                 id: WindowId(1),
-                width_px: 100,
-                height_px: 100,
+                logical: crate::geometry::LogicalSize::new(100, 100),
                 scale: 1.0,
                 generation: Generation::NONE,
             },
@@ -731,14 +730,11 @@ mod tests {
         let now = Instant::now();
         rig.feed(EngineData::VSync {
             target: crate::display::messages::FrameTarget {
-                surface: crate::display::messages::Surface {
-                    id: crate::display::messages::WindowId::PRIMARY,
-                    width_px: 800,
-                    height_px: 600,
-                    frame_width: 800,
-                    frame_height: 600,
-                    scale: 1.,
-                },
+                surface: crate::display::messages::Surface::from_logical(
+                    crate::display::messages::WindowId::PRIMARY,
+                    crate::geometry::LogicalSize::new(800, 600),
+                    1.,
+                ),
                 generation: crate::display::messages::Generation::NONE.next(),
             },
             timestamp: now,
@@ -754,14 +750,11 @@ mod tests {
     #[test]
     fn window_creation_advances_and_resize_relays_the_drawable_extent() {
         let mut rig = Rig::new();
-        let surface = Surface {
-            id: WindowId(1),
-            width_px: 100,
-            height_px: 100,
-            frame_width: 100,
-            frame_height: 100,
-            scale: 1.0,
-        };
+        let surface = Surface::from_logical(
+            WindowId(1),
+            crate::geometry::LogicalSize::new(100, 100),
+            1.0,
+        );
 
         rig.feed(EngineData::FromDriver(DisplayEvent::WindowCreated {
             surface,
@@ -811,8 +804,7 @@ mod tests {
 
         let meta = WindowMeta {
             id: WindowId(1),
-            width_px: 4,
-            height_px: 4,
+            logical: crate::geometry::LogicalSize::new(4, 4),
             scale: 1.0,
             generation: Generation::NONE,
         };
@@ -838,7 +830,7 @@ mod tests {
             .try_recv()
             .expect("the forwarder must relay the renderer response");
         assert_eq!(
-            (response.meta.width_px, response.meta.height_px),
+            (response.meta.logical.width, response.meta.logical.height),
             (4, 4),
             "the forwarder must translate the renderer's response into a direct coordinator send"
         );

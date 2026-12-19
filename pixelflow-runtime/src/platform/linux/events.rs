@@ -1,6 +1,7 @@
 //! Event mapping for X11 -> DisplayEvent.
 
-use crate::display::messages::{DisplayEvent, Surface, WindowId};
+use crate::display::messages::{DisplayEvent, WindowId};
+use crate::geometry::{LogicalPoint, PhysicalSize};
 use crate::input::{KeySymbol, Modifiers, MouseButton};
 use std::ffi::c_int;
 use std::ptr;
@@ -52,19 +53,13 @@ pub fn map_event(
             }
             xlib::ConfigureNotify => {
                 let conf = event.configure;
-                // Only emit Resized if size actually changed
-                if conf.width as u32 != window.width || conf.height as u32 != window.height {
-                    window.width = conf.width as u32;
-                    window.height = conf.height as u32;
+                let new_physical =
+                    PhysicalSize::new(conf.width.max(0) as u32, conf.height.max(0) as u32);
+                // Only emit Resized if physical size actually changed
+                if new_physical != window.physical_size {
+                    window.physical_size = new_physical;
                     Some(DisplayEvent::Resized {
-                        surface: Surface {
-                            id: window_id,
-                            width_px: window.width,
-                            height_px: window.height,
-                            frame_width: window.width,
-                            frame_height: window.height,
-                            scale: window.scale_factor,
-                        },
+                        surface: window.surface(),
                     })
                 } else {
                     None
@@ -72,17 +67,24 @@ pub fn map_event(
             }
             xlib::FocusIn => Some(DisplayEvent::FocusGained { id: window_id }),
             xlib::FocusOut => Some(DisplayEvent::FocusLost { id: window_id }),
-            xlib::ButtonPress => handle_button_press(event.button, window_id, event.button.state),
-            xlib::ButtonRelease => {
-                handle_button_release(event.button, window_id, event.button.state)
-            }
+            xlib::ButtonPress => handle_button_press(
+                event.button,
+                window_id,
+                event.button.state,
+                window.scale_factor,
+            ),
+            xlib::ButtonRelease => handle_button_release(
+                event.button,
+                window_id,
+                event.button.state,
+                window.scale_factor,
+            ),
             xlib::MotionNotify => {
                 let e = event.motion;
                 let modifiers = extract_modifiers(e.state);
                 Some(DisplayEvent::MouseMove {
                     id: window_id,
-                    x: e.x,
-                    y: e.y,
+                    position: LogicalPoint::from_physical(e.x, e.y, window.scale_factor),
                     modifiers,
                 })
             }
@@ -238,61 +240,67 @@ fn map_button(button: u32) -> MouseButton {
     }
 }
 
-fn handle_button_press(e: xlib::XButtonEvent, id: WindowId, state: u32) -> Option<DisplayEvent> {
+fn handle_button_press(
+    e: xlib::XButtonEvent,
+    id: WindowId,
+    state: u32,
+    scale_factor: f64,
+) -> Option<DisplayEvent> {
     let modifiers = extract_modifiers(state);
+    let position = LogicalPoint::from_physical(e.x, e.y, scale_factor);
     match e.button {
         4 => Some(DisplayEvent::MouseScroll {
             id,
             dx: 0.0,
             dy: 1.0,
-            x: e.x,
-            y: e.y,
+            position,
             modifiers,
         }),
         5 => Some(DisplayEvent::MouseScroll {
             id,
             dx: 0.0,
             dy: -1.0,
-            x: e.x,
-            y: e.y,
+            position,
             modifiers,
         }),
         6 => Some(DisplayEvent::MouseScroll {
             id,
             dx: -1.0,
             dy: 0.0,
-            x: e.x,
-            y: e.y,
+            position,
             modifiers,
         }),
         7 => Some(DisplayEvent::MouseScroll {
             id,
             dx: 1.0,
             dy: 0.0,
-            x: e.x,
-            y: e.y,
+            position,
             modifiers,
         }),
         _ => Some(DisplayEvent::MouseButtonPress {
             id,
             button: map_button(e.button),
-            x: e.x,
-            y: e.y,
+            position,
             modifiers,
         }),
     }
 }
 
-fn handle_button_release(e: xlib::XButtonEvent, id: WindowId, state: u32) -> Option<DisplayEvent> {
+fn handle_button_release(
+    e: xlib::XButtonEvent,
+    id: WindowId,
+    state: u32,
+    scale_factor: f64,
+) -> Option<DisplayEvent> {
     if (4..=7).contains(&e.button) {
         return None;
     }
     let modifiers = extract_modifiers(state);
+    let position = LogicalPoint::from_physical(e.x, e.y, scale_factor);
     Some(DisplayEvent::MouseButtonRelease {
         id,
         button: map_button(e.button),
-        x: e.x,
-        y: e.y,
+        position,
         modifiers,
     })
 }
@@ -487,26 +495,24 @@ mod tests {
 
         for (x11_button, expected) in cases {
             let e = button_event(x11_button, 15, 25);
-            let press = handle_button_press(e, WindowId::PRIMARY, 0);
+            let press = handle_button_press(e, WindowId::PRIMARY, 0, 1.0);
             assert!(matches!(
                 press,
                 Some(DisplayEvent::MouseButtonPress {
                     id: WindowId::PRIMARY,
                     button,
-                    x: 15,
-                    y: 25,
+                    position: LogicalPoint { x: 15, y: 25 },
                     ..
                 }) if button == expected
             ));
 
-            let release = handle_button_release(e, WindowId::PRIMARY, 0);
+            let release = handle_button_release(e, WindowId::PRIMARY, 0, 1.0);
             assert!(matches!(
                 release,
                 Some(DisplayEvent::MouseButtonRelease {
                     id: WindowId::PRIMARY,
                     button,
-                    x: 15,
-                    y: 25,
+                    position: LogicalPoint { x: 15, y: 25 },
                     ..
                 }) if button == expected
             ));
@@ -524,20 +530,48 @@ mod tests {
 
         for (x11_button, expected_dx, expected_dy) in scroll_cases {
             let e = button_event(x11_button, 40, 50);
-            let press = handle_button_press(e, WindowId::PRIMARY, 0);
+            let press = handle_button_press(e, WindowId::PRIMARY, 0, 1.0);
             assert!(matches!(
                 press,
                 Some(DisplayEvent::MouseScroll {
                     id: WindowId::PRIMARY,
                     dx,
                     dy,
-                    x: 40,
-                    y: 50,
+                    position: LogicalPoint { x: 40, y: 50 },
                     ..
                 }) if dx == expected_dx && dy == expected_dy
             ));
 
-            assert!(handle_button_release(e, WindowId::PRIMARY, 0).is_none());
+            assert!(handle_button_release(e, WindowId::PRIMARY, 0, 1.0).is_none());
+        }
+    }
+
+    #[test]
+    fn x11_pointer_events_scale_physical_pixels_to_logical_points_across_dpi_scales() {
+        let cases = [
+            (1.0, (200, 320), LogicalPoint::new(200, 320)),
+            (1.25, (250, 400), LogicalPoint::new(200, 320)),
+            (1.5, (300, 480), LogicalPoint::new(200, 320)),
+            (2.0, (400, 640), LogicalPoint::new(200, 320)),
+            (2.0, (399, 639), LogicalPoint::new(199, 319)),
+        ];
+
+        for (scale, (px, py), expected) in cases {
+            let click = button_event(1, px, py);
+            assert!(matches!(
+                handle_button_press(click, WindowId::PRIMARY, 0, scale),
+                Some(DisplayEvent::MouseButtonPress { position, .. }) if position == expected
+            ));
+            assert!(matches!(
+                handle_button_release(click, WindowId::PRIMARY, 0, scale),
+                Some(DisplayEvent::MouseButtonRelease { position, .. }) if position == expected
+            ));
+
+            let scroll = button_event(4, px, py);
+            assert!(matches!(
+                handle_button_press(scroll, WindowId::PRIMARY, 0, scale),
+                Some(DisplayEvent::MouseScroll { position, .. }) if position == expected
+            ));
         }
     }
 

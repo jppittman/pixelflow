@@ -266,7 +266,7 @@ mod shared {
     fn the_collapse_writes_into_the_segment_the_server_shows() {
         let mut session = open();
         let surface = session.surface;
-        let (width, height) = (surface.frame_width, surface.frame_height);
+        let (width, height) = (surface.physical.width, surface.physical.height);
         let mut frame = session.ops.allocate(&surface);
 
         // The frame's memory is the segment itself: the same address the server reads.
@@ -362,13 +362,11 @@ mod shared {
 
         for step in 0..RESIZES {
             let size = (WINDOW.0 - RESIZES + step, WINDOW.1 - RESIZES + step);
-            let surface = Surface {
-                width_px: size.0,
-                height_px: size.1,
-                frame_width: size.0,
-                frame_height: size.1,
-                ..session.surface
-            };
+            let surface = Surface::from_physical(
+                session.surface.id,
+                crate::geometry::PhysicalSize::new(size.0, size.1),
+                session.surface.scale,
+            );
             // The resize supersedes the frame the renderer still holds.
             let lent = session.lend(&mut keeper, surface);
             peak = peak.max(segments_we_created());

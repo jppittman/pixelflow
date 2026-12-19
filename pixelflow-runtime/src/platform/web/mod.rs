@@ -277,9 +277,14 @@ impl PlatformOps for WebOps {
     const FRAMES: usize = 1;
     fn allocate(&mut self, s: &Surface) -> PlatformFrame {
         let program = PROGRAM.with_borrow_mut(|p| p.take().expect("browser program not linked"));
-        assert_eq!(program.extent, [s.frame_width, s.frame_height]);
+        assert_eq!(program.extent, s.physical.as_array());
         let memory = PlatformMemory::new(program);
-        PlatformFrame::from_memory(memory, s.frame_width, s.frame_height, s.frame_width)
+        PlatformFrame::from_memory(
+            memory,
+            s.physical.width,
+            s.physical.height,
+            s.physical.width,
+        )
     }
     fn handle_data(&mut self, msg: DisplayData, out: &mut DriverOut) -> HandlerResult {
         let DisplayData::Present { window } = msg else {
@@ -318,14 +323,12 @@ impl PlatformOps for WebOps {
             DisplayMgmt::Create { settings } => {
                 ready();
                 out.event(DisplayEvent::WindowCreated {
-                    surface: Surface {
-                        id: WindowId::PRIMARY,
-                        width_px: settings.width,
-                        height_px: settings.height,
-                        frame_width: settings.width,
-                        frame_height: settings.height,
-                        scale: 1.,
-                    },
+                    surface: Surface::new(
+                        WindowId::PRIMARY,
+                        crate::geometry::LogicalSize::new(settings.width, settings.height),
+                        crate::geometry::PhysicalSize::new(settings.width, settings.height),
+                        1.,
+                    ),
                 });
             }
             DisplayMgmt::CreateSink { surface } => {

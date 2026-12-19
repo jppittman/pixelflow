@@ -16,6 +16,7 @@ use pixelflow_core::{CellGridMetrics, CellGridShape, GridCell};
 use pixelflow_graphics::render::cell_grid::CellGridView;
 use pixelflow_graphics::render::scene::{Scene, constant_platform_scene};
 use pixelflow_runtime::display::messages::{FrameTarget, Generation};
+use pixelflow_runtime::geometry::{LogicalPoint, PhysicalSize};
 
 /// Adapter to send PTY commands to TerminalApp actor.
 pub struct TerminalAppSender {
@@ -150,7 +151,7 @@ pub struct TerminalApp {
     /// [`TerminalApp::build_scene`]); cached because a `Scene` is a compiled
     /// kernel and compiling one per frame request would be absurd for four
     /// constants.
-    background: Option<([u32; 2], Scene)>,
+    background: Option<(PhysicalSize, Scene)>,
     /// Whether any scene has been submitted yet. Synchronized output holds
     /// the last frame, which only exists once this is true; before that, the
     /// solid background is the only honest thing to show.
@@ -173,7 +174,7 @@ pub struct TerminalApp {
     /// glyph cache so bakes match the platform's sample lattice.
     density: f32,
     /// The actual render target in device pixels, separate from logical cell layout.
-    frame_px: [u32; 2],
+    frame_px: PhysicalSize,
     last_drawable: Generation,
 }
 
@@ -257,8 +258,8 @@ impl TerminalApp {
     ///
     /// Motion events (DEC modes 1002 and 1003) are only reported when the
     /// pointer moves to a different character cell, matching xterm behavior.
-    fn report_mouse(&mut self, (x, y): (u32, u32), kind: crate::term::MouseEventKind) {
-        let (col, row) = self.emulator.cell_at(x, y);
+    fn report_mouse(&mut self, position: LogicalPoint, kind: crate::term::MouseEventKind) {
+        let (col, row) = self.emulator.cell_at(position);
         if matches!(kind, crate::term::MouseEventKind::Motion(_))
             && self.last_mouse_cell == Some((col, row))
         {
@@ -439,7 +440,7 @@ impl TerminalApp {
             scene: CellGridView::default(),
             background: None,
             has_presented: false,
-            frame_px: [0, 0],
+            frame_px: PhysicalSize::default(),
             last_drawable: Generation::NONE,
             pressed_mouse_button: None,
             last_mouse_cell: None,
@@ -477,8 +478,8 @@ impl TerminalApp {
     }
 
     /// No frame exists before the first window event or at zero extent.
-    fn device_frame(&self) -> Option<[u32; 2]> {
-        (!self.frame_px.contains(&0)).then_some(self.frame_px)
+    fn device_frame(&self) -> Option<PhysicalSize> {
+        (self.frame_px.width > 0 && self.frame_px.height > 0).then_some(self.frame_px)
     }
 
     /// A solid `rgba` over the whole frame, compiled once per frame size.
@@ -489,7 +490,7 @@ impl TerminalApp {
         let frame = self.device_frame()?;
         let hit = self.background.as_ref().filter(|(at, _)| *at == frame);
         if hit.is_none() {
-            self.background = Some((frame, constant_platform_scene(rgba, frame)));
+            self.background = Some((frame, constant_platform_scene(rgba, frame.as_array())));
         }
         self.background.as_ref().map(|(_, scene)| scene.clone())
     }
@@ -552,10 +553,15 @@ impl TerminalApp {
         // separately below rather than trusted to come with a dirty line.
         let nothing_drawn_changed = !snapshot.lines.iter().any(|line| line.is_dirty);
         let border = [dbg_r, dbg_g, dbg_b, dbg_a];
-        let [frame_w, frame_h] = self.device_frame().unwrap_or([
-            (cols as f32 * cell_width * self.density).round() as u32,
-            (rows as f32 * cell_height * self.density).round() as u32,
-        ]);
+        let [frame_w, frame_h] = self.device_frame().map_or_else(
+            || {
+                [
+                    (cols as f32 * cell_width * self.density).round() as u32,
+                    (rows as f32 * cell_height * self.density).round() as u32,
+                ]
+            },
+            PhysicalSize::as_array,
+        );
         self.ensure_atlas(cell_height);
         let metrics = CellGridMetrics {
             cell_w: cell_width,
@@ -654,7 +660,7 @@ impl TerminalApp {
 
     fn answer_frame(&mut self, target: FrameTarget) {
         let surface = target.surface;
-        let extent = [surface.frame_width, surface.frame_height];
+        let extent = surface.physical;
         // A newer layout control can overtake a queued data request.
         if self.device_frame().is_some_and(|current| current != extent) {
             self.deliver_frame(AppData::Skipped);
@@ -726,41 +732,34 @@ impl Actor<TerminalData, EngineEventControl, EngineEventManagement> for Terminal
         match ctrl {
             EngineEventControl::WindowCreated {
                 id,
-                frame_extent,
-                width_px,
-                height_px,
+                logical,
+                physical,
                 scale,
             } => {
                 log::info!(
-                    "[TERM] Window created: id={}, {}x{} points, scale={}",
+                    "[TERM] Window created: id={}, {}x{} points ({}x{} px), scale={}",
                     id.0,
-                    width_px,
-                    height_px,
+                    logical.width,
+                    logical.height,
+                    physical.width,
+                    physical.height,
                     scale
                 );
                 self.set_density(scale);
-                self.frame_px = frame_extent;
+                self.frame_px = physical;
 
                 // Window is now ready - send initial frame to start VSync loop
                 self.send_frame();
             }
             EngineEventControl::Resized {
                 id: _,
-                frame_extent,
-                width_px,
-                height_px,
+                logical,
+                physical,
             } => {
-                self.frame_px = frame_extent;
+                self.frame_px = physical;
                 use crate::term::{ControlEvent, EmulatorInput};
-                // Convert u32 pixels to u16 for ControlEvent
-                // Saturate at u16::MAX to prevent overflow panics
-                let width_u16 = width_px.min(u16::MAX as u32) as u16;
-                let height_u16 = height_px.min(u16::MAX as u32) as u16;
 
-                let input = EmulatorInput::Control(ControlEvent::Resize {
-                    width_px: width_u16,
-                    height_px: height_u16,
-                });
+                let input = EmulatorInput::Control(ControlEvent::Resize { size: logical });
 
                 if let Some(action) = self.emulator.interpret_input(input) {
                     self.perform(action);
@@ -804,18 +803,15 @@ impl Actor<TerminalData, EngineEventControl, EngineEventManagement> for Terminal
                     });
                 self.interpret_user_input(input);
             }
-            EngineEventManagement::MouseClick { button, x, y } => {
+            EngineEventManagement::MouseClick { button, position } => {
                 self.pressed_mouse_button = Some(button);
                 if self.emulator.is_mouse_tracking_active() {
-                    self.report_mouse((x, y), crate::term::MouseEventKind::Press(button));
+                    self.report_mouse(position, crate::term::MouseEventKind::Press(button));
                     return Ok(());
                 }
                 match button {
                     MouseButton::Left => {
-                        self.interpret_user_input(UserInputAction::StartSelection {
-                            x_px: saturate_u16(x),
-                            y_px: saturate_u16(y),
-                        })
+                        self.interpret_user_input(UserInputAction::StartSelection { position })
                     }
                     MouseButton::Middle => {
                         self.interpret_user_input(UserInputAction::RequestPrimaryPaste)
@@ -823,22 +819,22 @@ impl Actor<TerminalData, EngineEventControl, EngineEventManagement> for Terminal
                     _ => {}
                 }
             }
-            EngineEventManagement::MouseRelease { button, x, y } => {
+            EngineEventManagement::MouseRelease { button, position } => {
                 self.pressed_mouse_button = None;
                 if self.emulator.is_mouse_tracking_active() {
-                    self.report_mouse((x, y), crate::term::MouseEventKind::Release(button));
+                    self.report_mouse(position, crate::term::MouseEventKind::Release(button));
                     return Ok(());
                 }
                 if button == MouseButton::Left {
                     self.interpret_user_input(UserInputAction::ApplySelectionClear);
                 }
             }
-            EngineEventManagement::MouseMove { x, y, mods: _ } => {
+            EngineEventManagement::MouseMove { position, mods: _ } => {
                 // any-event mode (1003) reports all motion; button-event mode
                 // (1002) only motion while a button is held.
                 if self.emulator.reports_all_motion() {
                     self.report_mouse(
-                        (x, y),
+                        position,
                         crate::term::MouseEventKind::Motion(self.pressed_mouse_button),
                     );
                     return Ok(());
@@ -846,7 +842,7 @@ impl Actor<TerminalData, EngineEventControl, EngineEventManagement> for Terminal
                 if self.emulator.reports_button_motion() {
                     if let Some(button) = self.pressed_mouse_button {
                         self.report_mouse(
-                            (x, y),
+                            position,
                             crate::term::MouseEventKind::Motion(Some(button)),
                         );
                     } else {
@@ -859,15 +855,11 @@ impl Actor<TerminalData, EngineEventControl, EngineEventManagement> for Terminal
                     return Ok(());
                 }
                 if self.pressed_mouse_button == Some(MouseButton::Left) {
-                    self.interpret_user_input(UserInputAction::ExtendSelection {
-                        x_px: saturate_u16(x),
-                        y_px: saturate_u16(y),
-                    });
+                    self.interpret_user_input(UserInputAction::ExtendSelection { position });
                 }
             }
             EngineEventManagement::MouseScroll {
-                x,
-                y,
+                position,
                 dx: _,
                 dy,
                 mods: _,
@@ -876,7 +868,7 @@ impl Actor<TerminalData, EngineEventControl, EngineEventManagement> for Terminal
                 // When mouse tracking is active, report scroll as button press events
                 if self.emulator.is_mouse_tracking_active() && dy != 0.0 {
                     use pixelflow_runtime::input::MouseButton;
-                    let (col, row) = self.emulator.cell_at(x, y);
+                    let (col, row) = self.emulator.cell_at(position);
                     let button = if dy < 0.0 {
                         MouseButton::ScrollUp
                     } else {
@@ -919,11 +911,6 @@ impl Actor<TerminalData, EngineEventControl, EngineEventManagement> for Terminal
         // No polling needed - PTY data comes in via handle_data
         Ok(ActorStatus::Idle)
     }
-}
-
-/// A window coordinate as the emulator's selection actions take it.
-fn saturate_u16(px: u32) -> u16 {
-    u16::try_from(px).unwrap_or(u16::MAX)
 }
 
 /// Handles returned by [`spawn_terminal_app`]: a keep-alive handle for the
@@ -1041,6 +1028,7 @@ mod tests {
     use actor_scheduler::{
         Actor, ActorScheduler, ActorStatus, HandlerError, HandlerResult, SystemStatus,
     };
+    use pixelflow_runtime::geometry::LogicalSize;
     use pixelflow_runtime::input::{KeySymbol, Modifiers};
     use pixelflow_runtime::{EngineEventControl, EngineEventManagement, WindowId};
 
@@ -1163,9 +1151,8 @@ mod tests {
         // Resize to 1000x800 -> 100x50 cells.
         let resize_event = EngineEventControl::Resized {
             id: WindowId(0),
-            width_px: 1000,
-            height_px: 800,
-            frame_extent: [1000, 800],
+            logical: LogicalSize::new(1000, 800),
+            physical: PhysicalSize::new(1000, 800),
         };
         app.handle_control(resize_event)
             .expect("handle_control should succeed");
@@ -1310,14 +1297,12 @@ mod tests {
                     .send(Message::Data(TerminalData::Engine(
                         EngineEventData::RequestFrame {
                             target: pixelflow_runtime::display::messages::FrameTarget {
-                                surface: pixelflow_runtime::display::messages::Surface {
-                                    id: pixelflow_runtime::display::messages::WindowId::PRIMARY,
-                                    width_px: 800,
-                                    height_px: 600,
-                                    frame_width: 800,
-                                    frame_height: 600,
-                                    scale: 1.,
-                                },
+                                surface:
+                                    pixelflow_runtime::display::messages::Surface::from_logical(
+                                        pixelflow_runtime::display::messages::WindowId::PRIMARY,
+                                        LogicalSize::new(800, 600),
+                                        1.,
+                                    ),
                                 generation: pixelflow_runtime::display::messages::Generation::NONE
                                     .next(),
                             },
@@ -1451,14 +1436,11 @@ mod tests {
         let now = std::time::Instant::now();
         TerminalData::Engine(EngineEventData::RequestFrame {
             target: pixelflow_runtime::display::messages::FrameTarget {
-                surface: pixelflow_runtime::display::messages::Surface {
-                    id: pixelflow_runtime::display::messages::WindowId::PRIMARY,
-                    width_px: w,
-                    height_px: h,
-                    frame_width: w,
-                    frame_height: h,
-                    scale: 1.,
-                },
+                surface: pixelflow_runtime::display::messages::Surface::from_logical(
+                    pixelflow_runtime::display::messages::WindowId::PRIMARY,
+                    LogicalSize::new(w, h),
+                    1.,
+                ),
                 generation: pixelflow_runtime::display::messages::Generation::NONE.next(),
             },
             timestamp: now,
@@ -1473,9 +1455,8 @@ mod tests {
         for w in [700, 720, 750] {
             app.handle_control(EngineEventControl::Resized {
                 id: WindowId(0),
-                width_px: w,
-                height_px: 480,
-                frame_extent: [w, 480],
+                logical: LogicalSize::new(w, 480),
+                physical: PhysicalSize::new(w, 480),
             })
             .expect("resize");
         }
@@ -1527,9 +1508,8 @@ mod tests {
         // successfully after the resize is itself the proof.
         let resize = EngineEventControl::Resized {
             id: WindowId(0),
-            width_px: 500,
-            height_px: 320,
-            frame_extent: [500, 320],
+            logical: LogicalSize::new(500, 320),
+            physical: PhysicalSize::new(500, 320),
         };
         app.handle_control(resize).expect("resize");
         app.handle_data(request_frame([500, 320]))
@@ -1744,9 +1724,8 @@ mod tests {
         let (mut app, mut writer_rx, _tx, mut engine) = create_test_app();
         app.handle_control(EngineEventControl::Resized {
             id: WindowId(0),
-            width_px: 800,
-            height_px: 480,
-            frame_extent: [800, 480],
+            logical: LogicalSize::new(800, 480),
+            physical: PhysicalSize::new(800, 480),
         })
         .expect("resize");
 
@@ -1786,18 +1765,15 @@ mod tests {
         for event in [
             EngineEventManagement::MouseClick {
                 button: MouseButton::Left,
-                x: 1,
-                y: 1,
+                position: LogicalPoint::new(1, 1),
             },
             EngineEventManagement::MouseMove {
-                x: 41,
-                y: 1,
+                position: LogicalPoint::new(41, 1),
                 mods: Default::default(),
             },
             EngineEventManagement::MouseRelease {
                 button: MouseButton::Left,
-                x: 41,
-                y: 1,
+                position: LogicalPoint::new(41, 1),
             },
         ] {
             app.handle_management(event).expect("mouse");
@@ -1825,8 +1801,7 @@ mod tests {
 
         app.handle_management(EngineEventManagement::MouseClick {
             button: MouseButton::Middle,
-            x: 5,
-            y: 5,
+            position: LogicalPoint::new(5, 5),
         })
         .expect("middle click");
         app.handle_management(EngineEventManagement::KeyDown {
@@ -1922,15 +1897,13 @@ mod tests {
                 "selection start",
                 EngineEventManagement::MouseClick {
                     button: MouseButton::Left,
-                    x: 1,
-                    y: 1,
+                    position: LogicalPoint::new(1, 1),
                 },
             ),
             (
                 "selection extend",
                 EngineEventManagement::MouseMove {
-                    x: 41,
-                    y: 1,
+                    position: LogicalPoint::new(41, 1),
                     mods: Default::default(),
                 },
             ),
@@ -1938,8 +1911,7 @@ mod tests {
                 "selection release",
                 EngineEventManagement::MouseRelease {
                     button: MouseButton::Left,
-                    x: 41,
-                    y: 1,
+                    position: LogicalPoint::new(41, 1),
                 },
             ),
         ] {
@@ -1980,9 +1952,8 @@ mod tests {
         // Resize changes grid dimensions, invalidating the cached buffer.
         let resize = EngineEventControl::Resized {
             id: WindowId(0),
-            width_px: 500,
-            height_px: 320,
-            frame_extent: [500, 320],
+            logical: LogicalSize::new(500, 320),
+            physical: PhysicalSize::new(500, 320),
         };
         inc.handle_control(resize.clone()).expect("inc resize");
         full.handle_control(resize).expect("full resize");
@@ -2082,8 +2053,7 @@ mod tests {
         // Default cell size is 10x16: (10..20, 16..32) all map to cell (1, 1).
         for (x, y) in [(10, 16), (11, 16), (15, 24), (19, 31)] {
             app.handle_management(EngineEventManagement::MouseMove {
-                x,
-                y,
+                position: LogicalPoint::new(x, y),
                 mods: Modifiers::empty(),
             })
             .expect("hover in cell (1, 1)");
@@ -2092,8 +2062,7 @@ mod tests {
         // Move into cell (2, 1) and wiggle inside it.
         for (x, y) in [(20, 16), (25, 20)] {
             app.handle_management(EngineEventManagement::MouseMove {
-                x,
-                y,
+                position: LogicalPoint::new(x, y),
                 mods: Modifiers::empty(),
             })
             .expect("hover in cell (2, 1)");
@@ -2101,8 +2070,7 @@ mod tests {
 
         // Return to cell (1, 1) — cell changed, so it must report again.
         app.handle_management(EngineEventManagement::MouseMove {
-            x: 12,
-            y: 18,
+            position: LogicalPoint::new(12, 18),
             mods: Modifiers::empty(),
         })
         .expect("hover back in cell (1, 1)");
@@ -2131,38 +2099,31 @@ mod tests {
         for event in [
             EngineEventManagement::MouseClick {
                 button: MouseButton::Left,
-                x: 10,
-                y: 16,
+                position: LogicalPoint::new(10, 16),
             },
             EngineEventManagement::MouseMove {
-                x: 15,
-                y: 20,
+                position: LogicalPoint::new(15, 20),
                 mods: Modifiers::empty(),
             },
             EngineEventManagement::MouseMove {
-                x: 20,
-                y: 16,
+                position: LogicalPoint::new(20, 16),
                 mods: Modifiers::empty(),
             },
             EngineEventManagement::MouseMove {
-                x: 25,
-                y: 20,
+                position: LogicalPoint::new(25, 20),
                 mods: Modifiers::empty(),
             },
             EngineEventManagement::MouseRelease {
                 button: MouseButton::Left,
-                x: 25,
-                y: 20,
+                position: LogicalPoint::new(25, 20),
             },
             EngineEventManagement::MouseClick {
                 button: MouseButton::Left,
-                x: 25,
-                y: 20,
+                position: LogicalPoint::new(25, 20),
             },
             EngineEventManagement::MouseRelease {
                 button: MouseButton::Left,
-                x: 25,
-                y: 20,
+                position: LogicalPoint::new(25, 20),
             },
         ] {
             app.handle_management(event).expect("mouse event");
@@ -2173,16 +2134,14 @@ mod tests {
         app.handle_data(pty(b"\x1b[?1002l"))
             .expect("disable mode 1002");
         app.handle_management(EngineEventManagement::MouseMove {
-            x: 25,
-            y: 20,
+            position: LogicalPoint::new(25, 20),
             mods: Modifiers::empty(),
         })
         .expect("idle move");
         app.handle_data(pty(b"\x1b[?1003h"))
             .expect("enable mode 1003");
         app.handle_management(EngineEventManagement::MouseMove {
-            x: 25,
-            y: 20,
+            position: LogicalPoint::new(25, 20),
             mods: Modifiers::empty(),
         })
         .expect("first hover in new session");
@@ -2206,12 +2165,166 @@ mod tests {
     fn clean_frame_resizes_even_when_grid_dimensions_hold() {
         use pixelflow_graphics::render::{Frame, color::PlatformPixel};
         let (mut app, _writer_rx, _tx, _engine) = create_test_app();
-        app.frame_px = [800, 480];
+        app.frame_px = PhysicalSize::new(800, 480);
         drop(app.build_scene().expect("initial frame"));
         assert!(app.build_scene().is_none());
-        app.frame_px = [801, 480];
+        app.frame_px = PhysicalSize::new(801, 480);
         let resized = app.build_scene().expect("new frame extent");
         resized.render(&mut Frame::<PlatformPixel>::new(801, 480), 1);
         assert!(app.build_scene().is_none());
+    }
+
+    #[test]
+    fn device_frame_preserves_exact_physical_bounds_across_scales() {
+        let (mut app, _writer_rx, _tx, _engine) = create_test_app();
+        assert_eq!(app.device_frame(), None);
+
+        // Fractional DPI (1.25x, 1.5x) and integer DPI (1.0x, 2.0x):
+        // physical sizes that are not exact multiples of scale must be
+        // preserved verbatim without re-deriving logical * scale.
+        for (scale, physical) in [
+            (1.0, PhysicalSize::new(800, 600)),
+            (1.25, PhysicalSize::new(1001, 751)),
+            (1.5, PhysicalSize::new(1201, 901)),
+            (2.0, PhysicalSize::new(1600, 1200)),
+        ] {
+            let logical = physical.to_logical(scale);
+            app.handle_control(EngineEventControl::WindowCreated {
+                id: WindowId::PRIMARY,
+                logical,
+                physical,
+                scale,
+            })
+            .expect("window created");
+            assert_eq!(
+                app.device_frame(),
+                Some(physical),
+                "scale={scale}: device_frame must return exact physical size"
+            );
+        }
+    }
+
+    #[test]
+    fn hidpi_2x_window_renders_full_grid_without_clipping() {
+        use pixelflow_graphics::render::{Frame, color::PlatformPixel};
+        let (mut app, _writer_rx, _tx, mut engine) = create_test_app();
+
+        // 80x24 grid with 10x16 logical cells = 800x384 logical, 1600x768 physical at 2.0x.
+        let logical = LogicalSize::new(800, 384);
+        let physical = logical.to_physical(2.0);
+        assert_eq!(physical, PhysicalSize::new(1600, 768));
+
+        app.handle_control(EngineEventControl::WindowCreated {
+            id: WindowId::PRIMARY,
+            logical,
+            physical,
+            scale: 2.0,
+        })
+        .expect("window created");
+
+        // Drain the initial blank frame.
+        let mut probe = EngineProbe::default();
+        drain_engine(&mut engine, &mut probe);
+        probe.scenes.clear();
+
+        // Write a bright foreground block glyph at bottom-right cell (row 24, col 80, 1-based).
+        app.handle_data(pty(b"\x1b[24;80H\x1b[97m#"))
+            .expect("write bottom-right cell");
+
+        let now = std::time::Instant::now();
+        app.handle_data(TerminalData::Engine(EngineEventData::RequestFrame {
+            target: FrameTarget {
+                surface: pixelflow_runtime::display::messages::Surface::new(
+                    WindowId::PRIMARY,
+                    logical,
+                    physical,
+                    2.0,
+                ),
+                generation: Generation::NONE.next(),
+            },
+            timestamp: now,
+            target_timestamp: now,
+            refresh_interval: std::time::Duration::from_millis(16),
+        }))
+        .expect("request frame");
+
+        drain_engine(&mut engine, &mut probe);
+        let scene = probe.scenes.pop().expect("rendered 2x scene");
+        let mut frame = Frame::<PlatformPixel>::new(physical.width, physical.height);
+        scene.render(&mut frame, 1);
+
+        // Background color sample at top-left empty cell (0, 0) -> physical (2, 2).
+        let bg = frame.data[2 * frame.pitch() + 2];
+        // Bottom-right cell (79, 23) occupies physical x in [1580..1600), y in [736..768).
+        // If clipped to logical 800x384, this entire region would be empty/background.
+        let mut non_bg_pixels = 0usize;
+        for y in 736..768 {
+            for x in 1580..1600 {
+                if frame.data[y * frame.pitch() + x] != bg {
+                    non_bg_pixels += 1;
+                }
+            }
+        }
+        assert!(
+            non_bg_pixels > 0,
+            "bottom-right cell at 2x physical bounds [1580..1600, 736..768) must not be clipped"
+        );
+    }
+
+    #[test]
+    fn hidpi_pointer_events_target_correct_cells_for_selection_and_mouse_tracking() {
+        let (mut app, mut writer_rx, _tx, mut engine) = create_test_app();
+        app.handle_data(pty(b"0123456789")).expect("pty data");
+
+        // At 2.0x scale, physical x=20..39 maps to logical x=10..19 -> cell col 1 ('1').
+        // Physical x=80..99 maps to logical x=40..49 -> cell col 4 ('4').
+        let start = LogicalPoint::from_physical(21, 1, 2.0);
+        let end = LogicalPoint::from_physical(81, 1, 2.0);
+        for event in [
+            EngineEventManagement::MouseClick {
+                button: MouseButton::Left,
+                position: start,
+            },
+            EngineEventManagement::MouseMove {
+                position: end,
+                mods: Modifiers::empty(),
+            },
+            EngineEventManagement::MouseRelease {
+                button: MouseButton::Left,
+                position: end,
+            },
+        ] {
+            app.handle_management(event).expect("mouse drag");
+        }
+
+        let mut engine_probe = EngineProbe::default();
+        drain_engine(&mut engine, &mut engine_probe);
+        assert!(
+            engine_probe.requests.iter().any(|r| matches!(
+                r,
+                AppManagement::Copy {
+                    selection: Selection::Primary,
+                    text,
+                } if text == "1234"
+            )),
+            "expected '1234' selected via 2.0x physical->logical pointer conversion, got {:?}",
+            engine_probe.requests
+        );
+
+        // Enable SGR mouse tracking and test fractional 1.5x physical click:
+        // Cell (3, 2) with 10x16 logical cells starts at logical (30, 32) -> physical (45, 48).
+        app.handle_data(pty(b"\x1b[?1000h\x1b[?1006h"))
+            .expect("enable mouse tracking");
+        let click_15x = LogicalPoint::from_physical(45, 48, 1.5);
+        app.handle_management(EngineEventManagement::MouseClick {
+            button: MouseButton::Left,
+            position: click_15x,
+        })
+        .expect("1.5x click");
+
+        let mut writer_probe = WriterProbe::default();
+        drain_writer(&mut writer_rx, &mut writer_probe);
+        // SGR coordinates are 1-based: col 3 -> 4, row 2 -> 3.
+        assert_eq!(writer_probe.data, vec![b"\x1b[<0;4;3M".to_vec()]);
     }
 }

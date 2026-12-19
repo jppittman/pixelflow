@@ -5,7 +5,9 @@
 use super::connection::Connection;
 use super::memory::SharedSegment;
 use crate::api::public::{ColorSpace, CursorIcon, WindowDescriptor};
+use crate::display::messages::{Surface, WindowId};
 use crate::error::RuntimeError;
+use crate::geometry::{LogicalSize, PhysicalSize};
 use crate::input::Selection;
 use crate::platform::PlatformFrame;
 use crate::platform::waker::X11Waker;
@@ -60,8 +62,7 @@ pub struct X11Window {
     pub xrm_db: Option<xlib::XrmDatabase>,
 
     // Window state
-    pub width: u32,
-    pub height: u32,
+    pub physical_size: PhysicalSize,
     pub scale_factor: f64,
     /// What this window offers as CLIPBOARD, while it owns it.
     pub clipboard_data: String,
@@ -93,6 +94,17 @@ impl X11Window {
             let screen = xlib::XDefaultScreen(display);
             let root = xlib::XRootWindow(display, screen);
 
+            // Query XRM Database for Xft.dpi BEFORE creating the window so we can
+            // scale the requested logical WindowDescriptor dimensions to device pixels.
+            xlib::XrmInitialize();
+            let resource_string = xlib::XResourceManagerString(display);
+            let xrm_db = if resource_string.is_null() {
+                None
+            } else {
+                Some(xlib::XrmGetStringDatabase(resource_string))
+            };
+            let scale_factor = query_scale_factor_from_db(xrm_db);
+
             // Intern Atoms
             let wm_delete_name = CString::new("WM_DELETE_WINDOW").unwrap();
             let wm_delete_window = xlib::XInternAtom(display, wm_delete_name.as_ptr(), xlib::False);
@@ -101,11 +113,13 @@ impl X11Window {
             let black = xlib::XBlackPixel(display, screen);
             let white = xlib::XWhitePixel(display, screen);
 
-            let width = settings.width;
-            let height = settings.height;
+            let requested_logical = LogicalSize::new(settings.width, settings.height);
+            let physical_size = requested_logical.to_physical(scale_factor);
+            let create_w = physical_size.width.max(1);
+            let create_h = physical_size.height.max(1);
 
             let window =
-                xlib::XCreateSimpleWindow(display, root, 0, 0, width, height, 0, white, black);
+                xlib::XCreateSimpleWindow(display, root, 0, 0, create_w, create_h, 0, white, black);
 
             if let Ok(c_title) = CString::new(settings.title.as_str()) {
                 xlib::XStoreName(display, window, c_title.as_ptr());
@@ -142,16 +156,7 @@ impl X11Window {
             xlib::XMapWindow(display, window);
             xlib::XFlush(display);
 
-            // XRM Database for DPI
-            xlib::XrmInitialize();
-            let resource_string = xlib::XResourceManagerString(display);
-            let xrm_db = if resource_string.is_null() {
-                None
-            } else {
-                Some(xlib::XrmGetStringDatabase(resource_string))
-            };
-
-            let mut win = Self {
+            Ok(Self {
                 connection: Arc::clone(connection),
                 screen,
                 window,
@@ -160,45 +165,18 @@ impl X11Window {
                 atoms,
                 wake_atom,
                 xrm_db,
-                width,
-                height,
-                scale_factor: 1.0,
+                physical_size,
+                scale_factor,
                 clipboard_data: String::new(),
                 primary_data: String::new(),
-            };
-
-            win.scale_factor = win.query_scale_factor();
-            Ok(win)
+            })
         }
     }
 
-    /// Query Xft.dpi from X resources.
-    fn query_scale_factor(&self) -> f64 {
-        let Some(xrm_db) = self.xrm_db else {
-            return 1.0;
-        };
-        unsafe {
-            let name = CString::new("Xft.dpi").unwrap();
-            let class = CString::new("Xft.Dpi").unwrap();
-            let mut type_return: *mut c_char = ptr::null_mut();
-            let mut value_return: xlib::XrmValue = mem::zeroed();
-
-            if xlib::XrmGetResource(
-                xrm_db,
-                name.as_ptr(),
-                class.as_ptr(),
-                &mut type_return,
-                &mut value_return,
-            ) == xlib::True
-                && !value_return.addr.is_null()
-                && let Ok(dpi_str) = CStr::from_ptr(value_return.addr as *const c_char).to_str()
-                && let Ok(dpi) = dpi_str.parse::<f64>()
-            {
-                info!("X11: Xft.dpi = {}, scale = {:.2}", dpi, dpi / 96.0);
-                return dpi / 96.0;
-            }
-            1.0
-        }
+    /// Returns the window's current dual-space surface geometry.
+    #[must_use]
+    pub fn surface(&self) -> Surface {
+        Surface::from_physical(WindowId(self.window), self.physical_size, self.scale_factor)
     }
 
     /// Show a shared segment: ask the server to read it in place, and tell us when it has
@@ -287,9 +265,15 @@ impl X11Window {
         }
     }
 
-    pub fn set_size(&self, width: u32, height: u32) {
+    pub fn set_size(&self, size: LogicalSize) {
+        let physical = size.to_physical(self.scale_factor);
         unsafe {
-            xlib::XResizeWindow(self.display(), self.window, width, height);
+            xlib::XResizeWindow(
+                self.display(),
+                self.window,
+                physical.width.max(1),
+                physical.height.max(1),
+            );
             xlib::XFlush(self.display());
         }
     }
@@ -443,5 +427,70 @@ impl Drop for X11Window {
             xlib::XFlush(self.display());
         }
         info!("X11Window dropped - resources cleaned up");
+    }
+}
+
+/// Parses an `Xft.dpi` resource string into a display scale factor (`dpi / 96.0`).
+///
+/// Guards against unparseable, zero, negative, or non-finite values by falling back to `1.0`.
+pub(super) fn parse_xft_dpi_scale(dpi_str: &str) -> f64 {
+    const BASELINE_DPI: f64 = 96.0;
+    match dpi_str.trim().parse::<f64>() {
+        Ok(dpi) if dpi.is_finite() && dpi > 0.0 => dpi / BASELINE_DPI,
+        _ => 1.0,
+    }
+}
+
+/// Query `Xft.dpi` from an X resource database, falling back to `1.0`.
+unsafe fn query_scale_factor_from_db(xrm_db: Option<xlib::XrmDatabase>) -> f64 {
+    let Some(xrm_db) = xrm_db else {
+        return 1.0;
+    };
+    let name = CString::new("Xft.dpi").unwrap();
+    let class = CString::new("Xft.Dpi").unwrap();
+    let mut type_return: *mut c_char = ptr::null_mut();
+    let mut value_return: xlib::XrmValue = unsafe { mem::zeroed() };
+
+    if unsafe {
+        xlib::XrmGetResource(
+            xrm_db,
+            name.as_ptr(),
+            class.as_ptr(),
+            &mut type_return,
+            &mut value_return,
+        )
+    } == xlib::True
+        && !value_return.addr.is_null()
+        && let Ok(dpi_str) = unsafe { CStr::from_ptr(value_return.addr as *const c_char) }.to_str()
+    {
+        let scale = parse_xft_dpi_scale(dpi_str);
+        info!("X11: Xft.dpi = '{}', scale = {:.2}", dpi_str.trim(), scale);
+        return scale;
+    }
+    1.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_xft_dpi_scale_handles_standard_and_fractional_scales() {
+        assert_eq!(parse_xft_dpi_scale("96"), 1.0);
+        assert_eq!(parse_xft_dpi_scale("120"), 1.25);
+        assert_eq!(parse_xft_dpi_scale("144"), 1.5);
+        assert_eq!(parse_xft_dpi_scale("192"), 2.0);
+        assert_eq!(parse_xft_dpi_scale(" 144.0 \n"), 1.5);
+    }
+
+    #[test]
+    fn parse_xft_dpi_scale_falls_back_to_one_on_invalid_values() {
+        for invalid in ["0", "-96", "-0.0", "NaN", "inf", "-inf", "", "abc"] {
+            assert_eq!(
+                parse_xft_dpi_scale(invalid),
+                1.0,
+                "invalid Xft.dpi '{invalid}' must fall back to 1.0"
+            );
+        }
     }
 }
