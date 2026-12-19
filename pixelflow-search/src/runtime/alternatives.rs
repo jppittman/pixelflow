@@ -6,7 +6,7 @@ use pixelflow_ir::OpKind;
 use std::collections::BTreeSet;
 
 pub(super) fn seed(job: &Job<'_>, graph: &mut EGraph) -> Result<EClassId, Declined> {
-    for (&key, &variance) in job.leaves {
+    for (&key, &(_, variance)) in job.leaves {
         graph.admit_unit(key, variance);
     }
     for &(leaf, expansion) in job.alternatives {
@@ -220,12 +220,12 @@ mod tests {
     fn guard(arena: &pixelflow_ir::ExprArena, r: pixelflow_ir::ExprId, depth: usize) -> OpKind {
         let mut n = arena.at(r);
         for _ in 0..depth {
-            let (ExprData::Op(OpKind::Sin), &[arg]) = (*n, &*n.kids()) else {
+            let (ExprData::Op(OpKind::Sin), &[arg]) = (n.get(), &*n.kids()) else {
                 panic!("expected enclosing sine")
             };
             n = arg;
         }
-        let (ExprData::Op(OpKind::If), &[m, _, _]) = (*n, &*n.kids()) else {
+        let (ExprData::Op(OpKind::If), &[m, _, _]) = (n.get(), &*n.kids()) else {
             panic!("expected select")
         };
         m.kind()

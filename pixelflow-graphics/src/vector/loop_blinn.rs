@@ -197,9 +197,15 @@ impl Glyph {
     /// coverage would be a second representation to keep in step.
     #[must_use]
     pub fn kernel(&self) -> Kernel {
+        self.kernel_for(FillRule::NonZero)
+    }
+
+    /// [`Self::kernel`] under `rule`: which windings count as ink.
+    #[must_use]
+    pub fn kernel_for(&self, rule: FillRule) -> Kernel {
         self.support
             .contains()
-            .select(coverage(&self.area), constant(0.0))
+            .select(rule.coverage(&self.area), constant(0.0))
     }
 
     /// Paint the glyph with two continuous materials. Fractional coverage
@@ -557,8 +563,43 @@ impl SignedArea {
 /// Coverage, from the signed area: `min(|F|, 1)`, with the ends snapped
 /// ([`COVERAGE_SNAP`]).
 fn coverage(area: &SignedArea) -> Kernel {
+    snapped(area.0.abs().min(&constant(1.0)))
+}
+
+/// **Which windings are ink.** The signed area `F` integrates the winding
+/// number over the pixel; a rule is the function that turns it into the
+/// fraction of the pixel inside.
+///
+/// Both are exact on a pixel that one edge crosses, and both approximate a
+/// pixel two edges of different windings cross, as [`coverage`]'s clamp does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum FillRule {
+    /// Ink wherever the winding is not zero: `min(|F|, 1)`.
+    #[default]
+    NonZero,
+    /// Ink wherever the winding is odd: the distance from `F` to the
+    /// nearest even integer, `|F − 2·⌊F/2 + ½⌋|`, which is `|F|` between
+    /// winding 0 and 1 and `2 − F` between 1 and 2, where a hole begins.
+    EvenOdd,
+}
+
+impl FillRule {
+    fn coverage(self, area: &SignedArea) -> Kernel {
+        match self {
+            Self::NonZero => coverage(area),
+            Self::EvenOdd => {
+                let half = constant(0.5);
+                let even = area.0.mul(&half).add(&half).floor().mul(&constant(2.0));
+                snapped(area.0.sub(&even).abs())
+            }
+        }
+    }
+}
+
+/// A coverage in `[0, 1]` with the endpoint snap: within [`COVERAGE_SNAP`]
+/// of either end reads as that end exactly.
+fn snapped(c: Kernel) -> Kernel {
     let (zero, one) = (constant(0.0), constant(1.0));
-    let c = area.0.abs().min(&one);
     let full = c.ge(&constant(1.0 - COVERAGE_SNAP));
     let empty = c.le(&constant(COVERAGE_SNAP));
     full.select(&one, empty.select(&zero, &c))

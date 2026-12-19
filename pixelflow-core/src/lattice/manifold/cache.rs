@@ -23,23 +23,37 @@ pub(super) struct Plane {
     count: AtomicUsize,
 }
 
+/// The lattice shapes a plane of `grid` samples collapses its producer at:
+/// the whole tile first, then each partial tile the grid's edges leave. A
+/// producer compiled at these, and only these, fills the plane.
+///
+/// One statement of the tiling, read by the cache and by whatever compiles a
+/// producer ahead of time, so the two cannot disagree about which code a
+/// plane asks for.
+#[must_use]
+pub fn producer_shapes(grid: [u32; 2]) -> Vec<[u32; 2]> {
+    let step = Plane::step(grid);
+    let mut shapes = alloc::vec![step];
+    for x in [step[0], grid[0] % step[0]] {
+        for y in [step[1], grid[1] % step[1]] {
+            if x != 0 && y != 0 && [x, y] != step {
+                shapes.push([x, y]);
+            }
+        }
+    }
+    shapes
+}
+
 impl Plane {
     pub(super) fn step(grid: [u32; 2]) -> [u32; 2] {
         grid.map(|n| resident_step(n, SIDE as u32))
     }
 
     fn new(param: DiscreteParam, body: &Kernel, grid: [u32; 2], compile: RegionCompiler) -> Self {
-        let step = Self::step(grid);
+        let mut shapes = producer_shapes(grid).into_iter();
+        let step = shapes.next().expect("a plane has a whole tile");
         let [w, h] = grid.map(|n| n as usize);
         let [tw, th] = step.map(|n| n as usize);
-        let mut shapes = Vec::new();
-        for x in [step[0], grid[0] % step[0]] {
-            for y in [step[1], grid[1] % step[1]] {
-                if x != 0 && y != 0 && [x, y] != step {
-                    shapes.push([x, y]);
-                }
-            }
-        }
         Self {
             param,
             source: Manifold::regions_with(body, step, shapes, compile),

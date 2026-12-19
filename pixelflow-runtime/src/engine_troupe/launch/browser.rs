@@ -30,8 +30,8 @@ pub(crate) fn spawn_renderer(threads: usize, completion: Completion) -> Renderer
     )
 }
 
-pub(crate) fn play(troupe: Troupe) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    web::start_session(troupe, AudioScene::default());
+pub(crate) fn play(engine: EngineTroupe) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    web::start_session(engine, AudioScene::default());
     Ok(())
 }
 
@@ -41,7 +41,7 @@ impl EngineTroupe {
         self,
         scene: AudioScene,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        web::start_session(self.inner, scene);
+        web::start_session(self, scene);
         Ok(())
     }
 }

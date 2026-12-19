@@ -158,7 +158,7 @@ fn is_transcendental_binary(op: OpKind) -> bool {
 /// hook. Mirrors [`ExprArena::substitute_vars_with`].
 fn rebuild_arena<F>(arena: &mut ExprArena, root: ExprId, mut lower: F) -> ExprId
 where
-    F: FnMut(&mut ExprArena, ExprData, &[ExprId]) -> Option<ExprId>,
+    F: FnMut(&mut ExprArena, &ExprData, &[ExprId]) -> Option<ExprId>,
 {
     let Ok(id) = try_rebuild_arena::<!, _>(arena, root, |arena, data, kids| {
         Ok(lower(arena, data, kids))
@@ -170,7 +170,7 @@ where
 /// operator [`lower_dwrt`] cannot differentiate), aborting the whole pass.
 fn try_rebuild_arena<E, F>(arena: &mut ExprArena, root: ExprId, mut lower: F) -> Result<ExprId, E>
 where
-    F: FnMut(&mut ExprArena, ExprData, &[ExprId]) -> Result<Option<ExprId>, E>,
+    F: FnMut(&mut ExprArena, &ExprData, &[ExprId]) -> Result<Option<ExprId>, E>,
 {
     // Sized for the nodes the walk reads. It grows the arena, and only ever
     // indexes the nodes that were there when it began.
@@ -208,9 +208,9 @@ where
                         .children()
                         .map(|c| id_map[c].expect("child lowered before parent"))
                         .collect();
-                    (*n, kids)
+                    (n.get().clone(), kids)
                 };
-                let new_id = match lower(arena, data, &kids)? {
+                let new_id = match lower(arena, &data, &kids)? {
                     Some(new) => new,
                     None => copy_node(arena, data, &kids),
                 };
@@ -282,14 +282,12 @@ fn copy_node(arena: &mut ExprArena, data: ExprData, kids: &[ExprId]) -> ExprId {
 /// 16k, 37k, 58k legalized nodes *per piece* at 40, 73, 132 pieces —
 /// quadratic).
 ///
-/// # Panics
-///
-/// Panics if a key names no interned kernel. The only producer of a `Ref` is
-/// `Kernel::by_ref`, which interns before it names, so an unresolvable key is
-/// a corrupt graph rather than a condition to recover from.
+/// Infallible: every `Ref` and `Apply` carries an owning [`KernelRef`](crate::KernelRef),
+/// so the referent is kept alive for as long as the node exists and cannot
+/// dangle.
 pub fn expand_refs(arena: &mut ExprArena, root: ExprId) -> ExprId {
-    link_with(arena, root, Names::All, |key| {
-        let (body, body_root) = expanded_referent(key);
+    link_with(arena, root, Names::All, |referent| {
+        let (body, body_root) = expanded_referent(referent);
         Some((Cow::Owned(body), body_root))
     })
 }
@@ -301,24 +299,23 @@ pub fn expand_refs(arena: &mut ExprArena, root: ExprId) -> ExprId {
 pub fn open_calls(
     arena: &mut ExprArena,
     root: ExprId,
-    mut site: impl FnMut(crate::KernelKey, [ExprId; 2], ExprId),
+    mut site: impl FnMut(&crate::KernelRef, [ExprId; 2], ExprId),
 ) -> ExprId {
     let mut bodies = BTreeMap::new();
     rebuild_arena(arena, root, |a, data, kids| {
-        let key = match data {
-            ExprData::Apply(key) | ExprData::Ref(key) => key,
+        let referent = match data {
+            ExprData::Apply(r) | ExprData::Ref(r) => r,
             _ => return None,
         };
-        let body = *bodies.entry(key).or_insert_with(|| {
-            let k = crate::KernelStore::resolve(key).expect("unresolved call");
-            a.splice_term(k.term())
-        });
+        let body = *bodies
+            .entry(referent.key())
+            .or_insert_with(|| a.splice_term(referent.kernel().term()));
         let (ExprData::Apply(_), &[x, y]) = (data, kids) else {
             return Some(body);
         };
         let args = [x, y];
         let expanded = a.warp(body, args);
-        site(key, args, expanded);
+        site(referent, args, expanded);
         Some(expanded)
     })
 }
@@ -345,8 +342,8 @@ pub fn link(
     root: ExprId,
     bodies: &BTreeMap<crate::key::KernelKey, (ExprArena, ExprId)>,
 ) -> ExprId {
-    link_with(arena, root, Names::All, |key| {
-        let (body, body_root) = bodies.get(&key)?;
+    link_with(arena, root, Names::All, |referent| {
+        let (body, body_root) = bodies.get(&referent.key())?;
         if !body.names_a_kernel() {
             return Some((Cow::Borrowed(body), *body_root));
         }
@@ -380,18 +377,18 @@ fn link_with<'b>(
     arena: &mut ExprArena,
     root: ExprId,
     names: Names,
-    mut referent: impl FnMut(crate::key::KernelKey) -> Option<(Cow<'b, ExprArena>, ExprId)>,
+    mut referent: impl FnMut(&crate::KernelRef) -> Option<(Cow<'b, ExprArena>, ExprId)>,
 ) -> ExprId {
     let mut spliced: BTreeMap<crate::key::KernelKey, Option<ExprId>> = BTreeMap::new();
     rebuild_arena(arena, root, |arena, data, kids| {
-        let mut body_of = |arena: &mut ExprArena, key: crate::key::KernelKey| {
-            *spliced.entry(key).or_insert_with(|| {
-                referent(key).map(|(body, body_root)| arena.splice(&body, body_root))
+        let mut body_of = |arena: &mut ExprArena, r: &crate::KernelRef| {
+            *spliced.entry(r.key()).or_insert_with(|| {
+                referent(r).map(|(body, body_root)| arena.splice(&body, body_root))
             })
         };
         match ((data, kids), names) {
-            ((ExprData::Ref(key), _), Names::All) => body_of(arena, key),
-            ((ExprData::Apply(key), &[cx, cy]), _) => body_of(arena, key).map(|body| {
+            ((ExprData::Ref(r), _), Names::All) => body_of(arena, r),
+            ((ExprData::Apply(r), &[cx, cy]), _) => body_of(arena, r).map(|body| {
                 arena.substitute_vars_with(body, &[(Axis::X.var(), cx), (Axis::Y.var(), cy)])
             }),
             _ => None,
@@ -410,46 +407,24 @@ fn link_with<'b>(
 /// inlined — every name under it with it, which is what `Kernel::at` did at
 /// construction before the choice was deferred.
 pub fn expand_applies(arena: &mut ExprArena, root: ExprId) -> ExprId {
-    link_with(arena, root, Names::Applied, |key| {
-        let (body, body_root) = expanded_referent(key);
+    link_with(arena, root, Names::Applied, |referent| {
+        let (body, body_root) = expanded_referent(referent);
         Some((Cow::Owned(body), body_root))
     })
 }
 
-/// Resolve one reference to its body, itself expanded.
-#[cfg(feature = "std")]
-fn expanded_referent(key: crate::key::KernelKey) -> (ExprArena, ExprId) {
-    let referent = crate::store::KernelStore::resolve(key).unwrap_or_else(|| {
-        panic!(
-            "expand_refs: {key:?} names no interned kernel — every Ref is \
-             minted by Kernel::by_ref, which interns first"
-        )
-    });
-    // The referent's body is expanded in an arena of its own: the one copy
-    // of its term into an open graph.
+/// Expand one owning reference to its body, itself expanded.
+///
+/// Infallible: `KernelRef` owns its interned kernel directly under `std` and
+/// is uninhabited under `no_std`, so a dangling reference cannot exist.
+fn expanded_referent(referent: &crate::KernelRef) -> (ExprArena, ExprId) {
     let mut open = ExprArena::new();
-    let root = open.splice_term(referent.term());
+    let root = open.splice_term(referent.kernel().term());
     if !open.names_a_kernel() {
         return (open, root);
     }
     let root = expand_refs(&mut open, root);
     (open, root)
-}
-
-/// The same, where there is no store to resolve against.
-///
-/// Unreachable rather than unimplemented: the store *is* the `std` feature,
-/// and `Kernel::by_ref` — the only producer of a `Ref` — goes with it, so a
-/// `no_std` build has no way to mint the key this would look up. Reaching
-/// here means one was minted by hand through `ExprArena::push_ref`, which
-/// names nothing.
-#[cfg(not(feature = "std"))]
-fn expanded_referent(key: crate::key::KernelKey) -> (ExprArena, ExprId) {
-    panic!(
-        "expand_refs: {key:?} cannot be resolved — the KernelStore is the \
-         `std` feature, and so is Kernel::by_ref, so nothing here can have \
-         named a kernel"
-    )
 }
 
 /// Owned wrapper mirroring [`expand_transcendentals_owned`]: identity
@@ -471,9 +446,11 @@ pub fn expand_refs_owned(arena: &ExprArena, root: ExprId) -> (ExprArena, ExprId)
 /// Non-transcendental nodes are copied unchanged (see [`rebuild_arena`]).
 pub fn expand_transcendentals(arena: &mut ExprArena, root: ExprId) -> ExprId {
     rebuild_arena(arena, root, |arena, data, kids| match (data, kids) {
-        (ExprData::Op(op), &[a]) if is_transcendental_unary(op) => Some(expand_unary(arena, op, a)),
-        (ExprData::Op(op), &[a, b]) if is_transcendental_binary(op) => {
-            Some(expand_binary(arena, op, a, b))
+        (ExprData::Op(op), &[a]) if is_transcendental_unary(*op) => {
+            Some(expand_unary(arena, *op, a))
+        }
+        (ExprData::Op(op), &[a, b]) if is_transcendental_binary(*op) => {
+            Some(expand_binary(arena, *op, a, b))
         }
         _ => None,
     })
@@ -492,11 +469,15 @@ pub(crate) fn expand_transcendentals_owned(arena: &ExprArena, root: ExprId) -> (
     // re-order / re-dedup nodes), which would perturb register allocation for
     // transcendental-free kernels; skipping it keeps lowering a true no-op for
     // them.
-    if !arena.dag().iter().any(|n| match (*n, n.child_count()) {
-        (ExprData::Op(op), 1) => is_transcendental_unary(op),
-        (ExprData::Op(op), 2) => is_transcendental_binary(op),
-        _ => false,
-    }) {
+    if !arena
+        .dag()
+        .iter()
+        .any(|n| match (n.get(), n.child_count()) {
+            (ExprData::Op(op), 1) => is_transcendental_unary(*op),
+            (ExprData::Op(op), 2) => is_transcendental_binary(*op),
+            _ => false,
+        })
+    {
         return (arena.clone(), root);
     }
     let mut owned = arena.clone();
@@ -526,11 +507,12 @@ pub fn expand_gather(arena: &mut ExprArena, root: ExprId) -> ExprId {
 /// when the arena has no `Gather`, otherwise clone-and-lower.
 #[must_use]
 pub(crate) fn expand_gather_owned(arena: &ExprArena, root: ExprId) -> (ExprArena, ExprId) {
-    if !arena
-        .dag()
-        .iter()
-        .any(|n| matches!((*n, n.child_count()), (ExprData::Op(OpKind::Gather), 3)))
-    {
+    if !arena.dag().iter().any(|n| {
+        matches!(
+            (n.get(), n.child_count()),
+            (ExprData::Op(OpKind::Gather), 3)
+        )
+    }) {
         return (arena.clone(), root);
     }
     let mut owned = arena.clone();
@@ -544,8 +526,8 @@ pub(crate) fn expand_gather_owned(arena: &ExprArena, root: ExprId) -> (ExprArena
 /// Produces `RawGather(buf, clamp(floor(y),0,h-1) * width + clamp(floor(x),0,w-1))`,
 /// matching `DiscreteManifold::eval`.
 fn lower_gather(arena: &mut ExprArena, buf: ExprId, x: ExprId, y: ExprId) -> ExprId {
-    let decl = match *arena.at(buf) {
-        ExprData::Buffer(id) => *arena.buffer_decl(id),
+    let decl = match arena.at(buf).get() {
+        ExprData::Buffer(id) => *arena.buffer_decl(*id),
         other => panic!("lower_gather: first child must be a Buffer leaf, got {other:?}"),
     };
 
@@ -675,7 +657,7 @@ fn differentiate(arena: &mut ExprArena, expr: ExprId, var: u8) -> Result<ExprId,
     let reads_memory = marked.iter().any(|id| {
         let n = arena.at(*id);
         matches!(
-            (*n, n.child_count()),
+            (n.get(), n.child_count()),
             (ExprData::Op(OpKind::Gather), 3) | (ExprData::Op(OpKind::RawGather), 2)
         )
     });
@@ -740,7 +722,7 @@ impl Rules<'_> {
 /// rule push nothing — [`diff_node`] raises the error for the node itself.
 fn push_deriv_children(arena: &ExprArena, id: ExprId, stack: &mut Vec<ExprId>) {
     let n = arena.at(id);
-    match (*n, &*n.kids()) {
+    match (n.get(), &*n.kids()) {
         (
             ExprData::Var(_)
             | ExprData::Placeholder(_)
@@ -799,7 +781,10 @@ fn diff_node(arena: &mut ExprArena, id: ExprId, rules: &Rules) -> Result<ExprId,
     // Read whole before any rule pushes: a `Node` borrows the arena.
     let (data, kids): (ExprData, Vec<ExprId>) = {
         let n = arena.at(id);
-        (*n, n.children().map(|c| arena.id_of(c)).collect())
+        (
+            n.get().clone(),
+            n.children().map(|c| arena.id_of(c)).collect(),
+        )
     };
     match (data, &kids[..]) {
         (ExprData::Var(i), _) => Ok(arena.push_const(if i == var { 1.0 } else { 0.0 })),
@@ -2047,7 +2032,6 @@ mod ref_expansion_tests {
     use crate::expr::ExprData;
     use crate::kernel::Kernel;
     use crate::optimize::Rewritten;
-    use crate::store::KernelStore;
 
     /// `√((X − 1.5)² + Y²) − 0.75` — arithmetic with shared subterms, so a
     /// splice that broke DAG sharing would show up in the node count.
@@ -2087,8 +2071,8 @@ mod ref_expansion_tests {
     /// and leaves a key it was not given a reference.
     #[test]
     fn link_splices_the_bodies_it_is_given_and_leaves_the_rest() {
-        let key_of = |k: &Kernel| match *k.root() {
-            ExprData::Ref(key) => key,
+        let key_of = |k: &Kernel| match k.root().get() {
+            ExprData::Ref(r) => r.key(),
             other => panic!("expected a reference, got {other:?}"),
         };
         let inner = Kernel::y().by_ref();
@@ -2111,18 +2095,18 @@ mod ref_expansion_tests {
         let root = link(&mut linked, root, &bodies);
 
         let sum = linked.at(root);
-        let (ExprData::Op(OpKind::Add), &[product, rest]) = (*sum, &*sum.kids()) else {
+        let (ExprData::Op(OpKind::Add), &[product, rest]) = (sum.get(), &*sum.kids()) else {
             panic!("expected a sum, got {}", linked.display(root));
         };
-        assert_eq!(*rest, ExprData::Ref(key_of(&unlinked)));
-        let (ExprData::Op(OpKind::Mul), &[a, b]) = (*product, &*product.kids()) else {
+        assert!(matches!(rest.get(), ExprData::Ref(r) if r.key() == key_of(&unlinked)));
+        let (ExprData::Op(OpKind::Mul), &[a, b]) = (product.get(), &*product.kids()) else {
             panic!(
                 "expected a product, got {}",
                 linked.display(linked.id_of(product))
             );
         };
         assert_eq!(a, b, "one name is one node, however often it is read");
-        let (ExprData::Op(OpKind::Add), &[x, c]) = (*a, &*a.kids()) else {
+        let (ExprData::Op(OpKind::Add), &[x, c]) = (a.get(), &*a.kids()) else {
             panic!("expected X + 7, got {}", linked.display(linked.id_of(a)));
         };
         assert_eq!(*x, ExprData::Var(0));
@@ -2143,21 +2127,6 @@ mod ref_expansion_tests {
             ),
             Ok(_) => panic!("lower_dwrt must refuse a Ref"),
         }
-    }
-
-    /// A key that names nothing is a corrupt graph, reported where it can be
-    /// named rather than expanded into whatever happened to be at that slot.
-    #[test]
-    #[should_panic(expected = "names no interned kernel")]
-    fn an_unresolvable_key_is_refused() {
-        // A key nothing interned: `resolve` says so, and expansion cannot
-        // proceed on a name with no referent.
-        let never = Kernel::x().add(&Kernel::constant(3.0e-28));
-        let orphan = never.term().key();
-        assert!(KernelStore::resolve(orphan).is_none(), "must be unknown");
-        let mut a = ExprArena::new();
-        let root = a.push_ref(orphan);
-        let _refused = expand_refs_owned(&a, root);
     }
 
     /// An *open* term — a `Kernel::over` body still holding its binder's

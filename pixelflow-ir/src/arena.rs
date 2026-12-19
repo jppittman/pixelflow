@@ -25,10 +25,10 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
+use crate::KernelRef;
 use crate::dag::{Builder, Dag, Id, Memo, Node};
 use crate::expr::{Environment, ExprData};
 use crate::fold::{Binder, Bound, BoundEnd, Fold, FoldHeader, Monoid, Placeholder};
-use crate::key::KernelKey;
 use crate::kind::OpKind;
 use crate::lit::Lit;
 use crate::term::Term;
@@ -504,24 +504,26 @@ impl ExprArena {
                 .children()
                 .map(|c| built[c].expect("splice_term: a child is built before its parent"))
                 .collect();
-            let id = match *n {
-                ExprData::Var(i) => self.push_var(i),
-                ExprData::Placeholder(identity) => self.push_placeholder(identity),
-                ExprData::Const(lit) => self.push_lit(lit),
-                ExprData::Param(i) => self.push_param(i),
+            let id = match n.get() {
+                ExprData::Var(i) => self.push_var(*i),
+                ExprData::Placeholder(identity) => self.push_placeholder(*identity),
+                ExprData::Const(lit) => self.push_lit(*lit),
+                ExprData::Param(i) => self.push_param(*i),
                 ExprData::Buffer(b) => self.push_buffer(buffer_slot[b.0 as usize]),
                 ExprData::Uniform(u) => self.push_uniform(uniform_slot[u.0 as usize]),
-                ExprData::Ref(key) => self.push_ref(key),
-                ExprData::Apply(key) => self.push_apply(key, children[0], children[1]),
+                ExprData::Ref(referent) => self.push_ref(referent.clone()),
+                ExprData::Apply(referent) => {
+                    self.push_apply(referent.clone(), children[0], children[1])
+                }
                 ExprData::Reduce(header) => {
                     let (lo, hi) = header.attach(children[1..].iter().copied());
                     self.push_reduce(header.fold(), lo, hi, children[0])
                 }
                 ExprData::Op(op) => match *children.as_slice() {
-                    [a] => self.push_unary(op, a),
-                    [a, b] => self.push_binary(op, a, b),
-                    [a, b, c] => self.push_ternary(op, a, b, c),
-                    _ => self.push_nary(op, &children),
+                    [a] => self.push_unary(*op, a),
+                    [a, b] => self.push_binary(*op, a, b),
+                    [a, b, c] => self.push_ternary(*op, a, b, c),
+                    _ => self.push_nary(*op, &children),
                 },
             };
             built[n] = Some(id);
@@ -717,30 +719,23 @@ impl ExprArena {
         self.intern(ExprData::Uniform(id), &[])
     }
 
-    /// Push a `Ref(key)` leaf — a kernel named by content rather than spliced
-    /// in.
-    ///
-    /// No table declares it and nothing here checks that `key` resolves: the
-    /// referent lives in the process-global
-    /// [`KernelStore`](crate::store::KernelStore), which is the only thing
-    /// that can answer, and [`expand_refs`](crate::passes::expand_refs) is
-    /// where an unknown key is reported. `Kernel::by_ref` is the only
-    /// producer.
-    pub fn push_ref(&mut self, key: KernelKey) -> ExprId {
-        self.intern(ExprData::Ref(key), &[])
+    /// Push a `Ref(referent)` leaf — a kernel named by content rather than
+    /// spliced in, owning its interned referent directly.
+    pub fn push_ref(&mut self, referent: KernelRef) -> ExprId {
+        self.intern(ExprData::Ref(referent), &[])
     }
 
-    /// Push an `Apply(key, cx, cy)` — the kernel `key` names, evaluated at
-    /// the coordinates `cx`, `cy` (see [`ExprData::Apply`]).
+    /// Push an `Apply(referent, cx, cy)` — the kernel `referent` names,
+    /// evaluated at the coordinates `cx`, `cy` (see [`ExprData::Apply`]).
     ///
     /// `Apply(k, X, Y)` is `Ref(k)` — the identity warp — so it is pushed as
     /// one: a meaning has one node.
-    pub fn push_apply(&mut self, key: KernelKey, cx: ExprId, cy: ExprId) -> ExprId {
+    pub fn push_apply(&mut self, referent: KernelRef, cx: ExprId, cy: ExprId) -> ExprId {
         let reads = |id: ExprId, axis: Axis| *self.at(id) == ExprData::Var(axis.var());
         if reads(cx, Axis::X) && reads(cy, Axis::Y) {
-            return self.push_ref(key);
+            return self.push_ref(referent);
         }
-        self.intern(ExprData::Apply(key), &[cx, cy])
+        self.intern(ExprData::Apply(referent), &[cx, cy])
     }
 
     /// Get the declaration for a uniform slot.
@@ -931,7 +926,7 @@ impl ExprArena {
         let mut max_depth: usize = 0;
 
         while let Some((n, d)) = stack.pop() {
-            match (*n, &*n.kids()) {
+            match (n.get(), &*n.kids()) {
                 (
                     ExprData::Var(_)
                     | ExprData::Placeholder(_)
@@ -996,7 +991,7 @@ impl ExprArena {
         stack.push(self.at(root));
 
         while let Some(n) = stack.pop() {
-            match (*n, &*n.kids()) {
+            match (n.get(), &*n.kids()) {
                 (ExprData::Var(_) | ExprData::Placeholder(_), _) => return true,
                 (
                     ExprData::Const(_)
@@ -1038,7 +1033,7 @@ impl ExprArena {
         let mut stack: Vec<Node<'_, ExprData>> = vec![self.at(root)];
 
         while let Some(n) = stack.pop() {
-            match (*n, &*n.kids()) {
+            match (n.get(), &*n.kids()) {
                 (ExprData::Const(Lit::Real(v)), _) if !v.is_finite() => return true,
                 (ExprData::Op(OpKind::Recip), &[a]) => {
                     if matches!(*a, ExprData::Const(Lit::Real(v)) if v == 0.0) {
@@ -1105,7 +1100,7 @@ impl ExprArena {
 
         while let Some(n) = stack.pop() {
             count += 1;
-            match (*n, &*n.kids()) {
+            match (n.get(), &*n.kids()) {
                 (
                     ExprData::Var(_)
                     | ExprData::Placeholder(_)
@@ -1229,15 +1224,15 @@ impl ExprArena {
                     let m = |old: Node<'_, ExprData>| {
                         id_map[old].expect("splice: child copied before parent")
                     };
-                    let new_id = match (*n, &*n.kids()) {
-                        (ExprData::Var(i), _) => self.push_var(i),
-                        (ExprData::Placeholder(identity), _) => self.push_placeholder(identity),
-                        (ExprData::Const(v), _) => self.push_lit(v),
-                        (ExprData::Param(i), _) => self.push_param(i),
+                    let new_id = match (n.get(), &*n.kids()) {
+                        (ExprData::Var(i), _) => self.push_var(*i),
+                        (ExprData::Placeholder(identity), _) => self.push_placeholder(*identity),
+                        (ExprData::Const(v), _) => self.push_lit(*v),
+                        (ExprData::Param(i), _) => self.push_param(*i),
                         // Content-addressed, so a reference means the same
                         // kernel in every arena and needs no remapping.
-                        (ExprData::Ref(k), _) => self.push_ref(k),
-                        (ExprData::Apply(k), &[cx, cy]) => self.push_apply(k, m(cx), m(cy)),
+                        (ExprData::Ref(k), _) => self.push_ref(k.clone()),
+                        (ExprData::Apply(k), &[cx, cy]) => self.push_apply(k.clone(), m(cx), m(cy)),
                         (ExprData::Buffer(b), _) => {
                             let slot = match buf_map[b.0 as usize] {
                                 Some(slot) => slot,
@@ -1265,26 +1260,26 @@ impl ExprArena {
                         (ExprData::Uniform(u), _) => match uni_map[u.0 as usize] {
                             Some(node) => node,
                             None => {
-                                let node = input(self, u);
+                                let node = input(self, *u);
                                 uni_map[u.0 as usize] = Some(node);
                                 node
                             }
                         },
                         (ExprData::Op(op), &[a]) => {
                             let a = m(a);
-                            self.push_unary(op, a)
+                            self.push_unary(*op, a)
                         }
                         (ExprData::Op(op), &[a, b]) => {
                             let (a, b) = (m(a), m(b));
-                            self.push_binary(op, a, b)
+                            self.push_binary(*op, a, b)
                         }
                         (ExprData::Op(op), &[a, b, c]) => {
                             let (a, b, c) = (m(a), m(b), m(c));
-                            self.push_ternary(op, a, b, c)
+                            self.push_ternary(*op, a, b, c)
                         }
                         (ExprData::Op(op), kids @ ([] | [_, _, _, _, ..])) => {
                             let mapped: Vec<ExprId> = kids.iter().map(|c| m(*c)).collect();
-                            self.push_nary(op, &mapped)
+                            self.push_nary(*op, &mapped)
                         }
                         (ExprData::Reduce(header), &[body, ref values @ ..]) => {
                             let (lo, hi) = header.attach(values.iter().copied());
@@ -1601,7 +1596,10 @@ impl ExprArena {
                     // every `push_*` below needs it mutably.
                     let (data, kids): (ExprData, Vec<ExprId>) = {
                         let n = self.at(id);
-                        (*n, n.children().map(|c| self.id_of(c)).collect())
+                        (
+                            n.get().clone(),
+                            n.children().map(|c| self.id_of(c)).collect(),
+                        )
                     };
                     let m = |old: ExprId| {
                         id_map[self.at(old)]
@@ -1785,21 +1783,21 @@ impl ExprArena {
             let m = |old: Node<'_, ExprData>| {
                 dense[old].expect("relink: child densified before parent")
             };
-            let new_id = match (*node, &*node.kids()) {
-                (ExprData::Var(i), _) => out.push_var(i),
-                (ExprData::Placeholder(identity), _) => out.push_placeholder(identity),
-                (ExprData::Const(v), _) => out.push_lit(v),
-                (ExprData::Param(i), _) => out.push_param(i),
-                (ExprData::Buffer(b), _) => out.push_buffer(buffer_slot(b)),
-                (ExprData::Uniform(u), _) => out.push_uniform(uniform_slot(u)),
-                (ExprData::Ref(k), _) => out.push_ref(k),
-                (ExprData::Apply(k), &[cx, cy]) => out.push_apply(k, m(cx), m(cy)),
-                (ExprData::Op(op), &[a]) => out.push_unary(op, m(a)),
-                (ExprData::Op(op), &[a, b]) => out.push_binary(op, m(a), m(b)),
-                (ExprData::Op(op), &[a, b, c]) => out.push_ternary(op, m(a), m(b), m(c)),
+            let new_id = match (node.get(), &*node.kids()) {
+                (ExprData::Var(i), _) => out.push_var(*i),
+                (ExprData::Placeholder(identity), _) => out.push_placeholder(*identity),
+                (ExprData::Const(v), _) => out.push_lit(*v),
+                (ExprData::Param(i), _) => out.push_param(*i),
+                (ExprData::Buffer(b), _) => out.push_buffer(buffer_slot(*b)),
+                (ExprData::Uniform(u), _) => out.push_uniform(uniform_slot(*u)),
+                (ExprData::Ref(k), _) => out.push_ref(k.clone()),
+                (ExprData::Apply(k), &[cx, cy]) => out.push_apply(k.clone(), m(cx), m(cy)),
+                (ExprData::Op(op), &[a]) => out.push_unary(*op, m(a)),
+                (ExprData::Op(op), &[a, b]) => out.push_binary(*op, m(a), m(b)),
+                (ExprData::Op(op), &[a, b, c]) => out.push_ternary(*op, m(a), m(b), m(c)),
                 (ExprData::Op(op), kids @ ([] | [_, _, _, _, ..])) => {
                     let mapped: Vec<ExprId> = kids.iter().map(|c| m(*c)).collect();
-                    out.push_nary(op, &mapped)
+                    out.push_nary(*op, &mapped)
                 }
                 (ExprData::Reduce(header), &[body, ref values @ ..]) => {
                     let (lo, hi) = header.attach(values.iter().copied());
@@ -1832,20 +1830,20 @@ impl ExprArena {
         while let Some(task) = stack.pop() {
             match task {
                 Task::WriteStr(s) => f.write_str(s)?,
-                Task::Visit(n) => match (*n, &*n.kids()) {
+                Task::Visit(n) => match (n.get(), &*n.kids()) {
                     (ExprData::Var(i), _) => write!(f, "Var({})", i)?,
                     (ExprData::Placeholder(identity), _) => write!(f, "Placeholder({identity})")?,
                     (ExprData::Const(v), _) => write!(f, "Const({})", v)?,
                     (ExprData::Param(i), _) => write!(f, "Param({})", i)?,
                     (ExprData::Buffer(b), _) => write!(f, "Buffer({})", b.0)?,
                     (ExprData::Uniform(u), _) => write!(f, "Uniform({})", u.0)?,
-                    (ExprData::Ref(k), _) => write!(f, "Ref({:#018x})", k.bits())?,
+                    (ExprData::Ref(k), _) => write!(f, "Ref({:#018x})", k.key().bits())?,
                     (ExprData::Apply(k), &[cx, cy]) => {
                         stack.push(Task::WriteStr(")"));
                         stack.push(Task::Visit(cy));
                         stack.push(Task::WriteStr(", "));
                         stack.push(Task::Visit(cx));
-                        write!(f, "Apply({:#018x}, ", k.bits())?;
+                        write!(f, "Apply({:#018x}, ", k.key().bits())?;
                     }
                     (ExprData::Op(op), &[a]) => {
                         stack.push(Task::WriteStr(")"));
@@ -1923,7 +1921,7 @@ impl ExprArena {
         stack.push((self.at(a), other.at(b)));
 
         while let Some((s_n, o_n)) = stack.pop() {
-            match ((*s_n, &*s_n.kids()), (*o_n, &*o_n.kids())) {
+            match ((s_n.get(), &*s_n.kids()), (o_n.get(), &*o_n.kids())) {
                 ((ExprData::Var(si), _), (ExprData::Var(oi), _)) => {
                     if si != oi {
                         return false;
@@ -2127,12 +2125,12 @@ mod tests {
             )
             .expect("a free binder");
         let n = closed.at(root);
-        let (ExprData::Reduce(header), &[body, ..]) = (*n, &*n.kids()) else {
+        let (ExprData::Reduce(header), &[body, ..]) = (n.get(), &*n.kids()) else {
             panic!("a fold, got {}", closed.display(root));
         };
         let fold = header.fold();
         assert_eq!(fold.binder().slot(), 1, "slot 0 is bound inside");
-        let (ExprData::Op(OpKind::Mul), &[_, index]) = (*body, &*body.kids()) else {
+        let (ExprData::Op(OpKind::Mul), &[_, index]) = (body.get(), &*body.kids()) else {
             panic!("the product, got {}", closed.display(closed.id_of(body)));
         };
         assert_eq!(*index, ExprData::Var(fold.binder().var()));
@@ -2433,7 +2431,7 @@ mod tests {
             let c = a.push_const(no_count);
             let fold = a.push_reduce(sum(0), Bound::Lit(0), Bound::Value(c), body);
             let n = a.at(fold);
-            let (ExprData::Reduce(header), &[_, ref values @ ..]) = (*n, &*n.kids()) else {
+            let (ExprData::Reduce(header), &[_, ref values @ ..]) = (n.get(), &*n.kids()) else {
                 panic!("a fold, got {}", a.display(fold));
             };
             let (_, hi) = header.attach(values.iter().copied());
@@ -2518,7 +2516,7 @@ mod tests {
         for bound in [enclosing, uniform, placeholder] {
             let fold = a.push_reduce(sum(0), Bound::Lit(0), Bound::Value(bound), body);
             let n = a.at(fold);
-            let (ExprData::Reduce(header), &[_, ref values @ ..]) = (*n, &*n.kids()) else {
+            let (ExprData::Reduce(header), &[_, ref values @ ..]) = (n.get(), &*n.kids()) else {
                 panic!("a fold, got {}", a.display(fold));
             };
             let (_, hi) = header.attach(values.iter().copied());
@@ -2581,7 +2579,7 @@ mod tests {
             panic!("a fold last, got {}", closed.display(root));
         };
         assert_eq!(**uniform, ExprData::Uniform(UniformId(0)));
-        let (ExprData::Reduce(header), &[_, ref values @ ..]) = (**fold, &*fold.kids()) else {
+        let (ExprData::Reduce(header), &[_, ref values @ ..]) = (fold.get(), &*fold.kids()) else {
             panic!("a fold last, got {}", closed.display(root));
         };
         let (_, hi) = header.attach(values.iter().copied());
@@ -2617,7 +2615,7 @@ mod tests {
             arena
                 .dag()
                 .iter()
-                .map(|n| (*n, child_ids(arena, arena.id_of(n))))
+                .map(|n| (n.get().clone(), child_ids(arena, arena.id_of(n))))
                 .collect::<Vec<_>>()
         };
         assert_eq!(nodes(&by_term), nodes(&by_literal));
@@ -2800,7 +2798,7 @@ mod tests {
 
         let (range, body) = {
             let n = a.at(fold);
-            let (ExprData::Reduce(header), &[body, ..]) = (*n, &*n.kids()) else {
+            let (ExprData::Reduce(header), &[body, ..]) = (n.get(), &*n.kids()) else {
                 panic!("a fold, got {}", a.display(fold));
             };
             (header.fold(), a.id_of(body))

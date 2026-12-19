@@ -142,7 +142,7 @@ fn node(
     var_of: &dyn Fn(Node<'_, ExprData>) -> Ident,
     _context: &EntryContext,
 ) -> TokenStream {
-    match (*n, &*n.kids()) {
+    match (n.get(), &*n.kids()) {
         (ExprData::Var(i), _) => emitted! { __arena.push_var(#i) },
         (ExprData::Placeholder(identity), _) => {
             panic!("emit: fold index scope {identity} escaped without its binder")
@@ -191,22 +191,22 @@ fn node(
             )
         }
         (ExprData::Op(op), &[child]) => {
-            let op_code = opkind_to_tokens(op);
+            let op_code = opkind_to_tokens(*op);
             let child = var_of(child);
             emitted! { __arena.push_unary(#op_code, #child) }
         }
         (ExprData::Op(op), &[a, b]) => {
-            let op_code = opkind_to_tokens(op);
+            let op_code = opkind_to_tokens(*op);
             let (a, b) = (var_of(a), var_of(b));
             emitted! { __arena.push_binary(#op_code, #a, #b) }
         }
         (ExprData::Op(op), &[a, b, c]) => {
-            let op_code = opkind_to_tokens(op);
+            let op_code = opkind_to_tokens(*op);
             let (a, b, c) = (var_of(a), var_of(b), var_of(c));
             emitted! { __arena.push_ternary(#op_code, #a, #b, #c) }
         }
         (ExprData::Op(op), kids @ ([] | [_, _, _, _, ..])) => {
-            let op_code = opkind_to_tokens(op);
+            let op_code = opkind_to_tokens(*op);
             let children: Vec<Ident> = kids.iter().map(|k| var_of(*k)).collect();
             emitted! { __arena.push_nary(#op_code, &[#(#children),*]) }
         }

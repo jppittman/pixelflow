@@ -125,8 +125,8 @@ use pixelflow_ir::LatticeShape;
 use pixelflow_ir::OpKind;
 use pixelflow_ir::arena::{BufferDecl, ExprArena, ExprId, UniformDecl};
 use pixelflow_ir::key::Canonical;
-use pixelflow_ir::{ExprData, Kernel, KernelKey, KernelStore, Node, Term, Variance};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use pixelflow_ir::{ExprData, Kernel, KernelKey, KernelRef, Node, Term, Variance};
+use std::collections::{BTreeMap, HashMap};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -369,25 +369,26 @@ impl Held<'_> {
     }
 }
 
-/// One unit: its body, itself with the references a `Dwrt` reaches linked,
-/// and the variance its leaf carries.
+/// One unit: its owning reference, its body (itself with the references a
+/// `Dwrt` reaches linked), and the variance its leaf carries.
 struct Unit {
+    referent: KernelRef,
     body: Held<'static>,
     variance: Variance,
 }
 
 impl<'a> Program<'a> {
-    /// The units of `term`, resolved through the store.
+    /// The units of `term`, walked directly from the owning [`KernelRef`]s
+    /// embedded in the graph.
     ///
     /// # Panics
     ///
-    /// Panics if a key names no interned kernel (a corrupt graph, as
-    /// `passes::expand_refs` says), or if a unit is not closed — its
-    /// variance names a binder or a retired axis, or it reads an index no fold
-    /// in it binds, which no rewrite outside it could substitute (Law U,
-    /// step 2). `Kernel::by_ref` refuses the open term it can see;
-    /// `KernelStore::intern` and `ExprArena::push_ref` can name anything, so
-    /// the law is checked here, where it is used.
+    /// Panics if a unit is not closed — its variance names a binder or a
+    /// retired axis, or it reads an index no fold in it binds, which no
+    /// rewrite outside it could substitute (Law U, step 2). `Kernel::by_ref`
+    /// refuses the open term it can see; `KernelStore::intern` and
+    /// `ExprArena::push_ref` can name anything, so the law is checked here,
+    /// where it is used.
     ///
     /// Two checks, because variance cannot be the whole of closedness: a fold
     /// index that escaped its builder (a closure that kept a clone of it) is a
@@ -412,20 +413,16 @@ impl<'a> Program<'a> {
             None => Held::Borrowed(term),
         };
         let mut pending = refs_reachable(outer.term());
-        while let Some(key) = pending.pop() {
+        while let Some(referent) = pending.pop() {
+            let key = referent.key();
             if units.contains_key(&key) {
                 continue;
             }
-            let referent = KernelStore::resolve(key).unwrap_or_else(|| {
-                panic!(
-                    "optimize_runtime: {key:?} names no interned kernel — every \
-                     Ref is minted by Kernel::by_ref, which interns first"
-                )
-            });
-            let linked = with_differentiated_refs_linked(referent.term(), &mut applied);
+            let kernel = referent.kernel().clone();
+            let linked = with_differentiated_refs_linked(kernel.term(), &mut applied);
             let body = match linked {
                 Some((arena, root)) => Held::Owned(arena, root),
-                None => Held::Kernel(referent),
+                None => Held::Kernel(kernel),
             };
             let body_node = body.term().node();
             let variance = body_node.variance();
@@ -451,7 +448,14 @@ impl<'a> Program<'a> {
                 // referent is a unit too.
                 pending.extend(refs_reachable(apply.term(*apply_root)));
             }
-            units.insert(key, Unit { body, variance });
+            units.insert(
+                key,
+                Unit {
+                    referent,
+                    body,
+                    variance,
+                },
+            );
         }
         Self {
             outer,
@@ -467,8 +471,11 @@ impl<'a> Program<'a> {
     /// made, so a term without a reference is optimized exactly as before:
     /// an error when the e-graph declines it.
     fn optimize(&self, run: Run) -> Result<(ExprArena, ExprId), OptimizationError> {
-        let leaves: BTreeMap<KernelKey, Variance> =
-            self.units.iter().map(|(k, u)| (*k, u.variance)).collect();
+        let leaves: BTreeMap<KernelKey, (KernelRef, Variance)> = self
+            .units
+            .iter()
+            .map(|(k, u)| (*k, (u.referent.clone(), u.variance)))
+            .collect();
         let outer = Job {
             term: self.outer.term(),
             alternatives: &[],
@@ -528,21 +535,21 @@ impl<'a> Program<'a> {
     }
 }
 
-/// The keys of the references `term` reaches, each as often as it is found.
-fn refs_reachable(term: Term<'_>) -> Vec<KernelKey> {
+/// The owning references `term` reaches, each as often as it is found.
+fn refs_reachable(term: Term<'_>) -> Vec<KernelRef> {
     term.node()
         .descendants()
-        .filter_map(|n| match *n.get() {
-            ExprData::Ref(key) | ExprData::Apply(key) => Some(key),
+        .filter_map(|n| match n.get() {
+            ExprData::Ref(referent) | ExprData::Apply(referent) => Some(referent.clone()),
             _ => None,
         })
         .collect()
 }
 
-/// `term` with every reference a `Dwrt` reaches linked as written, from the
-/// store: a reference under a derivative is not a unit (module docs). The
-/// open arena that holds the result, or `None` when there was nothing to
-/// hold, link or expand and the term stands as it is.
+/// `term` with every reference a `Dwrt` reaches linked as written: a reference
+/// under a derivative is not a unit (module docs). The open arena that holds
+/// the result, or `None` when there was nothing to hold, link or expand and
+/// the term stands as it is.
 fn with_differentiated_refs_linked(
     term: Term<'_>,
     applied: &mut BTreeMap<KernelKey, (ExprArena, ExprId)>,
@@ -558,11 +565,9 @@ fn with_differentiated_refs_linked(
     }
     let bodies: BTreeMap<KernelKey, (ExprArena, ExprId)> = differentiated
         .into_iter()
-        .map(|key| {
-            let referent = KernelStore::resolve(key)
-                .unwrap_or_else(|| panic!("optimize_runtime: {key:?} names no interned kernel"));
+        .map(|(key, referent)| {
             let mut body = ExprArena::new();
-            let body_root = body.splice_term(referent.linked().term());
+            let body_root = body.splice_term(referent.kernel().linked().term());
             (key, (body, body_root))
         })
         .collect();
@@ -592,35 +597,36 @@ fn with_applies_held(
     let applies = term
         .node()
         .descendants()
-        .any(|n| matches!(*n.get(), ExprData::Apply(_)));
+        .any(|n| matches!(n.get(), ExprData::Apply(_)));
     if !applies {
         return None;
     }
     let mut held = ExprArena::new();
     let root = held.splice_term(term);
     let (held_root, lifted) = pixelflow_ir::passes::lift_applies(&mut held, root);
-    applied.extend(lifted.into_iter().map(|l| (l.leaf, l.apply)));
+    applied.extend(lifted.into_iter().map(|l| (l.leaf.key(), l.apply)));
     let expanded_root = pixelflow_ir::passes::expand_applies(&mut held, held_root);
     Some((held, expanded_root))
 }
 
-/// The keys of the references reachable from the operand of a `Dwrt`
-/// reachable from `term`. A node is visited at most twice — once outside
-/// every derivative and once inside one.
-fn differentiated_refs(term: Term<'_>) -> BTreeSet<KernelKey> {
+/// The references reachable from the operand of a `Dwrt` reachable from
+/// `term`. A node is visited at most twice — once outside every derivative
+/// and once inside one.
+fn differentiated_refs(term: Term<'_>) -> BTreeMap<KernelKey, KernelRef> {
     let root = term.node();
     let mut outside = root.dag().side_table(false);
     let mut inside = root.dag().side_table(false);
     let mut stack = vec![(root, false)];
-    let mut keys = BTreeSet::new();
+    let mut refs = BTreeMap::new();
     while let Some((n, under)) = stack.pop() {
         let seen = if under { &mut inside } else { &mut outside };
         if core::mem::replace(&mut seen[n], true) {
             continue;
         }
-        match *n.get() {
-            ExprData::Ref(key) if under => {
-                keys.insert(key);
+        match n.get() {
+            ExprData::Ref(referent) if under => {
+                refs.entry(referent.key())
+                    .or_insert_with(|| referent.clone());
             }
             ExprData::Op(pixelflow_ir::OpKind::Dwrt) if n.child_count() == 2 => {
                 let mut children = n.children();
@@ -632,18 +638,19 @@ fn differentiated_refs(term: Term<'_>) -> BTreeSet<KernelKey> {
             _ => stack.extend(n.children().map(|c| (c, under))),
         }
     }
-    keys
+    refs
 }
 
 // ─────────────────────────────── one term, one run ───────────────────────────
 
 /// One term the runtime tier saturates and extracts by itself: the term
 /// around the units, or one unit's body. `leaves` is every unit of the
-/// program with its variance; the graph admits them all, and the term holds
-/// the ones it reads.
+/// program with its owning reference and variance; the graph admits their
+/// keys and variances (so the saturation cache holds no owning references),
+/// and extraction restores the caller's owning [`KernelRef`]s.
 struct Job<'a> {
     term: Term<'a>,
-    leaves: &'a BTreeMap<KernelKey, Variance>,
+    leaves: &'a BTreeMap<KernelKey, (KernelRef, Variance)>,
     /// Pairs of equal nodes of `term`'s graph, unioned before it is inserted.
     alternatives: &'a [(Node<'a, ExprData>, Node<'a, ExprData>)],
 }
@@ -705,7 +712,10 @@ impl Job<'_> {
     ) -> (ExprArena, ExprId) {
         let saturated = &obtained.saturated;
         let problem = saturated.frozen.problem();
-        let (extracted, extracted_root) = optimized.to_arena_over(problem.egraph(), problem.root());
+        let (extracted, extracted_root) =
+            optimized.to_arena_over_with_refs(problem.egraph(), problem.root(), |key| {
+                self.leaves[&key].0.clone()
+            });
         #[cfg(feature = "saturation-telemetry")]
         obtained.record(optimized.extraction, &extracted, extracted_root);
 
@@ -805,6 +815,8 @@ struct Saturated {
     /// only its weights and its settlement. The graph is frozen: its memo and
     /// saturation-only columns are gone, and it cannot be added to.
     frozen: Frozen<FrozenGraph>,
+    /// Approximate heap bytes owned by this frozen saturation entry.
+    heap_bytes: usize,
     stats: OptimizerStats,
     /// The saturating composition's declarations in canonical slot order:
     /// what an extraction's leaves — which carry that composition's names —
@@ -891,6 +903,188 @@ type Slot = Arc<OnceLock<Result<Arc<Saturated>, Declined>>>;
 /// configuration that saturated it.
 type CacheKey = (Vec<u8>, Option<(KernelKey, Vec<KernelKey>)>, SaturationKey);
 
+fn cache_key_bytes(key: &CacheKey) -> usize {
+    key.0.capacity()
+        + key.1.as_ref().map_or(0, |(_, leaves)| {
+            leaves.capacity() * core::mem::size_of::<KernelKey>()
+        })
+}
+
+/// Residency and cumulative activity snapshot of the runtime saturation cache.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SaturationCacheStats {
+    /// Maximum number of resident keys.
+    pub capacity: usize,
+    /// Soft byte budget across resident keys and frozen graphs.
+    pub byte_budget: usize,
+    /// Keys currently indexed by the cache.
+    pub resident: usize,
+    /// Lookups that reused a resident key.
+    pub hits: u64,
+    /// Admissions, including re-admissions after eviction.
+    pub misses: usize,
+    /// Entries removed to stay within capacity or byte budget.
+    pub evictions: usize,
+    /// Heap bytes in resident canonical cache keys.
+    pub key_bytes: usize,
+    /// Heap bytes in resident frozen e-graphs.
+    pub graph_bytes: usize,
+}
+
+struct CacheResident {
+    last_use: u64,
+    slot: Slot,
+    key_bytes: usize,
+    graph_bytes: usize,
+}
+
+struct SaturationCache {
+    entries: HashMap<CacheKey, CacheResident>,
+    capacity: NonZeroUsize,
+    byte_budget: usize,
+    clock: u64,
+    misses: usize,
+    evictions: usize,
+    key_bytes: usize,
+    graph_bytes: usize,
+}
+
+impl SaturationCache {
+    fn new(capacity: NonZeroUsize, byte_budget: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            capacity,
+            byte_budget,
+            clock: 0,
+            misses: 0,
+            evictions: 0,
+            key_bytes: 0,
+            graph_bytes: 0,
+        }
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.key_bytes + self.graph_bytes
+    }
+
+    fn evict_oldest(&mut self, protect: Option<&CacheKey>) -> Option<CacheResident> {
+        let oldest = self
+            .entries
+            .iter()
+            .filter(|(k, _)| protect != Some(*k))
+            .map(|(_, r)| r.last_use)
+            .min()?;
+        let removed = self
+            .entries
+            .extract_if(|k, r| protect != Some(k) && r.last_use == oldest)
+            .next()
+            .map(|(_, r)| r)?;
+        self.key_bytes = self.key_bytes.saturating_sub(removed.key_bytes);
+        self.graph_bytes = self.graph_bytes.saturating_sub(removed.graph_bytes);
+        self.evictions += 1;
+        Some(removed)
+    }
+
+    fn lookup(&mut self, key: CacheKey) -> (Slot, Vec<CacheResident>) {
+        self.clock = self
+            .clock
+            .checked_add(1)
+            .expect("saturation cache clock exhausted");
+        if let Some(hit) = self.entries.get_mut(&key) {
+            hit.last_use = self.clock;
+            return (Arc::clone(&hit.slot), Vec::new());
+        }
+        self.misses = self
+            .misses
+            .checked_add(1)
+            .expect("saturation cache admission counter exhausted");
+        let mut evicted = Vec::new();
+        while self.entries.len() >= self.capacity.get() {
+            let Some(removed) = self.evict_oldest(None) else {
+                break;
+            };
+            evicted.push(removed);
+        }
+        let key_bytes = cache_key_bytes(&key);
+        let slot: Slot = Arc::new(OnceLock::new());
+        self.key_bytes += key_bytes;
+        let prev = self.entries.insert(
+            key,
+            CacheResident {
+                last_use: self.clock,
+                slot: Arc::clone(&slot),
+                key_bytes,
+                graph_bytes: 0,
+            },
+        );
+        assert!(prev.is_none(), "duplicate saturation cache admission");
+        (slot, evicted)
+    }
+
+    fn record_bytes(
+        &mut self,
+        key: &CacheKey,
+        slot: &Slot,
+        graph_bytes: usize,
+    ) -> Vec<CacheResident> {
+        if let Some(entry) = self.entries.get_mut(key)
+            && Arc::ptr_eq(&entry.slot, slot)
+        {
+            self.graph_bytes = self.graph_bytes.saturating_sub(entry.graph_bytes) + graph_bytes;
+            entry.graph_bytes = graph_bytes;
+        }
+        let mut evicted = Vec::new();
+        while self.entries.len() > 1 && self.total_bytes() > self.byte_budget {
+            let Some(removed) = self.evict_oldest(Some(key)) else {
+                break;
+            };
+            evicted.push(removed);
+        }
+        evicted
+    }
+
+    fn stats(&self) -> SaturationCacheStats {
+        SaturationCacheStats {
+            capacity: self.capacity.get(),
+            byte_budget: self.byte_budget,
+            resident: self.entries.len(),
+            hits: self.clock.saturating_sub(self.misses as u64),
+            misses: self.misses,
+            evictions: self.evictions,
+            key_bytes: self.key_bytes,
+            graph_bytes: self.graph_bytes,
+        }
+    }
+}
+
+const DEFAULT_SATURATION_CAPACITY: &str = "256";
+const DEFAULT_SATURATION_BYTES: &str = "25165824"; // 24 MiB
+
+static SATURATION_CACHE: OnceLock<Mutex<SaturationCache>> = OnceLock::new();
+
+fn saturation_cache() -> std::sync::MutexGuard<'static, SaturationCache> {
+    SATURATION_CACHE
+        .get_or_init(|| {
+            let capacity = option_env!("PF_SATURATION_CAPACITY")
+                .unwrap_or(DEFAULT_SATURATION_CAPACITY)
+                .parse()
+                .expect("PF_SATURATION_CAPACITY must be a positive integer");
+            let byte_budget = option_env!("PF_SATURATION_BYTES")
+                .unwrap_or(DEFAULT_SATURATION_BYTES)
+                .parse()
+                .expect("PF_SATURATION_BYTES must be a non-negative integer");
+            Mutex::new(SaturationCache::new(capacity, byte_budget))
+        })
+        .lock()
+        .expect("saturated_for: lock poisoned")
+}
+
+/// Snapshot of runtime saturation cache residency and cumulative activity.
+#[must_use]
+pub fn saturation_cache_stats() -> SaturationCacheStats {
+    saturation_cache().stats()
+}
+
 /// The saturated graph for `canon`'s structure, saturating `job`'s term if
 /// this process has not seen the structure before. The decline is memoized
 /// like a result.
@@ -898,14 +1092,15 @@ type CacheKey = (Vec<u8>, Option<(KernelKey, Vec<KernelKey>)>, SaturationKey);
 /// **Once per structure, however many ask at once.** Each key holds one slot,
 /// and the first caller to reach it saturates while the rest wait on it —
 /// so the units of one program, or two programs compiling at once, never
-/// saturate one structure twice.
+/// saturate one structure twice. Resident frozen graphs are bounded by both
+/// entry count and a byte budget (default 256 keys / 24 MiB, tunable via
+/// `PF_SATURATION_CAPACITY` and `PF_SATURATION_BYTES`); eviction releases only
+/// the cache reference while live callers keep their `Arc<Saturated>`.
 fn saturated_for(
     job: &Job<'_>,
     canon: &Canonical,
     optimizer: &mut Optimizer,
 ) -> Result<Obtained, Declined> {
-    static CACHE: OnceLock<Mutex<HashMap<CacheKey, Slot>>> = OnceLock::new();
-
     // Saturation is a deterministic function of the structure and the
     // *optimizer configuration* — and the second term was once missing, so
     // the claim that the first suffices became false the moment two
@@ -933,23 +1128,31 @@ fn saturated_for(
             .expect("the runtime tier's optimizer is cacheable: it sets no guide and no mask"),
     );
 
-    let slot: Slot = Arc::clone(
-        CACHE
-            .get_or_init(|| Mutex::new(HashMap::new()))
-            .lock()
-            .expect("saturated_for: lock poisoned")
-            .entry(key)
-            .or_default(),
-    );
+    let (slot, evicted) = {
+        let mut cache = saturation_cache();
+        cache.lookup(key.clone())
+    };
+    // Drop evicted frozen graphs outside the global lock.
+    drop(evicted);
+
     // Outside the map's lock, so distinct structures saturate concurrently;
     // inside the slot's, so one structure saturates once.
     let mut ran_here = false;
-    let saturated = slot
+    let result = slot
         .get_or_init(|| {
             ran_here = true;
             saturate(job, canon, optimizer).map(Arc::new)
         })
-        .clone()?;
+        .clone();
+    if ran_here {
+        let bytes = result.as_ref().map_or(0, |sat| sat.heap_bytes);
+        let evicted = {
+            let mut cache = saturation_cache();
+            cache.record_bytes(&key, &slot, bytes)
+        };
+        drop(evicted);
+    }
+    let saturated = result?;
     Ok(match ran_here {
         true => Obtained::fresh(saturated),
         false => Obtained::cached(saturated),
@@ -985,9 +1188,17 @@ fn saturate(
         .rule_set()
         .product_rule()
         .and_then(|rule| crate::egraph::traversal::derive(&mut egraph, root_class, rule));
+    let frozen = Frozen::new(egraph.into_graph().freeze(), root_class);
+    let heap_bytes = frozen.heap_bytes()
+        + walk
+            .as_ref()
+            .map_or(0, crate::egraph::traversal::Walk::heap_bytes)
+        + canon.buffers.len() * core::mem::size_of::<BufferDecl>()
+        + canon.uniforms.len() * core::mem::size_of::<UniformDecl>();
     Ok(Saturated {
         walk,
-        frozen: Frozen::new(egraph.into_graph().freeze(), root_class),
+        frozen,
+        heap_bytes,
         stats,
         buffers: canon.buffers.clone(),
         uniforms: canon.uniforms.clone(),
@@ -1031,6 +1242,80 @@ mod tests {
     use super::*;
     use pixelflow_ir::OpKind;
     use pixelflow_ir::arena::BufferDecl;
+
+    #[test]
+    fn saturation_cache_enforces_lru_count_and_byte_budget_while_keeping_latest() {
+        let shape = LatticeShape::new([64, 64]);
+        let opt = runtime_optimizer(shape);
+        let sat_key = opt.saturation_key().expect("runtime optimizer cacheable");
+        let make_key = |id: u8| (vec![id; 16], None, sat_key.clone());
+
+        let mut cache = SaturationCache::new(NonZeroUsize::new(3).unwrap(), 200);
+        let k1 = make_key(1);
+        let k2 = make_key(2);
+        let k3 = make_key(3);
+        let k4 = make_key(4);
+
+        let (s1, ev) = cache.lookup(k1.clone());
+        assert!(ev.is_empty());
+        assert!(cache.record_bytes(&k1, &s1, 60).is_empty());
+
+        let (s2, ev) = cache.lookup(k2.clone());
+        assert!(ev.is_empty());
+        assert!(cache.record_bytes(&k2, &s2, 60).is_empty());
+
+        // Touch k1 so k2 becomes the least recently used entry.
+        let (s1_hit, ev) = cache.lookup(k1.clone());
+        assert!(ev.is_empty());
+        assert!(Arc::ptr_eq(&s1, &s1_hit));
+
+        let (s3, ev) = cache.lookup(k3.clone());
+        assert!(ev.is_empty());
+        // Adding 100 bytes puts total (16*3 + 60 + 60 + 100 = 268) over 200: k2 must be evicted first.
+        let evicted = cache.record_bytes(&k3, &s3, 100);
+        assert_eq!(evicted.len(), 1);
+        assert!(Arc::ptr_eq(&evicted[0].slot, &s2));
+        assert!(cache.entries.contains_key(&k1));
+        assert!(cache.entries.contains_key(&k3));
+
+        // An oversized latest entry evicts all older entries but stays resident itself
+        // so multi-shape extraction within one compile still hits.
+        let (s4, _) = cache.lookup(k4.clone());
+        let evicted = cache.record_bytes(&k4, &s4, 500);
+        assert_eq!(evicted.len(), 2);
+        assert_eq!(cache.entries.len(), 1);
+        assert!(cache.entries.contains_key(&k4));
+        let stats = cache.stats();
+        assert_eq!(stats.resident, 1);
+        assert_eq!(stats.evictions, 3);
+        assert_eq!(stats.graph_bytes, 500);
+    }
+
+    #[test]
+    fn saturation_cache_count_limit_evicts_oldest_and_preserves_live_handles() {
+        let shape = LatticeShape::new([32, 32]);
+        let opt = runtime_optimizer(shape);
+        let sat_key = opt.saturation_key().expect("runtime optimizer cacheable");
+        let make_key = |id: u8| (vec![id; 8], None, sat_key.clone());
+
+        let mut cache = SaturationCache::new(NonZeroUsize::new(2).unwrap(), usize::MAX);
+        let (k1, k2, k3) = (make_key(1), make_key(2), make_key(3));
+        let (s1, ev) = cache.lookup(k1.clone());
+        assert!(ev.is_empty());
+        let (s2, ev) = cache.lookup(k2.clone());
+        assert!(ev.is_empty());
+        // Touch k1 so k2 is evicted when k3 arrives.
+        let (s1_again, _) = cache.lookup(k1.clone());
+        assert!(Arc::ptr_eq(&s1, &s1_again));
+
+        let (_s3, evicted) = cache.lookup(k3.clone());
+        assert_eq!(evicted.len(), 1);
+        assert!(Arc::ptr_eq(&evicted[0].slot, &s2));
+        // Caller's live Arc<OnceLock<...>> handle stays intact after eviction.
+        assert_eq!(Arc::strong_count(&s2), 2);
+        drop(evicted);
+        assert_eq!(Arc::strong_count(&s2), 1);
+    }
 
     #[test]
     fn repeated_bake_of_the_same_kernel_hits_the_cache() {
@@ -1348,7 +1633,12 @@ mod tests {
             arena
                 .dag()
                 .iter()
-                .map(|n| (*n, n.children().map(|c| arena.id_of(c)).collect::<Vec<_>>()))
+                .map(|n| {
+                    (
+                        n.get().clone(),
+                        n.children().map(|c| arena.id_of(c)).collect::<Vec<_>>(),
+                    )
+                })
                 .collect::<Vec<_>>()
         };
         let (one, one_root) = run(1);
@@ -1366,16 +1656,20 @@ mod tests {
     fn a_differentiated_reference_is_linked_before_insertion() {
         let differentiated = Kernel::x().mul(&Kernel::x()).add(&Kernel::constant(0.125));
         let beside = Kernel::y().mul(&Kernel::constant(2.75));
+        let beside_key = beside.term().key();
         let program = differentiated.by_ref().dx().add(&beside.by_ref());
         let walked = Program::of(program.term());
         assert_eq!(
             walked.units.keys().copied().collect::<Vec<_>>(),
-            vec![KernelStore::intern(&beside)],
+            vec![beside_key],
             "only the reference no Dwrt reaches is a unit"
         );
         assert_eq!(
-            refs_reachable(walked.outer.term()),
-            vec![KernelStore::intern(&beside)],
+            refs_reachable(walked.outer.term())
+                .into_iter()
+                .map(|r| r.key())
+                .collect::<Vec<_>>(),
+            vec![beside_key],
             "the differentiated one is linked into the term itself"
         );
     }
@@ -1403,7 +1697,7 @@ mod tests {
         );
 
         let mut around = ExprArena::new();
-        let unit = around.push_ref(KernelStore::intern(&open));
+        let unit = around.push_ref(pixelflow_ir::KernelStore::intern(&open));
         let x = around.push_var(0);
         let root = around.push_binary(OpKind::Add, unit, x);
         let _refused = optimize_runtime(around.term(root), LatticeShape::POINT);
@@ -1428,7 +1722,7 @@ mod tests {
         };
         reachable_ids(arena, root)
             .into_iter()
-            .any(|n| match (*n, &*n.kids()) {
+            .any(|n| match (n.get(), &*n.kids()) {
                 (ExprData::Reduce(_), &[body, ..]) => reaches(body),
                 _ => false,
             })
@@ -1464,7 +1758,7 @@ mod tests {
         let y = sequenced.push_var(1);
         let tuple = sequenced.push_nary(OpKind::Tuple, &[x, y]);
         let declines = Kernel::from_parts(sequenced, tuple);
-        let declined_key = KernelStore::intern(&declines);
+        let declined_key = declines.term().key();
         // X·0 + Y: folds to Y, which only an optimized unit can say.
         let folds = Kernel::x().mul(&Kernel::constant(0.0)).add(&Kernel::y());
         let program = declines.by_ref().add(&folds.by_ref());
@@ -1599,8 +1893,8 @@ mod congruence_gap_probe {
             if core::mem::replace(&mut seen[n], true) {
                 continue;
             }
-            let kind = match (*n, &*n.kids()) {
-                (ExprData::Op(k), &[_] | &[_, _] | &[_, _, _]) => Some(k),
+            let kind = match (n.get(), &*n.kids()) {
+                (ExprData::Op(k), &[_] | &[_, _] | &[_, _, _]) => Some(*k),
                 _ => None,
             };
             if let Some(k) = kind {
@@ -2506,7 +2800,7 @@ pub(crate) mod production_telemetry {
             if core::mem::replace(&mut seen[n], true) {
                 continue;
             }
-            let kind = match (*n, &*n.kids()) {
+            let kind = match (n.get(), &*n.kids()) {
                 (
                     ExprData::Var(_)
                     | ExprData::Const(_)
@@ -2514,7 +2808,7 @@ pub(crate) mod production_telemetry {
                     | ExprData::Uniform(_),
                     _,
                 ) => None,
-                (ExprData::Op(k), &[_] | &[_, _] | &[_, _, _]) => Some(k),
+                (ExprData::Op(k), &[_] | &[_, _] | &[_, _, _]) => Some(*k),
                 // A fold survives extraction now; the legalizer unrolls it
                 // afterwards, and this walk prices the node it is.
                 (ExprData::Reduce(_), _) => Some(OpKind::Reduce),
@@ -3085,7 +3379,7 @@ mod production_equivalence {
     /// across the view's deletion.
     fn node_text(arena: &ExprArena, n: Node<'_, ExprData>, nary_start: usize) -> String {
         let ids: Vec<ExprId> = n.children().map(|c| arena.id_of(c)).collect();
-        match (*n, ids.as_slice()) {
+        match (n.get(), ids.as_slice()) {
             (ExprData::Apply(k), [cx, cy]) => format!("Apply({k:?}, {cx:?}, {cy:?})"),
             (ExprData::Op(op), [a]) => format!("Unary({op:?}, {a:?})"),
             (ExprData::Op(op), [a, b]) => format!("Binary({op:?}, {a:?}, {b:?})"),
