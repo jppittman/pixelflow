@@ -68,7 +68,30 @@ pub use key::KernelKey;
 #[cfg(feature = "std")]
 pub mod store;
 #[cfg(feature = "std")]
-pub use store::KernelStore;
+pub use store::{KernelRef, KernelStore, StoreStats};
+
+/// Unconstructible placeholder for [`KernelRef`] in `no_std` builds: without
+/// `KernelStore` there is no way to mint a reference to an interned kernel.
+#[cfg(not(feature = "std"))]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct KernelRef {
+    _private: (),
+}
+
+#[cfg(not(feature = "std"))]
+impl KernelRef {
+    /// Unreachable under `no_std`: no `KernelRef` can be constructed without `std`.
+    #[must_use]
+    pub fn key(&self) -> KernelKey {
+        unreachable!("no_std cannot construct a KernelRef")
+    }
+
+    /// Unreachable under `no_std`: no `KernelRef` can be constructed without `std`.
+    #[must_use]
+    pub fn kernel(&self) -> &Kernel {
+        unreachable!("no_std cannot construct a KernelRef")
+    }
+}
 
 /// A generic arena-backed DAG whose consumers never see the arena: nodes
 /// are named by a borrowed [`dag::Node`] handle, never a raw index.

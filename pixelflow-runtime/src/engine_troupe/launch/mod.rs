@@ -4,7 +4,7 @@ use pixelflow_graphics::render::renderer::RendererHandle;
 type Completion = GreenSender<RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>>;
 type Renderer = (
     RendererHandle<PlatformPixel, WindowMeta, PlatformMemory>,
-    Option<ActorHandle<Infallible, Infallible, Infallible>>,
+    Option<ActorHandle<!, !, !>>,
 );
 
 #[cfg(not(target_os = "wasi"))]

@@ -91,7 +91,7 @@ impl From<Automatic> for Sampling {
 fn continuous(a: &ExprArena, r: ExprId) -> bool {
     let mut values = a.dag().side_table(false);
     for n in a.dag().iter() {
-        let value = match (*n, &*n.kids()) {
+        let value = match (n.get(), &*n.kids()) {
             (ExprData::Op(OpKind::If), &[_, l, r]) => values[l] && values[r],
             (ExprData::Const(pixelflow_ir::Lit::Mask(_)), _) => false,
             (ExprData::Reduce(header), _) => !header.fold().combine_op().is_bitwise_domain(),
@@ -178,7 +178,6 @@ impl<'a> Plan<'a> {
     ) -> Result<(Kernel, Decisions), pixelflow_search::runtime::OptimizationError> {
         use super::manifold::DiscreteParam;
         use alloc::collections::BTreeMap;
-        use pixelflow_ir::KernelStore;
         use pixelflow_search::runtime::tiles::{Bake, repeated};
         assert!(!extent.contains(&0), "empty drawable");
         if varying.is_empty() || !field.root().names_a_kernel() {
@@ -208,10 +207,9 @@ impl<'a> Plan<'a> {
             Sampling::Fixed(_) => BTreeMap::new(),
         };
         let mut planes = BTreeMap::new();
-        let chosen = repeated(field.term(), extent, |key, a, args| {
-            let local = KernelStore::resolve(key)
-                .expect("unresolved application")
-                .linked();
+        let chosen = repeated(field.term(), extent, |callee, a, args| {
+            let key = callee.key();
+            let local = callee.kernel().linked();
             if varying.iter().any(|u| local.uniforms().contains(&u.decl()))
                 || local
                     .buffers()
@@ -286,12 +284,7 @@ impl<'a> Plan<'a> {
             };
             let (param, _, _) = planes
                 .entry((key, grid, span.map(f32::to_bits)))
-                .or_insert_with(|| {
-                    let body = local
-                        .at(scaled(0, 1. / scale(0)), scaled(1, 1. / scale(1)))
-                        .linked();
-                    (DiscreteParam::new(grid), body, grid)
-                });
+                .or_insert_with(|| (DiscreteParam::new(grid), producer(&local, grid, span), grid));
             let half = Kernel::constant(0.5);
             let [x, y] = v.project_coordinates(
                 [
@@ -642,6 +635,31 @@ impl Plan<'_> {
     }
 }
 
+/// The kernel that fills a plane of `grid` samples spanning `span` units of
+/// `callee`'s own coordinates: the callee read at sample `(i, j)` of the
+/// plane, which is `callee` itself when the plane's density is one sample per
+/// unit.
+///
+/// One statement of the producer, read by the planner and by whatever
+/// compiles a producer ahead of time, so linked code and the code the cache
+/// asks for are the code of one kernel. Compiled at
+/// [`producer_shapes`](super::manifold::producer_shapes)`(grid)`.
+#[must_use]
+pub fn producer(callee: &Kernel, grid: [u32; 2], span: [f32; 2]) -> Kernel {
+    let axis = |i: usize| {
+        let c = [Kernel::x(), Kernel::y()][i].clone();
+        // The reciprocal of the plane's density, spelled as the planner
+        // always has, so the constant is the same bits it compiled before.
+        let factor = 1. / (grid[i] as f32 / span[i]);
+        if factor == 1. {
+            c
+        } else {
+            c.mul(&Kernel::constant(factor))
+        }
+    };
+    callee.linked().at(axis(0), axis(1)).linked()
+}
+
 fn carry(mut result: Kernel, source: &Kernel) -> Kernel {
     let linked = result.linked();
     for (id, data) in source.buffer_data() {
@@ -969,7 +987,7 @@ mod tests {
     fn baking_keeps_calls_outside_the_static_frontier() {
         let clock = Uniform::new(1.).kernel();
         let moving = Kernel::x().sin().at(&clock, Kernel::y());
-        let ExprData::Apply(key) = *moving.root() else {
+        let ExprData::Apply(key) = moving.root().get() else {
             panic!("expected an application")
         };
         let sky = expensive(Kernel::x().add(&Kernel::y()));
@@ -981,7 +999,7 @@ mod tests {
             frame
                 .root()
                 .descendants()
-                .any(|n| matches!(*n, ExprData::Apply(k) if k == key))
+                .any(|n| matches!(n.get(), ExprData::Apply(k) if k == key))
         );
     }
 

@@ -13,6 +13,10 @@ pub mod ui;
 #[path = "../vector/mod.rs"]
 pub mod vector;
 
+#[cfg(feature = "svg")]
+#[path = "../svg.rs"]
+pub mod svg;
+
 #[path = "../space.rs"]
 pub mod space;
 

@@ -30,6 +30,10 @@ trait Sample: Send + Sized {
 
 impl Sample for f32 {
     fn write(program: &Manifold, range: IndexRange, out: &mut [Self], pitch: usize) {
+        // SAFETY: restore the worker's mode before returning the loan. Both
+        // destinations run under the same denormal mode, so one manifold
+        // renders to the same values whichever word it lands in.
+        let _guard = unsafe { crate::FastMathGuard::new() };
         program.collapse_rows(range.into(), out, pitch);
     }
 }

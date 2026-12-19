@@ -22,10 +22,10 @@ fn outline(a: &ExprArena, root: ExprId) -> (ExprArena, ExprId) {
     for gather in a.dag().iter().filter(|n| n.kind() == OpKind::Gather) {
         let id = a.id_of(gather);
         let mut pending = vec![gather];
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = a.dag().side_table(false);
         let mut args = vec![];
         while let Some(i) = pending.pop() {
-            if !seen.insert(i) {
+            if std::mem::replace(&mut seen[i], true) {
                 continue;
             }
             if i.kind() == OpKind::Floor {
@@ -184,7 +184,7 @@ fn report(name: &str, k: &Kernel, (a, root): (&ExprArena, ExprId)) {
     let floors = a
         .dag()
         .iter()
-        .filter(|n| matches!((**n, n.child_count()), (ExprData::Op(OpKind::Floor), 1)))
+        .filter(|n| matches!((n.get(), n.child_count()), (ExprData::Op(OpKind::Floor), 1)))
         .count();
     let shape = pixelflow_ir::LatticeShape::new(FRAME);
     let live = pixelflow_search::runtime::optimize_runtime(a.term(root), shape).expect("live");

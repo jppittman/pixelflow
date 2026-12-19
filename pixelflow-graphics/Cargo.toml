@@ -28,6 +28,10 @@ pixelflow-compiler = { path = "../pixelflow-compiler" }
 # `kernel!` in `fonts/` expands into code that constructs IR values, so
 # this is a real dependency, not just a dev one.
 pixelflow-ir = { path = "../pixelflow-ir" }
+# SVG interpretation (`svg`): resolves CSS, `use`, shapes, arcs and
+# transforms into paths. No text: fonts would make a build depend on the
+# host's font set, so `<text>` is refused instead.
+usvg = { version = "0.51", default-features = false, optional = true }
 
 [target.'cfg(not(target_os = "wasi"))'.dependencies]
 # Optional FreeType for benchmarking comparisons
@@ -67,3 +71,5 @@ metal = ["pixelflow-core/metal", "pixelflow-codegen/metal"]
 default = []
 freetype = ["dep:freetype-rs"]
 serde = ["dep:serde", "bitflags/serde"]
+# Interpret SVG documents as coverage outlines and paints (`svg` module).
+svg = ["dep:usvg", "dep:pixelflow-codegen"]

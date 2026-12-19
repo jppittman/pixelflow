@@ -62,6 +62,10 @@ use crate::error::CompileError;
 use pixelflow_ir::LatticeShape;
 use pixelflow_ir::arena::{BufferDecl, UniformDecl};
 
+// Linked code exists only where native tiers do (`crate::aot`).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) mod linked;
+
 // Only callers of the same entry wait for compilation. A failed attempt
 // returns its error and leaves the slot available for a retry.
 struct Slot<T>(Mutex<Option<T>>);
@@ -119,6 +123,10 @@ struct Resident {
 
 struct Cache {
     entries: HashMap<CacheKey, Resident>,
+    /// Code linked into the binary at build time (`crate::aot::link`), by the key it is
+    /// the row entry of. Never evicted: it costs no memory the binary does
+    /// not already hold, and an entry admitted for its key starts with it.
+    linked: HashMap<CacheKey, Arc<CompiledKernel>>,
     capacity: NonZeroUsize,
     clock: u64,
     misses: usize,
@@ -129,6 +137,7 @@ impl Cache {
     fn new(capacity: NonZeroUsize) -> Self {
         Self {
             entries: HashMap::new(),
+            linked: HashMap::new(),
             capacity,
             clock: 0,
             misses: 0,
@@ -183,7 +192,7 @@ impl Cache {
         });
         let entry = Arc::new(CpuEntry {
             code_bytes: AtomicUsize::new(0),
-            rows: Slot(Mutex::new(None)),
+            rows: Slot(Mutex::new(self.linked.get(&key).cloned())),
             extracted: Slot(Mutex::new(None)),
             pixels: Slot(Mutex::new(None)),
         });
@@ -544,11 +553,41 @@ pub const DEFAULT_BAND_ROWS: u32 = 8;
 /// Applied bodies are keyed structurally. Their expanded key already
 /// contains the slot layout, including sharing across the call boundary.
 /// Explicit bare references retain their content identity.
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct CacheKey {
     expanded: Vec<u8>,
     shape: LatticeShape,
     as_written: Option<Vec<u8>>,
+}
+
+impl CacheKey {
+    /// A digest of the key, the same in every process that builds the same
+    /// kernel at the same shape: what a build records beside code it links,
+    /// so the process that links it can check the code is this kernel's.
+    fn digest(&self) -> u64 {
+        let mut bytes = Vec::with_capacity(
+            self.expanded.len() + self.as_written.as_ref().map_or(0, Vec::len) + 9,
+        );
+        bytes.extend_from_slice(&self.expanded);
+        for extent in self.shape.extent() {
+            bytes.extend_from_slice(&extent.to_le_bytes());
+        }
+        match &self.as_written {
+            Some(written) => {
+                bytes.push(1);
+                bytes.extend_from_slice(written);
+            }
+            None => bytes.push(0),
+        }
+        crate::fnv1a64(&bytes)
+    }
+}
+
+/// The digest of the compile cache's key for `kernel` at `shape`: what
+/// `crate::aot::link` checks linked code against.
+#[must_use]
+pub fn key_digest(kernel: &Kernel, shape: LatticeShape) -> u64 {
+    plan(kernel, shape).key.digest()
 }
 
 /// Cumulative admissions, including recompiled keys. Benchmarks use

@@ -185,7 +185,7 @@ went with the tiers that held them. A copy is a future divergence.
 
 ## Workspace Structure
 
-Cargo workspace with 15 member crates:
+Cargo workspace with 16 member crates:
 
 | Crate | Purpose |
 |-------|---------|
@@ -194,6 +194,7 @@ Cargo workspace with 15 member crates:
 | `pixelflow-ir` | Shared IR. `ExprArena` (sole IR), OpKind enum, the `Kernel` value/AST. |
 | `pixelflow-codegen` | Expression graphs to machine code: per-ISA emitters (x86-64 AVX2 and AVX-512, aarch64 NEON), the startup ISA decision (`isa`), register allocation, executable memory, the JIT compile cache (`jit_cache`, `CompiledKernel`). Runs the optimizer itself, so a compiled kernel is never obtained unoptimized. |
 | `pixelflow-graphics` | Font loading (TTF, SDF), colors (`Rgba8`, `Color`), the packed frame program, analytic 3-D scenes. |
+| `pixelflow-svg` | `include_svg!`: an SVG document as a kernel whose producers were compiled at build time and linked into the binary (`pixelflow_codegen::aot`). |
 | `pixelflow-ml` | Graphics ML experiments (harmonic attention, SH feature maps). Not part of the compiler cost model. |
 | `pixelflow-search` | E-graph optimization. Rewrite rules, saturation, static latency-prior extraction, rule provenance + hindsight labeling, the saturation Guide. |
 | `pixelflow-pipeline` | Measurement harness. JIT bench session, corpus generation (quarantine/split/mint), Guide-program research bins. |

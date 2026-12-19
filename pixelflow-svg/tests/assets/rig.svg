@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="80" height="40" viewBox="0 0 40 20">
+  <g id="body">
+    <rect x="4" y="3" width="10" height="6" fill="#3366cc"/>
+  </g>
+  <g id="wing" transform="translate(20 2)">
+    <use href="motifs.svg#feather" x="0" y="0"/>
+  </g>
+</svg>

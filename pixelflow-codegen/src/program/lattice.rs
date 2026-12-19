@@ -251,7 +251,7 @@ fn reachable_taken_binders(arena: &ExprArena, root: ExprId) -> [bool; Binder::CO
             continue;
         }
         let kids = n.kids();
-        match (*n, &*kids) {
+        match (n.get(), &*kids) {
             (ExprData::Ref(key), _) => panic!(
                 "collapse: {key:?} is a Ref reachable from root — a name, \
                  and substitute_vars_with copies it through without \
@@ -265,7 +265,7 @@ fn reachable_taken_binders(arena: &ExprArena, root: ExprId) -> [bool; Binder::CO
                  variable away; run lower_dwrt first ({PASS_ORDER})"
             ),
             (ExprData::Var(i), _) => {
-                if let Some(b) = Binder::from_var(i) {
+                if let Some(b) = Binder::from_var(*i) {
                     taken[b.slot() as usize] = true;
                 }
             }
@@ -415,7 +415,8 @@ mod tests {
 
         let v = pixelflow_ir::variance::table(arena.dag());
         let body = arena.at(body);
-        let (ExprData::Op(OpKind::Add), &[row_read, full_read]) = (*body, &*body.kids()) else {
+        let (ExprData::Op(OpKind::Add), &[row_read, full_read]) = (body.get(), &*body.kids())
+        else {
             panic!("the sum survives collapse");
         };
         assert_eq!(v[row_read], Variance::from_var(t.row.var()));
@@ -459,11 +460,10 @@ mod tests {
     #[test]
     #[should_panic(expected = "is a Ref reachable from root")]
     fn collapse_refuses_a_ref() {
-        let named = Kernel::x();
-        let key = named.term().key();
+        let referent = pixelflow_ir::KernelStore::intern(&Kernel::x());
 
         let mut arena = ExprArena::new();
-        let r = arena.push_ref(key);
+        let r = arena.push_ref(referent);
         let root = arena.push_binary(OpKind::Add, r, r);
         let _ = collapse(&mut arena, root, domain([2, 2]), 4);
     }
