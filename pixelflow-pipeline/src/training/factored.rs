@@ -594,7 +594,7 @@ pub fn arena_to_kernel_code(arena: &ExprArena, root: ExprId) -> String {
             Task::Emit { node, arity } => {
                 let start = result_stack.len().saturating_sub(arity);
                 let args: Vec<String> = result_stack.drain(start..).collect();
-                let emitted = match (*node, node.child_count()) {
+                let emitted = match (node.get(), node.child_count()) {
                     (ExprData::Placeholder(identity), _) => panic!(
                         "arena_to_kernel_code: fold index scope {identity} escaped without its binder"
                     ),
@@ -606,7 +606,7 @@ pub fn arena_to_kernel_code(arena: &ExprArena, root: ExprId) -> String {
                         "arena_to_kernel_code: variable index {} exceeds X/Y/Z/W range",
                         i
                     ),
-                    (ExprData::Const(Lit::Real(v)), _) => format_const_kc(v),
+                    (ExprData::Const(Lit::Real(v)), _) => format_const_kc(*v),
                     (ExprData::Const(Lit::Mask(m)), _) => panic!(
                         "arena_to_kernel_code: a mask literal ({m}) has no `kernel!` spelling"
                     ),
@@ -632,7 +632,7 @@ pub fn arena_to_kernel_code(arena: &ExprArena, root: ExprId) -> String {
                         "a bounded fold reached arena_to_kernel_code — kernel code has no \
                          syntax for a binder"
                     ),
-                    (ExprData::Op(op), 1..=3) => emit_op_kc(op, &args),
+                    (ExprData::Op(op), 1..=3) => emit_op_kc(*op, &args),
                     (ExprData::Op(op), _) => panic!(
                         "arena_to_kernel_code: Nary({}) not representable in kernel code syntax",
                         op.name()
@@ -843,7 +843,8 @@ mod tests {
 
             let reparsed_root = reparsed.at(reparsed_root);
             assert_eq!(reparsed_root.kind(), op, "{code:?}");
-            let children: Vec<ExprData> = reparsed_root.children().map(|c| *c).collect();
+            let children: Vec<ExprData> =
+                reparsed_root.children().map(|c| c.get().clone()).collect();
             let expected: Vec<ExprData> = axes.iter().map(|&i| ExprData::Var(i)).collect();
             assert_eq!(children, expected, "{code:?}");
         }

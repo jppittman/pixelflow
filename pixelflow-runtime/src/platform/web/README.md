@@ -19,6 +19,32 @@ for Wasm SIMD or `Lattice::new(extent).on(pixelflow_core::WebGpu)` for WebGPU.
    packages the runtime in `target.noindex/<example>-web`. Add your HTML and
    page module there.
 
+## Pull a real-valued field
+
+On a worker, `Lattice::index(n).on(WebGpu).bake(&field)` compares the
+direct field with legal factorizations at first-use prices. To reuse
+a parameterized product, keep the same lattice and program across pulls.
+
+```rust
+let p = DiscreteParam::new([n as u32, 1]);
+let zero = Kernel::constant(0.);
+let field = Kernel::sum_over(n as u32, |i| {
+    i.le(&Kernel::x()).select(p.nearest().at(i, &zero), &zero)
+});
+let grid = Lattice::index(n).on(WebGpu);
+let mut plan = grid.prepare_product(&field)?.expect("ordered product");
+let plane = plan.collapse(&[p.snapshot(samples)])?;
+```
+
+Here `n` is the number of samples and `samples` is an `Arc<Vec<f32>>`.
+The default SIMD lattice accepts the same expression and snapshots.
+Its collapse returns its table directly. On WebGPU
+the driver submits all stages together and reads back the last plane.
+A later pull can change the samples without changing an earlier result.
+Missing or duplicate inputs, invalid grids, shader errors and device
+limits are reported. Deploy the WASI module and runtime files from the
+same build. The driver imports for linking and submitting have changed.
+
 ## Present sounds
 
 Create windows and bind their possible sounds before launch. Send a sound
@@ -51,14 +77,10 @@ use the same queue. If several arrive before the next pull, the last wins.
 A full queue reports an error. A dropped static sender leaves its last presentation
 in place until it expires or the device closes.
 
-For dynamic windows, call `audio.reserve_windows(count)` before launch and
-send the returned `AppManagement::Audio(command)` through the `EngineHandle`
-returned by `register_transducer`, identical to native desktop applications.
-Send the request from `AudioManagement::create()` the same way and poll its
-reply on a later turn. Present through the granted lease. Send
-`AudioManagement::destroy(lease)` for ordered retirement. A full presentation
-queue stays full until the device drains it, even after a new grant.
-Dropping a lease also retires its contents.
+For audio sinks, send `DisplayMgmt::CreateSink { surface }` (with `width_px` = frames
+per block, `height_px` = channels, `scale` = sample rate) and submit blocks with
+`DisplayData::PresentAudio { sink }`, reusing the same `Surface` shape as display
+windows.
 
 ## Mount the page
 
@@ -90,7 +112,9 @@ With `browserInput` enabled, keyboard events are scoped to the mount and
 its descendants. Make the mount focusable with `tabindex="0"`. The driver
 forwards keys, canvas mouse buttons, motion, wheel and focus through `EngineEvent`.
 Tab stays with the browser unless the focused application reports that
-its current screen uses Tab. Shift+Tab always navigates backward. Escape
+its current screen uses Tab. Before registration, pass the transducer through
+`troupe.with_tab_navigation(app, |app| app.uses_tab())` to publish this
+decision after each successful step. Shift+Tab always navigates backward. Escape
 still reaches the application and releases the next Tab. Explain this
 shortcut next to the stage and reference it with `aria-describedby`.
 One primary touch acts as a left press. Release, cancellation and lost

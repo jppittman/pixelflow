@@ -28,6 +28,7 @@ pub struct MetalOps {
     // Mapping from NSWindow pointer to WindowId for event routing
     // Note: NSWindow is a wrapper around Id, so we cast Id to usize or wrap generic
     window_map: HashMap<usize, WindowId>,
+    sinks: HashMap<WindowId, super::audio::MacAudioSink>,
     observe_refresh: bool,
 }
 
@@ -60,6 +61,7 @@ impl MetalOps {
             observe_refresh: false,
             windows: HashMap::new(),
             window_map: HashMap::new(),
+            sinks: HashMap::new(),
         })
     }
 }
@@ -103,7 +105,17 @@ impl PlatformOps for MetalOps {
     }
 
     fn handle_data(&mut self, msg: DisplayData, out: &mut DriverOut) -> HandlerResult {
-        let DisplayData::Present { window } = msg;
+        let window = match msg {
+            DisplayData::Present { window } => window,
+            DisplayData::PresentAudio { sink } => {
+                if let Some(audio) = self.sinks.get_mut(&sink.id) {
+                    audio.submit(sink);
+                } else {
+                    log::warn!("MetalOps: PresentAudio for unknown sink {:?}", sink.id);
+                }
+                return Ok(());
+            }
+        };
         log::trace!("MetalOps: Presenting frame for window {:?}", window.id);
         let Some(win) = self.windows.get_mut(&window.id) else {
             // The window is gone; the frame was never shown, so it is free at once.
@@ -228,10 +240,18 @@ impl PlatformOps for MetalOps {
                     win.hide();
                     self.window_map.remove(&(win.window.0 as usize));
                 }
+                self.sinks.remove(&id);
             }
             // Answered by `PlatformActor` from its keeper; the ops hold no buffer.
-            DisplayMgmt::Audio(_) => unreachable!("audio management belongs to PlatformActor"),
             DisplayMgmt::RequestWindow => {}
+            DisplayMgmt::CreateSink { surface } => {
+                let audio = super::audio::MacAudioSink::open_blocks(surface)
+                    .map_err(|e| HandlerError::new(format!("CoreAudio: CreateSink failed: {e}")))?;
+                let actual = audio.surface();
+                self.sinks.insert(actual.id, audio);
+                out.event(DisplayEvent::SinkCreated { surface: actual });
+            }
+            DisplayMgmt::RequestSink => {}
         }
         Ok(())
     }

@@ -124,20 +124,20 @@ impl Window {
             }
             let kids = n.kids();
             if !v.depends_on_x() && !v.depends_on_y() {
-                let fixed = match (*n, &*kids) {
-                    (ExprData::Const(lit), _) => Fixed::Const(lit),
+                let fixed = match (n.get(), &*kids) {
+                    (ExprData::Const(lit), _) => Fixed::Const(*lit),
                     (ExprData::Uniform(u), _) => Fixed::Uniform(u.0 as usize),
-                    (ExprData::Op(op), &[i]) => Fixed::Unary(op, index(i)),
-                    (ExprData::Op(op), &[l, r]) => Fixed::Binary(op, index(l), index(r)),
+                    (ExprData::Op(op), &[i]) => Fixed::Unary(*op, index(i)),
+                    (ExprData::Op(op), &[l, r]) => Fixed::Binary(*op, index(l), index(r)),
                     (ExprData::Op(op), &[x, y, z]) => {
-                        Fixed::Ternary(op, index(x), index(y), index(z))
+                        Fixed::Ternary(*op, index(x), index(y), index(z))
                     }
                     _ => Fixed::Opaque,
                 };
                 w.fixed.push((index(n), fixed));
                 continue;
             }
-            let step = match (*n, &*kids) {
+            let step = match (n.get(), &*kids) {
                 (ExprData::Var(0), _) => Step::X,
                 (ExprData::Var(1), _) => Step::Y,
                 (ExprData::Op(OpKind::MulAdd), &[l, r, c]) => {
@@ -148,7 +148,7 @@ impl Window {
                 (
                     ExprData::Op(op @ (OpKind::Add | OpKind::Sub | OpKind::Mul | OpKind::Div)),
                     &[l, r],
-                ) => Step::Binary(op, index(l), index(r)),
+                ) => Step::Binary(*op, index(l), index(r)),
                 _ => return Self::default(),
             };
             w.moving.push((index(n), step));

@@ -42,6 +42,9 @@ impl PlatformOps for MockOps {
             DisplayData::Present { window } => {
                 self.push_log(&format!("Present {:?}", window.id));
             }
+            DisplayData::PresentAudio { sink } => {
+                self.push_log(&format!("PresentAudio {:?}", sink.id));
+            }
         }
         Ok(())
     }
@@ -152,7 +155,9 @@ fn platform_ops_emit_without_an_engine() {
             pixelflow_runtime::testing::frame(surface.physical.width, surface.physical.height)
         }
         fn handle_data(&mut self, msg: DisplayData, out: &mut DriverOut) -> HandlerResult {
-            let DisplayData::Present { window } = msg;
+            let DisplayData::Present { window } = msg else {
+                return Ok(());
+            };
             // The buffer, after its pixels reached the screen: handed back rather than sent.
             out.blitted(window);
             Ok(())
@@ -416,7 +421,9 @@ fn request_window_grants_spare_buffer_before_present_blits_in_same_pass() {
         }
 
         fn handle_data(&mut self, msg: DisplayData, out: &mut DriverOut) -> HandlerResult {
-            let DisplayData::Present { window } = msg;
+            let DisplayData::Present { window } = msg else {
+                return Ok(());
+            };
             // Before this synchronous blit even runs, poll the engine's inbox: Management
             // (`RequestWindow`) must already have been drained and granted the spare buffer.
             let mut sched = self.engine_sched_probe.lock().unwrap();
@@ -548,60 +555,4 @@ fn request_window_grants_spare_buffer_before_present_blits_in_same_pass() {
             .expect("blitted buf1 must be recycled and immediately grantable")
     };
     assert_eq!(recycled.frame.data.as_ptr(), buf1_ptr);
-}
-
-#[test]
-fn audio_window_reuse_discards_retired_presentations_even_on_a_full_lane() {
-    use pixelflow_core::Kernel;
-    use pixelflow_runtime::audio::{AudioManagement, AudioScene, WindowError};
-    let (engine_handle, _sched) = create_engine_actor(None);
-    let ops = MockOps::new();
-    let log = ops.log.clone();
-    let mut actor = PlatformActor::new(ops, engine_handle);
-    let mut manage = |cmd| actor.handle_management(DisplayMgmt::Audio(cmd)).unwrap();
-    let grant = |manage: &mut dyn FnMut(AudioManagement)| {
-        let (request, mut reply) = AudioManagement::create();
-        manage(request);
-        reply.try_recv().unwrap()
-    };
-    assert!(matches!(grant(&mut manage), Err(WindowError::Offline)));
-    let mut scene = AudioScene::default();
-    let ramp = scene.bind(Kernel::x().periodic_x(0.5), ..);
-    manage(scene.reserve_windows(1.try_into().unwrap()));
-    let mut device = scene.prepare(8.try_into().unwrap());
-    let a = grant(&mut manage).unwrap();
-    assert!(matches!(grant(&mut manage), Err(WindowError::Exhausted)));
-    a.present(ramp).unwrap();
-    let mut output = [0.; 3];
-    device.render(&mut output);
-    assert_eq!(output, [0., 0.125, 0.25]);
-    use actor_scheduler::{mealy::PortTarget, spsc::TrySendError};
-    loop {
-        match a.try_deliver(ramp) {
-            Ok(()) => continue,
-            Err(TrySendError::Full(_)) => break,
-            Err(TrySendError::Disconnected(_)) => panic!("live device disconnected"),
-        }
-    }
-    manage(AudioManagement::destroy(a));
-    let b = grant(&mut manage).unwrap();
-    device.render(&mut output);
-    assert_eq!(output, [0.; 3]);
-    b.present(ramp).unwrap();
-    device.render(&mut output);
-    assert_eq!(output, [0., 0.125, 0.25]);
-    drop(b);
-    let c = grant(&mut manage).unwrap();
-    device.render(&mut output);
-    assert_eq!(output, [0.; 3]);
-    c.present(ramp).unwrap();
-    manage(AudioManagement::destroy(c));
-    let d = grant(&mut manage).unwrap();
-    d.present(ramp).unwrap();
-    device.render(&mut output);
-    assert_eq!(output, [0., 0.125, 0.25]);
-    assert!(
-        log.lock().unwrap().is_empty(),
-        "OS display backend received an audio message"
-    );
 }

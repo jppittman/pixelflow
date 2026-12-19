@@ -416,8 +416,6 @@ pub enum AppManagement {
     /// **Receiver** (Engine): Relays the request to the driver. Driver will create the window,
     /// assign an ID, and respond with WindowCreated event containing the assigned ID.
     CreateWindow(WindowDescriptor),
-    /// Transfer a window lease request to the platform driver.
-    Audio(crate::audio::AudioManagement),
     SetTitle(String),
     ResizeRequest(u32, u32),
     /// Put text in a selection, for other applications to paste.
@@ -438,7 +436,6 @@ pub enum AppManagement {
 impl std::fmt::Debug for AppManagement {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            AppManagement::Audio(command) => command.fmt(f),
             AppManagement::Configure(config) => f.debug_tuple("Configure").field(config).finish(),
             AppManagement::RegisterMachine(_) => f.write_str("RegisterMachine"),
             AppManagement::RegisterApp(_) => f.debug_tuple("RegisterApp").field(&"<app>").finish(),

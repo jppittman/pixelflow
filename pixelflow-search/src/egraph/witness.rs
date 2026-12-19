@@ -372,10 +372,10 @@ pub fn induce(
             continue;
         }
         let class_of = |c: Node<'_, ExprData>| memo[c].expect("post-order maps children first");
-        let node = match *n.get() {
-            ExprData::Var(i) => ENode::Var(i),
-            ExprData::Const(v) => ENode::Const(v),
-            ExprData::Param(i) => ENode::Param(i),
+        let node = match n.get() {
+            ExprData::Var(i) => ENode::Var(*i),
+            ExprData::Const(v) => ENode::Const(*v),
+            ExprData::Param(i) => ENode::Param(*i),
             ExprData::Buffer(b) => ENode::Buffer(
                 *term.env().buffers.get(usize::from(b.0)).unwrap_or_else(|| {
                     panic!("induce: Buffer({}) is not declared by its term", b.0)
@@ -393,6 +393,7 @@ pub fn induce(
                 panic!("induce: fold index scope {identity} escaped without its binder")
             }
             ExprData::Op(kind) => {
+                let kind = *kind;
                 if !vocab.admits(kind) {
                     return Err(TermMiss {
                         node: format!("{kind:?} (not in vocabulary)"),

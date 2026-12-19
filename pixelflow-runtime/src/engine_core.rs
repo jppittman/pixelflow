@@ -179,6 +179,15 @@ impl EngineCore {
                     scale,
                 }));
             }
+            DisplayEvent::SinkCreated { surface } => {
+                log::debug!(
+                    "SinkCreated: id={}, frames={}, channels={}, rate={}",
+                    surface.id.0,
+                    surface.physical.width,
+                    surface.physical.height,
+                    surface.scale
+                );
+            }
         }
     }
 }
@@ -292,7 +301,6 @@ impl EngineCore {
                     cursor: icon,
                 });
             }
-            AppManagement::Audio(command) => out.driver_mgmt = Some(DisplayMgmt::Audio(command)),
             AppManagement::CreateWindow(descriptor) => {
                 // Engine assigns the window ID (for now, just use PRIMARY for single window)
                 let id = WindowId::PRIMARY;

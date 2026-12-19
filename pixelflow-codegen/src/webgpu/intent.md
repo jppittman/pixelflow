@@ -11,6 +11,7 @@
 
 ## Contract
 - `Program::compile` and `Program::pixels` compute `f32` and `u32` planes over the lattice; `Program::rgba` renders directly to `Surface`.
+- `Staged` keeps captured tables bound. `Batch` borrows snapshots and earlier outputs through a single submission. Only the last plane crosses back to WASI.
 - Report compilation and device execution failures to the caller.
 
 ## Enforced by

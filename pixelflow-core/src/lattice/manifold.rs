@@ -40,6 +40,7 @@
 extern crate std;
 
 mod cache;
+pub use cache::producer_shapes;
 pub mod image;
 mod record;
 mod term;
@@ -78,6 +79,12 @@ impl DiscreteParam {
             extent,
         }
     }
+    /// The declared sampling grid, independent of its current snapshot.
+    #[must_use]
+    pub fn extent(self) -> [u32; 2] {
+        self.extent
+    }
+
     /// The binding identity and extent, independent of storage or device.
     #[must_use]
     pub fn declaration(self) -> BufferDecl {
@@ -137,6 +144,12 @@ pub struct DiscreteArgument {
 }
 
 impl DiscreteArgument {
+    /// Borrow this snapshot together with its full binding identity.
+    #[must_use]
+    pub fn binding(&self) -> (BufferDecl, &[f32]) {
+        (self.param.declaration(), &self.samples)
+    }
+
     pub(super) fn into_table(self) -> super::DiscreteManifold {
         let [width, height] = self.param.extent;
         let data = Arc::into_inner(self.samples).expect("root retained by another stage");

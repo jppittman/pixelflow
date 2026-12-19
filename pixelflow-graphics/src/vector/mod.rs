@@ -5,5 +5,5 @@
 pub mod loop_blinn;
 mod monotone;
 pub mod outline;
-pub use loop_blinn::{PathPrograms, PathRows, Support, coverage_at};
+pub use loop_blinn::{FillRule, PathPrograms, PathRows, Support, coverage_at};
 pub use outline::{Affine, Contour, ContourError, Outline, Point, Segment};

@@ -9,7 +9,7 @@ Values are names, registers are resources, `encode` makes no choice; a lane is
 ## Owns
 - The backend: `IsaBackend` (instructions, `RegisterFile`, constant pool,
   `Lane`), impls `Avx2`, `Avx512`, `Neon`, and the `Select<Native<B>>`, `LinearScan`,
-  `Assemble` chain `native` runs on the host's tier.
+  `Assemble` chain `machine` runs on the tier it is given.
 - Native selection: what a shared `LaneOp` becomes on a tier, every opcode and encoding
   field, as `Inst<Stage>` enums; the vector width (`RegisterFile::vector_bytes`,
   read out as `jit_vector_bytes()` through `vector_bytes(isa)`).
@@ -26,12 +26,12 @@ Values are names, registers are resources, `encode` makes no choice; a lane is
   `k0`) is the word, not an operand.
 - `select.rs` names no register or opcode; `asm.rs` imports nothing from the crate.
 - No vector crosses the ABI, `fn(ctx, out, pitch)`; the lane count leaves only
-  as the `u32` `native` hands the front. No `dyn`, no `Box`: `native` picks the
+  as the `u32` `machine` hands the front. No `dyn`, no `Box`: `machine` picks the
   tier once. Nothing reads `EmitTraffic`. No host-bound code outside `executable.rs`.
 
 ## Contract
 `mod.rs` exports `compile`, `CompiledKernel` (`as_bytes`, `call`), `EmitTraffic`,
-`ScopeTraffic`, `Trips`, `CompileResult`; `pub(crate)` `native`, `vector_bytes`. Inside:
+`ScopeTraffic`, `Trips`, `CompileResult`; `StaticKernel` (linked text, made the compile of a kernel by `aot::link`), `Page`; `pub(crate)` `machine`, `Machine`, `vector_bytes`. Inside:
 `IsaBackend`, `Function`, `Stage` (`Selected`, `Bound`), `Class` (sealed: `Vector`,
 `Pointer`, `Integer`, `Opmask`, `Flags`), `Value`, `LaneOp`, `Assemble`. Encoders:
 `x86_64.rs` (shared), `avx2.rs`, `avx512.rs`, `aarch64.rs`; `regalloc/` has its own intent.
@@ -48,7 +48,7 @@ Values are names, registers are resources, `encode` makes no choice; a lane is
 
 ## Behind
 - The lattice's rows, batches and lanes are loops `program/lattice.rs`'s
-  `Traversal` describes and `Lower` writes, `native` handing the front
+  `Traversal` describes and `Lower` writes, `machine` handing the front
   `lanes_of::<B>()`: the CPU schedule is upstream of its backend (kernels-evaluate-kernels §3).
 - A branch displacement past its field panics (`DispField::write`,
   `patch_rel32`) rather than returning `Err`; no plan names it.

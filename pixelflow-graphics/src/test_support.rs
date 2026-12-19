@@ -39,16 +39,16 @@ pub(crate) fn program_digest(arena: &ExprArena, root: ExprId) -> u64 {
         position[node] = u32::try_from(i).expect("an arena position fits u32");
     }
     for node in dag.iter() {
-        let (variant, op, payload): (u8, Option<OpKind>, u128) = match *node {
-            ExprData::Placeholder(identity) => (9, None, u128::from(identity)),
-            ExprData::Var(i) => (0, None, u128::from(i)),
+        let (variant, op, payload): (u8, Option<OpKind>, u128) = match node.get() {
+            ExprData::Placeholder(identity) => (9, None, u128::from(*identity)),
+            ExprData::Var(i) => (0, None, u128::from(*i)),
             ExprData::Const(v) => (1, None, u128::from(v.bits())),
-            ExprData::Param(i) => (2, None, u128::from(i)),
+            ExprData::Param(i) => (2, None, u128::from(*i)),
             ExprData::Buffer(b) => (3, None, u128::from(b.0)),
             ExprData::Uniform(u) => (4, None, u128::from(u.0)),
-            ExprData::Ref(key) => (5, None, u128::from(key.bits())),
-            ExprData::Apply(key) => (9, None, u128::from(key.bits())),
-            ExprData::Op(op) => (6, Some(op), 0),
+            ExprData::Ref(referent) => (5, None, u128::from(referent.key().bits())),
+            ExprData::Apply(referent) => (9, None, u128::from(referent.key().bits())),
+            ExprData::Op(op) => (6, Some(*op), 0),
             ExprData::Reduce(header) => (7, None, header.to_bits()),
         };
         feed(&[variant]);
