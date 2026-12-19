@@ -715,6 +715,16 @@ impl EGraph {
         self.graph.nodes(id)
     }
 
+    /// Whether class `id` may hold a node of `kind`: `false` means it holds
+    /// none. Reads the kind mask rule matching already keeps per class (a
+    /// superset of its members' kinds), so a pattern probing a child class
+    /// for one operation rejects it without walking its members.
+    #[must_use]
+    pub fn may_hold(&self, id: EClassId, kind: OpKind) -> bool {
+        let root = self.graph.columns.root(self.find(id));
+        self.saturation.kind_mask[root].contains(kind)
+    }
+
     /// The stable `ENodeId` tags of the class's nodes, yielded in step with
     /// [`Self::nodes`]: the k-th tag names the k-th node. A tag is the node's
     /// id in this graph: the k-th tag is the id of the k-th node.
