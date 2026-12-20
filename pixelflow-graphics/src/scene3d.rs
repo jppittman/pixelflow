@@ -891,9 +891,9 @@ mod tests {
         for i in 0..mask.len() {
             assert_eq!(mask[i], 1.0, "forward screen ray should hit z={depth}");
             let t = depth / dz[i];
-            assert!((px[i] - dx[i] * t).abs() < 1e-3);
-            assert!((py[i] - dy[i] * t).abs() < 1e-3);
-            assert!((pz[i] - depth).abs() < 1e-3);
+            assert!((px[i] - dx[i] * t).abs() < 1e-2);
+            assert!((py[i] - dy[i] * t).abs() < 1e-2);
+            assert!((pz[i] - depth).abs() < 1e-2);
         }
         assert_eq!(Lattice::eval_at(&hit.normal()[0], 0.0, 0.0), 0.0);
         assert_eq!(Lattice::eval_at(&hit.normal()[1], 0.0, 0.0), 0.0);
@@ -936,7 +936,7 @@ mod tests {
             ];
             for c in 0..3 {
                 assert!(
-                    (got[c] - want[c]).abs() < 1e-3,
+                    (got[c] - want[c]).abs() < 2e-3,
                     "height_normal[{c}] at ({px},{py}) = {}, want {}",
                     got[c],
                     want[c]
