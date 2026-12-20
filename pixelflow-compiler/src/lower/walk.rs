@@ -5,7 +5,7 @@ use super::{FoldBound, Site};
 use crate::ast::{
     BinaryOp, BlockExpr, Callable, CastExpr, Expr, FieldExpr, FnItem, FoldExpr, LibraryMethod,
     Method, MethodCallExpr, Name, ProjectExpr, Projection, RecordExpr, RecordId, Reduction, Role,
-    Scopes, Stmt, UnaryOp, same_name,
+    Scopes, Stmt, UnaryOp, WithCoords, WithExpr, same_name,
 };
 use crate::sema::{
     AnalyzedKernel, ConstValue, Count, Parameter, RangeScope, Scalar, folds_nested_too_deep,
@@ -175,6 +175,7 @@ pub(crate) fn lower_with<S: Site>(
         },
         site,
         open_folds: 0,
+        coords: None,
     };
     lowering.value(entry.body)
 }
@@ -205,6 +206,11 @@ struct Lowering<'a, S: Site> {
     /// How many folds' bodies are being built, across inlined helpers too:
     /// the depth that picks the next one's placeholder.
     open_folds: usize,
+    /// Lexical ambient coordinates bound by an enclosing `with` expression.
+    /// `None` resolves `X`/`Y` via `site.coordinate(axis)`. Lives on `Lowering`
+    /// rather than `Frame` so calling another `pub fn` entry inside `with`
+    /// inherits the active coordinates.
+    coords: Option<[S::Term; 2]>,
 }
 
 impl<S: Site> Lowering<'_, S> {
@@ -321,6 +327,8 @@ impl<S: Site> Lowering<'_, S> {
             Expr::Paren(inner) => self.value(inner),
 
             Expr::Block(block) => self.lower_block(block),
+
+            Expr::With(with_expr) => self.lower_with_expr(with_expr),
         }
     }
 
@@ -585,12 +593,38 @@ impl<S: Site> Lowering<'_, S> {
             .coordinate()
             .unwrap_or_else(|| unreachable!("sema refuses the unknown name `{name}`"));
         match self.frame.role {
-            Role::Entry => Ok(Value::Term(self.site.coordinate(axis))),
+            Role::Entry => Ok(Value::Term(match &self.coords {
+                Some([x, y]) => match axis {
+                    Axis::X => x.clone(),
+                    Axis::Y => y.clone(),
+                },
+                None => self.site.coordinate(axis),
+            })),
             Role::Helper => Err(syn::Error::new(
                 ident.span(),
                 format!("`{name}` in a helper: a helper takes its coordinates as arguments"),
             )),
         }
+    }
+
+    /// `with (u, v) { body }` or `with p { body }`: lower coordinates in the
+    /// outer scope, bind them as ambient `(X, Y)` for `body`, and always
+    /// restore the outer coordinates on exit (including on `Err`).
+    fn lower_with_expr(&mut self, with_expr: &WithExpr) -> syn::Result<Value<S::Term>> {
+        let pair = match &with_expr.coords {
+            WithCoords::Pair(u, v) => [self.lower(u)?, self.lower(v)?],
+            WithCoords::Record(expr) => {
+                let Value::Record(_, fields) = self.value(expr)? else {
+                    unreachable!("sema requires a 2-field record in `with`");
+                };
+                assert_eq!(fields.len(), 2, "sema requires a 2-field record in `with`");
+                [fields[0].clone(), fields[1].clone()]
+            }
+        };
+        let outer_coords = self.coords.replace(pair);
+        let value = self.lower_block(&with_expr.body);
+        self.coords = outer_coords;
+        value
     }
 
     /// A block's `let`s live in a scope of their own, which ends with it.

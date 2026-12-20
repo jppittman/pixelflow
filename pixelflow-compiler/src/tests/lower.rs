@@ -46,3 +46,41 @@ fn a_helper_fold_nests_inside_the_callers_and_is_refused_past_collapse_capacity(
     let err = err.to_string();
     assert!(err.contains("collapse reserves 3"), "got: {err}");
 }
+
+/// `with` lowers directly to term substitution at coordinate resolution (zero
+/// new IR nodes): outer `let`s stay bound to the outer coordinates, inner `X`/`Y`
+/// resolve to the `with` coordinates, and coordinates restore after the block.
+#[test]
+fn with_lowers_lexically_and_restores_outer_coordinates() {
+    let lower_closure = |input| {
+        let analyzed = crate::sema::analyze(parse(input).expect("parses")).expect("analyzes");
+        let crate::ast::KernelDef::Closure(entry) = &analyzed.def else {
+            panic!("expected closure");
+        };
+        Expansion::lower(entry.callable(), &analyzed).expect("lowers")
+    };
+
+    let with_form = lower_closure(quote! {
+        || {
+            let orig = X;
+            let inner = with (X + 1.0, Y) { orig + X };
+            inner + X
+        }
+    });
+    let direct_form = lower_closure(quote! {
+        || {
+            let orig = X;
+            let inner = orig + (X + 1.0);
+            inner + X
+        }
+    });
+    assert_eq!(
+        with_form.arena.term(with_form.root.term()).canonical().key,
+        direct_form
+            .arena
+            .term(direct_form.root.term())
+            .canonical()
+            .key,
+        "`with` must lower to the exact same IR term as lexical substitution"
+    );
+}

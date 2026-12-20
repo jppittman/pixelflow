@@ -1276,3 +1276,146 @@ fn entry_calls_obey_the_call_graph_and_rectangular_bounds() {
         assert!(message.contains(expected), "{message}");
     }
 }
+
+#[test]
+fn with_accepts_f32_pair_and_two_field_record_and_returns_body_type() {
+    accepted(quote! { || with (X - 1.0, Y + 2.0) { X * X + Y } });
+    accepted(quote! {
+        pub struct Point2 { pub x: f32, pub y: f32 }
+        pub fn from_record(p: Point2) -> f32 { with p { X + Y } }
+        pub fn from_literal() -> f32 { with (Point2 { x: X, y: Y }) { X - Y } }
+        pub fn returns_record() -> Point2 { with (X + 1.0, Y) { Point2 { x: X, y: Y } } }
+        pub fn returns_bool() -> bool { with (X, Y) { X < Y } }
+    });
+}
+
+#[test]
+fn with_refuses_wrong_coordinate_types_and_non_two_field_records() {
+    for (tokens, expected) in [
+        (quote! { || with (X < Y, Y) { X } }, "expected `f32`"),
+        (quote! { || with (X, Y < 0.0) { X } }, "expected `f32`"),
+        (quote! { || with (X) { X } }, "2-field record, found `f32`"),
+        (
+            quote! { || with (X < Y) { X } },
+            "2-field record, found `bool`",
+        ),
+        (
+            quote! {
+                struct One { x: f32 }
+                pub fn f(p: One) -> f32 { with p { X } }
+            },
+            "`One` has 1 field",
+        ),
+        (
+            quote! {
+                struct Three { x: f32, y: f32, z: f32 }
+                pub fn f(p: Three) -> f32 { with p { X } }
+            },
+            "`Three` has 3 fields",
+        ),
+        (
+            quote! {
+                struct Empty {}
+                pub fn f(p: Empty) -> f32 { with p { X } }
+            },
+            "`Empty` has 0 fields",
+        ),
+        (quote! { || with (X, Y) { X; } }, "no final expression"),
+        (
+            quote! {
+                const C: f32 = with (1.0, 2.0) { X };
+                pub fn f() -> f32 { C }
+            },
+            "const",
+        ),
+    ] {
+        let message = refusal(tokens);
+        assert!(
+            message.contains(expected),
+            "expected `{expected}`, got: {message}"
+        );
+    }
+}
+
+#[test]
+fn with_in_a_helper_is_refused() {
+    let message = refusal(quote! {
+        fn helper(u: f32, v: f32) -> f32 { with (u, v) { X + Y } }
+        pub fn f() -> f32 { helper(X, Y) }
+    });
+    assert!(message.contains("`with` in a helper"), "got: {message}");
+}
+
+#[test]
+fn with_threads_kernel_linearity_and_recursion_checks() {
+    for (tokens, expected) in [
+        // Kernel moved in coords cannot be used in body.
+        (
+            quote! {
+                fn use_k(k: impl Fn(f32, f32) -> f32) -> f32 { k(1.0, 2.0) }
+                pub fn f(k: impl Fn(f32, f32) -> f32) -> f32 {
+                    with (use_k(k), Y) { k(X, Y) }
+                }
+            },
+            "E0382",
+        ),
+        // Kernel moved in body cannot be used after `with`.
+        (
+            quote! {
+                fn use_k(k: impl Fn(f32, f32) -> f32) -> f32 { k(1.0, 2.0) }
+                pub fn f(k: impl Fn(f32, f32) -> f32) -> f32 {
+                    let a = with (X, Y) { use_k(k) };
+                    a + k(X, Y)
+                }
+            },
+            "E0382",
+        ),
+        // Kernel moved inside `with` inside a fold is refused (E0507).
+        (
+            quote! {
+                fn use_k(k: impl Fn(f32, f32) -> f32) -> f32 { k(1.0, 2.0) }
+                pub fn f(k: impl Fn(f32, f32) -> f32) -> f32 {
+                    (0..2).map(|i| with (X + i as f32, Y) { use_k(k) }).sum()
+                }
+            },
+            "E0507",
+        ),
+        // Kernel cannot be returned from `with` or passed as its coords.
+        (
+            quote! {
+                pub fn f(k: impl Fn(f32, f32) -> f32) -> f32 {
+                    let a = with (X, Y) { k };
+                    a
+                }
+            },
+            "a kernel where a value is expected",
+        ),
+        (
+            quote! {
+                pub fn f(k: impl Fn(f32, f32) -> f32) -> f32 { with k { X } }
+            },
+            "a kernel where a value is expected",
+        ),
+        // Recursion inside `with` coords or body is caught by call-graph check.
+        (
+            quote! {
+                pub fn a() -> f32 { with (b(), Y) { X } }
+                pub fn b() -> f32 { a() }
+            },
+            "recursion",
+        ),
+        (
+            quote! {
+                pub fn a() -> f32 { with (X, Y) { b() } }
+                pub fn b() -> f32 { a() }
+            },
+            "recursion",
+        ),
+    ] {
+        let message = refusal(tokens);
+        assert!(
+            message.contains(expected),
+            "expected `{expected}`, got: {message}"
+        );
+    }
+}

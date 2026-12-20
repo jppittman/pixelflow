@@ -4,6 +4,7 @@
 
 use super::block::{convert_block, plain_name};
 use super::expr::{Nesting, convert_expr};
+use super::with::{is_sentinel, preprocess, refuse_item_with, sentinel_span};
 use crate::ast::{
     ClosureEntry, ConstItem, Expr, FnItem, FunctionType, KernelDef, PLAN, Param, RecordField,
     RecordItem,
@@ -20,6 +21,7 @@ use syn::{Pat, Token, Type};
 /// A spanned `syn::Error` for syntax the language has no meaning for (the
 /// module doc lists them).
 pub(crate) fn parse(input: TokenStream) -> syn::Result<KernelDef> {
+    let input = preprocess(input)?;
     syn::parse2(input)
 }
 
@@ -85,6 +87,9 @@ fn parse_items(input: ParseStream) -> syn::Result<KernelDef> {
             syn::Item::Struct(item) => records.push(convert_record(item)?),
             syn::Item::Const(item) => consts.push(convert_const(item)?),
             syn::Item::Fn(item) => fns.push(convert_fn(item)?),
+            syn::Item::Macro(item_macro) if is_sentinel(&item_macro.mac) => {
+                return Err(refuse_item_with(sentinel_span(&item_macro.mac)));
+            }
             other => return Err(refuse_item(&other)),
         }
     }
