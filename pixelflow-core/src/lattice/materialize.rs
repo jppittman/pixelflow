@@ -187,11 +187,33 @@ impl<'a> Plan<'a> {
             .root()
             .descendants()
             .any(|n| matches!(*n, ExprData::Apply(_)) && n.free_index().is_some())
-            || field
-                .linked()
-                .root()
-                .descendants()
-                .any(|n| matches!(*n, ExprData::Op(OpKind::Dwrt | OpKind::RawGather)))
+        {
+            return Ok((field.clone(), Decisions::default()));
+        }
+        // Lower open `Dwrt` nodes (outside `Apply` boundaries) before planning
+        // caches so sibling symbolic derivatives (`DX`/`DY`, `aa`, `curl`) do
+        // not disable `include_svg!` / `Kernel::by_ref` caching for the scene.
+        let lowered_owner;
+        let field = if field
+            .root()
+            .descendants()
+            .any(|n| matches!(*n, ExprData::Op(OpKind::Dwrt)))
+        {
+            let mut arena = ExprArena::new();
+            let r = arena.splice_term(field.term());
+            let Ok(new_root) = pixelflow_ir::passes::lower_dwrt(&mut arena, r) else {
+                return Ok((field.clone(), Decisions::default()));
+            };
+            lowered_owner = carry(Kernel::from_parts(arena, new_root), field);
+            &lowered_owner
+        } else {
+            field
+        };
+        if field
+            .linked()
+            .root()
+            .descendants()
+            .any(|n| matches!(*n, ExprData::Op(OpKind::Dwrt | OpKind::RawGather)))
         {
             return Ok((field.clone(), Decisions::default()));
         }
@@ -862,6 +884,15 @@ mod tests {
         assert_eq!(count(&guarded(&u.mul(&motion.kernel()))), 0);
         assert_eq!(count(&guarded(&u.add(&y))), 0);
         assert_eq!(count(&guarded(&u).add(&motion.kernel()).at(&y, &x)), 1);
+
+        // Sibling symbolic derivatives (`DX`/`DY`) lower before extraction and
+        // must not disable caching of unrelated bounded applications.
+        let with_sibling_dwrt = guarded(&u).add(&x.sin().dx());
+        assert_eq!(count(&with_sibling_dwrt), 1);
+
+        // A derivative wrapping an application cannot replace that application
+        // with a discrete table lookup, so it falls back cleanly.
+        assert_eq!(count(&guarded(&u).dx()), 0);
     }
 
     #[test]
