@@ -1,6 +1,6 @@
 //! The call graph over the block's `fn`s, which is a DAG.
 
-use crate::ast::{BlockExpr, Expr, FnItem, Name, Stmt};
+use crate::ast::{BlockExpr, Expr, FnItem, Name, Stmt, WithCoords};
 use proc_macro2::Span;
 use std::collections::HashMap;
 
@@ -109,6 +109,16 @@ fn collect_calls(expr: &Expr, fns: &[Name], out: &mut Vec<(Name, Span)>) {
         }
         Expr::Field(field) => collect_calls(&field.base, fns, out),
         Expr::Block(block) => collect_block_calls(block, fns, out),
+        Expr::With(with_expr) => {
+            match &with_expr.coords {
+                WithCoords::Pair(u, v) => {
+                    collect_calls(u, fns, out);
+                    collect_calls(v, fns, out);
+                }
+                WithCoords::Record(record) => collect_calls(record, fns, out),
+            }
+            collect_block_calls(&with_expr.body, fns, out);
+        }
         Expr::Paren(inner) => collect_calls(inner, fns, out),
     }
 }

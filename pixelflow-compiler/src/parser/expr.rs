@@ -9,6 +9,7 @@ use super::fold::{
     convert_fold_terminal, convert_range_method, take_mapped_range, take_range,
 };
 use super::items::no_collection_types;
+use super::with::{convert_with, is_sentinel, sentinel_span};
 use crate::ast::{
     Arity, BinaryExpr, BinaryOp, CallExpr, Expr, FieldExpr, IfExpr, LiteralExpr, Method,
     MethodCallExpr, Name, PLAN, ProjectExpr, Projection, RecordExpr, UnaryExpr, UnaryOp,
@@ -71,6 +72,7 @@ fn head_span(expr: &syn::Expr) -> Span {
         syn::Expr::Struct(record) => record.brace_token.span.join(),
         syn::Expr::Cast(cast) => cast.as_token.span,
         syn::Expr::Block(block) => block.block.brace_token.span.join(),
+        syn::Expr::Macro(mac) if is_sentinel(&mac.mac) => sentinel_span(&mac.mac),
         _ => Span::call_site(),
     }
 }
@@ -144,6 +146,9 @@ pub(super) fn convert_expr(expr: syn::Expr, nesting: Nesting) -> syn::Result<Exp
         syn::Expr::Struct(record) => convert_record_literal(record, nesting),
         syn::Expr::Cast(expr_cast) => convert_cast(expr_cast, nesting),
         syn::Expr::Block(expr_block) => convert_labeled_block(expr_block, nesting),
+        syn::Expr::Macro(expr_macro) if is_sentinel(&expr_macro.mac) => {
+            convert_with(expr_macro.mac, nesting)
+        }
         refused => Err(refuse_expression(&refused)),
     }
 }

@@ -3,7 +3,8 @@
 use crate::ast::{
     Arity, BinaryExpr, BinaryOp, BlockExpr, CallExpr, Callable, CastExpr, Expr, FieldExpr,
     FoldExpr, FunctionType, IfExpr, LetStmt, Method, MethodCallExpr, Name, PLAN, Param,
-    ProjectExpr, Projection, RecordExpr, Role, Scopes, Stmt, UnaryOp, arity_mismatch,
+    ProjectExpr, Projection, RecordExpr, Role, Scopes, Stmt, UnaryOp, WithCoords, WithExpr,
+    arity_mismatch,
 };
 use pixelflow_ir::OpKind;
 use pixelflow_ir::arena::KERNEL_BINDER_CAPACITY;
@@ -304,6 +305,8 @@ impl<'a> FnAnalyzer<'a> {
             Expr::Field(field) => self.type_of_field(field),
 
             Expr::Block(block) => self.type_of_block(block, None),
+
+            Expr::With(with_expr) => self.type_of_with(with_expr, None),
 
             Expr::Paren(inner) => self.type_of(inner),
         }
@@ -930,6 +933,84 @@ impl<'a> FnAnalyzer<'a> {
         analyzed
     }
 
+    /// `with (u, v) { body }` or `with p { body }`: lexical ambient-coordinate
+    /// scoping over `(X, Y)`.
+    ///
+    /// Coordinates are checked in the enclosing scope (requiring either two
+    /// `f32`s or a 2-`f32`-field record declared in this block), then `body` is
+    /// checked as a block returning its value type. Kernel move tracking
+    /// (`self.moved`) flows sequentially from `coords` into `body` and out.
+    ///
+    /// Refused in `Role::Helper` to preserve the language invariant that
+    /// ambient coordinates `X` and `Y` belong only to entries (`pub fn`).
+    fn type_of_with(&mut self, with_expr: &WithExpr, expected: Option<Ty>) -> syn::Result<Ty> {
+        if self.role == Role::Helper {
+            return Err(syn::Error::new(
+                with_expr.span,
+                "`with` in a helper\n\
+                 \n\
+                 note: ambient coordinates `X` and `Y` appear only in an entry (a `pub fn`); \
+                 a helper is a function of its arguments\n\
+                 help: move `with` into an entry, or make this function a `pub fn` entry",
+            ));
+        }
+        match &with_expr.coords {
+            WithCoords::Pair(u, v) => {
+                let what = "`with` coordinates must be `f32`s";
+                self.expect(u, Ty::F32, what)?;
+                self.expect(v, Ty::F32, what)?;
+            }
+            WithCoords::Record(expr) => {
+                let found = self.type_of(expr)?;
+                match found {
+                    Ty::Record(id) => {
+                        let record = self.items.def.record(id);
+                        if record.fields.len() != 2 {
+                            return Err(syn::Error::new(
+                                expr.span(),
+                                format!(
+                                    "`with` expects a 2-field record, but `{}` has {} field{}\n\
+                                     \n\
+                                     note: field 0 binds `X` and field 1 binds `Y`",
+                                    record.name,
+                                    record.fields.len(),
+                                    if record.fields.len() == 1 { "" } else { "s" },
+                                ),
+                            ));
+                        }
+                    }
+                    Ty::Kernel => {
+                        return Err(Self::kernel_is_not_a_value(
+                            expr.span(),
+                            "`with` expects a coordinate pair `(u, v)` or a 2-field record",
+                        ));
+                    }
+                    other => {
+                        return Err(syn::Error::new(
+                            expr.span(),
+                            format!(
+                                "mismatched types: `with` expects a coordinate pair `(u, v)` or a \
+                                 2-field record, found `{}`\n\
+                                 \n\
+                                 help: pass two `f32` coordinates as `with (u, v) {{ ... }}`, or a \
+                                 2-field record declared in this `kernel!` block",
+                                self.items.name_of(other),
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        let ty = self.type_of_block(&with_expr.body, expected)?;
+        if ty == Ty::Kernel {
+            return Err(Self::kernel_is_not_a_value(
+                with_expr.body.span,
+                "the body of `with`",
+            ));
+        }
+        Ok(ty)
+    }
+
     /// A block's statements in order, then its value, in the scope
     /// [`Self::type_of_block`] opened.
     fn type_of_block_contents(
@@ -1061,6 +1142,7 @@ impl<'a> FnAnalyzer<'a> {
                 }
                 Expr::Paren(inner) => return self.expect(inner, want, what),
                 Expr::Block(block) => return self.type_of_block(block, Some(want)),
+                Expr::With(with_expr) => return self.type_of_with(with_expr, Some(want)),
                 Expr::If(choice) => return self.type_of_if(choice, Some(want)),
                 Expr::MethodCall(call) if call.method == Method::Op(OpKind::If) => {
                     self.expect(&call.receiver, Ty::Bool, "selection requires a mask")?;

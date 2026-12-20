@@ -43,6 +43,7 @@
 //!   ├── Record(name, fields)           // Pair { a: X, b: Y }
 //!   ├── Field(base, member)            // p.x0, a record's field
 //!   ├── Block(stmts, expr)             // { let dx = ...; dx * dx }
+//!   ├── With(coords, body)             // with (u, v) { ... } or with p { ... }
 //!   └── Paren(inner)                   // (a + b)
 //! ```
 //!
@@ -150,7 +151,7 @@ pub(crate) use def::{
 pub(crate) use expr::{
     Arity, BinaryExpr, BinaryOp, BlockExpr, CallExpr, CastExpr, Expr, FieldExpr, FoldExpr, IfExpr,
     LetStmt, Literal, LiteralExpr, LiteralLift, MethodCallExpr, ProjectExpr, RangeExpr, RecordExpr,
-    Reduction, Stmt, UnaryExpr, UnaryOp, arity_mismatch,
+    Reduction, Stmt, UnaryExpr, UnaryOp, WithCoords, WithExpr, arity_mismatch,
 };
 pub(crate) use name::{LibraryMethod, Method, Name, Projection, same_name};
 pub(crate) use scopes::Scopes;

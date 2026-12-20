@@ -49,6 +49,9 @@
 //!           | KERNEL '(' expr ',' expr ')'         -- a kernel applied at
 //!                                                  -- `(x, y)`: contramap
 //!           | 'if' expr block 'else' (block | 'if' …)   -- the choice
+//!           | 'with' ( '(' expr ',' expr ')' | expr ) block
+//!                                      -- lexical ambient-coordinate scoping:
+//!                                      -- binds (X, Y) inside the block
 //!           | fold
 //!           | IDENT 'as' 'f32'         -- a `usize` (a fold's index, a `usize`
 //!                                      -- const or an entry count parameter) as
@@ -210,6 +213,7 @@ mod block;
 mod expr;
 mod fold;
 mod items;
+mod with;
 
 pub(crate) use items::parse;
 

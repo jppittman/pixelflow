@@ -19,6 +19,9 @@ nothing the language means.
 - A block (`block.rs`): `let` of a plain name or a tuple of them, the final
   expression, and the number a literal denotes — a float rounded once, an
   integer kept exact.
+- Coordinate scoping (`with.rs`): pre-pass rewriting `with <coords> { <body> }`
+  into an internal sentinel macro invocation before `syn` parses, and converting
+  it into `Expr::With`.
 - The nesting bound (`MAX_NESTING`, in `mod.rs`): a body chained deeper than
   1,024 terms is refused at the chain's head token, in O(1), on rustc's stack.
 
