@@ -1040,7 +1040,7 @@ mod program;
 pub use program::{PathPrograms, PathRows};
 pub use program::{PathPrograms as FontPrograms, PathRows as GlyphRows};
 mod footprint;
-pub use footprint::coverage_at;
+pub use footprint::{Filter, coverage_at, coverage_with};
 
 #[cfg(test)]
 mod tests {
