@@ -59,7 +59,8 @@
   Neither objective promises a globally minimal DAG or predicts native spills.
 
 ## Decided in
-[Search decisions](../../../docs/compiler/2026-12-22-search-decision-matrices.md)\n· [Optimizer laws](../../../docs/DENOTATION.md#8-the-optimizer-and-the-as-if-contract)
+[Search decisions](../../../docs/compiler/2026-12-22-search-decision-matrices.md)
+· [Optimizer laws](../../../docs/DENOTATION.md#8-the-optimizer-and-the-as-if-contract)
 · [DAG demand](../../../docs/compiler/2026-09-07-demand-is-a-dag-property.md)
 · [Finite folds](../../../docs/MASTER_PLAN.md#inverse-images-of-a-finite-fold)
 · [Extraction measurements](../../../docs/results/2026-09-08-class-cap-sweep.md)

@@ -89,17 +89,19 @@ cargo run -p pixelflow-search --example decision_rows > decisions.tsv
 cargo run -p pixelflow-search --example decision_rows -- --sweep > sweep.tsv
 ```
 
-Join the two files on `matrix_row` and `column`. The coefficient file
-contains the production defaults. The decision file includes the weights
+Join `coefficients.tsv` and `decisions.tsv` on `matrix_row` and `column`.
+The coefficient file contains the production defaults. The decision file lists the weights
 actually used in each case. Group by `case` and `row` and sum `input * weight`.
 The result equals the repeated `score` for that observation. The example
-checks both the join against each case’s table and every sum before returning. The second case should show `RunShared` and `KeepTree` with
+checks both the join against each case’s table and every sum before returning.
+
+The second case should show `RunShared` and `KeepTree` with
 scores 2 and 1 and no `SharedMember` observations. It reuses saturated
 graphs where possible. The third case increases the price of holding
 calls with a shared projection. Look for new `Expansion` rows and a new
 rule sweep. Raw indices are meaningful within this run only.
 
-The sweep varies just `calls.hold.shared_factors` from 0 to 200 and back.
+In `sweep.tsv` only `calls.hold.shared_factors` varies, from 0 to 200 and back.
 Each request checks the linked expression against a second run with tracing
 off. `linked_expression` numbers distinct final term keys in order of first
 appearance. `rule_prices` counts rule-order scores, not successful rewrites.
