@@ -20,7 +20,7 @@ compiler emits vectorized assembly at the tier the host's CPU reports at process
 (`pixelflow_codegen::isa::detect`):
 
 ```text
-AVX-512: 16 lanes, x86_64 with avx512f+avx512dq
+AVX-512: 16 lanes, x86_64 with avx512f+avx512dq+avx512bw
 AVX2:     8 lanes, x86_64 with avx2+fma — the floor; nothing narrower is emitted
 NEON:     4 lanes, aarch64
 ```

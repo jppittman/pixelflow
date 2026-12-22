@@ -69,11 +69,13 @@ literal: `Lit::Mask(bool)` (`pixelflow-ir/src/lit.rs`), beside `Lit::Real(f32)`,
 and the folder's comparison arms yield one. A mask is never spelled as a float,
 the e-graph keys a constant by its typed value, so a true mask and the NaN that
 shares its lane are two e-classes, and the backend is the one place a mask
-becomes bits (`Lit::bits`). What still rides in a real lane by convention is
-the integer domain — `TruncToInt`, `IAdd`, the shifts, and `BitAnd`/`BitOr` on
-two reals in the exp/log lowering — and `OpKind::is_bitwise_domain()` marks
-those so the folder's "refuse non-finite results" guard exempts them; it lasts
-until those results have a type of their own.
+becomes bits (`Lit::bits`). A word is its own literal too: `Lit::Int(i32)`, which
+is what `TruncToInt`, `Bits`, the integer ops, the shifts and `BitAnd`/`BitOr` of
+two words fold to, and only `Bits` takes a real's bits as a word. The folder's
+"refuse non-finite results" guard therefore sees only reals, and
+`OpKind::is_bitwise_domain()` matters to it for `If` alone, which hands a
+non-finite arm through; `Float` of a word that reads as an infinity or a NaN is
+left unfolded. The predicate lasts until every node has a type of its own.
 
 Behavior that differs by target, because the instructions do:
 
