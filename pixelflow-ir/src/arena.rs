@@ -1268,6 +1268,7 @@ impl ExprArena {
             let found = arena.uniform_slot_for(other.env.uniforms[slot.0 as usize]);
             arena.push_uniform(found)
         })
+        .0
     }
 
     /// The walk [`splice`](Self::splice) is: `other`'s fragment copied in,
@@ -1280,7 +1281,7 @@ impl ExprArena {
         root: ExprId,
         replacements: &[(ExprId, ExprId)],
         mut input: F,
-    ) -> ExprId
+    ) -> (ExprId, crate::SideTable<Option<ExprId>>)
     where
         F: FnMut(&mut ExprArena, UniformId) -> ExprId,
     {
@@ -1397,7 +1398,10 @@ impl ExprArena {
             }
         }
 
-        id_map[other.at(root)].expect("splice: root was never copied")
+        (
+            id_map[other.at(root)].expect("splice: root was never copied"),
+            id_map,
+        )
     }
 
     /// This arena's `body`, built against `placeholder`, closed into the fold
@@ -1561,6 +1565,21 @@ impl ExprArena {
     #[must_use]
     pub fn compact(&self, root: ExprId) -> (ExprArena, ExprId) {
         self.relink(root, &self.env.buffers, &self.env.uniforms)
+    }
+
+    /// Copy a rooted expression in first-use order, keeping its declaration
+    /// slots and the image of every reachable node. A discarded argument
+    /// has no image. This lets a linker retain the location of an
+    /// application without expanding it again after compaction.
+    #[must_use]
+    pub fn compact_tracked(
+        &self,
+        root: ExprId,
+    ) -> (Self, ExprId, crate::SideTable<Option<ExprId>>) {
+        let mut out = Self::new();
+        out.env = self.env.clone();
+        let (root, map) = out.splice_with(self, root, &[], |a, id| a.push_uniform(id));
+        (out, root, map)
     }
 
     /// The lowest binder no `Reduce` reachable from `roots` binds and no `Var`
@@ -3055,6 +3074,7 @@ mod composition_tests {
                     _ => shared,
                 }
             })
+            .0
         });
         assert_eq!(
             built, 4,
