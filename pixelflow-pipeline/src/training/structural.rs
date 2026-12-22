@@ -32,8 +32,6 @@
 //! (over-fencing), never misses one that was (under-fencing) — see the
 //! plan's "at least as coarse as the feature equivalence" requirement.
 
-use std::collections::{HashMap, HashSet};
-
 use pixelflow_ir::{ExprArena, ExprData, ExprId, Node, OpKind};
 
 /// One node of a [`FenceKey`]: the node's [`OpKind`] identity plus the
@@ -66,14 +64,14 @@ impl FenceKey {
         }
 
         let mut work = vec![Task::Visit(arena.at(root))];
-        let mut visited = HashSet::new();
+        let mut visited = arena.dag().side_table(false);
         let mut nodes = Vec::new();
-        let mut ids = HashMap::<Node<'_, ExprData>, u32>::new();
+        let mut ids = arena.dag().side_table(0u32);
 
         while let Some(task) = work.pop() {
             match task {
                 Task::Visit(id) => {
-                    if !visited.insert(id) {
+                    if std::mem::replace(&mut visited[id], true) {
                         continue;
                     }
                     work.push(Task::Emit(id));
@@ -83,14 +81,14 @@ impl FenceKey {
                     }
                 }
                 Task::Emit(id) => {
-                    let children: Box<[u32]> = id.children().map(|c| ids[&c]).collect();
+                    let children: Box<[u32]> = id.children().map(|c| ids[c]).collect();
                     let node = QuotientNode {
                         op: id.kind(),
                         children,
                     };
                     let key_id = nodes.len() as u32;
                     nodes.push(node);
-                    ids.insert(id, key_id);
+                    ids[id] = key_id;
                 }
             }
         }

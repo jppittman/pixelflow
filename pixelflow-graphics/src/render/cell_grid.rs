@@ -64,7 +64,7 @@ impl CellGridView {
         border: [f32; 4],
         [cells, atlas]: [Arc<Vec<f32>>; 2],
     ) -> CellGridPackedFrame {
-        let shifts = super::scene::packed_shifts_of::<super::color::PlatformPixel>("CellGridView");
+        let shifts = super::pixel::packed_shifts_of::<super::color::PlatformPixel>("CellGridView");
         let border = pack_scalar(border, shifts);
         let view = match self.current.as_mut() {
             Some(view) if view.shape == shape && view.metrics == metrics => view,
@@ -202,11 +202,9 @@ impl CellGridPackedManifold {
     /// `Arc`s so a frame in flight keeps its data alive while the caller
     /// prepares the next one.
     ///
-    /// `params` is required rather than defaulted, and goes through
-    /// [`PackedManifold::frame_with`]: the plain `bind` **refuses** a program
-    /// that has arguments, precisely so a frame cannot silently render at the
-    /// slots' defaults — a one-point-cell grid is a picture, and a plausible
-    /// wrong picture is the worst kind.
+    /// `params` holds the metrics, which have no value of their own, and goes
+    /// through [`PackedManifold::frame_with`]: the plain `bind` refuses a
+    /// program that has arguments.
     ///
     /// # Panics
     ///
@@ -253,7 +251,8 @@ pub struct CellGridPackedFrame {
 }
 
 impl CellGridPackedFrame {
-    pub(super) fn band_rows(&self) -> usize {
+    #[must_use]
+    pub fn band_rows(&self) -> usize {
         self.frame.manifold().preferred_band_rows()
     }
 
@@ -556,7 +555,7 @@ mod tests {
         ] {
             let kernel = packed_kernel(
                 &Rgba::from(&channels),
-                super::super::scene::packed_shifts_of::<super::super::color::PlatformPixel>("test"),
+                super::super::pixel::packed_shifts_of::<super::super::color::PlatformPixel>("test"),
             );
             let optimized = optimize_runtime(
                 kernel.term(),
@@ -1093,8 +1092,6 @@ mod tests {
     /// arguments, and `PackedManifold::frame` refuses a program that has any —
     /// so the only way to a frame is `frame_with` and a block, which is what
     /// `CellGridPackedManifold::frame` requires a `CellGridPackedParams` for.
-    /// Without that refusal, a caller who forgot the metric would get a grid
-    /// of one-point cells: a picture, and a plausible one.
     #[test]
     #[should_panic(expected = "argument")]
     fn a_frame_cannot_be_bound_without_its_metric() {
@@ -1360,7 +1357,14 @@ mod tests {
         // (Earlier dumps had `Un` lines and no declarations; nothing that
         // read them could rebuild the uniform table.)
         for decl in arena.uniforms() {
-            writeln!(out, "uni {}", decl.default.to_bits()).expect("fmt");
+            writeln!(
+                out,
+                "uni {}",
+                decl.default
+                    .expect("a dumped argument has a value")
+                    .to_bits()
+            )
+            .expect("fmt");
         }
         let mut dense = dag.side_table(u32::MAX);
         let mut next = 0u32;
@@ -1374,7 +1378,7 @@ mod tests {
                 continue;
             }
             let kids = n.kids();
-            match (*n, &*kids) {
+            match (n.get(), &*kids) {
                 (ExprData::Placeholder(identity), _) => {
                     panic!("snapshot: fold index scope {identity} escaped without its binder")
                 }

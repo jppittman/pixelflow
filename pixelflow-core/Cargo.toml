@@ -19,8 +19,7 @@ saturation-telemetry = ["pixelflow-codegen/saturation-telemetry"]
 
 [dependencies]
 pixelflow-ir = { path = "../pixelflow-ir" }
-
-[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_os = "wasi"))'.dependencies]
+actor-scheduler = { path = "../actor-scheduler" }
 pixelflow-search = { path = "../pixelflow-search" }
 pixelflow-codegen = { path = "../pixelflow-codegen" }
 

@@ -12,12 +12,6 @@ use pixelflow_ir::library;
 use pixelflow_ir::{Bound, Monoid, OpKind};
 use syn::Ident;
 
-/// The default a uniform is declared with here, where no call has supplied
-/// one. Nothing at expansion reads it — a uniform is never folded, and
-/// emission declares each with the call's value — so it is a NaN, which
-/// would poison whatever read it by mistake rather than pass for a number.
-const UNBOUND: f32 = f32::NAN;
-
 /// An entry lowered at expansion: its arena, root, and declared scalars.
 pub(crate) struct Lowered {
     pub(crate) arena: ExprArena,
@@ -113,13 +107,13 @@ impl Site for Expansion {
         library::derivative(&mut self.arena, e, axis)
     }
 
-    /// A declaration here holds a placeholder default; emission declares
-    /// each with the call's value, which the scalar names.
+    /// A declaration here holds no value; emission declares each with the
+    /// call's, which the scalar names.
     fn uniform(&mut self, scalar: Scalar) -> ExprId {
         self.scalars.push(scalar);
         let slot = self.arena.declare_uniform(UniformDecl {
             id: UniformIdentity::mint(),
-            default: UNBOUND,
+            default: None,
         });
         self.arena.push_uniform(slot)
     }

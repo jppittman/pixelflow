@@ -384,8 +384,8 @@ pub struct Node<
     T: Transducer,
     W: Wiring<Out = T::Output>,
     RD: Inbox,
-    RC: Inbox = NoLane<std::convert::Infallible>,
-    RM: Inbox = NoLane<std::convert::Infallible>,
+    RC: Inbox = NoLane<!>,
+    RM: Inbox = NoLane<!>,
 > {
     actor: T,
     routes: Routes<RC::Item, RM::Item, RD::Item, T::Input>,
@@ -801,8 +801,8 @@ where
             wiring,
             SchedulerParams::DEFAULT,
             Routes {
-                control: |x| match x {},
-                management: |x| match x {},
+                control: |x| x,
+                management: |x| x,
                 data: std::convert::identity,
             },
         )

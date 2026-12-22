@@ -49,12 +49,18 @@ impl<B: LatticeBackend> LatticeKernel<B> for Kernel {
     }
 }
 
+/// Exclusive CPU storage for a rectangular restriction of the index domain.
+pub struct Borrowed<'a> {
+    origin: [usize; 2],
+    words: &'a mut [f32],
+}
+
 /// A prepared CPU demand with its arguments supplied.
-pub trait Collapse {
+pub trait Collapse<B = crate::Cpu> {
     /// The table with this demand's result shape.
     type Table;
     /// Run this demand over the given lattice.
-    fn collapse_on(&self, grid: &Lattice) -> Self::Table;
+    fn collapse_on(&self, grid: Lattice<B>) -> Self::Table;
 }
 
 impl<B: LatticeBackend> Lattice<B> {
@@ -85,9 +91,12 @@ impl<B: LatticeBackend> Lattice<B> {
     }
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_os = "wasi"))]
 mod cpu;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 mod metal;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub use metal::Metal;
+#[cfg(target_arch = "wasm32")]
+mod webgpu;
+#[cfg(target_arch = "wasm32")]
+pub use webgpu::WebGpu;

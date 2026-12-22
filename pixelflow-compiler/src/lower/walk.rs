@@ -5,7 +5,7 @@ use super::{FoldBound, Site};
 use crate::ast::{
     BinaryOp, BlockExpr, Callable, CastExpr, Expr, FieldExpr, FnItem, FoldExpr, LibraryMethod,
     Method, MethodCallExpr, Name, ProjectExpr, Projection, RecordExpr, RecordId, Reduction, Role,
-    Scopes, Stmt, UnaryOp, same_name,
+    Scopes, Stmt, UnaryOp, WithCoords, WithExpr, same_name,
 };
 use crate::sema::{
     AnalyzedKernel, ConstValue, Count, Parameter, RangeScope, Scalar, folds_nested_too_deep,
@@ -124,8 +124,8 @@ pub(crate) fn lower_entry<S: Site>(
     analyzed: &AnalyzedKernel,
     site: &mut S,
 ) -> syn::Result<Value<S::Term>> {
-    lower_with(entry, analyzed, site, |site, name| {
-        site.uniform(Scalar::Param(name.clone()))
+    lower_with(entry, analyzed, site, |site, name, range| {
+        site.uniform(Scalar::Param(name.clone(), range))
     })
 }
 
@@ -134,7 +134,7 @@ pub(crate) fn lower_with<S: Site>(
     entry: Callable<'_>,
     analyzed: &AnalyzedKernel,
     site: &mut S,
-    scalar: impl Fn(&mut S, &Ident) -> S::Term,
+    scalar: impl Fn(&mut S, &Ident, Option<[f32; 2]>) -> S::Term,
 ) -> syn::Result<Value<S::Term>> {
     let functions = analyzed
         .def
@@ -145,7 +145,9 @@ pub(crate) fn lower_with<S: Site>(
     let mut locals = Scopes::default();
     for parameter in analyzed.parameters(entry.params) {
         let (name, binding) = match parameter {
-            Parameter::Scalar(name) => (name, Binding::Value(Value::Term(scalar(site, name)))),
+            Parameter::Scalar(name, range) => {
+                (name, Binding::Value(Value::Term(scalar(site, name, range))))
+            }
             Parameter::Count(name) => (
                 name,
                 Binding::Count(site.uniform(Scalar::Count(name.clone()))),
@@ -153,7 +155,10 @@ pub(crate) fn lower_with<S: Site>(
             Parameter::Record { name, id, fields } => {
                 let uniforms = fields
                     .iter()
-                    .map(|field| site.uniform(Scalar::Field(name.clone(), field.name.clone())))
+                    .map(|field| {
+                        let range = analyzed.range(&field.ty);
+                        site.uniform(Scalar::Field(name.clone(), field.name.clone(), range))
+                    })
                     .collect();
                 (name, Binding::Value(Value::Record(id, uniforms)))
             }
@@ -175,6 +180,7 @@ pub(crate) fn lower_with<S: Site>(
         },
         site,
         open_folds: 0,
+        coords: None,
     };
     lowering.value(entry.body)
 }
@@ -205,6 +211,11 @@ struct Lowering<'a, S: Site> {
     /// How many folds' bodies are being built, across inlined helpers too:
     /// the depth that picks the next one's placeholder.
     open_folds: usize,
+    /// Lexical ambient coordinates bound by an enclosing `with` expression.
+    /// `None` resolves `X`/`Y` via `site.coordinate(axis)`. Lives on `Lowering`
+    /// rather than `Frame` so calling another `pub fn` entry inside `with`
+    /// inherits the active coordinates.
+    coords: Option<[S::Term; 2]>,
 }
 
 impl<S: Site> Lowering<'_, S> {
@@ -297,6 +308,10 @@ impl<S: Site> Lowering<'_, S> {
                     let kernel = kernel.clone();
                     return self.apply(kernel, &call.args).map(Value::Term);
                 }
+                // A number type's name is not on the value it names.
+                if self.program.analyzed.def.number_id(&call.func).is_some() {
+                    return self.lower(&call.args[0]).map(Value::Term);
+                }
                 let callee = self.program.functions.get(&func).copied().expect(
                     "`sema` refuses a call to anything but a kernel, a block function or a projection",
                 );
@@ -314,6 +329,13 @@ impl<S: Site> Lowering<'_, S> {
 
             Expr::Cast(cast) => self.lower_cast(cast).map(Value::Term),
 
+            Expr::Clamp(clamp) => {
+                let x = self.lower(&clamp.operand)?;
+                let bounds = self.program.analyzed.ranges[&Name::of(&clamp.number)];
+                let bounds = bounds.map(|bound| self.site.constant(bound));
+                Ok(Value::Term(self.site.clamp(x, bounds)))
+            }
+
             Expr::Record(record) => self.lower_record(record),
 
             Expr::Field(field) => self.lower_field(field).map(Value::Term),
@@ -321,6 +343,8 @@ impl<S: Site> Lowering<'_, S> {
             Expr::Paren(inner) => self.value(inner),
 
             Expr::Block(block) => self.lower_block(block),
+
+            Expr::With(with_expr) => self.lower_with_expr(with_expr),
         }
     }
 
@@ -585,12 +609,38 @@ impl<S: Site> Lowering<'_, S> {
             .coordinate()
             .unwrap_or_else(|| unreachable!("sema refuses the unknown name `{name}`"));
         match self.frame.role {
-            Role::Entry => Ok(Value::Term(self.site.coordinate(axis))),
+            Role::Entry => Ok(Value::Term(match &self.coords {
+                Some([x, y]) => match axis {
+                    Axis::X => x.clone(),
+                    Axis::Y => y.clone(),
+                },
+                None => self.site.coordinate(axis),
+            })),
             Role::Helper => Err(syn::Error::new(
                 ident.span(),
                 format!("`{name}` in a helper: a helper takes its coordinates as arguments"),
             )),
         }
+    }
+
+    /// `with (u, v) { body }` or `with p { body }`: lower coordinates in the
+    /// outer scope, bind them as ambient `(X, Y)` for `body`, and always
+    /// restore the outer coordinates on exit (including on `Err`).
+    fn lower_with_expr(&mut self, with_expr: &WithExpr) -> syn::Result<Value<S::Term>> {
+        let pair = match &with_expr.coords {
+            WithCoords::Pair(u, v) => [self.lower(u)?, self.lower(v)?],
+            WithCoords::Record(expr) => {
+                let Value::Record(_, fields) = self.value(expr)? else {
+                    unreachable!("sema requires a 2-field record in `with`");
+                };
+                assert_eq!(fields.len(), 2, "sema requires a 2-field record in `with`");
+                [fields[0].clone(), fields[1].clone()]
+            }
+        };
+        let outer_coords = self.coords.replace(pair);
+        let value = self.lower_block(&with_expr.body);
+        self.coords = outer_coords;
+        value
     }
 
     /// A block's `let`s live in a scope of their own, which ends with it.

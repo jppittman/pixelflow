@@ -163,7 +163,7 @@ mod tests {
 
     fn groups_cosine_and_root(arena: &ExprArena) -> bool {
         arena.dag().iter().any(|n| {
-            matches!((*n, &*n.kids()), (ExprData::Op(OpKind::Add), &[l, r])
+            matches!((n.get(), &*n.kids()), (ExprData::Op(OpKind::Add), &[l, r])
                 if matches!((l.kind(), r.kind()), (OpKind::Cos, OpKind::Sqrt) | (OpKind::Sqrt, OpKind::Cos)))
         })
     }

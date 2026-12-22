@@ -26,7 +26,7 @@ pixelflow_compiler::kernel! {
 pub fn color_cube_for<P: Pixel>() -> KernelFn<4, impl Fn([Kernel; 4]) -> Bits> {
     ColorCube
         .kernel()
-        .at(byte_order(crate::render::scene::packed_shifts_of::<P>(
+        .at(byte_order(crate::render::pixel::packed_shifts_of::<P>(
             "color_cube_for",
         )))
 }

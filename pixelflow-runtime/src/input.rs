@@ -117,6 +117,11 @@ impl KeySymbol {
     }
 }
 
+/// Mouse button identifier.
+///
+/// Extra buttons (`Other(n)`) use X11 button numbering (`8` = back,
+/// `9` = forward, etc.; `4..=7` are reserved for scroll axes). Platform
+/// backends normalize their native button indices to this numbering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MouseButton {
     Left,

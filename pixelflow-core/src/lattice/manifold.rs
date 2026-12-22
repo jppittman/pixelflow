@@ -40,12 +40,13 @@
 extern crate std;
 
 mod cache;
+pub use cache::producer_shapes;
 pub mod image;
 mod record;
 mod term;
 use super::EXACT_F32_INDEX;
 use super::uniform::Link;
-pub use super::uniform::{ArityMismatch, UniformBlock, UnknownUniform};
+pub use super::uniform::{ArityMismatch, OutOfRange, UniformBlock, UnknownUniform, WrongArguments};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 pub use cache::PlaneCache;
@@ -57,9 +58,9 @@ use pixelflow_codegen::{
     emit::CompiledKernel,
     jit_cache::{self, PixelTile},
 };
-use pixelflow_ir::Kernel;
 use pixelflow_ir::LatticeShape;
 use pixelflow_ir::arena::{BufferDecl, BufferIdentity, UniformDecl};
+use pixelflow_ir::{Bindings, Kernel};
 
 /// A discrete function parameter whose extent specializes the program.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,10 +79,26 @@ impl DiscreteParam {
             extent,
         }
     }
+    /// The declared sampling grid, independent of its current snapshot.
+    #[must_use]
+    pub fn extent(self) -> [u32; 2] {
+        self.extent
+    }
+
+    /// The binding identity and extent, independent of storage or device.
+    #[must_use]
+    pub fn declaration(self) -> BufferDecl {
+        let [width, height] = self.extent;
+        BufferDecl {
+            id: self.id,
+            width,
+            height,
+        }
+    }
     /// Whether a linked declaration describes this parameter.
     #[must_use]
     pub fn matches(self, decl: &BufferDecl) -> bool {
-        decl.id == self.id && [decl.width, decl.height] == self.extent
+        *decl == self.declaration()
     }
     /// Close this argument over a fixed value before compilation.
     #[must_use]
@@ -124,6 +141,20 @@ impl DiscreteParam {
 pub struct DiscreteArgument {
     param: DiscreteParam,
     samples: Arc<Vec<f32>>,
+}
+
+impl DiscreteArgument {
+    /// Borrow this snapshot together with its full binding identity.
+    #[must_use]
+    pub fn binding(&self) -> (BufferDecl, &[f32]) {
+        (self.param.declaration(), &self.samples)
+    }
+
+    pub(super) fn into_table(self) -> super::DiscreteManifold {
+        let [width, height] = self.param.extent;
+        let data = Arc::into_inner(self.samples).expect("root retained by another stage");
+        super::DiscreteManifold::new(data, width as usize, height as usize)
+    }
 }
 
 // The JIT reads native addresses. Codes retains captured tables. For
@@ -240,11 +271,15 @@ impl PlaneRegion {
     /// pixel centers: sample `(i, j)` is taken at `(i + ½, j + ½)`.
     #[must_use]
     pub fn rows(width: usize, y0: usize, rows: usize) -> Self {
+        Self::pixels(0, y0, width, rows)
+    }
+
+    pub(crate) fn pixels(x: usize, y: usize, width: usize, rows: usize) -> Self {
         Self {
             width,
             rows,
-            pixel_row: Some(y0),
-            origin: [PIXEL_CENTER, y0 as f32 + PIXEL_CENTER],
+            pixel_row: (x == 0).then_some(y),
+            origin: [x as f32 + PIXEL_CENTER, y as f32 + PIXEL_CENTER],
         }
     }
 
@@ -292,7 +327,7 @@ pub struct Manifold {
     /// [`Lattice::collapse`](crate::Lattice::collapse) fills.
     extent: [u32; crate::lattice::AXES],
     link: Arc<Link>,
-    uniforms: Arc<Vec<f32>>,
+    uniforms: Arc<Bindings>,
     directory: Directory,
     cache: Option<Arc<cache::Resident>>,
 }
@@ -394,8 +429,12 @@ impl Manifold {
         );
         let linked = jit_cache::plan_pixels(kernel, LatticeShape::new(extent))
             .expect("plan CPU pixel traversal");
+        // Tile selection needs named applications. A physical row band has
+        // no remaining tile choices. Link once before optimizing its shapes
+        // so repeated calls share the same expanded expression graph.
+        let rows_kernel = kernel.linked();
         Self::pixel_bands(kernel, extent, rows, linked, |shape| {
-            jit_cache::compile(kernel, shape).expect("compile pixel band")
+            jit_cache::compile(&rows_kernel, shape).expect("compile pixel band")
         })
     }
 
@@ -419,7 +458,10 @@ impl Manifold {
         let mut program = Self::from_entries(kernel, extent, linked, Vec::new());
         let codes = Arc::get_mut(&mut program.codes).expect("fresh pixel program");
         codes.band_rows = band as usize;
-        for region in full.into_iter().chain(tail) {
+        let span = Self::SPAN_WORDS as u32;
+        let spans = (height == 1 && width > span).then_some([span, 1]);
+        let remainder = (spans.is_some() && width % span != 0).then_some([width % span, 1]);
+        for region in full.into_iter().chain(tail).chain(spans).chain(remainder) {
             let shape = LatticeShape::new(region);
             let entry = compile(shape);
             codes.check_link(&entry);
@@ -458,7 +500,7 @@ impl Manifold {
             .as_ref()
             .map_or(jit_cache::DEFAULT_BAND_ROWS as usize, |t| t.extent[1]);
 
-        let defaults: Vec<f32> = linked.uniforms.iter().map(|d| d.default).collect();
+        let defaults = Bindings::new(&linked.uniforms);
         let values: HashMap<_, _> = kernel.buffer_data().collect();
         let mut captured = Vec::with_capacity(linked.buffers.len());
         for decl in &linked.buffers {
@@ -679,6 +721,27 @@ impl Manifold {
         self.codes.resident.iter().map(|(_, code)| code.as_ref())
     }
 
+    /// Group multiple cache lines per ticket to amortize dispatch and kernel setup.
+    pub const SPAN_WORDS: usize = 4096 / size_of::<u32>();
+
+    /// Use a prepared row prefix when it can cover a short device pull.
+    /// A resident singleton guarantees every remainder can be covered.
+    pub(crate) fn row_prefix(&self, width: usize) -> usize {
+        let mut best = 0;
+        let mut singleton = false;
+        for (shape, _) in &self.codes.resident {
+            let [w, h] = shape.extent();
+            if h == 1 && w as usize <= width {
+                best = best.max(w as usize);
+                singleton |= w == 1;
+            }
+        }
+        if singleton {
+            return best;
+        }
+        width
+    }
+
     /// Height of a complete pixel band for the worker scheduler.
     #[must_use]
     pub fn preferred_band_rows(&self) -> usize {
@@ -703,13 +766,19 @@ impl Manifold {
     ///
     /// Panics if `block` was made by a different program: its offsets would
     /// be another kernel's, and the values would land in the wrong arguments
-    /// with entirely plausible pixels.
+    /// with entirely plausible pixels. Panics if the block has an argument
+    /// with no value ([`OpenArguments`](crate::OpenArguments)).
     #[must_use]
     pub fn with_uniforms(&self, block: &UniformBlock) -> Self {
         assert!(
             Arc::ptr_eq(&block.link, &self.link),
             "Manifold::with_uniforms: the block was laid out for a different program"
         );
+        // Here rather than in the collapse that would find it, which may be
+        // a worker's.
+        if let Err(open) = block.values() {
+            panic!("Manifold::with_uniforms: {open}");
+        }
         Self {
             uniforms: Arc::clone(&block.values),
             ..self.clone()
@@ -811,14 +880,18 @@ impl Manifold {
     /// elements — which [`Manifold::check`] asserted for the slice it
     /// came from.
     unsafe fn collapse(&self, region: PlaneRegion, out: *mut f32, stride: usize) {
-        let tables = self.cache.as_ref().map_or_else(
-            || self.directory.bases(),
-            |c| c.bases(&self.uniforms, region),
-        );
+        let uniforms = self
+            .uniforms
+            .values()
+            .unwrap_or_else(|open| panic!("Manifold: {open}"));
+        let tables = self
+            .cache
+            .as_ref()
+            .map_or_else(|| self.directory.bases(), |c| c.bases(uniforms, region));
         if let Some((tile, y0)) = self.pixel_band(region) {
             let [w, h] = tile.extent;
             let prefix = tile.axes.len();
-            let len = prefix + self.uniforms.len();
+            let len = prefix + uniforms.len();
             // The common case has only the two private indices. Keep even
             // animated fields on the stack up to a cache line of arguments.
             const STACK_WORDS: usize = 16;
@@ -830,7 +903,7 @@ impl Manifold {
                 spill = alloc::vec![0.;len];
                 &mut spill[..]
             };
-            block[prefix..].copy_from_slice(&self.uniforms);
+            block[prefix..].copy_from_slice(uniforms);
             for row in (0..region.rows).step_by(h) {
                 let y = y0 + row;
                 for x in (0..region.width).step_by(w) {
@@ -863,16 +936,43 @@ impl Manifold {
         self.codes.with(shape, |code| {
             // SAFETY: the directory owners outlive the call. Each extent
             // matches the link and the caller checked output capacity.
-            unsafe {
-                code.call_tables(
-                    tables,
-                    [self.uniforms.as_ptr(), origin.as_ptr()],
-                    out,
-                    stride,
-                )
-            }
+            unsafe { code.call_tables(tables, [uniforms.as_ptr(), origin.as_ptr()], out, stride) }
         });
     }
+}
+
+/// Express X * numerator / denominator as two fields, an integer tap
+/// and a fraction. Build the product one bit at a time so a fractional
+/// tap never shares a float with a large integer, even at coprime rates.
+fn sample_phase(numerator: usize, denominator: usize) -> (Kernel, Kernel) {
+    let modulus = Kernel::constant(denominator as f32);
+    let zero = Kernel::constant(0.);
+    let one = Kernel::constant(1.);
+    let add = |whole: Kernel, rem: &Kernel, rhs: &Kernel| {
+        let gap = modulus.sub(rhs);
+        let carry = rem.ge(&gap);
+        (
+            whole.add(&carry.select(&one, &zero)),
+            carry.select(rem.sub(&gap), rem.add(rhs)),
+        )
+    };
+    let x = Kernel::x();
+    let (whole, rem) =
+        (0..numerator.ilog2())
+            .rev()
+            .fold((zero.clone(), x.clone()), |(whole, rem), bit| {
+                let (whole, rem) = add(whole.add(&whole), &rem, &rem);
+                if numerator & (1 << bit) == 0 {
+                    return (whole, rem);
+                }
+                add(whole, &rem, &x)
+            });
+    // The denominator is fixed at specialization. Round its reciprocal once
+    // here instead of asking a target to approximate a varying division.
+    (
+        whole,
+        rem.mul(&Kernel::constant((denominator as f32).recip())),
+    )
 }
 
 impl crate::Lattice {
@@ -910,6 +1010,47 @@ impl crate::Lattice {
         (
             Manifold::regions_with(&sampled, [width, 1], regions, compile),
             period,
+        )
+    }
+
+    /// Resample a cyclic, row-major table to a different number of samples
+    /// per row. The output uses the ordinary two-dimensional index lattice.
+    /// Keep the integer tap and its fractional weight separate so the latter
+    /// never loses precision to the magnitude of an absolute sample index.
+    pub fn compile_resampled(
+        samples: &crate::DiscreteManifold,
+        density: core::num::NonZeroU32,
+        block: u32,
+        regions: impl IntoIterator<Item = [u32; 2]>,
+        image: Option<&mut &[u8]>,
+    ) -> (Manifold, crate::IndexRange) {
+        let field = samples.kernel();
+        let (width, rows) = (samples.width(), samples.height());
+        let n = density.get() as usize;
+        assert!(
+            [width, rows, n]
+                .into_iter()
+                .all(|v| (1..=EXACT_F32_INDEX).contains(&v)),
+            "inexact resampling extent"
+        );
+        let (source, compile): (_, RegionCompiler) = match image {
+            Some(bytes) => (term::bind(&field, bytes), jit_cache::compile_extracted),
+            None => (field, jit_cache::compile),
+        };
+        let (x, f) = sample_phase(width, n);
+        let y = Kernel::y();
+        let one = Kernel::constant(1.);
+        let zero = Kernel::constant(0.);
+        let next = x.add(&one);
+        let edge = next.ge(&Kernel::constant(width as f32));
+        let row = y.add(&one);
+        let wrap = row.ge(&Kernel::constant(rows as f32)).select(&zero, &row);
+        let a = source.at(&x, &y);
+        let b = source.at(edge.select(&zero, &next), edge.select(&wrap, &y));
+        let sampled = a.add(&f.mul(&b.sub(&a))).linked();
+        (
+            Manifold::regions_with(&sampled, [block, 1], regions, compile),
+            crate::IndexRange::new(0, 0, n, rows),
         )
     }
 
@@ -1378,15 +1519,15 @@ mod tests {
         let handles: Vec<Uniform> = (0..ARGUMENTS).map(|i| Uniform::new(i as f32)).collect();
         let decls: Vec<UniformDecl> = handles.iter().map(|u| u.decl()).collect();
         let link = Arc::new(Link::new(decls.clone(), &decls));
-        let defaults: Vec<f32> = link.decls.iter().map(|d| d.default).collect();
+        let defaults = Bindings::new(&link.decls);
         let mut block = UniformBlock {
             values: Arc::new(defaults),
             link,
         };
-        assert_eq!(block.values().len(), ARGUMENTS);
+        assert_eq!(block.values().expect("all set").len(), ARGUMENTS);
         assert_eq!(
             block.get(handles[ARGUMENTS - 1]),
-            Ok((ARGUMENTS - 1) as f32),
+            Ok(Some((ARGUMENTS - 1) as f32)),
             "the last argument sits at its own offset, at its default"
         );
 
@@ -1396,12 +1537,14 @@ mod tests {
                 .expect("every handle is an argument");
         }
         for (i, u) in handles.iter().enumerate() {
-            assert_eq!(block.get(*u), Ok(-(i as f32)), "argument {i}");
+            assert_eq!(block.get(*u), Ok(Some(-(i as f32))), "argument {i}");
         }
         let stranger = Uniform::new(0.0);
-        assert_eq!(
-            block.set(stranger, 1.0),
-            Err(UnknownUniform(stranger.identity())),
+        assert!(
+            matches!(
+                block.set(stranger, 1.0),
+                Err(WrongArguments::Unknown(UnknownUniform(id))) if id == stranger.identity()
+            ),
             "a handle that is not an argument is refused, not found by luck"
         );
     }
@@ -1416,7 +1559,7 @@ mod tests {
         let [a, _b, c] = [1.0, 2.0, 3.0].map(|default| {
             arena.declare_uniform(UniformDecl {
                 id: UniformIdentity::mint(),
-                default,
+                default: Some(default),
             })
         });
         let (a, c) = (arena.push_uniform(a), arena.push_uniform(c));
@@ -1458,12 +1601,14 @@ mod tests {
         let mut block = program.block();
         for supplied in [0, 2, 4] {
             let values = vec![5.0; supplied];
-            assert_eq!(
-                block.set_declared(values.iter().copied()),
-                Err(ArityMismatch {
-                    declared: 3,
-                    supplied
-                })
+            let refusal = block.set_declared(values.iter().copied());
+            assert!(
+                matches!(
+                    refusal,
+                    Err(WrongArguments::Arity(ArityMismatch { declared: 3, supplied: got }))
+                        if got == supplied
+                ),
+                "{refusal:?}"
             );
             assert_eq!(
                 block.values(),
@@ -1482,12 +1627,14 @@ mod tests {
         for supplied in [2, 5] {
             let unknown = (0..supplied).filter(|_| true).map(|i| i as f32);
             assert_eq!(unknown.size_hint(), (0, Some(supplied)), "not known");
-            assert_eq!(
-                block.set_declared(unknown),
-                Err(ArityMismatch {
-                    declared: 3,
-                    supplied
-                })
+            let refusal = block.set_declared(unknown);
+            assert!(
+                matches!(
+                    refusal,
+                    Err(WrongArguments::Arity(ArityMismatch { declared: 3, supplied: got }))
+                        if got == supplied
+                ),
+                "{refusal:?}"
             );
         }
         let unknown = (0..3).filter(|_| true).map(|i| i as f32);

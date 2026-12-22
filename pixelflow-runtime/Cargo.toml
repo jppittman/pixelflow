@@ -11,7 +11,6 @@ workspace = true
 bench = false
 
 [dependencies]
-cpal = { version = "0.16", optional = true }
 # Native ISA selection and portable browser kernel compilation.
 pixelflow-codegen = { path = "../pixelflow-codegen" }
 # Core dependencies
@@ -22,9 +21,6 @@ bitflags = { version = "2.9", features = ["serde"] }
 serde = { version = "1.0", features = ["derive"] }
 
 pixelflow-graphics = { path = "../pixelflow-graphics", features = ["serde"] }
-
-[target.'cfg(target_os = "wasi")'.dependencies]
-actor-scheduler-web = { path = "../actor-scheduler-web" }
 
 [dependencies.actor-scheduler]
 path = "../actor-scheduler"
@@ -52,13 +48,14 @@ pkg-config = "0.3"
 
 
 [features]
-audio = ["dep:cpal"]
+audio = []
 metal = ["pixelflow-graphics/metal", "pixelflow-codegen/metal"]
 display_cocoa = []
 display_x11 = [
     "x11",
 ]
 display_web = []
+webgpu = []
 
 # Forwards to `pixelflow-core/saturation-telemetry` — see
 # `pixelflow-search/src/telemetry.rs`. `cargo run -p core-term --features
