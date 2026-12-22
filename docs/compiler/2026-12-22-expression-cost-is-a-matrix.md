@@ -16,7 +16,10 @@ caller can reprice them at a different extent.
 
 The arithmetic that evaluates these matrices is settled separately: bits and
 small integers, never `f32` by default. See [arithmetic is
-finite](../language/2026-12-22-arithmetic-is-finite.md).
+finite](../language/2026-12-22-arithmetic-is-finite.md). Every platform's
+matrix has the same shape, so that one evaluator can price any target. See
+[the program states its
+requirement](../language/2026-12-22-the-program-states-its-requirement.md#4-one-shape-for-every-platforms-cost-matrix).
 
 ## What a kernel publishes
 

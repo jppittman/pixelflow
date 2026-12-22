@@ -107,6 +107,9 @@ representation, and that conversion is an explicit step.
   price. JP: *"maybe the rounding and the allowed error becomes part of the schedule."*
 - **Open:** the front end's contracts for precision and input domains, which JP describes
   as "Ada-like". The primitives are total and exact so that contracts can rest on them.
+  The direction is settled: [the program states its
+  requirement](2026-12-22-the-program-states-its-requirement.md), and these primitives are
+  the low-level choices beneath it.
 
 ## 4. The primitives
 
