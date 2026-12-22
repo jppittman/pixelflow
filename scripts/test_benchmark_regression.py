@@ -50,6 +50,21 @@ if args[:1] == ["bench"]:
     # Filtered bencher run
     regex = args[-1]
     pattern = re.compile(regex)
+    # Optionally key timings by the checked-out commit SHA so tests can prove
+    # which commit is checked out in base-worktree (e.g. push `before` vs HEAD~1).
+    commit_samples_env = os.environ.get("FAKE_COMMIT_SAMPLES")
+    if commit_samples_env:
+        import subprocess
+        sha = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=cwd, text=True
+        ).strip()
+        commit_map = json.loads(commit_samples_env)
+        timings = commit_map.get(sha, {{}})
+        for name, val in timings.items():
+            if pattern.search(name):
+                print(f"test {{name}} ... bench: {{val:,}} ns/iter (+/- 10)")
+        sys.exit(0)
+
     key = "base" if is_base else "head"
     samples_file = os.environ["FAKE_SAMPLES_STATE"]
     with open(samples_file, "r", encoding="utf-8") as fh:
@@ -189,6 +204,53 @@ class ClassifyChangesTests(unittest.TestCase):
             skip, _ = br.classify_changed_files(repo, "HEAD~1", "HEAD")
             self.assertFalse(skip)
 
+    def test_classify_two_commit_push_runtime_then_docs_does_not_skip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = init_repo_with_commits(
+                Path(tmp),
+                [
+                    {"src/lib.rs": "pub fn f() -> u32 { 1 }\n"},
+                    {"src/lib.rs": "pub fn f() -> u32 { 2 }\n"},
+                    {"docs/guide.md": "update docs after runtime change\n"},
+                ],
+            )
+            before_sha = run_git(repo, "rev-parse", "HEAD~2")
+            # HEAD~1..HEAD alone is docs-only, so using HEAD~1 would wrongly skip.
+            skip_head_parent, _ = br.classify_changed_files(repo, "HEAD~1", "HEAD")
+            self.assertTrue(skip_head_parent)
+            # Using the push's `before` SHA catches the earlier runtime commit.
+            skip_push_range, reason = br.classify_changed_files(repo, before_sha, "HEAD")
+            self.assertFalse(skip_push_range)
+            self.assertIn("src/lib.rs", reason)
+
+    def test_classify_two_commit_push_all_skippable_skips(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = init_repo_with_commits(
+                Path(tmp),
+                [
+                    {"src/lib.rs": "pub fn f() -> u32 { 1 }\n"},
+                    {"crate-a/tests/unit.rs": "#[test] fn t() {}\n"},
+                    {"docs/guide.md": "docs\n"},
+                ],
+            )
+            before_sha = run_git(repo, "rev-parse", "HEAD~2")
+            skip, _ = br.classify_changed_files(repo, before_sha, "HEAD")
+            self.assertTrue(skip)
+
+    def test_classify_conservative_on_zero_empty_or_missing_before_sha(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = init_repo_with_commits(
+                Path(tmp),
+                [
+                    {"src/lib.rs": "pub fn f() -> u32 { 1 }\n"},
+                    {"docs/only.md": "docs-only tip commit\n"},
+                ],
+            )
+            for bad_base in ("", "0" * 40, "f" * 40):
+                with self.subTest(base=bad_base):
+                    skip, _ = br.classify_changed_files(repo, bad_base, "HEAD")
+                    self.assertFalse(skip)
+
 
 class ParsingAndCandidateTests(unittest.TestCase):
     def test_parse_bencher_output_handles_commas_and_noise(self):
@@ -253,16 +315,24 @@ class EndToEndConfirmationTests(unittest.TestCase):
         head_timings: dict[str, list[int]],
         base_timings: dict[str, list[int]],
         missing_base_targets: list[str] | None = None,
+        commits: list[dict[str, str]] | None = None,
+        base_ref: str = "HEAD~1",
+        commit_samples_fn=None,
     ) -> tuple[subprocess.CompletedProcess, dict[str, str], Path, Path]:
         repo = init_repo_with_commits(
             tmp,
-            [
+            commits
+            or [
                 {"crate-a/src/lib.rs": "pub fn v() -> u32 { 1 }\n"},
                 {"crate-a/src/lib.rs": "pub fn v() -> u32 { 2 }\n"},
             ],
         )
         head_sha = run_git(repo, "rev-parse", "HEAD")
-        prev_sha = run_git(repo, "rev-parse", "HEAD~1")
+        prev_sha = (
+            run_git(repo, "rev-parse", "HEAD~1")
+            if len(commits or [1, 2]) >= 2
+            else "1" * 40
+        )
         add_gh_pages_branch(
             repo,
             [
@@ -314,6 +384,14 @@ class EndToEndConfirmationTests(unittest.TestCase):
             FAKE_SAMPLES_STATE=str(samples_state),
             FAKE_BASE_MISSING_TARGETS=json.dumps(missing_base_targets or []),
         )
+        if commit_samples_fn is not None:
+            env["FAKE_COMMIT_SAMPLES"] = json.dumps(commit_samples_fn(repo))
+
+        resolved_arg_base = (
+            run_git(repo, "rev-parse", base_ref)
+            if base_ref.startswith("HEAD~") and len(commits or [1, 2]) > 1
+            else base_ref
+        )
         proc = subprocess.run(
             [
                 sys.executable,
@@ -328,7 +406,7 @@ class EndToEndConfirmationTests(unittest.TestCase):
                 "--head-sha",
                 head_sha,
                 "--base-ref",
-                "HEAD~1",
+                resolved_arg_base,
                 "--threshold",
                 "1.25",
                 "--rounds",
@@ -412,6 +490,77 @@ class EndToEndConfirmationTests(unittest.TestCase):
                 head_timings={"new/only_on_head": [3000, 3000, 3000]},
                 base_timings={},
                 missing_base_targets=["crate-a/bench_new"],
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertEqual(outputs["confirmed"], "false")
+            self.assertFalse(report_file.exists())
+
+    def test_two_commit_push_runtime_then_docs_compares_against_before_sha(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Commit 1 (`before`): fast (1000 ns)
+            # Commit 2 (`HEAD~1`): runtime regression (1600 ns)
+            # Commit 3 (`HEAD`):   docs-only (still 1600 ns)
+            # Comparing HEAD against HEAD~1 would see 1600 vs 1600 (1.0x) and
+            # miss the regression; comparing against `before` (`HEAD~2`) sees
+            # 1600 vs 1000 (1.6x) and confirms it.
+            def samples_by_commit(repo: Path) -> dict[str, dict[str, int]]:
+                before = run_git(repo, "rev-parse", "HEAD~2")
+                mid = run_git(repo, "rev-parse", "HEAD~1")
+                head = run_git(repo, "rev-parse", "HEAD")
+                return {
+                    before: {"hot/slow": 1000},
+                    mid: {"hot/slow": 1600},
+                    head: {"hot/slow": 1600},
+                }
+
+            proc, outputs, report_file, repo = self.run_confirm_cli(
+                Path(tmp),
+                current_output="test hot/slow ... bench: 1,600 ns/iter (+/- 10)\n",
+                baseline_benches=[{"name": "hot/slow", "value": 1000}],
+                head_timings={},
+                base_timings={},
+                commits=[
+                    {"crate-a/src/lib.rs": "pub fn v() -> u32 { 1 }\n"},
+                    {"crate-a/src/lib.rs": "pub fn v() -> u32 { 2 }\n"},
+                    {"docs/guide.md": "docs-only follow-up commit\n"},
+                ],
+                base_ref="HEAD~2",
+                commit_samples_fn=samples_by_commit,
+            )
+            before_short = run_git(repo, "rev-parse", "HEAD~2")[:8]
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertEqual(outputs["confirmed"], "true")
+            self.assertEqual(outputs["confirmed_count"], "1")
+            self.assertTrue(report_file.exists())
+            report = report_file.read_text(encoding="utf-8")
+            self.assertIn(before_short, report)
+            self.assertIn("+60.0%", report)
+
+    def test_missing_before_sha_falls_back_to_head_parent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, outputs, report_file, _ = self.run_confirm_cli(
+                Path(tmp),
+                current_output="test hot/slow ... bench: 1,650 ns/iter (+/- 10)\n",
+                baseline_benches=[{"name": "hot/slow", "value": 1000}],
+                head_timings={"hot/slow": [1600, 1600, 1600]},
+                base_timings={"hot/slow": [1000, 1000, 1000]},
+                base_ref="0" * 40,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertEqual(outputs["confirmed"], "true")
+            self.assertTrue(report_file.exists())
+            self.assertIn("falling back to HEAD~1", proc.stderr)
+
+    def test_missing_before_sha_and_no_parent_skips_ab_gracefully(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, outputs, report_file, _ = self.run_confirm_cli(
+                Path(tmp),
+                current_output="test hot/slow ... bench: 1,650 ns/iter (+/- 10)\n",
+                baseline_benches=[{"name": "hot/slow", "value": 1000}],
+                head_timings={"hot/slow": [1600, 1600, 1600]},
+                base_timings={},
+                commits=[{"crate-a/src/lib.rs": "pub fn v() -> u32 { 1 }\n"}],
+                base_ref="0" * 40,
             )
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
             self.assertEqual(outputs["confirmed"], "false")

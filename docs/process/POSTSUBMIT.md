@@ -68,10 +68,12 @@ gets to check that the revert itself builds.
 
 ## Benchmark regression (`benchmark_regression.yaml`)
 
-At job start, `scripts/benchmark_regression.py classify-changes` diffs the
-commit against `HEAD~1`. Commits that touch only tests, documentation
+At job start, `scripts/benchmark_regression.py classify-changes` diffs the push
+range (`github.event.before..HEAD`). Pushes that touch only tests, documentation
 (`docs/` or `*.md`), or `.github/workflows/` skip benchmark execution and
-regression gating and finish green immediately.
+regression gating and finish green immediately. If `github.event.before` is
+missing, all-zeros (e.g. a new branch), or absent from local git history, the
+classifier conservatively runs benchmarks rather than falling back to `HEAD~1`.
 
 For all other commits, the job runs
 `cargo bench --workspace --benches -- --output-format bencher` and feeds the
@@ -86,10 +88,11 @@ confirm-regressions` compares `benchmark_results/output.txt` against the
 previous distinct commit in `gh-pages` to find candidate regressions above
 **125%**, then confirms only the flagged benchmark targets (capped at 10
 candidates and a 20-minute budget) with a **same-runner paired A/B run**:
-`HEAD` and `HEAD~1` (in a detached `git worktree` with its own
-`CARGO_TARGET_DIR`) are benchmarked back-to-back across 3 paired rounds on the
-same VM. If every candidate's paired median stays within **25%**, the job
-concludes `success` and posts no alert.
+`HEAD` and the push's `before` commit (`github.event.before`, falling back to
+`HEAD~1` if `before` is unavailable in history, in a detached `git worktree`
+with its own `CARGO_TARGET_DIR`) are benchmarked back-to-back across 3 paired
+rounds on the same VM. If every candidate's paired median stays within **25%**,
+the job concludes `success` and posts no alert.
 
 When the same-runner paired median reproduces a slowdown above **25%**, the job
 fails and reports the affected benchmark names and paired timings to the single
