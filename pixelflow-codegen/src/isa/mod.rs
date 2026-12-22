@@ -61,7 +61,8 @@ pub enum Isa {
 
 impl Isa {
     /// Every tier, in the order `PIXELFLOW_ISA`'s error message lists them.
-    const ALL: [Self; 3] = [Self::Avx2, Self::Avx512, Self::Neon];
+    /// Ahead-of-time code is emitted for each (`crate::aot`).
+    pub const ALL: [Self; 3] = [Self::Avx2, Self::Avx512, Self::Neon];
 
     /// The name `PIXELFLOW_ISA` spells this tier as, and a summary prints.
     #[must_use]

@@ -123,7 +123,7 @@ impl<'a> ValueFolds<'a> {
                 ValueFold::Unread => readers[fold] = ValueFold::ReadBy(reader),
             }
             let as_an_arm = matches!(
-                (*reader, &*reader.kids()),
+                (reader.get(), &*reader.kids()),
                 (ExprData::Op(OpKind::If), &[mask, if_true, if_false])
                     if if_true == fold && mask != fold && if_false != fold
             );
@@ -333,12 +333,12 @@ pub(crate) fn arena_to_schedule(
             mapped
         };
 
-        let sched_op = match (*n, &*kids) {
+        let sched_op = match (n.get(), &*kids) {
             (ExprData::Placeholder(identity), _) => {
                 panic!("arena_to_schedule: fold index scope {identity} escaped without its binder")
             }
-            (ExprData::Var(i), _) => match Binder::from_var(i) {
-                None if i < Variance::VARIABLES => panic!(
+            (ExprData::Var(i), _) => match Binder::from_var(*i) {
+                None if *i < Variance::VARIABLES => panic!(
                     "arena_to_schedule: Var({i}) is a coordinate or a retired axis, which \
                      the lowering pipeline substitutes away or refuses -- this schedule was \
                      built without it"
@@ -351,14 +351,14 @@ pub(crate) fn arena_to_schedule(
                 Some(b) if lane == Some(b) => ScheduledOp::Lanes,
                 Some(b) => ScheduledOp::Var(b),
             },
-            (ExprData::Const(lit), _) => ScheduledOp::Const(lane_pattern(lit)),
+            (ExprData::Const(lit), _) => ScheduledOp::Const(lane_pattern(*lit)),
             (ExprData::Param(i), _) => {
                 panic!("ExprData::Param({i}) reached the JIT emitter: a `Param` has no value")
             }
             (ExprData::Buffer(id), _) => ScheduledOp::Table(id.0),
             // Per-call arguments occupy fixed offsets regardless of table count.
             (ExprData::Uniform(u), _) => {
-                let (ctx_slot, offset) = match origin.iter().position(|&o| o == u) {
+                let (ctx_slot, offset) = match origin.iter().position(|&o| o == *u) {
                     Some(axis) => (1, axis as u64),
                     None => (0, u.0),
                 };
@@ -384,20 +384,20 @@ pub(crate) fn arena_to_schedule(
                 id_map[n] = operand;
                 continue;
             }
-            (ExprData::Op(op), &[child]) => ScheduledOp::Unary(legal(op), map_child(child)),
+            (ExprData::Op(op), &[child]) => ScheduledOp::Unary(legal(*op), map_child(child)),
             // Shl/Shr fold their Const shift-count operand into an immediate, so
             // the count never becomes a scheduled value (matching the imm-only
             // hardware shift encoders). The count const may still appear as its
             // own schedule entry (harmless/unused) if shared.
             (ExprData::Op(op @ (OpKind::Shl | OpKind::Shr)), &[a, b]) => {
                 let amount = match *b {
-                    ExprData::Const(Lit::Real(v)) => shift_immediate(op, v),
+                    ExprData::Const(Lit::Real(v)) => shift_immediate(*op, v),
                     _ => panic!(
                         "{:?} shift count must be a real Const (lowering guarantees this)",
                         op
                     ),
                 };
-                ScheduledOp::ShiftImm(legal(op), map_child(a), amount)
+                ScheduledOp::ShiftImm(legal(*op), map_child(a), amount)
             }
             // RawGather's buffer leaf is its base pointer's def, mapped like
             // any other child. An index the lane binder does not reach is one
@@ -427,9 +427,9 @@ pub(crate) fn arena_to_schedule(
                  either eliminates Dwrt or refuses to compile, so a survivor \
                  means this schedule was built without the lowering pipeline."
             ),
-            (ExprData::Op(op), &[a, b]) => match CompareOp::of(op) {
+            (ExprData::Op(op), &[a, b]) => match CompareOp::of(*op) {
                 Some(compare) => ScheduledOp::Compare(compare, map_child(a), map_child(b)),
-                None => ScheduledOp::Binary(legal(op), map_child(a), map_child(b)),
+                None => ScheduledOp::Binary(legal(*op), map_child(a), map_child(b)),
             },
             (ExprData::Op(OpKind::MulAdd), &[a, b, c]) => {
                 ScheduledOp::MulAdd(map_child(a), map_child(b), map_child(c))
@@ -437,7 +437,7 @@ pub(crate) fn arena_to_schedule(
             (ExprData::Op(OpKind::If), &[a, b, c]) => {
                 ScheduledOp::If(map_child(a), map_child(b), map_child(c))
             }
-            (ExprData::Op(op), &[_, _, _]) => not_legal(op),
+            (ExprData::Op(op), &[_, _, _]) => not_legal(*op),
             // Same unreachable precondition as `Dwrt` above: `passes::legalize_back`
             // runs `expand_refs` first in every compile entry point, so a
             // reference here means this schedule was built without the

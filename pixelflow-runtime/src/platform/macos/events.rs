@@ -4,7 +4,7 @@
 
 use crate::api::private::WindowId;
 use crate::display::messages::DisplayEvent;
-use crate::input::{KeySymbol, Modifiers};
+use crate::input::{KeySymbol, Modifiers, MouseButton};
 use crate::platform::macos::cocoa::{NSEvent, event_type};
 
 /// Maps an `NSEvent` to a `DisplayEvent`, if applicable.
@@ -27,31 +27,23 @@ pub fn map_event(event: NSEvent, window_height: f64) -> Option<DisplayEvent> {
                 text: Some(text),
             })
         }
-        event_type::LEFT_MOUSE_DOWN | event_type::RIGHT_MOUSE_DOWN => {
+        event_type::LEFT_MOUSE_DOWN
+        | event_type::RIGHT_MOUSE_DOWN
+        | event_type::OTHER_MOUSE_DOWN => {
             let pos = event.location_in_window();
-            let button = match ty {
-                event_type::LEFT_MOUSE_DOWN => 1,
-                event_type::RIGHT_MOUSE_DOWN => 3,
-                _ => 1,
-            };
             Some(DisplayEvent::MouseButtonPress {
                 id: WindowId::PRIMARY,
-                button,
+                button: map_mouse_button(event.button_number()),
                 x: pos.x as i32,
                 y: (window_height - pos.y) as i32,
                 modifiers: map_modifiers(event.modifier_flags()),
             })
         }
-        event_type::LEFT_MOUSE_UP | event_type::RIGHT_MOUSE_UP => {
+        event_type::LEFT_MOUSE_UP | event_type::RIGHT_MOUSE_UP | event_type::OTHER_MOUSE_UP => {
             let pos = event.location_in_window();
-            let button = match ty {
-                event_type::LEFT_MOUSE_UP => 1,
-                event_type::RIGHT_MOUSE_UP => 3,
-                _ => 1,
-            };
             Some(DisplayEvent::MouseButtonRelease {
                 id: WindowId::PRIMARY,
-                button,
+                button: map_mouse_button(event.button_number()),
                 x: pos.x as i32,
                 y: (window_height - pos.y) as i32,
                 modifiers: map_modifiers(event.modifier_flags()),
@@ -59,7 +51,8 @@ pub fn map_event(event: NSEvent, window_height: f64) -> Option<DisplayEvent> {
         }
         event_type::MOUSE_MOVED
         | event_type::LEFT_MOUSE_DRAGGED
-        | event_type::RIGHT_MOUSE_DRAGGED => {
+        | event_type::RIGHT_MOUSE_DRAGGED
+        | event_type::OTHER_MOUSE_DRAGGED => {
             let pos = event.location_in_window();
             Some(DisplayEvent::MouseMove {
                 id: WindowId::PRIMARY,
@@ -82,6 +75,26 @@ pub fn map_event(event: NSEvent, window_height: f64) -> Option<DisplayEvent> {
             })
         }
         _ => None,
+    }
+}
+
+/// Offset from Cocoa `NSEvent.buttonNumber` (3 = back, 4 = forward, ...) to
+/// X11 button numbering (8 = back, 9 = forward, ...; 4..=7 are scroll axes).
+const COCOA_TO_X11_EXTRA_BUTTON_OFFSET: isize = 5;
+
+fn map_mouse_button(button_number: isize) -> MouseButton {
+    match button_number {
+        0 => MouseButton::Left,
+        1 => MouseButton::Right,
+        2 => MouseButton::Middle,
+        other @ 3.. => {
+            let x11_button = other
+                .checked_add(COCOA_TO_X11_EXTRA_BUTTON_OFFSET)
+                .and_then(|n| u8::try_from(n).ok())
+                .unwrap_or_else(|| panic!("macOS mouse buttonNumber {other} exceeds X11 u8 range"));
+            MouseButton::Other(x11_button)
+        }
+        other => panic!("unexpected negative macOS mouse buttonNumber {other}"),
     }
 }
 
@@ -218,5 +231,41 @@ fn map_key(code: u16) -> KeySymbol {
         0x39 => KeySymbol::CapsLock,
         0x6E => KeySymbol::Menu, // kVK_ContextualMenu
         _ => KeySymbol::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cocoa_mouse_buttons_map_left_right_middle_and_x11_numbered_extra_buttons() {
+        assert_eq!(map_mouse_button(0), MouseButton::Left);
+        assert_eq!(map_mouse_button(1), MouseButton::Right);
+        assert_eq!(map_mouse_button(2), MouseButton::Middle);
+        assert_eq!(map_mouse_button(3), MouseButton::Other(8));
+        assert_eq!(map_mouse_button(4), MouseButton::Other(9));
+        assert_eq!(map_mouse_button(250), MouseButton::Other(255));
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds X11 u8 range")]
+    fn cocoa_mouse_button_past_x11_u8_max_panics() {
+        let _ = map_mouse_button(251);
+    }
+
+    #[test]
+    #[should_panic(expected = "unexpected negative macOS mouse buttonNumber")]
+    fn cocoa_negative_mouse_button_panics() {
+        let _ = map_mouse_button(-1);
+    }
+
+    #[test]
+    fn cocoa_other_mouse_events_are_spatial() {
+        assert!(event_type::is_spatial(event_type::OTHER_MOUSE_DOWN));
+        assert!(event_type::is_spatial(event_type::OTHER_MOUSE_UP));
+        assert!(event_type::is_spatial(event_type::OTHER_MOUSE_DRAGGED));
+        assert!(!event_type::is_spatial(event_type::KEY_DOWN));
+        assert!(!event_type::is_spatial(event_type::SCROLL_WHEEL));
     }
 }

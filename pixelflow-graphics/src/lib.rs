@@ -24,14 +24,30 @@
 //! CPU workers claim bands aligned to the compiled traversal. On macOS
 //! the `metal` feature also supports a BGRA surface through the runtime.
 //!
-//! ## Geometry and lighting
+//! ## Maps, unit fields, geometry, noise, warps, and lighting
 //!
-//! [`sdf::Point`] groups antialiased hits with conservative bounds.
+//! [`coord::Map`] models smooth 2-D coordinate maps (`ℝ² → ℝ²`) with
+//! contravariant pullback ([`coord::Map::apply`], [`coord::Map::pull`]),
+//! diagram composition ([`coord::Map::then`]), and canonical generators
+//! (`translate`, `scale`, `rotate`, `fold_radial`, `segment`, `tile`,
+//! `refract`, `curl`). [`unit::Unit`] models closed `[0, 1]` scalar fields
+//! with explicit `Real → Unit` transfers (`ramp`, `smooth`, `optical`,
+//! `from_signed`) and clamp-free closed algebra.
+//! [`sdf::Point`] groups antialiased hits with conservative bounds, while
+//! [`sdf::aa`], [`sdf::bloom`], and [`sdf::segment_frame`] operate directly on
+//! raw signed distance fields. [`noise`] provides periodic value, gradient,
+//! fBm, and domain-warped noise fields. [`warp::Warp`] composes additive 2-D
+//! coordinate displacements (shake, punch, shockwave, swirl) alongside
+//! [`warp::vignette`], [`warp::luma`], and [`warp::chromatic`].
 //! [`lighting::CutoutLight`] queries the same contour for directional
-//! visibility and contact darkening. [`lighting::DiffuseSh`] supplies
-//! diffuse environment light. For analytic 3-D scenes, [`scene3d::Ray`]
-//! intersects spheres and planes. [`scene3d::Hit::select`] chooses the
-//! material or the background.
+//! visibility and contact darkening, [`lighting::DiffuseSh`] supplies
+//! diffuse environment light, and [`lighting::radial_falloff`] / [`lighting::star8`]
+//! provide compact 2-D falloffs and glints. For analytic 3-D scenes under the
+//! fixed observer at the origin, [`scene3d::Ray`] intersects spheres and
+//! horizontal/depth planes ([`scene3d::Plane::at_height`], [`scene3d::Plane::at_depth`]),
+//! supports pinhole projection, reflection, Snell refraction, Schlick
+//! [`scene3d::fresnel`], and heightfield [`scene3d::height_normal`].
+//! [`scene3d::Hit::select`] chooses the material or the background.
 //!
 //! ## Menus and HUDs
 //!

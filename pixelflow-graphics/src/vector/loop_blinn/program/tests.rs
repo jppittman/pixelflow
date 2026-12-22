@@ -94,7 +94,10 @@ fn a_piece_is_one_term_through_either_definition() {
             written_arena.display(written_root)
         );
         let values = |form: &pixelflow_ir::key::Canonical| -> Vec<u32> {
-            form.uniforms.iter().map(|u| u.default.to_bits()).collect()
+            form.uniforms
+                .iter()
+                .map(|u| u.default.expect("a value").to_bits())
+                .collect()
         };
         assert_eq!(values(&built_form), values(&written_form), "{row:?}");
     }
@@ -163,7 +166,7 @@ fn every_ascii_glyph_drawn_by_its_count_s_program_draws_the_builders_pixels() {
             let declared: Vec<f32> = glyph(ink(&instances), Bounds { x0, y0, x1, y1 })
                 .uniforms()
                 .iter()
-                .map(|uniform| uniform.default)
+                .map(|uniform| uniform.default.expect("a value"))
                 .collect();
             assert_eq!(
                 declared, rows.block,
@@ -228,7 +231,7 @@ fn estimates_and_derivatives(arena: &ExprArena, root: ExprId) -> usize {
         .descendants()
         .filter(|n| {
             matches!(
-                (**n, n.child_count()),
+                (n.get(), n.child_count()),
                 (ExprData::Op(OpKind::Recip | OpKind::Rsqrt), 1) | (ExprData::Op(OpKind::Dwrt), 2)
             )
         })

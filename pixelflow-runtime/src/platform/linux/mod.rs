@@ -1,3 +1,4 @@
+pub mod audio;
 mod connection;
 pub mod events;
 mod memory;
@@ -6,6 +7,7 @@ mod refresh;
 mod screen_format;
 pub mod window;
 
+pub use audio::LinuxAudioSink;
 pub use platform::{LinuxOps, set_shared_waker};
 
 /// Where a Linux frame's pixels live: a MIT-SHM segment the X server reads in

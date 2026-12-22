@@ -14,6 +14,8 @@
 ## Contract
 - A grid thread computes one sample. The program owns its resources through
   completion. A surface uses the declared extent, pitch and BGRA byte order.
+- A completed plane owns its detached output. A staged program can accept it
+  as an immutable input only at its declared extent and on the same device.
 - Report device, compilation and execution failures to the caller.
 
 ## Enforced by

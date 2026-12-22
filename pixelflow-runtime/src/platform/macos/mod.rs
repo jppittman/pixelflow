@@ -1,5 +1,6 @@
 //! macOS platform support.
 
+pub mod audio;
 pub mod cocoa;
 mod display_link;
 pub mod events;
@@ -8,6 +9,7 @@ mod surface;
 pub mod sys;
 pub mod window;
 
+pub use audio::MacAudioSink;
 pub use platform::MetalOps;
 pub use window::Presentation;
 

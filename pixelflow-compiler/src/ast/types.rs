@@ -115,6 +115,9 @@ pub(crate) fn bare_name(ty: &Type) -> Option<&Ident> {
     }
 }
 
+/// The names of the language's own types.
+pub(crate) const PRIMITIVES: [&str; 4] = ["f32", "u32", "bool", "usize"];
+
 /// Whether `ty` is exactly `f32`: the one type a fold's terms, a kernel's
 /// coordinates and value, and the one conversion's target, may name.
 pub(crate) fn is_f32(ty: &Type) -> bool {

@@ -40,3 +40,13 @@ Recent history favors short, imperative commits with optional conventional prefi
 
 ## Architecture Notes
 Preserve the repository boundary: PixelFlow crates stay general-purpose, while PTY, ANSI, and terminal state handling belong in `core-term`. Keep dependencies minimal and handle `Result` values explicitly; workspace lints deny ignored must-use results.
+
+### Platform Encapsulation & Web Boundary (Hard Rule for Agents)
+Do **not** write platform-gnostic code, platform-specific forks, or new `target_os` / `target_arch` / `wasi` / `wasm32` checks without **explicit human authorization**.
+
+- **Three allowed target-selection seams only**:
+  1. `pixelflow-codegen/src/mod.rs` — CPU ISA (`x86_64`, `aarch64`, `wasm32`) and GPU driver/shader codegen (`metal`, `webgpu`).
+  2. `pixelflow-core/src/lattice/` (`lattice/backend/mod.rs`, `lattice/mod.rs`) — `LatticeBackend` (`Cpu`, `Metal`, `WebGpu`).
+  3. `pixelflow-runtime/src/platform/` & `pixelflow-runtime/src/engine_troupe/launch/` — OS drivers (`linux/`, `macos/`, `web/`).
+- **No single-platform files or crates**: Do not add a web-only (or any single-OS) crate, file, or API without an existing parallel for Linux **and** macOS unless a human explicitly authorizes it. All browser host glue belongs inside `pixelflow-runtime/src/platform/web/`.
+- **Never exclude the JIT or threads**: Do not add `cfg` gates that compile out the JIT, threads, rasterizer, or shared graphics/runtime modules on a target. Every target runs the same lattice, JIT, and scheduler architecture behind the three seams.

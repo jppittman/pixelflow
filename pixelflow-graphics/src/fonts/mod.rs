@@ -105,6 +105,7 @@
 //!
 pub mod atlas;
 pub mod cache;
+#[cfg(any(unix, windows))]
 pub mod loader;
 pub use crate::vector::{loop_blinn, outline};
 pub mod text;
@@ -118,7 +119,16 @@ pub use outline::{Affine, Contour, ContourError, Outline, Segment};
 pub use ttf::Font;
 
 // Re-export loader types
-pub use loader::{DataSource, EmbeddedSource, FontSource, LoadedFont, MmapSource};
+#[cfg(any(unix, windows))]
+pub use loader::DataSource;
+#[cfg(any(unix, windows))]
+pub use loader::EmbeddedSource;
+#[cfg(any(unix, windows))]
+pub use loader::FontSource;
+#[cfg(any(unix, windows))]
+pub use loader::LoadedFont;
+#[cfg(any(unix, windows))]
+pub use loader::MmapSource;
 
 // Re-export text
 pub use text::text;

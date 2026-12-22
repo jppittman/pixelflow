@@ -24,19 +24,19 @@ fn literal(n: Node<'_, ExprData>) -> Option<f32> {
 // Recognize the open interval (0, 2r). Never infer a crop from one
 // consumer if another can demand the same expression outside that crop.
 fn restrict(a: &ExprArena, n: Node<'_, ExprData>, demand: &mut Demand) {
-    match (*n, &*n.kids()) {
+    match (n.get(), &*n.kids()) {
         (ExprData::Op(OpKind::BitAnd), &[l, r]) => {
             restrict(a, l, demand);
             restrict(a, r, demand);
         }
         (ExprData::Op(OpKind::Lt), &[lhs, radius]) => {
-            if let (ExprData::Op(OpKind::Abs), &[d]) = (*lhs, &*lhs.kids())
+            if let (ExprData::Op(OpKind::Abs), &[d]) = (lhs.get(), &*lhs.kids())
                 && let Some(r) = literal(radius)
                 && r > 0.
                 && r.is_finite()
             {
                 demand.bands.insert(a.id_of(d), r);
-                if let (ExprData::Op(OpKind::Sub), &[x, center]) = (*d, &*d.kids())
+                if let (ExprData::Op(OpKind::Sub), &[x, center]) = (d.get(), &*d.kids())
                     && literal(center) == Some(r)
                 {
                     demand.bounds.insert(a.id_of(x), 2. * r);
@@ -81,15 +81,15 @@ fn axes(a: &ExprArena) -> SideTable<Axis> {
         } else if !v.depends_on_x() && !v.depends_on_y() {
             Flat
         } else {
-            match (*node, &*node.kids()) {
-                (ExprData::Var(i @ 0..=1), _) => Linear(i, 1.),
+            match (node.get(), &*node.kids()) {
+                (ExprData::Var(i @ 0..=1), _) => Linear(*i, 1.),
                 (ExprData::Op(op @ (Add | Sub)), &[l, r]) => match (get(l), get(r)) {
                     (x, Flat) => x,
-                    (Flat, x) if op == Add => x,
+                    (Flat, x) if *op == Add => x,
                     (Product(i, d, Cos, u), Product(j, e, Sin, v))
                         if i != j && d == e && u == v =>
                     {
-                        Rotated(i, d, u, op == Sub)
+                        Rotated(i, d, u, *op == Sub)
                     }
                     _ => Unknown,
                 },
@@ -102,11 +102,11 @@ fn axes(a: &ExprArena) -> SideTable<Axis> {
                     } else {
                         (get(l), r)
                     };
-                    match (x, *k, &*k.kids()) {
+                    match (x, k.get(), &*k.kids()) {
                         (Linear(i, d), ExprData::Op(op @ (Cos | Sin)), &[u])
                             if matches!(get(u), Flat) =>
                         {
-                            Product(i, d, op, a.id_of(u))
+                            Product(i, d, *op, a.id_of(u))
                         }
                         _ => literal(k).map_or(Unknown, |n| x.scale(n)),
                     }
@@ -175,7 +175,9 @@ pub(super) fn infer(field: &Kernel) -> BTreeMap<Site, Footprint> {
     // reader hidden in a different caller also weakens its bounds.
     let mut calls = Vec::new();
     while a.at(root).names_a_kernel() {
-        root = open_calls(&mut a, root, |key, args, out| calls.push((key, args, out)));
+        root = open_calls(&mut a, root, |callee, args, out| {
+            calls.push((callee.key(), args, out));
+        });
     }
     let mut sites = BTreeMap::<ExprId, Vec<_>>::new();
     for (key, args, out) in calls {
@@ -220,7 +222,7 @@ fn visit(
             continue;
         };
         inspect(a.id_of(node), &required);
-        let guard = match (*node, &*node.kids()) {
+        let guard = match (node.get(), &*node.kids()) {
             (ExprData::Op(OpKind::If), &[guard, _, _]) => Some(guard),
             _ => None,
         };
@@ -293,7 +295,7 @@ pub(crate) fn readers(
             .iter()
             .filter_map(|(&guard, &arm)| {
                 let guard = a.at(guard);
-                let (ExprData::Op(OpKind::Lt), &[l, r]) = (*guard, &*guard.kids()) else {
+                let (ExprData::Op(OpKind::Lt), &[l, r]) = (guard.get(), &*guard.kids()) else {
                     return None;
                 };
                 let ExprData::Uniform(u) = *l else {
@@ -307,7 +309,7 @@ pub(crate) fn readers(
                 })
             })
             .collect();
-        let reads = a.dag().iter().filter_map(|n| match (*n, &*n.kids()) {
+        let reads = a.dag().iter().filter_map(|n| match (n.get(), &*n.kids()) {
             (ExprData::Op(OpKind::Gather), &[buf, x, y]) if a.id_of(buf) == id => {
                 Some([a.id_of(x), a.id_of(y)])
             }
