@@ -8,6 +8,7 @@ use crate::{
     schedule::schedule,
     selection::{LaneOp, LoopScope, Select, Selection},
 };
+use pixelflow_ir::kind::OpSet;
 use pixelflow_ir::{ExprArena, ExprId, LatticeShape, Lit};
 use std::fmt::Write;
 
@@ -59,7 +60,8 @@ pub(crate) fn sample<D: Dialect>(
         blocks: vec![0],
         output: None,
     };
-    let (body, lane) = schedule(LatticeShape::new([1, 1]), 1)
+    // No shader dialect has a table op: they reach it as word arithmetic.
+    let (body, lane) = schedule(LatticeShape::new([1, 1]), 1, OpSet::EMPTY)
         .then(Select(target))
         .run(arena.term(root))?;
     let value = match want {
@@ -339,6 +341,9 @@ impl<D: Dialect> Selection for Shader<D> {
                 let word = self.dialect.gather(slot, index.real::<D>());
                 return Ok(self.word(word));
             }
+            LaneOp::TableRow { .. } => crate::selection::not_native("a lookup's table row"),
+            LaneOp::Shuffle { .. } => crate::selection::not_native("a lookup's shuffle"),
+            LaneOp::Popcount(_) => crate::selection::not_native("a bit count"),
         };
         Ok(self.real(expr))
     }

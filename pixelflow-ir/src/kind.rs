@@ -263,6 +263,24 @@ op_table! {
     /// Arithmetic shift-right: `floor(i32 / 2^count)`, the sign bit shifted in.
     /// RHS is a `Const` shift amount, as for [`OpKind::Shr`].
     Sar = 59,
+
+    // --- Words as tables ---
+    /// The number of bits set in a word, `0..=32`.
+    Popcount = 60,
+    /// `Lookup(buffer, row, x)`: a sixteen-entry byte table applied to each
+    /// byte of a word. Byte `k` of the result is byte `x_k & 15` of the
+    /// table's row `row`, where a row is four words read as sixteen
+    /// little-endian bytes. `buffer` is a `Buffer` leaf four words wide; `row`
+    /// is a real, floored and clamped to the buffer's rows as `Gather`'s `y`
+    /// is. The table is an operand, so a bound one is replaced per call.
+    Lookup = 61,
+    /// The legalized `Lookup`, as `RawGather` is to `Gather`:
+    /// `RawLookup(buffer, word, x)` reads the sixteen bytes that start at the
+    /// already-clamped word index `word` (a real, truncated), and byte `k` of
+    /// the result is byte `x_k` of them. Its domain is a word whose every byte
+    /// is below sixteen; its one builder, `passes::legalize_back`, masks `x`
+    /// with `0x0f0f0f0f` first, so no other word reaches it.
+    RawLookup = 62,
 }
 
 impl OpKind {
@@ -460,7 +478,8 @@ impl OpKind {
             | Self::TruncToInt
             | Self::IntToFloat
             | Self::Bits
-            | Self::Float => 1,
+            | Self::Float
+            | Self::Popcount => 1,
 
             Self::Add
             | Self::Sub
@@ -490,7 +509,7 @@ impl OpKind {
             | Self::Dwrt
             | Self::RawGather => 2,
 
-            Self::MulAdd | Self::If | Self::Gather => 3,
+            Self::MulAdd | Self::If | Self::Gather | Self::Lookup | Self::RawLookup => 3,
 
             // The body. The algebra, the binder and a known bound are the
             // node's own metadata ([`FoldHeader`](crate::FoldHeader)) rather
@@ -572,6 +591,9 @@ impl OpKind {
             Self::IMin => "imin",
             Self::IMax => "imax",
             Self::Sar => "sar",
+            Self::Popcount => "popcount",
+            Self::Lookup => "lookup",
+            Self::RawLookup => "raw_lookup",
         }
     }
 
@@ -640,6 +662,9 @@ impl OpKind {
             "imin" => Some(Self::IMin),
             "imax" => Some(Self::IMax),
             "sar" => Some(Self::Sar),
+            "popcount" => Some(Self::Popcount),
+            "lookup" => Some(Self::Lookup),
+            "raw_lookup" => Some(Self::RawLookup),
             _ => None,
         }
     }
@@ -759,6 +784,10 @@ impl OpKind {
             | Self::IMax
             | Self::Sar => 1,
             Self::IMul => 10,
+            // A byte shuffle against a hoisted table row, and the bit count:
+            // one or a few instructions where a target has them, a dozen word
+            // ops where it does not.
+            Self::Popcount | Self::Lookup | Self::RawLookup => 12,
             // A reinterpretation is the same register: no instruction.
             Self::Bits | Self::Float => 0,
             // Dwrt must be rewritten away before extraction; price it so the
@@ -840,7 +869,8 @@ impl OpKind {
     /// - Uniform/Param (unbound scalar slots — a uniform's value arrives per
     ///   call and a `Param` has none, so a generator cannot synthesize one
     ///   that evaluates)
-    /// - `BitXor`..`Sar` (word arithmetic — type-invalid on a float)
+    /// - `BitXor`..`RawLookup` (word arithmetic and tables — type-invalid on a
+    ///   float, and a lookup reads a bound table)
     #[must_use]
     pub const fn is_seed_op(self) -> bool {
         !matches!(
@@ -868,14 +898,18 @@ impl OpKind {
                 | Self::IMin
                 | Self::IMax
                 | Self::Sar
+                | Self::Popcount
+                | Self::Lookup
+                | Self::RawLookup
         )
     }
 
     /// Evaluate a unary operation on a constant argument.
     ///
     /// Returns `None` for non-unary operations, operations that can't be
-    /// evaluated at compile time, and an argument of the wrong type: `Float`
-    /// and `IntToFloat` take an integer, every other unary op a real.
+    /// evaluated at compile time, and an argument of the wrong type: `Float`,
+    /// `IntToFloat` and `Popcount` take an integer, every other unary op a
+    /// real.
     #[must_use]
     pub fn eval_unary(self, x: Lit) -> Option<Lit> {
         let x = match x {
@@ -884,6 +918,7 @@ impl OpKind {
                 return match self {
                     Self::IntToFloat => Some(Lit::Real(i as f32)),
                     Self::Float => Some(Lit::Real(f32::from_bits(i as u32))),
+                    Self::Popcount => Some(Lit::Int(i.count_ones() as i32)),
                     _ => None,
                 };
             }
@@ -953,6 +988,9 @@ impl OpKind {
                 | Self::IMin
                 | Self::IMax
                 | Self::Sar
+                | Self::Popcount
+                | Self::Lookup
+                | Self::RawLookup
         )
     }
 
@@ -1565,6 +1603,8 @@ mod method_names {
             OpKind::Buffer,
             OpKind::Gather,
             OpKind::RawGather,
+            OpKind::Lookup,
+            OpKind::RawLookup,
             OpKind::Uniform,
             OpKind::Reduce,
         ] {
@@ -1774,6 +1814,9 @@ mod algebraic_properties {
         OpKind::IMin,
         OpKind::IMax,
         OpKind::Sar,
+        OpKind::Popcount,
+        OpKind::Lookup,
+        OpKind::RawLookup,
     ];
 
     #[test]
@@ -1809,6 +1852,9 @@ mod algebraic_properties {
         OpKind::IMin,
         OpKind::IMax,
         OpKind::Sar,
+        OpKind::Popcount,
+        OpKind::Lookup,
+        OpKind::RawLookup,
     ];
 
     #[test]
@@ -1876,7 +1922,8 @@ mod algebraic_properties {
                 | OpKind::TruncToInt
                 | OpKind::IntToFloat
                 | OpKind::Bits
-                | OpKind::Float => 1,
+                | OpKind::Float
+                | OpKind::Popcount => 1,
 
                 OpKind::Add
                 | OpKind::Sub
@@ -1906,7 +1953,11 @@ mod algebraic_properties {
                 | OpKind::Dwrt
                 | OpKind::RawGather => 2,
 
-                OpKind::MulAdd | OpKind::If | OpKind::Gather => 3,
+                OpKind::MulAdd
+                | OpKind::If
+                | OpKind::Gather
+                | OpKind::Lookup
+                | OpKind::RawLookup => 3,
 
                 OpKind::Reduce => 1,
             };

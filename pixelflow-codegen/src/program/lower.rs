@@ -384,6 +384,8 @@ pub(crate) fn arena_to_schedule(
                 id_map[n] = operand;
                 continue;
             }
+            // A bit count the target keeps: every other is word arithmetic by now.
+            (ExprData::Op(OpKind::Popcount), &[child]) => ScheduledOp::Popcount(map_child(child)),
             (ExprData::Op(op), &[child]) => ScheduledOp::Unary(legal(*op), map_child(child)),
             // Shl/Shr/Sar fold their Const shift-count operand into an immediate, so
             // the count never becomes a scheduled value (matching the imm-only
@@ -414,6 +416,32 @@ pub(crate) fn arena_to_schedule(
                 } else {
                     ScheduledOp::Gather(map_child(idx), map_child(buf))
                 }
+            }
+            // A lookup the target keeps (`IsaBackend::NATIVE`) is two defs:
+            // the table's row, which varies only as the row does and so is
+            // placed out of every loop the row is invariant in, and the
+            // shuffle of `x`'s bytes against it. `legalize_back` keeps a
+            // lookup only where its row is lane-invariant, since the row is
+            // read from lane 0.
+            (ExprData::Op(OpKind::RawLookup), &[buf, row, x]) => {
+                assert!(
+                    matches!(*buf, ExprData::Buffer(_)),
+                    "RawLookup's first child must be a Buffer leaf, got {:?}",
+                    *buf
+                );
+                assert!(
+                    lane_uniform(row),
+                    "arena_to_schedule: a RawLookup's row varies across the lanes; \
+                     legalize_back keeps only a lane-invariant one"
+                );
+                let table = ValueId(next_id);
+                next_id += 1;
+                schedule.push(Def {
+                    value: table,
+                    op: ScheduledOp::TableRow(map_child(row), map_child(buf)),
+                    variance: variance[row].union(variance[buf]),
+                });
+                ScheduledOp::Shuffle(table, map_child(x))
             }
             // Unreachable precondition: every compile entry point runs
             // `passes::lower_dwrt` before scheduling, which either rewrites

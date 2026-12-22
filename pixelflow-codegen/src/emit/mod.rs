@@ -88,6 +88,7 @@ use core::marker::PhantomData;
 
 use crate::error::CompileError;
 use crate::isa::Isa;
+use pixelflow_ir::kind::OpSet;
 
 /// The constant pool's alignment: one NEON pool entry, so every `LDR Qt` from
 /// it is an aligned vector load. x86's four-byte entries need no alignment and
@@ -620,6 +621,10 @@ trait IsaBackend: Sized + 'static {
     const POOL_REACH: u64;
     /// Number of independent full vectors to schedule in one column iteration.
     const COLUMN_BATCHES: u32 = 1;
+    /// The table ops (`Lookup`, `Popcount`) this machine has an instruction
+    /// for: `passes::legalize_back` keeps these and writes every other in word
+    /// arithmetic, so [`IsaBackend::lane`] is never handed an op outside it.
+    const NATIVE: OpSet;
 
     // Selection. Operands are values; the driver resolved them.
     fn lane(
@@ -792,7 +797,7 @@ pub struct CompileResult {
 pub(crate) fn machine<P, F>(isa: Isa, front: F, input: P::Input) -> Result<Machine, CompileError>
 where
     P: Pass<Output = ScopedSchedule<Flow>>,
-    F: FnOnce(u32) -> P,
+    F: FnOnce(u32, OpSet) -> P,
 {
     match isa {
         Isa::Avx2 => compile_on::<avx2::Avx2, P, F>(front, input),
@@ -812,6 +817,17 @@ pub(crate) fn vector_bytes(isa: Isa) -> usize {
     }
 }
 
+/// The table ops `isa`'s backend has an instruction for
+/// ([`IsaBackend::NATIVE`]). The arms mirror [`machine`]'s.
+#[must_use]
+pub(crate) fn native_ops(isa: Isa) -> OpSet {
+    match isa {
+        Isa::Avx2 => avx2::Avx2::NATIVE,
+        Isa::Avx512 => avx512::Avx512::NATIVE,
+        Isa::Neon => aarch64::Neon::NATIVE,
+    }
+}
+
 /// Lanes in one vector of backend `B`: a lane is one `f32`.
 fn lanes_of<B: IsaBackend>() -> u32 {
     (B::FILE.vector_bytes() / core::mem::size_of::<f32>() as u64) as u32
@@ -823,12 +839,12 @@ fn compile_on<B, P, F>(front: F, input: P::Input) -> Result<Machine, CompileErro
 where
     B: IsaBackend,
     P: Pass<Output = ScopedSchedule<Flow>>,
-    F: FnOnce(u32) -> P,
+    F: FnOnce(u32, OpSet) -> P,
 {
     let pool = regalloc::resource::Pool::<B>::mint();
     let mut frame = regalloc::resource::Frame::empty(B::FILE.vector_bytes());
     let frame_bytes = FrameBytes::pending();
-    front(lanes_of::<B>())
+    front(lanes_of::<B>(), B::NATIVE)
         .then(crate::selection::Select(select::Native::<B>::new()))
         .then(regalloc::LinearScan {
             pool: &pool,
@@ -896,7 +912,6 @@ impl Machine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::tests::schedule_for;
     use crate::program::{BinaryOp, Layout, Nest, Own};
     use pixelflow_ir::LatticeShape;
     use pixelflow_ir::arena::{ExprArena, ExprId};
@@ -910,9 +925,11 @@ mod tests {
         shape: LatticeShape,
     ) -> Result<CompileResult, CompileError> {
         let scoped = Nest.then(Own).then(Layout);
-        let mut result =
-            compile_on::<B, _, _>(|_| scoped, schedule_for(term, shape, lanes_of::<B>()))?
-                .load()?;
+        let lowered = crate::schedule::legalization(shape, lanes_of::<B>(), B::NATIVE)
+            .then(crate::schedule::Lower)
+            .run(term)
+            .expect("legalize");
+        let mut result = compile_on::<B, _, _>(|_, _| scoped, lowered)?.load()?;
         result.code.tables = term.env().buffers.len();
         Ok(result)
     }
@@ -1688,6 +1705,41 @@ mod tests {
             emits(op, encoding, THREE_REGISTERS);
         }
         emits(OpKind::Sar, 0x4f3a_0420, TWO_REGISTERS);
+    }
+
+    /// A lookup and a bit count on NEON: `tbl` against one loaded row, and
+    /// `cnt` with two pairwise sums. The words are llvm-mc's for
+    /// `tbl v0.16b, {v1.16b}, v2.16b`, `cnt v0.16b, v1.16b`,
+    /// `uaddlp v0.8h, v1.16b` and `uaddlp v0.4s, v1.8h`, the registers
+    /// clear, since the allocator picks them.
+    #[test]
+    fn a_table_op_is_its_neon_instructions() {
+        use pixelflow_ir::arena::{BufferDecl, BufferIdentity};
+        use pixelflow_ir::{Bits, Kernel};
+        const TWO_REGISTERS: u32 = 0x0000_03FF;
+        const THREE_REGISTERS: u32 = 0x001F_03FF;
+
+        let holds = |kernel: Kernel, encoding: u32, registers: u32| {
+            let compiled = compile_for::<aarch64::Neon>(kernel.term(), POINT).expect("NEON emit");
+            let (words, _) = compiled.code.as_bytes().as_chunks::<4>();
+            assert!(
+                words
+                    .iter()
+                    .any(|word| u32::from_le_bytes(*word) & !registers == encoding & !registers),
+                "no {encoding:#010x}"
+            );
+        };
+        let table = BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 4,
+            height: 2,
+        };
+        let x = Kernel::x().bits();
+        let lookup = Bits::lookup(table, &Kernel::constant(1.0), &x).into_kernel();
+        holds(lookup, 0x4e02_0020, THREE_REGISTERS);
+        for encoding in [0x4e20_5820, 0x6e20_2820, 0x6e60_2820] {
+            holds(x.popcount().bits().into_kernel(), encoding, TWO_REGISTERS);
+        }
     }
 
     /// A fold whose bound is a value, on every backend from this host: the

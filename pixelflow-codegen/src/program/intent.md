@@ -24,8 +24,8 @@ for (§4); that is the input of `select` (§10).
   plus 16 cycles. Ordinary arms, table reads and folds keep their guards.
   Every select still joins its arms with a blend.
 - Which nodes define a value: a `Bits`/`Float` reinterpretation defines none
-  and takes no `ValueId` — lowering maps it to its operand, so no backend
-  meets it and it is zero instructions on every target (`lower.rs`).
+  (lowering maps it to its operand: zero instructions); a kept `RawLookup`
+  defines two, a `TableRow` placed by its row's variance and a `Shuffle` (`lower.rs`).
 - A fold's bounds in the schedule: `ScheduledOp::Reduce` carries the arena
   node's `lo` and `hi`; a value bound is an operand of the fold (`operands`),
   its loop's seed and its latch's end, and selection reads a known range with

@@ -19,6 +19,7 @@ use super::{
 use crate::error::CompileError;
 use crate::program::{BinaryOp, CompareOp, ShiftOp, UnaryOp};
 use alloc::vec::Vec;
+use pixelflow_ir::kind::{OpKind, OpSet};
 
 mod table;
 use table::*;
@@ -1169,6 +1170,9 @@ impl IsaBackend for Neon {
     /// The pool's base, once `enter` has defined it.
     type Anchors = Option<Value<Pointer>>;
     type Lane = Value<Vector>;
+    /// `TBL` against a row one `ldr q` hoisted: a lookup. `CNT` and two
+    /// pairwise sums: a bit count.
+    const NATIVE: OpSet = OpSet::EMPTY.with(OpKind::Lookup).with(OpKind::Popcount);
 
     // AAPCS64 callee-saves the low 64 bits of v8-v15, and a kernel has no
     // prologue that preserves them. The general file is every caller-saved
@@ -1303,6 +1307,19 @@ impl IsaBackend for Neon {
                 let addr = MemIndexed { base, index: at };
                 let loaded = define(b, |dst| Inst::LdrSIndexed { dst, addr });
                 define(b, |dst| Inst::DupLane0 { dst, src: loaded })
+            }
+            // The row's sixteen bytes, from the word lane 0 of the index names.
+            LaneOp::TableRow { base, index } => {
+                let index = define(b, |dst| Inst::FcvtzsX { dst, src: index });
+                let base = define(b, |dst| Inst::AddLsl2 { dst, base, index });
+                let addr = Mem { base, offset: 0 };
+                define(b, |dst| Inst::LdrQ { dst, addr })
+            }
+            LaneOp::Shuffle { table, x } => alu(b, Alu::Tbl, table, x),
+            LaneOp::Popcount(x) => {
+                let bytes = lanewise(b, Lanewise::Cnt, x);
+                let halves = lanewise(b, Lanewise::UaddlpBytes, bytes);
+                lanewise(b, Lanewise::UaddlpHalves, halves)
             }
         })
     }

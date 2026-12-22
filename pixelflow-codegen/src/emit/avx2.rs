@@ -266,6 +266,9 @@ impl X86 for Avx2 {
                 gathered
             }
             LaneOp::Broadcast { base, index } => x86_64::broadcast(b, base, index),
+            LaneOp::TableRow { base, index } => x86_64::table_row(b, base, index),
+            LaneOp::Shuffle { table, x } => x86_64::shuffle(b, table, x),
+            LaneOp::Popcount(_) => crate::selection::not_native("a bit count"),
         })
     }
 

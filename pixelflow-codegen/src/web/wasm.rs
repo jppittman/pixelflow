@@ -7,11 +7,15 @@ use crate::{
     schedule::schedule,
     selection::{LaneOp, LoopScope, Select, Selection},
 };
+use pixelflow_ir::kind::{OpKind, OpSet};
 use pixelflow_ir::{ExprArena, ExprId, LatticeShape};
 use wasm_encoder::{Instruction::*, *};
 
 type Error = Box<dyn std::error::Error>;
 const LANES: u32 = 4;
+/// The table ops SIMD128 has an instruction for: `i8x16.swizzle` against a
+/// `v128.load`ed row, and `i8x16.popcnt` with two pairwise sums.
+const NATIVE: OpSet = OpSet::EMPTY.with(OpKind::Lookup).with(OpKind::Popcount);
 
 /// Register width used by the SIMD emitter and its lattice schedule.
 #[must_use]
@@ -205,6 +209,21 @@ impl Code {
             self.push(I32x4ReplaceLane(lane));
         }
     }
+    /// The four words from the one lane 0 of `index` names, which legalization
+    /// clamped to the first word of a row.
+    fn table_row(&mut self, address: Address, index: Lane) {
+        let Address::Table { base, .. } = address else {
+            panic!("expected a table")
+        };
+        self.push(LocalGet(base));
+        self.push(LocalGet(index.0));
+        self.push(I32x4TruncSatF32x4U);
+        self.push(I32x4ExtractLane(0));
+        self.push(I32Const(2));
+        self.push(I32Shl);
+        self.push(I32Add);
+        self.push(V128Load(mem(0)));
+    }
     fn uniform(&mut self, abi: Abi, address: Address, element: u64) -> Result<(), CompileError> {
         let offset = u32::try_from(element)
             .ok()
@@ -380,6 +399,14 @@ impl Selection for Simd<'_> {
             LaneOp::Gather { base, index } => c.read(base, index, LANES as u8),
             LaneOp::Broadcast { base, index } => c.read(base, index, 1),
             LaneOp::Uniform { base, element } => c.uniform(self.abi, base, element)?,
+            LaneOp::TableRow { base, index } => c.table_row(base, index),
+            LaneOp::Shuffle { table, x } => c.binary(table, x, I8x16Swizzle),
+            LaneOp::Popcount(x) => {
+                c.push(LocalGet(x.0));
+                c.push(I8x16Popcnt);
+                c.push(I16x8ExtAddPairwiseI8x16U);
+                c.push(I32x4ExtAddPairwiseI16x8U);
+            }
         }
         Ok(c.lane())
     }
@@ -542,7 +569,7 @@ pub(super) fn pixels(
             width: w,
             offset,
         };
-        schedule(LatticeShape::new(shape), LANES)
+        schedule(LatticeShape::new(shape), LANES, NATIVE)
             .then(Select(target))
             .run(arena.term(root))?;
     }

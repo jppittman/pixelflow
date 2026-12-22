@@ -26,7 +26,10 @@ use pixelflow_ir::OpKind;
 ///   CSE.
 /// - The mask and integer-domain ops are the runtime tier's alone (see
 ///   [`Vocabulary::admits`]).
-/// - `RawGather` and `Seq` are built after the e-graph runs; sequencing is an
+/// - `Lookup` is `Gather`'s kind of op, a read of a bound table, and opaque
+///   for the same reason; `Popcount` is word arithmetic. Both are the runtime
+///   tier's alone.
+/// - `RawGather`, `RawLookup` and `Seq` are built after the e-graph runs; sequencing is an
 ///   effect, so no rule may name it and no e-graph holds it.
 /// - `Reduce` is held as its own node, `ENode::Reduce`, which carries its fold
 ///   header as a parameter; it is not an op over operands that a rule could name.
@@ -102,7 +105,10 @@ pub fn template_may_name(kind: OpKind) -> bool {
         | OpKind::IMul
         | OpKind::IMin
         | OpKind::IMax
-        | OpKind::Sar => false,
+        | OpKind::Sar
+        | OpKind::Popcount
+        | OpKind::Lookup
+        | OpKind::RawLookup => false,
     }
 }
 
@@ -141,8 +147,10 @@ impl Vocabulary {
     ///   or-fold, builds a `u32` pixel per lane; the production frame kernel
     ///   compiles with no CSE across its four channels unless these enter the
     ///   e-graph.
-    /// - The word arithmetic, `BitXor`..`Sar`, joins them for the same reason:
-    ///   a kernel over packed words shares its subterms only if they are held.
+    /// - The word arithmetic, `BitXor`..`Sar` and `Popcount`, joins them for
+    ///   the same reason: a kernel over packed words shares its subterms only
+    ///   if they are held. So does `Lookup`, a table read over words, held
+    ///   opaque like `Gather`: no fold can see through its table.
     ///
     /// No rewrite rule targets any of them, but admission is not fold-opacity:
     /// `ConstantFold` reads any `ENode::Op` or `ENode::Shift`, so every admitted
@@ -177,6 +185,8 @@ impl Vocabulary {
                     | OpKind::IMin
                     | OpKind::IMax
                     | OpKind::Sar
+                    | OpKind::Popcount
+                    | OpKind::Lookup
             );
         // Opaque in both: representable as structure (two gathers hash-cons
         // into one e-class iff buffer identity and all three operands match),
@@ -232,7 +242,7 @@ mod tests {
         OpKind::Dwrt,
     ];
 
-    const RUNTIME_ONLY: [OpKind; 15] = [
+    const RUNTIME_ONLY: [OpKind; 17] = [
         OpKind::TruncToInt,
         OpKind::IntToFloat,
         OpKind::IAdd,
@@ -248,6 +258,8 @@ mod tests {
         OpKind::IMin,
         OpKind::IMax,
         OpKind::Sar,
+        OpKind::Popcount,
+        OpKind::Lookup,
     ];
 
     fn frozen(vocabulary: Vocabulary) -> Vec<OpKind> {

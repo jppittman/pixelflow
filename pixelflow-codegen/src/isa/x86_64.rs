@@ -63,6 +63,8 @@ const AVX2_FLOOR: &[Feature] = &[
 ///   on any kernel with a comparison); the EVEX forms of the float logicals
 ///   `vandps`/`vorps`/`vxorps` (`BitAnd`/`BitOr`, `Neg`/`Abs`, the mask
 ///   blend); and EVEX `vpinsrq`. All DQ, not F.
+/// - `avx512bw` — `vpshufb zmm`, a lookup's byte shuffle (`Lookup`). BW,
+///   not F: an F+DQ part without BW would fault on any kernel with a lookup.
 const AVX512_TIER: &[Feature] = &[
     Feature {
         name: "avx512f",
@@ -71,6 +73,10 @@ const AVX512_TIER: &[Feature] = &[
     Feature {
         name: "avx512dq",
         present: || std::is_x86_feature_detected!("avx512dq"),
+    },
+    Feature {
+        name: "avx512bw",
+        present: || std::is_x86_feature_detected!("avx512bw"),
     },
 ];
 

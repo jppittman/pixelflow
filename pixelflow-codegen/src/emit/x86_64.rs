@@ -23,6 +23,7 @@ use super::{
 use crate::error::CompileError;
 use crate::program::{BinaryOp, CompareOp, ShiftOp, UnaryOp};
 use alloc::vec::Vec;
+use pixelflow_ir::kind::{OpKind, OpSet};
 
 // =============================================================================
 // The pointer class: an address between a general register and memory
@@ -489,6 +490,10 @@ impl<B: X86> IsaBackend for B {
     type Constant = u32;
     type Anchors = ();
     type Lane = B::Held;
+    /// `vpshufb` against a row `vbroadcasti128` hoisted: a lookup. A bit
+    /// count is word arithmetic on both tiers (`vpopcntd` is an optional
+    /// feature, not a tier's).
+    const NATIVE: OpSet = OpSet::EMPTY.with(OpKind::Lookup);
 
     // SysV has no callee-saved vector registers and the collapse ABI passes
     // no vector, so every vector register is the allocator's. The arguments
@@ -939,6 +944,31 @@ pub(super) fn broadcast<B: X86>(
     emit(b, |dst| Inst::BroadcastIndexed { dst, base, index })
 }
 
+/// A lookup table's row, the sixteen bytes from word `index` (lane 0,
+/// truncated), in every 128-bit lane.
+pub(super) fn table_row<B: X86>(
+    b: &mut Builder<B>,
+    base: Value<Pointer>,
+    index: Value<Vector>,
+) -> Value<Vector> {
+    let index = emit(b, |dst| Inst::Cvtt { dst, src: index });
+    emit(b, |dst| Inst::BroadcastRow { dst, base, index })
+}
+
+/// Each byte of `x` replaced by that entry of `table`, a [`table_row`].
+pub(super) fn shuffle<B: X86>(
+    b: &mut Builder<B>,
+    table: Value<Vector>,
+    x: Value<Vector>,
+) -> Value<Vector> {
+    emit(b, |dst| Inst::Alu {
+        op: Alu::Shuffle,
+        dst,
+        a: table,
+        b: x,
+    })
+}
+
 /// End the block: `jcc` to `edges.taken` when `flags` meet `cond`, else fall
 /// through to `edges.next`.
 pub(super) fn branch<B: X86>(b: &mut Builder<B>, cond: Cond, flags: Value<Flags>, edges: Edges) {
@@ -1224,6 +1254,9 @@ pub(super) enum Alu {
     IMin,
     /// `vpmaxsd`
     IMax,
+    /// `vpshufb`: each byte of `b` picks a byte of `a` within its 128-bit
+    /// lane. Every byte of `b` is below sixteen where selection emits it.
+    Shuffle,
 }
 
 /// A one-source instruction: `op dst, src`.
@@ -1556,6 +1589,7 @@ impl<S: Scheme> Opcode<S> {
             Alu::IMul => Self::m0f38_66(0x40),
             Alu::IMin => Self::m0f38_66(0x39),
             Alu::IMax => Self::m0f38_66(0x3D),
+            Alu::Shuffle => Self::m0f38_66(0x00),
         }
     }
 
@@ -1824,6 +1858,13 @@ pub(super) enum Inst<S: Stage, T: X86> {
         base: S::Read<Pointer>,
         index: S::Read<Integer>,
     },
+    /// `vbroadcasti128` (`vbroadcasti32x4` under EVEX) `dst, [base +
+    /// index*4]`: sixteen bytes of a plane into every 128-bit lane.
+    BroadcastRow {
+        dst: S::Write<Vector>,
+        base: S::Read<Pointer>,
+        index: S::Read<Integer>,
+    },
     /// An instruction only tier `T` has.
     Extra(T::Extra<S>),
 }
@@ -1911,6 +1952,11 @@ impl<T: X86> Inst<Selected, T> {
                 base: f.read(*base),
                 index: f.read(*index),
             },
+            Inst::BroadcastRow { dst, base, index } => Inst::BroadcastRow {
+                dst: f.write(dst),
+                base: f.read(*base),
+                index: f.read(*index),
+            },
             Inst::Extra(extra) => Inst::Extra(T::walk_extra(extra, f)),
         }
     }
@@ -1949,6 +1995,9 @@ impl<'m, T: X86> Inst<Bound<'m, T>, T> {
             Inst::Broadcast { dst, src } => Code::<T>::m0f38_66(0x18).rm(dst, &src.base, src.disp),
             Inst::BroadcastIndexed { dst, base, index } => {
                 Code::<T>::m0f38_66(0x18).rm_scaled4(dst, base, index)
+            }
+            Inst::BroadcastRow { dst, base, index } => {
+                Code::<T>::m0f38_66(0x5A).rm_scaled4(dst, base, index)
             }
             Inst::Extra(extra) => T::encode_extra(extra),
         }
@@ -2339,6 +2388,11 @@ mod tests {
                 &[0xc5, 0xf4, 0x57, 0xc2],
                 &[0x62, 0xf1, 0x74, 0x48, 0x57, 0xc2],
             ),
+            (
+                Alu::Shuffle,
+                &[0xc4, 0xe2, 0x75, 0x00, 0xc2],
+                &[0x62, 0xf2, 0x75, 0x48, 0x00, 0xc2],
+            ),
         ] {
             assert_eq!(Vex::alu(op).rrr(r0, r1, r2).as_bytes(), vex, "{op:?}");
             assert_eq!(Evex::alu(op).rrr(r0, r1, r2).as_bytes(), evex, "{op:?}");
@@ -2357,6 +2411,21 @@ mod tests {
                 .rrr(Numbered(17), Numbered(25), Numbered(9))
                 .as_bytes(),
             [0x62, 0xc2, 0x35, 0x40, 0x40, 0xc9]
+        );
+    }
+
+    /// A lookup table's row: `vbroadcasti128 ymm0, [rax + rcx*4]`, and the
+    /// same opcode under EVEX, `vbroadcasti32x4 zmm0, [rax + rcx*4]`.
+    #[test]
+    fn a_table_row_encodes_as_the_assembler_says() {
+        let (r0, base, index) = (Numbered(0), Numbered(0), Numbered(1));
+        assert_eq!(
+            Vex::m0f38_66(0x5A).rm_scaled4(r0, base, index).as_bytes(),
+            [0xc4, 0xe2, 0x7d, 0x5a, 0x04, 0x88]
+        );
+        assert_eq!(
+            Evex::m0f38_66(0x5A).rm_scaled4(r0, base, index).as_bytes(),
+            [0x62, 0xf2, 0x7d, 0x48, 0x5a, 0x04, 0x88]
         );
     }
 

@@ -48,10 +48,40 @@ pub(crate) enum LaneOp<L, P> {
         base: P,
         index: L,
     },
+    /// The four words from `base[index]`, lane 0's index, in every 128-bit
+    /// lane: a lookup table's row. Only a target whose `NATIVE` holds
+    /// `Lookup` is handed one.
+    TableRow {
+        base: P,
+        index: L,
+    },
+    /// Each byte of `x`, every one below sixteen, replaced by that byte of
+    /// `table`, a [`LaneOp::TableRow`]. Only a target whose `NATIVE` holds
+    /// `Lookup` is handed one.
+    Shuffle {
+        table: L,
+        x: L,
+    },
+    /// The bits set in each lane. Only a target whose `NATIVE` holds
+    /// `Popcount` is handed one.
+    Popcount(L),
     Uniform {
         base: P,
         element: u64,
     },
+}
+
+/// A table op handed to a target with no instruction for it.
+/// `passes::legalize_back` writes every such op in word arithmetic for a target
+/// whose `NATIVE` lacks it, so this is a bypassed pipeline, not a kernel to
+/// refuse.
+#[cold]
+#[inline(never)]
+pub(crate) fn not_native(op: &str) -> ! {
+    panic!(
+        "{op} reached a target with no instruction for it: `passes::legalize_back` \
+         writes it in word arithmetic there, so the pipeline was bypassed"
+    )
 }
 
 pub(crate) struct LoopScope {
@@ -637,6 +667,18 @@ impl<B: Selection> Selector<'_, B> {
             ScheduledOp::Broadcast(index, base) => {
                 let (base, index) = (self.pointer(*base), self.lookup(*index));
                 self.lane(LaneOp::Broadcast { base, index })?
+            }
+            ScheduledOp::TableRow(index, base) => {
+                let (base, index) = (self.pointer(*base), self.lookup(*index));
+                self.lane(LaneOp::TableRow { base, index })?
+            }
+            ScheduledOp::Shuffle(table, x) => {
+                let (table, x) = (self.lookup(*table), self.lookup(*x));
+                self.lane(LaneOp::Shuffle { table, x })?
+            }
+            ScheduledOp::Popcount(x) => {
+                let x = self.lookup(*x);
+                self.lane(LaneOp::Popcount(x))?
             }
         };
         self.bind(def.value, value);

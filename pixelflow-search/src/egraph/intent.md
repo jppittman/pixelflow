@@ -29,7 +29,7 @@ Budgeted rewrites grow the graph and extraction chooses a term under a cost.
 - A guide orders and never mutates: `SaturationGuide::score_candidates` sees summaries, and `guided.rs`
   commits only through `apply_single_rule`.
 - Unequal constants are never unioned: `EGraph::union` refuses, recording `refused_const_unions`.
-- No rule names `Gather`, `Reduce`, `Shl`, `Shr` or `Sar`: a fold is its own node, a shift's count a `ShiftCount`. None names a word op (`BitXor ISub IMul IMin IMax`): a kernel holds one and the folder computes it.
+- No rule names `Gather`, `Reduce`, `Shl`, `Shr` or `Sar`: a fold is its own node, a shift's count a `ShiftCount`. None names a word op (`BitXor ISub IMul IMin IMax Popcount Lookup`): a kernel holds one and the folder computes it; the runtime tier admits `Lookup`, never `RawLookup`.
 - No estimate of how often a mask is true enters a cost. No register, lane, width or ISA tier is named.
 - The journal is not in the budget's denominator: `Saturation::application_count` is unconditional.
 - A reranker never scores a frozen graph: `Optimizer::extract_over` asserts there is none, because a reranker

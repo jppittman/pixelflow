@@ -18,8 +18,9 @@ use pixelflow_ir::{ExprArena, ExprId, LatticeShape, Term};
 ///
 /// [`CompileError::Legalize`] for an expression with no derivative rule.
 pub fn legalize(term: Term<'_>, shape: LatticeShape) -> Result<(ExprArena, ExprId), CompileError> {
-    let lanes = (crate::jit_vector_bytes() / core::mem::size_of::<f32>()) as u32;
-    let factored = legalization(shape, lanes).run(term)?;
+    let isa = crate::isa::detect();
+    let lanes = (emit::vector_bytes(isa) / core::mem::size_of::<f32>()) as u32;
+    let factored = legalization(shape, lanes, emit::native_ops(isa)).run(term)?;
     Ok((factored.arena, factored.root))
 }
 
@@ -110,17 +111,20 @@ impl Pass for AttachProduct {
             }
             // Product guards can share a broadcast only if its address
             // and the guards inside the reduction agree across vectors.
-            if col.analysis.arms.iter().any(|arm|arm.items.iter().any(|item|matches!(*item,Item::Def(at) if matches!(col.schedule[at].op,ScheduledOp::Gather(..)|ScheduledOp::Broadcast(..))))){return false}
-            if !inner
-                .schedule
-                .iter()
-                .any(|d| matches!(d.op, ScheduledOp::Gather(..) | ScheduledOp::Broadcast(..)))
-            {
+            if col.analysis.arms.iter().any(|arm|arm.items.iter().any(|item|matches!(*item,Item::Def(at) if matches!(col.schedule[at].op,ScheduledOp::Gather(..)|ScheduledOp::Broadcast(..)|ScheduledOp::TableRow(..))))){return false}
+            if !inner.schedule.iter().any(|d| {
+                matches!(
+                    d.op,
+                    ScheduledOp::Gather(..) | ScheduledOp::Broadcast(..) | ScheduledOp::TableRow(..)
+                )
+            }) {
                 return true;
             }
             inner.schedule.iter().all(|d| match d.op {
                 ScheduledOp::Gather(..) => false,
-                ScheduledOp::Broadcast(..) => d.variance.is_invariant_in(binder.var()),
+                ScheduledOp::Broadcast(..) | ScheduledOp::TableRow(..) => {
+                    d.variance.is_invariant_in(binder.var())
+                }
                 _ => true,
             }) && inner.analysis.arms.iter().all(|arm| {
                 let invariant = |mask| inner
@@ -206,7 +210,7 @@ fn machine_with_product(
         "emit::compile: degenerate extent {:?}",
         shape.extent()
     );
-    let front = |lanes| schedule(shape, lanes).then(AttachProduct(product));
+    let front = |lanes, native| schedule(shape, lanes, native).then(AttachProduct(product));
     let machine = emit::machine(isa, front, term)?;
     Ok((machine, term.env().buffers.len()))
 }
@@ -236,11 +240,12 @@ pub(crate) mod tests {
         program::{Factored, Lowered, Nest},
         schedule::Lower,
     };
+    use pixelflow_ir::kind::OpSet;
 
     /// The stages that make a schedule, at a width a test chooses: everything
     /// a compile runs before scoping.
     pub(crate) fn schedule_for(term: Term<'_>, shape: LatticeShape, lanes: u32) -> Lowered {
-        let schedule = legalization(shape, lanes).then(Lower);
+        let schedule = legalization(shape, lanes, OpSet::EMPTY).then(Lower);
         schedule.run(term).expect("legalize")
     }
 
@@ -444,7 +449,7 @@ pub(crate) mod tests {
             arena: legalized,
             root: new_root,
             ..
-        } = legalization(LatticeShape::new([4, 1]), FOUR_LANES)
+        } = legalization(LatticeShape::new([4, 1]), FOUR_LANES, OpSet::EMPTY)
             .run(a.term(root))
             .expect("legalize");
         // The arena holds the kernel's two folds and no loop of the lattice's.
@@ -503,7 +508,7 @@ pub(crate) mod tests {
             arena: legalized,
             root: new_root,
             ..
-        } = legalization(LatticeShape::new([4, 2]), FOUR_LANES)
+        } = legalization(LatticeShape::new([4, 2]), FOUR_LANES, OpSet::EMPTY)
             .run(a.term(root))
             .expect("legalize");
 
@@ -619,7 +624,7 @@ pub(crate) mod tests {
         let left = a.push_ternary(OpKind::If, before, root, low);
         let right = a.push_ternary(OpKind::If, inside, high, root);
         let siblings = a.push_binary(OpKind::Add, left, right);
-        let scoped = schedule(LatticeShape::new([64, 3]), 4)
+        let scoped = schedule(LatticeShape::new([64, 3]), 4, OpSet::EMPTY)
             .run(a.term(siblings))
             .unwrap();
         assert!(scoped.folds.iter().any(|f| {
@@ -641,7 +646,7 @@ pub(crate) mod tests {
         .unwrap();
         assert!(selected.product.is_some(), "no product selected");
         let (arena, root) = selected.term.as_ref();
-        let scoped = schedule(shape, 4)
+        let scoped = schedule(shape, 4, OpSet::EMPTY)
             .then(AttachProduct(selected.product))
             .run(arena.term(*root))
             .unwrap();
@@ -666,5 +671,54 @@ pub(crate) mod tests {
             linked.kernel.call(ctx.as_ptr(), actual.as_mut_ptr(), 67);
         }
         assert_eq!(actual, expected);
+    }
+
+    /// A lookup keeps its byte shuffle exactly where the target has one and
+    /// the row is the same in every lane; its table row is then placed by
+    /// the row's variance, so a row that varies only by lattice row is read
+    /// once per row and not once per batch. Anywhere else it is word
+    /// arithmetic, and no `Shuffle` reaches selection.
+    #[test]
+    fn a_lookup_is_a_shuffle_only_where_the_target_and_the_row_allow() {
+        use crate::program::ScheduledOp;
+        use pixelflow_ir::arena::{BufferDecl, BufferIdentity};
+        use pixelflow_ir::{Bits, Kernel};
+
+        let table = BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 4,
+            height: 8,
+        };
+        let x = Kernel::x().trunc_to_int();
+        let by_row = Bits::lookup(table, &Kernel::y().floor(), &x).into_kernel();
+        let by_lane = Bits::lookup(table, &Kernel::x().floor(), &x).into_kernel();
+        let lowered = |kernel: &Kernel, native| {
+            legalization(TWO_BATCHES, FOUR_LANES, native)
+                .then(Lower)
+                .run(kernel.term())
+                .expect("legalize")
+        };
+        let shuffles = |lowered: &Lowered| {
+            lowered
+                .schedule
+                .iter()
+                .filter(|def| matches!(def.op, ScheduledOp::Shuffle(..)))
+                .count()
+        };
+        let lookup = OpSet::EMPTY.with(pixelflow_ir::kind::OpKind::Lookup);
+
+        let native = lowered(&by_row, lookup);
+        assert_eq!(shuffles(&native), 1);
+        let row = native
+            .schedule
+            .iter()
+            .find(|def| matches!(def.op, ScheduledOp::TableRow(..)))
+            .expect("a shuffle reads a table row");
+        assert!(row.variance.is_invariant_in(native.traversal.lane.var()));
+        assert!(row.variance.is_invariant_in(native.traversal.col.var()));
+        assert!(!row.variance.is_invariant_in(native.traversal.row.var()));
+
+        assert_eq!(shuffles(&lowered(&by_lane, lookup)), 0);
+        assert_eq!(shuffles(&lowered(&by_row, OpSet::EMPTY)), 0);
     }
 }

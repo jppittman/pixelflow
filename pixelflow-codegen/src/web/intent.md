@@ -11,6 +11,8 @@ The SIMD128 emitter supports contiguous images and JIT table directories.
 The common selector supplies all loops and guarded blocks. SIMD128 reuses
 locals by type and keeps outer values live across loop back edges. WGSL
 specializes the traversal to one fragment at its sample position.
+SIMD128 keeps a lookup (`i8x16.swizzle`) and a bit count (`i8x16.popcnt`); WGSL
+has neither and receives both as word arithmetic.
 
 ## Never
 Do not feed browser compilation through native ISA detection.

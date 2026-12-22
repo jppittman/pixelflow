@@ -1,10 +1,11 @@
 //! The word arithmetic computes what its meaning says, on the JIT: `BitXor`,
-//! `ISub`, `IMul`, `IMin`, `IMax`, `Sar`, and the folds that wrap (`ISUM`) and
-//! that take parity (`XOR`).
+//! `ISub`, `IMul`, `IMin`, `IMax`, `Sar`, `Popcount`, and the folds that wrap
+//! (`ISUM`), that take parity (`XOR`) and that take the or (`ANY`, on words).
 //!
 //! Each op is total on 32-bit words and has one answer on every target, so
 //! this file has no architecture `cfg` and no tolerance: every lane must be
-//! Rust's `^`, `wrapping_sub`, `wrapping_mul`, `min`, `max` and `>>` on `i32`,
+//! Rust's `^`, `wrapping_sub`, `wrapping_mul`, `min`, `max`, `>>` and
+//! `count_ones` on `i32`,
 //! bit for bit, on every pair of edge words and a random sample. Each kernel
 //! runs straight through the emitter and through the optimizing entry.
 
@@ -90,6 +91,23 @@ fn sar_shifts_the_sign_in_for_every_count() {
     }
 }
 
+/// `CNT` on NEON and the word expansion `legalize_back` writes on x86, on
+/// every pattern.
+#[test]
+fn popcount_counts_the_bits_of_every_pattern() {
+    let words: Vec<(u32, u32)> = every_kind_of_pattern()
+        .into_iter()
+        .chain(word_pairs())
+        .collect();
+    check(
+        "popcount",
+        1,
+        |arena, ops| arena.push_unary(OpKind::Popcount, ops[0]),
+        &words,
+        |x, _| x.count_ones(),
+    );
+}
+
 /// A word constant reaches the lane as its bits on every op, including the
 /// two that are `0.0` and `-0.0` as reals.
 #[test]
@@ -141,6 +159,9 @@ fn a_word_fold_is_the_loop_it_says() {
             u32::wrapping_add as fn(u32, u32) -> u32,
         ),
         ("xor", Monoid::XOR, |a, b| a ^ b),
+        // `Bits::or_over`: the or of words is `ANY`'s bitwise or, from the
+        // all-clear lane.
+        ("or", Monoid::ANY, |a, b| a | b),
     ] {
         for range in [0..0, 5..5, 0..1, 3..4, 0..4, 1..8, 0..64, 7..1000] {
             let build = fold_of_words(monoid, range.clone());

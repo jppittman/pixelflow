@@ -101,6 +101,22 @@ pub(crate) enum ScheduledOp {
     /// `umov`/`ldr`/`ins`) into `cvttss2si` + `vbroadcastss [base + idx*4]`.
     /// Index first, base second, as `Gather`.
     Broadcast(ValueId, ValueId),
+    /// The sixteen bytes of a lookup table's row, the four words from the
+    /// word index the first operand holds in lane 0, in every 128-bit lane of
+    /// the vector: what [`ScheduledOp::Shuffle`] reads its entries from. The
+    /// base is the second operand, as for `Broadcast`. Lowered from
+    /// `RawLookup`, whose row index the lane binder does not reach, as its own
+    /// def, so it is placed by the row's variance: out of every loop the row
+    /// does not vary in.
+    TableRow(ValueId, ValueId),
+    /// Each byte of the second operand, whose every byte is below sixteen,
+    /// replaced by that entry of the [`ScheduledOp::TableRow`] the first
+    /// operand is: `RawLookup`'s shuffle.
+    Shuffle(ValueId, ValueId),
+    /// The bits set in each lane of the operand, where the target counts them
+    /// itself; elsewhere `legalize_back` left word arithmetic and no such def
+    /// exists.
+    Popcount(ValueId),
     /// Per-call scalar, broadcast from a block: the value at `4 * offset`
     /// from the block whose base is the pointer operand — the link's
     /// uniform block, or the origin's. Not a leaf to the placement, since
@@ -565,22 +581,29 @@ pub(crate) fn operands(sop: &ScheduledOp) -> impl Iterator<Item = ValueId> + use
         // A gather's base is a pointer, read through `pointer_operand`; the
         // index is its one vector operand.
         ScheduledOp::Unary(_, a)
+        | ScheduledOp::Popcount(a)
         | ScheduledOp::ShiftImm(_, a, _)
         | ScheduledOp::Gather(a, _)
-        | ScheduledOp::Broadcast(a, _) => (Some(*a), None, None),
+        | ScheduledOp::Broadcast(a, _)
+        | ScheduledOp::TableRow(a, _) => (Some(*a), None, None),
         ScheduledOp::Write { value, .. } => (Some(*value), None, None),
-        ScheduledOp::Binary(_, a, b) | ScheduledOp::Compare(_, a, b) => (Some(*a), Some(*b), None),
+        ScheduledOp::Binary(_, a, b)
+        | ScheduledOp::Compare(_, a, b)
+        | ScheduledOp::Shuffle(a, b) => (Some(*a), Some(*b), None),
         ScheduledOp::MulAdd(a, b, c) | ScheduledOp::If(a, b, c) => (Some(*a), Some(*b), Some(*c)),
     };
     [a, b, c].into_iter().flatten()
 }
 
 /// The address an operation reads, if it reads one: a gather's, a
-/// broadcast's or a uniform load's base, always a pointer value.
+/// broadcast's, a table row's or a uniform load's base, always a pointer
+/// value.
 /// One at most.
 pub(crate) fn pointer_operand(sop: &ScheduledOp) -> Option<ValueId> {
     match sop {
-        ScheduledOp::Gather(_, base) | ScheduledOp::Broadcast(_, base) => Some(*base),
+        ScheduledOp::Gather(_, base)
+        | ScheduledOp::Broadcast(_, base)
+        | ScheduledOp::TableRow(_, base) => Some(*base),
         ScheduledOp::Uniform(base, _) => Some(*base),
         _ => None,
     }

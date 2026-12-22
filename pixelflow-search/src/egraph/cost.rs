@@ -155,6 +155,12 @@ pub fn latency_prior_cycles() -> OpMap<usize> {
         OpKind::IMax => 1,
         OpKind::Sar => 1,
         OpKind::IMul => 10,
+        // Estimates too: a hoisted table row and one byte shuffle, and the
+        // bit count, which is a dozen word ops where a target has no
+        // instruction for it (`passes::legalize_back`).
+        OpKind::Popcount => 12,
+        OpKind::Lookup => 12,
+        OpKind::RawLookup => 12,
         // A reinterpretation is the same register: `program/lower.rs` maps
         // the node to its operand and no backend emits anything for it. Zero
         // is its price, not the absence of one — a positive cost would steer

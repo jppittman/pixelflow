@@ -510,6 +510,16 @@ impl X86 for Avx512 {
                 let index = index.vector(b);
                 Lane::Vector(x86_64::broadcast(b, base, index))
             }
+            LaneOp::TableRow { base, index } => {
+                let index = index.vector(b);
+                Lane::Vector(x86_64::table_row(b, base, index))
+            }
+            // `vpshufb zmm` is AVX-512BW, which the tier requires.
+            LaneOp::Shuffle { table, x } => {
+                let (table, x) = (table.vector(b), x.vector(b));
+                Lane::Vector(x86_64::shuffle(b, table, x))
+            }
+            LaneOp::Popcount(_) => crate::selection::not_native("a bit count"),
         })
     }
 

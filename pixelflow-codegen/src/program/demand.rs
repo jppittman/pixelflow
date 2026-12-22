@@ -112,6 +112,9 @@ impl Unions {
                         | ScheduledOp::ShiftImm(..)
                         | ScheduledOp::Gather(..)
                         | ScheduledOp::Broadcast(..)
+                        | ScheduledOp::TableRow(..)
+                        | ScheduledOp::Shuffle(..)
+                        | ScheduledOp::Popcount(..)
                         | ScheduledOp::Reduce { .. }
                 )
                 && paths

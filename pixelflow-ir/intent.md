@@ -14,8 +14,10 @@ and IR passes. Only the reference store and the lazy link signature need `std`.
   bits mean one by convention), of a reinterpretation (`Bits`/`Float`: the same
   bits read as the other sort, compiling to nothing), of the bitwise domain
   (`is_bitwise_domain`), of word arithmetic (`IAdd ISub IMul IMin IMax BitXor
-  Sar`, monoids `ISUM` and `XOR`: total on every 32-bit pattern, wrapping, one
-  answer on every target), and of a name (`KernelKey`, `Ref`).
+  Sar Popcount`, `Lookup` through a 16-byte table row that is an operand,
+  monoids `ISUM` and `XOR`: total on every 32-bit pattern, one answer on every
+  target), and of a name (`KernelKey`, `Ref`). `legalize_back` writes a word
+  op in word arithmetic unless the target's `keep` names it (`passes/words.rs`).
 - Composition: `Kernel::at` (substitution into `Var`), `by_ref`, and the linker;
   never evaluates or optimizes. Operations lay out on demand (composition-shares);
   projections slice a shared rooted graph. `KernelStore` keeps weak entries owned
@@ -34,11 +36,11 @@ and IR passes. Only the reference store and the lazy link signature need `std`.
   shape is extraction's to choose.
 - No schedule: the lattice's traversal is the backend's (`pixelflow-codegen`
   writes the loops; a `Write` node is gone). `OpKind::Seq`/`Monoid::SEQ`
-  remain, the unit monoid those loops are over (DENOTATION §7).
-- No `std` outside `store`.
+  remain, the unit monoid those loops are over (DENOTATION §7). No `std`
+  outside `store`.
 
 ## Contract
-`src/lib.rs` re-exports the surface: `Kernel`, `Uniform`, `Bits`, `OpKind`,
+`src/lib.rs` re-exports the surface: `Kernel`, `Uniform`, `Bits`, `Int`, `OpKind`,
 `Fold`/`FoldHeader`/`Bound`/`KnownRange`/`Monoid`/`Binder`, `KernelKey`, `KernelRef`/`KernelStore`/`StoreStats`, `Variance`/`LatticeShape`,
 `ExprArena`/`ExprId`/`ExprData`, `Dag`/`Node`/`Rooted`/`SideTable`, `Term`,
 `Optimize`/`Identity`/`Then`, `passes`, `dyadic`, `library`. Readers take a
@@ -48,8 +50,7 @@ Only compiler crates depend on it (`pixelflow-codegen`, `pixelflow-search`,
 `Kernel` to everyone else.
 
 ## Enforced by
-- `no_std` build in CI ("pixelflow-ir no_std + pixelflow-search
-  std-feature-off builds").
+- `no_std` build in CI ("pixelflow-ir no_std + pixelflow-search std-feature-off builds").
 - `pixelflow-compiler/tests/derivative_under_warp.rs` (a `Dwrt` survives
   composition); `pixelflow-search/tests/ir_insert.rs` (names and folds reach
   the e-graph intact); `tests/node_kids.rs` (`Node` as the read API).
@@ -70,8 +71,7 @@ Only compiler crates depend on it (`pixelflow-codegen`, `pixelflow-search`,
   sorts wait on the arena-is-typed T3 (kernels-evaluate-kernels §2).
 - `Var(u8)` means an axis or a binder by range; `Binder` a `u8`, against the
   64-bit control-plane rule.
-- `Buffer` and `BoundManifold`'s link tables are in the
-  tree and not concepts (DENOTATION §11).
+- `Buffer` and `BoundManifold`'s link tables are in the tree and not concepts (DENOTATION §11).
 
 ## Decided in
 `docs/DENOTATION.md` §1–§3, `docs/language/2026-09-25-the-language-is-kernel.md`,
