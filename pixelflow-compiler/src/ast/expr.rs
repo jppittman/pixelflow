@@ -43,6 +43,9 @@ pub(crate) enum Expr {
     /// A conversion: `i as f32`.
     Cast(CastExpr),
 
+    /// An `f32` held to a number type's range: `Pulse::clamp(e)`.
+    Clamp(ClampExpr),
+
     /// A record constructed from expressions in source order.
     Record(RecordExpr),
 
@@ -51,6 +54,9 @@ pub(crate) enum Expr {
 
     /// A block expression ({ let dx = ...; dx * dx }).
     Block(BlockExpr),
+
+    /// Lexical ambient-coordinate scoping: `with (u, v) { body }` or `with p { body }`.
+    With(WithExpr),
 
     /// A parenthesized expression ((a + b)).
     Paren(Box<Expr>),
@@ -71,9 +77,11 @@ impl Expr {
             Expr::If(e) => e.span,
             Expr::Fold(e) => e.span,
             Expr::Cast(e) => e.span,
+            Expr::Clamp(e) => e.number.span(),
             Expr::Record(e) => e.name.span(),
             Expr::Field(e) => e.member.span(),
             Expr::Block(e) => e.span,
+            Expr::With(e) => e.span,
             Expr::Paren(inner) => inner.span(),
         }
     }
@@ -87,6 +95,14 @@ impl Expr {
             _ => None,
         }
     }
+}
+
+/// `Pulse::clamp(e)`: an `f32` held to a number type's range.
+#[derive(Debug, Clone)]
+pub(crate) struct ClampExpr {
+    /// The number type whose range it is.
+    pub(crate) number: Ident,
+    pub(crate) operand: Box<Expr>,
 }
 
 /// A flat record literal. Semantic analysis checks each initializer.
@@ -436,4 +452,26 @@ pub(crate) struct BlockExpr {
     pub(crate) expr: Option<Box<Expr>>,
     /// The braces' span.
     pub(crate) span: Span,
+}
+
+/// Lexical ambient-coordinate scoping: `with (u, v) { body }` or `with p { body }`.
+///
+/// Evaluates `coords` in the outer coordinate scope, then binds ambient `(X, Y)`
+/// to those coordinates within `body`. Outer `let` bindings remain unaffected
+/// (lexical scoping, unlike `.at`).
+#[derive(Debug, Clone)]
+pub(crate) struct WithExpr {
+    pub(crate) coords: WithCoords,
+    pub(crate) body: BlockExpr,
+    /// The `with` token's span.
+    pub(crate) span: Span,
+}
+
+/// The coordinates supplied to a `with` expression.
+#[derive(Debug, Clone)]
+pub(crate) enum WithCoords {
+    /// An explicit pair of `f32` expressions: `with (u, v) { ... }`.
+    Pair(Box<Expr>, Box<Expr>),
+    /// A 2-`f32`-field record expression: `with p { ... }`.
+    Record(Box<Expr>),
 }

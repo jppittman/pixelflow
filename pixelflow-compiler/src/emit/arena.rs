@@ -32,14 +32,25 @@ pub(super) fn local(prefix: &str, n: u64) -> Ident {
 }
 
 /// The statement declaring `slot`'s uniform in the arena being built, with
-/// the call's `default`: an identity minted per call, so an entry expanded at
-/// compile time and one staged at run time declare an argument alike.
-pub(super) fn declare_uniform(slot: &Ident, default: &TokenStream) -> TokenStream {
+/// the call's `default`: an instance, minted per call, of the entry's
+/// parameter at `position` of the list [`bind_parameters`] names, so an entry
+/// expanded at compile time and one staged at run time declare an argument
+/// alike.
+pub(super) fn declare_uniform(slot: &Ident, position: usize, default: &TokenStream) -> TokenStream {
     emitted! {
         let #slot = __arena.declare_uniform(::pixelflow_core::__macro::ir::arena::UniformDecl {
-            id: ::pixelflow_core::__macro::ir::arena::UniformIdentity::mint(),
-            default: #default,
+            id: ::pixelflow_core::__macro::ir::arena::UniformIdentity::of(&__parameters[#position]),
+            default: ::core::option::Option::Some(#default),
         });
+    }
+}
+
+/// The statement naming the list `declare_uniform` indexes; nothing for an
+/// entry with no uniforms, which indexes none.
+pub(super) fn bind_parameters(parameters: Option<&TokenStream>) -> TokenStream {
+    match parameters {
+        Some(list) => emitted! { let __parameters = #list; },
+        None => TokenStream::new(),
     }
 }
 
@@ -80,7 +91,8 @@ pub(super) fn arena_to_tokens(
         .arguments
         .iter()
         .enumerate()
-        .map(|(slot, value)| declare_uniform(&uniform_var(slot as u64), value));
+        .map(|(slot, value)| declare_uniform(&uniform_var(slot as u64), slot, value));
+    let parameters = bind_parameters(context.parameters.as_ref());
     let positions = positions(arena);
     let var_of = |n: Node<'_, ExprData>| node_var(positions[n]);
     let nodes = reached(arena, result.terms()).into_iter().map(|n| {
@@ -93,6 +105,7 @@ pub(super) fn arena_to_tokens(
     let kernel = super::host::kernel_from(result.map(|id| var_of(arena.at(id))));
     emitted! {{
         let mut __arena = ::pixelflow_core::__macro::ir::arena::ExprArena::new();
+        #parameters
         #(#decls)*
         #(#nodes)*
         #kernel

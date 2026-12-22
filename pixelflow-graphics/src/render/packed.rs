@@ -97,16 +97,22 @@ impl<P> Schedule<P> {
     ) -> Result<Self, Box<dyn std::error::Error>> {
         use pixelflow_core::lattice::materialize::Plan;
         let selected;
-        let (field, cache) = if let Some(contract) = sampling {
+        let (field, sampled) = if let Some(contract) = sampling {
             selected = Plan::repeated(field, extent, params, contract)
                 .map_err(|e| format!("application extraction failed {e:?}"))?;
-            (&selected.0, selected.1.prepare())
+            (&selected.0, &selected.1)
         } else {
-            (field, Default::default())
+            (field, &Default::default())
         };
+        let cache = sampled.prepare();
         let plan = Plan::discover(field);
         let build = |plan: &Plan<'_>| {
             let (kernel, decisions) = plan.deferred_pixels(extent);
+            // What this program and its planes read, not what the scene was
+            // written with: extraction can leave an input nowhere to go.
+            let read = kernel.link_signature().expanded.uniforms.iter();
+            let read = read.chain(decisions.uniforms()).chain(sampled.uniforms());
+            pixelflow_core::OpenArguments::none_beyond(read, params)?;
             compile(&kernel, &decisions.prepare().sharing(&cache))
         };
         let general = build(&plan)?;
@@ -120,6 +126,12 @@ impl<P> Schedule<P> {
         Ok(Self { general, temporal })
     }
 
+    /// The program for `values`, and what to bind on it.
+    ///
+    /// # Panics
+    ///
+    /// Panics on a value its input does not take, naming it: here, at the
+    /// caller's `bind`, before a frame is queued or a program locked.
     pub(super) fn select<const N: usize>(
         &mut self,
         params: [pixelflow_core::Uniform; N],
@@ -128,6 +140,11 @@ impl<P> Schedule<P> {
         &mut P,
         impl Iterator<Item = (pixelflow_core::Uniform, f32)> + use<P, N>,
     ) {
+        for (param, value) in params.iter().zip(values) {
+            if let Err(refused) = param.identity().admit(value) {
+                panic!("{refused}");
+            }
+        }
         let (program, constant) = match &mut self.temporal {
             Some((guard, program)) if guard.matches(&values) => (program, Some(guard.slot())),
             _ => (&mut self.general, None),

@@ -189,7 +189,7 @@ pub struct Program<T = f32> {
     pipeline: Pipeline,
     extent: [u32; 2],
     identities: Vec<pixelflow_ir::arena::UniformIdentity>,
-    args: Vec<f32>,
+    args: pixelflow_ir::Bindings,
 }
 impl Program {
     /// Demand one complete plane, keeping its shared storage immutable.
@@ -347,7 +347,7 @@ impl<T> Program<T> {
                 return Err(format!("Metal allocation failed for {:?}", decl.id).into());
             }
         }
-        let args = plan.uniforms.iter().map(|u| u.default).collect();
+        let args = pixelflow_ir::Bindings::new(&plan.uniforms);
         Ok(Self {
             output: std::marker::PhantomData,
             pipeline,
@@ -364,7 +364,7 @@ impl<T> Program<T> {
             .iter()
             .position(|id| *id == uniform.identity())
             .ok_or("unknown Metal uniform")?;
-        self.args[index] = value;
+        self.args.set(index, value)?;
         Ok(())
     }
 
@@ -377,10 +377,9 @@ impl<T> Program<T> {
         let mut out = std::ptr::null();
         let mut message = [0u8; DIAGNOSTIC_BYTES];
         // Metal requires a nonempty resource even for an unused argument block.
-        let args: &[f32] = if self.args.is_empty() {
-            &[0.]
-        } else {
-            &self.args
+        let args = match self.args.values()? {
+            [] => &[0.],
+            args => args,
         };
         // SAFETY: the synchronous call borrows the pipeline and both slices
         // until completion. The checked grid product sizes the output exactly.
