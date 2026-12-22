@@ -1,61 +1,46 @@
 # pixelflow-codegen/src/emit
 
-**Is.** The CPU backend, a functor from a scoped schedule to a binary
-(DENOTATION §10): `select` to a machine function over *values*, `allocate`
-(`regalloc/`) to the same over registers and slots, `assemble` to bytes.
-Values are names, registers are resources, `encode` makes no choice; a lane is
-`IsaBackend::Lane`, named only by these emitters.
+**Is.** The native CPU backend that turns a scoped schedule into callable code for the selected ISA.
+
+[Module map](../../../docs/MODULES.md) · [Target boundary](../intent.md) · [Machine and backend traits](mod.rs)
 
 ## Owns
-- The backend: `IsaBackend` (instructions, `RegisterFile`, constant pool,
-  `Lane`), impls `Avx2`, `Avx512`, `Neon`, and the `Select<Native<B>>`, `LinearScan`,
-  `Assemble` chain `machine` runs on the tier it is given.
-- Native selection: what a shared `LaneOp` becomes on a tier, every opcode and encoding
-  field, as `Inst<Stage>` enums; the vector width (`RegisterFile::vector_bytes`,
-  read out as `jit_vector_bytes()` through `vector_bytes(isa)`).
-- Label resolution (`asm.rs`), the constant pool, executable memory (`executable.rs`).
+- [Machine dispatch](mod.rs) chooses `Avx2`, `Avx512` or `Neon` from the supplied [ISA](../isa/intent.md).
+  Each `IsaBackend` supplies a lane representation, a [register file](register_file.rs),
+  instructions over `Stage`, constraints, constant data and encoding.
+- [Native selection](select.rs) implements the [shared selector](../selection.rs) over machine values.
+  [Allocation](regalloc/intent.md) binds these to locations. `Assemble` resolves
+  [labels and displacements](asm.rs) and writes the instruction stream and pool.
+- [AVX2](avx2.rs) and [AVX-512](avx512.rs) share [x86 encoding](x86_64.rs).
+  [AArch64](aarch64.rs) supplies NEON. [Executable storage](executable.rs) owns native page lifetimes.
 
 ## Never
-- No name from upstream: `pixelflow_search`, `pixelflow_ir::{passes,variance,store}`,
-  a `program/` submodule, `crate::pipeline`, `crate::jit_cache` (bar the
-  `pub use crate::pipeline::compile`).
-- No register chosen outside `regalloc/`, and an encoder names no register:
-  every one arrives as an `In`, `Out` or `InOut` borrow. The frame is
-  addressed as the frame (x86's frame form, NEON's `[sp, #slot]` words), and
-  a field an encoding fixes (`rsp` in the frame adjust, `sp`, `xzr`, `x30`,
-  `k0`) is the word, not an operand.
-- `select.rs` names no register or opcode; `asm.rs` imports nothing from the crate.
-- No vector crosses the ABI, `fn(ctx, out, pitch)`; the lane count leaves only
-  as the `u32` `machine` hands the front. No `dyn`, no `Box`: `machine` picks the
-  tier once. Nothing reads `EmitTraffic`. No host-bound code outside `executable.rs`.
+- Optimization, the traversal and branch ownership are settled by the [pipeline](../pipeline.rs)
+  and [schedule](../program/intent.md). An encoder cannot revisit search or walk a schedule submodule.
+- Selection states fixed ABI and instruction constraints on values. The allocator chooses every allocatable register.
+  An encoder borrows `In`, `Out` or `InOut`. A fixed field in an instruction word creates no extra operand.
 
 ## Contract
-`mod.rs` exports `compile`, `CompiledKernel` (`as_bytes`, `call`), `EmitTraffic`,
-`ScopeTraffic`, `Trips`, `CompileResult`; `StaticKernel` (linked text, made the compile of a kernel by `aot::link`), `Page`; `pub(crate)` `machine`, `Machine`, `vector_bytes`. Inside:
-`IsaBackend`, `Function`, `Stage` (`Selected`, `Bound`), `Class` (sealed: `Vector`,
-`Pointer`, `Integer`, `Opmask`, `Flags`), `Value`, `LaneOp`, `Assemble`. Encoders:
-`x86_64.rs` (shared), `avx2.rs`, `avx512.rs`, `aarch64.rs`; `regalloc/` has its own intent.
+- `machine` supplies the lane count to the front and runs `Select<Native<B>> → LinearScan → Assemble`.
+  `Function` carries typed operands. `Selected` and `Bound` distinguish the two instruction stages.
+- The low-level `compile` returns a `CompileResult` with traffic observations.
+  `CompiledKernel::call` takes context, output address and pitch for the entire extent.
+  SIMD values stay inside the call. `as_bytes` exposes emitted code for inspection.
+- [AOT linkage](../aot.rs) supplies `StaticKernel` for linked text. [JIT compilation](../jit_cache.rs)
+  supplies executable pages. The [Wasm adapter](../web/executable.rs) occupies the same export on wasm32.
 
 ## Enforced by
-- `scripts/check-emit-boundary.sh` (CI job `emit-boundary`): rule E on every
-  file here, rule A on `asm.rs`.
-- Types: `Def` is affine and built only in `build.rs`; `Builder::finish`
-  asserts `Function`'s invariants; `Class` and `File` are sealed;
-  `RegisterFile::new` is `const` and refuses a contradictory declaration.
-- desloppify `registers-come-from-the-allocator`, `phases-in-order`, `simd-is-codegens`.
-- Tests in `pixelflow-codegen/tests/`: `stack_probe.rs`, `context_past_imm12.rs`,
-  `edges_x86_64.rs`, `cross_tier.rs`, run per tier by xtask's `isa-matrix`.
+- [Builder checks](build.rs) validate definitions. Register-file declarations reject contradictory constraints.
+  [Boundary checks](../../../scripts/check-emit-boundary.sh) restrict emitter and assembler imports.
+- [Large context offsets](../../tests/context_past_imm12.rs), [stack probing](../../tests/stack_probe.rs),
+  [x86 edge cases](../../tests/edges_x86_64.rs) and the [collapse ABI](../../tests/collapse_abi_smoke.rs)
+  exercise emitted instructions through calls.
 
 ## Behind
-- The lattice's rows, batches and lanes are loops `program/lattice.rs`'s
-  `Traversal` describes and `Lower` writes, `machine` handing the front
-  `lanes_of::<B>()`: the CPU schedule is upstream of its backend (kernels-evaluate-kernels §3).
-- A branch displacement past its field panics (`DispField::write`,
-  `patch_rel32`) rather than returning `Err`; no plan names it.
-- 11 item-level `cfg`s in `executable.rs`, its platform files and `mod.rs` are
-  baselined in `scripts/cfg_encapsulation_baseline.txt`.
+- The CPU [lattice traversal](../program/lattice.rs) is constructed upstream of instruction selection.
+  An out-of-range branch displacement is an assembly invariant failure and can panic.
 
 ## Decided in
-`docs/plans/`: `2026-10-08-selection-is-a-phase.md` §0, `2026-09-12-emit-should-just-emit.md`,
-`2026-09-22-the-isa-is-decided-at-startup.md`, `2026-09-22-a-pointer-is-a-value.md`,
-`2026-09-16-collapse-is-a-fold.md`, `2026-10-15-kernels-evaluate-kernels.md` §3.
+[Backend denotation](../../../docs/DENOTATION.md#10-the-backend)
+· [Selection as a phase](../../../docs/archive/plans/2026-10-08-selection-is-a-phase.md)
+· [Pointers as values](../../../docs/archive/plans/2026-09-22-a-pointer-is-a-value.md)

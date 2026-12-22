@@ -1,79 +1,51 @@
 # pixelflow-runtime/src/platform/macos
 
-**Is.** The main-thread Cocoa implementation of `PlatformOps` (DENOTATION §5).
-`MetalOps` reports each window's size in points and pixels. Either change
-triggers recompilation. CPU and Metal render into the same kind of
-`IOSurface` that the view's layer displays.
+**Is.** The [platform](../intent.md) implementation that runs AppKit on the main
+thread and displays the same kind of IOSurface for CPU and Metal frames.
 
 ## Owns
-- The `NSApplication`, every `MacWindow` (`NSWindow`, `NSView`, its plain backing `CALayer`, its
-  `DisplayLink`), and the `PixelflowWindowDelegate` and `PixelflowDisplayLinkTarget` classes.
-- Frame memory (`surface.rs`): `IoSurfaceMemory`, the `PlatformMemory`, is a surface *locked*
-  for the CPU and the only form that derefs to pixels; `Unlocked`, one the window server may
-  read, has no deref. `unlock`/`lock` each consume the other, so writing an unlocked surface
-  does not compile. Format read off `PlatformPixel::packed_shifts` (refused if Core Animation
-  cannot show it). Tagged with the window's `ColorSpace` by an exhaustive `match`, read back
-  or panic; the window server converts it for the display (sRGB red `205,0,0` shows as
-  `188,39,26` on a P3 panel, as the old `CAMetalLayer` did).
-- With the `metal` feature, `render_metal` unlocks a surface held exclusively
-  by the renderer, reuses its texture view across frames and locks it
-  again after the command completes.
-- Presentation and release: `MacWindow::present` unlocks the frame and swaps it in as contents
-  (one `CATransaction`, actions off); the frame it displaces is *held*. `release_unused`, at
-  every `handle_os` pass, gives back (`out.blitted`), locked again, each held surface that
-  `IOSurfaceIsInUse` says was let go of; the shown one is never checked. `DisplayLink`
-  (`-[NSView displayLinkWithTarget:selector:]`, macOS 14) runs in the pump's mode. It wakes the pump for
-  reclamation and supplies the visible view's source and target timestamps in
-  `DriverOut.refresh`. A platform subscription starts before the first present. Dropping a window drops its frames.
-- The event pump, `MetalOps::handle_os`: it hand-pumps `nextEventMatchingMask` in `PUMP_MODE`.
-  Only the first wait blocks, and only on `Idle`; the queue then drains.
-- Points versus pixels: `Surface` carries points (`width_px`, `height_px`) and device pixels
-  (`frame_width`, `frame_height`) with the backing `scale`; `events::map_event` flips Y.
-- The queues from AppKit delegate callbacks to the pump (`CLOSED_WINDOWS`, `SCALE_CHANGES`),
-  spending the wake token (`consume_wake_token`), `FRAMES = 3` (measured), and the Objective-C
-  FFI: `sys` is the raw runtime, `cocoa` the typed wrappers over it.
+- [MetalOps](platform.rs) pumps native events, reports geometry and supplies
+  three frames per pool. [MacWindow](window.rs) owns the window, view, layer
+  and [display link](display_link.rs). A refresh subscription can start
+  before first presentation. [Event translation](events.rs) flips Y for input.
+- The reported `Surface` carries layout points, backing scale and drawable
+  pixels. [Allocation](surface.rs) uses the physical extent, a validated
+  pixel format, a colour-space tag and a pitch of bytes per row divided by four.
+- `IoSurfaceMemory` is locked for CPU access. `Unlocked` exposes no pixel
+  slice. Under `metal`, `render_metal` temporarily unlocks the renderer’s
+  exclusive surface, reuses its texture view and relocks after completion.
+- `MacWindow::present` swaps layer contents and holds the displaced surface.
+  `release_unused` checks held surfaces on pump passes and returns each
+  released loan to [display](../../display/intent.md) after locking it again.
 
 ## Never
-- No AppKit call off the main thread: nothing here spawns a thread, and the one cross-thread
-  entry, `CocoaWaker::wake`, only enqueues onto the main dispatch queue.
-- No clock: no timer, deadline or bounded wait re-checks `IOSurfaceIsInUse`; it is read only at
-  a pass a message, an event or a refresh caused. No copy of a frame; no `Blitted` at the swap.
-- No send: nothing here holds an actor handle or calls `.send(`; events go into `DriverOut`.
-- No keyboard or scroll event goes through `sendEvent:` (`event_type::is_spatial` gates it).
-- No terminal logic, kernel or SIMD: nothing here imports `pixelflow_core` or `core-term`.
+- Never release on layer swap or write to a shown surface. A refresh can
+  wake the pump but does not prove the compositor has finished reading.
+- AppKit calls belong on the main thread. [CocoaWaker](../waker.rs) enqueues
+  a main-queue wake. Return platform observations through `DriverOut`.
+- [The renderer](../../../../pixelflow-graphics/src/render/renderer/intent.md)
+  selects the storage’s render method. [Metal codegen](../../../../pixelflow-codegen/src/metal/intent.md)
+  owns the computation and shader. This host supplies the texture and lifetime.
 
 ## Contract
-`mod.rs` declares `cocoa`, `display_link` and `surface` (both private), `events`, `platform`,
-`sys`, `window`, re-exports `MetalOps` and `Presentation`, and names `PlatformMemory`.
-`MetalOps` is the platform driver for both rendering backends.
-`MetalOps` implements `PlatformOps`: `allocate` (a surface at the lattice, pitch
-`bytesPerRow / 4`), `handle_data` (`Present`), `handle_control` (window, cursor, bell,
-clipboard, fullscreen), `handle_management` (`Create`, `Destroy`), `handle_os` (the pump).
+[Exports](mod.rs) include `MetalOps`, `Presentation`, `PlatformMemory` and
+[`MacAudioSink`](audio.rs) for AudioQueue. [Launch](../../engine_troupe/launch/macos.rs)
+constructs ops and waker. `handle_os` drains the event queue, observes resize,
+reclaims surfaces and reports refresh timing to [pacing](../../vsync_actor.rs).
 
 ## Enforced by
-- `platform/mod.rs` gates the module whole; `scripts/check-cfg-encapsulation.sh` has no
-  baseline entry under this path. `PlatformOps` takes a `DriverOut` (the no-send line).
-- `xtask launch-stability-check` (informational): 15 `open` launches, then a crash-report scan.
-- `surface.rs` tests: a frame's pixels are the surface's base address; a collapse writes the same
-  bytes into a surface as into a heap frame of its pitch. `window.rs` `abi_alignment`.
-- `tests/macos_presentation/` (`harness = false`: its tests run on the main thread, against the
-  runner's window server): a plain, top-left, never-redrawn layer and three surfaces lent.
-  Covers pre-present refresh, reclamation without refresh and surfaces
-  pinned by `IOSurfaceIncrementUseCount`. Resize and `Destroy` restore
-  the starting `IoSurfaceMemory::live()` count.
+[Surface tests](surface.rs) check base addresses, pitch and output.
+[The main-thread harness](../../../tests/macos_presentation/main.rs) drives
+[presentation tests](../../../tests/macos_presentation/macos.rs) against a window
+server, including pinned surfaces, resize, release and teardown.
 
 ## Behind
-- `window.rs` and `platform.rs` call `sys::send` directly despite `cocoa.rs`'s header; no code
-  asserts the main thread (`unsafe impl Send for MetalOps` rests on the `[main]` placement).
-- A failed `DisplayMgmt::Create` is `eprintln!`ed and no event reaches the engine; the
-  `NSAutoreleasePool` in `MetalOps::new` is never drained.
-- `map_key`/`map_modifiers` have no test; `window.rs`'s window tests and
-  `tests/macos_integration_tests.rs` run on libtest threads, where AppKit refuses a window.
-- A resize posts no event the pump waits on: `poll_resize` sees it at the next pass.
-- Nothing runs in AppKit's live-resize run-loop mode (zero-copy presentation §6).
-- `IOSurface` as `CALayer.contents` is undocumented by Apple (only `CGImage` is).
+As of 2026-12-22 main-thread placement relies on troupe wiring. A failed
+`MacWindow::new` prints an error but sends no failure to the engine.
+[AudioQueue callbacks](audio.rs) also discard the buffer requeue status.
+Both paths need an observable failed state for the owner.
 
 ## Decided in
-`docs/runtime/2026-12-11-zero-copy-presentation.md` §2, §3.7–3.9, §5 PR 3;
-`docs/runtime/pixelflow-runtime-engine-mesh-migration.md` §5.1 (`PlatformOps` returns events);
-`platform/waker.rs` for the `dispatch_async` hop and CLAUDE.md "Platform Notes".
+[Surface ownership](../../../../docs/runtime/2026-12-11-zero-copy-presentation.md) ·
+[Engine mesh](../../../../docs/runtime/pixelflow-runtime-engine-mesh-migration.md) ·
+[Module map](../../../../docs/MODULES.md)

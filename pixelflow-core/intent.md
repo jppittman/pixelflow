@@ -1,71 +1,56 @@
 # pixelflow-core
 
-**Is.** The evaluation boundary (DENOTATION §5): the lattice, the compiled
-manifold and the one verb between a kernel and a buffer. A lattice is an extent
-and nothing else; `collapse` is tabulation, and the `DiscreteManifold` it
-returns is the function, `index(collapse(f)) = f`. It defines no language
-(`Kernel` is `pixelflow-ir`'s, re-exported) and holds no vector, width, colour
-or platform code.
+**Is.** The evaluation boundary where a finite domain demands a field and the result
+can itself be read as a field.
 
 ## Owns
-- Explicit finite quadrature (`quadrature::Midpoint`), a library combinator
-  over ordinary sums. Its rule and count are chosen by the caller. There is
-  no implicit fallback from a continuous integral.
-- The domain: `Lattice`, an extent `[x, y]` with no origin or frame, and
-  `IndexRange`, its one sub-lattice (indices, never coordinates).
-- The compiled object: `Manifold`, a `Kernel` compiled at a lattice's shape
-  behind the shape-keyed cache, and `UniformBlock`, its scalar arguments.
-- The verb: `Lattice::collapse`, one call per stripe into the caller's plane;
-  `bake` is its sugar for a kernel that binds nothing.
-- `DiscreteManifold`, `BilinearSampler` (the named lift from `R²`) and
-  `FastMathGuard` (scoped FTZ/DAZ).
+- The [lattice](src/lattice/intent.md), shape-specialized manifolds, arguments,
+  immutable tables and the meaning of a sample at an index.
+- [Target placement](src/lattice/backend/intent.md) at the point of demand.
+  The same kernel can be prepared for different targets and extents.
+- The [raster team](src/raster/intent.md) that partitions CPU output and joins
+  all writers before a caller can read it.
+- Library combinators for [explicit finite quadrature](src/quadrature.rs) and
+  [spherical harmonics](src/harmonics.rs). A caller supplies the integration rule.
 
 ## Never
-- No `eval`: only `collapse` (and the 1x1 collapse behind `Lattice::eval_at`)
-  turns a manifold into numbers. No per-batch or per-point entry, no
-  interpreter.
-- No lane, vector type or width; a test needing the lane count reads
-  `pixelflow_codegen::jit_vector_bytes()`.
-- No colour (`pixelflow-graphics`), no window or OS code (`pixelflow-runtime`),
-  no dependency on `pixelflow-compiler`.
-- No coordinate on the index: an origin, frame or extra axis is a contramap on
-  the kernel (`Kernel::at`) or a `Uniform`.
-- No allocation in a bind or a band collapse; a degenerate extent, a declared
-  buffer with no data, or too many buffers panics naming the reason.
+- A new language operation belongs in [IR](../pixelflow-ir/intent.md).
+  [Codegen](../pixelflow-codegen/src/intent.md) owns instruction selection,
+  vector width, register allocation, shader generation and device programs.
+- Pixel formats and composition belong to [graphics](../pixelflow-graphics/intent.md).
+  Device clocks, windows and presentation belong to [runtime](../pixelflow-runtime/intent.md).
+- Do not add a second interpreter or per-vector evaluation API. A point uses
+  a compiled one-point demand. A coordinate change is a kernel application.
 
 ## Contract
-`src/lib.rs` re-exports `Lattice`, `DiscreteManifold`, `IndexRange`,
-`BilinearSampler`, `Manifold`, `UniformBlock`, `PlaneRegion`, `DiscreteParam`,
-`DiscreteArgument`, `ArityMismatch`, `WrongArguments`, `OpenArguments`, `OutOfRange`, `Inadmissible`,
-`UnknownUniform`, `CellGridProgram` and
-its `CellGrid*` companions, `FastMathGuard`, and `Kernel`, `Uniform`, `Bits`,
-`Monoid` from `pixelflow-ir`. The module is `lattice`; `__macro` is doc-hidden
-plumbing so a `kernel!` expansion resolves from the two-crate surface. A new
-language op goes in `pixelflow-ir`, not here.
+[Crate exports](src/lib.rs) and [lattice exports](src/lattice/native_exports.rs)
+connect four steps.
+
+- Build a `Kernel` with `Uniform`, `Bits` and `Monoid` re-exported from IR.
+  `__macro` supports generated code. Applications use the public vocabulary.
+- `Lattice::frame`, `index` or `index2` set the shape. `on` chooses a backend.
+- `compile` prepares a program. CPU `Manifold` accepts `UniformBlock` and
+  `DiscreteArgument` bindings. `RecordManifold` binds multiple named projections.
+- `collapse` fills a table or borrowed region. `bake` uses default bindings.
+  `DiscreteManifold::kernel` and `BilinearSampler` expose read-back operations.
 
 ## Enforced by
-- Types: `Lattice` has one field, `extent`, so no origin is representable;
-  `Manifold` has no `eval`; `compile_error!` in `src/lib.rs` refuses any target
-  but x86-64 and aarch64.
-- `index_of_collapse_is_the_kernel_everywhere` (`src/lattice/tests.rs`) pins
-  the law; `tests/kernel_bake.rs` and `tests/kernel_by_reference.rs` pin that a
-  baked or by-name kernel renders what its composition renders.
-- `tests/bind_allocates_nothing.rs` counts allocations across bind and collapse;
-  desloppify `per-frame-allocation` covers `pixelflow-core/**`.
-- desloppify `simd-is-codegens`, `no-terminal-logic-in-pixelflow`.
+- [Lattice laws](src/lattice/tests.rs) check `index(collapse(f)) = f`, shape,
+  default bindings, rebinding and rejection of absent inputs.
+- [Reference composition](tests/kernel_by_reference.rs) and [bake](tests/kernel_bake.rs)
+  compare kernel results. [Allocation tests](tests/bind_allocates_nothing.rs)
+  measure the hot binding and collapse paths separately from compilation.
 
 ## Behind
-- `CellGridProgram` is terminal-shaped geometry in a crate that may hold none;
-  it leaves core (the-language-is-kernel D13).
-- `#![no_std]` is not whole: `src/lattice/manifold.rs` takes `extern crate std`
-  for its `RwLock` and `HashMap` on native and WASI.
-- `Lattice::extent` is `[u32; 2]`, against the 64-bit control plane; no plan
-  or Linear issue closes it.
-- The traversal reaches the kernel as IR folds; it moves into the CPU backend
-  (kernels-evaluate-kernels §3, JP-16).
+- As of 2026-12-22 [cell grids](src/lattice/cell_grid.rs) still carry geometry
+  and background colour in core. [Language decision D13](../docs/language/2026-09-25-the-language-is-kernel.md)
+  assigns that vocabulary to a consumer.
+- The crate declares `no_std`, while [manifold storage](src/lattice/manifold.rs)
+  and [raster synchronization](src/raster/mod.rs) explicitly use `std`.
+  The public extent remains two `u32` values.
 
 ## Decided in
-`docs/DENOTATION.md` §5, §6, §11; `docs/archive/plans/2026-09-06-kernel-with-a-lattice.md`,
-`docs/archive/plans/2026-09-06-lattice-is-the-index.md`,
-`docs/archive/plans/2026-09-16-collapse-is-a-fold.md`,
-`docs/language/2026-10-15-kernels-evaluate-kernels.md` §2–§3.
+[Evaluation](../docs/DENOTATION.md#5-the-lattice-and-evaluation) ·
+[Discrete kernels](../docs/DENOTATION.md#6-discrete-kernels) ·
+[What gets reused](../docs/MASTER_PLAN.md#what-gets-reused) ·
+[Module map](../docs/MODULES.md)

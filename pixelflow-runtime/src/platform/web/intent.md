@@ -1,37 +1,50 @@
 # pixelflow-runtime/src/platform/web
 
-**Is.** The browser end of the pull: one `PlatformOps` driver (`WebOps`) over
-WASI shared memory, browser event-loop callbacks (`WebWaker`, `WebWorkers`),
-and the JavaScript host scripts (`runtime.js`, `shared.js`, `thread.js`,
-`wasi.js`, `callback.js`, `input.js`, `worklet.js`).
+**Is.** The [platform](../intent.md) adapter that runs the engine through browser
+callbacks and WASI workers sharing one memory.
 
 ## Owns
-- `WebOps`, `PlatformMemory`, `WebWaker`, and `WebWorkers` (`mod.rs`), parallel
-  to `platform/linux/` and `platform/macos/`.
-- Browser input translation (`events.rs`) and WASI session exports
-  (`session.rs`).
-- Browser host JS shims for shared WASI threads, Canvas 2D / WebGPU
-  presentation, Web Audio worklet, and DOM input (`*.js`).
+- [WebOps, WebWaker and WebWorkers](mod.rs) connect the main driver to
+  callback dispatch and worker creation. [Session](session.rs) exports the
+  Rust side of dispatch, refresh, Tab interest and audio initialization.
+  [Launch](../../engine_troupe/launch/browser.rs) connects renderer completion
+  directly to the coordinator.
+- [openRuntime](runtime.js) owns page resources, canvas presentation and
+  animation callbacks. [Shared memory](shared.js), [thread startup](thread.js),
+  [WASI imports](wasi.js) and [callback instances](callback.js) host compiled
+  code. [DOM input](input.js) feeds [event translation](events.rs).
+- [PlatformMemory](mod.rs) carries CPU pixels, a persistent [raster team](../../../../pixelflow-core/src/raster/intent.md)
+  and a WebGPU surface. The driver uses one frame and returns it after
+  presentation. [The audio worklet](worklet.js) pulls an independent
+  [prepared mixer](../../audio/backend/intent.md) at the context’s rate.
 
 ## Never
-- No blocking wait on the browser principal thread.
-- No separate `web_scene` or offline `gpu.js` pipeline: `RenderTarget` matches
-  `Scene::Packed` and `Scene::WebGpu` compiled through `Lattice`.
+- Never wait for a worker handshake on the browser principal. Prepare
+  audio before transferring a device to its single callback owner.
+- Do not build a second browser expression language. [Lattice placement](../../../../pixelflow-core/src/lattice/backend/intent.md)
+  selects WASI CPU or WebGPU. [Wasm codegen](../../../../pixelflow-codegen/src/web/intent.md)
+  and [WebGPU codegen](../../../../pixelflow-codegen/src/webgpu/intent.md) own
+  arithmetic lowering and program semantics. Keep browser APIs in the host.
 
 ## Contract
-`mod.rs` exports `WebOps`, `PlatformMemory`, `WebWaker`, and `WebWorkers` —
-applications use the same `EngineTroupe::with_config`, `register_transducer`,
-`play`, and `play_with_audio` API as Linux and macOS. `runtime.js` exports
-`openRuntime`.
+[RenderTarget](mod.rs) validates thread count and packed shifts for CPU
+`Scene::Packed` and `Scene::CellGrid`, or calls the bound `WebGpu` program
+on its surface. [Display](../../display/intent.md) owns request credit and
+generation. [Foldlight](../../../examples/foldlight/web/intent.md) uses the
+ordinary `EngineTroupe` and [scene contract](../../../../pixelflow-graphics/src/render/intent.md).
 
 ## Enforced by
-- `cargo check --target wasm32-wasip1-threads -p pixelflow-runtime` (default and
-  `--features webgpu`).
-- `node --test pixelflow-runtime/src/platform/web/*.test.mjs`.
-- `scripts/check-cfg-encapsulation.sh`.
+[Input tests](input.test.mjs), [WASI tests](wasi.test.mjs),
+[browser checks](../../../../scripts/foldlight-tabs.mjs) and [offline audio](../../../examples/foldlight/web/verify.js)
+exercise distinct host boundaries. [Build packaging](build.sh) targets threaded WASI.
 
 ## Behind
-- The surface size is fixed at launch. See [hardware verification](../../../../docs/results/2026-12-17-product-webgpu.md) for staged compute and its limits.
+As of 2026-12-22 surface geometry is fixed at launch. `createWebGpuBridge`
+in [the host](runtime.js) decodes commands from [the compiler](../../../../pixelflow-codegen/src/webgpu/mod.rs).
+Keep both ends of that ABI synchronized. The `PresentAudio` display message
+currently returns without submitting a block. Browser audio uses the worklet.
 
 ## Decided in
-`docs/MASTER_PLAN.md` and `README.md` in this directory.
+[Browser guide](README.md) ·
+[WebGPU measurements](../../../../docs/results/2026-12-17-product-webgpu.md) ·
+[Module map](../../../../docs/MODULES.md)
