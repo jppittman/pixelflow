@@ -1,59 +1,48 @@
 # pixelflow-search/src/nnue/guide
 
-**Is.** The saturation Guide: an ordering policy over the rule applications
-available this round (DENOTATION §8, law 4, guide neutrality). It may only
-order and truncate; it mints no nodes and performs no unions, so it changes
-cost and compile time, never meaning. Trained offline; inert in production.
+**Is.** A policy that scores available rewrite applications for one round of guided saturation.
+
+[Module map](../../../../docs/MODULES.md) · [Learned representations](../intent.md)
+· [Guide trait and summaries](mod.rs) · [E-graph](../../egraph/intent.md)
 
 ## Owns
-- The seam: `SaturationGuide`, one batched call per round,
-  `score_candidates(&[CandidateSummary]) -> Vec<f32>`, higher fires first.
-- `CandidateSummary`, all a guide may know of a candidate, built only by `::new`.
-- The deployed policies, and the refusal to deploy weights against a rule
-  vocabulary they were not trained on (`GuideError`, `Fingerprint`), and the
-  head's private representation (`scoring.rs`, `accumulator.rs`).
+- `SaturationGuide::score_candidates` scores a batch of `CandidateSummary` values.
+  Each summary includes the rule identity and embedding, neighboring operations, budget fraction,
+  matched class size and expression size. [Candidate discovery](../../egraph/candidate.rs) supplies the facts.
+- [Linear policies](linear.rs) include candidate, return and per-rule controls.
+  [Bilinear scoring and training](bilinear.rs) can model interactions between rule and context.
+  [Seeded diversity](diversity.rs) hashes the seed and candidate for a repeatable random score.
+- [Accumulation](accumulator.rs), [head scoring](scoring.rs) and [backpropagation](scoring/backward.rs)
+  implement the private feature calculations. `GuideError` reports invalid model data.
 
 ## Never
-- A guide is never handed an e-graph: `CandidateSummary` holds owned values,
-  no `Saturation` or `EClassId`, and `score_candidates` takes `&self`.
-- Nothing here builds a `RewriteAction`, calls `union` or touches `const_fact`;
-  the only mutation is `Saturation::apply_single_rule`, in `egraph/guided.rs`.
-- No weight is keyed by rule position: `RuleId` plus the vocabulary
-  `Fingerprint`, so a same-length reorder is refused, not repointed.
-- No file, JSON, clock or RNG state; weights arrive as parsed values and
-  `UniformRandomGuide` hashes `(seed, candidate)`, so rescoring is stable.
-- No caller outside `pixelflow-search` and `pixelflow-pipeline`;
-  `Optimizer::production()` sets no guide.
+- A summary lends no graph or mutable class. Only the [guided runner](../../egraph/guided.rs)
+  can recheck and commit an offered rewrite. A high score cannot authorize a new equality.
+- This interface ranks rule applications. It cannot rank completed extractions, price a machine call
+  or decide whether to expand a [named expression](../../runtime/tiles/applications.rs).
+- The [production optimizer](../../egraph/optimizer.rs) installs no guide.
+  [Training](../../../../pixelflow-pipeline/src/training/intent.md) supplies weights explicitly.
 
 ## Contract
-`mod.rs`: `SaturationGuide`, `CandidateSummary`, `Guide` (random head).
-`linear`: `LinearWeights`, `LinearCandidateGuide`, `LinearReturnGuide`,
-`PerRuleRateGuide` (control arm), `GuideError`. `bilinear`: `BilinearWeights`,
-`BilinearCandidateGuide`, `BilinearTrainer`. `diversity`: `UniformRandomGuide`,
-`uniform_unit_score`. `accumulator`, `scoring` (with `backward`) are private.
+- Return one finite score per candidate. The runner checks count and finiteness. The default
+  [guided order](../../egraph/decision.rs) takes higher scores first with stable ties. A custom
+  row can also weigh priority, matches and class size. Every candidate is rechecked before use.
+- Learned weights must match the ordered [rule vocabulary](../../egraph/rules.rs) by fingerprint.
+  A same-length reorder fails validation. [Training](../../../../pixelflow-pipeline/src/bin/train_guide_bilinear.rs)
+  and [evaluation](../../../../pixelflow-pipeline/src/bin/phase3_bilinear_eval.rs) construct policies explicitly.
 
 ## Enforced by
-- Types: the trait signature is the neutrality argument. `egraph/guided.rs`
-  asserts one finite score per candidate and sorts stably, so a fixed guide
-  gives a fixed run; its tests pin dedup before scoring and the budget as a delta.
-- `linear.rs` `a_same_length_reorder_is_refused`; `bilinear.rs`
-  `new_should_refuse_weights_from_a_different_rule_vocabulary`.
-- `scoring/representation.rs`: the additive guide's rule-by-context
-  interaction is identically zero; the bilinear head's is not.
+- [Runner tests](../../egraph/guided.rs) exercise deduplication and application budgets.
+  [Linear](linear.rs) and [bilinear](bilinear.rs) tests reject mismatched vocabularies.
+  [Representation tests](scoring/representation.rs) check that context can reorder rules in the
+  bilinear model and that an additive context term alone cannot do so.
 
 ## Behind
-- No test pins law 4. `egraph/guided.rs:23` cites an L4 test with a reversing
-  guide and `egraph/optimizer.rs:34` cites `laws.rs`; neither exists
-  (2026-10-15), and `optimizer-api` §6 lists `tests/optimizer_laws.rs` as
-  deleted. The crate intent records the same gap.
-- `mod.rs` still reads "Phase 3 — wiring in progress". The Guide's value
-  claims were retracted 2026-09-07 (ledger L047, L087); it is an instrument
-  until `benchmark-correction` §E item 5 is taken in DAG units.
-- `accumulator.rs` and `scoring.rs` carry `#![allow(dead_code)]`: tests-only
-  callers, the whole-graph Judge seam (J10, ROADMAP-ADMITTED).
+- The trait constrains mutation. It cannot prove that each rewrite preserves meaning or that the policy
+  improves extracted DAG cost. [Benchmark corrections](../../../../docs/compiler/2026-09-07-benchmark-correction.md)
+  limit what can be inferred from older guide experiments.
 
 ## Decided in
-`docs/DENOTATION.md` §8, `docs/archive/plans/2026-09-02-optimizer-api.md` §1 (L4),
-`docs/compiler/2026-07-07-guided-saturation-redesign.md`,
-`docs/archive/plans/2026-08-31-guide-design-revision.md` §4, `docs/archive/plans/2026-09-01-guide-return-to-go.md`,
-`docs/archive/plans/2026-09-02-bilinear-guide-registration.md` §4, `docs/compiler/2026-09-07-benchmark-correction.md` §E.
+[Guide neutrality](../../../../docs/DENOTATION.md#8-the-optimizer-and-the-as-if-contract)
+· [Candidate context](../../../../docs/compiler/2026-09-01-guide-candidate-context.md)
+· [Bilinear experiment](../../../../docs/archive/plans/2026-09-02-bilinear-guide-registration.md)

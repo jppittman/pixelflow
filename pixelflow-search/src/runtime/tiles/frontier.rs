@@ -2,8 +2,11 @@
 //! The caller supplies how to read a selected plane. The compiler alone
 //! chooses the cuts and constructs the residual.
 use super::cache_cost::{CacheModel, Inputs, Scores};
+use crate::egraph::decision::{SearchModel, Site};
+use crate::runtime::temporal::{self, priority};
 use core::num::NonZeroU32;
 use pixelflow_ir::{ExprArena, ExprData, ExprId, Kernel, OpKind, Variance};
+use std::sync::Arc;
 
 /// A static spatial expression read by the frame program.
 #[derive(Debug, Clone, Copy)]
@@ -15,6 +18,8 @@ pub struct Candidate {
     pub op: OpKind,
     /// Distinct work up to other independently cacheable frontier nodes.
     pub cost: usize,
+    /// Priority for exploring this candidate. Final ranking prices the entire plan.
+    pub priority: u128,
     /// Incoming operand edges in the shared graph.
     pub readers: usize,
 }
@@ -57,7 +62,7 @@ pub struct Frontier<'a> {
     candidates: Vec<Candidate>,
     frontiers: Vec<(Order, Vec<Candidate>)>,
     applications: Option<Applications>,
-    model: CacheModel,
+    model: Arc<SearchModel>,
     frames: NonZeroU32,
 }
 
@@ -289,10 +294,16 @@ impl<'a> Frontier<'a> {
         })
     }
 
+    /// Share the exact policy with guarded variants and physical storage.
+    #[must_use]
+    pub fn search(&self) -> &Arc<SearchModel> {
+        &self.model
+    }
+
     /// The same model prices reuse when physical storage is prepared.
     #[must_use]
     pub fn model(&self) -> CacheModel {
-        self.model
+        self.model.calls
     }
 
     /// Reuse horizon for derived schedules.
@@ -316,6 +327,24 @@ impl<'a> Frontier<'a> {
     /// Price the immutable graph for the caller's stated reuse horizon.
     #[must_use]
     pub fn for_frames(field: &'a Kernel, frames: NonZeroU32, model: CacheModel) -> Self {
+        Self::build(
+            field,
+            frames,
+            Arc::new(SearchModel {
+                calls: model,
+                ..SearchModel::default()
+            }),
+        )
+    }
+
+    /// Use one search policy for cuts, temporal extraction, binding
+    /// specialization and admission. Share it across all child plans.
+    #[must_use]
+    pub fn with_search(field: &'a Kernel, frames: NonZeroU32, model: &SearchModel) -> Self {
+        Self::build(field, frames, Arc::new(model.clone()))
+    }
+
+    fn build(field: &'a Kernel, frames: NonZeroU32, model: Arc<SearchModel>) -> Self {
         let (arena, root, applications) = Applications::link(field);
         // Derivatives must see the continuous expression before sampling.
         if arena.dag().iter().any(|n| n.kind() == OpKind::Dwrt) {
@@ -330,8 +359,7 @@ impl<'a> Frontier<'a> {
                 model,
             };
         }
-        let costs = crate::egraph::CostModel::latency_prior();
-        let unit = super::work::Work::new(&arena, pixelflow_ir::LatticeShape::POINT, &costs);
+        let unit = super::work::Work::new(&arena, pixelflow_ir::LatticeShape::POINT, &model.costs);
         let mut dynamic = arena.dag().side_table(false);
         let mut readers = arena.dag().side_table(0_usize);
         let mut boundary = arena.dag().side_table(false);
@@ -378,12 +406,14 @@ impl<'a> Frontier<'a> {
             // own, the difference saves only the subtraction. Walk in DAG
             // order so a shared input is offered before its consumers.
             let mut cost = 0usize;
+            let mut nodes = 0u128;
             pending.push(node);
             while let Some(n) = pending.pop() {
                 if frontier[n] || visited[n] == Some(id) {
                     continue;
                 }
                 visited[n] = Some(id);
+                nodes += 1;
                 cost = cost
                     .checked_add(usize::try_from(unit.price(n)).expect("unit cost exceeds usize"))
                     .expect("candidate unit cost exceeds usize");
@@ -394,17 +424,29 @@ impl<'a> Frontier<'a> {
                 ..Inputs::default()
             };
             upper.add_reads(v, 1);
-            let price = model.score(upper);
+            let price = model.calls.score_traced(upper, model.trace());
+            let priority = model.trace().price(
+                Site::Cut(op, v),
+                priority::COLUMNS,
+                priority::Inputs {
+                    work: cost as u128,
+                    nodes,
+                    readers: readers[node] as u128,
+                }
+                .row(),
+                model.temporal.cut.row(),
+            );
             frontier[node] = price.direct > price.materialize;
             candidates.push(Candidate {
                 id,
                 spatial: v,
                 op,
                 cost,
+                priority,
                 readers: readers[node],
             });
         }
-        candidates.sort_by_key(|c| core::cmp::Reverse(c.cost));
+        candidates.sort_by_key(|c| core::cmp::Reverse(c.priority));
         let frontiers = frontiers(&arena, root, &frontier, &candidates, &unit);
         Self {
             field,
@@ -457,8 +499,7 @@ impl Frontier<'_> {
         }
         let shape = LatticeShape::new(extent);
         let frames = u128::from(self.frames.get());
-        let costs = crate::egraph::CostModel::latency_prior();
-        let work = super::work::Work::new(&self.arena, shape, &costs);
+        let work = super::work::Work::new(&self.arena, shape, &self.model.costs);
         let dag = self.arena.dag();
         let root = self.arena.at(self.root);
         let mut initial = dag.side_table(0usize);
@@ -477,7 +518,10 @@ impl Frontier<'_> {
                 initial[child] += 1;
             }
         }
-        winner.cost = self.model.direct.dot(winner.inputs);
+        winner.cost = self
+            .model
+            .calls
+            .direct_traced(winner.inputs, self.model.trace());
         let baseline = winner.inputs;
         if self.frontiers.is_empty() {
             return (best, winner);
@@ -547,7 +591,7 @@ impl Frontier<'_> {
                 inputs.stores += u128::from(samples);
                 inputs.bytes += u128::from(samples) * size_of::<f32>() as u128;
                 inputs.planes += 1;
-                let scores = self.model.score(inputs);
+                let scores = self.model.calls.score_traced(inputs, self.model.trace());
                 record(Quote {
                     order: *order,
                     count: index + 1,
@@ -578,9 +622,6 @@ impl Frontier<'_> {
         extent: [u32; 2],
         params: &[pixelflow_ir::Uniform],
     ) -> Result<Option<(BindingGuard, Kernel)>, crate::runtime::OptimizationError> {
-        use crate::runtime::temporal;
-        // A bounded search, with one extra program and no compilation at bind.
-        const KEY_BUDGET: usize = 3;
         // With only one frame input, repeats are whole frames. Let the
         // producer skip the submission instead of baking the entire image.
         if params.len() < 2
@@ -593,34 +634,50 @@ impl Frontier<'_> {
         {
             return Ok(None);
         }
-        let (body, root) = temporal::extract(&self.arena, self.root, extent)?;
+        let (body, root) =
+            temporal::extract_with_search(&self.arena, self.root, extent, &self.model)?;
         // Compare to the same extracted algebra without fixing any bindings.
         // A cheaper reassociation alone cannot justify a second atlas.
         let extracted = Kernel::from_parts(body, root).with_reachable_buffers_from(self.field);
-        let ordinary = Frontier::for_frames(&extracted, self.frames, self.model);
+        let ordinary = Frontier::build(&extracted, self.frames, Arc::clone(&self.model));
         let mut best = ordinary.estimate(extent).cost;
         let (body, root) = (&ordinary.arena, ordinary.root);
         let mut winner = None;
-        for key in temporal::keys(body).into_iter().take(KEY_BUDGET) {
-            let mut slots = params
-                .iter()
-                .enumerate()
-                .filter(|(_, u)| u.identity() == key);
-            let Some((position, param)) = slots.next() else {
-                continue;
-            };
-            if slots.next().is_some() {
-                continue;
-            }
+        // Ambiguous slots and missing defaults cannot be guarded. They
+        // should never consume a place in the exploration budget.
+        let candidates: Vec<_> = temporal::keys_with_search(body, &self.model)
+            .into_iter()
+            .filter_map(|key| {
+                let mut slots = params
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, u)| u.identity() == key);
+                let (position, param) = slots.next()?;
+                if slots.next().is_some() {
+                    return None;
+                }
+                Some((key, position, param.default_value()?))
+            })
+            .collect();
+        let inputs = temporal::budget::Inputs {
+            requests: 1,
+            bindings: candidates.len() as u128,
+            nodes: body.len() as u128,
+        };
+        let limit = self.model.trace().price(
+            Site::BindingBudget,
+            temporal::budget::COLUMNS,
+            inputs.row(),
+            self.model.temporal.budget.row(),
+        );
+        let count = limit.min(inputs.bindings) as usize;
+        for (key, position, resting) in candidates.into_iter().take(count) {
             let mut arena = ExprArena::new();
             for &decl in self.arena.uniforms() {
                 if decl.id != key {
                     arena.declare_uniform(decl);
                 }
             }
-            let Some(resting) = param.default_value() else {
-                continue;
-            };
             let value = arena.push_const(resting);
             let replacements: Vec<_> = body
                 .dag()
@@ -635,7 +692,7 @@ impl Frontier<'_> {
             let result = arena.splice_replacing(body, root, &replacements);
             let specialized =
                 Kernel::from_parts(arena, result).with_reachable_buffers_from(self.field);
-            let plan = Frontier::for_frames(&specialized, self.frames, self.model);
+            let plan = Frontier::build(&specialized, self.frames, Arc::clone(&self.model));
             let Estimate {
                 count,
                 cost: residual,
@@ -686,7 +743,7 @@ impl Frontier<'_> {
         let specialize = !self.arena.uniforms().iter().all(keep);
         let restore = self
             .boundary_inputs()
-            .is_none_or(|i| self.model.restores(i));
+            .is_none_or(|i| self.model.calls.restores_traced(i, self.model.trace()));
         if chosen.is_empty() && !specialize {
             if !restore {
                 return Kernel::from_parts(self.arena.clone(), self.root)

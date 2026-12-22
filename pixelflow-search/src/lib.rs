@@ -1,6 +1,7 @@
 extern crate alloc;
 
 pub mod arena_corpus;
+mod decision;
 pub mod egraph;
 #[cfg(test)]
 mod extraction_gap;

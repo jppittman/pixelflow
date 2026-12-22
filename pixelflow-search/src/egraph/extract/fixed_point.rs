@@ -1,5 +1,5 @@
 //! Local fixed point over finite choice maps. Keep an explicit topological
-//! witness. Each accepted move strictly lowers one class price and raises
+//! witness. Each accepted move strictly lowers one class rank and raises
 //! none in its component. The finite product order therefore terminates,
 //! even when recursive price equations alone would admit infinite terms.
 use super::{Candidate, ENode, Live, LiveTable, OpKind, Priced, Settlement, Settling};
@@ -31,12 +31,15 @@ impl<S: Settling> Settlement<'_, S> {
                     if graph.children(candidate).iter().any(|c| {
                         c.live == live
                             || (!discounted
-                                && self.best[c.live].expect("priced child").0.cost >= old.cost)
+                                && self
+                                    .pricer
+                                    .rank_floor(self.best[c.live].expect("priced child").0.cost)
+                                    >= old.rank)
                     }) {
                         continue;
                     }
                     let price = self.pricer.price(candidate, node);
-                    if price.cost < old.cost && self.improve(candidate, price, order, affected)? {
+                    if price.rank < old.rank && self.improve(candidate, price, order, affected)? {
                         first = false;
                         continue 'round;
                     }
@@ -106,7 +109,7 @@ impl<S: Settling> Settlement<'_, S> {
                 )
             };
             changes.push((old, next, after));
-            if after.cost > before.cost {
+            if after.rank > before.rank {
                 for (previous, _, _) in changes {
                     let original = self.pricer.price(
                         previous,

@@ -9,7 +9,7 @@ use crate::{
 };
 use alloc::{sync::Arc, vec, vec::Vec};
 use pixelflow_search::egraph::quotient::{Cells, Family};
-pub use pixelflow_search::egraph::quotient::{ProductCost, Rates, Use};
+pub use pixelflow_search::egraph::quotient::{ProductCost, Rates, Use, pricing};
 
 use core::convert::Infallible;
 
@@ -124,6 +124,9 @@ pub trait ProductBackend {
     type Error;
     /// Prices of compilation, indexing and tabulation.
     const RATES: Rates;
+    /// First-use admission is separate from the price of any one factor.
+    /// Prepared and explicitly priced plans already requested this search.
+    const ADMISSION: pricing::admission::Admission = pricing::admission::Admission::DEFAULT;
     /// Prepare one stage without running it.
     fn stage(&self, kernel: &Kernel, extent: [u32; 2]) -> Result<Self::Program, Self::Error>;
 }
@@ -199,9 +202,7 @@ impl<B: ProductBackend> Lattice<B> {
     }
 
     pub(crate) fn once(&self, k: &Kernel) -> Result<Option<Stages<B::Program>>, B::Error> {
-        // Below this cutoff the cost of constructing the search itself
-        // can exceed the savings on a first use.
-        if self.extent[0] < 8192 {
+        if !B::ADMISSION.explores(self.extent[0]) {
             return Ok(None);
         }
         self.product(k, Pricing::Target(Use::Once, B::RATES))

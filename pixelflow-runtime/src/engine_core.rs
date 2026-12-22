@@ -653,7 +653,10 @@ mod tests {
             MouseButton::Left,
             MouseButton::Middle,
             MouseButton::Right,
-            MouseButton::Other(8),
+            MouseButton::Back,
+            MouseButton::Forward,
+            MouseButton::Auxiliary(0),
+            MouseButton::Auxiliary(255),
         ] {
             let press_out = core
                 .step(EngineInput::Event(EngineData::FromDriver(

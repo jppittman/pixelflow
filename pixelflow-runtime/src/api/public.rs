@@ -153,7 +153,7 @@ pub enum EngineEventManagement {
     /// # Arguments
     ///
     /// - `position`: Click position in logical points
-    /// - `button`: Which button was clicked (left=0, right=1, middle=2, etc.)
+    /// - `button`: Platform-independent identity of the button pressed
     MouseClick {
         position: LogicalPoint,
         button: MouseButton,
@@ -170,7 +170,7 @@ pub enum EngineEventManagement {
     /// # Arguments
     ///
     /// - `position`: Release position in logical points
-    /// - `button`: Which button was released
+    /// - `button`: Platform-independent identity of the button released
     MouseRelease {
         position: LogicalPoint,
         button: MouseButton,

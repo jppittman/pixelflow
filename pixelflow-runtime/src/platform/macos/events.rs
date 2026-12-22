@@ -40,7 +40,7 @@ pub fn map_event(event: NSEvent, window_height: f64) -> Option<DisplayEvent> {
             let pos = event.location_in_window();
             Some(DisplayEvent::MouseButtonPress {
                 id: WindowId::PRIMARY,
-                button: map_mouse_button(event.button_number()),
+                button: map_mouse_button(event.button_number())?,
                 position: cocoa_point_to_logical(pos.x, pos.y, window_height),
                 modifiers: map_modifiers(event.modifier_flags()),
             })
@@ -49,7 +49,7 @@ pub fn map_event(event: NSEvent, window_height: f64) -> Option<DisplayEvent> {
             let pos = event.location_in_window();
             Some(DisplayEvent::MouseButtonRelease {
                 id: WindowId::PRIMARY,
-                button: map_mouse_button(event.button_number()),
+                button: map_mouse_button(event.button_number())?,
                 position: cocoa_point_to_logical(pos.x, pos.y, window_height),
                 modifiers: map_modifiers(event.modifier_flags()),
             })
@@ -81,24 +81,16 @@ pub fn map_event(event: NSEvent, window_height: f64) -> Option<DisplayEvent> {
     }
 }
 
-/// Offset from Cocoa `NSEvent.buttonNumber` (3 = back, 4 = forward, ...) to
-/// X11 button numbering (8 = back, 9 = forward, ...; 4..=7 are scroll axes).
-const COCOA_TO_X11_EXTRA_BUTTON_OFFSET: isize = 5;
-
-fn map_mouse_button(button_number: isize) -> MouseButton {
-    match button_number {
+fn map_mouse_button(button_number: isize) -> Option<MouseButton> {
+    Some(match button_number {
         0 => MouseButton::Left,
         1 => MouseButton::Right,
         2 => MouseButton::Middle,
-        other @ 3.. => {
-            let x11_button = other
-                .checked_add(COCOA_TO_X11_EXTRA_BUTTON_OFFSET)
-                .and_then(|n| u8::try_from(n).ok())
-                .unwrap_or_else(|| panic!("macOS mouse buttonNumber {other} exceeds X11 u8 range"));
-            MouseButton::Other(x11_button)
-        }
-        other => panic!("unexpected negative macOS mouse buttonNumber {other}"),
-    }
+        3 => MouseButton::Back,
+        4 => MouseButton::Forward,
+        other @ 5.. => MouseButton::Auxiliary(u8::try_from(other - 5).ok()?),
+        _ => return None,
+    })
 }
 
 fn map_modifiers(flags: u64) -> Modifiers {
@@ -242,25 +234,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cocoa_mouse_buttons_map_left_right_middle_and_x11_numbered_extra_buttons() {
-        assert_eq!(map_mouse_button(0), MouseButton::Left);
-        assert_eq!(map_mouse_button(1), MouseButton::Right);
-        assert_eq!(map_mouse_button(2), MouseButton::Middle);
-        assert_eq!(map_mouse_button(3), MouseButton::Other(8));
-        assert_eq!(map_mouse_button(4), MouseButton::Other(9));
-        assert_eq!(map_mouse_button(250), MouseButton::Other(255));
+    fn cocoa_mouse_buttons_map_to_platform_independent_identities() {
+        for (code, expected) in [
+            (0, MouseButton::Left),
+            (1, MouseButton::Right),
+            (2, MouseButton::Middle),
+            (3, MouseButton::Back),
+            (4, MouseButton::Forward),
+            (5, MouseButton::Auxiliary(0)),
+            (6, MouseButton::Auxiliary(1)),
+            (260, MouseButton::Auxiliary(255)),
+        ] {
+            assert_eq!(map_mouse_button(code), Some(expected));
+        }
     }
 
     #[test]
-    #[should_panic(expected = "exceeds X11 u8 range")]
-    fn cocoa_mouse_button_past_x11_u8_max_panics() {
-        let _ = map_mouse_button(251);
-    }
-
-    #[test]
-    #[should_panic(expected = "unexpected negative macOS mouse buttonNumber")]
-    fn cocoa_negative_mouse_button_panics() {
-        let _ = map_mouse_button(-1);
+    fn cocoa_invalid_button_numbers_are_ignored() {
+        for code in [-1, 261, isize::MAX] {
+            assert_eq!(map_mouse_button(code), None);
+        }
     }
 
     #[test]

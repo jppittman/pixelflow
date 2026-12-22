@@ -65,6 +65,7 @@ export function installInput({mount,app,signal,fail,activate,invalidate}) {
     }
     listen(mount,"pointerdown",e=>{
         if (held || !e.isPrimary || !(e.target instanceof HTMLCanvasElement)) return;
+        // DOM codes stay in the runtime ABI; events.rs translates them to MouseButton.
         const button = e.pointerType==="touch" ? 0 : e.button;
         if (!Number.isInteger(button) || button<0 || button>255) throw Error("Invalid pointer button");
         e.preventDefault();

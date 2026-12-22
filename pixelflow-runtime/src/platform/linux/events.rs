@@ -230,14 +230,16 @@ unsafe fn handle_selection_notify(
     Some(DisplayEvent::PasteData { selection, text })
 }
 
-fn map_button(button: u32) -> MouseButton {
-    match button {
+fn map_button(button: u32) -> Option<MouseButton> {
+    Some(match button {
         1 => MouseButton::Left,
         2 => MouseButton::Middle,
         3 => MouseButton::Right,
-        4..=7 => unreachable!("wheel events use MouseScroll"),
-        other => MouseButton::Other(u8::try_from(other).expect("X11 button exceeds one byte")),
-    }
+        8 => MouseButton::Back,
+        9 => MouseButton::Forward,
+        10..=255 => MouseButton::Auxiliary(u8::try_from(button - 10).ok()?),
+        _ => return None,
+    })
 }
 
 fn handle_button_press(
@@ -279,7 +281,7 @@ fn handle_button_press(
         }),
         _ => Some(DisplayEvent::MouseButtonPress {
             id,
-            button: map_button(e.button),
+            button: map_button(e.button)?,
             position,
             modifiers,
         }),
@@ -292,14 +294,11 @@ fn handle_button_release(
     state: u32,
     scale_factor: f64,
 ) -> Option<DisplayEvent> {
-    if (4..=7).contains(&e.button) {
-        return None;
-    }
     let modifiers = extract_modifiers(state);
     let position = LogicalPoint::from_physical(e.x, e.y, scale_factor);
     Some(DisplayEvent::MouseButtonRelease {
         id,
-        button: map_button(e.button),
+        button: map_button(e.button)?,
         position,
         modifiers,
     })
@@ -431,14 +430,6 @@ fn named_key(keysym_val: u32) -> Option<KeySymbol> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn x11_mouse_buttons() {
-        assert_eq!(map_button(1), MouseButton::Left);
-        assert_eq!(map_button(2), MouseButton::Middle);
-        assert_eq!(map_button(3), MouseButton::Right);
-        assert_eq!(map_button(8), MouseButton::Other(8));
-    }
-
     fn key(keysym_val: u32, text: &str) -> KeySymbol {
         xkeysym_to_keysymbol(xlib::KeySym::from(keysym_val), text)
     }
@@ -489,8 +480,11 @@ mod tests {
             (1, MouseButton::Left),
             (2, MouseButton::Middle),
             (3, MouseButton::Right),
-            (8, MouseButton::Other(8)),
-            (9, MouseButton::Other(9)),
+            (8, MouseButton::Back),
+            (9, MouseButton::Forward),
+            (10, MouseButton::Auxiliary(0)),
+            (11, MouseButton::Auxiliary(1)),
+            (255, MouseButton::Auxiliary(245)),
         ];
 
         for (x11_button, expected) in cases {
@@ -576,8 +570,11 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "X11 button exceeds one byte")]
-    fn x11_button_above_u8_max_panics() {
-        let _ = map_button(256);
+    fn x11_invalid_button_numbers_do_not_emit_events() {
+        for code in [0, 256, u32::MAX] {
+            let e = button_event(code, 0, 0);
+            assert!(handle_button_press(e, WindowId::PRIMARY, 0, 1.0).is_none());
+            assert!(handle_button_release(e, WindowId::PRIMARY, 0, 1.0).is_none());
+        }
     }
 }

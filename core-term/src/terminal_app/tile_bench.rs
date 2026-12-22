@@ -156,26 +156,16 @@ fn terminal_tile_search() {
     );
     for plan in &plans {
         let TilePlan {
-            arena,
-            root: _,
+            work,
             tile,
             axes,
             cost,
+            ..
         } = plan;
-        let variance = pixelflow_ir::variance::table(arena.dag());
-        let mut gathers = [0; 3];
-        for node in arena.dag().iter() {
-            if node.kind() == OpKind::Gather {
-                let v = variance[node];
-                gathers[if v.is_const() {
-                    0
-                } else if v.is_x_invariant() {
-                    1
-                } else {
-                    2
-                }] += 1;
-            }
-        }
+        // Keep the same [invocation, row, pixel] display as the old walk.
+        let [constant, x, y, xy] =
+            pixelflow_ir::operations::ROWS.map(|axes| work.counts().row(axes)[OpKind::Gather]);
+        let gathers = [constant, y, x + xy];
         if *tile == [cw as u32, ch as u32] {
             assert_eq!(gathers, [10, 0, 4]);
         }

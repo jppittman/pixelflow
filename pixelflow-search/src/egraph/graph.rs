@@ -62,7 +62,7 @@ pub struct EGraph {
     /// and a graph built without it has nothing to query rather than an
     /// empty or misattributed answer. The runner writes its cursor (the
     /// current step and the application being executed); see
-    /// [`Provenance::open_application`].
+    /// `open_application` on [`Provenance`] with `provenance-journal` enabled.
     journal: Option<Provenance>,
 }
 
@@ -87,7 +87,7 @@ pub(crate) struct FrozenGraph {
     /// [`ENode::Ref`] is only its key, so this is where its variance is read
     /// from. A unit's body is not in this graph, so its variance cannot be
     /// computed here; and a
-    /// reference the graph was not told about is one [`insert`](super::insert)
+    /// reference the graph was not told about is one [`insert`](super::insert())
     /// declines, which is what keeps every other path — the macro tier,
     /// research tools — exactly as it was (docs/language/2026-09-25-the-language-is-kernel.md
     /// §4, O1).

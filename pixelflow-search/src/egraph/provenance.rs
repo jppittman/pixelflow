@@ -13,15 +13,16 @@
 //! `EGraph::union` moves ids between lists and `EGraph::rebuild_budgeted`
 //! rewrites a node's stored operands in place, and neither changes an id.
 //!
-//! Three append-only records make up the provenance store:
+//! The `provenance-journal` feature enables three append-only records
+//! in [`Provenance`].
 //!
-//! - [`Provenance::origins`]: `ENodeId -> Origin`, one entry per node ever
+//! - `Provenance::origins`: `ENodeId -> Origin`, one entry per node ever
 //!   created. `Origin::Seed` for nodes inserted before any rewriting began
 //!   (e.g. via `add_arena`); `Origin::Rule(ApplicationId)` for nodes created
 //!   as the output of a rewrite.
-//! - [`Provenance::applications`]: a log of every rewrite firing
-//!   ([`ApplicationRecord`]), keyed by [`ApplicationId`].
-//! - `Provenance::unions`: an append-only [`UnionEvent`] journal recording
+//! - `Provenance::applications`: a log of every rewrite firing
+//!   (`ApplicationRecord`), keyed by [`ApplicationId`].
+//! - `Provenance::unions`: an append-only `UnionEvent` journal recording
 //!   every class-level merge, whether rule-driven or congruence-closure
 //!   (rebuild-driven, `rule_idx: None`).
 //!
@@ -37,14 +38,14 @@
 //! `Provenance::open_application` and `Provenance::close_application`;
 //! that bracket is the one place the graph learns who is mutating it.
 //!
-//! [`derivation_ancestors`] walks these records backward from a set of chosen
+//! `derivation_ancestors` walks these records backward from a set of chosen
 //! e-nodes to the [`ApplicationId`]s that caused them to exist or to become
 //! reachable from the root. It is a **conservative over-approximation**: it
 //! is allowed (and expected) to include applications that turned out not to
 //! matter, but must never omit one that does. See its doc comment for the
 //! exact over-approximation made and why it is safe.
 //!
-//! [`derivation_ancestors_tight`] is a second, narrower walk over the same
+//! `derivation_ancestors_tight` is a second, narrower walk over the same
 //! records (`docs/archive/plans/2026-08-31-guide-design-revision.md` §3, option 3):
 //! it exists **alongside** `derivation_ancestors`, not in place of it, so both
 //! can be computed on the same episode and compared. It narrows all three

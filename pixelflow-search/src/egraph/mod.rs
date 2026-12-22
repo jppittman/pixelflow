@@ -11,7 +11,7 @@
 //!   saturation loop orders by
 //! - `cost`: Cost model for extraction
 //! - [`rewrite`]: Rewrite rule infrastructure
-//! - [`extract`]: Expression tree extraction, including DAG-aware extraction
+//! - [`extract()`] and [`extract_dag`] select representatives for extraction.
 //! - `extraction`: Cost-model policy selection (the static latency prior)
 //!   shared by the AOT macro tier and [`crate::runtime`]
 //! - [`saturate`]: Budget-limited saturation, plus the size-based
@@ -32,6 +32,7 @@ pub use and_or::Interval;
 pub mod anytime;
 pub mod candidate;
 pub(crate) mod cost;
+pub mod decision;
 pub mod derivative;
 pub(crate) mod extract;
 pub mod fold_rules;

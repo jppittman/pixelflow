@@ -17,6 +17,7 @@
 
 use rustc_hash::FxHashMap as HashMap;
 
+use super::decision::{Exploration, Site, Tier, Trace, allowance, size};
 use super::graph::{Limits, Saturation, SaturationStop};
 use super::rules::RuleId;
 
@@ -253,31 +254,16 @@ const _: () = assert!(CLASSICAL_CLASS_CEILING <= super::graph::HARD_MINTED_LIMIT
 const _: () = assert!(CLASSICAL_CLASS_FLOOR <= CLASSICAL_CLASS_CEILING);
 
 impl SaturationConfig {
-    /// A tier from its two free dimensions: the application budget and the
-    /// safety ceiling are derived, so the plan's ratios hold at every cap
-    /// rather than at three hand-copied points.
-    const fn tier(max_iterations: usize, max_minted: usize) -> Self {
-        let max_applications = max_minted as u64 * APPLICATIONS_PER_CLASS;
-        Self {
-            max_iterations,
-            max_minted,
-            max_applications,
-            safety_ceiling: SAFETY_CEILING_PER_APPLICATION
-                .checked_mul(max_applications as u32)
-                .expect("a safety ceiling fits a Duration"),
-        }
-    }
-
     /// Trivial expressions (≤10 nodes): minimal budget.
     #[must_use]
     pub fn blitz() -> Self {
-        Self::tier(20, 500)
+        Exploration::DEFAULT.config("blitz", Exploration::DEFAULT.blitz, 0, &Trace::OFF)
     }
 
     /// Normal complexity (11-50 nodes): balanced.
     #[must_use]
     pub fn rapid() -> Self {
-        Self::tier(50, 2_000)
+        Exploration::DEFAULT.config("rapid", Exploration::DEFAULT.rapid, 0, &Trace::OFF)
     }
 
     /// Complex expressions (51+ nodes) at the classical **floor**: the flat
@@ -287,7 +273,7 @@ impl SaturationConfig {
     /// names "the classical budget" without an input gets.
     #[must_use]
     pub fn classical() -> Self {
-        Self::tier(100, CLASSICAL_CLASS_FLOOR)
+        Self::classical_for(0)
     }
 
     /// Complex expressions, with the class cap sized by what the input
@@ -304,10 +290,12 @@ impl SaturationConfig {
     /// so its reachable count is already the hash-consed one.)
     #[must_use]
     pub fn classical_for(inserted_classes: usize) -> Self {
-        let classes = inserted_classes
-            .saturating_mul(CLASSICAL_CLASSES_PER_INSERTED_CLASS)
-            .clamp(CLASSICAL_CLASS_FLOOR, CLASSICAL_CLASS_CEILING);
-        Self::tier(100, classes)
+        Exploration::DEFAULT.config(
+            "classical",
+            Exploration::DEFAULT.classical,
+            inserted_classes,
+            &Trace::OFF,
+        )
     }
 
     /// The pre-2026-09 fixed budget — 10,000 e-classes and 500 ms, no
@@ -386,52 +374,85 @@ pub struct InputSize {
     pub classes: usize,
 }
 
-/// A saturation budget band: how much search an input of a given size earns.
-/// (Not [`crate::tier::Tier`], which is the compiler tier the run belongs to.)
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Band {
-    /// Trivial expressions (at most [`BLITZ_MAX_SIZE`]) need minimal optimization.
-    Blitz,
-    /// Normal complexity (up to [`RAPID_MAX_SIZE`]): balanced.
-    Rapid,
-    /// Complex expressions need thorough search.
-    Classical,
-}
+impl Exploration {
+    fn band(&self, classes: usize, trace: &Trace) -> (&'static str, Tier) {
+        let input = size::Inputs {
+            fixed: 1,
+            classes: classes as u128,
+        };
+        [
+            ("blitz", self.blitz),
+            ("rapid", self.rapid),
+            ("classical", self.classical),
+        ]
+        .into_iter()
+        .min_by_key(|(name, tier)| {
+            trace.price(
+                Site::Band(name),
+                size::COLUMNS,
+                input.row(),
+                tier.loss.row(),
+            )
+        })
+        .expect("three exploration alternatives")
+    }
 
-/// The largest size the blitz tier covers.
-const BLITZ_MAX_SIZE: usize = 10;
-/// The smallest size the rapid tier covers.
-const RAPID_MIN_SIZE: usize = BLITZ_MAX_SIZE + 1;
-/// The largest size the rapid tier covers.
-const RAPID_MAX_SIZE: usize = 50;
-
-impl Band {
-    /// The one place the thresholds live: a band's **name** and its
-    /// **budget** come out of the same value, so a diagnostic that names a
-    /// band can never disagree with the budget it is describing.
-    fn of(size: usize) -> Self {
-        match size {
-            0..=BLITZ_MAX_SIZE => Self::Blitz,
-            RAPID_MIN_SIZE..=RAPID_MAX_SIZE => Self::Rapid,
-            _ => Self::Classical,
+    fn config(
+        &self,
+        name: &'static str,
+        tier: Tier,
+        classes: usize,
+        trace: &Trace,
+    ) -> SaturationConfig {
+        let input = size::Inputs {
+            fixed: 1,
+            classes: classes as u128,
+        };
+        let raw = trace.price(
+            Site::Growth(name),
+            size::COLUMNS,
+            input.row(),
+            tier.growth.row(),
+        );
+        // A tuning run may change the policy inside this envelope, never
+        // increase the memory ceiling. The runner enforces a second hard cap.
+        assert!(
+            tier.floor > 0 && tier.floor as usize <= CLASSICAL_CLASS_CEILING,
+            "invalid class floor for {name}"
+        );
+        let minted = raw.clamp(u128::from(tier.floor), CLASSICAL_CLASS_CEILING as u128);
+        let input = allowance::Inputs {
+            fixed: 1,
+            classes: classes as u128,
+            minted,
+        };
+        let applications = trace.price(
+            Site::Applications(name),
+            allowance::COLUMNS,
+            input.row(),
+            self.applications.row(),
+        );
+        let count = u32::try_from(applications)
+            .expect("saturation ceiling supports at most u32::MAX applications");
+        assert!(count > 0, "preset needs a positive application allowance");
+        SaturationConfig {
+            max_iterations: tier.iterations as usize,
+            max_minted: usize::try_from(minted)
+                .expect("class count is bounded by the hard ceiling"),
+            max_applications: u64::from(count),
+            safety_ceiling: SAFETY_CEILING_PER_APPLICATION
+                .checked_mul(count)
+                .expect("a safety ceiling fits a Duration"),
         }
     }
 
-    fn name(self) -> &'static str {
-        match self {
-            Self::Blitz => "blitz",
-            Self::Rapid => "rapid",
-            Self::Classical => "classical",
-        }
-    }
-
-    /// The preset, with classical sized to `inserted_classes`.
-    fn config(self, inserted_classes: usize) -> SaturationConfig {
-        match self {
-            Self::Blitz => SaturationConfig::blitz(),
-            Self::Rapid => SaturationConfig::rapid(),
-            Self::Classical => SaturationConfig::classical_for(inserted_classes),
-        }
+    pub(crate) fn preset(
+        &self,
+        input: InputSize,
+        trace: &Trace,
+    ) -> (&'static str, SaturationConfig) {
+        let (name, tier) = self.band(input.classes, trace);
+        (name, self.config(name, tier, input.classes, trace))
     }
 }
 
@@ -444,7 +465,7 @@ impl Band {
 /// | 51+ | classical, sized by the same count | Complex expressions need thorough search, and a cap the input itself does not fill |
 #[must_use]
 pub fn config_for_input(input: InputSize) -> SaturationConfig {
-    tier_for_input(input).1
+    Exploration::DEFAULT.preset(input, &Trace::OFF).1
 }
 
 /// The tier's **floor** preset for a rough size — classical at its flat
@@ -454,19 +475,9 @@ pub fn config_for_input(input: InputSize) -> SaturationConfig {
 /// resolves to for an input of at most 625 inserted classes.
 #[must_use]
 pub fn config_for_node_count(node_count: usize) -> SaturationConfig {
-    Band::of(node_count).config(0)
-}
-
-/// A tier's **name** and its **budget** from the same lookup.
-///
-/// [`config_for_input`] is the budget half. The name half exists for
-/// [`Optimizer::run`](super::optimizer::Optimizer::run)'s safety-ceiling
-/// panic, which has to say *which* tier's ceiling was exceeded — and which,
-/// spelled as its own `match`, would be a second copy of this table, free to
-/// drift out of step with it.
-pub(crate) fn tier_for_input(input: InputSize) -> (&'static str, SaturationConfig) {
-    let band = Band::of(input.classes);
-    (band.name(), band.config(input.classes))
+    let policy = &Exploration::DEFAULT;
+    let (name, tier) = policy.band(node_count, &Trace::OFF);
+    policy.config(name, tier, 0, &Trace::OFF)
 }
 
 #[cfg(test)]

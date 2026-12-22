@@ -1,56 +1,27 @@
 # pixelflow-svg
 
-**Is.** `include_svg!`: an SVG document as a PixelFlow kernel whose compile
-was done at build time. The expansion is a `pixelflow_graphics::svg::Svg`, the
-document's premultiplied painting with one named kernel per channel, placed
-in a scene like any field. The build adds only the compile: each channel's
-plane producer, emitted for every ISA tier at every tile shape a scene cache
-fills, linked into the binary's text. On first use that code becomes the
-compile of those kernels in the one JIT compile cache (`aot::link`). There is
-one way to turn a kernel into bytes, and the bytes are read only by the CPU.
+**Is.** A build-time translation from an SVG resource to a reusable [graphics drawing](../pixelflow-graphics/src/svg.rs) with compiled producer programs. Placement, binding and evaluation still belong to the consuming scene.
 
 ## Owns
-- The macro: reading the document (relative to `CARGO_MANIFEST_DIR`, tracked
-  by `include_bytes!`), parsing it with `Drawing::parse`, compiling each
-  producer with `pixelflow_codegen::aot::compile`, and emitting the frozen
-  layers and linked producers as `static` data, every number bit for bit.
+- [The procedural macro](src/lib.rs) resolves the source and optional library relative to the invoking manifest, tracks file dependencies, parses options and turns failures into diagnostics at the call site.
+- Read the requested view through `Drawing::read`. `fit` can lower the requested scale. Tile the resulting drawing and compile each producer for each shape requested by [the lattice](../pixelflow-core/src/lattice/intent.md). Keep channel and shape order paired with the frozen layers.
+- Preserve floating-point bits when emitting static data. Emit the [AOT artifacts](../pixelflow-codegen/src/aot.rs) with their digests so runtime linking can verify the relationship between code and expression.
 
 ## Never
-- No raster. Nothing is sampled at build time; the output is a program.
-- No second way to run a kernel: no manifold type, table directory or
-  collapse path of its own. Linked code enters the compile cache under its
-  kernel's key and is run by whatever compiles that kernel.
-- No tier chosen at build time: every tier is emitted, the target's seam
-  (`__static_tiers!`) links the ones its architecture runs, and
-  `isa::detect` picks at startup.
+- No build-time bitmap, SVG parser fork, raster loop or scene cache here. SVG meaning and compositing belong to [graphics](../pixelflow-graphics/intent.md), including [vector coverage](../pixelflow-graphics/src/vector/intent.md) and [scene rendering](../pixelflow-graphics/src/render/intent.md).
+- Never let the build host choose the running machine's instructions. [Codegen](../pixelflow-codegen/src/intent.md) selects the linked tiers and [ISA detection](../pixelflow-codegen/src/isa/intent.md) identifies what the host can execute.
 
 ## Contract
-`include_svg!("path", scale = f32, fit = u32, group = "id", library = "path")` expands
-to an expression of type `Svg`, usable as a `static` initializer; every
-argument after the path is optional. `Svg::place(x, y)` reads it in user
-units (the root `viewBox`'s), `Svg::at(u, v)` in its pixels. An unsupported
-SVG feature, a missing group, or a `<use>` of a document other than the
-library is a compile error naming it. On WebAssembly no tier is linked
-(`aot::LinkedTier` is uninhabited there) and the producers compile at load.
+- `include_svg!("asset.svg", scale = 2.0, fit = 256, group = "badge", library = "symbols.svg")` produces a `Svg` expression suitable for a static initializer. Options after the path are independent. Scale must be finite and positive.
+- `Svg::place(x, y)` addresses the original user coordinate system. `Svg::at(u, v)` addresses producer pixels. A group retains its relation to the source frame. Unsupported features, unresolved references and unreadable files must be reported.
 
 ## Enforced by
-- `tests/include_svg.rs`: linked code is byte-for-byte this process's
-  compile of the same producer, with the same key digest; the frozen layers
-  are the parsed document; a placed square through the scene cache is the
-  exact render; a moving badge stays close to exact.
-- `aot::link` panics when the linked digest is not the kernel's, or when the
-  binary carries no code for the running tier.
+- [End-to-end tests](tests/include_svg.rs) compare producer code and keys with compilation in the running process, compare frozen layers with the source, check placement in both coordinate systems and exercise external reference refusal.
+- [AOT linking](../pixelflow-codegen/src/aot.rs) verifies the digest and running tier. The [graphics consumer](../pixelflow-graphics/src/svg.rs) couples each linked artifact to the corresponding channel and tile.
 
 ## Behind
-- A consumer must build proc macros optimized (`build-override`
-  `opt-level = 3`); nothing detects one that does not, and its builds are
-  merely slow.
-- Only the producers are linked. The scene's own frame program and the
-  planner's decision are still compiled at startup (~0.3 s for a 137×114
-  drawing).
-- Linux `.text` placement and the x86 tiers are untested on CI hardware
-  beyond what the workspace jobs run.
+- As of 2026-12-22 the artifact covers producer shapes. A transformed scene can still require compilation of a different producer or the residual frame. Measure those separately before attributing startup time to a missed link.
+- Proc-macro build time depends on the consuming workspace's build profile. The [workspace profile](../Cargo.toml) controls local measurements.
 
 ## Decided in
-`docs/language/2026-09-09-composition-is-linking.md` (O1: a reference is an
-optimization unit), `docs/codegen/2026-09-22-the-isa-is-decided-at-startup.md`.
+[Module map](../docs/MODULES.md) · [Composition is linking](../docs/language/2026-09-09-composition-is-linking.md) · [ISA selection at startup](../docs/codegen/2026-09-22-the-isa-is-decided-at-startup.md)
