@@ -411,9 +411,22 @@ impl<'a> RowSearch<'a> {
         lanes: Option<NonZeroU32>,
     ) -> Result<ColumnProgram, OptimizationError> {
         if let Some(lanes) = lanes
-            && can_use_products(self.term)
+            && let Some(trips) = product_trips(self.term)
         {
-            return products(self.term, self.shape, lanes, self.model);
+            let [width, height] = self.shape.extent();
+            if self
+                .model
+                .search_columns(crate::egraph::decision::columns::Inputs {
+                    fixed: 1,
+                    width: width.into(),
+                    height: height.into(),
+                    lanes: lanes.get().into(),
+                    trips: trips.into(),
+                    ready: self.ordinary.is_some().into(),
+                })
+            {
+                return products(self.term, self.shape, lanes, self.model);
+            }
         }
         let term = match &self.ordinary {
             Some(term) => Arc::clone(term),
@@ -430,20 +443,21 @@ impl<'a> RowSearch<'a> {
     }
 }
 
-fn can_use_products(term: Term<'_>) -> bool {
+fn product_trips(term: Term<'_>) -> Option<u64> {
     let mut folds = term.node().descendants().filter_map(|n| match *n.get() {
         ExprData::Reduce(header) => Some(header),
         _ => None,
     });
     // Keep the usual linker and tile search for named units, derivatives,
     // pointwise programs and folds needing a dynamic or nested domain.
-    folds.next().is_some_and(|h| h.known_range().is_some())
-        && folds.next().is_none()
+    let trips = folds.next()?.known_range()?.len();
+    (folds.next().is_none()
         && !term.node().names_a_kernel()
         && !term
             .node()
             .descendants()
-            .any(|n| matches!(*n.get(), ExprData::Op(OpKind::Dwrt)))
+            .any(|n| matches!(*n.get(), ExprData::Op(OpKind::Dwrt))))
+    .then_some(trips)
 }
 
 fn products(
@@ -1059,7 +1073,7 @@ struct SaturationFacts {
 
 /// The runtime tier's optimizer: production policy over the runtime
 /// vocabulary's rules, priced against `shape`.
-fn runtime_optimizer(shape: LatticeShape) -> Optimizer {
+pub(crate) fn runtime_optimizer(shape: LatticeShape) -> Optimizer {
     Optimizer::production()
         .rules(RuleSet::runtime())
         .for_lattice(shape)
@@ -1359,7 +1373,7 @@ fn saturate(
     optimizer: &mut Optimizer,
 ) -> Result<Saturated, Declined> {
     let mut egraph = optimizer.egraph();
-    let root_class = alternatives::seed(job, &mut egraph)?;
+    let root_class = alternatives::seed(job, &mut egraph, optimizer.exploration_policy())?;
     #[cfg(feature = "saturation-telemetry")]
     let inserted_classes = egraph.num_classes();
     #[cfg(feature = "saturation-telemetry")]

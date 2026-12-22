@@ -26,6 +26,47 @@ fn observed() -> (SearchModel, Arc<Mutex<Vec<Site>>>) {
 }
 
 #[test]
+fn coefficient_table_round_trips_and_rejects_unknown_or_duplicate_changes() {
+    let (model, sites) = observed();
+    let original = model.coefficients();
+    let tuned: Coefficients = original
+        .keys()
+        .enumerate()
+        .map(|(i, &key)| (key, u32::try_from(i + 1).expect("small configuration")))
+        .collect();
+    let changed = model
+        .reweighted(tuned.clone())
+        .expect("valid coefficient table");
+    assert_eq!(changed.coefficients(), tuned);
+    assert_ne!(model.coefficients(), tuned);
+    let restored = changed.reweighted(original.clone()).unwrap();
+    assert_eq!(restored.coefficients(), original);
+    assert_eq!(restored.exploration, model.exploration);
+    assert_eq!(restored.calls, model.calls);
+    assert_eq!(restored.traversal, model.traversal);
+    assert_eq!(restored.columns, model.columns);
+    let limits = Optimizer::production()
+        .model(&restored)
+        .limits_for(InputSize { classes: 7 });
+    assert_eq!(limits.minted, 500);
+    assert!(sites.lock().unwrap().contains(&Site::Band("blitz")));
+
+    let valid = (("calls.open", "body_work"), 20);
+    assert!(matches!(
+        model.reweighted([valid, valid]),
+        Err(CoefficientError::Duplicate(..))
+    ));
+    for wrong in [("calls.missing", "body_work"), ("calls.open", "typo")] {
+        let err = model.reweighted([valid, (wrong, 10)]).unwrap_err();
+        assert_eq!(
+            err,
+            CoefficientError::Unknown(wrong.0.into(), wrong.1.into())
+        );
+    }
+    assert_eq!(model.coefficients(), original);
+}
+
+#[test]
 fn production_tiers_and_hard_caps_are_preserved() {
     let optimizer = Optimizer::production();
     for (classes, iterations, minted) in [
@@ -110,8 +151,9 @@ fn graph_keys_include_exploration_and_exclude_extraction_and_observers() {
     model.extraction_mut().run_shared.fixed = 3;
     model.extraction_mut().product.work = 0;
     model.traversal.frame.invocations = 7;
+    model.columns.search.ready = 6;
     assert_eq!(key(&model), default);
-    for change in 0..7 {
+    for change in 0..9 {
         let mut m = model.clone();
         let e = &mut m.exploration;
         match change {
@@ -121,6 +163,8 @@ fn graph_keys_include_exploration_and_exclude_extraction_and_observers() {
             3 => e.class.without_literal += 1,
             4 => e.scan.distinct += 1,
             5 => e.expansion.calls += 1,
+            6 => e.keep_chain.shared += 1,
+            7 => e.factor_guard.arms += 1,
             _ => {
                 e.priorities.insert(RuleSet::production().ids()[0], 1);
             }
@@ -168,6 +212,65 @@ fn replay_of_stock_rows_leaves_the_sweep_and_extraction_unchanged() {
     assert!(log.iter().any(|s| matches!(s, Site::Match(..))));
     assert!(log.iter().any(|s| matches!(s, Site::TreeMember(..))));
     assert!(log.iter().any(|s| matches!(s, Site::SharedMember(..))));
+}
+
+#[test]
+fn template_and_runtime_passes_take_the_same_model() {
+    use pixelflow_ir::optimize::{Optimize, Rewritten};
+    let mut arena = ExprArena::new();
+    let x = arena.push_var(0);
+    let root = arena.push_unary(OpKind::Sin, x);
+    for tier in [
+        crate::Saturate::macro_tier(),
+        crate::Saturate::runtime(LatticeShape::POINT),
+    ] {
+        let (mut model, log) = observed();
+        model.extraction_mut().run_shared.fixed = 2;
+        let result = tier.with_search(&model).optimize(&arena, root);
+        assert!(matches!(result, Rewritten::Changed(..)));
+        let seen = log.lock().unwrap();
+        assert!(seen.contains(&Site::Band("blitz")));
+        assert!(seen.contains(&Site::KeepTree));
+        assert!(!seen.iter().any(|s| matches!(s, Site::SharedMember(..))));
+    }
+}
+
+#[test]
+fn column_search_competes_with_reusing_rows_only_for_a_legal_fold() {
+    use crate::runtime::RowSearch;
+    use core::num::NonZeroU32;
+    let shape = LatticeShape::new([64, 32]);
+    let fold = Kernel::sum_over(64, |i| Kernel::x().sub(&i.sqrt()));
+    let lanes = NonZeroU32::new(4);
+    let (mut model, log) = observed();
+    model.columns.search.ready = 1;
+    let rows = |k: &Kernel, ready: bool| {
+        let mut job = RowSearch::new(k.term(), shape).with_search(&model);
+        let earlier = ready.then(|| job.extract(None).expect("ordinary rows").term);
+        let chosen = job.extract(lanes).expect("legal request");
+        if let Some(term) = earlier {
+            assert!(Arc::ptr_eq(&term, &chosen.term));
+        }
+        chosen.product
+    };
+    assert!(rows(&fold, false).is_some());
+    assert!(
+        log.lock()
+            .unwrap()
+            .iter()
+            .any(|s| matches!(s, Site::Product(_)))
+    );
+    log.lock().unwrap().clear();
+    assert!(rows(&fold, true).is_none());
+    {
+        let mut seen = log.lock().unwrap();
+        assert!(seen.contains(&Site::SearchColumns) && seen.contains(&Site::OrdinaryRows));
+        assert!(!seen.iter().any(|s| matches!(s, Site::Product(_))));
+        seen.clear();
+    }
+    assert!(rows(&Kernel::x().sin(), false).is_none());
+    assert!(rows(&fold.by_ref(), false).is_none());
+    assert!(!log.lock().unwrap().contains(&Site::SearchColumns));
 }
 
 #[test]

@@ -135,20 +135,35 @@ pub fn pixel_tile_with_search(
     if plans.len() == 1 {
         return Ok(None);
     }
-    let price = |p: &TilePlan, backend, row: traversal::Weights| {
+    let price = |site, p: &TilePlan, backend, row: traversal::Weights| {
         model.trace().price(
-            Site::Traversal(p.tile),
+            site,
             traversal::COLUMNS,
             traversal::Inputs::new(p, extent, backend).row(),
             row.row(),
         )
     };
     let frame = &plans[0];
-    let frame_cost = price(frame, target.frame_cost(frame), model.traversal.frame);
+    let frame_cost = price(
+        Site::Frame(frame.tile),
+        frame,
+        target.frame_cost(frame),
+        model.traversal.frame,
+    );
     Ok(plans
         .into_iter()
         .filter(|p| !p.axes.is_empty())
-        .filter_map(|p| Some((price(&p, target.tile_cost(&p)?, model.traversal.tile), p)))
+        .filter_map(|p| {
+            Some((
+                price(
+                    Site::Tile(p.tile),
+                    &p,
+                    target.tile_cost(&p)?,
+                    model.traversal.tile,
+                ),
+                p,
+            ))
+        })
         .filter(|(cost, _)| *cost < frame_cost)
         .min_by_key(|(cost, _)| *cost)
         .map(|(_, plan)| plan))

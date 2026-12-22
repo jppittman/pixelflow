@@ -1,9 +1,14 @@
 //! Policy rows for legal e-graph alternatives.
 //!
 //! The same dot product prices calls, schedules, search effort and
-//! extraction. Only rows in [Exploration] can affect a saturated graph.
+//! extraction. For a fixed input and rule set, only [Exploration] changes
+//! the saturated graph. Call and traversal policies can change the input
+//! or select a different rule set before entering the optimizer.
 //! Types, proven equality, dirty tracking, demand, acyclicity and hard
 //! limits constrain the alternatives a model can compare.
+
+mod coefficients;
+pub use coefficients::{CoefficientError, Coefficients};
 
 use super::{CostModel, EClassId, ENode, RuleId};
 use crate::runtime::tiles::cache_cost::DecisionMatrix;
@@ -19,6 +24,8 @@ pub struct SearchModel {
     pub costs: CostModel,
     /// Calls, inlining and storage at a program boundary.
     pub calls: DecisionMatrix,
+    /// Whether to search column products or reuse an ordinary row program.
+    pub columns: columns::Matrix,
     /// Full frame versus proven traversal alternatives.
     pub traversal: crate::runtime::tiles::traversal::Matrix,
     /// Repricing of work across a sequence of frames.
@@ -56,6 +63,10 @@ impl SearchModel {
 /// travel with it in [Observation].
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum Site {
+    /// Offer the exact combined guard for a chain of selections.
+    FactorGuard(EClassId),
+    /// Keep only the original chain.
+    KeepChain(EClassId),
     /// A budget band. Minimum loss wins, ties in preset order.
     Band(&'static str),
     /// Proposed allowance before floor and hard ceiling.
@@ -112,10 +123,16 @@ pub enum Site {
     BindingBudget,
     /// Candidate cut in the materialization frontier.
     Cut(OpKind, Variance),
-    /// A legal full frame or tiling.
-    Traversal([u32; 2]),
+    /// Ordinary traversal over the full frame.
+    Frame([u32; 2]),
+    /// A legal tiling.
+    Tile([u32; 2]),
     /// One optional expression expansion, by its source position.
     Expansion(usize),
+    /// Search the rule vocabulary supporting adjacent SIMD batches.
+    SearchColumns,
+    /// Use the usual row program, reusing it within this compilation.
+    OrdinaryRows,
     /// A legal product width in vectors.
     Product(u32),
 }
@@ -163,7 +180,7 @@ impl Trace {
     ) -> u128 {
         let score = crate::decision::dot(inputs, weights);
         if let Some(observer) = &self.0 {
-            debug_assert_eq!(columns.len(), N);
+            assert_eq!(columns.len(), N, "decision observation has the wrong width");
             observer(Observation {
                 site,
                 columns,
@@ -209,6 +226,20 @@ pub struct Tier {
     pub floor: u32,
     /// Maximum complete sweeps.
     pub iterations: u32,
+}
+
+/// Opportunity to guard work shared by different arms of a conditional.
+pub mod chain {
+    crate::decision::features! {
+        /// One candidate.
+        fixed,
+        /// Conditionals in the maximal chain.
+        arms,
+        /// Distinct classes needed by later masks.
+        later_masks,
+        /// Shared computations absent from all masks and the fallback.
+        shared,
+    }
 }
 
 /// Priority of offering a reachable alternative before the class cap.
@@ -343,6 +374,10 @@ pub struct Exploration {
     pub classical: Tier,
     /// Preset application budget. Explicit budgets retain precedence.
     pub applications: allowance::Weights,
+    /// Cost of proposing a combined guard, after checking speculation safety.
+    pub factor_guard: chain::Weights,
+    /// Cost of keeping the original conditional chain alone. Wins ties.
+    pub keep_chain: chain::Weights,
     /// Ordering of optional expansions under the insertion budget.
     pub expansion: expansion::Weights,
     /// Rule scan order for the deterministic sweep.
@@ -400,6 +435,11 @@ impl Exploration {
         applications: allowance::Weights {
             minted: super::saturate::APPLICATIONS_PER_CLASS as u32,
             ..allowance::Weights::ZERO
+        },
+        factor_guard: chain::Weights::ZERO,
+        keep_chain: chain::Weights {
+            shared: 1,
+            ..chain::Weights::ZERO
         },
         expansion: expansion::Weights {
             nodes: 1,
@@ -536,6 +576,57 @@ pub mod choice {
         tree,
         /// Distinct selected nodes.
         nodes,
+    }
+}
+
+/// Requesting column search can cost more than it saves. The runtime
+/// compares only a backend-supported fold with a known static domain.
+pub mod columns {
+    crate::decision::features! {
+        /// One search request.
+        fixed,
+        /// Horizontal extent.
+        width,
+        /// Vertical extent.
+        height,
+        /// SIMD lanes requested by the target.
+        lanes,
+        /// Known trips of the only reduction.
+        trips,
+        /// Ordinary extraction already available within the job.
+        ready,
+    }
+
+    /// The rule set identifies the selected path in the saturation cache.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct Matrix {
+        /// Estimate for looking for products.
+        pub search: Weights,
+        /// Estimate for going straight to an ordinary row. Wins ties.
+        pub ordinary: Weights,
+    }
+
+    impl Default for Matrix {
+        fn default() -> Self {
+            Self {
+                search: Weights::ZERO,
+                ordinary: Weights {
+                    fixed: 1,
+                    ..Weights::ZERO
+                },
+            }
+        }
+    }
+}
+
+impl SearchModel {
+    pub(crate) fn search_columns(&self, inputs: columns::Inputs) -> bool {
+        let price = |site, row: columns::Weights| {
+            self.trace()
+                .price(site, columns::COLUMNS, inputs.row(), row.row())
+        };
+        price(Site::SearchColumns, self.columns.search)
+            < price(Site::OrdinaryRows, self.columns.ordinary)
     }
 }
 
@@ -744,6 +835,13 @@ impl Extraction {
 }
 
 impl Exploration {
+    pub(crate) fn offer_guard(&self, root: EClassId, inputs: chain::Inputs, trace: &Trace) -> bool {
+        let price =
+            |site, row: chain::Weights| trace.price(site, chain::COLUMNS, inputs.row(), row.row());
+        price(Site::FactorGuard(root), self.factor_guard)
+            < price(Site::KeepChain(root), self.keep_chain)
+    }
+
     pub(crate) fn rule_rank(
         &self,
         rules: &super::RuleSet,

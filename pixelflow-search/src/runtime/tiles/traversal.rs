@@ -98,8 +98,16 @@ mod tests {
                 ..SearchModel::default()
             }
             .observe(move |obs| {
-                if let Site::Traversal(tile) = obs.site {
+                if let Site::Frame(tile) | Site::Tile(tile) = obs.site {
                     assert_eq!(COLUMNS, obs.columns);
+                    assert_eq!(
+                        obs.site.row(),
+                        if tile == extent {
+                            "traversal.frame"
+                        } else {
+                            "traversal.tile"
+                        }
+                    );
                     assert_eq!(
                         obs.score,
                         obs.inputs
@@ -159,9 +167,10 @@ mod tests {
         }
         let k = Kernel::x().mul(&Kernel::constant(0.25)).floor();
         let mut model = SearchModel::default().observe(|obs| {
-            if let Site::Traversal(tile) = obs.site {
-                assert_eq!(tile, [16, 8]);
-            }
+            assert!(
+                !matches!(obs.site, Site::Tile(_)),
+                "rejected tile entered the comparison"
+            );
         });
         model.traversal.tile = Weights::ZERO;
         assert!(

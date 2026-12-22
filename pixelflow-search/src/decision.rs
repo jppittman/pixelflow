@@ -39,6 +39,17 @@ macro_rules! features {
             /// Useful for defining const sparse coefficient rows.
             pub const ZERO:Self=Self { $($name:0,)+ };
 
+            /// Visit weights in the order of the matching observation.
+            #[must_use]
+            pub fn named(self) -> [(&'static str, $weight); COLUMNS.len()] {
+                [$( (stringify!($name), self.$name) ),+]
+            }
+
+            /// Change weights by the same column names used in observations.
+            pub fn named_mut(&mut self) -> [(&'static str, &mut $weight); COLUMNS.len()] {
+                [$( (stringify!($name), &mut self.$name) ),+]
+            }
+
             /// Multiply one observation by one row of coefficients.
             ///
             /// # Panics

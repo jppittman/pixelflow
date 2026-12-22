@@ -439,11 +439,12 @@ impl Optimizer {
     /// (everything weighted by one), no reranker, no observer.
     #[must_use]
     pub fn production() -> Self {
+        let model = SearchModel::production();
         Self {
             rules: RuleSet::production(),
             budget: Budget::Production,
-            exploration: Exploration::DEFAULT,
-            cost: CostModel::latency_prior(),
+            exploration: model.exploration.clone(),
+            cost: model.costs.clone(),
             shape: LatticeShape::POINT,
             rerank: None,
             guide: None,
@@ -799,6 +800,10 @@ impl Optimizer {
             extraction: dag.report,
             stats,
         }
+    }
+
+    pub(crate) fn exploration_policy(&self) -> (&Exploration, &super::decision::Trace) {
+        (&self.exploration, &self.cost.extraction.trace)
     }
 
     pub(super) fn lattice(&self) -> LatticeShape {
