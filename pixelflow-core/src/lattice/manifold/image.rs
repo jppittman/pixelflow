@@ -5,10 +5,10 @@
 //! and still holds it.
 use super::term::{byte, number, word};
 use super::{DiscreteParam, Manifold, PlaneCache, UniformBlock};
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{boxed::Box, format, sync::Arc, vec::Vec};
 use pixelflow_ir::{
     ExprArena, Kernel,
-    arena::{BufferDecl, UniformDecl, UniformIdentity},
+    arena::{BufferDecl, Parameter, UniformDecl, UniformIdentity},
 };
 
 type Recipe = (DiscreteParam, Kernel, [u32; 2]);
@@ -94,21 +94,24 @@ fn read(input: &mut &[u8], recipes: &mut Vec<Recipe>) -> Kernel {
             other => panic!("invalid scene storage {other}"),
         }
     }
-    for _ in 0..number(input) {
+    for argument in 0..number(input) {
         let default = match byte(input) {
             0 => None,
             1 => Some(f32::from_bits(number(input))),
             other => panic!("invalid scene uniform {other}"),
         };
-        let range = match byte(input) {
-            0 => None,
-            1 => Some([number(input), number(input)].map(f32::from_bits)),
+        let id = match byte(input) {
+            0 => UniformIdentity::mint(),
+            // A parameter is a `static`, so one restored from bytes is never
+            // freed: a few words for each ranged argument of an image loaded.
+            1 => UniformIdentity::of(Box::leak(Box::new(Parameter {
+                of: "image",
+                name: Box::leak(format!("argument {argument}").into_boxed_str()),
+                range: Some([number(input), number(input)].map(f32::from_bits)),
+            }))),
             other => panic!("invalid scene range {other}"),
         };
-        a.declare_uniform(UniformDecl {
-            id: UniformIdentity::mint().within(range),
-            default,
-        });
+        a.declare_uniform(UniformDecl { id, default });
     }
     let field = super::term::read(input, a);
     literals

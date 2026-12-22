@@ -343,7 +343,10 @@ impl<'a> Items<'a> {
         let numbers = def.numbers().iter().map(|number| &number.name);
         for name in numbers.chain(def.records().iter().map(|record| &record.name)) {
             items.refuse_a_taken_name(name)?;
-            if PRIMITIVES.iter().any(|primitive| name == primitive) {
+            if PRIMITIVES
+                .iter()
+                .any(|primitive| Name::of(name) == **primitive)
+            {
                 return Err(syn::Error::new(
                     name.span(),
                     format!(

@@ -3,7 +3,8 @@
 //! One type for every backend's argument block, so "an argument nobody set"
 //! has one meaning: the block will not give up its values
 //! ([`Bindings::values`]) until each argument has one. And "a value it does not
-//! take" has one: [`Bindings::set`] is the only way in, and refuses it.
+//! take" has one: [`Bindings::new`] and [`Bindings::set`] are the ways in, and
+//! both refuse it.
 
 use crate::Uniform;
 use crate::arena::{UniformDecl, UniformIdentity};
@@ -25,13 +26,21 @@ pub struct Bindings {
 impl Bindings {
     /// Every argument at the value its declaration carries; one that carries
     /// none is open.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a declaration carries a value its argument does not take.
     #[must_use]
     pub fn new(decls: &[UniformDecl]) -> Self {
         let remaining = decls.iter().filter(|d| d.default.is_none()).count();
         Self {
             values: decls
                 .iter()
-                .map(|d| d.default.unwrap_or(f32::NAN))
+                .map(|d| match d.default.map(|value| d.id.admit(value)) {
+                    None => f32::NAN,
+                    Some(Ok(value)) => value,
+                    Some(Err(refused)) => panic!("{refused}"),
+                })
                 .collect(),
             arguments: decls.iter().map(|d| d.id).collect(),
             open: match remaining {

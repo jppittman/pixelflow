@@ -1484,6 +1484,10 @@ fn a_number_type_is_not_another() {
             "`usize` is a type of the language",
         ),
         (
+            quote! { struct r#usize(f32); pub fn f(n: usize) -> f32 { X } },
+            "is a type of the language",
+        ),
+        (
             quote! { pub fn f(level: f32) -> f32 { Pulse(level) } },
             "`Pulse(…)` does not check the value",
         ),

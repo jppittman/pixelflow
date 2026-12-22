@@ -291,8 +291,6 @@ pub struct UniformId(pub u64);
 pub struct UniformIdentity {
     instance: u64,
     parameter: Option<&'static Parameter>,
-    /// Its parameter's, kept beside it: an image restores a range and no name.
-    range: Option<[f32; 2]>,
 }
 
 /// A parameter as its author wrote it: `name`, of the kernel `of`.
@@ -356,13 +354,7 @@ impl UniformIdentity {
     /// The least and the greatest value it takes, when it has a range.
     #[must_use]
     pub fn range(self) -> Option<[f32; 2]> {
-        self.range
-    }
-
-    /// This instance, holding values to `range`.
-    #[must_use]
-    pub fn within(self, range: Option<[f32; 2]>) -> Self {
-        Self { range, ..self }
+        self.parameter?.range
     }
 
     /// A fresh instance of `parameter`.
@@ -374,7 +366,6 @@ impl UniformIdentity {
     pub fn of(parameter: &'static Parameter) -> Self {
         Self {
             parameter: Some(parameter),
-            range: parameter.range,
             ..Self::mint()
         }
     }
@@ -397,7 +388,6 @@ impl UniformIdentity {
         Self {
             instance: mint_identity(&NEXT, "UniformIdentity"),
             parameter: None,
-            range: None,
         }
     }
 }

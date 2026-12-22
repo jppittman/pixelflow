@@ -617,7 +617,9 @@ fn names_a_clamp(path: &syn::ExprPath) -> Option<&syn::Ident> {
         && path.path.leading_colon.is_none()
         && number.arguments.is_empty()
         && clamp.arguments.is_empty();
-    let primitive = PRIMITIVES.iter().any(|name| number.ident == name);
+    let primitive = PRIMITIVES
+        .iter()
+        .any(|name| Name::of(&number.ident) == **name);
     (plain && !primitive && clamp.ident == "clamp").then_some(&number.ident)
 }
 
