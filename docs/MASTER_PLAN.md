@@ -529,6 +529,14 @@ latency prior. [Optimizer law 4](DENOTATION.md#8-the-optimizer-and-the-as-if-con
 allows guidance to change cost and compile time while preserving meaning.
 Each experiment needs a different comparison.
 
+[Search decision matrices](compiler/2026-12-22-search-decision-matrices.md)
+list the observations and coefficients for exploration, extraction,
+calls, storage and traversal. [SearchModel](../pixelflow-search/src/egraph/decision.rs)
+separates settings that affect which expressions are discovered from
+prices that can be changed on a frozen graph. The
+[export example](../pixelflow-search/examples/decision_rows.rs) checks
+each score against its recorded inputs and weights.
+
 | Decision | Evidence in the tree | Question to measure |
 |---|---|---|
 | Which rewrite should spend the next unit of search budget? | The [Guide](../pixelflow-search/src/nnue/guide/mod.rs) can score [candidates](../pixelflow-search/src/egraph/guided.rs). Production leaves it off. | At equal search budget, does it discover better executable programs often enough to repay scoring time? |

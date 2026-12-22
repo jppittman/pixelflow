@@ -10,6 +10,8 @@
   stores, table bindings and dispatch. The [Objective-C bridge](device.m) manages the device,
   buffers, command completion and GPU execution timing behind the Rust handles.
 - `PixelCost` prices the frame and candidate tiles from [search](../../../pixelflow-search/src/runtime/tiles.rs).
+  `TilePlan::work` supplies the live operation inventory. The target prices the visits
+  for its schedule before the [traversal comparison](../../../pixelflow-search/src/runtime/tiles/traversal.rs).
   A vertical run requires a Y partition with tile height divisible by four. The selected grid assigns
   one sample or a run of four to each thread. `Program<u32>::tile` reports the chosen partition.
 

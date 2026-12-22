@@ -11,10 +11,13 @@ on that domain, with `index(collapse(f)) = f` at each valid index.
   `compile_regions` prepares known shapes. A new band may compile on first use.
   [Uniforms](uniform.rs) and table declarations identify inputs across rebinding.
 - [Materialization](materialize.rs) selects producer grids and guarded reuse.
+  `Plan::with_search` and `Plan::repeated_with_search` carry the same
+  [model](../../../pixelflow-search/src/egraph/decision.rs) into estimates and the resident index.
   [PlaneCache](manifold/cache.rs) supplies producers as discrete inputs.
   [Product schedules](quotient.rs) run ordered mixed-radix stages over one
   immutable input snapshot. [Indexed actions](quotient/action.rs) use the
-  period and monoid supplied by the caller.
+  period and monoid supplied by the caller. [Backend prices](../../../pixelflow-search/src/egraph/quotient/pricing.rs)
+  govern discovery and compare the resulting direct, partition and periodic options.
 - [Records](record.rs) project scalar kernels. [RecordManifold](manifold/record.rs)
   shares comparison units across projections and binds one snapshot to each.
   `requires` reports the tables still needed after compilation.

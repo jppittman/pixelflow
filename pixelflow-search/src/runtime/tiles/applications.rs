@@ -5,6 +5,7 @@ use super::cache_cost::{CacheModel, Inputs};
 use super::{Frozen, TilePlan, runtime_optimizer, score};
 use crate::egraph::{
     CostFunction, CostModel, ENode,
+    decision::{Extraction, SearchModel},
     extract::{Pricing, extract_dag_over},
 };
 use pixelflow_ir::{
@@ -45,6 +46,14 @@ struct Prices {
     calls: BTreeMap<KernelKey, usize>,
 }
 impl CostFunction for Prices {
+    fn trips(&self, header: pixelflow_ir::FoldHeader) -> u64 {
+        self.base.trips(header)
+    }
+
+    fn extraction(&self) -> &Extraction {
+        self.base.extraction()
+    }
+
     fn node_cost(&self, node: &ENode, parent: Option<OpKind>) -> usize {
         match node {
             ENode::Ref { key } => self.calls[key],
@@ -207,7 +216,13 @@ fn shared_reads(
                 key,
                 body: pool.splice(arena, *body),
                 read: root,
-                setup: bake.setup,
+                setup: model.materialize_traced(
+                    Inputs {
+                        setup: bake.setup,
+                        ..Inputs::default()
+                    },
+                    &costs.extraction.trace,
+                ),
                 producer,
             });
         } else {
@@ -233,20 +248,23 @@ fn shared_reads(
     }
     let cost = |n| {
         let units = work.price(n);
+        let trace = &costs.extraction.trace;
         if original[n] {
-            model
-                .score(Inputs {
-                    removed: units,
+            model.direct_traced(
+                Inputs {
+                    residual: units,
                     ..Inputs::default()
-                })
-                .direct
+                },
+                trace,
+            )
         } else {
-            model
-                .score(Inputs {
+            model.materialize_traced(
+                Inputs {
                     read: units,
                     ..Inputs::default()
-                })
-                .materialize
+                },
+                trace,
+            )
         }
     };
     // Try both starting points. Two reads can pay for themselves together
@@ -338,10 +356,28 @@ fn shared_reads(
 /// Caller and child may capture uniforms and tables. Nested calls in
 /// arguments have their own e-classes. Each child is also extracted for
 /// its projected argument domain. Only complete pointwise tiles are legal.
+#[must_use]
 pub fn applications(a: &ExprArena, root: ExprId, extent: [u32; 2]) -> Vec<ApplicationPlan> {
-    assert!(extent.iter().all(|n| (1..=1 << 23).contains(n)));
+    applications_with_search(a, root, extent, SearchModel::production())
+}
+
+/// Compare call and tile alternatives under one search policy.
+///
+/// # Panics
+/// Requires exact pixel centers and a legal, admitted application.
+#[must_use]
+pub fn applications_with_search(
+    a: &ExprArena,
+    root: ExprId,
+    extent: [u32; 2],
+    model: &SearchModel,
+) -> Vec<ApplicationPlan> {
+    assert!(
+        extent.iter().all(|n| (1..=1 << 23).contains(n)),
+        "pixel centers must be exact"
+    );
     if !a.term(root).node().names_a_kernel() {
-        return super::discover(a, root, extent)
+        return super::discover_with_search(a, root, extent, model)
             .into_iter()
             .map(|plan| ApplicationPlan {
                 plan,
@@ -354,7 +390,7 @@ pub fn applications(a: &ExprArena, root: ExprId, extent: [u32; 2]) -> Vec<Applic
             })
             .collect();
     }
-    search(a.term(root), extent, partition).expect("application search admission")
+    search_with_model(a.term(root), extent, partition, model).expect("application search admission")
 }
 
 // The renderer supplies one physical traversal. Tile-local substitutions
@@ -362,12 +398,13 @@ pub fn applications(a: &ExprArena, root: ExprId, extent: [u32; 2]) -> Vec<Applic
 pub(in crate::runtime) fn frame(
     term: Term<'_>,
     shape: LatticeShape,
-    callees: &mut Callees,
+    callees: &mut Callees<'_>,
 ) -> Option<Result<(ExprArena, ExprId), OptimizationError>> {
     // Direct references have the identity coordinate map. Where none
     // merits opening, keep the parallel unit walk. It also owns nested
     // units, whose individual saturation budgets must be preserved.
-    let costs = std::cell::LazyCell::new(CostModel::latency_prior);
+    let costs = &callees.model.costs;
+    let calls = &callees.model.calls;
     let has_warp = term
         .node()
         .descendants()
@@ -384,8 +421,8 @@ pub(in crate::runtime) fn frame(
                 }
                 // With a positive sharing incentive only the whole caller
                 // can decide. Do not reject a site before that census.
-                choice |= callees.model.hold.shared_factors > callees.model.open.shared_factors
-                    || worth_opening(k.kernel(), false, &costs, &callees.model);
+                choice |= calls.hold.shared_factors > calls.open.shared_factors
+                    || worth_opening(k.kernel(), false, costs, calls);
             }
         }
         if !choice {
@@ -413,19 +450,29 @@ fn closed_calls(term: Term<'_>) -> bool {
         && super::linked_all(term, |n| !matches!(*n, ExprData::Op(OpKind::Dwrt)))
 }
 
-pub(super) fn search(
+#[cfg(test)]
+fn search(
     term: Term<'_>,
     extent: [u32; 2],
     factor: impl Fn(Node<'_, ExprData>, Variance, [u32; 2]) -> Option<(usize, u32)>,
 ) -> Result<Vec<ApplicationPlan>, OptimizationError> {
-    exact(term, extent, factor, &mut Callees::default())
+    search_with_model(term, extent, factor, SearchModel::production())
+}
+
+pub(super) fn search_with_model(
+    term: Term<'_>,
+    extent: [u32; 2],
+    factor: impl Fn(Node<'_, ExprData>, Variance, [u32; 2]) -> Option<(usize, u32)>,
+    model: &SearchModel,
+) -> Result<Vec<ApplicationPlan>, OptimizationError> {
+    exact(term, extent, factor, &mut Callees::new(model))
 }
 
 fn exact(
     term: Term<'_>,
     extent: [u32; 2],
     factor: impl Fn(Node<'_, ExprData>, Variance, [u32; 2]) -> Option<(usize, u32)>,
-    callees: &mut Callees,
+    callees: &mut Callees<'_>,
 ) -> Result<Vec<ApplicationPlan>, OptimizationError> {
     search_with(
         Sites::nested(term),
@@ -441,9 +488,9 @@ fn exact(
 
 /// Which calls a search opens into the caller's graph, beside their opaque
 /// leaf.
-enum Opening<'a> {
+enum Opening<'a, 's> {
     /// Offer small bodies to the caller for cross-boundary simplification.
-    Selective(&'a mut Callees),
+    Selective(&'a mut Callees<'s>),
     /// Only a call whose expansion reaches another call. The planner prices
     /// the linked expression or an offered read. Compilation optimizes
     /// the selected residual. Opening a terminal body here explores the
@@ -456,13 +503,22 @@ enum Opening<'a> {
 /// Only the economic decision is tunable. Unsupported operations never
 /// enter the saturation graph, even with an unlimited search allowance.
 fn worth_opening(body: &Kernel, literal: bool, costs: &CostModel, model: &CacheModel) -> bool {
-    prices_expansion(body, literal, 0, costs, model)
+    prices_expansion(body, literal, (0, Crossing::Ordinary), costs, model)
+}
+
+/// Why this body might be useful in the caller. A parent may also take
+/// a named coordinate. Account for its expansion exactly once.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Crossing {
+    Ordinary,
+    Parent,
+    Coordinate,
 }
 
 fn prices_expansion(
     body: &Kernel,
     literal: bool,
-    shared: usize,
+    (shared, crossing): (usize, Crossing),
     costs: &CostModel,
     model: &CacheModel,
 ) -> bool {
@@ -472,6 +528,10 @@ fn prices_expansion(
         literals: u128::from(literal),
         ..Inputs::default()
     };
+    let trace = &costs.extraction.trace;
+    let can_prune = crossing == Crossing::Ordinary
+        && !trace.enabled()
+        && model.open.body_work >= model.hold.body_work;
     let mut has_fold = false;
     for node in body.root().descendants() {
         has_fold |= matches!(*node, ExprData::Reduce(_));
@@ -484,25 +544,32 @@ fn prices_expansion(
             .body_work
             .checked_add(costs.cost(node.kind()) as u128)
             .expect("callee work exceeds u128");
-        // The two affine prices cannot cross again when only the
-        // nonnegative body cost increases.
-        if model.open.body_work >= model.hold.body_work && !model.opens(inputs) {
+        // Prior to entering a binder, the visited work is a lower bound.
+        // In an ordinary call with these slopes, a loss stays a loss. An
+        // observer gets one complete comparison, never a row per prefix.
+        if can_prune && !has_fold && !model.opens(inputs) {
             return false;
         }
     }
     if has_fold {
-        inputs.body_work = super::work::total(body, LatticeShape::POINT, costs);
+        let matrix = super::operation_matrix(body, costs);
+        inputs.body_work = super::Frequencies::rows(LatticeShape::POINT).price(&matrix, costs);
     }
-    model.opens(inputs)
+    match crossing {
+        Crossing::Ordinary => {}
+        Crossing::Parent => inputs.parent_work = inputs.body_work,
+        Crossing::Coordinate => inputs.coordinate_work = inputs.body_work,
+    }
+    model.opens_traced(inputs, trace)
 }
 
 /// What varies between the searches over one term: how a coordinate
 /// factors, what a site may be replaced by, and which calls are opened.
-struct Hooks<'a, F, O> {
+struct Hooks<'a, 's, F, O> {
     factor: F,
     offer: O,
-    opening: Opening<'a>,
-    model: CacheModel,
+    opening: Opening<'a, 's>,
+    model: &'s SearchModel,
 }
 
 /// An authorized implementation of a named call in its local coordinates.
@@ -559,13 +626,37 @@ pub fn repeated_with_model(
     term: Term<'_>,
     extent: [u32; 2],
     model: CacheModel,
+    offer: impl FnMut(&KernelRef, &ExprArena, [ExprId; 2]) -> Option<Bake>,
+) -> Result<ApplicationPlan, OptimizationError> {
+    repeated_with_search(
+        term,
+        extent,
+        &SearchModel {
+            calls: model,
+            ..SearchModel::default()
+        },
+        offer,
+    )
+}
+
+/// Price repeated applications with explicit search and call policies.
+///
+/// # Errors
+/// Propagates admission and differentiation errors from the parent search.
+///
+/// # Panics
+/// Requires closed calls after differentiation.
+pub fn repeated_with_search(
+    term: Term<'_>,
+    extent: [u32; 2],
+    model: &SearchModel,
     mut offer: impl FnMut(&KernelRef, &ExprArena, [ExprId; 2]) -> Option<Bake>,
 ) -> Result<ApplicationPlan, OptimizationError> {
     assert!(
         closed_calls(term),
         "reconstruction requires closed calls after differentiation"
     );
-    Sites::nested(term).with_model(extent, model, |site| {
+    Sites::nested(term).with_search(extent, model, |site| {
         offer(&site.call.callee, site.caller, site.args)
     })
 }
@@ -635,6 +726,22 @@ impl Sites {
         model: CacheModel,
         offer: impl FnMut(Application<'_>) -> Option<Bake>,
     ) -> Result<ApplicationPlan, OptimizationError> {
+        self.with_search(
+            extent,
+            &SearchModel {
+                calls: model,
+                ..SearchModel::default()
+            },
+            offer,
+        )
+    }
+
+    pub(super) fn with_search(
+        self,
+        extent: [u32; 2],
+        model: &SearchModel,
+        offer: impl FnMut(Application<'_>) -> Option<Bake>,
+    ) -> Result<ApplicationPlan, OptimizationError> {
         let mut plans = search_with(
             self,
             extent,
@@ -654,6 +761,7 @@ fn search_with(
     extent: [u32; 2],
     hooks: Hooks<
         '_,
+        '_,
         impl Fn(Node<'_, ExprData>, Variance, [u32; 2]) -> Option<(usize, u32)>,
         impl FnMut(Application<'_>) -> Option<Bake>,
     >,
@@ -664,7 +772,10 @@ fn search_with(
         mut opening,
         model,
     } = hooks;
-    let mut optimizer = runtime_optimizer(LatticeShape::new(extent));
+    let search = model;
+    let mut optimizer = runtime_optimizer(LatticeShape::new(extent)).model(search);
+    let costs = &search.costs;
+    let model = search.calls;
     let Sites {
         mut source,
         root,
@@ -677,20 +788,21 @@ fn search_with(
     let var = variance::table(a.dag());
     // Suppress even this census when its coefficient cancels. Pricing
     // the emitted DAG always counts shared arithmetic exactly once.
-    let sharing = (model.hold.shared_factors != model.open.shared_factors).then(|| {
-        let ids = a
-            .dag()
-            .iter()
-            .filter(|n| matches!(n.get(), ExprData::Apply(_) | ExprData::Ref(_)))
-            .map(|n| a.id_of(n));
-        super::frontier::shared_factors(a, ids, identity, &var)
-    });
+    let sharing = (search.trace().enabled()
+        || model.hold.shared_factors != model.open.shared_factors)
+        .then(|| {
+            let ids = a
+                .dag()
+                .iter()
+                .filter(|n| matches!(n.get(), ExprData::Apply(_) | ExprData::Ref(_)))
+                .map(|n| a.id_of(n));
+            super::frontier::shared_factors(a, ids, identity, &var)
+        });
     let mut calls = BTreeMap::new();
     let mut caller = ExprArena::new();
     let mut cuts = vec![];
     let mut leaves = BTreeMap::new();
     let mut alternatives = vec![];
-    let costs = CostModel::latency_prior();
     let mut decisions = BTreeMap::new();
     let mut boundaries = BTreeMap::new();
     // Cache only unwarped bodies. Argument maps, demand and child
@@ -747,11 +859,17 @@ fn search_with(
             let composed = matches!(opening, Opening::Selective(_))
                 && [x, y].iter().any(|&arg| a.at(arg).names_a_kernel());
             let shared = sharing.as_ref().map_or(0, |counts| counts[n]);
-            let open = parent
-                || composed
-                || *decisions
-                    .entry((callee.key(), literal, shared))
-                    .or_insert_with(|| prices_expansion(&local, literal, shared, &costs, &model));
+            let crossing = if parent {
+                Crossing::Parent
+            } else if composed {
+                Crossing::Coordinate
+            } else {
+                Crossing::Ordinary
+            };
+            let exposure = (shared, crossing);
+            let open = *decisions
+                .entry((callee.key(), literal, exposure))
+                .or_insert_with(|| prices_expansion(&local, literal, exposure, costs, &model));
             if open || nested {
                 let args = [x, y].map(|arg| caller.splice_replacing(a, arg, &cuts));
                 let r = caller.splice_term(local.term());
@@ -789,12 +907,16 @@ fn search_with(
         .into_iter()
         .map(|(leaf, expansion)| (caller.at(leaf), caller.at(expansion)))
         .collect();
-    let reached =
-        crate::egraph::budget_expansions(caller.term(outer), &mut alternatives, |classes| {
+    let reached = crate::egraph::budget_expansions(
+        caller.term(outer),
+        &mut alternatives,
+        search,
+        |classes| {
             optimizer
                 .limits_for(crate::egraph::InputSize { classes })
                 .minted
-        });
+        },
+    );
     // A child exposed while considering a parent is not necessarily in
     // the admitted graph. An opaque cache entry can be shared with a job
     // that never discovered that child. Only project and price live sites.
@@ -835,7 +957,7 @@ fn search_with(
             let tile = [w, h];
             let shape = LatticeShape::new(tile);
             let mut prices = Prices {
-                base: CostModel::latency_prior(),
+                base: costs.clone(),
                 model,
                 calls: BTreeMap::new(),
             };
@@ -889,15 +1011,16 @@ fn search_with(
                     let r = body.splice_term(bake.read.term());
                     let read = body.warp(r, args);
                     let (lookup, variance) = measured(&body, read, shape, &prices.base);
-                    let prices = model.score(Inputs {
-                        removed: work,
-                        read: lookup,
-                        ..Inputs::default()
-                    });
-                    let cost = prices
-                        .materialize
-                        .checked_add(bake.setup)
-                        .expect("read and setup exceed u128");
+                    let prices = model.score_traced(
+                        Inputs {
+                            removed: work,
+                            read: lookup,
+                            setup: bake.setup,
+                            ..Inputs::default()
+                        },
+                        search.trace(),
+                    );
+                    let cost = prices.materialize;
                     // Both implementations occupy the same opaque leaf.
                     // Never assert filtered equality.
                     if variance == scope {
@@ -983,7 +1106,7 @@ fn search_with(
             }
             let (clean, root) = clean.relink(root, clean.buffers(), &uniforms);
             plans.push(ApplicationPlan {
-                plan: score(clean, root, extent, tile, axes),
+                plan: score((clean, root), extent, tile, axes, &prices.base),
                 calls: discovered,
                 held: retained_callees.len(),
                 retained_callees,
@@ -1266,6 +1389,83 @@ mod tests {
     }
 
     #[test]
+    fn named_inputs_and_nested_parents_compete_by_price() {
+        use crate::egraph::decision::Site;
+        use std::sync::{Arc, Mutex};
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let out = log.clone();
+        let mut model = SearchModel::default().observe(move |obs| {
+            if let Site::Call(name @ ("open" | "hold")) = obs.site {
+                let get = |field| obs.inputs[obs.columns.iter().position(|&n| n == field).unwrap()];
+                out.lock().unwrap().push((
+                    name,
+                    get("body_work"),
+                    get("parent_work"),
+                    get("coordinate_work"),
+                ));
+            }
+        });
+        let large = (0..12).fold(Kernel::x(), |a, _| a.sin());
+        let full = 12 * model.costs.cost(OpKind::Sin) as u128;
+        let open =
+            |m: &SearchModel, why| prices_expansion(&large, false, (0, why), &m.costs, &m.calls);
+        assert!(!open(&model, Crossing::Ordinary));
+        assert!(open(&model, Crossing::Parent));
+        assert!(open(&model, Crossing::Coordinate));
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                ("open", full, 0, 0),
+                ("hold", full, 0, 0),
+                ("open", full, full, 0),
+                ("hold", full, full, 0),
+                ("open", full, 0, full),
+                ("hold", full, 0, full)
+            ]
+        );
+        model.calls.hold.parent_work = 0;
+        assert!(!open(&model, Crossing::Parent));
+        assert!(open(&model, Crossing::Coordinate));
+        model.calls.hold.coordinate_work = 0;
+        assert!(!open(&model, Crossing::Coordinate));
+    }
+
+    #[test]
+    fn pricing_real_parent_and_coordinate_calls_partitions_only_the_changed_graph() {
+        let x = Kernel::x();
+        let y = Kernel::y();
+        let costly = |seed| (0..6).fold(seed, |v: Kernel, _| v.sin());
+        let child = x.add(&y).at(&y, &x);
+        let parent = costly(child).at(&y, &x);
+        let composed = costly(x.clone()).at(y.abs().by_ref(), &x);
+        let mut hold_parent = SearchModel::default();
+        hold_parent.calls.hold.parent_work = 0;
+        let mut hold_coordinate = SearchModel::default();
+        hold_coordinate.calls.hold.coordinate_work = 0;
+        for (field, changed, unrelated) in [
+            (parent, &hold_parent, &hold_coordinate),
+            (composed, &hold_coordinate, &hold_parent),
+        ] {
+            let graph = |model: &SearchModel| {
+                let plan = search_with_model(field.term(), [13, 7], |_, _, _| None, model)
+                    .expect("legal nested application")
+                    .pop()
+                    .expect("frame plan");
+                assert!(!plan.plan.arena.at(plan.plan.root).names_a_kernel());
+                plan.saturation.expect("graph for named calls")
+            };
+            let open = graph(SearchModel::production());
+            let hold = graph(changed);
+            assert!(
+                open.frozen.problem().egraph().num_classes()
+                    > hold.frozen.problem().egraph().num_classes(),
+                "the costly body entered only the open graph"
+            );
+            assert!(std::sync::Arc::ptr_eq(&open, &graph(unrelated)));
+        }
+    }
+
+    #[test]
     fn opening_prices_the_body_before_saturation() {
         let costs = CostModel::latency_prior();
         let small = Kernel::x().add(&Kernel::y());
@@ -1275,8 +1475,20 @@ mod tests {
         assert!(!worth_opening(&small, false, &costs, &model));
         let large = (0..12).fold(small, |v, _| v.sin());
         model.hold.shared_factors = 1_000_000;
-        assert!(prices_expansion(&large, false, 2, &costs, &model));
-        assert!(!prices_expansion(&large, false, 0, &costs, &model));
+        assert!(prices_expansion(
+            &large,
+            false,
+            (2, Crossing::Ordinary),
+            &costs,
+            &model
+        ));
+        assert!(!prices_expansion(
+            &large,
+            false,
+            (0, Crossing::Ordinary),
+            &costs,
+            &model
+        ));
         model.hold.literals = 1_000_000;
         assert!(worth_opening(&large, true, &costs, &model));
         assert!(!worth_opening(&large, true, &costs, &CacheModel::default()));

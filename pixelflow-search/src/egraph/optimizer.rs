@@ -34,14 +34,11 @@
 //! numeric-equivalence suite. `laws.rs` pins this rather than leaving it as
 //! an argument.
 //!
-//! What that argument does **not** cover, and the doc comment on
-//! [`Optimizer::cost`] repeats: `extract_dag` is *not* argmin under the cost
-//! model. It prices a tree rather than a DAG (sharing is never charged), it
-//! is a heuristic over graphs that saturation makes cyclic, and the cost it
-//! reports is that of the returned choices. The cost model is the objective
-//! extraction *aims at*, not a minimum it attains. `Reranker` is the seam for any
-//! objective that needs a guarantee — non-additive or otherwise — because it
-//! scores whole extractions.
+//! This law guarantees meaning. The cost estimates remain heuristic.
+//! [`super::extract_dag`] starts with tree pricing and can also track
+//! shared dependencies under a memory budget. It compares the resulting
+//! settled witnesses. An explicit `Reranker` can price whole extractions
+//! and search local swaps. Neither procedure guarantees a global minimum.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -50,6 +47,7 @@ use pixelflow_ir::{ExprArena, ExprId, LatticeShape};
 
 use super::and_or::{Frozen, Problem};
 use super::cost::CostModel;
+use super::decision::{Exploration, SearchModel};
 use super::extract::{
     ChoiceCost, ExtractionReport, IncrementalExtractor, Pricing, Reranker, Selection,
 };
@@ -113,7 +111,7 @@ impl Observer for KeepJournal {
     fn on_application(&mut self, _record: &ApplicationRecord) {}
 }
 
-/// A saturation configuration, as a value a cache can key on: the rule set's
+/// A saturation cache key covers the exploration policy, the rule set's
 /// [`Fingerprint`] and the [`Budget`], and nothing else — see
 /// [`Optimizer::saturation_key`] for what is in and why.
 ///
@@ -122,44 +120,26 @@ impl Observer for KeepJournal {
 /// records which vocabulary it was trained against, so it must keep meaning
 /// that. Built only by [`Optimizer::saturation_key`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct SaturationKey(Vec<u8>);
+pub struct SaturationKey {
+    rules: Fingerprint,
+    budget: Budget,
+    exploration: Exploration,
+}
 
 impl SaturationKey {
-    const PRODUCTION: u8 = 0;
-    const APPLICATIONS: u8 = 1;
-    const EXPLICIT: u8 = 2;
-    const UNCAPPED: u8 = 0;
-    const CAPPED: u8 = 1;
+    fn of(rules: Fingerprint, budget: Budget, exploration: &Exploration) -> Self {
+        Self {
+            rules,
+            budget,
+            exploration: exploration.clone(),
+        }
+    }
 
-    fn of(rules: Fingerprint, budget: Budget) -> Self {
-        fn push_count(bytes: &mut Vec<u8>, count: u64) {
-            bytes.extend_from_slice(&count.to_le_bytes());
-        }
-        let mut bytes = rules.to_bytes().to_vec();
-        match budget {
-            Budget::Production => bytes.push(Self::PRODUCTION),
-            Budget::Applications(n) => {
-                bytes.push(Self::APPLICATIONS);
-                push_count(&mut bytes, n);
-            }
-            Budget::Explicit {
-                iterations,
-                minted,
-                applications,
-            } => {
-                bytes.push(Self::EXPLICIT);
-                push_count(&mut bytes, iterations as u64);
-                push_count(&mut bytes, minted as u64);
-                match applications {
-                    None => bytes.push(Self::UNCAPPED),
-                    Some(n) => {
-                        bytes.push(Self::CAPPED);
-                        push_count(&mut bytes, n);
-                    }
-                }
-            }
-        }
-        Self(bytes)
+    /// Heap payload of configured rule priorities. As with frozen graph
+    /// maps, the soft byte limit excludes allocator and map overhead.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.exploration.priorities.len()
+            * (core::mem::size_of::<super::RuleId>() + core::mem::size_of::<u32>())
     }
 }
 
@@ -176,7 +156,7 @@ impl SaturationKey {
 /// `saturated: true`. Compiler output was therefore a function of machine
 /// load, and "the same kernel compiles to the same code" was not a claim
 /// anyone could make. Under [`Budget`] it is.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Budget {
     /// What production does: iteration and class caps chosen from the
     /// input's sizes, exactly as
@@ -209,7 +189,10 @@ impl Budget {
     /// and sizes the classical cap; [`Budget::Explicit`] ignores it.
     #[must_use]
     pub fn limits(self, input: InputSize) -> Limits {
-        let preset = super::saturate::config_for_input(input);
+        self.with_preset(super::saturate::config_for_input(input))
+    }
+
+    fn with_preset(self, preset: super::saturate::SaturationConfig) -> Limits {
         match self {
             Self::Production => Limits {
                 iterations: preset.max_iterations,
@@ -356,6 +339,7 @@ impl Optimized {
 pub struct Optimizer {
     rules: RuleSet,
     budget: Budget,
+    exploration: Exploration,
     cost: CostModel,
     shape: LatticeShape,
     rerank: Option<Box<dyn Reranker>>,
@@ -449,20 +433,18 @@ fn tiered_ceiling_override() -> CeilingOverride {
     }
 }
 
-/// How many alternatives per e-class the reranking search evaluates. Matches
-/// the value the swap-refinement search shipped with.
-const RERANK_TOP_K: usize = 4;
-
 impl Optimizer {
     /// The production configuration: the production rule set,
     /// [`Budget::Production`], [`CostModel::latency_prior`], no lattice
     /// (everything weighted by one), no reranker, no observer.
     #[must_use]
     pub fn production() -> Self {
+        let model = SearchModel::production();
         Self {
             rules: RuleSet::production(),
             budget: Budget::Production,
-            cost: CostModel::latency_prior(),
+            exploration: model.exploration.clone(),
+            cost: model.costs.clone(),
             shape: LatticeShape::POINT,
             rerank: None,
             guide: None,
@@ -492,6 +474,15 @@ impl Optimizer {
         self
     }
 
+    /// Use the same expression policies as a runtime job. Call-boundary
+    /// decisions are made while assembling that job, before saturation.
+    #[must_use]
+    pub fn model(mut self, model: &SearchModel) -> Self {
+        self.exploration = model.exploration.clone();
+        self.cost = model.costs.clone();
+        self
+    }
+
     /// Hold saturation to a different budget.
     #[must_use]
     pub fn budget(mut self, budget: Budget) -> Self {
@@ -509,10 +500,9 @@ impl Optimizer {
 
     /// Refine the extraction with a `Reranker` over whole extractions.
     ///
-    /// This is the seam for a cost that additive DP cannot express — the
-    /// schedule-cost residual — and, per the module docs, for any objective
-    /// that wants an argmin guarantee, since `extract_dag` does not provide
-    /// one.
+    /// Use this for a cost that additive DP cannot express, such as a
+    /// schedule residual. The policy bounds the search. Each accepted
+    /// swap strictly improves the supplied whole-term score.
     #[must_use]
     pub fn rerank(mut self, rerank: Option<Box<dyn Reranker>>) -> Self {
         self.rerank = rerank;
@@ -626,7 +616,7 @@ impl Optimizer {
     /// A cache that keys on the input expression alone would serve one
     /// configuration's graph to another the moment two configurations coexist
     /// in a process — a warm-up at one budget and steady state at another.
-    /// The key covers the rule set (content and order: the sweep is
+    /// The key covers the exploration coefficients, rule set (the sweep is
     /// order-sensitive under a budget) and the [`Budget`]; the budget's
     /// limits then follow from the class count the input inserts to. That
     /// count is a function of the term as inserted, which the cache's
@@ -649,7 +639,7 @@ impl Optimizer {
     #[must_use]
     pub fn saturation_key(&self) -> Option<SaturationKey> {
         (self.guide.is_none() && self.mask.is_none())
-            .then(|| SaturationKey::of(self.rules.fingerprint(), self.budget))
+            .then(|| SaturationKey::of(self.rules.fingerprint(), self.budget, &self.exploration))
     }
 
     /// The limits this optimizer's budget resolves to for an input of these
@@ -657,7 +647,11 @@ impl Optimizer {
     /// fixed while it varies only the application dimension.
     #[must_use]
     pub fn limits_for(&self, input: InputSize) -> Limits {
-        self.budget.limits(input)
+        self.budget.with_preset(
+            self.exploration
+                .preset(input, &self.cost.extraction.trace)
+                .1,
+        )
     }
 
     /// How many distinct candidate keys the carried guided episode has
@@ -722,7 +716,7 @@ impl Optimizer {
     /// reports success is the failure mode this API exists to remove.
     pub fn run(&mut self, egraph: &mut Saturation, root: EClassId) -> Optimized {
         let input = self.inserted_size(egraph);
-        self.run_bounded(egraph, root, self.budget.limits(input), input)
+        self.run_bounded(egraph, root, self.limits_for(input), input)
     }
 
     /// [`Self::run`] with the limits named outright — the seam
@@ -754,7 +748,7 @@ impl Optimizer {
     /// was set and the saturation exceeded it.
     pub fn saturate_term(&mut self, egraph: &mut Saturation) -> OptimizerStats {
         let input = self.inserted_size(egraph);
-        self.saturate_bounded(egraph, self.budget.limits(input), input)
+        self.saturate_bounded(egraph, self.limits_for(input), input)
     }
 
     /// Extract from a saturated `egraph` under this configuration's cost model
@@ -808,9 +802,17 @@ impl Optimizer {
         }
     }
 
+    pub(crate) fn exploration_policy(&self) -> (&Exploration, &super::decision::Trace) {
+        (&self.exploration, &self.cost.extraction.trace)
+    }
+
     pub(super) fn lattice(&self) -> LatticeShape {
         self.shape
     }
+    pub(super) fn extraction(&self) -> &super::decision::Extraction {
+        &self.cost.extraction
+    }
+
     pub(super) fn product_price(
         &self,
         problem: Problem<'_>,
@@ -844,8 +846,8 @@ impl Optimizer {
         root: EClassId,
         stats: OptimizerStats,
     ) -> Optimized {
-        let (_, extraction) =
-            IncrementalExtractor::new(reranker, RERANK_TOP_K).extract_choices_only(egraph, root);
+        let (_, extraction) = IncrementalExtractor::with_policy(reranker, &self.cost.extraction)
+            .extract_choices_only(egraph, root);
         let selection = extraction.to_selection();
         let cost = selection.price(
             egraph.as_frozen(),
@@ -907,7 +909,7 @@ impl Optimizer {
 
         // Name and budget from one lookup, so the panic below cannot name a
         // tier other than the one whose ceiling it is asserting.
-        let (tier, tier_config) = super::saturate::tier_for_input(input);
+        let (tier, tier_config) = self.exploration.preset(input, &super::decision::Trace::OFF);
         let ceiling = match self.hard_ceiling {
             HardCeiling::None => None,
             HardCeiling::Fixed(d) => Some(d),
@@ -970,11 +972,22 @@ impl Optimizer {
     /// application counter (the budget's denominator) meaning one thing.
     fn saturate(&mut self, egraph: &mut Saturation, limits: Limits) -> SaturationStats {
         let Some(guide) = self.guide.as_ref() else {
-            return egraph.saturate_budgeted(limits);
+            return egraph.saturate_ordered(limits, &self.exploration, &self.cost.extraction.trace);
         };
+        assert!(
+            self.exploration.rule == Exploration::DEFAULT.rule
+                && self.exploration.class == Exploration::DEFAULT.class
+                && self.exploration.scan == Exploration::DEFAULT.scan,
+            "a guide replaces the deterministic sweep. Configure exploration.guided for guided ordering"
+        );
         self.episode
             .get_or_insert_with(GuidedEpisode::default)
-            .advance(egraph, guide.as_ref(), limits)
+            .advance(
+                egraph,
+                guide.as_ref(),
+                limits,
+                (&self.exploration, &self.cost.extraction.trace),
+            )
     }
 }
 

@@ -24,8 +24,9 @@
   [Training](../../../../pixelflow-pipeline/src/training/intent.md) supplies weights explicitly.
 
 ## Contract
-- Return one finite score per candidate. The runner checks count and finiteness, sorts higher scores
-  first with stable ties and applies only still-valid candidates within budget.
+- Return one finite score per candidate. The runner checks count and finiteness. The default
+  [guided order](../../egraph/decision.rs) takes higher scores first with stable ties. A custom
+  row can also weigh priority, matches and class size. Every candidate is rechecked before use.
 - Learned weights must match the ordered [rule vocabulary](../../egraph/rules.rs) by fingerprint.
   A same-length reorder fails validation. [Training](../../../../pixelflow-pipeline/src/bin/train_guide_bilinear.rs)
   and [evaluation](../../../../pixelflow-pipeline/src/bin/phase3_bilinear_eval.rs) construct policies explicitly.

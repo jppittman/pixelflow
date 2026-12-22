@@ -455,20 +455,12 @@ struct Metal {
 // Compare work per run, counting Y-independent expressions once per
 // thread. Neighboring lanes keep contiguous X addresses on every store.
 fn run_cost(plan: &TilePlan, rows: u32) -> u128 {
-    let variance = pixelflow_ir::variance::table(plan.arena.dag());
-    let costs = pixelflow_search::egraph::CostModel::latency_prior();
-    plan.arena
-        .dag()
-        .iter()
-        .map(|n| {
-            let evaluations = if variance[n].is_invariant_in(1) {
-                RUN_ROWS / rows
-            } else {
-                RUN_ROWS
-            };
-            u128::from(evaluations) * costs.cost(n.kind()) as u128
-        })
-        .sum()
+    let repeats = u64::from(RUN_ROWS / rows);
+    let samples = u64::from(RUN_ROWS);
+    plan.work
+        .price(pixelflow_search::runtime::tiles::Frequencies([
+            repeats, repeats, samples, samples,
+        ]))
 }
 impl PixelCost for Metal {
     fn frame_cost(&self, frame: &TilePlan) -> u128 {

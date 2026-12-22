@@ -40,7 +40,8 @@
 //! 3. Scores the survivors in ONE batched
 //!    [`SaturationGuide::score_candidates`] call (binding rule: batch per
 //!    round, no incrementality work).
-//! 4. Applies them in descending-score order, budget- and cap-checked per
+//! 4. Ranks them by the guided row (descending guide score by default),
+//!    keeping enumeration order on ties. Checks budget and cap per
 //!    application — finer-grained than the unguided per-sweep check, since
 //!    one guided round can apply many more candidates before its next full
 //!    rescan.
@@ -83,14 +84,67 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::EClassId;
 use super::candidate::{
     CandidateFeatures, CandidateKey, Firing, REGISTERED_PRIMARY_BUDGET_APPLICATIONS,
 };
+use super::decision::{Exploration, Site, Trace, guided};
 use super::graph::Limits;
 use super::graph::{RewriteTarget, Saturation, SaturationStats, SaturationStop};
 use super::rules::RuleId;
 use crate::nnue::factored::EMBED_DIM;
 use crate::nnue::guide::{CandidateSummary, SaturationGuide};
+
+/// Turn guide output into an ordinal loss. This preserves the ordering of
+/// every finite score (including negative scores, subnormals and tied zeros)
+/// without imposing a floating-point scale on the rest of the model.
+fn guided_order(
+    scores: &[f32],
+    policy: &Exploration,
+    trace: &Trace,
+    details: impl Fn(usize) -> (RuleId, EClassId, usize, usize),
+) -> Vec<usize> {
+    for &score in scores {
+        assert!(
+            score.is_finite(),
+            "SaturationGuide produced a non-finite score ({score})"
+        );
+    }
+    let mut order: Vec<usize> = (0..scores.len()).collect();
+    order.sort_by(|&a, &b| {
+        scores[b]
+            .partial_cmp(&scores[a])
+            .expect("finite guide scores")
+    });
+    if policy.guided == guided::Weights::BY_SCORE && !trace.enabled() {
+        // This is already the order by the number of strictly higher scores.
+        return order;
+    }
+
+    let mut losses = vec![0; scores.len()];
+    let mut ahead = 0;
+    for (pos, &i) in order.iter().enumerate() {
+        if pos != 0 && scores[i] != scores[order[pos - 1]] {
+            ahead = pos;
+        }
+        let (rule, class, matches, members) = details(i);
+        let inputs = guided::Inputs {
+            ahead: ahead as u128,
+            matches: matches as u128,
+            prior: u128::from(policy.priorities.get(&rule).copied().unwrap_or_default()),
+            members: members as u128,
+        };
+        losses[i] = trace.price(
+            Site::Guided(rule, class),
+            guided::COLUMNS,
+            inputs.row(),
+            policy.guided.row(),
+        );
+    }
+    // Enumeration order, even when a custom row cancels the guide's preference.
+    order.sort_unstable_by_key(|&i| (losses[i], i));
+    order
+}
 
 /// One guided-saturation *episode*: the candidate-key dedup set, the
 /// episode-level feature constant, and the per-rule embedding cache, kept
@@ -146,6 +200,7 @@ impl GuidedEpisode {
         egraph: &mut Saturation,
         guide: &dyn SaturationGuide,
         limits: Limits,
+        (policy, trace): (&Exploration, &Trace),
     ) -> SaturationStats {
         let max_minted = limits.minted.min(super::graph::HARD_MINTED_LIMIT);
         let application_cap = limits
@@ -257,21 +312,15 @@ impl GuidedEpisode {
                 scores.len(),
                 survivors.len()
             );
-            for &s in &scores {
-                assert!(
-                    s.is_finite(),
-                    "SaturationGuide produced a non-finite score ({s}) — fail loud rather than \
-                     let NaN/inf silently corrupt move ordering"
-                );
-            }
-
-            // Descending by score; ties keep match-enumeration order
-            // (`sort_by` is stable), so a fixed guide gives a fixed run.
-            let mut order: Vec<usize> = (0..survivors.len()).collect();
-            order.sort_by(|&a, &b| {
-                scores[b]
-                    .partial_cmp(&scores[a])
-                    .expect("scores were just asserted finite")
+            let order = guided_order(&scores, policy, trace, |i| {
+                let (targets, features) = &survivors[i];
+                let class = targets[0].class_id;
+                (
+                    features.key.rule,
+                    class,
+                    targets.len(),
+                    egraph.nodes(class).count(),
+                )
             });
 
             for idx in order {
@@ -351,6 +400,71 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_guided_row_preserves_ties_and_can_trade_rank_for_fanout() {
+        use super::super::decision::SearchModel;
+        use std::sync::{Arc, Mutex};
+        let rows = Arc::new(Mutex::new(Vec::new()));
+        let out = rows.clone();
+        let mut model = SearchModel::default().observe(move |obs| {
+            let Site::Guided(_, class) = obs.site else {
+                panic!("unexpected observation")
+            };
+            assert_eq!(obs.columns, guided::COLUMNS);
+            assert_eq!(
+                obs.score,
+                obs.inputs
+                    .iter()
+                    .zip(obs.weights)
+                    .map(|(x, w)| x * u128::from(*w))
+                    .sum::<u128>()
+            );
+            out.lock()
+                .unwrap()
+                .push((class.index(), obs.inputs.to_vec()));
+        });
+        let a = RuleId::from_label("a");
+        let b = RuleId::from_label("b");
+        let info = |i| {
+            (
+                if i == 3 { a } else { b },
+                EClassId::from_index(i),
+                [1, 1, 1, 5][i],
+                7,
+            )
+        };
+        let scores = [-0.0, f32::from_bits(1), 0.0, f32::MAX];
+        let order = |m: &SearchModel| guided_order(&scores, &m.exploration, m.trace(), info);
+        assert_eq!(order(SearchModel::production()), [3, 1, 0, 2]);
+        assert_eq!(order(&model), [3, 1, 0, 2]);
+        assert_eq!(
+            *rows.lock().unwrap(),
+            [
+                (3, vec![0, 5, 0, 7]),
+                (1, vec![1, 1, 0, 7]),
+                (0, vec![2, 1, 0, 7]),
+                (2, vec![2, 1, 0, 7])
+            ]
+        );
+        model.exploration.guided.matches = 1;
+        assert_eq!(order(&model), [1, 0, 2, 3]);
+        model.exploration.guided = guided::Weights::ZERO;
+        assert_eq!(order(&model), [0, 1, 2, 3]);
+        model.exploration.priorities.insert(b, 10);
+        model.exploration.guided.prior = 1;
+        assert_eq!(order(&model), [3, 0, 1, 2]);
+    }
+
+    #[test]
+    #[should_panic(expected = "SaturationGuide produced a non-finite score")]
+    fn a_zero_guide_coefficient_cannot_hide_invalid_model_output() {
+        let exploration = Exploration {
+            guided: guided::Weights::ZERO,
+            ..Exploration::DEFAULT
+        };
+        guided_order(&[f32::NAN], &exploration, &Trace::OFF, |_| unreachable!());
+    }
+
     fn commutative_only_egraph() -> Saturation {
         let rules: Vec<Box<dyn Rewrite>> = alloc::vec![Commutative::new(OpKind::Add)];
         let mut eg = Saturation::over(RuleSet::new(rules));
@@ -411,7 +525,12 @@ mod tests {
         ] {
             let guide = FlatGuide;
             let mut episode = GuidedEpisode::default();
-            let guided = episode.advance(&mut eg, &guide, generous_limits());
+            let guided = episode.advance(
+                &mut eg,
+                &guide,
+                generous_limits(),
+                (&Exploration::DEFAULT, &Trace::OFF),
+            );
             assert_eq!(
                 guided.stop,
                 SaturationStop::Quiesced,
@@ -439,7 +558,12 @@ mod tests {
             calls: std::cell::RefCell::new(Vec::new()),
         };
         let mut episode = GuidedEpisode::default();
-        let stats = episode.advance(&mut eg, &guide, generous_limits());
+        let stats = episode.advance(
+            &mut eg,
+            &guide,
+            generous_limits(),
+            (&Exploration::DEFAULT, &Trace::OFF),
+        );
         assert_eq!(stats.stop, SaturationStop::Quiesced);
         let calls = guide.calls.into_inner();
         assert!(
@@ -463,12 +587,22 @@ mod tests {
             minted: 10_000,
             applications: Some(1),
         };
-        let first = episode.advance(&mut eg, &guide, limits);
+        let first = episode.advance(
+            &mut eg,
+            &guide,
+            limits,
+            (&Exploration::DEFAULT, &Trace::OFF),
+        );
         assert_eq!(first.stop, SaturationStop::ApplicationBudget);
         let after_first = eg.application_count();
         assert_eq!(after_first, 1, "one application, not one *target* count");
 
-        let second = episode.advance(&mut eg, &guide, limits);
+        let second = episode.advance(
+            &mut eg,
+            &guide,
+            limits,
+            (&Exploration::DEFAULT, &Trace::OFF),
+        );
         assert_eq!(
             eg.application_count(),
             2,

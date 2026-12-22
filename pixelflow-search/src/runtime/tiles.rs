@@ -5,13 +5,18 @@
 mod applications;
 pub mod cache_cost;
 mod frontier;
+pub mod traversal;
 pub mod uniform_strip;
 mod work;
 use super::{Frozen, Job, Run, runtime_optimizer, saturated_for};
-use crate::egraph::CostModel;
+use crate::egraph::{
+    CostModel,
+    decision::{SearchModel, Site},
+};
 pub(super) use applications::frame;
 pub use applications::{
-    Application, ApplicationPlan, Bake, applications, repeated, repeated_sites, repeated_with_model,
+    Application, ApplicationPlan, Bake, applications, applications_with_search, repeated,
+    repeated_sites, repeated_with_model, repeated_with_search,
 };
 pub use frontier::{BindingGuard, Candidate, Estimate, Frontier, Order, Quote};
 use pixelflow_ir::{
@@ -19,7 +24,9 @@ use pixelflow_ir::{
     arena::{UniformDecl, UniformIdentity},
     variance,
 };
-pub use work::{Frequencies, operation_matrix, tabulation_cost};
+pub use work::{
+    Frequencies, TileWork, operation_matrix, tabulation_cost, tabulation_cost_with_search,
+};
 
 /// A complete tiling. Invoke the inner program at each tile's global pixel
 /// center origin, supplying the integer tile indices in block order.
@@ -32,7 +39,9 @@ pub struct TilePlan {
     pub tile: [u32; 2],
     /// Source axis of each tile-index parameter. These slots precede caller uniforms.
     pub axes: Vec<usize>,
-    /// Static latency prior summed over distinct scheduled operations.
+    /// Operation counts of the linked candidate and its price per scope.
+    pub work: Box<TileWork>,
+    /// Scheduled arithmetic cost over the entire requested frame.
     pub cost: u128,
 }
 
@@ -78,6 +87,21 @@ pub fn pixel_tile(
     term: Term<'_>,
     extent: [u32; 2],
 ) -> Result<Option<TilePlan>, super::OptimizationError> {
+    pixel_tile_with_search(target, term, extent, SearchModel::production())
+}
+
+/// Select a traversal with explicit exploration, expression, call and
+/// schedule prices. All alternatives use the same model, including
+/// referenced kernels. The backend still determines executability.
+///
+/// # Errors
+/// Propagates an optimization refusal for an admitted term.
+pub fn pixel_tile_with_search(
+    target: &impl PixelCost,
+    term: Term<'_>,
+    extent: [u32; 2],
+    model: &SearchModel,
+) -> Result<Option<TilePlan>, super::OptimizationError> {
     if !extent.iter().all(|n| (1..=1 << 23).contains(n))
         || !term
             .node()
@@ -101,21 +125,45 @@ pub fn pixel_tile(
         if !candidate {
             return Ok(None);
         }
-        applications::search(term, extent, applications::partition)?
+        applications::search_with_model(term, extent, applications::partition, model)?
             .into_iter()
             .map(|c| c.plan)
             .collect()
     } else {
-        flat(term, extent)?
+        flat(term, extent, model)?
     };
     if plans.len() == 1 {
         return Ok(None);
     }
-    let frame_cost = target.frame_cost(&plans[0]);
+    let price = |site, p: &TilePlan, backend, row: traversal::Weights| {
+        model.trace().price(
+            site,
+            traversal::COLUMNS,
+            traversal::Inputs::new(p, extent, backend).row(),
+            row.row(),
+        )
+    };
+    let frame = &plans[0];
+    let frame_cost = price(
+        Site::Frame(frame.tile),
+        frame,
+        target.frame_cost(frame),
+        model.traversal.frame,
+    );
     Ok(plans
         .into_iter()
         .filter(|p| !p.axes.is_empty())
-        .filter_map(|p| Some((target.tile_cost(&p)?, p)))
+        .filter_map(|p| {
+            Some((
+                price(
+                    Site::Tile(p.tile),
+                    &p,
+                    target.tile_cost(&p)?,
+                    model.traversal.tile,
+                ),
+                p,
+            ))
+        })
         .filter(|(cost, _)| *cost < frame_cost)
         .min_by_key(|(cost, _)| *cost)
         .map(|(_, plan)| plan))
@@ -154,11 +202,11 @@ fn quotient(n: Node<'_, ExprData>, extent: [u32; 2]) -> Option<(usize, u32)> {
 }
 
 fn lower(
-    a: &ExprArena,
-    root: ExprId,
+    (a, root): (&ExprArena, ExprId),
     extent: [u32; 2],
     tile: [u32; 2],
     inputs: &[UniformDecl],
+    costs: &CostModel,
 ) -> TilePlan {
     let mut arena = ExprArena::new();
     let mut axes = Vec::new();
@@ -185,27 +233,28 @@ fn lower(
         arena.declare_uniform(decl);
     }
     let root = arena.splice_replacing(a, root, &cuts);
-    score(arena, root, extent, tile, axes)
+    score((arena, root), extent, tile, axes, costs)
+}
+
+fn calls(extent: [u32; 2], tile: [u32; 2]) -> u64 {
+    u64::from(extent[0] / tile[0]) * u64::from(extent[1] / tile[1])
 }
 
 fn score(
-    arena: ExprArena,
-    root: ExprId,
+    (arena, root): (ExprArena, ExprId),
     extent: [u32; 2],
     tile: [u32; 2],
     axes: Vec<usize>,
+    costs: &CostModel,
 ) -> TilePlan {
-    let var = variance::table(arena.dag());
-    let shape = LatticeShape::new(tile);
-    let costs = CostModel::latency_prior();
-    let calls = u64::from(extent[0] / tile[0]) * u64::from(extent[1] / tile[1]);
-    let cost = arena
-        .dag()
-        .iter()
-        .map(|n| u128::from(costs.cost(n.kind()) as u64) * u128::from(shape.evals(var[n])))
-        .sum::<u128>()
-        * u128::from(calls);
+    let work = Box::new(TileWork::from_linked(&arena, root, costs));
+    let calls = calls(extent, tile);
+    let cost = work
+        .price(Frequencies::rows(LatticeShape::new(tile)))
+        .checked_mul(u128::from(calls))
+        .expect("full tile traversal exceeds u128");
     TilePlan {
+        work,
         arena,
         root,
         tile,
@@ -219,6 +268,20 @@ fn score(
 /// coordinate quotients. First plan is the original row traversal.
 #[must_use]
 pub fn discover(a: &ExprArena, root: ExprId, extent: [u32; 2]) -> Vec<TilePlan> {
+    discover_with_search(a, root, extent, SearchModel::production())
+}
+
+/// Like [`discover`], with a single search model for all inner lattices.
+///
+/// # Panics
+/// Requires exact pixel centers and a flat, admitted pointwise program.
+#[must_use]
+pub fn discover_with_search(
+    a: &ExprArena,
+    root: ExprId,
+    extent: [u32; 2],
+    model: &SearchModel,
+) -> Vec<TilePlan> {
     assert!(
         extent.iter().all(|n| (1..=1 << 23).contains(n)),
         "pixel centers must be exact"
@@ -230,17 +293,26 @@ pub fn discover(a: &ExprArena, root: ExprId, extent: [u32; 2]) -> Vec<TilePlan> 
         )),
         "requires a flat pointwise program"
     );
-    flat(a.term(root), extent).expect("flat tile search admission")
+    flat(a.term(root), extent, model).expect("flat tile search admission")
 }
 
-fn flat(term: Term<'_>, extent: [u32; 2]) -> Result<Vec<TilePlan>, super::OptimizationError> {
+fn flat(
+    term: Term<'_>,
+    extent: [u32; 2],
+    model: &SearchModel,
+) -> Result<Vec<TilePlan>, super::OptimizationError> {
     // Use the same frozen graph and slot remapping as ordinary extraction.
     let job = Job {
         term,
         leaves: &std::collections::BTreeMap::new(),
         alternatives: &[],
     };
-    let extract = |tile| job.optimize(Run::new(LatticeShape::new(tile), saturated_for), None);
+    let extract = |tile| {
+        job.optimize(
+            Run::new(LatticeShape::new(tile), saturated_for).with_search(model),
+            None,
+        )
+    };
     let (frame, output) = extract(extent)?;
     let mut widths = [vec![extent[0]], vec![extent[1]]];
     for n in frame.dag().iter() {
@@ -250,7 +322,13 @@ fn flat(term: Term<'_>, extent: [u32; 2]) -> Result<Vec<TilePlan>, super::Optimi
             widths[axis].push(step);
         }
     }
-    let mut plans = vec![lower(&frame, output, extent, extent, &term.env().uniforms)];
+    let mut plans = vec![lower(
+        (&frame, output),
+        extent,
+        extent,
+        &term.env().uniforms,
+        &model.costs,
+    )];
     for &w in &widths[0] {
         for &h in &widths[1] {
             let tile = [w, h];
@@ -258,7 +336,13 @@ fn flat(term: Term<'_>, extent: [u32; 2]) -> Result<Vec<TilePlan>, super::Optimi
                 continue;
             }
             let (body, result) = extract(tile)?;
-            plans.push(lower(&body, result, extent, tile, &term.env().uniforms));
+            plans.push(lower(
+                (&body, result),
+                extent,
+                tile,
+                &term.env().uniforms,
+                &model.costs,
+            ));
         }
     }
     Ok(plans)
@@ -298,6 +382,51 @@ mod tests {
         let k = a.push_const(scale);
         let product = a.push_binary(OpKind::Mul, coord, k);
         a.push_unary(OpKind::Floor, product)
+    }
+
+    #[test]
+    fn one_inventory_reprices_rows_and_vertical_runs_without_dead_work() {
+        use pixelflow_ir::{Kernel, Variance};
+        let x = Kernel::x().sin();
+        let y = Kernel::y().cos();
+        let field = x.add(&y).mul(&x);
+        let mut a = ExprArena::new();
+        let dead = Kernel::sum_over(64, |i| i.exp());
+        a.splice_term(dead.term());
+        let root = a.splice_term(field.term());
+        let mut c = CostModel::latency_prior();
+        c.set_cost(OpKind::Sin, 11);
+        c.set_cost(OpKind::Cos, 13);
+        c.set_cost(OpKind::Add, 3);
+        c.set_cost(OpKind::Mul, 5);
+        let p = score((a, root), [20, 8], [5, 4], vec![0, 1], &c);
+        assert_eq!(p.work.counts(), &operation_matrix(&field, &c));
+        assert_eq!(p.work.counts().row(Variance::X)[OpKind::Sin], 1);
+        assert_eq!(p.cost, 8 * (5 * 4 * (11 + 3 + 5) + 4 * 13));
+        assert_eq!(
+            p.work.price(Frequencies([1, 1, 4, 4])),
+            11 + 4 * (13 + 3 + 5)
+        );
+        assert_eq!(p.work.price(Frequencies([4; 4])), 4 * (11 + 13 + 3 + 5));
+        c.set_cost(OpKind::Sin, 20);
+        assert_eq!(
+            Frequencies([1, 1, 4, 4]).price(p.work.counts(), &c),
+            20 + 4 * (13 + 3 + 5)
+        );
+    }
+
+    #[test]
+    fn tile_pricing_counts_only_reachable_binders_with_their_own_trips() {
+        use pixelflow_ir::{Kernel, Variance};
+        let live = Kernel::sum_over(3, |i| i.mul(&Kernel::x()));
+        let dead = Kernel::sum_over(7, |i| i.mul(&Kernel::x()));
+        let mut a = ExprArena::new();
+        a.splice_term(dead.term());
+        let root = a.splice_term(live.term());
+        let c = CostModel::latency_prior();
+        let p = score((a, root), [4, 2], [4, 2], vec![], &c);
+        assert_eq!(p.work.counts(), &operation_matrix(&live, &c));
+        assert_eq!(p.work.counts().row(Variance::X)[OpKind::Mul], 3);
     }
 
     #[test]
