@@ -1,80 +1,34 @@
 # pixelflow-ir
 
-**Is.** A kernel is an arrow represented by a rooted term, a `Dag<ExprData>`
-(DENOTATION §1). This crate defines the arena, operations, folds,
-content keys and IR passes. Only the global reference store and the lazy
-link signature shared by kernel clones require `std`.
+**Is.** The language shared by the [front end](../pixelflow-compiler/intent.md), [search](../pixelflow-search/intent.md) and [code generation](../pixelflow-codegen/src/intent.md). A kernel denotes a function of coordinates and arguments. A term lets every reader see the same expression and declarations.
 
 ## Owns
-- The representation of a term: one `Dag<ExprData>` in two phases, open
-  (`ExprArena`, `ExprId`) and finished (a kernel's layout, read as a `Term`),
-  and what reachability means. Nothing else may depend on how a node is stored.
-- The meaning of a fold (`Fold`: monoid, binder, stride; `Bound`: a literal or a
-  child; NaN unless each bound is a count in `0..=2²⁴`), of a constant (`Lit`: a
-  real by its bits or a mask by its truth, never a lane whose bits mean one or
-  the other by convention), of a reinterpretation (`Bits`/`Float`: the same bits
-  read as the other sort, compiling to nothing), of the bitwise domain
-  (`is_bitwise_domain`), and of a name (`KernelKey`, `Ref`).
-- Composition: `Kernel::at` (substitution into `Var`), `by_ref`, and the linker;
-  never evaluates or optimizes. Operations lay out on demand (composition-shares);
-  projections slice a shared rooted graph. `KernelStore` keeps weak entries owned
-  directly by `KernelRef` values inside `ExprData::Ref`/`Apply`; drop reclaims.
-- The exact constant domain the folder uses (`dyadic`), so folding cannot
-  contradict the algebraic rewrites.
+- [Kernel composition](src/kernel.rs), [declared inputs](src/arena.rs) and [typed literals](src/lit.rs). Construction may share an existing subexpression. Applying a coordinate map changes the argument of a function.
+- [DAG identity and lifetimes](src/dag.rs), the [canonical key](src/key.rs), [interned definitions](src/store.rs) and the ordering of expanded arguments. A live `KernelRef` owns a definition. The store holds weak entries.
+- [Bounded folds](src/fold.rs) give a body an index, range and combining operation. [Variance](src/variance.rs) records free dependencies. Closing a fold removes its own binder. An empty fold is the identity.
+- [Binding](src/bindings.rs) admits finite, in-range numbers. Open arguments stay distinguishable from zero until supplied. [Dyadic arithmetic](src/dyadic.rs) supplies the exact domain for folding.
+
+- [Operation summaries](src/operations.rs) retain arithmetic per dependency and binder. A caller may reprice a projection, but still has to resolve aliases at the substituted arguments. [Site pricing](../pixelflow-search/src/runtime/tiles/work.rs) uses the same fold expansion.
 
 ## Never
-- No consumer knows the arena's layout. A reader takes a `Node` (`at`,
-  `kids`, `children`, `dag().iter()`, `side_table`); an `ExprId` is minted and
-  read only by the arena, and a `push_*` is never assumed to return a fresh id.
-- No evaluation, no interpreter, no per-batch entry, no vector, no width, no
-  memory read: there is no `eval`, `Gather` is not a language op, and a
-  table is a discrete kernel evaluated by the backend.
-- No optimization of an open term: a `Dwrt`, a `Ref` and a fold survive
-  construction unchanged, so the chain rule holds under a warp and a fold's
-  shape is extraction's to choose.
-- No schedule: the lattice's traversal is the backend's (`pixelflow-codegen`
-  writes the loops; a `Write` node is gone). `OpKind::Seq`/`Monoid::SEQ`
-  remain, the unit monoid those loops are over (DENOTATION §7).
-- No `std` outside `store`.
+- A node index belongs to its own graph. Read with `Node` and keep analysis in a graph's `SideTable`. A push may return an existing handle. Counting source occurrences as distinct work loses sharing.
+- Keep open derivatives and references intact during construction. A warp must reach the differentiated function in the correct order. [Search](../pixelflow-search/src/egraph/intent.md) chooses expressions under its algebra.
+- No device reads, materialization policy, SIMD width, register assignment or traversal choice. [Core](../pixelflow-core/src/lattice/intent.md) binds the lattice. [Codegen](../pixelflow-codegen/src/emit/intent.md) executes a chosen order.
 
 ## Contract
-`src/lib.rs` re-exports the surface: `Kernel`, `Uniform`, `Bits`, `OpKind`,
-`Fold`/`FoldHeader`/`Bound`/`KnownRange`/`Monoid`/`Binder`, `KernelKey`, `KernelRef`/`KernelStore`/`StoreStats`, `Variance`/`LatticeShape`,
-`ExprArena`/`ExprId`/`ExprData`, `Dag`/`Node`/`Rooted`/`SideTable`, `Term`,
-`Optimize`/`Identity`/`Then`, `passes`, `dyadic`, `library`. Readers take a
-`Term`; nothing public maps a `Kernel` to an `ExprArena` (one-term-two-phases).
-Only compiler crates depend on it (`pixelflow-codegen`, `pixelflow-search`,
-`pixelflow-compiler`, `pixelflow-pipeline`); `pixelflow-core` re-exports
-`Kernel` to everyone else.
+- The [crate surface](src/lib.rs) exposes `Kernel::term`, `ExprArena`, `Dag` and `Rooted`. [Term](src/term.rs) pairs a node with its environment across open and finished phases. Rebuild through the destination arena to remap declarations.
+- `Uniform` has a declared identity. `Bindings::set` can return `Inadmissible` and `values` can return `OpenArguments`. Preserve both errors across [program binding](../pixelflow-codegen/src/program/intent.md).
+- `KernelStore::intern` is available with `std`. `KernelKey` names the reachable definition. Reuse of artifacts also needs compatible inputs, target and shape.
+- [Optimization](src/optimize.rs) and [passes](src/passes.rs) give compiler stages a common transformation interface. Applications use the [core facade](../pixelflow-core/intent.md).
 
 ## Enforced by
-- `no_std` build in CI ("pixelflow-ir no_std + pixelflow-search
-  std-feature-off builds").
-- `pixelflow-compiler/tests/derivative_under_warp.rs` (a `Dwrt` survives
-  composition); `pixelflow-search/tests/ir_insert.rs` (names and folds reach
-  the e-graph intact); `tests/node_kids.rs` (`Node` as the read API).
-- desloppify `invariant-in-comment` (`overloaded_type`: one lane carrying
-  real, integer and mask), `mask-is-not-a-number`, `control-plane-64-bit`.
-- `expr.rs`'s `ExprData` size test measures a node; it is not a width to
-  design against (CLAUDE.md).
-- `pixelflow-ir/src/lit.rs`'s tests, and `pixelflow-search/tests/fold_exactness.rs`
-  (`a_mask_and_the_nan_sharing_its_lane_are_two_classes`): a true mask and
-  the NaN that shares its lane are two literals, two arena nodes and two
-  e-classes.
+- [Node traversal](tests/node_kids.rs), [bounds](tests/value_bounds.rs), [empty folds](tests/variance_empty_fold.rs), [exact arithmetic](tests/dyadic_spec.rs) and the in-file binding and store tests.
+- [Derivative under a warp](../pixelflow-compiler/tests/derivative_under_warp.rs), [IR insertion](../pixelflow-search/tests/ir_insert.rs) and [literal separation](../pixelflow-search/tests/fold_exactness.rs) check the handoffs.
+- [Presubmit](../.github/workflows/rust.yaml) checks `cargo check -p pixelflow-ir --no-default-features`. Host-only memoization and the global store require `std`.
 
 ## Behind
-- The id width (u32) is against the 64-bit control-plane rule; it is now
-  private to the arena and dag, and widening it is an open decision.
-- A constant is typed (`Lit`), but a node is not: a lane is a real or an integer
-  by convention, a computed mask a lane like any other. Node sorts and `Lit::Int`
-  are ruled (kernels-evaluate-kernels §2) and wait on the arena-is-typed T3.
-- `Var(u8)` means an axis or a binder by range; `Binder` a `u8`, against the
-  64-bit control-plane rule.
-- `Buffer` and `BoundManifold`'s link tables are in the
-  tree and not concepts (DENOTATION §11).
+- As of 2026-12-22 a typed literal still does not give every computed node a sort. `Var(u8)` encodes both axes and binders. The [typed arena plan](../docs/language/2026-10-17-the-arena-is-typed.md) describes the gap.
+- A compact summary can describe a definition, but substitution can merge operations across definitions. Check actual identities before charging or deleting shared work.
 
 ## Decided in
-`docs/DENOTATION.md` §1–§3, `docs/language/2026-09-25-the-language-is-kernel.md`,
-`docs/archive/plans/2026-09-09-exprarena-on-dag.md`, `docs/archive/plans/2026-09-09-a-fold-is-a-node.md`,
-`docs/language/2026-09-09-composition-is-linking.md`, `docs/language/2026-10-15-kernels-evaluate-kernels.md` §2–§3,
-`docs/language/2026-12-14-composition-shares.md`, `docs/compiler/2026-12-14-one-term-two-phases.md`.
+[Module map](../docs/MODULES.md) · [Denotation](../docs/DENOTATION.md) · [Composition shares](../docs/language/2026-12-14-composition-shares.md) · [One term, two phases](../docs/compiler/2026-12-14-one-term-two-phases.md) · [Composition is linking](../docs/language/2026-09-09-composition-is-linking.md) · [Kernels evaluate kernels](../docs/language/2026-10-15-kernels-evaluate-kernels.md) · [A bound is a value](../docs/language/2026-10-20-a-bound-is-a-value.md)

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Every module directory carries an intent.md, shaped to the template in
-# docs/process/2026-10-15-intent-lives-with-the-module.md, naming only files the
-# tree has. The logic is in check_intent.py; this is the CI entry point.
+# Exercise the checker on isolated fixtures before checking the workspace.
+# See docs/process/2026-10-15-intent-lives-with-the-module.md.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-exec python3 scripts/check_intent.py
+python3 -B scripts/test_check_intent.py
+exec python3 -B scripts/check_intent.py

@@ -1,80 +1,53 @@
 # pixelflow-runtime
 
-**Is.** The platform end of the pull: it holds the OS window, takes the lattice's
-extent from the OS (a frame request captures size and generation, DENOTATION §5),
-lends the frame a `collapse` writes into, and shows the result. It carries no
-language: it is the actors, threads and drivers around a collapse.
-
-## Browser
-
-The [browser host](src/platform/web/README.md) drives [WebOps](src/platform/web/mod.rs) from
-callbacks (`WebWaker` and `WebWorkers`). The [session](src/platform/web/session.rs)
-submits `Scene::Packed` and `Scene::WebGpu` frames. The [worklet](src/audio/backend/worklet.rs) pulls the
-Rust mixer at device rate. [Foldlight](examples/foldlight/web/README.md)
-exercises CPU and WebGPU scenes with separate music and effect windows.
+**Is.** The application and host end of a pull, where a display refresh asks
+for a frame or a device clock asks for the next interval of audio.
 
 ## Owns
-- `AudioScene` binds sounds and creates or pools independent `AudioWindow` ports.
-  The device clock maps each field's time domain to a half-open sample range.
-  `AudioTarget` samples each window's latest presentation at the device rate.
-  A cue owns a window. An overlay scales the mix of earlier windows, then adds its cue.
-  With `audio`, `EngineTroupe::play_with_audio` owns the CPAL stream.
-- The windowing platform: `PlatformOps` behind `PlatformActor`, `ActivePlatform`,
-  the event loop, and the OS's pixel format (`PlatformPixel`). The driver is the
-  troupe's `[main]` actor, so it runs on the thread that built the `Troupe`.
-- `platform::PlatformPixel` re-exports the graphics framebuffer format;
-  `platform::PlatformMemory` is where a frame's pixels live, chosen per OS beside it;
-  `PlatformFrame` is the two together. `pixel` re-exports all three;
-  `testing::frame` makes one with no platform running.
-- The frame pool and pacing policy. On the first loan after a surface change
-  `PlatformActor` asks the driver to allocate `PlatformOps::FRAMES` buffers. Its
-  [`PlatformCore`](src/display/platform.rs) composes the `WindowKeeper`
-  and `VsyncCore` transducers. Native refresh events drive pacing.
-- The engine's wiring, including the driver on the main thread, the engine,
-  the hosted render coordinator and the renderer.
-- Input (`KeySymbol`, `Modifiers`), `register` for external applications,
-  `register_transducer` for inline machines, and the first `isa::detect()`.
-  `EngineTroupe::with_tab_navigation` publishes the screen's Tab policy.
+- [EngineTroupe](src/engine_troupe.rs) wires the engine, main driver, hosted
+  coordinator and [renderer](../pixelflow-graphics/src/render/renderer/intent.md).
+  [Launch](src/engine_troupe/launch/intent.md) chooses the waker, platform ops
+  and completion route. [The API](src/api/intent.md) supports external apps
+  and inline transducers, including a projection of Tab navigation policy.
+- [EngineCore](src/engine_core.rs) translates events and frame replies.
+  [The coordinator](src/render_coordinator.rs) matches a pending scene to a
+  drawable loan. [Its node](src/coordinator_node.rs) delivers requests and
+  completions. [Display](src/display/intent.md) owns pacing, generations and pools.
+- [Platform](src/platform/intent.md) selects drawable storage, OS input and
+  presentation for [Linux](src/platform/linux/intent.md), [macOS](src/platform/macos/intent.md)
+  or the [browser](src/platform/web/intent.md). [Build configuration](build.rs)
+  emits driver flags and checks X11 libraries.
+- [AudioScene](src/audio.rs) binds sounds, independent windows, cues and overlays.
+  [Audio adapters](src/audio/backend/intent.md) link prepared programs to
+  native sinks or a browser worklet. Audio runs on its own sample clock.
 
 ## Never
-- No terminal logic (PTY, ANSI, cell) and no dependency on `core-term`.
-- No SIMD, lane or width. PixelFlow core compiles the kernels.
-- No compilation, allocation or blocking waits while filling an audio block.
-- No Cocoa or X11 call outside `platform/`; Cocoa only on the main thread.
-- No per-frame heap allocation: the buffer is recycled by hand-back.
-- No decision in a handler: a pure core (`EngineCore`, `VsyncCore`, `CoordinatorCore`,
-  `RenderCoordinator`) returns what to emit; the adapter sends.
-- No message on the wrong lane, no send result ignored: bulk data rides Data;
-  input, resize and close ride Control or Management.
-- No platform `#[cfg]` on an item in a platform-agnostic file.
+- The application owns game and terminal state. [Graphics](../pixelflow-graphics/intent.md)
+  owns colour and packing. [Core](../pixelflow-core/src/lattice/intent.md)
+  prepares lattice demands. [Codegen](../pixelflow-codegen/src/intent.md)
+  owns machine and shader generation, including WebGPU.
+- Keep input and refresh handling independent of per-pixel work. Return a
+  pacing token even on a skipped request. Never present a stale generation.
 
 ## Contract
-`src/lib.rs` re-exports `api::public::*`, `RuntimeError`, `EngineConfig`,
-`WindowConfig`, `actor_scheduler` as `actor`, `Troupe` as `EngineTroupe`;
-`engine_troupe.rs` is the bootstrap; `engine_core.rs`, `coordinator_node.rs`,
-`render_coordinator.rs`, `vsync_actor.rs` are the pure cores and their nodes;
-`build.rs` picks the driver cfg (`use_cocoa_display`, `use_x11_display`,
-`use_web_display`), links X11 and Xext for the X11 driver (a missing one fails the
-build), and sets `x11_display_tests` when `PIXELFLOW_X11_DISPLAY_TESTS` is set; `api/`, `display/`, `platform/`, `testing/` have their own `intent.md`.
+[Root exports](src/lib.rs) include the public API, `RuntimeError`, `EngineConfig`,
+`WindowConfig`, `actor` and `EngineTroupe`. Construct with `with_config`, obtain
+`engine_handle`, register an application and call `play` or `play_with_audio`.
+See [Foldlight native](examples/foldlight/native/intent.md) and
+[Foldlight web](examples/foldlight/web/intent.md) for the two startup sequences.
 
 ## Enforced by
-- `scripts/check-cfg-encapsulation.sh` (job `cfg-encapsulation`), baselined in
-  `scripts/cfg_encapsulation_baseline.txt`; a new violation fails.
-- `scripts/check-driver-cfg-coverage.sh`: every `use_*_display` cfg is built by a
-  CI job or tracked as a known gap; `scripts/check-wasm-status.sh` holds the web
-  driver's failure at its baseline.
-- desloppify `actor-lane-choice`, `per-frame-allocation`, `no-terminal-logic-in-pixelflow`.
-- CI job `x11-display` runs the X11 backend against Xvfb, with and without MIT-SHM.
-- `tests/target_topology.rs` (the mesh's edges, via `Topology`),
-  `tests/platform_actor_tests.rs` (`PlatformActor` over a mock `PlatformOps`).
+[Topology tests](tests/target_topology.rs) model the actor graph.
+[Platform tests](tests/platform_actor_tests.rs) check demand and loan order.
+[Fixtures](src/testing/intent.md) use actual frame types.
+[Platform checks](../scripts/check-cfg-encapsulation.sh) guard target boundaries.
 
 ## Behind
-- `EngineHandler` still relays app input to the coordinator; the mediator is not
-  yet a mesh (mesh-migration design, Draft 2026-07-25, §8).
-- `traits.rs` holds an `EngineEvent` nothing imports, shadowing
-  `api::public::EngineEvent`.
+As of 2026-12-22 [traits](src/traits.rs) defines a second `EngineEvent`.
+The engine still relays application submissions while completions travel
+directly to the coordinator. The migration plan describes the intended graph.
 
 ## Decided in
-`docs/runtime/pixelflow-runtime-engine-mesh-migration.md`,
-`docs/runtime/actor-scheduler-mealy-transducer.md`,
-`docs/codegen/2026-09-22-the-isa-is-decided-at-startup.md`; CLAUDE.md "Platform Notes".
+[Engine mesh](../docs/runtime/pixelflow-runtime-engine-mesh-migration.md) ·
+[Zero-copy presentation](../docs/runtime/2026-12-11-zero-copy-presentation.md) ·
+[Module map](../docs/MODULES.md)

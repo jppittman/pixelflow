@@ -1,34 +1,51 @@
-# Vector coverage
+# pixelflow-graphics/src/vector
 
-**Is.** An outline is a collection of closed oriented contours in a common coordinate
-frame. Its coverage is the absolute sum of signed pixel areas, saturated at
-one with the existing endpoint snap. A line or quadratic contributes through
-its monotone pieces. Application layers own paint, order and source formats.
+**Is.** The common [graphics](../../intent.md) interpretation of closed oriented
+contours as a scalar field of pixel coverage.
 
 ## Owns
-- `outline` owns the geometry and affine placement.
-- `monotone` splits at extrema after placement.
-- `loop_blinn` owns the coverage kernel and the experimental derivative-based
-  `coverage_at` for invertible coordinate maps.
+- [Outline geometry](outline.rs) stores lines and quadratics, validates contours,
+  applies affine placement and offers cubic approximation. For screen-space
+  coverage, place controls before [splitting at extrema](monotone.rs).
+- [The area fold](loop_blinn.rs) sums signed contributions before applying
+  `FillRule` and the endpoint snap. `NonZero` uses saturated absolute winding
+  area. `EvenOdd` uses distance to an even integer. Both approximate pixels
+  containing multiple regions of different winding.
+- [Mapped coverage](loop_blinn/footprint.rs) uses the inverse local Jacobian
+  of a differentiable, locally invertible map. It transforms unsplit segments
+  before clipping to the filter. `Box` and `Smooth` have different footprints.
 
 ## Never
-- Do not interpret fonts or choose paints here. The font adapter owns TrueType
-  interpretation. The wardrobe example supplies contours and ordered materials.
+- Keep TrueType decoding in [fonts](../fonts/intent.md), SVG interpretation
+  in [SVG](../svg.rs), and material choice and painter order in the caller.
+  Never add clamped coverages to recover the winding of a single path.
+- A piece that reaches a row can affect winding even when its X interval
+  misses the destination. Restrict the row set without losing such pieces.
 
 ## Contract
-- `PathPrograms` caches one uniform program per piece count at a fixed extent.
-  `visit_coverage` restricts the signed sum to horizontal bands. All pieces
-  reaching a row contribute to winding even if their x range misses the tile.
-  The sum is clamped once per path. Different paints stay separate.
+- [Exports](mod.rs) include `OutlineBuilder`, `Contour`, `Segment`, `Affine`,
+  `Support`, `coverage_at`, `coverage_with`, `Filter` and `FillRule`.
+- `loop_blinn::glyph` and `run` supply a `Glyph`. `kernel_for` chooses a fill
+  rule. `paint` guards a colour blend with the glyph’s support.
+- [`PathRows::of` and `PathPrograms`](loop_blinn/program.rs) prepare a block and
+  cache a compiled program per piece count at a fixed extent. `draw` returns
+  coverage. `visit_coverage` visits nonzero samples in scan order, band by band.
+  The font-facing aliases are `GlyphRows` and `FontPrograms`.
 
 ## Enforced by
-`bands_match_an_unbroken_tile_across_clipped_and_reflected_curves` compares
-bands with full coverage. The graphics integration tests compare both font
-paths against independent area oracles.
+[Program tests](loop_blinn/program/tests.rs) compare clipped and reflected
+bands with an unbroken tile. [Winding tests](../../tests/loop_blinn_winding.rs),
+[footprints](../../tests/glyph_footprint.rs) and [edge cases](../../tests/glyph_area_edge_cases.rs)
+check signs, maps and degenerate geometry.
 
 ## Behind
-Programs compile on first use and
-band visits currently allocate temporary rows and masks.
+As of 2026-12-22 the table fold buckets trip counts while uniform programs
+compile on first use. Band visits still allocate local rows and masks.
+Compare [glyph reuse](../../examples/glyph_reuse_probe.rs) and full-path
+coverage before changing how either representation is selected.
 
 ## Decided in
-`docs/MASTER_PLAN.md`, `docs/archive/plans/2026-09-23-a-glyph-is-a-formula.md`.
+[Vector artwork and text](../../../docs/MASTER_PLAN.md#vector-artwork-and-text) ·
+[Maps, forms and Stokes](../../../docs/graphics/2026-12-19-maps-forms-and-stokes.md) ·
+[Coverage formula](../../../docs/archive/plans/2026-09-23-a-glyph-is-a-formula.md) ·
+[Module map](../../../docs/MODULES.md)

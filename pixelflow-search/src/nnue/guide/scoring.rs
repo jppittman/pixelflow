@@ -218,7 +218,7 @@ impl SaturationHead {
     /// Randomize all saturation-head weights (mask MLP, rule proj,
     /// interaction, candidate tower, trunk). Does not touch the op
     /// embeddings — those live on
-    /// [`OpEmbeddings`](crate::nnue::factored::OpEmbeddings) and have their
+    /// [`OpEmbeddings`] and have their
     /// own `randomize`.
     pub(crate) fn randomize(&mut self, seed: u64) {
         let mut rng_state = seed.wrapping_add(54321);
@@ -368,7 +368,7 @@ impl SaturationHead {
 
     /// Score one candidate (design doc §4's actual v2 scoring path):
     /// `forward_candidate -> compute_candidate_embed -> compute_mask_features
-    /// -> bilinear_score`. [`super::Guide::score_candidates`] calls this once
+    /// -> bilinear_score`. [`super::SaturationGuide::score_candidates`] calls this once
     /// per candidate in its batch — see that impl for the batching contract.
     #[must_use]
     pub(crate) fn score_candidate(

@@ -1,63 +1,56 @@
 # pixelflow-graphics/src/render
 
-**Is.** A [scene](scene.rs) captures the bindings of a compiled color field for one
-frame. `SceneLattice::compile_scene` plans reuse of static expressions on
-CPU, Metal, and WebGPU. `SceneProgram::bind` supplies changing values.
+**Is.** The [graphics](../../intent.md) boundary from a colour field to a scene
+whose argument snapshot can be rendered into a particular frame.
 
 ## Owns
-- Byte order: `Pixel::packed_shifts` says which byte holds which channel;
-  `PlatformPixel` is the platform's format.
-- The pack via `ColorCube` in `kernel!` (`packed_kernel`): `×255`, clamp, truncate, shift, or; a
-  choice of colours is one `Bits::select` on words. `pack_scalar` is its one
-  scalar restatement (the cell grid's border).
-- Four channels as one kernel: shared geometry is emitted once (CLAUDE.md).
-- `Frame<P, M = Vec<P>>`: a `width × height` table in any memory `M`, rows
-  `pitch ≥ width` apart (`Frame::new` is the dense heap frame, `Frame::from_memory`
-  any other). CPU workers claim bands of the height requested by the lattice.
-  A band can use one row traversal or several complete tiles. Stores land in
-  the frame at `stride = pitch` and leave padding untouched.
-- Colour input data (`Color`, `Rgba8`, `Bgra8`); the cell grid as a packed
-  program. The view specializes both metrics and extents.
+- [Pixel](pixel.rs) specifies byte positions. [Colour](color.rs) supplies
+  `Rgba8`, `Bgra8`, `PlatformPixel` and input colours. [Packing](packed.rs)
+  uses [ColorCube](../colors.rs) to scale by 255, clamp, truncate, shift and
+  combine channels. A whole-colour choice selects one packed word.
+- [Frame<P, M>](frame.rs) stores logical width and height in memory with
+  `pitch >= width`. [Scene](scene.rs) checks the format and hands disjoint
+  CPU claims to the [persistent team](../../../pixelflow-core/src/raster/intent.md).
+  The logical columns are writable. Padding must survive.
+- [Schedule](packed.rs) obtains producer plans from [core](../../../pixelflow-core/src/lattice/materialize.rs).
+  It prepares a general program and optionally one guarded program. Selection
+  happens once at bind time. A specialized argument is omitted only on an
+  exact bit match. Check open arguments across the program and its planes.
 
 ## Never
-- Keep device-specific scheduling in the backend. CPU `Packed` and `CellGrid`
-  scenes use `render_bands`. Native and WASI [raster transducers](../../../pixelflow-core/src/raster/mod.rs)
-  claim disjoint pitched rows. A frame stays borrowed until all loans return. The `metal` feature on macOS adds `Scene::Metal`
-  for surface rendering through `RenderTarget`, and WASI adds `Scene::WebGpu`.
-- CPU `render_bands` rejects a mismatch between `P::packed_shifts()` and
-  the compiled program. Metal surfaces use the platform's BGRA layout.
-- Codegen owns SIMD widths and ISA choices. The Metal adapter and tests
-  use `pixelflow-codegen` directly.
+- Do not emit shader code here. [Lattice adapters](../../../pixelflow-core/src/lattice/backend/intent.md)
+  place a field. [Codegen](../../../pixelflow-codegen/src/intent.md) prepares the
+  compute program. The [runtime platform](../../../pixelflow-runtime/src/platform/intent.md)
+  owns the drawable, event loop and presentation.
+- Never draw a GPU submission into ordinary CPU memory. A surface target
+  must hold the program lock through binding and use of the queued values.
 
 ## Contract
-`mod.rs` declares `cell_grid` and `packed` (x86-64, aarch64), `color`, `frame`,
-`pixel`, `psychedelic`, `renderer` (own intent), `scene`. `packed`: `PackedManifold`,
-`PackedFrame`. `cell_grid`: `CellGridView` specializes on resize and binds snapshots as `CellGridPackedFrame`. `CellGridPackedManifold` supports uniform metrics.
-`scene`: `Scene`, `compile_packed_for`, `compile_cell_grid_for`, `constant_scene_for`.
+- [Exports](mod.rs) include `Frame`, `Pixel` and core’s `raster`. [Scene contracts](contract.rs)
+  expose `SceneLattice::compile_scene` and `SceneProgram::bind` via `scene`.
+  `compile_scene_with` accepts an explicit reconstruction policy.
+- `compile_packed_for<P>` prepares general CPU rows and an optional tile.
+  Repeated CPU scenes instead prepare the [worker shapes](../../../pixelflow-core/src/lattice/manifold.rs)
+  they submit. Both consult the same [tile cache](../../../pixelflow-codegen/src/jit_cache.rs).
+- [CellGridView](cell_grid.rs)
+  specializes geometry and binds changing [atlas](../fonts/intent.md) and cell
+  snapshots. `CellGridPackedManifold` also supports uniform metrics.
+- [The renderer](renderer/intent.md) delegates to `RenderTarget::render_scene`.
+  `Packed` and `CellGrid` use CPU bands. Surface adapters accept `Metal` or `WebGpu`.
 
 ## Enforced by
-- Types: `Pixel::packed_shifts` is an `Option`, so `compile_packed_for` refuses
-  a format with no packed form; `PackedManifold::compile` asserts the shifts
-  permute the four byte lanes.
-- Tests: `scene.rs` `mismatched_frame_format_is_refused`,
-  `a_pitched_frame_indexes_like_a_dense_one_and_its_padding_is_never_written`;
-  `frame.rs` (a short pitch or short memory refused, a pitched frame is no
-  dense slice); `color.rs` `packed_shifts_agree_with_pixel_from_rgba`; `tests/rendering_contract.rs`;
-  `packed::tests::four_channels_share_one_geometry` (four channels emit under 2x the
-  code of one; named in `.github/workflows/rust.yaml`).
-- desloppify `simd-is-codegens`, `per-frame-allocation`, `no-terminal-logic-in-pixelflow`.
+[Scene tests](scene.rs) reject crossed formats and check padding and parallel
+agreement. [Packing tests](packed.rs) cover exact guards, shared geometry and
+word selection. [Contract tests](../../tests/rendering_contract.rs) and
+[goldens](../../tests/common/intent.md) check consumer-visible output.
 
 ## Behind
-- `packed.rs` imports `pixelflow_ir` (`UniformDecl`, `Bits`,
-  `Kernel`), which D16 reserves to compiler crates; no CI job checks it
-  (the-language-is-kernel D16; exprarena-on-dag Stage D).
-- `color.rs` holds the ANSI palette (`NamedColor`, the 256-colour cube) and
-  `AttrFlags`, terminal vocabulary used by `core-term`, against "no terminal
-  logic in PixelFlow"; `cell_grid.rs` names the terminal as its production
-  caller (D13 moves the grid up).
+As of 2026-12-22 the Metal and WebGPU adapters repeat scene preparation and
+snapshot logic. WebGPU spells out RGBA shifts. The scalar border pack repeats
+channel quantization. ANSI attributes and direct IR imports remain here.
 
 ## Decided in
-`docs/archive/plans/2026-09-06-kernel-with-a-lattice.md` (S2, S3b, S4a),
-`docs/language/2026-09-25-the-language-is-kernel.md` (D13, D16),
-`docs/language/2026-10-15-kernels-evaluate-kernels.md` §2–§3,
-`docs/runtime/2026-12-11-zero-copy-presentation.md` §2–§3 (pitch, memory).
+[Presentation and pitch](../../../docs/runtime/2026-12-11-zero-copy-presentation.md) ·
+[Repeated scenes](../../../docs/MASTER_PLAN.md#automatic-materialization-in-repeated-scenes) ·
+[Language boundaries](../../../docs/language/2026-09-25-the-language-is-kernel.md) ·
+[Module map](../../../docs/MODULES.md)
