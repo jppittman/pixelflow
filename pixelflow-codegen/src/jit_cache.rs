@@ -1,4 +1,4 @@
-//! Global JIT compile cache: identical kernels compile once.
+//! Global JIT compile cache: share identical kernels while resident.
 //!
 //! Skipping codegen entirely avoids recompiling a kernel that was already
 //! compiled. The macro-emitted builders can hit this frequently: every
@@ -45,9 +45,14 @@
 //! Each key has independent lazy slots for source rows, extracted rows and
 //! pixel tiles. A scene can search a frame shape without emitting a row entry
 //! for that shape.
-//! Entries live for the process lifetime.
+//! The least recently used key is evicted at 256 resident keys by default.
+//! Set PF_JIT_CAPACITY at build time to tune this limit. Set PF_JIT_REPORT_EVERY
+//! to a positive lookup interval to print cache snapshots, or poll [stats].
+//! Eviction releases only the cache reference. Live callers keep their code.
 
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::vec::Vec;
 
@@ -56,6 +61,10 @@ use crate::emit::CompiledKernel;
 use crate::error::CompileError;
 use pixelflow_ir::LatticeShape;
 use pixelflow_ir::arena::{BufferDecl, UniformDecl};
+
+// Linked code exists only where native tiers do (`crate::aot`).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) mod linked;
 
 // Only callers of the same entry wait for compilation. A failed attempt
 // returns its error and leaves the slot available for a retry.
@@ -73,11 +82,158 @@ impl<T: Clone> Slot<T> {
 }
 
 struct CpuEntry {
+    code_bytes: AtomicUsize,
     rows: Slot<Arc<CompiledKernel>>,
     extracted: Slot<Arc<CompiledKernel>>,
     pixels: Slot<Option<Arc<PixelTile>>>,
 }
-static CACHE: OnceLock<Mutex<HashMap<CacheKey, Arc<CpuEntry>>>> = OnceLock::new();
+
+impl CpuEntry {
+    fn record(&self, code: &CompiledKernel) {
+        let bytes = code.as_bytes().len();
+        self.code_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
+/// Key lookups include requests for any of the three lazy slots. A hit can
+/// still require compiling a different slot for the same key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CacheStats {
+    /// Maximum number of resident keys.
+    pub capacity: usize,
+    /// Keys currently indexed by the cache.
+    pub resident: usize,
+    /// Lookups that reused a resident key.
+    pub hits: u64,
+    /// Admissions, including re-admissions after eviction.
+    pub misses: usize,
+    /// Keys removed to make space for new keys.
+    pub evictions: usize,
+    /// Allocated canonical key buffers, excluding map and object overhead.
+    pub key_bytes: usize,
+    /// Emitted bytes in resident slots, excluding page padding, external
+    /// handles to evicted code and any host-side copies.
+    pub code_bytes: usize,
+}
+
+struct Resident {
+    last_use: u64,
+    entry: Arc<CpuEntry>,
+}
+
+struct Cache {
+    entries: HashMap<CacheKey, Resident>,
+    /// Code linked into the binary at build time (`crate::aot::link`), by the key it is
+    /// the row entry of. Never evicted: it costs no memory the binary does
+    /// not already hold, and an entry admitted for its key starts with it.
+    linked: HashMap<CacheKey, Arc<CompiledKernel>>,
+    capacity: NonZeroUsize,
+    clock: u64,
+    misses: usize,
+    report_every: Option<NonZeroUsize>,
+}
+
+impl Cache {
+    fn new(capacity: NonZeroUsize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            linked: HashMap::new(),
+            capacity,
+            clock: 0,
+            misses: 0,
+            report_every: None,
+        }
+    }
+
+    fn stats(&self) -> CacheStats {
+        let mut stats = CacheStats {
+            capacity: self.capacity.get(),
+            resident: self.entries.len(),
+            hits: self.clock - self.misses as u64,
+            misses: self.misses,
+            evictions: self.misses - self.entries.len(),
+            ..CacheStats::default()
+        };
+        for (key, resident) in &self.entries {
+            stats.key_bytes +=
+                key.expanded.capacity() + key.as_written.as_ref().map_or(0, Vec::capacity);
+            stats.code_bytes += resident.entry.code_bytes.load(Ordering::Relaxed);
+        }
+        stats
+    }
+
+    fn lookup(&mut self, key: CacheKey) -> (Arc<CpuEntry>, Option<Resident>) {
+        self.clock = self
+            .clock
+            .checked_add(1)
+            .expect("JIT lookup counter exhausted");
+        if let Some(hit) = self.entries.get_mut(&key) {
+            hit.last_use = self.clock;
+            return (Arc::clone(&hit.entry), None);
+        }
+        self.misses = self
+            .misses
+            .checked_add(1)
+            .expect("JIT admission counter exhausted");
+        // Scan only on a full-cache miss. Hits never allocate a recency node
+        // or copy a potentially large canonical key into a second index.
+        let evicted = (self.entries.len() == self.capacity.get()).then(|| {
+            let oldest = self
+                .entries
+                .values()
+                .map(|r| r.last_use)
+                .min()
+                .expect("full JIT cache must have a resident");
+            self.entries
+                .extract_if(|_, r| r.last_use == oldest)
+                .next()
+                .expect("missing least recently used JIT entry")
+                .1
+        });
+        let entry = Arc::new(CpuEntry {
+            code_bytes: AtomicUsize::new(0),
+            rows: Slot(Mutex::new(self.linked.get(&key).cloned())),
+            extracted: Slot(Mutex::new(None)),
+            pixels: Slot(Mutex::new(None)),
+        });
+        let resident = Resident {
+            last_use: self.clock,
+            entry: Arc::clone(&entry),
+        };
+        assert!(
+            self.entries.insert(key, resident).is_none(),
+            "duplicate JIT admission"
+        );
+        (entry, evicted)
+    }
+}
+
+static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+
+fn cache() -> std::sync::MutexGuard<'static, Cache> {
+    CACHE
+        .get_or_init(|| {
+            let capacity = option_env!("PF_JIT_CAPACITY")
+                .unwrap_or("256")
+                .parse()
+                .expect("PF_JIT_CAPACITY must be a positive integer");
+            let mut cache = Cache::new(capacity);
+            cache.report_every = option_env!("PF_JIT_REPORT_EVERY").map(|s| {
+                s.parse()
+                    .expect("PF_JIT_REPORT_EVERY must be a positive integer")
+            });
+            Mutex::new(cache)
+        })
+        .lock()
+        .expect("jit_cache: lock poisoned")
+}
+
+/// Snapshot of cache residency and cumulative activity. Byte totals sample
+/// each entry independently while concurrent compilations may finish.
+#[must_use]
+pub fn stats() -> CacheStats {
+    cache().stats()
+}
 
 /// Inner CPU loop for complete aligned rectangles on the compiled pixel grid.
 /// Buffer slots follow the row program. Tile indices precede caller uniforms.
@@ -183,7 +339,7 @@ pub(crate) fn plan(kernel: &Kernel, shape: LatticeShape) -> Plan {
 /// canonically identical kernels at the same extents.
 ///
 /// The returned `Arc` is the shared handle — two constructions of the same
-/// kernel at the same shape yield pointer-equal manifolds — and the link
+/// kernel at the same shape yield pointer-equal manifolds while resident — and the link
 /// beside it says what this construction's slots bind. A fold whose bound is a
 /// value compiles inside its guard (`Kernel::over_values`), and every count it
 /// is run with shares the one program.
@@ -221,7 +377,9 @@ pub fn compile_extracted(kernel: &Kernel, shape: LatticeShape) -> Result<Linked,
         let mut arena = ExprArena::new();
         let root = arena.splice_term(kernel.linked().term());
         let (arena, root) = arena.relink(root, &buffers, &uniforms);
-        Ok(Arc::new(Cpu.emit(&arena, root, shape)?.code))
+        let code = Cpu.emit(&arena, root, shape)?.code;
+        entry.record(&code);
+        Ok(Arc::new(code))
     })?;
     Ok(Linked {
         kernel: code,
@@ -241,9 +399,9 @@ fn rows(
         uniforms,
     } = link;
     let code = entry.rows.get(|| {
-        Ok(Arc::new(
-            Cpu.compile_rows(kernel, shape, &buffers, &uniforms)?.code,
-        ))
+        let code = Cpu.compile_rows(kernel, shape, &buffers, &uniforms)?.code;
+        entry.record(&code);
+        Ok(Arc::new(code))
     })?;
     Ok(Linked {
         kernel: code,
@@ -258,19 +416,18 @@ fn lookup(kernel: &Kernel, shape: LatticeShape) -> Linked<Arc<CpuEntry>> {
         uniforms,
         key,
     } = plan(kernel, shape);
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let entry = cache
-        .lock()
-        .expect("jit_cache: lock poisoned")
-        .entry(key)
-        .or_insert_with(|| {
-            Arc::new(CpuEntry {
-                rows: Slot(Mutex::new(None)),
-                extracted: Slot(Mutex::new(None)),
-                pixels: Slot(Mutex::new(None)),
-            })
-        })
-        .clone();
+    let mut cache = cache();
+    let (entry, evicted) = cache.lookup(key);
+    let report = cache
+        .report_every
+        .filter(|n| cache.clock.is_multiple_of(n.get() as u64))
+        .map(|_| cache.stats());
+    drop(cache);
+    // Reclaim executable pages and perform I/O outside the global lock.
+    drop(evicted);
+    if let Some(snapshot) = report {
+        eprintln!("PixelFlow JIT {snapshot:?}");
+    }
     Linked {
         kernel: entry,
         buffers,
@@ -317,7 +474,11 @@ fn pixel_tile_for(
 ) -> Result<Option<Arc<PixelTile>>, CompileError> {
     link.kernel.pixels.get(|| {
         extract_tile(kernel, shape)?
-            .map(|tile| tile.emit().map(Arc::new))
+            .map(|tile| {
+                let pixels = tile.emit()?;
+                link.kernel.record(&pixels.code);
+                Ok(Arc::new(pixels))
+            })
             .transpose()
     })
 }
@@ -392,20 +553,48 @@ pub const DEFAULT_BAND_ROWS: u32 = 8;
 /// Applied bodies are keyed structurally. Their expanded key already
 /// contains the slot layout, including sharing across the call boundary.
 /// Explicit bare references retain their content identity.
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct CacheKey {
     expanded: Vec<u8>,
     shape: LatticeShape,
     as_written: Option<Vec<u8>>,
 }
 
-/// Number of distinct kernels interned so far (test/telemetry hook).
+impl CacheKey {
+    /// A digest of the key, the same in every process that builds the same
+    /// kernel at the same shape: what a build records beside code it links,
+    /// so the process that links it can check the code is this kernel's.
+    fn digest(&self) -> u64 {
+        let mut bytes = Vec::with_capacity(
+            self.expanded.len() + self.as_written.as_ref().map_or(0, Vec::len) + 9,
+        );
+        bytes.extend_from_slice(&self.expanded);
+        for extent in self.shape.extent() {
+            bytes.extend_from_slice(&extent.to_le_bytes());
+        }
+        match &self.as_written {
+            Some(written) => {
+                bytes.push(1);
+                bytes.extend_from_slice(written);
+            }
+            None => bytes.push(0),
+        }
+        crate::fnv1a64(&bytes)
+    }
+}
+
+/// The digest of the compile cache's key for `kernel` at `shape`: what
+/// `crate::aot::link` checks linked code against.
+#[must_use]
+pub fn key_digest(kernel: &Kernel, shape: LatticeShape) -> u64 {
+    plan(kernel, shape).key.digest()
+}
+
+/// Cumulative admissions, including recompiled keys. Benchmarks use
+/// deltas to detect churn even after the cache fills. See [stats] for residency.
 #[must_use]
 pub fn entry_count() -> usize {
-    CACHE
-        .get()
-        .map(|c| c.lock().expect("jit_cache: lock poisoned").len())
-        .unwrap_or(0)
+    cache().misses
 }
 
 #[cfg(test)]
@@ -418,6 +607,71 @@ mod tests {
     use pixelflow_ir::kind::OpKind;
 
     const TEST_SHAPE: LatticeShape = LatticeShape::new([64, 64]);
+
+    #[test]
+    fn lru_refreshes_hits_and_releases_only_the_cache_reference() {
+        let mut cache = Cache::new(NonZeroUsize::new(2).unwrap());
+        let field = Kernel::x();
+        let mut get = |width| {
+            let shape = LatticeShape::new([width, 1]);
+            let Plan {
+                buffers,
+                uniforms,
+                key,
+            } = plan(&field, shape);
+            let (kernel, removed) = cache.lookup(key);
+            drop(removed);
+            let linked = rows(
+                Linked {
+                    kernel,
+                    buffers,
+                    uniforms,
+                },
+                &field,
+                shape,
+            )
+            .unwrap();
+            (linked.kernel, cache.stats())
+        };
+        let (hot, first) = get(16);
+        let (cold, full) = get(32);
+        assert!(first.key_bytes > 0 && first.code_bytes > 0);
+        assert!(full.code_bytes > first.code_bytes);
+        let (again, hit) = get(16);
+        assert!(Arc::ptr_eq(&hot, &again));
+        assert_eq!(hit.code_bytes, full.code_bytes);
+        let (third, pressure) = get(48);
+        assert_eq!(
+            (pressure.hits, pressure.misses, pressure.evictions),
+            (1, 3, 1)
+        );
+        assert_eq!(pressure.resident, 2);
+        assert!(Arc::ptr_eq(&hot, &get(16).0));
+        let weak_cold = Arc::downgrade(&cold);
+        let (rebuilt, stats) = get(32);
+        assert!(!Arc::ptr_eq(&cold, &rebuilt));
+        drop(cold);
+        assert!(weak_cold.upgrade().is_none());
+        assert_eq!(Arc::strong_count(&third), 1);
+        assert_eq!(stats.code_bytes, full.code_bytes);
+        assert_eq!(stats.key_bytes, full.key_bytes);
+        assert_eq!((stats.hits, stats.misses, stats.evictions), (2, 4, 2));
+    }
+
+    #[test]
+    fn churn_stays_bounded_while_admissions_keep_counting() {
+        let mut cache = Cache::new(NonZeroUsize::MIN);
+        let field = Kernel::x();
+        for width in 1..=1024 {
+            let key = plan(&field, LatticeShape::new([width, 1])).key;
+            drop(cache.lookup(key));
+            let stats = cache.stats();
+            assert_eq!(stats.resident, 1);
+            assert_eq!(stats.misses, width as usize);
+            assert_eq!(stats.evictions, stats.misses - 1);
+            assert_eq!(stats.code_bytes, 0);
+        }
+    }
 
     #[test]
     fn failed_build_can_retry_and_a_negative_tile_decision_is_cached() {
@@ -547,7 +801,7 @@ mod tests {
     fn a_duplicated_subterm_and_a_shared_one_are_one_entry() {
         let decl = UniformDecl {
             id: UniformIdentity::mint(),
-            default: 0.25,
+            default: Some(0.25),
         };
         let shared = {
             let mut a = ExprArena::new();
@@ -587,7 +841,7 @@ mod tests {
     fn one_argument_read_twice_and_two_arguments_are_two_entries() {
         let decl = |default| UniformDecl {
             id: UniformIdentity::mint(),
-            default,
+            default: Some(default),
         };
         let one_argument = {
             let mut a = ExprArena::new();
@@ -642,7 +896,7 @@ mod tests {
     fn circle_of(declared_first: bool) -> (Kernel, [UniformDecl; 3]) {
         let decl = |default| UniformDecl {
             id: UniformIdentity::mint(),
-            default,
+            default: Some(default),
         };
         let (cx, cy, r) = (decl(0.0), decl(0.0), decl(1.0));
         let mut a = ExprArena::new();
@@ -763,7 +1017,7 @@ mod tests {
     fn a_declared_but_unread_uniform_links() {
         let decl = |default| UniformDecl {
             id: UniformIdentity::mint(),
-            default,
+            default: Some(default),
         };
         let (phase, scale) = (decl(0.0), decl(2.0));
         let mut a = ExprArena::new();

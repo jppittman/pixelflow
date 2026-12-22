@@ -238,6 +238,65 @@ pub fn diffuse(albedo: impl Into<Rgba>, gain: [Kernel; 3]) -> Rgba {
     })
 }
 
+kernel! {
+    const FRAC_1_SQRT_2: f32 = 0.70710678;
+
+    /// Display-space gamma-two irradiance gain `sqrt(1 + L) - 1`, exact `0` at `L = 0`.
+    pub fn lift(light: impl Fn(f32, f32) -> f32) -> f32 {
+        let l = light(X, Y).max(-1.0);
+        l / (1.0 + (1.0 + l).sqrt())
+    }
+
+    /// Unit compact radial falloff `(1 - (X^2 + Y^2))^2` in `[0, 1]` at `(0, 0)`.
+    /// Scale to radius `r` by contramap: `radial_falloff().at(X / r, Y / r)`.
+    pub fn radial_falloff() -> f32 {
+        let t = (1.0 - (X * X + Y * Y)).clamp(0.0, 1.0);
+        t * t
+    }
+
+    /// Compact ground-plane falloff `(1 - (X^2 + Y^2 + h^2))^2` in `[0, 1]` at `(0, 0)`
+    /// for normalized elevation `h = height / radius`. Scale by `.at(X / r, Y / r)`.
+    pub fn floor_falloff(elevation: f32) -> f32 {
+        let t = (1.0 - (X * X + Y * Y + elevation * elevation)).clamp(0.0, 1.0);
+        t * t
+    }
+
+    /// Unit tapering ray in `[0, 1]` along `+X` on `[0, 1]`, half-width `1` at the root.
+    /// Scale to length `len` and half-width `w` by contramap: `unit_ray().at(X / len, Y / w)`.
+    pub fn unit_ray() -> f32 {
+        let along = (1.0 - X).clamp(0.0, 1.0);
+        let across = (1.0 - Y.abs() / along.max(1e-6)).clamp(0.0, 1.0);
+        if X >= 0.0 {
+            along * along * across * across
+        } else {
+            0.0
+        }
+    }
+
+    /// Unit four-point cardinal cross built by mirroring and swapping [`unit_ray`].
+    pub fn cross4(len: f32, width: f32) -> f32 {
+        let il = 1.0 / len.max(1e-6);
+        let iw = 1.0 / width.max(1e-6);
+        unit_ray().at(X.abs() * il, Y * iw).max(unit_ray().at(Y.abs() * il, X * iw))
+    }
+
+    /// Eight-point glint star in `[0, 1]` centered at `(0, 0)`: a soft core of radius
+    /// `size` combined with cardinal and 45-degree contramapped [`cross4`] spikes.
+    pub fn star8(size: f32, spike_len: f32, spike_width: f32) -> f32 {
+        let inv_size = 1.0 / size.max(1e-6);
+        let core = radial_falloff().at(X * inv_size, Y * inv_size);
+        let card = cross4(spike_len, spike_width);
+        let diag = cross4(spike_len * 0.72, spike_width * 0.75)
+            .at((X + Y) * FRAC_1_SQRT_2, (Y - X) * FRAC_1_SQRT_2);
+        let rays = if (spike_len > 0.0) & (spike_width > 0.0) {
+            card.max(diag * 0.8)
+        } else {
+            0.0
+        };
+        core.max(rays)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -310,6 +369,106 @@ mod tests {
         let n = Normal::dome(&Kernel::constant(0.), &Kernel::constant(0.));
         for (z, want) in [(1., 0.), (2., 0.75), (-1., 1.)] {
             check(&n.visibility([0., 0., z].map(Kernel::constant), 1.), want);
+        }
+    }
+
+    #[test]
+    fn lift_matches_gamma_two_irradiance_oracle() {
+        for l in [-2.0_f32, -1.0, -0.5, 0.0, 0.25, 1.0, 3.0, 8.0] {
+            let f = lift(Kernel::constant(l));
+            let got = Lattice::eval_at(&f, 0.0, 0.0);
+            let clamped = l.max(-1.0);
+            let want = (1.0 + clamped).sqrt() - 1.0;
+            if l == 0.0 {
+                assert_eq!(got, 0.0, "lift(0) must be exact zero");
+            } else {
+                assert!((got - want).abs() < 1e-4, "lift({l}) = {got}, want {want}");
+            }
+        }
+    }
+
+    #[test]
+    fn radial_and_floor_falloffs_have_compact_support_and_exact_values() {
+        let rf = radial_falloff().at(
+            Kernel::x().mul(&Kernel::constant(0.1)),
+            Kernel::y().mul(&Kernel::constant(0.1)),
+        );
+        for (x, y, want) in [
+            (0.0, 0.0, 1.0),
+            (6.0, 0.0, (1.0 - 0.36_f32).powi(2)),
+            (6.0, 8.0, 0.0),
+            (12.0, 5.0, 0.0),
+        ] {
+            let got = Lattice::eval_at(&rf, x, y);
+            assert!(
+                (got - want).abs() < 1e-4,
+                "radial_falloff({x}, {y}) = {got}, want {want}"
+            );
+        }
+
+        let ff = floor_falloff(0.6).at(
+            Kernel::x().mul(&Kernel::constant(0.1)),
+            Kernel::y().mul(&Kernel::constant(0.1)),
+        );
+        for (x, y, want) in [
+            (0.0, 0.0, (1.0 - 0.36_f32).powi(2)),
+            (8.0, 0.0, 0.0),
+            (0.0, 8.0, 0.0),
+            (4.0, 4.0, (1.0 - (16.0 + 16.0 + 36.0) / 100.0_f32).powi(2)),
+        ] {
+            let got = Lattice::eval_at(&ff, x, y);
+            assert!(
+                (got - want).abs() < 1e-4,
+                "floor_falloff({x}, {y}) = {got}, want {want}"
+            );
+        }
+
+        // Zero elevation matches radial_falloff identically.
+        let ff0 = floor_falloff(0.0);
+        let rf0 = radial_falloff();
+        for (x, y) in [(0.0, 0.0), (0.3, 0.4), (0.9, 0.2), (1.5, 0.0)] {
+            assert!((Lattice::eval_at(&ff0, x, y) - Lattice::eval_at(&rf0, x, y)).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn unit_ray_and_star8_preserve_symmetry_and_unit_range() {
+        let ray = unit_ray();
+        assert_eq!(Lattice::eval_at(&ray, 0.0, 0.0), 1.0);
+        assert_eq!(Lattice::eval_at(&ray, -0.1, 0.0), 0.0);
+        assert_eq!(Lattice::eval_at(&ray, 1.0, 0.0), 0.0);
+        assert_eq!(Lattice::eval_at(&ray, 0.0, 1.0), 0.0);
+        assert!((Lattice::eval_at(&ray, 0.5, 0.0) - 0.25).abs() < 1e-4);
+
+        let star = star8(4.0, 12.0, 2.0);
+        assert_eq!(Lattice::eval_at(&star, 0.0, 0.0), 1.0);
+        assert!(Lattice::eval_at(&star, 6.0, 0.0) > 0.2);
+        assert!(Lattice::eval_at(&star, 4.0, 4.0) > 0.05);
+        assert_eq!(Lattice::eval_at(&star, 13.0, 0.0), 0.0);
+
+        // Full D4 dihedral symmetry: reflections across X, Y, and the diagonal X = Y.
+        for (x, y) in [(2.5, 1.0), (5.0, 0.5), (3.5, 3.5), (7.0, 2.0), (1.0, 9.0)] {
+            let v0 = Lattice::eval_at(&star, x, y);
+            for (sx, sy) in [(-x, y), (x, -y), (-x, -y), (y, x), (-y, x), (y, -x)] {
+                let v = Lattice::eval_at(&star, sx, sy);
+                assert!(
+                    (v - v0).abs() < 1e-4,
+                    "star8 symmetry mismatch at ({sx}, {sy})={v} vs ({x}, {y})={v0}"
+                );
+            }
+        }
+
+        // Range and finiteness over a non-power-of-two extent.
+        let shifted = star.at(
+            Kernel::x().sub(&Kernel::constant(9.0)),
+            Kernel::y().sub(&Kernel::constant(6.0)),
+        );
+        let table = Lattice::frame(19, 13).bake(&shifted);
+        for &v in table.buffer() {
+            assert!(
+                v.is_finite() && (0.0..=1.0).contains(&v),
+                "star8 out of [0, 1]: {v}"
+            );
         }
     }
 }

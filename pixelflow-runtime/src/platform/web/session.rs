@@ -1,72 +1,22 @@
-//! One outstanding browser request, completed by presentation or a skipped frame.
-use super::{Backend, Scene, WebWorkers};
+//! Browser event-loop session driven by `EngineTroupe::play` / `play_with_audio`.
+use super::WebWorkers;
 use crate::{
-    EngineConfig, EngineEvent, EngineEventData, EngineHandle, EngineTroupe, WindowDescriptor,
+    EngineTroupe,
     audio::{AudioScene, AudioTarget, backend::worklet::Device},
     platform::PlatformDriver,
 };
 use actor_scheduler::{
-    HandlerError, SchedulerFor, WakeHandler, WorkerSpawner,
-    mealy::Transducer,
-    spsc::{SpscReceiver, SpscSender, TryRecvError, spsc_channel},
+    SchedulerFor, WakeHandler, WorkerSpawner,
+    spsc::{SpscReceiver, TryRecvError, spsc_channel},
 };
-use pixelflow_graphics::render::scene::{LinkedProgram, SceneProgram};
-use std::{cell::RefCell, time::Duration};
-
-#[link(wasm_import_module = "display")]
-unsafe extern "C" {
-    safe fn skipped();
-}
-
-#[derive(Debug)]
-struct Request {
-    backend: Backend,
-    preview: Option<Scene>,
-}
-
-struct View<T> {
-    app: T,
-    requests: SpscReceiver<Request>,
-    skipped: SpscSender<()>,
-    last: Option<Scene>,
-    backend: Option<Backend>,
-}
-
-impl<T: Transducer<Input = EngineEvent, Output = Option<Scene>>> Transducer for View<T> {
-    type Input = EngineEvent;
-    type Output = Option<Scene>;
-    fn step(&mut self, event: EngineEvent) -> Result<Self::Output, HandlerError> {
-        if !matches!(
-            event,
-            EngineEvent::Data(EngineEventData::RequestFrame { .. })
-        ) {
-            return self.app.step(event);
-        }
-        let Request { backend, preview } = self
-            .requests
-            .try_recv()
-            .expect("frame without a browser request");
-        if let Some(mut scene) = preview {
-            self.backend = None;
-            scene.backend = backend;
-            return Ok(Some(scene));
-        }
-        let next = self.app.step(event)?;
-        let changed = self.backend.replace(backend) != Some(backend);
-        if let Some(scene) = next {
-            self.last = Some(scene);
-        } else if !changed || self.last.is_none() {
-            // The engine's ordinary ReturnToken wakes the principal after this write.
-            self.skipped
-                .try_send(())
-                .expect("unclaimed frame completion");
-            return Ok(None);
-        }
-        let mut scene = self.last.clone().expect("missing bound scene");
-        scene.backend = backend;
-        Ok(Some(scene))
-    }
-}
+use std::{
+    cell::RefCell,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 enum Audio {
     Inactive,
@@ -91,147 +41,58 @@ impl Audio {
 struct Session {
     inbox: SchedulerFor<PlatformDriver>,
     driver: PlatformDriver,
-    app: EngineHandle,
     audio: Audio,
-    requests: SpscSender<Request>,
-    skipped: SpscReceiver<()>,
-    previews: Vec<Scene>,
+    tab_navigation: Arc<AtomicBool>,
 }
+
 thread_local! {
-    static SESSION: RefCell<Option<Session>> = const {RefCell::new(None)};
+    static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
 }
 
 fn session<R>(f: impl FnOnce(&mut Session) -> R) -> R {
     SESSION.with_borrow_mut(|slot| f(slot.as_mut().expect("browser session not started")))
 }
 
-/// Access the registered application on the browser principal after launch.
-/// Use its management lane for window requests outside a driver callback.
-pub fn with_engine<R>(f: impl FnOnce(&EngineHandle) -> R) -> R {
-    session(|state| f(&state.app))
-}
-
-/// Static output of the host compiler shared by both browser renderers.
-pub struct Bundle<const N: usize> {
-    pub size: [u32; 2],
-    pub image: &'static [u8],
-    pub slots: [usize; N],
-    pub defaults: &'static [f32],
-}
-
-impl<const N: usize> Bundle<N> {
-    /// Bind the compiled lattice at its declared extent.
-    #[must_use]
-    pub fn program(&self, extent: [u32; 2]) -> LinkedProgram<N> {
-        assert_eq!(
-            extent, self.size,
-            "browser scene compiled for a different extent"
+pub(crate) fn start_session(engine: EngineTroupe, audio: AudioScene) {
+    let (inbox, driver) = engine.inner.launch(WebWorkers);
+    SESSION.with_borrow_mut(|slot| {
+        assert!(
+            slot.replace(Session {
+                inbox,
+                tab_navigation: engine.tab_navigation,
+                driver,
+                audio: if audio.has_sources() {
+                    Audio::Configured(audio)
+                } else {
+                    Audio::Inactive
+                },
+            })
+            .is_none(),
+            "duplicate browser session"
         );
-        LinkedProgram::new(self.slots, self.defaults)
-    }
-
-    /// Start a fixed-size application. Optional preview inputs use the same binder.
-    pub fn launch<T>(
-        &self,
-        title: &str,
-        app: T,
-        audio: AudioScene,
-        inputs: impl IntoIterator<Item = [f32; N]>,
-    ) where
-        T: Transducer<Input = EngineEvent, Output = Option<Scene>> + Send + 'static,
-    {
-        let [width, height] = self.size;
-
-        let mut program = self.program(self.size);
-        let previews = inputs
-            .into_iter()
-            .map(|values| program.bind(values))
-            .collect();
-        let mut config = EngineConfig::default();
-        config.window.width = width;
-        config.window.height = height;
-        config.window.title = title.into();
-        config.performance.render_threads = 8.min(height as usize);
-        let window = WindowDescriptor {
-            width,
-            height,
-            title: config.window.title.clone(),
-            resizable: false,
-            ..Default::default()
-        };
-        // RAF already paces the single outstanding request.
-        config.performance.target_fps = 1000;
-        super::link(
-            [width, height],
-            self.image,
-            self.defaults.len(),
-            config.performance.render_threads,
-        );
-        let mut troupe = EngineTroupe::with_config(config).expect("web engine");
-        let (requests, rx) = spsc_channel(1);
-        let (tx, skipped) = spsc_channel(1);
-        let view = View {
-            app,
-            requests: rx,
-            skipped: tx,
-            last: None,
-            backend: None,
-        };
-        let handle = troupe
-            .engine_handle()
-            .register_transducer(view, window)
-            .expect("register web application");
-        let (inbox, driver) = troupe.launch(WebWorkers);
-        SESSION.with_borrow_mut(|slot| {
-            assert!(
-                slot.replace(Session {
-                    inbox,
-                    driver,
-                    app: handle,
-                    audio: if audio.has_sources() {
-                        Audio::Configured(audio)
-                    } else {
-                        Audio::Inactive
-                    },
-                    requests,
-                    skipped,
-                    previews
-                })
-                .is_none(),
-                "duplicate session"
-            )
-        });
-    }
+    });
 }
+
+#[unsafe(no_mangle)]
+extern "C" fn wants_tab() -> bool {
+    session(|s| s.tab_navigation.load(Ordering::Acquire))
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn dispatch() -> bool {
     session(|s| {
         let running = super::dispatch(&mut s.inbox, &mut s.driver);
         s.audio.publish();
-        match s.skipped.try_recv() {
-            Ok(()) => skipped(),
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => assert!(!running, "application disconnected"),
-        }
         running
     })
 }
+
 #[unsafe(no_mangle)]
-extern "C" fn key(ascii: u8) {
-    super::key(char::from(ascii));
-}
-#[unsafe(no_mangle)]
-extern "C" fn refresh(gpu: bool, preview: usize, period_ms: f64) {
-    let backend = if gpu { Backend::WebGpu } else { Backend::Simd };
-    session(|s| {
-        let preview = preview.checked_sub(1).map(|i| s.previews[i].clone());
-        s.requests
-            .try_send(Request { backend, preview })
-            .expect("browser request queue unavailable");
-    });
+extern "C" fn refresh(period_ms: f64) {
     super::refresh(Duration::from_secs_f64(period_ms / 1000.));
     assert!(dispatch(), "driver stopped during refresh");
 }
+
 #[unsafe(no_mangle)]
 extern "C" fn has_audio() -> bool {
     session(|s| matches!(s.audio, Audio::Configured(_)))

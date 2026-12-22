@@ -77,6 +77,7 @@ use super::manifold::{Manifold, PlaneRegion, UniformBlock, UnknownUniform};
 use super::union::IndexRange;
 
 use crate::DiscreteParam;
+use pixelflow_ir::arena::Parameter;
 use pixelflow_ir::{Kernel, Uniform};
 
 /// `f32`s per cell in the cell-data buffer.
@@ -383,19 +384,51 @@ pub struct CellGridSlots<T = Uniform> {
 }
 
 impl CellGridSlots {
-    /// The defaults are the identity metric — one-point cells, one texel per
-    /// point, no display scale — so a program collapsed without a block is
-    /// well defined and visibly not the caller's grid. Nothing production
-    /// reads them: [`CellGridProgram::frame`] takes a block, and
-    /// `PackedManifold::frame` refuses a program that has arguments.
+    /// Open: no metric is a grid's until [`CellGridSlots::write`] says so, and
+    /// a program collapsed before that refuses rather than draw one-point
+    /// cells.
     fn mint() -> Self {
+        static METRICS: [Parameter; 6] = [
+            Parameter {
+                of: "cell_grid",
+                name: "scale",
+                range: None,
+            },
+            Parameter {
+                of: "cell_grid",
+                name: "cell_w",
+                range: None,
+            },
+            Parameter {
+                of: "cell_grid",
+                name: "cell_h",
+                range: None,
+            },
+            Parameter {
+                of: "cell_grid",
+                name: "density",
+                range: None,
+            },
+            Parameter {
+                of: "cell_grid",
+                name: "tile_w",
+                range: None,
+            },
+            Parameter {
+                of: "cell_grid",
+                name: "tile_h",
+                range: None,
+            },
+        ];
+        let [scale, cell_w, cell_h, density, tile_w, tile_h] =
+            METRICS.each_ref().map(Uniform::open);
         Self {
-            scale: Uniform::new(1.0),
-            cell_w: Uniform::new(1.0),
-            cell_h: Uniform::new(1.0),
-            density: Uniform::new(1.0),
-            tile_w: Uniform::new(1.),
-            tile_h: Uniform::new(1.),
+            scale,
+            cell_w,
+            cell_h,
+            density,
+            tile_w,
+            tile_h,
         }
     }
 
@@ -668,9 +701,8 @@ impl CellGridProgram {
     /// `Arc`s so a frame in flight keeps its data alive while the caller
     /// prepares the next one.
     ///
-    /// `params` is required rather than defaulted: a frame drawn at the
-    /// slots' defaults would be a one-point-cell grid, which is a picture,
-    /// and a plausible-looking wrong picture is the worst failure there is.
+    /// `params` holds the metrics, which have no value of their own: there is
+    /// no plausible grid to draw without them.
     ///
     /// # Panics
     ///
@@ -796,6 +828,14 @@ mod tests {
             }
         }
         atlas
+    }
+
+    #[test]
+    #[should_panic(expected = "no value was given for `cell_grid.")]
+    fn a_grid_without_its_metrics_is_refused() {
+        let channels = TINY_SHAPE.channel_kernels().channels;
+        let program = Manifold::compile(&channels[0], [TINY_SHAPE.frame_w, TINY_SHAPE.frame_h]);
+        let _bound = program.with_uniforms(&program.block());
     }
 
     /// A 2x1 grid over a 2-tile atlas: tile A solid coverage 1, tile B a

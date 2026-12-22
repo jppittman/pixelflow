@@ -69,7 +69,7 @@ use proc_macro::TokenStream;
 ///
 /// # The items form
 ///
-/// A block of records, `const` items and `fn` items
+/// A block of number types, records, `const` items and `fn` items
 /// (docs/language/2026-09-25-the-language-is-kernel.md §1.2):
 ///
 /// - A `pub fn name(params) -> f32 { body }` is an **entry**: the macro
@@ -95,8 +95,15 @@ use proc_macro::TokenStream;
 ///   DAG. `X` and `Y` appear only in entries — a helper takes its
 ///   coordinates as arguments, so that applying it to a shifted coordinate
 ///   warps it.
-/// - A `struct R { a: f32, b: f32 }` is a **record** (§1.3): named `f32`
-///   fields, emitted as a host `#[repr(C)]` struct of the same name and
+/// - A `struct Pulse(f32 in 1.0..=2.0);` or `struct Height(f32);` is a
+///   **number type** (§1.3): an `f32` that is not every other one. It reads
+///   as an `f32` anywhere; one is made from an `f32` in a body by
+///   `Pulse::clamp(e)` or, without a range, `Height(e)`. On the host it is a
+///   struct that is always in range: `Pulse::of(1.5)` panics on a value that
+///   is not, `Pulse::try_from(v)` is an error, and `Pulse::clamp(v)` takes
+///   the nearest.
+/// - A `struct R { a: f32, b: f32 }` is a **record** (§1.3): named fields,
+///   each an `f32` or a number type, emitted as a host `#[repr(C)]` struct of the same name and
 ///   visibility, its attributes kept. A body can construct `R { a: x, b: y }`,
 ///   pass it to a helper, or return it from a helper. `.at` moves every
 ///   field together. `if` and `.select` choose between two records of the
@@ -278,7 +285,7 @@ use proc_macro::TokenStream;
 ///
 /// Every value a program reads is bound at its use (§1.4):
 ///
-/// - **Uniform**: every scalar and count parameter. An `f32` or `usize`
+/// - **Uniform**: every scalar and count parameter. An `f32`, a number type or `usize`
 ///   count is one uniform and a record is one per field; the kernel an entry
 ///   returns declares them in that order,
 ///   each with the call's value as its default, and baking it draws the
@@ -288,9 +295,11 @@ use proc_macro::TokenStream;
 ///   its parameters as fields, written into a block the program made with
 ///   `write_into`, which allocates nothing once the block is the caller's
 ///   alone. A kernel the entry's is composed into still rebinds from it, its
-///   declarations the entry's in order beside argument-free kernels; beside
-///   other arguments the count differs, and `write_into` refuses. A
-///   constant is a `const` item.
+///   declarations the entry's in order beside argument-free kernels. Each
+///   declaration knows which parameter it is, so `write_into` refuses any
+///   other kernel's program, whatever its count. A NaN or an infinity is
+///   refused by name, at the call and at `write_into`. A constant is a `const`
+///   item.
 /// - **Kernel-typed**: an argument the host passes when it calls the entry.
 ///   The composed program declares the entry's own uniforms first, in
 ///   declaration order, then each argument's, in parameter order and that
@@ -325,7 +334,7 @@ use proc_macro::TokenStream;
 /// let mut block = program.block();
 /// RingsArgs { count: 4, b, fg: 0.5, bg: 0.25 }.write_into(&mut block)?;
 /// let again = lattice.collapse(&program.with_uniforms(&block));
-/// # Ok::<(), pixelflow_core::ArityMismatch>(())
+/// # Ok::<(), pixelflow_core::WrongArguments>(())
 /// ```
 ///
 /// # Pipeline

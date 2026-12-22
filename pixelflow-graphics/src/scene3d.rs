@@ -54,7 +54,108 @@
 //! choice, which is the distinction the tree exists to keep.
 
 pub use crate::colors::Rgba;
+use crate::coord::Map;
+use crate::unit::Unit;
 use pixelflow_core::Kernel;
+
+#[allow(clippy::too_many_arguments)]
+mod fields {
+    use pixelflow_compiler::kernel;
+
+    kernel! {
+        /// A 2-D pinhole projection `(dx / dz, dy / dz)` onto `z = 1`.
+        pub struct Pin2 {
+            pub u: f32,
+            pub v: f32,
+        }
+
+        /// A 3-D vector `(x, y, z)` returned by analytic ray/normal kernels.
+        pub struct Vec3 {
+            pub x: f32,
+            pub y: f32,
+            pub z: f32,
+        }
+
+        /// Project ray `(dx, dy, dz)` onto the canonical `z = 1` plane,
+        /// guarding `dz` away from zero while preserving its sign.
+        pub fn pinhole_proj(
+            dx: impl Fn(f32, f32) -> f32,
+            dy: impl Fn(f32, f32) -> f32,
+            dz: impl Fn(f32, f32) -> f32,
+        ) -> Pin2 {
+            let z = dz(X, Y);
+            let safe_z = if z >= 0.0 { z.max(1e-6) } else { z.min(-1e-6) };
+            Pin2 {
+                u: dx(X, Y) / safe_z,
+                v: dy(X, Y) / safe_z,
+            }
+        }
+
+        /// Snell's law refraction with total-internal-reflection fallback to
+        /// Householder reflection so the output is always a finite unit ray.
+        pub fn refract_ray(
+            dx: impl Fn(f32, f32) -> f32,
+            dy: impl Fn(f32, f32) -> f32,
+            dz: impl Fn(f32, f32) -> f32,
+            nx: impl Fn(f32, f32) -> f32,
+            ny: impl Fn(f32, f32) -> f32,
+            nz: impl Fn(f32, f32) -> f32,
+            eta: impl Fn(f32, f32) -> f32,
+        ) -> Vec3 {
+            let rx = dx(X, Y);
+            let ry = dy(X, Y);
+            let rz = dz(X, Y);
+            let ux = nx(X, Y);
+            let uy = ny(X, Y);
+            let uz = nz(X, Y);
+            let e = eta(X, Y);
+
+            let d_dot_n = rx * ux + ry * uy + rz * uz;
+            let k = 1.0 - e * e * (1.0 - d_dot_n * d_dot_n);
+            let tir = k < 0.0;
+
+            let cos_t = k.max(0.0).sqrt();
+            let oriented = if d_dot_n <= 0.0 { cos_t } else { -cos_t };
+            let refract_n = e * d_dot_n + oriented;
+            let reflect_n = 2.0 * d_dot_n;
+
+            Vec3 {
+                x: if tir { rx - reflect_n * ux } else { e * rx - refract_n * ux },
+                y: if tir { ry - reflect_n * uy } else { e * ry - refract_n * uy },
+                z: if tir { rz - reflect_n * uz } else { e * rz - refract_n * uz },
+            }
+        }
+
+        /// Physical perturbed unit normal `normalize(-∂h/∂x_world, 1, -∂h/∂z_world)`
+        /// via the exact 2×2 inverse Jacobian from screen `(X, Y)` to floor `(fx, fz)`.
+        pub fn height_normal_vec3(
+            hx: impl Fn(f32, f32) -> f32,
+            hy: impl Fn(f32, f32) -> f32,
+            dfx_dx: impl Fn(f32, f32) -> f32,
+            dfx_dy: impl Fn(f32, f32) -> f32,
+            dfz_dx: impl Fn(f32, f32) -> f32,
+            dfz_dy: impl Fn(f32, f32) -> f32,
+        ) -> Vec3 {
+            let dhx = hx(X, Y);
+            let dhy = hy(X, Y);
+            let a = dfx_dx(X, Y);
+            let b = dfz_dx(X, Y);
+            let c = dfx_dy(X, Y);
+            let d = dfz_dy(X, Y);
+            let det = a * d - b * c;
+            let active = (det.abs() > 1e-12) & ((dhx != 0.0) | (dhy != 0.0));
+            let safe_det = if active { det } else { 1.0 };
+            let dh_dx = (d * dhx - b * dhy) / safe_det;
+            let dh_dz = (a * dhy - c * dhx) / safe_det;
+            let len = (dh_dx * dh_dx + 1.0 + dh_dz * dh_dz).sqrt();
+            Vec3 {
+                x: if active { -dh_dx / len } else { 0.0 },
+                y: if active { 1.0 / len } else { 1.0 },
+                z: if active { -dh_dz / len } else { 0.0 },
+            }
+        }
+    }
+}
 
 /// Past this the intersection is numerically meaningless (a ray parallel to
 /// the plane gives `t = ±inf`), so it counts as a miss — the jet tier's
@@ -138,6 +239,62 @@ impl Ray {
         Self {
             dir: core::array::from_fn(|i| self.dir[i].sub(&scaled[i])),
         }
+    }
+
+    /// Snell's law refraction for relative index `eta = n₁ / n₂` about a unit
+    /// normal. Where total internal reflection occurs (`k = 1 − η²(1 − cos²θ) < 0`),
+    /// selects [`Self::reflected`] so the result is always a finite unit ray.
+    #[must_use]
+    pub fn refracted(&self, normal: &[Kernel; 3], eta: impl Into<Kernel>) -> Self {
+        let v = fields::refract_ray(
+            self.dir[0].clone(),
+            self.dir[1].clone(),
+            self.dir[2].clone(),
+            normal[0].clone(),
+            normal[1].clone(),
+            normal[2].clone(),
+            eta.into(),
+        );
+        Self {
+            dir: [
+                v.project(fields::Vec3::X),
+                v.project(fields::Vec3::Y),
+                v.project(fields::Vec3::Z),
+            ],
+        }
+    }
+
+    /// Project this ray onto the canonical `z = 1` pinhole image plane
+    /// `(dx / dz, dy / dz)`, guarding `dz` away from zero.
+    #[must_use]
+    pub fn pinhole(&self) -> Map {
+        let p = fields::pinhole_proj(
+            self.dir[0].clone(),
+            self.dir[1].clone(),
+            self.dir[2].clone(),
+        );
+        Map::new(p.project(fields::Pin2::U), p.project(fields::Pin2::V))
+    }
+
+    /// Exact inverse of [`Ray::through_screen`]: projects this ray back into
+    /// `width × height` pixel coordinates (`sx = w/2 + (h/2)(dx/dz)`,
+    /// `sy = h/2 − (h/2)(dy/dz)`).
+    ///
+    /// # Panics
+    /// Panics if `width` or `height` is not finite and positive.
+    #[must_use]
+    pub fn pinhole_to_screen(&self, width: f32, height: f32) -> Map {
+        assert!(
+            width.is_finite() && width > 0.0 && height.is_finite() && height > 0.0,
+            "Ray::pinhole_to_screen expects finite positive dimensions, got ({width}, {height})"
+        );
+        let p = self.pinhole();
+        let half_w = k(width * 0.5);
+        let half_h = k(height * 0.5);
+        Map::new(
+            half_w.add(&p.u().mul(&half_h)),
+            half_h.sub(&p.v().mul(&half_h)),
+        )
     }
 }
 
@@ -262,32 +419,95 @@ impl Sphere {
     }
 }
 
-/// A horizontal plane at `y = height`.
+#[derive(Clone, Copy)]
+enum PlaneAxis {
+    /// Horizontal plane `y = offset`, outward normal `(0, 1, 0)`.
+    Height,
+    /// Front-facing plane `z = offset`, outward normal `(0, 0, -1)`.
+    Depth,
+}
+
+/// An axis-aligned analytic plane: horizontal `y = height` ([`Plane::at_height`])
+/// or front-facing `z = depth` ([`Plane::at_depth`]).
 pub struct Plane {
-    height: Kernel,
+    axis: PlaneAxis,
+    offset: Kernel,
 }
 
 impl Plane {
-    /// The plane `y = height`.
+    /// The horizontal plane `y = height` with outward normal `(0, 1, 0)`.
     #[must_use]
     pub fn at_height(height: Kernel) -> Self {
-        Self { height }
+        Self {
+            axis: PlaneAxis::Height,
+            offset: height,
+        }
     }
 
-    /// Where `ray` crosses this plane: `t = height / D.y`.
+    /// The front-facing plane `z = z` with outward normal `(0, 0, -1)`.
+    #[must_use]
+    pub fn at_depth(z: Kernel) -> Self {
+        Self {
+            axis: PlaneAxis::Depth,
+            offset: z,
+        }
+    }
+
+    /// Where `ray` crosses this plane (`t = height / D.y` or `t = depth / D.z`).
     ///
     /// A ray parallel to the plane gives `±inf`, which the finite-`t` half of
     /// the mask rejects; one pointing away gives a negative `t`.
     #[must_use]
     pub fn hit(&self, ray: &Ray) -> Hit {
         let d = ray.direction();
-        let t = self.height.div(&d[1]);
+        let (denom, normal) = match self.axis {
+            PlaneAxis::Height => (&d[1], [k(0.0), k(1.0), k(0.0)]),
+            PlaneAxis::Depth => (&d[2], [k(0.0), k(0.0), k(-1.0)]),
+        };
+        let t = self.offset.div(denom);
         Hit {
             mask: t.gt(&k(0.0)).and(&t.lt(&k(MAX_T))),
             point: scale(d, &t),
-            normal: [k(0.0), k(1.0), k(0.0)],
+            normal,
         }
     }
+}
+
+/// Schlick Fresnel reflectance `f0 + (1 − f0)(1 − max(−D·N, 0))⁵` as a closed [`Unit`].
+///
+/// # Panics
+/// Panics if `f0` is not finite or outside `[0, 1]`.
+#[must_use]
+pub fn fresnel(f0: f32, ray: &Ray, normal: &[Kernel; 3]) -> Unit {
+    assert!(
+        f0.is_finite() && (0.0..=1.0).contains(&f0),
+        "fresnel expects finite f0 in [0, 1], got {f0}"
+    );
+    let cos_theta = Unit::clamp(dot(ray.direction(), normal).neg());
+    let one_minus = cos_theta.invert();
+    let om2 = one_minus.mul(&one_minus);
+    let om5 = om2.mul(&om2).mul(&one_minus);
+    Unit::one().mix(&om5, &Unit::constant(f0))
+}
+
+/// Physical perturbed unit normal `normalize(−∂h/∂x_world, 1, −∂h/∂z_world)`
+/// for a scalar heightfield `height` sampled on a horizontal [`Plane::at_height`]
+/// [`Hit`].
+///
+/// Uses the exact 2×2 inverse Jacobian from screen coordinates `(X, Y)` to the
+/// floor plane `(hit.point()[0], hit.point()[2])` via symbolic derivatives. When
+/// `height` is constant, `∂h/∂x = ∂h/∂z = 0` and this returns exact `[0, 1, 0]`.
+#[must_use]
+pub fn height_normal(height: &Kernel, hit: &Hit) -> [Kernel; 3] {
+    let fx = &hit.point()[0];
+    let fz = &hit.point()[2];
+    let v =
+        fields::height_normal_vec3(height.dx(), height.dy(), fx.dx(), fx.dy(), fz.dx(), fz.dy());
+    [
+        v.project(fields::Vec3::X),
+        v.project(fields::Vec3::Y),
+        v.project(fields::Vec3::Z),
+    ]
 }
 
 /// The sky: a blue gradient in the ray's elevation. A background, so it has no
@@ -549,5 +769,179 @@ mod tests {
             far > near,
             "a distant floor pixel covers more, got {far} against {near}"
         );
+    }
+
+    #[test]
+    fn pinhole_to_screen_inverts_through_screen_on_non_power_of_two_grid() {
+        let (w, h) = (19usize, 11usize);
+        let ray = Ray::through_screen(w as f32, h as f32);
+        let back = ray.pinhole_to_screen(w as f32, h as f32);
+        let xs = bake(back.u(), w, h);
+        let ys = bake(back.v(), w, h);
+        for row in 0..h {
+            for col in 0..w {
+                let idx = row * w + col;
+                assert!(
+                    (xs[idx] - col as f32).abs() < 5e-3,
+                    "u({col},{row}) = {}, want {col}",
+                    xs[idx]
+                );
+                assert!(
+                    (ys[idx] - row as f32).abs() < 5e-3,
+                    "v({col},{row}) = {}, want {row}",
+                    ys[idx]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn refracted_ray_matches_snell_oracle_and_handles_tir() {
+        // Normal pointing up along +Y; ray coming down at angle theta_i from -Y.
+        let n = [k(0.0), k(1.0), k(0.0)];
+
+        // eta == 1.0 returns the ray identically.
+        let ray = Ray::towards([k(0.6), k(-0.8), k(0.0)]);
+        let unchanged = ray.refracted(&n, 1.0);
+        for i in 0..3 {
+            let a = Lattice::eval_at(&ray.direction()[i], 0.0, 0.0);
+            let b = Lattice::eval_at(&unchanged.direction()[i], 0.0, 0.0);
+            assert!((a - b).abs() < 1e-5, "eta=1 component {i}: {b} vs {a}");
+        }
+
+        // Air -> water (eta = 1 / 1.333) matches scalar f64 Snell's law oracle.
+        let eta = 1.0_f64 / 1.333_f64;
+        let dx = 0.6_f64;
+        let dy = -0.8_f64;
+        let d_dot_n = dy; // N = (0, 1, 0)
+        let k_val = 1.0 - eta * eta * (1.0 - d_dot_n * d_dot_n);
+        let want_x = (eta * dx) as f32;
+        let want_y = (eta * dy - (eta * d_dot_n + k_val.sqrt())) as f32;
+        let refr = ray.refracted(&n, eta as f32);
+        let got_x = Lattice::eval_at(&refr.direction()[0], 0.0, 0.0);
+        let got_y = Lattice::eval_at(&refr.direction()[1], 0.0, 0.0);
+        let got_z = Lattice::eval_at(&refr.direction()[2], 0.0, 0.0);
+        assert!((got_x - want_x).abs() < 2e-3, "Tx = {got_x}, want {want_x}");
+        assert!((got_y - want_y).abs() < 2e-3, "Ty = {got_y}, want {want_y}");
+        assert!(got_z.abs() < 1e-4, "Tz = {got_z}");
+        assert!((got_x * got_x + got_y * got_y + got_z * got_z - 1.0).abs() < 1e-3);
+
+        // Total internal reflection (glass -> air, eta = 1.5, sin θ_i = 0.9 -> eta*sin = 1.35 > 1).
+        let grazing = Ray::towards([k(0.9), k(-(1.0_f32 - 0.81).sqrt()), k(0.0)]);
+        let tir = grazing.refracted(&n, 1.5);
+        let refl = grazing.reflected(&n);
+        let mut len_sq = 0.0_f32;
+        for i in 0..3 {
+            let t = Lattice::eval_at(&tir.direction()[i], 0.0, 0.0);
+            let r = Lattice::eval_at(&refl.direction()[i], 0.0, 0.0);
+            assert!((t - r).abs() < 2e-3, "TIR component {i}: {t} vs refl {r}");
+            len_sq += t * t;
+        }
+        assert!((len_sq - 1.0).abs() < 1e-3, "TIR ray |R|² = {len_sq}");
+    }
+
+    #[test]
+    fn fresnel_matches_schlick_oracle_from_normal_to_grazing() {
+        let n = [k(0.0), k(1.0), k(0.0)];
+        let f0 = 0.04_f64;
+
+        // Normal incidence: D = (0, -1, 0) -> exactly f0.
+        let normal_ray = Ray::towards([k(0.0), k(-1.0), k(0.0)]);
+        let r_normal = Lattice::eval_at(fresnel(f0 as f32, &normal_ray, &n).kernel(), 0.0, 0.0);
+        assert!(
+            (r_normal - f0 as f32).abs() < 1e-6,
+            "normal fresnel = {r_normal}, want {f0}"
+        );
+
+        // Grazing incidence: D = (1, 0, 0) -> exactly 1.0.
+        let grazing_ray = Ray::towards([k(1.0), k(0.0), k(0.0)]);
+        let r_grazing = Lattice::eval_at(fresnel(f0 as f32, &grazing_ray, &n).kernel(), 0.0, 0.0);
+        assert!(
+            (r_grazing - 1.0).abs() < 1e-6,
+            "grazing fresnel = {r_grazing}, want 1.0"
+        );
+
+        // Intermediate angles match f64 Schlick oracle.
+        for cos_i in [0.1_f64, 0.25, 0.5, 0.8] {
+            let sin_i = (1.0 - cos_i * cos_i).sqrt();
+            let ray = Ray::towards([k(sin_i as f32), k(-cos_i as f32), k(0.0)]);
+            let got = Lattice::eval_at(fresnel(f0 as f32, &ray, &n).kernel(), 0.0, 0.0);
+            let want = (f0 + (1.0 - f0) * (1.0 - cos_i).powi(5)) as f32;
+            assert!(
+                (got - want).abs() < 2e-3,
+                "fresnel(cos={cos_i}) = {got}, want {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn plane_at_depth_matches_z_over_dz_oracle() {
+        let ray = Ray::through_screen(19.0, 11.0);
+        let depth = 5.0_f32;
+        let hit = Plane::at_depth(k(depth)).hit(&ray);
+
+        let mask = bake(&hit.mask().select(k(1.0), k(0.0)), 19, 11);
+        let px = bake(&hit.point()[0], 19, 11);
+        let py = bake(&hit.point()[1], 19, 11);
+        let pz = bake(&hit.point()[2], 19, 11);
+        let dx = bake(&ray.direction()[0], 19, 11);
+        let dy = bake(&ray.direction()[1], 19, 11);
+        let dz = bake(&ray.direction()[2], 19, 11);
+
+        for i in 0..mask.len() {
+            assert_eq!(mask[i], 1.0, "forward screen ray should hit z={depth}");
+            let t = depth / dz[i];
+            assert!((px[i] - dx[i] * t).abs() < 1e-2);
+            assert!((py[i] - dy[i] * t).abs() < 1e-2);
+            assert!((pz[i] - depth).abs() < 1e-2);
+        }
+        assert_eq!(Lattice::eval_at(&hit.normal()[0], 0.0, 0.0), 0.0);
+        assert_eq!(Lattice::eval_at(&hit.normal()[1], 0.0, 0.0), 0.0);
+        assert_eq!(Lattice::eval_at(&hit.normal()[2], 0.0, 0.0), -1.0);
+
+        // Plane behind observer (z = -5) is a miss for forward screen rays.
+        let behind = Plane::at_depth(k(-5.0)).hit(&ray);
+        assert_eq!(
+            Lattice::eval_at(&behind.mask().select(k(1.0), k(0.0)), 9.0, 5.0),
+            0.0
+        );
+    }
+
+    #[test]
+    fn height_normal_returns_up_for_constant_and_exact_tilted_normal() {
+        let ray = Ray::through_screen(64.0, 64.0);
+        let floor = Plane::at_height(k(-1.0)).hit(&ray);
+
+        // Constant height -> exact [0, 1, 0] on floor pixels (row 48 is well below horizon y=32).
+        let flat = height_normal(&k(3.5), &floor);
+        let nx = Lattice::eval_at(&flat[0], 20.0, 48.0);
+        let ny = Lattice::eval_at(&flat[1], 20.0, 48.0);
+        let nz = Lattice::eval_at(&flat[2], 20.0, 48.0);
+        assert_eq!([nx, ny, nz], [0.0, 1.0, 0.0]);
+
+        // Tilted plane height h = a * fx + b * fz -> exact normalize(-a, 1, -b).
+        let (a, b) = (0.35_f32, -0.6_f32);
+        let tilted_h = floor.point()[0]
+            .mul(&k(a))
+            .add(&floor.point()[2].mul(&k(b)));
+        let n = height_normal(&tilted_h, &floor);
+        let inv_len = 1.0 / (a * a + 1.0 + b * b).sqrt();
+        let want = [-a * inv_len, inv_len, -b * inv_len];
+
+        for (px, py) in [(16.0_f32, 44.0), (32.0, 56.0), (50.0, 40.0)] {
+            let got = [
+                Lattice::eval_at(&n[0], px, py),
+                Lattice::eval_at(&n[1], px, py),
+                Lattice::eval_at(&n[2], px, py),
+            ];
+            for c in 0..3 {
+                assert!(
+                    (got[c] - want[c]).abs() < 2e-3,
+                    "height_normal[{c}] at ({px},{py}) = {}, want {}",
+                    got[c],
+                    want[c]
+                );
+            }
+        }
     }
 }
