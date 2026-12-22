@@ -199,6 +199,8 @@ here is decided. What is known:
   algebras. It follows the primitives and uses the matrix cost model.
 - Optional CPU features such as GFNI and VNNI, and what they do to the rule that linked
   code equals the JIT's bytes.
+- A 256-entry lookup, with its table as an operand, beside the 16-entry one. With VBMI it
+  costs about as much as two nibble lookups and holds any function of a byte.
 - ARM timings. JP will measure those.
 - Reading a stored matrix quickly. Table reads are gathers today, which hides most of the
   gain for a stored matrix. A contiguous load is separate work and helps `f32` too.

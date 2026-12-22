@@ -41,13 +41,34 @@ all 256 inverses, all 65,536 byte pairs, and extreme patterns for the dot produc
 | Constant gain | 0.252 | 0.108 |
 | Product of two varying colours, `round(a·b/255)` | 0.435 | 0.157 |
 
-An arbitrary 256-entry table costs 0.273 with `VPERMI2W` and 0.512 with gathers. Two
-nibble lookups cost 0.104 and one GFNI instruction 0.089, against 0.087 for a plain copy.
-At a million pixels memory dominates, and those last three are indistinguishable.
+## A function of one byte, applied to every pixel
+
+Replacing each byte `x` by `f(x)`, as a tone curve or a multiply by a known coefficient
+does. AVX-512, ns per pixel, medians of one run. "RGB" keeps alpha, so it computes four
+bytes and discards one. "All four" is the bare operation.
+
+| Method | Which `f` | RGB, 2K px | All four, 2K px | RGB, 16K px | All four, 16K px |
+|---|---|---:|---:|---:|---:|
+| Copy, the memory floor | none | 0.020 | – | 0.088 | – |
+| One GFNI instruction | affine over GF(2) | 0.029 | 0.029 | 0.092 | 0.091 |
+| Two nibble lookups, `VPERMB` (VBMI) | `hi[x>>4] ^ lo[x&15]` | 0.067 | 0.053 | 0.102 | 0.093 |
+| Two nibble lookups, `VPSHUFB` | `hi[x>>4] ^ lo[x&15]` | 0.081 | 0.067 | 0.107 | 0.096 |
+| Full table, two `VPERMI2B` (VBMI) | any | 0.097 | 0.087 | 0.105 | 0.104 |
+| Full table, `VPERMI2W` (BW) | any | 0.272 | 0.258 | 0.281 | 0.266 |
+| Full table, gathers | any | 0.490 | – | 0.516 | – |
+
+- **With VBMI, an arbitrary table costs about as much as a nibble split**, 1.2 to 1.3
+  times in cache. A gamma curve needs no approximation there.
+- **The data is dense.** Each step looks up both nibbles of all 64 bytes, 128 lookups for
+  16 pixels. **The `VPSHUFB` tables are not:** the instruction reads 16 entries per
+  128-bit lane, so the same 16 bytes are stored four times in the register. `VPERMI2B`
+  indexes across the whole register and holds 128 distinct entries in two of them.
+- At 16K pixels the fast methods sit near the memory floor, and at a million they are
+  indistinguishable. Compare them at 2K.
 
 **Negative results.**
-- Factoring a byte table over GF(2) stops paying at about rank 6. Gamma curves have rank
-  13 or 14, so they need the full table.
+- Factoring a byte table over GF(2) stops paying at about rank 6, and sooner with VBMI.
+  Gamma curves have rank 13 or 14, so they need the full table.
 - Only 7 of the 256 constant gains split into two nibble tables joined by XOR. Gains want
   the rounding 16-bit multiply.
 
