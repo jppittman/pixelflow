@@ -111,6 +111,8 @@ pub enum BenchError {
     CompileFailed(CompileError),
     /// An arena alone cannot supply external buffer data.
     UnboundBuffers(usize),
+    /// Nor the value of an argument declared without one.
+    OpenArguments(pixelflow_ir::OpenArguments),
     /// Measurement was invalid (NaN, negative, or absurdly large).
     InvalidMeasurement(f64),
 }
@@ -119,6 +121,7 @@ impl fmt::Display for BenchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             BenchError::UnboundBuffers(n) => write!(f, "benchmark requires {n} unbound buffers"),
+            BenchError::OpenArguments(open) => write!(f, "benchmark cannot run: {open}"),
             BenchError::CompileFailed(msg) => write!(f, "compile failed: {}", msg),
             BenchError::InvalidMeasurement(v) => write!(f, "invalid measurement: {}ns", v),
         }
@@ -839,9 +842,11 @@ impl BenchProgram {
         let code = compile(arena, root, shape)
             .map_err(BenchError::CompileFailed)?
             .code;
+        let uniforms = pixelflow_ir::Bindings::new(arena.uniforms());
+        let uniforms = uniforms.values().map_err(BenchError::OpenArguments)?;
         Ok(Self {
             code,
-            uniforms: arena.uniforms().iter().map(|u| u.default).collect(),
+            uniforms: uniforms.to_vec(),
             shape,
             ops: op_count(arena, root),
         })

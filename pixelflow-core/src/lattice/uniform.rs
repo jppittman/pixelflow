@@ -2,8 +2,8 @@
 extern crate std;
 use alloc::{sync::Arc, vec::Vec};
 use pixelflow_ir::{
-    Kernel, Uniform,
-    arena::{UniformDecl, UniformIdentity},
+    Bindings, Inadmissible, Kernel, Uniform,
+    arena::{Parameter, UniformDecl, UniformIdentity},
 };
 use std::collections::HashMap;
 
@@ -27,7 +27,7 @@ use std::collections::HashMap;
 /// before setting next frame's values allocates nothing per frame.
 #[derive(Clone, Debug)]
 pub struct UniformBlock {
-    pub(super) values: Arc<Vec<f32>>,
+    pub(super) values: Arc<Bindings>,
     /// The link this block is laid out against, shared with the manifold
     /// that made it; a bound manifold checks it is the very same table.
     pub(super) link: Arc<Link>,
@@ -45,13 +45,13 @@ pub struct UniformBlock {
 pub(super) struct Link {
     pub(super) decls: Vec<UniformDecl>,
     offsets: HashMap<UniformIdentity, usize>,
-    /// Where each argument the kernel *declared* sits in the block, in
-    /// declaration order (`Kernel::uniforms`): its offset, or `None` for one
+    /// Each argument the kernel *declared*, in declaration order
+    /// (`Kernel::uniforms`), and its offset in the block, or `None` for one
     /// the compiled code never reads. The permutation
     /// [`UniformBlock::set_declared`] applies, computed once, here, so that
     /// rebinding a program per call is a walk rather than a lookup per
     /// value.
-    declared: Vec<Option<usize>>,
+    declared: Vec<(UniformIdentity, Option<usize>)>,
 }
 
 impl Link {
@@ -73,7 +73,7 @@ impl Link {
         );
         let declared = declared
             .iter()
-            .map(|decl| offsets.get(&decl.id).copied())
+            .map(|decl| (decl.id, offsets.get(&decl.id).copied()))
             .collect();
         Self {
             decls,
@@ -93,12 +93,10 @@ impl Link {
 /// An error rather than a truncation or a padding with defaults, because the
 /// pixels would be plausible: values meant for one program, bound
 /// positionally to another, shift every argument after the first
-/// difference. It is a check of the count only. A kernel's declarations are
-/// its own and then each composed operand's, each in its own order
-/// (`Kernel::uniforms`), so an entry's `Args` rebinds a program the entry's
-/// kernel was composed into beside argument-free kernels, and meets this
-/// error beside any other arguments; but values of another program that
-/// happens to declare as many arguments bind without a word.
+/// difference. It is a check of the count only, all that
+/// [`UniformBlock::set_declared`] can make of bare numbers: values of another
+/// program that declares as many bind without a word. An entry's `Args`
+/// checks which parameters they are as well ([`WrongArguments`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ArityMismatch {
     /// How many arguments the kernel declares (`Kernel::uniforms`).
@@ -119,6 +117,79 @@ impl core::fmt::Display for ArityMismatch {
 
 impl core::error::Error for ArityMismatch {}
 
+/// Values a program cannot take: meant for another, or no number at all.
+///
+/// An error rather than a write, because the pixels would be plausible:
+/// another kernel's radius read as this one's brightness.
+#[derive(Clone, Copy, Debug)]
+pub enum WrongArguments {
+    /// The program declares another number of arguments.
+    Arity(ArityMismatch),
+    /// As many, but this one is not the parameter it was supplied as.
+    Parameter {
+        /// What the program declares there.
+        declared: UniformIdentity,
+        /// What was supplied for it.
+        supplied: &'static Parameter,
+    },
+    /// The program has no such argument.
+    Unknown(UnknownUniform),
+    /// One of them is NaN, infinite, or outside its parameter's range.
+    Inadmissible(Inadmissible),
+}
+
+impl From<UnknownUniform> for WrongArguments {
+    fn from(unknown: UnknownUniform) -> Self {
+        Self::Unknown(unknown)
+    }
+}
+
+impl From<Inadmissible> for WrongArguments {
+    fn from(refused: Inadmissible) -> Self {
+        Self::Inadmissible(refused)
+    }
+}
+
+impl core::fmt::Display for WrongArguments {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Arity(mismatch) => mismatch.fmt(f),
+            Self::Parameter { declared, supplied } => write!(
+                f,
+                "{supplied} supplied to a compiled kernel that declares {declared} there"
+            ),
+            Self::Unknown(unknown) => unknown.fmt(f),
+            Self::Inadmissible(refused) => refused.fmt(f),
+        }
+    }
+}
+
+impl core::error::Error for WrongArguments {}
+
+/// An `f32` that is not one of a `kernel!` block's number types.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OutOfRange {
+    /// The value.
+    pub value: f32,
+    /// The type it is not.
+    pub number: &'static str,
+    /// What that type is.
+    pub which: &'static str,
+}
+
+impl core::fmt::Display for OutOfRange {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let Self {
+            value,
+            number,
+            which,
+        } = self;
+        write!(f, "{value} is not a `{number}`, which is {which}")
+    }
+}
+
+impl core::error::Error for OutOfRange {}
+
 /// A handle that is not one of the program's arguments.
 ///
 /// An error rather than a silent no-op, because the pixels would be
@@ -129,7 +200,7 @@ pub struct UnknownUniform(pub UniformIdentity);
 
 impl core::fmt::Display for UnknownUniform {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{:?} is not an argument of this compiled kernel", self.0)
+        write!(f, "{} is not an argument of this compiled kernel", self.0)
     }
 }
 
@@ -143,9 +214,8 @@ impl UniformBlock {
             kernel.link_signature().expanded.uniforms.clone(),
             kernel.uniforms(),
         );
-        let values = link.decls.iter().map(|u| u.default).collect();
         Self {
-            values: Arc::new(values),
+            values: Arc::new(Bindings::new(&link.decls)),
             link: Arc::new(link),
         }
     }
@@ -158,11 +228,12 @@ impl UniformBlock {
     ///
     /// # Errors
     ///
-    /// [`UnknownUniform`] when `u` is not one of this program's arguments —
-    /// a composition mistake, never ignored.
-    pub fn set(&mut self, u: Uniform, v: f32) -> Result<(), UnknownUniform> {
+    /// [`WrongArguments`] when `u` is not one of this program's arguments —
+    /// a composition mistake, never ignored — or it does not take `v`:
+    /// NaN, infinite, or outside its parameter's range.
+    pub fn set(&mut self, u: Uniform, v: f32) -> Result<(), WrongArguments> {
         let i = self.offset(u)?;
-        Arc::make_mut(&mut self.values)[i] = v;
+        Arc::make_mut(&mut self.values).set(i, v)?;
         Ok(())
     }
 
@@ -185,20 +256,23 @@ impl UniformBlock {
     ///
     /// # Errors
     ///
-    /// [`ArityMismatch`] when `values` does not hold one value per declared
-    /// argument. An iterator that knows its length — an array's, a slice's,
+    /// [`WrongArguments`] when `values` does not hold one value per declared
+    /// argument, or holds one its argument does not take: the block then holds the
+    /// values before it. An iterator that knows its length — an array's, a slice's,
     /// a chain of them — is refused before anything is written; one that
     /// does not is found out as it is walked, and the block then holds the
     /// values up to that point.
     pub fn set_declared(
         &mut self,
         values: impl IntoIterator<Item = f32>,
-    ) -> Result<(), ArityMismatch> {
+    ) -> Result<(), WrongArguments> {
         let declared = &self.link.declared;
         let mut values = values.into_iter();
-        let mismatch = |supplied| ArityMismatch {
-            declared: declared.len(),
-            supplied,
+        let mismatch = |supplied| {
+            WrongArguments::Arity(ArityMismatch {
+                declared: declared.len(),
+                supplied,
+            })
         };
         match values.size_hint() {
             (known, Some(upper)) if known == upper && known != declared.len() => {
@@ -207,10 +281,12 @@ impl UniformBlock {
             _ => {}
         }
         let block = Arc::make_mut(&mut self.values);
-        for (supplied, offset) in declared.iter().enumerate() {
+        for (supplied, (argument, offset)) in declared.iter().enumerate() {
             let value = values.next().ok_or_else(|| mismatch(supplied))?;
-            if let Some(offset) = *offset {
-                block[offset] = value;
+            match *offset {
+                Some(offset) => block.set(offset, value)?,
+                // Taken and dropped, but still this argument's.
+                None => argument.admit(value).map(drop)?,
             }
         }
         match values.count() {
@@ -219,18 +295,57 @@ impl UniformBlock {
         }
     }
 
-    /// The value currently bound to the argument `u` names.
+    /// Bind an entry's whole parameter list: what its `Args` record writes.
+    ///
+    /// [`UniformBlock::set_declared`], once every argument the kernel declared
+    /// is known to be an instance of the parameter in its place. A kernel the
+    /// entry's was composed into declares those same arguments, so it is
+    /// bound as well.
+    ///
+    /// # Errors
+    ///
+    /// [`WrongArguments`] when the kernel declares any others, or one does not
+    /// take its value. Nothing is written.
+    pub fn set_parameters<const N: usize>(
+        &mut self,
+        parameters: &'static [Parameter; N],
+        values: [f32; N],
+    ) -> Result<(), WrongArguments> {
+        let declared = &self.link.declared;
+        if declared.len() != N {
+            return Err(WrongArguments::Arity(ArityMismatch {
+                declared: declared.len(),
+                supplied: N,
+            }));
+        }
+        for ((parameter, &(declared, _)), value) in parameters.iter().zip(declared).zip(values) {
+            if !declared.is(parameter) {
+                return Err(WrongArguments::Parameter {
+                    declared,
+                    supplied: parameter,
+                });
+            }
+            declared.admit(value)?;
+        }
+        self.set_declared(values)
+    }
+
+    /// The value currently bound to the argument `u` names, or `None` while
+    /// it has none.
     ///
     /// # Errors
     ///
     /// [`UnknownUniform`] when `u` is not one of this program's arguments.
-    pub fn get(&self, u: Uniform) -> Result<f32, UnknownUniform> {
-        self.offset(u).map(|i| self.values[i])
+    pub fn get(&self, u: Uniform) -> Result<Option<f32>, UnknownUniform> {
+        self.offset(u).map(|i| self.values.get(i))
     }
 
     /// The values in link order — what the kernel reads.
-    #[must_use]
-    pub fn values(&self) -> &[f32] {
-        &self.values
+    ///
+    /// # Errors
+    ///
+    /// [`OpenArguments`](pixelflow_ir::OpenArguments) while any has no value.
+    pub fn values(&self) -> Result<&[f32], pixelflow_ir::OpenArguments> {
+        self.values.values()
     }
 }

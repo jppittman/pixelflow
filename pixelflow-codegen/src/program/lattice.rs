@@ -291,11 +291,11 @@ mod tests {
         [
             UniformDecl {
                 id: UniformIdentity::mint(),
-                default: 0.0,
+                default: Some(0.0),
             },
             UniformDecl {
                 id: UniformIdentity::mint(),
-                default: 0.0,
+                default: Some(0.0),
             },
         ]
     }

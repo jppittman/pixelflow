@@ -167,7 +167,7 @@ fn lower(
             axes.push(axis);
             let slot = arena.declare_uniform(UniformDecl {
                 id: UniformIdentity::mint(),
-                default: 0.,
+                default: Some(0.),
             });
             arena.push_uniform(slot)
         });
