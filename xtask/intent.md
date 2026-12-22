@@ -1,59 +1,29 @@
 # xtask
 
-**Is.** The workspace's build driver: it fixes the `Isa` argument of
-`P : Kernel × LatticeShape × Isa → code` from outside, one `PIXELFLOW_ISA`
-per run of one build (DENOTATION §8), and assembles and launches the macOS
-bundle. It denotes nothing in the language; its one obligation is that every
-tier the host can execute is executed and every tier it cannot is stated.
+**Is.** The workspace driver for testing executable CPU tiers and preparing the [terminal app](../core-term/intent.md). The build is an input to each run. A tier test changes the requested runtime ISA for the same binaries.
 
 ## Owns
-- Which tiers the matrix runs: `ISA_LEVELS` (name, `PIXELFLOW_ISA` value, the
-  CPU features that make it executable), and whether a tier is `NotRun`.
-- What a PASS claims: `IsaExecutionMode` (`BuildOnly`, `Smoke`,
-  `BuildAndTest`) and `test_commands`. Presubmit's smoke set is the crates
-  whose output is per-tier machine code (codegen, ir, core, compiler,
-  pipeline, graphics' glyph JIT tests and `fonts::loop_blinn::`); the rest is
-  postsubmit's. The summary line names the scope.
-- The `CoreTerm.app` layout and launch: `bundle`, `bundle-run`,
-  `launch-stability-check` (real LaunchServices launches, crash reports).
-- `bake-eigen`: Stam's `ccdata50NT.dat` to Rust consts.
+- [Command dispatch](src/main.rs), workspace and Cargo target directory discovery, the `CoreTerm.app` layout, repeated LaunchServices starts and collection of crash diagnostics.
+- `ISA_LEVELS` lists AVX2 with FMA and AVX-512F with DQ. `host_has_feature` checks the executing host. `IsaExecutionMode` determines which tests run for each eligible tier.
+- The command sets `PIXELFLOW_ISA` per run. [ISA detection](../pixelflow-codegen/src/isa/intent.md) in the child owns instruction legality. [Codegen](../pixelflow-codegen/src/intent.md) owns the emitted programs.
 
 ## Never
-- No `RUSTFLAGS`, `--target` or `target-feature` per tier, and no rebuild per
-  tier: `run_cargo` sets `PIXELFLOW_ISA` and `RUST_MIN_STACK` and nothing else.
-  The tier is the JIT's startup decision, so one build serves every tier.
-- No tier is silently skipped or downgraded. A tier the host cannot run is
-  `NotRun` with its reason; xtask never sets a `PIXELFLOW_ISA` it has not probed.
-- No dependency on a pixelflow crate: `[dependencies]` is empty, so the tier
-  list restates `pixelflow_codegen::isa`'s features and a new tier is added in both.
-- No hardcoded build directory: `cargo_target_dir` is the only source.
+- Never claim that a successful build tested an unavailable ISA. `NotRun` reports why a tier did not execute. A non-x86-64 host prints the scope of the command.
+- No per-tier Cargo target, compiler flags or rebuilt executable. Derive the target directory from the workspace so the driver follows [Cargo configuration](../.cargo/config.toml).
+- Do not put terminal behavior, kernel optimizations or OS event handling in the build driver. [Launch wiring](../pixelflow-runtime/src/engine_troupe/launch/intent.md) remains in runtime.
 
 ## Contract
-`xtask/src/main.rs` is the whole crate. Run as `cargo run -p xtask -- <cmd>`:
-`bundle-run` and `bake-eigen` (also aliases in `.cargo/config.toml`), `bundle`,
-`launch-stability-check [--runs N] [--watch-seconds S]`, `isa-matrix [--clippy]
-[--smoke | --build-only]` (both modes together are refused). `isa-matrix`
-builds and lints once, then runs each tier; off x86-64 it prints a note, exits 0.
+- Run `cargo run -p xtask -- isa-matrix [--clippy] [--smoke | --build-only]`. The default runs the full test commands. Smoke and build-only are mutually exclusive.
+- `bundle` assembles the app. `bundle-run` also starts it. `launch-stability-check [--runs N] [--watch-seconds S]` exercises real launches and checks liveness and crash reports.
+- `bake-eigen` converts the legacy eigenstructure dataset into Rust constants. Check the output consumer before invoking it.
 
 ## Enforced by
-- `.github/workflows/rust.yaml`: job `ISA matrix (SSE2/AVX2/AVX-512)` runs
-  `isa-matrix --clippy --smoke`; `macos-launch-stability` runs `launch-stability-check`.
-- `postsubmit-flake-detection.yaml` runs `isa-matrix --clippy`; its failure
-  makes `automatic-revert.yaml` propose a revert.
-- Types: `IsaExecutionMode` makes a contradictory mode unrepresentable past
-  `main`; `LevelResult` has no silent case; `host_has_feature` panics on an
-  unlisted feature rather than answering false. Nothing pins the first Never.
+- [Presubmit](../.github/workflows/rust.yaml) exercises smoke mode and launch stability. [Postsubmit](../.github/workflows/postsubmit-flake-detection.yaml) requests full tier runs. A failed command must fail the invoking job.
+- [The manifest](Cargo.toml) has no crate dependencies. The command dispatch rejects contradictory modes. Unknown CPU probe names panic.
 
 ## Behind
-- `bake-eigen` writes `coeffs.rs` into a `subdiv` module of `pixelflow-graphics`
-  that is gone, so it emits a file nothing declares. No plan or Linear issue closes it.
-- CLAUDE.md writes `cargo xtask isa-matrix`; `.cargo/config.toml` has no `xtask`
-  alias, so the working form is `cargo run -p xtask -- isa-matrix`.
-- Ten `#[cfg(...)]` sites on items in `main.rs` are baselined in
-  `scripts/cfg_encapsulation_baseline.txt`; the matrix belongs in its own file.
+- As of 2026-12-22 the tier requirements are duplicated between the driver and codegen. A consistency test would make drift visible while keeping the driver independent of the renderer.
+- `bake-eigen` still writes into the retired subdivision directory. No current [graphics](../pixelflow-graphics/intent.md) module consumes the result. The Cargo aliases cover bundling and baking only.
 
 ## Decided in
-`docs/codegen/2026-09-22-the-isa-is-decided-at-startup.md` (xtask lost
-`run_with_rustflags`, `host_triple` and the per-level target directory),
-`docs/archive/plans/2026-10-08-selection-is-a-phase.md` (legacy-leg suites left xtask),
-`docs/process/2026-10-13-tests-check-the-as-if-contract.md`, CLAUDE.md "CI is the gate".
+[Module map](../docs/MODULES.md) · [Runtime ISA selection](../docs/codegen/2026-09-22-the-isa-is-decided-at-startup.md) · [Selection as a phase](../docs/archive/plans/2026-10-08-selection-is-a-phase.md) · [As-if contract tests](../docs/process/2026-10-13-tests-check-the-as-if-contract.md)

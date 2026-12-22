@@ -45,7 +45,7 @@ fn splitmix64(mut x: u64) -> u64 {
 /// Guide about one candidate — deliberately every scalar field EXCEPT
 /// `rule_embed` (an NNUE-tower-specific encoding this hash-based Guide has
 /// no business reading, matching [`super::linear::LinearCandidateGuide`]'s
-/// own choice to ignore it): the rule's stable [`RuleId`], `budget_fraction`'s bit pattern,
+/// own choice to ignore it): the rule's stable [`RuleId`](crate::egraph::RuleId), `budget_fraction`'s bit pattern,
 /// `match_class_node_count`, `expr_node_count`, and the neighborhood ops in
 /// order (so two candidates differing only in which ops border the match
 /// still fingerprint differently, matching the mask-architecture discipline

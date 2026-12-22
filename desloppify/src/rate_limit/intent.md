@@ -1,59 +1,48 @@
 # desloppify/src/rate_limit
 
-**Is.** A function from the calls a client has made and the instants it asks
-about them to a wait: before each call to a provider, how long it sleeps, or
-that it does not go (desloppify/README.md, "Rate limiting"). Time is an
-input. desloppify is not a pixelflow crate, so this cites its README, not
-DENOTATION.
+**Is.** The [reviewer's](../../intent.md) reservation of a provider
+request slot, returning how long the caller should wait before an attempt.
 
 ## Owns
-- The pacing decision: `RateLimiter::wait` and the slot it books. Every `Ok`
-  books a slot, so concurrent callers queue behind one another and are never
-  told to go at once beyond the budget.
-- The budget's two representations: a fixed one (`TokenBucketConfig`, a bucket
-  that starts full) and a discovered one (`AdaptiveConfig`, AIMD on the call
-  rate: halve on a throttle at most once per cooldown, grow while pacing binds,
-  `Retry-After` as a floor on the wait). Only `Signal::Throttled` moves the
-  rate; `Signal::Failed` is paced and changes nothing.
-- Refusal: a wait past `max_wait` is `Err`: the caller's failure for a retry,
-  `Exhausted` for a first attempt.
+- [Token bucket](token_bucket.rs) starts full. Each refill interval
+  earns one token up to capacity. Reservations can make the balance
+  negative, placing later calls behind those already booked.
+- [Adaptive pacing](adaptive.rs) increases the rate while busy, up to
+  the ceiling. A throttle halves the rate down to the floor, at most
+  once per cooldown. An ordinary failure leaves it uncut. A requested
+  retry delay sets a lower bound on the next slot for either signal.
+- Each successful `wait` reserves one slot under a mutex. A delay above
+  `max_wait` returns the last error on retry or `Exhausted` on the
+  first attempt. The limit is per reservation.
 
 ## Never
-- No limiter reads the time except through the `Clock` it was built with:
-  `Instant::now` appears once in this directory, in `SystemClock`.
-- No limiter sleeps, spawns or does I/O; it returns a `Duration` and the
-  caller waits (`agent/rig.rs` does).
-- No knowledge of a provider: nothing here names rig, tokio, HTTP or a status
-  code. Reading a failure as a `Signal` is the caller's `Classify`.
-- The implementations are not nameable: `TokenBucket` and `Adaptive` are
-  `pub(super)`; callers hold `impl RateLimiter` from `token_bucket()` and
-  `adaptive()`.
-- No unretryable failure is asked about: a 401 never reaches `wait`.
+- No I/O, sleep, tasks, credentials, HTTP codes or provider libraries.
+  The [Rig adapter](../agent/rig.rs) checks retryability, classifies
+  failures and sleeps. The adaptive policy receives a `Classify` function.
+- Take time through `Clock`. Only `SystemClock` reads `Instant::now`.
+  Keep admission separate from the [agent's](../agent/intent.md)
+  in-flight job cap.
 
 ## Contract
-`mod.rs` is the contract and holds no algorithm: `RateLimiter`, `Clock`,
-`SystemClock`, `Signal`, `Classify`, `Exhausted`, `BoxError`,
-`TokenBucketConfig`, `AdaptiveConfig`, and the constructors `token_bucket` and
-`adaptive`. `token_bucket.rs` and `adaptive.rs` are the two impls.
+[Module API](mod.rs) provides `RateLimiter::wait`, `Clock`,
+`SystemClock`, `Signal`, `Classify`, `Exhausted` and `BoxError`.
+`token_bucket(TokenBucketConfig, clock)` and
+`adaptive(AdaptiveConfig, classify, clock)` hide state and implementation.
+[CLI configuration](../main.rs) converts RPM and growth to per-second units.
 
 ## Enforced by
-- Types: `Clock` is the only way an impl gets an instant, and the impls are
-  private, so a limiter reading the wall clock or a caller reaching a field
-  does not compile outside `rate_limit/`.
-- `desloppify/tests/rate_limit.rs`: both limiters driven through `wait` with a
-  manual `Clock`, one test per behavior (bucket queueing and refill, a refused
-  retry returning its failure, a refused first attempt as `Exhausted`, one
-  halving per cooldown, growth only while calls queue, floor, ceiling,
-  `Retry-After`, an outage paced without a cut).
-- desloppify `mod-rs-is-a-contract`, `interface-lives-in-mod-rs`,
-  `behavior-through-the-trait`, `effects-are-returned`.
+[Limiter tests](../../tests/rate_limit.rs) use a manual clock to check
+queueing, refill, refusal, cooldown, idle time, growth, rate bounds,
+outage behavior and server waits. [Agent tests](../../tests/agent.rs)
+exercise the provider-to-signal translation separately.
 
 ## Behind
-- Nothing tests the concurrency line of the contract (slots booked in call
-  order); `tests/rate_limit.rs` is single-threaded.
-- `adaptive` asserts its config; `token_bucket` validates nothing, so a zero
-  `refill` divides by zero in `wait`. No plan or Linear issue names either.
+December 2026. The manual-clock cases book calls sequentially and do
+not check concurrent reservations. The bucket accepts a zero refill
+interval even though earning tokens divides by it. Adaptive construction
+asserts the floor and ceiling and clamps the start rate.
 
 ## Decided in
-`desloppify/README.md` "Rate limiting"; introduced in #1319 (`f93dc7d9`). No
-plan under `docs/plans/` names this module.
+[Limiter design and configuration](../../README.md) ·
+[Backend ownership](../../README.md#backends) ·
+[Module index](../../../docs/MODULES.md)

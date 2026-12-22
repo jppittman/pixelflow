@@ -283,7 +283,7 @@ impl RuleSet {
     }
 
     /// The id at a position — the translation a caller holding a positional
-    /// `rule_idx` (an [`ApplicationRecord`](super::provenance::ApplicationRecord),
+    /// `rule_idx` (a journal `ApplicationRecord` in [`super::provenance`],
     /// a candidate) needs to name what it is holding.
     #[must_use]
     pub fn id_of(&self, idx: usize) -> Option<RuleId> {
