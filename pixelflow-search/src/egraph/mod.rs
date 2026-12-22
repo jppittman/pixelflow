@@ -32,6 +32,7 @@ pub use and_or::Interval;
 pub mod anytime;
 pub mod candidate;
 pub(crate) mod cost;
+pub mod decision;
 pub mod derivative;
 pub(crate) mod extract;
 pub mod fold_rules;

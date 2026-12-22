@@ -7,22 +7,8 @@
 
 use pixelflow_ir::{OpKind, Variance};
 
-macro_rules! features {
-    ($(#[$doc:meta] $name:ident,)+) => {
-        /// Stable export order for observation and coefficient rows.
-        pub const COLUMNS: &[&str] = &[$(stringify!($name)),+];
-
-        /// Measurements and weights share column names and order.
-        #[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
-        pub struct Features<T> { $(#[$doc] pub $name:T,)+ }
-        impl<T> Features<T> {
-            /// One row for a design matrix or coefficient table.
-            #[must_use]
-            pub fn row(self)->[T; COLUMNS.len()] { [$(self.$name),+] }
-        }
-        const ZERO:Weights=Weights { $($name:0,)+ };
-    };
-}
+use crate::decision::features;
+use crate::egraph::decision::{SearchModel, Site, Trace};
 
 features! {
     /// Work removed when the last reader disappears, over the horizon.
@@ -51,6 +37,10 @@ features! {
     planes,
     /// Unit-work estimate of a prospective expansion.
     body_work,
+    /// Of body work, the part exposed to reach a nested call.
+    parent_work,
+    /// Of remaining body work, the part exposed to simplify a named coordinate.
+    coordinate_work,
     /// Number of sites offered to the inliner.
     calls,
     /// Sites with at least one literal argument.
@@ -63,12 +53,9 @@ features! {
     linked_nodes,
     /// Linked operations times further uses of this program.
     repeated_nodes,
+    /// External producer setup, amortized across the proposed reuse horizon.
+    setup,
 }
-
-/// Observations before weighting.
-pub type Inputs = Features<u128>;
-/// Nonnegative fixed-point coefficients. All rows use the same scale.
-pub type Weights = Features<u32>;
 
 impl Inputs {
     /// Split stores out of a tabulation to avoid charging them twice.
@@ -99,24 +86,6 @@ impl Inputs {
     }
 }
 
-impl Weights {
-    /// Multiply one observation by one row of coefficients.
-    ///
-    /// # Panics
-    /// An unrepresentable cost is a model error.
-    #[must_use]
-    pub fn dot(self, inputs: Inputs) -> u128 {
-        inputs
-            .row()
-            .into_iter()
-            .zip(self.row())
-            .try_fold(0_u128, |sum, (x, w)| {
-                sum.checked_add(x.checked_mul(u128::from(w))?)
-            })
-            .expect("decision score exceeds u128")
-    }
-}
-
 /// Coefficient rows grouped by the alternatives compared at each decision.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DecisionMatrix {
@@ -144,15 +113,17 @@ const GATHER: u32 = OpKind::Gather.default_cost() as u32;
 // Initial priors, not fitted values. Gather margins describe a traversal,
 // operation costs come from the existing latency model. Use the same unit
 // for all alternatives, including the per-program setup estimate.
+// The stock hold row cancels body work for parents and named coordinates.
+// This preserves the old preference to expose their shared structure.
 #[rustfmt::skip]
 const DEFAULT: DecisionMatrix = DecisionMatrix {
-    direct:      Weights { residual:1, ..ZERO },
-    materialize: Weights { residual:1, producer:1, duplicated:1, read:1, x_reads:10*GATHER, y_reads:10*GATHER, xy_reads:10*GATHER, stores:1, bytes:1, ..ZERO },
-    reuse:       Weights { residual:1, read:1, x_reads:10*GATHER, y_reads:10*GATHER, xy_reads:10*GATHER, compare_bytes:1, ..ZERO },
-    open:        Weights { body_work:1, ..ZERO },
-    hold:        Weights { calls:2*GATHER, literals:2*GATHER, ..ZERO },
-    restore:     Weights { linked_nodes:1, ..ZERO },
-    linked:      Weights { programs:2048, repeated_nodes:1, ..ZERO },
+    direct:      Weights { residual:1, ..Weights::ZERO },
+    materialize: Weights { residual:1, producer:1, duplicated:1, read:1, x_reads:10*GATHER, y_reads:10*GATHER, xy_reads:10*GATHER, stores:1, bytes:1, setup:1, ..Weights::ZERO },
+    reuse:       Weights { residual:1, read:1, x_reads:10*GATHER, y_reads:10*GATHER, xy_reads:10*GATHER, compare_bytes:1, ..Weights::ZERO },
+    open:        Weights { body_work:1, ..Weights::ZERO },
+    hold:        Weights { calls:2*GATHER, literals:2*GATHER, parent_work:1, coordinate_work:1, ..Weights::ZERO },
+    restore:     Weights { linked_nodes:1, ..Weights::ZERO },
+    linked:      Weights { programs:2048, repeated_nodes:1, ..Weights::ZERO },
 };
 
 impl Default for DecisionMatrix {
@@ -194,6 +165,28 @@ impl DecisionMatrix {
     /// The measured consumer work must fit the accumulator.
     #[must_use]
     pub fn score(&self, inputs: Inputs) -> Scores {
+        self.score_traced(inputs, &Trace::OFF)
+    }
+
+    pub(crate) fn direct_traced(&self, inputs: Inputs, trace: &Trace) -> u128 {
+        trace.price(
+            Site::Call("direct"),
+            COLUMNS,
+            inputs.row(),
+            self.direct.row(),
+        )
+    }
+
+    pub(crate) fn materialize_traced(&self, inputs: Inputs, trace: &Trace) -> u128 {
+        trace.price(
+            Site::Call("materialize"),
+            COLUMNS,
+            inputs.row(),
+            self.materialize.row(),
+        )
+    }
+
+    pub(crate) fn score_traced(&self, inputs: Inputs, trace: &Trace) -> Scores {
         let direct = Inputs {
             residual: inputs
                 .residual
@@ -202,9 +195,9 @@ impl DecisionMatrix {
             ..Inputs::default()
         };
         Scores {
-            direct: self.direct.dot(direct),
-            materialize: self.materialize.dot(inputs),
-            reuse: self.reuse.dot(inputs),
+            direct: self.direct_traced(direct, trace),
+            materialize: self.materialize_traced(inputs, trace),
+            reuse: trace.price(Site::Call("reuse"), COLUMNS, inputs.row(), self.reuse.row()),
         }
     }
     /// Compare a compatible resident plane with a new construction. When
@@ -220,6 +213,16 @@ impl DecisionMatrix {
         compare_bytes: u128,
         tabulate: impl FnOnce() -> u128,
     ) -> bool {
+        self.prefers_reuse_traced(stores, compare_bytes, tabulate, &Trace::OFF)
+    }
+
+    fn prefers_reuse_traced(
+        &self,
+        stores: u128,
+        compare_bytes: u128,
+        tabulate: impl FnOnce() -> u128,
+        trace: &Trace,
+    ) -> bool {
         assert_ne!(stores, 0, "empty plane");
         let a = self.reuse;
         let b = self.materialize;
@@ -232,22 +235,71 @@ impl DecisionMatrix {
         {
             return true;
         }
-        let score = self.score(Inputs {
-            compare_bytes,
-            ..Inputs::plane(tabulate(), stores)
-        });
+        let score = self.score_traced(
+            Inputs {
+                compare_bytes,
+                ..Inputs::plane(tabulate(), stores)
+            },
+            trace,
+        );
         score.reuse < score.materialize
     }
 
     /// Whether the search can afford this legal expansion.
     #[must_use]
     pub fn opens(&self, inputs: Inputs) -> bool {
-        self.open.dot(inputs) <= self.hold.dot(inputs)
+        self.opens_traced(inputs, &Trace::OFF)
+    }
+
+    pub(crate) fn opens_traced(&self, inputs: Inputs, trace: &Trace) -> bool {
+        trace.price(Site::Call("open"), COLUMNS, inputs.row(), self.open.row())
+            <= trace.price(Site::Call("hold"), COLUMNS, inputs.row(), self.hold.row())
     }
     /// Keep names on a tie to preserve future specialization opportunities.
     #[must_use]
     pub fn restores(&self, inputs: Inputs) -> bool {
-        self.restore.dot(inputs) <= self.linked.dot(inputs)
+        self.restores_traced(inputs, &Trace::OFF)
+    }
+
+    pub(crate) fn restores_traced(&self, inputs: Inputs, trace: &Trace) -> bool {
+        trace.price(
+            Site::Call("restore"),
+            COLUMNS,
+            inputs.row(),
+            self.restore.row(),
+        ) <= trace.price(
+            Site::Call("linked"),
+            COLUMNS,
+            inputs.row(),
+            self.linked.row(),
+        )
+    }
+}
+
+impl SearchModel {
+    /// Price one legal materialization and emit its unweighted observation.
+    ///
+    /// # Panics
+    /// The cost must fit u128.
+    #[must_use]
+    pub fn materialization_cost(&self, inputs: Inputs) -> u128 {
+        self.calls.materialize_traced(inputs, self.trace())
+    }
+
+    /// Compare a compatible plane with fresh generation. A proof of strict
+    /// dominance avoids both inventory and scoring.
+    ///
+    /// # Panics
+    /// A plane must be nonempty and both prices must fit u128.
+    #[must_use]
+    pub fn prefers_reuse(
+        &self,
+        stores: u128,
+        compare_bytes: u128,
+        tabulate: impl FnOnce() -> u128,
+    ) -> bool {
+        self.calls
+            .prefers_reuse_traced(stores, compare_bytes, tabulate, self.trace())
     }
 }
 
@@ -322,7 +374,10 @@ mod tests {
     #[test]
     #[should_panic(expected = "decision score exceeds u128")]
     fn overflowing_observations_are_rejected() {
-        let weights = Weights { bytes: 2, ..ZERO };
+        let weights = Weights {
+            bytes: 2,
+            ..Weights::ZERO
+        };
         let _price = weights.dot(Inputs {
             bytes: u128::MAX,
             ..Inputs::default()

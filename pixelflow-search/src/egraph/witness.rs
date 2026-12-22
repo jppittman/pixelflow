@@ -25,9 +25,8 @@ use pixelflow_ir::{ExprData, LatticeShape, Node, ShiftCount, SideTable, Term};
 use super::and_or::Frozen;
 use super::cost::CostFunction;
 use super::extract::{
-    Canonical, ChoiceCost, Dp, DpOutcome, ExtractionObjective, Insertion, Pricing,
-    SHARED_DAG_PASS_BYTE_BUDGET, Selection, StageRecorder, TieBreak, shared_dag_dp_pass,
-    tree_dp_pass,
+    Canonical, ChoiceCost, ExtractionObjective, Insertion, Priced, Pricing, Selection,
+    StageRecorder, TieBreak, extract_recorded,
 };
 use super::graph::EGraph;
 use super::node::{EClassId, ENode};
@@ -46,6 +45,8 @@ pub struct CandidateTable {
     pub cost: Vec<Vec<usize>>,
     /// `own[class][idx]` — that candidate's weighted own cost.
     pub own: Vec<Vec<usize>>,
+    /// Candidate scores under the active member policy. Gaps are unpriced.
+    pub ranks: Vec<Vec<Option<u128>>>,
     /// The index the class settled on.
     pub settled: Vec<Option<usize>>,
 }
@@ -55,6 +56,7 @@ impl CandidateTable {
         Self {
             cost: vec![Vec::new(); n],
             own: vec![Vec::new(); n],
+            ranks: vec![Vec::new(); n],
             settled: vec![None; n],
         }
     }
@@ -63,26 +65,44 @@ impl CandidateTable {
     /// never priced it (the class was not reached).
     #[must_use]
     pub fn cost_of(&self, class: EClassId, idx: usize) -> Option<usize> {
-        self.cost.get(class.index())?.get(idx).copied()
+        self.rank_of(class, idx)?;
+        Some(self.cost[class.index()][idx])
     }
 
-    /// True iff `class` had two or more candidates at the settled cost —
-    /// i.e. insertion order, not cost, decided it.
+    /// The actual ranking score, independent of work passed to parents.
+    #[must_use]
+    pub fn rank_of(&self, class: EClassId, idx: usize) -> Option<u128> {
+        self.ranks.get(class.index())?.get(idx).copied().flatten()
+    }
+
+    /// Whether two or more priced candidates have the selected rank.
     #[must_use]
     pub fn is_tie(&self, class: EClassId) -> bool {
         let Some(idx) = self.settled.get(class.index()).copied().flatten() else {
             return false;
         };
-        let row = &self.cost[class.index()];
-        let Some(&best) = row.get(idx) else {
-            return false;
-        };
-        row.iter().filter(|&&c| c == best).count() > 1
+        let best = self
+            .rank_of(class, idx)
+            .expect("settled candidate must have a rank");
+        self.ranks[class.index()]
+            .iter()
+            .flatten()
+            .filter(|&&r| r == best)
+            .count()
+            > 1
     }
 }
 
 impl StageRecorder for CandidateTable {
-    fn candidate(&mut self, class: EClassId, idx: usize, cost: usize, own: usize) {
+    fn candidate(&mut self, class: EClassId, idx: usize, price: &Priced) {
+        let Priced {
+            cost, own, rank, ..
+        } = *price;
+        let row = &mut self.ranks[class.index()];
+        if row.len() <= idx {
+            row.resize(idx + 1, None);
+        }
+        row[idx] = Some(rank);
         let row = &mut self.cost[class.index()];
         if row.len() <= idx {
             row.resize(idx + 1, usize::MAX);
@@ -124,8 +144,7 @@ pub struct PassTrace {
 #[derive(Clone, Debug)]
 pub struct StageTrace {
     pub tree: PassTrace,
-    /// `None` when the shared pass ran out of its byte budget, which is
-    /// production's `ExtractionObjective::TreeOnly`.
+    /// `None` for a policy skip or a reach-set budget stop.
     pub shared: Option<PassTrace>,
     /// Which arm min-of-two kept.
     pub objective: ExtractionObjective,
@@ -180,57 +199,42 @@ impl StageTrace {
     }
 }
 
-/// Re-run production's extraction on `egraph`, tracing both DP passes.
-///
-/// Identical in structure to `extract_dag_scoped`; the only difference is
-/// that the passes are handed a recorder instead of `()`.
+/// Run production extraction with a per-pass recorder. This observes
+/// exactly the passes admitted by the current policy and memory ceiling.
 pub fn trace<C: CostFunction>(
     egraph: &EGraph,
     root: EClassId,
     costs: &C,
     shape: LatticeShape,
 ) -> StageTrace {
-    let n = egraph.num_classes();
     let frozen = Frozen::new(egraph.as_frozen(), root);
-
-    let pass_trace = |outcome: DpOutcome, table: CandidateTable| PassTrace {
-        cost: outcome
-            .selection
-            .price(egraph.as_frozen(), &Pricing { costs, shape }),
-        choices: outcome.choices,
-        table,
-    };
-
-    let mut dp = Dp::new(costs, shape, Insertion, CandidateTable::with_classes(n));
-    let tree = pass_trace(tree_dp_pass(frozen.problem(), &mut dp), dp.into_recorder());
-
-    let mut dp = Dp::new(costs, shape, Insertion, CandidateTable::with_classes(n));
-    let pass = shared_dag_dp_pass(frozen.problem(), &mut dp, SHARED_DAG_PASS_BYTE_BUDGET);
-    let table = dp.into_recorder();
-    let Some(shared_outcome) = pass.outcome else {
-        let (choices, cost) = (tree.choices.clone(), tree.cost);
-        return StageTrace {
-            tree,
-            shared: None,
-            objective: ExtractionObjective::TreeOnly,
-            choices,
-            cost,
-        };
-    };
-    let shared = pass_trace(shared_outcome, table);
-
-    let (objective, winner) = if shared.cost.dag < tree.cost.dag {
-        (ExtractionObjective::Shared, &shared)
-    } else {
-        (ExtractionObjective::TreeCheaper, &tree)
-    };
-    let (choices, cost) = (winner.choices.clone(), winner.cost);
+    let mut passes = Vec::with_capacity(2);
+    let result = extract_recorded(
+        frozen.problem(),
+        &Pricing { costs, shape },
+        Insertion,
+        || CandidateTable::with_classes(egraph.num_classes()),
+        |table, choices, cost| {
+            passes.push(PassTrace {
+                table,
+                choices: choices.to_vec(),
+                cost,
+            })
+        },
+    );
+    let mut passes = passes.into_iter();
+    let tree = passes.next().expect("tree pass is mandatory");
+    let shared = passes.next();
+    assert!(
+        passes.next().is_none(),
+        "unexpected additional extraction pass"
+    );
     StageTrace {
         tree,
-        shared: Some(shared),
-        objective,
-        choices,
-        cost,
+        shared,
+        objective: result.report.objective,
+        cost: result.cost(),
+        choices: result.choices,
     }
 }
 
@@ -272,24 +276,15 @@ fn run_arms<C: CostFunction, T: TieBreak + Copy>(
     ties: T,
 ) -> (Vec<Option<usize>>, ChoiceCost) {
     let frozen = Frozen::new(egraph.as_frozen(), root);
-    let mut dp = Dp::new(costs, shape, ties, ());
-    let tree = tree_dp_pass(frozen.problem(), &mut dp);
-    let tree_cost = tree
-        .selection
-        .price(egraph.as_frozen(), &Pricing { costs, shape });
-
-    let mut dp = Dp::new(costs, shape, ties, ());
-    let pass = shared_dag_dp_pass(frozen.problem(), &mut dp, SHARED_DAG_PASS_BYTE_BUDGET);
-    let Some(shared) = pass.outcome else {
-        return (tree.choices, tree_cost);
-    };
-    let shared_cost = shared
-        .selection
-        .price(egraph.as_frozen(), &Pricing { costs, shape });
-    if shared_cost.dag < tree_cost.dag {
-        return (shared.choices, shared_cost);
-    }
-    (tree.choices, tree_cost)
+    let result = extract_recorded(
+        frozen.problem(),
+        &Pricing { costs, shape },
+        ties,
+        || (),
+        |_, _, _| {},
+    );
+    let cost = result.cost();
+    (result.choices, cost)
 }
 
 // ---------------------------------------------------------------------------
@@ -596,4 +591,84 @@ fn well_founded_term(egraph: &EGraph, root: EClassId, choices: &[Option<usize>])
             root.0
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::egraph::{
+        decision::{SearchModel, choice, member},
+        extract::extract_dag_scoped,
+    };
+    use pixelflow_ir::OpKind;
+
+    #[test]
+    fn witness_replay_and_tie_experiments_use_the_shipped_pass_and_choice_policy() {
+        // sin(X)+sin(X) pays the sine only once when shared. Multiplication
+        // by two is cheaper on the tree scale for these hardware prices.
+        let mut g = EGraph::new();
+        let x = g.add(ENode::Var(0));
+        let s = g.add(ENode::apply(OpKind::Sin, &[x]));
+        let two = g.add(ENode::constant(2.));
+        let add = g.add(ENode::apply(OpKind::Add, &[s, s]));
+        let mul = g.add(ENode::apply(OpKind::Mul, &[s, two]));
+        g.union(add, mul);
+        g.rebuild();
+        let root = g.find(add);
+        let shape = LatticeShape::new([17, 5]);
+        let mut m = SearchModel::default();
+        m.costs.set_cost(OpKind::Sin, 10);
+        m.costs.set_cost(OpKind::Add, 1);
+        m.costs.set_cost(OpKind::Mul, 3);
+        let check = |m: &SearchModel, expected| {
+            let dag = extract_dag_scoped(&g, root, &m.costs, shape);
+            assert_eq!(dag.report.objective, expected);
+            let observed = trace(&g, root, &m.costs, shape);
+            assert_eq!(observed.objective, expected);
+            assert_eq!(observed.cost, dag.cost());
+            assert_eq!(observed.choices, dag.choices);
+            assert_eq!(
+                observed.shared.is_some(),
+                expected != ExtractionObjective::TreeOnly
+            );
+            for ties in [Ties::Insertion, Ties::Canonical] {
+                let (choices, cost) = extract_under(&g, root, &m.costs, shape, ties);
+                assert_eq!(cost, dag.cost());
+                assert_eq!(choices, dag.choices);
+            }
+        };
+        check(&m, ExtractionObjective::Shared);
+        m.extraction_mut().choice = choice::Weights {
+            tree: 1,
+            ..choice::Weights::ZERO
+        };
+        check(&m, ExtractionObjective::TreeCheaper);
+        m.extraction_mut().run_shared.fixed = 2;
+        check(&m, ExtractionObjective::TreeOnly);
+        m.extraction_mut().member = member::Weights::ZERO;
+        let tree = trace(&g, root, &m.costs, shape).tree;
+        assert_ne!(tree.table.cost_of(root, 0), tree.table.cost_of(root, 1));
+        assert_eq!(tree.table.rank_of(root, 0), Some(0));
+        assert!(tree.table.is_tie(root));
+    }
+
+    #[test]
+    fn a_skipped_member_is_not_an_infinite_tie() {
+        let mut table = CandidateTable::with_classes(1);
+        let c = EClassId::from_index(0);
+        table.candidate(
+            c,
+            1,
+            &Priced {
+                cost: usize::MAX,
+                own: 0,
+                rank: u128::MAX,
+                var: pixelflow_ir::Variance::CONST,
+            },
+        );
+        table.settled(c, 1);
+        assert_eq!(table.cost_of(c, 0), None);
+        assert_eq!(table.rank_of(c, 0), None);
+        assert!(!table.is_tie(c));
+    }
 }

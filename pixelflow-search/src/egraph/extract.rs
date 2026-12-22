@@ -7,6 +7,7 @@
 mod fixed_point;
 use super::and_or::{Candidate, Child, Demand, Frozen, Live, LiveTable, Problem};
 use super::cost::CostFunction;
+use super::decision::{self, Site};
 use super::graph::{EGraph, FrozenGraph};
 use super::node::{EClassId, ENode};
 use super::provenance::ENodeId;
@@ -240,23 +241,57 @@ pub trait Reranker {
 
 /// Incremental swap-refinement extractor, generic over a [`Reranker`].
 ///
-/// - **Pass 1 (Bootstrap)**: extract a well-founded starting choice per
-///   e-class via [`Extraction::from_backfill`].
-/// - **Passes 2..=`MAX_PASSES` (Refine)**: for each active e-class, try
-///   alternative nodes (up to `top_k`) via [`Extraction::try_swap`],
-///   rescoring each candidate through `reranker`. Accept the single best
-///   strict improvement per class per pass. Repeat until a pass makes no
-///   improvement (fixpoint) or `MAX_PASSES` is reached.
+/// [`Extraction::from_backfill`] constructs a well-founded starting witness.
+/// The policy prices another round of swaps and ranks each class's members
+/// within its inspection allowance. Only strict improvements by the
+/// external objective can replace a choice. Refinement stops at a fixed
+/// point or after ten rounds even if the policy would continue.
 pub struct IncrementalExtractor<'a, R: Reranker + ?Sized> {
     reranker: &'a R,
-    top_k: usize,
+    policy: &'a decision::Extraction,
 }
 
 impl<'a, R: Reranker + ?Sized> IncrementalExtractor<'a, R> {
-    /// `top_k` bounds how many alternative nodes per e-class are evaluated
-    /// during refinement passes.
-    pub fn new(reranker: &'a R, top_k: usize) -> Self {
-        Self { reranker, top_k }
+    /// Bound and order inspections under an external strict objective.
+    #[must_use]
+    pub fn with_policy(reranker: &'a R, policy: &'a decision::Extraction) -> Self {
+        Self { reranker, policy }
+    }
+
+    fn inspections(
+        &self,
+        graph: &EGraph,
+        class: EClassId,
+        ranked: &mut Vec<(u128, usize, ENodeId)>,
+    ) -> usize {
+        use decision::{refine, scan};
+        ranked.clear();
+        let p = self.policy;
+        let mut inputs = refine::Inputs {
+            fixed: 1,
+            ..refine::Inputs::default()
+        };
+        for (position, tag) in graph.tags(class).enumerate() {
+            let node = graph.as_frozen().node(tag);
+            inputs.members += 1;
+            inputs.operands += node.children_slice().len() as u128;
+            let rank = p.trace.price(
+                Site::Refine(class, position),
+                scan::COLUMNS,
+                scan::Inputs::observe(position, node).row(),
+                p.refine.row(),
+            );
+            ranked.push((rank, position, tag));
+        }
+        ranked.sort_unstable();
+        let limit = p.trace.price(
+            Site::RefineLimit(class),
+            refine::COLUMNS,
+            inputs.row(),
+            p.refine_limit.row(),
+        );
+        usize::try_from(limit.min(inputs.members))
+            .expect("inspection count cannot exceed class size")
     }
 
     /// Run the extraction refinement loop and return `(score, extraction)`.
@@ -278,13 +313,20 @@ impl<'a, R: Reranker + ?Sized> IncrementalExtractor<'a, R> {
         let choices: Vec<Option<usize>> = alloc::vec![None; num_classes];
         let mut current_extraction = Extraction::from_backfill(egraph, root_class, choices);
         let mut current_cost = self.score(&current_extraction);
+        let mut ranked = Vec::new();
 
-        // Refinement passes: for each e-class, try ALL alternatives (up to
-        // top_k), accept the BEST improvement (not first). Repeat until
-        // fixpoint or max passes.
-        for _pass in 0..MAX_PASSES {
+        let mut accepted = 0;
+        for completed in 0..MAX_PASSES {
             let active = self.get_active_classes(&current_extraction);
-            let mut improved = false;
+            if !self.policy.try_refining(decision::round::Inputs {
+                fixed: 1,
+                active: active.len() as u128,
+                completed: completed as u128,
+                accepted,
+            }) {
+                break;
+            }
+            accepted = 0;
 
             for &class in &active {
                 let canonical = egraph.find(class);
@@ -310,7 +352,9 @@ impl<'a, R: Reranker + ?Sized> IncrementalExtractor<'a, R> {
                 let mut best_swap_cost = current_cost;
                 let mut best_swap: Option<Extraction<'g>> = None;
 
-                for (node_idx, node) in egraph.nodes(canonical).enumerate().take(self.top_k) {
+                let limit = self.inspections(egraph, canonical, &mut ranked);
+                for &(_, node_idx, tag) in ranked.iter().take(limit) {
+                    let node = egraph.as_frozen().node(tag);
                     if node_idx == current_node_idx {
                         continue;
                     }
@@ -341,11 +385,11 @@ impl<'a, R: Reranker + ?Sized> IncrementalExtractor<'a, R> {
                     // scored — no post-acceptance re-derivation.
                     current_extraction = swapped;
                     current_cost = best_swap_cost;
-                    improved = true;
+                    accepted += 1;
                 }
             }
 
-            if !improved {
+            if accepted == 0 {
                 break; // Fixpoint
             }
         }
@@ -358,7 +402,12 @@ impl<'a, R: Reranker + ?Sized> IncrementalExtractor<'a, R> {
         let (arena, _root) = extraction
             .to_selection()
             .to_arena(extraction.egraph().as_frozen());
-        self.reranker.score(extraction, &arena)
+        let score = self.reranker.score(extraction, &arena);
+        assert!(
+            score.is_finite(),
+            "external e-graph reranker returned a non-finite score"
+        );
+        score
     }
 
     /// Walk the current best tree and collect active (reachable) e-class IDs.
@@ -1099,7 +1148,7 @@ impl Selection {
             // the same literals.
             let twin = node.literal_twin(|class| self.node(egraph, pick_of(class)).literal());
             let form = twin.as_ref().unwrap_or(node);
-            let own = weighted_own(costs, form, evals(node_variance));
+            let own = weighted_own(costs, form, node_variance, evals(node_variance));
             // Saturating throughout: a tree cost is exponential in the sharing
             // it refuses to price, so it reaches the ceiling on real inputs,
             // and a fold whose monoid has no combiner is priced
@@ -1122,7 +1171,7 @@ impl Selection {
                 _ => Scoped::Plain,
             });
         }
-        let dag = self.dag_price(&owns, &shapes);
+        let dag = self.dag_price(&owns, &shapes, costs.extraction());
         ChoiceCost {
             tree: *tree.last().expect("a selection holds at least its root"),
             dag,
@@ -1155,7 +1204,7 @@ impl Selection {
     /// `If`'s set, so it is paid in full by that parent *and* at half inside
     /// the `If`. That overcharges (it never undercharges) and is recorded as
     /// the approximation limit. No node gets hoisting credit.
-    fn dag_price(&self, owns: &[usize], shapes: &[Scoped]) -> usize {
+    fn dag_price(&self, owns: &[usize], shapes: &[Scoped], prices: &decision::Extraction) -> usize {
         let words = self.len().div_ceil(REACH_WORD_BITS);
         let mut reach: Vec<Vec<u64>> = Vec::with_capacity(self.len());
         let mut effective: Vec<usize> = Vec::with_capacity(self.len());
@@ -1213,10 +1262,9 @@ impl Selection {
                         only_a[w] = a[w] & !(m[w] | b[w]);
                         only_b[w] = b[w] & !(m[w] | a[w]);
                     }
-                    own.saturating_add(if_arms_price(
-                        price_of(&only_a, &effective),
-                        price_of(&only_b, &effective),
-                    ))
+                    own.saturating_add(
+                        prices.arms(price_of(&only_a, &effective), price_of(&only_b, &effective)),
+                    )
                 }
             };
             effective.push(eff);
@@ -1291,23 +1339,17 @@ pub struct ExtractedDAG {
 
 /// Which of `extract_dag_scoped`'s objectives produced the returned term.
 ///
-/// The two-objective no-regression property (the sharing-aware term is
-/// returned only when it is cheaper by true [`ChoiceCost::dag`], else the
-/// tree term) holds for [`Self::Shared`] and [`Self::TreeCheaper`], where
-/// both objectives ran. It is **not attempted** for [`Self::TreeOnly`]: the
-/// sharing-aware pass was abandoned at [`SHARED_DAG_PASS_BYTE_BUDGET`] and
-/// the tree term is all there is. That case is loud by construction — it
-/// is a variant, not a silently identical `Vec<Option<usize>>` — so a
-/// measurement above the budget can never be quoted as if it were on the
-/// production objective.
+/// Production compares the true DAG costs and never regresses relative to
+/// tree alone. A custom policy can compare a different combination of the
+/// two measured costs and program size, or skip the shared pass entirely.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExtractionObjective {
     /// Both objectives ran; the sharing-aware term was cheaper.
     Shared,
     /// Both objectives ran; the tree term was no dearer (ties go to it).
     TreeCheaper,
-    /// Only the tree objective ran: the sharing-aware pass's reach sets
-    /// outgrew [`SHARED_DAG_PASS_BYTE_BUDGET`] and it was abandoned.
+    /// Only the tree objective produced a term. Consult the pass stats to
+    /// distinguish a policy skip from the reach-set memory ceiling.
     TreeOnly,
     /// The choices were supplied from outside the two-objective DP — a
     /// `Reranker`'s. Neither objective's pass ran.
@@ -1348,8 +1390,8 @@ pub struct SharedPassStats {
 pub struct ExtractionReport {
     /// Which term was returned.
     pub objective: ExtractionObjective,
-    /// The sharing-aware pass's accounting; `None` only under
-    /// [`ExtractionObjective::External`], where no pass ran.
+    /// Absent when a policy skipped the pass or choices came from an
+    /// external reranker. Present even when the pass hit its memory limit.
     pub shared_pass: Option<SharedPassStats>,
     /// What the winning arm's DP believed it had chosen, against the term it
     /// actually named. `None` only under [`ExtractionObjective::External`],
@@ -1580,15 +1622,10 @@ pub fn extract<C: CostFunction>(
 /// would have paid for itself upstream is still passed over. What it is not is
 /// an approximation of the *objective*: nothing here charges for sharing.
 ///
-/// Both objectives are run and **the cheaper term by true `dag_cost` wins**,
-/// ties going to the tree pass. So the returned DAG cost can only be lower
-/// than the pre-#1116 extractor's, never higher — no-regression is structural
-/// rather than empirical, at the price of a second DP pass over a graph
-/// extraction walks once per compile. The one exception is loud: the shared
-/// pass holds its reach sets under [`SHARED_DAG_PASS_BYTE_BUDGET`], and a
-/// graph whose sets outgrow it gets the tree term with
-/// [`ExtractionObjective::TreeOnly`] in [`ExtractedDAG::report`] — never
-/// the same `Vec` under a different objective.
+/// The stock policy runs both objectives, returning the cheaper term by
+/// true DAG cost with ties going to the tree pass. Custom policies can
+/// change this objective and the decision to run the second pass. The
+/// reach-set limit applies regardless of model ([SHARED_DAG_PASS_BYTE_BUDGET]).
 pub fn extract_dag_scoped<C: CostFunction>(
     egraph: &EGraph,
     root: EClassId,
@@ -1609,29 +1646,57 @@ pub(crate) fn extract_dag_over<C: CostFunction>(
     problem: Problem<'_>,
     pricing: &Pricing<'_, C>,
 ) -> ExtractedDAG {
+    extract_recorded(problem, pricing, Insertion, || (), |_, _, _| {})
+}
+
+/// Both production and witness replay use this driver. The recorder is
+/// created only for a pass that actually runs. A finished term is observed
+/// after repricing and before the choice between settled terms.
+pub(crate) fn extract_recorded<C: CostFunction, T: TieBreak + Copy, R: StageRecorder>(
+    problem: Problem<'_>,
+    pricing: &Pricing<'_, C>,
+    ties: T,
+    record: impl Fn() -> R,
+    mut finished: impl FnMut(R, &[Option<usize>], ChoiceCost),
+) -> ExtractedDAG {
     let Pricing { costs, shape } = *pricing;
     let at = problem;
-    let tree = costed(
-        at,
-        tree_dp_pass(problem, &mut Dp::production(costs, shape)),
-        CostScale::Tree,
-        pricing,
-    );
-    let pass = shared_dag_dp_pass(
-        problem,
-        &mut Dp::production(costs, shape),
-        SHARED_DAG_PASS_BYTE_BUDGET,
-    );
+    let mut dp = Dp::new(costs, shape, ties, record());
+    let tree = costed(at, tree_dp_pass(problem, &mut dp), CostScale::Tree, pricing);
+    finished(dp.into_recorder(), &tree.choices, tree.cost);
+    let policy = costs.extraction();
+    if !policy.try_shared(decision::pass::Inputs {
+        fixed: 1,
+        classes: at.graph().len() as u128,
+        nodes: tree.selection.len() as u128,
+        repeated: tree.cost.tree.saturating_sub(tree.cost.dag) as u128,
+    }) {
+        return assemble(tree, ExtractionObjective::TreeOnly, None);
+    }
+    let mut run = Dp::new(costs, shape, ties, record());
+    let pass = shared_dag_dp_pass(problem, &mut run, SHARED_DAG_PASS_BYTE_BUDGET);
     let stats = Some(pass.stats);
     let Some(dp) = pass.outcome else {
         return assemble(tree, ExtractionObjective::TreeOnly, stats);
     };
     let shared = costed(at, dp, CostScale::Dag, pricing);
+    finished(run.into_recorder(), &shared.choices, shared.cost);
     // The comparison is between two *re-costed* terms, never between the two
     // DPs' own tables: those are on different scales (`CostScale`). Both sides
     // here are `Selection::price` of a settled term under the same `costs`
     // and the same `shape`, so the min is like against like.
-    if shared.cost.dag < tree.cost.dag {
+    let score = |site, term: &CostedChoices| {
+        policy.settled(
+            site,
+            decision::choice::Inputs {
+                tree: term.cost.tree as u128,
+                dag: term.cost.dag as u128,
+                nodes: term.selection.len() as u128,
+            },
+        )
+    };
+    let tree_score = score(Site::Tree, &tree);
+    if score(Site::Shared, &shared) < tree_score {
         return assemble(shared, ExtractionObjective::Shared, stats);
     }
     assemble(tree, ExtractionObjective::TreeCheaper, stats)
@@ -1835,9 +1900,15 @@ fn assemble(
 }
 
 /// One node's weighted own cost under `shape`.
-fn weighted_own<C: CostFunction>(costs: &C, node: &ENode, weight: u64) -> usize {
-    usize::try_from((costs.node_cost(node, None) as u64).saturating_mul(weight))
-        .unwrap_or(usize::MAX)
+fn weighted_own<C: CostFunction>(
+    costs: &C,
+    node: &ENode,
+    variance: Variance,
+    weight: u64,
+) -> usize {
+    costs
+        .extraction()
+        .own(node, variance, costs.node_cost(node, None), weight)
 }
 
 /// **What `node`'s children cost per evaluation of `node`**, from each
@@ -1901,7 +1972,7 @@ fn below(
             let arms = match demand {
                 Demand::Then => if_true,
                 Demand::Else => if_false,
-                Demand::Either => if_arms_price(if_true, if_false),
+                Demand::Either => costs.extraction().arms(if_true, if_false),
             };
             mask.saturating_add(arms)
         }
@@ -1916,12 +1987,6 @@ enum Scoped {
     Plain,
     Fold { trips: u64 },
     If(Demand),
-}
-
-/// What an `If`'s two arm scopes cost together: their average, rounded half
-/// up, which is what [`below`] charges for the arms of a tree.
-fn if_arms_price(if_true: usize, if_false: usize) -> usize {
-    if_true.saturating_add(if_false).saturating_add(1) / 2
 }
 
 /// The two policy knobs the DP passes read, plus the trace they write.
@@ -1939,6 +2004,7 @@ pub(crate) struct Dp<'a, C, T, R> {
     rec: R,
 }
 
+#[cfg(test)]
 impl<'a, C> Dp<'a, C, Insertion, ()> {
     /// Production's instance: ties to insertion order, nothing recorded.
     pub(crate) fn production(costs: &'a C, shape: LatticeShape) -> Self {
@@ -1952,9 +2018,7 @@ impl<'a, C> Dp<'a, C, Insertion, ()> {
 }
 
 impl<'a, C, T, R> Dp<'a, C, T, R> {
-    /// A research instance: the same DP under another tie-break, writing to
-    /// `rec`.
-    #[cfg(any(test, feature = "provenance-journal"))]
+    /// The same DP under a chosen tie-break, writing to `rec`.
     pub(crate) fn new(costs: &'a C, shape: LatticeShape, ties: T, rec: R) -> Self {
         Self {
             costs,
@@ -1965,9 +2029,55 @@ impl<'a, C, T, R> Dp<'a, C, T, R> {
     }
 
     /// The trace the passes wrote, once they are done with it.
-    #[cfg(any(test, feature = "provenance-journal"))]
     pub(crate) fn into_recorder(self) -> R {
         self.rec
+    }
+}
+
+/// Physical measurements of a candidate, before ranking.
+struct Estimate {
+    cost: usize,
+    own: usize,
+    var: Variance,
+}
+
+impl<C: CostFunction, T, R: StageRecorder> Dp<'_, C, T, R> {
+    fn priced(
+        &mut self,
+        scale: CostScale,
+        candidate: Candidate,
+        problem: Problem<'_>,
+        Estimate { cost, own, var }: Estimate,
+    ) -> Priced {
+        let policy = self.costs.extraction();
+        let site = match scale {
+            CostScale::Tree => Site::TreeMember(candidate.class(), candidate.idx()),
+            CostScale::Dag => Site::SharedMember(candidate.class(), candidate.idx()),
+        };
+        // With the identity row the remaining observations have no users.
+        let rank = if policy.member == decision::member::Weights::BY_WORK && !policy.trace.enabled()
+        {
+            cost as u128
+        } else {
+            policy.rank(
+                site,
+                decision::member::Inputs {
+                    work: cost as u128,
+                    local: own as u128,
+                    dependencies: problem.graph().children(candidate).len() as u128,
+                    evaluations: u128::from(self.shape.evals(var)),
+                },
+            )
+        };
+        let priced = Priced {
+            rank,
+            cost,
+            own,
+            var,
+        };
+        self.rec
+            .candidate(candidate.class(), candidate.idx(), &priced);
+        priced
     }
 }
 
@@ -2044,15 +2154,15 @@ impl TieBreak for Canonical {
 /// Production's instance is `()`, whose methods are empty and inline away —
 /// the pass allocates nothing and branches nowhere for a trace nobody reads.
 pub(crate) trait StageRecorder {
-    /// One candidate priced: its DP cost and its weighted own cost.
-    fn candidate(&mut self, class: EClassId, idx: usize, cost: usize, own: usize);
+    /// Total work, weighted local work and the rank used to compare candidates.
+    fn candidate(&mut self, class: EClassId, idx: usize, price: &Priced);
     /// The candidate the class settled on.
     fn settled(&mut self, class: EClassId, idx: usize);
 }
 
 impl StageRecorder for () {
     #[inline]
-    fn candidate(&mut self, _: EClassId, _: usize, _: usize, _: usize) {}
+    fn candidate(&mut self, _: EClassId, _: usize, _: &Priced) {}
     #[inline]
     fn settled(&mut self, _: EClassId, _: usize) {}
 }
@@ -2074,6 +2184,10 @@ impl StageRecorder for () {
 /// conditional can be cheaper than an arm. Revisit choices to a local
 /// fixed point before exposing the component to its consumers.
 trait Settling {
+    /// Bound on rank from a child paid at least once. Other coefficients
+    /// are nonnegative, so no unseen feature can reduce it.
+    fn rank_floor(&self, work: usize) -> u128;
+
     /// Price `candidate`, whose e-node is `node`. Every child class is
     /// settled, and none of them is the candidate's own.
     fn price(&mut self, candidate: Candidate, node: &ENode) -> Priced;
@@ -2095,13 +2209,15 @@ trait Settling {
 /// A changed witness reprices its selected readers in dependency order.
 /// Direct self-references can never supply a finite witness.
 #[derive(Clone, Copy)]
-struct Priced {
+pub(crate) struct Priced {
+    /// Comparison score. Only physical costs propagate up the graph.
+    pub(crate) rank: u128,
     /// The candidate's DP cost.
-    cost: usize,
+    pub(crate) cost: usize,
     /// Its weighted own cost.
-    own: usize,
+    pub(crate) own: usize,
     /// Its variance, [`node_variance`] over its children's chosen forms.
-    var: Variance,
+    pub(crate) var: Variance,
 }
 
 /// What a settlement tracks beside the problem it settles: the candidates it
@@ -2121,7 +2237,7 @@ struct Settlement<'a, S> {
     /// classes settle in id order, and under `Insertion` that settle order is
     /// what picks the incumbent, so the key must stay the id the e-graph
     /// gave and not the position the class holds in the root's reach.
-    heap: BinaryHeap<Reverse<(usize, EClassId, Live)>>,
+    heap: BinaryHeap<Reverse<(u128, EClassId, Live)>>,
 }
 
 impl<'a, S: Settling> Settlement<'a, S> {
@@ -2148,8 +2264,8 @@ impl<'a, S: Settling> Settlement<'a, S> {
         let takes = match self.best[live] {
             None => true,
             Some((incumbent_priced, incumbent)) => {
-                priced.cost < incumbent_priced.cost
-                    || (priced.cost == incumbent_priced.cost
+                priced.rank < incumbent_priced.rank
+                    || (priced.rank == incumbent_priced.rank
                         && self.pricer.prefer(class, incumbent, idx))
             }
         };
@@ -2157,7 +2273,7 @@ impl<'a, S: Settling> Settlement<'a, S> {
             return;
         }
         self.best[live] = Some((priced, idx));
-        self.heap.push(Reverse((priced.cost, class, live)));
+        self.heap.push(Reverse((priced.rank, class, live)));
     }
 
     fn run(mut self) -> Option<DpOutcome> {
@@ -2184,12 +2300,12 @@ impl<'a, S: Settling> Settlement<'a, S> {
                     }
                 }
             }
-            while let Some(Reverse((cost, _, live))) = self.heap.pop() {
+            while let Some(Reverse((rank, _, live))) = self.heap.pop() {
                 if !pending[live] {
                     continue;
                 }
                 let (priced, idx) = self.best[live].expect("queued class has a price");
-                if priced.cost != cost {
+                if priced.rank != rank {
                     continue;
                 }
                 let chosen = graph.candidate(live, idx).expect("priced candidate exists");
@@ -2299,12 +2415,16 @@ struct TreePricer<'a, 'c, C, T, R> {
 }
 
 impl<C: CostFunction, T: TieBreak, R: StageRecorder> Settling for TreePricer<'_, '_, C, T, R> {
+    fn rank_floor(&self, work: usize) -> u128 {
+        work as u128 * u128::from(self.dp.costs.extraction().member.work)
+    }
+
     fn price(&mut self, candidate: Candidate, node: &ENode) -> Priced {
         let egraph = self.problem.egraph();
         let var = node_variance(egraph, node, &self.var, candidate.class());
         let twin = node.literal_twin(|class| self.chosen[egraph.find(class).index()]);
         let form = twin.as_ref().unwrap_or(node);
-        let own = weighted_own(self.dp.costs, form, self.dp.shape.evals(var));
+        let own = weighted_own(self.dp.costs, form, var, self.dp.shape.evals(var));
         let cost = match node {
             ENode::At { .. } | ENode::Pair(_) | ENode::Lift { .. } => {
                 unreachable!("a collection cannot occur inside a scalar expression")
@@ -2346,10 +2466,12 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder> Settling for TreePricer<'_,
                 ))
             }
         };
-        self.dp
-            .rec
-            .candidate(candidate.class(), candidate.idx(), cost, own);
-        Priced { cost, own, var }
+        self.dp.priced(
+            CostScale::Tree,
+            candidate,
+            self.problem,
+            Estimate { cost, own, var },
+        )
     }
 
     fn prefer(&self, class: EClassId, incumbent: usize, challenger: usize) -> bool {
@@ -2502,7 +2624,13 @@ impl ReachSets {
     /// set and what both arms read. The sum of their `own` is the second
     /// return value. Walks the three sets; the marks are cleared before it
     /// returns.
-    fn if_scope(&mut self, mask: Live, if_true: Live, if_false: Live) -> (usize, usize) {
+    fn if_scope(
+        &mut self,
+        mask: Live,
+        if_true: Live,
+        if_false: Live,
+        prices: &decision::Extraction,
+    ) -> (usize, usize) {
         const IN_MASK: u8 = 1;
         const IN_TRUE: u8 = 2;
         const IN_FALSE: u8 = 4;
@@ -2545,7 +2673,7 @@ impl ReachSets {
             }
         }
         self.walked = members;
-        (if_arms_price(only_true, only_false), kept)
+        (prices.arms(only_true, only_false), kept)
     }
 
     /// Replace `scratch` with the classes the children's sets hold beyond
@@ -2713,15 +2841,21 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder> SharedPricer<'_, '_, C, T, 
 }
 
 impl<C: CostFunction, T: TieBreak, R: StageRecorder> Settling for SharedPricer<'_, '_, C, T, R> {
+    fn rank_floor(&self, work: usize) -> u128 {
+        work as u128 * u128::from(self.dp.costs.extraction().member.work)
+    }
+
     fn price(&mut self, candidate: Candidate, node: &ENode) -> Priced {
         let egraph = self.problem.egraph();
         let var = node_variance(egraph, node, &self.var, candidate.class());
         let twin = node.literal_twin(|class| self.chosen[egraph.find(class).index()]);
         let form = twin.as_ref().unwrap_or(node);
-        let own = weighted_own(self.dp.costs, form, self.dp.shape.evals(var));
+        let own = weighted_own(self.dp.costs, form, var, self.dp.shape.evals(var));
         let (own, below) = match self.if_operands(candidate, node) {
             Some([mask, if_true, if_false]) => {
-                let (half, kept) = self.sets.if_scope(mask, if_true, if_false);
+                let (half, kept) =
+                    self.sets
+                        .if_scope(mask, if_true, if_false, self.dp.costs.extraction());
                 (own.saturating_add(half), kept)
             }
             None => match self.fold_scope(candidate, node, form) {
@@ -2734,10 +2868,12 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder> Settling for SharedPricer<'
             },
         };
         let cost = own.saturating_add(below);
-        self.dp
-            .rec
-            .candidate(candidate.class(), candidate.idx(), cost, own);
-        Priced { cost, own, var }
+        self.dp.priced(
+            CostScale::Dag,
+            candidate,
+            self.problem,
+            Estimate { cost, own, var },
+        )
     }
 
     fn prefer(&self, class: EClassId, incumbent: usize, challenger: usize) -> bool {
@@ -2759,7 +2895,8 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder> Settling for SharedPricer<'
         let me = candidate.live();
         let set = match self.if_operands(candidate, picked) {
             Some([mask, if_true, if_false]) => {
-                self.sets.if_scope(mask, if_true, if_false);
+                self.sets
+                    .if_scope(mask, if_true, if_false, self.dp.costs.extraction());
                 self.sets.scratch.push(
                     u32::try_from(me.index())
                         .expect("a live index is below the e-graph's u32 class count"),
@@ -3173,7 +3310,7 @@ mod tests {
             let mut min_own = 0usize;
             for (idx, node) in nodes.iter().enumerate() {
                 let node_var = node_variance(egraph.as_frozen(), node, &best_var, canonical);
-                let own = weighted_own(costs, node, shape.evals(node_var));
+                let own = weighted_own(costs, node, node_var, shape.evals(node_var));
                 let this_node_cost = match node {
                     ENode::Partition { .. }
                     | ENode::Collect { .. }
@@ -3357,8 +3494,8 @@ mod tests {
         #[derive(Default)]
         struct Prices(Vec<(EClassId, usize)>);
         impl StageRecorder for Prices {
-            fn candidate(&mut self, class: EClassId, _idx: usize, cost: usize, _own: usize) {
-                self.0.push((class, cost));
+            fn candidate(&mut self, class: EClassId, _idx: usize, price: &Priced) {
+                self.0.push((class, price.cost));
             }
             fn settled(&mut self, _: EClassId, _: usize) {}
         }
@@ -3407,8 +3544,8 @@ mod tests {
         #[derive(Default)]
         struct Prices(Vec<(EClassId, usize, usize)>);
         impl StageRecorder for Prices {
-            fn candidate(&mut self, class: EClassId, _idx: usize, cost: usize, own: usize) {
-                self.0.push((class, cost, own));
+            fn candidate(&mut self, class: EClassId, _idx: usize, price: &Priced) {
+                self.0.push((class, price.cost, price.own));
             }
             fn settled(&mut self, _: EClassId, _: usize) {}
         }
@@ -3926,6 +4063,56 @@ mod tests {
     }
 
     #[test]
+    fn external_swap_rounds_are_priced_without_overriding_the_objective() {
+        use std::sync::{Arc, Mutex};
+        let mut graph = EGraph::new();
+        let x = graph.add(ENode::Var(0));
+        let two = graph.add(ENode::constant(2.0));
+        let sum = graph.add(ENode::apply(OpKind::Add, &[x, x]));
+        let product = graph.add(ENode::apply(OpKind::Mul, &[x, two]));
+        let root = graph.union(sum, product);
+        graph.rebuild();
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let mut model = decision::SearchModel::default().observe(move |obs| {
+            log.lock().unwrap().push((obs.site, obs.score));
+        });
+        let run = |m: &decision::SearchModel, costs: &CostModel| {
+            let reranker = TableReranker { costs };
+            let extractor = IncrementalExtractor::with_policy(&reranker, &m.costs.extraction);
+            let (score, dag) = extractor.extract_choices_only(&graph, root);
+            let (arena, r) = dag.to_selection().to_arena(graph.as_frozen());
+            (score, arena.at(r).kind())
+        };
+        model.extraction_mut().refine_round.fixed = 2;
+        let mut costs = CostModel::latency_prior();
+        let (_, initial) = run(&model, &costs);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [(Site::RefineRound, 2), (Site::KeepWitness, 1)]
+        );
+        // Make the bootstrap form expensive, regardless of class member order.
+        costs.set_cost(initial, 100);
+        let (start, _) = run(&model, &costs);
+        seen.lock().unwrap().clear();
+        model.extraction_mut().refine_round = decision::round::Weights {
+            completed: 2,
+            ..decision::round::Weights::ZERO
+        };
+        let (price, chosen) = run(&model, &costs);
+        assert!(price < start);
+        assert_ne!(chosen, initial);
+        let rounds: Vec<_> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(site, cost)| (*site == Site::RefineRound).then_some(*cost))
+            .collect();
+        assert_eq!(rounds, [0, 2]);
+    }
+
+    #[test]
     fn swap_search_reproduces_extract_dags_choice_on_a_cost_ambiguous_class() {
         // Same setup as `extract_latency_prior_picks_cheaper_equivalent_form`:
         // x+x and x*2 are unioned, so the class has a genuine choice to make.
@@ -3945,7 +4132,9 @@ mod tests {
         let dag = extract_dag(&egraph, merged, &costs);
 
         let reranker = TableReranker { costs: &costs };
-        let extractor = IncrementalExtractor::new(&reranker, 8);
+        let mut policy = decision::Extraction::default();
+        policy.refine_limit.fixed = 8;
+        let extractor = IncrementalExtractor::with_policy(&reranker, &policy);
         let (search_cost, extraction) = extractor.extract_choices_only(&egraph, merged);
         let (arena, root) = extraction.to_selection().to_arena(egraph.as_frozen());
 
@@ -3975,7 +4164,9 @@ mod tests {
         let (egraph, merged, _n1) = cyclic_capable_egraph();
         let costs = CostModel::latency_prior();
         let reranker = TableReranker { costs: &costs };
-        let extractor = IncrementalExtractor::new(&reranker, 8);
+        let mut policy = decision::Extraction::default();
+        policy.refine_limit.fixed = 8;
+        let extractor = IncrementalExtractor::with_policy(&reranker, &policy);
         let (_cost, extraction) = extractor.extract_choices_only(&egraph, merged);
         let (arena, root) = extraction.to_selection().to_arena(egraph.as_frozen());
         assert!(arena.term(root).node_count() <= arena.len());
@@ -4979,7 +5170,12 @@ mod tests {
 
         let own = |c: EClassId| -> usize {
             let pick = dp.choices[c.index()].unwrap();
-            weighted_own(&costs, egraph.nodes(c).nth(pick).unwrap(), 1)
+            weighted_own(
+                &costs,
+                egraph.nodes(c).nth(pick).unwrap(),
+                Variance::CONST,
+                1,
+            )
         };
         assert_eq!(
             dp.root_cost,
@@ -5004,8 +5200,8 @@ mod tests {
         #[derive(Default)]
         struct Prices(Vec<(EClassId, usize, usize)>);
         impl StageRecorder for Prices {
-            fn candidate(&mut self, class: EClassId, _idx: usize, cost: usize, own: usize) {
-                self.0.push((class, cost, own));
+            fn candidate(&mut self, class: EClassId, _idx: usize, price: &Priced) {
+                self.0.push((class, price.cost, price.own));
             }
             fn settled(&mut self, _: EClassId, _: usize) {}
         }
@@ -5059,8 +5255,8 @@ mod tests {
         #[derive(Default)]
         struct Prices(Vec<(EClassId, usize, usize)>);
         impl StageRecorder for Prices {
-            fn candidate(&mut self, class: EClassId, _idx: usize, cost: usize, own: usize) {
-                self.0.push((class, cost, own));
+            fn candidate(&mut self, class: EClassId, _idx: usize, price: &Priced) {
+                self.0.push((class, price.cost, price.own));
             }
             fn settled(&mut self, _: EClassId, _: usize) {}
         }

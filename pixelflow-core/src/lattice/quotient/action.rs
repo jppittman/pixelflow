@@ -1,6 +1,6 @@
 //! Finite folds weighted by an action. A field describes the whole sum or
 //! other commutative reduction. Pricing determines which digits are shared.
-use super::{Pricing, ProductCost, ProductField, Rates, Schedule, Source, Stages, Use, quotient};
+use super::{Pricing, ProductField, Schedule, Source, Stages, Use, quotient};
 use crate::{Kernel as K, Lattice, LatticeKernel, Monoid};
 use alloc::vec;
 use pixelflow_ir::Fold;
@@ -139,36 +139,6 @@ impl Residue {
     }
 }
 
-struct Cost {
-    width: u32,
-    usage: Use,
-    points: u64,
-    rates: Rates,
-}
-impl ProductCost for Cost {
-    fn direct(&self) -> Option<u64> {
-        Some(self.factor(0, 0, self.width))
-    }
-    fn factor(&self, _: u32, _: u32, radix: u32) -> u64 {
-        let visits = u128::from(self.points + u64::from(self.rates.occupancy)) * u128::from(radix);
-        // A term computes a residue, a component transformation and
-        // a reduction. Charge a minimum for preparing each new plane.
-        // These heuristic ratios affect selection only. See the paired
-        // timings in docs/results/2026-12-17-periodic-actions.md.
-        const TERM: u128 = 64;
-        const PLANE: u128 = 128 * TERM;
-        let setup = match self.usage {
-            Use::Prepared => 0,
-            Use::Once => u128::from(self.rates.setup) + TERM * u128::from(self.rates.expansion),
-        };
-        let total = setup
-            + u128::from(self.rates.launch).max(PLANE)
-            + visits * TERM
-            + u128::from(self.points) * u128::from(self.rates.index);
-        total.min(u128::from(u64::MAX)) as u64
-    }
-}
-
 impl<A: Action> Weighted<A> {
     /// Construct a weighted reduction without sampling the input.
     pub fn new(value: K, index: &K, action: A) -> Result<Self, &'static str> {
@@ -238,19 +208,13 @@ impl<A: Action> ProductField for Weighted<A> {
     }
     fn schedule(&self, extent: [u32; 2], pricing: Pricing<'_>) -> Schedule {
         let scalar = self.direct(extent);
-        let [n, c] = extent;
+        let n = extent[0];
         let digits = match pricing {
             Pricing::Custom(cost) => self.exponent.choose(&scalar, n, cost),
-            Pricing::Target(usage, rates) => self.exponent.choose(
-                &scalar,
-                n,
-                &Cost {
-                    width: n,
-                    usage,
-                    points: u64::from(n) * u64::from(c),
-                    rates,
-                },
-            ),
+            Pricing::Target(usage, rates) => {
+                self.exponent
+                    .choose(&scalar, n, &rates.matrix().periodic(usage, extent))
+            }
         };
         if digits.len() < 2 {
             return Schedule::Direct(scalar);
