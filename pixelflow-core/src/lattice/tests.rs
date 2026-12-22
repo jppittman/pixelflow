@@ -548,7 +548,7 @@ mod uniforms {
             block.set(cx, values[0]).expect("cx is an argument");
             block.set(cy, values[1]).expect("cy is an argument");
             block.set(r, values[2]).expect("r is an argument");
-            assert_eq!(block.get(r), Ok(values[2]));
+            assert_eq!(block.get(r), Ok(Some(values[2])));
             let plane = lattice.collapse(&p1.with_uniforms(&block));
             for (i, got) in plane.buffer().iter().enumerate() {
                 let (x, y) = ((i % 16) as f32, (i / 16) as f32);
@@ -569,12 +569,20 @@ mod uniforms {
         let program = Manifold::compile(&k, [4, 4]);
         let mut block = program.block();
         let stranger = Uniform::new(0.0);
-        assert_eq!(
+        assert!(matches!(
             block.set(stranger, 1.0),
-            Err(crate::UnknownUniform(stranger.identity()))
-        );
+            Err(crate::WrongArguments::Unknown(crate::UnknownUniform(id)))
+                if id == stranger.identity()
+        ));
         assert!(block.get(stranger).is_err());
-        assert_eq!(block.set(cx, 1.0), Ok(()));
+        block.set(cx, 1.0).expect("cx is declared");
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(matches!(
+                block.set(cx, value),
+                Err(crate::WrongArguments::Inadmissible(_))
+            ));
+        }
+        assert_eq!(block.get(cx), Ok(Some(1.0)), "a refusal writes nothing");
     }
 
     /// A block laid out for one program cannot be handed to another.
@@ -684,10 +692,11 @@ mod uniforms_link_and_oracle {
             "the link holds only what is read"
         );
         let mut block = program.block();
-        assert_eq!(
+        assert!(matches!(
             block.set(phase, 3.0),
-            Err(crate::UnknownUniform(phase.identity()))
-        );
+            Err(crate::WrongArguments::Unknown(crate::UnknownUniform(id)))
+                if id == phase.identity()
+        ));
         block.set(cx, 2.0).expect("cx is read");
         let plane = Lattice::frame(4, 1).collapse(&program.with_uniforms(&block));
         assert_eq!(plane.buffer(), &[2.0, 1.0, 0.0, 1.0]);
@@ -758,9 +767,9 @@ fn resident_row_respects_nonzero_origins_and_partial_tails() {
         [[1, 1], [2, 1]],
     );
     let mut out = [-1.; 8];
-    line.collapse_into(IndexRange::new(3, 0, 6, 1), &mut out[1..7]);
+    Lattice::from_buffer(IndexRange::new(3, 0, 6, 1), &mut out[1..7]).collapse(&line);
     assert_eq!(out, [-1., 6., 8., 10., 12., 14., 16., -1.]);
-    line.collapse_into(IndexRange::new(0, 0, 1, 1), &mut out[..1]);
+    Lattice::from_buffer(IndexRange::new(0, 0, 1, 1), &mut out[..1]).collapse(&line);
     assert_eq!(out[0], 0.);
 }
 
@@ -774,6 +783,71 @@ fn portable_uniform_block_matches_native_link_order() {
     let mut portable = UniformBlock::for_kernel(&field);
     assert_eq!(portable.values(), native.block().values());
     portable.set(a, 7.).unwrap();
-    assert_eq!(portable.get(a).unwrap(), 7.);
-    assert_eq!(portable.get(b).unwrap(), 5.);
+    assert_eq!(portable.get(a), Ok(Some(7.)));
+    assert_eq!(portable.get(b), Ok(Some(5.)));
+}
+
+static LIFT: pixelflow_ir::arena::Parameter = pixelflow_ir::arena::Parameter {
+    of: "hero",
+    name: "lift",
+    range: None,
+};
+
+#[test]
+fn an_open_argument_runs_once_it_is_bound() {
+    let lift = crate::Uniform::open(&LIFT);
+    let program = Lattice::index(2).compile(&Kernel::x().add(&lift.kernel()));
+    let mut block = program.block();
+    assert_eq!(block.get(lift), Ok(None));
+    block.set(lift, 0.).expect("the program's argument");
+    let plane = Lattice::index(2).collapse(&program.with_uniforms(&block));
+    assert_eq!(
+        plane.buffer()[..],
+        [0., 1.],
+        "zero is a value like any other"
+    );
+}
+
+#[test]
+#[should_panic(expected = "no value was given for `hero.lift`")]
+fn a_program_run_without_a_block_refuses_an_open_argument() {
+    let field = Kernel::x().add(&crate::Uniform::open(&LIFT).kernel());
+    let _plane = Lattice::index(2).bake(&field);
+}
+
+#[test]
+#[should_panic(expected = "no value was given for `hero.lift`")]
+fn a_block_with_an_open_argument_is_refused_when_it_is_bound() {
+    let field = Kernel::x().add(&crate::Uniform::open(&LIFT).kernel());
+    let program = Lattice::index(2).compile(&field);
+    let _bound = program.with_uniforms(&program.block());
+}
+
+#[test]
+fn dense_bake_preserves_global_indices_across_worker_boundaries() {
+    for (width, height) in [(131_079, 1), (65_539, 3), (97, 1025), (1, 65_537)] {
+        let field = Kernel::x().add(&Kernel::y().mul(&Kernel::constant(width as f32)));
+        let result = Lattice::frame(width, height).bake(&field);
+        for (i, &sample) in result.buffer().iter().enumerate() {
+            assert_eq!(sample, i as f32, "{width}x{height} index {i}");
+        }
+    }
+}
+
+#[test]
+fn borrowed_ranges_and_owned_bakes_share_global_indices() {
+    let field = Kernel::x().add(&Kernel::y().mul(&Kernel::constant(100_000.)));
+    let width = 65_539;
+    let program = Manifold::compile(&field, [width as u32, 3]);
+    let mut out = alloc::vec![-1.; width * 3 + 2];
+    Lattice::from_buffer(
+        crate::IndexRange::new(11, 7, width, 3),
+        &mut out[1..=width * 3],
+    )
+    .collapse(&program);
+    assert_eq!(out[0], -1.);
+    assert_eq!(out[width * 3 + 1], -1.);
+    for (i, &v) in out[1..=width * 3].iter().enumerate() {
+        assert_eq!(v, (11 + i % width + (7 + i / width) * 100_000) as f32);
+    }
 }

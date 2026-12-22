@@ -420,6 +420,58 @@ mod tests {
         t.join().unwrap();
     }
 
+    struct CountingWaker(std::sync::atomic::AtomicUsize);
+
+    impl WakeHandler for CountingWaker {
+        fn wake(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn registered_waker(bell: &Doorbell) -> Arc<CountingWaker> {
+        let counting = Arc::new(CountingWaker(std::sync::atomic::AtomicUsize::new(0)));
+        let handler: Arc<dyn WakeHandler> = counting.clone();
+        bell.wake_on_disconnect(&handler);
+        counting
+    }
+
+    #[test]
+    fn wake_the_registered_waker_when_the_last_ring_drops() {
+        let (ring, bell) = Doorbell::new();
+        let waker = registered_waker(&bell);
+        drop(ring);
+        assert_eq!(waker.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn not_wake_the_registered_waker_while_a_ring_clone_is_alive() {
+        let (ring, bell) = Doorbell::new();
+        let waker = registered_waker(&bell);
+        let clone = ring.clone();
+        drop(ring);
+        assert_eq!(waker.0.load(Ordering::SeqCst), 0);
+        drop(clone);
+        assert_eq!(waker.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn not_wake_the_registered_waker_when_shutdown_was_already_requested() {
+        let (ring, bell) = Doorbell::new();
+        let waker = registered_waker(&bell);
+        assert!(ring.shutdown());
+        drop(ring);
+        assert_eq!(waker.0.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn not_wake_the_registered_waker_when_the_consumer_is_already_gone() {
+        let (ring, bell) = Doorbell::new();
+        let waker = registered_waker(&bell);
+        drop(bell);
+        drop(ring);
+        assert_eq!(waker.0.load(Ordering::SeqCst), 0);
+    }
+
     /// The property the doorbell exists for: a value published before ring()
     /// is visible to the consumer that wait()/poll() releases — across many
     /// sleep/wake cycles, so both the parked and the caught-before-park paths

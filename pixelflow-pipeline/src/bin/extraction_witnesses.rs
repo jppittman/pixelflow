@@ -190,8 +190,8 @@ fn dag_cost(arena: &ExprArena, root: ExprId) -> usize {
     arena
         .at(root)
         .descendants()
-        .filter_map(|n| match (*n, n.child_count()) {
-            (ExprData::Op(k), 1..=3) => Some(model.cost(k)),
+        .filter_map(|n| match (n.get(), n.child_count()) {
+            (ExprData::Op(k), 1..=3) => Some(model.cost(*k)),
             _ => None,
         })
         .sum()
@@ -355,7 +355,8 @@ fn node_label(egraph: &EGraph, class: EClassId, idx: usize) -> String {
         return format!("<idx {idx} of {}>", egraph.nodes(class).count());
     };
     match node {
-        ENode::Extent(_)
+        ENode::Partition { .. }
+        | ENode::Extent(_)
         | ENode::Collect { .. }
         | ENode::Pair(_)
         | ENode::At { .. }

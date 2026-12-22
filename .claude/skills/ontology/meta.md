@@ -42,7 +42,8 @@
   representable. A domain confusion produces plausible pixels and deserves a
   type. The canonical cases are `Var(u8)`'s magic ranges, one `f32` lane
   carrying numbers, integers and masks at once, a `Const` carrying metadata,
-  a label kept unique by naming convention, and `Args` bound by position.
+  and a label kept unique by naming convention. (`Args` bound by position was
+  one until 2026-12-21.)
 - **Lives:** CLAUDE.md, "Denote before you build" and "Subtract before you
   add"; `desloppify/rules/invariant-in-comment.json`.
 

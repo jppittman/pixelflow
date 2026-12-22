@@ -12,6 +12,13 @@ use wasm_encoder::{Instruction::*, *};
 
 type Error = Box<dyn std::error::Error>;
 const LANES: u32 = 4;
+
+/// Register width used by the SIMD emitter and its lattice schedule.
+#[must_use]
+pub const fn simd_bytes() -> usize {
+    LANES as usize * size_of::<f32>()
+}
+
 const FIRST: u32 = 0;
 const END: u32 = 1;
 const TABLES: u32 = 2;

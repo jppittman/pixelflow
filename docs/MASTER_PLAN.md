@@ -80,6 +80,11 @@ canonicalize each optimization unit
   An exact whole-sample [X period](../pixelflow-ir/src/kernel.rs) permits
   integer wraparound. Small cycles become discrete manifolds whose kernels
   use the same traversal as live fields.
+  Sampled loops use a row per second. The [resampling field](../pixelflow-core/src/lattice/manifold.rs)
+  keeps the source tap and fractional phase separate. [Periodic pulls](../pixelflow-core/src/lattice/backend/cpu.rs)
+  use the existing raster fill for partial rows and cycle boundaries.
+  Crossfade windows pull complementary gain fields on the same clock.
+  A replacement received during a fade starts on its end sample.
   An [audio window](../pixelflow-runtime/src/audio.rs) receives bound sounds
   through an ordered SPSC port. Each device pull snapshots pending presentations
   per window. The latest one establishes a new origin on the sample clock.
@@ -181,6 +186,8 @@ three experiments that can be evaluated independently.
    contour. See the [Foldlight measurements](results/2026-12-14-foldlight.md).
 2. The [lattice backend](../pixelflow-core/src/lattice/backend/mod.rs) selects CPU
    or Metal for native compilation. Both use the runtime optimizer.
+   CPU bake compiles the field and calls `collapse`. Owned tables and borrowed ranges use the same `Lattice::from_buffer(range, out).collapse(&program)` traversal.
+   Native CPU bake shares the calling thread’s persistent raster pool with graphics. It partitions dense storage into contiguous worker ranges and recovers global lattice coordinates at each row boundary. Metal owns its dispatch independently.
    Native and WASI share the [Manifold](../pixelflow-core/src/lattice/manifold.rs)
    region compiler, table directory and index ranges. The WASI JIT emits
    SIMD128 entries with a sample origin and output pitch.
@@ -207,14 +214,14 @@ three experiments that can be evaluated independently.
    setup for fresh and repeated shader sources. The benchmark measures
    neither presented frame rate nor energy consumption.
 
-The [browser scheduler adapter](../actor-scheduler-web/intent.md) drives the
-main actor from browser callbacks. Its [shared-memory probe](../actor-scheduler-web/examples/shared/mod.rs)
-launches the same `troupe!` topology machinery as native applications. Two
-dedicated workers exchange owned Rust buffers with each other and the main
-actor through SPSC mailboxes. The [browser host](../pixelflow-runtime/web/README.md) links a scene and optional audio windows through the [exporter](../pixelflow-runtime/src/platform/export.rs).
-The [WASI driver](../pixelflow-runtime/src/platform/web.rs) runs Foldlight through the same EngineTroupe, simulation, draw transducer,
-window keeper and coordinator. Native and WASI use the same [persistent raster transducers](../pixelflow-graphics/src/render/raster/mod.rs)
-to claim bands and populate PlaneCache tiles on demand. WebGPU captures
+The [WASI driver](../pixelflow-runtime/src/platform/web/mod.rs) drives the main
+actor from browser callbacks (`WebWaker`) and launches the same `troupe!`
+topology machinery as native applications (`WebWorkers`). The
+[browser host](../pixelflow-runtime/src/platform/web/README.md) runs scenes compiled through
+`Lattice<Cpu>` or `Lattice<WebGpu>` and optional audio windows, running Foldlight
+through the same EngineTroupe, simulation, draw transducer, window keeper and
+coordinator. Native and WASI use the same [persistent raster transducers](../pixelflow-core/src/raster/mod.rs)
+to claim bands and populate PlaneCache tiles on demand. Single-row packed frames claim contiguous spans of 1024 words, preserving global X and excluding padding. WebGPU captures
 complete tables from that cache for its first upload. The browser principal submits WebGPU commands. Both platforms skip
 unchanged scene bindings. An AudioWorklet pulls the shared Rust mixer at
 the device rate and evaluates finite effects and repeating music as SIMD fields.
@@ -415,6 +422,64 @@ shares definitions independent of the column binder. Dynamic bounds, nested
 reductions, tails and unsupported schedules retain the ordinary traversal.
 The grouping rule is specialized to ordered collection. Extending it to other
 targets requires target-specific pricing and execution tests.
+
+### Inverse images of a finite fold
+
+The [order analysis](../pixelflow-search/src/egraph/quotient.rs) describes
+a mask by its operands and a subset of less, equal and greater. Intersections
+and unions require the same pair, with their order corrected when necessary.
+The [fold rule](../pixelflow-search/src/egraph/fold_rules/fiber.rs)
+can pull the body back to one point when equality singles out a binder.
+A translation or reflection by an outer index works under a proof that
+the endpoint sums remain exact. The [example](../pixelflow-core/examples/fibers.rs)
+applies this law to two weighted inputs. See the [limits and timings](results/2026-12-17-inverse-images.md).
+
+### Products of a finite demand and reduction
+
+An ordered column can have several equivalent implementations. The scalar
+cache keeps symbolic extents. [Binding a finite demand](../pixelflow-search/src/egraph/traversal/products.rs)
+uses the same collection heads in a graph owned by that demand. Prime factors
+generate smaller quotient domains. Reassociation discovers every composite
+radix, with shared subproblems for equal quotients. A producer with a neutral
+extension can also offer a padded root. No padding is introduced inside the
+product. [Domain shapes](../pixelflow-search/examples/domain_shapes.rs)
+measures the search separately from execution.
+
+[Masked reductions](../pixelflow-search/src/egraph/quotient.rs) supply a proof
+when a unit-stride binder is compared with the index, the values are independent
+of the output and the excluded terms are the identity. The high digits settle
+the order unless they coincide. The [occurrence matcher](../pixelflow-search/src/egraph/occurrences.rs)
+used for expression templates separates whole groups from the residual over
+three possible order relations. Its representation has constant size for
+every radix. The [lattice schedule](../pixelflow-core/src/lattice/quotient.rs)
+lowers each group and residual to a field with a finite fold. Floating-point
+terms can regroup.
+
+[Periodic actions](../pixelflow-core/src/lattice/quotient/action.rs)
+supply another proof for exact products. If translating a source index
+by b makes its exponent difference periodic in the query with period n/b,
+each intermediate can forget the other query digits. The [integer
+proof](../pixelflow-search/src/egraph/quotient/polynomial.rs) checks
+the mixed coefficients. The same matcher cancels common occurrences.
+The caller supplies the action law and the ordinary lattice tabulates
+its component expressions. See [the derivation and measurements](results/2026-12-17-periodic-actions.md).
+
+The same `Lattice::bake` decision compares setup and tabulation with direct
+evaluation on native SIMD, WASI SIMD and Metal. For repeated use, request
+`Lattice::prepare_product`. An unsupported field returns `Ok(None)`. Compile
+and device failures remain errors. The graph, dependency order and argument
+identities are shared. Only [target prices](results/2026-12-17-product-pricing.md)
+and binding storage differ. Each Metal stage binds immutable outputs from
+earlier stages without host readback. The [whole demand example](../pixelflow-core/examples/whole_demand.rs)
+measures first use, and [choices](../pixelflow-core/examples/choices.rs) checks
+prepared execution.
+
+On [WebGPU](../pixelflow-core/src/lattice/backend/webgpu.rs), the same
+layout supplies the edges of a single GPU submission. The [browser
+driver](../pixelflow-runtime/src/platform/web/runtime.js) uploads fresh
+inputs, dispatches each field in order and reads back the demanded plane.
+See [prepared pulls](../pixelflow-runtime/src/platform/web/README.md)
+and [measurements](results/2026-12-17-product-webgpu.md).
 
 ### Deferred compiler work
 

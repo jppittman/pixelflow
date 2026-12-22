@@ -256,7 +256,11 @@ fn a_count_beside_a_kernel_is_one_program_for_every_count() {
     let k = kernel!(|s: f32| X * s)(2.0);
     let (three, five) = (columns_to(&k, 3), columns_to(&k, 5));
     assert_eq!(three.term().canonical().key, five.term().canonical().key);
-    let defaults: Vec<f32> = three.uniforms().iter().map(|u| u.default).collect();
+    let defaults: Vec<f32> = three
+        .uniforms()
+        .iter()
+        .map(|u| u.default.expect("the call's value"))
+        .collect();
     assert_eq!(
         defaults,
         [3.0, 2.0],
@@ -301,7 +305,11 @@ fn the_entrys_uniforms_come_first_then_each_arguments_in_order() {
     assert_eq!(b.uniforms(), [b0.decl(), b1.decl(), b2.decl()]);
 
     let composed = weighted(&a, 0.5, &b);
-    let defaults: Vec<f32> = composed.uniforms().iter().map(|u| u.default).collect();
+    let defaults: Vec<f32> = composed
+        .uniforms()
+        .iter()
+        .map(|u| u.default.expect("the call's value"))
+        .collect();
     assert_eq!(defaults, [0.5, 1.0, 2.0, 3.0, 4.0]);
     assert_eq!(
         &composed.uniforms()[1..],
@@ -319,7 +327,11 @@ fn an_unapplied_argument_declares_and_a_shared_one_declares_once() {
     let (a, b) = (a0.kernel(), b0.kernel());
     assert_eq!(first(&a, &b).uniforms(), [a0.decl(), b0.decl()]);
     let shared = weighted(&a, 0.5, &a);
-    let defaults: Vec<f32> = shared.uniforms().iter().map(|u| u.default).collect();
+    let defaults: Vec<f32> = shared
+        .uniforms()
+        .iter()
+        .map(|u| u.default.expect("the call's value"))
+        .collect();
     assert_eq!(defaults, [0.5, 1.0]);
 }
 

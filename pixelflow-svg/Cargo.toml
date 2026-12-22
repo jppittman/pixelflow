@@ -1,0 +1,29 @@
+[package]
+name = "pixelflow-svg"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "include_svg!: an SVG document compiled at build time into a statically linked PixelFlow kernel"
+license = "Apache-2.0"
+
+[lib]
+proc-macro = true
+bench = false
+
+[lints]
+workspace = true
+
+[dependencies]
+syn = { version = "2", features = ["full"] }
+quote = "1"
+proc-macro2 = "1"
+# The expansion runs the whole pipeline at build time: the SVG becomes a
+# painting (graphics), the painting a kernel, the kernel machine code for
+# every tier (codegen's `aot`). None of it is in the binary but the code.
+pixelflow-graphics = { path = "../pixelflow-graphics", features = ["svg"] }
+pixelflow-codegen = { path = "../pixelflow-codegen" }
+
+[dev-dependencies]
+pixelflow-codegen = { path = "../pixelflow-codegen" }
+pixelflow-core = { path = "../pixelflow-core" }
+pixelflow-graphics = { path = "../pixelflow-graphics", features = ["svg"] }

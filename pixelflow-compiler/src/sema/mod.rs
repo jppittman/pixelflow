@@ -6,9 +6,9 @@
 //!
 //! ## Responsibilities
 //!
-//! 1. **Items**: the block's records, `const`s and `fn`s are collected by
-//!    name, a record's fields are checked to be `f32`s, and a `const` is
-//!    evaluated at expansion ([`consts::evaluate_consts`]).
+//! 1. **Items**: the block's number types, records, `const`s and `fn`s are
+//!    collected by name, a record's fields are checked to be `f32`s or number
+//!    types, and a `const` and a number type's range are evaluated at expansion ([`consts::evaluate_consts`]).
 //! 2. **Symbol Resolution**: match identifiers to their definitions, with
 //!    Rust's lexical scoping ([`crate::ast::Scopes`], which lowering
 //!    resolves through too).
@@ -21,7 +21,9 @@
 //!    A body names one only as a fold bound or to convert it, `i as f32` —
 //!    because nothing in the language computes with an index
 //!    (docs/language/2026-09-25-the-language-is-kernel.md §1.3, §1.6).
-//!    A record is a nominal product of `f32` fields. Literal initializers
+//!    A number type is an `f32` that is not every other one; it is read as an
+//!    `f32`, and made from one only by `Pulse::clamp(e)` or `Height(e)`.
+//!    A record is a nominal product of `f32` and number-type fields. Literal initializers
 //!    are checked even for fields the entry never projects.
 //! 4. **Calls**: entries and helpers share the same call graph. Each call
 //!    checks its signature. Cycles and index-dependent counts are refused.
@@ -122,12 +124,12 @@
 //!     fn folds_nested_too_deep(span: Span) -> syn::Error;
 //! }
 //! /// The AST, validated, and the value of every `const`.
-//! struct AnalyzedKernel { pub(crate) def: KernelDef, pub(crate) consts: HashMap<Name, ConstValue> }
+//! struct AnalyzedKernel { pub(crate) def: KernelDef, pub(crate) consts: HashMap<Name, ConstValue>, pub(crate) ranges: Ranges }
 //! enum ConstValue { F32(f32), Usize(u64) }
 //! /// An entry's parameter as its program sees it: a uniform scalar, or a record of them.
-//! enum Parameter<'a> { Scalar(&'a Ident), Count(&'a Ident), Record { name: &'a Ident, id: RecordId, fields: &'a [RecordField] } }
+//! enum Parameter<'a> { Scalar(&'a Ident, Option<[f32; 2]>), Count(&'a Ident), Record { name: &'a Ident, id: RecordId, fields: &'a [RecordField] } }
 //! /// One uniform scalar: a parameter, or one field of a record parameter.
-//! enum Scalar { Param(Ident), Count(Ident), Field(Ident, Ident) }
+//! enum Scalar { Param(Ident, Option<[f32; 2]>), Count(Ident), Field(Ident, Ident, Option<[f32; 2]>) }
 //! /// One bound at the binding time where its count becomes available.
 //! enum Count { Known(u64), Name(Ident) }
 //! /// What a fold's bound may name: a `usize` const;

@@ -39,7 +39,7 @@ which method a name is at an arity, which binding a written name means.
 `expr.rs`: `Expr`, `RecordExpr`, `FieldExpr`, `LiteralExpr`, `Literal`, `BinaryOp`,
 `BinaryExpr`, `UnaryOp`, `UnaryExpr`, `MethodCallExpr`, `ProjectExpr`,
 `CallExpr`, `Arity`, `arity_mismatch`, `IfExpr`, `FoldExpr`, `RangeExpr`,
-`Reduction`, `CastExpr`, `Stmt`, `LetStmt`, `BlockExpr`. And `PLAN`, defined there.
+`Reduction`, `CastExpr`, `Stmt`, `LetStmt`, `BlockExpr`, `WithExpr`, `WithCoords`. And `PLAN`, defined there.
 
 ## Enforced by
 - Types: `Name` is the key of every map of names and `Name::of` its one

@@ -1,10 +1,10 @@
 # pixelflow-search/src/egraph
 
-**Is.** The optimizer's mechanism (DENOTATION §8): an e-graph whose classes are sets of terms equal in
-meaning, grown by rewrite rules under a budget counted in rule applications, and read out by extraction
-under a cost. `Optimizer::run` is its one entry; the five laws of §8 are its contract.
+**Is.** An e-graph of terms equal in meaning under DENOTATION §8.
+Budgeted rewrites grow the graph and extraction chooses a term under a cost.
 
 ## Owns
+- `quotient.rs` proves order cells with the expression matcher in `occurrences.rs`. `fold_rules/fiber.rs` uses those same cells to solve singleton inverse images before extraction. `quotient/polynomial.rs` proves which query digits an action can omit and cancels common terms through the occurrence matcher. For a bound collection, `traversal/products.rs` generates prime splits, reassociates ordered products and extracts a path at the supplied prices.
 - `traversal.rs` derives ordered products of adjacent batches on the saturated scalar graph and checks which products realize the extracted term.
 - The store and the runner: `EGraph` (hash-consing, `union`, `rebuild`; a node arena whose index is the
   node's id and its provenance tag, a member list per class threaded through the arena (`next` per node,
