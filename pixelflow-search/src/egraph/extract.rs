@@ -1853,9 +1853,9 @@ fn weighted_own<C: CostFunction>(costs: &C, node: &ENode, weight: u64) -> usize 
 /// piece costs, which is how an unpriced fold turns the e-graph's unrolling
 /// (`PeelFold`, `HalveFold`) off — it would keep every fold, unconditionally,
 /// because folding would always look free. This is the multiplier the fold's
-/// own [`CostModel::node_op_cost`] arm deliberately leaves out: a node's cost
+/// own [`CostModel::node_op_cost`](super::CostModel::node_op_cost) arm deliberately leaves out: a node's cost
 /// cannot see its children's, and this is the one place that number is in
-/// hand. The two halves sum to [`CostModel::fold_cost`], the one formula for a
+/// hand. The two halves sum to [`CostModel::fold_cost`](super::CostModel::fold_cost), the one formula for a
 /// fold's price. The trip count is *local to the fold node*, which is what
 /// makes it exact: `PeelFold` rewrites `⊕_{[lo,hi)} f` to
 /// `f(hi-1) ⊕ ⊕_{[lo,hi-1)} f`, keeping the same binder and the same body
@@ -2395,7 +2395,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder> Settling for TreePricer<'_,
 /// Memory is the sum of the sets, each in the smaller of its two forms, and
 /// is held under `budget`: the first class whose set would carry the total
 /// past it ends the pass
-/// with [`SharedPassOutcome::choices`] `None`, and the caller returns the
+/// with [`SharedPassOutcome::outcome`] `None`, and the caller returns the
 /// tree term as [`ExtractionObjective::TreeOnly`]. The dense form bounds
 /// the worst case at `live² / 8` bytes (the 2026-09-08 memory profile's
 /// measured quadratic); real kernels hold a small fraction of that because

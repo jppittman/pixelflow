@@ -12,7 +12,8 @@
 Follow a shader through the compiler and runtime in the [PixelFlow master plan](MASTER_PLAN.md). It distinguishes production behavior, local experiments and open research questions. The dated records below describe decisions made at the time. Read the crate guides first for the current API.
 
 - **[`DENOTATION.md`](DENOTATION.md)** — what every object *means*: the type grammar, the laws, what is not a concept. Where any other document disagrees with it, the other document is history.
-- **Each module's `intent.md`**, beside its `mod.rs` (or `Cargo.toml` for a crate) — what that module owns, never does, and is behind on, in its own words (`process/2026-10-15-intent-lives-with-the-module.md`). The ontology (`.claude/skills/ontology/`) says per term what the code treats it as and cites both.
+- Use the [module map](MODULES.md) to find the owner of an API, its invariants and the tests that enforce them. Each [module note](process/2026-10-15-intent-lives-with-the-module.md) links back to its source and related modules.
+- Read the [compiler path audit](COMPILER_PATHS.md) for decisions shared by multiple entry points, competing implementations and opportunities to consolidate them.
 
 ## Live documents, by concept
 

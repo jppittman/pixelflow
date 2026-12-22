@@ -1,58 +1,49 @@
 # desloppify/src/agent
 
-**Is.** The asking of a model: a function from a `Question` (level, system
-prompt, prompt, optional JSON Schema) to an `Answer` (the reply's text and
-the tokens it cost), possibly failing (desloppify/README.md, "Backends" and
-"Layout"). Every backend is one `impl Ask`; the crate is generic over it.
+**Is.** The [reviewer's](../../intent.md) adapter from a model question
+to reply text and usage, with optional journal replay.
 
 ## Owns
-- The trait `Ask` and the types it mentions: `Question`, `Answer`, `Usage`.
-- How a level reaches a backend: the model (`Provider::model`), the thinking
-  effort (`claude_code::think`), the reply cap (`MAX_REPLY_TOKENS`).
-- Each backend's concurrency (a `Semaphore` sized by `jobs`) and, for
-  `RigAgent`, retry: it asks its `RateLimiter` before every attempt, and
-  `classify` reads a failure for it, so the limiter knows nothing of rig.
-- The journal's question key (level, system, prompt, schema) and file format.
+- [Rig](rig.rs) translates a [provider and model level](../model/intent.md)
+  into a request, selects reply limits and consults the [rate limiter](../rate_limit/intent.md)
+  before every attempt. Retryable failures return to that loop. Permanent
+  errors propagate. `classify` distinguishes throttling from other failures.
+- [Claude Code](claude_code.rs) invokes the CLI in a scratch directory
+  with tool access, settings sources and session persistence disabled.
+  It sets effort by level and counts cache reads and writes in input usage.
+  Both live implementations bound in-flight calls with a semaphore.
+- [Dry run](dry_run.rs) fills an object from the first enum values,
+  empty arrays or empty strings and estimates input usage locally.
+- [Journal](journal.rs) loads answers at open. The key includes level,
+  system text, user prompt and serialized schema. On a miss, append and
+  flush an eligible reply with usage. Malformed journal lines emit a
+  diagnostic with path and line before replay continues.
 
 ## Never
-- No file outside `agent/` names `rig_core`, `schemars` or the `claude`
-  executable; callers hold an `impl Ask` from a constructor in `mod.rs`.
-- No backend parses or rewrites a reply: `Answer::text` is what the model
-  returned. With a schema, the provider enforces it.
-- Nothing in `agent/` imports `review`, `rule`, `decide` or `skills`: it
-  knows no rules, units, findings or decisions.
-- No retry of what a retry cannot fix: a non-retryable error is `Err` at once.
-- `ClaudeCode` runs with no tools, MCP servers, settings or session, from an
-  empty directory: no project's `CLAUDE.md` reaches a call.
-- `Journaled` records no reply that breaks the schema it was asked under; a
-  torn line is skipped, never an error.
+- No rule interpretation, confidence thresholds or finding parsing.
+  [Review](../review/intent.md) validates the answer against its step.
+  [System One](../decide/intent.md) has a separate closed-choice API.
+- No retry for a provider error classified as permanent. Propagate
+  failures to open, write or flush the journal.
 
 ## Contract
-`mod.rs` is the contract; `claude_code.rs`, `dry_run.rs`, `journal.rs` and
-`rig.rs` are `pub(super)` implementation. Public: `Ask`; `Question`,
-`Answer`, `Usage`; constructors returning `impl Ask` (`from_env`,
-`claude_code`, `dry_run`, `journaled`); `classify`. `Usage` sums with
-`AddAssign` and counts every input token, cached or not.
+[Ask](mod.rs) accepts a borrowed `Question` asynchronously and returns
+`Result<Answer>`. `Usage` accumulates calls, input and output. Constructors
+`from_env`, `claude_code`, `dry_run` and `journaled` hide the backend.
+The [CLI](../main.rs) wires those implementations into a session.
 
 ## Enforced by
-- Types: `ClaudeCode`, `DryRun`, `RigAgent` and `Journaled` are `pub(super)`,
-  reachable only through constructors returning `impl Ask`.
-- `desloppify/tests/agent.rs`: `classify` (a 429 throttles with its
-  `Retry-After` seconds, a date is ignored, an outage is a failure) and
-  `journal` (a rerun answers without a call, a reply that breaks its schema
-  is asked again, a torn last line is skipped).
-- `desloppify/tests/review.rs`, `rule.rs`: the pipeline through a scripted
-  `Ask` and through `dry_run`.
-- desloppify `mod-rs-is-a-contract`, `interface-lives-in-mod-rs` and
-  `behavior-through-the-trait` review this directory; CI runs the tests
-  (`cargo nextest run --workspace`, `.github/workflows/rust.yaml`).
+[Agent tests](../../tests/agent.rs) cover 429 classification, retry headers,
+outages, replay and torn lines. [Rule tests](../../tests/rule.rs) exercise
+the dry backend through a real plan. [Transcript](../../tests/transcript.rs)
+records prompts and schemas through a scripted `Ask`.
 
 ## Behind
-- `mod.rs` says `dry_run` answers every call `[]`; `dry_run.rs` answers an
-  object whose enum properties take their first value, as the README says.
-  Both docs are stale (2026-10-15; no plan or Linear issue names it).
-- `RigAgent::ask` and `ClaudeCode::ask` need a network or the CLI and have no
-  test (no plan or Linear issue names it).
+December 2026. For a schema-bearing question the journal checks JSON
+syntax only. A well-formed value with the wrong fields can be replayed.
+New entries become replayable on reopening. The key omits provider and
+model identity, so keep separate journals when comparing backends.
 
 ## Decided in
-desloppify/README.md ("Backends", "Layout", "Rate limiting"); no plan names it.
+[Backends](../../README.md#backends) · [Review layout](../../README.md#layout) ·
+[Module index](../../../docs/MODULES.md)

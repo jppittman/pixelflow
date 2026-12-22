@@ -1,127 +1,124 @@
 # Intent lives with the module
 
-**Status:** `Plan of record` (JP, 2026-10-15: one `intent.md` per module
-directory; fold the crate agent personas into it).
-**Verified against:** `8c9a2d08315d3b82476dcb56ca22ba9281c56603`.
+**Plan of record.** JP chose one `intent.md` per module directory on
+2026-10-15. The December 2026 update extends coverage to test and example
+modules and connects the notes through the [module map](../MODULES.md).
 
 ## 0. The decision
 
-Every module directory carries an `intent.md`: what the module *is*, in the
-denotation's words; what it alone decides; what it never does or knows; its
-contract; what enforces each of those; and where the code is behind it. One
-file, beside the `mod.rs` whose contract it explains, or beside `Cargo.toml`
-for a crate whose root is `src/lib.rs`.
+A reader should be able to open a module and learn what it means, what
+decisions belong there, which invariants its callers rely on and how to
+check them. Keep that explanation beside the contract. Use the
+[master plan](../MASTER_PLAN.md) to place it in the larger system and
+[Denotation](../DENOTATION.md) for the meaning of a kernel.
 
-The intent this captures already exists and is already enforced, in pieces:
-CLAUDE.md's constraints, `docs/process/STYLE.md`, the eleven `.claude/agents/*.md`
-personas, the desloppify rules and skills, the ontology, and forty plans.
-What none of them gives is one place, per module, that a reader or a review
-rule can open and find the whole of what that module promises. "No register
-allocation outside the register allocator" is a plan, a rule, an ontology
-entry and a module doc today; it should be one line in
-`pixelflow-codegen/src/emit/regalloc/intent.md`, and the rule should cite it.
-
-This follows Anthropic's AI-native SDLC play "capture intent" in its
-outline: a human-readable, machine-actionable intent file, accepted before
-design starts, kept beside what it describes. The play's page
-(`academy.claude.com/courses/ai-native-sdlc-playbook/capture-intent`) was
-not reachable from the environment when this was written; the format below
-is ours and is adjusted to the play's when it is read.
+For example, the [register allocator](../../pixelflow-codegen/src/emit/regalloc/intent.md)
+explains which component owns a register lease. The [native emitter](../../pixelflow-codegen/src/emit/intent.md)
+explains how a target states its constraints. Each should send readers to
+the other for decisions across that boundary. The [compiler path audit](../COMPILER_PATHS.md)
+compares entry points that share an implementation or could converge.
 
 ## 1. The file
 
-```
+```markdown
 # <module path>
 
-**Is.** One sentence, in the words of docs/DENOTATION.md: what this module is.
+**Is.** State the abstraction in one sentence.
 
 ## Owns
-What this module alone decides or holds: a resource, a choice, a representation.
+Explain the resource, representation or decision the module controls.
 
 ## Never
-What it does not do and does not know. Each line is a statement a review can
-test against the code ("no function outside `regalloc/` names a register").
+State the exclusions a reviewer can check and link to the responsible owner.
 
 ## Contract
-Where the contract is (`mod.rs`, or the traits), and its public entries, one
-line each, so drift between the list and the outline is visible.
+Link to the module entry. Describe the public API, obligations and failure modes.
 
 ## Enforced by
-For each line above: the type that makes the wrong thing unrepresentable, the
-desloppify rule, the CI script, or the test. A line with nothing here is debt.
+Connect invariants to the types, rules, tests or scripts that enforce them.
 
 ## Behind
-Where the code is behind the intent today, dated, with the plan that closes it.
+Date concrete gaps between intent and implementation. Link a plan if one exists.
 
 ## Decided in
-The plans and rulings.
+Link the design notes and rulings behind this contract.
 ```
 
-Short: under sixty lines. Prose explains; the headings are fixed so a tool can
-read the sections. A module whose `mod.rs` doc already states the contract
-does not restate it; the Contract section points and lists.
+Aim for fewer than sixty lines. The check permits up to eighty. Keep the
+headings in this order, each exactly once. If the entry already states
+the contract, point to it and summarize what callers need to know.
+Distinguish an implemented guarantee from an experiment or proposal.
 
 ## 2. Where
 
-| module root | intent |
-|---|---|
-| `<crate>/src/lib.rs` or `main.rs` | `<crate>/intent.md` |
-| `<dir>/mod.rs` | `<dir>/intent.md` |
+| Scope | Note | Links to include |
+| --- | --- | --- |
+| Each [workspace member](../../Cargo.toml) | Beside its manifest | Module map, crate entry and major collaborators |
+| Each directory with `mod.rs` | Beside that file | Module map, its own `mod.rs` and nearest enclosing module or crate note |
 
-Every crate in the workspace and every `mod.rs` directory under `src/` gets
-one; `tests/support` and `tests/common` directories do not. A flat file that
-offers crate items with no `mod.rs` above it (`pixelflow-ir/src/*.rs`) is a
-module with no contract yet, as the behavioral-contracts skill says; its
-intent lives in the crate's file until it becomes a directory.
+The same rule covers [test support](../../core-term/tests/support/intent.md),
+[internal tests](../../pixelflow-compiler/src/tests/intent.md) and
+[examples](../../pixelflow-runtime/examples/foldlight/native/intent.md).
+A crate whose entry itself uses `src/mod.rs` has both a
+[crate note](../../pixelflow-codegen/intent.md) and a [source note](../../pixelflow-codegen/src/intent.md).
+Flat implementation files share their enclosing note. Skip intervening
+directories without a module when finding the parent.
+
+Add a descriptive link from the [map](../MODULES.md) to each note. Link
+to relevant children, peers, design documents and executable checks from
+the note itself. Describe the handoff so someone following the link knows
+which question the other module answers.
 
 ## 3. The personas fold in
 
-`.claude/agents/<crate>.md` for `actor-scheduler`, `core-term`,
-`pixelflow-core`, `pixelflow-graphics`, `pixelflow-ml` and
-`pixelflow-runtime` are crate intent written as a role: "Crate Purpose",
-"What Lives Here", "Invariants You Must Maintain", "Anti-Patterns". Each
-folds into its crate's `intent.md` (purpose → **Is**, invariants and
-anti-patterns → **Never**, what lives here → **Contract**) and is deleted;
-what is stale in them (`origin: [f32; 2]`, `backend/`) is dropped rather
-than carried. The role personas (`algebraist`, `language-mechanic`,
-`numerics`, `refactor`, `reviewer`) are not module intent and stay.
+The former crate-specific agent roles supplied purpose, invariants,
+anti-patterns and public entries for the local notes. Cross-cutting
+[review roles](../../.claude/agents/) remain separate. The local note
+explains the module to everyone who works on it.
 
 ## 4. Machine-actionable
 
-Two hooks, both small:
+[Review context](../../desloppify/src/review/intent.md) and the CI check
+use the same notes for different purposes.
 
-1. **desloppify reads the intent** (built). A rule's `"context"` takes
-   `"module_intent"`: each call also sees the nearest `intent.md` up the
-   reviewed file's directory tree within its crate (`review/module.rs`, beside
-   `root_outline`), under the same "for context only" framing.
-   The module-shape rules (`mod-rs-is-a-contract`,
-   `interface-lives-in-mod-rs`, `behavior-through-the-trait`,
-   `registers-come-from-the-allocator`, `phases-in-order`) take it, so a
-   finding is judged against what the module says of itself, not against a
-   workspace-wide skill.
-2. **CI checks presence and paths.** `scripts/check-intent.sh`: every crate
-   and every `src/**/mod.rs` directory has an `intent.md`; every backticked
-   `.rs` path in one resolves (the doc-paths check extended to them); every
-   `## Contract` entry names an item the module root declares.
+- A rule requesting `module_intent` reads the nearest note up to and
+  including the crate root. [Lookup](../../desloppify/src/review/module.rs)
+  numbers its lines for the reviewer. [Crate-wide groups](../../desloppify/src/review/plan.rs)
+  currently omit that context. The [module contract](../../desloppify/rules/mod-rs-is-a-contract.json)
+  and [allocator ownership](../../desloppify/rules/registers-come-from-the-allocator.json)
+  rules show which questions use it.
+- Run `bash scripts/check-intent.sh` at the repository root. This [CI entry](../../scripts/check-intent.sh)
+  runs [isolated regression cases](../../scripts/test_check_intent.py) and
+  [the checker](../../scripts/check_intent.py). It uses Git and Python 3.11+
+  with the standard library. Git supplies tracked files and untracked,
+  non-ignored files so a new module is visible before staging.
+- The checker enforces the template, map membership and backlinks, plus
+  each `mod.rs` link and the nearest required parent link. It checks
+  inline local Markdown destinations from both map pages and every
+  required note relative to the containing file. Use ordinary Markdown
+  headings for fragments and `#L12` or `#L12-L16` for source lines.
+  A line reference must lie within the file. External URLs are left alone.
+- In backticks a bare filename may name a file elsewhere in the tree.
+  Paths with directories resolve from the note or repository root.
+  A historical mention may explain a removal. An actual local Markdown
+  link always needs a destination.
+
+A passing check establishes reachability. Review must verify that the
+linked source still enforces the stated contract, the API names still
+exist and each cited test exercises the claimed behavior.
 
 ## 5. What shrinks
 
-CLAUDE.md's "Critical Constraints" keep the workspace-wide rules (terminal
-logic, SIMD, the control plane, denote before you build, floating point) and
-point at the module intent for the module-specific ones. The desloppify
-skills `pixelflow-architecture` and `style-guide` stay as the distillations
-they are (46 and 44 lines against CLAUDE.md's 584 and STYLE.md's 277): a
-rule prompt that carried the whole of either would pay for text the rule
-never asks about, which is the opposite of what a skill is for. `ontology`
-is a symlink because the rules want the entries themselves. The ontology's
-**Lives** entries point at the module's intent beside the plan that decided
-it.
+[Workspace instructions](../../AGENTS.md) cover shared constraints and
+point to the local notes. The [review skills](../../desloppify/src/skills/intent.md)
+provide shorter architecture and style guidance to rules that request it.
+Keep those summaries consistent with the [style guide](STYLE.md).
+The [ontology](../../.claude/skills/ontology/SKILL.md) is shared by symlink.
 
 ## 6. Order
 
-1. This note and two exemplars, by hand:
-   `pixelflow-codegen/src/emit/regalloc/intent.md` and `pixelflow-ir/intent.md`.
-2. The remaining 45 modules, one writer each against the template and the
-   exemplars, one reviewer each, landed per crate.
-3. The personas folded and deleted with their crate's PR.
-4. The two hooks, and the CLAUDE.md and skill shrink, as one PR after.
+When moving or adding a module, update the contract, adjacent note,
+parent and peer links, and map entry together. Trace one caller through
+the change. If two paths implement the same decision, record the common
+obligation, legitimate differences and a parity test in the
+[path audit](../COMPILER_PATHS.md). Run the check before submitting.

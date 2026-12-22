@@ -1,60 +1,48 @@
 # desloppify/src/rule
 
-**Is.** A rule as a typed decision: a question about one unit of code, with a
-closed set of outcomes, each fine or a violation, and the model levels that
-answer and explain it (desloppify/README.md, "Rules"). A rule file is read
-once into a `Rule` that is already checked, so a review never meets a
-malformed one halfway through. desloppify is not a pixelflow crate; DENOTATION
-does not apply here.
+**Is.** The [reviewer's](../../intent.md) validated representation of
+one question, the code it applies to and a closed set of outcomes.
 
 ## Owns
-- The shape of a rule file (`RuleFile`) and every refusal of a bad one: an
-  unknown field, a level outside 1-4, `explain` below `decide`, no fine or no
-  violation outcome, an outcome named `unsure` or named twice, an unknown
-  skill, a bad glob, a `group` on a whole-file unit, a query with no `@target`.
-- The closed set of outcomes (`Decision`, `Outcome`, `Verdict`); `UNSURE` is
-  every decision's own and no file may name it.
-- What a call can see: `Unit`, `Part`, `Group`, `Surroundings` and the
-  compiled queries. tree-sitter finds units here; it does not judge them.
-- Which paths a rule reads (`Files::contains`).
+- [File loader](file.rs) reads JSON, derives each ID from its file stem,
+  resolves [skills](../skills/intent.md) in declared order and sorts the
+  loaded collection by ID. An error aborts the load with file context.
+- Each decision has fine and violation outcomes. Reserve `unsure` for
+  uncertainty, reject overlap and require `explain >= decide` within
+  the [model level range](../model/intent.md).
+- [Path matching](files.rs) strips current-directory components, treats
+  an empty include list as unrestricted, uses literal separators for
+  globs and gives exclusions precedence.
+- Whole files and outlines need no grouping. Part units specify what to
+  extract and how to group it. Compile the [language](../language/intent.md)
+  queries once, requiring `@target` and recording an optional `@cut`.
 
 ## Never
-- No rule is half-loaded: `load_dir` returns every rule or the first failure.
-- Nothing here calls a model, builds a prompt or reads code under review; it
-  imports only `language`, `model` and `skills`, and reads only rule files.
-- A `Rule`'s fields other than `id` and `levels` are `pub(crate)`.
-- A rule's judgment lives in its file: no shipped rule id is in `src/`.
+- No reading code under review, calling agents or hard-coding a shipped
+  rule's judgment. [Snippets](../snippet/intent.md) supply evidence.
+  [Review](../review/intent.md) applies the outcome and context policy.
+- Reject unknown fields, missing skills, invalid globs, unsupported
+  levels and grouping on a whole-file unit before scheduling calls.
 
 ## Contract
-`mod.rs` holds the types and one entry; `file.rs` reads, `files.rs` filters.
-Public: `load_dir`, `Rule`, `Levels`. Crate only:
-`Decision`, `Outcome`, `Verdict`, `Files`, `Unit`, `CompiledQuery`, `Part`,
-`Group`, `Surroundings`, `TARGET_CAPTURE`, `CUT_CAPTURE`, `UNSURE`; `review/`
-and `snippet/` read them.
+[Module API](mod.rs) exposes `load_dir`, `Rule` and `Levels`. Only `id`
+and `levels` are public fields of a rule. `Decision`, `Verdict`, `Files`,
+`Part`, `Unit`, `Group` and `Surroundings` are crate-private. See [the module contract rule](../../rules/mod-rs-is-a-contract.json)
+for a file decision that requests module intent.
 
 ## Enforced by
-- Types: `ModelLevel` deserializes through `TryFrom<u64>`, 1-4 only;
-  `RuleFile` and `Levels` carry `deny_unknown_fields`; `Verdict`, `Unit`,
-  `Part`, `Group`, `Surroundings` are closed enums.
-- `desloppify/tests/rule.rs`: one test per refusal (levels, no violations,
-  `unsure`, a repeated outcome, `group` on a whole file, an unknown field or
-  skill) and the id and levels of a good rule.
-- `desloppify/tests/shipped_rules.rs`: every rule in `desloppify/rules/`
-  loads, and each shows a model the unit it claims. Both run in
-  `cargo test --workspace`.
+- [Loader tests](../../tests/rule.rs) check both accepted records and
+  individual refusal paths. `deny_unknown_fields` guards the schema.
+- [Shipped rule tests](../../tests/shipped_rules.rs) load the entire set
+  and inspect the selected text and repository-relative path filters.
 
 ## Behind
-- `Decision::outcomes` says "each in file order"; `fine` and `violations` are
-  `BTreeMap`s, so the order is by outcome name. No plan or Linear issue.
-- An outcome named twice is refused across `fine` and `violations` only;
-  twice inside one object, serde_json keeps the last and the rule loads. No
-  plan or Linear issue.
-- `"context": "module_root"` with `"group": "crate"` loads, and the planner
-  gives the crate call no root (`review/plan.rs`), so the context is dropped
-  silently. No plan or Linear issue.
-- `Surroundings::ModuleIntent` stops at the crate's `Cargo.toml`; a module
-  whose intent lives in a parent crate gets none, and nothing says which
-  crate a nested `Cargo.toml` makes the boundary.
+December 2026. `BTreeMap` orders each set of outcomes by name, despite
+a file-order comment. Duplicate keys inside one JSON object can be
+overwritten before cross-set validation. A crate group can request module
+context, but the [planner](../review/plan.rs) sets both fields to `None`.
 
 ## Decided in
-`desloppify/README.md` "Rules"; no plan decides the rule shape.
+[Review design and rule format](../../README.md) ·
+[Intent as review context](../../../docs/process/2026-10-15-intent-lives-with-the-module.md) ·
+[Module index](../../../docs/MODULES.md)
