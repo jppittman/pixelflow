@@ -2,7 +2,7 @@
 extern crate std;
 use alloc::{sync::Arc, vec::Vec};
 use pixelflow_ir::{
-    Bindings, Kernel, NotFinite, Uniform,
+    Bindings, Inadmissible, Kernel, Uniform,
     arena::{Parameter, UniformDecl, UniformIdentity},
 };
 use std::collections::HashMap;
@@ -134,8 +134,8 @@ pub enum WrongArguments {
     },
     /// The program has no such argument.
     Unknown(UnknownUniform),
-    /// One of them is NaN or infinite.
-    NotFinite(NotFinite),
+    /// One of them is NaN, infinite, or outside its parameter's range.
+    Inadmissible(Inadmissible),
 }
 
 impl From<UnknownUniform> for WrongArguments {
@@ -144,9 +144,9 @@ impl From<UnknownUniform> for WrongArguments {
     }
 }
 
-impl From<NotFinite> for WrongArguments {
-    fn from(refused: NotFinite) -> Self {
-        Self::NotFinite(refused)
+impl From<Inadmissible> for WrongArguments {
+    fn from(refused: Inadmissible) -> Self {
+        Self::Inadmissible(refused)
     }
 }
 
@@ -159,7 +159,7 @@ impl core::fmt::Display for WrongArguments {
                 "{supplied} supplied to a compiled kernel that declares {declared} there"
             ),
             Self::Unknown(unknown) => unknown.fmt(f),
-            Self::NotFinite(refused) => refused.fmt(f),
+            Self::Inadmissible(refused) => refused.fmt(f),
         }
     }
 }
@@ -229,7 +229,8 @@ impl UniformBlock {
     /// # Errors
     ///
     /// [`WrongArguments`] when `u` is not one of this program's arguments —
-    /// a composition mistake, never ignored — or `v` is not finite.
+    /// a composition mistake, never ignored — or it does not take `v`:
+    /// NaN, infinite, or outside its parameter's range.
     pub fn set(&mut self, u: Uniform, v: f32) -> Result<(), WrongArguments> {
         let i = self.offset(u)?;
         let v = u.identity().admit(v)?;
@@ -257,7 +258,7 @@ impl UniformBlock {
     /// # Errors
     ///
     /// [`WrongArguments`] when `values` does not hold one value per declared
-    /// argument, or holds one that is not finite: the block then holds the
+    /// argument, or holds one its argument does not take: the block then holds the
     /// values before it. An iterator that knows its length — an array's, a slice's,
     /// a chain of them — is refused before anything is written; one that
     /// does not is found out as it is walked, and the block then holds the

@@ -174,8 +174,7 @@ pub(crate) struct NumberId(usize);
 /// where the program says so.
 #[derive(Debug, Clone)]
 pub(crate) struct NumberItem {
-    /// Its attributes (any but `repr` and `cfg`), re-emitted on the host
-    /// struct.
+    /// Its doc comments, re-emitted on the host struct.
     pub(crate) attrs: Vec<syn::Attribute>,
     pub(crate) vis: syn::Visibility,
     pub(crate) name: Ident,
@@ -188,7 +187,8 @@ pub(crate) struct NumberItem {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct RecordId(usize);
 
-/// `struct R { a: f32, b: f32 }`: a record of named `f32` fields
+/// `struct R { a: f32, b: f32 }`: a record of named fields, each an `f32` or
+/// a number type
 /// (docs/language/2026-09-25-the-language-is-kernel.md §1.3).
 ///
 /// Emitted as a host `#[repr(C)]` struct of the same name, fields and

@@ -187,7 +187,7 @@ template ──instantiate(structural values)──▶ program ──P(·, s, t)
 
 A block of items, each Rust's but for a number type's `in`:
 
-- `struct` records of `f32` fields;
+- `struct` records of named fields;
 - number types, `struct Pulse(f32 in 1.0..=2.0);` (§1.3);
 - `const` items;
 - `fn` items.
@@ -240,7 +240,10 @@ sugar for a block with one entry.
   `Pulse::of(1.5)` panics on a value outside the range, which in a `const` is
   a compile error; `Pulse::try_from(v)` gives `OutOfRange`; `Pulse::clamp(v)`
   gives the nearest and panics on NaN. A record with such a field has no
-  `Default`.
+  `Default`, and a number type keeps only its doc comments, because a derive
+  could make a value nothing checked.
+- **At every write** the range is checked again: each parameter carries its
+  type's (`Parameter::range`), so a write by position is refused too.
 - **What it does not promise.** Only a value the host supplies is known to be
   in range. One made in a body is as good as the arithmetic behind it: a
   `Height(e)` is not checked for overflow, and `Pulse::clamp` of a NaN pixel
@@ -320,9 +323,12 @@ count becomes a per-call value (B2). The tile extent stays structural and in the
     only the arity was checked, and another entry's program of the same arity
     bound without a word. It is a check at the write, not yet a type.
   - **An argument is a finite number (2026-12-21).** A NaN or an infinity is
-    refused wherever a value enters: a call and `Uniform::new` panic, and a
-    write to a block is an error (`WrongArguments::NotFinite`), naming the
-    parameter where it has a name.
+    refused wherever a uniform's value enters, and so is one outside its
+    type's range: a call, `Uniform::new` and a scene's `bind` panic, and a
+    write to a block is an error (`WrongArguments::Inadmissible`), naming the
+    parameter where it has a name. An entry that returns a word or a library
+    field takes kernels, so an `f32` passed to one is a constant, and is not
+    checked.
   - **An argument may have no value (2026-12-21).** `Uniform::open` declares
     one that must be bound. A program that reads it refuses to run, and
     `compile_scene` refuses a scene that does not list it, both by name

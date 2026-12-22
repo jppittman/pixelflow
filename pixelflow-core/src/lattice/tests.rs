@@ -579,7 +579,7 @@ mod uniforms {
         for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             assert!(matches!(
                 block.set(cx, value),
-                Err(crate::WrongArguments::NotFinite(_))
+                Err(crate::WrongArguments::Inadmissible(_))
             ));
         }
         assert_eq!(block.get(cx), Ok(Some(1.0)), "a refusal writes nothing");
@@ -790,6 +790,7 @@ fn portable_uniform_block_matches_native_link_order() {
 static LIFT: pixelflow_ir::arena::Parameter = pixelflow_ir::arena::Parameter {
     of: "hero",
     name: "lift",
+    range: None,
 };
 
 #[test]

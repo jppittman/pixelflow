@@ -49,7 +49,7 @@ impl Bindings {
     pub fn set(&mut self, slot: usize, value: f32) {
         assert!(
             value.is_finite(),
-            "{value} supplied for argument {slot}: an argument is a finite number"
+            "{value} supplied for slot {slot}: an argument is a finite number"
         );
         self.values[slot] = value;
         if self.remaining > 0 && self.open[slot].take().is_some() {
@@ -99,41 +99,58 @@ impl Bindings {
     }
 }
 
-/// A value for an argument that is NaN or infinite.
+/// A value an argument does not take: NaN, infinite, or outside its
+/// parameter's range.
 ///
 /// An error rather than a value passed on, because arithmetic hides it: a NaN
 /// that reaches a comparison picks an arm, and the picture is plausible.
 #[derive(Clone, Copy, Debug)]
-pub struct NotFinite {
+pub struct Inadmissible {
     /// The argument it was for.
     pub argument: UniformIdentity,
     /// What was supplied.
     pub value: f32,
 }
 
-impl core::fmt::Display for NotFinite {
+impl core::fmt::Display for Inadmissible {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(
-            f,
-            "{} supplied for {}: an argument is a finite number",
-            self.value, self.argument
-        )
+        let Self { argument, value } = self;
+        match argument.range() {
+            Some([lo, hi]) => write!(
+                f,
+                "{value} supplied for {argument}, which is in {lo}..={hi}"
+            ),
+            None => write!(
+                f,
+                "{value} supplied for {argument}: an argument is a finite number"
+            ),
+        }
     }
 }
 
-impl core::error::Error for NotFinite {}
+impl core::error::Error for Inadmissible {}
 
 impl UniformIdentity {
+    /// Its parameter's range, when it has one.
+    fn range(self) -> Option<[f32; 2]> {
+        self.parameter()?.range
+    }
+
     /// `value`, as this argument's.
     ///
     /// # Errors
     ///
-    /// [`NotFinite`] when it is NaN or infinite.
-    pub fn admit(self, value: f32) -> Result<f32, NotFinite> {
-        if value.is_finite() {
+    /// [`Inadmissible`] when it is NaN, infinite, or outside the parameter's
+    /// range.
+    pub fn admit(self, value: f32) -> Result<f32, Inadmissible> {
+        let inside = match self.range() {
+            Some([lo, hi]) => (lo..=hi).contains(&value),
+            None => value.is_finite(),
+        };
+        if inside {
             return Ok(value);
         }
-        Err(NotFinite {
+        Err(Inadmissible {
             argument: self,
             value,
         })
@@ -206,10 +223,12 @@ mod tests {
     static POSE: Parameter = Parameter {
         of: "hero",
         name: "pose",
+        range: None,
     };
     static LIFT: Parameter = Parameter {
         of: "hero",
         name: "lift",
+        range: None,
     };
 
     #[test]

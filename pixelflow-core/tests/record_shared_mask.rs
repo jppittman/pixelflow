@@ -64,6 +64,7 @@ fn lifted() -> (RecordKernel<Pair>, Uniform) {
     static POSE: Parameter = Parameter {
         of: "hero",
         name: "pose",
+        range: None,
     };
     let pose = Uniform::open(&POSE);
     let mut arena = ExprArena::new();

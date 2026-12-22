@@ -303,6 +303,9 @@ pub struct Parameter {
     pub of: &'static str,
     /// Its name there; a record's field is `param.field`.
     pub name: &'static str,
+    /// The least and the greatest value it takes, when its type has a range;
+    /// any finite number otherwise.
+    pub range: Option<[f32; 2]>,
 }
 
 impl core::fmt::Display for Parameter {
@@ -348,6 +351,12 @@ impl Ord for UniformIdentity {
 }
 
 impl UniformIdentity {
+    /// The parameter it is an instance of, when it is one.
+    #[must_use]
+    pub fn parameter(self) -> Option<&'static Parameter> {
+        self.parameter
+    }
+
     /// A fresh instance of `parameter`.
     ///
     /// # Panics

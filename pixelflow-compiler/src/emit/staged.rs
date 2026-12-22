@@ -98,10 +98,11 @@ impl Staged {
             };
             bindings.insert(name, value);
         }
-        let root = crate::lower::lower_with(entry.callable(), analyzed, &mut site, |_, name| {
-            bindings[name].clone()
-        })?
-        .term();
+        let root =
+            crate::lower::lower_with(entry.callable(), analyzed, &mut site, |_, name, _| {
+                bindings[name].clone()
+            })?
+            .term();
         let statements = site.statements;
         let attrs = &entry.attrs;
         let vis = &entry.vis;
@@ -143,10 +144,11 @@ impl Staged {
         analyzed: &AnalyzedKernel,
     ) -> syn::Result<TokenStream> {
         let mut site = Staged::default();
-        let root = crate::lower::lower_with(entry.callable(), analyzed, &mut site, |_, name| {
-            name.clone()
-        })?
-        .term();
+        let root =
+            crate::lower::lower_with(entry.callable(), analyzed, &mut site, |_, name, _| {
+                name.clone()
+            })?
+            .term();
         let statements = site.statements;
         let names: Vec<_> = entry.params.iter().map(|p| &p.name).collect();
         let n = names.len();
@@ -299,7 +301,7 @@ impl Site for Staged {
         self.statements.push(declare_uniform(
             &slot,
             self.scalars.len(),
-            &argument(&scalar),
+            &argument(&scalar, &TokenStream::new()),
         ));
         self.scalars.push(scalar);
         self.step(emitted!(__arena.push_uniform(#slot)))

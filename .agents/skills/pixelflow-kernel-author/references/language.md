@@ -28,7 +28,7 @@ kernel! {
 
 | Item | Visibility | Meaning | Host Emission |
 |---|---|---|---|
-| `struct P(f32 in lo..=hi);`, `struct H(f32);` | `pub` or private | Number type: a distinct `f32`, with or without a range (keeps attributes except `repr`/`cfg`) | A struct that is always in range: `P::of`, `P::try_from`, `P::clamp`, `.get()` |
+| `struct P(f32 in lo..=hi);`, `struct H(f32);` | `pub` or private | Number type: a distinct `f32`, with or without a range (keeps doc comments only; no derives) | A struct that is always in range: `P::of`, `P::try_from`, `P::clamp`, `.get()` |
 | `struct R { field: f32, ... }` | `pub` or private | Flat record of `f32` or number-type fields (keeps attributes except `repr`/`cfg`) | `#[repr(C)] struct R` (+ uppercase field selectors `R::FIELD` if returned by a `pub fn`) |
 | `const C: f32 = cexpr;` | `pub` or private | Compile-time constant (`+ - * /`, unary `-`, `usize_const as f32`) | `pub const C: f32` if `pub` |
 | `const N: usize = iexpr;` | `pub` or private | Compile-time count (`+ - * /`, checked integer ops) | `pub const N: usize` if `pub` |

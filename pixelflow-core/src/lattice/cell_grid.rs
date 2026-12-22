@@ -392,26 +392,32 @@ impl CellGridSlots {
             Parameter {
                 of: "cell_grid",
                 name: "scale",
+                range: None,
             },
             Parameter {
                 of: "cell_grid",
                 name: "cell_w",
+                range: None,
             },
             Parameter {
                 of: "cell_grid",
                 name: "cell_h",
+                range: None,
             },
             Parameter {
                 of: "cell_grid",
                 name: "density",
+                range: None,
             },
             Parameter {
                 of: "cell_grid",
                 name: "tile_w",
+                range: None,
             },
             Parameter {
                 of: "cell_grid",
                 name: "tile_h",
+                range: None,
             },
         ];
         let [scale, cell_w, cell_h, density, tile_w, tile_h] =

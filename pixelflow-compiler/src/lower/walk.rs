@@ -124,8 +124,8 @@ pub(crate) fn lower_entry<S: Site>(
     analyzed: &AnalyzedKernel,
     site: &mut S,
 ) -> syn::Result<Value<S::Term>> {
-    lower_with(entry, analyzed, site, |site, name| {
-        site.uniform(Scalar::Param(name.clone()))
+    lower_with(entry, analyzed, site, |site, name, range| {
+        site.uniform(Scalar::Param(name.clone(), range))
     })
 }
 
@@ -134,7 +134,7 @@ pub(crate) fn lower_with<S: Site>(
     entry: Callable<'_>,
     analyzed: &AnalyzedKernel,
     site: &mut S,
-    scalar: impl Fn(&mut S, &Ident) -> S::Term,
+    scalar: impl Fn(&mut S, &Ident, Option<[f32; 2]>) -> S::Term,
 ) -> syn::Result<Value<S::Term>> {
     let functions = analyzed
         .def
@@ -145,7 +145,9 @@ pub(crate) fn lower_with<S: Site>(
     let mut locals = Scopes::default();
     for parameter in analyzed.parameters(entry.params) {
         let (name, binding) = match parameter {
-            Parameter::Scalar(name) => (name, Binding::Value(Value::Term(scalar(site, name)))),
+            Parameter::Scalar(name, range) => {
+                (name, Binding::Value(Value::Term(scalar(site, name, range))))
+            }
             Parameter::Count(name) => (
                 name,
                 Binding::Count(site.uniform(Scalar::Count(name.clone()))),
@@ -153,7 +155,10 @@ pub(crate) fn lower_with<S: Site>(
             Parameter::Record { name, id, fields } => {
                 let uniforms = fields
                     .iter()
-                    .map(|field| site.uniform(Scalar::Field(name.clone(), field.name.clone())))
+                    .map(|field| {
+                        let range = analyzed.range(&field.ty);
+                        site.uniform(Scalar::Field(name.clone(), field.name.clone(), range))
+                    })
                     .collect();
                 (name, Binding::Value(Value::Record(id, uniforms)))
             }

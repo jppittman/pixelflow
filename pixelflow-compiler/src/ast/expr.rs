@@ -97,7 +97,7 @@ impl Expr {
     }
 }
 
-/// A flat record literal. Semantic analysis checks each initializer.
+/// `Pulse::clamp(e)`: an `f32` held to a number type's range.
 #[derive(Debug, Clone)]
 pub(crate) struct ClampExpr {
     /// The number type whose range it is.
@@ -105,6 +105,7 @@ pub(crate) struct ClampExpr {
     pub(crate) operand: Box<Expr>,
 }
 
+/// A flat record literal. Semantic analysis checks each initializer.
 #[derive(Debug, Clone)]
 pub(crate) struct RecordExpr {
     pub(crate) name: Ident,

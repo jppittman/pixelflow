@@ -4,8 +4,8 @@
 //!
 //! ## Grammar
 //!
-//! A `kernel!` is a block of items, parsed by syn as a `File`, or one closure
-//! entry. A body is parsed by syn as a Rust
+//! A `kernel!` is a block of items, each parsed by syn but for a number type, or
+//! one closure entry. A body is parsed by syn as a Rust
 //! expression, so precedence and associativity are Rust's. Of that syntax,
 //! this is the kernel language — what every stage accepts:
 //!
@@ -13,18 +13,20 @@
 //! kernel  ::= item*                          -- the items form
 //!           | '|' params '|' expr            -- the closure form: one entry, its type inferred
 //! item    ::= VIS? 'struct' RECORD '{' (field (',' field)* ','?)? '}'
-//!                                            -- a record of `f32` fields
+//!                                            -- a record of numbers
+//!           | VIS? 'struct' NUMBER '(' 'f32' ('in' cexpr '..=' cexpr)? ')' ';'
+//!                                            -- a distinct type of number
 //!           | VIS? 'const' IDENT ':' 'f32' '=' cexpr ';'
 //!           | VIS? 'const' IDENT ':' 'usize' '=' iexpr ';'
 //!           | VIS 'fn' IDENT '(' params ')' '->' type block
 //!                                            -- an entry
 //!           | 'fn' IDENT '(' params ')' '->' type block
 //!                                            -- a helper: private, no generics
-//! field   ::= VIS? IDENT ':' 'f32'
+//! field   ::= VIS? IDENT ':' ('f32' | NUMBER)
 //! params  ::= (param (',' param)* ','?)?
 //! param   ::= IDENT ':' type
-//! type    ::= 'f32' | 'bool' | RECORD        -- an entry's `f32`s and records
-//!                                            -- are its uniforms
+//! type    ::= 'f32' | 'bool' | NUMBER | RECORD   -- an entry's numbers and
+//!                                            -- records are its uniforms
 //!           | 'impl' 'Fn' '(' 'f32' ',' 'f32' ')' '->' 'f32'
 //!                                            -- a kernel: an argument the host
 //!                                            -- passes at run time (Phase D-a)
@@ -43,6 +45,8 @@
 //!           | '-' expr
 //!           | expr '.' METHOD '(' (expr (',' expr)*)? ')'
 //!           | RECORD '{' (init (',' init)* ','?)? '}'
+//!           | NUMBER '::' 'clamp' '(' expr ')'     -- an `f32` held to its range
+//!           | NUMBER '(' expr ')'                  -- an `f32` named one: no range
 //!           | expr '.' IDENT                       -- a record's field
 //!           | PROJECTION '(' expr ')'
 //!           | IDENT '(' (expr (',' expr)*)? ')'    -- a helper, inlined
@@ -86,6 +90,7 @@
 //!
 //! VIS        -- `pub`, `pub(crate)`, …: a visibility, kept on the host item
 //! RECORD     -- the name of one of the block's records
+//! NUMBER     -- the name of one of the block's number types
 //! METHOD     -- an `OpKind` method, a `LibraryMethod` composition, `at` or `clone`
 //! PROJECTION -- V, DX, DY, DXX, DXY, DYY
 //! KERNEL     -- a kernel-typed parameter in scope
@@ -102,7 +107,7 @@
 //! identity when the range is empty; the syntax never unrolls it.
 //!
 //! Binding times (plan §1.4). Every scalar or count parameter is a
-//! **uniform**: an `f32` or `usize` is one, a record is
+//! **uniform**: an `f32`, a number type or a `usize` is one, a record is
 //! one per field, and the host function's arguments are their values for
 //! that call — never constants folded in. A record literal supplies every
 //! field once. A helper or entry can return a record. Any record expression can be

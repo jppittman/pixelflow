@@ -1464,6 +1464,18 @@ fn a_number_type_is_not_another() {
             "-0.5 is not a `Pulse`",
         ),
         (
+            quote! { const BIG: f32 = 1.0 / 0.0; pub fn f() -> f32 { Height(BIG) } },
+            "inf is not a `Height`, which is a finite number",
+        ),
+        (
+            quote! { const NOT: f32 = 0.0 / 0.0; pub fn f() -> f32 { Pulse::clamp(NOT) } },
+            "nothing is nearest to it",
+        ),
+        (
+            quote! { pub fn f(p: Pulse, l: f32) -> f32 { let v = if X < 0.0 { p } else { l }; v } },
+            "both arms of an `if` have the same type",
+        ),
+        (
             quote! { pub fn f(level: f32) -> f32 { Pulse(level) } },
             "`Pulse(…)` does not check the value",
         ),
@@ -1503,7 +1515,9 @@ fn a_number_type_is_not_another() {
     accepted(with_numbers(quote! {
         pub fn f(p: Pulse, q: Pulse, h: Height) -> f32 {
             let r: f32 = p;
-            beat(if X < h { p } else { q }) + r.max(h) + beat({ p })
+            let either: f32 = if X < h { p } else { h };
+            let chosen = 2.0 * (X < h).select(p, r) + if Y < h { p } else { 0.0 };
+            beat(if X < h { p } else { q }) + r.max(h) + beat({ p }) + either + chosen
         }
     }));
 }

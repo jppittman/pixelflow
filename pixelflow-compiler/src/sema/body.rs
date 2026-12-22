@@ -55,6 +55,9 @@ struct Symbol {
     ty: Ty,
 }
 
+/// The type an expression is to have, and why: the note of a refusal.
+type Wanted<'a> = (Ty, &'a str);
+
 /// The analysis of one `fn` body: its symbols, and the block's items.
 pub(super) struct FnAnalyzer<'a> {
     items: &'a Items<'a>,
@@ -383,6 +386,12 @@ impl<'a> FnAnalyzer<'a> {
                 ),
             ));
         }
+        if self.known_value(&clamp.operand)?.is_some_and(f32::is_nan) {
+            return Err(syn::Error::new(
+                clamp.operand.span(),
+                format!("NaN is not a `{name}`, and nothing is nearest to it"),
+            ));
+        }
         self.expect(&clamp.operand, Ty::F32, "a clamp takes an `f32`")?;
         Ok(Ty::Number(id))
     }
@@ -407,6 +416,9 @@ impl<'a> FnAnalyzer<'a> {
             };
             return Err(arity_mismatch(name.span(), Name::of(name), arity));
         };
+        if let Some(known) = self.known_value(value)? {
+            return self.admit(known, id, value.span());
+        }
         self.expect(value, Ty::F32, &format!("a `{name}` is made from an `f32`"))?;
         Ok(Ty::Number(id))
     }
@@ -663,7 +675,7 @@ impl<'a> FnAnalyzer<'a> {
     /// follows the flow, lets it. After the `if`, a kernel either arm moved
     /// is moved — rustc's "maybe moved", which it refuses to use (E0382).
     /// The language has no loop, so that join is the whole of the rule.
-    fn type_of_if(&mut self, choice: &IfExpr, expected: Option<Ty>) -> syn::Result<Ty> {
+    fn type_of_if(&mut self, choice: &IfExpr, expected: Option<Wanted<'_>>) -> syn::Result<Ty> {
         self.expect(
             &choice.cond,
             Ty::Bool,
@@ -1030,7 +1042,11 @@ impl<'a> FnAnalyzer<'a> {
     }
 
     /// Analyze a block expression in a scope of its own.
-    fn type_of_block(&mut self, block: &BlockExpr, expected: Option<Ty>) -> syn::Result<Ty> {
+    fn type_of_block(
+        &mut self,
+        block: &BlockExpr,
+        expected: Option<Wanted<'_>>,
+    ) -> syn::Result<Ty> {
         self.symbols.push_scope();
         let analyzed = self.type_of_block_contents(block, expected);
         self.symbols.pop_scope();
@@ -1047,7 +1063,11 @@ impl<'a> FnAnalyzer<'a> {
     ///
     /// Refused in `Role::Helper` to preserve the language invariant that
     /// ambient coordinates `X` and `Y` belong only to entries (`pub fn`).
-    fn type_of_with(&mut self, with_expr: &WithExpr, expected: Option<Ty>) -> syn::Result<Ty> {
+    fn type_of_with(
+        &mut self,
+        with_expr: &WithExpr,
+        expected: Option<Wanted<'_>>,
+    ) -> syn::Result<Ty> {
         if self.role == Role::Helper {
             return Err(syn::Error::new(
                 with_expr.span,
@@ -1120,7 +1140,7 @@ impl<'a> FnAnalyzer<'a> {
     fn type_of_block_contents(
         &mut self,
         block: &BlockExpr,
-        expected: Option<Ty>,
+        expected: Option<Wanted<'_>>,
     ) -> syn::Result<Ty> {
         for stmt in &block.stmts {
             match stmt {
@@ -1141,7 +1161,7 @@ impl<'a> FnAnalyzer<'a> {
         }
         match &block.expr {
             Some(expr) => match expected {
-                Some(ty) => self.expect(expr, ty, "the block result must match its expected type"),
+                Some((ty, what)) => self.expect(expr, ty, what),
                 None => self.type_of(expr),
             },
             None => Err(syn::Error::new(
@@ -1237,7 +1257,7 @@ impl<'a> FnAnalyzer<'a> {
         {
             return self.admit(value, id, expr.span());
         }
-        if matches!(want, Ty::Field(_) | Ty::U32 | Ty::Number(_)) {
+        if matches!(want, Ty::F32 | Ty::Field(_) | Ty::U32 | Ty::Number(_)) {
             match expr {
                 Expr::Ident(name) => {
                     if let Some(Symbol {
@@ -1256,9 +1276,9 @@ impl<'a> FnAnalyzer<'a> {
                     return self.expect(&b.rhs, want, what);
                 }
                 Expr::Paren(inner) => return self.expect(inner, want, what),
-                Expr::Block(block) => return self.type_of_block(block, Some(want)),
-                Expr::With(with_expr) => return self.type_of_with(with_expr, Some(want)),
-                Expr::If(choice) => return self.type_of_if(choice, Some(want)),
+                Expr::Block(block) => return self.type_of_block(block, Some((want, what))),
+                Expr::With(with_expr) => return self.type_of_with(with_expr, Some((want, what))),
+                Expr::If(choice) => return self.type_of_if(choice, Some((want, what))),
                 Expr::MethodCall(call) if call.method == Method::Op(OpKind::If) => {
                     self.expect(&call.receiver, Ty::Bool, "selection requires a mask")?;
                     for arg in &call.args {

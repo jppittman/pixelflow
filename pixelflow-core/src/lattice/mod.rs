@@ -509,7 +509,7 @@ pub(crate) mod exports {
         ArityMismatch, OutOfRange, UniformBlock, UnknownUniform, WrongArguments,
     };
     pub use super::union::IndexRange;
-    pub use pixelflow_ir::{NotFinite, OpenArguments};
+    pub use pixelflow_ir::{Inadmissible, OpenArguments};
 }
 
 /// Largest exclusive extent for which integer indices remain exact in f32.

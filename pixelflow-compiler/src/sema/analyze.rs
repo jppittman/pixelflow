@@ -32,7 +32,7 @@ use super::consts::{Ranges, evaluate_consts};
 /// one is not taken for another; it is accepted where an `f32` is, and an
 /// `f32` is not accepted where it is ([`super::body`]'s `expect`).
 ///
-/// A record denotes its named `f32` fields. A helper can return one, and
+/// A record denotes its named fields, each an `f32` or a number type. A helper can return one, and
 /// an entry projects the fields it needs before handing the IR one root.
 ///
 /// A kernel is a function of the two coordinates the host
@@ -189,8 +189,8 @@ pub(crate) struct AnalyzedKernel {
 /// scalar, or a record of them.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Parameter<'a> {
-    /// An `f32` or a number type: one uniform.
-    Scalar(&'a Ident),
+    /// An `f32` or a number type, with its range: one uniform.
+    Scalar(&'a Ident, Option<[f32; 2]>),
     /// A per-call `usize`, carried by one uniform as an `f32` lane.
     Count(&'a Ident),
     /// One of the block's records, with that record's fields: one uniform per
@@ -206,15 +206,21 @@ pub(crate) enum Parameter<'a> {
 /// for this call.
 #[derive(Debug, Clone)]
 pub(crate) enum Scalar {
-    /// A parameter: `param`.
-    Param(Ident),
+    /// A parameter, `param`, and its type's range.
+    Param(Ident, Option<[f32; 2]>),
     /// A per-call count, checked before it is converted to `f32`.
     Count(Ident),
-    /// One field of a record parameter: `param.field`.
-    Field(Ident, Ident),
+    /// One field of a record parameter, `param.field`, and its type's range.
+    Field(Ident, Ident, Option<[f32; 2]>),
 }
 
 impl AnalyzedKernel {
+    /// The range of the number type `ty` names, if it names one with a range.
+    pub(crate) fn range(&self, ty: &Type) -> Option<[f32; 2]> {
+        let number = self.def.number(self.def.number_named(ty)?);
+        self.ranges.get(&Name::of(&number.name)).copied()
+    }
+
     /// An entry's uniform parameters in declaration order: an `f32` is one
     /// uniform, a record one per field (plan §1.4). The one definition of
     /// the order a program declares its own uniforms in. Lowering declares
@@ -229,7 +235,7 @@ impl AnalyzedKernel {
             .map(
                 |param| match (Ty::from_syn(&param.ty), self.def.record_named(&param.ty)) {
                     (Some(Ty::Usize), _) => Parameter::Count(&param.name),
-                    (_, None) => Parameter::Scalar(&param.name),
+                    (_, None) => Parameter::Scalar(&param.name, self.range(&param.ty)),
                     (_, Some(id)) => Parameter::Record {
                         name: &param.name,
                         id,
@@ -625,9 +631,9 @@ impl<'a> Items<'a> {
                 &param.ty,
                 format!(
                     "a kernel parameter is an `f32`, a `u32` or a `bool`, or one of this block's \
-                     records, and `{name}` is none of them\n\
+                     records or number types, and `{name}` is none of them\n\
                      \n\
-                     note: a block sees only its own items: a record declared in another \
+                     note: a block sees only its own items: a struct declared in another \
                      `kernel!` block, or a Rust struct, is not in scope (D6 of {PLAN})"
                 ),
             ));

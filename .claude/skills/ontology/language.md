@@ -52,7 +52,7 @@
 - **Is:** the one language. It has one syntax and one parser (the
   compiler's, run inside the macro), and one lowering that calls
   `pixelflow-ir`'s single definitions. A program is a block of items: `struct`
-  records of `f32` fields, `const` items and `fn` items. `|a: T, …| e` is
+  records, number types (`struct Pulse(f32 in 1.0..=2.0);`), `const` items and `fn` items. `|a: T, …| e` is
   sugar for a block with one entry.
 - **Is not:**
   - A tier or an optimizer: nothing is optimized at expansion.
@@ -86,7 +86,11 @@
     `Kernel`; one taking a kernel argument runs lowering when called (`Staged`).
   - A **helper** is a private `fn`. Lowering inlines it (β-reduction), and
     it takes coordinates as arguments.
-  - A **record** is a `struct` of named `f32` fields. It is flattened at
+  - A **number type** is an `f32` that is not every other one, with or
+    without a range. It is read as an `f32`, and made from one by
+    `Pulse::clamp(e)` or `Height(e)`; the host's twin is checked when made.
+  - A **record** is a `struct` of named fields, each an `f32` or a number
+    type. It is flattened at
     lowering into uniforms in declaration order.
   - **Args** is each entry's record of its uniform arguments, including
     `usize` counts. A

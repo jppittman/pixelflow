@@ -733,8 +733,17 @@ fn a_misspelled_number_type_is_refused() {
         let err = refusal(quote! { #input pub fn f() -> f32 { X } });
         assert!(err.contains(expected), "expected `{expected}`, got: {err}");
     }
-    let err = refusal(quote! { #[repr(C)] struct P(f32); pub fn f() -> f32 { X } });
-    assert!(err.contains("a `repr` or a `cfg`"), "got: {err}");
+    let err = refusal(quote! { struct P<>(f32); pub fn f() -> f32 { X } });
+    assert!(err.contains("a tuple struct"), "got: {err}");
+    // A derive writes the private number itself.
+    for attr in [
+        quote!(#[repr(C)]),
+        quote!(#[derive(Default)]),
+        quote!(#[cfg_attr(all(), derive(Default))]),
+    ] {
+        let err = refusal(quote! { #attr struct P(f32); pub fn f() -> f32 { X } });
+        assert!(err.contains("an attribute on a number type"), "got: {err}");
+    }
 }
 
 /// A record's other attributes, and its fields', are kept for its host

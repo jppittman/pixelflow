@@ -1,5 +1,5 @@
-//! The items form and the closure form: a `syn::File` of records, consts and
-//! `fn`s, or `|params| expr`, each item converted to the vocabulary's or
+//! The items form and the closure form: a block of number types,
+//! records, consts and `fn`s, or `|params| expr`, each item converted to the vocabulary's or
 //! refused at the token that spells nothing.
 
 use super::block::{convert_block, plain_name};
@@ -115,10 +115,36 @@ fn is_a_tuple_struct(ahead: ParseStream) -> bool {
         && ahead.peek(syn::token::Paren)
 }
 
+/// A tuple struct that is no number type.
+fn refuse_a_tuple_struct(name: &syn::Ident) -> syn::Error {
+    syn::Error::new(
+        name.span(),
+        format!(
+            "a tuple struct in a `kernel!` block\n\
+             \n\
+             note: `struct {name}(f32);` is a distinct type of number, and \
+             `struct {name}(f32 in 0.0..=1.0);` one with a range; a record's fields have \
+             names, `struct {name} {{ x: f32, y: f32 }}` (§1.3 of {PLAN})"
+        ),
+    )
+}
+
 /// `struct Pulse(f32 in 1.0..=2.0);` or `struct Height(f32);`.
+///
+/// It keeps its doc comments and nothing else: a derive could make a value
+/// no check has seen, as `Default` would make a `Pulse` of 0.
 fn parse_number(input: ParseStream) -> syn::Result<NumberItem> {
     let attrs = input.call(syn::Attribute::parse_outer)?;
-    refuse_layout_attributes(&attrs)?;
+    if let Some(attr) = attrs.iter().find(|attr| !attr.path().is_ident("doc")) {
+        return Err(syn::Error::new_spanned(
+            attr,
+            "an attribute on a number type\n\
+             \n\
+             note: only doc comments are kept: a derive could make a value outside the \
+             type's range\n\
+             help: write the `impl` beside the block, making values by `of` or `try_from`",
+        ));
+    }
     let vis = input.parse()?;
     input.parse::<Token![struct]>()?;
     let name: syn::Ident = input.parse()?;
@@ -130,21 +156,9 @@ fn parse_number(input: ParseStream) -> syn::Result<NumberItem> {
              and read by `{name}::get`"
         )));
     }
-    let refused = |span| {
-        syn::Error::new(
-            span,
-            format!(
-                "a tuple struct in a `kernel!` block\n\
-                 \n\
-                 note: `struct {name}(f32);` is a distinct type of number, and \
-                 `struct {name}(f32 in 0.0..=1.0);` one with a range; a record's fields have \
-                 names, `struct {name} {{ x: f32, y: f32 }}` (§1.3 of {PLAN})"
-            ),
-        )
-    };
-    let ty: Type = content.parse().map_err(|_| refused(name.span()))?;
+    let ty: Type = content.parse().map_err(|_| refuse_a_tuple_struct(&name))?;
     if !is_f32(&ty) || !(content.is_empty() || content.peek(Token![in])) {
-        return Err(refused(name.span()));
+        return Err(refuse_a_tuple_struct(&name));
     }
     let range = match content.parse::<Option<Token![in]>>()? {
         None => None,
@@ -226,7 +240,8 @@ fn convert_record(item: syn::ItemStruct) -> syn::Result<RecordItem> {
     refuse_where_clause(&item.generics, "a record")?;
     let named = match item.fields {
         syn::Fields::Named(named) => named,
-        syn::Fields::Unnamed(_) => unreachable!("`parse_number` takes every `struct N(…)`"),
+        // `struct N<>(…)`: `parse_number` takes the rest.
+        syn::Fields::Unnamed(_) => return Err(refuse_a_tuple_struct(&item.ident)),
         syn::Fields::Unit => {
             return Err(syn::Error::new_spanned(
                 &item.ident,

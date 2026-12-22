@@ -130,7 +130,7 @@ fn a_plain_argument_that_is_not_finite_is_refused_by_name() {
         }
         .write_into(&mut block)
         .expect_err("not a number to draw with");
-        assert!(matches!(refusal, WrongArguments::NotFinite(_)));
+        assert!(matches!(refusal, WrongArguments::Inadmissible(_)));
         assert!(refusal.to_string().contains("`named.values`"), "{refusal}");
         assert_eq!(block.values(), program.block().values(), "nothing written");
     }
@@ -150,4 +150,63 @@ fn a_number_type_can_be_declared_in_a_function() {
         pub fn shared(share: Share) -> f32 { share * 8.0 }
     }
     assert_eq!(at(&shared(Share::of(0.25)), 0.0), 2.0);
+}
+
+/// A write by position is held to the ranges too, in a record's field and
+/// beside a kernel, where no `Args` record is.
+#[test]
+fn a_write_by_position_is_held_to_the_range() {
+    let pose = Pose {
+        pulse: Pulse::of(1.5),
+        height: Height::of(1.0),
+        glow: 4.0,
+    };
+    let program = Manifold::compile(&posed(pose), [1, 1]);
+    let mut block = program.block();
+    let refusal = block.set_declared([9.0, 0.0, 0.0]).expect_err("no `Pulse`");
+    assert!(matches!(refusal, WrongArguments::Inadmissible(_)));
+    assert!(
+        refusal
+            .to_string()
+            .contains("9 supplied for `posed.pose.pulse`, which is in 1..=2"),
+        "{refusal}"
+    );
+    block.set_declared([2.0, -9.0, 9.0]).expect("each its own");
+
+    let program = Manifold::compile(&beside(Kernel::x(), Pulse::of(2.0)), [1, 1]);
+    let refusal = program.block().set_declared([0.5]);
+    assert!(matches!(refusal, Err(WrongArguments::Inadmissible(_))));
+}
+
+/// Another block's `Pulse` is another type, even where this one is in scope.
+mod another_block {
+    use super::*;
+
+    kernel! {
+        struct Pulse(f32 in 60.0..=180.0);
+        pub fn rate(pulse: Pulse) -> f32 { pulse }
+    }
+
+    #[test]
+    fn two_blocks_may_use_one_name() {
+        assert_eq!(at(&rate(Pulse::of(72.0)), 0.0), 72.0);
+        assert_eq!(super::Pulse::MAX, 2.0);
+    }
+}
+
+/// The expansion binds no name a type could have.
+#[allow(non_camel_case_types)]
+mod lowercase {
+    use super::*;
+
+    kernel! {
+        struct value(f32 in 0.0..=1.0);
+        struct number(f32);
+        pub fn both(a: value, b: number) -> f32 { a + b }
+    }
+
+    #[test]
+    fn a_type_may_be_called_value() {
+        assert_eq!(at(&both(value::of(0.5), number::of(2.0)), 0.0), 2.5);
+    }
 }

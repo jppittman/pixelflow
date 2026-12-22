@@ -285,7 +285,7 @@ fn a_count_written_raw_outside_the_domain_is_nan() {
         for raw in [f32::NAN, f32::INFINITY] {
             assert!(matches!(
                 block.set_declared([raw]),
-                Err(WrongArguments::NotFinite(_))
+                Err(WrongArguments::Inadmissible(_))
             ));
         }
         [16_777_218.0, -1.0, 2.5, 1e30]

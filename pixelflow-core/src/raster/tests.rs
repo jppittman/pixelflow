@@ -99,6 +99,7 @@ fn an_open_argument_crosses_an_image_open() {
     static POSE: pixelflow_ir::arena::Parameter = pixelflow_ir::arena::Parameter {
         of: "hero",
         name: "pose",
+        range: None,
     };
     let (pose, glow) = (Uniform::open(&POSE), Uniform::new(4.));
     let field = crate::Kernel::x().add(&pose.kernel()).add(&glow.kernel());
