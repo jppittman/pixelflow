@@ -77,11 +77,21 @@ pub fn packed_kernel(color: &Rgba, shifts: [u32; 4]) -> Kernel {
     color.packed(shifts)
 }
 
+// Positions in the frame's public argument list that the linked code
+// actually consumes. A fixed branch can remove several at once.
+struct Variant<P> {
+    program: P,
+    slots: Vec<usize>,
+}
+
 /// At most two compiled programs. Choose the schedule before binding, once
 /// per frame. The general field remains valid for every binding.
 pub(super) struct Schedule<P> {
-    general: P,
-    temporal: Option<(pixelflow_core::lattice::materialize::BindingGuard, P)>,
+    general: Variant<P>,
+    temporal: Option<(
+        pixelflow_core::lattice::materialize::BindingGuard,
+        Variant<P>,
+    )>,
 }
 
 impl<P> Schedule<P> {
@@ -96,31 +106,63 @@ impl<P> Schedule<P> {
         ) -> Result<P, Box<dyn std::error::Error>>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         use pixelflow_core::lattice::materialize::Plan;
+        let original = field;
+        let repeated = sampling.is_some();
+        let sampling = sampling.map(Into::into);
+        use pixelflow_core::lattice::materialize::{CacheModel, Sampling};
+        let frames = match &sampling {
+            Some(Sampling::Fixed(r)) => r.frames,
+            Some(Sampling::Inferred(p)) => p.frames,
+            // A changing argument can select the same exact specialization
+            // more than once even when filtering has not been authorized.
+            None if !params.is_empty() => core::num::NonZeroU32::MAX,
+            None => core::num::NonZeroU32::MIN,
+        };
+        let model = CacheModel::default();
         let selected;
         let (field, sampled) = if let Some(contract) = sampling {
-            selected = Plan::repeated(field, extent, params, contract)
+            selected = Plan::repeated_with_model(field, extent, params, contract, model)
                 .map_err(|e| format!("application extraction failed {e:?}"))?;
             (&selected.0, &selected.1)
         } else {
             (field, &Default::default())
         };
-        let cache = sampled.prepare();
-        let plan = Plan::discover(field);
+        let cache = sampled.prepare_shared();
+        let plan = Plan::for_frames(field, frames, model);
         let build = |plan: &Plan<'_>| {
-            let (kernel, decisions) = plan.deferred_pixels(extent);
-            // What this program and its planes read, not what the scene was
-            // written with: extraction can leave an input nowhere to go.
-            let read = kernel.link_signature().expanded.uniforms.iter();
-            let read = read.chain(decisions.uniforms()).chain(sampled.uniforms());
+            let (kernel, decisions) = if repeated {
+                plan.deferred_frame(extent, params)
+            } else {
+                plan.deferred_pixels(extent)
+            };
+            let reads = &kernel.link_signature().expanded.uniforms;
+            let read = reads
+                .iter()
+                .chain(decisions.uniforms())
+                .chain(sampled.uniforms());
             pixelflow_core::OpenArguments::none_beyond(read, params)?;
-            compile(&kernel, &decisions.prepare().sharing(&cache))
+            let mut slots = Vec::new();
+            for (i, param) in params.iter().enumerate() {
+                if reads.contains(&param.decl()) {
+                    slots.push(i);
+                } else if !original
+                    .link_signature()
+                    .expanded
+                    .uniforms
+                    .contains(&param.decl())
+                {
+                    return Err(format!("unknown scene input {param:?}").into());
+                }
+            }
+            let program = compile(&kernel, &decisions.prepare_shared().sharing(&cache))?;
+            Ok::<_, Box<dyn std::error::Error>>(Variant { program, slots })
         };
         let general = build(&plan)?;
         let temporal = match plan
             .temporal_field(extent, params)
             .map_err(|e| format!("temporal extraction: {e:?}"))?
         {
-            Some((guard, k)) => Some((guard, build(&Plan::discover(&k))?)),
+            Some((guard, k)) => Some((guard, build(&Plan::for_frames(&k, frames, model))?)),
             None => None,
         };
         Ok(Self { general, temporal })
@@ -138,24 +180,20 @@ impl<P> Schedule<P> {
         values: [f32; N],
     ) -> (
         &mut P,
-        impl Iterator<Item = (pixelflow_core::Uniform, f32)> + use<P, N>,
+        impl Iterator<Item = (pixelflow_core::Uniform, f32)> + '_,
     ) {
         for (param, value) in params.iter().zip(values) {
             if let Err(refused) = param.identity().admit(value) {
                 panic!("{refused}");
             }
         }
-        let (program, constant) = match &mut self.temporal {
-            Some((guard, program)) if guard.matches(&values) => (program, Some(guard.slot())),
-            _ => (&mut self.general, None),
+        let variant = match &mut self.temporal {
+            Some((guard, variant)) if guard.matches(&values) => variant,
+            _ => &mut self.general,
         };
         (
-            program,
-            params
-                .into_iter()
-                .zip(values)
-                .enumerate()
-                .filter_map(move |(i, pair)| (Some(i) != constant).then_some(pair)),
+            &mut variant.program,
+            variant.slots.iter().map(move |&i| (params[i], values[i])),
         )
     }
 }
