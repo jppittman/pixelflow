@@ -1,39 +1,50 @@
 # pixelflow-graphics/src/ui
 
-**Is.** A menu surface at a point gives premultiplied color and a reply.
-An occurrence and an interaction snapshot determine the next snapshot and
-an optional action.
+**Is.** A [graphics](../../intent.md) surface that gives premultiplied colour
+and a reply at each point, plus a pure step from input and interaction state
+to the next state and an optional action.
 
 ## Owns
-- `mod.rs` pairs a color with a record, places both and composes layers.
-- `catalog.rs` enumerates the visible alternatives and pairs discrete controls
-  with application values. Browsing only moves a cursor. An application owns
-  its items, buying rules and persistence.
-- `layout.rs` folds centered cells into placements and whole-surface choices.
-- `paint.rs` supplies feedback, captions and HUD materials.
-- `input.rs` compiles pointer batches and defines the pure interaction step.
+- [`Surface`](mod.rs) pairs `Rgba`, a `RecordKernel<Reply>` and a flat list of
+  controls. `at` transforms the picture, reply and every slider value map
+  together. `center` expresses a translation in these same local coordinates.
+- `select` chooses a whole surface and retains both sets of controls. `over`
+  blends ink and takes the first non-passing reply. `modal` replaces the focus
+  scope. A clip governs acquisition. A captured slider can continue outside.
+- [Layout](layout.rs) places centred cells. [Paint](paint.rs) supplies feedback
+  and meters. [Labels](caption.rs) validate glyphs and bake padded [text](../fonts/intent.md).
+- [Catalog](catalog.rs) selects a page of actual offers and maps controls to
+  values. Browsing changes a cursor. Selection and persistence belong to the app.
 
 ## Never
-- No widget tree, hit rectangles, scalar sampling API, event callbacks or
-  application commands. The spatial work uses existing kernel operations.
-- No dependency on platform events or a window system.
+- No second hit-test geometry, callbacks, platform event loop or application
+  commands. The host supplies device identities and ordered occurrences.
+- A control ID and its shortcuts must be unambiguous within a focus scope.
+  A sampled reply must come from the presented menu or its active capture.
 
 ## Contract
-`at` transforms the picture, reply and any captured value field together.
-`select` chooses a whole surface. `over` blends ink and takes the first
-non-passing reply. A clip affects initial ownership. An acquired slider
-continues along its placed local value field beyond the clip.
-The flat control list defines keyboard order and unambiguous identities.
-The application owns the state, device identities and any action mapping.
+- [`color` and `reply`](mod.rs) expose independent demands. Compile paint for
+  a [frame](../render/intent.md) and replies only at active pointer positions.
+- [`Surface::pointers` and `captured`](input.rs) prepare a `Picker` per positive
+  batch size. `bind` and `sample_with_inputs` update uniforms and tables.
+  [RecordManifold](../../../pixelflow-core/src/lattice/manifold/record.rs)
+  reports surviving input axes, so an unused coordinate need not be supplied.
+- `State::step` consumes `Input` and returns `(State, Option<Action>)`. Deliver
+  `Blur` on a scope change. The application retains state between events.
 
 ## Enforced by
-[Catalog tests](../../tests/catalog.rs), [menu tests](../../tests/menu.rs) and the [example](../../examples/menu.rs).
+[Menu tests](../../tests/menu.rs) check duplicate IDs, modal shortcuts, shared
+stencils, simultaneous pointers, nonlinear placements and captured drags.
+[Catalog tests](../../tests/catalog.rs) cover partial pages and both byte orders.
+[The menu example](../../examples/menu.rs) wires up the two projections.
 
 ## Behind
-The color uses the ordinary packed renderer. The input projection uses CPU
-record collapse over a lattice of active pointers. Native builds export this
-module through the graphics components module.
+As of 2026-12-22 the picker uses CPU record collapse even when paint targets
+a device. [Caption creation](caption.rs) bakes a fresh table per call. Reuse
+the returned kernel for unchanged text and bind feedback separately.
 
 ## Decided in
-[PixelFlow architecture](../../../docs/MASTER_PLAN.md) and
-[Every material has an origin](../../../docs/graphics/2026-12-15-every-material-has-an-origin.md).
+[Menus and HUDs](../../README.md#menus-and-huds) ·
+[Material origins](../../../docs/graphics/2026-12-15-every-material-has-an-origin.md) ·
+[Product types](../../../docs/language/2026-12-15-product-types.md) ·
+[Module map](../../../docs/MODULES.md)

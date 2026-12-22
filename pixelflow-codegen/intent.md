@@ -1,67 +1,48 @@
 # pixelflow-codegen
 
-**Is.** The CPU backend: a functor from the term category to a machine's
-(DENOTATION §10), one function `(kernel, lattice) → code` with its own `Pass`
-chain (§7), run on the ISA tier the process chose at startup. It is the only
-crate that names a lane or a width.
+**Is.** The compiler backend that turns a kernel over a finite lattice into executable code for a chosen target.
+
+[Module map](../docs/MODULES.md) · [Public surface](src/mod.rs) · [Compiler stages and targets](src/intent.md)
 
 ## Owns
-- The tier: `isa::detect` reads CPUID once per process; `PIXELFLOW_ISA` only
-  narrows it; `jit_vector_bytes()` is the one width in the workspace.
-- The chain `Legalize → Lower → Nest → Own → Layout` (`pipeline.rs`,
-  `program/`), then `Select → LinearScan → Assemble` (`emit::native`). A stage
-  is a `Pass`; the first `Err` ends the chain; the backend is chosen once.
-- Register allocation and carries (`emit/regalloc/`), the encoders, and
-  executable memory (`mmap`/`mprotect`, W^X).
-- The compile cache (`jit_cache`), keyed on the canonical expanded kernel and
-  its `LatticeShape`, so a resize recompiles; it runs `pixelflow-search`
-  itself. Why a compile failed is `CompileError`.
-
-## Browser compilation
-
-`web::pixels` links and optimizes a field on the build host or inside Wasm.
-`Pixels::wasm` emits a shared-memory SIMD128 row kernel with virtual locals. The caller passes a row range and addresses for tables, arguments and stripe output.
-`Pixels::wgsl` emits a fragment shader. Both consume the same table image
-and canonical arguments. These targets are explicit and independent of
-native host ISA detection. See the [Foldlight browser example](../pixelflow-runtime/examples/foldlight/web/README.md).
+- The implementation of a collapse. [Search](../pixelflow-search/intent.md) supplies an expression or traversal.
+  [Scheduling](src/program/intent.md) places values, loops and guarded work. Each target supplies operations and storage.
+- [Native CPU code](src/emit/intent.md) for the process [ISA](src/isa/intent.md),
+  [Wasm SIMD128 and browser exports](src/web/intent.md), [Metal](src/metal/intent.md)
+  and [WebGPU](src/webgpu/intent.md). The [crate root](src/mod.rs) selects available implementations.
+- The [compile cache](src/jit_cache.rs), emitted code lifetimes and [native ahead-of-time linkage](src/aot.rs).
 
 ## Never
-- No lane, vector width, intrinsic or `cfg(target_feature)` outside `emit/`
-  and `isa/`; other crates read `jit_vector_bytes()` and nothing finer.
-- No ISA from build flags, no SSE2 tier, no scalar fallback; a host below the
-  floor is refused naming the feature.
-- `emit/` names nothing upstream; `program/` names no register or byte.
-- No vector crosses the compiled kernel's ABI: a collapse is
-  `fn(ctx, out, pitch)`, one call per extent.
-- No silent failure: an exhausted budget is `Err`, a selection bug a panic.
+- Language meaning belongs to the [IR](../pixelflow-ir/intent.md). The [lattice backend](../pixelflow-core/src/lattice/backend/intent.md)
+  owns typed evaluation, demand and materialization. The [renderer](../pixelflow-graphics/src/render/intent.md)
+  and [platform](../pixelflow-runtime/src/platform/intent.md) own presentation and device integration.
+- A caller cannot select physical registers or pass a SIMD value through a native kernel's call boundary.
+  Unsupported ISA requests fail explicitly. A failed compile returns a diagnostic or exposes an invariant violation.
 
 ## Contract
-`src/mod.rs` is the whole public surface: `jit_cache` (`compile`, `Linked`,
-`entry_count`), `emit` (`compile`, `CompiledKernel`, `CompileResult`,
-`EmitTraffic`, `ScopeTraffic`, `Trips`), `isa` (`Isa`, `detect`), `jit_vector_bytes`,
-`CompileError`, `fnv1a64`; `Pass` and `program` are crate-private.
+- `jit_cache::compile` returns `Linked` code and the caller's bindings. The key includes canonical expanded
+  structure, sharing, composition and lattice shape. Rebinding sample data may reuse code. A resize changes the key.
+- Rows, pre-extracted rows and pixel plans occupy distinct lazy slots. A key hit can still need compilation.
+  A failed build can be retried. A successful decision to use ordinary rows can be cached.
+- `compile_pixels` requests ordinary rows and an optional pixel tile. `plan_pixels` requests just the tile.
+  `extract_tile` separates discovery from emission, and `emit_rows` accepts an extracted, linked expression.
+  `linked_tile` finds a fitting linked row extent for a [plane producer](../pixelflow-core/src/lattice/manifold/cache.rs).
+  The ordinary lookup still checks the full key. `stats` and `entry_count` observe cache activity.
+- `jit_vector_bytes()` gives the selected CPU or Wasm width. GPU grids have their own traversal and launch rules.
 
 ## Enforced by
-- `scripts/check-emit-boundary.sh` (CI job "Emit boundary"); desloppify
-  `simd-is-codegens`, `registers-come-from-the-allocator`, `phases-in-order`.
-- `Pass` laws: `then_is_associative_on_*` in `src/pass.rs`.
-- Per tier: `xtask isa-matrix --clippy --smoke`, `tests/cross_tier.rs`;
-  through the API: `tests/jit_cache_sharing.rs`, `tests/trig_range_jit.rs`.
+- [Cache sharing](tests/jit_cache_sharing.rs), [optimizer errors](tests/optimization_errors.rs)
+  and [linked SVGs](../pixelflow-svg/tests/include_svg.rs) exercise the client boundary.
+- [Tier comparison](tests/cross_tier.rs), [Metal execution](tests/metal.rs) and
+  [browser targets](src/web/mod.rs) check concrete implementations.
 
 ## Behind
-- The traversal is a `Traversal` value (`program/lattice.rs`) that `Lower`
-  writes as `Write`/`Reduce`/`Seq` defs after the kernel's; `Nest` should
-  factor the lattice itself (schedule note §1–§2). The loops are still folds
-  over `Monoid::SEQ`, an `OpKind::Seq` in `pixelflow-ir`.
-- No `cpu/` module: the chain's front is `pipeline.rs`, its back
-  `emit::native` (schedule note §4, `Proposed`).
-- Memory reads remain though the language has none: `ScheduledOp::Gather`,
-  `Broadcast`, `Write`, `Seq`; `Linked::buffers` (kernels-evaluate-kernels §2).
-- `emit::compile` is `pub` and emits unoptimized; "never unoptimized" holds
-  for `jit_cache::compile` only.
-- `ScheduledOp::Context(u16)`: a 16-bit control-plane index, no profiler cited.
+- The ordinary cache is process-local, with a default limit of 256 keys. Live handles can outlast eviction.
+  [Linked native rows](src/jit_cache/linked.rs) have a separate lifetime. Neither mechanism writes a disk cache.
+- The low-level `emit::compile` accepts a selected expression directly. Callers needing runtime optimization use the cache path.
 
 ## Decided in
-`docs/DENOTATION.md` §7, §10; `docs/language/2026-10-15-kernels-evaluate-kernels.md`
-§3; `docs/codegen/2026-10-15-a-schedule-is-a-factorization.md`;
-`docs/codegen/2026-09-22-the-isa-is-decided-at-startup.md`.
+[Backend denotation](../docs/DENOTATION.md#10-the-backend)
+· [Following an expression](../docs/MASTER_PLAN.md#follow-one-expression-through-the-system)
+· [Evaluation and backend ownership](../docs/language/2026-10-15-kernels-evaluate-kernels.md)
+· [Schedule factorization](../docs/codegen/2026-10-15-a-schedule-is-a-factorization.md)

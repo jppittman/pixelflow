@@ -1,59 +1,59 @@
 # pixelflow-pipeline/src/training
 
-**Is.** The supervised half of the optimizer's guide (DENOTATION §8, guide
-neutrality): it fits an ordering policy over rule applications to hindsight
-labels read off the e-graph's provenance, and keeps the data it is judged on
-apart from the data it is fit to. A guide only orders and truncates, so nothing
-here can change what a kernel means.
+**Is.** The [pipeline's](../../intent.md) offline preparation and fitting
+of rewrite ordering policies for a bounded [search](../../../pixelflow-search/src/egraph/intent.md).
 
 ## Owns
-- The corpus: binary format and derived schema identity (`corpus.rs`), the tier
-  split by family, never by draw (`split.rs`, `corpus_split.toml`), and the
-  literal-blind key both fences quotient by (`structural.rs`, `FenceKey::of`).
-- Which side of a holdout a decision may read: `Fence<T: HoldoutSide>`, sealed to
-  `DevSide` and `FinalSide`; `Fence::build` takes no data from its caller.
-- What a record means as a feature vector and what the linear forward computes
-  (`guide_linear.rs`: `Record`, `to_sample`, `Model`), the bilinear checkpoint
-  (`guide_bilinear.rs`), the return-to-go record and target (`r2g.rs`).
-- Label minting (`mint.rs`); the OOD generators (`sh_family.rs`, `bezier_family.rs`).
+- [Corpus I/O](corpus.rs) serializes expressions with a format identity.
+  [SplitManifest](split.rs) reads [family assignments](../../corpus_split.toml).
+  [FenceKey](structural.rs) compares expression structure with literal
+  values erased, so changing a constant alone cannot evade a fence.
+- [Strict labels](../bin/gen_strict_labels.rs) record rewrite applications
+  and whether their output lies on an extracted derivation. [Return-to-go](r2g.rs)
+  defines trajectory targets, pair sampling and checkpoints for the
+  [trajectory generator](../bin/gen_r2g_trajectories.rs).
+- [Linear features](guide_linear.rs) map `Record` to `Sample` and a
+  `Model` logit. [Bilinear features](guide_bilinear.rs) convert records
+  into candidate summaries and checked weights. [Timing labels](mint.rs)
+  share normalization with the [benchmark session](../jit_bench.rs).
+- [Spherical harmonics](sh_family.rs) and [Bézier](bezier_family.rs)
+  provide additional kernel families. [Expression text](factored.rs)
+  supports corpus interchange.
 
 ## Never
-- No training at compile time; no production crate depends on this one. No
-  critic, policy gradient, self-play or extraction-head trainer (removed 2026).
-- A fence is never built from TRAIN; every dedup and fence calls `FenceKey::of`,
-  the one notion of "the same expression".
-- No second encoding of a record: a trainer and its skew test share `to_sample`
-  and `Model`. No label is minted from a measurement with no sentinel context.
+- No fitting in a compile or training on held-out examples. Preserve family
+  boundaries and record feature and checkpoint identity with comparisons.
+- The [search guide](../../../pixelflow-search/src/nnue/guide/intent.md)
+  can change what fits the budget. Proof of equality belongs to the rules.
+  The timing label, strict derivation label and trajectory return answer
+  different questions. None establishes end-to-end speed on its own.
 
 ## Contract
-`mod.rs` declares, behind feature `training`: `corpus`, `split`, `structural`,
-`mint`, `factored`, `guide_linear`, `guide_bilinear`, `r2g`, `sh_family`,
-`bezier_family`. Consumers are the `gen_*`, `train_guide*` and `skew_test_*` bins.
+[Module declarations](mod.rs) require the `training` feature. The
+[linear](../bin/train_guide.rs), [bilinear](../bin/train_guide_bilinear.rs)
+and [return](../bin/train_guide_r2g.rs) trainers consume these formats.
+`Fence<T: HoldoutSide>` builds from a corpus directory. Its sealed side
+markers select only DEV or FINAL.
 
 ## Enforced by
-- Types: `HoldoutSide` is sealed through `private::Sealed`; the `compile_fail`
-  doctest on `Fence` (`split.rs`) fails if a `Train` side can be spelled, and CI
-  runs doctests (`.github/workflows/rust.yaml`).
-- Tests: `cross_tier_overlap_is_rejected` and
-  `fence_of_x_times_2_blocks_x_times_3_the_review_case` (`split.rs`),
-  `feature_quotient_collapses_literals` (`structural.rs`),
-  `missing_sentinel_is_a_loud_error_not_a_skipped_correction` (`mint.rs`).
-- `scripts/check-bin-declarations.sh`: every bin has a `[[bin]]` entry, where
-  `required-features = ["training"]` is set.
+- [Split tests and compile-fail example](split.rs) reject overlap and
+  invalid sides. [Structural tests](structural.rs) check literal erasure.
+  [Mint tests](mint.rs) require a sentinel for time correction.
+- Check training and scoring agreement with the [linear](../bin/skew_test_linear_guide.rs)
+  and [bilinear](../bin/skew_test_bilinear_guide.rs) comparisons.
 
 ## Behind
-- `mod.rs` and `../lib.rs` still list a `quarantine` module that does not exist.
-  `bezier_family.rs` documents `Quarantine` against `eval_scalar`; neither is
-  defined anywhere in the tree, and its `oracle_tests` holds one test (a lerp
-  count), not the per-form reference it promises. Closes with JP-29.
-- `Fence` has no caller outside `split.rs`'s tests; `gen_bench_corpus` went (C4).
-- `mint.rs` and `../journal.rs` cite `MintMetadata` and `weights_identity`, gone
-  with the extraction head (2026-09-01). `r2g.rs` says the mint "may not have
-  landed"; `gen_r2g_trajectories` is in the tree.
-- guide-design-revision §5 is retracted (2026-09-07, ledger L087); only its
-  re-validation item 5 may be re-taken.
+December 2026. The sealed holdout fence has tests. The [budget evaluator](../bin/phase3_at_budget_eval.rs),
+[bilinear evaluator](../bin/phase3_bilinear_eval.rs) and trajectory generator
+each build a separate index of TRAIN keys to reject evaluation overlap.
+The direction of that check matters. Comments still name a removed
+generator and quarantine oracle. Check the
+[claims ledger](../../../docs/results/2026-09-07-claims-ledger.md) before
+drawing conclusions from the historical guide reports.
 
 ## Decided in
-`docs/archive/plans/2026-08-31-guide-design-revision.md`, `docs/archive/plans/2026-09-01-guide-return-to-go.md`
-(design and pre-registration), `docs/archive/plans/2026-09-02-bilinear-guide-registration.md`,
-`docs/archive/plans/2026-08-17-cost-model-domain.md` (J7, J8), `docs/compiler/2026-07-07-guided-saturation-redesign.md`.
+[Guide and extraction roles](../../../docs/MASTER_PLAN.md#three-different-jobs-for-learning) ·
+[Cost model domain](../../../docs/archive/plans/2026-08-17-cost-model-domain.md) ·
+[Trajectory design](../../../docs/archive/plans/2026-09-01-guide-return-to-go.md) ·
+[Bilinear registration](../../../docs/archive/plans/2026-09-02-bilinear-guide-registration.md) ·
+[Module index](../../../docs/MODULES.md)

@@ -1,62 +1,53 @@
 # actor-scheduler-macros
 
-**Is.** The static topology of the effects outside the language (DENOTATION
-§11; `actor-scheduler` is where they run). Two proc macros, each a function
-from a declaration to code against `actor_scheduler`: `troupe!` takes actors
-and yields the troupe (a `Directory` per actor holding a dedicated SPSC handle
-to every actor, `ExposedHandles`, `Wakers`, the threads); `ports!` takes an
-actor's output ports and yields its output word and its wiring.
+**Is.** The two proc macros that translate actor declarations into typed
+topology for the [scheduler](../actor-scheduler/intent.md).
 
 ## Owns
-- The shape of a troupe: which actors exist, which runs on the calling thread
-  (`[main]`), which hand a handle to a parent (`[expose]`), which get a
-  `WakeHandler` slot (`[waker]`; `[main]` implies one).
-- The shape of an output word: one `Option<T>` per port, one `SpscSender<T>`
-  per deliverable port, and a `flush` that sends every one of them.
-- Shutdown order (reverse declaration) and `TROUPE_DEFAULT_BUFFER_SIZE`.
+- [troupe!](src/lib.rs) gives every actor a `Directory` with its own
+  producer for every actor. `[expose]` makes a handle available to a
+  parent. `[waker]` allocates a `Wakers` slot, as does `[main]`. Exactly
+  one actor stays on the calling thread. `Directory::shutdown` signals
+  actors in reverse declaration order. Expansion also supplies the
+  default troupe buffer size.
+- `ports!` generates one `Option<T>` per output and one `SpscSender<T>`
+  per deliverable port. Generated `flush` tries every deliverable port.
+  A `[self]` port becomes a continuation, with no target field or send.
 
 ## Never
-- No policy. Lanes, backoff, burst limits and drain order stay in
-  `actor-scheduler`; generated code only calls `ActorBuilder`, `add_producer`,
-  `build`, `WorkerSpawner::spawn`, `ActorScheduler::run` and `mealy::send_port`.
-- No application type, no dependency (`Cargo.toml` has none); every
-  generated path starts `::actor_scheduler::`.
-- No expansion of a troupe without exactly one `[main]`, or of `ports!` with
-  no port or two `[self]` ports (the continuation slot holds one message).
-- No droppable port: `[drop]` is a named expansion-time panic. A `[self]`
-  port has no wiring field and never goes through `flush`.
-- No port left out of `flush`: every deliverable port is sent via
-  `mealy::send_port`, so none vanishes unsent.
+- Keep scheduling, retry, backpressure and thread placement policy behind
+  [ActorBuilder and WorkerSpawner](../actor-scheduler/src/lib.rs) and
+  [mealy::send_port](../actor-scheduler/src/mealy.rs). The [proc macro crate](Cargo.toml)
+  depends only on the compiler's macro API and emits scheduler paths.
+- Reject empty port lists, two self ports, `[drop]` and unknown attributes
+  during expansion. A full destination must retain its pending value.
 
 ## Contract
-`src/lib.rs`. `troupe!` generates `Directory`, `ExposedHandles`, `Wakers`, `run`
-and `Troupe` (`new`, `new_with_wakers`, `new_with_waker`, `exposed`, `launch`, `play`).
-`launch` seals the directories and returns the main scheduler and actor.
-`play` uses a native thread scope and drives that pair synchronously.
-`ports!` generates `{Actor}Out`, `{Actor}Wiring`, `impl Wiring`, and
-`take_continuation` for a `[self]` port. Callers use `actor_scheduler::{troupe, ports}`.
+Import `troupe` and `ports` through `actor_scheduler`. A troupe generates
+`Directory`, `ExposedHandles`, `Wakers`, `Troupe` and `run`. Construct with
+`new`, `new_with_waker` or `new_with_wakers` and register exposed producers
+via `exposed`. `launch(self, workers)` seals the builders and returns the
+main scheduler and actor. `play(self)` drives them in a native thread scope.
+A port declaration generates `{Actor}Out`, `{Actor}Wiring`, its `Wiring`
+implementation and, with `[self]`, `take_continuation`.
 
 ## Enforced by
-- `actor-scheduler/tests/launch.rs` covers worker placement and scoped execution.
-- `actor-scheduler/tests/simple_type.rs`, `generic_type.rs`: a `troupe!`
-  expansion compiles against the real traits, generic actors included.
-- `actor-scheduler/tests/ports.rs`: generated flush parks on a full target
-  and keeps the message; a `[self]` port has no wiring field.
-- Types: `Troupe::play(self)` consumes the builders, so no producer follows
-  it; drift from `ActorBuilder`, `Wiring` or `TroupeActor` fails to compile
-  in `core-term/src/io/event_monitor_actor/mod.rs` and
-  `pixelflow-runtime/src/engine_troupe.rs`.
-- Refusals: no `trybuild`, no `should_panic` (debt).
+- [Launch](../actor-scheduler/tests/launch.rs), [generic](../actor-scheduler/tests/generic_type.rs)
+  and [simple actors](../actor-scheduler/tests/simple_type.rs) compile
+  expansions against real traits. [Ports](../actor-scheduler/tests/ports.rs)
+  exercise parking, retry and continuation extraction.
+- See the [PTY troupe](../core-term/src/io/event_monitor_actor/intent.md)
+  and [engine troupe](../pixelflow-runtime/src/engine_troupe.rs) for how
+  callers supply actor types and platform wakers.
 
 ## Behind
-- `troupe!` drops any stray token or punctuation it does not recognise, and
-  duplicate actor names reach rustc as duplicate fields (2026-10-15; no plan
-  or Linear issue).
-- Generated `Directory::shutdown` discards each send with `let _ =`, which
-  `let_underscore_must_use` denies in hand-written code.
-- The `troupe!` doc omits
-  `Wakers` and `[waker]`.
+December 2026. The troupe parser skips stray non-identifiers at declaration
+boundaries and leaves duplicate names to rustc. Compile-fail coverage for
+refusals is missing. Generated `shutdown` discards the result of every send,
+including disconnects. Distinguish an already-stopped peer from other
+errors before changing teardown behavior.
 
 ## Decided in
-`docs/archive/designs/pty-actor-troupe.md` (`[waker]`, Done);
-`docs/runtime/actor-scheduler-mealy-transducer.md` §7.2 (`ports!`; Draft).
+[PTY topology and wakers](../docs/archive/designs/pty-actor-troupe.md) ·
+[Transducer port design](../docs/runtime/actor-scheduler-mealy-transducer.md) ·
+[Module index](../docs/MODULES.md)
