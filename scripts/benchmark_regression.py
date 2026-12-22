@@ -3,10 +3,11 @@
 
 Subcommands:
   classify-changes     Skip benchmark gating on test-only, doc-only, or
-                       .github/workflows/ commits.
+                       .github/workflows/ pushes (using the push's `before`
+                       SHA when available, with a conservative fallback).
   confirm-regressions  Compare current bencher output against the previous
                        gh-pages baseline, then run a bounded paired HEAD vs
-                       HEAD~1 confirmation on the same runner VM for flagged
+                       base-ref confirmation on the same runner VM for flagged
                        benchmark targets.
 """
 
@@ -98,19 +99,76 @@ def is_skippable_path(path: str) -> bool:
     return False
 
 
-def classify_changed_files(
-    repo_root: Path, base_ref: str, head_ref: str
-) -> tuple[bool, str]:
-    """Classify whether `base_ref..head_ref` only touches skippable paths."""
+def verify_commit(repo_root: Path, ref: str) -> str | None:
+    """Resolve `ref` to a commit SHA, or return None if empty/zero/missing."""
+    cleaned = ref.strip() if ref else ""
+    if not cleaned or set(cleaned) == {"0"}:
+        return None
     proc = subprocess.run(
-        ["git", "diff", "--name-only", base_ref, head_ref],
+        ["git", "rev-parse", "--verify", f"{cleaned}^{{commit}}"],
         cwd=repo_root,
         text=True,
         capture_output=True,
         check=False,
     )
     if proc.returncode != 0:
-        return False, f"cannot diff {base_ref}..{head_ref}; running benchmarks"
+        return None
+    return proc.stdout.strip() or None
+
+
+def resolve_ab_base_commit(
+    repo_root: Path, base_ref: str
+) -> tuple[str | None, str]:
+    """Resolve the base commit for paired A/B confirmation.
+
+    Uses `base_ref` (typically the push's `before` SHA) when available in local
+    git history. Falls back to `HEAD~1` only when `base_ref` is missing,
+    all-zeros, or not present locally.
+    """
+    resolved = verify_commit(repo_root, base_ref)
+    if resolved is not None:
+        return resolved, resolved[:8]
+
+    fallback = verify_commit(repo_root, "HEAD~1")
+    if fallback is not None:
+        print(
+            f"notice: base ref {base_ref!r} unavailable; falling back to HEAD~1 ({fallback[:8]})",
+            file=sys.stderr,
+        )
+        return fallback, fallback[:8]
+
+    print(
+        f"base ref {base_ref!r} and fallback HEAD~1 not available; skipping A/B confirmation",
+        file=sys.stderr,
+    )
+    return None, ""
+
+
+def classify_changed_files(
+    repo_root: Path, base_ref: str, head_ref: str
+) -> tuple[bool, str]:
+    """Classify whether `base_ref..head_ref` only touches skippable paths.
+
+    Conservatively returns `skip=False` if `base_ref` (e.g. a push's `before`
+    SHA) is empty, all-zeros, or missing from local git history.
+    """
+    base_sha = verify_commit(repo_root, base_ref)
+    if base_sha is None:
+        return False, f"base ref {base_ref!r} unavailable; running benchmarks"
+
+    head_sha = verify_commit(repo_root, head_ref)
+    if head_sha is None:
+        return False, f"head ref {head_ref!r} unavailable; running benchmarks"
+
+    proc = subprocess.run(
+        ["git", "diff", "--name-only", base_sha, head_sha],
+        cwd=repo_root,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return False, f"cannot diff {base_sha[:8]}..{head_sha[:8]}; running benchmarks"
 
     changed = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
     if not changed:
@@ -350,14 +408,16 @@ def format_ns(value: float) -> str:
 
 
 def render_confirmed_markdown(
-    confirmed: list[ConfirmedRegression], threshold: float
+    confirmed: list[ConfirmedRegression],
+    threshold: float,
+    base_label: str = "HEAD~1",
 ) -> str:
     pct = round((threshold - 1.0) * 100)
     lines = [
-        f"Same-runner paired A/B confirmation (`HEAD` vs `HEAD~1`) reproduced "
+        f"Same-runner paired A/B confirmation (`HEAD` vs `{base_label}`) reproduced "
         f"**{len(confirmed)}** regression(s) above **+{pct}%**:",
         "",
-        "| Benchmark | `HEAD~1` median (ns/iter) | `HEAD` median (ns/iter) | Paired change | Rounds | Single-sample vs `gh-pages` |",
+        f"| Benchmark | `{base_label}` median (ns/iter) | `HEAD` median (ns/iter) | Paired change | Rounds | Single-sample vs `gh-pages` |",
         "| --- | ---: | ---: | ---: | ---: | ---: |",
     ]
     for item in confirmed:
@@ -380,18 +440,8 @@ def run_paired_confirmation(
     threshold: float,
 ) -> list[ConfirmedRegression]:
     """Run paired HEAD vs base_ref benchmarks on the same runner VM."""
-    verify_base = subprocess.run(
-        ["git", "rev-parse", "--verify", f"{base_ref}^{{commit}}"],
-        cwd=repo_root,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    if verify_base.returncode != 0:
-        print(
-            f"base ref {base_ref!r} not available; skipping A/B confirmation",
-            file=sys.stderr,
-        )
+    resolved_base, _ = resolve_ab_base_commit(repo_root, base_ref)
+    if resolved_base is None:
         return []
 
     deadline = time.monotonic() + time_budget_secs
@@ -423,14 +473,14 @@ def run_paired_confirmation(
 
     try:
         subprocess.run(
-            ["git", "worktree", "add", "--detach", str(worktree_dir), base_ref],
+            ["git", "worktree", "add", "--detach", str(worktree_dir), resolved_base],
             cwd=repo_root,
             check=True,
             capture_output=True,
             text=True,
         )
 
-        # Build each flagged target once on base_ref; skip targets newly added in HEAD.
+        # Build each flagged target once on resolved_base; skip targets newly added in HEAD.
         available_targets: list[tuple[str, str, list[str]]] = []
         for (pkg, target), bench_names in by_target.items():
             if time.monotonic() >= deadline:
@@ -446,7 +496,7 @@ def run_paired_confirmation(
             )
             if build_proc.returncode != 0:
                 print(
-                    f"notice: target {pkg}/{target} unavailable on {base_ref}; skipping",
+                    f"notice: target {pkg}/{target} unavailable on {resolved_base[:8]}; skipping",
                     file=sys.stderr,
                 )
                 continue
@@ -557,20 +607,26 @@ def cmd_confirm_regressions(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
 
-    confirmed = run_paired_confirmation(
-        repo_root=repo_root,
-        candidates=capped_candidates,
-        base_ref=args.base_ref,
-        rounds=args.rounds,
-        time_budget_secs=args.time_budget_secs,
-        threshold=args.threshold,
-    )
+    resolved_base, base_label = resolve_ab_base_commit(repo_root, args.base_ref)
+    if resolved_base is None:
+        confirmed: list[ConfirmedRegression] = []
+    else:
+        confirmed = run_paired_confirmation(
+            repo_root=repo_root,
+            candidates=capped_candidates,
+            base_ref=resolved_base,
+            rounds=args.rounds,
+            time_budget_secs=args.time_budget_secs,
+            threshold=args.threshold,
+        )
 
     if confirmed and args.report_out:
         report_path = Path(args.report_out)
         report_path.parent.mkdir(parents=True, exist_ok=True)
         report_path.write_text(
-            render_confirmed_markdown(confirmed, args.threshold),
+            render_confirmed_markdown(
+                confirmed, args.threshold, base_label=base_label or "HEAD~1"
+            ),
             encoding="utf-8",
         )
 
