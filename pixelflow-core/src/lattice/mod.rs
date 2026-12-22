@@ -277,6 +277,7 @@ pub mod manifold;
 
 mod uniform;
 pub mod union;
+mod words;
 
 #[cfg(test)]
 mod tests;

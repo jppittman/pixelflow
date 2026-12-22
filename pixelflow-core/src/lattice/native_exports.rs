@@ -3,3 +3,4 @@ pub use super::cell_grid::{
     CellGridProgram, CellGridShape, CellGridSlots, GridCell,
 };
 pub use super::manifold::{DiscreteArgument, DiscreteParam, Manifold, PlaneRegion, RecordManifold};
+pub use super::words::{WordParam, WordValues};
