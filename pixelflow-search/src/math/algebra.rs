@@ -1039,10 +1039,11 @@ impl ConstantFold {
 
         // Don't bake in a non-finite result of ARITHMETIC: `1e38 * 1e38` folding
         // to `inf` freezes an overflow no source constant asked for. A mask is
-        // not a float and neither is a word, so the guard sees neither; what is
-        // still exempt is the bitwise domain's reals — `Float`, which exp/log
-        // read an assembled bit pattern back with, and `If`, which hands an arm
-        // through. Neither computes, so neither can overflow.
+        // not a float and neither is a word, so the guard sees neither. The one
+        // exempt op with a real answer that can be non-finite is `If`, which
+        // hands an arm through and computes nothing. `Float` is not exempt: a
+        // word that reads as an infinity or a NaN stays the word it is, and
+        // the target reinterprets it.
         if let Lit::Real(real) = result
             && !real.is_finite()
             && !op.is_bitwise_domain()
@@ -1230,6 +1231,17 @@ mod platform_specific_fold_tests {
     fn folds(op: OpKind, args: &[f32]) -> Option<f32> {
         let args: Vec<Lit> = args.iter().map(|&v| Lit::Real(v)).collect();
         folds_lit(op, &args).and_then(Lit::real)
+    }
+
+    /// A word read back as a real folds when the real is finite and is left
+    /// alone when it is not: `Float` is not exempt from the folder's guard.
+    #[test]
+    fn a_word_read_as_a_non_finite_real_is_not_folded() {
+        let float = |word: u32| folds_lit(OpKind::Float, &[Lit::Int(word as i32)]);
+        assert_eq!(float(0x3f80_0000), Some(Lit::Real(1.0)));
+        for word in [0x7f80_0000, 0xff80_0000, 0x7fc0_0001] {
+            assert_eq!(float(word), None, "{word:#010x}");
+        }
     }
 
     /// The folder gathers an operation's arguments into a buffer of

@@ -183,3 +183,43 @@ fn a_nested_body_keeps_its_own_index() {
     });
     check(k, 35, |x| if x < 31. { 55. + 22. * x } else { 0. });
 }
+
+/// An or of words optimizes as their exclusive or does: the word `0` is the
+/// identity of both, so one matching index is evaluated and not searched for,
+/// and a fold of constants is a constant.
+#[test]
+fn an_or_of_words_optimizes_as_an_exclusive_or_does() {
+    use pixelflow_core::Bits;
+    let at_the_index = |i: &K| {
+        let word = i.add(&K::y()).trunc_to_int();
+        Bits::select(&eq(i, &K::x().floor()), &word, &Bits::constant(0))
+    };
+    let or = Bits::or_over(0..1000, at_the_index).into_kernel();
+    let xor = Bits::xor_over(0..1000, at_the_index).into_kernel();
+    let shape = LatticeShape::new([64, 4]);
+    for (name, kernel) in [("or", &or), ("xor", &xor)] {
+        let optimized = optimize_runtime(kernel.term(), shape).unwrap();
+        let folds = optimized
+            .0
+            .term(optimized.1)
+            .node()
+            .descendants()
+            .filter(|n| n.kind() == OpKind::Reduce)
+            .count();
+        assert_eq!(folds, 0, "{name} still searches for its index");
+    }
+    let image = Lattice::frame(64, 4).bake(&or);
+    for (i, value) in image.buffer().iter().enumerate() {
+        assert_eq!(value.to_bits(), (i % 64 + i / 64) as u32, "sample {i}");
+    }
+
+    for n in [1, 4, 7] {
+        let five = Bits::or_over(0..n, |_| Bits::constant(5)).into_kernel();
+        let optimized = optimize_runtime(five.term(), shape).unwrap();
+        assert_eq!(
+            *optimized.0.term(optimized.1).node().get(),
+            pixelflow_ir::ExprData::Const(pixelflow_ir::Lit::Int(5)),
+            "the or of {n} fives"
+        );
+    }
+}
