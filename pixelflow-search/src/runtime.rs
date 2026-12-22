@@ -244,12 +244,75 @@ pub fn optimize_runtime(
     term: Term<'_>,
     shape: LatticeShape,
 ) -> Result<Arc<(ExprArena, ExprId)>, OptimizationError> {
-    if let Some(result) = tiles::frame(term, shape) {
-        return result.map(Arc::new);
+    optimize_runtime_with_model(term, shape, tiles::cache_cost::DecisionMatrix::default())
+}
+
+/// Run the ordinary optimizer with explicit prices for call boundaries.
+/// Every nested extraction in this job uses the same matrix. The resulting
+/// set of alternatives participates in the saturation cache key.
+///
+/// # Errors
+/// Same admission and differentiation refusals as [`optimize_runtime`].
+pub fn optimize_runtime_with_model(
+    term: Term<'_>,
+    shape: LatticeShape,
+    model: tiles::cache_cost::DecisionMatrix,
+) -> Result<Arc<(ExprArena, ExprId)>, OptimizationError> {
+    Callees {
+        model,
+        ..Callees::default()
     }
-    Program::of(term)
-        .optimize(Run::new(shape, saturated_for))
-        .map(Arc::new)
+    .optimize(term, shape)
+    .map(Arc::new)
+}
+
+// One immutable definition at one projected traversal has one extraction,
+// even if several parents reach it. Keep only the extracted terms for this
+// root. The shared saturation cache has its own lifetime and byte limit.
+#[derive(Default)]
+struct Callees {
+    model: tiles::cache_cost::DecisionMatrix,
+    bodies: BTreeMap<(KernelKey, [u32; 2]), (ExprArena, ExprId)>,
+}
+
+impl Callees {
+    fn optimize(
+        &mut self,
+        term: Term<'_>,
+        shape: LatticeShape,
+    ) -> Result<(ExprArena, ExprId), OptimizationError> {
+        if let Some(result) = tiles::frame(term, shape, self) {
+            return result;
+        }
+        Program::of(term).optimize(Run::new(shape, saturated_for))
+    }
+
+    fn extract(
+        &mut self,
+        callee: &KernelRef,
+        shape: LatticeShape,
+    ) -> Result<&(ExprArena, ExprId), OptimizationError> {
+        let key = (callee.key(), shape.extent());
+        if !self.bodies.contains_key(&key) {
+            // Recursion needs the same table. Insert only completed bodies.
+            let body = self
+                .optimize(callee.kernel().term(), shape)
+                .map_err(|err| match err {
+                    OptimizationError::Admission { unit: None, reason } => {
+                        OptimizationError::Admission {
+                            unit: Some(callee.key()),
+                            reason,
+                        }
+                    }
+                    other => other,
+                })?;
+            assert!(
+                self.bodies.insert(key, body).is_none(),
+                "recursive callee {key:?}"
+            );
+        }
+        Ok(&self.bodies[&key])
+    }
 }
 
 pub use crate::egraph::traversal::ProductFold;
@@ -272,25 +335,84 @@ pub fn optimize_columns(
     shape: LatticeShape,
     lanes: NonZeroU32,
 ) -> Result<ColumnProgram, OptimizationError> {
+    RowSearch::new(term, shape).extract(Some(lanes))
+}
+
+/// Optimize one row expression at one shape across the machine tiers in
+/// a single build. Ordinary extraction depends only on the traversal.
+/// Product reductions also depend on the requested vector width.
+pub struct RowSearch<'a> {
+    term: Term<'a>,
+    shape: LatticeShape,
+    ordinary: Option<Arc<(ExprArena, ExprId)>>,
+}
+
+impl<'a> RowSearch<'a> {
+    /// Keep the result local to this exact expression and its captures.
+    #[must_use]
+    pub fn new(term: Term<'a>, shape: LatticeShape) -> Self {
+        Self {
+            term,
+            shape,
+            ordinary: None,
+        }
+    }
+
+    /// The shape used for extraction and emission.
+    #[must_use]
+    pub fn shape(&self) -> LatticeShape {
+        self.shape
+    }
+
+    /// Request product reductions only on tiers that support them.
+    ///
+    /// # Errors
+    /// Propagates admission and differentiation errors.
+    pub fn extract(
+        &mut self,
+        lanes: Option<NonZeroU32>,
+    ) -> Result<ColumnProgram, OptimizationError> {
+        if let Some(lanes) = lanes
+            && can_use_products(self.term)
+        {
+            return products(self.term, self.shape, lanes);
+        }
+        let term = match &self.ordinary {
+            Some(term) => Arc::clone(term),
+            None => {
+                let term = optimize_runtime(self.term, self.shape)?;
+                self.ordinary = Some(Arc::clone(&term));
+                term
+            }
+        };
+        Ok(ColumnProgram {
+            term,
+            product: None,
+        })
+    }
+}
+
+fn can_use_products(term: Term<'_>) -> bool {
     let mut folds = term.node().descendants().filter_map(|n| match *n.get() {
         ExprData::Reduce(header) => Some(header),
         _ => None,
     });
     // Keep the usual linker and tile search for named units, derivatives,
     // pointwise programs and folds needing a dynamic or nested domain.
-    if !folds.next().is_some_and(|h| h.known_range().is_some())
-        || folds.next().is_some()
-        || term.node().names_a_kernel()
-        || term
+    folds.next().is_some_and(|h| h.known_range().is_some())
+        && folds.next().is_none()
+        && !term.node().names_a_kernel()
+        && !term
             .node()
             .descendants()
             .any(|n| matches!(*n.get(), ExprData::Op(OpKind::Dwrt)))
-    {
-        return Ok(ColumnProgram {
-            term: optimize_runtime(term, shape)?,
-            product: None,
-        });
-    }
+}
+
+fn products(
+    term: Term<'_>,
+    shape: LatticeShape,
+    lanes: NonZeroU32,
+) -> Result<ColumnProgram, OptimizationError> {
     let job = Job {
         term,
         leaves: &BTreeMap::new(),
@@ -901,12 +1023,16 @@ type Slot = Arc<OnceLock<Result<Arc<Saturated>, Declined>>>;
 
 /// What the saturation cache keys on: a term's canonical structure and the
 /// configuration that saturated it.
-type CacheKey = (Vec<u8>, Option<(KernelKey, Vec<KernelKey>)>, SaturationKey);
+type CacheKey = (
+    Vec<u8>,
+    Option<(KernelKey, Vec<KernelKey>, Vec<KernelKey>)>,
+    SaturationKey,
+);
 
 fn cache_key_bytes(key: &CacheKey) -> usize {
     key.0.capacity()
-        + key.1.as_ref().map_or(0, |(_, leaves)| {
-            leaves.capacity() * core::mem::size_of::<KernelKey>()
+        + key.1.as_ref().map_or(0, |(_, leaves, opened)| {
+            (leaves.capacity() + opened.capacity()) * core::mem::size_of::<KernelKey>()
         })
 }
 
@@ -1121,6 +1247,16 @@ fn saturated_for(
             (
                 KernelKey::of_canonical(canon),
                 job.leaves.keys().copied().collect(),
+                // The same names can now have different sets of inline alternatives.
+                job.alternatives
+                    .iter()
+                    .map(|(leaf, _)| {
+                        let ExprData::Ref(r) = leaf.get() else {
+                            panic!("expected a named application alternative");
+                        };
+                        r.key()
+                    })
+                    .collect(),
             )
         }),
         optimizer
@@ -1242,6 +1378,24 @@ mod tests {
     use super::*;
     use pixelflow_ir::OpKind;
     use pixelflow_ir::arena::BufferDecl;
+
+    #[test]
+    fn ordinary_row_extraction_is_shared_across_tiers_only_within_one_job() {
+        let field = Kernel::x().sin().add(&Kernel::y().cos());
+        let shape = LatticeShape::new([64, 8]);
+        let mut job = RowSearch::new(field.term(), shape);
+        let first = job.extract(None).expect("ordinary rows");
+        for width in [4, 8, 16] {
+            let next = job
+                .extract(NonZeroU32::new(width))
+                .expect("pointwise has no product");
+            assert!(next.product.is_none());
+            assert!(Arc::ptr_eq(&first.term, &next.term));
+        }
+        let mut narrower = RowSearch::new(field.term(), LatticeShape::new([32, 8]));
+        let other = narrower.extract(None).expect("different extent");
+        assert!(!Arc::ptr_eq(&first.term, &other.term));
+    }
 
     #[test]
     fn saturation_cache_enforces_lru_count_and_byte_budget_while_keeping_latest() {

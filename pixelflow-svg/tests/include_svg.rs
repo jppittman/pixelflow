@@ -64,6 +64,38 @@ fn linked_code_is_this_processs_compile() {
 }
 
 #[test]
+fn a_scaled_channel_reuses_the_linked_producer_when_its_tile_fits() {
+    use pixelflow_codegen::jit_cache;
+    use pixelflow_core::lattice::materialize::producer;
+
+    let _painting = BADGE.painting();
+    let drawing = Drawing::parse(BADGE_SVG, 1.).expect("badge").tiled();
+    let span = drawing.extent().map(|n| n as f32);
+    let grid = [19, 23];
+    let channels = drawing.channels();
+    for entry in BADGE.__producers() {
+        let rescaled = producer(&channels[entry.channel], grid, span);
+        let shape = jit_cache::linked_tile(&rescaled, grid).expect("reuse the baked tile");
+        assert!(shape[0] <= grid[0] && shape[1] <= grid[1]);
+        let compiled = aot::compile(&rescaled, entry.shape).expect("rescaled entry");
+        assert_eq!(compiled.digest, entry.digest);
+        let native = isa::detect();
+        let (_, code) = compiled
+            .tiers
+            .iter()
+            .find(|(tier, _)| *tier == native)
+            .expect("native code");
+        let (_, linked) = entry
+            .tiers
+            .iter()
+            .find(|(tier, _)| *tier == native)
+            .expect("linked code");
+        assert!(code.as_slice() == linked.as_bytes());
+        assert_eq!(jit_cache::linked_tile(&rescaled, [1, 1]), None);
+    }
+}
+
+#[test]
 fn the_frozen_layers_are_the_document() {
     // `painting` links against the kernels rebuilt from the frozen layers,
     // and refuses (panics) on a key that is not the build's.

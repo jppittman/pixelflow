@@ -114,6 +114,33 @@ pub fn insert(
     egraph: &mut EGraph,
     vocab: Vocabulary,
 ) -> Result<EClassId, Declined> {
+    insert_root(term, egraph, vocab, &mut term.node().dag().side_table(None))
+}
+
+/// All exact alternatives and their caller share a DAG and its bindings.
+/// Remember each insertion once. Union can change a saved representative,
+/// so the graph canonicalizes children on add and the final root on return.
+pub(crate) fn with_expansions<'a>(
+    term: Term<'a>,
+    choices: &[(Node<'a, ExprData>, Node<'a, ExprData>)],
+    graph: &mut EGraph,
+) -> Result<EClassId, Declined> {
+    let mut memo = term.node().dag().side_table(None);
+    for &(leaf, body) in choices {
+        let named = insert_root(term.at(leaf), graph, Vocabulary::Runtime, &mut memo)?;
+        let inline = insert_root(term.at(body), graph, Vocabulary::Runtime, &mut memo)?;
+        graph.union(named, inline);
+    }
+    let root = insert_root(term, graph, Vocabulary::Runtime, &mut memo)?;
+    Ok(graph.find(root))
+}
+
+fn insert_root(
+    term: Term<'_>,
+    egraph: &mut EGraph,
+    vocab: Vocabulary,
+    memo: &mut SideTable<Option<EClassId>>,
+) -> Result<EClassId, Declined> {
     enum Task<'a> {
         /// Resolve children first, then build this node.
         Visit(Node<'a, ExprData>),
@@ -122,7 +149,6 @@ pub fn insert(
     }
 
     let root = term.node();
-    let mut memo: SideTable<Option<EClassId>> = root.dag().side_table(None);
     let mut tasks: Vec<Task<'_>> = alloc::vec![Task::Visit(root)];
     let mut built: Vec<EClassId> = Vec::new();
 
@@ -303,16 +329,28 @@ fn node_literal(n: Node<'_, ExprData>) -> Option<Lit> {
 /// in the term: a shift's count is read, not visited, so its literal is
 /// counted only if something else reaches it. A measure of the term itself
 /// is a walk of the term.
+#[must_use]
 pub fn inserted_class_count(term: Term<'_>) -> usize {
-    let root = term.node();
-    let mut seen: SideTable<bool> = root.dag().side_table(false);
+    let mut seen = term.node().dag().side_table(false);
     let mut count = 0;
+    visit(term.node(), &mut seen, |_| count += 1);
+    count
+}
+
+// Report each newly visited node once, so declining an optional group
+// can undo only its own marks. A shift count and literal fold bounds have
+// the same treatment as in insertion, even across several roots.
+fn visit<'a>(
+    root: Node<'a, ExprData>,
+    seen: &mut SideTable<bool>,
+    mut record: impl FnMut(Node<'a, ExprData>),
+) {
     let mut stack = alloc::vec![root];
     while let Some(n) = stack.pop() {
         if core::mem::replace(&mut seen[n], true) {
             continue;
         }
-        count += 1;
+        record(n);
         match *n.get() {
             // A shift's count is read, not visited, as in `insert`.
             ExprData::Op(kind) if ShiftDirection::of(kind).is_some() => match shift::spelled(n) {
@@ -333,7 +371,67 @@ pub fn inserted_class_count(term: Term<'_>) -> usize {
             _ => {}
         }
     }
-    count
+}
+
+/// Limit optional equalities to the caller's insertion budget. The mandatory
+/// root always survives. An arm is relevant only once one end is reachable,
+/// including a nested application exposed by an accepted expansion.
+/// Smaller bodies go first, ties in source order. The charge is marginal
+/// in the common interned DAG. Congruence can reduce it further.
+/// Return the reached nodes so extraction only projects admitted calls.
+pub(crate) fn budget_expansions<'a>(
+    term: Term<'a>,
+    choices: &mut Vec<(Node<'a, ExprData>, Node<'a, ExprData>)>,
+    limit: impl FnOnce(usize) -> usize,
+) -> SideTable<bool> {
+    let dag = term.node().dag();
+    let mut seen = dag.side_table(false);
+    if choices.is_empty() {
+        visit(term.node(), &mut seen, |_| {});
+        return seen;
+    }
+    let mut waiting = dag.side_table(Vec::<usize>::new());
+    let mut added = Vec::new();
+    let mut sizes = Vec::with_capacity(choices.len());
+    for (i, &(leaf, body)) in choices.iter().enumerate() {
+        waiting[leaf].push(i);
+        waiting[body].push(i);
+        visit(body, &mut seen, |n| added.push(n));
+        sizes.push(added.len());
+        for n in added.drain(..) {
+            seen[n] = false;
+        }
+    }
+    let mut ready = std::collections::BTreeSet::new();
+    let mut offered = vec![false; choices.len()];
+    let mut accepted = Vec::new();
+    visit(term.node(), &mut seen, |n| added.push(n));
+    let mut remaining = limit(added.len()).saturating_sub(added.len());
+    loop {
+        for n in added.drain(..) {
+            for &i in &waiting[n] {
+                if !core::mem::replace(&mut offered[i], true) {
+                    ready.insert((sizes[i], i));
+                }
+            }
+        }
+        let Some((_, i)) = ready.pop_first() else {
+            break;
+        };
+        let (leaf, body) = choices[i];
+        visit(leaf, &mut seen, |n| added.push(n));
+        visit(body, &mut seen, |n| added.push(n));
+        if let Some(left) = remaining.checked_sub(added.len()) {
+            remaining = left;
+            accepted.push((leaf, body));
+        } else {
+            for n in added.drain(..) {
+                seen[n] = false;
+            }
+        }
+    }
+    *choices = accepted;
+    seen
 }
 
 #[cfg(test)]
@@ -355,6 +453,48 @@ mod tests {
         let y = arena.push_var(1);
         let root = arena.push_binary(OpKind::Mul, reference, y);
         (arena, root, reference, key)
+    }
+
+    #[test]
+    fn admission_charges_only_new_classes_and_keeps_the_smallest_bodies() {
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let c = a.push_const(17.);
+        let pair = a.push_binary(OpKind::Mul, x, y);
+        let root = a.push_binary(OpKind::Add, pair, c);
+        let shared = a.push_unary(OpKind::Sin, x);
+        let cheap = a.push_unary(OpKind::Abs, shared);
+        let sibling = a.push_unary(OpKind::Floor, shared);
+        let costly = a.push_unary(OpKind::Sqrt, cheap);
+        let mut choices = vec![
+            (a.at(c), a.at(costly)),
+            (a.at(x), a.at(cheap)),
+            (a.at(y), a.at(sibling)),
+        ];
+        budget_expansions(a.term(root), &mut choices, |base| {
+            assert_eq!(base, inserted_class_count(a.term(root)));
+            base + 3
+        });
+        assert_eq!(choices.len(), 2);
+        assert_eq!(a.id_of(choices[0].1), cheap);
+        assert_eq!(a.id_of(choices[1].1), sibling);
+    }
+
+    #[test]
+    fn a_declined_body_cannot_make_a_disconnected_child_reachable() {
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let child = a.push_unary(OpKind::Abs, y);
+        let parent = a.push_unary(OpKind::Sin, child);
+        let both = vec![(a.at(x), a.at(parent)), (a.at(y), a.at(child))];
+        let mut choices = both.clone();
+        budget_expansions(a.term(x), &mut choices, |base| base + 2);
+        assert!(choices.is_empty());
+        choices = both;
+        budget_expansions(a.term(x), &mut choices, |base| base + 3);
+        assert_eq!(choices.len(), 2);
     }
 
     /// **One walk, either phase.** `insert` reads a kernel's layout in place
