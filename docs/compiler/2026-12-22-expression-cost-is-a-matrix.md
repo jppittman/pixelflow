@@ -1,6 +1,9 @@
 # Keep expression cost as a matrix until the schedule is known
 
-**2026-12-22 · Design proposal · PixelFlow at `c834c5be1`**
+**2026-12-22 · Design and implementation status**
+
+The proposal below starts from the scalar extractor. See [what runs
+today](#what-runs-today) for the boundaries of the implementation.
 
 An expression tells us **which operations depend on which inputs**. A
 schedule tells us how often they run. A target supplies prices. Keep these
@@ -221,3 +224,96 @@ choices within the same workload and report held-out end-to-end timings.
 4. Replay the same rows with different extents and weights. Check that
    repricing leaves the expression untouched and performs no saturation.
    Recompute visit counts whenever the schedule changes.
+
+## What runs today
+
+The two matrices answer different questions. An [operation
+matrix](../../pixelflow-ir/src/operations.rs) records work for a fixed DAG
+with a row per spatial dependency and a column per operation. A [decision
+matrix](../../pixelflow-search/src/runtime/tiles/cache_cost.rs) compares
+legal implementations with a common set of measurements. Its rows are
+coefficient vectors. The initial coefficients are priors. Export `COLUMNS`,
+`Inputs::row()` and `DecisionMatrix::rows()` together to fit them.
+
+| Decision | What the compiler knows | What must hold first |
+| --- | --- | --- |
+| Open a call or keep it opaque | Body work, literal arguments and shared projections | Supported vocabulary, closed binders, derivative order and room in the graph |
+| Keep names or submit a linked residual | Program count, linked size and expected further uses | The original definitions and argument maps are available |
+| Evaluate directly or prepare a plane | Last-reader savings, remaining work, duplicated producer work, read support, stores and space | An exact grid or explicit permission to reconstruct, with valid bounds and captures |
+| Reuse or rebuild a plane | Bytes to compare and the price of tabulation | Compatible source, shape and identity, then full equality of data before reuse |
+
+[Application search](../../pixelflow-search/src/runtime/tiles/applications.rs)
+uses the same coefficients throughout a job. A new set of admitted
+alternatives changes the saturation problem. Changing only a price for
+the same frozen graph can reuse that graph. Identical projected inputs
+can merge after substitution. A pulled-back count by itself does not
+prove identity. [Frontier](../../pixelflow-search/src/runtime/tiles/frontier.rs)
+keeps reader counts and exposes the unweighted measurements behind a
+quote. The [resident index](../../pixelflow-core/src/lattice/manifold/cache/resident.rs)
+can skip the inventory when the coefficient inequalities already prove
+the winner. Ties and non-identical payloads have explicit handling.
+
+### A fold has two different questions about frequency
+
+For `sum_i sin(X*i) + cos(Y+i)`, with both terms inside the sum, the
+result varies in XY. The first sine depends on X and the index. Charging
+every operation at XY describes an inline implementation. Repricing
+only that matrix under a schedule that shares X will miss the sine.
+
+Both [site pricing](../../pixelflow-search/src/runtime/tiles/work.rs) and
+the retained summary now use the same reduction expansion. It counts
+the operations discharged by each binder, including nested multiplicities
+and the combines between trips. The original axes survive in the summary.
+`matrix_for(FoldSchedule::Projected, ...)` exposes that support and
+`Frequencies::projected` supplies one visit per spatial projection.
+This estimates arithmetic for an idealized schedule. It neither proves
+that loop interchange is legal nor accounts for carrying values between
+visits. Dynamic trips, branch demand, storage and register pressure can
+change the decision. Keep those assumptions with any published score.
+
+### What the calculus experiment proves
+
+The [separation pass](../../pixelflow-search/src/math/separation.rs) is
+opt-in under the provenance journal. It admits an analytic fragment,
+differentiates the free expression and inserts the 3×3 mixed derivatives
+and their negatives into a fresh graph. Its only rewrite is double
+negation. The journal checks every application. The normal trigonometric
+rules, prior saturation cache and expected answer never enter this graph.
+
+For `sin(X+Y)`, row two is the negative of row zero for every X and Y.
+In particular, for every Y the function of X satisfies the same
+second-order homogeneous equation. Initial value and X derivative at
+zero determine that function. Its slices therefore span at most two
+dimensions. This uniqueness argument is a mathematical premise of the
+certificate. The code performs no integration. The leading minor at the
+origin is `[[0,1],[1,0]]`. Its nonzero determinant proves the reverse
+bound and its inverse expresses either basis in the other. With
+`U = [F(X,0), F_y(X,0)]` and `V = [F(0,Y), F_x(0,Y)]ᵀ`, reconstruction
+gives `U A⁻¹ V = sin(X) cos(Y) + cos(X) sin(Y)`. The integer witness
+and row proof are checked before the test constructs the oracle. A
+vanishing minor at a single point is insufficient.
+
+This is a real expression result. No rounded-program equivalence or
+automatic production union follows. The [pipeline checks](../../pixelflow-pipeline/tests/separation.rs)
+cover direct and named inputs, a nonsingular third-order minor, a
+misleading anchor, a singular origin, a discontinuity and both budgets.
+
+### Bind-time scope
+
+[Uniform strip specialization](../../pixelflow-search/src/runtime/tiles/uniform_strip.rs)
+currently accepts one X-only fold over `0..N`. The [end-to-end
+test](../../pixelflow-core/tests/uniform_strip.rs) prepares the entries
+explicitly, checks the residual comparison against the full scores
+under varying weights, and verifies unchanged compilation counters and
+that only the chosen implementation runs. Production scene guards
+check exact binding bits. They do not generate a family of arbitrary
+fold implementations. The extraction objective, target traversal model
+and compiler search budgets remain separate concerns.
+
+Run the checks with
+
+```sh
+cargo test -p pixelflow-search --lib runtime::tiles
+cargo test -p pixelflow-pipeline --test separation -- --nocapture
+cargo test -p pixelflow-core --test uniform_strip
+```
