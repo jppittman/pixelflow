@@ -293,21 +293,36 @@ Rust kernel combinator. Static macro lowering and Rust closures such as
 `KernelFn` can still produce a flat expression directly.
 
 [Runtime extraction](../pixelflow-search/src/runtime/tiles/applications.rs)
-unions each named composite with its expansion before saturating the
-caller. Nested arguments can have their own alternatives. The child
-is separately optimized for the domain its arguments present. The caller
-prices the child and its arguments using projected variance and the latency
-prior. This can overcount argument work shared by several calls. A held
-application links to the selected body before emission. There is no
-machine call per pixel.
+prices a terminal call before offering its expansion for saturation. The
+caller keeps an opaque alternative. A parent may need to open to expose a
+nested call. The [admission budget](../pixelflow-search/src/egraph/insert.rs)
+limits how much of the reachable expansion enters the graph. Derivatives
+expose their operands before differentiation. Other uses retain their names.
+
+One job can reuse the extracted child at the same projected extent. The
+[decision matrix](../pixelflow-search/src/runtime/tiles/cache_cost.rs) prices
+opening, preserving names, constructing a plane and reusing an existing one.
+For a group of calls the final read decision charges eliminated operations
+when their last live use disappears and pays once for a shared setup.
+A held application links to its selected body before emission. The call
+boundary limits search. It does not introduce a native call per pixel.
+
+[Expression cost as a matrix](compiler/2026-12-22-expression-cost-is-a-matrix.md)
+maps the implemented surfaces and their limits. Repricing a schedule can
+reuse the same [operation summary](../pixelflow-ir/src/operations.rs).
+The [analytic separation experiment](../pixelflow-search/src/math/separation.rs)
+can supply a second expression for comparison in the real algebra.
+Production code still requires the applicable equivalence and sampling
+contract before considering a different implementation.
 
 Both backends request this choice for their supplied lattice through the
 [shared JIT](../pixelflow-codegen/src/jit_cache.rs). The JIT pairs a
 structural application key with the expanded graph for slot aliasing.
 Callers with alternatives use concrete identities in the saturation cache
 because their arguments can alias captured slots. Changing only the lattice
-shape reuses the saturation. The process-wide store retains named code.
-Automatic application names keep table payloads on the owning kernel.
+shape reuses the saturation. Live references own their definitions and the process-wide
+store indexes them weakly. Automatic application names keep table
+payloads on the owning kernel.
 
 ### What reaches search from a game
 
@@ -330,6 +345,12 @@ identical CPU code. These measurements cover a single pose and exclude
 compilation, plane construction and presentation.
 
 ### Shared search and target decisions
+
+[AOT](../pixelflow-codegen/src/aot.rs) and [JIT](../pixelflow-codegen/src/pipeline.rs)
+use the same row compiler. [RowSearch](../pixelflow-search/src/runtime.rs)
+shares ordinary extraction across the tiers of a single build. Product
+reductions can depend on lane count and keep their own extraction.
+The machine program still belongs to a particular target and extent.
 
 The [CPU JIT cache](../pixelflow-codegen/src/jit_cache.rs) stores the
 row kernel and the result of searching for a cheaper pixel traversal.

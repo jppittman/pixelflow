@@ -1,7 +1,7 @@
 //! Seed equalities once, before saturation. No tile, ISA, or price belongs
 //! to discovery. The same frozen problem serves every extraction context.
 use super::Job;
-use crate::egraph::{Declined, EClassId, EGraph, ENode, Vocabulary, insert};
+use crate::egraph::{Declined, EClassId, EGraph, ENode, insert::with_expansions};
 use pixelflow_ir::OpKind;
 use std::collections::BTreeSet;
 
@@ -9,12 +9,7 @@ pub(super) fn seed(job: &Job<'_>, graph: &mut EGraph) -> Result<EClassId, Declin
     for (&key, &(_, variance)) in job.leaves {
         graph.admit_unit(key, variance);
     }
-    for &(leaf, expansion) in job.alternatives {
-        let named = insert(job.term.at(leaf), graph, Vocabulary::Runtime)?;
-        let inline = insert(job.term.at(expansion), graph, Vocabulary::Runtime)?;
-        graph.union(named, inline);
-    }
-    let root = insert(job.term, graph, Vocabulary::Runtime)?;
+    let root = with_expansions(job.term, job.alternatives, graph)?;
     // Snapshot chain heads before adding any synthetic selects. A suffix
     // used only as the next miss belongs to its enclosing chain.
     let heads = chain_heads(graph, root);
@@ -167,6 +162,7 @@ mod tests {
         CostModel,
         extract::{Pricing, extract_dag_over},
     };
+    use crate::egraph::{Vocabulary, insert};
     use crate::runtime::{runtime_optimizer, saturated_for};
     use pixelflow_ir::{ExprData, Kernel, LatticeShape};
     use std::collections::BTreeMap;

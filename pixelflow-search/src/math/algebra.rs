@@ -973,50 +973,32 @@ const MAX_FOLD_ARGUMENTS: usize = 3;
 pub struct ConstantFold;
 
 impl ConstantFold {
+    /// Propagate fixed inputs through a DAG before it consumes any e-graph
+    /// budget. Use the rule's literal semantics. Only a proven mask can
+    /// discard an arm, including when the surviving arm is still symbolic.
     #[must_use]
-    pub fn new() -> Box<Self> {
-        Box::new(Self)
-    }
-}
-
-impl Rewrite for ConstantFold {
-    fn name(&self) -> &str {
-        "constant-fold"
-    }
-
-    fn root_shapes(&self) -> RootShapes {
-        RootShapes::every_op()
-    }
-
-    fn apply(&self, egraph: &EGraph, _id: EClassId, node: &ENode) -> Option<RewriteAction> {
-        // The operation and its arguments, each a constant. A shift's count
-        // is read off the node, where it is already a valid count, and is
-        // an argument all the same: the folder asks the one question of
-        // `[x, count]` that it asks of every operation. The arguments are a
-        // prefix of an inline array, as a node's operands are: no operation
-        // takes more than `MAX_FOLD_ARGUMENTS`, so the prefix always fits.
-        let mut buffer = [Lit::Real(0.0); MAX_FOLD_ARGUMENTS];
-        let (op, arity) = match node {
-            ENode::Op { op, children } => {
-                for (slot, &child_id) in buffer.iter_mut().zip(children.iter()) {
-                    *slot = constant_of(egraph, child_id)?;
-                }
-                (*op, children.len())
+    pub fn specialize(arena: &mut ExprArena, root: ExprId) -> ExprId {
+        use pixelflow_ir::ExprData;
+        pixelflow_ir::passes::rebuild_arena(arena, root, |a, data, kids| {
+            let ExprData::Op(op) = *data else { return None };
+            if let (OpKind::If, &[mask, yes, no]) = (op, kids)
+                && let ExprData::Const(Lit::Mask(take)) = *a.at(mask)
+            {
+                return Some(if take { yes } else { no });
             }
-            ENode::Shift {
-                direction,
-                count,
-                operand,
-            } => {
-                buffer[0] = constant_of(egraph, *operand)?;
-                buffer[1] = Lit::Real(count.literal());
-                let op = direction.op();
-                (op, op.arity())
+            let mut buffer = [Lit::Real(0.); MAX_FOLD_ARGUMENTS];
+            let args = buffer.get_mut(..kids.len())?;
+            for (arg, &kid) in args.iter_mut().zip(kids) {
+                let ExprData::Const(v) = *a.at(kid) else {
+                    return None;
+                };
+                *arg = v;
             }
-            _ => return None,
-        };
-        let args = &buffer[..arity];
+            Self::evaluate(op, args).map(|v| a.push_lit(v))
+        })
+    }
 
+    fn evaluate(op: OpKind, args: &[Lit]) -> Option<Lit> {
         // Refuse to fold anything whose answer is platform-specific. This
         // matters more than a same-machine consistency nicety: the folder runs
         // on the BUILD host at macro-expansion time, while the folded constant
@@ -1068,6 +1050,52 @@ impl Rewrite for ConstantFold {
             return None;
         }
 
+        Some(result)
+    }
+
+    #[must_use]
+    pub fn new() -> Box<Self> {
+        Box::new(Self)
+    }
+}
+
+impl Rewrite for ConstantFold {
+    fn name(&self) -> &str {
+        "constant-fold"
+    }
+
+    fn root_shapes(&self) -> RootShapes {
+        RootShapes::every_op()
+    }
+
+    fn apply(&self, egraph: &EGraph, _id: EClassId, node: &ENode) -> Option<RewriteAction> {
+        // The operation and its arguments, each a constant. A shift's count
+        // is read off the node, where it is already a valid count, and is
+        // an argument all the same: the folder asks the one question of
+        // `[x, count]` that it asks of every operation. The arguments are a
+        // prefix of an inline array, as a node's operands are: no operation
+        // takes more than `MAX_FOLD_ARGUMENTS`, so the prefix always fits.
+        let mut buffer = [Lit::Real(0.0); MAX_FOLD_ARGUMENTS];
+        let (op, arity) = match node {
+            ENode::Op { op, children } => {
+                for (slot, &child_id) in buffer.iter_mut().zip(children.iter()) {
+                    *slot = constant_of(egraph, child_id)?;
+                }
+                (*op, children.len())
+            }
+            ENode::Shift {
+                direction,
+                count,
+                operand,
+            } => {
+                buffer[0] = constant_of(egraph, *operand)?;
+                buffer[1] = Lit::Real(count.literal());
+                let op = direction.op();
+                (op, op.arity())
+            }
+            _ => return None,
+        };
+        let result = Self::evaluate(op, &buffer[..arity])?;
         Some(RewriteAction::Create(ENode::Const(result)))
     }
 }
@@ -1159,6 +1187,31 @@ mod platform_specific_fold_tests {
     use super::*;
     use crate::egraph::rewrite::{Rewrite, RewriteAction};
     use crate::egraph::{EGraph, ENode};
+
+    #[test]
+    fn fixed_predicates_keep_only_the_reachable_symbolic_arm() {
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let zero = a.push_const(0.);
+        let one = a.push_const(1.);
+        let positive = a.push_binary(OpKind::Lt, zero, one);
+        let negative = a.push_binary(OpKind::Lt, one, zero);
+        let both = a.push_binary(OpKind::BitAnd, positive, negative);
+        let inner = a.push_ternary(OpKind::If, both, x, y);
+        let outer = a.push_ternary(OpKind::If, positive, inner, x);
+        assert_eq!(ConstantFold::specialize(&mut a, outer), y);
+
+        let boundary = a.push_const(f32::NAN);
+        let unordered = a.push_binary(OpKind::Gt, boundary, zero);
+        let unknown = a.push_ternary(OpKind::If, unordered, x, y);
+        assert_eq!(ConstantFold::specialize(&mut a, unknown), unknown);
+        let estimate = a.push_unary(OpKind::Recip, one);
+        assert_eq!(ConstantFold::specialize(&mut a, estimate), estimate);
+        let dynamic = a.push_binary(OpKind::Lt, x, zero);
+        let select = a.push_ternary(OpKind::If, dynamic, x, y);
+        assert_eq!(ConstantFold::specialize(&mut a, select), select);
+    }
 
     /// Drive `ConstantFold::apply` directly on `op(lits...)` and report the
     /// literal it folded to, if any.
