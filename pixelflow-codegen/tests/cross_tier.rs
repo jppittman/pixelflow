@@ -499,8 +499,13 @@ fn avx2_and_avx512_agree() {
         report_lanes();
         return;
     }
-    if !(is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512dq")) {
-        println!("skipped: this host has no AVX-512 (avx512f + avx512dq); nothing to compare");
+    if !(is_x86_feature_detected!("avx512f")
+        && is_x86_feature_detected!("avx512dq")
+        && is_x86_feature_detected!("avx512bw"))
+    {
+        println!(
+            "skipped: this host has no AVX-512 tier (avx512f + avx512dq + avx512bw); nothing to compare"
+        );
         return;
     }
     if jit_vector_bytes() != WIDE_VECTOR_BYTES {

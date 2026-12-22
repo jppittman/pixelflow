@@ -65,6 +65,15 @@ use crate::program::{Flow, Item, Looping, ScheduledOp, Scope, ScopedSchedule};
 use pixelflow_search::runtime::ProductFold;
 struct AttachProduct(Option<ProductFold>);
 
+/// Whether `op` reads a table: per lane, one word for the batch, or a
+/// lookup's row.
+fn reads_a_table(op: &ScheduledOp) -> bool {
+    matches!(
+        op,
+        ScheduledOp::Gather(..) | ScheduledOp::Broadcast(..) | ScheduledOp::TableRow(..)
+    )
+}
+
 impl Pass for AttachProduct {
     type Input = ScopedSchedule<Flow>;
     type Output = Self::Input;
@@ -111,28 +120,31 @@ impl Pass for AttachProduct {
             }
             // Product guards can share a broadcast only if its address
             // and the guards inside the reduction agree across vectors.
-            if col.analysis.arms.iter().any(|arm|arm.items.iter().any(|item|matches!(*item,Item::Def(at) if matches!(col.schedule[at].op,ScheduledOp::Gather(..)|ScheduledOp::Broadcast(..)|ScheduledOp::TableRow(..))))){return false}
-            if !inner.schedule.iter().any(|d| {
-                matches!(
-                    d.op,
-                    ScheduledOp::Gather(..) | ScheduledOp::Broadcast(..) | ScheduledOp::TableRow(..)
-                )
-            }) {
+            let guarded_read =
+                |item: &Item| matches!(*item, Item::Def(at) if reads_a_table(&col.schedule[at].op));
+            if col
+                .analysis
+                .arms
+                .iter()
+                .any(|arm| arm.items.iter().any(guarded_read))
+            {
+                return false;
+            }
+            if !inner.schedule.iter().any(|d| reads_a_table(&d.op)) {
                 return true;
             }
-            inner.schedule.iter().all(|d| match d.op {
+            inner.schedule.iter().all(|d| match &d.op {
                 ScheduledOp::Gather(..) => false,
-                ScheduledOp::Broadcast(..) | ScheduledOp::TableRow(..) => {
-                    d.variance.is_invariant_in(binder.var())
-                }
-                _ => true,
+                op => !reads_a_table(op) || d.variance.is_invariant_in(binder.var()),
             }) && inner.analysis.arms.iter().all(|arm| {
-                let invariant = |mask| inner
-                    .schedule
-                    .iter()
-                    .chain(&col.schedule)
-                    .find(|d| d.value == mask)
-                    .is_none_or(|d| d.variance.is_invariant_in(binder.var()));
+                let invariant = |mask| {
+                    inner
+                        .schedule
+                        .iter()
+                        .chain(&col.schedule)
+                        .find(|d| d.value == mask)
+                        .is_none_or(|d| d.variance.is_invariant_in(binder.var()))
+                };
                 match &arm.guard {
                     crate::program::Guard::Edge(mask, _) => invariant(*mask),
                     crate::program::Guard::Any(paths) => paths.keys().copied().all(invariant),
@@ -671,6 +683,52 @@ pub(crate) mod tests {
             linked.kernel.call(ctx.as_ptr(), actual.as_mut_ptr(), 67);
         }
         assert_eq!(actual, expected);
+    }
+
+    /// A lookup's row is a table read like any other to the product: shared
+    /// across two vectors when nothing guards it, and refused under a guard
+    /// the vectors can disagree on, since the merged guard would read a row
+    /// one of them never asked for.
+    #[test]
+    fn a_product_never_merges_a_guard_over_a_lookups_row() {
+        use pixelflow_ir::arena::{BufferDecl, BufferIdentity};
+        use pixelflow_ir::{Bits, Kernel, kind::OpKind};
+
+        let table = BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 4,
+            height: 128,
+        };
+        let looked = |i: &Kernel| {
+            Bits::lookup(table, i, &Kernel::x().trunc_to_int())
+                .int()
+                .to_real()
+        };
+        // The root is work two vectors share, which is what buys a product.
+        let zero = Kernel::constant(0.0);
+        let open = Kernel::sum_over(128, |i| looked(i).add(&i.sqrt()));
+        let guarded = Kernel::sum_over(128, |i| {
+            let read = Kernel::x().lt(i).select(looked(i), &zero);
+            read.add(&i.sqrt())
+        });
+
+        let shape = LatticeShape::new([64, 3]);
+        let lanes = core::num::NonZeroU32::new(FOUR_LANES).expect("four");
+        let native = OpSet::EMPTY.with(OpKind::Lookup);
+        let kept = |kernel: &Kernel| {
+            let selected =
+                pixelflow_search::runtime::optimize_columns(kernel.term(), shape, lanes).unwrap();
+            assert!(selected.product.is_some(), "no product selected");
+            let (arena, root) = selected.term.as_ref();
+            schedule(shape, FOUR_LANES, native)
+                .then(AttachProduct(selected.product))
+                .run(arena.term(*root))
+                .unwrap()
+                .product
+                .is_some()
+        };
+        assert!(kept(&open), "a row both vectors read is shared");
+        assert!(!kept(&guarded), "a guard they disagree on is not");
     }
 
     /// A lookup keeps its byte shuffle exactly where the target has one and

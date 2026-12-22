@@ -613,6 +613,27 @@ mod tests {
         assert_eq!(arena.term(root).canonical().key, expected);
     }
 
+    /// A word, a real and a mask that share their 32 bits are three programs:
+    /// the ops above them read them as different things.
+    #[test]
+    fn literals_that_share_their_bits_are_different_keys() {
+        let key = |lit: Lit| {
+            let mut a = ExprArena::new();
+            let root = a.push_lit(lit);
+            a.term(root).canonical().key
+        };
+        for (word, other) in [
+            (Lit::Int(0x3f80_0000), Lit::Real(1.0)),
+            (Lit::Int(0), Lit::Real(0.0)),
+            (Lit::Int(0), Lit::Mask(false)),
+            (Lit::Int(-1), Lit::Mask(true)),
+        ] {
+            assert_eq!(word.bits(), other.bits());
+            assert_ne!(key(word), key(other), "{word:?} and {other:?}");
+        }
+        assert_ne!(key(Lit::Int(1)), key(Lit::Int(2)));
+    }
+
     /// `X + Y` with its two leaves pushed in either order is one program, and
     /// the key says so — the arena's ids are where a builder happened to put
     /// the nodes, not part of what the root denotes.
