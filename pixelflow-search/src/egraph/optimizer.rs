@@ -320,6 +320,22 @@ impl Optimized {
         );
         self.selection.to_arena(egraph)
     }
+
+    /// [`Self::to_arena_over`], resolving admitted `ENode::Ref` leaves through `resolve_ref`.
+    #[must_use]
+    pub(crate) fn to_arena_over_with_refs(
+        &self,
+        egraph: &FrozenGraph,
+        root: EClassId,
+        resolve_ref: impl FnMut(pixelflow_ir::KernelKey) -> pixelflow_ir::KernelRef,
+    ) -> (ExprArena, ExprId) {
+        assert_eq!(
+            egraph.find(root),
+            self.selection.root(),
+            "Optimized::to_arena: the term was extracted from another class than `root`"
+        );
+        self.selection.to_arena_with_refs(egraph, resolve_ref)
+    }
 }
 
 /// One entry point from a saturated-and-extracted term to its optimized form,

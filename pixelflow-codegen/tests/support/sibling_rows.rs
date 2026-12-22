@@ -304,7 +304,7 @@ fn uniform_at(a: &mut ExprArena, slot: u64) -> ExprId {
     while a.uniforms().len() as u64 <= slot {
         declared = Some(a.declare_uniform(UniformDecl {
             id: UniformIdentity::mint(),
-            default: 0.0,
+            default: Some(0.0),
         }));
     }
     a.push_uniform(declared.expect("each slot is read once, so it is not yet declared"))

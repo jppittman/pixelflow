@@ -430,7 +430,7 @@ const POLY_OPS: &[OpKind] = &[
 /// The op of a non-leaf node, or `None` for a leaf
 /// (`Var`/`Const`/`Param`/`Buffer`/`Uniform`/`Ref` — excluded from the
 /// stratification rule).
-fn non_leaf_op(node: ExprData) -> Option<OpKind> {
+fn non_leaf_op(node: &ExprData) -> Option<OpKind> {
     match node {
         ExprData::Var(_)
         | ExprData::Placeholder(_)
@@ -440,7 +440,7 @@ fn non_leaf_op(node: ExprData) -> Option<OpKind> {
         | ExprData::Uniform(_)
         | ExprData::Ref(_)
         | ExprData::Apply(..) => None,
-        ExprData::Op(op) => Some(op),
+        ExprData::Op(op) => Some(*op),
         ExprData::Reduce(_) => Some(OpKind::Reduce),
     }
 }
@@ -456,7 +456,7 @@ fn ops_stratum(arena: &ExprArena) -> &'static str {
     let mut root = 0usize;
     let mut poly_only = true;
     for node in arena.dag().iter() {
-        let Some(op) = non_leaf_op(*node) else {
+        let Some(op) = non_leaf_op(node.get()) else {
             continue;
         };
         if TRIG_OPS.contains(&op) {

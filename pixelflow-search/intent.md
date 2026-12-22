@@ -13,7 +13,8 @@ meaning, and a non-additive cost enters only as a `Reranker`.
   an assertion that panics the build.
 - The cost model and extraction: `CostModel::latency_prior()` is the only
   policy; choosing among equivalent forms happens here.
-- The structure-keyed saturation cache and the unit walk (`runtime.rs`): a
+- The bounded structure-keyed saturation cache (LRU by entry count and byte
+  budget, with `saturation_cache_stats()`) and the unit walk (`runtime.rs`): a
   named kernel is saturated alone, then linked back. The provenance journal
   and telemetry record, both off by default.
 

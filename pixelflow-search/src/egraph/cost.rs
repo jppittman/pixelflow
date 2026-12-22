@@ -373,7 +373,8 @@ impl CostModel {
     #[must_use]
     pub fn node_op_cost(&self, node: &ENode) -> usize {
         match node {
-            ENode::Collect { .. }
+            ENode::Partition { .. }
+            | ENode::Collect { .. }
             | ENode::At { .. }
             | ENode::Pair(_)
             | ENode::Lift { .. }
@@ -848,7 +849,7 @@ mod cost_model_accessors {
         let fold = Fold::new(Monoid::SUM, binder);
         let decl = UniformDecl {
             id: UniformIdentity::mint(),
-            default: 40.0,
+            default: Some(40.0),
         };
         let mut a = ExprArena::new();
         let u = a.declare_uniform(decl);

@@ -31,6 +31,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::KernelRef;
 use crate::arena::{BufferDecl, UniformDecl, UniformIdentity};
 use crate::dag::{Memo, Node};
 use crate::expr::ExprData;
@@ -169,6 +170,15 @@ pub struct Canonical {
     pub uniforms: Vec<UniformDecl>,
 }
 
+#[cfg(feature = "std")]
+impl Canonical {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.key.capacity()
+            + self.buffers.capacity() * core::mem::size_of::<BufferDecl>()
+            + self.uniforms.capacity() * core::mem::size_of::<UniformDecl>()
+    }
+}
+
 impl Term<'_> {
     /// Canonical serialization of the subgraph this term reaches: a
     /// post-order walk from the root, children first to last, in which
@@ -219,17 +229,11 @@ impl Term<'_> {
     /// key, which records aliasing across caller and child slots. A fresh
     /// table of the same shape must not turn every application into a cache
     /// miss.
-    ///
-    /// # Panics
-    ///
-    /// Panics if an application names a key the store has not interned.
     #[cfg(feature = "std")]
     #[must_use]
     pub(crate) fn composition_key(self) -> Vec<u8> {
-        fn encode(key: KernelKey, out: &mut Vec<u8>) {
-            let k = crate::store::KernelStore::resolve(key)
-                .expect("application names an interned body");
-            let bytes = k.term().composition_key();
+        fn encode(referent: &KernelRef, out: &mut Vec<u8>) {
+            let bytes = referent.kernel().term().composition_key();
             out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
             out.extend_from_slice(&bytes);
         }
@@ -257,7 +261,7 @@ const UNVISITED: u32 = u32::MAX;
 /// kernel, in the copy, the second hash of it, the growth rehashes and the
 /// free; keyed on the digest alone with a chain beside it, still 4×.
 struct Walk<'a> {
-    encode_application: fn(KernelKey, &mut Vec<u8>),
+    encode_application: fn(&KernelRef, &mut Vec<u8>),
     term: Term<'a>,
     /// Node position → canonical id, [`UNVISITED`] until the node is emitted.
     canon: Vec<u32>,
@@ -303,7 +307,9 @@ impl<'a> Walk<'a> {
         let len = term.node().dag().len();
         Self {
             term,
-            encode_application: |key, out| out.extend_from_slice(&key.bits().to_le_bytes()),
+            encode_application: |referent, out| {
+                out.extend_from_slice(&referent.key().bits().to_le_bytes())
+            },
             canon: vec![UNVISITED; len],
             table: vec![UNVISITED; (len * TABLE_SLOTS_PER_NODE).next_power_of_two()],
             starts: Vec::with_capacity(len),
@@ -406,7 +412,7 @@ impl<'a> Walk<'a> {
     /// a node is keyed by what it is, never by which builder call made it.
     fn encode(&mut self, node: Node<'a, ExprData>) {
         self.scratch.clear();
-        match *node {
+        match node.get() {
             // A key names a closed program, and an escaped fold index is a
             // read of an index no fold inside it binds: refused here, at
             // interning, before any unit walk sees it.
@@ -416,7 +422,7 @@ impl<'a> Walk<'a> {
             ),
             ExprData::Var(i) => {
                 self.scratch.push(0);
-                self.scratch.push(i);
+                self.scratch.push(*i);
             }
             ExprData::Const(Lit::Real(v)) => {
                 self.scratch.push(1);
@@ -426,11 +432,11 @@ impl<'a> Walk<'a> {
             // the NaN that shares its bits are two kernels.
             ExprData::Const(Lit::Mask(b)) => {
                 self.scratch.push(13);
-                self.scratch.push(u8::from(b));
+                self.scratch.push(u8::from(*b));
             }
             ExprData::Param(i) => {
                 self.scratch.push(2);
-                self.scratch.push(i);
+                self.scratch.push(*i);
             }
             ExprData::Op(op) => {
                 let count = node.child_count();
@@ -455,7 +461,7 @@ impl<'a> Walk<'a> {
             // its address arithmetic against them. Encoded at `BufferId`'s
             // own width, which `declare_buffer` already bounds the table by.
             ExprData::Buffer(b) => {
-                let decl = *self.term.buffer_decl(b);
+                let decl = *self.term.buffer_decl(*b);
                 self.scratch.push(7);
                 let slot = u16::try_from(dense_slot(&mut self.buffers, decl))
                     .expect("declare_buffer already asserted the buffer table fits u16");
@@ -466,7 +472,7 @@ impl<'a> Walk<'a> {
             // Offset by first occurrence, at `UniformId`'s full width; the
             // default is the block's business, not the code's.
             ExprData::Uniform(u) => {
-                let decl = *self.term.uniform_decl(u);
+                let decl = *self.term.uniform_decl(*u);
                 self.scratch.push(8);
                 let slot = self.uniform_slot(decl);
                 self.scratch.extend_from_slice(&slot.to_le_bytes());
@@ -474,18 +480,19 @@ impl<'a> Walk<'a> {
             // A leaf with an identity of its own, like `Buffer`: the key it
             // names is exactly the referent's canonical bytes digested, so
             // encoding the key is encoding the referent.
-            ExprData::Ref(key_of) => {
+            ExprData::Ref(referent) => {
                 self.scratch.push(9);
-                self.scratch.extend_from_slice(&key_of.bits().to_le_bytes());
+                self.scratch
+                    .extend_from_slice(&referent.key().bits().to_le_bytes());
             }
             // The same name read at warped coordinates: the referent's key
             // and the warp's canonical ids, so the composite is keyed from
             // its parts and naming it needs no expansion. Content
             // addressing composes (docs/language/2026-09-09-composition-is-linking.md
             // §8). Tag 14: 13 is the mask literal's.
-            ExprData::Apply(key_of) => {
+            ExprData::Apply(referent) => {
                 self.scratch.push(14);
-                (self.encode_application)(key_of, &mut self.scratch);
+                (self.encode_application)(referent, &mut self.scratch);
                 for child in node.children() {
                     self.push_child(child);
                 }
@@ -1015,16 +1022,19 @@ mod tests {
 
     /// A `Ref` leaf is keyed by the identity it names, and two references to
     /// different kernels are different content.
+    #[cfg(feature = "std")]
     #[test]
     fn a_ref_leaf_is_keyed_by_what_it_names() {
         let (a, ra) = circle(false);
         let mut b = ExprArena::new();
         let x = b.push_var(0);
         let rb = b.push_unary(OpKind::Neg, x);
+        let a_ref = crate::KernelStore::intern(&crate::Kernel::from_parts(a, ra));
+        let b_ref = crate::KernelStore::intern(&crate::Kernel::from_parts(b, rb));
 
         let mut host = ExprArena::new();
-        let ref_a = host.push_ref(a.term(ra).key());
-        let ref_b = host.push_ref(b.term(rb).key());
+        let ref_a = host.push_ref(a_ref.clone());
+        let ref_b = host.push_ref(b_ref);
         assert_ne!(
             host.term(ref_a).canonical().key,
             host.term(ref_b).canonical().key,
@@ -1032,7 +1042,7 @@ mod tests {
         );
 
         let mut twin = ExprArena::new();
-        let ref_a_again = twin.push_ref(a.term(ra).key());
+        let ref_a_again = twin.push_ref(a_ref);
         assert_eq!(
             host.term(ref_a).canonical().key,
             twin.term(ref_a_again).canonical().key
@@ -1043,15 +1053,16 @@ mod tests {
     /// it at, from the parts — no expansion — so the same name at two warps
     /// is two kernels, the same name at the same warp is one, and neither is
     /// the bare name.
+    #[cfg(feature = "std")]
     #[test]
     fn an_apply_is_keyed_by_its_name_and_its_warp() {
         let (a, ra) = circle(false);
-        let key = a.term(ra).key();
+        let referent = crate::KernelStore::intern(&crate::Kernel::from_parts(a, ra));
 
         let build = |warp: &dyn Fn(&mut ExprArena) -> [ExprId; 2]| {
             let mut host = ExprArena::new();
             let [cx, cy] = warp(&mut host);
-            let root = host.push_apply(key, cx, cy);
+            let root = host.push_apply(referent.clone(), cx, cy);
             host.term(root).canonical().key
         };
         let shifted = |host: &mut ExprArena| {
@@ -1065,7 +1076,7 @@ mod tests {
         assert_ne!(build(&shifted), build(&swapped));
 
         let mut host = ExprArena::new();
-        let bare = host.push_ref(key);
+        let bare = host.push_ref(referent.clone());
         assert_ne!(build(&shifted), host.term(bare).canonical().key);
     }
 
@@ -1091,7 +1102,7 @@ mod tests {
         let decls: Vec<UniformDecl> = (0..ARGUMENTS)
             .map(|i| UniformDecl {
                 id: UniformIdentity::mint(),
-                default: i as f32,
+                default: Some(i as f32),
             })
             .collect();
         // A balanced sum over every argument, the last leaf reading `last`.

@@ -143,6 +143,7 @@ struct FailureRecord<'a> {
 fn bench_error_reason(e: &BenchError) -> &'static str {
     match e {
         BenchError::UnboundBuffers(_) => "unbound_buffers",
+        BenchError::OpenArguments(_) => "open_arguments",
         BenchError::CompileFailed(_) => "compile_failed",
         BenchError::InvalidMeasurement(_) => "invalid_measurement",
     }

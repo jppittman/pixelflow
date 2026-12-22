@@ -326,7 +326,7 @@ fn assert_no_estimate(name: &str, kernel: &Kernel) {
         .unwrap_or_else(|_| panic!("{name}: the runtime tier declined the term"));
     let estimate = reaches(&optimized.0, optimized.1, |node| {
         matches!(
-            (*node, node.child_count()),
+            (node.get(), node.child_count()),
             (ExprData::Op(OpKind::Recip | OpKind::Rsqrt), 1)
         )
     });
@@ -1056,7 +1056,7 @@ impl ChordTerm {
             .unwrap_or_else(|_| panic!("{name}: the runtime tier declined the term"));
         let estimate = reaches(&optimized.0, optimized.1, |node| {
             matches!(
-                (*node, node.child_count()),
+                (node.get(), node.child_count()),
                 (ExprData::Op(OpKind::Recip | OpKind::Rsqrt), 1)
             )
         });
