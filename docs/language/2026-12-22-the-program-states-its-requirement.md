@@ -9,16 +9,16 @@ from it and is unbuilt.
 
 ## 0. The rulings
 
-Quoted from JP, 2026-12-22.
+From JP, 2026-12-22. Words in quotation marks are JP's.
 
 1. **`f32` leaves the front end.** *"There's gonna be pixelflow front end work that removes
    f32s. Programs are gonna specify their requirements, we're gonna model everything in its
    normal form and f32 is a representation we might pick on the backend based on the cost
    model."*
-2. **`IAdd` is a low-level choice.** *"IADD should be really low level. because like, the
-   application is going to say foo is a value between 1 and 3 billion, and we might pick
-   iadd in the like emitter. But its gonna depend on are we in the gpu, etc. And the cost
-   model will know how much we gain from packing vs how much iadd costs, etc."*
+2. **`IAdd` is a low-level choice.** The application gives a value's range. Whether `IAdd`
+   computes with it depends on the target and on cost, including what packing gains. This
+   is a direction, in summary and not in JP's words. Exactly where the choice is made is
+   open.
 3. **Every platform's cost matrix has the same shape.** *"different platforms drivers are
    gonna emit cost matricies that are the same shape."*
 
@@ -48,7 +48,7 @@ needs a wider lane or two words.
 The range therefore decides which representations are **legal**. The cost model picks
 among the legal ones.
 
-## 3. Where the choice is made
+## 3. Where the choice is made (proposed)
 
 | Layer | Knows |
 |---|---|
@@ -57,11 +57,10 @@ among the legal ones.
 | Extraction, for one target | which representation holds each value, and which operation computes it |
 | Emitter | the bytes that encode the chosen operation |
 
-Ruling 2 says "in the like emitter". This design puts the choice one step earlier, in
-extraction for that target, because the emitter sees one operation at a time and packing
-is decided across a loop. Going from 32-bit to 8-bit lanes gives four times the values per
-register only if the neighbouring operations go narrow as well. Otherwise the conversions
-spend the gain.
+The proposal is to choose in extraction for one target, not in the emitter. The emitter
+sees one operation at a time, and packing is decided across a loop. Going from 32-bit to
+8-bit lanes gives four times the values per register only if the neighbouring operations
+go narrow as well. Otherwise the conversions spend the gain.
 
 Three rules follow.
 
@@ -117,6 +116,7 @@ loosened one kernel at a time, as someone states what that kernel really needs.
 
 ## 6. Open
 
+- Where the representation is chosen. §3 is a proposal.
 - How a program writes a range and an allowed error.
 - Whether allowed error is a limit on each output, or a budget the scheduler divides among
   steps. [Arithmetic is finite, §3](2026-12-22-arithmetic-is-finite.md#3-rounding-is-a-step-not-a-property-of-equality)
