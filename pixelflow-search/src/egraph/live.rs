@@ -55,6 +55,10 @@ impl ClassSet {
         self.words.get(word).copied().unwrap_or(0)
     }
 
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.words.capacity() * core::mem::size_of::<u64>()
+    }
+
     /// The classes, in ascending id order.
     pub(super) fn iter(&self) -> impl Iterator<Item = EClassId> + '_ {
         self.iter_within(|_| u64::MAX)

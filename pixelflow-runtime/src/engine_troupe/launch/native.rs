@@ -9,8 +9,8 @@ pub(crate) fn troupe() -> Troupe {
     Troupe::new_with_waker(Some(super::waker()))
 }
 
-pub(crate) fn play(troupe: Troupe) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    troupe.play()
+pub(crate) fn play(engine: EngineTroupe) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    engine.inner.play()
 }
 
 /// Bridges the renderer's response channel straight into the render coordinator's own green

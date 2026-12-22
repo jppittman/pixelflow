@@ -1,6 +1,6 @@
 //! Browser WebGPU compilation and execution parallel to `metal`.
 use crate::{backend::Backend, wgsl::ComputeKind};
-use pixelflow_ir::{ExprArena, ExprId, Kernel, LatticeShape};
+use pixelflow_ir::{ExprArena, ExprId, Kernel, LatticeShape, arena::BufferDecl};
 use std::ffi::CStr;
 
 type Error = Box<dyn std::error::Error>;
@@ -12,12 +12,13 @@ const DIAGNOSTIC_BYTES: usize = 4096;
 
 #[link(wasm_import_module = "webgpu")]
 unsafe extern "C" {
-    fn pf_wg_compile(
+    fn pf_wg_link(
         kind: u32,
         source: *const u8,
         source_len: usize,
         tables: *const f32,
         table_words: usize,
+        planes: usize,
         message: *mut u8,
         capacity: usize,
     ) -> u32;
@@ -32,12 +33,9 @@ unsafe extern "C" {
         message: *mut u8,
         capacity: usize,
     ) -> bool;
-    fn pf_wg_compute(
-        handle: u32,
-        width: u32,
-        height: u32,
-        args: *const f32,
-        args_len: usize,
+    fn pf_wg_submit(
+        commands: *const u32,
+        words: usize,
         out: *mut u8,
         out_bytes: usize,
         message: *mut u8,
@@ -114,6 +112,7 @@ struct WebGpuCompiler<'a> {
     target: Target,
     tables: &'a [(u32, u32)],
     table_words: &'a [f32],
+    planes: &'a [usize],
 }
 
 impl Backend for WebGpuCompiler<'_> {
@@ -130,7 +129,16 @@ impl Backend for WebGpuCompiler<'_> {
                 };
                 (
                     kind,
-                    crate::wgsl::compute(arena, root, shape.extent(), self.tables, compute_kind)?,
+                    crate::wgsl::compute(
+                        arena,
+                        root,
+                        shape.extent(),
+                        crate::wgsl::Wgsl {
+                            tables: self.tables,
+                            planes: self.planes,
+                        },
+                        compute_kind,
+                    )?,
                 )
             }
         };
@@ -138,12 +146,13 @@ impl Backend for WebGpuCompiler<'_> {
         // SAFETY: source and table_words slices remain valid for the duration of the host compile call,
         // and message is writable for DIAGNOSTIC_BYTES.
         let handle = unsafe {
-            pf_wg_compile(
+            pf_wg_link(
                 kind,
                 source.as_ptr(),
                 source.len(),
                 self.table_words.as_ptr(),
                 self.table_words.len(),
+                self.planes.len(),
                 message.as_mut_ptr(),
                 message.len(),
             )
@@ -161,7 +170,7 @@ pub struct Program<T = f32> {
     handle: u32,
     extent: [u32; 2],
     identities: Vec<pixelflow_ir::arena::UniformIdentity>,
-    args: Vec<f32>,
+    args: pixelflow_ir::Bindings,
     out: Vec<T>,
 }
 
@@ -172,7 +181,7 @@ unsafe impl<T: Send> Send for Program<T> {}
 impl<T> Drop for Program<T> {
     fn drop(&mut self) {
         if self.handle != 0 {
-            // SAFETY: handle was returned by pf_wg_compile and has not yet been released.
+            // SAFETY: handle was returned by pf_wg_link and has not yet been released.
             unsafe { pf_wg_release(self.handle) };
         }
     }
@@ -212,14 +221,15 @@ impl Program<Surface> {
             None => (std::ptr::null_mut(), 0),
         };
         let mut message = [0u8; DIAGNOSTIC_BYTES];
+        let args = self.args.values()?;
         // SAFETY: args and optional readback buffer remain borrowed for the synchronous bridge call.
         let ok = unsafe {
             pf_wg_render(
                 self.handle,
                 w,
                 h,
-                self.args.as_ptr(),
-                self.args.len(),
+                args.as_ptr(),
+                args.len(),
                 ptr,
                 len,
                 message.as_mut_ptr(),
@@ -233,7 +243,7 @@ impl Program<Surface> {
     }
 }
 
-impl<T: Copy> Program<T> {
+impl<T: Copy + Default> Program<T> {
     /// Run the compute shader and borrow the row-major output samples.
     pub fn collapse(&mut self) -> Result<&[T], Error> {
         let [w, h] = self.extent;
@@ -242,34 +252,160 @@ impl<T: Copy> Program<T> {
             .and_then(|width| width.checked_mul(usize::try_from(h).ok()?))
             .ok_or("WebGPU compute output length overflow")?;
         if self.out.len() != count {
-            // SAFETY: T is Copy (f32 or u32); zeroed bit-pattern is valid.
-            self.out = vec![unsafe { std::mem::zeroed() }; count];
+            self.out = vec![T::default(); count];
         }
-        let out_bytes = std::mem::size_of_val(self.out.as_slice());
-        let mut message = [0u8; DIAGNOSTIC_BYTES];
-        // SAFETY: args and out slices are valid and exclusively borrowed for pf_wg_compute.
-        let ok = unsafe {
-            pf_wg_compute(
-                self.handle,
-                w,
-                h,
-                self.args.as_ptr(),
-                self.args.len(),
-                self.out.as_mut_ptr().cast(),
-                out_bytes,
-                message.as_mut_ptr(),
-                message.len(),
-            )
+        let dispatch = Dispatch {
+            handle: self.handle,
+            extent: self.extent,
+            args: self.args.values()?,
+            inputs: Vec::new(),
         };
-        if !ok {
-            return Err(diagnostic(&message));
-        }
+        execute(&[dispatch], &mut self.out)?;
         Ok(&self.out)
     }
 }
 
+/// A real-valued field with one open binding per dynamic input.
+pub struct Staged {
+    program: Program,
+    slots: Vec<BufferDecl>,
+}
+
+impl Staged {
+    /// Compile with immutable captures and leave the other planes open.
+    pub fn compile(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
+        let mut slots = Vec::new();
+        let program = Program::link(
+            kernel,
+            shape,
+            Target::Compute(ComputeKind::RealIndices),
+            Some(&mut slots),
+        )?;
+        Ok(Self { program, slots })
+    }
+}
+
+/// Inputs are borrowed through submission. Device results name an earlier
+/// dispatch in this pull, so only the last plane needs host access.
+#[derive(Clone, Copy)]
+pub enum Input<'a> {
+    /// Host snapshot of a discrete parameter.
+    Samples(&'a [f32]),
+    /// Zero-based position in the current submission.
+    Output(usize),
+}
+
+struct Dispatch<'a> {
+    handle: u32,
+    extent: [u32; 2],
+    args: &'a [f32],
+    inputs: Vec<Input<'a>>,
+}
+
+/// One ordered submission. The lattice supplies the dependency edges.
+#[derive(Default)]
+pub struct Batch<'a>(Vec<Dispatch<'a>>);
+
+impl<'a> Batch<'a> {
+    /// Link by identity, regardless of input order. An exclusive program
+    /// borrow prevents a later stage from overwriting its device output.
+    pub fn push(
+        &mut self,
+        stage: &'a mut Staged,
+        inputs: &[(BufferDecl, Input<'a>)],
+    ) -> Result<Input<'a>, Error> {
+        if inputs.len() != stage.slots.len() {
+            return Err("expected one WebGPU plane per open parameter".into());
+        }
+        let mut ordered = Vec::with_capacity(inputs.len());
+        for &decl in &stage.slots {
+            let &(_, input) = inputs
+                .iter()
+                .find(|(d, _)| *d == decl)
+                .ok_or_else(|| format!("missing WebGPU plane {:?}", decl.id))?;
+            let valid = match input {
+                Input::Samples(data) => data.len() == (decl.width * decl.height) as usize,
+                Input::Output(i) => self
+                    .0
+                    .get(i)
+                    .is_some_and(|d| d.extent == [decl.width, decl.height]),
+            };
+            if !valid {
+                return Err(format!("invalid WebGPU plane for {:?}", decl.id).into());
+            }
+            ordered.push(input);
+        }
+        let id = self.0.len();
+        let program = &stage.program;
+        self.0.push(Dispatch {
+            handle: program.handle,
+            extent: program.extent,
+            args: program.args.values()?,
+            inputs: ordered,
+        });
+        Ok(Input::Output(id))
+    }
+
+    /// Execute the whole dependency graph, returning an independent snapshot.
+    pub fn collapse(self) -> Result<Plane, Error> {
+        let [w, h] = self.0.last().ok_or("empty WebGPU submission")?.extent;
+        let mut out = vec![0.; (w * h) as usize];
+        execute(&self.0, &mut out)?;
+        Ok(Plane(out))
+    }
+}
+
+fn execute<T>(steps: &[Dispatch<'_>], out: &mut [T]) -> Result<(), Error> {
+    // Each command has seven words, then two words per read. An empty
+    // length denotes an earlier output. Captures stay bound at compilation.
+    let mut commands = Vec::new();
+    for step in steps {
+        let [cols, rows] = crate::wgsl::grid(step.extent)?;
+        commands.extend([
+            step.handle,
+            cols,
+            rows,
+            step.extent[0] * step.extent[1] * 4,
+            step.args.as_ptr() as u32,
+            u32::try_from(step.args.len())?,
+            u32::try_from(step.inputs.len())?,
+        ]);
+        for &input in &step.inputs {
+            commands.extend(match input {
+                Input::Samples(data) => [data.as_ptr() as u32, u32::try_from(data.len())?],
+                Input::Output(i) => [u32::try_from(i)?, 0],
+            });
+        }
+    }
+    let mut message = [0u8; DIAGNOSTIC_BYTES];
+    // SAFETY: the command stream, program arguments, and host snapshots
+    // remain borrowed throughout this synchronous 32-bit WASI bridge call.
+    // The destination and diagnostic slices are exclusively owned.
+    if !unsafe {
+        pf_wg_submit(
+            commands.as_ptr(),
+            commands.len(),
+            out.as_mut_ptr().cast(),
+            std::mem::size_of_val(out),
+            message.as_mut_ptr(),
+            message.len(),
+        )
+    } {
+        return Err(diagnostic(&message));
+    }
+    Ok(())
+}
+
 impl<T> Program<T> {
     fn build(kernel: &Kernel, shape: LatticeShape, target: Target) -> Result<Self, Error> {
+        Self::link(kernel, shape, target, None)
+    }
+    fn link(
+        kernel: &Kernel,
+        shape: LatticeShape,
+        target: Target,
+        mut open: Option<&mut Vec<BufferDecl>>,
+    ) -> Result<Self, Error> {
         let extent = shape.extent();
         let [w, h] = extent;
         if w == 0 || h == 0 || w.checked_mul(h).is_none() {
@@ -278,18 +414,26 @@ impl<T> Program<T> {
         let plan = &kernel.link_signature().expanded;
         let mut tables = Vec::with_capacity(plan.buffers.len());
         let mut table_words = Vec::new();
+        let mut planes = Vec::new();
         for decl in &plan.buffers {
-            let (_, data) = kernel
-                .buffer_data()
-                .find(|(id, _)| *id == decl.id)
-                .ok_or_else(|| format!("missing WebGPU input {:?}", decl.id))?;
-            if data.is_empty()
-                || decl.width.checked_mul(decl.height) != Some(u32::try_from(data.len())?)
-            {
+            let len = decl
+                .width
+                .checked_mul(decl.height)
+                .filter(|&n| n > 0 && n <= u32::MAX / 4)
+                .ok_or("invalid WebGPU input extent")?;
+            let Some((_, data)) = kernel.buffer_data().find(|(id, _)| *id == decl.id) else {
+                let slots = open
+                    .as_mut()
+                    .ok_or_else(|| format!("missing WebGPU input {:?}", decl.id))?;
+                slots.push(*decl);
+                planes.push(tables.len());
+                tables.push((0, len));
+                continue;
+            };
+            if data.len() != len as usize {
                 return Err(format!("invalid WebGPU table size for {:?}", decl.id).into());
             }
             let start = u32::try_from(table_words.len()).map_err(|_| "WebGPU table overflow")?;
-            let len = u32::try_from(data.len()).map_err(|_| "WebGPU table length overflow")?;
             tables.push((start, len));
             table_words.extend_from_slice(data);
         }
@@ -297,6 +441,7 @@ impl<T> Program<T> {
             target,
             tables: &tables,
             table_words: &table_words,
+            planes: &planes,
         };
         let handle = compiler.compile(kernel, shape, &plan.buffers, &plan.uniforms)?;
         Ok(Self {
@@ -304,7 +449,7 @@ impl<T> Program<T> {
             handle,
             extent,
             identities: plan.uniforms.iter().map(|u| u.id).collect(),
-            args: plan.uniforms.iter().map(|u| u.default).collect(),
+            args: pixelflow_ir::Bindings::new(&plan.uniforms),
             out: Vec::new(),
         })
     }
@@ -316,7 +461,7 @@ impl<T> Program<T> {
             .iter()
             .position(|id| *id == uniform.identity())
             .ok_or("unknown WebGPU uniform")?;
-        self.args[index] = value;
+        self.args.set(index, value)?;
         Ok(())
     }
 }

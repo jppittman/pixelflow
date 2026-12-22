@@ -102,6 +102,10 @@ impl<I, T> Column<I, T> {
     pub(super) fn len(&self) -> usize {
         self.entries.len()
     }
+
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.entries.capacity() * core::mem::size_of::<T>()
+    }
 }
 
 impl<I, T> Default for Column<I, T> {
@@ -301,6 +305,20 @@ pub(crate) struct Columns {
     ///   fact is still a superset, so a rule reading it may miss an
     ///   opportunity but can never fire wrongly; soundness needs no repair.
     pub(super) var_fact: Column<Root, Variance>,
+}
+
+impl Columns {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.nodes.heap_bytes()
+            + self.parent.heap_bytes()
+            + self.retired.heap_bytes()
+            + self.next.heap_bytes()
+            + self.head.heap_bytes()
+            + self.tail.heap_bytes()
+            + self.live.heap_bytes()
+            + self.const_fact.heap_bytes()
+            + self.var_fact.heap_bytes()
+    }
 }
 
 /// The per-id columns only saturation reads: the stamps the scan's dirty check

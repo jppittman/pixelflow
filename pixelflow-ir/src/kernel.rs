@@ -21,8 +21,8 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arena::{
-    Axis, BufferDecl, BufferIdentity, ExprArena, ExprId, FoldTerms, IndexSpaceFull, UniformDecl,
-    UniformIdentity,
+    Axis, BufferDecl, BufferIdentity, ExprArena, ExprId, FoldTerms, IndexSpaceFull, Parameter,
+    UniformDecl, UniformIdentity,
 };
 use crate::dag::{Builder, Dag, Id, Node, Rooted};
 use crate::expr::{
@@ -78,12 +78,34 @@ pub struct Uniform {
 
 impl Uniform {
     /// A new argument, holding `default` until a block binds it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `default` is NaN or infinite.
     #[must_use]
+    #[track_caller]
     pub fn new(default: f32) -> Self {
+        let id = UniformIdentity::mint();
+        let default = id
+            .admit(default)
+            .unwrap_or_else(|refused| panic!("{refused}"));
         Self {
             decl: UniformDecl {
-                id: UniformIdentity::mint(),
-                default,
+                id,
+                default: Some(default),
+            },
+        }
+    }
+
+    /// A new argument with no value: a program that reads it refuses to run
+    /// until it is bound, naming `parameter`
+    /// ([`OpenArguments`](crate::OpenArguments)).
+    #[must_use]
+    pub fn open(parameter: &'static Parameter) -> Self {
+        Self {
+            decl: UniformDecl {
+                id: UniformIdentity::of(parameter),
+                default: None,
             },
         }
     }
@@ -100,9 +122,10 @@ impl Uniform {
         self.decl.id
     }
 
-    /// The value the kernel holds for this argument when nothing binds it.
+    /// The value the kernel holds for this argument when nothing binds it, or
+    /// `None` when it must be bound.
     #[must_use]
-    pub fn default_value(self) -> f32 {
+    pub fn default_value(self) -> Option<f32> {
         self.decl.default
     }
 
@@ -225,9 +248,80 @@ impl<T> Memo<T> {
         self.0.get_or_init(|| alloc::boxed::Box::new(build()))
     }
 
+    #[cfg(feature = "std")]
+    fn peek(&self) -> Option<&T> {
+        self.0.get()
+    }
+
     #[cfg(test)]
     fn is_built(&self) -> bool {
         self.0.get().is_some()
+    }
+}
+
+#[cfg(feature = "std")]
+pub(crate) struct KernelHeapMeasure {
+    seen_kernels: std::collections::HashSet<usize>,
+    seen_rooted: std::collections::HashSet<usize>,
+    seen_buffers: std::collections::HashSet<usize>,
+    pub(crate) kernel_bytes: usize,
+    pub(crate) buffer_bytes: usize,
+}
+
+#[cfg(feature = "std")]
+impl KernelHeapMeasure {
+    pub(crate) fn new() -> Self {
+        Self {
+            seen_kernels: std::collections::HashSet::new(),
+            seen_rooted: std::collections::HashSet::new(),
+            seen_buffers: std::collections::HashSet::new(),
+            kernel_bytes: 0,
+            buffer_bytes: 0,
+        }
+    }
+
+    pub(crate) fn add(&mut self, root: &Kernel) {
+        let mut stack = alloc::vec![root];
+        while let Some(k) = stack.pop() {
+            let ptr = Arc::as_ptr(&k.inner) as usize;
+            if !self.seen_kernels.insert(ptr) {
+                continue;
+            }
+            let data = &*k.inner;
+            self.kernel_bytes += core::mem::size_of::<KernelData>()
+                + data.env.buffers.capacity() * core::mem::size_of::<BufferDecl>()
+                + data.env.uniforms.capacity() * core::mem::size_of::<UniformDecl>();
+            if let Some(layout) = data.layout.peek() {
+                self.kernel_bytes += core::mem::size_of::<Rooted<ExprData>>() + layout.heap_bytes();
+            }
+            if let Some(sig) = data.signature.get() {
+                self.kernel_bytes += core::mem::size_of::<LinkSignature>()
+                    + sig.expanded.heap_bytes()
+                    + sig.composition.as_ref().map_or(0, Vec::capacity);
+            }
+            for buf in data.buffers.values() {
+                let bptr = buf.as_ptr() as usize;
+                if self.seen_buffers.insert(bptr) {
+                    self.buffer_bytes += buf.len() * core::mem::size_of::<f32>();
+                }
+            }
+            match &data.built {
+                Built::Piece => {}
+                Built::Projection(rooted, _) => {
+                    let rptr = Arc::as_ptr(rooted) as usize;
+                    if self.seen_rooted.insert(rptr) {
+                        self.kernel_bytes +=
+                            core::mem::size_of::<Rooted<ExprData>>() + rooted.heap_bytes();
+                    }
+                }
+                Built::Apply(_, operands) => {
+                    self.kernel_bytes += operands.capacity() * core::mem::size_of::<Kernel>();
+                    for op in operands {
+                        stack.push(op);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1170,17 +1264,18 @@ impl Kernel {
 /// is read outside one.
 fn x_wrap(arena: &ExprArena, root: ExprId) -> Option<(f32, ExprId)> {
     let wrapped = |n: Node<'_, ExprData>| {
-        let (ExprData::Op(OpKind::Sub), &[x, product]) = (*n, &*n.kids()) else {
+        let (ExprData::Op(OpKind::Sub), &[x, product]) = (n.get(), &*n.kids()) else {
             return None;
         };
         let ExprData::Var(0) = *x else { return None };
-        let (ExprData::Op(OpKind::Mul), &[floor, p]) = (*product, &*product.kids()) else {
+        let (ExprData::Op(OpKind::Mul), &[floor, p]) = (product.get(), &*product.kids()) else {
             return None;
         };
-        let (ExprData::Op(OpKind::Floor), &[quotient]) = (*floor, &*floor.kids()) else {
+        let (ExprData::Op(OpKind::Floor), &[quotient]) = (floor.get(), &*floor.kids()) else {
             return None;
         };
-        let (ExprData::Op(OpKind::Div), &[numerator, denominator]) = (*quotient, &*quotient.kids())
+        let (ExprData::Op(OpKind::Div), &[numerator, denominator]) =
+            (quotient.get(), &*quotient.kids())
         else {
             return None;
         };
@@ -1271,8 +1366,8 @@ impl Kernel {
                 let r = open.splice_term(self.term());
                 Self::adopt(open, r, BTreeMap::new())
             };
-            let key = crate::store::KernelStore::intern(&code);
-            self.reference(key).substitute_at(cx, cy)
+            let referent = crate::store::KernelStore::intern(&code);
+            self.reference(referent).substitute_at(cx, cy)
         }
         #[cfg(not(feature = "std"))]
         self.substitute_at(cx, cy)
@@ -1425,13 +1520,14 @@ impl Kernel {
              to name it by",
             open.unwrap_or_default(),
         );
-        self.reference(crate::store::KernelStore::intern(self))
+        let referent = crate::store::KernelStore::intern(self);
+        self.reference(referent)
     }
 
     #[cfg(feature = "std")]
-    fn reference(&self, key: crate::key::KernelKey) -> Self {
+    fn reference(&self, referent: crate::KernelRef) -> Self {
         let mut b = Builder::new();
-        let r = b.push_ref(key);
+        let r = b.push_ref(referent);
         Self::wrap(
             b.finish(&[r]),
             self.inner.env.clone(),
@@ -2005,7 +2101,7 @@ mod tests {
             warped
                 .dag()
                 .iter()
-                .any(|n| matches!((*n, n.child_count()), (ExprData::Op(OpKind::Dwrt), 2))),
+                .any(|n| matches!((n.get(), n.child_count()), (ExprData::Op(OpKind::Dwrt), 2))),
             "the derivative is still to be taken"
         );
     }
@@ -2086,7 +2182,7 @@ mod tests {
         let (cx, cy) = (Kernel::y().add(&Kernel::constant(1.0)), Kernel::x());
         let named = body.at(&cx, &cy);
         assert!(
-            matches!(*named.root(), ExprData::Apply(key) if key == crate::store::KernelStore::intern(&body)),
+            matches!(named.root().get(), ExprData::Apply(r) if r.key() == body.term().key()),
             "{:?}",
             *named.root()
         );
@@ -2191,7 +2287,7 @@ mod tests {
         let b = b0.kernel();
         let own = UniformDecl {
             id: UniformIdentity::mint(),
-            default: 0.5,
+            default: Some(0.5),
         };
         let mut arena = ExprArena::new();
         arena.declare_uniform(own);
@@ -2266,7 +2362,7 @@ mod tests {
         kernel
             .dag()
             .iter()
-            .map(|n| (*n, n.children().map(Node::index).collect()))
+            .map(|n| (n.get().clone(), n.children().map(Node::index).collect()))
             .collect()
     }
 
