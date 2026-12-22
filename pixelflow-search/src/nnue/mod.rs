@@ -96,14 +96,14 @@ pub fn pattern_match_arena(
                     bindings.insert(*n, e_id);
                 }
             }
-            // A real must match within epsilon; a mask must match exactly.
+            // A real must match within epsilon; a mask or a word must match exactly.
             (ExprData::Const(c), _) => match (*c, e.get()) {
                 (Lit::Real(c), ExprData::Const(Lit::Real(e))) => {
                     if fabsf(*e - c) >= 1e-6 {
                         return None;
                     }
                 }
-                (Lit::Mask(_), ExprData::Const(e)) if *e == *c => {}
+                (Lit::Mask(_) | Lit::Int(_), ExprData::Const(e)) if *e == *c => {}
                 _ => return None,
             },
             // Param must match the same index.

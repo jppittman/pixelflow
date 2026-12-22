@@ -4,6 +4,8 @@
 
 ## Owns
 Canonical uniform slots, captured defaults and contiguous table bytes.
+A shader's tables are declared as words (`array<u32>`), so a NaN payload in one
+is never canonicalized; a real read reinterprets the word it loaded.
 The SIMD128 emitter supports contiguous images and JIT table directories.
 
 The common selector supplies all loops and guarded blocks. SIMD128 reuses

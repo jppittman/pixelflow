@@ -405,7 +405,7 @@ impl X86 for Avx512 {
 
     fn lane(b: &mut Builder<Self>, op: LaneOp<Lane>) -> Result<Lane, CompileError> {
         Ok(match op {
-            LaneOp::Const(value) => Lane::Vector(x86_64::constant(b, value)?),
+            LaneOp::Const(value) => Lane::Vector(x86_64::constant(b, value.bits())?),
             // The bytes `0..16` in through two general registers, widened to
             // dwords, converted.
             LaneOp::Lanes => {
@@ -608,6 +608,7 @@ mod tests {
     use super::*;
     use crate::emit::IsaBackend;
     use crate::program::{BinaryOp, CompareOp, ScheduledOp, ShiftOp, UnaryOp, ValueId};
+    use pixelflow_ir::Lit;
 
     /// Whether `selected` lands in the opmask file exactly when `scheduled`
     /// is a mask, value 0 of the schedule being the one mask operand.
@@ -633,7 +634,8 @@ mod tests {
     fn a_value_is_an_opmask_exactly_when_is_mask_says_it_is_a_mask() {
         let (mut b, entry) = Builder::<Avx512>::new();
         <Avx512 as IsaBackend>::enter(&mut b);
-        let number = <Avx512 as X86>::lane(&mut b, LaneOp::Const(1.0)).expect("a constant selects");
+        let number = <Avx512 as X86>::lane(&mut b, LaneOp::Const(Lit::Real(1.0)))
+            .expect("a constant selects");
         let compared = LaneOp::Compare(CompareOp::Lt, number, number);
         let mask = <Avx512 as X86>::lane(&mut b, compared).expect("a comparison selects");
         assert!(matches!(mask, Lane::Opmask(_)));

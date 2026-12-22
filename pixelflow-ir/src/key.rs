@@ -434,6 +434,12 @@ impl<'a> Walk<'a> {
                 self.scratch.push(13);
                 self.scratch.push(u8::from(*b));
             }
+            // And its own again: a word is neither the real nor the mask
+            // that shares its bits.
+            ExprData::Const(Lit::Int(v)) => {
+                self.scratch.push(15);
+                self.scratch.extend_from_slice(&v.to_le_bytes());
+            }
             ExprData::Param(i) => {
                 self.scratch.push(2);
                 self.scratch.push(*i);

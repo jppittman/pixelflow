@@ -1411,7 +1411,7 @@ fn expand_exp2(arena: &mut ExprArena, arg_x: ExprId) -> ExprId {
     // 2^xi = Float((int(xi) + 127) << 23): the biased exponent, shifted into
     // its field, read back as the real whose bits those are.
     let xi_int = arena.push_unary(OpKind::TruncToInt, xi);
-    let bias = arena.push_const(f32::from_bits(127)); // integer 127 as lane bits
+    let bias = arena.push_lit(Lit::Int(127));
     let biased = arena.push_binary(OpKind::IAdd, xi_int, bias);
     // A literal `ShiftCount::from_literal` accepts, so the emitter takes it as written.
     let shift = arena.push_const(23.0);
@@ -1453,8 +1453,8 @@ fn expand_log2(arena: &mut ExprArena, x: ExprId) -> ExprId {
     let e = arena.push_binary(OpKind::Sub, exp_f, bias);
 
     // Mantissa m = Float((bits & 0x007FFFFF) | 0x3F800000) ∈ [1, 2).
-    let mant_mask = arena.push_const(f32::from_bits(0x007F_FFFF));
-    let one_bits = arena.push_const(f32::from_bits(0x3F80_0000));
+    let mant_mask = arena.push_lit(Lit::Int(0x007F_FFFF));
+    let one_bits = arena.push_lit(Lit::Int(0x3F80_0000));
     let mant = arena.push_binary(OpKind::BitAnd, bits, mant_mask);
     let m_bits = arena.push_binary(OpKind::BitOr, mant, one_bits);
     let m = arena.push_unary(OpKind::Float, m_bits);

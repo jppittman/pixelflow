@@ -1017,9 +1017,11 @@ impl ConstantFold {
         // folded. That is permitted, since the result is unspecified, but this
         // removes the direct path.
         //
-        // The rows are about real values; a mask operand has one answer on
-        // every target, so an argument list with one in it is never refused
-        // here (and `eval_*` decides what the op makes of it).
+        // The rows are about real values; a mask or a word operand has one
+        // answer on every target, so an argument list with one in it is never
+        // refused here. `eval_*` decides what the op makes of it, and refuses
+        // the one such list that has no portable answer: a shift by a count
+        // that is not a `ShiftCount`.
         let mut reals = [0.0f32; MAX_FOLD_ARGUMENTS];
         if let Some(reals) = reals_of(args, &mut reals)
             && op.fold_is_platform_specific(reals)
@@ -1037,12 +1039,10 @@ impl ConstantFold {
 
         // Don't bake in a non-finite result of ARITHMETIC: `1e38 * 1e38` folding
         // to `inf` freezes an overflow no source constant asked for. A mask is
-        // not a float and the guard never sees one; what is still exempt is the
-        // bitwise domain whose results ride in a real lane by convention — the
-        // integer-domain primitives exp/log lower to, building exponents out of
-        // raw bit patterns, and `If`, which hands an arm through. Without the
-        // exemption this guard silently switches off exp/log folding while
-        // looking like a safety check.
+        // not a float and neither is a word, so the guard sees neither; what is
+        // still exempt is the bitwise domain's reals — `Float`, which exp/log
+        // read an assembled bit pattern back with, and `If`, which hands an arm
+        // through. Neither computes, so neither can overflow.
         if let Lit::Real(real) = result
             && !real.is_finite()
             && !op.is_bitwise_domain()
@@ -1254,12 +1254,12 @@ mod platform_specific_fold_tests {
         use crate::egraph::ShiftDirection;
         use pixelflow_ir::ShiftCount;
 
-        let operand = 1.5f32;
+        let operand = Lit::Int(0x3fc0_0001);
         for direction in [ShiftDirection::Left, ShiftDirection::Right] {
             for bits in 0..ShiftCount::WORD_BITS {
                 let count = ShiftCount::from_literal(bits as f32).expect("in range");
                 let mut eg = EGraph::new();
-                let constant = eg.add(ENode::constant(operand));
+                let constant = eg.add(ENode::Const(operand));
                 let node = ENode::Shift {
                     direction,
                     count,
@@ -1272,7 +1272,8 @@ mod platform_specific_fold_tests {
                 };
                 let expected = direction
                     .op()
-                    .eval_binary(Lit::Real(operand), Lit::Real(count.literal()));
+                    .eval_binary(operand, Lit::Real(count.literal()));
+                assert!(expected.is_some(), "{direction:?} by {bits}");
                 assert_eq!(folded, expected, "{direction:?} by {bits}");
             }
         }

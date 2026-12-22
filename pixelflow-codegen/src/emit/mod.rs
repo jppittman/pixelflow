@@ -901,6 +901,7 @@ mod tests {
     use pixelflow_ir::LatticeShape;
     use pixelflow_ir::arena::{ExprArena, ExprId};
     use pixelflow_ir::kind::OpKind;
+    use pixelflow_ir::lit::Lit;
 
     /// `a` compiled for backend `B` on whatever host runs the test: the
     /// schedule at `B`'s own lane count, then the stages `compile` runs after it.
@@ -2810,9 +2811,9 @@ mod tests {
     fn avx2_carry_weight_ordering() {
         let (mut b, _) = build::Builder::<avx2::Avx2>::new();
         avx2::Avx2::enter(&mut b);
-        let zero = avx2::Avx2::lane(&mut b, LaneOp::Const(0.0)).expect("zero");
-        let ones = avx2::Avx2::lane(&mut b, LaneOp::Const(f32::from_bits(u32::MAX))).expect("ones");
-        let pool = avx2::Avx2::lane(&mut b, LaneOp::Const(1.5)).expect("pool const");
+        let zero = avx2::Avx2::lane(&mut b, LaneOp::Const(Lit::Real(0.0))).expect("zero");
+        let ones = avx2::Avx2::lane(&mut b, LaneOp::Const(Lit::Mask(true))).expect("ones");
+        let pool = avx2::Avx2::lane(&mut b, LaneOp::Const(Lit::Real(1.5))).expect("pool const");
         let sum = avx2::Avx2::lane(&mut b, LaneOp::Binary(BinaryOp::Add, zero, pool)).expect("add");
         let _ = (ones, sum);
         avx2::Avx2::ret(&mut b);
@@ -2835,10 +2836,9 @@ mod tests {
     fn avx512_carry_weight_ordering() {
         let (mut b, _) = build::Builder::<avx512::Avx512>::new();
         avx512::Avx512::enter(&mut b);
-        let zero = avx512::Avx512::lane(&mut b, LaneOp::Const(0.0)).expect("zero");
-        let ones =
-            avx512::Avx512::lane(&mut b, LaneOp::Const(f32::from_bits(u32::MAX))).expect("ones");
-        let pool = avx512::Avx512::lane(&mut b, LaneOp::Const(1.5)).expect("pool const");
+        let zero = avx512::Avx512::lane(&mut b, LaneOp::Const(Lit::Real(0.0))).expect("zero");
+        let ones = avx512::Avx512::lane(&mut b, LaneOp::Const(Lit::Mask(true))).expect("ones");
+        let pool = avx512::Avx512::lane(&mut b, LaneOp::Const(Lit::Real(1.5))).expect("pool const");
         let sum =
             avx512::Avx512::lane(&mut b, LaneOp::Binary(BinaryOp::Add, zero, pool)).expect("add");
         let _ = (ones, sum);
@@ -2861,9 +2861,10 @@ mod tests {
     fn aarch64_carry_weight_ordering() {
         let (mut b, _) = build::Builder::<aarch64::Neon>::new();
         aarch64::Neon::enter(&mut b);
-        let zero = aarch64::Neon::lane(&mut b, LaneOp::Const(0.0)).expect("zero");
-        let fmov = aarch64::Neon::lane(&mut b, LaneOp::Const(1.0)).expect("fmov imm");
-        let pool = aarch64::Neon::lane(&mut b, LaneOp::Const(1.234_567)).expect("pool const");
+        let zero = aarch64::Neon::lane(&mut b, LaneOp::Const(Lit::Real(0.0))).expect("zero");
+        let fmov = aarch64::Neon::lane(&mut b, LaneOp::Const(Lit::Real(1.0))).expect("fmov imm");
+        let pool =
+            aarch64::Neon::lane(&mut b, LaneOp::Const(Lit::Real(1.234_567))).expect("pool const");
         let sum =
             aarch64::Neon::lane(&mut b, LaneOp::Binary(BinaryOp::Add, zero, pool)).expect("add");
         let _ = (fmov, sum);

@@ -1383,6 +1383,7 @@ mod tests {
                     panic!("snapshot: fold index scope {identity} escaped without its binder")
                 }
                 (ExprData::Var(i), _) => writeln!(out, "V {i}"),
+                (ExprData::Const(pixelflow_ir::Lit::Int(v)), _) => writeln!(out, "I {v}"),
                 (ExprData::Const(v), _) => writeln!(out, "C {}", v.bits()),
                 (ExprData::Buffer(b), _) => writeln!(out, "B {}", b.0),
                 (ExprData::Uniform(u), _) => writeln!(out, "Un {}", u.0),

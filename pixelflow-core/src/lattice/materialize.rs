@@ -58,7 +58,7 @@ fn continuous(a: &ExprArena, r: ExprId) -> bool {
     for n in a.dag().iter() {
         let value = match (n.get(), &*n.kids()) {
             (ExprData::Op(OpKind::If), &[_, l, r]) => values[l] && values[r],
-            (ExprData::Const(pixelflow_ir::Lit::Mask(_)), _) => false,
+            (ExprData::Const(pixelflow_ir::Lit::Mask(_) | pixelflow_ir::Lit::Int(_)), _) => false,
             (ExprData::Reduce(header), _) => !header.fold().combine_op().is_bitwise_domain(),
             _ => !n.kind().is_bitwise_domain(),
         };

@@ -486,7 +486,8 @@ Decided in: `archive/plans/2026-09-02-optimizer-api.md`,
    returns `Mask`, `If` demands one, `BitAnd` is `Mask × Mask` or
    `Int × Int`, `floor`/`TruncToInt` are the only bridges `Real → Int`, and
    rules are sort-preserving. A constant already has its sort (`Lit::Real`,
-   `Lit::Mask`); `OpKind::is_bitwise_domain()` and the folder's non-finite
+   `Lit::Int`, `Lit::Mask`), and the folder refuses an operand of the wrong one;
+   `OpKind::is_bitwise_domain()` and the folder's non-finite
    exemption are the runtime recovery of what the sort on nodes makes
    unbuildable, and the mask that leaks through a `bool` entry's `&Kernel` is
    the open bug the sort closes.

@@ -764,12 +764,12 @@ pub(super) fn emit<B: X86, C: Class>(
     value
 }
 
-/// `value` splatted: the zero and all-ones idioms, else one pool entry.
+/// The lane `bits` splatted: the zero and all-ones idioms, else one pool entry.
 pub(super) fn constant<B: X86>(
     b: &mut Builder<B>,
-    value: f32,
+    bits: u32,
 ) -> Result<Value<Vector>, CompileError> {
-    Ok(match value.to_bits() {
+    Ok(match bits {
         0 => emit(b, |dst| Inst::Zero { dst }),
         u32::MAX => emit(b, |dst| Inst::Ones { dst }),
         bits => {

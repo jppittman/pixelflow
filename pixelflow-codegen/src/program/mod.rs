@@ -34,14 +34,6 @@ pub(crate) struct Lowered {
     pub(crate) traversal: lattice::Traversal,
 }
 
-/// The lane a literal tabulates to, as the `f32` a [`ScheduledOp::Const`]
-/// carries: a real is itself, a true mask is the all-ones lane and a false
-/// mask is zero. The backends key a constant by its bits, so the `f32` here
-/// is the data plane's 32-bit pattern and nothing is read as a number.
-pub(crate) fn lane_pattern(lit: Lit) -> f32 {
-    f32::from_bits(lit.bits())
-}
-
 /// A value in the program (SSA-style).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct ValueId(pub(super) u64);
@@ -74,8 +66,9 @@ pub(crate) enum ScheduledOp {
     /// A fold's binder, read as a value: the counter of the innermost
     /// enclosing loop that binds it.
     Var(Binder),
-    /// Constant value
-    Const(f32),
+    /// A constant, with its sort: the lane is its [`Lit::bits`] on every
+    /// backend, and a shader also reads which of its types the bits are.
+    Const(Lit),
     /// Unary op with input value
     Unary(UnaryOp, ValueId),
     /// Binary op with input values

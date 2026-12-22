@@ -1178,7 +1178,7 @@ impl Kernel {
                 end,
                 reads: crate::Variance::from_var(var),
             }),
-            ExprData::Const(Lit::Mask(_)) => Err(BoundRefusal::BoundSort { end }),
+            ExprData::Const(Lit::Mask(_) | Lit::Int(_)) => Err(BoundRefusal::BoundSort { end }),
             ExprData::Const(literal @ Lit::Real(real)) => Fold::count(literal)
                 .map(|_| ())
                 .ok_or(BoundRefusal::BoundOutOfDomain { end, literal: real }),

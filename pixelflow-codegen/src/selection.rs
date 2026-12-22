@@ -5,13 +5,14 @@ use crate::error::CompileError;
 use crate::pass::Pass;
 use crate::program::{
     BinaryOp, CompareOp, Def, Flow, Guard, IfArm, Item, Looping, ScheduledOp, Scope,
-    ScopedSchedule, ValueId, lane_pattern, legal,
+    ScopedSchedule, ValueId, legal,
 };
 use crate::program::{ShiftOp, UnaryOp};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use pixelflow_ir::fold::{Binder, Bound};
+use pixelflow_ir::lit::Lit;
 
 /// The step beside a value bound: `FoldHeader::new` admits no other there.
 const UNIT_STRIDE: u64 = 1;
@@ -21,7 +22,7 @@ const UNIT_STRIDE: u64 = 1;
 /// one is exhaustive. A `Compare`'s result and `BitAnd`/`BitOr`'s operands
 /// are masks: which file they live in is the backend's choice.
 pub(crate) enum LaneOp<L, P> {
-    Const(f32),
+    Const(Lit),
     /// `[0, 1, …, L−1]`.
     Lanes,
     Unary(UnaryOp, L),
@@ -279,7 +280,7 @@ impl<B: Selection> Selector<'_, B> {
             [Some(a), None] => (a, IfArm::True),
             [None, Some(b)] => (b, IfArm::False),
             [Some(a), Some(b)] => {
-                let ones = self.constant(f32::from_bits(u32::MAX))?;
+                let ones = self.constant(Lit::Mask(true))?;
                 (
                     self.lane(LaneOp::Blend {
                         cond: b,
@@ -425,10 +426,10 @@ impl<B: Selection> Selector<'_, B> {
                                 self.binary(BinaryOp::BitAnd, parent, cond)?
                             }
                             (IfArm::False, parent) => {
-                                let zero = self.constant(0.0)?;
+                                let zero = self.constant(Lit::Real(0.0))?;
                                 let enabled = match parent {
                                     Some(v) => v,
-                                    None => self.constant(f32::from_bits(u32::MAX))?,
+                                    None => self.constant(Lit::Mask(true))?,
                                 };
                                 self.lane(LaneOp::Blend {
                                     cond,
@@ -467,8 +468,8 @@ impl<B: Selection> Selector<'_, B> {
                             .range(Bound::Lit(lo), Bound::Lit(hi))
                             .expect("static domain");
                         self.scheduled[scope_ix(scope)] += 1;
-                        let start = self.constant(lo as f32)?;
-                        let identity = self.constant(lane_pattern(source.monoid().identity()))?;
+                        let start = self.constant(Lit::Real(lo as f32))?;
+                        let identity = self.constant(source.monoid().identity())?;
                         let (head, lane, acc) = self.b.begin_product(
                             LoopScope {
                                 fold: child,
@@ -489,9 +490,9 @@ impl<B: Selection> Selector<'_, B> {
                             assert!(frame.lanes.insert(d.value, sum).is_none());
                             sums.push(sum);
                         }
-                        let stride = self.constant(range.stride as f32)?;
+                        let stride = self.constant(Lit::Real(range.stride as f32))?;
                         let step = self.binary(BinaryOp::Add, lane, stride)?;
-                        let end = self.constant(hi as f32)?;
+                        let end = self.constant(Lit::Real(hi as f32))?;
                         let done = self.lane(LaneOp::Compare(CompareOp::Ge, step, end))?;
                         self.b.next_product(head, done, step, &sums);
 
@@ -744,11 +745,11 @@ impl<B: Selection> Selector<'_, B> {
                 let start = match lo {
                     Bound::Lit(_) => seed,
                     Bound::Value(_) => {
-                        let zero = self.constant(0.0)?;
+                        let zero = self.constant(Lit::Real(0.0))?;
                         self.binary(BinaryOp::Add, seed, zero)?
                     }
                 };
-                let identity = self.constant(lane_pattern(fold.monoid().identity()))?;
+                let identity = self.constant(fold.monoid().identity())?;
                 let (head, lane, acc) =
                     self.b
                         .begin_fold(scope(range.map(|r| r.trips)), start, identity);
@@ -759,8 +760,9 @@ impl<B: Selection> Selector<'_, B> {
                 self.binders.pop();
 
                 let sum = self.binary(legal(fold.combine_op()), acc, value)?;
-                let stride =
-                    self.constant(range.map_or(UNIT_STRIDE, |range| range.stride) as f32)?;
+                let stride = self.constant(Lit::Real(
+                    range.map_or(UNIT_STRIDE, |range| range.stride) as f32,
+                ))?;
                 let step = self.binary(BinaryOp::Add, lane, stride)?;
                 let end = self.bound(hi)?;
                 let done = self.lane(LaneOp::Compare(CompareOp::Ge, step, end))?;
@@ -776,7 +778,7 @@ impl<B: Selection> Selector<'_, B> {
         self.b.lane(op)
     }
 
-    fn constant(&mut self, value: f32) -> Result<B::Lane, CompileError> {
+    fn constant(&mut self, value: Lit) -> Result<B::Lane, CompileError> {
         self.lane(LaneOp::Const(value))
     }
 
@@ -784,7 +786,7 @@ impl<B: Selection> Selector<'_, B> {
     /// lane its scope (or an enclosing one) defined.
     fn bound(&mut self, bound: Bound<ValueId>) -> Result<B::Lane, CompileError> {
         match bound {
-            Bound::Lit(n) => self.constant(n as f32),
+            Bound::Lit(n) => self.constant(Lit::Real(n as f32)),
             Bound::Value(value) => Ok(self.lookup(value)),
         }
     }

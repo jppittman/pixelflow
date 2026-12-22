@@ -235,6 +235,7 @@ pub fn encode(kernel: &CollapseKernel) -> String {
                     .expect("corpus: a recorded argument has a value");
                 writeln!(out, "A {}", value.to_bits())
             }
+            (ExprData::Const(pixelflow_ir::Lit::Int(v)), _) => writeln!(out, "I {v}"),
             (ExprData::Const(v), _) => writeln!(out, "C {}", v.bits()),
             // A declared buffer slot. `id.0` is the *arena's* slot index, not
             // a [`BufferIdentity`] — identities are minted and mean nothing
@@ -442,6 +443,9 @@ fn decode(path: &Path) -> CollapseKernel {
                 let default = f32::from_bits(bits.parse().expect("argument default bits"));
                 let slot = arena.declare_uniform(pixelflow_ir::Uniform::new(default).decl());
                 arena.push_uniform(slot)
+            }
+            ["I", word] => {
+                arena.push_lit(pixelflow_ir::Lit::Int(word.parse().expect("const word")))
             }
             ["C", bits] => arena.push_const(f32::from_bits(bits.parse().expect("const bits"))),
             ["B", orig_slot, w, h] => {

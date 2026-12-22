@@ -297,7 +297,7 @@ impl Selection for Simd<'_> {
     fn lane(&mut self, op: LaneOp<Lane, Address>) -> Result<Lane, CompileError> {
         let c = &mut self.code;
         match op {
-            LaneOp::Const(v) => c.push(vector([v; 4])),
+            LaneOp::Const(v) => c.push(vector([f32::from_bits(v.bits()); 4])),
             LaneOp::Lanes => c.push(vector([0., 1., 2., 3.])),
             LaneOp::Unary(op, v) => {
                 if matches!(op, UnaryOp::Recip | UnaryOp::Rsqrt) {

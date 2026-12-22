@@ -11,8 +11,8 @@ link signature shared by kernel clones require `std`.
   and what reachability means. Nothing else may depend on how a node is stored.
 - The meaning of a fold (`Fold`: monoid, binder, stride; `Bound`: a literal or a
   child; NaN unless each bound is a count in `0..=2²⁴`), of a constant (`Lit`: a
-  real by its bits or a mask by its truth, never a lane whose bits mean one or
-  the other by convention), of a reinterpretation (`Bits`/`Float`: the same bits
+  real by its bits, a word by its value or a mask by its truth, never a lane
+  whose bits mean one or the other by convention), of a reinterpretation (`Bits`/`Float`: the same bits
   read as the other sort, compiling to nothing), of the bitwise domain
   (`is_bitwise_domain`), and of a name (`KernelKey`, `Ref`).
 - Composition: `Kernel::at` (substitution into `Var`), `by_ref`, and the linker;
@@ -60,14 +60,16 @@ Only compiler crates depend on it (`pixelflow-codegen`, `pixelflow-search`,
 - `pixelflow-ir/src/lit.rs`'s tests, and `pixelflow-search/tests/fold_exactness.rs`
   (`a_mask_and_the_nan_sharing_its_lane_are_two_classes`): a true mask and
   the NaN that shares its lane are two literals, two arena nodes and two
-  e-classes.
+  e-classes; so are the words `0` and `0x8000_0000`
+  (`the_words_of_the_two_zeros_are_two_classes`).
 
 ## Behind
 - The id width (u32) is against the 64-bit control-plane rule; it is now
   private to the arena and dag, and widening it is an open decision.
-- A constant is typed (`Lit`), but a node is not: a lane is a real or an integer
-  by convention, a computed mask a lane like any other. Node sorts and `Lit::Int`
-  are ruled (kernels-evaluate-kernels §2) and wait on the arena-is-typed T3.
+- A constant is typed (`Lit`), but a node is not: a computed lane is a real, a
+  word or a mask by the op that made it, and only the folder refuses a mixed
+  one. Node sorts are ruled (kernels-evaluate-kernels §2) and wait on the
+  arena-is-typed T3.
 - `Var(u8)` means an axis or a binder by range; `Binder` a `u8`, against the
   64-bit control-plane rule.
 - `Buffer` and `BoundManifold`'s link tables are in the

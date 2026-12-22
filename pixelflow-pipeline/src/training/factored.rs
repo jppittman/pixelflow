@@ -607,9 +607,9 @@ pub fn arena_to_kernel_code(arena: &ExprArena, root: ExprId) -> String {
                         i
                     ),
                     (ExprData::Const(Lit::Real(v)), _) => format_const_kc(*v),
-                    (ExprData::Const(Lit::Mask(m)), _) => panic!(
-                        "arena_to_kernel_code: a mask literal ({m}) has no `kernel!` spelling"
-                    ),
+                    (ExprData::Const(m @ (Lit::Mask(_) | Lit::Int(_))), _) => {
+                        panic!("arena_to_kernel_code: the literal {m} has no `kernel!` spelling")
+                    }
                     (ExprData::Param(i), _) => panic!(
                         "ExprData::Param({}) reached arena_to_kernel_code: a `Param` has no value",
                         i

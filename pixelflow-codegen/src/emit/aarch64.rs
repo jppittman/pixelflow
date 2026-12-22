@@ -1067,8 +1067,8 @@ fn pooled(b: &mut Builder<Neon>, entry: PoolEntry) -> Result<Value<Vector>, Comp
 }
 
 /// `value` in every lane: zero, an `fmov` immediate, or a pool entry.
-fn splat(b: &mut Builder<Neon>, value: f32) -> Result<Value<Vector>, CompileError> {
-    match (value.to_bits(), try_encode_fmov_imm8(value)) {
+fn splat(b: &mut Builder<Neon>, bits: u32) -> Result<Value<Vector>, CompileError> {
+    match (bits, try_encode_fmov_imm8(f32::from_bits(bits))) {
         (0, _) => Ok(define(b, |dst| Inst::Zero { dst })),
         (_, Some(imm8)) => Ok(define(b, |dst| Inst::FmovImm { dst, imm8 })),
         (bits, None) => pooled(b, [bits; 4]),
@@ -1184,7 +1184,7 @@ impl IsaBackend for Neon {
         op: LaneOp<Value<Vector>>,
     ) -> Result<Value<Vector>, CompileError> {
         Ok(match op {
-            LaneOp::Const(value) => splat(b, value)?,
+            LaneOp::Const(value) => splat(b, value.bits())?,
             LaneOp::Lanes => pooled(b, IOTA)?,
             LaneOp::Unary(op, src) => unary(b, op, src),
             LaneOp::Binary(op, a, c) => alu(b, arithmetic_alu(op), a, c),

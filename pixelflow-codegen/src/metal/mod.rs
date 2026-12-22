@@ -522,7 +522,7 @@ impl Metal {
             Destination::Texture => "texture2d<float, access::write> out [[texture(0)]]".into(),
         };
         let tables: String = (0..arena.buffers().len())
-            .map(|i| format!("device const float* table{i} [[buffer({})]], ", i + 2))
+            .map(|i| format!("device const uint* table{i} [[buffer({})]], ", i + 2))
             .collect();
         let mut code = format!(
             "#include <metal_stdlib>\nusing namespace metal;\nkernel void collapse({output}, device const float* u [[buffer(1)]], {tables}uint2 tid [[thread_position_in_grid]]) {{\n"

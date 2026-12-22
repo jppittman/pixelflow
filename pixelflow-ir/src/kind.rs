@@ -236,15 +236,13 @@ op_table! {
     /// to shift a real and say `// int lanes` in a comment. Not a conversion:
     /// [`OpKind::TruncToInt`] computes a different pattern.
     ///
-    /// Never folded here: a fold would change the literal's *type*, and
-    /// until the arena carries one (docs/language/2026-10-17-the-arena-is-typed.md
-    /// T3) there is no typed literal to write.
+    /// It folds a [`Lit::Real`] to the [`Lit::Int`] with the same bits.
     Bits = 52,
     /// Read an integer lane's bits as a real: `Float : Int → Real`, the
     /// inverse of [`OpKind::Bits`], and like it zero instructions: the node is
     /// its operand. `expand_exp2` builds `2^k` as `Float((k + 127) << 23)`.
     /// Not a conversion: [`OpKind::IntToFloat`] computes a different pattern.
-    /// Never folded, for `Bits`'s reason.
+    /// It folds a [`Lit::Int`] to the [`Lit::Real`] with the same bits.
     Float = 53,
 }
 
@@ -368,8 +366,7 @@ impl OpKind {
             },
 
             // A count outside `0..WORD_BITS`, or a non-integral one, has
-            // three answers. The folder reduces it mod `WORD_BITS` (below); x86
-            // (V)PSLLD/(V)PSRLD zero the whole destination for any count > 31
+            // no one answer: x86 (V)PSLLD/(V)PSRLD zero the whole destination for any count > 31
             // (Intel SDM); and aarch64's immediate encoding silently changes
             // ELEMENT SIZE — `emit_shl` computes `immh:immb = shift + 32`, so
             // at shift >= 32 `immh` becomes `1xxx`, which decodes as `.2D`
@@ -817,12 +814,24 @@ impl OpKind {
     /// Evaluate a unary operation on a constant argument.
     ///
     /// Returns `None` for non-unary operations, operations that can't be
-    /// evaluated at compile time, and an argument of the wrong type: every
-    /// unary op takes a real.
+    /// evaluated at compile time, and an argument of the wrong type: `Float`
+    /// and `IntToFloat` take an integer, every other unary op a real.
     #[must_use]
     pub fn eval_unary(self, x: Lit) -> Option<Lit> {
-        let Lit::Real(x) = x else { return None };
+        let x = match x {
+            Lit::Real(x) => x,
+            Lit::Int(i) => {
+                return match self {
+                    Self::IntToFloat => Some(Lit::Real(i as f32)),
+                    Self::Float => Some(Lit::Real(f32::from_bits(i as u32))),
+                    _ => None,
+                };
+            }
+            Lit::Mask(_) => return None,
+        };
         let real = match self {
+            Self::TruncToInt => return Some(Lit::Int(x as i32)),
+            Self::Bits => return Some(Lit::Int(x.to_bits() as i32)),
             Self::Neg => -x,
             Self::Sqrt => libm::sqrtf(x),
             Self::Rsqrt => 1.0 / libm::sqrtf(x),
@@ -834,19 +843,6 @@ impl OpKind {
             // `FRINTA` is ties-away, so at a tie this is one of two behaviors
             // and no promise — see `fold_is_platform_specific`.
             Self::Round => libm::rintf(x),
-            // Integer-domain primitives. A lane holds an f32 bit pattern; these
-            // reinterpret it as i32, exactly as the hardware instructions do
-            // (`cvttps2dq` / `cvtdq2ps`). They exist so exp/log can lower to
-            // arithmetic. The integer they produce still rides in a real
-            // lane by convention: `Lit` has no integer yet (T3 of
-            // docs/language/2026-10-17-the-arena-is-typed.md).
-            Self::TruncToInt => f32::from_bits((x as i32) as u32),
-            Self::IntToFloat => (x.to_bits() as i32) as f32,
-            // The reinterpretations are refused, not computed: the bits do
-            // not change, so there is nothing to compute, but the *type*
-            // does, and `Lit` has no integer to write back. Folding them is
-            // T3's (docs/language/2026-10-17-the-arena-is-typed.md).
-            Self::Bits | Self::Float => return None,
 
             // Transcendentals have no arm on purpose. `f32::sin` and friends
             // are std-only (absent from `core`) and would be a *second*
@@ -863,15 +859,15 @@ impl OpKind {
     /// Whether this op's result is a lane **bit pattern** rather than a number.
     ///
     /// A comparison's result is a mask, which the folder spells as
-    /// [`Lit::Mask`] and never as a float; the integer-domain primitives
-    /// reinterpret lanes as `i32` and are how exp/log lower to arithmetic;
+    /// [`Lit::Mask`] and never as a float; the integer-domain primitives'
+    /// is a word, a [`Lit::Int`], and they are how exp/log lower to arithmetic;
     /// `If`/`BitAnd`/`BitOr` pass patterns through; [`Self::Bits`] *is* the
     /// reading of a lane as a pattern, and [`Self::Float`] is the reading
-    /// back as a number, so it is not here. For the ones whose result still
-    /// rides in a real lane, a non-finite float reading is the intended
-    /// output rather than an overflow, which is what separates them from
-    /// `1e38 * 1e38` — the case a folder is right to refuse. The predicate
-    /// lasts exactly until every result has its own type.
+    /// back as a number, so it is not here. `If` may hand through an arm that
+    /// is a non-finite real, which is the intended output rather than an
+    /// overflow, and is what separates it from `1e38 * 1e38` — the case a
+    /// folder is right to refuse. The predicate lasts exactly until every node
+    /// has its own type.
     #[must_use]
     pub const fn is_bitwise_domain(self) -> bool {
         matches!(
@@ -897,21 +893,31 @@ impl OpKind {
     /// Evaluate a binary operation on constant arguments.
     ///
     /// Returns `None` for non-binary operations and for arguments of the
-    /// wrong type: `BitAnd`/`BitOr` take two masks or two reals (the latter
-    /// the exp/log lowering's bit trick, on reals by convention until the
-    /// reinterpretation is an op), every other binary op two reals. A
-    /// comparison's answer is a [`Lit::Mask`].
+    /// wrong type: `BitAnd`/`BitOr` take two masks or two integers, the other
+    /// integer-domain ops two integers, a shift an integer and its count, and
+    /// every other binary op two reals. A comparison's answer is a
+    /// [`Lit::Mask`].
+    ///
+    /// A shift's count is a real, as the arena spells it, and folds only when
+    /// it is a [`ShiftCount`]: any other has no one answer across targets.
     #[must_use]
     pub fn eval_binary(self, x: Lit, y: Lit) -> Option<Lit> {
-        if let (Lit::Mask(a), Lit::Mask(b)) = (x, y) {
-            return match self {
-                Self::BitAnd => Some(Lit::Mask(a && b)),
-                Self::BitOr => Some(Lit::Mask(a || b)),
-                _ => None,
-            };
-        }
-        let (Lit::Real(x), Lit::Real(y)) = (x, y) else {
-            return None;
+        let (x, y) = match (x, y) {
+            (Lit::Mask(a), Lit::Mask(b)) => {
+                return match self {
+                    Self::BitAnd => Some(Lit::Mask(a && b)),
+                    Self::BitOr => Some(Lit::Mask(a || b)),
+                    _ => None,
+                };
+            }
+            (Lit::Int(a), Lit::Int(b)) => return self.eval_integers(a, b).map(Lit::Int),
+            (Lit::Int(a), Lit::Real(count)) => {
+                return self
+                    .eval_shift(a, ShiftCount::from_literal(count)?)
+                    .map(Lit::Int);
+            }
+            (Lit::Real(x), Lit::Real(y)) => (x, y),
+            _ => return None,
         };
         let real = match self {
             Self::Add => x + y,
@@ -956,23 +962,31 @@ impl OpKind {
             // Exact, and true for NaN — matching `NEQ_UQ` and an inverted
             // `FCMEQ`. Same epsilon bug as `Eq` above.
             Self::Ne => return Some(Lit::Mask(x != y)),
-            // Integer-domain binaries on lane bit patterns. The shift count is
-            // the RHS `Const`'s numeric value (the schedule reads it through
-            // `ShiftCount::from_literal`), and both shifts are logical —
-            // `vpslld` / `vpsrld`, zero-filling.
-            Self::IAdd => {
-                f32::from_bits((x.to_bits() as i32).wrapping_add(y.to_bits() as i32) as u32)
-            }
-            Self::Shl => f32::from_bits(x.to_bits() << (y as u32 & (ShiftCount::WORD_BITS - 1))),
-            Self::Shr => f32::from_bits(x.to_bits() >> (y as u32 & (ShiftCount::WORD_BITS - 1))),
-            // Bitwise on two reals' lanes, matching the SIMD backends: the
-            // exp/log lowering's `BitAnd(x, mant_mask)`. Two masks were
-            // answered above.
-            Self::BitAnd => f32::from_bits(x.to_bits() & y.to_bits()),
-            Self::BitOr => f32::from_bits(x.to_bits() | y.to_bits()),
             _ => return None,
         };
         Some(Lit::Real(real))
+    }
+
+    /// A binary op on two words, `None` if it is not one of the integer
+    /// domain's. Total on every pair, and the same on every target.
+    fn eval_integers(self, a: i32, b: i32) -> Option<i32> {
+        Some(match self {
+            Self::IAdd => a.wrapping_add(b),
+            Self::BitAnd => a & b,
+            Self::BitOr => a | b,
+            _ => return None,
+        })
+    }
+
+    /// A shift of a word by a count, `None` if this is not a shift. `Shl` and
+    /// `Shr` fill with zeros.
+    fn eval_shift(self, word: i32, count: ShiftCount) -> Option<i32> {
+        let bits = count.bits();
+        Some(match self {
+            Self::Shl => word << bits,
+            Self::Shr => (word as u32 >> bits) as i32,
+            _ => return None,
+        })
     }
 
     /// Evaluate a ternary operation on constant arguments.
@@ -1718,22 +1732,22 @@ mod algebraic_properties {
         }
     }
 
-    /// A reinterpretation is unary, costs nothing, has no method spelling,
-    /// and is never folded: the bits are the same, the type is not, and
-    /// `Lit` has no integer to write back until T3.
+    /// A reinterpretation is unary, costs nothing, has no method spelling, and
+    /// folds to the literal of the other sort with the same bits, for every
+    /// pattern: signed zeros and NaN payloads included.
     #[test]
-    fn bits_and_float_are_free_unspellable_and_unfolded() {
+    fn bits_and_float_are_free_unspellable_and_fold_to_the_same_bits() {
         for op in [OpKind::Bits, OpKind::Float] {
             assert_eq!(op.arity(), 1, "{op:?}");
             assert_eq!(op.default_cost(), 0, "{op:?} is the same register");
             assert_eq!(OpKind::from_method_call(op.name(), 0), None, "{op:?}");
-            for x in [0.0, -0.0, 1.0, f32::from_bits(127), f32::NAN] {
-                assert_eq!(
-                    op.eval_unary(Lit::Real(x)),
-                    None,
-                    "{op:?}({x:?}) must not fold"
-                );
-            }
+        }
+        for word in [0u32, 0x8000_0000, 127, 0x3f80_0000, 0x7fc0_0001, u32::MAX] {
+            let (real, int) = (Lit::Real(f32::from_bits(word)), Lit::Int(word as i32));
+            assert_eq!(OpKind::Bits.eval_unary(real), Some(int), "{word:#010x}");
+            assert_eq!(OpKind::Float.eval_unary(int), Some(real), "{word:#010x}");
+            assert_eq!(OpKind::Bits.eval_unary(int), None);
+            assert_eq!(OpKind::Float.eval_unary(real), None);
         }
         assert!(OpKind::Bits.is_bitwise_domain(), "its result is a pattern");
         assert!(!OpKind::Float.is_bitwise_domain(), "its result is a number");
@@ -1877,15 +1891,19 @@ mod eval_unary_libm_arms {
         assert_eq!(OpKind::Round.eval_unary(real(1.2)), Some(real(1.0)));
     }
 
+    /// The two conversions change sort, and each takes only its own.
     #[test]
-    fn int_to_float_reinterprets_bits_rather_than_converting_the_value() {
-        // 1.0f32's bit pattern read as i32 is nowhere near 1.0.
-        let one_bits = 1.0f32.to_bits() as i32;
+    fn the_conversions_cross_between_a_real_and_an_integer() {
         assert_eq!(
-            OpKind::IntToFloat.eval_unary(real(1.0)),
-            Some(real(one_bits as f32)),
-            "IntToFloat must reinterpret x's bits as i32, not convert x's value"
+            OpKind::IntToFloat.eval_unary(Lit::Int(-7)),
+            Some(real(-7.0))
         );
+        assert_eq!(OpKind::IntToFloat.eval_unary(real(1.0)), None);
+        assert_eq!(
+            OpKind::TruncToInt.eval_unary(real(-7.75)),
+            Some(Lit::Int(-7))
+        );
+        assert_eq!(OpKind::TruncToInt.eval_unary(Lit::Int(1)), None);
     }
 
     #[test]
@@ -2015,44 +2033,43 @@ mod eval_binary_arms {
     }
 
     #[test]
-    fn wrap_the_bit_pattern_as_a_two_s_complement_integer_for_iadd() {
-        let got = OpKind::IAdd
-            .eval_binary(
-                real(f32::from_bits(i32::MAX as u32)),
-                real(f32::from_bits(1)),
-            )
-            .unwrap();
-        assert_eq!(got.bits(), i32::MIN as u32);
-    }
-
-    #[test]
-    fn mask_the_count_to_five_bits_before_shifting() {
-        // count=33 masks to 1 (33 & 31 == 1) — same as an explicit shift of 1.
-        let one_bit = real(f32::from_bits(1));
+    fn iadd_wraps_in_two_s_complement() {
         assert_eq!(
-            OpKind::Shl.eval_binary(one_bit, real(33.0)).unwrap().bits(),
-            2
-        );
-
-        let hi_bit = real(f32::from_bits(1u32 << 31));
-        assert_eq!(
-            OpKind::Shr.eval_binary(hi_bit, real(33.0)).unwrap().bits(),
-            1u32 << 30
+            OpKind::IAdd.eval_binary(Lit::Int(i32::MAX), Lit::Int(1)),
+            Some(Lit::Int(i32::MIN))
         );
     }
 
+    /// A shift moves the word by the count its real names, filling with
+    /// zeros, and has no answer for a real that is not a [`ShiftCount`].
     #[test]
-    fn operate_on_raw_bit_patterns_for_bitand_and_bitor_of_two_reals() {
-        let a = real(f32::from_bits(0b1010));
-        let b = real(f32::from_bits(0b0110));
-        assert_eq!(
-            OpKind::BitAnd.eval_binary(a, b),
-            Some(real(f32::from_bits(0b0010)))
-        );
-        assert_eq!(
-            OpKind::BitOr.eval_binary(a, b),
-            Some(real(f32::from_bits(0b1110)))
-        );
+    fn a_shift_folds_by_a_shift_count_and_by_nothing_else() {
+        let word = Lit::Int(i32::MIN | 1);
+        assert_eq!(OpKind::Shl.eval_binary(word, real(1.0)), Some(Lit::Int(2)));
+        assert_eq!(OpKind::Shr.eval_binary(word, real(31.0)), Some(Lit::Int(1)));
+        for op in [OpKind::Shl, OpKind::Shr] {
+            for count in [32.0, 33.0, -1.0, 1.5, f32::NAN] {
+                assert_eq!(op.eval_binary(word, real(count)), None, "{op:?} by {count}");
+            }
+            assert_eq!(op.eval_binary(word, Lit::Int(1)), None, "{op:?}");
+        }
+    }
+
+    /// The bitwise ops take two words, and no real: the bits of a real are a
+    /// word only through [`OpKind::Bits`].
+    #[test]
+    fn bitand_and_bitor_take_two_integers_and_no_real() {
+        let (a, b) = (Lit::Int(0b1010), Lit::Int(0b0110));
+        assert_eq!(OpKind::BitAnd.eval_binary(a, b), Some(Lit::Int(0b0010)));
+        assert_eq!(OpKind::BitOr.eval_binary(a, b), Some(Lit::Int(0b1110)));
+        for op in [OpKind::BitAnd, OpKind::BitOr, OpKind::IAdd] {
+            assert_eq!(op.eval_binary(a, real(1.0)), None, "{op:?}");
+            assert_eq!(op.eval_binary(real(1.0), b), None, "{op:?}");
+            assert_eq!(op.eval_binary(real(1.0), real(1.0)), None, "{op:?}");
+            assert_eq!(op.eval_binary(a, Lit::Mask(true)), None, "{op:?}");
+        }
+        assert_eq!(OpKind::Add.eval_binary(a, b), None);
+        assert_eq!(OpKind::Lt.eval_binary(a, b), None);
     }
 
     /// Two masks conjoin and disjoin as truths; a mask against a real has no

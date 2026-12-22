@@ -194,7 +194,9 @@ explained for T6.
 
 - **T1. `Const(Lit)`, and the e-graph keys constants by typed value.**
   `Lit::{Real, Int, Mask}`; `OpKind::mask` becomes `Lit::Mask`; `ENode::Const`
-  takes a `Lit`. The folder's comparison arms yield `Lit::Mask`. No signature
+  takes a `Lit`. The folder's comparison arms yield `Lit::Mask`. (`Lit::Int`
+  followed later: `Lit::{Real, Mask}` landed first, and `Int` with the word
+  ops, 2026-12.) No signature
   table yet, so nothing is refused; but a mask is no longer a float anywhere,
   and the NaN/mask aliasing is closed. Deletes `OpKind::mask`.
 - **T2. `Bits` and `Float`.** The two reinterpretations as ops that lower to

@@ -358,8 +358,10 @@ impl<R: Copy> Bound<R> {
     ///
     /// # Errors
     ///
-    /// [`BoundRefusal::BoundSort`] when a value bound's term is a mask literal:
-    /// a mask names no count.
+    /// [`BoundRefusal::BoundSort`] when a value bound's term is a mask literal,
+    /// which names no count, or an integer literal: the counter a bound is
+    /// compared with is a real, so a word there would be read as the real that
+    /// shares its bits.
     pub fn discover(
         lo: Self,
         hi: Self,
@@ -388,7 +390,7 @@ impl<R: Copy> Bound<R> {
             return Ok(self);
         };
         match literal(term) {
-            Some(Lit::Mask(_)) => Err(BoundRefusal::BoundSort { end }),
+            Some(Lit::Mask(_) | Lit::Int(_)) => Err(BoundRefusal::BoundSort { end }),
             Some(real) => Ok(Fold::count(real).map_or(self, Self::Lit)),
             None => Ok(self),
         }
@@ -432,8 +434,8 @@ pub enum BoundRefusal {
     /// keeps such a literal as a value bound, whose guard makes the fold NaN
     /// (`passes::legalize_back`'s guard), so a literal a rule made never panics.
     BoundOutOfDomain { end: BoundEnd, literal: f32 },
-    /// A bound of a sort the fold cannot take (§1.4): a mask, which names no
-    /// count, at either end under any fold; or any value bound under `ANY`,
+    /// A bound of a sort the fold cannot take (§1.4): a mask, or an integer
+    /// literal (the counter is a real), at either end under any fold; or any value bound under `ANY`,
     /// `ALL`, whose sorts have no out-of-domain answer (decision 8). The fold is in the panic's
     /// context, not here: the mask case has no algebra to blame.
     ///
@@ -474,8 +476,8 @@ impl core::fmt::Display for BoundRefusal {
             ),
             Self::BoundSort { end } => write!(
                 f,
-                "BoundSort: a fold's {end} bound has a sort the fold cannot take: a mask names \
-                 no count, and an ANY or ALL fold takes literal bounds only (§1.4 and \
+                "BoundSort: a fold's {end} bound has a sort the fold cannot take: a mask or a \
+                 word names no count, and an ANY or ALL fold takes literal bounds only (§1.4 and \
                  decision 8 of {PLAN})"
             ),
             Self::BoundVaries { end, reads } => write!(
@@ -1360,7 +1362,7 @@ mod tests {
 
     /// What a test's terms (named by a `u8`) are, for [`Bound::discover`]: a
     /// count, a second count, no literal at all, a fraction, an integer past the
-    /// exact bound, a mask.
+    /// exact bound, a mask, a word.
     fn term(id: u8) -> Option<Lit> {
         match id {
             0 => Some(Lit::Real(2.0)),
@@ -1368,6 +1370,7 @@ mod tests {
             3 => Some(Lit::Real(2.5)),
             4 => Some(Lit::Real(16_777_218.0)),
             5 => Some(Lit::Mask(true)),
+            6 => Some(Lit::Int(4)),
             _ => None,
         }
     }
@@ -1391,6 +1394,7 @@ mod tests {
         }
         assert_eq!(Fold::count(Lit::Mask(true)), None);
         assert_eq!(Fold::count(Lit::Mask(false)), None);
+        assert_eq!(Fold::count(Lit::Int(7)), None, "a word is not a real");
     }
 
     /// The ceiling of the domain is asked of one function: a range's end, a
@@ -1432,6 +1436,10 @@ mod tests {
         }
         assert_eq!(
             Bound::discover(Known(0), Value(5u8), term),
+            Err(BoundRefusal::BoundSort { end: BoundEnd::Hi })
+        );
+        assert_eq!(
+            Bound::discover(Known(0), Value(6u8), term),
             Err(BoundRefusal::BoundSort { end: BoundEnd::Hi })
         );
         assert_eq!(

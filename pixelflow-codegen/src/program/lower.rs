@@ -15,7 +15,7 @@ use pixelflow_ir::variance::Variance;
 use pixelflow_ir::{ExprData, Lit, Node, ShiftCount, SideTable};
 
 use super::lattice::Traversal;
-use super::{CompareOp, Def, Legal, Looping, ScheduledOp, ValueId, lane_pattern, legal, not_legal};
+use super::{CompareOp, Def, Legal, Looping, ScheduledOp, ValueId, legal, not_legal};
 
 /// Mark nodes reachable from `root` via DFS.
 ///
@@ -351,7 +351,7 @@ pub(crate) fn arena_to_schedule(
                 Some(b) if lane == Some(b) => ScheduledOp::Lanes,
                 Some(b) => ScheduledOp::Var(b),
             },
-            (ExprData::Const(lit), _) => ScheduledOp::Const(lane_pattern(*lit)),
+            (ExprData::Const(lit), _) => ScheduledOp::Const(*lit),
             (ExprData::Param(i), _) => {
                 panic!("ExprData::Param({i}) reached the JIT emitter: a `Param` has no value")
             }
@@ -458,7 +458,7 @@ pub(crate) fn arena_to_schedule(
             // Its body was not reached (`mark_reachable`), and the arena's
             // variance for it is `CONST` already: the identity's.
             (ExprData::Reduce(header), _) if is_empty_fold(n) => {
-                ScheduledOp::Const(lane_pattern(header.fold().monoid().identity()))
+                ScheduledOp::Const(header.fold().monoid().identity())
             }
             // A surviving fold: `body` was already walked above (it is an
             // ordinary child, scheduled before its parent by the arena's own

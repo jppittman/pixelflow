@@ -28,6 +28,10 @@ pub(super) fn write(out: &mut Vec<u8>, a: &ExprArena, root: ExprId) {
                 out.extend(x.to_le_bytes());
             }
             Const(Lit::Mask(x)) => out.extend([2, u8::from(*x)]),
+            Const(Lit::Int(x)) => {
+                out.push(10);
+                out.extend(x.to_le_bytes());
+            }
             Buffer(x) => {
                 out.push(3);
                 word(out, x.0 as usize);
@@ -136,6 +140,7 @@ pub(super) fn read_arena(input: &mut &[u8], mut a: ExprArena) -> (ExprArena, Exp
                     id(input),
                 )
             }
+            10 => a.push_lit(Lit::Int(number(input) as i32)),
             other => panic!("invalid scene record {other}"),
         };
         ids.push(x);
@@ -167,4 +172,31 @@ pub(super) fn bind(body: &Kernel, input: &mut &[u8]) -> Kernel {
         }
     }
     linked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A constant comes back with its sort, whichever literals share its lane.
+    #[test]
+    fn a_literal_round_trips_with_its_sort() {
+        for literal in [
+            Lit::Int(-1),
+            Lit::Int(0),
+            Lit::Int(i32::MIN),
+            Lit::Mask(true),
+            Lit::Mask(false),
+            Lit::Real(-0.0),
+            Lit::Real(f32::from_bits(u32::MAX)),
+        ] {
+            let mut arena = ExprArena::new();
+            let root = arena.push_lit(literal);
+            let mut image = Vec::new();
+            write(&mut image, &arena, root);
+            let mut input = image.as_slice();
+            let (back, root) = read_arena(&mut input, ExprArena::new());
+            assert!(matches!(*back.at(root), ExprData::Const(got) if got == literal));
+        }
+    }
 }

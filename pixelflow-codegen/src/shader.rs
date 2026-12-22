@@ -8,7 +8,7 @@ use crate::{
     schedule::schedule,
     selection::{LaneOp, LoopScope, Select, Selection},
 };
-use pixelflow_ir::{ExprArena, ExprId, LatticeShape};
+use pixelflow_ir::{ExprArena, ExprId, LatticeShape, Lit};
 use std::fmt::Write;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -32,6 +32,9 @@ pub(crate) trait Dialect {
     fn declare(line: usize, sort: Sort) -> String;
     fn select(no: String, yes: String, cond: String) -> String;
     fn uniform(&self, slot: usize) -> String;
+    /// The 32-bit word at `index`, clamped into the table. Tables are words on
+    /// every dialect: a load typed `f32` may canonicalize a NaN payload, and a
+    /// packed word can be one. A reader that wants a real reinterprets it.
     fn gather(&self, slot: usize, index: String) -> String;
 }
 
@@ -195,15 +198,15 @@ impl<D: Dialect> Selection for Shader<D> {
     }
     fn lane(&mut self, op: LaneOp<Lane, Address>) -> Result<Lane, CompileError> {
         let expr = match op {
-            LaneOp::Const(v) if v.is_finite() && !v.is_subnormal() => literal(v),
+            LaneOp::Const(Lit::Real(v)) if v.is_finite() && !v.is_subnormal() => literal(v),
             // WGSL constant expressions cannot denote NaN or infinity.
             // Materialize the sentinel once, before any joins that use it.
-            LaneOp::Const(v) if v.is_infinite() || v.to_bits() == f32::NAN.to_bits() => {
+            LaneOp::Const(Lit::Real(v)) if v.is_infinite() || v.to_bits() == f32::NAN.to_bits() => {
                 let bits = self.word(format!("{}u", v.to_bits()));
                 bits.real::<D>()
             }
-            // Other NaN payloads include all-ones masks and packed words.
-            LaneOp::Const(v) => return Ok(self.word(format!("{}u", v.to_bits()))),
+            // A word, a mask, or a real no float literal denotes: its bits.
+            LaneOp::Const(v) => return Ok(self.word(format!("{}u", v.bits()))),
             LaneOp::Lanes => "0.0f".into(),
             LaneOp::Unary(op, a) => {
                 self.read(a);
@@ -319,7 +322,8 @@ impl<D: Dialect> Selection for Shader<D> {
                 let Address::Table(slot) = base else {
                     panic!("expected a table")
                 };
-                self.dialect.gather(slot, index.real::<D>())
+                let word = self.dialect.gather(slot, index.real::<D>());
+                return Ok(self.word(word));
             }
         };
         Ok(self.real(expr))
