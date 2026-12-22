@@ -1,61 +1,58 @@
 # pixelflow-pipeline/src/collapse_bench
 
-**Is.** The observer of `P(k, s, t)` at the collapse (DENOTATION §8): for a corpus
-of kernels, each with the shape it is baked at, it compiles as `Lattice::bake`
-does, times the one emitted collapse call, and writes a row per (kernel, tier,
-git ref, pass): the wall clock beside the static traffic of the code that made
-it. The clock is the outcome; the traffic is a column.
+**Is.** The [pipeline's](../../intent.md) benchmark for one compiled
+collapse call at the kernel's bake extent, recorded alongside the code
+and traffic that produced its time.
 
 ## Owns
-- The corpus as a fixture with a diff: `CollapseKernel`, the text format and its
-  versioned header, `synthetic()` (`corpus.rs`).
-- Measuring a collapse body: `CollapseSession` (pin, burn-in, sentinel
-  re-measured every `SENTINEL_INTERVAL` kernels, median of `SAMPLES` with its
-  IQR), the fixed visit order `shuffled`, and what a row is (`row.rs`), with
-  `features_of` the one map from `CompileResult::traffic` to its columns.
-- Scoring a static predictor against the clock (`predict.rs`): Spearman rho per
-  tier, and sign agreement on the delta between two allocations of one kernel.
+- [Corpus](corpus.rs) encodes named kernels, families, extents and
+  buffer data as versioned text fixtures. [collapse_cost](../bin/collapse_cost.rs)
+  captures real glyph workloads and synthetic pressure cases once so
+  comparison builds read identical inputs.
+- [CollapseSession](mod.rs) calibrates a sentinel, resamples every eight
+  kernels and visits a fixed shuffle. It compiles before the timed loop,
+  warms the code and records median, minimum, IQR and drift-corrected
+  median from 15 samples, with calls per sample.
+- [Row](row.rs) keeps measurement, emitted features, tier, shape and
+  build metadata together. [Predictors](predict.rs) score closed-form
+  hypotheses by rank correlation and sign agreement on paired changes.
 
 ## Never
-- No second compile path: every kernel is built by `compile_as_baked`
-  (`optimize_runtime`, then `emit::compile`).
-- No static quantity is a verdict: a `Predictor` is a closed-form
-  `fn(&Row) -> f64`, nothing fitted or captured, scored against the clock.
-- No lane count or tier of its own: `lanes()` is `jit_vector_bytes() / 4`,
-  `tier()` is `isa::detect().name()`.
-- No timestamp, path or host name in a row, and no mixed schemas (`points`
-  panics); two runs of one build differ only in what was measured.
-- No estimate shown as a count: `features_of` panics on a kernel with a fold
-  whose range is not known, so a value-bounded kernel is refused at measurement.
+- `compile_as_baked` runs [runtime optimization](../../../pixelflow-search/src/runtime.rs)
+  then [emission](../../../pixelflow-codegen/src/emit/intent.md). A decline
+  or compile error aborts comparison. No substitution of an unoptimized body.
+- Take tier and vector width from the JIT. `features_of` refuses estimated
+  fold trips for dynamic counts. Keep predictions distinct from timing and
+  compare rows of one schema and matching workload.
 
 ## Contract
-`mod.rs` declares `corpus`, `predict`, `row` and offers `lanes`, `tier`,
-`compile_as_baked`, `CollapseSession` (`open`, `context`, `measure`),
-`features_of`, `run_corpus`, `write_jsonl`, `read_jsonl`, and re-exports `Stat`.
-Consumers: `src/bin/collapse_cost.rs`, `src/bin/corpus_gaps.rs`.
+[Entry points](mod.rs) include `run_corpus`, `CollapseSession::measure`,
+`features_of`, `write_jsonl` and `read_jsonl`. Use `Stat` for the statistic
+and `predict::report` for the comparison. [Corpus gaps](../bin/corpus_gaps.rs)
+uses the same fixture format. Session timing shares [drift normalization](../jit_bench.rs).
 
 ## Enforced by
-- Types: `Predictor::eval` is a `fn` pointer (`predict.rs`); the corrected figure
-  is a `LocalNs` normalized by a `DriftFactor` (`jit_bench.rs`).
-- Tests: `the_visit_order_is_a_permutation_and_does_not_move` (`mod.rs`),
-  `a_written_corpus_reads_back_identical` (`corpus.rs`).
-- The as-if contract: `EmitTraffic` is an instrument the benchmarks read, not a
-  test target (`docs/process/2026-10-13-tests-check-the-as-if-contract.md`).
-- `scripts/check-bin-declarations.sh`, `scripts/check-doc-paths.sh` (rust.yaml).
+- [Corpus round trip](corpus.rs) protects fixture fidelity. [Session tests](mod.rs)
+  check visit permutation and compilation of a synthetic kernel.
+- [EmitTraffic](../../../pixelflow-codegen/src/emit/traffic.rs) distinguishes
+  known and estimated trips. `predict::points` rejects a schema mismatch.
 
 ## Behind
-- 2026-10-15: the corpus replays bound buffers (`B`/`D` lines, `buffer_data`,
-  `dummy_context`); a bound buffer is not a concept (DENOTATION §11). Closes with
-  the discrete-kernel lift (kernels-evaluate-kernels §2).
-- Comments name what is gone: `emit_skip_if_all_false`, an `sse2` tier (`row.rs`).
-- `hoisting_puts_work_in_a_prologue` asserts a hoist happened: a mechanism in a
-  test, which the as-if plan sends to a benchmark.
-- `Trips::of` panics on an extent narrower than one batch, though a compiled
-  kernel fills its remainder (placement-reads-demand, line 547).
-- `features_of` takes `scopes[1]` as the outermost lattice fold, a convention of
-  today's pass order; it moves with the schedule (kernels-evaluate-kernels §3).
+- December 2026. Despite its name, `compile_as_baked` bypasses the
+  [production row compiler](../../../pixelflow-codegen/src/pipeline.rs)
+  and its NEON product choice. [CPU baking](../../../pixelflow-core/src/lattice/backend/cpu.rs)
+  can also choose a staged plan. A fixture time describes the measured
+  collapse body alone.
+- `features_of` sums emitted scope counts times known trips
+  for instructions, memory operations and bytes. It also assumes scope 1
+  is a row and combines deeper scopes. `dyn_of` uses the latter summary
+  with whole SIMD groups, losing inner-fold multiplicities and tails for
+  `dyn_traffic` and `dyn_emitted_ops`. `Trips::of` rejects sub-vector widths.
+- `points` pools passes by ref, tier and kernel and takes the first row's
+  features. Keep extents, build identity and profiles fixed within a group.
 
 ## Decided in
-`docs/archive/plans/2026-09-01-register-allocation-escape-hatches.md`,
-`docs/process/2026-10-13-tests-check-the-as-if-contract.md`,
-`docs/compiler/2026-09-01-schedule-cost-model-denotation.md`.
+[Allocation study](../../../docs/archive/plans/2026-09-01-register-allocation-escape-hatches.md) ·
+[Schedule cost proposal](../../../docs/compiler/2026-09-01-schedule-cost-model-denotation.md) ·
+[Behavioral testing](../../../docs/process/2026-10-13-tests-check-the-as-if-contract.md) ·
+[Module index](../../../docs/MODULES.md)

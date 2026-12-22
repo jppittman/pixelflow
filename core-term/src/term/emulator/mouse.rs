@@ -11,12 +11,14 @@ use crate::term::modes::DecPrivateModes;
 use pixelflow_runtime::input::MouseButton;
 use std::io::Write;
 
-/// The type of mouse event being reported, carrying its associated button.
+/// Terminal mouse report, with a button only where the event has one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MouseEventKind {
     Press(MouseButton),
     Release(MouseButton),
     Motion(Option<MouseButton>),
+    ScrollUp,
+    ScrollDown,
 }
 
 /// Parameters for encoding a mouse event.
@@ -29,8 +31,8 @@ pub struct MouseEncodingParams {
 
 /// Encode a mouse event as terminal escape sequence bytes.
 ///
-/// Returns `None` if no mouse tracking mode is active, or if the current mode
-/// doesn't report this event kind (e.g., X10 mode doesn't report releases).
+/// Returns `None` if tracking is disabled, the mode does not report this kind,
+/// or the event cannot be represented by the terminal protocol.
 ///
 /// Coordinates `col` and `row` are 0-based cell positions.
 pub(crate) fn encode_mouse_event(
@@ -54,7 +56,7 @@ pub(crate) fn encode_mouse_event(
 /// Check whether the active tracking mode should report this event kind.
 fn should_report(modes: &DecPrivateModes, kind: MouseEventKind) -> bool {
     match kind {
-        MouseEventKind::Press(_) => {
+        MouseEventKind::Press(_) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
             modes.mouse_x10_mode
                 || modes.mouse_vt200_mode
                 || modes.mouse_button_event_mode
@@ -75,18 +77,16 @@ fn should_report(modes: &DecPrivateModes, kind: MouseEventKind) -> bool {
 
 /// Map a button to its base code for the xterm protocol.
 ///
-/// Base codes: 0=left, 1=middle, 2=right, 64=scroll_up, 65=scroll_down,
-/// 128..=131=X11 extra buttons 8..=11 (e.g. 8=back, 9=forward).
-/// Returns `None` for `Other(n)` values outside xterm's encodable range `8..=11`.
+/// Returns None for additional buttons the terminal protocol cannot represent.
 fn button_base_code(button: MouseButton) -> Option<u8> {
     match button {
         MouseButton::Left => Some(0),
         MouseButton::Middle => Some(1),
         MouseButton::Right => Some(2),
-        MouseButton::ScrollUp => Some(64),
-        MouseButton::ScrollDown => Some(65),
-        MouseButton::Other(n @ 8..=11) => Some(128 + (n - 8)),
-        MouseButton::Other(_) => None,
+        MouseButton::Back => Some(128),
+        MouseButton::Forward => Some(129),
+        MouseButton::Auxiliary(n @ 0..=1) => Some(130 + n),
+        MouseButton::Auxiliary(_) => None,
     }
 }
 
@@ -101,6 +101,8 @@ fn sgr_button_code(kind: MouseEventKind) -> Option<u8> {
         MouseEventKind::Press(button) | MouseEventKind::Release(button) => button_base_code(button),
         MouseEventKind::Motion(Some(button)) => button_base_code(button).map(|base| base + 32),
         MouseEventKind::Motion(None) => Some(35),
+        MouseEventKind::ScrollUp => Some(64),
+        MouseEventKind::ScrollDown => Some(65),
     }
 }
 
@@ -111,13 +113,11 @@ fn sgr_button_code(kind: MouseEventKind) -> Option<u8> {
 /// hover motion with no button held emits code 35.
 fn legacy_button_code(kind: MouseEventKind) -> Option<u8> {
     match kind {
-        MouseEventKind::Press(button) => button_base_code(button),
         MouseEventKind::Release(button) => {
             button_base_code(button)?;
             Some(3)
         }
-        MouseEventKind::Motion(Some(button)) => button_base_code(button).map(|base| base + 32),
-        MouseEventKind::Motion(None) => Some(35),
+        _ => sgr_button_code(kind),
     }
 }
 
@@ -331,7 +331,7 @@ mod tests {
             MouseEncodingParams {
                 col: 10,
                 row: 5,
-                kind: MouseEventKind::Press(MouseButton::ScrollUp),
+                kind: MouseEventKind::ScrollUp,
             },
         )
         .unwrap();
@@ -346,7 +346,7 @@ mod tests {
             MouseEncodingParams {
                 col: 10,
                 row: 5,
-                kind: MouseEventKind::Press(MouseButton::ScrollDown),
+                kind: MouseEventKind::ScrollDown,
             },
         )
         .unwrap();
@@ -586,51 +586,62 @@ mod tests {
     }
 
     #[test]
-    fn it_should_map_x11_extra_buttons_8_through_11_to_xterm_codes_128_through_131() {
-        let modes = modes_with_sgr();
-        for (x11_button, expected_code) in [(8, 128), (9, 129), (10, 130), (11, 131)] {
-            let result = encode_mouse_event(
-                &modes,
-                MouseEncodingParams {
+    fn it_should_encode_semantic_extra_buttons_in_both_protocols() {
+        let sgr = modes_with_any_event_sgr();
+        let legacy = modes_with_any_event_legacy();
+        for (button, code) in [
+            (MouseButton::Back, 128),
+            (MouseButton::Forward, 129),
+            (MouseButton::Auxiliary(0), 130),
+            (MouseButton::Auxiliary(1), 131),
+        ] {
+            for (kind, expected_code, suffix, legacy_code) in [
+                (MouseEventKind::Press(button), code, 'M', code),
+                (MouseEventKind::Release(button), code, 'm', 3),
+                (
+                    MouseEventKind::Motion(Some(button)),
+                    code + 32,
+                    'M',
+                    code + 32,
+                ),
+            ] {
+                let params = MouseEncodingParams {
                     col: 0,
                     row: 0,
-                    kind: MouseEventKind::Press(MouseButton::Other(x11_button)),
-                },
-            )
-            .unwrap();
-            assert_eq!(result, format!("\x1b[<{expected_code};1;1M").as_bytes());
+                    kind,
+                };
+                assert_eq!(
+                    encode_mouse_event(&sgr, params).unwrap(),
+                    format!("\x1b[<{expected_code};1;1{suffix}").as_bytes()
+                );
+                assert_eq!(
+                    encode_mouse_event(&legacy, params).unwrap(),
+                    vec![0x1b, b'[', b'M', legacy_code + 32, 33, 33]
+                );
+            }
         }
     }
 
     #[test]
-    fn it_should_return_none_for_other_buttons_outside_xterm_range_8_through_11() {
-        let sgr = modes_with_sgr();
-        let legacy = modes_with_vt200();
-        for n in [0, 3, 4, 7, 12, 255] {
+    fn it_should_ignore_auxiliary_buttons_outside_the_terminal_protocol_range() {
+        for n in [2, 3, 255] {
+            let button = MouseButton::Auxiliary(n);
             for kind in [
-                MouseEventKind::Press(MouseButton::Other(n)),
-                MouseEventKind::Release(MouseButton::Other(n)),
+                MouseEventKind::Press(button),
+                MouseEventKind::Release(button),
+                MouseEventKind::Motion(Some(button)),
             ] {
+                let params = MouseEncodingParams {
+                    col: 0,
+                    row: 0,
+                    kind,
+                };
                 assert_eq!(
-                    encode_mouse_event(
-                        &sgr,
-                        MouseEncodingParams {
-                            col: 0,
-                            row: 0,
-                            kind
-                        }
-                    ),
+                    encode_mouse_event(&modes_with_any_event_sgr(), params),
                     None
                 );
                 assert_eq!(
-                    encode_mouse_event(
-                        &legacy,
-                        MouseEncodingParams {
-                            col: 0,
-                            row: 0,
-                            kind
-                        }
-                    ),
+                    encode_mouse_event(&modes_with_any_event_legacy(), params),
                     None
                 );
             }

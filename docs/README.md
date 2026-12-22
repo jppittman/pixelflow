@@ -12,7 +12,8 @@
 Follow a shader through the compiler and runtime in the [PixelFlow master plan](MASTER_PLAN.md). It distinguishes production behavior, local experiments and open research questions. The dated records below describe decisions made at the time. Read the crate guides first for the current API.
 
 - **[`DENOTATION.md`](DENOTATION.md)** — what every object *means*: the type grammar, the laws, what is not a concept. Where any other document disagrees with it, the other document is history.
-- **Each module's `intent.md`**, beside its `mod.rs` (or `Cargo.toml` for a crate) — what that module owns, never does, and is behind on, in its own words (`process/2026-10-15-intent-lives-with-the-module.md`). The ontology (`.claude/skills/ontology/`) says per term what the code treats it as and cites both.
+- Use the [module map](MODULES.md) to find the owner of an API, its invariants and the tests that enforce them. Each [module note](process/2026-10-15-intent-lives-with-the-module.md) links back to its source and related modules.
+- Read the [compiler path audit](COMPILER_PATHS.md) for decisions shared by multiple entry points, competing implementations and opportunities to consolidate them.
 
 ## Live documents, by concept
 
@@ -44,6 +45,7 @@ A live document is one that still decides something. Its status is one of the te
 - [`compiler/2026-09-07-demand-is-a-dag-property.md`](compiler/2026-09-07-demand-is-a-dag-property.md) — `Superseded`. Demand-as-DAG-property plan, superseded by the one-conditional and kernels-evaluate-kernels plans; kept in place because the '8' waist investigation cites its section 9.
 - [`compiler/2026-09-08-extraction-judge-registration.md`](compiler/2026-09-08-extraction-judge-registration.md) — `Registered`. Pre-registration for a learned per-class node scorer as the extraction DP's local objective; no run yet, §9 results empty.
 - [`compiler/2026-10-22-the-front-ends-stages-are-its-modules.md`](compiler/2026-10-22-the-front-ends-stages-are-its-modules.md) — `Plan of record`. The pixelflow-compiler front end as five modules (ast as the vocabulary; parser, sema, lower, emit as stages), each with its contract in `mod.rs`; layout and visibility only, byte-identical expansions; implementing JP's 2026-10-22 ruling that a model that exists is a module with a tight API.
+- [Search decision matrices](compiler/2026-12-22-search-decision-matrices.md) — tune exploration, extraction, call boundaries and schedules, and export scores for replay.
 - [Expression cost as a matrix](compiler/2026-12-22-expression-cost-is-a-matrix.md) — implemented operation and decision matrices, a bounded rank proof and a bind-time scheduling experiment.
 - [`research-problems/2026-10-15-the-egraph.md`](research-problems/2026-10-15-the-egraph.md) — `Draft`. The open research problem: what saturation is for when it never finishes — budget allocation, the Guide's inconclusive results, linear vs bilinear unsettled, fonts a held-out domain only.
 

@@ -109,16 +109,61 @@ impl Frequencies {
     /// Costs that exceed u128 are rejected.
     #[must_use]
     pub fn price(self, counts: &OperationMatrix, hardware: &CostModel) -> u128 {
+        self.contract(row_costs(counts, hardware))
+    }
+
+    fn contract(self, rows: [u128; ROWS.len()]) -> u128 {
         self.0
             .into_iter()
-            .zip(ROWS)
-            .try_fold(0u128, |total, (visits, axes)| {
-                let local = counts.row(axes).iter().try_fold(0u128, |sum, (op, &n)| {
-                    sum.checked_add(n.checked_mul(hardware.cost(op) as u128)?)
-                })?;
-                total.checked_add(local.checked_mul(u128::from(visits))?)
+            .zip(rows)
+            .try_fold(0u128, |total, (visits, units)| {
+                total.checked_add(units.checked_mul(u128::from(visits))?)
             })
             .expect("scheduled arithmetic cost exceeds u128")
+    }
+}
+
+fn row_costs(counts: &OperationMatrix, hardware: &CostModel) -> [u128; ROWS.len()] {
+    ROWS.map(|axes| {
+        counts
+            .row(axes)
+            .iter()
+            .try_fold(0u128, |sum, (op, &n)| {
+                sum.checked_add(n.checked_mul(hardware.cost(op) as u128)?)
+            })
+            .expect("operation row cost exceeds u128")
+    })
+}
+
+/// A tile's live arithmetic and its dot products at the current operation
+/// prices. Different targets can compare traversals without another DAG walk.
+pub struct TileWork {
+    counts: OperationMatrix,
+    units: [u128; ROWS.len()],
+}
+
+impl TileWork {
+    pub(super) fn from_linked(
+        arena: &ExprArena,
+        root: pixelflow_ir::ExprId,
+        hardware: &CostModel,
+    ) -> Self {
+        let summary = pixelflow_ir::operations::OperationSummary::from_linked(arena, root);
+        let counts = summary.matrix(|header| hardware.trips(header));
+        let units = row_costs(&counts, hardware);
+        Self { counts, units }
+    }
+
+    /// Unweighted counts, for inspection or repricing on another target.
+    #[must_use]
+    pub fn counts(&self) -> &OperationMatrix {
+        &self.counts
+    }
+
+    /// Price execution at the supplied visit frequencies.
+    #[must_use]
+    pub fn price(&self, visits: Frequencies) -> u128 {
+        visits.contract(self.units)
     }
 }
 
@@ -137,17 +182,30 @@ pub fn operation_matrix(k: &pixelflow_ir::Kernel, model: &CostModel) -> Operatio
 /// Unrepresentable projected work is an explicit model error.
 #[must_use]
 pub fn tabulation_cost(producer: &pixelflow_ir::Kernel, grid: [u32; 2]) -> u128 {
+    tabulation_cost_with_search(producer, grid, super::SearchModel::production())
+}
+
+/// Price the producer at the same hardware and loop estimates as the consumer.
+///
+/// # Panics
+/// Requires a nonempty domain, closed indices and representable work.
+#[must_use]
+pub fn tabulation_cost_with_search(
+    producer: &pixelflow_ir::Kernel,
+    grid: [u32; 2],
+    model: &super::SearchModel,
+) -> u128 {
     assert!(!grid.contains(&0), "empty tabulation grid");
     let stores = u128::from(grid[0]) * u128::from(grid[1]);
-    let costs = CostModel::latency_prior();
-    let operations = operation_matrix(producer, &costs);
+    let operations = operation_matrix(producer, &model.costs);
     Frequencies::rows(LatticeShape::new(grid))
-        .price(&operations, &costs)
+        .price(&operations, &model.costs)
         .checked_add(stores)
         .expect("tabulation work exceeds u128")
 }
 
-pub(super) fn total(k: &pixelflow_ir::Kernel, shape: LatticeShape, costs: &CostModel) -> u128 {
+#[cfg(test)]
+fn total(k: &pixelflow_ir::Kernel, shape: LatticeShape, costs: &CostModel) -> u128 {
     // Composition can concatenate two layouts with equal operations.
     // Intern once before adding costs, as for the consumer and its reads.
     let mut arena = ExprArena::new();

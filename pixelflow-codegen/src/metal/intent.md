@@ -1,28 +1,45 @@
-# Metal
+# pixelflow-codegen/src/metal
 
-**Is.** The macOS device backend for compiled scalar and packed grids.
+**Is.** The macOS device backend that compiles a lattice to Metal and owns the resources needed to evaluate it.
+
+[Module map](../../../docs/MODULES.md) · [Codegen](../intent.md)
+· [Metal programs](mod.rs) · [Metal lattice client](../../../pixelflow-core/src/lattice/backend/metal.rs)
 
 ## Owns
-- Metal syntax, grid and tile coordinates, resource binding, output stores,
-  command submission and GPU execution timing. The shared selector in
-  [shader.rs](../shader.rs) emits the sample body for Metal and WGSL.
-- The native bridge in `device.m` and its Rust lifetime wrappers.
+- The Metal dialect of [shared shader selection](../shader.rs), grid coordinates, plane and texture
+  stores, table bindings and dispatch. The [Objective-C bridge](device.m) manages the device,
+  buffers, command completion and GPU execution timing behind the Rust handles.
+- `PixelCost` prices the frame and candidate tiles from [search](../../../pixelflow-search/src/runtime/tiles.rs).
+  `TilePlan::work` supplies the live operation inventory. The target prices the visits
+  for its schedule before the [traversal comparison](../../../pixelflow-search/src/runtime/tiles/traversal.rs).
+  A vertical run requires a Y partition with tile height divisible by four. The selected grid assigns
+  one sample or a run of four to each thread. `Program<u32>::tile` reports the chosen partition.
 
 ## Never
-- Choose terminal geometry, frame cadence or application presentation policy.
+- [Lattice evaluation](../../../pixelflow-core/src/lattice/backend/intent.md) decides what planes are needed.
+  The caller chooses presentation and cadence. Device code cannot reinterpret a mask as a real result.
+- Keep Metal handles local to this backend. [WebGPU](../webgpu/intent.md) shares the sample computation
+  and supplies its own resource model.
 
 ## Contract
-- A grid thread computes one sample. The program owns its resources through
-  completion. A surface uses the declared extent, pitch and BGRA byte order.
-- A completed plane owns its detached output. A staged program can accept it
-  as an immutable input only at its declared extent and on the same device.
-- Report device, compilation and execution failures to the caller.
+- `Program::compile` evaluates real values at lattice indices. `pixels` emits packed words at pixel centers.
+  `bgra` targets a `Surface` backed by an IOSurface. `render` waits for the completed surface.
+  `collapse` borrows a plane result and `profile` also reports timing.
+- Each program validates a nonempty grid with 32-bit indices and up to 29 input tables.
+  Output and uniforms occupy slots 0 and 1. `set` looks up the uniform identity before rebinding.
+- `into_plane` detaches an immutable output. `Staged::collapse` accepts completed planes by declaration,
+  with matching extent and device. A bad binding, compile, allocation or dispatch reports an error.
 
 ## Enforced by
-- CPU versus Metal comparisons for packed colours and Foldlight frames.
+- [Device tests](../../tests/metal.rs) compare rebinding against CPU values, exercise partitions,
+  and check mask and open-argument refusals. [Shared guard tests](../guard_tests.rs) exercise source generation.
+- [Foldlight measurements](../../../docs/results/2026-12-15-foldlight-metal.md) record device behavior
+  for a specific workload. The `schedule-experiment` feature exposes frame-only comparison.
 
 ## Behind
-- Hardware comparisons require a Mac with a Metal device.
+- Device comparisons require macOS with a Metal device. The run model estimates arithmetic from
+  a latency prior. It does not measure occupancy or register pressure for a particular dispatch.
 
 ## Decided in
-- `docs/MASTER_PLAN.md` and `docs/DENOTATION.md` section 7.
+[Shared search and target decisions](../../../docs/MASTER_PLAN.md#shared-search-and-target-decisions)
+· [Scheduling by variance](../../../docs/DENOTATION.md#7-variance-is-factorization-the-schedule-is-a-factorization-of-the-domain)

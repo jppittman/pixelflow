@@ -1,59 +1,49 @@
 # pixelflow-search/src/math
 
-**Is.** The rule set `R` of the optimizer: each rule an equality of meaning
-between two terms, so a rewrite never changes what a kernel denotes on the
-domain of the ops it touches (DENOTATION §8, law 1).
+**Is.** The [optimizer's](../../intent.md) collection of rewrites that preserve meaning on each operation's supported domain.
+
+[Module map](../../../docs/MODULES.md) · [Rule assembly](mod.rs)
+· [E-graph](../egraph/intent.md) · [Rule templates](../nnue/intent.md)
 
 ## Owns
-- Which rewrites exist and their order: `all_rules()` is 62 rules in
-  declaration order (59 math, 2 fusion, 1 derivative); `Fingerprint` names it.
-- `ConstantFold`, the one rule that evaluates, so the place the platform-
-  divergence rows of CLAUDE.md are declined (`OpKind::fold_is_platform_specific`).
-- Rules derived from structure (`InversePair`, `Parity`, `FunctionInverse`,
-  `AngleAddition`), fusion, and the research sets `inflate` and `round2_rules`.
+- `all_math_rules` assembles [algebra](algebra.rs), [parity](parity.rs), [trigonometry](trig.rs),
+  [exponentials](exp.rs) and [powers](power.rs). `all_rules` appends [fusion](fusion.rs)
+  and the [chain rule](../egraph/derivative.rs). Their order is part of the [rule fingerprint](../egraph/rules.rs).
+- `ConstantFold` implements literal evaluation. Both a saturation rewrite and specialization of known
+  inputs use the same evaluation checks. A proven literal mask can discard an unreachable branch
+  even if the surviving expression still has open arguments.
+
+- [Separation](separation.rs) builds a fresh, journaled proof with a positive arithmetic allowlist. It derives
+  unrestricted mixed partials before restricting the slices. The [rank tests](../../../pixelflow-pipeline/tests/separation.rs)
+  construct the expected expression only after discovery. This is an analytic experiment outside the normal rule set.
+- [Frontier](../runtime/tiles/frontier.rs) shares the literal semantics of `ConstantFold` when specializing a fixed argument.
 
 ## Never
-- No rule's right side denotes what its left does not, on the domain of the
-  ops involved. No guard makes a rule safer than its ops; a side condition
-  matches a literal, never tests IEEE behavior.
-- `ConstantFold` never folds when `fold_is_platform_specific(args)`, never
-  bakes a non-finite arithmetic result, and folds a comparison to a mask.
-- No rule in `all_rules()` but `ConstantFold` has a comparison, `If` or
-  bitwise op as its root: a mask is a pattern, not a number.
-- No code names a register, lane, width or ISA tier.
-- Nothing reaches `inflate` or `round2_rules` from `all_rules` or production.
+- An operation's latency or a training score cannot establish an equation.
+  [Extraction](../egraph/extract.rs) chooses among alternatives only after their admission.
+- Respect the [IR operation classification](../../../pixelflow-ir/src/kind.rs) for platform-specific folds.
+  Ties, signed zero, NaN-sensitive extrema and reciprocal estimates need individual treatment.
+  A comparison produces a mask. An arbitrary real bit pattern cannot select an arm as a mask.
+- [Inflation](inflate.rs) and [experimental rewrites](round2_rules.rs) stay outside `all_rules`.
 
 ## Contract
-`mod.rs`: `all_rules`, `all_math_rules`, and a module per family (`algebra`,
-`parity`, `trig`, `exp`, `power`, `fusion`) each with a `*_rules()` collection;
-`inflate` and `round2_rules::experimental_rules` (33) serve research bins. A
-rule implements `Rewrite`. `derivative_rules` and `fold_rules` live in `egraph/`.
+- A [Rewrite](../egraph/rewrite.rs) declares its possible root shapes and proposes actions on matches.
+  The [saturation engine](../egraph/graph.rs) checks and commits unions.
+- The ordered base collection has 59 math rules, two fusion rules and one derivative rule.
+  `RuleSet::runtime` adds [finite-fold rewrites](../egraph/fold_rules.rs) separately.
+  A model using the base vocabulary must verify its rule identities before scoring.
 
 ## Enforced by
-- `Rewrite::root_shapes` is required; `pixelflow-search/tests/root_shapes.rs`
-  fails a rule that answers `Some` outside its claim.
-- `algebra.rs` `platform_specific_fold_tests` (ties, signed zero, NaN
-  `Min`/`Max`, reciprocal estimates declined; `MulAdd` and masks fold), over
-  the classification `pixelflow-codegen/tests/transcendental_jit.rs` pins.
-- `pixelflow-search/tests/fold_exactness.rs`: a fold and an algebraic rule that
-  disagree never put two constants in one class.
-- `pict_rewrite_tests.rs`: pairwise sweep of `all_rules()`, optimized against
-  original at finite points, exact transcendentals as the oracle.
-- `mod.rs` `all_rules_count`; `round2_rules.rs` `experimental_rules_not_in_all_rules`;
-  desloppify `mask-is-not-a-number`, `hardware-instruction-first`, `simd-is-codegens`.
+- [Root-shape coverage](../../tests/root_shapes.rs), [rule order](../egraph/rule_order.rs) and
+  [constant agreement](../../tests/fold_exactness.rs) check admission, ordering and conflicting facts.
+- [Folder cases](algebra.rs) cover exceptional inputs and masks. [Pairwise tests](pict_rewrite_tests.rs)
+  compare optimized expressions with the originals at finite sample points under several cost models.
 
 ## Behind
-- Law 1 has one test for 62 rules (2026-10-15): the sweep above. `trig`,
-  `power`, `exp`, `parity` and `fusion` have none, and `Rewrite` carries no
-  domain, so it is prose (`exp_rules`: "Inf/NaN inputs are UB"). No Linear issue
-  item tracks it; the as-if plan (2026-10-13) says what the test is.
-- Docs cite what is gone: `eval_scalar` (deleted) in `round2_rules.rs` and
-  `pict_rewrite_tests.rs`, a `round2_oracle_check` and `math::oracle`. The 33
-  experimental rules have no semantic test.
-- Research code ships in the production crate: `inflate.rs` and
-  `round2_rules.rs` (~100 KB) are `pub`, used by `phase3_round2_*` bins; their
-  grids pin `all_rules`, so fold rules live in `egraph/fold_rules.rs`.
+- The finite-point sweep samples agreement. It cannot establish domain conditions for every rewrite,
+  particularly near non-finite values. `Rewrite` exposes root shapes but has no general domain proof.
 
 ## Decided in
-`docs/DENOTATION.md` §8, `docs/archive/plans/2026-09-02-optimizer-api.md` (L1),
-`docs/language/2026-09-24-one-pipeline.md` §1.1.
+[As-if contract](../../../docs/DENOTATION.md#8-the-optimizer-and-the-as-if-contract)
+· [Rewrite law](../../../docs/archive/plans/2026-09-02-optimizer-api.md)
+· [Mask semantics](../../../docs/DENOTATION.md#4-mask-and-the-conditional)

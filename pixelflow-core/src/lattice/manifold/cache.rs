@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use pixelflow_search::runtime::tiles::resident_step;
 
 mod resident;
-use pixelflow_search::runtime::tiles::cache_cost::CacheModel;
+use pixelflow_search::egraph::decision::SearchModel;
 
 const SIDE: usize = 16;
 
@@ -203,7 +203,7 @@ impl PlaneCache {
     pub(crate) fn planned(
         recipes: &[(DiscreteParam, Kernel, [u32; 2])],
         bounded: bool,
-        reuse: Option<&CacheModel>,
+        reuse: Option<&SearchModel>,
     ) -> Self {
         let source = if bounded {
             Source::Bounded
@@ -220,7 +220,7 @@ impl PlaneCache {
     fn build(
         recipes: &[(DiscreteParam, Kernel, [u32; 2])],
         source: Source,
-        reuse: Option<&CacheModel>,
+        reuse: Option<&SearchModel>,
     ) -> Self {
         Self(
             recipes
@@ -238,7 +238,7 @@ impl PlaneCache {
                     Binding {
                         param: *p,
                         plane: match reuse {
-                            Some(model) => resident::obtain(k, *g, source, *model),
+                            Some(model) => resident::obtain(k, *g, source, model),
                             None => Arc::new(Plane::new(k, *g, source)),
                         },
                     }
@@ -569,9 +569,16 @@ mod tests {
             input.capture(input.nearest(), Arc::from(pixels))
         };
         let make = |slot, word, model| {
-            PlaneCache::planned(&[(slot, body(word), grid)], false, Some(&model))
+            PlaneCache::planned(
+                &[(slot, body(word), grid)],
+                false,
+                Some(&SearchModel {
+                    calls: model,
+                    ..SearchModel::default()
+                }),
+            )
         };
-        let base = CacheModel::default();
+        let base = SearchModel::production().calls;
         let original = make(first, 0, base);
         let shared = make(next, 0, base);
         let same = |cache: &PlaneCache| Arc::ptr_eq(&original.0[0].plane, &cache.0[0].plane);
@@ -596,7 +603,7 @@ mod tests {
         let p = DiscreteParam::new(grid);
         let make = |default: f32, source| {
             let expr = Kernel::x().add(&crate::Uniform::new(default).kernel());
-            PlaneCache::build(&[(p, expr, grid)], source, Some(&CacheModel::default()))
+            PlaneCache::build(&[(p, expr, grid)], source, Some(SearchModel::production()))
         };
         let prior = {
             let a = make(0., Source::Rows);

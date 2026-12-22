@@ -35,7 +35,7 @@ function fixture(usesTab=false) {
     return {fire,calls};
 }
 
-test("mouse coordinates use the canvas extent and preserve DOM button numbers",()=>{
+test("mouse coordinates use the canvas extent at the internal browser ABI",()=>{
     const {fire,calls}=fixture();
     fire("pointerdown",{button:2});
     fire("pointermove",{clientX:199});
@@ -46,6 +46,19 @@ test("mouse coordinates use the canvas extent and preserve DOM button numbers",(
         ["mouse_move",358,513,0],
         ["mouse_button",false,2,358,513,0],
     ]);
+});
+
+test("extra mouse buttons preserve identity across release and cancellation at the ABI",()=>{
+    for (const button of [3,4,5,6,255]) {
+        const {fire,calls}=fixture();
+        fire("pointerdown",{button});
+        fire("pointerup",{button});
+        fire("pointerdown",{button});
+        fire("pointercancel",{button:-1});
+        fire("lostpointercapture",{button:-1});
+        const pair=[true,false].map(down=>["mouse_button",down,button,322,513,0]);
+        assert.deepEqual(calls,[...pair,...pair]);
+    }
 });
 
 test("one touch activates once and cancellation releases capture",()=>{

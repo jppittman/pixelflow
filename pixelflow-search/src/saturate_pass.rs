@@ -10,7 +10,7 @@ use pixelflow_ir::LatticeShape;
 use pixelflow_ir::arena::{ExprArena, ExprId};
 use pixelflow_ir::optimize::{Optimize, Rewritten};
 
-use crate::egraph::{Optimizer, RuleSet, Vocabulary, insert};
+use crate::egraph::{Optimizer, Vocabulary, decision::SearchModel, insert};
 #[cfg(feature = "saturation-telemetry")]
 use crate::tier::Tier;
 
@@ -30,6 +30,14 @@ pub struct Saturate {
 }
 
 impl Saturate {
+    /// Replace the exploration and extraction rows without changing
+    /// the vocabulary or the domain selected by the tier.
+    #[must_use]
+    pub fn with_search(mut self, model: &SearchModel) -> Self {
+        self.optimizer = self.optimizer.model(model);
+        self
+    }
+
     /// The runtime tier's configuration: production policy priced against the
     /// lattice this kernel is compiled for — the extents are known, so
     /// extraction minimizes the instruction count of the whole program rather
@@ -37,9 +45,7 @@ impl Saturate {
     #[must_use]
     pub fn runtime(shape: LatticeShape) -> Self {
         Self {
-            optimizer: Optimizer::production()
-                .rules(RuleSet::runtime())
-                .for_lattice(shape),
+            optimizer: crate::runtime::runtime_optimizer(shape),
             vocab: Vocabulary::Runtime,
             #[cfg(feature = "saturation-telemetry")]
             tier: Tier::Runtime,

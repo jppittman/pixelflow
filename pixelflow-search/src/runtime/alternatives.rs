@@ -1,11 +1,16 @@
-//! Seed equalities once, before saturation. No tile, ISA, or price belongs
-//! to discovery. The same frozen problem serves every extraction context.
+//! Seed equalities once under the exploration policy. The same frozen
+//! problem serves all extraction prices, tiles and targets.
 use super::Job;
+use crate::egraph::decision::{Exploration, Trace, chain};
 use crate::egraph::{Declined, EClassId, EGraph, ENode, insert::with_expansions};
 use pixelflow_ir::OpKind;
 use std::collections::BTreeSet;
 
-pub(super) fn seed(job: &Job<'_>, graph: &mut EGraph) -> Result<EClassId, Declined> {
+pub(super) fn seed(
+    job: &Job<'_>,
+    graph: &mut EGraph,
+    policy: (&Exploration, &Trace),
+) -> Result<EClassId, Declined> {
     for (&key, &(_, variance)) in job.leaves {
         graph.admit_unit(key, variance);
     }
@@ -15,7 +20,7 @@ pub(super) fn seed(job: &Job<'_>, graph: &mut EGraph) -> Result<EClassId, Declin
     let heads = chain_heads(graph, root);
     let mut changed = !job.alternatives.is_empty();
     for head in heads {
-        if let Some(other) = factor_demand(graph, head) {
+        if let Some(other) = factor_demand(graph, head, policy) {
             graph.union(head, other);
             changed = true;
         }
@@ -101,7 +106,11 @@ fn reachable(graph: &EGraph, roots: impl IntoIterator<Item = EClassId>) -> BTree
     seen
 }
 
-fn eligible(graph: &EGraph, arms: &[(EClassId, EClassId)], fallback: EClassId) -> bool {
+fn opportunity(
+    graph: &EGraph,
+    arms: &[(EClassId, EClassId)],
+    fallback: EClassId,
+) -> Option<chain::Inputs> {
     let later = &arms[1..];
     let mut outside = reachable(graph, later.iter().map(|&(mask, _)| mask));
     // A union speculates later masks. An opaque call could hide a loop.
@@ -116,25 +125,39 @@ fn eligible(graph: &EGraph, arms: &[(EClassId, EClassId)], fallback: EClassId) -
                     || matches!(node.op(), Some(OpKind::RawGather | OpKind::Dwrt))
             })
         {
-            return false;
+            return None;
         }
     }
+    let later_masks = outside.len() as u128;
     let (mask, first) = arms[0];
     outside.extend(reachable(graph, [mask, fallback]));
     let left = reachable(graph, [first]);
     let right = reachable(graph, later.iter().map(|&(_, hit)| hit));
-    left.intersection(&right).any(|&id| {
-        !outside.contains(&id)
-            && graph
-                .nodes(id)
-                .any(|n| n.op().is_some() || matches!(n, ENode::Reduce { .. }))
+    let shared = left
+        .intersection(&right)
+        .filter(|&&id| {
+            !outside.contains(&id)
+                && graph
+                    .nodes(id)
+                    .any(|n| n.op().is_some() || matches!(n, ENode::Reduce { .. }))
+        })
+        .count();
+    Some(chain::Inputs {
+        fixed: 1,
+        arms: arms.len() as u128,
+        later_masks,
+        shared: shared as u128,
     })
 }
 
 /// A ? p : (B ? q : r) = (A | B) ? (A ? p : q) : r.
 /// Offer just the maximal chain once. Reapplying the equality to its
 /// own output produces redundant unions of masks. Keep growth bounded.
-fn factor_demand(graph: &mut EGraph, root: EClassId) -> Option<EClassId> {
+fn factor_demand(
+    graph: &mut EGraph,
+    root: EClassId,
+    (exploration, trace): (&Exploration, &Trace),
+) -> Option<EClassId> {
     let mut arms = Vec::new();
     let mut fallback = root;
     while let Some([mask, hit, miss]) = conditional(graph, fallback) {
@@ -144,7 +167,11 @@ fn factor_demand(graph: &mut EGraph, root: EClassId) -> Option<EClassId> {
         arms.push((mask, hit));
         fallback = miss;
     }
-    if arms.len() < 2 || !eligible(graph, &arms, fallback) {
+    if arms.len() < 2 {
+        return None;
+    }
+    let inputs = opportunity(graph, &arms, fallback)?;
+    if !exploration.offer_guard(root, inputs, trace) {
         return None;
     }
     let (mut guard, mut body) = arms.pop().expect("at least two arms");
@@ -231,7 +258,7 @@ mod tests {
         let term = field.term();
         let mut graph = EGraph::new();
         let root = insert(term, &mut graph, Vocabulary::Runtime).unwrap();
-        factor_demand(&mut graph, root).is_some()
+        factor_demand(&mut graph, root, (&Exploration::DEFAULT, &Trace::OFF)).is_some()
     }
 
     #[test]
@@ -274,6 +301,62 @@ mod tests {
         ] {
             assert!(!offered(&field));
         }
+    }
+
+    #[test]
+    fn offering_a_combined_guard_is_priced_before_caching_and_after_safety() {
+        use crate::egraph::decision::{SearchModel, Site};
+        use std::sync::{Arc, Mutex};
+        let x = Kernel::x();
+        let shared = x.sin().cos();
+        let a = x.lt(&Kernel::constant(37.125));
+        let b = x.lt(&Kernel::constant(52.75));
+        let field = a.select(shared.neg(), b.select(shared.abs(), 0.));
+        let term = field.term();
+        let job = Job {
+            term,
+            leaves: &BTreeMap::new(),
+            alternatives: &[],
+        };
+        let build = |model: &SearchModel| {
+            let mut opt = runtime_optimizer(LatticeShape::POINT).model(model);
+            saturated_for(&job, &term.canonical(), &mut opt)
+                .unwrap()
+                .saturated
+        };
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let mut model = SearchModel::default().observe(move |obs| {
+            if matches!(obs.site, Site::FactorGuard(_) | Site::KeepChain(_)) {
+                assert_eq!(obs.columns, chain::COLUMNS);
+                assert_eq!(obs.inputs[1], 2);
+                assert_eq!(obs.inputs[3], 2);
+                log.lock().unwrap().push(obs.score);
+            }
+        });
+        model.exploration.keep_chain.shared = 5;
+        let offered = build(&model);
+        model.extraction_mut().guard.extra = 35;
+        assert!(Arc::ptr_eq(&offered, &build(&model)));
+        model.exploration.factor_guard.arms = 5;
+        let tied = build(&model);
+        assert!(!Arc::ptr_eq(&offered, &tied));
+        let classes = |sat: &super::super::Saturated| sat.frozen.problem().egraph().num_classes();
+        assert!(classes(&offered) > classes(&tied));
+        assert_eq!(*seen.lock().unwrap(), [0, 10, 10, 10]);
+
+        // Speculating a reduction inside a late mask remains forbidden.
+        let mask = Kernel::sum_over(5, |i| x.add(i)).lt(&Kernel::constant(30.));
+        let unsafe_chain = a.select(shared.neg(), mask.select(shared.abs(), 0.));
+        let mut graph = EGraph::new();
+        let root = insert(unsafe_chain.term(), &mut graph, Vocabulary::Runtime).unwrap();
+        model.exploration.keep_chain.fixed = u32::MAX;
+        assert!(factor_demand(&mut graph, root, (&model.exploration, model.trace())).is_none());
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            4,
+            "unsafe alternative was priced"
+        );
     }
 
     #[test]
