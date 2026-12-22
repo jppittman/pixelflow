@@ -1569,8 +1569,12 @@ impl Kernel {
     /// every merge).
     #[must_use]
     pub fn with_buffer_data(&self, id: BufferIdentity, data: Arc<[f32]>) -> Self {
+        self.with_bindings(&BTreeMap::from([(id, data)]))
+    }
+
+    fn with_bindings(&self, bindings: &BTreeMap<BufferIdentity, Arc<[f32]>>) -> Self {
         let mut buffers = self.inner.buffers.clone();
-        merge_buffer_data(&mut buffers, &BTreeMap::from([(id, data)]));
+        merge_buffer_data(&mut buffers, bindings);
         let data = &*self.inner;
         let (term, layout) = match &data.built {
             Built::Piece => (Built::Piece, Memo::built(self.layout().clone())),
@@ -1594,6 +1598,39 @@ impl Kernel {
                 env: data.env.clone(),
                 buffers,
             }),
+        }
+    }
+
+    /// Transfer a source's captured values to a transformed term, retaining
+    /// only declarations the new expression actually reaches.
+    ///
+    /// # Panics
+    /// As for [`Self::with_buffer_data`], conflicting values of a binding
+    /// identity are an error.
+    #[cfg(feature = "std")]
+    #[must_use]
+    pub fn with_reachable_buffers_from(self, source: &Self) -> Self {
+        if source.inner.buffers.is_empty() || Arc::ptr_eq(&self.inner, &source.inner) {
+            return self;
+        }
+        // The layout of a finished kernel can be large. Transfer all live
+        // bindings in one operation so it is copied at most once.
+        let linked = self.linked();
+        let bindings: BTreeMap<_, _> = linked
+            .buffers()
+            .iter()
+            .filter_map(|b| {
+                source
+                    .inner
+                    .buffers
+                    .get(&b.id)
+                    .map(|data| (b.id, Arc::clone(data)))
+            })
+            .collect();
+        if bindings.is_empty() {
+            self
+        } else {
+            self.with_bindings(&bindings)
         }
     }
 
@@ -1975,6 +2012,52 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].0, id);
         assert!(Arc::ptr_eq(found[0].1, &data));
+    }
+
+    #[cfg(feature = "std")]
+    fn read_buffer(id: BufferIdentity) -> Kernel {
+        let mut a = ExprArena::new();
+        let buf = a.declare_buffer(crate::arena::BufferDecl {
+            id,
+            width: 1,
+            height: 1,
+        });
+        let z = a.push_const(0.);
+        let read = a.push_gather(buf, z, z);
+        Kernel::from_parts(a, read)
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn a_bulk_transfer_keeps_only_used_captures_and_preserves_unbound_inputs() {
+        let [x, y, unused, input] = core::array::from_fn(|_| BufferIdentity::mint());
+        let a: Arc<[f32]> = Arc::from([1.]);
+        let b: Arc<[f32]> = Arc::from([2.]);
+        let source = Kernel::x()
+            .with_buffer_data(x, Arc::clone(&a))
+            .with_buffer_data(unused, Arc::from([7.]))
+            .with_buffer_data(y, Arc::clone(&b));
+        let field = read_buffer(x)
+            .by_ref()
+            .add(&read_buffer(y))
+            .add(&read_buffer(input));
+        let result = field.clone().with_reachable_buffers_from(&source);
+        assert!(field.buffer_data().next().is_none());
+        assert_eq!(result.buffer_data().count(), 2);
+        assert!(Arc::ptr_eq(&result.inner.buffers[&x], &a));
+        assert!(Arc::ptr_eq(&result.inner.buffers[&y], &b));
+        assert!(result.linked().buffers().iter().any(|d| d.id == input));
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    #[should_panic(expected = "names two different tabulations")]
+    fn bulk_transfer_refuses_a_second_snapshot_of_the_same_input() {
+        let x = BufferIdentity::mint();
+        let source = Kernel::x().with_buffer_data(x, Arc::from([1.]));
+        let _refused = read_buffer(x)
+            .with_buffer_data(x, Arc::from([1.]))
+            .with_reachable_buffers_from(&source);
     }
 
     /// Every combinator that splices a second kernel in — `combine`
