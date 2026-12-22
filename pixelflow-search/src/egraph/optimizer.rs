@@ -13,7 +13,7 @@
 //! is a field on it that defaults to what production does today: the rule set
 //! and its [`Fingerprint`], the [`Budget`], the cost
 //! model, an optional `Reranker`, and an optional
-//! [`Observer`].
+//! `Observer` when the `provenance-journal` feature is enabled.
 //!
 //! # Why an optional lever is safe without a correctness review
 //!
@@ -683,7 +683,7 @@ impl Optimizer {
     /// into it and hand it to [`Optimizer::run`].
     ///
     /// The graph keeps a mutation journal exactly when an
-    /// [`Observer`] is attached: the journal is chosen here, when the graph
+    /// `Observer` is attached: the journal is chosen here, when the graph
     /// is built, because a log cannot be turned on halfway through a run
     /// without misattributing what happened before it. Production attaches
     /// none, so a production graph records nothing.
@@ -959,7 +959,7 @@ impl Optimizer {
 impl Optimizer {
     /// The one place this type decides *how* saturation runs: the unguided
     /// sweep, or the guided ordering when a
-    /// [`SaturationGuide`](crate::nnue::guide::SaturationGuide) is set.
+    /// [`SaturationGuide`] is set.
     ///
     /// Both arms are held to the same [`Limits`] and report the same
     /// [`SaturationStats`], and neither can report

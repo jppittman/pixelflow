@@ -429,9 +429,12 @@ impl OpEmbeddings {
 /// Whatever consumes an edge stream learns how to USE the rotation; the
 /// encoding itself is a deterministic function of depth.
 ///
-/// Each depth level gets a K-dimensional vector where:
-///   PE[d][2i]   = sin(d / 10000^(2i/K))
-///   PE[d][2i+1] = cos(d / 10000^(2i/K))
+/// Each depth gets a K-dimensional vector with alternating components.
+///
+/// ```text
+/// PE[d][2i]   = sin(d / 10000^(2i/K))
+/// PE[d][2i+1] = cos(d / 10000^(2i/K))
+/// ```
 ///
 /// Used via Hadamard product: `E[op] ⊙ PE[depth]`
 /// This binds depth to operation without destroying magnitude —

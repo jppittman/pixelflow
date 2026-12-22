@@ -1187,11 +1187,11 @@ impl Saturation {
 
     /// Apply a rewrite action on behalf of `rule_idx`, threading through
     /// per-application growth telemetry when it is compiled in and switched
-    /// on ([`Self::enable_growth_telemetry`]). Behaviorally identical to a
+    /// on (`enable_growth_telemetry`). Behaviorally identical to a
     /// bare `self.graph.apply_action(class_id, action)` call in every other
     /// case — with `saturation-telemetry` off this compiles to exactly that
     /// call, and with it on but unused the only added cost is one
-    /// `Option::is_some()` check. See [`crate::egraph::growth`]'s module doc.
+    /// `Option::is_some()` check. See `crate::egraph::growth`'s module doc.
     #[cfg_attr(not(feature = "saturation-telemetry"), allow(unused_variables))]
     fn apply_measured(
         &mut self,
