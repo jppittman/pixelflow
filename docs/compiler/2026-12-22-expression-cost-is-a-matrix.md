@@ -127,6 +127,74 @@ weights can replay the comparison. For target-specific effects such as
 spills, use estimates available at the relevant phase or rerank after
 lowering. Keep non-additive interactions out of the additive extractor.
 
+## The cost of a kernel is itself a kernel
+
+For each legal schedule s of K, keep its predicted cost as a scalar
+function of the inputs available before execution. Let d be the lattice
+extents, θ the relevant uniform values and w the target weights.
+
+```text
+C[K,s](d, θ, w) = v[s](d, θ)ᵀ M[K,s] w
+choose(d, θ, w) = C[K,strip](d, θ, w) < C[K,direct](d, θ, w)
+```
+
+Here M includes the work introduced by the schedule. Bounds and extents
+can stay symbolic in v. Once a target and a pair of schedules are fixed,
+cancel shared terms and compile the remaining predicate. Apply the same
+variance rule to the decision as to the work. A decision fixed by the
+target and extent can be made at compilation. A decision that also reads
+a changing uniform belongs at binding time. Invoke only the selected
+entry. An eager blend of both outputs would pay for both schedules.
+
+### A loop count can change the winner
+
+[Value bounds](../language/2026-10-20-a-bound-is-a-value.md) already let a
+uniform N bound a fold. The [cost model](../../pixelflow-search/src/egraph/cost.rs)
+uses a default estimate of 32 trips when the range is unknown. A uniform
+is invariant during a traversal, yet its value can change the number of
+visits to every operation inside the fold.
+
+Consider a dense, row-major traversal with positive W and H and a valid
+uniform count N. Suppose the output combines Y with a sum over
+`i ∈ [0,N)` of `f(X,i)`. The sum depends on X alone once i is bound.
+A direct traversal repeats the sum on every row. An alternative fills
+one X strip and reuses it. Let p be the predicted cost of one fold step,
+b the fixed cost per sum, t the store cost per column, r the read cost
+per pixel and a the fixed setup cost of the strip. Cancel the common
+output combine.
+
+```text
+direct = W H (b + N p)
+strip  = a + W (b + N p + t) + W H r
+
+use_strip = W (H − 1) (b + N p) > a + W t + W H r
+```
+
+With W, H and prices fixed, the compiler can emit `A N + B > D` for
+precomputed coefficients A, B and D. This needs no division, handles
+H = 1, and keeps the direct schedule on ties. For example, with W = 8,
+H = 3, p = 2, b = 1, t = 1, r = 3 and a = 0, the predicate reduces to
+`32 N + 16 > 80`. The costs tie at N = 2 and the strip wins at N = 3.
+These are illustrative prices. A learned model can change the threshold
+without changing the proof that both schedules compute the same sum.
+
+Compile both entries only when their expected benefit warrants the
+extra code and compilation time. Check the input and storage contracts
+before dispatch. Preserve the fold's behavior on invalid bounds and
+use checked arithmetic for cost comparisons. Report an unrepresentable
+score explicitly. For a bound that depends on an outer fold index,
+sum the inner visit counts over that index. A product of independent
+extents would overcount a triangular loop.
+
+### Test the compiled decision
+
+Compile both entries and the predicate once for one extent. Bind the
+same program at N = 0, 2 and 3 with the example prices. Verify the
+chosen entry against the two unreduced costs, record that the unchosen
+producer never runs, and check that rebinding causes no saturation or
+code generation. Compare the reconstructed expressions independently
+of timing. Measure the dispatch overhead alongside each alternative.
+
 ## What can be learned
 
 For a fixed schedule with feature row a, the prediction is `a w` and its
