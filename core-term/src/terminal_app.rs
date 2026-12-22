@@ -881,13 +881,9 @@ impl Actor<TerminalData, EngineEventControl, EngineEventManagement> for Terminal
                     } else {
                         crate::term::MouseEventKind::ScrollDown
                     };
-                    if let Some(bytes) =
-                        self.emulator
-                            .encode_mouse_event(crate::term::MouseEncodingParams {
-                                col,
-                                row,
-                                kind,
-                            })
+                    if let Some(bytes) = self
+                        .emulator
+                        .encode_mouse_event(crate::term::MouseEncodingParams { col, row, kind })
                     {
                         self.write_pty(bytes);
                     }

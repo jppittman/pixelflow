@@ -636,8 +636,14 @@ mod tests {
                     row: 0,
                     kind,
                 };
-                assert_eq!(encode_mouse_event(&modes_with_any_event_sgr(), params), None);
-                assert_eq!(encode_mouse_event(&modes_with_any_event_legacy(), params), None);
+                assert_eq!(
+                    encode_mouse_event(&modes_with_any_event_sgr(), params),
+                    None
+                );
+                assert_eq!(
+                    encode_mouse_event(&modes_with_any_event_legacy(), params),
+                    None
+                );
             }
         }
     }
