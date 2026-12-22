@@ -82,7 +82,6 @@ pub use kernel_fn::KernelFn;
 
 /// Lattice: representable functor for kernel evaluation.
 pub mod lattice;
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64", target_os = "wasi"))]
 pub mod raster;
 
 // ============================================================================
@@ -117,4 +116,10 @@ pub use lattice::{Cpu, DiscreteManifold, Lattice};
 #[doc(hidden)]
 pub mod __macro {
     pub use pixelflow_ir as ir;
+
+    /// The `f32` an argument holds, whichever type of number it is.
+    #[inline]
+    pub fn number(value: impl Into<f32>) -> f32 {
+        value.into()
+    }
 }

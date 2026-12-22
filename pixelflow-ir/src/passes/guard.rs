@@ -47,7 +47,7 @@ use crate::kind::OpKind;
 /// node of the arena is such a fold) moves it back untouched, with no clone and
 /// no rebuild to re-order its nodes.
 pub(crate) fn guard_value_bounds_owned(mut arena: ExprArena, root: ExprId) -> (ExprArena, ExprId) {
-    if !arena.dag().iter().any(|node| has_a_value_bound(*node)) {
+    if !arena.dag().iter().any(|node| has_a_value_bound(node.get())) {
         return (arena, root);
     }
     let root = rebuild_arena(&mut arena, root, |arena, data, kids| {
@@ -65,8 +65,8 @@ pub(crate) fn guard_value_bounds_owned(mut arena: ExprArena, root: ExprId) -> (E
 }
 
 /// Whether `node` is a fold with a bound that is a value.
-fn has_a_value_bound(node: ExprData) -> bool {
-    match node {
+fn has_a_value_bound(node: &ExprData) -> bool {
+    match *node {
         ExprData::Reduce(header) => header.lo().value().is_some() || header.hi().value().is_some(),
         _ => false,
     }
@@ -81,7 +81,7 @@ fn guard(arena: &mut ExprArena, folded: ExprId) -> ExprId {
     // node it kept, and a pair that came out literal needs no guard.
     let (fold, lo, hi) = {
         let n = arena.at(folded);
-        let (ExprData::Reduce(header), &[_, ref values @ ..]) = (*n, &*n.kids()) else {
+        let (ExprData::Reduce(header), &[_, ref values @ ..]) = (n.get(), &*n.kids()) else {
             unreachable!("push_reduce pushes a Reduce");
         };
         let (lo, hi) = header.attach(values.iter().map(|v| arena.id_of(*v)));
@@ -189,8 +189,8 @@ mod tests {
             .into_iter()
             .filter(|id| {
                 let n = arena.at(*id);
-                match (*n, n.child_count()) {
-                    (ExprData::Op(o), 1..=3) => o == op,
+                match (n.get(), n.child_count()) {
+                    (ExprData::Op(o), 1..=3) => *o == op,
                     _ => false,
                 }
             })
@@ -209,10 +209,11 @@ mod tests {
     impl Guard {
         fn of(arena: &ExprArena, guarded: ExprId) -> Self {
             let n = arena.at(guarded);
-            let (ExprData::Op(OpKind::If), &[domain, ran, nan]) = (*n, &*n.kids()) else {
+            let (ExprData::Op(OpKind::If), &[domain, ran, nan]) = (n.get(), &*n.kids()) else {
                 panic!("the guard is an If");
             };
-            let (ExprData::Op(OpKind::If), &[runs, fold, identity]) = (*ran, &*ran.kids()) else {
+            let (ExprData::Op(OpKind::If), &[runs, fold, identity]) = (ran.get(), &*ran.kids())
+            else {
                 panic!("the guard's true arm is an If");
             };
             Self {
@@ -254,7 +255,7 @@ mod tests {
             ExprData::Const(Lit::Real(v)) if v.is_nan()
         ));
         let runs = arena.at(guard.runs);
-        let (ExprData::Op(OpKind::Lt), &[start, end]) = (*runs, &*runs.kids()) else {
+        let (ExprData::Op(OpKind::Lt), &[start, end]) = (runs.get(), &*runs.kids()) else {
             panic!("the arm runs while lo < hi");
         };
         assert_eq!(*start, ExprData::Const(Lit::Real(0.0)));
@@ -295,7 +296,7 @@ mod tests {
         assert_eq!(count_of(&arena, guard.domain, OpKind::Eq), 1);
         assert_eq!(count_of(&arena, guard.domain, OpKind::BitAnd), 2);
         let runs = arena.at(guard.runs);
-        let (ExprData::Op(OpKind::Lt), &[start, end]) = (*runs, &*runs.kids()) else {
+        let (ExprData::Op(OpKind::Lt), &[start, end]) = (runs.get(), &*runs.kids()) else {
             panic!("the arm runs while lo < hi");
         };
         assert_eq!(start, arena.at(u));
@@ -313,7 +314,7 @@ mod tests {
         let (arena, root) = guard_value_bounds_owned(arena, both);
         let guard = Guard::of(&arena, root);
         let domain = arena.at(guard.domain);
-        let (ExprData::Op(OpKind::BitAnd), &[low, high]) = (*domain, &*domain.kids()) else {
+        let (ExprData::Op(OpKind::BitAnd), &[low, high]) = (domain.get(), &*domain.kids()) else {
             panic!("the two tests are joined");
         };
         assert_eq!(count_of(&arena, arena.id_of(low), OpKind::Floor), 1);
@@ -363,7 +364,7 @@ mod tests {
         let (arena, root) = guard_value_bounds_owned(arena, root);
 
         let outer_fold = arena.at(root);
-        let (ExprData::Reduce(_), &[body, ..]) = (*outer_fold, &*outer_fold.kids()) else {
+        let (ExprData::Reduce(_), &[body, ..]) = (outer_fold.get(), &*outer_fold.kids()) else {
             panic!("the outer fold stays the root");
         };
         let guard = Guard::of(&arena, arena.id_of(body));
@@ -387,7 +388,7 @@ mod tests {
         let guard = Guard::of(&arena, root);
         assert_eq!(count_of(&arena, guard.domain, OpKind::Floor), 1);
         let runs = arena.at(guard.runs);
-        let (ExprData::Op(OpKind::Lt), &[_, end]) = (*runs, &*runs.kids()) else {
+        let (ExprData::Op(OpKind::Lt), &[_, end]) = (runs.get(), &*runs.kids()) else {
             panic!("the arm runs while lo < hi");
         };
         assert_eq!(end, arena.at(half));
@@ -423,7 +424,7 @@ mod tests {
         let product = arena.push_binary(OpKind::Mul, fold, two);
         let (arena, root) = guard_value_bounds_owned(arena, product);
         let product = arena.at(root);
-        let (ExprData::Op(OpKind::Mul), &[guarded, _]) = (*product, &*product.kids()) else {
+        let (ExprData::Op(OpKind::Mul), &[guarded, _]) = (product.get(), &*product.kids()) else {
             panic!("the product survives");
         };
         assert_eq!(Guard::of(&arena, arena.id_of(guarded)).fold, fold);

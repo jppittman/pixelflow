@@ -23,7 +23,7 @@ fn origin() -> [UniformDecl; 2] {
     *ORIGIN.get_or_init(|| {
         [0.0, 0.0].map(|default| UniformDecl {
             id: UniformIdentity::mint(),
-            default,
+            default: Some(default),
         })
     })
 }

@@ -91,9 +91,12 @@ impl<B: LatticeBackend> Lattice<B> {
     }
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_os = "wasi"))]
 mod cpu;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 mod metal;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub use metal::Metal;
+#[cfg(target_arch = "wasm32")]
+mod webgpu;
+#[cfg(target_arch = "wasm32")]
+pub use webgpu::WebGpu;

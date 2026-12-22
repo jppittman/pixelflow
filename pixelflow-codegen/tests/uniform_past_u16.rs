@@ -25,7 +25,7 @@ fn a_uniform_past_u16_is_read_at_its_value() {
     for i in 0..ARGUMENTS {
         last = Some(a.declare_uniform(UniformDecl {
             id: UniformIdentity::mint(),
-            default: i as f32,
+            default: Some(i as f32),
         }));
     }
     let last = last.expect("declared");

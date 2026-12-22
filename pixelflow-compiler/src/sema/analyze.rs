@@ -2,8 +2,8 @@
 //! sees, and `Ty`, the type a body's every name and expression has.
 
 use crate::ast::{
-    FnItem, FunctionType, KernelDef, Name, PLAN, Param, Projection, RecordField, RecordId,
-    Reduction, Role, bare_name, same_name,
+    FnItem, FunctionType, KernelDef, Name, NumberId, PLAN, PRIMITIVES, Param, Projection,
+    RecordField, RecordId, Reduction, Role, bare_name, same_name,
 };
 use pixelflow_ir::OpKind;
 use proc_macro2::Span;
@@ -12,7 +12,7 @@ use syn::{Ident, Type};
 
 use super::body::FnAnalyzer;
 use super::calls::refuse_recursion;
-use super::consts::evaluate_consts;
+use super::consts::{Ranges, evaluate_consts};
 
 /// The type of a name or an expression in a kernel body.
 ///
@@ -28,7 +28,11 @@ use super::consts::evaluate_consts;
 /// to nothing, but writing it is what keeps index arithmetic out of the
 /// language.
 ///
-/// A record denotes its named `f32` fields. A helper can return one, and
+/// A number type denotes what an `f32` does. It is a type of its own so that
+/// one is not taken for another; it is accepted where an `f32` is, and an
+/// `f32` is not accepted where it is ([`super::body`]'s `expect`).
+///
+/// A record denotes its named fields, each an `f32` or a number type. A helper can return one, and
 /// an entry projects the fields it needs before handing the IR one root.
 ///
 /// A kernel is a function of the two coordinates the host
@@ -48,6 +52,8 @@ pub(super) enum Ty {
     /// A count: a fold's index, a `usize` const or an entry parameter.
     /// 64 bits, as `usize` is on every target the language compiles for.
     Usize,
+    /// One of the block's number types: an `f32` that is not every other.
+    Number(NumberId),
     /// One of the block's records.
     Record(RecordId),
     /// Index of the first function declaring this field result.
@@ -81,14 +87,16 @@ impl Ty {
                      body converts by `i as f32`"
                 ),
             )),
-            Some(Ty::Field(_) | Ty::Record(_) | Ty::Kernel) | None => Err(syn::Error::new_spanned(
-                ty,
-                format!(
-                    "{what} an `f32`, a `u32` or a `bool`\n\
+            Some(Ty::Field(_) | Ty::Number(_) | Ty::Record(_) | Ty::Kernel) | None => {
+                Err(syn::Error::new_spanned(
+                    ty,
+                    format!(
+                        "{what} an `f32`, a `u32` or a `bool`\n\
                      \n\
                      note: every value in a kernel body is one of these three"
-                ),
-            )),
+                    ),
+                ))
+            }
         }
     }
 
@@ -101,6 +109,7 @@ impl Ty {
             Ty::U32 => "u32",
             Ty::Field(_) => "library field",
             Ty::Usize => "usize",
+            Ty::Number(_) => "number type",
             Ty::Record(_) => "record",
             Ty::Kernel => "impl Fn(f32, f32) -> f32",
         }
@@ -172,14 +181,16 @@ pub(crate) struct AnalyzedKernel {
     pub(crate) def: KernelDef,
     /// Every `const`'s value, evaluated at expansion.
     pub(crate) consts: HashMap<Name, ConstValue>,
+    /// Every number type's range that has one, evaluated at expansion.
+    pub(crate) ranges: Ranges,
 }
 
 /// An entry's parameter as its program sees it (plan §1.4): a uniform
 /// scalar, or a record of them.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Parameter<'a> {
-    /// An `f32`: one uniform.
-    Scalar(&'a Ident),
+    /// An `f32` or a number type, with its range: one uniform.
+    Scalar(&'a Ident, Option<[f32; 2]>),
     /// A per-call `usize`, carried by one uniform as an `f32` lane.
     Count(&'a Ident),
     /// One of the block's records, with that record's fields: one uniform per
@@ -195,15 +206,21 @@ pub(crate) enum Parameter<'a> {
 /// for this call.
 #[derive(Debug, Clone)]
 pub(crate) enum Scalar {
-    /// A parameter: `param`.
-    Param(Ident),
+    /// A parameter, `param`, and its type's range.
+    Param(Ident, Option<[f32; 2]>),
     /// A per-call count, checked before it is converted to `f32`.
     Count(Ident),
-    /// One field of a record parameter: `param.field`.
-    Field(Ident, Ident),
+    /// One field of a record parameter, `param.field`, and its type's range.
+    Field(Ident, Ident, Option<[f32; 2]>),
 }
 
 impl AnalyzedKernel {
+    /// The range of the number type `ty` names, if it names one with a range.
+    pub(crate) fn range(&self, ty: &Type) -> Option<[f32; 2]> {
+        let number = self.def.number(self.def.number_named(ty)?);
+        self.ranges.get(&Name::of(&number.name)).copied()
+    }
+
     /// An entry's uniform parameters in declaration order: an `f32` is one
     /// uniform, a record one per field (plan §1.4). The one definition of
     /// the order a program declares its own uniforms in. Lowering declares
@@ -218,7 +235,7 @@ impl AnalyzedKernel {
             .map(
                 |param| match (Ty::from_syn(&param.ty), self.def.record_named(&param.ty)) {
                     (Some(Ty::Usize), _) => Parameter::Count(&param.name),
-                    (_, None) => Parameter::Scalar(&param.name),
+                    (_, None) => Parameter::Scalar(&param.name, self.range(&param.ty)),
                     (_, Some(id)) => Parameter::Record {
                         name: &param.name,
                         id,
@@ -230,6 +247,14 @@ impl AnalyzedKernel {
     }
 }
 
+/// What expansion knows before it reads a body.
+#[derive(Clone, Copy)]
+pub(super) struct Known<'a> {
+    /// The `const`s' values, which a fold's bounds are evaluated over.
+    pub(super) consts: &'a HashMap<Name, ConstValue>,
+    pub(super) ranges: &'a Ranges,
+}
+
 /// Type-check a parsed block and evaluate its `const`s.
 ///
 /// # Errors
@@ -238,20 +263,28 @@ impl AnalyzedKernel {
 /// fold-bound refusal listed in the module doc.
 pub(crate) fn analyze(def: KernelDef) -> syn::Result<AnalyzedKernel> {
     let items = Items::collect(&def)?;
-    let consts = evaluate_consts(def.consts(), &items.consts)?;
+    let (consts, ranges) = evaluate_consts(def.consts(), def.numbers(), &items.consts)?;
+    let known = Known {
+        consts: &consts,
+        ranges: &ranges,
+    };
     match &def {
         KernelDef::Closure(entry) => {
-            FnAnalyzer::new(entry.callable(), &items, &consts)?.check()?;
+            FnAnalyzer::new(entry.callable(), &items, known)?.check()?;
         }
         KernelDef::Items { fns, .. } => {
             for f in fns {
-                FnAnalyzer::new(f.callable(), &items, &consts)?.check()?;
+                FnAnalyzer::new(f.callable(), &items, known)?.check()?;
             }
             refuse_recursion(fns)?;
             require_an_entry(fns)?;
         }
     }
-    Ok(AnalyzedKernel { def, consts })
+    Ok(AnalyzedKernel {
+        def,
+        consts,
+        ranges,
+    })
 }
 
 /// A block whose expansion would be empty is refused rather than expanded
@@ -289,8 +322,8 @@ pub(super) struct Signature {
 pub(super) struct Items<'a> {
     /// The block, whose records a type names ([`KernelDef::record_named`]).
     pub(super) def: &'a KernelDef,
-    /// Every record's name, which no other item may take.
-    records: HashSet<Name>,
+    /// Every record's and number type's name, which no other item may take.
+    structs: HashSet<Name>,
     /// Every `const`'s declared type: `f32` or `usize`.
     pub(super) consts: HashMap<Name, Ty>,
     pub(super) fns: HashMap<Name, Signature>,
@@ -303,13 +336,25 @@ impl<'a> Items<'a> {
     fn collect(def: &'a KernelDef) -> syn::Result<Self> {
         let mut items = Items {
             def,
-            records: HashSet::with_capacity(def.records().len()),
+            structs: HashSet::with_capacity(def.records().len() + def.numbers().len()),
             consts: HashMap::with_capacity(def.consts().len()),
             fns: HashMap::with_capacity(def.fns().len()),
         };
-        for record in def.records() {
-            items.refuse_a_taken_name(&record.name)?;
-            items.records.insert(Name::of(&record.name));
+        let numbers = def.numbers().iter().map(|number| &number.name);
+        for name in numbers.chain(def.records().iter().map(|record| &record.name)) {
+            items.refuse_a_taken_name(name)?;
+            if PRIMITIVES
+                .iter()
+                .any(|primitive| Name::of(name) == **primitive)
+            {
+                return Err(syn::Error::new(
+                    name.span(),
+                    format!(
+                        "`{name}` is a type of the language; a struct cannot be named after it"
+                    ),
+                ));
+            }
+            items.structs.insert(Name::of(name));
         }
         for record in def.records() {
             items.check_fields(&record.fields)?;
@@ -318,7 +363,10 @@ impl<'a> Items<'a> {
             items.refuse_a_taken_name(&c.name)?;
             let ty = match Ty::from_syn(&c.ty) {
                 Some(ty @ (Ty::F32 | Ty::Usize)) => ty,
-                Some(Ty::Field(_) | Ty::U32 | Ty::Bool | Ty::Record(_) | Ty::Kernel) | None => {
+                Some(
+                    Ty::Field(_) | Ty::U32 | Ty::Bool | Ty::Number(_) | Ty::Record(_) | Ty::Kernel,
+                )
+                | None => {
                     return Err(syn::Error::new_spanned(
                         &c.ty,
                         "a `const` in a `kernel!` block is an `f32` or a `usize`\n\
@@ -359,7 +407,7 @@ impl<'a> Items<'a> {
         }
         let taken = self.consts.contains_key(&key)
             || self.fns.contains_key(&key)
-            || self.records.contains(&key);
+            || self.structs.contains(&key);
         if taken {
             return Err(syn::Error::new(
                 name.span(),
@@ -380,9 +428,9 @@ impl<'a> Items<'a> {
             let clash = match taken.get(&args) {
                 Some(other) => Some(format!("the `Args` record of `{other}`")),
                 None => self
-                    .records
+                    .structs
                     .contains(&args)
-                    .then(|| format!("the record `{args}`")),
+                    .then(|| format!("the struct `{args}`")),
             };
             if let Some(clash) = clash {
                 return Err(syn::Error::new(
@@ -402,7 +450,7 @@ impl<'a> Items<'a> {
         Ok(())
     }
 
-    /// Every field of a record is an `f32` (§1.3), and no two share a name.
+    /// Every field of a record is an `f32` or a number type (§1.3), and no two share a name.
     fn check_fields(&self, fields: &[RecordField]) -> syn::Result<()> {
         let mut seen: Vec<&Ident> = Vec::with_capacity(fields.len());
         for field in fields {
@@ -413,7 +461,9 @@ impl<'a> Items<'a> {
                 ));
             }
             seen.push(&field.name);
-            if Ty::from_syn(&field.ty) == Some(Ty::F32) {
+            if Ty::from_syn(&field.ty) == Some(Ty::F32)
+                || self.def.number_named(&field.ty).is_some()
+            {
                 continue;
             }
             let what = match (&field.ty, self.def.record_named(&field.ty)) {
@@ -432,11 +482,33 @@ impl<'a> Items<'a> {
             return Err(syn::Error::new_spanned(
                 &field.ty,
                 format!(
-                    "a record's field is an `f32`, and `{}` is {what}\n\
+                    "a record's field is an `f32` or a number type, and `{}` is {what}\n\
                      \n\
-                     note: a record is named `f32` fields and nothing else — no record inside \
+                     note: a record is named numbers and nothing else — no record inside \
                      a record, no array, no generic (§1.3 of {PLAN})",
                     field.name
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// An entry that returns a word or a library field takes kernels for its
+    /// inputs, not values, and nothing on the host can check a kernel's range.
+    fn refuse_an_unchecked_number(&self, f: &FnItem) -> syn::Result<()> {
+        for param in &f.params {
+            let Some(number) = self.def.number_named(&param.ty) else {
+                continue;
+            };
+            let number = &self.def.number(number).name;
+            return Err(syn::Error::new_spanned(
+                &param.ty,
+                format!(
+                    "`{}` takes a kernel for each input, and a kernel is not known to be a \
+                     `{number}`\n\
+                     \n\
+                     help: take an `f32`, and make the `{number}` in the body",
+                    f.name
                 ),
             ));
         }
@@ -448,6 +520,7 @@ impl<'a> Items<'a> {
         self.def
             .record_named(ty)
             .map(Ty::Record)
+            .or_else(|| self.def.number_named(ty).map(Ty::Number))
             .or_else(|| Ty::from_syn(ty))
             .or_else(|| {
                 let name = bare_name(ty)?;
@@ -463,6 +536,7 @@ impl<'a> Items<'a> {
     pub(super) fn name_of(&self, ty: Ty) -> String {
         match ty {
             Ty::Record(record) => self.def.record(record).name.to_string(),
+            Ty::Number(number) => self.def.number(number).name.to_string(),
             Ty::Field(index) => self.def.fns()[index]
                 .field_result(self.def)
                 .expect("registered field")
@@ -481,6 +555,9 @@ impl<'a> Items<'a> {
             params.push(self.param_type(param, role)?);
         }
         let ret = self.return_type(&f.ret, role)?;
+        if role == Role::Entry && matches!(ret, Ty::Field(_) | Ty::U32) {
+            self.refuse_an_unchecked_number(f)?;
+        }
         if role == Role::Entry
             && matches!(ret, Ty::Field(_))
             && params
@@ -530,15 +607,15 @@ impl<'a> Items<'a> {
             }
             return Ok(Ty::Record(record));
         }
-        if let Some(field @ Ty::Field(_)) = self.declared(ty) {
-            return Ok(field);
+        if let Some(ty @ (Ty::Field(_) | Ty::Number(_))) = self.declared(ty) {
+            return Ok(ty);
         }
         Ty::of_a_value(ty, "a kernel `fn` returns")
     }
 
     pub(super) fn param_type(&self, param: &Param, role: Role) -> syn::Result<Ty> {
-        if let Some(field @ Ty::Field(_)) = self.declared(&param.ty) {
-            return Ok(field);
+        if let Some(ty @ (Ty::Field(_) | Ty::Number(_))) = self.declared(&param.ty) {
+            return Ok(ty);
         }
         if let Some(record) = self.def.record_named(&param.ty) {
             return Ok(Ty::Record(record));
@@ -565,9 +642,9 @@ impl<'a> Items<'a> {
                 &param.ty,
                 format!(
                     "a kernel parameter is an `f32`, a `u32` or a `bool`, or one of this block's \
-                     records, and `{name}` is none of them\n\
+                     records or number types, and `{name}` is none of them\n\
                      \n\
-                     note: a block sees only its own items: a record declared in another \
+                     note: a block sees only its own items: a struct declared in another \
                      `kernel!` block, or a Rust struct, is not in scope (D6 of {PLAN})"
                 ),
             ));

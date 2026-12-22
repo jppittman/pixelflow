@@ -416,20 +416,20 @@ fn resolve(arena: &ExprArena, id: ExprId, subst: &BTreeMap<u8, ExprId>) -> ExprI
 fn unify(arena: &ExprArena, x: ExprId, y: ExprId, subst: &mut BTreeMap<u8, ExprId>) -> bool {
     let x = resolve(arena, x, subst);
     let y = resolve(arena, y, subst);
-    match (*arena.at(x), *arena.at(y)) {
+    match (arena.at(x).get(), arena.at(y).get()) {
         (ExprData::Var(a), ExprData::Var(b)) if a == b => true,
         (ExprData::Var(a), _) => {
-            if occurs(arena, a, y, subst, 0) {
+            if occurs(arena, *a, y, subst, 0) {
                 return false;
             }
-            subst.insert(a, y);
+            subst.insert(*a, y);
             true
         }
         (_, ExprData::Var(b)) => {
-            if occurs(arena, b, x, subst, 0) {
+            if occurs(arena, *b, x, subst, 0) {
                 return false;
             }
-            subst.insert(b, x);
+            subst.insert(*b, x);
             true
         }
         (ExprData::Const(cx), ExprData::Const(cy)) => cx == cy,

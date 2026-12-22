@@ -849,7 +849,7 @@ mod cost_model_accessors {
         let fold = Fold::new(Monoid::SUM, binder);
         let decl = UniformDecl {
             id: UniformIdentity::mint(),
-            default: 40.0,
+            default: Some(40.0),
         };
         let mut a = ExprArena::new();
         let u = a.declare_uniform(decl);

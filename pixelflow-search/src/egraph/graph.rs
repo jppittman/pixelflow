@@ -132,6 +132,13 @@ impl FrozenGraph {
             .unwrap_or_else(|| panic!("EGraph: a Ref to {key:?}, which no unit walk admitted"))
     }
 
+    /// Backing heap bytes owned by this frozen e-graph.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.columns.heap_bytes()
+            + self.units.len()
+                * (core::mem::size_of::<KernelKey>() + core::mem::size_of::<Variance>())
+    }
+
     /// [`EGraph::nodes`], on the frozen graph.
     pub(crate) fn nodes(&self, id: EClassId) -> impl Iterator<Item = &ENode> + Clone + '_ {
         let class = self.columns.root(id);
@@ -706,6 +713,16 @@ impl EGraph {
     /// threaded through the arena, so a walk is one dependent load per member.
     pub fn nodes(&self, id: EClassId) -> impl Iterator<Item = &ENode> + Clone + '_ {
         self.graph.nodes(id)
+    }
+
+    /// Whether class `id` may hold a node of `kind`: `false` means it holds
+    /// none. Reads the kind mask rule matching already keeps per class (a
+    /// superset of its members' kinds), so a pattern probing a child class
+    /// for one operation rejects it without walking its members.
+    #[must_use]
+    pub fn may_hold(&self, id: EClassId, kind: OpKind) -> bool {
+        let root = self.graph.columns.root(self.find(id));
+        self.saturation.kind_mask[root].contains(kind)
     }
 
     /// The stable `ENodeId` tags of the class's nodes, yielded in step with
@@ -1739,12 +1756,12 @@ fn instantiate_template<S: NodeSink>(
 ) -> EClassId {
     use pixelflow_ir::expr::ExprData;
 
-    match *node {
+    match node.get() {
         ExprData::Placeholder(identity) => {
             panic!("instantiate_template: open fold index scope {identity} in a rewrite template")
         }
         ExprData::Var(mv) => {
-            let mv = mv as usize;
+            let mv = *mv as usize;
             assert!(
                 mv < bindings.len(),
                 "instantiate_template: metavariable {mv} has no binding \
@@ -1754,7 +1771,7 @@ fn instantiate_template<S: NodeSink>(
             );
             bindings[mv]
         }
-        ExprData::Const(lit) => sink.make(ENode::Const(lit)),
+        ExprData::Const(lit) => sink.make(ENode::Const(*lit)),
         ExprData::Param(p) => {
             panic!("instantiate_template: Param({p}) in a rewrite RHS template")
         }
@@ -1784,6 +1801,7 @@ fn instantiate_template<S: NodeSink>(
             sink.make(ENode::reduce(header.fold(), lo, hi, body))
         }
         ExprData::Op(kind) => {
+            let kind = *kind;
             assert!(
                 ops::template_may_name(kind),
                 "instantiate_template: a template cannot name {kind:?}"
@@ -3565,8 +3583,8 @@ mod tests {
     /// the variance of a unit admitted before the freeze.
     #[test]
     fn a_frozen_graph_keeps_what_extraction_reads() {
-        let admitted = KernelStore::intern(&Kernel::x().add(&Kernel::constant(0.75)));
-        let never_admitted = KernelStore::intern(&Kernel::y().add(&Kernel::constant(0.75)));
+        let admitted = KernelStore::intern(&Kernel::x().add(&Kernel::constant(0.75))).key();
+        let never_admitted = KernelStore::intern(&Kernel::y().add(&Kernel::constant(0.75))).key();
         let mut eg = EGraph::new();
         eg.admit_unit(admitted, Variance::X);
         let one = eg.add(ENode::constant(1.0)); // 0

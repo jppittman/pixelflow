@@ -242,8 +242,8 @@ fn latency_prior_cost(arena: &ExprArena, root: ExprId) -> usize {
         if core::mem::replace(&mut seen[n], true) {
             continue;
         }
-        let op = match *n {
-            ExprData::Op(op) => Some(op),
+        let op = match n.get() {
+            ExprData::Op(op) => Some(*op),
             ExprData::Var(_)
             | ExprData::Placeholder(_)
             | ExprData::Const(_)
