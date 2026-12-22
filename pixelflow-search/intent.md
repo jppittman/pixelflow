@@ -20,6 +20,7 @@
   asks the target's `PixelCost` which traversals it supports and retains rows on a tie.
 
 - [Work](src/runtime/tiles/work.rs) and [retained summaries](../pixelflow-ir/src/operations.rs) share fold accounting.
+  The [coefficient table](src/egraph/decision/coefficients.rs) exports weights and accepts checked updates.
   The [decision matrix](src/runtime/tiles/cache_cost.rs) exposes the inputs behind call and storage choices.
   [Frontier](src/runtime/tiles/frontier.rs) accounts for last readers when choosing intermediate results.
 

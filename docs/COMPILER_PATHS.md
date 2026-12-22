@@ -28,6 +28,8 @@ An expression equality admits a candidate. The execution plan decides how often 
 
 [CollapseSession::measure and compile_as_baked](../pixelflow-pipeline/src/collapse_bench/mod.rs#L125) call `optimize_runtime` and enter raw emission. [Production rows](../pixelflow-codegen/src/pipeline.rs#L163) can also request a column product on aligned NEON widths and restore the actual target link. A benchmark can therefore silently time a different implementation of the same requested computation.
 
+[Row search](../pixelflow-search/src/runtime.rs) now prices the opportunity to enter product search, including reuse of ordinary rows. A benchmark that bypasses this entry cannot observe that decision.
+
 **Share** an instrumented production compilation entry returning the chosen machine, the actual link and the emitted traffic. Relink the benchmark fixture by declared identity. Keep raw emitter controls explicitly labeled. Exercise aligned and odd widths, reordered captures, mixed masks and reductions. Assert equal selected plans and output expressions before comparing timings.
 
 ### 2. Use one account of visits all the way to training
@@ -46,7 +48,7 @@ An expression equality admits a candidate. The execution plan decides how often 
 
 The [search optimizer](../pixelflow-search/src/egraph/optimizer.rs) now takes one [SearchModel](../pixelflow-search/src/egraph/decision.rs). Exploration prices the tier, admissible expansions and sweep order. [Extraction](../pixelflow-search/src/egraph/extract.rs) ranks members, compares tree and sharing-aware selections and prices optional external refinement. A lower score cannot create an equality or permit an unsupported operation.
 
-[Alternating-price tests](../pixelflow-search/src/egraph/decision/tests.rs) verify that repricing can reuse a frozen graph. [Application tests](../pixelflow-search/src/runtime/tiles/applications.rs) check the other case. A new expansion changes the graph. The [trace example](../pixelflow-search/examples/decision_rows.rs) exports the inputs behind these scores. A remaining task for training is to pair each legal choice with its measured outcome under [reproducible budgets](../pixelflow-search/tests/production_budget_determinism.rs).
+[Alternating-price tests](../pixelflow-search/src/egraph/decision/tests.rs) verify that repricing can reuse a frozen graph. [Application tests](../pixelflow-search/src/runtime/tiles/applications.rs) check the other case. A new expansion changes the graph. The [trace example](../pixelflow-search/examples/decision_rows.rs) exports the inputs behind these scores and a [named table](../pixelflow-search/src/egraph/decision/coefficients.rs) to join them to the model. A remaining task for training is to pair each legal choice with its measured outcome under [reproducible budgets](../pixelflow-search/tests/production_budget_determinism.rs).
 
 ## Keep fast paths and price their use
 

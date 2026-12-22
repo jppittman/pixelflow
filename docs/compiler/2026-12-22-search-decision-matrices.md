@@ -33,6 +33,8 @@ let optimizer = Optimizer::production().model(&model);
 ```
 
 The runtime equivalent is [`optimize_runtime_with_search`](../../pixelflow-search/src/runtime.rs).
+[`Saturate::with_search`](../../pixelflow-search/src/saturate_pass.rs) applies the same
+exploration and extraction rows in either the template or runtime pass.
 `RowSearch::with_search` uses the supplied prices for ordinary extraction
 and legal products. The stock APIs use the same policies with production
 coefficients. These initial weights are priors. No statistical fit or speedup
@@ -46,6 +48,34 @@ Rerun the optimizer to measure a different policy, since changing an early
 choice can change the set of later candidates. A saturation cache hit
 naturally has no new sweep to observe.
 
+### Tune by row and column
+
+The [coefficient table](../../pixelflow-search/src/egraph/decision/coefficients.rs)
+gives every matrix weight a pair of names. `observation.site.row()` is
+the field path on `SearchModel`. The column is the matching name from
+`observation.columns`. Tree and shared members draw from the same
+`costs.extraction.member` row. Frame and tile observations draw from
+different rows even if the underlying backend charges the same amount.
+
+```rust
+use pixelflow_search::egraph::decision::SearchModel;
+
+let stock = SearchModel::default();
+let mut weights = stock.coefficients();
+*weights.get_mut(&("calls.hold", "shared_factors")).expect("call row") = 150;
+let trial = stock.reweighted(weights).expect("valid coefficient table");
+assert_eq!(trial.calls.hold.shared_factors, 150);
+assert_eq!(stock.calls.hold.shared_factors, 0);
+```
+
+A partial update works too. Unknown or duplicate keys reject the update.
+The original model, including any observer and its cache settings, stays
+unchanged. The table currently has 44 rows and 287 unsigned 32-bit weights.
+Zero weights are exported too. Hardware operation prices, the input
+priority observed for each rule, explicit limits and backend product
+rates remain separately typed. The export covers the matrix coefficients
+on `SearchModel`.
+
 ### Export a replayable example
 
 [The example](../../pixelflow-search/examples/decision_rows.rs) builds a
@@ -54,12 +84,15 @@ kernel three times. The second model gives the sharing-aware pass an overhead
 of two units against a cost of one for stopping after the tree pass.
 
 ```sh
+cargo run -p pixelflow-search --example decision_rows -- --coefficients > coefficients.tsv
 cargo run -p pixelflow-search --example decision_rows > decisions.tsv
 ```
 
-Group by `case` and `row`, then sum `input * weight`. The result equals the
-repeated `score` field for that row. The example checks every sum before
-returning. The second case should show `RunShared` and `KeepTree` with
+Join the two files on `matrix_row` and `column`. The coefficient file
+contains the production defaults. The decision file includes the weights
+actually used in each case. Group by `case` and `row` and sum `input * weight`.
+The result equals the repeated `score` for that observation. The example
+checks both the join against each case’s table and every sum before returning. The second case should show `RunShared` and `KeepTree` with
 scores 2 and 1 and no `SharedMember` observations. It reuses saturated
 graphs where possible. The third case increases the price of holding
 calls with a shared projection. Look for new `Expansion` rows and a new
@@ -82,11 +115,18 @@ and keeping the earlier tier on ties recovers the boundaries at 10 and 50.
 |---|---|---|
 | `blitz`, `rapid`, `classical` | Intercept and `n` determine tier loss and proposed growth | 20, 50 or 100 rounds. Class allowances of 500, 2,000 or `8n` with a 5,000 floor |
 | `applications` | Intercept, `n` and bounded class allowance | 40 applications per allowed class |
+| `factor_guard` and `keep_chain` | Conditional count, later mask classes and shared work outside all guards and the fallback | Offer a combined guard if at least one operation could move behind it |
 | `expansion` | Distinct body nodes, calls, folds and operand edges | Offer smaller reachable bodies first, then source order |
 | `rule` and `priorities` | Rule ID prior, vocabulary position, root restrictions and indexed shapes | Registration order until priorities differ |
 | `class` | Canonical ID, member count, edges and availability of literals | Ascending class ID |
 | `scan` | Position, arity, distinct inputs and literal status | Existing class member order |
 | `guided` | Number of strictly higher guide scores, matches, rule prior and members | Highest finite guide score first, then enumeration order |
+
+[Guard discovery](../../pixelflow-search/src/runtime/alternatives.rs) considers
+one maximal chain up to 32 arms. A later mask containing an opaque call,
+a reduction, a raw gather or a derivative cannot be speculated. The policy
+can decline to add an eligible equality. The price of a surviving guard
+and the demand on its arms are separate extraction decisions.
 
 [Expansion admission](../../pixelflow-search/src/egraph/insert.rs) still
 charges only newly reached nodes against the actual remaining allowance.
@@ -188,7 +228,15 @@ program once, including multiplicities of reachable nested reductions.
 read this same operation inventory. The backend can decline a traversal.
 The frame and each executable tile compete under `model.traversal` on
 backend work, invocation count, index arguments and a fixed term. A tie
-keeps the frame. At the e-graph level, `extraction.product` compares
+keeps the frame.
+
+[Row search](../../pixelflow-search/src/runtime.rs) asks `model.columns`
+whether to enter the product rule set. When the backend offers products
+and a lone closed reduction has literal bounds, the stock policy chooses
+search. The two rows see horizontal and vertical extent, lanes, trip count
+and whether ordinary rows are already in hand. A tie uses ordinary rows.
+The selected vocabulary partitions the cache. At the e-graph level,
+`costs.extraction.product` compares
 [legal vector groupings](../../pixelflow-search/src/egraph/traversal.rs)
 using work, startup, groups and vector width.
 
