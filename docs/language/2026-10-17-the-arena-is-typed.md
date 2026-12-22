@@ -65,7 +65,8 @@ The judgment is a table, generated from `op_table!` like `COUNT`, `ALL` and
 | `If` | `Mask × S × S → S`, for each `S` |
 | `TruncToInt` | `Real → Int` (conversion, `cvttps2dq`) |
 | `IntToFloat` | `Int → Real` (conversion, `cvtdq2ps`) |
-| `IAdd Shl Shr` | `Int × Int → Int` |
+| `IAdd ISub IMul IMin IMax BitXor` | `Int × Int → Int`: arithmetic mod 2³², `IMin`/`IMax` in the signed order |
+| `Shl Shr Sar` | `Int × ShiftCount → Int`: the count is a literal in `0..32`; `Sar` shifts the sign in |
 | `BitAnd BitOr` | `Mask × Mask → Mask` and `Int × Int → Int` |
 | **`Bits`** (new) | `Real → Int`, the reinterpretation: zero instructions |
 | **`Float`** (new) | `Int → Real`, its inverse: zero instructions |

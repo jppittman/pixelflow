@@ -60,6 +60,15 @@ impl Monoid {
     /// Mask `∧`, identity all-set — the universal quantifier over a bounded
     /// domain.
     pub const ALL: Self = Self(OpKind::BitAnd);
+    /// `+` on 32-bit words, wrapping, identity `0`: a sum of integers, exact
+    /// modulo 2³². The body is a word (a [`Lit::Int`], an integer op, a
+    /// [`Bits`](crate::Bits)), as `ANY`'s is a mask; a real's bits would be
+    /// added as the integer that shares them.
+    pub const ISUM: Self = Self(OpKind::IAdd);
+    /// Bitwise `⊕` on 32-bit words, identity `0`: parity, and addition in any
+    /// field of characteristic two. The body is a word, as for
+    /// [`ISUM`](Self::ISUM).
+    pub const XOR: Self = Self(OpKind::BitXor);
 
     /// The combining operation. Crate-private: the op set is an IR concept,
     /// and consumers name algebras, not opcodes.
@@ -80,7 +89,7 @@ impl Monoid {
     }
 
     /// What an empty domain folds to: a real for the arithmetic monoids, a
-    /// mask for the quantifiers.
+    /// mask for the quantifiers, a word for the word monoids.
     #[must_use]
     pub fn identity(self) -> Lit {
         self.op()
@@ -108,7 +117,8 @@ impl Monoid {
     /// Whether a fold under this algebra may take a bound that is a value:
     /// one whose sort has an answer for a bound outside the domain, NaN
     /// (docs/language/2026-10-20-a-bound-is-a-value.md §1.4). `ANY` and `ALL`
-    /// fold masks, which have none (decision 8, open).
+    /// fold masks, which have none (decision 8, open), and neither has a word:
+    /// NaN's bits are an integer like any other.
     pub(crate) const fn takes_a_value_bound(self) -> bool {
         matches!(
             self.0,
@@ -435,9 +445,10 @@ pub enum BoundRefusal {
     /// (`passes::legalize_back`'s guard), so a literal a rule made never panics.
     BoundOutOfDomain { end: BoundEnd, literal: f32 },
     /// A bound of a sort the fold cannot take (§1.4): a mask, or an integer
-    /// literal (the counter is a real), at either end under any fold; or any value bound under `ANY`,
-    /// `ALL`, whose sorts have no out-of-domain answer (decision 8). The fold is in the panic's
-    /// context, not here: the mask case has no algebra to blame.
+    /// literal (the counter is a real), at either end under any fold; or any
+    /// value bound under `ANY`, `ALL` or a word monoid, whose sorts have no
+    /// out-of-domain answer (decision 8). The fold is in the panic's context,
+    /// not here: the mask case has no algebra to blame.
     ///
     /// The sort is read off the term as written where a fold is built: a mask
     /// *literal* is refused there, and a computed bound that is a mask is not a
@@ -477,8 +488,8 @@ impl core::fmt::Display for BoundRefusal {
             Self::BoundSort { end } => write!(
                 f,
                 "BoundSort: a fold's {end} bound has a sort the fold cannot take: a mask or a \
-                 word names no count, and an ANY or ALL fold takes literal bounds only (§1.4 and \
-                 decision 8 of {PLAN})"
+                 word names no count, and a fold of masks or of words takes literal bounds \
+                 only (§1.4 and decision 8 of {PLAN})"
             ),
             Self::BoundVaries { end, reads } => write!(
                 f,
@@ -1509,6 +1520,8 @@ mod tests {
             Monoid::MIN,
             Monoid::ANY,
             Monoid::ALL,
+            Monoid::ISUM,
+            Monoid::XOR,
         ] {
             assert_eq!(Monoid::unmarshal(monoid.marshal()), Some(monoid));
         }
@@ -1550,6 +1563,41 @@ mod tests {
         assert_eq!(Monoid::MIN.identity(), Lit::Real(f32::INFINITY));
         assert_eq!(Monoid::ALL.identity(), Lit::Mask(true));
         assert_eq!(Monoid::ANY.identity(), Lit::Mask(false));
+        assert_eq!(Monoid::ISUM.identity(), Lit::Int(0));
+        assert_eq!(Monoid::XOR.identity(), Lit::Int(0));
+    }
+
+    /// Every algebra's identity is one, on both sides, and its operation
+    /// associates: checked over values of its own sort where the operation is
+    /// exact, by the folder's evaluation.
+    #[test]
+    fn a_word_or_mask_monoid_is_a_monoid() {
+        let words = [0, 1, -1, 7, i32::MIN, i32::MAX, 0x0f0f_1234].map(Lit::Int);
+        let masks = [true, false].map(Lit::Mask);
+        for op in OpKind::all() {
+            let Some(monoid) = Monoid::of(op) else {
+                continue;
+            };
+            let values: &[Lit] = match monoid.identity() {
+                Lit::Real(_) => continue,
+                Lit::Int(_) => &words,
+                Lit::Mask(_) => &masks,
+            };
+            let combine = |a, b| op.eval_binary(a, b).expect("total on its own sort");
+            for &a in values {
+                assert_eq!(combine(a, monoid.identity()), a, "{op:?}");
+                assert_eq!(combine(monoid.identity(), a), a, "{op:?}");
+                for &b in values {
+                    for &c in values {
+                        assert_eq!(
+                            combine(combine(a, b), c),
+                            combine(a, combine(b, c)),
+                            "{op:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1991,7 +2039,7 @@ mod tests {
             assert_eq!(value.known_range(), None);
             assert_eq!(value.hi(), Bound::Value(()));
         }
-        for monoid in [Monoid::ANY, Monoid::ALL] {
+        for monoid in [Monoid::ANY, Monoid::ALL, Monoid::ISUM, Monoid::XOR] {
             assert!(!monoid.takes_a_value_bound());
         }
     }
@@ -2015,6 +2063,17 @@ mod tests {
             Fold::new(Monoid::ALL, b(0)),
             Bound::Value(()),
             Bound::Lit(3),
+        );
+    }
+
+    /// As for `ANY`: no word means "no answer".
+    #[test]
+    #[should_panic(expected = "BoundSort")]
+    fn a_value_bound_on_a_word_fold_is_refused() {
+        let _refused = FoldHeader::new(
+            Fold::new(Monoid::XOR, b(0)),
+            Bound::Lit(0),
+            Bound::Value(()),
         );
     }
 
@@ -2171,7 +2230,7 @@ mod tests {
             FoldHeader::from_bits(fold)
         };
         assert!(marked(Monoid::SUM, 1, 0, None).is_some(), "the control");
-        for monoid in [Monoid::ANY, Monoid::ALL] {
+        for monoid in [Monoid::ANY, Monoid::ALL, Monoid::ISUM, Monoid::XOR] {
             assert_eq!(marked(monoid, 1, 0, None), None, "{monoid:?}");
         }
         assert_eq!(marked(Monoid::SUM, 2, 0, None), None, "stride 2");
@@ -2204,6 +2263,8 @@ mod tests {
             Monoid::MAX,
             Monoid::ANY,
             Monoid::ALL,
+            Monoid::ISUM,
+            Monoid::XOR,
         ] {
             for stride in [1, 2] {
                 for (lo, hi) in [

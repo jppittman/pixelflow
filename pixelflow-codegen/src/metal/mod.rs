@@ -594,6 +594,7 @@ impl Dialect for Msl<'_> {
     const RSQRT: &str = "rsqrt";
     const TO_BITS: &str = "as_type<uint>";
     const TO_REAL: &str = "as_type<float>";
+    const TO_SIGNED: &str = "as_type<int>";
     fn trunc(value: String) -> String {
         format!("uint(int({value}))")
     }
@@ -667,4 +668,34 @@ fn metal_guard_placement() {
             .unwrap()
             .body
     });
+}
+
+/// A word op wraps on `uint`, one that reads the sign does it on `int`, and a
+/// table's word reaches it with no float in between.
+#[test]
+fn metal_words_never_pass_through_a_float() {
+    use pixelflow_ir::{
+        Lit, OpKind,
+        arena::{BufferDecl, BufferIdentity},
+    };
+    let mut a = ExprArena::new();
+    let (x, y) = (a.push_var(0), a.push_var(1));
+    let table = a.declare_buffer(BufferDecl {
+        id: BufferIdentity::mint(),
+        width: 4,
+        height: 1,
+    });
+    let loaded = a.push_gather(table, x, y);
+    let word = a.push_unary(OpKind::Bits, loaded);
+    let mask = a.push_lit(Lit::Int(-9));
+    let mixed = a.push_binary(OpKind::BitXor, word, mask);
+    let root = a.push_binary(OpKind::IMin, mixed, word);
+    let dialect = Msl {
+        arena: &a,
+        axes: &[],
+    };
+    let body = sample(&a, root, dialect, Sort::Word).unwrap().body;
+    assert!(body.contains(" ^ "), "{body}");
+    assert!(body.contains("as_type<uint>(min(as_type<int>("), "{body}");
+    assert!(!body.contains("as_type<float>"), "{body}");
 }

@@ -244,11 +244,31 @@ op_table! {
     /// Not a conversion: [`OpKind::IntToFloat`] computes a different pattern.
     /// It folds a [`Lit::Int`] to the [`Lit::Real`] with the same bits.
     Float = 53,
+
+    // --- Word arithmetic ---
+    // On a 32-bit word: exact, total and the same on every target, for every
+    // pattern of either operand. `IAdd`, `BitAnd`, `BitOr` and the logical
+    // shifts above are the rest of the set.
+    /// Bitwise exclusive or of two words.
+    BitXor = 54,
+    /// `a - b`, wrapping: the low 32 bits of the difference.
+    ISub = 55,
+    /// `a * b`, wrapping: the low 32 bits of the product, which are the same
+    /// whether the operands are read as signed or unsigned.
+    IMul = 56,
+    /// The lesser of two words read as `i32`.
+    IMin = 57,
+    /// The greater of two words read as `i32`.
+    IMax = 58,
+    /// Arithmetic shift-right: `floor(i32 / 2^count)`, the sign bit shifted in.
+    /// RHS is a `Const` shift amount, as for [`OpKind::Shr`].
+    Sar = 59,
 }
 
 impl OpKind {
     /// Monoid identity for an op usable as a reduction combiner
-    /// (`Add`→0, `Mul`→1, `Min`→+∞, `Max`→−∞, `BitOr`→false, `BitAnd`→true).
+    /// (`Add`→0, `Mul`→1, `Min`→+∞, `Max`→−∞, `BitOr`→false, `BitAnd`→true,
+    /// and on words `IAdd` and `BitXor`→0).
     /// `None` if `self` is not a valid combiner.
     #[must_use]
     pub(crate) const fn monoid_identity(self) -> Option<Lit> {
@@ -262,6 +282,9 @@ impl OpKind {
             // tabulates as the all-clear and all-set lanes.
             Self::BitOr => Some(Lit::Mask(false)),
             Self::BitAnd => Some(Lit::Mask(true)),
+            // The word monoids. Two's complement addition is associative
+            // because it wraps, where `Add` on reals is only nearly so.
+            Self::IAdd | Self::BitXor => Some(Lit::Int(0)),
             _ => None,
         }
     }
@@ -366,8 +389,9 @@ impl OpKind {
             },
 
             // A count outside `0..WORD_BITS`, or a non-integral one, has
-            // no one answer: x86 (V)PSLLD/(V)PSRLD zero the whole destination for any count > 31
-            // (Intel SDM); and aarch64's immediate encoding silently changes
+            // no one answer: x86 (V)PSLLD/(V)PSRLD zero the whole destination
+            // for any count > 31 where (V)PSRAD fills it with the sign (Intel
+            // SDM); and aarch64's immediate encoding silently changes
             // ELEMENT SIZE — `emit_shl` computes `immh:immb = shift + 32`, so
             // at shift >= 32 `immh` becomes `1xxx`, which decodes as `.2D`
             // and shifts bits across the 32-bit lane boundary. A non-integral
@@ -375,7 +399,7 @@ impl OpKind {
             // to narrow it. The emitters assert the same range, so a refused
             // fold cannot be laundered into a bad encoding either. The arm
             // declines exactly what `ShiftCount::from_literal` refuses.
-            Self::Shl | Self::Shr => match args {
+            Self::Shl | Self::Shr | Self::Sar => match args {
                 [_, count] => ShiftCount::from_literal(*count).is_none(),
                 _ => false,
             },
@@ -457,6 +481,12 @@ impl OpKind {
             | Self::Shr
             | Self::BitAnd
             | Self::BitOr
+            | Self::BitXor
+            | Self::ISub
+            | Self::IMul
+            | Self::IMin
+            | Self::IMax
+            | Self::Sar
             | Self::Dwrt
             | Self::RawGather => 2,
 
@@ -536,6 +566,12 @@ impl OpKind {
             Self::Param => "param",
             Self::Bits => "bits",
             Self::Float => "float",
+            Self::BitXor => "bitxor",
+            Self::ISub => "isub",
+            Self::IMul => "imul",
+            Self::IMin => "imin",
+            Self::IMax => "imax",
+            Self::Sar => "sar",
         }
     }
 
@@ -598,6 +634,12 @@ impl OpKind {
             "param" => Some(Self::Param),
             "bits" => Some(Self::Bits),
             "float" => Some(Self::Float),
+            "bitxor" => Some(Self::BitXor),
+            "isub" => Some(Self::ISub),
+            "imul" => Some(Self::IMul),
+            "imin" => Some(Self::IMin),
+            "imax" => Some(Self::IMax),
+            "sar" => Some(Self::Sar),
             _ => None,
         }
     }
@@ -611,9 +653,10 @@ impl OpKind {
     /// ops but are spelled `+ - * /`, never `.add(y)`, and
     /// [`Self::TruncToInt`]/[`Self::IAdd`]/[`Self::Shl`]/[`Self::Shr`]/
     /// [`Self::BitAnd`]/[`Self::BitOr`]/[`Self::IntToFloat`]/[`Self::Bits`]/
-    /// [`Self::Float`] are primitives that only ever arise from lowering
-    /// passes (`Gather`/`Reduce`/transcendental expansion), never from
-    /// surface syntax a kernel body writes directly.
+    /// [`Self::Float`] and the word arithmetic after it
+    /// ([`Self::BitXor`]..[`Self::Sar`]) act on words, which a kernel body
+    /// cannot spell: they arise from lowering passes (`Gather`/`Reduce`/
+    /// transcendental expansion) and from a [`Bits`](crate::Bits) value.
     #[must_use]
     const fn is_dsl_method(self) -> bool {
         matches!(
@@ -709,7 +752,13 @@ impl OpKind {
             | Self::Shl
             | Self::Shr
             | Self::BitAnd
-            | Self::BitOr => 1,
+            | Self::BitOr
+            | Self::BitXor
+            | Self::ISub
+            | Self::IMin
+            | Self::IMax
+            | Self::Sar => 1,
+            Self::IMul => 10,
             // A reinterpretation is the same register: no instruction.
             Self::Bits | Self::Float => 0,
             // Dwrt must be rewritten away before extraction; price it so the
@@ -734,7 +783,9 @@ impl OpKind {
         }
     }
 
-    /// Returns true if the operation is commutative (a op b == b op a).
+    /// Returns true if the operation is commutative (a op b == b op a), among
+    /// the ops a rewrite rule may name. The word ops and the mask connectives
+    /// are not listed whatever their algebra: no rule names one.
     #[must_use]
     pub const fn is_commutative(self) -> bool {
         matches!(
@@ -743,7 +794,9 @@ impl OpKind {
         )
     }
 
-    /// Returns true if the operation is associative ((a op b) op c == a op (b op c)).
+    /// Returns true if the operation is associative ((a op b) op c == a op (b op c)),
+    /// among the ops a rewrite rule may name, as for [`Self::is_commutative`].
+    /// Which op a *fold* may combine with is [`Monoid`](crate::Monoid)'s.
     #[must_use]
     pub const fn is_associative(self) -> bool {
         matches!(self, Self::Add | Self::Mul | Self::Min | Self::Max)
@@ -787,6 +840,7 @@ impl OpKind {
     /// - Uniform/Param (unbound scalar slots — a uniform's value arrives per
     ///   call and a `Param` has none, so a generator cannot synthesize one
     ///   that evaluates)
+    /// - `BitXor`..`Sar` (word arithmetic — type-invalid on a float)
     #[must_use]
     pub const fn is_seed_op(self) -> bool {
         !matches!(
@@ -808,6 +862,12 @@ impl OpKind {
                 | Self::Reduce
                 | Self::Uniform
                 | Self::Param
+                | Self::BitXor
+                | Self::ISub
+                | Self::IMul
+                | Self::IMin
+                | Self::IMax
+                | Self::Sar
         )
     }
 
@@ -887,6 +947,12 @@ impl OpKind {
                 | Self::Shl
                 | Self::Shr
                 | Self::Bits
+                | Self::BitXor
+                | Self::ISub
+                | Self::IMul
+                | Self::IMin
+                | Self::IMax
+                | Self::Sar
         )
     }
 
@@ -974,17 +1040,23 @@ impl OpKind {
             Self::IAdd => a.wrapping_add(b),
             Self::BitAnd => a & b,
             Self::BitOr => a | b,
+            Self::BitXor => a ^ b,
+            Self::ISub => a.wrapping_sub(b),
+            Self::IMul => a.wrapping_mul(b),
+            Self::IMin => a.min(b),
+            Self::IMax => a.max(b),
             _ => return None,
         })
     }
 
     /// A shift of a word by a count, `None` if this is not a shift. `Shl` and
-    /// `Shr` fill with zeros.
+    /// `Shr` fill with zeros, `Sar` with the sign bit.
     fn eval_shift(self, word: i32, count: ShiftCount) -> Option<i32> {
         let bits = count.bits();
         Some(match self {
             Self::Shl => word << bits,
             Self::Shr => (word as u32 >> bits) as i32,
+            Self::Sar => word >> bits,
             _ => return None,
         })
     }
@@ -1536,6 +1608,12 @@ mod method_names {
             "bitor",
             "bits",
             "float",
+            "bitxor",
+            "isub",
+            "imul",
+            "imin",
+            "imax",
+            "sar",
         ] {
             assert!(
                 !names.contains(&op),
@@ -1690,6 +1768,12 @@ mod algebraic_properties {
         OpKind::Reduce,
         OpKind::Uniform,
         OpKind::Param,
+        OpKind::BitXor,
+        OpKind::ISub,
+        OpKind::IMul,
+        OpKind::IMin,
+        OpKind::IMax,
+        OpKind::Sar,
     ];
 
     #[test]
@@ -1719,6 +1803,12 @@ mod algebraic_properties {
         OpKind::Shl,
         OpKind::Shr,
         OpKind::Bits,
+        OpKind::BitXor,
+        OpKind::ISub,
+        OpKind::IMul,
+        OpKind::IMin,
+        OpKind::IMax,
+        OpKind::Sar,
     ];
 
     #[test]
@@ -1807,6 +1897,12 @@ mod algebraic_properties {
                 | OpKind::Shr
                 | OpKind::BitAnd
                 | OpKind::BitOr
+                | OpKind::BitXor
+                | OpKind::ISub
+                | OpKind::IMul
+                | OpKind::IMin
+                | OpKind::IMax
+                | OpKind::Sar
                 | OpKind::Dwrt
                 | OpKind::RawGather => 2,
 
@@ -2047,11 +2143,48 @@ mod eval_binary_arms {
         let word = Lit::Int(i32::MIN | 1);
         assert_eq!(OpKind::Shl.eval_binary(word, real(1.0)), Some(Lit::Int(2)));
         assert_eq!(OpKind::Shr.eval_binary(word, real(31.0)), Some(Lit::Int(1)));
-        for op in [OpKind::Shl, OpKind::Shr] {
+        assert_eq!(
+            OpKind::Sar.eval_binary(word, real(31.0)),
+            Some(Lit::Int(-1))
+        );
+        assert_eq!(
+            OpKind::Sar.eval_binary(Lit::Int(-7), real(1.0)),
+            Some(Lit::Int(-4)),
+            "toward negative infinity, not toward zero"
+        );
+        for op in [OpKind::Shl, OpKind::Shr, OpKind::Sar] {
             for count in [32.0, 33.0, -1.0, 1.5, f32::NAN] {
                 assert_eq!(op.eval_binary(word, real(count)), None, "{op:?} by {count}");
             }
             assert_eq!(op.eval_binary(word, Lit::Int(1)), None, "{op:?}");
+        }
+    }
+
+    /// The word arithmetic on the patterns where a signed, an unsigned and a
+    /// widened reading of it differ. Each expectation is a literal.
+    #[test]
+    fn word_arithmetic_wraps_and_compares_signed() {
+        const MIN: i32 = i32::MIN;
+        const MAX: i32 = i32::MAX;
+        for (op, a, b, want) in [
+            (OpKind::BitXor, 0b1100, 0b1010, 0b0110),
+            (OpKind::BitXor, -1, MIN, MAX),
+            (OpKind::ISub, MIN, 1, MAX),
+            (OpKind::ISub, 0, MIN, MIN),
+            (OpKind::IMul, MIN, -1, MIN),
+            (OpKind::IMul, 0x0001_0001, 0x0001_0001, 0x0002_0001),
+            (OpKind::IMul, -3, 5, -15),
+            (OpKind::IMin, -1, 0, -1),
+            (OpKind::IMin, MIN, MAX, MIN),
+            (OpKind::IMax, -1, 0, 0),
+            (OpKind::IMax, MIN, MAX, MAX),
+        ] {
+            let got = op.eval_binary(Lit::Int(a), Lit::Int(b));
+            assert_eq!(got, Some(Lit::Int(want)), "{op:?}({a}, {b})");
+            assert_eq!(op.eval_binary(real(1.0), real(2.0)), None, "{op:?}");
+            assert_eq!(op.eval_binary(Lit::Int(a), real(2.0)), None, "{op:?}");
+            let mask = Lit::Mask(true);
+            assert_eq!(op.eval_binary(mask, mask), None, "{op:?}");
         }
     }
 
@@ -2218,7 +2351,7 @@ mod fold_is_platform_specific {
             f32::INFINITY,
             f32::NEG_INFINITY,
         ] {
-            for op in [OpKind::Shl, OpKind::Shr] {
+            for op in [OpKind::Shl, OpKind::Shr, OpKind::Sar] {
                 assert_eq!(
                     op.fold_is_platform_specific(&[1.0, count]),
                     ShiftCount::from_literal(count).is_none(),

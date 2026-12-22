@@ -269,13 +269,16 @@ macro_rules! legal_ops {
 legal_ops! {
     /// One operand in, one lane out.
     UnaryOp { Neg, Abs, Sqrt, Rsqrt, Recip, Floor, Ceil, Round, TruncToInt, IntToFloat }
-    /// Two lanes in, a number or a bit pattern out (`IAdd`, `BitAnd` and
-    /// `BitOr` act on the bits).
-    BinaryOp { Add, Sub, Mul, Div, Min, Max, IAdd, BitAnd, BitOr }
+    /// Two lanes in, a number or a word out (from `IAdd` on, both operands are
+    /// read as words).
+    BinaryOp {
+        Add, Sub, Mul, Div, Min, Max,
+        IAdd, ISub, IMul, IMin, IMax, BitAnd, BitOr, BitXor,
+    }
     /// Two lanes in, a mask out.
     CompareOp { Lt, Le, Gt, Ge, Eq, Ne }
     /// A lane shifted by an immediate.
-    ShiftOp { Shl, Shr }
+    ShiftOp { Shl, Shr, Sar }
 }
 
 /// A bitwise op on two masks that leaves a mask: the part of [`BinaryOp`] a
@@ -302,9 +305,18 @@ impl BinaryOp {
         let op = match self {
             Self::BitAnd => MaskOp::And,
             Self::BitOr => MaskOp::Or,
-            Self::Add | Self::Sub | Self::Mul | Self::Div | Self::Min | Self::Max | Self::IAdd => {
-                return None;
-            }
+            Self::Add
+            | Self::Sub
+            | Self::Mul
+            | Self::Div
+            | Self::Min
+            | Self::Max
+            | Self::IAdd
+            | Self::ISub
+            | Self::IMul
+            | Self::IMin
+            | Self::IMax
+            | Self::BitXor => return None,
         };
         Some((op, a?, b?))
     }

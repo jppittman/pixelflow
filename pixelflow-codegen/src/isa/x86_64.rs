@@ -20,8 +20,9 @@ struct Feature {
 /// The floor: what the AVX2 tier (`emit/avx2.rs`) executes, every feature
 /// required.
 ///
-/// - `avx2` — the 256-bit integer forms: `vpaddd`/`vpslld`/`vpsrld ymm`
-///   (`IAdd`, `ShiftImm`), `vpmovzxbd ymm, xmm` (the lane iota),
+/// - `avx2` — the 256-bit integer forms: `vpaddd`/`vpsubd`/`vpmulld`/
+///   `vpminsd`/`vpmaxsd ymm` (`IAdd`, `ISub`, `IMul`, `IMin`, `IMax`),
+///   `vpslld`/`vpsrld`/`vpsrad ymm` (the shifts), `vpmovzxbd ymm, xmm` (the lane iota),
 ///   `vgatherdps ymm` (`Gather`), and `vbroadcastss ymm, xmm` from a
 ///   register (`Const`, `Uniform`), which is AVX2 where only the
 ///   memory-source form is AVX. AVX2 implies AVX, which is the rest of the

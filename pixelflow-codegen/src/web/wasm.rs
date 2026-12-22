@@ -334,6 +334,11 @@ impl Selection for Simd<'_> {
                     BinaryOp::IAdd => I32x4Add,
                     BinaryOp::BitAnd => V128And,
                     BinaryOp::BitOr => V128Or,
+                    BinaryOp::ISub => I32x4Sub,
+                    BinaryOp::IMul => I32x4Mul,
+                    BinaryOp::IMin => I32x4MinS,
+                    BinaryOp::IMax => I32x4MaxS,
+                    BinaryOp::BitXor => V128Xor,
                 },
             ),
             LaneOp::Compare(op, a, b) => c.binary(
@@ -354,6 +359,7 @@ impl Selection for Simd<'_> {
                 c.push(match op {
                     ShiftOp::Shl => I32x4Shl,
                     ShiftOp::Shr => I32x4ShrU,
+                    ShiftOp::Sar => I32x4ShrS,
                 });
             }
             LaneOp::Blend {

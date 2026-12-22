@@ -139,6 +139,12 @@ pub(super) enum Inst<S: Stage> {
         src: S::Read<Vector>,
         amount: u8,
     },
+    /// `sshr dst.4s, src.4s, #amount`: arithmetic, 1 to 32.
+    Sshr {
+        dst: S::Write<Vector>,
+        src: S::Read<Vector>,
+        amount: u8,
+    },
     /// `mov dst.16b, src.16b`: nothing when they are the same register.
     Mov {
         dst: S::Write<Vector>,
@@ -427,6 +433,11 @@ impl Inst<Selected> {
                 src: f.read(*src),
                 amount: *amount,
             },
+            Inst::Sshr { dst, src, amount } => Inst::Sshr {
+                dst: f.write(dst),
+                src: f.read(*src),
+                amount: *amount,
+            },
             Inst::Mov { dst, src } => Inst::Mov {
                 dst: f.write(dst),
                 src: f.read(*src),
@@ -651,16 +662,12 @@ impl<'m, B: IsaBackend> Inst<Bound<'m, B>> {
                 );
                 0x4F00_5400 | rd(dst) | rn(src) | ((u32::from(*amount) + 32) << 16)
             }
-            // `immh:immb` is `64 - amount`. Only counts in 1..=32 keep it
-            // inside 01xx, so anything else silently encodes a DIFFERENT
-            // element size and crosses lane boundaries.
+            // `USHR` and `SSHR`: one word but for the `U` bit.
             Inst::Ushr { dst, src, amount } => {
-                assert!(
-                    (1..=32).contains(amount),
-                    "aarch64 USHR .4S: shift {amount} is outside 1..=32 — the immediate would \
-                     encode a different element size, not a 32-bit lane shift"
-                );
-                0x6F20_0400 | rd(dst) | rn(src) | ((64 - u32::from(*amount)) << 16)
+                0x6F00_0400 | rd(dst) | rn(src) | right_shift_immediate(*amount)
+            }
+            Inst::Sshr { dst, src, amount } => {
+                0x4F00_0400 | rd(dst) | rn(src) | right_shift_immediate(*amount)
             }
             Inst::Mov { dst, src } => Alu::Orr as u32 | rd(dst) | rn(src) | rm(src),
             Inst::DupLane0 { dst, src } => 0x4E04_0400 | rd(dst) | rn(src),
@@ -986,6 +993,22 @@ fn compare_form(op: CompareOp) -> CompareForm {
     }
 }
 
+/// The `immh:immb` field of a right shift of a `.4S` lane: `64 - amount`.
+///
+/// # Panics
+///
+/// If `amount` is outside `1..=32`. Only those keep the field inside `01xx`;
+/// anything else silently encodes a different element size and crosses lane
+/// boundaries.
+fn right_shift_immediate(amount: u8) -> u32 {
+    assert!(
+        (1..=32).contains(&amount),
+        "aarch64 right shift .4S: shift {amount} is outside 1..=32 — the immediate would \
+         encode a different element size, not a 32-bit lane shift"
+    );
+    (64 - u32::from(amount)) << 16
+}
+
 fn arithmetic_alu(op: BinaryOp) -> Alu {
     match op {
         BinaryOp::Add => Alu::Fadd,
@@ -997,6 +1020,11 @@ fn arithmetic_alu(op: BinaryOp) -> Alu {
         BinaryOp::IAdd => Alu::AddI32,
         BinaryOp::BitAnd => Alu::And,
         BinaryOp::BitOr => Alu::Orr,
+        BinaryOp::ISub => Alu::SubI32,
+        BinaryOp::IMul => Alu::MulI32,
+        BinaryOp::IMin => Alu::Smin,
+        BinaryOp::IMax => Alu::Smax,
+        BinaryOp::BitXor => Alu::Eor,
     }
 }
 
@@ -1225,13 +1253,16 @@ impl IsaBackend for Neon {
                 });
                 result
             }
-            // `ushr` cannot say 0, which is the identity.
-            LaneOp::Shift(ShiftOp::Shr, src, 0) => src,
+            // Neither right shift can say 0, which is the identity.
+            LaneOp::Shift(ShiftOp::Shr | ShiftOp::Sar, src, 0) => src,
             LaneOp::Shift(ShiftOp::Shl, src, amount) => {
                 define(b, |dst| Inst::Shl { dst, src, amount })
             }
             LaneOp::Shift(ShiftOp::Shr, src, amount) => {
                 define(b, |dst| Inst::Ushr { dst, src, amount })
+            }
+            LaneOp::Shift(ShiftOp::Sar, src, amount) => {
+                define(b, |dst| Inst::Sshr { dst, src, amount })
             }
             // `ldr s, [block, #4·element]`, then spread.
             LaneOp::Uniform { base, element } => {

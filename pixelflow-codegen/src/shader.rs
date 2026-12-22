@@ -29,6 +29,9 @@ pub(crate) trait Dialect {
     fn int_to_float(bits: String) -> String;
     const TO_BITS: &'static str;
     const TO_REAL: &'static str;
+    /// Reinterpret a `u32` as the `i32` with its bits. [`Dialect::TO_BITS`] is
+    /// the way back.
+    const TO_SIGNED: &'static str;
     fn declare(line: usize, sort: Sort) -> String;
     fn select(no: String, yes: String, cond: String) -> String;
     fn uniform(&self, slot: usize) -> String;
@@ -112,6 +115,11 @@ impl Lane {
             Sort::Real => self.name(),
             Sort::Word | Sort::Mask => format!("{}({})", D::TO_REAL, self.bits::<D>()),
         }
+    }
+    /// The word as an `i32`, for the ops that read its sign. The rest of the
+    /// word arithmetic is on `u32`, which wraps in both languages.
+    fn signed<D: Dialect>(self) -> String {
+        format!("{}({})", D::TO_SIGNED, self.bits::<D>())
     }
     fn mask<D: Dialect>(self) -> String {
         match self.sort {
@@ -236,6 +244,11 @@ impl<D: Dialect> Selection for Shader<D> {
                         self.define(Sort::Mask, format!("{} {symbol} {}", x.name(), y.name()))
                     );
                 }
+                let word = |symbol| format!("{} {symbol} {}", a.bits::<D>(), b.bits::<D>());
+                let signed = |f| {
+                    let (to_bits, x, y) = (D::TO_BITS, a.signed::<D>(), b.signed::<D>());
+                    format!("{to_bits}({f}({x},{y}))")
+                };
                 let (x, y) = (a.real::<D>(), b.real::<D>());
                 match op {
                     BinaryOp::Add => format!("{x} + {y}"),
@@ -244,15 +257,14 @@ impl<D: Dialect> Selection for Shader<D> {
                     BinaryOp::Div => format!("{x} / {y}"),
                     BinaryOp::Min => format!("min({x},{y})"),
                     BinaryOp::Max => format!("max({x},{y})"),
-                    BinaryOp::IAdd => {
-                        return Ok(self.word(format!("{} + {}", a.bits::<D>(), b.bits::<D>())));
-                    }
-                    BinaryOp::BitAnd => {
-                        return Ok(self.word(format!("{} & {}", a.bits::<D>(), b.bits::<D>())));
-                    }
-                    BinaryOp::BitOr => {
-                        return Ok(self.word(format!("{} | {}", a.bits::<D>(), b.bits::<D>())));
-                    }
+                    BinaryOp::IAdd => return Ok(self.word(word("+"))),
+                    BinaryOp::ISub => return Ok(self.word(word("-"))),
+                    BinaryOp::IMul => return Ok(self.word(word("*"))),
+                    BinaryOp::BitAnd => return Ok(self.word(word("&"))),
+                    BinaryOp::BitOr => return Ok(self.word(word("|"))),
+                    BinaryOp::BitXor => return Ok(self.word(word("^"))),
+                    BinaryOp::IMin => return Ok(self.word(signed("min"))),
+                    BinaryOp::IMax => return Ok(self.word(signed("max"))),
                 }
             }
             LaneOp::Compare(op, a, b) => {
@@ -273,11 +285,13 @@ impl<D: Dialect> Selection for Shader<D> {
             }
             LaneOp::Shift(op, a, n) => {
                 self.read(a);
-                let shift = match op {
-                    ShiftOp::Shl => "<<",
-                    ShiftOp::Shr => ">>",
+                let expr = match op {
+                    ShiftOp::Shl => format!("{} << {n}u", a.bits::<D>()),
+                    ShiftOp::Shr => format!("{} >> {n}u", a.bits::<D>()),
+                    // `>>` on an `i32` shifts the sign in, in both languages.
+                    ShiftOp::Sar => format!("{}({} >> {n}u)", D::TO_BITS, a.signed::<D>()),
                 };
-                return Ok(self.word(format!("{} {shift} {n}u", a.bits::<D>())));
+                return Ok(self.word(expr));
             }
             LaneOp::MulAdd(a, b, c) => {
                 self.read(a);

@@ -10,8 +10,9 @@
 //!
 //! Scope: arithmetic, FMA, sqrt/recip/rsqrt, min/max, bitwise, comparisons,
 //! `If`, constant broadcast, the integer bit-manipulation atoms
-//! (`IAdd`/`BitAnd`/`BitOr`/`TruncToInt`/`IntToFloat`), and shifts by an
-//! immediate — so the exp/log lowering reaches this backend intact.
+//! (`BitAnd`/`BitOr`/`BitXor`/`TruncToInt`/`IntToFloat`), the word arithmetic
+//! (`IAdd`/`ISub`/`IMul`/`IMin`/`IMax`), and shifts by an immediate — so the
+//! exp/log lowering reaches this backend intact.
 //! A comparison is `vcmpps` into a mask register. [`Avx512`] keeps it in `k`
 //! ([`Lane`]) and widens it (`vpmovm2d`) only where an instruction has no mask
 //! form. Note `vpmovm2d` is AVX-512**DQ**, not F: an
@@ -719,5 +720,9 @@ mod tests {
             assert!(is_mask(bitwise(op)), "{op:?} on two masks is a mask");
             assert!(!is_mask(on_a_number(op)), "{op:?} on a number is a number");
         }
+        assert!(
+            !is_mask(bitwise(BinaryOp::BitXor)),
+            "a word, on any operands"
+        );
     }
 }

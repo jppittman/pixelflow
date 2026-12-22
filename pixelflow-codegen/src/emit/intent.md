@@ -44,7 +44,11 @@ Values are names, registers are resources, `encode` makes no choice; a lane is
   `RegisterFile::new` is `const` and refuses a contradictory declaration.
 - desloppify `registers-come-from-the-allocator`, `phases-in-order`, `simd-is-codegens`.
 - Tests in `pixelflow-codegen/tests/`: `stack_probe.rs`, `context_past_imm12.rs`,
-  `edges_x86_64.rs`, `cross_tier.rs`, run per tier by xtask's `isa-matrix`.
+  `edges_x86_64.rs`, `cross_tier.rs`, `word_domain_jit.rs` (every word op is
+  Rust's integer arithmetic, bit for bit), run per tier by xtask's `isa-matrix`.
+- Encoder bytes against `llvm-mc`: `x86_64.rs`'s
+  `a_word_op_encodes_as_the_assembler_says` (VEX and EVEX) and `mod.rs`'s
+  `a_word_op_is_its_neon_instruction`, which checks NEON from an x86 host.
 
 ## Behind
 - The lattice's rows, batches and lanes are loops `program/lattice.rs`'s

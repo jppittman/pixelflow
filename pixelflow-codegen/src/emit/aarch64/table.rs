@@ -58,6 +58,12 @@ pub(in crate::emit) enum Alu {
     AddI32 = 0x4EA0_8400,
     And = 0x4E20_1C00,
     Orr = 0x4EA0_1C00,
+    SubI32 = 0x6EA0_8400,
+    /// The low half of the product.
+    MulI32 = 0x4EA0_9C00,
+    Smin = 0x4EA0_6C00,
+    Smax = 0x4EA0_6400,
+    Eor = 0x6E20_1C00,
 }
 
 /// One-source vector operations: `dst = f(src)` across all lanes. The

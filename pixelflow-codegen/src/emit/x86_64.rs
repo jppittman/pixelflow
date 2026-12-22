@@ -874,8 +874,12 @@ pub(super) fn arithmetic<B: X86>(
         BinaryOp::Max => Alu::Max,
         BinaryOp::BitAnd => Alu::And,
         BinaryOp::BitOr => Alu::Or,
-        // Integer add on lane bit patterns (exp/log exponent arithmetic).
         BinaryOp::IAdd => Alu::IAdd,
+        BinaryOp::ISub => Alu::ISub,
+        BinaryOp::IMul => Alu::IMul,
+        BinaryOp::IMin => Alu::IMin,
+        BinaryOp::IMax => Alu::IMax,
+        BinaryOp::BitXor => Alu::Xor,
     };
     emit(b, |dst| Inst::Alu { op, dst, a, b: c })
 }
@@ -902,6 +906,7 @@ pub(super) fn shift<B: X86>(
     let direction = match op {
         ShiftOp::Shl => Direction::Left,
         ShiftOp::Shr => Direction::Right,
+        ShiftOp::Sar => Direction::SignedRight,
     };
     emit(b, |dst| Inst::Shift {
         direction,
@@ -1211,6 +1216,14 @@ pub(super) enum Alu {
     Xor,
     /// `vpaddd`: the integer-domain add.
     IAdd,
+    /// `vpsubd`
+    ISub,
+    /// `vpmulld`: the low half of the product.
+    IMul,
+    /// `vpminsd`
+    IMin,
+    /// `vpmaxsd`
+    IMax,
 }
 
 /// A one-source instruction: `op dst, src`.
@@ -1253,14 +1266,17 @@ pub(super) enum Rounding {
 pub(super) enum Direction {
     Left,
     Right,
+    /// The sign bit shifted in.
+    SignedRight,
 }
 
 impl Direction {
-    /// `0F 72 /6` is `pslld`, `/2` is `psrld`.
+    /// `0F 72 /6` is `pslld`, `/2` is `psrld`, `/4` is `psrad`.
     const fn digit(self) -> Digit {
         match self {
             Direction::Left => Digit(6),
             Direction::Right => Digit(2),
+            Direction::SignedRight => Digit(4),
         }
     }
 }
@@ -1536,6 +1552,10 @@ impl<S: Scheme> Opcode<S> {
             Alu::Or => Self::m0f(0x56),
             Alu::Xor => Self::m0f(0x57),
             Alu::IAdd => Self::m0f_66(0xFE),
+            Alu::ISub => Self::m0f_66(0xFA),
+            Alu::IMul => Self::m0f38_66(0x40),
+            Alu::IMin => Self::m0f38_66(0x39),
+            Alu::IMax => Self::m0f38_66(0x3D),
         }
     }
 
@@ -2276,5 +2296,82 @@ mod tests {
         let twice = labels.mint();
         let code = assembled(vec![Item::Bind(twice), Item::Bind(twice)], labels);
         unreachable!("assembled {} bytes around a label bound twice", code.len());
+    }
+
+    /// A register by its number, for a test of the encoding alone.
+    #[derive(Copy, Clone)]
+    struct Numbered(u8);
+
+    impl RegField for Numbered {
+        fn field(self) -> u8 {
+            self.0
+        }
+    }
+
+    /// `op r0, r1, r2` under both prefixes, for each word op, against the
+    /// bytes `llvm-mc --show-encoding` gives for `ymm` and for `zmm`.
+    #[test]
+    fn a_word_op_encodes_as_the_assembler_says() {
+        let [r0, r1, r2] = [0, 1, 2].map(Numbered);
+        for (op, vex, evex) in [
+            (
+                Alu::ISub,
+                &[0xc5, 0xf5, 0xfa, 0xc2][..],
+                &[0x62, 0xf1, 0x75, 0x48, 0xfa, 0xc2][..],
+            ),
+            (
+                Alu::IMul,
+                &[0xc4, 0xe2, 0x75, 0x40, 0xc2],
+                &[0x62, 0xf2, 0x75, 0x48, 0x40, 0xc2],
+            ),
+            (
+                Alu::IMin,
+                &[0xc4, 0xe2, 0x75, 0x39, 0xc2],
+                &[0x62, 0xf2, 0x75, 0x48, 0x39, 0xc2],
+            ),
+            (
+                Alu::IMax,
+                &[0xc4, 0xe2, 0x75, 0x3d, 0xc2],
+                &[0x62, 0xf2, 0x75, 0x48, 0x3d, 0xc2],
+            ),
+            (
+                Alu::Xor,
+                &[0xc5, 0xf4, 0x57, 0xc2],
+                &[0x62, 0xf1, 0x74, 0x48, 0x57, 0xc2],
+            ),
+        ] {
+            assert_eq!(Vex::alu(op).rrr(r0, r1, r2).as_bytes(), vex, "{op:?}");
+            assert_eq!(Evex::alu(op).rrr(r0, r1, r2).as_bytes(), evex, "{op:?}");
+        }
+
+        // `vpmulld ymm11, ymm10, ymm9` and `vpmulld zmm17, zmm25, zmm9`: the
+        // registers whose high bits live in the prefix.
+        assert_eq!(
+            Vex::alu(Alu::IMul)
+                .rrr(Numbered(11), Numbered(10), Numbered(9))
+                .as_bytes(),
+            [0xc4, 0x42, 0x2d, 0x40, 0xd9]
+        );
+        assert_eq!(
+            Evex::alu(Alu::IMul)
+                .rrr(Numbered(17), Numbered(25), Numbered(9))
+                .as_bytes(),
+            [0x62, 0xc2, 0x35, 0x40, 0x40, 0xc9]
+        );
+    }
+
+    /// `vpsrad r0, r1, 6`, the shift that keeps the sign: `/4`.
+    #[test]
+    fn an_arithmetic_right_shift_encodes_as_the_assembler_says() {
+        let digit = Direction::SignedRight.digit();
+        let (r0, r1) = (Numbered(0), Numbered(1));
+        assert_eq!(
+            Vex::m0f_66(0x72).imm(6).rrr(digit, r0, r1).as_bytes(),
+            [0xc5, 0xfd, 0x72, 0xe1, 0x06]
+        );
+        assert_eq!(
+            Evex::m0f_66(0x72).imm(6).rrr(digit, r0, r1).as_bytes(),
+            [0x62, 0xf1, 0x7d, 0x48, 0x72, 0xe1, 0x06]
+        );
     }
 }

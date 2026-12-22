@@ -10,9 +10,8 @@ for (§4); that is the input of `select` (§10).
 - Schedule the guards chosen by runtime search. Search offers common
   guards for priority chains before extraction in
   [alternatives.rs](../../../pixelflow-search/src/runtime/alternatives.rs).
-- The vocabulary every stage between the arena and the machine shares. A
-  constant keeps its sort (`ScheduledOp::Const(Lit)`): a register holds its
-  bits, a shader also needs its type.
+- The vocabulary every stage between the arena and the machine shares; a
+  constant keeps its sort (`ScheduledOp::Const(Lit)`), which a shader prints.
 - Which scope computes a value: the outermost one binding every binder in its
   variance. Hoisting is this, the apply rule, for every fold at once (`Nest`).
 - `Own` places a value at the lowest common ancestor of the

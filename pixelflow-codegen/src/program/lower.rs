@@ -385,11 +385,11 @@ pub(crate) fn arena_to_schedule(
                 continue;
             }
             (ExprData::Op(op), &[child]) => ScheduledOp::Unary(legal(*op), map_child(child)),
-            // Shl/Shr fold their Const shift-count operand into an immediate, so
+            // Shl/Shr/Sar fold their Const shift-count operand into an immediate, so
             // the count never becomes a scheduled value (matching the imm-only
             // hardware shift encoders). The count const may still appear as its
             // own schedule entry (harmless/unused) if shared.
-            (ExprData::Op(op @ (OpKind::Shl | OpKind::Shr)), &[a, b]) => {
+            (ExprData::Op(op @ (OpKind::Shl | OpKind::Shr | OpKind::Sar)), &[a, b]) => {
                 let amount = match *b {
                     ExprData::Const(Lit::Real(v)) => shift_immediate(*op, v),
                     _ => panic!(

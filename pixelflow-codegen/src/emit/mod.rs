@@ -1645,6 +1645,51 @@ mod tests {
         compile_for::<avx512::Avx512>(a.term(root), POINT).expect("AVX-512 emit");
     }
 
+    /// Each word op is its one NEON instruction. The expected words are
+    /// `llvm-mc --triple=aarch64 --show-encoding`'s for `v0, v1, v2`, with
+    /// their register fields cleared: which registers the allocator picks is
+    /// not this test's. NEON runs on no x86 host, so the encoding is what can
+    /// be checked from one.
+    #[test]
+    fn a_word_op_is_its_neon_instruction() {
+        /// `Rd`, `Rn` and `Rm`: bits 0..5, 5..10 and 16..21.
+        const THREE_REGISTERS: u32 = 0x001F_03FF;
+        /// `Rd` and `Rn`, beside an immediate where `Rm` would be.
+        const TWO_REGISTERS: u32 = 0x0000_03FF;
+        const COUNT: f32 = 6.0;
+
+        let emits = |op: OpKind, encoding: u32, registers: u32| {
+            let mut a = ExprArena::new();
+            let [x, y] = [0, 1].map(|axis| a.push_var(axis));
+            let [x, y] = [x, y].map(|real| a.push_unary(OpKind::Bits, real));
+            let rhs = if op == OpKind::Sar {
+                a.push_const(COUNT)
+            } else {
+                y
+            };
+            let root = a.push_binary(op, x, rhs);
+            let compiled = compile_for::<aarch64::Neon>(a.term(root), POINT).expect("NEON emit");
+            let (words, rest) = compiled.code.as_bytes().as_chunks::<4>();
+            assert!(rest.is_empty(), "an instruction is four bytes");
+            assert!(
+                words
+                    .iter()
+                    .any(|word| u32::from_le_bytes(*word) & !registers == encoding & !registers),
+                "{op:?} emitted no {encoding:#010x}"
+            );
+        };
+        for (op, encoding) in [
+            (OpKind::BitXor, 0x6e22_1c20),
+            (OpKind::ISub, 0x6ea2_8420),
+            (OpKind::IMul, 0x4ea2_9c20),
+            (OpKind::IMin, 0x4ea2_6c20),
+            (OpKind::IMax, 0x4ea2_6420),
+        ] {
+            emits(op, encoding, THREE_REGISTERS);
+        }
+        emits(OpKind::Sar, 0x4f3a_0420, TWO_REGISTERS);
+    }
+
     /// A fold whose bound is a value, on every backend from this host: the
     /// guard's arms around a loop whose counter starts at one lane and ends at
     /// another. Three shapes that reach what a literal fold never does: a

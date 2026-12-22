@@ -26,6 +26,7 @@ impl Dialect for Wgsl<'_> {
     const RSQRT: &str = "inverseSqrt";
     const TO_BITS: &str = "bitcast<u32>";
     const TO_REAL: &str = "bitcast<f32>";
+    const TO_SIGNED: &str = "bitcast<i32>";
     fn trunc(value: String) -> String {
         format!("u32(i32({value}))")
     }
@@ -213,6 +214,34 @@ mod tests {
         .unwrap();
         assert!(wgsl.contains("1065353216u"), "{wgsl}");
         assert!(!wgsl.contains("bitcast<"), "{wgsl}");
+    }
+
+    /// The word ops wrap on `u32`, and the three that read a sign do it on
+    /// `i32` and come back: WGSL's `min`, `max` and `>>` are the signed ones
+    /// there.
+    #[test]
+    fn a_word_op_is_unsigned_unless_it_reads_the_sign() {
+        for (op, spelled) in [
+            (OpKind::BitXor, " ^ v"),
+            (OpKind::ISub, " - v"),
+            (OpKind::IMul, " * v"),
+            (OpKind::IMin, "bitcast<u32>(min(bitcast<i32>(v"),
+            (OpKind::IMax, "bitcast<u32>(max(bitcast<i32>(v"),
+            (OpKind::Sar, "bitcast<u32>(bitcast<i32>(v"),
+        ] {
+            let mut a = ExprArena::new();
+            let x = a.push_var(0);
+            let left = a.push_unary(OpKind::TruncToInt, x);
+            let right = if op == OpKind::Sar {
+                a.push_const(3.0)
+            } else {
+                a.push_lit(pixelflow_ir::Lit::Int(-9))
+            };
+            let root = a.push_binary(op, left, right);
+            let wgsl = pixels(&a, root, &[]).unwrap();
+            let body = wgsl.lines().filter(|line| line.contains(spelled));
+            assert_eq!(body.count(), 1, "{op:?}: {wgsl}");
+        }
     }
 
     #[test]

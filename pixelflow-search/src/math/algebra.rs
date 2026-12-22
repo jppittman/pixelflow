@@ -1247,15 +1247,15 @@ mod platform_specific_fold_tests {
     }
 
     /// A shift folds over a constant operand by the count it carries, to the
-    /// value the op evaluates to, in either direction; an operand that is not
+    /// value the op evaluates to, in every direction; an operand that is not
     /// a constant leaves nothing to fold.
     #[test]
     fn a_shift_folds_by_the_count_its_node_carries() {
         use crate::egraph::ShiftDirection;
         use pixelflow_ir::ShiftCount;
 
-        let operand = Lit::Int(0x3fc0_0001);
-        for direction in [ShiftDirection::Left, ShiftDirection::Right] {
+        let operand = Lit::Int(i32::MIN | 0x3fc0_0001);
+        for direction in ShiftDirection::ALL {
             for bits in 0..ShiftCount::WORD_BITS {
                 let count = ShiftCount::from_literal(bits as f32).expect("in range");
                 let mut eg = EGraph::new();
@@ -1287,6 +1287,28 @@ mod platform_specific_fold_tests {
         };
         let id = eg.add(node);
         assert!(ConstantFold.apply(&eg, id, &node).is_none());
+    }
+
+    /// The word arithmetic folds two integers to the integer it wraps to, and
+    /// declines a real operand: its bits are a word only through `Bits`.
+    #[test]
+    fn a_word_op_folds_integers_and_only_integers() {
+        const MIN: i32 = i32::MIN;
+        for (op, a, b, want) in [
+            (OpKind::BitXor, -1, MIN, i32::MAX),
+            (OpKind::ISub, MIN, 1, i32::MAX),
+            (OpKind::IMul, MIN, -1, MIN),
+            (OpKind::IMin, MIN, 0, MIN),
+            (OpKind::IMax, -1, 0, 0),
+        ] {
+            assert_eq!(
+                folds_lit(op, &[Lit::Int(a), Lit::Int(b)]),
+                Some(Lit::Int(want)),
+                "{op:?}({a}, {b})"
+            );
+            assert_eq!(folds_lit(op, &[Lit::Real(1.0), Lit::Real(2.0)]), None);
+            assert_eq!(folds_lit(op, &[Lit::Int(a), Lit::Real(2.0)]), None);
+        }
     }
 
     /// The folder runs on the BUILD host; the constant it bakes in executes on

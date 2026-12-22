@@ -1112,9 +1112,17 @@ fn diff_node(arena: &mut ExprArena, id: ExprId, rules: &Rules) -> Result<ExprId,
             }
             OpKind::Dwrt => Err("lower_dwrt: nested Dwrt survived lowering (internal invariant)"),
             OpKind::RawGather => rules.tabulation(arena, &[b]),
-            OpKind::IAdd | OpKind::Shl | OpKind::Shr | OpKind::BitAnd | OpKind::BitOr => {
-                Err("lower_dwrt: cannot differentiate integer/bit-manipulation ops")
-            }
+            OpKind::IAdd
+            | OpKind::Shl
+            | OpKind::Shr
+            | OpKind::BitAnd
+            | OpKind::BitOr
+            | OpKind::BitXor
+            | OpKind::ISub
+            | OpKind::IMul
+            | OpKind::IMin
+            | OpKind::IMax
+            | OpKind::Sar => Err("lower_dwrt: cannot differentiate integer/bit-manipulation ops"),
             _ => Err("lower_dwrt: no derivative rule for this binary op"),
         },
 
@@ -2277,9 +2285,9 @@ mod dwrt_tests {
             }
         }
 
-        // IAdd/Shl/Shr/BitAnd/BitOr: integer/bit-manipulation primitives, at
+        // IAdd/Shl/Shr/BitAnd/BitOr and the word arithmetic, at
         // the binary-op level. Each is its own alternative in the grouped arm,
-        // so testing only `IAdd` would let any of the other four fall through
+        // so testing only `IAdd` would let any of the others fall through
         // to the generic per-arity fallback — a different message, or worse, a
         // derivative — while this test still passed.
         for op in [
@@ -2288,6 +2296,12 @@ mod dwrt_tests {
             OpKind::Shr,
             OpKind::BitAnd,
             OpKind::BitOr,
+            OpKind::BitXor,
+            OpKind::ISub,
+            OpKind::IMul,
+            OpKind::IMin,
+            OpKind::IMax,
+            OpKind::Sar,
         ] {
             let mut a = ExprArena::new();
             let x = a.push_var(0);

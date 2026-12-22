@@ -154,12 +154,14 @@ Decided in: `archive/plans/2026-09-06-lattice-is-the-index.md`,
 ⟦Reduce{⊕, i ∈ [lo, hi), body}⟧ = ⊕_{i ∈ [lo, hi)} ⟦body⟧[i]
 ```
 
-`⊕` is a monoid (`+`, `×`, `min`, `max`, `∧`, `∨`); each bound is a literal,
+`⊕` is a monoid (`+`, `×`, `min`, `max` on reals, `∧`, `∨` on masks, and `+`
+mod 2³² and exclusive or on words, both from `0`); each bound is a literal,
 which the node holds, or a term, a child after the body, fixed before the
 lattice is traversed and reading no coordinate and no lattice binder; the
 equation holds where every bound is a count, an integer in `0..=2²⁴`, and a
 fold over `+`, `×`, `min` or `max` with a bound that is none (a fraction, a
-negative, NaN, an infinity) is NaN, while `∧`, `∨` take literal bounds only;
+negative, NaN, an infinity) is NaN, while a mask or a word fold, with no NaN
+to answer with, takes literal bounds only;
 the monoid, the binder and the literal bounds are the node's identity, so
 hash-consing is on exactly the fold's meaning. `⊕` over a set has no
 accumulator and no order: that absence is what lets the e-graph reassociate

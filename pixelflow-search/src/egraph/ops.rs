@@ -31,7 +31,7 @@ use pixelflow_ir::OpKind;
 /// - `Reduce` is held as its own node, `ENode::Reduce`, which carries its fold
 ///   header as a parameter; it is not an op over operands that a rule could name.
 /// - `Tuple` has no fixed arity, which an inline-operand node cannot hold.
-/// - `Shl` and `Shr` are held as `ENode::Shift`, which carries the count as a
+/// - `Shl`, `Shr` and `Sar` are held as `ENode::Shift`, which carries the count as a
 ///   parameter; they are not operations over operand classes, so no rule
 ///   could name one.
 /// - `Bits` and `Float`, the reinterpretations, are integer-domain ops like
@@ -96,7 +96,13 @@ pub fn template_may_name(kind: OpKind) -> bool {
         | OpKind::BitAnd
         | OpKind::BitOr
         | OpKind::Bits
-        | OpKind::Float => false,
+        | OpKind::Float
+        | OpKind::BitXor
+        | OpKind::ISub
+        | OpKind::IMul
+        | OpKind::IMin
+        | OpKind::IMax
+        | OpKind::Sar => false,
     }
 }
 
@@ -135,6 +141,8 @@ impl Vocabulary {
     ///   or-fold, builds a `u32` pixel per lane; the production frame kernel
     ///   compiles with no CSE across its four channels unless these enter the
     ///   e-graph.
+    /// - The word arithmetic, `BitXor`..`Sar`, joins them for the same reason:
+    ///   a kernel over packed words shares its subterms only if they are held.
     ///
     /// No rewrite rule targets any of them, but admission is not fold-opacity:
     /// `ConstantFold` reads any `ENode::Op` or `ENode::Shift`, so every admitted
@@ -142,7 +150,7 @@ impl Vocabulary {
     /// what the backends emit?" `OpKind::fold_is_platform_specific` is where
     /// that answer lives; being unnameable by a template guards nothing.
     ///
-    /// `Shl`/`Shr` are held as `ENode::Shift`, whose count is a `ShiftCount`:
+    /// `Shl`/`Shr`/`Sar` are held as `ENode::Shift`, whose count is a `ShiftCount`:
     /// [`insert`](fn@super::insert) declines a shift whose count is not a
     /// literal [`ShiftCount`](pixelflow_ir::ShiftCount), and extraction
     /// writes the count back as the `Const` the emitter's immediate-only
@@ -163,6 +171,12 @@ impl Vocabulary {
                     | OpKind::Shr
                     | OpKind::Bits
                     | OpKind::Float
+                    | OpKind::BitXor
+                    | OpKind::ISub
+                    | OpKind::IMul
+                    | OpKind::IMin
+                    | OpKind::IMax
+                    | OpKind::Sar
             );
         // Opaque in both: representable as structure (two gathers hash-cons
         // into one e-class iff buffer identity and all three operands match),
@@ -218,7 +232,7 @@ mod tests {
         OpKind::Dwrt,
     ];
 
-    const RUNTIME_ONLY: [OpKind; 9] = [
+    const RUNTIME_ONLY: [OpKind; 15] = [
         OpKind::TruncToInt,
         OpKind::IntToFloat,
         OpKind::IAdd,
@@ -228,6 +242,12 @@ mod tests {
         OpKind::BitOr,
         OpKind::Bits,
         OpKind::Float,
+        OpKind::BitXor,
+        OpKind::ISub,
+        OpKind::IMul,
+        OpKind::IMin,
+        OpKind::IMax,
+        OpKind::Sar,
     ];
 
     fn frozen(vocabulary: Vocabulary) -> Vec<OpKind> {
