@@ -147,7 +147,7 @@ fn dump_arena(arena: &ExprArena, root: ExprId, name: &str, path: &std::path::Pat
             continue;
         }
         let kids = n.kids();
-        match (*n, &*kids) {
+        match (n.get(), &*kids) {
             (ExprData::Placeholder(identity), _) => {
                 panic!("dump: fold index scope {identity} escaped without its binder")
             }

@@ -37,14 +37,13 @@ use pixelflow_runtime::vsync_actor::{RenderedResponse, VsyncCommand};
 
 #[test]
 fn a_command_converts_into_the_control_lane() {
-    let msg: Message<RenderedResponse, VsyncCommand, std::convert::Infallible> =
-        VsyncCommand::Start.into();
+    let msg: Message<RenderedResponse, VsyncCommand, !> = VsyncCommand::Start.into();
     assert!(matches!(msg, Message::Control(VsyncCommand::Start)));
 }
 
 #[test]
 fn a_rendered_response_converts_into_the_data_lane() {
-    let msg: Message<RenderedResponse, VsyncCommand, std::convert::Infallible> = RenderedResponse {
+    let msg: Message<RenderedResponse, VsyncCommand, !> = RenderedResponse {
         frame_number: 1,
         rendered_at: Instant::now(),
     }

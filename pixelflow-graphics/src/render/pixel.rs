@@ -75,3 +75,17 @@ impl Pixel for u32 {
         Some([0, 8, 16, 24])
     }
 }
+
+/// The byte lanes `P` packs into.
+///
+/// # Panics
+///
+/// Panics for a `P` with no packed RGBA form.
+pub(crate) fn packed_shifts_of<P: Pixel>(what: &str) -> [u32; 4] {
+    P::packed_shifts().unwrap_or_else(|| {
+        panic!(
+            "{what}: {} has no byte lanes to pack RGBA into",
+            core::any::type_name::<P>()
+        )
+    })
+}

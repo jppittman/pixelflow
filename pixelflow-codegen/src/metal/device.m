@@ -3,7 +3,8 @@
 #import <IOSurface/IOSurface.h>
 
 @interface PFProgram : NSObject
-@property(nonatomic, strong) NSMutableArray<id<MTLBuffer>> *tables;
+// Each entry is a GPU buffer or NSNull while awaiting its first binding.
+@property(nonatomic, strong) NSMutableArray *tables;
 @property(nonatomic, strong) id<MTLBuffer> output;
 @property(nonatomic, strong) id<MTLBuffer> inputs;
 @property(nonatomic, strong) id<MTLComputePipelineState> pipeline;
@@ -58,6 +59,31 @@ bool pf_add_table(void *handle, const float *data, size_t bytes) {
         [program.tables addObject:table];
         return true;
     }
+}
+
+bool pf_add_parameter(void *handle) {
+    PFProgram *program = (__bridge PFProgram *)handle;
+    if (!program.tables) return false;
+    [program.tables addObject:NSNull.null];
+    return true;
+}
+
+bool pf_bind_plane(void *handle, size_t slot, void *storage) {
+    PFProgram *program = (__bridge PFProgram *)handle;
+    id<MTLBuffer> table = (__bridge id<MTLBuffer>)storage;
+    if (slot >= program.tables.count || !table || table.device != program.queue.device)
+        return false;
+    program.tables[slot] = table;
+    return true;
+}
+
+// Transfer the completed buffer. Future dispatches of this program allocate
+// a distinct output, even if another program still holds a reader.
+void *pf_take_plane(void *handle) {
+    PFProgram *program = (__bridge PFProgram *)handle;
+    id<MTLBuffer> completed = program.output;
+    program.output = nil;
+    return (__bridge_retained void *)completed;
 }
 
 void pf_release(void *handle) {
@@ -126,8 +152,14 @@ bool pf_dispatch(void *handle, uint32_t width, uint32_t height, uint32_t rows, c
             [encoder setBuffer:program.output offset:0 atIndex:0];
         [encoder setBuffer:inputs offset:0 atIndex:1];
         NSUInteger slot = 2;
-        for (id<MTLBuffer> table in program.tables)
+        for (id table in program.tables) {
+            if (table == NSNull.null) {
+                [encoder endEncoding];
+                failure(message, capacity, @"unbound Metal plane", nil);
+                return false;
+            }
             [encoder setBuffer:table offset:0 atIndex:slot++];
+        }
         NSUInteger lanes = program.pipeline.threadExecutionWidth;
         if (!rows || height % rows) {
             snprintf(message, capacity, "invalid Metal thread height %u for %u rows", rows, height);

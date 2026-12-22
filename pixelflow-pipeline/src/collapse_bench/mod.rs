@@ -421,7 +421,10 @@ fn dummy_context(
     let uniforms: Vec<f32> = if arena.uniforms().is_empty() {
         vec![corpus::CORPUS_ARG]
     } else {
-        arena.uniforms().iter().map(|u| u.default).collect()
+        pixelflow_ir::Bindings::new(arena.uniforms())
+            .values()
+            .unwrap_or_else(|open| panic!("collapse bench: {open}"))
+            .to_vec()
     };
     (buffers, uniforms)
 }

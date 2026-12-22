@@ -47,6 +47,12 @@ pub(crate) fn compile(
 }
 
 impl CompiledKernel {
+    /// Emitted Wasm module bytes (parallel to native `CompiledKernel::as_bytes`).
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
     /// Stable entry identity and module bytes for linking on another agent.
     #[must_use]
     pub fn module(&self) -> (usize, &[u8]) {

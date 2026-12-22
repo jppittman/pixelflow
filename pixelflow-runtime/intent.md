@@ -7,11 +7,11 @@ language: it is the actors, threads and drivers around a collapse.
 
 ## Browser
 
-The [browser host](web/README.md) drives [WebOps](src/platform/web.rs) from
-callbacks. The [session](src/platform/web/session.rs) retains the last scene
-for renderer changes. The [worklet](src/audio/backend/worklet.rs) pulls the
+The [browser host](src/platform/web/README.md) drives [WebOps](src/platform/web/mod.rs) from
+callbacks (`WebWaker` and `WebWorkers`). The [session](src/platform/web/session.rs)
+submits `Scene::Packed` and `Scene::WebGpu` frames. The [worklet](src/audio/backend/worklet.rs) pulls the
 Rust mixer at device rate. [Foldlight](examples/foldlight/web/README.md)
-exercises both renderers and separate music and effect windows.
+exercises CPU and WebGPU scenes with separate music and effect windows.
 
 ## Owns
 - `AudioScene` binds sounds and creates or pools independent `AudioWindow` ports.
@@ -32,9 +32,9 @@ exercises both renderers and separate music and effect windows.
   and `VsyncCore` transducers. Native refresh events drive pacing.
 - The engine's wiring, including the driver on the main thread, the engine,
   the hosted render coordinator and the renderer.
-- Input vocabulary (`KeySymbol`, `Modifiers`), application registration
-  (`register` for an external `Application`, `register_transducer` for an
-  inline machine), and the first `isa::detect()` call (`Troupe::with_config`).
+- Input (`KeySymbol`, `Modifiers`), `register` for external applications,
+  `register_transducer` for inline machines, and the first `isa::detect()`.
+  `EngineTroupe::with_tab_navigation` publishes the screen's Tab policy.
 
 ## Never
 - No terminal logic (PTY, ANSI, cell) and no dependency on `core-term`.
