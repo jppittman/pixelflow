@@ -8,3 +8,16 @@ use super::Isa;
 pub(super) fn runnable() -> Result<&'static [Isa], &'static str> {
     Ok(&[Isa::Neon])
 }
+
+/// The tiers an aarch64 binary links: NEON, its only one. The x86-64 tiers'
+/// bytes are dropped here, at the seam, and never reach the binary.
+///
+/// Not public API: the expansion of an ahead-of-time kernel (`crate::aot`)
+/// calls this with every tier's code, and the target keeps what it can run.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __static_tiers {
+    (avx2: $avx2:literal, avx512: $avx512:literal, neon: $neon:literal $(,)?) => {
+        &[($crate::isa::Isa::Neon, $crate::__static_text!($neon))]
+    };
+}

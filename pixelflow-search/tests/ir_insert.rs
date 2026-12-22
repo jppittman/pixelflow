@@ -15,7 +15,7 @@ use pixelflow_search::runtime::optimize_runtime;
 fn uniform(default: f32) -> UniformDecl {
     UniformDecl {
         id: UniformIdentity::mint(),
-        default,
+        default: Some(default),
     }
 }
 
@@ -190,7 +190,7 @@ fn a_param_is_held_by_the_macro_vocabulary_and_declined_by_the_runtime_one() {
 #[test]
 fn a_reference_is_declined_by_every_vocabulary() {
     let named = Kernel::x().mul(&Kernel::constant(3.0)).by_ref();
-    let key = KernelStore::intern(&Kernel::x().mul(&Kernel::constant(3.0)));
+    let key = KernelStore::intern(&Kernel::x().mul(&Kernel::constant(3.0))).key();
 
     for vocab in [Vocabulary::Runtime, Vocabulary::Templates] {
         let mut eg = EGraph::new();

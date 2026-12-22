@@ -385,20 +385,20 @@ fn hash_cons(arena: &ExprArena, root: ExprId) -> (ExprArena, ExprId) {
             map[c].expect("hash_cons: child after parent")
         };
         let kids = node.kids();
-        let (key, build): (Key, Build) = match (*node, &*kids) {
+        let (key, build): (Key, Build) = match (node.get(), &*kids) {
             (ExprData::Placeholder(identity), _) => {
                 panic!("hash_cons: fold index scope {identity} escaped without its binder")
             }
-            (ExprData::Var(i), _) => (Key::Var(i), Box::new(move |a| a.push_var(i))),
-            (ExprData::Const(v), _) => (Key::Const(v), Box::new(move |a| a.push_lit(v))),
-            (ExprData::Param(i), _) => (Key::Param(i), Box::new(move |a| a.push_param(i))),
-            (ExprData::Buffer(b), _) => (Key::Buffer(b.0), Box::new(move |a| a.push_buffer(b))),
-            (ExprData::Uniform(u), _) => (Key::Uniform(u.0), Box::new(move |a| a.push_uniform(u))),
+            (&ExprData::Var(i), _) => (Key::Var(i), Box::new(move |a| a.push_var(i))),
+            (&ExprData::Const(v), _) => (Key::Const(v), Box::new(move |a| a.push_lit(v))),
+            (&ExprData::Param(i), _) => (Key::Param(i), Box::new(move |a| a.push_param(i))),
+            (&ExprData::Buffer(b), _) => (Key::Buffer(b.0), Box::new(move |a| a.push_buffer(b))),
+            (&ExprData::Uniform(u), _) => (Key::Uniform(u.0), Box::new(move |a| a.push_uniform(u))),
             (ExprData::Ref(k) | ExprData::Apply(k), _) => panic!(
                 "hash_cons: Ref({k:?}) names a kernel interned in this process; \
                  corpus arenas are self-contained, so expand_refs first"
             ),
-            (ExprData::Reduce(header), &[body, ref values @ ..]) => {
+            (&ExprData::Reduce(header), &[body, ref values @ ..]) => {
                 let body = m(body, &map);
                 let values: Vec<ExprId> = values.iter().map(|&child| m(child, &map)).collect();
                 // The key is the header's bits and the children's ids.
@@ -414,25 +414,25 @@ fn hash_cons(arena: &ExprArena, root: ExprId) -> (ExprArena, ExprId) {
             (ExprData::Reduce(_), children) => {
                 panic!("hash_cons: a fold with no body: {children:?}")
             }
-            (ExprData::Op(k), &[c]) => {
+            (&ExprData::Op(k), &[c]) => {
                 let c = m(c, &map);
                 (Key::Op(k, vec![c]), Box::new(move |a| a.push_unary(k, c)))
             }
-            (ExprData::Op(k), &[x, y]) => {
+            (&ExprData::Op(k), &[x, y]) => {
                 let (x, y) = (m(x, &map), m(y, &map));
                 (
                     Key::Op(k, vec![x, y]),
                     Box::new(move |a| a.push_binary(k, x, y)),
                 )
             }
-            (ExprData::Op(k), &[x, y, z]) => {
+            (&ExprData::Op(k), &[x, y, z]) => {
                 let (x, y, z) = (m(x, &map), m(y, &map), m(z, &map));
                 (
                     Key::Op(k, vec![x, y, z]),
                     Box::new(move |a| a.push_ternary(k, x, y, z)),
                 )
             }
-            (ExprData::Op(k), kids @ ([] | [_, _, _, _, ..])) => {
+            (&ExprData::Op(k), kids @ ([] | [_, _, _, _, ..])) => {
                 let kids: Vec<ExprId> = kids.iter().map(|&c| m(c, &map)).collect();
                 (
                     Key::Op(k, kids.clone()),
@@ -449,7 +449,7 @@ fn hash_cons(arena: &ExprArena, root: ExprId) -> (ExprArena, ExprId) {
     )
 }
 
-fn reach_set(arena: &ExprArena, root: ExprId) -> HashSet<Node<'_, ExprData>> {
+fn reach_set(arena: &ExprArena, root: ExprId) -> Vec<Node<'_, ExprData>> {
     arena.at(root).descendants().collect()
 }
 
@@ -557,11 +557,11 @@ fn census(arena: &ExprArena, root: ExprId) -> Census {
             gathers += 1;
         }
         let kids = node.kids();
-        if let (ExprData::Op(OpKind::If), &[m, a, b]) = (*node, &*kids) {
+        if let (ExprData::Op(OpKind::If), &[m, a, b]) = (node.get(), &*kids) {
             selects.push((m, a, b));
         }
     }
-    let mut mask_uses: HashMap<Node<'_, ExprData>, usize> = HashMap::new();
+    let mut mask_uses: HashMap<ExprId, usize> = HashMap::new();
     let mut cfs = 0;
     let mut arm_t = Vec::new();
     let mut arm_f = Vec::new();
@@ -570,12 +570,12 @@ fn census(arena: &ExprArena, root: ExprId) -> Census {
     let mut ex_total = 0usize;
     let mut arm_total = 0usize;
     for &(m, a, b) in &selects {
-        *mask_uses.entry(m).or_default() += 1;
+        *mask_uses.entry(arena.id_of(m)).or_default() += 1;
         if is_compare(m.kind()) {
             cfs += 1;
         }
-        let ra: HashSet<_> = a.descendants().collect();
-        let rb: HashSet<_> = b.descendants().collect();
+        let ra: HashSet<ExprId> = a.descendants().map(|n| arena.id_of(n)).collect();
+        let rb: HashSet<ExprId> = b.descendants().map(|n| arena.id_of(n)).collect();
         let ea = ra.difference(&rb).count();
         let eb = rb.difference(&ra).count();
         arm_total += ra.len() + rb.len();
@@ -840,7 +840,7 @@ mod tests {
 
         let root = consed.at(root);
         let kids = root.kids();
-        let (ExprData::Op(OpKind::Add), &[a, b]) = (*root, &*kids) else {
+        let (ExprData::Op(OpKind::Add), &[a, b]) = (root.get(), &*kids) else {
             panic!("the root is still the sum of the two folds");
         };
         assert_ne!(a, b, "folds over different counts merged");

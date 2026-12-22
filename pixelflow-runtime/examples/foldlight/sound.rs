@@ -1,11 +1,12 @@
 //! A live takeoff effect and a periodic music field.
 use pixelflow_compiler::kernel;
+use pixelflow_core::Kernel;
 use pixelflow_runtime::audio::AudioScene;
 use std::time::Duration;
 
 pub(super) const TAKEOFF: std::ops::RangeTo<Duration> = ..Duration::from_millis(160);
 
-pub(super) fn jump_field() -> pixelflow_core::Kernel {
+pub(super) fn jump_field() -> Kernel {
     takeoff(TAKEOFF.end.as_secs_f32())
 }
 
@@ -67,26 +68,34 @@ kernel! {
     }
 }
 
-fn phrase(notes: &[(u8, u8)]) -> pixelflow_core::Kernel {
-    use pixelflow_core::Kernel;
+// Return the start and field for a nonempty span ending at `end`.
+// Build right first to keep the original right-to-left f32 clock.
+fn span(notes: &[(u8, u8)], end: f32) -> (f32, Kernel) {
+    assert!(!notes.is_empty(), "empty note span");
     let k = Kernel::constant;
-    let mut field = k(0.);
-    let mut end = 4.;
-    for &(pitch, ticks) in notes.iter().rev() {
+    if let &[(pitch, ticks)] = notes {
         let duration = f32::from(ticks) * 0.25;
         let start = end - duration;
         let hz = 440. * 2f32.powf((f32::from(pitch) - 69.) / 12.);
         let t = Kernel::x().sub(&k(start));
         let note = chime().at(t.mul(&k(std::f32::consts::TAU * hz)), t.div(&k(duration)));
-        field = Kernel::x().lt(&k(end)).select(note, field);
-        end = start;
+        return (start, note);
     }
-    assert_eq!(end, 0., "phrase must fill four seconds");
-    field
+    let (left, right) = notes.split_at(notes.len() / 2);
+    let (seam, later) = span(right, end);
+    let (start, earlier) = span(left, seam);
+    (start, Kernel::x().lt(&k(seam)).select(earlier, later))
 }
 
-pub(super) fn tune() -> pixelflow_core::Kernel {
-    use pixelflow_core::Kernel;
+fn phrase(notes: &[(u8, u8)]) -> Kernel {
+    let (start, field) = span(notes, 4.);
+    assert_eq!(start, 0., "phrase must fill four seconds");
+    Kernel::x()
+        .lt(&Kernel::constant(4.))
+        .select(field, Kernel::constant(0.))
+}
+
+pub(super) fn tune() -> Kernel {
     let x = Kernel::x();
     let a = phrase(A).periodic_x(4.);
     let b = phrase(B).periodic_x(4.);
@@ -151,5 +160,30 @@ fn only_accepted_hops_emit_a_complete_jump() {
             assert!((a - b).abs() < 1e-5, "block boundary changed {a} to {b}");
         }
         assert_eq!(&split[samples.len()..], &[0.; 17]);
+    }
+}
+
+#[test]
+fn balanced_phrases_match_linear_selection_through_the_silent_tail() {
+    use pixelflow_core::Lattice;
+
+    for notes in [A, B] {
+        let mut end = 4.;
+        let mut linear = Kernel::constant(0.);
+        for note in notes.iter().rev() {
+            let (start, field) = span(std::slice::from_ref(note), end);
+            linear = Kernel::x().lt(&Kernel::constant(end)).select(field, linear);
+            end = start;
+        }
+        // Sample both sides of every tick, including the end guard.
+        let sample = |field: Kernel| {
+            let seconds = Kernel::x().mul(&Kernel::constant(1. / 48000.));
+            Lattice::index(4 * 48000 + 2).bake(&field.at(seconds, 0.))
+        };
+        let actual = sample(phrase(notes));
+        let expected = sample(linear);
+        for (i, (&x, &y)) in actual.buffer().iter().zip(expected.buffer()).enumerate() {
+            assert_eq!(x.to_bits(), y.to_bits(), "sample {i}");
+        }
     }
 }

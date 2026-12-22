@@ -88,3 +88,20 @@ pub(super) fn runnable() -> Result<&'static [Isa], &'static str> {
     }
     Ok(&[Isa::Avx2])
 }
+
+/// The tiers an x86-64 binary links: AVX2 (the floor) and AVX-512, both, so
+/// the tier [`detect`](super::detect) picks at startup is always present. The
+/// NEON bytes are dropped here, at the seam, and never reach the binary.
+///
+/// Not public API: the expansion of an ahead-of-time kernel (`crate::aot`)
+/// calls this with every tier's code, and the target keeps what it can run.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __static_tiers {
+    (avx2: $avx2:literal, avx512: $avx512:literal, neon: $neon:literal $(,)?) => {
+        &[
+            ($crate::isa::Isa::Avx2, $crate::__static_text!($avx2)),
+            ($crate::isa::Isa::Avx512, $crate::__static_text!($avx512)),
+        ]
+    };
+}

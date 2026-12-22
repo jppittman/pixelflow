@@ -957,6 +957,21 @@ impl Selection {
     /// `ExprId` used twice. A shift is written the way the arena spells it,
     /// its count as a `Const` second operand emitted just before it.
     pub(crate) fn to_arena(&self, egraph: &FrozenGraph) -> (ExprArena, ExprId) {
+        self.to_arena_with_refs(egraph, |key| {
+            panic!(
+                "Selection::to_arena: ENode::Ref({key:?}) requires owning KernelRef handles; \
+                 use to_arena_with_refs"
+            )
+        })
+    }
+
+    /// [`Self::to_arena`], resolving each admitted [`ENode::Ref`] key to the
+    /// caller's owning [`pixelflow_ir::KernelRef`].
+    pub(crate) fn to_arena_with_refs(
+        &self,
+        egraph: &FrozenGraph,
+        mut resolve_ref: impl FnMut(pixelflow_ir::KernelKey) -> pixelflow_ir::KernelRef,
+    ) -> (ExprArena, ExprId) {
         let mut arena = ExprArena::with_capacity(self.len());
         let mut ids: Vec<ExprId> = Vec::with_capacity(self.len());
         let mut operand_ids: Vec<ExprId> = Vec::new();
@@ -968,7 +983,8 @@ impl Selection {
                     .map(|&operand| ids[operand]),
             );
             let id = match self.node(egraph, position) {
-                ENode::Collect { .. }
+                ENode::Partition { .. }
+                | ENode::Collect { .. }
                 | ENode::At { .. }
                 | ENode::Pair(_)
                 | ENode::Lift { .. }
@@ -994,10 +1010,10 @@ impl Selection {
                 // The slot index is the whole node; it means the same thing in
                 // the destination arena.
                 ENode::Param(slot) => arena.push_param(*slot),
-                // A unit comes back as its name: its body is optimized by
-                // itself and linked after extraction
+                // A unit comes back as its owning reference: its body is
+                // optimized by itself and linked after extraction
                 // (`pixelflow_ir::passes::link`).
-                ENode::Ref { key } => arena.push_ref(*key),
+                ENode::Ref { key } => arena.push_ref(resolve_ref(*key)),
                 ENode::Op { op, .. } => push_op(&mut arena, *op, &operand_ids),
                 ENode::Shift {
                     direction, count, ..
@@ -1425,6 +1441,15 @@ impl ExtractedDAG {
     /// extracted from.
     pub(crate) fn to_arena(&self, graph: &FrozenGraph) -> (ExprArena, ExprId) {
         self.selection.to_arena(graph)
+    }
+
+    /// [`Self::to_arena`], resolving admitted [`ENode::Ref`] leaves through `resolve_ref`.
+    pub(crate) fn to_arena_with_refs(
+        &self,
+        graph: &FrozenGraph,
+        resolve_ref: impl FnMut(pixelflow_ir::KernelKey) -> pixelflow_ir::KernelRef,
+    ) -> (ExprArena, ExprId) {
+        self.selection.to_arena_with_refs(graph, resolve_ref)
     }
 
     /// The two reported costs as the pair they are.
@@ -2281,14 +2306,11 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder> Settling for TreePricer<'_,
         let form = twin.as_ref().unwrap_or(node);
         let own = weighted_own(self.dp.costs, form, self.dp.shape.evals(var));
         let cost = match node {
-            ENode::Collect { .. }
-            | ENode::At { .. }
-            | ENode::Pair(_)
-            | ENode::Lift { .. }
-            | ENode::Extent(_) => {
+            ENode::At { .. } | ENode::Pair(_) | ENode::Lift { .. } => {
                 unreachable!("a collection cannot occur inside a scalar expression")
             }
-            ENode::Var(_)
+            ENode::Extent(_)
+            | ENode::Var(_)
             | ENode::Const(_)
             | ENode::Buffer(_)
             | ENode::Uniform(_)
@@ -2298,7 +2320,11 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder> Settling for TreePricer<'_,
             // sentinel (the `usize::MAX / 4` `CostModel::node_op_cost` gives
             // a fold whose monoid has no combiner), so a node with several
             // such children overflows a plain `usize` sum.
-            ENode::Op { .. } | ENode::Shift { .. } | ENode::Reduce { .. } => {
+            ENode::Collect { .. }
+            | ENode::Partition { .. }
+            | ENode::Op { .. }
+            | ENode::Shift { .. }
+            | ENode::Reduce { .. } => {
                 let (egraph, graph) = (self.problem.egraph(), self.problem.graph());
                 // The row holds the candidate's distinct children; an operand
                 // finds its entry by class, so a class named twice is read
@@ -3149,7 +3175,8 @@ mod tests {
                 let node_var = node_variance(egraph.as_frozen(), node, &best_var, canonical);
                 let own = weighted_own(costs, node, shape.evals(node_var));
                 let this_node_cost = match node {
-                    ENode::Collect { .. }
+                    ENode::Partition { .. }
+                    | ENode::Collect { .. }
                     | ENode::At { .. }
                     | ENode::Pair(_)
                     | ENode::Lift { .. }
@@ -3863,7 +3890,7 @@ mod tests {
         // Cheapest form is `x + x`: Add(4) + Var(0) + Var(0) = 4.
         assert_eq!(cost, costs.cost(pixelflow_ir::OpKind::Add));
 
-        let root_node = *arena.at(root);
+        let root_node = arena.at(root).get();
         assert!(
             matches!(
                 root_node,
@@ -3926,7 +3953,7 @@ mod tests {
             search_cost, dag.total_cost as f64,
             "swap-refinement search must reach the same additive cost as extract_dag's DP"
         );
-        let root_node = *arena.at(root);
+        let root_node = arena.at(root).get();
         assert!(
             matches!(
                 root_node,
@@ -4055,7 +4082,8 @@ mod tests {
     impl CostFunction for VarAboveTwoNegs {
         fn node_cost(&self, node: &ENode, _parent: Option<pixelflow_ir::OpKind>) -> usize {
             match node {
-                ENode::Collect { .. }
+                ENode::Partition { .. }
+                | ENode::Collect { .. }
                 | ENode::At { .. }
                 | ENode::Pair(_)
                 | ENode::Lift { .. }
@@ -4489,7 +4517,12 @@ mod tests {
         arena
             .dag()
             .iter()
-            .map(|n| (*n, n.children().map(|c| arena.id_of(c)).collect()))
+            .map(|n| {
+                (
+                    n.get().clone(),
+                    n.children().map(|c| arena.id_of(c)).collect(),
+                )
+            })
             .collect()
     }
 
@@ -4512,7 +4545,7 @@ mod tests {
             if core::mem::replace(&mut seen[n], true) {
                 continue;
             }
-            let kind = match (*n, n.child_count()) {
+            let kind = match (n.get(), n.child_count()) {
                 (
                     ExprData::Var(_)
                     | ExprData::Const(_)
@@ -4520,7 +4553,7 @@ mod tests {
                     | ExprData::Uniform(_),
                     _,
                 ) => None,
-                (ExprData::Op(k), 1..=3) => Some(k),
+                (ExprData::Op(k), 1..=3) => Some(*k),
                 (other, _) => panic!("unexpected extracted node {other:?}"),
             };
             if let Some(k) = kind {
@@ -4690,7 +4723,8 @@ mod tests {
     impl CostFunction for SinAboveTheCycleSentinel {
         fn node_cost(&self, node: &ENode, _parent: Option<pixelflow_ir::OpKind>) -> usize {
             match node {
-                ENode::Collect { .. }
+                ENode::Partition { .. }
+                | ENode::Collect { .. }
                 | ENode::At { .. }
                 | ENode::Pair(_)
                 | ENode::Lift { .. }

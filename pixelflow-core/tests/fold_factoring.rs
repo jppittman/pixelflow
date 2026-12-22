@@ -146,8 +146,8 @@ fn assert_extracts_factored(name: &str, kernel: &Kernel, distributor: OpKind, mo
     let (arena, root) = (&optimized.0, optimized.1);
     let is_fold = |n: Node<'_, ExprData>| matches!(*n, ExprData::Reduce(header) if header.fold().monoid() == monoid);
     let factored = reachable(arena, root).into_iter().any(|n| {
-        matches!((*n, &*n.kids()), (ExprData::Op(op), &[a, b])
-            if op == distributor && (is_fold(a) || is_fold(b)))
+        matches!((n.get(), &*n.kids()), (ExprData::Op(op), &[a, b])
+            if *op == distributor && (is_fold(a) || is_fold(b)))
     });
     assert!(
         factored,

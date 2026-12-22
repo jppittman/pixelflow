@@ -22,6 +22,11 @@ pub use linux::PlatformMemory;
 #[cfg(target_os = "macos")]
 pub use macos::PlatformMemory;
 
+#[cfg(target_os = "linux")]
+pub use linux::LinuxAudioSink as NativeAudioSink;
+#[cfg(target_os = "macos")]
+pub use macos::MacAudioSink as NativeAudioSink;
+
 /// The one frame type the runtime carries: platform pixels in platform memory.
 pub type PlatformFrame = pixelflow_graphics::render::Frame<PlatformPixel, PlatformMemory>;
 
@@ -40,8 +45,3 @@ pub mod web;
 pub use web::PlatformMemory;
 #[cfg(target_os = "wasi")]
 pub type ActivePlatform = crate::display::platform::PlatformActor<web::WebOps>;
-
-pub(crate) mod support;
-
-#[cfg(not(target_os = "wasi"))]
-pub mod export;

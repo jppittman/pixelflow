@@ -2,7 +2,7 @@
 
 **Is.** A [scene](scene.rs) captures the bindings of a compiled color field for one
 frame. `SceneLattice::compile_scene` plans reuse of static expressions on
-both CPU and Metal. `SceneProgram::bind` supplies changing values.
+CPU, Metal, and WebGPU. `SceneProgram::bind` supplies changing values.
 
 ## Owns
 - Byte order: `Pixel::packed_shifts` says which byte holds which channel;
@@ -21,9 +21,9 @@ both CPU and Metal. `SceneProgram::bind` supplies changing values.
 
 ## Never
 - Keep device-specific scheduling in the backend. CPU `Packed` and `CellGrid`
-  scenes use `render_bands`. Native and WASI [raster transducers](raster/mod.rs)
+  scenes use `render_bands`. Native and WASI [raster transducers](../../../pixelflow-core/src/raster/mod.rs)
   claim disjoint pitched rows. A frame stays borrowed until all loans return. The `metal` feature on macOS adds `Scene::Metal`
-  for surface rendering through `RenderTarget`.
+  for surface rendering through `RenderTarget`, and WASI adds `Scene::WebGpu`.
 - CPU `render_bands` rejects a mismatch between `P::packed_shifts()` and
   the compiled program. Metal surfaces use the platform's BGRA layout.
 - Codegen owns SIMD widths and ISA choices. The Metal adapter and tests

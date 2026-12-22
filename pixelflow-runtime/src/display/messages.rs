@@ -1,6 +1,6 @@
 pub use crate::api::private::WindowId;
 use crate::api::public::{CursorIcon, WindowDescriptor};
-use crate::input::{KeySymbol, Modifiers, Selection};
+use crate::input::{KeySymbol, Modifiers, MouseButton, Selection};
 use crate::pixel::PlatformFrame;
 
 /// A frame buffer together with everything needed to identify it.
@@ -148,6 +148,70 @@ pub struct WindowMeta {
     pub generation: Generation,
 }
 
+/// An interleaved audio block together with everything needed to identify it.
+///
+/// The exact audio dual of [`Window`], reusing [`WindowId`], [`Surface`] geometry
+/// (`width_px` = frames per block, `height_px` = channels, `scale` = sample rate),
+/// and [`Generation`]. The driver owns the block pool and lends a `Sink` out by value;
+/// it moves round the loop and carries its own generation so stale blocks from a device
+/// or sample-rate change are recognized on return without side-channel counters.
+#[derive(Debug)]
+pub struct Sink {
+    /// Platform-assigned sink identifier.
+    pub id: WindowId,
+    /// Interleaved sample buffer (`frames * channels` samples).
+    pub block: Vec<f32>,
+    /// Frames per block (logical width).
+    pub width_px: u32,
+    /// Channel count (logical height; 1 = mono, 2 = stereo).
+    pub height_px: u32,
+    /// Sample rate in Hz (density, matching [`Surface::scale`]).
+    pub scale: f64,
+    /// Which buffer pool this block belongs to.
+    pub generation: Generation,
+}
+
+impl Sink {
+    /// Take the sample buffer out to be mixed into, keeping what is needed to put it back.
+    #[must_use]
+    pub fn tear(self) -> (Vec<f32>, SinkMeta) {
+        let Sink {
+            id,
+            block,
+            width_px,
+            height_px,
+            scale,
+            generation,
+        } = self;
+        (
+            block,
+            SinkMeta {
+                id,
+                width_px,
+                height_px,
+                scale,
+                generation,
+            },
+        )
+    }
+
+    /// The inverse of [`tear`](Self::tear).
+    #[must_use]
+    pub fn rejoin(block: Vec<f32>, meta: SinkMeta) -> Self {
+        Self {
+            id: meta.id,
+            block,
+            width_px: meta.width_px,
+            height_px: meta.height_px,
+            scale: meta.scale,
+            generation: meta.generation,
+        }
+    }
+}
+
+/// The half of a [`Sink`] that isn't the sample buffer — see [`Sink::tear`].
+pub type SinkMeta = WindowMeta;
+
 /// Data messages for the display driver (high throughput, high priority).
 ///
 /// Data messages are used for continuous, high-frequency operations like frame presentation.
@@ -189,6 +253,12 @@ pub enum DisplayData {
     /// // Window is returned via PresentComplete after blitting
     /// ```
     Present { window: Window },
+    /// Submit a filled audio block to an open audio sink.
+    ///
+    /// Exact dual of [`Present`](Self::Present): the receiver drains `sink.block`
+    /// to the OS audio device identified by `sink.id` and returns the `Sink` for reuse
+    /// without allocating or blocking the sender.
+    PresentAudio { sink: Sink },
 }
 
 /// Control messages for the display driver (configuration and lifecycle).
@@ -397,8 +467,6 @@ pub enum DisplayControl {
 /// # Management Message Types
 #[derive(Debug)]
 pub enum DisplayMgmt {
-    /// Handled by the platform actor before OS-specific display operations.
-    Audio(crate::audio::AudioManagement),
     /// Create a new window.
     ///
     /// # Contract
@@ -433,6 +501,19 @@ pub enum DisplayMgmt {
     /// // ... wait for DisplayEvent::WindowCreated ...
     /// ```
     Create { settings: WindowDescriptor },
+
+    /// Open a new audio sink with the requested [`Surface`] geometry
+    /// (`width_px` = frames per block, `height_px` = channels, `scale` = sample rate).
+    ///
+    /// The receiver emits [`DisplayEvent::SinkCreated`] with the actual geometry chosen
+    /// by the OS audio device.
+    CreateSink { surface: Surface },
+
+    /// Ask for a resting audio sink block, if one is free.
+    ///
+    /// Same droppable, no-refusal, retry-next-tick contract as
+    /// [`RequestWindow`](Self::RequestWindow).
+    RequestSink,
 
     /// Ask for the window buffer, if it is free.
     ///
@@ -486,6 +567,13 @@ pub enum DisplayEvent {
     WindowCreated {
         surface: Surface,
     },
+    /// A new audio sink was opened by the platform.
+    ///
+    /// Geometry only, reusing [`Surface`] directly (`width_px` = frames per block,
+    /// `height_px` = channels, `scale` = sample rate). No sample buffer travels on this edge.
+    SinkCreated {
+        surface: Surface,
+    },
     /// Window was resized (by user or programmatically).
     ///
     /// Geometry only, as for `WindowCreated`. Nothing downstream has to act on this to keep
@@ -506,14 +594,14 @@ pub enum DisplayEvent {
     },
     MouseButtonPress {
         id: WindowId,
-        button: u8,
+        button: MouseButton,
         x: i32,
         y: i32,
         modifiers: Modifiers,
     },
     MouseButtonRelease {
         id: WindowId,
-        button: u8,
+        button: MouseButton,
         x: i32,
         y: i32,
         modifiers: Modifiers,

@@ -13,6 +13,61 @@ pub fn paint(material: impl Into<Rgba>, distance: &Kernel, back: &Rgba) -> Rgba 
     crate::colors::tint(material, k(0.5).sub(distance), back)
 }
 
+/// Coverage in `[0, 1]` for a signed distance already measured in screen pixels.
+#[must_use]
+pub fn crisp(distance: &Kernel) -> Kernel {
+    fields::crisp_coverage(distance.clone())
+}
+
+/// Screen-space antialiased coverage in `[0, 1]` using symbolic `DX`/`DY` gradient
+/// normalization, valid under arbitrary smooth coordinate scales and warps.
+#[must_use]
+pub fn aa(distance: &Kernel) -> Kernel {
+    fields::aa_coverage(distance.clone())
+}
+
+/// Compact quadratic halo in `[0, 1]` around a signed distance field out to `radius`.
+///
+/// # Panics
+/// Panics if `radius` is not finite and positive.
+#[must_use]
+pub fn bloom(distance: &Kernel, radius: f32) -> Kernel {
+    assert!(
+        radius.is_finite() && radius > 0.,
+        "invalid bloom radius {radius}"
+    );
+    fields::bloom_coverage(distance.clone(), k(radius))
+}
+
+/// Paint a soft quadratic halo around a signed distance field out to `radius`.
+///
+/// # Panics
+/// Panics if `radius` is not finite and positive.
+#[must_use]
+pub fn paint_bloom(material: impl Into<Rgba>, distance: &Kernel, radius: f32, back: &Rgba) -> Rgba {
+    crate::colors::tint(material, bloom(distance, radius), back)
+}
+
+/// Orthonormal local coordinates `([along, across], len)` for the segment `a -> b`.
+/// `along` runs `0..len` from `a` to `b`; `across` is signed perpendicular distance.
+#[must_use]
+pub fn segment_frame(
+    [x, y]: [&Kernel; 2],
+    [ax, ay]: [&Kernel; 2],
+    [bx, by]: [&Kernel; 2],
+) -> ([Kernel; 2], Kernel) {
+    let frame = fields::segment(ax.clone(), ay.clone(), bx.clone(), by.clone()).at(x, y);
+    (
+        [
+            frame.project(fields::Segment::ALONG),
+            frame.project(fields::Segment::ACROSS),
+        ],
+        frame.project(fields::Segment::LEN),
+    )
+}
+
+pub use fields::unit_segment;
+
 mod fields {
     use pixelflow_compiler::kernel;
     kernel! {
@@ -52,6 +107,52 @@ mod fields {
         }
         pub fn coverage(scale: impl Fn(f32, f32) -> f32) -> f32 {
             (0.5 - X * scale(X, Y)).clamp(0.0, 1.0)
+        }
+        /// Unsigned distance to the unit segment `(0, 0) -> (1, 0)`.
+        pub fn unit_segment() -> f32 {
+            (X - X.clamp(0.0, 1.0)).hypot(Y)
+        }
+        /// Local orthonormal frame along a segment `a -> b` plus its length.
+        pub struct Segment {
+            pub along: f32,
+            pub across: f32,
+            pub len: f32,
+        }
+        pub fn segment(
+            ax: impl Fn(f32, f32) -> f32,
+            ay: impl Fn(f32, f32) -> f32,
+            bx: impl Fn(f32, f32) -> f32,
+            by: impl Fn(f32, f32) -> f32,
+        ) -> Segment {
+            let ax0 = ax(X, Y);
+            let ay0 = ay(X, Y);
+            let dx = bx(X, Y) - ax0;
+            let dy = by(X, Y) - ay0;
+            let len = dx.hypot(dy);
+            let safe = len.max(1e-6);
+            let ux = dx / safe;
+            let uy = dy / safe;
+            let rx = X - ax0;
+            let ry = Y - ay0;
+            Segment {
+                along: rx * ux + ry * uy,
+                across: ry * ux - rx * uy,
+                len,
+            }
+        }
+        pub fn crisp_coverage(d: impl Fn(f32, f32) -> f32) -> f32 {
+            (0.5 - d(X, Y)).clamp(0.0, 1.0)
+        }
+        pub fn aa_coverage(d: impl Fn(f32, f32) -> f32) -> f32 {
+            let dist = d(X, Y);
+            (0.5 - dist / DX(dist).hypot(DY(dist)).max(1e-6)).clamp(0.0, 1.0)
+        }
+        pub fn bloom_coverage(
+            d: impl Fn(f32, f32) -> f32,
+            radius: impl Fn(f32, f32) -> f32,
+        ) -> f32 {
+            let t = (1.0 - d(X, Y).max(0.0) / radius(0.0, 0.0)).clamp(0.0, 1.0);
+            t * t
         }
     }
 }
@@ -486,5 +587,116 @@ mod tests {
             assert_eq!(sample.bounds.lo, [-22.25, -15.25]);
             assert_eq!(sample.bounds.hi, [-1.75, -8.75]);
         }
+    }
+
+    #[test]
+    fn unit_segment_matches_point_to_segment_distance() {
+        use pixelflow_core::Lattice;
+        let seg = unit_segment();
+        for (x, y, want) in [
+            (0.0, 0.0, 0.0),
+            (0.5, 0.0, 0.0),
+            (1.0, 0.0, 0.0),
+            (0.4, 3.0, 3.0),
+            (-3.0, 4.0, 5.0),
+            (4.0, -4.0, 5.0),
+        ] {
+            let got = Lattice::eval_at(&seg, x, y);
+            assert!(
+                (got - want).abs() < 1e-4,
+                "unit_segment({x}, {y}) = {got}, want {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn segment_frame_builds_orthonormal_coordinates_and_handles_zero_length() {
+        use pixelflow_core::Lattice;
+        // 3-4-5 segment from (1, 2) to (4, 6): u = (0.6, 0.8), perp = (-0.8, 0.6), len = 5.
+        let ([along, across], len) = segment_frame(
+            [&Kernel::x(), &Kernel::y()],
+            [&k(1.0), &k(2.0)],
+            [&k(4.0), &k(6.0)],
+        );
+        for (x, y, want_along, want_across) in [
+            (1.0, 2.0, 0.0, 0.0),
+            (4.0, 6.0, 5.0, 0.0),
+            (1.0 - 0.8 * 2.0, 2.0 + 0.6 * 2.0, 0.0, 2.0),
+            (2.5 + 0.8, 4.0 - 0.6, 2.5, -1.0),
+        ] {
+            let a = Lattice::eval_at(&along, x, y);
+            let c = Lattice::eval_at(&across, x, y);
+            let l = Lattice::eval_at(&len, x, y);
+            assert!((a - want_along).abs() < 2e-3, "along={a} want={want_along}");
+            assert!(
+                (c - want_across).abs() < 2e-3,
+                "across={c} want={want_across}"
+            );
+            assert!((l - 5.0).abs() < 2e-3, "len={l}");
+        }
+
+        // Degenerate zero-length segment stays finite.
+        let ([da, dc], dl) = segment_frame(
+            [&Kernel::x(), &Kernel::y()],
+            [&k(2.0), &k(3.0)],
+            [&k(2.0), &k(3.0)],
+        );
+        for f in [&da, &dc, &dl] {
+            let v = Lattice::eval_at(f, 5.0, 7.0);
+            assert!(v.is_finite(), "degenerate segment produced non-finite {v}");
+        }
+    }
+
+    #[test]
+    fn aa_normalizes_scaled_sdf_gradient_via_symbolic_derivatives() {
+        use pixelflow_core::Lattice;
+        // Half-plane x >= 5 with slope 4 in screen X: d = 4 * (X - 5).
+        // `crisp` treats d as already in pixels (slope 4 -> 0 at X = 5.25).
+        // `aa` divides by |grad d| = 4, restoring exact 1-pixel AA ramp (0.25 at X = 5.25).
+        let scaled = Kernel::x().sub(&k(5.0)).mul(&k(4.0));
+        let cov_crisp = crisp(&scaled);
+        let cov_aa = aa(&scaled);
+        assert!((Lattice::eval_at(&cov_crisp, 5.25, 0.0) - 0.0).abs() < 2e-3);
+        assert!((Lattice::eval_at(&cov_aa, 5.25, 0.0) - 0.25).abs() < 2e-3);
+        assert!((Lattice::eval_at(&cov_aa, 5.0, 0.0) - 0.5).abs() < 2e-3);
+        assert!((Lattice::eval_at(&cov_aa, 4.75, 0.0) - 0.75).abs() < 2e-3);
+        assert!((Lattice::eval_at(&cov_aa, 3.0, 0.0) - 1.0).abs() < 2e-3);
+        assert!((Lattice::eval_at(&cov_aa, 7.0, 0.0) - 0.0).abs() < 2e-3);
+    }
+
+    #[test]
+    fn bloom_and_paint_bloom_follow_quadratic_falloff() {
+        use pixelflow_core::Lattice;
+        let d = Kernel::x().sub(&k(2.0));
+        let b = bloom(&d, 4.0);
+        for (x, want) in [
+            (0.0, 1.0),
+            (2.0, 1.0),
+            (3.0, 0.5625),
+            (4.0, 0.25),
+            (6.0, 0.0),
+            (9.0, 0.0),
+        ] {
+            let got = Lattice::eval_at(&b, x, 0.0);
+            assert!((got - want).abs() < 1e-4, "bloom({x}) = {got}, want {want}");
+        }
+
+        let back = Rgba::rgb(0x000000);
+        let lit = paint_bloom(0xff0000, &d, 4.0, &back);
+        let packed = crate::render::packed::packed_kernel(&lit, [0, 8, 16, 24]);
+        let row = Lattice::frame(7, 1).bake(&packed);
+        let reds: Vec<u8> = row
+            .buffer()
+            .iter()
+            .map(|p| p.to_bits().to_le_bytes()[0])
+            .collect();
+        assert_eq!(reds[0], 255);
+        assert_eq!(reds[2], 255);
+        assert!(
+            (i16::from(reds[4]) - 63).abs() <= 1,
+            "reds[4] = {}",
+            reds[4]
+        );
+        assert_eq!(reds[6], 0);
     }
 }

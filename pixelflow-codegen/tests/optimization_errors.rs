@@ -33,10 +33,11 @@ fn a_refused_unit_is_named_by_the_compile_error() {
     let mut body = ExprArena::new();
     let value = body.push_const(3.0);
     let body_root = body.push_nary(OpKind::Tuple, &[value]);
-    let key = KernelStore::intern(&Kernel::from_parts(body, body_root));
+    let referent = KernelStore::intern(&Kernel::from_parts(body, body_root));
+    let key = referent.key();
 
     let mut arena = ExprArena::new();
-    let unit = arena.push_ref(key);
+    let unit = arena.push_ref(referent);
     let x = arena.push_var(0);
     let root = arena.push_binary(OpKind::Add, unit, x);
     let kernel = Kernel::from_parts(arena, root);

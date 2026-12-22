@@ -13,7 +13,8 @@ pub mod input;
 pub mod pixel;
 pub mod platform;
 pub mod render_coordinator;
-pub use platform::support::*;
+pub mod testing;
+pub use error::RuntimeError;
 pub mod traits;
 pub mod vsync_actor;
 
@@ -27,4 +28,4 @@ pub use actor_scheduler as actor;
 pub use config::{EngineConfig, WindowConfig};
 
 // `Troupe` is the engine's actor-scheduler wiring; `EngineTroupe` is the name callers use.
-pub use engine_troupe::Troupe as EngineTroupe;
+pub use engine_troupe::EngineTroupe;
