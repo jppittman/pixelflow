@@ -40,6 +40,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::kernel::{Kernel, KernelHeapMeasure};
 use crate::key::{Canonical, KernelKey};
+use crate::{ExprData, Term, Variance};
 
 /// Residency and cumulative activity snapshot of [`KernelStore`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -63,6 +64,8 @@ pub struct StoreStats {
 /// One interned kernel: the identity in full, and the kernel it names.
 struct Interned {
     key: KernelKey,
+    /// Projections in this definition's coordinates, shared by all callers.
+    factors: OnceLock<Factors>,
     /// The canonical form the key digests — shape bytes *and* link. Kept so
     /// a lookup can *verify* rather than trust the digest.
     canonical: Canonical,
@@ -70,6 +73,70 @@ struct Interned {
     /// reference expands to everything the referent was, not to its graph
     /// alone.
     kernel: Kernel,
+}
+
+// Only keep the values at a change of projection. Arena positions are
+// private to the owning definition. No caller receives a bare position,
+// and the summary retains neither an Arc back to its owner nor a copy of
+// any subgraph.
+struct Factors {
+    result: Variance,
+    roots: Box<[(u32, Variance)]>,
+}
+
+impl Factors {
+    fn of(kernel: &Kernel) -> Self {
+        let root = kernel.root();
+        let dag = root.dag();
+        let scopes = crate::variance::table(dag);
+        let may_have_indices = dag.iter().any(|n| {
+            matches!(*n, ExprData::Placeholder(_))
+                || matches!(*n,ExprData::Var(i) if i>=crate::arena::REDUCE_BINDER_BASE)
+        });
+        let mut live = dag.side_table(false);
+        let mut boundary = dag.side_table(false);
+        live[root] = true;
+        for n in dag.iter().rev() {
+            if !live[n] {
+                continue;
+            }
+            let inputs = match n.get() {
+                ExprData::Apply(k) => Some(k.variance()),
+                ExprData::Reduce(h)
+                    if h.known_range()
+                        .is_some_and(crate::fold::KnownRange::is_empty) =>
+                {
+                    continue;
+                }
+                _ => None,
+            };
+            for (i, c) in n.children().enumerate() {
+                if inputs.is_some_and(|v| !v.depends_on(crate::arena::Axis::ALL[i].var())) {
+                    continue;
+                }
+                live[c] = true;
+                // Never lift an open reduction body out of its binder.
+                let v = scopes[c];
+                if v != scopes[n]
+                    && !v.depends_on_binder()
+                    && (!c.is_leaf() || matches!(c.get(), ExprData::Ref(_)))
+                {
+                    boundary[c] = true;
+                }
+            }
+        }
+        // An unused actual argument can still mention a syntactically
+        // open index. Do not hand the caller a term outside its binder.
+        let roots = dag
+            .iter()
+            .filter(|&n| boundary[n] && (!may_have_indices || n.free_index().is_none()))
+            .map(|n| (n.index(), scopes[n]))
+            .collect();
+        Self {
+            result: scopes[root],
+            roots,
+        }
+    }
 }
 
 impl Drop for Interned {
@@ -106,6 +173,29 @@ impl KernelRef {
     #[inline]
     pub fn key(&self) -> KernelKey {
         self.0.key
+    }
+
+    fn summary(&self) -> &Factors {
+        self.0.factors.get_or_init(|| Factors::of(self.kernel()))
+    }
+
+    /// Free axes of the result before the caller substitutes its arguments.
+    #[must_use]
+    pub fn variance(&self) -> Variance {
+        self.summary().result
+    }
+
+    /// Values passed from a smaller projection into a larger one. These
+    /// are borrowed terms in the definition's environment. A caller can
+    /// project each dependency set through its arguments with
+    /// [`Variance::pullback`] without linking, copying or saturating the body.
+    /// Names in the definition retain their own summaries.
+    pub fn factors(&self) -> impl ExactSizeIterator<Item = (Term<'_>, Variance)> + '_ {
+        let term = self.kernel().term();
+        self.summary()
+            .roots
+            .iter()
+            .map(move |&(index, axes)| (term.at(term.node().dag().get(index)), axes))
     }
 
     /// The interned kernel this reference owns and names.
@@ -229,6 +319,9 @@ impl KernelStore {
         for entry in &live {
             canonical_bytes += entry.canonical.heap_bytes();
             measure.add(&entry.kernel);
+            if let Some(summary) = entry.factors.get() {
+                measure.kernel_bytes += core::mem::size_of_val(summary.roots.as_ref());
+            }
         }
         let resident = live.len();
         drop(live);
@@ -276,6 +369,7 @@ fn intern_with(key: KernelKey, form: Canonical, kernel: &Kernel) -> KernelRef {
                 let entry = Arc::new(Interned {
                     key,
                     canonical: form,
+                    factors: OnceLock::new(),
                     kernel: kernel.clone(),
                 });
                 slot.insert(Arc::downgrade(&entry));
@@ -286,6 +380,7 @@ fn intern_with(key: KernelKey, form: Canonical, kernel: &Kernel) -> KernelRef {
             let entry = Arc::new(Interned {
                 key,
                 canonical: form,
+                factors: OnceLock::new(),
                 kernel: kernel.clone(),
             });
             slot.insert(Arc::downgrade(&entry));
@@ -299,6 +394,57 @@ mod tests {
     use super::*;
     use crate::expr::ExprData;
     use crate::kernel::Kernel;
+
+    #[test]
+    fn a_definition_publishes_the_two_strips_behind_a_mixed_result() {
+        let x = Kernel::x().sin();
+        let y = Kernel::y().cos();
+        let k = KernelStore::intern(&x.mul(&y));
+        assert_eq!(k.variance(), Variance::COORDS);
+        let again = k.clone();
+        assert!(core::ptr::eq(k.summary(), again.summary()));
+        let mut factors = k.factors().collect::<Vec<_>>();
+        factors.sort_by_key(|(_, v)| v.bits());
+        assert_eq!(factors.len(), 2);
+        for ((piece, v), original) in factors.into_iter().zip([x, y]) {
+            assert_eq!(piece.key(), original.term().key());
+            assert_eq!(v, original.root().variance());
+            for [u, w] in [
+                [Kernel::x(), Kernel::y()],
+                [Kernel::y(), Kernel::x()],
+                [Kernel::x().add(&Kernel::y()), Kernel::y()],
+                [Kernel::x(), Kernel::x()],
+                [Kernel::constant(3.), Kernel::y()],
+            ] {
+                assert_eq!(
+                    v.pullback([u.root().variance(), w.root().variance()]),
+                    original.at(u, w).linked().root().variance()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn factor_boundaries_respect_unused_arguments_and_fold_indices() {
+        let x = Kernel::x();
+        let y = Kernel::y();
+        let unused = y.sin().cos();
+        let k = x.sin().by_ref().at(x.clone(), unused);
+        let def = KernelStore::intern(&k);
+        assert_eq!(def.variance(), Variance::X);
+        assert_eq!(def.factors().len(), 0);
+        let fold = Kernel::sum_over(4, |i| i.sin().mul(&y.cos()).add(&x));
+        let named = KernelStore::intern(&fold);
+        let parts = named.factors().collect::<Vec<_>>();
+        assert!(parts.iter().any(|(_, v)| *v == Variance::Y));
+        assert!(
+            parts
+                .iter()
+                .all(|(t, v)| t.node().free_index().is_none() && !v.depends_on_binder())
+        );
+        let inner = Variance::from_var(crate::arena::REDUCE_BINDER_BASE);
+        assert_eq!(Variance::X.pullback([inner, Variance::Y]), inner);
+    }
 
     #[test]
     fn interning_is_idempotent_and_resolves_to_the_content() {

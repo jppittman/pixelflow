@@ -1,51 +1,16 @@
 //! Discover reusable expressions on the final grid and on local sampling grids.
+use crate::{Kernel, Uniform};
 use alloc::collections::BTreeMap;
 use alloc::{vec, vec::Vec};
-use pixelflow_ir::{ExprArena, ExprData, ExprId, Kernel, Node, OpKind, Variance};
 
-/// A static spatial expression read by the frame program.
-#[derive(Debug)]
-pub struct Candidate {
-    /// Node in the linked arena.
-    id: ExprId,
-    spatial: Variance,
-    /// Outermost operation.
-    pub op: OpKind,
-    /// Distinct work up to other independently cacheable frontier nodes.
-    pub cost: usize,
-    /// Incoming operand edges in the shared graph.
-    pub readers: usize,
-}
-
-impl Candidate {
-    /// Number of samples along each axis of the producer, before tiling.
-    #[must_use]
-    pub fn grid(&self, extent: [u32; 2]) -> [u32; 2] {
-        self.spatial.project_coordinates(extent, 1)
-    }
-}
-
-/// A binding equality required by a temporal alternative. Keep the exact
-/// sample with the program to distinguish both signed zeros and NaN payloads.
-#[derive(Clone, Copy, Debug)]
-pub struct BindingGuard {
-    slot: usize,
-    sample: u32,
-}
-
-impl BindingGuard {
-    /// The parameter removed from the specialized program.
-    #[must_use]
-    pub fn slot(self) -> usize {
-        self.slot
-    }
-
-    /// Whether this invocation satisfies the specialization.
-    #[must_use]
-    pub fn matches(self, values: &[f32]) -> bool {
-        values[self.slot].to_bits() == self.sample
-    }
-}
+pub use pixelflow_ir::operations::OperationMatrix;
+use pixelflow_ir::{ExprArena, ExprData, ExprId, Node, OpKind, Variance};
+use pixelflow_search::runtime::tiles::Frontier;
+pub use pixelflow_search::runtime::tiles::{
+    BindingGuard, Candidate, Estimate, Order, Quote,
+    cache_cost::{COLUMNS, CacheModel, DecisionMatrix, Inputs, Scores, Weights},
+};
+pub use pixelflow_search::runtime::tiles::{Frequencies, operation_matrix};
 
 /// Bilinear reconstruction is permitted for continuous local applications on
 /// this pixel-center grid. Samples beyond the rectangle clamp to its edge.
@@ -102,35 +67,8 @@ fn continuous(a: &ExprArena, r: ExprId) -> bool {
     values[a.at(r)]
 }
 
-/// Shared expression graph after coordinate substitution.
-pub struct Plan<'a> {
-    field: &'a Kernel,
-    arena: ExprArena,
-    root: ExprId,
-    candidates: Vec<Candidate>,
-}
-
-fn reachable<'a>(arena: &'a ExprArena, root: ExprId, cuts: &[ExprId]) -> Vec<Node<'a, ExprData>> {
-    let mut seen = arena.dag().side_table(false);
-    for id in cuts {
-        seen[arena.at(*id)] = true;
-    }
-    let mut work = vec![arena.at(root)];
-    let mut result = Vec::new();
-    while let Some(n) = work.pop() {
-        if core::mem::replace(&mut seen[n], true) {
-            continue;
-        }
-        result.push(n);
-        work.extend(n.children());
-    }
-    result
-}
-
-fn read_price() -> usize {
-    const MARGIN: usize = 10;
-    MARGIN * OpKind::Gather.default_cost()
-}
+/// Static sampling choices for a field on the pixel-center lattice.
+pub struct Plan<'a>(Frontier<'a>);
 
 /// Application decisions surviving extraction.
 #[derive(Default)]
@@ -142,6 +80,9 @@ pub struct Decisions {
     /// Sites using a sampled implementation.
     pub sampled: usize,
     recipes: Vec<(super::manifold::DiscreteParam, Kernel, [u32; 2])>,
+    // Only local reconstruction recipes extend the edge of the domain.
+    bounded: bool,
+    model: CacheModel,
     /// Distinct selected planes, in recipe order.
     pub planes: Vec<pixelflow_ir::KernelKey>,
 }
@@ -153,11 +94,19 @@ impl Decisions {
         self.recipes
     }
 
-    /// Link the selected producers and reserve their destinations without
-    /// sampling. One cache can serve several specialized frame programs.
+    /// Reserve fresh destinations with no samples published. Explicit
+    /// preparation keeps independent instances cold even for the same plan.
     #[must_use]
     pub fn prepare(&self) -> super::manifold::PlaneCache {
-        super::manifold::PlaneCache::new(&self.recipes)
+        super::manifold::PlaneCache::planned(&self.recipes, self.bounded, None)
+    }
+
+    /// Prepare a scene, sharing compatible immutable storage that is still
+    /// live on this compilation thread. Slots remain local to this program.
+    /// Actual sampling is always demand driven.
+    #[must_use]
+    pub fn prepare_shared(&self) -> super::manifold::PlaneCache {
+        super::manifold::PlaneCache::planned(&self.recipes, self.bounded, Some(&self.model))
     }
 
     /// The arguments the selected planes read when they bake, which the
@@ -181,12 +130,26 @@ impl<'a> Plan<'a> {
     pub fn repeated(
         field: &Kernel,
         extent: [u32; 2],
-        varying: &[pixelflow_ir::Uniform],
+        varying: &[Uniform],
         sampling: impl Into<Sampling>,
     ) -> Result<(Kernel, Decisions), pixelflow_search::runtime::OptimizationError> {
+        Self::repeated_with_model(field, extent, varying, sampling, CacheModel::default())
+    }
+
+    /// Price the same legal local reconstructions with caller-supplied weights.
+    /// The sampling contract, bindings and guards are independent of price.
+    ///
+    /// # Errors
+    /// Propagates a refusal to admit the scheduling graph.
+    pub fn repeated_with_model(
+        field: &Kernel,
+        extent: [u32; 2],
+        varying: &[Uniform],
+        sampling: impl Into<Sampling>,
+        model: CacheModel,
+    ) -> Result<(Kernel, Decisions), pixelflow_search::runtime::OptimizationError> {
         use super::manifold::DiscreteParam;
-        use alloc::collections::BTreeMap;
-        use pixelflow_search::runtime::tiles::{Bake, repeated};
+        use pixelflow_search::runtime::tiles::{Bake, repeated_with_model, tabulation_cost};
         assert!(!extent.contains(&0), "empty drawable");
         if varying.is_empty() || !field.root().names_a_kernel() {
             return Ok((field.clone(), Decisions::default()));
@@ -209,10 +172,10 @@ impl<'a> Plan<'a> {
         {
             let mut arena = ExprArena::new();
             let r = arena.splice_term(field.term());
-            let Ok(new_root) = pixelflow_ir::passes::lower_dwrt(&mut arena, r) else {
-                return Ok((field.clone(), Decisions::default()));
-            };
-            lowered_owner = carry(Kernel::from_parts(arena, new_root), field);
+            let r = pixelflow_ir::passes::link_derivative_operands(&mut arena, r);
+            let new_root = pixelflow_ir::passes::lower_dwrt(&mut arena, r)
+                .map_err(pixelflow_search::runtime::OptimizationError::Derivative)?;
+            lowered_owner = Kernel::from_parts(arena, new_root).with_reachable_buffers_from(field);
             &lowered_owner
         } else {
             field
@@ -237,23 +200,38 @@ impl<'a> Plan<'a> {
             Sampling::Fixed(_) => BTreeMap::new(),
         };
         let mut planes = BTreeMap::new();
-        let chosen = repeated(field.term(), extent, |callee, a, args| {
+        let mut facts = BTreeMap::new();
+        let chosen = repeated_with_model(field.term(), extent, model, |callee, a, args| {
             let key = callee.key();
-            let local = callee.kernel().linked();
-            if varying.iter().any(|u| local.uniforms().contains(&u.decl()))
-                || local
-                    .buffers()
-                    .iter()
-                    .any(|b| !field.buffer_data().any(|(id, _)| id == b.id))
-            {
-                return None;
-            }
-            let mut body = ExprArena::new();
-            let r = body.splice_term(local.term());
-            let v = pixelflow_ir::variance::table(body.dag())[body.at(r)];
-            if !matches!(v, Variance::X | Variance::Y | Variance::COORDS) {
-                return None;
-            }
+            // Tabulation legality belongs to a definition. The projection and
+            // the footprint below are evaluated separately for each site.
+            let (local, v) = facts
+                .entry(key)
+                .or_insert_with(|| {
+                    let local = callee.kernel().linked();
+                    let v = callee.variance();
+                    if !matches!(v, Variance::X | Variance::Y | Variance::COORDS)
+                        || local.uniforms().iter().any(|decl| {
+                            decl.default.is_none()
+                                || varying.iter().any(|u| u.identity() == decl.id)
+                        })
+                        || local
+                            .buffers()
+                            .iter()
+                            .any(|b| !field.buffer_data().any(|(id, _)| id == b.id))
+                        || local
+                            .root()
+                            .descendants()
+                            .any(|n| matches!(*n, ExprData::Param(_) | ExprData::Placeholder(_)))
+                    {
+                        return None;
+                    }
+                    let mut body = ExprArena::new();
+                    let r = body.splice_term(local.term());
+                    continuous(&body, r).then_some((local, v))
+                })
+                .as_ref()?;
+            let v = *v;
             let used = v.project_coordinates(args.map(Some), None);
             let moves = used.into_iter().flatten().any(|arg| {
                 a.at(arg).descendants().any(|n| match *n {
@@ -263,13 +241,7 @@ impl<'a> Plan<'a> {
                     _ => false,
                 })
             });
-            if !moves
-                || !continuous(&body, r)
-                || body
-                    .dag()
-                    .iter()
-                    .any(|n| matches!(*n, ExprData::Param(_) | ExprData::Placeholder(_)))
-            {
+            if !moves {
                 return None;
             }
             let [w, h] = extent;
@@ -296,13 +268,6 @@ impl<'a> Plan<'a> {
             if frames <= 1 {
                 return None;
             }
-            let cost: usize = body.dag().iter().map(|n| n.kind().default_cost()).sum();
-            // The extractor prices opaque calls across the drawable. Normalize
-            // one setup charge over the pixels that can actually use this grid.
-            let samples = u128::from(grid[0]) * u128::from(grid[1]);
-            const WRITE_COST: u128 = 1;
-            let setup = ((cost as u128 + WRITE_COST) * samples * area)
-                .div_ceil(u128::from(frames) * demanded);
             let scale = |i: usize| grid[i] as f32 / span[i];
             let scaled = |i: usize, factor: f32| {
                 let c = [Kernel::x(), Kernel::y()][i].clone();
@@ -312,9 +277,21 @@ impl<'a> Plan<'a> {
                     c.mul(&Kernel::constant(factor))
                 }
             };
-            let (param, _, _) = planes
+            let (param, _, cost) = planes
                 .entry((key, grid, span.map(f32::to_bits)))
-                .or_insert_with(|| (DiscreteParam::new(grid), producer(&local, grid, span), grid));
+                .or_insert_with(|| {
+                    let body = producer(local, grid, span);
+                    let stores = u128::from(grid[0]) * u128::from(grid[1]);
+                    let work = tabulation_cost(&body, grid);
+                    let cost = model.score(Inputs::plane(work, stores)).materialize;
+                    (DiscreteParam::new(grid), body, cost)
+                });
+            // Normalize the shared setup charge over the pixels that can
+            // actually demand this grid. Never wrap an oversized price.
+            let setup = cost
+                .checked_mul(area)
+                .expect("tabulation price exceeds u128")
+                .div_ceil(u128::from(frames) * demanded);
             let half = Kernel::constant(0.5);
             let [x, y] = v.project_coordinates(
                 [
@@ -330,18 +307,19 @@ impl<'a> Plan<'a> {
             calls: chosen.calls,
             retained: chosen.held,
             sampled: chosen.sampled.len(),
+            bounded: true,
+            model,
             planes: vec![],
             recipes: vec![],
         };
-        let result = carry(
-            Kernel::from_parts(chosen.plan.arena, chosen.plan.root),
-            field,
-        );
-        for ((key, _, _), (param, body, grid)) in planes {
+        let result = chosen.into_kernel(field);
+        for ((key, grid, _), (param, body, _)) in planes {
             if !result.buffers().iter().any(|d| param.matches(d)) {
                 continue;
             }
-            decisions.recipes.push((param, carry(body, field), grid));
+            decisions
+                .recipes
+                .push((param, body.with_reachable_buffers_from(field), grid));
             decisions.planes.push(key);
         }
         Ok((result, decisions))
@@ -350,130 +328,44 @@ impl<'a> Plan<'a> {
     /// Static frontier, most expensive first.
     #[must_use]
     pub fn candidates(&self) -> &[Candidate] {
-        &self.candidates
+        self.0.candidates()
     }
 
     /// Analyze the linked graph, counting shared work once.
     #[must_use]
     pub fn discover(field: &'a Kernel) -> Self {
-        let mut arena = ExprArena::new();
-        let root = arena.splice_term(field.linked().term());
-        // Derivatives must see the continuous expression before sampling.
-        if arena.dag().iter().any(|n| n.kind() == OpKind::Dwrt) {
-            return Self {
-                field,
-                arena,
-                root,
-                candidates: Vec::new(),
-            };
-        }
-        let spatial = pixelflow_ir::variance::table(arena.dag());
-        let mut dynamic = arena.dag().side_table(false);
-        let mut readers = arena.dag().side_table(0_usize);
-        let mut boundary = arena.dag().side_table(false);
-        boundary[arena.at(root)] = true;
-        for node in arena.dag().iter() {
-            let varying = match *node {
-                ExprData::Uniform(_) | ExprData::Param(_) | ExprData::Placeholder(_) => true,
-                ExprData::Buffer(b) => !field
-                    .buffer_data()
-                    .any(|(key, _)| key == arena.buffer_decl(b).id),
-                _ => node.children().any(|c| dynamic[c]),
-            };
-            dynamic[node] = varying;
-            for c in node.children() {
-                readers[c] += 1;
-                // A scalar can vary less than its consumer. Its last real
-                // value before integer conversion is also a possible cut.
-                // A branch alone does not create a new dependency.
-                boundary[c] |=
-                    varying || spatial[c] != spatial[node] || node.kind() == OpKind::TruncToInt;
-            }
-        }
-        let mut candidates = Vec::new();
-        let mut frontier = Vec::new();
-        for node in arena.dag().iter() {
-            let v = spatial[node];
-            if dynamic[node]
-                || !boundary[node]
-                || !matches!(v, Variance::X | Variance::Y | Variance::COORDS)
-            {
-                continue;
-            }
-            let op = node.kind();
-            if op.is_bitwise_domain() {
-                continue;
-            }
-            let id = arena.id_of(node);
-            // A blend can read both b and (a - b). Once b qualifies on its
-            // own, the difference saves only the subtraction. Walk in DAG
-            // order so a shared input is offered before its consumers.
-            let cost = reachable(&arena, id, &frontier)
-                .into_iter()
-                .map(|n| n.kind().default_cost())
-                .sum();
-            if cost > read_price() {
-                frontier.push(id);
-            }
-            candidates.push(Candidate {
-                id,
-                spatial: v,
-                op,
-                cost,
-                readers: readers[node],
-            });
-        }
-        candidates.sort_by_key(|c| core::cmp::Reverse(c.cost));
-        Self {
-            field,
-            arena,
-            root,
-            candidates,
-        }
+        Self(Frontier::discover(field))
     }
-}
 
-impl Plan<'_> {
-    /// Select a bounded prefix of the static frontier. Compare the work
-    /// actually removed by the whole cut with the cost of its table reads.
-    /// A conservative margin covers address math, cache misses and guards.
+    /// Analyze the linked graph under an explicit policy and reuse horizon.
+    #[must_use]
+    pub fn for_frames(field: &'a Kernel, frames: core::num::NonZeroU32, model: CacheModel) -> Self {
+        Self(Frontier::for_frames(field, frames, model))
+    }
+
+    /// Measurements used to decide whether to restore unaffected names.
+    #[must_use]
+    pub fn boundary_inputs(&self) -> Option<Inputs> {
+        self.0.boundary_inputs()
+    }
+
+    /// Total work of the best implementation. Compare this across
+    /// equivalent expressions, including the combine and any shared work.
+    #[must_use]
+    pub fn estimate(&self, extent: [u32; 2]) -> Estimate {
+        self.0.estimate(extent)
+    }
+
+    /// Prefix costs used by selection, in candidate order.
+    #[must_use]
+    pub fn quotes(&self, extent: [u32; 2]) -> Vec<Quote> {
+        self.0.quotes(extent)
+    }
+
+    /// The static fields jointly worth caching at this extent.
     #[must_use]
     pub fn selected(&self, extent: [u32; 2]) -> &[Candidate] {
-        self.selection(extent).0
-    }
-
-    fn selection(&self, [w, h]: [u32; 2]) -> (&[Candidate], usize) {
-        const EXACT_INDICES: u64 = 1 << 24;
-        let area = u64::from(w) * u64::from(h);
-        let total: usize = self
-            .arena
-            .dag()
-            .iter()
-            .map(|n| n.kind().default_cost())
-            .sum();
-        let none = &self.candidates[..0];
-        if area == 0 || self.candidates.is_empty() {
-            return (none, total);
-        }
-        let price = read_price();
-        let mut best = 0;
-        let mut count = 0;
-        let mut cuts = Vec::new();
-        for c in &self.candidates {
-            let [cols, rows] = c.grid([w, h]);
-            if c.cost <= price || u64::from(cols) * u64::from(rows) > EXACT_INDICES {
-                break;
-            }
-            cuts.push(c.id);
-            let rest = reachable(&self.arena, self.root, &cuts);
-            let remaining: usize = rest.iter().map(|n| n.kind().default_cost()).sum();
-            let saving = total.saturating_sub(remaining + price * cuts.len());
-            if saving > best {
-                count = cuts.len();
-                best = saving;
-            }
-        }
-        (&self.candidates[..count], total - best)
+        self.0.selected(extent)
     }
 
     /// Propose a second program for a repeated binding. Only the shape and
@@ -486,11 +378,14 @@ impl Plan<'_> {
     pub fn temporal(
         &self,
         extent: [u32; 2],
-        params: &[pixelflow_ir::Uniform],
+        params: &[Uniform],
     ) -> Result<Option<(BindingGuard, Kernel)>, pixelflow_search::runtime::OptimizationError> {
-        Ok(self
-            .temporal_field(extent, params)?
-            .map(|(guard, k)| (guard, Plan::discover(&k).pixel_program(extent))))
+        Ok(self.temporal_field(extent, params)?.map(|(guard, k)| {
+            (
+                guard,
+                Plan::for_frames(&k, self.0.frames(), self.0.model()).pixel_program(extent),
+            )
+        }))
     }
 
     /// Choose a specialization but leave its cached dependencies unpopulated.
@@ -501,79 +396,9 @@ impl Plan<'_> {
     pub fn temporal_field(
         &self,
         extent: [u32; 2],
-        params: &[pixelflow_ir::Uniform],
+        params: &[Uniform],
     ) -> Result<Option<(BindingGuard, Kernel)>, pixelflow_search::runtime::OptimizationError> {
-        use pixelflow_search::runtime::temporal;
-        // A bounded search, with one extra program and no compilation at bind.
-        const KEY_BUDGET: usize = 3;
-        // With only one frame input, repeats are whole frames. Let the
-        // producer skip the submission instead of baking the entire image.
-        if params.len() < 2
-            || extent.contains(&0)
-            || self
-                .arena
-                .dag()
-                .iter()
-                .any(|n| matches!(n.kind(), OpKind::Dwrt | OpKind::Reduce | OpKind::RawGather))
-        {
-            return Ok(None);
-        }
-        let (body, root) = temporal::extract(&self.arena, self.root, extent)?;
-        // Compare to the same extracted algebra without fixing any bindings.
-        // A cheaper reassociation alone cannot justify a second atlas.
-        let extracted = carry(Kernel::from_parts(body, root), self.field);
-        let ordinary = Plan::discover(&extracted);
-        let mut best = ordinary.selection(extent).1;
-        let (body, root) = (&ordinary.arena, ordinary.root);
-        let mut winner = None;
-        for key in temporal::keys(body).into_iter().take(KEY_BUDGET) {
-            let mut slots = params
-                .iter()
-                .enumerate()
-                .filter(|(_, u)| u.identity() == key);
-            let Some((position, param)) = slots.next() else {
-                continue;
-            };
-            if slots.next().is_some() {
-                continue;
-            }
-            // The value it rests at is the one worth a program of its own.
-            // An argument declared with none has told us of no such value.
-            let Some(resting) = param.default_value() else {
-                continue;
-            };
-            let mut arena = ExprArena::new();
-            for &decl in self.arena.uniforms() {
-                if decl.id != key {
-                    arena.declare_uniform(decl);
-                }
-            }
-            let value = arena.push_const(resting);
-            let replacements: Vec<_> = body
-                .dag()
-                .iter()
-                .filter_map(|n| match *n {
-                    ExprData::Uniform(slot) if body.uniform_decl(slot).id == key => {
-                        Some((body.id_of(n), value))
-                    }
-                    _ => None,
-                })
-                .collect();
-            let result = arena.splice_replacing(body, root, &replacements);
-            let specialized = carry(Kernel::from_parts(arena, result), self.field);
-            let plan = Plan::discover(&specialized);
-            let (cuts, residual) = plan.selection(extent);
-            if residual >= best || cuts.is_empty() {
-                continue;
-            }
-            best = residual;
-            let guard = BindingGuard {
-                slot: position,
-                sample: resting.to_bits(),
-            };
-            winner = Some((guard, specialized));
-        }
-        Ok(winner)
+        self.0.temporal_field(extent, params)
     }
 
     /// Fully populate selected planes for export or single-shot execution.
@@ -583,97 +408,46 @@ impl Plan<'_> {
         plan.prepare().capture(&field)
     }
 
-    fn fragment(&self, candidate: &Candidate) -> Kernel {
-        let mut fragment = ExprArena::new();
-        let root = fragment.splice_term(self.arena.term(candidate.id));
-        assert!(
-            !fragment
-                .term(root)
-                .node()
-                .descendants()
-                .any(|n| matches!(*n, ExprData::Uniform(_))),
-            "a cached field reads a uniform"
-        );
-        carry(Kernel::from_parts(fragment, root), self.field)
-    }
-
     /// Tag exact pixel-center intermediates for first use. Each selected
     /// field is independently demandable under its own frame predicate.
     #[must_use]
     pub fn deferred_pixels(&self, extent: [u32; 2]) -> (Kernel, Decisions) {
-        let mut decisions = Decisions::default();
-        let chosen = self.selected(extent);
-        if chosen.is_empty() {
-            return (self.field.clone(), decisions);
-        }
-        let mut out = ExprArena::new();
-        for &decl in self.arena.uniforms() {
-            out.declare_uniform(decl);
-        }
-        let mut replacements = Vec::new();
-        for candidate in chosen {
-            let grid = candidate.grid(extent);
+        self.deferred(extent, |_| true)
+    }
+
+    /// Prepare the residual for a repeated scene whose only changing inputs
+    /// are `varying`. Substitute the other defaults in the same traversal as
+    /// the selected plane reads. This leaves the plane choices unchanged.
+    #[must_use]
+    pub fn deferred_frame(&self, extent: [u32; 2], varying: &[Uniform]) -> (Kernel, Decisions) {
+        self.deferred(extent, |decl| {
+            varying.iter().any(|u| u.identity() == decl.id)
+        })
+    }
+
+    fn deferred(
+        &self,
+        extent: [u32; 2],
+        varies: impl Fn(&pixelflow_ir::arena::UniformDecl) -> bool,
+    ) -> (Kernel, Decisions) {
+        let mut decisions = Decisions {
+            model: self.0.model(),
+            ..Decisions::default()
+        };
+        let residual = self.0.residual(extent, varies, |body, grid| {
             let param = super::manifold::DiscreteParam::new(grid);
-            let body = self.fragment(candidate);
             decisions.planes.push(body.term().key());
             decisions.recipes.push((param, body, grid));
-            let [x, y] = candidate
-                .spatial
-                .project_coordinates([Kernel::x(), Kernel::y()], Kernel::constant(0.));
-            let read = param.nearest().at(x, y).linked();
-            replacements.push((candidate.id, out.splice_term(read.term())));
-        }
-        self.keep_applications(&mut out, &mut replacements);
-        let root = out.splice_replacing(&self.arena, self.root, &replacements);
-        (carry(Kernel::from_parts(out, root), self.field), decisions)
-    }
-    // Discovery sees through applications. Restore the original call wherever
-    // doing so cannot reintroduce a subtree replaced by a plane read.
-    fn keep_applications(&self, out: &mut ExprArena, cuts: &mut Vec<(ExprId, ExprId)>) {
-        if !self.field.root().names_a_kernel() {
-            return;
-        }
-        let mut source = ExprArena::new();
-        source.splice_term(self.field.term());
-        let mut crossing = self.arena.dag().side_table(false);
-        for &(id, _) in cuts.iter() {
-            crossing[self.arena.at(id)] = true;
-        }
-        for n in self.arena.dag().iter() {
-            let crosses = n.children().any(|c| crossing[c]);
-            crossing[n] |= crosses;
-        }
-        // By id, because `index` is this arena grown: a node its splices add
-        // has no entry, and an expansion that lands on one is not a call to
-        // restore.
-        let mut crosses: BTreeMap<ExprId, bool> = self
-            .arena
-            .dag()
-            .iter()
-            .map(|n| (self.arena.id_of(n), crossing[n]))
-            .collect();
-        let mut index = self.arena.clone();
-        let mut expanded = source.clone();
-        for n in source.dag().iter() {
-            if !matches!(*n, ExprData::Apply(_) | ExprData::Ref(_)) {
-                continue;
-            }
-            let id = source.id_of(n);
-            let r = pixelflow_ir::passes::expand_refs(&mut expanded, id);
-            let key = index.splice_term(expanded.term(r));
-            // Expansion can discard an unused argument entirely.
-            if crosses.get(&key) == Some(&false) {
-                cuts.push((key, out.splice_term(source.term(id))));
-                crosses.insert(key, true);
-            }
-        }
+            param.nearest()
+        });
+        (residual, decisions)
     }
 }
 
 /// The kernel that fills a plane of `grid` samples spanning `span` units of
 /// `callee`'s own coordinates: the callee read at sample `(i, j)` of the
-/// plane, which is `callee` itself when the plane's density is one sample per
-/// unit.
+/// plane. The default scalar arguments carry its two sample spacings.
+/// At one sample per unit both spacings are one.
 ///
 /// One statement of the producer, read by the planner and by whatever
 /// compiles a producer ahead of time, so linked code and the code the cache
@@ -683,35 +457,99 @@ impl Plan<'_> {
 pub fn producer(callee: &Kernel, grid: [u32; 2], span: [f32; 2]) -> Kernel {
     let axis = |i: usize| {
         let c = [Kernel::x(), Kernel::y()][i].clone();
-        // The reciprocal of the plane's density, spelled as the planner
-        // always has, so the constant is the same bits it compiled before.
+        // Keep the planner's rounding order. Two independent scalar
+        // slots let one compiled producer serve arbitrary densities.
+        // Their defaults belong to this plane for its entire lifetime.
         let factor = 1. / (grid[i] as f32 / span[i]);
-        if factor == 1. {
-            c
-        } else {
-            c.mul(&Kernel::constant(factor))
-        }
+        // A full producer tile may extend past either edge. Repeat
+        // the last valid center there so even a gather is in-domain.
+        let last = Uniform::new(grid[i] as f32 - 0.5);
+        c.min(&last.kernel()).mul(&Uniform::new(factor).kernel())
     };
     callee.linked().at(axis(0), axis(1)).linked()
-}
-
-fn carry(mut result: Kernel, source: &Kernel) -> Kernel {
-    let linked = result.linked();
-    for (id, data) in source.buffer_data() {
-        if linked.buffers().iter().any(|b| b.id == id) {
-            result = result.with_buffer_data(id, data.clone());
-        }
-    }
-    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Lattice, PlaneRegion, Uniform};
+    use crate::{Lattice, PlaneRegion};
+    use pixelflow_ir::{ExprData, OpKind};
+
+    #[test]
+    fn unequal_plane_spacings_share_one_program_and_keep_independent_defaults() {
+        let body = Kernel::x().add(&Kernel::y().mul(&Kernel::constant(8.)));
+        let grid = [21, 18];
+        let identity = producer(&body, grid, [21., 18.]);
+        let scaled = producer(&body, grid, [42., 9.]);
+        let a =
+            pixelflow_codegen::jit_cache::compile(&identity, pixelflow_ir::LatticeShape::new(grid))
+                .expect("unit spacing");
+        let b =
+            pixelflow_codegen::jit_cache::compile(&scaled, pixelflow_ir::LatticeShape::new(grid))
+                .expect("two spacings");
+        assert!(alloc::sync::Arc::ptr_eq(&a.kernel, &b.kernel));
+        let first = crate::Manifold::compile(&identity, grid);
+        let second = crate::Manifold::compile(&scaled, grid);
+        assert_eq!(first.eval_at(3.5, 2.5), 23.5);
+        assert_eq!(second.eval_at(3.5, 2.5), 17.);
+        assert_eq!(first.eval_at(3.5, 2.5), 23.5);
+    }
 
     fn expensive(input: Kernel) -> Kernel {
         (0..12).fold(input, |v, _| v.sin())
+    }
+
+    #[test]
+    fn specialize_keeps_the_changing_instance_even_when_defaults_match() {
+        let a = Uniform::new(2.);
+        let b = Uniform::new(2.);
+        let original = a.kernel().sub(&b.kernel());
+        let (fixed, _) = Plan::discover(&original).deferred_frame([1, 1], &[a]);
+        assert_eq!(fixed.uniforms(), &[a.decl()]);
+        let m = crate::Manifold::compile(&fixed, [1, 1]);
+        let mut args = m.block();
+        args.set(a, 5.).expect("bind varying input");
+        assert_eq!(m.with_uniforms(&args).eval_at(0., 0.), 3.);
+    }
+
+    #[test]
+    fn known_guard_discards_the_table_while_preserving_the_frame_signature() {
+        let fixed = Uniform::new(0.);
+        let time = Uniform::new(1.);
+        let table = super::super::manifold::DiscreteParam::new([2, 3]);
+        let input = table.nearest().add(&time.kernel());
+        let field = fixed
+            .kernel()
+            .lt(&Kernel::constant(0.))
+            .select(input, Kernel::x());
+        let (scene, _) = Plan::discover(&field).deferred_frame([2, 3], &[time]);
+        assert!(scene.buffers().is_empty());
+        assert_eq!(scene.uniforms(), &[time.decl()]);
+        assert!(matches!(*scene.root(), ExprData::Var(0)));
+        let program = crate::Manifold::compile(&scene, [2, 3]);
+        let mut args = program.block();
+        args.set_declared([8.])
+            .expect("preserve the scene arguments");
+        assert_eq!(program.with_uniforms(&args).eval_at(2., 0.), 2.);
+    }
+
+    #[test]
+    fn specializing_a_reference_keeps_unaffected_calls_and_live_frame_inputs() {
+        let a = Uniform::new(3.);
+        let b = Uniform::new(4.);
+        let fixed = b.kernel().add(&Kernel::x()).by_ref();
+        let live = a.kernel().add(&Kernel::y()).by_ref();
+        let field = fixed.mul(&live);
+        let plan = Plan::discover(&field);
+        let (ordinary, _) = plan.deferred_pixels([5, 3]);
+        assert_eq!(ordinary.linked().uniforms().len(), 2);
+        let (frame, _) = plan.deferred_frame([5, 3], &[a]);
+        assert!(frame.root().names_a_kernel(), "lost an independent call");
+        assert_eq!(frame.linked().uniforms(), &[a.decl()]);
+        let program = crate::Manifold::compile(&frame, [5, 3]);
+        let mut args = program.block();
+        args.set(a, 6.).expect("bind live input from a reference");
+        assert_eq!(program.with_uniforms(&args).eval_at(1., 2.), 40.);
     }
 
     #[test]
@@ -903,9 +741,11 @@ mod tests {
         let with_sibling_dwrt = guarded(&u).add(&x.sin().dx());
         assert_eq!(count(&with_sibling_dwrt), 1);
 
-        // A derivative wrapping an application cannot replace that application
-        // with a discrete table lookup, so it falls back cleanly.
-        assert_eq!(count(&guarded(&u).dx()), 0);
+        // Only the copy in a derivative must expand. A separate reader
+        // of the same application remains eligible for a plane.
+        let primal = guarded(&u);
+        assert_eq!(count(&primal.dx()), 0);
+        assert_eq!(count(&primal.add(&primal.dx())), 1);
     }
 
     #[test]
@@ -1118,5 +958,158 @@ mod tests {
                 assert!((a - b).abs() < 1e-5, "{a} vs {b}");
             }
         }
+    }
+    #[test]
+    fn explicit_preparation_is_cold_while_scenes_can_reuse_live_results() {
+        let extent = [16, 16];
+        let k = expensive(Kernel::x().add(&Kernel::y()));
+        let (open, decisions) = Plan::discover(&k).deferred_pixels(extent);
+        let cache = decisions.prepare_shared();
+        assert_eq!(cache.resident(), 0);
+        let program = crate::Manifold::compile(&open, extent).with_cache(&cache);
+        let result = program.eval_at(1.5, 1.5);
+        assert!(result.is_finite());
+        assert_eq!(cache.resident(), 1);
+        assert_eq!(decisions.prepare_shared().resident(), 1);
+        assert_eq!(decisions.prepare().resident(), 0);
+    }
+
+    #[test]
+    fn comparing_projected_arguments_does_not_reopen_the_definition() {
+        use core::num::NonZeroU32;
+        let x = Kernel::x();
+        let y = Kernel::y();
+        let body = x.sin().mul(&y.cos()).by_ref();
+        let count = |arg: &Kernel| {
+            let k = body
+                .at(&x, &y)
+                .add(&body.at(arg, y.add(&Kernel::constant(1.))));
+            let plan = Plan::for_frames(&k, NonZeroU32::MIN, DecisionMatrix::default());
+            let inputs = plan.boundary_inputs().expect("two applications");
+            assert_eq!(inputs.calls, 2);
+            inputs.shared_factors
+        };
+        assert_eq!(count(&x), 2, "both sites use the same X factor");
+        assert_eq!(count(&x.sin()), 0, "the argument differs");
+        assert_eq!(count(&x.add(&y)), 0, "the second call is mixed");
+        let mut prices = DecisionMatrix::default();
+        let observations = Inputs {
+            programs: 1,
+            linked_nodes: 16,
+            shared_factors: 2,
+            ..Inputs::default()
+        };
+        assert!(prices.restores(observations));
+        prices.restore.shared_factors = 2048;
+        assert!(!prices.restores(observations));
+    }
+
+    #[test]
+    fn prices_the_last_reader_and_each_shared_producer_separately() {
+        use core::num::NonZeroU32;
+        use pixelflow_search::runtime::tiles::tabulation_cost;
+        let size = [32, 16];
+        let xy = Kernel::x().mul(&Kernel::y()).sin();
+        let left = xy.sin().sin();
+        let right = xy.cos().cos();
+        let field = left.mul(&Uniform::new(1.).kernel()).add(&right);
+        let frames = NonZeroU32::new(32).unwrap();
+        let plan = Plan::for_frames(&field, frames, CacheModel::default());
+        let measurements = plan.quotes(size);
+        let cells = u128::from(size[0]) * u128::from(size[1]);
+        let work = |k: &Kernel| tabulation_cost(k, size) - cells;
+        let first = measurements.iter().find(|q| q.count == 1).expect("prefix");
+        let both = measurements
+            .iter()
+            .find(|q| q.count == 2)
+            .expect("two cuts");
+        // One consumer of the common input remains until both cuts are taken.
+        assert_eq!(first.inputs.duplicated, work(&xy));
+        assert_eq!(first.inputs.removed, first.inputs.producer * 32);
+        let needed = work(&left) + work(&right);
+        assert_eq!(both.inputs.duplicated, work(&xy));
+        assert_eq!(both.inputs.producer, needed - work(&xy));
+        assert_eq!(both.inputs.removed, (needed - work(&xy)) * 32);
+        assert_eq!(
+            both.inputs.residual + both.inputs.removed,
+            work(&field) * 32
+        );
+        assert_eq!(both.inputs.xy_reads, 2 * 32 * cells);
+        assert_eq!(first.scores.direct, both.scores.direct);
+    }
+
+    #[test]
+    fn a_costly_mixed_parent_does_not_hide_a_cheap_strip() {
+        use core::num::NonZeroU32;
+        let size = [96, 64];
+        let x = expensive(Kernel::x());
+        let y = expensive(Kernel::y());
+        let mixed = expensive(expensive(x.add(&y)));
+        let scene = mixed.add(&Uniform::new(0.).kernel());
+        let model = CacheModel::default();
+        let choose = |frames, m| Plan::for_frames(&scene, frames, m).estimate(size);
+        let once = choose(NonZeroU32::MIN, model);
+        assert_eq!(once.count, 1);
+        assert_eq!(once.inputs.stores, 96);
+        assert_eq!(once.inputs.x_reads, 96 * 64);
+        assert_eq!(once.inputs.y_reads, 0);
+        let mut avoid_x = model;
+        avoid_x.materialize.x_reads = u32::MAX;
+        assert_eq!(choose(NonZeroU32::MIN, avoid_x).count, 0);
+        let mut avoid_storage = model;
+        avoid_storage.materialize.bytes = u32::MAX;
+        assert_eq!(choose(NonZeroU32::MIN, avoid_storage).count, 0);
+        let repeated = Plan::for_frames(&scene, NonZeroU32::new(60).unwrap(), model);
+        // The outer plane subsumes both strips. Neither may be allocated.
+        let best = repeated.estimate(size);
+        assert_eq!(best.count, 1);
+        assert_eq!(best.inputs.stores, 96 * 64);
+        assert_eq!(best.inputs.x_reads + best.inputs.y_reads, 0);
+        let (_, decisions) = repeated.deferred_pixels(size);
+        assert_eq!(decisions.recipes.len(), best.count);
+        assert_eq!(decisions.recipes[0].2, size);
+        assert_eq!(best.inputs.bytes, 4 * 96 * 64);
+    }
+
+    #[test]
+    fn weights_choose_the_residual_boundary_and_leave_its_value_alone() {
+        use core::num::NonZeroU32;
+        let field = Kernel::x().add(&Kernel::y()).by_ref();
+        let model = CacheModel::default();
+        let plan = Plan::for_frames(&field, NonZeroU32::MIN, model);
+        let inputs = plan.boundary_inputs().expect("named field");
+        assert!(model.restores(inputs));
+        let named = plan.pixel_program([19, 3]);
+        assert!(named.root().names_a_kernel());
+        let mut linked = model;
+        linked.linked.programs = 0;
+        assert!(!linked.restores(inputs));
+        let expanded = Plan::for_frames(&field, NonZeroU32::MIN, linked).pixel_program([19, 3]);
+        assert!(!expanded.root().names_a_kernel());
+        assert_eq!(named.linked().term().key(), expanded.term().key());
+    }
+
+    #[test]
+    fn a_filtered_read_competes_with_direct_evaluation_on_the_same_weights() {
+        let angle = Uniform::new(0.);
+        let x = Kernel::x().add(&angle.kernel());
+        let y = Kernel::y();
+        let art = expensive(Kernel::x().mul(&y));
+        let field = art.at(&x, &y);
+        let sample = Reconstruction {
+            grid: [32, 32],
+            frames: 120.try_into().unwrap(),
+        };
+        let evaluate = |m| {
+            Plan::repeated_with_model(&field, [32, 32], &[angle], sample, m)
+                .expect("sampling")
+                .1
+                .planes
+                .len()
+        };
+        let mut prices = CacheModel::default();
+        assert_eq!(evaluate(prices), 1);
+        prices.materialize.read = 1_000_000;
+        assert_eq!(evaluate(prices), 0);
     }
 }

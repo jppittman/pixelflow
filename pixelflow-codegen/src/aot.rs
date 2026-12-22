@@ -79,11 +79,12 @@ impl std::error::Error for AotError {}
 pub fn compile(kernel: &Kernel, extent: [u32; 2]) -> Result<Artifact, AotError> {
     let shape = LatticeShape::new(extent);
     let plan = crate::jit_cache::plan(kernel, shape);
+    let mut search = pixelflow_search::runtime::RowSearch::new(kernel.term(), shape);
     let tiers = Isa::ALL
         .into_iter()
         .map(|isa| {
             let (machine, tables) =
-                crate::pipeline::rows_machine(isa, kernel, shape, &plan.buffers, &plan.uniforms)
+                crate::pipeline::rows_machine(isa, &mut search, &plan.buffers, &plan.uniforms)
                     .map_err(|error| AotError { isa, error })?;
             assert_eq!(
                 tables,
