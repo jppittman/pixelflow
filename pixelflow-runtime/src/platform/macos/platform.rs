@@ -341,7 +341,7 @@ impl PlatformOps for MetalOps {
                             // We have the window ID.
                             // Get window height from self.windows if needed for coordinate flip.
                             let height = if let Some(w) = self.windows.get(wid) {
-                                w.size().1 as f64
+                                f64::from(w.size().height)
                             } else {
                                 0.0
                             };
