@@ -102,6 +102,7 @@ fn collect_calls(expr: &Expr, fns: &[Name], out: &mut Vec<(Name, Span)>) {
         // A bound is constant, so it calls nothing; a body may.
         Expr::Fold(fold) => collect_calls(&fold.body, fns, out),
         Expr::Cast(cast) => collect_calls(&cast.operand, fns, out),
+        Expr::Clamp(clamp) => collect_calls(&clamp.operand, fns, out),
         Expr::Record(record) => {
             for (_, value) in &record.fields {
                 collect_calls(value, fns, out);

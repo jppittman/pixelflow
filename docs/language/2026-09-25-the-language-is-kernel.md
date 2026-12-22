@@ -185,9 +185,10 @@ template ──instantiate(structural values)──▶ program ──P(·, s, t)
 
 ### 1.2 A `kernel!` block
 
-A block of items, parsed as a `syn::File`:
+A block of items, each Rust's but for a number type's `in`:
 
 - `struct` records of `f32` fields;
+- number types, `struct Pulse(f32 in 1.0..=2.0);` (§1.3);
 - `const` items;
 - `fn` items.
 
@@ -218,9 +219,36 @@ sugar for a block with one entry.
 | `f32` | a value | an `f32` lane |
 | `bool` | a mask; comparisons produce it; `&` and `\|` combine it | an all-ones or all-zero lane; a constant one is `Lit::Mask(bool)` |
 | `usize` | a fold binder or a count (built from literals and `usize` consts with `+ - * /`, or an entry's per-call parameter `n: usize`) | a binder's `Var(REDUCE_BINDER_BASE + slot)`, a `usize` const's `Const` (as a value) or literal bound, a count parameter's `Uniform`; converted by an explicit `i as f32` |
-| records | named `f32` fields | flattened at lowering |
+| number types (2026-12-21) | `struct Pulse(f32 in 1.0..=2.0);` or `struct Height(f32);`: an `f32` that is not every other one | an `f32` lane |
+| records | named fields, each an `f32` or a number type | flattened at lowering |
 | `impl Fn(f32, f32) -> f32` | a kernel-typed parameter: a kernel the host passes at run time, applied `k(x, y)` (Phase D-a, done) | none of its own: each application splices the argument's term, `k[X := x, Y := y]` (`ExprArena::apply`) |
 | `u32` bits | packed words (Phase D) | `Bits` ops |
+
+**A number type is distinct, and its range is checked where a value is made**
+(2026-12-21).
+
+- It reads as an `f32` wherever one is wanted, so arithmetic on a `Pulse`
+  gives an `f32`. An `f32` is never taken for a `Pulse`, nor a `Height` for
+  one.
+- The range is `lo..=hi`: both ends finite, both inside, built as an `f32`
+  const is and evaluated at expansion. Without one, any finite `f32` is
+  admitted.
+- **In a body**, `Pulse::clamp(e)` holds an `f32` to the range, and
+  `Height(e)` names one a `Height`. `Pulse(e)` is refused, because nothing
+  would check it. A literal or an `f32` const is checked at expansion.
+- **On the host**, `Pulse` is a struct whose number is private.
+  `Pulse::of(1.5)` panics on a value outside the range, which in a `const` is
+  a compile error; `Pulse::try_from(v)` gives `OutOfRange`; `Pulse::clamp(v)`
+  gives the nearest and panics on NaN. A record with such a field has no
+  `Default`.
+- **What it does not promise.** Only a value the host supplies is known to be
+  in range. One made in a body is as good as the arithmetic behind it: a
+  `Height(e)` is not checked for overflow, and `Pulse::clamp` of a NaN pixel
+  is `min(max(e, lo), hi)`, which is `lo` on x86 and NaN on aarch64.
+- An entry that returns a word or a library field takes kernels, not values,
+  so none of its parameters is a number type.
+- A type belongs to its block: another block's `Pulse` is another type. The
+  closure form declares none. The optimizer does not read the ranges yet.
 
 **No collection types** (JP, 2026-10-01: *"No arrays at all."*). The
 language has no arrays, families, lists or tables. A count of things is not
@@ -291,6 +319,10 @@ count becomes a per-call value (B2). The tile extent stays structural and in the
     count or by the first parameter that is not its own (`WrongArguments`). It panics on a count parameter past 2²⁴. Before this
     only the arity was checked, and another entry's program of the same arity
     bound without a word. It is a check at the write, not yet a type.
+  - **An argument is a finite number (2026-12-21).** A NaN or an infinity is
+    refused wherever a value enters: a call and `Uniform::new` panic, and a
+    write to a block is an error (`WrongArguments::NotFinite`), naming the
+    parameter where it has a name.
   - **An argument may have no value (2026-12-21).** `Uniform::open` declares
     one that must be bound. A program that reads it refuses to run, and
     `compile_scene` refuses a scene that does not list it, both by name

@@ -43,8 +43,14 @@ impl Bindings {
     ///
     /// # Panics
     ///
-    /// Panics if the program has no such slot.
+    /// Panics if the program has no such slot, or on a value that is not
+    /// finite: a caller that knows which argument it is refuses it by name
+    /// first ([`UniformIdentity::admit`]).
     pub fn set(&mut self, slot: usize, value: f32) {
+        assert!(
+            value.is_finite(),
+            "{value} supplied for argument {slot}: an argument is a finite number"
+        );
         self.values[slot] = value;
         if self.remaining > 0 && self.open[slot].take().is_some() {
             self.remaining -= 1;
@@ -90,6 +96,47 @@ impl Bindings {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
+    }
+}
+
+/// A value for an argument that is NaN or infinite.
+///
+/// An error rather than a value passed on, because arithmetic hides it: a NaN
+/// that reaches a comparison picks an arm, and the picture is plausible.
+#[derive(Clone, Copy, Debug)]
+pub struct NotFinite {
+    /// The argument it was for.
+    pub argument: UniformIdentity,
+    /// What was supplied.
+    pub value: f32,
+}
+
+impl core::fmt::Display for NotFinite {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "{} supplied for {}: an argument is a finite number",
+            self.value, self.argument
+        )
+    }
+}
+
+impl core::error::Error for NotFinite {}
+
+impl UniformIdentity {
+    /// `value`, as this argument's.
+    ///
+    /// # Errors
+    ///
+    /// [`NotFinite`] when it is NaN or infinite.
+    pub fn admit(self, value: f32) -> Result<f32, NotFinite> {
+        if value.is_finite() {
+            return Ok(value);
+        }
+        Err(NotFinite {
+            argument: self,
+            value,
+        })
     }
 }
 

@@ -569,12 +569,20 @@ mod uniforms {
         let program = Manifold::compile(&k, [4, 4]);
         let mut block = program.block();
         let stranger = Uniform::new(0.0);
-        assert_eq!(
+        assert!(matches!(
             block.set(stranger, 1.0),
-            Err(crate::UnknownUniform(stranger.identity()))
-        );
+            Err(crate::WrongArguments::Unknown(crate::UnknownUniform(id)))
+                if id == stranger.identity()
+        ));
         assert!(block.get(stranger).is_err());
-        assert_eq!(block.set(cx, 1.0), Ok(()));
+        block.set(cx, 1.0).expect("cx is declared");
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(matches!(
+                block.set(cx, value),
+                Err(crate::WrongArguments::NotFinite(_))
+            ));
+        }
+        assert_eq!(block.get(cx), Ok(Some(1.0)), "a refusal writes nothing");
     }
 
     /// A block laid out for one program cannot be handed to another.
@@ -684,10 +692,11 @@ mod uniforms_link_and_oracle {
             "the link holds only what is read"
         );
         let mut block = program.block();
-        assert_eq!(
+        assert!(matches!(
             block.set(phase, 3.0),
-            Err(crate::UnknownUniform(phase.identity()))
-        );
+            Err(crate::WrongArguments::Unknown(crate::UnknownUniform(id)))
+                if id == phase.identity()
+        ));
         block.set(cx, 2.0).expect("cx is read");
         let plane = Lattice::frame(4, 1).collapse(&program.with_uniforms(&block));
         assert_eq!(plane.buffer(), &[2.0, 1.0, 0.0, 1.0]);

@@ -303,6 +303,10 @@ impl<S: Site> Lowering<'_, S> {
                     let kernel = kernel.clone();
                     return self.apply(kernel, &call.args).map(Value::Term);
                 }
+                // A number type's name is not on the value it names.
+                if self.program.analyzed.def.number_id(&call.func).is_some() {
+                    return self.lower(&call.args[0]).map(Value::Term);
+                }
                 let callee = self.program.functions.get(&func).copied().expect(
                     "`sema` refuses a call to anything but a kernel, a block function or a projection",
                 );
@@ -319,6 +323,13 @@ impl<S: Site> Lowering<'_, S> {
             Expr::Fold(fold) => self.lower_fold(fold).map(Value::Term),
 
             Expr::Cast(cast) => self.lower_cast(cast).map(Value::Term),
+
+            Expr::Clamp(clamp) => {
+                let x = self.lower(&clamp.operand)?;
+                let bounds = self.program.analyzed.ranges[&Name::of(&clamp.number)];
+                let bounds = bounds.map(|bound| self.site.constant(bound));
+                Ok(Value::Term(self.site.clamp(x, bounds)))
+            }
 
             Expr::Record(record) => self.lower_record(record),
 

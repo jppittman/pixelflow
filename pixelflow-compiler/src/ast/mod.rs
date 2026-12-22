@@ -145,13 +145,14 @@ mod scopes;
 mod types;
 
 pub(crate) use def::{
-    Callable, ClosureEntry, ConstItem, FnItem, KernelDef, Param, RecordField, RecordId, RecordItem,
-    Role,
+    Callable, ClosureEntry, ConstItem, FnItem, KernelDef, NumberId, NumberItem, Param, RecordField,
+    RecordId, RecordItem, Role,
 };
 pub(crate) use expr::{
-    Arity, BinaryExpr, BinaryOp, BlockExpr, CallExpr, CastExpr, Expr, FieldExpr, FoldExpr, IfExpr,
-    LetStmt, Literal, LiteralExpr, LiteralLift, MethodCallExpr, ProjectExpr, RangeExpr, RecordExpr,
-    Reduction, Stmt, UnaryExpr, UnaryOp, WithCoords, WithExpr, arity_mismatch,
+    Arity, BinaryExpr, BinaryOp, BlockExpr, CallExpr, CastExpr, ClampExpr, Expr, FieldExpr,
+    FoldExpr, IfExpr, LetStmt, Literal, LiteralExpr, LiteralLift, MethodCallExpr, ProjectExpr,
+    RangeExpr, RecordExpr, Reduction, Stmt, UnaryExpr, UnaryOp, WithCoords, WithExpr,
+    arity_mismatch,
 };
 pub(crate) use name::{LibraryMethod, Method, Name, Projection, same_name};
 pub(crate) use scopes::Scopes;

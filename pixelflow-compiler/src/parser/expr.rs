@@ -11,7 +11,7 @@ use super::fold::{
 use super::items::no_collection_types;
 use super::with::{convert_with, is_sentinel, sentinel_span};
 use crate::ast::{
-    Arity, BinaryExpr, BinaryOp, CallExpr, Expr, FieldExpr, IfExpr, LiteralExpr, Method,
+    Arity, BinaryExpr, BinaryOp, CallExpr, ClampExpr, Expr, FieldExpr, IfExpr, LiteralExpr, Method,
     MethodCallExpr, Name, PLAN, ProjectExpr, Projection, RecordExpr, UnaryExpr, UnaryOp,
     arity_mismatch,
 };
@@ -562,6 +562,20 @@ fn convert_call(expr_call: syn::ExprCall, nesting: Nesting) -> syn::Result<Expr>
     let syn::Expr::Path(ref path) = *expr_call.func else {
         return Err(refuse_a_qualified_call(&expr_call));
     };
+    if let Some(number) = names_a_clamp(path) {
+        let number = number.clone();
+        let mut args = expr_call.args.into_iter();
+        let (Some(operand), None) = (args.next(), args.next()) else {
+            return Err(syn::Error::new(
+                number.span(),
+                format!("`{number}::clamp` takes one `f32`"),
+            ));
+        };
+        return Ok(Expr::Clamp(ClampExpr {
+            number,
+            operand: Box::new(convert_expr(operand, nesting)?),
+        }));
+    }
     if path.path.segments.len() != 1 || path.qself.is_some() {
         return Err(refuse_a_qualified_call(&expr_call));
     }
@@ -590,6 +604,20 @@ fn convert_call(expr_call: syn::ExprCall, nesting: Nesting) -> syn::Result<Expr>
         }),
         Err(args) => Expr::Call(CallExpr { func, args }),
     })
+}
+
+/// `Pulse::clamp`: the number type a clamp is named after.
+fn names_a_clamp(path: &syn::ExprPath) -> Option<&syn::Ident> {
+    let mut segments = path.path.segments.iter();
+    let (Some(number), Some(clamp), None) = (segments.next(), segments.next(), segments.next())
+    else {
+        return None;
+    };
+    let plain = path.qself.is_none()
+        && path.path.leading_colon.is_none()
+        && number.arguments.is_empty()
+        && clamp.arguments.is_empty();
+    (plain && clamp.ident == "clamp").then_some(&number.ident)
 }
 
 /// A call names its callee and nothing else: the types of a helper are its

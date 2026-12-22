@@ -6,8 +6,8 @@ use super::block::{convert_block, plain_name};
 use super::expr::{Nesting, convert_expr};
 use super::with::{is_sentinel, preprocess, refuse_item_with, sentinel_span};
 use crate::ast::{
-    ClosureEntry, ConstItem, Expr, FnItem, FunctionType, KernelDef, PLAN, Param, RecordField,
-    RecordItem,
+    ClosureEntry, ConstItem, Expr, FnItem, FunctionType, KernelDef, NumberItem, PLAN, Param,
+    RecordField, RecordItem, is_f32,
 };
 use proc_macro2::TokenStream;
 use syn::parse::{Parse, ParseStream};
@@ -72,18 +72,22 @@ fn parse_closure(input: ParseStream) -> syn::Result<KernelDef> {
     Ok(KernelDef::Closure(ClosureEntry { params, body }))
 }
 
-/// The items form: records, `const`s and `fn`s, as a `syn::File`.
+/// The items form: number types, records, `const`s and `fn`s, until the end.
 fn parse_items(input: ParseStream) -> syn::Result<KernelDef> {
-    let file: syn::File = input.parse()?;
-    if let Some(attr) = file.attrs.first() {
+    if let Some(attr) = input.call(syn::Attribute::parse_inner)?.first() {
         return Err(syn::Error::new_spanned(
             attr,
             "an inner attribute has no meaning in a `kernel!` block",
         ));
     }
-    let (mut records, mut consts, mut fns) = (Vec::new(), Vec::new(), Vec::new());
-    for item in file.items {
-        match item {
+    let (mut numbers, mut records) = (Vec::new(), Vec::new());
+    let (mut consts, mut fns) = (Vec::new(), Vec::new());
+    while !input.is_empty() {
+        if is_a_tuple_struct(&input.fork()) {
+            numbers.push(parse_number(input)?);
+            continue;
+        }
+        match input.parse::<syn::Item>()? {
             syn::Item::Struct(item) => records.push(convert_record(item)?),
             syn::Item::Const(item) => consts.push(convert_const(item)?),
             syn::Item::Fn(item) => fns.push(convert_fn(item)?),
@@ -94,10 +98,89 @@ fn parse_items(input: ParseStream) -> syn::Result<KernelDef> {
         }
     }
     Ok(KernelDef::Items {
+        numbers,
         records,
         consts,
         fns,
     })
+}
+
+/// Whether the next item is `struct N(…)`, which `syn` cannot read whole: `in`
+/// is not part of a Rust type.
+fn is_a_tuple_struct(ahead: ParseStream) -> bool {
+    ahead.call(syn::Attribute::parse_outer).is_ok()
+        && ahead.parse::<syn::Visibility>().is_ok()
+        && ahead.parse::<Token![struct]>().is_ok()
+        && ahead.parse::<syn::Ident>().is_ok()
+        && ahead.peek(syn::token::Paren)
+}
+
+/// `struct Pulse(f32 in 1.0..=2.0);` or `struct Height(f32);`.
+fn parse_number(input: ParseStream) -> syn::Result<NumberItem> {
+    let attrs = input.call(syn::Attribute::parse_outer)?;
+    refuse_layout_attributes(&attrs)?;
+    let vis = input.parse()?;
+    input.parse::<Token![struct]>()?;
+    let name: syn::Ident = input.parse()?;
+    let content;
+    syn::parenthesized!(content in input);
+    if content.peek(Token![pub]) {
+        return Err(content.error(format!(
+            "`{name}`'s number is private: a value is made by `{name}::of`, which checks it, \
+             and read by `{name}::get`"
+        )));
+    }
+    let refused = |span| {
+        syn::Error::new(
+            span,
+            format!(
+                "a tuple struct in a `kernel!` block\n\
+                 \n\
+                 note: `struct {name}(f32);` is a distinct type of number, and \
+                 `struct {name}(f32 in 0.0..=1.0);` one with a range; a record's fields have \
+                 names, `struct {name} {{ x: f32, y: f32 }}` (§1.3 of {PLAN})"
+            ),
+        )
+    };
+    let ty: Type = content.parse().map_err(|_| refused(name.span()))?;
+    if !is_f32(&ty) || !(content.is_empty() || content.peek(Token![in])) {
+        return Err(refused(name.span()));
+    }
+    let range = match content.parse::<Option<Token![in]>>()? {
+        None => None,
+        Some(_) => Some(parse_number_range(&content)?),
+    };
+    if !content.is_empty() {
+        return Err(content.error("a number type has one range, and nothing after it"));
+    }
+    input.parse::<Token![;]>()?;
+    Ok(NumberItem {
+        attrs,
+        vis,
+        name,
+        range,
+    })
+}
+
+/// `lo..=hi`: both ends, both inside.
+fn parse_number_range(content: ParseStream) -> syn::Result<[Expr; 2]> {
+    let written: syn::Expr = content.parse()?;
+    if let syn::Expr::Range(syn::ExprRange {
+        start: Some(lo),
+        end: Some(hi),
+        limits: syn::RangeLimits::Closed(_),
+        ..
+    }) = written
+    {
+        return Ok([
+            convert_expr(*lo, Nesting::ROOT)?,
+            convert_expr(*hi, Nesting::ROOT)?,
+        ]);
+    }
+    Err(syn::Error::new_spanned(
+        written,
+        "a number type's range is `lo..=hi`, with both ends written and both inside",
+    ))
 }
 
 /// An item that is not a record, a `const` or a `fn`, named by its kind.
@@ -118,8 +201,8 @@ fn refuse_item(item: &syn::Item) -> syn::Error {
         format!(
             "a `{kind}` in a `kernel!` block\n\
              \n\
-             note: a `kernel!` block holds records (`struct`s of `f32` fields), `const` \
-             items and `fn` items: a `pub fn` is an entry, a private `fn` is a helper"
+             note: a `kernel!` block holds records (`struct`s of `f32` fields), number types (`struct \
+             Pulse(f32 in 1.0..=2.0);`), `const` items and `fn` items: a `pub fn` is an entry, a private `fn` is a helper"
         ),
     )
 }
@@ -143,18 +226,7 @@ fn convert_record(item: syn::ItemStruct) -> syn::Result<RecordItem> {
     refuse_where_clause(&item.generics, "a record")?;
     let named = match item.fields {
         syn::Fields::Named(named) => named,
-        syn::Fields::Unnamed(unnamed) => {
-            return Err(syn::Error::new_spanned(
-                unnamed,
-                format!(
-                    "a tuple struct in a `kernel!` block\n\
-                     \n\
-                     note: a record's fields have names, `struct {} {{ x: f32, y: f32 }}` \
-                     (§1.3 of {PLAN})",
-                    item.ident
-                ),
-            ));
-        }
+        syn::Fields::Unnamed(_) => unreachable!("`parse_number` takes every `struct N(…)`"),
         syn::Fields::Unit => {
             return Err(syn::Error::new_spanned(
                 &item.ident,

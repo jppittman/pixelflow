@@ -1,10 +1,10 @@
 //! Check bindings, expression types and kernel moves along each path through a body.
 
 use crate::ast::{
-    Arity, BinaryExpr, BinaryOp, BlockExpr, CallExpr, Callable, CastExpr, Expr, FieldExpr,
-    FoldExpr, FunctionType, IfExpr, LetStmt, Method, MethodCallExpr, Name, PLAN, Param,
-    ProjectExpr, Projection, RecordExpr, Role, Scopes, Stmt, UnaryOp, WithCoords, WithExpr,
-    arity_mismatch,
+    Arity, BinaryExpr, BinaryOp, BlockExpr, CallExpr, Callable, CastExpr, ClampExpr, Expr,
+    FieldExpr, FoldExpr, FunctionType, IfExpr, LetStmt, Method, MethodCallExpr, Name, NumberId,
+    PLAN, Param, ProjectExpr, Projection, RecordExpr, Role, Scopes, Stmt, UnaryOp, WithCoords,
+    WithExpr, arity_mismatch,
 };
 use pixelflow_ir::OpKind;
 use pixelflow_ir::arena::KERNEL_BINDER_CAPACITY;
@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use syn::Ident;
 
 use super::analyze::{
-    ConstValue, Items, MethodTyping, RETIRED_COORDINATES, RETIRED_PROJECTION, Signature, Ty,
+    ConstValue, Items, Known, MethodTyping, RETIRED_COORDINATES, RETIRED_PROJECTION, Signature, Ty,
     method_typing, term_type,
 };
 use super::consts::{RangeScope, bound_names, folds_nested_too_deep, range_bounds};
@@ -58,8 +58,7 @@ struct Symbol {
 /// The analysis of one `fn` body: its symbols, and the block's items.
 pub(super) struct FnAnalyzer<'a> {
     items: &'a Items<'a>,
-    /// The `const`s' values, which a fold's bounds are evaluated over.
-    consts: &'a HashMap<Name, ConstValue>,
+    known: Known<'a>,
     role: Role,
     /// What the body is checked against: the `fn`'s name and declared return
     /// type, or nothing for the closure form, whose type is inferred.
@@ -85,11 +84,11 @@ impl<'a> FnAnalyzer<'a> {
     pub(super) fn new(
         f: Callable<'a>,
         items: &'a Items<'a>,
-        consts: &'a HashMap<Name, ConstValue>,
+        known: Known<'a>,
     ) -> syn::Result<Self> {
         let mut analyzer = FnAnalyzer {
             items,
-            consts,
+            known,
             role: f.role,
             declared: f.name.map(|name| (name, items.fns[&Name::of(name)].ret)),
             body: f.body,
@@ -139,7 +138,10 @@ impl<'a> FnAnalyzer<'a> {
                 .expect(
                     body,
                     want,
-                    &format!("`{name}` declares that it returns `{}`", want.name()),
+                    &format!(
+                        "`{name}` declares that it returns `{}`",
+                        self.items.name_of(want)
+                    ),
                 )
                 .map(drop),
         }?;
@@ -300,6 +302,8 @@ impl<'a> FnAnalyzer<'a> {
 
             Expr::Cast(cast) => self.type_of_cast(cast),
 
+            Expr::Clamp(clamp) => self.type_of_clamp(clamp),
+
             Expr::Record(record) => self.type_of_record(record),
 
             Expr::Field(field) => self.type_of_field(field),
@@ -336,11 +340,12 @@ impl<'a> FnAnalyzer<'a> {
                 ));
             }
             seen[index] = true;
-            self.expect(
-                value,
-                Ty::F32,
-                &format!("field `{name}.{member}` is an `f32`"),
-            )?;
+            let want = self.field_type(&record.fields[index]);
+            let what = format!(
+                "field `{name}.{member}` is a `{}`",
+                self.items.name_of(want)
+            );
+            self.expect(value, want, &what)?;
         }
         if let Some(index) = seen.iter().position(|present| !present) {
             let missing = &record.fields[index].name;
@@ -350,6 +355,101 @@ impl<'a> FnAnalyzer<'a> {
             ));
         }
         Ok(Ty::Record(id))
+    }
+
+    /// What a record's field is: an `f32`, or one of the block's number types.
+    fn field_type(&self, field: &crate::ast::RecordField) -> Ty {
+        self.items
+            .def
+            .number_named(&field.ty)
+            .map_or(Ty::F32, Ty::Number)
+    }
+
+    /// `Pulse::clamp(e)`: an `f32` held to `Pulse`'s range, which makes it one.
+    fn type_of_clamp(&mut self, clamp: &ClampExpr) -> syn::Result<Ty> {
+        let name = &clamp.number;
+        let Some(id) = self.items.def.number_id(name) else {
+            return Err(syn::Error::new(
+                name.span(),
+                format!("`{name}` is not a number type of this `kernel!` block"),
+            ));
+        };
+        if !self.known.ranges.contains_key(&Name::of(name)) {
+            return Err(syn::Error::new(
+                name.span(),
+                format!(
+                    "`{name}` has no range to clamp to\n\
+                     help: make one with `{name}(e)`"
+                ),
+            ));
+        }
+        self.expect(&clamp.operand, Ty::F32, "a clamp takes an `f32`")?;
+        Ok(Ty::Number(id))
+    }
+
+    /// `Height(e)`: an `f32` named a `Height`. A type with a range is not made
+    /// this way, because nothing would hold `e` to it.
+    fn type_of_naming(&mut self, call: &CallExpr, id: NumberId) -> syn::Result<Ty> {
+        let name = &call.func;
+        if let Some([lo, hi]) = self.known.ranges.get(&Name::of(name)) {
+            return Err(syn::Error::new(
+                name.span(),
+                format!(
+                    "`{name}(…)` does not check the value, and a `{name}` is in {lo}..={hi}\n\
+                     help: `{name}::clamp(…)` holds it to the range"
+                ),
+            ));
+        }
+        let [value] = call.args.as_slice() else {
+            let arity = Arity {
+                want: 1,
+                got: call.args.len(),
+            };
+            return Err(arity_mismatch(name.span(), Name::of(name), arity));
+        };
+        self.expect(value, Ty::F32, &format!("a `{name}` is made from an `f32`"))?;
+        Ok(Ty::Number(id))
+    }
+
+    /// The value of an expression that names one number: a literal, an `f32`
+    /// `const`, or either negated.
+    fn known_value(&self, expr: &Expr) -> syn::Result<Option<f32>> {
+        match expr {
+            Expr::Literal(literal) => literal.f32_value().map(Some),
+            Expr::Paren(inner) => self.known_value(inner),
+            Expr::Unary(unary) => match unary.op {
+                UnaryOp::Neg => Ok(self.known_value(&unary.operand)?.map(|v| -v)),
+            },
+            Expr::Ident(name) => {
+                let name = Name::of(name);
+                let is_const = self
+                    .symbols
+                    .lookup(&name)
+                    .is_some_and(|symbol| symbol.kind == SymbolKind::Const);
+                match self.known.consts.get(&name) {
+                    Some(ConstValue::F32(value)) if is_const => Ok(Some(*value)),
+                    _ => Ok(None),
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// `value` as the number type `id`, checked here since it is known here.
+    fn admit(&self, value: f32, id: NumberId, span: Span) -> syn::Result<Ty> {
+        let name = &self.items.def.number(id).name;
+        let range = self.known.ranges.get(&Name::of(name));
+        let (inside, which) = match range {
+            Some([lo, hi]) => ((*lo..=*hi).contains(&value), format!("in {lo}..={hi}")),
+            None => (value.is_finite(), "a finite number".to_string()),
+        };
+        if inside {
+            return Ok(Ty::Number(id));
+        }
+        Err(syn::Error::new(
+            span,
+            format!("{value} is not a `{name}`, which is {which}"),
+        ))
     }
 
     fn type_of_field(&mut self, field: &FieldExpr) -> syn::Result<Ty> {
@@ -365,8 +465,8 @@ impl<'a> FnAnalyzer<'a> {
             ));
         };
         let def = self.items.def.record(record);
-        if def.field_index(&field.member).is_some() {
-            return Ok(Ty::F32);
+        if let Some(index) = def.field_index(&field.member) {
+            return Ok(self.field_type(&def.fields[index]));
         }
         let fields: Vec<String> = def.fields.iter().map(|f| format!("`{}`", f.name)).collect();
         Err(syn::Error::new(
@@ -387,7 +487,7 @@ impl<'a> FnAnalyzer<'a> {
     /// this scope is asked, by [`Self::type_of_fold`].
     fn range_scope(&self) -> RangeScope<'a> {
         RangeScope {
-            consts: self.consts,
+            consts: self.known.consts,
         }
     }
 
@@ -493,6 +593,7 @@ impl<'a> FnAnalyzer<'a> {
                 "a `bool` is a mask; it becomes a number by a choice, `if m { 1.0 } else { 0.0 }`"
             }
             Ty::Field(_) => "a field cannot be converted to a scalar",
+            Ty::Number(_) => "it is read as an `f32` already",
             Ty::Record(_) => "a record is its fields; each is an `f32` already, `p.x0`",
             Ty::Kernel => {
                 return Err(Self::kernel_is_not_a_value(
@@ -673,7 +774,7 @@ impl<'a> FnAnalyzer<'a> {
         };
         let field = self.type_of(&call.receiver)?;
         match field {
-            Ty::F32 | Ty::U32 | Ty::Bool | Ty::Record(_) | Ty::Field(_) => {}
+            Ty::F32 | Ty::U32 | Ty::Bool | Ty::Number(_) | Ty::Record(_) | Ty::Field(_) => {}
             Ty::Usize => unreachable!("a count is refused when named in a value position"),
             Ty::Kernel => {
                 return Err(syn::Error::new(
@@ -763,6 +864,9 @@ impl<'a> FnAnalyzer<'a> {
         let items = self.items;
         if let Some(signature) = items.fns.get(&name) {
             return self.type_of_item_call(call, signature);
+        }
+        if let Some(number) = items.def.number_id(&call.func) {
+            return self.type_of_naming(call, number);
         }
         if name == *RETIRED_PROJECTION {
             return Err(syn::Error::new(
@@ -1025,7 +1129,13 @@ impl<'a> FnAnalyzer<'a> {
                     Ty::Kernel => {
                         return Err(Self::kernel_is_not_a_value(expr.span(), "a statement"));
                     }
-                    Ty::Record(_) | Ty::Field(_) | Ty::F32 | Ty::U32 | Ty::Bool | Ty::Usize => {}
+                    Ty::Record(_)
+                    | Ty::Number(_)
+                    | Ty::Field(_)
+                    | Ty::F32
+                    | Ty::U32
+                    | Ty::Bool
+                    | Ty::Usize => {}
                 },
             }
         }
@@ -1101,7 +1211,7 @@ impl<'a> FnAnalyzer<'a> {
             }
             Some(annotation) => {
                 let want = match self.items.declared(annotation) {
-                    Some(record @ (Ty::Record(_) | Ty::Field(_))) => record,
+                    Some(named @ (Ty::Record(_) | Ty::Number(_) | Ty::Field(_))) => named,
                     _ => Ty::of_a_value(annotation, "a `let` in a kernel body is")?,
                 };
                 self.expect(
@@ -1122,7 +1232,12 @@ impl<'a> FnAnalyzer<'a> {
     /// needed. Every position of the language that needs one type goes
     /// through here, so a type error reads the same everywhere.
     fn expect(&mut self, expr: &Expr, want: Ty, what: &str) -> syn::Result<Ty> {
-        if matches!(want, Ty::Field(_) | Ty::U32) {
+        if let Ty::Number(id) = want
+            && let Some(value) = self.known_value(expr)?
+        {
+            return self.admit(value, id, expr.span());
+        }
+        if matches!(want, Ty::Field(_) | Ty::U32 | Ty::Number(_)) {
             match expr {
                 Expr::Ident(name) => {
                     if let Some(Symbol {
@@ -1155,19 +1270,34 @@ impl<'a> FnAnalyzer<'a> {
             }
         }
         let found = self.type_of(expr)?;
-        if found == want {
-            return Ok(found);
+        // A number type reads as the `f32` it is. The other way is a choice the
+        // program makes: `Pulse::clamp(e)`, or `Height(e)`.
+        if found == want || (want == Ty::F32 && matches!(found, Ty::Number(_))) {
+            return Ok(want);
         }
         if found == Ty::Kernel {
             return Err(Self::kernel_is_not_a_value(expr.span(), what));
         }
+        let want_name = self.items.name_of(want);
+        let help = match want {
+            Ty::Number(_) if found != Ty::F32 && !matches!(found, Ty::Number(_)) => String::new(),
+            Ty::Number(id)
+                if self
+                    .known
+                    .ranges
+                    .contains_key(&Name::of(&self.items.def.number(id).name)) =>
+            {
+                format!("\nhelp: `{want_name}::clamp(…)` holds an `f32` to its range")
+            }
+            Ty::Number(_) => format!("\nhelp: `{want_name}(…)` makes one from an `f32`"),
+            _ => String::new(),
+        };
         Err(syn::Error::new(
             expr.span(),
             format!(
-                "mismatched types: expected `{}`, found `{}`\n\
+                "mismatched types: expected `{want_name}`, found `{}`\n\
                  \n\
-                 note: {what}",
-                self.items.name_of(want),
+                 note: {what}{help}",
                 self.items.name_of(found)
             ),
         ))

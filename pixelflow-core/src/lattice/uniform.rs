@@ -2,7 +2,7 @@
 extern crate std;
 use alloc::{sync::Arc, vec::Vec};
 use pixelflow_ir::{
-    Bindings, Kernel, Uniform,
+    Bindings, Kernel, NotFinite, Uniform,
     arena::{Parameter, UniformDecl, UniformIdentity},
 };
 use std::collections::HashMap;
@@ -117,10 +117,10 @@ impl core::fmt::Display for ArityMismatch {
 
 impl core::error::Error for ArityMismatch {}
 
-/// An entry's `Args` written for a program that is not that entry's.
+/// Values a program cannot take: meant for another, or no number at all.
 ///
-/// An error rather than a write by position, because the pixels would be
-/// plausible: another kernel's radius read as this one's brightness.
+/// An error rather than a write, because the pixels would be plausible:
+/// another kernel's radius read as this one's brightness.
 #[derive(Clone, Copy, Debug)]
 pub enum WrongArguments {
     /// The program declares another number of arguments.
@@ -132,6 +132,22 @@ pub enum WrongArguments {
         /// What was supplied for it.
         supplied: &'static Parameter,
     },
+    /// The program has no such argument.
+    Unknown(UnknownUniform),
+    /// One of them is NaN or infinite.
+    NotFinite(NotFinite),
+}
+
+impl From<UnknownUniform> for WrongArguments {
+    fn from(unknown: UnknownUniform) -> Self {
+        Self::Unknown(unknown)
+    }
+}
+
+impl From<NotFinite> for WrongArguments {
+    fn from(refused: NotFinite) -> Self {
+        Self::NotFinite(refused)
+    }
 }
 
 impl core::fmt::Display for WrongArguments {
@@ -142,11 +158,37 @@ impl core::fmt::Display for WrongArguments {
                 f,
                 "{supplied} supplied to a compiled kernel that declares {declared} there"
             ),
+            Self::Unknown(unknown) => unknown.fmt(f),
+            Self::NotFinite(refused) => refused.fmt(f),
         }
     }
 }
 
 impl core::error::Error for WrongArguments {}
+
+/// An `f32` that is not one of a `kernel!` block's number types.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OutOfRange {
+    /// The value.
+    pub value: f32,
+    /// The type it is not.
+    pub number: &'static str,
+    /// What that type is.
+    pub which: &'static str,
+}
+
+impl core::fmt::Display for OutOfRange {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let Self {
+            value,
+            number,
+            which,
+        } = self;
+        write!(f, "{value} is not a `{number}`, which is {which}")
+    }
+}
+
+impl core::error::Error for OutOfRange {}
 
 /// A handle that is not one of the program's arguments.
 ///
@@ -186,10 +228,11 @@ impl UniformBlock {
     ///
     /// # Errors
     ///
-    /// [`UnknownUniform`] when `u` is not one of this program's arguments —
-    /// a composition mistake, never ignored.
-    pub fn set(&mut self, u: Uniform, v: f32) -> Result<(), UnknownUniform> {
+    /// [`WrongArguments`] when `u` is not one of this program's arguments —
+    /// a composition mistake, never ignored — or `v` is not finite.
+    pub fn set(&mut self, u: Uniform, v: f32) -> Result<(), WrongArguments> {
         let i = self.offset(u)?;
+        let v = u.identity().admit(v)?;
         Arc::make_mut(&mut self.values).set(i, v);
         Ok(())
     }
@@ -213,20 +256,23 @@ impl UniformBlock {
     ///
     /// # Errors
     ///
-    /// [`ArityMismatch`] when `values` does not hold one value per declared
-    /// argument. An iterator that knows its length — an array's, a slice's,
+    /// [`WrongArguments`] when `values` does not hold one value per declared
+    /// argument, or holds one that is not finite: the block then holds the
+    /// values before it. An iterator that knows its length — an array's, a slice's,
     /// a chain of them — is refused before anything is written; one that
     /// does not is found out as it is walked, and the block then holds the
     /// values up to that point.
     pub fn set_declared(
         &mut self,
         values: impl IntoIterator<Item = f32>,
-    ) -> Result<(), ArityMismatch> {
+    ) -> Result<(), WrongArguments> {
         let declared = &self.link.declared;
         let mut values = values.into_iter();
-        let mismatch = |supplied| ArityMismatch {
-            declared: declared.len(),
-            supplied,
+        let mismatch = |supplied| {
+            WrongArguments::Arity(ArityMismatch {
+                declared: declared.len(),
+                supplied,
+            })
         };
         match values.size_hint() {
             (known, Some(upper)) if known == upper && known != declared.len() => {
@@ -235,8 +281,9 @@ impl UniformBlock {
             _ => {}
         }
         let block = Arc::make_mut(&mut self.values);
-        for (supplied, (_, offset)) in declared.iter().enumerate() {
+        for (supplied, (argument, offset)) in declared.iter().enumerate() {
             let value = values.next().ok_or_else(|| mismatch(supplied))?;
+            let value = argument.admit(value)?;
             if let Some(offset) = *offset {
                 block.set(offset, value);
             }
@@ -256,8 +303,8 @@ impl UniformBlock {
     ///
     /// # Errors
     ///
-    /// [`WrongArguments`] when the kernel declares any others. Nothing is
-    /// written.
+    /// [`WrongArguments`] when the kernel declares any others, or a value is not
+    /// finite. Nothing is written.
     pub fn set_parameters<const N: usize>(
         &mut self,
         parameters: &'static [Parameter; N],
@@ -270,15 +317,16 @@ impl UniformBlock {
                 supplied: N,
             }));
         }
-        for (parameter, &(declared, _)) in parameters.iter().zip(declared) {
+        for ((parameter, &(declared, _)), value) in parameters.iter().zip(declared).zip(values) {
             if !declared.is(parameter) {
                 return Err(WrongArguments::Parameter {
                     declared,
                     supplied: parameter,
                 });
             }
+            declared.admit(value)?;
         }
-        self.set_declared(values).map_err(WrongArguments::Arity)
+        self.set_declared(values)
     }
 
     /// The value currently bound to the argument `u` names, or `None` while

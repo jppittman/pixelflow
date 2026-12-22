@@ -767,8 +767,12 @@ impl ExprArena {
     ///
     /// # Panics
     ///
-    /// Panics if `decl`'s identity is already declared with another default.
+    /// Panics if `decl`'s identity is already declared with another default, or
+    /// if its default is not finite.
     pub fn declare_uniform(&mut self, decl: UniformDecl) -> UniformId {
+        if let Some(Err(refused)) = decl.default.map(|value| decl.id.admit(value)) {
+            panic!("{refused}");
+        }
         self.env.slot_for_uniform(decl)
     }
 
@@ -3021,7 +3025,7 @@ mod composition_tests {
     #[test]
     fn splicing_with_placed_uniforms_applies_the_fragment() {
         let mut template = ExprArena::new();
-        let [u, s] = [0, 1].map(|_| template.declare_uniform(uniform_decl(f32::NAN)));
+        let [u, s] = [0, 1].map(|_| template.declare_uniform(uniform_decl(0.0)));
         let (u, s) = (template.push_uniform(u), template.push_uniform(s));
         let x = template.push_var(0);
         let us = template.push_binary(OpKind::Mul, u, s);

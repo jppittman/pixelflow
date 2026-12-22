@@ -271,8 +271,8 @@ fn within<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     }
 }
 
-/// A block written by position is untyped: any `f32` reaches the count's
-/// slot, and one that names no count makes this fold NaN (L5), the loop not
+/// A block written by position is untyped: any finite `f32` reaches the
+/// count's slot, and one that names no count makes this fold NaN (L5), the loop not
 /// entered, so nothing hangs. (`2²⁴ + 1` cannot be written this way at all:
 /// no `f32` names it, `value_bounds_jit.rs`'s
 /// `the_f32_nearest_two_to_the_24_plus_one_is_two_to_the_24`.)
@@ -282,7 +282,13 @@ fn a_count_written_raw_outside_the_domain_is_nan() {
         let program = Manifold::compile(&sum_to(0), [1, 1]);
         let bound = &program;
         let mut block = program.block();
-        [16_777_218.0, f32::NAN, -1.0, 2.5, f32::INFINITY, 1e30]
+        for raw in [f32::NAN, f32::INFINITY] {
+            assert!(matches!(
+                block.set_declared([raw]),
+                Err(WrongArguments::NotFinite(_))
+            ));
+        }
+        [16_777_218.0, -1.0, 2.5, 1e30]
             .into_iter()
             .map(|raw| {
                 block.set_declared([raw]).expect("one argument");
@@ -339,13 +345,13 @@ fn an_arity_mismatch_is_an_error() {
             supplied: 3
         }))
     ));
-    assert_eq!(
+    assert!(matches!(
         block.set_declared([1.0; 7]),
-        Err(ArityMismatch {
+        Err(WrongArguments::Arity(ArityMismatch {
             declared: 6,
             supplied: 7
-        })
-    );
+        }))
+    ));
     assert_eq!(block.values(), program.block().values(), "nothing written");
 
     let beside = Uniform::new(1.0).kernel().add(&boxed(UNIT, 1.0, 0.0));

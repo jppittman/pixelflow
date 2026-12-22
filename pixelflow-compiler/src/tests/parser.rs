@@ -717,6 +717,26 @@ fn a_record_that_is_not_named_fields_is_refused_naming_its_section() {
     }
 }
 
+/// A number type is one `f32`, private, with at most one range that has both
+/// ends.
+#[test]
+fn a_misspelled_number_type_is_refused() {
+    let cases: [(TokenStream, &str); 6] = [
+        (quote! { struct P(u32); }, "a tuple struct"),
+        (quote! { struct P(f32,); }, "a tuple struct"),
+        (quote! { struct P(pub f32); }, "number is private"),
+        (quote! { struct P(f32 in 0.0..1.0); }, "both ends"),
+        (quote! { struct P(f32 in 0.0..); }, "both ends"),
+        (quote! { struct P(f32 in 0.0); }, "both ends"),
+    ];
+    for (input, expected) in cases {
+        let err = refusal(quote! { #input pub fn f() -> f32 { X } });
+        assert!(err.contains(expected), "expected `{expected}`, got: {err}");
+    }
+    let err = refusal(quote! { #[repr(C)] struct P(f32); pub fn f() -> f32 { X } });
+    assert!(err.contains("a `repr` or a `cfg`"), "got: {err}");
+}
+
 /// A record's other attributes, and its fields', are kept for its host
 /// twin: rustc reads them there.
 #[test]

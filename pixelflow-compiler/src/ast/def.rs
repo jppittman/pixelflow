@@ -22,6 +22,9 @@ pub(crate) enum KernelDef {
     /// items — a host struct per record, a host `const` per `pub const`, and
     /// per entry a host `fn` and, when it has parameters, its `Args` record.
     Items {
+        /// The block's number types, in declaration order: [`NumberId`]
+        /// indexes this.
+        numbers: Vec<NumberItem>,
         /// The block's records, in declaration order: [`RecordId`] indexes
         /// this.
         records: Vec<RecordItem>,
@@ -34,6 +37,32 @@ pub(crate) enum KernelDef {
 }
 
 impl KernelDef {
+    /// The block's number types, in declaration order.
+    pub(crate) fn numbers(&self) -> &[NumberItem] {
+        match self {
+            KernelDef::Closure(_) => &[],
+            KernelDef::Items { numbers, .. } => numbers,
+        }
+    }
+
+    /// The number type a declared type names, if it names one of the block's.
+    pub(crate) fn number_named(&self, ty: &Type) -> Option<NumberId> {
+        self.number_id(bare_name(ty)?)
+    }
+
+    /// Resolve a name in a type, a call or a clamp.
+    pub(crate) fn number_id(&self, name: &Ident) -> Option<NumberId> {
+        self.numbers()
+            .iter()
+            .position(|number| same_name(&number.name, name))
+            .map(NumberId)
+    }
+
+    /// The number type `id` names.
+    pub(crate) fn number(&self, id: NumberId) -> &NumberItem {
+        &self.numbers()[id.0]
+    }
+
     /// The block's records, in declaration order.
     pub(crate) fn records(&self) -> &[RecordItem] {
         match self {
@@ -132,6 +161,28 @@ impl<'a> Callable<'a> {
     }
 }
 
+/// Which of the block's number types a type is: an index into
+/// [`KernelDef::numbers`], in declaration order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct NumberId(usize);
+
+/// `struct Pulse(f32 in 1.0..=2.0);` or `struct Height(f32);`: a distinct
+/// type of number (docs/language/2026-09-25-the-language-is-kernel.md §1.3).
+///
+/// Emitted as a host struct that cannot be made outside its range. In a body
+/// it is an `f32` lane: read as an `f32` anywhere, and made from one only
+/// where the program says so.
+#[derive(Debug, Clone)]
+pub(crate) struct NumberItem {
+    /// Its attributes (any but `repr` and `cfg`), re-emitted on the host
+    /// struct.
+    pub(crate) attrs: Vec<syn::Attribute>,
+    pub(crate) vis: syn::Visibility,
+    pub(crate) name: Ident,
+    /// The least and the greatest, as written; every finite `f32` without.
+    pub(crate) range: Option<[Expr; 2]>,
+}
+
 /// Which of the block's records a type is: an index into
 /// [`KernelDef::records`], in declaration order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -163,7 +214,8 @@ impl RecordItem {
     }
 }
 
-/// One named field of a record. `sema` requires its type to be `f32`.
+/// One named field of a record. `sema` requires its type to be `f32` or one of
+/// the block's number types.
 #[derive(Debug, Clone)]
 pub(crate) struct RecordField {
     /// Its attributes (any but `repr` and `cfg`), re-emitted on the host
@@ -258,7 +310,7 @@ impl FnItem {
     /// A named, library-defined field in an item signature. The library
     /// supplies literal interpretation and whole-value selection.
     pub(crate) fn field_result(&self, def: &KernelDef) -> Option<&Ident> {
-        if def.record_named(&self.ret).is_some() {
+        if def.record_named(&self.ret).is_some() || def.number_named(&self.ret).is_some() {
             return None;
         }
         super::bare_name(&self.ret).filter(|name| name.to_string().starts_with(char::is_uppercase))

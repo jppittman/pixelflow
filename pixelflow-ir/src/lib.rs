@@ -53,7 +53,7 @@ pub use variance::{LatticeShape, Variance};
 pub mod arena;
 
 pub mod bindings;
-pub use bindings::{Bindings, OpenArguments};
+pub use bindings::{Bindings, NotFinite, OpenArguments};
 
 /// What it means for two kernels to be the same kernel: the canonical form of
 /// a reachable subgraph, and the fixed-size [`KernelKey`] that digests it.
