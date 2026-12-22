@@ -157,7 +157,12 @@ fn is_transcendental_binary(op: OpKind) -> bool {
 /// stays a DAG. This is the single skeleton behind [`expand_transcendentals`],
 /// [`expand_gather`], and [`expand_refs`]; each supplies only its `lower`
 /// hook. Mirrors [`ExprArena::substitute_vars_with`].
-fn rebuild_arena<F>(arena: &mut ExprArena, root: ExprId, mut lower: F) -> ExprId
+///
+/// # Panics
+/// Panics if a replacement does not belong to the arena or rebuilding
+/// an operation would violate its argument or binder invariants.
+#[must_use]
+pub fn rebuild_arena<F>(arena: &mut ExprArena, root: ExprId, mut lower: F) -> ExprId
 where
     F: FnMut(&mut ExprArena, &ExprData, &[ExprId]) -> Option<ExprId>,
 {
@@ -169,20 +174,40 @@ where
 
 /// Fallible core of [`rebuild_arena`]: the hook may reject a node (e.g. an
 /// operator [`lower_dwrt`] cannot differentiate), aborting the whole pass.
-fn try_rebuild_arena<E, F>(arena: &mut ExprArena, root: ExprId, mut lower: F) -> Result<ExprId, E>
+fn try_rebuild_arena<E, F>(arena: &mut ExprArena, mut root: ExprId, lower: F) -> Result<ExprId, E>
+where
+    F: FnMut(&mut ExprArena, &ExprData, &[ExprId]) -> Result<Option<ExprId>, E>,
+{
+    try_rebuild_roots(arena, core::slice::from_mut(&mut root), &[], lower)?;
+    Ok(root)
+}
+
+// A single postorder with one memo for every root. Visit the roots in
+// input order so a declaration gets the same slot as in separate walks.
+fn try_rebuild_roots<E, F>(
+    arena: &mut ExprArena,
+    roots: &mut [ExprId],
+    replacements: &[(ExprId, ExprId)],
+    mut lower: F,
+) -> Result<(), E>
 where
     F: FnMut(&mut ExprArena, &ExprData, &[ExprId]) -> Result<Option<ExprId>, E>,
 {
     // Sized for the nodes the walk reads. It grows the arena, and only ever
     // indexes the nodes that were there when it began.
     let mut id_map = arena.dag().side_table(None::<ExprId>);
+    for &(old, new) in replacements {
+        id_map[arena.at(old)] = Some(new);
+    }
 
     enum Task {
         Descend(ExprId),
         Emit(ExprId),
     }
-    let mut work: Vec<Task> = alloc::vec![Task::Descend(root)];
-
+    let mut work: Vec<Task> = roots.iter().rev().copied().map(Task::Descend).collect();
+    // One buffer for all arities. A read of an unchanged sub-DAG can
+    // keep its original handle without another intern-table probe.
+    let mut kids = Vec::new();
     while let Some(task) = work.pop() {
         match task {
             Task::Descend(id) => {
@@ -190,38 +215,41 @@ where
                     continue;
                 }
                 work.push(Task::Emit(id));
-                // Descend children reversed so they emit left-to-right.
-                let children: Vec<ExprId> =
-                    arena.at(id).children().map(|c| arena.id_of(c)).collect();
-                for child in children.into_iter().rev() {
-                    work.push(Task::Descend(child));
-                }
+                work.extend(
+                    arena
+                        .at(id)
+                        .children()
+                        .rev()
+                        .map(|child| Task::Descend(arena.id_of(child))),
+                );
             }
             Task::Emit(id) => {
-                if id_map[arena.at(id)].is_some() {
+                let node = arena.at(id);
+                if id_map[node].is_some() {
                     continue;
                 }
-                // The payload and the lowered children, read before the hook
-                // pushes: a `Node` borrows the arena the hook needs mutably.
-                let (data, kids): (ExprData, Vec<ExprId>) = {
-                    let n = arena.at(id);
-                    let kids = n
-                        .children()
-                        .map(|c| id_map[c].expect("child lowered before parent"))
-                        .collect();
-                    (n.get().clone(), kids)
-                };
+                kids.clear();
+                let mut unchanged = true;
+                for child in node.children() {
+                    let mapped = id_map[child].expect("child lowered before parent");
+                    unchanged &= mapped == arena.id_of(child);
+                    kids.push(mapped);
+                }
+                let data = node.get().clone();
                 let new_id = match lower(arena, &data, &kids)? {
                     Some(new) => new,
+                    None if unchanged => id,
                     None => copy_node(arena, data, &kids),
                 };
-                let slot = arena.at(id);
-                id_map[slot] = Some(new_id);
+                id_map[arena.at(id)] = Some(new_id);
             }
         }
     }
 
-    Ok(id_map[arena.at(root)].expect("root lowered"))
+    for root in roots {
+        *root = id_map[arena.at(*root)].expect("root lowered");
+    }
+    Ok(())
 }
 
 /// Structural copy of a node into `arena`: its payload, over `kids` — its
@@ -286,11 +314,73 @@ fn copy_node(arena: &mut ExprArena, data: ExprData, kids: &[ExprId]) -> ExprId {
 /// Infallible: every `Ref` and `Apply` carries an owning [`KernelRef`](crate::KernelRef),
 /// so the referent is kept alive for as long as the node exists and cannot
 /// dangle.
-pub fn expand_refs(arena: &mut ExprArena, root: ExprId) -> ExprId {
-    link_with(arena, root, Names::All, |referent| {
+pub fn expand_refs(arena: &mut ExprArena, mut root: ExprId) -> ExprId {
+    expand_refs_many(arena, core::slice::from_mut(&mut root));
+    root
+}
+
+/// Resolve several roots in one walk, replacing each with its image in the
+/// arena. Shared coordinates and named bodies are linked once across roots.
+pub fn expand_refs_many(arena: &mut ExprArena, roots: &mut [ExprId]) {
+    link_roots(arena, roots, Names::All, |referent| {
         let (body, body_root) = expanded_referent(referent);
         Some((Cow::Owned(body), body_root))
     })
+}
+
+#[cfg(all(test, feature = "std"))]
+#[test]
+fn shared_link_walk_matches_separate_roots() {
+    use crate::{Kernel, Uniform};
+    let input = Uniform::new(1.);
+    let leaf = Kernel::x().add(&input.kernel()).by_ref();
+    let application = leaf.at(Kernel::y(), Kernel::x());
+    let field = application.mul(&leaf).add(&Kernel::y());
+    let mut a = ExprArena::new();
+    let root = a.splice_term(field.term());
+    let child = a.splice_term(application.term());
+    let reference = a.splice_term(leaf.term());
+    let args = [root, child, reference, root, child];
+    let mut b = a.clone();
+    let expected = args.map(|id| expand_refs(&mut b, id));
+    let mut actual = args;
+    expand_refs_many(&mut a, &mut actual);
+    assert_eq!(actual, expected);
+    for id in actual {
+        assert_eq!(a.term(id).key(), b.term(id).key());
+        assert!(!a.at(id).names_a_kernel());
+    }
+    assert_eq!(a.uniforms(), b.uniforms());
+    expand_refs_many(&mut a, &mut []);
+}
+
+/// Expose the operands of the derivatives in one separately compiled
+/// definition. A derivative inside another unit belongs to that unit.
+/// Other uses of the same application retain their own call boundaries.
+/// Expand calls inside the differentiated operand before lowering it.
+#[must_use]
+#[cfg(feature = "std")]
+pub fn link_derivative_operands(arena: &mut ExprArena, mut root: ExprId) -> ExprId {
+    // One expansion memo for every derivative. Replace the derivative
+    // roots, never a referenced operand shared with an independent reader.
+    let sites: Vec<_> = arena
+        .at(root)
+        .descendants()
+        .filter(|n| matches!(n.get(), ExprData::Op(OpKind::Dwrt)))
+        .map(|n| arena.id_of(n))
+        .collect();
+    let mut linked = sites.clone();
+    expand_refs_many(arena, &mut linked);
+    if linked != sites {
+        let edits: Vec<_> = sites.into_iter().zip(linked).collect();
+        let Ok(_) = try_rebuild_roots::<!, _>(
+            arena,
+            core::slice::from_mut(&mut root),
+            &edits,
+            |_, _, _| Ok(None),
+        );
+    }
+    root
 }
 
 /// Expose one layer of named calls in caller coordinates. A later layer
@@ -376,25 +466,35 @@ enum Names {
 /// at the outer coordinates.
 fn link_with<'b>(
     arena: &mut ExprArena,
-    root: ExprId,
+    mut root: ExprId,
+    names: Names,
+    referent: impl FnMut(&crate::KernelRef) -> Option<(Cow<'b, ExprArena>, ExprId)>,
+) -> ExprId {
+    link_roots(arena, core::slice::from_mut(&mut root), names, referent);
+    root
+}
+
+fn link_roots<'b>(
+    arena: &mut ExprArena,
+    roots: &mut [ExprId],
     names: Names,
     mut referent: impl FnMut(&crate::KernelRef) -> Option<(Cow<'b, ExprArena>, ExprId)>,
-) -> ExprId {
+) {
     let mut spliced: BTreeMap<crate::key::KernelKey, Option<ExprId>> = BTreeMap::new();
-    rebuild_arena(arena, root, |arena, data, kids| {
+    let Ok(()) = try_rebuild_roots::<!, _>(arena, roots, &[], |arena, data, kids| {
         let mut body_of = |arena: &mut ExprArena, r: &crate::KernelRef| {
             *spliced.entry(r.key()).or_insert_with(|| {
                 referent(r).map(|(body, body_root)| arena.splice(&body, body_root))
             })
         };
-        match ((data, kids), names) {
+        Ok(match ((data, kids), names) {
             ((ExprData::Ref(r), _), Names::All) => body_of(arena, r),
             ((ExprData::Apply(r), &[cx, cy]), _) => body_of(arena, r).map(|body| {
                 arena.substitute_vars_with(body, &[(Axis::X.var(), cx), (Axis::Y.var(), cy)])
             }),
             _ => None,
-        }
-    })
+        })
+    });
 }
 
 /// Replace every [`ExprData::Apply`] reachable from `root` with its referent

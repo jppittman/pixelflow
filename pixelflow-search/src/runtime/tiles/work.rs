@@ -1,0 +1,471 @@
+//! Work of a linked DAG on a traversal. Attribute loop-local work to
+//! the enclosing reduction so two independent loops using the same binder
+//! slot cannot appear to share it.
+use crate::egraph::{CostFunction, CostModel};
+use pixelflow_ir::operations::{OperationMatrix, ROWS, visit_fold_work};
+use pixelflow_ir::{ExprArena, ExprData, LatticeShape, Node, SideTable, Variance, variance};
+
+pub(super) struct Work<'a> {
+    shape: LatticeShape,
+    costs: &'a CostModel,
+    scopes: SideTable<Variance>,
+    loops: Option<SideTable<u128>>,
+}
+
+impl<'a> Work<'a> {
+    pub(super) fn new(arena: &ExprArena, shape: LatticeShape, costs: &'a CostModel) -> Self {
+        let scopes = variance::table(arena.dag());
+        let loops = arena
+            .dag()
+            .iter()
+            .any(|n| matches!(*n, ExprData::Reduce(_)))
+            .then(|| loop_costs(arena, &scopes, costs));
+        Self {
+            shape,
+            costs,
+            scopes,
+            loops,
+        }
+    }
+
+    pub(super) fn scope(&self, n: Node<'_, ExprData>) -> Variance {
+        self.scopes[n]
+    }
+
+    pub(super) fn total(&self, root: Node<'_, ExprData>) -> u128 {
+        root.descendants()
+            .try_fold(0u128, |sum, n| sum.checked_add(self.price(n)))
+            .expect("consumer work exceeds u128")
+    }
+
+    pub(super) fn price(&self, n: Node<'_, ExprData>) -> u128 {
+        self.on(self.shape, n)
+    }
+
+    // A projected producer has the same loop costs, on a smaller lattice.
+    pub(super) fn on(&self, shape: LatticeShape, n: Node<'_, ExprData>) -> u128 {
+        let scope = self.scopes[n];
+        if scope.depends_on_binder() {
+            // Paid by the loop that discharges its last free index.
+            return 0;
+        }
+        let unit = match *n {
+            ExprData::Reduce(_) => self.loops.as_ref().expect("missing loop prices")[n],
+            _ => self.costs.cost(n.kind()) as u128,
+        };
+        unit.checked_mul(u128::from(shape.evals(scope)))
+            .expect("node work exceeds u128")
+    }
+}
+
+// Process inner loops first. A loop owns its combiner and the work that
+// varies with its index. Its bounds and invariant operands remain available
+// for sharing in the next enclosing scope.
+fn loop_costs(
+    arena: &ExprArena,
+    scopes: &SideTable<Variance>,
+    costs: &CostModel,
+) -> SideTable<u128> {
+    let mut prices = arena.dag().side_table(0u128);
+    // One invocation of the inline loop visits every spatial row of the
+    // count matrix once. The caller applies the enclosing scope in Work::on.
+    visit_fold_work(
+        arena,
+        scopes,
+        |header| costs.trips(header),
+        |node, matrix| {
+            prices[node] = Frequencies([1; ROWS.len()]).price(matrix, costs);
+        },
+    );
+    prices
+}
+
+/// Number of visits to the constant, X-only, Y-only and mixed rows.
+/// Scheduling is independent of the immutable operation matrix.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Frequencies(pub [u64; ROWS.len()]);
+
+impl Frequencies {
+    /// Existing row traversal. X-only work runs in each row.
+    #[must_use]
+    pub fn rows(shape: LatticeShape) -> Self {
+        Self(ROWS.map(|v| shape.evals(v)))
+    }
+
+    /// Each distinct projection is evaluated once. Storage and reads must
+    /// still be priced by the placement model before selecting this plan.
+    #[must_use]
+    pub fn projected(shape: LatticeShape) -> Self {
+        Self(ROWS.map(|v| {
+            let [w, h] = v.project_coordinates(shape.extent(), 1);
+            u64::from(w) * u64::from(h)
+        }))
+    }
+
+    /// Contract the schedule, arithmetic counts and hardware cost vector.
+    /// This operation never reads or expands a kernel.
+    ///
+    /// # Panics
+    /// Costs that exceed u128 are rejected.
+    #[must_use]
+    pub fn price(self, counts: &OperationMatrix, hardware: &CostModel) -> u128 {
+        self.0
+            .into_iter()
+            .zip(ROWS)
+            .try_fold(0u128, |total, (visits, axes)| {
+                let local = counts.row(axes).iter().try_fold(0u128, |sum, (op, &n)| {
+                    sum.checked_add(n.checked_mul(hardware.cost(op) as u128)?)
+                })?;
+                total.checked_add(local.checked_mul(u128::from(visits))?)
+            })
+            .expect("scheduled arithmetic cost exceeds u128")
+    }
+}
+
+/// Reuse the kernel's structural summary with the current trip policy.
+/// After resolving uncertain loop bounds, the matrix has no price data.
+#[must_use]
+pub fn operation_matrix(k: &pixelflow_ir::Kernel, model: &CostModel) -> OperationMatrix {
+    k.operations().matrix(|header| model.trips(header))
+}
+
+/// Price the actual linked plane producer over its grid, including a
+/// store per sample. The caller amortizes this once per physical plane.
+///
+/// # Panics
+/// A producer must be closed over all indices and have a nonempty domain.
+/// Unrepresentable projected work is an explicit model error.
+#[must_use]
+pub fn tabulation_cost(producer: &pixelflow_ir::Kernel, grid: [u32; 2]) -> u128 {
+    assert!(!grid.contains(&0), "empty tabulation grid");
+    let stores = u128::from(grid[0]) * u128::from(grid[1]);
+    let costs = CostModel::latency_prior();
+    let operations = operation_matrix(producer, &costs);
+    Frequencies::rows(LatticeShape::new(grid))
+        .price(&operations, &costs)
+        .checked_add(stores)
+        .expect("tabulation work exceeds u128")
+}
+
+pub(super) fn total(k: &pixelflow_ir::Kernel, shape: LatticeShape, costs: &CostModel) -> u128 {
+    // Composition can concatenate two layouts with equal operations.
+    // Intern once before adding costs, as for the consumer and its reads.
+    let mut arena = ExprArena::new();
+    let root = arena.splice_term(k.term());
+    let work = Work::new(&arena, shape, costs);
+    work.total(arena.at(root))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pixelflow_ir::{Kernel, OpKind};
+
+    fn measure(k: &Kernel, costs: &CostModel) -> u128 {
+        total(k, LatticeShape::new([7, 3]), costs)
+    }
+
+    #[test]
+    fn a_table_pays_for_rows_once_and_loop_arithmetic_per_trip() {
+        let c = CostModel::latency_prior();
+        let row = Kernel::y().sin();
+        let sum = Kernel::sum_over(7, |i| Kernel::x().mul(i).add(&row));
+        let body = c.cost(OpKind::Mul) + c.cost(OpKind::Add);
+        let price = c.fold_cost(sum.root().fold_header().fold(), 7, body);
+        let grid = [31, 3];
+        let expected = 3 * c.cost(OpKind::Sin) + 31 * 3 * (price + 1);
+        assert_eq!(tabulation_cost(&sum, grid), expected as u128);
+        // Composition can duplicate the layout, but the extra use of
+        // the same row contributes only a per-pixel addition.
+        assert_eq!(
+            tabulation_cost(&sum.add(&row), grid),
+            (expected + 31 * 3 * c.cost(OpKind::Add)) as u128
+        );
+    }
+
+    #[test]
+    fn a_row_invariant_has_one_reader_outside_and_one_in_the_loop() {
+        let c = CostModel::latency_prior();
+        let fixed = Kernel::y().sin();
+        let sum = Kernel::sum_over(5, |i| fixed.add(i).abs());
+        let field = sum.add(&fixed);
+        let body = c.cost(OpKind::Add) + c.cost(OpKind::Abs);
+        let loop_price = c.fold_cost(sum.root().fold_header().fold(), 5, body);
+        assert_eq!(
+            measure(&field, &c),
+            3 * (c.cost(OpKind::Sin) + loop_price + c.cost(OpKind::Add)) as u128
+        );
+    }
+
+    #[test]
+    fn sibling_loops_pay_for_their_own_index_dependent_work() {
+        let c = CostModel::latency_prior();
+        let body = |i: &Kernel| Kernel::x().add(i).abs();
+        let first = Kernel::sum_over(3, body);
+        let second = Kernel::sum_over(5, body);
+        let inner = c.cost(OpKind::Add) + c.cost(OpKind::Abs);
+        let price = |k: &Kernel, t| c.fold_cost(k.root().fold_header().fold(), t, inner);
+        let plus = c.cost(OpKind::Add);
+        assert_eq!(
+            measure(&first.add(&second), &c),
+            21 * (price(&first, 3) + price(&second, 5) + plus) as u128
+        );
+        assert_eq!(
+            measure(&first.add(&first), &c),
+            21 * (price(&first, 3) + plus) as u128
+        );
+    }
+
+    #[test]
+    fn outer_arithmetic_reached_through_an_inner_loop_is_hoisted_one_level() {
+        let c = CostModel::latency_prior();
+        let k = Kernel::sum_over(3, |i| {
+            let a = Kernel::x().add(i);
+            Kernel::sum_over(5, |j| a.mul(j)).add(&a)
+        });
+        let fold = k.root().fold_header().fold();
+        let inner = c.fold_cost(fold, 5, c.cost(OpKind::Mul));
+        let outer = c.fold_cost(fold, 3, 2 * c.cost(OpKind::Add) + inner);
+        assert_eq!(measure(&k, &c), 21 * outer as u128);
+    }
+
+    #[test]
+    fn a_profile_survives_schedule_target_and_extent_changes() {
+        let x = Kernel::x();
+        let y = Kernel::y();
+        let split = x.sin().mul(&y.cos()).add(&x.cos().mul(&y.sin()));
+        let calls = split.by_ref();
+        let mut prices = CostModel::latency_prior();
+        let matrix = operation_matrix(&calls, &prices);
+        let before = calls.operations();
+        assert!(core::ptr::eq(before, calls.clone().operations()));
+        for size in [[7, 3], [17, 19]] {
+            let actual = tabulation_cost(&calls, size);
+            let old = total(&calls.linked(), LatticeShape::new(size), &prices);
+            assert_eq!(actual, old + u128::from(size[0]) * u128::from(size[1]));
+        }
+        for (v, sin, cos, mul, add) in [
+            (Variance::CONST, 0, 0, 0, 0),
+            (Variance::X, 1, 1, 0, 0),
+            (Variance::Y, 1, 1, 0, 0),
+            (Variance::COORDS, 0, 0, 2, 1),
+        ] {
+            let row = matrix.row(v);
+            assert_eq!(
+                [
+                    row[OpKind::Sin],
+                    row[OpKind::Cos],
+                    row[OpKind::Mul],
+                    row[OpKind::Add]
+                ],
+                [sin, cos, mul, add]
+            );
+        }
+        let linked = calls.linked();
+        for axes in ROWS {
+            let row = matrix.row(axes);
+            println!(
+                "CELL\t{}\t{}\t{}\t{}\t{}",
+                axes.bits(),
+                row[OpKind::Sin],
+                row[OpKind::Cos],
+                row[OpKind::Mul],
+                row[OpKind::Add]
+            );
+        }
+        for cycles in [70, 1, 310] {
+            prices.set_cost(OpKind::Sin, cycles);
+            for size in [[1, 1], [1, 31], [49, 1], [960, 540], [3840, 2160]] {
+                let shape = LatticeShape::new(size);
+                let [w, h] = size.map(u128::from);
+                let row = Frequencies::rows(shape).price(&matrix, &prices);
+                let projected = Frequencies::projected(shape).price(&matrix, &prices);
+                assert_eq!(row, total(&linked, shape, &prices));
+                let trig = (cycles + prices.cost(OpKind::Cos)) as u128;
+                let combine = (2 * prices.cost(OpKind::Mul) + prices.cost(OpKind::Add)) as u128;
+                assert_eq!(row, (w * h + h) * trig + w * h * combine);
+                assert_eq!(projected, (w + h) * trig + w * h * combine);
+                println!("ARITHMETIC\t{cycles}\t{w}\t{h}\t{row}\t{projected}");
+            }
+        }
+        assert!(core::ptr::eq(before, calls.operations()));
+    }
+
+    #[test]
+    fn row_projection_cannot_prove_new_sharing() {
+        let x = Kernel::x();
+        let y = Kernel::y();
+        let f = x.sin().add(&y.sin()).by_ref();
+        let model = CostModel::latency_prior();
+        let m = operation_matrix(&f, &model);
+        let predicted = m.pullback([Variance::X, Variance::X]);
+        assert_eq!(predicted.row(Variance::X)[OpKind::Sin], 2);
+        let aliased = operation_matrix(&f.at(&x, &x), &model);
+        assert_eq!(aliased.row(Variance::X)[OpKind::Sin], 1);
+        let disjoint = operation_matrix(&f.at(&x, x.cos()), &model);
+        assert_eq!(disjoint.row(Variance::X)[OpKind::Sin], 2);
+        assert_eq!(disjoint.row(Variance::X)[OpKind::Cos], 1);
+        let asymmetric = x.sin().mul(&y.cos()).by_ref();
+        let predicted = operation_matrix(&asymmetric, &model).pullback([Variance::Y, Variance::X]);
+        let measured = operation_matrix(&asymmetric.at(&y, &x), &model);
+        assert_eq!(predicted, measured);
+        let mixed =
+            operation_matrix(&asymmetric, &model).pullback([Variance::COORDS, Variance::CONST]);
+        assert_eq!(mixed.row(Variance::COORDS)[OpKind::Sin], 1);
+        assert_eq!(mixed.row(Variance::CONST)[OpKind::Cos], 1);
+    }
+
+    #[test]
+    fn a_diamond_across_calls_keeps_one_charge_per_unique_operation() {
+        let x = Kernel::x();
+        let y = Kernel::y();
+        let f = x.sin().mul(&y.cos()).by_ref();
+        let a = f.at(&x, &y);
+        let b = f.at(&x, y.add(&Kernel::constant(1.)));
+        let combined = a.add(&b).add(&a);
+        let model = CostModel::latency_prior();
+        let m = operation_matrix(&combined, &model);
+        assert_eq!(m.row(Variance::X)[OpKind::Sin], 1);
+        assert_eq!(m.row(Variance::Y)[OpKind::Cos], 2);
+        assert_eq!(m.row(Variance::COORDS)[OpKind::Mul], 2);
+        assert_eq!(m.row(Variance::COORDS)[OpKind::Add], 2);
+        assert_eq!(m.row(Variance::Y)[OpKind::Add], 1);
+        assert_eq!(
+            Frequencies::rows(LatticeShape::new([7, 3])).price(&m, &model),
+            measure(&combined.linked(), &model)
+        );
+    }
+
+    #[test]
+    fn a_mixed_fold_retains_the_support_of_its_inner_work() {
+        use pixelflow_ir::operations::FoldSchedule;
+        let field = Kernel::sum_over(5, |i| {
+            let x = Kernel::x().mul(i).sin();
+            let y = Kernel::y().add(i).cos();
+            x.add(&y).add(&i.abs())
+        });
+        let prices = CostModel::latency_prior();
+        let summary = field.operations();
+        let inline = summary.matrix(|h| prices.trips(h));
+        let split = summary.matrix_for(FoldSchedule::Projected, |h| prices.trips(h));
+        assert_eq!(inline.row(Variance::COORDS)[OpKind::Sin], 5);
+        assert_eq!(inline.row(Variance::COORDS)[OpKind::Cos], 5);
+        assert_eq!(split.row(Variance::X)[OpKind::Sin], 5);
+        assert_eq!(split.row(Variance::Y)[OpKind::Cos], 5);
+        assert_eq!(split.row(Variance::CONST)[OpKind::Abs], 5);
+        assert_eq!(split.row(Variance::COORDS)[OpKind::Add], 5 * 2 + 4);
+        for shape in [LatticeShape::POINT, LatticeShape::new([31, 3])] {
+            let scheduled = Frequencies::rows(shape).price(&inline, &prices);
+            assert_eq!(scheduled, total(&field, shape, &prices));
+            let projected = Frequencies::projected(shape).price(&split, &prices);
+            if shape == LatticeShape::POINT {
+                assert_eq!(projected, scheduled);
+            } else {
+                assert!(projected < scheduled);
+            }
+        }
+        let nested = Kernel::sum_over(3, |i| {
+            Kernel::sum_over(7, |j| Kernel::x().add(i).mul(j).sin().add(&Kernel::y()))
+        });
+        let split = nested
+            .operations()
+            .matrix_for(FoldSchedule::Projected, |h| prices.trips(h));
+        assert_eq!(split.row(Variance::X)[OpKind::Sin], 21);
+        assert_eq!(split.row(Variance::X)[OpKind::Add], 3);
+        assert_eq!(split.row(Variance::COORDS)[OpKind::Add], 21 + 3 * 6 + 2);
+    }
+
+    #[test]
+    fn the_same_body_in_independent_and_nested_folds_has_distinct_visits() {
+        let row = Kernel::y().cos();
+        let body = |i: &Kernel| Kernel::x().mul(i).add(&row);
+        let left = Kernel::sum_over(3, body);
+        let right = Kernel::sum_over(5, body);
+        let inner = Kernel::sum_over(3, |i| {
+            let a = i.add(&Kernel::x());
+            Kernel::sum_over(5, |j| a.mul(j).add(&row)).add(&a)
+        });
+        let program = left.add(&right).add(&inner).add(&inner);
+        let mut costs = CostModel::latency_prior();
+        let m = operation_matrix(&program, &costs);
+        assert_eq!(m.row(Variance::Y)[OpKind::Cos], 1);
+        assert_eq!(m.row(Variance::COORDS)[OpKind::Mul], 3 + 5 + 3 * 5);
+        for price in [0, 2, 51] {
+            costs.set_cost(OpKind::Add, price);
+            for shape in [LatticeShape::POINT, LatticeShape::new([31, 3])] {
+                assert_eq!(
+                    Frequencies::rows(shape).price(&m, &costs),
+                    total(&program, shape, &costs)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn repricing_the_settled_dag_reproduces_choice_cost() {
+        use crate::egraph::{EGraph, ENode, extract::extract_dag_scoped};
+        let mut g = EGraph::new();
+        let x = g.add(ENode::Var(0));
+        let y = g.add(ENode::Var(1));
+        let sx = g.add(ENode::apply(OpKind::Sin, &[x]));
+        let cy = g.add(ENode::apply(OpKind::Cos, &[y]));
+        let term = g.add(ENode::apply(OpKind::Mul, &[sx, cy]));
+        let root = g.add(ENode::apply(OpKind::Add, &[term, term]));
+        g.rebuild();
+        let mut hardware = CostModel::latency_prior();
+        let choice = extract_dag_scoped(&g, root, &hardware, LatticeShape::POINT);
+        let (arena, entry) = choice.to_arena(g.as_frozen());
+        let k = Kernel::from_parts(arena, entry);
+        let matrix = operation_matrix(&k, &hardware);
+        for latency in [1, 70, 199] {
+            hardware.set_cost(OpKind::Sin, latency);
+            for grid in [[1, 1], [1, 18], [7, 1], [122, 47], [960, 540]] {
+                let shape = LatticeShape::new(grid);
+                let reference = extract_dag_scoped(&g, root, &hardware, shape).cost();
+                let prediction = Frequencies::rows(shape).price(&matrix, &hardware);
+                assert_eq!(prediction, reference.dag as u128, "{grid:?}");
+                assert!(reference.tree > reference.dag);
+                println!(
+                    "CHOICE\t{latency}\t{}\t{}\t{}\t{}\t{prediction}",
+                    grid[0], grid[1], reference.tree, reference.dag
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_caller_pays_for_live_arguments_once_and_drops_dead_ones() {
+        let model = CostModel::latency_prior();
+        let x = Kernel::x();
+        let y = Kernel::y();
+        let first = x.sin().by_ref();
+        let argument = x.add(&y);
+        let unused = y.cos().exp();
+        let field = first.at(&argument, &unused).mul(&argument);
+        let matrix = operation_matrix(&field, &model);
+        assert_eq!(matrix.row(Variance::COORDS)[OpKind::Add], 1);
+        assert_eq!(matrix.row(Variance::COORDS)[OpKind::Sin], 1);
+        for axes in ROWS {
+            assert_eq!(matrix.row(axes)[OpKind::Exp], 0);
+            assert_eq!(matrix.row(axes)[OpKind::Cos], 0);
+        }
+        let f = x.sin().mul(&y.cos()).by_ref();
+        let variants = [
+            f.at(&x, &y),
+            f.at(&y, &x),
+            f.at(&argument, &y),
+            f.at(&x, &x),
+            field,
+        ];
+        for k in &variants {
+            let counts = operation_matrix(k, &model);
+            for dims in [[1, 1], [8, 3], [960, 540]] {
+                let shape = LatticeShape::new(dims);
+                assert_eq!(
+                    Frequencies::rows(shape).price(&counts, &model),
+                    total(&k.linked(), shape, &model)
+                );
+            }
+        }
+    }
+}

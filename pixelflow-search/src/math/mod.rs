@@ -60,6 +60,11 @@ pub mod parity;
 pub mod power;
 pub mod trig;
 
+/// Isolated, audited rank certificates. This module does not register
+/// production rewrites or enable the journal in the shipping compiler.
+#[cfg(feature = "provenance-journal")]
+pub mod separation;
+
 /// Round 2, mode (iii) — genuinely new rewrite rules, harness-only.
 /// See [`round2_rules::experimental_rules`]. Never referenced by
 /// [`all_rules`] or [`all_math_rules`].

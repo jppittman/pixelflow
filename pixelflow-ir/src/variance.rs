@@ -278,6 +278,15 @@ impl Variance {
         ]
     }
 
+    /// Which caller binders this piece reads after coordinate substitution.
+    /// A fold index in an actual argument remains a caller binder.
+    #[must_use]
+    pub fn pullback(self, coordinates: [Self; crate::arena::COORD_AXES]) -> Self {
+        self.project_coordinates(coordinates, Self::CONST)
+            .into_iter()
+            .fold(self.without(Self::COORDS), Self::union)
+    }
+
     /// True if depends on Y.
     #[inline]
     #[must_use]
@@ -326,12 +335,11 @@ impl core::fmt::Display for Variance {
 
 use alloc::collections::BTreeMap;
 
-use crate::arena::{Axis, ExprArena, ExprId};
+use crate::arena::{ExprArena, ExprId};
 use crate::dag::{Dag, Node, SideTable};
 use crate::expr::ExprData;
 use crate::fold::KnownRange;
 
-/// A reference denotes what its referent denotes, sampled at the same
 /// What `node` varies with, given what each of its children varies with: the
 /// forward transfer function of variance over a term graph, and the one
 /// definition its two drivers share — [`table`], forward over a whole graph,
@@ -367,21 +375,16 @@ fn transfer<'a>(
         // prologue — and unknown on the parameter space, which is why it
         // is not a `Const`.
         ExprData::Uniform(_) => Variance::CONST,
-        ExprData::Ref(referent) => referent.kernel().root().variance(),
+        ExprData::Ref(referent) => referent.variance(),
         // The referent's variance with its coordinates replaced by the
         // warp's: an axis the referent reads contributes what its warp
         // varies with, and an axis it does not read contributes nothing —
         // `Apply(k, cx, cy)` is `k` at `(cx, cy)`, not at the outer sample.
         ExprData::Apply(referent) => {
-            let referent = referent.kernel().root().variance();
-            let coordinates =
-                Variance::of_var(Axis::X.var()).union(Variance::of_var(Axis::Y.var()));
-            let warp = [Axis::X, Axis::Y]
-                .into_iter()
-                .zip(node.children())
-                .filter(|(axis, _)| referent.depends_on(axis.var()))
-                .fold(Variance::CONST, |v, (_, c)| v.union(child(c)));
-            referent.without(coordinates).union(warp)
+            let [x, y] = *node.kids() else {
+                panic!("variance: an application needs both coordinates");
+            };
+            referent.variance().pullback([child(x), child(y)])
         }
         ExprData::Param(_) => {
             // A `Param` has no value and its derivative is zero, but no hoist
@@ -450,10 +453,8 @@ impl Node<'_, ExprData> {
     /// the memo is keyed, not graph-sized, and a `Ref` the term does not reach
     /// is not resolved.
     ///
-    /// A `Ref` it does reach is resolved through the store and its referent's
-    /// variance computed, on every call: no production bound holds one before
-    /// B3. A referent's variance belongs to the referent, so memoize it per
-    /// referent when B3's profile asks.
+    /// A named definition supplies its own cached variance. Only the
+    /// actual arguments of the application belong to this walk.
     #[must_use]
     pub fn variance(self) -> Variance {
         let mut memo: BTreeMap<u32, Variance> = BTreeMap::new();
