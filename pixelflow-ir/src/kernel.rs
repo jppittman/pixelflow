@@ -170,6 +170,8 @@ pub struct LinkSignature {
 struct KernelData {
     #[cfg(feature = "std")]
     signature: std::sync::OnceLock<alloc::boxed::Box<LinkSignature>>,
+    #[cfg(feature = "std")]
+    operations: std::sync::OnceLock<alloc::boxed::Box<crate::operations::OperationSummary>>,
     built: Built,
     /// The term as one graph: given for a [`Built::Piece`], laid out from the
     /// operands for a [`Built::Apply`], sliced from the shared layout for a
@@ -293,6 +295,10 @@ impl KernelHeapMeasure {
                 + data.env.uniforms.capacity() * core::mem::size_of::<UniformDecl>();
             if let Some(layout) = data.layout.peek() {
                 self.kernel_bytes += core::mem::size_of::<Rooted<ExprData>>() + layout.heap_bytes();
+            }
+            if let Some(profile) = data.operations.get() {
+                self.kernel_bytes += core::mem::size_of::<crate::operations::OperationSummary>()
+                    + profile.heap_bytes();
             }
             if let Some(sig) = data.signature.get() {
                 self.kernel_bytes += core::mem::size_of::<LinkSignature>()
@@ -440,6 +446,8 @@ impl Kernel {
             inner: Arc::new(KernelData {
                 #[cfg(feature = "std")]
                 signature: std::sync::OnceLock::new(),
+                #[cfg(feature = "std")]
+                operations: std::sync::OnceLock::new(),
                 built: Built::Piece,
                 layout: Memo::built(rooted),
                 env,
@@ -680,6 +688,8 @@ impl Kernel {
             inner: Arc::new(KernelData {
                 #[cfg(feature = "std")]
                 signature: std::sync::OnceLock::new(),
+                #[cfg(feature = "std")]
+                operations: std::sync::OnceLock::new(),
                 built: term,
                 layout,
                 env,
@@ -1577,6 +1587,8 @@ impl Kernel {
             inner: Arc::new(KernelData {
                 #[cfg(feature = "std")]
                 signature: std::sync::OnceLock::new(),
+                #[cfg(feature = "std")]
+                operations: std::sync::OnceLock::new(),
                 built: term,
                 layout,
                 env: data.env.clone(),
@@ -2744,5 +2756,25 @@ mod tests {
             both.uniforms(),
             "layout assigns the declared slots"
         );
+    }
+}
+
+#[cfg(feature = "std")]
+impl Kernel {
+    /// Once per immutable definition, independently of traversal, hardware
+    /// and pricing. A bare reference inherits its definition's summary.
+    ///
+    /// # Panics
+    /// Only expressions closed over all reduction indices can be summarized.
+    #[must_use]
+    pub fn operations(&self) -> &crate::operations::OperationSummary {
+        let mut field = self;
+        while let crate::ExprData::Ref(k) = field.root().get() {
+            field = k.kernel();
+        }
+        field
+            .inner
+            .operations
+            .get_or_init(|| alloc::boxed::Box::new(crate::operations::OperationSummary::of(field)))
     }
 }
