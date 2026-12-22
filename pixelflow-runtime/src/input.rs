@@ -117,19 +117,17 @@ impl KeySymbol {
     }
 }
 
-/// Mouse button identifier.
-///
-/// Extra buttons (`Other(n)`) use X11 button numbering (`8` = back,
-/// `9` = forward, etc.; `4..=7` are reserved for scroll axes). Platform
-/// backends normalize their native button indices to this numbering.
+/// Platform-independent mouse button identity. Drivers translate native numbering
+/// before emitting an event. Wheel movement is a separate scroll event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MouseButton {
     Left,
     Middle,
     Right,
-    ScrollUp,
-    ScrollDown,
-    Other(u8),
+    Back,
+    Forward,
+    /// Zero-based ordinal among additional buttons beyond the five named buttons.
+    Auxiliary(u8),
 }
 
 /// Which of the system's selections a paste reads.
