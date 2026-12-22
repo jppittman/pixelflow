@@ -1,7 +1,7 @@
 # Repository Guidelines
 
 ## Architecture map
-For work spanning PixelFlow crates, start with the [master plan](docs/MASTER_PLAN.md). Use [DENOTATION](docs/DENOTATION.md) for semantics and each module’s `intent.md` for responsibilities. Check the linked implementation and tests before proposing new machinery. Distinguish local experiments from committed behavior and update the relevant section of the map when an architectural decision changes.
+For work spanning PixelFlow crates, start with the [master plan](docs/MASTER_PLAN.md). Use [DENOTATION](docs/DENOTATION.md) for semantics and the [module map](docs/MODULES.md) to reach each module’s `intent.md`. The [path audit](docs/COMPILER_PATHS.md) identifies shared work, legitimate specializations and the decisions connecting them. Check the linked implementation and tests before proposing new machinery. Distinguish local experiments from committed behavior and update the relevant section of the map when an architectural decision changes.
 
 ## PixelFlow scene conventions
 

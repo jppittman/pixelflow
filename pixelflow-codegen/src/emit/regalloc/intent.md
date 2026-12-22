@@ -1,76 +1,45 @@
 # pixelflow-codegen/src/emit/regalloc
 
-**Is.** The register allocator of the CPU backend: a function from a machine
-function over *values* to the same function over *registers and slots*
-(DENOTATION §10). At every point the map from live value to location is
-injective, every operand constraint holds, and every instruction it inserts
-preserves a value from its definition to every read.
+**Is.** The [native allocator](../intent.md) that preserves selected values across every read under machine constraints.
+
+[Module map](../../../../docs/MODULES.md) · [Allocator interface](mod.rs) · [Register-file declarations](../register_file.rs)
 
 ## Owns
-- Every register. A `Reg` is minted once per compile by `Pool::mint`, leased
-  only by `Leases::new`, and reaches an encoder only as an `In`, `Out` or
-  `InOut` borrowed from a lease. Whoever owns a resource makes every choice
-  about it.
-- Every frame slot (`Frame`, `SlotLease`), the frame's size (`MAX_FRAME`,
-  `FrameBytes`), and the stack pointer.
-- Eviction, rematerialization, spill placement (right after the definition,
-  never at the eviction point a guard could skip), carries across a loop,
-  and the join at a forward branch.
+- [Resources](resource.rs) include backend-branded registers, leases, frame slots and frame size.
+  `Pool::mint` creates register tokens. `Leases::new` lends them. An encoder only borrows from a lease.
+- [Linear scan](local.rs) binds instructions, joins branch paths, places spills and reloads, and manages
+  rematerialization and loop carries. [Policy](policy.rs) ranks evictions and selects carries.
+- A spill store goes after the definition. A store placed at eviction might execute in only one arm.
+  For a distant slot, `Life::free_general` and `Scan::free_general_at_entry` record which address register
+  was actually free at that point. `Pool::past` lends it for the inserted store.
 
 ## Never
-- No register is named outside this directory. A requirement the ABI or an
-  instruction fixes (`cl`, `rax`/`rdx`, the argument registers) is a
-  constraint on a *value* that selection states; the choice of any other
-  register is the allocator's, with no exception (JP, 2026-10-16: "No to
-  register allocation out of the allocator. Ever.").
-- No prediction from an earlier phase: it is told nothing about temps,
-  scratch counts or reserves. Everything an instruction needs is a value
-  selection defined; a reload result is a value the input DAG did not
-  contain.
-- No knowledge of what a value means. It sees classes, lives and
-  constraints, never an `OpKind`, a mask's domain or a lattice.
-- No register is guessed behind the scan. A store placed after a definition
-  reads the stored value from the lease it still holds and, for a slot past
-  the store's reach, an address register the allocator's own record of that
-  point says was lent to nothing (`Life::free_general`,
-  `Scan::free_general_at_entry`), lent again as the pool's one past-tense
-  lease (`Pool::past`) — never one picked for having gone unused so far (JP,
-  2026-10-15: "ask the allocator for a register, or don't have one").
-- Never silent: running out of frame is `Err(BudgetExceeded)`; failing to
-  find a register for a value is a panic naming the instruction, a selection
-  bug, never a fact about a kernel. It never picks a register outside its
-  leases.
+- [Selection](../select.rs) and the [machine builder](../build.rs) express fixed constraints as operands.
+  They cannot reserve an unnamed scratch register. A reload produces a new value.
+- No inference about an expression, mask domain or lattice belongs here. The input consists of
+  machine classes, live ranges, control flow and operand constraints.
+- [Wasm SIMD128](../../web/intent.md) reuses typed locals under a different storage model.
+  Its emitter has no access to native leases.
 
 ## Contract
-`mod.rs`: `RegisterAllocator` is the allocator, one method from a selected
-`Function` to an `Allocated` one; `local` is its one implementation
-(`LinearScan`, also the `Pass` the chain runs), `policy` is what it prefers
-(`EvictionRank`, `carried`), `resource` is what it allocates from (`Reg`,
-`Pool`, `Lease`, `Frame`, `FrameBytes`, the `In`/`Out`/`InOut` borrows).
-Everything is `pub(super)` or `pub(in crate::emit)`; nothing escapes `emit/`.
+- `RegisterAllocator::allocate` maps a selected `Function` to `Allocated` inside the emitter.
+  `LinearScan` implements the allocator and acts as the pass between selection and assembly.
+- Distinct simultaneously live values need distinct locations. The scan binds each instruction as it
+  places it. The non-copyable `Reg` and `Lease` types tie `In`, `Out` and `InOut` to the owning backend.
+- Exceeding `MAX_FRAME` returns `BudgetExceeded`. An impossible register requirement is a selection
+  invariant violation and panics with the instruction. Neither case permits borrowing an untracked register.
 
 ## Enforced by
-- Types: `Reg` is not `Copy`, has one constructor, and is branded by backend,
-  so a register chosen elsewhere, two holders of one register, or an AVX-512
-  token in an AVX2 encoder does not compile (`resource.rs`). A register
-  reaches an encoder only as an `In`, `Out` or `InOut` borrowed from a lease;
-  the scan binds each instruction as it places it (`Scan::place`, `Binder`),
-  and there is no register-number table. A field the ISA fixes is the word's.
-- `scripts/check-emit-boundary.sh` (CI job "Emit boundary"): `program/`
-  names no allocator and no register.
-- desloppify `registers-come-from-the-allocator`, `phases-in-order`,
-  `invariant-in-comment` (`copyable_resource`).
-- The as-if contract: tests observe values, refusals and no-crash through
-  the production API, never spill counts or register choices
-  (`pixelflow-codegen/tests/register_pressure.rs`, `deep_frame.rs`,
-  `residency.rs`, `loops.rs`; `docs/process/2026-10-13-tests-check-the-as-if-contract.md`).
+- [Register pressure](../../../tests/register_pressure.rs), [deep frames](../../../tests/deep_frame.rs),
+  [residency](../../../tests/residency.rs), [loop values](../../../tests/loops.rs) and
+  [stack probes](../../../tests/stack_probe.rs) observe execution, including branches and repeated reads.
+- The [emit boundary](../../../../scripts/check-emit-boundary.sh) keeps allocation out of the schedule.
 
 ## Behind
-- Nothing in CI checks the ABI's callee-saved registers (S1).
+- The [ABI smoke test](../../../tests/collapse_abi_smoke.rs) exercises kernel calls.
+  It does not independently seed and verify every callee-saved register.
 
 ## Decided in
-`docs/archive/plans/2026-10-08-selection-is-a-phase.md` (§0.5 fixed registers, §2.1
-classes, the allocation guarantees), `docs/archive/plans/2026-09-01-register-allocation-escape-hatches.md`,
-`docs/archive/plans/2026-09-22-a-pointer-is-a-value.md`,
-`docs/language/2026-10-15-kernels-evaluate-kernels.md` §3 (the CPU module alone
-owns register allocation).
+[Selection constraints](../../../../docs/archive/plans/2026-10-08-selection-is-a-phase.md)
+· [Allocation escape hatches](../../../../docs/archive/plans/2026-09-01-register-allocation-escape-hatches.md)
+· [As-if tests](../../../../docs/process/2026-10-13-tests-check-the-as-if-contract.md)

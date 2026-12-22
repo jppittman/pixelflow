@@ -11,7 +11,7 @@
 //!   saturation loop orders by
 //! - `cost`: Cost model for extraction
 //! - [`rewrite`]: Rewrite rule infrastructure
-//! - [`extract`]: Expression tree extraction, including DAG-aware extraction
+//! - [`extract()`] and [`extract_dag`] select representatives for extraction.
 //! - `extraction`: Cost-model policy selection (the static latency prior)
 //!   shared by the AOT macro tier and [`crate::runtime`]
 //! - [`saturate`]: Budget-limited saturation, plus the size-based

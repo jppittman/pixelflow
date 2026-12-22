@@ -106,7 +106,7 @@
 //!
 //! Build with `--features saturation-telemetry` to have every *saturation*
 //! here emit one JSONL record (budget, stop reason, cost, wall clock — see
-//! [`crate::telemetry`]); a call that extracts from a structure already
+//! `crate::telemetry`). A call that extracts from a structure already
 //! saturated records nothing. A unit's saturation is a record of its own, so
 //! a program's units can be read off one record each. A term the e-graph
 //! declines records why, once per term that declines. Point it at a file

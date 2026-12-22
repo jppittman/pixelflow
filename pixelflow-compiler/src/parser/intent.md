@@ -1,65 +1,41 @@
 # pixelflow-compiler/src/parser
 
-**Is.** The front end's first stage: the function from a `kernel!` block's
-tokens to the vocabulary's `KernelDef` — an entry's spelling, before it is a
-term of arrow type (DENOTATION §2) — or the refusal at the token that spells
-nothing the language means.
+**Is.** The stage that maps kernel syntax into the [front end's](../../intent.md) vocabulary while preserving source spans.
+
+[Module map](../../../docs/MODULES.md) · [Grammar and stage boundary](mod.rs)
+· [AST](../ast/intent.md) · [Analysis](../sema/intent.md)
 
 ## Owns
-- The grammar (`mod.rs`): which of Rust's syntax is the kernel language, and
-  the one list of what is refused here against what is parsed and refused by
-  `sema`.
-- The two forms (`items.rs`): a list of number types, records, consts and
-  `fn`s, or
-  `|params| expr`, each item converted in declaration order.
-- A body's expressions (`expr.rs`): the one dispatcher every nesting level
-  recurses through, each form's arm, a method resolved once with its arity
-  (`Method::resolve`) and a projection by name, the operator tables.
-- A fold's six spellings (`fold.rs`): the range, the binder, the monoid, and
-  the refusal of every other method on a range.
-- A block (`block.rs`): `let` of a plain name or a tuple of them, the final
-  expression, and the number a literal denotes — a float rounded once, an
-  integer kept exact.
-- Coordinate scoping (`with.rs`): pre-pass rewriting `with <coords> { <body> }`
-  into an internal sentinel macro invocation before `syn` parses, and converting
-  it into `Expr::With`.
-- The nesting bound (`MAX_NESTING`, in `mod.rs`): a body chained deeper than
-  1,024 terms is refused at the chain's head token, in O(1), on rustc's stack.
+- [Item parsing](items.rs) accepts a closure or declarations of number types, records, constants and functions.
+  [Coordinate syntax](with.rs) rewrites `with` into an internal sentinel before `syn` parses the block.
+  Conversion restores a `WithExpr` with a coordinate pair or record expression.
+- [Expression conversion](expr.rs) handles each nesting level. It resolves methods with arity,
+  projections by name and operators into their AST variants.
+- [Fold grammar](fold.rs) recognizes sum, product, minimum, maximum, any and all over a range.
+  [Block conversion](block.rs) handles plain and tuple `let`, a result expression and literal spelling.
 
 ## Never
-- No semantics: nothing here knows a name's type, whether it is bound, or what
-  a `const` evaluates to. Those refusals are `sema`'s, and the module doc lists
-  which is whose.
-- No pass-through: nothing is carried along for a later stage to refuse. The
-  AST holds only what the language means.
-- No second resolution: a method, a projection and an operator each resolve
-  here, once, into the `Method`, `Projection` or `BinaryOp` the AST stores.
-- No import of a client: no file under `parser/` names `sema`, `lower` or `emit`.
-- No item but `parse` leaves the module: every other item is `pub(super)` or private.
+- No lookup of a value's binding, evaluation of a constant, checking of branch types or traversal of calls.
+  Those decisions need [semantic analysis](../sema/intent.md).
+- Unsupported syntax such as indexing or iteration over a collection gets a diagnostic at the construct.
+  No arbitrary Rust expression passes through for evaluation by a later stage.
 
 ## Contract
-`mod.rs`, under `# Contract`: `parse`, implemented in `items.rs` and
-`pub(crate) use`d there. One function, total over the module doc's grammar,
-returning `syn::Result<KernelDef>`.
+- `parse` is the stage entry point. It returns `syn::Result<KernelDef>`.
+  The [grammar](mod.rs) lists syntax errors separately from forms that require type information.
+- `Nesting` follows the current conversion path by value. A sibling resumes its parent's depth.
+  `MAX_NESTING` limits expression chains to 1,024 terms and the error points to the offending chain.
 
 ## Enforced by
-- Types: the AST stores a `Method`, a `Projection`, a `BinaryOp`, never a
-  spelling; `Nesting` is handed down by value, so a finished level takes its
-  depth with it; `MethodTail` moves a fold's call out of its receiver.
-- Visibility: `rg 'pub\(crate\)' pixelflow-compiler/src/parser` lists `parse`
-  alone; `mod.rs` re-exports nothing else.
-- `pixelflow-compiler/src/tests/parser.rs`: fifty-four tests, each through
-  `parse`, asserting the `KernelDef` or the refusal text; the bound's two spell
-  `1024`. `tests/rustc_is_the_oracle.rs` pins the refusal texts and spans.
-  `scripts/check-intent.sh`, `scripts/check-doc-paths.sh`.
+- [Parser contract tests](../tests/parser.rs) cover accepted trees, refused syntax and the nesting boundary.
+  [Item blocks](../../tests/items_block.rs), [lexical coordinates](../../tests/with_is_lexical_scope.rs)
+  and [fold comparisons](../../tests/fold_is_kernel_over.rs) exercise the grammar through the public macros.
 
 ## Behind
-- A nested delimiter (`{{…}}`, `f(f(…))`, `((…))`) overflows `syn`'s own
-  recursion 400 to 800 deep, below `MAX_NESTING`, and no bound in this crate
-  reaches it; the `MAX_NESTING` doc records the measurements.
+- The conversion depth check runs after `syn` has parsed nested delimiters.
+  The [limit discussion](mod.rs) records that deeply nested groups can exhaust the parser stack earlier.
 
 ## Decided in
-`docs/compiler/2026-10-22-the-front-ends-stages-are-its-modules.md` (§1.1 map,
-§1.2 parser contract, §1.4 refusals, §1.5 tests),
-`docs/language/2026-09-25-the-language-is-kernel.md` (§1.2–§1.6, D7),
-`docs/DENOTATION.md` §2.
+[Stage ownership and refusals](../../../docs/compiler/2026-10-22-the-front-ends-stages-are-its-modules.md)
+· [Surface grammar](../../../docs/language/2026-09-25-the-language-is-kernel.md)
+· [Rectangular folds](../../../docs/language/2026-10-25-kernel-staging-and-rectangular-folds.md)

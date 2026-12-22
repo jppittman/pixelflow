@@ -1,57 +1,27 @@
 # pixelflow-ml
 
-**Is.** The bases whose inner product has a closed form: the Hilbert space on
-kernels beside sums over discrete kernels (DENOTATION §3, "a matrix is a
-discrete kernel"). A spherical-harmonic feature map is a `Kernel` transformer,
-so it composes into a larger kernel and reaches numbers the one way anything
-does, compiled at a lattice's shape and collapsed. An experiment, not a layer
-of the renderer.
+**Is.** An experiment in representing similarity and attention through finite basis coefficients. A direction can be projected onto the same real spherical harmonics used in [lighting](../pixelflow-graphics/src/lighting.rs). A query then uses a dot product.
 
 ## Owns
-- Re-exports the real SH basis and coefficients from `pixelflow-core::harmonics`,
-  shared with `pixelflow-graphics::lighting`.
-- The feature maps (`FeatureMap`, `EluFeature`, `RandomFourierFeature`),
-  the attention state (`HarmonicAttention`, `LinearAttention`) and the claim
-  that linear attention is harmonic global illumination.
+- [Feature maps and attention](src/graphics.rs). A map transforms a kernel for composition with other expressions. Harmonic attention keeps one coefficient vector per value channel and one for the shared normalization.
+- The experiment re-exports `Sh2`, `ShFeatureMap`, `ShCoeffs` and `SH_NORM` from [core harmonics](../pixelflow-core/src/harmonics.rs). Keep the basis, order and normalization there so rendering and experiments agree.
 
 ## Never
-- No matmul, GEMM or tiled loop. A linear operator is a kernel of kernels;
-  whether a contraction becomes a GEMM is the backend's factorization of its
-  domain (the schedule note §3).
-- No integral: `ShCoeffs::dot` is a sum over the basis's closed form.
-- No lane, width, vector type or `Field`; the only non-test `pixelflow_core` import is
-  `Kernel`. No dependency but `pixelflow-core` (optional); no
-  graphics, runtime, terminal or compiler-optimization code.
-- No heap allocation after construction (`accumulate`, `query`, `reset`).
+- No rendering backend, lane type or lattice schedule. Feed composed expressions through [core](../pixelflow-core/intent.md) like other kernels.
+- Compiler guides live in [search](../pixelflow-search/src/nnue/intent.md). Their datasets, training and benchmarks live in [pipeline](../pixelflow-pipeline/src/training/intent.md). The crate name does not make it their owner.
 
 ## Contract
-`src/lib.rs` declares `graphics` behind the default feature `graphics`;
-without it the crate is empty. `src/graphics.rs` is all of it: `SH_NORM`,
-`ShCoeffs`, `Sh2`, `FeatureMap`, `EluFeature`, `RandomFourierFeature`,
-`HarmonicAttention`, `ShFeatureMap`, `LinearAttention`,
-`HarmonicAttentionIsGlobalIllumination`. A new feature map is another
-`impl FeatureMap`.
+- [Feature selection](Cargo.toml) exposes [graphics](src/lib.rs) by default. With `graphics` disabled the crate provides no feature maps.
+- `FeatureMap: Send + Sync` defines `apply(&Kernel) -> Kernel` and `dim`. `EluFeature` implements it. `RandomFourierFeature::new` holds frequencies.
+- `HarmonicAttention::accumulate` adds key coefficients scaled by each value and updates the denominator once. `query` divides each dot product by the query's denominator dot product floored at `1e-6`. `reset` clears both.
+- `LinearAttention::new` and `reset` provide storage for general maps. The harmonic implementation is the one with query and accumulation.
 
 ## Enforced by
-- Types: `FeatureMap::apply` takes and returns `&Kernel`, so a feature map
-  holds no lane; `Cargo.toml` lists `pixelflow-core` only.
-- Tests in `src/graphics.rs`: `elu_feature_positive` and
-  `sh_feature_map_projects_direction` compare compiled kernels to scalar truth.
-- `scripts/check-feature-matrix.sh` (CI job `feature-matrix`): the crate
-  checks with `graphics` off and on.
-- Nothing enforces the no-matmul, no-integral or no-allocation lines.
+- [In-file tests](src/graphics.rs) check the compiled ELU and projected direction against scalar expressions, feature dimensions, accumulation and reset. [Feature checks](../scripts/check-feature-matrix.sh) build the optional boundary.
 
 ## Behind
-- Attention is scalar: `HarmonicAttention::accumulate` and `query` are `f32`
-  loops over `Vec`s, not kernels; the schedule note §3 (`Proposed`) has a
-  feature as a discrete kernel and an operator as a kernel of kernels.
-- `LinearAttention` has no `accumulate` or `query`; `RandomFourierFeature`
-  does not implement `FeatureMap`.
-- Zero dependents; a workspace member only because D4 of
-  `docs/archive/plans/2026-09-01-dead-code-with-ideas.md` is open (2026-09-01).
-- The `Cargo.toml` description still says "compiler optimization"; no `#![no_std]`.
+- As of 2026-12-22 attention accumulation runs scalar loops over owned coefficients. The [schedule proposal](../docs/codegen/2026-10-15-a-schedule-is-a-factorization.md) describes general contractions over kernels.
+- `accumulate` and `query` silently limit processing to overlapping slice lengths. A short value can change the denominator for channels it skipped. Validate the configured dimension before mutation and cover mismatches before using this as a production layer.
 
 ## Decided in
-`docs/DENOTATION.md` §3, `docs/codegen/2026-10-15-a-schedule-is-a-factorization.md`
-§3, `docs/archive/plans/2026-09-06-kernel-with-a-lattice.md` (SH data moved here),
-`docs/archive/plans/2026-09-01-dead-code-with-ideas.md` (D4, R4).
+[Module map](../docs/MODULES.md) · [Denotation, discrete kernels](../docs/DENOTATION.md) · [Open experiment D4](../docs/archive/plans/2026-09-01-dead-code-with-ideas.md) · [Kernel with a lattice](../docs/archive/plans/2026-09-06-kernel-with-a-lattice.md)
