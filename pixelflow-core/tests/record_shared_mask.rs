@@ -14,8 +14,8 @@
 
 #![cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 
-use pixelflow_core::{Kernel, Lattice, LatticeKernel, Record, RecordField, RecordKernel};
-use pixelflow_ir::{ExprArena, KernelStore};
+use pixelflow_core::{Kernel, Lattice, LatticeKernel, Record, RecordField, RecordKernel, Uniform};
+use pixelflow_ir::{ExprArena, KernelStore, arena::Parameter};
 
 #[derive(Clone, Copy)]
 struct Pair;
@@ -57,4 +57,39 @@ fn a_mask_shared_by_two_outputs_survives_the_split() {
         0,
         "split() mask entry must be reclaimed once the prepared record drops"
     );
+}
+
+/// Both fields read one argument that has no value until it is bound.
+fn lifted() -> (RecordKernel<Pair>, Uniform) {
+    static POSE: Parameter = Parameter {
+        of: "hero",
+        name: "pose",
+    };
+    let pose = Uniform::open(&POSE);
+    let mut arena = ExprArena::new();
+    let fields = [
+        Kernel::x().add(&pose.kernel()),
+        Kernel::x().mul(&pose.kernel()),
+    ];
+    let roots = fields.map(|k| arena.splice_term(k.term()));
+    (RecordKernel::from_parts(arena, &roots), pose)
+}
+
+#[test]
+fn an_open_argument_reaches_every_field_once_it_is_bound() {
+    let (kernel, pose) = lifted();
+    let grid = Lattice::index(2);
+    let program = kernel.prepare(&grid);
+    let mut block = program.block();
+    block.set(pose, 3.0).expect("the record's argument");
+    let table = grid.collapse(&program.with_uniforms(&block));
+    assert_eq!(table.project(FIRST).buffer()[..], [3.0, 4.0]);
+    assert_eq!(table.project(SECOND).buffer()[..], [0.0, 3.0]);
+}
+
+#[test]
+#[should_panic(expected = "no value was given for `hero.pose`")]
+fn a_record_refuses_a_block_with_an_open_argument() {
+    let program = lifted().0.prepare(&Lattice::index(2));
+    let _bound = program.with_uniforms(&program.block());
 }

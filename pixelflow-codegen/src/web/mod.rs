@@ -12,8 +12,10 @@ pub struct Pixels {
     pub tables: Vec<u8>,
     /// Canonical slot for each caller argument.
     pub slots: Vec<usize>,
-    /// Initial argument block including captured constants.
-    pub defaults: Vec<f32>,
+    /// The argument block, holding captured constants. The host sets the
+    /// caller's at [`Pixels::slots`]; it gives up no values while one that was
+    /// declared without any is unset.
+    pub args: pixelflow_ir::Bindings,
 }
 
 struct Graph {
@@ -107,6 +109,7 @@ pub fn pixels(kernel: &Kernel, extent: [u32; 2], args: &[Uniform]) -> Result<Pix
     let shape = LatticeShape::new(extent);
     let plan = &kernel.link_signature().expanded;
     let slots = slots(&plan.uniforms, args)?;
+    pixelflow_ir::OpenArguments::none_beyond(&plan.uniforms, args)?;
     let mut tables = Vec::new();
     for b in &plan.buffers {
         let (_, data) = kernel
@@ -124,7 +127,7 @@ pub fn pixels(kernel: &Kernel, extent: [u32; 2], args: &[Uniform]) -> Result<Pix
         graph,
         tables,
         slots,
-        defaults: plan.uniforms.iter().map(|u| u.default).collect(),
+        args: pixelflow_ir::Bindings::new(&plan.uniforms),
     })
 }
 
@@ -391,11 +394,26 @@ mod tests {
             .trunc_to_int()
             .into_kernel();
         let linked = pixels(&k, [8, 2], &[b]).unwrap();
-        assert_eq!(linked.defaults[linked.slots[0]], 7.);
-        assert!(linked.defaults.contains(&2.));
+        assert_eq!(linked.args.get(linked.slots[0]), Some(7.));
+        assert!(linked.args.values().unwrap().contains(&2.));
         assert!(linked.wasm().unwrap().starts_with(b"\0asm"));
         assert!(linked.wgsl().unwrap().contains("@fragment"));
         assert!(pixels(&k, [8, 2], &[Uniform::new(7.)]).is_err());
+    }
+
+    #[test]
+    fn an_open_argument_is_listed_and_set_before_the_block_is_read() {
+        static POSE: pixelflow_ir::arena::Parameter = pixelflow_ir::arena::Parameter {
+            of: "hero",
+            name: "pose",
+        };
+        let pose = Uniform::open(&POSE);
+        let k = Kernel::x().add(&pose.kernel()).trunc_to_int().into_kernel();
+        assert!(pixels(&k, [8, 2], &[]).is_err());
+        let mut linked = pixels(&k, [8, 2], &[pose]).unwrap();
+        assert!(linked.args.values().is_err());
+        linked.args.set(linked.slots[0], 0.);
+        assert_eq!(linked.args.values(), Ok(&[0.][..]));
     }
 
     #[test]

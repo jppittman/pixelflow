@@ -1489,7 +1489,7 @@ mod tests {
             });
             let u = a.declare_uniform(UniformDecl {
                 id: UniformIdentity::mint(),
-                default,
+                default: Some(default),
             });
             let x = a.push_var(0);
             let y = a.push_var(1);
@@ -1525,12 +1525,12 @@ mod tests {
             let want_u: Vec<_> = input
                 .uniforms()
                 .iter()
-                .map(|d| (d.id, d.default.to_bits()))
+                .map(|d| (d.id, d.default.map(f32::to_bits)))
                 .collect();
             let got_u: Vec<_> = out
                 .uniforms()
                 .iter()
-                .map(|d| (d.id, d.default.to_bits()))
+                .map(|d| (d.id, d.default.map(f32::to_bits)))
                 .collect();
             assert_eq!(
                 got_u, want_u,

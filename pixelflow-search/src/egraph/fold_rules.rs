@@ -970,7 +970,7 @@ mod tests {
     fn a_uniform(eg: &mut EGraph) -> EClassId {
         eg.add(ENode::Uniform(UniformDecl {
             id: UniformIdentity::mint(),
-            default: 6.0,
+            default: Some(6.0),
         }))
     }
 

@@ -36,7 +36,7 @@ or platform code.
 ## Contract
 `src/lib.rs` re-exports `Lattice`, `DiscreteManifold`, `IndexRange`,
 `BilinearSampler`, `Manifold`, `UniformBlock`, `PlaneRegion`, `DiscreteParam`,
-`DiscreteArgument`, `ArityMismatch`, `UnknownUniform`, `CellGridProgram` and
+`DiscreteArgument`, `ArityMismatch`, `WrongArguments`, `OpenArguments`, `UnknownUniform`, `CellGridProgram` and
 its `CellGrid*` companions, `FastMathGuard`, and `Kernel`, `Uniform`, `Bits`,
 `Monoid` from `pixelflow-ir`. The module is `lattice`; `__macro` is doc-hidden
 plumbing so a `kernel!` expansion resolves from the two-crate surface. A new

@@ -26,7 +26,9 @@ pub trait SceneLattice {
     }
 
     /// Permit local bilinear reconstruction when pricing repeated frames.
-    /// Parameters name all changing inputs. Other uniforms retain their defaults.
+    /// Parameters name all changing inputs. Other uniforms retain their
+    /// defaults; one with none ([`Uniform::open`](pixelflow_core::Uniform::open))
+    /// is an error here, before any frame.
     fn compile_scene_with<const N: usize>(
         &self,
         color: &Rgba,

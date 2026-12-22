@@ -282,16 +282,20 @@ count becomes a per-call value (B2). The tile extent stays structural and in the
   `&Args`, and "every argument supplied" is a type rather than a runtime
   assert. It replaces `Uniform` handles, `UniformBlock::set`'s linear search
   (`manifold.rs:113-125`), and the refusal at `packed.rs:185-196`.
-  - **Which program is not yet a type (F, B3's first half).** `write_into`
-    streams the values by position into any `UniformBlock`
-    (`set_declared`) and checks the arity (`ArityMismatch`); it panics on a
-    count parameter past 2²⁴. One
-    entry's `Args` written into a block of another program that declares as
-    many scalars binds without a word and draws plausible wrong pixels, a
-    confusion the identity-keyed `set` could not make. The follow-up ties a
-    block to the entry it was compiled from: a block typed by the entry
-    (`UniformBlock<A>`, made by compiling that entry's kernel), or a
-    per-entry token the kernel carries and `write_into` checks.
+  - **An argument knows which parameter it is (2026-12-21).** Each
+    declaration an entry makes is an instance of one of that entry's
+    parameters (`UniformIdentity::of`), and a composition keeps identities, so
+    it keeps that. `write_into` checks every argument the program declares
+    against the entry's own list before it writes one
+    (`UniformBlock::set_parameters`), and refuses another program's, by the
+    count or by the first parameter that is not its own (`WrongArguments`). It panics on a count parameter past 2²⁴. Before this
+    only the arity was checked, and another entry's program of the same arity
+    bound without a word. It is a check at the write, not yet a type.
+  - **An argument may have no value (2026-12-21).** `Uniform::open` declares
+    one that must be bound. A program that reads it refuses to run, and
+    `compile_scene` refuses a scene that does not list it, both by name
+    (`OpenArguments`). An entry's parameters are never open: the call
+    supplied them.
   - **A composed program has no entry of its own.** Binding the font, made
     from many entries' instances, is O3.
 
@@ -1190,7 +1194,7 @@ and the builder never becomes the font's surface.
     `fonts/loop_blinn/program/tests.rs` and the order built into
     `GlyphRows`, C1).
   - An entry's `Args` streams its values by position (`set_declared`), and
-    the only check is the count (§1.4, "Which program is not yet a type").
+    the only check was the count (since 2026-12-21, the parameters: §1.4).
   - A composed program's slots are the flattening of every instance's.
     Uniform-slot-identity §3 calls the link step that flattening.
   - `Uniform` handles, which bind by identity, leave the public surface

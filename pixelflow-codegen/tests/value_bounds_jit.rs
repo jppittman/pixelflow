@@ -130,7 +130,11 @@ fn call(code: &emit::CompiledKernel, block: &[f32], shape: LatticeShape) -> Vec<
 fn run_raw(kernel: &Kernel, shape: LatticeShape) -> (Vec<f32>, EmitTraffic) {
     let mut arena = ExprArena::new();
     let root = arena.splice_term(kernel.term());
-    let block: Vec<f32> = arena.uniforms().iter().map(|d| d.default).collect();
+    let block: Vec<f32> = arena
+        .uniforms()
+        .iter()
+        .map(|d| d.default.expect("a value"))
+        .collect();
     run_arena(&arena, root, shape, &block)
 }
 
@@ -138,7 +142,11 @@ fn run_raw(kernel: &Kernel, shape: LatticeShape) -> (Vec<f32>, EmitTraffic) {
 /// at their defaults in the link's order.
 fn run_linked(kernel: &Kernel, shape: LatticeShape) -> Vec<f32> {
     let linked = jit_cache::compile(kernel, shape).expect("the kernel compiles");
-    let block: Vec<f32> = linked.uniforms.iter().map(|d| d.default).collect();
+    let block: Vec<f32> = linked
+        .uniforms
+        .iter()
+        .map(|d| d.default.expect("a value"))
+        .collect();
     call(&linked.kernel, &block, shape)
 }
 
@@ -1114,7 +1122,11 @@ fn every_count_is_one_program() {
             Arc::ptr_eq(&first.kernel, &each.kernel),
             "n = {n} compiled to a program of its own"
         );
-        let block: Vec<f32> = each.uniforms.iter().map(|d| d.default).collect();
+        let block: Vec<f32> = each
+            .uniforms
+            .iter()
+            .map(|d| d.default.expect("a value"))
+            .collect();
         let code = Arc::clone(&each.kernel);
         let plane = within(move || call(&code, &block, SHAPE));
         let planes = [("shared code", plane)];

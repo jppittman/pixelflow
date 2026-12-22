@@ -40,6 +40,8 @@ for center in [10.0, 24.0, 48.0] {
 - `UniformBlock` is tied to its compiled program; passing a foreign block panics.
 - Recompile only when the lattice **extent** changes (extent is part of the
   compile key; uniform values are never in the key).
+- For a host uniform with no sensible default, mint `Uniform::open(&PARAMETER)`
+  with a `static` naming it: a program refuses to run until it is bound.
 - For ad-hoc host uniforms outside an `Args` entry, mint `let u = Uniform::new(default);`,
   embed `u.kernel()`, and update with `block.set(u, val)?`.
 
