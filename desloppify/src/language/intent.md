@@ -1,59 +1,47 @@
 # desloppify/src/language
 
-**Is.** The table from a source language to the tree-sitter grammar and the
-queries that cut its files into units (desloppify/README.md, "How a review
-runs", step 1 and "Rules"). It finds code and judges nothing: a query
-returns the text a rule will be asked about, never whether that text is
-right. desloppify is not a pixelflow crate: this cites its README, not DENOTATION.
+**Is.** The [reviewer's](../../intent.md) private mapping between a source
+language, its tree-sitter grammar and the syntactic units a rule can request.
 
 ## Owns
-- Which files are reviewable at all: `Language::of` decides by file
-  extension, and a path it answers `None` for is skipped by the planner.
-- The grammar for each language (`Language::grammar`).
-- What each unit kind means in each language (`Language::query` for
-  `Part::Functions`, `Part::FunctionSignatures` and `Part::Types`), where a
-  function body is (`Language::bodies`, what an outline elides), and what a
-  test module is (`Language::is_test_module`, whose contents are never shown).
+- [Language](mod.rs) recognizes the `rs` extension as Rust. The planner
+  skips paths for which `Language::of` returns `None`.
+- `query` selects whole function items, function signatures including
+  bodyless declarations, or individual structs, enums, unions, traits
+  and type aliases. A captured `@target` identifies the item. An optional
+  `@cut` gives the start of a body to omit from a signature.
+- `bodies` identifies function bodies for outlines. `is_test_module`
+  inspects a Rust module's immediately preceding attributes to identify
+  its test-only contents.
 
 ## Never
-- No outcome, verdict, rule, model or System One appears here: the module
-  imports only `crate::rule::Part`, and a query's result is text and a line.
-- No file is read here. `Language::of` looks at a path's extension and
-  nothing else; the caller reads and parses (`snippet/capture.rs`).
-- No query names an identifier, a path or a crate, only a syntactic shape.
-- A query's captures are `@target` and, where a part is cut short, `@cut`
-  (`TARGET_CAPTURE`, `CUT_CAPTURE` in `rule/mod.rs`). Nothing else is read.
-- No language is added by a mode flag on an existing one: a new language is a
-  new `Language` variant and an arm in each method, which the compiler
-  refuses to leave out.
+- No file reads, parsing loop, source numbering or prompt construction.
+  [Snippets](../snippet/intent.md) apply the grammar to supplied text.
+  [Planning](../review/plan.rs) chooses files and groups.
+- No rule-specific paths, application identifiers or verdicts in a query.
+  [Rules](../rule/intent.md) decide which unit to show. A match simply
+  locates that unit.
 
 ## Contract
-`mod.rs` is the whole module: the enum `Language` (`Rust`), `Language::ALL`,
-and `of`, `grammar`, `query`, `bodies`, `is_test_module`. The module is
-crate-private (`mod language;` in `lib.rs`). Callers: `rule/file.rs`
-(compiles every language's query for a rule's unit when the rule loads),
-`snippet/` (cuts a file), `review/plan.rs` and `review/module.rs` (pick the
-language of a file).
+[mod.rs](mod.rs) is the implementation. `ALL` enumerates variants for
+[query compilation](../rule/file.rs). `of`, `grammar`, `query`, `bodies`
+and `is_test_module` are internal through [crate visibility](../lib.rs).
+[Module lookup](../review/module.rs) uses the same language selection
+when requesting a root outline.
 
 ## Enforced by
-- `match` over a closed enum with no wildcard arm: a language missing a
-  query for a `Part`, or a body query, does not compile.
-- A malformed query fails when the rules load, before any call:
-  `rule/file.rs` compiles each one and requires `@target`
-  (`desloppify/tests/shipped_rules.rs`, `every_shipped_rule_loads`).
-- The shapes the queries cut, through the production API, in
-  `desloppify/tests/shipped_rules.rs`: signatures shown without bodies, types
-  each alone, functions whole, functions inside a `#[cfg(test)]` module never
-  shown, an outline keeping every line but function bodies.
+Exhaustive matches require grammar and query decisions for each variant.
+Loading a rule compiles part queries and requires `@target`. [Shipped
+rule tests](../../tests/shipped_rules.rs) inspect the actual unit text
+for functions, signatures, types, outlines and test-module exclusion.
 
 ## Behind
-- `is_test_module` matches the text `cfg(test)` in the module's attributes
-  with spaces removed, so `#[cfg(all(test, ...))]` is not recognised as a
-  test module and its functions are reviewed (2026-10-15; no plan or
-  Linear issue names it, and no test covers it).
+December 2026. Test detection strips spaces and looks for the literal
+`cfg(test)`. It does not evaluate combined predicates such as
+`cfg(all(test, feature = "x"))`. A new language also needs a manual
+entry in `ALL` for its queries to be compiled.
 
 ## Decided in
-`desloppify/README.md`, "Rules" ("Units are per-language tree-sitter queries
-in `Language::query` ... tree-sitter only finds units; it judges nothing")
-and "Layout" (every module's `mod.rs` is its contract). No plan in
-`docs/plans/` names this module.
+[Review stages](../../README.md#how-a-review-runs) ·
+[Module layout](../../README.md#layout) ·
+[Module index](../../../docs/MODULES.md)

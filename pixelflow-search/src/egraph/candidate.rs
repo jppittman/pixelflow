@@ -1,12 +1,10 @@
 //! Candidate-local features for the saturation Guide
 //! (`docs/archive/plans/2026-08-31-guide-design-revision.md` §4, Phase 3 task 1).
 //!
-//! The strict extracted-path label itself lives in
-//! [`super::labeler::EpisodeLabels::compute_strict`] (alongside the loose
-//! `compute` and tightened `compute_tight` variants — see that module's doc
-//! for the full bound spectrum); this module holds only the other half of
-//! the label-minting record: the candidate-local *feature* a Guide would
-//! train and score on.
+//! With `provenance-journal` enabled, `EpisodeLabels::compute_strict`
+//! in `egraph::labeler` computes the strict extracted-path label.
+//! This module supplies the candidate features used for both training
+//! and scoring. See [`CandidateFeatures::observe`] for their definition.
 //!
 //! # The feature IS the dedup key (design doc §4)
 //!
@@ -36,7 +34,7 @@
 //! added to the match's canonical class *after* this application fired (the
 //! class only grows — nodes are never removed, only merged in). This is the
 //! same "any tagged node in a visited class" over-approximation
-//! [`super::provenance::derivation_ancestors`] already makes for a different
+//! `derivation_ancestors` in [`super::provenance`] already makes for a different
 //! purpose, for the same reason: recovering the exact node set present at
 //! firing time would need a second, content-diffing instrumentation layer
 //! this stage does not build. A consequence: two firings of the same rule
@@ -50,7 +48,7 @@
 //! [`CandidateFeatures::budget_fraction`] is NOT subject to that
 //! approximation: it is a pure function of [`Firing::application_ordinal`]
 //! and [`Firing::registered_budget`], both supplied by the caller from
-//! [`super::provenance::ApplicationId`]/[`super::provenance::ApplicationRecord`]
+//! [`super::provenance::ApplicationId`] and its `ApplicationRecord`
 //! — exact regardless of when `observe` is called. Per the design's binding
 //! budget-only framing (`docs/compiler/2026-07-07-guided-saturation-redesign.md`
 //! §0): denominated in rule-application ordinal only, never an
@@ -158,7 +156,7 @@ pub struct CandidateKey {
 /// [`CandidateFeatures::observe`]) so `registered_budget`, constant across
 /// one episode's whole application log, has an obvious home next to the
 /// per-application fields a caller reads out of
-/// [`super::provenance::Provenance::applications`].
+/// the `applications` log in [`super::provenance::Provenance`].
 #[derive(Clone, Copy, Debug)]
 pub struct Firing {
     /// Which rewrite rule fired, by stable identity

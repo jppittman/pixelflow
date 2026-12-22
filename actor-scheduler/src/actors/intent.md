@@ -1,59 +1,46 @@
 # actor-scheduler/src/actors
 
-**Is.** Ready-made actors for the runtime outside the language, the part of an
-application that waits on the world; DENOTATION has no section for it (§11 lists
-`Write`/`Seq` as "not a concept" of the terms, and effects run in this crate).
-Today one: `Timer`, a thread that waits, fires a callback and waits again, so an
-actor that cannot wait on time is sent a message.
+**Is.** Reusable application-independent actors for the [scheduler](../../intent.md),
+currently a clock that lets an actor receive a tick without waiting in a handler.
 
 ## Owns
-- The one place in the crate that waits on a clock. A scheduler blocks on its
-  doorbell and an actor may not block, so time enters as a message a `Timer`
-  sends, never as a timeout inside a handler.
-- A timer's lifetime: it ends at `Timer::stop`, at `ControlFlow::Break` from the
-  callback, or at drop, whichever is first. Only `stop` is synchronous: it joins
-  the thread, so no fire follows its return.
-- The schedule (`Schedule::Every`, `Schedule::After`). `Every` waits between
-  fires, not between fire starts, so a slow callback delays the next fire.
+- [Timer](timer.rs) starts one named OS thread. `Schedule::After` fires
+  once. `Every` starts each wait after the callback returns, so callbacks
+  cannot overlap and a slow callback delays the next tick.
+- A command channel interrupts `recv_timeout`. An interval change starts
+  a new wait. A stop command, disconnection or `ControlFlow::Break` ends
+  the loop. A command after thread exit has no remaining work to affect.
+- `stop(self)` joins the thread, including after a one-shot or callback
+  break. Dropping the handle disconnects without joining, so a callback
+  already in flight can still touch its captures.
 
 ## Never
-- No domain concept, and no crate type: `timer.rs` imports `std` only. It names
-  no `ActorHandle`, `Message`, lane or application type; the callback owns the send.
-- No re-entrant callback: one thread runs `on_fire`, and the next wait begins
-  after it returns.
-- No send of its own, so no lane choice and no send result to discard; what the
-  callback sends, and on which lane, is its caller's.
-- No error from `set_interval` or `stop` for a timer that already exited; both
-  are moot then and handled once in `Timer::command`. `stop` panics only if the
-  callback panicked; `spawn` panics only if the OS refuses a thread.
+- Keep message types, lane selection and send error handling in the caller.
+  The timer only depends on `std`. [Display](../../../pixelflow-runtime/src/display/intent.md)
+  owns native refresh observations and pacing.
+- No handler sleeps to implement a tick. Stop and join the timer before
+  tearing down resources that the callback uses.
 
 ## Contract
-`mod.rs` declares `pub mod timer` and re-exports `Schedule` (`Every(Duration)`,
-`After(Duration)`) and `Timer` (`spawn(name, schedule, on_fire)`, `set_interval`,
-effective on the next wait, and `stop(self)`). PixelFlow display pacing
-uses native refresh observations in the
-[platform actor](../../../pixelflow-runtime/src/display/platform.rs).
+[Module exports](mod.rs) are `Schedule` and `Timer`. Bind the `#[must_use]`
+handle returned by `Timer::spawn(name, schedule, on_fire)`. The callback is
+`FnMut() -> ControlFlow<()>`, `Send` and `'static`. Use `set_interval` to
+reschedule and `stop` to observe a callback panic through the join.
+Thread creation failure panics at spawn.
 
 ## Enforced by
-- Types: `Timer::stop` takes `self`, so no `Timer` is used after it; the callback returns
-  `ControlFlow<()>`, so "keep going" is not a `bool` read the wrong way round; `#[must_use]` on
-  `Timer` refuses a handle bound to nothing.
-- The in-file tests in `timer.rs` (`a_one_shot_timer_fires_exactly_once`,
-  `breaking_from_the_callback_stops_a_repeating_timer`,
-  `stop_is_safe_before_the_first_fire`, `dropping_a_timer_stops_its_thread`); none
-  asserts elapsed time. `postsubmit-flake-detection.yaml` runs the suite 5 times.
-- desloppify `actor-lane-choice` (paths include `actor-scheduler/**` and
-  `pixelflow-runtime/**`) judges the sends inside the callbacks.
+[Timer tests](timer.rs) count one-shot and repeating callbacks, break
+explicitly, shorten an hour-long wait and stop before the first fire.
+Exact-count tests join before asserting. The drop test only checks the
+counter directly after drop. [Repeated CI](../../../.github/workflows/postsubmit-flake-detection.yaml)
+helps catch ordering failures.
 
 ## Behind
-- Nothing checks that `actors/` stays `std`-only and free of domain concepts; the
-  `mod.rs` doc and review are the guard (2026-10-15; no plan or Linear issue).
-- A `Timer` is one OS thread per clock. The Draft transducer design puts timers
-  in a reactor on the System lane (§3.3); no reactor exists in
-  `actor-scheduler/src` (2026-10-15; that design is open).
-- The ontology has no entry for `Timer` (2026-10-15; no plan or Linear issue).
+December 2026. The `set_interval` comment says an existing wait finishes
+at its old duration. The command wakes the receive loop immediately.
+The draft's shared reactor remains a proposal. Each timer still has a thread.
 
 ## Decided in
-`docs/runtime/actor-scheduler-mealy-transducer.md` (Draft, §3.3),
-`docs/archive/designs/actor-scheduler-backpressure.md` (Accepted; the lanes a callback
-sends on).
+[Transducer design, waking and reactor](../../../docs/runtime/actor-scheduler-mealy-transducer.md) ·
+[Backpressure for callback sends](../../../docs/archive/designs/actor-scheduler-backpressure.md) ·
+[Module index](../../../docs/MODULES.md)
