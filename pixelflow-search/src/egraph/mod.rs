@@ -92,6 +92,7 @@ pub use graph::{
 };
 #[cfg(feature = "saturation-telemetry")]
 pub use growth::{GrowthTelemetry, RuleGrowth};
+pub(crate) use insert::budget_expansions;
 pub use insert::{Declined, insert, inserted_class_count};
 #[cfg(feature = "provenance-journal")]
 pub use labeler::{EpisodeLabels, EpisodeResult, Label, RuleStats, run_episode};

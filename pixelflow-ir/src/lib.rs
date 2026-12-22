@@ -46,6 +46,8 @@ pub mod library;
 pub mod lit;
 pub use lit::Lit;
 
+#[cfg(feature = "std")]
+pub mod operations;
 pub mod variance;
 
 pub use variance::{LatticeShape, Variance};
@@ -83,6 +85,10 @@ pub struct KernelRef {
 
 #[cfg(not(feature = "std"))]
 impl KernelRef {
+    pub(crate) fn variance(&self) -> Variance {
+        unreachable!("no_std cannot construct a KernelRef")
+    }
+
     /// Unreachable under `no_std`: no `KernelRef` can be constructed without `std`.
     #[must_use]
     pub fn key(&self) -> KernelKey {
