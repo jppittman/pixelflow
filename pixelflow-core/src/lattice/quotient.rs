@@ -1,13 +1,15 @@
 //! Ordered products of finite demands. Each producer is an ordinary field
 //! over a lattice. The plan contains no samples, only immutable edges to
 //! earlier planes. The same stages accept fresh snapshots on every pull.
+pub mod action;
+
 use crate::{
     DiscreteArgument, DiscreteManifold, DiscreteParam, IndexRange, Kernel, Lattice, Manifold,
     Monoid,
 };
 use alloc::{sync::Arc, vec, vec::Vec};
-use pixelflow_search::egraph::quotient::{Cells, Family, Use};
-pub use pixelflow_search::egraph::quotient::{ProductCost, Rates};
+use pixelflow_search::egraph::quotient::{Cells, Family};
+pub use pixelflow_search::egraph::quotient::{ProductCost, Rates, Use};
 
 use core::convert::Infallible;
 
@@ -20,7 +22,6 @@ enum Source {
 /// A single tabulation and the output identities it reads. Only the
 /// prepared program changes when the target changes.
 pub(crate) struct Stage {
-    pub width: usize,
     inputs: Vec<Source>,
     pub output: DiscreteParam,
 }
@@ -80,17 +81,20 @@ pub struct Stages<P> {
 pub type Quotient = Stages<Manifold>;
 
 impl Stages<Kernel> {
-    pub(crate) fn select(
-        k: &Kernel,
-        width: usize,
-        select: impl FnOnce(&Family) -> Vec<u32>,
-    ) -> Option<Self> {
-        let family = Family::derive(k, width)?;
-        let digits = select(&family);
-        if digits.is_empty() {
-            return None;
+    fn new(digits: Vec<u32>) -> Self {
+        Self {
+            layout: Layout(vec![]),
+            programs: vec![],
+            digits,
         }
-        Some(Plan::new(family, width, digits).result)
+    }
+
+    fn push(&mut self, program: Kernel, extent: [u32; 2], inputs: Vec<Source>) -> (Kernel, Source) {
+        let output = DiscreteParam::new(extent);
+        let index = self.programs.len();
+        self.programs.push(program);
+        self.layout.0.push(Stage { inputs, output });
+        (output.nearest(), Source::Plane(index))
     }
 
     pub(crate) fn lower<T, E>(
@@ -101,7 +105,7 @@ impl Stages<Kernel> {
             .programs
             .iter()
             .zip(&self.layout.0)
-            .map(|(k, stage)| compile(k, [stage.width as u32, 1]))
+            .map(|(k, stage)| compile(k, stage.output.extent()))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Stages {
             programs,
@@ -124,20 +128,74 @@ pub trait ProductBackend {
     fn stage(&self, kernel: &Kernel, extent: [u32; 2]) -> Result<Self::Program, Self::Error>;
 }
 
+/// Finish a closed product using the backend's ordinary table and error types.
+pub(crate) trait BakeProduct: ProductBackend + crate::LatticeBackend {
+    fn bake_product(plan: Result<Stages<Self::Program>, Self::Error>) -> Self::Baked;
+}
+
+/// A finite field with a direct definition and optional equivalent
+/// products. Selection is over shapes and expressions only.
+pub trait ProductField {
+    /// The complete, unfactored expression.
+    fn direct(&self, extent: [u32; 2]) -> Kernel;
+    /// Choose a schedule without compiling or evaluating either candidate.
+    fn schedule(&self, extent: [u32; 2], pricing: Pricing<'_>) -> Schedule;
+}
+
+/// Keep the selected definition, including when direct evaluation wins.
+pub enum Schedule {
+    /// One complete field on the original domain.
+    Direct(Kernel),
+    /// A product over a chain of smaller reductions.
+    Product(Stages<Kernel>),
+}
+
+/// Every field sees the same choice of device or caller prices.
+#[derive(Clone, Copy)]
+pub enum Pricing<'a> {
+    /// Execution rates for a first pull or a prepared program.
+    Target(Use, Rates),
+    /// Compare candidate traversals at alternate rates.
+    Custom(&'a dyn ProductCost),
+}
+
+impl ProductField for Kernel {
+    fn direct(&self, _: [u32; 2]) -> Kernel {
+        self.clone()
+    }
+    fn schedule(&self, [width, height]: [u32; 2], pricing: Pricing<'_>) -> Schedule {
+        let width = width as usize;
+        let Some(family) = (height == 1).then(|| Family::derive(self, width)).flatten() else {
+            return Schedule::Direct(self.clone());
+        };
+        let digits = match pricing {
+            Pricing::Target(usage, rates) => family.at_rates(usage, rates),
+            Pricing::Custom(cost) => family.choose(cost),
+        };
+        if digits.is_empty() {
+            return Schedule::Direct(self.clone());
+        }
+        Schedule::Product(Plan::new(family, width, digits).result)
+    }
+}
+
 impl<B: ProductBackend> Lattice<B> {
     /// Prepare a reusable product. Ok(None) means there is no applicable
     /// product. A device failure always propagates to the caller.
-    pub fn prepare_product(&self, k: &Kernel) -> Result<Option<Stages<B::Program>>, B::Error> {
-        self.product(k, |f| f.at_rates(Use::Prepared, B::RATES))
+    pub fn prepare_product(
+        &self,
+        k: &impl ProductField,
+    ) -> Result<Option<Stages<B::Program>>, B::Error> {
+        self.product(k, Pricing::Target(Use::Prepared, B::RATES))
     }
 
     /// Compare all legal products under caller-supplied target costs.
     pub fn price_product(
         &self,
-        k: &Kernel,
+        k: &impl ProductField,
         cost: &impl ProductCost,
     ) -> Result<Option<Stages<B::Program>>, B::Error> {
-        self.product(k, |f| f.choose(cost))
+        self.product(k, Pricing::Custom(cost))
     }
 
     pub(crate) fn once(&self, k: &Kernel) -> Result<Option<Stages<B::Program>>, B::Error> {
@@ -146,21 +204,36 @@ impl<B: ProductBackend> Lattice<B> {
         if self.extent[0] < 8192 {
             return Ok(None);
         }
-        self.product(k, |f| f.at_rates(Use::Once, B::RATES))
+        self.product(k, Pricing::Target(Use::Once, B::RATES))
     }
 
     fn product(
         &self,
-        k: &Kernel,
-        choose: impl FnOnce(&Family) -> Vec<u32>,
+        k: &impl ProductField,
+        pricing: Pricing<'_>,
     ) -> Result<Option<Stages<B::Program>>, B::Error> {
-        let [width, height] = self.extent;
-        if height != 1 {
-            return Ok(None);
+        match k.schedule(self.extent, pricing) {
+            Schedule::Direct(_) => Ok(None),
+            Schedule::Product(plan) => plan
+                .lower(|k, shape| self.backend.stage(k, shape))
+                .map(Some),
         }
-        Stages::select(k, width as usize, choose)
-            .map(|plan| plan.lower(|k, shape| self.backend.stage(k, shape)))
-            .transpose()
+    }
+
+    pub(crate) fn prepared(
+        &self,
+        field: &impl ProductField,
+        usage: Use,
+    ) -> Result<Stages<B::Program>, B::Error> {
+        let plan = match field.schedule(self.extent, Pricing::Target(usage, B::RATES)) {
+            Schedule::Product(plan) => plan,
+            Schedule::Direct(kernel) => {
+                let mut plan = Stages::new(vec![]);
+                plan.push(kernel, self.extent, vec![Source::Arguments]);
+                plan
+            }
+        };
+        plan.lower(|k, shape| self.backend.stage(k, shape))
     }
 }
 
@@ -178,7 +251,14 @@ impl<P> Stages<P> {
     /// Total tabulated points including all intermediate planes.
     #[must_use]
     pub fn points(&self) -> usize {
-        self.layout.0.iter().map(|s| s.width).sum()
+        self.layout
+            .0
+            .iter()
+            .try_fold(0usize, |n, stage| {
+                let [w, h] = stage.output.extent();
+                n.checked_add((w as usize).checked_mul(h as usize)?)
+            })
+            .expect("product size exceeds host address space")
     }
 }
 
@@ -206,9 +286,9 @@ impl Quotient {
             |program, stage, slots: &[DiscreteArgument]| {
                 let linked = stage.bindings(slots, args, Clone::clone);
                 let bound = program.with_inputs(&linked);
-                let mut out = vec![0.; stage.width];
-                Lattice::from_buffer(IndexRange::new(0, 0, stage.width, 1), &mut out)
-                    .collapse(&bound);
+                let [w, h] = stage.output.extent().map(|n| n as usize);
+                let mut out = vec![0.; w.checked_mul(h).expect("product output overflow")];
+                Lattice::from_buffer(IndexRange::new(0, 0, w, h), &mut out).collapse(&bound);
                 Ok::<_, Infallible>(stage.output.snapshot(Arc::new(out)))
             },
         );
@@ -263,11 +343,7 @@ impl Plan {
                 .select(family.values, unit)
         };
         let mut plan = Self {
-            result: Stages {
-                layout: Layout(vec![]),
-                programs: vec![],
-                digits: vec![],
-            },
+            result: Stages::new(vec![]),
             op: family.op,
             extension,
         };
@@ -285,18 +361,11 @@ impl Plan {
         plan
     }
     fn push(&mut self, program: Kernel, width: usize, inputs: Vec<Source>) -> Field {
-        let output = DiscreteParam::new([width as u32, 1]);
-        let i = self.result.programs.len();
-        self.result.programs.push(program);
-        self.result.layout.0.push(Stage {
-            width,
-            inputs,
-            output,
-        });
+        let (read, source) = self.result.push(program, [width as u32, 1], inputs);
         Field {
-            read: output.nearest(),
+            read,
             width,
-            source: Source::Plane(i),
+            source,
         }
     }
 

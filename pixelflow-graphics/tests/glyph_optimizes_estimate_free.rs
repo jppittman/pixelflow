@@ -54,7 +54,7 @@ fn estimates_and_derivatives(arena: &ExprArena, root: ExprId) -> usize {
         .descendants()
         .filter(|n| {
             matches!(
-                (**n, n.child_count()),
+                (n.get(), n.child_count()),
                 (ExprData::Op(OpKind::Recip | OpKind::Rsqrt), 1) | (ExprData::Op(OpKind::Dwrt), 2)
             )
         })

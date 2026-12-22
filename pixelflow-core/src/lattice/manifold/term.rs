@@ -21,13 +21,13 @@ pub(super) fn write(out: &mut Vec<u8>, a: &ExprArena, root: ExprId) {
     let mut position = a.dag().side_table(0usize);
     for (index, node) in a.dag().iter().enumerate() {
         position[node] = index;
-        match *node {
-            Var(x) => out.extend([0, x]),
+        match node.get() {
+            Var(x) => out.extend([0, *x]),
             Const(Lit::Real(x)) => {
                 out.push(1);
                 out.extend(x.to_le_bytes());
             }
-            Const(Lit::Mask(x)) => out.extend([2, u8::from(x)]),
+            Const(Lit::Mask(x)) => out.extend([2, u8::from(*x)]),
             Buffer(x) => {
                 out.push(3);
                 word(out, x.0 as usize);

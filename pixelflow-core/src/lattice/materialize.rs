@@ -91,7 +91,7 @@ impl From<Automatic> for Sampling {
 fn continuous(a: &ExprArena, r: ExprId) -> bool {
     let mut values = a.dag().side_table(false);
     for n in a.dag().iter() {
-        let value = match (*n, &*n.kids()) {
+        let value = match (n.get(), &*n.kids()) {
             (ExprData::Op(OpKind::If), &[_, l, r]) => values[l] && values[r],
             (ExprData::Const(pixelflow_ir::Lit::Mask(_)), _) => false,
             (ExprData::Reduce(header), _) => !header.fold().combine_op().is_bitwise_domain(),
@@ -159,6 +159,14 @@ impl Decisions {
     pub fn prepare(&self) -> super::manifold::PlaneCache {
         super::manifold::PlaneCache::new(&self.recipes)
     }
+
+    /// The arguments the selected planes read when they bake, which the
+    /// residual field need not.
+    pub fn uniforms(&self) -> impl Iterator<Item = &pixelflow_ir::arena::UniformDecl> {
+        self.recipes
+            .iter()
+            .flat_map(|(_, body, _)| &body.link_signature().expanded.uniforms)
+    }
 }
 
 impl<'a> Plan<'a> {
@@ -178,7 +186,6 @@ impl<'a> Plan<'a> {
     ) -> Result<(Kernel, Decisions), pixelflow_search::runtime::OptimizationError> {
         use super::manifold::DiscreteParam;
         use alloc::collections::BTreeMap;
-        use pixelflow_ir::KernelStore;
         use pixelflow_search::runtime::tiles::{Bake, repeated};
         assert!(!extent.contains(&0), "empty drawable");
         if varying.is_empty() || !field.root().names_a_kernel() {
@@ -188,11 +195,33 @@ impl<'a> Plan<'a> {
             .root()
             .descendants()
             .any(|n| matches!(*n, ExprData::Apply(_)) && n.free_index().is_some())
-            || field
-                .linked()
-                .root()
-                .descendants()
-                .any(|n| matches!(*n, ExprData::Op(OpKind::Dwrt | OpKind::RawGather)))
+        {
+            return Ok((field.clone(), Decisions::default()));
+        }
+        // Lower open `Dwrt` nodes (outside `Apply` boundaries) before planning
+        // caches so sibling symbolic derivatives (`DX`/`DY`, `aa`, `curl`) do
+        // not disable `include_svg!` / `Kernel::by_ref` caching for the scene.
+        let lowered_owner;
+        let field = if field
+            .root()
+            .descendants()
+            .any(|n| matches!(*n, ExprData::Op(OpKind::Dwrt)))
+        {
+            let mut arena = ExprArena::new();
+            let r = arena.splice_term(field.term());
+            let Ok(new_root) = pixelflow_ir::passes::lower_dwrt(&mut arena, r) else {
+                return Ok((field.clone(), Decisions::default()));
+            };
+            lowered_owner = carry(Kernel::from_parts(arena, new_root), field);
+            &lowered_owner
+        } else {
+            field
+        };
+        if field
+            .linked()
+            .root()
+            .descendants()
+            .any(|n| matches!(*n, ExprData::Op(OpKind::Dwrt | OpKind::RawGather)))
         {
             return Ok((field.clone(), Decisions::default()));
         }
@@ -208,10 +237,9 @@ impl<'a> Plan<'a> {
             Sampling::Fixed(_) => BTreeMap::new(),
         };
         let mut planes = BTreeMap::new();
-        let chosen = repeated(field.term(), extent, |key, a, args| {
-            let local = KernelStore::resolve(key)
-                .expect("unresolved application")
-                .linked();
+        let chosen = repeated(field.term(), extent, |callee, a, args| {
+            let key = callee.key();
+            let local = callee.kernel().linked();
             if varying.iter().any(|u| local.uniforms().contains(&u.decl()))
                 || local
                     .buffers()
@@ -286,12 +314,7 @@ impl<'a> Plan<'a> {
             };
             let (param, _, _) = planes
                 .entry((key, grid, span.map(f32::to_bits)))
-                .or_insert_with(|| {
-                    let body = local
-                        .at(scaled(0, 1. / scale(0)), scaled(1, 1. / scale(1)))
-                        .linked();
-                    (DiscreteParam::new(grid), body, grid)
-                });
+                .or_insert_with(|| (DiscreteParam::new(grid), producer(&local, grid, span), grid));
             let half = Kernel::constant(0.5);
             let [x, y] = v.project_coordinates(
                 [
@@ -514,13 +537,18 @@ impl Plan<'_> {
             if slots.next().is_some() {
                 continue;
             }
+            // The value it rests at is the one worth a program of its own.
+            // An argument declared with none has told us of no such value.
+            let Some(resting) = param.default_value() else {
+                continue;
+            };
             let mut arena = ExprArena::new();
             for &decl in self.arena.uniforms() {
                 if decl.id != key {
                     arena.declare_uniform(decl);
                 }
             }
-            let value = arena.push_const(param.default_value());
+            let value = arena.push_const(resting);
             let replacements: Vec<_> = body
                 .dag()
                 .iter()
@@ -541,7 +569,7 @@ impl Plan<'_> {
             best = residual;
             let guard = BindingGuard {
                 slot: position,
-                sample: param.default_value().to_bits(),
+                sample: resting.to_bits(),
             };
             winner = Some((guard, specialized));
         }
@@ -640,6 +668,31 @@ impl Plan<'_> {
             }
         }
     }
+}
+
+/// The kernel that fills a plane of `grid` samples spanning `span` units of
+/// `callee`'s own coordinates: the callee read at sample `(i, j)` of the
+/// plane, which is `callee` itself when the plane's density is one sample per
+/// unit.
+///
+/// One statement of the producer, read by the planner and by whatever
+/// compiles a producer ahead of time, so linked code and the code the cache
+/// asks for are the code of one kernel. Compiled at
+/// [`producer_shapes`](super::manifold::producer_shapes)`(grid)`.
+#[must_use]
+pub fn producer(callee: &Kernel, grid: [u32; 2], span: [f32; 2]) -> Kernel {
+    let axis = |i: usize| {
+        let c = [Kernel::x(), Kernel::y()][i].clone();
+        // The reciprocal of the plane's density, spelled as the planner
+        // always has, so the constant is the same bits it compiled before.
+        let factor = 1. / (grid[i] as f32 / span[i]);
+        if factor == 1. {
+            c
+        } else {
+            c.mul(&Kernel::constant(factor))
+        }
+    };
+    callee.linked().at(axis(0), axis(1)).linked()
 }
 
 fn carry(mut result: Kernel, source: &Kernel) -> Kernel {
@@ -844,6 +897,15 @@ mod tests {
         assert_eq!(count(&guarded(&u.mul(&motion.kernel()))), 0);
         assert_eq!(count(&guarded(&u.add(&y))), 0);
         assert_eq!(count(&guarded(&u).add(&motion.kernel()).at(&y, &x)), 1);
+
+        // Sibling symbolic derivatives (`DX`/`DY`) lower before extraction and
+        // must not disable caching of unrelated bounded applications.
+        let with_sibling_dwrt = guarded(&u).add(&x.sin().dx());
+        assert_eq!(count(&with_sibling_dwrt), 1);
+
+        // A derivative wrapping an application cannot replace that application
+        // with a discrete table lookup, so it falls back cleanly.
+        assert_eq!(count(&guarded(&u).dx()), 0);
     }
 
     #[test]
@@ -969,7 +1031,7 @@ mod tests {
     fn baking_keeps_calls_outside_the_static_frontier() {
         let clock = Uniform::new(1.).kernel();
         let moving = Kernel::x().sin().at(&clock, Kernel::y());
-        let ExprData::Apply(key) = *moving.root() else {
+        let ExprData::Apply(key) = moving.root().get() else {
             panic!("expected an application")
         };
         let sky = expensive(Kernel::x().add(&Kernel::y()));
@@ -981,7 +1043,7 @@ mod tests {
             frame
                 .root()
                 .descendants()
-                .any(|n| matches!(*n, ExprData::Apply(k) if k == key))
+                .any(|n| matches!(n.get(), ExprData::Apply(k) if k == key))
         );
     }
 

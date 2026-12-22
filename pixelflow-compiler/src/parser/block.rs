@@ -3,6 +3,7 @@
 
 use super::expr::{Nesting, convert_expr};
 use super::fold::TUPLE_LET;
+use super::with::{convert_with, is_sentinel};
 use crate::ast::{BlockExpr, Expr, LetStmt, Literal, PLAN, Stmt, same_name};
 use syn::{Pat, Type};
 
@@ -59,6 +60,15 @@ pub(super) fn convert_block(block: syn::Block, nesting: Nesting) -> syn::Result<
                      help:       pub fn entry() -> f32 { helper(X) }\n\
                      help:   }",
                 ));
+            }
+
+            syn::Stmt::Macro(mac) if is_sentinel(&mac.mac) => {
+                let converted = convert_with(mac.mac, nesting)?;
+                if is_last && mac.semi_token.is_none() {
+                    final_expr = Some(Box::new(converted));
+                } else {
+                    stmts.push(Stmt::Expr(converted));
+                }
             }
 
             syn::Stmt::Macro(mac) => {
