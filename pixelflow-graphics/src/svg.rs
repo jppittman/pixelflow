@@ -39,19 +39,6 @@ use crate::colors::Rgba;
 use crate::vector::loop_blinn::glyph;
 use crate::vector::{Contour, FillRule, Outline, Segment};
 
-/// How far, in pixels, a quadratic standing in for a piece of a cubic may
-/// stray from it: a fiftieth of a pixel, well under what an 8-bit coverage
-/// can show.
-const CUBIC_TOLERANCE: f32 = 0.02;
-
-/// The most quadratics one cubic becomes. The error falls as the cube of the
-/// count, so this is reached only by a cubic hundreds of pixels long.
-const MAX_QUADS_PER_CUBIC: u32 = 64;
-
-/// The bound on the single-quadratic approximation's error is this times
-/// `|P₃ − 3P₂ + 3P₁ − P₀|` (√3 / 36).
-const CUBIC_ERROR_FACTOR: f32 = 0.048_112_52;
-
 pixelflow_compiler::kernel! {
     /// A gradient's frame: where a pixel lands in it, `(u, v) = M · (x, y, 1)`.
     pub struct GradientFrame { pub a: f32, pub b: f32, pub c: f32, pub d: f32, pub e: f32, pub f: f32 }
@@ -1036,101 +1023,25 @@ fn outline(
     let placed = path
         .transform(to_pixels)
         .ok_or_else(|| unsupported(format!("a non-finite placement of `{id}`")))?;
-    let mut contours = Vec::new();
-    let mut segments: Vec<Segment> = Vec::new();
-    let mut start = [0.0; 2];
-    let mut cursor = [0.0; 2];
-    let mut close =
-        |segments: &mut Vec<Segment>, cursor: [f32; 2], start: [f32; 2]| {
-            if segments.is_empty() {
-                return;
-            }
-            if cursor != start {
-                segments.push(Segment::Line {
-                    from: cursor,
-                    to: start,
-                });
-            }
-            contours.push(Contour::new(std::mem::take(segments)).expect(
-                "every segment starts where the last ended, and the last ends at the start",
-            ));
-        };
+    let mut builder = Outline::builder();
     for segment in placed.segments() {
         match segment {
             PathSegment::MoveTo(p) => {
-                close(&mut segments, cursor, start);
-                start = [p.x, p.y];
-                cursor = start;
+                builder.move_to([p.x, p.y]);
             }
             PathSegment::LineTo(p) => {
-                let to = [p.x, p.y];
-                if to != cursor {
-                    segments.push(Segment::Line { from: cursor, to });
-                    cursor = to;
-                }
+                builder.line_to([p.x, p.y]);
             }
             PathSegment::QuadTo(c, p) => {
-                let to = [p.x, p.y];
-                segments.push(Segment::Quad {
-                    from: cursor,
-                    control: [c.x, c.y],
-                    to,
-                });
-                cursor = to;
+                builder.quad_to([c.x, c.y], [p.x, p.y]);
             }
             PathSegment::CubicTo(c1, c2, p) => {
-                let to = [p.x, p.y];
-                cubic(cursor, [c1.x, c1.y], [c2.x, c2.y], to, &mut segments);
-                cursor = to;
+                builder.cubic_to([c1.x, c1.y], [c2.x, c2.y], [p.x, p.y]);
             }
             PathSegment::Close => {
-                close(&mut segments, cursor, start);
-                cursor = start;
+                builder.close();
             }
         }
     }
-    close(&mut segments, cursor, start);
-    Ok(Outline { contours })
-}
-
-/// The cubic `p0 p1 p2 p3` as quadratics within [`CUBIC_TOLERANCE`]: split
-/// into `n` equal parameter spans, `n` the fewest whose bound
-/// (`CUBIC_ERROR_FACTOR · |third difference| / n³`) is under tolerance, each
-/// span the quadratic through its ends whose control is the classic
-/// `(3(c₁ + c₂) − a − b) / 4`.
-fn cubic(p0: [f32; 2], p1: [f32; 2], p2: [f32; 2], p3: [f32; 2], out: &mut Vec<Segment>) {
-    let third = [0, 1].map(|i| p3[i] - 3.0 * p2[i] + 3.0 * p1[i] - p0[i]);
-    let error = CUBIC_ERROR_FACTOR * third[0].hypot(third[1]);
-    let n = ((error / CUBIC_TOLERANCE).cbrt().ceil() as u32).clamp(1, MAX_QUADS_PER_CUBIC);
-    let at = |t: f32| -> [f32; 2] {
-        let s = 1.0 - t;
-        [0, 1].map(|i| {
-            s * s * s * p0[i]
-                + 3.0 * s * s * t * p1[i]
-                + 3.0 * s * t * t * p2[i]
-                + t * t * t * p3[i]
-        })
-    };
-    let tangent = |t: f32| -> [f32; 2] {
-        let s = 1.0 - t;
-        [0, 1].map(|i| {
-            3.0 * (s * s * (p1[i] - p0[i])
-                + 2.0 * s * t * (p2[i] - p1[i])
-                + t * t * (p3[i] - p2[i]))
-        })
-    };
-    let mut from = p0;
-    for k in 0..n {
-        let (t0, t1) = (k as f32 / n as f32, (k + 1) as f32 / n as f32);
-        let to = if k + 1 == n { p3 } else { at(t1) };
-        // The span's own cubic control points, by its end tangents, give the
-        // quadratic control.
-        let h = (t1 - t0) / 3.0;
-        let (d0, d1) = (tangent(t0), tangent(t1));
-        let c1 = [from[0] + h * d0[0], from[1] + h * d0[1]];
-        let c2 = [to[0] - h * d1[0], to[1] - h * d1[1]];
-        let control = [0, 1].map(|i| (3.0 * (c1[i] + c2[i]) - from[i] - to[i]) / 4.0);
-        out.push(Segment::Quad { from, control, to });
-        from = to;
-    }
+    Ok(builder.build())
 }

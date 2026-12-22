@@ -159,6 +159,14 @@ impl Decisions {
     pub fn prepare(&self) -> super::manifold::PlaneCache {
         super::manifold::PlaneCache::new(&self.recipes)
     }
+
+    /// The arguments the selected planes read when they bake, which the
+    /// residual field need not.
+    pub fn uniforms(&self) -> impl Iterator<Item = &pixelflow_ir::arena::UniformDecl> {
+        self.recipes
+            .iter()
+            .flat_map(|(_, body, _)| &body.link_signature().expanded.uniforms)
+    }
 }
 
 impl<'a> Plan<'a> {
@@ -187,11 +195,33 @@ impl<'a> Plan<'a> {
             .root()
             .descendants()
             .any(|n| matches!(*n, ExprData::Apply(_)) && n.free_index().is_some())
-            || field
-                .linked()
-                .root()
-                .descendants()
-                .any(|n| matches!(*n, ExprData::Op(OpKind::Dwrt | OpKind::RawGather)))
+        {
+            return Ok((field.clone(), Decisions::default()));
+        }
+        // Lower open `Dwrt` nodes (outside `Apply` boundaries) before planning
+        // caches so sibling symbolic derivatives (`DX`/`DY`, `aa`, `curl`) do
+        // not disable `include_svg!` / `Kernel::by_ref` caching for the scene.
+        let lowered_owner;
+        let field = if field
+            .root()
+            .descendants()
+            .any(|n| matches!(*n, ExprData::Op(OpKind::Dwrt)))
+        {
+            let mut arena = ExprArena::new();
+            let r = arena.splice_term(field.term());
+            let Ok(new_root) = pixelflow_ir::passes::lower_dwrt(&mut arena, r) else {
+                return Ok((field.clone(), Decisions::default()));
+            };
+            lowered_owner = carry(Kernel::from_parts(arena, new_root), field);
+            &lowered_owner
+        } else {
+            field
+        };
+        if field
+            .linked()
+            .root()
+            .descendants()
+            .any(|n| matches!(*n, ExprData::Op(OpKind::Dwrt | OpKind::RawGather)))
         {
             return Ok((field.clone(), Decisions::default()));
         }
@@ -507,13 +537,18 @@ impl Plan<'_> {
             if slots.next().is_some() {
                 continue;
             }
+            // The value it rests at is the one worth a program of its own.
+            // An argument declared with none has told us of no such value.
+            let Some(resting) = param.default_value() else {
+                continue;
+            };
             let mut arena = ExprArena::new();
             for &decl in self.arena.uniforms() {
                 if decl.id != key {
                     arena.declare_uniform(decl);
                 }
             }
-            let value = arena.push_const(param.default_value());
+            let value = arena.push_const(resting);
             let replacements: Vec<_> = body
                 .dag()
                 .iter()
@@ -534,7 +569,7 @@ impl Plan<'_> {
             best = residual;
             let guard = BindingGuard {
                 slot: position,
-                sample: param.default_value().to_bits(),
+                sample: resting.to_bits(),
             };
             winner = Some((guard, specialized));
         }
@@ -862,6 +897,15 @@ mod tests {
         assert_eq!(count(&guarded(&u.mul(&motion.kernel()))), 0);
         assert_eq!(count(&guarded(&u.add(&y))), 0);
         assert_eq!(count(&guarded(&u).add(&motion.kernel()).at(&y, &x)), 1);
+
+        // Sibling symbolic derivatives (`DX`/`DY`) lower before extraction and
+        // must not disable caching of unrelated bounded applications.
+        let with_sibling_dwrt = guarded(&u).add(&x.sin().dx());
+        assert_eq!(count(&with_sibling_dwrt), 1);
+
+        // A derivative wrapping an application cannot replace that application
+        // with a discrete table lookup, so it falls back cleanly.
+        assert_eq!(count(&guarded(&u).dx()), 0);
     }
 
     #[test]

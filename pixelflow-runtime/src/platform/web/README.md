@@ -77,14 +77,10 @@ use the same queue. If several arrive before the next pull, the last wins.
 A full queue reports an error. A dropped static sender leaves its last presentation
 in place until it expires or the device closes.
 
-For dynamic windows, call `audio.reserve_windows(count)` before launch and
-send the returned `AppManagement::Audio(command)` through the `EngineHandle`
-returned by `register_transducer`, identical to native desktop applications.
-Send the request from `AudioManagement::create()` the same way and poll its
-reply on a later turn. Present through the granted lease. Send
-`AudioManagement::destroy(lease)` for ordered retirement. A full presentation
-queue stays full until the device drains it, even after a new grant.
-Dropping a lease also retires its contents.
+For audio sinks, send `DisplayMgmt::CreateSink { surface }` (with `width_px` = frames
+per block, `height_px` = channels, `scale` = sample rate) and submit blocks with
+`DisplayData::PresentAudio { sink }`, reusing the same `Surface` shape as display
+windows.
 
 ## Mount the page
 

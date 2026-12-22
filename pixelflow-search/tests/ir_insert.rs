@@ -15,7 +15,7 @@ use pixelflow_search::runtime::optimize_runtime;
 fn uniform(default: f32) -> UniformDecl {
     UniformDecl {
         id: UniformIdentity::mint(),
-        default,
+        default: Some(default),
     }
 }
 

@@ -3,7 +3,7 @@
 
 use crate::ast::{
     BinaryOp, ClosureEntry, Expr, FoldExpr, KernelDef, LetStmt, Literal, LiteralExpr, Reduction,
-    Role, Stmt, UnaryOp,
+    Role, Stmt, UnaryOp, WithCoords,
 };
 use crate::parser::parse;
 use proc_macro2::TokenStream;
@@ -717,6 +717,35 @@ fn a_record_that_is_not_named_fields_is_refused_naming_its_section() {
     }
 }
 
+/// A number type is one `f32`, private, with at most one range that has both
+/// ends.
+#[test]
+fn a_misspelled_number_type_is_refused() {
+    let cases: [(TokenStream, &str); 6] = [
+        (quote! { struct P(u32); }, "a tuple struct"),
+        (quote! { struct P(f32,); }, "a tuple struct"),
+        (quote! { struct P(pub f32); }, "number is private"),
+        (quote! { struct P(f32 in 0.0..1.0); }, "both ends"),
+        (quote! { struct P(f32 in 0.0..); }, "both ends"),
+        (quote! { struct P(f32 in 0.0); }, "both ends"),
+    ];
+    for (input, expected) in cases {
+        let err = refusal(quote! { #input pub fn f() -> f32 { X } });
+        assert!(err.contains(expected), "expected `{expected}`, got: {err}");
+    }
+    let err = refusal(quote! { struct P<>(f32); pub fn f() -> f32 { X } });
+    assert!(err.contains("a tuple struct"), "got: {err}");
+    // A derive writes the private number itself.
+    for attr in [
+        quote!(#[repr(C)]),
+        quote!(#[derive(Default)]),
+        quote!(#[cfg_attr(all(), derive(Default))]),
+    ] {
+        let err = refusal(quote! { #attr struct P(f32); pub fn f() -> f32 { X } });
+        assert!(err.contains("an attribute on a number type"), "got: {err}");
+    }
+}
+
 /// A record's other attributes, and its fields', are kept for its host
 /// twin: rustc reads them there.
 #[test]
@@ -1233,4 +1262,95 @@ fn a_retired_method_is_refused() {
             "got: {err}"
         );
     }
+}
+
+// ───────────────────────────── with scoping ─────────────────────────────
+
+#[test]
+fn with_parses_pair_and_record_forms_in_every_expression_position() {
+    let pair = parse(quote! { |cx: f32| with (X - cx, Y) { X * X + Y * Y } }).expect("pair");
+    let Expr::With(with_expr) = &entry(&pair).body else {
+        panic!("expected Expr::With");
+    };
+    assert!(matches!(with_expr.coords, WithCoords::Pair(_, _)));
+
+    let rec = parse(quote! { |p: Point2| with p { X + Y } }).expect("record");
+    let Expr::With(with_expr) = &entry(&rec).body else {
+        panic!("expected Expr::With");
+    };
+    assert!(matches!(with_expr.coords, WithCoords::Record(_)));
+
+    // Trailing comma in pair, parenthesized struct literal, and every expression position.
+    for input in [
+        quote! { || with (X, Y,) { X } },
+        quote! { || with (Point2 { x: X, y: Y }) { X } },
+        quote! { || with (X, Y) { X } + 1.0 },
+        quote! { || 1.0 + with (X, Y) { X } },
+        quote! { || -with (X, Y) { X } },
+        quote! { || with (X, Y) { X }.clamp(0.0, 1.0) },
+        quote! { || with (X, Y) { Point2 { x: X, y: Y } }.x },
+        quote! { || if with (X, Y) { X < Y } { 1.0 } else { 0.0 } },
+        quote! { || (0..3).map(|i| with (X + i as f32, Y) { X }).sum() },
+        quote! { || with (with (X + 1.0, Y) { X }, Y) { X } },
+        quote! { || { with (X, Y) { X } } },
+        quote! { || { with (X, Y) { X } + 1.0 } },
+        quote! { || { with (X, Y) { X }.clamp(0.0, 1.0) } },
+        quote! { || { with (X, Y) { X }; Y } },
+        quote! { || { let a = with (X, Y) { X }; a } },
+        quote! { || { let (a, b) = (with (X, Y) { X }, with (Y, X) { Y }); a + b } },
+        quote! {
+            /// A doc comment with the word with in it.
+            pub struct Point2 { pub x: f32, pub y: f32 }
+            pub fn f(p: Point2) -> f32 { with p { X + Y } }
+        },
+    ] {
+        parse(input.clone()).unwrap_or_else(|e| panic!("expected parse for `{input}`: {e}"));
+    }
+}
+
+#[test]
+fn malformed_with_is_refused_with_a_spanned_error() {
+    for (input, expected) in [
+        (quote! { || with (X, Y) }, "expected a `{ ... }` block"),
+        (quote! { || with p }, "expected a `{ ... }` block"),
+        (quote! { || with { X } }, "expected a `{ ... }` block"),
+        (quote! { || with () { X } }, "empty coordinate tuple"),
+        (quote! { || with (X,) { X } }, "1-element tuple"),
+        (quote! { || with (X, Y, X) { X } }, "3-element tuple"),
+        (quote! { || with }, "expected coordinates"),
+    ] {
+        let err = refusal(input.clone());
+        assert!(err.contains(expected), "`{input}`: got `{err}`");
+    }
+}
+
+#[test]
+fn with_keyword_and_internal_sentinel_are_reserved() {
+    for input in [
+        quote! { || { let with = X; X } },
+        quote! { fn with() -> f32 { X } pub fn f() -> f32 { X } },
+        quote! { pub fn f(with: f32) -> f32 { X } },
+        quote! { struct with { x: f32 } pub fn f() -> f32 { X } },
+        quote! { struct P { with: f32 } pub fn f() -> f32 { X } },
+        quote! { |with: f32| X },
+    ] {
+        let err = refusal(input.clone());
+        assert!(err.contains("reserved keyword"), "`{input}`: got `{err}`");
+    }
+
+    // The internal sentinel cannot be spoofed by user input.
+    for input in [
+        quote! { || __pixelflow_with__!((X, Y), { X }) },
+        quote! { || { let __pixelflow_with__ = X; X } },
+    ] {
+        let err = refusal(input.clone());
+        assert!(
+            err.contains("__pixelflow_with__") && err.contains("reserved"),
+            "`{input}`: got `{err}`"
+        );
+    }
+
+    // Method lookup after `.` still produces the normal unknown-method error.
+    let err = refusal(quote! { || X.with() });
+    assert!(err.contains("unknown method 'with'"), "got: {err}");
 }

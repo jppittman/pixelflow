@@ -1,9 +1,10 @@
 //! Check bindings, expression types and kernel moves along each path through a body.
 
 use crate::ast::{
-    Arity, BinaryExpr, BinaryOp, BlockExpr, CallExpr, Callable, CastExpr, Expr, FieldExpr,
-    FoldExpr, FunctionType, IfExpr, LetStmt, Method, MethodCallExpr, Name, PLAN, Param,
-    ProjectExpr, Projection, RecordExpr, Role, Scopes, Stmt, UnaryOp, arity_mismatch,
+    Arity, BinaryExpr, BinaryOp, BlockExpr, CallExpr, Callable, CastExpr, ClampExpr, Expr,
+    FieldExpr, FoldExpr, FunctionType, IfExpr, LetStmt, Method, MethodCallExpr, Name, NumberId,
+    PLAN, Param, ProjectExpr, Projection, RecordExpr, Role, Scopes, Stmt, UnaryOp, WithCoords,
+    WithExpr, arity_mismatch,
 };
 use pixelflow_ir::OpKind;
 use pixelflow_ir::arena::KERNEL_BINDER_CAPACITY;
@@ -12,7 +13,7 @@ use std::collections::HashMap;
 use syn::Ident;
 
 use super::analyze::{
-    ConstValue, Items, MethodTyping, RETIRED_COORDINATES, RETIRED_PROJECTION, Signature, Ty,
+    ConstValue, Items, Known, MethodTyping, RETIRED_COORDINATES, RETIRED_PROJECTION, Signature, Ty,
     method_typing, term_type,
 };
 use super::consts::{RangeScope, bound_names, folds_nested_too_deep, range_bounds};
@@ -54,11 +55,13 @@ struct Symbol {
     ty: Ty,
 }
 
+/// The type an expression is to have, and why: the note of a refusal.
+type Wanted<'a> = (Ty, &'a str);
+
 /// The analysis of one `fn` body: its symbols, and the block's items.
 pub(super) struct FnAnalyzer<'a> {
     items: &'a Items<'a>,
-    /// The `const`s' values, which a fold's bounds are evaluated over.
-    consts: &'a HashMap<Name, ConstValue>,
+    known: Known<'a>,
     role: Role,
     /// What the body is checked against: the `fn`'s name and declared return
     /// type, or nothing for the closure form, whose type is inferred.
@@ -84,11 +87,11 @@ impl<'a> FnAnalyzer<'a> {
     pub(super) fn new(
         f: Callable<'a>,
         items: &'a Items<'a>,
-        consts: &'a HashMap<Name, ConstValue>,
+        known: Known<'a>,
     ) -> syn::Result<Self> {
         let mut analyzer = FnAnalyzer {
             items,
-            consts,
+            known,
             role: f.role,
             declared: f.name.map(|name| (name, items.fns[&Name::of(name)].ret)),
             body: f.body,
@@ -138,7 +141,10 @@ impl<'a> FnAnalyzer<'a> {
                 .expect(
                     body,
                     want,
-                    &format!("`{name}` declares that it returns `{}`", want.name()),
+                    &format!(
+                        "`{name}` declares that it returns `{}`",
+                        self.items.name_of(want)
+                    ),
                 )
                 .map(drop),
         }?;
@@ -299,11 +305,15 @@ impl<'a> FnAnalyzer<'a> {
 
             Expr::Cast(cast) => self.type_of_cast(cast),
 
+            Expr::Clamp(clamp) => self.type_of_clamp(clamp),
+
             Expr::Record(record) => self.type_of_record(record),
 
             Expr::Field(field) => self.type_of_field(field),
 
             Expr::Block(block) => self.type_of_block(block, None),
+
+            Expr::With(with_expr) => self.type_of_with(with_expr, None),
 
             Expr::Paren(inner) => self.type_of(inner),
         }
@@ -333,11 +343,12 @@ impl<'a> FnAnalyzer<'a> {
                 ));
             }
             seen[index] = true;
-            self.expect(
-                value,
-                Ty::F32,
-                &format!("field `{name}.{member}` is an `f32`"),
-            )?;
+            let want = self.field_type(&record.fields[index]);
+            let what = format!(
+                "field `{name}.{member}` is a `{}`",
+                self.items.name_of(want)
+            );
+            self.expect(value, want, &what)?;
         }
         if let Some(index) = seen.iter().position(|present| !present) {
             let missing = &record.fields[index].name;
@@ -347,6 +358,118 @@ impl<'a> FnAnalyzer<'a> {
             ));
         }
         Ok(Ty::Record(id))
+    }
+
+    /// What a record's field is: an `f32`, or one of the block's number types.
+    fn field_type(&self, field: &crate::ast::RecordField) -> Ty {
+        self.items
+            .def
+            .number_named(&field.ty)
+            .map_or(Ty::F32, Ty::Number)
+    }
+
+    /// `Pulse::clamp(e)`: an `f32` held to `Pulse`'s range, which makes it one.
+    fn type_of_clamp(&mut self, clamp: &ClampExpr) -> syn::Result<Ty> {
+        let name = &clamp.number;
+        let Some(id) = self.items.def.number_id(name) else {
+            return Err(syn::Error::new(
+                name.span(),
+                format!(
+                    "`{name}` is not a number type of this `kernel!` block\n\
+                     help: a value is held to two bounds by a method, `x.clamp(lo, hi)`"
+                ),
+            ));
+        };
+        if !self.known.ranges.contains_key(&Name::of(name)) {
+            return Err(syn::Error::new(
+                name.span(),
+                format!(
+                    "`{name}` has no range to clamp to\n\
+                     help: make one with `{name}(e)`"
+                ),
+            ));
+        }
+        if self.known_value(&clamp.operand)?.is_some_and(f32::is_nan) {
+            return Err(syn::Error::new(
+                clamp.operand.span(),
+                format!("NaN is not a `{name}`, and nothing is nearest to it"),
+            ));
+        }
+        self.expect(&clamp.operand, Ty::F32, "a clamp takes an `f32`")?;
+        Ok(Ty::Number(id))
+    }
+
+    /// `Height(e)`: an `f32` named a `Height`. A type with a range is not made
+    /// this way, because nothing would hold `e` to it.
+    fn type_of_naming(&mut self, call: &CallExpr, id: NumberId) -> syn::Result<Ty> {
+        let name = &call.func;
+        if let Some([lo, hi]) = self.known.ranges.get(&Name::of(name)) {
+            return Err(syn::Error::new(
+                name.span(),
+                format!(
+                    "`{name}(…)` does not check the value, and a `{name}` is in {lo}..={hi}\n\
+                     help: `{name}::clamp(…)` holds it to the range"
+                ),
+            ));
+        }
+        let [value] = call.args.as_slice() else {
+            let arity = Arity {
+                want: 1,
+                got: call.args.len(),
+            };
+            return Err(arity_mismatch(name.span(), Name::of(name), arity));
+        };
+        let what = format!("a `{name}` is made from an `f32`");
+        if let Some(known) = self.known_value(value)? {
+            return self.admit(known, (id, &what), value.span());
+        }
+        self.expect(value, Ty::F32, &what)?;
+        Ok(Ty::Number(id))
+    }
+
+    /// The value of an expression that names one number: a literal, an `f32`
+    /// `const`, or either negated.
+    fn known_value(&self, expr: &Expr) -> syn::Result<Option<f32>> {
+        match expr {
+            Expr::Literal(literal) => literal.f32_value().map(Some),
+            Expr::Paren(inner) => self.known_value(inner),
+            Expr::Unary(unary) => match unary.op {
+                UnaryOp::Neg => Ok(self.known_value(&unary.operand)?.map(|v| -v)),
+            },
+            Expr::Ident(name) => {
+                let name = Name::of(name);
+                let is_const = self
+                    .symbols
+                    .lookup(&name)
+                    .is_some_and(|symbol| symbol.kind == SymbolKind::Const);
+                match self.known.consts.get(&name) {
+                    Some(ConstValue::F32(value)) if is_const => Ok(Some(*value)),
+                    _ => Ok(None),
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// `value` as the number type `id`, checked here since it is known here.
+    fn admit(&self, value: f32, (id, what): (NumberId, &str), span: Span) -> syn::Result<Ty> {
+        let name = &self.items.def.number(id).name;
+        let range = self.known.ranges.get(&Name::of(name));
+        let (inside, which) = match range {
+            Some([lo, hi]) => ((*lo..=*hi).contains(&value), format!("in {lo}..={hi}")),
+            None => (value.is_finite(), "a finite number".to_string()),
+        };
+        if inside {
+            return Ok(Ty::Number(id));
+        }
+        Err(syn::Error::new(
+            span,
+            format!(
+                "{value} is not a `{name}`, which is {which}\n\
+                 \n\
+                 note: {what}"
+            ),
+        ))
     }
 
     fn type_of_field(&mut self, field: &FieldExpr) -> syn::Result<Ty> {
@@ -362,8 +485,8 @@ impl<'a> FnAnalyzer<'a> {
             ));
         };
         let def = self.items.def.record(record);
-        if def.field_index(&field.member).is_some() {
-            return Ok(Ty::F32);
+        if let Some(index) = def.field_index(&field.member) {
+            return Ok(self.field_type(&def.fields[index]));
         }
         let fields: Vec<String> = def.fields.iter().map(|f| format!("`{}`", f.name)).collect();
         Err(syn::Error::new(
@@ -384,7 +507,7 @@ impl<'a> FnAnalyzer<'a> {
     /// this scope is asked, by [`Self::type_of_fold`].
     fn range_scope(&self) -> RangeScope<'a> {
         RangeScope {
-            consts: self.consts,
+            consts: self.known.consts,
         }
     }
 
@@ -490,6 +613,7 @@ impl<'a> FnAnalyzer<'a> {
                 "a `bool` is a mask; it becomes a number by a choice, `if m { 1.0 } else { 0.0 }`"
             }
             Ty::Field(_) => "a field cannot be converted to a scalar",
+            Ty::Number(_) => "it is read as an `f32` already",
             Ty::Record(_) => "a record is its fields; each is an `f32` already, `p.x0`",
             Ty::Kernel => {
                 return Err(Self::kernel_is_not_a_value(
@@ -559,7 +683,7 @@ impl<'a> FnAnalyzer<'a> {
     /// follows the flow, lets it. After the `if`, a kernel either arm moved
     /// is moved — rustc's "maybe moved", which it refuses to use (E0382).
     /// The language has no loop, so that join is the whole of the rule.
-    fn type_of_if(&mut self, choice: &IfExpr, expected: Option<Ty>) -> syn::Result<Ty> {
+    fn type_of_if(&mut self, choice: &IfExpr, expected: Option<Wanted<'_>>) -> syn::Result<Ty> {
         self.expect(
             &choice.cond,
             Ty::Bool,
@@ -670,7 +794,7 @@ impl<'a> FnAnalyzer<'a> {
         };
         let field = self.type_of(&call.receiver)?;
         match field {
-            Ty::F32 | Ty::U32 | Ty::Bool | Ty::Record(_) | Ty::Field(_) => {}
+            Ty::F32 | Ty::U32 | Ty::Bool | Ty::Number(_) | Ty::Record(_) | Ty::Field(_) => {}
             Ty::Usize => unreachable!("a count is refused when named in a value position"),
             Ty::Kernel => {
                 return Err(syn::Error::new(
@@ -760,6 +884,9 @@ impl<'a> FnAnalyzer<'a> {
         let items = self.items;
         if let Some(signature) = items.fns.get(&name) {
             return self.type_of_item_call(call, signature);
+        }
+        if let Some(number) = items.def.number_id(&call.func) {
+            return self.type_of_naming(call, number);
         }
         if name == *RETIRED_PROJECTION {
             return Err(syn::Error::new(
@@ -923,11 +1050,97 @@ impl<'a> FnAnalyzer<'a> {
     }
 
     /// Analyze a block expression in a scope of its own.
-    fn type_of_block(&mut self, block: &BlockExpr, expected: Option<Ty>) -> syn::Result<Ty> {
+    fn type_of_block(
+        &mut self,
+        block: &BlockExpr,
+        expected: Option<Wanted<'_>>,
+    ) -> syn::Result<Ty> {
         self.symbols.push_scope();
         let analyzed = self.type_of_block_contents(block, expected);
         self.symbols.pop_scope();
         analyzed
+    }
+
+    /// `with (u, v) { body }` or `with p { body }`: lexical ambient-coordinate
+    /// scoping over `(X, Y)`.
+    ///
+    /// Coordinates are checked in the enclosing scope (requiring either two
+    /// `f32`s or a 2-`f32`-field record declared in this block), then `body` is
+    /// checked as a block returning its value type. Kernel move tracking
+    /// (`self.moved`) flows sequentially from `coords` into `body` and out.
+    ///
+    /// Refused in `Role::Helper` to preserve the language invariant that
+    /// ambient coordinates `X` and `Y` belong only to entries (`pub fn`).
+    fn type_of_with(
+        &mut self,
+        with_expr: &WithExpr,
+        expected: Option<Wanted<'_>>,
+    ) -> syn::Result<Ty> {
+        if self.role == Role::Helper {
+            return Err(syn::Error::new(
+                with_expr.span,
+                "`with` in a helper\n\
+                 \n\
+                 note: ambient coordinates `X` and `Y` appear only in an entry (a `pub fn`); \
+                 a helper is a function of its arguments\n\
+                 help: move `with` into an entry, or make this function a `pub fn` entry",
+            ));
+        }
+        match &with_expr.coords {
+            WithCoords::Pair(u, v) => {
+                let what = "`with` coordinates must be `f32`s";
+                self.expect(u, Ty::F32, what)?;
+                self.expect(v, Ty::F32, what)?;
+            }
+            WithCoords::Record(expr) => {
+                let found = self.type_of(expr)?;
+                match found {
+                    Ty::Record(id) => {
+                        let record = self.items.def.record(id);
+                        if record.fields.len() != 2 {
+                            return Err(syn::Error::new(
+                                expr.span(),
+                                format!(
+                                    "`with` expects a 2-field record, but `{}` has {} field{}\n\
+                                     \n\
+                                     note: field 0 binds `X` and field 1 binds `Y`",
+                                    record.name,
+                                    record.fields.len(),
+                                    if record.fields.len() == 1 { "" } else { "s" },
+                                ),
+                            ));
+                        }
+                    }
+                    Ty::Kernel => {
+                        return Err(Self::kernel_is_not_a_value(
+                            expr.span(),
+                            "`with` expects a coordinate pair `(u, v)` or a 2-field record",
+                        ));
+                    }
+                    other => {
+                        return Err(syn::Error::new(
+                            expr.span(),
+                            format!(
+                                "mismatched types: `with` expects a coordinate pair `(u, v)` or a \
+                                 2-field record, found `{}`\n\
+                                 \n\
+                                 help: pass two `f32` coordinates as `with (u, v) {{ ... }}`, or a \
+                                 2-field record declared in this `kernel!` block",
+                                self.items.name_of(other),
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        let ty = self.type_of_block(&with_expr.body, expected)?;
+        if ty == Ty::Kernel {
+            return Err(Self::kernel_is_not_a_value(
+                with_expr.body.span,
+                "the body of `with`",
+            ));
+        }
+        Ok(ty)
     }
 
     /// A block's statements in order, then its value, in the scope
@@ -935,7 +1148,7 @@ impl<'a> FnAnalyzer<'a> {
     fn type_of_block_contents(
         &mut self,
         block: &BlockExpr,
-        expected: Option<Ty>,
+        expected: Option<Wanted<'_>>,
     ) -> syn::Result<Ty> {
         for stmt in &block.stmts {
             match stmt {
@@ -944,13 +1157,19 @@ impl<'a> FnAnalyzer<'a> {
                     Ty::Kernel => {
                         return Err(Self::kernel_is_not_a_value(expr.span(), "a statement"));
                     }
-                    Ty::Record(_) | Ty::Field(_) | Ty::F32 | Ty::U32 | Ty::Bool | Ty::Usize => {}
+                    Ty::Record(_)
+                    | Ty::Number(_)
+                    | Ty::Field(_)
+                    | Ty::F32
+                    | Ty::U32
+                    | Ty::Bool
+                    | Ty::Usize => {}
                 },
             }
         }
         match &block.expr {
             Some(expr) => match expected {
-                Some(ty) => self.expect(expr, ty, "the block result must match its expected type"),
+                Some((ty, what)) => self.expect(expr, ty, what),
                 None => self.type_of(expr),
             },
             None => Err(syn::Error::new(
@@ -1020,7 +1239,7 @@ impl<'a> FnAnalyzer<'a> {
             }
             Some(annotation) => {
                 let want = match self.items.declared(annotation) {
-                    Some(record @ (Ty::Record(_) | Ty::Field(_))) => record,
+                    Some(named @ (Ty::Record(_) | Ty::Number(_) | Ty::Field(_))) => named,
                     _ => Ty::of_a_value(annotation, "a `let` in a kernel body is")?,
                 };
                 self.expect(
@@ -1041,7 +1260,12 @@ impl<'a> FnAnalyzer<'a> {
     /// needed. Every position of the language that needs one type goes
     /// through here, so a type error reads the same everywhere.
     fn expect(&mut self, expr: &Expr, want: Ty, what: &str) -> syn::Result<Ty> {
-        if matches!(want, Ty::Field(_) | Ty::U32) {
+        if let Ty::Number(id) = want
+            && let Some(value) = self.known_value(expr)?
+        {
+            return self.admit(value, (id, what), expr.span());
+        }
+        if matches!(want, Ty::F32 | Ty::Field(_) | Ty::U32 | Ty::Number(_)) {
             match expr {
                 Expr::Ident(name) => {
                     if let Some(Symbol {
@@ -1060,8 +1284,9 @@ impl<'a> FnAnalyzer<'a> {
                     return self.expect(&b.rhs, want, what);
                 }
                 Expr::Paren(inner) => return self.expect(inner, want, what),
-                Expr::Block(block) => return self.type_of_block(block, Some(want)),
-                Expr::If(choice) => return self.type_of_if(choice, Some(want)),
+                Expr::Block(block) => return self.type_of_block(block, Some((want, what))),
+                Expr::With(with_expr) => return self.type_of_with(with_expr, Some((want, what))),
+                Expr::If(choice) => return self.type_of_if(choice, Some((want, what))),
                 Expr::MethodCall(call) if call.method == Method::Op(OpKind::If) => {
                     self.expect(&call.receiver, Ty::Bool, "selection requires a mask")?;
                     for arg in &call.args {
@@ -1073,19 +1298,34 @@ impl<'a> FnAnalyzer<'a> {
             }
         }
         let found = self.type_of(expr)?;
-        if found == want {
-            return Ok(found);
+        // A number type reads as the `f32` it is. The other way is a choice the
+        // program makes: `Pulse::clamp(e)`, or `Height(e)`.
+        if found == want || (want == Ty::F32 && matches!(found, Ty::Number(_))) {
+            return Ok(want);
         }
         if found == Ty::Kernel {
             return Err(Self::kernel_is_not_a_value(expr.span(), what));
         }
+        let want_name = self.items.name_of(want);
+        let help = match want {
+            Ty::Number(_) if found != Ty::F32 && !matches!(found, Ty::Number(_)) => String::new(),
+            Ty::Number(id)
+                if self
+                    .known
+                    .ranges
+                    .contains_key(&Name::of(&self.items.def.number(id).name)) =>
+            {
+                format!("\nhelp: `{want_name}::clamp(…)` holds an `f32` to its range")
+            }
+            Ty::Number(_) => format!("\nhelp: `{want_name}(…)` makes one from an `f32`"),
+            _ => String::new(),
+        };
         Err(syn::Error::new(
             expr.span(),
             format!(
-                "mismatched types: expected `{}`, found `{}`\n\
+                "mismatched types: expected `{want_name}`, found `{}`\n\
                  \n\
-                 note: {what}",
-                self.items.name_of(want),
+                 note: {what}{help}",
                 self.items.name_of(found)
             ),
         ))

@@ -1633,7 +1633,7 @@ mod tests {
         let y = a.push_var(1);
         let u = a.declare_uniform(UniformDecl {
             id: UniformIdentity::mint(),
-            default: 1.0,
+            default: Some(1.0),
         });
         let u = a.push_uniform(u);
         let scaled = a.push_binary(OpKind::Mul, y, u);
@@ -2621,7 +2621,7 @@ mod tests {
         fn decl(default: f32) -> UniformDecl {
             UniformDecl {
                 id: UniformIdentity::mint(),
-                default,
+                default: Some(default),
             }
         }
 
@@ -2745,7 +2745,7 @@ mod tests {
         fn decl(default: f32) -> UniformDecl {
             UniformDecl {
                 id: UniformIdentity::mint(),
-                default,
+                default: Some(default),
             }
         }
 

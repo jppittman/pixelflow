@@ -7,7 +7,7 @@ use crate::lattice::record::Product;
 use crate::{Collapse, Cpu, Lattice, LatticeKernel, Record, RecordKernel, RecordTable};
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use pixelflow_ir::arena::{BufferDecl, UniformDecl};
-use pixelflow_ir::{ExprArena, ExprData, Kernel, OpKind};
+use pixelflow_ir::{Bindings, ExprArena, ExprData, Kernel, OpKind};
 
 #[derive(Clone)]
 struct Plane {
@@ -139,7 +139,7 @@ impl<R: Record> LatticeKernel<Cpu> for RecordKernel<R> {
                 offsets,
             }
         });
-        let values = Arc::new(link.decls.iter().map(|d| d.default).collect());
+        let values = Arc::new(Bindings::new(&link.decls));
         RecordManifold {
             planes,
             block: UniformBlock { values, link },
@@ -178,7 +178,8 @@ impl<R: Record> RecordManifold<R> {
     /// Rebind each plane through its own link from a single snapshot.
     ///
     /// # Panics
-    /// Panics if the block belongs to another program.
+    /// Panics if the block belongs to another program, or has an argument
+    /// with no value.
     #[must_use]
     pub fn with_uniforms(&self, block: &UniformBlock) -> Self {
         assert!(
@@ -186,7 +187,9 @@ impl<R: Record> RecordManifold<R> {
             "record block belongs to a different program"
         );
         let planes = self.planes.map(|_, plane| {
-            let values = plane.offsets.iter().map(|&i| block.values[i]).collect();
+            let values = plane.program.uniforms.filled(&block.values, &plane.offsets);
+            let values =
+                values.unwrap_or_else(|open| panic!("RecordManifold::with_uniforms: {open}"));
             let local = UniformBlock {
                 values: Arc::new(values),
                 link: Arc::clone(&plane.program.link),

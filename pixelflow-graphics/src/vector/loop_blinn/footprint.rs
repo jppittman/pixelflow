@@ -1,19 +1,65 @@
-//! Experimental coverage under a change of coordinates. Keep the original
-//! controls because an edge parallel to the local x-axis can contribute
-//! after rotation, and either axis can gain an interior extremum.
-use super::{Rise, RisingArc, SignedArea, constant as k, coverage, row_at};
+//! Coverage of an outline under any differentiable, locally invertible
+//! coordinate map via Stokes' theorem and Gauss–Legendre quadrature.
+//!
+//! Pulling the outline's quadratic control points through the local inverse
+//! Jacobian `J⁻¹` places the sample at `(0, 0)` and the pixel filter in fixed
+//! pixel-relative coordinates (`[-½, ½]²` for [`Filter::Box`], `[-1, 1]²` for
+//! [`Filter::Smooth`]). Original segments are kept unsplit until pullback
+//! because a rotation or warp can turn any edge vertical or introduce new
+//! interior extrema.
+
+use super::{FillRule, SignedArea, constant as k, row_at};
 use crate::vector::outline::{Outline, Segment};
 use pixelflow_core::{DiscreteManifold, Kernel, Monoid};
 
+/// Separable pixel filter used by [`coverage_with`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Filter {
+    /// Exact unit box filter `W = 1_{[-½, ½]²}`, evaluated by exact 2-point
+    /// Gauss–Legendre Stokes quadrature on `[t_left, t_right]` plus the
+    /// right-edge term `y(t₁) − y(t_right)`.
+    #[default]
+    Box,
+    /// Separable C¹ cubic smoothstep filter on `[-1, 1]²`:
+    /// `φ(u) = ¾(1 − u²)`, `ψ(v) = ¾(1 − v²)`, CDF
+    /// `Φ(u) = smoothstep((u + 1) / 2)` clamped to `[0, 1]`, evaluated by
+    /// 4-point Gauss–Legendre Stokes quadrature on `[t₀, t₁]` without
+    /// horizontal root clipping.
+    Smooth,
+}
+
+impl Filter {
+    fn half_width(self) -> f32 {
+        match self {
+            Self::Box => 0.5,
+            Self::Smooth => 1.0,
+        }
+    }
+}
+
 /// Filter an outline through the pixel footprint derived from the two
-/// local coordinates. Supply coordinates at pixel centers, before filtering.
-/// For nonsingular affine maps this uses the full transformed square.
-/// Smooth nonlinear maps use their tangent at each sample. The caller must
-/// provide a differentiable, locally invertible map over the drawing.
+/// local coordinates under [`FillRule::NonZero`] and [`Filter::Box`].
+///
+/// Supply coordinates at pixel centers, before filtering. For nonsingular
+/// affine maps this uses the full transformed square. Smooth nonlinear maps
+/// use their tangent at each sample. The caller must provide a differentiable,
+/// locally invertible map over the drawing.
 #[must_use]
-pub fn coverage_at(outline: &Outline, [u, v]: [&Kernel; 2]) -> Kernel {
+pub fn coverage_at(outline: &Outline, uv: [&Kernel; 2]) -> Kernel {
+    coverage_with(outline, uv, FillRule::NonZero, Filter::Box)
+}
+
+/// Filter an outline through the pixel footprint derived from `[u, v]` under
+/// an explicit [`FillRule`] and separable pixel [`Filter`].
+#[must_use]
+pub fn coverage_with(
+    outline: &Outline,
+    [u, v]: [&Kernel; 2],
+    rule: FillRule,
+    filter: Filter,
+) -> Kernel {
     let Some([left, top, right, bottom]) = outline.bounds() else {
-        return k(0.);
+        return k(0.0);
     };
     let mut rows = Vec::new();
     for segment in outline.segments() {
@@ -23,7 +69,7 @@ pub fn coverage_at(outline: &Outline, [u, v]: [&Kernel; 2]) -> Kernel {
             continue;
         }
         let (step, bend) = match segment {
-            Segment::Line { .. } => ([(q[0] - p[0]) * 0.5, (q[1] - p[1]) * 0.5], [0., 0.]),
+            Segment::Line { .. } => ([(q[0] - p[0]) * 0.5, (q[1] - p[1]) * 0.5], [0.0, 0.0]),
             Segment::Quad { control, .. } => {
                 let step = [control[0] - p[0], control[1] - p[1]];
                 (
@@ -32,97 +78,659 @@ pub fn coverage_at(outline: &Outline, [u, v]: [&Kernel; 2]) -> Kernel {
                 )
             }
         };
-        // Only the starting point translates. In particular the extrema
-        // of an affine image depend on the linear part alone.
+        // Only the starting point translates; extrema depend on the linear part alone.
         rows.extend([p[0], p[1], step[0], step[1], bend[0], bend[1]]);
     }
     if rows.is_empty() {
-        return k(0.);
+        return k(0.0);
     }
     let count = rows.len() / 6;
     let table = DiscreteManifold::new(rows, 6, count).kernel();
     let [a, b, c, d] = [u.dx(), u.dy(), v.dx(), v.dy()];
-    let reaches = |p: &Kernel, lo, hi, dx: &Kernel, dy: &Kernel| {
-        let radius = dx.abs().add(&dy.abs()).mul(&k(0.5));
-        p.ge(&k(lo).sub(&radius)).and(&p.le(&k(hi).add(&radius)))
-    };
-    let inside = reaches(u, left, right, &a, &b).and(&reaches(v, top, bottom, &c, &d));
-    // J maps screen offsets to local offsets. Apply its inverse to the
-    // controls relative to the sample, putting the pixel at (0,0).
-    let det = a.mul(&d).sub(&b.mul(&c));
-    let inv = k(1.).div(&det);
+    let inv = stokes::inv_det(
+        a.clone(),
+        b.clone(),
+        c.clone(),
+        d.clone(),
+        stokes::Scalar::sink(),
+    )
+    .0;
+
     let area = Kernel::over(
         Monoid::SUM,
         0..u32::try_from(count).expect("too many segments"),
         |i| {
             let row = row_at(&table, i);
-            let project = |x: Kernel, y: Kernel| {
-                [
-                    d.mul(&x).sub(&b.mul(&y)).mul(&inv),
-                    a.mul(&y).sub(&c.mul(&x)).mul(&inv),
-                ]
-            };
-            let [x0, y0] = project(row(0).sub(u), row(1).sub(v));
-            let [x1, y1] = project(row(2), row(3));
-            let [x2, y2] = project(row(4), row(5));
-            let x = Axis::new(x0, x1, x2);
-            let y = Axis::new(y0, y1, y2);
-            let tx = x.turn();
-            let ty = y.turn();
-            let first = tx.min(&ty);
-            let last = tx.max(&ty);
-            let piece = |s: &Kernel, t: &Kernel| {
-                let [ax, bx, cx] = x.section(s, t);
-                let [ay, by, cy] = y.section(s, t);
-                let backwards = cx.lt(&ax);
-                let direction = cy.lt(&ay).select(-1., 1.);
-                let reflect = backwards.select(direction.neg(), &direction);
-                let start = backwards.select(&cy, &ay).mul(&reflect);
-                let end = backwards.select(&ay, &cy).mul(&reflect);
-                let middle = by.mul(&reflect);
-                let arc = RisingArc {
-                    x0: ax.min(&cx),
-                    y0: start.clone(),
-                    x: Rise::certified([bx.sub(&ax.min(&cx)), ax.max(&cx).sub(&bx)]),
-                    y: Rise::certified([middle.sub(&start), end.sub(&middle)]),
-                };
-                let visible = start
-                    .lt(&k(0.5))
-                    .and(&end.gt(&k(-0.5)))
-                    .and(&end.gt(&start));
-                visible.select(direction.mul(&arc.pixel_area([k(0.), k(0.)])), 0.)
-            };
-            let first_piece = piece(&k(0.), &first);
-            let middle = last.gt(&first).select(piece(&first, &last), 0.);
-            let tail = last.lt(&k(1.)).select(piece(&last, &k(1.)), 0.);
-            first_piece.add(&middle).add(&tail)
+            match filter {
+                Filter::Box => {
+                    stokes::stokes_piece_box(
+                        row(0),
+                        row(1),
+                        row(2),
+                        row(3),
+                        row(4),
+                        row(5),
+                        u.clone(),
+                        v.clone(),
+                        a.clone(),
+                        b.clone(),
+                        c.clone(),
+                        d.clone(),
+                        inv.clone(),
+                        stokes::Scalar::sink(),
+                    )
+                    .0
+                }
+                Filter::Smooth => {
+                    stokes::stokes_piece_smooth(
+                        row(0),
+                        row(1),
+                        row(2),
+                        row(3),
+                        row(4),
+                        row(5),
+                        u.clone(),
+                        v.clone(),
+                        a.clone(),
+                        b.clone(),
+                        c.clone(),
+                        d.clone(),
+                        inv.clone(),
+                        stokes::Scalar::sink(),
+                    )
+                    .0
+                }
+            }
         },
     );
-    inside.select(coverage(&SignedArea(area)), 0.)
+
+    let cov = rule.coverage(&SignedArea(area));
+    stokes::mask_to_bounds(
+        cov,
+        u.clone(),
+        v.clone(),
+        a,
+        b,
+        c,
+        d,
+        left,
+        right,
+        top,
+        bottom,
+        filter.half_width(),
+        stokes::Scalar::sink(),
+    )
+    .0
 }
 
-/// One projected component p + 2·step·t + bend·t².
-struct Axis {
-    p: Kernel,
-    step: Kernel,
-    bend: Kernel,
+#[allow(clippy::too_many_arguments)]
+mod stokes {
+    use pixelflow_compiler::kernel;
+    use pixelflow_core::Kernel;
+
+    /// Library-field carrier so `kernel!` lowers staged scalar expressions via
+    /// `splice_term` — preserving segment-table reads and open fold binders
+    /// without minting uniform slots.
+    #[derive(Clone)]
+    pub(super) struct Scalar(pub(super) Kernel);
+
+    impl Scalar {
+        pub(super) fn sink() -> Self {
+            Self(Kernel::constant(0.0))
+        }
+
+        fn at(&self, value: &Kernel, _unused: &Kernel) -> Self {
+            Self(value.clone())
+        }
+    }
+
+    kernel! {
+        /// One projected quadratic component `p + 2·step·t + bend·t²`.
+        pub struct Axis {
+            pub p: f32,
+            pub step: f32,
+            pub bend: f32,
+        }
+
+        /// Control points `(a, b, c)` of a quadratic sub-arc.
+        pub struct Section {
+            pub a: f32,
+            pub b: f32,
+            pub c: f32,
+        }
+
+        const BOX_HALF: f32 = 0.5;
+        const SMOOTH_HALF: f32 = 1.0;
+
+        /// `1 / (2·√3)`: half-width multiplier for 2-point Gauss–Legendre nodes
+        /// `m ± w / (2·√3)` on `[t_left, t_right]`.
+        const GL2_HALF_OFFSET: f32 = 0.288_675_13;
+
+        /// 4-point Gauss–Legendre abscissae and weights on `[-1, 1]`.
+        const GL4_X0: f32 = 0.339_981_04;
+        const GL4_X1: f32 = 0.861_136_3;
+        const GL4_W0: f32 = 0.652_145_15;
+        const GL4_W1: f32 = 0.347_854_85;
+
+        /// Normal denominator floor `2⁻¹⁰⁰` for `monotone_root` (matches `loop_blinn.rs`).
+        const ROOT_FLOOR: f32 = 1.0 / 1_267_650_600_228_229_401_496_703_205_376.0;
+
+        /// Exact reciprocal determinant `1 / (a·d − b·c)`, evaluated once outside the fold.
+        pub fn inv_det(a: f32, b: f32, c: f32, d: f32, out: Scalar) -> Scalar {
+            out.at(1.0 / (a * d - b * c), 0.0)
+        }
+
+        /// Zero coverage outside the outline's bounding box dilated by the
+        /// filter's pixel footprint `reach · (|∂u/∂X| + |∂u/∂Y|)`.
+        pub fn mask_to_bounds(
+            cov: f32,
+            u: f32,
+            v: f32,
+            a: f32,
+            b: f32,
+            c: f32,
+            d: f32,
+            left: f32,
+            right: f32,
+            top: f32,
+            bottom: f32,
+            reach: f32,
+            out: Scalar,
+        ) -> Scalar {
+            let rx = (a.abs() + b.abs()) * reach;
+            let ry = (c.abs() + d.abs()) * reach;
+            let inside = (u >= left - rx)
+                & (u <= right + rx)
+                & (v >= top - ry)
+                & (v <= bottom + ry);
+            out.at(if inside { cov } else { 0.0 }, 0.0)
+        }
+
+        /// Interior extremum parameter in `(0, 1)` where `step + bend·t = 0`, or `1.0` if none.
+        fn axis_turn(ax: Axis) -> f32 {
+            let turns = ax.step * (ax.step + ax.bend) < 0.0;
+            let denom = if turns { ax.bend } else { 1.0 };
+            if turns { -ax.step * (1.0 / denom) } else { 1.0 }
+        }
+
+        fn axis_at(ax: Axis, t: f32) -> f32 {
+            ax.p + t * (ax.step + ax.step + t * ax.bend)
+        }
+
+        /// Restrict quadratic `ax` to `[s, t]` as Bézier control points `(a, b, c)`.
+        fn axis_section(ax: Axis, s: f32, t: f32) -> Section {
+            let a = axis_at(ax, s);
+            let b = a + (t - s) * (ax.step + ax.bend * s);
+            let c = axis_at(ax, t);
+            Section { a, b, c }
+        }
+
+        /// Increasing root of `t·(2·step + bend·t) = delta`, exact at `bend = 0`.
+        fn monotone_root(delta: f32, step: f32, bend: f32) -> f32 {
+            delta * (1.0 / (step + (step * step + bend * delta).max(0.0).sqrt()).max(ROOT_FLOOR))
+        }
+
+        /// Exact box-filtered Stokes integral on one monotone sub-arc `[s, t]`:
+        ///
+        /// `∫_{t₀}^{t₁} clamp(x(t) + ½, 0, 1) · y'(t) dt`
+        ///   `= (y(t₁) − y(t_R)) + ∫_{t_L}^{t_R} (x(t) + ½) · y'(t) dt`.
+        ///
+        /// Since `(x(t) + ½) · y'(t)` has degree 3, 2-point Gauss–Legendre is exact.
+        fn box_piece(x: Axis, y: Axis, s: f32, t: f32) -> f32 {
+            let sx = axis_section(x, s, t);
+            let sy = axis_section(y, s, t);
+            let backwards = sx.c < sx.a;
+            let direction = if sy.c < sy.a { -1.0 } else { 1.0 };
+            let reflect = if backwards { -direction } else { direction };
+
+            let x_start = sx.a.min(sx.c);
+            let x_end = sx.a.max(sx.c);
+            let y_start = (if backwards { sy.c } else { sy.a }) * reflect;
+            let y_end = (if backwards { sy.a } else { sy.c }) * reflect;
+            let y_mid = sy.b * reflect;
+
+            let visible = (y_start < BOX_HALF) & (y_end > -BOX_HALF) & (y_end > y_start);
+
+            let rx_step = (sx.b - x_start).max(0.0);
+            let rx_bend = (x_end - sx.b).max(0.0) - rx_step;
+            let ry_step = (y_mid - y_start).max(0.0);
+            let ry_bend = (y_end - y_mid).max(0.0) - ry_step;
+
+            let t0 = monotone_root(-BOX_HALF - y_start, ry_step, ry_bend).clamp(0.0, 1.0);
+            let t1 = monotone_root(BOX_HALF - y_start, ry_step, ry_bend).clamp(0.0, 1.0);
+            let t_left = monotone_root(-BOX_HALF - x_start, rx_step, rx_bend).clamp(t0, t1);
+            let t_right = monotone_root(BOX_HALF - x_start, rx_step, rx_bend).clamp(t0, t1);
+
+            let right_of_pixel = (t1 - t_right) * (ry_step + ry_step + ry_bend * (t_right + t1));
+
+            // h · y'(t) = 0.5·(t_R − t_L) · 2·(ry_step + ry_bend·t) = w · (ry_step + ry_bend·t).
+            let w = t_right - t_left;
+            let m = 0.5 * (t_left + t_right);
+            let off = w * GL2_HALF_OFFSET;
+            let tm = m - off;
+            let tp = m + off;
+            let xm = (x_start + BOX_HALF) + tm * (rx_step + rx_step + rx_bend * tm);
+            let xp = (x_start + BOX_HALF) + tp * (rx_step + rx_step + rx_bend * tp);
+            let between = w * (xm * (ry_step + ry_bend * tm) + xp * (ry_step + ry_bend * tp));
+
+            if visible { direction * (right_of_pixel + between) } else { 0.0 }
+        }
+
+        /// Horizontal CDF `Φ(u) = smoothstep((u + 1) / 2)` for `φ(u) = ¾(1 − u²)` on `[-1, 1]`.
+        fn smooth_cdf(x: f32) -> f32 {
+            let u = (0.5 * x + 0.5).clamp(0.0, 1.0);
+            u * u * (3.0 - 2.0 * u)
+        }
+
+        /// Unnormalized smooth integrand `Φ(x(t)) · (1 − y(t)²) · (ry_step + ry_bend·t)`.
+        fn smooth_eval(
+            x_start: f32,
+            rx_step: f32,
+            rx_bend: f32,
+            y_start: f32,
+            ry_step: f32,
+            ry_bend: f32,
+            t: f32,
+        ) -> f32 {
+            let x = x_start + t * (rx_step + rx_step + rx_bend * t);
+            let y = y_start + t * (ry_step + ry_step + ry_bend * t);
+            let psi = (1.0 - y * y).max(0.0);
+            smooth_cdf(x) * psi * (ry_step + ry_bend * t)
+        }
+
+        /// Smooth C¹ Stokes integral on one monotone sub-arc `[s, t]`:
+        ///
+        /// `∫_{t₀}^{t₁} Φ(x(t)) · ¾(1 − y(t)²) · y'(t) dt`
+        ///
+        /// evaluated by 4-point Gauss–Legendre on the row-clipped span `[t₀, t₁]`.
+        /// Because `Φ` is C¹ at `x = ±1`, no horizontal root clipping (`t_left`, `t_right`)
+        /// is needed, and interior/exterior arcs (`Φ ∈ {0, 1}`) have degree 5 so
+        /// 4-point Gauss–Legendre (exact to degree 7) reproduces 0 and 1 exactly.
+        fn smooth_piece(x: Axis, y: Axis, s: f32, t: f32) -> f32 {
+            let sx = axis_section(x, s, t);
+            let sy = axis_section(y, s, t);
+            let backwards = sx.c < sx.a;
+            let direction = if sy.c < sy.a { -1.0 } else { 1.0 };
+            let reflect = if backwards { -direction } else { direction };
+
+            let x_start = sx.a.min(sx.c);
+            let x_end = sx.a.max(sx.c);
+            let y_start = (if backwards { sy.c } else { sy.a }) * reflect;
+            let y_end = (if backwards { sy.a } else { sy.c }) * reflect;
+            let y_mid = sy.b * reflect;
+
+            let visible = (y_start < SMOOTH_HALF) & (y_end > -SMOOTH_HALF) & (y_end > y_start);
+
+            let rx_step = (sx.b - x_start).max(0.0);
+            let rx_bend = (x_end - sx.b).max(0.0) - rx_step;
+            let ry_step = (y_mid - y_start).max(0.0);
+            let ry_bend = (y_end - y_mid).max(0.0) - ry_step;
+
+            let t0 = monotone_root(-SMOOTH_HALF - y_start, ry_step, ry_bend).clamp(0.0, 1.0);
+            let t1 = monotone_root(SMOOTH_HALF - y_start, ry_step, ry_bend).clamp(0.0, 1.0);
+
+            let w = t1 - t0;
+            let m = 0.5 * (t0 + t1);
+            let h = 0.5 * w;
+            let d0 = h * GL4_X0;
+            let d1 = h * GL4_X1;
+            let q0 = smooth_eval(x_start, rx_step, rx_bend, y_start, ry_step, ry_bend, m - d0)
+                + smooth_eval(x_start, rx_step, rx_bend, y_start, ry_step, ry_bend, m + d0);
+            let q1 = smooth_eval(x_start, rx_step, rx_bend, y_start, ry_step, ry_bend, m - d1)
+                + smooth_eval(x_start, rx_step, rx_bend, y_start, ry_step, ry_bend, m + d1);
+            let area = 0.75 * w * (GL4_W0 * q0 + GL4_W1 * q1);
+
+            if visible { direction * area } else { 0.0 }
+        }
+
+        /// Signed box-filtered Stokes area contribution of one segment table row.
+        pub fn stokes_piece_box(
+            p0x: f32,
+            p0y: f32,
+            s0x: f32,
+            s0y: f32,
+            b0x: f32,
+            b0y: f32,
+            u: f32,
+            v: f32,
+            a: f32,
+            b: f32,
+            c: f32,
+            d: f32,
+            inv: f32,
+            out: Scalar,
+        ) -> Scalar {
+            let dx0 = p0x - u;
+            let dy0 = p0y - v;
+            let x = Axis {
+                p: (d * dx0 - b * dy0) * inv,
+                step: (d * s0x - b * s0y) * inv,
+                bend: (d * b0x - b * b0y) * inv,
+            };
+            let y = Axis {
+                p: (a * dy0 - c * dx0) * inv,
+                step: (a * s0y - c * s0x) * inv,
+                bend: (a * b0y - c * b0x) * inv,
+            };
+            let tx = axis_turn(x);
+            let ty = axis_turn(y);
+            let first = tx.min(ty);
+            let last = tx.max(ty);
+
+            let p1 = box_piece(x, y, 0.0, first);
+            let p2 = if last > first { box_piece(x, y, first, last) } else { 0.0 };
+            let p3 = if last < 1.0 { box_piece(x, y, last, 1.0) } else { 0.0 };
+            out.at(p1 + p2 + p3, 0.0)
+        }
+
+        /// Signed smooth-filtered Stokes area contribution of one segment table row.
+        pub fn stokes_piece_smooth(
+            p0x: f32,
+            p0y: f32,
+            s0x: f32,
+            s0y: f32,
+            b0x: f32,
+            b0y: f32,
+            u: f32,
+            v: f32,
+            a: f32,
+            b: f32,
+            c: f32,
+            d: f32,
+            inv: f32,
+            out: Scalar,
+        ) -> Scalar {
+            let dx0 = p0x - u;
+            let dy0 = p0y - v;
+            let x = Axis {
+                p: (d * dx0 - b * dy0) * inv,
+                step: (d * s0x - b * s0y) * inv,
+                bend: (d * b0x - b * b0y) * inv,
+            };
+            let y = Axis {
+                p: (a * dy0 - c * dx0) * inv,
+                step: (a * s0y - c * s0x) * inv,
+                bend: (a * b0y - c * b0x) * inv,
+            };
+            let tx = axis_turn(x);
+            let ty = axis_turn(y);
+            let first = tx.min(ty);
+            let last = tx.max(ty);
+
+            let p1 = smooth_piece(x, y, 0.0, first);
+            let p2 = if last > first { smooth_piece(x, y, first, last) } else { 0.0 };
+            let p3 = if last < 1.0 { smooth_piece(x, y, last, 1.0) } else { 0.0 };
+            out.at(p1 + p2 + p3, 0.0)
+        }
+    }
 }
-impl Axis {
-    fn new(p: Kernel, step: Kernel, bend: Kernel) -> Self {
-        Self { p, step, bend }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vector::loop_blinn::glyph;
+    use pixelflow_core::{Lattice, Manifold};
+
+    fn bake(kernel: &Kernel, width: usize, height: usize) -> Vec<f32> {
+        let compiled = Manifold::compile(kernel, [width as u32, height as u32]);
+        Lattice::frame(width, height)
+            .collapse(&compiled)
+            .into_buffer()
     }
-    fn turn(&self) -> Kernel {
-        let turns = self.step.mul(&self.step.add(&self.bend)).lt(&k(0.));
-        let denom = turns.select(&self.bend, 1.);
-        turns.select(self.step.neg().div(&denom), 1.)
+
+    fn quad_disk(cx: f32, cy: f32, r: f32) -> Outline {
+        let on = [[cx + r, cy], [cx, cy + r], [cx - r, cy], [cx, cy - r]];
+        let off = [
+            [cx + r, cy + r],
+            [cx - r, cy + r],
+            [cx - r, cy - r],
+            [cx + r, cy - r],
+        ];
+        let mut b = Outline::builder();
+        b.move_to(on[0]);
+        for i in 0..4 {
+            b.quad_to(off[i], on[(i + 1) % 4]);
+        }
+        b.close().build()
     }
-    fn at(&self, t: &Kernel) -> Kernel {
-        self.p
-            .add(&t.mul(&self.step.add(&self.step).add(&t.mul(&self.bend))))
+
+    fn crescent_outline(cx: f32, cy: f32, r: f32) -> Outline {
+        Outline::builder()
+            .move_to([cx, cy - r])
+            .quad_to([cx + 1.35 * r, cy], [cx, cy + r])
+            .quad_to([cx + 0.35 * r, cy], [cx, cy - r])
+            .close()
+            .build()
     }
-    fn section(&self, s: &Kernel, t: &Kernel) -> [Kernel; 3] {
-        let p = self.at(s);
-        let control = p.add(&t.sub(s).mul(&self.step.add(&self.bend.mul(s))));
-        [p, control, self.at(t)]
+
+    fn sharp_hook(cx: f32, cy: f32) -> Outline {
+        Outline::builder()
+            .move_to([cx - 8.0, cy - 6.0])
+            .quad_to([cx + 18.0, cy + 16.0], [cx + 2.0, cy - 10.0])
+            .quad_to([cx - 12.0, cy + 10.0], [cx - 8.0, cy - 6.0])
+            .close()
+            .build()
+    }
+
+    #[test]
+    fn stokes_gauss_legendre_matches_loop_blinn_exact_area() {
+        let (w, h) = (48, 48);
+        let x = Kernel::x();
+        let y = Kernel::y();
+        for (name, outline) in [
+            ("disk", quad_disk(24.3, 23.7, 14.5)),
+            ("crescent", crescent_outline(20.2, 24.4, 15.0)),
+            ("sharp_hook", sharp_hook(24.0, 24.0)),
+        ] {
+            let ref_buf = bake(&glyph(&outline).kernel(), w, h);
+            let gl_buf = bake(&coverage_at(&outline, [&x, &y]), w, h);
+            let max_diff = ref_buf
+                .iter()
+                .zip(&gl_buf)
+                .map(|(&a, &b)| {
+                    assert!(b.is_finite(), "{name}: non-finite coverage");
+                    (a - b).abs()
+                })
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-5,
+                "{name}: 2-pt GL Stokes diverged from loop_blinn by {max_diff}"
+            );
+        }
+    }
+
+    #[test]
+    fn coverage_with_smooth_filter_is_in_unit_range_and_exact_inside_outside() {
+        let (w, h) = (48, 48);
+        let outline = quad_disk(24.0, 24.0, 12.0);
+        let x = Kernel::x();
+        let y = Kernel::y();
+        let buf = bake(
+            &coverage_with(&outline, [&x, &y], FillRule::NonZero, Filter::Smooth),
+            w,
+            h,
+        );
+        let mut saw_edge = false;
+        for py in 0..h {
+            for px in 0..w {
+                let c = buf[py * w + px];
+                assert!(
+                    c.is_finite() && (0.0..=1.0).contains(&c),
+                    "smooth coverage out of [0, 1] at ({px}, {py}): {c}"
+                );
+                if c > 0.05 && c < 0.95 {
+                    saw_edge = true;
+                }
+            }
+        }
+        assert!(saw_edge, "expected smooth fractional values on edges");
+        // Deep inside (center at 24, 24) must be exact 1.0.
+        assert_eq!(buf[24 * w + 24], 1.0, "center must read exact 1.0");
+        assert_eq!(buf[22 * w + 26], 1.0, "interior pixel must read exact 1.0");
+        // Far outside must be exact 0.0.
+        assert_eq!(buf[2 * w + 2], 0.0, "exterior pixel must read exact 0.0");
+        assert_eq!(buf[45 * w + 45], 0.0, "exterior pixel must read exact 0.0");
+    }
+
+    #[test]
+    fn coverage_with_even_odd_punches_holes() {
+        let (w, h) = (48, 48);
+        // Two concentric disks with the SAME winding direction.
+        let mut outline = quad_disk(24.0, 24.0, 16.0);
+        outline.append(quad_disk(24.0, 24.0, 7.0));
+        let x = Kernel::x();
+        let y = Kernel::y();
+
+        for filter in [Filter::Box, Filter::Smooth] {
+            let nz = bake(
+                &coverage_with(&outline, [&x, &y], FillRule::NonZero, filter),
+                w,
+                h,
+            );
+            let eo = bake(
+                &coverage_with(&outline, [&x, &y], FillRule::EvenOdd, filter),
+                w,
+                h,
+            );
+            // Center (winding = 2): filled under NonZero, punched hole under EvenOdd.
+            assert_eq!(nz[24 * w + 24], 1.0, "{filter:?}: NonZero center filled");
+            assert_eq!(eo[24 * w + 24], 0.0, "{filter:?}: EvenOdd center punched");
+            // Ring midpoint (x = 35, y = 24, distance 11 from center, between r=7 and r=16): filled under both.
+            assert_eq!(nz[24 * w + 35], 1.0, "{filter:?}: NonZero ring filled");
+            assert_eq!(eo[24 * w + 35], 1.0, "{filter:?}: EvenOdd ring filled");
+            // Outside: empty under both.
+            assert_eq!(nz[2 * w + 2], 0.0, "{filter:?}: NonZero outside empty");
+            assert_eq!(eo[2 * w + 2], 0.0, "{filter:?}: EvenOdd outside empty");
+        }
+    }
+
+    #[test]
+    fn coverage_at_under_nonlinear_warp_and_rotation() {
+        let (w, h) = (48, 48);
+        // Local quadratic disk centered at (0, 0) of radius 10.
+        let outline = quad_disk(0.0, 0.0, 10.0);
+
+        // Smooth nonlinear map: rotation + squash + gentle sinusoidal bend.
+        let theta = 0.55f32;
+        let (sin_t, cos_t) = theta.sin_cos();
+        let sx = 0.85f32;
+        let sy = 1.25f32;
+        let amp = 1.5f32;
+        let freq = 0.12f32;
+
+        let x = Kernel::x().sub(&k(24.0));
+        let y = Kernel::y().sub(&k(24.0));
+        let rx = x.mul(&k(cos_t)).add(&y.mul(&k(sin_t)));
+        let ry = y.mul(&k(cos_t)).sub(&x.mul(&k(sin_t)));
+        let u = rx.mul(&k(sx)).add(&ry.mul(&k(freq)).sin().mul(&k(amp)));
+        let v = ry.mul(&k(sy));
+
+        let actual = bake(&coverage_at(&outline, [&u, &v]), w, h);
+
+        // Independent f64 supersampled area oracle on the exact warped map.
+        let map_f64 = |px: f64, py: f64| -> (f64, f64) {
+            let x = px - 24.0;
+            let y = py - 24.0;
+            let rx = x * f64::from(cos_t) + y * f64::from(sin_t);
+            let ry = y * f64::from(cos_t) - x * f64::from(sin_t);
+            let uu = rx * f64::from(sx) + (ry * f64::from(freq)).sin() * f64::from(amp);
+            let vv = ry * f64::from(sy);
+            (uu, vv)
+        };
+        let inside_quad_disk = |uu: f64, vv: f64| -> bool {
+            let r = 10.0f64;
+            let ax = uu.abs();
+            let ay = vv.abs();
+            if ax > r || ay > r {
+                return false;
+            }
+            let t = 1.0 - (1.0 - ay / r).max(0.0).sqrt();
+            let x_edge = r * (1.0 - t * t);
+            ax < x_edge
+        };
+
+        let sub = 16usize;
+        let inv_n2 = 1.0 / ((sub * sub) as f64);
+        let mut max_err = 0.0f64;
+        for py in 0..h {
+            for px in 0..w {
+                let mut hits = 0usize;
+                for sy_i in 0..sub {
+                    let y_s = py as f64 - 0.5 + (sy_i as f64 + 0.5) / sub as f64;
+                    for sx_i in 0..sub {
+                        let x_s = px as f64 - 0.5 + (sx_i as f64 + 0.5) / sub as f64;
+                        let (uu, vv) = map_f64(x_s, y_s);
+                        if inside_quad_disk(uu, vv) {
+                            hits += 1;
+                        }
+                    }
+                }
+                let expected = hits as f64 * inv_n2;
+                let got = f64::from(actual[py * w + px]);
+                assert!(got.is_finite());
+                max_err = max_err.max((got - expected).abs());
+            }
+        }
+        assert!(
+            max_err < 0.025,
+            "warped & rotated coverage max error vs 16x16 f64 oracle: {max_err}"
+        );
+    }
+
+    #[test]
+    fn outline_coverage_at_map_matches_coverage_at_under_affine_and_nonlinear_warps() {
+        use crate::coord::Map;
+
+        let (w, h) = (36, 36);
+        let outline = quad_disk(0.0, 0.0, 8.0);
+        let base = outline.coverage();
+
+        // 1. Identity map.
+        let id = Map::id();
+        assert_eq!(
+            bake(base.at(&id).kernel(), w, h),
+            bake(&coverage_at(&outline, id.pair()), w, h),
+            "identity map mismatch"
+        );
+
+        // 2. Translate + rotate + anisotropic scale.
+        let affine = Map::translate(18.0, 18.0)
+            .then(Map::rotate(0.65))
+            .then(Map::scale(1.3, 0.8));
+        let via_at = bake(base.at(&affine).kernel(), w, h);
+        let via_direct = bake(&coverage_at(&outline, affine.pair()), w, h);
+        for (i, (&a, &b)) in via_at.iter().zip(&via_direct).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-4,
+                "affine .at mismatch at {i}: {a} vs {b}"
+            );
+        }
+
+        // 3. Nonlinear swirl warp.
+        let swirl = Map::translate(18.0, 18.0)
+            .then(Map::rotate(Kernel::x().hypot(&Kernel::y()).mul(&k(0.05))));
+        let via_at = bake(base.at(&swirl).kernel(), w, h);
+        let via_direct = bake(&coverage_at(&outline, swirl.pair()), w, h);
+        for (i, (&a, &b)) in via_at.iter().zip(&via_direct).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-4,
+                "swirl .at mismatch at {i}: {a} vs {b}"
+            );
+        }
+
+        // 4. Smooth + EvenOdd composed through Map.
+        let smooth_cov = outline.coverage_with(FillRule::EvenOdd, Filter::Smooth);
+        let via_at = bake(smooth_cov.at(&affine).kernel(), w, h);
+        let via_direct = bake(
+            &coverage_with(&outline, affine.pair(), FillRule::EvenOdd, Filter::Smooth),
+            w,
+            h,
+        );
+        for (i, (&a, &b)) in via_at.iter().zip(&via_direct).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-4,
+                "smooth .at mismatch at {i}: {a} vs {b}"
+            );
+        }
     }
 }

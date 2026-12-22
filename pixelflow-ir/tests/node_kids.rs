@@ -13,7 +13,7 @@ fn sum(slot: u8) -> Fold {
 fn uniform(arena: &mut ExprArena, default: f32) -> ExprId {
     let slot = arena.declare_uniform(UniformDecl {
         id: UniformIdentity::mint(),
-        default,
+        default: Some(default),
     });
     arena.push_uniform(slot)
 }
@@ -127,7 +127,7 @@ fn declaring_one_uniform_twice_is_one_slot() {
     let mut a = ExprArena::new();
     let decl = UniformDecl {
         id: UniformIdentity::mint(),
-        default: 0.25,
+        default: Some(0.25),
     };
     let first = a.declare_uniform(decl);
     let len = a.uniforms().len();
@@ -154,8 +154,14 @@ fn declaring_one_buffer_twice_is_one_slot() {
 fn one_uniform_identity_with_two_defaults_is_refused() {
     let mut a = ExprArena::new();
     let id = UniformIdentity::mint();
-    let _ = a.declare_uniform(UniformDecl { id, default: 1.0 });
-    let _ = a.declare_uniform(UniformDecl { id, default: 2.0 });
+    let _ = a.declare_uniform(UniformDecl {
+        id,
+        default: Some(1.0),
+    });
+    let _ = a.declare_uniform(UniformDecl {
+        id,
+        default: Some(2.0),
+    });
 }
 
 #[test]

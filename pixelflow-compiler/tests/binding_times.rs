@@ -17,7 +17,7 @@
 //! tests. This file pins the binding: keys, positions and rebinding.
 
 use pixelflow_compiler::kernel;
-use pixelflow_core::{ArityMismatch, Kernel, Lattice, Manifold, Uniform};
+use pixelflow_core::{ArityMismatch, Kernel, Lattice, Manifold, Uniform, WrongArguments};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
@@ -103,7 +103,11 @@ fn code_at_frame(k: &Kernel) -> *const u8 {
 #[test]
 fn a_record_parameter_is_one_uniform_per_field_in_declaration_order() {
     let k = boxed(UNIT, 1.0, 0.25);
-    let defaults: Vec<f32> = k.uniforms().iter().map(|u| u.default).collect();
+    let defaults: Vec<f32> = k
+        .uniforms()
+        .iter()
+        .map(|u| u.default.expect("the call's value"))
+        .collect();
     assert_eq!(defaults, [2.0, 1.0, 6.0, 4.0, 1.0, 0.25]);
     assert_eq!(Lattice::eval_at(&k, 3.0, 2.0), 1.0, "inside the box");
     assert_eq!(Lattice::eval_at(&k, 7.0, 2.0), 0.25, "right of it");
@@ -194,7 +198,7 @@ fn a_program_compiled_at_one_count_is_rebound_to_another() {
     let defaults: Vec<f32> = scaled_sum(UNIT, 5, 0.5)
         .uniforms()
         .iter()
-        .map(|u| u.default)
+        .map(|u| u.default.expect("the call's value"))
         .collect();
     assert_eq!(defaults, [2.0, 1.0, 6.0, 4.0, 5.0, 0.5]);
 
@@ -214,11 +218,11 @@ fn a_program_compiled_at_one_count_is_rebound_to_another() {
         );
     }
     let at_the_top = sum_to(16_777_216);
-    assert_eq!(at_the_top.uniforms()[0].default, 16_777_216.0);
+    assert_eq!(at_the_top.uniforms()[0].default, Some(16_777_216.0));
     SumToArgs { n: 16_777_216 }
         .write_into(&mut block)
         .expect("2^24 is a count");
-    assert_eq!(block.values(), [16_777_216.0]);
+    assert_eq!(block.values(), Ok(&[16_777_216.0][..]));
 }
 
 /// The host function refuses a count past 2²⁴, as `Kernel::over` refuses a
@@ -267,8 +271,8 @@ fn within<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     }
 }
 
-/// A block written by position is untyped: any `f32` reaches the count's
-/// slot, and one that names no count makes this fold NaN (L5), the loop not
+/// A block written by position is untyped: any finite `f32` reaches the
+/// count's slot, and one that names no count makes this fold NaN (L5), the loop not
 /// entered, so nothing hangs. (`2²⁴ + 1` cannot be written this way at all:
 /// no `f32` names it, `value_bounds_jit.rs`'s
 /// `the_f32_nearest_two_to_the_24_plus_one_is_two_to_the_24`.)
@@ -278,7 +282,13 @@ fn a_count_written_raw_outside_the_domain_is_nan() {
         let program = Manifold::compile(&sum_to(0), [1, 1]);
         let bound = &program;
         let mut block = program.block();
-        [16_777_218.0, f32::NAN, -1.0, 2.5, f32::INFINITY, 1e30]
+        for raw in [f32::NAN, f32::INFINITY] {
+            assert!(matches!(
+                block.set_declared([raw]),
+                Err(WrongArguments::Inadmissible(_))
+            ));
+        }
+        [16_777_218.0, -1.0, 2.5, 1e30]
             .into_iter()
             .map(|raw| {
                 block.set_declared([raw]).expect("one argument");
@@ -328,20 +338,20 @@ fn an_arity_mismatch_is_an_error() {
         a: 1.0,
         c: 2.0,
     };
-    assert_eq!(
+    assert!(matches!(
         skips_args.write_into(&mut block),
-        Err(ArityMismatch {
+        Err(WrongArguments::Arity(ArityMismatch {
             declared: 6,
             supplied: 3
-        })
-    );
-    assert_eq!(
+        }))
+    ));
+    assert!(matches!(
         block.set_declared([1.0; 7]),
-        Err(ArityMismatch {
+        Err(WrongArguments::Arity(ArityMismatch {
             declared: 6,
             supplied: 7
-        })
-    );
+        }))
+    ));
     assert_eq!(block.values(), program.block().values(), "nothing written");
 
     let beside = Uniform::new(1.0).kernel().add(&boxed(UNIT, 1.0, 0.0));
@@ -351,14 +361,80 @@ fn an_arity_mismatch_is_an_error() {
         fg: 1.0,
         bg: 0.0,
     };
-    assert_eq!(
-        boxed_args.write_into(&mut program.block()),
-        Err(ArityMismatch {
-            declared: 7,
-            supplied: 6
-        }),
+    assert!(
+        matches!(
+            boxed_args.write_into(&mut program.block()),
+            Err(WrongArguments::Arity(ArityMismatch {
+                declared: 7,
+                supplied: 6
+            }))
+        ),
         "the uniform's argument is declared first, then boxed's six"
     );
+}
+
+/// Two entries alike in everything but which entry they are.
+mod look_alikes {
+    pixelflow_compiler::kernel! {
+        pub fn dimmed(level: f32, floor: f32) -> f32 { X * level + floor }
+        pub fn raised(level: f32, floor: f32) -> f32 { X + level * floor }
+    }
+}
+
+/// An entry's `Args` are refused by another entry's program that declares as
+/// many arguments, by the same names: the refusal says which, and nothing is
+/// written. They used to bind, and draw.
+#[test]
+fn an_entrys_args_are_refused_by_another_entry_of_the_same_arity() {
+    use look_alikes::{DimmedArgs, dimmed, raised};
+    let args = DimmedArgs {
+        level: 9.0,
+        floor: 9.0,
+    };
+    for kernel in [
+        raised(2.0, 3.0),
+        Kernel::constant(0.5).add(&raised(2.0, 3.0)),
+        Uniform::new(1.0).kernel().add(&Uniform::new(2.0).kernel()),
+    ] {
+        let program = Manifold::compile(&kernel, [1, 1]);
+        let mut block = program.block();
+        let refusal = args.write_into(&mut block).expect_err("not dimmed's");
+        assert!(matches!(refusal, WrongArguments::Parameter { .. }));
+        assert!(refusal.to_string().contains("`dimmed.level`"), "{refusal}");
+        assert_eq!(block.values(), program.block().values(), "nothing written");
+    }
+    let program = Manifold::compile(&raised(2.0, 3.0), [1, 1]);
+    let refusal = args.write_into(&mut program.block()).expect_err("raised");
+    assert!(refusal.to_string().contains("`raised.level`"), "{refusal}");
+
+    let program = Manifold::compile(&dimmed(2.0, 3.0), [1, 1]);
+    args.write_into(&mut program.block()).expect("dimmed's own");
+}
+
+/// Two entries spelled exactly alike.
+mod here {
+    pixelflow_compiler::kernel! { pub fn hero(level: f32) -> f32 { X * level } }
+}
+mod there {
+    pixelflow_compiler::kernel! { pub fn hero(level: f32) -> f32 { X + level } }
+}
+
+/// Which parameter an argument is does not depend on how it is spelled.
+#[test]
+fn an_entrys_args_are_refused_by_another_entry_of_the_same_name() {
+    let program = Manifold::compile(&there::hero(1.0), [1, 1]);
+    let refusal = here::HeroArgs { level: 2.0 }.write_into(&mut program.block());
+    assert!(matches!(refusal, Err(WrongArguments::Parameter { .. })));
+    there::HeroArgs { level: 2.0 }
+        .write_into(&mut program.block())
+        .expect("its own");
+}
+
+/// A record's fields are named as the entry reads them.
+#[test]
+fn a_records_field_is_named_by_its_path() {
+    let named = boxed(UNIT, 1.0, 0.0).uniforms()[0].id.to_string();
+    assert!(named.starts_with("`boxed.b."), "{named}");
 }
 
 /// A kernel the entry's is composed into, beside kernels with no arguments

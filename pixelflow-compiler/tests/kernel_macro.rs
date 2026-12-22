@@ -193,7 +193,11 @@ fn a_const_item_folds_and_an_f32_argument_is_a_uniform() {
     assert!((Lattice::eval_at(&folded, 5.0, 0.0) - 8.0).abs() < 1e-5);
 
     let k = kernel!(|cx: f32, r: f32| (X - cx) * r)(1.0, 2.0);
-    let defaults: Vec<f32> = k.uniforms().iter().map(|u| u.default).collect();
+    let defaults: Vec<f32> = k
+        .uniforms()
+        .iter()
+        .map(|u| u.default.expect("the call's value"))
+        .collect();
     assert_eq!(defaults, [1.0, 2.0], "each parameter is an argument");
     assert!((Lattice::eval_at(&k, 5.0, 0.0) - 8.0).abs() < 1e-5);
 }

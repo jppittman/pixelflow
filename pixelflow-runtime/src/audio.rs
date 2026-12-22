@@ -29,11 +29,8 @@ use actor_scheduler::spsc::{SpscReceiver, SpscSender, spsc_channel};
 use actor_scheduler::{HandlerError, mealy::PortTarget, spsc::TrySendError};
 pub(crate) mod backend;
 mod domain;
-mod management;
 pub use domain::AudioDomain;
 use domain::SampleDomain;
-pub(crate) use management::AudioWindows;
-pub use management::{AudioManagement, WindowError, WindowGrant, WindowLease};
 use pixelflow_core::{Kernel, Lattice, Manifold};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
@@ -81,12 +78,6 @@ impl PortTarget<Sound> for AudioWindow {
 }
 
 impl AudioWindow {
-    fn retire(&self) {
-        self.generation
-            .try_update(Ordering::Release, Ordering::Relaxed, |n| n.checked_add(1))
-            .expect("audio generation overflow");
-    }
-
     /// Replace this window at the next device pull. Presenting the same
     /// sound restarts it. Present [Sound::ZERO] to stop without closing.
     /// The last sound queued before a pull wins.
@@ -541,7 +532,7 @@ impl AudioTarget {
         self.render_frames(output, 1, |v| v);
     }
 
-    fn render_frames<T: Copy>(
+    pub(crate) fn render_frames<T: Copy>(
         &mut self,
         output: &mut [T],
         channels: usize,
