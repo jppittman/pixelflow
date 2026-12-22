@@ -12,8 +12,8 @@ use super::items::no_collection_types;
 use super::with::{convert_with, is_sentinel, sentinel_span};
 use crate::ast::{
     Arity, BinaryExpr, BinaryOp, CallExpr, ClampExpr, Expr, FieldExpr, IfExpr, LiteralExpr, Method,
-    MethodCallExpr, Name, PLAN, ProjectExpr, Projection, RecordExpr, UnaryExpr, UnaryOp,
-    arity_mismatch,
+    MethodCallExpr, Name, PLAN, PRIMITIVES, ProjectExpr, Projection, RecordExpr, UnaryExpr,
+    UnaryOp, arity_mismatch,
 };
 use proc_macro2::Span;
 use syn::spanned::Spanned;
@@ -617,7 +617,8 @@ fn names_a_clamp(path: &syn::ExprPath) -> Option<&syn::Ident> {
         && path.path.leading_colon.is_none()
         && number.arguments.is_empty()
         && clamp.arguments.is_empty();
-    (plain && clamp.ident == "clamp").then_some(&number.ident)
+    let primitive = PRIMITIVES.iter().any(|name| number.ident == name);
+    (plain && !primitive && clamp.ident == "clamp").then_some(&number.ident)
 }
 
 /// A call names its callee and nothing else: the types of a helper are its

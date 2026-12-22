@@ -374,7 +374,10 @@ impl<'a> FnAnalyzer<'a> {
         let Some(id) = self.items.def.number_id(name) else {
             return Err(syn::Error::new(
                 name.span(),
-                format!("`{name}` is not a number type of this `kernel!` block"),
+                format!(
+                    "`{name}` is not a number type of this `kernel!` block\n\
+                     help: a value is held to two bounds by a method, `x.clamp(lo, hi)`"
+                ),
             ));
         };
         if !self.known.ranges.contains_key(&Name::of(name)) {
@@ -416,10 +419,11 @@ impl<'a> FnAnalyzer<'a> {
             };
             return Err(arity_mismatch(name.span(), Name::of(name), arity));
         };
+        let what = format!("a `{name}` is made from an `f32`");
         if let Some(known) = self.known_value(value)? {
-            return self.admit(known, id, value.span());
+            return self.admit(known, (id, &what), value.span());
         }
-        self.expect(value, Ty::F32, &format!("a `{name}` is made from an `f32`"))?;
+        self.expect(value, Ty::F32, &what)?;
         Ok(Ty::Number(id))
     }
 
@@ -448,7 +452,7 @@ impl<'a> FnAnalyzer<'a> {
     }
 
     /// `value` as the number type `id`, checked here since it is known here.
-    fn admit(&self, value: f32, id: NumberId, span: Span) -> syn::Result<Ty> {
+    fn admit(&self, value: f32, (id, what): (NumberId, &str), span: Span) -> syn::Result<Ty> {
         let name = &self.items.def.number(id).name;
         let range = self.known.ranges.get(&Name::of(name));
         let (inside, which) = match range {
@@ -460,7 +464,11 @@ impl<'a> FnAnalyzer<'a> {
         }
         Err(syn::Error::new(
             span,
-            format!("{value} is not a `{name}`, which is {which}"),
+            format!(
+                "{value} is not a `{name}`, which is {which}\n\
+                 \n\
+                 note: {what}"
+            ),
         ))
     }
 
@@ -1255,7 +1263,7 @@ impl<'a> FnAnalyzer<'a> {
         if let Ty::Number(id) = want
             && let Some(value) = self.known_value(expr)?
         {
-            return self.admit(value, id, expr.span());
+            return self.admit(value, (id, what), expr.span());
         }
         if matches!(want, Ty::F32 | Ty::Field(_) | Ty::U32 | Ty::Number(_)) {
             match expr {

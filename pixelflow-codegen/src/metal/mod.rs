@@ -364,7 +364,7 @@ impl<T> Program<T> {
             .iter()
             .position(|id| *id == uniform.identity())
             .ok_or("unknown Metal uniform")?;
-        self.args.set(index, uniform.identity().admit(value)?);
+        self.args.set(index, value)?;
         Ok(())
     }
 

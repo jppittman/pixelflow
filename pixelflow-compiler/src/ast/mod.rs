@@ -156,7 +156,7 @@ pub(crate) use expr::{
 };
 pub(crate) use name::{LibraryMethod, Method, Name, Projection, same_name};
 pub(crate) use scopes::Scopes;
-pub(crate) use types::{FunctionType, bare_name, is_f32};
+pub(crate) use types::{FunctionType, PRIMITIVES, bare_name, is_f32};
 
 /// The plan that owns the constructs the front end refuses by phase: a
 /// refusal of one names the phase that brings it.

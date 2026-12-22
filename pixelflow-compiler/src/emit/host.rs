@@ -342,7 +342,9 @@ fn emit_args(entry: &FnItem, scalars: &[Scalar]) -> TokenStream {
             ///
             /// When `block`'s program declares any other arguments: it was
             /// compiled from some other kernel, or from this one composed
-            /// beside one that has its own. Nothing is written.
+            /// beside one that has its own; or when a value is not one its
+            /// parameter takes, NaN and the infinities among them. Nothing is
+            /// written.
             #vis fn write_into(
                 &self,
                 block: &mut ::pixelflow_core::UniformBlock,

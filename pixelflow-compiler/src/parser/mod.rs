@@ -126,8 +126,8 @@
 //! struct; every other item keeps only its doc comments.
 //!
 //! Refused here, with a span, at the token: an item that is not a `struct`, a
-//! `const` or a `fn`; a record that is generic, a tuple struct or a unit
-//! struct, and a `repr` or a `cfg` on a record or its field (§1.3); an
+//! `const` or a `fn`; a record that is generic, a tuple struct that is not a
+//! number type or a unit struct, and a `repr` or a `cfg` on a record or its field (§1.3); an
 //! attribute other than a doc comment on a `const` or a `fn`; generics on
 //! any item; a function, spelled any way, as a
 //! parameter of the closure form (rustc's E0562 of an `impl` type: an entry
@@ -162,7 +162,7 @@
 //!
 //! Parsed, and refused by `sema`: an unbound name, `Z` and `W` among them; a coordinate in
 //! a helper; a call to an unknown function; recursion; a
-//! type error, including a record field of any type other than `f32`,
+//! type error, including a record field of any type other than `f32` or a number type,
 //! a missing, duplicate or unknown field, an empty record returned by an
 //! entry, or arithmetic or comparison on a record; an `as` of anything but a
 //! `usize` name; an integer an `f32` does not hold exactly where a value is
@@ -203,8 +203,8 @@
 //! ```ignore
 //! /// Implemented by `parser::parse`.
 //! trait Parse {
-//!     /// The `KernelDef` the tokens spell: `|params| expr` is `Closure`; a `syn::File` of
-//!     /// `struct`, `const` and `fn` items is `Items`, lists in declaration order. Total over
+//!     /// The `KernelDef` the tokens spell: `|params| expr` is `Closure`; a list of
+//!     /// number type, record, `const` and `fn` items is `Items`, lists in declaration order. Total over
 //!     /// the module doc's grammar; every other token is `Err` at that token with the listed
 //!     /// text, and nothing is carried along for a later stage to refuse. A method is resolved
 //!     /// once (`Method::resolve`), a projection by name at arity one, a float rounded once,

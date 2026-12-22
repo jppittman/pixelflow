@@ -233,8 +233,7 @@ impl UniformBlock {
     /// NaN, infinite, or outside its parameter's range.
     pub fn set(&mut self, u: Uniform, v: f32) -> Result<(), WrongArguments> {
         let i = self.offset(u)?;
-        let v = u.identity().admit(v)?;
-        Arc::make_mut(&mut self.values).set(i, v);
+        Arc::make_mut(&mut self.values).set(i, v)?;
         Ok(())
     }
 
@@ -284,9 +283,10 @@ impl UniformBlock {
         let block = Arc::make_mut(&mut self.values);
         for (supplied, (argument, offset)) in declared.iter().enumerate() {
             let value = values.next().ok_or_else(|| mismatch(supplied))?;
-            let value = argument.admit(value)?;
-            if let Some(offset) = *offset {
-                block.set(offset, value);
+            match *offset {
+                Some(offset) => block.set(offset, value)?,
+                // Taken and dropped, but still this argument's.
+                None => argument.admit(value).map(drop)?,
             }
         }
         match values.count() {
@@ -304,8 +304,8 @@ impl UniformBlock {
     ///
     /// # Errors
     ///
-    /// [`WrongArguments`] when the kernel declares any others, or a value is not
-    /// finite. Nothing is written.
+    /// [`WrongArguments`] when the kernel declares any others, or one does not
+    /// take its value. Nothing is written.
     pub fn set_parameters<const N: usize>(
         &mut self,
         parameters: &'static [Parameter; N],

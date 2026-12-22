@@ -243,7 +243,9 @@ sugar for a block with one entry.
   `Default`, and a number type keeps only its doc comments, because a derive
   could make a value nothing checked.
 - **At every write** the range is checked again: each parameter carries its
-  type's (`Parameter::range`), so a write by position is refused too.
+  type's (`UniformIdentity::range`), and every backend's argument block is one
+  type (`Bindings`) that refuses what its argument does not take. A saved
+  pixel image carries the ranges as well.
 - **What it does not promise.** Only a value the host supplies is known to be
   in range. One made in a body is as good as the arithmetic behind it: a
   `Height(e)` is not checked for overflow, and `Pulse::clamp` of a NaN pixel

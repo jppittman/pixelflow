@@ -2,20 +2,23 @@
 //!
 //! One type for every backend's argument block, so "an argument nobody set"
 //! has one meaning: the block will not give up its values
-//! ([`Bindings::values`]) until each argument has one.
+//! ([`Bindings::values`]) until each argument has one. And "a value it does not
+//! take" has one: [`Bindings::set`] is the only way in, and refuses it.
 
 use crate::Uniform;
 use crate::arena::{UniformDecl, UniformIdentity};
-use alloc::vec::Vec;
+use alloc::{sync::Arc, vec::Vec};
 
 /// One value per argument of a linked program, in block order.
 #[derive(Clone, Debug)]
 pub struct Bindings {
     values: Vec<f32>,
-    /// Which argument each slot is while it is open, and how many are. What
-    /// `values` holds at an open slot is never handed out. Empty once none is
-    /// open, so a bound block is its values and costs no more to copy.
-    open: Vec<Option<UniformIdentity>>,
+    /// Which argument each slot is. Shared, so that a copy of a block copies
+    /// its values and no more.
+    arguments: Arc<[UniformIdentity]>,
+    /// Which slots are open, and how many. What `values` holds at an open slot
+    /// is never handed out. Empty once none is open.
+    open: Vec<bool>,
     remaining: usize,
 }
 
@@ -25,15 +28,15 @@ impl Bindings {
     #[must_use]
     pub fn new(decls: &[UniformDecl]) -> Self {
         let remaining = decls.iter().filter(|d| d.default.is_none()).count();
-        let open = |d: &UniformDecl| d.default.is_none().then_some(d.id);
         Self {
             values: decls
                 .iter()
                 .map(|d| d.default.unwrap_or(f32::NAN))
                 .collect(),
+            arguments: decls.iter().map(|d| d.id).collect(),
             open: match remaining {
                 0 => Vec::new(),
-                _ => decls.iter().map(open).collect(),
+                _ => decls.iter().map(|d| d.default.is_none()).collect(),
             },
             remaining,
         }
@@ -41,23 +44,23 @@ impl Bindings {
 
     /// Bind `value` at `slot`.
     ///
+    /// # Errors
+    ///
+    /// [`Inadmissible`] when the argument there does not take `value`; the
+    /// slot is as it was.
+    ///
     /// # Panics
     ///
-    /// Panics if the program has no such slot, or on a value that is not
-    /// finite: a caller that knows which argument it is refuses it by name
-    /// first ([`UniformIdentity::admit`]).
-    pub fn set(&mut self, slot: usize, value: f32) {
-        assert!(
-            value.is_finite(),
-            "{value} supplied for slot {slot}: an argument is a finite number"
-        );
-        self.values[slot] = value;
-        if self.remaining > 0 && self.open[slot].take().is_some() {
+    /// Panics if the program has no such slot.
+    pub fn set(&mut self, slot: usize, value: f32) -> Result<(), Inadmissible> {
+        self.values[slot] = self.arguments[slot].admit(value)?;
+        if self.remaining > 0 && core::mem::take(&mut self.open[slot]) {
             self.remaining -= 1;
             if self.remaining == 0 {
                 self.open = Vec::new();
             }
         }
+        Ok(())
     }
 
     /// What `slot` holds: `None` while it is open.
@@ -69,7 +72,7 @@ impl Bindings {
     pub fn get(&self, slot: usize) -> Option<f32> {
         let value = self.values[slot];
         match self.open.get(slot) {
-            Some(Some(_)) => None,
+            Some(true) => None,
             _ => Some(value),
         }
     }
@@ -83,7 +86,36 @@ impl Bindings {
         if self.remaining == 0 {
             return Ok(&self.values);
         }
-        Err(OpenArguments(self.open.iter().copied().flatten().collect()))
+        let open = self.arguments.iter().zip(&self.open);
+        Err(OpenArguments(
+            open.filter(|(_, open)| **open).map(|(id, _)| *id).collect(),
+        ))
+    }
+
+    /// This block with each slot at the value `from` holds for the same
+    /// argument, which is at `slots` there.
+    ///
+    /// # Errors
+    ///
+    /// [`OpenArguments`] while any argument of `from` has no value.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `slots` does not name this block's arguments in order.
+    pub fn filled(&self, from: &Self, slots: &[usize]) -> Result<Self, OpenArguments> {
+        let values = from.values()?;
+        assert!(
+            self.arguments
+                .iter()
+                .eq(slots.iter().map(|&slot| &from.arguments[slot])),
+            "a block filled with another's arguments"
+        );
+        Ok(Self {
+            values: slots.iter().map(|&slot| values[slot]).collect(),
+            arguments: Arc::clone(&self.arguments),
+            open: Vec::new(),
+            remaining: 0,
+        })
     }
 
     /// How many arguments the program reads.
@@ -131,11 +163,6 @@ impl core::fmt::Display for Inadmissible {
 impl core::error::Error for Inadmissible {}
 
 impl UniformIdentity {
-    /// Its parameter's range, when it has one.
-    fn range(self) -> Option<[f32; 2]> {
-        self.parameter()?.range
-    }
-
     /// `value`, as this argument's.
     ///
     /// # Errors
@@ -143,28 +170,14 @@ impl UniformIdentity {
     /// [`Inadmissible`] when it is NaN, infinite, or outside the parameter's
     /// range.
     pub fn admit(self, value: f32) -> Result<f32, Inadmissible> {
-        let inside = match self.range() {
-            Some([lo, hi]) => (lo..=hi).contains(&value),
-            None => value.is_finite(),
-        };
-        if inside {
+        let in_range = |[lo, hi]: [f32; 2]| (lo..=hi).contains(&value);
+        if value.is_finite() && self.range().is_none_or(in_range) {
             return Ok(value);
         }
         Err(Inadmissible {
             argument: self,
             value,
         })
-    }
-}
-
-/// Values with nothing open, for a block laid out from one already checked.
-impl FromIterator<f32> for Bindings {
-    fn from_iter<I: IntoIterator<Item = f32>>(values: I) -> Self {
-        Self {
-            values: values.into_iter().collect(),
-            open: Vec::new(),
-            remaining: 0,
-        }
     }
 }
 
@@ -246,16 +259,34 @@ mod tests {
             "{refusal}"
         );
 
-        block.set(2, 5.0);
+        block.set(2, 5.0).expect("a number");
         let refusal = block.values().expect_err("one is open").to_string();
         assert!(
             refusal.contains("hero.pose") && !refusal.contains("hero.lift"),
             "{refusal}"
         );
 
-        block.set(0, 0.0);
+        block.set(0, 0.0).expect("a number");
         assert_eq!(block.values(), Ok(&[0.0, 2.0, 5.0][..]));
-        block.set(0, 1.0);
+        block.set(0, 1.0).expect("a number");
         assert_eq!(block.get(0), Some(1.0), "a set argument stays set");
+    }
+    /// A write by slot is held to the argument's range, and an infinity is no
+    /// number whatever the range says.
+    #[test]
+    fn a_write_by_slot_is_held_to_the_range() {
+        static PULSE: Parameter = Parameter {
+            of: "hero",
+            name: "pulse",
+            range: Some([1.0, f32::INFINITY]),
+        };
+        let mut block = Bindings::new(&[Uniform::open(&PULSE).decl()]);
+        for value in [0.5, f32::NAN, f32::INFINITY] {
+            let refusal = block.set(0, value).expect_err("no pulse").to_string();
+            assert!(refusal.contains("`hero.pulse`"), "{refusal}");
+        }
+        assert_eq!(block.get(0), None, "still open");
+        block.set(0, 1.0).expect("the least");
+        assert_eq!(block.values(), Ok(&[1.0][..]));
     }
 }

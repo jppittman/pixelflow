@@ -2,8 +2,8 @@
 //! sees, and `Ty`, the type a body's every name and expression has.
 
 use crate::ast::{
-    FnItem, FunctionType, KernelDef, Name, NumberId, PLAN, Param, Projection, RecordField,
-    RecordId, Reduction, Role, bare_name, same_name,
+    FnItem, FunctionType, KernelDef, Name, NumberId, PLAN, PRIMITIVES, Param, Projection,
+    RecordField, RecordId, Reduction, Role, bare_name, same_name,
 };
 use pixelflow_ir::OpKind;
 use proc_macro2::Span;
@@ -343,6 +343,14 @@ impl<'a> Items<'a> {
         let numbers = def.numbers().iter().map(|number| &number.name);
         for name in numbers.chain(def.records().iter().map(|record| &record.name)) {
             items.refuse_a_taken_name(name)?;
+            if PRIMITIVES.iter().any(|primitive| name == primitive) {
+                return Err(syn::Error::new(
+                    name.span(),
+                    format!(
+                        "`{name}` is a type of the language; a struct cannot be named after it"
+                    ),
+                ));
+            }
             items.structs.insert(Name::of(name));
         }
         for record in def.records() {

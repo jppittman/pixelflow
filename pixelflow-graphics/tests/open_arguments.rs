@@ -94,7 +94,7 @@ fn a_scene_refuses_nan_at_bind_and_draws_on() {
     });
 }
 
-#[cfg(all(feature = "metal", target_os = "macos"))]
+#[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: Metal scene test
 #[test]
 fn a_metal_scene_refuses_nan_at_bind_and_draws_on() {
     refuses_nan_and_draws_on(Lattice::new([4, 4]).on(pixelflow_core::Metal), |scene| {

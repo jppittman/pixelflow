@@ -1,7 +1,8 @@
 //! Build-local transport of a linked expression and its open table producers.
 //! Slots cross the boundary, process-local identities and executable code do not.
 //! An argument's name goes with its identity: one that arrives with no value
-//! still has to be bound, and is refused by number.
+//! still has to be bound, and is refused by number. Its range does cross,
+//! and still holds it.
 use super::term::{byte, number, word};
 use super::{DiscreteParam, Manifold, PlaneCache, UniformBlock};
 use alloc::{sync::Arc, vec::Vec};
@@ -58,6 +59,13 @@ fn write(out: &mut Vec<u8>, field: &Kernel, planes: &[Recipe]) {
                 out.extend(value.to_le_bytes());
             }
         }
+        match u.id.range() {
+            None => out.push(0),
+            Some(ends) => {
+                out.push(1);
+                out.extend(ends.iter().flat_map(|end| end.to_le_bytes()));
+            }
+        }
     }
     super::term::write(out, &a, root);
 }
@@ -87,13 +95,19 @@ fn read(input: &mut &[u8], recipes: &mut Vec<Recipe>) -> Kernel {
         }
     }
     for _ in 0..number(input) {
+        let default = match byte(input) {
+            0 => None,
+            1 => Some(f32::from_bits(number(input))),
+            other => panic!("invalid scene uniform {other}"),
+        };
+        let range = match byte(input) {
+            0 => None,
+            1 => Some([number(input), number(input)].map(f32::from_bits)),
+            other => panic!("invalid scene range {other}"),
+        };
         a.declare_uniform(UniformDecl {
-            id: UniformIdentity::mint(),
-            default: match byte(input) {
-                0 => None,
-                1 => Some(f32::from_bits(number(input))),
-                other => panic!("invalid scene uniform {other}"),
-            },
+            id: UniformIdentity::mint().within(range),
+            default,
         });
     }
     let field = super::term::read(input, a);
@@ -118,7 +132,7 @@ pub struct PixelImage {
 #[must_use]
 pub fn encode_pixels(field: &Kernel, planes: &[Recipe], extent: [u32; 2]) -> PixelImage {
     let shape = LatticeShape::new(extent);
-    let mut out = b"PFP2".to_vec();
+    let mut out = b"PFP3".to_vec();
     for n in extent {
         word(&mut out, n as usize);
     }
@@ -236,7 +250,7 @@ impl Drawing {
     /// Restore a build-local image. Compile the final pixel program on first use.
     #[must_use]
     pub fn new(image: &[u8]) -> Self {
-        let mut bytes = image.strip_prefix(b"PFP2").expect("expected a pixel image");
+        let mut bytes = image.strip_prefix(b"PFP3").expect("expected a pixel image");
         let extent = [number(&mut bytes), number(&mut bytes)];
         assert!(!extent.contains(&0), "empty pixel image");
         let mut recipes = Vec::new();
@@ -262,6 +276,11 @@ impl Drawing {
         self.cache.capture_with(&self.field, dispatch)
     }
     /// Apply the image's declared arguments to a pixel frame.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `args` is not one value per argument, or holds one its
+    /// argument does not take.
     pub fn bind(&mut self, extent: [u32; 2], args: &[f32]) -> Manifold {
         assert_eq!(self.shaders.extent, extent, "image extent changed");
         let (program, block) = self.simd.get_or_insert_with(|| {
@@ -270,9 +289,9 @@ impl Drawing {
             (program, block)
         });
 
-        block
-            .set_declared(args.iter().copied())
-            .expect("scene uniform arity");
+        if let Err(refused) = block.set_declared(args.iter().copied()) {
+            panic!("scene arguments: {refused}");
+        }
         program.with_uniforms(block)
     }
 }

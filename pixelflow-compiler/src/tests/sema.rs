@@ -1476,6 +1476,14 @@ fn a_number_type_is_not_another() {
             "both arms of an `if` have the same type",
         ),
         (
+            quote! { pub fn f(p: Pulse) -> f32 { let v = if X < 0.0 { p } else { 0.0 }; v } },
+            "both arms of an `if` have the same type",
+        ),
+        (
+            quote! { struct usize(f32); pub fn f(n: usize) -> f32 { n } },
+            "`usize` is a type of the language",
+        ),
+        (
             quote! { pub fn f(level: f32) -> f32 { Pulse(level) } },
             "`Pulse(…)` does not check the value",
         ),
