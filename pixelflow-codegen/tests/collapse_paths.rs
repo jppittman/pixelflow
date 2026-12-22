@@ -69,11 +69,11 @@ fn uniforms_are_read_from_the_context() {
     let mut a = ExprArena::new();
     let u0 = a.declare_uniform(UniformDecl {
         id: UniformIdentity::mint(),
-        default: 0.0,
+        default: Some(0.0),
     });
     let u1 = a.declare_uniform(UniformDecl {
         id: UniformIdentity::mint(),
-        default: 0.0,
+        default: Some(0.0),
     });
     let x = a.push_var(0);
     let y = a.push_var(1);

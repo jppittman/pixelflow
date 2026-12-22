@@ -118,7 +118,7 @@ fn compare_strips(
             let (label, tile, p) = cases[i];
             let width = tile[0] as usize;
             for (v, d) in values[p.axes.len()..].iter_mut().zip(link.uniforms()) {
-                *v = d.default;
+                *v = d.default.expect("a searched shader's argument has a value");
             }
             let start = std::time::Instant::now();
             for x in (0..w).step_by(width) {

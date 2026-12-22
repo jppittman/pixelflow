@@ -170,7 +170,7 @@ pub struct Program<T = f32> {
     handle: u32,
     extent: [u32; 2],
     identities: Vec<pixelflow_ir::arena::UniformIdentity>,
-    args: Vec<f32>,
+    args: pixelflow_ir::Bindings,
     out: Vec<T>,
 }
 
@@ -221,14 +221,15 @@ impl Program<Surface> {
             None => (std::ptr::null_mut(), 0),
         };
         let mut message = [0u8; DIAGNOSTIC_BYTES];
+        let args = self.args.values()?;
         // SAFETY: args and optional readback buffer remain borrowed for the synchronous bridge call.
         let ok = unsafe {
             pf_wg_render(
                 self.handle,
                 w,
                 h,
-                self.args.as_ptr(),
-                self.args.len(),
+                args.as_ptr(),
+                args.len(),
                 ptr,
                 len,
                 message.as_mut_ptr(),
@@ -256,7 +257,7 @@ impl<T: Copy + Default> Program<T> {
         let dispatch = Dispatch {
             handle: self.handle,
             extent: self.extent,
-            args: &self.args,
+            args: self.args.values()?,
             inputs: Vec::new(),
         };
         execute(&[dispatch], &mut self.out)?;
@@ -339,7 +340,7 @@ impl<'a> Batch<'a> {
         self.0.push(Dispatch {
             handle: program.handle,
             extent: program.extent,
-            args: &program.args,
+            args: program.args.values()?,
             inputs: ordered,
         });
         Ok(Input::Output(id))
@@ -448,7 +449,7 @@ impl<T> Program<T> {
             handle,
             extent,
             identities: plan.uniforms.iter().map(|u| u.id).collect(),
-            args: plan.uniforms.iter().map(|u| u.default).collect(),
+            args: pixelflow_ir::Bindings::new(&plan.uniforms),
             out: Vec::new(),
         })
     }
@@ -460,7 +461,7 @@ impl<T> Program<T> {
             .iter()
             .position(|id| *id == uniform.identity())
             .ok_or("unknown WebGPU uniform")?;
-        self.args[index] = value;
+        self.args.set(index, value);
         Ok(())
     }
 }

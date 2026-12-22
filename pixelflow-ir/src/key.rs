@@ -1102,7 +1102,7 @@ mod tests {
         let decls: Vec<UniformDecl> = (0..ARGUMENTS)
             .map(|i| UniformDecl {
                 id: UniformIdentity::mint(),
-                default: i as f32,
+                default: Some(i as f32),
             })
             .collect();
         // A balanced sum over every argument, the last leaf reading `last`.

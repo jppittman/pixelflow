@@ -94,6 +94,26 @@ fn extracted_producers_share_the_team_and_publish_before_sampling() {
 }
 
 #[test]
+fn an_open_argument_crosses_an_image_open() {
+    use crate::{Lattice, Uniform, lattice::manifold::image};
+    static POSE: pixelflow_ir::arena::Parameter = pixelflow_ir::arena::Parameter {
+        of: "hero",
+        name: "pose",
+    };
+    let (pose, glow) = (Uniform::open(&POSE), Uniform::new(4.));
+    let field = crate::Kernel::x().add(&pose.kernel()).add(&glow.kernel());
+    let bytes = image::encode_pixels(&field, &[], [3, 2]).bytes;
+    let restored = image::Drawing::new(&bytes).capture(|_, _| panic!("no planes"));
+    let program = Lattice::index(3).compile(&restored);
+    let mut block = program.block();
+    assert!(block.values().is_err());
+    let defaults: Vec<_> = restored.uniforms().iter().map(|u| u.default).collect();
+    assert_eq!(defaults.iter().flatten().collect::<Vec<_>>(), [&4.]);
+    block.set_declared([1., 4.]).expect("two arguments");
+    assert!(block.values().is_ok());
+}
+
+#[test]
 fn long_single_row_preserves_centres_and_padding() {
     let width = 4 * Manifold::SPAN_WORDS + 7;
     let field = crate::Kernel::x().add(&crate::Kernel::y());

@@ -801,7 +801,7 @@ mod tests {
     fn a_duplicated_subterm_and_a_shared_one_are_one_entry() {
         let decl = UniformDecl {
             id: UniformIdentity::mint(),
-            default: 0.25,
+            default: Some(0.25),
         };
         let shared = {
             let mut a = ExprArena::new();
@@ -841,7 +841,7 @@ mod tests {
     fn one_argument_read_twice_and_two_arguments_are_two_entries() {
         let decl = |default| UniformDecl {
             id: UniformIdentity::mint(),
-            default,
+            default: Some(default),
         };
         let one_argument = {
             let mut a = ExprArena::new();
@@ -896,7 +896,7 @@ mod tests {
     fn circle_of(declared_first: bool) -> (Kernel, [UniformDecl; 3]) {
         let decl = |default| UniformDecl {
             id: UniformIdentity::mint(),
-            default,
+            default: Some(default),
         };
         let (cx, cy, r) = (decl(0.0), decl(0.0), decl(1.0));
         let mut a = ExprArena::new();
@@ -1017,7 +1017,7 @@ mod tests {
     fn a_declared_but_unread_uniform_links() {
         let decl = |default| UniformDecl {
             id: UniformIdentity::mint(),
-            default,
+            default: Some(default),
         };
         let (phase, scale) = (decl(0.0), decl(2.0));
         let mut a = ExprArena::new();

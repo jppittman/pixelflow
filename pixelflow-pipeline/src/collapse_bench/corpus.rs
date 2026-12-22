@@ -229,7 +229,11 @@ pub fn encode(kernel: &CollapseKernel) -> String {
             // The Z axis used to serve that role; it was the same thing
             // wearing a coordinate's name.
             (ExprData::Uniform(u), _) => {
-                writeln!(out, "A {}", arena.uniform_decl(*u).default.to_bits())
+                let value = arena
+                    .uniform_decl(*u)
+                    .default
+                    .expect("corpus: a recorded argument has a value");
+                writeln!(out, "A {}", value.to_bits())
             }
             (ExprData::Const(v), _) => writeln!(out, "C {}", v.bits()),
             // A declared buffer slot. `id.0` is the *arena's* slot index, not

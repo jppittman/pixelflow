@@ -251,7 +251,9 @@ kernel! {
   order). Even unread parameters keep their declared slot position.
 - Calling `entry(defaults...)` returns a `Kernel` whose uniforms default to
   those values, and generates `struct <UpperCamelCaseEntry>Args` with
-  `write_into(&mut block) -> Result<(), ArityMismatch>`.
+  `write_into(&mut block) -> Result<(), WrongArguments>`. A block of any
+  other entry's program is refused: by the count, or by the parameter that
+  is not its own.
 - Entries taking `impl Fn(...)` parameters do **not** generate an `Args` struct
   (their uniform list concatenates the entry's own uniforms followed by each
   kernel argument's uniforms in parameter order).

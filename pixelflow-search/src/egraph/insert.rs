@@ -635,7 +635,7 @@ mod tests {
         let mut arena = ExprArena::new();
         let slot = arena.declare_uniform(UniformDecl {
             id: UniformIdentity::mint(),
-            default: 3.0,
+            default: Some(3.0),
         });
         let lo = arena.push_uniform(slot);
         let body = arena.push_var(0);

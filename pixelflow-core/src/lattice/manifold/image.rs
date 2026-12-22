@@ -1,5 +1,7 @@
 //! Build-local transport of a linked expression and its open table producers.
 //! Slots cross the boundary, process-local identities and executable code do not.
+//! An argument's name goes with its identity: one that arrives with no value
+//! still has to be bound, and is refused by number.
 use super::term::{byte, number, word};
 use super::{DiscreteParam, Manifold, PlaneCache, UniformBlock};
 use alloc::{sync::Arc, vec::Vec};
@@ -49,7 +51,13 @@ fn write(out: &mut Vec<u8>, field: &Kernel, planes: &[Recipe]) {
     }
     word(out, a.uniforms().len());
     for u in a.uniforms() {
-        out.extend(u.default.to_le_bytes());
+        match u.default {
+            None => out.push(0),
+            Some(value) => {
+                out.push(1);
+                out.extend(value.to_le_bytes());
+            }
+        }
     }
     super::term::write(out, &a, root);
 }
@@ -81,7 +89,11 @@ fn read(input: &mut &[u8], recipes: &mut Vec<Recipe>) -> Kernel {
     for _ in 0..number(input) {
         a.declare_uniform(UniformDecl {
             id: UniformIdentity::mint(),
-            default: f32::from_bits(number(input)),
+            default: match byte(input) {
+                0 => None,
+                1 => Some(f32::from_bits(number(input))),
+                other => panic!("invalid scene uniform {other}"),
+            },
         });
     }
     let field = super::term::read(input, a);
@@ -106,7 +118,7 @@ pub struct PixelImage {
 #[must_use]
 pub fn encode_pixels(field: &Kernel, planes: &[Recipe], extent: [u32; 2]) -> PixelImage {
     let shape = LatticeShape::new(extent);
-    let mut out = b"PFP1".to_vec();
+    let mut out = b"PFP2".to_vec();
     for n in extent {
         word(&mut out, n as usize);
     }
@@ -154,7 +166,7 @@ impl Shaders {
             for _ in 0..prefix {
                 a.declare_uniform(UniformDecl {
                     id: UniformIdentity::mint(),
-                    default: 0.,
+                    default: None,
                 });
             }
             for u in &link.uniforms {
@@ -224,7 +236,7 @@ impl Drawing {
     /// Restore a build-local image. Compile the final pixel program on first use.
     #[must_use]
     pub fn new(image: &[u8]) -> Self {
-        let mut bytes = image.strip_prefix(b"PFP1").expect("expected a pixel image");
+        let mut bytes = image.strip_prefix(b"PFP2").expect("expected a pixel image");
         let extent = [number(&mut bytes), number(&mut bytes)];
         assert!(!extent.contains(&0), "empty pixel image");
         let mut recipes = Vec::new();

@@ -89,3 +89,18 @@ fn vertical_runs_require_a_matching_y_partition() {
         assert_eq!(gpu.tile(), None);
     }
 }
+
+#[test]
+fn an_open_argument_is_refused_by_name_until_it_is_set() {
+    static POSE: pixelflow_ir::arena::Parameter = pixelflow_ir::arena::Parameter {
+        of: "hero",
+        name: "pose",
+    };
+    let pose = Uniform::open(&POSE);
+    let field = Kernel::x().add(&pose.kernel());
+    let mut gpu = Program::compile(&field, LatticeShape::new([2, 1])).unwrap();
+    let error = gpu.collapse().expect_err("nobody set pose").to_string();
+    assert!(error.contains("`hero.pose`"), "{error}");
+    gpu.set(pose, 0.).unwrap();
+    assert_eq!(gpu.collapse().unwrap()[..2], [0., 1.]);
+}

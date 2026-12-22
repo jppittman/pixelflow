@@ -288,9 +288,10 @@ use proc_macro::TokenStream;
 ///   its parameters as fields, written into a block the program made with
 ///   `write_into`, which allocates nothing once the block is the caller's
 ///   alone. A kernel the entry's is composed into still rebinds from it, its
-///   declarations the entry's in order beside argument-free kernels; beside
-///   other arguments the count differs, and `write_into` refuses. A
-///   constant is a `const` item.
+///   declarations the entry's in order beside argument-free kernels. Each
+///   declaration knows which parameter it is, so `write_into` refuses any
+///   other kernel's program, whatever its count. A constant is a `const`
+///   item.
 /// - **Kernel-typed**: an argument the host passes when it calls the entry.
 ///   The composed program declares the entry's own uniforms first, in
 ///   declaration order, then each argument's, in parameter order and that
@@ -325,7 +326,7 @@ use proc_macro::TokenStream;
 /// let mut block = program.block();
 /// RingsArgs { count: 4, b, fg: 0.5, bg: 0.25 }.write_into(&mut block)?;
 /// let again = lattice.collapse(&program.with_uniforms(&block));
-/// # Ok::<(), pixelflow_core::ArityMismatch>(())
+/// # Ok::<(), pixelflow_core::WrongArguments>(())
 /// ```
 ///
 /// # Pipeline

@@ -284,10 +284,89 @@ pub struct UniformId(pub u64);
 /// twenty places is one factor. Neither a name nor a fragment-local index can
 /// say that across a splice, so, exactly as for [`BufferIdentity`], identity
 /// is provenance: minted once, copied into every declaration of the instance.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
-pub struct UniformIdentity(u64);
+///
+/// It also remembers which [`Parameter`] it is an instance of, when it is one:
+/// a composition keeps identities, so it keeps what each argument is for.
+#[derive(Clone, Copy, Debug)]
+pub struct UniformIdentity {
+    instance: u64,
+    parameter: Option<&'static Parameter>,
+}
+
+/// A parameter as its author wrote it: `name`, of the kernel `of`.
+///
+/// Two parameters are the same when they are one `static`, never when they
+/// are spelled alike: two entries may both be called `hero`.
+#[derive(Debug)]
+pub struct Parameter {
+    /// The kernel it is a parameter of.
+    pub of: &'static str,
+    /// Its name there; a record's field is `param.field`.
+    pub name: &'static str,
+}
+
+impl core::fmt::Display for Parameter {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "`{}.{}`", self.of, self.name)
+    }
+}
+
+impl core::fmt::Display for UniformIdentity {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.parameter {
+            Some(parameter) => write!(f, "{parameter}"),
+            None => write!(f, "unnamed uniform {}", self.instance),
+        }
+    }
+}
+
+// The instance alone: what an argument is called is not which one it is.
+impl PartialEq for UniformIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        self.instance == other.instance
+    }
+}
+
+impl Eq for UniformIdentity {}
+
+impl core::hash::Hash for UniformIdentity {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.instance.hash(state);
+    }
+}
+
+impl PartialOrd for UniformIdentity {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for UniformIdentity {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        self.instance.cmp(&other.instance)
+    }
+}
 
 impl UniformIdentity {
+    /// A fresh instance of `parameter`.
+    ///
+    /// # Panics
+    ///
+    /// As [`UniformIdentity::mint`].
+    #[must_use]
+    pub fn of(parameter: &'static Parameter) -> Self {
+        Self {
+            parameter: Some(parameter),
+            ..Self::mint()
+        }
+    }
+
+    /// Whether this is an instance of `parameter`: that very `static`.
+    #[must_use]
+    pub fn is(self, parameter: &'static Parameter) -> bool {
+        self.parameter.is_some_and(|p| core::ptr::eq(p, parameter))
+    }
+
     /// Mint an identity distinct from every other in this process.
     ///
     /// # Panics
@@ -297,13 +376,16 @@ impl UniformIdentity {
     #[must_use]
     pub fn mint() -> Self {
         static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-        Self(mint_identity(&NEXT, "UniformIdentity"))
+        Self {
+            instance: mint_identity(&NEXT, "UniformIdentity"),
+            parameter: None,
+        }
     }
 }
 
 /// Declaration of a uniform: its identity plus the value the kernel holds
-/// for it when nothing has been bound. The default is part of the IR so that
-/// a bake without a block, and the scalar oracle, are total.
+/// for it when nothing has been bound, or none, for an argument that must be
+/// bound before the kernel runs.
 ///
 /// Compared and hashed by the default's *bit pattern*, so a declaration is a
 /// plain key: `-0.0` and `0.0` are two defaults, and a NaN default is equal
@@ -312,13 +394,19 @@ impl UniformIdentity {
 pub struct UniformDecl {
     /// Which instance this names.
     pub id: UniformIdentity,
-    /// The value bound when no block supplies one.
-    pub default: f32,
+    /// The value bound when no block supplies one; `None` when a block must.
+    pub default: Option<f32>,
+}
+
+impl UniformDecl {
+    fn default_bits(&self) -> Option<u32> {
+        self.default.map(f32::to_bits)
+    }
 }
 
 impl PartialEq for UniformDecl {
     fn eq(&self, other: &Self) -> bool {
-        self.id == other.id && self.default.to_bits() == other.default.to_bits()
+        self.id == other.id && self.default_bits() == other.default_bits()
     }
 }
 
@@ -327,7 +415,7 @@ impl Eq for UniformDecl {}
 impl core::hash::Hash for UniformDecl {
     fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
         self.id.hash(state);
-        self.default.to_bits().hash(state);
+        self.default_bits().hash(state);
     }
 }
 
@@ -344,7 +432,7 @@ impl Ord for UniformDecl {
     fn cmp(&self, other: &Self) -> core::cmp::Ordering {
         self.id
             .cmp(&other.id)
-            .then_with(|| self.default.to_bits().cmp(&other.default.to_bits()))
+            .then_with(|| self.default_bits().cmp(&other.default_bits()))
     }
 }
 
@@ -2145,7 +2233,7 @@ mod tests {
         let (mut a, body, placeholder) = open_body(3);
         let unread = UniformDecl {
             id: UniformIdentity::mint(),
-            default: 1.0,
+            default: Some(1.0),
         };
         a.declare_uniform(unread);
         let (closed, _) = a
@@ -2507,7 +2595,7 @@ mod tests {
         let body = a.push_var(b(0).var());
         let decl = a.declare_uniform(UniformDecl {
             id: UniformIdentity::mint(),
-            default: 3.0,
+            default: Some(3.0),
         });
         let enclosing = a.push_var(b(1).var());
         let uniform = a.push_uniform(decl);
@@ -2561,7 +2649,7 @@ mod tests {
         let (mut a, body, placeholder) = open_body(0);
         let decl = UniformDecl {
             id: UniformIdentity::mint(),
-            default: 5.0,
+            default: Some(5.0),
         };
         let slot = a.declare_uniform(decl);
         let count = a.push_uniform(slot);
@@ -2833,11 +2921,11 @@ mod tests {
         let mut a = ExprArena::new();
         let unread = a.declare_uniform(UniformDecl {
             id: UniformIdentity::mint(),
-            default: 1.0,
+            default: Some(1.0),
         });
         let read = a.declare_uniform(UniformDecl {
             id: UniformIdentity::mint(),
-            default: 2.0,
+            default: Some(2.0),
         });
         let _garbage = a.push_uniform(unread);
         let x = a.push_var(Axis::X.var());
@@ -2869,7 +2957,7 @@ mod composition_tests {
     fn uniform_decl(default: f32) -> UniformDecl {
         UniformDecl {
             id: UniformIdentity::mint(),
-            default,
+            default: Some(default),
         }
     }
 
@@ -2880,7 +2968,10 @@ mod composition_tests {
     fn a_uniform_declaration_orders_by_the_defaults_bits() {
         use core::cmp::Ordering;
         let id = UniformIdentity::mint();
-        let at = |default: f32| UniformDecl { id, default };
+        let at = |default: f32| UniformDecl {
+            id,
+            default: Some(default),
+        };
         assert_eq!(at(f32::NAN).cmp(&at(f32::NAN)), Ordering::Equal);
         assert_ne!(at(-0.0).cmp(&at(0.0)), Ordering::Equal);
         assert_eq!(
@@ -2891,7 +2982,7 @@ mod composition_tests {
         assert_eq!(
             at(5.0).cmp(&UniformDecl {
                 id: later,
-                default: 1.0
+                default: Some(1.0)
             }),
             Ordering::Less,
             "the identity orders before the default"
@@ -2902,9 +2993,15 @@ mod composition_tests {
     #[should_panic(expected = "disagree on the default")]
     fn one_identity_with_two_defaults_is_refused() {
         let id = UniformIdentity::mint();
-        let (donor, r) = uniform_fragment(UniformDecl { id, default: 1.0 });
+        let (donor, r) = uniform_fragment(UniformDecl {
+            id,
+            default: Some(1.0),
+        });
         let mut host = ExprArena::new();
-        let _ = host.declare_uniform(UniformDecl { id, default: 2.0 });
+        let _ = host.declare_uniform(UniformDecl {
+            id,
+            default: Some(2.0),
+        });
         let _ = host.splice(&donor, r);
     }
 

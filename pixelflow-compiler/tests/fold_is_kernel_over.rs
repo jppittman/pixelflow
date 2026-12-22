@@ -216,8 +216,11 @@ fn a_per_call_count_is_over_values() {
         written_key.key, built_key.key,
         "written and built are different programs",
     );
-    let defaults = |uniforms: &[pixelflow_ir::arena::UniformDecl]| -> Vec<u32> {
-        uniforms.iter().map(|u| u.default.to_bits()).collect()
+    let defaults = |uniforms: &[pixelflow_ir::arena::UniformDecl]| -> Vec<Option<u32>> {
+        uniforms
+            .iter()
+            .map(|u| u.default.map(f32::to_bits))
+            .collect()
     };
     assert_eq!(
         defaults(&written_key.uniforms),

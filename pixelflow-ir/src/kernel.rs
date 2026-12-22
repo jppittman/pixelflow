@@ -21,8 +21,8 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arena::{
-    Axis, BufferDecl, BufferIdentity, ExprArena, ExprId, FoldTerms, IndexSpaceFull, UniformDecl,
-    UniformIdentity,
+    Axis, BufferDecl, BufferIdentity, ExprArena, ExprId, FoldTerms, IndexSpaceFull, Parameter,
+    UniformDecl, UniformIdentity,
 };
 use crate::dag::{Builder, Dag, Id, Node, Rooted};
 use crate::expr::{
@@ -83,7 +83,20 @@ impl Uniform {
         Self {
             decl: UniformDecl {
                 id: UniformIdentity::mint(),
-                default,
+                default: Some(default),
+            },
+        }
+    }
+
+    /// A new argument with no value: a program that reads it refuses to run
+    /// until it is bound, naming `parameter`
+    /// ([`OpenArguments`](crate::OpenArguments)).
+    #[must_use]
+    pub fn open(parameter: &'static Parameter) -> Self {
+        Self {
+            decl: UniformDecl {
+                id: UniformIdentity::of(parameter),
+                default: None,
             },
         }
     }
@@ -100,9 +113,10 @@ impl Uniform {
         self.decl.id
     }
 
-    /// The value the kernel holds for this argument when nothing binds it.
+    /// The value the kernel holds for this argument when nothing binds it, or
+    /// `None` when it must be bound.
     #[must_use]
-    pub fn default_value(self) -> f32 {
+    pub fn default_value(self) -> Option<f32> {
         self.decl.default
     }
 
@@ -2264,7 +2278,7 @@ mod tests {
         let b = b0.kernel();
         let own = UniformDecl {
             id: UniformIdentity::mint(),
-            default: 0.5,
+            default: Some(0.5),
         };
         let mut arena = ExprArena::new();
         arena.declare_uniform(own);

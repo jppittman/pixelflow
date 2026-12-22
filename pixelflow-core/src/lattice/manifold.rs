@@ -46,7 +46,7 @@ mod record;
 mod term;
 use super::EXACT_F32_INDEX;
 use super::uniform::Link;
-pub use super::uniform::{ArityMismatch, UniformBlock, UnknownUniform};
+pub use super::uniform::{ArityMismatch, UniformBlock, UnknownUniform, WrongArguments};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 pub use cache::PlaneCache;
@@ -58,9 +58,9 @@ use pixelflow_codegen::{
     emit::CompiledKernel,
     jit_cache::{self, PixelTile},
 };
-use pixelflow_ir::Kernel;
 use pixelflow_ir::LatticeShape;
 use pixelflow_ir::arena::{BufferDecl, BufferIdentity, UniformDecl};
+use pixelflow_ir::{Bindings, Kernel};
 
 /// A discrete function parameter whose extent specializes the program.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -327,7 +327,7 @@ pub struct Manifold {
     /// [`Lattice::collapse`](crate::Lattice::collapse) fills.
     extent: [u32; crate::lattice::AXES],
     link: Arc<Link>,
-    uniforms: Arc<Vec<f32>>,
+    uniforms: Arc<Bindings>,
     directory: Directory,
     cache: Option<Arc<cache::Resident>>,
 }
@@ -500,7 +500,7 @@ impl Manifold {
             .as_ref()
             .map_or(jit_cache::DEFAULT_BAND_ROWS as usize, |t| t.extent[1]);
 
-        let defaults: Vec<f32> = linked.uniforms.iter().map(|d| d.default).collect();
+        let defaults = Bindings::new(&linked.uniforms);
         let values: HashMap<_, _> = kernel.buffer_data().collect();
         let mut captured = Vec::with_capacity(linked.buffers.len());
         for decl in &linked.buffers {
@@ -766,13 +766,19 @@ impl Manifold {
     ///
     /// Panics if `block` was made by a different program: its offsets would
     /// be another kernel's, and the values would land in the wrong arguments
-    /// with entirely plausible pixels.
+    /// with entirely plausible pixels. Panics if the block has an argument
+    /// with no value ([`OpenArguments`](crate::OpenArguments)).
     #[must_use]
     pub fn with_uniforms(&self, block: &UniformBlock) -> Self {
         assert!(
             Arc::ptr_eq(&block.link, &self.link),
             "Manifold::with_uniforms: the block was laid out for a different program"
         );
+        // Here rather than in the collapse that would find it, which may be
+        // a worker's.
+        if let Err(open) = block.values() {
+            panic!("Manifold::with_uniforms: {open}");
+        }
         Self {
             uniforms: Arc::clone(&block.values),
             ..self.clone()
@@ -874,14 +880,18 @@ impl Manifold {
     /// elements — which [`Manifold::check`] asserted for the slice it
     /// came from.
     unsafe fn collapse(&self, region: PlaneRegion, out: *mut f32, stride: usize) {
-        let tables = self.cache.as_ref().map_or_else(
-            || self.directory.bases(),
-            |c| c.bases(&self.uniforms, region),
-        );
+        let uniforms = self
+            .uniforms
+            .values()
+            .unwrap_or_else(|open| panic!("Manifold: {open}"));
+        let tables = self
+            .cache
+            .as_ref()
+            .map_or_else(|| self.directory.bases(), |c| c.bases(uniforms, region));
         if let Some((tile, y0)) = self.pixel_band(region) {
             let [w, h] = tile.extent;
             let prefix = tile.axes.len();
-            let len = prefix + self.uniforms.len();
+            let len = prefix + uniforms.len();
             // The common case has only the two private indices. Keep even
             // animated fields on the stack up to a cache line of arguments.
             const STACK_WORDS: usize = 16;
@@ -893,7 +903,7 @@ impl Manifold {
                 spill = alloc::vec![0.;len];
                 &mut spill[..]
             };
-            block[prefix..].copy_from_slice(&self.uniforms);
+            block[prefix..].copy_from_slice(uniforms);
             for row in (0..region.rows).step_by(h) {
                 let y = y0 + row;
                 for x in (0..region.width).step_by(w) {
@@ -926,14 +936,7 @@ impl Manifold {
         self.codes.with(shape, |code| {
             // SAFETY: the directory owners outlive the call. Each extent
             // matches the link and the caller checked output capacity.
-            unsafe {
-                code.call_tables(
-                    tables,
-                    [self.uniforms.as_ptr(), origin.as_ptr()],
-                    out,
-                    stride,
-                )
-            }
+            unsafe { code.call_tables(tables, [uniforms.as_ptr(), origin.as_ptr()], out, stride) }
         });
     }
 }
@@ -1516,15 +1519,15 @@ mod tests {
         let handles: Vec<Uniform> = (0..ARGUMENTS).map(|i| Uniform::new(i as f32)).collect();
         let decls: Vec<UniformDecl> = handles.iter().map(|u| u.decl()).collect();
         let link = Arc::new(Link::new(decls.clone(), &decls));
-        let defaults: Vec<f32> = link.decls.iter().map(|d| d.default).collect();
+        let defaults = Bindings::new(&link.decls);
         let mut block = UniformBlock {
             values: Arc::new(defaults),
             link,
         };
-        assert_eq!(block.values().len(), ARGUMENTS);
+        assert_eq!(block.values().expect("all set").len(), ARGUMENTS);
         assert_eq!(
             block.get(handles[ARGUMENTS - 1]),
-            Ok((ARGUMENTS - 1) as f32),
+            Ok(Some((ARGUMENTS - 1) as f32)),
             "the last argument sits at its own offset, at its default"
         );
 
@@ -1534,7 +1537,7 @@ mod tests {
                 .expect("every handle is an argument");
         }
         for (i, u) in handles.iter().enumerate() {
-            assert_eq!(block.get(*u), Ok(-(i as f32)), "argument {i}");
+            assert_eq!(block.get(*u), Ok(Some(-(i as f32))), "argument {i}");
         }
         let stranger = Uniform::new(0.0);
         assert_eq!(
@@ -1554,7 +1557,7 @@ mod tests {
         let [a, _b, c] = [1.0, 2.0, 3.0].map(|default| {
             arena.declare_uniform(UniformDecl {
                 id: UniformIdentity::mint(),
-                default,
+                default: Some(default),
             })
         });
         let (a, c) = (arena.push_uniform(a), arena.push_uniform(c));

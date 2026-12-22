@@ -159,6 +159,14 @@ impl Decisions {
     pub fn prepare(&self) -> super::manifold::PlaneCache {
         super::manifold::PlaneCache::new(&self.recipes)
     }
+
+    /// The arguments the selected planes read when they bake, which the
+    /// residual field need not.
+    pub fn uniforms(&self) -> impl Iterator<Item = &pixelflow_ir::arena::UniformDecl> {
+        self.recipes
+            .iter()
+            .flat_map(|(_, body, _)| &body.link_signature().expanded.uniforms)
+    }
 }
 
 impl<'a> Plan<'a> {
@@ -529,13 +537,18 @@ impl Plan<'_> {
             if slots.next().is_some() {
                 continue;
             }
+            // The value it rests at is the one worth a program of its own.
+            // An argument declared with none has told us of no such value.
+            let Some(resting) = param.default_value() else {
+                continue;
+            };
             let mut arena = ExprArena::new();
             for &decl in self.arena.uniforms() {
                 if decl.id != key {
                     arena.declare_uniform(decl);
                 }
             }
-            let value = arena.push_const(param.default_value());
+            let value = arena.push_const(resting);
             let replacements: Vec<_> = body
                 .dag()
                 .iter()
@@ -556,7 +569,7 @@ impl Plan<'_> {
             best = residual;
             let guard = BindingGuard {
                 slot: position,
-                sample: param.default_value().to_bits(),
+                sample: resting.to_bits(),
             };
             winner = Some((guard, specialized));
         }

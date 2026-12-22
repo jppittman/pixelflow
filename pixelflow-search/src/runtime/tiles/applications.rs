@@ -384,7 +384,7 @@ fn search_with(
                     {
                         let decl = *blocks.entry(axis).or_insert_with(|| UniformDecl {
                             id: UniformIdentity::mint(),
-                            default: 0.,
+                            default: Some(0.),
                         });
                         let slot = body.declare_uniform(decl);
                         return body.push_uniform(slot);
