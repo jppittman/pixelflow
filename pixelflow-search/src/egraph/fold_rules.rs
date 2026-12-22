@@ -893,7 +893,7 @@ mod tests {
     use crate::egraph::{Vocabulary, insert};
     use pixelflow_ir::arena::{UniformDecl, UniformIdentity};
     use pixelflow_ir::fold::KNOWN_RANGE;
-    use pixelflow_ir::{ExprArena, ExprData, ExprId, OpKind, Variance};
+    use pixelflow_ir::{Bits, ExprArena, ExprData, ExprId, Int, OpKind, Variance};
 
     fn binder(slot: u8) -> Binder {
         Binder::from_slot(slot).expect("a live binder")
@@ -1205,6 +1205,16 @@ mod tests {
         }
     }
 
+    /// The algebra a word fold folds under. The word monoids are not named
+    /// outside the IR, whose typed folds are the way to one.
+    fn folds_under(word: &Bits) -> Monoid {
+        let kernel = word.clone().into_kernel();
+        let ExprData::Reduce(header) = *kernel.term().node().get() else {
+            panic!("a fold builds a Reduce");
+        };
+        header.fold().monoid()
+    }
+
     /// Every algebra's fold unrolls, combining with the algebra's own op and
     /// no other: a `Monoid` carries its operation, so there is no list here
     /// for a new one to be missing from. An even fold halves, an odd one
@@ -1218,8 +1228,14 @@ mod tests {
             (Monoid::MAX, OpKind::Max),
             (Monoid::ANY, OpKind::BitOr),
             (Monoid::ALL, OpKind::BitAnd),
-            (Monoid::ISUM, OpKind::IAdd),
-            (Monoid::XOR, OpKind::BitXor),
+            (
+                folds_under(&Int::sum_over(0..2, |_| Int::constant(1)).bits()),
+                OpKind::IAdd,
+            ),
+            (
+                folds_under(&Bits::xor_over(0..2, |_| Bits::constant(1))),
+                OpKind::BitXor,
+            ),
         ] {
             for (range, rule) in [(0..8, &HalveFold as &dyn Rewrite), (0..7, &PeelFold)] {
                 let folded = folded(Vec::new(), over(monoid, range.clone()), |eg, _i| {

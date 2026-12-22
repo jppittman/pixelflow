@@ -1,6 +1,6 @@
 //! The word arithmetic computes what its meaning says, on the JIT: `BitXor`,
 //! `ISub`, `IMul`, `IMin`, `IMax`, `Sar`, `Popcount`, and the folds that wrap
-//! (`ISUM`), that take parity (`XOR`) and that take the or (`ANY`, on words).
+//! (`Int::sum_over`), that take parity (`Bits::xor_over`) and that take the or (`ANY`, on words).
 //!
 //! Each op is total on 32-bit words and has one answer on every target, so
 //! this file has no architecture `cfg` and no tolerance: every lane must be
@@ -10,7 +10,7 @@
 //! runs straight through the emitter and through the optimizing entry.
 
 use pixelflow_ir::fold::{Binder, Bound, Fold, Monoid};
-use pixelflow_ir::{ExprArena, ExprId, Lit, OpKind};
+use pixelflow_ir::{Bits, ExprArena, ExprData, ExprId, Int, Lit, OpKind};
 
 #[path = "support/lanes.rs"]
 mod lanes;
@@ -147,6 +147,16 @@ fn fold_of_words(
     }
 }
 
+/// The algebra a word fold folds under: `Int::sum_over` and `Bits::xor_over`
+/// are the only ways to the two word monoids.
+fn folds_under(word: &Bits) -> Monoid {
+    let kernel = word.clone().into_kernel();
+    let ExprData::Reduce(header) = *kernel.term().node().get() else {
+        panic!("a fold builds a Reduce");
+    };
+    header.fold().monoid()
+}
+
 /// The word folds against a Rust loop: an empty range is the identity, `0`,
 /// and the rest are one term, a few (which the optimizer unrolls), an odd
 /// count, and enough that a loop survives.
@@ -155,10 +165,14 @@ fn a_word_fold_is_the_loop_it_says() {
     for (name, monoid, combine) in [
         (
             "isum",
-            Monoid::ISUM,
+            folds_under(&Int::sum_over(0..2, |_| Int::constant(1)).bits()),
             u32::wrapping_add as fn(u32, u32) -> u32,
         ),
-        ("xor", Monoid::XOR, |a, b| a ^ b),
+        (
+            "xor",
+            folds_under(&Bits::xor_over(0..2, |_| Bits::constant(1))),
+            |a, b| a ^ b,
+        ),
         // `Bits::or_over`: the or of words is `ANY`'s bitwise or, from the
         // all-clear lane.
         ("or", Monoid::ANY, |a, b| a | b),

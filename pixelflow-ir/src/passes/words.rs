@@ -20,13 +20,16 @@ use super::{buffer_of, rebuild_arena_from, row_start};
 use crate::arena::{ExprArena, ExprId};
 use crate::dag::Node;
 use crate::expr::ExprData;
+use crate::kernel::{LOOKUP_WORDS, assert_lookup_table};
 use crate::kind::OpKind;
 use crate::lit::Lit;
 
 /// Bytes in a word, and so in each of a `Lookup` row's words.
 const BYTES: u32 = 4;
-/// Entries in a `Lookup` row: four words of four bytes.
-const ENTRIES: u32 = 16;
+/// Entries in a `Lookup` row, a byte each.
+const ENTRIES: u32 = LOOKUP_WORDS * BYTES;
+/// Bits in the nibble that names an entry.
+const NIBBLE_BITS: u32 = ENTRIES.ilog2();
 /// The low four bits of every byte: the index each byte of a `Lookup`
 /// operand selects with.
 const NIBBLES: i32 = 0x0f0f_0f0f;
@@ -98,10 +101,7 @@ fn masked(arena: &mut ExprArena, x: ExprId, mask: i32) -> ExprId {
 /// masked to its nibbles, which is the domain `RawLookup` states.
 fn raw_lookup(arena: &mut ExprArena, [buf, row, x]: [ExprId; 3]) -> ExprId {
     let decl = buffer_of(arena, buf);
-    assert_eq!(
-        decl.width, BYTES,
-        "a Lookup's table is four words wide, one row of sixteen bytes"
-    );
+    assert_lookup_table(&decl);
     let start = row_start(arena, decl, row);
     let nibbles = masked(arena, x, NIBBLES);
     arena.push_ternary(OpKind::RawLookup, buf, start, nibbles)
@@ -117,11 +117,8 @@ fn raw_lookup(arena: &mut ExprArena, [buf, row, x]: [ExprId; 3]) -> ExprId {
 /// (`bit · 0xff`), so no byte's choice reaches another's.
 fn lookup_in_words(arena: &mut ExprArena, [buf, row, x]: [ExprId; 3]) -> ExprId {
     let decl = buffer_of(arena, buf);
-    assert_eq!(
-        decl.width, BYTES,
-        "a Lookup's table is four words wide, one row of sixteen bytes"
-    );
-    let words: [ExprId; BYTES as usize] = core::array::from_fn(|column| {
+    assert_lookup_table(&decl);
+    let words: [ExprId; LOOKUP_WORDS as usize] = core::array::from_fn(|column| {
         let column = arena.push_const(column as f32);
         let read = arena.push_ternary(OpKind::Gather, buf, column, row);
         arena.push_unary(OpKind::Bits, read)
@@ -140,7 +137,7 @@ fn lookup_in_words(arena: &mut ExprArena, [buf, row, x]: [ExprId; 3]) -> ExprId 
         .collect();
     let nibbles = masked(arena, x, NIBBLES);
     let ones = word(arena, BYTE);
-    for bit in 0..BYTES {
+    for bit in 0..NIBBLE_BITS {
         let shifted = shr(arena, nibbles, bit);
         let low = masked(arena, shifted, LOW_BITS);
         let select = arena.push_binary(OpKind::IMul, low, ones);
