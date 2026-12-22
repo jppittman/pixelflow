@@ -39,7 +39,7 @@
 //! module beyond `#[cfg(test)]`, and no import outside `crate::{arena, fold,
 //! kind, variance}`. Where the legal set differs between targets — a byte
 //! shuffle or a bit count one target has and another lacks — the target says so
-//! through [`legalize_back`]'s `keep`, the description these passes consult,
+//! through `legalize_back`'s `keep`, the description these passes consult,
 //! and not through a `cfg` here.
 //!
 //! On transcendentals specifically: `sin`, `cos`, `atan` have no single
