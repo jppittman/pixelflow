@@ -83,6 +83,12 @@ pub(crate) struct Walk {
     packs: BTreeMap<(Id, u32, u32), Id>,
 }
 
+impl Walk {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.packs.len() * (core::mem::size_of::<(Id, u32, u32)>() + core::mem::size_of::<Id>())
+    }
+}
+
 fn pack(
     eg: &mut EGraph,
     table: &mut BTreeMap<(Id, u32, u32), Id>,

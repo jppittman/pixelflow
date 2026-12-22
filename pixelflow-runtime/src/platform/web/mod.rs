@@ -281,11 +281,10 @@ impl PlatformOps for WebOps {
         let memory = PlatformMemory::new(program);
         PlatformFrame::from_memory(memory, s.frame_width, s.frame_height, s.frame_width)
     }
-    fn handle_data(
-        &mut self,
-        DisplayData::Present { window }: DisplayData,
-        out: &mut DriverOut,
-    ) -> HandlerResult {
+    fn handle_data(&mut self, msg: DisplayData, out: &mut DriverOut) -> HandlerResult {
+        let DisplayData::Present { window } = msg else {
+            return Ok(());
+        };
         let m = &window.frame.data;
         present(m.pixels.as_ptr(), m.gpu);
         out.blitted(window);
@@ -315,20 +314,26 @@ impl PlatformOps for WebOps {
         }
     }
     fn handle_management(&mut self, msg: DisplayMgmt, out: &mut DriverOut) -> HandlerResult {
-        let DisplayMgmt::Create { settings } = msg else {
-            panic!("unexpected Web management {msg:?}")
-        };
-        ready();
-        out.event(DisplayEvent::WindowCreated {
-            surface: Surface {
-                id: WindowId::PRIMARY,
-                width_px: settings.width,
-                height_px: settings.height,
-                frame_width: settings.width,
-                frame_height: settings.height,
-                scale: 1.,
-            },
-        });
+        match msg {
+            DisplayMgmt::Create { settings } => {
+                ready();
+                out.event(DisplayEvent::WindowCreated {
+                    surface: Surface {
+                        id: WindowId::PRIMARY,
+                        width_px: settings.width,
+                        height_px: settings.height,
+                        frame_width: settings.width,
+                        frame_height: settings.height,
+                        scale: 1.,
+                    },
+                });
+            }
+            DisplayMgmt::CreateSink { surface } => {
+                out.event(DisplayEvent::SinkCreated { surface });
+            }
+            DisplayMgmt::RequestSink | DisplayMgmt::Destroy { .. } => {}
+            other => panic!("unexpected Web management {other:?}"),
+        }
         Ok(())
     }
     fn handle_os(

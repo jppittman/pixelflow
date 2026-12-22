@@ -55,7 +55,20 @@ function createWebGpuBridge({width, height, getMemory, browserInput, fail}) {
     }
 
     function createStorage(device, size, usage) {
+        const limit = Math.min(device.limits.maxBufferSize, device.limits.maxStorageBufferBindingSize);
+        if (size > limit) throw Error("WebGPU storage exceeds device limit");
         return device.createBuffer({size: Math.max(4, size), usage});
+    }
+
+    function upload(device, owner, memory, ptr, count) {
+        const bytes = Math.max(4, count * 4);
+        if (!owner.buffer || owner.buffer.size < bytes) {
+            const buffer = createStorage(device, bytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
+            owner.buffer?.destroy();
+            owner.buffer = buffer;
+        }
+        if (count) device.queue.writeBuffer(owner.buffer, 0, new Float32Array(memory.buffer, ptr, count).slice());
+        return owner.buffer;
     }
 
     return {
@@ -63,7 +76,8 @@ function createWebGpuBridge({width, height, getMemory, browserInput, fail}) {
             return gpuCanvas;
         },
         bridge: {
-            async pf_wg_compile(kind, srcPtr, srcLen, tablesPtr, tableWords, msgPtr, cap) {
+            async pf_wg_link(kind, srcPtr, srcLen, tablesPtr, tableWords, planes, msgPtr, cap) {
+                let tablesBuffer;
                 try {
                     const device = await ensureDevice();
                     const memory = getMemory();
@@ -81,8 +95,12 @@ function createWebGpuBridge({width, height, getMemory, browserInput, fail}) {
                         );
                         return 0;
                     }
+                    planes >>>= 0;
+                    if (kind !== 0 && planes + 3 > device.limits.maxStorageBuffersPerShaderStage) {
+                        throw Error("too many WebGPU plane bindings");
+                    }
                     const wordCount = tableWords >>> 0;
-                    const tablesBuffer = createStorage(
+                    tablesBuffer = createStorage(
                         device,
                         wordCount * 4,
                         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
@@ -110,7 +128,11 @@ function createWebGpuBridge({width, height, getMemory, browserInput, fail}) {
                             entries: [
                                 {binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: {type: "storage"}},
                                 {binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: {type: "read-only-storage"}},
-                                {binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: {type: "read-only-storage"}},
+                                ...Array.from({length: planes + 1}, (_, i) => ({
+                                    binding: i + 2,
+                                    visibility: GPUShaderStage.COMPUTE,
+                                    buffer: {type: "read-only-storage"},
+                                })),
                             ],
                         });
                         pipeline = await device.createComputePipelineAsync({
@@ -124,13 +146,13 @@ function createWebGpuBridge({width, height, getMemory, browserInput, fail}) {
                         pipeline,
                         layout,
                         tablesBuffer,
-                        argsBuffer: null,
-                        argsCap: 0,
+                        args: {},
+                        inputs: Array.from({length: planes}, () => ({})),
                         outBuffer: null,
-                        outCap: 0,
                     });
                     return handle;
                 } catch (error) {
+                    tablesBuffer?.destroy();
                     writeDiagnostic(msgPtr, cap, error?.message ?? error);
                     return 0;
                 }
@@ -144,25 +166,11 @@ function createWebGpuBridge({width, height, getMemory, browserInput, fail}) {
                     }
                     const device = await ensureDevice();
                     const memory = getMemory();
-                    const argCount = argsLen >>> 0;
-                    const argBytes = Math.max(4, argCount * 4);
-                    if (!entry.argsBuffer || entry.argsCap < argBytes) {
-                        entry.argsBuffer?.destroy();
-                        entry.argsBuffer = createStorage(
-                            device,
-                            argBytes,
-                            GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-                        );
-                        entry.argsCap = argBytes;
-                    }
-                    if (argCount > 0) {
-                        const args = new Float32Array(memory.buffer, argsPtr >>> 0, argCount).slice();
-                        device.queue.writeBuffer(entry.argsBuffer, 0, args);
-                    }
+                    const args = upload(device, entry.args, memory, argsPtr >>> 0, argsLen >>> 0);
                     const group = device.createBindGroup({
                         layout: entry.layout,
                         entries: [
-                            {binding: 0, resource: {buffer: entry.argsBuffer}},
+                            {binding: 0, resource: {buffer: args}},
                             {binding: 1, resource: {buffer: entry.tablesBuffer}},
                         ],
                     });
@@ -217,76 +225,72 @@ function createWebGpuBridge({width, height, getMemory, browserInput, fail}) {
                     return 0;
                 }
             },
-            async pf_wg_compute(handle, w, h, argsPtr, argsLen, outPtr, outBytes, msgPtr, cap) {
+            async pf_wg_submit(commandsPtr, words, outPtr, outBytes, msgPtr, cap) {
+                let staging;
                 try {
-                    const entry = pipelines.get(handle >>> 0);
-                    if (!entry || entry.kind === 0) {
-                        writeDiagnostic(msgPtr, cap, "invalid WebGPU compute pipeline");
-                        return 0;
-                    }
                     const device = await ensureDevice();
                     const memory = getMemory();
-                    const argCount = argsLen >>> 0;
-                    const argBytes = Math.max(4, argCount * 4);
-                    if (!entry.argsBuffer || entry.argsCap < argBytes) {
-                        entry.argsBuffer?.destroy();
-                        entry.argsBuffer = createStorage(
-                            device,
-                            argBytes,
-                            GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-                        );
-                        entry.argsCap = argBytes;
+                    const stream = new Uint32Array(memory.buffer, commandsPtr >>> 0, words >>> 0);
+                    let cursor = 0;
+                    function read() {
+                        if (cursor >= stream.length) throw Error("truncated WebGPU dispatch");
+                        return stream[cursor++];
                     }
-                    if (argCount > 0) {
-                        const args = new Float32Array(memory.buffer, argsPtr >>> 0, argCount).slice();
-                        device.queue.writeBuffer(entry.argsBuffer, 0, args);
-                    }
-                    const bytes = outBytes >>> 0;
-                    if (!entry.outBuffer || entry.outCap < bytes) {
-                        entry.outBuffer?.destroy();
-                        entry.outBuffer = createStorage(
-                            device,
-                            bytes,
-                            GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
-                        );
-                        entry.outCap = bytes;
-                    }
-                    const staging = device.createBuffer({
-                        size: Math.max(4, bytes),
-                        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-                    });
-                    const group = device.createBindGroup({
-                        layout: entry.layout,
-                        entries: [
-                            {binding: 0, resource: {buffer: entry.outBuffer}},
-                            {binding: 1, resource: {buffer: entry.argsBuffer}},
-                            {binding: 2, resource: {buffer: entry.tablesBuffer}},
-                        ],
-                    });
-                    const total = (w >>> 0) * (h >>> 0);
+                    const outputs = [];
                     const encoder = device.createCommandEncoder();
                     const pass = encoder.beginComputePass();
-                    pass.setPipeline(entry.pipeline);
-                    pass.setBindGroup(0, group);
-                    pass.dispatchWorkgroups(Math.ceil(total / 64));
+                    while (cursor < stream.length) {
+                        const entry = pipelines.get(read());
+                        if (!entry || entry.kind === 0) throw Error("invalid WebGPU compute pipeline");
+                        const cols = read(), rows = read(), bytes = read();
+                        if (!entry.outBuffer || entry.outBuffer.size !== bytes) {
+                            const out = createStorage(device, bytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
+                            entry.outBuffer?.destroy();
+                            entry.outBuffer = out;
+                        }
+                        const args = upload(device, entry.args, memory, read(), read());
+                        if (read() !== entry.inputs.length) throw Error("wrong WebGPU binding count");
+                        const buffers = [entry.outBuffer, args, entry.tablesBuffer];
+                        for (const input of entry.inputs) {
+                            const source = read(), count = read();
+                            // A zero length names a previous result in this submission.
+                            const plane = count ? upload(device, input, memory, source, count) : outputs[source];
+                            if (!plane) throw Error("missing WebGPU input plane");
+                            buffers.push(plane);
+                        }
+                        const group = device.createBindGroup({
+                            layout: entry.layout,
+                            entries: buffers.map((buffer, binding) => ({binding, resource: {buffer}})),
+                        });
+                        pass.setPipeline(entry.pipeline);
+                        pass.setBindGroup(0, group);
+                        pass.dispatchWorkgroups(cols, rows);
+                        outputs.push(entry.outBuffer);
+                    }
                     pass.end();
-                    encoder.copyBufferToBuffer(entry.outBuffer, 0, staging, 0, bytes);
+                    const result = outputs.at(-1);
+                    const bytes = outBytes >>> 0;
+                    if (!result || result.size !== bytes) throw Error("invalid WebGPU result size");
+                    staging = device.createBuffer({size: bytes, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ});
+                    encoder.copyBufferToBuffer(result, 0, staging, 0, bytes);
                     device.queue.submit([encoder.finish()]);
                     await staging.mapAsync(GPUMapMode.READ);
                     const mapped = new Uint8Array(staging.getMappedRange(), 0, bytes);
                     new Uint8Array(memory.buffer, outPtr >>> 0, bytes).set(mapped);
-                    staging.destroy();
                     return 1;
                 } catch (error) {
                     writeDiagnostic(msgPtr, cap, error?.message ?? error);
                     return 0;
+                } finally {
+                    staging?.destroy();
                 }
             },
             pf_wg_release(handle) {
                 const entry = pipelines.get(handle >>> 0);
-                if (!entry) return 0;
+                if (!entry) throw Error("unknown WebGPU pipeline during release");
                 entry.tablesBuffer?.destroy();
-                entry.argsBuffer?.destroy();
+                entry.args.buffer?.destroy();
+                for (const input of entry.inputs) input.buffer?.destroy();
                 entry.outBuffer?.destroy();
                 pipelines.delete(handle >>> 0);
                 return 0;

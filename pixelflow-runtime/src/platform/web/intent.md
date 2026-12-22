@@ -31,8 +31,7 @@ applications use the same `EngineTroupe::with_config`, `register_transducer`,
 - `scripts/check-cfg-encapsulation.sh`.
 
 ## Behind
-- Fixed-resolution surface sized at launch; live browser verification of the
-  WebGPU bridge RPC is pending.
+- The surface size is fixed at launch. See [hardware verification](../../../../docs/results/2026-12-17-product-webgpu.md) for staged compute and its limits.
 
 ## Decided in
 `docs/MASTER_PLAN.md` and `README.md` in this directory.

@@ -1,8 +1,10 @@
 //! The second [`Site`]: lowering's steps as the statements that take them,
 //! run when an entry that takes a kernel has its host function called.
 
-use super::arena::{declare_uniform, emitted, fold_from_bits, local, opkind_to_tokens};
-use super::host::{argument, kernel_from};
+use super::arena::{
+    bind_parameters, declare_uniform, emitted, fold_from_bits, local, opkind_to_tokens,
+};
+use super::host::{argument, kernel_from, parameter_list};
 use crate::ast::Callable;
 use crate::lower::{FoldBound, Site, lower_entry};
 use crate::sema::{AnalyzedKernel, Scalar};
@@ -43,6 +45,8 @@ pub(super) struct Staged {
     /// Fresh host locals carrying a library value instead of an arena id.
     fields: std::collections::HashMap<Ident, Ident>,
     inputs: Vec<Ident>,
+    /// The entry's uniforms, in declaration order.
+    scalars: Vec<Scalar>,
     /// How many variables have been named: every one is fresh.
     named: u64,
     /// The folds open, innermost last: the variable holding each, and the
@@ -53,14 +57,17 @@ pub(super) struct Staged {
 impl Staged {
     /// Build the arena once when the caller supplies the kernel arguments.
     pub(super) fn lower(
+        name: &Ident,
         entry: Callable<'_>,
         analyzed: &AnalyzedKernel,
     ) -> syn::Result<TokenStream> {
         let mut site = Staged::default();
         let result = kernel_from(lower_entry(entry, analyzed, &mut site)?);
         let statements = site.statements;
+        let parameters = bind_parameters(parameter_list(name, &site.scalars).as_ref());
         Ok(emitted! {
             let mut __arena = ::pixelflow_core::__macro::ir::arena::ExprArena::new();
+            #parameters
             #(#statements)*
             #result
         })
@@ -91,10 +98,11 @@ impl Staged {
             };
             bindings.insert(name, value);
         }
-        let root = crate::lower::lower_with(entry.callable(), analyzed, &mut site, |_, name| {
-            bindings[name].clone()
-        })?
-        .term();
+        let root =
+            crate::lower::lower_with(entry.callable(), analyzed, &mut site, |_, name, _| {
+                bindings[name].clone()
+            })?
+            .term();
         let statements = site.statements;
         let attrs = &entry.attrs;
         let vis = &entry.vis;
@@ -136,10 +144,11 @@ impl Staged {
         analyzed: &AnalyzedKernel,
     ) -> syn::Result<TokenStream> {
         let mut site = Staged::default();
-        let root = crate::lower::lower_with(entry.callable(), analyzed, &mut site, |_, name| {
-            name.clone()
-        })?
-        .term();
+        let root =
+            crate::lower::lower_with(entry.callable(), analyzed, &mut site, |_, name, _| {
+                name.clone()
+            })?
+            .term();
         let statements = site.statements;
         let names: Vec<_> = entry.params.iter().map(|p| &p.name).collect();
         let n = names.len();
@@ -289,8 +298,12 @@ impl Site for Staged {
     /// entry's, so baking the kernel draws the call.
     fn uniform(&mut self, scalar: Scalar) -> Ident {
         let slot = self.fresh("__u");
-        self.statements
-            .push(declare_uniform(&slot, &argument(&scalar)));
+        self.statements.push(declare_uniform(
+            &slot,
+            self.scalars.len(),
+            &argument(&scalar, &TokenStream::new()),
+        ));
+        self.scalars.push(scalar);
         self.step(emitted!(__arena.push_uniform(#slot)))
     }
 

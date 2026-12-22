@@ -1,5 +1,5 @@
 //! `Node` as the read API: a node's payload and its children read together,
-//! `match (*n, &*n.kids())`, and the arena's declarations keyed by identity.
+//! `match (n.get(), &*n.kids())`, and the arena's declarations keyed by identity.
 
 use pixelflow_ir::arena::{BufferDecl, BufferIdentity, UniformDecl, UniformIdentity};
 use pixelflow_ir::fold::{Binder, Bound, Fold, Monoid};
@@ -13,7 +13,7 @@ fn sum(slot: u8) -> Fold {
 fn uniform(arena: &mut ExprArena, default: f32) -> ExprId {
     let slot = arena.declare_uniform(UniformDecl {
         id: UniformIdentity::mint(),
-        default,
+        default: Some(default),
     });
     arena.push_uniform(slot)
 }
@@ -46,7 +46,7 @@ fn kids_binds_a_binary_op_by_slice_pattern() {
     let y = a.push_var(1);
     let add = a.push_binary(OpKind::Add, x, y);
     let n = a.at(add);
-    match (*n, &*n.kids()) {
+    match (n.get(), &*n.kids()) {
         (ExprData::Op(OpKind::Add), &[l, r]) => {
             assert_eq!(*l, ExprData::Var(0));
             assert_eq!(*r, ExprData::Var(1));
@@ -63,7 +63,7 @@ fn kids_binds_a_fold_body_then_its_value_bounds() {
     let hi = uniform(&mut a, 4.0);
     let fold = a.push_reduce(sum(0), Bound::Value(lo), Bound::Value(hi), body);
     let n = a.at(fold);
-    match (*n, &*n.kids()) {
+    match (n.get(), &*n.kids()) {
         (ExprData::Reduce(h), &[b, ref values @ ..]) => {
             assert_eq!(h.arity(), 3);
             assert_eq!(a.id_of(b), body);
@@ -80,7 +80,7 @@ fn kids_binds_a_variadic_tuple_of_zero_and_of_five() {
         let mut a = ExprArena::new();
         let (root, _) = tuple(&mut a, arity);
         let n = a.at(root);
-        match (*n, &*n.kids()) {
+        match (n.get(), &*n.kids()) {
             (ExprData::Op(OpKind::Tuple), kids @ ([] | [_, _, _, _, ..])) => {
                 assert_eq!(kids.len(), arity);
             }
@@ -127,7 +127,7 @@ fn declaring_one_uniform_twice_is_one_slot() {
     let mut a = ExprArena::new();
     let decl = UniformDecl {
         id: UniformIdentity::mint(),
-        default: 0.25,
+        default: Some(0.25),
     };
     let first = a.declare_uniform(decl);
     let len = a.uniforms().len();
@@ -154,8 +154,14 @@ fn declaring_one_buffer_twice_is_one_slot() {
 fn one_uniform_identity_with_two_defaults_is_refused() {
     let mut a = ExprArena::new();
     let id = UniformIdentity::mint();
-    let _ = a.declare_uniform(UniformDecl { id, default: 1.0 });
-    let _ = a.declare_uniform(UniformDecl { id, default: 2.0 });
+    let _ = a.declare_uniform(UniformDecl {
+        id,
+        default: Some(1.0),
+    });
+    let _ = a.declare_uniform(UniformDecl {
+        id,
+        default: Some(2.0),
+    });
 }
 
 #[test]

@@ -255,13 +255,13 @@ pub fn reachable_subtree(arena: &ExprArena, root: ExprId) -> (ExprArena, ExprId)
                     id_map[old].expect("reachable_subtree: child must be emitted before its parent")
                 };
                 let kids = node.kids();
-                let new_id = match (*node, &*kids) {
+                let new_id = match (node.get(), &*kids) {
                     (ExprData::Placeholder(identity), _) => panic!(
                         "reachable_subtree: fold index scope {identity} escaped without its binder"
                     ),
-                    (ExprData::Var(i), _) => out_arena.push_var(i),
-                    (ExprData::Const(v), _) => out_arena.push_lit(v),
-                    (ExprData::Param(i), _) => out_arena.push_param(i),
+                    (ExprData::Var(i), _) => out_arena.push_var(*i),
+                    (ExprData::Const(v), _) => out_arena.push_lit(*v),
+                    (ExprData::Param(i), _) => out_arena.push_param(*i),
                     (ExprData::Buffer(b), _) => panic!(
                         "reachable_subtree: expression references Buffer({}), whose declaration \
                          the corpus format does not serialize — writing it would store a node \
@@ -278,10 +278,10 @@ pub fn reachable_subtree(arena: &ExprArena, root: ExprId) -> (ExprArena, ExprId)
                          kernel interned in this process — a corpus outlives the process, so \
                          the key would read back naming nothing"
                     ),
-                    (ExprData::Op(op), &[a]) => out_arena.push_unary(op, map(a)),
-                    (ExprData::Op(op), &[a, b]) => out_arena.push_binary(op, map(a), map(b)),
+                    (ExprData::Op(op), &[a]) => out_arena.push_unary(*op, map(a)),
+                    (ExprData::Op(op), &[a, b]) => out_arena.push_binary(*op, map(a), map(b)),
                     (ExprData::Op(op), &[a, b, c]) => {
-                        out_arena.push_ternary(op, map(a), map(b), map(c))
+                        out_arena.push_ternary(*op, map(a), map(b), map(c))
                     }
                     (ExprData::Reduce(header), &[body, ref values @ ..]) => {
                         let (lo, hi) = header.attach(values.iter().map(|&v| map(v)));
@@ -289,7 +289,7 @@ pub fn reachable_subtree(arena: &ExprArena, root: ExprId) -> (ExprArena, ExprId)
                     }
                     (ExprData::Op(op), kids @ ([] | [_, _, _, _, ..])) => {
                         let mapped_children: Vec<ExprId> = kids.iter().map(|&c| map(c)).collect();
-                        out_arena.push_nary(op, &mapped_children)
+                        out_arena.push_nary(*op, &mapped_children)
                     }
                     (ExprData::Reduce(_), kids) => {
                         panic!("reachable_subtree: a fold with no body: {kids:?}")
@@ -373,12 +373,12 @@ fn write_node(
 ) -> io::Result<()> {
     let kids = node.kids();
     let at = |child: Node<'_, ExprData>| position[child].to_le_bytes();
-    match (*node, &*kids) {
+    match (node.get(), &*kids) {
         (ExprData::Placeholder(identity), _) => {
             panic!("write_node: fold index scope {identity} escaped without its binder")
         }
         (ExprData::Var(i), _) => {
-            w.write_all(&[TAG_VAR, i])?;
+            w.write_all(&[TAG_VAR, *i])?;
         }
         (ExprData::Const(Lit::Real(v)), _) => {
             w.write_all(&[TAG_CONST])?;
@@ -393,7 +393,7 @@ fn write_node(
             ));
         }
         (ExprData::Param(i), _) => {
-            w.write_all(&[TAG_PARAM, i])?;
+            w.write_all(&[TAG_PARAM, *i])?;
         }
         (ExprData::Op(op), &[a]) => {
             w.write_all(&[TAG_UNARY])?;
@@ -805,7 +805,7 @@ mod tests {
         let kids = fold.kids();
         assert!(
             matches!(
-                (*fold, &*kids),
+                (fold.get(), &*kids),
                 (ExprData::Reduce(header), &[_, child])
                     if matches!(
                         header.attach([child]),
@@ -944,7 +944,7 @@ mod tests {
         assert_eq!(loaded[0].0, "sqrt_pi");
         // Check the const value round-trips
         let first = loaded[0].1.dag().iter().next().expect("a first node");
-        match *first {
+        match first.get() {
             ExprData::Const(Lit::Real(v)) => assert!(
                 (v - std::f32::consts::PI).abs() < 1e-6,
                 "const mismatch: {v}"
@@ -973,7 +973,7 @@ mod tests {
 
         assert_eq!(loaded.len(), 1);
         let root = loaded[0].1.at(loaded[0].2);
-        match (*root, root.child_count()) {
+        match (root.get(), root.child_count()) {
             (ExprData::Op(OpKind::If), 3) => {}
             other => panic!("expected Ternary(If,...), got {other:?}"),
         }
@@ -1031,7 +1031,7 @@ mod tests {
 
         assert_eq!(loaded.len(), 1);
         let root = loaded[0].1.at(loaded[0].2);
-        match (*root, root.child_count()) {
+        match (root.get(), root.child_count()) {
             (ExprData::Op(OpKind::Tuple), 4) => {
                 let children: Vec<_> = root.children().collect();
                 assert_eq!(children.len(), 4);
@@ -1220,7 +1220,7 @@ mod tests {
         let (compact, compact_root) = reachable_subtree(&arena, root);
         assert_eq!(compact.len(), 3, "shared node must be emitted once");
         let root = compact.at(compact_root);
-        match (*root, &*root.kids()) {
+        match (root.get(), &*root.kids()) {
             (ExprData::Op(OpKind::Add), &[a, b]) => {
                 assert_eq!(a, b, "both operands must reference the same node");
             }

@@ -337,6 +337,11 @@ impl Pythagorean {
         class: EClassId,
         trig_op: OpKind,
     ) -> Option<EClassId> {
+        // Most probed classes hold no trig node at all, and saturation makes
+        // them large: reject them by kind before walking their members.
+        if !egraph.may_hold(class, trig_op) {
+            return None;
+        }
         for node in egraph.nodes(class) {
             if let &ENode::Op { op, children } = node
                 && op == trig_op
@@ -520,6 +525,11 @@ impl ReverseAngleAddition {
         class: EClassId,
         trig_op: OpKind,
     ) -> Option<EClassId> {
+        // Most probed classes hold no trig node at all, and saturation makes
+        // them large: reject them by kind before walking their members.
+        if !egraph.may_hold(class, trig_op) {
+            return None;
+        }
         for node in egraph.nodes(class) {
             if let &ENode::Op { op, children } = node
                 && op == trig_op
@@ -627,6 +637,11 @@ impl HalfAngleProduct {
         class: EClassId,
         trig_op: OpKind,
     ) -> Option<EClassId> {
+        // Most probed classes hold no trig node at all, and saturation makes
+        // them large: reject them by kind before walking their members.
+        if !egraph.may_hold(class, trig_op) {
+            return None;
+        }
         for node in egraph.nodes(class) {
             if let &ENode::Op { op, children } = node
                 && op == trig_op

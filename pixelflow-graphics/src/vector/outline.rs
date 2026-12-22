@@ -196,6 +196,13 @@ pub struct Outline {
 }
 
 impl Outline {
+    /// Start building an outline from path commands (`move_to`, `line_to`,
+    /// `quad_to`, `cubic_to`, `close`, `build`).
+    #[must_use]
+    pub fn builder() -> OutlineBuilder {
+        OutlineBuilder::default()
+    }
+
     /// Whether there is nothing to draw. A [`Contour`] can never itself be
     /// empty ([`Contour::new`] refuses one), so an outline has nothing to
     /// draw exactly when it has no contours at all.
@@ -273,6 +280,194 @@ impl Outline {
             out[3] = out[3].max(y);
         }
         any.then_some(out)
+    }
+
+    /// Exact Stokes anti-aliased coverage of this outline in its own local
+    /// coordinate frame (`NonZero` fill, unit `Box` filter).
+    ///
+    /// Because the Jacobian derivatives `DX(X), DY(X), DX(Y), DY(Y)` stay
+    /// symbolic inside the kernel, composing `.at(&map)` or `.at_xy(u, v)`
+    /// on the returned [`Unit`] automatically applies the chain rule and
+    /// computes the exact pixel footprint under any smooth affine or
+    /// nonlinear coordinate map.
+    #[must_use]
+    pub fn coverage(&self) -> crate::unit::Unit {
+        self.coverage_with(super::FillRule::NonZero, super::Filter::Box)
+    }
+
+    /// Stokes anti-aliased coverage of this outline in its own local coordinate
+    /// frame under an explicit [`FillRule`](super::FillRule) and pixel
+    /// [`Filter`](super::Filter). Compose with `.at(&map)` or `.at_xy(u, v)`
+    /// to place or warp the shape with exact Jacobian anti-aliasing.
+    #[must_use]
+    pub fn coverage_with(&self, rule: super::FillRule, filter: super::Filter) -> crate::unit::Unit {
+        let x = pixelflow_core::Kernel::x();
+        let y = pixelflow_core::Kernel::y();
+        crate::unit::Unit::from_unit_kernel(super::coverage_with(self, [&x, &y], rule, filter))
+    }
+}
+
+/// How far, in outline units (pixels for screen-space outlines), a quadratic
+/// standing in for a piece of a cubic may stray from it: a fiftieth of a pixel,
+/// well under what an 8-bit coverage can show.
+const CUBIC_TOLERANCE: f32 = 0.02;
+
+/// The most quadratics one cubic becomes. The error falls as the cube of the
+/// count, so this is reached only by a cubic hundreds of units long.
+const MAX_QUADS_PER_CUBIC: u32 = 64;
+
+/// The bound on the single-quadratic approximation's error is this times
+/// `|P₃ − 3P₂ + 3P₁ − P₀|` (`√3 / 36`).
+const CUBIC_ERROR_FACTOR: f32 = 0.048_112_52;
+
+/// Approximate the cubic Bézier `p0 p1 p2 p3` as [`Segment::Quad`] pieces
+/// within [`CUBIC_TOLERANCE`]: split into `n` equal parameter spans, `n` the
+/// fewest whose bound (`CUBIC_ERROR_FACTOR · |third difference| / n³`) is
+/// under tolerance, each span the quadratic through its ends whose control is
+/// the classic `(3(c₁ + c₂) − a − b) / 4`.
+///
+/// The first piece starts at `p0` and the last ends at `p3` bit-identically,
+/// preserving exact closure when chained into a [`Contour`].
+pub fn push_cubic_as_quads(p0: Point, p1: Point, p2: Point, p3: Point, out: &mut Vec<Segment>) {
+    let third = [0, 1].map(|i| p3[i] - 3.0 * p2[i] + 3.0 * p1[i] - p0[i]);
+    let error = CUBIC_ERROR_FACTOR * third[0].hypot(third[1]);
+    let n = ((error / CUBIC_TOLERANCE).cbrt().ceil() as u32).clamp(1, MAX_QUADS_PER_CUBIC);
+    let at = |t: f32| -> Point {
+        let s = 1.0 - t;
+        [0, 1].map(|i| {
+            s * s * s * p0[i]
+                + 3.0 * s * s * t * p1[i]
+                + 3.0 * s * t * t * p2[i]
+                + t * t * t * p3[i]
+        })
+    };
+    let tangent = |t: f32| -> Point {
+        let s = 1.0 - t;
+        [0, 1].map(|i| {
+            3.0 * (s * s * (p1[i] - p0[i])
+                + 2.0 * s * t * (p2[i] - p1[i])
+                + t * t * (p3[i] - p2[i]))
+        })
+    };
+    let mut from = p0;
+    for k in 0..n {
+        let (t0, t1) = (k as f32 / n as f32, (k + 1) as f32 / n as f32);
+        let to = if k + 1 == n { p3 } else { at(t1) };
+        // The span's own cubic control points, by its end tangents, give the
+        // quadratic control.
+        let h = (t1 - t0) / 3.0;
+        let (d0, d1) = (tangent(t0), tangent(t1));
+        let c1 = [from[0] + h * d0[0], from[1] + h * d0[1]];
+        let c2 = [to[0] - h * d1[0], to[1] - h * d1[1]];
+        let control = [0, 1].map(|i| (3.0 * (c1[i] + c2[i]) - from[i] - to[i]) / 4.0);
+        out.push(Segment::Quad { from, control, to });
+        from = to;
+    }
+}
+
+/// Ergonomic builder for closed [`Outline`] paths from `move_to`, `line_to`,
+/// `quad_to`, `cubic_to`, and `close` commands.
+#[derive(Clone, Debug, Default)]
+pub struct OutlineBuilder {
+    contours: Vec<Contour>,
+    segments: Vec<Segment>,
+    /// `(start, cursor)` of the active contour, or `None` before the first `move_to`.
+    state: Option<(Point, Point)>,
+}
+
+impl OutlineBuilder {
+    /// Start a new contour at `p`, closing any open contour first.
+    pub fn move_to(&mut self, p: Point) -> &mut Self {
+        self.close();
+        self.state = Some((p, p));
+        self
+    }
+
+    /// Add a straight line from the current point to `to`.
+    ///
+    /// # Panics
+    ///
+    /// If called before [`Self::move_to`].
+    pub fn line_to(&mut self, to: Point) -> &mut Self {
+        let (_, cursor) = self
+            .state
+            .as_mut()
+            .expect("OutlineBuilder::line_to called before move_to");
+        if to != *cursor {
+            self.segments.push(Segment::Line { from: *cursor, to });
+            *cursor = to;
+        }
+        self
+    }
+
+    /// Add a quadratic Bézier from the current point through `control` to `to`.
+    ///
+    /// # Panics
+    ///
+    /// If called before [`Self::move_to`].
+    pub fn quad_to(&mut self, control: Point, to: Point) -> &mut Self {
+        let (_, cursor) = self
+            .state
+            .as_mut()
+            .expect("OutlineBuilder::quad_to called before move_to");
+        self.segments.push(Segment::Quad {
+            from: *cursor,
+            control,
+            to,
+        });
+        *cursor = to;
+        self
+    }
+
+    /// Add a cubic Bézier from the current point through `c1` and `c2` to `to`,
+    /// subdivided into quadratics via [`push_cubic_as_quads`].
+    ///
+    /// # Panics
+    ///
+    /// If called before [`Self::move_to`].
+    pub fn cubic_to(&mut self, c1: Point, c2: Point, to: Point) -> &mut Self {
+        let (_, cursor) = self
+            .state
+            .as_mut()
+            .expect("OutlineBuilder::cubic_to called before move_to");
+        push_cubic_as_quads(*cursor, c1, c2, to, &mut self.segments);
+        *cursor = to;
+        self
+    }
+
+    /// Close the active contour back to its starting point if it has any
+    /// segments, appending a closing line when `cursor != start`.
+    pub fn close(&mut self) -> &mut Self {
+        let Some((start, cursor)) = self.state.as_mut() else {
+            return self;
+        };
+        if self.segments.is_empty() {
+            *cursor = *start;
+            return self;
+        }
+        if *cursor != *start {
+            self.segments.push(Segment::Line {
+                from: *cursor,
+                to: *start,
+            });
+            *cursor = *start;
+        }
+        self.contours.push(
+            Contour::new(std::mem::take(&mut self.segments)).expect(
+                "every segment starts where the last ended, and the last ends at the start",
+            ),
+        );
+        self
+    }
+
+    /// Finish building the [`Outline`], auto-closing any open contour.
+    #[must_use]
+    pub fn build(&mut self) -> Outline {
+        self.close();
+        self.state = None;
+        Outline {
+            contours: std::mem::take(&mut self.contours),
+        }
     }
 }
 
@@ -572,5 +767,136 @@ mod tests {
         assert_eq!(o.bounds(), Some([0.0, -2.0, 5.0, 1.0]));
         assert_eq!(Outline::default().bounds(), None);
         assert!(Outline::default().is_empty());
+    }
+
+    /// Exact signed area of a closed outline via Green's theorem in `f64`:
+    /// `A = ½ ∮ (x·y' − y·x') dt`. For a quadratic Bézier `(p0, p1, p2)`,
+    /// `x·y' − y·x'` has degree 2, so 2-point Gauss–Legendre is exact.
+    fn exact_outline_area_f64(outline: &Outline) -> f64 {
+        const GL2_X: [f64; 2] = [-0.577_350_269_189_625_7, 0.577_350_269_189_625_7];
+        let mut area = 0.0f64;
+        for seg in outline.segments() {
+            match seg {
+                Segment::Line { from, to } => {
+                    let (x0, y0) = (f64::from(from[0]), f64::from(from[1]));
+                    let (x1, y1) = (f64::from(to[0]), f64::from(to[1]));
+                    area += 0.5 * (x0 * y1 - y0 * x1);
+                }
+                Segment::Quad { from, control, to } => {
+                    let p0 = [f64::from(from[0]), f64::from(from[1])];
+                    let p1 = [f64::from(control[0]), f64::from(control[1])];
+                    let p2 = [f64::from(to[0]), f64::from(to[1])];
+                    let mut seg_int = 0.0;
+                    for &xi in &GL2_X {
+                        let t = 0.5 + 0.5 * xi;
+                        let s = 1.0 - t;
+                        let x = s * s * p0[0] + 2.0 * s * t * p1[0] + t * t * p2[0];
+                        let y = s * s * p0[1] + 2.0 * s * t * p1[1] + t * t * p2[1];
+                        let dx = 2.0 * (s * (p1[0] - p0[0]) + t * (p2[0] - p1[0]));
+                        let dy = 2.0 * (s * (p1[1] - p0[1]) + t * (p2[1] - p1[1]));
+                        seg_int += 0.5 * (x * dy - y * dx);
+                    }
+                    area += 0.5 * seg_int;
+                }
+            }
+        }
+        area
+    }
+
+    /// Exact signed area of a closed sequence of cubic Béziers via Green's
+    /// theorem in `f64` (3-point Gauss–Legendre integrates degree-5
+    /// `x·y' − y·x'` exactly).
+    type CubicF64 = ([f64; 2], [f64; 2], [f64; 2], [f64; 2]);
+
+    fn exact_cubic_loop_area_f64(cubics: &[CubicF64]) -> f64 {
+        const GL3_X: [f64; 3] = [-0.774_596_669_241_483_4, 0.0, 0.774_596_669_241_483_4];
+        const GL3_W: [f64; 3] = [5.0 / 9.0, 8.0 / 9.0, 5.0 / 9.0];
+        let mut area = 0.0;
+        for &(p0, p1, p2, p3) in cubics {
+            let mut seg_int = 0.0;
+            for (&xi, &w) in GL3_X.iter().zip(&GL3_W) {
+                let t = 0.5 + 0.5 * xi;
+                let s = 1.0 - t;
+                let x = s * s * s * p0[0]
+                    + 3.0 * s * s * t * p1[0]
+                    + 3.0 * s * t * t * p2[0]
+                    + t * t * t * p3[0];
+                let y = s * s * s * p0[1]
+                    + 3.0 * s * s * t * p1[1]
+                    + 3.0 * s * t * t * p2[1]
+                    + t * t * t * p3[1];
+                let dx = 3.0
+                    * (s * s * (p1[0] - p0[0])
+                        + 2.0 * s * t * (p2[0] - p1[0])
+                        + t * t * (p3[0] - p2[0]));
+                let dy = 3.0
+                    * (s * s * (p1[1] - p0[1])
+                        + 2.0 * s * t * (p2[1] - p1[1])
+                        + t * t * (p3[1] - p2[1]));
+                seg_int += 0.5 * w * (x * dy - y * dx);
+            }
+            area += 0.5 * seg_int;
+        }
+        area
+    }
+
+    #[test]
+    fn outline_builder_cubics_match_svg_accuracy() {
+        // Radius-20 circle approximated by 4 standard cubic quarter-arcs.
+        let r = 20.0f32;
+        let k = 0.552_284_8 * r;
+        let cubics = [
+            ([r, 0.0], [r, k], [k, r], [0.0, r]),
+            ([0.0, r], [-k, r], [-r, k], [-r, 0.0]),
+            ([-r, 0.0], [-r, -k], [-k, -r], [0.0, -r]),
+            ([0.0, -r], [k, -r], [r, -k], [r, 0.0]),
+        ];
+        let mut builder = Outline::builder();
+        builder.move_to(cubics[0].0);
+        for &(_, c1, c2, to) in &cubics {
+            builder.cubic_to(c1, c2, to);
+        }
+        let outline = builder.close().build();
+        assert_eq!(outline.contours.len(), 1);
+        assert_closed(&outline.contours[0]);
+
+        let cubics_f64: Vec<_> = cubics
+            .iter()
+            .map(|&(a, b, c, d)| {
+                (
+                    a.map(f64::from),
+                    b.map(f64::from),
+                    c.map(f64::from),
+                    d.map(f64::from),
+                )
+            })
+            .collect();
+        let exact = exact_cubic_loop_area_f64(&cubics_f64);
+        let approx = exact_outline_area_f64(&outline);
+        // Perimeter ~125 px, tolerance 0.02 px -> area error well under 0.5 px².
+        assert!(
+            (approx - exact).abs() < 0.5,
+            "cubic outline area {approx} vs exact {exact} (diff {})",
+            (approx - exact).abs()
+        );
+    }
+
+    #[test]
+    fn outline_builder_auto_closes_and_chains() {
+        let outline = Outline::builder()
+            .move_to([0.0, 0.0])
+            .line_to([4.0, 0.0])
+            .quad_to([4.0, 4.0], [0.0, 4.0])
+            .build();
+        assert_eq!(outline.contours.len(), 1);
+        assert_closed(&outline.contours[0]);
+        assert_eq!(outline.contours[0].segments().len(), 3);
+    }
+
+    #[test]
+    #[should_panic(expected = "move_to")]
+    fn outline_builder_panics_before_move_to() {
+        let mut b = Outline::builder();
+        b.line_to([1.0, 0.0]);
     }
 }

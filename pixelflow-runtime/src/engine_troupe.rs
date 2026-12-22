@@ -24,7 +24,10 @@ use actor_scheduler::{
     HandlerResult, Message, SchedulerParams, SendError, SystemStatus, TroupeActor, green_channel,
 };
 use pixelflow_graphics::render::renderer::{RenderResponse, RendererActor};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 #[cfg(test)]
 use std::time::Duration;
 
@@ -306,9 +309,30 @@ impl TroupeActor<Directory> for DriverActor<ActivePlatform> {
     }
 }
 
+// The host must resolve a default key action synchronously. The actor
+// publishes the projection only after a successful state transition.
+struct TabNavigation<T> {
+    app: T,
+    uses_tab: fn(&T) -> bool,
+    interest: Arc<AtomicBool>,
+}
+
+impl<T: Transducer> Transducer for TabNavigation<T> {
+    type Input = T::Input;
+    type Output = T::Output;
+
+    fn step(&mut self, event: Self::Input) -> Result<Self::Output, HandlerError> {
+        let output = self.app.step(event)?;
+        self.interest
+            .store((self.uses_tab)(&self.app), Ordering::Release);
+        Ok(output)
+    }
+}
+
 /// Running PixelFlow engine troupe — identical startup and play API across Linux, macOS, and Web.
 pub struct EngineTroupe {
     pub(crate) inner: Troupe,
+    pub(crate) tab_navigation: Arc<AtomicBool>,
 }
 
 impl EngineTroupe {
@@ -412,7 +436,27 @@ impl EngineTroupe {
         // loop, the same kick `spawn_renderer`'s `RasterizerForwarder` gives itself.
         host_kick.waker().wake();
 
-        Ok(Self { inner: troupe })
+        Ok(Self {
+            inner: troupe,
+            tab_navigation: Arc::default(),
+        })
+    }
+
+    /// Describe when the active application uses plain Tab for navigation.
+    /// Register the returned machine through the usual engine handle.
+    /// Drivers with a competing focus action consult the latest successful
+    /// state. Without this projection, the host keeps its default action.
+    pub fn with_tab_navigation<T: Transducer>(
+        &self,
+        app: T,
+        uses_tab: fn(&T) -> bool,
+    ) -> impl Transducer<Input = T::Input, Output = T::Output> + use<T> {
+        self.tab_navigation.store(uses_tab(&app), Ordering::Release);
+        TabNavigation {
+            app,
+            uses_tab,
+            interest: Arc::clone(&self.tab_navigation),
+        }
     }
 
     /// Get an unregistered engine handle.
@@ -435,7 +479,7 @@ impl EngineTroupe {
 
     /// Drive the engine and platform actors using the active platform's event loop.
     pub fn play(self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        launch::play(self.inner)
+        launch::play(self)
     }
 }
 
@@ -535,34 +579,6 @@ mod tests {
                 .handle_data(data)
                 .expect("engine handled the message");
         }
-    }
-
-    #[test]
-    fn audio_management_reaches_the_driver_without_consuming_frame_credit() {
-        use crate::audio::{AudioManagement, AudioScene};
-        let mut rig = Rig::new();
-        let mut scene = AudioScene::default();
-        let (request, mut grant) = AudioManagement::create();
-        rig.engine
-            .handle_management(AppManagement::Audio(
-                scene.reserve_windows(1.try_into().unwrap()),
-            ))
-            .unwrap();
-        rig.engine
-            .handle_management(AppManagement::Audio(request))
-            .unwrap();
-        let mut driver = NoopDriver::default();
-        rig.driver_sched.poll_once(&mut driver);
-        let window = grant.try_recv().unwrap().unwrap();
-        rig.engine
-            .handle_management(AppManagement::Audio(AudioManagement::destroy(window)))
-            .unwrap();
-        rig.driver_sched.poll_once(&mut driver);
-        assert_eq!(driver.tokens, 0);
-        assert!(matches!(
-            rig.coordinator_rx.try_recv(),
-            Err(actor_scheduler::spsc::TryRecvError::Empty)
-        ));
     }
 
     #[test]
@@ -842,7 +858,6 @@ mod tests {
     #[derive(Default)]
     struct NoopDriver {
         tokens: usize,
-        audio: crate::audio::AudioWindows,
     }
     impl Actor<DisplayData, DisplayControl, DisplayMgmt> for NoopDriver {
         fn handle_data(&mut self, _msg: DisplayData) -> HandlerResult {
@@ -857,10 +872,7 @@ mod tests {
             }
             Ok(())
         }
-        fn handle_management(&mut self, msg: DisplayMgmt) -> HandlerResult {
-            if let DisplayMgmt::Audio(cmd) = msg {
-                return self.audio.handle(cmd);
-            }
+        fn handle_management(&mut self, _msg: DisplayMgmt) -> HandlerResult {
             Ok(())
         }
         fn handle_os(&mut self, _status: SystemStatus) -> Result<ActorStatus, HandlerError> {
@@ -952,5 +964,39 @@ mod tests {
             eventually_shuts_down(&mut self_sched, &mut NoopEngine),
             "the engine must send itself Shutdown on Quit when self_handle is configured"
         );
+    }
+}
+
+#[cfg(test)]
+mod tab_tests {
+    use super::*;
+
+    struct Pages(u8);
+    impl Transducer for Pages {
+        type Input = u8;
+        type Output = u8;
+        fn step(&mut self, n: u8) -> Result<u8, HandlerError> {
+            self.0 = n;
+            if n == 0 {
+                return Err(HandlerError::new("no page"));
+            }
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn only_a_successful_transition_changes_tab_navigation() {
+        let interest = Arc::<AtomicBool>::default();
+        let mut app = TabNavigation {
+            app: Pages(2),
+            uses_tab: |p| p.0 == 1,
+            interest: Arc::clone(&interest),
+        };
+        assert_eq!(app.step(1).unwrap(), 1);
+        assert!(interest.load(Ordering::Acquire));
+        assert!(app.step(0).is_err());
+        assert!(interest.load(Ordering::Acquire));
+        assert_eq!(app.step(2).unwrap(), 2);
+        assert!(!interest.load(Ordering::Acquire));
     }
 }

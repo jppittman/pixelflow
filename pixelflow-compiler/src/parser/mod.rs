@@ -4,8 +4,8 @@
 //!
 //! ## Grammar
 //!
-//! A `kernel!` is a block of items, parsed by syn as a `File`, or one closure
-//! entry. A body is parsed by syn as a Rust
+//! A `kernel!` is a block of items, each parsed by syn but for a number type, or
+//! one closure entry. A body is parsed by syn as a Rust
 //! expression, so precedence and associativity are Rust's. Of that syntax,
 //! this is the kernel language — what every stage accepts:
 //!
@@ -13,18 +13,20 @@
 //! kernel  ::= item*                          -- the items form
 //!           | '|' params '|' expr            -- the closure form: one entry, its type inferred
 //! item    ::= VIS? 'struct' RECORD '{' (field (',' field)* ','?)? '}'
-//!                                            -- a record of `f32` fields
+//!                                            -- a record of numbers
+//!           | VIS? 'struct' NUMBER '(' 'f32' ('in' cexpr '..=' cexpr)? ')' ';'
+//!                                            -- a distinct type of number
 //!           | VIS? 'const' IDENT ':' 'f32' '=' cexpr ';'
 //!           | VIS? 'const' IDENT ':' 'usize' '=' iexpr ';'
 //!           | VIS 'fn' IDENT '(' params ')' '->' type block
 //!                                            -- an entry
 //!           | 'fn' IDENT '(' params ')' '->' type block
 //!                                            -- a helper: private, no generics
-//! field   ::= VIS? IDENT ':' 'f32'
+//! field   ::= VIS? IDENT ':' ('f32' | NUMBER)
 //! params  ::= (param (',' param)* ','?)?
 //! param   ::= IDENT ':' type
-//! type    ::= 'f32' | 'bool' | RECORD        -- an entry's `f32`s and records
-//!                                            -- are its uniforms
+//! type    ::= 'f32' | 'bool' | NUMBER | RECORD   -- an entry's numbers and
+//!                                            -- records are its uniforms
 //!           | 'impl' 'Fn' '(' 'f32' ',' 'f32' ')' '->' 'f32'
 //!                                            -- a kernel: an argument the host
 //!                                            -- passes at run time (Phase D-a)
@@ -43,12 +45,17 @@
 //!           | '-' expr
 //!           | expr '.' METHOD '(' (expr (',' expr)*)? ')'
 //!           | RECORD '{' (init (',' init)* ','?)? '}'
+//!           | NUMBER '::' 'clamp' '(' expr ')'     -- an `f32` held to its range
+//!           | NUMBER '(' expr ')'                  -- an `f32` named one: no range
 //!           | expr '.' IDENT                       -- a record's field
 //!           | PROJECTION '(' expr ')'
 //!           | IDENT '(' (expr (',' expr)*)? ')'    -- a helper, inlined
 //!           | KERNEL '(' expr ',' expr ')'         -- a kernel applied at
 //!                                                  -- `(x, y)`: contramap
 //!           | 'if' expr block 'else' (block | 'if' …)   -- the choice
+//!           | 'with' ( '(' expr ',' expr ')' | expr ) block
+//!                                      -- lexical ambient-coordinate scoping:
+//!                                      -- binds (X, Y) inside the block
 //!           | fold
 //!           | IDENT 'as' 'f32'         -- a `usize` (a fold's index, a `usize`
 //!                                      -- const or an entry count parameter) as
@@ -83,6 +90,7 @@
 //!
 //! VIS        -- `pub`, `pub(crate)`, …: a visibility, kept on the host item
 //! RECORD     -- the name of one of the block's records
+//! NUMBER     -- the name of one of the block's number types
 //! METHOD     -- an `OpKind` method, a `LibraryMethod` composition, `at` or `clone`
 //! PROJECTION -- V, DX, DY, DXX, DXY, DYY
 //! KERNEL     -- a kernel-typed parameter in scope
@@ -99,7 +107,7 @@
 //! identity when the range is empty; the syntax never unrolls it.
 //!
 //! Binding times (plan §1.4). Every scalar or count parameter is a
-//! **uniform**: an `f32` or `usize` is one, a record is
+//! **uniform**: an `f32`, a number type or a `usize` is one, a record is
 //! one per field, and the host function's arguments are their values for
 //! that call — never constants folded in. A record literal supplies every
 //! field once. A helper or entry can return a record. Any record expression can be
@@ -118,8 +126,8 @@
 //! struct; every other item keeps only its doc comments.
 //!
 //! Refused here, with a span, at the token: an item that is not a `struct`, a
-//! `const` or a `fn`; a record that is generic, a tuple struct or a unit
-//! struct, and a `repr` or a `cfg` on a record or its field (§1.3); an
+//! `const` or a `fn`; a record that is generic, a tuple struct that is not a
+//! number type or a unit struct, and a `repr` or a `cfg` on a record or its field (§1.3); an
 //! attribute other than a doc comment on a `const` or a `fn`; generics on
 //! any item; a function, spelled any way, as a
 //! parameter of the closure form (rustc's E0562 of an `impl` type: an entry
@@ -154,7 +162,7 @@
 //!
 //! Parsed, and refused by `sema`: an unbound name, `Z` and `W` among them; a coordinate in
 //! a helper; a call to an unknown function; recursion; a
-//! type error, including a record field of any type other than `f32`,
+//! type error, including a record field of any type other than `f32` or a number type,
 //! a missing, duplicate or unknown field, an empty record returned by an
 //! entry, or arithmetic or comparison on a record; an `as` of anything but a
 //! `usize` name; an integer an `f32` does not hold exactly where a value is
@@ -195,8 +203,8 @@
 //! ```ignore
 //! /// Implemented by `parser::parse`.
 //! trait Parse {
-//!     /// The `KernelDef` the tokens spell: `|params| expr` is `Closure`; a `syn::File` of
-//!     /// `struct`, `const` and `fn` items is `Items`, lists in declaration order. Total over
+//!     /// The `KernelDef` the tokens spell: `|params| expr` is `Closure`; a list of
+//!     /// number type, record, `const` and `fn` items is `Items`, lists in declaration order. Total over
 //!     /// the module doc's grammar; every other token is `Err` at that token with the listed
 //!     /// text, and nothing is carried along for a later stage to refuse. A method is resolved
 //!     /// once (`Method::resolve`), a projection by name at arity one, a float rounded once,
@@ -210,6 +218,7 @@ mod block;
 mod expr;
 mod fold;
 mod items;
+mod with;
 
 pub(crate) use items::parse;
 

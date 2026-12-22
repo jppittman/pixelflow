@@ -217,6 +217,15 @@ fn terms(a: &mut ExprArena) -> Vec<ExprId> {
     let i = a.push_var(binder.var());
     let row = a.push_const(0.0);
     let read = a.push_gather(buffer, i, row);
+    // The only possible contributing element has the query's index.
+    let same = bin(a, OpKind::Eq, x, i);
+    let selected = a.push_ternary(OpKind::If, same, read, zero);
+    roots.push(a.push_reduce(
+        Fold::new(Monoid::SUM, binder),
+        Bound::Lit(0),
+        Bound::Lit(4),
+        selected,
+    ));
     let weighted = bin(a, OpKind::Mul, read, x);
     roots.push(a.push_reduce(
         Fold::new(Monoid::SUM, binder),
