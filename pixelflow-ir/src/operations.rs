@@ -5,7 +5,7 @@ use crate::{
     ExprArena, ExprData, FoldHeader, Kernel, Node, OpKind, SideTable, Variance, kind::OpMap,
     variance,
 };
-use alloc::{boxed::Box, collections::BTreeMap, vec, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
 
 /// Dependency rows in export order.
 pub const ROWS: [Variance; 4] = [Variance::CONST, Variance::X, Variance::Y, Variance::COORDS];
@@ -80,7 +80,7 @@ struct Reduction {
     upper: Option<crate::arena::UniformIdentity>,
     header: FoldHeader,
     axes: Variance,
-    body: Box<[Entry]>,
+    body: [Box<[Entry]>; ROWS.len()],
     children: Box<[usize]>,
 }
 
@@ -124,43 +124,11 @@ impl OperationSummary {
                     .expect("more operations than arena indices");
             }
         }
-        let mut reductions = Vec::new();
-        if has_folds {
-            let mut ids = arena.dag().side_table(None);
-            visit_fold_bodies(&arena, &scopes, |node, header, body| {
-                let mut ops = OpMap::<u32>::splat(0);
-                let mut children = Vec::new();
-                for &n in body {
-                    if matches!(n.get(), ExprData::Reduce(_)) {
-                        children.push(ids[n].expect("inner reduction precedes outer reduction"));
-                    } else {
-                        ops[n.kind()] = ops[n.kind()]
-                            .checked_add(1)
-                            .expect("fold body exceeds arena");
-                    }
-                }
-                ids[node] = Some(reductions.len());
-                let fold = header.fold();
-                let upper = match (header.lo(), header.hi(), &*node.kids()) {
-                    (crate::Bound::Lit(0), crate::Bound::Value(()), [_, end])
-                        if fold == crate::Fold::new(fold.monoid(), fold.binder()) =>
-                    {
-                        match *end.get() {
-                            ExprData::Uniform(slot) => Some(arena.uniform_decl(slot).id),
-                            _ => None,
-                        }
-                    }
-                    _ => None,
-                };
-                reductions.push(Reduction {
-                    upper,
-                    header,
-                    axes: scopes[node],
-                    body: sparse(&ops),
-                    children: children.into_boxed_slice(),
-                });
-            });
-        }
+        let reductions = if has_folds {
+            reductions(&arena, &scopes, |_| {})
+        } else {
+            Vec::new()
+        };
         Self {
             result: scopes[arena.at(root)],
             base: counts.map(|ops| sparse(&ops)),
@@ -168,48 +136,41 @@ impl OperationSummary {
         }
     }
 
-    /// Realize the operation matrix with a trip policy for each fold.
-    /// Ordinary arithmetic needs no policy queries. Loop-local work is paid
-    /// by the fold that binds it, including inner folds that use outer indices.
+    /// Price the existing inline schedule. Each reduction is evaluated in
+    /// its output scope, including all the operations owned by its binders.
     ///
     /// # Panics
     /// Counts beyond u128 are rejected.
-    #[must_use]
-    pub fn matrix(&self, mut trips: impl FnMut(FoldHeader) -> u64) -> OperationMatrix {
+    pub fn matrix(&self, trips: impl FnMut(FoldHeader) -> u64) -> OperationMatrix {
+        self.matrix_for(FoldSchedule::Inline, trips)
+    }
+
+    /// Keep index multiplicity separate from the spatial support of each
+    /// operation. Changing this projection does not repeat graph analysis.
+    /// Projecting gives a candidate work estimate only. The caller must
+    /// establish legal index domains and include storage and transfer.
+    ///
+    /// # Panics
+    /// Counts beyond u128 are rejected.
+    pub fn matrix_for(
+        &self,
+        schedule: FoldSchedule,
+        trips: impl FnMut(FoldHeader) -> u64,
+    ) -> OperationMatrix {
         let mut result = OperationMatrix::default();
         for (i, terms) in self.base.iter().enumerate() {
             for entry in terms {
                 result.add(i, entry.op, u128::from(entry.count));
             }
         }
-        let mut visits = vec![[0u128; ROWS.len()]; self.reductions.len()];
-        for (i, r) in self.reductions.iter().enumerate().rev() {
-            if !r.axes.depends_on_binder() {
-                visits[i][row(r.axes)] = 1;
+        resolve(&self.reductions, trips, |_, axes, counts| {
+            if !axes.depends_on_binder() {
+                result.accumulate(counts, 1, |own| match schedule {
+                    FoldSchedule::Inline => row(axes),
+                    FoldSchedule::Projected => own,
+                });
             }
-            let n = u128::from(trips(r.header));
-            for (axis, calls) in visits[i].into_iter().enumerate() {
-                if calls == 0 || n == 0 {
-                    continue;
-                }
-                let bodies = calls.checked_mul(n).expect("fold visits exceed u128");
-                result.add(axis, r.header.fold().combine_op(), bodies - calls);
-                for e in &r.body {
-                    result.add(
-                        axis,
-                        e.op,
-                        bodies
-                            .checked_mul(u128::from(e.count))
-                            .expect("fold work exceeds u128"),
-                    );
-                }
-                for &child in &r.children {
-                    visits[child][axis] = visits[child][axis]
-                        .checked_add(bodies)
-                        .expect("nested visits exceed u128");
-                }
-            }
-        }
+        });
         result
     }
 
@@ -220,18 +181,141 @@ impl OperationSummary {
             + self
                 .reductions
                 .iter()
-                .map(|r| size_of_val(&*r.body) + size_of_val(&*r.children))
+                .map(|r| {
+                    r.body.iter().map(|b| size_of_val(&**b)).sum::<usize>()
+                        + size_of_val(&*r.children)
+                })
                 .sum::<usize>()
     }
 }
 
-/// Visit each reduction in child-before-parent order. Hand the visitor just
-/// the distinct operations discharged by its binder. Outer invariants survive
-/// for sharing, including those reached through a nested reduction.
+/// A projection of the same indexed work onto spatial execution scopes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FoldSchedule {
+    /// Evaluate every operation at the spatial frequency of the enclosing fold.
+    Inline,
+    /// Reuse each operation at its minimum spatial support per index tuple.
+    /// This is an idealized lower work count for rectangular domains.
+    Projected,
+}
+
+impl OperationMatrix {
+    fn accumulate(&mut self, other: &Self, times: u128, target: impl Fn(usize) -> usize) {
+        for (i, ops) in other.rows.iter().enumerate() {
+            for (op, &count) in ops.iter() {
+                if count != 0 {
+                    self.add(
+                        target(i),
+                        op,
+                        times
+                            .checked_mul(count)
+                            .expect("nested fold work exceeds u128"),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn reductions<'a>(
+    arena: &'a ExprArena,
+    scopes: &SideTable<Variance>,
+    mut register: impl FnMut(Node<'a, ExprData>),
+) -> Vec<Reduction> {
+    let mut reductions = Vec::new();
+    let mut ids = arena.dag().side_table(None);
+    visit_fold_bodies(arena, scopes, |node, header, body| {
+        let mut ops = [OpMap::<u32>::splat(0); ROWS.len()];
+        let mut children = Vec::new();
+        for &n in body {
+            if matches!(n.get(), ExprData::Reduce(_)) {
+                children.push(ids[n].expect("inner reduction precedes outer reduction"));
+            } else {
+                let own = row(scopes[n].without(Variance::BINDERS));
+                let count = &mut ops[own][n.kind()];
+                *count = count.checked_add(1).expect("fold body exceeds arena");
+            }
+        }
+        ids[node] = Some(reductions.len());
+        register(node);
+        let fold = header.fold();
+        let upper = match (header.lo(), header.hi(), &*node.kids()) {
+            (crate::Bound::Lit(0), crate::Bound::Value(()), [_, end])
+                if fold == crate::Fold::new(fold.monoid(), fold.binder()) =>
+            {
+                match *end.get() {
+                    ExprData::Uniform(slot) => Some(arena.uniform_decl(slot).id),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        reductions.push(Reduction {
+            upper,
+            header,
+            axes: scopes[node],
+            body: ops.map(|row| sparse(&row)),
+            children: children.into_boxed_slice(),
+        });
+    });
+    reductions
+}
+
+// Both the per-site planner and the retained summary use this contraction.
+// A child free in an outer binder contributes once per outer trip. A closed
+// child already has an independent charge, even when several folds read it.
+fn resolve(
+    reductions: &[Reduction],
+    mut trips: impl FnMut(FoldHeader) -> u64,
+    mut visit: impl FnMut(usize, Variance, &OperationMatrix),
+) {
+    let mut nested: Vec<Option<Box<OperationMatrix>>> = Vec::with_capacity(reductions.len());
+    for (i, r) in reductions.iter().enumerate() {
+        let mut m = OperationMatrix::default();
+        let n = u128::from(trips(r.header));
+        if n != 0 {
+            let axes = row(r.axes.without(Variance::BINDERS));
+            m.add(axes, r.header.fold().combine_op(), n - 1);
+            for (j, entries) in r.body.iter().enumerate() {
+                for entry in entries {
+                    m.add(j, entry.op, n * u128::from(entry.count));
+                }
+            }
+            for &child in &r.children {
+                m.accumulate(
+                    nested[child]
+                        .as_deref()
+                        .expect("inner fold needs its remaining binder"),
+                    n,
+                    core::convert::identity,
+                );
+            }
+        }
+        visit(i, r.axes, &m);
+        nested.push(r.axes.depends_on_binder().then(|| Box::new(m)));
+    }
+}
+
+/// Visit the matrix of each fold on a linked arena. Each operation keeps
+/// its local spatial support. Invariant inputs outside this binder retain
+/// their own identity and can be charged to other readers independently.
 ///
 /// # Panics
-/// The variance table must belong to the same linked arena.
-pub fn visit_fold_bodies<'a>(
+/// The scope table must belong to this DAG. Counts must fit in u128.
+pub fn visit_fold_work<'a>(
+    arena: &'a ExprArena,
+    scopes: &SideTable<Variance>,
+    trips: impl FnMut(FoldHeader) -> u64,
+    mut visit: impl FnMut(Node<'a, ExprData>, &OperationMatrix),
+) {
+    let mut nodes = Vec::new();
+    let reductions = reductions(arena, scopes, |n| nodes.push(n));
+    resolve(&reductions, trips, |i, _, matrix| visit(nodes[i], matrix));
+}
+
+// Child-before-parent walk over the distinct operations discharged by
+// each binder. Outer invariants may be reached through a nested reduction.
+fn visit_fold_bodies<'a>(
     arena: &'a ExprArena,
     scopes: &SideTable<Variance>,
     mut visit: impl FnMut(Node<'a, ExprData>, FoldHeader, &[Node<'a, ExprData>]),
@@ -314,7 +398,7 @@ impl OperationSummary {
         }
         let fixed = self.matrix(|_| 0);
         let mut step = OperationMatrix::default();
-        for e in &r.body {
+        for e in r.body.iter().flatten() {
             step.add(row(r.axes), e.op, u128::from(e.count));
         }
         let mut combine = OperationMatrix::default();

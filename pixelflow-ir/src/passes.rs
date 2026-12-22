@@ -178,7 +178,7 @@ fn try_rebuild_arena<E, F>(arena: &mut ExprArena, mut root: ExprId, lower: F) ->
 where
     F: FnMut(&mut ExprArena, &ExprData, &[ExprId]) -> Result<Option<ExprId>, E>,
 {
-    try_rebuild_roots(arena, core::slice::from_mut(&mut root), lower)?;
+    try_rebuild_roots(arena, core::slice::from_mut(&mut root), &[], lower)?;
     Ok(root)
 }
 
@@ -187,6 +187,7 @@ where
 fn try_rebuild_roots<E, F>(
     arena: &mut ExprArena,
     roots: &mut [ExprId],
+    replacements: &[(ExprId, ExprId)],
     mut lower: F,
 ) -> Result<(), E>
 where
@@ -195,6 +196,9 @@ where
     // Sized for the nodes the walk reads. It grows the arena, and only ever
     // indexes the nodes that were there when it began.
     let mut id_map = arena.dag().side_table(None::<ExprId>);
+    for &(old, new) in replacements {
+        id_map[arena.at(old)] = Some(new);
+    }
 
     enum Task {
         Descend(ExprId),
@@ -350,6 +354,35 @@ fn shared_link_walk_matches_separate_roots() {
     expand_refs_many(&mut a, &mut []);
 }
 
+/// Expose the operands of the derivatives in one separately compiled
+/// definition. A derivative inside another unit belongs to that unit.
+/// Other uses of the same application retain their own call boundaries.
+/// Expand calls inside the differentiated operand before lowering it.
+#[must_use]
+#[cfg(feature = "std")]
+pub fn link_derivative_operands(arena: &mut ExprArena, mut root: ExprId) -> ExprId {
+    // One expansion memo for every derivative. Replace the derivative
+    // roots, never a referenced operand shared with an independent reader.
+    let sites: Vec<_> = arena
+        .at(root)
+        .descendants()
+        .filter(|n| matches!(n.get(), ExprData::Op(OpKind::Dwrt)))
+        .map(|n| arena.id_of(n))
+        .collect();
+    let mut linked = sites.clone();
+    expand_refs_many(arena, &mut linked);
+    if linked != sites {
+        let edits: Vec<_> = sites.into_iter().zip(linked).collect();
+        let Ok(_) = try_rebuild_roots::<!, _>(
+            arena,
+            core::slice::from_mut(&mut root),
+            &edits,
+            |_, _, _| Ok(None),
+        );
+    }
+    root
+}
+
 /// Expose one layer of named calls in caller coordinates. A later layer
 /// reveals calls nested inside the referent. Report the local body, the
 /// actual arguments and the expanded site to consumers pricing pullbacks.
@@ -448,7 +481,7 @@ fn link_roots<'b>(
     mut referent: impl FnMut(&crate::KernelRef) -> Option<(Cow<'b, ExprArena>, ExprId)>,
 ) {
     let mut spliced: BTreeMap<crate::key::KernelKey, Option<ExprId>> = BTreeMap::new();
-    let Ok(()) = try_rebuild_roots::<!, _>(arena, roots, |arena, data, kids| {
+    let Ok(()) = try_rebuild_roots::<!, _>(arena, roots, &[], |arena, data, kids| {
         let mut body_of = |arena: &mut ExprArena, r: &crate::KernelRef| {
             *spliced.entry(r.key()).or_insert_with(|| {
                 referent(r).map(|(body, body_root)| arena.splice(&body, body_root))

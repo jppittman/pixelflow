@@ -1860,6 +1860,26 @@ impl Bits {
     }
 }
 
+#[cfg(feature = "std")]
+impl Kernel {
+    /// Once per immutable definition, independently of traversal, hardware
+    /// and pricing. A bare reference inherits its definition's summary.
+    ///
+    /// # Panics
+    /// Only expressions closed over all reduction indices can be summarized.
+    #[must_use]
+    pub fn operations(&self) -> &crate::operations::OperationSummary {
+        let mut field = self;
+        while let crate::ExprData::Ref(k) = field.root().get() {
+            field = k.kernel();
+        }
+        field
+            .inner
+            .operations
+            .get_or_init(|| alloc::boxed::Box::new(crate::operations::OperationSummary::of(field)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2839,25 +2859,5 @@ mod tests {
             both.uniforms(),
             "layout assigns the declared slots"
         );
-    }
-}
-
-#[cfg(feature = "std")]
-impl Kernel {
-    /// Once per immutable definition, independently of traversal, hardware
-    /// and pricing. A bare reference inherits its definition's summary.
-    ///
-    /// # Panics
-    /// Only expressions closed over all reduction indices can be summarized.
-    #[must_use]
-    pub fn operations(&self) -> &crate::operations::OperationSummary {
-        let mut field = self;
-        while let crate::ExprData::Ref(k) = field.root().get() {
-            field = k.kernel();
-        }
-        field
-            .inner
-            .operations
-            .get_or_init(|| alloc::boxed::Box::new(crate::operations::OperationSummary::of(field)))
     }
 }
