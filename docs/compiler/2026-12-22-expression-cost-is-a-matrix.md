@@ -14,6 +14,10 @@ The same projection that lets codegen lift a value out of a loop can index
 a row of the cost model. A named kernel can publish those rows once and a
 caller can reprice them at a different extent.
 
+The arithmetic that evaluates these matrices is settled separately: bits and
+small integers, never `f32` by default. See [arithmetic is
+finite](../language/2026-12-22-arithmetic-is-finite.md).
+
 ## What a kernel publishes
 
 For one particular expression DAG, let `M[S, op]` count the distinct live

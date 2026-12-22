@@ -67,6 +67,14 @@ T ::= R | D → T                      a kernel is a value of arrow type
   refused by name at bake. Rust can carry `w, h` in the type only with const
   generics, which would forbid runtime-sized frames.
 
+**Arithmetic is finite, and the type names the algebra.** The same bits carry
+several exact algebras: GF(2), the Boolean semiring, GF(2⁸), integers mod 2ⁿ,
+saturating unsigned integers. `f32` is one more, and the only one that is not
+at least a semiring. An optimizer rule is an equality where the algebra has
+that law. `Real` is a choice a program or the compiler makes, never the
+default for want of an alternative
+([arithmetic is finite](language/2026-12-22-arithmetic-is-finite.md)).
+
 **Totality is the root axiom.** The language is strongly normalizing: no
 `fix`, no `while`, no recursion, no `mut`, and no trip count or extent that is
 a function of a coordinate or of a lattice binder. A fold's bounds are values
@@ -560,13 +568,14 @@ Each of these was once a thing here. The date is when it stopped.
 | variance as a type parameter (`Varying`/`Uniform` wrappers) | a computed factorization | 2026-09 |
 | a learned extraction cost model | the latency prior, with a `Reranker` seam | 2026-09-01 |
 | a lattice traversal baked into the IR as folds | the CPU backend's own pass chain | 2026-10-15 |
+| `f32` as the default number, for pixels or inside the compiler | one algebra among several, chosen by cost | 2026-12-22 |
 | `matmul` as a primitive | a fold over a shared bound index | never was |
 
 ## 12. Where each decision lives
 
 | section | decided in |
 |---|---|
-| 1 language, types | kernels-evaluate-kernels §2; totality-and-the-cost-model; the-language-is-kernel |
+| 1 language, types | kernels-evaluate-kernels §2; arithmetic-is-finite; totality-and-the-cost-model; the-language-is-kernel |
 | 2 application, names | lattice-is-the-index; composition-is-linking; one-name-bound-later; uniform-slot-identity |
 | 3 fold | a-fold-is-a-node; a-surviving-reduce-is-a-loop; an-integral-is-a-fold; a-glyph-is-a-formula |
 | 4 mask, If | kernels-evaluate-kernels §1; selection-is-a-phase §0.12–§0.13; CLAUDE.md |

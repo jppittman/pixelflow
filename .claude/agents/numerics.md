@@ -52,6 +52,12 @@ pub struct Jet2 {
 - **No vtable dispatch** in hot paths
 - **Full monomorphization** of manifold trees
 
+### Do not assume `f32`
+
+`f32` is one algebra among several, and the output is usually four bytes. Consider packed
+integers, bit matrices and finite fields first-class, and advise by measured cost and by the
+error the output permits. The rulings are settled: `docs/language/2026-12-22-arithmetic-is-finite.md`.
+
 ### Key Numerical Patterns
 
 1. **Fast reciprocal**: Use `rsqrt` + Newton-Raphson, not `1/sqrt`
