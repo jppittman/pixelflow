@@ -1,61 +1,44 @@
 # pixelflow-compiler/src/lower
 
-**Is.** The front end's third stage: the function from an analyzed entry to a
-term — the IR everything downstream speaks (DENOTATION §2) — built at a `Site`, one
-walk run at expansion or when the host function is called, or the first refusal.
+**Is.** One walk over a checked entry that builds terms through a `Site` chosen for the time its arguments become available.
+
+[Module map](../../../docs/MODULES.md) · [Front end](../../intent.md)
+· [Site and fold bounds](mod.rs) · [Semantic analysis](../sema/intent.md)
 
 ## Owns
-- The one walk (`walk.rs`): `lower_entry` — uniforms declared first in
-  `AnalyzedKernel::parameters` order, kernel parameters admitted next, then the
-  body children-first; a `let` one shared node, an entry or helper inlined (β) in a frame
-  of its own, a `const` the value sema gave it, each fold one `Reduce`.
-- Records carry field handles in declaration order through the entry boundary. The same walk
-  distributes `.at` and selection over them and projects one term at a time.
-  [The slider](../../tests/slider.rs) compares the result to scalar kernels.
-- Where a term is built (`Site`, `mod.rs`): each step of the walk as a call.
-- The expansion site (`site.rs`): `Expansion`, an `ExprArena` at macro
-  expansion for entries with no kernel parameters, and its
-  output `Lowered`.
+- The [walk](walk.rs) resolves [lexical bindings](../ast/scopes.rs) and produces a `Value` containing
+  one term or an ordered set of record fields. A `let` shares its term across uses. `with` computes its
+  coordinates in the outer scope and restores the earlier coordinates after the body.
+- `lower_entry` binds ordinary scalars as uniforms. `lower_with` lets staged word and library-field
+  constructors supply their scalar bindings. Count and record uniforms follow declaration order.
+  Kernel arguments are admitted after the entry's own parameters.
+- `inline` evaluates same-block entry and helper arguments in the caller and walks the body in a fresh
+  frame. It preserves the open fold depth so a callee cannot capture the caller's index.
 
 ## Never
-- No construct is defined here: `fract`, `hypot`, `clamp`, the derivative, a
-  binder's choice and rename and a kernel's application are `pixelflow_ir`'s,
-  called through the `Site`; a copy is a future divergence.
-- No checking that is sema's: a name that sema refuses is an `unreachable!`
-  here, never a second refusal with a second text.
-- No unrolling, no optimization, no token: a fold is one `Reduce`, the arena
-  leaves as lowered, and `emit::Staged`, the second `Site`, lives in `emit`.
-- No placeholder enters an expanded arena: a `Param` reaching emission
-  fails loudly.
-- No import of a client: no file under `lower/` names `emit`.
+- Same-block substitution here precedes [runtime search](../../../pixelflow-search/intent.md).
+  It cannot decide a machine call boundary, unroll a reduction or select a physical register.
+- [IR library operations](../../../pixelflow-ir/src/library.rs) and [arena binding](../../../pixelflow-ir/src/arena.rs)
+  supply the meaning of a step. Derivative projections remain terms for later composition.
 
 ## Contract
-`mod.rs`: `Site`, the one real trait, defined there; under `# Contract`,
-`lower_entry` from `walk.rs`; `FoldBound` from `mod.rs`; `Expansion` (with
-`lower`) and `Lowered` (fields `arena`, `root`, `scalars`) from `site.rs`; each
-`pub(crate) use`d there.
+- [Expansion](site.rs) uses arena IDs and an uninhabited argument type. `Expansion::lower` returns
+  the arena, roots and uniform scalars. A supplied kernel cannot be admitted at expansion.
+- [Staged](../emit/staged.rs) implements the same `Site` with identifiers for generated statements.
+  `apply` applies an admitted kernel at two terms. `warp` places an existing value at another point.
+- `FoldBound` distinguishes a known endpoint from a value. The site opens one placeholder per nested
+  fold and closes it after its body. Exceeding `KERNEL_BINDER_CAPACITY` reports a spanned error.
 
 ## Enforced by
-- Types: `Expansion`'s `Site::Argument` is `!`, so no entry taking a
-  kernel lowers at expansion; `Scopes<Binding>` holds every name, so a binding
-  resolves before a coordinate; `FoldBound` keeps known and value
-  counts distinct until a site builds a `Reduce`.
-- Visibility: `rg 'pub\(crate\)' pixelflow-compiler/src/lower --glob '!mod.rs'`
-  lists only what `mod.rs` re-exports.
-- `pixelflow-compiler/src/tests/lower.rs`: `parse`, `analyze`, `Expansion::lower`,
-  asserting the `Lowered` term or the refusal text; `tests/the_library_is_the_builders.rs`,
-  `tests/fold_is_kernel_over.rs`, `tests/kernel_typed_parameters.rs` pin each construction
-  against the builder's. `scripts/check-intent.sh`, `scripts/check-doc-paths.sh`.
+- [Walk tests](../tests/lower.rs) cover coordinate restoration and fold depth through helpers.
+  [Builder parity](../../tests/the_library_is_the_builders.rs), [fold parity](../../tests/fold_is_kernel_over.rs)
+  and [kernel arguments](../../tests/kernel_typed_parameters.rs) compare the generated programs with public constructions.
 
 ## Behind
-- Value bounds stay child terms of the fold; known bounds are checked against the exact `f32`
-  index limit at expansion.
-- `resolve`'s coordinate-in-a-helper and binding-before-coordinate `Err` arms are
-  reachable from no program sema admits; the next desloppify pass makes them
-  `expect`s naming the sema refusal (the-front-ends-stages §4).
-- A fold's bounds are computed by sema and again here (`range_bounds`), since
-  the result is not stored on the analyzed fold (the-front-ends-stages §4).
+- Fold classification runs in both analysis and lowering. [Token emission](../emit/intent.md) still needs
+  separate operations for replaying an existing arena and recording a staged construction.
 
 ## Decided in
-`docs/compiler/2026-10-22-the-front-ends-stages-are-its-modules.md` (§1.1, §1.2, §1.5, §4),
-`docs/language/2026-09-25-the-language-is-kernel.md` (§1.2, §1.4, B5, D-a), `docs/DENOTATION.md` §2.
+[Location of the walk](../../../docs/compiler/2026-10-22-the-front-ends-stages-are-its-modules.md)
+· [Application and names](../../../docs/DENOTATION.md#2-application-names-and-parameters)
+· [Fold bounds](../../../docs/language/2026-10-20-a-bound-is-a-value.md)

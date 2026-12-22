@@ -1,30 +1,50 @@
 # pixelflow-codegen/src
 
-**Is.** The target selection boundary of the compiler.
+**Is.** The [codegen](../intent.md) target boundary that hands a common scoped computation to a native, SIMD128 or shader selector.
+
+[Module map](../../docs/MODULES.md) · [Target dispatch and exports](mod.rs)
+· [Lattice clients](../../pixelflow-core/src/lattice/backend/intent.md)
 
 ## Owns
-- `pipeline.rs` validates extracted column products against the scheduled reduction and its memory guards before native selection.
-- `mod.rs` routes native ISA selection, executable storage and the JIT cache.
-- `backend.rs` runs the optimizer and restores canonical argument order for every target.
-- `schedule.rs` legalizes a lattice traversal and determines loop nesting and arm ownership.
-- `selection.rs` walks the guarded schedule once for any target implementing
-  `Selection`. Native CPU, Wasm SIMD128 and scalar shaders supply the target operations.
-- `shader.rs` selects one GPU sample. Its `Dialect` implementations provide
-  WGSL and Metal syntax and resource bindings. Both use the same mask
-  rules as AVX-512 and keep branch-local work under the shared guards.
+- [Backend](backend.rs) runs runtime optimization and restores the canonical argument order for clients of
+  `Backend::compile`. The native [row pipeline](pipeline.rs) and [AOT builder](aot.rs) use
+  [RowSearch](../../pixelflow-search/src/runtime.rs) and the same `with_linked` step.
+  AOT reuses the ordinary extraction across tiers. NEON can request a product for a width divisible
+  by two vectors. The native pipeline checks the selected reduction and memory guards before use.
+- [Scheduling](schedule.rs) legalizes the term, chooses a collapse, legalizes reads and guards,
+  then runs `Lower → Nest → Own → Layout`. The [program](program/intent.md) records scopes and
+  uses [guard paths](guards/intent.md) to place computations demanded by conditional arms.
+- [Selection](selection.rs) walks that schedule. [Native emission](emit/intent.md) builds a machine function
+  for the [process ISA](isa/intent.md). [SIMD128](web/intent.md) builds a module with typed locals.
+- [Shader selection](shader.rs) specializes one sample. A `Dialect` maps `Real`, `Mask` and `Word` to
+  [Metal](metal/intent.md) or [WGSL](wgsl.rs). Grid geometry and resource bindings surround the sample.
+  [WebGPU](webgpu/intent.md) links WGSL programs to a browser device.
 
 ## Never
-- Browser emission must build without native instruction selection or executable pages.
+- Target-specific instruction and device choices stay behind [this seam](mod.rs).
+  Browser exports must work without probing the build host's ISA or allocating executable CPU pages.
+- Selection preserves guards and fold order. A mask cannot silently become a real-valued shader result.
+  Window geometry, DOM calls and frame cadence belong to the [runtime](../../pixelflow-runtime/intent.md).
 
 ## Contract
-- The caller chooses an output target. A browser program can be built on a
-  native host or in Wasm using the same optimized graph.
+- [Typed passes](pass.rs) compose with `then`. A failed stage ends the chain.
+  Each implementation of `Selection` supplies its target operations to `Select`.
+- On x86-64 and AArch64, `emit` and `aot` select native implementations. On wasm32 they select
+  [the executable adapter](web/executable.rs) and [Wasm linkage](web/aot.rs).
+- `web` can emit artifacts on either host. `webgpu` is a wasm32 device path.
+  `metal` requires macOS and the corresponding feature.
 
 ## Enforced by
-- The native compile tests and the threaded WASI Foldlight build.
+- [Pass composition laws](pass.rs), [shared shader arm tests](guard_tests.rs) and
+  [generated kernels](../tests/generated_kernels.rs) check ordering, placement and results.
+- The [emit boundary](../../scripts/check-emit-boundary.sh) and
+  [target gate check](../../scripts/check-cfg-encapsulation.sh) constrain dependency direction.
 
 ## Behind
-- GPU selection currently assumes one sample per invocation of the shared shader body.
+- `shader::sample` schedules a single point. The outer mapping from invocations to samples varies by target.
+  Metal can execute a vertical run in one thread. WGSL has distinct fragment and compute entry points.
 
 ## Decided in
-[PixelFlow architecture](../../docs/MASTER_PLAN.md).
+[Shared search and target decisions](../../docs/MASTER_PLAN.md#shared-search-and-target-decisions)
+· [Factorization](../../docs/DENOTATION.md#7-variance-is-factorization-the-schedule-is-a-factorization-of-the-domain)
+· [Backend boundaries](../../docs/language/2026-10-15-kernels-evaluate-kernels.md)

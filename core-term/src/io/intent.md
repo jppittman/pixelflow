@@ -1,68 +1,54 @@
 # core-term/src/io
 
-**Is.** The terminal's boundary with the operating system: where this process's
-effects on a shell live, outside the language (DENOTATION §5: the language has
-no effect and no memory read). It creates the PTY and the child on its slave
-side, waits on file descriptors, and turns a blocked poll into one the actor
-scheduler can interrupt. It moves bytes and a window size; what they mean is
-`ansi`'s and `term`'s.
+**Is.** The [terminal application's](../../intent.md) operating-system
+boundary for starting a shell, moving bytes, resizing the PTY and
+interrupting blocked descriptor polls.
 
 ## Owns
-- The PTY and child: `NixPty` holds the master (`Arc<OwnedFd>`), the child pid,
-  and the child's fate (SIGHUP on drop, SIGWINCH on resize).
-- How the child starts: `posix_spawnp`, `POSIX_SPAWN_SETSID`, the slave opened
-  as fd 0 to acquire the controlling terminal, default signal dispositions.
-- The order the slave side closes in: the parent's slave fd closes, then the
-  child runs, so the child is always the slave's last closer. On macOS the
-  other order discards output the master has not read. `held_child.rs` owns
-  the spawn and the release; nothing else can hold a slave fd beside a
-  running child.
-- The platform poll (`EventMonitor` over epoll or kqueue) and the `Event` /
-  `EventFlags` names both answer to, so a poll loop is written once.
-- The wake protocol between the scheduler's fd-less doorbell and a blocked
-  poll (`FdWaker::arm` / `wake` / `disarm`), and its SeqCst ordering.
+- [NixPty](pty.rs) wraps a nonblocking master in `Arc<OwnedFd>`.
+  The original retains the child pid, signals `SIGWINCH` on resize and
+  checks for a live child to hang up on drop. Read clones share the
+  descriptor without taking over child management.
+- [HeldChild](held_child.rs) prepares the session, slave, arguments,
+  environment and signal dispositions for `posix_spawnp`. It consumes
+  the parent's slave descriptor and closes it before releasing the pid.
+  [macOS](spawn_macos.rs) holds the child until then to protect unread
+  output. On [Linux](spawn_linux.rs) the child can already be running.
+- [Platform selection](mod.rs) exposes `EventMonitor`, `Event` and
+  `EventFlags` over [epoll](epoll.rs) or [kqueue](kqueue.rs).
+  [FdWaker](waker.rs) bridges the [scheduler](../../../actor-scheduler/intent.md)
+  to those polls with a self-pipe and ordered pending and polling flags.
 
 ## Never
-- No `fork`, `forkpty` or `pre_exec`: a threaded process spawns by
-  `posix_spawn`, with all heap work in the parent before the call.
-- No `epoll_*` or `kevent` call outside `epoll.rs` and `kqueue.rs`.
-- No terminal meaning: `pty.rs`, `epoll.rs`, `kqueue.rs` and `waker.rs` import
-  no `ansi`, `term` or `surface`; only `traits.rs` names `AnsiBatch`.
-- No second spawner and no concurrent `spawn_with_config` (`openpty(3)` is not
-  thread-safe on macOS): `main` spawns the one PTY before the troupe's threads.
-- No `posix_spawn` and no child pid outside `held_child.rs` before
-  `HeldChild::release` has returned it.
-- No drain of the waker pipe outside `disarm()`; no blocking poll without
-  `arm()`, and a `false` from `arm()` returns `Busy`.
+- Keep platform spawn flags and poll syscalls inside the selected files.
+  No `fork`, `forkpty` or arbitrary child-side setup after a fork.
+  Serialize PTY creation. The macOS `openpty` call requires it.
+- No blocking poll unless `arm` succeeds. A pending wake makes it fail,
+  so return `Busy`. On return from a poll, `disarm` drains the pipe and
+  the scheduler must get another chance to process messages.
+- [Syntax](../ansi/intent.md) and [terminal state](../term/intent.md)
+  stay outside the descriptor and process code.
 
 ## Contract
-`mod.rs`: `Resize`; `pty` (`PtyConfig`, `PtyChannel`, `NixPty`); `traits`
-(`EventSource`, `PtySender`); `waker` (`FdWaker`); `event` (`EventMonitor`,
-`Event`, `EventFlags`, aliasing `epoll` or `kqueue`); `event_monitor_actor`
-(the three-actor pipeline, its own `intent.md`). `held_child` is private to
-`io`. `spawn_linux.rs` and
-`spawn_macos.rs` are selected once at `mod spawn`.
+Use `NixPty::spawn_with_config` with `PtyConfig` and `PtyChannel` for
+size and pid operations. [Traits](traits.rs) defines `EventSource` and
+`PtySender`. The [PTY troupe](event_monitor_actor/intent.md) carries
+`Resize`, byte buffers, parsed batches and child-exit notification.
 
 ## Enforced by
-- Types: `HeldChild::spawn` takes the slave fd by value and `release(self)`
-  is the only source of the child's pid, so a running child beside a
-  parent-held slave fd has no spelling; a held child dropped unreleased is
-  killed and reaped. `OwnedFd` closes the master on the last drop; `FdWaker::arm` is
-  `#[must_use]`; a clone has `child_pid: None`, so only the original signals.
-- `io/pty_tests.rs`: controlling terminal, default SIGPIPE, an `Err` for a
-  missing command or unenterable directory, child ended on drop.
-- `pty.rs` tests: a child's output reaches the master however long the parent
-  takes to close its slave fd.
-- `waker.rs` tests: a wake unblocks an armed monitor; a disarmed wake writes
-  no byte and fails the next `arm`.
-- `scripts/check-cfg-encapsulation.sh` (CI job `cfg-encapsulation`): the
-  platform split is files; `io`'s old violations are baselined in
-  `scripts/cfg_encapsulation_baseline.txt`.
+- `HeldChild::release(self)` consumes the owner. Dropping an unreleased
+  child attempts to kill and reap it. [PTY cases](pty_tests.rs) check
+  controlling terminal, default SIGPIPE, working directory and failure
+  paths. [Delayed release test](pty.rs) checks output survives.
+- [Wake tests](waker.rs) exercise armed, disarmed and full-pipe cases.
+  [Platform check](../../../scripts/check-cfg-encapsulation.sh) tracks
+  exceptions in its [baseline](../../../scripts/cfg_encapsulation_baseline.txt).
 
 ## Behind
-- The single-spawner rule is a caller contract: `spawn_with_config` does not
-  prevent concurrent calls, so callers must serialize PTY creation.
+December 2026. The [entry point](../main.rs) serializes startup by
+construction. `spawn_with_config` itself permits concurrent callers.
+`FdWaker::drain` treats any read error as the end of pending bytes.
 
 ## Decided in
-`docs/archive/designs/pty-actor-troupe.md`,
-`docs/process/2026-10-15-intent-lives-with-the-module.md`.
+[PTY troupe design](../../../docs/archive/designs/pty-actor-troupe.md) ·
+[Module index](../../../docs/MODULES.md)

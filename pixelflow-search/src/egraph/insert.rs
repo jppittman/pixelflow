@@ -12,6 +12,7 @@ use alloc::vec::Vec;
 use pixelflow_ir::fold::{Bound, FoldHeader};
 use pixelflow_ir::{ExprData, Lit, Node, SideTable, Term};
 
+use super::decision::{SearchModel, Site, expansion};
 use super::graph::EGraph;
 use super::node::{EClassId, ENode};
 use super::ops::Vocabulary;
@@ -376,12 +377,13 @@ fn visit<'a>(
 /// Limit optional equalities to the caller's insertion budget. The mandatory
 /// root always survives. An arm is relevant only once one end is reachable,
 /// including a nested application exposed by an accepted expansion.
-/// Smaller bodies go first, ties in source order. The charge is marginal
+/// Default priority is smaller bodies first, ties in source order. The charge is marginal
 /// in the common interned DAG. Congruence can reduce it further.
 /// Return the reached nodes so extraction only projects admitted calls.
 pub(crate) fn budget_expansions<'a>(
     term: Term<'a>,
     choices: &mut Vec<(Node<'a, ExprData>, Node<'a, ExprData>)>,
+    model: &SearchModel,
     limit: impl FnOnce(usize) -> usize,
 ) -> SideTable<bool> {
     let dag = term.node().dag();
@@ -392,12 +394,25 @@ pub(crate) fn budget_expansions<'a>(
     }
     let mut waiting = dag.side_table(Vec::<usize>::new());
     let mut added = Vec::new();
-    let mut sizes = Vec::with_capacity(choices.len());
+    let mut ranks = Vec::with_capacity(choices.len());
+    let weights = model.exploration.expansion;
     for (i, &(leaf, body)) in choices.iter().enumerate() {
         waiting[leaf].push(i);
         waiting[body].push(i);
-        visit(body, &mut seen, |n| added.push(n));
-        sizes.push(added.len());
+        let mut input = expansion::Inputs::default();
+        visit(body, &mut seen, |n| {
+            added.push(n);
+            input.calls += u128::from(matches!(n.get(), ExprData::Ref(_) | ExprData::Apply(_)));
+            input.folds += u128::from(matches!(n.get(), ExprData::Reduce(_)));
+            input.operands += n.child_count() as u128;
+        });
+        input.nodes = added.len() as u128;
+        ranks.push(model.trace().price(
+            Site::Expansion(i),
+            expansion::COLUMNS,
+            input.row(),
+            weights.row(),
+        ));
         for n in added.drain(..) {
             seen[n] = false;
         }
@@ -411,7 +426,7 @@ pub(crate) fn budget_expansions<'a>(
         for n in added.drain(..) {
             for &i in &waiting[n] {
                 if !core::mem::replace(&mut offered[i], true) {
-                    ready.insert((sizes[i], i));
+                    ready.insert((ranks[i], i));
                 }
             }
         }
@@ -472,10 +487,15 @@ mod tests {
             (a.at(x), a.at(cheap)),
             (a.at(y), a.at(sibling)),
         ];
-        budget_expansions(a.term(root), &mut choices, |base| {
-            assert_eq!(base, inserted_class_count(a.term(root)));
-            base + 3
-        });
+        budget_expansions(
+            a.term(root),
+            &mut choices,
+            SearchModel::production(),
+            |base| {
+                assert_eq!(base, inserted_class_count(a.term(root)));
+                base + 3
+            },
+        );
         assert_eq!(choices.len(), 2);
         assert_eq!(a.id_of(choices[0].1), cheap);
         assert_eq!(a.id_of(choices[1].1), sibling);
@@ -490,10 +510,14 @@ mod tests {
         let parent = a.push_unary(OpKind::Sin, child);
         let both = vec![(a.at(x), a.at(parent)), (a.at(y), a.at(child))];
         let mut choices = both.clone();
-        budget_expansions(a.term(x), &mut choices, |base| base + 2);
+        budget_expansions(a.term(x), &mut choices, SearchModel::production(), |base| {
+            base + 2
+        });
         assert!(choices.is_empty());
         choices = both;
-        budget_expansions(a.term(x), &mut choices, |base| base + 3);
+        budget_expansions(a.term(x), &mut choices, SearchModel::production(), |base| {
+            base + 3
+        });
         assert_eq!(choices.len(), 2);
     }
 

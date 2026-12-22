@@ -1,63 +1,56 @@
 # desloppify
 
-**Is.** Rule-driven code review: a function from (rules, files) to a `Report`
-(desloppify/README.md, not DENOTATION: this is not a pixelflow crate). A rule is
-a typed decision; tree-sitter cuts the units, a cheap decider answers, a model
-explains only the violations, small models name what converging findings are
-about, and one frontier call diagnoses them as symptoms of a missing model and
-writes the review.
+**Is.** The repository's rule-driven code reviewer, turning source
+paths and typed questions into findings and a review of shared causes.
 
 ## Owns
-- The shipped rules (`rules/*.json`, 27) and the skills they pull in
-  (`skills/<name>/SKILL.md`): what this repository asks a reviewer.
-- The pipeline's shape: plan, decide, explain, identify, synthesize;
-  `main.rs` only wires it from flags.
-- The exit status: failure on any finding or undecided unit.
-- Its own layout: every module is a directory whose `mod.rs` is the contract,
-  every other file is `pub(super)`, all tests are in `tests/` and drive the
-  API `main` uses.
+- [CLI](src/main.rs) collects paths, selects backends and thresholds,
+  optionally records the run and prints findings, decisions and usage.
+- [Skills](src/skills/intent.md) supply shared text. [Rules](src/rule/intent.md)
+  define path scope, evidence, levels and allowed outcomes. The private
+  [language table](src/language/intent.md) supplies grammar and query shapes.
+  [Snippets](src/snippet/intent.md) preserve the source coordinates.
+- [Review](src/review/intent.md) plans units, asks [System One](src/decide/intent.md)
+  first and sends unsettled decisions and explanations through the
+  [agent](src/agent/intent.md). The [model ladder](src/model/intent.md)
+  maps levels to providers. [Rate limiting](src/rate_limit/intent.md)
+  books slots for API attempts.
+- Local intent can be evidence. See [module contracts](rules/mod-rs-is-a-contract.json)
+  and [allocator ownership](rules/registers-come-from-the-allocator.json)
+  for decisions that compare a unit against its module's responsibilities.
 
 ## Never
-- tree-sitter never judges. It is imported only by `language/`, `snippet/`
-  and `rule/`, and finds units; every verdict is a decider's or a model's.
-- No model id is spelled outside `model/` (`Provider::model`): no rule, skill
-  or backend names one. Jev's `jev-latest` is System One's, in `decide/`.
-- A module that is handed source never reads a file: `language/` and
-  `snippet/` import no `std::fs`; only `skills`, `rule`, `review/plan.rs`,
-  `review/module.rs`, `agent/journal.rs`, `agent/claude_code.rs` (its scratch
-  directory) and `main.rs` touch the disk.
-- No rule's id or outcome is matched in `src/`; judgment lives in the JSON.
-- No `#[test]` or `#[cfg(test)]` module in `src/`; tests live in `tests/`.
+- No judgment from tree-sitter or hard-coded rule IDs in orchestration.
+  The shipped [rule files](rules/) supply the questions and verdicts.
+  Keep provider-specific behavior behind the agent interface.
+- No production tests hidden inside the implementation. Exercise the
+  library surface used by the CLI. Keep review findings separate from
+  compiler semantics, timing evidence and test results.
 
 ## Contract
-`src/lib.rs` declares nine modules: `agent`, `decide`, `model`, `rate_limit`,
-`review`, `rule`, `skills` public; `language` and `snippet` private. Each has
-its own `intent.md`. The CLI is `src/main.rs` (`Args`): paths to review;
-`--backend` (`anthropic`, `gemini`, `claude-code`, `dry-run`), `--system-one`
-(`none`, `jev`, `dry-run`), `--limiter`, `--min-confidence`, `--jobs`,
-`--findings-only`, `--out`, `--rules`, `--skills`; it calls `skills::load`,
-`rule::load_dir`, `review::plan` and a `review::Session`'s `review`,
-`identify`, `synthesize`; `--min-confidence` is 0 to 1.
+[Library](src/lib.rs) exports seven modules, keeping language and snippet
+selection private. The CLI loads skills and rules, plans calls and runs
+`Session::review` and `identify`. `--findings-only` skips synthesis.
+`--out` enables a model journal and JSON report. A clean exit requires
+no findings and no recorded failures. A final `unsure` is tallied without
+itself adding a failure. A lead error prints to stderr with findings retained.
 
 ## Enforced by
-- `desloppify/tests/shipped_rules.rs`: every rule in `rules/` loads, and each
-  shows a model the unit it claims, read from the prompts a review sends.
-- `desloppify/tests/rule.rs`: the loader refuses each kind of bad rule.
-- `tests/review.rs`, `agent.rs`, `decide.rs`, `rate_limit.rs`: the rest, via
-  the production API. `RuleFile` carries `deny_unknown_fields` (a type).
-- `desloppify/tests/transcript.rs`: every prompt, schema, level and reported
-  datum of a scripted review is held to `tests/golden/`, so an edit to one is
-  a visible diff and journals keyed on prompts stay replayable.
-- `.github/workflows/rust.yaml` runs these with the workspace. Nothing checks
-  the import and `fs` lines under Never; `grep` does today.
+- [Shipped rules](tests/shipped_rules.rs) exercise real prompt selection.
+  [Loader tests](tests/rule.rs) reject malformed definitions.
+- [Scripted reviews](tests/review.rs), [agents](tests/agent.rs),
+  [deciders](tests/decide.rs) and [pacing](tests/rate_limit.rs) test
+  boundaries without live reviews. [Transcript tests](tests/transcript.rs)
+  compare the whole exchange to a [golden fixture](tests/golden/transcript.txt).
 
 ## Behind
-- `skills/pixelflow-architecture` and `skills/style-guide` are hand-kept
-  distillations of CLAUDE.md and STYLE.md, a tenth of their length, kept so
-  by choice: the whole of either in every rule prompt would cost more than
-  it buys (plan §5, as amended). Only `skills/ontology` is a symlink.
-- Nothing in CI runs desloppify over the tree; only its own tests run.
+December 2026. Rule tests demonstrate what the reviewer asks. They do
+not establish compliance of the entire tree. Architecture and style
+summaries are maintained separately from their sources. Recheck them
+when changing [review guidance](src/skills/intent.md).
 
 ## Decided in
-`desloppify/README.md`; `docs/process/2026-10-15-intent-lives-with-the-module.md`
-(§4, §5). No other plan.
+[Review design](README.md) ·
+[Local module intent](../docs/process/2026-10-15-intent-lives-with-the-module.md) ·
+[Target proposal](../docs/process/2026-10-31-a-call-is-about-a-target.md) ·
+[Module index](../docs/MODULES.md)

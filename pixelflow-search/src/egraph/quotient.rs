@@ -2,6 +2,7 @@
 //! the demand and binder. For distinct quotient classes, comparison is
 //! independent of both remainders. Coincident classes retain the predicate.
 pub mod polynomial;
+pub mod pricing;
 use super::{EClassId, EGraph, ENode, Vocabulary, insert};
 use pixelflow_ir::{ExprArena, ExprData, Fold, Kernel, Monoid, OpKind};
 
@@ -353,34 +354,6 @@ impl Rates {
     };
 }
 
-struct Price {
-    rates: Rates,
-    direct: Option<u64>,
-}
-impl ProductCost for Price {
-    fn direct(&self) -> Option<u64> {
-        self.direct
-    }
-    fn factor(&self, width: u32, demand: u32, radix: u32) -> u64 {
-        let rates = self.rates;
-        let r = u128::from(radix);
-        let idle = u128::from(rates.occupancy);
-        let launch = u128::from(rates.launch)
-            + u128::from(rates.setup)
-            + u128::from(rates.expansion) * r * r;
-        // Reciprocal correction needs two comparisons, two selects,
-        // a subtraction and an addition on each nonbinary output.
-        let correction = if radix.is_power_of_two() { 0 } else { 6 };
-        let visits = (u128::from(demand) + idle) * r;
-        let addressing = u128::from(demand) * (u128::from(rates.index) + correction);
-        let mut cost = launch + visits * u128::from(rates.digit) + addressing;
-        if width > radix {
-            cost += launch + (u128::from(width) + idle * r) * u128::from(rates.group);
-        }
-        cost.min(u128::from(u64::MAX)) as u64
-    }
-}
-
 impl Family {
     /// The direct traversal has no factors.
     #[must_use]
@@ -390,19 +363,15 @@ impl Family {
 
     /// Compare all orders including setup only for first-use decisions.
     #[must_use]
-    pub fn at_rates(&self, usage: Use, mut rates: Rates) -> Vec<u32> {
-        let direct = match usage {
-            Use::Once => {
-                let rows = u64::from(self.products.demand()) + u64::from(rates.occupancy);
-                Some(rows * self.terms as u64)
-            }
-            Use::Prepared => {
-                rates.setup = 0;
-                rates.expansion = 0;
-                None
-            }
-        };
-        self.choose(&Price { rates, direct })
+    pub fn at_rates(&self, usage: Use, rates: Rates) -> Vec<u32> {
+        self.at_matrix(usage, rates.matrix())
+    }
+
+    /// Price a previously admitted family with alternate coefficients.
+    /// Terms and demand belong to the proof and cannot be changed by a fit.
+    #[must_use]
+    pub fn at_matrix(&self, usage: Use, matrix: pricing::Matrix) -> Vec<u32> {
+        self.choose(&matrix.masked(usage, self.terms as u64, self.products.demand()))
     }
 
     /// Reprice the same saturated traversal without rebuilding its domain.
@@ -444,6 +413,21 @@ mod plans {
             .min()
             .unwrap()
     }
+    #[test]
+    fn a_frozen_family_accepts_new_prices_without_changing_its_legal_products() {
+        let family = family(60, 60);
+        let mut model = Rates::SIMD.matrix();
+        assert!(family.at_matrix(Use::Once, model).is_empty());
+        model.partition = pricing::Weights {
+            visits: 1,
+            ..pricing::Weights::ZERO
+        };
+        let cheap = family.at_matrix(Use::Once, model);
+        assert!(cheap.len() > 1);
+        assert!([60, 64].contains(&cheap.iter().product::<u32>()));
+        assert!(family.schedule(Use::Once).is_empty());
+    }
+
     #[test]
     fn extraction_matches_all_factorizations() {
         for n in [2u32, 3, 7, 9, 17, 45, 60, 64, 77, 90, 257, 1025] {

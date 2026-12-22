@@ -105,16 +105,31 @@ impl OperationSummary {
         } else {
             (arena, root)
         };
+        Self::from_linked(&arena, root)
+    }
+
+    /// Summarize an extracted implementation in its own arena. Ignore
+    /// alternatives that did not survive, including unreachable folds.
+    /// No arena clone, new kernel, linking or saturation is needed.
+    ///
+    /// # Panics
+    /// The reachable expression must be linked and closed over all indices.
+    #[must_use]
+    pub fn from_linked(arena: &ExprArena, root: crate::ExprId) -> Self {
+        assert!(
+            !arena.at(root).names_a_kernel(),
+            "unlinked operation summary"
+        );
         assert!(
             arena.at(root).free_index().is_none(),
             "unbound operation summary"
         );
         let scopes = variance::table(arena.dag());
         let mut counts = [OpMap::<u32>::splat(0); ROWS.len()];
-        let mut has_folds = false;
+        let mut live_folds = None;
         for n in arena.at(root).descendants() {
             if let ExprData::Reduce(_) = n.get() {
-                has_folds = true;
+                live_folds.get_or_insert_with(|| arena.dag().side_table(false))[n] = true;
                 continue;
             }
             if !scopes[n].depends_on_binder() {
@@ -124,8 +139,8 @@ impl OperationSummary {
                     .expect("more operations than arena indices");
             }
         }
-        let reductions = if has_folds {
-            reductions(&arena, &scopes, |_| {})
+        let reductions = if let Some(live) = live_folds {
+            reductions(arena, &scopes, |n| live[n], |_| {})
         } else {
             Vec::new()
         };
@@ -220,11 +235,15 @@ impl OperationMatrix {
 fn reductions<'a>(
     arena: &'a ExprArena,
     scopes: &SideTable<Variance>,
+    include: impl Fn(Node<'a, ExprData>) -> bool,
     mut register: impl FnMut(Node<'a, ExprData>),
 ) -> Vec<Reduction> {
     let mut reductions = Vec::new();
     let mut ids = arena.dag().side_table(None);
     visit_fold_bodies(arena, scopes, |node, header, body| {
+        if !include(node) {
+            return;
+        }
         let mut ops = [OpMap::<u32>::splat(0); ROWS.len()];
         let mut children = Vec::new();
         for &n in body {
@@ -309,7 +328,7 @@ pub fn visit_fold_work<'a>(
     mut visit: impl FnMut(Node<'a, ExprData>, &OperationMatrix),
 ) {
     let mut nodes = Vec::new();
-    let reductions = reductions(arena, scopes, |n| nodes.push(n));
+    let reductions = reductions(arena, scopes, |_| true, |n| nodes.push(n));
     resolve(&reductions, trips, |i, _, matrix| visit(nodes[i], matrix));
 }
 

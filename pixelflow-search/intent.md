@@ -1,60 +1,68 @@
 # pixelflow-search
 
-**Is.** The optimizer, `P`'s only optimizing step (DENOTATION §8): a function
-from an `ExprArena` to an equal one, by saturating an e-graph and extracting
-under a cost. Five laws hold it: rules preserve denotation, saturation only
-adds equalities, extraction round-trips, a guide changes cost and never
-meaning, and a non-additive cost enters only as a `Reranker`.
+**Is.** The optimizer that explores equivalent kernel expressions and prices a selected computation for its evaluation domain.
+
+[Module map](../docs/MODULES.md) · [Crate API](src/lib.rs)
+· [IR](../pixelflow-ir/intent.md) · [Codegen](../pixelflow-codegen/intent.md)
 
 ## Owns
-- The rule set and its order (`RuleSet`, `Fingerprint`), the e-graph, and the
-  budget: `SaturationConfig` counts rule applications, minted class ids and
-  iterations, all deterministic in the input; wall clock is `safety_ceiling`,
-  an assertion that panics the build.
-- The cost model and extraction: `CostModel::latency_prior()` is the only
-  policy; choosing among equivalent forms happens here.
-- The bounded structure-keyed saturation cache (LRU by entry count and byte
-  budget, with `saturation_cache_stats()`) and the unit walk (`runtime.rs`): a
-  named kernel is saturated alone, then linked back. The provenance journal
-  and telemetry record, both off by default.
+- [Mathematical rewrites](src/math/intent.md), [e-graph saturation and extraction](src/egraph/intent.md)
+  and [research features](src/nnue/intent.md). The [production optimizer](src/egraph/optimizer.rs)
+  uses the latency prior, with no learned guide or reranker.
+- [Runtime optimization](src/runtime.rs) handles named units, application search, a cache of frozen
+  saturations and extraction at the requested lattice shape. A compile-local `Callees` table reuses
+  already extracted bodies by immutable kernel key and projected extent.
+- [Application planning](src/runtime/tiles/applications.rs) offers selected exact expansions beside
+  priced opaque calls. Exact search can expose parents and composed coordinates. Ordinary terminal
+  bodies compete on work, literal arguments and shared factors before the insertion budget is spent.
+  Repeated-frame planning can also consider an offered read. It accounts for
+  surviving readers before crediting eliminated work. [Tile selection](src/runtime/tiles.rs)
+  asks the target's `PixelCost` which traversals it supports and retains rows on a tie.
+
+- [Work](src/runtime/tiles/work.rs) and [retained summaries](../pixelflow-ir/src/operations.rs) share fold accounting.
+  The [coefficient table](src/egraph/decision/coefficients.rs) exports weights and accepts checked updates.
+  The [decision matrix](src/runtime/tiles/cache_cost.rs) exposes the inputs behind call and storage choices.
+  [Frontier](src/runtime/tiles/frontier.rs) accounts for last readers when choosing intermediate results.
 
 ## Never
-- No workspace dependency but `pixelflow-ir`; nothing names a register, a
-  lane, a width or an ISA tier.
-- No budget reads a clock; `PIXELFLOW_SATURATION_CEILING_MS` changes whether a
-  build panics, never which kernel it emits.
-- No env-driven policy: `Optimizer::production()` is the static prior, unguided.
-- No fold whose answer depends on the build host (`fold_is_platform_specific`
-  declines in `math/algebra.rs`); unequal constants are never unioned.
-- No journal in a production build or in the budget's denominator
-  (`Saturation::application_count` is unconditional). A failed telemetry
-  write panics.
+- An estimate cannot establish an equation. A read offered by [lattice materialization](../pixelflow-core/src/lattice/materialize.rs)
+  must satisfy its reconstruction contract. Search cannot substitute a filtered sample as an exact equality.
+- Machine instructions, register allocation and device resources belong to [target implementations](../pixelflow-codegen/src/intent.md).
+  The [saturation guide](src/nnue/guide/intent.md) can order opportunities only.
 
 ## Contract
-`src/lib.rs`: `egraph` (`Optimizer`, `Budget`, `EGraph`, `insert`, `CostModel`,
-`Reranker`, `SaturationConfig`), `math` (rules), `nnue` (the Guide, research),
-`runtime` (`optimize_runtime(Term)`; an error when declined), `saturate_pass`
-(`Saturate`, the `Optimize` both front ends run), `tier`, `telemetry` (feature
-`saturation-telemetry`).
+- [Saturate](src/saturate_pass.rs) implements `Optimize`. The [macro caller](../pixelflow-compiler/src/lib.rs)
+  uses template vocabulary without a lattice and can keep a declined term. `runtime::optimize_runtime`
+  returns `OptimizationError` for a declined required unit or failed derivative lowering.
+  `optimize_runtime_with_search` carries [SearchModel](src/egraph/decision.rs) through nested jobs.
+  `optimize_runtime_with_model` overrides only [call and storage prices](src/runtime/tiles/cache_cost.rs).
+  Exploration and the admitted expansions contribute to the saturation cache key.
+  [Temporal](src/runtime/temporal.rs) and [traversal](src/runtime/tiles/traversal.rs) rows price
+  legal schedules. The [scoring function](src/decision.rs) checks every dot product for overflow.
+- `RowSearch` shares ordinary extraction across native tiers within a build. Product folds depend on the
+  requested width. [Native rows](../pixelflow-codegen/src/pipeline.rs) and [AOT](../pixelflow-codegen/src/aot.rs)
+  supply the traversal constraints.
+- `saturation_cache_stats` reports a structure and policy cache with default limits of 256 keys and
+  a soft 24 MiB. A hit still requires selection and restoring current bindings. Compiled code has a
+  [separate cache](../pixelflow-codegen/src/jit_cache.rs).
 
 ## Enforced by
-- `scripts/check-provenance-journal-scope.sh` (CI): `cargo tree` shows no
-  `provenance-journal` under `pixelflow-compiler` or `core-term`.
-- `tests/production_budget_determinism.rs` (caps pinned, stops independent of
-  CPU load), `tests/saturation_ceiling_env.rs` (the override moves only the
-  panic), `tests/growth_telemetry_determinism.rs` (telemetry cannot move the
-  budget), `tests/fold_exactness.rs` (conflicting constants refused);
-  `egraph/graph.rs` pins law 2.
+- [Runtime tests](src/runtime.rs) exercise unit closure, current bindings, eviction and deterministic output.
+  [Application tests](src/runtime/tiles/applications.rs) cover sharing, opening decisions and captured identities.
+- [Budget tests](tests/production_budget_determinism.rs), [telemetry checks](tests/growth_telemetry_determinism.rs)
+  and the [journal boundary](../scripts/check-provenance-journal-scope.sh) protect the production search.
+
+- [Bind-time comparison](src/runtime/tiles/uniform_strip.rs) has an [end-to-end test](../pixelflow-core/tests/uniform_strip.rs).
+  The [separation experiment](../pixelflow-pipeline/tests/separation.rs) tests a proof before consulting its oracle.
 
 ## Behind
-- Laws 1, 3, 4 have no test of their own: `egraph/optimizer.rs` cites a laws
-  module that is not in the tree (optimizer-api audit, DENOTATION §8).
-- Law 5's first half is violated: extraction prices a tree, never sharing
-  (JP-15); `Reranker` has no implementation.
-- `Tier`, `Saturate::macro_tier` and the telemetry `"tier"` field remain
-  though the pipeline has no tier (one-pipeline M1, M3). A declined term
-  compiles unoptimized, unreported (`jit_cache` takes the raw arena; M12).
+- An opaque call limits which work enters the caller's saturation. The selected bodies are still linked
+  into the emitted expression. This boundary alone does not promise a machine call or a limit on spills.
 
 ## Decided in
-`docs/DENOTATION.md` §8, `docs/archive/plans/2026-09-02-optimizer-api.md`,
-`docs/archive/plans/2026-09-01-production-budget-determinism.md`, `docs/language/2026-09-24-one-pipeline.md`.
+[Search decisions](../docs/compiler/2026-12-22-search-decision-matrices.md) · [Replayable example](examples/decision_rows.rs) ·
+[Operation counts](../docs/compiler/2026-12-22-expression-cost-is-a-matrix.md) · [Entry points](../docs/COMPILER_PATHS.md) ·
+[As-if contract](../docs/DENOTATION.md#8-the-optimizer-and-the-as-if-contract)
+· [Composition and linking](../docs/language/2026-09-09-composition-is-linking.md)
+· [Inlining during extraction](../docs/MASTER_PLAN.md#inlining-during-extraction)
+· [Shared search and target decisions](../docs/MASTER_PLAN.md#shared-search-and-target-decisions)

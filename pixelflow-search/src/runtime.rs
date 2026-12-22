@@ -106,7 +106,7 @@
 //!
 //! Build with `--features saturation-telemetry` to have every *saturation*
 //! here emit one JSONL record (budget, stop reason, cost, wall clock — see
-//! [`crate::telemetry`]); a call that extracts from a structure already
+//! `crate::telemetry`). A call that extracts from a structure already
 //! saturated records nothing. A unit's saturation is a record of its own, so
 //! a program's units can be read off one record each. A term the e-graph
 //! declines records why, once per term that declines. Point it at a file
@@ -118,6 +118,7 @@ mod alternatives;
 pub mod temporal;
 pub mod tiles;
 use crate::egraph::and_or::Frozen;
+use crate::egraph::decision::SearchModel;
 #[cfg(test)]
 use crate::egraph::insert;
 use crate::egraph::{Declined, FrozenGraph, Optimizer, OptimizerStats, RuleSet, SaturationKey};
@@ -244,7 +245,7 @@ pub fn optimize_runtime(
     term: Term<'_>,
     shape: LatticeShape,
 ) -> Result<Arc<(ExprArena, ExprId)>, OptimizationError> {
-    optimize_runtime_with_model(term, shape, tiles::cache_cost::DecisionMatrix::default())
+    optimize_runtime_with_search(term, shape, SearchModel::production())
 }
 
 /// Run the ordinary optimizer with explicit prices for call boundaries.
@@ -258,24 +259,51 @@ pub fn optimize_runtime_with_model(
     shape: LatticeShape,
     model: tiles::cache_cost::DecisionMatrix,
 ) -> Result<Arc<(ExprArena, ExprId)>, OptimizationError> {
-    Callees {
-        model,
-        ..Callees::default()
-    }
-    .optimize(term, shape)
-    .map(Arc::new)
+    optimize_runtime_with_search(
+        term,
+        shape,
+        &SearchModel {
+            calls: model,
+            ..SearchModel::default()
+        },
+    )
+}
+
+/// Optimize the outer term and all separately priced children with the
+/// supplied exploration, extraction and call policies.
+///
+/// # Errors
+/// Propagates admission and differentiation errors.
+pub fn optimize_runtime_with_search(
+    term: Term<'_>,
+    shape: LatticeShape,
+    model: &SearchModel,
+) -> Result<Arc<(ExprArena, ExprId)>, OptimizationError> {
+    Callees::new(model).optimize(term, shape).map(Arc::new)
 }
 
 // One immutable definition at one projected traversal has one extraction,
 // even if several parents reach it. Keep only the extracted terms for this
 // root. The shared saturation cache has its own lifetime and byte limit.
-#[derive(Default)]
-struct Callees {
-    model: tiles::cache_cost::DecisionMatrix,
+struct Callees<'a> {
+    model: &'a SearchModel,
     bodies: BTreeMap<(KernelKey, [u32; 2]), (ExprArena, ExprId)>,
 }
 
-impl Callees {
+impl Default for Callees<'_> {
+    fn default() -> Self {
+        Self::new(SearchModel::production())
+    }
+}
+
+impl<'a> Callees<'a> {
+    fn new(model: &'a SearchModel) -> Self {
+        Self {
+            model,
+            bodies: BTreeMap::new(),
+        }
+    }
+
     fn optimize(
         &mut self,
         term: Term<'_>,
@@ -284,7 +312,7 @@ impl Callees {
         if let Some(result) = tiles::frame(term, shape, self) {
             return result;
         }
-        Program::of(term).optimize(Run::new(shape, saturated_for))
+        Program::of(term).optimize(Run::new(shape, saturated_for).with_search(self.model))
     }
 
     fn extract(
@@ -343,6 +371,7 @@ pub fn optimize_columns(
 /// Product reductions also depend on the requested vector width.
 pub struct RowSearch<'a> {
     term: Term<'a>,
+    model: &'a SearchModel,
     shape: LatticeShape,
     ordinary: Option<Arc<(ExprArena, ExprId)>>,
 }
@@ -354,8 +383,17 @@ impl<'a> RowSearch<'a> {
         Self {
             term,
             shape,
+            model: SearchModel::production(),
             ordinary: None,
         }
+    }
+
+    /// Reprice this row, invalidating an earlier local extraction.
+    #[must_use]
+    pub fn with_search(mut self, model: &'a SearchModel) -> Self {
+        self.model = model;
+        self.ordinary = None;
+        self
     }
 
     /// The shape used for extraction and emission.
@@ -373,14 +411,27 @@ impl<'a> RowSearch<'a> {
         lanes: Option<NonZeroU32>,
     ) -> Result<ColumnProgram, OptimizationError> {
         if let Some(lanes) = lanes
-            && can_use_products(self.term)
+            && let Some(trips) = product_trips(self.term)
         {
-            return products(self.term, self.shape, lanes);
+            let [width, height] = self.shape.extent();
+            if self
+                .model
+                .search_columns(crate::egraph::decision::columns::Inputs {
+                    fixed: 1,
+                    width: width.into(),
+                    height: height.into(),
+                    lanes: lanes.get().into(),
+                    trips: trips.into(),
+                    ready: self.ordinary.is_some().into(),
+                })
+            {
+                return products(self.term, self.shape, lanes, self.model);
+            }
         }
         let term = match &self.ordinary {
             Some(term) => Arc::clone(term),
             None => {
-                let term = optimize_runtime(self.term, self.shape)?;
+                let term = optimize_runtime_with_search(self.term, self.shape, self.model)?;
                 self.ordinary = Some(Arc::clone(&term));
                 term
             }
@@ -392,26 +443,28 @@ impl<'a> RowSearch<'a> {
     }
 }
 
-fn can_use_products(term: Term<'_>) -> bool {
+fn product_trips(term: Term<'_>) -> Option<u64> {
     let mut folds = term.node().descendants().filter_map(|n| match *n.get() {
         ExprData::Reduce(header) => Some(header),
         _ => None,
     });
     // Keep the usual linker and tile search for named units, derivatives,
     // pointwise programs and folds needing a dynamic or nested domain.
-    folds.next().is_some_and(|h| h.known_range().is_some())
-        && folds.next().is_none()
+    let trips = folds.next()?.known_range()?.len();
+    (folds.next().is_none()
         && !term.node().names_a_kernel()
         && !term
             .node()
             .descendants()
-            .any(|n| matches!(*n.get(), ExprData::Op(OpKind::Dwrt)))
+            .any(|n| matches!(*n.get(), ExprData::Op(OpKind::Dwrt))))
+    .then_some(trips)
 }
 
 fn products(
     term: Term<'_>,
     shape: LatticeShape,
     lanes: NonZeroU32,
+    model: &SearchModel,
 ) -> Result<ColumnProgram, OptimizationError> {
     let job = Job {
         term,
@@ -419,7 +472,9 @@ fn products(
         alternatives: &[],
     };
     let canon = term.canonical();
-    let mut optimizer = runtime_optimizer(shape).rules(RuleSet::products());
+    let mut optimizer = runtime_optimizer(shape)
+        .model(model)
+        .rules(RuleSet::products());
     let obtained = saturated_for(&job, &canon, &mut optimizer)
         .map_err(|reason| OptimizationError::Admission { unit: None, reason })?;
     let saturated = &obtained.saturated;
@@ -592,7 +647,7 @@ impl<'a> Program<'a> {
     /// With no unit this is the sequence of calls the runtime tier has always
     /// made, so a term without a reference is optimized exactly as before:
     /// an error when the e-graph declines it.
-    fn optimize(&self, run: Run) -> Result<(ExprArena, ExprId), OptimizationError> {
+    fn optimize(&self, run: Run<'_>) -> Result<(ExprArena, ExprId), OptimizationError> {
         let leaves: BTreeMap<KernelKey, (KernelRef, Variance)> = self
             .units
             .iter()
@@ -783,12 +838,12 @@ impl Job<'_> {
     /// telemetry records the same decline.
     fn optimize(
         &self,
-        run: Run,
+        run: Run<'_>,
         unit: Option<KernelKey>,
     ) -> Result<(ExprArena, ExprId), OptimizationError> {
         let canon = self.term.canonical();
         // One optimizer per job: it keys the cache, saturates, and extracts.
-        let mut optimizer = runtime_optimizer(run.shape);
+        let mut optimizer = runtime_optimizer(run.shape).model(run.model);
         let obtained = match (run.saturate)(self, &canon, &mut optimizer) {
             Ok(obtained) => obtained,
             Err(declined) => {
@@ -869,8 +924,9 @@ impl Job<'_> {
 /// come from (the cache, or fresh — a function value, not a flag), and how
 /// many workers share the units.
 #[derive(Clone, Copy)]
-struct Run {
+struct Run<'a> {
     shape: LatticeShape,
+    model: &'a SearchModel,
     saturate: Saturate,
     workers: NonZeroUsize,
 }
@@ -878,7 +934,12 @@ struct Run {
 /// Where a run gets a term's saturated graph.
 type Saturate = fn(&Job<'_>, &Canonical, &mut Optimizer) -> Result<Obtained, Declined>;
 
-impl Run {
+impl<'a> Run<'a> {
+    fn with_search(mut self, model: &'a SearchModel) -> Self {
+        self.model = model;
+        self
+    }
+
     /// A run with as many workers as the host has threads — one where the
     /// host cannot say, which costs time and nothing else, since the worker
     /// count cannot reach the result ([`Run::each`]).
@@ -886,6 +947,7 @@ impl Run {
         let workers = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
         Self {
             shape,
+            model: SearchModel::production(),
             saturate,
             workers,
         }
@@ -1011,7 +1073,7 @@ struct SaturationFacts {
 
 /// The runtime tier's optimizer: production policy over the runtime
 /// vocabulary's rules, priced against `shape`.
-fn runtime_optimizer(shape: LatticeShape) -> Optimizer {
+pub(crate) fn runtime_optimizer(shape: LatticeShape) -> Optimizer {
     Optimizer::production()
         .rules(RuleSet::runtime())
         .for_lattice(shape)
@@ -1031,6 +1093,7 @@ type CacheKey = (
 
 fn cache_key_bytes(key: &CacheKey) -> usize {
     key.0.capacity()
+        + key.2.heap_bytes()
         + key.1.as_ref().map_or(0, |(_, leaves, opened)| {
             (leaves.capacity() + opened.capacity()) * core::mem::size_of::<KernelKey>()
         })
@@ -1231,12 +1294,9 @@ fn saturated_for(
     // *optimizer configuration* — and the second term was once missing, so
     // the claim that the first suffices became false the moment two
     // configurations coexisted in a process (a warm-up at one budget and
-    // steady state at another). It is a constant today because production
-    // names exactly one configuration; keying on it is what keeps that from
-    // being load-bearing. The tier is cacheable because it asks for nothing
-    // a key cannot name: no guide, no mask.
-    // A pair, not a concatenation: the canonical key is variable length, so
-    // appending to it would leave the two parts' boundary to luck.
+    // steady state at another). Exploration settings and alternative
+    // membership affect this graph. Prices applied only after saturation
+    // leave its key unchanged. Runtime sets neither a guide nor a mask.
     let key = (
         canon.key.clone(),
         // Named alternatives can alias slots in the surrounding caller.
@@ -1313,7 +1373,7 @@ fn saturate(
     optimizer: &mut Optimizer,
 ) -> Result<Saturated, Declined> {
     let mut egraph = optimizer.egraph();
-    let root_class = alternatives::seed(job, &mut egraph)?;
+    let root_class = alternatives::seed(job, &mut egraph, optimizer.exploration_policy())?;
     #[cfg(feature = "saturation-telemetry")]
     let inserted_classes = egraph.num_classes();
     #[cfg(feature = "saturation-telemetry")]
@@ -1395,6 +1455,37 @@ mod tests {
         let mut narrower = RowSearch::new(field.term(), LatticeShape::new([32, 8]));
         let other = narrower.extract(None).expect("different extent");
         assert!(!Arc::ptr_eq(&first.term, &other.term));
+    }
+
+    #[test]
+    fn configured_rule_priorities_count_against_resident_key_budget() {
+        let mut model = crate::egraph::decision::SearchModel::default();
+        let key = |model: &crate::egraph::decision::SearchModel| {
+            let policy = Optimizer::production()
+                .model(model)
+                .saturation_key()
+                .expect("deterministic sweep");
+            (vec![1_u8; 16], None, policy)
+        };
+        let stock = key(&model);
+        let mut cache = SaturationCache::new(NonZeroUsize::new(2).unwrap(), 32);
+        let (first, _) = cache.lookup(stock.clone());
+        assert!(cache.record_bytes(&stock, &first, 0).is_empty());
+        assert_eq!(cache.stats().key_bytes, 16);
+
+        model
+            .exploration
+            .priorities
+            .insert(RuleSet::runtime().ids()[0], 4);
+        let tuned = key(&model);
+        let (second, _) = cache.lookup(tuned.clone());
+        let removed = cache.record_bytes(&tuned, &second, 0);
+        assert_eq!(removed.len(), 1);
+        assert!(Arc::ptr_eq(&removed[0].slot, &first));
+        assert_eq!(
+            cache.stats().key_bytes,
+            16 + core::mem::size_of::<crate::egraph::RuleId>() + core::mem::size_of::<u32>()
+        );
     }
 
     #[test]
@@ -1776,6 +1867,7 @@ mod tests {
             Program::of(program.term())
                 .optimize(Run {
                     shape,
+                    model: SearchModel::production(),
                     saturate: saturate_fresh,
                     workers: NonZeroUsize::new(workers).expect("a worker"),
                 })

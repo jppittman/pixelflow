@@ -234,6 +234,9 @@ choices within the same workload and report held-out end-to-end timings.
 
 ## What runs today
 
+[Search decision matrices](2026-12-22-search-decision-matrices.md) lists
+the active policies, their units and the shape of a replayable observation.
+
 The two matrices answer different questions. An [operation
 matrix](../../pixelflow-ir/src/operations.rs) records work for a fixed DAG
 with a row per spatial dependency and a column per operation. A [decision

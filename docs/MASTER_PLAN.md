@@ -13,7 +13,8 @@ those decisions enough to pay for the search.
 
 This is a map of the implementation and a proposed research direction.
 [DENOTATION](DENOTATION.md) defines the contract. The [documentation index](README.md)
-links the decision records. Each crate's `intent.md` describes its responsibilities.
+links the decision records. The [module map](MODULES.md) links each contract to its implementation.
+The [path audit](COMPILER_PATHS.md) follows entry points that should share decisions.
 Linear tracks work and priorities. **Local** below means the implementation was
 visible in the working tree and may be absent from the pinned commit. Those links
 refer to the checkout containing the experiments.
@@ -94,9 +95,10 @@ canonicalize each optimization unit
   Multiple windows can traverse one prepared field at independent offsets.
   The [time domain](../pixelflow-runtime/src/audio/domain.rs) becomes a
   half-open sample range at device preparation. Each pull clips to that
-  range before wrapping the kernel's phase. The [driver](../pixelflow-runtime/src/audio/management.rs)
-  can grant and retire reserved ports through the engine management lane.
-  A generation change invalidates both the last presentation and queued ones.
+  range before wrapping the kernel's phase. [Native playback](../pixelflow-runtime/src/audio/device.rs)
+  prepares at the sample rate of the selected platform sink. The
+  [browser worklet](../pixelflow-runtime/src/audio/backend/worklet.rs)
+  pulls from its prepared mixer. See [audio ownership](../pixelflow-runtime/src/audio/backend/intent.md).
 - The [CPU JIT cache](../pixelflow-codegen/src/jit_cache.rs) includes extent
   and optimization boundaries. A resize can reuse saturation if the structure
   survives. Baking new constants or changing a buffer declaration can change
@@ -526,6 +528,14 @@ The production baseline uses a deterministic rewrite sweep and a static
 latency prior. [Optimizer law 4](DENOTATION.md#8-the-optimizer-and-the-as-if-contract)
 allows guidance to change cost and compile time while preserving meaning.
 Each experiment needs a different comparison.
+
+[Search decision matrices](compiler/2026-12-22-search-decision-matrices.md)
+list the observations and coefficients for exploration, extraction,
+calls, storage and traversal. [SearchModel](../pixelflow-search/src/egraph/decision.rs)
+separates settings that affect which expressions are discovered from
+prices that can be changed on a frozen graph. The
+[export example](../pixelflow-search/examples/decision_rows.rs) checks
+each score against its recorded inputs and weights.
 
 | Decision | Evidence in the tree | Question to measure |
 |---|---|---|

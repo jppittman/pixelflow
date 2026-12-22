@@ -3,7 +3,7 @@
 //! Weak references let the last owner reclaim it without a global flush.
 use super::{Arc, Kernel, LatticeShape, Plane, Source, jit_cache, std};
 use alloc::{collections::VecDeque, sync::Weak, vec::Vec};
-use pixelflow_search::runtime::tiles::cache_cost::CacheModel;
+use pixelflow_search::egraph::decision::SearchModel;
 
 /// Bound the index even when clients keep many independent scenes alive.
 const MAX_ENTRIES: usize = 2048;
@@ -20,7 +20,7 @@ std::thread_local! {
 
 // The digest locates candidates. Full key equality also preserves slot
 // aliasing and the placement of names. Equal code never proves equal data.
-fn matches(prior: &Kernel, next: &Kernel, grid: [u32; 2], model: CacheModel) -> bool {
+fn matches(prior: &Kernel, next: &Kernel, grid: [u32; 2], model: &SearchModel) -> bool {
     let a = prior.link_signature();
     let b = next.link_signature();
     if a.expanded.key != b.expanded.key
@@ -58,7 +58,7 @@ fn matches(prior: &Kernel, next: &Kernel, grid: [u32; 2], model: CacheModel) -> 
     }
     let stores = u128::from(grid[0]) * u128::from(grid[1]);
     if !model.prefers_reuse(stores, bytes, || {
-        pixelflow_search::runtime::tiles::tabulation_cost(next, grid)
+        pixelflow_search::runtime::tiles::tabulation_cost_with_search(next, grid, model)
     }) {
         return false;
     }
@@ -96,7 +96,7 @@ pub(super) fn obtain(
     body: &Kernel,
     grid: [u32; 2],
     source: Source,
-    model: CacheModel,
+    model: &SearchModel,
 ) -> Arc<Plane> {
     if body.root().names_a_kernel() || body.root().free_index().is_some() {
         return Arc::new(Plane::new(body, grid, source));

@@ -16,7 +16,7 @@
 
 use super::node::ENode;
 use pixelflow_ir::kind::OpMap;
-use pixelflow_ir::{Fold, FoldHeader, KnownRange, OpKind};
+use pixelflow_ir::{Fold, FoldHeader, OpKind};
 
 /// The price of a node only legalization can remove: a `Dwrt` the chain rule
 /// did not reach. The term is correct, the calculus left it symbolic, and
@@ -211,6 +211,11 @@ pub fn latency_prior_cycles() -> OpMap<usize> {
 /// let (tree, cost) = extract(&egraph, root, &costs);
 /// ```
 pub trait CostFunction {
+    /// Expression policy, shared by candidate pricing and settled replay.
+    fn extraction(&self) -> &super::decision::Extraction {
+        &super::decision::Extraction::DEFAULT
+    }
+
     /// Estimate the cost of a single ENode given its parent context.
     ///
     /// This is the atomic operation cost, NOT including children.
@@ -229,9 +234,7 @@ pub trait CostFunction {
     /// choosing it later — at materialization, from the extent the call
     /// supplies — changes this method's answer and no other code.
     fn trips(&self, header: FoldHeader) -> u64 {
-        header
-            .known_range()
-            .map_or(DEFAULT_UNKNOWN_TRIPS, KnownRange::len)
+        self.extraction().trips(header, DEFAULT_UNKNOWN_TRIPS)
     }
 
     /// Get the cost of an operation by OpKind (optional, for interop).
@@ -260,6 +263,8 @@ pub const DEFAULT_UNKNOWN_TRIPS: u64 = 32;
 /// Includes depth penalty for compile-time optimization.
 #[derive(Clone, Debug)]
 pub struct CostModel {
+    /// Decision rows applied after op lookup.
+    pub extraction: super::decision::Extraction,
     /// Cost per operation.
     costs: OpMap<usize>,
     /// Depth at which to start applying penalties.
@@ -302,10 +307,12 @@ impl CostModel {
             depth_threshold: 1024, // Effectively disabled
             depth_penalty: 0,
             unknown_trips: DEFAULT_UNKNOWN_TRIPS,
+            extraction: super::decision::Extraction::DEFAULT,
         }
     }
 
-    /// This model, pricing a fold whose count is not known at `trips`.
+    /// Set the fallback trip observation for a value-bounded fold.
+    /// The default estimation row returns this observation unchanged.
     #[must_use]
     pub fn with_unknown_trips(self, trips: u64) -> Self {
         Self {
@@ -327,6 +334,7 @@ impl CostModel {
             depth_threshold: 1024, // Effectively disabled
             depth_penalty: 0,
             unknown_trips: DEFAULT_UNKNOWN_TRIPS,
+            extraction: super::decision::Extraction::DEFAULT,
         }
     }
 
@@ -517,10 +525,12 @@ impl CostModel {
 // ============================================================================
 
 impl CostFunction for CostModel {
+    fn extraction(&self) -> &super::decision::Extraction {
+        &self.extraction
+    }
+
     fn trips(&self, header: FoldHeader) -> u64 {
-        header
-            .known_range()
-            .map_or(self.unknown_trips, KnownRange::len)
+        self.extraction().trips(header, self.unknown_trips)
     }
 
     fn node_cost(&self, node: &ENode, _parent: Option<OpKind>) -> usize {

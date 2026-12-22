@@ -1,33 +1,47 @@
 # pixelflow-codegen/src/web
 
-**Is.** The common lowering and binding layout for browser pixel targets.
+**Is.** The browser artifact compiler that shares one optimized pixel expression and linked data layout between Wasm SIMD128 and fragment WGSL.
+
+[Module map](../../../docs/MODULES.md) · [Codegen](../intent.md)
+· [Exports and binding layout](mod.rs) · [WebGPU device](../webgpu/intent.md)
 
 ## Owns
-Canonical uniform slots, captured defaults and contiguous table bytes.
-A shader's tables are declared as words (`array<u32>`), so a NaN payload in one
-is never canonicalized; a real read reinterprets the word it loaded.
-The SIMD128 emitter supports contiguous images and JIT table directories.
-
-The common selector supplies all loops and guarded blocks. SIMD128 reuses
-locals by type and keeps outer values live across loop back edges. WGSL
-specializes the traversal to one fragment at its sample position.
-SIMD128 keeps a lookup (`i8x16.swizzle`) and a bit count (`i8x16.popcnt`); WGSL
-has neither and receives both as word arithmetic.
+- `pixels(kernel, extent, args)` maps caller uniforms into canonical slots, checks table lengths and
+  copies captured tables into a contiguous little-endian image. The [common backend](../backend.rs)
+  optimizes and relinks the graph against its expanded signature.
+- The [SIMD128 emitter](wasm.rs) implements [shared selection](../selection.rs) with typed locals.
+  It keeps a lookup (`i8x16.swizzle`) and a bit count (`i8x16.popcnt`).
+  A value live across a back edge must survive the loop. A partial last batch stores only live lanes.
+- [WGSL generation](../wgsl.rs) consumes the same argument and table order and specializes
+  the [sample body](../shader.rs) to a fragment position. It receives lookups and bit counts as word
+  arithmetic. Tables are declared as words (`array<u32>`), which preserves a NaN payload in a table entry.
 
 ## Never
-Do not feed browser compilation through native ISA detection.
+- Cross-compilation works on a build host or in Wasm without native ISA detection.
+  Device submission belongs to [WebGPU](../webgpu/intent.md) and browser integration to the
+  [runtime](../../../pixelflow-runtime/src/platform/web/intent.md).
+- A skipped arm cannot issue a trapping gather. Mixed SIMD masks require the work of both demanded arms.
 
 ## Contract
-The JIT preserves the caller's buffer and uniform order. Output rows obey
-the supplied pitch and a partial final batch stores only live lanes.
-When no lane chooses an arm, its owned computations do not execute.
-Mixed masks evaluate both needed arms before blending their results.
+- `Pixels::slots` maps each caller argument into `args`. [Bindings](../../../pixelflow-ir/src/bindings.rs)
+  preserve captured defaults and refuse to expose a block containing an unset open argument.
+- `Pixels::wasm` imports shared `env.memory`. `minimum_pages` sizes it in 64 KiB pages.
+  `collapse(first_row, exclusive_end, tables, args, output)` takes byte addresses and writes a stripe.
+- `Pixels::wgsl` emits a fullscreen triangle and fragment shader. Bindings 0 and 1 hold arguments
+  and tables respectively. The low byte of the packed result is red.
+- `executable` uses a separate table directory, sample origin and output pitch.
+  The [wasm32 executable adapter](executable.rs) exposes this form through `crate::emit`.
 
 ## Enforced by
-The directory, canonical argument and tail tests in mod.rs and Foldlight parity checks.
+- [Module tests](mod.rs) cover argument ordering, unset uniforms, table guards, typed masks,
+  memory size and partial batches. See the [Foldlight browser client](../../../pixelflow-runtime/examples/foldlight/web/README.md)
+  for both artifact formats.
 
 ## Behind
-- The SIMD execution tests require Node.js and run only when ignored tests are enabled.
+- The directory, nested-select and shared-gather execution tests require Node.js and opt-in ignored tests.
+  [Wasm AOT](aot.rs) has no linked native tier.
 
 ## Decided in
-[PixelFlow architecture](../../../docs/MASTER_PLAN.md).
+[Backend meaning](../../../docs/DENOTATION.md#10-the-backend)
+· [Mask semantics](../../../docs/DENOTATION.md#4-mask-and-the-conditional)
+· [Shared search and target choices](../../../docs/MASTER_PLAN.md#shared-search-and-target-decisions)

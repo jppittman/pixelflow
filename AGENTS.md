@@ -1,7 +1,7 @@
 # Repository Guidelines
 
 ## Architecture map
-For work spanning PixelFlow crates, start with the [master plan](docs/MASTER_PLAN.md). Use [DENOTATION](docs/DENOTATION.md) for semantics and each module’s `intent.md` for responsibilities. Check the linked implementation and tests before proposing new machinery. Distinguish local experiments from committed behavior and update the relevant section of the map when an architectural decision changes.
+For work spanning PixelFlow crates, start with the [master plan](docs/MASTER_PLAN.md). Use [DENOTATION](docs/DENOTATION.md) for semantics and the [module map](docs/MODULES.md) to reach each module’s `intent.md`. The [path audit](docs/COMPILER_PATHS.md) identifies shared work, legitimate specializations and the decisions connecting them. Check the linked implementation and tests before proposing new machinery. Distinguish local experiments from committed behavior and update the relevant section of the map when an architectural decision changes.
 
 ## Arithmetic is finite, and `f32` is a choice
 Integer, bit-matrix and finite-field arithmetic are first-class in PixelFlow, for pixels, CPU training and the compiler's own cost evaluation. This is settled: read [arithmetic is finite](docs/language/2026-12-22-arithmetic-is-finite.md) before touching arithmetic, and do not re-argue its rulings (§0) or the objections it answers (§6). The type names the algebra, and only that algebra's laws apply. Dependency and reachability are OR of ANDs, never XOR of ANDs. Tables and matrices are operands, and the cost model chooses among low-level operations.

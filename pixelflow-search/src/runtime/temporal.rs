@@ -3,11 +3,171 @@
 //! Never add that hypothesis to the common saturation as an equality.
 use super::{Job, OptimizationError, runtime_optimizer, saturated_for};
 use crate::egraph::{
-    CostFunction, CostModel, ENode, FrozenGraph,
+    CostFunction, ENode, FrozenGraph,
     and_or::Problem,
+    decision::{Extraction, SearchModel, Site},
     extract::{Pricing, extract_dag_over},
 };
 use pixelflow_ir::{ExprArena, ExprData, ExprId, LatticeShape, OpKind, arena::UniformIdentity};
+
+/// Expected work across pulls, partitioned by dependence on bindings.
+pub mod repeat {
+    crate::decision::features! {
+        /// Work independent of bindings.
+        fixed,
+        /// Work depending on exactly one binding.
+        single,
+        /// Work requiring several bindings or a dynamic input.
+        dynamic,
+    }
+}
+
+/// Estimated savings for ordering candidate cuts and binding hypotheses.
+/// Higher scores are visited first. Admission still prices the whole DAG.
+pub mod priority {
+    crate::decision::features! {
+        /// Arithmetic work before accounting for other consumers.
+        work,
+        /// Unique nodes in the candidate.
+        nodes,
+        /// Incoming operand edges.
+        readers,
+    }
+}
+
+/// Number of distinct binding specializations worth evaluating.
+pub mod budget {
+    crate::decision::features! {
+        /// One search request.
+        requests,
+        /// Legal binding candidates in the extracted expression.
+        bindings,
+        /// Size of the ordinary extracted program.
+        nodes,
+    }
+}
+
+/// Estimate active frames. A fixed-point mixture can adjust the independent
+/// guard prior without changing the caller's horizon or the legality of a read.
+pub mod activity {
+    /// Units of expected activity per frame.
+    pub const SCALE: u32 = 1024;
+    crate::decision::features! {
+        /// All requested frames.
+        frames,
+        /// Under independent uniform guards with probability one half each.
+        guarded,
+    }
+}
+
+/// Decide whether to offer a valid reconstruction to the application search.
+pub mod offer {
+    crate::decision::features! {
+        /// One opportunity to construct a plane.
+        planes,
+        /// Predicted active frames.
+        active,
+        /// Size of the reconstruction grid.
+        samples,
+        /// Demand per active frame.
+        demanded,
+    }
+}
+
+/// Estimates for extraction, discovery order and the binding search budget.
+/// An estimate cannot authorize a cached read or specialize without a guard.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Matrix {
+    /// Prices under the single-repeated-binding hypothesis.
+    pub repeat: repeat::Weights,
+    /// Potential savings per specialization.
+    pub binding: priority::Weights,
+    /// Potential savings per spatial cut.
+    pub cut: priority::Weights,
+    /// Search allowance, clamped to the number of legal bindings.
+    pub budget: budget::Weights,
+    /// Expected frame count, in units of [`activity::SCALE`].
+    pub activity: activity::Weights,
+    /// Cost of introducing the plane as a candidate.
+    pub offer: offer::Weights,
+    /// Work missed by omitting the candidate. Ties omit it.
+    pub skip: offer::Weights,
+}
+
+impl Default for Matrix {
+    fn default() -> Self {
+        let work = priority::Weights {
+            work: 1,
+            ..priority::Weights::ZERO
+        };
+        Self {
+            repeat: repeat::Weights {
+                fixed: 1,
+                single: 1,
+                dynamic: 8,
+            },
+            activity: activity::Weights {
+                guarded: activity::SCALE,
+                ..activity::Weights::ZERO
+            },
+            offer: offer::Weights {
+                planes: 1,
+                ..offer::Weights::ZERO
+            },
+            skip: offer::Weights {
+                active: 1,
+                ..offer::Weights::ZERO
+            },
+            binding: work,
+            cut: work,
+            budget: budget::Weights {
+                requests: 3,
+                ..budget::Weights::ZERO
+            },
+        }
+    }
+}
+
+impl SearchModel {
+    /// Return the amortization horizon for an offered plane. The caller has
+    /// already proved sampling legal and supplied the demand. An active count
+    /// of zero cannot amortize work. The full comparison still prices reads,
+    /// setup, storage and overlap with the retained graph.
+    #[must_use]
+    pub fn plane_horizon(
+        &self,
+        frames: core::num::NonZeroU32,
+        guards: usize,
+        grid: [u32; 2],
+        demanded: u128,
+    ) -> Option<core::num::NonZeroU32> {
+        let requested = frames.get();
+        let input = activity::Inputs {
+            frames: u128::from(requested),
+            guarded: u128::from(requested >> guards.min(31)),
+        };
+        let scaled = self.trace().price(
+            Site::Activity,
+            activity::COLUMNS,
+            input.row(),
+            self.temporal.activity.row(),
+        );
+        let active = (scaled / u128::from(activity::SCALE)).min(input.frames);
+        let frames = core::num::NonZeroU32::new(active as u32)?;
+        let inputs = offer::Inputs {
+            planes: 1,
+            active,
+            samples: u128::from(grid[0]) * u128::from(grid[1]),
+            demanded,
+        };
+        let price = |site, row: offer::Weights| {
+            self.trace()
+                .price(site, offer::COLUMNS, inputs.row(), row.row())
+        };
+        (price(Site::OfferPlane, self.temporal.offer) < price(Site::SkipPlane, self.temporal.skip))
+            .then_some(frames)
+    }
+}
 
 /// Bounded support lattice. One key may feed arbitrarily many operations.
 /// A join of different keys no longer fits the single-binding cache.
@@ -32,11 +192,11 @@ impl Support {
 struct Repeated<'a> {
     graph: &'a FrozenGraph,
     support: Vec<Support>,
-    costs: CostModel,
+    model: &'a SearchModel,
 }
 
 impl<'a> Repeated<'a> {
-    fn new(problem: Problem<'a>) -> Self {
+    fn new(problem: Problem<'a>, model: &'a SearchModel) -> Self {
         let graph = problem.egraph();
         let live = problem.graph();
         let mut support = vec![Support::Fixed; graph.num_classes()];
@@ -72,24 +232,43 @@ impl<'a> Repeated<'a> {
         Self {
             graph,
             support,
-            costs: CostModel::latency_prior(),
+            model,
         }
     }
 }
 
 impl CostFunction for Repeated<'_> {
     fn node_cost(&self, node: &ENode, parent: Option<OpKind>) -> usize {
-        // An extraction prior, independent of actual cache admission.
-        const FRAMES: usize = 8;
         let dependencies = node.children_slice().iter().fold(Support::Fixed, |s, &c| {
             s.join(self.support[self.graph.find(c).index()])
         });
-        let cost = self.costs.node_cost(node, parent);
-        if dependencies == Support::Many {
-            cost.saturating_mul(FRAMES)
-        } else {
-            cost
+        let work = self.model.costs.node_cost(node, parent) as u128;
+        let mut inputs = repeat::Inputs::default();
+        match dependencies {
+            Support::Fixed => inputs.fixed = work,
+            Support::One(_) => inputs.single = work,
+            Support::Many => inputs.dynamic = work,
         }
+        let score = self.model.trace().price(
+            Site::Temporal(node.shape()),
+            repeat::COLUMNS,
+            inputs.row(),
+            self.model.temporal.repeat.row(),
+        );
+        // The DP represents a prohibitive cost by its largest word.
+        score.min(usize::MAX as u128) as usize
+    }
+
+    fn extraction(&self) -> &Extraction {
+        self.model.costs.extraction()
+    }
+
+    fn trips(&self, header: pixelflow_ir::FoldHeader) -> u64 {
+        self.model.costs.trips(header)
+    }
+
+    fn cost_by_kind(&self, op: OpKind, parent: Option<OpKind>) -> usize {
+        self.model.costs.cost_by_kind(op, parent)
     }
 }
 
@@ -104,6 +283,20 @@ pub fn extract(
     root: ExprId,
     extent: [u32; 2],
 ) -> Result<(ExprArena, ExprId), OptimizationError> {
+    extract_with_search(arena, root, extent, SearchModel::production())
+}
+
+/// Extract a candidate for repeated frames with the same saturation and
+/// settlement policies as the ordinary traversal.
+///
+/// # Errors
+/// Propagates a refusal to admit the expression to the runtime vocabulary.
+pub fn extract_with_search(
+    arena: &ExprArena,
+    root: ExprId,
+    extent: [u32; 2],
+    model: &SearchModel,
+) -> Result<(ExprArena, ExprId), OptimizationError> {
     let shape = LatticeShape::new(extent);
     let job = Job {
         term: arena.term(root),
@@ -111,13 +304,13 @@ pub fn extract(
         alternatives: &[],
     };
     let canon = job.term.canonical();
-    let obtained = saturated_for(&job, &canon, &mut runtime_optimizer(shape))
+    let obtained = saturated_for(&job, &canon, &mut runtime_optimizer(shape).model(model))
         .map_err(|reason| OptimizationError::Admission { unit: None, reason })?;
     let problem = obtained.saturated.frozen.problem();
     let dag = extract_dag_over(
         problem,
         &Pricing {
-            costs: &Repeated::new(problem),
+            costs: &Repeated::new(problem, model),
             shape,
         },
     );
@@ -132,7 +325,19 @@ pub fn extract(
 /// the residual DAG and all required table reads.
 #[must_use]
 pub fn keys(arena: &ExprArena) -> Vec<UniformIdentity> {
+    keys_with_search(arena, SearchModel::production())
+}
+
+/// Rank possible specialization keys at the caller's hardware prices.
+#[must_use]
+pub fn keys_with_search(arena: &ExprArena, model: &SearchModel) -> Vec<UniformIdentity> {
     let spatial = pixelflow_ir::variance::table(arena.dag());
+    let mut readers = arena.dag().side_table(0u128);
+    for node in arena.dag().iter() {
+        for child in node.children() {
+            readers[child] += 1;
+        }
+    }
     let mut support = arena.dag().side_table(Support::Fixed);
     let mut work = std::collections::BTreeMap::new();
     for node in arena.dag().iter() {
@@ -148,10 +353,27 @@ pub fn keys(arena: &ExprArena) -> Vec<UniformIdentity> {
             && spatial[node].depends_on_x()
             && spatial[node].depends_on_y()
         {
-            *work.entry(key).or_insert(0usize) += node.kind().default_cost();
+            let entry = work.entry(key).or_insert_with(priority::Inputs::default);
+            entry.work = entry
+                .work
+                .checked_add(model.costs.cost(node.kind()) as u128)
+                .expect("binding work exceeds u128");
+            entry.nodes += 1;
+            entry.readers += readers[node];
         }
     }
-    let mut keys: Vec<_> = work.into_iter().collect();
+    let mut keys: Vec<_> = work
+        .into_iter()
+        .map(|(key, inputs)| {
+            let score = model.trace().price(
+                Site::Binding(key),
+                priority::COLUMNS,
+                inputs.row(),
+                model.temporal.binding.row(),
+            );
+            (key, score)
+        })
+        .collect();
     keys.sort_by_key(|&(_, cost)| core::cmp::Reverse(cost));
     keys.into_iter().map(|(key, _)| key).collect()
 }
@@ -160,6 +382,46 @@ pub fn keys(arena: &ExprArena) -> Vec<UniformIdentity> {
 mod tests {
     use super::*;
     use pixelflow_ir::{Kernel, Uniform};
+
+    #[test]
+    fn activity_and_offer_are_separately_tunable() {
+        use core::num::NonZeroU32;
+        let mut model = SearchModel::default();
+        let predicted = |m: &SearchModel, count, guards| {
+            m.plane_horizon(NonZeroU32::new(count).unwrap(), guards, [16, 4], 32)
+                .map(NonZeroU32::get)
+        };
+        assert_eq!(predicted(&model, 8, 1), Some(4));
+        assert_eq!(predicted(&model, 8, 3), None);
+        assert_eq!(predicted(&model, 8, usize::MAX), None);
+        model.temporal.activity = activity::Weights {
+            frames: activity::SCALE / 2,
+            guarded: activity::SCALE / 2,
+        };
+        assert_eq!(predicted(&model, 8, 1), Some(6));
+        model.temporal.offer.samples = 1;
+        assert_eq!(predicted(&model, 8, 1), None);
+        model.temporal.skip.demanded = 2;
+        assert_eq!(predicted(&model, 8, 1), Some(6));
+        model.temporal.activity.frames = u32::MAX;
+        assert_eq!(predicted(&model, 8, 1), Some(8));
+    }
+
+    #[test]
+    fn binding_priority_follows_the_same_hardware_as_extraction() {
+        let a = Uniform::new(1.);
+        let b = Uniform::new(2.);
+        let xy = Kernel::x().mul(&Kernel::y());
+        let field = xy.add(&a.kernel()).sin().add(&xy.add(&b.kernel()).cos());
+        let mut src = ExprArena::new();
+        src.splice_term(field.term());
+        let mut model = SearchModel::default();
+        for (s, c, first) in [(7, 1, a), (1, 7, b)] {
+            model.costs.set_cost(OpKind::Sin, s);
+            model.costs.set_cost(OpKind::Cos, c);
+            assert_eq!(keys_with_search(&src, &model)[0], first.identity());
+        }
+    }
 
     fn groups_cosine_and_root(arena: &ExprArena) -> bool {
         arena.dag().iter().any(|n| {
@@ -186,6 +448,10 @@ mod tests {
                 crate::runtime::optimize_runtime(src.term(root), LatticeShape::new([321, 201]))
                     .unwrap();
             assert!(!groups_cosine_and_root(&normal.0));
+            let mut same = SearchModel::default();
+            same.temporal.repeat.dynamic = 1;
+            let (regular, id) = extract_with_search(&src, root, [321, 201], &same).unwrap();
+            assert!(!groups_cosine_and_root(&regular.compact(id).0));
             let (arena, root) = extract(&src, root, [321, 201]).unwrap();
             let (arena, _) = arena.compact(root);
             assert!(groups_cosine_and_root(&arena));

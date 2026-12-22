@@ -1,59 +1,48 @@
 # pixelflow-graphics/src/render/renderer
 
-**Is.** The renderer accepts a scene, frame and payload. It returns the frame and
-payload after rendering, or immediately when paused. The frame's storage
-implements `RenderTarget` and determines how the scene runs.
+**Is.** The [render](../intent.md) actor that accepts a scene, a frame and opaque
+metadata and returns the frame and metadata when the request completes.
 
 ## Owns
-- The frame's round trip: a `RenderRequest` carries the caller's only render
-  buffer in, a `RenderResponse` carries it out; `render_time: None` means not drawn.
-- The pause flag and the thread count (`RenderCore`), clamped to at least one.
-- The bootstrap handshake: no request can be sent until a response channel is
-  registered. Render requests are Data; `Pause`/`Resume` Control; thread count
-  and config queries Management.
+- [RenderCore](actor.rs) is the state transition for drawing, pause, resume,
+  thread count and configuration. It clamps requests to at least one thread.
+  A paused draw immediately returns the unmodified frame with `render_time: None`.
+- [Messages](messages.rs) place draws on Data, playback changes on Control and
+  configuration on Management. The reply endpoint is connected before use.
+  `RendererActor` moves replies to it. A blocked completion violates window
+  credit and panics. A disconnected receiver is logged as shutdown.
 
 ## Never
-- Never drops a frame. `RenderCore::render` returns a `RenderResponse`, which
-  needs a `Frame`, and the only frame in scope is the request's; it is
-  infallible, so no `Err` path exists that could carry none.
-- Never reads `meta`: it is destructured and handed back untouched.
-- Never builds or inspects a scene: outside `#[cfg(test)]` no `Kernel`,
-  collapse, lattice, byte order or ISA appears; it calls
-  `M::render_scene(frame, &scene, threads)`. The default implementation
-  uses `Scene::render`. The macOS surface implementation can use Metal.
-- Never knows a pixel format, frame memory, window or terminal: `P: Pixel`, `Meta`
-  and `M` (the frame's memory, default `Vec<P>`) generic.
-- Never decides in the adapter: `RendererActor` only sends `RenderCoreOut`;
-  pause, resume and thread count live in `RenderCore`.
+- Do not inspect `Meta`. [The coordinator](../../../../pixelflow-runtime/src/render_coordinator.rs)
+  uses it to associate a frame with the window that lent it.
+- Do not inspect a kernel, choose a pixel format or present a frame.
+  [`M::render_scene`](../scene.rs) dispatches to the frame’s `RenderTarget`.
+  [CPU workers](../../../../pixelflow-core/src/raster/intent.md) own band claiming.
+  [Platform storage](../../../../pixelflow-runtime/src/platform/intent.md)
+  can provide a surface implementation.
 
 ## Contract
-`mod.rs` re-exports `RendererActor`, `RenderRequest`, `RenderResponse`,
-`RenderControl`, `RenderManagement`, `RenderConfig`, `RendererHandle`,
-`RendererSetup`, `RendererSetupHandle`. `RendererActor::spawn_with_setup`
-returns the setup handle; `RendererSetupHandle::register` returns the handle.
+- [Exports](mod.rs) include `RenderRequest<P, Meta, M>`, `RenderResponse`,
+  `RenderControl`, `RenderManagement`, `RenderConfig` and `RendererHandle`.
+  A response carries a `Frame` on both draw and pause paths.
+- [Native launch](../../../../pixelflow-runtime/src/engine_troupe/launch/native.rs)
+  uses `spawn_with_setup` and `RendererSetupHandle::register` to attach the
+  response sender. [Browser launch](../../../../pixelflow-runtime/src/engine_troupe/launch/browser.rs)
+  calls `spawn_linked` with an existing coordinator sender and worker spawner.
 
 ## Enforced by
-- Types: `RenderCore::render` cannot return without a `Frame`; a
-  `RendererHandle` comes only from `RendererSetupHandle::register`
-  (`RendererSetup::reply_tx` and `RendererSetupHandle::new` are `pub(crate)`).
-- `actor.rs` tests `a_paused_core_returns_the_frame_unrendered`,
-  `meta_round_trips_untouched_through_a_render`.
-- desloppify `no-terminal-logic-in-pixelflow`, `simd-is-codegens`,
-  `per-frame-allocation`. `actor-lane-choice` covers the senders
-  (`pixelflow-runtime/**`, `core-term/**`), not this directory.
+[Core and actor tests](actor.rs) cover metadata, borrowed memory, pause, resume,
+thread limits, request delivery and shutdown. [Runtime integration](../../../../pixelflow-runtime/src/coordinator_node.rs)
+checks the request and return path through the coordinator.
 
 ## Behind
-- `Pause`, `Resume`, `SetThreadCount` and `GetConfig` have no sender outside
-  this directory (2026-10-15); the runtime fixes the count at `spawn_renderer`.
-  No plan or Linear issue gives them a user.
-- `RenderControl::Pause` is documented "stop processing Data messages"; the
-  code returns the frame unrendered.
-- The adapter is an `Actor` shell over a `Transducer`, spawned by handshake
-  outside the troupe (`engine_troupe.rs`), not a `Node` on a `Host`; the mesh
-  design defers that move (§5, step 2b).
-- CPU rendering spawns workers for parallel requests. The lattice
-  determines band height independently of the actor's thread count.
+As of 2026-12-22 the `Pause` message comment suggests that Data stops.
+The core still answers each draw, preserving the frame loan. Native launch
+also uses a forwarding thread while the browser links directly. Evaluate
+changes against both startup orders and completion backpressure.
 
 ## Decided in
-`docs/runtime/pixelflow-runtime-engine-mesh-migration.md` §5 step 3,
-`docs/runtime/actor-scheduler-mealy-transducer.md`, `docs/language/2026-10-15-kernels-evaluate-kernels.md` §3.
+[Actor transducers](../../../../docs/runtime/actor-scheduler-mealy-transducer.md) ·
+[Engine mesh](../../../../docs/runtime/pixelflow-runtime-engine-mesh-migration.md) ·
+[Launch boundary](../../../../pixelflow-runtime/src/engine_troupe/launch/intent.md) ·
+[Module map](../../../../docs/MODULES.md)

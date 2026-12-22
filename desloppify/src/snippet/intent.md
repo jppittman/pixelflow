@@ -1,60 +1,47 @@
 # desloppify/src/snippet
 
-**Is.** The cut from a file to the units a rule asks about
-(desloppify/README.md, "How a review runs", step 1, and "Rules"): a function
-from (rule, language, source text) to the numbered text of each unit, in
-source order. It finds code and judges nothing. desloppify is not a pixelflow
-crate: this cites its README, not DENOTATION.
+**Is.** The [reviewer's](../../intent.md) conversion from source text to
+numbered evidence for a [rule](../rule/intent.md).
 
 ## Owns
-- What one call sees of a file, per `Unit`: the whole file (`File`), the file
-  with every function body elided (`Outline`), or the parts a query captures
-  (`Parts`), each alone (`Group::Each`) or joined into one snippet
-  (`Group::File`, `Group::Crate`).
-- The line-number prefix (`Snippet::numbered`), the only way the model can
-  point at a line, and `Snippet::first_line`. An elided body (`ELIDED`) leaves
-  every other line at its own number; joined parts are split by `GAP`.
-- That tests are not units: a part inside a test module is dropped.
+- [Capture](capture.rs) returns whole files, outlines or parts selected
+  by a compiled [language query](../language/intent.md). Parts start at
+  `@target`, end at `@cut` when present and retain one-based line numbers.
+- Skip parts inside recognized test modules and sort by first line.
+  `Group::Each` keeps separate snippets. `File` and `Crate` join matching
+  parts within a file, separating them with a visible gap.
+- An outline elides outermost function bodies as `{ … }`. It omits body
+  lines and keeps source numbers on the remaining lines so a finding
+  can name its original location.
 
 ## Never
-- No verdict, outcome, rule id, model, level or System One: the module imports
-  only `Rule`, `Unit`, `Group`, `CompiledQuery` and `TARGET_CAPTURE` from
-  `rule` and `Language` from `language`.
-- No file is read: both entries take `source: &str`; `review/plan.rs` and
-  `review/module.rs` read.
-- No query is written here: queries and the test-module test live in
-  `language/`; this module reads `@target` and `@cut` and nothing else.
-- No crate is joined here: a `Group::Crate` snippet is one file's parts, and
-  `review/plan.rs` puts files under `== path ==` headers.
-- No silent empty: a grammar or source that will not parse is `Err`; only a
-  language with no query for the part gives no snippet.
+- No filesystem reads, rule-specific queries, model calls or judgments.
+  [Planning](../review/plan.rs) reads files and joins crate-wide snippets
+  under path headers. [Module lookup](../review/module.rs) requests an
+  outline when a rule needs the surrounding interface.
+- No invented snippet when no query or part matches. Grammar setup
+  failure, no parse tree or a body query without a target returns an
+  error. A recovered tree may still contain syntax errors.
 
 ## Contract
-`mod.rs`: `Snippet` (`first_line`, `numbered`), `snippets` (a rule's units
-in a file) and `outline` (the file with bodies elided); `capture.rs` is the
-implementation, all `pub(super)`. Callers: `review/plan.rs` (`snippets`) and
-`review/module.rs` (`outline`).
+[Private module surface](mod.rs) provides `snippets(rule, language, source)`
+and `outline(language, source)`. A `Snippet` contains `first_line` and
+`numbered`. The implementation is private to the module.
 
 ## Enforced by
-- Visibility: `capture.rs` exports `pub(super)` only and `mod snippet;` is not
-  `pub`, so nothing outside `snippet/` reaches the cut.
-- `rule/file.rs` (`compile`): a part's query with no `@target` fails when the
-  rules load, before any cut.
-- `desloppify/tests/shipped_rules.rs`, through the production planner: each
-  unit kind's shape (`types_are_shown_each_alone`,
-  `functions_are_shown_each_alone_and_whole`), signatures joined with `GAP`,
-  `functions_inside_a_cfg_test_module_are_never_shown`, and
-  `an_outline_keeps_every_line_but_function_bodies_at_its_own_number`.
-- `desloppify/tests/review.rs`: `a_crate_wide_rule_makes_one_call_per_crate_and_findings_keep_their_file`.
+- [Shipped rules](../../tests/shipped_rules.rs) check joined signatures,
+  individual types and functions, test-module filtering, root outlines
+  and source numbers using the planned prompts.
+- [Review tests](../../tests/review.rs) check that a crate call can
+  still report the correct file for each finding.
 
 ## Behind
-- `Outline` does not skip test modules: a `#[cfg(test)]` module's signatures
-  are in the outline, though `Parts` drops its functions (2026-10-15; no plan
-  or Linear issue names it, and no test covers it).
-- `Language::is_test_module` misses `#[cfg(all(test, ...))]`; the cut inherits
-  it (`language/intent.md`, Behind).
+December 2026. Test filtering applies to parts. Outlines still contain
+test-module signatures and full-file units include the source verbatim.
+The line-based outline writer stops after the first elided body on a
+line, so another item on that line can disappear with it.
 
 ## Decided in
-`desloppify/README.md`: "How a review runs" (tree-sitter cuts the code into
-the units a rule asks about), "Rules" (`unit`, `group`) and "Layout" (every
-module's `mod.rs` is its contract). No plan in `docs/plans/` names this module.
+[Review stages](../../README.md#how-a-review-runs) ·
+[Module layout](../../README.md#layout) ·
+[Module index](../../../docs/MODULES.md)

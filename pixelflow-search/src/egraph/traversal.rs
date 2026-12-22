@@ -279,7 +279,9 @@ impl Walk {
                 let price = optimizer.product_price(problem, selected, lanes, block);
                 // Amortize one group's startup per row. Pure work count alone
                 // always prefers the widest product, even on a one-trip row.
-                let cost = price as u128 * (u128::from(bound(w)) + u128::from(width));
+                let cost = optimizer
+                    .extraction()
+                    .product(price, bound(w), width, block);
                 Some((cost, block, reduction))
             })
             .min_by_key(|(cost, block, _)| (*cost, *block))
@@ -432,5 +434,20 @@ mod tests {
         };
         assert!(at(12).is_none());
         assert_eq!(at(64).unwrap().offsets(), [0, 1, 2, 3]);
+        // Reuse the frozen product graph and reprice the legal widths.
+        use crate::egraph::decision::{SearchModel, product};
+        let mut policy = SearchModel::default();
+        policy.extraction_mut().product = product::Weights {
+            vectors: 1,
+            ..product::Weights::ZERO
+        };
+        let repriced = crate::runtime::RowSearch::new(a.term(f), LatticeShape::new([64, 32]))
+            .with_search(&policy)
+            .extract(core::num::NonZeroU32::new(4))
+            .unwrap();
+        assert!(
+            repriced.product.is_none(),
+            "the single-vector alternative is cheapest"
+        );
     }
 }

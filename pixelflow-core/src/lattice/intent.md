@@ -1,79 +1,73 @@
 # pixelflow-core/src/lattice
 
-**Is.** The representable functor of the evaluation boundary (DENOTATION §5, §6):
-`Lattice` is the index (an extent, nothing else), `collapse` is tabulation, and
-`DiscreteManifold` is the table that is the function, `index(collapse(f)) = f`.
-`Manifold` is the kernel compiled at a lattice's shape.
+**Is.** [Core’s](../../intent.md) finite domain, compiled demand and resulting function
+on that domain, with `index(collapse(f)) = f` at each valid index.
 
 ## Owns
-- `quotient.rs` compiles the extracted product factors into ordinary lattice collapses over mixed-radix groups and residuals. Native SIMD, WASI, Metal and WebGPU bakes can compare direct evaluation with staged execution. Prepared schedules accept immutable input snapshots. Floating-point reductions can regroup terms.
-- `quotient/action.rs` supplies the component lattice for an indexed action. Its period and monoid are declared by the caller. Index arithmetic is exact and each selected stage uses the ordinary product layout.
-- `RecordKernel<R>` and `RecordTable<R>` project existing scalar handles.
-  `RecordManifold<R>` compiles distinct CPU planes at one extent, shares
-  comparison units and binds a single argument snapshot to every plane.
-  `requires` reports which open input tables survived compilation.
-- Native and WASI consume the same `IndexRange` through `Lattice::from_buffer(range, out).collapse(&program)`.
-- The law: `Lattice` has one field, so no origin turns it into `f ∘ shift`.
-- Where a sample is taken. `PlaneRegion`'s origin is private; each constructor
-  fixes one convention: `at_index` (the raw index, for `collapse` and
-  `IndexRange::bake`), `at_point` (`eval_at` only), `rows` (pixel centres).
-- The shape table (a `Manifold` compiles each new band shape on first use) and
-  the destination: a band is written in place into the caller's plane at its
-  stride, `f32` or (`collapse_int_rows`) `u32` bit for bit.
-- `IndexRange`, the one sub-lattice; `DiscreteManifold`, write-once memory
-  (a shared `Arc<[f32]>`) read back as a `Kernel`.
-- `words.rs`: `WordParam`, a `DiscreteParam` whose samples are words, read as
-  `Bits` (`at`, `lookup`) and bound as `u32`s (`capture`, or `WordValues` per
-  call, rewritten in place and bound again without a recompile). A word rides
-  the `f32` buffer as the real sharing its bits; nothing on that path does
-  arithmetic. `materialize.rs` never resamples a table read as words, nor a
-  call whose result reaches one: an interpolated word is a third word.
-  `examples/byte_tables.rs` is the one to copy.
+- [`Lattice<B>`](mod.rs) carries counts `[X, Y]` and a [backend](backend/intent.md).
+  A unit extent fixes an axis. X runs fastest. [`IndexRange`](union.rs) restricts
+  the absolute indices. Changing a coordinate frame belongs in `Kernel::at`.
+- [`Manifold`](manifold.rs) holds a compiled program and the shapes it can run.
+  `compile_regions` prepares known shapes. A new band may compile on first use.
+  [Uniforms](uniform.rs) and table declarations identify inputs across rebinding.
+- [Materialization](materialize.rs) selects producer grids and guarded reuse.
+  `Plan::with_search` and `Plan::repeated_with_search` carry the same
+  [model](../../../pixelflow-search/src/egraph/decision.rs) into estimates and the resident index.
+  [PlaneCache](manifold/cache.rs) supplies producers as discrete inputs.
+  [Product schedules](quotient.rs) run ordered mixed-radix stages over one
+  immutable input snapshot. [Indexed actions](quotient/action.rs) use the
+  period and monoid supplied by the caller. [Backend prices](../../../pixelflow-search/src/egraph/quotient/pricing.rs)
+  govern discovery and compare the resulting direct, partition and periodic options.
+- [Records](record.rs) project scalar kernels. [RecordManifold](manifold/record.rs)
+  shares comparison units across projections and binds one snapshot to each.
+  `requires` reports the tables still needed after compilation.
+- [Word tables](words.rs) are inputs whose samples are words. `WordParam` reads them as `Bits`
+  through `at` and `lookup`. `capture` fixes the table. `WordValues` rebinds it per call
+  without a recompile. The [byte table example](../../examples/byte_tables.rs) shows both.
+
+- [Shared planes](manifold/cache/resident.rs) are weakly indexed. A digest narrows the candidates.
+  [Prices](../../../pixelflow-search/src/runtime/tiles/cache_cost.rs) can decline a comparison. A hit still
+  needs the same source, grid, compiled shape, argument bits and captured data. Each binding keeps its own slot.
 
 ## Never
-- No coordinate on the index: `Lattice::collapse` and `IndexRange::bake` use
-  `PlaneRegion::at_index` only, and `at_index` and `at_point` are `pub(crate)`.
-- A collapse writes a rectangular region into caller-owned memory.
-  `Manifold::compile_regions` keeps known shapes resident for lock-free
-  lookups. The same `collapse_rows` traverses one row or many.
-- `Lattice::sample_x` may tabulate a certified whole-sample cycle. Its
-  `DiscreteManifold::kernel` follows the same traversal as a live kernel.
-  The caller reduces the absolute integer origin before float conversion.
-- `Lattice::export_x` extracts the continuous body before sampling.
-  `compile_x` checks the source signature and binds local slots before
-  specializing the device clock and resident regions. Both the cycle
-  bake and the live field skip search when an image is supplied.
-- No lane, width or ISA name in the code here; the batch and tail are the JIT's.
-- No unchecked plane. `Manifold::check` checks strided regions.
-  Converting an `IndexRange` to a `PlaneRegion` checks exact sample indices.
+- No implicit pixel shift on an ordinary bake. `PlaneRegion` keeps its origin
+  private. Index regions check representability, `rows` samples pixel centres,
+  and `eval_at` supplies a point. A pitched output must fit the entire region.
+- Materialization never resamples a body that crosses between words and reals, nor a call
+  whose result is read as a word. Interpolation would produce a word neither sample held.
+- No choice of SIMD width or instruction form. [Raster](../raster/intent.md)
+  partitions the output. [Codegen](../../../pixelflow-codegen/src/intent.md)
+  compiles the traversal inside a region.
 
 ## Contract
-`mod.rs`: `Lattice` (`frame`, `index`, `index2`, `scanline`, `eval_at`, `coord`,
-`collapse`, `bake`, `sample_x`, `export_x`, `compile_x`), `AXES`, `DiscreteManifold`, `BilinearSampler`. `manifold.rs`:
-`Manifold`, `UniformBlock`, `PlaneRegion`, `DiscreteParam`, `DiscreteArgument`, `PlaneCache`. `words.rs`:
-`WordParam`, `WordValues`. `union.rs`: `IndexRange`;
-`cell_grid.rs`: `CellGrid*`.
+- [Domain and table](mod.rs) expose `frame`, `index`, `index2`, `on`, `coord`,
+  `DiscreteManifold::kernel` and `bilinear`. The table shares immutable samples.
+- [CPU demands](backend/cpu.rs) include `scanline`, `from_buffer`, `collapse`
+  and `collapse_periodic`. `collapse_rows` writes floats and `collapse_int_rows`
+  preserves packed bits at the supplied stride.
+- [Encoded pixel images](manifold/image.rs) carry extracted rows, producer
+  recipes and an optional tile. The first `Drawing::bind` emits machine code
+  for the stored extent. Later binds reuse it. Both live scenes and images
+  use `Manifold::pixel_bands` to choose the row shapes to prepare.
+- [One-dimensional sampling](manifold.rs) can bake a certified whole-sample cycle.
+  `export_x` extracts the continuous field. `compile_x` checks a supplied image
+  and links it at the device rate, skipping search for those regions.
 
 ## Enforced by
-- Types: `Lattice { extent }`; a private `PlaneRegion.origin`; `DiscreteManifold`
-  has `pub(crate)` fields and no `&mut self` method.
-- `index_of_collapse_is_the_kernel_everywhere` (`tests.rs`) fails if a coordinate
-  returns to the index; `a_band_of_a_new_shape_compiles_once_and_is_reused`
-  (`manifold.rs`); `tests/bind_allocates_nothing.rs`; `tests/words.rs` (every
-  word op against scalar Rust); desloppify `simd-is-codegens`.
+[Law and binding tests](tests.rs) cover nonzero origins, tails and uniform identity.
+[Record tests](../../tests/record_shared_mask.rs) retain the shared mask’s owner.
+[Word tests](../../tests/words.rs) compare every word operation with scalar Rust.
+[Raster tests](../raster/tests.rs) carry open arguments through an image.
+[Product tests](../../tests/quotient.rs) compare a scalar oracle, partial groups,
+different monoids and changing snapshots. Floating reductions can regroup.
 
 ## Behind
-- `DiscreteManifold::kernel` and `BilinearSampler::kernel` are read at an `R²`
-  coordinate, flooring and clamping in the `Gather`; §6 puts the lift in the
-  caller (D10 deletes the sampler).
-- `PlaneRegion::rows` bakes the pixel centre into the origin, and `eval_at`
-  places its point through `at_point`, not by contramap (no row closes this).
-- `IndexRange` is one type for a requested band and a derived region (D3), in
-  `union.rs`, still named for the deleted `Union`.
-- `cell_grid.rs` is terminal-shaped and holds colour (`default_bg: [f32; 4]`);
-  it leaves core (the-language-is-kernel D13).
+As of 2026-12-22 nearest and bilinear reads still lift coordinates in core,
+and [cell geometry](cell_grid.rs) includes a background colour. See
+[language decisions D10 and D13](../../../docs/language/2026-09-25-the-language-is-kernel.md).
 
 ## Decided in
-`docs/DENOTATION.md` §5, §6, §11; `docs/archive/plans/2026-09-06-lattice-is-the-index.md`,
-`2026-09-06-kernel-with-a-lattice.md`, `2026-09-16-collapse-is-a-fold.md`,
-`2026-10-15-kernels-evaluate-kernels.md` §2, `2026-09-25-the-language-is-kernel.md`.
+[Finite evaluation](../../../docs/DENOTATION.md#5-the-lattice-and-evaluation) ·
+[Repeated scenes](../../../docs/MASTER_PLAN.md#automatic-materialization-in-repeated-scenes) ·
+[Product types](../../../docs/language/2026-12-15-product-types.md) ·
+[Module map](../../../docs/MODULES.md)

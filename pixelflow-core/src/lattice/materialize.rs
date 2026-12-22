@@ -1,7 +1,9 @@
 //! Discover reusable expressions on the final grid and on local sampling grids.
 use crate::{Kernel, Uniform};
 use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::sync::Arc;
 use alloc::{vec, vec::Vec};
+pub use pixelflow_search::egraph::decision::SearchModel;
 
 pub use pixelflow_ir::operations::OperationMatrix;
 use pixelflow_ir::{ExprArena, ExprData, ExprId, KernelKey, KernelRef, Node, OpKind, Variance};
@@ -147,7 +149,7 @@ pub struct Decisions {
     recipes: Vec<(super::manifold::DiscreteParam, Kernel, [u32; 2])>,
     // Only local reconstruction recipes extend the edge of the domain.
     bounded: bool,
-    model: CacheModel,
+    model: Arc<SearchModel>,
     /// Distinct selected planes, in recipe order.
     pub planes: Vec<pixelflow_ir::KernelKey>,
 }
@@ -198,7 +200,7 @@ impl<'a> Plan<'a> {
         varying: &[Uniform],
         sampling: impl Into<Sampling>,
     ) -> Result<(Kernel, Decisions), pixelflow_search::runtime::OptimizationError> {
-        Self::repeated_with_model(field, extent, varying, sampling, CacheModel::default())
+        Self::repeated_with_search(field, extent, varying, sampling, SearchModel::production())
     }
 
     /// Price the same legal local reconstructions with caller-supplied weights.
@@ -213,8 +215,34 @@ impl<'a> Plan<'a> {
         sampling: impl Into<Sampling>,
         model: CacheModel,
     ) -> Result<(Kernel, Decisions), pixelflow_search::runtime::OptimizationError> {
+        Self::repeated_with_search(
+            field,
+            extent,
+            varying,
+            sampling,
+            &SearchModel {
+                calls: model,
+                ..SearchModel::default()
+            },
+        )
+    }
+
+    /// Price expression search, producer work and reuse under the same policy.
+    /// Sampling permission still comes from the caller.
+    ///
+    /// # Errors
+    /// Propagates optimization refusals and derivative lowering errors.
+    pub fn repeated_with_search(
+        field: &Kernel,
+        extent: [u32; 2],
+        varying: &[Uniform],
+        sampling: impl Into<Sampling>,
+        model: &SearchModel,
+    ) -> Result<(Kernel, Decisions), pixelflow_search::runtime::OptimizationError> {
         use super::manifold::DiscreteParam;
-        use pixelflow_search::runtime::tiles::{Bake, repeated_with_model, tabulation_cost};
+        use pixelflow_search::runtime::tiles::{
+            Bake, repeated_with_search, tabulation_cost_with_search,
+        };
         assert!(!extent.contains(&0), "empty drawable");
         if varying.is_empty() || !field.root().names_a_kernel() {
             return Ok((field.clone(), Decisions::default()));
@@ -267,7 +295,7 @@ impl<'a> Plan<'a> {
         let mut planes = BTreeMap::new();
         let mut facts = BTreeMap::new();
         let words = read_as_words(field);
-        let chosen = repeated_with_model(field.term(), extent, model, |callee, a, args| {
+        let chosen = repeated_with_search(field.term(), extent, model, |callee, a, args| {
             let key = callee.key();
             if words.contains(&key) {
                 return None;
@@ -315,28 +343,25 @@ impl<'a> Plan<'a> {
             }
             let [w, h] = extent;
             let area = u128::from(w) * u128::from(h);
-            let (grid, span, frames, demanded) = match sampling {
+            let (grid, span, horizon, guards, demanded) = match sampling {
                 Sampling::Fixed(r) => {
                     assert!(!r.grid.contains(&0), "empty sampling domain");
                     let grid = v.project_coordinates(r.grid, 1);
-                    (grid, grid.map(|n| n as f32), r.frames.get(), area)
+                    (grid, grid.map(|n| n as f32), r.frames, 0, area)
                 }
                 Sampling::Inferred(policy) => {
                     let site = domains.get(&(key, args.map(|p| a.term(p).key())))?;
                     let d = site.domain(v)?;
-                    // Each distinct shared guard halves the expected active frames.
-                    let frames = policy.frames.get() >> d.uniform_guards.min(31);
                     (
                         d.grid,
                         d.span,
-                        frames,
+                        policy.frames,
+                        d.uniform_guards,
                         area.min(u128::from(d.grid[0]) * u128::from(d.grid[1])),
                     )
                 }
             };
-            if frames <= 1 {
-                return None;
-            }
+            let frames = model.plane_horizon(horizon, guards, grid, demanded)?.get();
             let scale = |i: usize| grid[i] as f32 / span[i];
             let scaled = |i: usize, factor: f32| {
                 let c = [Kernel::x(), Kernel::y()][i].clone();
@@ -351,8 +376,8 @@ impl<'a> Plan<'a> {
                 .or_insert_with(|| {
                     let body = producer(local, grid, span);
                     let stores = u128::from(grid[0]) * u128::from(grid[1]);
-                    let work = tabulation_cost(&body, grid);
-                    let cost = model.score(Inputs::plane(work, stores)).materialize;
+                    let work = tabulation_cost_with_search(&body, grid, model);
+                    let cost = model.materialization_cost(Inputs::plane(work, stores));
                     (DiscreteParam::new(grid), body, cost)
                 });
             // Normalize the shared setup charge over the pixels that can
@@ -377,7 +402,7 @@ impl<'a> Plan<'a> {
             retained: chosen.held,
             sampled: chosen.sampled.len(),
             bounded: true,
-            model,
+            model: Arc::new(model.clone()),
             planes: vec![],
             recipes: vec![],
         };
@@ -394,7 +419,7 @@ impl<'a> Plan<'a> {
         Ok((result, decisions))
     }
 
-    /// Static frontier, most expensive first.
+    /// Static frontier, highest expected savings first.
     #[must_use]
     pub fn candidates(&self) -> &[Candidate] {
         self.0.candidates()
@@ -410,6 +435,16 @@ impl<'a> Plan<'a> {
     #[must_use]
     pub fn for_frames(field: &'a Kernel, frames: core::num::NonZeroU32, model: CacheModel) -> Self {
         Self(Frontier::for_frames(field, frames, model))
+    }
+
+    /// Keep expression and cache prices together across guarded variants.
+    #[must_use]
+    pub fn with_search(
+        field: &'a Kernel,
+        frames: core::num::NonZeroU32,
+        model: &SearchModel,
+    ) -> Self {
+        Self(Frontier::with_search(field, frames, model))
     }
 
     /// Measurements used to decide whether to restore unaffected names.
@@ -452,7 +487,7 @@ impl<'a> Plan<'a> {
         Ok(self.temporal_field(extent, params)?.map(|(guard, k)| {
             (
                 guard,
-                Plan::for_frames(&k, self.0.frames(), self.0.model()).pixel_program(extent),
+                Plan::with_search(&k, self.0.frames(), self.0.search()).pixel_program(extent),
             )
         }))
     }
@@ -500,7 +535,7 @@ impl<'a> Plan<'a> {
         varies: impl Fn(&pixelflow_ir::arena::UniformDecl) -> bool,
     ) -> (Kernel, Decisions) {
         let mut decisions = Decisions {
-            model: self.0.model(),
+            model: Arc::clone(self.0.search()),
             ..Decisions::default()
         };
         let residual = self.0.residual(extent, varies, |body, grid| {
@@ -874,6 +909,52 @@ mod tests {
     }
 
     #[test]
+    fn one_model_reaches_temporal_search_guards_and_producer_work() {
+        use core::num::NonZeroU32;
+        use pixelflow_search::egraph::decision::Site;
+        let scale = Uniform::new(-0.);
+        let time = Uniform::new(0.);
+        let xy = Kernel::x().mul(&Kernel::y());
+        let field = expensive(xy.mul(&scale.kernel())).add(&time.kernel());
+        let extent = [19, 7];
+        let observations = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = observations.clone();
+        let mut m = SearchModel::default().observe(move |obs| {
+            assert_eq!(
+                obs.score,
+                obs.inputs
+                    .iter()
+                    .zip(obs.weights)
+                    .map(|(n, w)| n * u128::from(*w))
+                    .sum::<u128>()
+            );
+            log.lock().unwrap().push(obs.site);
+        });
+        let get = |model: &SearchModel| {
+            Plan::with_search(&field, NonZeroU32::new(120).unwrap(), model)
+                .temporal(extent, &[time, scale])
+                .unwrap()
+        };
+        let (guard, _) = get(&m).expect("profitable guarded program");
+        assert!(guard.matches(&[8., -0.]));
+        assert!(!guard.matches(&[8., 0.]));
+        {
+            let seen = observations.lock().unwrap();
+            assert!(seen.iter().any(|s| matches!(s, Site::Temporal(_))));
+            assert!(seen.contains(&Site::Binding(scale.identity())));
+            assert!(seen.contains(&Site::BindingBudget));
+            assert!(seen.iter().any(|s| matches!(s, Site::Cut(_, _))));
+            assert!(seen.contains(&Site::Call("materialize")));
+        }
+        m.temporal.budget.requests = 0;
+        assert!(get(&m).is_none());
+        m.temporal.budget.bindings = 1;
+        assert!(get(&m).is_some());
+        m.costs.set_cost(OpKind::Sin, 0);
+        assert!(get(&m).is_none());
+    }
+
+    #[test]
     fn temporal_keys_follow_dependencies_not_coordinate_syntax() {
         for default in [0., 3.25, -4.] {
             let scale = Uniform::new(default);
@@ -1156,6 +1237,54 @@ mod tests {
         let expanded = Plan::for_frames(&field, NonZeroU32::MIN, linked).pixel_program([19, 3]);
         assert!(!expanded.root().names_a_kernel());
         assert_eq!(named.linked().term().key(), expanded.term().key());
+    }
+
+    #[test]
+    fn repeated_search_reprices_the_physical_producer_and_preserves_the_sampling_contract() {
+        use pixelflow_search::egraph::decision::Site;
+        let shift = Uniform::new(1.);
+        let y = Kernel::y();
+        let art = expensive(Kernel::x().mul(&y));
+        let field = art.at(Kernel::x().add(&shift.kernel()), &y);
+        let grid = [32, 32];
+        let sample = Reconstruction {
+            grid,
+            frames: 120.try_into().unwrap(),
+        };
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let mut model = SearchModel::default().observe(move |obs| {
+            if obs.site == Site::Call("materialize") {
+                let col = |name| obs.columns.iter().position(|&c| c == name).unwrap();
+                if obs.inputs[col("producer")] > 0 {
+                    log.lock()
+                        .unwrap()
+                        .push((obs.inputs[col("stores")], obs.score));
+                }
+            }
+        });
+        let plan = |m: &SearchModel| {
+            Plan::repeated_with_search(&field, grid, &[shift], sample, m)
+                .expect("authorized sampling")
+                .1
+                .planes
+                .len()
+        };
+        assert_eq!(plan(&model), 1);
+        model.calls.materialize.producer = 1_000_000;
+        assert_eq!(plan(&model), 0);
+        {
+            let prices = seen.lock().unwrap();
+            assert_eq!(prices.len(), 2);
+            assert_eq!((prices[0].0, prices[1].0), (1024, 1024));
+            assert!(prices[1].1 > prices[0].1);
+        }
+        // Even a free producer cannot create a moving argument.
+        model.calls.materialize = Default::default();
+        let fixed = art.at(Kernel::x(), y);
+        let (_, decisions) = Plan::repeated_with_search(&fixed, grid, &[shift], sample, &model)
+            .expect("stationary call");
+        assert!(decisions.planes.is_empty());
     }
 
     #[test]
