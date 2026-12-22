@@ -292,14 +292,14 @@ fn the_optimizer_selects_what_it_selected() {
 /// 16 px program went from 4034 nodes / 61,764 bytes to 3953 / 57,664 (−6.6%),
 /// the 2 px one from 3874 / 57,152 to 3953 / 57,664 (+0.9%), and the two now
 /// agree, which past a side of four they already did.
-// Re-recorded for demand-aware extraction across cyclic components.
+// Re-recorded for critical-path tie-breaking in extraction.
 const SELECTED_PROGRAM_DIGESTS: [(usize, u32, u64); 6] = [
-    (2, 1, 0xf3dd_e1a3_b702_3cf4),
-    (2, 2, 0xc270_da52_e948_11e4),
-    (2, 16, 0x1b7d_e842_ce24_4ae0),
-    (40, 1, 0xb512_4ae1_6a95_4133),
-    (40, 2, 0x9ca1_2333_84ce_9993),
-    (40, 16, 0xfbfb_17b4_d5ac_9b13),
+    (2, 1, 0xba5b_7682_93c8_6881),
+    (2, 2, 0x2c40_1d8f_04c5_b080),
+    (2, 16, 0xf068_cbad_7993_5416),
+    (40, 1, 0x4383_ceb2_59da_7522),
+    (40, 2, 0x0e70_9070_2f14_ad58),
+    (40, 16, 0x0e70_9070_2f14_ad58),
 ];
 
 #[test]

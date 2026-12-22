@@ -661,6 +661,7 @@ mod tests {
             1,
             &Priced {
                 cost: usize::MAX,
+                critical_path: 0,
                 own: 0,
                 rank: u128::MAX,
                 var: pixelflow_ir::Variance::CONST,
