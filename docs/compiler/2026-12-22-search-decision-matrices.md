@@ -12,6 +12,11 @@ computes a checked integer dot product. Each small matrix has its own units.
 An index in a rule scan and a cycle estimate for emitted code never compete
 in one global sum.
 
+See the [module map](../MODULES.md#equivalence-and-cost) for the owners,
+the [compiler path audit](../COMPILER_PATHS.md) for other paths to reconcile
+and the [e-graph contract](../../pixelflow-search/src/egraph/intent.md) for
+the boundary between a price and a proof.
+
 ## How to supply and inspect prices
 
 ```rust

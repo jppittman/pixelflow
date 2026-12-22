@@ -12,6 +12,9 @@
 - [EGraph](graph.rs) hash-conses nodes, maintains class members, constant and variance facts, and
   rebuilds congruence after unions. Freezing drops the mutable search indexes and exposes a read-only problem.
 - [Rule identity and order](rules.rs) and [saturation limits](saturate.rs) govern the sweep.
+  [Exploration](decision.rs) sets tier, admission order, rule, class and member priorities.
+  The [scoring function](../decision.rs) pairs each named input with its weight.
+  [Ordered products](quotient/pricing.rs) expose replayable quotes under backend prices.
   Runtime adds [fold rules](fold_rules.rs) to the [base rules](../math/intent.md).
   [Column search](traversal.rs) can additionally derive paired reductions.
 - [Occurrence matching](occurrences.rs) supports [order cells](quotient.rs), [singleton inverse images](fold_rules/fiber.rs)
@@ -25,9 +28,12 @@
   [Provenance](provenance.rs) is optional and independent of the application counter.
 
 ## Contract
-- `Optimizer` runs a `RuleSet` under a `Budget`. [Extraction](extract.rs) settles a tree candidate and
-  a sharing-aware candidate, then reprices both DAGs with the same [cost function](cost.rs) and shape.
-  A strict improvement chooses the shared result. A tie keeps the tree result.
+- `Optimizer` runs a `RuleSet` under a `Budget`. [Extraction](extract.rs) settles a tree candidate.
+  The sharing-aware pass runs by default. Reprice both settled DAGs with the same
+  [cost function](cost.rs) and shape. A tie keeps the tree. Member rank guides a local
+  choice. Only selected physical work propagates to its consumers.
+- Exploration settings partition frozen graphs. Extraction coefficients can reprice the same
+  graph. [Witness replay](witness.rs) records the choices of the production extractor.
 - `Selection` requires a member for each reachable class and rejects missing, cyclic or invalid choices.
   A fold charges bounds once, its body per trip and its combines. The default prior for an unknown
   range is 32 trips. A surviving derivative carries a legalization charge.
@@ -40,16 +46,18 @@
   [saturation stops](../../tests/saturation_stop.rs), [clock ceiling](../../tests/saturation_ceiling_env.rs)
   and [prior regression](../../tests/latency_prior_regression.rs) exercise the public contracts.
   [Extraction tests](extract.rs) check acyclicity and the memory-bounded objective.
+  [Decision tests](decision/tests.rs) change ranking under a fixed application cap and replay scores.
 
 - [Settled DAG pricing](../runtime/tiles/work.rs) checks matrix contraction against extraction at several extents. The
   [cost note](../../../docs/compiler/2026-12-22-expression-cost-is-a-matrix.md) distinguishes spatial support, paid visits and sharing.
 
 ## Behind
 - Both selection passes are heuristic. The shared pass caps reach sets at 256 MiB and reports `TreeOnly`
-  on exhaustion. Neither objective promises a globally minimal DAG or predicts native spills.
+  on exhaustion. A policy skip also reports `TreeOnly` and has no shared-pass statistics.
+  Neither objective promises a globally minimal DAG or predicts native spills.
 
 ## Decided in
-[Optimizer laws](../../../docs/DENOTATION.md#8-the-optimizer-and-the-as-if-contract)
+[Search decisions](../../../docs/compiler/2026-12-22-search-decision-matrices.md)\n· [Optimizer laws](../../../docs/DENOTATION.md#8-the-optimizer-and-the-as-if-contract)
 · [DAG demand](../../../docs/compiler/2026-09-07-demand-is-a-dag-property.md)
 · [Finite folds](../../../docs/MASTER_PLAN.md#inverse-images-of-a-finite-fold)
 · [Extraction measurements](../../../docs/results/2026-09-08-class-cap-sweep.md)

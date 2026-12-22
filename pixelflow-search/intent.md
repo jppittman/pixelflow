@@ -33,8 +33,11 @@
 - [Saturate](src/saturate_pass.rs) implements `Optimize`. The [macro caller](../pixelflow-compiler/src/lib.rs)
   uses template vocabulary without a lattice and can keep a declined term. `runtime::optimize_runtime`
   returns `OptimizationError` for a declined required unit or failed derivative lowering.
-  `optimize_runtime_with_model` threads one decision matrix through nested extractions.
-  The set of admitted expansions contributes to the saturation cache key.
+  `optimize_runtime_with_search` carries [SearchModel](src/egraph/decision.rs) through nested jobs.
+  `optimize_runtime_with_model` overrides only [call and storage prices](src/runtime/tiles/cache_cost.rs).
+  Exploration and the admitted expansions contribute to the saturation cache key.
+  [Temporal](src/runtime/temporal.rs) and [traversal](src/runtime/tiles/traversal.rs) rows price
+  legal schedules. The [scoring function](src/decision.rs) checks every dot product for overflow.
 - `RowSearch` shares ordinary extraction across native tiers within a build. Product folds depend on the
   requested width. [Native rows](../pixelflow-codegen/src/pipeline.rs) and [AOT](../pixelflow-codegen/src/aot.rs)
   supply the traversal constraints.
@@ -56,7 +59,8 @@
   into the emitted expression. This boundary alone does not promise a machine call or a limit on spills.
 
 ## Decided in
-[Decision matrices](../docs/compiler/2026-12-22-expression-cost-is-a-matrix.md) · [Entry points](../docs/COMPILER_PATHS.md) ·
+[Search decisions](../docs/compiler/2026-12-22-search-decision-matrices.md) · [Replayable example](examples/decision_rows.rs) ·
+[Operation counts](../docs/compiler/2026-12-22-expression-cost-is-a-matrix.md) · [Entry points](../docs/COMPILER_PATHS.md) ·
 [As-if contract](../docs/DENOTATION.md#8-the-optimizer-and-the-as-if-contract)
 · [Composition and linking](../docs/language/2026-09-09-composition-is-linking.md)
 · [Inlining during extraction](../docs/MASTER_PLAN.md#inlining-during-extraction)
