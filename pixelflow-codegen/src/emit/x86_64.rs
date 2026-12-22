@@ -23,6 +23,7 @@ use super::{
 use crate::error::CompileError;
 use crate::program::{BinaryOp, CompareOp, ShiftOp, UnaryOp};
 use alloc::vec::Vec;
+use pixelflow_ir::kind::{OpKind, OpSet};
 
 // =============================================================================
 // The pointer class: an address between a general register and memory
@@ -489,6 +490,10 @@ impl<B: X86> IsaBackend for B {
     type Constant = u32;
     type Anchors = ();
     type Lane = B::Held;
+    /// `vpshufb` against a row `vbroadcasti128` hoisted: a lookup. A bit
+    /// count is word arithmetic on both tiers (`vpopcntd` is an optional
+    /// feature, not a tier's).
+    const NATIVE: OpSet = OpSet::EMPTY.with(OpKind::Lookup);
 
     // SysV has no callee-saved vector registers and the collapse ABI passes
     // no vector, so every vector register is the allocator's. The arguments
@@ -764,12 +769,12 @@ pub(super) fn emit<B: X86, C: Class>(
     value
 }
 
-/// `value` splatted: the zero and all-ones idioms, else one pool entry.
+/// The lane `bits` splatted: the zero and all-ones idioms, else one pool entry.
 pub(super) fn constant<B: X86>(
     b: &mut Builder<B>,
-    value: f32,
+    bits: u32,
 ) -> Result<Value<Vector>, CompileError> {
-    Ok(match value.to_bits() {
+    Ok(match bits {
         0 => emit(b, |dst| Inst::Zero { dst }),
         u32::MAX => emit(b, |dst| Inst::Ones { dst }),
         bits => {
@@ -874,8 +879,12 @@ pub(super) fn arithmetic<B: X86>(
         BinaryOp::Max => Alu::Max,
         BinaryOp::BitAnd => Alu::And,
         BinaryOp::BitOr => Alu::Or,
-        // Integer add on lane bit patterns (exp/log exponent arithmetic).
         BinaryOp::IAdd => Alu::IAdd,
+        BinaryOp::ISub => Alu::ISub,
+        BinaryOp::IMul => Alu::IMul,
+        BinaryOp::IMin => Alu::IMin,
+        BinaryOp::IMax => Alu::IMax,
+        BinaryOp::BitXor => Alu::Xor,
     };
     emit(b, |dst| Inst::Alu { op, dst, a, b: c })
 }
@@ -902,6 +911,7 @@ pub(super) fn shift<B: X86>(
     let direction = match op {
         ShiftOp::Shl => Direction::Left,
         ShiftOp::Shr => Direction::Right,
+        ShiftOp::Sar => Direction::SignedRight,
     };
     emit(b, |dst| Inst::Shift {
         direction,
@@ -932,6 +942,31 @@ pub(super) fn broadcast<B: X86>(
 ) -> Value<Vector> {
     let index = emit(b, |dst| Inst::Cvtt { dst, src: index });
     emit(b, |dst| Inst::BroadcastIndexed { dst, base, index })
+}
+
+/// A lookup table's row, the sixteen bytes from word `index` (lane 0,
+/// truncated), in every 128-bit lane.
+pub(super) fn table_row<B: X86>(
+    b: &mut Builder<B>,
+    base: Value<Pointer>,
+    index: Value<Vector>,
+) -> Value<Vector> {
+    let index = emit(b, |dst| Inst::Cvtt { dst, src: index });
+    emit(b, |dst| Inst::BroadcastRow { dst, base, index })
+}
+
+/// Each byte of `x` replaced by that entry of `table`, a [`table_row`].
+pub(super) fn shuffle<B: X86>(
+    b: &mut Builder<B>,
+    table: Value<Vector>,
+    x: Value<Vector>,
+) -> Value<Vector> {
+    emit(b, |dst| Inst::Alu {
+        op: Alu::Shuffle,
+        dst,
+        a: table,
+        b: x,
+    })
 }
 
 /// End the block: `jcc` to `edges.taken` when `flags` meet `cond`, else fall
@@ -1211,6 +1246,17 @@ pub(super) enum Alu {
     Xor,
     /// `vpaddd`: the integer-domain add.
     IAdd,
+    /// `vpsubd`
+    ISub,
+    /// `vpmulld`: the low half of the product.
+    IMul,
+    /// `vpminsd`
+    IMin,
+    /// `vpmaxsd`
+    IMax,
+    /// `vpshufb`: each byte of `b` picks a byte of `a` within its 128-bit
+    /// lane. Every byte of `b` is below sixteen where selection emits it.
+    Shuffle,
 }
 
 /// A one-source instruction: `op dst, src`.
@@ -1253,14 +1299,17 @@ pub(super) enum Rounding {
 pub(super) enum Direction {
     Left,
     Right,
+    /// The sign bit shifted in.
+    SignedRight,
 }
 
 impl Direction {
-    /// `0F 72 /6` is `pslld`, `/2` is `psrld`.
+    /// `0F 72 /6` is `pslld`, `/2` is `psrld`, `/4` is `psrad`.
     const fn digit(self) -> Digit {
         match self {
             Direction::Left => Digit(6),
             Direction::Right => Digit(2),
+            Direction::SignedRight => Digit(4),
         }
     }
 }
@@ -1536,6 +1585,11 @@ impl<S: Scheme> Opcode<S> {
             Alu::Or => Self::m0f(0x56),
             Alu::Xor => Self::m0f(0x57),
             Alu::IAdd => Self::m0f_66(0xFE),
+            Alu::ISub => Self::m0f_66(0xFA),
+            Alu::IMul => Self::m0f38_66(0x40),
+            Alu::IMin => Self::m0f38_66(0x39),
+            Alu::IMax => Self::m0f38_66(0x3D),
+            Alu::Shuffle => Self::m0f38_66(0x00),
         }
     }
 
@@ -1804,6 +1858,13 @@ pub(super) enum Inst<S: Stage, T: X86> {
         base: S::Read<Pointer>,
         index: S::Read<Integer>,
     },
+    /// `vbroadcasti128` (`vbroadcasti32x4` under EVEX) `dst, [base +
+    /// index*4]`: sixteen bytes of a plane into every 128-bit lane.
+    BroadcastRow {
+        dst: S::Write<Vector>,
+        base: S::Read<Pointer>,
+        index: S::Read<Integer>,
+    },
     /// An instruction only tier `T` has.
     Extra(T::Extra<S>),
 }
@@ -1891,6 +1952,11 @@ impl<T: X86> Inst<Selected, T> {
                 base: f.read(*base),
                 index: f.read(*index),
             },
+            Inst::BroadcastRow { dst, base, index } => Inst::BroadcastRow {
+                dst: f.write(dst),
+                base: f.read(*base),
+                index: f.read(*index),
+            },
             Inst::Extra(extra) => Inst::Extra(T::walk_extra(extra, f)),
         }
     }
@@ -1929,6 +1995,9 @@ impl<'m, T: X86> Inst<Bound<'m, T>, T> {
             Inst::Broadcast { dst, src } => Code::<T>::m0f38_66(0x18).rm(dst, &src.base, src.disp),
             Inst::BroadcastIndexed { dst, base, index } => {
                 Code::<T>::m0f38_66(0x18).rm_scaled4(dst, base, index)
+            }
+            Inst::BroadcastRow { dst, base, index } => {
+                Code::<T>::m0f38_66(0x5A).rm_scaled4(dst, base, index)
             }
             Inst::Extra(extra) => T::encode_extra(extra),
         }
@@ -2276,5 +2345,102 @@ mod tests {
         let twice = labels.mint();
         let code = assembled(vec![Item::Bind(twice), Item::Bind(twice)], labels);
         unreachable!("assembled {} bytes around a label bound twice", code.len());
+    }
+
+    /// A register by its number, for a test of the encoding alone.
+    #[derive(Copy, Clone)]
+    struct Numbered(u8);
+
+    impl RegField for Numbered {
+        fn field(self) -> u8 {
+            self.0
+        }
+    }
+
+    /// `op r0, r1, r2` under both prefixes, for each word op, against the
+    /// bytes `llvm-mc --show-encoding` gives for `ymm` and for `zmm`.
+    #[test]
+    fn a_word_op_encodes_as_the_assembler_says() {
+        let [r0, r1, r2] = [0, 1, 2].map(Numbered);
+        for (op, vex, evex) in [
+            (
+                Alu::ISub,
+                &[0xc5, 0xf5, 0xfa, 0xc2][..],
+                &[0x62, 0xf1, 0x75, 0x48, 0xfa, 0xc2][..],
+            ),
+            (
+                Alu::IMul,
+                &[0xc4, 0xe2, 0x75, 0x40, 0xc2],
+                &[0x62, 0xf2, 0x75, 0x48, 0x40, 0xc2],
+            ),
+            (
+                Alu::IMin,
+                &[0xc4, 0xe2, 0x75, 0x39, 0xc2],
+                &[0x62, 0xf2, 0x75, 0x48, 0x39, 0xc2],
+            ),
+            (
+                Alu::IMax,
+                &[0xc4, 0xe2, 0x75, 0x3d, 0xc2],
+                &[0x62, 0xf2, 0x75, 0x48, 0x3d, 0xc2],
+            ),
+            (
+                Alu::Xor,
+                &[0xc5, 0xf4, 0x57, 0xc2],
+                &[0x62, 0xf1, 0x74, 0x48, 0x57, 0xc2],
+            ),
+            (
+                Alu::Shuffle,
+                &[0xc4, 0xe2, 0x75, 0x00, 0xc2],
+                &[0x62, 0xf2, 0x75, 0x48, 0x00, 0xc2],
+            ),
+        ] {
+            assert_eq!(Vex::alu(op).rrr(r0, r1, r2).as_bytes(), vex, "{op:?}");
+            assert_eq!(Evex::alu(op).rrr(r0, r1, r2).as_bytes(), evex, "{op:?}");
+        }
+
+        // `vpmulld ymm11, ymm10, ymm9` and `vpmulld zmm17, zmm25, zmm9`: the
+        // registers whose high bits live in the prefix.
+        assert_eq!(
+            Vex::alu(Alu::IMul)
+                .rrr(Numbered(11), Numbered(10), Numbered(9))
+                .as_bytes(),
+            [0xc4, 0x42, 0x2d, 0x40, 0xd9]
+        );
+        assert_eq!(
+            Evex::alu(Alu::IMul)
+                .rrr(Numbered(17), Numbered(25), Numbered(9))
+                .as_bytes(),
+            [0x62, 0xc2, 0x35, 0x40, 0x40, 0xc9]
+        );
+    }
+
+    /// A lookup table's row: `vbroadcasti128 ymm0, [rax + rcx*4]`, and the
+    /// same opcode under EVEX, `vbroadcasti32x4 zmm0, [rax + rcx*4]`.
+    #[test]
+    fn a_table_row_encodes_as_the_assembler_says() {
+        let (r0, base, index) = (Numbered(0), Numbered(0), Numbered(1));
+        assert_eq!(
+            Vex::m0f38_66(0x5A).rm_scaled4(r0, base, index).as_bytes(),
+            [0xc4, 0xe2, 0x7d, 0x5a, 0x04, 0x88]
+        );
+        assert_eq!(
+            Evex::m0f38_66(0x5A).rm_scaled4(r0, base, index).as_bytes(),
+            [0x62, 0xf2, 0x7d, 0x48, 0x5a, 0x04, 0x88]
+        );
+    }
+
+    /// `vpsrad r0, r1, 6`, the shift that keeps the sign: `/4`.
+    #[test]
+    fn an_arithmetic_right_shift_encodes_as_the_assembler_says() {
+        let digit = Direction::SignedRight.digit();
+        let (r0, r1) = (Numbered(0), Numbered(1));
+        assert_eq!(
+            Vex::m0f_66(0x72).imm(6).rrr(digit, r0, r1).as_bytes(),
+            [0xc5, 0xfd, 0x72, 0xe1, 0x06]
+        );
+        assert_eq!(
+            Evex::m0f_66(0x72).imm(6).rrr(digit, r0, r1).as_bytes(),
+            [0x62, 0xf1, 0x7d, 0x48, 0x72, 0xe1, 0x06]
+        );
     }
 }

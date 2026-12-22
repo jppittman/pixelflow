@@ -13,6 +13,10 @@ Values are names, registers are resources, `encode` makes no choice; a lane is
 - Native selection: what a shared `LaneOp` becomes on a tier, every opcode and encoding
   field, as `Inst<Stage>` enums; the vector width (`RegisterFile::vector_bytes`,
   read out as `jit_vector_bytes()` through `vector_bytes(isa)`).
+- `IsaBackend::NATIVE`: the word ops a tier has instructions for (x86: `Lookup`,
+  as `vbroadcasti128`/`vbroadcasti32x4` and `vpshufb`; NEON: `Lookup` as `ldr q`
+  and `tbl`, `Popcount` as `cnt` and two `uaddlp`), handed to legalization by
+  `machine` so every other one arrives as word arithmetic.
 - Label resolution (`asm.rs`), the constant pool, executable memory (`executable.rs`).
 
 ## Never
@@ -44,7 +48,13 @@ Values are names, registers are resources, `encode` makes no choice; a lane is
   `RegisterFile::new` is `const` and refuses a contradictory declaration.
 - desloppify `registers-come-from-the-allocator`, `phases-in-order`, `simd-is-codegens`.
 - Tests in `pixelflow-codegen/tests/`: `stack_probe.rs`, `context_past_imm12.rs`,
-  `edges_x86_64.rs`, `cross_tier.rs`, run per tier by xtask's `isa-matrix`.
+  `edges_x86_64.rs`, `cross_tier.rs`, `word_domain_jit.rs` (every word op is
+  Rust's integer arithmetic, bit for bit), run per tier by xtask's `isa-matrix`.
+- Encoder bytes against `llvm-mc`: `x86_64.rs`'s
+  `a_word_op_encodes_as_the_assembler_says` and
+  `a_table_row_encodes_as_the_assembler_says` (VEX and EVEX) and `mod.rs`'s
+  `a_word_op_is_its_neon_instruction` and
+  `a_table_op_is_its_neon_instructions`, which check NEON from an x86 host.
 
 ## Behind
 - The lattice's rows, batches and lanes are loops `program/lattice.rs`'s

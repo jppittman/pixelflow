@@ -75,6 +75,7 @@ the emitters and declared beside the probe in `pixelflow-codegen/src/isa/x86_64.
 | | `fma` | `vfmadd231ps` — the one-rounding `MulAdd` |
 | AVX-512 | `avx512f` | the `zmm` file and EVEX arithmetic, `vcmpps` into `k` with `kmovw`/`kortestw`, `vptestmd`, `vpternlogd`, `vrndscaleps`, `vrcp14ps`/`vrsqrt14ps`, the writemasked `vmovups` store, `vgatherdps zmm`, `vpmovzxbd zmm`, EVEX `vcvttss2si`/`vmovq` |
 | | `avx512dq` | `vpmovm2d` (every comparison's `k`→vector widening), the EVEX float logicals `vandps`/`vorps`/`vxorps`, EVEX `vpinsrq` — DQ, not F |
+| | `avx512bw` | `vpshufb zmm`, a lookup's byte shuffle — BW, not F |
 
 **aarch64: NEON**, always; Advanced SIMD is the base architecture.
 

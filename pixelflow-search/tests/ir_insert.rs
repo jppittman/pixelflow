@@ -76,6 +76,12 @@ fn templates_vocabulary_refuses_the_runtime_only_ops() {
         OpKind::Shr,
         OpKind::Bits,
         OpKind::Float,
+        OpKind::BitXor,
+        OpKind::ISub,
+        OpKind::IMul,
+        OpKind::IMin,
+        OpKind::IMax,
+        OpKind::Sar,
     ] {
         assert!(
             !Vocabulary::Templates.admits(kind),

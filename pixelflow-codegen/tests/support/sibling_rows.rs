@@ -17,7 +17,7 @@ include!("deep_frame.rs");
 
 use pixelflow_ir::arena::{BufferDecl, BufferIdentity, UniformDecl, UniformIdentity};
 use pixelflow_ir::fold::{Binder, Bound, Fold, Monoid};
-use pixelflow_ir::Kernel;
+use pixelflow_ir::{Kernel, Lit};
 
 /// Rows the lattice every sibling-fold kernel is compiled over has. Small:
 /// the row fold is not what these kernels are about, but it must exist as a
@@ -258,9 +258,9 @@ pub fn binary_ops() -> (ExprArena, ExprId) {
 
     let (ip, iq) = (to_int(&mut a, p), to_int(&mut a, q));
     let integer_sum = a.push_binary(OpKind::IAdd, ip, iq);
-    let low_bits = a.push_const(f32::from_bits(255));
+    let low_bits = a.push_lit(Lit::Int(255));
     let masked = a.push_binary(OpKind::BitAnd, integer_sum, low_bits);
-    let one_bit = a.push_const(f32::from_bits(1));
+    let one_bit = a.push_lit(Lit::Int(1));
     let set = a.push_binary(OpKind::BitOr, masked, one_bit);
     let bits = a.push_unary(OpKind::IntToFloat, set);
 

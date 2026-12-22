@@ -446,8 +446,7 @@ fn a_negative_zero_shift_count_is_the_count_zero() {
             for x in lanes {
                 let got = eval_point(jit, x, 0.0);
                 let oracle = op
-                    .eval_binary(Lit::Real(x), Lit::Real(-0.0))
-                    .and_then(Lit::real)
+                    .eval_binary(Lit::Int(x.to_bits() as i32), Lit::Real(-0.0))
                     .expect("the oracle covers the shifts");
                 assert_eq!(
                     got.to_bits(),
@@ -456,7 +455,7 @@ fn a_negative_zero_shift_count_is_the_count_zero() {
                 );
                 assert_eq!(
                     got.to_bits(),
-                    oracle.to_bits(),
+                    oracle.bits(),
                     "{route}: {op:?} by -0.0 on {x}: JIT and oracle disagree"
                 );
             }

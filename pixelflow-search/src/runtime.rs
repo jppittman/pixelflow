@@ -179,7 +179,7 @@ pub enum OptimizationError {
 ///   (`Declined::Arity`).
 /// - `Param` — an unbound scalar slot, a leaf with no value
 ///   (`Declined::Param`).
-/// - A `Shl`/`Shr` whose count is not a `Const` holding a
+/// - A `Shl`/`Shr`/`Sar` whose count is not a `Const` holding a
 ///   [`ShiftCount`](pixelflow_ir::ShiftCount) (`Declined::ShiftCount`). The
 ///   count is a parameter of the shift's node, so the graph cannot hold
 ///   anything else; the emitter refuses the term as written.
@@ -1584,7 +1584,7 @@ mod tests {
     #[test]
     fn a_shift_by_no_literal_count_is_declined_and_a_valid_one_optimizes() {
         let shape = pixelflow_ir::LatticeShape::POINT;
-        for op in [OpKind::Shl, OpKind::Shr] {
+        for op in [OpKind::Shl, OpKind::Shr, OpKind::Sar] {
             let shifted_by = |count: &dyn Fn(&mut ExprArena) -> ExprId| {
                 let mut a = ExprArena::new();
                 let x = a.push_var(0);

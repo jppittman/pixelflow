@@ -6,6 +6,7 @@
 - Metal syntax, grid and tile coordinates, resource binding, output stores,
   command submission and GPU execution timing. The shared selector in
   [shader.rs](../shader.rs) emits the sample body for Metal and WGSL.
+- Tables bound as words (`uint`); a real read reinterprets the word it loaded.
 - The native bridge in `device.m` and its Rust lifetime wrappers.
 
 ## Never

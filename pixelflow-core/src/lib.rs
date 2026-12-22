@@ -89,7 +89,7 @@ pub mod raster;
 // ============================================================================
 
 pub use fastmath::FastMathGuard;
-pub use pixelflow_ir::{Bits, Kernel, Monoid, Uniform};
+pub use pixelflow_ir::{Bits, Int, Kernel, Monoid, Uniform};
 
 // Lattice types: the compiled object, what binding it produces, the domain,
 // and the buffer a collapse fills.

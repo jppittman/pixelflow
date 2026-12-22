@@ -65,7 +65,11 @@ The judgment is a table, generated from `op_table!` like `COUNT`, `ALL` and
 | `If` | `Mask × S × S → S`, for each `S` |
 | `TruncToInt` | `Real → Int` (conversion, `cvttps2dq`) |
 | `IntToFloat` | `Int → Real` (conversion, `cvtdq2ps`) |
-| `IAdd Shl Shr` | `Int × Int → Int` |
+| `IAdd ISub IMul IMin IMax BitXor` | `Int × Int → Int`: arithmetic mod 2³², `IMin`/`IMax` in the signed order |
+| `Shl Shr Sar` | `Int × ShiftCount → Int`: the count is a literal in `0..32`; `Sar` shifts the sign in |
+| `Popcount` | `Int → Int`: the number of set bits, `0..=32` |
+| `Lookup` | `Buffer × Real × Int → Int`: byte `k` is byte `x_k & 15` of the 16-byte row the real names, floored and clamped as `Gather`'s y; the buffer is four words wide |
+| `RawLookup` | `Buffer × Real × Int → Int`: the legalized form, the row a clamped word index and every byte of `x` below 16; only a target that keeps it ever sees one |
 | `BitAnd BitOr` | `Mask × Mask → Mask` and `Int × Int → Int` |
 | **`Bits`** (new) | `Real → Int`, the reinterpretation: zero instructions |
 | **`Float`** (new) | `Int → Real`, its inverse: zero instructions |
@@ -194,7 +198,9 @@ explained for T6.
 
 - **T1. `Const(Lit)`, and the e-graph keys constants by typed value.**
   `Lit::{Real, Int, Mask}`; `OpKind::mask` becomes `Lit::Mask`; `ENode::Const`
-  takes a `Lit`. The folder's comparison arms yield `Lit::Mask`. No signature
+  takes a `Lit`. The folder's comparison arms yield `Lit::Mask`. (`Lit::Int`
+  followed later: `Lit::{Real, Mask}` landed first, and `Int` with the word
+  ops, 2026-12.) No signature
   table yet, so nothing is refused; but a mask is no longer a float anywhere,
   and the NaN/mask aliasing is closed. Deletes `OpKind::mask`.
 - **T2. `Bits` and `Float`.** The two reinterpretations as ops that lower to

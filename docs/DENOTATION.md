@@ -162,12 +162,15 @@ Decided in: `archive/plans/2026-09-06-lattice-is-the-index.md`,
 ⟦Reduce{⊕, i ∈ [lo, hi), body}⟧ = ⊕_{i ∈ [lo, hi)} ⟦body⟧[i]
 ```
 
-`⊕` is a monoid (`+`, `×`, `min`, `max`, `∧`, `∨`); each bound is a literal,
+`⊕` is a monoid (`+`, `×`, `min`, `max` on reals, `∧`, `∨` on masks, and `+`
+mod 2³², exclusive or and or on words, all from `0`; the or of words is `∨`
+itself, `ANY`'s bitwise or of lanes, whose identity is the same zero bits); each bound is a literal,
 which the node holds, or a term, a child after the body, fixed before the
 lattice is traversed and reading no coordinate and no lattice binder; the
 equation holds where every bound is a count, an integer in `0..=2²⁴`, and a
 fold over `+`, `×`, `min` or `max` with a bound that is none (a fraction, a
-negative, NaN, an infinity) is NaN, while `∧`, `∨` take literal bounds only;
+negative, NaN, an infinity) is NaN, while a mask or a word fold, with no NaN
+to answer with, takes literal bounds only;
 the monoid, the binder and the literal bounds are the node's identity, so
 hash-consing is on exactly the fold's meaning. `⊕` over a set has no
 accumulator and no order: that absence is what lets the e-graph reassociate
@@ -360,6 +363,13 @@ evaluating a kernel runs arithmetic or reads a table.
   not its own rule; it is `index(collapse(f)) = f`.
 - **No `Dwrt` of a discrete kernel.** Differentiating `D ∘ floor` is
   differentiating a step function; refused by name for now.
+- **A table of words is a discrete kernel `L → Int`**, and a byte table is
+  one whose row is sixteen bytes: `Lookup(T, r, x)` is the word whose byte
+  `k` is `T(r)[x_k & 15]`, the row floored and clamped as any lift is. The
+  table is an operand, captured or bound per call, never compiled in; a
+  backend realizes it as a byte shuffle against a row it loads once where the
+  row is the same in every lane, and as word arithmetic everywhere else.
+  Resampling it is a type error, and the planner never offers it.
 
 Decided in: `language/2026-10-15-kernels-evaluate-kernels.md` §2.
 
@@ -494,7 +504,8 @@ Decided in: `archive/plans/2026-09-02-optimizer-api.md`,
    returns `Mask`, `If` demands one, `BitAnd` is `Mask × Mask` or
    `Int × Int`, `floor`/`TruncToInt` are the only bridges `Real → Int`, and
    rules are sort-preserving. A constant already has its sort (`Lit::Real`,
-   `Lit::Mask`); `OpKind::is_bitwise_domain()` and the folder's non-finite
+   `Lit::Int`, `Lit::Mask`), and the folder refuses an operand of the wrong one;
+   `OpKind::is_bitwise_domain()` and the folder's non-finite
    exemption are the runtime recovery of what the sort on nodes makes
    unbuildable, and the mask that leaks through a `bool` entry's `&Kernel` is
    the open bug the sort closes.

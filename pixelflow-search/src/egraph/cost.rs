@@ -146,6 +146,21 @@ pub fn latency_prior_cycles() -> OpMap<usize> {
         OpKind::Shr => 1,
         OpKind::BitAnd => 1,
         OpKind::BitOr => 1,
+        // Estimates, not measurements: each is one instruction, and the
+        // 32-bit multiply is the one with a multiplier's latency (two passes of
+        // it on most x86 cores). `measure_latency_prior` has not been run for them.
+        OpKind::BitXor => 1,
+        OpKind::ISub => 1,
+        OpKind::IMin => 1,
+        OpKind::IMax => 1,
+        OpKind::Sar => 1,
+        OpKind::IMul => 10,
+        // Estimates too: a hoisted table row and one byte shuffle, and the
+        // bit count, which is a dozen word ops where a target has no
+        // instruction for it (`passes::legalize_back`).
+        OpKind::Popcount => 12,
+        OpKind::Lookup => 12,
+        OpKind::RawLookup => 12,
         // A reinterpretation is the same register: `program/lower.rs` maps
         // the node to its operand and no backend emits anything for it. Zero
         // is its price, not the absence of one — a positive cost would steer
@@ -450,16 +465,7 @@ impl CostModel {
             // length, or the model's pick when a bound is a value; the extractor
             // prices a fold whose bounds it chose as literals through the fold
             // over them (`ENode::literal_twin`).
-            //
-            // An unpriceable monoid keeps the sentinel: extraction must not
-            // choose a fold whose combiner has no operation to emit.
-            ENode::Reduce { header, .. } => {
-                let fold = header.fold();
-                match super::fold_rules::combiner_op(fold.monoid()) {
-                    Some(_) => self.fold_cost(fold, self.trips(*header), 0),
-                    None => usize::MAX / 4,
-                }
-            }
+            ENode::Reduce { header, .. } => self.fold_cost(header.fold(), self.trips(*header), 0),
         }
     }
 
@@ -570,6 +576,11 @@ mod every_op_is_priceable {
             OpKind::IAdd,
             OpKind::TruncToInt,
             OpKind::IntToFloat,
+            OpKind::BitXor,
+            OpKind::ISub,
+            OpKind::IMin,
+            OpKind::IMax,
+            OpKind::Sar,
         ] {
             assert_eq!(cycles[op], 1, "{op:?} is a single instruction");
         }

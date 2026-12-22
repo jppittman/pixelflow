@@ -6,8 +6,8 @@ than of the build. A fact the CPU reports, read once, it fixes which backend
 is instantiated and the one vector width in the workspace.
 
 ## Owns
-- The tier: `Isa` is `Avx2` (AVX2+FMA, the floor), `Avx512` (`avx512f` and
-  `avx512dq`) or `Neon`. `detect` decides on its first call behind a
+- The tier: `Isa` is `Avx2` (AVX2+FMA, the floor), `Avx512` (`avx512f`,
+  `avx512dq` and `avx512bw`) or `Neon`. `detect` decides on its first call behind a
   `OnceLock`; it never changes for the life of the process, so a compile
   cache keyed on shape may assume it.
 - The probe: the CPUID features each tier's encoders need (`AVX2_FLOOR`,

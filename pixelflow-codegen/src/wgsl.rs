@@ -3,7 +3,7 @@ use crate::shader::{Dialect, Sort, sample};
 use pixelflow_ir::{ExprArena, ExprId};
 const HEADER: &str = r#"
 @group(0) @binding(0) var<storage,read> args: array<f32>;
-@group(0) @binding(1) var<storage,read> tables: array<f32>;
+@group(0) @binding(1) var<storage,read> tables: array<u32>;
 
 @vertex fn triangle(@builtin(vertex_index) index:u32)->@builtin(position) vec4f {
     let p=array<vec2f,3>(vec2f(-1,-1),vec2f(3,-1),vec2f(-1,3));
@@ -26,6 +26,7 @@ impl Dialect for Wgsl<'_> {
     const RSQRT: &str = "inverseSqrt";
     const TO_BITS: &str = "bitcast<u32>";
     const TO_REAL: &str = "bitcast<f32>";
+    const TO_SIGNED: &str = "bitcast<i32>";
     fn trunc(value: String) -> String {
         format!("u32(i32({value}))")
     }
@@ -118,7 +119,7 @@ pub(super) fn compute(
         use std::fmt::Write;
         writeln!(
             declarations,
-            "@group(0) @binding({}) var<storage,read> plane{p}: array<f32>;",
+            "@group(0) @binding({}) var<storage,read> plane{p}: array<u32>;",
             p + 3
         )?;
     }
@@ -130,7 +131,7 @@ pub(super) fn compute(
     Ok(format!(
         "@group(0) @binding(0) var<storage,read_write> out: array<{ty}>;\n\
          @group(0) @binding(1) var<storage,read> args: array<f32>;\n\
-         @group(0) @binding(2) var<storage,read> tables: array<f32>;\n\
+         @group(0) @binding(2) var<storage,read> tables: array<u32>;\n\
          {declarations}@compute @workgroup_size({LANES}) fn collapse(@builtin(global_invocation_id) gid: vec3u) {{\n\
          let idx = gid.x + gid.y * {stride}u;\n\
          if (idx >= {total}u) {{ return; }}\n\
@@ -183,6 +184,66 @@ mod tests {
         assert!(wgsl.contains("args[0u]"), "{wgsl}");
     }
 
+    /// A word constant is printed as its bits, never as the float sharing
+    /// them, and a table's word reaches an integer op without passing through
+    /// `f32`, where a NaN payload may be canonicalized.
+    #[test]
+    fn a_word_never_passes_through_a_float() {
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let table = a.declare_buffer(BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 4,
+            height: 2,
+        });
+        let gathered = a.push_gather(table, x, y);
+        let word = a.push_unary(OpKind::Bits, gathered);
+        let one = a.push_lit(pixelflow_ir::Lit::Int(0x3f80_0000));
+        let root = a.push_binary(OpKind::BitAnd, word, one);
+        let wgsl = compute(
+            &a,
+            root,
+            [4, 2],
+            Wgsl {
+                tables: &[(0, 8)],
+                planes: &[],
+            },
+            ComputeKind::WordPixels,
+        )
+        .unwrap();
+        assert!(wgsl.contains("1065353216u"), "{wgsl}");
+        assert!(!wgsl.contains("bitcast<"), "{wgsl}");
+    }
+
+    /// The word ops wrap on `u32`, and the three that read a sign do it on
+    /// `i32` and come back: WGSL's `min`, `max` and `>>` are the signed ones
+    /// there.
+    #[test]
+    fn a_word_op_is_unsigned_unless_it_reads_the_sign() {
+        for (op, spelled) in [
+            (OpKind::BitXor, " ^ v"),
+            (OpKind::ISub, " - v"),
+            (OpKind::IMul, " * v"),
+            (OpKind::IMin, "bitcast<u32>(min(bitcast<i32>(v"),
+            (OpKind::IMax, "bitcast<u32>(max(bitcast<i32>(v"),
+            (OpKind::Sar, "bitcast<u32>(bitcast<i32>(v"),
+        ] {
+            let mut a = ExprArena::new();
+            let x = a.push_var(0);
+            let left = a.push_unary(OpKind::TruncToInt, x);
+            let right = if op == OpKind::Sar {
+                a.push_const(3.0)
+            } else {
+                a.push_lit(pixelflow_ir::Lit::Int(-9))
+            };
+            let root = a.push_binary(op, left, right);
+            let wgsl = pixels(&a, root, &[]).unwrap();
+            let body = wgsl.lines().filter(|line| line.contains(spelled));
+            assert_eq!(body.count(), 1, "{op:?}: {wgsl}");
+        }
+    }
+
     #[test]
     fn compute_word_uses_pixel_centers_tables_and_u32_output() {
         let mut a = ExprArena::new();
@@ -213,6 +274,10 @@ mod tests {
         assert!(wgsl.contains("if (idx >= 15u) { return; }"), "{wgsl}");
         assert!(wgsl.contains("f32(idx % 5u) + 0.5"), "{wgsl}");
         assert!(wgsl.contains("tables[0u + min(u32("), "{wgsl}");
+        assert!(
+            wgsl.contains("var<storage,read> tables: array<u32>;"),
+            "{wgsl}"
+        );
     }
 
     #[test]
@@ -240,7 +305,7 @@ mod tests {
             ComputeKind::RealIndices,
         )
         .unwrap();
-        assert!(source.contains("@binding(3) var<storage,read> plane0"));
+        assert!(source.contains("@binding(3) var<storage,read> plane0: array<u32>;"));
         assert!(source.contains("plane0[min(u32("));
         assert!(source.contains("tables[0u + min(u32("));
         assert!(source.contains("gid.x + gid.y * 2097216u"));

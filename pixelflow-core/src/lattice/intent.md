@@ -22,6 +22,13 @@
   stride, `f32` or (`collapse_int_rows`) `u32` bit for bit.
 - `IndexRange`, the one sub-lattice; `DiscreteManifold`, write-once memory
   (a shared `Arc<[f32]>`) read back as a `Kernel`.
+- `words.rs`: `WordParam`, a `DiscreteParam` whose samples are words, read as
+  `Bits` (`at`, `lookup`) and bound as `u32`s (`capture`, or `WordValues` per
+  call, rewritten in place and bound again without a recompile). A word rides
+  the `f32` buffer as the real sharing its bits; nothing on that path does
+  arithmetic. `materialize.rs` never resamples a table read as words, nor a
+  call whose result reaches one: an interpolated word is a third word.
+  `examples/byte_tables.rs` is the one to copy.
 
 ## Never
 - No coordinate on the index: `Lattice::collapse` and `IndexRange::bake` use
@@ -43,7 +50,8 @@
 ## Contract
 `mod.rs`: `Lattice` (`frame`, `index`, `index2`, `scanline`, `eval_at`, `coord`,
 `collapse`, `bake`, `sample_x`, `export_x`, `compile_x`), `AXES`, `DiscreteManifold`, `BilinearSampler`. `manifold.rs`:
-`Manifold`, `UniformBlock`, `PlaneRegion`, `DiscreteParam`, `DiscreteArgument`, `PlaneCache`. `union.rs`: `IndexRange`;
+`Manifold`, `UniformBlock`, `PlaneRegion`, `DiscreteParam`, `DiscreteArgument`, `PlaneCache`. `words.rs`:
+`WordParam`, `WordValues`. `union.rs`: `IndexRange`;
 `cell_grid.rs`: `CellGrid*`.
 
 ## Enforced by
@@ -51,7 +59,8 @@
   has `pub(crate)` fields and no `&mut self` method.
 - `index_of_collapse_is_the_kernel_everywhere` (`tests.rs`) fails if a coordinate
   returns to the index; `a_band_of_a_new_shape_compiles_once_and_is_reused`
-  (`manifold.rs`); `tests/bind_allocates_nothing.rs`; desloppify `simd-is-codegens`.
+  (`manifold.rs`); `tests/bind_allocates_nothing.rs`; `tests/words.rs` (every
+  word op against scalar Rust); desloppify `simd-is-codegens`.
 
 ## Behind
 - `DiscreteManifold::kernel` and `BilinearSampler::kernel` are read at an `R²`

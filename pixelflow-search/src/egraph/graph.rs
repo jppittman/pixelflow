@@ -516,12 +516,13 @@ impl EGraph {
         // vanishingly rare and this valve becomes a pure detector.)
         //
         // Two literals are the same constant when `Lit` says so — a real by
-        // its bits, so a NaN payload is unionable with itself, a mask by its
-        // truth — and also when two reals are `==`: that admits ±0.0, and
+        // its bits, so a NaN payload is unionable with itself, a word by its
+        // value, a mask by its truth — and also when two reals are `==`: that admits ±0.0, and
         // signed zero selection is already platform-unspecified, so an
         // optimizer choosing a sign is within contract, same license as
-        // commuting Min/Max over NaN. A mask and a real are never the same
-        // constant, whatever lane they share.
+        // commuting Min/Max over NaN. It is not granted to words: `0` and
+        // `0x8000_0000` are the bits of ±0.0 and are two integers. Literals of
+        // two sorts are never the same constant, whatever lane they share.
         // Read the class-level fact, NOT the members: `rebuild` detaches a
         // class's members before performing congruence unions, so a
         // member-scanning guard is blind exactly when congruence closure runs.

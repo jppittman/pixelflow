@@ -1101,9 +1101,7 @@ impl Selection {
             let form = twin.as_ref().unwrap_or(node);
             let own = weighted_own(costs, form, evals(node_variance));
             // Saturating throughout: a tree cost is exponential in the sharing
-            // it refuses to price, so it reaches the ceiling on real inputs,
-            // and a fold whose monoid has no combiner is priced
-            // `usize::MAX / 4` (`CostModel::node_op_cost`).
+            // it refuses to price, so it reaches the ceiling on real inputs.
             let demand = problem.graph().demand(self.picks[position].node);
             let below = below(
                 costs,
@@ -2316,10 +2314,8 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder> Settling for TreePricer<'_,
             | ENode::Uniform(_)
             | ENode::Param(_)
             | ENode::Ref { .. } => own,
-            // Saturating: a child's own cost can already sit at a prohibitive
-            // sentinel (the `usize::MAX / 4` `CostModel::node_op_cost` gives
-            // a fold whose monoid has no combiner), so a node with several
-            // such children overflows a plain `usize` sum.
+            // Saturating: a child's own cost can already sit at the ceiling, so
+            // a node with several such children overflows a plain `usize` sum.
             ENode::Collect { .. }
             | ENode::Partition { .. }
             | ENode::Op { .. }

@@ -395,8 +395,8 @@ All errors must be explicitly handled. No silent failures.
 ### SIMD Backend Selection
 
 Decided once per process, at the first compile, by `pixelflow_codegen::isa::detect()`
-(`pixelflow-codegen/src/isa/`): on x86-64 the widest of AVX-512 (needs `avx512f`
-and `avx512dq`) and AVX2 (needs `avx2` and `fma` — the floor; a host below it is
+(`pixelflow-codegen/src/isa/`): on x86-64 the widest of AVX-512 (needs `avx512f`,
+`avx512dq` and `avx512bw`) and AVX2 (needs `avx2` and `fma` — the floor; a host below it is
 refused with the missing feature named), on aarch64 NEON. There is no SSE2 tier
 and no scalar fallback. `PIXELFLOW_ISA=avx2|avx512|neon` picks a narrower tier
 the host can also run (diagnosis, and how `xtask isa-matrix` runs both x86
