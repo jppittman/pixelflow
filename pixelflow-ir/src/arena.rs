@@ -303,6 +303,9 @@ pub struct Parameter {
     pub of: &'static str,
     /// Its name there; a record's field is `param.field`.
     pub name: &'static str,
+    /// The least and the greatest value it takes, when its type has a range;
+    /// any finite number otherwise.
+    pub range: Option<[f32; 2]>,
 }
 
 impl core::fmt::Display for Parameter {
@@ -348,6 +351,12 @@ impl Ord for UniformIdentity {
 }
 
 impl UniformIdentity {
+    /// The least and the greatest value it takes, when it has a range.
+    #[must_use]
+    pub fn range(self) -> Option<[f32; 2]> {
+        self.parameter?.range
+    }
+
     /// A fresh instance of `parameter`.
     ///
     /// # Panics
@@ -767,8 +776,12 @@ impl ExprArena {
     ///
     /// # Panics
     ///
-    /// Panics if `decl`'s identity is already declared with another default.
+    /// Panics if `decl`'s identity is already declared with another default, or
+    /// if its default is not finite.
     pub fn declare_uniform(&mut self, decl: UniformDecl) -> UniformId {
+        if let Some(Err(refused)) = decl.default.map(|value| decl.id.admit(value)) {
+            panic!("{refused}");
+        }
         self.env.slot_for_uniform(decl)
     }
 
@@ -3021,7 +3034,7 @@ mod composition_tests {
     #[test]
     fn splicing_with_placed_uniforms_applies_the_fragment() {
         let mut template = ExprArena::new();
-        let [u, s] = [0, 1].map(|_| template.declare_uniform(uniform_decl(f32::NAN)));
+        let [u, s] = [0, 1].map(|_| template.declare_uniform(uniform_decl(0.0)));
         let (u, s) = (template.push_uniform(u), template.push_uniform(s));
         let x = template.push_var(0);
         let us = template.push_binary(OpKind::Mul, u, s);

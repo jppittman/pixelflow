@@ -4,6 +4,11 @@ use super::{Pixel, scene::Scene};
 /// Rebind a compiled scene without changing its lattice.
 pub trait SceneProgram<const N: usize> {
     /// Capture the input values for one queued frame.
+    ///
+    /// # Panics
+    ///
+    /// Panics on a value its input does not take, NaN and the infinities
+    /// among them.
     fn bind(&mut self, values: [f32; N]) -> Scene;
 }
 use crate::{

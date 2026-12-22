@@ -78,11 +78,20 @@ pub struct Uniform {
 
 impl Uniform {
     /// A new argument, holding `default` until a block binds it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `default` is NaN or infinite.
     #[must_use]
+    #[track_caller]
     pub fn new(default: f32) -> Self {
+        let id = UniformIdentity::mint();
+        let default = id
+            .admit(default)
+            .unwrap_or_else(|refused| panic!("{refused}"));
         Self {
             decl: UniformDecl {
-                id: UniformIdentity::mint(),
+                id,
                 default: Some(default),
             },
         }

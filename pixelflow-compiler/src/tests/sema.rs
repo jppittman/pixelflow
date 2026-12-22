@@ -927,7 +927,7 @@ fn an_args_record_name_taken_twice_is_refused() {
         pub fn circle(r: f32) -> f32 { X - r }
     });
     assert!(
-        err.contains("`circle`'s `Args` record, `CircleArgs`, is also the record"),
+        err.contains("`circle`'s `Args` record, `CircleArgs`, is also the struct"),
         "got: {err}"
     );
     let err = refusal(quote! {
@@ -1416,6 +1416,136 @@ fn with_threads_kernel_linearity_and_recursion_checks() {
         assert!(
             message.contains(expected),
             "expected `{expected}`, got: {message}"
+        );
+    }
+}
+
+/// A block with two number types and `body` as its entry.
+fn with_numbers(body: TokenStream) -> TokenStream {
+    quote! {
+        struct Pulse(f32 in 1.0..=2.0);
+        struct Height(f32);
+        fn beat(pulse: Pulse) -> f32 { pulse * 2.0 }
+        #body
+    }
+}
+
+/// A number type is made from an `f32` only where the program says so, and
+/// two of them are never the same.
+#[test]
+fn a_number_type_is_not_another() {
+    let cases = [
+        (
+            quote! { pub fn f(h: Height) -> f32 { beat(h) } },
+            "expected `Pulse`, found `Height`",
+        ),
+        (
+            quote! { pub fn f(level: f32) -> f32 { beat(level) } },
+            "`Pulse::clamp(…)` holds an `f32` to its range",
+        ),
+        (
+            quote! { pub fn f(p: Pulse) -> f32 { beat(p + 0.5) } },
+            "expected `Pulse`, found `f32`",
+        ),
+        (
+            quote! { pub fn f(level: f32) -> f32 { let h: Height = level; h } },
+            "`Height(…)` makes one from an `f32`",
+        ),
+        (
+            quote! { pub fn f(level: f32) -> Pulse { level } },
+            "expected `Pulse`, found `f32`\n",
+        ),
+        (
+            quote! { pub fn f() -> f32 { beat(2.5) } },
+            "2.5 is not a `Pulse`, which is in 1..=2",
+        ),
+        (
+            quote! { const LOW: f32 = 0.5; pub fn f() -> f32 { beat(-LOW) } },
+            "-0.5 is not a `Pulse`",
+        ),
+        (
+            quote! { const BIG: f32 = 1.0 / 0.0; pub fn f() -> f32 { Height(BIG) } },
+            "inf is not a `Height`, which is a finite number",
+        ),
+        (
+            quote! { const NOT: f32 = 0.0 / 0.0; pub fn f() -> f32 { Pulse::clamp(NOT) } },
+            "nothing is nearest to it",
+        ),
+        (
+            quote! { pub fn f(p: Pulse, l: f32) -> f32 { let v = if X < 0.0 { p } else { l }; v } },
+            "both arms of an `if` have the same type",
+        ),
+        (
+            quote! { pub fn f(p: Pulse) -> f32 { let v = if X < 0.0 { p } else { 0.0 }; v } },
+            "both arms of an `if` have the same type",
+        ),
+        (
+            quote! { struct usize(f32); pub fn f(n: usize) -> f32 { n } },
+            "`usize` is a type of the language",
+        ),
+        (
+            quote! { struct r#usize(f32); pub fn f(n: usize) -> f32 { X } },
+            "is a type of the language",
+        ),
+        (
+            quote! { pub fn f(level: f32) -> f32 { Pulse(level) } },
+            "`Pulse(…)` does not check the value",
+        ),
+        (
+            quote! { pub fn f(level: f32) -> f32 { Height::clamp(level) } },
+            "`Height` has no range to clamp to",
+        ),
+        (
+            quote! { pub fn f(level: f32) -> f32 { Depth::clamp(level) } },
+            "`Depth` is not a number type",
+        ),
+        (
+            quote! { pub fn f(p: Pulse) -> f32 { if p { 1.0 } else { 0.0 } } },
+            "expected `bool`, found `Pulse`",
+        ),
+        (
+            quote! { pub fn F(p: Pulse) -> u32 { 7 } },
+            "`F` takes a kernel for each input",
+        ),
+        (
+            quote! { pub fn f(p: Pulse) -> Rgba { 1.0 } },
+            "`f` takes a kernel for each input",
+        ),
+        (
+            quote! { struct Pulse { x: f32 } pub fn f() -> f32 { X } },
+            "`Pulse` is defined twice",
+        ),
+    ];
+    for (body, expected) in cases {
+        let text = refusal(with_numbers(body));
+        assert!(
+            text.contains(expected),
+            "expected `{expected}`, got: {text}"
+        );
+    }
+    // Reading one as a number, and choosing between two of a kind, are free.
+    accepted(with_numbers(quote! {
+        pub fn f(p: Pulse, q: Pulse, h: Height) -> f32 {
+            let r: f32 = p;
+            let either: f32 = if X < h { p } else { h };
+            let chosen = 2.0 * (X < h).select(p, r) + if Y < h { p } else { 0.0 };
+            beat(if X < h { p } else { q }) + r.max(h) + beat({ p }) + either + chosen
+        }
+    }));
+}
+
+/// A range is known at expansion, finite, and not empty.
+#[test]
+fn a_range_that_holds_nothing_is_refused() {
+    for (range, expected) in [
+        (quote!(2.0..=1.0), "range is empty: 2 is above 1"),
+        (quote!(0.0..=1.0 / 0.0), "is not finite"),
+        (quote!(0.0..=missing), "cannot find a `const`"),
+    ] {
+        let text = refusal(quote! { struct Pulse(f32 in #range); pub fn f() -> f32 { X } });
+        assert!(
+            text.contains(expected),
+            "expected `{expected}`, got: {text}"
         );
     }
 }

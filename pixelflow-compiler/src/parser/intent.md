@@ -9,7 +9,8 @@ nothing the language means.
 - The grammar (`mod.rs`): which of Rust's syntax is the kernel language, and
   the one list of what is refused here against what is parsed and refused by
   `sema`.
-- The two forms (`items.rs`): a `syn::File` of records, consts and `fn`s, or
+- The two forms (`items.rs`): a list of number types, records, consts and
+  `fn`s, or
   `|params| expr`, each item converted in declaration order.
 - A body's expressions (`expr.rs`): the one dispatcher every nesting level
   recurses through, each form's arm, a method resolved once with its arity

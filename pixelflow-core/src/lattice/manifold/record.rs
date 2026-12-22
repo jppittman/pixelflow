@@ -186,12 +186,12 @@ impl<R: Record> RecordManifold<R> {
             Arc::ptr_eq(&self.block.link, &block.link),
             "record block belongs to a different program"
         );
-        let values = block
-            .values()
-            .unwrap_or_else(|open| panic!("RecordManifold::with_uniforms: {open}"));
         let planes = self.planes.map(|_, plane| {
+            let values = plane.program.uniforms.filled(&block.values, &plane.offsets);
+            let values =
+                values.unwrap_or_else(|open| panic!("RecordManifold::with_uniforms: {open}"));
             let local = UniformBlock {
-                values: Arc::new(plane.offsets.iter().map(|&i| values[i]).collect()),
+                values: Arc::new(values),
                 link: Arc::clone(&plane.program.link),
             };
             Plane {

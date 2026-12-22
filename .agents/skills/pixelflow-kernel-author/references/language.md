@@ -28,7 +28,8 @@ kernel! {
 
 | Item | Visibility | Meaning | Host Emission |
 |---|---|---|---|
-| `struct R { field: f32, ... }` | `pub` or private | Flat record of `f32` fields (keeps attributes except `repr`/`cfg`) | `#[repr(C)] struct R` (+ uppercase field selectors `R::FIELD` if returned by a `pub fn`) |
+| `struct P(f32 in lo..=hi);`, `struct H(f32);` | `pub` or private | Number type: a distinct `f32`, with or without a range (keeps doc comments only; no derives) | A struct that is always in range: `P::of`, `P::try_from`, `P::clamp`, `.get()` |
+| `struct R { field: f32, ... }` | `pub` or private | Flat record of `f32` or number-type fields (keeps attributes except `repr`/`cfg`) | `#[repr(C)] struct R` (+ uppercase field selectors `R::FIELD` if returned by a `pub fn`) |
 | `const C: f32 = cexpr;` | `pub` or private | Compile-time constant (`+ - * /`, unary `-`, `usize_const as f32`) | `pub const C: f32` if `pub` |
 | `const N: usize = iexpr;` | `pub` or private | Compile-time count (`+ - * /`, checked integer ops) | `pub const N: usize` if `pub` |
 | `fn helper(...) -> T` | private | Helper function, inlined (β-reduced) at each call; **cannot read `X`/`Y`** | None (internal to block) |
@@ -66,7 +67,8 @@ let unit = disc(1.0);                                      // -> Kernel
 | `bool` | Lane mask (all-ones / all-zeros; **not** a number) | Helper params, locals, helper returns, `if`/`.select` conditions |
 | `u32` | 32-bit lane word (exact 32-bit literals, shifts, bitwise ops) | Word entry (`pub fn Pack(...) -> u32`) helpers/bodies |
 | `usize` | Count: fold index, `usize` const, or entry count param (`pub fn f(n: usize)`) | Range bounds, `i as f32` cast only (no `usize` arithmetic on variables) |
-| `Record` | Block-declared `struct` of `f32` fields | Entry/helper params, locals, returns (`RecordKernel<R>`), `.at`, `if`/`.select`, `.field` |
+| Number type | Block-declared `struct P(f32 in lo..=hi);`. Reads as `f32`; made from one by `P::clamp(e)`, or `H(e)` when it has no range. Literals and `f32` consts are checked at expansion | Params, locals, records, returns |
+| `Record` | Block-declared `struct` of `f32` or number-type fields | Entry/helper params, locals, returns (`RecordKernel<R>`), `.at`, `if`/`.select`, `.field` |
 | `impl Fn(f32, f32) -> f32` | Higher-order kernel parameter passed by host (`impl Into<Kernel>`) | Entry/helper params; applied as `k(u, v)` or forwarded to a helper |
 | `LibraryField` | Imported PascalCase Rust type (`Rgba`, `Surface`, etc.) | Entry/helper params, locals, returns; literals lift via `From<u32>`/`From<f32>`; requires `.select` and `.at` |
 
@@ -175,6 +177,25 @@ Rules:
 
 ## Records, Word Entries & Library Fields
 
+### Number Types (`struct P(f32 in lo..=hi);`)
+```rust
+kernel! {
+    pub struct Pulse(f32 in 1.0..=2.0);
+    pub struct Height(f32);
+
+    pub fn body(pulse: Pulse, height: Height) -> f32 {
+        let calmer = Pulse::clamp(pulse * 0.5); // arithmetic gives an f32
+        X * calmer + height
+    }
+}
+let kernel = body(Pulse::of(1.5), Height::of(0.0));
+```
+- Give one to every host argument with a meaning or a range: two of them
+  cannot be swapped, and an out-of-range value is refused where it is made.
+- Use `Pulse::try_from(v)` for a value found at run time and `Pulse::clamp(v)`
+  only where the nearest is what you want.
+- Both ends are written and inside. A type belongs to its `kernel!` block.
+
 ### Flat Real Records (`struct`)
 ```rust
 kernel! {
@@ -253,7 +274,8 @@ kernel! {
   those values, and generates `struct <UpperCamelCaseEntry>Args` with
   `write_into(&mut block) -> Result<(), WrongArguments>`. A block of any
   other entry's program is refused: by the count, or by the parameter that
-  is not its own.
+  is not its own. So is a NaN or an infinity, by name; the call itself
+  panics on one.
 - Entries taking `impl Fn(...)` parameters do **not** generate an `Args` struct
   (their uniform list concatenates the entry's own uniforms followed by each
   kernel argument's uniforms in parameter order).

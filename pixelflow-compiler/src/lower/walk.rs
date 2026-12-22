@@ -124,8 +124,8 @@ pub(crate) fn lower_entry<S: Site>(
     analyzed: &AnalyzedKernel,
     site: &mut S,
 ) -> syn::Result<Value<S::Term>> {
-    lower_with(entry, analyzed, site, |site, name| {
-        site.uniform(Scalar::Param(name.clone()))
+    lower_with(entry, analyzed, site, |site, name, range| {
+        site.uniform(Scalar::Param(name.clone(), range))
     })
 }
 
@@ -134,7 +134,7 @@ pub(crate) fn lower_with<S: Site>(
     entry: Callable<'_>,
     analyzed: &AnalyzedKernel,
     site: &mut S,
-    scalar: impl Fn(&mut S, &Ident) -> S::Term,
+    scalar: impl Fn(&mut S, &Ident, Option<[f32; 2]>) -> S::Term,
 ) -> syn::Result<Value<S::Term>> {
     let functions = analyzed
         .def
@@ -145,7 +145,9 @@ pub(crate) fn lower_with<S: Site>(
     let mut locals = Scopes::default();
     for parameter in analyzed.parameters(entry.params) {
         let (name, binding) = match parameter {
-            Parameter::Scalar(name) => (name, Binding::Value(Value::Term(scalar(site, name)))),
+            Parameter::Scalar(name, range) => {
+                (name, Binding::Value(Value::Term(scalar(site, name, range))))
+            }
             Parameter::Count(name) => (
                 name,
                 Binding::Count(site.uniform(Scalar::Count(name.clone()))),
@@ -153,7 +155,10 @@ pub(crate) fn lower_with<S: Site>(
             Parameter::Record { name, id, fields } => {
                 let uniforms = fields
                     .iter()
-                    .map(|field| site.uniform(Scalar::Field(name.clone(), field.name.clone())))
+                    .map(|field| {
+                        let range = analyzed.range(&field.ty);
+                        site.uniform(Scalar::Field(name.clone(), field.name.clone(), range))
+                    })
                     .collect();
                 (name, Binding::Value(Value::Record(id, uniforms)))
             }
@@ -303,6 +308,10 @@ impl<S: Site> Lowering<'_, S> {
                     let kernel = kernel.clone();
                     return self.apply(kernel, &call.args).map(Value::Term);
                 }
+                // A number type's name is not on the value it names.
+                if self.program.analyzed.def.number_id(&call.func).is_some() {
+                    return self.lower(&call.args[0]).map(Value::Term);
+                }
                 let callee = self.program.functions.get(&func).copied().expect(
                     "`sema` refuses a call to anything but a kernel, a block function or a projection",
                 );
@@ -319,6 +328,13 @@ impl<S: Site> Lowering<'_, S> {
             Expr::Fold(fold) => self.lower_fold(fold).map(Value::Term),
 
             Expr::Cast(cast) => self.lower_cast(cast).map(Value::Term),
+
+            Expr::Clamp(clamp) => {
+                let x = self.lower(&clamp.operand)?;
+                let bounds = self.program.analyzed.ranges[&Name::of(&clamp.number)];
+                let bounds = bounds.map(|bound| self.site.constant(bound));
+                Ok(Value::Term(self.site.clamp(x, bounds)))
+            }
 
             Expr::Record(record) => self.lower_record(record),
 

@@ -43,6 +43,9 @@ pub(crate) enum Expr {
     /// A conversion: `i as f32`.
     Cast(CastExpr),
 
+    /// An `f32` held to a number type's range: `Pulse::clamp(e)`.
+    Clamp(ClampExpr),
+
     /// A record constructed from expressions in source order.
     Record(RecordExpr),
 
@@ -74,6 +77,7 @@ impl Expr {
             Expr::If(e) => e.span,
             Expr::Fold(e) => e.span,
             Expr::Cast(e) => e.span,
+            Expr::Clamp(e) => e.number.span(),
             Expr::Record(e) => e.name.span(),
             Expr::Field(e) => e.member.span(),
             Expr::Block(e) => e.span,
@@ -91,6 +95,14 @@ impl Expr {
             _ => None,
         }
     }
+}
+
+/// `Pulse::clamp(e)`: an `f32` held to a number type's range.
+#[derive(Debug, Clone)]
+pub(crate) struct ClampExpr {
+    /// The number type whose range it is.
+    pub(crate) number: Ident,
+    pub(crate) operand: Box<Expr>,
 }
 
 /// A flat record literal. Semantic analysis checks each initializer.

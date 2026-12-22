@@ -1,7 +1,7 @@
 //! Counts and `const`s: a `usize` expression checked as rustc's const
 //! evaluator checks it, a fold's bounds, and every `const`'s value.
 
-use crate::ast::{BinaryOp, ConstItem, Expr, Name, RangeExpr, UnaryOp};
+use crate::ast::{BinaryOp, ConstItem, Expr, Name, NumberItem, RangeExpr, UnaryOp};
 use pixelflow_ir::arena::{COLLAPSE_BINDERS, KERNEL_BINDER_CAPACITY};
 use pixelflow_ir::{Binder, Fold, KnownRange};
 use proc_macro2::{Span, TokenStream};
@@ -286,10 +286,14 @@ impl UsizeScope for RangeScope<'_> {
 /// nothing here rounds again. A `usize` const is evaluated in 64-bit
 /// integers, each operation checked ([`UsizeScope`]). A const may name
 /// another declared anywhere in the block; a cycle is refused.
+///
+/// And every number type's range, whose ends are evaluated as an `f32`
+/// const's initializer is.
 pub(super) fn evaluate_consts(
     consts: &[ConstItem],
+    numbers: &[NumberItem],
     types: &HashMap<Name, Ty>,
-) -> syn::Result<HashMap<Name, ConstValue>> {
+) -> syn::Result<(HashMap<Name, ConstValue>, Ranges)> {
     let mut evaluator = ConstEvaluator {
         items: consts.iter().map(|c| (Name::of(&c.name), c)).collect(),
         types,
@@ -299,8 +303,17 @@ pub(super) fn evaluate_consts(
     for c in consts {
         evaluator.value_of(&c.name)?;
     }
-    Ok(evaluator.values)
+    let mut ranges = Ranges::with_capacity(numbers.len());
+    for number in numbers {
+        if let Some(written) = &number.range {
+            ranges.insert(Name::of(&number.name), evaluator.range(number, written)?);
+        }
+    }
+    Ok((evaluator.values, ranges))
 }
+
+/// The least and the greatest of each number type that has a range.
+pub(crate) type Ranges = HashMap<Name, [f32; 2]>;
 
 struct ConstEvaluator<'a> {
     items: HashMap<Name, &'a ConstItem>,
@@ -333,6 +346,32 @@ impl UsizeScope for ConstEvaluator<'_> {
 }
 
 impl ConstEvaluator<'_> {
+    /// A number type's range: finite, and holding at least one number.
+    fn range(&mut self, number: &NumberItem, [lo, hi]: &[Expr; 2]) -> syn::Result<[f32; 2]> {
+        let ends = [self.eval_f32(lo)?, self.eval_f32(hi)?];
+        for (end, written) in ends.into_iter().zip([lo, hi]) {
+            if !end.is_finite() {
+                return Err(syn::Error::new(
+                    written.span(),
+                    format!(
+                        "`{}`'s range ends at {end}, which is not finite",
+                        number.name
+                    ),
+                ));
+            }
+        }
+        if ends[0] > ends[1] {
+            return Err(syn::Error::new(
+                lo.span(),
+                format!(
+                    "`{}`'s range is empty: {} is above {}",
+                    number.name, ends[0], ends[1]
+                ),
+            ));
+        }
+        Ok(ends)
+    }
+
     /// `f32` arithmetic at expansion: what an `f32` const's initializer is
     /// built from — literals, `f32` consts, a `usize` const `as f32`,
     /// `+ - * /`, unary `-` and parentheses — each operation in `f32`, as
@@ -427,7 +466,10 @@ impl ConstEvaluator<'_> {
         let value = match self.types.get(&key) {
             Some(Ty::Usize) => ConstValue::Usize(self.known_usize(&item.init)?),
             Some(Ty::F32) => ConstValue::F32(self.eval_f32(&item.init)?),
-            Some(Ty::Field(_) | Ty::U32 | Ty::Bool | Ty::Record(_) | Ty::Kernel) | None => {
+            Some(
+                Ty::Field(_) | Ty::U32 | Ty::Bool | Ty::Record(_) | Ty::Number(_) | Ty::Kernel,
+            )
+            | None => {
                 return Err(syn::Error::new_spanned(
                     &item.ty,
                     "a `const` in a `kernel!` block is an `f32` or a `usize`",

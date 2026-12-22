@@ -28,6 +28,7 @@ use std::time::Duration;
 use pixelflow_codegen::emit::{self, EmitTraffic, Trips};
 use pixelflow_codegen::isa::{self, Isa};
 use pixelflow_codegen::jit_cache;
+use pixelflow_ir::arena::UniformDecl;
 use pixelflow_ir::fold::{Binder, Bound, Fold, Monoid};
 use pixelflow_ir::{ExprArena, ExprId, Kernel, LatticeShape, OpKind, Uniform};
 use pixelflow_search::egraph::DEFAULT_UNKNOWN_TRIPS;
@@ -63,9 +64,32 @@ const OUTSIDE: [f32; 7] = [
     1e30,
 ];
 
+/// What a uniform's default stands for where it is not finite. The front door
+/// refuses these; the guard under test is what stands behind it, so the block
+/// [`held`] builds hands them to the compiled code.
+const STAND_INS: [(f32, f32); 3] = [
+    (-1e31, f32::NAN),
+    (-2e31, f32::INFINITY),
+    (-3e31, f32::NEG_INFINITY),
+];
+
+/// A uniform the compiled code is to read as `v`.
+fn holding(v: f32) -> Uniform {
+    let same = |other: f32| other == v || (other.is_nan() && v.is_nan());
+    let stand_in = STAND_INS.iter().find(|(_, meant)| same(*meant));
+    Uniform::new(stand_in.map_or(v, |(finite, _)| *finite))
+}
+
+/// The value a declaration made by [`holding`] is to be read as.
+fn held(decl: &UniformDecl) -> f32 {
+    let value = decl.default.expect("a value");
+    let stand_in = STAND_INS.iter().find(|(finite, _)| *finite == value);
+    stand_in.map_or(value, |(_, meant)| *meant)
+}
+
 /// A per-call count: a uniform holding `v`.
 fn count(v: f32) -> Kernel {
-    Uniform::new(v).kernel()
+    holding(v).kernel()
 }
 
 /// `0` as a bound.
@@ -130,11 +154,7 @@ fn call(code: &emit::CompiledKernel, block: &[f32], shape: LatticeShape) -> Vec<
 fn run_raw(kernel: &Kernel, shape: LatticeShape) -> (Vec<f32>, EmitTraffic) {
     let mut arena = ExprArena::new();
     let root = arena.splice_term(kernel.term());
-    let block: Vec<f32> = arena
-        .uniforms()
-        .iter()
-        .map(|d| d.default.expect("a value"))
-        .collect();
+    let block: Vec<f32> = arena.uniforms().iter().map(held).collect();
     run_arena(&arena, root, shape, &block)
 }
 
@@ -142,11 +162,7 @@ fn run_raw(kernel: &Kernel, shape: LatticeShape) -> (Vec<f32>, EmitTraffic) {
 /// at their defaults in the link's order.
 fn run_linked(kernel: &Kernel, shape: LatticeShape) -> Vec<f32> {
     let linked = jit_cache::compile(kernel, shape).expect("the kernel compiles");
-    let block: Vec<f32> = linked
-        .uniforms
-        .iter()
-        .map(|d| d.default.expect("a value"))
-        .collect();
+    let block: Vec<f32> = linked.uniforms.iter().map(held).collect();
     call(&linked.kernel, &block, shape)
 }
 
@@ -441,7 +457,7 @@ fn a_value_lo_runs_its_fold_up_to_the_top_of_the_domain() {
 fn one_value_at_both_ends_is_the_identity_in_the_domain_and_nan_outside() {
     for v in [0.0f32, 7.0, TOP].into_iter().chain(OUTSIDE) {
         let planes = both(SHAPE, move || {
-            let n = Uniform::new(v);
+            let n = holding(v);
             Kernel::over_values(Monoid::SUM, &n.kernel(), &n.kernel(), |k| {
                 Kernel::x().add(k)
             })
@@ -670,7 +686,7 @@ fn two_counts_nest() {
 fn a_bound_the_body_reads_too() {
     for n in [0.0f32, 1.0, 7.0, 2.5] {
         let planes = both(SHAPE, move || {
-            let n = Uniform::new(n);
+            let n = holding(n);
             Kernel::over_values(Monoid::SUM, &zero(), &n.kernel(), |k| k.mul(&n.kernel()))
         });
         assert_plane(
@@ -1122,11 +1138,7 @@ fn every_count_is_one_program() {
             Arc::ptr_eq(&first.kernel, &each.kernel),
             "n = {n} compiled to a program of its own"
         );
-        let block: Vec<f32> = each
-            .uniforms
-            .iter()
-            .map(|d| d.default.expect("a value"))
-            .collect();
+        let block: Vec<f32> = each.uniforms.iter().map(held).collect();
         let code = Arc::clone(&each.kernel);
         let plane = within(move || call(&code, &block, SHAPE));
         let planes = [("shared code", plane)];

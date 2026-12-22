@@ -14,7 +14,8 @@ pub struct Pixels {
     pub slots: Vec<usize>,
     /// The argument block, holding captured constants. The host sets the
     /// caller's at [`Pixels::slots`]; it gives up no values while one that was
-    /// declared without any is unset.
+    /// declared without any is unset, and refuses one the argument does not
+    /// take.
     pub args: pixelflow_ir::Bindings,
 }
 
@@ -406,13 +407,15 @@ mod tests {
         static POSE: pixelflow_ir::arena::Parameter = pixelflow_ir::arena::Parameter {
             of: "hero",
             name: "pose",
+            range: None,
         };
         let pose = Uniform::open(&POSE);
         let k = Kernel::x().add(&pose.kernel()).trunc_to_int().into_kernel();
         assert!(pixels(&k, [8, 2], &[]).is_err());
         let mut linked = pixels(&k, [8, 2], &[pose]).unwrap();
         assert!(linked.args.values().is_err());
-        linked.args.set(linked.slots[0], 0.);
+        assert!(linked.args.set(linked.slots[0], f32::NAN).is_err());
+        linked.args.set(linked.slots[0], 0.).unwrap();
         assert_eq!(linked.args.values(), Ok(&[0.][..]));
     }
 

@@ -1,12 +1,14 @@
 //! A scene states every input that has no value of its own.
 use pixelflow_core::{Kernel, Lattice, Uniform};
 use pixelflow_graphics::colors::Rgba;
-use pixelflow_graphics::render::scene::{Automatic, SceneLattice, SceneProgram};
+use pixelflow_graphics::render::scene::{Automatic, Scene, SceneLattice, SceneProgram};
+use pixelflow_graphics::render::{Frame, color::PlatformPixel};
 use pixelflow_ir::arena::Parameter;
 
 static POSE: Parameter = Parameter {
     of: "hero",
     name: "pose",
+    range: None,
 };
 
 fn lit_by(level: &Kernel) -> Rgba {
@@ -63,4 +65,42 @@ fn an_open_input_that_only_a_derivative_reads_can_be_left_out() {
     let mut scene = compile(&lifted).expect("the slope is one, whatever pose is");
     let _bound = scene.bind([1.0]);
     assert!(compile(&height.dx()).is_err(), "this slope moves with pose");
+}
+
+/// `bind` refuses at the call, before a frame is queued, and the scene draws
+/// on afterwards.
+fn refuses_nan_and_draws_on(lattice: impl SceneLattice, draw: impl FnOnce(Scene)) {
+    let level = Uniform::new(0.5);
+    let Ok(mut scene) = lattice.compile_scene(&lit_by(&level.kernel()), [level]) else {
+        panic!("a scene of one input compiles");
+    };
+    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        drop(scene.bind([f32::NAN]));
+    }))
+    .expect_err("NaN is no level");
+    let message = refused.downcast_ref::<String>().expect("a formatted panic");
+    assert!(
+        message.contains("an argument is a finite number"),
+        "{message}"
+    );
+    draw(scene.bind([1.0]));
+}
+
+#[test]
+fn a_scene_refuses_nan_at_bind_and_draws_on() {
+    refuses_nan_and_draws_on(Lattice::new([4, 4]), |scene| {
+        let mut frame = Frame::<PlatformPixel>::new(4, 4);
+        scene.render(&mut frame, 1);
+    });
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: Metal scene test
+#[test]
+fn a_metal_scene_refuses_nan_at_bind_and_draws_on() {
+    refuses_nan_and_draws_on(Lattice::new([4, 4]).on(pixelflow_core::Metal), |scene| {
+        let Scene::Metal(frame) = scene else {
+            panic!("a Metal lattice makes Metal scenes");
+        };
+        drop(frame.program());
+    });
 }

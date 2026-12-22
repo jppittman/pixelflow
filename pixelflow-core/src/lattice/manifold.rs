@@ -46,7 +46,7 @@ mod record;
 mod term;
 use super::EXACT_F32_INDEX;
 use super::uniform::Link;
-pub use super::uniform::{ArityMismatch, UniformBlock, UnknownUniform, WrongArguments};
+pub use super::uniform::{ArityMismatch, OutOfRange, UniformBlock, UnknownUniform, WrongArguments};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 pub use cache::PlaneCache;
@@ -1540,9 +1540,11 @@ mod tests {
             assert_eq!(block.get(*u), Ok(Some(-(i as f32))), "argument {i}");
         }
         let stranger = Uniform::new(0.0);
-        assert_eq!(
-            block.set(stranger, 1.0),
-            Err(UnknownUniform(stranger.identity())),
+        assert!(
+            matches!(
+                block.set(stranger, 1.0),
+                Err(WrongArguments::Unknown(UnknownUniform(id))) if id == stranger.identity()
+            ),
             "a handle that is not an argument is refused, not found by luck"
         );
     }
@@ -1599,12 +1601,14 @@ mod tests {
         let mut block = program.block();
         for supplied in [0, 2, 4] {
             let values = vec![5.0; supplied];
-            assert_eq!(
-                block.set_declared(values.iter().copied()),
-                Err(ArityMismatch {
-                    declared: 3,
-                    supplied
-                })
+            let refusal = block.set_declared(values.iter().copied());
+            assert!(
+                matches!(
+                    refusal,
+                    Err(WrongArguments::Arity(ArityMismatch { declared: 3, supplied: got }))
+                        if got == supplied
+                ),
+                "{refusal:?}"
             );
             assert_eq!(
                 block.values(),
@@ -1623,12 +1627,14 @@ mod tests {
         for supplied in [2, 5] {
             let unknown = (0..supplied).filter(|_| true).map(|i| i as f32);
             assert_eq!(unknown.size_hint(), (0, Some(supplied)), "not known");
-            assert_eq!(
-                block.set_declared(unknown),
-                Err(ArityMismatch {
-                    declared: 3,
-                    supplied
-                })
+            let refusal = block.set_declared(unknown);
+            assert!(
+                matches!(
+                    refusal,
+                    Err(WrongArguments::Arity(ArityMismatch { declared: 3, supplied: got }))
+                        if got == supplied
+                ),
+                "{refusal:?}"
             );
         }
         let unknown = (0..3).filter(|_| true).map(|i| i as f32);

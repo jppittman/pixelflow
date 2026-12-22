@@ -126,6 +126,12 @@ impl<P> Schedule<P> {
         Ok(Self { general, temporal })
     }
 
+    /// The program for `values`, and what to bind on it.
+    ///
+    /// # Panics
+    ///
+    /// Panics on a value its input does not take, naming it: here, at the
+    /// caller's `bind`, before a frame is queued or a program locked.
     pub(super) fn select<const N: usize>(
         &mut self,
         params: [pixelflow_core::Uniform; N],
@@ -134,6 +140,11 @@ impl<P> Schedule<P> {
         &mut P,
         impl Iterator<Item = (pixelflow_core::Uniform, f32)> + use<P, N>,
     ) {
+        for (param, value) in params.iter().zip(values) {
+            if let Err(refused) = param.identity().admit(value) {
+                panic!("{refused}");
+            }
+        }
         let (program, constant) = match &mut self.temporal {
             Some((guard, program)) if guard.matches(&values) => (program, Some(guard.slot())),
             _ => (&mut self.general, None),

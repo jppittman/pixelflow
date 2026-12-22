@@ -505,9 +505,11 @@ pub(crate) mod exports {
     #[cfg(target_arch = "wasm32")] // cfg-encapsulation: device export
     pub use super::WebGpu;
     pub use super::native_exports::*;
-    pub use super::uniform::{ArityMismatch, UniformBlock, UnknownUniform, WrongArguments};
+    pub use super::uniform::{
+        ArityMismatch, OutOfRange, UniformBlock, UnknownUniform, WrongArguments,
+    };
     pub use super::union::IndexRange;
-    pub use pixelflow_ir::OpenArguments;
+    pub use pixelflow_ir::{Inadmissible, OpenArguments};
 }
 
 /// Largest exclusive extent for which integer indices remain exact in f32.
