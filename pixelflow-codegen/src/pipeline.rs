@@ -147,8 +147,8 @@ impl crate::jit_cache::Cpu {
         buffers: &[pixelflow_ir::arena::BufferDecl],
         uniforms: &[pixelflow_ir::arena::UniformDecl],
     ) -> Result<CompileResult, CompileError> {
-        let (machine, tables) =
-            rows_machine(crate::isa::detect(), kernel, shape, buffers, uniforms)?;
+        let mut search = pixelflow_search::runtime::RowSearch::new(kernel.term(), shape);
+        let (machine, tables) = rows_machine(crate::isa::detect(), &mut search, buffers, uniforms)?;
         let mut result = machine.load()?;
         result.code.tables = tables;
         Ok(result)
@@ -162,21 +162,16 @@ impl crate::jit_cache::Cpu {
 /// `crate::aot` is this on every tier.
 pub(crate) fn rows_machine(
     isa: Isa,
-    kernel: &pixelflow_ir::Kernel,
-    shape: LatticeShape,
+    search: &mut pixelflow_search::runtime::RowSearch<'_>,
     buffers: &[pixelflow_ir::arena::BufferDecl],
     uniforms: &[pixelflow_ir::arena::UniformDecl],
 ) -> Result<(emit::Machine, usize), CompileError> {
     let lanes =
         core::num::NonZeroU32::new((emit::vector_bytes(isa) / 4) as u32).expect("SIMD width");
-    if isa != Isa::Neon || !shape.extent()[0].is_multiple_of(2 * lanes.get()) {
-        let optimized = pixelflow_search::runtime::optimize_runtime(kernel.term(), shape)
-            .map_err(CompileError::Optimization)?;
-        return crate::backend::with_linked(&optimized, buffers, uniforms, |arena, root| {
-            machine_with_product(isa, arena.term(root), shape, None)
-        });
-    }
-    let program = pixelflow_search::runtime::optimize_columns(kernel.term(), shape, lanes)
+    let shape = search.shape();
+    let product = isa == Isa::Neon && shape.extent()[0].is_multiple_of(2 * lanes.get());
+    let program = search
+        .extract(product.then_some(lanes))
         .map_err(CompileError::Optimization)?;
     crate::backend::with_linked(&program.term, buffers, uniforms, |arena, root| {
         machine_with_product(isa, arena.term(root), shape, program.product)
