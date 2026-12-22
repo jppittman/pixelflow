@@ -86,6 +86,7 @@ of two units against a cost of one for stopping after the tree pass.
 ```sh
 cargo run -p pixelflow-search --example decision_rows -- --coefficients > coefficients.tsv
 cargo run -p pixelflow-search --example decision_rows > decisions.tsv
+cargo run -p pixelflow-search --example decision_rows -- --sweep > sweep.tsv
 ```
 
 Join the two files on `matrix_row` and `column`. The coefficient file
@@ -97,6 +98,18 @@ scores 2 and 1 and no `SharedMember` observations. It reuses saturated
 graphs where possible. The third case increases the price of holding
 calls with a shared projection. Look for new `Expansion` rows and a new
 rule sweep. Raw indices are meaningful within this run only.
+
+The sweep varies just `calls.hold.shared_factors` from 0 to 200 and back.
+Each request checks the linked expression against a second run with tracing
+off. `linked_expression` numbers distinct final term keys in order of first
+appearance. `rule_prices` counts rule-order scores, not successful rewrites.
+Cache counters cover the first run at each setting.
+
+With the current defaults the call costs 150 to open and 20 plus the
+projection weight to hold. At 130 the tie admits both expansions. A fresh
+process with stock cache limits saw two initial misses and one new miss at
+that threshold. The return sweep used resident graphs throughout. These are
+observations on the example, with no timing or optimality claim.
 
 A recorded score tells you what a policy predicted. To fit a replacement,
 time the legal alternatives separately, keep compilation and execution
