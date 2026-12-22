@@ -72,6 +72,26 @@ bytes and discards one. "All four" is the bare operation.
 - Only 7 of the 256 constant gains split into two nibble tables joined by XOR. Gains want
   the rounding 16-bit multiply.
 
+## OR of ANDs: which layout
+
+A 512×512 bit matrix times one vector, AVX-512, ns, medians of one run. "Set" is the
+average number of ones in each row and in the vector. All forms matched a scalar
+reference.
+
+| Layout | 2 set | 16 set | 128 set | 256 set |
+|---|---:|---:|---:|---:|
+| Rows: AND with the vector, test for nonzero | 143 | 136 | 136 | 138 |
+| Columns: OR together those the vector selects | 6 | 12 | 77 | 173 |
+| Nibble tables of whole columns, 128 KB | 111 | 103 | 56 | 55 |
+
+- The tables take 4 times the space of the bits and took 9 to 82 µs to build, so they pay
+  only for a dense matrix reused more than about a hundred times.
+- **GFNI's product is not the OR form, transposed or not.** It computes parity, and
+  differed from OR on 68% of 512,000 random 8×8 cases. It does transpose an 8×8 block in
+  one instruction, which is what makes switching layouts cheap.
+- For one 8×8 matrix applied to many bytes, two nibble lookups joined by OR took 15.8 ns
+  per KB, against 71 for row tests and 5.9 for GFNI's XOR product.
+
 ## PixelFlow at the same commit
 
 A 256×256 `f32` matrix times vector through `Kernel::sum_over` takes about 0.27 ns per

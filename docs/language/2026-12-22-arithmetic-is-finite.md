@@ -119,6 +119,13 @@ the cost matrix can see inside it.
 **The function is an operand.** Tables and matrices are data that training replaces at
 every step, without a recompile. A constant is an operand that happens not to change.
 
+**A matrix means its bits. How they are stored is the backend's choice.** The best layout
+depends on the machine and on how often the matrix is reused: rows, columns, or nibble
+tables that take several times the space. So the language's matrix is plain bits, and a
+machine's prepared form is derived from them, with a price like any other step. With GFNI,
+transposing an 8×8 block takes one instruction, so converting between rows and columns is
+cheap.
+
 | Step | Operations |
 |---|---|
 | 1 | integer constants; XOR, wrapping subtract and multiply, signed min and max, arithmetic shift; popcount; lookup of each byte's low nibble in a 16-entry table; XOR, OR and integer-sum folds |
