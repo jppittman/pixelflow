@@ -1924,10 +1924,7 @@ impl Bits {
     /// Panics unless `table` is four words wide.
     #[must_use]
     pub fn lookup(table: BufferDecl, row: &Kernel, x: &Self) -> Self {
-        assert_eq!(
-            table.width, LOOKUP_WORDS,
-            "a lookup table is four words wide: one row of sixteen bytes"
-        );
+        assert_lookup_table(&table);
         Self::build_word([row, &x.inner], |mut arena, [row, x]| {
             let slot = arena.declare_buffer(table);
             let buffer = arena.push_buffer(slot);
@@ -1937,7 +1934,7 @@ impl Bits {
     }
 
     /// `⊕_{i ∈ range} body(i)`: the exclusive or of a word per index, `0`
-    /// over an empty range ([`Monoid::XOR`]). The sum in GF(2): a row of a
+    /// over an empty range. The sum in GF(2): a row of a
     /// bit matrix applied to a packed vector is the exclusive or of the
     /// columns its set bits pick. Paths that two terms share cancel; when
     /// they must not, [`Bits::or_over`] is the fold.
@@ -1977,7 +1974,16 @@ impl Bits {
 }
 
 /// Words in a [`Bits::lookup`] row: sixteen bytes.
-const LOOKUP_WORDS: u32 = 4;
+pub(crate) const LOOKUP_WORDS: u32 = 4;
+
+/// Refuse a table that is not [`LOOKUP_WORDS`] wide: the one check, made
+/// where a lookup is built and again where its expansion reads the row.
+pub(crate) fn assert_lookup_table(table: &BufferDecl) {
+    assert_eq!(
+        table.width, LOOKUP_WORDS,
+        "a lookup table is four words wide: one row of sixteen bytes"
+    );
+}
 
 /// `value` shifted by `op` (`Shl`, `Shr` or `Sar`) by the literal `bits`.
 ///
@@ -2077,8 +2083,8 @@ impl Int {
         self.inner.map(OpKind::IntToFloat)
     }
 
-    /// `Σ_{i ∈ range} body(i)`, wrapping, `0` over an empty range
-    /// ([`Monoid::ISUM`]): exact modulo 2³², so the order the backend sums in
+    /// `Σ_{i ∈ range} body(i)`, wrapping, `0` over an empty
+    /// range: exact modulo 2³², so the order the backend sums in
     /// cannot change the answer.
     ///
     /// The index is a real, as every fold's is; `trunc_to_int` makes a word

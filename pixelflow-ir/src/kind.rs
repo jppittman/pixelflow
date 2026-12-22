@@ -997,7 +997,8 @@ impl OpKind {
     /// Evaluate a binary operation on constant arguments.
     ///
     /// Returns `None` for non-binary operations and for arguments of the
-    /// wrong type: `BitAnd`/`BitOr` take two masks or two integers, the other
+    /// wrong type: `BitAnd`/`BitOr` take two masks or two integers (and
+    /// `BitOr` a word beside the clear mask, its identity), the other
     /// integer-domain ops two integers, a shift an integer and its count, and
     /// every other binary op two reals. A comparison's answer is a
     /// [`Lit::Mask`].
@@ -1015,6 +1016,12 @@ impl OpKind {
                 };
             }
             (Lit::Int(a), Lit::Int(b)) => return self.eval_integers(a, b).map(Lit::Int),
+            // `ANY`'s identity beside a word: a word fold under `ANY`
+            // (`Bits::or_over`) unrolls to an or with the clear mask, and an
+            // identity gives back the other operand, whatever its sort.
+            (Lit::Int(word), Lit::Mask(false)) | (Lit::Mask(false), Lit::Int(word)) => {
+                return matches!(self, Self::BitOr).then_some(Lit::Int(word));
+            }
             (Lit::Int(a), Lit::Real(count)) => {
                 return self
                     .eval_shift(a, ShiftCount::from_literal(count)?)
@@ -2254,6 +2261,20 @@ mod eval_binary_arms {
         }
         assert_eq!(OpKind::Add.eval_binary(a, b), None);
         assert_eq!(OpKind::Lt.eval_binary(a, b), None);
+    }
+
+    /// The clear mask is `BitOr`'s identity, so it gives a word back; it is
+    /// no other op's, and a set mask is no identity of `BitOr`.
+    #[test]
+    fn the_clear_mask_or_a_word_is_the_word() {
+        let (word, clear) = (Lit::Int(5), Lit::Mask(false));
+        assert_eq!(OpKind::BitOr.eval_binary(word, clear), Some(word));
+        assert_eq!(OpKind::BitOr.eval_binary(clear, word), Some(word));
+        assert_eq!(OpKind::BitOr.eval_binary(word, Lit::Mask(true)), None);
+        assert_eq!(OpKind::BitOr.eval_binary(real(5.0), clear), None);
+        for op in [OpKind::BitAnd, OpKind::BitXor, OpKind::IAdd] {
+            assert_eq!(op.eval_binary(word, clear), None, "{op:?}");
+        }
     }
 
     /// Two masks conjoin and disjoin as truths; a mask against a real has no

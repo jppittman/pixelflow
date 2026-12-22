@@ -53,12 +53,18 @@ impl From<Automatic> for Sampling {
 
 // A mask or a packed word cannot be reconstructed by interpolating f32 lanes.
 // A conditional inherits the types of its two results, not its predicate. A
-// body that reads the bits of a value, or a byte table, is a function of bit
-// patterns and not of the plane, whatever real it makes of them.
+// body that makes a word of a value, or a real of a word, is a function of bit
+// patterns and not of the plane, whatever real it makes of them. `Bits` and
+// `Lookup` are the first; `IntToFloat` and `Float` are the second, and catch a
+// word made by `TruncToInt`, which a body may also use to index by.
 fn continuous(a: &ExprArena, r: ExprId) -> bool {
-    let reads_a_word =
-        |n: Node<'_, ExprData>| matches!(n.get(), ExprData::Op(OpKind::Bits | OpKind::Lookup));
-    if a.dag().iter().any(reads_a_word) {
+    let crosses_a_word = |n: Node<'_, ExprData>| {
+        matches!(
+            n.get(),
+            ExprData::Op(OpKind::Bits | OpKind::Lookup | OpKind::IntToFloat | OpKind::Float)
+        )
+    };
+    if a.dag().iter().any(crosses_a_word) {
         return false;
     }
     let mut values = a.dag().side_table(false);
@@ -1225,5 +1231,29 @@ mod tests {
         let argument = counts.at(art.at(&x, &y), Kernel::constant(0.0));
         let argument = reals.capture(argument, vec![0.5; 16].into());
         assert_eq!(planes(argument), 0, "an argument read as a word");
+
+        // A byte table's result, whose root is a real again. It leaves by
+        // `into_kernel`, which spells no conversion to catch.
+        let looked = words.lookup(&Kernel::constant(0.0), &Kernel::x().trunc_to_int());
+        let looked = expensive(looked.into_kernel()).at(&x, &y);
+        let looked = words.capture(looked, &[0x0302_0100; 16]);
+        assert_eq!(planes(looked), 0, "a body reading a byte table");
+
+        // No table and no `Bits`: the word is truncated from the coordinate
+        // and leaves as a real, by value or by its bits.
+        let parity = Kernel::x()
+            .trunc_to_int()
+            .xor(&Kernel::y().trunc_to_int())
+            .and(&crate::Bits::constant(1))
+            .int()
+            .to_real();
+        let smooth = expensive(Kernel::x());
+        assert_eq!(
+            planes(smooth.at(&x, &y)),
+            1,
+            "a real of the plane is offered"
+        );
+        let parity = parity.add(&smooth.mul(&Kernel::constant(0.0)));
+        assert_eq!(planes(parity.at(&x, &y)), 0, "a word converted to a real");
     }
 }

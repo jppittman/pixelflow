@@ -43,6 +43,12 @@ fn inverse(
     })
 }
 
+/// Whether `lit` is `monoid`'s identity. `ANY` folds words as well as masks
+/// (`Bits::or_over`), and a word body spells the clear lane as the word 0.
+fn is_identity(monoid: Monoid, lit: Lit) -> bool {
+    lit == monoid.identity() || (monoid == Monoid::ANY && lit == Lit::Int(0))
+}
+
 fn solve(g: &EGraph, node: &ENode, outer: Option<(Fold, KnownRange)>) -> Option<RewriteAction> {
     let (fold, _, _, body) = node.as_reduce()?;
     let inner = node.known_range()?;
@@ -66,8 +72,10 @@ fn solve(g: &EGraph, node: &ENode, outer: Option<(Fold, KnownRange)>) -> Option<
             return None;
         };
         let unit = |id| {
-            g.nodes(id)
-                .any(|v| v.literal() == Some(fold.monoid().identity()))
+            g.nodes(id).any(|v| {
+                v.literal()
+                    .is_some_and(|lit| is_identity(fold.monoid(), lit))
+            })
         };
         let (term, unit, inverted) = if unit(no) {
             (yes, no, false)
