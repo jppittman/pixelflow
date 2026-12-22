@@ -410,6 +410,27 @@ fn rows(
     })
 }
 
+/// Largest linked row entry for this expression and binding layout
+/// whose whole rectangle fits within both limits. The ordinary lookup
+/// still verifies the full key including the chosen shape.
+#[must_use]
+pub fn linked_tile(kernel: &Kernel, limit: [u32; 2]) -> Option<[u32; 2]> {
+    let sig = kernel.link_signature();
+    let cache = cache();
+    cache
+        .linked
+        .keys()
+        .filter(|k| {
+            let [w, h] = k.shape.extent();
+            w <= limit[0]
+                && h <= limit[1]
+                && k.expanded == sig.expanded.key
+                && k.as_written == sig.composition
+        })
+        .map(|k| k.shape.extent())
+        .max_by_key(|&[w, h]| (u64::from(w) * u64::from(h), w, h))
+}
+
 fn lookup(kernel: &Kernel, shape: LatticeShape) -> Linked<Arc<CpuEntry>> {
     let Plan {
         buffers,

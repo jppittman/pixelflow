@@ -3,15 +3,23 @@
 //! that lattice and are never unioned into the common graph.
 
 mod applications;
+pub mod cache_cost;
+mod frontier;
+pub mod uniform_strip;
+mod work;
 use super::{Frozen, Job, Run, runtime_optimizer, saturated_for};
 use crate::egraph::CostModel;
 pub(super) use applications::frame;
-pub use applications::{ApplicationPlan, Bake, applications, repeated};
+pub use applications::{
+    Application, ApplicationPlan, Bake, applications, repeated, repeated_sites, repeated_with_model,
+};
+pub use frontier::{BindingGuard, Candidate, Estimate, Frontier, Order, Quote};
 use pixelflow_ir::{
     ExprArena, ExprData, ExprId, LatticeShape, Lit, Node, OpKind, Term,
     arena::{UniformDecl, UniformIdentity},
     variance,
 };
+pub use work::{Frequencies, operation_matrix, tabulation_cost};
 
 /// A complete tiling. Invoke the inner program at each tile's global pixel
 /// center origin, supplying the integer tile indices in block order.
