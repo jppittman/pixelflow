@@ -4,12 +4,15 @@
 
 use super::arena::{arena_to_tokens, emitted};
 use super::staged::Staged;
-use crate::ast::{Callable, ClosureEntry, ConstItem, FnItem, KernelDef, Name, RecordItem, Role};
+use crate::ast::{
+    Callable, ClosureEntry, ConstItem, FnItem, KernelDef, Name, NumberItem, RecordItem, Role,
+};
 use crate::lower::{Expansion, Value};
 use crate::sema::{AnalyzedKernel, ConstValue, Scalar};
 use pixelflow_ir::optimize::Optimize;
-use proc_macro2::TokenStream;
+use proc_macro2::{Span, TokenStream};
 use quote::quote;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use syn::Ident;
 use syn::ext::IdentExt;
 
@@ -44,17 +47,24 @@ pub(crate) fn emit_kernel(
     match &analyzed.def {
         KernelDef::Closure(entry) => {
             // A closure has no `Args` record to supply the scalars to.
-            let (arena_code, _) = entry_arena(entry.callable(), analyzed, optimizer)?;
+            let (arena_code, _) = entry_arena(entry.callable(), analyzed, optimizer, |scalars| {
+                parameter_list(&Ident::new("kernel", Span::call_site()), scalars)
+            })?;
             Ok(emit_closure(entry, &arena_code))
         }
         KernelDef::Items {
+            numbers,
             records,
             consts,
             fns,
         } => {
             let mut items = TokenStream::new();
+            for number in numbers {
+                let range = analyzed.ranges.get(&Name::of(&number.name)).copied();
+                items.extend(emit_number(number, range));
+            }
             for record in records {
-                items.extend(emit_record(record));
+                items.extend(emit_record(record, &analyzed.def));
                 let id = analyzed.def.record_id(&record.name);
                 if fns
                     .iter()
@@ -76,13 +86,21 @@ pub(crate) fn emit_kernel(
                     continue;
                 }
                 if entry.takes_a_kernel() {
-                    let body = Staged::lower(entry.callable(), analyzed)?;
+                    let body = Staged::lower(&entry.name, entry.callable(), analyzed)?;
                     items.extend(emit_entry(entry, &body, analyzed));
                     continue;
                 }
-                let (body, scalars) = entry_arena(entry.callable(), analyzed, optimizer)?;
+                let has_args = entry.has_args_record(&analyzed.def);
+                let (body, scalars) =
+                    entry_arena(entry.callable(), analyzed, optimizer, |scalars| {
+                        let args = entry.args_record();
+                        match has_args {
+                            true => Some(emitted!(#args::__parameters())),
+                            false => parameter_list(&entry.name, scalars),
+                        }
+                    })?;
                 items.extend(emit_entry(entry, &body, analyzed));
-                if entry.has_args_record(&analyzed.def) {
+                if has_args {
                     items.extend(emit_args(entry, &scalars));
                 }
             }
@@ -115,10 +133,16 @@ fn entry_arena(
     entry: Callable<'_>,
     analyzed: &AnalyzedKernel,
     optimizer: &mut dyn Optimize,
+    parameters: impl FnOnce(&[Scalar]) -> Option<TokenStream>,
 ) -> syn::Result<(TokenStream, Vec<Scalar>)> {
     let lowered = Expansion::lower(entry, analyzed)?;
     let context = EntryContext {
-        arguments: lowered.scalars.iter().map(argument).collect(),
+        arguments: lowered
+            .scalars
+            .iter()
+            .map(|scalar| argument(scalar, &TokenStream::new()))
+            .collect(),
+        parameters: parameters(&lowered.scalars),
     };
 
     // The runtime will optimize just the demanded fields. Rebuild the
@@ -154,19 +178,53 @@ fn entry_arena(
 }
 
 /// What a scalar argument is in the host function: `param`, or
-/// `param.field` for a record parameter's field.
-pub(super) fn argument(scalar: &Scalar) -> TokenStream {
+/// `param.field` for a record parameter's field, each read through `of`
+/// (`self.` in an `Args` record). A number type gives the `f32` it holds.
+pub(super) fn argument(scalar: &Scalar, of: &TokenStream) -> TokenStream {
     match scalar {
-        Scalar::Param(param) => quote!(#param),
-        Scalar::Count(param) => quote!(#param as f32),
-        Scalar::Field(param, field) => quote!(#param.#field),
+        Scalar::Param(param, _) => emitted!(::pixelflow_core::__macro::number(#of #param)),
+        Scalar::Count(param) => quote!(#of #param as f32),
+        Scalar::Field(param, field, _) => {
+            emitted!(::pixelflow_core::__macro::number(#of #param.#field))
+        }
     }
+}
+
+/// The parameters `scalars` are, of the kernel `of`, as one `static`: what
+/// makes them this entry's and no other's. None when there are none.
+pub(super) fn parameter_list(of: &Ident, scalars: &[Scalar]) -> Option<TokenStream> {
+    if scalars.is_empty() {
+        return None;
+    }
+    let of = of.unraw().to_string();
+    let count = scalars.len();
+    let names = scalars.iter().map(|scalar| match scalar {
+        Scalar::Param(param, _) | Scalar::Count(param) => param.unraw().to_string(),
+        Scalar::Field(param, field, _) => format!("{}.{}", param.unraw(), field.unraw()),
+    });
+    let ranges = scalars.iter().map(|scalar| match scalar {
+        Scalar::Param(_, Some(range)) | Scalar::Field(_, _, Some(range)) => {
+            let ends = range.map(f32::to_bits);
+            quote!(::core::option::Option::Some([ #(f32::from_bits(#ends)),* ]))
+        }
+        Scalar::Param(..) | Scalar::Field(..) | Scalar::Count(_) => {
+            quote!(::core::option::Option::None)
+        }
+    });
+    Some(emitted! {{
+        static PARAMETERS: [::pixelflow_core::__macro::ir::arena::Parameter; #count] = [
+            #(::pixelflow_core::__macro::ir::arena::Parameter { of: #of, name: #names, range: #ranges }),*
+        ];
+        &PARAMETERS
+    }})
 }
 
 /// What an entry's arena is emitted against: the argument each declared
 /// uniform defaults to, in declaration order.
 pub(super) struct EntryContext {
     pub(super) arguments: Vec<TokenStream>,
+    /// The `&'static` list of the parameters they are, one each.
+    pub(super) parameters: Option<TokenStream>,
 }
 
 /// The closure form's expansion: a `Kernel`, or a closure over `f32`s.
@@ -230,9 +288,8 @@ fn emit_entry(entry: &FnItem, body: &TokenStream, analyzed: &AnalyzedKernel) -> 
 /// An entry's `Args` record (plan §1.4): its parameters as fields, by their
 /// declared types; and
 /// `write_into`, which writes them — a record's fields in field order —
-/// into a block by the entry's declaration order
-/// (`UniformBlock::set_declared`), as an array literal whose length rustc
-/// counts. An entry with no parameters has none, and neither has one that
+/// into a block whose arguments are this entry's parameters, listed by
+/// `__parameters`, and into no other (`UniformBlock::set_parameters`). An entry with no parameters has none, and neither has one that
 /// takes a kernel ([`FnItem::has_args_record`]).
 fn emit_args(entry: &FnItem, scalars: &[Scalar]) -> TokenStream {
     let vis = &entry.vis;
@@ -250,10 +307,13 @@ fn emit_args(entry: &FnItem, scalars: &[Scalar]) -> TokenStream {
             #vis #name: #ty,
         }
     });
-    let values = scalars.iter().map(|scalar| {
-        let value = argument(scalar);
-        quote!(self.#value)
-    });
+    let values = scalars
+        .iter()
+        .map(|scalar| argument(scalar, &quote!(self.)));
+    let count = scalars.len();
+    // `has_args_record` promises a parameter, but a record of no fields is one
+    // that declares nothing.
+    let parameters = parameter_list(&entry.name, scalars).unwrap_or_else(|| emitted!(&[]));
     let guards = scalars.iter().filter_map(|scalar| {
         let Scalar::Count(count) = scalar else {
             return None;
@@ -280,18 +340,22 @@ fn emit_args(entry: &FnItem, scalars: &[Scalar]) -> TokenStream {
             ///
             /// # Errors
             ///
-            /// When `block`'s program declares a different number of
-            /// arguments — it was compiled from some other kernel, or from
-            /// this one composed beside other arguments. Nothing is
-            /// written. The count is all that is checked: a block of
-            /// another program that declares as many arguments takes these
-            /// values by position (plan §1.4).
+            /// When `block`'s program declares any other arguments: it was
+            /// compiled from some other kernel, or from this one composed
+            /// beside one that has its own; or when a value is not one its
+            /// parameter takes, NaN and the infinities among them. Nothing is
+            /// written.
             #vis fn write_into(
                 &self,
                 block: &mut ::pixelflow_core::UniformBlock,
-            ) -> ::core::result::Result<(), ::pixelflow_core::ArityMismatch> {
+            ) -> ::core::result::Result<(), ::pixelflow_core::WrongArguments> {
                 #(#guards)*
-                block.set_declared([ #(#values),* ])
+                block.set_parameters(Self::__parameters(), [ #(#values),* ])
+            }
+
+            #[doc(hidden)]
+            fn __parameters() -> &'static [::pixelflow_core::__macro::ir::arena::Parameter; #count] {
+                #parameters
             }
         }
     }
@@ -308,7 +372,7 @@ fn count_refusal(entry: &FnItem, count: &Ident) -> String {
 /// A record's host twin (§1.3): a `#[repr(C)]` struct of the same name,
 /// fields and visibility, with its attributes and its fields' — the type an
 /// entry's parameter and its `Args` record name.
-fn emit_record(record: &RecordItem) -> TokenStream {
+fn emit_record(record: &RecordItem, def: &KernelDef) -> TokenStream {
     let attrs = &record.attrs;
     let vis = &record.vis;
     let name = &record.name;
@@ -319,13 +383,142 @@ fn emit_record(record: &RecordItem) -> TokenStream {
             #vis #name: #ty,
         }
     });
+    // Zero need not be in a number type's range, so one has no default.
+    let default = record
+        .fields
+        .iter()
+        .all(|field| def.number_named(&field.ty).is_none())
+        .then(|| quote!(#[derive(Default)]));
     quote! {
         #(#attrs)*
         #[repr(C)]
-        #[derive(Clone, Copy, Debug, Default, PartialEq)]
+        #default
+        #[derive(Clone, Copy, Debug, PartialEq)]
         #vis struct #name {
             #(#fields)*
         }
+    }
+}
+
+/// A number type's host twin (§1.3): a struct that holds one `f32` its type
+/// admits, and no other.
+///
+/// It is declared in a module of its own because privacy in Rust is by module:
+/// beside it, `Pulse(9.0)` would make one no check has seen.
+fn emit_number(number: &NumberItem, range: Option<[f32; 2]>) -> TokenStream {
+    let attrs = &number.attrs;
+    let vis = &number.vis;
+    let name = &number.name;
+    let label = name.unraw().to_string();
+    // Numbered, not named: two blocks may each have a `Pulse`, and one may see
+    // the other's module through a glob import.
+    static MODULES: AtomicUsize = AtomicUsize::new(0);
+    let module = MODULES.fetch_add(1, Ordering::Relaxed);
+    let module = Ident::new(&format!("__kernel_number_{module}"), name.span());
+    let [admits, which, bounds] = match range {
+        Some([lo, hi]) => {
+            let which = format!("in {lo}..={hi}");
+            let refusal = format!("NaN is not a `{label}`, and nothing is nearest to it");
+            let least = format!("The least `{label}`: {lo}.");
+            let greatest = format!("The greatest `{label}`: {hi}.");
+            let [lo, hi] = [lo, hi].map(f32::to_bits);
+            [
+                quote!(__value >= Self::MIN && __value <= Self::MAX),
+                quote!(#which),
+                quote! {
+                    #[doc = #least]
+                    pub const MIN: f32 = f32::from_bits(#lo);
+                    #[doc = #greatest]
+                    pub const MAX: f32 = f32::from_bits(#hi);
+
+                    /// The nearest one to `value`.
+                    ///
+                    /// # Panics
+                    ///
+                    /// On NaN.
+                    #[must_use]
+                    #[track_caller]
+                    pub const fn clamp(__value: f32) -> Self {
+                        ::core::assert!(!__value.is_nan(), #refusal);
+                        Self(__value.clamp(Self::MIN, Self::MAX))
+                    }
+                },
+            ]
+        }
+        None => [
+            quote!(__value.is_finite()),
+            quote!("a finite number"),
+            TokenStream::new(),
+        ],
+    };
+    let refusal = match range {
+        Some([lo, hi]) => format!("not a `{label}`, which is in {lo}..={hi}"),
+        None => format!("not a `{label}`, which is a finite number"),
+    };
+    let summary = match range {
+        Some([lo, hi]) => format!("A number in {lo}..={hi}."),
+        None => "A finite number.".to_string(),
+    };
+    quote! {
+        mod #module {
+            #[doc = #summary]
+            #[repr(transparent)]
+            #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+            pub struct #name(f32);
+
+            #[allow(dead_code)]
+            impl #name {
+                #bounds
+
+                const fn admits(__value: f32) -> bool {
+                    #admits
+                }
+
+                /// `value` as one. For a value found at run time, `try_from`
+                /// gives an error instead.
+                ///
+                /// # Panics
+                ///
+                /// When it is not one: in a `const`, that is a compile error.
+                #[must_use]
+                #[track_caller]
+                pub const fn of(__value: f32) -> Self {
+                    ::core::assert!(Self::admits(__value), #refusal);
+                    Self(__value)
+                }
+
+                /// The number it holds.
+                #[must_use]
+                pub const fn get(self) -> f32 {
+                    self.0
+                }
+            }
+
+            impl ::core::convert::TryFrom<f32> for #name {
+                type Error = ::pixelflow_core::OutOfRange;
+
+                fn try_from(__value: f32) -> ::core::result::Result<Self, Self::Error> {
+                    if Self::admits(__value) {
+                        return ::core::result::Result::Ok(Self(__value));
+                    }
+                    ::core::result::Result::Err(::pixelflow_core::OutOfRange {
+                        value: __value,
+                        number: #label,
+                        which: #which,
+                    })
+                }
+            }
+
+            impl ::core::convert::From<#name> for f32 {
+                fn from(__number: #name) -> f32 {
+                    __number.0
+                }
+            }
+        }
+        // The docs are here, where the names they link to are in scope.
+        #(#attrs)*
+        #[allow(unused_imports)]
+        #vis use #module::#name;
     }
 }
 

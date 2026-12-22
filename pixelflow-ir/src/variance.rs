@@ -332,26 +332,6 @@ use crate::expr::ExprData;
 use crate::fold::KnownRange;
 
 /// A reference denotes what its referent denotes, sampled at the same
-/// coordinates, so it varies exactly as the referent does. Resolving is the
-/// only way to know that — a key carries a kernel's identity, not its
-/// structure — and where it cannot be resolved the answer is the conservative
-/// one: refuse to claim an invariance that cannot be proved. An unresolvable
-/// key is a corrupt graph, which `passes::expand_refs` reports at the layer
-/// that can name it.
-#[cfg(feature = "std")]
-fn referent_variance(key: crate::key::KernelKey) -> Variance {
-    crate::store::KernelStore::resolve(key)
-        .map_or(Variance::ALL, |referent| referent.root().variance())
-}
-
-/// The same, with no store to resolve against — always the conservative
-/// answer, and never actually asked: `Kernel::by_ref` is the `std` feature
-/// too, so a `no_std` build cannot hold the key this would look up.
-#[cfg(not(feature = "std"))]
-fn referent_variance(_key: crate::key::KernelKey) -> Variance {
-    Variance::ALL
-}
-
 /// What `node` varies with, given what each of its children varies with: the
 /// forward transfer function of variance over a term graph, and the one
 /// definition its two drivers share — [`table`], forward over a whole graph,
@@ -371,12 +351,12 @@ fn transfer<'a>(
     node: Node<'a, ExprData>,
     child: impl Fn(Node<'a, ExprData>) -> Variance,
 ) -> Variance {
-    match *node {
+    match node.get() {
         // A coordinate, a retired axis or a binder slot gets its own bit; a
         // placeholder (an enclosing fold's index before its fold closes)
         // varies with nothing; anything past those is not a variable this
         // analysis knows.
-        ExprData::Var(idx) => Variance::of_var(idx),
+        ExprData::Var(idx) => Variance::of_var(*idx),
         ExprData::Placeholder(_) => Variance::CONST,
         ExprData::Const(_) => Variance::CONST,
         // A buffer leaf is constant; a Gather's variance is the union of
@@ -387,13 +367,13 @@ fn transfer<'a>(
         // prologue — and unknown on the parameter space, which is why it
         // is not a `Const`.
         ExprData::Uniform(_) => Variance::CONST,
-        ExprData::Ref(key) => referent_variance(key),
+        ExprData::Ref(referent) => referent.kernel().root().variance(),
         // The referent's variance with its coordinates replaced by the
         // warp's: an axis the referent reads contributes what its warp
         // varies with, and an axis it does not read contributes nothing —
         // `Apply(k, cx, cy)` is `k` at `(cx, cy)`, not at the outer sample.
-        ExprData::Apply(key) => {
-            let referent = referent_variance(key);
+        ExprData::Apply(referent) => {
+            let referent = referent.kernel().root().variance();
             let coordinates =
                 Variance::of_var(Axis::X.var()).union(Variance::of_var(Axis::Y.var()));
             let warp = [Axis::X, Axis::Y]
@@ -697,7 +677,6 @@ mod tests {
     #[cfg(feature = "std")]
     #[test]
     fn a_reference_varies_as_its_referent_does() {
-        use crate::arena::ExprArena;
         use crate::kernel::Kernel;
 
         // X-only, Y-only, and constant referents: each must come back with
@@ -720,14 +699,6 @@ mod tests {
         // both, exactly as the spliced form would.
         let mixed = Kernel::x().sqrt().by_ref().add(&Kernel::y());
         assert_eq!(mixed.root().variance(), Variance::X.union(Variance::Y));
-
-        // An unresolvable key claims nothing. A term's `key()` on a kernel
-        // nobody interned is the honest way to get one: no store entry, so
-        // no referent to read a variance off.
-        let never = Kernel::x().mul(&Kernel::constant(1.0e-27));
-        let mut orphaned = ExprArena::new();
-        let orphan = orphaned.push_ref(never.term().key());
-        assert_eq!(table(orphaned.dag())[orphaned.at(orphan)], Variance::ALL);
     }
 
     /// An `Apply` varies as its referent does *at the warp*: the axes the

@@ -14,6 +14,14 @@ type Error = Box<dyn core::error::Error>;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Metal;
 
+impl crate::lattice::quotient::BakeProduct for Metal {
+    fn bake_product(
+        plan: Result<crate::lattice::quotient::Stages<Self::Program>, Self::Error>,
+    ) -> Self::Baked {
+        plan?.collapse(&[])
+    }
+}
+
 impl LatticeBackend for Metal {
     type Baked = Result<pixelflow_codegen::metal::Plane, Box<dyn core::error::Error>>;
 
@@ -161,6 +169,25 @@ mod tests {
             assert_eq!(v, (0..i).sum::<usize>() as f32);
         }
     }
+    #[test]
+    fn metal_preserves_a_weighted_inverse_image() {
+        let x = K::x();
+        let field = K::sum_over(23, |i| {
+            K::sum_over(41, |j| {
+                let s = i.add(j);
+                x.ge(&s).and(&s.ge(&x)).select(i.mul(j), K::constant(0.))
+            })
+        });
+        let out = Lattice::index(67).on(Metal).bake(&field).unwrap();
+        let mut expected = [0.; 67];
+        for i in 0..23 {
+            for j in 0..41 {
+                expected[i + j] += (i * j) as f32;
+            }
+        }
+        assert_eq!(out.buffer(), expected);
+    }
+
     #[test]
     fn metal_quotients_at_the_last_exact_seams() {
         let base = (1 << 24) - 1024;

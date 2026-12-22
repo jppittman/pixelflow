@@ -27,7 +27,14 @@ fn dump_arena(arena: &ExprArena, root: ExprId, name: &str, path: &std::path::Pat
         "{name}: unexpected buffer in a shader/psychedelic kernel"
     );
     for decl in arena.uniforms() {
-        writeln!(out, "uni {}", decl.default.to_bits()).expect("fmt");
+        writeln!(
+            out,
+            "uni {}",
+            decl.default
+                .expect("a dumped argument has a value")
+                .to_bits()
+        )
+        .expect("fmt");
     }
     let mut dense = dag.side_table(u32::MAX);
     let mut next = 0u32;
@@ -41,7 +48,7 @@ fn dump_arena(arena: &ExprArena, root: ExprId, name: &str, path: &std::path::Pat
             continue;
         }
         let kids = n.kids();
-        match (*n, &*kids) {
+        match (n.get(), &*kids) {
             (ExprData::Var(i), _) => writeln!(out, "V {i}"),
             (ExprData::Const(v), _) => writeln!(out, "C {}", v.bits()),
             (ExprData::Buffer(b), _) => writeln!(out, "B {}", b.0),
@@ -79,8 +86,8 @@ fn dump_arena(arena: &ExprArena, root: ExprId, name: &str, path: &std::path::Pat
         original
             .uniforms
             .iter()
-            .map(|u| u.default.to_bits())
-            .eq(replay.uniforms.iter().map(|u| u.default.to_bits())),
+            .map(|u| u.default.map(f32::to_bits))
+            .eq(replay.uniforms.iter().map(|u| u.default.map(f32::to_bits))),
         "{name}: replay changed the uniform defaults"
     );
 }

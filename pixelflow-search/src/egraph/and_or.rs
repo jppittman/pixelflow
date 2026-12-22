@@ -173,6 +173,13 @@ struct Components {
 }
 
 impl Components {
+    fn heap_bytes(&self) -> usize {
+        self.members.capacity() * core::mem::size_of::<Live>()
+            + self.offsets.capacity() * core::mem::size_of::<usize>()
+    }
+}
+
+impl Components {
     fn build(first_parent: &[usize], parents: &[Parent]) -> Self {
         let count = first_parent.len() - 1;
         let mut seen = alloc::vec![false; count];
@@ -437,6 +444,25 @@ impl<G: Borrow<FrozenGraph>> Frozen<G> {
             egraph: self.egraph.borrow(),
             graph: &self.graph,
         }
+    }
+
+    /// Backing heap bytes owned by the frozen graph and its extraction index.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.egraph.borrow().heap_bytes() + self.graph.heap_bytes()
+    }
+}
+
+impl AndOrGraph {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.classes.capacity() * core::mem::size_of::<EClassId>()
+            + self.first_candidate.capacity() * core::mem::size_of::<usize>()
+            + self.first_child.capacity() * core::mem::size_of::<usize>()
+            + self.children.capacity() * core::mem::size_of::<Child>()
+            + self.node_of_slot.capacity() * core::mem::size_of::<ENodeId>()
+            + self.first_parent.capacity() * core::mem::size_of::<usize>()
+            + self.parents.capacity() * core::mem::size_of::<Parent>()
+            + self.components.heap_bytes()
+            + self.guards.heap_bytes()
     }
 }
 

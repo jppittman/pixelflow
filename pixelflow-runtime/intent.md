@@ -32,9 +32,9 @@ exercises CPU and WebGPU scenes with separate music and effect windows.
   and `VsyncCore` transducers. Native refresh events drive pacing.
 - The engine's wiring, including the driver on the main thread, the engine,
   the hosted render coordinator and the renderer.
-- Input vocabulary (`KeySymbol`, `Modifiers`), application registration
-  (`register` for an external `Application`, `register_transducer` for an
-  inline machine), and the first `isa::detect()` call (`Troupe::with_config`).
+- Input (`KeySymbol`, `Modifiers`), `register` for external applications,
+  `register_transducer` for inline machines, and the first `isa::detect()`.
+  `EngineTroupe::with_tab_navigation` publishes the screen's Tab policy.
 
 ## Never
 - No terminal logic (PTY, ANSI, cell) and no dependency on `core-term`.

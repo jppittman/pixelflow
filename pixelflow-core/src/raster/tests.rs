@@ -94,6 +94,54 @@ fn extracted_producers_share_the_team_and_publish_before_sampling() {
 }
 
 #[test]
+fn an_open_argument_crosses_an_image_open() {
+    use crate::{Lattice, Uniform, lattice::manifold::image};
+    static POSE: pixelflow_ir::arena::Parameter = pixelflow_ir::arena::Parameter {
+        of: "hero",
+        name: "pose",
+        range: None,
+    };
+    let (pose, glow) = (Uniform::open(&POSE), Uniform::new(4.));
+    let field = crate::Kernel::x().add(&pose.kernel()).add(&glow.kernel());
+    let bytes = image::encode_pixels(&field, &[], [3, 2]).bytes;
+    let restored = image::Drawing::new(&bytes).capture(|_, _| panic!("no planes"));
+    let program = Lattice::index(3).compile(&restored);
+    let mut block = program.block();
+    assert!(block.values().is_err());
+    let defaults: Vec<_> = restored.uniforms().iter().map(|u| u.default).collect();
+    assert_eq!(defaults.iter().flatten().collect::<Vec<_>>(), [&4.]);
+    block.set_declared([1., 4.]).expect("two arguments");
+    assert!(block.values().is_ok());
+}
+
+/// A value outside an argument's range is refused by a restored image, and by
+/// a program compiled from what it captures.
+#[test]
+fn a_range_crosses_an_image() {
+    use crate::{Lattice, Uniform, lattice::manifold::image};
+    static PULSE: pixelflow_ir::arena::Parameter = pixelflow_ir::arena::Parameter {
+        of: "hero",
+        name: "pulse",
+        range: Some([1., 2.]),
+    };
+    let field = crate::Kernel::x().add(&Uniform::open(&PULSE).kernel());
+    let bytes = image::encode_pixels(&field, &[], [3, 2]).bytes;
+    let mut drawing = image::Drawing::new(&bytes);
+    let captured = drawing.capture(|_, _| panic!("no planes"));
+    let mut block = Lattice::index(3).compile(&captured).block();
+    assert!(block.set_declared([9.]).is_err());
+    let _bound = drawing.bind([3, 2], &[2.]);
+    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        drop(drawing.bind([3, 2], &[9.]));
+    }))
+    .expect_err("no pulse");
+    let message = refused
+        .downcast_ref::<std::string::String>()
+        .expect("a formatted panic");
+    assert!(message.contains("which is in 1..=2"), "{message}");
+}
+
+#[test]
 fn long_single_row_preserves_centres_and_padding() {
     let width = 4 * Manifold::SPAN_WORDS + 7;
     let field = crate::Kernel::x().add(&crate::Kernel::y());

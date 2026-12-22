@@ -66,7 +66,7 @@ fn opt_root(a: &ExprArena, root: ExprId) -> ExprData {
         pixelflow_ir::LatticeShape::POINT,
     )
     .expect("pure arithmetic must optimize");
-    *out.0.at(out.1)
+    out.0.at(out.1).get().clone()
 }
 
 /// The collision leaves ONE constant owning the class — whichever prover

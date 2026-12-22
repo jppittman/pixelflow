@@ -9,10 +9,11 @@ use super::fold::{
     convert_fold_terminal, convert_range_method, take_mapped_range, take_range,
 };
 use super::items::no_collection_types;
+use super::with::{convert_with, is_sentinel, sentinel_span};
 use crate::ast::{
-    Arity, BinaryExpr, BinaryOp, CallExpr, Expr, FieldExpr, IfExpr, LiteralExpr, Method,
-    MethodCallExpr, Name, PLAN, ProjectExpr, Projection, RecordExpr, UnaryExpr, UnaryOp,
-    arity_mismatch,
+    Arity, BinaryExpr, BinaryOp, CallExpr, ClampExpr, Expr, FieldExpr, IfExpr, LiteralExpr, Method,
+    MethodCallExpr, Name, PLAN, PRIMITIVES, ProjectExpr, Projection, RecordExpr, UnaryExpr,
+    UnaryOp, arity_mismatch,
 };
 use proc_macro2::Span;
 use syn::spanned::Spanned;
@@ -71,6 +72,7 @@ fn head_span(expr: &syn::Expr) -> Span {
         syn::Expr::Struct(record) => record.brace_token.span.join(),
         syn::Expr::Cast(cast) => cast.as_token.span,
         syn::Expr::Block(block) => block.block.brace_token.span.join(),
+        syn::Expr::Macro(mac) if is_sentinel(&mac.mac) => sentinel_span(&mac.mac),
         _ => Span::call_site(),
     }
 }
@@ -144,6 +146,9 @@ pub(super) fn convert_expr(expr: syn::Expr, nesting: Nesting) -> syn::Result<Exp
         syn::Expr::Struct(record) => convert_record_literal(record, nesting),
         syn::Expr::Cast(expr_cast) => convert_cast(expr_cast, nesting),
         syn::Expr::Block(expr_block) => convert_labeled_block(expr_block, nesting),
+        syn::Expr::Macro(expr_macro) if is_sentinel(&expr_macro.mac) => {
+            convert_with(expr_macro.mac, nesting)
+        }
         refused => Err(refuse_expression(&refused)),
     }
 }
@@ -557,6 +562,20 @@ fn convert_call(expr_call: syn::ExprCall, nesting: Nesting) -> syn::Result<Expr>
     let syn::Expr::Path(ref path) = *expr_call.func else {
         return Err(refuse_a_qualified_call(&expr_call));
     };
+    if let Some(number) = names_a_clamp(path) {
+        let number = number.clone();
+        let mut args = expr_call.args.into_iter();
+        let (Some(operand), None) = (args.next(), args.next()) else {
+            return Err(syn::Error::new(
+                number.span(),
+                format!("`{number}::clamp` takes one `f32`"),
+            ));
+        };
+        return Ok(Expr::Clamp(ClampExpr {
+            number,
+            operand: Box::new(convert_expr(operand, nesting)?),
+        }));
+    }
     if path.path.segments.len() != 1 || path.qself.is_some() {
         return Err(refuse_a_qualified_call(&expr_call));
     }
@@ -585,6 +604,23 @@ fn convert_call(expr_call: syn::ExprCall, nesting: Nesting) -> syn::Result<Expr>
         }),
         Err(args) => Expr::Call(CallExpr { func, args }),
     })
+}
+
+/// `Pulse::clamp`: the number type a clamp is named after.
+fn names_a_clamp(path: &syn::ExprPath) -> Option<&syn::Ident> {
+    let mut segments = path.path.segments.iter();
+    let (Some(number), Some(clamp), None) = (segments.next(), segments.next(), segments.next())
+    else {
+        return None;
+    };
+    let plain = path.qself.is_none()
+        && path.path.leading_colon.is_none()
+        && number.arguments.is_empty()
+        && clamp.arguments.is_empty();
+    let primitive = PRIMITIVES
+        .iter()
+        .any(|name| Name::of(&number.ident) == **name);
+    (plain && !primitive && clamp.ident == "clamp").then_some(&number.ident)
 }
 
 /// A call names its callee and nothing else: the types of a helper are its
