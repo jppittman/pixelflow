@@ -1105,6 +1105,68 @@ fn splat(b: &mut Builder<Neon>, bits: u32) -> Result<Value<Vector>, CompileError
     }
 }
 
+/// The [`Alu::Tbl`] index that picks no byte: the result is zero.
+const NO_BYTE: u8 = 0x80;
+/// The low half of every byte of a word.
+const NIBBLES: u32 = 0x0f0f_0f0f;
+/// Bits in half a byte.
+const NIBBLE_BITS: u8 = 4;
+
+/// The 16-byte [`Alu::Tbl`] selector placing byte `col` of a four-column word
+/// in the eight nibble entries whose bit `col` is set, and zero in the rest.
+const fn column_selector(col: u8) -> PoolEntry {
+    let bit = 1u8 << col;
+    let mut bytes = [NO_BYTE; 16];
+    let mut n = 0;
+    while n < 16 {
+        if (n as u8) & bit != 0 {
+            bytes[n] = col;
+        }
+        n += 1;
+    }
+    [
+        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+        u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+        u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
+        u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
+    ]
+}
+
+/// Four columns of a bit matrix as a 16-byte table for [`Alu::Tbl`]: entry `n`
+/// is the or of the bytes `c` of `word` with bit `c` of `n` set, the columns'
+/// or of ANDs with the nibble `n`. `word` is the same in every lane.
+fn union_table(b: &mut Builder<Neon>, word: Value<Vector>) -> Result<Value<Vector>, CompileError> {
+    let entries = pooled(b, column_selector(0))?;
+    let mut table = alu(b, Alu::Tbl, word, entries);
+    for col in 1..4u8 {
+        let entries = pooled(b, column_selector(col))?;
+        let bytes = alu(b, Alu::Tbl, word, entries);
+        table = alu(b, Alu::Orr, table, bytes);
+    }
+    Ok(table)
+}
+
+/// Each byte of `x` by the matrix whose low and high columns are the
+/// [`union_table`]s `low` and `high`: the entry of each half of the byte,
+/// joined by or.
+fn union_product(
+    b: &mut Builder<Neon>,
+    [low, high]: [Value<Vector>; 2],
+    x: Value<Vector>,
+) -> Result<Value<Vector>, CompileError> {
+    let nibbles = splat(b, NIBBLES)?;
+    let shifted = define(b, |dst| Inst::Ushr {
+        dst,
+        src: x,
+        amount: NIBBLE_BITS,
+    });
+    let [low, high] = [(low, x), (high, shifted)].map(|(table, bits)| {
+        let nibble = alu(b, Alu::And, bits, nibbles);
+        alu(b, Alu::Tbl, table, nibble)
+    });
+    Ok(alu(b, Alu::Orr, low, high))
+}
+
 /// Element `index` of an array of `access`-byte elements at `base`, as an
 /// address a transfer takes: the offset itself when the scaled immediate holds
 /// it, otherwise the high part added first (`add t, base, #hi, lsl 12`) and
@@ -1172,11 +1234,13 @@ impl IsaBackend for Neon {
     type Anchors = Option<Value<Pointer>>;
     type Lane = Value<Vector>;
     /// `TBL` against a row one `ldr q` hoisted: a lookup. `CNT` and two
-    /// pairwise sums: a bit count. `UQADD`: a saturating add.
+    /// pairwise sums: a bit count. `UQADD`: a saturating add. Two `TBL`s over
+    /// nibble tables of the columns' ors: `BitMatOr`.
     const NATIVE: OpSet = OpSet::EMPTY
         .with(OpKind::Lookup)
         .with(OpKind::Popcount)
-        .with(OpKind::UAddSat);
+        .with(OpKind::UAddSat)
+        .with(OpKind::BitMatOr);
 
     // AAPCS64 callee-saves the low 64 bits of v8-v15, and a kernel has no
     // prologue that preserves them. The general file is every caller-saved
@@ -1322,9 +1386,11 @@ impl IsaBackend for Neon {
             LaneOp::SaturatingAdd(x, y) => alu(b, Alu::Uqadd, x, y),
             LaneOp::MatrixRows { .. }
             | LaneOp::MatrixProduct { .. }
-            | LaneOp::LanewiseMatrixProduct { .. }
-            | LaneOp::UnionColumns(_)
-            | LaneOp::UnionProduct { .. } => crate::selection::not_native("a bit matrix product"),
+            | LaneOp::LanewiseMatrixProduct { .. } => {
+                crate::selection::not_native("a bit matrix product")
+            }
+            LaneOp::UnionColumns(word) => union_table(b, word)?,
+            LaneOp::UnionProduct { low, high, x } => union_product(b, [low, high], x)?,
             LaneOp::Shuffle { table, x } => alu(b, Alu::Tbl, table, x),
             LaneOp::Popcount(x) => {
                 let bytes = lanewise(b, Lanewise::Cnt, x);

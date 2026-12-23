@@ -68,7 +68,7 @@ pub(in crate::emit) enum Alu {
     Umin = 0x6EA0_6C00,
     Eor = 0x6E20_1C00,
     /// `tbl dst.16b, {a.16b}, b.16b`: each byte of `b` replaced by that byte
-    /// of `a`. A byte past fifteen reads zero, and none reaches it here.
+    /// of `a`, or zero for an index past fifteen.
     Tbl = 0x4E00_0000,
 }
 

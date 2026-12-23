@@ -5,6 +5,7 @@ use crate::{
     jit_cache::Schedule,
     shader::{Dialect, Sort, sample},
 };
+use pixelflow_ir::kind::{OpKind, OpSet};
 use pixelflow_ir::{ExprArena, ExprId, Kernel, LatticeShape, arena::BufferDecl};
 use pixelflow_search::runtime::tiles::{PixelCost, TilePlan};
 use std::{
@@ -579,11 +580,13 @@ struct Msl<'a> {
 }
 
 impl Dialect for Msl<'_> {
+    const NATIVE: OpSet = OpSet::EMPTY.with(OpKind::Popcount).with(OpKind::UAddSat);
     const LET: &str = "const auto ";
     const VAR: &str = "auto ";
     const LOOP: &str = "while (true) {";
     const ROUND: &str = "rint";
     const RSQRT: &str = "rsqrt";
+    const POPCOUNT: &str = "popcount";
     const TO_BITS: &str = "as_type<uint>";
     const TO_REAL: &str = "as_type<float>";
     const TO_SIGNED: &str = "as_type<int>";
@@ -598,6 +601,9 @@ impl Dialect for Msl<'_> {
     }
     fn select(no: String, yes: String, cond: String) -> String {
         format!("({cond} ? {yes} : {no})")
+    }
+    fn saturating_add(a: String, b: String) -> String {
+        format!("addsat({a},{b})")
     }
     fn uniform(&self, slot: usize) -> String {
         // The tile quotient precedes user slots in a runs program.
@@ -700,7 +706,9 @@ fn metal_words_never_pass_through_a_float() {
     let mask = a.push_lit(Lit::Int(-9));
     let mixed = a.push_binary(OpKind::BitXor, word, mask);
     let least = a.push_binary(OpKind::IMin, mixed, word);
-    let root = a.push_binary(OpKind::UAddSat, least, word);
+    let umin = a.push_binary(OpKind::UMin, least, word);
+    let sat = a.push_binary(OpKind::UAddSat, umin, word);
+    let root = a.push_unary(OpKind::Popcount, sat);
     let dialect = Msl {
         arena: &a,
         axes: &[],
@@ -708,7 +716,26 @@ fn metal_words_never_pass_through_a_float() {
     let body = sample(&a, root, dialect, Sort::Word).unwrap().body;
     assert!(body.contains(" ^ "), "{body}");
     assert!(body.contains("as_type<uint>(min(as_type<int>("), "{body}");
-    // The saturating add is word arithmetic, its min the unsigned one.
     assert!(body.contains("= min(v"), "{body}");
+    assert!(body.contains("= addsat(v"), "{body}");
+    assert!(body.contains("= popcount(v"), "{body}");
     assert!(!body.contains("as_type<float>"), "{body}");
+}
+
+/// MSL uses native `popcount` and `addsat` (including for `Cost::sum_over`
+/// folds).
+#[test]
+fn metal_emits_native_popcount_and_addsat() {
+    use pixelflow_ir::Cost;
+    let sum = Cost::sum_over(0..4, |i| i.trunc_to_int().popcount().bits().cost());
+    let kernel = sum.bits().into_kernel();
+    let mut a = ExprArena::new();
+    let root = a.splice_term(kernel.term());
+    let dialect = Msl {
+        arena: &a,
+        axes: &[],
+    };
+    let body = sample(&a, root, dialect, Sort::Word).unwrap().body;
+    assert!(body.contains("popcount("), "{body}");
+    assert!(body.contains("addsat("), "{body}");
 }

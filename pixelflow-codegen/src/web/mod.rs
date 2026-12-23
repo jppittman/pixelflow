@@ -533,6 +533,102 @@ mod tests {
         }
     }
 
+    /// A lane-invariant `BitMatOr` (matrix varying by `y`, operand by `x`) uses
+    /// `i8x16.swizzle` (`0xFD 0x0E`) nibble tables; a per-lane `BitMatOr` does
+    /// not.
+    #[test]
+    fn lane_invariant_bitmat_or_uses_swizzle() {
+        use pixelflow_ir::{
+            OpKind,
+            arena::{BufferDecl, BufferIdentity},
+        };
+        let build = |matrix_axis: u8| {
+            let mut a = ExprArena::new();
+            let axis = a.push_var(matrix_axis);
+            let x = a.push_var(0);
+            let zero = a.push_const(0.);
+            let [m0, m1, operand] = [(axis, 4u32), (axis, 4u32), (x, 16u32)].map(|(idx, width)| {
+                let table = a.declare_buffer(BufferDecl {
+                    id: BufferIdentity::mint(),
+                    width,
+                    height: 1,
+                });
+                let word = a.push_gather(table, idx, zero);
+                a.push_unary(OpKind::Bits, word)
+            });
+            let root = a.push_ternary(OpKind::BitMatOr, m0, m1, operand);
+            executable(&a, root, LatticeShape::new([16, 4])).unwrap()
+        };
+        const SWIZZLE: [u8; 2] = [0xFD, 0x0E];
+        let invariant = build(1);
+        assert!(invariant.windows(SWIZZLE.len()).any(|code| code == SWIZZLE));
+        let per_lane = build(0);
+        assert!(!per_lane.windows(SWIZZLE.len()).any(|code| code == SWIZZLE));
+    }
+
+    /// Lane-invariant `BitMatOr` through `i8x16.swizzle` matches the scalar
+    /// definition across random 8x8 matrices and all 4 lanes.
+    #[test]
+    #[ignore = "requires Node.js with Wasm SIMD"]
+    fn lane_invariant_bitmat_or_computes_what_scalar_code_says() {
+        use pixelflow_ir::{
+            OpKind,
+            arena::{BufferDecl, BufferIdentity},
+        };
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let zero = a.push_const(0.);
+        let [m0, m1, operand] = [(y, 4u32), (y, 4u32), (x, 16u32)].map(|(idx, width)| {
+            let table = a.declare_buffer(BufferDecl {
+                id: BufferIdentity::mint(),
+                width,
+                height: 1,
+            });
+            let word = a.push_gather(table, idx, zero);
+            a.push_unary(OpKind::Bits, word)
+        });
+        let root = a.push_ternary(OpKind::BitMatOr, m0, m1, operand);
+        let module = executable(&a, root, LatticeShape::new([16, 4])).unwrap();
+        let script = r#"
+            const assert = require("node:assert/strict");
+            const memory = new WebAssembly.Memory({initial:1, maximum:1, shared:true});
+            const code = new WebAssembly.Module(require("node:fs").readFileSync(0));
+            const {collapse} = new WebAssembly.Instance(code,{env:{memory}}).exports;
+            new Uint32Array(memory.buffer,8,3).set([64,128,192]);
+            const m0 = new Uint32Array(memory.buffer,64,4);
+            const m1 = new Uint32Array(memory.buffer,128,4);
+            const xs = new Uint32Array(memory.buffer,192,16);
+            const out = new Uint32Array(memory.buffer,512,64);
+            let seed = 0x2545f491;
+            const next = () => {
+                seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5;
+                return seed >>> 0;
+            };
+            for (let turn=0; turn<32; turn++) {
+                for (let row=0; row<4; row++) { m0[row] = next(); m1[row] = next(); }
+                for (let col=0; col<16; col++) { xs[col] = next(); }
+                collapse(0,16,8,0,512);
+                for (let row=0; row<4; row++) {
+                    const m = BigInt(m0[row]) | BigInt(m1[row]) << 32n;
+                    for (let col=0; col<16; col++) {
+                        const x = xs[col];
+                        let want = 0;
+                        for (let bit=0; bit<32; bit++) {
+                            const [k, r] = [bit >> 3, bit & 7];
+                            let y = 0;
+                            for (let c=0; c<8; c++)
+                                y = y | (Number(m >> BigInt(8*c + r) & 1n) & (x >>> (8*k + c)) & 1);
+                            want |= y << bit;
+                        }
+                        assert.equal(out[row * 16 + col], want >>> 0, `row=${row}, col=${col}`);
+                    }
+                }
+            }
+        "#;
+        run_simd(&module, script);
+    }
+
     /// A fold's step is no node, so the selector itself writes a saturating
     /// sum in word arithmetic on SIMD128, which has no such 32-bit add.
     #[test]

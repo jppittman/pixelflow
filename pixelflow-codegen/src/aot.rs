@@ -365,6 +365,34 @@ mod tests {
         }
     }
 
+    /// Whether `code` holds a NEON 1-register `TBL Vd.16B, {Vn.16B}, Vm.16B`:
+    /// fixed bits `0100_1110_000m_mmmm_0000_00nn_nnnd_dddd`.
+    fn holds_neon_tbl(code: &[u8]) -> bool {
+        const MASK: u32 = 0xFFE0_FC00;
+        const OPCODE: u32 = 0x4E00_0000;
+        code.as_chunks::<4>()
+            .0
+            .iter()
+            .any(|&w| u32::from_le_bytes(w) & MASK == OPCODE)
+    }
+
+    /// On NEON, a lane-invariant `BitMatOr` (`ByRow`) compiles to `TBL` nibble
+    /// lookups, while a per-lane `BitMatOr` (`ByLane`) and `BitMatXor` lower to
+    /// word arithmetic.
+    #[test]
+    fn neon_bitmat_or_uses_tbl_only_when_matrix_is_lane_invariant() {
+        for (matrix, product, uses_tbl) in [
+            (Matrix::ByRow, OR.0, true),
+            (Matrix::ByLane, OR.0, false),
+            (Matrix::ByRow, XOR.0, false),
+            (Matrix::ByLane, XOR.0, false),
+        ] {
+            let kernel = product_kernel(matrix, product);
+            let code = emitted(&kernel, Target::Neon).code;
+            assert_eq!(holds_neon_tbl(&code), uses_tbl, "{matrix:?}");
+        }
+    }
+
     /// The law: for one target, linked bytes are the JIT's. The process's own
     /// target is its tier's guaranteed one unless it has an optional feature,
     /// and then only a kernel the feature serves is emitted differently.

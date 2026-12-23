@@ -1,5 +1,6 @@
 //! One shader dialect for pixel centers and integer lattice coordinates.
 use crate::shader::{Dialect, Sort, sample};
+use pixelflow_ir::kind::{OpKind, OpSet};
 use pixelflow_ir::{ExprArena, ExprId};
 const HEADER: &str = r#"
 @group(0) @binding(0) var<storage,read> args: array<f32>;
@@ -19,11 +20,13 @@ pub(super) struct Wgsl<'a> {
 }
 
 impl Dialect for Wgsl<'_> {
+    const NATIVE: OpSet = OpSet::EMPTY.with(OpKind::Popcount);
     const LET: &str = "let ";
     const VAR: &str = "var ";
     const LOOP: &str = "loop {";
     const ROUND: &str = "round";
     const RSQRT: &str = "inverseSqrt";
+    const POPCOUNT: &str = "countOneBits";
     const TO_BITS: &str = "bitcast<u32>";
     const TO_REAL: &str = "bitcast<f32>";
     const TO_SIGNED: &str = "bitcast<i32>";
@@ -259,6 +262,32 @@ mod tests {
             assert_eq!(count(" * v"), 8, "{op:?}: {wgsl}");
             assert_eq!(count(join), 7, "{op:?}: {wgsl}");
         }
+    }
+
+    /// WGSL has `countOneBits` for `Popcount`, while `UAddSat` still lowers to
+    /// word arithmetic.
+    #[test]
+    fn wgsl_emits_native_popcount_and_lowers_uaddsat() {
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let word = a.push_unary(OpKind::TruncToInt, x);
+        let bits = a.push_unary(OpKind::Popcount, word);
+        let root = a.push_binary(OpKind::UAddSat, bits, word);
+        let wgsl = compute(
+            &a,
+            root,
+            [4, 2],
+            Wgsl {
+                tables: &[],
+                planes: &[],
+            },
+            ComputeKind::WordPixels,
+        )
+        .unwrap();
+        assert!(wgsl.contains("= countOneBits(v"), "{wgsl}");
+        assert!(wgsl.contains("= min(v"), "{wgsl}");
+        assert!(!wgsl.contains("addsat"), "{wgsl}");
+        assert!(!wgsl.contains("bitcast<f32>"), "{wgsl}");
     }
 
     #[test]
