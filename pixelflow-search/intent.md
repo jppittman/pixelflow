@@ -12,6 +12,10 @@
 - [Runtime optimization](src/runtime.rs) handles named units, application search, a cache of frozen
   saturations and extraction at the requested lattice shape. A compile-local `Callees` table reuses
   already extracted bodies by immutable kernel key and projected extent.
+  Scalar researchers call `seed_with_witness` to retain source node identities
+  and share the same [conditional alternatives](src/runtime/alternatives.rs)
+  with runtime jobs before any application budget is spent. Named programs
+  require the runtime unit walk.
 - [Application planning](src/runtime/tiles/applications.rs) offers selected exact expansions beside
   priced opaque calls. Exact search can expose parents and composed coordinates. Ordinary terminal
   bodies compete on work, literal arguments and shared factors before the insertion budget is spent.

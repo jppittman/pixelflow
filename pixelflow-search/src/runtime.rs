@@ -1080,6 +1080,30 @@ pub fn runtime_optimizer(shape: LatticeShape) -> Optimizer {
         .for_lattice(shape)
 }
 
+/// Start one scalar runtime search and retain the source correspondence.
+/// Seed the same conditional alternatives that a runtime job sees before
+/// saturation. Synthetic alternatives are absent from the source witness.
+///
+/// # Errors
+///
+/// As with runtime insertion, unadmitted references and applications require
+/// the program's unit walk and are declined here.
+pub fn seed_with_witness(
+    term: Term<'_>,
+    optimizer: &Optimizer,
+) -> Result<(crate::egraph::Saturation, crate::egraph::InsertedWitness), Declined> {
+    use crate::egraph::{Vocabulary, insert_with_witness};
+    let mut graph = optimizer.egraph();
+    let mut witness = insert_with_witness(term, &mut graph, Vocabulary::Runtime)?;
+    witness.root = alternatives::seed_chains(
+        &mut graph,
+        witness.root,
+        false,
+        optimizer.exploration_policy(),
+    );
+    Ok((graph, witness))
+}
+
 /// One structure's saturation, or its decline, shared by every caller that
 /// asks for it.
 type Slot = Arc<OnceLock<Result<Arc<Saturated>, Declined>>>;

@@ -26,6 +26,7 @@
 //! Run:
 //!   `cargo run --release -p pixelflow-pipeline --example exp17_budget_value`
 
+use pixelflow_pipeline::jit_bench::BenchSession;
 use std::collections::HashSet;
 use std::io::{self, Write};
 use std::time::Instant;
@@ -41,7 +42,7 @@ use pixelflow_pipeline::global_refinement::{
     CompactGraphView, GlobalRefinementConfig, ProductionBaseline, ScreeningPolicy,
     run_global_refinement,
 };
-use pixelflow_search::egraph::{ENodeId, RuleIdx, Vocabulary, insert_with_witness};
+use pixelflow_search::egraph::{ENodeId, RuleIdx};
 
 #[path = "support/lattice_fixtures.rs"]
 mod lattice_fixtures;
@@ -67,8 +68,7 @@ fn harvest_episode(
     ce: &CircuitMatrixCircuitEval<'_>,
 ) -> Vec<EpisodeStep> {
     let opt = ProductionBaseline::optimizer(shape);
-    let mut eg = opt.egraph();
-    let ins = insert_with_witness(arena.term(root), &mut eg, Vocabulary::Runtime)
+    let (mut eg, ins) = pixelflow_search::runtime::seed_with_witness(arena.term(root), &opt)
         .expect("budget episode declined at insertion");
     let root_class = ins.root;
     let uniforms = arena.uniforms().to_vec();
@@ -206,6 +206,7 @@ fn eval_oracle_early_stopping(episodes: &[Vec<EpisodeStep>], tol: f64) -> (f64, 
 }
 
 fn main() {
+    let mut session = BenchSession::new();
     let shape = LatticeShape::new([LATTICE_W, LATTICE_H]);
     let vocab = OpVocab::build();
     let cache = KernelSummaryCache::new();
@@ -217,7 +218,7 @@ fn main() {
     // 1. Train budget-free V(P) on strictly disjoint 15-program corpus.
     let train_progs = build_training_programs();
     let (v_eval, n_pairs, train_s) =
-        train_disjoint_value_model(2026_0017, &train_progs, &vocab, shape);
+        train_disjoint_value_model(&mut session, 2026_0017, &train_progs, &vocab, shape);
     println!(
         "[Step 1] Budget-free V(P) trained on {} disjoint programs -> {} pairs in {:.2}s.",
         train_progs.len(),
