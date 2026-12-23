@@ -1,9 +1,9 @@
 //! Backprop PGO v2 — Experiment 18: Budget-Conditioned Action-Value `Q(E, r, B)`
 //! via Forked-Rollout Self-Play.
 //!
-//! This control fits circuit-cost differences. Each fork starts from the
+//! The default control fits circuit-cost differences. Each fork starts from the
 //! same state and runs independently for each remaining budget. All other
-//! legal moves remain available. Only final execution uses hardware timing.
+//! legal moves remain available. The initial evaluator and final execution use hardware timing.
 //!
 //! Caller supplies a hard deterministic application budget `B`. Termination is
 //! strictly deterministic: stop ONLY on quiescence or `remaining_budget == 0`.
@@ -17,8 +17,13 @@
 //!   simplifications, using purely structural circuit & frontier signals (zero
 //!   rule names, zero `RewriteAction` enum matching).
 //!
-//! Run:
-//!   `cargo run --release -p pixelflow-pipeline --example exp18_action_value_rollouts`
+//! Run the control with `cargo run --release -p pixelflow-pipeline --features training --example exp18_action_value_rollouts`.
+//!
+//! Add `-- --hardware 0` to train on timed, production-extracted continuations.
+//! The number is a trial ID for timing order and the shuffle control.
+
+#[path = "support/fork_bench.rs"]
+mod fork_bench;
 
 use std::io::{self, Write};
 use std::time::Instant;
@@ -147,21 +152,36 @@ fn geomean(vals: &[f64]) -> f64 {
 }
 
 fn main() {
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let hardware = match args.as_slice() {
+        [] => None,
+        [flag, trial] if flag == "--hardware" => Some(
+            trial
+                .parse::<u32>()
+                .expect("expected an unsigned trial number"),
+        ),
+        _ => panic!("usage: exp18_action_value_rollouts [--hardware TRIAL]"),
+    };
     let mut session = BenchSession::new();
     let shape = LatticeShape::new([LATTICE_W, LATTICE_H]);
     let vocab = OpVocab::build();
     let cache = KernelSummaryCache::new();
 
     println!("=== Backprop PGO v2 — Experiment 18: Budget-Conditioned Action-Value Q(E, r, B) ===");
-    println!(
-        "[Note] Fork rollout supervision uses the learned proxy V(P) cost model; hardware timing is only used for Step 1 V(P) fitting and final held-out JIT evaluation.\n"
-    );
-
+    if let Some(trial) = hardware {
+        println!(
+            "[Trial {trial}] Native fork labels on the production lattice. Independent nine-round windows."
+        );
+    } else {
+        println!(
+            "[Control] Circuit costs supervise forks. Only the initial V fit and final choices are timed."
+        );
+    }
     // -------------------------------------------------------------------------
     // Step 1: Train budget-free physical cost model V(P) on disjoint train set
     // -------------------------------------------------------------------------
     let train_progs = build_training_programs();
-    let held_shaders = build_held_out_shaders();
+
     let (v_eval, n_v_pairs, v_train_s) =
         train_disjoint_value_model(&mut session, 2026_0018, &train_progs, &vocab, shape);
     println!(
@@ -177,6 +197,12 @@ fn main() {
     };
 
     // -------------------------------------------------------------------------
+    if let Some(trial) = hardware {
+        fork_bench::run(trial, &mut session, &ce, &train_progs, shape);
+        return;
+    }
+    let held_shaders = build_held_out_shaders();
+
     // Step 2: Collect forked rollouts on Train (for fitting) & Held-Out (census)
     // -------------------------------------------------------------------------
     let t_roll = Instant::now();

@@ -30,6 +30,10 @@ specified kernels, targets and shapes.
   or frontier runs out. The [control](examples/exp18_action_value_rollouts.rs)
   learns circuit costs. Production extraction can observe the same graph
   without expanding it.
+  The [hardware experiment](examples/support/fork_bench.rs) prices matched
+  continuations with that extractor. Its second timing window is held out.
+  Compare proxy, measured and label-shuffled fits before considering a
+  change to production search.
 - [Training](src/training/intent.md) owns corpus, split and guide experiments.
   [Journal](src/journal.rs) records revision, diff, corpus, weights,
   environment including the detected ISA target (tier and optional features), and protocol via `ConfigHash`.
