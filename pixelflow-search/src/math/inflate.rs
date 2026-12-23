@@ -476,7 +476,7 @@ pub struct DuplicateRule {
 impl DuplicateRule {
     #[must_use]
     pub fn new(inner: Box<dyn Rewrite>, copy: usize) -> Self {
-        let name = format!("{}#dup{copy}", inner.name());
+        let name = format!("{}#dup{copy}", inner.instance_name());
         Self { inner, name }
     }
 }
@@ -484,6 +484,9 @@ impl DuplicateRule {
 impl Rewrite for DuplicateRule {
     fn name(&self) -> &str {
         &self.name
+    }
+    fn specialization(&self) -> Option<pixelflow_ir::OpKind> {
+        self.inner.specialization()
     }
     fn root_shapes(&self) -> RootShapes {
         self.inner.root_shapes()
@@ -750,6 +753,25 @@ fn build_new_rule_set(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generated_rule_ids_preserve_their_operands() {
+        use crate::egraph::RuleSet;
+
+        for spec in ["dup:248:append", "comp:248:append", "new:95"] {
+            let spec = RuleSetSpec::parse(spec).expect("registered arm");
+            let rules = RuleSet::new(build_rule_set(&spec).expect("build registered arm"));
+            for pos in rules.indices() {
+                let id = rules.id(pos);
+                assert_eq!(
+                    rules.index_of(id),
+                    Some(pos.get()),
+                    "ambiguous {spec:?} rule {}",
+                    crate::egraph::rule_label(rules.rule(pos))
+                );
+            }
+        }
+    }
 
     #[test]
     fn parse_accepts_the_documented_forms() {

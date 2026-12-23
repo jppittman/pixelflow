@@ -34,6 +34,7 @@ use pixelflow_ir::arena::{ExprArena, ExprId};
 use super::graph::EGraph;
 use super::node::{EClassId, ENode};
 use super::rewrite::{Rewrite, RewriteAction, RootShapes, TemplatePattern};
+use super::rules::rule_label;
 
 use pixelflow_ir::OpKind;
 use pixelflow_ir::expr::ExprData;
@@ -201,6 +202,7 @@ fn collect_metavars_arena(arena: &ExprArena, id: ExprId, out: &mut std::collecti
 /// combinator. See the module docs for the matching contract.
 pub struct TemplateRewrite {
     name: String,
+    composed_name: Option<Box<str>>,
     pattern: TemplatePattern,
     /// One past the highest metavariable index used in `lhs`/`rhs` — the
     /// fixed length every produced `bindings` vector has.
@@ -237,6 +239,7 @@ impl TemplateRewrite {
             .map_or(0, |m| m + 1);
         Self {
             name: name.into(),
+            composed_name: None,
             root_shapes: root_shapes_of(lhs),
             pattern,
             metavar_count,
@@ -257,6 +260,10 @@ impl TemplateRewrite {
 impl Rewrite for TemplateRewrite {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn instance_name(&self) -> &str {
+        self.composed_name.as_deref().unwrap_or(&self.name)
     }
 
     fn root_shapes(&self) -> RootShapes {
@@ -563,8 +570,13 @@ impl TemplateRewrite {
             return None;
         }
 
-        let name = format!("{}\u{2218}{}@{position:?}", a.name(), b.name());
-        Some(TemplateRewrite::new(name, arena, final_lhs, final_rhs))
+        // Preserve the registered family fingerprint while keeping the
+        // operands' specializations in the identity used for attribution.
+        let compose = |left: &str, right: &str| format!("{left}\u{2218}{right}@{position:?}");
+        let name = compose(a.name(), b.name());
+        let mut rule = TemplateRewrite::new(name, arena, final_lhs, final_rhs);
+        rule.composed_name = Some(compose(&rule_label(a), &rule_label(b)).into_boxed_str());
+        Some(rule)
     }
 }
 

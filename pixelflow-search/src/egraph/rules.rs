@@ -16,9 +16,9 @@
 //!
 //! The name has to *discriminate*, which family names do not —
 //! [`Rewrite::name`] answers `"commutative"` for all four `Commutative`
-//! instances. [`Rewrite::specialization`] supplies the other half, and
-//! [`rule_label`] is the pair rendered as the canonical, stable string that
-//! [`RuleId`] hashes and that reports should print.
+//! instances. [`rule_label`] pairs [`Rewrite::instance_name`] with
+//! [`Rewrite::specialization`]. Compositions retain both operands’ labels,
+//! including each operator. [`RuleId`] hashes this same label.
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -39,9 +39,10 @@ use super::rewrite::Rewrite;
 /// hashes — the two must not drift, so nothing else may render a rule.
 #[must_use]
 pub fn rule_label(rule: &dyn Rewrite) -> String {
+    let name = rule.instance_name();
     match rule.specialization() {
-        Some(op) => format!("{}({:?})", rule.name(), op),
-        None => String::from(rule.name()),
+        Some(op) => format!("{name}({op:?})"),
+        None => String::from(name),
     }
 }
 
