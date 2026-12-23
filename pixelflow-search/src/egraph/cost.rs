@@ -16,185 +16,21 @@
 
 use super::node::ENode;
 use pixelflow_ir::kind::OpMap;
-use pixelflow_ir::{Fold, FoldHeader, OpKind};
-
-/// The price of a node only legalization can remove: a `Dwrt` the chain rule
-/// did not reach. The term is correct, the calculus left it symbolic, and
-/// `pixelflow_ir::passes::lower_dwrt` will lower it after extraction.
-///
-/// **A legalization price, never an accuracy knob.** It decides one thing:
-/// that extraction takes any derivative the chain rule derived over the
-/// symbolic node, which it must be dear enough to do.
-///
-/// Finite rather than a sentinel, for the reason [`CostModel::node_op_cost`]
-/// gives at its `Dwrt` arm: extraction must be able to *keep* the node and
-/// hand it on, and a saturating price makes the DP's claim disagree with the
-/// recomputed price of the term it names.
-pub(crate) const LEGALIZATION_PRICE: usize = 1000;
+use pixelflow_ir::{Fold, FoldHeader, OpKind, PlatformCostVector};
 
 // ============================================================================
 // Latency Prior — single source of truth
 // ============================================================================
 
-/// Handcrafted per-op cycle-latency estimates, indexed by `OpKind::index()`.
+/// Handcrafted per-op cycle-latency estimates, indexed by [`OpKind`].
 ///
-/// This is the ONE place these numbers are allowed to live. Both the static
-/// [`CostModel`] (via [`CostModel::latency_prior`]) and the Guide's op
-/// embedding initialization
-/// (`nnue::factored::OpEmbeddings::init_with_latency_prior`) derive their
-/// costs from this table so the two representations cannot drift apart. If
-/// you're tempted to hand-tune a number in one place, change it here instead.
-///
-/// Handcrafted cycle estimates, one per op.
-///
-/// Written as an exhaustive `match` rather than a positional per-op array.
-/// The array form aligned to the discriminants only
-/// by convention, nothing checked the convention, and it drifted: while the
-/// discriminants had gaps the table was written densely, so 13 of 50 ops read
-/// their neighbour's cycle count. `Dwrt` came back 10 instead of 1000 — cheap
-/// enough for extraction to pick an unlowered derivative, which is exactly what
-/// the 1000 exists to prevent — and `Shr`, which `expand_log2` emits, came back
-/// 1000 instead of 1.
-///
-/// A `match` cannot drift: adding an op is a compile error until it is priced.
-///
-/// # Measured basis (2026-08-10, Apple M2 Max, aarch64 NEON JIT)
-///
-/// The non-trivial entries below are **measured, not guessed**: serial chains
-/// of K=8 vs K=32 applications of each op, JIT-compiled through
-/// `compile` (so transcendentals are timed in their
-/// `expand_transcendentals` lowered form — the form this table is actually
-/// pricing) and timed under `BenchMode::Latency`; the per-stage slope cancels
-/// call overhead exactly.
-///
-/// **The transcendental entries are stale as of the Horner fusion.**
-/// `passes::horner_step` now emits one `MulAdd` where it emitted `Mul` + `Add`,
-/// so every polynomial expansion lost ~5 ops (`sin`: 5 mul + 5 add → 5
-/// `MulAdd`) and each affected entry below now prices a lowering that no longer
-/// exists. Extraction is *unaffected* — the e-graph runs before that lowering
-/// and reads `Sin` as one node with the cost named here, so nothing it chooses
-/// has changed (`optimizer_equivalence` digests identically) — but the numbers
-/// are now upper bounds, which biases extraction mildly *against*
-/// transcendentals. Re-deriving them is a measurement, not a guess: rerun
-/// `pixelflow-pipeline/examples/measure_latency_prior.rs` per its protocol. Units are normalized so `Add = 4` (the table's
-/// historical unit; measured FADD slope 0.87ns/stage ≈ 3 real cycles at
-/// ~3.4GHz). Two independent runs agreed within 3% on every corrected entry.
-/// Protocol: `pixelflow-pipeline/examples/measure_latency_prior.rs`.
-///
-/// The headline correction: `Pow` was priced 12 — cheaper than a hardware
-/// `Sqrt` at 15 — but `expand_transcendentals` lowers `Pow(a,b)` to
-/// `exp2(b·log2 a)`, two bit-manipulation polynomial kernels. Measured: 196
-/// (and the measurement is internally consistent: Log2 121 + Mul 5 + Exp2 69
-/// ≈ 196, likewise Ln ≈ Log2+Mul, Asin ≈ Atan2+Sqrt+Mul+Sub). With the old
-/// table, extraction preferred `Pow(x, 0.5)` over `Sqrt(x)` — a measured
-/// 2.8x kernel slowdown shipped by the DEFAULT cost model.
-///
-/// Also corrected by the same measurement: `Recip` (10 → 16) and `Rsqrt`
-/// (5 → 21) are *slower* serially than the hardware `Div` (11) and `Sqrt`
-/// (15) they approximate on this backend — the NEON lowering is
-/// estimate + Newton steps, a serial chain, not a cheap single instruction.
-///
-/// Caveat: measured on one machine (aarch64 NEON). The lowered subgraphs are
-/// the same shape on x86, so the ordering is expected to transfer, but the
-/// exact ratios are host-specific — see `cargo xtask isa-matrix`.
+/// Delegates to [`PlatformCostVector::NEUTRAL`] in `pixelflow-ir`, the ONE
+/// canonical neutral baseline shared across `pixelflow-ir`, `pixelflow-search`
+/// (including `nnue::factored::OpEmbeddings::init_with_latency_prior`), and
+/// `pixelflow-codegen`.
 #[must_use]
 pub fn latency_prior_cycles() -> OpMap<usize> {
-    OpMap::from_fn(|op| match op {
-        OpKind::Var => 0,     // free
-        OpKind::Const => 0,   // free
-        OpKind::Param => 0,   // free: a leaf
-        OpKind::Add => 4,     // measured 4.0 (anchor)
-        OpKind::Sub => 4,     // measured 4.0
-        OpKind::Mul => 5,     // measured 5.3
-        OpKind::Div => 11,    // measured 11.3 (was 15)
-        OpKind::Neg => 3,     // measured 3.1 (was 1)
-        OpKind::Sqrt => 15,   // measured 14.5
-        OpKind::Rsqrt => 21,  // measured 21.5 — estimate + NR chain (was 5)
-        OpKind::Abs => 3,     // measured 3.1 (was 1)
-        OpKind::Min => 3,     // measured 2.7 (was 4)
-        OpKind::Max => 3,     // measured 2.7 (was 4)
-        OpKind::MulAdd => 5,  // fused; measured 5.5, kept at Mul parity
-        OpKind::Recip => 16,  // measured 16.0 — estimate + NR chain (was 10)
-        OpKind::Floor => 4,   // measured ~4
-        OpKind::Ceil => 4,    // measured 4.3
-        OpKind::Round => 4,   // measured 4.3
-        OpKind::Sin => 70,    // measured 70.6 (was 10)
-        OpKind::Cos => 75,    // measured 74.8 (was 10)
-        OpKind::Tan => 87,    // measured 86.8 (was 10)
-        OpKind::Asin => 103,  // measured 102.8 (was 10)
-        OpKind::Acos => 103,  // measured 102.9 (was 10)
-        OpKind::Atan => 79,   // measured 79.3 (was 10)
-        OpKind::Exp => 75,    // measured 74.7 (was 10)
-        OpKind::Exp2 => 69,   // measured 69.1 (was 10)
-        OpKind::Ln => 128,    // measured 127.6 (was 10)
-        OpKind::Log2 => 122,  // measured 122.0 (was 10)
-        OpKind::Log10 => 134, // measured 133.6 (was 10)
-        OpKind::Atan2 => 79,  // measured 78.8 (was 10)
-        OpKind::Pow => 196,   // measured 196.2 ≈ Log2 + Mul + Exp2 (was 12)
-        OpKind::Lt => 3,
-        OpKind::Le => 3,
-        OpKind::Gt => 3,
-        OpKind::Ge => 3,
-        OpKind::Eq => 3,
-        OpKind::Ne => 3,
-        OpKind::If => 4, // the select; the arms are averaged where the DP adds them (`extract.rs`'s `below`)
-        OpKind::Tuple => 0, // free (structural)
-        OpKind::TruncToInt => 1, // cvttps2dq
-        OpKind::IntToFloat => 1, // cvtdq2ps
-        OpKind::IAdd => 1, // paddd
-        OpKind::Shl => 1,
-        OpKind::Shr => 1,
-        OpKind::BitAnd => 1,
-        OpKind::BitOr => 1,
-        // Estimates, not measurements: each is one instruction, and the
-        // 32-bit multiply is the one with a multiplier's latency (two passes of
-        // it on most x86 cores). `measure_latency_prior` has not been run for them.
-        OpKind::BitXor => 1,
-        OpKind::ISub => 1,
-        OpKind::IMin => 1,
-        OpKind::IMax => 1,
-        OpKind::Sar => 1,
-        OpKind::IMul => 10,
-        // Estimates too: a hoisted table row and one byte shuffle, and the
-        // bit count, which is a dozen word ops where a target has no
-        // instruction for it (`passes::legalize_back`).
-        OpKind::Popcount => 12,
-        OpKind::Lookup => 12,
-        OpKind::RawLookup => 12,
-        // Estimates: one instruction each on NEON, and the saturating add is
-        // three word ops where a target lacks it.
-        OpKind::UMin => 1,
-        OpKind::UAddSat => 3,
-        // An estimate, of the expansion: which targets have a shorter form is
-        // theirs to know, and one prior serves them all. It is eight
-        // independent rounds of four word ops once the columns are taken from
-        // the matrix. The rounds overlap, so it is less than their sum.
-        OpKind::BitMatXor => 40,
-        OpKind::BitMatOr => 40,
-        // A reinterpretation is the same register: `program/lower.rs` maps
-        // the node to its operand and no backend emits anything for it. Zero
-        // is its price, not the absence of one — a positive cost would steer
-        // extraction away from a form that spells out a reinterpretation the
-        // hardware performs for free either way.
-        OpKind::Bits => 0,
-        OpKind::Float => 0,
-        OpKind::Dwrt => LEGALIZATION_PRICE,
-        OpKind::Buffer => 0,     // leaf, free
-        OpKind::Gather => 10,    // memory read
-        OpKind::RawGather => 10, // primitive memory read
-        // A fold's cost depends on its trip count, its monoid and its body,
-        // and an `OpKind` carries none of them; `CostModel::fold_cost` is
-        // where it is priced. Zero here is not a price, only the absence of
-        // one: codegen's guard analysis once read it as the price of a whole
-        // loop, and refused a branch over a 64-trip fold as too cheap to be
-        // worth one; no arm is priced now. (It said "lowered (unrolled)
-        // before costing" while folds were unrolled before saturation. They
-        // no longer are: codegen emits a surviving fold as a loop.)
-        OpKind::Reduce => 0,
-        // A leaf like Buffer: its one broadcast load lands in the per-call
-        // prologue, which the per-sample cost model does not see.
-        OpKind::Uniform => 0,
-    })
+    *PlatformCostVector::NEUTRAL.ops()
 }
 
 // ============================================================================
@@ -269,14 +105,14 @@ pub const DEFAULT_UNKNOWN_TRIPS: u64 = 32;
 
 /// Cost model indexed by OpKind.
 ///
-/// Uses [`OpMap`] internally for O(1) lookup.
-/// Includes depth penalty for compile-time optimization.
+/// Backed by a fixed-shape [`PlatformCostVector`] for O(1) per-op lookup plus
+/// target branch and guard-threshold slots.
 #[derive(Clone, Debug)]
 pub struct CostModel {
     /// Decision rows applied after op lookup.
     pub extraction: super::decision::Extraction,
-    /// Cost per operation.
-    costs: OpMap<usize>,
+    /// Fixed-shape platform cost vector (all op costs + branch/guard slots).
+    platform: PlatformCostVector,
     /// Depth at which to start applying penalties.
     pub depth_threshold: usize,
     /// Penalty per depth level beyond threshold.
@@ -305,20 +141,26 @@ impl CostModel {
         Self::latency_prior()
     }
 
-    /// Create a cost model from the handcrafted latency-prior cycle table.
-    ///
-    /// Source of truth: `latency_prior_cycles`, shared with
-    /// `nnue::factored::OpEmbeddings::init_with_latency_prior` so the static
-    /// table and the Guide's op-embedding prior cannot drift apart.
+    /// Construct a cost model directly from a fixed-shape [`PlatformCostVector`].
     #[must_use]
-    pub fn latency_prior() -> Self {
+    pub fn from_platform_vector(platform: PlatformCostVector) -> Self {
         Self {
-            costs: latency_prior_cycles(),
+            platform,
             depth_threshold: 1024, // Effectively disabled
             depth_penalty: 0,
             unknown_trips: DEFAULT_UNKNOWN_TRIPS,
             extraction: super::decision::Extraction::DEFAULT,
         }
+    }
+
+    /// Create a cost model from the neutral/default latency-prior vector.
+    ///
+    /// Source of truth: [`PlatformCostVector::NEUTRAL`], shared with
+    /// `nnue::factored::OpEmbeddings::init_with_latency_prior` so the static
+    /// table and the Guide's op-embedding prior cannot drift apart.
+    #[must_use]
+    pub fn latency_prior() -> Self {
+        Self::from_platform_vector(PlatformCostVector::NEUTRAL)
     }
 
     /// Set the fallback trip observation for a value-bounded fold.
@@ -331,6 +173,21 @@ impl CostModel {
         }
     }
 
+    /// Override the branch/divergence cost (in cycles) for coalesced demand
+    /// unions.
+    #[must_use]
+    pub fn with_branch_cycles(mut self, branch_cycles: usize) -> Self {
+        self.platform = self.platform.with_branch_cycles(branch_cycles);
+        self
+    }
+
+    /// Override the minimum pure-ALU work threshold for single-edge guards.
+    #[must_use]
+    pub fn with_guard_edge_min_work(mut self, guard_edge_min_work: usize) -> Self {
+        self.platform = self.platform.with_guard_edge_min_work(guard_edge_min_work);
+        self
+    }
+
     /// Create an all-zero cost model.
     ///
     /// Every expression costs nothing, so extraction can't distinguish
@@ -339,13 +196,7 @@ impl CostModel {
     /// independent of any particular cost table.
     #[must_use]
     pub fn zero() -> Self {
-        Self {
-            costs: OpMap::splat(0),
-            depth_threshold: 1024, // Effectively disabled
-            depth_penalty: 0,
-            unknown_trips: DEFAULT_UNKNOWN_TRIPS,
-            extraction: super::decision::Extraction::DEFAULT,
-        }
+        Self::from_platform_vector(PlatformCostVector::ZERO)
     }
 
     /// Create with aggressive depth penalty for complex kernels.
@@ -366,24 +217,46 @@ impl CostModel {
     #[inline]
     #[must_use]
     pub fn cost(&self, op: OpKind) -> usize {
-        self.costs[op]
+        self.platform.op_cost(op)
     }
 
     /// Set cost for an OpKind.
     #[inline]
     pub fn set_cost(&mut self, op: OpKind, cost: usize) {
-        self.costs[op] = cost;
+        self.platform.ops_mut()[op] = cost;
+    }
+
+    /// Underlying fixed-shape platform cost vector.
+    #[inline]
+    #[must_use]
+    pub fn platform_vector(&self) -> &PlatformCostVector {
+        &self.platform
+    }
+
+    /// Target branch/divergence overhead (in cycles) for coalesced demand unions.
+    #[inline]
+    #[must_use]
+    pub fn branch_cycles(&self) -> usize {
+        self.platform.branch_cycles()
+    }
+
+    /// Minimum pure-ALU work (in cycles) required before a single-edge guard
+    /// emits a branch. Trapping memory ops and loops are always guarded.
+    #[inline]
+    #[must_use]
+    pub fn guard_edge_min_work(&self) -> usize {
+        self.platform.guard_edge_min_work()
     }
 
     /// Get the raw costs array.
     #[must_use]
     pub fn costs(&self) -> &OpMap<usize> {
-        &self.costs
+        self.platform.ops()
     }
 
     /// Get mutable reference to costs array.
     pub fn costs_mut(&mut self) -> &mut OpMap<usize> {
-        &mut self.costs
+        self.platform.ops_mut()
     }
 
     /// Calculate the hinge penalty for a given depth.

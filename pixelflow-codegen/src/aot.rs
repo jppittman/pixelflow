@@ -388,7 +388,7 @@ mod tests {
             (Matrix::ByLane, XOR.0, false),
         ] {
             let kernel = product_kernel(matrix, product);
-            let code = emitted(&kernel, Target::Neon).code;
+            let code = emitted(&kernel, Isa::Neon.guaranteed()).code;
             assert_eq!(holds_neon_tbl(&code), uses_tbl, "{matrix:?}");
         }
     }

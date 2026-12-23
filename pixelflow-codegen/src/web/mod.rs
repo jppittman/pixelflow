@@ -2,7 +2,9 @@
 //! canonical argument order and contiguous, read-only f32 table image.
 mod wasm;
 use pixelflow_ir::{ExprArena, ExprId, Kernel, LatticeShape, Uniform};
-pub use wasm::simd_bytes;
+#[allow(unused_imports)]
+pub(crate) use wasm::search_model;
+pub use wasm::{cost_model, cost_vector, simd_bytes};
 type Error = Box<dyn std::error::Error>;
 
 /// A browser program with its linked input data.
@@ -62,6 +64,9 @@ struct Browser;
 impl crate::backend::Backend for Browser {
     type Program = Graph;
     type Error = Error;
+    fn search_model(&self) -> &'static pixelflow_search::egraph::decision::SearchModel {
+        wasm::search_model()
+    }
     fn emit(
         &self,
         arena: &ExprArena,

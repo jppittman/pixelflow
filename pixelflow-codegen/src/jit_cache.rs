@@ -305,6 +305,9 @@ impl PixelCost for Cpu {
 impl Backend for Cpu {
     type Program = emit::CompileResult;
     type Error = CompileError;
+    fn search_model(&self) -> &'static pixelflow_search::egraph::decision::SearchModel {
+        crate::platform_search_model()
+    }
     fn emit(
         &self,
         arena: &ExprArena,

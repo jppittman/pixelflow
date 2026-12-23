@@ -41,6 +41,18 @@ impl SearchModel {
         &MODEL
     }
 
+    /// Build a search model whose expression costs and cache/call matrix both
+    /// derive from the same platform [`CostModel`].
+    #[must_use]
+    pub fn from_cost_model(costs: CostModel) -> Self {
+        let calls = DecisionMatrix::from_cost_model(&costs);
+        Self {
+            costs,
+            calls,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn trace(&self) -> &Trace {
         &self.costs.extraction.trace
     }

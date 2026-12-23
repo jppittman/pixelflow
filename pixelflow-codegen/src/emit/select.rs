@@ -17,6 +17,7 @@ pub(super) struct Native<B: IsaBackend> {
     b: Builder<B>,
     entry: Entry,
     loops: Vec<(usize, Trips)>,
+    cost_vector: &'static pixelflow_ir::PlatformCostVector,
 }
 
 pub(super) struct Loop {
@@ -36,13 +37,14 @@ impl Loop {
 }
 
 impl<B: IsaBackend> Native<B> {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(cost_vector: &'static pixelflow_ir::PlatformCostVector) -> Self {
         let (mut b, entry) = Builder::new();
         B::enter(&mut b);
         Self {
             b,
             entry,
             loops: Vec::new(),
+            cost_vector,
         }
     }
     /// Start a loop with one block parameter per seed. The back edge
@@ -95,6 +97,9 @@ impl<B: IsaBackend> Selection for Native<B> {
     type Loop = Loop;
     const COLUMN_BATCHES: u32 = B::COLUMN_BATCHES;
     const NATIVE: OpSet = B::NATIVE;
+    fn cost_vector(&self) -> &'static pixelflow_ir::PlatformCostVector {
+        self.cost_vector
+    }
     fn finish(mut self, scheduled: Vec<u64>, batches: u32) -> Self::Output {
         assert!(self.loops.is_empty(), "unclosed loop");
         B::ret(&mut self.b);

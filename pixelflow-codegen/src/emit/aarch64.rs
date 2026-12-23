@@ -1233,6 +1233,25 @@ fn reaches(offset: u64) -> bool {
     offset <= u64::from(MAX_IMM12 * Q_BYTES)
 }
 
+/// Fixed-shape platform cost vector for aarch64 NEON (Apple Silicon).
+///
+/// Anchored to the measured M2 Max NEON latency prior, with native instruction
+/// prices for `Lookup` (`TBL`), `Popcount` (`CNT` + pairwise adds), `UAddSat`
+/// (`UQADD`), nibble-table `BitMatOr` (`TBL`), and single-instruction `IMul`
+/// (`MUL .4S`), while `BitMatXor` carries its software-emulated word-arithmetic
+/// cost.
+pub(super) const COST_VECTOR: pixelflow_ir::PlatformCostVector =
+    pixelflow_ir::PlatformCostVector::NEUTRAL
+        .with_op(pixelflow_ir::OpKind::IMul, 3)
+        .with_op(pixelflow_ir::OpKind::Lookup, 4)
+        .with_op(pixelflow_ir::OpKind::RawLookup, 4)
+        .with_op(pixelflow_ir::OpKind::Popcount, 4)
+        .with_op(pixelflow_ir::OpKind::UAddSat, 1)
+        .with_op(pixelflow_ir::OpKind::BitMatXor, 40)
+        .with_op(pixelflow_ir::OpKind::BitMatOr, 10)
+        .with_branch_cycles(16)
+        .with_guard_edge_min_work(0);
+
 impl IsaBackend for Neon {
     type Inst<S: Stage> = Inst<S>;
     type Constant = PoolEntry;

@@ -818,11 +818,47 @@ where
     F: FnOnce(u32, OpSet) -> P,
 {
     let front = |lanes| front(lanes, native_ops(target));
+    let costs = cost_vector(target);
     match target.isa() {
-        Isa::Avx2 => compile_on::<avx2::Avx2, P, _>(front, input),
-        Isa::Avx512 => compile_on::<avx512::Avx512, P, _>(front, input),
-        Isa::Neon => compile_on::<aarch64::Neon, P, _>(front, input),
+        Isa::Avx2 => compile_on::<avx2::Avx2, P, _>(front, input, costs),
+        Isa::Avx512 => compile_on::<avx512::Avx512, P, _>(front, input, costs),
+        Isa::Neon => compile_on::<aarch64::Neon, P, _>(front, input, costs),
     }
+}
+
+/// Compute the fixed-shape platform cost vector for `target`: its tier's base
+/// vector with each enabled optional CPU feature's native price applied.
+#[must_use]
+fn build_cost_vector(target: isa::Target) -> pixelflow_ir::PlatformCostVector {
+    let base = match target.isa() {
+        Isa::Avx2 => avx2::COST_VECTOR,
+        Isa::Avx512 => avx512::COST_VECTOR,
+        Isa::Neon => aarch64::COST_VECTOR,
+    };
+    target.features().fold(base, apply_feature_cost)
+}
+
+/// Apply the native op cost unlocked by one optional CPU [`Feature`]. Mirrors
+/// [`feature_ops`].
+const fn apply_feature_cost(
+    vec: pixelflow_ir::PlatformCostVector,
+    feature: Feature,
+) -> pixelflow_ir::PlatformCostVector {
+    match feature {
+        // `vgf2p8affineqb` computes BitMatXor in one vector instruction.
+        Feature::Gfni => vec.with_op(OpKind::BitMatXor, 5),
+        // `vpopcntd` computes 16-lane Popcount in one 512-bit vector instruction.
+        Feature::Vpopcntdq => vec.with_op(OpKind::Popcount, 3),
+    }
+}
+
+/// Fixed-shape platform cost vector for `target` (including any enabled
+/// optional CPU features such as GFNI and VPOPCNTDQ).
+#[must_use]
+pub(crate) fn cost_vector(target: isa::Target) -> &'static pixelflow_ir::PlatformCostVector {
+    static VECTORS: [std::sync::OnceLock<pixelflow_ir::PlatformCostVector>;
+        isa::Target::SLOT_COUNT] = [const { std::sync::OnceLock::new() }; isa::Target::SLOT_COUNT];
+    VECTORS[target.slot_index()].get_or_init(|| build_cost_vector(target))
 }
 
 /// Bytes in one vector register of `isa`'s backend: the batch the lattice's
@@ -872,7 +908,11 @@ fn lanes_of<B: IsaBackend>() -> u32 {
 
 /// `front` at `B`'s lane count, then select, allocate, assemble: the chain on
 /// one backend.
-fn compile_on<B, P, F>(front: F, input: P::Input) -> Result<Machine, CompileError>
+fn compile_on<B, P, F>(
+    front: F,
+    input: P::Input,
+    cost_vector: &'static pixelflow_ir::PlatformCostVector,
+) -> Result<Machine, CompileError>
 where
     B: IsaBackend,
     P: Pass<Output = ScopedSchedule<Flow>>,
@@ -882,7 +922,9 @@ where
     let mut frame = regalloc::resource::Frame::empty(B::FILE.vector_bytes());
     let frame_bytes = FrameBytes::pending();
     front(lanes_of::<B>())
-        .then(crate::selection::Select(select::Native::<B>::new()))
+        .then(crate::selection::Select(select::Native::<B>::new(
+            cost_vector,
+        )))
         .then(regalloc::LinearScan {
             pool: &pool,
             frame: &mut frame,
@@ -965,9 +1007,30 @@ mod tests {
             .then(crate::schedule::Lower)
             .run(term)
             .expect("legalize");
-        let mut result = compile_on::<B, _, _>(|_| scoped, lowered)?.load()?;
+        let cost_vector = isa::target().cost_vector();
+        let mut result = compile_on::<B, _, _>(|_| scoped, lowered, cost_vector)?.load()?;
         result.code.tables = term.env().buffers.len();
         Ok(result)
+    }
+
+    /// Every op a target's [`native_ops`] claims a hardware instruction for
+    /// must be priced strictly below the software-emulated neutral baseline in
+    /// that target's [`cost_vector`].
+    #[test]
+    fn every_native_op_is_priced_below_the_neutral_software_fallback() {
+        let neutral = pixelflow_ir::PlatformCostVector::NEUTRAL;
+        for (_, name) in isa::PROFILES {
+            let target = isa::Target::parse(name).expect("a target");
+            let costs = cost_vector(target);
+            for op in native_ops(target).iter() {
+                assert!(
+                    costs.op_cost(op) < neutral.op_cost(op),
+                    "{name}: native {op:?} priced {} >= neutral {}",
+                    costs.op_cost(op),
+                    neutral.op_cost(op),
+                );
+            }
+        }
     }
 
     /// [`feature_ops`]' limit: two sources for one op on one tier would emit
@@ -3155,7 +3218,7 @@ mod tests {
             .then(crate::schedule::Lower)
             .run(term)
             .expect("legalize");
-        compile_on::<B, _, _>(|_| scoped, lowered)
+        compile_on::<B, _, _>(|_| scoped, lowered, crate::platform_cost_vector())
     }
 
     /// Helper: check `LinearScan` FMA re-tying on any x86 tier (`Avx2` or
@@ -3166,7 +3229,7 @@ mod tests {
     ///   `dst == src3`, zero copies, no double-remove from `held`
     /// - `x * y + x` where `y` dies and `x` lives -> `FmaForm::R213`, zero copies
     /// - `a * b + c` where all three live -> `FmaForm::R231` with one copy
-    fn assert_x86_fma_retie<B: x86_64::X86<Held = Value<Vector>>>() {
+    fn assert_x86_fma_retie<B: x86_64::X86>() {
         use x86_64::{FmaForm, Inst, Op};
 
         let make_inputs = |b: &mut build::Builder<B>, entry: Entry| {

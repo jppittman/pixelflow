@@ -4,9 +4,7 @@
 use super::ownership::{FoldReads, Ownership, Positions, reads};
 use super::{ArmBlock, Def, Guard, IfArm, Item, ScheduledOp, ValueId, all_operands};
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
-use pixelflow_ir::OpKind;
-use pixelflow_search::egraph::CostModel;
-use std::sync::LazyLock;
+use pixelflow_ir::{OpKind, PlatformCostVector};
 
 pub(crate) type Paths = Arc<BTreeMap<ValueId, IfArm>>;
 
@@ -187,26 +185,47 @@ impl Unions {
     }
 }
 
-/// Historical CPU branch allowance from the pre-#1360 selector. This is a
-/// heuristic for a new branch. GPU divergence costs can differ.
-const BRANCH_CYCLES: usize = 16;
-
 impl ArmBlock {
-    /// Only extra unions over pure lane arithmetic may run unconditionally.
-    /// Price the whole coalesced block once. The final blends happen either way.
-    pub(crate) fn needs_guard(&self, schedule: &[Def]) -> bool {
-        let Guard::Any(paths) = &self.guard else {
-            return true;
+    /// Decide whether this guarded block warrants emitting a branch under the
+    /// target's [`PlatformCostVector`].
+    ///
+    /// Trapping memory reads (`Gather`, `Broadcast`, `TableRow`), loops
+    /// (`Reduce`), nested arms, and effects are always guarded for safety.
+    /// Pure lane arithmetic may run unconditionally when its total work does
+    /// not exceed the target's guard overhead (`branch_cycles` + mask-combining
+    /// ops for `Guard::Any`, or `< guard_edge_min_work` for `Guard::Edge`).
+    pub(crate) fn needs_guard(&self, schedule: &[Def], costs: &PlatformCostVector) -> bool {
+        let overhead = match &self.guard {
+            Guard::Edge(..) => {
+                let min_work = costs.guard_edge_min_work();
+                if min_work == 0 {
+                    return true;
+                }
+                min_work - 1
+            }
+            Guard::Any(paths) => {
+                let positive = paths.values().filter(|&&arm| arm == IfArm::True).count();
+                let negative = paths.len() - positive;
+                // The selector folds each polarity separately and blends mixed signs.
+                costs
+                    .branch_cycles()
+                    .saturating_add(
+                        positive
+                            .saturating_sub(1)
+                            .saturating_mul(costs.op_cost(OpKind::BitOr)),
+                    )
+                    .saturating_add(
+                        negative
+                            .saturating_sub(1)
+                            .saturating_mul(costs.op_cost(OpKind::BitAnd)),
+                    )
+                    .saturating_add(
+                        usize::from(positive > 0 && negative > 0)
+                            .saturating_mul(costs.op_cost(OpKind::If)),
+                    )
+            }
         };
-        static COSTS: LazyLock<CostModel> = LazyLock::new(CostModel::latency_prior);
-        let positive = paths.values().filter(|&&arm| arm == IfArm::True).count();
-        let negative = paths.len() - positive;
-        // The selector folds each polarity separately and blends mixed signs.
-        let overhead = BRANCH_CYCLES
-            + positive.saturating_sub(1) * COSTS.cost(OpKind::BitOr)
-            + negative.saturating_sub(1) * COSTS.cost(OpKind::BitAnd)
-            + usize::from(positive > 0 && negative > 0) * COSTS.cost(OpKind::If);
-        let mut work = 0;
+        let mut work = 0usize;
         for &item in &self.items {
             let Item::Def(pos) = item else {
                 return true;
@@ -214,16 +233,123 @@ impl ArmBlock {
             let kind = match schedule[pos].op {
                 ScheduledOp::Unary(op, _) => op.into(),
                 ScheduledOp::Binary(op, ..) => op.into(),
+                ScheduledOp::Compare(op, ..) => op.into(),
                 ScheduledOp::MulAdd(..) => OpKind::MulAdd,
                 ScheduledOp::ShiftImm(op, ..) => op.into(),
-                // A skipped table access can trap. Folds can contain such reads.
-                _ => return true,
+                ScheduledOp::If(..) => OpKind::If,
+                ScheduledOp::Shuffle(..) => OpKind::RawLookup,
+                ScheduledOp::Popcount(_) => OpKind::Popcount,
+                ScheduledOp::SaturatingAdd(..) => OpKind::UAddSat,
+                ScheduledOp::MatrixProduct(..) | ScheduledOp::LanewiseMatrixProduct(..) => {
+                    OpKind::BitMatXor
+                }
+                ScheduledOp::UnionProduct(..) => OpKind::BitMatOr,
+                ScheduledOp::Const(_) | ScheduledOp::Var(_) | ScheduledOp::Lanes => OpKind::Const,
+                // Trapping table reads, loops, effects, and table/matrix
+                // setup definitions are always guarded for safety.
+                ScheduledOp::Gather(..)
+                | ScheduledOp::Broadcast(..)
+                | ScheduledOp::TableRow(..)
+                | ScheduledOp::Reduce { .. }
+                | ScheduledOp::Write { .. }
+                | ScheduledOp::Seq(..)
+                | ScheduledOp::Uniform(..)
+                | ScheduledOp::Table(..)
+                | ScheduledOp::Context(..)
+                | ScheduledOp::MatrixRows(..)
+                | ScheduledOp::UnionColumns(..) => return true,
             };
-            work += COSTS.cost(kind);
+            work = work.saturating_add(costs.op_cost(kind));
             if work > overhead {
                 return true;
             }
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::program::{BinaryOp, UnaryOp};
+    use pixelflow_ir::Variance;
+
+    fn def(id: u64, op: ScheduledOp) -> Def {
+        Def {
+            value: ValueId(id),
+            op,
+            variance: Variance::COORDS,
+        }
+    }
+
+    #[test]
+    fn needs_guard_uses_supplied_cost_model_for_any_unions() {
+        // One Sqrt (15c) + one Mul (5c) = 20c total work under latency_prior.
+        let schedule = [
+            def(0, ScheduledOp::Unary(UnaryOp::Sqrt, ValueId(10))),
+            def(
+                1,
+                ScheduledOp::Binary(BinaryOp::Mul, ValueId(0), ValueId(11)),
+            ),
+        ];
+        let mut paths = BTreeMap::new();
+        paths.insert(ValueId(20), IfArm::True);
+        paths.insert(ValueId(21), IfArm::True);
+        let arm = ArmBlock {
+            guard: Guard::Any(Arc::new(paths)),
+            items: alloc::vec![Item::Def(0), Item::Def(1)],
+        };
+
+        // Overhead = branch_cycles + BitOr (1).
+        // At branch_cycles=16 -> overhead=17 < 20 -> guarded.
+        let cpu = PlatformCostVector::NEUTRAL.with_branch_cycles(16);
+        assert!(arm.needs_guard(&schedule, &cpu));
+
+        // At branch_cycles=24 -> overhead=25 >= 20 -> not guarded.
+        let gpu_high_branch = PlatformCostVector::NEUTRAL.with_branch_cycles(24);
+        assert!(!arm.needs_guard(&schedule, &gpu_high_branch));
+    }
+
+    #[test]
+    fn needs_guard_respects_guard_edge_min_work_while_always_guarding_trapping_ops() {
+        let alu_schedule = [def(
+            0,
+            ScheduledOp::Binary(BinaryOp::Add, ValueId(1), ValueId(2)),
+        )];
+        let alu_arm = ArmBlock {
+            guard: Guard::Edge(ValueId(9), IfArm::True),
+            items: alloc::vec![Item::Def(0)],
+        };
+
+        // Default threshold 0: always guards Guard::Edge.
+        let default_costs = PlatformCostVector::NEUTRAL;
+        assert_eq!(default_costs.guard_edge_min_work(), 0);
+        assert!(alu_arm.needs_guard(&alu_schedule, &default_costs));
+
+        // Threshold above Add (4c): pure ALU arm runs unconditionally.
+        let high_threshold = PlatformCostVector::NEUTRAL.with_guard_edge_min_work(8);
+        assert!(!alu_arm.needs_guard(&alu_schedule, &high_threshold));
+
+        // Threshold equal to Add (4c): pure ALU arm stays guarded.
+        let exact_threshold = PlatformCostVector::NEUTRAL.with_guard_edge_min_work(4);
+        assert!(alu_arm.needs_guard(&alu_schedule, &exact_threshold));
+
+        // Trapping memory ops MUST remain guarded even at usize::MAX threshold.
+        let max_threshold = PlatformCostVector::NEUTRAL.with_guard_edge_min_work(usize::MAX);
+        for op in [
+            ScheduledOp::Gather(ValueId(1), ValueId(2)),
+            ScheduledOp::Broadcast(ValueId(1), ValueId(2)),
+            ScheduledOp::TableRow(ValueId(1), ValueId(2)),
+        ] {
+            let mem_schedule = [def(0, op)];
+            let mem_arm = ArmBlock {
+                guard: Guard::Edge(ValueId(9), IfArm::True),
+                items: alloc::vec![Item::Def(0)],
+            };
+            assert!(
+                mem_arm.needs_guard(&mem_schedule, &max_threshold),
+                "memory read must always stay guarded"
+            );
+        }
     }
 }

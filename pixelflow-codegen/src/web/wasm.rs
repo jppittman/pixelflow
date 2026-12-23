@@ -20,6 +20,56 @@ pub const fn simd_bytes() -> usize {
     LANES as usize * size_of::<f32>()
 }
 
+/// Fixed-shape platform cost vector for WebAssembly SIMD128.
+///
+/// Reflects native `i8x16.swizzle` (`Lookup`/`RawLookup` and nibble-table
+/// `BitMatOr`) and `i8x16.popcnt` + pairwise sums (`Popcount`), unfused
+/// `MulAdd` (`f32x4.mul` + `f32x4.add`), division-based `Recip`/`Rsqrt`, scalar
+/// lane loads for `Gather`, and software-emulated `UAddSat` and `BitMatXor`.
+pub(crate) const COST_VECTOR: pixelflow_ir::PlatformCostVector =
+    pixelflow_ir::PlatformCostVector::NEUTRAL
+        .with_op(OpKind::MulAdd, 9)
+        .with_op(OpKind::Recip, 12)
+        .with_op(OpKind::Rsqrt, 26)
+        .with_op(OpKind::Gather, 12)
+        .with_op(OpKind::RawGather, 12)
+        .with_op(OpKind::Lookup, 5)
+        .with_op(OpKind::RawLookup, 5)
+        .with_op(OpKind::Popcount, 5)
+        .with_op(OpKind::UAddSat, 3)
+        .with_op(OpKind::BitMatXor, 40)
+        .with_op(OpKind::BitMatOr, 12)
+        .with_branch_cycles(16)
+        .with_guard_edge_min_work(0);
+
+/// Fixed-shape platform cost vector for WebAssembly SIMD128.
+#[must_use]
+pub fn cost_vector() -> &'static pixelflow_ir::PlatformCostVector {
+    &COST_VECTOR
+}
+
+/// Cost model for WebAssembly SIMD128, constructed from [`cost_vector`].
+#[must_use]
+pub fn cost_model() -> &'static pixelflow_search::egraph::CostModel {
+    static MODEL: std::sync::LazyLock<pixelflow_search::egraph::CostModel> =
+        std::sync::LazyLock::new(|| {
+            pixelflow_search::egraph::CostModel::from_platform_vector(COST_VECTOR)
+        });
+    &MODEL
+}
+
+/// Search model for WebAssembly SIMD128, pairing [`cost_model`] with its
+/// derived cache/call matrix.
+#[allow(dead_code)]
+#[must_use]
+pub(crate) fn search_model() -> &'static pixelflow_search::egraph::decision::SearchModel {
+    static MODEL: std::sync::LazyLock<pixelflow_search::egraph::decision::SearchModel> =
+        std::sync::LazyLock::new(|| {
+            pixelflow_search::egraph::decision::SearchModel::from_cost_model(cost_model().clone())
+        });
+    &MODEL
+}
+
 const FIRST: u32 = 0;
 const END: u32 = 1;
 const TABLES: u32 = 2;
@@ -325,6 +375,10 @@ impl Selection for Simd<'_> {
         .with(OpKind::Lookup)
         .with(OpKind::Popcount)
         .with(OpKind::BitMatOr);
+
+    fn cost_vector(&self) -> &'static pixelflow_ir::PlatformCostVector {
+        cost_vector()
+    }
 
     fn index(&mut self, value: u32) -> Index {
         self.code.push(I32Const(value as i32));

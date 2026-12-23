@@ -651,6 +651,32 @@ impl X86 for Avx512 {
     }
 }
 
+/// Fixed-shape platform cost vector for baseline AVX-512 (F+DQ+BW).
+///
+/// Reflects native `vrcp14ps`/`vrsqrt14ps` estimates, 512-bit `vdivps`/`vsqrtps`
+/// and `vgatherdps` latencies, native `vpshufb` lookup and `BitMatOr`, and
+/// software-emulated `Popcount`, `UAddSat`, and `BitMatXor` (optional CPU
+/// features such as GFNI and VPOPCNTDQ override individual entries in
+/// `emit::apply_feature_cost`).
+pub(super) const COST_VECTOR: pixelflow_ir::PlatformCostVector =
+    pixelflow_ir::PlatformCostVector::NEUTRAL
+        .with_op(pixelflow_ir::OpKind::Neg, 1)
+        .with_op(pixelflow_ir::OpKind::Abs, 1)
+        .with_op(pixelflow_ir::OpKind::Div, 13)
+        .with_op(pixelflow_ir::OpKind::Sqrt, 15)
+        .with_op(pixelflow_ir::OpKind::Recip, 5)
+        .with_op(pixelflow_ir::OpKind::Rsqrt, 5)
+        .with_op(pixelflow_ir::OpKind::Gather, 16)
+        .with_op(pixelflow_ir::OpKind::RawGather, 16)
+        .with_op(pixelflow_ir::OpKind::Lookup, 5)
+        .with_op(pixelflow_ir::OpKind::RawLookup, 5)
+        .with_op(pixelflow_ir::OpKind::BitMatOr, 10)
+        .with_op(pixelflow_ir::OpKind::BitMatXor, 40)
+        .with_op(pixelflow_ir::OpKind::Popcount, 12)
+        .with_op(pixelflow_ir::OpKind::UAddSat, 3)
+        .with_branch_cycles(16)
+        .with_guard_edge_min_work(0);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -846,7 +872,7 @@ mod tests {
     /// `kxorw` (`c5 .. 47 ..`) and feeds `vblendmps` directly without widening.
     #[test]
     fn compiled_avx512_emits_kxorw_for_mask_bitxor() {
-        use crate::isa::{Gfni, Target};
+        use crate::isa::Isa;
         use crate::schedule::schedule;
         use pixelflow_ir::{ExprArena, LatticeShape, OpKind};
 
@@ -858,8 +884,9 @@ mod tests {
         let xored = a.push_binary(OpKind::BitXor, m1, m2);
         let root = a.push_ternary(OpKind::If, xored, x, y);
 
+        let target = Isa::Avx512.guaranteed();
         let compiled = super::super::machine(
-            Target::Avx512(Gfni::Absent),
+            target,
             |lanes, native| schedule(LatticeShape::new([16, 1]), lanes, native),
             a.term(root),
         )

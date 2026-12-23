@@ -8,6 +8,9 @@ use pixelflow_ir::{
 pub(crate) trait Backend {
     type Program;
     type Error: From<CompileError>;
+    /// Platform search model (op/branch cost vector + derived cache/call
+    /// matrix) governing e-graph extraction before emitting for this backend.
+    fn search_model(&self) -> &'static pixelflow_search::egraph::decision::SearchModel;
     fn emit(
         &self,
         arena: &ExprArena,
@@ -24,8 +27,12 @@ pub(crate) trait Backend {
         buffers: &[BufferDecl],
         uniforms: &[UniformDecl],
     ) -> Result<Self::Program, Self::Error> {
-        let optimized = pixelflow_search::runtime::optimize_runtime(kernel.term(), shape)
-            .map_err(CompileError::Optimization)?;
+        let optimized = pixelflow_search::runtime::optimize_runtime_with_search(
+            kernel.term(),
+            shape,
+            self.search_model(),
+        )
+        .map_err(CompileError::Optimization)?;
         with_linked(&optimized, buffers, uniforms, |arena, root| {
             self.emit(arena, root, shape)
         })

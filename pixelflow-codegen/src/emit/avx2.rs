@@ -452,11 +452,36 @@ impl X86 for Avx2 {
     }
 }
 
+/// Fixed-shape platform cost vector for baseline AVX2+FMA.
+///
+/// Reflects native `vrcpps`/`vrsqrtps` single-instruction estimates, `vpshufb`
+/// byte lookup (`Lookup`/`RawLookup`) and nibble-table `BitMatOr`, `vgatherdps`
+/// hardware gather, `vblendvps` mask blend, and software-emulated `Popcount`,
+/// `UAddSat`, and `BitMatXor` (optional CPU features such as GFNI override
+/// individual entries in `emit::apply_feature_cost`).
+pub(super) const COST_VECTOR: pixelflow_ir::PlatformCostVector =
+    pixelflow_ir::PlatformCostVector::NEUTRAL
+        .with_op(pixelflow_ir::OpKind::Neg, 1)
+        .with_op(pixelflow_ir::OpKind::Abs, 1)
+        .with_op(pixelflow_ir::OpKind::Sqrt, 14)
+        .with_op(pixelflow_ir::OpKind::Recip, 5)
+        .with_op(pixelflow_ir::OpKind::Rsqrt, 5)
+        .with_op(pixelflow_ir::OpKind::Gather, 12)
+        .with_op(pixelflow_ir::OpKind::RawGather, 12)
+        .with_op(pixelflow_ir::OpKind::Lookup, 5)
+        .with_op(pixelflow_ir::OpKind::RawLookup, 5)
+        .with_op(pixelflow_ir::OpKind::BitMatOr, 10)
+        .with_op(pixelflow_ir::OpKind::BitMatXor, 40)
+        .with_op(pixelflow_ir::OpKind::Popcount, 12)
+        .with_op(pixelflow_ir::OpKind::UAddSat, 3)
+        .with_branch_cycles(16)
+        .with_guard_edge_min_work(0);
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::emit::IsaBackend;
-    use crate::isa::{Gfni, Target};
+    use crate::isa::Isa;
     use crate::program::{BinaryOp, CompareOp};
     use crate::schedule::schedule;
     use pixelflow_ir::{ExprArena, LatticeShape, OpKind};
@@ -673,7 +698,7 @@ mod tests {
     #[test]
     fn compiled_avx2_uses_vblendvps_for_compare_if_and_bitwise_for_word_if() {
         let shape = LatticeShape::new([8, 1]);
-        let target = Target::Avx2(Gfni::Absent);
+        let target = Isa::Avx2.guaranteed();
 
         // Compare + If -> vblendvps (and no vandnps).
         let mut a = ExprArena::new();
