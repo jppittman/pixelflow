@@ -2431,14 +2431,19 @@ mod tests {
 
     #[test]
     fn production_baseline_and_warm_start_preserve_the_lattice_selection() {
-        use pixelflow_search::egraph::{CostModel, Extraction};
+        use pixelflow_search::egraph::Extraction;
+        use pixelflow_search::egraph::decision::SearchModel;
 
         let kernel = crate::shader_bench::named_shadertoy_kernel("kaleidoscope_fold")
             .expect("missing shape-sensitive shader");
         let shape = LatticeShape::new([64, 64]);
         let source = kernel.term();
+        let platform_costs = pixelflow_codegen::platform_cost_model();
+        let search_model = SearchModel::from_cost_model(platform_costs.clone());
         let baseline = ProductionBaseline::measure(source, shape).unwrap();
-        let mut opt = Optimizer::production().for_lattice(shape);
+        let mut opt = Optimizer::production()
+            .for_lattice(shape)
+            .model(&search_model);
         let mut eg = opt.egraph();
         let ins = insert_with_witness(source, &mut eg, Vocabulary::Runtime).unwrap();
         let reference = opt.run(&mut eg, ins.root);
@@ -2449,7 +2454,7 @@ mod tests {
         // Negative control for the former point-priced second extraction.
         let g = &baseline.graph;
         let root = baseline.witness.root;
-        let point = Extraction::from_dp(g, root, &CostModel::latency_prior());
+        let point = Extraction::from_dp(g, root, platform_costs);
         let (pa, pr) = point.to_arena();
         assert!(
             !a.subtree_eq(r, &pa, pr),
