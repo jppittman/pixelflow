@@ -18,9 +18,7 @@ of rewrite ordering policies for a bounded [search](../../../pixelflow-search/sr
   share normalization with the [benchmark session](../jit_bench.rs).
 - [Spherical harmonics](sh_family.rs) and [Bézier](bezier_family.rs)
   provide additional kernel families. [Expression text](factored.rs)
-  supports corpus interchange. [Statistics](stats.rs) provides shared
-  numerical, correlation and sampling helpers; [evaluation helpers](eval.rs)
-  define shared phase-3 tier, loss and stop labels.
+  supports corpus interchange.
 
 ## Never
 - No fitting in a compile or training on held-out examples. Preserve family

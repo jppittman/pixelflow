@@ -34,6 +34,7 @@ pub mod mint;
 pub mod structural;
 
 #[cfg(feature = "training")]
+#[cfg(feature = "training")]
 pub mod guide_linear;
 
 #[cfg(feature = "training")]
@@ -47,9 +48,3 @@ pub mod bezier_family;
 
 #[cfg(feature = "training")]
 pub mod r2g;
-
-#[cfg(feature = "training")]
-pub mod stats;
-
-#[cfg(feature = "training")]
-pub mod eval;

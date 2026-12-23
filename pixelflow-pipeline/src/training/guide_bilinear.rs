@@ -24,7 +24,7 @@ use pixelflow_search::nnue::factored::EMBED_DIM;
 use pixelflow_search::nnue::guide::CandidateSummary;
 use pixelflow_search::nnue::guide::bilinear::BilinearWeights;
 
-use crate::schema::SchemaIdentity;
+use crate::schema::{SchemaIdentity, fnv1a64_hex};
 use crate::training::guide_linear::Record;
 
 /// Rebuild a `Vec<OpKind>` whose per-op occurrence counts match a JSONL
@@ -203,7 +203,14 @@ impl BilinearGuideCheckpoint {
     /// so the same weights always hash the same way.
     #[must_use]
     pub fn weights_fingerprint(&self) -> String {
-        crate::training::stats::fnv1a64_f32_slices(&[&self.parameters, &self.op_embeddings])
+        let mut buf = String::new();
+        for w in &self.parameters {
+            buf.push_str(&format!("{w:.9}\n"));
+        }
+        for w in &self.op_embeddings {
+            buf.push_str(&format!("{w:.9}\n"));
+        }
+        fnv1a64_hex(buf.as_bytes())
     }
 
     /// The parsed value `pixelflow-search` deploys, with this file's own
