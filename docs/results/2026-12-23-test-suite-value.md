@@ -76,7 +76,7 @@ Seconds are per test under nextest.
 | `pixelflow-core` | 268 | 110 | 14 | lattice laws, baked kernels against scalar Rust | Keep |
 | `pixelflow-search` | 523 | 145 | 13 | rule soundness, extraction, the Guide | Keep. |
 | `core-term` | 713 | 29 | 12 | ANSI, grid, PTY. The best value here: 17 ms each | Keep |
-| `pixelflow-pipeline` | 320 | 39 | 8 | research tooling, not product code | Keep while the Guide is active. `gate1_ir_op_trace_emits_…` asserts which ops the optimizer emits: **delete** (as-if contract) |
+| `pixelflow-pipeline` | 320 | 39 | 8 | research tooling, not product code | Keep while the Guide is active. **Deleted:** `gate1_ir_op_trace_emits_…`, which asserted which ops the optimizer emits (as-if contract). `gate2` and `gate4` hold the same kernels to their values |
 | `pixelflow-runtime` | 175 | 31 | 7 | event loop, input, presentation | Keep |
 | `pixelflow-codegen` | 320 | 55 | 7 | emitted code against scalar values, per tier. Three of the 21 tests that failed in CI | Keep |
 | `desloppify` | 96 | 9 | 6 | the review tool | Keep |
@@ -94,9 +94,9 @@ Seconds are per test under nextest.
   different features from the build it had just made. It filters that build now.
 - **`core-term` was rebuilt on every cargo command**, its build script watching
   an icon that is not there.
-- **`Behavior contracts` repeats tests the Test job has run.** What it adds is a
-  failure when one is renamed or deleted. Delete the job, or keep it knowing
-  that is what it buys. It is not touched here.
+- **`Behavior contracts` repeated 12 tests the Test job had run.** What it added
+  was a failure when one is renamed or deleted, which review sees in the diff.
+  **Deleted.** The tests themselves are untouched.
 - **`through_joint_and_zoom` looked flaky and was not.** It failed six jobs,
   `main` included, to the same error in five of them: it held at AVX-512 and
   not at AVX2, so the runner's CPU chose the result. It has not failed since
