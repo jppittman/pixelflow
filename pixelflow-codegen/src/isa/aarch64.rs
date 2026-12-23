@@ -1,13 +1,21 @@
 //! The aarch64 probe. Advanced SIMD (NEON) is part of the base architecture
 //! every 64-bit Arm implementation ships, so there is nothing to ask the CPU
-//! and one tier to run: `emit/aarch64.rs` uses no extension beyond it.
+//! and one tier to run: `emit/aarch64.rs` uses no feature beyond it.
 
-use super::Target;
+use super::Isa;
 
-/// Every target this host can execute: NEON, always.
-pub(super) fn runnable() -> Result<Vec<Target>, &'static str> {
-    Ok(vec![Target::Neon])
+/// The widest tier this host can execute: NEON, always.
+pub(super) fn widest() -> Result<Isa, &'static str> {
+    Ok(Isa::Neon)
 }
+
+/// The probe for an x86-64 feature, which no aarch64 host has.
+macro_rules! x86_feature {
+    ($name:tt) => {
+        || false
+    };
+}
+pub(super) use x86_feature;
 
 /// The tiers an aarch64 binary links: NEON, its only one. The x86-64 tiers'
 /// bytes are dropped here, at the seam, and never reach the binary.

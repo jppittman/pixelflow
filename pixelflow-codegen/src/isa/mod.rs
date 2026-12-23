@@ -13,21 +13,23 @@
 //! rather than carrying a vector type of its own to assert against.
 //!
 //! A tier is what every CPU of its class has. What only some of them have is
-//! an *extension* (`Gfni`), asked of CPUID on its own and never part of a
-//! tier's guarantee. The tier and its extensions together are the `Target`:
-//! everything emission reads about a machine, so two compiles for one target
-//! are the same bytes.
+//! an optional [`Feature`], a row of [`FEATURES`], asked of CPUID on its own
+//! and never part of a tier's guarantee. A tier and a set of features is a
+//! [`Target`]: everything emission reads about a machine, so two compiles for
+//! one target are the same bytes. Which instructions a feature buys is
+//! [`crate::emit`]'s to say.
 //!
 //! `PIXELFLOW_ISA` names a target exactly, overriding the choice *downward*:
-//! `avx2` on an AVX-512 host runs the 256-bit backend with no extension,
-//! `avx2+gfni` the same with one. That is how one machine tests every x86
-//! target. It is refused, never silently downgraded, when it names a target
-//! the host cannot run. Read once, with the detection: the target is a fact
-//! about the process, and a compile cache keyed on shape assumes it does not
-//! change under it.
+//! `avx2` on an AVX-512 host runs the 256-bit backend with no optional
+//! feature, `avx2+gfni` the same with one. That is how one machine tests what
+//! others run. It is refused, never silently downgraded, when it names a
+//! target the host cannot run. Read once, with the detection: the target is a
+//! fact about the process, and a compile cache keyed on shape assumes it does
+//! not change under it.
 //!
 //! See docs/codegen/2026-09-22-the-isa-is-decided-at-startup.md.
 
+use std::fmt;
 use std::sync::OnceLock;
 
 /// Byte width of the vector the JIT emits for on this host: 64 (AVX-512), 32
@@ -42,12 +44,12 @@ pub fn jit_vector_bytes() -> usize {
 #[cfg(target_arch = "x86_64")]
 mod x86_64;
 #[cfg(target_arch = "x86_64")]
-use x86_64::runnable;
+use x86_64 as probe;
 
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
 #[cfg(target_arch = "aarch64")]
-use aarch64::runnable;
+use aarch64 as probe;
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 compile_error!("pixelflow-codegen emits x86-64 (AVX2, AVX-512) and aarch64 (NEON) code only");
@@ -70,7 +72,7 @@ impl Isa {
     /// Every tier. Ahead-of-time code is emitted for each (`crate::aot`).
     pub const ALL: [Self; 3] = [Self::Avx2, Self::Avx512, Self::Neon];
 
-    /// The name `PIXELFLOW_ISA` spells this tier as, with no extension.
+    /// The name `PIXELFLOW_ISA` spells this tier as, with no optional feature.
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
@@ -80,73 +82,139 @@ impl Isa {
         }
     }
 
-    /// This tier with no extension: what every host that runs the tier can
-    /// execute, and so what linked code is emitted for (`crate::aot`).
+    /// This tier with no optional feature: what every host that runs the tier
+    /// can execute, and so what linked code is emitted for (`crate::aot`).
     pub(crate) const fn guaranteed(self) -> Target {
-        match self {
-            Self::Avx2 => Target::Avx2(Gfni::Absent),
-            Self::Avx512 => Target::Avx512(Gfni::Absent),
-            Self::Neon => Target::Neon,
+        Target {
+            tier: self,
+            features: 0,
         }
+    }
+
+    /// Whether a host of this tier also runs `narrower`'s code.
+    fn includes(self, narrower: Self) -> bool {
+        self == narrower || matches!((self, narrower), (Self::Avx512, Self::Avx2))
     }
 }
 
-/// Whether emitted code may use the Galois-field instructions, which CPUID
-/// reports apart from every tier: some AVX2-only CPUs have them and some
-/// AVX-512 ones do not.
+/// A CPU feature that some hosts of a tier have and others lack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Gfni {
-    Present,
-    Absent,
+pub(crate) enum Feature {
+    /// Galois-field instructions. Gracemont has them with AVX2 and no
+    /// AVX-512, and Skylake-X has AVX-512 without them.
+    Gfni,
 }
 
-/// What code is emitted for: a tier, and which extensions beyond the tier's
-/// guarantee it may use. An extension is a field of the tiers that can have
-/// it, so there is no aarch64 target with an x86 one.
+/// What is known about one [`Feature`].
+struct Row {
+    feature: Feature,
+    /// As `PIXELFLOW_ISA` spells it.
+    name: &'static str,
+    /// The narrowest tier whose guarantee its instructions build on.
+    tier: Isa,
+    present: fn() -> bool,
+}
+
+impl Row {
+    /// This feature's place in a target's set.
+    const fn bit(&self) -> u64 {
+        1 << self.feature as u64
+    }
+}
+
+/// Every optional feature, in the order a target's name lists them.
+const FEATURES: &[Row] = &[Row {
+    feature: Feature::Gfni,
+    name: "gfni",
+    tier: Isa::Avx2,
+    present: probe::x86_feature!("gfni"),
+}];
+
+/// What code is emitted for: a tier, and the optional features beyond its
+/// guarantee that emission may use.
+///
+/// A feature enters the set through [`Target::with`] only, which refuses one
+/// the tier cannot have, so no aarch64 target holds an x86 feature.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Target {
-    Avx2(Gfni),
-    Avx512(Gfni),
-    Neon,
+pub(crate) struct Target {
+    tier: Isa,
+    /// The union of its features' [`Row::bit`]s.
+    features: u64,
 }
 
 impl Target {
-    /// Every target, in the order `PIXELFLOW_ISA`'s error message lists them.
-    const ALL: [Self; 5] = [
-        Self::Avx2(Gfni::Absent),
-        Self::Avx2(Gfni::Present),
-        Self::Avx512(Gfni::Absent),
-        Self::Avx512(Gfni::Present),
-        Self::Neon,
-    ];
-
     /// The tier: which backend, and how wide.
     pub(crate) const fn isa(self) -> Isa {
-        match self {
-            Self::Avx2(_) => Isa::Avx2,
-            Self::Avx512(_) => Isa::Avx512,
-            Self::Neon => Isa::Neon,
-        }
+        self.tier
     }
 
-    /// The name `PIXELFLOW_ISA` spells this target as: its tier's, then each
-    /// extension it has.
-    const fn name(self) -> &'static str {
-        match self {
-            Self::Avx2(Gfni::Present) => "avx2+gfni",
-            Self::Avx512(Gfni::Present) => "avx512+gfni",
-            _ => self.isa().name(),
-        }
+    /// The optional features in use.
+    pub(crate) fn features(self) -> impl Iterator<Item = Feature> {
+        self.rows().map(|row| row.feature)
     }
 
-    fn parse(name: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|target| name.trim().eq_ignore_ascii_case(target.name()))
+    fn rows(self) -> impl Iterator<Item = &'static Row> {
+        FEATURES.iter().filter(move |row| self.has(row))
+    }
+
+    fn has(self, row: &Row) -> bool {
+        self.features & row.bit() != 0
+    }
+
+    /// This target with `row`'s feature too, if its tier can have it.
+    fn with(self, row: &Row) -> Option<Self> {
+        self.tier.includes(row.tier).then_some(Self {
+            features: self.features | row.bit(),
+            ..self
+        })
+    }
+
+    /// The first thing `wanted` needs that a host whose best target is this
+    /// one lacks, by name. `None` if the host runs `wanted`.
+    fn lacks(self, wanted: Self) -> Option<&'static str> {
+        if !self.tier.includes(wanted.tier) {
+            return Some(wanted.tier.name());
+        }
+        let missing = wanted.rows().find(|row| !self.has(row))?;
+        Some(missing.name)
+    }
+
+    /// The target `name` spells: a tier, then `+` and a feature for each, in
+    /// any order. The error names the part that is wrong.
+    pub(crate) fn parse(name: &str) -> Result<Self, String> {
+        let name = name.trim().to_ascii_lowercase();
+        let mut parts = name.split('+');
+        let tier = parts.next().expect("a split yields at least one part");
+        let isa = Isa::ALL.into_iter().find(|isa| isa.name() == tier);
+        let isa = isa.ok_or_else(|| {
+            let tiers = Isa::ALL.map(Isa::name).join("`, `");
+            format!("`{tier}` is not a tier, which is one of `{tiers}`")
+        })?;
+        parts.try_fold(isa.guaranteed(), |target, name| {
+            let row = FEATURES.iter().find(|row| row.name == name);
+            let row = row.ok_or_else(|| {
+                let names: Vec<_> = FEATURES.iter().map(|row| row.name).collect();
+                let names = names.join("`, `");
+                format!("`{name}` is not an optional feature, which is one of `{names}`")
+            })?;
+            let needs = row.tier.name();
+            target
+                .with(row)
+                .ok_or_else(|| format!("`{tier}` cannot have `{name}`, which needs `{needs}`"))
+        })
     }
 }
 
-/// The environment override, for diagnosis and for CI. See [`requested`].
+/// The name `PIXELFLOW_ISA` spells this target as: its tier's, then each
+/// feature it has, in [`FEATURES`]' order.
+impl fmt::Display for Target {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.tier.name())?;
+        self.rows().try_for_each(|row| write!(f, "+{}", row.name))
+    }
+}
+
+/// The environment override, for diagnosis and for CI. See [`target`].
 const OVERRIDE_VAR: &str = "PIXELFLOW_ISA";
 
 /// The tier this process emits for: the widest the host can execute, unless
@@ -164,7 +232,7 @@ pub fn detect() -> Isa {
 }
 
 /// The name of the target this process emits for, as `PIXELFLOW_ISA` spells
-/// it: the tier, and each extension in use (`avx512+gfni`). What a
+/// it: the tier, and each optional feature in use (`avx512+gfni`). What a
 /// measurement or a log records, since two processes emit the same code for
 /// a kernel only where this is the same.
 ///
@@ -173,132 +241,153 @@ pub fn detect() -> Isa {
 /// On a host below the floor and on a refused `PIXELFLOW_ISA`, as [`detect`].
 #[must_use]
 pub fn target_name() -> &'static str {
-    target().name()
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(|| target().to_string())
 }
 
-/// The target this process emits for.
+/// The target this process emits for, decided on the first call and fixed for
+/// the life of the process.
 ///
-/// Decided on the first call and fixed for the life of the process: the
-/// widest tier the host can execute with every extension it has, unless
-/// `PIXELFLOW_ISA` names another target it can also execute.
+/// | `PIXELFLOW_ISA` | target |
+/// |---|---|
+/// | unset | everything the host has: the widest tier with every optional feature |
+/// | a tier (case-insensitive) | that tier and no optional feature |
+/// | a tier, then `+feature` for each | that tier with exactly those features |
 ///
 /// # Panics
 ///
-/// On a host below the floor (x86-64 without AVX2 or without FMA), naming the
-/// missing feature; on a `PIXELFLOW_ISA` that is not a target's name; and on
-/// one that names a target this host cannot execute. Each is a refusal rather
-/// than a fallback, so a run always emits what it says it emits.
+/// On a host below the floor (x86-64 without AVX2 or without FMA), on a
+/// `PIXELFLOW_ISA` that spells no target, and on one that spells a target this
+/// host cannot execute, naming what is missing or wrong. Each is a refusal
+/// rather than a fallback, so a run always emits what it says it emits.
 pub(crate) fn target() -> Target {
     static TARGET: OnceLock<Target> = OnceLock::new();
     *TARGET.get_or_init(|| {
-        let runnable = runnable().unwrap_or_else(|missing| {
+        let host = host();
+        let Some(raw) = std::env::var_os(OVERRIDE_VAR) else {
+            return host;
+        };
+        let wanted = Target::parse(&raw.to_string_lossy())
+            .unwrap_or_else(|reason| panic!("{OVERRIDE_VAR}={raw:?} names no target: {reason}"));
+        if let Some(missing) = host.lacks(wanted) {
             panic!(
-                "this CPU lacks `{missing}`, and the JIT has no tier below AVX2+FMA on x86-64: \
-                 pixelflow emits AVX2 or AVX-512 code on x86-64 and NEON on aarch64, and \
-                 nothing narrower (docs/codegen/2026-09-22-the-isa-is-decided-at-startup.md)"
-            )
-        });
-        match requested() {
-            None => runnable[0],
-            Some(target) if runnable.contains(&target) => target,
-            Some(target) => panic!(
-                "{OVERRIDE_VAR}={} names a target this host cannot execute; it can run {}. The \
-                 override is refused rather than downgraded so that a run emits exactly the \
-                 target it was asked for, or nothing.",
-                target.name(),
-                names(&runnable)
-            ),
+                "{OVERRIDE_VAR}={wanted} needs `{missing}`, which this host lacks: the most it \
+                 can run is `{host}`. The override is refused rather than downgraded so that a \
+                 run emits exactly the target it was asked for, or nothing."
+            );
         }
+        wanted
     })
 }
 
-/// Every target this host can execute, for a test that runs each in one
+/// Everything this host has: its widest tier and every optional feature that
+/// tier can have.
+fn host() -> Target {
+    let tier = probe::widest().unwrap_or_else(|missing| {
+        panic!(
+            "this CPU lacks `{missing}`, and the JIT has no tier below AVX2+FMA on x86-64: \
+             pixelflow emits AVX2 or AVX-512 code on x86-64 and NEON on aarch64, and \
+             nothing narrower (docs/codegen/2026-09-22-the-isa-is-decided-at-startup.md)"
+        )
+    });
+    FEATURES
+        .iter()
+        .filter(|row| (row.present)())
+        .fold(tier.guaranteed(), |target, row| {
+            target.with(row).unwrap_or(target)
+        })
+}
+
+/// The targets tests run: a CPU, and all it has. `xtask isa-matrix` runs the
+/// same ones. A set of features no CPU has is not listed.
+#[cfg(test)]
+pub(crate) const PROFILES: [(&str, &str); 5] = [
+    ("Haswell", "avx2"),
+    ("Alder Lake", "avx2+gfni"),
+    ("Skylake-X", "avx512"),
+    ("Ice Lake, Zen 4", "avx512+gfni"),
+    ("aarch64", "neon"),
+];
+
+/// Every profile this host can execute, for a test that runs each in one
 /// process.
 #[cfg(test)]
 pub(crate) fn runnable_here() -> Vec<Target> {
-    runnable().expect("this host runs the tests, so it is above the floor")
-}
-
-/// `PIXELFLOW_ISA`, if set.
-///
-/// | value | effect |
-/// |---|---|
-/// | unset | the widest tier the host can execute, with every extension it has |
-/// | `avx2`, `avx512`, `neon` (case-insensitive) | that tier and no extension, if the host can execute it; refused otherwise |
-/// | `avx2+gfni`, `avx512+gfni` | that tier with the extension, likewise |
-/// | anything else | panic, quoting the offending value — no silent failures |
-fn requested() -> Option<Target> {
-    let raw = std::env::var_os(OVERRIDE_VAR)?;
-    let parsed = raw.to_str().and_then(Target::parse);
-    Some(parsed.unwrap_or_else(|| {
-        panic!(
-            "{OVERRIDE_VAR}={raw:?} is not one of {}. This variable can only pick a target the \
-             host can execute, never invent one — so an unrecognized value fails loudly rather \
-             than picking a default.",
-            names(&Target::ALL)
-        )
-    }))
-}
-
-fn names(targets: &[Target]) -> String {
-    targets
-        .iter()
-        .map(|target| format!("`{}`", target.name()))
-        .collect::<Vec<_>>()
-        .join(", ")
+    let host = host();
+    PROFILES
+        .into_iter()
+        .map(|(_, name)| Target::parse(name).expect("a profile is a target"))
+        .filter(|&target| host.lacks(target).is_none())
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn parsed(name: &str) -> Target {
+        Target::parse(name).unwrap_or_else(|reason| panic!("{name:?}: {reason}"))
+    }
+
     #[test]
     fn the_host_can_execute_the_target_it_detected() {
-        assert!(runnable_here().contains(&target()));
+        assert_eq!(host().lacks(target()), None);
+        assert_eq!(parsed(target_name()), target());
     }
 
     #[test]
     fn a_name_round_trips_and_is_case_insensitive() {
-        for target in Target::ALL {
-            assert_eq!(Target::parse(target.name()), Some(target));
-            assert_eq!(
-                Target::parse(&target.name().to_ascii_uppercase()),
-                Some(target)
-            );
-            assert_eq!(Target::parse(&format!(" {} ", target.name())), Some(target));
+        for (_, name) in PROFILES {
+            let target = parsed(name);
+            assert_eq!(target.to_string(), name);
+            assert_eq!(parsed(&name.to_ascii_uppercase()), target);
+            assert_eq!(parsed(&format!(" {name} ")), target);
         }
-        for refused in ["sse2", "", "gfni", "neon+gfni", "avx2+", "avx2-gfni"] {
-            assert_eq!(Target::parse(refused), None, "{refused:?}");
+        assert_eq!(parsed("avx2+gfni+gfni"), parsed("avx2+gfni"), "a set");
+    }
+
+    /// Each refusal names the part that is wrong.
+    #[test]
+    fn a_name_that_spells_no_target_is_refused_by_its_offender() {
+        for (name, offender) in [
+            ("sse2", "`sse2` is not a tier"),
+            ("", "`` is not a tier"),
+            ("gfni", "`gfni` is not a tier"),
+            ("avx2-gfni", "`avx2-gfni` is not a tier"),
+            ("avx2+", "`` is not an optional feature"),
+            ("avx2+fma", "`fma` is not an optional feature"),
+            ("neon+gfni", "`neon` cannot have `gfni`, which needs `avx2`"),
+        ] {
+            let reason = Target::parse(name).expect_err(name);
+            assert!(reason.starts_with(offender), "{name:?}: {reason}");
         }
     }
 
-    /// A tier's own name is its target with no extension: `PIXELFLOW_ISA=avx2`
-    /// emits what every AVX2 host can run, whatever this one also has.
+    /// A host runs its own tier and any narrower one, with no feature it does
+    /// not have. What it lacks is named.
+    #[test]
+    fn a_host_runs_what_it_has_and_names_what_it_lacks() {
+        for (host, wanted, lacks) in [
+            ("avx512+gfni", "avx2+gfni", None),
+            ("avx512+gfni", "avx512", None),
+            ("avx512", "avx2+gfni", Some("gfni")),
+            ("avx2+gfni", "avx512", Some("avx512")),
+            ("neon", "avx2", Some("avx2")),
+            ("avx512", "neon", Some("neon")),
+        ] {
+            let missing = parsed(host).lacks(parsed(wanted));
+            assert_eq!(missing, lacks, "{wanted} on {host}");
+        }
+    }
+
+    /// A tier's own name is its target with no optional feature, whatever
+    /// this host also has, and every host runs its tier's.
     #[test]
     fn a_tiers_name_is_what_the_tier_guarantees() {
         for isa in Isa::ALL {
-            assert_eq!(Target::parse(isa.name()), Some(isa.guaranteed()));
-            assert_eq!(isa.guaranteed().isa(), isa);
+            assert_eq!(parsed(isa.name()), isa.guaranteed());
+            assert_eq!(isa.guaranteed().features().count(), 0);
         }
-    }
-
-    /// The default is the first, so the widest tier leads. A host that runs a
-    /// target with an extension runs it without, which is what linked code
-    /// relies on.
-    #[test]
-    fn the_widest_tier_is_first_and_every_tier_runs_without_extensions() {
-        let targets = runnable_here();
-        let bytes = |target: &Target| crate::emit::vector_bytes(target.isa());
-        assert_eq!(
-            Some(bytes(&targets[0])),
-            targets.iter().map(bytes).max(),
-            "{targets:?}"
-        );
-        for target in &targets {
-            assert!(
-                targets.contains(&target.isa().guaranteed()),
-                "{target:?} of {targets:?}"
-            );
-        }
+        assert_eq!(host().lacks(host().isa().guaranteed()), None);
     }
 }

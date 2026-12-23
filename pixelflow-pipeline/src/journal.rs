@@ -246,7 +246,7 @@ impl SourceVersion {
 ///
 /// `isa` is the target the JIT selected at startup from the CPU (or
 /// `PIXELFLOW_ISA`) — the tier, which selects the emitter, and the optional
-/// CPU extensions, which select instructions within it — and the
+/// CPU features, which select instructions within it — and the
 /// profile decides whether the timings are meaningful at all. The tier
 /// implies the `MulAdd` rounding: every selectable tier has a hardware FMA
 /// (AVX2 requires FMA3, AVX-512 has it, NEON has `FMLA`), so the separate

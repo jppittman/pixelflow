@@ -16,7 +16,7 @@ specified kernels, targets and shapes.
   examines individual operation prices.
 - [Training](src/training/intent.md) owns corpus, split and guide experiments.
   [Journal](src/journal.rs) records revision, diff, corpus, weights,
-  environment including the detected ISA target (tier and extensions), and protocol via `ConfigHash`.
+  environment including the detected ISA target (tier and optional features), and protocol via `ConfigHash`.
   [SchemaIdentity](src/schema.rs) ties a format to its schema.
 
 ## Never

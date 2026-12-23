@@ -87,8 +87,8 @@ use alloc::vec::Vec;
 use core::marker::PhantomData;
 
 use crate::error::CompileError;
-use crate::isa::{self, Isa};
-use pixelflow_ir::kind::OpSet;
+use crate::isa::{self, Feature, Isa};
+use pixelflow_ir::kind::{OpKind, OpSet};
 
 /// The constant pool's alignment: one NEON pool entry, so every `LDR Qt` from
 /// it is an aligned vector load. x86's four-byte entries need no alignment and
@@ -623,7 +623,7 @@ trait IsaBackend: Sized + 'static {
     const COLUMN_BATCHES: u32 = 1;
     /// The optional ops (`Lookup`, `Popcount`, `UAddSat`, the bit matrix
     /// products) every machine of this tier has an instruction for. With what
-    /// a target's extensions add ([`native_ops`]), these are what
+    /// a target's features add ([`native_ops`]), these are what
     /// `passes::legalize_back` keeps; it writes every other in word
     /// arithmetic, so [`IsaBackend::lane`] is never handed one.
     const NATIVE: OpSet;
@@ -826,13 +826,24 @@ pub(crate) fn vector_bytes(isa: Isa) -> usize {
 }
 
 /// The optional word ops `target` has an instruction for: its tier's
-/// ([`IsaBackend::NATIVE`]) and each of its extensions'.
+/// ([`IsaBackend::NATIVE`]) and each of its features'.
 #[must_use]
 pub(crate) fn native_ops(target: isa::Target) -> OpSet {
-    match target {
-        isa::Target::Avx2(gfni) => avx2::Avx2::NATIVE.union(x86_64::galois_ops(gfni)),
-        isa::Target::Avx512(gfni) => avx512::Avx512::NATIVE.union(x86_64::galois_ops(gfni)),
-        isa::Target::Neon => aarch64::Neon::NATIVE,
+    let tier = match target.isa() {
+        Isa::Avx2 => avx2::Avx2::NATIVE,
+        Isa::Avx512 => avx512::Avx512::NATIVE,
+        Isa::Neon => aarch64::Neon::NATIVE,
+    };
+    target.features().map(feature_ops).fold(tier, OpSet::union)
+}
+
+/// The ops an optional CPU feature adds an instruction for, on every tier that
+/// can have it. The backends' [`IsaBackend::lane`] emits them.
+const fn feature_ops(feature: Feature) -> OpSet {
+    match feature {
+        // `vgf2p8affineqb` is the XOR-of-ANDs product. The or-of-ANDs one is no
+        // function of parities, so it is not here.
+        Feature::Gfni => OpSet::EMPTY.with(OpKind::BitMatXor),
     }
 }
 
@@ -923,7 +934,6 @@ mod tests {
     use crate::program::{BinaryOp, Layout, Nest, Own};
     use pixelflow_ir::LatticeShape;
     use pixelflow_ir::arena::{ExprArena, ExprId};
-    use pixelflow_ir::kind::OpKind;
     use pixelflow_ir::lit::Lit;
 
     /// `a` compiled for backend `B` on whatever host runs the test: the

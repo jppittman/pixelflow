@@ -21,7 +21,6 @@ use super::{
     Vector, frame_bytes, slot_disp,
 };
 use crate::error::CompileError;
-use crate::isa::Gfni;
 use crate::program::{BinaryOp, CompareOp, LanePair, ShiftOp, UnaryOp};
 use alloc::vec::Vec;
 use pixelflow_ir::kind::{OpKind, OpSet};
@@ -493,7 +492,7 @@ impl<B: X86> IsaBackend for B {
     type Lane = B::Held;
     /// `vpshufb` against a table held in a register: a lookup, whose row
     /// `vbroadcasti128` loads, and the or-of-ANDs bit matrix product
-    /// ([`union_table`]). The XOR one is [`galois_ops`]'s. A bit count is word
+    /// ([`union_table`]). The XOR one is GFNI's ([`feature_ops`](super::feature_ops)). A bit count is word
     /// arithmetic on both tiers (`vpopcntd` is an optional
     /// feature, not a tier's), and so is a saturating add, which x86 has for
     /// bytes and halfwords only.
@@ -979,16 +978,6 @@ pub(super) fn alu<B: X86>(
     emit(b, |dst| Inst::Alu { op, dst, a, b: c })
 }
 
-/// What a target's Galois-field instructions add to its tier's native ops:
-/// the XOR-of-ANDs product, which is what `vgf2p8affineqb` computes. The
-/// or-of-ANDs one is no function of parities, so it is never here.
-pub(super) const fn galois_ops(gfni: Gfni) -> OpSet {
-    match gfni {
-        Gfni::Present => OpSet::EMPTY.with(OpKind::BitMatXor),
-        Gfni::Absent => OpSet::EMPTY,
-    }
-}
-
 /// `pair[0]` in the even lanes and `pair[1]` in the odd ones, from the pool.
 fn lane_pairs<B: X86>(
     b: &mut Builder<B>,
@@ -1400,7 +1389,7 @@ pub(super) enum Alu {
     /// in the same quadword of `b`, over GF(2). Bit `i` of a result byte is
     /// the parity of the byte and the quadword's byte `7 - i` (SDM, the
     /// `affine_byte` pseudocode). Only on a target with GFNI
-    /// ([`galois_ops`]).
+    /// ([`feature_ops`](super::feature_ops)).
     Affine,
 }
 

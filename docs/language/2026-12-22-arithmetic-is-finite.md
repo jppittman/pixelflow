@@ -208,7 +208,7 @@ here is decided. What is known:
 - Automatic dispatch: when the optimizer replaces `f32` arithmetic with one of these
   algebras. It follows the primitives and uses the matrix cost model.
 - VNNI. (GFNI is decided:
-  [extensions](../codegen/2026-09-22-the-isa-is-decided-at-startup.md), §4.1. Linked code
+  [optional features](../codegen/2026-09-22-the-isa-is-decided-at-startup.md), §4.1. Linked code
   equals the JIT's bytes for the same target, and is emitted for a tier's guarantee.)
 - A 256-entry lookup, with its table as an operand, beside the 16-entry one. With VBMI it
   costs about as much as two nibble lookups and holds any function of a byte.

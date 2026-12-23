@@ -18,12 +18,12 @@
 //! cannot choose one. It emits all of them, and the target's seam
 //! (`__static_tiers!`) links the ones its architecture can run.
 //!
-//! **Why no extension.** A binary runs on hosts the build never saw, so each
+//! **Why no optional feature.** A binary runs on hosts the build never saw, so each
 //! tier's code is emitted for the tier's guaranteed target
 //! (`Isa::guaranteed`): it holds no instruction a host of that tier may lack.
-//! A process whose own target has an extension runs the linked code all the
+//! A process whose own target has a feature runs the linked code all the
 //! same, and there the bytes are not the ones its JIT would emit. The values
-//! are: the two targets start from one optimized program, and an extension
+//! are: the two targets start from one optimized program, and a feature
 //! only changes how an op that is exact on every bit pattern is computed.
 
 use std::fmt;
@@ -128,7 +128,7 @@ pub fn compile(kernel: &Kernel, extent: [u32; 2]) -> Result<Artifact, AotError> 
 ///
 /// Code the cache already emitted for this key is left in place: the two
 /// compute the same values, and are the same bytes where the process's target
-/// has no extension.
+/// has no optional feature.
 ///
 /// # Panics
 ///
@@ -152,7 +152,7 @@ pub fn link(kernel: &Kernel, shape: LatticeShape, digest: u64, tiers: &'static [
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::isa::{self, Gfni, Target};
+    use crate::isa::{self, Feature, Target};
     use pixelflow_ir::{BitMatrix, Bits, Int};
 
     const MIX: [u32; 2] = [0x9e37_79b1, 0x5bd1_e995];
@@ -225,7 +225,7 @@ mod tests {
     /// defined: bit `r` of a byte joins, over `c`, the matrix's entry
     /// `(r, c)` and the byte's bit `c`. A thousand pseudorandom matrices the
     /// lanes share and sixty-five thousand they do not, each by random words.
-    /// The targets without an extension are the word expansion, so this holds
+    /// The targets without GFNI are the word expansion, so this holds
     /// the instruction to it and both to the definition.
     #[test]
     fn every_target_computes_the_bit_matrix_products() {
@@ -257,7 +257,7 @@ mod tests {
                     // extent at a pitch of its width.
                     unsafe { code.call(ctx.as_ptr(), out.as_mut_ptr(), EXTENT[0] as usize) };
                     let got: Vec<u32> = out.into_iter().map(f32::to_bits).collect();
-                    assert!(got == expected, "{rule}, {matrix:?}, {target:?}");
+                    assert!(got == expected, "{rule}, {matrix:?}, {target}");
                 }
             }
         }
@@ -279,7 +279,7 @@ mod tests {
 
     /// Linked code runs on hosts the build never saw, so it holds no
     /// instruction beyond its tier's guarantee, whatever this host has. A
-    /// target with the extension does use it, so the search for it is not
+    /// target with the feature does use it, so the search for it is not
     /// vacuous, and only for the XOR product.
     #[test]
     fn linked_code_uses_only_what_its_tier_guarantees() {
@@ -289,29 +289,25 @@ mod tests {
                 for (isa, code) in compile(&kernel, EXTENT).expect("compiles").tiers {
                     assert!(!holds_an_affine(&code), "{matrix:?} on {isa:?}");
                 }
-                for target in [Target::Avx2(Gfni::Present), Target::Avx512(Gfni::Present)] {
+                for name in ["avx2+gfni", "avx512+gfni"] {
+                    let target = Target::parse(name).expect("a target");
                     let code = emitted(&kernel, target).code;
-                    assert_eq!(
-                        holds_an_affine(&code),
-                        uses_affine,
-                        "{matrix:?}, {target:?}"
-                    );
+                    assert_eq!(holds_an_affine(&code), uses_affine, "{matrix:?}, {target}");
                 }
             }
         }
     }
 
     /// The law: for one target, linked bytes are the JIT's. The process's own
-    /// target is its tier's guaranteed one unless it has an extension, and
-    /// then only a kernel the extension serves is emitted differently.
+    /// target is its tier's guaranteed one unless it has an optional feature,
+    /// and then only a kernel the feature serves is emitted differently.
     #[test]
     fn linked_bytes_are_the_jits_for_the_same_target() {
         let shape = LatticeShape::new(EXTENT);
         let running = isa::target();
-        let extended = running != running.isa().guaranteed();
         for (kernel, served) in [
-            (product_kernel(Matrix::ByRow, XOR.0), true),
-            (product_kernel(Matrix::ByRow, OR.0), false),
+            (product_kernel(Matrix::ByRow, XOR.0), Some(Feature::Gfni)),
+            (product_kernel(Matrix::ByRow, OR.0), None),
         ] {
             let jit = crate::jit_cache::compile(&kernel, shape).expect("compiles");
             let linked = compile(&kernel, EXTENT).expect("compiles").tiers;
@@ -320,7 +316,8 @@ mod tests {
                 .find(|&(isa, _)| isa == running.isa())
                 .expect("every tier is emitted");
             assert!(jit.kernel.as_bytes() == emitted(&kernel, running).code);
-            assert_eq!(jit.kernel.as_bytes() == linked, !(extended && served));
+            let differs = running.features().any(|has| Some(has) == served);
+            assert_eq!(jit.kernel.as_bytes() != linked, differs);
         }
     }
 }

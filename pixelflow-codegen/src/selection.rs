@@ -138,7 +138,7 @@ pub(crate) trait Selection: Sized {
     /// The optional word ops (`Lookup`, `Popcount`, `UAddSat`, the bit matrix
     /// products) every machine this target names has an instruction for.
     /// [`Selection::lane`] is never handed one outside it, but for what a CPU's
-    /// extensions add (`emit::native_ops`).
+    /// optional features add (`emit::native_ops`).
     const NATIVE: OpSet;
     fn index(&mut self, value: u32) -> Self::Index;
     fn coordinate(&mut self, index: Self::Index) -> Self::Lane;
