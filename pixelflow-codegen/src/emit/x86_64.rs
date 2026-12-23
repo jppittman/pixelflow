@@ -17,8 +17,8 @@ use super::regalloc::resource::{FrameSlot, In, InOut, Out};
 use super::register_file::{EntryRegisters, Members, RegisterFile};
 use super::{
     Bound, Class, ClassId, Edges, EncodedInst, Flags, FrameSize, Integer, IsaBackend, Label,
-    LaneOp, Pointer, Rebind, STACK_PAGE, Selected, Stage, Store, Target, Test, Value, ValueName,
-    Vector, frame_bytes, slot_disp,
+    LaneOp, Operand, Pointer, Rebind, STACK_PAGE, Selected, Stage, Store, Target, Test, Value,
+    ValueName, Vector, frame_bytes, slot_disp,
 };
 use crate::error::CompileError;
 use crate::program::{BinaryOp, CompareOp, LanePair, ShiftOp, UnaryOp};
@@ -694,6 +694,47 @@ impl<B: X86> IsaBackend for B {
         }
     }
 
+    fn retie_to_read(
+        inst: &Op<Selected, B>,
+        _operands: &[Operand],
+        new_tied_read: usize,
+    ) -> Option<Op<Selected, B>> {
+        let Op::Vector(Inst::Fma {
+            form,
+            dst,
+            src2,
+            src3,
+        }) = inst
+        else {
+            return None;
+        };
+        // Walk order of `Inst::Fma` is:
+        //   [0] dst.read() (Read), [1] dst.write() (Tied { read: 0 }),
+        //   [2] src2 (Read), [3] src3 (Read).
+        // Decompose into canonical `(a, b, c)` representing `a * b + c`.
+        let d = dst.read();
+        let (a, b, c, new_form) = match (form, new_tied_read) {
+            (FmaForm::R231, 2) => (*src2, *src3, d, FmaForm::R132),
+            (FmaForm::R231, 3) => (*src2, *src3, d, FmaForm::R213),
+            (FmaForm::R132, 2) => (d, *src3, *src2, FmaForm::R231),
+            (FmaForm::R132, 3) => (d, *src3, *src2, FmaForm::R213),
+            (FmaForm::R213, 2) => (*src2, d, *src3, FmaForm::R132),
+            (FmaForm::R213, 3) => (*src2, d, *src3, FmaForm::R231),
+            _ => return None,
+        };
+        let (new_read, new_src2, new_src3) = match new_form {
+            FmaForm::R132 => (a, c, b),
+            FmaForm::R213 => (b, a, c),
+            FmaForm::R231 => (c, a, b),
+        };
+        Some(Op::Vector(Inst::Fma {
+            form: new_form,
+            dst: dst.retie(new_read),
+            src2: new_src2,
+            src3: new_src3,
+        }))
+    }
+
     fn walk<T: Stage>(inst: &Op<Selected, B>, f: &mut impl Rebind<T>) -> Op<T, B> {
         inst.walk(f)
     }
@@ -893,15 +934,22 @@ pub(super) fn arithmetic<B: X86>(
     emit(b, |dst| Inst::Alu { op, dst, a, b: c })
 }
 
-/// `a·b + c`, one rounding: `c` is the accumulator the result overwrites.
+/// `a·b + c`, one rounding: starts as `vfmadd231ps` (`c` tied), and the
+/// allocator may re-tie to `vfmadd132ps` (`a`) or `vfmadd213ps` (`b`) when
+/// `c` stays live and another operand dies.
 pub(super) fn mul_add<B: X86>(
     b: &mut Builder<B>,
     (x, y): (Value<Vector>, Value<Vector>),
     addend: Value<Vector>,
 ) -> Value<Vector> {
-    let acc = b.tie(addend);
-    let result = acc.write();
-    b.push(Op::Vector(Inst::Fma231 { acc, a: x, b: y }));
+    let dst = b.tie(addend);
+    let result = dst.write();
+    b.push(Op::Vector(Inst::Fma {
+        form: FmaForm::R231,
+        dst,
+        src2: x,
+        src3: y,
+    }));
     result
 }
 
@@ -1427,6 +1475,29 @@ pub(super) enum Rounding {
     Ceil = 2,
 }
 
+/// The three x86-64 FMA3 packed-single forms (`0F38`, `66`, `W=0`): all
+/// compute `a·b + c` with one rounding, differing only in which operand is
+/// tied to the destination register `dst` (`ModRM.reg`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum FmaForm {
+    /// `vfmadd132ps dst(a), src2(c), src3(b)`: `dst = dst * src3 + src2`.
+    R132,
+    /// `vfmadd213ps dst(b), src2(a), src3(c)`: `dst = src2 * dst + src3`.
+    R213,
+    /// `vfmadd231ps dst(c), src2(a), src3(b)`: `dst = src2 * src3 + dst`.
+    R231,
+}
+
+impl FmaForm {
+    pub(super) const fn opcode(self) -> u8 {
+        match self {
+            FmaForm::R132 => 0x98,
+            FmaForm::R213 => 0xA8,
+            FmaForm::R231 => 0xB8,
+        }
+    }
+}
+
 /// The direction of an integer shift by an immediate, which is the `/digit` of
 /// its opcode ([`Direction::digit`]).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1945,13 +2016,15 @@ pub(super) enum Inst<S: Stage, T: X86> {
         src: S::Read<Vector>,
         amount: u8,
     },
-    /// `vfmadd231ps acc, a, b`: `acc = a·b + acc`, one rounding. FMA3 is not
-    /// implied by AVX2 in CPUID, which is why `crate::isa`'s x86-64 probe asks
-    /// for both before either tier can be selected.
-    Fma231 {
-        acc: S::Tie<Vector>,
-        a: S::Read<Vector>,
-        b: S::Read<Vector>,
+    /// `vfmadd{132,213,231}ps dst, src2, src3`: fused multiply-add, one
+    /// rounding. `dst` is tied; which of `(a, b, c)` it holds is [`FmaForm`]'s.
+    /// FMA3 is not implied by AVX2 in CPUID, which is why `crate::isa`'s
+    /// x86-64 probe asks for both before either tier can be selected.
+    Fma {
+        form: FmaForm,
+        dst: S::Tie<Vector>,
+        src2: S::Read<Vector>,
+        src3: S::Read<Vector>,
     },
     /// All-ones, whatever `dst` held ([`X86::ones`]). Its reads are not
     /// operands, because the result does not depend on them.
@@ -2055,10 +2128,16 @@ impl<T: X86> Inst<Selected, T> {
                 src: f.read(*src),
                 amount: *amount,
             },
-            Inst::Fma231 { acc, a, b } => Inst::Fma231 {
-                acc: f.tie(acc),
-                a: f.read(*a),
-                b: f.read(*b),
+            Inst::Fma {
+                form,
+                dst,
+                src2,
+                src3,
+            } => Inst::Fma {
+                form: *form,
+                dst: f.tie(dst),
+                src2: f.read(*src2),
+                src3: f.read(*src3),
             },
             Inst::Ones { dst } => Inst::Ones { dst: f.write(dst) },
             Inst::Zero { dst } => Inst::Zero { dst: f.write(dst) },
@@ -2134,7 +2213,12 @@ impl<'m, T: X86> Inst<Bound<'m, T>, T> {
             } => Code::<T>::m0f_66(0x72)
                 .imm(*amount)
                 .rrr(direction.digit(), dst, src),
-            Inst::Fma231 { acc, a, b } => Code::<T>::m0f38_66(0xB8).rrr(acc, a, b),
+            Inst::Fma {
+                form,
+                dst,
+                src2,
+                src3,
+            } => Code::<T>::m0f38_66(form.opcode()).rrr(dst, src2, src3),
             Inst::Ones { dst } => T::ones(dst),
             Inst::Zero { dst } => Code::<T>::alu(Alu::Xor).rrr(dst, dst, dst),
             Inst::Mov { dst, src } => Code::<T>::m0f(0x28).rr(dst, src),
@@ -2653,5 +2737,74 @@ mod tests {
             Evex::m0f_66(0x72).imm(6).rrr(digit, r0, r1).as_bytes(),
             [0x62, 0xf1, 0x7d, 0x48, 0x72, 0xe1, 0x06]
         );
+    }
+
+    /// `vfmadd{132,213,231}ps` under VEX and EVEX, on both low and extended
+    /// registers, verified against `clang -target x86_64` + `objdump -d`.
+    #[test]
+    fn fma_forms_encode_as_the_assembler_says() {
+        let [r0, r1, r2] = [0, 1, 2].map(Numbered);
+        for (form, vex, evex) in [
+            (
+                FmaForm::R132,
+                &[0xc4, 0xe2, 0x75, 0x98, 0xc2][..],
+                &[0x62, 0xf2, 0x75, 0x48, 0x98, 0xc2][..],
+            ),
+            (
+                FmaForm::R213,
+                &[0xc4, 0xe2, 0x75, 0xa8, 0xc2],
+                &[0x62, 0xf2, 0x75, 0x48, 0xa8, 0xc2],
+            ),
+            (
+                FmaForm::R231,
+                &[0xc4, 0xe2, 0x75, 0xb8, 0xc2],
+                &[0x62, 0xf2, 0x75, 0x48, 0xb8, 0xc2],
+            ),
+        ] {
+            assert_eq!(
+                Vex::m0f38_66(form.opcode()).rrr(r0, r1, r2).as_bytes(),
+                vex,
+                "VEX {form:?}"
+            );
+            assert_eq!(
+                Evex::m0f38_66(form.opcode()).rrr(r0, r1, r2).as_bytes(),
+                evex,
+                "EVEX {form:?}"
+            );
+        }
+
+        // Extended registers: `ymm11, ymm10, ymm9` and `zmm17, zmm25, zmm9`.
+        for (form, vex, evex) in [
+            (
+                FmaForm::R132,
+                &[0xc4, 0x42, 0x2d, 0x98, 0xd9][..],
+                &[0x62, 0xc2, 0x35, 0x40, 0x98, 0xc9][..],
+            ),
+            (
+                FmaForm::R213,
+                &[0xc4, 0x42, 0x2d, 0xa8, 0xd9],
+                &[0x62, 0xc2, 0x35, 0x40, 0xa8, 0xc9],
+            ),
+            (
+                FmaForm::R231,
+                &[0xc4, 0x42, 0x2d, 0xb8, 0xd9],
+                &[0x62, 0xc2, 0x35, 0x40, 0xb8, 0xc9],
+            ),
+        ] {
+            assert_eq!(
+                Vex::m0f38_66(form.opcode())
+                    .rrr(Numbered(11), Numbered(10), Numbered(9))
+                    .as_bytes(),
+                vex,
+                "VEX high {form:?}"
+            );
+            assert_eq!(
+                Evex::m0f38_66(form.opcode())
+                    .rrr(Numbered(17), Numbered(25), Numbered(9))
+                    .as_bytes(),
+                evex,
+                "EVEX high {form:?}"
+            );
+        }
     }
 }

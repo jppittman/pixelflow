@@ -104,6 +104,24 @@ pub(in crate::emit) enum Lanewise {
     Umaxv = 0x6E30_A800,
 }
 
+/// The three AArch64 NEON bitwise-select forms: all compute
+/// `(mask & if_true) | (!mask & if_false)` across all 128 bits, differing only
+/// in which operand is tied to the destination register `Vd`. The discriminant
+/// is the opcode with its register fields clear.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub(in crate::emit) enum SelectForm {
+    /// `bsl vd.16b, vn.16b, vm.16b`: `vd` is `mask` (tied), `vn` is `if_true`,
+    /// `vm` is `if_false`.
+    Bsl = 0x6E60_1C00,
+    /// `bit vd.16b, vn.16b, vm.16b`: `vd` is `if_false` (tied), `vn` is
+    /// `if_true`, `vm` is `mask`.
+    Bit = 0x6EA0_1C00,
+    /// `bif vd.16b, vn.16b, vm.16b`: `vd` is `if_true` (tied), `vn` is
+    /// `if_false`, `vm` is `mask`.
+    Bif = 0x6EE0_1C00,
+}
+
 /// Bytes moved by a `q` (128-bit vector) access — also the scale of its offset.
 pub(super) const Q_BYTES: u32 = 16;
 /// Bytes moved by an `x` (64-bit general/pointer) access.

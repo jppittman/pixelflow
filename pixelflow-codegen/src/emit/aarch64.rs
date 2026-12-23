@@ -13,8 +13,8 @@ use super::regalloc::resource::{FrameSlot, Reg};
 use super::register_file::{EntryRegisters, Members, RegisterFile};
 use super::{
     Bound, Class, ClassId, Edges, File, FrameSize, GeneralFile, IfArm, Integer, IsaBackend, Label,
-    LaneOp, Patch, Pointer, Rebind, STACK_PAGE, Selected, Stage, Target, Test, Value, ValueName,
-    Vector, frame_bytes, slot_disp,
+    LaneOp, Operand, Patch, Pointer, Rebind, STACK_PAGE, Selected, Stage, Target, Test, Value,
+    ValueName, Vector, frame_bytes, slot_disp,
 };
 use crate::error::CompileError;
 use crate::program::{BinaryOp, CompareOp, ShiftOp, UnaryOp};
@@ -22,6 +22,7 @@ use alloc::vec::Vec;
 use pixelflow_ir::kind::{OpKind, OpSet};
 
 mod table;
+pub(super) use table::SelectForm;
 use table::*;
 
 // =============================================================================
@@ -121,12 +122,14 @@ pub(super) enum Inst<S: Stage> {
         dst: S::Write<Vector>,
         src: S::Read<Vector>,
     },
-    /// `bsl mask.16b, if_true.16b, if_false.16b`: the mask register becomes
-    /// `(mask & if_true) | (!mask & if_false)`.
-    Bsl {
-        mask: S::Tie<Vector>,
-        if_true: S::Read<Vector>,
-        if_false: S::Read<Vector>,
+    /// `bsl`/`bit`/`bif dst.16b, src1.16b, src2.16b`: bitwise select
+    /// `(mask & if_true) | (!mask & if_false)`. `dst` is tied; which operand
+    /// it holds is [`SelectForm`]'s.
+    Select {
+        form: SelectForm,
+        dst: S::Tie<Vector>,
+        src1: S::Read<Vector>,
+        src2: S::Read<Vector>,
     },
     /// `shl dst.4s, src.4s, #amount`
     Shl {
@@ -415,14 +418,16 @@ impl Inst<Selected> {
                 dst: f.write(dst),
                 src: f.read(*src),
             },
-            Inst::Bsl {
-                mask,
-                if_true,
-                if_false,
-            } => Inst::Bsl {
-                mask: f.tie(mask),
-                if_true: f.read(*if_true),
-                if_false: f.read(*if_false),
+            Inst::Select {
+                form,
+                dst,
+                src1,
+                src2,
+            } => Inst::Select {
+                form: *form,
+                dst: f.tie(dst),
+                src1: f.read(*src1),
+                src2: f.read(*src2),
             },
             Inst::Shl { dst, src, amount } => Inst::Shl {
                 dst: f.write(dst),
@@ -645,11 +650,12 @@ impl<'m, B: IsaBackend> Inst<Bound<'m, B>> {
             Inst::Alu { op, dst, a, b } => *op as u32 | rd(dst) | rn(a) | rm(b),
             Inst::Fmla { acc, a, b } => 0x4E20_CC00 | rd(acc) | rn(a) | rm(b),
             Inst::Unary { op, dst, src } => *op as u32 | rd(dst) | rn(src),
-            Inst::Bsl {
-                mask,
-                if_true,
-                if_false,
-            } => 0x6E60_1C00 | rd(mask) | rn(if_true) | rm(if_false),
+            Inst::Select {
+                form,
+                dst,
+                src1,
+                src2,
+            } => *form as u32 | rd(dst) | rn(src1) | rm(src2),
             // `immh:immb` is `32 + amount` for `.4S`. At amount >= 32 that
             // carries into `immh`, making it 1xxx, which the ARM ARM decodes
             // as `.2D`: a 64-bit element shift that leaks bits across the
@@ -1310,18 +1316,21 @@ impl IsaBackend for Neon {
                 b.push(Inst::Fmla { acc, a: x, b: y });
                 result
             }
-            // `cond ? if_true : if_false`, bit by bit, into the mask's register.
+            // `cond ? if_true : if_false`, bit by bit: starts as `bsl` (`cond`
+            // tied), and the allocator may re-tie to `bit` (`if_false`) or
+            // `bif` (`if_true`) when `cond` stays live and an arm dies.
             LaneOp::Blend {
                 cond,
                 if_true,
                 if_false,
             } => {
-                let mask = b.tie(cond);
-                let result = mask.write();
-                b.push(Inst::Bsl {
-                    mask,
-                    if_true,
-                    if_false,
+                let dst = b.tie(cond);
+                let result = dst.write();
+                b.push(Inst::Select {
+                    form: SelectForm::Bsl,
+                    dst,
+                    src1: if_true,
+                    src2: if_false,
                 });
                 result
             }
@@ -1655,6 +1664,48 @@ impl IsaBackend for Neon {
         }
     }
 
+    fn retie_to_read(
+        inst: &Inst<Selected>,
+        _operands: &[Operand],
+        new_tied_read: usize,
+    ) -> Option<Inst<Selected>> {
+        let Inst::Select {
+            form,
+            dst,
+            src1,
+            src2,
+        } = inst
+        else {
+            return None;
+        };
+        // Walk order of `Inst::Select` is:
+        //   [0] dst.read() (Read), [1] dst.write() (Tied { read: 0 }),
+        //   [2] src1 (Read), [3] src2 (Read).
+        // Decompose into canonical `(mask, if_true, if_false)` representing
+        // `(mask & if_true) | (!mask & if_false)`.
+        let d = dst.read();
+        let (mask, if_true, if_false, new_form) = match (form, new_tied_read) {
+            (SelectForm::Bsl, 2) => (d, *src1, *src2, SelectForm::Bif),
+            (SelectForm::Bsl, 3) => (d, *src1, *src2, SelectForm::Bit),
+            (SelectForm::Bit, 2) => (*src2, *src1, d, SelectForm::Bif),
+            (SelectForm::Bit, 3) => (*src2, *src1, d, SelectForm::Bsl),
+            (SelectForm::Bif, 2) => (*src2, d, *src1, SelectForm::Bit),
+            (SelectForm::Bif, 3) => (*src2, d, *src1, SelectForm::Bsl),
+            _ => return None,
+        };
+        let (new_read, new_src1, new_src2) = match new_form {
+            SelectForm::Bsl => (mask, if_true, if_false),
+            SelectForm::Bit => (if_false, if_true, mask),
+            SelectForm::Bif => (if_true, if_false, mask),
+        };
+        Some(Inst::Select {
+            form: new_form,
+            dst: dst.retie(new_read),
+            src1: new_src1,
+            src2: new_src2,
+        })
+    }
+
     fn walk<T: Stage>(inst: &Inst<Selected>, f: &mut impl Rebind<T>) -> Inst<T> {
         inst.walk(f)
     }
@@ -1728,6 +1779,21 @@ mod tests {
                 "imm8={imm8:#04x} -> f32={val} ({bits:#010x}) did not roundtrip"
             );
         }
+    }
+
+    /// `bsl`/`bit`/`bif Vd.16B, Vn.16B, Vm.16B` on low and high registers,
+    /// verified against `clang -target aarch64` + `objdump -d`.
+    #[test]
+    fn select_forms_encode_as_the_assembler_says() {
+        let encode = |form: SelectForm, d: u32, n: u32, m: u32| {
+            form as u32 | (d & 0x1F) | ((n & 0x1F) << 5) | ((m & 0x1F) << 16)
+        };
+        assert_eq!(encode(SelectForm::Bsl, 0, 1, 2), 0x6e62_1c20);
+        assert_eq!(encode(SelectForm::Bit, 0, 1, 2), 0x6ea2_1c20);
+        assert_eq!(encode(SelectForm::Bif, 0, 1, 2), 0x6ee2_1c20);
+        assert_eq!(encode(SelectForm::Bsl, 17, 25, 9), 0x6e69_1f31);
+        assert_eq!(encode(SelectForm::Bit, 17, 25, 9), 0x6ea9_1f31);
+        assert_eq!(encode(SelectForm::Bif, 17, 25, 9), 0x6ee9_1f31);
     }
 }
 
