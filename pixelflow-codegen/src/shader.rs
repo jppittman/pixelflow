@@ -8,7 +8,8 @@ use crate::{
     schedule::schedule,
     selection::{LaneOp, LoopScope, Select, Selection},
 };
-use pixelflow_ir::{ExprArena, ExprId, LatticeShape};
+use pixelflow_ir::kind::OpSet;
+use pixelflow_ir::{ExprArena, ExprId, LatticeShape, Lit};
 use std::fmt::Write;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -29,9 +30,15 @@ pub(crate) trait Dialect {
     fn int_to_float(bits: String) -> String;
     const TO_BITS: &'static str;
     const TO_REAL: &'static str;
+    /// Reinterpret a `u32` as the `i32` with its bits. [`Dialect::TO_BITS`] is
+    /// the way back.
+    const TO_SIGNED: &'static str;
     fn declare(line: usize, sort: Sort) -> String;
     fn select(no: String, yes: String, cond: String) -> String;
     fn uniform(&self, slot: usize) -> String;
+    /// The 32-bit word at `index`, clamped into the table. Tables are words on
+    /// every dialect: a load typed `f32` may canonicalize a NaN payload, and a
+    /// packed word can be one. A reader that wants a real reinterprets it.
     fn gather(&self, slot: usize, index: String) -> String;
 }
 
@@ -53,7 +60,8 @@ pub(crate) fn sample<D: Dialect>(
         blocks: vec![0],
         output: None,
     };
-    let (body, lane) = schedule(LatticeShape::new([1, 1]), 1)
+    // No shader dialect has a table op: they reach it as word arithmetic.
+    let (body, lane) = schedule(LatticeShape::new([1, 1]), 1, OpSet::EMPTY)
         .then(Select(target))
         .run(arena.term(root))?;
     let value = match want {
@@ -109,6 +117,11 @@ impl Lane {
             Sort::Real => self.name(),
             Sort::Word | Sort::Mask => format!("{}({})", D::TO_REAL, self.bits::<D>()),
         }
+    }
+    /// The word as an `i32`, for the ops that read its sign. The rest of the
+    /// word arithmetic is on `u32`, which wraps in both languages.
+    fn signed<D: Dialect>(self) -> String {
+        format!("{}({})", D::TO_SIGNED, self.bits::<D>())
     }
     fn mask<D: Dialect>(self) -> String {
         match self.sort {
@@ -195,15 +208,15 @@ impl<D: Dialect> Selection for Shader<D> {
     }
     fn lane(&mut self, op: LaneOp<Lane, Address>) -> Result<Lane, CompileError> {
         let expr = match op {
-            LaneOp::Const(v) if v.is_finite() && !v.is_subnormal() => literal(v),
+            LaneOp::Const(Lit::Real(v)) if v.is_finite() && !v.is_subnormal() => literal(v),
             // WGSL constant expressions cannot denote NaN or infinity.
             // Materialize the sentinel once, before any joins that use it.
-            LaneOp::Const(v) if v.is_infinite() || v.to_bits() == f32::NAN.to_bits() => {
+            LaneOp::Const(Lit::Real(v)) if v.is_infinite() || v.to_bits() == f32::NAN.to_bits() => {
                 let bits = self.word(format!("{}u", v.to_bits()));
                 bits.real::<D>()
             }
-            // Other NaN payloads include all-ones masks and packed words.
-            LaneOp::Const(v) => return Ok(self.word(format!("{}u", v.to_bits()))),
+            // A word, a mask, or a real no float literal denotes: its bits.
+            LaneOp::Const(v) => return Ok(self.word(format!("{}u", v.bits()))),
             LaneOp::Lanes => "0.0f".into(),
             LaneOp::Unary(op, a) => {
                 self.read(a);
@@ -233,6 +246,11 @@ impl<D: Dialect> Selection for Shader<D> {
                         self.define(Sort::Mask, format!("{} {symbol} {}", x.name(), y.name()))
                     );
                 }
+                let word = |symbol| format!("{} {symbol} {}", a.bits::<D>(), b.bits::<D>());
+                let signed = |f| {
+                    let (to_bits, x, y) = (D::TO_BITS, a.signed::<D>(), b.signed::<D>());
+                    format!("{to_bits}({f}({x},{y}))")
+                };
                 let (x, y) = (a.real::<D>(), b.real::<D>());
                 match op {
                     BinaryOp::Add => format!("{x} + {y}"),
@@ -241,15 +259,14 @@ impl<D: Dialect> Selection for Shader<D> {
                     BinaryOp::Div => format!("{x} / {y}"),
                     BinaryOp::Min => format!("min({x},{y})"),
                     BinaryOp::Max => format!("max({x},{y})"),
-                    BinaryOp::IAdd => {
-                        return Ok(self.word(format!("{} + {}", a.bits::<D>(), b.bits::<D>())));
-                    }
-                    BinaryOp::BitAnd => {
-                        return Ok(self.word(format!("{} & {}", a.bits::<D>(), b.bits::<D>())));
-                    }
-                    BinaryOp::BitOr => {
-                        return Ok(self.word(format!("{} | {}", a.bits::<D>(), b.bits::<D>())));
-                    }
+                    BinaryOp::IAdd => return Ok(self.word(word("+"))),
+                    BinaryOp::ISub => return Ok(self.word(word("-"))),
+                    BinaryOp::IMul => return Ok(self.word(word("*"))),
+                    BinaryOp::BitAnd => return Ok(self.word(word("&"))),
+                    BinaryOp::BitOr => return Ok(self.word(word("|"))),
+                    BinaryOp::BitXor => return Ok(self.word(word("^"))),
+                    BinaryOp::IMin => return Ok(self.word(signed("min"))),
+                    BinaryOp::IMax => return Ok(self.word(signed("max"))),
                 }
             }
             LaneOp::Compare(op, a, b) => {
@@ -270,11 +287,13 @@ impl<D: Dialect> Selection for Shader<D> {
             }
             LaneOp::Shift(op, a, n) => {
                 self.read(a);
-                let shift = match op {
-                    ShiftOp::Shl => "<<",
-                    ShiftOp::Shr => ">>",
+                let expr = match op {
+                    ShiftOp::Shl => format!("{} << {n}u", a.bits::<D>()),
+                    ShiftOp::Shr => format!("{} >> {n}u", a.bits::<D>()),
+                    // `>>` on an `i32` shifts the sign in, in both languages.
+                    ShiftOp::Sar => format!("{}({} >> {n}u)", D::TO_BITS, a.signed::<D>()),
                 };
-                return Ok(self.word(format!("{} {shift} {n}u", a.bits::<D>())));
+                return Ok(self.word(expr));
             }
             LaneOp::MulAdd(a, b, c) => {
                 self.read(a);
@@ -319,8 +338,12 @@ impl<D: Dialect> Selection for Shader<D> {
                 let Address::Table(slot) = base else {
                     panic!("expected a table")
                 };
-                self.dialect.gather(slot, index.real::<D>())
+                let word = self.dialect.gather(slot, index.real::<D>());
+                return Ok(self.word(word));
             }
+            LaneOp::TableRow { .. } => crate::selection::not_native("a lookup's table row"),
+            LaneOp::Shuffle { .. } => crate::selection::not_native("a lookup's shuffle"),
+            LaneOp::Popcount(_) => crate::selection::not_native("a bit count"),
         };
         Ok(self.real(expr))
     }

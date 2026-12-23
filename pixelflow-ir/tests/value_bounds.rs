@@ -262,7 +262,7 @@ fn legalize_guards_what_over_values_built() {
     let mut arena = ExprArena::new();
     let root = arena.splice_term(sum.term());
     let (legalized, root) = legalize_front(&arena, root).expect("a kernel with no Dwrt");
-    let (legalized, root) = legalize_back(&legalized, root);
+    let (legalized, root) = legalize_back(&legalized, root, &|_| false);
 
     let reachable = reachable(&legalized, root);
     let valued: Vec<ExprId> = reachable

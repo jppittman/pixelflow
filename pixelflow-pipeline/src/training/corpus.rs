@@ -384,12 +384,12 @@ fn write_node(
             w.write_all(&[TAG_CONST])?;
             w.write_all(&v.to_le_bytes())?;
         }
-        // The format has one constant tag, a real's. A mask would come back
-        // as the NaN sharing its lane: refuse rather than write it.
-        (ExprData::Const(Lit::Mask(m)), _) => {
+        // The format has one constant tag, a real's. A mask or a word would
+        // come back as the real sharing its lane: refuse rather than write it.
+        (ExprData::Const(m @ (Lit::Mask(_) | Lit::Int(_))), _) => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("the corpus format holds real constants only; found a mask literal ({m})"),
+                format!("the corpus format holds real constants only; found the literal {m}"),
             ));
         }
         (ExprData::Param(i), _) => {

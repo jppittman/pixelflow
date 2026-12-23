@@ -12,7 +12,8 @@
   [Allocation](regalloc/intent.md) binds these to locations. `Assemble` resolves
   [labels and displacements](asm.rs) and writes the instruction stream and pool.
 - [AVX2](avx2.rs) and [AVX-512](avx512.rs) share [x86 encoding](x86_64.rs).
-  [AArch64](aarch64.rs) supplies NEON. [Executable storage](executable.rs) owns native page lifetimes.
+  [AArch64](aarch64.rs) supplies NEON. `IsaBackend::NATIVE` names which of the two table
+  operations a tier has an instruction for: `Lookup` on every tier and `Popcount` on NEON. [Executable storage](executable.rs) owns native page lifetimes.
 
 ## Never
 - Optimization, the traversal and branch ownership are settled by the [pipeline](../pipeline.rs)
@@ -21,7 +22,9 @@
   An encoder borrows `In`, `Out` or `InOut`. A fixed field in an instruction word creates no extra operand.
 
 ## Contract
-- `machine` supplies the lane count to the front and runs `Select<Native<B>> → LinearScan → Assemble`.
+- `machine` supplies the lane count and `NATIVE` to the front. [Legalization](../../../pixelflow-ir/src/passes/words.rs)
+  writes a table operation outside `NATIVE`, or a lookup whose row varies by lane, as word arithmetic.
+  Every other word operation reaches the encoder as itself. `machine` then runs `Select<Native<B>> → LinearScan → Assemble`.
   `Function` carries typed operands. `Selected` and `Bound` distinguish the two instruction stages.
 - The low-level `compile` returns a `CompileResult` with traffic observations.
   `CompiledKernel::call` takes context, output address and pitch for the entire extent.
@@ -35,6 +38,9 @@
 - [Large context offsets](../../tests/context_past_imm12.rs), [stack probing](../../tests/stack_probe.rs),
   [x86 edge cases](../../tests/edges_x86_64.rs) and the [collapse ABI](../../tests/collapse_abi_smoke.rs)
   exercise emitted instructions through calls.
+- [Word-domain tests](../../tests/word_domain_jit.rs) compare word arithmetic and bit counts with Rust's integer
+  arithmetic, bit for bit. Encoder tests in [x86](x86_64.rs) and [the machine module](mod.rs) check the
+  VEX, EVEX and NEON bytes of word and table operations against the assembler's.
 
 ## Behind
 - The CPU [lattice traversal](../program/lattice.rs) is constructed upstream of instruction selection.

@@ -91,6 +91,9 @@ pub fn load_arena_dump(path: &Path) -> (String, ExprArena, ExprId) {
                 continue;
             }
             ["V", i] => arena.push_var(i.parse().expect("var index")),
+            ["I", word] => {
+                arena.push_lit(pixelflow_ir::Lit::Int(word.parse().expect("const word")))
+            }
             ["C", bits] => arena.push_const(f32::from_bits(bits.parse().expect("const bits"))),
             ["B", slot] => arena.push_buffer(BufferId(slot.parse().expect("buffer slot"))),
             ["U", k, a] => arena.push_unary(op(k), id(&ids, a)),

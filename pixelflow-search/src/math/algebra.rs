@@ -1017,9 +1017,11 @@ impl ConstantFold {
         // folded. That is permitted, since the result is unspecified, but this
         // removes the direct path.
         //
-        // The rows are about real values; a mask operand has one answer on
-        // every target, so an argument list with one in it is never refused
-        // here (and `eval_*` decides what the op makes of it).
+        // The rows are about real values; a mask or a word operand has one
+        // answer on every target, so an argument list with one in it is never
+        // refused here. `eval_*` decides what the op makes of it, and refuses
+        // the one such list that has no portable answer: a shift by a count
+        // that is not a `ShiftCount`.
         let mut reals = [0.0f32; MAX_FOLD_ARGUMENTS];
         if let Some(reals) = reals_of(args, &mut reals)
             && op.fold_is_platform_specific(reals)
@@ -1037,12 +1039,11 @@ impl ConstantFold {
 
         // Don't bake in a non-finite result of ARITHMETIC: `1e38 * 1e38` folding
         // to `inf` freezes an overflow no source constant asked for. A mask is
-        // not a float and the guard never sees one; what is still exempt is the
-        // bitwise domain whose results ride in a real lane by convention — the
-        // integer-domain primitives exp/log lower to, building exponents out of
-        // raw bit patterns, and `If`, which hands an arm through. Without the
-        // exemption this guard silently switches off exp/log folding while
-        // looking like a safety check.
+        // not a float and neither is a word, so the guard sees neither. The one
+        // exempt op with a real answer that can be non-finite is `If`, which
+        // hands an arm through and computes nothing. `Float` is not exempt: a
+        // word that reads as an infinity or a NaN stays the word it is, and
+        // the target reinterprets it.
         if let Lit::Real(real) = result
             && !real.is_finite()
             && !op.is_bitwise_domain()
@@ -1232,6 +1233,17 @@ mod platform_specific_fold_tests {
         folds_lit(op, &args).and_then(Lit::real)
     }
 
+    /// A word read back as a real folds when the real is finite and is left
+    /// alone when it is not: `Float` is not exempt from the folder's guard.
+    #[test]
+    fn a_word_read_as_a_non_finite_real_is_not_folded() {
+        let float = |word: u32| folds_lit(OpKind::Float, &[Lit::Int(word as i32)]);
+        assert_eq!(float(0x3f80_0000), Some(Lit::Real(1.0)));
+        for word in [0x7f80_0000, 0xff80_0000, 0x7fc0_0001] {
+            assert_eq!(float(word), None, "{word:#010x}");
+        }
+    }
+
     /// The folder gathers an operation's arguments into a buffer of
     /// `MAX_FOLD_ARGUMENTS`; a wider operation would have nowhere to go, so
     /// the day one exists this fails instead of the folder.
@@ -1247,19 +1259,19 @@ mod platform_specific_fold_tests {
     }
 
     /// A shift folds over a constant operand by the count it carries, to the
-    /// value the op evaluates to, in either direction; an operand that is not
+    /// value the op evaluates to, in every direction; an operand that is not
     /// a constant leaves nothing to fold.
     #[test]
     fn a_shift_folds_by_the_count_its_node_carries() {
         use crate::egraph::ShiftDirection;
         use pixelflow_ir::ShiftCount;
 
-        let operand = 1.5f32;
-        for direction in [ShiftDirection::Left, ShiftDirection::Right] {
+        let operand = Lit::Int(i32::MIN | 0x3fc0_0001);
+        for direction in ShiftDirection::ALL {
             for bits in 0..ShiftCount::WORD_BITS {
                 let count = ShiftCount::from_literal(bits as f32).expect("in range");
                 let mut eg = EGraph::new();
-                let constant = eg.add(ENode::constant(operand));
+                let constant = eg.add(ENode::Const(operand));
                 let node = ENode::Shift {
                     direction,
                     count,
@@ -1272,7 +1284,8 @@ mod platform_specific_fold_tests {
                 };
                 let expected = direction
                     .op()
-                    .eval_binary(Lit::Real(operand), Lit::Real(count.literal()));
+                    .eval_binary(operand, Lit::Real(count.literal()));
+                assert!(expected.is_some(), "{direction:?} by {bits}");
                 assert_eq!(folded, expected, "{direction:?} by {bits}");
             }
         }
@@ -1286,6 +1299,28 @@ mod platform_specific_fold_tests {
         };
         let id = eg.add(node);
         assert!(ConstantFold.apply(&eg, id, &node).is_none());
+    }
+
+    /// The word arithmetic folds two integers to the integer it wraps to, and
+    /// declines a real operand: its bits are a word only through `Bits`.
+    #[test]
+    fn a_word_op_folds_integers_and_only_integers() {
+        const MIN: i32 = i32::MIN;
+        for (op, a, b, want) in [
+            (OpKind::BitXor, -1, MIN, i32::MAX),
+            (OpKind::ISub, MIN, 1, i32::MAX),
+            (OpKind::IMul, MIN, -1, MIN),
+            (OpKind::IMin, MIN, 0, MIN),
+            (OpKind::IMax, -1, 0, 0),
+        ] {
+            assert_eq!(
+                folds_lit(op, &[Lit::Int(a), Lit::Int(b)]),
+                Some(Lit::Int(want)),
+                "{op:?}({a}, {b})"
+            );
+            assert_eq!(folds_lit(op, &[Lit::Real(1.0), Lit::Real(2.0)]), None);
+            assert_eq!(folds_lit(op, &[Lit::Int(a), Lit::Real(2.0)]), None);
+        }
     }
 
     /// The folder runs on the BUILD host; the constant it bakes in executes on

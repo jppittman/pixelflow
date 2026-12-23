@@ -26,6 +26,8 @@
 ## Never
 - A union cannot merge conflicting constants. A [guide](../nnue/guide/intent.md) cannot assert equality.
   A [guided round](guided.rs) rechecks candidates before applying them.
+- No rule template names a word operation, a table read or a shift. The runtime [vocabulary](ops.rs)
+  admits `Lookup` and the folder computes constant words. `RawLookup` is refused in both tiers.
 - Time is a safety ceiling. Iteration, minted-class and rule-application counts govern the search result.
   [Provenance](provenance.rs) is optional and independent of the application counter.
 

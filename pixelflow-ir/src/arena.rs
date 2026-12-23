@@ -2048,7 +2048,8 @@ impl ExprArena {
                     }
                 }
                 ((ExprData::Const(sv), _), (ExprData::Const(ov), _)) => {
-                    // By typed value: a real bit-exactly, a mask by its truth.
+                    // By typed value: a real bit-exactly, a word by its value,
+                    // a mask by its truth.
                     if sv != ov {
                         return false;
                     }

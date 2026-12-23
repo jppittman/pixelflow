@@ -11,6 +11,7 @@
 //! |---|---|---|---|
 //! | [`expand_refs`] | front | `Ref` | the referent, spliced in |
 //! | [`lower_dwrt`] | front | `Dwrt` | arithmetic, and *re-introduces* transcendentals |
+//! | `words` (crate-private, `passes/words.rs`) | back | `Lookup`, `Popcount` | the target's kept form (`RawLookup`), or word arithmetic + `Gather` |
 //! | [`expand_gather`] | back | `Gather` | index arithmetic + `RawGather` |
 //! | [`expand_transcendentals`] | back | `Sin`..`Pow` | arithmetic + bit-manip atoms |
 //! | `guard` (crate-private, `passes/guard.rs`) | back | a `Reduce` with a value bound | `If(dom, If(Lt(lo, hi), Reduce, identity), NaN)`: NaN unless every value bound is a count, an integer in `0..=2²⁴`, and the identity over an empty range (L5, L2) |
@@ -36,9 +37,10 @@
 //!
 //! **Nothing here knows what it is lowering *for*.** There is no `cfg` in this
 //! module beyond `#[cfg(test)]`, and no import outside `crate::{arena, fold,
-//! kind, variance}`. The legal set happens to be uniform across the backends today;
-//! if it stops being uniform, that belongs in a target description these passes
-//! consult, not in a `cfg` here.
+//! kind, variance}`. Where the legal set differs between targets — a byte
+//! shuffle or a bit count one target has and another lacks — the target says so
+//! through `legalize_back`'s `keep`, the description these passes consult,
+//! and not through a `cfg` here.
 //!
 //! On transcendentals specifically: `sin`, `cos`, `atan` have no single
 //! instruction on any target — they are *always* a polynomial — so they are not
@@ -71,6 +73,7 @@ use alloc::vec::Vec;
 mod guard;
 #[cfg(feature = "std")]
 mod lift;
+mod words;
 #[cfg(feature = "std")]
 pub use lift::{Lifted, lift_applies};
 
@@ -100,8 +103,16 @@ pub fn legalize_front(
     lower_dwrt_owned(&arena, root)
 }
 
-/// The legalization that comes after a backend's traversal: `expand_gather`,
-/// `expand_transcendentals`, and the guard that ends the chain.
+/// The legalization that comes after a backend's traversal: the table ops,
+/// `expand_gather`, `expand_transcendentals`, and the guard that ends the
+/// chain.
+///
+/// `keep` is the target's say over the ops it may have an instruction for,
+/// `Lookup` and `Popcount`, asked once for each such node of `arena`: a node it
+/// keeps is left for the target (a `Lookup` as `RawLookup` over its row's
+/// first word), and every other is written in word arithmetic, its one
+/// expansion. Both compute the same word. A target with no such instruction
+/// passes `&|_| false`.
 ///
 /// A fold whose bound is a value comes back inside its guard: NaN where a
 /// bound is not a count (an integer in `0..=2²⁴`), and the monoid's identity
@@ -117,8 +128,15 @@ pub fn legalize_front(
 /// alone 655,866 B -> 478,404 B. Saturation is unmoved (2,534 ms -> 2,569 ms),
 /// which is the point of legalizing last.
 #[must_use]
-pub fn legalize_back(arena: &ExprArena, root: ExprId) -> (ExprArena, ExprId) {
-    let (arena, root) = expand_gather_owned(arena, root);
+pub fn legalize_back(
+    arena: &ExprArena,
+    root: ExprId,
+    keep: &dyn Fn(crate::dag::Node<'_, ExprData>) -> bool,
+) -> (ExprArena, ExprId) {
+    // First, while every node is the input's: `keep` reads the input arena.
+    // The expansions read tables through `Gather`, which the next pass lowers.
+    let (arena, root) = words::expand_words_owned(arena, root, keep);
+    let (arena, root) = expand_gather_owned(&arena, root);
     let (arena, root) = expand_transcendentals_owned(&arena, root);
     // The guard is last: nothing after it rebuilds the `If` that holds a
     // value-bounded fold's loop, and lowering asserts that shape.
@@ -172,13 +190,38 @@ where
     id
 }
 
+/// [`rebuild_arena`], with the hook also told which node of the input it is
+/// rebuilding: for a pass whose decision was taken on the input arena, before
+/// anything was rebuilt.
+fn rebuild_arena_from<F>(arena: &mut ExprArena, mut root: ExprId, mut lower: F) -> ExprId
+where
+    F: FnMut(&mut ExprArena, ExprId, &ExprData, &[ExprId]) -> Option<ExprId>,
+{
+    let Ok(()) = try_rebuild_roots::<!, _>(
+        arena,
+        core::slice::from_mut(&mut root),
+        &[],
+        |arena, id, data, kids| Ok(lower(arena, id, data, kids)),
+    );
+    root
+}
+
 /// Fallible core of [`rebuild_arena`]: the hook may reject a node (e.g. an
 /// operator [`lower_dwrt`] cannot differentiate), aborting the whole pass.
-fn try_rebuild_arena<E, F>(arena: &mut ExprArena, mut root: ExprId, lower: F) -> Result<ExprId, E>
+fn try_rebuild_arena<E, F>(
+    arena: &mut ExprArena,
+    mut root: ExprId,
+    mut lower: F,
+) -> Result<ExprId, E>
 where
     F: FnMut(&mut ExprArena, &ExprData, &[ExprId]) -> Result<Option<ExprId>, E>,
 {
-    try_rebuild_roots(arena, core::slice::from_mut(&mut root), &[], lower)?;
+    try_rebuild_roots(
+        arena,
+        core::slice::from_mut(&mut root),
+        &[],
+        |arena, _, data, kids| lower(arena, data, kids),
+    )?;
     Ok(root)
 }
 
@@ -191,7 +234,7 @@ fn try_rebuild_roots<E, F>(
     mut lower: F,
 ) -> Result<(), E>
 where
-    F: FnMut(&mut ExprArena, &ExprData, &[ExprId]) -> Result<Option<ExprId>, E>,
+    F: FnMut(&mut ExprArena, ExprId, &ExprData, &[ExprId]) -> Result<Option<ExprId>, E>,
 {
     // Sized for the nodes the walk reads. It grows the arena, and only ever
     // indexes the nodes that were there when it began.
@@ -236,7 +279,7 @@ where
                     kids.push(mapped);
                 }
                 let data = node.get().clone();
-                let new_id = match lower(arena, &data, &kids)? {
+                let new_id = match lower(arena, id, &data, &kids)? {
                     Some(new) => new,
                     None if unchanged => id,
                     None => copy_node(arena, data, &kids),
@@ -377,7 +420,7 @@ pub fn link_derivative_operands(arena: &mut ExprArena, mut root: ExprId) -> Expr
             arena,
             core::slice::from_mut(&mut root),
             &edits,
-            |_, _, _| Ok(None),
+            |_, _, _, _| Ok(None),
         );
     }
     root
@@ -481,7 +524,7 @@ fn link_roots<'b>(
     mut referent: impl FnMut(&crate::KernelRef) -> Option<(Cow<'b, ExprArena>, ExprId)>,
 ) {
     let mut spliced: BTreeMap<crate::key::KernelKey, Option<ExprId>> = BTreeMap::new();
-    let Ok(()) = try_rebuild_roots::<!, _>(arena, roots, &[], |arena, data, kids| {
+    let Ok(()) = try_rebuild_roots::<!, _>(arena, roots, &[], |arena, _, data, kids| {
         let mut body_of = |arena: &mut ExprArena, r: &crate::KernelRef| {
             *spliced.entry(r.key()).or_insert_with(|| {
                 referent(r).map(|(body, body_root)| arena.splice(&body, body_root))
@@ -627,31 +670,38 @@ pub(crate) fn expand_gather_owned(arena: &ExprArena, root: ExprId) -> (ExprArena
 /// Produces `RawGather(buf, clamp(floor(y),0,h-1) * width + clamp(floor(x),0,w-1))`,
 /// matching `DiscreteManifold::eval`.
 fn lower_gather(arena: &mut ExprArena, buf: ExprId, x: ExprId, y: ExprId) -> ExprId {
-    let decl = match arena.at(buf).get() {
-        ExprData::Buffer(id) => *arena.buffer_decl(*id),
-        other => panic!("lower_gather: first child must be a Buffer leaf, got {other:?}"),
-    };
-
-    let zero = arena.push_const(0.0);
-    let max_x = arena.push_const(decl.width.saturating_sub(1) as f32);
-    let max_y = arena.push_const(decl.height.saturating_sub(1) as f32);
-    let width = arena.push_const(decl.width as f32);
-
-    // xi = clamp(floor(x), 0, width-1); yi = clamp(floor(y), 0, height-1),
-    // written as the min/max composition clamp denotes — there is no `Clamp`
-    // primitive to lower to.
-    let fx = arena.push_unary(OpKind::Floor, x);
-    let xi_lo = arena.push_binary(OpKind::Max, fx, zero);
-    let xi = arena.push_binary(OpKind::Min, xi_lo, max_x);
-    let fy = arena.push_unary(OpKind::Floor, y);
-    let yi_lo = arena.push_binary(OpKind::Max, fy, zero);
-    let yi = arena.push_binary(OpKind::Min, yi_lo, max_y);
-
+    let decl = buffer_of(arena, buf);
+    let row = row_start(arena, decl, y);
+    let column = clamped_index(arena, x, decl.width);
     // idx = yi * width + xi  (float; exact for indices < 2^24, as in DiscreteManifold)
-    let row = arena.push_binary(OpKind::Mul, yi, width);
-    let idx = arena.push_binary(OpKind::Add, row, xi);
-
+    let idx = arena.push_binary(OpKind::Add, row, column);
     arena.push_binary(OpKind::RawGather, buf, idx)
+}
+
+/// The declaration of `buf`, a `Buffer` leaf of `arena`.
+fn buffer_of(arena: &ExprArena, buf: ExprId) -> crate::arena::BufferDecl {
+    match arena.at(buf).get() {
+        ExprData::Buffer(id) => *arena.buffer_decl(*id),
+        other => panic!("a table read's first child must be a Buffer leaf, got {other:?}"),
+    }
+}
+
+/// `clamp(floor(i), 0, extent − 1)`, written as the min/max composition clamp
+/// denotes — there is no `Clamp` primitive to lower to.
+fn clamped_index(arena: &mut ExprArena, i: ExprId, extent: u32) -> ExprId {
+    let zero = arena.push_const(0.0);
+    let last = arena.push_const(extent.saturating_sub(1) as f32);
+    let floored = arena.push_unary(OpKind::Floor, i);
+    let at_least_zero = arena.push_binary(OpKind::Max, floored, zero);
+    arena.push_binary(OpKind::Min, at_least_zero, last)
+}
+
+/// The linear index of the first element of row `y` of `decl`: `y` clamped as
+/// `Gather` clamps it, times the width.
+fn row_start(arena: &mut ExprArena, decl: crate::arena::BufferDecl, y: ExprId) -> ExprId {
+    let row = clamped_index(arena, y, decl.height);
+    let width = arena.push_const(decl.width as f32);
+    arena.push_binary(OpKind::Mul, row, width)
 }
 
 // ─────────────────────────────── Dwrt lowering ───────────────────────────────
@@ -839,7 +889,11 @@ fn push_deriv_children(arena: &ExprArena, id: ExprId, var: u8, stack: &mut Vec<E
             // d = 0 without touching the operand.
             OpKind::Floor | OpKind::Ceil | OpKind::Round => {}
             // No rule: the error surfaces at the node, not its children.
-            OpKind::TruncToInt | OpKind::IntToFloat | OpKind::Bits | OpKind::Float => {}
+            OpKind::TruncToInt
+            | OpKind::IntToFloat
+            | OpKind::Bits
+            | OpKind::Float
+            | OpKind::Popcount => {}
             _ => stack.push(arena.id_of(a)),
         },
         (ExprData::Op(op), &[a, b]) => match op {
@@ -932,7 +986,11 @@ fn diff_node(arena: &mut ExprArena, id: ExprId, rules: &Rules) -> Result<ExprId,
                 // and back are not `Real → Real`, so there is no derivative
                 // to take. Refused by name until the arena's types make the
                 // case unbuildable (docs/language/2026-10-17-the-arena-is-typed.md T5).
-                OpKind::TruncToInt | OpKind::IntToFloat | OpKind::Bits | OpKind::Float => {
+                OpKind::TruncToInt
+                | OpKind::IntToFloat
+                | OpKind::Bits
+                | OpKind::Float
+                | OpKind::Popcount => {
                     return Err("lower_dwrt: cannot differentiate integer/bit-manipulation ops");
                 }
                 _ => {}
@@ -1112,9 +1170,17 @@ fn diff_node(arena: &mut ExprArena, id: ExprId, rules: &Rules) -> Result<ExprId,
             }
             OpKind::Dwrt => Err("lower_dwrt: nested Dwrt survived lowering (internal invariant)"),
             OpKind::RawGather => rules.tabulation(arena, &[b]),
-            OpKind::IAdd | OpKind::Shl | OpKind::Shr | OpKind::BitAnd | OpKind::BitOr => {
-                Err("lower_dwrt: cannot differentiate integer/bit-manipulation ops")
-            }
+            OpKind::IAdd
+            | OpKind::Shl
+            | OpKind::Shr
+            | OpKind::BitAnd
+            | OpKind::BitOr
+            | OpKind::BitXor
+            | OpKind::ISub
+            | OpKind::IMul
+            | OpKind::IMin
+            | OpKind::IMax
+            | OpKind::Sar => Err("lower_dwrt: cannot differentiate integer/bit-manipulation ops"),
             _ => Err("lower_dwrt: no derivative rule for this binary op"),
         },
 
@@ -1411,7 +1477,7 @@ fn expand_exp2(arena: &mut ExprArena, arg_x: ExprId) -> ExprId {
     // 2^xi = Float((int(xi) + 127) << 23): the biased exponent, shifted into
     // its field, read back as the real whose bits those are.
     let xi_int = arena.push_unary(OpKind::TruncToInt, xi);
-    let bias = arena.push_const(f32::from_bits(127)); // integer 127 as lane bits
+    let bias = arena.push_lit(Lit::Int(127));
     let biased = arena.push_binary(OpKind::IAdd, xi_int, bias);
     // A literal `ShiftCount::from_literal` accepts, so the emitter takes it as written.
     let shift = arena.push_const(23.0);
@@ -1453,8 +1519,8 @@ fn expand_log2(arena: &mut ExprArena, x: ExprId) -> ExprId {
     let e = arena.push_binary(OpKind::Sub, exp_f, bias);
 
     // Mantissa m = Float((bits & 0x007FFFFF) | 0x3F800000) ∈ [1, 2).
-    let mant_mask = arena.push_const(f32::from_bits(0x007F_FFFF));
-    let one_bits = arena.push_const(f32::from_bits(0x3F80_0000));
+    let mant_mask = arena.push_lit(Lit::Int(0x007F_FFFF));
+    let one_bits = arena.push_lit(Lit::Int(0x3F80_0000));
     let mant = arena.push_binary(OpKind::BitAnd, bits, mant_mask);
     let m_bits = arena.push_binary(OpKind::BitOr, mant, one_bits);
     let m = arena.push_unary(OpKind::Float, m_bits);
@@ -2277,9 +2343,9 @@ mod dwrt_tests {
             }
         }
 
-        // IAdd/Shl/Shr/BitAnd/BitOr: integer/bit-manipulation primitives, at
+        // IAdd/Shl/Shr/BitAnd/BitOr and the word arithmetic, at
         // the binary-op level. Each is its own alternative in the grouped arm,
-        // so testing only `IAdd` would let any of the other four fall through
+        // so testing only `IAdd` would let any of the others fall through
         // to the generic per-arity fallback — a different message, or worse, a
         // derivative — while this test still passed.
         for op in [
@@ -2288,6 +2354,12 @@ mod dwrt_tests {
             OpKind::Shr,
             OpKind::BitAnd,
             OpKind::BitOr,
+            OpKind::BitXor,
+            OpKind::ISub,
+            OpKind::IMul,
+            OpKind::IMin,
+            OpKind::IMax,
+            OpKind::Sar,
         ] {
             let mut a = ExprArena::new();
             let x = a.push_var(0);

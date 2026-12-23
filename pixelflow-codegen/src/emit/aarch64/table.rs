@@ -58,6 +58,15 @@ pub(in crate::emit) enum Alu {
     AddI32 = 0x4EA0_8400,
     And = 0x4E20_1C00,
     Orr = 0x4EA0_1C00,
+    SubI32 = 0x6EA0_8400,
+    /// The low half of the product.
+    MulI32 = 0x4EA0_9C00,
+    Smin = 0x4EA0_6C00,
+    Smax = 0x4EA0_6400,
+    Eor = 0x6E20_1C00,
+    /// `tbl dst.16b, {a.16b}, b.16b`: each byte of `b` replaced by that byte
+    /// of `a`. A byte past fifteen reads zero, and none reaches it here.
+    Tbl = 0x4E00_0000,
 }
 
 /// One-source vector operations: `dst = f(src)` across all lanes. The
@@ -82,6 +91,12 @@ pub(in crate::emit) enum Lanewise {
     Fcvtzs = 0x4EA1_B800,
     /// Signed int32 to float.
     Scvtf = 0x4E21_D800,
+    /// The bits set in each byte.
+    Cnt = 0x4E20_5800,
+    /// Adjacent bytes summed into halfwords.
+    UaddlpBytes = 0x6E20_2800,
+    /// Adjacent halfwords summed into words.
+    UaddlpHalves = 0x6E60_2800,
     Uminv = 0x6EB1_A800,
     Umaxv = 0x6E30_A800,
 }

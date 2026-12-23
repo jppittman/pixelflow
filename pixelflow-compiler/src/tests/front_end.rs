@@ -132,6 +132,29 @@ fn expansion(input: proc_macro2::TokenStream) -> String {
         .to_string()
 }
 
+/// An optimizer that folds every term to one word.
+struct ToWord(i32);
+
+impl Optimize for ToWord {
+    fn optimize(&mut self, arena: &ExprArena, _root: ExprId) -> pixelflow_ir::Rewritten {
+        let mut folded = arena.clone();
+        let root = folded.push_lit(pixelflow_ir::Lit::Int(self.0));
+        pixelflow_ir::Rewritten::Changed(folded, root)
+    }
+}
+
+/// A word the optimizer folded to is emitted as a word. A real of the same
+/// bits is another literal: the word ops do not fold over it.
+#[test]
+fn a_folded_word_is_emitted_as_a_word() {
+    const ONE_AS_A_REAL: i32 = 0x3f80_0000;
+    let expanded = front_end(quote! { || X }, &mut ToWord(ONE_AS_A_REAL))
+        .expect("expands")
+        .to_string();
+    let word = format!("Lit :: Int ({ONE_AS_A_REAL}i32)");
+    assert!(expanded.contains(&word), "no {word} in {expanded}");
+}
+
 /// A record is a host `#[repr(C)]` struct, and no path the expansion
 /// names is `::std`: a `no_std` crate expands any block. One block
 /// exercises every emission path (a record, a `pub const`, a helper, a

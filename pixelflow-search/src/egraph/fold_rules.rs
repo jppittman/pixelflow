@@ -624,10 +624,6 @@ impl Rewrite for PeelFold {
             return None;
         }
         let (rest, last) = range.peel_back()?;
-        // The fold must have a combiner before any work is done: declining
-        // early costs one lookup, declining late costs a walk of the whole
-        // body.
-        let combiner = combiner_op(fold.monoid())?;
         let mut plan = PlanBuilder::default();
         let head = plan.substitute(
             egraph,
@@ -642,7 +638,7 @@ impl Rewrite for PeelFold {
         let rest = plan.reduce(rest_fold, lo, hi, HeadRef::Class(body));
         // `rest` first: the peel takes the *last* index, so the accumulator
         // is on the left and the chain leans left.
-        let root = plan.op(combiner, alloc::vec![rest, head]);
+        let root = plan.op(fold.combine_op(), alloc::vec![rest, head]);
         Some(RewriteAction::Plan(plan.finish(root)))
     }
 }
@@ -661,10 +657,6 @@ impl Rewrite for HalveFold {
         // A range that is not known cannot be halved: decline.
         let range = node.known_range()?;
         let halved = range.halve()?;
-        // Same ordering `PeelFold` uses, for the same reason: the combiner
-        // must be nameable before any work is done, and building the shifted
-        // half is a walk of the whole body — the expensive part.
-        let combiner = combiner_op(fold.monoid())?;
         let stride = range.stride();
         let mut plan = PlanBuilder::default();
         // Every leaf occurrence of the binder is rebuilt as `binder +
@@ -685,7 +677,10 @@ impl Rewrite for HalveFold {
         )?;
         // `body` first: `b ⊕ b[binder := binder+s]`, the unshifted (original
         // left-to-right order) half on the left.
-        let doubled = plan.op(combiner, alloc::vec![HeadRef::Class(body), shifted]);
+        let doubled = plan.op(
+            fold.combine_op(),
+            alloc::vec![HeadRef::Class(body), shifted],
+        );
         let (halved_fold, lo, hi) = fold.over(halved);
         let root = plan.reduce(halved_fold, lo, hi, doubled);
         Some(RewriteAction::Plan(plan.finish(root)))
@@ -831,24 +826,6 @@ pub fn fold_rules() -> Vec<Box<dyn Rewrite>> {
     ]
 }
 
-/// The op that combines a fold's terms, the mask algebras (`ANY`, `ALL`)
-/// included.
-///
-/// `None` for an algebra with no value-level combiner, `SEQ` among them: its
-/// combine is "then", not a value operation. Pricing reads the `None` as the
-/// unpriceable sentinel, and `PeelFold` and `HalveFold` decline on it.
-pub(crate) fn combiner_op(monoid: Monoid) -> Option<OpKind> {
-    match monoid {
-        Monoid::SUM => Some(OpKind::Add),
-        Monoid::PRODUCT => Some(OpKind::Mul),
-        Monoid::MIN => Some(OpKind::Min),
-        Monoid::MAX => Some(OpKind::Max),
-        Monoid::ANY => Some(OpKind::BitOr),
-        Monoid::ALL => Some(OpKind::BitAnd),
-        _ => None,
-    }
-}
-
 /// What a finished class contributed: where it landed, and whether anything
 /// under it mentioned the binder.
 #[derive(Clone, Copy)]
@@ -916,7 +893,7 @@ mod tests {
     use crate::egraph::{Vocabulary, insert};
     use pixelflow_ir::arena::{UniformDecl, UniformIdentity};
     use pixelflow_ir::fold::KNOWN_RANGE;
-    use pixelflow_ir::{ExprArena, ExprData, ExprId, OpKind, Variance};
+    use pixelflow_ir::{Bits, ExprArena, ExprData, ExprId, Int, OpKind, Variance};
 
     fn binder(slot: u8) -> Binder {
         Binder::from_slot(slot).expect("a live binder")
@@ -1156,7 +1133,7 @@ mod tests {
     #[test]
     fn a_shift_in_a_fold_body_is_copied_with_its_direction_and_count() {
         const COUNT: u32 = 3;
-        for direction in [ShiftDirection::Left, ShiftDirection::Right] {
+        for direction in ShiftDirection::ALL {
             for (range, rule) in [
                 (0..3, &PeelFold as &dyn Rewrite),
                 (0..4, &HalveFold as &dyn Rewrite),
@@ -1228,30 +1205,56 @@ mod tests {
         }
     }
 
-    /// `combiner_op` is total over every [`Monoid`] constructible outside
-    /// `pixelflow-ir`: `Monoid::of` (the only way to wrap an `OpKind` as a
-    /// `Monoid`) is `pub(crate)` there and accepts only the six ops
-    /// `OpKind::monoid_identity` names, which is exactly this match's arm
-    /// list. Its `_ => None` arm — what `PeelFold`/`HalveFold` decline on —
-    /// is therefore unreachable through any `Fold` this crate, or any
-    /// caller of it, can build today; it exists for a `Monoid` variant that
-    /// does not exist yet, the same defensive shape `PeelFold`'s equivalent
-    /// check already had with no test of its own. This is the test that
-    /// *is* reachable: every constructible algebra must still resolve to a
-    /// combiner, so a future `Monoid` added without a matching arm here
-    /// fails loudly the moment this test tries it, rather than silently
-    /// falling into `_ => None` and making every fold over it inextricable.
+    /// The algebra a word fold folds under. The word monoids are not named
+    /// outside the IR, whose typed folds are the way to one.
+    fn folds_under(word: &Bits) -> Monoid {
+        let kernel = word.clone().into_kernel();
+        let ExprData::Reduce(header) = *kernel.term().node().get() else {
+            panic!("a fold builds a Reduce");
+        };
+        header.fold().monoid()
+    }
+
+    /// Every algebra's fold unrolls, combining with the algebra's own op and
+    /// no other: a `Monoid` carries its operation, so there is no list here
+    /// for a new one to be missing from. An even fold halves, an odd one
+    /// peels, and both price below the sentinel an unextractable node has.
     #[test]
-    fn combiner_op_covers_every_constructible_monoid() {
-        for m in [
-            Monoid::SUM,
-            Monoid::PRODUCT,
-            Monoid::MIN,
-            Monoid::MAX,
-            Monoid::ANY,
-            Monoid::ALL,
+    fn a_fold_under_every_monoid_unrolls_with_its_own_operation() {
+        for (monoid, op) in [
+            (Monoid::SUM, OpKind::Add),
+            (Monoid::PRODUCT, OpKind::Mul),
+            (Monoid::MIN, OpKind::Min),
+            (Monoid::MAX, OpKind::Max),
+            (Monoid::ANY, OpKind::BitOr),
+            (Monoid::ALL, OpKind::BitAnd),
+            (
+                folds_under(&Int::sum_over(0..2, |_| Int::constant(1)).bits()),
+                OpKind::IAdd,
+            ),
+            (
+                folds_under(&Bits::xor_over(0..2, |_| Bits::constant(1))),
+                OpKind::BitXor,
+            ),
         ] {
-            assert!(combiner_op(m).is_some(), "{m:?} has no combiner");
+            for (range, rule) in [(0..8, &HalveFold as &dyn Rewrite), (0..7, &PeelFold)] {
+                let folded = folded(Vec::new(), over(monoid, range.clone()), |eg, _i| {
+                    eg.add(ENode::Var(0))
+                });
+                let price = CostModel::latency_prior().node_op_cost(&folded.node);
+                assert!(price < usize::MAX / 4, "{monoid:?} has no price");
+                let Some(RewriteAction::Plan(plan)) =
+                    rule.apply(&folded.eg, folded.class, &folded.node)
+                else {
+                    panic!("{monoid:?} over {range:?}: {} declined", rule.name());
+                };
+                let combines = plan
+                    .nodes
+                    .iter()
+                    .filter(|n| matches!(n, HeadNode::Op { op: planned, .. } if *planned == op))
+                    .count();
+                assert_eq!(combines, 1, "{monoid:?} over {range:?}: {}", rule.name());
+            }
         }
     }
 

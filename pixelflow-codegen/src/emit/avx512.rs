@@ -10,8 +10,9 @@
 //!
 //! Scope: arithmetic, FMA, sqrt/recip/rsqrt, min/max, bitwise, comparisons,
 //! `If`, constant broadcast, the integer bit-manipulation atoms
-//! (`IAdd`/`BitAnd`/`BitOr`/`TruncToInt`/`IntToFloat`), and shifts by an
-//! immediate — so the exp/log lowering reaches this backend intact.
+//! (`BitAnd`/`BitOr`/`BitXor`/`TruncToInt`/`IntToFloat`), the word arithmetic
+//! (`IAdd`/`ISub`/`IMul`/`IMin`/`IMax`), and shifts by an immediate — so the
+//! exp/log lowering reaches this backend intact.
 //! A comparison is `vcmpps` into a mask register. [`Avx512`] keeps it in `k`
 //! ([`Lane`]) and widens it (`vpmovm2d`) only where an instruction has no mask
 //! form. Note `vpmovm2d` is AVX-512**DQ**, not F: an
@@ -405,7 +406,7 @@ impl X86 for Avx512 {
 
     fn lane(b: &mut Builder<Self>, op: LaneOp<Lane>) -> Result<Lane, CompileError> {
         Ok(match op {
-            LaneOp::Const(value) => Lane::Vector(x86_64::constant(b, value)?),
+            LaneOp::Const(value) => Lane::Vector(x86_64::constant(b, value.bits())?),
             // The bytes `0..16` in through two general registers, widened to
             // dwords, converted.
             LaneOp::Lanes => {
@@ -509,6 +510,16 @@ impl X86 for Avx512 {
                 let index = index.vector(b);
                 Lane::Vector(x86_64::broadcast(b, base, index))
             }
+            LaneOp::TableRow { base, index } => {
+                let index = index.vector(b);
+                Lane::Vector(x86_64::table_row(b, base, index))
+            }
+            // `vpshufb zmm` is AVX-512BW, which the tier requires.
+            LaneOp::Shuffle { table, x } => {
+                let (table, x) = (table.vector(b), x.vector(b));
+                Lane::Vector(x86_64::shuffle(b, table, x))
+            }
+            LaneOp::Popcount(_) => crate::selection::not_native("a bit count"),
         })
     }
 
@@ -608,6 +619,7 @@ mod tests {
     use super::*;
     use crate::emit::IsaBackend;
     use crate::program::{BinaryOp, CompareOp, ScheduledOp, ShiftOp, UnaryOp, ValueId};
+    use pixelflow_ir::Lit;
 
     /// Whether `selected` lands in the opmask file exactly when `scheduled`
     /// is a mask, value 0 of the schedule being the one mask operand.
@@ -633,7 +645,8 @@ mod tests {
     fn a_value_is_an_opmask_exactly_when_is_mask_says_it_is_a_mask() {
         let (mut b, entry) = Builder::<Avx512>::new();
         <Avx512 as IsaBackend>::enter(&mut b);
-        let number = <Avx512 as X86>::lane(&mut b, LaneOp::Const(1.0)).expect("a constant selects");
+        let number = <Avx512 as X86>::lane(&mut b, LaneOp::Const(Lit::Real(1.0)))
+            .expect("a constant selects");
         let compared = LaneOp::Compare(CompareOp::Lt, number, number);
         let mask = <Avx512 as X86>::lane(&mut b, compared).expect("a comparison selects");
         assert!(matches!(mask, Lane::Opmask(_)));
@@ -717,5 +730,9 @@ mod tests {
             assert!(is_mask(bitwise(op)), "{op:?} on two masks is a mask");
             assert!(!is_mask(on_a_number(op)), "{op:?} on a number is a number");
         }
+        assert!(
+            !is_mask(bitwise(BinaryOp::BitXor)),
+            "a word, on any operands"
+        );
     }
 }

@@ -50,6 +50,36 @@ fn a_mask_and_the_nan_sharing_its_lane_are_two_classes() {
     assert_eq!(eg.refused_const_unions(), &[(mask, nan)][..]);
 }
 
+/// The words `0` and `0x8000_0000` are two integers. They are the bits of
+/// `0.0` and `-0.0`, which the union guard lets merge as reals, so a word
+/// spelled as a real could be replaced by another word; as [`Lit::Int`] the
+/// union is a refused falsehood.
+#[test]
+fn the_words_of_the_two_zeros_are_two_classes() {
+    use pixelflow_search::egraph::{EGraph, ENode};
+
+    let (zero, sign) = (Lit::Int(0), Lit::Int(i32::MIN));
+    let mut eg = EGraph::new();
+    let z = eg.add(ENode::Const(zero));
+    let s = eg.add(ENode::Const(sign));
+    assert_ne!(z, s);
+    for real in [0.0, -0.0] {
+        let real = eg.add(ENode::constant(real));
+        assert!(real != z && real != s, "a word is not a real");
+    }
+    assert_ne!(eg.add(ENode::Const(Lit::Mask(false))), z, "nor a mask");
+
+    eg.union(z, s);
+    assert_ne!(eg.find(z), eg.find(s), "two integers never merge");
+    assert_eq!(eg.refused_const_unions(), &[(zero, sign)][..]);
+
+    let mut reals = EGraph::new();
+    let z = reals.add(ENode::constant(0.0));
+    let n = reals.add(ENode::constant(-0.0));
+    reals.union(z, n);
+    assert_eq!(reals.find(z), reals.find(n), "the hazard, spelled as reals");
+}
+
 const X: f32 = 128.0 / 255.0;
 const Y: f32 = 16_777_216.0; // 2^24: f32 spacing here is 2.0, so X + Y rounds to Y.
 

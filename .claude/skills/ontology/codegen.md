@@ -686,7 +686,7 @@
 
 - **Is:** "The ISA tier is a property of the process, not of the build: a
   fact the CPU reports, read once." `Isa` has three inhabitants: `Avx2`
-  (AVX2+FMA, the floor), `Avx512` (needs avx512f+dq) and `Neon`. The backend
+  (AVX2+FMA, the floor), `Avx512` (needs avx512f+dq+bw) and `Neon`. The backend
   is a function of the tier, and the width is that backend's register file
   (`B::FILE.vector_bytes()`), read publicly through `jit_vector_bytes()`.
 - **Is not:** a build flag (`RUSTFLAGS`/`target-cpu` change nothing). Not

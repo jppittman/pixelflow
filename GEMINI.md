@@ -55,6 +55,7 @@ The project is a Rust workspace with the following key members:
 
 ### Architectural Constraints
 *   **No Terminal Logic in PixelFlow:** Keep `pixelflow-*` crates general-purpose. Terminal specific logic belongs in `core-term`.
+*   **Arithmetic is finite:** integer, bit-matrix and finite-field arithmetic are first-class, and `f32` is a choice, not the default. This is settled: read [the ruling](docs/language/2026-12-22-arithmetic-is-finite.md) before touching arithmetic.
 *   **Pull, Don't Push:** Rendering logic must adhere to the pull-based paradigm.
 *   **Types are Shaders:** Use the type system to build compute graphs.
 *   **Platform Isolation:** Platform-specific code (macOS/Linux/Web) goes in `pixelflow-runtime`.

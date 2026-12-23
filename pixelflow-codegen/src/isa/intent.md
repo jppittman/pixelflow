@@ -5,7 +5,7 @@
 [Module map](../../../docs/MODULES.md) · [Detection and tier names](mod.rs) · [Machine implementation](../emit/intent.md)
 
 ## Owns
-- The [x86-64 probe](x86_64.rs) requires AVX2 and FMA. AVX-512 adds F and DQ.
+- The [x86-64 probe](x86_64.rs) requires AVX2 and FMA. AVX-512 adds F, DQ and BW.
   The [AArch64 probe](aarch64.rs) supplies NEON. Each lists runnable tiers in preference order.
 - `detect()` reads the probe and `PIXELFLOW_ISA` on first use. A `OnceLock` makes the result stable
   for every subsequent compile and lookup in the [process cache](../jit_cache.rs).

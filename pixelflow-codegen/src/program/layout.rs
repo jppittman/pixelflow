@@ -131,6 +131,28 @@ mod tests {
         ));
     }
 
+    /// A table op read under two different masks runs when either is live,
+    /// as every other pure op does, and not on every batch.
+    #[test]
+    fn a_table_op_two_masks_read_is_guarded_by_either() {
+        use ScheduledOp::{If, Popcount, Shuffle, TableRow};
+        for op in [
+            Popcount(V(11)),
+            Shuffle(V(11), V(12)),
+            TableRow(V(11), V(12)),
+        ] {
+            let f = flow([op.clone(), If(V(20), V(0), V(13)), If(V(21), V(0), V(14))]);
+            assert!(
+                matches!(f.items[..], [Item::Arm(0), Item::Def(1), Item::Def(2)]),
+                "{op:?}"
+            );
+            let Guard::Any(paths) = &f.arms[0].guard else {
+                panic!("{op:?} is guarded by one mask");
+            };
+            assert_eq!(paths.len(), 2, "{op:?}");
+        }
+    }
+
     #[test]
     fn later_sibling_can_depend_on_the_first_select() {
         use ScheduledOp::{Gather, If, MulAdd};

@@ -21,6 +21,9 @@ on that domain, with `index(collapse(f)) = f` at each valid index.
 - [Records](record.rs) project scalar kernels. [RecordManifold](manifold/record.rs)
   shares comparison units across projections and binds one snapshot to each.
   `requires` reports the tables still needed after compilation.
+- [Word tables](words.rs) are inputs whose samples are words. `WordParam` reads them as `Bits`
+  through `at` and `lookup`. `capture` fixes the table. `WordValues` rebinds it per call
+  without a recompile. The [byte table example](../../examples/byte_tables.rs) shows both.
 
 - [Shared planes](manifold/cache/resident.rs) are weakly indexed. A digest narrows the candidates.
   [Prices](../../../pixelflow-search/src/runtime/tiles/cache_cost.rs) can decline a comparison. A hit still
@@ -30,6 +33,8 @@ on that domain, with `index(collapse(f)) = f` at each valid index.
 - No implicit pixel shift on an ordinary bake. `PlaneRegion` keeps its origin
   private. Index regions check representability, `rows` samples pixel centres,
   and `eval_at` supplies a point. A pitched output must fit the entire region.
+- Materialization never resamples a body that crosses between words and reals, nor a call
+  whose result is read as a word. Interpolation would produce a word neither sample held.
 - No choice of SIMD width or instruction form. [Raster](../raster/intent.md)
   partitions the output. [Codegen](../../../pixelflow-codegen/src/intent.md)
   compiles the traversal inside a region.
@@ -51,6 +56,7 @@ on that domain, with `index(collapse(f)) = f` at each valid index.
 ## Enforced by
 [Law and binding tests](tests.rs) cover nonzero origins, tails and uniform identity.
 [Record tests](../../tests/record_shared_mask.rs) retain the shared mask’s owner.
+[Word tests](../../tests/words.rs) compare table lookups, bit counts and word folds with scalar Rust.
 [Raster tests](../raster/tests.rs) carry open arguments through an image.
 [Product tests](../../tests/quotient.rs) compare a scalar oracle, partial groups,
 different monoids and changing snapshots. Floating reductions can regroup.

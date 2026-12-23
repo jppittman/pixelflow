@@ -600,10 +600,11 @@ const ISA_LEVELS: &[IsaLevel] = &[
         // AVX-512F-only part (Knights Landing) would take an
         // illegal-instruction fault on any kernel containing a comparison,
         // so probing for F alone would "support" a level that cannot run —
-        // and `pixelflow_codegen::isa` would not select it either.
-        name: "avx512f+dq",
+        // and `pixelflow_codegen::isa` would not select it either. BW for
+        // `vpshufb zmm`, a lookup's byte shuffle, for the same reason.
+        name: "avx512f+dq+bw",
         isa: "avx512",
-        requires: &["avx512f", "avx512dq"],
+        requires: &["avx512f", "avx512dq", "avx512bw"],
     },
 ];
 
@@ -618,6 +619,7 @@ fn host_has_feature(feature: &str) -> bool {
         "fma" => std::is_x86_feature_detected!("fma"),
         "avx512f" => std::is_x86_feature_detected!("avx512f"),
         "avx512dq" => std::is_x86_feature_detected!("avx512dq"),
+        "avx512bw" => std::is_x86_feature_detected!("avx512bw"),
         other => panic!("isa-matrix: unknown feature {other:?} in ISA_LEVELS::requires"),
     }
 }
