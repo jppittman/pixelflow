@@ -13,8 +13,8 @@ use super::regalloc::resource::{FrameSlot, Reg};
 use super::register_file::{EntryRegisters, Members, RegisterFile};
 use super::{
     Bound, Class, ClassId, Edges, File, FrameSize, GeneralFile, IfArm, Integer, IsaBackend, Label,
-    LaneOp, Operand, Patch, Pointer, Rebind, STACK_PAGE, Selected, Stage, Target, Test, Value,
-    ValueName, Vector, frame_bytes, slot_disp,
+    LaneOp, Operand, Patch, Pointer, Rebind, Reread, STACK_PAGE, Selected, Stage, Target, Test,
+    Value, ValueName, Vector, frame_bytes, slot_disp,
 };
 use crate::error::CompileError;
 use crate::program::{BinaryOp, CompareOp, ShiftOp, UnaryOp};
@@ -1669,17 +1669,14 @@ impl IsaBackend for Neon {
         matches!(inst, Inst::LoadConst { .. })
     }
 
-    // Both stack reloads and pool loads are 16-byte `ldr q`, while stack spills
-    // also incur a store and stack pressure. Keep `AdrpAdd` at full weight so
-    // the pool base stays carried in the general file across loops.
-    const SPILL_CARRY_WEIGHT: usize = 2;
-
-    fn carry_read_weight(inst: &Inst<Selected>) -> usize {
+    fn reread(inst: &Inst<Selected>) -> Reread {
         match inst {
-            Inst::Zero { .. } | Inst::FmovImm { .. } => 0,
-            Inst::LoadConst { .. } => 1,
-            Inst::AdrpAdd { .. } => Self::SPILL_CARRY_WEIGHT,
-            _ => Self::SPILL_CARRY_WEIGHT,
+            Inst::Zero { .. } | Inst::FmovImm { .. } => Reread::Idiom,
+            Inst::LoadConst { .. } => Reread::Pool,
+            // Recomputable, and priced as a reload all the same: every pool
+            // load reads the pool's base, so it stays carried across loops.
+            Inst::AdrpAdd { .. } => Reread::Slot,
+            _ => Reread::Slot,
         }
     }
 

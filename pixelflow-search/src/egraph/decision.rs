@@ -7,6 +7,7 @@
 //! Types, proven equality, dirty tracking, demand, acyclicity and hard
 //! limits constrain the alternatives a model can compare.
 
+pub mod allocation;
 mod coefficients;
 pub use coefficients::{CoefficientError, Coefficients};
 
@@ -32,6 +33,8 @@ pub struct SearchModel {
     pub traversal: crate::runtime::tiles::traversal::Matrix,
     /// Repricing of work across a sequence of frames.
     pub temporal: crate::runtime::temporal::Matrix,
+    /// The target's register allocator: loop carries and evictions.
+    pub allocation: allocation::Matrix,
 }
 
 impl SearchModel {
@@ -157,6 +160,16 @@ pub enum Site {
     OrdinaryRows,
     /// A legal product width in vectors.
     Product(u32),
+    /// Holding a value in a register across a loop: the value, then the loop.
+    Carry(u64, usize),
+    /// Vector registers a loop's body keeps.
+    VectorReserve,
+    /// General registers a loop's body keeps.
+    GeneralReserve,
+    /// Giving up the register of one value.
+    Evict(u64),
+    /// Secondary score for an eviction at equal primary cost.
+    EvictTie(u64),
 }
 
 /// A borrowed row and the exact integer score before consumer bounds.

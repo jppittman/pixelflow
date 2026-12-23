@@ -200,10 +200,13 @@ pub(crate) fn rows_machine(
     })
 }
 
-/// Emit an already selected expression with the supplied schedule prices.
-/// This is the same path as [compile_term]. Replaying a sweep comparison
-/// leaves extraction, target instructions and register allocation policy
-/// fixed. The caller is responsible for any optimization of the input.
+/// Emit an already selected expression with the supplied prices: `model.sweep`
+/// for the traversal, `model.costs`' branch slots for which arms are guarded,
+/// and `model.allocation` for the register allocator. This is the same path as
+/// [compile_term], which passes the host target's own model; start from a clone
+/// of `platform_search_model()` to vary one row and hold the rest. Extraction
+/// and target instructions stay fixed. The caller is responsible for any
+/// optimization of the input.
 ///
 /// # Errors
 /// Returns the same legalization and emission errors as [compile_term].
@@ -246,7 +249,7 @@ fn machine_with_product(
     let front = |lanes, native| {
         schedule_for_batches(shape, lanes, native, batches).then(AttachProduct(product))
     };
-    let machine = emit::machine(target, front, term)?;
+    let machine = emit::machine(target, front, term, model)?;
     Ok((machine, term.env().buffers.len()))
 }
 

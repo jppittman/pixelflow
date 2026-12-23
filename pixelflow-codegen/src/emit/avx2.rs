@@ -142,12 +142,6 @@ impl X86 for Avx2 {
     // AVX2 has no extended file: `ymm0-15`.
     const VECTORS: &'static [u8] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
     const VECTOR_BYTES: u64 = 32;
-    // Calibrated empirically on `frame_bake` and `constant_traffic`: 2:1 avoids
-    // evicting hot spilled values for single-use constants while keeping heavily
-    // reused `vbroadcastss` constants from saturating load ports (8:1 regressed
-    // `packed_kernel_hot_loop` by +12% despite fewer stack loads).
-    const SPILL_CARRY_WEIGHT: usize = 2;
-    const POOL_CARRY_WEIGHT: usize = 1;
 
     /// `vpcmpeqd dst, dst, dst`
     fn ones(dst: impl RegField) -> EncodedInst {
@@ -709,6 +703,7 @@ mod tests {
             target,
             |lanes, native| schedule(shape, lanes, native),
             a.term(root),
+            target.search_model(),
         )
         .expect("avx2 compile");
         assert!(
@@ -729,6 +724,7 @@ mod tests {
             target,
             |lanes, native| schedule(shape, lanes, native),
             b.term(root),
+            target.search_model(),
         )
         .expect("avx2 compile");
         assert!(

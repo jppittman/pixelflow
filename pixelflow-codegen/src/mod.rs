@@ -60,6 +60,8 @@ pub mod metal;
 mod pass;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod pipeline;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod prices;
 mod program;
 mod schedule;
 mod selection;
@@ -90,5 +92,7 @@ mod wgsl;
 pub use error::CompileError;
 pub use pixelflow_ir::key::fnv1a64;
 
+#[cfg(test)]
+mod allocation_tests;
 #[cfg(test)]
 mod guard_tests;

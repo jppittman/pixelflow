@@ -70,7 +70,7 @@ assert_eq!(stock.calls.hold.shared_factors, 0);
 
 A partial update works too. Unknown or duplicate keys reject the update.
 The original model, including any observer and its cache settings, stays
-unchanged. The table currently has 45 rows and 293 unsigned 32-bit weights.
+unchanged. The table currently has 50 rows and 307 unsigned 32-bit weights.
 Zero weights are exported too. Hardware operation prices, the input
 priority observed for each rule, explicit limits and backend product
 rates remain separately typed. The export covers the matrix coefficients
@@ -285,6 +285,23 @@ for replay before the product extractor bounds the cost. `Family::at_matrix`
 can compare new coefficients on an existing graph. The target owns these
 rows separately from `SearchModel`. They are available from `rows()` and
 the quote API, outside the `SearchModel::observe` stream.
+
+## Register allocation
+
+[The allocator](../../pixelflow-codegen/src/emit/regalloc/local.rs) measures
+and `model.allocation` prices, through the `Prices` trait that keeps the emitter
+free of the optimizer. [Each tier's own `carry` row](../../pixelflow-codegen/src/prices.rs)
+is written there. The other rows start from a shared prior.
+
+| Policy on `model.allocation` | Observation and decision | Stock outcome |
+|---|---|---|
+| `carry` | Reloads, pool reads, recomputed idioms and latch stores a carry saves, each times its loop's trips | Most saved first. A stack access weighs 2 (3 on AVX-512) against a pool read's 1. An idiom is never carried |
+| `vector_reserve`, `general_reserve` | An intercept and the interleaved vectors. Registers a body keeps | 7 vector registers per batch, 5 general |
+| `evict` | Whether the slot already holds the value or a store is due, and how near the next read is | Cheapest store first |
+| `evict_tie` | The same three inputs, compared only at equal primary scores | Farthest next read |
+
+[The inventory](2026-12-23-where-the-heuristics-live.md) lists the heuristics
+that are not rows yet.
 
 ## Cache validity and tests
 

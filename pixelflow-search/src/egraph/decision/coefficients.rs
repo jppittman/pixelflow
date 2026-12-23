@@ -148,4 +148,9 @@ rows! {
     Site::Activity => temporal.activity,
     Site::OfferPlane => temporal.offer,
     Site::SkipPlane => temporal.skip,
+    Site::Carry(..) => allocation.carry,
+    Site::VectorReserve => allocation.vector_reserve,
+    Site::GeneralReserve => allocation.general_reserve,
+    Site::Evict(_) => allocation.evict,
+    Site::EvictTie(_) => allocation.evict_tie,
 }

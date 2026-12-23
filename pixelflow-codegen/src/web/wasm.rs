@@ -376,7 +376,7 @@ impl Selection for Simd<'_> {
         .with(OpKind::Popcount)
         .with(OpKind::BitMatOr);
 
-    fn cost_vector(&self) -> &'static pixelflow_ir::PlatformCostVector {
+    fn cost_vector(&self) -> &pixelflow_ir::PlatformCostVector {
         cost_vector()
     }
 

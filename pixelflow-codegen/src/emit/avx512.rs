@@ -241,11 +241,6 @@ impl X86 for Avx512 {
     ];
     const OPMASKS: &'static [u8] = &[1, 2, 3, 4, 5, 6, 7];
     const VECTOR_BYTES: u64 = 64;
-    // 64-byte `zmm` stack spills are 2x wider than AVX2's 32-byte spills while
-    // `vbroadcastss` remains a 4-byte RIP-relative broadcast; 3:1 favors spills
-    // slightly more strongly without risking load-port saturation.
-    const SPILL_CARRY_WEIGHT: usize = 3;
-    const POOL_CARRY_WEIGHT: usize = 1;
 
     /// `vpternlogd dst, dst, dst, 0xFF`
     fn ones(dst: impl RegField) -> EncodedInst {
@@ -889,6 +884,7 @@ mod tests {
             target,
             |lanes, native| schedule(LatticeShape::new([16, 1]), lanes, native),
             a.term(root),
+            target.search_model(),
         )
         .expect("avx512 compile");
 

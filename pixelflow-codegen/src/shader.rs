@@ -272,7 +272,7 @@ impl<D: Dialect> Selection for Shader<D> {
     type Loop = Loop;
     type Arm = ();
     const NATIVE: OpSet = D::NATIVE;
-    fn cost_vector(&self) -> &'static pixelflow_ir::PlatformCostVector {
+    fn cost_vector(&self) -> &pixelflow_ir::PlatformCostVector {
         D::cost_vector()
     }
     fn index(&mut self, v: u32) -> u32 {

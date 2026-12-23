@@ -141,7 +141,7 @@ pub(crate) trait Selection: Sized {
     /// optional features add (`emit::native_ops`).
     const NATIVE: OpSet;
     /// Target cost vector used to price guard overhead against guarded work.
-    fn cost_vector(&self) -> &'static pixelflow_ir::PlatformCostVector;
+    fn cost_vector(&self) -> &pixelflow_ir::PlatformCostVector;
     fn index(&mut self, value: u32) -> Self::Index;
     fn coordinate(&mut self, index: Self::Index) -> Self::Lane;
     fn advance(&mut self, index: Self::Index, stride: u32) -> Self::Index;

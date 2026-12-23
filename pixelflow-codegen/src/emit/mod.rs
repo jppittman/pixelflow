@@ -80,6 +80,7 @@ pub use traffic::{EmitTraffic, ScopeTraffic, Trips};
 use asm::{Encoding, Label, Labels, Patch};
 use encoded::EncodedInst;
 use regalloc::resource::{FrameBytes, FrameSlot, In, InOut, Lease, Lent, Out, SlotName};
+pub(crate) use regalloc::{Eviction, Prices, Saved};
 use register_file::RegisterFile;
 
 use crate::pass::Pass;
@@ -600,6 +601,18 @@ struct Function<B: IsaBackend> {
     scheduled: Vec<u64>,
 }
 
+/// How a read gets a value that no register holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reread {
+    /// From the value's stack slot.
+    Slot,
+    /// From the constant pool, by placing its definition again.
+    Pool,
+    /// By an instruction that reads no memory: a zero, an all-ones, an
+    /// immediate.
+    Idiom,
+}
+
 /// Everything about a target that selection needs. The driver and the
 /// allocator are generic over it, and neither names a register, an opcode or an
 /// encoding. The assembler is not generic over it: it imports nothing, and
@@ -705,18 +718,9 @@ trait IsaBackend: Sized + 'static {
     /// constant into a register without reading memory.
     fn reads_pool<S: Stage>(inst: &Self::Inst<S>) -> bool;
 
-    /// Relative per-read carry weight of a stack-reloaded value (also used for
-    /// block parameters and loop parameter latch stores). Pool-reading
-    /// rematerializable instructions return a smaller positive weight from
-    /// [`Self::carry_read_weight`], and zero-memory idioms return `0`.
-    const SPILL_CARRY_WEIGHT: usize;
-
-    /// Relative per-read benefit of carrying the value defined by `inst` in a
-    /// register across a loop instead of rematerializing or reloading it: `0`
-    /// for zero-memory rematerializable idioms, a reduced positive weight for
-    /// pool-reading constants, and [`Self::SPILL_CARRY_WEIGHT`] for
-    /// stack-reloaded values.
-    fn carry_read_weight(inst: &Self::Inst<Selected>) -> usize;
+    /// How a read gets the value `inst` defines when no register holds it:
+    /// which column of the target's `allocation.carry` row the read counts in.
+    fn reread(inst: &Self::Inst<Selected>) -> Reread;
 
     /// If `inst` has an equivalent destructive encoding whose tied write
     /// overwrites read operand index `new_tied_read` instead of its current
@@ -801,6 +805,10 @@ pub struct CompileResult {
 /// The one `match` a compile takes is this, and it runs once per kernel, not
 /// once per instruction.
 ///
+/// `prices` answers what the emitter chooses by: which arms are guarded, which
+/// values a loop carries and which register is given up. The caller supplies it,
+/// and the emitter names nothing of where it comes from ([`Prices`]).
+///
 /// `front` is built once the backend is chosen, from the lane count its
 /// register file gives: the width of a vector is the backend's to state.
 ///
@@ -810,21 +818,22 @@ pub struct CompileResult {
 ///
 /// Genuinely host-bound code lives in [`executable`] (the `KernelFn` ABI types
 /// and the `mmap`/`mprotect` that makes bytes callable) and nowhere else.
-pub(crate) fn machine<P, F>(
+pub(crate) fn machine<P, F, M>(
     target: isa::Target,
     front: F,
     input: P::Input,
+    prices: &M,
 ) -> Result<Machine, CompileError>
 where
     P: Pass<Output = ScopedSchedule<Flow>>,
     F: FnOnce(u32, OpSet) -> P,
+    M: Prices,
 {
     let front = |lanes| front(lanes, native_ops(target));
-    let costs = cost_vector(target);
     match target.isa() {
-        Isa::Avx2 => compile_on::<avx2::Avx2, P, _>(front, input, costs),
-        Isa::Avx512 => compile_on::<avx512::Avx512, P, _>(front, input, costs),
-        Isa::Neon => compile_on::<aarch64::Neon, P, _>(front, input, costs),
+        Isa::Avx2 => compile_on::<avx2::Avx2, P, _, _>(front, input, prices),
+        Isa::Avx512 => compile_on::<avx512::Avx512, P, _, _>(front, input, prices),
+        Isa::Neon => compile_on::<aarch64::Neon, P, _, _>(front, input, prices),
     }
 }
 
@@ -910,27 +919,25 @@ fn lanes_of<B: IsaBackend>() -> u32 {
 
 /// `front` at `B`'s lane count, then select, allocate, assemble: the chain on
 /// one backend.
-fn compile_on<B, P, F>(
-    front: F,
-    input: P::Input,
-    cost_vector: &'static pixelflow_ir::PlatformCostVector,
-) -> Result<Machine, CompileError>
+fn compile_on<B, P, F, M>(front: F, input: P::Input, prices: &M) -> Result<Machine, CompileError>
 where
     B: IsaBackend,
     P: Pass<Output = ScopedSchedule<Flow>>,
     F: FnOnce(u32) -> P,
+    M: Prices,
 {
     let pool = regalloc::resource::Pool::<B>::mint();
     let mut frame = regalloc::resource::Frame::empty(B::FILE.vector_bytes());
     let frame_bytes = FrameBytes::pending();
     front(lanes_of::<B>())
         .then(crate::selection::Select(select::Native::<B>::new(
-            cost_vector,
+            prices.costs(),
         )))
         .then(regalloc::LinearScan {
             pool: &pool,
             frame: &mut frame,
             frame_bytes: &frame_bytes,
+            prices,
         })
         .then(Assemble::<B>(PhantomData))
         .run(input)
@@ -997,6 +1004,14 @@ mod tests {
     use pixelflow_ir::LatticeShape;
     use pixelflow_ir::arena::{ExprArena, ExprId};
     use pixelflow_ir::lit::Lit;
+    use pixelflow_search::egraph::decision::SearchModel;
+
+    /// The model of `B`'s own tier, whatever host runs the test.
+    fn model_for<B: IsaBackend>() -> &'static SearchModel {
+        let is_b = |isa: &Isa| vector_bytes(*isa) as u64 == B::FILE.vector_bytes();
+        let isa = Isa::ALL.into_iter().find(is_b).expect("B is a tier's");
+        isa.guaranteed().search_model()
+    }
 
     /// `a` compiled for backend `B` on whatever host runs the test: the
     /// schedule at `B`'s own lane count, then the stages `compile` runs after it.
@@ -1009,8 +1024,7 @@ mod tests {
             .then(crate::schedule::Lower)
             .run(term)
             .expect("legalize");
-        let cost_vector = isa::target().cost_vector();
-        let mut result = compile_on::<B, _, _>(|_| scoped, lowered, cost_vector)?.load()?;
+        let mut result = compile_on::<B, _, _, _>(|_| scoped, lowered, model_for::<B>())?.load()?;
         result.code.tables = term.env().buffers.len();
         Ok(result)
     }
@@ -3099,7 +3113,7 @@ mod tests {
     }
 
     #[test]
-    fn avx2_carry_weight_ordering() {
+    fn avx2_rereads_by_kind() {
         let (mut b, _) = build::Builder::<avx2::Avx2>::new();
         avx2::Avx2::enter(&mut b);
         let zero = avx2::Avx2::lane(&mut b, LaneOp::Const(Lit::Real(0.0))).expect("zero");
@@ -3112,19 +3126,18 @@ mod tests {
         let insts = &f.blocks[0].insts;
 
         // insts: [0]=Enter, [1]=Zero, [2]=Ones, [3]=LoadConst, [4]=Add, [5]=Ret
-        let w_zero = avx2::Avx2::carry_read_weight(&insts[1].inst);
-        let w_ones = avx2::Avx2::carry_read_weight(&insts[2].inst);
-        let w_pool = avx2::Avx2::carry_read_weight(&insts[3].inst);
-        let w_add = avx2::Avx2::carry_read_weight(&insts[4].inst);
-        assert_eq!(w_zero, 0);
-        assert_eq!(w_ones, 0);
-        assert!(w_pool > 0);
-        assert!(w_add > w_pool);
-        assert_eq!(w_add, avx2::Avx2::SPILL_CARRY_WEIGHT);
+        let zero = avx2::Avx2::reread(&insts[1].inst);
+        let ones = avx2::Avx2::reread(&insts[2].inst);
+        let pool = avx2::Avx2::reread(&insts[3].inst);
+        let add = avx2::Avx2::reread(&insts[4].inst);
+        assert_eq!(zero, Reread::Idiom);
+        assert_eq!(ones, Reread::Idiom);
+        assert_eq!(pool, Reread::Pool);
+        assert_eq!(add, Reread::Slot);
     }
 
     #[test]
-    fn avx512_carry_weight_ordering() {
+    fn avx512_rereads_by_kind() {
         let (mut b, _) = build::Builder::<avx512::Avx512>::new();
         avx512::Avx512::enter(&mut b);
         let zero = avx512::Avx512::lane(&mut b, LaneOp::Const(Lit::Real(0.0))).expect("zero");
@@ -3137,19 +3150,18 @@ mod tests {
         let f = b.finish();
         let insts = &f.blocks[0].insts;
 
-        let w_zero = avx512::Avx512::carry_read_weight(&insts[1].inst);
-        let w_ones = avx512::Avx512::carry_read_weight(&insts[2].inst);
-        let w_pool = avx512::Avx512::carry_read_weight(&insts[3].inst);
-        let w_add = avx512::Avx512::carry_read_weight(&insts[4].inst);
-        assert_eq!(w_zero, 0);
-        assert_eq!(w_ones, 0);
-        assert!(w_pool > 0);
-        assert!(w_add > w_pool);
-        assert_eq!(w_add, avx512::Avx512::SPILL_CARRY_WEIGHT);
+        let zero = avx512::Avx512::reread(&insts[1].inst);
+        let ones = avx512::Avx512::reread(&insts[2].inst);
+        let pool = avx512::Avx512::reread(&insts[3].inst);
+        let add = avx512::Avx512::reread(&insts[4].inst);
+        assert_eq!(zero, Reread::Idiom);
+        assert_eq!(ones, Reread::Idiom);
+        assert_eq!(pool, Reread::Pool);
+        assert_eq!(add, Reread::Slot);
     }
 
     #[test]
-    fn aarch64_carry_weight_ordering() {
+    fn aarch64_rereads_by_kind() {
         let (mut b, _) = build::Builder::<aarch64::Neon>::new();
         aarch64::Neon::enter(&mut b);
         let zero = aarch64::Neon::lane(&mut b, LaneOp::Const(Lit::Real(0.0))).expect("zero");
@@ -3164,17 +3176,16 @@ mod tests {
         let insts = &f.blocks[0].insts;
 
         // insts: [0]=Enter, [1]=AdrpAdd, [2]=Zero, [3]=FmovImm, [4]=LoadConst, [5]=Add, [6]=Ret
-        let w_adrp = aarch64::Neon::carry_read_weight(&insts[1].inst);
-        let w_zero = aarch64::Neon::carry_read_weight(&insts[2].inst);
-        let w_fmov = aarch64::Neon::carry_read_weight(&insts[3].inst);
-        let w_pool = aarch64::Neon::carry_read_weight(&insts[4].inst);
-        let w_add = aarch64::Neon::carry_read_weight(&insts[5].inst);
-        assert_eq!(w_adrp, aarch64::Neon::SPILL_CARRY_WEIGHT);
-        assert_eq!(w_zero, 0);
-        assert_eq!(w_fmov, 0);
-        assert!(w_pool > 0);
-        assert!(w_add > w_pool);
-        assert_eq!(w_add, aarch64::Neon::SPILL_CARRY_WEIGHT);
+        let adrp = aarch64::Neon::reread(&insts[1].inst);
+        let zero = aarch64::Neon::reread(&insts[2].inst);
+        let fmov = aarch64::Neon::reread(&insts[3].inst);
+        let pool = aarch64::Neon::reread(&insts[4].inst);
+        let add = aarch64::Neon::reread(&insts[5].inst);
+        assert_eq!(adrp, Reread::Slot);
+        assert_eq!(zero, Reread::Idiom);
+        assert_eq!(fmov, Reread::Idiom);
+        assert_eq!(pool, Reread::Pool);
+        assert_eq!(add, Reread::Slot);
     }
 
     /// Run [`regalloc::LinearScan`] over a hand-built [`Function`] and inspect
@@ -3193,6 +3204,7 @@ mod tests {
             pool: &pool,
             frame: &mut frame,
             frame_bytes: &frame_bytes,
+            prices: model_for::<B>(),
         }
         .run(function)
         .expect("allocate");
@@ -3220,7 +3232,7 @@ mod tests {
             .then(crate::schedule::Lower)
             .run(term)
             .expect("legalize");
-        compile_on::<B, _, _>(|_| scoped, lowered, crate::platform_cost_vector())
+        compile_on::<B, _, _, _>(|_| scoped, lowered, model_for::<B>())
     }
 
     /// Helper: check `LinearScan` FMA re-tying on any x86 tier (`Avx2` or

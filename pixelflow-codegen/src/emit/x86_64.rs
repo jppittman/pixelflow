@@ -17,8 +17,8 @@ use super::regalloc::resource::{FrameSlot, In, InOut, Out};
 use super::register_file::{EntryRegisters, Members, RegisterFile};
 use super::{
     Bound, Class, ClassId, Edges, EncodedInst, Flags, FrameSize, Integer, IsaBackend, Label,
-    LaneOp, Operand, Pointer, Rebind, STACK_PAGE, Selected, Stage, Store, Target, Test, Value,
-    ValueName, Vector, frame_bytes, slot_disp,
+    LaneOp, Operand, Pointer, Rebind, Reread, STACK_PAGE, Selected, Stage, Store, Target, Test,
+    Value, ValueName, Vector, frame_bytes, slot_disp,
 };
 use crate::error::CompileError;
 use crate::program::{BinaryOp, CompareOp, LanePair, ShiftOp, UnaryOp};
@@ -434,11 +434,6 @@ pub(super) trait X86: Sized + 'static {
     const OPMASKS: &'static [u8] = &[];
     /// Bytes per vector register and per vector frame slot.
     const VECTOR_BYTES: u64;
-    /// Relative per-read carry weight of a stack-reloaded value on this tier.
-    const SPILL_CARRY_WEIGHT: usize;
-    /// Relative per-read carry weight of a pool-reading constant (`LoadConst`)
-    /// on this tier.
-    const POOL_CARRY_WEIGHT: usize;
 
     /// All-ones in register `dst`, whatever it held.
     fn ones(dst: impl RegField) -> EncodedInst;
@@ -683,14 +678,12 @@ impl<B: X86> IsaBackend for B {
         matches!(inst, Op::Vector(Inst::LoadConst { .. }))
     }
 
-    const SPILL_CARRY_WEIGHT: usize = B::SPILL_CARRY_WEIGHT;
-
-    fn carry_read_weight(inst: &Op<Selected, B>) -> usize {
+    fn reread(inst: &Op<Selected, B>) -> Reread {
         match inst {
-            Op::Vector(Inst::LoadConst { .. }) => B::POOL_CARRY_WEIGHT,
-            Op::Vector(Inst::Zero { .. } | Inst::Ones { .. }) => 0,
-            Op::Vector(Inst::Extra(extra)) if B::rematerializable_extra(extra) => 0,
-            _ => B::SPILL_CARRY_WEIGHT,
+            Op::Vector(Inst::LoadConst { .. }) => Reread::Pool,
+            Op::Vector(Inst::Zero { .. } | Inst::Ones { .. }) => Reread::Idiom,
+            Op::Vector(Inst::Extra(extra)) if B::rematerializable_extra(extra) => Reread::Idiom,
+            _ => Reread::Slot,
         }
     }
 
