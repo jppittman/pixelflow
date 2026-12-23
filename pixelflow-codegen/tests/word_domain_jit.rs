@@ -110,8 +110,8 @@ fn sar_shifts_the_sign_in_for_every_count() {
     }
 }
 
-/// `CNT` on NEON and the word expansion `legalize_back` writes on x86, on
-/// every pattern.
+/// `CNT` on NEON, `VPOPCNTD` on x86 with VPOPCNTDQ and the word expansion
+/// `legalize_back` writes on x86 without it, on every pattern.
 #[test]
 fn popcount_counts_the_bits_of_every_pattern() {
     let words: Vec<(u32, u32)> = every_kind_of_pattern()

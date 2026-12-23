@@ -140,6 +140,33 @@ The expansion column of the OR table is the commit before the tables, `7cd6b324`
   OR tables on the same machine. The same tables joined by XOR would serve it. Not built.
 - Linked code uses the expansion for the XOR form on every host.
 
+## PixelFlow's own bit count
+
+**Emitted code**, and it can be rerun: `pixelflow-core/examples/bit_counts.rs`, once per
+`PIXELFLOW_ISA` target. Each kernel is checked against scalar Rust before it is timed.
+
+**Host (2026-12-23):** one pinned core of a shared 4-vCPU Xeon VM at 2.10 GHz (family 6, model
+207, AVX-512, GFNI and VPOPCNTDQ). It is not the host of the tables above. Nanoseconds per 1,000
+counts, a count being one 32-bit lane. Each entry is the lowest of six runs, a run being the
+median of 41 samples. The highest run was up to 1.6x the lowest. "Before" is commit `6c412f7e`
+with this example added, where no x86 target had an instruction for it.
+
+| Kernel | AVX2, before and after | AVX-512, before | AVX-512 with VPOPCNTDQ |
+|---|---:|---:|---:|
+| 16 shifts of a word, summed without counting | 102 | 60 | 60 |
+| 16 shifts of a word, each counted, summed | 315 | 213 | 70 |
+| a fold of 64 words xor another, not counted | 46 | 29 | 32 |
+| the same fold, counting each (Hamming distance) | 255 | 171 | 39 |
+
+- **`vpopcntd` makes the summed counts 3.0 times faster and the Hamming fold 4.4 times.** What
+  the counts add over the same kernel without them falls from about 150 to about 10. That
+  remainder is near the noise, so do not quote its ratio.
+
+**Negative results.**
+- The AVX2 tier gains nothing. The 256-bit instruction needs AVX512VL.
+- AVX-512 without VPOPCNTDQ is unchanged within the noise, and linked code, which is emitted for
+  a tier's guarantee, still uses the expansion on every x86 host.
+
 ## PixelFlow at the same commit
 
 A 256×256 `f32` matrix times vector through `Kernel::sum_over` takes about 0.27 ns per

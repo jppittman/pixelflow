@@ -557,14 +557,16 @@ fn find_crash_reports_since(
 // (`pixelflow_codegen::isa`): AVX-512 where the host has it, AVX2+FMA
 // otherwise, and nothing below. A plain `cargo test` therefore exercises
 // exactly one tier — the widest this machine runs — and the narrower backend
-// the host could also execute is never entered. An extension CPUID reports
-// apart from the tiers (GFNI) is the same: a plain run uses it, and the code a
+// the host could also execute is never entered. A feature CPUID reports
+// apart from the tiers (GFNI, VPOPCNTDQ) is the same: a plain run uses it, and the code a
 // host without it runs is never entered. `PIXELFLOW_ISA` overrides
 // the choice downward, and that is all this matrix is: one build of the
-// workspace's test binaries, then the tests run once per tier the host can
-// execute, with the override set. Nothing is rebuilt per level, because
-// nothing about the build changes per level any more — the tier is not a
-// `target-feature`, and every backend compiles on every host.
+// workspace's test binaries, then the tests run once per level the host can
+// execute, with the override set. A level is a CPU that exists, with every
+// feature it has: features that no CPU has together are not a level. Nothing is
+// rebuilt per level, because nothing about the build changes per level any more
+// — the tier is not a `target-feature`, and every backend compiles on every
+// host.
 //
 // Which tiers this host can execute is asked with `is_x86_feature_detected!`,
 // naming the same features `pixelflow_codegen::isa` probes for (each
@@ -572,19 +574,16 @@ fn find_crash_reports_since(
 // would select. A level the host cannot run is reported NOT RUN, never
 // silently skipped: its code was built and linted with everything else.
 
-/// One row of the ISA test matrix: a human-readable name, the
+/// One row of the ISA test matrix: the CPU it stands for, the
 /// `PIXELFLOW_ISA` value that selects it, and the `is_x86_feature_detected!`
 /// names that must all be present on this host to execute it — the same
-/// features `pixelflow_codegen::isa` requires for the tier.
+/// features `pixelflow_codegen::isa` requires for the tier. What `isa` lists
+/// after the tier is required too.
 #[cfg(target_arch = "x86_64")]
 struct IsaLevel {
     name: &'static str,
     isa: &'static str,
     requires: &'static [&'static str],
-    /// The CPU feature this level adds to a tier's own level, if it adds one.
-    /// Only the kernels that use it are emitted differently from that level,
-    /// so it runs `EXTENSION_TESTS`, whatever the mode, and not the rest again.
-    extension: Option<&'static str>,
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -595,16 +594,14 @@ const ISA_LEVELS: &[IsaLevel] = &[
     // industry-wide — and `pixelflow_codegen::isa` refuses a host lacking
     // either. There is no level below this one.
     IsaLevel {
-        name: "avx2+fma",
+        name: "Haswell",
         isa: "avx2",
         requires: &["avx2", "fma"],
-        extension: None,
     },
     IsaLevel {
-        name: "avx2+fma+gfni",
+        name: "Alder Lake",
         isa: "avx2+gfni",
         requires: &["avx2", "fma"],
-        extension: Some("gfni"),
     },
     IsaLevel {
         // DQ, not just F: a comparison's mask lane read as bits is widened
@@ -615,16 +612,14 @@ const ISA_LEVELS: &[IsaLevel] = &[
         // so probing for F alone would "support" a level that cannot run —
         // and `pixelflow_codegen::isa` would not select it either. BW for
         // `vpshufb zmm`, a lookup's byte shuffle, for the same reason.
-        name: "avx512f+dq+bw",
+        name: "Skylake-X",
         isa: "avx512",
         requires: &["avx512f", "avx512dq", "avx512bw"],
-        extension: None,
     },
     IsaLevel {
-        name: "avx512f+dq+bw+gfni",
-        isa: "avx512+gfni",
+        name: "Ice Lake, Zen 4",
+        isa: "avx512+gfni+vpopcntdq",
         requires: &["avx512f", "avx512dq", "avx512bw"],
-        extension: Some("gfni"),
     },
 ];
 
@@ -641,7 +636,8 @@ fn host_has_feature(feature: &str) -> bool {
         "avx512dq" => std::is_x86_feature_detected!("avx512dq"),
         "avx512bw" => std::is_x86_feature_detected!("avx512bw"),
         "gfni" => std::is_x86_feature_detected!("gfni"),
-        other => panic!("isa-matrix: unknown feature {other:?} in ISA_LEVELS::requires"),
+        "vpopcntdq" => std::is_x86_feature_detected!("avx512vpopcntdq"),
+        other => panic!("isa-matrix: unknown feature {other:?} in ISA_LEVELS"),
     }
 }
 
@@ -844,12 +840,12 @@ fn isa_matrix(with_clippy: bool, mode: IsaExecutionMode) {
 
     #[cfg(target_arch = "x86_64")]
     {
-        // The suites that emit, link and run what an extension changes, the
-        // bit matrix products, and what a PASS from them covers.
-        // `pixelflow-codegen` compares every target the host runs and holds
-        // linked code to its tier; `words` runs the products through the API.
-        const EXTENSION_TESTS: (&str, &[&[&str]]) = (
-            "extension: codegen + core's word tests",
+        // The suites that emit, link and run what an optional feature changes,
+        // and what a PASS from them covers.
+        // `pixelflow-codegen` compares every profile the host runs and holds
+        // linked code to its tier; `words` runs the word ops through the API.
+        const FEATURE_TESTS: (&str, &[&[&str]]) = (
+            "features: codegen + core's word tests",
             &[
                 &["test", "-p", "pixelflow-codegen", "--no-fail-fast"],
                 &[
@@ -898,7 +894,7 @@ fn isa_matrix(with_clippy: bool, mode: IsaExecutionMode) {
             println!("isa-matrix: cargo clippy passed");
         }
 
-        let mut results: Vec<(&str, LevelResult)> = Vec::new();
+        let mut results: Vec<(&IsaLevel, LevelResult)> = Vec::new();
 
         for level in ISA_LEVELS {
             println!(
@@ -911,9 +907,14 @@ fn isa_matrix(with_clippy: bool, mode: IsaExecutionMode) {
             // itself refuses `PIXELFLOW_ISA` naming a tier the host cannot run,
             // so this check is what turns that refusal into a stated NOT RUN
             // rather than a failed test binary.
-            let commands = mode.test_commands().map(|commands| match level.extension {
+            // The optional CPU features this level adds to its tier's own
+            // level. Only the kernels that use one are emitted differently
+            // from that level, so a level with any runs `FEATURE_TESTS`,
+            // whatever the mode, and not the rest again.
+            let mut features = level.isa.split('+').skip(1).peekable();
+            let commands = mode.test_commands().map(|commands| match features.peek() {
                 None => (mode.scope(), commands),
-                Some(_) => EXTENSION_TESTS,
+                Some(_) => FEATURE_TESTS,
             });
             let skip_reason = match commands {
                 None => Some("build-only mode: tests run in postsubmit".to_string()),
@@ -921,14 +922,14 @@ fn isa_matrix(with_clippy: bool, mode: IsaExecutionMode) {
                     .requires
                     .iter()
                     .copied()
-                    .chain(level.extension)
+                    .chain(features)
                     .find(|feat| !host_has_feature(feat))
                     .map(|feat| format!("host lacks {feat}")),
             };
 
             if let Some(reason) = skip_reason {
                 println!("isa-matrix: {} — NOT running tests ({reason})", level.name);
-                results.push((level.name, LevelResult::NotRun { reason }));
+                results.push((level, LevelResult::NotRun { reason }));
                 continue;
             }
 
@@ -943,17 +944,17 @@ fn isa_matrix(with_clippy: bool, mode: IsaExecutionMode) {
                 .fold(true, |all, ok| all & ok);
             if !passed {
                 println!("isa-matrix: {} — cargo test FAILED", level.name);
-                results.push((level.name, LevelResult::Failed));
+                results.push((level, LevelResult::Failed));
                 continue;
             }
             println!("isa-matrix: {} — {scope} tests passed", level.name);
 
-            results.push((level.name, LevelResult::Passed { scope }));
+            results.push((level, LevelResult::Passed { scope }));
         }
 
         println!("\n=== ISA matrix summary ===");
         let mut any_failed = false;
-        for (name, result) in &results {
+        for (level, result) in &results {
             let line = match result {
                 LevelResult::Passed { scope } => format!("PASS ({scope})"),
                 LevelResult::Failed => {
@@ -962,7 +963,7 @@ fn isa_matrix(with_clippy: bool, mode: IsaExecutionMode) {
                 }
                 LevelResult::NotRun { reason } => format!("NOT RUN ({reason})"),
             };
-            println!("  {name:<22} {line}");
+            println!("  {:<16} {:<22} {line}", level.name, level.isa);
         }
 
         if any_failed {

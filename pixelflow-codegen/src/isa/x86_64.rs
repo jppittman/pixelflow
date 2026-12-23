@@ -1,21 +1,25 @@
-//! The x86-64 probe: what each target's encoder needs, asked of CPUID.
+//! The x86-64 probe: what each tier's encoder needs, asked of CPUID.
 //!
 //! Every requirement names the instructions in the emitter that need it, so
-//! a new encoding in `emit/avx2.rs` or `emit/avx512.rs` reaching for another
-//! extension has one place to declare it — and `xtask isa-matrix` keeps its
-//! own copy of these names honest by only running a tier this probe would
-//! select.
+//! a new encoding in `emit/avx2.rs` or `emit/avx512.rs` that every host of the
+//! tier can run has one place to declare what it needs — and `xtask
+//! isa-matrix` keeps its own copy of these names honest by only running a tier
+//! this probe would select. What only some hosts of a tier have is a row of
+//! [`FEATURES`](super::FEATURES) instead.
 
-use super::{Gfni, Target};
+use super::{Cpuid, Isa};
 
-/// One CPUID feature an encoder's instructions need: the name CPUID (and
-/// this crate's refusals) spell it by, and the probe for it.
-/// `is_x86_feature_detected!` takes only a literal, so each feature carries
-/// its own.
-struct Feature {
-    name: &'static str,
-    present: fn() -> bool,
+/// One CPUID feature by name. `is_x86_feature_detected!` takes only a
+/// literal, so each feature carries its own probe.
+macro_rules! x86_feature {
+    ($name:tt) => {
+        $crate::isa::Cpuid {
+            name: $name,
+            present: || std::is_x86_feature_detected!($name),
+        }
+    };
 }
+pub(super) use x86_feature;
 
 /// The floor: what the AVX2 tier (`emit/avx2.rs`) executes, every feature
 /// required.
@@ -38,16 +42,7 @@ struct Feature {
 ///   two-rounding `MulAdd` for it would put two materially different kernels
 ///   under one environment fingerprint (`pixelflow-pipeline/src/journal.rs`).
 ///   A host lacking `fma` is refused.
-const AVX2_FLOOR: &[Feature] = &[
-    Feature {
-        name: "avx2",
-        present: || std::is_x86_feature_detected!("avx2"),
-    },
-    Feature {
-        name: "fma",
-        present: || std::is_x86_feature_detected!("fma"),
-    },
-];
+const AVX2_FLOOR: &[Cpuid] = &[x86_feature!("avx2"), x86_feature!("fma")];
 
 /// What the AVX-512 tier (`emit/avx512.rs`) needs beyond the floor.
 ///
@@ -65,56 +60,23 @@ const AVX2_FLOOR: &[Feature] = &[
 ///   blend); and EVEX `vpinsrq`. All DQ, not F.
 /// - `avx512bw` — `vpshufb zmm`, a lookup's byte shuffle (`Lookup`). BW,
 ///   not F: an F+DQ part without BW would fault on any kernel with a lookup.
-const AVX512_TIER: &[Feature] = &[
-    Feature {
-        name: "avx512f",
-        present: || std::is_x86_feature_detected!("avx512f"),
-    },
-    Feature {
-        name: "avx512dq",
-        present: || std::is_x86_feature_detected!("avx512dq"),
-    },
-    Feature {
-        name: "avx512bw",
-        present: || std::is_x86_feature_detected!("avx512bw"),
-    },
+const AVX512_TIER: &[Cpuid] = &[
+    x86_feature!("avx512f"),
+    x86_feature!("avx512dq"),
+    x86_feature!("avx512bw"),
 ];
 
-fn missing(features: &[Feature]) -> Option<&'static str> {
+fn missing(features: &[Cpuid]) -> Option<&'static str> {
     features.iter().find(|f| !(f.present)()).map(|f| f.name)
 }
 
-/// What a target with [`Gfni::Present`] needs beyond its tier:
-/// `vgf2p8affineqb`, a bit matrix product over GF(2) (`BitMatXor`). The `ymm`
-/// form needs AVX and the `zmm` form AVX-512F, which each tier has, so the one
-/// bit answers for both. No tier implies it: Gracemont has it with AVX2 and no
-/// AVX-512, and Skylake-X has AVX-512 without it.
-const GFNI: &[Feature] = &[Feature {
-    name: "gfni",
-    present: || std::is_x86_feature_detected!("gfni"),
-}];
-
-/// Every target this host can execute, the default first: the widest tier
-/// before the narrower, and each with the extension before without. Or the
-/// floor feature it lacks.
-pub(super) fn runnable() -> Result<Vec<Target>, &'static str> {
-    if let Some(feature) = missing(AVX2_FLOOR) {
-        return Err(feature);
+/// The widest tier this host can execute, or the floor feature it lacks.
+pub(super) fn widest() -> Result<Isa, &'static str> {
+    match (missing(AVX2_FLOOR), missing(AVX512_TIER)) {
+        (Some(feature), _) => Err(feature),
+        (None, Some(_)) => Ok(Isa::Avx2),
+        (None, None) => Ok(Isa::Avx512),
     }
-    let mut tiers: Vec<fn(Gfni) -> Target> = Vec::new();
-    if missing(AVX512_TIER).is_none() {
-        tiers.push(Target::Avx512);
-    }
-    tiers.push(Target::Avx2);
-    let mut extensions = Vec::new();
-    if missing(GFNI).is_none() {
-        extensions.push(Gfni::Present);
-    }
-    extensions.push(Gfni::Absent);
-    Ok(tiers
-        .into_iter()
-        .flat_map(|tier| extensions.iter().map(move |&gfni| tier(gfni)))
-        .collect())
 }
 
 /// The tiers an x86-64 binary links: AVX2 (the floor) and AVX-512, both, so

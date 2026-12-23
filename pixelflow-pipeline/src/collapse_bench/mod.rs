@@ -104,7 +104,7 @@ const SENTINEL_WINDOW: usize = 3;
 /// corpus, so its cost moves only when the machine does.
 const SENTINEL_EXTENT: [u32; 2] = [256, 32];
 
-/// Which target this process emits for, the ISA tier and any extension in
+/// Which target this process emits for, the ISA tier and any optional feature in
 /// use: the one the JIT selected at startup from the CPU (or
 /// `PIXELFLOW_ISA`), which is what a row's timings belong to.
 #[must_use]

@@ -21,7 +21,6 @@ use super::{
     Vector, frame_bytes, slot_disp,
 };
 use crate::error::CompileError;
-use crate::isa::Gfni;
 use crate::program::{BinaryOp, CompareOp, LanePair, ShiftOp, UnaryOp};
 use alloc::vec::Vec;
 use pixelflow_ir::kind::{OpKind, OpSet};
@@ -493,10 +492,10 @@ impl<B: X86> IsaBackend for B {
     type Lane = B::Held;
     /// `vpshufb` against a table held in a register: a lookup, whose row
     /// `vbroadcasti128` loads, and the or-of-ANDs bit matrix product
-    /// ([`union_table`]). The XOR one is [`galois_ops`]'s. A bit count is word
-    /// arithmetic on both tiers (`vpopcntd` is an optional
-    /// feature, not a tier's), and so is a saturating add, which x86 has for
-    /// bytes and halfwords only.
+    /// ([`union_table`]). The XOR one is GFNI's and a bit count VPOPCNTDQ's
+    /// ([`feature_ops`](super::feature_ops)); without them each is word
+    /// arithmetic, and so always is a saturating add, which x86 has for bytes
+    /// and halfwords only.
     const NATIVE: OpSet = OpSet::EMPTY.with(OpKind::Lookup).with(OpKind::BitMatOr);
 
     // SysV has no callee-saved vector registers and the collapse ABI passes
@@ -979,16 +978,6 @@ pub(super) fn alu<B: X86>(
     emit(b, |dst| Inst::Alu { op, dst, a, b: c })
 }
 
-/// What a target's Galois-field instructions add to its tier's native ops:
-/// the XOR-of-ANDs product, which is what `vgf2p8affineqb` computes. The
-/// or-of-ANDs one is no function of parities, so it is never here.
-pub(super) const fn galois_ops(gfni: Gfni) -> OpSet {
-    match gfni {
-        Gfni::Present => OpSet::EMPTY.with(OpKind::BitMatXor),
-        Gfni::Absent => OpSet::EMPTY,
-    }
-}
-
 /// `pair[0]` in the even lanes and `pair[1]` in the odd ones, from the pool.
 fn lane_pairs<B: X86>(
     b: &mut Builder<B>,
@@ -1400,7 +1389,7 @@ pub(super) enum Alu {
     /// in the same quadword of `b`, over GF(2). Bit `i` of a result byte is
     /// the parity of the byte and the quadword's byte `7 - i` (SDM, the
     /// `affine_byte` pseudocode). Only on a target with GFNI
-    /// ([`galois_ops`]).
+    /// ([`feature_ops`](super::feature_ops)).
     Affine,
 }
 
@@ -2601,6 +2590,22 @@ mod tests {
                 .rrr(Numbered(17), Numbered(25), Numbered(9))
                 .as_bytes(),
             [0x62, 0xc2, 0x35, 0x40, 0x40, 0xc9]
+        );
+    }
+
+    /// `vpopcntd zmm0, zmm2` and `vpopcntd zmm17, zmm25`, whose high register
+    /// bits live in the prefix. That the backend emits this opcode is
+    /// `crate::aot`'s to test.
+    #[test]
+    fn a_bit_count_encodes_as_the_assembler_says() {
+        let popcnt = |dst, src| Evex::m0f38_66(0x55).rr(Numbered(dst), Numbered(src));
+        assert_eq!(
+            popcnt(0, 2).as_bytes(),
+            [0x62, 0xf2, 0x7d, 0x48, 0x55, 0xc2]
+        );
+        assert_eq!(
+            popcnt(17, 25).as_bytes(),
+            [0x62, 0x82, 0x7d, 0x48, 0x55, 0xc9]
         );
     }
 
