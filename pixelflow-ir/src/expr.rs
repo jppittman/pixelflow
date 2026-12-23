@@ -5,6 +5,7 @@
 //! - **The Node Payload** (`ExprData`): pure payload (`Var`, `Const`, `Param`, `Buffer`, `Uniform`, `Op`). Zero edges, zero child indices.
 //! - **The Arena Shape / Environment**: pairs a `Rooted<ExprData>` with identity tables (`buffers`, `uniforms`).
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
@@ -12,7 +13,7 @@ use crate::KernelRef;
 use crate::arena::{
     Axis, BufferDecl, BufferId, REDUCE_BINDER_BASE, RETIRED_COORD_AXES, UniformDecl, UniformId,
 };
-use crate::dag::{Builder, Dag, Id, Node, SideTable};
+use crate::dag::{Builder, Dag, Id, Memo, Node, SideTable};
 use crate::fold::{FoldHeader, KnownRange};
 use crate::kind::OpKind;
 use crate::lit::Lit;
@@ -426,8 +427,8 @@ pub(crate) fn layout_of(
         .map(|&r| map[arena.at(r)].expect("root must be mapped"))
         .collect();
     let env = Environment {
-        buffers: arena.buffers().to_vec(),
-        uniforms: arena.uniforms().to_vec(),
+        buffers: arena.buffers().to_vec().into(),
+        uniforms: arena.uniforms().to_vec().into(),
     };
     (b.finish(&rooted_ids), env)
 }
@@ -441,10 +442,10 @@ pub(crate) fn arena_of(
     env: &Environment,
 ) -> (crate::arena::ExprArena, Vec<crate::arena::ExprId>) {
     let mut arena = crate::arena::ExprArena::new();
-    for b in &env.buffers {
+    for b in env.buffers.iter() {
         arena.declare_buffer(*b);
     }
-    for u in &env.uniforms {
+    for u in env.uniforms.iter() {
         arena.declare_uniform(*u);
     }
 
@@ -488,11 +489,160 @@ pub(crate) fn arena_of(
 
 // ────────────────────────────────────────── Environment & Splicing ────────────
 
+/// The declarations a table of slots holds: what one is found by.
+pub(crate) trait Declared: Copy + PartialEq + core::fmt::Debug {
+    /// Which instance this declares, whatever else it says about it.
+    fn instance(&self) -> u64;
+}
+
+impl Declared for BufferDecl {
+    fn instance(&self) -> u64 {
+        self.id.instance()
+    }
+}
+
+impl Declared for UniformDecl {
+    fn instance(&self) -> u64 {
+        self.id.instance()
+    }
+}
+
+/// The longest table searched entry by entry. Past it a table keeps an index;
+/// up to it, which is nearly every kernel, it is its entries and nothing more.
+/// Declaring n uniforms by scan and by index broke even between 64 and 96 on
+/// an x86-64 host.
+const LONGEST_SCAN: usize = 64;
+
+/// Declarations in slot order: entry `i` is slot `i`, read as a slice. It only
+/// grows at the end, so a slot once given never moves.
+#[derive(Clone)]
+pub struct Declarations<D> {
+    entries: Vec<D>,
+    /// Instance → the first slot declaring it, for every entry. Built by the
+    /// first lookup in a table longer than [`LONGEST_SCAN`], and kept in step
+    /// from then on.
+    index: Option<Box<Memo<u64, u64>>>,
+}
+
+impl<D> Declarations<D> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            index: None,
+        }
+    }
+
+    /// Forget every entry, keeping the storage.
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        if let Some(index) = &mut self.index {
+            index.clear();
+        }
+    }
+
+    pub(crate) fn into_vec(self) -> Vec<D> {
+        self.entries
+    }
+
+    /// Bytes held on the heap: the entries, and the index if there is one.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.entries.capacity() * size_of::<D>()
+            + self.index.as_ref().map_or(0, |index| {
+                size_of::<Memo<u64, u64>>() + index.len() * size_of::<(u64, u64)>()
+            })
+    }
+}
+
+#[expect(
+    private_bounds,
+    reason = "every method here is crate-private, as the bound is"
+)]
+impl<D: Declared> Declarations<D> {
+    /// The first slot declaring `decl`'s instance, if one does.
+    #[inline]
+    pub(crate) fn find(&mut self, decl: &D) -> Option<u64> {
+        let instance = decl.instance();
+        if self.index.is_none() && self.entries.len() <= LONGEST_SCAN {
+            let scanned = self.entries.iter().position(|d| d.instance() == instance);
+            return scanned.map(|slot| slot as u64);
+        }
+        self.find_indexed(instance)
+    }
+
+    /// [`find`](Self::find) past the scan, building the index if this is the
+    /// first lookup there. Out of line, so a short table's lookup is its scan.
+    #[inline(never)]
+    fn find_indexed(&mut self, instance: u64) -> Option<u64> {
+        let entries = &self.entries;
+        let index = self.index.get_or_insert_with(|| {
+            // Last to first, so the first slot naming an instance wins.
+            let slots = entries.iter().enumerate().rev();
+            Box::new(slots.map(|(slot, d)| (d.instance(), slot as u64)).collect())
+        });
+        index.get(&instance).copied()
+    }
+
+    /// The slot declaring `decl`'s instance, the next one if none does yet.
+    ///
+    /// # Panics
+    ///
+    /// Panics with `disagreement` if that slot declares the instance as
+    /// something else.
+    #[inline]
+    pub(crate) fn slot_for(&mut self, decl: D, disagreement: &str) -> u64 {
+        if let Some(slot) = self.find(&decl) {
+            assert_eq!(self.entries[slot as usize], decl, "{disagreement}");
+            return slot;
+        }
+        let slot = self.entries.len() as u64;
+        self.entries.push(decl);
+        if let Some(index) = &mut self.index {
+            index.insert(decl.instance(), slot);
+        }
+        slot
+    }
+}
+
+impl<D> Default for Declarations<D> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<D> From<Vec<D>> for Declarations<D> {
+    fn from(entries: Vec<D>) -> Self {
+        Self {
+            entries,
+            index: None,
+        }
+    }
+}
+
+impl<D> core::ops::Deref for Declarations<D> {
+    type Target = [D];
+
+    fn deref(&self) -> &[D] {
+        &self.entries
+    }
+}
+
+impl<D: PartialEq> PartialEq for Declarations<D> {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries
+    }
+}
+
+impl<D: core::fmt::Debug> core::fmt::Debug for Declarations<D> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.entries.fmt(f)
+    }
+}
+
 /// Environment tables for buffers and uniforms.
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct Environment {
-    pub buffers: Vec<BufferDecl>,
-    pub uniforms: Vec<UniformDecl>,
+    pub buffers: Declarations<BufferDecl>,
+    pub uniforms: Declarations<UniformDecl>,
 }
 
 impl Environment {
@@ -502,37 +652,18 @@ impl Environment {
     }
 
     pub fn slot_for_buffer(&mut self, decl: BufferDecl) -> BufferId {
-        match self.buffers.iter().position(|d| d.id == decl.id) {
-            Some(i) => {
-                assert_eq!(
-                    self.buffers[i], decl,
-                    "two declarations share a BufferIdentity but disagree on extents"
-                );
-                BufferId(i as u16)
-            }
-            None => {
-                let id = BufferId(self.buffers.len() as u16);
-                self.buffers.push(decl);
-                id
-            }
-        }
+        let slot = self.buffers.slot_for(
+            decl,
+            "two declarations share a BufferIdentity but disagree on extents",
+        );
+        BufferId(slot as u16)
     }
 
     pub fn slot_for_uniform(&mut self, decl: UniformDecl) -> UniformId {
-        match self.uniforms.iter().position(|d| d.id == decl.id) {
-            Some(i) => {
-                assert_eq!(
-                    self.uniforms[i], decl,
-                    "two declarations share a UniformIdentity but disagree on default"
-                );
-                UniformId(i as u64)
-            }
-            None => {
-                let id = UniformId(self.uniforms.len() as u64);
-                self.uniforms.push(decl);
-                id
-            }
-        }
+        UniformId(self.uniforms.slot_for(
+            decl,
+            "two declarations share a UniformIdentity but disagree on default",
+        ))
     }
 }
 
@@ -970,7 +1101,56 @@ mod tests {
             donor_rooted.entry(),
             &donor_env,
         );
-        assert_eq!(target_env.uniforms, [r, a, b, c]);
+        assert_eq!(*target_env.uniforms, [r, a, b, c]);
+    }
+
+    /// Slots number declarations by first sight on both sides of
+    /// [`LONGEST_SCAN`], and a repeat finds the slot it was given, in the
+    /// table, in a clone of it, and in one cleared and filled again.
+    #[test]
+    fn slots_are_first_sight_order_past_the_scan() {
+        let decls: Vec<UniformDecl> = (0..3 * LONGEST_SCAN)
+            .map(|i| crate::Uniform::new(i as f32).decl())
+            .collect();
+        let fill = |env: &mut Environment, order: &[UniformDecl]| {
+            for (i, &decl) in order.iter().enumerate() {
+                assert_eq!(env.slot_for_uniform(decl), UniformId(i as u64));
+                assert_eq!(env.slot_for_uniform(order[0]), UniformId(0));
+                assert_eq!(env.slot_for_uniform(decl), UniformId(i as u64));
+            }
+            assert_eq!(*env.uniforms, *order);
+        };
+        let (most, rest) = decls.split_at(2 * LONGEST_SCAN);
+        let mut env = Environment::new();
+        fill(&mut env, most);
+
+        let mut grown = env.clone();
+        for &decl in rest {
+            grown.slot_for_uniform(decl);
+        }
+        assert_eq!(*grown.uniforms, *decls);
+        assert_eq!(*env.uniforms, *most, "the clone's growth is its own");
+
+        env.uniforms.clear();
+        let reversed: Vec<UniformDecl> = decls.iter().rev().copied().collect();
+        fill(&mut env, &reversed);
+    }
+
+    /// A table adopted whole may name one instance twice; the first slot is
+    /// the one found, scanned or indexed.
+    #[test]
+    fn a_repeated_instance_is_found_at_its_first_slot() {
+        for len in [2, 3 * LONGEST_SCAN] {
+            let mut entries: Vec<UniformDecl> = (0..len)
+                .map(|i| crate::Uniform::new(i as f32).decl())
+                .collect();
+            let first = entries[0];
+            entries.push(first);
+            let mut table = Declarations::from(entries);
+            assert_eq!(table.find(&first), Some(0));
+            assert_eq!(table.find(&crate::Uniform::new(0.0).decl()), None);
+            assert_eq!(table.len(), len + 1, "a lookup declares nothing");
+        }
     }
 
     /// A fold node's edges are its body and one per value bound, and the
