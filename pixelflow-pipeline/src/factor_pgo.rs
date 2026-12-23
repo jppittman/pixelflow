@@ -104,6 +104,36 @@ pub enum NodeTag {
     Kernel(KernelKey),
 }
 
+/// Channels of the trained circuit. A is additive, B and C are the
+/// two factors. A shared producer can feed several channels of one consumer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InputChannel {
+    A,
+    B,
+    C,
+}
+
+impl NodeTag {
+    /// A use is identified by its input port, even if several ports
+    /// contain the same value. The order is the IR operand order.
+    pub(crate) fn channel(self, arity: usize, position: usize) -> InputChannel {
+        use InputChannel::{A, B, C};
+        assert!(position < arity, "missing operand {position} on {self:?}");
+        match self {
+            Self::Op(OpKind::Mul) => {
+                assert_eq!(arity, 2);
+                [B, C][position]
+            }
+            Self::Op(OpKind::MulAdd) => {
+                assert_eq!(arity, 3);
+                [B, C, A][position]
+            }
+            Self::Op(_) | Self::Kernel(_) => A,
+            _ => panic!("leaf {self:?} cannot consume operands"),
+        }
+    }
+}
+
 /// One node in topological (children-before-parents) order.
 #[derive(Clone, Debug)]
 pub struct FactorNode {
@@ -1242,46 +1272,14 @@ impl CircuitMatrices {
 
         for (i, node) in dag.nodes.iter().enumerate() {
             tags.push(node.tag);
-            match node.tag {
-                NodeTag::Op(op) => match (op, node.children.as_slice()) {
-                    // Pure multiplicative bilinear node: z_i = (B z)_i ⊙ (C z)_i
-                    (OpKind::Mul, &[x, y]) => {
-                        b_in[i].push(x);
-                        c_in[i].push(y);
-                        b_out[x].push(i);
-                        c_out[y].push(i);
-                    }
-                    // Fused multiply-add: z_i = (A z)_i + (B z)_i ⊙ (C z)_i
-                    (OpKind::MulAdd, &[x, y, z]) => {
-                        b_in[i].push(x);
-                        c_in[i].push(y);
-                        a_in[i].push(z);
-                        b_out[x].push(i);
-                        c_out[y].push(i);
-                        a_out[z].push(i);
-                    }
-                    // Linear / general dependencies go into A.
-                    (_, children) => {
-                        for &j in children {
-                            a_in[i].push(j);
-                            a_out[j].push(i);
-                        }
-                    }
-                },
-                NodeTag::Kernel(_) => {
-                    // Arguments to `Apply(K, args)` enter `K` via `A`, the exact
-                    // same edge interface as any unary/binary IR op.
-                    for &j in &node.children {
-                        a_in[i].push(j);
-                        a_out[j].push(i);
-                    }
-                }
-                NodeTag::Var(_)
-                | NodeTag::Param(_)
-                | NodeTag::Uniform(_)
-                | NodeTag::Const(_)
-                | NodeTag::Int(_)
-                | NodeTag::Mask(_) => {}
+            for (port, &child) in node.children.iter().enumerate() {
+                let (incoming, outgoing) = match node.tag.channel(node.children.len(), port) {
+                    InputChannel::A => (&mut a_in, &mut a_out),
+                    InputChannel::B => (&mut b_in, &mut b_out),
+                    InputChannel::C => (&mut c_in, &mut c_out),
+                };
+                incoming[i].push(child);
+                outgoing[child].push(i);
             }
         }
 

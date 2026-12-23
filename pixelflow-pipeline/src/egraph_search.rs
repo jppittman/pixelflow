@@ -195,17 +195,8 @@ impl<'g> EGraphPosition<'g> {
 }
 
 fn enode_tag(node: &ENode) -> NodeTag {
-    match node {
-        ENode::Var(v) => NodeTag::Var(*v),
-        ENode::Param(p) => NodeTag::Param(*p),
-        ENode::Uniform(decl) => NodeTag::Uniform(*decl),
-        ENode::Const(pixelflow_ir::Lit::Real(v)) => NodeTag::Const(*v),
-        ENode::Const(pixelflow_ir::Lit::Int(v)) => NodeTag::Int(*v),
-        ENode::Const(pixelflow_ir::Lit::Mask(b)) => NodeTag::Mask(*b),
-        ENode::Op { op, .. } => NodeTag::Op(*op),
-        ENode::Ref { key } => NodeTag::Kernel(*key),
-        _ => NodeTag::Op(OpKind::Var),
-    }
+    crate::global_refinement::try_enode_to_tag(node)
+        .unwrap_or_else(|e| panic!("circuit evaluator cannot represent {node:?}: {e:?}"))
 }
 
 // ============================================================================
@@ -521,7 +512,7 @@ impl<'a> CircuitMatrixIncremental<'a> {
             .extraction
             .choice(c)
             .and_then(|idx| egraph.nodes(c).nth(idx));
-        let tag = node.map_or(NodeTag::Op(OpKind::Var), enode_tag);
+        let tag = enode_tag(node.expect("active circuit operand must have a selected e-node"));
         let mut pre = self.eval.tag_embedding(tag, self.vocab, self.cache);
 
         let mut sum_at = [0.0f32; EMBED_DIM];
@@ -529,28 +520,33 @@ impl<'a> CircuitMatrixIncremental<'a> {
         let mut has_at = false;
         let mut has_bct = false;
 
-        for &pslot in &pos.active_parents[slot] {
+        // Parents are appended in active order, once per use. Visit
+        // each distinct parent once, then account for every operand.
+        // In mul_add(x, y, x) the two edges from x are B and A.
+        for uses in pos.active_parents[slot].chunk_by(|a, b| a == b) {
+            let pslot = uses[0];
             let pc = pos.active[pslot];
             let pnode = pos
                 .extraction
                 .choice(pc)
-                .and_then(|idx| egraph.nodes(pc).nth(idx));
-            let ptag = pnode.map_or(NodeTag::Op(OpKind::Var), enode_tag);
+                .and_then(|idx| pos.egraph.nodes(pc).nth(idx))
+                .expect("an active consumer must have a selected e-node");
+            let ptag = enode_tag(pnode);
             let pchildren = &pos.active_children[pslot];
-            let is_mul_edge = match (ptag, pchildren.as_slice()) {
-                (NodeTag::Op(OpKind::Mul), &[x, y]) => slot == x || slot == y,
-                (NodeTag::Op(OpKind::MulAdd), &[x, y, _]) => slot == x || slot == y,
-                _ => false,
-            };
-            if is_mul_edge {
-                has_bct = true;
-                for d in 0..EMBED_DIM {
-                    sum_bct[d] += active_h_bwd[pslot][d];
+            for (port, &child) in pchildren.iter().enumerate() {
+                if child != slot {
+                    continue;
                 }
-            } else {
-                has_at = true;
+                let sum =
+                    if ptag.channel(pchildren.len(), port) == crate::factor_pgo::InputChannel::A {
+                        has_at = true;
+                        &mut sum_at
+                    } else {
+                        has_bct = true;
+                        &mut sum_bct
+                    };
                 for d in 0..EMBED_DIM {
-                    sum_at[d] += active_h_bwd[pslot][d];
+                    sum[d] += active_h_bwd[pslot][d];
                 }
             }
         }
@@ -1154,7 +1150,7 @@ impl<'a> CircuitMatrixIncremental<'a> {
             };
             let local = gn - bs.class_nodes[cid].start;
             let node = egraph.nodes(bs.orig_class[cid]).nth(local);
-            let tag = node.map_or(NodeTag::Op(OpKind::Var), enode_tag);
+            let tag = enode_tag(node.expect("active circuit operand must have a selected e-node"));
             let mut pre = this.eval.tag_embedding(tag, this.vocab, this.cache);
             let kids = &bs.children_buf[bs.node_children[gn].clone()];
 
@@ -1386,7 +1382,7 @@ impl<'a> CircuitMatrixIncremental<'a> {
             };
             let local = gn - bs.class_nodes[cid].start;
             let node = egraph.nodes(bs.orig_class[cid]).nth(local);
-            let tag = node.map_or(NodeTag::Op(OpKind::Var), enode_tag);
+            let tag = enode_tag(node.expect("active circuit operand must have a selected e-node"));
             let mut pre = this.eval.tag_embedding(tag, this.vocab, this.cache);
 
             let mut sum_at = [0.0f32; EMBED_DIM];
@@ -1409,7 +1405,8 @@ impl<'a> CircuitMatrixIncremental<'a> {
                 }
                 let plocal = pgn - bs.class_nodes[p].start;
                 let pnode = egraph.nodes(bs.orig_class[p]).nth(plocal);
-                let ptag = pnode.map_or(NodeTag::Op(OpKind::Var), enode_tag);
+                let ptag =
+                    enode_tag(pnode.expect("active circuit operand must have a selected e-node"));
                 let hb_p = compute_bwd_c(
                     this,
                     old_pos,
@@ -1429,12 +1426,7 @@ impl<'a> CircuitMatrixIncremental<'a> {
                     if c != cid {
                         continue;
                     }
-                    let is_mul_edge = match (ptag, pkids.len()) {
-                        (NodeTag::Op(OpKind::Mul), 2) => pos_idx == 0 || pos_idx == 1,
-                        (NodeTag::Op(OpKind::MulAdd), 3) => pos_idx == 0 || pos_idx == 1,
-                        _ => false,
-                    };
-                    if is_mul_edge {
+                    if ptag.channel(pkids.len(), pos_idx) != crate::factor_pgo::InputChannel::A {
                         has_bct = true;
                         for d in 0..EMBED_DIM {
                             sum_bct[d] += hb_p[d];
@@ -1634,7 +1626,7 @@ impl<'a> CircuitMatrixIncremental<'a> {
             };
             let local = gn - bs.class_nodes[cid].start;
             let node = egraph.nodes(bs.orig_class[cid]).nth(local);
-            let tag = node.map_or(NodeTag::Op(OpKind::Var), enode_tag);
+            let tag = enode_tag(node.expect("active circuit operand must have a selected e-node"));
             let mut pre = this.eval.tag_embedding(tag, this.vocab, this.cache);
             let kids = &bs.children_buf[bs.node_children[gn].clone()];
 
@@ -1855,7 +1847,7 @@ impl<'a> CircuitMatrixIncremental<'a> {
             };
             let local = gn - bs.class_nodes[cid].start;
             let node = egraph.nodes(bs.orig_class[cid]).nth(local);
-            let tag = node.map_or(NodeTag::Op(OpKind::Var), enode_tag);
+            let tag = enode_tag(node.expect("active circuit operand must have a selected e-node"));
             let mut pre = this.eval.tag_embedding(tag, this.vocab, this.cache);
 
             let mut sum_at = [0.0f32; EMBED_DIM];
@@ -1879,7 +1871,8 @@ impl<'a> CircuitMatrixIncremental<'a> {
                 }
                 let plocal = pgn - bs.class_nodes[p].start;
                 let pnode = egraph.nodes(bs.orig_class[p]).nth(plocal);
-                let ptag = pnode.map_or(NodeTag::Op(OpKind::Var), enode_tag);
+                let ptag =
+                    enode_tag(pnode.expect("active circuit operand must have a selected e-node"));
                 let hb_p = compute_bwd(
                     this,
                     old_pos,
@@ -1899,12 +1892,7 @@ impl<'a> CircuitMatrixIncremental<'a> {
                     if c != cid {
                         continue;
                     }
-                    let is_mul_edge = match (ptag, pkids.len()) {
-                        (NodeTag::Op(OpKind::Mul), 2) => pos_idx == 0 || pos_idx == 1,
-                        (NodeTag::Op(OpKind::MulAdd), 3) => pos_idx == 0 || pos_idx == 1,
-                        _ => false,
-                    };
-                    if is_mul_edge {
+                    if ptag.channel(pkids.len(), pos_idx) != crate::factor_pgo::InputChannel::A {
                         has_bct = true;
                         for d in 0..EMBED_DIM {
                             sum_bct[d] += hb_p[d];
@@ -2056,7 +2044,7 @@ impl DifferentiableEvaluator for CircuitMatrixIncremental<'_> {
                 .extraction
                 .choice(c)
                 .and_then(|idx| pos.egraph.nodes(c).nth(idx));
-            let tag = node.map_or(NodeTag::Op(OpKind::Var), enode_tag);
+            let tag = enode_tag(node.expect("active circuit operand must have a selected e-node"));
             let kids = &pos.active_children[slot];
 
             match (tag, kids.as_slice()) {
@@ -3107,6 +3095,65 @@ mod tests {
     use super::*;
     use pixelflow_ir::LatticeShape;
     use pixelflow_search::egraph::{Optimizer, Vocabulary, insert};
+
+    #[test]
+    #[should_panic(expected = "circuit evaluator cannot represent")]
+    fn unsupported_leaf_is_not_priced_as_a_variable() {
+        let _ = enode_tag(&ENode::Extent(0));
+    }
+
+    #[test]
+    fn repeated_inputs_keep_their_consumer_channels() {
+        use crate::factor_pgo::{CircuitMatrices, FactorDag};
+        let vocab = OpVocab::build();
+        let eval = CircuitMatrixEvaluator::new(&vocab, 42);
+        let cache = KernelSummaryCache::new();
+        let cm = CircuitMatrixIncremental {
+            eval: &eval,
+            vocab: &vocab,
+            cache: &cache,
+        };
+
+        for ports in [[0, 1, 0], [0, 1, 1], [0, 0, 1], [0, 0, 0]] {
+            let mut arena = ExprArena::new();
+            let [left, right, addend] = ports.map(|v| arena.push_var(v));
+            let root = arena.push_ternary(OpKind::MulAdd, left, right, addend);
+            let mut builder = Optimizer::production().egraph();
+            let rc = insert(arena.term(root), &mut builder, Vocabulary::Runtime).unwrap();
+            let graph = builder.into_graph();
+            let pos = EGraphPosition::bootstrap(&graph, rc);
+            let (selected, r) = pos.to_arena();
+            let dag = FactorDag::from_arena(&selected, r);
+            let edges = CircuitMatrices::from_dag(&dag);
+            let parent = pos.active.len() - 1;
+            assert_eq!(dag.nodes.len(), pos.active.len());
+            assert_eq!(dag.nodes[parent].tag, NodeTag::Op(OpKind::MulAdd));
+            // Derive the expected use counts from operand positions,
+            // independently of the forward and reverse traversal code.
+            for slot in 0..parent {
+                let NodeTag::Var(v) = dag.nodes[slot].tag else {
+                    panic!("expected input")
+                };
+                assert_eq!(edges.a_out[slot], vec![parent; usize::from(ports[2] == v)]);
+                assert_eq!(edges.b_out[slot], vec![parent; usize::from(ports[0] == v)]);
+                assert_eq!(edges.c_out[slot], vec![parent; usize::from(ports[1] == v)]);
+            }
+            let reference = eval.forward(&edges, &vocab);
+            let state = cm.init(&pos);
+            for (slot, (actual, expected)) in
+                state.active_h_bwd.iter().zip(&reference.h_bwd).enumerate()
+            {
+                assert!(
+                    actual
+                        .iter()
+                        .zip(expected)
+                        .all(|(a, b)| (a - b).abs() < 1e-6),
+                    "wrong consumer embedding at {slot} for {ports:?}"
+                );
+            }
+            assert!((state.pred - reference.pred).abs() < 1e-6, "{ports:?}");
+        }
+    }
 
     fn saturated_test_egraph() -> (EGraph, EClassId) {
         // `(X + Y) * 0.5 + (X + Y) * 0.25 + X * X` — gives rich algebraic swaps!
