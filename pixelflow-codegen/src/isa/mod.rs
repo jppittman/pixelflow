@@ -183,7 +183,7 @@ const FEATURES: &[Row] = &[
 /// What code is emitted for: a tier, and the optional features beyond its
 /// guarantee that emission may use.
 ///
-/// A feature enters the set through [`Target::with`] only, which refuses one
+/// A feature enters the set through `Target::with` only, which refuses one
 /// the tier cannot have, so no aarch64 target holds an x86 feature.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Target {
@@ -295,7 +295,7 @@ impl Target {
 }
 
 /// The name `PIXELFLOW_ISA` spells this target as: its tier's, then each
-/// feature it has, in [`FEATURES`]' order.
+/// feature it has, in `FEATURES`' order.
 impl fmt::Display for Target {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.tier.name())?;
