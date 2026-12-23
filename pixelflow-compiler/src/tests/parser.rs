@@ -242,7 +242,7 @@ fn a_range_is_refused_naming_the_fold() {
 fn any_other_expression_is_refused_at_parse() {
     for other in [
         quote! { || unsafe { X } },
-        quote! { || match X { _ => Y } },
+        quote! { || async { X } },
         quote! { || &X },
         quote! { || X? },
     ] {
@@ -501,6 +501,20 @@ fn a_chain_past_the_bound_is_refused_not_a_crash() {
     }
 }
 
+/// A `match` is one level more, on the same stack: its chain is
+/// converted at the bound and refused past it.
+#[test]
+fn a_chain_in_an_arm_is_bounded_as_any_other() {
+    const RUSTC_THREAD_STACK: usize = 8 * 1024 * 1024;
+    for (terms, parses) in [(1024 - 2, true), (1024 + 1, false), (1024 * 20, false)] {
+        for (shape, body) in chains(terms) {
+            let body = format!("match e {{ E::A => 1.0, _ => {body} }}");
+            let parsed = on_a_stack(RUSTC_THREAD_STACK, move || parse_body(&body));
+            assert_eq!(parsed.is_ok(), parses, "{shape}, {terms} terms: {parsed:?}");
+        }
+    }
+}
+
 #[test]
 fn a_literal_that_is_not_a_number_is_refused() {
     for other in [quote!(true), quote!("text"), quote!('c')] {
@@ -689,11 +703,11 @@ fn a_record_that_is_not_named_fields_is_refused_naming_its_section() {
         );
     }
     let err = refusal(quote! {
-        enum Row { A }
+        trait Row {}
         pub fn f() -> f32 { X }
     });
     assert!(
-        err.contains("a `enum`") && err.contains("records (`struct`s of `f32` fields)"),
+        err.contains("a `trait`") && err.contains("records (`struct`s of `f32` fields)"),
         "got: {err}"
     );
     for attr in [quote!(#[repr(packed)]), quote!(#[cfg(any())])] {
@@ -714,6 +728,87 @@ fn a_record_that_is_not_named_fields_is_refused_naming_its_section() {
             err.contains("a `repr` or a `cfg` on a record"),
             "got: {err}"
         );
+    }
+}
+
+/// An enum is names and nothing in them, at least one, each once.
+#[test]
+fn a_misspelled_enum_is_refused() {
+    let cases: [(TokenStream, &str); 11] = [
+        (quote! { enum E {} }, "`E` has no variants"),
+        (
+            quote! { enum E { A(f32) } },
+            "the variant `E::A` holds a value",
+        ),
+        (
+            quote! { enum E { A {} } },
+            "the variant `E::A` holds a value",
+        ),
+        (quote! { enum E { A = 1 } }, "a number for a variant"),
+        (quote! { enum E { A, r#A } }, "is declared twice"),
+        (
+            quote! { pub enum E { A, pub(crate) B } },
+            "a visibility on a variant",
+        ),
+        (quote! { enum E<T> { A } }, "a generic `enum`"),
+        (quote! { enum E where f32: Copy { A } }, "an `enum`"),
+        (
+            quote! { #[repr(u8)] enum E { A } },
+            "a `repr` or a `cfg` on an `enum`",
+        ),
+        (
+            quote! { #[cfg(any())] enum E { A } },
+            "a `repr` or a `cfg` on an `enum`",
+        ),
+        (
+            quote! { enum E { A, #[cfg(any())] B } },
+            "a `repr` or a `cfg` on an `enum`",
+        ),
+    ];
+    for (item, expected) in cases {
+        let err = refusal(quote! { #item pub fn f() -> f32 { X } });
+        assert!(err.contains(expected), "expected `{expected}`, got: {err}");
+    }
+    let many = (0..=1024).map(|i| quote::format_ident!("V{i}"));
+    let err = refusal(quote! { enum E { #(#many),* } pub fn f() -> f32 { X } });
+    assert!(err.contains("has 1025 variants"), "got: {err}");
+}
+
+/// Rust ends a statement at the `}` of an `if` or a `match`, so what looks like
+/// one expression is two, and the first is dropped. It is refused, not drawn.
+#[test]
+fn a_choice_that_nothing_uses_is_refused() {
+    for body in [
+        quote! { match e { E::A => 1.0 } - X },
+        quote! { match e { E::A => 1.0 } X },
+        quote! { let a = X; if a < 1.0 { 1.0 } else { 2.0 } - a },
+        quote! { { X } - X },
+    ] {
+        let err = refusal(quote! { |e: f32| { #body } });
+        assert!(err.contains("a value that nothing uses"), "got: {err}");
+    }
+    parse(quote! { |e: f32| { (match e { | E::A => 1.0, | _ => 2.0 }) - X } }).expect("parses");
+}
+
+/// An arm is chosen by its variant and nothing else.
+#[test]
+fn a_pattern_that_is_no_variant_is_refused() {
+    let cases: [(TokenStream, &str); 11] = [
+        (quote! { Fire => X }, "`Fire` in a pattern"),
+        (quote! { e @ E::Fire => X }, "in a pattern"),
+        (quote! { 1.0 => X }, "names an enum's variants"),
+        (quote! { 0..=3 => X }, "names an enum's variants"),
+        (quote! { E::Fire(x) => X }, "names an enum's variants"),
+        (quote! { a::E::Fire => X }, "names an enum's variants"),
+        (quote! { ::E::Fire => X }, "names an enum's variants"),
+        (quote! { f32::MAX => X }, "names an enum's variants"),
+        (quote! { E::Fire | _ => X }, "`_` beside another pattern"),
+        (quote! { E::Fire if X < 1.0 => X }, "a guard on an arm"),
+        (quote! { #[cold] E::Fire => X }, "an attribute on an arm"),
+    ];
+    for (arm, expected) in cases {
+        let err = refusal(quote! { |e: f32| match e { #arm } });
+        assert!(err.contains(expected), "expected `{expected}`, got: {err}");
     }
 }
 

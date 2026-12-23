@@ -134,7 +134,7 @@ pub enum WrongArguments {
     },
     /// The program has no such argument.
     Unknown(UnknownUniform),
-    /// One of them is NaN, infinite, or outside its parameter's range.
+    /// One of them is not a value its parameter takes.
     Inadmissible(Inadmissible),
 }
 
@@ -230,7 +230,7 @@ impl UniformBlock {
     ///
     /// [`WrongArguments`] when `u` is not one of this program's arguments —
     /// a composition mistake, never ignored — or it does not take `v`:
-    /// NaN, infinite, or outside its parameter's range.
+    /// NaN, infinite, or not one its parameter's type has.
     pub fn set(&mut self, u: Uniform, v: f32) -> Result<(), WrongArguments> {
         let i = self.offset(u)?;
         Arc::make_mut(&mut self.values).set(i, v)?;

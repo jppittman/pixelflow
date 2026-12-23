@@ -6,7 +6,7 @@
 · [AST](../ast/intent.md) · [Analysis](../sema/intent.md)
 
 ## Owns
-- [Item parsing](items.rs) accepts a closure or declarations of number types, records, constants and functions.
+- [Item parsing](items.rs) accepts a closure or declarations of number types, enums, records, constants and functions.
   [Coordinate syntax](with.rs) rewrites `with` into an internal sentinel before `syn` parses the block.
   Conversion restores a `WithExpr` with a coordinate pair or record expression.
 - [Expression conversion](expr.rs) handles each nesting level. It resolves methods with arity,

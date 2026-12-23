@@ -140,8 +140,8 @@ impl Bindings {
     }
 }
 
-/// A value an argument does not take: NaN, infinite, or outside its
-/// parameter's range.
+/// A value an argument does not take: NaN, infinite, or not one its
+/// parameter admits ([`Admits`](crate::arena::Admits)).
 ///
 /// An error rather than a value passed on, because arithmetic hides it: a NaN
 /// that reaches a comparison picks an arm, and the picture is plausible.
@@ -156,16 +156,8 @@ pub struct Inadmissible {
 impl core::fmt::Display for Inadmissible {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let Self { argument, value } = self;
-        match argument.range() {
-            Some([lo, hi]) => write!(
-                f,
-                "{value} supplied for {argument}, which is in {lo}..={hi}"
-            ),
-            None => write!(
-                f,
-                "{value} supplied for {argument}: an argument is a finite number"
-            ),
-        }
+        let admits = argument.admits();
+        write!(f, "{value} supplied for {argument}, which is {admits}")
     }
 }
 
@@ -176,11 +168,10 @@ impl UniformIdentity {
     ///
     /// # Errors
     ///
-    /// [`Inadmissible`] when it is NaN, infinite, or outside the parameter's
-    /// range.
+    /// [`Inadmissible`] when it is not one the argument takes, as NaN and the
+    /// infinities never are.
     pub fn admit(self, value: f32) -> Result<f32, Inadmissible> {
-        let in_range = |[lo, hi]: [f32; 2]| (lo..=hi).contains(&value);
-        if value.is_finite() && self.range().is_none_or(in_range) {
+        if self.admits().contains(value) {
             return Ok(value);
         }
         Err(Inadmissible {
@@ -239,18 +230,18 @@ impl core::error::Error for OpenArguments {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arena::Parameter;
+    use crate::arena::{Admits, Parameter};
     use alloc::string::ToString;
 
     static POSE: Parameter = Parameter {
         of: "hero",
         name: "pose",
-        range: None,
+        admits: Admits::Finite,
     };
     static LIFT: Parameter = Parameter {
         of: "hero",
         name: "lift",
-        range: None,
+        admits: Admits::Finite,
     };
 
     #[test]
@@ -287,7 +278,7 @@ mod tests {
         static PULSE: Parameter = Parameter {
             of: "hero",
             name: "pulse",
-            range: Some([1.0, f32::INFINITY]),
+            admits: Admits::Within([1.0, f32::INFINITY]),
         };
         let mut block = Bindings::new(&[Uniform::open(&PULSE).decl()]);
         for value in [0.5, f32::NAN, f32::INFINITY] {
@@ -297,5 +288,17 @@ mod tests {
         assert_eq!(block.get(0), None, "still open");
         block.set(0, 1.0).expect("the least");
         assert_eq!(block.values(), Ok(&[1.0][..]));
+    }
+    /// A whole number is one from 0 to the greatest, and nothing between.
+    #[test]
+    fn a_whole_number_is_never_a_fraction() {
+        let three = Admits::Whole(2);
+        for value in [0.0, 1.0, 2.0, -0.0] {
+            assert!(three.contains(value), "{value}");
+        }
+        for value in [0.5, -1.0, 2.000_000_2, 3.0, f32::NAN, f32::INFINITY] {
+            assert!(!three.contains(value), "{value}");
+        }
+        assert_eq!(three.to_string(), "a whole number in 0..=2");
     }
 }

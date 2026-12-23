@@ -5,10 +5,12 @@
 use super::arena::{arena_to_tokens, emitted};
 use super::staged::Staged;
 use crate::ast::{
-    Callable, ClosureEntry, ConstItem, FnItem, KernelDef, Name, NumberItem, RecordItem, Role,
+    Callable, ClosureEntry, ConstItem, EnumItem, FnItem, KernelDef, Name, NumberItem, RecordItem,
+    Role,
 };
 use crate::lower::{Expansion, Value};
 use crate::sema::{AnalyzedKernel, ConstValue, Scalar};
+use pixelflow_ir::arena::Admits;
 use pixelflow_ir::optimize::Optimize;
 use proc_macro2::{Span, TokenStream};
 use quote::quote;
@@ -54,6 +56,7 @@ pub(crate) fn emit_kernel(
         }
         KernelDef::Items {
             numbers,
+            enums,
             records,
             consts,
             fns,
@@ -62,6 +65,9 @@ pub(crate) fn emit_kernel(
             for number in numbers {
                 let range = analyzed.ranges.get(&Name::of(&number.name)).copied();
                 items.extend(emit_number(number, range));
+            }
+            for item in enums {
+                items.extend(emit_enum(item));
             }
             for record in records {
                 items.extend(emit_record(record, &analyzed.def));
@@ -179,9 +185,12 @@ fn entry_arena(
 
 /// What a scalar argument is in the host function: `param`, or
 /// `param.field` for a record parameter's field, each read through `of`
-/// (`self.` in an `Args` record). A number type gives the `f32` it holds.
+/// (`self.` in an `Args` record). A number type gives the `f32` it holds, and an
+/// enum the place of its variant.
 pub(super) fn argument(scalar: &Scalar, of: &TokenStream) -> TokenStream {
     match scalar {
+        Scalar::Param(param, Admits::Whole(_)) => quote!(#of #param.__place()),
+        Scalar::Field(param, field, Admits::Whole(_)) => quote!(#of #param.#field.__place()),
         Scalar::Param(param, _) => emitted!(::pixelflow_core::__macro::number(#of #param)),
         Scalar::Count(param) => quote!(#of #param as f32),
         Scalar::Field(param, field, _) => {
@@ -202,18 +211,29 @@ pub(super) fn parameter_list(of: &Ident, scalars: &[Scalar]) -> Option<TokenStre
         Scalar::Param(param, _) | Scalar::Count(param) => param.unraw().to_string(),
         Scalar::Field(param, field, _) => format!("{}.{}", param.unraw(), field.unraw()),
     });
-    let ranges = scalars.iter().map(|scalar| match scalar {
-        Scalar::Param(_, Some(range)) | Scalar::Field(_, _, Some(range)) => {
-            let ends = range.map(f32::to_bits);
-            quote!(::core::option::Option::Some([ #(f32::from_bits(#ends)),* ]))
-        }
-        Scalar::Param(..) | Scalar::Field(..) | Scalar::Count(_) => {
-            quote!(::core::option::Option::None)
+    let admits = scalars.iter().map(|scalar| {
+        let admits = match scalar {
+            Scalar::Param(_, admits) | Scalar::Field(_, _, admits) => *admits,
+            // A raw write of no count is the fold's NaN (docs/language/
+            // 2026-10-20-a-bound-is-a-value.md §1.4).
+            Scalar::Count(_) => Admits::Finite,
+        };
+        match admits {
+            Admits::Finite => emitted!(::pixelflow_core::__macro::ir::arena::Admits::Finite),
+            Admits::Within(ends) => {
+                let ends = ends.map(f32::to_bits);
+                emitted!(::pixelflow_core::__macro::ir::arena::Admits::Within(
+                    [ #(f32::from_bits(#ends)),* ]
+                ))
+            }
+            Admits::Whole(greatest) => {
+                emitted!(::pixelflow_core::__macro::ir::arena::Admits::Whole(#greatest))
+            }
         }
     });
     Some(emitted! {{
         static PARAMETERS: [::pixelflow_core::__macro::ir::arena::Parameter; #count] = [
-            #(::pixelflow_core::__macro::ir::arena::Parameter { of: #of, name: #names, range: #ranges }),*
+            #(::pixelflow_core::__macro::ir::arena::Parameter { of: #of, name: #names, admits: #admits }),*
         ];
         &PARAMETERS
     }})
@@ -383,11 +403,12 @@ fn emit_record(record: &RecordItem, def: &KernelDef) -> TokenStream {
             #vis #name: #ty,
         }
     });
-    // Zero need not be in a number type's range, so one has no default.
+    // Zero need not be in a number type's range, and no variant of an enum is
+    // the usual one, so neither has a default.
     let default = record
         .fields
         .iter()
-        .all(|field| def.number_named(&field.ty).is_none())
+        .all(|field| def.number_named(&field.ty).is_none() && def.enum_named(&field.ty).is_none())
         .then(|| quote!(#[derive(Default)]));
     quote! {
         #(#attrs)*
@@ -396,6 +417,42 @@ fn emit_record(record: &RecordItem, def: &KernelDef) -> TokenStream {
         #[derive(Clone, Copy, Debug, PartialEq)]
         #vis struct #name {
             #(#fields)*
+        }
+    }
+}
+
+/// An enum's host twin (§1.3): the same names, visibility and attributes.
+///
+/// `__place` is what its lane holds. It is private to the block's module, so
+/// that the only way to a kernel is the enum itself.
+fn emit_enum(item: &EnumItem) -> TokenStream {
+    let attrs = &item.attrs;
+    let vis = &item.vis;
+    let name = &item.name;
+    let variants = item.variants.iter().map(|variant| {
+        let (attrs, name) = (&variant.attrs, &variant.name);
+        quote!(#(#attrs)* #name)
+    });
+    let places = item.variants.iter().enumerate().map(|(place, variant)| {
+        let (variant, bits) = (&variant.name, (place as f32).to_bits());
+        quote!(Self::#variant => f32::from_bits(#bits))
+    });
+    quote! {
+        #(#attrs)*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        // A variant may be named only in a body, which rustc does not see.
+        #[allow(dead_code)]
+        #vis enum #name {
+            #(#variants),*
+        }
+
+        // `deprecated`: a variant's own attribute is for those who use it.
+        #[allow(deprecated)]
+        impl #name {
+            #[allow(dead_code)]
+            const fn __place(self) -> f32 {
+                match self { #(#places),* }
+            }
         }
     }
 }

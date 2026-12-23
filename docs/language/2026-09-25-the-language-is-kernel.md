@@ -189,6 +189,7 @@ A block of items, each Rust's but for a number type's `in`:
 
 - `struct` records of named fields;
 - number types, `struct Pulse(f32 in 1.0..=2.0);` (§1.3);
+- enums, `enum Element { Fire, Frost, Storm }` (§1.3);
 - `const` items;
 - `fn` items.
 
@@ -220,7 +221,8 @@ sugar for a block with one entry.
 | `bool` | a mask; comparisons produce it; `&` and `\|` combine it | an all-ones or all-zero lane; a constant one is `Lit::Mask(bool)` |
 | `usize` | a fold binder or a count (built from literals and `usize` consts with `+ - * /`, or an entry's per-call parameter `n: usize`) | a binder's `Var(REDUCE_BINDER_BASE + slot)`, a `usize` const's `Const` (as a value) or literal bound, a count parameter's `Uniform`; converted by an explicit `i as f32` |
 | number types (2026-12-21) | `struct Pulse(f32 in 1.0..=2.0);` or `struct Height(f32);`: an `f32` that is not every other one | an `f32` lane |
-| records | named fields, each an `f32` or a number type | flattened at lowering |
+| enums (2026-12-23) | `enum Element { Fire, Frost, Storm }`: one of its names, taken apart by `match` alone | an `f32` lane holding the name's place |
+| records | named fields, each an `f32`, a number type or an enum | flattened at lowering |
 | `impl Fn(f32, f32) -> f32` | a kernel-typed parameter: a kernel the host passes at run time, applied `k(x, y)` (Phase D-a, done) | none of its own: each application splices the argument's term, `k[X := x, Y := y]` (`ExprArena::apply`) |
 | `u32` bits | packed words (Phase D) | `Bits` ops |
 
@@ -243,7 +245,7 @@ sugar for a block with one entry.
   `Default`, and a number type keeps only its doc comments, because a derive
   could make a value nothing checked.
 - **At every write** the range is checked again: each parameter carries its
-  type's (`UniformIdentity::range`), and every backend's argument block is one
+  type's (`UniformIdentity::admits`), and every backend's argument block is one
   type (`Bindings`) that refuses what its argument does not take. A saved
   pixel image carries the ranges as well.
 - **What it does not promise.** Only a value the host supplies is known to be
@@ -254,6 +256,38 @@ sugar for a block with one entry.
   so none of its parameters is a number type.
 - A type belongs to its block: another block's `Pulse` is another type. The
   closure form declares none. The optimizer does not read the ranges yet.
+
+**An enum is one of its names, and a `match` covers them all** (2026-12-23).
+
+```rust
+enum Element { Fire, Frost, Storm }
+
+fn glow(e: Element) -> f32 {
+    match e {
+        Element::Fire => 1.0,
+        Element::Frost | Element::Storm => 0.6,
+    }
+}
+```
+
+- A variant is a name: it holds nothing, has no number, and there is at least
+  one. An enum is never read as an `f32`, compared, or taken for another enum.
+- Every variant has exactly one arm. One left out, one named twice, and a `_`
+  with nothing left to cover are refused, so a variant added later is refused
+  at each `match` that does not say `_`. A pattern is variants joined by `|`,
+  or `_`; there are no guards, and a bare name is refused, because Rust would
+  bind it to anything.
+- The arms have one type, any a value can have: a number, a `bool`, a record,
+  an enum. As with an `if`, each is a path of its own for a kernel it moves.
+- **On the host**, it is the Rust `enum` it looks like, with its visibility
+  and attributes (`repr` and `cfg` refused) and `Clone, Copy, Debug,
+  PartialEq, Eq, Hash`. A record with such a field has no `Default`.
+- **At every write** by position, a number that is no variant's place is
+  refused (`Admits::Whole`), so the last arm needs no test of its own.
+- It is lowered to a chain of `If`s, one for each arm but the last.
+- An entry's result is drawn, so it holds no enum; and an entry that returns a
+  word or a library field takes kernels, not values, so it takes none.
+- An enum belongs to its block, and the closure form declares none.
 
 **No collection types** (JP, 2026-10-01: *"No arrays at all."*). The
 language has no arrays, families, lists or tables. A count of things is not

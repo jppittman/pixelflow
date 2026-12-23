@@ -95,7 +95,7 @@ fn an_open_argument_is_refused_by_name_until_it_is_set() {
     static POSE: pixelflow_ir::arena::Parameter = pixelflow_ir::arena::Parameter {
         of: "hero",
         name: "pose",
-        range: None,
+        admits: pixelflow_ir::arena::Admits::Finite,
     };
     let pose = Uniform::open(&POSE);
     let field = Kernel::x().add(&pose.kernel());

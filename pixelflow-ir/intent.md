@@ -8,7 +8,7 @@
 - [Bounded folds](src/fold.rs) give a body an index, range and combining operation. [Variance](src/variance.rs) records free dependencies. Closing a fold removes its own binder. An empty fold is the identity.
 - [Word arithmetic](src/kind.rs) (`IAdd`, `ISub`, `IMul`, `IMin`, `IMax`, `BitXor`, `Sar`, `Popcount`, `Lookup`, `UAddSat`, `UMin`, `BitMatXor`, `BitMatOr`) and the monoids `ISUM`, `XOR`, `SATURATING_SUM` and `UMIN`, reached through typed folds. Each is total on 32-bit patterns and gives one answer on every target. `Lit::Int` holds a word by its value. [Legalization](src/passes/words.rs) writes a lookup, bit count, saturating add or bit matrix product as word arithmetic unless the target keeps it.
 - [The algebra a word is read under](src/kernel.rs). `Bits` is bitwise, `Int` is signed and wraps, `Cost` is unsigned and saturates. A named crossing separates them. `BitMatrix` is an 8×8 matrix in two words, and each of its products names its rule.
-- [Binding](src/bindings.rs) admits finite, in-range numbers. Open arguments stay distinguishable from zero until supplied. [Dyadic arithmetic](src/dyadic.rs) supplies the exact domain for folding.
+- [Binding](src/bindings.rs) admits only the values an argument's parameter takes (`Admits`). Open arguments stay distinguishable from zero until supplied. [Dyadic arithmetic](src/dyadic.rs) supplies the exact domain for folding.
 
 - [Operation summaries](src/operations.rs) retain arithmetic per dependency and binder. A caller may reprice a projection, but still has to resolve aliases at the substituted arguments. [Site pricing](../pixelflow-search/src/runtime/tiles/work.rs) uses the same fold expansion.
 

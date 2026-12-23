@@ -1,15 +1,16 @@
-//! The items form and the closure form: a block of number types,
+//! The items form and the closure form: a block of number types, enums,
 //! records, consts and `fn`s, or `|params| expr`, each item converted to the vocabulary's or
 //! refused at the token that spells nothing.
 
+use super::MAX_NESTING;
 use super::block::{convert_block, plain_name};
 use super::expr::{Nesting, convert_expr};
 use super::with::{is_sentinel, preprocess, refuse_item_with, sentinel_span};
 use crate::ast::{
-    ClosureEntry, ConstItem, Expr, FnItem, FunctionType, KernelDef, NumberItem, PLAN, Param,
-    RecordField, RecordItem, is_f32,
+    ClosureEntry, ConstItem, EnumItem, Expr, FnItem, FunctionType, KernelDef, NumberItem, PLAN,
+    Param, RecordField, RecordItem, Variant, is_f32, same_name,
 };
-use proc_macro2::TokenStream;
+use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use syn::parse::{Parse, ParseStream};
 use syn::{Pat, Token, Type};
 
@@ -72,7 +73,7 @@ fn parse_closure(input: ParseStream) -> syn::Result<KernelDef> {
     Ok(KernelDef::Closure(ClosureEntry { params, body }))
 }
 
-/// The items form: number types, records, `const`s and `fn`s, until the end.
+/// The items form: number types, enums, records, `const`s and `fn`s, until the end.
 fn parse_items(input: ParseStream) -> syn::Result<KernelDef> {
     if let Some(attr) = input.call(syn::Attribute::parse_inner)?.first() {
         return Err(syn::Error::new_spanned(
@@ -80,14 +81,16 @@ fn parse_items(input: ParseStream) -> syn::Result<KernelDef> {
             "an inner attribute has no meaning in a `kernel!` block",
         ));
     }
-    let (mut numbers, mut records) = (Vec::new(), Vec::new());
+    let (mut numbers, mut enums, mut records) = (Vec::new(), Vec::new(), Vec::new());
     let (mut consts, mut fns) = (Vec::new(), Vec::new());
     while !input.is_empty() {
         if is_a_tuple_struct(&input.fork()) {
             numbers.push(parse_number(input)?);
             continue;
         }
+        refuse_a_variants_visibility(&input.fork())?;
         match input.parse::<syn::Item>()? {
+            syn::Item::Enum(item) => enums.push(convert_enum(item)?),
             syn::Item::Struct(item) => records.push(convert_record(item)?),
             syn::Item::Const(item) => consts.push(convert_const(item)?),
             syn::Item::Fn(item) => fns.push(convert_fn(item)?),
@@ -99,10 +102,50 @@ fn parse_items(input: ParseStream) -> syn::Result<KernelDef> {
     }
     Ok(KernelDef::Items {
         numbers,
+        enums,
         records,
         consts,
         fns,
     })
+}
+
+/// Refuse `enum E { pub A }`, as rustc does (E0449): `syn` reads a variant's
+/// visibility and drops it, so it is looked for in the tokens. Any other item
+/// is left to `syn`.
+fn refuse_a_variants_visibility(ahead: ParseStream) -> syn::Result<()> {
+    ahead.call(syn::Attribute::parse_outer)?;
+    ahead.parse::<syn::Visibility>()?;
+    if !ahead.peek(Token![enum]) {
+        return Ok(());
+    }
+    let mut pending = Vec::new();
+    for tree in ahead.parse::<TokenStream>()? {
+        match tree {
+            TokenTree::Group(group) if group.delimiter() == Delimiter::Brace => {
+                pending.push(group.stream());
+                break;
+            }
+            _ => {}
+        }
+    }
+    while let Some(variants) = pending.pop() {
+        for tree in variants {
+            match tree {
+                TokenTree::Ident(word) if word == "pub" => {
+                    return Err(syn::Error::new(
+                        word.span(),
+                        "a visibility on a variant: a variant is as visible as its `enum`",
+                    ));
+                }
+                // What a `macro_rules` fragment arrives in.
+                TokenTree::Group(group) if group.delimiter() == Delimiter::None => {
+                    pending.push(group.stream());
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Whether the next item is `struct N(…)`, which `syn` cannot read whole: `in`
@@ -197,10 +240,9 @@ fn parse_number_range(content: ParseStream) -> syn::Result<[Expr; 2]> {
     ))
 }
 
-/// An item that is not a record, a `const` or a `fn`, named by its kind.
+/// An item the language does not have, named by its kind.
 fn refuse_item(item: &syn::Item) -> syn::Error {
     let kind = match item {
-        syn::Item::Enum(_) => "enum",
         syn::Item::Static(_) => "static",
         syn::Item::Type(_) => "type",
         syn::Item::Use(_) => "use",
@@ -216,17 +258,88 @@ fn refuse_item(item: &syn::Item) -> syn::Error {
             "a `{kind}` in a `kernel!` block\n\
              \n\
              note: a `kernel!` block holds records (`struct`s of `f32` fields), number types (`struct \
-             Pulse(f32 in 1.0..=2.0);`), `const` items and `fn` items: a `pub fn` is an entry, a private `fn` is a helper"
+             Pulse(f32 in 1.0..=2.0);`), `enum`s of plain names, `const` items and `fn` items: a `pub fn` is an entry, a private `fn` is a helper"
         ),
     )
 }
 
+/// `enum Element { Fire, Frost, Storm }`: names, and nothing in them.
+fn convert_enum(item: syn::ItemEnum) -> syn::Result<EnumItem> {
+    let name = item.ident;
+    let what = "an `enum`";
+    refuse_layout_attributes(&item.attrs, what)?;
+    if let Some(param) = item.generics.params.first() {
+        return Err(syn::Error::new_spanned(
+            param,
+            format!("a generic `enum`: an `enum` is its names, and nothing else (§1.3 of {PLAN})"),
+        ));
+    }
+    refuse_where_clause(&item.generics, what)?;
+    if item.variants.is_empty() {
+        return Err(syn::Error::new_spanned(
+            &name,
+            format!("`{name}` has no variants, so no value is one"),
+        ));
+    }
+    // A `match` is a chain with a link for each.
+    if item.variants.len() > MAX_NESTING {
+        return Err(syn::Error::new_spanned(
+            &name,
+            format!(
+                "`{name}` has {} variants, past the {MAX_NESTING} an `enum` may have",
+                item.variants.len()
+            ),
+        ));
+    }
+    let mut variants: Vec<Variant> = Vec::with_capacity(item.variants.len());
+    for variant in item.variants {
+        refuse_layout_attributes(&variant.attrs, what)?;
+        if !matches!(variant.fields, syn::Fields::Unit) {
+            return Err(syn::Error::new_spanned(
+                &variant.fields,
+                format!(
+                    "the variant `{name}::{}` holds a value\n\
+                     \n\
+                     note: a variant is a name and nothing in it (§1.3 of {PLAN})\n\
+                     help: take the value as a parameter of its own, or a record's field",
+                    variant.ident
+                ),
+            ));
+        }
+        if let Some((_, value)) = variant.discriminant {
+            return Err(syn::Error::new_spanned(
+                value,
+                "a number for a variant\n\
+                 \n\
+                 note: a variant is not a number, and nothing in a body reads it as one\n\
+                 help: give each variant its number with a `match`",
+            ));
+        }
+        if variants.iter().any(|v| same_name(&v.name, &variant.ident)) {
+            return Err(syn::Error::new_spanned(
+                &variant.ident,
+                format!("the variant `{name}::{}` is declared twice", variant.ident),
+            ));
+        }
+        variants.push(Variant {
+            attrs: variant.attrs,
+            name: variant.ident,
+        });
+    }
+    Ok(EnumItem {
+        attrs: item.attrs,
+        vis: item.vis,
+        name,
+        variants,
+    })
+}
+
 /// `struct R { a: f32, b: f32 }`. A record's shape — named fields, no
-/// generics — is checked here; that each field is an `f32` is `sema`'s
+/// generics — is checked here; what type each field has is `sema`'s
 /// question, since a field typed as another record needs the block's
 /// records to say so.
 fn convert_record(item: syn::ItemStruct) -> syn::Result<RecordItem> {
-    refuse_layout_attributes(&item.attrs)?;
+    refuse_layout_attributes(&item.attrs, "a record")?;
     if let Some(param) = item.generics.params.first() {
         return Err(syn::Error::new_spanned(
             param,
@@ -257,7 +370,7 @@ fn convert_record(item: syn::ItemStruct) -> syn::Result<RecordItem> {
     };
     let mut fields = Vec::with_capacity(named.named.len());
     for field in named.named {
-        refuse_layout_attributes(&field.attrs)?;
+        refuse_layout_attributes(&field.attrs, "a record")?;
         let name = field
             .ident
             .expect("a field of a struct with named fields has a name");
@@ -490,17 +603,21 @@ fn refuse_attributes(attrs: &[syn::Attribute]) -> syn::Result<()> {
 /// layout is the language's (`#[repr(C)]`, the fields in order), and `cfg`,
 /// since a record's fields are its entries' uniforms on every
 /// configuration.
-fn refuse_layout_attributes(attrs: &[syn::Attribute]) -> syn::Result<()> {
+///
+/// An `enum` and its variants keep theirs too, but for those two: `repr` would
+/// give the variants numbers, and every variant is there on every
+/// configuration, or a `match` would not cover them.
+fn refuse_layout_attributes(attrs: &[syn::Attribute], what: &str) -> syn::Result<()> {
     let layout = |attr: &&syn::Attribute| ["repr", "cfg"].iter().any(|n| attr.path().is_ident(n));
     match attrs.iter().find(layout) {
         Some(attr) => Err(syn::Error::new_spanned(
             attr,
             format!(
-                "a `repr` or a `cfg` on a record\n\
+                "a `repr` or a `cfg` on {what}\n\
                  \n\
                  note: a record is `#[repr(C)]`, its fields in order, and its fields are its \
-                 entries' uniforms on every configuration (§1.3 of {PLAN}); any other \
-                 attribute is kept"
+                 entries' uniforms on every configuration; an `enum`'s variants have no numbers \
+                 and are all there on each (§1.3 of {PLAN}); any other attribute is kept"
             ),
         )),
         None => Ok(()),

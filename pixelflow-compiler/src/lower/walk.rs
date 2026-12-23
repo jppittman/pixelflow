@@ -4,15 +4,14 @@
 use super::{FoldBound, Site};
 use crate::ast::{
     BinaryOp, BlockExpr, Callable, CastExpr, Expr, FieldExpr, FnItem, FoldExpr, LibraryMethod,
-    Method, MethodCallExpr, Name, ProjectExpr, Projection, RecordExpr, RecordId, Reduction, Role,
-    Scopes, Stmt, UnaryOp, WithCoords, WithExpr, same_name,
+    MatchExpr, Method, MethodCallExpr, Name, Pattern, ProjectExpr, Projection, RecordExpr,
+    RecordId, Reduction, Role, Scopes, Stmt, UnaryOp, VariantExpr, WithCoords, WithExpr, same_name,
 };
 use crate::sema::{
     AnalyzedKernel, ConstValue, Count, Parameter, RangeScope, Scalar, folds_nested_too_deep,
     range_bounds,
 };
-use pixelflow_ir::arena::Axis;
-use pixelflow_ir::arena::KERNEL_BINDER_CAPACITY;
+use pixelflow_ir::arena::{Admits, Axis, KERNEL_BINDER_CAPACITY};
 use pixelflow_ir::{Monoid, OpKind};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -124,8 +123,8 @@ pub(crate) fn lower_entry<S: Site>(
     analyzed: &AnalyzedKernel,
     site: &mut S,
 ) -> syn::Result<Value<S::Term>> {
-    lower_with(entry, analyzed, site, |site, name, range| {
-        site.uniform(Scalar::Param(name.clone(), range))
+    lower_with(entry, analyzed, site, |site, name, admits| {
+        site.uniform(Scalar::Param(name.clone(), admits))
     })
 }
 
@@ -134,7 +133,7 @@ pub(crate) fn lower_with<S: Site>(
     entry: Callable<'_>,
     analyzed: &AnalyzedKernel,
     site: &mut S,
-    scalar: impl Fn(&mut S, &Ident, Option<[f32; 2]>) -> S::Term,
+    scalar: impl Fn(&mut S, &Ident, Admits) -> S::Term,
 ) -> syn::Result<Value<S::Term>> {
     let functions = analyzed
         .def
@@ -145,9 +144,10 @@ pub(crate) fn lower_with<S: Site>(
     let mut locals = Scopes::default();
     for parameter in analyzed.parameters(entry.params) {
         let (name, binding) = match parameter {
-            Parameter::Scalar(name, range) => {
-                (name, Binding::Value(Value::Term(scalar(site, name, range))))
-            }
+            Parameter::Scalar(name, admits) => (
+                name,
+                Binding::Value(Value::Term(scalar(site, name, admits))),
+            ),
             Parameter::Count(name) => (
                 name,
                 Binding::Count(site.uniform(Scalar::Count(name.clone()))),
@@ -156,8 +156,8 @@ pub(crate) fn lower_with<S: Site>(
                 let uniforms = fields
                     .iter()
                     .map(|field| {
-                        let range = analyzed.range(&field.ty);
-                        site.uniform(Scalar::Field(name.clone(), field.name.clone(), range))
+                        let admits = analyzed.admits(&field.ty);
+                        site.uniform(Scalar::Field(name.clone(), field.name.clone(), admits))
                     })
                     .collect();
                 (name, Binding::Value(Value::Record(id, uniforms)))
@@ -325,6 +325,13 @@ impl<S: Site> Lowering<'_, S> {
                 Ok(self.select(cond, then, otherwise))
             }
 
+            Expr::Variant(variant) => {
+                let index = self.variant_index(variant);
+                Ok(Value::Term(self.site.constant(index)))
+            }
+
+            Expr::Match(choice) => self.lower_match(choice),
+
             Expr::Fold(fold) => self.lower_fold(fold).map(Value::Term),
 
             Expr::Cast(cast) => self.lower_cast(cast).map(Value::Term),
@@ -346,6 +353,45 @@ impl<S: Site> Lowering<'_, S> {
 
             Expr::With(with_expr) => self.lower_with_expr(with_expr),
         }
+    }
+
+    /// What a variant's lane holds: its place in its enum's declaration.
+    fn variant_index(&self, path: &VariantExpr) -> f32 {
+        let def = &self.program.analyzed.def;
+        let id = def.enum_id(&path.of).expect("sema resolves every variant");
+        let index = def.enumeration(id).variant_index(&path.variant);
+        let index = index.expect("sema resolves every variant");
+        // Exact: the parser bounds how many an enum has.
+        index as f32
+    }
+
+    /// A `match` is a chain of choices, one for each arm but the last: `sema`
+    /// checked that the arms cover the enum, so the last is what is left.
+    fn lower_match(&mut self, choice: &MatchExpr) -> syn::Result<Value<S::Term>> {
+        let which = self.lower(&choice.scrutinee)?;
+        let mut arms = Vec::with_capacity(choice.arms.len());
+        for arm in &choice.arms {
+            arms.push((&arm.pattern, self.value(&arm.body)?));
+        }
+        let (_, mut chosen) = arms.pop().expect("sema refuses a `match` with no arms");
+        for (pattern, value) in arms.into_iter().rev() {
+            let Pattern::Variants(named) = pattern else {
+                unreachable!("sema refuses an arm after `_`");
+            };
+            let mut mask = None;
+            for path in named {
+                let index = self.variant_index(path);
+                let index = self.site.constant(index);
+                let is_it = self.site.binary(OpKind::Eq, [which.clone(), index]);
+                mask = Some(match mask {
+                    None => is_it,
+                    Some(others) => self.site.binary(OpKind::BitOr, [others, is_it]),
+                });
+            }
+            let mask = mask.expect("a pattern names a variant");
+            chosen = self.select(mask, value, chosen);
+        }
+        Ok(chosen)
     }
 
     /// `k(x, y)`: the kernel `k` applied at the coordinates, which are

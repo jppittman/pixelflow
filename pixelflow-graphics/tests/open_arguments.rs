@@ -8,7 +8,7 @@ use pixelflow_ir::arena::Parameter;
 static POSE: Parameter = Parameter {
     of: "hero",
     name: "pose",
-    range: None,
+    admits: pixelflow_ir::arena::Admits::Finite,
 };
 
 fn lit_by(level: &Kernel) -> Rgba {
@@ -79,10 +79,7 @@ fn refuses_nan_and_draws_on(lattice: impl SceneLattice, draw: impl FnOnce(Scene)
     }))
     .expect_err("NaN is no level");
     let message = refused.downcast_ref::<String>().expect("a formatted panic");
-    assert!(
-        message.contains("an argument is a finite number"),
-        "{message}"
-    );
+    assert!(message.contains("which is a finite number"), "{message}");
     draw(scene.bind([1.0]));
 }
 

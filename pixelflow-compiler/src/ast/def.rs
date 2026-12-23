@@ -25,6 +25,8 @@ pub(crate) enum KernelDef {
         /// The block's number types, in declaration order: [`NumberId`]
         /// indexes this.
         numbers: Vec<NumberItem>,
+        /// The block's enums, in declaration order: [`EnumId`] indexes this.
+        enums: Vec<EnumItem>,
         /// The block's records, in declaration order: [`RecordId`] indexes
         /// this.
         records: Vec<RecordItem>,
@@ -61,6 +63,32 @@ impl KernelDef {
     /// The number type `id` names.
     pub(crate) fn number(&self, id: NumberId) -> &NumberItem {
         &self.numbers()[id.0]
+    }
+
+    /// The block's enums, in declaration order.
+    pub(crate) fn enums(&self) -> &[EnumItem] {
+        match self {
+            KernelDef::Closure(_) => &[],
+            KernelDef::Items { enums, .. } => enums,
+        }
+    }
+
+    /// The enum a declared type names, if it names one of the block's.
+    pub(crate) fn enum_named(&self, ty: &Type) -> Option<EnumId> {
+        self.enum_id(bare_name(ty)?)
+    }
+
+    /// Resolve a name in a type or a variant's path.
+    pub(crate) fn enum_id(&self, name: &Ident) -> Option<EnumId> {
+        self.enums()
+            .iter()
+            .position(|item| same_name(&item.name, name))
+            .map(EnumId)
+    }
+
+    /// The enum `id` names.
+    pub(crate) fn enumeration(&self, id: EnumId) -> &EnumItem {
+        &self.enums()[id.0]
     }
 
     /// The block's records, in declaration order.
@@ -182,13 +210,49 @@ pub(crate) struct NumberItem {
     pub(crate) range: Option<[Expr; 2]>,
 }
 
+/// Which of the block's enums a type is: an index into [`KernelDef::enums`],
+/// in declaration order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct EnumId(usize);
+
+/// `enum Element { Fire, Frost, Storm }`: a choice of names
+/// (docs/language/2026-09-25-the-language-is-kernel.md §1.3).
+///
+/// Emitted as the host `enum` it is. In a body it is the variant's place in
+/// the declaration, an `f32` lane that nothing but a `match` reads.
+#[derive(Debug, Clone)]
+pub(crate) struct EnumItem {
+    /// Its attributes (any but `repr` and `cfg`), re-emitted on the host enum.
+    pub(crate) attrs: Vec<syn::Attribute>,
+    pub(crate) vis: syn::Visibility,
+    pub(crate) name: Ident,
+    /// At least one.
+    pub(crate) variants: Vec<Variant>,
+}
+
+/// One name of an enum's.
+#[derive(Debug, Clone)]
+pub(crate) struct Variant {
+    /// Its attributes (any but `repr` and `cfg`), re-emitted on the host
+    /// variant.
+    pub(crate) attrs: Vec<syn::Attribute>,
+    pub(crate) name: Ident,
+}
+
+impl EnumItem {
+    /// A variant's place in the declaration: what its lane holds.
+    pub(crate) fn variant_index(&self, name: &Ident) -> Option<usize> {
+        self.variants.iter().position(|v| same_name(&v.name, name))
+    }
+}
+
 /// Which of the block's records a type is: an index into
 /// [`KernelDef::records`], in declaration order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct RecordId(usize);
 
-/// `struct R { a: f32, b: f32 }`: a record of named fields, each an `f32` or
-/// a number type
+/// `struct R { a: f32, b: f32 }`: a record of named fields, each an `f32`, a
+/// number type or an enum
 /// (docs/language/2026-09-25-the-language-is-kernel.md §1.3).
 ///
 /// Emitted as a host `#[repr(C)]` struct of the same name, fields and
@@ -215,7 +279,7 @@ impl RecordItem {
 }
 
 /// One named field of a record. `sema` requires its type to be `f32` or one of
-/// the block's number types.
+/// the block's number types or enums.
 #[derive(Debug, Clone)]
 pub(crate) struct RecordField {
     /// Its attributes (any but `repr` and `cfg`), re-emitted on the host
@@ -310,7 +374,10 @@ impl FnItem {
     /// A named, library-defined field in an item signature. The library
     /// supplies literal interpretation and whole-value selection.
     pub(crate) fn field_result(&self, def: &KernelDef) -> Option<&Ident> {
-        if def.record_named(&self.ret).is_some() || def.number_named(&self.ret).is_some() {
+        let of_the_block = def.record_named(&self.ret).is_some()
+            || def.number_named(&self.ret).is_some()
+            || def.enum_named(&self.ret).is_some();
+        if of_the_block {
             return None;
         }
         super::bare_name(&self.ret).filter(|name| name.to_string().starts_with(char::is_uppercase))

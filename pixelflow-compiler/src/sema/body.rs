@@ -1,10 +1,10 @@
 //! Check bindings, expression types and kernel moves along each path through a body.
 
 use crate::ast::{
-    Arity, BinaryExpr, BinaryOp, BlockExpr, CallExpr, Callable, CastExpr, ClampExpr, Expr,
-    FieldExpr, FoldExpr, FunctionType, IfExpr, LetStmt, Method, MethodCallExpr, Name, NumberId,
-    PLAN, Param, ProjectExpr, Projection, RecordExpr, Role, Scopes, Stmt, UnaryOp, WithCoords,
-    WithExpr, arity_mismatch,
+    Arity, BinaryExpr, BinaryOp, BlockExpr, CallExpr, Callable, CastExpr, ClampExpr, EnumId, Expr,
+    FieldExpr, FoldExpr, FunctionType, IfExpr, LetStmt, MatchExpr, Method, MethodCallExpr, Name,
+    NumberId, PLAN, Param, Pattern, ProjectExpr, Projection, RecordExpr, Role, Scopes, Stmt,
+    UnaryOp, VariantExpr, WithCoords, WithExpr, arity_mismatch, refuse_a_foreign_path,
 };
 use pixelflow_ir::OpKind;
 use pixelflow_ir::arena::KERNEL_BINDER_CAPACITY;
@@ -301,6 +301,10 @@ impl<'a> FnAnalyzer<'a> {
 
             Expr::If(choice) => self.type_of_if(choice, None),
 
+            Expr::Variant(variant) => self.resolve_variant(variant).map(|(id, _)| Ty::Enum(id)),
+
+            Expr::Match(choice) => self.type_of_match(choice, None),
+
             Expr::Fold(fold) => self.type_of_fold(fold),
 
             Expr::Cast(cast) => self.type_of_cast(cast),
@@ -360,12 +364,177 @@ impl<'a> FnAnalyzer<'a> {
         Ok(Ty::Record(id))
     }
 
-    /// What a record's field is: an `f32`, or one of the block's number types.
+    /// What a record's field is: an `f32`, or one of the block's number types
+    /// or enums.
     fn field_type(&self, field: &crate::ast::RecordField) -> Ty {
         self.items
-            .def
-            .number_named(&field.ty)
-            .map_or(Ty::F32, Ty::Number)
+            .declared(&field.ty)
+            .expect("`check_fields` admits only types of the block and `f32`")
+    }
+
+    /// `Element::Fire`: which enum it is of, and its place there.
+    fn resolve_variant(&self, path: &VariantExpr) -> syn::Result<(EnumId, usize)> {
+        let VariantExpr { of, variant } = path;
+        let Some(id) = self.items.def.enum_id(of) else {
+            return Err(refuse_a_foreign_path(quote::quote!(#of::#variant)));
+        };
+        let item = self.items.def.enumeration(id);
+        if let Some(index) = item.variant_index(variant) {
+            return Ok((id, index));
+        }
+        let variants: Vec<String> = item
+            .variants
+            .iter()
+            .map(|v| format!("`{}`", v.name))
+            .collect();
+        Err(syn::Error::new(
+            variant.span(),
+            format!(
+                "no variant `{variant}` in the enum `{of}`\n\
+                 \n\
+                 note: its variants are {}",
+                variants.join(", ")
+            ),
+        ))
+    }
+
+    /// `match e { … }`: `e` is an enum, each variant has one arm, and the arms
+    /// agree.
+    ///
+    /// Each arm is a path of its own, as an `if`'s two are
+    /// ([`Self::type_of_if`]): after the `match`, a kernel any arm moved is
+    /// moved.
+    fn type_of_match(
+        &mut self,
+        choice: &MatchExpr,
+        expected: Option<Wanted<'_>>,
+    ) -> syn::Result<Ty> {
+        let id = match self.type_of(&choice.scrutinee)? {
+            Ty::Enum(id) => id,
+            Ty::Kernel => {
+                return Err(Self::kernel_is_not_a_value(
+                    choice.scrutinee.span(),
+                    "a `match` chooses by an `enum`",
+                ));
+            }
+            other => {
+                return Err(syn::Error::new(
+                    choice.scrutinee.span(),
+                    format!(
+                        "a `match` on a `{}`\n\
+                         \n\
+                         note: a `match` chooses by an `enum` declared in this `kernel!` block\n\
+                         help: choose by a number or a `bool` with `if`",
+                        self.items.name_of(other)
+                    ),
+                ));
+            }
+        };
+        self.cover(choice, id)?;
+        let before_the_arms = self.moved.clone();
+        let mut after = HashMap::new();
+        let mut agreed = expected;
+        for arm in &choice.arms {
+            self.moved = before_the_arms.clone();
+            let ty = match agreed {
+                Some((want, what)) => self.expect(&arm.body, want, what)?,
+                None => self.type_of(&arm.body)?,
+            };
+            if ty == Ty::Kernel {
+                return Err(Self::kernel_is_not_a_value(
+                    arm.body.span(),
+                    "an arm of a `match`",
+                ));
+            }
+            agreed.get_or_insert((ty, "every arm of a `match` has the same type"));
+            for (name, span) in std::mem::take(&mut self.moved) {
+                after.entry(name).or_insert(span);
+            }
+        }
+        self.moved = after;
+        let (ty, _) = agreed.expect("a `match` that covers an enum has an arm");
+        Ok(ty)
+    }
+
+    /// Refuse a `match` on the enum `id` unless each variant has one arm: one
+    /// with none has no value, and an arm that is never chosen is a mistake.
+    fn cover(&self, choice: &MatchExpr, id: EnumId) -> syn::Result<()> {
+        let item = self.items.def.enumeration(id);
+        let mut covered = vec![false; item.variants.len()];
+        let mut rest = false;
+        for arm in &choice.arms {
+            let named = match &arm.pattern {
+                Pattern::Variants(named) => named,
+                Pattern::Rest(span) if rest => {
+                    return Err(syn::Error::new(
+                        *span,
+                        "a second `_`: the first covers every variant left, so this one is never \
+                         chosen",
+                    ));
+                }
+                Pattern::Rest(span) => {
+                    if covered.iter().all(|&covered| covered) {
+                        return Err(syn::Error::new(
+                            *span,
+                            format!(
+                                "`_` covers nothing: every variant of `{}` has an arm\n\
+                                 \n\
+                                 help: remove it, and a variant added later is refused until \
+                                 it has an arm",
+                                item.name
+                            ),
+                        ));
+                    }
+                    rest = true;
+                    covered.fill(true);
+                    continue;
+                }
+            };
+            for path in named {
+                let (of, index) = self.resolve_variant(path)?;
+                let VariantExpr {
+                    of: written,
+                    variant,
+                } = path;
+                if of != id {
+                    return Err(syn::Error::new(
+                        written.span(),
+                        format!(
+                            "mismatched types: `{written}::{variant}` in a `match` on a `{}`",
+                            item.name
+                        ),
+                    ));
+                }
+                if std::mem::replace(&mut covered[index], true) {
+                    return Err(syn::Error::new(
+                        variant.span(),
+                        format!(
+                            "`{written}::{variant}` already has an arm, so this one is never chosen"
+                        ),
+                    ));
+                }
+            }
+        }
+        let missing: Vec<String> = item
+            .variants
+            .iter()
+            .zip(covered)
+            .filter(|(_, covered)| !covered)
+            .map(|(variant, _)| format!("`{}::{}`", item.name, variant.name))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        Err(syn::Error::new(
+            choice.span,
+            format!(
+                "a `match` with no arm for {}\n\
+                 \n\
+                 note: every variant has one, so that each choice has a value\n\
+                 help: add an arm for each, or `_` for every one left",
+                missing.join(", ")
+            ),
+        ))
     }
 
     /// `Pulse::clamp(e)`: an `f32` held to `Pulse`'s range, which makes it one.
@@ -614,6 +783,7 @@ impl<'a> FnAnalyzer<'a> {
             }
             Ty::Field(_) => "a field cannot be converted to a scalar",
             Ty::Number(_) => "it is read as an `f32` already",
+            Ty::Enum(_) => "an `enum` is not a number; a `match` gives each variant its own",
             Ty::Record(_) => "a record is its fields; each is an `f32` already, `p.x0`",
             Ty::Kernel => {
                 return Err(Self::kernel_is_not_a_value(
@@ -794,7 +964,13 @@ impl<'a> FnAnalyzer<'a> {
         };
         let field = self.type_of(&call.receiver)?;
         match field {
-            Ty::F32 | Ty::U32 | Ty::Bool | Ty::Number(_) | Ty::Record(_) | Ty::Field(_) => {}
+            Ty::F32
+            | Ty::U32
+            | Ty::Bool
+            | Ty::Number(_)
+            | Ty::Enum(_)
+            | Ty::Record(_)
+            | Ty::Field(_) => {}
             Ty::Usize => unreachable!("a count is refused when named in a value position"),
             Ty::Kernel => {
                 return Err(syn::Error::new(
@@ -1110,6 +1286,20 @@ impl<'a> FnAnalyzer<'a> {
                                 ),
                             ));
                         }
+                        for field in &record.fields {
+                            if let ty @ Ty::Enum(_) = self.field_type(field) {
+                                return Err(syn::Error::new(
+                                    expr.span(),
+                                    format!(
+                                        "`with` binds a coordinate to each field, and `{}.{}` is \
+                                         a `{}`",
+                                        record.name,
+                                        field.name,
+                                        self.items.name_of(ty)
+                                    ),
+                                ));
+                            }
+                        }
                     }
                     Ty::Kernel => {
                         return Err(Self::kernel_is_not_a_value(
@@ -1159,6 +1349,7 @@ impl<'a> FnAnalyzer<'a> {
                     }
                     Ty::Record(_)
                     | Ty::Number(_)
+                    | Ty::Enum(_)
                     | Ty::Field(_)
                     | Ty::F32
                     | Ty::U32
@@ -1239,7 +1430,9 @@ impl<'a> FnAnalyzer<'a> {
             }
             Some(annotation) => {
                 let want = match self.items.declared(annotation) {
-                    Some(named @ (Ty::Record(_) | Ty::Number(_) | Ty::Field(_))) => named,
+                    Some(named @ (Ty::Record(_) | Ty::Number(_) | Ty::Enum(_) | Ty::Field(_))) => {
+                        named
+                    }
                     _ => Ty::of_a_value(annotation, "a `let` in a kernel body is")?,
                 };
                 self.expect(
@@ -1287,6 +1480,7 @@ impl<'a> FnAnalyzer<'a> {
                 Expr::Block(block) => return self.type_of_block(block, Some((want, what))),
                 Expr::With(with_expr) => return self.type_of_with(with_expr, Some((want, what))),
                 Expr::If(choice) => return self.type_of_if(choice, Some((want, what))),
+                Expr::Match(choice) => return self.type_of_match(choice, Some((want, what))),
                 Expr::MethodCall(call) if call.method == Method::Op(OpKind::If) => {
                     self.expect(&call.receiver, Ty::Bool, "selection requires a mask")?;
                     for arg in &call.args {
@@ -1308,6 +1502,13 @@ impl<'a> FnAnalyzer<'a> {
         }
         let want_name = self.items.name_of(want);
         let help = match want {
+            _ if matches!(found, Ty::Enum(_)) => {
+                "\nhelp: a `match` gives each variant its value".to_string()
+            }
+            Ty::Enum(id) => {
+                let first = &self.items.def.enumeration(id).variants[0].name;
+                format!("\nhelp: name one of its variants, as in `{want_name}::{first}`")
+            }
             Ty::Number(_) if found != Ty::F32 && !matches!(found, Ty::Number(_)) => String::new(),
             Ty::Number(id)
                 if self
