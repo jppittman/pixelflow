@@ -29,8 +29,7 @@ kernel! {
 | Item | Visibility | Meaning | Host Emission |
 |---|---|---|---|
 | `struct P(f32 in lo..=hi);`, `struct H(f32);` | `pub` or private | Number type: a distinct `f32`, with or without a range (keeps doc comments only; no derives) | A struct that is always in range: `P::of`, `P::try_from`, `P::clamp`, `.get()` |
-| `enum E { A, B }` | `pub` or private | Enum: names that hold nothing (keeps attributes except `repr`/`cfg`) | `enum E`, deriving `Clone, Copy, Debug, PartialEq, Eq, Hash` |
-| `struct R { field: f32, ... }` | `pub` or private | Flat record of `f32`, number-type or enum fields (keeps attributes except `repr`/`cfg`) | `#[repr(C)] struct R` (+ uppercase field selectors `R::FIELD` if returned by a `pub fn`) |
+| `struct R { field: f32, ... }` | `pub` or private | Flat record of `f32` or number-type fields (keeps attributes except `repr`/`cfg`) | `#[repr(C)] struct R` (+ uppercase field selectors `R::FIELD` if returned by a `pub fn`) |
 | `const C: f32 = cexpr;` | `pub` or private | Compile-time constant (`+ - * /`, unary `-`, `usize_const as f32`) | `pub const C: f32` if `pub` |
 | `const N: usize = iexpr;` | `pub` or private | Compile-time count (`+ - * /`, checked integer ops) | `pub const N: usize` if `pub` |
 | `fn helper(...) -> T` | private | Helper function, inlined (β-reduced) at each call; **cannot read `X`/`Y`** | None (internal to block) |
@@ -69,8 +68,7 @@ let unit = disc(1.0);                                      // -> Kernel
 | `u32` | 32-bit lane word (exact 32-bit literals, shifts, bitwise ops) | Word entry (`pub fn Pack(...) -> u32`) helpers/bodies |
 | `usize` | Count: fold index, `usize` const, or entry count param (`pub fn f(n: usize)`) | Range bounds, `i as f32` cast only (no `usize` arithmetic on variables) |
 | Number type | Block-declared `struct P(f32 in lo..=hi);`. Reads as `f32`; made from one by `P::clamp(e)`, or `H(e)` when it has no range. Literals and `f32` consts are checked at expansion | Params, locals, records, returns |
-| Enum | Block-declared `enum E { A, B }`. Not a number: `E::A` names one, `match` takes it apart | Params, locals, records, helper returns |
-| `Record` | Block-declared `struct` of `f32`, number-type or enum fields | Entry/helper params, locals, returns (`RecordKernel<R>`), `.at`, `if`/`.select`, `.field` |
+| `Record` | Block-declared `struct` of `f32` or number-type fields | Entry/helper params, locals, returns (`RecordKernel<R>`), `.at`, `if`/`.select`, `.field` |
 | `impl Fn(f32, f32) -> f32` | Higher-order kernel parameter passed by host (`impl Into<Kernel>`) | Entry/helper params; applied as `k(u, v)` or forwarded to a helper |
 | `LibraryField` | Imported PascalCase Rust type (`Rgba`, `Surface`, etc.) | Entry/helper params, locals, returns; literals lift via `From<u32>`/`From<f32>`; requires `.select` and `.at` |
 
@@ -197,29 +195,6 @@ let kernel = body(Pulse::of(1.5), Height::of(0.0));
 - Use `Pulse::try_from(v)` for a value found at run time and `Pulse::clamp(v)`
   only where the nearest is what you want.
 - Both ends are written and inside. A type belongs to its `kernel!` block.
-
-### Enums and `match` (`enum E { A, B }`)
-```rust
-kernel! {
-    pub enum Element { Fire, Frost, Storm }
-
-    fn glow(e: Element) -> f32 {
-        match e {
-            Element::Fire => 1.0,
-            Element::Frost | Element::Storm => 0.6,
-        }
-    }
-    pub fn lit(element: Element) -> f32 { glow(element) * X }
-}
-let kernel = lit(Element::Frost);
-```
-- Use one wherever a uniform would have been a number that means a case.
-- Every variant has exactly one arm. Prefer naming them all to `_`: a variant
-  added later is then refused at each `match` until it has an arm.
-- Patterns are `E::A`, `E::A | E::B` and `_`; there are no guards. Choose by a
-  number with `if`.
-- An entry cannot return one, and an entry returning `u32` or a library field
-  cannot take one.
 
 ### Flat Real Records (`struct`)
 ```rust

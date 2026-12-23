@@ -11,13 +11,26 @@
 //! extraction-head program whose shape was deleted on 2026-09-01 and whose
 //! denotation (a schedule-cost residual over the table) is kept.
 
+pub mod action_value;
 pub mod alloc_probe;
+pub mod bitsliced_extract;
+pub mod budget_value;
+pub mod circuit_eval;
 pub mod collapse_bench;
+pub mod egraph_search;
+pub mod factor_pgo;
+pub mod finite_compiler_passes;
+pub mod global_refinement;
+pub mod interaction_census;
 pub mod jit_bench;
 pub mod journal;
+pub mod pareto_family;
 pub mod poly;
 pub mod schema;
+pub mod self_hosted_engine;
 pub mod shader_bench;
+pub mod tropical_refinement;
+pub mod unified_optimizer;
 
 // Training infrastructure (requires std feature)
 #[cfg(feature = "training")]

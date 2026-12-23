@@ -274,6 +274,15 @@ pub struct Optimized {
 }
 
 impl Optimized {
+    /// Stable node ids of the selected expression, children before parents.
+    ///
+    /// Only classes reachable from this result are included. The settlement
+    /// in [`Self::choices`] can also contain classes outside this expression.
+    /// The ids belong to the graph used for extraction.
+    pub fn selected_nodes(&self) -> impl Iterator<Item = (EClassId, super::ENodeId)> + '_ {
+        self.selection.picks()
+    }
+
     /// Materialise the extracted DAG as an arena.
     ///
     /// `egraph` and `root` must be the ones [`Optimizer::run`] was given: the

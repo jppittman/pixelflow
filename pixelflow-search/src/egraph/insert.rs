@@ -16,6 +16,7 @@ use super::decision::{SearchModel, Site, expansion};
 use super::graph::EGraph;
 use super::node::{EClassId, ENode};
 use super::ops::Vocabulary;
+use super::provenance::ENodeId;
 use super::shift::{self, ShiftDirection};
 
 /// Why a term could not be inserted.
@@ -110,12 +111,54 @@ pub enum Declined {
 ///
 /// On a fold index that escaped its builder (a placeholder), and on a value
 /// bound that is a mask literal.
+/// Exact source-to-e-graph correspondence captured at the [`insert_with_witness`]
+/// boundary: the inserted root e-class plus the exact `(EClassId, ENodeId, ENode)`
+/// entry for every reachable node in bottom-up post-order.
+///
+/// Preserves exact operation, typed literal, uniform, buffer, kernel, ordered
+/// child, and DAG-sharing identities so downstream extractors can track the
+/// programmer's original factorization across unions without heuristic
+/// `(tag, arity)` recovery.
+#[derive(Clone, Debug)]
+pub struct InsertedWitness {
+    /// Root e-class returned by insertion.
+    pub root: EClassId,
+    /// Exact `(class_id, node_tag, inserted_canonical_enode)` per reachable node.
+    pub entries: Vec<(EClassId, ENodeId, ENode)>,
+}
+
 pub fn insert(
     term: Term<'_>,
     egraph: &mut EGraph,
     vocab: Vocabulary,
 ) -> Result<EClassId, Declined> {
-    insert_root(term, egraph, vocab, &mut term.node().dag().side_table(None))
+    insert_root(
+        term,
+        egraph,
+        vocab,
+        &mut term.node().dag().side_table(None),
+        None,
+    )
+}
+
+/// Insert `term` into `egraph` while recording the exact [`InsertedWitness`]
+/// correspondence `(EClassId, ENodeId, ENode)` for every reachable source node.
+///
+/// Shares [`insert`]'s exact traversal and refusal logic.
+pub fn insert_with_witness(
+    term: Term<'_>,
+    egraph: &mut EGraph,
+    vocab: Vocabulary,
+) -> Result<InsertedWitness, Declined> {
+    let mut entries = Vec::new();
+    let root = insert_root(
+        term,
+        egraph,
+        vocab,
+        &mut term.node().dag().side_table(None),
+        Some(&mut entries),
+    )?;
+    Ok(InsertedWitness { root, entries })
 }
 
 /// All exact alternatives and their caller share a DAG and its bindings.
@@ -128,12 +171,34 @@ pub(crate) fn with_expansions<'a>(
 ) -> Result<EClassId, Declined> {
     let mut memo = term.node().dag().side_table(None);
     for &(leaf, body) in choices {
-        let named = insert_root(term.at(leaf), graph, Vocabulary::Runtime, &mut memo)?;
-        let inline = insert_root(term.at(body), graph, Vocabulary::Runtime, &mut memo)?;
+        let named = insert_root(term.at(leaf), graph, Vocabulary::Runtime, &mut memo, None)?;
+        let inline = insert_root(term.at(body), graph, Vocabulary::Runtime, &mut memo, None)?;
         graph.union(named, inline);
     }
-    let root = insert_root(term, graph, Vocabulary::Runtime, &mut memo)?;
+    let root = insert_root(term, graph, Vocabulary::Runtime, &mut memo, None)?;
     Ok(graph.find(root))
+}
+
+fn add_node_maybe_record(
+    egraph: &mut EGraph,
+    node: ENode,
+    witness: &mut Option<&mut Vec<(EClassId, ENodeId, ENode)>>,
+) -> EClassId {
+    if let Some(entries) = witness.as_deref_mut() {
+        let canon_node = egraph.canonical_node(node);
+        let class = egraph.add(canon_node);
+        let canon_class = egraph.find(class);
+        let tag = egraph
+            .tags(canon_class)
+            .zip(egraph.nodes(canon_class))
+            .find(|(_, n)| **n == canon_node)
+            .map(|(t, _)| t)
+            .expect("inserted e-node must exist in its canonical class");
+        entries.push((canon_class, tag, canon_node));
+        canon_class
+    } else {
+        egraph.add(node)
+    }
 }
 
 fn insert_root(
@@ -141,6 +206,7 @@ fn insert_root(
     egraph: &mut EGraph,
     vocab: Vocabulary,
     memo: &mut SideTable<Option<EClassId>>,
+    mut witness: Option<&mut Vec<(EClassId, ENodeId, ENode)>>,
 ) -> Result<EClassId, Declined> {
     enum Task<'a> {
         /// Resolve children first, then build this node.
@@ -161,19 +227,25 @@ fn insert_root(
                     continue;
                 }
                 let class = match n.get() {
-                    ExprData::Var(i) => egraph.add(ENode::Var(*i)),
+                    ExprData::Var(i) => add_node_maybe_record(egraph, ENode::Var(*i), &mut witness),
                     ExprData::Placeholder(identity) => {
                         panic!("insert: fold index scope {identity} escaped without its binder")
                     }
-                    ExprData::Const(v) => egraph.add(ENode::Const(*v)),
+                    ExprData::Const(v) => {
+                        add_node_maybe_record(egraph, ENode::Const(*v), &mut witness)
+                    }
                     ExprData::Param(i) => match vocab {
-                        Vocabulary::Templates => egraph.add(ENode::Param(*i)),
+                        Vocabulary::Templates => {
+                            add_node_maybe_record(egraph, ENode::Param(*i), &mut witness)
+                        }
                         Vocabulary::Runtime => return Err(Declined::Param(*i)),
                     },
                     ExprData::Ref(referent) => {
                         let key = referent.key();
                         match (vocab, egraph.unit_variance(key)) {
-                            (Vocabulary::Runtime, Some(_)) => egraph.add(ENode::Ref { key }),
+                            (Vocabulary::Runtime, Some(_)) => {
+                                add_node_maybe_record(egraph, ENode::Ref { key }, &mut witness)
+                            }
                             _ => return Err(Declined::Ref(key)),
                         }
                     }
@@ -182,7 +254,7 @@ fn insert_root(
                         let decl = term.env().buffers.get(usize::from(b.0)).unwrap_or_else(|| {
                             panic!("insert: Buffer({}) is not declared by its term", b.0)
                         });
-                        egraph.add(ENode::Buffer(*decl))
+                        add_node_maybe_record(egraph, ENode::Buffer(*decl), &mut witness)
                     }
                     ExprData::Uniform(u) => {
                         let decl = usize::try_from(u.0)
@@ -191,7 +263,7 @@ fn insert_root(
                             .unwrap_or_else(|| {
                                 panic!("insert: Uniform({}) is not declared by its term", u.0)
                             });
-                        egraph.add(ENode::Uniform(*decl))
+                        add_node_maybe_record(egraph, ENode::Uniform(*decl), &mut witness)
                     }
                     ExprData::Op(kind) => {
                         let kind = *kind;
@@ -257,17 +329,21 @@ fn insert_root(
                             let (_, count) = shift::spelled(n)
                                 .expect("the count was checked when the shift was visited");
                             let operand = built.pop().expect("the operand was visited first");
-                            egraph.add(ENode::Shift {
-                                direction,
-                                count,
-                                operand,
-                            })
+                            add_node_maybe_record(
+                                egraph,
+                                ENode::Shift {
+                                    direction,
+                                    count,
+                                    operand,
+                                },
+                                &mut witness,
+                            )
                         }
                         None => {
                             let start = built.len() - n.child_count();
                             let node = ENode::apply(kind, &built[start..]);
                             built.truncate(start);
-                            egraph.add(node)
+                            add_node_maybe_record(egraph, node, &mut witness)
                         }
                     },
                     ExprData::Reduce(header) => {
@@ -281,7 +357,7 @@ fn insert_root(
                         let (lo, hi) = header.attach(built[start + 1..].iter().copied());
                         let node = ENode::reduce(header.fold(), lo, hi, built[start]);
                         built.truncate(start);
-                        egraph.add(node)
+                        add_node_maybe_record(egraph, node, &mut witness)
                     }
                     _ => unreachable!("Complete is scheduled only for compound shapes"),
                 };
