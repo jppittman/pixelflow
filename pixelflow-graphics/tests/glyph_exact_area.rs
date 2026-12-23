@@ -600,11 +600,20 @@ fn between_the_snaps_every_texel_is_its_area() {
     assert_between_the_snaps_every_texel_is_its_area(Renderer::Atlas);
 }
 
-/// [`between_the_snaps_every_texel_is_its_area`], for the texels each
-/// glyph's program draws.
+/// Everything the atlas's tiles are held to above and below, for the texels
+/// each glyph's program draws: the bound between the snaps, the ratchet, held
+/// to the same rows since a glyph's program draws the builder's pixels to the
+/// closed form's bound (`fonts/loop_blinn/program/tests.rs`), far inside
+/// [`PLATFORM_NOISE`], and where the ink is.
+///
+/// One test, not one per claim: they read one set of measurements, which
+/// costs a compile per piece count and size, and nextest runs each `#[test]`
+/// in a process of its own, where three tests measured it three times.
 #[test]
-fn between_the_snaps_every_texel_a_program_draws_is_its_area() {
+fn the_programs_draw_what_the_atlas_is_held_to() {
     assert_between_the_snaps_every_texel_is_its_area(Renderer::Programs);
+    assert_no_worse_than_the_baseline(Renderer::Programs);
+    assert_agree_on_where_the_ink_is(Renderer::Programs);
 }
 
 fn assert_between_the_snaps_every_texel_is_its_area(renderer: Renderer) {
@@ -745,14 +754,6 @@ fn todays_renderer_is_no_worse_than_its_baseline() {
     assert_no_worse_than_the_baseline(Renderer::Atlas);
 }
 
-/// The ratchet, for the font's programs: held to the same rows, since a
-/// glyph's program draws the builder's pixels to the closed form's bound
-/// (`fonts/loop_blinn/program/tests.rs`), far inside [`PLATFORM_NOISE`].
-#[test]
-fn the_programs_are_no_worse_than_the_baseline() {
-    assert_no_worse_than_the_baseline(Renderer::Programs);
-}
-
 fn assert_no_worse_than_the_baseline(renderer: Renderer) {
     let measured = measurements(renderer);
     let mut worse = Vec::new();
@@ -803,13 +804,6 @@ fn assert_no_worse_than_the_baseline(renderer: Renderer) {
 #[test]
 fn the_renderer_and_the_reference_agree_on_where_the_ink_is() {
     assert_agree_on_where_the_ink_is(Renderer::Atlas);
-}
-
-/// [`the_renderer_and_the_reference_agree_on_where_the_ink_is`], for the
-/// font's programs.
-#[test]
-fn the_programs_and_the_reference_agree_on_where_the_ink_is() {
-    assert_agree_on_where_the_ink_is(Renderer::Programs);
 }
 
 fn assert_agree_on_where_the_ink_is(renderer: Renderer) {

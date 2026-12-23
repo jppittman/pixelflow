@@ -88,6 +88,7 @@ A live document is one that still decides something. Its status is one of the te
 - [`process/DESIGN_DOC.md`](process/DESIGN_DOC.md). the design template and the status vocabulary
 - [`process/POSTSUBMIT.md`](process/POSTSUBMIT.md). what runs after merge and why
 - [`process/STYLE.md`](process/STYLE.md). coding and review conventions
+- [`process/TESTING.md`](process/TESTING.md). which tests run where, the budget each has, and what the slow ones are worth
 
 ## Evidence
 

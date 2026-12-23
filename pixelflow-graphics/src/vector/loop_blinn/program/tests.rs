@@ -103,95 +103,6 @@ fn a_piece_is_one_term_through_either_definition() {
     }
 }
 
-/// Every printable ASCII glyph, drawn by its piece count's program over its
-/// block, draws the builder's pixels at 7, 16 and 32 px, to twice the closed
-/// form's error bound, which every coverage is held to against the exact
-/// area (`tests/glyph_exact_area.rs`). The equivalence the builder's
-/// deletion (Phase D) stands on: the plan's B7, now through the path a frame
-/// will call.
-///
-/// Not to the bit. A piece is one term through either definition (above),
-/// but a fold over a table and a sum of instances over uniforms are two
-/// programs, and the optimizer is free to extract them differently — the
-/// sum's association, which products fuse, what a batch hoists. Measured,
-/// on the AVX-512 and AVX2 tiers alike: they differ in the low bits of some
-/// texels, by at most `6.9·10⁻⁷` at 7 px, `2.0·10⁻⁶` at 16 px and
-/// `1.4·10⁻⁶` at 32 px, where the bound here is `7.6·10⁻⁶`, `1.6·10⁻⁵` and
-/// `3.1·10⁻⁵` at its smallest; the run prints each size's spread.
-///
-/// One function, not one test per glyph: each `#[test]` is its own process
-/// under nextest, and a process compiles each program once, so one sweep
-/// compiles each piece count's program once per size, where a test per
-/// glyph would compile every glyph again.
-#[test]
-fn every_ascii_glyph_drawn_by_its_count_s_program_draws_the_builders_pixels() {
-    let font = Font::parse(FONT_DATA).expect("parse font");
-    for size in SIZES {
-        let side = size as usize;
-        let mut programs = FontPrograms::new([size, size]);
-        let mut spread = 0.0f64;
-        let mut empties: Vec<char> = Vec::new();
-        for ch in ASCII {
-            let outline = outline(&font, ch, size);
-            let rows = GlyphRows::of(&outline);
-
-            let built = super::super::glyph(&outline);
-            let centred = built.kernel().at(
-                Kernel::x().add(&super::super::constant(PIXEL_CENTER)),
-                Kernel::y().add(&super::super::constant(PIXEL_CENTER)),
-            );
-            let by_the_builder = built
-                .bake(&centred, Lattice::frame(side, side))
-                .into_buffer();
-            let by_the_program = programs.draw(&rows).into_buffer();
-
-            if rows.pieces() == 0 {
-                assert!(
-                    by_the_program.iter().all(|&v| v == 0.0),
-                    "{ch:?} at {size} px has no pieces, yet its program drew ink"
-                );
-                assert!(
-                    by_the_builder.iter().all(|&v| v == 0.0),
-                    "{ch:?} at {size} px has no pieces, yet the builder drew ink"
-                );
-                empties.push(ch);
-                continue;
-            }
-
-            let [x0, y0, x1, y1] = outline.bounds().expect("a glyph with pieces has a box");
-            let instances: Vec<Kernel> = pieces(&outline)
-                .into_iter()
-                .map(|piece| one_piece(record(piece_row(piece))))
-                .collect();
-            let declared: Vec<f32> = glyph(ink(&instances), Bounds { x0, y0, x1, y1 })
-                .uniforms()
-                .iter()
-                .map(|uniform| uniform.default.expect("a value"))
-                .collect();
-            assert_eq!(
-                declared, rows.block,
-                "{ch:?} at {size} px: composed over its rows, the program declares the box, then each piece's row, the order its block is written in"
-            );
-
-            assert!(
-                by_the_builder.iter().any(|&v| v > 0.0),
-                "{ch:?} at {size} px drew nothing to compare"
-            );
-            for (k, (&a, &b)) in by_the_builder.iter().zip(&by_the_program).enumerate() {
-                let (i, j) = (k % side, k / side);
-                let difference = (f64::from(a) - f64::from(b)).abs();
-                assert!(
-                    difference <= 2.0 * arithmetic_bound(side, [i, j]),
-                    "{ch:?} at {size} px, texel ({i}, {j}): {a} by the builder, {b} by its program"
-                );
-                spread = spread.max(difference);
-            }
-        }
-        eprintln!("at {size} px the builder and the programs differ by at most {spread:e}");
-        assert_eq!(empties, EMPTY, "the glyphs with no pieces at {size} px");
-    }
-}
-
 /// Every piece count printable ASCII has, at every size, has a program that
 /// optimizes — `None` would mean the runtime tier declined it, and the
 /// program compiled would be the one written — and to exact arithmetic: no
@@ -319,6 +230,100 @@ fn bands_match_an_unbroken_tile_across_clipped_and_reflected_curves() {
         });
         for (i, (&v, r)) in tiled.iter().zip(reference).enumerate() {
             assert!((v - r).abs() < 0.0001, "{ch} pixel {i}: {v} vs {r}");
+        }
+    }
+}
+
+mod postsubmit {
+    use super::*;
+
+    /// Every printable ASCII glyph, drawn by its piece count's program over its
+    /// block, draws the builder's pixels at 7, 16 and 32 px, to twice the closed
+    /// form's error bound, which every coverage is held to against the exact
+    /// area (`tests/glyph_exact_area.rs`). The equivalence the builder's
+    /// deletion (Phase D) stands on: the plan's B7, now through the path a frame
+    /// will call.
+    ///
+    /// Not to the bit. A piece is one term through either definition (above),
+    /// but a fold over a table and a sum of instances over uniforms are two
+    /// programs, and the optimizer is free to extract them differently — the
+    /// sum's association, which products fuse, what a batch hoists. Measured,
+    /// on the AVX-512 and AVX2 tiers alike: they differ in the low bits of some
+    /// texels, by at most `6.9·10⁻⁷` at 7 px, `2.0·10⁻⁶` at 16 px and
+    /// `1.4·10⁻⁶` at 32 px, where the bound here is `7.6·10⁻⁶`, `1.6·10⁻⁵` and
+    /// `3.1·10⁻⁵` at its smallest; the run prints each size's spread.
+    ///
+    /// One function, not one test per glyph: each `#[test]` is its own process
+    /// under nextest, and a process compiles each program once, so one sweep
+    /// compiles each piece count's program once per size, where a test per
+    /// glyph would compile every glyph again.
+    #[test]
+    #[ignore = "postsubmit: presubmit holds each to the exact area, in tests/glyph_exact_area.rs"]
+    fn every_ascii_glyph_drawn_by_its_count_s_program_draws_the_builders_pixels() {
+        let font = Font::parse(FONT_DATA).expect("parse font");
+        for size in SIZES {
+            let side = size as usize;
+            let mut programs = FontPrograms::new([size, size]);
+            let mut spread = 0.0f64;
+            let mut empties: Vec<char> = Vec::new();
+            for ch in ASCII {
+                let outline = outline(&font, ch, size);
+                let rows = GlyphRows::of(&outline);
+
+                let built = super::super::super::glyph(&outline);
+                let centred = built.kernel().at(
+                    Kernel::x().add(&super::super::super::constant(PIXEL_CENTER)),
+                    Kernel::y().add(&super::super::super::constant(PIXEL_CENTER)),
+                );
+                let by_the_builder = built
+                    .bake(&centred, Lattice::frame(side, side))
+                    .into_buffer();
+                let by_the_program = programs.draw(&rows).into_buffer();
+
+                if rows.pieces() == 0 {
+                    assert!(
+                        by_the_program.iter().all(|&v| v == 0.0),
+                        "{ch:?} at {size} px has no pieces, yet its program drew ink"
+                    );
+                    assert!(
+                        by_the_builder.iter().all(|&v| v == 0.0),
+                        "{ch:?} at {size} px has no pieces, yet the builder drew ink"
+                    );
+                    empties.push(ch);
+                    continue;
+                }
+
+                let [x0, y0, x1, y1] = outline.bounds().expect("a glyph with pieces has a box");
+                let instances: Vec<Kernel> = pieces(&outline)
+                    .into_iter()
+                    .map(|piece| one_piece(record(piece_row(piece))))
+                    .collect();
+                let declared: Vec<f32> = glyph(ink(&instances), Bounds { x0, y0, x1, y1 })
+                    .uniforms()
+                    .iter()
+                    .map(|uniform| uniform.default.expect("a value"))
+                    .collect();
+                assert_eq!(
+                    declared, rows.block,
+                    "{ch:?} at {size} px: composed over its rows, the program declares the box, then each piece's row, the order its block is written in"
+                );
+
+                assert!(
+                    by_the_builder.iter().any(|&v| v > 0.0),
+                    "{ch:?} at {size} px drew nothing to compare"
+                );
+                for (k, (&a, &b)) in by_the_builder.iter().zip(&by_the_program).enumerate() {
+                    let (i, j) = (k % side, k / side);
+                    let difference = (f64::from(a) - f64::from(b)).abs();
+                    assert!(
+                        difference <= 2.0 * arithmetic_bound(side, [i, j]),
+                        "{ch:?} at {size} px, texel ({i}, {j}): {a} by the builder, {b} by its program"
+                    );
+                    spread = spread.max(difference);
+                }
+            }
+            eprintln!("at {size} px the builder and the programs differ by at most {spread:e}");
+            assert_eq!(empties, EMPTY, "the glyphs with no pieces at {size} px");
         }
     }
 }

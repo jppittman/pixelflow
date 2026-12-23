@@ -77,7 +77,8 @@ Run `cargo run --release -p core-term` for the terminal. On macOS use `cargo bun
 
 ```sh
 cargo build --workspace
-cargo test --workspace
+cargo test -p pixelflow-core   # while iterating: the crate you are changing
+cargo test --workspace         # once, before pushing
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 ```
 
@@ -89,6 +90,6 @@ bash scripts/check-pre-commit.sh        # check staged changes (index snapshot)
 bash scripts/check-pre-commit.sh --all  # run all fast checks on the working tree
 ```
 
-The APIs are evolving. Reports with a small reproducer, OS, CPU or GPU, build profile and frame dimensions are especially useful. See the [repository guidelines](AGENTS.md) and [style guide](docs/process/STYLE.md).
+The APIs are evolving. Reports with a small reproducer, OS, CPU or GPU, build profile and frame dimensions are especially useful. See the [repository guidelines](AGENTS.md), [style guide](docs/process/STYLE.md) and [which tests run where](docs/process/TESTING.md).
 
 [Apache License 2.0](LICENSE.md)

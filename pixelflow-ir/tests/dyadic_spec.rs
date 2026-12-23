@@ -27,14 +27,7 @@
 //! # Running
 //!
 //! `cargo test -p pixelflow-ir --test dyadic_spec` runs everything except the
-//! exhaustive round-trip, which is `#[ignore]`d -- see that test's doc
-//! comment for how to run it.
-//!
-//! # Expected state right now
-//!
-//! `src/dyadic.rs` bodies are `todo!()` as of this writing. Every test here
-//! is expected to panic on first contact with a `todo!()`. That is not a
-//! failure of this suite.
+//! exhaustive round-trip, which postsubmit runs (`docs/process/TESTING.md`).
 
 use pixelflow_ir::dyadic::Dyadic;
 use std::collections::hash_map::DefaultHasher;
@@ -369,14 +362,24 @@ fn round_trip_pseudo_random_spread() {
     }
 }
 
-#[test]
-#[ignore = "exhaustive: iterates all 2^32 f32 bit patterns (~a few minutes in \
-            release, impractically slow in debug). Run explicitly with: \
-            cargo test -p pixelflow-ir --test dyadic_spec --release -- \
-            --ignored exhaustive_round_trip_over_all_f32_bit_patterns"]
-fn exhaustive_round_trip_over_all_f32_bit_patterns() {
-    for bits in 0u32..=u32::MAX {
-        assert_roundtrip_bits(bits);
+mod postsubmit {
+    use super::assert_roundtrip_bits;
+
+    /// All 2³² bit patterns, a share to each core: 50 s of work.
+    #[test]
+    #[ignore = "postsubmit: 50 CPU-seconds, and the sampled round trips cover every binade"]
+    fn exhaustive_round_trip_over_all_f32_bit_patterns() {
+        let shares = std::thread::available_parallelism().map_or(1, usize::from);
+        std::thread::scope(|scope| {
+            for first in 0..shares {
+                scope.spawn(move || {
+                    (0..=u32::MAX)
+                        .skip(first)
+                        .step_by(shares)
+                        .for_each(assert_roundtrip_bits);
+                });
+            }
+        });
     }
 }
 

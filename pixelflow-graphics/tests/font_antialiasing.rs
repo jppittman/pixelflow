@@ -7,18 +7,16 @@
 //! is no separate hard/AA mode — the old Field-domain "hard step" was a
 //! degenerate mode of the retired combinator pipeline.
 
-use pixelflow_core::{Kernel, Lattice};
+use pixelflow_core::{Kernel, Lattice, Manifold};
 use pixelflow_graphics::fonts::{Contour, Font, Glyph, Outline, Segment, loop_blinn};
 
 const FONT_BYTES: &[u8] = include_bytes!("../assets/DejaVuSansMono-Fallback.ttf");
 
-/// Evaluate a coverage kernel at a single point, binding `glyph`'s piece
-/// table if it has one (`glyph`'s `Kernel::sum_over` reads a bound piece
-/// table — S1a of
-/// docs/graphics/2026-09-09-glyph-as-a-fold-execution.md). The compile cache
-/// makes repeated samples of the same kernel cheap.
-fn sample(glyph: &Glyph, x: f32, y: f32) -> f32 {
-    pixelflow_core::Manifold::compile(&glyph.kernel(), [1, 1]).eval_at(x, y)
+/// `glyph`'s coverage, compiled once to be read point by point with
+/// [`Manifold::eval_at`]. A compile-cache hit still walks and keys the whole
+/// kernel, so a test that compiled per sample spent its time on the key.
+fn pointwise(glyph: &Glyph) -> Manifold {
+    Manifold::compile(&glyph.kernel(), [1, 1])
 }
 
 /// Bake `kernel` (derived from `glyph` by a coordinate contramap, so it
@@ -75,14 +73,14 @@ fn dome_coverage() -> Glyph {
 
 #[test]
 fn aa_ramp_across_straight_edge() {
-    let smooth = square_coverage();
+    let smooth = pointwise(&square_coverage());
 
     // Far from the edge, coverage saturates.
-    assert!(sample(&smooth, 98.0, 300.0) < 0.01, "far outside must be 0");
-    assert!(sample(&smooth, 102.0, 300.0) > 0.99, "far inside must be 1");
+    assert!(smooth.eval_at(98.0, 300.0) < 0.01, "far outside must be 0");
+    assert!(smooth.eval_at(102.0, 300.0) > 0.99, "far inside must be 1");
 
     // On the edge, coverage is one half.
-    let mid = sample(&smooth, 100.0, 300.0);
+    let mid = smooth.eval_at(100.0, 300.0);
     assert!(
         (mid - 0.5).abs() < 0.05,
         "coverage on the edge should be ~0.5, got {mid}"
@@ -95,7 +93,7 @@ fn aa_ramp_across_straight_edge() {
     let mut intermediate = 0;
     for i in 0..33 {
         let x = 98.0 + i as f32 * step;
-        let c = sample(&smooth, x, 300.0);
+        let c = smooth.eval_at(x, 300.0);
         assert!(c >= prev - 1e-4, "AA ramp must be monotonic at x={x}");
         prev = c;
         if c > 0.05 && c < 0.95 {
@@ -122,7 +120,10 @@ fn aa_ramp_across_straight_edge() {
 fn first_ramp_width(glyph: &Glyph, y: f32, x_max: f32) -> f32 {
     const STEP: f32 = 1.0 / 16.0;
     let n = (x_max / STEP) as usize;
-    let cov: Vec<f32> = (0..n).map(|i| sample(glyph, i as f32 * STEP, y)).collect();
+    let program = pointwise(glyph);
+    let cov: Vec<f32> = (0..n)
+        .map(|i| program.eval_at(i as f32 * STEP, y))
+        .collect();
 
     // First 0.5 crossing.
     let crossing = cov
@@ -222,7 +223,7 @@ fn coverage_saturates_far_from_edges() {
 
 #[test]
 fn quad_tangent_point_is_finite() {
-    let smooth = dome_coverage();
+    let smooth = pointwise(&dome_coverage());
 
     // Dense grid over the dome, including the exact Y-extremum row (y = 50,
     // where a scanline solver's discriminant would be 0) and the tangent
@@ -231,7 +232,7 @@ fn quad_tangent_point_is_finite() {
         let y = j as f32 * 0.5;
         for i in 0..=100 {
             let x = i as f32;
-            let c = sample(&smooth, x, y);
+            let c = smooth.eval_at(x, y);
             assert!(c.is_finite(), "coverage not finite at ({x},{y}): {c}");
             assert!(
                 (-1e-3..=1.0 + 1e-3).contains(&c),
@@ -241,7 +242,7 @@ fn quad_tangent_point_is_finite() {
     }
 
     // Sanity: the dome interior is actually covered.
-    assert!(sample(&smooth, 50.0, 25.0) > 0.99);
+    assert!(smooth.eval_at(50.0, 25.0) > 0.99);
 }
 
 #[test]

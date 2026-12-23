@@ -600,8 +600,13 @@ fn doorbell_saturation_does_not_lose_messages() {
 fn control_lane_timeout_returns_error() {
     let test_timeout = Duration::from_secs(120); // Well above MAX_BACKOFF, ensure we don't deadlock
     let test_thread = thread::spawn(|| {
-        let params = actor_scheduler::SchedulerParams::DEFAULT;
-        let (tx, rx) = ActorScheduler::<i32, i32, i32>::new(10, 100);
+        // The default cap makes one refusal take seconds of sleeping. The
+        // refusal is the claim, not how long the default waits for it.
+        let params = actor_scheduler::SchedulerParams {
+            max_backoff: Duration::from_millis(20),
+            ..actor_scheduler::SchedulerParams::DEFAULT
+        };
+        let (tx, rx) = ActorScheduler::<i32, i32, i32>::new_with_params(10, 100, params);
 
         // Don't run the receiver - just let messages pile up
 
