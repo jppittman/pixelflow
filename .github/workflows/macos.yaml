@@ -1,0 +1,163 @@
+name: macOS (informational)
+
+# Temporary, since 2026-12-23. GitHub often has no macOS runner to give, and
+# cancels the job after 15 minutes. That made whole presubmit and postsubmit
+# runs fail with nothing wrong in the commit.
+#
+# A workflow of its own, because `continue-on-error` does not cover it: a job
+# cancelled for want of a runner fails its run even when marked non-blocking.
+# Nothing depends on this one. No check here is required, and
+# automatic-revert.yaml follows only "Postsubmit Flake Detection".
+#
+# To undo: add `macos-latest` back to the `os` lists in rust.yaml and
+# postsubmit-flake-detection.yaml, move the launch job back to rust.yaml, and
+# delete this file.
+
+on:
+  pull_request:
+    branches: [ "main", "master" ]
+    paths-ignore: [ "docs/**", "**/*.md" ]
+  push:
+    branches: [ "main", "master" ]
+    paths-ignore: [ "docs/**", "**/*.md" ]
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+# A newer push to a CL cancels its older run. Each commit on main keeps its own.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test on macos-latest
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      RUSTC_WRAPPER: sccache
+      CARGO_INCREMENTAL: "0"
+      SCCACHE_GHA_ENABLED: "true"
+      # A cache-service error must degrade to no cache, not fail the job:
+      # SCCACHE_SKIP_CACHE_CHECK covers the server's eager startup probe of the GHA backend (the `rustc -vV` incident's path); SCCACHE_IGNORE_SERVER_IO_ERROR covers a running server losing the cache mid-job.
+      SCCACHE_SKIP_CACHE_CHECK: "1"
+      SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # ratchet:mozilla-actions/sccache-action@v0.0.11
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-
+
+      # rust.yaml's `clippy` job only ever runs on ubuntu-latest
+      # (x86_64), and `cross-target-abi`'s aarch64 leg runs `cargo check`
+      # (no `-D warnings`, and it skips xtask) rather than clippy. So an
+      # aarch64-only lint -- e.g. a `#[cfg(target_arch = "x86_64")]` block
+      # leaving a method dead-code everywhere else -- had no CI job that
+      # could ever see it; it surfaced only on a contributor's own
+      # Apple-Silicon checkout. `macos-latest` is an aarch64 runner
+      # and this job builds the workspace anyway.
+      - name: Run Clippy (aarch64 coverage)
+        shell: bash
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: Build tests
+        run: cargo nextest run --workspace --all-features --no-run
+
+      - name: Run workspace tests
+        run: cargo nextest run --workspace --all-features --profile ci --no-fail-fast
+
+      # nextest does not run doctests; run them separately.
+      - name: Run doctests
+        run: cargo test --workspace --all-features --doc
+
+  # The `test` job above runs `cargo test` on macos-latest, but that never
+  # exercises a real LaunchServices bundle launch -- `cargo run`/`cargo test`
+  # spawn the binary directly, bypassing the app-bundle launch path entirely.
+  # A prior bug (background threads calling into AppKit unsynchronized with
+  # MetalOps's hand-pumped event queue, fixed via CocoaWaker's dispatch_async
+  # hop onto the main thread -- see pixelflow-runtime/src/platform/waker.rs)
+  # crashed ~2 out of 3 raw launches, 14-22s after startup, and was invisible
+  # to every other job: Linux runners have no window server at all, and even
+  # on macOS, only a real `open`/LaunchServices launch reproduced it. This
+  # job is what would have caught it, and is what stops it from silently
+  # coming back.
+  macos-launch-stability:
+    name: macOS launch stability
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      RUSTC_WRAPPER: sccache
+      CARGO_INCREMENTAL: "0"
+      SCCACHE_GHA_ENABLED: "true"
+      # A cache-service error must degrade to no cache, not fail the job:
+      # SCCACHE_SKIP_CACHE_CHECK covers the server's eager startup probe of the GHA backend (the `rustc -vV` incident's path); SCCACHE_IGNORE_SERVER_IO_ERROR covers a running server losing the cache mid-job.
+      SCCACHE_SKIP_CACHE_CHECK: "1"
+      SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          # The app's font is LFS-tracked (.gitattributes), and this is the
+          # only job that runs the real bundle — without the smudge it ships
+          # a 131-byte pointer and the app dies parsing it. Tests escape this
+          # by include_bytes!-ing the fallback font, which .gitattributes
+          # exempts from LFS for exactly that reason.
+          lfs: true
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # ratchet:mozilla-actions/sccache-action@v0.0.11
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-
+
+      - name: Launch the bundled app repeatedly and check for crash reports
+        run: cargo run -p xtask --release -- launch-stability-check
+
+      # The stability check above already fails the job on a crash; this
+      # step exists purely to attach the .ips content to the log so a
+      # failure is diagnosable without re-running locally.
+      - name: Dump any crash reports (only runs if a launch crashed)
+        if: failure()
+        run: |
+          shopt -s nullglob
+          for f in "$HOME/Library/Logs/DiagnosticReports"/CoreTerm-*.ips; do
+            echo "::group::$f"
+            cat "$f"
+            echo "::endgroup::"
+          done

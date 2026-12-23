@@ -338,8 +338,8 @@ merge; a workflow-level `paths-ignore` would leave them pending.
 cost three docs-only CLs (#1233, #1207, #1215) weeks of being unmergeable. A job
 skipped by its own `if` never expands its `strategy`, so it reports one check
 run under the *unexpanded* template name — literally `Test on ${{ matrix.os }}`.
-The names branch protection requires, `Test on ubuntu-latest` and
-`Test on macos-latest`, are never reported, and "never reported" blocks exactly
+The name branch protection requires, `Test on ubuntu-latest`,
+is never reported, and "never reported" blocks exactly
 as hard as "pending". So the `test:` matrix job carries no job-level `if`: it
 always runs and always expands, and the docs-only guard sits on each of its
 steps. A new step there needs the guard, or it runs on a docs-only CL whose

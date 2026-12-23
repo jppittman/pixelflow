@@ -17,7 +17,8 @@ measured in [the test-suite sweep](../results/2026-12-23-test-suite-value.md).
 Nobody, person or agent, runs a wider tier by hand to check a change. Each adds
 something a machine at a desk does not have:
 
-- **Presubmit** adds `--all-features`, macOS, doctests under every feature, the
+- **Presubmit** adds `--all-features`, macOS (informational for now,
+  `macos.yaml`), doctests under every feature, the
   smoke set at each x86-64 ISA tier, a real X server and Node.
 - **Postsubmit** adds the workspace at each ISA tier, five repetitions to tell a
   flaky test from a broken commit, and the postsubmit tests below.
