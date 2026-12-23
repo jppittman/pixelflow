@@ -96,7 +96,7 @@ else
     esac
 
     case "$path" in
-      intent.md|*/intent.md|mod.rs|*/mod.rs|Cargo.toml|*/Cargo.toml|scripts/check-intent.sh|scripts/check_intent.py)
+      intent.md|*/intent.md|mod.rs|*/mod.rs|Cargo.toml|*/Cargo.toml|scripts/check-intent.sh|scripts/check_intent.py|scripts/test_check_intent.py)
         run_intent=1
         ;;
     esac
