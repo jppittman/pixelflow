@@ -249,6 +249,7 @@ impl<D: Dialect> Selection for Shader<D> {
                     let symbol = match logic {
                         MaskOp::And => "&&",
                         MaskOp::Or => "||",
+                        MaskOp::Xor => "!=",
                     };
                     return Ok(
                         self.define(Sort::Mask, format!("{} {symbol} {}", x.name(), y.name()))

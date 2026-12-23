@@ -285,7 +285,7 @@ fn shift_immediate(op: OpKind, count: f32) -> u8 {
 /// binder of the lattice (L3 after collapse) or the fold is read other than
 /// once, as an `If`'s true arm: an arena that was not legalized, a pipeline
 /// bug and not a kernel's. A bound the emitter holds as a mask
-/// (`ScheduledOp::is_mask`: a comparison, or a bitwise and/or of two such) is
+/// (`ScheduledOp::is_mask`: a comparison, or a bitwise and/or/xor of two such) is
 /// refused by name (`BoundSort`), at either end and on every tier alike: a mask
 /// names no count.
 pub(crate) fn arena_to_schedule(
@@ -865,6 +865,13 @@ mod tests {
                     a.push_binary(OpKind::BitAnd, x, y)
                 }),
                 "{at}: a bitwise and of two masks is a mask"
+            );
+            assert!(
+                is_refused_as_a_mask(at, |a, c| {
+                    let (x, y) = (lt(a, c), gt(a, c));
+                    a.push_binary(OpKind::BitXor, x, y)
+                }),
+                "{at}: a bitwise xor of two masks is a mask"
             );
             assert!(
                 is_refused_as_a_mask(at, |a, c| {

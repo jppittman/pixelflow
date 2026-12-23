@@ -1872,6 +1872,22 @@ impl<S: Scheme> Opcode<S> {
     }
 }
 
+impl Vex {
+    /// `op reg, vvvv, rm, is4` with four registers: the fourth sits in bits
+    /// `7..4` of the trailing immediate (`imm8[7:4]`), as `vblendvps` takes its
+    /// mask.
+    pub(super) fn rrrr(
+        self,
+        reg: impl RegField,
+        vvvv: impl RegField,
+        rm: impl RegField,
+        is4: impl RegField,
+    ) -> EncodedInst {
+        debug_assert!(self.imm.is_none(), "is4 occupies the imm8 byte");
+        self.imm(nibble(is4) << 4).rrr(reg, vvvv, rm)
+    }
+}
+
 impl Evex {
     /// This instruction under the writemask register `k`.
     pub(super) fn masked(self, k: impl RegField) -> Self {
