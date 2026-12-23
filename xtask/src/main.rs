@@ -842,7 +842,7 @@ fn isa_matrix(with_clippy: bool, mode: IsaExecutionMode) {
     {
         // The suites that emit, link and run what an optional feature changes,
         // and what a PASS from them covers.
-        // `pixelflow-codegen` compares every target the host runs and holds
+        // `pixelflow-codegen` compares every profile the host runs and holds
         // linked code to its tier; `words` runs the word ops through the API.
         const FEATURE_TESTS: (&str, &[&[&str]]) = (
             "features: codegen + core's word tests",
@@ -894,7 +894,7 @@ fn isa_matrix(with_clippy: bool, mode: IsaExecutionMode) {
             println!("isa-matrix: cargo clippy passed");
         }
 
-        let mut results: Vec<(&str, LevelResult)> = Vec::new();
+        let mut results: Vec<(&IsaLevel, LevelResult)> = Vec::new();
 
         for level in ISA_LEVELS {
             println!(
@@ -929,7 +929,7 @@ fn isa_matrix(with_clippy: bool, mode: IsaExecutionMode) {
 
             if let Some(reason) = skip_reason {
                 println!("isa-matrix: {} — NOT running tests ({reason})", level.name);
-                results.push((level.name, LevelResult::NotRun { reason }));
+                results.push((level, LevelResult::NotRun { reason }));
                 continue;
             }
 
@@ -944,17 +944,17 @@ fn isa_matrix(with_clippy: bool, mode: IsaExecutionMode) {
                 .fold(true, |all, ok| all & ok);
             if !passed {
                 println!("isa-matrix: {} — cargo test FAILED", level.name);
-                results.push((level.name, LevelResult::Failed));
+                results.push((level, LevelResult::Failed));
                 continue;
             }
             println!("isa-matrix: {} — {scope} tests passed", level.name);
 
-            results.push((level.name, LevelResult::Passed { scope }));
+            results.push((level, LevelResult::Passed { scope }));
         }
 
         println!("\n=== ISA matrix summary ===");
         let mut any_failed = false;
-        for (name, result) in &results {
+        for (level, result) in &results {
             let line = match result {
                 LevelResult::Passed { scope } => format!("PASS ({scope})"),
                 LevelResult::Failed => {
@@ -963,7 +963,7 @@ fn isa_matrix(with_clippy: bool, mode: IsaExecutionMode) {
                 }
                 LevelResult::NotRun { reason } => format!("NOT RUN ({reason})"),
             };
-            println!("  {name:<22} {line}");
+            println!("  {:<16} {:<22} {line}", level.name, level.isa);
         }
 
         if any_failed {
