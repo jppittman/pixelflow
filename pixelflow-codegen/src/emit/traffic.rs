@@ -19,10 +19,11 @@
 //! ([`Origin`]), so an instruction is counted by why it exists and nothing
 //! decorates an encoder.
 
+use super::Prices;
 use super::asm::Assembled;
 use super::regalloc::{Allocated, Origin};
 use super::{FileId, IsaBackend};
-use crate::program::DEFAULT_UNKNOWN_TRIPS;
+use crate::selection::Count;
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -72,7 +73,7 @@ impl ScopeTraffic {
 ///
 /// A fold whose bounds are literals runs a number of times the program states.
 /// One whose bound is a value runs a number the call decides, which nothing
-/// here knows: the static model prices it at [`DEFAULT_UNKNOWN_TRIPS`], and
+/// here knows: [`Prices::trips`] answers with what extraction priced it at, and
 /// that price is carried as an estimate, so that no measurement can read it as
 /// a count. A loop nested in an estimate is an estimate too, for it runs that
 /// many times that many times, and so is a nest of literals whose product
@@ -91,12 +92,12 @@ impl Trips {
     /// What the body of a call runs: once.
     pub(in crate::emit) const ONCE: Self = Self::Known(1);
 
-    /// The trips of a fold whose range is `range` (`None` when a bound is a
-    /// value), on their own and not yet nested in any loop.
-    pub(in crate::emit) fn of(counted: Option<u64>) -> Self {
-        match counted {
-            Some(trips) => Self::Known(trips),
-            None => Self::Estimated(DEFAULT_UNKNOWN_TRIPS),
+    /// The trips of a loop that runs `count` times, on their own and not yet
+    /// nested in any loop.
+    pub(in crate::emit) fn of(count: Count, prices: &impl Prices) -> Self {
+        match count {
+            Count::Exact(trips) => Self::Known(trips),
+            Count::Unknown(fold) => Self::Estimated(prices.trips(fold)),
         }
     }
 
