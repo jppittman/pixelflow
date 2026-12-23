@@ -2462,7 +2462,8 @@ mod tests {
             .for_lattice(shape)
             .model(&neutral_model);
         let mut neutral_eg = neutral_opt.egraph();
-        let neutral_ins = insert_with_witness(source, &mut neutral_eg, Vocabulary::Runtime).unwrap();
+        let neutral_ins =
+            insert_with_witness(source, &mut neutral_eg, Vocabulary::Runtime).unwrap();
         let neutral_ref = neutral_opt.run(&mut neutral_eg, neutral_ins.root);
         let (na, nr) = neutral_ref.to_arena(&neutral_eg, neutral_ins.root);
         let neutral_g = neutral_eg.into_graph();
