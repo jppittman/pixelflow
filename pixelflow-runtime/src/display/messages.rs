@@ -74,7 +74,7 @@ impl Window {
 ///
 /// Two extents, deliberately both named: the scene is authored in **point space**, and the
 /// buffer is the platform's **sample lattice**, which is denser on a HiDPI display. They are
-/// equal on X11 and on a 1:1 Mac, which is exactly what makes conflating them a bug that only
+/// equal on a 1:1 display, which is exactly what makes conflating them a bug that only
 /// appears on hardware the author may not have. Carrying both is what lets the driver allocate
 /// the right buffer and the coordinator derive the point→pixel warp from the buffer it is
 /// handed, rather than from a scale factor tracked somewhere on the side.

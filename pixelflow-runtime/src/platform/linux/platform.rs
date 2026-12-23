@@ -261,17 +261,11 @@ impl PlatformOps for LinuxOps {
                 );
                 match X11Window::new(&settings, &self.waker, &self.connection) {
                     Ok(window) => {
-                        // Geometry only — the driver allocates the buffer from this. X11 samples
-                        // 1:1, so the lattice and the point extent are the same numbers.
+                        // Geometry only — the driver allocates the buffer from this. `width_px`
+                        // and `height_px` are logical points while `frame_width` and
+                        // `frame_height` are X11 device pixels.
                         out.event(DisplayEvent::WindowCreated {
-                            surface: Surface {
-                                id: WindowId(window.window),
-                                width_px: window.width,
-                                height_px: window.height,
-                                frame_width: window.width,
-                                frame_height: window.height,
-                                scale: window.scale_factor,
-                            },
+                            surface: window.surface(WindowId(window.window)),
                         });
                         if self.observe_refresh {
                             self.clock = Some(super::refresh::Clock::new(
