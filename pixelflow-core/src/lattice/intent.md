@@ -56,7 +56,7 @@ on that domain, with `index(collapse(f)) = f` at each valid index.
 ## Enforced by
 [Law and binding tests](tests.rs) cover nonzero origins, tails and uniform identity.
 [Record tests](../../tests/record_shared_mask.rs) retain the shared mask’s owner.
-[Word tests](../../tests/words.rs) compare every word operation with scalar Rust.
+[Word tests](../../tests/words.rs) compare table lookups, bit counts and word folds with scalar Rust.
 [Raster tests](../raster/tests.rs) carry open arguments through an image.
 [Product tests](../../tests/quotient.rs) compare a scalar oracle, partial groups,
 different monoids and changing snapshots. Floating reductions can regroup.

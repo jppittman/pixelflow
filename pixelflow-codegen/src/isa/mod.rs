@@ -53,7 +53,7 @@ compile_error!("pixelflow-codegen emits x86-64 (AVX2, AVX-512) and aarch64 (NEON
 pub enum Isa {
     /// x86-64, 256-bit `ymm` kernels: AVX2 with FMA3, the floor.
     Avx2,
-    /// x86-64, 512-bit `zmm` kernels: AVX-512F with DQ.
+    /// x86-64, 512-bit `zmm` kernels: AVX-512F with DQ and BW.
     Avx512,
     /// aarch64, 128-bit NEON: the architecture's baseline, so its only tier.
     Neon,
