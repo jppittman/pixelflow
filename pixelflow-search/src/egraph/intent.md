@@ -19,6 +19,9 @@
   [Ordered products](quotient/pricing.rs) expose replayable quotes under backend prices.
   Runtime adds [fold rules](fold_rules.rs) to the [base rules](../math/intent.md).
   [Column search](traversal.rs) can additionally derive paired reductions.
+- [Reduction counter rows](decision.rs) share that scoring and observation API.
+  [Code generation](../../../pixelflow-codegen/src/selection.rs) supplies counts only
+  for legal alternatives. Repricing a latch does not rerun saturation.
 - [Occurrence matching](occurrences.rs) supports [order cells](quotient.rs), [singleton inverse images](fold_rules/fiber.rs)
   and [digit elimination](quotient/polynomial.rs). [Ordered products](traversal/products.rs) compose
   prime splits and extract a path under supplied prices.

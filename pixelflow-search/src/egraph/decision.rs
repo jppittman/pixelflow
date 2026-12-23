@@ -28,6 +28,8 @@ pub struct SearchModel {
     pub columns: columns::Matrix,
     /// Which spatial sweep should issue the inner stores.
     pub sweep: crate::runtime::tiles::sweep::Matrix,
+    /// Representation of a surviving exact reduction counter.
+    pub induction: induction::Matrix,
     /// Full frame versus proven traversal alternatives.
     pub traversal: crate::runtime::tiles::traversal::Matrix,
     /// Repricing of work across a sequence of frames.
@@ -147,6 +149,10 @@ pub enum Site {
     SweepRows([u32; 2], u32),
     /// Batch-major schedule for this rectangle and SIMD width.
     SweepColumns([u32; 2], u32),
+    /// Advance the sample and reduce a lane comparison to branch.
+    SampleCounter,
+    /// Advance an exact index and project it where samples are demanded.
+    IndexCounter,
     /// A legal tiling.
     Tile([u32; 2]),
     /// One optional expression expansion, by its source position.
@@ -659,6 +665,48 @@ impl SearchModel {
         };
         price(Site::SearchColumns, self.columns.search)
             < price(Site::OrdinaryRows, self.columns.ordinary)
+    }
+}
+
+/// Counter representation for one legal, nonempty reduction.
+pub mod induction {
+    crate::decision::features! {
+        /// Entry and seed costs once per reduction.
+        setup,
+        /// Back-edge increments and tests.
+        trips,
+        /// Scheduled sample definitions across all trips.
+        samples,
+        /// Direct scalar memory indices across all trips.
+        addresses,
+    }
+
+    /// Each target can supply its instruction prices. Ties preserve the
+    /// original lane counter, including on unmeasured targets.
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub struct Matrix {
+        /// Carry one lane and branch on its mask.
+        pub sample: Weights,
+        /// Carry one integer and branch on equality.
+        pub index: Weights,
+    }
+}
+
+impl SearchModel {
+    /// Compare representations after the selector has established exact
+    /// endpoints, a positive count, unit stride and target support.
+    ///
+    /// # Panics
+    /// Unrepresentable prices indicate an invalid observation or model.
+    #[must_use]
+    pub fn index_counter(&self, inputs: induction::Inputs) -> bool {
+        let price = |site, row: induction::Weights| {
+            self.trace()
+                .price(site, induction::COLUMNS, inputs.row(), row.row())
+        };
+        let sample = price(Site::SampleCounter, self.induction.sample);
+        let index = price(Site::IndexCounter, self.induction.index);
+        index < sample
     }
 }
 

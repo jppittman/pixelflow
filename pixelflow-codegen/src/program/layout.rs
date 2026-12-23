@@ -85,7 +85,11 @@ impl Flow {
         let mut blocks = items.into_iter();
         let items = blocks.next().expect("the scope is block 0");
         assert!(blocks.all(|block| block.is_empty()), "unconsumed arm work");
-        Self { items, arms }
+        Self {
+            items,
+            arms,
+            index_counter: false,
+        }
     }
 }
 

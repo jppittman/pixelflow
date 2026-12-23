@@ -201,9 +201,9 @@ pub(crate) fn rows_machine(
 }
 
 /// Emit an already selected expression with the supplied schedule prices.
-/// This is the same path as [compile_term]. Replaying a sweep comparison
-/// leaves extraction, target instructions and register allocation policy
-/// fixed. The caller is responsible for any optimization of the input.
+/// This entry uses the target's instruction set and register file. Its
+/// schedule rows can vary lattice traversal, batching and legal reduction
+/// counters. The caller supplies the selected input expression.
 ///
 /// # Errors
 /// Returns the same legalization and emission errors as [compile_term].
@@ -244,7 +244,9 @@ fn machine_with_product(
         None => crate::program::Batches::Independent(model),
     };
     let front = |lanes, native| {
-        schedule_for_batches(shape, lanes, native, batches).then(AttachProduct(product))
+        schedule_for_batches(shape, lanes, native, batches)
+            .then(AttachProduct(product))
+            .then(crate::program::PriceCounters(model))
     };
     let machine = emit::machine(target, front, term)?;
     Ok((machine, term.env().buffers.len()))

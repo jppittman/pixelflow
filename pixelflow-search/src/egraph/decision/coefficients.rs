@@ -139,6 +139,8 @@ rows! {
     Site::OrdinaryRows => columns.ordinary,
     Site::SweepRows(..) => sweep.rows,
     Site::SweepColumns(..) => sweep.columns,
+    Site::SampleCounter => induction.sample,
+    Site::IndexCounter => induction.index,
     Site::Frame(_) => traversal.frame,
     Site::Tile(_) => traversal.tile,
     Site::Temporal(_) => temporal.repeat,

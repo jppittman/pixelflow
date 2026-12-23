@@ -638,3 +638,28 @@ fn dynamic_trip_rows_preserve_full_width_and_never_price_an_exact_range() {
     assert_eq!(model.costs.trips(exact), 9);
     assert_eq!(*log.lock().unwrap(), [Site::Trips; 4]);
 }
+
+#[test]
+fn exact_induction_uses_replayable_prices_with_sample_ties() {
+    let (model, events) = observed();
+    let mut work = induction::Inputs {
+        setup: 1,
+        trips: 64,
+        samples: 64,
+        addresses: 0,
+    };
+    assert!(!model.index_counter(work));
+    let tuned = model
+        .reweighted([
+            (("induction.sample", "addresses"), 1),
+            (("induction.index", "setup"), 2),
+        ])
+        .unwrap();
+    assert!(!tuned.index_counter(work));
+    work.addresses = 64;
+    assert!(tuned.index_counter(work));
+    assert_eq!(
+        &*events.lock().unwrap(),
+        &[Site::SampleCounter, Site::IndexCounter].repeat(3)
+    );
+}
