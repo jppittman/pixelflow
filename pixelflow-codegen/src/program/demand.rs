@@ -115,6 +115,12 @@ impl Unions {
                         | ScheduledOp::TableRow(..)
                         | ScheduledOp::Shuffle(..)
                         | ScheduledOp::Popcount(..)
+                        | ScheduledOp::SaturatingAdd(..)
+                        | ScheduledOp::MatrixRows(..)
+                        | ScheduledOp::MatrixProduct(..)
+                        | ScheduledOp::LanewiseMatrixProduct(..)
+                        | ScheduledOp::UnionColumns(..)
+                        | ScheduledOp::UnionProduct(..)
                         | ScheduledOp::Reduce { .. }
                 )
                 && paths

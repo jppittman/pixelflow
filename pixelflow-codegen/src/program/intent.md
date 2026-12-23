@@ -10,6 +10,8 @@
   [legalization](../schedule.rs). [Lowering](lower.rs) gives real definitions a `ValueId`.
   `Bits` and `Float` reinterpretations reuse their operand's identity without emitting an instruction.
   A `RawLookup` the target keeps defines two values, a `TableRow` placed by its row's variance and a `Shuffle`.
+  A kept bit matrix product splits likewise: `MatrixRows` or `UnionColumns` read the matrix alone, and
+  `MatrixProduct`, `LanewiseMatrixProduct` or `UnionProduct` reads the operand.
 - [Nest](scopes.rs) uses each definition's variance to find the outermost scope binding all required names.
   [Own](ownership.rs) finds the deepest [guard region](../guards/intent.md) enclosing the reads.
   A nested loop reads its inputs at its reduction.

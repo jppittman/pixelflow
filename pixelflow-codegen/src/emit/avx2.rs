@@ -269,6 +269,14 @@ impl X86 for Avx2 {
             LaneOp::TableRow { base, index } => x86_64::table_row(b, base, index),
             LaneOp::Shuffle { table, x } => x86_64::shuffle(b, table, x),
             LaneOp::Popcount(_) => crate::selection::not_native("a bit count"),
+            LaneOp::SaturatingAdd(..) => crate::selection::not_native("a saturating add"),
+            LaneOp::MatrixRows { pair, m0, m1 } => x86_64::matrix_rows(b, pair, [m0, m1])?,
+            LaneOp::MatrixProduct { rows, x } => x86_64::alu(b, Alu::Affine, x, rows),
+            LaneOp::LanewiseMatrixProduct { low, high, x } => {
+                x86_64::lanewise_matrix_product(b, [low, high], x)
+            }
+            LaneOp::UnionColumns(word) => x86_64::union_table(b, word)?,
+            LaneOp::UnionProduct { low, high, x } => x86_64::union_product(b, [low, high], x)?,
         })
     }
 

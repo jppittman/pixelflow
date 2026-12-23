@@ -1,5 +1,6 @@
-//! The table ops a target may or may not have an instruction for: `Lookup`
-//! and `Popcount`.
+//! The word ops a target may or may not have an instruction for: `Lookup`,
+//! `Popcount`, `UAddSat`, and the bit matrix products `BitMatXor` and
+//! `BitMatOr`.
 //!
 //! Each has one expansion into word arithmetic, written here and nowhere else,
 //! and a target with an instruction for it keeps it instead. Which one a
@@ -7,12 +8,16 @@
 //! anything is rebuilt, so it may read a table it computed over that arena (a
 //! `Lookup`'s row may vary by lane, which no byte shuffle can take). A kept
 //! `Lookup` becomes `RawLookup` over the row's first word and its masked
-//! operand; a kept `Popcount` stays as it is. Neither is a fallback: both forms
-//! compute the same word for every input.
+//! operand; every other kept op stays as it is. Neither is a
+//! fallback: both forms compute the same word for every input.
 //!
-//! The expansions read only `Gather`, the shifts, `BitAnd`, `BitXor`, `IAdd`,
-//! `ISub` and `IMul`, so they run before `expand_gather` and every backend
-//! emits what they leave.
+//! The expansions read only `Gather`, the shifts, `BitAnd`, `BitOr`,
+//! `BitXor`, `IAdd`, `ISub`, `IMul` and `UMin`, so they run before
+//! `expand_gather` and every backend emits what they leave.
+//!
+//! A fold's operation is not a node, so no pass over nodes can rewrite it: a
+//! backend that lacks `UAddSat` combines a `Monoid::SATURATING_SUM` fold's
+//! accumulator through [`saturating_add_in_words`], the same expansion.
 
 use alloc::collections::BTreeSet;
 
@@ -39,25 +44,34 @@ const LOW_BITS: i32 = 0x0101_0101;
 const BYTE: i32 = 0xff;
 
 /// Whether `node` is one of the ops this pass decides about.
-fn is_table_op(node: Node<'_, ExprData>) -> bool {
-    matches!(node.get(), ExprData::Op(OpKind::Lookup | OpKind::Popcount))
+fn is_optional(node: Node<'_, ExprData>) -> bool {
+    matches!(
+        node.get(),
+        ExprData::Op(
+            OpKind::Lookup
+                | OpKind::Popcount
+                | OpKind::UAddSat
+                | OpKind::BitMatXor
+                | OpKind::BitMatOr
+        )
+    )
 }
 
-/// Every `Lookup` and `Popcount` of `arena`, each kept where `keep` says the
-/// target has an instruction for it and written in word arithmetic where it
-/// does not. The identity when the arena holds neither.
+/// Every optional op of `arena`, each kept where `keep` says the target has an
+/// instruction for it and written in word arithmetic where it does not. The
+/// identity when the arena holds none.
 pub(super) fn expand_words_owned(
     arena: &ExprArena,
     root: ExprId,
     keep: &dyn Fn(Node<'_, ExprData>) -> bool,
 ) -> (ExprArena, ExprId) {
-    if !arena.dag().iter().any(is_table_op) {
+    if !arena.dag().iter().any(is_optional) {
         return (arena.clone(), root);
     }
     let kept: BTreeSet<ExprId> = arena
         .dag()
         .iter()
-        .filter(|&node| is_table_op(node) && keep(node))
+        .filter(|&node| is_optional(node) && keep(node))
         .map(|node| arena.id_of(node))
         .collect();
     let mut owned = arena.clone();
@@ -71,6 +85,18 @@ pub(super) fn expand_words_owned(
                 Some(lookup_in_words(arena, [buf, row, x]))
             }
             (ExprData::Op(OpKind::Popcount), &[x]) if !kept => Some(popcount_in_words(arena, x)),
+            (ExprData::Op(OpKind::UAddSat), &[a, b]) if !kept => {
+                let ones = word(arena, !0);
+                let push = |op, a, b| Ok::<_, !>(arena.push_binary(op, a, b));
+                let Ok(sum) = saturating_add_in_words([a, b], ones, push);
+                Some(sum)
+            }
+            (ExprData::Op(OpKind::BitMatXor), &[m0, m1, x]) if !kept => {
+                Some(bit_matrix_in_words(arena, [m0, m1, x], OpKind::BitXor))
+            }
+            (ExprData::Op(OpKind::BitMatOr), &[m0, m1, x]) if !kept => {
+                Some(bit_matrix_in_words(arena, [m0, m1, x], OpKind::BitOr))
+            }
             _ => None,
         }
     });
@@ -107,6 +133,39 @@ fn raw_lookup(arena: &mut ExprArena, [buf, row, x]: [ExprId; 3]) -> ExprId {
     arena.push_ternary(OpKind::RawLookup, buf, start, nibbles)
 }
 
+/// Byte `k` of `word`, alone in the low byte.
+fn byte(arena: &mut ExprArena, word: ExprId, k: u32) -> ExprId {
+    let shifted = shr(arena, word, 8 * k);
+    if k == BYTES - 1 {
+        return shifted;
+    }
+    masked(arena, shifted, BYTE)
+}
+
+/// A bit matrix product in word arithmetic, every byte of `x` at once: the
+/// columns that each byte picks, joined by `join`.
+///
+/// Column `c` is byte `c` of the matrix, and bit `c` of every byte of `x`,
+/// moved to that byte's low bit, says whether the byte picks it. The product
+/// of the two words is the column in each byte that does and zero in each that
+/// does not: a byte's term is the column or nothing, so it never carries into
+/// the next.
+///
+/// Taking the eight columns apart reads the matrix and nothing else, so it is
+/// placed by the matrix's variance and leaves every loop the matrix is the
+/// same in. Four ops a column are left per operand.
+fn bit_matrix_in_words(arena: &mut ExprArena, [m0, m1, x]: [ExprId; 3], join: OpKind) -> ExprId {
+    let [first, rest @ ..]: [ExprId; 2 * BYTES as usize] = core::array::from_fn(|c| {
+        let c = c as u32;
+        let column = byte(arena, [m0, m1][(c / BYTES) as usize], c % BYTES);
+        let bits = shr(arena, x, c);
+        let picks = masked(arena, bits, LOW_BITS);
+        arena.push_binary(OpKind::IMul, picks, column)
+    });
+    rest.into_iter()
+        .fold(first, |sum, term| arena.push_binary(join, sum, term))
+}
+
 /// A `Lookup` in word arithmetic, every byte at once.
 ///
 /// The row's four words are read with `Gather`, which clamps the row as
@@ -126,12 +185,7 @@ fn lookup_in_words(arena: &mut ExprArena, [buf, row, x]: [ExprId; 3]) -> ExprId 
     let spread = word(arena, LOW_BITS);
     let mut candidates: alloc::vec::Vec<ExprId> = (0..ENTRIES)
         .map(|entry| {
-            let shifted = shr(arena, words[(entry / BYTES) as usize], 8 * (entry % BYTES));
-            let byte = if entry % BYTES == BYTES - 1 {
-                shifted
-            } else {
-                masked(arena, shifted, BYTE)
-            };
+            let byte = byte(arena, words[(entry / BYTES) as usize], entry % BYTES);
             arena.push_binary(OpKind::IMul, byte, spread)
         })
         .collect();
@@ -174,4 +228,88 @@ fn popcount_in_words(arena: &mut ExprArena, x: ExprId) -> ExprId {
     let spread = word(arena, LOW_BITS);
     let total = arena.push_binary(OpKind::IMul, bytes, spread);
     shr(arena, total, 24)
+}
+
+/// `UAddSat` in word arithmetic: `a + min(b, !a)`, the min unsigned.
+///
+/// `!a` is `2^32 - 1 - a`, the room above `a`. Where `b` fits in it, the min
+/// is `b` and `a + b` does not wrap; where it does not, the min is the room
+/// and the sum is `2^32 - 1`. Both are `min(a + b, 2^32 - 1)`, and no other
+/// case is left.
+///
+/// Generic over what an operand is, because it has two callers: the pass
+/// above builds nodes, and a backend's loop combines a fold's accumulator,
+/// which no node holds. `ones` is the all-ones word and `op` builds one binary
+/// word op.
+///
+/// # Errors
+///
+/// The first `op` returns.
+pub fn saturating_add_in_words<T: Copy, E>(
+    [a, b]: [T; 2],
+    ones: T,
+    mut op: impl FnMut(OpKind, T, T) -> Result<T, E>,
+) -> Result<T, E> {
+    let room = op(OpKind::BitXor, a, ones)?;
+    let fits = op(OpKind::UMin, b, room)?;
+    op(OpKind::IAdd, a, fits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The expansion is the op's meaning, evaluated by the folder on every
+    /// pair of words around each power of two, where a carry, a sign or the
+    /// ceiling could go wrong, and against `u64` arithmetic, which holds the
+    /// sum exactly.
+    #[test]
+    fn a_saturating_add_in_words_is_the_saturating_add() {
+        let edges: alloc::vec::Vec<u32> = (0..32)
+            .flat_map(|bit| {
+                let power = 1u32 << bit;
+                [
+                    power - 1,
+                    power,
+                    power.wrapping_add(1),
+                    !power,
+                    power.wrapping_neg(),
+                ]
+            })
+            .collect();
+        let int = |word: u32| Lit::Int(word as i32);
+        for &a in &edges {
+            for &b in &edges {
+                let exact = (u64::from(a) + u64::from(b)).min(u64::from(u32::MAX)) as u32;
+                let expanded = saturating_add_in_words([int(a), int(b)], int(!0), |op, a, b| {
+                    op.eval_binary(a, b).ok_or(op)
+                });
+                assert_eq!(expanded, Ok(int(exact)), "{a:#x} + {b:#x}");
+                assert_eq!(
+                    OpKind::UAddSat.eval_binary(int(a), int(b)),
+                    Some(int(exact)),
+                    "{a:#x} + {b:#x}"
+                );
+            }
+        }
+    }
+
+    /// The same expansion with eight-bit words, for all 65,536 pairs: the
+    /// argument does not read the width, so this is it exhaustively.
+    #[test]
+    fn the_expansion_is_exact_for_every_pair_of_bytes() {
+        for a in 0..=u8::MAX {
+            for b in 0..=u8::MAX {
+                let Ok(sum) = saturating_add_in_words([a, b], u8::MAX, |op, a, b| {
+                    Ok::<_, !>(match op {
+                        OpKind::BitXor => a ^ b,
+                        OpKind::UMin => a.min(b),
+                        OpKind::IAdd => a.wrapping_add(b),
+                        other => panic!("{other:?} is not in the expansion"),
+                    })
+                });
+                assert_eq!(sum, a.saturating_add(b), "{a} + {b}");
+            }
+        }
+    }
 }

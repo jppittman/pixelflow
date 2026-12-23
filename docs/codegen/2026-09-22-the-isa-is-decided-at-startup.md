@@ -101,11 +101,39 @@ frame's kernel.
 
 `PIXELFLOW_ISA=avx2|avx512|neon`, read once with the detection (the tier is a
 fact about the process; a compile cache keyed on shape assumes it does not
-change under it). It picks a tier the host can *also* run — `avx2` on an
+change under it; §4.1 adds the extensions to what it names). It picks a tier the host can *also* run — `avx2` on an
 AVX-512 host — which is what lets one machine execute both x86 backends. It is
 refused, never downgraded, when it names a tier the host cannot execute, and
 an unrecognized value panics quoting itself. Same family as
 `PIXELFLOW_SATURATION_CEILING_MS`: a diagnostic, never a fallback.
+
+### 4.1 Extensions (2026-12-22)
+
+Some CPUs of a tier have an instruction the others lack, and no tier implies it: GFNI is on
+AVX2-only parts such as Gracemont and absent from Skylake-X. Such a feature is an
+*extension*. It is probed on its own, in the same place and at the same moment as the tier.
+
+| Name | Meaning |
+|---|---|
+| tier (`Isa`) | the backend and the width, with a guaranteed feature list |
+| target (`Target`) | a tier and the extensions in use: everything emission reads about a machine |
+
+- **Emission is a function of the kernel, the shape and the target.** The process has one
+  target, the widest tier with every extension the host has.
+- **`PIXELFLOW_ISA` names a target exactly.** `avx512` is the tier's guarantee and nothing
+  more, `avx512+gfni` adds the extension. So turning an extension off is naming the tier.
+  A target the host cannot run is refused.
+- **Linked code is for a tier's guaranteed target**, since the build cannot know the host.
+  The law is that linked bytes equal the JIT's *for the same target*. On a host with an
+  extension the two can differ in bytes and agree in value, because an extension only
+  changes how an op that is exact on every bit pattern is computed.
+- **The compile cache does not hold the target in its key.** One process has one target, so
+  the field would be constant; and linked code, which is for another target, must answer the
+  same key. What outlives a process does record it: the measurement journal's fingerprint and
+  the bench rows carry `isa::target_name()`.
+
+`xtask isa-matrix` runs each tier as before, and each tier with GFNI on the suites whose code
+the extension changes.
 
 ## 5. What is deleted
 

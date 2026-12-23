@@ -677,6 +677,7 @@ fn distinct(it: impl Iterator<Item = String>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::collapse_bench::row::{Measurement, StaticFeatures};
 
     #[test]
     fn spearman_is_one_on_a_monotone_series_and_minus_one_reversed() {
@@ -698,6 +699,41 @@ mod tests {
         let ys_rev = [5.0, 5.0, 6.0, 7.0];
         assert_eq!(forward, spearman(&xs_rev, &ys_rev));
         assert!((forward - 1.0).abs() < 1e-12);
+    }
+
+    /// `collapse-cost-v2` named the tier alone where a row now names the whole
+    /// target, so its rows pair with none of today's: they are refused, not
+    /// compared against nothing.
+    #[test]
+    #[should_panic(expected = "row written by a different schema version")]
+    fn a_row_of_an_older_schema_is_refused() {
+        let row = Row {
+            schema: "collapse-cost-v2".to_string(),
+            git_ref: "before".to_string(),
+            git_sha: String::new(),
+            profile: "release".to_string(),
+            tier: "avx512".to_string(),
+            pass: 0,
+            kernel: "k".to_string(),
+            family: "f".to_string(),
+            extent: [16, 1],
+            lanes: 16,
+            rows: 1,
+            groups: 1,
+            measured: Measurement {
+                ns_median: 1.0,
+                ns_min: 1.0,
+                ns_iqr: 0.0,
+                ns_median_drift_corrected: 1.0,
+                drift: 1.0,
+                sentinel_calibration_ns: 1.0,
+                sentinel_bytes: 1,
+                samples: 1,
+                calls_per_sample: 1,
+            },
+            statics: StaticFeatures::default(),
+        };
+        let _points = points(&[row], Stat::Median);
     }
 
     #[test]

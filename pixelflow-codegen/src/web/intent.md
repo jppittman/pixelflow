@@ -10,7 +10,8 @@
   copies captured tables into a contiguous little-endian image. The [common backend](../backend.rs)
   optimizes and relinks the graph against its expanded signature.
 - The [SIMD128 emitter](wasm.rs) implements [shared selection](../selection.rs) with typed locals.
-  It keeps a lookup (`i8x16.swizzle`) and a bit count (`i8x16.popcnt`).
+  It keeps a lookup (`i8x16.swizzle`) and a bit count (`i8x16.popcnt`). A saturating add and the bit matrix
+  products arrive as word arithmetic, here and in WGSL.
   A value live across a back edge must survive the loop. A partial last batch stores only live lanes.
 - [WGSL generation](../wgsl.rs) consumes the same argument and table order and specializes
   the [sample body](../shader.rs) to a fragment position. It receives lookups and bit counts as word
@@ -39,6 +40,7 @@
 
 ## Behind
 - The directory, nested-select and shared-gather execution tests require Node.js and opt-in ignored tests.
+  [Presubmit](../../../.github/workflows/rust.yaml) runs them on Linux.
   [Wasm AOT](aot.rs) has no linked native tier.
 
 ## Decided in

@@ -71,6 +71,15 @@ impl Monoid {
     /// field of characteristic two. The body is a word, as for `ISUM`, and
     /// [`Bits::xor_over`](crate::Bits::xor_over) is the way to one.
     pub(crate) const XOR: Self = Self(OpKind::BitXor);
+    /// `+` on unsigned 32-bit words, saturating at `2³² − 1`, identity `0`: a
+    /// sum of costs, where one too large to hold is the greatest cost. The
+    /// body is a word, as for `ISUM`, and
+    /// [`Cost::sum_over`](crate::Cost::sum_over) is the way to one.
+    pub(crate) const SATURATING_SUM: Self = Self(OpKind::UAddSat);
+    /// `min` on unsigned 32-bit words, identity `2³² − 1`: the least cost.
+    /// [`MIN`](Self::MIN) is the one on reals, and
+    /// [`Cost::min_over`](crate::Cost::min_over) is the way to this one.
+    pub(crate) const UMIN: Self = Self(OpKind::UMin);
 
     /// The combining operation. Crate-private: the op set is an IR concept,
     /// and consumers name algebras, not opcodes.
@@ -1524,6 +1533,8 @@ mod tests {
             Monoid::ALL,
             Monoid::ISUM,
             Monoid::XOR,
+            Monoid::SATURATING_SUM,
+            Monoid::UMIN,
         ] {
             assert_eq!(Monoid::unmarshal(monoid.marshal()), Some(monoid));
         }
@@ -1567,6 +1578,8 @@ mod tests {
         assert_eq!(Monoid::ANY.identity(), Lit::Mask(false));
         assert_eq!(Monoid::ISUM.identity(), Lit::Int(0));
         assert_eq!(Monoid::XOR.identity(), Lit::Int(0));
+        assert_eq!(Monoid::SATURATING_SUM.identity(), Lit::Int(0));
+        assert_eq!(Monoid::UMIN.identity(), Lit::Int(u32::MAX as i32));
     }
 
     /// Every algebra's identity is one, on both sides, and its operation
@@ -2041,7 +2054,14 @@ mod tests {
             assert_eq!(value.known_range(), None);
             assert_eq!(value.hi(), Bound::Value(()));
         }
-        for monoid in [Monoid::ANY, Monoid::ALL, Monoid::ISUM, Monoid::XOR] {
+        for monoid in [
+            Monoid::ANY,
+            Monoid::ALL,
+            Monoid::ISUM,
+            Monoid::XOR,
+            Monoid::SATURATING_SUM,
+            Monoid::UMIN,
+        ] {
             assert!(!monoid.takes_a_value_bound());
         }
     }
@@ -2232,7 +2252,14 @@ mod tests {
             FoldHeader::from_bits(fold)
         };
         assert!(marked(Monoid::SUM, 1, 0, None).is_some(), "the control");
-        for monoid in [Monoid::ANY, Monoid::ALL, Monoid::ISUM, Monoid::XOR] {
+        for monoid in [
+            Monoid::ANY,
+            Monoid::ALL,
+            Monoid::ISUM,
+            Monoid::XOR,
+            Monoid::SATURATING_SUM,
+            Monoid::UMIN,
+        ] {
             assert_eq!(marked(monoid, 1, 0, None), None, "{monoid:?}");
         }
         assert_eq!(marked(Monoid::SUM, 2, 0, None), None, "stride 2");
@@ -2267,6 +2294,8 @@ mod tests {
             Monoid::ALL,
             Monoid::ISUM,
             Monoid::XOR,
+            Monoid::SATURATING_SUM,
+            Monoid::UMIN,
         ] {
             for stride in [1, 2] {
                 for (lo, hi) in [
@@ -2309,6 +2338,10 @@ mod tests {
             Monoid::MAX,
             Monoid::ANY,
             Monoid::ALL,
+            Monoid::ISUM,
+            Monoid::XOR,
+            Monoid::SATURATING_SUM,
+            Monoid::UMIN,
         ] {
             for (lo, hi) in shapes {
                 let holds_a_value = lo.value().is_some() || hi.value().is_some();

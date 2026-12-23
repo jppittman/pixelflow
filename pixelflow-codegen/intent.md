@@ -7,7 +7,7 @@
 ## Owns
 - The implementation of a collapse. [Search](../pixelflow-search/intent.md) supplies an expression or traversal.
   [Scheduling](src/program/intent.md) places values, loops and guarded work. Each target supplies operations and storage.
-- [Native CPU code](src/emit/intent.md) for the process [ISA](src/isa/intent.md),
+- [Native CPU code](src/emit/intent.md) for the process [target](src/isa/intent.md), a tier and its CPU extensions,
   [Wasm SIMD128 and browser exports](src/web/intent.md), [Metal](src/metal/intent.md)
   and [WebGPU](src/webgpu/intent.md). The [crate root](src/mod.rs) selects available implementations.
 - The [compile cache](src/jit_cache.rs), emitted code lifetimes and [native ahead-of-time linkage](src/aot.rs).
@@ -21,20 +21,23 @@
 
 ## Contract
 - `jit_cache::compile` returns `Linked` code and the caller's bindings. The key includes canonical expanded
-  structure, sharing, composition and lattice shape. Rebinding sample data may reuse code. A resize changes the key.
+  structure, sharing, composition and lattice shape. One process has one target, so the key omits it. Rebinding sample data may reuse code. A resize changes the key.
 - Rows, pre-extracted rows and pixel plans occupy distinct lazy slots. A key hit can still need compilation.
   A failed build can be retried. A successful decision to use ordinary rows can be cached.
 - `compile_pixels` requests ordinary rows and an optional pixel tile. `plan_pixels` requests just the tile.
   `extract_tile` separates discovery from emission, and `emit_rows` accepts an extracted, linked expression.
   `linked_tile` finds a fitting linked row extent for a [plane producer](../pixelflow-core/src/lattice/manifold/cache.rs).
   The ordinary lookup still checks the full key. `stats` and `entry_count` observe cache activity.
+- [Linked rows](src/aot.rs) are emitted for what each tier guarantees, so a host with an extension can link code
+  that differs in bytes from its JIT's and agrees in value.
 - `jit_vector_bytes()` gives the selected CPU or Wasm width. GPU grids have their own traversal and launch rules.
 
 ## Enforced by
 - [Cache sharing](tests/jit_cache_sharing.rs), [optimizer errors](tests/optimization_errors.rs)
   and [linked SVGs](../pixelflow-svg/tests/include_svg.rs) exercise the client boundary.
 - [Tier comparison](tests/cross_tier.rs), [Metal execution](tests/metal.rs) and
-  [browser targets](src/web/mod.rs) check concrete implementations.
+  [browser targets](src/web/mod.rs) check concrete implementations. [Bit matrix tests](src/aot.rs) run every target
+  the host has and find no extension instruction in linked code.
 
 ## Behind
 - The ordinary cache is process-local, with a default limit of 256 keys. Live handles can outlast eviction.

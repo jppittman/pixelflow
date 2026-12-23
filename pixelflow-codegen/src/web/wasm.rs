@@ -13,9 +13,6 @@ use wasm_encoder::{Instruction::*, *};
 
 type Error = Box<dyn std::error::Error>;
 const LANES: u32 = 4;
-/// The table ops SIMD128 has an instruction for: `i8x16.swizzle` against a
-/// `v128.load`ed row, and `i8x16.popcnt` with two pairwise sums.
-const NATIVE: OpSet = OpSet::EMPTY.with(OpKind::Lookup).with(OpKind::Popcount);
 
 /// Register width used by the SIMD emitter and its lattice schedule.
 #[must_use]
@@ -268,6 +265,9 @@ impl Selection for Simd<'_> {
     type Lane = Lane;
     type Arm = ();
     type Loop = BackEdge;
+    /// `i8x16.swizzle` against a `v128.load`ed row, and `i8x16.popcnt` with two
+    /// pairwise sums. SIMD128 saturates bytes and halfwords, never a 32-bit lane.
+    const NATIVE: OpSet = OpSet::EMPTY.with(OpKind::Lookup).with(OpKind::Popcount);
 
     fn index(&mut self, value: u32) -> Index {
         self.code.push(I32Const(value as i32));
@@ -357,6 +357,7 @@ impl Selection for Simd<'_> {
                     BinaryOp::IMul => I32x4Mul,
                     BinaryOp::IMin => I32x4MinS,
                     BinaryOp::IMax => I32x4MaxS,
+                    BinaryOp::UMin => I32x4MinU,
                     BinaryOp::BitXor => V128Xor,
                 },
             ),
@@ -400,6 +401,12 @@ impl Selection for Simd<'_> {
             LaneOp::Broadcast { base, index } => c.read(base, index, 1),
             LaneOp::Uniform { base, element } => c.uniform(self.abi, base, element)?,
             LaneOp::TableRow { base, index } => c.table_row(base, index),
+            LaneOp::SaturatingAdd(..) => crate::selection::not_native("a saturating add"),
+            LaneOp::MatrixRows { .. }
+            | LaneOp::MatrixProduct { .. }
+            | LaneOp::LanewiseMatrixProduct { .. }
+            | LaneOp::UnionColumns(_)
+            | LaneOp::UnionProduct { .. } => crate::selection::not_native("a bit matrix product"),
             LaneOp::Shuffle { table, x } => c.binary(table, x, I8x16Swizzle),
             LaneOp::Popcount(x) => {
                 c.push(LocalGet(x.0));
@@ -569,7 +576,7 @@ pub(super) fn pixels(
             width: w,
             offset,
         };
-        schedule(LatticeShape::new(shape), LANES, NATIVE)
+        schedule(LatticeShape::new(shape), LANES, Simd::NATIVE)
             .then(Select(target))
             .run(arena.term(root))?;
     }

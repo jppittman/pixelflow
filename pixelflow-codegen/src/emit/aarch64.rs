@@ -1025,6 +1025,7 @@ fn arithmetic_alu(op: BinaryOp) -> Alu {
         BinaryOp::IMul => Alu::MulI32,
         BinaryOp::IMin => Alu::Smin,
         BinaryOp::IMax => Alu::Smax,
+        BinaryOp::UMin => Alu::Umin,
         BinaryOp::BitXor => Alu::Eor,
     }
 }
@@ -1171,8 +1172,11 @@ impl IsaBackend for Neon {
     type Anchors = Option<Value<Pointer>>;
     type Lane = Value<Vector>;
     /// `TBL` against a row one `ldr q` hoisted: a lookup. `CNT` and two
-    /// pairwise sums: a bit count.
-    const NATIVE: OpSet = OpSet::EMPTY.with(OpKind::Lookup).with(OpKind::Popcount);
+    /// pairwise sums: a bit count. `UQADD`: a saturating add.
+    const NATIVE: OpSet = OpSet::EMPTY
+        .with(OpKind::Lookup)
+        .with(OpKind::Popcount)
+        .with(OpKind::UAddSat);
 
     // AAPCS64 callee-saves the low 64 bits of v8-v15, and a kernel has no
     // prologue that preserves them. The general file is every caller-saved
@@ -1315,6 +1319,12 @@ impl IsaBackend for Neon {
                 let addr = Mem { base, offset: 0 };
                 define(b, |dst| Inst::LdrQ { dst, addr })
             }
+            LaneOp::SaturatingAdd(x, y) => alu(b, Alu::Uqadd, x, y),
+            LaneOp::MatrixRows { .. }
+            | LaneOp::MatrixProduct { .. }
+            | LaneOp::LanewiseMatrixProduct { .. }
+            | LaneOp::UnionColumns(_)
+            | LaneOp::UnionProduct { .. } => crate::selection::not_native("a bit matrix product"),
             LaneOp::Shuffle { table, x } => alu(b, Alu::Tbl, table, x),
             LaneOp::Popcount(x) => {
                 let bytes = lanewise(b, Lanewise::Cnt, x);

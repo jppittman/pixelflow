@@ -425,6 +425,7 @@ mod tests {
             (OpKind::IMul, &[0xFD, 0xB5, 0x01]),
             (OpKind::IMin, &[0xFD, 0xB6, 0x01]),
             (OpKind::IMax, &[0xFD, 0xB8, 0x01]),
+            (OpKind::UMin, &[0xFD, 0xB7, 0x01]),
             (OpKind::Sar, &[0xFD, 0xAC, 0x01]),
         ] {
             let (a, root) = on_two_tables(op);
@@ -447,6 +448,11 @@ mod tests {
             (OpKind::IMul, "Math.imul(a, b)"),
             (OpKind::IMin, "Math.min(a, b)"),
             (OpKind::IMax, "Math.max(a, b)"),
+            (OpKind::UMin, "Math.min(a >>> 0, b >>> 0)"),
+            (
+                OpKind::UAddSat,
+                "Math.min((a >>> 0) + (b >>> 0), 0xffffffff)",
+            ),
             (OpKind::Sar, "a >> 5"),
         ] {
             let (a, root) = on_two_tables(op);
@@ -471,6 +477,108 @@ mod tests {
                         const [a, b] = [left[i], right[i]];
                         assert.equal(out[i], (ORACLE) | 0, `ORACLE: ${a}, ${b}`);
                     }
+                }
+            "#;
+            run_simd(&module, &script.replace("ORACLE", oracle));
+        }
+    }
+
+    /// Both bit matrix products with a matrix per lane, `(a, b)`, on `a ^ b`,
+    /// against the entries read one at a time.
+    #[test]
+    #[ignore = "requires Node.js with Wasm SIMD"]
+    fn a_bit_matrix_product_computes_what_scalar_code_says() {
+        use pixelflow_ir::OpKind;
+        for (op, join) in [(OpKind::BitMatXor, "^"), (OpKind::BitMatOr, "|")] {
+            let (mut a, x) = on_two_tables(OpKind::BitXor);
+            let [m0, m1] = {
+                let kids = a.at(x).kids();
+                [kids[0], kids[1]].map(|kid| a.id_of(kid))
+            };
+            let root = a.push_ternary(op, m0, m1, x);
+            let module = executable(&a, root, LatticeShape::new([16, 1])).unwrap();
+            let script = r#"
+                const assert = require("node:assert/strict");
+                const memory = new WebAssembly.Memory({initial:1, maximum:1, shared:true});
+                const code = new WebAssembly.Module(require("node:fs").readFileSync(0));
+                const {collapse} = new WebAssembly.Instance(code,{env:{memory}}).exports;
+                new Uint32Array(memory.buffer,8,2).set([64,128]);
+                const left = new Uint32Array(memory.buffer,64,16);
+                const right = new Uint32Array(memory.buffer,128,16);
+                const out = new Uint32Array(memory.buffer,512,16);
+                let seed = 0x2545f491;
+                const next = () => {
+                    seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5;
+                    return seed >>> 0;
+                };
+                for (let turn=0; turn<32; turn++) {
+                    for (let i=0; i<16; i++) { left[i] = next(); right[i] = next(); }
+                    collapse(0,16,8,0,512);
+                    for (let i=0; i<16; i++) {
+                        const m = BigInt(left[i]) | BigInt(right[i]) << 32n;
+                        const x = left[i] ^ right[i];
+                        let want = 0;
+                        for (let bit=0; bit<32; bit++) {
+                            const [k, r] = [bit >> 3, bit & 7];
+                            let y = 0;
+                            for (let c=0; c<8; c++)
+                                y = y JOIN (Number(m >> BigInt(8*c + r) & 1n) & x >> (8*k + c));
+                            want |= y << bit;
+                        }
+                        assert.equal(out[i], want >>> 0, `JOIN: ${left[i]}, ${right[i]}`);
+                    }
+                }
+            "#;
+            run_simd(&module, &script.replace("JOIN", join));
+        }
+    }
+
+    /// A fold's step is no node, so the selector itself writes a saturating
+    /// sum in word arithmetic on SIMD128, which has no such 32-bit add.
+    #[test]
+    #[ignore = "requires Node.js with Wasm SIMD"]
+    fn a_cost_fold_computes_what_scalar_code_says() {
+        use pixelflow_ir::{
+            Cost,
+            arena::{BufferDecl, BufferIdentity},
+        };
+        let table = BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 16,
+            height: 1,
+        };
+        // Column `x` folds the words from column `x` up, clamped to the last.
+        let cost = |i: &Kernel| {
+            let mut a = ExprArena::new();
+            let slot = a.declare_buffer(table);
+            let column = a.splice_term(Kernel::x().add(i).term());
+            let zero = a.push_const(0.);
+            let word = a.push_gather(slot, column, zero);
+            Kernel::from_parts(a, word).bits().cost()
+        };
+        let sum = Cost::sum_over(0..8, cost);
+        let least = Cost::min_over(0..8, cost);
+        for (fold, oracle) in [
+            (sum, "Math.min(a + b, 0xffffffff)"),
+            (least, "Math.min(a, b)"),
+        ] {
+            let mut a = ExprArena::new();
+            let root = a.splice_term(fold.bits().into_kernel().term());
+            let module = executable(&a, root, LatticeShape::new([16, 1])).unwrap();
+            let script = r#"
+                const assert = require("node:assert/strict");
+                const memory = new WebAssembly.Memory({initial:1, maximum:1, shared:true});
+                const code = new WebAssembly.Module(require("node:fs").readFileSync(0));
+                const {collapse} = new WebAssembly.Instance(code,{env:{memory}}).exports;
+                new Uint32Array(memory.buffer,8,1).set([64]);
+                const table = new Uint32Array(memory.buffer,64,16);
+                const out = new Uint32Array(memory.buffer,512,16);
+                table.set([1, 2, 3, 4, 5, 6, 7, 8, 9, 0x7fffffff, 0x7fffffff, 3,
+                           0x80000001, 0x90000000, 0xffffffff, 0xfffffff0]);
+                collapse(0,16,8,0,512);
+                for (let x=0; x<16; x++) {
+                    const words = Array.from({length: 8}, (_, i) => table[Math.min(x + i, 15)]);
+                    assert.equal(out[x], words.reduce((a, b) => ORACLE), `column ${x}`);
                 }
             "#;
             run_simd(&module, &script.replace("ORACLE", oracle));

@@ -4,15 +4,17 @@
 use crate::error::CompileError;
 use crate::pass::Pass;
 use crate::program::{
-    BinaryOp, CompareOp, Def, Flow, Guard, IfArm, Item, Looping, ScheduledOp, Scope,
+    BinaryOp, CompareOp, Def, Flow, Guard, IfArm, Item, LanePair, Looping, ScheduledOp, Scope,
     ScopedSchedule, ValueId, legal,
 };
 use crate::program::{ShiftOp, UnaryOp};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-use pixelflow_ir::fold::{Binder, Bound};
+use pixelflow_ir::fold::{Binder, Bound, Fold};
+use pixelflow_ir::kind::{OpKind, OpSet};
 use pixelflow_ir::lit::Lit;
+use pixelflow_ir::passes::saturating_add_in_words;
 
 /// The step beside a value bound: `FoldHeader::new` admits no other there.
 const UNIT_STRIDE: u64 = 1;
@@ -65,16 +67,48 @@ pub(crate) enum LaneOp<L, P> {
     /// The bits set in each lane. Only a target whose `NATIVE` holds
     /// `Popcount` is handed one.
     Popcount(L),
+    /// The unsigned sum of two lanes, or `2^32 - 1` where that is smaller. Only
+    /// a target whose `NATIVE` holds `UAddSat` is handed one.
+    SaturatingAdd(L, L),
+    /// The matrix `(m0, m1)`, columns, in the layout this target's product
+    /// reads, for two lanes of each four. This and the two products after it
+    /// are for a target whose native ops hold `BitMatXor`.
+    MatrixRows {
+        pair: LanePair,
+        m0: L,
+        m1: L,
+    },
+    /// `x` by the one matrix every lane of `rows` holds.
+    MatrixProduct {
+        rows: L,
+        x: L,
+    },
+    /// `x` by each lane's own matrix.
+    LanewiseMatrixProduct {
+        low: L,
+        high: L,
+        x: L,
+    },
+    /// Four columns of a matrix, a word every lane holds, in the layout this
+    /// target's or-of-ANDs product reads. This and the product after it are for
+    /// a target whose native ops hold `BitMatOr`.
+    UnionColumns(L),
+    /// `x` by the one matrix whose columns are `low` and `high`, joined by or.
+    UnionProduct {
+        low: L,
+        high: L,
+        x: L,
+    },
     Uniform {
         base: P,
         element: u64,
     },
 }
 
-/// A table op handed to a target with no instruction for it.
-/// `passes::legalize_back` writes every such op in word arithmetic for a target
-/// whose `NATIVE` lacks it, so this is a bypassed pipeline, not a kernel to
-/// refuse.
+/// An optional word op handed to a target with no instruction for it.
+/// `passes::legalize_back` writes every such node in word arithmetic for a
+/// target whose `NATIVE` lacks it, and `Selector::combine` does for a fold's
+/// step, so this is a bypassed pipeline, not a kernel to refuse.
 #[cold]
 #[inline(never)]
 pub(crate) fn not_native(op: &str) -> ! {
@@ -101,6 +135,11 @@ pub(crate) trait Selection: Sized {
     type Arm;
     type Loop;
     const COLUMN_BATCHES: u32 = 1;
+    /// The optional word ops (`Lookup`, `Popcount`, `UAddSat`, the bit matrix
+    /// products) every machine this target names has an instruction for.
+    /// [`Selection::lane`] is never handed one outside it, but for what a CPU's
+    /// extensions add (`emit::native_ops`).
+    const NATIVE: OpSet;
     fn index(&mut self, value: u32) -> Self::Index;
     fn coordinate(&mut self, index: Self::Index) -> Self::Lane;
     fn advance(&mut self, index: Self::Index, stride: u32) -> Self::Index;
@@ -515,8 +554,7 @@ impl<B: Selection> Selector<'_, B> {
                         self.binders.pop();
                         let mut sums = Vec::with_capacity(acc.len());
                         for (a, (_, frame)) in acc.into_iter().zip(batches.iter_mut()) {
-                            let sum =
-                                self.binary(legal(source.combine_op()), a, frame.lanes[&body])?;
+                            let sum = self.combine(source, a, frame.lanes[&body])?;
                             assert!(frame.lanes.insert(d.value, sum).is_none());
                             sums.push(sum);
                         }
@@ -680,6 +718,30 @@ impl<B: Selection> Selector<'_, B> {
                 let x = self.lookup(*x);
                 self.lane(LaneOp::Popcount(x))?
             }
+            ScheduledOp::SaturatingAdd(a, b) => {
+                let (a, b) = (self.lookup(*a), self.lookup(*b));
+                self.lane(LaneOp::SaturatingAdd(a, b))?
+            }
+            ScheduledOp::MatrixRows(pair, m0, m1) => {
+                let (pair, m0, m1) = (*pair, self.lookup(*m0), self.lookup(*m1));
+                self.lane(LaneOp::MatrixRows { pair, m0, m1 })?
+            }
+            ScheduledOp::MatrixProduct(rows, x) => {
+                let (rows, x) = (self.lookup(*rows), self.lookup(*x));
+                self.lane(LaneOp::MatrixProduct { rows, x })?
+            }
+            ScheduledOp::LanewiseMatrixProduct(low, high, x) => {
+                let [low, high, x] = [low, high, x].map(|&id| self.lookup(id));
+                self.lane(LaneOp::LanewiseMatrixProduct { low, high, x })?
+            }
+            ScheduledOp::UnionColumns(word) => {
+                let word = self.lookup(*word);
+                self.lane(LaneOp::UnionColumns(word))?
+            }
+            ScheduledOp::UnionProduct(low, high, x) => {
+                let [low, high, x] = [low, high, x].map(|&id| self.lookup(id));
+                self.lane(LaneOp::UnionProduct { low, high, x })?
+            }
         };
         self.bind(def.value, value);
         Ok(())
@@ -801,7 +863,7 @@ impl<B: Selection> Selector<'_, B> {
                     .expect("reduction body");
                 self.binders.pop();
 
-                let sum = self.binary(legal(fold.combine_op()), acc, value)?;
+                let sum = self.combine(fold, acc, value)?;
                 let stride = self.constant(Lit::Real(
                     range.map_or(UNIT_STRIDE, |range| range.stride) as f32,
                 ))?;
@@ -835,6 +897,27 @@ impl<B: Selection> Selector<'_, B> {
 
     fn binary(&mut self, op: BinaryOp, a: B::Lane, b: B::Lane) -> Result<B::Lane, CompileError> {
         self.lane(LaneOp::Binary(op, a, b))
+    }
+
+    /// One step of `fold`'s loop: `acc ⊕ value`. The loop's operation is no
+    /// node of the program, so `legalize_back` never met it: a saturating add
+    /// this target has no instruction for is written in word arithmetic here,
+    /// by the expansion that pass uses.
+    fn combine(
+        &mut self,
+        fold: Fold,
+        acc: B::Lane,
+        value: B::Lane,
+    ) -> Result<B::Lane, CompileError> {
+        let op = fold.combine_op();
+        if op != OpKind::UAddSat {
+            return self.binary(legal(op), acc, value);
+        }
+        if B::NATIVE.contains(op) {
+            return self.lane(LaneOp::SaturatingAdd(acc, value));
+        }
+        let ones = self.constant(Lit::Int(!0))?;
+        saturating_add_in_words([acc, value], ones, |op, a, b| self.binary(legal(op), a, b))
     }
 
     fn frame(&mut self) -> &mut Frame<B> {

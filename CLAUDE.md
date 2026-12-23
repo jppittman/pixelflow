@@ -400,10 +400,12 @@ Decided once per process, at the first compile, by `pixelflow_codegen::isa::dete
 (`pixelflow-codegen/src/isa/`): on x86-64 the widest of AVX-512 (needs `avx512f`,
 `avx512dq` and `avx512bw`) and AVX2 (needs `avx2` and `fma` — the floor; a host below it is
 refused with the missing feature named), on aarch64 NEON. There is no SSE2 tier
-and no scalar fallback. `PIXELFLOW_ISA=avx2|avx512|neon` picks a narrower tier
-the host can also run (diagnosis, and how `xtask isa-matrix` runs both x86
-backends on one machine); naming one the host cannot run is refused, never
-downgraded. The width follows the tier (`pixelflow_codegen::jit_vector_bytes()`)
+and no scalar fallback. GFNI, which no tier implies, is probed on its own, and the
+tier plus that extension is the *target*. `PIXELFLOW_ISA=avx2|avx2+gfni|avx512|avx512+gfni|neon`
+names a target exactly (a bare tier has no extension) among those
+the host can run (diagnosis, and how `xtask isa-matrix` runs every x86
+target on one machine); naming one the host cannot run is refused, never
+downgraded. Ahead-of-time code uses only what its tier guarantees (`aot.rs`). The width follows the tier (`pixelflow_codegen::jit_vector_bytes()`)
 and nothing else in the workspace holds one. See
 docs/codegen/2026-09-22-the-isa-is-decided-at-startup.md.
 
@@ -570,8 +572,8 @@ handle.send(Message::Data(MyDataMsg))?;           // Lowest (backpressure)
 
 ## Debugging Pitfalls
 
-- **Different kernels on two machines**: the tier is the CPU's, so an AVX-512 host and an AVX2 host emit different code by design. `PIXELFLOW_ISA=avx2` on the wider host reproduces the narrower one; the `pixelflow-pipeline` journal's fingerprint records the tier a measurement ran on.
-- **Unexpectedly slow**: the tier is not a build setting, so `RUSTFLAGS`/`target-cpu` change nothing about the emitted kernels. Check `PIXELFLOW_ISA` is not set to a narrower tier than the host has; `core-term` logs the tier it selected at startup. There is no scalar tier to "fall back" to — see `xtask isa-matrix`.
+- **Different kernels on two machines**: the tier is the CPU's, so an AVX-512 host and an AVX2 host emit different code by design. `PIXELFLOW_ISA=avx2` on the wider host reproduces the narrower one, and `PIXELFLOW_ISA=avx512` a host with no GFNI; the `pixelflow-pipeline` journal's fingerprint records the target a measurement ran on.
+- **Unexpectedly slow**: the tier is not a build setting, so `RUSTFLAGS`/`target-cpu` change nothing about the emitted kernels. Check `PIXELFLOW_ISA` is not set to a narrower tier than the host has; `core-term` logs the target it selected at startup. There is no scalar tier to "fall back" to — see `xtask isa-matrix`.
 - **"this CPU lacks `avx2`" at startup**: the floor. The JIT emits AVX2+FMA or AVX-512 on x86-64 and nothing narrower; the refusal names the feature, and there is no override that lowers it.
 - **Cocoa main thread panic**: Ensure `pixelflow_runtime::run()` called from `fn main()`, not a spawned thread.
 - **Looking for `Field`**: there is none. pixelflow-core holds no vector; the width is the JIT's (`pixelflow_codegen::jit_vector_bytes()`). Compose `Kernel` values and collapse them; there is no per-batch value to hold.

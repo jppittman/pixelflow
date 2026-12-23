@@ -791,10 +791,9 @@ fn print_header(font_path: &str, font_bytes: &[u8]) {
         fnv1a64(HARNESS_SOURCE.as_bytes()),
         fnv1a64(TYPICAL_SOURCE.as_bytes())
     );
-    let isa = pixelflow_codegen::isa::detect();
     println!(
         "# isa {} ({} byte vectors)",
-        isa.name(),
+        pixelflow_codegen::isa::target_name(),
         pixelflow_codegen::jit_vector_bytes()
     );
     println!("# cpu {}", cpu_model());
@@ -934,7 +933,7 @@ fn frame_mode(font: &Font, font_path: &str, font_bytes: &[u8]) {
         "isa\tcores\tpath\tgrid\tcell\tthreads\tworkers\tcontent\tmedian_ms\tp90_ms\tmin_ms\tallocs_per_frame\tfill_us"
     );
 
-    let isa = pixelflow_codegen::isa::detect().name();
+    let isa = pixelflow_codegen::isa::target_name();
     let cores = cores();
     for (&height, counts) in heights.iter().zip(&counts) {
         let cell = CellSize::at_height(height);
@@ -1031,7 +1030,7 @@ impl ZoomRun<'_> {
         );
         format!(
             "{}\t{}\tatlas\t{name}\t{}\t{}\t{}\t{}\t{}\t{face_ms:.1}\t{program_ms:.1}\t{:.1}\t{first_frame_ms:.1}\t{:.1}\t{}\t{entries}",
-            pixelflow_codegen::isa::detect().name(),
+            pixelflow_codegen::isa::target_name(),
             cores(),
             cell.label(),
             view.grid.label(),

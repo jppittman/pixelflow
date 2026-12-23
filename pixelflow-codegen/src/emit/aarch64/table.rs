@@ -63,6 +63,9 @@ pub(in crate::emit) enum Alu {
     MulI32 = 0x4EA0_9C00,
     Smin = 0x4EA0_6C00,
     Smax = 0x4EA0_6400,
+    /// Unsigned and saturating.
+    Uqadd = 0x6EA0_0C00,
+    Umin = 0x6EA0_6C00,
     Eor = 0x6E20_1C00,
     /// `tbl dst.16b, {a.16b}, b.16b`: each byte of `b` replaced by that byte
     /// of `a`. A byte past fifteen reads zero, and none reaches it here.

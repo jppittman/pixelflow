@@ -108,7 +108,11 @@ pub fn template_may_name(kind: OpKind) -> bool {
         | OpKind::Sar
         | OpKind::Popcount
         | OpKind::Lookup
-        | OpKind::RawLookup => false,
+        | OpKind::RawLookup
+        | OpKind::UAddSat
+        | OpKind::UMin
+        | OpKind::BitMatXor
+        | OpKind::BitMatOr => false,
     }
 }
 
@@ -147,9 +151,9 @@ impl Vocabulary {
     ///   or-fold, builds a `u32` pixel per lane; the production frame kernel
     ///   compiles with no CSE across its four channels unless these enter the
     ///   e-graph.
-    /// - The word arithmetic, `BitXor`..`Sar` and `Popcount`, joins them for
-    ///   the same reason: a kernel over packed words shares its subterms only
-    ///   if they are held. So does `Lookup`, a table read over words, held
+    /// - The word arithmetic, `BitXor`..`Sar`, `Popcount`, `UAddSat`,
+    ///   `UMin` and the bit matrix products, joins them for the same reason: a kernel over packed words
+    ///   shares its subterms only if they are held. So does `Lookup`, a table read over words, held
     ///   opaque like `Gather`: no fold can see through its table.
     ///
     /// No rewrite rule targets any of them, but admission is not fold-opacity:
@@ -187,6 +191,10 @@ impl Vocabulary {
                     | OpKind::Sar
                     | OpKind::Popcount
                     | OpKind::Lookup
+                    | OpKind::UAddSat
+                    | OpKind::UMin
+                    | OpKind::BitMatXor
+                    | OpKind::BitMatOr
             );
         // Opaque in both: representable as structure (two gathers hash-cons
         // into one e-class iff buffer identity and all three operands match),
@@ -242,7 +250,7 @@ mod tests {
         OpKind::Dwrt,
     ];
 
-    const RUNTIME_ONLY: [OpKind; 17] = [
+    const RUNTIME_ONLY: [OpKind; 21] = [
         OpKind::TruncToInt,
         OpKind::IntToFloat,
         OpKind::IAdd,
@@ -260,6 +268,10 @@ mod tests {
         OpKind::Sar,
         OpKind::Popcount,
         OpKind::Lookup,
+        OpKind::UAddSat,
+        OpKind::UMin,
+        OpKind::BitMatXor,
+        OpKind::BitMatOr,
     ];
 
     fn frozen(vocabulary: Vocabulary) -> Vec<OpKind> {
