@@ -29,7 +29,7 @@ if [[ ${#declared[@]} -eq 0 ]]; then
 fi
 
 declare -A COVERAGE=(
-  [use_cocoa_display]="implicit: macos-latest test/clippy jobs resolve to cocoa by default (build.rs target_os priority)"
+  [use_cocoa_display]="implicit: macos-latest test/clippy jobs in macos.yaml (non-blocking) resolve to cocoa by default (build.rs target_os priority)"
   [use_x11_display]="implicit: ubuntu-latest test/clippy jobs resolve to x11 by default (build.rs target_os priority)"
   [use_web_display]="explicit: wasm32-status job in rust.yaml (non-blocking, tracks a known pre-existing gap)"
 )

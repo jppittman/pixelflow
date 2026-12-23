@@ -69,6 +69,10 @@ PR (branch `revert-failed-postsubmit-<sha7>`), with guards:
 - **Conflicts** — a revert that doesn't apply cleanly becomes an issue
   asking for a manual revert, not a broken branch.
 
+macOS is not part of this for now. It runs once per commit in `macos.yaml`,
+which nothing follows, because a shortage of macOS runners failed the workflow
+that proposes reverts.
+
 Reverts are proposed as PRs, not pushed to `main` directly: presubmit still
 gets to check that the revert itself builds.
 

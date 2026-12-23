@@ -35,7 +35,9 @@ jobs:
       # A failure in one suite must not hide results from the others.
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # macOS is macos.yaml's, for now: a runner shortage failed this
+        # workflow, which is what proposes reverts.
+        os: [ubuntu-latest]
         test-suite: [actor-scheduler, other-crates]
         include:
           - test-suite: actor-scheduler

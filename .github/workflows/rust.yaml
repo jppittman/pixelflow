@@ -39,9 +39,9 @@ jobs:
   # THE EXCEPTION, and it is not a detail: the sentence above is true of a
   # scalar job and FALSE of a matrix one. A job skipped by its own `if` never
   # expands its `strategy`, so it reports ONE check run under the unexpanded
-  # template name -- literally `Test on ${{ matrix.os }}`. The names branch
-  # protection requires, `Test on ubuntu-latest` and `Test on macos-latest`,
-  # are never reported at all, and the CL is blocked forever rather than
+  # template name -- literally `Test on ${{ matrix.os }}`. The name branch
+  # protection requires, `Test on ubuntu-latest`,
+  # is never reported at all, and the CL is blocked forever rather than
   # merged. Every docs-only CL on this repo hit that and sat: #1233, #1207,
   # #1215.
   #
@@ -510,8 +510,8 @@ jobs:
       # Continue running other jobs even if one fails, to see all failures
       fail-fast: false
       matrix:
-        # Test on multiple operating systems
-        os: [ubuntu-latest, macos-latest]
+        # macOS is macos.yaml's, for now; putting it back is adding it here.
+        os: [ubuntu-latest]
 
     env:
       RUSTC_WRAPPER: sccache
@@ -572,21 +572,6 @@ jobs:
           key: cargo-registry-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             cargo-registry-
-
-      # The dedicated `clippy` job below only ever runs on ubuntu-latest
-      # (x86_64), and `cross-target-abi`'s aarch64 leg runs `cargo check`
-      # (no `-D warnings`, and it skips xtask) rather than clippy. So an
-      # aarch64-only lint -- e.g. a `#[cfg(target_arch = "x86_64")]` block
-      # leaving a method dead-code everywhere else -- had no CI job that
-      # could ever see it; it surfaced only on a contributor's own
-      # Apple-Silicon checkout. `macos-latest` is already an aarch64 runner
-      # and this job already builds the workspace here, so a clippy pass
-      # is the cheap way to close that: no new job, no new runner minutes
-      # beyond the lint itself.
-      - name: Run Clippy (macOS/aarch64 coverage)
-        if: needs.change-scope.outputs.docs_only != 'true' && runner.os == 'macOS'
-        shell: bash
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
       # Compile tests first so the run step below is (mostly) pure execution.
       - name: Build tests
@@ -914,84 +899,11 @@ jobs:
         shell: bash
         run: cargo run -p xtask -- isa-matrix --clippy --smoke
 
-  # The `test` job above runs `cargo test` on macos-latest, but that never
-  # exercises a real LaunchServices bundle launch -- `cargo run`/`cargo test`
-  # spawn the binary directly, bypassing the app-bundle launch path entirely.
-  # A prior bug (background threads calling into AppKit unsynchronized with
-  # MetalOps's hand-pumped event queue, fixed via CocoaWaker's dispatch_async
-  # hop onto the main thread -- see pixelflow-runtime/src/platform/waker.rs)
-  # crashed ~2 out of 3 raw launches, 14-22s after startup, and was invisible
-  # to every job above: Linux runners have no window server at all, and even
-  # on macOS, only a real `open`/LaunchServices launch reproduced it. This
-  # job is what would have caught it, and is what stops it from silently
-  # coming back.
-  macos-launch-stability:
-    # Informational while the harness is tuned against real runner timing —
-    # same policy as the WASM status job: keep the signal, don't gate merges
-    # on an unproven check. Flip to blocking once it has a green history.
-    name: macOS launch stability (informational, non-blocking)
-    needs: change-scope
-    if: needs.change-scope.outputs.docs_only != 'true'
-    continue-on-error: true
-    runs-on: macos-latest
-    timeout-minutes: 30
-    env:
-      RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
-      SCCACHE_GHA_ENABLED: "true"
-      # A cache-service error must degrade to no cache, not fail the job:
-      # SCCACHE_SKIP_CACHE_CHECK covers the server's eager startup probe of the GHA backend (the `rustc -vV` incident's path); SCCACHE_IGNORE_SERVER_IO_ERROR covers a running server losing the cache mid-job.
-      SCCACHE_SKIP_CACHE_CHECK: "1"
-      SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-        with:
-          # The app's font is LFS-tracked (.gitattributes), and this is the
-          # only job that runs the real bundle — without the smudge it ships
-          # a 131-byte pointer and the app dies parsing it. Tests escape this
-          # by include_bytes!-ing the fallback font, which .gitattributes
-          # exempts from LFS for exactly that reason.
-          lfs: true
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Set up sccache
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # ratchet:mozilla-actions/sccache-action@v0.0.11
-
-      - name: Cache cargo registry
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-registry-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            cargo-registry-
-
-      - name: Launch the bundled app repeatedly and check for crash reports
-        run: cargo run -p xtask --release -- launch-stability-check
-
-      # The stability check above already fails the job on a crash; this
-      # step exists purely to attach the .ips content to the log so a
-      # failure is diagnosable without re-running locally.
-      - name: Dump any crash reports (only runs if a launch crashed)
-        if: failure()
-        run: |
-          shopt -s nullglob
-          for f in "$HOME/Library/Logs/DiagnosticReports"/CoreTerm-*.ips; do
-            echo "::group::$f"
-            cat "$f"
-            echo "::endgroup::"
-          done
-
   # Every display driver's cfg (use_cocoa_display, use_x11_display,
   # use_web_display) should be verifiably exercised *somewhere* in CI, or its
   # buildability is a total blind spot -- exactly how the now-deleted headless
   # driver went 22-errors-broken without a single red check. Cocoa/X11 are
-  # covered by the `test`/`clippy` jobs above (build.rs's target_os priority
+  # covered by the `test`/`clippy` jobs here and in macos.yaml (build.rs's target_os priority
   # always resolves to one of them there). Nothing above ever targets wasm32,
   # so use_web_display has never been compiled by CI at all.
   #
