@@ -2,8 +2,8 @@
 //! multiplicity before any choice of traversal or hardware. The DAG owns
 //! identity. A matrix describes one fixed choice of sharing.
 use crate::{
-    ExprArena, ExprData, FoldHeader, Kernel, Node, OpKind, SideTable, Variance, kind::OpMap,
-    variance,
+    Bound, ExprArena, ExprData, FoldHeader, Kernel, KnownRange, Lit, Node, OpKind, SideTable,
+    Variance, arena::UniformIdentity, fold::BoundEnd, kind::OpMap, variance,
 };
 use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
 
@@ -38,10 +38,10 @@ impl OperationMatrix {
         &self.rows[row(axes)]
     }
 
-    fn add(&mut self, i: usize, op: OpKind, n: u128) {
-        self.rows[i][op] = self.rows[i][op]
-            .checked_add(n)
-            .expect("operation count exceeds u128");
+    fn add(&mut self, i: usize, op: OpKind, n: u128) -> Result<(), MatrixError> {
+        let cell = &mut self.rows[i][op];
+        *cell = cell.checked_add(n).ok_or(MatrixError::Overflow)?;
+        Ok(())
     }
 
     /// Move counts through an argument map without opening the expression.
@@ -57,7 +57,8 @@ impl OperationMatrix {
         for (i, axes) in ROWS.into_iter().enumerate() {
             let target = row(axes.pullback(arguments));
             for (op, &n) in self.rows[i].iter() {
-                out.add(target, op, n);
+                out.add(target, op, n)
+                    .expect("operation count exceeds u128");
             }
         }
         out
@@ -77,7 +78,9 @@ fn sparse(counts: &OpMap<u32>) -> Box<[Entry]> {
 }
 
 struct Reduction {
-    upper: Option<crate::arena::UniformIdentity>,
+    // A computed end still admits an explicit estimate, but cannot be bound
+    // as an independent trip count. Retain the reason for refusing it.
+    bounds: Result<(Bound<UniformIdentity>, Bound<UniformIdentity>), BoundEnd>,
     header: FoldHeader,
     axes: Variance,
     body: [Box<[Entry]>; ROWS.len()],
@@ -170,23 +173,66 @@ impl OperationSummary {
     pub fn matrix_for(
         &self,
         schedule: FoldSchedule,
-        trips: impl FnMut(FoldHeader) -> u64,
+        mut trips: impl FnMut(FoldHeader) -> u64,
     ) -> OperationMatrix {
+        self.try_matrix(schedule, |_, header| Ok(trips(header)))
+            .expect("operation count exceeds u128")
+    }
+
+    fn fixed(&self) -> OperationMatrix {
         let mut result = OperationMatrix::default();
         for (i, terms) in self.base.iter().enumerate() {
             for entry in terms {
-                result.add(i, entry.op, u128::from(entry.count));
+                result.rows[i][entry.op] = u128::from(entry.count);
             }
         }
+        result
+    }
+
+    fn try_matrix(
+        &self,
+        schedule: FoldSchedule,
+        trips: impl FnMut(usize, FoldHeader) -> Result<u64, MatrixError>,
+    ) -> Result<OperationMatrix, MatrixError> {
+        let mut result = self.fixed();
         resolve(&self.reductions, trips, |_, axes, counts| {
             if !axes.depends_on_binder() {
-                result.accumulate(counts, 1, |own| match schedule {
-                    FoldSchedule::Inline => row(axes),
-                    FoldSchedule::Projected => own,
-                });
+                result.accumulate(counts?, 1, |own| schedule.row(axes, own))?;
             }
-        });
-        result
+            Ok(())
+        })?;
+        Ok(result)
+    }
+
+    /// Retain a factored matrix for rebinding rectangular folds. Only trip
+    /// counts are symbolic here. The caller supplies spatial frequencies and
+    /// operation prices separately, after choosing a legal schedule.
+    ///
+    /// # Errors
+    /// Refuses computed or index-dependent bounds. Neither has an independent
+    /// uniform count. An explicit estimate remains possible via [Self::matrix_for].
+    pub fn symbolic(&self, schedule: FoldSchedule) -> Result<SymbolicMatrix<'_>, MatrixError> {
+        let mut parameters = Vec::new();
+        let mut slots = BTreeMap::new();
+        let mut slot = |id| {
+            *slots.entry(id).or_insert_with(|| {
+                parameters.push(id);
+                parameters.len() - 1
+            })
+        };
+        let mut bounds = Vec::with_capacity(self.reductions.len());
+        for (reduction, r) in self.reductions.iter().enumerate() {
+            let (lo, hi) = r
+                .bounds
+                .map_err(|end| MatrixError::UnsupportedBound { reduction, end })?;
+            bounds.push((lo.map(&mut slot), hi.map(&mut slot)));
+        }
+        Ok(SymbolicMatrix {
+            summary: self,
+            schedule,
+            parameters: parameters.into_boxed_slice(),
+            bounds: bounds.into_boxed_slice(),
+        })
     }
 
     /// Total heap storage of this summary, excluding the owner.
@@ -214,22 +260,120 @@ pub enum FoldSchedule {
     Projected,
 }
 
+impl FoldSchedule {
+    fn row(self, axes: Variance, own: usize) -> usize {
+        match self {
+            Self::Inline => row(axes),
+            Self::Projected => own,
+        }
+    }
+}
+
+/// Why an exact operation matrix is unavailable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MatrixError {
+    /// The indicated end is neither literal nor a direct uniform.
+    UnsupportedBound {
+        /// Child-before-parent ordinal in this summary.
+        reduction: usize,
+        /// The end of the half-open interval.
+        end: BoundEnd,
+    },
+    /// A required bound had no supplied value.
+    Unbound(UniformIdentity),
+    /// The value violates the parameter domain or the fold counter domain.
+    InvalidCount(UniformIdentity),
+    /// An operation multiplicity exceeds u128.
+    Overflow,
+}
+
+/// A piecewise polynomial matrix over the uniform endpoints of rectangular
+/// ranges. For a reduction with trip count `n`, its contribution is
+/// `n * (body + sum(children)) + max(n - 1, 0) * combine`. The retained
+/// reduction DAG keeps products factored, including shared nested folds.
+pub struct SymbolicMatrix<'a> {
+    summary: &'a OperationSummary,
+    schedule: FoldSchedule,
+    parameters: Box<[UniformIdentity]>,
+    bounds: Box<[(Bound<usize>, Bound<usize>)]>,
+}
+
+impl SymbolicMatrix<'_> {
+    /// Distinct uniform identities needed to bind this matrix.
+    #[must_use]
+    pub fn parameters(&self) -> &[UniformIdentity] {
+        &self.parameters
+    }
+
+    /// Substitute each bound uniform once. No kernel traversal, extraction
+    /// or code generation occurs. The returned matrix can be repriced for
+    /// different extents and targets without rebinding.
+    ///
+    /// # Errors
+    /// Reports missing or invalid counts and arithmetic overflow. A reversed
+    /// dynamic range is empty, as it is in the expression.
+    pub fn bind(
+        &self,
+        mut value: impl FnMut(UniformIdentity) -> Option<f32>,
+    ) -> Result<OperationMatrix, MatrixError> {
+        let mut values = Vec::with_capacity(self.parameters.len());
+        for &id in &self.parameters {
+            let supplied = value(id).ok_or(MatrixError::Unbound(id))?;
+            values.push(
+                id.admit(supplied)
+                    .map_err(|_| MatrixError::InvalidCount(id))?,
+            );
+        }
+        self.summary.try_matrix(self.schedule, |i, header| {
+            let (lo, hi) = self.bounds[i];
+            let (lo, hi) = Bound::discover(lo, hi, |i| Some(Lit::Real(values[i])))
+                .expect("a real uniform has the sort of a fold bound");
+            if let Some(i) = lo.value().or(hi.value()) {
+                return Err(MatrixError::InvalidCount(self.parameters[i]));
+            }
+            let range = KnownRange::of(header.fold(), lo, hi)
+                .expect("both fold bounds have resolved to counts");
+            Ok(range.len())
+        })
+    }
+}
+
 impl OperationMatrix {
-    fn accumulate(&mut self, other: &Self, times: u128, target: impl Fn(usize) -> usize) {
+    fn accumulate(
+        &mut self,
+        other: &Self,
+        times: u128,
+        target: impl Fn(usize) -> usize,
+    ) -> Result<(), MatrixError> {
         for (i, ops) in other.rows.iter().enumerate() {
             for (op, &count) in ops.iter() {
                 if count != 0 {
                     self.add(
                         target(i),
                         op,
-                        times
-                            .checked_mul(count)
-                            .expect("nested fold work exceeds u128"),
-                    );
+                        times.checked_mul(count).ok_or(MatrixError::Overflow)?,
+                    )?;
                 }
             }
         }
+        Ok(())
     }
+}
+
+fn endpoints(
+    arena: &ExprArena,
+    node: Node<'_, ExprData>,
+    header: FoldHeader,
+) -> Result<(Bound<UniformIdentity>, Bound<UniformIdentity>), BoundEnd> {
+    let (lo, hi) = header.attach(node.children().skip(1));
+    let identify = |bound: Bound<Node<'_, ExprData>>, end| match bound {
+        Bound::Lit(n) => Ok(Bound::Lit(n)),
+        Bound::Value(n) => match *n.get() {
+            ExprData::Uniform(slot) => Ok(Bound::Value(arena.uniform_decl(slot).id)),
+            _ => Err(end),
+        },
+    };
+    Ok((identify(lo, BoundEnd::Lo)?, identify(hi, BoundEnd::Hi)?))
 }
 
 fn reductions<'a>(
@@ -257,20 +401,8 @@ fn reductions<'a>(
         }
         ids[node] = Some(reductions.len());
         register(node);
-        let fold = header.fold();
-        let upper = match (header.lo(), header.hi(), &*node.kids()) {
-            (crate::Bound::Lit(0), crate::Bound::Value(()), [_, end])
-                if fold == crate::Fold::new(fold.monoid(), fold.binder()) =>
-            {
-                match *end.get() {
-                    ExprData::Uniform(slot) => Some(arena.uniform_decl(slot).id),
-                    _ => None,
-                }
-            }
-            _ => None,
-        };
         reductions.push(Reduction {
-            upper,
+            bounds: endpoints(arena, node, header),
             header,
             axes: scopes[node],
             body: ops.map(|row| sparse(&row)),
@@ -280,39 +412,65 @@ fn reductions<'a>(
     reductions
 }
 
+impl Reduction {
+    // Project the two local coefficients separately, even when the combine
+    // operation also occurs in the body. A cell sums at most four u32 counts
+    // times a u64 and one u64 combine count. Only nesting can exceed u128.
+    fn local(&self, schedule: FoldSchedule, steps: u64, combines: u64) -> OperationMatrix {
+        let axes = self.axes.without(Variance::BINDERS);
+        let mut result = OperationMatrix::default();
+        for (i, entries) in self.body.iter().enumerate() {
+            let target = schedule.row(axes, i);
+            for entry in entries {
+                result.rows[target][entry.op] += u128::from(steps) * u128::from(entry.count);
+            }
+        }
+        result.rows[row(axes)][self.header.fold().combine_op()] += u128::from(combines);
+        result
+    }
+
+    fn evaluate(
+        &self,
+        n: u64,
+        nested: &[Option<Result<Box<OperationMatrix>, MatrixError>>],
+    ) -> Result<OperationMatrix, MatrixError> {
+        if n == 0 {
+            return Ok(OperationMatrix::default());
+        }
+        let mut m = self.local(FoldSchedule::Projected, n, n - 1);
+        for &child in &self.children {
+            let counts = nested[child]
+                .as_ref()
+                .expect("inner fold needs its remaining binder")
+                .as_deref()
+                .map_err(|&error| error)?;
+            m.accumulate(counts, u128::from(n), core::convert::identity)?;
+        }
+        Ok(m)
+    }
+}
+
 // Both the per-site planner and the retained summary use this contraction.
 // A child free in an outer binder contributes once per outer trip. A closed
 // child already has an independent charge, even when several folds read it.
 fn resolve(
     reductions: &[Reduction],
-    mut trips: impl FnMut(FoldHeader) -> u64,
-    mut visit: impl FnMut(usize, Variance, &OperationMatrix),
-) {
-    let mut nested: Vec<Option<Box<OperationMatrix>>> = Vec::with_capacity(reductions.len());
+    mut trips: impl FnMut(usize, FoldHeader) -> Result<u64, MatrixError>,
+    mut visit: impl FnMut(
+        usize,
+        Variance,
+        Result<&OperationMatrix, MatrixError>,
+    ) -> Result<(), MatrixError>,
+) -> Result<(), MatrixError> {
+    let mut nested = Vec::with_capacity(reductions.len());
     for (i, r) in reductions.iter().enumerate() {
-        let mut m = OperationMatrix::default();
-        let n = u128::from(trips(r.header));
-        if n != 0 {
-            let axes = row(r.axes.without(Variance::BINDERS));
-            m.add(axes, r.header.fold().combine_op(), n - 1);
-            for (j, entries) in r.body.iter().enumerate() {
-                for entry in entries {
-                    m.add(j, entry.op, n * u128::from(entry.count));
-                }
-            }
-            for &child in &r.children {
-                m.accumulate(
-                    nested[child]
-                        .as_deref()
-                        .expect("inner fold needs its remaining binder"),
-                    n,
-                    core::convert::identity,
-                );
-            }
-        }
-        visit(i, r.axes, &m);
-        nested.push(r.axes.depends_on_binder().then(|| Box::new(m)));
+        // Propagate overflow only when a reader demands this fold. An empty
+        // enclosing fold contributes zero even if its body would overflow.
+        let m = r.evaluate(trips(i, r.header)?, &nested);
+        visit(i, r.axes, m.as_ref().map_err(|&error| error))?;
+        nested.push(r.axes.depends_on_binder().then(|| m.map(Box::new)));
     }
+    Ok(())
 }
 
 /// Visit the matrix of each fold on a linked arena. Each operation keeps
@@ -324,12 +482,20 @@ fn resolve(
 pub fn visit_fold_work<'a>(
     arena: &'a ExprArena,
     scopes: &SideTable<Variance>,
-    trips: impl FnMut(FoldHeader) -> u64,
+    mut trips: impl FnMut(FoldHeader) -> u64,
     mut visit: impl FnMut(Node<'a, ExprData>, &OperationMatrix),
 ) {
     let mut nodes = Vec::new();
     let reductions = reductions(arena, scopes, |_| true, |n| nodes.push(n));
-    resolve(&reductions, trips, |i, _, matrix| visit(nodes[i], matrix));
+    resolve(
+        &reductions,
+        |_, h| Ok(trips(h)),
+        |i, _, matrix| {
+            visit(nodes[i], matrix?);
+            Ok(())
+        },
+    )
+    .expect("operation count exceeds u128");
 }
 
 // Child-before-parent walk over the distinct operations discharged by
@@ -412,21 +578,14 @@ impl OperationSummary {
         let [r] = &*self.reductions else {
             return Err(UniformLoopError::FoldCount);
         };
-        if r.upper != Some(bound.identity()) {
+        if r.bounds != Ok((Bound::Lit(0), Bound::Value(bound.identity()))) {
             return Err(UniformLoopError::Range);
         }
-        let fixed = self.matrix(|_| 0);
-        let mut step = OperationMatrix::default();
-        for e in r.body.iter().flatten() {
-            step.add(row(r.axes), e.op, u128::from(e.count));
-        }
-        let mut combine = OperationMatrix::default();
-        combine.add(row(r.axes), r.header.fold().combine_op(), 1);
         Ok(UniformLoop {
             result: self.result,
-            fixed,
-            step,
-            combine,
+            fixed: self.fixed(),
+            step: r.local(FoldSchedule::Inline, 1, 0),
+            combine: r.local(FoldSchedule::Inline, 0, 1),
             axes: r.axes,
         })
     }

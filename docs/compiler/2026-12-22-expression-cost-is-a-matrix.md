@@ -310,6 +310,23 @@ misleading anchor, a singular origin, a discontinuity and both budgets.
 
 ### Bind-time scope
 
+[OperationSummary::symbolic](../../pixelflow-ir/src/operations.rs) retains
+the selected projection and a factored matrix over all direct uniform
+endpoints. For a rectangular reduction with trip count `n`, its matrix is
+
+```text
+n × (body + sum(index-dependent child matrices)) + max(n − 1, 0) × combine
+```
+
+Closed children keep their own charge. A nested body may thus contribute
+`N × M` operations while its inner combiner contributes `N × max(M − 1, 0)`.
+This is piecewise polynomial in the bounds. Binding reads each required
+uniform identity once and uses the language's range and stride rules.
+A missing or invalid count, a computed or triangular bound, or a count
+overflow returns an error. Reprice the bound matrix through `Frequencies`
+without reopening the expression. This interface leaves the choice of
+schedule and any explicit trip estimates to its caller.
+
 [Uniform strip specialization](../../pixelflow-search/src/runtime/tiles/uniform_strip.rs)
 currently accepts one X-only fold over `0..N`. The [end-to-end
 test](../../pixelflow-core/tests/uniform_strip.rs) prepares the entries
@@ -323,6 +340,7 @@ and compiler search budgets remain separate concerns.
 Run the checks with
 
 ```sh
+cargo test -p pixelflow-ir --test operations
 cargo test -p pixelflow-search --lib runtime::tiles
 cargo test -p pixelflow-pipeline --test separation -- --nocapture
 cargo test -p pixelflow-core --test uniform_strip
