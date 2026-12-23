@@ -53,8 +53,8 @@ naturally has no new sweep to observe.
 The [coefficient table](../../pixelflow-search/src/egraph/decision/coefficients.rs)
 gives every matrix weight a pair of names. `observation.site.row()` is
 the field path on `SearchModel`. The column is the matching name from
-`observation.columns`. Tree and shared members draw from the same
-`costs.extraction.member` row. Frame and tile observations draw from
+`observation.columns`. Tree and shared members use the same
+`costs.extraction.member` and `costs.extraction.member_tie` rows. Frame and tile observations draw from
 different rows even if the underlying backend charges the same amount.
 
 ```rust
@@ -70,7 +70,7 @@ assert_eq!(stock.calls.hold.shared_factors, 0);
 
 A partial update works too. Unknown or duplicate keys reject the update.
 The original model, including any observer and its cache settings, stays
-unchanged. The table currently has 44 rows and 287 unsigned 32-bit weights.
+unchanged. The table currently has 45 rows and 293 unsigned 32-bit weights.
 Zero weights are exported too. Hardware operation prices, the input
 priority observed for each rule, explicit limits and backend product
 rates remain separately typed. The export covers the matrix coefficients
@@ -175,7 +175,8 @@ using the same demand, sharing, lattice and op prices before comparison.
 | `node` | Op work times evaluation count, split into constant, X, Y, XY and other dependencies, plus operand uses and call counts | Sum the disjoint work buckets |
 | `trips` | Full-width prior, which endpoints are known, and a literal upper endpoint | Use the prior of 32 or the configured fallback for dynamic ranges |
 | `guard` | Mean arm cost rounded up, plus the incremental cost of executing both | One arm on average when demand is unknown |
-| `member` | Pass work, local work, distinct dependencies and evaluation count | Lowest estimated work. Equal ranks retain the incumbent |
+| `member` | Pass work, local work, distinct dependencies, evaluation count and critical path | Lowest estimated work |
+| `member_tie` | The same five inputs, compared only at equal primary scores | Shortest critical path |
 | `run_shared` and `keep_tree` | Fixed overhead, live classes, selected nodes and repeated work | Attempt the sharing-aware pass. Ties run it |
 | `choice` | Settled DAG work, settled tree work and distinct selected nodes | Least DAG work, with tree winning ties |
 | `refine_round` and `keep_witness` | Reachable classes, completed rounds and swaps accepted last round | Continue external refinement until no strict improvements remain or ten rounds finish |
@@ -193,9 +194,25 @@ operation prices 3 and 2 and a dependency coefficient of 2, the ranks
 are 5 and 6. The parent of the winning addition pays 3. Propagating 5
 would charge a search preference again at every ancestor.
 
+The default pair of scores is `[work, critical_path]`. At four units per
+addition on a point lattice, `((a+b)+c)+d` scores `[12, 12]` and
+`(a+b)+(c+d)` scores `[12, 8]`. The balanced expression wins. Change
+`("costs.extraction.member_tie", "critical_path")` to zero and both
+score `[12, 0]`. Production keeps the first available candidate. The
+measured path remains available to its parent even at zero weight.
+These rows only compare expressions already admitted to the class.
+
+The extractor compares primary scores first. This preserves the cost
+ordering at every scale without needing a large multiplier. Unobserved
+default rows simply select two input columns. With an observer attached,
+both passes report both complete rows for each priced member.
+
 [Local fixed-point refinement](../../pixelflow-search/src/egraph/extract/fixed_point.rs)
-requires a strictly better rank in one class and no worse rank in its
-affected readers. Every accepted witness remains acyclic. External swap
+requires a strictly better pair in one class and no worse pair in its
+affected readers. For ordinary operations, a child's work and path give
+lower bounds on its parent's work and path. The same two rows price these
+bounds with zeroes for the other inputs. Guards and folds can discount
+operands and skip that pruning step. Every accepted witness remains acyclic. External swap
 refinement requires strict improvement by the supplied objective and
 retains its pass limit. The reach-set memory ceiling also remains hard.
 `TreeOnly` with absent shared-pass statistics means the policy skipped
@@ -279,8 +296,9 @@ change that alters which calls were admitted changes the insertion key.
 Masked and guided runs stay outside this cache.
 
 [Witness replay](../../pixelflow-search/src/egraph/witness.rs) uses the
-production driver with a recorder. It reports both physical work and
-the rank by which a candidate was selected. A skipped pass creates no
+production driver with a recorder. It reports physical work and the
+ordered pair of scores through `CandidateTable::key_of`. A tie requires
+agreement on both scores. A skipped pass creates no
 phantom losing term. Analytic proof procedures, equivalence checks,
 external scoring functions and offline exact solvers keep their own
 mathematical contracts.

@@ -34,12 +34,13 @@
 ## Contract
 - `Optimizer` runs a `RuleSet` under a `Budget`. [Extraction](extract.rs) settles a tree candidate.
   The sharing-aware pass runs by default. Reprice both settled DAGs with the same
-  [cost function](cost.rs) and shape. A tie keeps the tree. Member rank guides a local
-  choice, with max-plus critical-path latency (`ChoiceCost::critical_path`, matching
-  `CostModel::critical_path_cost`) breaking equal-rank ties. Only selected physical work
-  propagates to its consumers.
+  [cost function](cost.rs) and shape. A tie keeps the tree. Within a class compare the
+  `member` and `member_tie` rows in order. The defaults minimize work first and max-plus
+  critical-path latency second. Consumers inherit physical work and latency independently
+  of the two scores. The [fixed point](extract/fixed_point.rs) uses the same pair for
+  improvement, pruning and rollback.
 - Exploration settings partition frozen graphs. Extraction coefficients can reprice the same
-  graph. [Witness replay](witness.rs) records the choices of the production extractor.
+  graph. [Witness replay](witness.rs) records both scores. It reports a tie only when both agree.
 - `Selection` requires a member for each reachable class and rejects missing, cyclic or invalid choices.
   A fold charges bounds once, its body per trip and its combines. The default prior for an unknown
   range is 32 trips. A surviving derivative carries a legalization charge.

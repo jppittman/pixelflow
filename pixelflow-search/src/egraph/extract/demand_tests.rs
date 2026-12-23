@@ -64,12 +64,24 @@ fn late_finite_guard_beats_the_first_exit_from_a_cycle() {
     g.union(a, other_a);
     g.union(b, other_b);
     g.rebuild();
-    let (tree, shared) = extract_dag_objectives(&g, g.find(a), &costs(), LatticeShape::POINT);
-    for answer in [tree, shared] {
-        assert_eq!(answer.dag_cost, 52);
-        assert_eq!(answer.total_cost, 52);
-        assert_eq!(answer.to_arena(g.as_frozen()).0.len(), 5);
-    }
+    let check = |costs: &CostModel| {
+        let (tree, shared) = extract_dag_objectives(&g, g.find(a), costs, LatticeShape::POINT);
+        for answer in [tree, shared] {
+            assert_eq!(answer.dag_cost, 52);
+            assert_eq!(answer.total_cost, 52);
+            assert_eq!(answer.to_arena(g.as_frozen()).0.len(), 5);
+        }
+    };
+    let mut model = costs();
+    check(&model);
+    // Force a tie on the primary row. The late improvement is entirely
+    // in the secondary score, despite its longer critical path.
+    model.extraction.member = decision::member::Weights::ZERO;
+    model.extraction.member_tie = decision::member::Weights {
+        work: 1,
+        ..decision::member::Weights::ZERO
+    };
+    check(&model);
 }
 
 #[test]

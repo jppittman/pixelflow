@@ -484,6 +484,39 @@ impl<'a> Problem<'a> {
         self.graph
     }
 
+    /// Resolve an operand against the distinct children of its candidate.
+    pub(crate) fn child(self, candidate: Candidate, operand: EClassId) -> Child {
+        let class = self.egraph.find(operand);
+        *self
+            .graph
+            .children(candidate)
+            .iter()
+            .find(|child| self.graph.class(child.live) == class)
+            .expect("an operand's class is in its candidate's row")
+    }
+
+    /// Restore operand order and multiplicity for tree work and critical path.
+    /// When every operand is distinct, the row is already in operand order.
+    #[inline]
+    pub(crate) fn operands<'b>(
+        self,
+        candidate: Candidate,
+        node: &'b super::node::ENode,
+    ) -> impl Iterator<Item = Live> + Clone + 'b
+    where
+        'a: 'b,
+    {
+        debug_assert_eq!(self.egraph.node(self.graph.node_id(candidate)), node);
+        let operands = node.children_slice();
+        let row = self.graph.children(candidate);
+        operands.iter().enumerate().map(move |(i, &operand)| {
+            if row.len() == operands.len() {
+                return row[i].live;
+            }
+            self.child(candidate, operand).live
+        })
+    }
+
     /// The canonical class extraction starts from.
     pub(crate) fn root(self) -> EClassId {
         self.graph.root
@@ -556,4 +589,32 @@ fn reach_in_post_order(egraph: &FrozenGraph, root: EClassId) -> Vec<EClassId> {
     }
 
     order
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Frozen;
+    use crate::egraph::{EGraph, ENode};
+    use pixelflow_ir::OpKind;
+
+    #[test]
+    fn operand_order_survives_distinct_and_repeated_children() {
+        let mut g = EGraph::new();
+        let [x, y, z] = [0, 1, 2].map(|i| g.add(ENode::Var(i)));
+        for args in [[z, y, x], [z, y, z], [x, x, y], [x, x, x]] {
+            let root = g.add(ENode::apply(OpKind::MulAdd, &args));
+            let frozen = Frozen::new(g.as_frozen(), root);
+            let problem = frozen.problem();
+            let graph = problem.graph();
+            let c = graph
+                .candidate(graph.root_live(), 0)
+                .expect("the root member");
+            let node = problem.egraph().node(graph.node_id(c));
+            let actual: Vec<_> = problem
+                .operands(c, node)
+                .map(|live| graph.class(live))
+                .collect();
+            assert_eq!(actual, args);
+        }
+    }
 }
