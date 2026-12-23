@@ -71,6 +71,8 @@ mod x86_64;
 
 // The whole public surface: the driver (it lives in pipeline.rs, and keeps
 // this path), what it hands back, and the counts inside that.
+#[cfg(feature = "schedule-experiment")]
+pub use crate::pipeline::compile_term_with_schedule;
 pub use crate::pipeline::{compile, compile_term};
 pub use executable::{CompiledKernel, Page, StaticKernel};
 pub use traffic::{EmitTraffic, ScopeTraffic, Trips};

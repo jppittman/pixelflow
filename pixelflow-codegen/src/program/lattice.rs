@@ -10,10 +10,11 @@
 //!
 //! ```text
 //! collapse(f) = f(x0 + i + l, y0 + j)             i, j, l the traversal's binders
-//! walk        = fold_{j∈[0,h)} (   fold_{i∈[0,w−r) step L} store L lanes
+//! rows        = fold_{j∈[0,h)} (   fold_{i∈[0,w−r) step L} store L lanes
 //!                                ; fold_{i∈[w−r,w−r+1)}    store r lanes )
 //!                 (the first arm only when w − r > 0, the second only when r > 0,
 //!                  the `;` only when both exist)
+//! columns     = fold_{i∈[0,w) step L} fold_{j∈[0,h)} store L lanes     (r = 0)
 //! ```
 //!
 //! `w × h` is the extent, `L` the lanes, `r = w % L`. This is the monadic
@@ -31,6 +32,7 @@ use pixelflow_ir::arena::{COORD_AXES, ExprArena, ExprId, UniformDecl, UniformId}
 use pixelflow_ir::fold::Binder;
 use pixelflow_ir::kind::OpKind;
 use pixelflow_ir::variance::Variance;
+pub(super) use pixelflow_search::runtime::tiles::sweep::SweepOrder;
 
 /// The domain a collapse tabulates a kernel over: its extent, and the origin
 /// the call supplies. `LatticeShape` is "the compile-time half of
@@ -48,6 +50,8 @@ pub(crate) struct Domain {
 /// count with, the extent, and the lanes per batch.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Traversal {
+    /// Outer sweep of the rectangular domain.
+    pub(crate) order: SweepOrder,
     /// The row loop's binder.
     pub(crate) row: Binder,
     /// The column loop's binder.
@@ -126,23 +130,38 @@ pub(crate) struct Factored {
     pub(crate) traversal: Traversal,
 }
 
+/// An accepted product binds adjacent batches together. Independent
+/// batches can instead be placed by the target's sweep matrix.
+#[derive(Clone, Copy)]
+pub(crate) enum Batches<'m> {
+    Independent(&'m pixelflow_search::egraph::decision::SearchModel),
+    Product,
+}
+
 /// [`collapse`] as a stage: choose the traversal's binders and spell the
 /// kernel's coordinates through them. `lanes` is the width of the tier the
 /// process chose.
-pub(crate) struct Collapse {
+pub(crate) struct Collapse<'m> {
+    pub(crate) batches: Batches<'m>,
     /// The extent and the origin.
     pub(crate) domain: Domain,
     /// Lanes per batch.
     pub(crate) lanes: u32,
 }
 
-impl Pass for Collapse {
+impl Pass for Collapse<'_> {
     type Input = (ExprArena, ExprId);
     type Output = Factored;
 
     fn run(self, (mut arena, root): Self::Input) -> Result<Self::Output, CompileError> {
         assert!(self.lanes != 0, "collapse: lanes must be nonzero");
-        let (root, traversal) = collapse(&mut arena, root, self.domain, self.lanes);
+        let order = match self.batches {
+            Batches::Product => SweepOrder::Rows,
+            Batches::Independent(model) => {
+                model.sweep_order(&arena, root, self.domain.shape, self.lanes)
+            }
+        };
+        let (root, traversal) = collapse(&mut arena, root, self.domain, self.lanes, order);
         Ok(Factored {
             arena,
             root,
@@ -179,6 +198,7 @@ fn collapse(
     root: ExprId,
     domain: Domain,
     lanes: u32,
+    order: SweepOrder,
 ) -> (ExprId, Traversal) {
     let taken = reachable_taken_binders(arena, root);
     let mut free = (0..Binder::COUNT as u8).filter(|&slot| !taken[slot as usize]);
@@ -213,6 +233,7 @@ fn collapse(
 
     let body = arena.substitute_vars_with(root, &[(0, x), (1, y)]);
     let traversal = Traversal {
+        order,
         row,
         col,
         lane,
@@ -311,6 +332,7 @@ mod tests {
     fn traversal(extent: [u32; 2], lanes: u32) -> Traversal {
         let slot = |n| Binder::from_slot(n).expect("the slot exists");
         Traversal {
+            order: SweepOrder::Rows,
             row: slot(0),
             col: slot(1),
             lane: slot(2),
@@ -345,7 +367,7 @@ mod tests {
         let k = Kernel::x().add(&Kernel::y());
         let mut arena = ExprArena::new();
         let root = arena.splice_term(k.term());
-        let (body, t) = collapse(&mut arena, root, domain([8, 3]), 4);
+        let (body, t) = collapse(&mut arena, root, domain([8, 3]), 4, SweepOrder::Rows);
 
         assert!(!matches!(*arena.at(body), ExprData::Reduce(_)));
         assert!(!reachable_var(&arena, body, 0), "X is substituted away");
@@ -375,7 +397,7 @@ mod tests {
             "test setup: the kernel's own fold binds slot 0"
         );
 
-        let (body, t) = collapse(&mut arena, root, domain([2, 2]), 4);
+        let (body, t) = collapse(&mut arena, root, domain([2, 2]), 4, SweepOrder::Rows);
         assert_eq!(
             [t.row.slot(), t.col.slot(), t.lane.slot()],
             [1, 2, 3],
@@ -411,7 +433,7 @@ mod tests {
         let all_three_read = arena.push_ternary(OpKind::Gather, buf2, x2, y2);
 
         let root = arena.push_binary(OpKind::Add, row_only, all_three_read);
-        let (body, t) = collapse(&mut arena, root, domain([4, 4]), 4);
+        let (body, t) = collapse(&mut arena, root, domain([4, 4]), 4, SweepOrder::Rows);
 
         let v = pixelflow_ir::variance::table(arena.dag());
         let body = arena.at(body);
@@ -465,7 +487,7 @@ mod tests {
         let mut arena = ExprArena::new();
         let r = arena.push_ref(referent);
         let root = arena.push_binary(OpKind::Add, r, r);
-        let _ = collapse(&mut arena, root, domain([2, 2]), 4);
+        let _ = collapse(&mut arena, root, domain([2, 2]), 4, SweepOrder::Rows);
     }
 
     /// A `Dwrt` reaching `collapse` has not been taken with respect to
@@ -478,6 +500,6 @@ mod tests {
         let x = arena.push_var(0);
         let wrt = arena.push_const(0.0);
         let root = arena.push_binary(OpKind::Dwrt, x, wrt);
-        let _ = collapse(&mut arena, root, domain([2, 2]), 4);
+        let _ = collapse(&mut arena, root, domain([2, 2]), 4, SweepOrder::Rows);
     }
 }

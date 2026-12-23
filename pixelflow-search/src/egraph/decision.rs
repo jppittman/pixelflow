@@ -26,6 +26,8 @@ pub struct SearchModel {
     pub calls: DecisionMatrix,
     /// Whether to search column products or reuse an ordinary row program.
     pub columns: columns::Matrix,
+    /// Which spatial sweep should issue the inner stores.
+    pub sweep: crate::runtime::tiles::sweep::Matrix,
     /// Full frame versus proven traversal alternatives.
     pub traversal: crate::runtime::tiles::traversal::Matrix,
     /// Repricing of work across a sequence of frames.
@@ -141,6 +143,10 @@ pub enum Site {
     Cut(OpKind, Variance),
     /// Ordinary traversal over the full frame.
     Frame([u32; 2]),
+    /// Row-major schedule for this rectangle and SIMD width.
+    SweepRows([u32; 2], u32),
+    /// Batch-major schedule for this rectangle and SIMD width.
+    SweepColumns([u32; 2], u32),
     /// A legal tiling.
     Tile([u32; 2]),
     /// One optional expression expansion, by its source position.

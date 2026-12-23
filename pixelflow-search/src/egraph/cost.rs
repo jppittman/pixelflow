@@ -470,6 +470,18 @@ impl CostModel {
         arena: &pixelflow_ir::ExprArena,
         root: pixelflow_ir::ExprId,
     ) -> usize {
+        self.critical_path_until(arena, root, |_| false)
+    }
+
+    /// Stop where the outer scope has already computed an operand. Applies
+    /// to the given graph only. Inside a referenced definition the caller's
+    /// bindings and ready set have no meaning.
+    pub(crate) fn critical_path_until(
+        &self,
+        arena: &pixelflow_ir::ExprArena,
+        root: pixelflow_ir::ExprId,
+        available: impl Fn(pixelflow_ir::Node<'_, pixelflow_ir::ExprData>) -> bool,
+    ) -> usize {
         let mut memo = arena.dag().side_table(None::<usize>);
         let mut stack = alloc::vec![(arena.at(root), false)];
 
@@ -478,6 +490,10 @@ impl CostModel {
                 continue;
             }
             if !children_done {
+                if available(node) {
+                    memo[node] = Some(0);
+                    continue;
+                }
                 stack.push((node, true));
                 for child in node.children() {
                     if memo[child].is_none() {

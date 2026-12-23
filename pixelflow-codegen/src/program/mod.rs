@@ -13,7 +13,7 @@ mod layout;
 mod lower;
 mod ownership;
 mod scopes;
-pub(crate) use lattice::{Collapse, Domain, Factored};
+pub(crate) use lattice::{Batches, Collapse, Domain, Factored};
 pub(crate) use layout::Layout;
 pub(crate) use lower::arena_to_schedule;
 pub(crate) use ownership::Own;

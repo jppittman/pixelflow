@@ -18,6 +18,9 @@
   Repeated-frame planning can also consider an offered read. It accounts for
   surviving readers before crediting eliminated work. [Tile selection](src/runtime/tiles.rs)
   asks the target's `PixelCost` which traversals it supports and retains rows on a tie.
+  For one rectangle the [sweep comparison](src/runtime/tiles/sweep.rs) prices repeated X
+  work, repeated Y work, mixed work and latency, and vector stores. [Codegen](../pixelflow-codegen/src/program/intent.md)
+  supplies the actual SIMD width and binding constraints before scheduling.
 
 - [Work](src/runtime/tiles/work.rs) and [retained summaries](../pixelflow-ir/src/operations.rs) share fold accounting.
   The [coefficient table](src/egraph/decision/coefficients.rs) exports weights and accepts checked updates.

@@ -471,9 +471,13 @@ impl<D: Dialect> Selection for Shader<D> {
         self.lines.push("}".into());
         self.blocks.pop().expect("missing shader block");
     }
-    fn begin_rows(&mut self, scope: LoopScope, index: u32) -> (Loop, u32) {
+    fn begin_sweep(&mut self, scope: LoopScope, index: u32) -> (Loop, u32) {
         assert_eq!(scope.trips, Some(1));
         (Loop::Sample, index)
+    }
+    fn output(&mut self, row: u32, col: u32) -> Address {
+        assert_eq!((row, col), (0, 0));
+        Address::Output
     }
     fn begin_columns(&mut self, scope: LoopScope, row: u32, index: u32) -> (Loop, u32, Address) {
         assert_eq!((scope.trips, row), (Some(1), 0));

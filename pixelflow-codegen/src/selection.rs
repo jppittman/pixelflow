@@ -151,7 +151,11 @@ pub(crate) trait Selection: Sized {
     fn constant_is_rematerializable(&self) -> bool;
     fn open_arm(&mut self, scope: Scope, cond: Self::Lane, arm: IfArm) -> Self::Arm;
     fn close_arm(&mut self, past: Self::Arm);
-    fn begin_rows(&mut self, scope: LoopScope, index: Self::Index) -> (Self::Loop, Self::Index);
+    /// An index-only loop for an outer sweep or for a strided inner store.
+    fn begin_sweep(&mut self, scope: LoopScope, index: Self::Index) -> (Self::Loop, Self::Index);
+    /// Address of one SIMD batch on a caller-supplied pitch.
+    fn output(&mut self, row: Self::Index, col: Self::Index) -> Self::Pointer;
+    /// Contiguous inner batches also carry the output cursor across trips.
     fn begin_columns(
         &mut self,
         scope: LoopScope,
@@ -789,20 +793,22 @@ impl<B: Selection> Selector<'_, B> {
                 );
                 let seed = self.b.index(start);
                 let limit = self.b.index(end);
-                let column = self.scoped.folds[j]
+                let store = self.scoped.folds[j]
                     .schedule
                     .iter()
                     .find_map(|def| match def.op {
                         ScheduledOp::Write {
                             row, col, lanes, ..
                         } => {
-                            assert_eq!(col, binder);
                             assert_eq!(def.value, body);
-                            Some((self.binder(row).index(), lanes))
+                            Some((row, col, lanes))
                         }
                         _ => None,
                     });
-                let (head, step, args) = if let Some((row, lanes)) = column {
+                let (head, step, args) = if let Some((row, _, lanes)) =
+                    store.filter(|(_, col, _)| *col == binder)
+                {
+                    let row = self.binder(row).index();
                     let batches = (end - start) / stride;
                     // The remainder has its own one-trip scope. Keep nested
                     // reductions single so their loops and feedback stay intact.
@@ -835,10 +841,19 @@ impl<B: Selection> Selector<'_, B> {
                     let step = self.b.advance(index, stride * factor);
                     (head, step, Some(cursor))
                 } else {
-                    let (head, index) = self.b.begin_rows(scope(range.map(|r| r.trips)), seed);
+                    let (head, index) = self.b.begin_sweep(scope(range.map(|r| r.trips)), seed);
                     self.binders.push((binder, Binding::Index(index)));
-                    self.scope(Scope::Fold(j), None)?;
+                    let value = self.scope(Scope::Fold(j), store.map(|_| body))?;
                     self.binders.pop();
+                    if let Some((row, col, lanes)) = store {
+                        assert_eq!(row, binder);
+                        let cursor = self.b.output(index, self.binder(col).index());
+                        self.b.store(
+                            cursor,
+                            &[value.expect("inner row must produce a batch")],
+                            lanes,
+                        );
+                    }
                     let step = self.b.advance(index, stride);
                     (head, step, None)
                 };
