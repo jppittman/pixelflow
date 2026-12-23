@@ -3,7 +3,7 @@
 mod wasm;
 use pixelflow_ir::{ExprArena, ExprId, Kernel, LatticeShape, Uniform};
 #[allow(unused_imports)]
-pub(crate) use wasm::search_model;
+pub use wasm::search_model;
 pub use wasm::{cost_model, cost_vector, simd_bytes};
 type Error = Box<dyn std::error::Error>;
 

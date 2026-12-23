@@ -1,4 +1,4 @@
-//! Shared measurement and training corpus for experiments 13, 15, 16 and 17.
+//! Shared measurement and training corpus for experiments 13 and 15 through 18.
 //! The experiment supplies its original random seed. Only the extra randomized
 //! proposals have custom prices. The production candidate uses the same
 //! optimizer, lattice and materialization as the held-out baseline.
@@ -11,13 +11,11 @@ use pixelflow_pipeline::factor_pgo::{
     CircuitMatrices, CircuitMatrixEvaluator, FactorDag, NodeTag, OpVocab, Rng,
 };
 use pixelflow_pipeline::global_refinement::ProductionBaseline;
-use pixelflow_pipeline::shader_bench::{
-    NAMED_KERNEL_NAMES, SHADERTOY_KERNEL_NAMES, named_kernel, named_shadertoy_kernel,
-};
+use pixelflow_pipeline::shader_bench::{NAMED_KERNEL_NAMES, named_kernel, named_shadertoy_kernel};
 use pixelflow_pipeline::training::bezier_family::{self, Lcg};
 use pixelflow_search::egraph::{Extraction, IncrementalExtractor, Reranker};
 
-use super::train_branching_cells;
+use super::lattice_fixtures::train_branching_cells;
 
 const PASS_A_REPS: usize = 5;
 pub(super) const TRAIN_EPOCHS: usize = 220;
@@ -149,7 +147,13 @@ pub(super) fn build_training_programs() -> Vec<(String, ExprArena, ExprId)> {
         let (a, r) = form.build(&mut lcg);
         train_progs.push((format!("{}_{fi}", form.label()), a, r));
     }
-    for &name in &SHADERTOY_KERNEL_NAMES[0..4] {
+    // Keep training membership stable if the general benchmark catalog moves.
+    for name in [
+        "cosine_palette",
+        "smooth_min_scene",
+        "mandelbrot_distance",
+        "star_sdf",
+    ] {
         let k = named_shadertoy_kernel(name)
             .unwrap_or_else(|| panic!("missing training program {name}"));
         let mut a = ExprArena::new();

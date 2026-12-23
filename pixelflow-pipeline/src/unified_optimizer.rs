@@ -19,10 +19,10 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::global_refinement::ProductionBaseline;
 use pixelflow_ir::{ExprArena, ExprId, LatticeShape, OpKind};
 use pixelflow_search::egraph::{
-    EClassId, EGraph, ENode, Optimizer, PredictedRewrite, RewriteTarget, Saturation, Vocabulary,
-    insert,
+    EClassId, EGraph, ENode, PredictedRewrite, RewriteTarget, Saturation, Vocabulary, insert,
 };
 
 use crate::circuit_eval::{
@@ -318,7 +318,7 @@ pub fn run_unified_circuit_optimizer(
     evaluator: &CircuitMatrixCircuitEval<'_>,
     cfg: UnifiedOptConfig,
 ) -> Option<(ExprArena, ExprId, UnifiedOptStats)> {
-    let opt = Optimizer::production().for_lattice(shape);
+    let opt = ProductionBaseline::optimizer(shape);
     let mut eg = opt.egraph();
     let (circuit, _root_class, mut e2c, mut c2e) =
         bootstrap_circuit_from_arena(arena, root, &mut eg)?;

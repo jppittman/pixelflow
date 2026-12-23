@@ -188,16 +188,19 @@ pub struct ProductionBaseline {
 }
 
 impl ProductionBaseline {
+    /// The active backend's production optimizer, including the runtime rules,
+    /// lattice frequencies, operation prices and target search decisions.
+    #[must_use]
+    pub fn optimizer(shape: LatticeShape) -> Optimizer {
+        pixelflow_search::runtime::runtime_optimizer(shape)
+            .model(pixelflow_codegen::platform_search_model())
+    }
+
     /// Split [`Optimizer::run`] at its timing boundary, keeping the lattice
     /// and production objective for the entire run.
     pub fn measure(source: pixelflow_ir::Term<'_>, shape: LatticeShape) -> Result<Self, Declined> {
         let start = Instant::now();
-        let search_model = pixelflow_search::egraph::decision::SearchModel::from_cost_model(
-            pixelflow_codegen::platform_cost_model().clone(),
-        );
-        let mut optimizer = Optimizer::production()
-            .for_lattice(shape)
-            .model(&search_model);
+        let mut optimizer = Self::optimizer(shape);
         let mut eg = optimizer.egraph();
         let witness = insert_with_witness(source, &mut eg, Vocabulary::Runtime)?;
         let stats = optimizer.saturate_term(&mut eg);
@@ -378,6 +381,9 @@ impl CompactGraphView {
                 break;
             }
         }
+        if let Some(cid) = depth.iter().position(|&d| d == usize::MAX) {
+            panic!("class {cid} has no acyclic completion");
+        }
         choice
     }
 
@@ -536,9 +542,16 @@ impl CompactGraphView {
         }
     }
 
-    /// Detect any canonical classes on a cycle reachable from `root_cid` under
-    /// `sigma`, reusing `scratch` buffers with zero per-call heap allocations.
-    fn find_cycle_classes_with_scratch(&self, sigma: &[usize], scratch: &mut CycleScratch) -> bool {
+    /// All alternatives, including dormant ones, need acyclic embeddings.
+    /// For edits to an acyclic incumbent every new cycle must cross an edited
+    /// class. A simultaneous change higher up can hide that class from the root.
+    /// Without a complete edit list, check the entire selection.
+    fn find_cycle_classes_with_scratch(
+        &self,
+        sigma: &[usize],
+        edits: &[(usize, f32)],
+        scratch: &mut CycleScratch,
+    ) -> bool {
         let c_len = self.num_classes();
         scratch.reset(c_len);
 
@@ -547,12 +560,15 @@ impl CompactGraphView {
             scratch.path.push(u);
             for &v in &view.class_nodes[u][sigma[u]].1 {
                 if scratch.color[v] == 1 {
-                    if let Some(pos) = scratch.path.iter().position(|&x| x == v) {
-                        for &c in &scratch.path[pos..] {
-                            if !scratch.in_cycle[c] {
-                                scratch.in_cycle[c] = true;
-                                scratch.cycle_nodes.push(c);
-                            }
+                    let pos = scratch
+                        .path
+                        .iter()
+                        .position(|&x| x == v)
+                        .expect("visiting class missing from DFS path");
+                    for &c in &scratch.path[pos..] {
+                        if !scratch.in_cycle[c] {
+                            scratch.in_cycle[c] = true;
+                            scratch.cycle_nodes.push(c);
                         }
                     }
                 } else if scratch.color[v] == 0 {
@@ -563,7 +579,18 @@ impl CompactGraphView {
             scratch.color[u] = 2;
         }
 
-        dfs(self, sigma, self.root_cid, scratch);
+        let mut visit = |cid: usize| {
+            if scratch.color[cid] == 0 {
+                dfs(self, sigma, cid, scratch);
+            }
+        };
+        if edits.is_empty() {
+            (0..c_len).for_each(visit);
+        } else {
+            for &(cid, _) in edits {
+                visit(cid);
+            }
+        }
         !scratch.cycle_nodes.is_empty()
     }
 
@@ -581,7 +608,7 @@ impl CompactGraphView {
         scratch.load_scores(c_len, scores_for_changed);
         let mut repairs = 0usize;
         loop {
-            if !self.find_cycle_classes_with_scratch(sigma, scratch) {
+            if !self.find_cycle_classes_with_scratch(sigma, scores_for_changed, scratch) {
                 break;
             }
             let victim = scratch
@@ -594,11 +621,7 @@ impl CompactGraphView {
                     let sb = scratch.changed_scores[b];
                     sa.total_cmp(&sb).then_with(|| a.cmp(&b))
                 })
-                .unwrap_or_else(|| *scratch.cycle_nodes.iter().max().unwrap());
-
-            if sigma[victim] == fallback[victim] {
-                break;
-            }
+                .expect("cannot repair a cycle carried by the incumbent selection");
             sigma[victim] = fallback[victim];
             repairs += 1;
         }
@@ -614,7 +637,13 @@ impl CompactGraphView {
         scores_for_changed: &[(usize, f32)],
     ) -> usize {
         let mut scratch = CycleScratch::new(self.num_classes());
-        self.repair_cycles_with_scratch(sigma, fallback, scores_for_changed, &mut scratch)
+        let mut edits = scores_for_changed.to_vec();
+        for (cid, (&new, &old)) in sigma.iter().zip(fallback).enumerate() {
+            if new != old && !edits.iter().any(|&(c, _)| c == cid) {
+                edits.push((cid, 0.0));
+            }
+        }
+        self.repair_cycles_with_scratch(sigma, fallback, &edits, &mut scratch)
     }
 
     /// Build a [`crate::bitsliced_extract::BitSlicedEGraph`] with **1-to-1**
@@ -702,9 +731,10 @@ impl CompactGraphView {
             h: &mut [[f32; EMBED_DIM]],
             kbuf: &mut Vec<[f32; EMBED_DIM]>,
         ) {
-            if ready[cid] || in_stack[cid] {
+            if ready[cid] {
                 return;
             }
+            assert!(!in_stack[cid], "cycle in dormant selection at class {cid}");
             in_stack[cid] = true;
             let (tag, ref kids) = view.class_nodes[cid][sigma[cid]];
             for &ch in kids {
@@ -1216,13 +1246,17 @@ impl<'a> IncumbentPosition<'a> {
         ce: &CircuitMatrixCircuitEval<'_>,
     ) -> Self {
         let mut counters = RunCounters::default();
+        let mut scratch = RunScratch::new(view.num_classes());
+        assert!(
+            !view.find_cycle_classes_with_scratch(&initial_sigma, &[], &mut scratch.cycle),
+            "cyclic initial selection"
+        );
         let init_circuit = view.circuit_for_sigma(&initial_sigma);
         counters.full_circuit_builds += 1;
         let state = ce.init(&init_circuit);
         counters.eval_inits += 1;
         counters.full_refreshes += 1;
         let initial_cost = CircuitMatrixCircuitEval::raw_sum_cost(&state);
-        let c_len = view.num_classes();
         Self {
             view: GraphViewRef::Borrowed(view),
             sigma: initial_sigma,
@@ -1230,7 +1264,7 @@ impl<'a> IncumbentPosition<'a> {
             initial_cost,
             snapshot_gen: 1,
             cached_context: None,
-            scratch: RunScratch::new(c_len),
+            scratch,
             counters,
             preserved_witness: Vec::new(),
         }
@@ -1651,6 +1685,7 @@ impl<'a> IncumbentPosition<'a> {
             CyclePolicy::Reject => {
                 if view.find_cycle_classes_with_scratch(
                     &self.scratch.prop_sigma[..c_len],
+                    &changed_scores,
                     &mut self.scratch.cycle,
                 ) {
                     return None;
@@ -2317,7 +2352,7 @@ pub fn run_interleaved_refinement(
     screener: Option<&mut SelfHostedMoveScreener>,
 ) -> Result<InterleavedRunResult, GlobalRefinementError> {
     let t_total = Instant::now();
-    let opt = Optimizer::production().for_lattice(shape);
+    let opt = ProductionBaseline::optimizer(shape);
     let mut eg = opt.egraph();
     let witness = insert_with_witness(orig_arena.term(orig_root), &mut eg, Vocabulary::Runtime)?;
     let root_class = witness.root;
@@ -2430,20 +2465,42 @@ mod tests {
     use pixelflow_ir::OpKind;
 
     #[test]
+    fn timed_production_matches_runtime_extraction() {
+        use crate::shader_bench::{SHADERTOY_KERNEL_NAMES, named_shadertoy_kernel};
+        use pixelflow_ir::{Kernel, Monoid};
+        let shape = LatticeShape::new([64, 64]);
+        let fold = Kernel::over(Monoid::SUM, 0..4, |index| Kernel::x().add(index));
+        for (name, kernel) in SHADERTOY_KERNEL_NAMES
+            .into_iter()
+            .map(|name| (name, named_shadertoy_kernel(name).expect("unknown shader")))
+            .chain([("sum", fold)])
+        {
+            let source = kernel.term();
+            let baseline = ProductionBaseline::measure(source, shape).expect("production baseline");
+            let actual = pixelflow_search::runtime::optimize_runtime_with_search(
+                source,
+                shape,
+                pixelflow_codegen::platform_search_model(),
+            )
+            .expect("runtime extraction refused fixture");
+            assert_eq!(
+                baseline.arena.term(baseline.root).canonical().key,
+                actual.0.term(actual.1).canonical().key,
+                "runtime selection differs on {name}"
+            );
+        }
+    }
+
+    #[test]
     fn production_baseline_and_warm_start_preserve_the_lattice_selection() {
         use pixelflow_search::egraph::Extraction;
-        use pixelflow_search::egraph::decision::SearchModel;
 
         let kernel = crate::shader_bench::named_shadertoy_kernel("kaleidoscope_fold")
             .expect("missing shape-sensitive shader");
         let shape = LatticeShape::new([64, 64]);
         let source = kernel.term();
-        let platform_costs = pixelflow_codegen::platform_cost_model();
-        let search_model = SearchModel::from_cost_model(platform_costs.clone());
         let baseline = ProductionBaseline::measure(source, shape).unwrap();
-        let mut opt = Optimizer::production()
-            .for_lattice(shape)
-            .model(&search_model);
+        let mut opt = ProductionBaseline::optimizer(shape);
         let mut eg = opt.egraph();
         let ins = insert_with_witness(source, &mut eg, Vocabulary::Runtime).unwrap();
         let reference = opt.run(&mut eg, ins.root);
@@ -2451,27 +2508,23 @@ mod tests {
         assert!(a.subtree_eq(r, &baseline.arena, baseline.root));
         assert_eq!(reference.cost, baseline.selected.cost);
 
-        // Negative control for the former point-priced second extraction:
-        // verify under the ISA-independent neutral latency prior that point
-        // pricing actually differs from 64x64 lattice pricing on this fixture.
         let g = &baseline.graph;
         let root = baseline.witness.root;
-        let neutral = pixelflow_search::egraph::CostModel::latency_prior();
-        let neutral_model = SearchModel::from_cost_model(neutral.clone());
-        let mut neutral_opt = Optimizer::production()
-            .for_lattice(shape)
-            .model(&neutral_model);
-        let mut neutral_eg = neutral_opt.egraph();
-        let neutral_ins =
-            insert_with_witness(source, &mut neutral_eg, Vocabulary::Runtime).unwrap();
-        let neutral_ref = neutral_opt.run(&mut neutral_eg, neutral_ins.root);
-        let (na, nr) = neutral_ref.to_arena(&neutral_eg, neutral_ins.root);
-        let neutral_g = neutral_eg.into_graph();
-        let point = Extraction::from_dp(&neutral_g, neutral_ins.root, &neutral);
+        // Target-specific latencies can legitimately select the same witness
+        // at both extents. Isolate the extent by fixing the op prices as well
+        // as the saturated graph. Production equivalence above uses the host.
+        let fixed = pixelflow_search::egraph::decision::SearchModel::from_cost_model(
+            pixelflow_search::egraph::CostModel::latency_prior(),
+        );
+        let lattice = pixelflow_search::runtime::runtime_optimizer(shape)
+            .model(&fixed)
+            .extract(g, root, baseline.selected.stats.clone());
+        let (la, lr) = lattice.to_arena(g, root);
+        let point = Extraction::from_dp(g, root, &fixed.costs);
         let (pa, pr) = point.to_arena();
         assert!(
-            !na.subtree_eq(nr, &pa, pr),
-            "fixture no longer distinguishes point pricing"
+            !la.subtree_eq(lr, &pa, pr),
+            "fixed-price control no longer distinguishes point pricing"
         );
 
         let view =
@@ -2640,6 +2693,82 @@ mod tests {
     }
 
     #[test]
+    fn dropping_a_branch_must_not_hide_a_cycle_from_the_next_gradient() {
+        // Bookkeeping fixture. The batch drops c2 from the output and gives
+        // c1 an edge back to c2. Both classes are still inputs to screening.
+        let view = make_synthetic_view(
+            vec![
+                vec![(NodeTag::Var(0), vec![])],
+                vec![
+                    (NodeTag::Op(OpKind::Sin), vec![0]),
+                    (NodeTag::Op(OpKind::Cos), vec![2]),
+                ],
+                vec![(NodeTag::Op(OpKind::Cos), vec![1])],
+                vec![
+                    (NodeTag::Op(OpKind::Add), vec![2, 0]),
+                    (NodeTag::Op(OpKind::Sin), vec![0]),
+                ],
+            ],
+            3,
+        );
+        let (vocab, eval, cache) = eval_fixture();
+        let ce = CircuitMatrixCircuitEval {
+            eval: &eval,
+            vocab: &vocab,
+            cache: &cache,
+        };
+        let drop = Trial {
+            replacements: vec![(3, 1, -0.5), (1, 1, -0.25)],
+        };
+        let restore = Trial {
+            replacements: vec![(3, 0, -0.5)],
+        };
+        for mode in [RefreshMode::Incremental, RefreshMode::Full] {
+            let mut position = IncumbentPosition::new_frozen(&view, vec![0; 4], &ce);
+            assert!(
+                position
+                    .verify_trial(&drop, CyclePolicy::Reject, mode, &ce)
+                    .is_none()
+            );
+            for (trial, repairs, root) in [(&drop, 1, 1), (&restore, 0, 0)] {
+                let verified = position
+                    .verify_trial(trial, CyclePolicy::RepairToIncumbent, mode, &ce)
+                    .expect("root edit must survive");
+                assert_eq!(verified.repairs, repairs);
+                position.commit_trial(verified, &ce);
+                assert_eq!(position.sigma, [0, 0, 0, root]);
+                let fresh = ce.init(&view.circuit_for_sigma(&position.sigma));
+                assert_eq!(fresh.active, position.state.active);
+                assert_eq!(
+                    fresh.total_cost.to_bits(),
+                    position.state.total_cost.to_bits()
+                );
+                assert_eq!(
+                    ce.gradient_raw_sum(&fresh).d_h_fwd,
+                    ce.gradient_raw_sum(&position.state).d_h_fwd
+                );
+                assert_eq!(
+                    view.all_class_fwd_embeddings(&ce, &fresh, &position.sigma),
+                    view.all_class_fwd_embeddings(&ce, &position.state, &position.sigma)
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "class 1 has no acyclic completion")]
+    fn reject_a_class_without_an_acyclic_completion_even_if_dormant() {
+        let view = make_synthetic_view(
+            vec![
+                vec![(NodeTag::Var(0), vec![])],
+                vec![(NodeTag::Op(OpKind::Sin), vec![1])],
+            ],
+            0,
+        );
+        drop(view.deterministic_acyclic_completion());
+    }
+
+    #[test]
     fn gate3_simultaneous_swap_cycle_reconciliation_and_permutation_invariance() {
         let (vocab, eval, cache) = eval_fixture();
         let ce = CircuitMatrixCircuitEval {
@@ -2666,10 +2795,10 @@ mod tests {
         let fallback = vec![0, 0, 0, 0];
         let mut both = vec![0, 1, 1, 0];
         let mut scratch = CycleScratch::new(4);
-        assert!(view.find_cycle_classes_with_scratch(&both, &mut scratch));
+        assert!(view.find_cycle_classes_with_scratch(&both, &[], &mut scratch));
         let repairs = view.repair_cycles_to_fallback(&mut both, &fallback, &[(1, -0.5), (2, -0.2)]);
         assert_eq!(repairs, 1);
-        assert!(!view.find_cycle_classes_with_scratch(&both, &mut scratch));
+        assert!(!view.find_cycle_classes_with_scratch(&both, &[], &mut scratch));
         assert_eq!(both[1], 1);
         assert_eq!(both[2], 0);
 

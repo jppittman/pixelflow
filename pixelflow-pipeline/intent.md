@@ -14,6 +14,13 @@ specified kernels, targets and shapes.
   and static predictions separate. [Reference reuse](examples/ref_reuse_cost.rs)
   varies unit size and reuse. [Latency prior](examples/measure_latency_prior.rs)
   examines individual operation prices.
+- [ProductionBaseline](src/global_refinement.rs) times one runtime extraction
+  at the actual lattice shape with the backend's search model. The
+  [fixtures](examples/support/lattice_fixtures.rs) and
+  [training split](examples/support/lattice_training.rs) define the 12 held-out
+  and 15 training expressions for the refinement benchmarks. The
+  [corpus test](examples/exp18_action_value_rollouts.rs) checks disjointness and
+  compares every selected term and binding with the runtime entry.
 - [Training](src/training/intent.md) owns corpus, split and guide experiments.
   [Journal](src/journal.rs) records revision, diff, corpus, weights,
   environment including the detected ISA target (tier and optional features), and protocol via `ConfigHash`.

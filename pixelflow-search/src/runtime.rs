@@ -1073,7 +1073,8 @@ struct SaturationFacts {
 
 /// The runtime tier's optimizer: production policy over the runtime
 /// vocabulary's rules, priced against `shape`.
-pub(crate) fn runtime_optimizer(shape: LatticeShape) -> Optimizer {
+#[must_use]
+pub fn runtime_optimizer(shape: LatticeShape) -> Optimizer {
     Optimizer::production()
         .rules(RuleSet::runtime())
         .for_lattice(shape)
