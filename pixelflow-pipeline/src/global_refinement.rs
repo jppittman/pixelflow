@@ -2451,13 +2451,25 @@ mod tests {
         assert!(a.subtree_eq(r, &baseline.arena, baseline.root));
         assert_eq!(reference.cost, baseline.selected.cost);
 
-        // Negative control for the former point-priced second extraction.
+        // Negative control for the former point-priced second extraction:
+        // verify under the ISA-independent neutral latency prior that point
+        // pricing actually differs from 64x64 lattice pricing on this fixture.
         let g = &baseline.graph;
         let root = baseline.witness.root;
-        let point = Extraction::from_dp(g, root, platform_costs);
+        let neutral = pixelflow_search::egraph::CostModel::latency_prior();
+        let neutral_model = SearchModel::from_cost_model(neutral.clone());
+        let mut neutral_opt = Optimizer::production()
+            .for_lattice(shape)
+            .model(&neutral_model);
+        let mut neutral_eg = neutral_opt.egraph();
+        let neutral_ins = insert_with_witness(source, &mut neutral_eg, Vocabulary::Runtime).unwrap();
+        let neutral_ref = neutral_opt.run(&mut neutral_eg, neutral_ins.root);
+        let (na, nr) = neutral_ref.to_arena(&neutral_eg, neutral_ins.root);
+        let neutral_g = neutral_eg.into_graph();
+        let point = Extraction::from_dp(&neutral_g, neutral_ins.root, &neutral);
         let (pa, pr) = point.to_arena();
         assert!(
-            !a.subtree_eq(r, &pa, pr),
+            !na.subtree_eq(nr, &pa, pr),
             "fixture no longer distinguishes point pricing"
         );
 
