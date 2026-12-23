@@ -6,7 +6,7 @@ use crate::isa::{self, Isa, Target};
 use crate::{
     error::CompileError,
     pass::Pass,
-    schedule::{legalization, schedule},
+    schedule::{legalization, schedule_for_batches},
 };
 use pixelflow_ir::{ExprArena, ExprId, LatticeShape, Term};
 /// The term as the CPU compiles it for a lattice of `shape`, one
@@ -58,7 +58,7 @@ pub fn legalize(term: Term<'_>, shape: LatticeShape) -> Result<(ExprArena, ExprI
 /// refused too, by name (`BoundSort`), at either end and on every tier alike: a
 /// mask names no count.
 pub fn compile_term(term: Term<'_>, shape: LatticeShape) -> Result<CompileResult, CompileError> {
-    compile_with_product(term, shape, None)
+    compile_term_with_schedule(term, shape, isa::target().search_model())
 }
 
 use crate::program::{Flow, Item, Looping, ScheduledOp, Scope, ScopedSchedule};
@@ -190,16 +190,32 @@ pub(crate) fn rows_machine(
         .extract(product.then_some(lanes))
         .map_err(CompileError::Optimization)?;
     crate::backend::with_linked(&program.term, buffers, uniforms, |arena, root| {
-        machine_with_product(target, arena.term(root), shape, program.product)
+        machine_with_product(
+            target,
+            arena.term(root),
+            shape,
+            program.product,
+            target.search_model(),
+        )
     })
 }
 
-pub(crate) fn compile_with_product(
+/// Emit an already selected expression with the supplied schedule prices.
+/// This is the same path as [compile_term]. Replaying a sweep comparison
+/// leaves extraction, target instructions and register allocation policy
+/// fixed. The caller is responsible for any optimization of the input.
+///
+/// # Errors
+/// Returns the same legalization and emission errors as [compile_term].
+///
+/// # Panics
+/// The extent and coordinate preconditions of [compile_term] apply.
+pub fn compile_term_with_schedule(
     term: Term<'_>,
     shape: LatticeShape,
-    product: Option<ProductFold>,
+    model: &pixelflow_search::egraph::decision::SearchModel,
 ) -> Result<CompileResult, CompileError> {
-    let (machine, tables) = machine_with_product(isa::target(), term, shape, product)?;
+    let (machine, tables) = machine_with_product(isa::target(), term, shape, None, model)?;
     let mut result = machine.load()?;
     result.code.tables = tables;
     Ok(result)
@@ -210,6 +226,7 @@ fn machine_with_product(
     term: Term<'_>,
     shape: LatticeShape,
     product: Option<ProductFold>,
+    model: &pixelflow_search::egraph::decision::SearchModel,
 ) -> Result<(emit::Machine, usize), CompileError> {
     let retired = term.node().retired_axis();
     assert!(
@@ -222,7 +239,13 @@ fn machine_with_product(
         "emit::compile: degenerate extent {:?}",
         shape.extent()
     );
-    let front = |lanes, native| schedule(shape, lanes, native).then(AttachProduct(product));
+    let batches = match product {
+        Some(_) => crate::program::Batches::Product,
+        None => crate::program::Batches::Independent(model),
+    };
+    let front = |lanes, native| {
+        schedule_for_batches(shape, lanes, native, batches).then(AttachProduct(product))
+    };
     let machine = emit::machine(target, front, term)?;
     Ok((machine, term.env().buffers.len()))
 }
@@ -317,8 +340,7 @@ pub(crate) mod tests {
     /// `X · Σ_{k<n} (X + k)`: the body varies with the column, the bound
     /// with nothing. The guard's masks vary with nothing either, so they are
     /// computed once per call, in the body, whichever scope the fold is in;
-    /// the fold and its two `If`s are the column fold's, which holds the
-    /// store, and read the masks from outside.
+    /// the fold and its two `If`s are the column fold's and read the masks from outside.
     #[test]
     fn a_guard_on_a_uniform_count_is_computed_once_per_call() {
         use crate::program::Scope;
@@ -329,29 +351,43 @@ pub(crate) mod tests {
         let sum = Kernel::over_values(Monoid::SUM, &Kernel::constant(0.0), &n, |k| {
             Kernel::x().add(k)
         });
-        let scoped = nest_of(&Kernel::x().mul(&sum));
+        use pixelflow_search::runtime::tiles::sweep::SweepOrder;
+        for order in [SweepOrder::Rows, SweepOrder::Columns] {
+            let mut lowered = schedule_for(Kernel::x().mul(&sum).term(), TWO_BATCHES, FOUR_LANES);
+            lowered.traversal.order = order;
+            let scoped = Nest.run(lowered).expect("nest the traversal");
 
-        // Three tests of the domain (`0 <= n`, `n <= 2^24`, `floor(n) == n`) and
-        // the range's (`0 < n`).
-        let (compares, ifs) = count_guards(&scoped.body.schedule);
-        assert_eq!((compares, ifs), (4, 0), "the masks are the call's");
-        for fold in &scoped.folds {
-            assert_eq!(count_guards(&fold.schedule).0, 0, "no mask is the fold's");
+            // Three tests of the domain (`0 <= n`, `n <= 2^24`, `floor(n) == n`) and
+            // the range's (`0 < n`).
+            let (compares, ifs) = count_guards(&scoped.body.schedule);
+            assert_eq!((compares, ifs), (4, 0), "the masks are the call's");
+            for fold in &scoped.folds {
+                assert_eq!(count_guards(&fold.schedule).0, 0, "no mask is the fold's");
+            }
+
+            let Scope::Fold(column) = the_written_fold(&scoped).parent else {
+                panic!("the fold is inside the lattice's, not in the body")
+            };
+            let stores = scoped.folds[column]
+                .schedule
+                .iter()
+                .any(|def| matches!(def.op, crate::program::ScheduledOp::Write { .. }));
+            assert_eq!(stores, order == SweepOrder::Rows);
+            if order == SweepOrder::Columns {
+                assert!(
+                    scoped.folds.iter().any(|f| f.parent == Scope::Fold(column)
+                        && f.schedule
+                            .iter()
+                            .any(|d| matches!(d.op, crate::program::ScheduledOp::Write { .. }))),
+                    "the inner row stores the column's result"
+                );
+            }
+            assert_eq!(
+                count_guards(&scoped.folds[column].schedule).1,
+                2,
+                "both guard `If`s sit in the column fold, beside the fold they own"
+            );
         }
-
-        let Scope::Fold(column) = the_written_fold(&scoped).parent else {
-            panic!("the fold is inside the lattice's, not in the body")
-        };
-        let stores = scoped.folds[column]
-            .schedule
-            .iter()
-            .any(|def| matches!(def.op, crate::program::ScheduledOp::Write { .. }));
-        assert!(stores, "the fold's parent is the column fold, which stores");
-        assert_eq!(
-            count_guards(&scoped.folds[column].schedule).1,
-            2,
-            "both guard `If`s sit in the column fold, beside the fold they own"
-        );
     }
 
     /// `X + Σ_{k<n} k`: nothing the fold reads varies with the lattice, so
@@ -604,6 +640,103 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_column_sweep_preserves_pitched_stores_origins_and_reduction_order() {
+        use pixelflow_ir::{Kernel, Monoid};
+        use pixelflow_search::runtime::tiles::sweep::SweepOrder;
+        let x = Kernel::x();
+        let y = Kernel::y();
+        let sum = Kernel::over(Monoid::SUM, 0..64, |i| x.add(i));
+        let field = x.lt(&y).select(sum.add(&y), sum.sub(&y));
+        let mut arena = ExprArena::new();
+        let root = arena.splice_term(field.term());
+        let origin = [-9.0f32, 5.0];
+        let ctx = [core::ptr::null(), origin.as_ptr()];
+        for width in [64, 67] {
+            const PITCH: usize = 73;
+            const H: usize = 5;
+            let shape = LatticeShape::new([width, H as u32]);
+            let lowered = schedule_for(arena.term(root), shape, 4);
+            assert_eq!(
+                lowered.traversal.order,
+                if width == 64 {
+                    SweepOrder::Columns
+                } else {
+                    SweepOrder::Rows
+                }
+            );
+            use pixelflow_search::egraph::decision::Site;
+            use pixelflow_search::runtime::tiles::sweep::Weights;
+            use std::sync::{Arc, Mutex};
+
+            // Send opposite prices through the actual emission entry. A tail
+            // cannot be made legal by improving the price of the column row.
+            for cheaper in [SweepOrder::Rows, SweepOrder::Columns] {
+                let observations = Arc::new(Mutex::new(Vec::new()));
+                let history = Arc::clone(&observations);
+                let mut model = isa::target().search_model().clone().observe(move |o| {
+                    let order = match o.site {
+                        Site::SweepRows(extent, _) => {
+                            assert_eq!(extent, shape.extent());
+                            SweepOrder::Rows
+                        }
+                        Site::SweepColumns(extent, _) => {
+                            assert_eq!(extent, shape.extent());
+                            SweepOrder::Columns
+                        }
+                        _ => return,
+                    };
+                    history.lock().unwrap().push((order, o.score));
+                });
+                let penalty = |order| Weights {
+                    stores: u32::from(order != cheaper),
+                    ..Weights::ZERO
+                };
+                model.sweep.rows = penalty(SweepOrder::Rows);
+                model.sweep.columns = penalty(SweepOrder::Columns);
+                let kernel =
+                    super::compile_term_with_schedule(arena.term(root), shape, &model).unwrap();
+                let events = observations.lock().unwrap();
+                if width == 64 {
+                    assert_eq!(events.len(), 2);
+                    assert_eq!(events[0].0, SweepOrder::Rows);
+                    assert_eq!(events[1].0, SweepOrder::Columns);
+                    for &(order, score) in events.iter() {
+                        assert_eq!(score == 0, order == cheaper);
+                    }
+                } else {
+                    assert!(events.is_empty(), "partial batches must stay in rows");
+                }
+
+                let mut actual = [-321.0; PITCH * H];
+                // SAFETY: the expression reads just the origin, which outlives
+                // the call. Every store, including the last, fits in this array.
+                unsafe {
+                    kernel.code.call(ctx.as_ptr(), actual.as_mut_ptr(), PITCH);
+                }
+                for (j, row) in actual.as_chunks::<PITCH>().0.iter().enumerate() {
+                    let y = origin[1] + j as f32;
+                    for (i, &value) in row.iter().enumerate() {
+                        let x = origin[0] + i as f32;
+                        let sum = (0..64).fold(0.0, |sum, k| sum + (x + k as f32));
+                        let expected = if i >= width as usize {
+                            -321.0
+                        } else if x < y {
+                            sum + y
+                        } else {
+                            sum - y
+                        };
+                        assert_eq!(
+                            value.to_bits(),
+                            expected.to_bits(),
+                            "at {i},{j} in width {width}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn product_preserves_mixed_masks_and_pitched_rows() {
         use pixelflow_ir::{
             Kernel, OpKind,
@@ -636,7 +769,7 @@ pub(crate) mod tests {
         let left = a.push_ternary(OpKind::If, before, root, low);
         let right = a.push_ternary(OpKind::If, inside, high, root);
         let siblings = a.push_binary(OpKind::Add, left, right);
-        let scoped = schedule(LatticeShape::new([64, 3]), 4, OpSet::EMPTY)
+        let scoped = crate::schedule::schedule(LatticeShape::new([64, 3]), 4, OpSet::EMPTY)
             .run(a.term(siblings))
             .unwrap();
         assert!(scoped.folds.iter().any(|f| {
@@ -658,7 +791,7 @@ pub(crate) mod tests {
         .unwrap();
         assert!(selected.product.is_some(), "no product selected");
         let (arena, root) = selected.term.as_ref();
-        let scoped = schedule(shape, 4, OpSet::EMPTY)
+        let scoped = schedule_for_batches(shape, 4, OpSet::EMPTY, crate::program::Batches::Product)
             .then(AttachProduct(selected.product))
             .run(arena.term(*root))
             .unwrap();
@@ -720,7 +853,7 @@ pub(crate) mod tests {
                 pixelflow_search::runtime::optimize_columns(kernel.term(), shape, lanes).unwrap();
             assert!(selected.product.is_some(), "no product selected");
             let (arena, root) = selected.term.as_ref();
-            schedule(shape, FOUR_LANES, native)
+            schedule_for_batches(shape, FOUR_LANES, native, crate::program::Batches::Product)
                 .then(AttachProduct(selected.product))
                 .run(arena.term(*root))
                 .unwrap()

@@ -127,9 +127,12 @@ impl<B: IsaBackend> Selection for Native<B> {
     fn context(&mut self, slot: u32) -> Result<Self::Pointer, CompileError> {
         B::context(&mut self.b, self.entry.ctx, u64::from(slot))
     }
-    fn begin_rows(&mut self, scope: LoopScope, index: Self::Index) -> (Loop, Self::Index) {
+    fn begin_sweep(&mut self, scope: LoopScope, index: Self::Index) -> (Loop, Self::Index) {
         let (head, [i]) = self.loop_head(scope.fold, scope.parent, scope.trips, [index.name()]);
         (head, i.typed())
+    }
+    fn output(&mut self, row: Self::Index, col: Self::Index) -> Self::Pointer {
+        B::address(&mut self.b, self.entry.out, self.entry.pitch, row, col)
     }
     fn begin_columns(
         &mut self,
@@ -137,7 +140,7 @@ impl<B: IsaBackend> Selection for Native<B> {
         row: Self::Index,
         index: Self::Index,
     ) -> (Loop, Self::Index, Self::Pointer) {
-        let base = B::address(&mut self.b, self.entry.out, self.entry.pitch, row, index);
+        let base = self.output(row, index);
         let (head, [i, p]) = self.loop_head(
             scope.fold,
             scope.parent,

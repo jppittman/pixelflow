@@ -95,7 +95,7 @@ enum Address {
     Cursor(u32),
 }
 enum BackEdge {
-    Rows(Index),
+    Sweep(Index),
     Columns(Index, u32),
     Fold(Lane, Lane),
 }
@@ -545,19 +545,13 @@ impl Selection for Simd<'_> {
     fn close_arm(&mut self, (): ()) {
         self.code.push(End);
     }
-    fn begin_rows(&mut self, scope: LoopScope, seed: Index) -> (BackEdge, Index) {
+    fn begin_sweep(&mut self, scope: LoopScope, seed: Index) -> (BackEdge, Index) {
         let index = Index(self.code.copy(seed.0, ValType::I32));
         self.code.begin_loop(scope);
-        (BackEdge::Rows(index), index)
+        (BackEdge::Sweep(index), index)
     }
-    fn begin_columns(
-        &mut self,
-        scope: LoopScope,
-        row: Index,
-        seed: Index,
-    ) -> (BackEdge, Index, Address) {
+    fn output(&mut self, row: Index, seed: Index) -> Address {
         let c = &mut self.code;
-        let index = Index(c.copy(seed.0, ValType::I32));
         c.push(LocalGet(OUT));
         c.push(LocalGet(row.0));
         c.push(match self.abi {
@@ -570,7 +564,19 @@ impl Selection for Simd<'_> {
         c.push(I32Const(2));
         c.push(I32Shl);
         c.push(I32Add);
-        let ptr = c.save(ValType::I32);
+        Address::Cursor(c.save(ValType::I32))
+    }
+    fn begin_columns(
+        &mut self,
+        scope: LoopScope,
+        row: Index,
+        seed: Index,
+    ) -> (BackEdge, Index, Address) {
+        let index = Index(self.code.copy(seed.0, ValType::I32));
+        let Address::Cursor(ptr) = self.output(row, seed) else {
+            unreachable!("a pixel output address is a cursor")
+        };
+        let c = &mut self.code;
         c.begin_loop(scope);
         (BackEdge::Columns(index, ptr), index, Address::Cursor(ptr))
     }
@@ -602,7 +608,7 @@ impl Selection for Simd<'_> {
     fn repeat(&mut self, head: BackEdge, step: Index, limit: Index, cursor: Option<Address>) {
         let c = &mut self.code;
         let index = match (head, cursor) {
-            (BackEdge::Rows(index), None) => index,
+            (BackEdge::Sweep(index), None) => index,
             (BackEdge::Columns(index, ptr), Some(Address::Cursor(next))) => {
                 c.push(LocalGet(next));
                 c.push(LocalSet(ptr));

@@ -5,6 +5,7 @@
 mod applications;
 pub mod cache_cost;
 mod frontier;
+pub mod sweep;
 pub mod traversal;
 pub mod uniform_strip;
 mod work;

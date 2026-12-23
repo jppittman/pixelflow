@@ -8,6 +8,10 @@
 ## Owns
 - [Collapse](lattice.rs) factors a `Domain` into a traversal between the two halves of
   [legalization](../schedule.rs). [Lowering](lower.rs) gives real definitions a `ValueId`.
+  The [sweep matrix](../../../pixelflow-search/src/runtime/tiles/sweep.rs) prices the order of
+  the two loops over independent, complete SIMD batches. Adjacent products remain grouped
+  and mixed-width rows keep the tail in its original scope. Both orders use the same
+  coordinates and pitched output. Reduction bounds and accumulator order stay fixed.
   `Bits` and `Float` reinterpretations reuse their operand's identity without emitting an instruction.
   A `RawLookup` the target keeps defines two values, a `TableRow` placed by its row's variance and a `Shuffle`.
   A kept bit matrix product splits likewise: `MatrixRows` or `UnionColumns` read the matrix alone, and

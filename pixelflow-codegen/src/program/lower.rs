@@ -804,6 +804,7 @@ mod tests {
         let runs = a.push_binary(OpKind::Lt, zero, rows);
         let root = a.push_ternary(OpKind::If, runs, fold, zero);
         let traversal = Traversal {
+            order: super::super::lattice::SweepOrder::Rows,
             row,
             col,
             lane,
