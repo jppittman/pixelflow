@@ -156,9 +156,8 @@ fn main() {
         "metaballs",
         "julia_set",
     ] {
-        if let Some(k) = named_shadertoy_kernel(name) {
-            raw.push((name, k));
-        }
+        let k = named_shadertoy_kernel(name).unwrap_or_else(|| panic!("missing shader {name}"));
+        raw.push((name, k));
     }
     for (name, k) in raw {
         let mut a = ExprArena::new();

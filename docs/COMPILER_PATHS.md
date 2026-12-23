@@ -32,6 +32,8 @@ An expression equality admits a candidate. The execution plan decides how often 
 
 **Share** an instrumented production compilation entry returning the chosen machine, the actual link and the emitted traffic. Relink the benchmark fixture by declared identity. Keep raw emitter controls explicitly labeled. Exercise aligned and odd widths, reordered captures, mixed masks and reductions. Assert equal selected plans and output expressions before comparing timings.
 
+[PGO experiments](../pixelflow-pipeline/intent.md) now use [ProductionBaseline](../pixelflow-pipeline/src/global_refinement.rs) for the runtime rule vocabulary, backend search model and lattice-priced extraction. The baseline materializes the selection it timed. The [27-expression check](../pixelflow-pipeline/examples/exp18_action_value_rollouts.rs) compares the full canonical expression and bindings with the runtime entry at 64×64. This isolates extraction. It does not exercise the separate product search, link restoration or frame scheduler.
+
 ### 2. Use one account of visits all the way to training
 
 [features_of](../pixelflow-pipeline/src/collapse_bench/mod.rs#L311) uses emitted scope traffic with trip counts for instruction and byte estimates. It also flattens inner scope fields. [dyn_of](../pixelflow-pipeline/src/collapse_bench/predict.rs#L58) reconstructs loads, stores and operation counts with rows multiplied by whole vectors. That representation loses which nested fold each body belongs to and how a short tail executes. [points](../pixelflow-pipeline/src/collapse_bench/predict.rs#L165) groups by revision, tier and kernel. Different extents or builds must not inherit the first observation's features by accident.

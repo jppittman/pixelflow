@@ -10,13 +10,12 @@
 //! Run:
 //!   `cargo run --release -p pixelflow-pipeline --example exp13_audit`
 
-use std::collections::HashMap;
 use std::time::Instant;
 
 use pixelflow_codegen::emit::compile as jit_compile;
 use pixelflow_compiler::kernel;
 use pixelflow_core::{Kernel, Uniform};
-use pixelflow_ir::{ExprArena, ExprData, ExprId, LatticeShape};
+use pixelflow_ir::{ExprArena, ExprId, LatticeShape};
 use pixelflow_pipeline::bitsliced_extract::BitSlicedEGraph;
 use pixelflow_pipeline::circuit_eval::{Circuit, CircuitMatrixCircuitEval};
 use pixelflow_pipeline::factor_pgo::{CircuitMatrixEvaluator, KernelSummaryCache, OpVocab};
@@ -139,60 +138,15 @@ fn big_psychedelic_fused() -> Kernel {
         .add(&psych_ch(-2.0).mul(&Kernel::constant(0.114)))
 }
 
-fn fnv1a_bytes(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
-}
-
-/// Exact structural DAG fingerprint preserving sharing, child order, outputs,
-/// constants (f32 bits), and `ExprData` variants.
+/// Use the compiler's own structural identity. It covers literal bits,
+/// operation payloads, child order, sharing, and referenced definitions.
 fn arena_dag_fingerprint(arena: &ExprArena, root: ExprId) -> (usize, usize, u64) {
-    fn visit(
-        arena: &ExprArena,
-        eid: ExprId,
-        seen: &mut HashMap<ExprId, usize>,
-        h: &mut u64,
-    ) -> usize {
-        if let Some(&id) = seen.get(&eid) {
-            // Encode shared-reference edge explicitly!
-            *h ^= 0x55AA_u64.wrapping_add(id as u64);
-            *h = h.wrapping_mul(0x100000001b3);
-            return id;
-        }
-        let node = arena.at(eid);
-        let kids: Vec<ExprId> = node.children().map(|c| arena.id_of(c)).collect();
-        let mut child_ids = Vec::with_capacity(kids.len());
-        for c in kids {
-            child_ids.push(visit(arena, c, seen, h));
-        }
-        let my_id = seen.len();
-        seen.insert(eid, my_id);
-
-        let tag_word: u64 = match node.get() {
-            ExprData::Var(v) => 0x1000_0000 | u64::from(*v),
-            ExprData::Const(_) => {
-                0x2000_0000 | u64::from(node.get().as_f32().unwrap_or(0.0).to_bits())
-            }
-            ExprData::Op(op) => 0x3000_0000 | (*op as u64),
-            ExprData::Param(p) => 0x4000_0000 | u64::from(*p),
-            other => 0x5000_0000 | (other.kind() as u64),
-        };
-        *h ^= tag_word ^ ((child_ids.len() as u64) << 40);
-        *h = h.wrapping_mul(0x100000001b3);
-        for cid in child_ids {
-            *h ^= (cid as u64).wrapping_mul(0x9e3779b97f4a7c15);
-            *h = h.wrapping_mul(0x100000001b3);
-        }
-        my_id
-    }
-    let mut seen = HashMap::new();
-    let mut h = 0xcbf29ce484222325u64;
-    visit(arena, root, &mut seen, &mut h);
-    (arena.len(), seen.len(), h)
+    let term = arena.term(root);
+    (
+        arena.len(),
+        term.node().descendants().count(),
+        term.key().bits(),
+    )
 }
 
 fn egraph_counters(
@@ -227,11 +181,11 @@ fn time_interleaved(
             let ck = jit_compile(arena, *root, shape).unwrap().code;
             let bytes = ck.as_bytes();
             let bytes_len = bytes.len();
-            let bytes_hash = fnv1a_bytes(bytes);
+            let bytes_hash = pixelflow_ir::key::fnv1a64(bytes);
             let uniforms = arena
                 .uniforms()
                 .iter()
-                .map(|u| u.default.unwrap_or(0.0))
+                .map(|u| u.default.expect("benchmark requires a bound uniform"))
                 .collect();
             CompiledVar {
                 code: ck,
@@ -328,7 +282,8 @@ fn main() {
         let r = a.splice_term(k.term());
         suite.push((name, a, r));
     }
-    if let Some(k) = named_shadertoy_kernel("metaballs") {
+    {
+        let k = named_shadertoy_kernel("metaballs").expect("missing metaballs fixture");
         let mut a = ExprArena::new();
         let r = a.splice_term(k.term());
         suite.push(("metaballs", a, r));
