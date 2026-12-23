@@ -39,6 +39,11 @@
   critical-path latency second. Consumers inherit physical work and latency independently
   of the two scores. The [fixed point](extract/fixed_point.rs) uses the same pair for
   improvement, pruning and rollback.
+- Settlement and final pricing use the same reach sets for shared work, conditional
+  demand and fold bodies. Settlement can revisit a class. In a completed selection
+  every edge is known, so final pricing releases a row after its last operand use.
+  Keep its per-node cost available through other rows. The [reach tests](extract/reach_tests.rs)
+  compare against explicit sets and bound the live storage on a long chain.
 - Exploration settings partition frozen graphs. Extraction coefficients can reprice the same
   graph. [Witness replay](witness.rs) records both scores. It reports a tie only when both agree.
 - `Selection` requires a member for each reachable class and rejects missing, cyclic or invalid choices.
