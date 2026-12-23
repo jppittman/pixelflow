@@ -40,6 +40,8 @@ An expression equality admits a candidate. The execution plan decides how often 
 
 ### 3. Give sharing one definition of work eliminated
 
+[Extraction](../pixelflow-search/src/egraph/extract.rs) uses the same reach sets during settlement and final pricing. [Tests](../pixelflow-search/src/egraph/extract/reach_tests.rs) check repeated edges, guards, folds and retirement after the last read. A node can still contribute to the price of a descendant after its own row is released.
+
 [Application selection](../pixelflow-search/src/runtime/tiles/applications.rs) counts live users across candidate reads and charges one setup per physical producer. [Frontier selection](../pixelflow-search/src/runtime/tiles/frontier.rs) releases dependent operations when the final incoming edge disappears. Both need the same original-work accounting, even though one can swap alternatives and the other considers prefixes of cuts.
 
 **Share** an identity-aware ledger of adds and releases. Let each policy supply the demanded domain and legal implementations. A fixed sibling keeps an operation live. Two readers of one plane can share setup. Two independent planes cannot. Check these cases against [application tests](../pixelflow-search/src/runtime/tiles/applications.rs), [direct placement tests](../pixelflow-core/src/lattice/materialize.rs) and [resident-plane tests](../pixelflow-core/src/lattice/manifold/cache.rs). A digest can locate a candidate. Only proof of equal shape and bound data permits a hit.
