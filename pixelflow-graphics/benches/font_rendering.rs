@@ -3,8 +3,8 @@
 //! Run with: cargo bench -p pixelflow-graphics
 
 use criterion::{BenchmarkId, Criterion, black_box, criterion_group, criterion_main};
-use pixelflow_core::{Kernel, Lattice, Manifold};
-use pixelflow_graphics::fonts::{CachedText, Font, GlyphCache, text};
+use pixelflow_core::{Kernel, Lattice};
+use pixelflow_graphics::fonts::{Font, GlyphAtlas, text};
 
 const FONT_DATA: &[u8] = include_bytes!("../assets/DejaVuSansMono-Fallback.ttf");
 
@@ -94,37 +94,12 @@ fn bench_pixelflow_with_caching(c: &mut Criterion) {
         });
     });
 
-    // Cached: `CachedText` composes already-baked glyph samplers into one
-    // kernel over their coverage buffers, so what is timed here is the
-    // gather, against the uncached row's curve solve over the same lattice.
-    // The compile and the bind are hoisted out of the loop for the same
-    // reason the uncached row leaves its compile to the global cache: the
-    // measurement is the collapse.
-    group.bench_function("cached_HELLO", |b| {
-        let mut cache = GlyphCache::new();
-        let cached = CachedText::new(&font, &mut cache, "HELLO", 20.0, 1.0);
-        let lattice = Lattice::frame(100, 30);
-        let centered = pixel_centered(&cached.kernel());
-        // Every glyph's coverage buffer travels with `centered` itself
-        // (`Kernel::with_buffer_data`, seeded by `BilinearSampler::kernel`),
-        // so there is nothing left to gather into a binding list here.
-        let bound = Manifold::compile(&centered, lattice.extent);
-
-        b.iter(|| black_box(lattice.collapse(black_box(&bound))));
-    });
-
-    // Measure cache warm-up overhead (bakes one fused kernel per glyph).
+    // Measure atlas warm-up overhead (bakes one fused kernel per glyph).
     group.bench_function("cache_warmup_alphabet", |b| {
         b.iter(|| {
-            let mut cache = GlyphCache::new();
+            let mut atlas = GlyphAtlas::new(16.0, 1.0, 32);
             for ch in 'A'..='Z' {
-                black_box(CachedText::new(
-                    &font,
-                    &mut cache,
-                    &ch.to_string(),
-                    16.0,
-                    1.0,
-                ));
+                black_box(atlas.uv(&font, ch));
             }
         });
     });

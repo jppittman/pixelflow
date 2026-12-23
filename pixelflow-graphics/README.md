@@ -397,10 +397,10 @@ and horizontal `kern` format 0. Complex script shaping is outside this API.
 
 For repeated glyphs, `lattice.bake_pixels(&glyph.kernel())` samples at pixel
 centers. Keep coverage independent of ink and paper to reuse it across
-palette changes. [`GlyphCache`](src/fonts/cache.rs) buckets size and
-display density and stores floating-point coverage for bilinear sampling.
-Use a separate cache per font because the key omits font identity.
-`CachedText` composes cached glyphs with advances and kerning.
+palette changes. [`GlyphAtlas`](src/fonts/atlas.rs) bakes glyphs on first use
+into a single floating-point coverage buffer with a one-texel apron per tile
+for bilinear sampling. Build a separate atlas per font, size, and display
+density.
 
 ### Cell grids
 

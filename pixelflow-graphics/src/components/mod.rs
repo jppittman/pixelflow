@@ -29,9 +29,6 @@ pub mod svg;
 pub mod space;
 
 // Re-export fonts (user-facing types only)
-pub use fonts::CachedGlyph;
-pub use fonts::CachedText;
 pub use fonts::Font;
-pub use fonts::GlyphCache;
 
 pub use crate::render::frame::Frame;

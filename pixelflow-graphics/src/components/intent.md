@@ -22,8 +22,8 @@
   [space](../space.rs), [unit fields](../unit.rs), [noise](../noise.rs), [warps](../warp.rs),
   [lighting](../lighting.rs), [SDF](../sdf.rs), [scene3d](../scene3d.rs),
   [vector](../vector/intent.md), [fonts](../fonts/intent.md) and [UI](../ui/intent.md).
-- `Font`, `CachedGlyph`, `CachedText`, `GlyphCache` and `Frame` also have short
-  root imports. The root declares `render` and its colour exports separately.
+- `Font` and `Frame` also have short root imports. The root declares `render`
+  and its colour exports separately.
 
 ## Enforced by
 [Literal tests](../../tests/field_literals.rs) and [menu tests](../../tests/menu.rs)
