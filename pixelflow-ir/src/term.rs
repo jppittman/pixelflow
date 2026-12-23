@@ -6,7 +6,7 @@
 
 use crate::arena::{BufferDecl, BufferId, UniformDecl, UniformId};
 use crate::dag::{Memo, Node};
-use crate::expr::{Environment, ExprData};
+use crate::expr::{Declarations, Environment, ExprData};
 
 /// One rooted term of a term graph, borrowed: a node and the declarations its
 /// `Buffer`/`Uniform` leaves name (docs/compiler/2026-12-14-one-term-two-phases.md
@@ -61,8 +61,8 @@ impl<'a> Term<'a> {
     #[must_use]
     pub fn closed(node: Node<'a, ExprData>) -> Self {
         static NOTHING: Environment = Environment {
-            buffers: alloc::vec::Vec::new(),
-            uniforms: alloc::vec::Vec::new(),
+            buffers: Declarations::new(),
+            uniforms: Declarations::new(),
         };
         if let Some(leaf) = node
             .descendants()

@@ -32,9 +32,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::KernelRef;
-use crate::arena::{BufferDecl, UniformDecl, UniformIdentity};
-use crate::dag::{Memo, Node};
-use crate::expr::ExprData;
+use crate::arena::{BufferDecl, UniformDecl};
+use crate::dag::Node;
+use crate::expr::{Declarations, ExprData};
 use crate::lit::Lit;
 use crate::term::Term;
 
@@ -275,12 +275,7 @@ struct Walk<'a> {
     /// One node's encoding, reused across nodes.
     scratch: Vec<u8>,
     buffers: Vec<BufferDecl>,
-    uniforms: Vec<UniformDecl>,
-    /// `uniforms` by identity: the slot each instance holds, so an
-    /// occurrence is one lookup however many arguments the program declares.
-    /// A search of the table instead was quadratic in them — 2·10⁹ compares
-    /// to key a program of 66k arguments once.
-    uniform_slots: Memo<UniformIdentity, u64>,
+    uniforms: Declarations<UniformDecl>,
 }
 
 /// The table holds twice the arena's nodes, so a probe sequence is short
@@ -316,8 +311,7 @@ impl<'a> Walk<'a> {
             key: Vec::with_capacity(len * 8),
             scratch: Vec::new(),
             buffers: Vec::new(),
-            uniforms: Vec::new(),
-            uniform_slots: Memo::new(),
+            uniforms: Declarations::new(),
         }
     }
 
@@ -525,30 +519,25 @@ impl<'a> Walk<'a> {
         }
     }
 
-    /// The dense slot of `decl`'s instance, appending it on first sight — the
-    /// same numbering [`dense_slot`] gives a buffer, found by identity in one
-    /// lookup rather than by a search of the table. An instance is one slot:
-    /// a second declaration of its identity with another default is the
-    /// corrupt graph [`ExprArena::uniform_slot_for`] refuses, and is refused
-    /// here the same way rather than silently numbered as a second argument.
+    /// The dense slot of `decl`'s instance, appending it on first sight. An
+    /// instance is one slot: a second declaration of its identity with another
+    /// default is the corrupt graph [`Environment::slot_for_uniform`] refuses,
+    /// and is refused here the same way rather than silently numbered as a
+    /// second argument.
+    ///
+    /// [`Environment::slot_for_uniform`]: crate::expr::Environment::slot_for_uniform
     fn uniform_slot(&mut self, decl: UniformDecl) -> u64 {
-        let fresh = self.uniforms.len() as u64;
-        let slot = *self.uniform_slots.entry(decl.id).or_insert_with(|| {
-            self.uniforms.push(decl);
-            fresh
-        });
-        assert_eq!(
-            self.uniforms[slot as usize], decl,
-            "two declarations share a UniformIdentity but disagree on the default"
-        );
-        slot
+        self.uniforms.slot_for(
+            decl,
+            "two declarations share a UniformIdentity but disagree on default",
+        )
     }
 
     fn finish(self) -> Canonical {
         Canonical {
             key: self.key,
             buffers: self.buffers,
-            uniforms: self.uniforms,
+            uniforms: self.uniforms.into_vec(),
         }
     }
 }
@@ -869,7 +858,7 @@ mod tests {
         let body = a.push_var(slot1.var());
         let mut leaf = |bound: crate::Bound<UniformDecl>| {
             bound.map(|decl| {
-                let slot = a.uniform_slot_for(decl);
+                let slot = a.declare_uniform(decl);
                 a.push_uniform(slot)
             })
         };

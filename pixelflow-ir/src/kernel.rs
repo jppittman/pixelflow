@@ -291,8 +291,8 @@ impl KernelHeapMeasure {
             }
             let data = &*k.inner;
             self.kernel_bytes += core::mem::size_of::<KernelData>()
-                + data.env.buffers.capacity() * core::mem::size_of::<BufferDecl>()
-                + data.env.uniforms.capacity() * core::mem::size_of::<UniformDecl>();
+                + data.env.buffers.heap_bytes()
+                + data.env.uniforms.heap_bytes();
             if let Some(layout) = data.layout.peek() {
                 self.kernel_bytes += core::mem::size_of::<Rooted<ExprData>>() + layout.heap_bytes();
             }
@@ -475,7 +475,10 @@ impl Kernel {
             },
             crate::arena::COORD_AXES,
         );
-        let env = Environment { buffers, uniforms };
+        let env = Environment {
+            buffers: buffers.into(),
+            uniforms: uniforms.into(),
+        };
         Self::wrap(rooted, env, BTreeMap::new())
     }
 
@@ -667,10 +670,10 @@ impl Kernel {
         let mut env = receiver.inner.env.clone();
         let mut buffers = receiver.inner.buffers.clone();
         for operand in rest {
-            for &decl in &operand.inner.env.buffers {
+            for &decl in operand.inner.env.buffers.iter() {
                 env.slot_for_buffer(decl);
             }
-            for &decl in &operand.inner.env.uniforms {
+            for &decl in operand.inner.env.uniforms.iter() {
                 env.slot_for_uniform(decl);
             }
             merge_buffer_data(&mut buffers, &operand.inner.buffers);
@@ -1725,7 +1728,7 @@ impl ExprArena {
             open.unwrap_or_default(),
         );
         for decl in kernel.uniforms() {
-            self.uniform_slot_for(*decl);
+            self.declare_uniform(*decl);
         }
         Argument(kernel)
     }

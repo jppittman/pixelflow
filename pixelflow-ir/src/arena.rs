@@ -26,7 +26,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::KernelRef;
-use crate::dag::{Builder, Dag, Id, Memo, Node};
+use crate::dag::{Builder, Dag, Id, Node};
 use crate::expr::{Environment, ExprData};
 use crate::fold::{Binder, Bound, BoundEnd, Fold, FoldHeader, Monoid, Placeholder};
 use crate::kind::OpKind;
@@ -207,6 +207,11 @@ pub struct BufferId(pub u16);
 pub struct BufferIdentity(u32);
 
 impl BufferIdentity {
+    /// The counter value it was minted at: unique among buffers.
+    pub(crate) fn instance(self) -> u64 {
+        u64::from(self.0)
+    }
+
     /// Mint an identity distinct from every other in this process.
     ///
     /// # Panics
@@ -388,6 +393,11 @@ impl Ord for UniformIdentity {
 }
 
 impl UniformIdentity {
+    /// The counter value it was minted at: unique among uniforms.
+    pub(crate) fn instance(self) -> u64 {
+        self.instance
+    }
+
     /// The values it takes: its parameter's, and any finite number when it is
     /// no parameter's.
     #[must_use]
@@ -782,7 +792,7 @@ impl ExprArena {
     /// Panics if `decl`'s identity is already declared with other extents,
     /// or if a new slot is needed and the table is full (`u16::MAX` slots).
     pub fn declare_buffer(&mut self, decl: BufferDecl) -> BufferId {
-        let declared = self.env.buffers.iter().any(|d| d.id == decl.id);
+        let declared = self.env.buffers.find(&decl).is_some();
         assert!(
             declared || self.env.buffers.len() < u16::MAX as usize,
             "declare_buffer: buffer table full ({} slots)",
@@ -821,26 +831,6 @@ impl ExprArena {
             panic!("{refused}");
         }
         self.env.slot_for_uniform(decl)
-    }
-
-    /// The slot naming `decl`'s instance in this arena, declaring one if this
-    /// is the first time that identity has been seen.
-    ///
-    /// Two declarations of one identity with different defaults cannot happen
-    /// through the handle that minted it — the default travels with the
-    /// identity in one `Copy` value — so it is a corrupt graph, and an
-    /// assertion rather than a silent alias onto whichever arrived first.
-    pub(crate) fn uniform_slot_for(&mut self, decl: UniformDecl) -> UniformId {
-        match self.env.uniforms.iter().position(|d| d.id == decl.id) {
-            Some(i) => {
-                assert_eq!(
-                    self.env.uniforms[i], decl,
-                    "two declarations share a UniformIdentity but disagree on the default"
-                );
-                UniformId(i as u64)
-            }
-            None => self.declare_uniform(decl),
-        }
     }
 
     /// Push a `Uniform(id)` leaf node.
@@ -1303,7 +1293,7 @@ impl ExprArena {
         replacements: &[(ExprId, ExprId)],
     ) -> ExprId {
         self.splice_with(other, root, replacements, |arena, slot| {
-            let found = arena.uniform_slot_for(other.env.uniforms[slot.0 as usize]);
+            let found = arena.declare_uniform(other.env.uniforms[slot.0 as usize]);
             arena.push_uniform(found)
         })
         .0
@@ -1377,20 +1367,7 @@ impl ExprArena {
                             let slot = match buf_map[b.0 as usize] {
                                 Some(slot) => slot,
                                 None => {
-                                    let decl = other.env.buffers[b.0 as usize];
-                                    let slot =
-                                        match self.env.buffers.iter().position(|d| d.id == decl.id)
-                                        {
-                                            Some(i) => {
-                                                assert_eq!(
-                                                    self.env.buffers[i], decl,
-                                                    "splice: two declarations share a \
-                                                 BufferIdentity but disagree on extents"
-                                                );
-                                                BufferId(i as u16)
-                                            }
-                                            None => self.declare_buffer(decl),
-                                        };
+                                    let slot = self.declare_buffer(other.env.buffers[b.0 as usize]);
                                     buf_map[b.0 as usize] = Some(slot);
                                     slot
                                 }
@@ -1756,8 +1733,8 @@ impl ExprArena {
             uniforms.len(),
             "with_tables: the uniform tables differ in length"
         );
-        self.env.buffers = buffers;
-        self.env.uniforms = uniforms;
+        self.env.buffers = buffers.into();
+        self.env.uniforms = uniforms.into();
         self
     }
 
@@ -1807,28 +1784,9 @@ impl ExprArena {
             assert_eq!(buffers[i], decl, "relink: buffer declaration disagrees");
             BufferId(i as u16)
         };
-        // The link by identity, built once: a search of it per occurrence
-        // was quadratic in the arguments, and nothing bounds those. First
-        // entry wins, as `position` did, should an order name one twice.
-        let mut uniform_index: Memo<UniformIdentity, u64> = Memo::new();
-        for (i, decl) in uniforms.iter().enumerate() {
-            uniform_index.entry(decl.id).or_insert(i as u64);
-        }
-        let uniform_slot = |u: UniformId| -> UniformId {
-            let decl = self.env.uniforms[u.0 as usize];
-            let i = *uniform_index
-                .get(&decl.id)
-                .unwrap_or_else(|| panic!("relink: reachable {decl:?} is not in the link"));
-            assert_eq!(
-                uniforms[i as usize], decl,
-                "relink: uniform declaration disagrees"
-            );
-            UniformId(i)
-        };
-
         let mut out = ExprArena::with_capacity(self.len());
-        out.env.buffers = buffers.to_vec();
-        out.env.uniforms = uniforms.to_vec();
+        out.env.buffers = buffers.to_vec().into();
+        out.env.uniforms = uniforms.to_vec().into();
         let mut dense = self.dag().side_table(None::<ExprId>);
         for node in self.dag().iter() {
             if !reachable[node] {
@@ -1843,7 +1801,20 @@ impl ExprArena {
                 (ExprData::Const(v), _) => out.push_lit(*v),
                 (ExprData::Param(i), _) => out.push_param(*i),
                 (ExprData::Buffer(b), _) => out.push_buffer(buffer_slot(*b)),
-                (ExprData::Uniform(u), _) => out.push_uniform(uniform_slot(*u)),
+                (ExprData::Uniform(u), _) => {
+                    let decl = self.env.uniforms[u.0 as usize];
+                    // Found in the link by identity, never declared: the
+                    // link was computed over what is reachable.
+                    let slot =
+                        out.env.uniforms.find(&decl).unwrap_or_else(|| {
+                            panic!("relink: reachable {decl:?} is not in the link")
+                        });
+                    assert_eq!(
+                        uniforms[slot as usize], decl,
+                        "relink: uniform declaration disagrees"
+                    );
+                    out.push_uniform(UniformId(slot))
+                }
                 (ExprData::Ref(k), _) => out.push_ref(k.clone()),
                 (ExprData::Apply(k), &[cx, cy]) => out.push_apply(k.clone(), m(cx), m(cy)),
                 (ExprData::Op(op), &[a]) => out.push_unary(*op, m(a)),
@@ -2957,7 +2928,7 @@ mod composition_tests {
     }
 
     #[test]
-    #[should_panic(expected = "disagree on the default")]
+    #[should_panic(expected = "disagree on default")]
     fn one_identity_with_two_defaults_is_refused() {
         let id = UniformIdentity::mint();
         let (donor, r) = uniform_fragment(UniformDecl {
