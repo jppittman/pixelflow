@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use pixelflow_ir::arena::{BufferDecl, BufferId, BufferIdentity, ExprArena, ExprId};
 use pixelflow_ir::fold::FoldHeader;
-use pixelflow_ir::{ExprData, Node, OpKind, SideTable};
+use pixelflow_ir::{ExprData, Lit, Node, OpKind, SideTable};
 
 /// One kernel and the lattice it is baked at.
 pub struct CollapseKernel {
@@ -115,6 +115,10 @@ impl Trips {
 // that is a value (a count field of all ones, `FoldHeader::to_bits`) and the line
 // then names that bound's child after the body, `lo`'s first. A v4 `R` line held
 // a fold's body alone, so a fold whose bound is a value had no child to name.
+//
+// Literal tags preserve the type even when the lane bits coincide. Existing
+// `C` lines always denote real bits and `I` lines denote words. A fixture
+// that lost a mask's type before `M true` and `M false` must be recaptured.
 const HEADER: &str = "# pixelflow collapse corpus v5";
 /// Versions this format replaced, recognised only so [`decode`] can say
 /// *which* mismatch it hit and why regenerating is the fix.
@@ -235,8 +239,9 @@ pub fn encode(kernel: &CollapseKernel) -> String {
                     .expect("corpus: a recorded argument has a value");
                 writeln!(out, "A {}", value.to_bits())
             }
-            (ExprData::Const(pixelflow_ir::Lit::Int(v)), _) => writeln!(out, "I {v}"),
-            (ExprData::Const(v), _) => writeln!(out, "C {}", v.bits()),
+            (ExprData::Const(Lit::Int(v)), _) => writeln!(out, "I {v}"),
+            (ExprData::Const(Lit::Mask(v)), _) => writeln!(out, "M {v}"),
+            (ExprData::Const(Lit::Real(v)), _) => writeln!(out, "C {}", v.to_bits()),
             // A declared buffer slot. `id.0` is the *arena's* slot index, not
             // a [`BufferIdentity`] — identities are minted and mean nothing
             // across a decode, but the slot index is what lets several
@@ -343,6 +348,10 @@ fn write_buffer_data(out: &mut String, kernel: &CollapseKernel, slot: BufferId) 
 fn decode(path: &Path) -> CollapseKernel {
     let text =
         std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    decode_text(path, &text)
+}
+
+fn decode_text(path: &Path, text: &str) -> CollapseKernel {
     let mut lines = text.lines();
     // Name the version mismatch here rather than letting a stale body surface
     // as "unparseable line": a stale corpus is regenerated, not debugged.
@@ -444,8 +453,12 @@ fn decode(path: &Path) -> CollapseKernel {
                 let slot = arena.declare_uniform(pixelflow_ir::Uniform::new(default).decl());
                 arena.push_uniform(slot)
             }
-            ["I", word] => {
-                arena.push_lit(pixelflow_ir::Lit::Int(word.parse().expect("const word")))
+            ["I", word] => arena.push_lit(Lit::Int(word.parse().expect("const word"))),
+            ["M", value] => {
+                let mask = value.parse().unwrap_or_else(|e| {
+                    panic!("{}: invalid mask literal {value:?}: {e}", path.display())
+                });
+                arena.push_lit(Lit::Mask(mask))
             }
             ["C", bits] => arena.push_const(f32::from_bits(bits.parse().expect("const bits"))),
             ["B", orig_slot, w, h] => {
@@ -771,11 +784,46 @@ mod tests {
         std::fs::remove_dir_all(&dir).expect("clean up");
     }
 
+    #[test]
+    fn mask_literals_round_trip_beside_a_real_and_a_word_with_the_same_bits() {
+        for (mask, bits, word) in [(false, 0, 0), (true, u32::MAX, -1)] {
+            let mut arena = ExprArena::new();
+            let predicate = arena.push_lit(Lit::Mask(mask));
+            let real = arena.push_const(f32::from_bits(bits));
+            let integer = arena.push_lit(Lit::Int(word));
+            let converted = arena.push_unary(OpKind::IntToFloat, integer);
+            let root = arena.push_ternary(OpKind::If, predicate, real, converted);
+            let kernel = CollapseKernel {
+                name: "select".into(),
+                family: "masks".into(),
+                arena,
+                root,
+                extent: [64, 64],
+                buffer_data: Vec::new(),
+            };
+
+            let text = encode(&kernel);
+            let replay = decode_text(Path::new("select.collapse"), &text);
+            assert_eq!(
+                replay.arena.term(replay.root).canonical(),
+                kernel.arena.term(kernel.root).canonical(),
+            );
+            assert!(text.contains(&format!("\nM {mask}\nC {bits}\nI {word}\n")));
+            assert_eq!(encode(&replay), text);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "bad.collapse: invalid mask literal \"1\"")]
+    fn mask_literals_reject_numeric_payloads() {
+        let text = format!("{HEADER}\nname bad\nfamily masks\nextent 8 8\nM 1\nroot 0\n");
+        let _ = decode_text(Path::new("bad.collapse"), &text);
+    }
+
     /// A word constant is read back as a word: the same bits decoded as a real
     /// would be another program, and one the word ops do not take.
     #[test]
     fn a_word_constant_reads_back_as_a_word() {
-        use pixelflow_ir::Lit;
         let words = [0x3f80_0000, -1, i32::MIN, 0];
         let mut arena = ExprArena::new();
         let root = words
