@@ -121,7 +121,7 @@ pub(super) enum Extra<S: Stage> {
         if_true: S::Read<Vector>,
         if_false: S::Read<Vector>,
     },
-    /// `kandw`/`korw dst, a, b`
+    /// `kandw`/`korw`/`kxorw dst, a, b`
     KLogic {
         op: KOp,
         dst: S::Write<Opmask>,
@@ -152,6 +152,7 @@ pub(super) enum Extra<S: Stage> {
 pub(super) enum KOp {
     And = 0x41,
     Or = 0x45,
+    Xor = 0x47,
 }
 
 impl From<MaskOp> for KOp {
@@ -161,6 +162,7 @@ impl From<MaskOp> for KOp {
         match op {
             MaskOp::And => Self::And,
             MaskOp::Or => Self::Or,
+            MaskOp::Xor => Self::Xor,
         }
     }
 }
@@ -194,13 +196,13 @@ const IOTA_BYTES: [u64; 2] = [0x0706_0504_0302_0100, 0x0F0E_0D0C_0B0A_0908];
 /// The AVX-512 machine, as the selection pipeline sees it.
 pub(in crate::emit) enum Avx512 {}
 
-/// One IR lane value on this machine. A comparison, and the `kandw`/`korw` of
-/// two of them, is a bit per lane in the opmask file; everything else is in the
-/// vector file. `ScheduledOp::is_mask` asks the same question before selection,
-/// through the same `BinaryOp::on_masks`, and a test holds the two equal.
-/// Where an instruction reads the other file's lane it is first widened
-/// (`vpmovm2d`), or, when it has a form for the lane where it is (`vblendmps`,
-/// `kortestw`), it reads it there.
+/// One IR lane value on this machine. A comparison, and the
+/// `kandw`/`korw`/`kxorw` of two of them, is a bit per lane in the opmask file;
+/// everything else is in the vector file. `ScheduledOp::is_mask` asks the same
+/// question before selection, through the same `BinaryOp::on_masks`, and a test
+/// holds the two equal. Where an instruction reads the other file's lane it is
+/// first widened (`vpmovm2d`), or, when it has a form for the lane where it is
+/// (`vblendmps`, `kortestw`), it reads it there.
 #[derive(Copy, Clone)]
 pub(super) enum Lane {
     Vector(Value<Vector>),
@@ -649,6 +651,32 @@ impl X86 for Avx512 {
     }
 }
 
+/// Fixed-shape platform cost vector for baseline AVX-512 (F+DQ+BW).
+///
+/// Reflects native `vrcp14ps`/`vrsqrt14ps` estimates, 512-bit `vdivps`/`vsqrtps`
+/// and `vgatherdps` latencies, native `vpshufb` lookup and `BitMatOr`, and
+/// software-emulated `Popcount`, `UAddSat`, and `BitMatXor` (optional CPU
+/// features such as GFNI and VPOPCNTDQ override individual entries in
+/// `emit::apply_feature_cost`).
+pub(super) const COST_VECTOR: pixelflow_ir::PlatformCostVector =
+    pixelflow_ir::PlatformCostVector::NEUTRAL
+        .with_op(pixelflow_ir::OpKind::Neg, 1)
+        .with_op(pixelflow_ir::OpKind::Abs, 1)
+        .with_op(pixelflow_ir::OpKind::Div, 13)
+        .with_op(pixelflow_ir::OpKind::Sqrt, 15)
+        .with_op(pixelflow_ir::OpKind::Recip, 5)
+        .with_op(pixelflow_ir::OpKind::Rsqrt, 5)
+        .with_op(pixelflow_ir::OpKind::Gather, 16)
+        .with_op(pixelflow_ir::OpKind::RawGather, 16)
+        .with_op(pixelflow_ir::OpKind::Lookup, 5)
+        .with_op(pixelflow_ir::OpKind::RawLookup, 5)
+        .with_op(pixelflow_ir::OpKind::BitMatOr, 10)
+        .with_op(pixelflow_ir::OpKind::BitMatXor, 40)
+        .with_op(pixelflow_ir::OpKind::Popcount, 12)
+        .with_op(pixelflow_ir::OpKind::UAddSat, 3)
+        .with_branch_cycles(16)
+        .with_guard_edge_min_work(0);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -762,13 +790,121 @@ mod tests {
             ValueId(1),
             ValueId(1)
         )));
-        for op in [BinaryOp::BitAnd, BinaryOp::BitOr] {
+        for op in [BinaryOp::BitAnd, BinaryOp::BitOr, BinaryOp::BitXor] {
             assert!(is_mask(bitwise(op)), "{op:?} on two masks is a mask");
             assert!(!is_mask(on_a_number(op)), "{op:?} on a number is a number");
         }
+    }
+
+    #[derive(Copy, Clone)]
+    struct Numbered(u8);
+
+    impl RegField for Numbered {
+        fn field(self) -> u8 {
+            self.0
+        }
+    }
+
+    /// `kandw`/`korw`/`kxorw` (`VEX.L1.0F.W0 41/45/47 /r`) against the bytes
+    /// LLVM's x86-64 assembler produces.
+    #[test]
+    fn klogic_encodes_as_the_assembler_says() {
+        let [k1, k2, k3] = [1, 2, 3].map(Numbered);
+        for (op, expected) in [
+            (KOp::And, &[0xc5, 0xec, 0x41, 0xcb][..]),
+            (KOp::Or, &[0xc5, 0xec, 0x45, 0xcb][..]),
+            (KOp::Xor, &[0xc5, 0xec, 0x47, 0xcb][..]),
+        ] {
+            assert_eq!(
+                Vex::m0f(op as u8).rrr(k1, k2, k3).as_bytes(),
+                expected,
+                "{op:?} k1, k2, k3"
+            );
+        }
+        assert_eq!(
+            Vex::m0f(KOp::Xor as u8)
+                .rrr(Numbered(7), Numbered(5), Numbered(6))
+                .as_bytes(),
+            [0xc5, 0xd4, 0x47, 0xfe],
+            "kxorw k7, k5, k6"
+        );
+    }
+
+    /// `BitXor` on two masks stays in the opmask file (`kxorw`) without
+    /// widening via `vpmovm2d` + `vxorps`.
+    #[test]
+    fn bitxor_of_two_masks_emits_kxorw_without_widening() {
+        let (mut b, _) = Builder::<Avx512>::new();
+        <Avx512 as IsaBackend>::enter(&mut b);
+        let a = <Avx512 as X86>::lane(&mut b, LaneOp::Const(Lit::Real(1.0))).expect("const");
+        let c = <Avx512 as X86>::lane(&mut b, LaneOp::Const(Lit::Real(2.0))).expect("const");
+        let m1 = <Avx512 as X86>::lane(&mut b, LaneOp::Compare(CompareOp::Lt, a, c)).expect("cmp");
+        let m2 = <Avx512 as X86>::lane(&mut b, LaneOp::Compare(CompareOp::Gt, a, c)).expect("cmp");
+        let xored = <Avx512 as X86>::lane(&mut b, LaneOp::Binary(BinaryOp::BitXor, m1, m2))
+            .expect("mask xor");
+        assert!(matches!(xored, Lane::Opmask(_)));
+        <Avx512 as IsaBackend>::ret(&mut b);
+
+        let f = b.finish();
+        let insts = &f.blocks[0].insts;
         assert!(
-            !is_mask(bitwise(BinaryOp::BitXor)),
-            "a word, on any operands"
+            insts.iter().any(|p| matches!(
+                p.inst,
+                Op::Vector(Inst::Extra(Extra::KLogic { op: KOp::Xor, .. }))
+            )),
+            "expected kxorw (Extra::KLogic {{ op: KOp::Xor }})"
+        );
+        assert!(
+            !insts
+                .iter()
+                .any(|p| matches!(p.inst, Op::Vector(Inst::Extra(Extra::Movm2d { .. })))),
+            "mask BitXor must not widen via vpmovm2d"
+        );
+        assert!(
+            !insts
+                .iter()
+                .any(|p| matches!(p.inst, Op::Vector(Inst::Alu { op: Alu::Xor, .. }))),
+            "mask BitXor must not emit vxorps"
+        );
+    }
+
+    /// End-to-end AVX-512 compilation of `BitXor` on two comparisons emits
+    /// `kxorw` (`c5 .. 47 ..`) and feeds `vblendmps` directly without widening.
+    #[test]
+    fn compiled_avx512_emits_kxorw_for_mask_bitxor() {
+        use crate::isa::Isa;
+        use crate::schedule::schedule;
+        use pixelflow_ir::{ExprArena, LatticeShape, OpKind};
+
+        let mut a = ExprArena::new();
+        let (x, y) = (a.push_var(0), a.push_var(1));
+        let zero = a.push_const(0.0);
+        let m1 = a.push_binary(OpKind::Lt, x, zero);
+        let m2 = a.push_binary(OpKind::Lt, y, zero);
+        let xored = a.push_binary(OpKind::BitXor, m1, m2);
+        let root = a.push_ternary(OpKind::If, xored, x, y);
+
+        let target = Isa::Avx512.guaranteed();
+        let compiled = super::super::machine(
+            target,
+            |lanes, native| schedule(LatticeShape::new([16, 1]), lanes, native),
+            a.term(root),
+        )
+        .expect("avx512 compile");
+
+        let has_kxorw = compiled.code.windows(4).any(|w| {
+            w[0] == 0xC5 && (w[1] & 0x87) == 0x84 && w[2] == 0x47 && (w[3] & 0xC0) == 0xC0
+        });
+        assert!(has_kxorw, "expected kxorw in compiled AVX-512 machine code");
+
+        // `vpmovm2d` is `EVEX.512.F3.0F38.W0 38 /r`: byte0=0x62, byte1 low2=0x02,
+        // byte2 low2=0x02 (F3), byte4=0x38.
+        let has_vpmovm2d = compiled.code.windows(6).any(|w| {
+            w[0] == 0x62 && (w[1] & 0x03) == 0x02 && (w[2] & 0x83) == 0x02 && w[4] == 0x38
+        });
+        assert!(
+            !has_vpmovm2d,
+            "mask BitXor + If on AVX-512 must not widen via vpmovm2d"
         );
     }
 }

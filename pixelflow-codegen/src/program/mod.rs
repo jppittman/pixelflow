@@ -335,6 +335,7 @@ legal_ops! {
 pub(crate) enum MaskOp {
     And,
     Or,
+    Xor,
 }
 
 impl BinaryOp {
@@ -353,6 +354,7 @@ impl BinaryOp {
         let op = match self {
             Self::BitAnd => MaskOp::And,
             Self::BitOr => MaskOp::Or,
+            Self::BitXor => MaskOp::Xor,
             Self::Add
             | Self::Sub
             | Self::Mul
@@ -364,8 +366,7 @@ impl BinaryOp {
             | Self::IMul
             | Self::IMin
             | Self::IMax
-            | Self::UMin
-            | Self::BitXor => return None,
+            | Self::UMin => return None,
         };
         Some((op, a?, b?))
     }

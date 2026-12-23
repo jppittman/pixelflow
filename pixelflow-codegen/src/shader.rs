@@ -19,13 +19,93 @@ pub(crate) enum Sort {
     Word,
 }
 
+/// Fixed-shape platform cost vector for Metal (Apple Silicon GPU, MSL).
+///
+/// Reflects 32-wide SIMD-group divergence (`branch_cycles = 20`), single-issue
+/// GPU FMA (`Mul`/`MulAdd = 4`), native SFU `rsqrt` and trig/exp ratios,
+/// native MSL `popcount` and `addsat`, device-memory `Gather`, and
+/// software-emulated table/matrix ops.
+#[allow(dead_code)]
+pub(crate) const METAL_COST_VECTOR: pixelflow_ir::PlatformCostVector =
+    pixelflow_ir::PlatformCostVector::NEUTRAL
+        .with_op(pixelflow_ir::OpKind::Neg, 1)
+        .with_op(pixelflow_ir::OpKind::Abs, 1)
+        .with_op(pixelflow_ir::OpKind::Mul, 4)
+        .with_op(pixelflow_ir::OpKind::MulAdd, 4)
+        .with_op(pixelflow_ir::OpKind::Min, 4)
+        .with_op(pixelflow_ir::OpKind::Max, 4)
+        .with_op(pixelflow_ir::OpKind::Div, 12)
+        .with_op(pixelflow_ir::OpKind::Sqrt, 18)
+        .with_op(pixelflow_ir::OpKind::Rsqrt, 12)
+        .with_op(pixelflow_ir::OpKind::Recip, 12)
+        .with_op(pixelflow_ir::OpKind::Sin, 24)
+        .with_op(pixelflow_ir::OpKind::Cos, 24)
+        .with_op(pixelflow_ir::OpKind::Tan, 32)
+        .with_op(pixelflow_ir::OpKind::Asin, 40)
+        .with_op(pixelflow_ir::OpKind::Acos, 40)
+        .with_op(pixelflow_ir::OpKind::Atan, 32)
+        .with_op(pixelflow_ir::OpKind::Atan2, 32)
+        .with_op(pixelflow_ir::OpKind::Exp, 20)
+        .with_op(pixelflow_ir::OpKind::Exp2, 20)
+        .with_op(pixelflow_ir::OpKind::Ln, 24)
+        .with_op(pixelflow_ir::OpKind::Log2, 24)
+        .with_op(pixelflow_ir::OpKind::Log10, 24)
+        .with_op(pixelflow_ir::OpKind::Pow, 48)
+        .with_op(pixelflow_ir::OpKind::IMul, 4)
+        .with_op(pixelflow_ir::OpKind::Gather, 16)
+        .with_op(pixelflow_ir::OpKind::RawGather, 16)
+        .with_op(pixelflow_ir::OpKind::Lookup, 12)
+        .with_op(pixelflow_ir::OpKind::RawLookup, 12)
+        .with_op(pixelflow_ir::OpKind::Popcount, 2)
+        .with_op(pixelflow_ir::OpKind::UAddSat, 1)
+        .with_op(pixelflow_ir::OpKind::BitMatXor, 40)
+        .with_op(pixelflow_ir::OpKind::BitMatOr, 40)
+        .with_branch_cycles(20)
+        .with_guard_edge_min_work(0);
+
+/// Fixed-shape platform cost vector for Metal (MSL).
+#[allow(dead_code)]
+#[must_use]
+pub(crate) fn metal_cost_vector() -> &'static pixelflow_ir::PlatformCostVector {
+    &METAL_COST_VECTOR
+}
+
+/// Cost model for Metal (MSL), constructed from [`metal_cost_vector`].
+#[allow(dead_code)]
+#[must_use]
+pub(crate) fn metal_cost_model() -> &'static pixelflow_search::egraph::CostModel {
+    static MODEL: std::sync::LazyLock<pixelflow_search::egraph::CostModel> =
+        std::sync::LazyLock::new(|| {
+            pixelflow_search::egraph::CostModel::from_platform_vector(METAL_COST_VECTOR)
+        });
+    &MODEL
+}
+
+/// Search model for Metal (MSL), pairing [`metal_cost_model`] with its derived
+/// cache/call matrix.
+#[allow(dead_code)]
+#[must_use]
+pub(crate) fn metal_search_model() -> &'static pixelflow_search::egraph::decision::SearchModel {
+    static MODEL: std::sync::LazyLock<pixelflow_search::egraph::decision::SearchModel> =
+        std::sync::LazyLock::new(|| {
+            pixelflow_search::egraph::decision::SearchModel::from_cost_model(
+                metal_cost_model().clone(),
+            )
+        });
+    &MODEL
+}
+
 /// Target spellings and resource addressing for one invocation.
 pub(crate) trait Dialect {
+    /// Optional word ops this shader language provides natively.
+    const NATIVE: OpSet;
     const LET: &'static str;
     const VAR: &'static str;
     const LOOP: &'static str;
     const ROUND: &'static str;
     const RSQRT: &'static str;
+    const POPCOUNT: &'static str;
+    fn cost_vector() -> &'static pixelflow_ir::PlatformCostVector;
     fn trunc(value: String) -> String;
     fn int_to_float(bits: String) -> String;
     const TO_BITS: &'static str;
@@ -35,6 +115,11 @@ pub(crate) trait Dialect {
     const TO_SIGNED: &'static str;
     fn declare(line: usize, sort: Sort) -> String;
     fn select(no: String, yes: String, cond: String) -> String;
+    /// Unsigned 32-bit saturating add, for dialects whose [`Dialect::NATIVE`]
+    /// holds `UAddSat`.
+    fn saturating_add(_a: String, _b: String) -> String {
+        crate::selection::not_native("a saturating add")
+    }
     fn uniform(&self, slot: usize) -> String;
     /// The 32-bit word at `index`, clamped into the table. Tables are words on
     /// every dialect: a load typed `f32` may canonicalize a NaN payload, and a
@@ -186,9 +271,10 @@ impl<D: Dialect> Selection for Shader<D> {
     type Pointer = Address;
     type Loop = Loop;
     type Arm = ();
-    /// No optional op reaches a shader: each arrives as word arithmetic. MSL
-    /// has `addsat`, WGSL has none of them, and the two share this selection.
-    const NATIVE: OpSet = OpSet::EMPTY;
+    const NATIVE: OpSet = D::NATIVE;
+    fn cost_vector(&self) -> &'static pixelflow_ir::PlatformCostVector {
+        D::cost_vector()
+    }
     fn index(&mut self, v: u32) -> u32 {
         v
     }
@@ -243,6 +329,7 @@ impl<D: Dialect> Selection for Shader<D> {
                     let symbol = match logic {
                         MaskOp::And => "&&",
                         MaskOp::Or => "||",
+                        MaskOp::Xor => "!=",
                     };
                     return Ok(
                         self.define(Sort::Mask, format!("{} {symbol} {}", x.name(), y.name()))
@@ -350,8 +437,15 @@ impl<D: Dialect> Selection for Shader<D> {
             }
             LaneOp::TableRow { .. } => crate::selection::not_native("a lookup's table row"),
             LaneOp::Shuffle { .. } => crate::selection::not_native("a lookup's shuffle"),
-            LaneOp::Popcount(_) => crate::selection::not_native("a bit count"),
-            LaneOp::SaturatingAdd(..) => crate::selection::not_native("a saturating add"),
+            LaneOp::Popcount(a) => {
+                self.read(a);
+                return Ok(self.word(format!("{}({})", D::POPCOUNT, a.bits::<D>())));
+            }
+            LaneOp::SaturatingAdd(a, b) => {
+                self.read(a);
+                self.read(b);
+                return Ok(self.word(D::saturating_add(a.bits::<D>(), b.bits::<D>())));
+            }
             LaneOp::MatrixRows { .. }
             | LaneOp::MatrixProduct { .. }
             | LaneOp::LanewiseMatrixProduct { .. }

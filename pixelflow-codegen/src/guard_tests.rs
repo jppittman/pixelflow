@@ -100,3 +100,84 @@ pub(crate) fn check(source: impl Fn(&ExprArena, ExprId) -> String) {
     assert_eq!(loops(&code), 1, "{code}");
     assert_eq!(loops(guarded), 1, "{code}");
 }
+
+#[test]
+fn portable_platforms_share_identical_cost_vector_shape_and_invariants() {
+    use pixelflow_ir::{OpKind, PLATFORM_COST_LEN, PlatformCostVector};
+    use pixelflow_search::egraph::CostModel;
+
+    let platforms: [(&str, &PlatformCostVector, &CostModel); 3] = [
+        ("wasm", crate::web::cost_vector(), crate::web::cost_model()),
+        (
+            "metal",
+            crate::shader::metal_cost_vector(),
+            crate::shader::metal_cost_model(),
+        ),
+        (
+            "webgpu",
+            crate::wgsl::cost_vector(),
+            crate::wgsl::cost_model(),
+        ),
+    ];
+
+    let names = PlatformCostVector::column_names();
+    assert_eq!(names.len(), PLATFORM_COST_LEN);
+
+    for (label, vec, model) in platforms {
+        let raw = vec.to_array();
+        assert_eq!(
+            raw.len(),
+            PLATFORM_COST_LEN,
+            "{label}: vector length mismatch"
+        );
+        assert_eq!(
+            PlatformCostVector::from_array(raw),
+            *vec,
+            "{label}: round-trip mismatch"
+        );
+        assert_eq!(
+            model.platform_vector(),
+            vec,
+            "{label}: CostModel drifted from PlatformCostVector"
+        );
+        assert_eq!(model.branch_cycles(), vec.branch_cycles(), "{label}");
+        assert_eq!(
+            model.guard_edge_min_work(),
+            vec.guard_edge_min_work(),
+            "{label}"
+        );
+        assert!(
+            vec.branch_cycles() > 0,
+            "{label}: branch_cycles must be > 0"
+        );
+
+        for op in OpKind::all() {
+            let cost = vec.op_cost(op);
+            assert_eq!(model.cost(op), cost, "{label}: {op:?}");
+            if PlatformCostVector::is_priced_real_op(op) {
+                assert!(cost > 0, "{label}: real op {op:?} must have non-zero cost");
+            } else {
+                assert_eq!(
+                    cost, 0,
+                    "{label}: leaf/structural/reinterpret op {op:?} must be free"
+                );
+            }
+        }
+    }
+
+    // GPU backends carry higher warp/subgroup divergence branch costs than CPU.
+    assert!(
+        crate::shader::metal_cost_vector().branch_cycles()
+            > PlatformCostVector::DEFAULT_BRANCH_CYCLES
+    );
+    assert!(crate::wgsl::cost_vector().branch_cycles() > PlatformCostVector::DEFAULT_BRANCH_CYCLES);
+    // Active host exports agree with each other.
+    assert_eq!(
+        crate::platform_cost_model().platform_vector(),
+        crate::platform_cost_vector()
+    );
+    assert_eq!(
+        (*crate::PLATFORM_COST_MODEL).platform_vector(),
+        crate::platform_cost_vector()
+    );
+}

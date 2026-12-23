@@ -161,6 +161,46 @@ fn a_bit_matrix_product_joins_the_columns_each_byte_picks() {
     }
 }
 
+/// Lane-invariant `BitMatOr` exercises the native nibble-table path
+/// (`UnionColumns` / `UnionProduct`, i.e., `TBL` on NEON and `vpshufb` on x86)
+/// across all lanes and random 8x8 bit matrices.
+#[test]
+fn lane_invariant_bitmat_or_matches_scalar_across_all_lanes() {
+    let mut state = SEED ^ 0x517c_c1b7_2722_0a95;
+    let inputs = every_kind_of_pattern();
+    let matrices: Vec<(u32, u32)> = [
+        (0u32, 0u32),
+        (u32::MAX, u32::MAX),
+        // Identity matrix: column c has bit c set -> bytes [1, 2, 4, 8] and [16, 32, 64, 128].
+        (0x0804_0201, 0x8040_2010),
+        (0x0102_0408, 0x1020_4080),
+    ]
+    .into_iter()
+    .chain((0..12).map(|_| (xorshift(&mut state), xorshift(&mut state))))
+    .collect();
+
+    for (m0, m1) in matrices {
+        let matrix = u64::from(m0) | u64::from(m1) << 32;
+        check(
+            &format!("lane_invariant bitmat_or ({m0:#010x}, {m1:#010x})"),
+            1,
+            |arena, ops| {
+                let lo = arena.push_lit(Lit::Int(m0 as i32));
+                let hi = arena.push_lit(Lit::Int(m1 as i32));
+                arena.push_ternary(OpKind::BitMatOr, lo, hi, ops[0])
+            },
+            &inputs,
+            |x, _| {
+                (0..32).fold(0, |y, bit| {
+                    let (k, r) = (bit / 8, bit % 8);
+                    let entry = |c: u32| (matrix >> (8 * c + r)) as u32 & (x >> (8 * k + c)) & 1;
+                    y | (0..8).map(entry).fold(0, |a, b| a | b) << bit
+                })
+            },
+        );
+    }
+}
+
 /// A word constant reaches the lane as its bits on every op, including the
 /// two that are `0.0` and `-0.0` as reals.
 #[test]

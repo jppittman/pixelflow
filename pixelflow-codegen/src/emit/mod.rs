@@ -716,6 +716,17 @@ trait IsaBackend: Sized + 'static {
     /// stack-reloaded values.
     fn carry_read_weight(inst: &Self::Inst<Selected>) -> usize;
 
+    /// If `inst` has an equivalent destructive encoding whose tied write
+    /// overwrites read operand index `new_tied_read` instead of its current
+    /// tied operand, return that re-tied instruction.
+    fn retie_to_read(
+        _inst: &Self::Inst<Selected>,
+        _operands: &[Operand],
+        _new_tied_read: usize,
+    ) -> Option<Self::Inst<Selected>> {
+        None
+    }
+
     /// Rebuild `inst` at stage `T`, visiting each operand once, in field
     /// order. The only per-instruction traversal.
     fn walk<T: Stage>(inst: &Self::Inst<Selected>, f: &mut impl Rebind<T>) -> Self::Inst<T>;
@@ -807,11 +818,47 @@ where
     F: FnOnce(u32, OpSet) -> P,
 {
     let front = |lanes| front(lanes, native_ops(target));
+    let costs = cost_vector(target);
     match target.isa() {
-        Isa::Avx2 => compile_on::<avx2::Avx2, P, _>(front, input),
-        Isa::Avx512 => compile_on::<avx512::Avx512, P, _>(front, input),
-        Isa::Neon => compile_on::<aarch64::Neon, P, _>(front, input),
+        Isa::Avx2 => compile_on::<avx2::Avx2, P, _>(front, input, costs),
+        Isa::Avx512 => compile_on::<avx512::Avx512, P, _>(front, input, costs),
+        Isa::Neon => compile_on::<aarch64::Neon, P, _>(front, input, costs),
     }
+}
+
+/// Compute the fixed-shape platform cost vector for `target`: its tier's base
+/// vector with each enabled optional CPU feature's native price applied.
+#[must_use]
+fn build_cost_vector(target: isa::Target) -> pixelflow_ir::PlatformCostVector {
+    let base = match target.isa() {
+        Isa::Avx2 => avx2::COST_VECTOR,
+        Isa::Avx512 => avx512::COST_VECTOR,
+        Isa::Neon => aarch64::COST_VECTOR,
+    };
+    target.features().fold(base, apply_feature_cost)
+}
+
+/// Apply the native op cost unlocked by one optional CPU [`Feature`]. Mirrors
+/// [`feature_ops`].
+const fn apply_feature_cost(
+    vec: pixelflow_ir::PlatformCostVector,
+    feature: Feature,
+) -> pixelflow_ir::PlatformCostVector {
+    match feature {
+        // `vgf2p8affineqb` computes BitMatXor in one vector instruction.
+        Feature::Gfni => vec.with_op(OpKind::BitMatXor, 5),
+        // `vpopcntd` computes 16-lane Popcount in one 512-bit vector instruction.
+        Feature::Vpopcntdq => vec.with_op(OpKind::Popcount, 3),
+    }
+}
+
+/// Fixed-shape platform cost vector for `target` (including any enabled
+/// optional CPU features such as GFNI and VPOPCNTDQ).
+#[must_use]
+pub(crate) fn cost_vector(target: isa::Target) -> &'static pixelflow_ir::PlatformCostVector {
+    static VECTORS: [std::sync::OnceLock<pixelflow_ir::PlatformCostVector>;
+        isa::Target::SLOT_COUNT] = [const { std::sync::OnceLock::new() }; isa::Target::SLOT_COUNT];
+    VECTORS[target.slot_index()].get_or_init(|| build_cost_vector(target))
 }
 
 /// Bytes in one vector register of `isa`'s backend: the batch the lattice's
@@ -861,7 +908,11 @@ fn lanes_of<B: IsaBackend>() -> u32 {
 
 /// `front` at `B`'s lane count, then select, allocate, assemble: the chain on
 /// one backend.
-fn compile_on<B, P, F>(front: F, input: P::Input) -> Result<Machine, CompileError>
+fn compile_on<B, P, F>(
+    front: F,
+    input: P::Input,
+    cost_vector: &'static pixelflow_ir::PlatformCostVector,
+) -> Result<Machine, CompileError>
 where
     B: IsaBackend,
     P: Pass<Output = ScopedSchedule<Flow>>,
@@ -871,7 +922,9 @@ where
     let mut frame = regalloc::resource::Frame::empty(B::FILE.vector_bytes());
     let frame_bytes = FrameBytes::pending();
     front(lanes_of::<B>())
-        .then(crate::selection::Select(select::Native::<B>::new()))
+        .then(crate::selection::Select(select::Native::<B>::new(
+            cost_vector,
+        )))
         .then(regalloc::LinearScan {
             pool: &pool,
             frame: &mut frame,
@@ -954,9 +1007,30 @@ mod tests {
             .then(crate::schedule::Lower)
             .run(term)
             .expect("legalize");
-        let mut result = compile_on::<B, _, _>(|_| scoped, lowered)?.load()?;
+        let cost_vector = isa::target().cost_vector();
+        let mut result = compile_on::<B, _, _>(|_| scoped, lowered, cost_vector)?.load()?;
         result.code.tables = term.env().buffers.len();
         Ok(result)
+    }
+
+    /// Every op a target's [`native_ops`] claims a hardware instruction for
+    /// must be priced strictly below the software-emulated neutral baseline in
+    /// that target's [`cost_vector`].
+    #[test]
+    fn every_native_op_is_priced_below_the_neutral_software_fallback() {
+        let neutral = pixelflow_ir::PlatformCostVector::NEUTRAL;
+        for (_, name) in isa::PROFILES {
+            let target = isa::Target::parse(name).expect("a target");
+            let costs = cost_vector(target);
+            for op in native_ops(target).iter() {
+                assert!(
+                    costs.op_cost(op) < neutral.op_cost(op),
+                    "{name}: native {op:?} priced {} >= neutral {}",
+                    costs.op_cost(op),
+                    neutral.op_cost(op),
+                );
+            }
+        }
     }
 
     /// [`feature_ops`]' limit: two sources for one op on one tier would emit
@@ -3099,5 +3173,616 @@ mod tests {
         assert!(w_pool > 0);
         assert!(w_add > w_pool);
         assert_eq!(w_add, aarch64::Neon::SPILL_CARRY_WEIGHT);
+    }
+
+    /// Run [`regalloc::LinearScan`] over a hand-built [`Function`] and inspect
+    /// the allocated instructions directly.
+    fn allocate_and_inspect<B: IsaBackend>(
+        mut function: Function<B>,
+        inspect: impl FnOnce(&regalloc::Allocated<'_, B>, &Machine),
+    ) {
+        if function.scheduled.is_empty() {
+            function.scheduled.push(0);
+        }
+        let pool = regalloc::resource::Pool::<B>::mint();
+        let mut frame = regalloc::resource::Frame::empty(B::FILE.vector_bytes());
+        let frame_bytes = FrameBytes::pending();
+        let mut allocated = regalloc::LinearScan {
+            pool: &pool,
+            frame: &mut frame,
+            frame_bytes: &frame_bytes,
+        }
+        .run(function)
+        .expect("allocate");
+        let program = allocated.program();
+        let asm = asm::assemble(&program, |emitted, out| B::encode(&emitted.inst, out));
+        let traffic = EmitTraffic::of(&allocated, &asm);
+        let machine = Machine {
+            code: asm.code,
+            spill_count: allocated.slots,
+            frame_bytes: allocated.frame_bytes,
+            hoisted_values: allocated.hoisted,
+            traffic,
+        };
+        inspect(&allocated, &machine);
+    }
+
+    /// Helper: compile a [`pixelflow_ir::Term`] to raw [`Machine`] bytes on
+    /// backend `B` (without requiring `B` to be the host ISA).
+    fn machine_for<B: IsaBackend>(
+        term: pixelflow_ir::Term<'_>,
+        shape: LatticeShape,
+    ) -> Result<Machine, CompileError> {
+        let scoped = Nest.then(Own).then(Layout);
+        let lowered = crate::schedule::legalization(shape, lanes_of::<B>(), B::NATIVE)
+            .then(crate::schedule::Lower)
+            .run(term)
+            .expect("legalize");
+        compile_on::<B, _, _>(|_| scoped, lowered, crate::platform_cost_vector())
+    }
+
+    /// Helper: check `LinearScan` FMA re-tying on any x86 tier (`Avx2` or
+    /// `Avx512`) for four live-range shapes:
+    /// - `a` dies, `b` and `c` live -> `FmaForm::R132`, zero copies
+    /// - `b` dies, `a` and `c` live -> `FmaForm::R213`, zero copies
+    /// - `x * x + c` where `x` dies and `c` lives -> `FmaForm::R132` with
+    ///   `dst == src3`, zero copies, no double-remove from `held`
+    /// - `x * y + x` where `y` dies and `x` lives -> `FmaForm::R213`, zero copies
+    /// - `a * b + c` where all three live -> `FmaForm::R231` with one copy
+    fn assert_x86_fma_retie<B: x86_64::X86>() {
+        use x86_64::{FmaForm, Inst, Op};
+
+        let make_inputs = |b: &mut build::Builder<B>, entry: Entry| {
+            let a = B::lane(
+                b,
+                LaneOp::Uniform {
+                    base: entry.ctx,
+                    element: 0,
+                },
+            )
+            .expect("a");
+            let y = B::lane(
+                b,
+                LaneOp::Uniform {
+                    base: entry.ctx,
+                    element: 1,
+                },
+            )
+            .expect("b");
+            let c = B::lane(
+                b,
+                LaneOp::Uniform {
+                    base: entry.ctx,
+                    element: 2,
+                },
+            )
+            .expect("c");
+            (a, y, c)
+        };
+
+        // 1. `a` dies, `b` and `c` stay live -> re-tied to `vfmadd132ps` (0x98), zero copies.
+        {
+            let (mut b, entry) = build::Builder::<B>::new();
+            B::enter(&mut b);
+            let (v_a, v_b, v_c) = make_inputs(&mut b, entry);
+            let fma = B::lane(&mut b, LaneOp::MulAdd(v_a, v_b, v_c)).expect("fma");
+            let keep_bc = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, v_b, v_c)).expect("b+c");
+            let out = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, fma, keep_bc)).expect("sum");
+            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>());
+            B::ret(&mut b);
+
+            allocate_and_inspect(b.finish(), |alloc, _machine| {
+                let mut fma_forms = Vec::new();
+                let mut copies = 0usize;
+                for emitted in &alloc.blocks[0].insts {
+                    if emitted.origin == regalloc::Origin::Copy {
+                        copies += 1;
+                    }
+                    if let Op::Vector(Inst::Fma { form, .. }) = &emitted.inst {
+                        fma_forms.push(*form);
+                    }
+                    assert!(
+                        !matches!(emitted.inst, Op::Vector(Inst::Mov { .. })),
+                        "unexpected vector vmovaps copy when a dies"
+                    );
+                }
+                assert_eq!(fma_forms, alloc::vec![FmaForm::R132]);
+                assert_eq!(copies, 0);
+            });
+        }
+
+        // 2. `b` dies, `a` and `c` stay live -> re-tied to `vfmadd213ps` (0xA8), zero copies.
+        {
+            let (mut b, entry) = build::Builder::<B>::new();
+            B::enter(&mut b);
+            let (v_a, v_b, v_c) = make_inputs(&mut b, entry);
+            let fma = B::lane(&mut b, LaneOp::MulAdd(v_a, v_b, v_c)).expect("fma");
+            let keep_ac = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, v_a, v_c)).expect("a+c");
+            let out = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, fma, keep_ac)).expect("sum");
+            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>());
+            B::ret(&mut b);
+
+            allocate_and_inspect(b.finish(), |alloc, _machine| {
+                let mut fma_forms = Vec::new();
+                let mut copies = 0usize;
+                for emitted in &alloc.blocks[0].insts {
+                    if emitted.origin == regalloc::Origin::Copy {
+                        copies += 1;
+                    }
+                    if let Op::Vector(Inst::Fma { form, .. }) = &emitted.inst {
+                        fma_forms.push(*form);
+                    }
+                    assert!(
+                        !matches!(emitted.inst, Op::Vector(Inst::Mov { .. })),
+                        "unexpected vector vmovaps copy when b dies"
+                    );
+                }
+                assert_eq!(fma_forms, alloc::vec![FmaForm::R213]);
+                assert_eq!(copies, 0);
+            });
+        }
+
+        // 3. `x * x + c` where `x` dies and `c` stays live -> re-tied to `vfmadd132ps`
+        //    with `dst == src3` (both reading `x`'s register), zero copies.
+        {
+            let (mut b, entry) = build::Builder::<B>::new();
+            B::enter(&mut b);
+            let (v_x, _unused, v_c) = make_inputs(&mut b, entry);
+            let fma = B::lane(&mut b, LaneOp::MulAdd(v_x, v_x, v_c)).expect("x*x+c");
+            let out = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, fma, v_c)).expect("sum");
+            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>());
+            B::ret(&mut b);
+
+            allocate_and_inspect(b.finish(), |alloc, _machine| {
+                let mut seen = false;
+                let mut copies = 0usize;
+                for emitted in &alloc.blocks[0].insts {
+                    if emitted.origin == regalloc::Origin::Copy {
+                        copies += 1;
+                    }
+                    if let Op::Vector(Inst::Fma {
+                        form,
+                        dst,
+                        src2,
+                        src3,
+                    }) = &emitted.inst
+                    {
+                        assert_eq!(*form, FmaForm::R132);
+                        assert_eq!(
+                            dst.number(),
+                            src3.number(),
+                            "x * x + c must read x in both dst and src3"
+                        );
+                        assert_ne!(
+                            dst.number(),
+                            src2.number(),
+                            "c must remain intact in a separate register"
+                        );
+                        seen = true;
+                    }
+                    assert!(
+                        !matches!(emitted.inst, Op::Vector(Inst::Mov { .. })),
+                        "unexpected vector vmovaps copy for x * x + c"
+                    );
+                }
+                assert!(seen, "expected an FMA instruction");
+                assert_eq!(copies, 0);
+            });
+        }
+
+        // 4. `x * y + x` where `y` dies and `x` stays live -> `vfmadd213ps`, zero copies.
+        {
+            let (mut b, entry) = build::Builder::<B>::new();
+            B::enter(&mut b);
+            let (v_x, v_y, _unused) = make_inputs(&mut b, entry);
+            let fma = B::lane(&mut b, LaneOp::MulAdd(v_x, v_y, v_x)).expect("x*y+x");
+            let out = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, fma, v_x)).expect("sum");
+            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>());
+            B::ret(&mut b);
+
+            allocate_and_inspect(b.finish(), |alloc, _machine| {
+                let mut fma_forms = Vec::new();
+                let mut copies = 0usize;
+                for emitted in &alloc.blocks[0].insts {
+                    if emitted.origin == regalloc::Origin::Copy {
+                        copies += 1;
+                    }
+                    if let Op::Vector(Inst::Fma {
+                        form,
+                        dst,
+                        src2,
+                        src3,
+                    }) = &emitted.inst
+                    {
+                        assert_eq!(*form, FmaForm::R213);
+                        assert_eq!(src2.number(), src3.number());
+                        assert_ne!(dst.number(), src2.number());
+                        fma_forms.push(*form);
+                    }
+                    assert!(
+                        !matches!(emitted.inst, Op::Vector(Inst::Mov { .. })),
+                        "unexpected vector vmovaps copy for x * y + x"
+                    );
+                }
+                assert_eq!(fma_forms, alloc::vec![FmaForm::R213]);
+                assert_eq!(copies, 0);
+            });
+        }
+
+        // 5. All three operands live after -> keeps `vfmadd231ps` and emits one copy.
+        {
+            let (mut b, entry) = build::Builder::<B>::new();
+            B::enter(&mut b);
+            let (v_a, v_b, v_c) = make_inputs(&mut b, entry);
+            let fma = B::lane(&mut b, LaneOp::MulAdd(v_a, v_b, v_c)).expect("fma");
+            let ab = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, v_a, v_b)).expect("a+b");
+            let abc = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, ab, v_c)).expect("a+b+c");
+            let out = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, fma, abc)).expect("sum");
+            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>());
+            B::ret(&mut b);
+
+            allocate_and_inspect(b.finish(), |alloc, _machine| {
+                let mut fma_forms = Vec::new();
+                let mut copies = 0usize;
+                for emitted in &alloc.blocks[0].insts {
+                    if emitted.origin == regalloc::Origin::Copy {
+                        copies += 1;
+                    }
+                    if let Op::Vector(Inst::Fma { form, .. }) = &emitted.inst {
+                        fma_forms.push(*form);
+                    }
+                }
+                assert_eq!(fma_forms, alloc::vec![FmaForm::R231]);
+                assert_eq!(copies, 1);
+            });
+        }
+    }
+
+    #[test]
+    fn avx2_fma_reties_to_132_and_213_without_copy() {
+        assert_x86_fma_retie::<avx2::Avx2>();
+    }
+
+    #[test]
+    fn avx512_fma_reties_to_132_and_213_without_copy() {
+        use x86_64::{FmaForm, Inst, Op};
+
+        // `x * x + c` where `x` dies and `c` stays live on AVX-512 (`Lane::Vector`).
+        let (mut b, entry) = build::Builder::<avx512::Avx512>::new();
+        avx512::Avx512::enter(&mut b);
+        let v_x = avx512::Avx512::lane(
+            &mut b,
+            LaneOp::Uniform {
+                base: entry.ctx,
+                element: 0,
+            },
+        )
+        .expect("x");
+        let v_y = avx512::Avx512::lane(
+            &mut b,
+            LaneOp::Uniform {
+                base: entry.ctx,
+                element: 1,
+            },
+        )
+        .expect("y");
+        let v_c = avx512::Avx512::lane(
+            &mut b,
+            LaneOp::Uniform {
+                base: entry.ctx,
+                element: 2,
+            },
+        )
+        .expect("c");
+        // First FMA: `x * x + c` (`x` dies, `c` lives -> R132).
+        let fma1 = avx512::Avx512::lane(&mut b, LaneOp::MulAdd(v_x, v_x, v_c)).expect("x*x+c");
+        // Second FMA: `fma1 * y + c` (`y` dies, `fma1` and `c` live -> R213).
+        let fma2 = avx512::Avx512::lane(&mut b, LaneOp::MulAdd(fma1, v_y, v_c)).expect("fma1*y+c");
+        let sum1 =
+            avx512::Avx512::lane(&mut b, LaneOp::Binary(BinaryOp::Add, fma1, fma2)).expect("sum1");
+        let out =
+            avx512::Avx512::lane(&mut b, LaneOp::Binary(BinaryOp::Add, sum1, v_c)).expect("out");
+        let _ = avx512::Avx512::store(&mut b, entry.out, &[out], lanes_of::<avx512::Avx512>());
+        avx512::Avx512::ret(&mut b);
+
+        allocate_and_inspect(b.finish(), |alloc, _machine| {
+            let mut fma_forms = Vec::new();
+            let mut copies = 0usize;
+            for emitted in &alloc.blocks[0].insts {
+                if emitted.origin == regalloc::Origin::Copy {
+                    copies += 1;
+                }
+                if let Op::Vector(Inst::Fma { form, .. }) = &emitted.inst {
+                    fma_forms.push(*form);
+                }
+                assert!(
+                    !matches!(emitted.inst, Op::Vector(Inst::Mov { .. })),
+                    "unexpected EVEX vmovaps copy"
+                );
+            }
+            assert_eq!(fma_forms, alloc::vec![FmaForm::R132, FmaForm::R213]);
+            assert_eq!(copies, 0);
+        });
+    }
+
+    /// Full-pipeline AVX2 codegen check for `x * x + c` where `x` dies and `c`
+    /// stays live: emitted x86-64 machine code contains `vfmadd132ps` (0x98)
+    /// and zero `vmovaps` (`C5 .. 28` / `C4 .. 28`) copies.
+    #[test]
+    fn avx2_end_to_end_x_squared_plus_c_emits_fma132_without_mov() {
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let c3 = a.push_const(3.0);
+        // `t = x + y` dies at `MulAdd(t, t, c)`, while `c = y * 3.0` stays live.
+        let t = a.push_binary(OpKind::Add, x, y);
+        let c = a.push_binary(OpKind::Mul, y, c3);
+        let fma = a.push_ternary(OpKind::MulAdd, t, t, c);
+        let root = a.push_binary(OpKind::Add, fma, c);
+
+        let machine =
+            machine_for::<avx2::Avx2>(a.term(root), LatticeShape::new([8, 1])).expect("AVX2 emit");
+        let text_len: usize = machine
+            .traffic
+            .scopes
+            .iter()
+            .map(|s| s.bytes as usize)
+            .sum();
+        let text = &machine.code[..text_len];
+
+        // Look for VEX 3-byte `C4 .. .. 98` (`vfmadd132ps`) and ensure no VEX `vmovaps` (`28`).
+        let has_fma132 = text
+            .windows(4)
+            .any(|w| w[0] == 0xC4 && (w[1] & 0x1F) == 2 && (w[2] & 0x03) == 1 && w[3] == 0x98);
+        let has_vmovaps = text
+            .windows(3)
+            .any(|w| w[0] == 0xC5 && (w[1] & 0x03) == 0 && w[2] == 0x28)
+            || text
+                .windows(4)
+                .any(|w| w[0] == 0xC4 && (w[1] & 0x1F) == 1 && (w[2] & 0x03) == 0 && w[3] == 0x28);
+        assert!(
+            has_fma132,
+            "expected vfmadd132ps (0F38 66 98) in AVX2 text: {text:02x?}"
+        );
+        assert!(
+            !has_vmovaps,
+            "unexpected vmovaps copy in AVX2 text: {text:02x?}"
+        );
+    }
+
+    /// Live AArch64/NEON allocator + JIT execution test: a mask reused across
+    /// three blends exercises `BIT` (`if_false` dies), `BIF` (`if_true` dies),
+    /// and `BSL` (`mask` dies) with zero vector `MOV` copies and bit-exact
+    /// results across lanes.
+    #[test]
+    fn neon_select_reties_to_bit_and_bif_with_exact_jit_results() {
+        // Build an IR DAG where `mask` and `shared` stay live across two blends,
+        // and both dying arms depend on `X` so they live inside the column loop
+        // rather than being hoisted to the row loop:
+        //   mask   = X > 1.5
+        //   shared = X + 10.0
+        //   dead_f = (X + Y) * 3.0 (dies in b1 -> BIT!)
+        //   dead_t = X * 5.0       (dies in b2 -> BIF!)
+        //   b1     = select(mask, shared, dead_f)
+        //   b2     = select(mask, dead_t, shared)
+        //   b3     = select(mask, b1 + shared, b2 - shared)  (mask dies -> BSL!)
+        //   root   = b3 * 7.0 + b1 * 2.0 + b2
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let c_1_5 = a.push_const(1.5);
+        let c_10 = a.push_const(10.0);
+        let c_3 = a.push_const(3.0);
+        let c_5 = a.push_const(5.0);
+        let c_7 = a.push_const(7.0);
+        let c_2 = a.push_const(2.0);
+
+        let mask = a.push_binary(OpKind::Gt, x, c_1_5);
+        let shared = a.push_binary(OpKind::Add, x, c_10);
+        let xy = a.push_binary(OpKind::Add, x, y);
+        let dead_f = a.push_binary(OpKind::Mul, xy, c_3);
+        let dead_t = a.push_binary(OpKind::Mul, x, c_5);
+
+        let b1 = a.push_ternary(OpKind::If, mask, shared, dead_f);
+        let b2 = a.push_ternary(OpKind::If, mask, dead_t, shared);
+        let b1_plus = a.push_binary(OpKind::Add, b1, shared);
+        let b2_minus = a.push_binary(OpKind::Sub, b2, shared);
+        let b3 = a.push_ternary(OpKind::If, mask, b1_plus, b2_minus);
+
+        let t3 = a.push_binary(OpKind::Mul, b3, c_7);
+        let t1 = a.push_binary(OpKind::Mul, b1, c_2);
+        let s = a.push_binary(OpKind::Add, t3, t1);
+        let root = a.push_binary(OpKind::Add, s, b2);
+
+        let shape = LatticeShape::new([4, 1]);
+        let machine = machine_for::<aarch64::Neon>(a.term(root), shape).expect("NEON emit");
+
+        // Decode emitted AArch64 words in the text section and verify `BIT`,
+        // `BIF`, and `BSL` all appear with ZERO vector `MOV` copies.
+        let text_len: usize = machine
+            .traffic
+            .scopes
+            .iter()
+            .map(|s| s.bytes as usize)
+            .sum();
+        assert_eq!(text_len % 4, 0, "AArch64 text is 4-byte aligned");
+        let words: Vec<u32> = machine.code[..text_len]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
+            .collect();
+
+        const OP_MASK: u32 = 0xFFE0_FC00;
+        let bsl_count = words
+            .iter()
+            .filter(|&&w| w & OP_MASK == 0x6E60_1C00)
+            .count();
+        let bit_count = words
+            .iter()
+            .filter(|&&w| w & OP_MASK == 0x6EA0_1C00)
+            .count();
+        let bif_count = words
+            .iter()
+            .filter(|&&w| w & OP_MASK == 0x6EE0_1C00)
+            .count();
+        let vec_mov_count = words
+            .iter()
+            .filter(|&&w| w & OP_MASK == 0x4EA0_1C00 && ((w >> 5) & 0x1F) == ((w >> 16) & 0x1F))
+            .count();
+
+        assert!(bit_count >= 1, "expected BIT in NEON code: {words:#010x?}");
+        assert!(bif_count >= 1, "expected BIF in NEON code: {words:#010x?}");
+        assert!(bsl_count >= 1, "expected BSL in NEON code: {words:#010x?}");
+        assert_eq!(
+            vec_mov_count, 0,
+            "expected zero NEON vector MOV copies, found {vec_mov_count} in {words:#010x?}"
+        );
+
+        // Execute live on host (NEON on Apple Silicon, or host tier everywhere)
+        // and verify bit-exact agreement across all-false, mixed, and all-true lanes.
+        let compiled = compile(&a, root, batch()).expect("host JIT compile");
+        let expected = |xv: f32, yv: f32| {
+            let m = xv > 1.5;
+            let sh = xv + 10.0;
+            let b1 = if m { sh } else { (xv + yv) * 3.0 };
+            let b2 = if m { xv * 5.0 } else { sh };
+            let b3 = if m { b1 + sh } else { b2 - sh };
+            b3 * 7.0 + b1 * 2.0 + b2
+        };
+        for (x0, y0) in [
+            (-5.0f32, 2.25f32),
+            (0.0, -3.5),
+            (1.0, 4.0),
+            (2.0, -1.75),
+            (10.0, 0.5),
+        ] {
+            let got = eval_batch(&compiled.code, &[], &[], x0, y0);
+            for (lane, &g) in got.iter().enumerate() {
+                let want = expected(x0 + lane as f32, y0);
+                assert_eq!(
+                    g.to_bits(),
+                    want.to_bits(),
+                    "at x0={x0}, y0={y0}, lane={lane}: got {g} ({:#010x}), want {want} ({:#010x})",
+                    g.to_bits(),
+                    want.to_bits()
+                );
+            }
+        }
+    }
+
+    /// NEON allocator-level check for `Select` re-tying, including the
+    /// duplicate-arm edge case `select(mask, a, a)` where `a` dies and `mask`
+    /// stays live.
+    #[test]
+    fn neon_select_retie_duplicate_arm_and_all_forms() {
+        let (mut b, entry) = build::Builder::<aarch64::Neon>::new();
+        aarch64::Neon::enter(&mut b);
+        let mask = aarch64::Neon::lane(
+            &mut b,
+            LaneOp::Uniform {
+                base: entry.ctx,
+                element: 0,
+            },
+        )
+        .expect("mask");
+        let dup = aarch64::Neon::lane(
+            &mut b,
+            LaneOp::Uniform {
+                base: entry.ctx,
+                element: 1,
+            },
+        )
+        .expect("dup");
+        let keep = aarch64::Neon::lane(
+            &mut b,
+            LaneOp::Uniform {
+                base: entry.ctx,
+                element: 2,
+            },
+        )
+        .expect("keep");
+        let dead_f = aarch64::Neon::lane(
+            &mut b,
+            LaneOp::Uniform {
+                base: entry.ctx,
+                element: 3,
+            },
+        )
+        .expect("dead_f");
+        // `select(mask, dup, dup)`: `dup` dies, `mask` stays live -> `BIF` with `dst == src1`, 0 copies.
+        let s1 = aarch64::Neon::lane(
+            &mut b,
+            LaneOp::Blend {
+                cond: mask,
+                if_true: dup,
+                if_false: dup,
+            },
+        )
+        .expect("s1");
+        // `select(mask, keep, dead_f)`: `dead_f` dies, `mask` and `keep` live -> `BIT`, 0 copies.
+        let s2 = aarch64::Neon::lane(
+            &mut b,
+            LaneOp::Blend {
+                cond: mask,
+                if_true: keep,
+                if_false: dead_f,
+            },
+        )
+        .expect("s2");
+        // `select(mask, s1, s2)`: `mask` dies -> `BSL`, 0 copies.
+        let s3 = aarch64::Neon::lane(
+            &mut b,
+            LaneOp::Blend {
+                cond: mask,
+                if_true: s1,
+                if_false: s2,
+            },
+        )
+        .expect("s3");
+        let out =
+            aarch64::Neon::lane(&mut b, LaneOp::Binary(BinaryOp::Add, s3, keep)).expect("out");
+        let _ = aarch64::Neon::store(&mut b, entry.out, &[out], lanes_of::<aarch64::Neon>());
+        aarch64::Neon::ret(&mut b);
+
+        allocate_and_inspect(b.finish(), |alloc, _machine| {
+            let mut forms = Vec::new();
+            let mut copies = 0usize;
+            for emitted in &alloc.blocks[0].insts {
+                if emitted.origin == regalloc::Origin::Copy {
+                    copies += 1;
+                }
+                if let aarch64::Inst::Select {
+                    form,
+                    dst,
+                    src1,
+                    src2,
+                } = &emitted.inst
+                {
+                    if forms.is_empty() {
+                        assert_eq!(
+                            dst.number(),
+                            src1.number(),
+                            "duplicate arm select(mask, a, a) ties a to dst and reads a in src1"
+                        );
+                        assert_ne!(dst.number(), src2.number());
+                    }
+                    forms.push(*form);
+                }
+                assert!(
+                    !matches!(emitted.inst, aarch64::Inst::Mov { .. }),
+                    "unexpected NEON vector mov copy"
+                );
+            }
+            assert_eq!(
+                forms,
+                alloc::vec![
+                    aarch64::SelectForm::Bif,
+                    aarch64::SelectForm::Bit,
+                    aarch64::SelectForm::Bsl,
+                ]
+            );
+            assert_eq!(copies, 0);
+        });
     }
 }

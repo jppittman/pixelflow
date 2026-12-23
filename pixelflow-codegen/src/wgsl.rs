@@ -1,5 +1,6 @@
 //! One shader dialect for pixel centers and integer lattice coordinates.
 use crate::shader::{Dialect, Sort, sample};
+use pixelflow_ir::kind::{OpKind, OpSet};
 use pixelflow_ir::{ExprArena, ExprId};
 const HEADER: &str = r#"
 @group(0) @binding(0) var<storage,read> args: array<f32>;
@@ -18,15 +19,88 @@ pub(super) struct Wgsl<'a> {
     pub(super) planes: &'a [usize],
 }
 
+/// Fixed-shape platform cost vector for WebGPU (WGSL).
+///
+/// Reflects portable 32/64-wide GPU subgroup divergence (`branch_cycles = 24`),
+/// single-pipeline GPU FMA (`Mul`/`MulAdd = 4`), native SFU `inverseSqrt`,
+/// `countOneBits`, and trig/exp ratios, storage-buffer `Gather`, and
+/// software-emulated `UAddSat` and table/matrix ops.
+pub(crate) const COST_VECTOR: pixelflow_ir::PlatformCostVector =
+    pixelflow_ir::PlatformCostVector::NEUTRAL
+        .with_op(pixelflow_ir::OpKind::Neg, 1)
+        .with_op(pixelflow_ir::OpKind::Abs, 1)
+        .with_op(pixelflow_ir::OpKind::Mul, 4)
+        .with_op(pixelflow_ir::OpKind::MulAdd, 4)
+        .with_op(pixelflow_ir::OpKind::Min, 4)
+        .with_op(pixelflow_ir::OpKind::Max, 4)
+        .with_op(pixelflow_ir::OpKind::Div, 14)
+        .with_op(pixelflow_ir::OpKind::Sqrt, 22)
+        .with_op(pixelflow_ir::OpKind::Rsqrt, 14)
+        .with_op(pixelflow_ir::OpKind::Recip, 14)
+        .with_op(pixelflow_ir::OpKind::Sin, 28)
+        .with_op(pixelflow_ir::OpKind::Cos, 28)
+        .with_op(pixelflow_ir::OpKind::Tan, 36)
+        .with_op(pixelflow_ir::OpKind::Asin, 44)
+        .with_op(pixelflow_ir::OpKind::Acos, 44)
+        .with_op(pixelflow_ir::OpKind::Atan, 36)
+        .with_op(pixelflow_ir::OpKind::Atan2, 36)
+        .with_op(pixelflow_ir::OpKind::Exp, 24)
+        .with_op(pixelflow_ir::OpKind::Exp2, 24)
+        .with_op(pixelflow_ir::OpKind::Ln, 28)
+        .with_op(pixelflow_ir::OpKind::Log2, 28)
+        .with_op(pixelflow_ir::OpKind::Log10, 28)
+        .with_op(pixelflow_ir::OpKind::Pow, 56)
+        .with_op(pixelflow_ir::OpKind::IMul, 4)
+        .with_op(pixelflow_ir::OpKind::Gather, 18)
+        .with_op(pixelflow_ir::OpKind::RawGather, 18)
+        .with_op(pixelflow_ir::OpKind::Lookup, 12)
+        .with_op(pixelflow_ir::OpKind::RawLookup, 12)
+        .with_op(pixelflow_ir::OpKind::Popcount, 2)
+        .with_op(pixelflow_ir::OpKind::UAddSat, 3)
+        .with_op(pixelflow_ir::OpKind::BitMatXor, 40)
+        .with_op(pixelflow_ir::OpKind::BitMatOr, 40)
+        .with_branch_cycles(24)
+        .with_guard_edge_min_work(0);
+
+#[allow(dead_code)]
+#[must_use]
+pub(crate) fn cost_vector() -> &'static pixelflow_ir::PlatformCostVector {
+    &COST_VECTOR
+}
+
+#[must_use]
+pub(crate) fn cost_model() -> &'static pixelflow_search::egraph::CostModel {
+    static MODEL: std::sync::LazyLock<pixelflow_search::egraph::CostModel> =
+        std::sync::LazyLock::new(|| {
+            pixelflow_search::egraph::CostModel::from_platform_vector(COST_VECTOR)
+        });
+    &MODEL
+}
+
+#[allow(dead_code)]
+#[must_use]
+pub(crate) fn search_model() -> &'static pixelflow_search::egraph::decision::SearchModel {
+    static MODEL: std::sync::LazyLock<pixelflow_search::egraph::decision::SearchModel> =
+        std::sync::LazyLock::new(|| {
+            pixelflow_search::egraph::decision::SearchModel::from_cost_model(cost_model().clone())
+        });
+    &MODEL
+}
+
 impl Dialect for Wgsl<'_> {
+    const NATIVE: OpSet = OpSet::EMPTY.with(OpKind::Popcount);
     const LET: &str = "let ";
     const VAR: &str = "var ";
     const LOOP: &str = "loop {";
     const ROUND: &str = "round";
     const RSQRT: &str = "inverseSqrt";
+    const POPCOUNT: &str = "countOneBits";
     const TO_BITS: &str = "bitcast<u32>";
     const TO_REAL: &str = "bitcast<f32>";
     const TO_SIGNED: &str = "bitcast<i32>";
+    fn cost_vector() -> &'static pixelflow_ir::PlatformCostVector {
+        cost_vector()
+    }
     fn trunc(value: String) -> String {
         format!("u32(i32({value}))")
     }
@@ -259,6 +333,32 @@ mod tests {
             assert_eq!(count(" * v"), 8, "{op:?}: {wgsl}");
             assert_eq!(count(join), 7, "{op:?}: {wgsl}");
         }
+    }
+
+    /// WGSL has `countOneBits` for `Popcount`, while `UAddSat` still lowers to
+    /// word arithmetic.
+    #[test]
+    fn wgsl_emits_native_popcount_and_lowers_uaddsat() {
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let word = a.push_unary(OpKind::TruncToInt, x);
+        let bits = a.push_unary(OpKind::Popcount, word);
+        let root = a.push_binary(OpKind::UAddSat, bits, word);
+        let wgsl = compute(
+            &a,
+            root,
+            [4, 2],
+            Wgsl {
+                tables: &[],
+                planes: &[],
+            },
+            ComputeKind::WordPixels,
+        )
+        .unwrap();
+        assert!(wgsl.contains("= countOneBits(v"), "{wgsl}");
+        assert!(wgsl.contains("= min(v"), "{wgsl}");
+        assert!(!wgsl.contains("addsat"), "{wgsl}");
+        assert!(!wgsl.contains("bitcast<f32>"), "{wgsl}");
     }
 
     #[test]

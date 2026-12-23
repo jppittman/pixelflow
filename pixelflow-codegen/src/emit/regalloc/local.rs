@@ -64,7 +64,7 @@ use crate::emit::asm::Label;
 use crate::emit::build::{self, Spiller};
 use crate::emit::{
     Access, Block, Bound, Class, ClassId, File, FileId, FrameSlot, Function, IsaBackend, Operand,
-    Pushed, Rebind, Selected, Target, Value, ValueName,
+    Pushed, Rebind, Selected, Target, Value, ValueName, operands as inst_operands,
 };
 use crate::error::CompileError;
 use crate::pass::Pass;
@@ -1564,6 +1564,13 @@ impl<'m, B: IsaBackend> Scan<'_, 'm, B> {
         operands: &[Operand],
         origin: Origin,
     ) -> Result<(), CompileError> {
+        let retied = (origin == Origin::Selected)
+            .then(|| self.try_retie(inst, operands))
+            .flatten();
+        let (inst, operands) = match &retied {
+            Some((inst, operands)) => (inst, operands.as_slice()),
+            None => (inst, operands),
+        };
         // Values bound through another's lease: a read whose register a write
         // of this instruction takes.
         let mut via: Vec<(u64, u64)> = Vec::new();
@@ -1661,6 +1668,112 @@ impl<'m, B: IsaBackend> Scan<'_, 'm, B> {
             origin,
         });
         Ok(())
+    }
+
+    /// If `inst` has a tied write whose tied read would require a copy because
+    /// it stays live after this instruction, ask the backend for an equivalent
+    /// destructive encoding tied to another read operand in the same register
+    /// file that can be overwritten in place without a copy.
+    fn try_retie(
+        &self,
+        inst: &B::Inst<Selected>,
+        operands: &[Operand],
+    ) -> Option<(B::Inst<Selected>, Vec<Operand>)> {
+        for operand in operands {
+            let Operand::Reg {
+                value,
+                access: Access::Tied { read },
+            } = operand
+            else {
+                continue;
+            };
+            let Operand::Reg { value: tied, .. } = operands[*read] else {
+                unreachable!("a tie names a register operand")
+            };
+            let update = self.want.get(&value.id) == Some(&tied.id) && !self.read_again(tied.id);
+            if update || !self.live_after(tied.id) {
+                continue;
+            }
+            let mut fallback: Option<(B::Inst<Selected>, ValueName)> = None;
+            for (alt_read, alt_op) in operands.iter().enumerate() {
+                let Operand::Reg {
+                    value: alt_val,
+                    access: Access::Read,
+                } = alt_op
+                else {
+                    continue;
+                };
+                if alt_read == *read
+                    || alt_val.id == tied.id
+                    || alt_val.class.file() != tied.class.file()
+                {
+                    continue;
+                }
+                let already_tied = operands.iter().any(|op| {
+                    matches!(
+                        op,
+                        Operand::Reg {
+                            access: Access::Tied { read: r },
+                            ..
+                        } if matches!(operands[*r], Operand::Reg { value: v, .. } if v.id == alt_val.id)
+                    )
+                });
+                if already_tied {
+                    continue;
+                }
+                let alt_update =
+                    self.want.get(&value.id) == Some(&alt_val.id) && !self.read_again(alt_val.id);
+                if alt_update {
+                    if let Some(new_inst) = B::retie_to_read(inst, operands, alt_read) {
+                        return Some(self.verify_retie(new_inst, *value, *alt_val));
+                    }
+                } else if !self.live_after(alt_val.id)
+                    && fallback.is_none()
+                    && let Some(new_inst) = B::retie_to_read(inst, operands, alt_read)
+                {
+                    fallback = Some((new_inst, *alt_val));
+                }
+            }
+            if let Some((new_inst, alt_val)) = fallback {
+                return Some(self.verify_retie(new_inst, *value, alt_val));
+            }
+        }
+        None
+    }
+
+    /// Recompute the operands of a re-tied instruction and assert that the
+    /// tied write now overwrites `expected_read` without requiring a copy.
+    fn verify_retie(
+        &self,
+        new_inst: B::Inst<Selected>,
+        expected_write: ValueName,
+        expected_read: ValueName,
+    ) -> (B::Inst<Selected>, Vec<Operand>) {
+        let new_operands = inst_operands::<B>(&new_inst);
+        debug_assert!(
+            new_operands.iter().any(|op| {
+                let Operand::Reg {
+                    value: new_val,
+                    access: Access::Tied { read: new_read },
+                } = op
+                else {
+                    return false;
+                };
+                let Operand::Reg {
+                    value: new_tied, ..
+                } = new_operands[*new_read]
+                else {
+                    return false;
+                };
+                let new_update = self.want.get(&new_val.id) == Some(&new_tied.id)
+                    && !self.read_again(new_tied.id);
+                new_val.id == expected_write.id
+                    && new_tied.id == expected_read.id
+                    && (new_update || !self.live_after(new_tied.id))
+            }),
+            "retie_to_read did not tie {expected_write:?} to reusable read {expected_read:?}"
+        );
+        (new_inst, new_operands)
     }
 
     /// `inst`, bound: each operand's token comes from the lease its value

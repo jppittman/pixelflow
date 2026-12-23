@@ -32,11 +32,29 @@ mod guards;
 pub mod isa;
 pub mod jit_cache;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub use isa::Target;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub use isa::jit_vector_bytes;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub use isa::platform_cost_model;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub use isa::platform_cost_vector;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) use isa::platform_search_model;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub use pipeline::legalize;
 #[cfg(target_arch = "wasm32")]
+pub use web::cost_model as platform_cost_model;
+#[cfg(target_arch = "wasm32")]
+pub use web::cost_vector as platform_cost_vector;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use web::search_model as platform_search_model;
+#[cfg(target_arch = "wasm32")]
 pub use web::simd_bytes as jit_vector_bytes;
+
+/// Lazily resolved cost model for the active compilation platform.
+pub static PLATFORM_COST_MODEL: std::sync::LazyLock<&'static pixelflow_search::egraph::CostModel> =
+    std::sync::LazyLock::new(platform_cost_model);
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub mod metal;
 mod pass;

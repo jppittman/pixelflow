@@ -3,6 +3,18 @@ use crate::{backend::Backend, wgsl::ComputeKind};
 use pixelflow_ir::{ExprArena, ExprId, Kernel, LatticeShape, arena::BufferDecl};
 use std::ffi::CStr;
 
+/// Fixed-shape platform cost vector for WebGPU (WGSL).
+#[must_use]
+pub fn cost_vector() -> &'static pixelflow_ir::PlatformCostVector {
+    crate::wgsl::cost_vector()
+}
+
+/// Cost model for WebGPU (WGSL).
+#[must_use]
+pub fn cost_model() -> &'static pixelflow_search::egraph::CostModel {
+    crate::wgsl::cost_model()
+}
+
 type Error = Box<dyn std::error::Error>;
 
 const KIND_SURFACE: u32 = 0;
@@ -118,6 +130,10 @@ struct WebGpuCompiler<'a> {
 impl Backend for WebGpuCompiler<'_> {
     type Program = u32;
     type Error = Error;
+
+    fn search_model(&self) -> &'static pixelflow_search::egraph::decision::SearchModel {
+        crate::wgsl::search_model()
+    }
 
     fn emit(&self, arena: &ExprArena, root: ExprId, shape: LatticeShape) -> Result<u32, Error> {
         let (kind, source) = match self.target {

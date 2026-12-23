@@ -140,6 +140,8 @@ pub(crate) trait Selection: Sized {
     /// [`Selection::lane`] is never handed one outside it, but for what a CPU's
     /// optional features add (`emit::native_ops`).
     const NATIVE: OpSet;
+    /// Target cost vector used to price guard overhead against guarded work.
+    fn cost_vector(&self) -> &'static pixelflow_ir::PlatformCostVector;
     fn index(&mut self, value: u32) -> Self::Index;
     fn coordinate(&mut self, index: Self::Index) -> Self::Lane;
     fn advance(&mut self, index: Self::Index, stride: u32) -> Self::Index;
@@ -386,7 +388,7 @@ impl<B: Selection> Selector<'_, B> {
                 Item::Def(at) => self.definition(scope, &schedule[at])?,
                 Item::Arm(arm) => {
                     let arm = &flow.arms[arm];
-                    if !arm.needs_guard(schedule) {
+                    if !arm.needs_guard(schedule, self.b.cost_vector()) {
                         open.push((arm.items.iter(), None));
                         continue;
                     }
@@ -478,7 +480,7 @@ impl<B: Selection> Selector<'_, B> {
             match item {
                 Item::Arm(k) => {
                     let arm = &fold.analysis.arms[k];
-                    if !arm.needs_guard(&fold.schedule) {
+                    if !arm.needs_guard(&fold.schedule, self.b.cost_vector()) {
                         let inherited = parents.clone();
                         open.push((arm.items.iter(), None, inherited));
                         continue;

@@ -54,7 +54,7 @@ pub fn legalize(term: Term<'_>, shape: LatticeShape) -> Result<(ExprArena, ExprI
 /// no fold binds, and the allocator's refusal there names a binder, not an
 /// axis; this one names the axis. Also panics on a zero extent, which has
 /// no sample to compute. A fold whose bound the emitter holds as a mask (a
-/// comparison, or a bitwise and/or of two such: `ScheduledOp::is_mask`) is
+/// comparison, or a bitwise and/or/xor of two such: `ScheduledOp::is_mask`) is
 /// refused too, by name (`BoundSort`), at either end and on every tier alike: a
 /// mask names no count.
 pub fn compile_term(term: Term<'_>, shape: LatticeShape) -> Result<CompileResult, CompileError> {

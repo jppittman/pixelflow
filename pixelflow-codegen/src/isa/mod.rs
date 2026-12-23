@@ -41,6 +41,24 @@ pub fn jit_vector_bytes() -> usize {
     crate::emit::vector_bytes(detect())
 }
 
+/// Fixed-shape cost vector for the host platform this process emits for.
+#[must_use]
+pub fn platform_cost_vector() -> &'static pixelflow_ir::PlatformCostVector {
+    target().cost_vector()
+}
+
+/// Cost model for the host platform this process emits for.
+#[must_use]
+pub fn platform_cost_model() -> &'static pixelflow_search::egraph::CostModel {
+    target().cost_model()
+}
+
+/// Search model for the host platform this process emits for.
+#[must_use]
+pub(crate) fn platform_search_model() -> &'static pixelflow_search::egraph::decision::SearchModel {
+    target().search_model()
+}
+
 #[cfg(target_arch = "x86_64")]
 mod x86_64;
 #[cfg(target_arch = "x86_64")]
@@ -165,19 +183,58 @@ const FEATURES: &[Row] = &[
 /// What code is emitted for: a tier, and the optional features beyond its
 /// guarantee that emission may use.
 ///
-/// A feature enters the set through [`Target::with`] only, which refuses one
+/// A feature enters the set through `Target::with` only, which refuses one
 /// the tier cannot have, so no aarch64 target holds an x86 feature.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Target {
+pub struct Target {
     tier: Isa,
     /// The union of its features' [`Row::bit`]s.
     features: u64,
 }
 
 impl Target {
+    /// Dense slot count covering every `(Isa, feature_mask)` combination.
+    pub(crate) const SLOT_COUNT: usize = Isa::ALL.len() << FEATURES.len();
+
     /// The tier: which backend, and how wide.
-    pub(crate) const fn isa(self) -> Isa {
+    #[must_use]
+    pub const fn isa(self) -> Isa {
         self.tier
+    }
+
+    /// Dense index in `0..Self::SLOT_COUNT` uniquely identifying `(tier, features)`.
+    pub(crate) const fn slot_index(self) -> usize {
+        ((self.tier as usize) << FEATURES.len()) | (self.features as usize)
+    }
+
+    /// Fixed-shape platform cost vector for this target (including any enabled
+    /// optional CPU features such as GFNI and VPOPCNTDQ).
+    #[must_use]
+    pub fn cost_vector(self) -> &'static pixelflow_ir::PlatformCostVector {
+        crate::emit::cost_vector(self)
+    }
+
+    /// Cost model for this target, constructed from [`Self::cost_vector`].
+    #[must_use]
+    pub fn cost_model(self) -> &'static pixelflow_search::egraph::CostModel {
+        static MODELS: [OnceLock<pixelflow_search::egraph::CostModel>; Target::SLOT_COUNT] =
+            [const { OnceLock::new() }; Target::SLOT_COUNT];
+        MODELS[self.slot_index()].get_or_init(|| {
+            pixelflow_search::egraph::CostModel::from_platform_vector(*self.cost_vector())
+        })
+    }
+
+    /// Search model for this target, pairing [`Self::cost_model`] with its
+    /// derived cache/call matrix.
+    #[must_use]
+    pub(crate) fn search_model(self) -> &'static pixelflow_search::egraph::decision::SearchModel {
+        static MODELS: [OnceLock<pixelflow_search::egraph::decision::SearchModel>;
+            Target::SLOT_COUNT] = [const { OnceLock::new() }; Target::SLOT_COUNT];
+        MODELS[self.slot_index()].get_or_init(|| {
+            pixelflow_search::egraph::decision::SearchModel::from_cost_model(
+                self.cost_model().clone(),
+            )
+        })
     }
 
     /// The optional features in use.
@@ -238,7 +295,7 @@ impl Target {
 }
 
 /// The name `PIXELFLOW_ISA` spells this target as: its tier's, then each
-/// feature it has, in [`FEATURES`]' order.
+/// feature it has, in `FEATURES`' order.
 impl fmt::Display for Target {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.tier.name())?;
@@ -292,7 +349,8 @@ pub fn target_name() -> &'static str {
 /// `PIXELFLOW_ISA` that spells no target, and on one that spells a target this
 /// host cannot execute, naming what is missing or wrong. Each is a refusal
 /// rather than a fallback, so a run always emits what it says it emits.
-pub(crate) fn target() -> Target {
+#[must_use]
+pub fn target() -> Target {
     static TARGET: OnceLock<Target> = OnceLock::new();
     *TARGET.get_or_init(|| {
         let asked = std::env::var_os(OVERRIDE_VAR);
@@ -502,5 +560,92 @@ mod tests {
             assert_eq!(isa.guaranteed().features().count(), 0);
         }
         assert_eq!(host().lacks(host().isa().guaranteed()), None);
+    }
+
+    #[test]
+    fn all_native_targets_share_cost_vector_shape_and_extension_pricing() {
+        use pixelflow_ir::{OpKind, PLATFORM_COST_LEN, PlatformCostVector};
+
+        for (_, name) in PROFILES {
+            let target = parsed(name);
+            let vec = target.cost_vector();
+            let model = target.cost_model();
+            let raw = vec.to_array();
+            assert_eq!(raw.len(), PLATFORM_COST_LEN, "{name}");
+            assert_eq!(PlatformCostVector::from_array(raw), *vec, "{name}");
+            assert_eq!(model.platform_vector(), vec, "{name}");
+            assert_eq!(model.branch_cycles(), vec.branch_cycles(), "{name}");
+            assert_eq!(
+                model.guard_edge_min_work(),
+                vec.guard_edge_min_work(),
+                "{name}"
+            );
+            assert!(vec.branch_cycles() > 0, "{name}");
+
+            for op in OpKind::all() {
+                let cost = vec.op_cost(op);
+                assert_eq!(model.cost(op), cost, "{name}: {op:?}");
+                if PlatformCostVector::is_priced_real_op(op) {
+                    assert!(cost > 0, "{name}: real op {op:?} must have non-zero cost");
+                } else {
+                    assert_eq!(
+                        cost, 0,
+                        "{name}: leaf/structural/reinterpret op {op:?} must be free"
+                    );
+                }
+            }
+        }
+
+        // GFNI lowers BitMatXor dramatically on both AVX2 and AVX-512 without
+        // altering BitMatOr.
+        for (without, with) in [
+            (parsed("avx2"), parsed("avx2+gfni")),
+            (parsed("avx512"), parsed("avx512+gfni")),
+        ] {
+            let base = without.cost_vector();
+            let gfni = with.cost_vector();
+            assert!(
+                gfni.op_cost(OpKind::BitMatXor) < base.op_cost(OpKind::BitMatXor),
+                "GFNI must lower BitMatXor on {with}"
+            );
+            assert_eq!(
+                gfni.op_cost(OpKind::BitMatOr),
+                base.op_cost(OpKind::BitMatOr),
+                "GFNI must not alter BitMatOr on {with}"
+            );
+        }
+
+        // VPOPCNTDQ lowers Popcount on AVX-512 without altering BitMatOr/Xor.
+        let avx512 = parsed("avx512").cost_vector();
+        let vpopcnt = parsed("avx512+vpopcntdq").cost_vector();
+        assert!(
+            vpopcnt.op_cost(OpKind::Popcount) < avx512.op_cost(OpKind::Popcount),
+            "VPOPCNTDQ must lower Popcount on avx512+vpopcntdq"
+        );
+        assert_eq!(
+            vpopcnt.op_cost(OpKind::BitMatXor),
+            avx512.op_cost(OpKind::BitMatXor),
+        );
+
+        // NEON prices its native Popcount, UAddSat, Lookup, and TBL BitMatOr
+        // below the software-emulated baseline.
+        let neon = parsed("neon").cost_vector();
+        for op in [
+            OpKind::Popcount,
+            OpKind::UAddSat,
+            OpKind::Lookup,
+            OpKind::BitMatOr,
+        ] {
+            assert!(
+                neon.op_cost(op) < PlatformCostVector::NEUTRAL.op_cost(op),
+                "NEON native {op:?} must beat neutral fallback"
+            );
+        }
+
+        // Active host cost model matches target().cost_model().
+        assert_eq!(
+            crate::platform_cost_model().platform_vector(),
+            target().cost_vector()
+        );
     }
 }

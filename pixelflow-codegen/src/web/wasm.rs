@@ -20,6 +20,56 @@ pub const fn simd_bytes() -> usize {
     LANES as usize * size_of::<f32>()
 }
 
+/// Fixed-shape platform cost vector for WebAssembly SIMD128.
+///
+/// Reflects native `i8x16.swizzle` (`Lookup`/`RawLookup` and nibble-table
+/// `BitMatOr`) and `i8x16.popcnt` + pairwise sums (`Popcount`), unfused
+/// `MulAdd` (`f32x4.mul` + `f32x4.add`), division-based `Recip`/`Rsqrt`, scalar
+/// lane loads for `Gather`, and software-emulated `UAddSat` and `BitMatXor`.
+pub(crate) const COST_VECTOR: pixelflow_ir::PlatformCostVector =
+    pixelflow_ir::PlatformCostVector::NEUTRAL
+        .with_op(OpKind::MulAdd, 9)
+        .with_op(OpKind::Recip, 12)
+        .with_op(OpKind::Rsqrt, 26)
+        .with_op(OpKind::Gather, 12)
+        .with_op(OpKind::RawGather, 12)
+        .with_op(OpKind::Lookup, 5)
+        .with_op(OpKind::RawLookup, 5)
+        .with_op(OpKind::Popcount, 5)
+        .with_op(OpKind::UAddSat, 3)
+        .with_op(OpKind::BitMatXor, 40)
+        .with_op(OpKind::BitMatOr, 12)
+        .with_branch_cycles(16)
+        .with_guard_edge_min_work(0);
+
+/// Fixed-shape platform cost vector for WebAssembly SIMD128.
+#[must_use]
+pub fn cost_vector() -> &'static pixelflow_ir::PlatformCostVector {
+    &COST_VECTOR
+}
+
+/// Cost model for WebAssembly SIMD128, constructed from [`cost_vector`].
+#[must_use]
+pub fn cost_model() -> &'static pixelflow_search::egraph::CostModel {
+    static MODEL: std::sync::LazyLock<pixelflow_search::egraph::CostModel> =
+        std::sync::LazyLock::new(|| {
+            pixelflow_search::egraph::CostModel::from_platform_vector(COST_VECTOR)
+        });
+    &MODEL
+}
+
+/// Search model for WebAssembly SIMD128, pairing [`cost_model`] with its
+/// derived cache/call matrix.
+#[allow(dead_code)]
+#[must_use]
+pub(crate) fn search_model() -> &'static pixelflow_search::egraph::decision::SearchModel {
+    static MODEL: std::sync::LazyLock<pixelflow_search::egraph::decision::SearchModel> =
+        std::sync::LazyLock::new(|| {
+            pixelflow_search::egraph::decision::SearchModel::from_cost_model(cost_model().clone())
+        });
+    &MODEL
+}
+
 const FIRST: u32 = 0;
 const END: u32 = 1;
 const TABLES: u32 = 2;
@@ -65,6 +115,29 @@ fn vector(values: [f32; 4]) -> Instruction<'static> {
             .try_into()
             .unwrap(),
     ))
+}
+
+/// The `i8x16.swizzle` index that picks no byte: the result is zero.
+const NO_BYTE: u8 = 0x80;
+/// The low half of every byte of a vector.
+const NIBBLES: [u8; 16] = [0x0f; 16];
+/// Bits in half a byte.
+const NIBBLE_BITS: i32 = 4;
+
+/// The 16-byte `i8x16.swizzle` selector placing byte `col` of a four-column
+/// word in the eight nibble entries whose bit `col` is set, and zero in the
+/// rest.
+const fn column_selector(col: u8) -> [u8; 16] {
+    let bit = 1u8 << col;
+    let mut bytes = [NO_BYTE; 16];
+    let mut n = 0;
+    while n < 16 {
+        if (n as u8) & bit != 0 {
+            bytes[n] = col;
+        }
+        n += 1;
+    }
+    bytes
 }
 
 #[derive(Default)]
@@ -221,6 +294,36 @@ impl Code {
         self.push(I32Add);
         self.push(V128Load(mem(0)));
     }
+    /// Four columns of a bit matrix as a 16-byte table for `i8x16.swizzle`:
+    /// entry `n` is the or of the bytes `c` of `word` with bit `c` of `n` set.
+    fn union_columns(&mut self, word: Lane) {
+        for col in 0..4u8 {
+            self.push(LocalGet(word.0));
+            self.push(V128Const(i128::from_le_bytes(column_selector(col))));
+            self.push(I8x16Swizzle);
+            if col > 0 {
+                self.push(V128Or);
+            }
+        }
+    }
+    /// Each byte of `x` by the matrix whose low and high columns are the
+    /// nibble tables `low` and `high`, joined by or.
+    fn union_product(&mut self, low: Lane, high: Lane, x: Lane) {
+        let mask = V128Const(i128::from_le_bytes(NIBBLES));
+        self.push(LocalGet(low.0));
+        self.push(LocalGet(x.0));
+        self.push(mask.clone());
+        self.push(V128And);
+        self.push(I8x16Swizzle);
+        self.push(LocalGet(high.0));
+        self.push(LocalGet(x.0));
+        self.push(I32Const(NIBBLE_BITS));
+        self.push(I32x4ShrU);
+        self.push(mask);
+        self.push(V128And);
+        self.push(I8x16Swizzle);
+        self.push(V128Or);
+    }
     fn uniform(&mut self, abi: Abi, address: Address, element: u64) -> Result<(), CompileError> {
         let offset = u32::try_from(element)
             .ok()
@@ -265,9 +368,17 @@ impl Selection for Simd<'_> {
     type Lane = Lane;
     type Arm = ();
     type Loop = BackEdge;
-    /// `i8x16.swizzle` against a `v128.load`ed row, and `i8x16.popcnt` with two
-    /// pairwise sums. SIMD128 saturates bytes and halfwords, never a 32-bit lane.
-    const NATIVE: OpSet = OpSet::EMPTY.with(OpKind::Lookup).with(OpKind::Popcount);
+    /// `i8x16.swizzle` against a `v128.load`ed row (and nibble tables for
+    /// `BitMatOr`), and `i8x16.popcnt` with two pairwise sums. SIMD128
+    /// saturates bytes and halfwords, never a 32-bit lane.
+    const NATIVE: OpSet = OpSet::EMPTY
+        .with(OpKind::Lookup)
+        .with(OpKind::Popcount)
+        .with(OpKind::BitMatOr);
+
+    fn cost_vector(&self) -> &'static pixelflow_ir::PlatformCostVector {
+        cost_vector()
+    }
 
     fn index(&mut self, value: u32) -> Index {
         self.code.push(I32Const(value as i32));
@@ -404,9 +515,11 @@ impl Selection for Simd<'_> {
             LaneOp::SaturatingAdd(..) => crate::selection::not_native("a saturating add"),
             LaneOp::MatrixRows { .. }
             | LaneOp::MatrixProduct { .. }
-            | LaneOp::LanewiseMatrixProduct { .. }
-            | LaneOp::UnionColumns(_)
-            | LaneOp::UnionProduct { .. } => crate::selection::not_native("a bit matrix product"),
+            | LaneOp::LanewiseMatrixProduct { .. } => {
+                crate::selection::not_native("a bit matrix product")
+            }
+            LaneOp::UnionColumns(word) => c.union_columns(word),
+            LaneOp::UnionProduct { low, high, x } => c.union_product(low, high, x),
             LaneOp::Shuffle { table, x } => c.binary(table, x, I8x16Swizzle),
             LaneOp::Popcount(x) => {
                 c.push(LocalGet(x.0));
