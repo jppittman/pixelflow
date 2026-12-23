@@ -140,8 +140,8 @@ impl Bindings {
     }
 }
 
-/// A value an argument does not take: NaN, infinite, or outside its
-/// parameter's range.
+/// A value an argument does not take: NaN, infinite, or not one its
+/// parameter admits ([`Admits`](crate::arena::Admits)).
 ///
 /// An error rather than a value passed on, because arithmetic hides it: a NaN
 /// that reaches a comparison picks an arm, and the picture is plausible.

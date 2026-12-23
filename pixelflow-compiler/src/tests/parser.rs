@@ -734,7 +734,7 @@ fn a_record_that_is_not_named_fields_is_refused_naming_its_section() {
 /// An enum is names and nothing in them, at least one, each once.
 #[test]
 fn a_misspelled_enum_is_refused() {
-    let cases: [(TokenStream, &str); 10] = [
+    let cases: [(TokenStream, &str); 11] = [
         (quote! { enum E {} }, "`E` has no variants"),
         (
             quote! { enum E { A(f32) } },
@@ -746,6 +746,10 @@ fn a_misspelled_enum_is_refused() {
         ),
         (quote! { enum E { A = 1 } }, "a number for a variant"),
         (quote! { enum E { A, r#A } }, "is declared twice"),
+        (
+            quote! { pub enum E { A, pub(crate) B } },
+            "a visibility on a variant",
+        ),
         (quote! { enum E<T> { A } }, "a generic `enum`"),
         (quote! { enum E where f32: Copy { A } }, "an `enum`"),
         (
@@ -768,6 +772,22 @@ fn a_misspelled_enum_is_refused() {
     let many = (0..=1024).map(|i| quote::format_ident!("V{i}"));
     let err = refusal(quote! { enum E { #(#many),* } pub fn f() -> f32 { X } });
     assert!(err.contains("has 1025 variants"), "got: {err}");
+}
+
+/// Rust ends a statement at the `}` of an `if` or a `match`, so what looks like
+/// one expression is two, and the first is dropped. It is refused, not drawn.
+#[test]
+fn a_choice_that_nothing_uses_is_refused() {
+    for body in [
+        quote! { match e { E::A => 1.0 } - X },
+        quote! { match e { E::A => 1.0 } X },
+        quote! { let a = X; if a < 1.0 { 1.0 } else { 2.0 } - a },
+        quote! { { X } - X },
+    ] {
+        let err = refusal(quote! { |e: f32| { #body } });
+        assert!(err.contains("a value that nothing uses"), "got: {err}");
+    }
+    parse(quote! { |e: f32| { (match e { | E::A => 1.0, | _ => 2.0 }) - X } }).expect("parses");
 }
 
 /// An arm is chosen by its variant and nothing else.

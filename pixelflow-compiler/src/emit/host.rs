@@ -423,8 +423,8 @@ fn emit_record(record: &RecordItem, def: &KernelDef) -> TokenStream {
 
 /// An enum's host twin (§1.3): the same names, visibility and attributes.
 ///
-/// `__place` is what its lane holds, private to the block's module: on the
-/// host, as in a body, a variant is not a number.
+/// `__place` is what its lane holds. It is private to the block's module, so
+/// that the only way to a kernel is the enum itself.
 fn emit_enum(item: &EnumItem) -> TokenStream {
     let attrs = &item.attrs;
     let vis = &item.vis;
@@ -446,6 +446,8 @@ fn emit_enum(item: &EnumItem) -> TokenStream {
             #(#variants),*
         }
 
+        // `deprecated`: a variant's own attribute is for those who use it.
+        #[allow(deprecated)]
         impl #name {
             #[allow(dead_code)]
             const fn __place(self) -> f32 {

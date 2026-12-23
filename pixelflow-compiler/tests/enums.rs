@@ -164,6 +164,12 @@ fn a_number_that_is_no_variant_is_refused() {
 #[test]
 fn an_enum_can_be_declared_in_a_function() {
     kernel_raw! {
+        #[deprecated]
+        #[allow(dead_code)]
+        enum Old {
+            #[deprecated]
+            Kept,
+        }
         enum Gait { r#Self_, r#Walk, Run }
         pub fn pace(gait: Gait) -> f32 {
             match (gait) { | Gait::Walk => 1.0, (Gait::Run) => 2.0, Gait::Self_ => 0.0 }

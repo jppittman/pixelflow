@@ -136,7 +136,8 @@
 //! Refused here, with a span, at the token: an item that is not a `struct`, an
 //! `enum`, a `const` or a `fn`; an `enum` with no variants, or with one that
 //! holds a value, has a number or is named twice; a `match` pattern that is not
-//! variants or `_`, and a guard; a record that is generic, a tuple struct that is not a
+//! variants or `_`, and a guard; a statement
+//! that ends at a `}` with an expression after it, whose value nothing uses; a record that is generic, a tuple struct that is not a
 //! number type or a unit struct, and a `repr` or a `cfg` on a record, an enum, a field or a variant (§1.3); an
 //! attribute other than a doc comment on a `const` or a `fn`; generics on
 //! any item; a function, spelled any way, as a

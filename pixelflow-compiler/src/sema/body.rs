@@ -461,9 +461,17 @@ impl<'a> FnAnalyzer<'a> {
     fn cover(&self, choice: &MatchExpr, id: EnumId) -> syn::Result<()> {
         let item = self.items.def.enumeration(id);
         let mut covered = vec![false; item.variants.len()];
+        let mut rest = false;
         for arm in &choice.arms {
             let named = match &arm.pattern {
                 Pattern::Variants(named) => named,
+                Pattern::Rest(span) if rest => {
+                    return Err(syn::Error::new(
+                        *span,
+                        "a second `_`: the first covers every variant left, so this one is never \
+                         chosen",
+                    ));
+                }
                 Pattern::Rest(span) => {
                     if covered.iter().all(|&covered| covered) {
                         return Err(syn::Error::new(
@@ -477,6 +485,7 @@ impl<'a> FnAnalyzer<'a> {
                             ),
                         ));
                     }
+                    rest = true;
                     covered.fill(true);
                     continue;
                 }

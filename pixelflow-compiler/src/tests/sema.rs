@@ -1584,7 +1584,7 @@ fn a_match_covers_its_enum_exactly() {
             quote! { Element::Fire | Element::Frost | Element::Storm => 1.0, _ => 2.0 },
             "`_` covers nothing",
         ),
-        (quote! { _ => 1.0, _ => 2.0 }, "`_` covers nothing"),
+        (quote! { _ => 1.0, _ => 2.0 }, "a second `_`"),
         (
             quote! { Element::Ice => 1.0, _ => 2.0 },
             "no variant `Ice` in the enum `Element`",

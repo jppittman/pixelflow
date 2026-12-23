@@ -241,6 +241,8 @@ fn convert_pattern(pattern: &syn::Pat) -> syn::Result<Pattern> {
     match pattern {
         syn::Pat::Paren(inner) => convert_pattern(&inner.pat),
         syn::Pat::Wild(wild) => Ok(Pattern::Rest(wild.underscore_token.span)),
+        // `| p`, which is `p`.
+        syn::Pat::Or(either) if either.cases.len() == 1 => convert_pattern(&either.cases[0]),
         syn::Pat::Or(either) => {
             let mut variants = Vec::with_capacity(either.cases.len());
             for case in &either.cases {
@@ -507,7 +509,8 @@ fn convert_if(expr_if: syn::ExprIf, nesting: Nesting) -> syn::Result<Expr> {
                     pattern,
                     "`if let` in a kernel body\n\
                      \n\
-                     note: an `if` chooses between two values by a `bool`; nothing here is a pattern",
+                     note: an `if` chooses between two values by a `bool`\n\
+                     help: choose by an enum with `match e { Element::Fire => a, _ => b }`",
                 ));
             }
             cond => match convert_expr(cond, depth) {

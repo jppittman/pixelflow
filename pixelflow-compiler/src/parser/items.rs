@@ -10,7 +10,7 @@ use crate::ast::{
     ClosureEntry, ConstItem, EnumItem, Expr, FnItem, FunctionType, KernelDef, NumberItem, PLAN,
     Param, RecordField, RecordItem, Variant, is_f32, same_name,
 };
-use proc_macro2::TokenStream;
+use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use syn::parse::{Parse, ParseStream};
 use syn::{Pat, Token, Type};
 
@@ -88,6 +88,7 @@ fn parse_items(input: ParseStream) -> syn::Result<KernelDef> {
             numbers.push(parse_number(input)?);
             continue;
         }
+        refuse_a_variants_visibility(&input.fork())?;
         match input.parse::<syn::Item>()? {
             syn::Item::Enum(item) => enums.push(convert_enum(item)?),
             syn::Item::Struct(item) => records.push(convert_record(item)?),
@@ -106,6 +107,45 @@ fn parse_items(input: ParseStream) -> syn::Result<KernelDef> {
         consts,
         fns,
     })
+}
+
+/// Refuse `enum E { pub A }`, as rustc does (E0449): `syn` reads a variant's
+/// visibility and drops it, so it is looked for in the tokens. Any other item
+/// is left to `syn`.
+fn refuse_a_variants_visibility(ahead: ParseStream) -> syn::Result<()> {
+    ahead.call(syn::Attribute::parse_outer)?;
+    ahead.parse::<syn::Visibility>()?;
+    if !ahead.peek(Token![enum]) {
+        return Ok(());
+    }
+    let mut pending = Vec::new();
+    for tree in ahead.parse::<TokenStream>()? {
+        match tree {
+            TokenTree::Group(group) if group.delimiter() == Delimiter::Brace => {
+                pending.push(group.stream());
+                break;
+            }
+            _ => {}
+        }
+    }
+    while let Some(variants) = pending.pop() {
+        for tree in variants {
+            match tree {
+                TokenTree::Ident(word) if word == "pub" => {
+                    return Err(syn::Error::new(
+                        word.span(),
+                        "a visibility on a variant: a variant is as visible as its `enum`",
+                    ));
+                }
+                // What a `macro_rules` fragment arrives in.
+                TokenTree::Group(group) if group.delimiter() == Delimiter::None => {
+                    pending.push(group.stream());
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Whether the next item is `struct N(…)`, which `syn` cannot read whole: `in`
