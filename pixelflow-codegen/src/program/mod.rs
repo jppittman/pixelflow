@@ -7,12 +7,14 @@
 //! produces and what allocation and emission consume, which is why it lives
 //! under neither. The stages that build it are [`Nest`], [`Own`] and [`Layout`].
 
+mod counters;
 mod demand;
 mod lattice;
 mod layout;
 mod lower;
 mod ownership;
 mod scopes;
+pub(crate) use counters::PriceCounters;
 pub(crate) use lattice::{Batches, Collapse, Domain, Factored};
 pub(crate) use layout::Layout;
 pub(crate) use lower::arena_to_schedule;
@@ -532,6 +534,9 @@ pub(crate) enum IfArm {
 /// before the blend. Later selects can reuse values from that path.
 #[derive(Debug)]
 pub(crate) struct Flow {
+    /// For a reduction only, carry its exact index instead of a sample.
+    /// Sweeps have their own fixed counter and ignore this flag.
+    pub(super) index_counter: bool,
     /// What the scope runs, outermost.
     pub(super) items: Vec<Item>,
     /// Nonempty blocks in flush order. One guard may open several blocks.

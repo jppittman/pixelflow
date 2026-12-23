@@ -20,6 +20,9 @@
   [Own](ownership.rs) finds the deepest [guard region](../guards/intent.md) enclosing the reads.
   A nested loop reads its inputs at its reduction.
 - [Demand](demand.rs) combines sibling requests whose predicates are available and whose other readers permit it.
+  [Counter pricing](counters.rs) runs after product selection on native schedules.
+  It compares exact index and sample counters for nonempty unit-step reductions
+  with literal bounds. The [selector](../selection.rs) consumes that choice.
   [Layout](layout.rs) groups work before each select, true arm first, preserving blend and fold order.
 
 ## Never

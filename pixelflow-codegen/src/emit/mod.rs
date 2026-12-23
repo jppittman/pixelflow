@@ -1118,6 +1118,8 @@ mod tests {
         collapse_into(code, buffers, uniforms, (x, y), batch())
     }
 
+    mod induction;
+
     /// The route that *does* work: the compile entry expands the reference
     /// before it schedules, so a kernel composed by reference emits exactly
     /// what the spliced composition emits.

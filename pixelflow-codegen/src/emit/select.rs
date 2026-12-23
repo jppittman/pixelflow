@@ -166,6 +166,30 @@ impl<B: IsaBackend> Selection for Native<B> {
         B::repeat(&mut self.b, step, end, head.edges(args));
         self.end_loop(head)
     }
+    fn begin_counted(
+        &mut self,
+        scope: LoopScope,
+        index: Self::Index,
+        identity: Self::Lane,
+    ) -> (Loop, Self::Index, Self::Lane) {
+        let (head, [i, acc]) = self.loop_head(
+            scope.fold,
+            scope.parent,
+            scope.trips,
+            [index.name(), B::lane_name(identity)],
+        );
+        (head, i.typed(), B::param_lane(acc))
+    }
+    fn next_counted(&mut self, head: Loop, step: Self::Index, limit: Self::Index, sum: Self::Lane) {
+        let args = alloc::vec![step.name(), B::lane_name(sum)];
+        B::repeat(&mut self.b, step, limit, head.edges(args));
+        self.end_loop(head)
+    }
+    fn fold_coordinate(&mut self, index: Self::Index) -> Self::Lane {
+        let lane = B::coordinate(&mut self.b, index);
+        self.b.remember_coordinate(B::lane_name(lane), index);
+        lane
+    }
     fn begin_fold(
         &mut self,
         scope: LoopScope,
