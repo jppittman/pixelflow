@@ -11,7 +11,7 @@ use crate::program::{ShiftOp, UnaryOp};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-use pixelflow_ir::fold::{Binder, Bound, Fold};
+use pixelflow_ir::fold::{Binder, Bound, Fold, FoldHeader};
 use pixelflow_ir::kind::{OpKind, OpSet};
 use pixelflow_ir::lit::Lit;
 use pixelflow_ir::passes::saturating_add_in_words;
@@ -121,7 +121,17 @@ pub(crate) fn not_native(op: &str) -> ! {
 pub(crate) struct LoopScope {
     pub fold: usize,
     pub parent: Scope,
-    pub trips: Option<u64>,
+    pub count: Count,
+}
+
+/// How many times a loop's body runs, as far as the program says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Count {
+    /// Every bound is a literal.
+    Exact(u64),
+    /// A bound is a value: the fold as extraction saw it, for a target that
+    /// needs a number to ask the model for one.
+    Unknown(FoldHeader),
 }
 
 /// Structured target operations. The selector owns control flow and
@@ -549,7 +559,7 @@ impl<B: Selection> Selector<'_, B> {
                             LoopScope {
                                 fold: child,
                                 parent: scope,
-                                trips: Some(range.trips),
+                                count: Count::Exact(range.trips),
                             },
                             start,
                             identity,
@@ -773,10 +783,10 @@ impl<B: Selection> Selector<'_, B> {
             range.is_none_or(|range| !range.empty),
             "an empty fold is its monoid's identity before it reaches selection"
         );
-        let scope = |trips| LoopScope {
+        let scope = |count| LoopScope {
             fold: j,
             parent,
-            trips,
+            count,
         };
         let accumulated = match looping {
             Looping::Sweep { binder, stride } => {
@@ -805,58 +815,60 @@ impl<B: Selection> Selector<'_, B> {
                         }
                         _ => None,
                     });
-                let (head, step, args) = if let Some((row, _, lanes)) =
-                    store.filter(|(_, col, _)| *col == binder)
-                {
-                    let row = self.binder(row).index();
-                    let batches = (end - start) / stride;
-                    // The remainder has its own one-trip scope. Keep nested
-                    // reductions single so their loops and feedback stay intact.
-                    let factor = if let Some(product) = &self.scoped.product {
-                        product.offsets().len() as u32
-                    } else if batches.is_multiple_of(B::COLUMN_BATCHES)
-                        && !self.scoped.folds[j]
-                            .schedule
-                            .iter()
-                            .any(|def| matches!(def.op, ScheduledOp::Reduce { .. }))
-                    {
-                        B::COLUMN_BATCHES
-                    } else {
-                        1
-                    };
-                    let (head, index, cursor) =
-                        self.b
-                            .begin_columns(scope(Some(u64::from(batches / factor))), row, seed);
-                    let values = self.columns(
-                        j,
-                        body,
-                        ColumnGroup {
-                            binder,
-                            index,
-                            stride,
-                            factor,
-                        },
-                    )?;
-                    let cursor = self.b.store(cursor, &values, lanes);
-                    let step = self.b.advance(index, stride * factor);
-                    (head, step, Some(cursor))
-                } else {
-                    let (head, index) = self.b.begin_sweep(scope(range.map(|r| r.trips)), seed);
-                    self.binders.push((binder, Binding::Index(index)));
-                    let value = self.scope(Scope::Fold(j), store.map(|_| body))?;
-                    self.binders.pop();
-                    if let Some((row, col, lanes)) = store {
-                        assert_eq!(row, binder);
-                        let cursor = self.b.output(index, self.binder(col).index());
-                        self.b.store(
-                            cursor,
-                            &[value.expect("inner row must produce a batch")],
-                            lanes,
+                let (head, step, args) =
+                    if let Some((row, _, lanes)) = store.filter(|(_, col, _)| *col == binder) {
+                        let row = self.binder(row).index();
+                        let batches = (end - start) / stride;
+                        // The remainder has its own one-trip scope. Keep nested
+                        // reductions single so their loops and feedback stay intact.
+                        let factor = if let Some(product) = &self.scoped.product {
+                            product.offsets().len() as u32
+                        } else if batches.is_multiple_of(B::COLUMN_BATCHES)
+                            && !self.scoped.folds[j]
+                                .schedule
+                                .iter()
+                                .any(|def| matches!(def.op, ScheduledOp::Reduce { .. }))
+                        {
+                            B::COLUMN_BATCHES
+                        } else {
+                            1
+                        };
+                        let (head, index, cursor) = self.b.begin_columns(
+                            scope(Count::Exact(u64::from(batches / factor))),
+                            row,
+                            seed,
                         );
-                    }
-                    let step = self.b.advance(index, stride);
-                    (head, step, None)
-                };
+                        let values = self.columns(
+                            j,
+                            body,
+                            ColumnGroup {
+                                binder,
+                                index,
+                                stride,
+                                factor,
+                            },
+                        )?;
+                        let cursor = self.b.store(cursor, &values, lanes);
+                        let step = self.b.advance(index, stride * factor);
+                        (head, step, Some(cursor))
+                    } else {
+                        let trips = range.expect("literal sweep bounds").trips;
+                        let (head, index) = self.b.begin_sweep(scope(Count::Exact(trips)), seed);
+                        self.binders.push((binder, Binding::Index(index)));
+                        let value = self.scope(Scope::Fold(j), store.map(|_| body))?;
+                        self.binders.pop();
+                        if let Some((row, col, lanes)) = store {
+                            assert_eq!(row, binder);
+                            let cursor = self.b.output(index, self.binder(col).index());
+                            self.b.store(
+                                cursor,
+                                &[value.expect("inner row must produce a batch")],
+                                lanes,
+                            );
+                        }
+                        let step = self.b.advance(index, stride);
+                        (head, step, None)
+                    };
                 self.b.repeat(head, step, limit, args);
                 None
             }
@@ -871,9 +883,11 @@ impl<B: Selection> Selector<'_, B> {
                     }
                 };
                 let identity = self.constant(fold.monoid().identity())?;
-                let (head, lane, acc) =
-                    self.b
-                        .begin_fold(scope(range.map(|r| r.trips)), start, identity);
+                let count = match range {
+                    Some(range) => Count::Exact(range.trips),
+                    None => Count::Unknown(FoldHeader::new(fold, lo.map(|_| ()), hi.map(|_| ()))),
+                };
+                let (head, lane, acc) = self.b.begin_fold(scope(count), start, identity);
                 self.binders.push((fold.binder(), Binding::Sample(lane)));
                 let value = self
                     .scope(Scope::Fold(j), Some(body))?

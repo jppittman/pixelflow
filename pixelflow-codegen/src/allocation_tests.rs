@@ -2,10 +2,10 @@
 //! reaches it, its scores replay from the exported table, and a reprice moves
 //! registers without moving a value.
 
-use crate::emit::CompileResult;
+use crate::emit::{CompileResult, Trips};
 use crate::pipeline::compile_term_with_schedule;
 use crate::platform_search_model;
-use pixelflow_ir::{Kernel, LatticeShape};
+use pixelflow_ir::{Kernel, LatticeShape, Monoid, Uniform};
 use pixelflow_search::egraph::decision::{SearchModel, Site};
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -90,4 +90,32 @@ fn every_allocator_score_replays_from_the_exported_table() {
         "allocation.vector_reserve",
     ]);
     assert_eq!(*rows.lock().unwrap(), expected);
+}
+
+#[test]
+fn the_allocator_counts_an_unknown_fold_as_extraction_does() {
+    let n = Uniform::new(7.0).kernel();
+    let sum = Kernel::over_values(Monoid::SUM, &Kernel::constant(0.0), &n, |k| {
+        k.mul(&Kernel::x())
+    });
+    let estimates = |model: &SearchModel| -> BTreeSet<u64> {
+        let shape = LatticeShape::new([1, 1]);
+        let compiled = compile_term_with_schedule(sum.term(), shape, model).expect("compile");
+        let estimated = |t: &Trips| match t {
+            Trips::Estimated(trips) => Some(*trips),
+            Trips::Known(_) => None,
+        };
+        compiled
+            .traffic
+            .trips
+            .iter()
+            .filter_map(estimated)
+            .collect()
+    };
+    let stock = platform_search_model();
+    assert_eq!(estimates(stock), BTreeSet::from([32]));
+    let tripled = stock
+        .reweighted([(("costs.extraction.trips", "prior"), 3)])
+        .expect("a row of the table");
+    assert_eq!(estimates(&tripled), BTreeSet::from([96]));
 }

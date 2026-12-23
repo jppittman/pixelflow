@@ -1,6 +1,6 @@
 //! Application search. Every call has a named composite. Only selected calls
 //! also have an expansion. Only the extractor sees tile-local facts and prices.
-use super::super::{Callees, Job, OptimizationError, saturated_for};
+use super::super::{Callees, Job, OptimizationError, Program, Run, saturated_for};
 use super::cache_cost::{CacheModel, Inputs};
 use super::{Frozen, TilePlan, runtime_optimizer, score};
 use crate::egraph::{
@@ -409,6 +409,7 @@ pub(in crate::runtime) fn frame(
         .node()
         .descendants()
         .any(|n| matches!(*n, ExprData::Apply(_)));
+    let mut nested = false;
     if !has_warp {
         if matches!(*term.node(), ExprData::Ref(_)) {
             return None;
@@ -416,8 +417,18 @@ pub(in crate::runtime) fn frame(
         let mut choice = false;
         for node in term.node().descendants() {
             if let ExprData::Ref(k) = node.get() {
-                if k.kernel().root().names_a_kernel() || k.kernel().root().free_index().is_some() {
+                let body = k.kernel().root();
+                if body.free_index().is_some() {
                     return None;
+                }
+                // The search opens a name that holds another to reach the
+                // inner one. A large one keeps its own saturation budget.
+                if body.names_a_kernel() {
+                    if !worth_opening(&k.kernel().linked(), false, costs, calls) {
+                        return None;
+                    }
+                    nested = true;
+                    continue;
                 }
                 // With a positive sharing incentive only the whole caller
                 // can decide. Do not reject a site before that census.
@@ -425,7 +436,7 @@ pub(in crate::runtime) fn frame(
                     || worth_opening(k.kernel(), false, costs, calls);
             }
         }
-        if !choice {
+        if !choice && !nested {
             return None;
         }
     }
@@ -434,12 +445,38 @@ pub(in crate::runtime) fn frame(
     if !closed_calls(term) {
         return None;
     }
-    Some(
-        exact(term, shape.extent(), |_, _, _| None, callees).map(|plans| {
-            let p = plans.into_iter().next().expect("frame traversal").plan;
-            (p.arena, p.root)
-        }),
-    )
+    let opened = exact(term, shape.extent(), |_, _, _| None, callees).map(|plans| {
+        let p = plans.into_iter().next().expect("frame traversal").plan;
+        (p.arena, p.root)
+    });
+    if !nested {
+        return Some(opened);
+    }
+    Some(opened.and_then(|opened| {
+        let run = Run::new(shape, saturated_for).with_search(callees.model);
+        let apart = Program::of(term).optimize(run)?;
+        Ok(cheaper(apart, opened, shape, &callees.model.costs))
+    }))
+}
+
+/// Of two implementations of one program, the one that does less work over
+/// `shape`, and `first` when neither does.
+///
+/// A name that holds another name is opened to reach the inner one, so the
+/// caller's graph has no leaf for it and extraction cannot choose to keep it.
+/// The choice is made here instead, between whole programs.
+fn cheaper(
+    first: (ExprArena, ExprId),
+    second: (ExprArena, ExprId),
+    shape: LatticeShape,
+    costs: &CostModel,
+) -> (ExprArena, ExprId) {
+    let work = |(arena, root): &(ExprArena, ExprId)| measured(arena, *root, shape, costs).0;
+    if work(&second) < work(&first) {
+        second
+    } else {
+        first
+    }
 }
 
 fn closed_calls(term: Term<'_>) -> bool {
@@ -1587,6 +1624,40 @@ mod tests {
                 .count(),
             64
         );
+    }
+
+    /// A name inside a name is no barrier: the caller cancels through both.
+    /// Where opening them costs more, the units stay apart.
+    #[test]
+    fn a_small_name_that_holds_another_opens_only_when_it_pays() {
+        let shape = LatticeShape::new([64, 48]);
+        let x = Kernel::x();
+        let inner = x.add(&Kernel::y()).by_ref();
+        let outer = inner.mul(&Kernel::constant(3.)).by_ref();
+
+        let cancels = outer.sub(&outer.linked());
+        let (arena, root) = crate::runtime::optimize_runtime(cancels.term(), shape)
+            .map(|p| (*p).clone())
+            .expect("two closed names");
+        assert!(matches!(*arena.at(root), ExprData::Const(_)));
+
+        let costs = &SearchModel::production().costs;
+        let work = |(arena, root): &(ExprArena, ExprId)| measured(arena, *root, shape, costs).0;
+        for around in [
+            Kernel::sum_over(8, |i| outer.mul(i).add(&inner)),
+            outer.mul(&x).add(&inner),
+            outer.add(&inner),
+        ] {
+            let run = Run::new(shape, saturated_for);
+            let apart = Program::of(around.term()).optimize(run).unwrap();
+            let chosen = crate::runtime::optimize_runtime(around.term(), shape).unwrap();
+            assert!(!chosen.0.at(chosen.1).names_a_kernel());
+            assert!(work(&chosen) <= work(&apart));
+        }
+
+        // A large body keeps the budget its name reserves for it.
+        let large = (0..64).fold(inner, |k, _| k.sin()).by_ref();
+        assert!(frame(large.add(&x).term(), shape, &mut Callees::default()).is_none());
     }
 
     #[test]

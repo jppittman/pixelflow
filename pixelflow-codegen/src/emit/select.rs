@@ -2,22 +2,22 @@
 //! the allocator's block arguments, labels and loop traffic.
 use super::build::{Builder, Pending};
 use super::{
-    Edges, Entry, Function, Integer, IsaBackend, Label, LaneOp, Pointer, Target, Test, Trips,
-    Value, ValueName,
+    Edges, Entry, Function, Integer, IsaBackend, Label, LaneOp, Pointer, Prices, Target, Test,
+    Trips, Value, ValueName,
 };
 use crate::{
     error::CompileError,
     program::{IfArm, Scope},
-    selection::{LoopScope, Selection},
+    selection::{Count, LoopScope, Selection},
 };
 use alloc::vec::Vec;
 use pixelflow_ir::kind::OpSet;
 
-pub(super) struct Native<'m, B: IsaBackend> {
+pub(super) struct Native<'m, B: IsaBackend, M> {
     b: Builder<B>,
     entry: Entry,
     loops: Vec<(usize, Trips)>,
-    cost_vector: &'m pixelflow_ir::PlatformCostVector,
+    prices: &'m M,
 }
 
 pub(super) struct Loop {
@@ -36,15 +36,15 @@ impl Loop {
     }
 }
 
-impl<'m, B: IsaBackend> Native<'m, B> {
-    pub(super) fn new(cost_vector: &'m pixelflow_ir::PlatformCostVector) -> Self {
+impl<'m, B: IsaBackend, M: Prices> Native<'m, B, M> {
+    pub(super) fn new(prices: &'m M) -> Self {
         let (mut b, entry) = Builder::new();
         B::enter(&mut b);
         Self {
             b,
             entry,
             loops: Vec::new(),
-            cost_vector,
+            prices,
         }
     }
     /// Start a loop with one block parameter per seed. The back edge
@@ -53,7 +53,7 @@ impl<'m, B: IsaBackend> Native<'m, B> {
         &mut self,
         j: usize,
         parent_scope: Scope,
-        count: Option<u64>,
+        count: Count,
         seeds: [ValueName; N],
     ) -> (Loop, [ValueName; N]) {
         let (head, params) = self.loop_params(j, parent_scope, count, seeds.into());
@@ -63,11 +63,12 @@ impl<'m, B: IsaBackend> Native<'m, B> {
         &mut self,
         j: usize,
         parent_scope: Scope,
-        count: Option<u64>,
+        count: Count,
         seeds: Vec<ValueName>,
     ) -> (Loop, Vec<ValueName>) {
         let exit = self.b.block(&[], parent_scope);
-        let trips = Trips::of(count).nested_in(self.loops.last().map_or(Trips::ONCE, |&(_, t)| t));
+        let trips = Trips::of(count, self.prices)
+            .nested_in(self.loops.last().map_or(Trips::ONCE, |&(_, t)| t));
         let head = self.b.block(
             &seeds.iter().map(|seed| seed.class).collect::<Vec<_>>(),
             Scope::Fold(j),
@@ -88,7 +89,7 @@ impl<'m, B: IsaBackend> Native<'m, B> {
     }
 }
 
-impl<B: IsaBackend> Selection for Native<'_, B> {
+impl<B: IsaBackend, M: Prices> Selection for Native<'_, B, M> {
     type Output = Function<B>;
     type Index = Value<Integer>;
     type Pointer = Value<Pointer>;
@@ -98,7 +99,7 @@ impl<B: IsaBackend> Selection for Native<'_, B> {
     const COLUMN_BATCHES: u32 = B::COLUMN_BATCHES;
     const NATIVE: OpSet = B::NATIVE;
     fn cost_vector(&self) -> &pixelflow_ir::PlatformCostVector {
-        self.cost_vector
+        self.prices.costs()
     }
     fn finish(mut self, scheduled: Vec<u64>, batches: u32) -> Self::Output {
         assert!(self.loops.is_empty(), "unclosed loop");
@@ -128,7 +129,7 @@ impl<B: IsaBackend> Selection for Native<'_, B> {
         B::context(&mut self.b, self.entry.ctx, u64::from(slot))
     }
     fn begin_sweep(&mut self, scope: LoopScope, index: Self::Index) -> (Loop, Self::Index) {
-        let (head, [i]) = self.loop_head(scope.fold, scope.parent, scope.trips, [index.name()]);
+        let (head, [i]) = self.loop_head(scope.fold, scope.parent, scope.count, [index.name()]);
         (head, i.typed())
     }
     fn output(&mut self, row: Self::Index, col: Self::Index) -> Self::Pointer {
@@ -144,7 +145,7 @@ impl<B: IsaBackend> Selection for Native<'_, B> {
         let (head, [i, p]) = self.loop_head(
             scope.fold,
             scope.parent,
-            scope.trips,
+            scope.count,
             [index.name(), base.name()],
         );
         (head, i.typed(), p.typed())
@@ -175,7 +176,7 @@ impl<B: IsaBackend> Selection for Native<'_, B> {
         let (head, [i, acc]) = self.loop_head(
             scope.fold,
             scope.parent,
-            scope.trips,
+            scope.count,
             [B::lane_name(start), B::lane_name(identity)],
         );
         (head, B::param_lane(i), B::param_lane(acc))
@@ -192,7 +193,7 @@ impl<B: IsaBackend> Selection for Native<'_, B> {
     ) -> (Loop, Self::Lane, Vec<Self::Lane>) {
         let mut seeds = alloc::vec![B::lane_name(identity);count+1];
         seeds[0] = B::lane_name(start);
-        let (head, params) = self.loop_params(scope.fold, scope.parent, scope.trips, seeds);
+        let (head, params) = self.loop_params(scope.fold, scope.parent, scope.count, seeds);
         (
             head,
             B::param_lane(params[0]),

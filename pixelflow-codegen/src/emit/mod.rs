@@ -930,8 +930,8 @@ where
     let mut frame = regalloc::resource::Frame::empty(B::FILE.vector_bytes());
     let frame_bytes = FrameBytes::pending();
     front(lanes_of::<B>())
-        .then(crate::selection::Select(select::Native::<B>::new(
-            prices.costs(),
+        .then(crate::selection::Select(select::Native::<B, M>::new(
+            prices,
         )))
         .then(regalloc::LinearScan {
             pool: &pool,

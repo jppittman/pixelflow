@@ -45,7 +45,8 @@ ordering written as an enum. They are now
 tier's carry row in [`prices.rs`](../../pixelflow-codegen/src/prices.rs). The
 defaults emit the same bytes. A trial model given to `compile_term_with_schedule` now also reaches
 the guard decision, which used to read the target's static vector whatever model
-was passed.
+was passed. The allocator's trips for a fold with a value bound are
+`costs.extraction.trips`, the row extraction priced the same fold with.
 
 ## In a table of their own
 
@@ -61,9 +62,7 @@ In the order worth doing.
 
 | Where | Constant | What it decides |
 |---|---|---|
-| [`Trips::of`](../../pixelflow-codegen/src/emit/traffic.rs) | `DEFAULT_UNKNOWN_TRIPS` | The allocator's trips for a fold with a value bound. Extraction asks `costs.extraction.trips`, so tuning that row leaves the two disagreeing |
 | [Column interleave](../../pixelflow-codegen/src/selection.rs) | `COLUMN_BATCHES` (2 on aarch64, else 1) | Vectors per trip of the column loop |
-| [Bare references](../../pixelflow-search/src/egraph/cost.rs) | `ENode::Ref` priced 0 | See below |
 | [CPU bands](../../pixelflow-codegen/src/jit_cache.rs) | `DEFAULT_BAND_ROWS` = 8 | Rows per worker claim |
 | [Metal runs](../../pixelflow-codegen/src/metal/mod.rs) | `RUN_ROWS` = 4 | Rows per thread on a tile |
 | [Depth penalty](../../pixelflow-search/src/egraph/cost.rs) | `depth_threshold`, `depth_penalty` | Off in production. `member_tie.critical_path` says the same thing better, so delete it rather than move it |
@@ -71,14 +70,27 @@ In the order worth doing.
 
 ### Inlining
 
-An application (`Kernel::at`) is inlined by the e-graph. The named composite and
-its expansion share an e-class, and extraction picks one by the callee's price
-on this lattice. `calls.open` and `calls.hold` decide first whether the
-expansion is worth offering.
+An application (`Kernel::at`) and a bare reference (`Kernel::by_ref`) are both
+inlined by the e-graph. The name and its expansion share an e-class, and
+extraction picks one by the callee's price on this lattice. `calls.open` and
+`calls.hold` decide first whether the expansion is worth offering.
+[`frame`](../../pixelflow-search/src/runtime/tiles/applications.rs) is where a
+program enters that search.
 
-A bare reference (`Kernel::by_ref`) is not. It stays an opaque leaf priced 0,
-and is linked in after extraction whatever its context. Neither kind compiles to
-a machine call: a held body is optimized apart and spliced in. So "hold" is
+A reference whose body holds another name must be opened to reach the inner one,
+so extraction has no leaf to keep. If its linked body is worth opening, the
+program is also optimized with its units apart, and the model's total work picks
+between the two. In a probe of 108 small nested forms, opening alone was cheaper
+on 46 and dearer on 13. Choosing keeps the 46 and none of the 13.
+
+References that stay out of the search are optimized apart and linked: a lone
+name, a body not worth opening, and any name in a program a derivative or an
+open binder rules out. There [`ENode::Ref`](../../pixelflow-search/src/egraph/cost.rs)
+is priced 0, and that is right. Charging a unit its body's cost was tried on 144
+forms: it lowered the total of none and raised four by 1 to 3%, because the DP
+charges each mention and the link emits the body once.
+
+No name compiles to a machine call. A held body is spliced in, so "hold" is
 charged for compile effort, and nothing yet charges for code size or for a call.
 
 ## Limits, which stay constants
