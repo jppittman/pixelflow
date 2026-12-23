@@ -2593,6 +2593,22 @@ mod tests {
         );
     }
 
+    /// `vpopcntd zmm0, zmm2` and `vpopcntd zmm17, zmm25`, whose high register
+    /// bits live in the prefix. That the backend emits this opcode is
+    /// `crate::aot`'s to test.
+    #[test]
+    fn a_bit_count_encodes_as_the_assembler_says() {
+        let popcnt = |dst, src| Evex::m0f38_66(0x55).rr(Numbered(dst), Numbered(src));
+        assert_eq!(
+            popcnt(0, 2).as_bytes(),
+            [0x62, 0xf2, 0x7d, 0x48, 0x55, 0xc2]
+        );
+        assert_eq!(
+            popcnt(17, 25).as_bytes(),
+            [0x62, 0x82, 0x7d, 0x48, 0x55, 0xc9]
+        );
+    }
+
     /// A lookup table's row: `vbroadcasti128 ymm0, [rax + rcx*4]`, and the
     /// same opcode under EVEX, `vbroadcasti32x4 zmm0, [rax + rcx*4]`.
     #[test]

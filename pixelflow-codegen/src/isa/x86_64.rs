@@ -7,23 +7,19 @@
 //! this probe would select. What only some hosts of a tier have is a row of
 //! [`FEATURES`](super::FEATURES) instead.
 
-use super::Isa;
+use super::{Cpuid, Isa};
 
-/// The probe for one CPUID feature. `is_x86_feature_detected!` takes only a
-/// literal, so each feature carries its own.
+/// One CPUID feature by name. `is_x86_feature_detected!` takes only a
+/// literal, so each feature carries its own probe.
 macro_rules! x86_feature {
     ($name:tt) => {
-        || std::is_x86_feature_detected!($name)
+        $crate::isa::Cpuid {
+            name: $name,
+            present: || std::is_x86_feature_detected!($name),
+        }
     };
 }
 pub(super) use x86_feature;
-
-/// One CPUID feature a tier's instructions need: the name CPUID (and this
-/// crate's refusals) spell it by, and the probe for it.
-struct Required {
-    name: &'static str,
-    present: fn() -> bool,
-}
 
 /// The floor: what the AVX2 tier (`emit/avx2.rs`) executes, every feature
 /// required.
@@ -46,16 +42,7 @@ struct Required {
 ///   two-rounding `MulAdd` for it would put two materially different kernels
 ///   under one environment fingerprint (`pixelflow-pipeline/src/journal.rs`).
 ///   A host lacking `fma` is refused.
-const AVX2_FLOOR: &[Required] = &[
-    Required {
-        name: "avx2",
-        present: x86_feature!("avx2"),
-    },
-    Required {
-        name: "fma",
-        present: x86_feature!("fma"),
-    },
-];
+const AVX2_FLOOR: &[Cpuid] = &[x86_feature!("avx2"), x86_feature!("fma")];
 
 /// What the AVX-512 tier (`emit/avx512.rs`) needs beyond the floor.
 ///
@@ -73,22 +60,13 @@ const AVX2_FLOOR: &[Required] = &[
 ///   blend); and EVEX `vpinsrq`. All DQ, not F.
 /// - `avx512bw` — `vpshufb zmm`, a lookup's byte shuffle (`Lookup`). BW,
 ///   not F: an F+DQ part without BW would fault on any kernel with a lookup.
-const AVX512_TIER: &[Required] = &[
-    Required {
-        name: "avx512f",
-        present: x86_feature!("avx512f"),
-    },
-    Required {
-        name: "avx512dq",
-        present: x86_feature!("avx512dq"),
-    },
-    Required {
-        name: "avx512bw",
-        present: x86_feature!("avx512bw"),
-    },
+const AVX512_TIER: &[Cpuid] = &[
+    x86_feature!("avx512f"),
+    x86_feature!("avx512dq"),
+    x86_feature!("avx512bw"),
 ];
 
-fn missing(features: &[Required]) -> Option<&'static str> {
+fn missing(features: &[Cpuid]) -> Option<&'static str> {
     features.iter().find(|f| !(f.present)()).map(|f| f.name)
 }
 

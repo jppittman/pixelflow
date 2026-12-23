@@ -117,13 +117,18 @@ Skylake-X and on Ice Lake and Zen 4. Such a feature is
 | Name | Meaning |
 |---|---|
 | tier (`Isa`) | the backend and the width, with a guaranteed feature list |
-| optional feature (`Feature`) | one row of `isa::FEATURES`: a name, the narrowest tier it needs, a probe |
+| optional feature (`Feature`) | one row of `isa::FEATURES`: the narrowest tier it needs, its CPUID name, a probe |
 | target (`Target`) | a tier and a **set** of the features it can have: everything emission reads about a machine |
 
 - **Combinations are never listed.** This is what LLVM and Cranelift do: a tier, and a set of
   features beside it. The first version had a field per tier and a hand-written list of every
   target, so each feature doubled the list. Adding a feature is now one variant, one row and its
-  encoder, and the compiler then asks `emit::feature_ops` which operations it makes native.
+  encoder, and the compiler then asks `emit::feature_ops` which operations it makes native. Tests
+  fail until the feature is in a profile and each operation it adds is emitted by a case.
+- **A feature gives an operation its first instruction, never a better one.** Selection is not told
+  the target, so on one tier an operation has at most one instruction, and a test holds
+  `feature_ops` to that. A feature that improves an operation already native, or a second one for the
+  same operation, needs the target passed to `IsaBackend::lane` first.
 - **`isa/` names no operation.** It knows a feature's name, tier and probe. Which operations the
   feature serves is the emitter's fact, held beside the encoders, so this is two places by design.
 - **A set holds only what its tier can have.** `Target::with` is the one way to add a feature,

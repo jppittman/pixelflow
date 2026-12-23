@@ -91,6 +91,17 @@ impl Isa {
         }
     }
 
+    /// This tier with every optional feature that `present` answers for and
+    /// the tier can have.
+    fn with_features(self, present: impl Fn(&Row) -> bool) -> Target {
+        FEATURES
+            .iter()
+            .filter(|row| present(row))
+            .fold(self.guaranteed(), |target, row| {
+                target.with(row).unwrap_or(target)
+            })
+    }
+
     /// Whether a host of this tier also runs `narrower`'s code.
     fn includes(self, narrower: Self) -> bool {
         self == narrower || matches!((self, narrower), (Self::Avx512, Self::Avx2))
@@ -108,17 +119,29 @@ pub(crate) enum Feature {
     Vpopcntdq,
 }
 
-/// What is known about one [`Feature`].
-struct Row {
-    feature: Feature,
-    /// As `PIXELFLOW_ISA` spells it.
+/// One CPU feature: the name CPUID spells it by, and the probe for it. Both
+/// come from one literal, so a refusal names the feature that was asked for.
+struct Cpuid {
     name: &'static str,
-    /// The narrowest tier whose guarantee its instructions build on.
-    tier: Isa,
     present: fn() -> bool,
 }
 
+/// What is known about one [`Feature`].
+struct Row {
+    feature: Feature,
+    /// The narrowest tier whose guarantee its instructions build on.
+    tier: Isa,
+    cpuid: Cpuid,
+}
+
 impl Row {
+    /// As `PIXELFLOW_ISA` spells it: CPUID's name, less the `avx512` prefix
+    /// that the tier already says.
+    fn name(&self) -> &'static str {
+        let name = self.cpuid.name;
+        name.strip_prefix("avx512").unwrap_or(name)
+    }
+
     /// This feature's place in a target's set.
     const fn bit(&self) -> u64 {
         1 << self.feature as u64
@@ -129,15 +152,13 @@ impl Row {
 const FEATURES: &[Row] = &[
     Row {
         feature: Feature::Gfni,
-        name: "gfni",
         tier: Isa::Avx2,
-        present: probe::x86_feature!("gfni"),
+        cpuid: probe::x86_feature!("gfni"),
     },
     Row {
         feature: Feature::Vpopcntdq,
-        name: "vpopcntdq",
         tier: Isa::Avx512,
-        present: probe::x86_feature!("avx512vpopcntdq"),
+        cpuid: probe::x86_feature!("avx512vpopcntdq"),
     },
 ];
 
@@ -187,7 +208,7 @@ impl Target {
             return Some(wanted.tier.name());
         }
         let missing = wanted.rows().find(|row| !self.has(row))?;
-        Some(missing.name)
+        Some(missing.name())
     }
 
     /// The target `name` spells: a tier, then `+` and a feature for each, in
@@ -202,9 +223,9 @@ impl Target {
             format!("`{tier}` is not a tier, which is one of `{tiers}`")
         })?;
         parts.try_fold(isa.guaranteed(), |target, name| {
-            let row = FEATURES.iter().find(|row| row.name == name);
+            let row = FEATURES.iter().find(|row| row.name() == name);
             let row = row.ok_or_else(|| {
-                let names: Vec<_> = FEATURES.iter().map(|row| row.name).collect();
+                let names: Vec<_> = FEATURES.iter().map(Row::name).collect();
                 let names = names.join("`, `");
                 format!("`{name}` is not an optional feature, which is one of `{names}`")
             })?;
@@ -221,7 +242,7 @@ impl Target {
 impl fmt::Display for Target {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.tier.name())?;
-        self.rows().try_for_each(|row| write!(f, "+{}", row.name))
+        self.rows().try_for_each(|row| write!(f, "+{}", row.name()))
     }
 }
 
@@ -274,21 +295,28 @@ pub fn target_name() -> &'static str {
 pub(crate) fn target() -> Target {
     static TARGET: OnceLock<Target> = OnceLock::new();
     *TARGET.get_or_init(|| {
-        let host = host();
-        let Some(raw) = std::env::var_os(OVERRIDE_VAR) else {
-            return host;
-        };
-        let wanted = Target::parse(&raw.to_string_lossy())
-            .unwrap_or_else(|reason| panic!("{OVERRIDE_VAR}={raw:?} names no target: {reason}"));
-        if let Some(missing) = host.lacks(wanted) {
-            panic!(
-                "{OVERRIDE_VAR}={wanted} needs `{missing}`, which this host lacks: the most it \
-                 can run is `{host}`. The override is refused rather than downgraded so that a \
-                 run emits exactly the target it was asked for, or nothing."
-            );
-        }
-        wanted
+        let asked = std::env::var_os(OVERRIDE_VAR);
+        let asked = asked.as_deref().map(std::ffi::OsStr::to_string_lossy);
+        resolve(host(), asked.as_deref()).unwrap_or_else(|refusal| panic!("{refusal}"))
     })
+}
+
+/// The target a process on `host` emits for when `PIXELFLOW_ISA` is `asked`,
+/// or why there is none.
+fn resolve(host: Target, asked: Option<&str>) -> Result<Target, String> {
+    let Some(asked) = asked else {
+        return Ok(host);
+    };
+    let wanted = Target::parse(asked)
+        .map_err(|reason| format!("{OVERRIDE_VAR}={asked:?} names no target: {reason}"))?;
+    let Some(missing) = host.lacks(wanted) else {
+        return Ok(wanted);
+    };
+    Err(format!(
+        "{OVERRIDE_VAR}={wanted} needs `{missing}`, which this host lacks: the most it can run \
+         is `{host}`. The override is refused rather than downgraded so that a run emits exactly \
+         the target it was asked for, or nothing."
+    ))
 }
 
 /// Everything this host has: its widest tier and every optional feature that
@@ -301,12 +329,7 @@ fn host() -> Target {
              nothing narrower (docs/codegen/2026-09-22-the-isa-is-decided-at-startup.md)"
         )
     });
-    FEATURES
-        .iter()
-        .filter(|row| (row.present)())
-        .fold(tier.guaranteed(), |target, row| {
-            target.with(row).unwrap_or(target)
-        })
+    tier.with_features(|row| (row.cpuid.present)())
 }
 
 /// The targets tests run: a CPU, and all it has. `xtask isa-matrix` runs the
@@ -320,16 +343,25 @@ pub(crate) const PROFILES: [(&str, &str); 5] = [
     ("aarch64", "neon"),
 ];
 
-/// Every profile this host can execute, for a test that runs each in one
-/// process.
+/// Every target a test can run in this process: see [`runnable_on`].
 #[cfg(test)]
 pub(crate) fn runnable_here() -> Vec<Target> {
-    let host = host();
-    PROFILES
+    runnable_on(host())
+}
+
+/// Every profile `host` can execute, and `host` itself where it is none of
+/// them, as a virtual machine that masks a feature can be.
+#[cfg(test)]
+fn runnable_on(host: Target) -> Vec<Target> {
+    let mut targets: Vec<_> = PROFILES
         .into_iter()
         .map(|(_, name)| Target::parse(name).expect("a profile is a target"))
         .filter(|&target| host.lacks(target).is_none())
-        .collect()
+        .collect();
+    if !targets.contains(&host) {
+        targets.push(host);
+    }
+    targets
 }
 
 #[cfg(test)]
@@ -340,10 +372,69 @@ mod tests {
         Target::parse(name).unwrap_or_else(|reason| panic!("{name:?}: {reason}"))
     }
 
+    /// The process runs what `PIXELFLOW_ISA` asked for, and all the host has
+    /// when it asked for nothing. A leg of `xtask isa-matrix` that ran
+    /// another target would pass while testing the wrong code.
     #[test]
-    fn the_host_can_execute_the_target_it_detected() {
-        assert_eq!(host().lacks(target()), None);
+    fn the_process_emits_for_the_target_it_was_asked_for() {
+        let asked = std::env::var_os(OVERRIDE_VAR);
+        let expected = asked.map_or_else(host, |name| parsed(&name.to_string_lossy()));
+        assert_eq!(target(), expected);
         assert_eq!(parsed(target_name()), target());
+        assert_eq!(host().lacks(target()), None);
+    }
+
+    /// A host has the features its CPU reports, and of those only the ones
+    /// its tier can have.
+    #[test]
+    fn a_host_has_what_its_cpu_reports_and_its_tier_can_have() {
+        let all: Vec<_> = FEATURES.iter().map(|row| row.cpuid.name).collect();
+        for (tier, reported, has) in [
+            (Isa::Avx2, &[][..], "avx2"),
+            (Isa::Avx512, &[], "avx512"),
+            (Isa::Avx512, &["gfni"], "avx512+gfni"),
+            (Isa::Avx512, &["avx512vpopcntdq"], "avx512+vpopcntdq"),
+            (Isa::Avx2, &["avx512vpopcntdq"], "avx2"),
+            (Isa::Neon, &all, "neon"),
+        ] {
+            let host = tier.with_features(|row| reported.contains(&row.cpuid.name));
+            assert_eq!(host.to_string(), has, "{tier:?} reporting {reported:?}");
+        }
+    }
+
+    /// The override picks among what the host has, and a host that lacks part
+    /// of what it was asked for refuses, naming that part.
+    #[test]
+    fn an_override_is_run_exactly_or_refused() {
+        let host = parsed("avx512+gfni");
+        assert_eq!(resolve(host, None), Ok(host));
+        for name in ["avx2", "avx2+gfni", "avx512", "avx512+gfni"] {
+            assert_eq!(resolve(host, Some(name)), Ok(parsed(name)));
+        }
+        for (name, offender) in [
+            ("avx512+vpopcntdq", "needs `vpopcntdq`"),
+            ("neon", "needs `neon`"),
+            ("sse2", "`sse2` is not a tier"),
+        ] {
+            let refusal = resolve(host, Some(name)).expect_err(name);
+            assert!(refusal.contains(offender), "{name:?}: {refusal}");
+        }
+    }
+
+    /// Tests run profiles, so a feature in none of them would be untested.
+    #[test]
+    fn every_feature_is_in_a_profile() {
+        for row in FEATURES {
+            let tested = PROFILES.iter().any(|(_, name)| parsed(name).has(row));
+            assert!(tested, "`{}` is in no profile", row.name());
+        }
+    }
+
+    #[test]
+    fn a_host_that_is_no_profile_is_tested_as_itself() {
+        let host = parsed("avx512+gfni");
+        assert!(runnable_on(host).contains(&host));
+        assert_eq!(runnable_on(parsed("avx2+gfni")).len(), 2);
     }
 
     #[test]

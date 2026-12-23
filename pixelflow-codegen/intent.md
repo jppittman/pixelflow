@@ -36,8 +36,8 @@
 - [Cache sharing](tests/jit_cache_sharing.rs), [optimizer errors](tests/optimization_errors.rs)
   and [linked SVGs](../pixelflow-svg/tests/include_svg.rs) exercise the client boundary.
 - [Tier comparison](tests/cross_tier.rs), [Metal execution](tests/metal.rs) and
-  [browser targets](src/web/mod.rs) check concrete implementations. [Bit matrix tests](src/aot.rs) run every target
-  the host has and find no optional instruction in linked code.
+  [browser targets](src/web/mod.rs) check concrete implementations. [Word tests](src/aot.rs) run every tested CPU's target
+  that the host can, and its own, and find no optional instruction in linked code.
 
 ## Behind
 - The ordinary cache is process-local, with a default limit of 256 keys. Live handles can outlast eviction.

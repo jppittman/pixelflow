@@ -9,10 +9,13 @@ pub(super) fn widest() -> Result<Isa, &'static str> {
     Ok(Isa::Neon)
 }
 
-/// The probe for an x86-64 feature, which no aarch64 host has.
+/// An x86-64 feature by name, which no aarch64 host has.
 macro_rules! x86_feature {
     ($name:tt) => {
-        || false
+        $crate::isa::Cpuid {
+            name: $name,
+            present: || false,
+        }
     };
 }
 pub(super) use x86_feature;

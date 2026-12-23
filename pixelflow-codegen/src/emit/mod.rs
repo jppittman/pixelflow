@@ -839,6 +839,12 @@ pub(crate) fn native_ops(target: isa::Target) -> OpSet {
 
 /// The ops an optional CPU feature adds an instruction for, on every tier that
 /// can have it. The backends' [`IsaBackend::lane`] emits them.
+///
+/// It can only give an op its first instruction. `lane` is not told the target,
+/// so on one tier an op has at most one instruction: a feature with a better
+/// one for an op that is native already, or that another feature serves, does
+/// not fit here. A fold's own saturating add reads [`IsaBackend::NATIVE`]
+/// alone, so a feature that adds `UAddSat` does not reach it.
 const fn feature_ops(feature: Feature) -> OpSet {
     match feature {
         // `vgf2p8affineqb` is the XOR-of-ANDs product. The or-of-ANDs one is no
@@ -951,6 +957,28 @@ mod tests {
         let mut result = compile_on::<B, _, _>(|_| scoped, lowered)?.load()?;
         result.code.tables = term.env().buffers.len();
         Ok(result)
+    }
+
+    /// [`feature_ops`]' limit: two sources for one op on one tier would emit
+    /// one source's instruction for a target that has only the other.
+    #[test]
+    fn an_op_has_one_source_of_its_instruction_on_a_tier() {
+        for tier in Isa::ALL {
+            let mut features: Vec<Feature> = Vec::new();
+            for (_, name) in isa::PROFILES {
+                let target = isa::Target::parse(name).expect("a target");
+                let new = target.features().filter(|f| !features.contains(f));
+                let new: Vec<_> = new.filter(|_| target.isa() == tier).collect();
+                features.extend(new);
+            }
+            let mut served = native_ops(tier.guaranteed());
+            for feature in features {
+                for op in feature_ops(feature).iter() {
+                    assert!(!served.contains(op), "{feature:?} adds {op:?} to {tier:?}");
+                    served = served.with(op);
+                }
+            }
+        }
     }
 
     /// Lanes in one SIMD batch at the tier this host selected.

@@ -152,8 +152,9 @@ pub fn link(kernel: &Kernel, shape: LatticeShape, digest: u64, tiers: &'static [
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::emit::native_ops;
     use crate::isa::{self, Feature, Target};
-    use pixelflow_ir::{BitMatrix, Bits, Int};
+    use pixelflow_ir::{BitMatrix, Bits, Int, OpKind};
 
     const MIX: [u32; 2] = [0x9e37_79b1, 0x5bd1_e995];
     const EXTENT: [u32; 2] = [64, 1024];
@@ -240,8 +241,8 @@ mod tests {
     const XOR: (Product, fn(u32, u32) -> u32) = (BitMatrix::xor_of_ands, |a, b| a ^ b);
     const OR: (Product, fn(u32, u32) -> u32) = (BitMatrix::or_of_ands, |a, b| a | b);
 
-    /// Every target this host runs computes both products as they are
-    /// defined: bit `r` of a byte joins, over `c`, the matrix's entry
+    /// Every target of [`isa::runnable_here`] computes both products as they
+    /// are defined: bit `r` of a byte joins, over `c`, the matrix's entry
     /// `(r, c)` and the byte's bit `c`. A thousand pseudorandom matrices the
     /// lanes share and sixty-five thousand they do not, each by random words.
     /// The targets without GFNI are the word expansion, so this holds
@@ -274,8 +275,8 @@ mod tests {
         }
     }
 
-    /// Every target this host runs counts bits as Rust does, by `vpopcntd` or
-    /// by the word expansion.
+    /// Every target of [`isa::runnable_here`] counts bits as Rust does, by
+    /// `vpopcntd` or by the word expansion.
     #[test]
     fn every_target_counts_bits() {
         let expected: Vec<u32> = (0..EXTENT[0] * EXTENT[1])
@@ -310,18 +311,21 @@ mod tests {
 
     type Holds = fn(&[u8]) -> bool;
 
-    /// Each kernel an optional feature may serve, the feature that does, and
-    /// the search for its instruction. GFNI serves only the XOR product.
-    fn served() -> Vec<(Kernel, Option<Feature>, Holds)> {
+    /// Each kernel an optional feature may serve, by the op it computes, the
+    /// feature that does, and the search for its instruction. GFNI serves only
+    /// the XOR product.
+    fn served() -> Vec<(OpKind, Kernel, Option<Feature>, Holds)> {
         let affine: Holds = holds_an_affine;
         let mut cases = vec![(
+            OpKind::Popcount,
             count_kernel(),
             Some(Feature::Vpopcntdq),
             holds_a_popcnt as _,
         )];
         for matrix in [Matrix::ByRow, Matrix::ByLane] {
-            cases.push((product_kernel(matrix, XOR.0), Some(Feature::Gfni), affine));
-            cases.push((product_kernel(matrix, OR.0), None, affine));
+            let [xor, or] = [XOR.0, OR.0].map(|product| product_kernel(matrix, product));
+            cases.push((OpKind::BitMatXor, xor, Some(Feature::Gfni), affine));
+            cases.push((OpKind::BitMatOr, or, None, affine));
         }
         cases
     }
@@ -332,15 +336,31 @@ mod tests {
     /// that serves the kernel, so the search is not vacuous.
     #[test]
     fn an_optional_instruction_is_emitted_only_for_a_target_with_its_feature() {
-        for (case, (kernel, feature, holds)) in served().into_iter().enumerate() {
+        for (op, kernel, feature, holds) in served() {
             for (isa, code) in compile(&kernel, EXTENT).expect("compiles").tiers {
-                assert!(!holds(&code), "case {case} linked for {isa:?}");
+                assert!(!holds(&code), "{op:?} linked for {isa:?}");
             }
             for (_, name) in isa::PROFILES {
                 let target = Target::parse(name).expect("a target");
                 let has = target.features().any(|has| Some(has) == feature);
                 let code = emitted(&kernel, target).code;
-                assert_eq!(holds(&code), has, "case {case} for {target}");
+                assert_eq!(holds(&code), has, "{op:?} for {target}");
+            }
+        }
+    }
+
+    /// Every op a feature adds is one [`served`] emits, so the test above
+    /// reaches its encoder for each profile on any host. Without it, an op
+    /// marked native with no encoder panics first on a CPU with the feature.
+    #[test]
+    fn every_op_a_feature_adds_is_emitted_by_a_test() {
+        let cases = served();
+        for (_, name) in isa::PROFILES {
+            let target = Target::parse(name).expect("a target");
+            let guaranteed = native_ops(target.isa().guaranteed());
+            for op in native_ops(target).iter() {
+                let tested = cases.iter().any(|&(case, ..)| case == op);
+                assert!(guaranteed.contains(op) || tested, "{op:?} on {target}");
             }
         }
     }
@@ -352,7 +372,7 @@ mod tests {
     fn linked_bytes_are_the_jits_for_the_same_target() {
         let shape = LatticeShape::new(EXTENT);
         let running = isa::target();
-        for (kernel, feature, _) in served() {
+        for (_, kernel, feature, _) in served() {
             let jit = crate::jit_cache::compile(&kernel, shape).expect("compiles");
             let linked = compile(&kernel, EXTENT).expect("compiles").tiers;
             let (_, linked) = linked

@@ -7,7 +7,7 @@
 ## Owns
 - The [x86-64 probe](x86_64.rs) requires AVX2 and FMA. AVX-512 adds F, DQ and BW.
   The [AArch64 probe](aarch64.rs) supplies NEON. Each answers with the host's widest tier.
-- [`FEATURES`](mod.rs) has one row for each feature no tier implies: its name, the narrowest tier it needs and its probe.
+- [`FEATURES`](mod.rs) has one row for each feature no tier implies: the narrowest tier it needs, its CPUID name and its probe.
   `Target` is a tier and a set of them. `Target::with` is the one way in and refuses a feature the tier cannot have.
   `Isa::guaranteed` is a tier with none.
 - `target()` reads the probe and `PIXELFLOW_ISA` on first use, and `detect()` is its tier. A `OnceLock` makes the result stable
@@ -30,7 +30,8 @@
   `jit_vector_bytes()` exposes 32 bytes for AVX2, 64 for AVX-512 and 16 for NEON.
 
 ## Enforced by
-- [Local tests](mod.rs) check the detected target against the probe, round-trip names and hold a bare tier name to its guarantee.
+- [Local tests](mod.rs) hold the process to the target it was asked for, a host to what its CPU reports and its tier can have,
+  and every feature to a tested profile. They round-trip names and refuse bad ones.
   The exhaustive matches of the emitter require a decision for each tier and each feature.
 - [Cross-tier tests](../../tests/cross_tier.rs) start another process to get a fresh override.
   [The ISA matrix](../../../xtask/src/main.rs) runs checks under explicit tiers, and the word suites for CPUs with optional features.
