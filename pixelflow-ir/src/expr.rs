@@ -545,6 +545,7 @@ impl<D> Declarations<D> {
     }
 
     /// Bytes held on the heap: the entries, and the index if there is one.
+    #[cfg(feature = "std")]
     pub(crate) fn heap_bytes(&self) -> usize {
         self.entries.capacity() * size_of::<D>()
             + self.index.as_ref().map_or(0, |index| {
