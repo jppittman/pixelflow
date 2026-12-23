@@ -644,6 +644,29 @@ impl Saturation {
     /// is the silent failure this ceiling exists to prevent. No production
     /// path calls this, and the production caps stay below the limit (the
     /// classical ceiling is half of it).
+    /// Read-only view of the underlying [`EGraph`].
+    #[must_use]
+    pub fn graph(&self) -> &EGraph {
+        &self.graph
+    }
+
+    /// Preview the exact hash-consed [`PredictedRewrite`] that `target` would
+    /// produce against the current e-graph without mutating anything.
+    #[must_use]
+    pub fn preview_predicted_rewrite(
+        &self,
+        target: &RewriteTarget,
+    ) -> Option<super::PredictedRewrite> {
+        let class_id = self.graph.find(target.class_id);
+        let node = self.graph.node_for_tag(class_id, target.tag)?;
+        let action = self
+            .rules
+            .rule(target.rule_idx)
+            .apply(&self.graph, class_id, node)?;
+        let mut pending = HashMap::default();
+        Some(self.graph.predict_rewrite(&action, &mut pending))
+    }
+
     pub fn apply_single_rule(
         &mut self,
         rule_idx: RuleIdx,

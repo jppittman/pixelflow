@@ -89,6 +89,67 @@ pub trait CostFunction {
     }
 }
 
+/// Unified cost-model interface over primitive IR operations and named
+/// composite kernels.
+///
+/// Both a primitive [`OpKind`] and a named [`pixelflow_ir::Kernel`] collapse
+/// to the same [`Summary`](Self::Summary) type, so a caller circuit treats
+/// `Op(op, args)` and `Apply(K, args)` identically — making inlining,
+/// lowering selection (`horner` vs `estrin` vs lookup table), and algebraic
+/// factoring one uniform comparison via [`score_arena`](Self::score_arena).
+pub trait FactorCostModel {
+    /// Representation of a single opaque factor (e.g., scalar cycle count for
+    /// an additive model, or a latent vector for a learned circuit evaluator).
+    type Summary: Clone;
+
+    /// Summary of a primitive IR operation.
+    fn summarize_op(&self, op: OpKind) -> Self::Summary;
+
+    /// Summary of a named composite kernel, in the exact same type as
+    /// [`summarize_op`](Self::summarize_op).
+    fn summarize_kernel(&self, kernel: &pixelflow_ir::Kernel) -> Self::Summary;
+
+    /// Score a concrete expression DAG (which may contain both primitive
+    /// `OpKind`s and opaque `Apply(KernelRef)` / `Ref(KernelRef)` calls).
+    /// Lower is better.
+    fn score_arena(&self, arena: &pixelflow_ir::ExprArena, root: pixelflow_ir::ExprId) -> f64;
+}
+
+impl FactorCostModel for CostModel {
+    type Summary = usize;
+
+    fn summarize_op(&self, op: OpKind) -> Self::Summary {
+        self.cost(op)
+    }
+
+    fn summarize_kernel(&self, kernel: &pixelflow_ir::Kernel) -> Self::Summary {
+        let mut arena = pixelflow_ir::ExprArena::new();
+        let root = arena.splice_term(kernel.term());
+        self.score_arena(&arena, root) as usize
+    }
+
+    fn score_arena(&self, arena: &pixelflow_ir::ExprArena, root: pixelflow_ir::ExprId) -> f64 {
+        let mut visited = std::collections::HashSet::new();
+        let mut total = 0usize;
+        for node in arena.at(root).descendants() {
+            let id = arena.id_of(node);
+            if !visited.insert(id) {
+                continue;
+            }
+            match node.get() {
+                pixelflow_ir::ExprData::Op(op) => {
+                    total = total.saturating_add(self.summarize_op(*op));
+                }
+                pixelflow_ir::ExprData::Ref(kref) | pixelflow_ir::ExprData::Apply(kref) => {
+                    total = total.saturating_add(self.summarize_kernel(kref.kernel()));
+                }
+                _ => {}
+            }
+        }
+        total as f64
+    }
+}
+
 /// The trips a fold is priced at when its range is not known: 32.
 ///
 /// LLVM's `BranchProbabilityInfo` weights a loop's back edge 124 against its

@@ -72,6 +72,53 @@ impl<'g> Extraction<'g> {
         }
     }
 
+    /// Bootstrap a well-founded starting extraction for `root` with no prior
+    /// cost-model bias.
+    #[must_use]
+    pub fn bootstrap(egraph: &'g EGraph, root: EClassId) -> Self {
+        let choices = alloc::vec![None; egraph.num_classes()];
+        Self::from_backfill(egraph, root, choices)
+    }
+
+    /// Initialize an [`Extraction`] directly from the Production DP solution
+    /// (`extract_dag(egraph, root, costs)`), backfilling any unreachable classes.
+    #[must_use]
+    pub fn from_dp<C: CostFunction>(egraph: &'g EGraph, root: EClassId, costs: &C) -> Self {
+        let dag = extract_dag(egraph, root, costs);
+        Self::from_backfill(egraph, root, dag.choices)
+    }
+
+    /// Return all canonical e-classes currently reachable from `self.root`
+    /// through `self.choices` (in post-order: children before parents).
+    #[must_use]
+    pub fn active_classes(&self) -> Vec<EClassId> {
+        let mut visited = alloc::vec![false; self.egraph.num_classes()];
+        let mut out = Vec::new();
+        fn dfs(
+            ext: &Extraction<'_>,
+            class: EClassId,
+            visited: &mut [bool],
+            out: &mut Vec<EClassId>,
+        ) {
+            let canonical = ext.egraph.find(class);
+            let idx = canonical.index();
+            if visited[idx] {
+                return;
+            }
+            visited[idx] = true;
+            if let Some(node_idx) = ext.choice(canonical)
+                && let Some(node) = ext.egraph.nodes(canonical).nth(node_idx)
+            {
+                for child in node.children() {
+                    dfs(ext, child, visited, out);
+                }
+            }
+            out.push(canonical);
+        }
+        dfs(self, self.root, &mut visited, &mut out);
+        out
+    }
+
     /// The e-graph this extraction selects nodes from.
     #[must_use]
     pub fn egraph(&self) -> &'g EGraph {
@@ -106,6 +153,12 @@ impl<'g> Extraction<'g> {
     pub fn chosen_variance(&self) -> [f32; crate::nnue::factored::SCALAR_FEATURE_COUNT] {
         let (arena, _root) = self.to_selection().to_arena(self.egraph.as_frozen());
         crate::nnue::factored::variance_histogram(&arena)
+    }
+
+    /// Materialize this extraction's chosen DAG into a fresh [`ExprArena`].
+    #[must_use]
+    pub fn to_arena(&self) -> (pixelflow_ir::ExprArena, pixelflow_ir::ExprId) {
+        self.to_selection().to_arena(self.egraph.as_frozen())
     }
 
     /// The term this extraction names.
@@ -171,7 +224,8 @@ impl<'g> Extraction<'g> {
     /// to it regardless of what this function decides; accept or reject,
     /// the candidate's score is bit-identical to `current_cost` and it
     /// never wins the refinement loop's strict `<` comparison.
-    pub(crate) fn try_swap(&self, class: EClassId, node_idx: usize) -> Option<Self> {
+    #[must_use]
+    pub fn try_swap(&self, class: EClassId, node_idx: usize) -> Option<Self> {
         let canonical = self.egraph.find(class);
         let mut choices = self.choices.clone();
         choices[canonical.index()] = Some(node_idx);
@@ -195,6 +249,48 @@ impl<'g> Extraction<'g> {
             }
         }
 
+        Some(Self {
+            egraph: self.egraph,
+            root: self.root,
+            choices,
+        })
+    }
+
+    /// Simultaneously replace multiple distinct e-classes' chosen nodes in one
+    /// atomic compound move, avoiding order-dependent intermediate cycles.
+    ///
+    /// Returns `None` if the combined selection introduces a cycle reachable
+    /// through any swapped class.
+    #[must_use]
+    pub fn try_swap_many(&self, swaps: &[(EClassId, usize)]) -> Option<Self> {
+        if swaps.is_empty() {
+            return Some(Self {
+                egraph: self.egraph,
+                root: self.root,
+                choices: self.choices.clone(),
+            });
+        }
+        let mut choices = self.choices.clone();
+        for &(class, node_idx) in swaps {
+            let canonical = self.egraph.find(class);
+            choices[canonical.index()] = Some(node_idx);
+        }
+        for &(class, node_idx) in swaps {
+            let canonical = self.egraph.find(class);
+            let new_children = operation_operands(self.egraph.nodes(canonical).nth(node_idx));
+            for &child in new_children {
+                backfill_well_founded(self.egraph, child, &mut choices);
+            }
+        }
+        for &(class, node_idx) in swaps {
+            let canonical = self.egraph.find(class);
+            let new_children = operation_operands(self.egraph.nodes(canonical).nth(node_idx));
+            if !new_children.is_empty()
+                && choices_have_cycle_through(self.egraph, canonical, new_children, &choices)
+            {
+                return None;
+            }
+        }
         Some(Self {
             egraph: self.egraph,
             root: self.root,
@@ -297,6 +393,7 @@ impl<'a, R: Reranker + ?Sized> IncrementalExtractor<'a, R> {
     /// Run the extraction refinement loop and return `(score, extraction)`.
     ///
     /// [`Extraction::to_selection`] on the result is the extracted DAG.
+    #[must_use]
     pub fn extract_choices_only<'g>(
         &self,
         egraph: &'g EGraph,
