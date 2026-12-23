@@ -316,6 +316,8 @@ pub enum Admits {
     Within([f32; 2]),
     /// A whole number from 0 to this one: which variant of an enum it is.
     Whole(u32),
+    /// An inclusive interval of integer counts.
+    Count([u32; 2]),
 }
 
 impl Admits {
@@ -327,6 +329,10 @@ impl Admits {
                 Self::Finite => true,
                 Self::Within([lo, hi]) => (lo..=hi).contains(&value),
                 // `f64` holds every `u32` and every `f32` exactly.
+                Self::Count([lo, hi]) => {
+                    let x = f64::from(value);
+                    (f64::from(lo)..=f64::from(hi)).contains(&x) && x % 1.0 == 0.0
+                }
                 Self::Whole(greatest) => {
                     let value = f64::from(value);
                     (0.0..=f64::from(greatest)).contains(&value) && value % 1.0 == 0.0
@@ -340,6 +346,7 @@ impl core::fmt::Display for Admits {
         match self {
             Self::Finite => write!(f, "a finite number"),
             Self::Within([lo, hi]) => write!(f, "in {lo}..={hi}"),
+            Self::Count([lo, hi]) => write!(f, "a count in {lo}..={hi}"),
             Self::Whole(greatest) => write!(f, "a whole number in 0..={greatest}"),
         }
     }

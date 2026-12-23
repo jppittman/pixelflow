@@ -618,6 +618,15 @@ impl Fold {
         self.monoid
     }
 
+    /// Retain this reduction's domain and binder under integer representation selection.
+    #[must_use]
+    pub fn integer_sum(self) -> Option<Self> {
+        (self.monoid == Monoid::SUM).then_some(Self {
+            monoid: Monoid::ISUM,
+            ..self
+        })
+    }
+
     /// The combining opcode, for a backend that has decided to *emit* this
     /// fold as a loop rather than have the e-graph reason about it further.
     ///
