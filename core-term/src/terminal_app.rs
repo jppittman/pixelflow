@@ -875,20 +875,15 @@ impl Actor<TerminalData, EngineEventControl, EngineEventManagement> for Terminal
                 log::trace!("Mouse scroll: delta dy={}", dy);
                 // When mouse tracking is active, report scroll as button press events
                 if self.emulator.is_mouse_tracking_active() && dy != 0.0 {
-                    use pixelflow_runtime::input::MouseButton;
                     let (col, row) = self.emulator.cell_at(x, y);
-                    let button = if dy < 0.0 {
-                        MouseButton::ScrollUp
+                    let kind = if dy < 0.0 {
+                        crate::term::MouseEventKind::ScrollUp
                     } else {
-                        MouseButton::ScrollDown
+                        crate::term::MouseEventKind::ScrollDown
                     };
-                    if let Some(bytes) =
-                        self.emulator
-                            .encode_mouse_event(crate::term::MouseEncodingParams {
-                                col,
-                                row,
-                                kind: crate::term::MouseEventKind::Press(button),
-                            })
+                    if let Some(bytes) = self
+                        .emulator
+                        .encode_mouse_event(crate::term::MouseEncodingParams { col, row, kind })
                     {
                         self.write_pty(bytes);
                     }

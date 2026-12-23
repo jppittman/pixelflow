@@ -35,7 +35,9 @@
 - `Optimizer` runs a `RuleSet` under a `Budget`. [Extraction](extract.rs) settles a tree candidate.
   The sharing-aware pass runs by default. Reprice both settled DAGs with the same
   [cost function](cost.rs) and shape. A tie keeps the tree. Member rank guides a local
-  choice. Only selected physical work propagates to its consumers.
+  choice, with max-plus critical-path latency (`ChoiceCost::critical_path`, matching
+  `CostModel::critical_path_cost`) breaking equal-rank ties. Only selected physical work
+  propagates to its consumers.
 - Exploration settings partition frozen graphs. Extraction coefficients can reprice the same
   graph. [Witness replay](witness.rs) records the choices of the production extractor.
 - `Selection` requires a member for each reachable class and rejects missing, cyclic or invalid choices.

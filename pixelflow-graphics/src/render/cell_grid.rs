@@ -1033,10 +1033,10 @@ mod tests {
 
     /// `(shifts, digest)` under `RGBA_SHIFTS` then `BGRA_SHIFTS`: the
     /// selection the production optimizer makes for the cell-grid program.
-    // Re-recorded for demand-aware extraction across cyclic components.
+    // Re-recorded for critical-path tie-breaking in extraction.
     const SELECTED_CELL_GRID_DIGESTS: [([u32; 4], u64); 2] = [
-        (RGBA_SHIFTS, 0xfcb7_d746_5185_b813),
-        (BGRA_SHIFTS, 0xb5f9_0e95_9ce1_433e),
+        (RGBA_SHIFTS, 0x90c1_2d8c_a780_f376),
+        (BGRA_SHIFTS, 0xa8a7_df29_0f74_96d1),
     ];
 
     #[test]

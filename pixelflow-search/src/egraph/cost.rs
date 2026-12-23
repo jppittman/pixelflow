@@ -504,6 +504,97 @@ impl CostModel {
             .saturating_add(combines.saturating_mul(self.cost(fold.combine_op())))
     }
 
+    /// Exact max-plus critical-path latency through `arena` rooted at `root`.
+    ///
+    /// Every node's critical path is its own op latency plus the maximum
+    /// critical path of its operands — computed once per distinct DAG node,
+    /// so shared subexpressions are memoized rather than re-walked and the
+    /// longest weighted dependency chain from any leaf to `root` is returned.
+    ///
+    /// - Leaves (`Var`, `Placeholder`, `Const`, `Param`, `Buffer`, `Uniform`): `0`.
+    /// - `Op(op)`: `self.cost(op) + max_{c in children} cp(c)`.
+    /// - `Reduce(header)`: single-iteration critical path (`combine + cp(body) + max_{b in bounds} cp(b)`),
+    ///   where `combine` is `self.cost(fold.combine_op())` when `trips > 1` and `0` otherwise.
+    ///   Not scaled by `trips`, so splitting one loop into two via `HalveFold` does not appear
+    ///   to halve latency on a tie.
+    /// - `Ref(kref)`: critical path of the referenced kernel's term.
+    /// - `Apply(kref)`: critical path of the referenced kernel's term plus the
+    ///   maximum critical path of its coordinate-warp arguments.
+    #[must_use]
+    pub fn critical_path_cost(
+        &self,
+        arena: &pixelflow_ir::ExprArena,
+        root: pixelflow_ir::ExprId,
+    ) -> usize {
+        let mut memo = arena.dag().side_table(None::<usize>);
+        let mut stack = alloc::vec![(arena.at(root), false)];
+
+        while let Some((node, children_done)) = stack.pop() {
+            if memo[node].is_some() {
+                continue;
+            }
+            if !children_done {
+                stack.push((node, true));
+                for child in node.children() {
+                    if memo[child].is_none() {
+                        stack.push((child, false));
+                    }
+                }
+                continue;
+            }
+            let cp = match node.get() {
+                pixelflow_ir::ExprData::Var(_)
+                | pixelflow_ir::ExprData::Placeholder(_)
+                | pixelflow_ir::ExprData::Const(_)
+                | pixelflow_ir::ExprData::Param(_)
+                | pixelflow_ir::ExprData::Buffer(_)
+                | pixelflow_ir::ExprData::Uniform(_) => 0,
+                pixelflow_ir::ExprData::Op(op) => {
+                    let max_child = node
+                        .children()
+                        .map(|c| memo[c].expect("child computed before parent"))
+                        .max()
+                        .unwrap_or(0);
+                    self.cost(*op).saturating_add(max_child)
+                }
+                pixelflow_ir::ExprData::Reduce(header) => {
+                    let mut children = node.children();
+                    let body = children.next().expect("a fold has a body");
+                    let body_cp = memo[body].expect("fold body computed before fold");
+                    let bounds_cp = children
+                        .map(|c| memo[c].expect("fold bound computed before fold"))
+                        .max()
+                        .unwrap_or(0);
+                    let combine = if self.trips(*header) > 1 {
+                        self.cost(header.fold().combine_op())
+                    } else {
+                        0
+                    };
+                    combine.saturating_add(body_cp).saturating_add(bounds_cp)
+                }
+                pixelflow_ir::ExprData::Ref(kref) => {
+                    let mut sub = pixelflow_ir::ExprArena::new();
+                    let sub_root = sub.splice_term(kref.kernel().term());
+                    self.critical_path_cost(&sub, sub_root)
+                }
+                pixelflow_ir::ExprData::Apply(kref) => {
+                    let max_arg = node
+                        .children()
+                        .map(|c| memo[c].expect("warp arg computed before apply"))
+                        .max()
+                        .unwrap_or(0);
+                    let mut sub = pixelflow_ir::ExprArena::new();
+                    let sub_root = sub.splice_term(kref.kernel().term());
+                    self.critical_path_cost(&sub, sub_root)
+                        .saturating_add(max_arg)
+                }
+            };
+            memo[node] = Some(cp);
+        }
+
+        memo[arena.at(root)].expect("root critical path computed")
+    }
+
     /// Get cost by operation name (for backward compatibility).
     ///
     /// # Panics
@@ -979,5 +1070,55 @@ mod cost_model_accessors {
             CostFunction::cost_by_kind(&model, OpKind::Log2, None),
             model.cost(OpKind::Log2)
         );
+    }
+
+    /// `critical_path_cost` computes the exact max-plus DP over a shared DAG:
+    /// shared subexpressions are memoized (not summed across uses), leaves
+    /// cost 0, and a balanced tree has strictly lower critical path than an
+    /// equal-total-cost serial chain.
+    #[test]
+    fn critical_path_cost_matches_exact_max_plus_dp_on_shared_dag() {
+        use pixelflow_ir::{ExprArena, Lit};
+
+        let costs = CostModel::latency_prior();
+        let mut arena = ExprArena::new();
+        let x = arena.push_var(0);
+        let y = arena.push_var(1);
+        let z = arena.push_var(2);
+        let w = arena.push_var(3);
+        let c = arena.push_lit(Lit::Real(2.0));
+
+        assert_eq!(costs.critical_path_cost(&arena, x), 0);
+        assert_eq!(costs.critical_path_cost(&arena, c), 0);
+
+        // Shared DAG:
+        //   s     = sin(x)            -> cp = 70
+        //   left  = s + y             -> cp = 4 + max(70, 0) = 74
+        //   right = (s * x) + (y * z) -> cp = 4 + max(5 + 70, 5 + 0) = 79
+        //   root  = left * right      -> cp = 5 + max(74, 79) = 84
+        let s = arena.push_unary(OpKind::Sin, x);
+        let left = arena.push_binary(OpKind::Add, s, y);
+        let s_mul_x = arena.push_binary(OpKind::Mul, s, x);
+        let y_mul_z = arena.push_binary(OpKind::Mul, y, z);
+        let right = arena.push_binary(OpKind::Add, s_mul_x, y_mul_z);
+        let root = arena.push_binary(OpKind::Mul, left, right);
+
+        let expected = costs.cost(OpKind::Mul)
+            + (costs.cost(OpKind::Add) + costs.cost(OpKind::Sin))
+                .max(costs.cost(OpKind::Add) + costs.cost(OpKind::Mul) + costs.cost(OpKind::Sin));
+        assert_eq!(costs.critical_path_cost(&arena, root), expected);
+        assert_eq!(expected, 84);
+
+        // Equal-total-cost associative chains:
+        //   serial:   (((x + y) + z) + w) -> total = 12, cp = 12
+        //   balanced: ((x + y) + (z + w)) -> total = 12, cp = 8
+        let xy = arena.push_binary(OpKind::Add, x, y);
+        let zw = arena.push_binary(OpKind::Add, z, w);
+        let xyz = arena.push_binary(OpKind::Add, xy, z);
+        let serial = arena.push_binary(OpKind::Add, xyz, w);
+        let balanced = arena.push_binary(OpKind::Add, xy, zw);
+
+        assert_eq!(costs.critical_path_cost(&arena, serial), 12);
+        assert_eq!(costs.critical_path_cost(&arena, balanced), 8);
     }
 }
