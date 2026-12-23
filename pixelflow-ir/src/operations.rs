@@ -6,9 +6,13 @@ use crate::{
     Variance, arena::UniformIdentity, fold::BoundEnd, kind::OpMap, variance,
 };
 use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
+use core::borrow::Borrow;
 
 /// Dependency rows in export order.
 pub const ROWS: [Variance; 4] = [Variance::CONST, Variance::X, Variance::Y, Variance::COORDS];
+
+/// One total per dependency in [ROWS] order, after contracting operation columns.
+pub type RowTotals = [u128; ROWS.len()];
 
 fn row(axes: Variance) -> usize {
     match axes {
@@ -42,6 +46,20 @@ impl OperationMatrix {
         let cell = &mut self.rows[i][op];
         *cell = cell.checked_add(n).ok_or(MatrixError::Overflow)?;
         Ok(())
+    }
+
+    /// Multiply this matrix by a nonnegative operation weight vector.
+    ///
+    /// # Errors
+    /// A weighted row must fit in u128.
+    pub fn contract(&self, weights: &OpMap<usize>) -> Result<RowTotals, MatrixError> {
+        let mut rows = RowTotals::default();
+        for (row, counts) in rows.iter_mut().zip(&self.rows) {
+            for (op, &count) in counts.iter() {
+                add_product(row, count, weights[op] as u128)?;
+            }
+        }
+        Ok(rows)
     }
 
     /// Move counts through an argument map without opening the expression.
@@ -194,8 +212,19 @@ impl OperationSummary {
         schedule: FoldSchedule,
         trips: impl FnMut(usize, FoldHeader) -> Result<u64, MatrixError>,
     ) -> Result<OperationMatrix, MatrixError> {
-        let mut result = self.fixed();
-        resolve(&self.reductions, trips, |_, axes, counts| {
+        self.aggregate(schedule, self.fixed(), trips, |i, steps, combines| {
+            Ok(self.reductions[i].local(FoldSchedule::Projected, steps, combines))
+        })
+    }
+
+    fn aggregate<T: Totals>(
+        &self,
+        schedule: FoldSchedule,
+        mut result: T,
+        trips: impl FnMut(usize, FoldHeader) -> Result<u64, MatrixError>,
+        local: impl FnMut(usize, u64, u64) -> Result<T, MatrixError>,
+    ) -> Result<T, MatrixError> {
+        resolve(&self.reductions, trips, local, |_, axes, counts| {
             if !axes.depends_on_binder() {
                 result.accumulate(counts?, 1, |own| schedule.row(axes, own))?;
             }
@@ -283,7 +312,7 @@ pub enum MatrixError {
     Unbound(UniformIdentity),
     /// The value violates the parameter domain or the fold counter domain.
     InvalidCount(UniformIdentity),
-    /// An operation multiplicity exceeds u128.
+    /// An operation multiplicity or weighted total exceeds u128.
     Overflow,
 }
 
@@ -314,8 +343,35 @@ impl SymbolicMatrix<'_> {
     /// dynamic range is empty, as it is in the expression.
     pub fn bind(
         &self,
-        mut value: impl FnMut(UniformIdentity) -> Option<f32>,
+        value: impl FnMut(UniformIdentity) -> Option<f32>,
     ) -> Result<OperationMatrix, MatrixError> {
+        self.summary.try_matrix(self.schedule, self.trips(value)?)
+    }
+
+    /// Apply the same column weights to every coefficient once. Trip counts
+    /// remain symbolic. Neither the weights nor dense matrices are retained.
+    ///
+    /// # Errors
+    /// A weighted coefficient must fit in u128.
+    pub fn contract(&self, weights: &OpMap<usize>) -> Result<SymbolicRows<'_>, MatrixError> {
+        let mut terms = Vec::with_capacity(self.summary.reductions.len());
+        for r in &self.summary.reductions {
+            terms.push((
+                r.local(FoldSchedule::Projected, 1, 0).contract(weights)?,
+                r.local(FoldSchedule::Projected, 0, 1).contract(weights)?,
+            ));
+        }
+        Ok(SymbolicRows {
+            matrix: self,
+            fixed: self.summary.fixed().contract(weights)?,
+            terms: terms.into_boxed_slice(),
+        })
+    }
+
+    fn trips(
+        &self,
+        mut value: impl FnMut(UniformIdentity) -> Option<f32>,
+    ) -> Result<impl Fn(usize, FoldHeader) -> Result<u64, MatrixError> + '_, MatrixError> {
         let mut values = Vec::with_capacity(self.parameters.len());
         for &id in &self.parameters {
             let supplied = value(id).ok_or(MatrixError::Unbound(id))?;
@@ -324,7 +380,7 @@ impl SymbolicMatrix<'_> {
                     .map_err(|_| MatrixError::InvalidCount(id))?,
             );
         }
-        self.summary.try_matrix(self.schedule, |i, header| {
+        Ok(move |i: usize, header: FoldHeader| {
             let (lo, hi) = self.bounds[i];
             let (lo, hi) = Bound::discover(lo, hi, |i| Some(Lit::Real(values[i])))
                 .expect("a real uniform has the sort of a fold bound");
@@ -338,7 +394,78 @@ impl SymbolicMatrix<'_> {
     }
 }
 
-impl OperationMatrix {
+/// The four symbolic rows of `M w` for a fixed operation weight vector.
+/// Rebinding evaluates the factored fold DAG using only scalar coefficients.
+pub struct SymbolicRows<'a> {
+    matrix: &'a SymbolicMatrix<'a>,
+    fixed: RowTotals,
+    terms: Box<[(RowTotals, RowTotals)]>,
+}
+
+impl SymbolicRows<'_> {
+    /// Read each distinct uniform endpoint once and evaluate the weighted
+    /// rows. A caller can apply any number of frequency vectors afterwards.
+    ///
+    /// # Errors
+    /// Reports missing or invalid counts and overflow in weighted work.
+    pub fn bind(
+        &self,
+        value: impl FnMut(UniformIdentity) -> Option<f32>,
+    ) -> Result<RowTotals, MatrixError> {
+        self.matrix.summary.aggregate(
+            self.matrix.schedule,
+            self.fixed,
+            self.matrix.trips(value)?,
+            |i, steps, combines| {
+                let (step, combine) = &self.terms[i];
+                let mut result = RowTotals::default();
+                result.accumulate(step, u128::from(steps), core::convert::identity)?;
+                result.accumulate(combine, u128::from(combines), core::convert::identity)?;
+                Ok(result)
+            },
+        )
+    }
+}
+
+fn add_product(total: &mut u128, a: u128, b: u128) -> Result<(), MatrixError> {
+    let product = a.checked_mul(b).ok_or(MatrixError::Overflow)?;
+    *total = total.checked_add(product).ok_or(MatrixError::Overflow)?;
+    Ok(())
+}
+
+// Projection and trip multiplication commute with column contraction.
+// Only the representation of a partial sum differs between the two.
+trait Totals: Default {
+    // Nested matrices are large. Four scalar rows fit directly in the table.
+    type Stored: From<Self> + Borrow<Self>;
+
+    fn accumulate(
+        &mut self,
+        other: &Self,
+        times: u128,
+        target: impl Fn(usize) -> usize,
+    ) -> Result<(), MatrixError>;
+}
+
+impl Totals for RowTotals {
+    type Stored = Self;
+
+    fn accumulate(
+        &mut self,
+        other: &Self,
+        times: u128,
+        target: impl Fn(usize) -> usize,
+    ) -> Result<(), MatrixError> {
+        for (i, &units) in other.iter().enumerate() {
+            add_product(&mut self[target(i)], units, times)?;
+        }
+        Ok(())
+    }
+}
+
+impl Totals for OperationMatrix {
+    type Stored = Box<Self>;
+
     fn accumulate(
         &mut self,
         other: &Self,
@@ -348,11 +475,7 @@ impl OperationMatrix {
         for (i, ops) in other.rows.iter().enumerate() {
             for (op, &count) in ops.iter() {
                 if count != 0 {
-                    self.add(
-                        target(i),
-                        op,
-                        times.checked_mul(count).ok_or(MatrixError::Overflow)?,
-                    )?;
+                    add_product(&mut self.rows[target(i)][op], count, times)?;
                 }
             }
         }
@@ -429,22 +552,23 @@ impl Reduction {
         result
     }
 
-    fn evaluate(
+    fn evaluate<T: Totals>(
         &self,
         n: u64,
-        nested: &[Option<Result<Box<OperationMatrix>, MatrixError>>],
-    ) -> Result<OperationMatrix, MatrixError> {
+        nested: &[Option<Result<T::Stored, MatrixError>>],
+        local: impl FnOnce(u64, u64) -> Result<T, MatrixError>,
+    ) -> Result<T, MatrixError> {
         if n == 0 {
-            return Ok(OperationMatrix::default());
+            return Ok(T::default());
         }
-        let mut m = self.local(FoldSchedule::Projected, n, n - 1);
+        let mut m = local(n, n - 1)?;
         for &child in &self.children {
             let counts = nested[child]
                 .as_ref()
                 .expect("inner fold needs its remaining binder")
-                .as_deref()
+                .as_ref()
                 .map_err(|&error| error)?;
-            m.accumulate(counts, u128::from(n), core::convert::identity)?;
+            m.accumulate(counts.borrow(), u128::from(n), core::convert::identity)?;
         }
         Ok(m)
     }
@@ -453,22 +577,21 @@ impl Reduction {
 // Both the per-site planner and the retained summary use this contraction.
 // A child free in an outer binder contributes once per outer trip. A closed
 // child already has an independent charge, even when several folds read it.
-fn resolve(
+fn resolve<T: Totals>(
     reductions: &[Reduction],
     mut trips: impl FnMut(usize, FoldHeader) -> Result<u64, MatrixError>,
-    mut visit: impl FnMut(
-        usize,
-        Variance,
-        Result<&OperationMatrix, MatrixError>,
-    ) -> Result<(), MatrixError>,
+    mut local: impl FnMut(usize, u64, u64) -> Result<T, MatrixError>,
+    mut visit: impl FnMut(usize, Variance, Result<&T, MatrixError>) -> Result<(), MatrixError>,
 ) -> Result<(), MatrixError> {
     let mut nested = Vec::with_capacity(reductions.len());
     for (i, r) in reductions.iter().enumerate() {
         // Propagate overflow only when a reader demands this fold. An empty
         // enclosing fold contributes zero even if its body would overflow.
-        let m = r.evaluate(trips(i, r.header)?, &nested);
+        let m = r.evaluate(trips(i, r.header)?, &nested, |steps, combines| {
+            local(i, steps, combines)
+        });
         visit(i, r.axes, m.as_ref().map_err(|&error| error))?;
-        nested.push(r.axes.depends_on_binder().then(|| m.map(Box::new)));
+        nested.push(r.axes.depends_on_binder().then(|| m.map(T::Stored::from)));
     }
     Ok(())
 }
@@ -490,6 +613,7 @@ pub fn visit_fold_work<'a>(
     resolve(
         &reductions,
         |_, h| Ok(trips(h)),
+        |i, steps, combines| Ok(reductions[i].local(FoldSchedule::Projected, steps, combines)),
         |i, _, matrix| {
             visit(nodes[i], matrix?);
             Ok(())

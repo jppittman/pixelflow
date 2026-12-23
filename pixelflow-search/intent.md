@@ -27,6 +27,8 @@
   supplies the actual SIMD width and binding constraints before scheduling.
 
 - [Work](src/runtime/tiles/work.rs) and [retained summaries](../pixelflow-ir/src/operations.rs) share fold accounting.
+  [Target specialization](tests/symbolic_prices.rs) contracts the operation columns once.
+  `Frequencies::contract` prices the four bound rows at each candidate extent.
   The [coefficient table](src/egraph/decision/coefficients.rs) exports weights and accepts checked updates.
   The [decision matrix](src/runtime/tiles/cache_cost.rs) exposes the inputs behind call and storage choices.
   [Frontier](src/runtime/tiles/frontier.rs) accounts for last readers when choosing intermediate results.
