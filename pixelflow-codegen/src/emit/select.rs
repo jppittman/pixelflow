@@ -13,11 +13,11 @@ use crate::{
 use alloc::vec::Vec;
 use pixelflow_ir::kind::OpSet;
 
-pub(super) struct Native<B: IsaBackend> {
+pub(super) struct Native<'m, B: IsaBackend> {
     b: Builder<B>,
     entry: Entry,
     loops: Vec<(usize, Trips)>,
-    cost_vector: &'static pixelflow_ir::PlatformCostVector,
+    cost_vector: &'m pixelflow_ir::PlatformCostVector,
 }
 
 pub(super) struct Loop {
@@ -36,8 +36,8 @@ impl Loop {
     }
 }
 
-impl<B: IsaBackend> Native<B> {
-    pub(super) fn new(cost_vector: &'static pixelflow_ir::PlatformCostVector) -> Self {
+impl<'m, B: IsaBackend> Native<'m, B> {
+    pub(super) fn new(cost_vector: &'m pixelflow_ir::PlatformCostVector) -> Self {
         let (mut b, entry) = Builder::new();
         B::enter(&mut b);
         Self {
@@ -88,7 +88,7 @@ impl<B: IsaBackend> Native<B> {
     }
 }
 
-impl<B: IsaBackend> Selection for Native<B> {
+impl<B: IsaBackend> Selection for Native<'_, B> {
     type Output = Function<B>;
     type Index = Value<Integer>;
     type Pointer = Value<Pointer>;
@@ -97,7 +97,7 @@ impl<B: IsaBackend> Selection for Native<B> {
     type Loop = Loop;
     const COLUMN_BATCHES: u32 = B::COLUMN_BATCHES;
     const NATIVE: OpSet = B::NATIVE;
-    fn cost_vector(&self) -> &'static pixelflow_ir::PlatformCostVector {
+    fn cost_vector(&self) -> &pixelflow_ir::PlatformCostVector {
         self.cost_vector
     }
     fn finish(mut self, scheduled: Vec<u64>, batches: u32) -> Self::Output {

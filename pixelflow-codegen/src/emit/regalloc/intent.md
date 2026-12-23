@@ -8,7 +8,9 @@
 - [Resources](resource.rs) include backend-branded registers, leases, frame slots and frame size.
   `Pool::mint` creates register tokens. `Leases::new` lends them. An encoder only borrows from a lease.
 - [Linear scan](local.rs) binds instructions, joins branch paths, places spills and reloads, and manages
-  rematerialization and loop carries. [Policy](policy.rs) ranks evictions and selects carries.
+  rematerialization and loop carries. [Policy](policy.rs) selects carries.
+  It asks `Prices` what a carry, an eviction and a body's reserve are worth. The model's `allocation` rows
+  [answer from outside `emit/`](../../prices.rs), so the allocator names no optimizer.
 - A spill store goes after the definition. A store placed at eviction might execute in only one arm.
   For a distant slot, `Life::free_general` and `Scan::free_general_at_entry` record which address register
   was actually free at that point. `Pool::past` lends it for the inserted store.
@@ -33,6 +35,7 @@
 - [Register pressure](../../../tests/register_pressure.rs), [deep frames](../../../tests/deep_frame.rs),
   [residency](../../../tests/residency.rs), [loop values](../../../tests/loops.rs) and
   [stack probes](../../../tests/stack_probe.rs) observe execution, including branches and repeated reads.
+- [Allocation rows](../../allocation_tests.rs) reach the scan from a trial model. A reprice moves registers and no value.
 - The [emit boundary](../../../../scripts/check-emit-boundary.sh) keeps allocation out of the schedule.
 
 ## Behind

@@ -17,6 +17,7 @@
   [Coefficient names](decision/coefficients.rs) join observations to the model for tuning.
   [Guard discovery](../runtime/alternatives.rs) checks later masks before pricing a combined guard.
   [Ordered products](quotient/pricing.rs) expose replayable quotes under backend prices.
+  [Allocation rows](decision/allocation.rs) carry a target's register prices. The measuring is codegen's.
   Runtime adds [fold rules](fold_rules.rs) to the [base rules](../math/intent.md).
   [Column search](traversal.rs) can additionally derive paired reductions.
 - [Occurrence matching](occurrences.rs) supports [order cells](quotient.rs), [singleton inverse images](fold_rules/fiber.rs)

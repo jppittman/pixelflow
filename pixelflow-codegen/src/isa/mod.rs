@@ -225,13 +225,14 @@ impl Target {
     }
 
     /// Search model for this target, pairing [`Self::cost_model`] with its
-    /// derived cache/call matrix.
+    /// derived cache/call matrix and its register allocator's rows.
     #[must_use]
     pub(crate) fn search_model(self) -> &'static pixelflow_search::egraph::decision::SearchModel {
         static MODELS: [OnceLock<pixelflow_search::egraph::decision::SearchModel>;
             Target::SLOT_COUNT] = [const { OnceLock::new() }; Target::SLOT_COUNT];
-        MODELS[self.slot_index()].get_or_init(|| {
-            pixelflow_search::egraph::decision::SearchModel::from_cost_model(
+        MODELS[self.slot_index()].get_or_init(|| pixelflow_search::egraph::decision::SearchModel {
+            allocation: crate::prices::allocation(self.isa()),
+            ..pixelflow_search::egraph::decision::SearchModel::from_cost_model(
                 self.cost_model().clone(),
             )
         })
