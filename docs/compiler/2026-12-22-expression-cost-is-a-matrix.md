@@ -2,6 +2,11 @@
 
 **2026-12-22 · Design and implementation status**
 
+**Amended 2026-12-23.** [Schedule parameters](../language/2026-12-23-schedule-parameters.md)
+supply the symbolic bounds at setup or resize. Existing uniform-bound
+examples describe the earlier representation. Rebinding those counts in
+a test models separate plans. Frame uniforms cannot select a new plan.
+
 The proposal below starts from the scalar extractor. See [what runs
 today](#what-runs-today) for the boundaries of the implementation.
 
@@ -141,7 +146,7 @@ lowering. Keep non-additive interactions out of the additive extractor.
 
 For each legal schedule s of K, keep its predicted cost as a scalar
 function of the inputs available before execution. Let d be the lattice
-extents, θ the relevant uniform values and w the target weights.
+extents, θ the other schedule arguments and w the target weights.
 
 ```text
 C[K,s](d, θ, w) = v[s](d, θ)ᵀ M[K,s] w
@@ -152,20 +157,19 @@ Here M includes the work introduced by the schedule. Bounds and extents
 can stay symbolic in v. Once a target and a pair of schedules are fixed,
 cancel shared terms and compile the remaining predicate. Apply the same
 variance rule to the decision as to the work. A decision fixed by the
-target and extent can be made at compilation. A decision that also reads
-a changing uniform belongs at binding time. Invoke only the selected
-entry. An eager blend of both outputs would pay for both schedules.
+target and a statically fixed extent can be made at compilation. A decision
+that reads a schedule parameter belongs at setup or resize. Execute only
+the selected entry. An eager blend of both outputs would pay for both schedules.
 
 ### A loop count can change the winner
 
-[Value bounds](../language/2026-10-20-a-bound-is-a-value.md) already let a
-uniform N bound a fold. The [cost model](../../pixelflow-search/src/egraph/cost.rs)
-uses a default estimate of 32 trips when the range is unknown. A uniform
-is invariant during a traversal, yet its value can change the number of
-visits to every operation inside the fold.
+The [existing value-bound API](../language/2026-10-20-a-bound-is-a-value.md)
+uses a uniform to carry N. The [cost model](../../pixelflow-search/src/egraph/cost.rs)
+uses a default estimate of 32 trips when the range is unknown. The new
+schedule argument supplies N before a plan is selected.
 
 Consider a dense, row-major traversal with positive W and H and a valid
-uniform count N. Suppose the output combines Y with a sum over
+schedule count N. Suppose the output combines Y with a sum over
 `i ∈ [0,N)` of `f(X,i)`. The sum depends on X alone once i is bound.
 A direct traversal repeats the sum on every row. An alternative fills
 one X strip and reuses it. Let p be the predicted cost of one fold step,

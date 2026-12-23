@@ -1,5 +1,11 @@
 # A bound is a value
 
+**Amended 2026-12-23.** [Schedule parameters](2026-12-23-schedule-parameters.md)
+replace the per-call uniform permission and recompile-on-resize rule.
+The bound remains a value. The producer of a dynamic user bound is now
+a schedule parameter, frozen for the plan. The text below records the
+earlier design and its implementation.
+
 **Status:** `Plan of record` (JP, 2026-10-20: "yes, write it. Then execute.").
 **Created:** 2026-10-20.
 **Verified against:** `6754e4031d4c58484fec04d22328517435745284`.
