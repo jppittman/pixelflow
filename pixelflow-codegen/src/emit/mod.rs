@@ -998,6 +998,8 @@ mod tests {
     use pixelflow_ir::arena::{ExprArena, ExprId};
     use pixelflow_ir::lit::Lit;
 
+    mod guard_join;
+
     /// `a` compiled for backend `B` on whatever host runs the test: the
     /// schedule at `B`'s own lane count, then the stages `compile` runs after it.
     fn compile_for<B: IsaBackend>(

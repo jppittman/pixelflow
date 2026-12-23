@@ -244,7 +244,9 @@ fn machine_with_product(
         None => crate::program::Batches::Independent(model),
     };
     let front = |lanes, native| {
-        schedule_for_batches(shape, lanes, native, batches).then(AttachProduct(product))
+        schedule_for_batches(shape, lanes, native, batches)
+            .then(AttachProduct(product))
+            .then(crate::program::JoinGuards(model))
     };
     let machine = emit::machine(target, front, term)?;
     Ok((machine, term.env().buffers.len()))

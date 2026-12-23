@@ -16,6 +16,8 @@
   The [scoring function](../decision.rs) pairs each named input with its weight.
   [Coefficient names](decision/coefficients.rs) join observations to the model for tuning.
   [Guard discovery](../runtime/alternatives.rs) checks later masks before pricing a combined guard.
+  Native [guard scheduling](../../../pixelflow-codegen/src/program/join.rs) separately prices
+  placing blocks already on the same edge. It cannot discover new equations.
   [Ordered products](quotient/pricing.rs) expose replayable quotes under backend prices.
   Runtime adds [fold rules](fold_rules.rs) to the [base rules](../math/intent.md).
   [Column search](traversal.rs) can additionally derive paired reductions.

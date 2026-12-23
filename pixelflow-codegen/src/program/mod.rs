@@ -6,13 +6,16 @@
 //! scope's arms are ([`Flow`]). None of it names a register or a byte: it is what lowering
 //! produces and what allocation and emission consume, which is why it lives
 //! under neither. The stages that build it are [`Nest`], [`Own`] and [`Layout`].
+//! [`JoinGuards`] compares legal placements within a scope before selection.
 
 mod demand;
+mod join;
 mod lattice;
 mod layout;
 mod lower;
 mod ownership;
 mod scopes;
+pub(crate) use join::JoinGuards;
 pub(crate) use lattice::{Batches, Collapse, Domain, Factored};
 pub(crate) use layout::Layout;
 pub(crate) use lower::arena_to_schedule;
@@ -530,7 +533,7 @@ pub(crate) enum IfArm {
 
 /// How a scope runs. Each `If` flushes pending work under its guard path
 /// before the blend. Later selects can reuse values from that path.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct Flow {
     /// What the scope runs, outermost.
     pub(super) items: Vec<Item>,

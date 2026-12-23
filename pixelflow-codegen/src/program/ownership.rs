@@ -62,14 +62,19 @@ impl Pass for Own {
         Ok(scoped.analyze(|nest, scope| {
             nest.assert_closed(scope);
             let (schedule, _, ()) = nest.at(scope);
-            let opened = nest
-                .folds
-                .iter()
-                .filter(|fold| fold.parent == scope)
-                .map(|fold| (fold.reduce, fold.reads().collect()))
-                .collect();
-            Ownership::of(schedule, &opened)
+            Ownership::of(schedule, &nest.opened(scope))
         }))
+    }
+}
+
+impl<A> ScopedSchedule<A> {
+    /// The same reads constrain ownership and subsequent scheduling.
+    pub(super) fn opened(&self, scope: super::Scope) -> FoldReads {
+        self.folds
+            .iter()
+            .filter(|fold| fold.parent == scope)
+            .map(|fold| (fold.reduce, fold.reads().collect()))
+            .collect()
     }
 }
 

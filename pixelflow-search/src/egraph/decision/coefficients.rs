@@ -135,6 +135,8 @@ rows! {
     Site::Call("hold") => calls.hold,
     Site::Call("restore") => calls.restore,
     Site::Call("linked") => calls.linked,
+    Site::JoinGuards => guards.together,
+    Site::SeparateGuards => guards.separate,
     Site::SearchColumns => columns.search,
     Site::OrdinaryRows => columns.ordinary,
     Site::SweepRows(..) => sweep.rows,
