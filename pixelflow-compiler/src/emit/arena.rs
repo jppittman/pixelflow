@@ -162,14 +162,15 @@ fn node(
         }
         // By bit pattern, not as a decimal literal: `quote`'s `f32`
         // impl goes through `Literal::f32_suffixed`, which asserts
-        // `is_finite()` — and non-finite constants are ordinary here. A
-        // true comparison mask is all-ones (`OpKind::mask`), which is
-        // `BitAnd`'s monoid identity and therefore `all_over`'s seed, and
-        // the folder produces those. Bits also roundtrip exactly, with
+        // `is_finite()` — and non-finite constants are ordinary here: a
+        // `max_over`'s seed is `-inf`. Bits also roundtrip exactly, with
         // no decimal-formatting question to get wrong.
         (ExprData::Const(Lit::Real(v)), _) => {
             let bits = v.to_bits();
             emitted! { __arena.push_const(f32::from_bits(#bits)) }
+        }
+        (ExprData::Const(Lit::Int(value)), _) => {
+            emitted! { __arena.push_lit(::pixelflow_core::__macro::ir::Lit::Int(#value)) }
         }
         (ExprData::Const(Lit::Mask(value)), _) => {
             emitted! { __arena.push_lit(::pixelflow_core::__macro::ir::Lit::Mask(#value)) }

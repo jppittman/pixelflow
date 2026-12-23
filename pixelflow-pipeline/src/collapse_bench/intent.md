@@ -13,8 +13,9 @@ and traffic that produced its time.
   kernels and visits a fixed shuffle. It compiles before the timed loop,
   warms the code and records median, minimum, IQR and drift-corrected
   median from 15 samples, with calls per sample.
-- [Row](row.rs) keeps measurement, emitted features, tier, shape and
-  build metadata together. [Predictors](predict.rs) score closed-form
+- [Row](row.rs) keeps measurement, emitted features, target, shape and
+  build metadata together. In schema `collapse-cost-v3` its `tier` names
+  the whole target, as `avx512+gfni`. [Predictors](predict.rs) score closed-form
   hypotheses by rank correlation and sign agreement on paired changes.
 
 ## Never
@@ -35,7 +36,8 @@ uses the same fixture format. Session timing shares [drift normalization](../jit
 - [Corpus round trip](corpus.rs) protects fixture fidelity. [Session tests](mod.rs)
   check visit permutation and compilation of a synthetic kernel.
 - [EmitTraffic](../../../pixelflow-codegen/src/emit/traffic.rs) distinguishes
-  known and estimated trips. `predict::points` rejects a schema mismatch.
+  known and estimated trips. `predict::points` rejects a schema mismatch,
+  and [a test](predict.rs) holds it to refusing a `v2` row.
 
 ## Behind
 - December 2026. Despite its name, `compile_as_baked` bypasses the

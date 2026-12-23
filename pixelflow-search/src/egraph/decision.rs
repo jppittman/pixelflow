@@ -85,6 +85,10 @@ pub enum Site {
     TreeMember(EClassId, usize),
     /// Rank of a member within a DAG DP class.
     SharedMember(EClassId, usize),
+    /// Secondary score for a tree candidate at equal primary rank.
+    TreeMemberTie(EClassId, usize),
+    /// Secondary score for a sharing-aware candidate at equal primary rank.
+    SharedMemberTie(EClassId, usize),
     /// A member's work excluding its operands, by op and dependency.
     Own(Option<OpKind>, Variance),
     /// A fold with at least one value bound. Exact ranges need no estimate.
@@ -490,8 +494,9 @@ pub mod node {
     }
 }
 
-/// Rank one ready candidate. This row chooses a witness. Its score never
-/// becomes the child's physical cost in its parent.
+/// The primary and secondary rows see the same physical measurements.
+/// Only their ordered scores choose a witness. Its parents inherit the
+/// physical work and critical path independently of either score.
 pub mod member {
     crate::decision::features! {
         /// Total estimated work under this pass's sharing semantics.
@@ -502,7 +507,12 @@ pub mod member {
         dependencies,
         /// Evaluation count at this candidate's variance.
         evaluations,
+        /// Longest dependency chain in unweighted op-cost units.
+        critical_path,
     }
+
+    /// Compare primary score first, then secondary, both minimized.
+    pub type Key = [u128; 2];
 }
 
 impl node::Weights {
@@ -519,9 +529,13 @@ impl node::Weights {
 }
 
 impl member::Weights {
-    /// Ranking by total work alone needs no auxiliary observations.
-    pub(super) const BY_WORK: Self = Self {
+    /// The stock rows project total work and latency out of the measurements.
+    const BY_WORK: Self = Self {
         work: 1,
+        ..Self::ZERO
+    };
+    const BY_PATH: Self = Self {
+        critical_path: 1,
         ..Self::ZERO
     };
 }
@@ -651,6 +665,8 @@ pub struct Extraction {
     pub node: node::Weights,
     /// Rank alternatives within a class, including late SCC improvements.
     pub member: member::Weights,
+    /// Secondary member score, compared only at equal primary scores.
+    pub member_tie: member::Weights,
     /// Trip-count estimate for dynamic bounds only.
     pub trips: trips::Weights,
     /// Demand model for an unknown guard.
@@ -674,6 +690,47 @@ pub struct Extraction {
     pub(crate) trace: Trace,
 }
 
+/// A projection and a general matrix share the same lexicographic key.
+#[derive(Copy, Clone)]
+pub(super) enum MemberOrder<'a> {
+    WorkThenPath,
+    Rows(&'a Extraction),
+}
+
+impl MemberOrder<'_> {
+    #[inline]
+    pub(super) fn key(self, [first, second]: [Site; 2], inputs: member::Inputs) -> member::Key {
+        let Self::Rows(policy) = self else {
+            return [inputs.work, inputs.critical_path];
+        };
+        let price = |site, row: member::Weights| {
+            policy
+                .trace
+                .price(site, member::COLUMNS, inputs.row(), row.row())
+        };
+        [
+            price(first, policy.member),
+            price(second, policy.member_tie),
+        ]
+    }
+
+    /// An undiscounted parent pays at least its child's work and path.
+    /// All other inputs are nonnegative. Cost both lower bounds with the
+    /// same rows, without reporting the bound as a real candidate.
+    #[inline]
+    pub(super) fn floor(self, work: usize, critical_path: usize) -> member::Key {
+        let Self::Rows(policy) = self else {
+            return [work as u128, critical_path as u128];
+        };
+        let inputs = member::Inputs {
+            work: work as u128,
+            critical_path: critical_path as u128,
+            ..member::Inputs::default()
+        };
+        [policy.member.dot(inputs), policy.member_tie.dot(inputs)]
+    }
+}
+
 impl Default for Extraction {
     fn default() -> Self {
         Self::DEFAULT
@@ -686,6 +743,7 @@ impl Extraction {
     pub const DEFAULT: Self = Self {
         node: node::Weights::IDENTITY,
         member: member::Weights::BY_WORK,
+        member_tie: member::Weights::BY_PATH,
         trips: trips::Weights {
             prior: 1,
             ..trips::Weights::ZERO
@@ -760,10 +818,16 @@ impl Extraction {
         usize::try_from(score).unwrap_or(usize::MAX)
     }
 
-    #[inline]
-    pub(crate) fn rank(&self, site: Site, inputs: member::Inputs) -> u128 {
-        self.trace
-            .price(site, member::COLUMNS, inputs.row(), self.member.row())
+    /// Resolve the projection once per pass. Observers always request
+    /// all five measurements and both row scores, including zero weights.
+    pub(super) fn member_order(&self) -> MemberOrder<'_> {
+        if self.member == member::Weights::BY_WORK
+            && self.member_tie == member::Weights::BY_PATH
+            && !self.trace.enabled()
+        {
+            return MemberOrder::WorkThenPath;
+        }
+        MemberOrder::Rows(self)
     }
 
     pub(crate) fn trips(&self, header: pixelflow_ir::FoldHeader, prior: u64) -> u64 {

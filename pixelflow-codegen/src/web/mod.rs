@@ -385,6 +385,284 @@ mod tests {
         run_simd(&bytes, script);
     }
 
+    /// `op` on the words of two tables of sixteen, column by column: a shift's
+    /// second operand is the literal count instead.
+    fn on_two_tables(op: pixelflow_ir::OpKind) -> (ExprArena, ExprId) {
+        use pixelflow_ir::{
+            OpKind,
+            arena::{BufferDecl, BufferIdentity},
+        };
+        const COUNT: f32 = 5.;
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let y = a.push_const(0.);
+        let [left, right] = [(); 2].map(|_| {
+            let table = a.declare_buffer(BufferDecl {
+                id: BufferIdentity::mint(),
+                width: 16,
+                height: 1,
+            });
+            let word = a.push_gather(table, x, y);
+            a.push_unary(OpKind::Bits, word)
+        });
+        let right = if op == OpKind::Sar {
+            a.push_const(COUNT)
+        } else {
+            right
+        };
+        let root = a.push_binary(op, left, right);
+        (a, root)
+    }
+
+    /// Each word op is its one SIMD128 instruction, `0xFD` and the opcode the
+    /// WebAssembly SIMD specification numbers it, in LEB128.
+    #[test]
+    fn a_word_op_is_its_simd128_instruction() {
+        use pixelflow_ir::OpKind;
+        for (op, encoding) in [
+            (OpKind::BitXor, &[0xFD, 0x51][..]),
+            (OpKind::ISub, &[0xFD, 0xB1, 0x01]),
+            (OpKind::IMul, &[0xFD, 0xB5, 0x01]),
+            (OpKind::IMin, &[0xFD, 0xB6, 0x01]),
+            (OpKind::IMax, &[0xFD, 0xB8, 0x01]),
+            (OpKind::UMin, &[0xFD, 0xB7, 0x01]),
+            (OpKind::Sar, &[0xFD, 0xAC, 0x01]),
+        ] {
+            let (a, root) = on_two_tables(op);
+            let module = executable(&a, root, LatticeShape::new([16, 1])).unwrap();
+            assert!(
+                module.windows(encoding.len()).any(|code| code == encoding),
+                "{op:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Node.js with Wasm SIMD"]
+    fn a_word_op_computes_what_the_integers_say() {
+        use pixelflow_ir::OpKind;
+        for (op, oracle) in [
+            (OpKind::BitXor, "a ^ b"),
+            (OpKind::IAdd, "a + b"),
+            (OpKind::ISub, "a - b"),
+            (OpKind::IMul, "Math.imul(a, b)"),
+            (OpKind::IMin, "Math.min(a, b)"),
+            (OpKind::IMax, "Math.max(a, b)"),
+            (OpKind::UMin, "Math.min(a >>> 0, b >>> 0)"),
+            (
+                OpKind::UAddSat,
+                "Math.min((a >>> 0) + (b >>> 0), 0xffffffff)",
+            ),
+            (OpKind::Sar, "a >> 5"),
+        ] {
+            let (a, root) = on_two_tables(op);
+            let module = executable(&a, root, LatticeShape::new([16, 1])).unwrap();
+            let script = r#"
+                const assert = require("node:assert/strict");
+                const memory = new WebAssembly.Memory({initial:1, maximum:1, shared:true});
+                const code = new WebAssembly.Module(require("node:fs").readFileSync(0));
+                const {collapse} = new WebAssembly.Instance(code,{env:{memory}}).exports;
+                const edges = [0, 1, -1, 1<<31, 0x7fffffff, 0x7fc00001, 0x7f800001, 0x10001];
+                new Uint32Array(memory.buffer,8,2).set([64,128]);
+                const left = new Int32Array(memory.buffer,64,16);
+                const right = new Int32Array(memory.buffer,128,16);
+                const out = new Int32Array(memory.buffer,512,16);
+                for (const turn of edges.keys()) {
+                    for (let i=0; i<16; i++) {
+                        left[i] = edges[i % 8] + (i >> 3);
+                        right[i] = edges[(i + turn) % 8];
+                    }
+                    collapse(0,16,8,0,512);
+                    for (let i=0; i<16; i++) {
+                        const [a, b] = [left[i], right[i]];
+                        assert.equal(out[i], (ORACLE) | 0, `ORACLE: ${a}, ${b}`);
+                    }
+                }
+            "#;
+            run_simd(&module, &script.replace("ORACLE", oracle));
+        }
+    }
+
+    /// Both bit matrix products with a matrix per lane, `(a, b)`, on `a ^ b`,
+    /// against the entries read one at a time.
+    #[test]
+    #[ignore = "requires Node.js with Wasm SIMD"]
+    fn a_bit_matrix_product_computes_what_scalar_code_says() {
+        use pixelflow_ir::OpKind;
+        for (op, join) in [(OpKind::BitMatXor, "^"), (OpKind::BitMatOr, "|")] {
+            let (mut a, x) = on_two_tables(OpKind::BitXor);
+            let [m0, m1] = {
+                let kids = a.at(x).kids();
+                [kids[0], kids[1]].map(|kid| a.id_of(kid))
+            };
+            let root = a.push_ternary(op, m0, m1, x);
+            let module = executable(&a, root, LatticeShape::new([16, 1])).unwrap();
+            let script = r#"
+                const assert = require("node:assert/strict");
+                const memory = new WebAssembly.Memory({initial:1, maximum:1, shared:true});
+                const code = new WebAssembly.Module(require("node:fs").readFileSync(0));
+                const {collapse} = new WebAssembly.Instance(code,{env:{memory}}).exports;
+                new Uint32Array(memory.buffer,8,2).set([64,128]);
+                const left = new Uint32Array(memory.buffer,64,16);
+                const right = new Uint32Array(memory.buffer,128,16);
+                const out = new Uint32Array(memory.buffer,512,16);
+                let seed = 0x2545f491;
+                const next = () => {
+                    seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5;
+                    return seed >>> 0;
+                };
+                for (let turn=0; turn<32; turn++) {
+                    for (let i=0; i<16; i++) { left[i] = next(); right[i] = next(); }
+                    collapse(0,16,8,0,512);
+                    for (let i=0; i<16; i++) {
+                        const m = BigInt(left[i]) | BigInt(right[i]) << 32n;
+                        const x = left[i] ^ right[i];
+                        let want = 0;
+                        for (let bit=0; bit<32; bit++) {
+                            const [k, r] = [bit >> 3, bit & 7];
+                            let y = 0;
+                            for (let c=0; c<8; c++)
+                                y = y JOIN (Number(m >> BigInt(8*c + r) & 1n) & x >> (8*k + c));
+                            want |= y << bit;
+                        }
+                        assert.equal(out[i], want >>> 0, `JOIN: ${left[i]}, ${right[i]}`);
+                    }
+                }
+            "#;
+            run_simd(&module, &script.replace("JOIN", join));
+        }
+    }
+
+    /// A fold's step is no node, so the selector itself writes a saturating
+    /// sum in word arithmetic on SIMD128, which has no such 32-bit add.
+    #[test]
+    #[ignore = "requires Node.js with Wasm SIMD"]
+    fn a_cost_fold_computes_what_scalar_code_says() {
+        use pixelflow_ir::{
+            Cost,
+            arena::{BufferDecl, BufferIdentity},
+        };
+        let table = BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 16,
+            height: 1,
+        };
+        // Column `x` folds the words from column `x` up, clamped to the last.
+        let cost = |i: &Kernel| {
+            let mut a = ExprArena::new();
+            let slot = a.declare_buffer(table);
+            let column = a.splice_term(Kernel::x().add(i).term());
+            let zero = a.push_const(0.);
+            let word = a.push_gather(slot, column, zero);
+            Kernel::from_parts(a, word).bits().cost()
+        };
+        let sum = Cost::sum_over(0..8, cost);
+        let least = Cost::min_over(0..8, cost);
+        for (fold, oracle) in [
+            (sum, "Math.min(a + b, 0xffffffff)"),
+            (least, "Math.min(a, b)"),
+        ] {
+            let mut a = ExprArena::new();
+            let root = a.splice_term(fold.bits().into_kernel().term());
+            let module = executable(&a, root, LatticeShape::new([16, 1])).unwrap();
+            let script = r#"
+                const assert = require("node:assert/strict");
+                const memory = new WebAssembly.Memory({initial:1, maximum:1, shared:true});
+                const code = new WebAssembly.Module(require("node:fs").readFileSync(0));
+                const {collapse} = new WebAssembly.Instance(code,{env:{memory}}).exports;
+                new Uint32Array(memory.buffer,8,1).set([64]);
+                const table = new Uint32Array(memory.buffer,64,16);
+                const out = new Uint32Array(memory.buffer,512,16);
+                table.set([1, 2, 3, 4, 5, 6, 7, 8, 9, 0x7fffffff, 0x7fffffff, 3,
+                           0x80000001, 0x90000000, 0xffffffff, 0xfffffff0]);
+                collapse(0,16,8,0,512);
+                for (let x=0; x<16; x++) {
+                    const words = Array.from({length: 8}, (_, i) => table[Math.min(x + i, 15)]);
+                    assert.equal(out[x], words.reduce((a, b) => ORACLE), `column ${x}`);
+                }
+            "#;
+            run_simd(&module, &script.replace("ORACLE", oracle));
+        }
+    }
+
+    /// A lookup through row `row` of an eight-row table, and the bits set in
+    /// its answer: four words of input, one word out per column.
+    fn looked_up_then_counted(row: &Kernel) -> (ExprArena, ExprId, ExprId) {
+        use pixelflow_ir::arena::{BufferDecl, BufferIdentity};
+        let [table, input] = [(4, 8), (16, 1)].map(|(width, height)| BufferDecl {
+            id: BufferIdentity::mint(),
+            width,
+            height,
+        });
+        let mut a = ExprArena::new();
+        // The table takes the first slot, the input the second.
+        a.declare_buffer(table);
+        let input = a.declare_buffer(input);
+        let (x, zero) = (a.push_var(0), a.push_const(0.));
+        let word = a.push_gather(input, x, zero);
+        let word = Kernel::from_parts(a, word).bits();
+        let found = pixelflow_ir::Bits::lookup(table, row, &word);
+        let mut a = ExprArena::new();
+        a.declare_buffer(table);
+        let counted = a.splice_term(found.popcount().bits().into_kernel().term());
+        let found = a.splice_term(found.into_kernel().term());
+        (a, found, counted)
+    }
+
+    /// A lookup whose row is the same in every lane is `i8x16.swizzle`
+    /// (`0xFD 0x0E`) against a `v128.load`, and a bit count `i8x16.popcnt`
+    /// (`0xFD 0x62`); a row the lanes disagree on is word arithmetic.
+    #[test]
+    fn a_table_op_is_its_simd128_instruction() {
+        let holds = |a: &ExprArena, root, encoding: &[u8]| {
+            let module = executable(a, root, LatticeShape::new([16, 1])).unwrap();
+            module.windows(encoding.len()).any(|code| code == encoding)
+        };
+        let (a, found, counted) = looked_up_then_counted(&Kernel::y());
+        assert!(holds(&a, found, &[0xFD, 0x0E]));
+        assert!(holds(&a, counted, &[0xFD, 0x62]));
+        let (a, found, _) = looked_up_then_counted(&Kernel::x());
+        assert!(!holds(&a, found, &[0xFD, 0x0E]));
+    }
+
+    #[test]
+    #[ignore = "requires Node.js with Wasm SIMD"]
+    fn a_table_op_computes_what_scalar_code_says() {
+        for (row, scalar) in [(Kernel::y(), "2"), (Kernel::x(), "i")] {
+            let (a, found, counted) = looked_up_then_counted(&row);
+            for (root, oracle) in [(found, "found"), (counted, "bits(found)")] {
+                let module = executable(&a, root, LatticeShape::new([16, 1])).unwrap();
+                let script = r#"
+                    const assert = require("node:assert/strict");
+                    const memory = new WebAssembly.Memory({initial:1, maximum:1, shared:true});
+                    const code = new WebAssembly.Module(require("node:fs").readFileSync(0));
+                    const {collapse} = new WebAssembly.Instance(code,{env:{memory}}).exports;
+                    new Float32Array(memory.buffer,0,2).set([0, 2]);
+                    new Uint32Array(memory.buffer,8,2).set([64,192]);
+                    const table = new Uint8Array(memory.buffer,64,128);
+                    const input = new Uint8Array(memory.buffer,192,64);
+                    const out = new Uint32Array(memory.buffer,512,16);
+                    const bits = w => { let n = 0; for (; w; w >>>= 1) n += w & 1; return n; };
+                    for (let i=0; i<128; i++) table[i] = (i * 151 + 43) & 255;
+                    for (let turn=0; turn<4; turn++) {
+                        for (let i=0; i<64; i++) input[i] = 64 * turn + i;
+                        collapse(0,16,8,0,512);
+                        for (let i=0; i<16; i++) {
+                            const row = Math.min(ROW, 7);
+                            let found = 0;
+                            for (let k=0; k<4; k++)
+                                found |= table[16 * row + (input[4 * i + k] & 15)] << (8 * k);
+                            found >>>= 0;
+                            assert.equal(out[i], ORACLE, `row ${row}, column ${i}`);
+                        }
+                    }
+                "#;
+                let script = script.replace("ROW", scalar).replace("ORACLE", oracle);
+                run_simd(&module, &script);
+            }
+        }
+    }
+
     #[test]
     fn canonical_arguments_keep_captured_defaults() {
         let a = Uniform::new(2.);

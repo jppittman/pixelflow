@@ -53,6 +53,12 @@ is not: it could not be given a bound fixed before the lattice is traversed, and
 answer to iteration is the fold, which the e-graph may unroll and extraction may keep as a
 loop. If you propose a primitive, say what it denotes and why it cannot be a fold.
 
+### The algebra is named by the type
+
+The same bits carry GF(2), the Boolean semiring, GF(2⁸), integers mod 2ⁿ (a ring, not a
+field) and saturating unsigned integers (a semiring). `f32` is not even a ring. Say which
+algebra an operation lives in, and use only its laws: `docs/language/2026-12-22-arithmetic-is-finite.md`.
+
 ### Composition Laws
 
 When advising on new combinators, verify:

@@ -1124,6 +1124,7 @@ impl Selection {
     ) -> ChoiceCost {
         let egraph = problem.egraph();
         let mut tree: Vec<usize> = Vec::with_capacity(self.len());
+        let mut cp: Vec<usize> = Vec::with_capacity(self.len());
         let mut variance: Vec<Variance> = Vec::with_capacity(self.len());
         let mut owns: Vec<usize> = Vec::with_capacity(self.len());
         let mut shapes: Vec<Scoped> = Vec::with_capacity(self.len());
@@ -1148,11 +1149,9 @@ impl Selection {
             // the same literals.
             let twin = node.literal_twin(|class| self.node(egraph, pick_of(class)).literal());
             let form = twin.as_ref().unwrap_or(node);
-            let own = weighted_own(costs, form, node_variance, evals(node_variance));
+            let (own, cp_own) = node_prices(costs, form, node_variance, evals(node_variance));
             // Saturating throughout: a tree cost is exponential in the sharing
-            // it refuses to price, so it reaches the ceiling on real inputs,
-            // and a fold whose monoid has no combiner is priced
-            // `usize::MAX / 4` (`CostModel::node_op_cost`).
+            // it refuses to price, so it reaches the ceiling on real inputs.
             let demand = problem.graph().demand(self.picks[position].node);
             let below = below(
                 costs,
@@ -1161,6 +1160,10 @@ impl Selection {
                 operands.iter().map(|&operand| tree[operand]),
             );
             tree.push(own.saturating_add(below));
+            cp.push(cp_own.saturating_add(critical_path_below(
+                form,
+                operands.iter().map(|&operand| cp[operand]),
+            )));
             variance.push(node_variance);
             owns.push(own);
             shapes.push(match form {
@@ -1175,6 +1178,7 @@ impl Selection {
         ChoiceCost {
             tree: *tree.last().expect("a selection holds at least its root"),
             dag,
+            critical_path: *cp.last().expect("a selection holds at least its root"),
         }
     }
 
@@ -1330,6 +1334,12 @@ pub struct ExtractedDAG {
     /// The DP does not minimize this (#1116); it is the honest price of what
     /// the DP happened to choose.
     pub dag_cost: usize,
+
+    /// **Critical-path** latency of the term: exact max-plus DP over the
+    /// chosen DAG in unweighted op-cost units (matching
+    /// [`CostModel::critical_path_cost`](super::cost::CostModel::critical_path_cost)).
+    /// The default secondary member row favors shorter paths at equal work.
+    pub critical_path: usize,
 
     /// Which objective the term came from, and what the
     /// sharing-aware pass cost to find out. A number quoted from this struct
@@ -1494,12 +1504,13 @@ impl ExtractedDAG {
         self.selection.to_arena_with_refs(graph, resolve_ref)
     }
 
-    /// The two reported costs as the pair they are.
+    /// The reported costs as a [`ChoiceCost`].
     #[must_use]
     pub fn cost(&self) -> ChoiceCost {
         ChoiceCost {
             tree: self.total_cost,
             dag: self.dag_cost,
+            critical_path: self.critical_path,
         }
     }
 }
@@ -1553,6 +1564,11 @@ pub struct ChoiceCost {
     ///
     /// A caller asking "what will this kernel cost?" wants this number.
     pub dag: usize,
+
+    /// Exact max-plus critical-path latency through the chosen DAG, in
+    /// unweighted op-cost units (matching
+    /// [`CostModel::critical_path_cost`](super::cost::CostModel::critical_path_cost)).
+    pub critical_path: usize,
 }
 
 /// The production extraction of `root`, priced at [`LatticeShape::POINT`].
@@ -1827,6 +1843,7 @@ fn costed<C: CostFunction>(
         choices,
         selection,
         root_cost,
+        root_critical_path,
     } = dp;
     // Two constructions of one value — the settlement's, over its own rows,
     // and the hand-built map's, over the e-graph with its checks — so each
@@ -1864,6 +1881,12 @@ fn costed<C: CostFunction>(
         tree = cost.tree,
         dag = cost.dag,
     );
+    debug_assert_eq!(
+        root_critical_path, cost.critical_path,
+        "extraction critical_path mismatch on the {:?} scale: the DP settled the root at \
+         {root_critical_path}, but the term its map names has critical_path {}",
+        audit.scale, cost.critical_path,
+    );
     CostedChoices {
         choices,
         selection,
@@ -1891,6 +1914,7 @@ fn assemble(
         selection,
         total_cost: cost.tree,
         dag_cost: cost.dag,
+        critical_path: cost.critical_path,
         report: ExtractionReport {
             objective,
             shared_pass,
@@ -1899,16 +1923,29 @@ fn assemble(
     }
 }
 
-/// One node's weighted own cost under `shape`.
-fn weighted_own<C: CostFunction>(
-    costs: &C,
+/// Derive local work and latency from one hardware quote. Work uses
+/// the schedule frequency. Latency charges a single combiner for a fold
+/// with at least two trips, so merely splitting a loop cannot halve it.
+fn node_prices(
+    costs: &impl CostFunction,
     node: &ENode,
     variance: Variance,
     weight: u64,
-) -> usize {
-    costs
-        .extraction()
-        .own(node, variance, costs.node_cost(node, None), weight)
+) -> (usize, usize) {
+    let unit = costs.node_cost(node, None);
+    let work = costs.extraction().own(node, variance, unit, weight);
+    let latency = match node {
+        ENode::Reduce { header, .. } => {
+            let combines =
+                usize::try_from(costs.trips(*header).saturating_sub(1)).unwrap_or(usize::MAX);
+            match combines {
+                0 => 0,
+                n => unit / n,
+            }
+        }
+        _ => unit,
+    };
+    (work, latency)
 }
 
 /// **What `node`'s children cost per evaluation of `node`**, from each
@@ -1980,6 +2017,22 @@ fn below(
     }
 }
 
+/// Max-plus critical-path latency contributed by `node`'s operands.
+///
+/// - Plain ops and `If`: maximum critical path across all operands (`0` for leaves).
+/// - `Reduce`: `cp(body) + max(cp(bounds))`, matching
+///   [`CostModel::critical_path_cost`](super::cost::CostModel::critical_path_cost).
+fn critical_path_below(node: &ENode, mut operand: impl Iterator<Item = usize>) -> usize {
+    match node {
+        ENode::Reduce { .. } => {
+            let body = operand.next().expect("a fold has a body");
+            let bounds = operand.max().unwrap_or(0);
+            body.saturating_add(bounds)
+        }
+        _ => operand.max().unwrap_or(0),
+    }
+}
+
 /// What a chosen node opens in the DAG price: nothing, a fold's body scope
 /// paid `trips` times, or an `If`'s two arm scopes paid as their average.
 #[derive(Clone, Copy)]
@@ -1989,39 +2042,31 @@ enum Scoped {
     If(Demand),
 }
 
-/// The two policy knobs the DP passes read, plus the trace they write.
-///
-/// Grouped rather than passed as four more arguments, and monomorphized
-/// rather than dispatched: production instantiates it as
-/// `Dp<C, Insertion, ()>`, where both `T` and `R` are ZSTs whose methods are
-/// empty, so the emitted passes are byte-identical to the ones that took
-/// `(costs, shape)` alone. Every knob is a *type*, so a research arm is a
-/// second `impl` rather than a mode flag threaded through the inner loop.
+/// Both passes share the resolved member policy and pricing inputs.
+/// Production uses `Dp<C, Insertion, ()>`. A witness recorder or an
+/// alternate order for equal scores changes only the corresponding type.
 pub(crate) struct Dp<'a, C, T, R> {
     costs: &'a C,
+    members: decision::MemberOrder<'a>,
     shape: LatticeShape,
     ties: T,
     rec: R,
 }
 
 #[cfg(test)]
-impl<'a, C> Dp<'a, C, Insertion, ()> {
+impl<'a, C: CostFunction> Dp<'a, C, Insertion, ()> {
     /// Production's instance: ties to insertion order, nothing recorded.
     pub(crate) fn production(costs: &'a C, shape: LatticeShape) -> Self {
-        Self {
-            costs,
-            shape,
-            ties: Insertion,
-            rec: (),
-        }
+        Self::new(costs, shape, Insertion, ())
     }
 }
 
-impl<'a, C, T, R> Dp<'a, C, T, R> {
+impl<'a, C: CostFunction, T, R> Dp<'a, C, T, R> {
     /// The same DP under a chosen tie-break, writing to `rec`.
     pub(crate) fn new(costs: &'a C, shape: LatticeShape, ties: T, rec: R) -> Self {
         Self {
             costs,
+            members: costs.extraction().member_order(),
             shape,
             ties,
             rec,
@@ -2037,8 +2082,10 @@ impl<'a, C, T, R> Dp<'a, C, T, R> {
 /// Physical measurements of a candidate, before ranking.
 struct Estimate {
     cost: usize,
+    critical_path: usize,
     own: usize,
     var: Variance,
+    evaluations: u64,
 }
 
 impl<C: CostFunction, T, R: StageRecorder> Dp<'_, C, T, R> {
@@ -2047,31 +2094,39 @@ impl<C: CostFunction, T, R: StageRecorder> Dp<'_, C, T, R> {
         scale: CostScale,
         candidate: Candidate,
         problem: Problem<'_>,
-        Estimate { cost, own, var }: Estimate,
-    ) -> Priced {
-        let policy = self.costs.extraction();
-        let site = match scale {
-            CostScale::Tree => Site::TreeMember(candidate.class(), candidate.idx()),
-            CostScale::Dag => Site::SharedMember(candidate.class(), candidate.idx()),
-        };
-        // With the identity row the remaining observations have no users.
-        let rank = if policy.member == decision::member::Weights::BY_WORK && !policy.trace.enabled()
-        {
-            cost as u128
-        } else {
-            policy.rank(
-                site,
-                decision::member::Inputs {
-                    work: cost as u128,
-                    local: own as u128,
-                    dependencies: problem.graph().children(candidate).len() as u128,
-                    evaluations: u128::from(self.shape.evals(var)),
-                },
-            )
-        };
-        let priced = Priced {
-            rank,
+        Estimate {
             cost,
+            critical_path,
+            own,
+            var,
+            evaluations,
+        }: Estimate,
+    ) -> Priced {
+        let (class, idx) = (candidate.class(), candidate.idx());
+        let sites = match scale {
+            CostScale::Tree => [
+                Site::TreeMember(class, idx),
+                Site::TreeMemberTie(class, idx),
+            ],
+            CostScale::Dag => [
+                Site::SharedMember(class, idx),
+                Site::SharedMemberTie(class, idx),
+            ],
+        };
+        let key = self.members.key(
+            sites,
+            decision::member::Inputs {
+                work: cost as u128,
+                critical_path: critical_path as u128,
+                local: own as u128,
+                dependencies: problem.graph().children(candidate).len() as u128,
+                evaluations: u128::from(evaluations),
+            },
+        );
+        let priced = Priced {
+            key,
+            cost,
+            critical_path,
             own,
             var,
         };
@@ -2154,7 +2209,7 @@ impl TieBreak for Canonical {
 /// Production's instance is `()`, whose methods are empty and inline away —
 /// the pass allocates nothing and branches nowhere for a trace nobody reads.
 pub(crate) trait StageRecorder {
-    /// Total work, weighted local work and the rank used to compare candidates.
+    /// Physical work and the ordered pair of member scores.
     fn candidate(&mut self, class: EClassId, idx: usize, price: &Priced);
     /// The candidate the class settled on.
     fn settled(&mut self, class: EClassId, idx: usize);
@@ -2184,9 +2239,8 @@ impl StageRecorder for () {
 /// conditional can be cheaper than an arm. Revisit choices to a local
 /// fixed point before exposing the component to its consumers.
 trait Settling {
-    /// Bound on rank from a child paid at least once. Other coefficients
-    /// are nonnegative, so no unseen feature can reduce it.
-    fn rank_floor(&self, work: usize) -> u128;
+    /// Candidate ordering also determines safe bounds in a cyclic component.
+    fn member_order(&self) -> decision::MemberOrder<'_>;
 
     /// Price `candidate`, whose e-node is `node`. Every child class is
     /// settled, and none of them is the candidate's own.
@@ -2210,10 +2264,12 @@ trait Settling {
 /// Direct self-references can never supply a finite witness.
 #[derive(Clone, Copy)]
 pub(crate) struct Priced {
-    /// Comparison score. Only physical costs propagate up the graph.
-    pub(crate) rank: u128,
+    /// Primary and secondary scores. Neither propagates to a parent.
+    pub(crate) key: decision::member::Key,
     /// The candidate's DP cost.
     pub(crate) cost: usize,
+    /// Max-plus critical-path latency through this candidate's chosen sub-DAG.
+    pub(crate) critical_path: usize,
     /// Its weighted own cost.
     pub(crate) own: usize,
     /// Its variance, [`node_variance`] over its children's chosen forms.
@@ -2232,12 +2288,13 @@ struct Settlement<'a, S> {
     /// The cheapest candidate priced so far for each live class: its price
     /// and index.
     best: LiveTable<Option<(Priced, usize)>>,
-    /// Ordered by cost, then by the class's **e-graph id** (the live index
-    /// rides along and decides nothing, the id being unique). Equal-cost
-    /// classes settle in id order, and under `Insertion` that settle order is
-    /// what picks the incumbent, so the key must stay the id the e-graph
-    /// gave and not the position the class holds in the root's reach.
-    heap: BinaryHeap<Reverse<(u128, EClassId, Live)>>,
+    /// Ordered by both member scores, then by the class's **e-graph id**
+    /// (the live index rides along and decides nothing, the id being unique).
+    /// Classes with equal keys settle in id order, and under
+    /// `Insertion` that settle order is what picks the incumbent, so the key
+    /// must stay the id the e-graph gave and not the position the class holds
+    /// in the root's reach.
+    heap: BinaryHeap<Reverse<(decision::member::Key, EClassId, Live)>>,
 }
 
 impl<'a, S: Settling> Settlement<'a, S> {
@@ -2264,8 +2321,8 @@ impl<'a, S: Settling> Settlement<'a, S> {
         let takes = match self.best[live] {
             None => true,
             Some((incumbent_priced, incumbent)) => {
-                priced.rank < incumbent_priced.rank
-                    || (priced.rank == incumbent_priced.rank
+                priced.key < incumbent_priced.key
+                    || (priced.key == incumbent_priced.key
                         && self.pricer.prefer(class, incumbent, idx))
             }
         };
@@ -2273,7 +2330,7 @@ impl<'a, S: Settling> Settlement<'a, S> {
             return;
         }
         self.best[live] = Some((priced, idx));
-        self.heap.push(Reverse((priced.rank, class, live)));
+        self.heap.push(Reverse((priced.key, class, live)));
     }
 
     fn run(mut self) -> Option<DpOutcome> {
@@ -2300,12 +2357,12 @@ impl<'a, S: Settling> Settlement<'a, S> {
                     }
                 }
             }
-            while let Some(Reverse((rank, _, live))) = self.heap.pop() {
+            while let Some(Reverse((key, _, live))) = self.heap.pop() {
                 if !pending[live] {
                     continue;
                 }
                 let (priced, idx) = self.best[live].expect("queued class has a price");
-                if priced.rank != rank {
+                if priced.key != key {
                     continue;
                 }
                 let chosen = graph.candidate(live, idx).expect("priced candidate exists");
@@ -2314,6 +2371,13 @@ impl<'a, S: Settling> Settlement<'a, S> {
                 }
                 pending[live] = false;
                 order.push(live);
+                // The queue belongs to this component. Once its last class
+                // settles, every remaining entry is stale and no parent
+                // can be waiting here. Later components seed themselves.
+                if order.len() == component.len() {
+                    self.heap.clear();
+                    break;
+                }
                 for parent in graph.parents(live).filter(|p| pending[p.live()]) {
                     let remaining = &mut self.waiting[graph.slot(parent)];
                     *remaining = remaining.checked_sub(1).expect("duplicate parent edge");
@@ -2333,15 +2397,15 @@ impl<'a, S: Settling> Settlement<'a, S> {
                 choice[graph.class(live).index()] = Some(self.best[live].expect("settled class").1);
             }
         }
-        let root_cost = self.best[graph.root_live()]
+        let root_priced = self.best[graph.root_live()]
             .expect("a settled class has been priced")
-            .0
-            .cost;
+            .0;
         let selection = Selection::settled(self.problem, |live| choice[graph.class(live).index()]);
         Some(DpOutcome {
             choices: choice,
             selection,
-            root_cost,
+            root_cost: root_priced.cost,
+            root_critical_path: root_priced.critical_path,
         })
     }
 }
@@ -2376,6 +2440,7 @@ pub(crate) struct DpOutcome {
     /// The term the root settled on.
     pub(crate) selection: Selection,
     pub(crate) root_cost: usize,
+    pub(crate) root_critical_path: usize,
 }
 
 /// The pre-#1116 DP: cheapest node per class where a child costs its whole
@@ -2389,6 +2454,7 @@ pub(crate) fn tree_dp_pass<C: CostFunction, T: TieBreak, R: StageRecorder>(
         problem,
         dp,
         cost: problem.graph().table(None),
+        critical_path: problem.graph().table(None),
         // The variance of the form chosen for each class, which is what its
         // scope — and so its weight — is read from. Carried in the same DP
         // as the cost because the two determine each other: a child's
@@ -2407,6 +2473,8 @@ struct TreePricer<'a, 'c, C, T, R> {
     dp: &'a mut Dp<'c, C, T, R>,
     /// The settled cost of each live class.
     cost: LiveTable<Option<usize>>,
+    /// The settled critical-path latency of each live class.
+    critical_path: LiveTable<Option<usize>>,
     /// By e-class id, the table `node_variance` reads.
     var: Vec<Variance>,
     /// By e-class id, the literal each settled class was chosen as: what a
@@ -2415,8 +2483,8 @@ struct TreePricer<'a, 'c, C, T, R> {
 }
 
 impl<C: CostFunction, T: TieBreak, R: StageRecorder> Settling for TreePricer<'_, '_, C, T, R> {
-    fn rank_floor(&self, work: usize) -> u128 {
-        work as u128 * u128::from(self.dp.costs.extraction().member.work)
+    fn member_order(&self) -> decision::MemberOrder<'_> {
+        self.dp.members
     }
 
     fn price(&mut self, candidate: Candidate, node: &ENode) -> Priced {
@@ -2424,8 +2492,9 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder> Settling for TreePricer<'_,
         let var = node_variance(egraph, node, &self.var, candidate.class());
         let twin = node.literal_twin(|class| self.chosen[egraph.find(class).index()]);
         let form = twin.as_ref().unwrap_or(node);
-        let own = weighted_own(self.dp.costs, form, var, self.dp.shape.evals(var));
-        let cost = match node {
+        let evaluations = self.dp.shape.evals(var);
+        let (own, cp_own) = node_prices(self.dp.costs, form, var, evaluations);
+        let (cost, critical_path) = match node {
             ENode::At { .. } | ENode::Pair(_) | ENode::Lift { .. } => {
                 unreachable!("a collection cannot occur inside a scalar expression")
             }
@@ -2435,42 +2504,43 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder> Settling for TreePricer<'_,
             | ENode::Buffer(_)
             | ENode::Uniform(_)
             | ENode::Param(_)
-            | ENode::Ref { .. } => own,
-            // Saturating: a child's own cost can already sit at a prohibitive
-            // sentinel (the `usize::MAX / 4` `CostModel::node_op_cost` gives
-            // a fold whose monoid has no combiner), so a node with several
-            // such children overflows a plain `usize` sum.
+            | ENode::Ref { .. } => (own, cp_own),
+            // Saturating: a child's own cost can already sit at the ceiling, so
+            // a node with several such children overflows a plain `usize` sum.
             ENode::Collect { .. }
             | ENode::Partition { .. }
             | ENode::Op { .. }
             | ENode::Shift { .. }
             | ENode::Reduce { .. } => {
-                let (egraph, graph) = (self.problem.egraph(), self.problem.graph());
-                // The row holds the candidate's distinct children; an operand
-                // finds its entry by class, so a class named twice is read
-                // twice, which is the tree cost.
-                let row = graph.children(candidate);
-                let settled = node.children_slice().iter().map(|&operand| {
-                    let class = egraph.find(operand);
-                    let child = row
-                        .iter()
-                        .find(|child| graph.class(child.live) == class)
-                        .expect("an operand's class is in its candidate's row");
-                    self.cost[child.live].expect("a priced candidate's children are settled")
+                let graph = self.problem.graph();
+                let operands = self.problem.operands(candidate, node);
+                let settled = operands.clone().map(|live| {
+                    self.cost[live].expect("a priced candidate's children are settled")
                 });
-                own.saturating_add(below(
+                let settled_cp = operands.map(|live| {
+                    self.critical_path[live].expect("a priced candidate's children are settled")
+                });
+                let total = own.saturating_add(below(
                     self.dp.costs,
                     form,
                     graph.demand(graph.node_id(candidate)),
                     settled,
-                ))
+                ));
+                let cp = cp_own.saturating_add(critical_path_below(form, settled_cp));
+                (total, cp)
             }
         };
         self.dp.priced(
             CostScale::Tree,
             candidate,
             self.problem,
-            Estimate { cost, own, var },
+            Estimate {
+                cost,
+                critical_path,
+                own,
+                var,
+                evaluations,
+            },
         )
     }
 
@@ -2487,6 +2557,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder> Settling for TreePricer<'_,
             .node(self.problem.graph().node_id(candidate));
         self.chosen[candidate.class().index()] = picked.literal();
         self.cost[candidate.live()] = Some(priced.cost);
+        self.critical_path[candidate.live()] = Some(priced.critical_path);
         self.var[candidate.class().index()] = priced.var;
         self.dp.rec.settled(candidate.class(), candidate.idx());
         true
@@ -2532,6 +2603,7 @@ pub(crate) fn shared_dag_dp_pass<C: CostFunction, T: TieBreak, R: StageRecorder>
     let mut pricer = SharedPricer {
         problem,
         dp,
+        critical_path: graph.table(None),
         var: alloc::vec![Variance::CONST; problem.egraph().num_classes()],
         chosen: alloc::vec![None; problem.egraph().num_classes()],
         sets: ReachSets {
@@ -2750,6 +2822,8 @@ fn settled(reach: &LiveTable<Option<Reach>>, live: Live) -> &Reach {
 struct SharedPricer<'a, 'c, C, T, R> {
     problem: Problem<'a>,
     dp: &'a mut Dp<'c, C, T, R>,
+    /// The settled critical-path latency of each live class.
+    critical_path: LiveTable<Option<usize>>,
     var: Vec<Variance>,
     /// By e-class id, the literal each settled class was chosen as: what a
     /// fold whose bound is that class is priced by.
@@ -2775,14 +2849,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder> SharedPricer<'_, '_, C, T, 
         node: &ENode,
         form: &ENode,
     ) -> Option<(usize, Vec<Child>)> {
-        let (egraph, graph) = (self.problem.egraph(), self.problem.graph());
-        let row = graph.children(candidate);
-        let entry = |class: EClassId| {
-            let class = egraph.find(class);
-            *row.iter()
-                .find(|child| graph.class(child.live) == class)
-                .expect("an operand's class is in its candidate's row")
-        };
+        let entry = |class| self.problem.child(candidate, class);
         let scope_total = |class: EClassId| self.sets.total[entry(class).live] as u64;
         match (form, node.children_slice()) {
             (ENode::Reduce { header, .. }, [body, bounds @ ..]) => {
@@ -2798,7 +2865,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder> SharedPricer<'_, '_, C, T, 
 
     /// An `If`'s mask, true arm and false arm, as live classes.
     fn if_operands(&self, candidate: Candidate, node: &ENode) -> Option<[Live; 3]> {
-        let (egraph, graph) = (self.problem.egraph(), self.problem.graph());
+        let graph = self.problem.graph();
         let ENode::Op {
             op: OpKind::If,
             children,
@@ -2806,14 +2873,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder> SharedPricer<'_, '_, C, T, 
         else {
             return None;
         };
-        let row = graph.children(candidate);
-        let live_of = |class: EClassId| {
-            let class = egraph.find(class);
-            row.iter()
-                .find(|child| graph.class(child.live) == class)
-                .expect("an operand's class is in its candidate's row")
-                .live
-        };
+        let live_of = |class| self.problem.child(candidate, class).live;
         let [mask, if_true, if_false] = children.as_ref() else {
             unreachable!("an If has a mask and two arms")
         };
@@ -2841,8 +2901,8 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder> SharedPricer<'_, '_, C, T, 
 }
 
 impl<C: CostFunction, T: TieBreak, R: StageRecorder> Settling for SharedPricer<'_, '_, C, T, R> {
-    fn rank_floor(&self, work: usize) -> u128 {
-        work as u128 * u128::from(self.dp.costs.extraction().member.work)
+    fn member_order(&self) -> decision::MemberOrder<'_> {
+        self.dp.members
     }
 
     fn price(&mut self, candidate: Candidate, node: &ENode) -> Priced {
@@ -2850,7 +2910,8 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder> Settling for SharedPricer<'
         let var = node_variance(egraph, node, &self.var, candidate.class());
         let twin = node.literal_twin(|class| self.chosen[egraph.find(class).index()]);
         let form = twin.as_ref().unwrap_or(node);
-        let own = weighted_own(self.dp.costs, form, var, self.dp.shape.evals(var));
+        let evaluations = self.dp.shape.evals(var);
+        let (own, cp_own) = node_prices(self.dp.costs, form, var, evaluations);
         let (own, below) = match self.if_operands(candidate, node) {
             Some([mask, if_true, if_false]) => {
                 let (half, kept) =
@@ -2868,11 +2929,21 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder> Settling for SharedPricer<'
             },
         };
         let cost = own.saturating_add(below);
+        let settled_cp = self.problem.operands(candidate, node).map(|live| {
+            self.critical_path[live].expect("a priced candidate's children are settled")
+        });
+        let critical_path = cp_own.saturating_add(critical_path_below(form, settled_cp));
         self.dp.priced(
             CostScale::Dag,
             candidate,
             self.problem,
-            Estimate { cost, own, var },
+            Estimate {
+                cost,
+                critical_path,
+                own,
+                var,
+                evaluations,
+            },
         )
     }
 
@@ -2931,6 +3002,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder> Settling for SharedPricer<'
         self.sets.reach[me] = Some(set);
         self.sets.own[me] = priced.own;
         self.sets.total[me] = priced.cost;
+        self.critical_path[me] = Some(priced.critical_path);
         self.var[candidate.class().index()] = priced.var;
         self.dp.rec.settled(candidate.class(), candidate.idx());
         true
@@ -3310,7 +3382,7 @@ mod tests {
             let mut min_own = 0usize;
             for (idx, node) in nodes.iter().enumerate() {
                 let node_var = node_variance(egraph.as_frozen(), node, &best_var, canonical);
-                let own = weighted_own(costs, node, node_var, shape.evals(node_var));
+                let (own, _) = node_prices(costs, node, node_var, shape.evals(node_var));
                 let this_node_cost = match node {
                     ENode::Partition { .. }
                     | ENode::Collect { .. }
@@ -3870,26 +3942,139 @@ mod tests {
         })
         .collect();
         let recorded: [[u64; 3]; 3] = SETTLEMENT_DIGESTS;
-        for ((nodes, shape, digests), expected) in observed.iter().zip(recorded) {
-            assert_eq!(
-                *digests, expected,
-                "{nodes} nodes at {shape:?}: settlement picked other nodes than it did when the \
-                 digests were recorded (tree, shared, production)"
-            );
+        let actual: Vec<[u64; 3]> = observed.iter().map(|&(_, _, d)| d).collect();
+        assert_eq!(
+            actual.as_slice(),
+            &recorded,
+            "settlement picked other nodes than recorded (tree, shared, production): actual={actual:#x?}"
+        );
+    }
+
+    /// Equal-cost associative chains (`(((a+b)+c)+d)` vs `(a+b)+(c+d)`)
+    /// extract the balanced tree because critical path breaks equal-cost ties,
+    /// even when the serial chain is inserted first (so insertion order would
+    /// have picked the serial chain).
+    #[test]
+    fn equal_cost_associative_chain_extracts_balanced_tree() {
+        let costs = CostModel::latency_prior();
+
+        for (op, op_cost) in [(OpKind::Add, 4usize), (OpKind::Mul, 5usize)] {
+            let mut egraph = EGraph::new();
+            let a = egraph.add(ENode::Var(0));
+            let b = egraph.add(ENode::Var(1));
+            let c = egraph.add(ENode::Var(2));
+            let d = egraph.add(ENode::Var(3));
+
+            // Insert the serial chain first so insertion-order tie-breaking
+            // would keep it.
+            let ab = egraph.add(ENode::apply(op, &[a, b]));
+            let abc = egraph.add(ENode::apply(op, &[ab, c]));
+            let serial = egraph.add(ENode::apply(op, &[abc, d]));
+
+            // Insert the balanced tree second and union into the same root class.
+            let cd = egraph.add(ENode::apply(op, &[c, d]));
+            let balanced = egraph.add(ENode::apply(op, &[ab, cd]));
+            let root = egraph.union(serial, balanced);
+            egraph.rebuild();
+
+            for shape in [LatticeShape::POINT, LatticeShape::new([32, 32])] {
+                let dag = extract_dag_scoped(&egraph, root, &costs, shape);
+                let (arena, arena_root) = dag.to_arena(egraph.as_frozen());
+
+                assert_eq!(
+                    dag.critical_path,
+                    2 * op_cost,
+                    "{op:?} at {shape:?}: balanced tree has critical path 2 * {op_cost}, not 3 * {op_cost}"
+                );
+                assert_eq!(
+                    costs.critical_path_cost(&arena, arena_root),
+                    dag.critical_path,
+                    "{op:?} at {shape:?}: CostModel::critical_path_cost must match ExtractedDAG::critical_path"
+                );
+                if shape == LatticeShape::POINT {
+                    assert_eq!(dag.dag_cost, 3 * op_cost);
+                    assert_eq!(dag.total_cost, 3 * op_cost);
+                }
+
+                // Both children of the root must be `op` nodes (balanced), not a leaf `Var`.
+                let root_node = arena.at(arena_root);
+                assert_eq!(*root_node.get(), pixelflow_ir::ExprData::Op(op));
+                for child in root_node.children() {
+                    assert_eq!(
+                        *child.get(),
+                        pixelflow_ir::ExprData::Op(op),
+                        "{op:?} at {shape:?}: root child should be {op:?} (balanced), got {:?}",
+                        child.get()
+                    );
+                }
+            }
         }
     }
 
-    /// Component order changed only the two point tree maps. Their tree
-    /// prices tied the old maps and their DAG prices rose from 308 to 332
-    /// and 1238 to 1350. The shared and production choices stayed identical.
+    /// Critical path is strictly a tie-breaker: a form with strictly lower
+    /// total cost wins even when an equivalent form has a shorter critical path.
+    #[test]
+    fn critical_path_tie_break_never_overrides_lower_total_cost() {
+        let costs = CostModel::latency_prior();
+        let mut egraph = EGraph::new();
+        let a = egraph.add(ENode::Var(0));
+        let b = egraph.add(ENode::Var(1));
+        let c = egraph.add(ENode::Var(2));
+        let d = egraph.add(ENode::Var(3));
+
+        // Form A: Neg(Neg(Neg(a))) -> total cost = 3 * 3 = 9, critical_path = 9.
+        let n1 = egraph.add(ENode::apply(OpKind::Neg, &[a]));
+        let n2 = egraph.add(ENode::apply(OpKind::Neg, &[n1]));
+        let serial_cheap = egraph.add(ENode::apply(OpKind::Neg, &[n2]));
+
+        // Form B: (a + b) + (c + d) -> total cost = 3 * 4 = 12, critical_path = 8.
+        let ab = egraph.add(ENode::apply(OpKind::Add, &[a, b]));
+        let cd = egraph.add(ENode::apply(OpKind::Add, &[c, d]));
+        let balanced_dear = egraph.add(ENode::apply(OpKind::Add, &[ab, cd]));
+
+        let root = egraph.union(balanced_dear, serial_cheap);
+        egraph.rebuild();
+
+        let dag = extract_dag(&egraph, root, &costs);
+        assert_eq!(dag.dag_cost, 9);
+        assert_eq!(dag.critical_path, 9);
+    }
+
+    /// Extracted `critical_path` agrees with `CostModel::critical_path_cost`
+    /// on a shared DAG.
+    #[test]
+    fn extracted_critical_path_matches_cost_model_on_shared_dag() {
+        let costs = CostModel::latency_prior();
+        let mut egraph = EGraph::new();
+        let x = egraph.add(ENode::Var(0));
+        let y = egraph.add(ENode::Var(1));
+        let z = egraph.add(ENode::Var(2));
+
+        let s = egraph.add(ENode::apply(OpKind::Sin, &[x]));
+        let left = egraph.add(ENode::apply(OpKind::Add, &[s, y]));
+        let s_mul_x = egraph.add(ENode::apply(OpKind::Mul, &[s, x]));
+        let y_mul_z = egraph.add(ENode::apply(OpKind::Mul, &[y, z]));
+        let right = egraph.add(ENode::apply(OpKind::Add, &[s_mul_x, y_mul_z]));
+        let root = egraph.add(ENode::apply(OpKind::Mul, &[left, right]));
+        egraph.rebuild();
+
+        let dag = extract_dag(&egraph, root, &costs);
+        let (arena, arena_root) = dag.to_arena(egraph.as_frozen());
+        assert_eq!(dag.critical_path, 84);
+        assert_eq!(costs.critical_path_cost(&arena, arena_root), 84);
+    }
+
+    /// Critical-path tie-breaking changed only the two point tree maps (and
+    /// brought the 256-node point tree map into agreement with the shared arm).
+    /// All shared and production choices stayed identical.
     const SETTLEMENT_DIGESTS: [[u64; 3]; 3] = [
         [
-            0x32e6_4c2f_fb75_a8d2,
+            0x0126_79f9_2714_6ff2,
             0xf9c8_412f_a72c_3fe0,
             0xf9c8_412f_a72c_3fe0,
         ],
         [
-            0xb1cc_66c6_63ad_67a6,
+            0xf9d6_e836_a077_a4e6,
             0xf9d6_e836_a077_a4e6,
             0xf9d6_e836_a077_a4e6,
         ],
@@ -5170,12 +5355,13 @@ mod tests {
 
         let own = |c: EClassId| -> usize {
             let pick = dp.choices[c.index()].unwrap();
-            weighted_own(
+            node_prices(
                 &costs,
                 egraph.nodes(c).nth(pick).unwrap(),
                 Variance::CONST,
                 1,
             )
+            .0
         };
         assert_eq!(
             dp.root_cost,

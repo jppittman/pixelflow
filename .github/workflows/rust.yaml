@@ -601,6 +601,16 @@ jobs:
         shell: bash
         run: cargo nextest run --workspace --all-features --profile ci
 
+      # The SIMD128 emitter's value tests run its module under Node, which the
+      # runner image ships, so they are `#[ignore]`d for a machine without it.
+      # This is where they run: the module's bytes do not depend on the host,
+      # so one OS is enough, and the build above already made the binary. No
+      # test matching is a failure.
+      - name: Run Wasm SIMD value tests under Node
+        if: needs.change-scope.outputs.docs_only != 'true' && runner.os == 'Linux'
+        shell: bash
+        run: cargo nextest run --workspace --all-features --profile ci --run-ignored only --no-tests fail -E 'package(pixelflow-codegen) & test(/^web::/)'
+
       # nextest does not run doctests; run them separately.
       - name: Run doctests
         if: needs.change-scope.outputs.docs_only != 'true'
@@ -890,8 +900,10 @@ jobs:
       # This runs the codegen/IR/core/compiler/pipeline suites (and
       # graphics' glyph JIT tests) once per tier the CPU
       # can execute, under `PIXELFLOW_ISA=avx2` and `PIXELFLOW_ISA=avx512`,
-      # after one build and one clippy. A tier the hardware can't run is
-      # reported NOT RUN per tier -- a skip that is stated, never silent. See
+      # after one build and one clippy, and codegen's suite and core's word tests
+      # once more for each CPU in xtask's `ISA_LEVELS` that has optional features
+      # (Alder Lake, and Ice Lake or Zen 4). A level the hardware can't run is
+      # reported NOT RUN -- a skip that is stated, never silent. See
       # `xtask isa-matrix`'s own doc comment for the per-tier detection and
       # for what `--smoke` covers.
       - name: Run ISA matrix (build + clippy once, smoke tests per tier)

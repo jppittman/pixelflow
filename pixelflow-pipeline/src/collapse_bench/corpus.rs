@@ -235,6 +235,7 @@ pub fn encode(kernel: &CollapseKernel) -> String {
                     .expect("corpus: a recorded argument has a value");
                 writeln!(out, "A {}", value.to_bits())
             }
+            (ExprData::Const(pixelflow_ir::Lit::Int(v)), _) => writeln!(out, "I {v}"),
             (ExprData::Const(v), _) => writeln!(out, "C {}", v.bits()),
             // A declared buffer slot. `id.0` is the *arena's* slot index, not
             // a [`BufferIdentity`] — identities are minted and mean nothing
@@ -442,6 +443,9 @@ fn decode(path: &Path) -> CollapseKernel {
                 let default = f32::from_bits(bits.parse().expect("argument default bits"));
                 let slot = arena.declare_uniform(pixelflow_ir::Uniform::new(default).decl());
                 arena.push_uniform(slot)
+            }
+            ["I", word] => {
+                arena.push_lit(pixelflow_ir::Lit::Int(word.parse().expect("const word")))
             }
             ["C", bits] => arena.push_const(f32::from_bits(bits.parse().expect("const bits"))),
             ["B", orig_slot, w, h] => {
@@ -765,6 +769,46 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    /// A word constant is read back as a word: the same bits decoded as a real
+    /// would be another program, and one the word ops do not take.
+    #[test]
+    fn a_word_constant_reads_back_as_a_word() {
+        use pixelflow_ir::Lit;
+        let words = [0x3f80_0000, -1, i32::MIN, 0];
+        let mut arena = ExprArena::new();
+        let root = words
+            .iter()
+            .map(|&word| Lit::Int(word))
+            .map(|lit| arena.push_lit(lit))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .reduce(|a, b| arena.push_binary(OpKind::BitXor, a, b))
+            .expect("four words");
+        let kernel = CollapseKernel {
+            name: "words".to_string(),
+            family: "words".to_string(),
+            arena,
+            root,
+            extent: [8, 8],
+            buffer_data: Vec::new(),
+        };
+        let dir =
+            std::env::temp_dir().join(format!("pixelflow-word-corpus-{}", std::process::id()));
+        write_dir(&dir, std::slice::from_ref(&kernel));
+        let back = read_dir(&dir);
+        std::fs::remove_dir_all(&dir).expect("clean up");
+        let literals: Vec<Lit> = back[0]
+            .arena
+            .dag()
+            .iter()
+            .filter_map(|n| match *n {
+                ExprData::Const(lit) => Some(lit),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(literals, words.map(Lit::Int));
     }
 
     /// A stale v1 corpus must say so. Nothing commits corpora, so failing is

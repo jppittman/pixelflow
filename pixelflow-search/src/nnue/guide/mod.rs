@@ -24,21 +24,9 @@
 //! the strict-label training pipeline, `gen_strict_labels`) field for field —
 //! rather than `GraphSummary`/`RuleCandidate`.
 //!
-//! `GraphAccumulator` itself is **not deleted** (segregation rule,
-//! `docs/archive/plans/2026-08-31-guide-design-revision.md` §4 last paragraph: "the
-//! accumulator's whole-graph summary remains the right shape for the
-//! *extraction-cost* Judge, a genuinely different question from 'should this
-//! match fire now'"). It stays exactly where it was (`accumulator.rs`), still
-//! exercised by its own characterization tests and by
-//! `scoring::SaturationHead::mask_score_all_rules_graph` (also kept, also
-//! unused by [`SaturationGuide`] as of this revision) — a live roadmap seam
-//! for a future whole-graph Judge, not a Guide-scoring code path. The
-//! `GraphSummary`/`RuleCandidate` *wrapper types* that named that path as part
-//! of the public [`SaturationGuide`] contract are removed, since nothing
-//! outside this module ever constructed them (confirmed by grep before this
-//! change) and keeping unused public wrapper types around a live private
-//! implementation is exactly the "dozen public methods to pick from" this
-//! module's original doc said it wanted to avoid.
+//! The `GraphSummary`/`RuleCandidate` *wrapper types* that named the old
+//! whole-graph path as part of the public [`SaturationGuide`] contract, along
+//! with the unused whole-graph accumulator and graph tower, have been removed.
 //!
 //! **This module is still inert in production.** Nothing calls
 //! [`SaturationGuide::score_candidates`] outside this module's own tests and
@@ -60,7 +48,6 @@
 //! [`OpEmbeddings`], and the trunk that used to be "shared" is this head's
 //! own (`scoring.rs`).
 
-mod accumulator;
 pub mod bilinear;
 pub mod diversity;
 pub mod linear;
@@ -80,8 +67,8 @@ use pixelflow_ir::OpKind;
 
 /// Cyclic rotation by `amount % K` positions (generalised VSA permutation).
 ///
-/// Shared by [`accumulator::GraphAccumulator`]'s VSA bindings. `shift_by(emb,
-/// 0)` is the identity; higher amounts encode hierarchical depth so that
+/// Used by [`bilinear`]'s depth-bound template pooling. `shift_by(emb, 0)` is
+/// the identity; higher amounts encode hierarchical depth so that
 /// `Add(Add(X,Y),Z)` and `Add(X,Add(Y,Z))` bind to different vectors.
 #[inline]
 fn shift_by(emb: &[f32; K], amount: usize) -> [f32; K] {
@@ -91,13 +78,6 @@ fn shift_by(emb: &[f32; K], amount: usize) -> [f32; K] {
         out[i] = emb[(i + amount) % K];
     }
     out
-}
-
-/// Cyclic shift by 1 position — the depth-1 case of [`shift_by`], used by
-/// [`accumulator::GraphAccumulator`]'s 2-hop binding.
-#[inline]
-fn shift1(emb: &[f32; K]) -> [f32; K] {
-    shift_by(emb, 1)
 }
 
 /// One candidate rewrite-rule application, as
@@ -309,7 +289,7 @@ mod tests {
     use crate::egraph::{RuleSet, Saturation};
 
     // ========================================================================
-    // shift_by / shift1
+    // shift_by
     // ========================================================================
 
     /// A K-element ramp `[0.0, 1.0, ..., K-1 as f32]` — every element
@@ -376,13 +356,6 @@ mod tests {
         let arr = ramp();
         let want = rotate_left(&arr, usize::MAX % K);
         assert_eq!(shift_by(&arr, usize::MAX), want);
-    }
-
-    #[test]
-    fn shift1_should_equal_shift_by_one() {
-        let arr = ramp();
-        assert_eq!(shift1(&arr), shift_by(&arr, 1));
-        assert_eq!(shift1(&arr), rotate_left(&arr, 1));
     }
 
     // ========================================================================

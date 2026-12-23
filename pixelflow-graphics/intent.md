@@ -30,7 +30,7 @@ a compiled scene to a destination with a known pixel layout.
 
 ## Contract
 [The crate root](src/lib.rs) re-exports [components](src/components/intent.md),
-`Frame`, `Font`, the glyph cache types, `Color`, `Pixel` and concrete layouts.
+`Frame`, `Font`, `Color`, `Pixel` and concrete layouts.
 `SceneLattice::compile_scene` prepares repeated draws. `SceneProgram` binds
 each frame. CPU scenes use the [persistent raster team](../pixelflow-core/src/raster/intent.md).
 Metal and WebGPU scenes require compatible surface targets.
@@ -44,7 +44,7 @@ The [manifest](Cargo.toml) has no dependency on a window runtime or terminal.
 ## Behind
 As of 2026-12-22 [packing](src/render/packed.rs) and [vector formulas](src/vector/loop_blinn.rs)
 still depend directly on IR. ANSI attributes and cell geometry also remain in
-graphics. The reusable atlas and glyph cache coexist with path programs.
+graphics. The reusable atlas coexists with path programs.
 
 ## Decided in
 [Language decisions D10, D13 and D16](../docs/language/2026-09-25-the-language-is-kernel.md) ·

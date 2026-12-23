@@ -4,7 +4,8 @@ use crate::pass::Pass;
 use crate::program::{Collapse, Domain, Factored, Layout, Lowered, Nest, Own, arena_to_schedule};
 use core::marker::PhantomData;
 use pixelflow_ir::arena::{ExprArena, ExprId, UniformDecl, UniformId, UniformIdentity};
-use pixelflow_ir::{LatticeShape, Term};
+use pixelflow_ir::kind::{OpKind, OpSet};
+use pixelflow_ir::{ExprData, LatticeShape, Node, Term};
 
 /// The two per-call scalars every collapse reads: where the lattice's sample
 /// `(0, 0)` lies, `x0` then `y0`.
@@ -61,16 +62,40 @@ impl<'a> Pass for Front<'a> {
     }
 }
 
-/// `passes::legalize_back`: reads, transcendentals and the value-bound guard,
-/// after the lattice.
-struct Back;
+/// `passes::legalize_back`: the optional word ops, reads, transcendentals and the
+/// value-bound guard, after the lattice.
+///
+/// `native` is the target's: the optional ops (`Lookup`, `Popcount`,
+/// `UAddSat`, `BitMatXor`, `BitMatOr`) it has an instruction for. A `Lookup`
+/// keeps its instruction only where its row is the same in every lane, and a
+/// `BitMatOr` only where its matrix is: no target reads either per lane. Every
+/// other is written in word arithmetic by `legalize_back`.
+struct Back {
+    native: OpSet,
+}
 
 impl Pass for Back {
     type Input = Factored;
     type Output = Factored;
 
     fn run(self, factored: Self::Input) -> Result<Self::Output, CompileError> {
-        let (arena, root) = pixelflow_ir::passes::legalize_back(&factored.arena, factored.root);
+        let lane = factored.traversal.lane.var();
+        let variance = pixelflow_ir::variance::table(factored.arena.dag());
+        let keep = |node: Node<'_, ExprData>| {
+            let ExprData::Op(op) = *node else {
+                return false;
+            };
+            let kids = node.kids();
+            // What must be one table for the whole batch.
+            let table = match op {
+                OpKind::Lookup => &kids[1..2],
+                OpKind::BitMatOr => &kids[..2],
+                _ => &[],
+            };
+            self.native.contains(op) && table.iter().all(|&n| variance[n].is_invariant_in(lane))
+        };
+        let (arena, root) =
+            pixelflow_ir::passes::legalize_back(&factored.arena, factored.root, &keep);
         Ok(Factored {
             arena,
             root,
@@ -80,12 +105,14 @@ impl Pass for Back {
 }
 
 /// Legalization of a collapse of a lattice of `shape` on a target of
-/// `lanes` lanes: the kernel comes back spelled through the target's traversal,
-/// every op a backend can emit. The traversal sits between the IR's two
-/// halves of legalization (`pixelflow_ir::passes`'s module doc for why).
+/// `lanes` lanes, which has an instruction for the optional ops in `native`:
+/// the kernel comes back spelled through the target's traversal, every op a
+/// backend can emit. The traversal sits between the IR's two halves of
+/// legalization (`pixelflow_ir::passes`'s module doc for why).
 pub(crate) fn legalization<'a>(
     shape: LatticeShape,
     lanes: u32,
+    native: OpSet,
 ) -> impl Pass<Input = Term<'a>, Output = Factored> {
     let domain = Domain {
         shape,
@@ -93,7 +120,7 @@ pub(crate) fn legalization<'a>(
     };
     Front(PhantomData)
         .then(Collapse { domain, lanes })
-        .then(Back)
+        .then(Back { native })
 }
 
 /// `arena_to_schedule`: a legalized arena to the flat schedule the later
@@ -121,11 +148,13 @@ impl Pass for Lower {
 }
 
 /// Every target enters selection with the same ownership and arm layout.
+/// `native` is as for [`legalization`].
 pub(crate) fn schedule<'a>(
     shape: LatticeShape,
     lanes: u32,
+    native: OpSet,
 ) -> impl Pass<Input = Term<'a>, Output = crate::program::ScopedSchedule<crate::program::Flow>> {
-    legalization(shape, lanes)
+    legalization(shape, lanes, native)
         .then(Lower)
         .then(Nest)
         .then(Own)

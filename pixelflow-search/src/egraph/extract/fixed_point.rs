@@ -1,5 +1,5 @@
 //! Local fixed point over finite choice maps. Keep an explicit topological
-//! witness. Each accepted move strictly lowers one class rank and raises
+//! witness. Each accepted move strictly lowers one class key and raises
 //! none in its component. The finite product order therefore terminates,
 //! even when recursive price equations alone would admit infinite terms.
 use super::{Candidate, ENode, Live, LiveTable, OpKind, Priced, Settlement, Settling};
@@ -30,16 +30,18 @@ impl<S: Settling> Settlement<'_, S> {
                         matches!(node, ENode::Reduce { .. }) || node.op() == Some(OpKind::If);
                     if graph.children(candidate).iter().any(|c| {
                         c.live == live
-                            || (!discounted
-                                && self
-                                    .pricer
-                                    .rank_floor(self.best[c.live].expect("priced child").0.cost)
-                                    >= old.rank)
+                            || (!discounted && {
+                                let child = self.best[c.live].expect("priced child").0;
+                                self.pricer
+                                    .member_order()
+                                    .floor(child.cost, child.critical_path)
+                                    >= old.key
+                            })
                     }) {
                         continue;
                     }
                     let price = self.pricer.price(candidate, node);
-                    if price.rank < old.rank && self.improve(candidate, price, order, affected)? {
+                    if price.key < old.key && self.improve(candidate, price, order, affected)? {
                         first = false;
                         continue 'round;
                     }
@@ -109,7 +111,7 @@ impl<S: Settling> Settlement<'_, S> {
                 )
             };
             changes.push((old, next, after));
-            if after.rank > before.rank {
+            if after.key > before.key {
                 for (previous, _, _) in changes {
                     let original = self.pricer.price(
                         previous,

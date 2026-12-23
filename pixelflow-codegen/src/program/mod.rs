@@ -34,14 +34,6 @@ pub(crate) struct Lowered {
     pub(crate) traversal: lattice::Traversal,
 }
 
-/// The lane a literal tabulates to, as the `f32` a [`ScheduledOp::Const`]
-/// carries: a real is itself, a true mask is the all-ones lane and a false
-/// mask is zero. The backends key a constant by its bits, so the `f32` here
-/// is the data plane's 32-bit pattern and nothing is read as a number.
-pub(crate) fn lane_pattern(lit: Lit) -> f32 {
-    f32::from_bits(lit.bits())
-}
-
 /// A value in the program (SSA-style).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct ValueId(pub(super) u64);
@@ -74,8 +66,9 @@ pub(crate) enum ScheduledOp {
     /// A fold's binder, read as a value: the counter of the innermost
     /// enclosing loop that binds it.
     Var(Binder),
-    /// Constant value
-    Const(f32),
+    /// A constant, with its sort: the lane is its [`Lit::bits`] on every
+    /// backend, and a shader also reads which of its types the bits are.
+    Const(Lit),
     /// Unary op with input value
     Unary(UnaryOp, ValueId),
     /// Binary op with input values
@@ -108,6 +101,45 @@ pub(crate) enum ScheduledOp {
     /// `umov`/`ldr`/`ins`) into `cvttss2si` + `vbroadcastss [base + idx*4]`.
     /// Index first, base second, as `Gather`.
     Broadcast(ValueId, ValueId),
+    /// The sixteen bytes of a lookup table's row, the four words from the
+    /// word index the first operand holds in lane 0, in every 128-bit lane of
+    /// the vector: what [`ScheduledOp::Shuffle`] reads its entries from. The
+    /// base is the second operand, as for `Broadcast`. Lowered from
+    /// `RawLookup`, whose row index the lane binder does not reach, as its own
+    /// def, so it is placed by the row's variance: out of every loop the row
+    /// does not vary in.
+    TableRow(ValueId, ValueId),
+    /// Each byte of the second operand, whose every byte is below sixteen,
+    /// replaced by that entry of the [`ScheduledOp::TableRow`] the first
+    /// operand is: `RawLookup`'s shuffle.
+    Shuffle(ValueId, ValueId),
+    /// The bits set in each lane of the operand, where the target counts them
+    /// itself; elsewhere `legalize_back` left word arithmetic and no such def
+    /// exists.
+    Popcount(ValueId),
+    /// The unsigned sum of two words, or the greatest word where that is
+    /// smaller, on a target that has the instruction; elsewhere `legalize_back`
+    /// left word arithmetic, as for `Popcount`.
+    SaturatingAdd(ValueId, ValueId),
+    /// The matrix `(m0, m1)` of a `BitMatXor` in the layout the target's
+    /// product reads, for two lanes of each four. Its own def so that it is
+    /// placed by the matrix's variance and not the operand's.
+    MatrixRows(LanePair, ValueId, ValueId),
+    /// `BitMatXor` where the matrix is the same in every lane: the second
+    /// operand by the matrix the first, a [`ScheduledOp::MatrixRows`], holds.
+    /// Either pair's rows do, both being the one matrix.
+    MatrixProduct(ValueId, ValueId),
+    /// `BitMatXor` where each lane has a matrix of its own: the third operand
+    /// by the matrices of the low and the high pair's
+    /// [`ScheduledOp::MatrixRows`].
+    LanewiseMatrixProduct(ValueId, ValueId, ValueId),
+    /// Four columns of a `BitMatOr`'s matrix, one of its two words, in the
+    /// layout the target's product reads. The word is the same in every lane.
+    /// Its own def for the reason `MatrixRows` is.
+    UnionColumns(ValueId),
+    /// `BitMatOr`: the third operand by the matrix whose low and high columns
+    /// are the [`ScheduledOp::UnionColumns`] the first two are.
+    UnionProduct(ValueId, ValueId, ValueId),
     /// Per-call scalar, broadcast from a block: the value at `4 * offset`
     /// from the block whose base is the pointer operand — the link's
     /// uniform block, or the origin's. Not a leaf to the placement, since
@@ -169,6 +201,15 @@ pub(crate) enum ScheduledOp {
         hi: Bound<ValueId>,
         body: ValueId,
     },
+}
+
+/// Two lanes of every four: which ones a [`ScheduledOp::MatrixRows`] holds the
+/// matrices of. A matrix is two words, so one vector of them serves half the
+/// lanes.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LanePair {
+    Low,
+    High,
 }
 
 /// How a [`ScheduledOp::Reduce`] counts and what it carries.
@@ -276,13 +317,16 @@ macro_rules! legal_ops {
 legal_ops! {
     /// One operand in, one lane out.
     UnaryOp { Neg, Abs, Sqrt, Rsqrt, Recip, Floor, Ceil, Round, TruncToInt, IntToFloat }
-    /// Two lanes in, a number or a bit pattern out (`IAdd`, `BitAnd` and
-    /// `BitOr` act on the bits).
-    BinaryOp { Add, Sub, Mul, Div, Min, Max, IAdd, BitAnd, BitOr }
+    /// Two lanes in, a number or a word out (from `IAdd` on, both operands are
+    /// read as words).
+    BinaryOp {
+        Add, Sub, Mul, Div, Min, Max,
+        IAdd, ISub, IMul, IMin, IMax, UMin, BitAnd, BitOr, BitXor,
+    }
     /// Two lanes in, a mask out.
     CompareOp { Lt, Le, Gt, Ge, Eq, Ne }
     /// A lane shifted by an immediate.
-    ShiftOp { Shl, Shr }
+    ShiftOp { Shl, Shr, Sar }
 }
 
 /// A bitwise op on two masks that leaves a mask: the part of [`BinaryOp`] a
@@ -309,9 +353,19 @@ impl BinaryOp {
         let op = match self {
             Self::BitAnd => MaskOp::And,
             Self::BitOr => MaskOp::Or,
-            Self::Add | Self::Sub | Self::Mul | Self::Div | Self::Min | Self::Max | Self::IAdd => {
-                return None;
-            }
+            Self::Add
+            | Self::Sub
+            | Self::Mul
+            | Self::Div
+            | Self::Min
+            | Self::Max
+            | Self::IAdd
+            | Self::ISub
+            | Self::IMul
+            | Self::IMin
+            | Self::IMax
+            | Self::UMin
+            | Self::BitXor => return None,
         };
         Some((op, a?, b?))
     }
@@ -560,22 +614,36 @@ pub(crate) fn operands(sop: &ScheduledOp) -> impl Iterator<Item = ValueId> + use
         // A gather's base is a pointer, read through `pointer_operand`; the
         // index is its one vector operand.
         ScheduledOp::Unary(_, a)
+        | ScheduledOp::Popcount(a)
+        | ScheduledOp::UnionColumns(a)
         | ScheduledOp::ShiftImm(_, a, _)
         | ScheduledOp::Gather(a, _)
-        | ScheduledOp::Broadcast(a, _) => (Some(*a), None, None),
+        | ScheduledOp::Broadcast(a, _)
+        | ScheduledOp::TableRow(a, _) => (Some(*a), None, None),
         ScheduledOp::Write { value, .. } => (Some(*value), None, None),
-        ScheduledOp::Binary(_, a, b) | ScheduledOp::Compare(_, a, b) => (Some(*a), Some(*b), None),
-        ScheduledOp::MulAdd(a, b, c) | ScheduledOp::If(a, b, c) => (Some(*a), Some(*b), Some(*c)),
+        ScheduledOp::Binary(_, a, b)
+        | ScheduledOp::Compare(_, a, b)
+        | ScheduledOp::Shuffle(a, b)
+        | ScheduledOp::SaturatingAdd(a, b)
+        | ScheduledOp::MatrixRows(_, a, b)
+        | ScheduledOp::MatrixProduct(a, b) => (Some(*a), Some(*b), None),
+        ScheduledOp::MulAdd(a, b, c)
+        | ScheduledOp::If(a, b, c)
+        | ScheduledOp::LanewiseMatrixProduct(a, b, c)
+        | ScheduledOp::UnionProduct(a, b, c) => (Some(*a), Some(*b), Some(*c)),
     };
     [a, b, c].into_iter().flatten()
 }
 
 /// The address an operation reads, if it reads one: a gather's, a
-/// broadcast's or a uniform load's base, always a pointer value.
+/// broadcast's, a table row's or a uniform load's base, always a pointer
+/// value.
 /// One at most.
 pub(crate) fn pointer_operand(sop: &ScheduledOp) -> Option<ValueId> {
     match sop {
-        ScheduledOp::Gather(_, base) | ScheduledOp::Broadcast(_, base) => Some(*base),
+        ScheduledOp::Gather(_, base)
+        | ScheduledOp::Broadcast(_, base)
+        | ScheduledOp::TableRow(_, base) => Some(*base),
         ScheduledOp::Uniform(base, _) => Some(*base),
         _ => None,
     }

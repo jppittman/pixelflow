@@ -1,6 +1,6 @@
 //! Event mapping for X11 -> DisplayEvent.
 
-use crate::display::messages::{DisplayEvent, WindowId};
+use crate::display::messages::{DisplayEvent, Surface, WindowId};
 use crate::geometry::{LogicalPoint, PhysicalSize};
 use crate::input::{KeySymbol, Modifiers, MouseButton};
 use std::ffi::c_int;
@@ -51,20 +51,12 @@ pub fn map_event(
                     text,
                 })
             }
-            xlib::ConfigureNotify => {
-                let conf = event.configure;
-                let new_physical =
-                    PhysicalSize::new(conf.width.max(0) as u32, conf.height.max(0) as u32);
-                // Only emit Resized if physical size actually changed
-                if new_physical != window.physical_size {
-                    window.physical_size = new_physical;
-                    Some(DisplayEvent::Resized {
-                        surface: window.surface(),
-                    })
-                } else {
-                    None
-                }
-            }
+            xlib::ConfigureNotify => handle_configure_notify(
+                event.configure,
+                &mut window.physical_size,
+                window.scale_factor,
+                window_id,
+            ),
             xlib::FocusIn => Some(DisplayEvent::FocusGained { id: window_id }),
             xlib::FocusOut => Some(DisplayEvent::FocusLost { id: window_id }),
             xlib::ButtonPress => handle_button_press(
@@ -79,15 +71,11 @@ pub fn map_event(
                 event.button.state,
                 window.scale_factor,
             ),
-            xlib::MotionNotify => {
-                let e = event.motion;
-                let modifiers = extract_modifiers(e.state);
-                Some(DisplayEvent::MouseMove {
-                    id: window_id,
-                    position: LogicalPoint::from_physical(e.x, e.y, window.scale_factor),
-                    modifiers,
-                })
-            }
+            xlib::MotionNotify => Some(handle_motion_notify(
+                event.motion,
+                window_id,
+                window.scale_factor,
+            )),
             _ => None,
         }
     }
@@ -228,6 +216,32 @@ unsafe fn handle_selection_notify(
         xlib::XFree(prop_ret as *mut std::ffi::c_void);
     }
     Some(DisplayEvent::PasteData { selection, text })
+}
+
+fn handle_configure_notify(
+    conf: xlib::XConfigureEvent,
+    physical_size: &mut PhysicalSize,
+    scale_factor: f64,
+    id: WindowId,
+) -> Option<DisplayEvent> {
+    let new_physical = PhysicalSize::new(conf.width.max(0) as u32, conf.height.max(0) as u32);
+    // Only emit Resized if physical size actually changed
+    if new_physical == *physical_size {
+        return None;
+    }
+    *physical_size = new_physical;
+    Some(DisplayEvent::Resized {
+        surface: Surface::from_physical(id, new_physical, scale_factor),
+    })
+}
+
+fn handle_motion_notify(e: xlib::XMotionEvent, id: WindowId, scale_factor: f64) -> DisplayEvent {
+    let modifiers = extract_modifiers(e.state);
+    DisplayEvent::MouseMove {
+        id,
+        position: LogicalPoint::from_physical(e.x, e.y, scale_factor),
+        modifiers,
+    }
 }
 
 fn map_button(button: u32) -> Option<MouseButton> {
@@ -474,6 +488,20 @@ mod tests {
         e
     }
 
+    fn configure_event(width: i32, height: i32) -> xlib::XConfigureEvent {
+        let mut e: xlib::XConfigureEvent = unsafe { std::mem::zeroed() };
+        e.width = width;
+        e.height = height;
+        e
+    }
+
+    fn motion_event(x: i32, y: i32) -> xlib::XMotionEvent {
+        let mut e: xlib::XMotionEvent = unsafe { std::mem::zeroed() };
+        e.x = x;
+        e.y = y;
+        e
+    }
+
     #[test]
     fn x11_button_press_and_release_map_left_middle_right_and_extra_buttons() {
         let cases = [
@@ -541,6 +569,46 @@ mod tests {
     }
 
     #[test]
+    fn configure_notify_emits_logical_points_and_device_frame_size() {
+        use crate::geometry::LogicalSize;
+
+        for (scale, phys_w, phys_h, logical_w, logical_h) in [
+            (1.0, 800, 600, 800, 600),
+            (1.25, 1000, 750, 800, 600),
+            (1.5, 1200, 900, 800, 600),
+            (2.0, 1600, 1200, 800, 600),
+        ] {
+            let mut physical_size = PhysicalSize::default();
+            let event = handle_configure_notify(
+                configure_event(phys_w, phys_h),
+                &mut physical_size,
+                scale,
+                WindowId::PRIMARY,
+            );
+            let expected_physical = PhysicalSize::new(phys_w as u32, phys_h as u32);
+            assert_eq!(physical_size, expected_physical);
+            let Some(DisplayEvent::Resized { surface }) = event else {
+                panic!("expected Resized event for scale {scale}");
+            };
+            assert_eq!(surface.id, WindowId::PRIMARY);
+            assert_eq!(surface.logical, LogicalSize::new(logical_w, logical_h));
+            assert_eq!(surface.physical, expected_physical);
+            assert_eq!(surface.scale, scale);
+
+            // Duplicate ConfigureNotify with identical device dimensions emits nothing.
+            assert!(
+                handle_configure_notify(
+                    configure_event(phys_w, phys_h),
+                    &mut physical_size,
+                    scale,
+                    WindowId::PRIMARY,
+                )
+                .is_none()
+            );
+        }
+    }
+
+    #[test]
     fn x11_pointer_events_scale_physical_pixels_to_logical_points_across_dpi_scales() {
         let cases = [
             (1.0, (200, 320), LogicalPoint::new(200, 320)),
@@ -551,6 +619,16 @@ mod tests {
         ];
 
         for (scale, (px, py), expected) in cases {
+            let motion = handle_motion_notify(motion_event(px, py), WindowId::PRIMARY, scale);
+            assert!(matches!(
+                motion,
+                DisplayEvent::MouseMove {
+                    id: WindowId::PRIMARY,
+                    position,
+                    ..
+                } if position == expected
+            ));
+
             let click = button_event(1, px, py);
             assert!(matches!(
                 handle_button_press(click, WindowId::PRIMARY, 0, scale),

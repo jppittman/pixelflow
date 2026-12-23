@@ -25,6 +25,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
   The **data** plane is the opposite and stays narrow on purpose: `f32` lanes, `u32` pixels, ISA-defined encoding fields (`imm12`, `rel32`, register numbers). Those widths are dictated by the hardware or the format, not chosen by us, and they are what the SIMD work is for.
 
+- **Arithmetic is finite, and `f32` is a choice.** Integer, bit-matrix and finite-field (GF(2), GF(2⁸)) arithmetic are first-class in pixelflow, for pixels, for training on CPU, and above all for the compiler's own evaluation of its cost matrix. **This is settled: do not re-argue it, and do not default to `f32` or ask for proof that integers belong.** Read `docs/language/2026-12-22-arithmetic-is-finite.md` before touching arithmetic; §0 is the rulings and §6 the objections already answered. What gets broken most easily:
+  - *The type names the algebra.* Use only the laws that algebra has. Integers mod 2³² are a ring, not a field (2 has no inverse). `min`/`max` distribute over saturating unsigned `+`, not over wrapping `+`.
+  - *Dependency and reachability are OR of ANDs.* XOR of ANDs, which is what GFNI computes, cancels a pair of paths and drops a real dependency.
+  - *Tables and matrices are operands*, replaced without a recompile. The cost model picks among low-level operations; an operation does not inspect its table to pick instructions.
+  - *Rounding is an explicit step.* In an exact algebra, forms that differ by a tolerance are separate candidates and never share an e-class.
+
 - **Denote before you build.** Say what a thing *means* — as a mathematical object, in the type system — before writing the code that manipulates it. Design is choosing the denotation; the implementation is then obliged to it. Where this codebase is good, it already works this way: `Lattice`/`DiscreteManifold` are a representable functor whose law is written down (`index(collapse(f)) = f`), and that law is *why* a buffer can BE a manifold rather than merely back one.
 
   Where it is bad, the meaning lives in a comment instead of a type, and every such place has cost us a bug. One `f32` lane carries continuous values, integers, and bit patterns at once — `OpKind::is_bitwise_domain()` exists to recover at runtime what a type would have given for free, and a mask (all-ones, i.e. NaN read as a number) is one careless fold away from corruption. `Var(u8)` means a coordinate axis or a reduce binder depending on magic ranges — it used to mean a manifold-param slot as well, and that third meaning went out with the macro parameter that needed it. `push_reduce` encodes an `OpKind` as a `Const(f32)`. Each convention held right up until the optimizer grew strong enough to violate it — **a convention written in a comment is an invariant something else will eventually break.**
@@ -69,11 +75,13 @@ literal: `Lit::Mask(bool)` (`pixelflow-ir/src/lit.rs`), beside `Lit::Real(f32)`,
 and the folder's comparison arms yield one. A mask is never spelled as a float,
 the e-graph keys a constant by its typed value, so a true mask and the NaN that
 shares its lane are two e-classes, and the backend is the one place a mask
-becomes bits (`Lit::bits`). What still rides in a real lane by convention is
-the integer domain — `TruncToInt`, `IAdd`, the shifts, and `BitAnd`/`BitOr` on
-two reals in the exp/log lowering — and `OpKind::is_bitwise_domain()` marks
-those so the folder's "refuse non-finite results" guard exempts them; it lasts
-until those results have a type of their own.
+becomes bits (`Lit::bits`). A word is its own literal too: `Lit::Int(i32)`, which
+is what `TruncToInt`, `Bits`, the integer ops, the shifts and `BitAnd`/`BitOr` of
+two words fold to, and only `Bits` takes a real's bits as a word. The folder's
+"refuse non-finite results" guard therefore sees only reals, and
+`OpKind::is_bitwise_domain()` matters to it for `If` alone, which hands a
+non-finite arm through; `Float` of a word that reads as an infinity or a NaN is
+left unfolded. The predicate lasts until every node has a type of its own.
 
 Behavior that differs by target, because the instructions do:
 
@@ -389,13 +397,15 @@ All errors must be explicitly handled. No silent failures.
 ### SIMD Backend Selection
 
 Decided once per process, at the first compile, by `pixelflow_codegen::isa::detect()`
-(`pixelflow-codegen/src/isa/`): on x86-64 the widest of AVX-512 (needs `avx512f`
-and `avx512dq`) and AVX2 (needs `avx2` and `fma` — the floor; a host below it is
+(`pixelflow-codegen/src/isa/`): on x86-64 the widest of AVX-512 (needs `avx512f`,
+`avx512dq` and `avx512bw`) and AVX2 (needs `avx2` and `fma` — the floor; a host below it is
 refused with the missing feature named), on aarch64 NEON. There is no SSE2 tier
-and no scalar fallback. `PIXELFLOW_ISA=avx2|avx512|neon` picks a narrower tier
-the host can also run (diagnosis, and how `xtask isa-matrix` runs both x86
-backends on one machine); naming one the host cannot run is refused, never
-downgraded. The width follows the tier (`pixelflow_codegen::jit_vector_bytes()`)
+and no scalar fallback. GFNI, which no tier implies, is probed on its own, and the
+tier plus that extension is the *target*. `PIXELFLOW_ISA=avx2|avx2+gfni|avx512|avx512+gfni|neon`
+names a target exactly (a bare tier has no extension) among those
+the host can run (diagnosis, and how `xtask isa-matrix` runs every x86
+target on one machine); naming one the host cannot run is refused, never
+downgraded. Ahead-of-time code uses only what its tier guarantees (`aot.rs`). The width follows the tier (`pixelflow_codegen::jit_vector_bytes()`)
 and nothing else in the workspace holds one. See
 docs/codegen/2026-09-22-the-isa-is-decided-at-startup.md.
 
@@ -562,8 +572,8 @@ handle.send(Message::Data(MyDataMsg))?;           // Lowest (backpressure)
 
 ## Debugging Pitfalls
 
-- **Different kernels on two machines**: the tier is the CPU's, so an AVX-512 host and an AVX2 host emit different code by design. `PIXELFLOW_ISA=avx2` on the wider host reproduces the narrower one; the `pixelflow-pipeline` journal's fingerprint records the tier a measurement ran on.
-- **Unexpectedly slow**: the tier is not a build setting, so `RUSTFLAGS`/`target-cpu` change nothing about the emitted kernels. Check `PIXELFLOW_ISA` is not set to a narrower tier than the host has; `core-term` logs the tier it selected at startup. There is no scalar tier to "fall back" to — see `xtask isa-matrix`.
+- **Different kernels on two machines**: the tier is the CPU's, so an AVX-512 host and an AVX2 host emit different code by design. `PIXELFLOW_ISA=avx2` on the wider host reproduces the narrower one, and `PIXELFLOW_ISA=avx512` a host with no GFNI; the `pixelflow-pipeline` journal's fingerprint records the target a measurement ran on.
+- **Unexpectedly slow**: the tier is not a build setting, so `RUSTFLAGS`/`target-cpu` change nothing about the emitted kernels. Check `PIXELFLOW_ISA` is not set to a narrower tier than the host has; `core-term` logs the target it selected at startup. There is no scalar tier to "fall back" to — see `xtask isa-matrix`.
 - **"this CPU lacks `avx2`" at startup**: the floor. The JIT emits AVX2+FMA or AVX-512 on x86-64 and nothing narrower; the refusal names the feature, and there is no override that lowers it.
 - **Cocoa main thread panic**: Ensure `pixelflow_runtime::run()` called from `fn main()`, not a spawned thread.
 - **Looking for `Field`**: there is none. pixelflow-core holds no vector; the width is the JIT's (`pixelflow_codegen::jit_vector_bytes()`). Compose `Kernel` values and collapse them; there is no per-batch value to hold.
@@ -574,7 +584,7 @@ handle.send(Message::Data(MyDataMsg))?;           // Lowest (backpressure)
 ## Execution Notes
 
 - **Hot paths:** the loop nest is inside the emitted code — one collapse call per stripe, not one per row or per SIMD batch
-- **Glyph caching:** a glyph bakes once to a discrete kernel and is evaluated as one (`fonts/cache.rs`)
+- **Glyph caching:** a glyph bakes once into a tile of the glyph atlas, which the cell-grid kernel samples (`fonts/atlas.rs`)
 - **Glyph coverage:** the exact area of the pixel under ink, `min(|Σ_p σ_p·A_p|, 1)` — one fold over a table of monotone quadratic arcs, each piece's area `A_p` written in closed form (`fonts/loop_blinn.rs`, `RisingArc::pixel_area`; `fonts/monotone.rs`). Nothing integrates: the IR, the e-graph and `kernel!` have no integral (deleted 2026-09-29 — a closed form is a formula to write down, not a derivation to rediscover under a saturation budget). The closed form bakes the ±½ pixel in the kernel's frame, so a glyph kernel is correct under translation only — a scaling `at` covers a pixel of the wrong size
 - **Antialiasing:** is the area — no ramp, no distance. `Kernel::dx()`/`dy()` remain the symbolic derivatives, resolved before emission, for a kernel that does ramp on a distance
 - **One kernel per scene:** four channel kernels compile together, so shared geometry is emitted once

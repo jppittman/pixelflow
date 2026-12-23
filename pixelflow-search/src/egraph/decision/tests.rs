@@ -148,6 +148,8 @@ fn graph_keys_include_exploration_and_exclude_extraction_and_observers() {
     model.costs.set_cost(OpKind::Sin, 99);
     model.costs = model.costs.with_unknown_trips(1);
     model.extraction_mut().member.local = 8;
+    model.extraction_mut().member.critical_path = 1;
+    model.extraction_mut().member_tie.critical_path = 0;
     model.extraction_mut().run_shared.fixed = 3;
     model.extraction_mut().product.work = 0;
     model.traversal.frame.invocations = 7;
@@ -212,6 +214,8 @@ fn replay_of_stock_rows_leaves_the_sweep_and_extraction_unchanged() {
     assert!(log.iter().any(|s| matches!(s, Site::Match(..))));
     assert!(log.iter().any(|s| matches!(s, Site::TreeMember(..))));
     assert!(log.iter().any(|s| matches!(s, Site::SharedMember(..))));
+    assert!(log.iter().any(|s| matches!(s, Site::TreeMemberTie(..))));
+    assert!(log.iter().any(|s| matches!(s, Site::SharedMemberTie(..))));
 }
 
 #[test]
@@ -348,7 +352,11 @@ fn expression_features_order_classes_and_members_independently() {
         ]
     );
     model.exploration.class.members = 1;
+    assert_eq!(run(&model).2, [first[2], first[0], first[1]]);
+    model.exploration.class.members = 0;
     model.exploration.scan.distinct = 1;
+    assert_eq!(run(&model).2, [first[1], first[0], first[2]]);
+    model.exploration.class.members = 1;
     assert_eq!(
         run(&model).2,
         [
@@ -390,6 +398,73 @@ fn member_rank_changes_the_witness_without_becoming_its_price() {
     assert!(only.report.shared_pass.is_none());
     m.extraction_mut().keep_tree.fixed = 2;
     assert!(extract_dag(&g, root, &m.costs).report.shared_pass.is_some());
+}
+
+#[test]
+fn path_breaks_work_ties_only_when_the_matrix_requests_it() {
+    let mut g = EGraph::new();
+    let [a, b, c, d] = [0, 1, 2, 3].map(|i| g.add(ENode::Var(i)));
+    let ab = g.add(ENode::apply(OpKind::Add, &[a, b]));
+    let abc = g.add(ENode::apply(OpKind::Add, &[ab, c]));
+    let serial = g.add(ENode::apply(OpKind::Add, &[abc, d]));
+    let cd = g.add(ENode::apply(OpKind::Add, &[c, d]));
+    let balanced = g.add(ENode::apply(OpKind::Add, &[ab, cd]));
+    let root = g.union(serial, balanced);
+    let parent = g.add(ENode::apply(OpKind::Abs, &[root]));
+    g.rebuild();
+
+    let (mut stock, _) = observed();
+    stock.costs.set_cost(OpKind::Add, 4);
+    stock.costs.set_cost(OpKind::Abs, 1);
+    let check = |m: &SearchModel, expected_path, expected: [member::Key; 2]| {
+        let dag = extract_dag(&g, parent, &m.costs);
+        assert_eq!((dag.total_cost, dag.dag_cost), (13, 13));
+        assert_eq!(dag.critical_path, expected_path);
+        let expected_choice = usize::from(expected[1] < expected[0]);
+        assert_eq!(dag.choices[root.index()], Some(expected_choice));
+        #[cfg(feature = "provenance-journal")]
+        {
+            let report = crate::egraph::witness::trace(&g, parent, &m.costs, LatticeShape::POINT);
+            for pass in [report.tree, report.shared.expect("shared pass")] {
+                assert_eq!(pass.table.key_of(root, 0), Some(expected[0]));
+                assert_eq!(pass.table.key_of(root, 1), Some(expected[1]));
+                assert_eq!(pass.table.is_tie(root), expected[0] == expected[1]);
+                assert_eq!(pass.choices[root.index()], Some(expected_choice));
+                assert_eq!(pass.cost.critical_path, expected_path);
+            }
+        }
+    };
+    check(&stock, 9, [[12, 12], [12, 8]]);
+    // With both scores tied the earlier, serial witness survives.
+    let tie = stock
+        .reweighted([(("costs.extraction.member_tie", "critical_path"), 0)])
+        .unwrap();
+    check(&tie, 13, [[12, 0], [12, 0]]);
+    // Moving path into the primary score changes the witness. Its
+    // weighted score never becomes the work or latency of its parent.
+    let primary = tie
+        .reweighted([(("costs.extraction.member", "critical_path"), 7)])
+        .unwrap();
+    check(&primary, 9, [[96, 0], [68, 0]]);
+}
+
+#[test]
+fn both_member_bounds_use_the_configured_rows() {
+    let mut m = SearchModel::default();
+    let e = m.extraction_mut();
+    assert_eq!(e.member_order().floor(13, 9), [13, 9]);
+    e.member = member::Weights {
+        critical_path: 3,
+        local: 99,
+        ..member::Weights::ZERO
+    };
+    e.member_tie = member::Weights {
+        work: 5,
+        dependencies: 91,
+        ..member::Weights::ZERO
+    };
+    // A child's local work and dependencies are not lower bounds for its parent.
+    assert_eq!(e.member_order().floor(13, 9), [27, 65]);
 }
 
 #[test]
@@ -508,6 +583,8 @@ fn runtime_reuses_a_graph_on_repricing_and_resaturates_for_a_new_policy() {
         rows.iter().any(|site| matches!(site, Site::Rule(_)))
     };
     assert!(run(&model), "cold graph");
+    model.extraction_mut().member_tie.critical_path = 0;
+    assert!(!run(&model), "a new tie policy must reuse the graph");
     model.costs.set_cost(OpKind::Sin, 123);
     model.extraction_mut().guard.extra = 1;
     model.extraction_mut().choice.tree = 2;

@@ -694,7 +694,7 @@ mod tests {
     /// the same node as a shift by `+0.0`, not a declined one.
     #[test]
     fn a_shift_by_negative_zero_is_a_shift_by_the_count_zero() {
-        for op in [OpKind::Shl, OpKind::Shr] {
+        for op in [OpKind::Shl, OpKind::Shr, OpKind::Sar] {
             let mut arena = ExprArena::new();
             let x = arena.push_var(0);
             let (negative, positive) = (arena.push_const(-0.0), arena.push_const(0.0));
@@ -724,7 +724,7 @@ mod tests {
     /// hold what the emitter would refuse, and the term compiles unoptimized.
     #[test]
     fn a_shift_by_anything_but_a_valid_literal_is_declined() {
-        for op in [OpKind::Shl, OpKind::Shr] {
+        for op in [OpKind::Shl, OpKind::Shr, OpKind::Sar] {
             let direction = ShiftDirection::of(op).expect("a shift");
             for count in [-1.0, 0.5, 32.0, 33.0, 256.0, f32::NAN, f32::INFINITY] {
                 let mut arena = ExprArena::new();

@@ -72,7 +72,7 @@ impl Polynomial {
                 (ExprData::Var(0), []) => add(&mut out, ([0, 1, 0], 1), m)?,
                 (ExprData::Var(1), []) => add(&mut out, ([0, 0, 1], 1), m)?,
                 (ExprData::Const(lit), []) => {
-                    let v = lit.real().ok_or("a mask cannot serve as an index")?;
+                    let v = lit.real().ok_or("only a real can serve as an index")?;
                     if v.abs() > Fold::EXACT_BOUND as f32 || (v as i64) as f32 != v {
                         return Err("expected an exact integer coefficient");
                     }

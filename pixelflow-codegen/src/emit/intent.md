@@ -5,14 +5,17 @@
 [Module map](../../../docs/MODULES.md) · [Target boundary](../intent.md) · [Machine and backend traits](mod.rs)
 
 ## Owns
-- [Machine dispatch](mod.rs) chooses `Avx2`, `Avx512` or `Neon` from the supplied [ISA](../isa/intent.md).
+- [Machine dispatch](mod.rs) chooses `Avx2`, `Avx512` or `Neon` from the supplied [target](../isa/intent.md).
   Each `IsaBackend` supplies a lane representation, a [register file](register_file.rs),
   instructions over `Stage`, constraints, constant data and encoding.
 - [Native selection](select.rs) implements the [shared selector](../selection.rs) over machine values.
   [Allocation](regalloc/intent.md) binds these to locations. `Assemble` resolves
   [labels and displacements](asm.rs) and writes the instruction stream and pool.
 - [AVX2](avx2.rs) and [AVX-512](avx512.rs) share [x86 encoding](x86_64.rs).
-  [AArch64](aarch64.rs) supplies NEON. [Executable storage](executable.rs) owns native page lifetimes.
+  [AArch64](aarch64.rs) supplies NEON. `IsaBackend::NATIVE` names the optional word
+  operations a tier has instructions for: `Lookup` on every tier, `Popcount` and `UAddSat` on NEON, and `BitMatOr`
+  on x86 as two `vpshufb` over the ors of its columns. `native_ops(target)` adds what `feature_ops` gives each of the target's
+  optional features: `BitMatXor` for GFNI (`vgf2p8affineqb`) and `Popcount` for VPOPCNTDQ (`vpopcntd`, AVX-512 only). [Executable storage](executable.rs) owns native page lifetimes.
 
 ## Never
 - Optimization, the traversal and branch ownership are settled by the [pipeline](../pipeline.rs)
@@ -21,7 +24,10 @@
   An encoder borrows `In`, `Out` or `InOut`. A fixed field in an instruction word creates no extra operand.
 
 ## Contract
-- `machine` supplies the lane count to the front and runs `Select<Native<B>> → LinearScan → Assemble`.
+- `machine` supplies the lane count and `native_ops` to the front. [Legalization](../../../pixelflow-ir/src/passes/words.rs)
+  writes an optional operation outside that set, or a lookup or `BitMatOr` whose table varies by lane, as word
+  arithmetic. A fold's step is no node, so [selection](../selection.rs) expands a saturating one itself.
+  Every other word operation reaches the encoder as itself. `machine` then runs `Select<Native<B>> → LinearScan → Assemble`.
   `Function` carries typed operands. `Selected` and `Bound` distinguish the two instruction stages.
 - The low-level `compile` returns a `CompileResult` with traffic observations.
   `CompiledKernel::call` takes context, output address and pitch for the entire extent.
@@ -35,6 +41,9 @@
 - [Large context offsets](../../tests/context_past_imm12.rs), [stack probing](../../tests/stack_probe.rs),
   [x86 edge cases](../../tests/edges_x86_64.rs) and the [collapse ABI](../../tests/collapse_abi_smoke.rs)
   exercise emitted instructions through calls.
+- [Word-domain tests](../../tests/word_domain_jit.rs) compare word arithmetic, bit counts and bit matrices with Rust's integer
+  arithmetic, bit for bit. Encoder tests in [x86](x86_64.rs) and [the machine module](mod.rs) check the
+  VEX, EVEX and NEON bytes of word, table and bit matrix operations against the assembler's.
 
 ## Behind
 - The CPU [lattice traversal](../program/lattice.rs) is constructed upstream of instruction selection.

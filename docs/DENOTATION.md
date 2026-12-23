@@ -67,6 +67,14 @@ T ::= R | D → T                      a kernel is a value of arrow type
   refused by name at bake. Rust can carry `w, h` in the type only with const
   generics, which would forbid runtime-sized frames.
 
+**Arithmetic is finite, and the type names the algebra.** The same bits carry
+several exact algebras: GF(2), the Boolean semiring, GF(2⁸), integers mod 2ⁿ,
+saturating unsigned integers. `f32` is one more, and the only one that is not
+at least a semiring. An optimizer rule is an equality where the algebra has
+that law. `Real` is a choice a program or the compiler makes, never the
+default for want of an alternative
+([arithmetic is finite](language/2026-12-22-arithmetic-is-finite.md)).
+
 **Totality is the root axiom.** The language is strongly normalizing: no
 `fix`, no `while`, no recursion, no `mut`, and no trip count or extent that is
 a function of a coordinate or of a lattice binder. A fold's bounds are values
@@ -154,12 +162,17 @@ Decided in: `archive/plans/2026-09-06-lattice-is-the-index.md`,
 ⟦Reduce{⊕, i ∈ [lo, hi), body}⟧ = ⊕_{i ∈ [lo, hi)} ⟦body⟧[i]
 ```
 
-`⊕` is a monoid (`+`, `×`, `min`, `max`, `∧`, `∨`); each bound is a literal,
+`⊕` is a monoid (`+`, `×`, `min`, `max` on reals, `∧`, `∨` on masks, and `+`
+mod 2³², exclusive or and or on words, all from `0`; the or of words is `∨`
+itself, `ANY`'s bitwise or of lanes, whose identity is the same zero bits,
+and on words read as unsigned costs, `+` stopping at `2³² − 1`, from `0`, and
+`min`, from `2³² − 1`); each bound is a literal,
 which the node holds, or a term, a child after the body, fixed before the
 lattice is traversed and reading no coordinate and no lattice binder; the
 equation holds where every bound is a count, an integer in `0..=2²⁴`, and a
 fold over `+`, `×`, `min` or `max` with a bound that is none (a fraction, a
-negative, NaN, an infinity) is NaN, while `∧`, `∨` take literal bounds only;
+negative, NaN, an infinity) is NaN, while a mask or a word fold, with no NaN
+to answer with, takes literal bounds only;
 the monoid, the binder and the literal bounds are the node's identity, so
 hash-consing is on exactly the fold's meaning. `⊕` over a set has no
 accumulator and no order: that absence is what lets the e-graph reassociate
@@ -352,6 +365,20 @@ evaluating a kernel runs arithmetic or reads a table.
   not its own rule; it is `index(collapse(f)) = f`.
 - **No `Dwrt` of a discrete kernel.** Differentiating `D ∘ floor` is
   differentiating a step function; refused by name for now.
+- **A table of words is a discrete kernel `L → Int`**, and a byte table is
+  one whose row is sixteen bytes: `Lookup(T, r, x)` is the word whose byte
+  `k` is `T(r)[x_k & 15]`, the row floored and clamped as any lift is. The
+  table is an operand, captured or bound per call, never compiled in; a
+  backend realizes it as a byte shuffle against a row it loads once where the
+  row is the same in every lane, and as word arithmetic everywhere else.
+  Resampling it is a type error, and the planner never offers it.
+- **A bit matrix is two words, and a word is any word.** `(m₀, m₁)` is the 8×8
+  matrix whose column `c`, the image of the byte `1 << c`, is byte `c` of the
+  two, `m₀` first and least significant byte first; bit `r` of a column is row
+  `r`. Applied to each byte of a word it has two products, named apart: the
+  exclusive or of the columns a byte picks (GF(2)) and their or (the Boolean
+  semiring). In either, `A·B` is `A` applied to `B`'s two words, so a product
+  of matrices is no op, and `(A·B)·x = A·(B·x)`.
 
 Decided in: `language/2026-10-15-kernels-evaluate-kernels.md` §2.
 
@@ -486,7 +513,8 @@ Decided in: `archive/plans/2026-09-02-optimizer-api.md`,
    returns `Mask`, `If` demands one, `BitAnd` is `Mask × Mask` or
    `Int × Int`, `floor`/`TruncToInt` are the only bridges `Real → Int`, and
    rules are sort-preserving. A constant already has its sort (`Lit::Real`,
-   `Lit::Mask`); `OpKind::is_bitwise_domain()` and the folder's non-finite
+   `Lit::Int`, `Lit::Mask`), and the folder refuses an operand of the wrong one;
+   `OpKind::is_bitwise_domain()` and the folder's non-finite
    exemption are the runtime recovery of what the sort on nodes makes
    unbuildable, and the mask that leaks through a `bool` entry's `&Kernel` is
    the open bug the sort closes.
@@ -528,7 +556,10 @@ assemble : assembly program → binary          stateless; encode is total and m
 - **The ISA tier is a property of the process.** Decided once, at startup,
   by CPUID: AVX2+FMA is the floor and AVX-512 is taken where the host has it
   on x86-64; NEON on aarch64; a host below the floor is refused naming the
-  missing feature. The one width in the workspace is the tier's, and nothing
+  missing feature. A CPU feature no tier implies (GFNI, VPOPCNTDQ) is optional; a
+  tier and a set of the optional features it can have is the target, code is
+  a function of it, and code linked at build time is for a tier with none.
+  The one width in the workspace is the tier's, and nothing
   outside the emitters names a lane. "Take what the hardware gives, and
   never hand-roll something worse": edge IEEE conformance is not on offer,
   and portable code does not depend on a platform-divergent row.
@@ -560,13 +591,14 @@ Each of these was once a thing here. The date is when it stopped.
 | variance as a type parameter (`Varying`/`Uniform` wrappers) | a computed factorization | 2026-09 |
 | a learned extraction cost model | the latency prior, with a `Reranker` seam | 2026-09-01 |
 | a lattice traversal baked into the IR as folds | the CPU backend's own pass chain | 2026-10-15 |
+| `f32` as the default number, for pixels or inside the compiler | one algebra among several, chosen by cost | 2026-12-22 |
 | `matmul` as a primitive | a fold over a shared bound index | never was |
 
 ## 12. Where each decision lives
 
 | section | decided in |
 |---|---|
-| 1 language, types | kernels-evaluate-kernels §2; totality-and-the-cost-model; the-language-is-kernel |
+| 1 language, types | kernels-evaluate-kernels §2; arithmetic-is-finite; totality-and-the-cost-model; the-language-is-kernel |
 | 2 application, names | lattice-is-the-index; composition-is-linking; one-name-bound-later; uniform-slot-identity |
 | 3 fold | a-fold-is-a-node; a-surviving-reduce-is-a-loop; an-integral-is-a-fold; a-glyph-is-a-formula |
 | 4 mask, If | kernels-evaluate-kernels §1; selection-is-a-phase §0.12–§0.13; CLAUDE.md |

@@ -24,6 +24,7 @@ use pixelflow_ir::{ExprData, LatticeShape, Node, ShiftCount, SideTable, Term};
 
 use super::and_or::Frozen;
 use super::cost::CostFunction;
+use super::decision::member;
 use super::extract::{
     Canonical, ChoiceCost, ExtractionObjective, Insertion, Priced, Pricing, Selection,
     StageRecorder, TieBreak, extract_recorded,
@@ -45,8 +46,10 @@ pub struct CandidateTable {
     pub cost: Vec<Vec<usize>>,
     /// `own[class][idx]` — that candidate's weighted own cost.
     pub own: Vec<Vec<usize>>,
-    /// Candidate scores under the active member policy. Gaps are unpriced.
+    /// Primary scores under the active member policy. Gaps are unpriced.
     pub ranks: Vec<Vec<Option<u128>>>,
+    /// Corresponding secondary scores used to break primary ties.
+    pub tie_ranks: Vec<Vec<Option<u128>>>,
     /// The index the class settled on.
     pub settled: Vec<Option<usize>>,
 }
@@ -57,6 +60,7 @@ impl CandidateTable {
             cost: vec![Vec::new(); n],
             own: vec![Vec::new(); n],
             ranks: vec![Vec::new(); n],
+            tie_ranks: vec![Vec::new(); n],
             settled: vec![None; n],
         }
     }
@@ -69,40 +73,47 @@ impl CandidateTable {
         Some(self.cost[class.index()][idx])
     }
 
-    /// The actual ranking score, independent of work passed to parents.
+    /// Primary score, independent of work passed to parents.
     #[must_use]
     pub fn rank_of(&self, class: EClassId, idx: usize) -> Option<u128> {
         self.ranks.get(class.index())?.get(idx).copied().flatten()
     }
 
-    /// Whether two or more priced candidates have the selected rank.
+    /// Full comparison key, or None for a member that was never priced.
+    ///
+    /// # Panics
+    /// A corrupted witness lost the secondary score of a priced member.
+    #[must_use]
+    pub fn key_of(&self, class: EClassId, idx: usize) -> Option<member::Key> {
+        let rank = self.rank_of(class, idx)?;
+        let tie = self.tie_ranks[class.index()][idx].expect("priced member must have both scores");
+        Some([rank, tie])
+    }
+
+    /// True when the extraction policy leaves a tie for the structural order.
     #[must_use]
     pub fn is_tie(&self, class: EClassId) -> bool {
         let Some(idx) = self.settled.get(class.index()).copied().flatten() else {
             return false;
         };
         let best = self
-            .rank_of(class, idx)
-            .expect("settled candidate must have a rank");
-        self.ranks[class.index()]
-            .iter()
-            .flatten()
-            .filter(|&&r| r == best)
-            .count()
-            > 1
+            .key_of(class, idx)
+            .expect("settled candidate must have a key");
+        (0..self.ranks[class.index()].len())
+            .any(|i| i != idx && self.key_of(class, i) == Some(best))
     }
 }
 
 impl StageRecorder for CandidateTable {
     fn candidate(&mut self, class: EClassId, idx: usize, price: &Priced) {
-        let Priced {
-            cost, own, rank, ..
-        } = *price;
-        let row = &mut self.ranks[class.index()];
-        if row.len() <= idx {
-            row.resize(idx + 1, None);
+        let Priced { cost, own, key, .. } = *price;
+        for (table, score) in [&mut self.ranks, &mut self.tie_ranks].into_iter().zip(key) {
+            let row = &mut table[class.index()];
+            if row.len() <= idx {
+                row.resize(idx + 1, None);
+            }
+            row[idx] = Some(score);
         }
-        row[idx] = Some(rank);
         let row = &mut self.cost[class.index()];
         if row.len() <= idx {
             row.resize(idx + 1, usize::MAX);
@@ -649,6 +660,12 @@ mod tests {
         let tree = trace(&g, root, &m.costs, shape).tree;
         assert_ne!(tree.table.cost_of(root, 0), tree.table.cost_of(root, 1));
         assert_eq!(tree.table.rank_of(root, 0), Some(0));
+        assert_eq!(tree.table.rank_of(root, 1), Some(0));
+        assert_ne!(tree.table.key_of(root, 0), tree.table.key_of(root, 1));
+        assert!(!tree.table.is_tie(root));
+        m.extraction_mut().member_tie = member::Weights::ZERO;
+        let tree = trace(&g, root, &m.costs, shape).tree;
+        assert_eq!(tree.table.key_of(root, 0), Some([0, 0]));
         assert!(tree.table.is_tie(root));
     }
 
@@ -661,8 +678,9 @@ mod tests {
             1,
             &Priced {
                 cost: usize::MAX,
+                critical_path: 0,
                 own: 0,
-                rank: u128::MAX,
+                key: [u128::MAX; 2],
                 var: pixelflow_ir::Variance::CONST,
             },
         );

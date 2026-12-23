@@ -9,6 +9,7 @@
 - The Metal dialect of [shared shader selection](../shader.rs), grid coordinates, plane and texture
   stores, table bindings and dispatch. The [Objective-C bridge](device.m) manages the device,
   buffers, command completion and GPU execution timing behind the Rust handles.
+- Input tables are bound as words (`uint`). A real read reinterprets the word it loaded.
 - `PixelCost` prices the frame and candidate tiles from [search](../../../pixelflow-search/src/runtime/tiles.rs).
   `TilePlan::work` supplies the live operation inventory. The target prices the visits
   for its schedule before the [traversal comparison](../../../pixelflow-search/src/runtime/tiles/traversal.rs).

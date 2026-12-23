@@ -114,10 +114,10 @@ impl X86 for Avx2 {
     fn sign_mask(b: &mut Builder<Self>, sign: Sign) -> Result<Value<Vector>, CompileError> {
         x86_64::constant(
             b,
-            f32::from_bits(match sign {
+            match sign {
                 Sign::Negate => 0x8000_0000,
                 Sign::Magnitude => 0x7FFF_FFFF,
-            }),
+            },
         )
     }
 
@@ -194,7 +194,7 @@ impl X86 for Avx2 {
         op: LaneOp<Value<Vector>>,
     ) -> Result<Value<Vector>, CompileError> {
         Ok(match op {
-            LaneOp::Const(value) => x86_64::constant(b, value)?,
+            LaneOp::Const(value) => x86_64::constant(b, value.bits())?,
             // The bytes `0..8` in through a general register, widened to
             // dwords, converted.
             LaneOp::Lanes => {
@@ -266,6 +266,17 @@ impl X86 for Avx2 {
                 gathered
             }
             LaneOp::Broadcast { base, index } => x86_64::broadcast(b, base, index),
+            LaneOp::TableRow { base, index } => x86_64::table_row(b, base, index),
+            LaneOp::Shuffle { table, x } => x86_64::shuffle(b, table, x),
+            LaneOp::Popcount(_) => crate::selection::not_native("a bit count"),
+            LaneOp::SaturatingAdd(..) => crate::selection::not_native("a saturating add"),
+            LaneOp::MatrixRows { pair, m0, m1 } => x86_64::matrix_rows(b, pair, [m0, m1])?,
+            LaneOp::MatrixProduct { rows, x } => x86_64::alu(b, Alu::Affine, x, rows),
+            LaneOp::LanewiseMatrixProduct { low, high, x } => {
+                x86_64::lanewise_matrix_product(b, [low, high], x)
+            }
+            LaneOp::UnionColumns(word) => x86_64::union_table(b, word)?,
+            LaneOp::UnionProduct { low, high, x } => x86_64::union_product(b, [low, high], x)?,
         })
     }
 

@@ -1,12 +1,12 @@
 //! Discover reusable expressions on the final grid and on local sampling grids.
 use crate::{Kernel, Uniform};
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::{vec, vec::Vec};
 pub use pixelflow_search::egraph::decision::SearchModel;
 
 pub use pixelflow_ir::operations::OperationMatrix;
-use pixelflow_ir::{ExprArena, ExprData, ExprId, Node, OpKind, Variance};
+use pixelflow_ir::{ExprArena, ExprData, ExprId, KernelKey, KernelRef, Node, OpKind, Variance};
 use pixelflow_search::runtime::tiles::Frontier;
 pub use pixelflow_search::runtime::tiles::{
     BindingGuard, Candidate, Estimate, Order, Quote,
@@ -54,8 +54,23 @@ impl From<Automatic> for Sampling {
 }
 
 // A mask or a packed word cannot be reconstructed by interpolating f32 lanes.
-// A conditional inherits the types of its two results, not its predicate.
+// A conditional inherits the types of its two results, not its predicate. A
+// body that holds a word is a function of bit patterns and not of the plane,
+// whatever real it makes of them. The words are found where they begin, which
+// is one of three places: every other op that yields a word takes one. How a
+// word leaves is no guide, because `Bits::into_kernel` hands it on as a real
+// with no conversion to see.
 fn continuous(a: &ExprArena, r: ExprId) -> bool {
+    let begins_a_word = |n: Node<'_, ExprData>| {
+        matches!(
+            n.get(),
+            ExprData::Op(OpKind::Bits | OpKind::TruncToInt)
+                | ExprData::Const(pixelflow_ir::Lit::Int(_))
+        )
+    };
+    if a.dag().iter().any(begins_a_word) {
+        return false;
+    }
     let mut values = a.dag().side_table(false);
     for n in a.dag().iter() {
         let value = match (n.get(), &*n.kids()) {
@@ -67,6 +82,58 @@ fn continuous(a: &ExprArena, r: ExprId) -> bool {
         values[n] = value;
     }
     values[a.at(r)]
+}
+
+/// The kernels whose result reaches the bits of a word somewhere in `field`,
+/// or in a kernel it calls: an interpolated real has other bits, so no such
+/// call is resampled.
+///
+/// A value reaches a word if a `Bits` is above it, if it is an argument of a
+/// callee that reads words, or if it is in the body of a callee whose own
+/// result does. That is more than the values whose bits are certainly read,
+/// and errs toward exact evaluation.
+fn read_as_words(field: &Kernel) -> BTreeSet<KernelKey> {
+    let mut read = BTreeSet::new();
+    let mut holds = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    let mut pending = vec![(field.clone(), false)];
+    while let Some((kernel, result_is_word)) = pending.pop() {
+        let mut word = kernel.dag().side_table(result_is_word);
+        // Parents first: what is above a node is settled before the node.
+        for n in kernel.dag().iter().rev() {
+            let mut above_word = word[n] || matches!(n.get(), ExprData::Op(OpKind::Bits));
+            if let ExprData::Apply(callee) | ExprData::Ref(callee) = n.get() {
+                if word[n] {
+                    read.insert(callee.key());
+                }
+                if seen.insert((callee.key(), word[n])) {
+                    pending.push((callee.kernel().clone(), word[n]));
+                }
+                above_word |= holds_a_word_read(callee, &mut holds);
+            }
+            if above_word {
+                for &kid in &*n.kids() {
+                    word[kid] = true;
+                }
+            }
+        }
+    }
+    read
+}
+
+/// Whether `callee`, or a kernel it calls, reads a real as a word. `known` is
+/// the answer for each kernel already asked about.
+fn holds_a_word_read(callee: &KernelRef, known: &mut BTreeMap<KernelKey, bool>) -> bool {
+    if let Some(&answer) = known.get(&callee.key()) {
+        return answer;
+    }
+    let answer = callee.kernel().dag().iter().any(|n| match n.get() {
+        ExprData::Op(OpKind::Bits) => true,
+        ExprData::Apply(inner) | ExprData::Ref(inner) => holds_a_word_read(inner, known),
+        _ => false,
+    });
+    known.insert(callee.key(), answer);
+    answer
 }
 
 /// Static sampling choices for a field on the pixel-center lattice.
@@ -229,8 +296,12 @@ impl<'a> Plan<'a> {
         };
         let mut planes = BTreeMap::new();
         let mut facts = BTreeMap::new();
+        let words = read_as_words(field);
         let chosen = repeated_with_search(field.term(), extent, model, |callee, a, args| {
             let key = callee.key();
+            if words.contains(&key) {
+                return None;
+            }
             // Tabulation legality belongs to a definition. The projection and
             // the footprint below are evaluated separately for each site.
             let (local, v) = facts
@@ -1240,5 +1311,133 @@ mod tests {
         assert_eq!(evaluate(prices), 1);
         prices.materialize.read = 1_000_000;
         assert_eq!(evaluate(prices), 0);
+    }
+
+    /// A table of words read as words is never resampled: a bilinear read
+    /// of two words is a third word neither table entry held. Nor is any
+    /// value the caller reads as a word, though its callee computes a real:
+    /// an interpolated real has other bits. Each case is an application
+    /// whose arguments move with the varying input, which is exactly what
+    /// is offered for local reconstruction when only reals are read.
+    #[test]
+    fn a_word_is_never_resampled() {
+        let angle = Uniform::new(0.);
+        let x = Kernel::x().add(&angle.kernel());
+        let y = Kernel::y();
+        let reals = super::super::manifold::DiscreteParam::new([4, 4]);
+        let words = crate::WordParam::new([4, 4]);
+        let sample = Reconstruction {
+            grid: [32, 32],
+            frames: 120.try_into().unwrap(),
+        };
+        let planes = |field: Kernel| {
+            Plan::repeated(&field, [32, 32], &[angle], sample)
+                .expect("plan")
+                .1
+                .planes
+                .len()
+        };
+        let art = expensive(reals.nearest());
+        let reals_only = reals.capture(art.at(&x, &y), vec![0.5; 16].into());
+        assert_eq!(planes(reals_only), 1, "a table of reals is offered");
+
+        let counted = expensive(words.at(&Kernel::x(), &Kernel::y()).popcount().to_real());
+        let counted = words.capture(counted.at(&x, &y), &[0x7f80_0001; 16]);
+        assert_eq!(planes(counted), 0, "a body reading a table as words");
+
+        let as_bits = art.at(&x, &y).bits().popcount().to_real();
+        let as_bits = reals.capture(as_bits, vec![0.5; 16].into());
+        assert_eq!(planes(as_bits), 0, "a caller reading a real as a word");
+
+        // The real reaches the word through a conditional, and through an
+        // argument of a callee that reads it as one.
+        let chosen = Kernel::x()
+            .lt(&Kernel::constant(9.0))
+            .select(art.at(&x, &y), Kernel::constant(0.0));
+        let chosen = chosen.bits().popcount().to_real();
+        let chosen = reals.capture(chosen, vec![0.5; 16].into());
+        assert_eq!(planes(chosen), 0, "a conditional's arm read as a word");
+
+        let counts = expensive(Kernel::x().bits().popcount().to_real());
+        let argument = counts.at(art.at(&x, &y), Kernel::constant(0.0));
+        let argument = reals.capture(argument, vec![0.5; 16].into());
+        assert_eq!(planes(argument), 0, "an argument read as a word");
+
+        // A byte table's result, whose root is a real again. It leaves by
+        // `into_kernel`, which spells no conversion to catch.
+        let looked = words.lookup(&Kernel::constant(0.0), &Kernel::x().trunc_to_int());
+        let looked = expensive(looked.into_kernel()).at(&x, &y);
+        let looked = words.capture(looked, &[0x0302_0100; 16]);
+        assert_eq!(planes(looked), 0, "a body reading a byte table");
+
+        // Nor does a word any other op makes, of a table's word or of a
+        // truncated real, nor one chosen from constants.
+        let truncated = Kernel::x().trunc_to_int();
+        let word = words.at(&Kernel::x(), &Kernel::y());
+        let cost = word.clone().cost();
+        let one = crate::Cost::constant(1);
+        let signed = word.clone().int();
+        let three = crate::Int::constant(3);
+        let seven = crate::Bits::constant(7);
+        let left = Kernel::x().lt(&Kernel::constant(9.0));
+        let chosen = crate::Bits::select(&left, &seven, &crate::Bits::constant(1));
+        let matrix = crate::BitMatrix::constant([1, 3, 7, 15, 31, 63, 127, 255]);
+        for (name, word) in [
+            ("a saturating sum", cost.add(&one).bits()),
+            ("the lesser cost", cost.min(&one).bits()),
+            (
+                "a fold of costs",
+                crate::Cost::sum_over(0..40, |_| cost.clone()).bits(),
+            ),
+            (
+                "a fold to the least cost",
+                crate::Cost::min_over(0..40, |_| cost.clone()).bits(),
+            ),
+            ("an exclusive or of columns", matrix.xor_of_ands(&word)),
+            ("an or of columns", matrix.or_of_ands(&word)),
+            ("an exclusive or", word.xor(&seven)),
+            ("a wrapping sum", signed.add(&three).bits()),
+            ("a wrapping difference", signed.sub(&three).bits()),
+            ("a wrapping product", signed.mul(&three).bits()),
+            ("the lesser integer", signed.min(&three).bits()),
+            ("the greater integer", signed.max(&three).bits()),
+            ("an arithmetic shift", signed.sar(1).bits()),
+            ("a left shift", word.shl(1)),
+            ("a right shift", word.shr(1)),
+            ("a bit count", word.popcount().bits()),
+            (
+                "a fold of integers",
+                crate::Int::sum_over(0..40, |_| signed.clone()).bits(),
+            ),
+            (
+                "a fold to the parity",
+                crate::Bits::xor_over(0..40, |_| word.clone()),
+            ),
+            ("an unconverted truncation", truncated.clone()),
+            ("a masked truncation", truncated.and(&seven)),
+            ("a table's word", word.clone()),
+            ("a choice of two constants", chosen),
+        ] {
+            let read = expensive(word.into_kernel()).at(&x, &y);
+            let read = words.capture(read, &[0x0302_0100; 16]);
+            assert_eq!(planes(read), 0, "a real of {name}");
+        }
+
+        // No table and no `Bits`: the word is truncated from the coordinate
+        // and leaves as a real, by value or by its bits.
+        let parity = Kernel::x()
+            .trunc_to_int()
+            .xor(&Kernel::y().trunc_to_int())
+            .and(&crate::Bits::constant(1))
+            .int()
+            .to_real();
+        let smooth = expensive(Kernel::x());
+        assert_eq!(
+            planes(smooth.at(&x, &y)),
+            1,
+            "a real of the plane is offered"
+        );
+        let parity = parity.add(&smooth.mul(&Kernel::constant(0.0)));
+        assert_eq!(planes(parity.at(&x, &y)), 0, "a word converted to a real");
     }
 }

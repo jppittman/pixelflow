@@ -10,8 +10,9 @@
 //!
 //! Scope: arithmetic, FMA, sqrt/recip/rsqrt, min/max, bitwise, comparisons,
 //! `If`, constant broadcast, the integer bit-manipulation atoms
-//! (`IAdd`/`BitAnd`/`BitOr`/`TruncToInt`/`IntToFloat`), and shifts by an
-//! immediate — so the exp/log lowering reaches this backend intact.
+//! (`BitAnd`/`BitOr`/`BitXor`/`TruncToInt`/`IntToFloat`), the word arithmetic
+//! (`IAdd`/`ISub`/`IMul`/`IMin`/`IMax`/`UMin`), and shifts by an immediate — so the
+//! exp/log lowering reaches this backend intact.
 //! A comparison is `vcmpps` into a mask register. [`Avx512`] keeps it in `k`
 //! ([`Lane`]) and widens it (`vpmovm2d`) only where an instruction has no mask
 //! form. Note `vpmovm2d` is AVX-512**DQ**, not F: an
@@ -27,7 +28,7 @@ use super::build::{Builder, Spiller};
 use super::regalloc::resource::FrameSlot;
 use super::x86_64;
 use super::x86_64::{
-    Direction, Evex, EvexPrefix, Lanewise, Mem, NoDisp, Pred, RegField, Sign, Vex, X86, emit,
+    Alu, Direction, Evex, EvexPrefix, Lanewise, Mem, NoDisp, Pred, RegField, Sign, Vex, X86, emit,
 };
 use super::{
     Bound, ClassId, Edges, EncodedInst, Flags, Integer, LaneOp, Opmask, Pointer, Rebind, Selected,
@@ -73,6 +74,12 @@ pub(super) enum Extra<S: Stage> {
     Movm2d {
         dst: S::Write<Vector>,
         k: S::Read<Opmask>,
+    },
+    /// `vpopcntd dst, src`: how many bits of each lane are set. VPOPCNTDQ,
+    /// which no tier guarantees ([`feature_ops`](super::feature_ops)).
+    Popcount {
+        dst: S::Write<Vector>,
+        src: S::Read<Vector>,
     },
     /// `vptestmd dst, a, b`: a bit where the lanes' AND is nonzero.
     Ptestm {
@@ -289,6 +296,10 @@ impl X86 for Avx512 {
                 dst: f.write(dst),
                 k: f.read(*k),
             },
+            Extra::Popcount { dst, src } => Extra::Popcount {
+                dst: f.write(dst),
+                src: f.read(*src),
+            },
             Extra::Ptestm { dst, a, b } => Extra::Ptestm {
                 dst: f.write(dst),
                 a: f.read(*a),
@@ -365,6 +376,7 @@ impl X86 for Avx512 {
             }
             Extra::CmpK { pred, dst, a, b } => Evex::m0f(0xC2).imm(*pred as u8).rrr(dst, a, b),
             Extra::Movm2d { dst, k } => Evex::m0f38_f3(0x38).rr(dst, k),
+            Extra::Popcount { dst, src } => Evex::m0f38_66(0x55).rr(dst, src),
             Extra::Ptestm { dst, a, b } => Evex::m0f38_66(0x27).rrr(dst, a, b),
             // Both operands the one mask register.
             Extra::KorTest { k, .. } => Vex::m0f(0x98).xmm().rr(k, k),
@@ -405,7 +417,7 @@ impl X86 for Avx512 {
 
     fn lane(b: &mut Builder<Self>, op: LaneOp<Lane>) -> Result<Lane, CompileError> {
         Ok(match op {
-            LaneOp::Const(value) => Lane::Vector(x86_64::constant(b, value)?),
+            LaneOp::Const(value) => Lane::Vector(x86_64::constant(b, value.bits())?),
             // The bytes `0..16` in through two general registers, widened to
             // dwords, converted.
             LaneOp::Lanes => {
@@ -509,6 +521,40 @@ impl X86 for Avx512 {
                 let index = index.vector(b);
                 Lane::Vector(x86_64::broadcast(b, base, index))
             }
+            LaneOp::TableRow { base, index } => {
+                let index = index.vector(b);
+                Lane::Vector(x86_64::table_row(b, base, index))
+            }
+            // `vpshufb zmm` is AVX-512BW, which the tier requires.
+            LaneOp::Shuffle { table, x } => {
+                let (table, x) = (table.vector(b), x.vector(b));
+                Lane::Vector(x86_64::shuffle(b, table, x))
+            }
+            LaneOp::Popcount(x) => {
+                let src = x.vector(b);
+                Lane::Vector(emit(b, |dst| Inst::Extra(Extra::Popcount { dst, src })))
+            }
+            LaneOp::SaturatingAdd(..) => crate::selection::not_native("a saturating add"),
+            LaneOp::MatrixRows { pair, m0, m1 } => {
+                let columns = [m0.vector(b), m1.vector(b)];
+                Lane::Vector(x86_64::matrix_rows(b, pair, columns)?)
+            }
+            LaneOp::MatrixProduct { rows, x } => {
+                let (rows, x) = (rows.vector(b), x.vector(b));
+                Lane::Vector(x86_64::alu(b, Alu::Affine, x, rows))
+            }
+            LaneOp::LanewiseMatrixProduct { low, high, x } => {
+                let (rows, x) = ([low.vector(b), high.vector(b)], x.vector(b));
+                Lane::Vector(x86_64::lanewise_matrix_product(b, rows, x))
+            }
+            LaneOp::UnionColumns(word) => {
+                let word = word.vector(b);
+                Lane::Vector(x86_64::union_table(b, word)?)
+            }
+            LaneOp::UnionProduct { low, high, x } => {
+                let (tables, x) = ([low.vector(b), high.vector(b)], x.vector(b));
+                Lane::Vector(x86_64::union_product(b, tables, x)?)
+            }
         })
     }
 
@@ -608,6 +654,7 @@ mod tests {
     use super::*;
     use crate::emit::IsaBackend;
     use crate::program::{BinaryOp, CompareOp, ScheduledOp, ShiftOp, UnaryOp, ValueId};
+    use pixelflow_ir::Lit;
 
     /// Whether `selected` lands in the opmask file exactly when `scheduled`
     /// is a mask, value 0 of the schedule being the one mask operand.
@@ -633,7 +680,8 @@ mod tests {
     fn a_value_is_an_opmask_exactly_when_is_mask_says_it_is_a_mask() {
         let (mut b, entry) = Builder::<Avx512>::new();
         <Avx512 as IsaBackend>::enter(&mut b);
-        let number = <Avx512 as X86>::lane(&mut b, LaneOp::Const(1.0)).expect("a constant selects");
+        let number = <Avx512 as X86>::lane(&mut b, LaneOp::Const(Lit::Real(1.0)))
+            .expect("a constant selects");
         let compared = LaneOp::Compare(CompareOp::Lt, number, number);
         let mask = <Avx512 as X86>::lane(&mut b, compared).expect("a comparison selects");
         assert!(matches!(mask, Lane::Opmask(_)));
@@ -650,6 +698,7 @@ mod tests {
             for op in UnaryOp::ALL {
                 every(LaneOp::Unary(*op, x), ScheduledOp::Unary(*op, x_id));
             }
+            every(LaneOp::Popcount(x), ScheduledOp::Popcount(x_id));
             for op in ShiftOp::ALL {
                 every(
                     LaneOp::Shift(*op, x, 3),
@@ -717,5 +766,9 @@ mod tests {
             assert!(is_mask(bitwise(op)), "{op:?} on two masks is a mask");
             assert!(!is_mask(on_a_number(op)), "{op:?} on a number is a number");
         }
+        assert!(
+            !is_mask(bitwise(BinaryOp::BitXor)),
+            "a word, on any operands"
+        );
     }
 }

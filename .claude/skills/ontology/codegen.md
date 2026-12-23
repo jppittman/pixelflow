@@ -686,14 +686,16 @@
 
 - **Is:** "The ISA tier is a property of the process, not of the build: a
   fact the CPU reports, read once." `Isa` has three inhabitants: `Avx2`
-  (AVX2+FMA, the floor), `Avx512` (needs avx512f+dq) and `Neon`. The backend
+  (AVX2+FMA, the floor), `Avx512` (needs avx512f+dq+bw) and `Neon`. The backend
   is a function of the tier, and the width is that backend's register file
   (`B::FILE.vector_bytes()`), read publicly through `jit_vector_bytes()`.
 - **Is not:** a build flag (`RUSTFLAGS`/`target-cpu` change nothing). Not
   SSE2: "It was the default only because the build flag was unset". Not a
   ladder of fallbacks: a host below the floor is refused, naming the missing
   feature. Not downgradable: `PIXELFLOW_ISA` only narrows to a tier the host
-  can run, "a diagnostic, never a fallback".
+  can run, "a diagnostic, never a fallback". Not the whole of what emission
+  reads: a tier and its CPU extensions (GFNI) are the `Target`, and a bare
+  tier name in `PIXELFLOW_ISA` means no extension.
 - **Follows:** an AVX-512 host and an AVX2 host emit different code by
   design. "Target" is finer than architecture (`Recip` is about 12 bits on
   one tier and about 14 on another). `xtask isa-matrix` runs both x86 tiers

@@ -75,6 +75,7 @@ the emitters and declared beside the probe in `pixelflow-codegen/src/isa/x86_64.
 | | `fma` | `vfmadd231ps` — the one-rounding `MulAdd` |
 | AVX-512 | `avx512f` | the `zmm` file and EVEX arithmetic, `vcmpps` into `k` with `kmovw`/`kortestw`, `vptestmd`, `vpternlogd`, `vrndscaleps`, `vrcp14ps`/`vrsqrt14ps`, the writemasked `vmovups` store, `vgatherdps zmm`, `vpmovzxbd zmm`, EVEX `vcvttss2si`/`vmovq` |
 | | `avx512dq` | `vpmovm2d` (every comparison's `k`→vector widening), the EVEX float logicals `vandps`/`vorps`/`vxorps`, EVEX `vpinsrq` — DQ, not F |
+| | `avx512bw` | `vpshufb zmm`, a lookup's byte shuffle — BW, not F |
 
 **aarch64: NEON**, always; Advanced SIMD is the base architecture.
 
@@ -98,13 +99,67 @@ frame's kernel.
 
 ## 4. The override
 
-`PIXELFLOW_ISA=avx2|avx512|neon`, read once with the detection (the tier is a
+`PIXELFLOW_ISA=avx2|avx512|neon`, with `+feature` for each optional feature (§4.1), read once with the detection (the tier is a
 fact about the process; a compile cache keyed on shape assumes it does not
 change under it). It picks a tier the host can *also* run — `avx2` on an
 AVX-512 host — which is what lets one machine execute both x86 backends. It is
 refused, never downgraded, when it names a tier the host cannot execute, and
 an unrecognized value panics quoting itself. Same family as
 `PIXELFLOW_SATURATION_CEILING_MS`: a diagnostic, never a fallback.
+
+### 4.1 Optional features (2026-12-22, a set since 2026-12-23)
+
+Some CPUs of a tier have an instruction the others lack, and no tier implies it: GFNI is on
+AVX2-only parts such as Gracemont and absent from Skylake-X, and VPOPCNTDQ is absent from
+Skylake-X and on Ice Lake and Zen 4. Such a feature is
+*optional*. It is probed on its own, in the same place and at the same moment as the tier.
+
+| Name | Meaning |
+|---|---|
+| tier (`Isa`) | the backend and the width, with a guaranteed feature list |
+| optional feature (`Feature`) | one row of `isa::FEATURES`: the narrowest tier it needs, its CPUID name, a probe |
+| target (`Target`) | a tier and a **set** of the features it can have: everything emission reads about a machine |
+
+- **Combinations are never listed.** This is what LLVM and Cranelift do: a tier, and a set of
+  features beside it. The first version had a field per tier and a hand-written list of every
+  target, so each feature doubled the list. Adding a feature is now one variant, one row and its
+  encoder, and the compiler then asks `emit::feature_ops` which operations it makes native. Tests
+  fail until the feature is in a profile and each operation it adds is emitted by a case.
+- **A feature gives an operation its first instruction, never a better one.** Selection is not told
+  the target, so on one tier an operation has at most one instruction, and a test holds
+  `feature_ops` to that. A feature that improves an operation already native, or a second one for the
+  same operation, needs the target passed to `IsaBackend::lane` first.
+- **`isa/` names no operation.** It knows a feature's name, tier and probe. Which operations the
+  feature serves is the emitter's fact, held beside the encoders, so this is two places by design.
+- **A set holds only what its tier can have.** `Target::with` is the one way to add a feature,
+  and it refuses. A host with a feature its own tier cannot have does not get it.
+- **The table has two rows.** `gfni` needs AVX2 and serves the XOR bit matrix product.
+  `vpopcntdq` needs AVX-512 and serves the bit count. Its 256-bit form needs AVX512VL, which no
+  tier has, so the AVX2 tier cannot have it.
+- **Emission is a function of the kernel, the shape and the target.** The process has one
+  target, the widest tier with every feature the host has.
+- **`PIXELFLOW_ISA` names a target exactly.** `avx512` is the tier's guarantee and nothing
+  more, `avx512+gfni` adds one feature and
+  `avx512+gfni+vpopcntdq` two. Features are read in any order and written in the
+  table's. An unknown name, a feature the tier cannot have and one the host lacks are each
+  refused, naming the offender.
+- **Linked code is for a tier's guaranteed target**, since the build cannot know the host.
+  The law is that linked bytes equal the JIT's *for the same target*. On a host with an
+  optional feature the two can differ in bytes and agree in value, because a feature only
+  changes how an op that is exact on every bit pattern is computed.
+- **The compile cache does not hold the target in its key.** One process has one target, so
+  the field would be constant; and linked code, which is for another target, must answer the
+  same key. What outlives a process does record it: the measurement journal's fingerprint and
+  the bench rows carry `isa::target_name()`.
+
+`xtask isa-matrix` runs targets that real CPUs are, not every combination. Haswell (`avx2`) and
+Skylake-X (`avx512`) are the tiers and run every suite. Alder Lake (`avx2+gfni`) and Ice Lake or
+Zen 4 (`avx512+gfni+vpopcntdq`) run the suites whose code a feature changes. `avx512+gfni` alone is
+no longer run by the matrix.
+
+**Prices do not see the target.** The optimizer has one price for each op, so a kernel is
+optimized the same way whatever the features, and a feature changes only how the chosen ops are
+emitted.
 
 ## 5. What is deleted
 

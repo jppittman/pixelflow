@@ -148,9 +148,8 @@ impl BilinearWeights {
 /// context — a capacity gap the additive arm (one free scalar per rule) does
 /// not have, which would confound the registered comparison.
 ///
-/// Binding each op to its depth with [`shift_by`] — the generalised VSA
-/// permutation `GraphAccumulator` already uses for exactly this purpose, so
-/// this is a reuse and not a new mechanism — separates all three pairs. It
+/// Binding each op to its depth with [`shift_by`] — a generalised VSA
+/// permutation — separates all three pairs. It
 /// is not a change to the registered rule *encoding*: §4 registers the
 /// 4-way `[LHS | RHS | LHS−RHS | LHS⊙RHS]` concatenation, and `z_LHS`/`z_RHS`
 /// were left unspecified because the tower that used to produce them left

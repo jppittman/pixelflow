@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped whenever a field's meaning changes, so a stale file is rejected
 /// rather than silently mixed into an analysis.
-pub const SCHEMA: &str = "collapse-cost-v2";
+pub const SCHEMA: &str = "collapse-cost-v3";
 
 /// Emitted traffic in one scope of the collapse nest.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,7 +114,8 @@ pub struct Row {
     pub git_sha: String,
     /// `release` or `bench`.
     pub profile: String,
-    /// `sse2`, `avx2`, `avx512` or `neon`.
+    /// The target it was emitted for, [`super::tier`]: the ISA tier and any
+    /// optional feature in use, as `avx512` or `avx512+gfni`.
     pub tier: String,
     /// Which sweep of the corpus this row came from; two passes of one build
     /// are this harness's A/A floor.

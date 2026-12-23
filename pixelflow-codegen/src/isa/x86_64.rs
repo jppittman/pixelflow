@@ -1,27 +1,32 @@
 //! The x86-64 probe: what each tier's encoder needs, asked of CPUID.
 //!
 //! Every requirement names the instructions in the emitter that need it, so
-//! a new encoding in `emit/avx2.rs` or `emit/avx512.rs` reaching for another
-//! extension has one place to declare it — and `xtask isa-matrix` keeps its
-//! own copy of these names honest by only running a tier this probe would
-//! select.
+//! a new encoding in `emit/avx2.rs` or `emit/avx512.rs` that every host of the
+//! tier can run has one place to declare what it needs — and `xtask
+//! isa-matrix` keeps its own copy of these names honest by only running a tier
+//! this probe would select. What only some hosts of a tier have is a row of
+//! [`FEATURES`](super::FEATURES) instead.
 
-use super::Isa;
+use super::{Cpuid, Isa};
 
-/// One CPUID feature an encoder's instructions need: the name CPUID (and
-/// this crate's refusals) spell it by, and the probe for it.
-/// `is_x86_feature_detected!` takes only a literal, so each feature carries
-/// its own.
-struct Feature {
-    name: &'static str,
-    present: fn() -> bool,
+/// One CPUID feature by name. `is_x86_feature_detected!` takes only a
+/// literal, so each feature carries its own probe.
+macro_rules! x86_feature {
+    ($name:tt) => {
+        $crate::isa::Cpuid {
+            name: $name,
+            present: || std::is_x86_feature_detected!($name),
+        }
+    };
 }
+pub(super) use x86_feature;
 
 /// The floor: what the AVX2 tier (`emit/avx2.rs`) executes, every feature
 /// required.
 ///
-/// - `avx2` — the 256-bit integer forms: `vpaddd`/`vpslld`/`vpsrld ymm`
-///   (`IAdd`, `ShiftImm`), `vpmovzxbd ymm, xmm` (the lane iota),
+/// - `avx2` — the 256-bit integer forms: `vpaddd`/`vpsubd`/`vpmulld`/
+///   `vpminsd`/`vpmaxsd`/`vpminud ymm` (`IAdd` to `IMax`, `UMin`),
+///   `vpslld`/`vpsrld`/`vpsrad ymm` (the shifts), `vpmovzxbd ymm, xmm` (the lane iota),
 ///   `vgatherdps ymm` (`Gather`), and `vbroadcastss ymm, xmm` from a
 ///   register (`Const`, `Uniform`), which is AVX2 where only the
 ///   memory-source form is AVX. AVX2 implies AVX, which is the rest of the
@@ -37,16 +42,7 @@ struct Feature {
 ///   two-rounding `MulAdd` for it would put two materially different kernels
 ///   under one environment fingerprint (`pixelflow-pipeline/src/journal.rs`).
 ///   A host lacking `fma` is refused.
-const AVX2_FLOOR: &[Feature] = &[
-    Feature {
-        name: "avx2",
-        present: || std::is_x86_feature_detected!("avx2"),
-    },
-    Feature {
-        name: "fma",
-        present: || std::is_x86_feature_detected!("fma"),
-    },
-];
+const AVX2_FLOOR: &[Cpuid] = &[x86_feature!("avx2"), x86_feature!("fma")];
 
 /// What the AVX-512 tier (`emit/avx512.rs`) needs beyond the floor.
 ///
@@ -62,31 +58,25 @@ const AVX2_FLOOR: &[Feature] = &[
 ///   on any kernel with a comparison); the EVEX forms of the float logicals
 ///   `vandps`/`vorps`/`vxorps` (`BitAnd`/`BitOr`, `Neg`/`Abs`, the mask
 ///   blend); and EVEX `vpinsrq`. All DQ, not F.
-const AVX512_TIER: &[Feature] = &[
-    Feature {
-        name: "avx512f",
-        present: || std::is_x86_feature_detected!("avx512f"),
-    },
-    Feature {
-        name: "avx512dq",
-        present: || std::is_x86_feature_detected!("avx512dq"),
-    },
+/// - `avx512bw` — `vpshufb zmm`, a lookup's byte shuffle (`Lookup`). BW,
+///   not F: an F+DQ part without BW would fault on any kernel with a lookup.
+const AVX512_TIER: &[Cpuid] = &[
+    x86_feature!("avx512f"),
+    x86_feature!("avx512dq"),
+    x86_feature!("avx512bw"),
 ];
 
-fn missing(features: &'static [Feature]) -> Option<&'static str> {
+fn missing(features: &[Cpuid]) -> Option<&'static str> {
     features.iter().find(|f| !(f.present)()).map(|f| f.name)
 }
 
-/// Every tier this host can execute, widest first — or the floor feature it
-/// lacks.
-pub(super) fn runnable() -> Result<&'static [Isa], &'static str> {
-    if let Some(feature) = missing(AVX2_FLOOR) {
-        return Err(feature);
+/// The widest tier this host can execute, or the floor feature it lacks.
+pub(super) fn widest() -> Result<Isa, &'static str> {
+    match (missing(AVX2_FLOOR), missing(AVX512_TIER)) {
+        (Some(feature), _) => Err(feature),
+        (None, Some(_)) => Ok(Isa::Avx2),
+        (None, None) => Ok(Isa::Avx512),
     }
-    if missing(AVX512_TIER).is_none() {
-        return Ok(&[Isa::Avx512, Isa::Avx2]);
-    }
-    Ok(&[Isa::Avx2])
 }
 
 /// The tiers an x86-64 binary links: AVX2 (the floor) and AVX-512, both, so

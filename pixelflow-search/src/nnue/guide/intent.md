@@ -12,7 +12,7 @@
 - [Linear policies](linear.rs) include candidate, return and per-rule controls.
   [Bilinear scoring and training](bilinear.rs) can model interactions between rule and context.
   [Seeded diversity](diversity.rs) hashes the seed and candidate for a repeatable random score.
-- [Accumulation](accumulator.rs), [head scoring](scoring.rs) and [backpropagation](scoring/backward.rs)
+- [Head scoring](scoring.rs) and [backpropagation](scoring/backward.rs)
   implement the private feature calculations. `GuideError` reports invalid model data.
 
 ## Never

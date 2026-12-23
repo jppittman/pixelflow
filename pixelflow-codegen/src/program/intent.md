@@ -9,6 +9,9 @@
 - [Collapse](lattice.rs) factors a `Domain` into a traversal between the two halves of
   [legalization](../schedule.rs). [Lowering](lower.rs) gives real definitions a `ValueId`.
   `Bits` and `Float` reinterpretations reuse their operand's identity without emitting an instruction.
+  A `RawLookup` the target keeps defines two values, a `TableRow` placed by its row's variance and a `Shuffle`.
+  A kept bit matrix product splits likewise: `MatrixRows` or `UnionColumns` read the matrix alone, and
+  `MatrixProduct`, `LanewiseMatrixProduct` or `UnionProduct` reads the operand.
 - [Nest](scopes.rs) uses each definition's variance to find the outermost scope binding all required names.
   [Own](ownership.rs) finds the deepest [guard region](../guards/intent.md) enclosing the reads.
   A nested loop reads its inputs at its reduction.
@@ -23,7 +26,7 @@
 - A table access can trap. Reads, folds and ordinary conditional arms retain their guards.
 
 ## Contract
-- `Def` carries `ScheduledOp` and variance. `operands`, `pointer_operand` and `all_operands` expose reads.
+- `Def` carries `ScheduledOp` and variance. A constant keeps its typed [literal](../../../pixelflow-ir/src/lit.rs). `operands`, `pointer_operand` and `all_operands` expose reads.
   Value bounds of `Reduce` are operands. The lower endpoint seeds its loop and the upper endpoint controls its latch.
 - `Nest`, `Own` and `Layout` produce `ScopedSchedule<()>`, `ScopedSchedule<Ownership>` and
   `ScopedSchedule<Flow>` respectively. `ScopeRegion` and `ScopeFold` delimit bindings and `ArmBlock` owns its items.

@@ -7,6 +7,7 @@ use crate::{
     schedule::schedule,
     selection::{LaneOp, LoopScope, Select, Selection},
 };
+use pixelflow_ir::kind::{OpKind, OpSet};
 use pixelflow_ir::{ExprArena, ExprId, LatticeShape};
 use wasm_encoder::{Instruction::*, *};
 
@@ -205,6 +206,21 @@ impl Code {
             self.push(I32x4ReplaceLane(lane));
         }
     }
+    /// The four words from the one lane 0 of `index` names, which legalization
+    /// clamped to the first word of a row.
+    fn table_row(&mut self, address: Address, index: Lane) {
+        let Address::Table { base, .. } = address else {
+            panic!("expected a table")
+        };
+        self.push(LocalGet(base));
+        self.push(LocalGet(index.0));
+        self.push(I32x4TruncSatF32x4U);
+        self.push(I32x4ExtractLane(0));
+        self.push(I32Const(2));
+        self.push(I32Shl);
+        self.push(I32Add);
+        self.push(V128Load(mem(0)));
+    }
     fn uniform(&mut self, abi: Abi, address: Address, element: u64) -> Result<(), CompileError> {
         let offset = u32::try_from(element)
             .ok()
@@ -249,6 +265,9 @@ impl Selection for Simd<'_> {
     type Lane = Lane;
     type Arm = ();
     type Loop = BackEdge;
+    /// `i8x16.swizzle` against a `v128.load`ed row, and `i8x16.popcnt` with two
+    /// pairwise sums. SIMD128 saturates bytes and halfwords, never a 32-bit lane.
+    const NATIVE: OpSet = OpSet::EMPTY.with(OpKind::Lookup).with(OpKind::Popcount);
 
     fn index(&mut self, value: u32) -> Index {
         self.code.push(I32Const(value as i32));
@@ -297,7 +316,7 @@ impl Selection for Simd<'_> {
     fn lane(&mut self, op: LaneOp<Lane, Address>) -> Result<Lane, CompileError> {
         let c = &mut self.code;
         match op {
-            LaneOp::Const(v) => c.push(vector([v; 4])),
+            LaneOp::Const(v) => c.push(vector([f32::from_bits(v.bits()); 4])),
             LaneOp::Lanes => c.push(vector([0., 1., 2., 3.])),
             LaneOp::Unary(op, v) => {
                 if matches!(op, UnaryOp::Recip | UnaryOp::Rsqrt) {
@@ -334,6 +353,12 @@ impl Selection for Simd<'_> {
                     BinaryOp::IAdd => I32x4Add,
                     BinaryOp::BitAnd => V128And,
                     BinaryOp::BitOr => V128Or,
+                    BinaryOp::ISub => I32x4Sub,
+                    BinaryOp::IMul => I32x4Mul,
+                    BinaryOp::IMin => I32x4MinS,
+                    BinaryOp::IMax => I32x4MaxS,
+                    BinaryOp::UMin => I32x4MinU,
+                    BinaryOp::BitXor => V128Xor,
                 },
             ),
             LaneOp::Compare(op, a, b) => c.binary(
@@ -354,6 +379,7 @@ impl Selection for Simd<'_> {
                 c.push(match op {
                     ShiftOp::Shl => I32x4Shl,
                     ShiftOp::Shr => I32x4ShrU,
+                    ShiftOp::Sar => I32x4ShrS,
                 });
             }
             LaneOp::Blend {
@@ -374,6 +400,20 @@ impl Selection for Simd<'_> {
             LaneOp::Gather { base, index } => c.read(base, index, LANES as u8),
             LaneOp::Broadcast { base, index } => c.read(base, index, 1),
             LaneOp::Uniform { base, element } => c.uniform(self.abi, base, element)?,
+            LaneOp::TableRow { base, index } => c.table_row(base, index),
+            LaneOp::SaturatingAdd(..) => crate::selection::not_native("a saturating add"),
+            LaneOp::MatrixRows { .. }
+            | LaneOp::MatrixProduct { .. }
+            | LaneOp::LanewiseMatrixProduct { .. }
+            | LaneOp::UnionColumns(_)
+            | LaneOp::UnionProduct { .. } => crate::selection::not_native("a bit matrix product"),
+            LaneOp::Shuffle { table, x } => c.binary(table, x, I8x16Swizzle),
+            LaneOp::Popcount(x) => {
+                c.push(LocalGet(x.0));
+                c.push(I8x16Popcnt);
+                c.push(I16x8ExtAddPairwiseI8x16U);
+                c.push(I32x4ExtAddPairwiseI16x8U);
+            }
         }
         Ok(c.lane())
     }
@@ -536,7 +576,7 @@ pub(super) fn pixels(
             width: w,
             offset,
         };
-        schedule(LatticeShape::new(shape), LANES)
+        schedule(LatticeShape::new(shape), LANES, Simd::NATIVE)
             .then(Select(target))
             .run(arena.term(root))?;
     }

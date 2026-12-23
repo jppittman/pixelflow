@@ -87,7 +87,8 @@ use alloc::vec::Vec;
 use core::marker::PhantomData;
 
 use crate::error::CompileError;
-use crate::isa::Isa;
+use crate::isa::{self, Feature, Isa};
+use pixelflow_ir::kind::{OpKind, OpSet};
 
 /// The constant pool's alignment: one NEON pool entry, so every `LDR Qt` from
 /// it is an aligned vector load. x86's four-byte entries need no alignment and
@@ -620,6 +621,12 @@ trait IsaBackend: Sized + 'static {
     const POOL_REACH: u64;
     /// Number of independent full vectors to schedule in one column iteration.
     const COLUMN_BATCHES: u32 = 1;
+    /// The optional ops (`Lookup`, `Popcount`, `UAddSat`, the bit matrix
+    /// products) every machine of this tier has an instruction for. With what
+    /// a target's features add ([`native_ops`]), these are what
+    /// `passes::legalize_back` keeps; it writes every other in word
+    /// arithmetic, so [`IsaBackend::lane`] is never handed one.
+    const NATIVE: OpSet;
 
     // Selection. Operands are values; the driver resolved them.
     fn lane(
@@ -767,15 +774,16 @@ pub struct CompileResult {
 // =============================================================================
 
 /// Run `front`, the stages that make a scoped schedule, and then the emitter
-/// on it, on the backend of tier `isa`, stopping at the bytes ([`Machine`]).
+/// on it, for `target`, on its tier's backend, stopping at the bytes
+/// ([`Machine`]).
 ///
 /// Every backend compiles on every host — emission is a pure function of the
 /// program into a `Vec<u8>`, and an x86 machine is perfectly capable of
 /// computing NEON instruction words. So the target does not decide which
 /// backends *exist*; it decides which one is *instantiated*. The JIT names
-/// the tier [`crate::isa::detect`] read off CPUID at startup and maps the
-/// result ([`Machine::load`]); `crate::aot` names each tier in turn and links
-/// the bytes instead. Each arm monomorphizes [`compile_on`] against one
+/// the target `isa::target` read off CPUID at startup and maps the
+/// result ([`Machine::load`]); `crate::aot` names each tier's guaranteed target
+/// in turn and links the bytes instead. Each arm monomorphizes [`compile_on`] against one
 /// concrete backend: static dispatch inside the compile, no `dyn`, no vtable.
 /// The one `match` a compile takes is this, and it runs once per kernel, not
 /// once per instruction.
@@ -789,15 +797,20 @@ pub struct CompileResult {
 ///
 /// Genuinely host-bound code lives in [`executable`] (the `KernelFn` ABI types
 /// and the `mmap`/`mprotect` that makes bytes callable) and nowhere else.
-pub(crate) fn machine<P, F>(isa: Isa, front: F, input: P::Input) -> Result<Machine, CompileError>
+pub(crate) fn machine<P, F>(
+    target: isa::Target,
+    front: F,
+    input: P::Input,
+) -> Result<Machine, CompileError>
 where
     P: Pass<Output = ScopedSchedule<Flow>>,
-    F: FnOnce(u32) -> P,
+    F: FnOnce(u32, OpSet) -> P,
 {
-    match isa {
-        Isa::Avx2 => compile_on::<avx2::Avx2, P, F>(front, input),
-        Isa::Avx512 => compile_on::<avx512::Avx512, P, F>(front, input),
-        Isa::Neon => compile_on::<aarch64::Neon, P, F>(front, input),
+    let front = |lanes| front(lanes, native_ops(target));
+    match target.isa() {
+        Isa::Avx2 => compile_on::<avx2::Avx2, P, _>(front, input),
+        Isa::Avx512 => compile_on::<avx512::Avx512, P, _>(front, input),
+        Isa::Neon => compile_on::<aarch64::Neon, P, _>(front, input),
     }
 }
 
@@ -809,6 +822,35 @@ pub(crate) fn vector_bytes(isa: Isa) -> usize {
         Isa::Avx2 => avx2::Avx2::FILE.vector_bytes() as usize,
         Isa::Avx512 => avx512::Avx512::FILE.vector_bytes() as usize,
         Isa::Neon => aarch64::Neon::FILE.vector_bytes() as usize,
+    }
+}
+
+/// The optional word ops `target` has an instruction for: its tier's
+/// ([`IsaBackend::NATIVE`]) and each of its features'.
+#[must_use]
+pub(crate) fn native_ops(target: isa::Target) -> OpSet {
+    let tier = match target.isa() {
+        Isa::Avx2 => avx2::Avx2::NATIVE,
+        Isa::Avx512 => avx512::Avx512::NATIVE,
+        Isa::Neon => aarch64::Neon::NATIVE,
+    };
+    target.features().map(feature_ops).fold(tier, OpSet::union)
+}
+
+/// The ops an optional CPU feature adds an instruction for, on every tier that
+/// can have it. The backends' [`IsaBackend::lane`] emits them.
+///
+/// It can only give an op its first instruction. `lane` is not told the target,
+/// so on one tier an op has at most one instruction: a feature with a better
+/// one for an op that is native already, or that another feature serves, does
+/// not fit here. A fold's own saturating add reads [`IsaBackend::NATIVE`]
+/// alone, so a feature that adds `UAddSat` does not reach it.
+const fn feature_ops(feature: Feature) -> OpSet {
+    match feature {
+        // `vgf2p8affineqb` is the XOR-of-ANDs product. The or-of-ANDs one is no
+        // function of parities, so it is not here.
+        Feature::Gfni => OpSet::EMPTY.with(OpKind::BitMatXor),
+        Feature::Vpopcntdq => OpSet::EMPTY.with(OpKind::Popcount),
     }
 }
 
@@ -896,11 +938,10 @@ impl Machine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::tests::schedule_for;
     use crate::program::{BinaryOp, Layout, Nest, Own};
     use pixelflow_ir::LatticeShape;
     use pixelflow_ir::arena::{ExprArena, ExprId};
-    use pixelflow_ir::kind::OpKind;
+    use pixelflow_ir::lit::Lit;
 
     /// `a` compiled for backend `B` on whatever host runs the test: the
     /// schedule at `B`'s own lane count, then the stages `compile` runs after it.
@@ -909,11 +950,35 @@ mod tests {
         shape: LatticeShape,
     ) -> Result<CompileResult, CompileError> {
         let scoped = Nest.then(Own).then(Layout);
-        let mut result =
-            compile_on::<B, _, _>(|_| scoped, schedule_for(term, shape, lanes_of::<B>()))?
-                .load()?;
+        let lowered = crate::schedule::legalization(shape, lanes_of::<B>(), B::NATIVE)
+            .then(crate::schedule::Lower)
+            .run(term)
+            .expect("legalize");
+        let mut result = compile_on::<B, _, _>(|_| scoped, lowered)?.load()?;
         result.code.tables = term.env().buffers.len();
         Ok(result)
+    }
+
+    /// [`feature_ops`]' limit: two sources for one op on one tier would emit
+    /// one source's instruction for a target that has only the other.
+    #[test]
+    fn an_op_has_one_source_of_its_instruction_on_a_tier() {
+        for tier in Isa::ALL {
+            let mut features: Vec<Feature> = Vec::new();
+            for (_, name) in isa::PROFILES {
+                let target = isa::Target::parse(name).expect("a target");
+                let new = target.features().filter(|f| !features.contains(f));
+                let new: Vec<_> = new.filter(|_| target.isa() == tier).collect();
+                features.extend(new);
+            }
+            let mut served = native_ops(tier.guaranteed());
+            for feature in features {
+                for op in feature_ops(feature).iter() {
+                    assert!(!served.contains(op), "{feature:?} adds {op:?} to {tier:?}");
+                    served = served.with(op);
+                }
+            }
+        }
     }
 
     /// Lanes in one SIMD batch at the tier this host selected.
@@ -1642,6 +1707,157 @@ mod tests {
         compile_for::<aarch64::Neon>(a.term(root), POINT).expect("NEON emit");
         compile_for::<avx2::Avx2>(a.term(root), POINT).expect("AVX2 emit");
         compile_for::<avx512::Avx512>(a.term(root), POINT).expect("AVX-512 emit");
+    }
+
+    /// Each word op is its one NEON instruction. The expected words are
+    /// `llvm-mc --triple=aarch64 --show-encoding`'s for `v0, v1, v2`, with
+    /// their register fields cleared: which registers the allocator picks is
+    /// not this test's. NEON runs on no x86 host, so the encoding is what can
+    /// be checked from one.
+    #[test]
+    fn a_word_op_is_its_neon_instruction() {
+        /// `Rd`, `Rn` and `Rm`: bits 0..5, 5..10 and 16..21.
+        const THREE_REGISTERS: u32 = 0x001F_03FF;
+        /// `Rd` and `Rn`, beside an immediate where `Rm` would be.
+        const TWO_REGISTERS: u32 = 0x0000_03FF;
+        const COUNT: f32 = 6.0;
+
+        let emits = |op: OpKind, encoding: u32, registers: u32| {
+            let mut a = ExprArena::new();
+            let [x, y] = [0, 1].map(|axis| a.push_var(axis));
+            let [x, y] = [x, y].map(|real| a.push_unary(OpKind::Bits, real));
+            let rhs = if op == OpKind::Sar {
+                a.push_const(COUNT)
+            } else {
+                y
+            };
+            let root = a.push_binary(op, x, rhs);
+            let compiled = compile_for::<aarch64::Neon>(a.term(root), POINT).expect("NEON emit");
+            let (words, rest) = compiled.code.as_bytes().as_chunks::<4>();
+            assert!(rest.is_empty(), "an instruction is four bytes");
+            assert!(
+                words
+                    .iter()
+                    .any(|word| u32::from_le_bytes(*word) & !registers == encoding & !registers),
+                "{op:?} emitted no {encoding:#010x}"
+            );
+        };
+        for (op, encoding) in [
+            (OpKind::BitXor, 0x6e22_1c20),
+            (OpKind::ISub, 0x6ea2_8420),
+            (OpKind::IMul, 0x4ea2_9c20),
+            (OpKind::IMin, 0x4ea2_6c20),
+            (OpKind::IMax, 0x4ea2_6420),
+            (OpKind::UAddSat, 0x6ea2_0c20),
+            (OpKind::UMin, 0x6ea2_6c20),
+        ] {
+            emits(op, encoding, THREE_REGISTERS);
+        }
+        emits(OpKind::Sar, 0x4f3a_0420, TWO_REGISTERS);
+    }
+
+    /// NEON combines a saturating sum's accumulator with `uqadd` itself, and
+    /// x86, which has none, with the word expansion: the fold compiles there.
+    #[test]
+    fn a_saturating_sum_loops_on_every_backend() {
+        use pixelflow_ir::{Cost, Kernel};
+        const THREE_REGISTERS: u32 = 0x001F_03FF;
+        let sum = Cost::sum_over(0..1000, |i| Kernel::x().add(i).trunc_to_int().cost());
+        let kernel = sum.bits().into_kernel();
+        let compiled = compile_for::<aarch64::Neon>(kernel.term(), POINT).expect("NEON emit");
+        let (words, _) = compiled.code.as_bytes().as_chunks::<4>();
+        assert!(
+            words
+                .iter()
+                .any(|word| u32::from_le_bytes(*word) & !THREE_REGISTERS == 0x6ea0_0c00)
+        );
+        compile_for::<avx2::Avx2>(kernel.term(), POINT).expect("AVX2 emit");
+        compile_for::<avx512::Avx512>(kernel.term(), POINT).expect("AVX-512 emit");
+    }
+
+    /// A lookup and a bit count on NEON: `tbl` against one loaded row, and
+    /// `cnt` with two pairwise sums. The words are llvm-mc's for
+    /// `tbl v0.16b, {v1.16b}, v2.16b`, `cnt v0.16b, v1.16b`,
+    /// `uaddlp v0.8h, v1.16b` and `uaddlp v0.4s, v1.8h`, the registers
+    /// clear, since the allocator picks them.
+    #[test]
+    fn a_table_op_is_its_neon_instructions() {
+        use pixelflow_ir::arena::{BufferDecl, BufferIdentity};
+        use pixelflow_ir::{Bits, Kernel};
+        const TWO_REGISTERS: u32 = 0x0000_03FF;
+        const THREE_REGISTERS: u32 = 0x001F_03FF;
+
+        let holds = |kernel: Kernel, encoding: u32, registers: u32| {
+            let compiled = compile_for::<aarch64::Neon>(kernel.term(), POINT).expect("NEON emit");
+            let (words, _) = compiled.code.as_bytes().as_chunks::<4>();
+            assert!(
+                words
+                    .iter()
+                    .any(|word| u32::from_le_bytes(*word) & !registers == encoding & !registers),
+                "no {encoding:#010x}"
+            );
+        };
+        let table = BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 4,
+            height: 2,
+        };
+        let x = Kernel::x().bits();
+        let lookup = Bits::lookup(table, &Kernel::constant(1.0), &x).into_kernel();
+        holds(lookup, 0x4e02_0020, THREE_REGISTERS);
+        for encoding in [0x4e20_5820, 0x6e20_2820, 0x6e60_2820] {
+            holds(x.popcount().bits().into_kernel(), encoding, TWO_REGISTERS);
+        }
+    }
+
+    /// A lookup on each x86 tier is its row broadcast and one `vpshufb`, not
+    /// the word expansion, whose sixteen entries are each spread by a
+    /// `vpmulld`. The opcodes are matched with their registers clear: a VEX or
+    /// EVEX prefix, the `0F38` map with `66`, the vector length, the opcode.
+    #[test]
+    fn a_lookup_is_its_x86_instructions() {
+        use pixelflow_ir::arena::{BufferDecl, BufferIdentity};
+        use pixelflow_ir::{Bits, Kernel};
+        const VPSHUFB: u8 = 0x00;
+        const BROADCAST_ROW: u8 = 0x5A;
+        const VPMULLD: u8 = 0x40;
+
+        /// `[c4, R X B 00010, W vvvv 1 01, opcode]`.
+        fn vex(code: &[u8], opcode: u8) -> usize {
+            let hit = |w: &&[u8]| {
+                w[0] == 0xC4 && w[1] & 0x1F == 0x02 && w[2] & 0x07 == 0x05 && w[3] == opcode
+            };
+            code.windows(4).filter(hit).count()
+        }
+        /// `[62, R X B R' 0 010, W vvvv 1 01, z 10 b V' aaa, opcode]`.
+        fn evex(code: &[u8], opcode: u8) -> usize {
+            let hit = |w: &&[u8]| {
+                w[0] == 0x62
+                    && w[1] & 0x0F == 0x02
+                    && w[2] & 0x07 == 0x05
+                    && w[3] & 0x60 == 0x40
+                    && w[4] == opcode
+            };
+            code.windows(5).filter(hit).count()
+        }
+
+        let table = BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 4,
+            height: 2,
+        };
+        let x = Kernel::x().bits();
+        let lookup = Bits::lookup(table, &Kernel::constant(1.0), &x).into_kernel();
+        let avx2 = compile_for::<avx2::Avx2>(lookup.term(), POINT).expect("AVX2 emit");
+        let avx512 = compile_for::<avx512::Avx512>(lookup.term(), POINT).expect("AVX-512 emit");
+        for (tier, code, count) in [
+            ("AVX2", avx2.code.as_bytes(), vex as fn(&[u8], u8) -> usize),
+            ("AVX-512", avx512.code.as_bytes(), evex),
+        ] {
+            assert_eq!(count(code, VPSHUFB), 1, "{tier}: one shuffle");
+            assert_eq!(count(code, BROADCAST_ROW), 1, "{tier}: one row");
+            assert_eq!(count(code, VPMULLD), 0, "{tier}: the word expansion");
+        }
     }
 
     /// A fold whose bound is a value, on every backend from this host: the
@@ -2810,9 +3026,9 @@ mod tests {
     fn avx2_carry_weight_ordering() {
         let (mut b, _) = build::Builder::<avx2::Avx2>::new();
         avx2::Avx2::enter(&mut b);
-        let zero = avx2::Avx2::lane(&mut b, LaneOp::Const(0.0)).expect("zero");
-        let ones = avx2::Avx2::lane(&mut b, LaneOp::Const(f32::from_bits(u32::MAX))).expect("ones");
-        let pool = avx2::Avx2::lane(&mut b, LaneOp::Const(1.5)).expect("pool const");
+        let zero = avx2::Avx2::lane(&mut b, LaneOp::Const(Lit::Real(0.0))).expect("zero");
+        let ones = avx2::Avx2::lane(&mut b, LaneOp::Const(Lit::Mask(true))).expect("ones");
+        let pool = avx2::Avx2::lane(&mut b, LaneOp::Const(Lit::Real(1.5))).expect("pool const");
         let sum = avx2::Avx2::lane(&mut b, LaneOp::Binary(BinaryOp::Add, zero, pool)).expect("add");
         let _ = (ones, sum);
         avx2::Avx2::ret(&mut b);
@@ -2835,10 +3051,9 @@ mod tests {
     fn avx512_carry_weight_ordering() {
         let (mut b, _) = build::Builder::<avx512::Avx512>::new();
         avx512::Avx512::enter(&mut b);
-        let zero = avx512::Avx512::lane(&mut b, LaneOp::Const(0.0)).expect("zero");
-        let ones =
-            avx512::Avx512::lane(&mut b, LaneOp::Const(f32::from_bits(u32::MAX))).expect("ones");
-        let pool = avx512::Avx512::lane(&mut b, LaneOp::Const(1.5)).expect("pool const");
+        let zero = avx512::Avx512::lane(&mut b, LaneOp::Const(Lit::Real(0.0))).expect("zero");
+        let ones = avx512::Avx512::lane(&mut b, LaneOp::Const(Lit::Mask(true))).expect("ones");
+        let pool = avx512::Avx512::lane(&mut b, LaneOp::Const(Lit::Real(1.5))).expect("pool const");
         let sum =
             avx512::Avx512::lane(&mut b, LaneOp::Binary(BinaryOp::Add, zero, pool)).expect("add");
         let _ = (ones, sum);
@@ -2861,9 +3076,10 @@ mod tests {
     fn aarch64_carry_weight_ordering() {
         let (mut b, _) = build::Builder::<aarch64::Neon>::new();
         aarch64::Neon::enter(&mut b);
-        let zero = aarch64::Neon::lane(&mut b, LaneOp::Const(0.0)).expect("zero");
-        let fmov = aarch64::Neon::lane(&mut b, LaneOp::Const(1.0)).expect("fmov imm");
-        let pool = aarch64::Neon::lane(&mut b, LaneOp::Const(1.234_567)).expect("pool const");
+        let zero = aarch64::Neon::lane(&mut b, LaneOp::Const(Lit::Real(0.0))).expect("zero");
+        let fmov = aarch64::Neon::lane(&mut b, LaneOp::Const(Lit::Real(1.0))).expect("fmov imm");
+        let pool =
+            aarch64::Neon::lane(&mut b, LaneOp::Const(Lit::Real(1.234_567))).expect("pool const");
         let sum =
             aarch64::Neon::lane(&mut b, LaneOp::Binary(BinaryOp::Add, zero, pool)).expect("add");
         let _ = (fmov, sum);

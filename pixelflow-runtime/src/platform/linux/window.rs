@@ -432,11 +432,18 @@ impl Drop for X11Window {
 
 /// Parses an `Xft.dpi` resource string into a display scale factor (`dpi / 96.0`).
 ///
-/// Guards against unparseable, zero, negative, or non-finite values by falling back to `1.0`.
+/// Guards against unparseable, zero, negative, non-finite, or subnormal values by falling back to `1.0`.
 pub(super) fn parse_xft_dpi_scale(dpi_str: &str) -> f64 {
     const BASELINE_DPI: f64 = 96.0;
     match dpi_str.trim().parse::<f64>() {
-        Ok(dpi) if dpi.is_finite() && dpi > 0.0 => dpi / BASELINE_DPI,
+        Ok(dpi) if dpi.is_normal() && dpi > 0.0 => {
+            let scale = dpi / BASELINE_DPI;
+            if scale.is_normal() && scale > 0.0 {
+                scale
+            } else {
+                1.0
+            }
+        }
         _ => 1.0,
     }
 }
@@ -485,7 +492,9 @@ mod tests {
 
     #[test]
     fn parse_xft_dpi_scale_falls_back_to_one_on_invalid_values() {
-        for invalid in ["0", "-96", "-0.0", "NaN", "inf", "-inf", "", "abc"] {
+        for invalid in [
+            "0", "-0", "-0.0", "-96", "-192.5", "NaN", "inf", "-inf", "", "   ", "abc", "1e-320",
+        ] {
             assert_eq!(
                 parse_xft_dpi_scale(invalid),
                 1.0,

@@ -1033,10 +1033,10 @@ mod tests {
 
     /// `(shifts, digest)` under `RGBA_SHIFTS` then `BGRA_SHIFTS`: the
     /// selection the production optimizer makes for the cell-grid program.
-    // Re-recorded for demand-aware extraction across cyclic components.
+    // Re-recorded for critical-path tie-breaking in extraction.
     const SELECTED_CELL_GRID_DIGESTS: [([u32; 4], u64); 2] = [
-        (RGBA_SHIFTS, 0xfcb7_d746_5185_b813),
-        (BGRA_SHIFTS, 0xb5f9_0e95_9ce1_433e),
+        (RGBA_SHIFTS, 0x90c1_2d8c_a780_f376),
+        (BGRA_SHIFTS, 0xa8a7_df29_0f74_96d1),
     ];
 
     #[test]
@@ -1383,6 +1383,7 @@ mod tests {
                     panic!("snapshot: fold index scope {identity} escaped without its binder")
                 }
                 (ExprData::Var(i), _) => writeln!(out, "V {i}"),
+                (ExprData::Const(pixelflow_ir::Lit::Int(v)), _) => writeln!(out, "I {v}"),
                 (ExprData::Const(v), _) => writeln!(out, "C {}", v.bits()),
                 (ExprData::Buffer(b), _) => writeln!(out, "B {}", b.0),
                 (ExprData::Uniform(u), _) => writeln!(out, "Un {}", u.0),

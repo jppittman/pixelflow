@@ -484,9 +484,9 @@
   Stride-2 halving needs associativity only, while halve-and-offset also
   needs commutativity. Once lowered, the accumulate is an ordinary node and
   may fuse into an FMA. A lane fold over a value monoid is a horizontal
-  reduction, refused until something needs one. SEQ has no `combiner_op`
-  arm, and `Write` has no affine address, so fold rules cannot rewrite the
-  lattice's folds (L3, Q6).
+  reduction, refused until something needs one. SEQ is an
+  effect with no combining value, and `Write` has no affine address, so fold
+  rules cannot rewrite the lattice's folds (L3, Q6).
 - **Lives:** `pixelflow-ir/src/fold.rs` (`Monoid`, `Monoid::SEQ`,
   `Fold::to_bits`/`from_bits`); `OpKind::Seq` (`pixelflow-ir/src/kind.rs`).
   Decided in a-fold-is-a-node §3–§4 and a-surviving-reduce-is-a-loop 2a″.

@@ -4,14 +4,17 @@
 use crate::error::CompileError;
 use crate::pass::Pass;
 use crate::program::{
-    BinaryOp, CompareOp, Def, Flow, Guard, IfArm, Item, Looping, ScheduledOp, Scope,
-    ScopedSchedule, ValueId, lane_pattern, legal,
+    BinaryOp, CompareOp, Def, Flow, Guard, IfArm, Item, LanePair, Looping, ScheduledOp, Scope,
+    ScopedSchedule, ValueId, legal,
 };
 use crate::program::{ShiftOp, UnaryOp};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-use pixelflow_ir::fold::{Binder, Bound};
+use pixelflow_ir::fold::{Binder, Bound, Fold};
+use pixelflow_ir::kind::{OpKind, OpSet};
+use pixelflow_ir::lit::Lit;
+use pixelflow_ir::passes::saturating_add_in_words;
 
 /// The step beside a value bound: `FoldHeader::new` admits no other there.
 const UNIT_STRIDE: u64 = 1;
@@ -21,7 +24,7 @@ const UNIT_STRIDE: u64 = 1;
 /// one is exhaustive. A `Compare`'s result and `BitAnd`/`BitOr`'s operands
 /// are masks: which file they live in is the backend's choice.
 pub(crate) enum LaneOp<L, P> {
-    Const(f32),
+    Const(Lit),
     /// `[0, 1, …, L−1]`.
     Lanes,
     Unary(UnaryOp, L),
@@ -47,10 +50,72 @@ pub(crate) enum LaneOp<L, P> {
         base: P,
         index: L,
     },
+    /// The four words from `base[index]`, lane 0's index, in every 128-bit
+    /// lane: a lookup table's row. Only a target whose `NATIVE` holds
+    /// `Lookup` is handed one.
+    TableRow {
+        base: P,
+        index: L,
+    },
+    /// Each byte of `x`, every one below sixteen, replaced by that byte of
+    /// `table`, a [`LaneOp::TableRow`]. Only a target whose `NATIVE` holds
+    /// `Lookup` is handed one.
+    Shuffle {
+        table: L,
+        x: L,
+    },
+    /// The bits set in each lane. Only a target whose `NATIVE` holds
+    /// `Popcount` is handed one.
+    Popcount(L),
+    /// The unsigned sum of two lanes, or `2^32 - 1` where that is smaller. Only
+    /// a target whose `NATIVE` holds `UAddSat` is handed one.
+    SaturatingAdd(L, L),
+    /// The matrix `(m0, m1)`, columns, in the layout this target's product
+    /// reads, for two lanes of each four. This and the two products after it
+    /// are for a target whose native ops hold `BitMatXor`.
+    MatrixRows {
+        pair: LanePair,
+        m0: L,
+        m1: L,
+    },
+    /// `x` by the one matrix every lane of `rows` holds.
+    MatrixProduct {
+        rows: L,
+        x: L,
+    },
+    /// `x` by each lane's own matrix.
+    LanewiseMatrixProduct {
+        low: L,
+        high: L,
+        x: L,
+    },
+    /// Four columns of a matrix, a word every lane holds, in the layout this
+    /// target's or-of-ANDs product reads. This and the product after it are for
+    /// a target whose native ops hold `BitMatOr`.
+    UnionColumns(L),
+    /// `x` by the one matrix whose columns are `low` and `high`, joined by or.
+    UnionProduct {
+        low: L,
+        high: L,
+        x: L,
+    },
     Uniform {
         base: P,
         element: u64,
     },
+}
+
+/// An optional word op handed to a target with no instruction for it.
+/// `passes::legalize_back` writes every such node in word arithmetic for a
+/// target whose `NATIVE` lacks it, and `Selector::combine` does for a fold's
+/// step, so this is a bypassed pipeline, not a kernel to refuse.
+#[cold]
+#[inline(never)]
+pub(crate) fn not_native(op: &str) -> ! {
+    panic!(
+        "{op} reached a target with no instruction for it: `passes::legalize_back` \
+         writes it in word arithmetic there, so the pipeline was bypassed"
+    )
 }
 
 pub(crate) struct LoopScope {
@@ -70,6 +135,11 @@ pub(crate) trait Selection: Sized {
     type Arm;
     type Loop;
     const COLUMN_BATCHES: u32 = 1;
+    /// The optional word ops (`Lookup`, `Popcount`, `UAddSat`, the bit matrix
+    /// products) every machine this target names has an instruction for.
+    /// [`Selection::lane`] is never handed one outside it, but for what a CPU's
+    /// optional features add (`emit::native_ops`).
+    const NATIVE: OpSet;
     fn index(&mut self, value: u32) -> Self::Index;
     fn coordinate(&mut self, index: Self::Index) -> Self::Lane;
     fn advance(&mut self, index: Self::Index, stride: u32) -> Self::Index;
@@ -279,7 +349,7 @@ impl<B: Selection> Selector<'_, B> {
             [Some(a), None] => (a, IfArm::True),
             [None, Some(b)] => (b, IfArm::False),
             [Some(a), Some(b)] => {
-                let ones = self.constant(f32::from_bits(u32::MAX))?;
+                let ones = self.constant(Lit::Mask(true))?;
                 (
                     self.lane(LaneOp::Blend {
                         cond: b,
@@ -425,10 +495,10 @@ impl<B: Selection> Selector<'_, B> {
                                 self.binary(BinaryOp::BitAnd, parent, cond)?
                             }
                             (IfArm::False, parent) => {
-                                let zero = self.constant(0.0)?;
+                                let zero = self.constant(Lit::Real(0.0))?;
                                 let enabled = match parent {
                                     Some(v) => v,
-                                    None => self.constant(f32::from_bits(u32::MAX))?,
+                                    None => self.constant(Lit::Mask(true))?,
                                 };
                                 self.lane(LaneOp::Blend {
                                     cond,
@@ -467,8 +537,8 @@ impl<B: Selection> Selector<'_, B> {
                             .range(Bound::Lit(lo), Bound::Lit(hi))
                             .expect("static domain");
                         self.scheduled[scope_ix(scope)] += 1;
-                        let start = self.constant(lo as f32)?;
-                        let identity = self.constant(lane_pattern(source.monoid().identity()))?;
+                        let start = self.constant(Lit::Real(lo as f32))?;
+                        let identity = self.constant(source.monoid().identity())?;
                         let (head, lane, acc) = self.b.begin_product(
                             LoopScope {
                                 fold: child,
@@ -484,14 +554,13 @@ impl<B: Selection> Selector<'_, B> {
                         self.binders.pop();
                         let mut sums = Vec::with_capacity(acc.len());
                         for (a, (_, frame)) in acc.into_iter().zip(batches.iter_mut()) {
-                            let sum =
-                                self.binary(legal(source.combine_op()), a, frame.lanes[&body])?;
+                            let sum = self.combine(source, a, frame.lanes[&body])?;
                             assert!(frame.lanes.insert(d.value, sum).is_none());
                             sums.push(sum);
                         }
-                        let stride = self.constant(range.stride as f32)?;
+                        let stride = self.constant(Lit::Real(range.stride as f32))?;
                         let step = self.binary(BinaryOp::Add, lane, stride)?;
-                        let end = self.constant(hi as f32)?;
+                        let end = self.constant(Lit::Real(hi as f32))?;
                         let done = self.lane(LaneOp::Compare(CompareOp::Ge, step, end))?;
                         self.b.next_product(head, done, step, &sums);
 
@@ -637,6 +706,42 @@ impl<B: Selection> Selector<'_, B> {
                 let (base, index) = (self.pointer(*base), self.lookup(*index));
                 self.lane(LaneOp::Broadcast { base, index })?
             }
+            ScheduledOp::TableRow(index, base) => {
+                let (base, index) = (self.pointer(*base), self.lookup(*index));
+                self.lane(LaneOp::TableRow { base, index })?
+            }
+            ScheduledOp::Shuffle(table, x) => {
+                let (table, x) = (self.lookup(*table), self.lookup(*x));
+                self.lane(LaneOp::Shuffle { table, x })?
+            }
+            ScheduledOp::Popcount(x) => {
+                let x = self.lookup(*x);
+                self.lane(LaneOp::Popcount(x))?
+            }
+            ScheduledOp::SaturatingAdd(a, b) => {
+                let (a, b) = (self.lookup(*a), self.lookup(*b));
+                self.lane(LaneOp::SaturatingAdd(a, b))?
+            }
+            ScheduledOp::MatrixRows(pair, m0, m1) => {
+                let (pair, m0, m1) = (*pair, self.lookup(*m0), self.lookup(*m1));
+                self.lane(LaneOp::MatrixRows { pair, m0, m1 })?
+            }
+            ScheduledOp::MatrixProduct(rows, x) => {
+                let (rows, x) = (self.lookup(*rows), self.lookup(*x));
+                self.lane(LaneOp::MatrixProduct { rows, x })?
+            }
+            ScheduledOp::LanewiseMatrixProduct(low, high, x) => {
+                let [low, high, x] = [low, high, x].map(|&id| self.lookup(id));
+                self.lane(LaneOp::LanewiseMatrixProduct { low, high, x })?
+            }
+            ScheduledOp::UnionColumns(word) => {
+                let word = self.lookup(*word);
+                self.lane(LaneOp::UnionColumns(word))?
+            }
+            ScheduledOp::UnionProduct(low, high, x) => {
+                let [low, high, x] = [low, high, x].map(|&id| self.lookup(id));
+                self.lane(LaneOp::UnionProduct { low, high, x })?
+            }
         };
         self.bind(def.value, value);
         Ok(())
@@ -744,11 +849,11 @@ impl<B: Selection> Selector<'_, B> {
                 let start = match lo {
                     Bound::Lit(_) => seed,
                     Bound::Value(_) => {
-                        let zero = self.constant(0.0)?;
+                        let zero = self.constant(Lit::Real(0.0))?;
                         self.binary(BinaryOp::Add, seed, zero)?
                     }
                 };
-                let identity = self.constant(lane_pattern(fold.monoid().identity()))?;
+                let identity = self.constant(fold.monoid().identity())?;
                 let (head, lane, acc) =
                     self.b
                         .begin_fold(scope(range.map(|r| r.trips)), start, identity);
@@ -758,9 +863,10 @@ impl<B: Selection> Selector<'_, B> {
                     .expect("reduction body");
                 self.binders.pop();
 
-                let sum = self.binary(legal(fold.combine_op()), acc, value)?;
-                let stride =
-                    self.constant(range.map_or(UNIT_STRIDE, |range| range.stride) as f32)?;
+                let sum = self.combine(fold, acc, value)?;
+                let stride = self.constant(Lit::Real(
+                    range.map_or(UNIT_STRIDE, |range| range.stride) as f32,
+                ))?;
                 let step = self.binary(BinaryOp::Add, lane, stride)?;
                 let end = self.bound(hi)?;
                 let done = self.lane(LaneOp::Compare(CompareOp::Ge, step, end))?;
@@ -776,7 +882,7 @@ impl<B: Selection> Selector<'_, B> {
         self.b.lane(op)
     }
 
-    fn constant(&mut self, value: f32) -> Result<B::Lane, CompileError> {
+    fn constant(&mut self, value: Lit) -> Result<B::Lane, CompileError> {
         self.lane(LaneOp::Const(value))
     }
 
@@ -784,13 +890,34 @@ impl<B: Selection> Selector<'_, B> {
     /// lane its scope (or an enclosing one) defined.
     fn bound(&mut self, bound: Bound<ValueId>) -> Result<B::Lane, CompileError> {
         match bound {
-            Bound::Lit(n) => self.constant(n as f32),
+            Bound::Lit(n) => self.constant(Lit::Real(n as f32)),
             Bound::Value(value) => Ok(self.lookup(value)),
         }
     }
 
     fn binary(&mut self, op: BinaryOp, a: B::Lane, b: B::Lane) -> Result<B::Lane, CompileError> {
         self.lane(LaneOp::Binary(op, a, b))
+    }
+
+    /// One step of `fold`'s loop: `acc ⊕ value`. The loop's operation is no
+    /// node of the program, so `legalize_back` never met it: a saturating add
+    /// this target has no instruction for is written in word arithmetic here,
+    /// by the expansion that pass uses.
+    fn combine(
+        &mut self,
+        fold: Fold,
+        acc: B::Lane,
+        value: B::Lane,
+    ) -> Result<B::Lane, CompileError> {
+        let op = fold.combine_op();
+        if op != OpKind::UAddSat {
+            return self.binary(legal(op), acc, value);
+        }
+        if B::NATIVE.contains(op) {
+            return self.lane(LaneOp::SaturatingAdd(acc, value));
+        }
+        let ones = self.constant(Lit::Int(!0))?;
+        saturating_add_in_words([acc, value], ones, |op, a, b| self.binary(legal(op), a, b))
     }
 
     fn frame(&mut self) -> &mut Frame<B> {

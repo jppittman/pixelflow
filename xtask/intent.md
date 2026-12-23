@@ -4,7 +4,7 @@
 
 ## Owns
 - [Command dispatch](src/main.rs), workspace and Cargo target directory discovery, the `CoreTerm.app` layout, repeated LaunchServices starts and collection of crash diagnostics.
-- `ISA_LEVELS` lists AVX2 with FMA and AVX-512F with DQ. `host_has_feature` checks the executing host. `IsaExecutionMode` determines which tests run for each eligible tier.
+- `ISA_LEVELS` lists CPUs that exist, each as the target it runs. Haswell and Skylake-X are the bare tiers, AVX2 with FMA and AVX-512F with DQ and BW. `host_has_feature` checks the executing host. `IsaExecutionMode` determines which tests run for each eligible tier. A level with optional features (Alder Lake, `avx2+gfni`) runs only `FEATURE_TESTS`, the suites whose code a feature changes.
 - The command sets `PIXELFLOW_ISA` per run. [ISA detection](../pixelflow-codegen/src/isa/intent.md) in the child owns instruction legality. [Codegen](../pixelflow-codegen/src/intent.md) owns the emitted programs.
 
 ## Never

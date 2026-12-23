@@ -20,7 +20,7 @@ compiler emits vectorized assembly at the tier the host's CPU reports at process
 (`pixelflow_codegen::isa::detect`):
 
 ```text
-AVX-512: 16 lanes, x86_64 with avx512f+avx512dq
+AVX-512: 16 lanes, x86_64 with avx512f+avx512dq+avx512bw
 AVX2:     8 lanes, x86_64 with avx2+fma — the floor; nothing narrower is emitted
 NEON:     4 lanes, aarch64
 ```
@@ -51,6 +51,12 @@ pub struct Jet2 {
 - **Zero allocations** per frame
 - **No vtable dispatch** in hot paths
 - **Full monomorphization** of manifold trees
+
+### Do not assume `f32`
+
+`f32` is one algebra among several, and the output is usually four bytes. Consider packed
+integers, bit matrices and finite fields first-class, and advise by measured cost and by the
+error the output permits. The rulings are settled: `docs/language/2026-12-22-arithmetic-is-finite.md`.
 
 ### Key Numerical Patterns
 

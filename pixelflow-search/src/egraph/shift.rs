@@ -10,13 +10,15 @@
 
 use pixelflow_ir::{ExprData, Lit, Node, OpKind, ShiftCount};
 
-/// Which way a shift moves the bits of a word.
+/// Which way a shift moves the bits of a word, and what it fills with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ShiftDirection {
     /// Toward the high bits: [`OpKind::Shl`].
     Left,
-    /// Toward the low bits: [`OpKind::Shr`].
+    /// Toward the low bits, zeros shifted in: [`OpKind::Shr`].
     Right,
+    /// Toward the low bits, the sign bit shifted in: [`OpKind::Sar`].
+    SignedRight,
 }
 
 impl ShiftDirection {
@@ -26,6 +28,7 @@ impl ShiftDirection {
         match op {
             OpKind::Shl => Some(Self::Left),
             OpKind::Shr => Some(Self::Right),
+            OpKind::Sar => Some(Self::SignedRight),
             _ => None,
         }
     }
@@ -36,8 +39,15 @@ impl ShiftDirection {
         match self {
             Self::Left => OpKind::Shl,
             Self::Right => OpKind::Shr,
+            Self::SignedRight => OpKind::Sar,
         }
     }
+}
+
+#[cfg(test)]
+impl ShiftDirection {
+    /// Every direction, for a test that must cover each.
+    pub(crate) const ALL: [Self; 3] = [Self::Left, Self::Right, Self::SignedRight];
 }
 
 /// The operand and count of the shift at `n` as a term spells it,
@@ -61,10 +71,10 @@ pub(crate) fn spelled(n: Node<'_, ExprData>) -> Option<(Node<'_, ExprData>, Shif
 mod tests {
     use super::*;
 
-    /// Only the two shifts have a direction, and each names its own op.
+    /// Only the shifts have a direction, and each names its own op.
     #[test]
     fn a_direction_names_its_op_and_only_shifts_have_one() {
-        for direction in [ShiftDirection::Left, ShiftDirection::Right] {
+        for direction in ShiftDirection::ALL {
             assert_eq!(ShiftDirection::of(direction.op()), Some(direction));
         }
         assert_eq!(ShiftDirection::of(OpKind::Add), None);
