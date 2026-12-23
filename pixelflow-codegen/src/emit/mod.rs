@@ -1742,6 +1742,56 @@ mod tests {
         }
     }
 
+    /// A lookup on each x86 tier is its row broadcast and one `vpshufb`, not
+    /// the word expansion, whose sixteen entries are each spread by a
+    /// `vpmulld`. The opcodes are matched with their registers clear: a VEX or
+    /// EVEX prefix, the `0F38` map with `66`, the vector length, the opcode.
+    #[test]
+    fn a_lookup_is_its_x86_instructions() {
+        use pixelflow_ir::arena::{BufferDecl, BufferIdentity};
+        use pixelflow_ir::{Bits, Kernel};
+        const VPSHUFB: u8 = 0x00;
+        const BROADCAST_ROW: u8 = 0x5A;
+        const VPMULLD: u8 = 0x40;
+
+        /// `[c4, R X B 00010, W vvvv 1 01, opcode]`.
+        fn vex(code: &[u8], opcode: u8) -> usize {
+            let hit = |w: &&[u8]| {
+                w[0] == 0xC4 && w[1] & 0x1F == 0x02 && w[2] & 0x07 == 0x05 && w[3] == opcode
+            };
+            code.windows(4).filter(hit).count()
+        }
+        /// `[62, R X B R' 0 010, W vvvv 1 01, z 10 b V' aaa, opcode]`.
+        fn evex(code: &[u8], opcode: u8) -> usize {
+            let hit = |w: &&[u8]| {
+                w[0] == 0x62
+                    && w[1] & 0x0F == 0x02
+                    && w[2] & 0x07 == 0x05
+                    && w[3] & 0x60 == 0x40
+                    && w[4] == opcode
+            };
+            code.windows(5).filter(hit).count()
+        }
+
+        let table = BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 4,
+            height: 2,
+        };
+        let x = Kernel::x().bits();
+        let lookup = Bits::lookup(table, &Kernel::constant(1.0), &x).into_kernel();
+        let avx2 = compile_for::<avx2::Avx2>(lookup.term(), POINT).expect("AVX2 emit");
+        let avx512 = compile_for::<avx512::Avx512>(lookup.term(), POINT).expect("AVX-512 emit");
+        for (tier, code, count) in [
+            ("AVX2", avx2.code.as_bytes(), vex as fn(&[u8], u8) -> usize),
+            ("AVX-512", avx512.code.as_bytes(), evex),
+        ] {
+            assert_eq!(count(code, VPSHUFB), 1, "{tier}: one shuffle");
+            assert_eq!(count(code, BROADCAST_ROW), 1, "{tier}: one row");
+            assert_eq!(count(code, VPMULLD), 0, "{tier}: the word expansion");
+        }
+    }
+
     /// A fold whose bound is a value, on every backend from this host: the
     /// guard's arms around a loop whose counter starts at one lane and ends at
     /// another. Three shapes that reach what a literal fold never does: a

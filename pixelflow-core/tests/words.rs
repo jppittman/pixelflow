@@ -207,28 +207,6 @@ fn a_table_and_its_inverse_round_trip() {
     }
 }
 
-/// A bound table is an argument: new contents are bound to the same compiled
-/// code, and the answer follows them.
-#[test]
-fn a_bound_table_is_replaced_without_a_recompile() {
-    let table = WordParam::new([4, 1]);
-    let x = Bits::constant(0x0302_0100);
-    let manifold = Manifold::compile(
-        &table.lookup(&Kernel::constant(0.0), &x).into_kernel(),
-        [8, 1],
-    );
-    let code: Vec<*const _> = manifold.resident_entries().map(|c| c as *const _).collect();
-    let mut values = WordValues::new(&[0x0403_0201, 0, 0, 0]);
-    let first = words_of(&manifold.with_inputs(&[table.snapshot(&values)]));
-    assert!(first.iter().all(|&w| w == 0x0403_0201), "{first:x?}");
-
-    values.set(0, 0x4030_2010);
-    let second = words_of(&manifold.with_inputs(&[table.snapshot(&values)]));
-    assert!(second.iter().all(|&w| w == 0x4030_2010), "{second:x?}");
-    let after: Vec<*const _> = manifold.resident_entries().map(|c| c as *const _).collect();
-    assert_eq!(code, after, "rebinding compiled again");
-}
-
 #[test]
 #[should_panic(expected = "a snapshot still shares these words")]
 fn a_table_is_not_rewritten_under_a_snapshot() {

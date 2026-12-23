@@ -595,6 +595,18 @@ mod every_op_is_priceable {
             assert_eq!(cycles[op], 1, "{op:?} is a single instruction");
         }
 
+        // The word ops that are more than one single-cycle instruction. The
+        // table ops' prices are estimates, so what is pinned is the claim the
+        // table makes of them: dearer than any one instruction above.
+        assert_eq!(cycles[OpKind::IMul], 10, "a multiplier's latency");
+        for op in [OpKind::Popcount, OpKind::Lookup, OpKind::RawLookup] {
+            assert!(
+                cycles[op] > cycles[OpKind::IMul],
+                "{op:?} at {} is priced as one instruction",
+                cycles[op]
+            );
+        }
+
         // The reinterpretations are no instruction at all.
         for op in [OpKind::Bits, OpKind::Float] {
             assert_eq!(cycles[op], 0, "{op:?} is the same register");
