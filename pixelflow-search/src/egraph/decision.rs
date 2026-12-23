@@ -26,6 +26,8 @@ pub struct SearchModel {
     pub calls: DecisionMatrix,
     /// Whether to search column products or reuse an ordinary row program.
     pub columns: columns::Matrix,
+    /// Placement of equivalent tests in the native schedule.
+    pub guards: guards::Matrix,
     /// Which spatial sweep should issue the inner stores.
     pub sweep: crate::runtime::tiles::sweep::Matrix,
     /// Full frame versus proven traversal alternatives.
@@ -77,6 +79,10 @@ impl SearchModel {
 /// travel with it in [Observation].
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum Site {
+    /// Append a later block to its earlier sibling on the same edge.
+    JoinGuards,
+    /// Retain a repeated test and keep the shorter live ranges.
+    SeparateGuards,
     /// Offer the exact combined guard for a chain of selections.
     FactorGuard(EClassId),
     /// Keep only the original chain.
@@ -608,6 +614,50 @@ pub mod choice {
         tree,
         /// Distinct selected nodes.
         nodes,
+    }
+}
+
+/// Two placements of the same already-guarded work. The caller has
+/// established that no effect or unavailable input prevents the move.
+pub mod guards {
+    crate::decision::features! {
+        /// Repeated edge tests removed by joining.
+        tests,
+        /// Intervening scheduled definitions.
+        gap,
+        /// Definitions in the later block, including nested blocks.
+        definitions,
+        /// Upper bound on additional value lifetimes, in definition slots.
+        pressure,
+    }
+
+    /// Paired loss rows. Equal prices keep the existing order.
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct Matrix {
+        /// Re-test the predicate at the second site.
+        pub separate: Weights,
+        /// Extend the first arm through the work that shares its predicate.
+        pub together: Weights,
+    }
+}
+
+impl SearchModel {
+    /// Equal rows always keep the original layout. An observer still needs
+    /// each legal pair, even when the current coefficients preclude a win.
+    #[must_use]
+    pub fn consider_guard_joins(&self) -> bool {
+        self.guards.together != self.guards.separate || self.trace().enabled()
+    }
+
+    /// Prefer the earlier placement only on a strict reduction in cost.
+    #[must_use]
+    pub fn join_guards(&self, input: guards::Inputs) -> bool {
+        let price = |site, row: guards::Weights| {
+            self.trace()
+                .price(site, guards::COLUMNS, input.row(), row.row())
+        };
+        price(Site::JoinGuards, self.guards.together)
+            < price(Site::SeparateGuards, self.guards.separate)
     }
 }
 

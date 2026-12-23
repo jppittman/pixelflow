@@ -231,9 +231,15 @@ impl Target {
         static MODELS: [OnceLock<pixelflow_search::egraph::decision::SearchModel>;
             Target::SLOT_COUNT] = [const { OnceLock::new() }; Target::SLOT_COUNT];
         MODELS[self.slot_index()].get_or_init(|| {
-            pixelflow_search::egraph::decision::SearchModel::from_cost_model(
+            let mut model = pixelflow_search::egraph::decision::SearchModel::from_cost_model(
                 self.cost_model().clone(),
-            )
+            );
+            // M2 Max favored eliminating the repeated lane test even
+            // across long gaps. Keep the existing layout on unpriced tiers.
+            if self.isa() == Isa::Neon {
+                model.guards.separate.tests = 1;
+            }
+            model
         })
     }
 

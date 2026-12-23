@@ -68,6 +68,8 @@ The [search optimizer](../pixelflow-search/src/egraph/optimizer.rs) now takes on
 | [Fixed cell geometry or bound metrics](../pixelflow-graphics/src/render/cell_grid.rs) | Both already share channel construction. Price compile misses, rebinds, glyph atlas growth, covered cells and expected repeats during typing, zoom, scroll and DPI changes. | [Terminal construction](../core-term/src/terminal_app.rs#L512) already patches dirty rows with copy-on-write. Preserve atlas generation, retained frames and both byte orders. Check fixed versus bound packing under metric changes. |
 | [Serial or parallel raster](../pixelflow-core/src/raster/mod.rs) and [scene workers](../pixelflow-graphics/src/render/scene.rs) | Useful pixels, pitch, available workers, complete bands, partial tail and dispatch costs. | Preserve exact global origins, nonoverlap, worker ceilings, complete writes and inactive pitch. Use [raster tests](../pixelflow-core/src/raster/tests.rs). |
 
+[JoinGuards](../pixelflow-codegen/src/program/join.rs) compares two schedules for one selected expression. A second test of the same mask and polarity can be removed if its arm can move to the earlier test without crossing an input or effect. The [two loss rows](../pixelflow-search/src/egraph/decision.rs) see the repeated test, the gap, the moved definitions and their product as a bound on extra live ranges. The [native test](../pixelflow-codegen/src/emit/tests/guard_join.rs) forces both choices on all-true, mixed and all-false batches. This decision is distinct from deriving a new guard expression during exploration and from computing shared demand before scheduling.
+
 ## Consolidate behind the existing owners
 
 | Repeated work | Boundary and specific check |

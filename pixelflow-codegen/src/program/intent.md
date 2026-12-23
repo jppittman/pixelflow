@@ -21,6 +21,10 @@
   A nested loop reads its inputs at its reduction.
 - [Demand](demand.rs) combines sibling requests whose predicates are available and whose other readers permit it.
   [Layout](layout.rs) groups work before each select, true arm first, preserving blend and fold order.
+- [JoinGuards](join.rs) can append a later sibling on the same edge to an earlier one.
+  Predicate inputs, nested reads and effects constrain placement before the
+  [two schedule prices](../../../pixelflow-search/src/egraph/decision.rs) compare the saved test
+  and possible lifetime extension. Ties retain the original placement.
 
 ## Never
 - No physical registers, instruction encodings or device commands enter this schedule.
