@@ -13,9 +13,9 @@
 //! rather than carrying a vector type of its own to assert against.
 //!
 //! A tier is what every CPU of its class has. What only some of them have is
-//! an optional [`Feature`], a row of [`FEATURES`], asked of CPUID on its own
+//! an optional `Feature`, a row of `FEATURES`, asked of CPUID on its own
 //! and never part of a tier's guarantee. A tier and a set of features is a
-//! [`Target`]: everything emission reads about a machine, so two compiles for
+//! `Target`: everything emission reads about a machine, so two compiles for
 //! one target are the same bytes. Which instructions a feature buys is
 //! [`crate::emit`]'s to say.
 //!
