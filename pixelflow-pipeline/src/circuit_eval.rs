@@ -862,12 +862,8 @@ impl<'a> CircuitMatrixCircuitEval<'a> {
                         if ch != id {
                             continue;
                         }
-                        let is_mul_edge = match (ptag, pkids.len()) {
-                            (NodeTag::Op(OpKind::Mul), 2) => pos_idx == 0 || pos_idx == 1,
-                            (NodeTag::Op(OpKind::MulAdd), 3) => pos_idx == 0 || pos_idx == 1,
-                            _ => false,
-                        };
-                        if is_mul_edge {
+                        if ptag.channel(pkids.len(), pos_idx) != crate::factor_pgo::InputChannel::A
+                        {
                             has_bct = true;
                             for d in 0..EMBED_DIM {
                                 sum_bct[d] += p_hbwd[d];
@@ -1196,12 +1192,7 @@ impl<'a> CircuitMatrixCircuitEval<'a> {
                 if ch != id {
                     continue;
                 }
-                let is_mul_edge = match (ptag, pkids.len()) {
-                    (NodeTag::Op(OpKind::Mul), 2) => pos_idx == 0 || pos_idx == 1,
-                    (NodeTag::Op(OpKind::MulAdd), 3) => pos_idx == 0 || pos_idx == 1,
-                    _ => false,
-                };
-                if is_mul_edge {
+                if ptag.channel(pkids.len(), pos_idx) != crate::factor_pgo::InputChannel::A {
                     has_bct = true;
                     for d in 0..EMBED_DIM {
                         sum_bct[d] += h_bwd[pid.0][d];

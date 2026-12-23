@@ -1,14 +1,12 @@
 # pixelflow-pipeline
 
-**Is.** The workspace's measurement and training harness for comparing
-[optimizer](../pixelflow-search/intent.md) decisions against a baseline on
-specified kernels, targets and shapes.
+**Is.** Measures [optimizer](../pixelflow-search/intent.md) decisions against
+a baseline at specified kernels, targets and shapes. Trains experimental models.
 
 ## Owns
 - [BenchSession](src/jit_bench.rs) calibrates a sentinel and identity
-  overhead, warms the code and measures repeated samples. Throughput uses
-  independent batches. Latency feeds lane zero into both origin coordinates
-  of the next batch. Scanline measures a row of independent groups.
+  overhead before warm sampling. Throughput uses independent batches. Latency
+  feeds lane zero to both next origins. Scanline times one row of independent groups.
 - [Collapse benchmarks](src/collapse_bench/intent.md) time a complete
   emitted call at its fixture extent. Keep cold compilation, warm execution
   and static predictions separate. [Reference reuse](examples/ref_reuse_cost.rs)
@@ -34,6 +32,10 @@ specified kernels, targets and shapes.
   [Journal](src/journal.rs) records revision, diff, corpus, weights,
   environment including the detected ISA target (tier and optional features), and protocol via `ConfigHash`.
   [SchemaIdentity](src/schema.rs) ties a format to its schema.
+- [Circuit matrices](src/factor_pgo.rs), [search](src/egraph_search.rs) and
+  [evaluation](src/circuit_eval.rs) share operand roles. In `mul_add(x, y, x)`,
+  `x` is both factor and addend. Compare scores on the same DAG since emission
+  may intern equivalent nodes from distinct classes.
 
 ## Never
 - No production crate depends on this harness. Search order, selection of
@@ -43,7 +45,6 @@ specified kernels, targets and shapes.
   `LocalNs` by sentinel drift before subtracting identity overhead in
   `SessionNs`. Keep the mode and calibration with the result.
 - No inferred performance win from an emitted instruction count alone.
-  Wall time and code features answer different questions.
 
 ## Contract
 [Library](src/lib.rs) exposes `jit_bench`, `collapse_bench`, `journal`,
@@ -59,7 +60,6 @@ profiling. [Compile cost](src/bin/bench_jit_compile_cost.rs) and
 - [Binary declarations](../scripts/check-bin-declarations.sh) and
   [provenance feature scope](../scripts/check-provenance-journal-scope.sh)
   guard the boundary. [ISA harness](../xtask/src/main.rs) exercises tiers.
-
 - [Derivative separation](tests/separation.rs) verifies a rank certificate issued by [search](../pixelflow-search/src/math/separation.rs).
   The [shared caller experiment](tests/separation/callers.rs) measures alternatives separately from that proof.
 
