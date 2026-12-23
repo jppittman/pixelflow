@@ -6,6 +6,14 @@ For work spanning PixelFlow crates, start with the [master plan](docs/MASTER_PLA
 ## Arithmetic is finite, and `f32` is a choice
 Integer, bit-matrix and finite-field arithmetic are first-class in PixelFlow, for pixels, CPU training and the compiler's own cost evaluation. This is settled: read [arithmetic is finite](docs/language/2026-12-22-arithmetic-is-finite.md) before touching arithmetic, and do not re-argue its rulings (§0) or the objections it answers (§6). The type names the algebra, and only that algebra's laws apply. Dependency and reachability are OR of ANDs, never XOR of ANDs. Tables and matrices are operands, and the cost model chooses among low-level operations.
 
+## Optimization placement
+**An optimization belongs in the earliest representation that contains all the information necessary to justify it. A backend peephole is reserved for opportunities exposed by instruction selection and register allocation.**
+
+Distinguish the category of every compiler decision before choosing where it lives:
+- **Factorization** (e.g., Horner vs. Estrin evaluation, helper inlining): algebraic equivalence in the e-graph / IR.
+- **Schedule** (e.g., LICM, arena insertion order, branching vs. blending, per-field `RecordKernel` splitting): evaluation order, sharing, and control flow.
+- **Resource allocation policy** (e.g., carry register reserve, operand re-tying in `LinearScan`, spilling): target-constrained register/slot assignment.
+
 ## PixelFlow scene conventions
 
 Read [scene composition](pixelflow-graphics/README.md#compose-a-scene) and compare [Chrome Sphere](pixelflow-runtime/examples/chrome_sphere.rs) with [Foldlight](pixelflow-runtime/examples/foldlight/art.rs). Express geometry in local coordinates, materials as functions returning `scene3d::Rgba`, and occlusion with whole-color selects. Blend fractional coverage in channels before packing. Use a cheap conservative mask that includes antialiasing and glow when skipping material work. Preserve the same underlying scene at overlaps.
