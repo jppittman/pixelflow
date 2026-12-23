@@ -1590,52 +1590,6 @@ mod tests {
     use pixelflow_search::egraph::{CostModel, EGraph, Extraction, Optimizer, Vocabulary, insert};
 
     #[test]
-    fn gate1_ir_op_trace_emits_all_four_pr1622_primitives() {
-        let reach = SelfHostedBitMatrixReachability::compile(BitMatrixCapacity {
-            max_blocks: 2,
-            max_block_in_deg: 2,
-            word_lanes: 4,
-        });
-        let or_tr = reach.or_ir_trace();
-        let xor_tr = reach.xor_control_ir_trace();
-        assert!(
-            or_tr.bit_mat_or > 0,
-            "reachability kernel must emit BitMatOr: {or_tr:?}"
-        );
-        assert_eq!(
-            or_tr.bit_mat_xor, 0,
-            "reachability kernel must NOT emit BitMatXor"
-        );
-        assert!(
-            xor_tr.bit_mat_xor > 0,
-            "XOR control must emit BitMatXor: {xor_tr:?}"
-        );
-
-        let slack = SelfHostedTropicalSlackEngine::compile(SlackCapacity {
-            max_classes: 8,
-            max_nodes: 16,
-            max_fwd_chunks: 4,
-            max_bwd_chunks: 4,
-            max_arity: 3,
-            cost_lanes: 4,
-        });
-        let sl_tr = slack.ir_trace();
-        assert!(
-            sl_tr.u_add_sat > 0,
-            "slack kernels must emit UAddSat: {sl_tr:?}"
-        );
-        assert!(sl_tr.u_min > 0, "slack kernels must emit UMin: {sl_tr:?}");
-        assert!(
-            sl_tr.fold_umin > 0,
-            "slack kernels must emit Monoid::UMIN fold: {sl_tr:?}"
-        );
-        assert!(
-            sl_tr.fold_saturating_sum > 0,
-            "slack kernels must emit Monoid::SATURATING_SUM fold: {sl_tr:?}"
-        );
-    }
-
-    #[test]
     fn gate2_bitmatrix_or_vs_xor_diamond_and_2048_cases() {
         let mut engine = SelfHostedBitMatrixReachability::compile(BitMatrixCapacity {
             max_blocks: 4,

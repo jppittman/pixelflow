@@ -8,6 +8,7 @@ broke them, who backs it out?
 push to main
   ├── Postsubmit Flake Detection ──(conclusion: failure)──▶ Automatic Revert
   │     test:       5× per (OS, suite); flaky ⇒ issue, consistent ⇒ fail
+  │                 then the postsubmit tier, 1× on Linux; any failure ⇒ fail
   │     isa-matrix: 1× per ISA level; any failure ⇒ fail, no flaky path
   └── Benchmark Regression Check
         Path filter → Criterion vs gh-pages → same-runner A/B >25% ⇒ deduped issue
@@ -21,7 +22,7 @@ this failure real?" at different granularities.
 ### `test`: 5 iterations, flaky vs. consistent
 
 Each (OS × suite) job builds the tests once, then runs the suite **5 times**
-with nextest (per-test 10-minute cap from `.config/nextest.toml`). The five
+with nextest (per-test 30-second cap from `.config/nextest.toml`). The five
 iterations classify the commit:
 
 | Result | Meaning | Action |
@@ -34,6 +35,11 @@ The distinction is the point: a flake reverted is a lie recorded (the next
 commit "fixes" it by luck), and a hard breakage merely issue-filed rots on
 main. The `flake-report` job runs with `continue-on-error` so an issue-filing
 hiccup can never masquerade as a postsubmit failure and trigger a revert.
+
+After the loop, the Linux `other-crates` job runs the **postsubmit tier** once:
+the `#[ignore]`d tests in modules named `postsubmit`, which no presubmit job
+runs ([`TESTING.md`](TESTING.md)). They are deterministic, so one failure is a
+failure.
 
 ### `isa-matrix`: single run, no flaky path
 
@@ -62,6 +68,10 @@ PR (branch `revert-failed-postsubmit-<sha7>`), with guards:
 - **Merge commits** — reverted against the first parent (`-m 1`).
 - **Conflicts** — a revert that doesn't apply cleanly becomes an issue
   asking for a manual revert, not a broken branch.
+
+macOS is not part of this for now. It runs once per commit in `macos.yaml`,
+which nothing follows, because a shortage of macOS runners failed the workflow
+that proposes reverts.
 
 Reverts are proposed as PRs, not pushed to `main` directly: presubmit still
 gets to check that the revert itself builds.

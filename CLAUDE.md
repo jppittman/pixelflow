@@ -338,8 +338,8 @@ merge; a workflow-level `paths-ignore` would leave them pending.
 cost three docs-only CLs (#1233, #1207, #1215) weeks of being unmergeable. A job
 skipped by its own `if` never expands its `strategy`, so it reports one check
 run under the *unexpanded* template name — literally `Test on ${{ matrix.os }}`.
-The names branch protection requires, `Test on ubuntu-latest` and
-`Test on macos-latest`, are never reported, and "never reported" blocks exactly
+The name branch protection requires, `Test on ubuntu-latest`,
+is never reported, and "never reported" blocks exactly
 as hard as "pending". So the `test:` matrix job carries no job-level `if`: it
 always runs and always expands, and the docs-only guard sits on each of its
 steps. A new step there needs the guard, or it runs on a docs-only CL whose
@@ -354,14 +354,23 @@ whose output *is* per-tier machine code costs about a minute against several
 for the whole workspace, because the build those tests need happened once, for
 the lint.
 
+### Which tests to run
+
+`cargo test -p <crate>` while iterating, `cargo test --workspace` once before
+pushing, and nothing wider: CI runs every feature, OS and ISA tier, and
+postsubmit runs what is too slow for either. Do not run the workspace suite
+after each edit. A test has 30 seconds; one that needs more is made cheaper or
+goes to the postsubmit tier. The tiers, and what each slow test is worth, are
+in `docs/process/TESTING.md`.
+
 ### Build Commands
 
 ```bash
 cargo build                       # Auto-detects display driver
 cargo build --release             # opt-level=3
 cargo build --profile dist        # LTO, strip, codegen-units=1
-cargo test --workspace            # All tests
-cargo test -p pixelflow-core      # Single crate
+cargo test -p pixelflow-core      # While iterating: the crate you are changing
+cargo test --workspace            # Once, before pushing (about a minute)
 cargo bench -p pixelflow-core     # Benchmarks
 cargo run --release -p core-term  # Run terminal directly
 cargo bundle-run            # macOS bundled app
@@ -370,7 +379,7 @@ cargo bundle-run --features profiling  # Flamegraph on exit
 
 ### Build Profiles
 
-- **dev** - opt-level=0, panic=abort. The former opt-level=1/2 workaround for deeply nested expression-template types is obsolete: the JIT-first `Kernel`/`ExprArena` architecture superseded that layer (see `docs/language/2026-07-20-kernel-unification.md`).
+- **dev** - opt-level=0, panic=abort, except the compiler (`pixelflow-ir`, `pixelflow-search`, `pixelflow-codegen`) at opt-level=1: the tests spend their time in it (docs/process/TESTING.md). The former opt-level=1/2 workaround for deeply nested expression-template types is obsolete: the JIT-first `Kernel`/`ExprArena` architecture superseded that layer (see `docs/language/2026-07-20-kernel-unification.md`).
 - **release** - opt-level=3, panic=abort
 - **bench** - LTO, codegen-units=1
 - **dist** - LTO, strip, codegen-units=1, panic=abort

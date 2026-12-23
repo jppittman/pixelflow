@@ -10,6 +10,20 @@ resolver = "2"
 opt-level = 0
 panic = "abort"
 
+# The optimizing compiler, optimized. Nearly every test bakes a kernel, so a
+# test run is mostly these three crates saturating, extracting and emitting,
+# and `kernel!` runs them again at expansion time. At opt-level 0 they made
+# `cargo test --workspace` 5m23s; at 1 it is 1m02s, for 30s more on a cold
+# build. Every other crate stays at 0: optimizing all of them took the cold
+# build from 4m05s to 9m26s and the run no lower. Debug assertions and overflow
+# checks stay on. See docs/process/TESTING.md.
+[profile.dev.package.pixelflow-ir]
+opt-level = 1
+[profile.dev.package.pixelflow-search]
+opt-level = 1
+[profile.dev.package.pixelflow-codegen]
+opt-level = 1
+
 # Workspace-wide lints - prevents swallowing errors with `let _ = `
 [workspace.package]
 edition = "2024"

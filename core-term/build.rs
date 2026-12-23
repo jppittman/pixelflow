@@ -8,7 +8,6 @@
 /// It emits cfg flags for conditional compilation and handles platform-specific setup.
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=assets/icons/icon.icns");
     println!("cargo:rerun-if-env-changed=DISPLAY_DRIVER");
 
     // Declare custom cfg names to avoid warnings

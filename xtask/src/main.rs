@@ -10,6 +10,9 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg(target_arch = "x86_64")]
+mod tier_tests;
+
 /// Entry point for xtask.
 fn main() {
     let args: Vec<String> = env::args().collect();
@@ -654,9 +657,9 @@ enum IsaExecutionMode {
     BuildOnly,
     /// Compile, lint, and execute the *ISA-sensitive* tests for whichever
     /// levels this host's CPU can run. Presubmit's path: see
-    /// `IsaExecutionMode::test_commands` for what that set is and why running
+    /// `tier_tests::of` for what that set is and why running
     /// it is nearly free once the lint has built it. (Plain code span, not an
-    /// intra-doc link: that method is `#[cfg(target_arch = "x86_64")]`, so a
+    /// intra-doc link: that module is `#[cfg(target_arch = "x86_64")]`, so a
     /// link would be broken on every other rustdoc target.)
     Smoke,
     /// Compile, lint, and execute the whole workspace's tests for whichever
@@ -677,119 +680,8 @@ impl IsaExecutionMode {
     fn scope(&self) -> &'static str {
         match self {
             Self::BuildOnly => "none",
-            Self::Smoke => {
-                "smoke: codegen+ir+core+compiler+pipeline + graphics' glyph JIT tests and closed form"
-            }
+            Self::Smoke => "smoke: codegen+ir+core+compiler+pipeline+graphics",
             Self::BuildAndTest => "workspace",
-        }
-    }
-
-    /// The `cargo` invocations this mode runs per level, in order; every one
-    /// must pass. More than one because a crate's *fast fraction* is not a
-    /// crate: `pixelflow-graphics`'s suite is minutes per level, but the two
-    /// test binaries that JIT real glyphs are seconds, and they are the
-    /// ones that caught what the crate-only smoke set missed (#1258: a
-    /// register-allocator `unreachable!` reachable on AVX2+FMA and on no
-    /// other level, shipped green presubmit and reverted from postsubmit).
-    ///
-    /// `Smoke` names crates rather than the workspace, and the choice is not
-    /// "the fast tests" — it is **the crates whose output is per-level
-    /// machine code**. `pixelflow-codegen` emits it and `pixelflow-ir` defines
-    /// what it must compute; their suites check the JIT's values against
-    /// scalar references on the same inputs, so a level-specific miscompile
-    /// shows up as a value mismatch rather than a build error.
-    ///
-    /// `pixelflow-core` is here because it *bakes* kernels — `Lattice::bake`
-    /// runs the whole optimizer-to-JIT path on expressions no synthetic test
-    /// writes, and then checks the pixels. That is a different question from
-    /// "does this op round-trip", and it was the only job that could have
-    /// caught a register allocator whose guard reconciliation was skipped on
-    /// one path: the shape needs a spilled value reloaded exactly at a
-    /// `If` arm's end, which a 600-node baked kernel produces and a
-    /// hand-written one does not. It ran at one tier only, and the bug was
-    /// invisible there because that tier reserved one more scratch register
-    /// per `MulAdd` and so allocated a different schedule.
-    ///
-    /// `pixelflow-compiler` is here for the same reason: `kernel!`'s tests
-    /// bake what the macro expands to and pin the values, so its suite is
-    /// the one that runs the front end's programs through every tier's
-    /// emitter. A value the optimizer may compute through an estimate is the
-    /// tier's: `Recip`'s accuracy is `rcpps`'s at AVX2 and `vrcp14ps`'s at
-    /// AVX-512, and a test that pinned a quotient bit for bit passed at
-    /// AVX-512, where it was written, and failed at AVX2 — which presubmit's
-    /// plain `cargo test` sees only on a runner whose widest tier is AVX2.
-    /// Its suite costs about ten seconds per level.
-    ///
-    /// `pixelflow-pipeline` is here for a narrower reason: it does not emit
-    /// machine code, but it *reads the vector width*. Its lane count is
-    /// `jit_vector_bytes() / 4`, so its measurement harness computes
-    /// different numbers at 8 and 16 lanes, and its plausibility floor is an
-    /// assertion over one of them. That made it per-level in behavior while
-    /// looking per-level in nothing else, and a floor test that restated the
-    /// formula as a literal passed at one level and failed at the others for
-    /// eight days of postsubmit before anything presubmit could see it.
-    ///
-    /// Every other crate is left to postsubmit's workspace run, and that is
-    /// a price, not a claim that its tests mean the same at every level: a
-    /// test anywhere that bakes a kernel and pins its value is per-level
-    /// (the compiler's was). What earns a crate its place here is how much
-    /// of its suite is that, for what it costs to run per level.
-    ///
-    /// The economics are why this belongs presubmit at all: the test binaries
-    /// are built once, for the lint, so the marginal cost is execution only —
-    /// about a minute per level against several for the whole workspace. That
-    /// is the difference between a check that fits in a PR's wait and one
-    /// that does not.
-    ///
-    /// `pixelflow-graphics`'s `fonts::loop_blinn` unit tests are here because
-    /// they hold a glyph piece's closed form to an `f64` reference arc by arc,
-    /// and what they pin is a tier's: spelled `δ/d`, a root's quotient became
-    /// a hoisted `recip` estimate, `3.9e-2` of coverage wrong at AVX2 and a
-    /// tenth of that at AVX-512. They are the arc and chord adversarial cases
-    /// `pixelflow-core` held while the glyph was written as an integral, and
-    /// the only copy since the integral was deleted.
-    #[cfg(target_arch = "x86_64")]
-    fn test_commands(&self) -> Option<&'static [&'static [&'static str]]> {
-        match self {
-            Self::BuildOnly => None,
-            Self::Smoke => Some(&[
-                &[
-                    "test",
-                    "-p",
-                    "pixelflow-codegen",
-                    "-p",
-                    "pixelflow-ir",
-                    "-p",
-                    "pixelflow-core",
-                    "-p",
-                    "pixelflow-compiler",
-                    "-p",
-                    "pixelflow-pipeline",
-                    "--no-fail-fast",
-                ],
-                &[
-                    "test",
-                    "-p",
-                    "pixelflow-graphics",
-                    "--test",
-                    "run_is_a_glyph",
-                    "--test",
-                    "font_rasterization_regression",
-                    "--no-fail-fast",
-                ],
-                &[
-                    "test",
-                    "-p",
-                    "pixelflow-graphics",
-                    "--lib",
-                    "--no-fail-fast",
-                    "--",
-                    "fonts::loop_blinn::",
-                ],
-            ]),
-            Self::BuildAndTest => {
-                Some(&[&["test", "--workspace", "--all-features", "--no-fail-fast"]])
-            }
         }
     }
 }
@@ -842,27 +734,6 @@ fn isa_matrix(with_clippy: bool, mode: IsaExecutionMode) {
 
     #[cfg(target_arch = "x86_64")]
     {
-        // The suites that emit, link and run what an optional feature changes,
-        // and what a PASS from them covers.
-        // `pixelflow-codegen` compares every profile the host runs and holds
-        // linked code to its tier; `words` runs the word ops through the API.
-        const FEATURE_TESTS: (&str, &[&[&str]]) = (
-            "features: codegen + core's word tests",
-            &[
-                &["test", "-p", "pixelflow-codegen", "--no-fail-fast"],
-                &[
-                    "test",
-                    "-p",
-                    "pixelflow-core",
-                    "--test",
-                    "words",
-                    "--test",
-                    "word_rebind",
-                    "--no-fail-fast",
-                ],
-            ],
-        );
-
         println!("isa-matrix: workspace root {}", workspace_root.display());
 
         // One build for every level. The tier is a startup decision, not a
@@ -916,14 +787,14 @@ fn isa_matrix(with_clippy: bool, mode: IsaExecutionMode) {
             // rather than a failed test binary.
             // The optional CPU features this level adds to its tier's own
             // level. Only the kernels that use one are emitted differently
-            // from that level, so a level with any runs `FEATURE_TESTS`,
+            // from that level, so a level with any runs `tier_tests::FEATURE_TESTS`,
             // whatever the mode, and not the rest again.
             let mut features = level.isa.split('+').skip(1).peekable();
-            let commands = mode.test_commands().map(|commands| match features.peek() {
-                None => (mode.scope(), commands),
-                Some(_) => FEATURE_TESTS,
+            let tests = tier_tests::of(&mode).map(|tests| match features.peek() {
+                None => (mode.scope(), tests),
+                Some(_) => tier_tests::FEATURE_TESTS,
             });
-            let skip_reason = match commands {
+            let skip_reason = match tests {
                 None => Some("build-only mode: tests run in postsubmit".to_string()),
                 Some(_) => level
                     .requires
@@ -940,17 +811,11 @@ fn isa_matrix(with_clippy: bool, mode: IsaExecutionMode) {
                 continue;
             }
 
-            let (scope, commands) =
-                commands.expect("a mode with no test commands produced no skip reason");
+            let (scope, tests) = tests.expect("a mode with no tests produced no skip reason");
             let env = [("PIXELFLOW_ISA", level.isa)];
-            // Every command runs: one run shows each failing suite of a leg,
-            // not only the first.
-            let passed = commands
-                .iter()
-                .map(|args| run_cargo(&workspace_root, &env, args))
-                .fold(true, |all, ok| all & ok);
+            let passed = run_cargo(&workspace_root, &env, &tests.cargo_args());
             if !passed {
-                println!("isa-matrix: {} — cargo test FAILED", level.name);
+                println!("isa-matrix: {} — tests FAILED", level.name);
                 results.push((level, LevelResult::Failed));
                 continue;
             }
@@ -1214,31 +1079,4 @@ struct EigenData {
     eigenvalues: Vec<f32>,
     inv_eigenvectors: Vec<f32>,
     spline_coeffs: Vec<Vec<Vec<f32>>>,
-}
-
-#[cfg(all(test, target_arch = "x86_64"))]
-mod tests {
-    use super::IsaExecutionMode;
-
-    #[test]
-    fn build_and_test_enables_all_features() {
-        let commands = IsaExecutionMode::BuildAndTest
-            .test_commands()
-            .expect("BuildAndTest must define test commands");
-        assert_eq!(
-            commands,
-            &[&["test", "--workspace", "--all-features", "--no-fail-fast"][..]]
-        );
-    }
-
-    #[test]
-    fn smoke_mode_remains_scoped_to_presubmit_subset() {
-        let commands = IsaExecutionMode::Smoke
-            .test_commands()
-            .expect("Smoke must define test commands");
-        assert!(
-            commands.iter().all(|cmd| !cmd.contains(&"--workspace")),
-            "Smoke mode must not run the full workspace"
-        );
-    }
 }

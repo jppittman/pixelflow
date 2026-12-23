@@ -13,7 +13,7 @@
 - Do not put terminal behavior, kernel optimizations or OS event handling in the build driver. [Launch wiring](../pixelflow-runtime/src/engine_troupe/launch/intent.md) remains in runtime.
 
 ## Contract
-- Run `cargo run -p xtask -- isa-matrix [--clippy] [--smoke | --build-only]`. The default runs the full test commands. Smoke and build-only are mutually exclusive.
+- Run `cargo run -p xtask -- isa-matrix [--clippy] [--smoke | --build-only]`. The default runs the whole workspace per tier. Smoke selects with nextest filters over the one build (so it needs `cargo-nextest`), because `-p` would build again, and a filter that matches nothing fails. Smoke and build-only are mutually exclusive.
 - `bundle` assembles the app. `bundle-run` also starts it. `launch-stability-check [--runs N] [--watch-seconds S]` exercises real launches and checks liveness and crash reports.
 - `bake-eigen` converts the legacy eigenstructure dataset into Rust constants. Check the output consumer before invoking it.
 

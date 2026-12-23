@@ -35,7 +35,9 @@ jobs:
       # A failure in one suite must not hide results from the others.
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # macOS is macos.yaml's, for now: a runner shortage failed this
+        # workflow, which is what proposes reverts.
+        os: [ubuntu-latest]
         test-suite: [actor-scheduler, other-crates]
         include:
           - test-suite: actor-scheduler
@@ -138,6 +140,15 @@ jobs:
             echo '```'
           } > "flake-results/$SLUG.md"
 
+      # The tests presubmit leaves out: `#[ignore]`d, in a module named
+      # `postsubmit` (docs/process/TESTING.md). Once and on one OS: they are
+      # exhaustive or redundant sweeps of code the loop above has already run
+      # on both. No test matching is a failure.
+      - name: Run the postsubmit tier
+        if: matrix.test-suite == 'other-crates' && runner.os == 'Linux'
+        shell: bash
+        run: cargo nextest run ${{ matrix.cargo-args }} --all-features --profile ci --run-ignored only --no-tests fail -E 'test(/(^|::)postsubmit::/)'
+
       # nextest does not run doctests; run them separately.
       - name: Run doctests
         shell: bash
@@ -211,6 +222,11 @@ jobs:
           key: cargo-registry-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             cargo-registry-
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
 
       - name: Run ISA matrix (build + clippy once, workspace tests per tier)
         shell: bash

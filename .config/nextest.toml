@@ -1,16 +1,23 @@
-# Test-runner policy.
+# Test-runner policy: docs/process/TESTING.md.
 #
-# No single test may run longer than 10 minutes. nextest marks a test "slow"
-# after each `period` and TERMINATES it after `terminate-after` periods, then
-# reports the offending test by name and fails the run. 60s x 10 = 600s = 10m.
+# Every test in the default tier has 30 seconds, about six times the slowest
+# one's time when this was set (2026-12-23). nextest reports a test as SLOW at
+# 10 seconds, then TERMINATES it at 30, names it and fails the run. A test that
+# needs longer either buys the same check for less or belongs in postsubmit;
+# raising this number spends the time of everyone who runs the suite.
 #
-# This is a per-test cap (each test runs in its own process), so a single hung
-# test fails fast and is named in the log instead of stalling the whole job.
+# The cap is per test (each runs in a process of its own), so a hung test is
+# named in the log rather than stalling the job.
 
 [profile.default]
+slow-timeout = { period = "10s", terminate-after = 3 }
+
+# The postsubmit tier: `#[ignore]`d tests in a module named `postsubmit`.
+[[profile.default.overrides]]
+filter = 'test(/(^|::)postsubmit::/)'
 slow-timeout = { period = "60s", terminate-after = 10 }
 
-# CI inherits the cap above and just turns up reporting so the slow/timed-out
+# CI inherits the caps above and just turns up reporting so the slow/timed-out
 # test is unmissable in the log.
 [profile.ci]
 final-status-level = "slow"

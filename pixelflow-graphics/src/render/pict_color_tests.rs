@@ -23,22 +23,58 @@
 
 use super::color::{Bgra8, Color, Rgba8};
 use super::frame::Frame;
+use super::packed::PackedManifold;
 use super::pict::pairwise;
 use super::pixel::Pixel;
-use super::scene::constant_scene_for;
+use super::scene::{Scene, compile_packed_for, constant_scene_for};
+use crate::colors::Rgba;
+use pixelflow_core::Uniform;
 
 /// Representative channel values: the byte-range boundaries plus the midpoint
 /// split (127/128) where rounding and sign handling tend to break.
 const LEVELS: [u8; 8] = [0, 1, 64, 127, 128, 191, 254, 255];
 
-/// Render a color through the full compiled-scene pipeline — four constant
-/// channel kernels, packed to `Rgba8`'s byte lanes by the kernel itself — and
-/// return the first pixel's packed word (RGBA byte order: `0xAABBGGRR`).
-fn render_color(color: Color) -> u32 {
-    let (r, g, b, a) = color.to_f32_rgba();
+/// The first pixel `scene` draws, as its packed word (RGBA byte order:
+/// `0xAABBGGRR`).
+fn first_pixel(scene: &Scene) -> u32 {
     let mut frame = Frame::<Rgba8>::new(4, 1);
-    constant_scene_for::<Rgba8>([r, g, b, a], [4, 1]).render(&mut frame, 1);
+    scene.render(&mut frame, 1);
     frame.data[0].0
+}
+
+fn channel_values(color: Color) -> [f32; 4] {
+    let (r, g, b, a) = color.to_f32_rgba();
+    [r, g, b, a]
+}
+
+/// The compiled scene of one flat color, its channels the program's
+/// arguments: compiled once and rebound per color, so a sweep costs one
+/// compile rather than one per color, and the pack it checks is the emitted
+/// one rather than a word the optimizer folded.
+struct FlatColor {
+    channels: [Uniform; 4],
+    program: PackedManifold,
+}
+
+impl FlatColor {
+    fn compile() -> Self {
+        let channels = [(); 4].map(|()| Uniform::new(0.0));
+        let color = Rgba::from(channels.map(|channel| channel.kernel()));
+        Self {
+            channels,
+            program: compile_packed_for::<Rgba8>(&color, [4, 1]),
+        }
+    }
+
+    fn render(&self, color: Color) -> u32 {
+        let mut block = self.program.block();
+        for (channel, value) in self.channels.iter().zip(channel_values(color)) {
+            block
+                .set(*channel, value)
+                .expect("a channel is an argument");
+        }
+        first_pixel(&Scene::Packed(self.program.frame_with(&block)))
+    }
 }
 
 fn channels(packed: u32) -> (u8, u8, u8, u8) {
@@ -133,6 +169,7 @@ fn pict_pixel_packing_algebra() {
 #[test]
 fn pict_render_pipeline_matches_direct_pack() {
     let rows = pairwise(&[LEVELS.len(); 3]);
+    let flat = FlatColor::compile();
     let mut failures: Vec<String> = Vec::new();
 
     for row in &rows {
@@ -140,7 +177,7 @@ fn pict_render_pipeline_matches_direct_pack() {
         let color = Color::Rgb(r, g, b);
 
         let direct = u32::from(color);
-        let rendered = render_color(color);
+        let rendered = flat.render(color);
 
         if direct != rendered {
             failures.push(format!(
@@ -168,15 +205,28 @@ fn pict_render_pipeline_matches_direct_pack() {
     );
 }
 
+/// A scene of constant channels, whose pack the optimizer may fold, draws the
+/// same word: every byte boundary, a different one in each channel.
+#[test]
+fn a_constant_scene_matches_direct_pack() {
+    for k in 0..LEVELS.len() {
+        let [r, g, b] = [0, 3, 5].map(|shift| LEVELS[(k + shift) % LEVELS.len()]);
+        let color = Color::Rgb(r, g, b);
+        let scene = constant_scene_for::<Rgba8>(channel_values(color), [4, 1]);
+        assert_eq!(first_pixel(&scene), u32::from(color), "Rgb({r},{g},{b})");
+    }
+}
+
 /// Exhaustive 1-way sweep of the 256-color palette: the direct pack and the
 /// manifold render must agree for every indexed color, too.
 #[test]
 fn palette_render_matches_direct_pack() {
+    let flat = FlatColor::compile();
     let mut failures: Vec<String> = Vec::new();
     for idx in 0u16..=255 {
         let color = Color::Indexed(idx as u8);
         let direct = u32::from(color);
-        let rendered = render_color(color);
+        let rendered = flat.render(color);
         if direct != rendered {
             failures.push(format!(
                 "Indexed({idx}): direct {:?} != rendered {:?}",

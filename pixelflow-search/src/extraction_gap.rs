@@ -2778,6 +2778,11 @@ mod self_check {
         );
     }
 
+    /// The most assignments a brute force walks. Every instance's cost is its
+    /// product of choices, so one instance near a limit in the millions costs
+    /// more than all the others together and checks the same claim once.
+    const ENUMERABLE: u128 = 100_000;
+
     /// Exhaustive enumeration of every choice vector, for instances small
     /// enough to enumerate. The only way to know a branch-and-bound is
     /// exact is to check it against something that cannot be wrong.
@@ -2788,7 +2793,7 @@ mod self_check {
             .map(|&c| inst.feasible[c.index()].len().max(1))
             .collect();
         let total: u128 = sizes.iter().map(|&s| s as u128).product();
-        if total > 4_000_000 {
+        if total > ENUMERABLE {
             return None; // too big to enumerate; skip this instance
         }
         let mut counter = vec![0usize; free.len()];
