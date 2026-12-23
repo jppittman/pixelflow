@@ -73,14 +73,16 @@ use pixelflow_ir::{ExprArena, ExprId, OpKind};
 use pixelflow_pipeline::journal::append_record;
 use pixelflow_pipeline::schema::fnv1a64_hex;
 use pixelflow_pipeline::training::corpus::read_corpus;
+use pixelflow_pipeline::training::eval::stop_name;
 use pixelflow_pipeline::training::guide_bilinear::load_bilinear_guide;
 use pixelflow_pipeline::training::guide_linear::{
     load_linear_guide, per_rule_rate_guide_from_report,
 };
-use pixelflow_pipeline::training::structural::FenceKey;
+use pixelflow_pipeline::training::split::{assert_train_fence, train_fence_keys};
+use pixelflow_pipeline::training::stats::percentile_sorted;
 use pixelflow_search::egraph::{
     AnytimeCurveOutput, ApplicationId, Budget, CostModel, EpisodeLabels, KeepJournal, Optimizer,
-    RuleId, RuleSet, SaturationStop, config_for_node_count, run_anytime_curve,
+    RuleId, RuleSet, config_for_node_count, run_anytime_curve,
 };
 use pixelflow_search::nnue::guide::linear::{LinearCandidateGuide, PerRuleRateGuide};
 use pixelflow_search::nnue::guide::{CandidateSummary, SaturationGuide};
@@ -349,16 +351,6 @@ struct ExprRow {
 // ---------------------------------------------------------------------------
 // Running one expression.
 // ---------------------------------------------------------------------------
-
-fn stop_name(stop: SaturationStop) -> &'static str {
-    match stop {
-        SaturationStop::Quiesced => "quiesced",
-        SaturationStop::ApplicationBudget => "app_budget",
-        SaturationStop::MintedCap => "class_cap",
-        SaturationStop::IterationCeiling => "iteration_ceiling",
-        SaturationStop::Timeout => "timeout",
-    }
-}
 
 fn curve_to_arm(out: &AnytimeCurveOutput, seen_keys: Option<usize>) -> ArmCurve {
     let c = &out.curve;
@@ -673,19 +665,6 @@ fn dev_family(name: &str) -> Option<String> {
 // Aggregation.
 // ---------------------------------------------------------------------------
 
-fn percentile(sorted: &[f64], p: f64) -> f64 {
-    assert!(!sorted.is_empty(), "percentile of empty slice");
-    let pos = p * (sorted.len() as f64 - 1.0);
-    let lo = pos.floor() as usize;
-    let hi = pos.ceil() as usize;
-    if lo == hi {
-        sorted[lo]
-    } else {
-        let frac = pos - lo as f64;
-        sorted[lo] * (1.0 - frac) + sorted[hi] * frac
-    }
-}
-
 #[derive(Serialize, Clone)]
 struct Dist {
     n: usize,
@@ -705,10 +684,10 @@ fn dist(values: &[f64]) -> Dist {
     Dist {
         n: v.len(),
         min: v[0],
-        q1: percentile(&v, 0.25),
-        median: percentile(&v, 0.5),
-        q3: percentile(&v, 0.75),
-        p90: percentile(&v, 0.9),
+        q1: percentile_sorted(&v, 0.25),
+        median: percentile_sorted(&v, 0.5),
+        q3: percentile_sorted(&v, 0.75),
+        p90: percentile_sorted(&v, 0.9),
         max: v[v.len() - 1],
         mean: v.iter().sum::<f64>() / v.len() as f64,
     }
@@ -1070,49 +1049,6 @@ fn run_config_identity(args: &Args) -> String {
     fnv1a64_hex(buf.as_bytes())
 }
 
-fn train_fence_keys(corpus_dir: &Path) -> HashSet<FenceKey> {
-    let path = corpus_dir.join("corpus_train.bin");
-    assert!(
-        path.exists(),
-        "TRAIN corpus not found at {} — the fence check cannot run without it",
-        path.display()
-    );
-    let entries =
-        read_corpus(&path).unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
-    entries
-        .iter()
-        .map(|(_, arena, root)| FenceKey::of(arena, *root))
-        .collect()
-}
-
-fn enforce_train_fence(
-    corpus_path: &Path,
-    corpus_dir: &Path,
-    entries: &[(String, ExprArena, ExprId)],
-) {
-    let train_keys = train_fence_keys(corpus_dir);
-    let collisions: Vec<&str> = entries
-        .iter()
-        .filter(|(_, arena, root)| train_keys.contains(&FenceKey::of(arena, *root)))
-        .map(|(name, _, _)| name.as_str())
-        .collect();
-    assert!(
-        collisions.is_empty(),
-        "TRAIN-fence violation: {} of {} entries in {} share a feature-quotient structure with \
-         {}/corpus_train.bin (a leak, not a hygiene event): {:?}",
-        collisions.len(),
-        entries.len(),
-        corpus_path.display(),
-        corpus_dir.display(),
-        &collisions[..collisions.len().min(10)],
-    );
-    eprintln!(
-        "phase3_bilinear_eval: TRAIN fence OK — {} entries probed against {} TRAIN structures, 0 collisions",
-        entries.len(),
-        train_keys.len(),
-    );
-}
-
 fn main() {
     let args = Args::parse();
     let rules = RuleSet::production();
@@ -1141,7 +1077,13 @@ fn main() {
         let corpus_dir = PathBuf::from(&args.corpus_dir);
         let mut entries = read_corpus(&corpus_path)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", corpus_path.display()));
-        enforce_train_fence(&corpus_path, &corpus_dir, &entries);
+        let train_keys = train_fence_keys(&corpus_dir);
+        assert_train_fence(&entries, &train_keys, &corpus_path.display().to_string());
+        eprintln!(
+            "phase3_bilinear_eval: TRAIN fence OK — {} entries probed against {} TRAIN structures, 0 collisions",
+            entries.len(),
+            train_keys.len(),
+        );
         if !args.name_prefix.is_empty() {
             entries.retain(|(name, _, _)| name.starts_with(&args.name_prefix));
             assert!(

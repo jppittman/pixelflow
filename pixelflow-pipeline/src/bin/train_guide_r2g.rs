@@ -77,6 +77,7 @@ use pixelflow_pipeline::training::guide_linear::{
 use pixelflow_pipeline::training::r2g::{
     LabelBudget, R2gCheckpoint, R2gRecord, RegressionTarget, sample_rank_pairs, target_value,
 };
+use pixelflow_pipeline::training::stats::{shuffled_indices, sigmoid, spearman};
 use pixelflow_search::egraph::{RuleId, RuleSet};
 
 #[derive(Parser)]
@@ -392,81 +393,8 @@ impl<R: std::io::Read> std::io::Read for HashingRead<'_, R> {
 }
 
 // ── Small stats helpers ─────────────────────────────────────────────────
-//
-// Kept as local copies rather than lifted into a shared crate module — the
-// same call `train_guide`'s own module doc makes for its `spearman`/
-// `pearson`: no `pixelflow-pipeline` module holds general-purpose stats
-// helpers today, and lifting one for a handful of four-line functions is
-// the "abstraction before subtraction has failed" smell this codebase's
-// style guide warns against.
-
-fn sigmoid(z: f32) -> f32 {
-    if z >= 0.0 {
-        1.0 / (1.0 + (-z).exp())
-    } else {
-        let e = z.exp();
-        e / (1.0 + e)
-    }
-}
-
-fn pearson(xs: &[f64], ys: &[f64]) -> Option<f64> {
-    let n = xs.len() as f64;
-    let mean_x = xs.iter().sum::<f64>() / n;
-    let mean_y = ys.iter().sum::<f64>() / n;
-    let (mut cov, mut vx, mut vy) = (0.0, 0.0, 0.0);
-    for i in 0..xs.len() {
-        let dx = xs[i] - mean_x;
-        let dy = ys[i] - mean_y;
-        cov += dx * dy;
-        vx += dx * dx;
-        vy += dy * dy;
-    }
-    if vx == 0.0 || vy == 0.0 {
-        return None;
-    }
-    Some(cov / (vx.sqrt() * vy.sqrt()))
-}
-
-fn spearman(xs: &[f64], ys: &[f64]) -> Option<f64> {
-    assert_eq!(xs.len(), ys.len(), "spearman: mismatched lengths");
-    if xs.len() < 2 {
-        return None;
-    }
-    let rank = |v: &[f64]| -> Vec<f64> {
-        let mut idx: Vec<usize> = (0..v.len()).collect();
-        idx.sort_by(|&a, &b| v[a].partial_cmp(&v[b]).expect("spearman: NaN input"));
-        let mut ranks = vec![0.0; v.len()];
-        let mut i = 0;
-        while i < idx.len() {
-            let mut j = i;
-            while j + 1 < idx.len() && v[idx[j + 1]] == v[idx[i]] {
-                j += 1;
-            }
-            let avg_rank = ((i + 1) + (j + 1)) as f64 / 2.0;
-            for k in idx.iter().take(j + 1).skip(i) {
-                ranks[*k] = avg_rank;
-            }
-            i = j + 1;
-        }
-        ranks
-    };
-    pearson(&rank(xs), &rank(ys))
-}
-
-fn lcg_next(state: &mut u64) -> u64 {
-    *state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-    *state
-}
-
-fn shuffled_indices(n: usize, seed: u64) -> Vec<usize> {
-    let mut idx: Vec<usize> = (0..n).collect();
-    let mut state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    for i in (1..n).rev() {
-        let r = (lcg_next(&mut state) >> 33) as usize % (i + 1);
-        idx.swap(i, r);
-    }
-    idx
-}
+// Numerical, shuffle, and correlation helpers live in
+// `pixelflow_pipeline::training::stats`.
 
 // ── Report ───────────────────────────────────────────────────────────────
 
