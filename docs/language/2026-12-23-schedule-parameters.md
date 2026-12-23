@@ -9,32 +9,82 @@ choose a schedule for the actual extent and loop counts. Keep that plan
 fixed while rendering frames. A frame can supply new argument values
 without running the scheduler, the e-graph or a code generator.
 
-A **schedule parameter** is a distinct input type in the language and
-the IR. A user fold can take a static count or a schedule count at either
-endpoint. An ordinary uniform cannot be a loop bound.
+A loop in a kernel may take its bounds from a constant or from a value
+fixed for the life of the plan. We call the latter a **schedule parameter**
+in the compiler. The distinction is part of the language. The spelling
+below is a proposal. [Migration](#migration) describes the current API.
 
-These are the decisions. The spellings below are proposals. [Migration](#migration)
-describes what the compiler accepts today.
+## Write a function that returns a function
 
-## Two different promises
+Choose how many terms to sum. The result is a brush whose gain you can
+change as often as you like.
 
-Consider a kernel that adds two arguments at every point. Replacing 2 and
-3 with 7 and 11 changes the answer. The same code and schedule work.
+$$
+  \operatorname{shade}(n)(g) = g \sum_{i=0}^{n-1} f(X,i) + Y
+$$
 
-Now let one argument set the number of terms in a sum. That argument
-multiplies the work in the body. It can change whether a strip is worth
-storing, which traversal wins, and how much storage is legal. We need its
-value when choosing the plan. The caller must agree to hold it fixed for
-the lifetime of that plan.
+One possible [`kernel!`](2026-09-25-the-language-is-kernel.md) spelling is
 
 ```text
-shade(x, y, n: ScheduleParam<Count>, gain: Uniform<Real>) =
-    gain × sum(i in 0..n, f(x, i)) + y
+fn shade(n: Count)(gain: Real) -> Real {
+    gain * (0..n).map(|i| f(X, i)).sum() + Y
+}
 ```
 
-The caller supplies `n` at setup or resize. It may supply a new `gain` on
-every frame. If the body also reads `n` in ordinary arithmetic it sees the
-same frozen value. There is no second, independently writable copy.
+The caller can reuse the first application.
+
+```text
+let brush  = shade(3)
+let dim    = brush(0.8)
+let bright = brush(1.2)
+```
+
+`shade(3)` fixes the three terms. `dim` and `bright` are fields over the
+same lattice, with the same sum. Either can be sampled at any point.
+The caller can keep `brush` and supply a fresh gain each frame. A resize
+can reuse that same brush on a newly scheduled lattice. Application is
+pure. It describes a field. Preparing the field for a particular lattice
+is a separate step.
+
+In this proposal the **outer** argument group of a two-group entry
+chooses a member of a family. The **inner** group supplies arguments to
+that member. A single group keeps its ordinary per-call meaning. `X`
+and `Y` come from the lattice, and `i` from the sum. The types that
+appear in the signature describe numbers. The grouping says when those
+numbers may change.
+
+An entry with only an outer argument can write `pattern(n: Count)()`.
+A literal inside the body needs no argument. In particular, `0` in
+`0..n` is known at build time.
+
+This distinction still matters when both arguments are counts.
+`take(n: Count)(k: Count)` can sum over `0..n` and compare `i < k` in
+the body. Writing `0..k` instead must report that `k` arrives too late
+and point to its declaration. Moving `k` to the outer group is an
+explicit change to the caller's contract. A compiler must never infer
+that change from a use in a range.
+
+### After desugaring
+
+The compiler records when each argument is bound while the two groups
+are still visible. In the lowered expression, even the literal zero has
+a binding stage.
+
+```text
+0      : Static<Count>
+n      : ScheduleParam<Count>
+gain   : Uniform<Real>
+X      : Varying<Real, {X}>
+Y      : Varying<Real, {Y}>
+i      : Varying<Count, {i}>
+result = gain × sum(i in 0..n, f(X, i)) + Y
+```
+
+The binding stages come from the entry's binders. They survive
+flattening and substitution. An ordinary helper called inside `shade`
+inherits the binding times of its actual arguments. Applying a helper
+creates no additional plan. A read of `n` in ordinary arithmetic sees
+the same value as the range. There is no second writable copy.
 
 A schedule input need not be an extent. For example, a fixed tap count
 for a filter can affect the chosen implementation even when the output
@@ -42,8 +92,8 @@ size stays the same. To vary the number of active taps on each frame, a
 program can instead state a fixed range and make its contributions
 conditional where that transformation preserves the declared algebra.
 
-A uniform can change the amount of work a frame actually executes. For
-example, a mode switch may select a cheap arm or an expensive arm. Both
+A frame argument can still change how much work executes. For example,
+a mode switch may select a cheap arm or an expensive arm. Both
 arms must be legal under the installed plan. The switch may select
 a branch of already compiled code. It cannot trigger a new plan. A profile
 can estimate the frequency of either arm when pricing the plan.
@@ -53,7 +103,7 @@ can estimate the frequency of either arm when pricing the plan.
 Each value has an algebra, a binding stage and a set of free lattice or
 fold indices. Each answers a different question.
 
-| Proposed type | Value supplied by | Held fixed for | Examples |
+| Proposed IR type | Value supplied by | Held fixed for | Examples |
 |---|---|---|---|
 | `Static<T>` | Rust or the AOT build | Compiled artifact | Literal, fixed coefficient, static trip count |
 | `ScheduleParam<T>` | Setup or explicit reschedule | One immutable plan | Output extent, rectangular fold count |
@@ -76,7 +126,7 @@ application that admits a new kernel later must prepare its artifact outside
 the resize and frame paths. There is no mandatory JIT step between a build
 and its first plan.
 
-Both a schedule count and a frame uniform have empty spatial support.
+Both a schedule count and a frame argument have empty spatial support.
 [`Variance::CONST`](../../pixelflow-ir/src/variance.rs) cannot distinguish
 them. Likewise, a count's numeric domain says which values it admits.
 It says nothing about when they may change. Keep stage, algebra and
@@ -103,7 +153,7 @@ variance separate in the type checker and the IR.
   consuming bound at that call site.
 - Keep the [rectangular user-fold restriction](2026-10-25-kernel-staging-and-rectangular-folds.md).
   Initially accept a literal or a direct schedule count at either end.
-  Reject a frame uniform, coordinate, enclosing binder or computed endpoint
+  Reject a frame argument, coordinate, enclosing binder or computed endpoint
   at the source boundary. Internal transformations that introduce dependent
   bounds need a separate visit-count proof.
 - Validate the count **before** narrowing it to a target representation.
@@ -281,6 +331,9 @@ uniform counts and shape compilation.
 - Compile one expression and its legal implementations once. Test the
   table above, resize back, then repeat with counts 0, 2 and 3. Check the
   reduced comparison against full scores. A losing producer never runs.
+- Desugar the two-group entry above. Check that `n` and `gain` get
+  distinct stages, and so do `n` and `k` in `take` despite their equal
+  numeric types. Check the `0..k` diagnostic in a helper and at the entry.
 - Bind many distinct gains under one plan. Assert identical plan identity,
   unchanged schedule counters and correct samples. A frame write to a
   count must be unrepresentable in the typed API and rejected at any

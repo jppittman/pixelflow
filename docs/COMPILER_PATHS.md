@@ -18,7 +18,7 @@ An expression equality admits a candidate. The execution plan decides how often 
 [Schedule parameters](language/2026-12-23-schedule-parameters.md) belong to the plan.
 Keep typed identities and cost expressions across call boundaries. At
 setup or resize, reprice the prepared entries for the supplied extent and
-counts. Bind ordinary uniforms per frame. Count first-use compilation
+counts. Bind ordinary arguments per frame. Count first-use compilation
 on each worker, even on a cache hit. An unchanged miss count cannot prove
 that execution reused prepared code.
 

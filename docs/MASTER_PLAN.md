@@ -105,7 +105,7 @@ canonicalize each optimization unit
   pulls from its prepared mixer. See [audio ownership](../pixelflow-runtime/src/audio/backend/intent.md).
 - [Schedule parameters](language/2026-12-23-schedule-parameters.md) separate compilation,
   scheduling at setup or resize, and execution. The compiler must keep
-  counts symbolic until scheduling. Frame uniforms cannot change the
+  counts symbolic until scheduling. Frame arguments cannot change the
   selected plan or supply loop bounds.
 - The current [CPU JIT cache](../pixelflow-codegen/src/jit_cache.rs) includes extent
   and optimization boundaries. A resize can reuse saturation if the structure

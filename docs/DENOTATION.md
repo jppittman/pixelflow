@@ -131,19 +131,19 @@ inlines; a call is not built.
 
 **A parameter has a binding stage.** Static values are available at the
 build. A schedule parameter is fixed when the domain and plan are chosen.
-A uniform is supplied per frame. The lattice supplies coordinates per
+A frame argument is supplied on each execution. The lattice supplies coordinates per
 sample and a fold supplies its index per term. A kernel-typed parameter
 has arrow type. A reference is resolved at link.
 
 **A kernel takes two kinds of scalar arguments.** For a fixed artifact,
-write `K : (s : S) → U × L(s) → Real`. A schedule argument `s` fixes the
+write `K : (s : S) → U → L(s) → Real`. A schedule argument `s` fixes the
 domain and the user fold ranges. A frame supplies a point of `U`. Both
 kinds of argument can be spatially invariant. Only schedule arguments
 may supply dynamic user fold bounds. Composition takes a product of the
 argument spaces and preserves instance identity. A frame block supplies
-a point in the flattened product of its arguments. A uniform slot projects
-that point. Its default never makes it a compile-time constant.
-The [stage rules](language/2026-12-23-schedule-parameters.md)
+a point in the flattened product of its arguments. After lowering, a
+uniform slot projects that point. Its default never makes it a compile-time constant.
+The [stage rules](language/2026-12-23-schedule-parameters.md#after-desugaring)
 apply across calls, including when the same bound also occurs in arithmetic.
 
 Decided in: `archive/plans/2026-09-06-lattice-is-the-index.md`,
