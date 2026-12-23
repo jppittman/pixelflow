@@ -2073,6 +2073,61 @@ mod tests {
             a.push_binary(OpKind::Add, sel, carried)
         }
 
+        /// One gather feeds two nested subexpressions behind distinct
+        /// masks. At a point between the regions neither consumer is live.
+        #[test]
+        fn a_shared_table_read_survives_nested_true_and_false_paths() {
+            use pixelflow_ir::arena::{BufferDecl, BufferIdentity};
+            let mut a = ExprArena::new();
+            let table = core::array::from_fn::<_, 128, _>(|i| 2.0 * i as f32 - 31.0);
+            let slot = a.declare_buffer(BufferDecl {
+                id: BufferIdentity::mint(),
+                width: table.len() as u32,
+                height: 1,
+            });
+            let base = a.push_buffer(slot);
+            let x = a.push_var(0);
+            let y = a.push_var(1);
+            let offset = a.push_const(32.0);
+            let index = a.push_binary(OpKind::Add, x, offset);
+            let shared = a.push_binary(OpKind::RawGather, base, index);
+            let zero = a.push_const(0.0);
+            let two = a.push_const(2.0);
+            let seven = a.push_const(7.0);
+            let left = a.push_binary(OpKind::Lt, x, zero);
+            let before_right = a.push_binary(OpKind::Lt, x, two);
+            let upper = a.push_binary(OpKind::Gt, y, zero);
+            let lower = a.push_binary(OpKind::Lt, y, zero);
+            let x1 = a.push_binary(OpKind::Add, shared, seven);
+            let x2 = a.push_binary(OpKind::Mul, shared, two);
+            let x1 = a.push_ternary(OpKind::If, upper, x1, two);
+            let x2 = a.push_ternary(OpKind::If, lower, x2, seven);
+            let u = a.push_ternary(OpKind::If, left, x1, zero);
+            let v = a.push_ternary(OpKind::If, before_right, zero, x2);
+            let root = a.push_binary(OpKind::Add, u, v);
+            for shape in [POINT, batch()] {
+                let compiled = compile(&a, root, shape).expect("nested table readers");
+                for x0 in [-24.0, -2.0, 0.0, 1.0, 8.0] {
+                    for y in [-1.0, 0.0, 1.0] {
+                        let out =
+                            collapse_into(&compiled.code, &[table.as_ptr()], &[], (x0, y), shape);
+                        for (lane, actual) in out.iter().enumerate() {
+                            let x = x0 + lane as f32;
+                            let value = table[(32.0 + x) as usize];
+                            let expected = match (x < 0.0, x >= 2.0) {
+                                (true, _) if y > 0.0 => value + 7.0,
+                                (true, _) => 2.0,
+                                (_, true) if y < 0.0 => value * 2.0,
+                                (_, true) => 7.0,
+                                _ => 0.0,
+                            };
+                            assert_eq!(actual.to_bits(), expected.to_bits(), "x={x} y={y}");
+                        }
+                    }
+                }
+            }
+        }
+
         /// How many terms the filler below has.
         const FILLER: usize = 40;
 

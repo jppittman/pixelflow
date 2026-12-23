@@ -59,6 +59,7 @@ impl Unions {
         folds: &FoldReads,
         positions: &Positions,
         ownership: &Ownership,
+        tree: &crate::guards::Guards<ValueId>,
     ) -> Self {
         let owner = |i| ownership.region_of(i);
         let arms = ownership.arms();
@@ -145,11 +146,16 @@ impl Unions {
                     } else {
                         demand[i].extend(&need);
                     }
-                } else if let Some(edge) = parent[here.0]
-                    && owner(edge.at) == owner(i)
-                {
+                } else if let Some(child) = tree.child_toward(owner(i), here) {
+                    // Every path to this read passes through that first arm.
+                    // Its mask is visible at the common owner. A deeper mask
+                    // might only be defined inside the skipped region.
+                    let edge = parent[child.0].expect("each child has an incoming select");
+                    assert_eq!(owner(edge.at), owner(i), "guard escaped its owner");
                     demand[i].include(edge.mask, edge.arm);
                 } else {
+                    // A select can read a result owned by its own arm.
+                    // Placement already accounts for that edge.
                     demand[i] = Demand::Always;
                 }
             };

@@ -40,6 +40,11 @@ impl<M: Ord> Guards<M> {
         Region(self.paths.common_ancestor(a.0, b.0))
     }
 
+    /// The arm visible at `owner` that encloses `reader`, if it lies below it.
+    pub(crate) fn child_toward(&self, owner: Region, reader: Region) -> Option<Region> {
+        self.paths.child_toward(owner.0, reader.0).map(Region)
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.paths.len()
     }

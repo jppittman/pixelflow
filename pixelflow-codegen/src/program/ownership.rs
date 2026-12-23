@@ -203,7 +203,7 @@ impl Ownership {
 
         me.regions = guards.len();
         me.arms.reverse();
-        me.unions = super::demand::Unions::of(schedule, folds, &positions, &me);
+        me.unions = super::demand::Unions::of(schedule, folds, &positions, &me, &guards);
         me
     }
 
