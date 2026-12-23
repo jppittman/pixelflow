@@ -153,9 +153,9 @@ pub use crate::math::{
     trig_rules,
 };
 
-/// All rewrite rules: 40 math + 2 fusion = 42 total.
-///
-/// This is the complete rule set for optimization, training, and production.
+/// Standard [mathematical, fusion and differentiation rules](crate::math::all_rules).
+/// [`RuleSet::runtime`] adds the bounded fold rules. Generated research
+/// rules are assembled separately by [`crate::math::inflate`].
 #[must_use]
 pub fn all_rules() -> Vec<Box<dyn Rewrite>> {
     crate::math::all_rules()

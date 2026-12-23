@@ -237,6 +237,9 @@ impl Rewrite for MonoidRewrite {
     fn name(&self) -> &str {
         self.template.name()
     }
+    fn instance_name(&self) -> &str {
+        self.template.instance_name()
+    }
     fn specialization(&self) -> Option<OpKind> {
         Some(self.monoid.op)
     }
