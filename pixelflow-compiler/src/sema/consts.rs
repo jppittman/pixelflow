@@ -467,7 +467,13 @@ impl ConstEvaluator<'_> {
             Some(Ty::Usize) => ConstValue::Usize(self.known_usize(&item.init)?),
             Some(Ty::F32) => ConstValue::F32(self.eval_f32(&item.init)?),
             Some(
-                Ty::Field(_) | Ty::U32 | Ty::Bool | Ty::Record(_) | Ty::Number(_) | Ty::Kernel,
+                Ty::Field(_)
+                | Ty::U32
+                | Ty::Bool
+                | Ty::Record(_)
+                | Ty::Number(_)
+                | Ty::Enum(_)
+                | Ty::Kernel,
             )
             | None => {
                 return Err(syn::Error::new_spanned(

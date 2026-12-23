@@ -69,7 +69,7 @@ use proc_macro::TokenStream;
 ///
 /// # The items form
 ///
-/// A block of number types, records, `const` items and `fn` items
+/// A block of number types, enums, records, `const` items and `fn` items
 /// (docs/language/2026-09-25-the-language-is-kernel.md §1.2):
 ///
 /// - A `pub fn name(params) -> f32 { body }` is an **entry**: the macro
@@ -102,8 +102,13 @@ use proc_macro::TokenStream;
 ///   struct that is always in range: `Pulse::of(1.5)` panics on a value that
 ///   is not, `Pulse::try_from(v)` is an error, and `Pulse::clamp(v)` takes
 ///   the nearest.
+/// - An `enum Element { Fire, Frost, Storm }` is an **enum** (§1.3): one of
+///   its names, and not a number. `match e { Element::Fire => 1.0, _ => 0.6 }`
+///   takes it apart, with one arm for every variant: one left out is a
+///   compile error. On the host it is a Rust `enum`, so an argument is always
+///   one of them.
 /// - A `struct R { a: f32, b: f32 }` is a **record** (§1.3): named fields,
-///   each an `f32` or a number type, emitted as a host `#[repr(C)]` struct of the same name and
+///   each an `f32`, a number type or an enum, emitted as a host `#[repr(C)]` struct of the same name and
 ///   visibility, its attributes kept. A body can construct `R { a: x, b: y }`,
 ///   pass it to a helper, or return it from a helper. `.at` moves every
 ///   field together. `if` and `.select` choose between two records of the
@@ -285,8 +290,8 @@ use proc_macro::TokenStream;
 ///
 /// Every value a program reads is bound at its use (§1.4):
 ///
-/// - **Uniform**: every scalar and count parameter. An `f32`, a number type or `usize`
-///   count is one uniform and a record is one per field; the kernel an entry
+/// - **Uniform**: every scalar and count parameter. An `f32`, a number type, an enum or
+///   `usize` count is one uniform and a record is one per field; the kernel an entry
 ///   returns declares them in that order,
 ///   each with the call's value as its default, and baking it draws the
 ///   call. The value is an argument of the program, never folded into it, so

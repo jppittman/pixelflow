@@ -64,7 +64,7 @@ fn lifted() -> (RecordKernel<Pair>, Uniform) {
     static POSE: Parameter = Parameter {
         of: "hero",
         name: "pose",
-        range: None,
+        admits: pixelflow_ir::arena::Admits::Finite,
     };
     let pose = Uniform::open(&POSE);
     let mut arena = ExprArena::new();

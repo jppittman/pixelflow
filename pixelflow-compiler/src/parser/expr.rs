@@ -11,9 +11,9 @@ use super::fold::{
 use super::items::no_collection_types;
 use super::with::{convert_with, is_sentinel, sentinel_span};
 use crate::ast::{
-    Arity, BinaryExpr, BinaryOp, CallExpr, ClampExpr, Expr, FieldExpr, IfExpr, LiteralExpr, Method,
-    MethodCallExpr, Name, PLAN, PRIMITIVES, ProjectExpr, Projection, RecordExpr, UnaryExpr,
-    UnaryOp, arity_mismatch,
+    Arity, Arm, BinaryExpr, BinaryOp, CallExpr, ClampExpr, Expr, FieldExpr, IfExpr, LiteralExpr,
+    MatchExpr, Method, MethodCallExpr, Name, PLAN, PRIMITIVES, Pattern, ProjectExpr, Projection,
+    RecordExpr, UnaryExpr, UnaryOp, VariantExpr, arity_mismatch, refuse_a_foreign_path,
 };
 use proc_macro2::Span;
 use syn::spanned::Spanned;
@@ -67,6 +67,7 @@ fn head_span(expr: &syn::Expr) -> Span {
         syn::Expr::MethodCall(method) => method.method.span(),
         syn::Expr::Call(call) => call.paren_token.span.join(),
         syn::Expr::If(expr_if) => expr_if.if_token.span,
+        syn::Expr::Match(expr_match) => expr_match.match_token.span,
         syn::Expr::Paren(paren) => paren.paren_token.span.join(),
         syn::Expr::Field(field) => field.member.span(),
         syn::Expr::Struct(record) => record.brace_token.span.join(),
@@ -107,6 +108,13 @@ fn drop_rejected_chain(expr: syn::Expr) {
                     pending.push(*otherwise);
                 }
             }
+            syn::Expr::Match(expr_match) => {
+                pending.push(*expr_match.expr);
+                for arm in expr_match.arms {
+                    pending.extend(arm.guard.map(|(_, guard)| *guard));
+                    pending.push(*arm.body);
+                }
+            }
             syn::Expr::Unary(unary) => pending.push(*unary.expr),
             syn::Expr::Paren(paren) => pending.push(*paren.expr),
             syn::Expr::Cast(cast) => pending.push(*cast.expr),
@@ -141,6 +149,7 @@ pub(super) fn convert_expr(expr: syn::Expr, nesting: Nesting) -> syn::Result<Exp
         syn::Expr::MethodCall(expr_method) => convert_method_call(expr_method, nesting),
         syn::Expr::Call(expr_call) => convert_call(expr_call, nesting),
         syn::Expr::If(expr_if) => convert_if(expr_if, nesting),
+        syn::Expr::Match(expr_match) => convert_match(expr_match, nesting),
         syn::Expr::Paren(expr_paren) => convert_paren(expr_paren, nesting),
         syn::Expr::Field(expr_field) => convert_field(expr_field, nesting),
         syn::Expr::Struct(record) => convert_record_literal(record, nesting),
@@ -153,8 +162,8 @@ pub(super) fn convert_expr(expr: syn::Expr, nesting: Nesting) -> syn::Result<Exp
     }
 }
 
-/// A name: `X`, `cx`. A path of any other shape names something outside the
-/// block.
+/// A name: `X`, `cx`; or a variant: `Element::Fire`. A path of any other shape
+/// names something outside the block.
 fn convert_path(expr_path: syn::ExprPath) -> syn::Result<Expr> {
     if expr_path.path.segments.len() == 1 && expr_path.qself.is_none() {
         let segment = &expr_path.path.segments[0];
@@ -162,19 +171,119 @@ fn convert_path(expr_path: syn::ExprPath) -> syn::Result<Expr> {
             return Ok(Expr::Ident(segment.ident.clone()));
         }
     }
-    Err(syn::Error::new_spanned(
-        &expr_path,
-        format!(
-            "a path in a kernel body: `{}`\n\
-             \n\
-             note: a kernel body sees X, Y (in an entry), its parameters, the block's \
-             `const`s, and the `let` bindings in scope; a name from the enclosing Rust \
-             scope is not captured\n\
-             help: declare the value as a `const` of this block, or as a parameter of \
-             this kernel",
-            quote::quote!(#expr_path)
-        ),
-    ))
+    match a_variant(&expr_path) {
+        Some(variant) => Ok(Expr::Variant(variant)),
+        None => Err(refuse_a_foreign_path(&expr_path)),
+    }
+}
+
+/// `Element::Fire`, by its shape: two plain names, the first no primitive's.
+/// Whether the block has it is `sema`'s question.
+fn a_variant(path: &syn::ExprPath) -> Option<VariantExpr> {
+    let [of, variant] = two_names(path)?;
+    let primitive = PRIMITIVES.iter().any(|name| Name::of(of) == **name);
+    (!primitive).then(|| VariantExpr {
+        of: of.clone(),
+        variant: variant.clone(),
+    })
+}
+
+/// The two names of `a::b`, with nothing before, between or after them.
+fn two_names(path: &syn::ExprPath) -> Option<[&syn::Ident; 2]> {
+    let mut segments = path.path.segments.iter();
+    let (Some(a), Some(b), None) = (segments.next(), segments.next(), segments.next()) else {
+        return None;
+    };
+    let plain = path.qself.is_none()
+        && path.path.leading_colon.is_none()
+        && a.arguments.is_empty()
+        && b.arguments.is_empty();
+    plain.then_some([&a.ident, &b.ident])
+}
+
+/// `match e { Element::Fire => a, Element::Frost | Element::Storm => b }`.
+/// Which variants there are, and whether each has an arm, are `sema`'s
+/// questions.
+fn convert_match(expr_match: syn::ExprMatch, nesting: Nesting) -> syn::Result<Expr> {
+    let span = expr_match.match_token.span;
+    let scrutinee = convert_expr(*expr_match.expr, nesting)?;
+    let mut arms = Vec::with_capacity(expr_match.arms.len());
+    for arm in expr_match.arms {
+        if let Some(attr) = arm.attrs.first() {
+            return Err(syn::Error::new_spanned(
+                attr,
+                "an attribute on an arm of a `match` has no meaning",
+            ));
+        }
+        let pattern = convert_pattern(&arm.pat)?;
+        if let Some((guard, _)) = arm.guard {
+            return Err(syn::Error::new(
+                guard.span,
+                "a guard on an arm of a `match`\n\
+                 \n\
+                 note: an arm is chosen by its variant alone, so that every variant is known to \
+                 have one\n\
+                 help: write the `if` inside the arm: `Element::Fire => if c { a } else { b }`",
+            ));
+        }
+        let body = convert_expr(*arm.body, nesting)?;
+        arms.push(Arm { pattern, body });
+    }
+    Ok(Expr::Match(MatchExpr {
+        scrutinee: Box::new(scrutinee),
+        arms,
+        span,
+    }))
+}
+
+/// `Element::Fire`, several joined by `|`, or `_`.
+fn convert_pattern(pattern: &syn::Pat) -> syn::Result<Pattern> {
+    match pattern {
+        syn::Pat::Paren(inner) => convert_pattern(&inner.pat),
+        syn::Pat::Wild(wild) => Ok(Pattern::Rest(wild.underscore_token.span)),
+        syn::Pat::Or(either) => {
+            let mut variants = Vec::with_capacity(either.cases.len());
+            for case in &either.cases {
+                match convert_pattern(case)? {
+                    Pattern::Variants(named) => variants.extend(named),
+                    Pattern::Rest(span) => {
+                        return Err(syn::Error::new(
+                            span,
+                            "`_` beside another pattern: it covers every variant left by itself",
+                        ));
+                    }
+                }
+            }
+            Ok(Pattern::Variants(variants))
+        }
+        syn::Pat::Path(path) => match a_variant(path) {
+            Some(variant) => Ok(Pattern::Variants(vec![variant])),
+            None => Err(refuse_pattern(pattern)),
+        },
+        syn::Pat::Ident(name) => Err(syn::Error::new_spanned(
+            name,
+            format!(
+                "`{0}` in a pattern\n\
+                 \n\
+                 note: a bare name in a Rust pattern matches anything and binds it, which hides a \
+                 variant with no arm\n\
+                 help: write its enum's name before it, as in `Element::Fire`, or `_` for every one left",
+                name.ident
+            ),
+        )),
+        other => Err(refuse_pattern(other)),
+    }
+}
+
+/// A pattern that is no variant.
+fn refuse_pattern(pattern: &syn::Pat) -> syn::Error {
+    syn::Error::new_spanned(
+        pattern,
+        "a pattern in a kernel body names an enum's variants\n\
+         \n\
+         note: `Element::Fire`, `Element::Fire | Element::Frost`, or `_` for every one left\n\
+         help: choose by a number or a `bool` with `if`",
+    )
 }
 
 fn convert_lit(expr_lit: syn::ExprLit) -> syn::Result<Expr> {
@@ -608,19 +717,9 @@ fn convert_call(expr_call: syn::ExprCall, nesting: Nesting) -> syn::Result<Expr>
 
 /// `Pulse::clamp`: the number type a clamp is named after.
 fn names_a_clamp(path: &syn::ExprPath) -> Option<&syn::Ident> {
-    let mut segments = path.path.segments.iter();
-    let (Some(number), Some(clamp), None) = (segments.next(), segments.next(), segments.next())
-    else {
-        return None;
-    };
-    let plain = path.qself.is_none()
-        && path.path.leading_colon.is_none()
-        && number.arguments.is_empty()
-        && clamp.arguments.is_empty();
-    let primitive = PRIMITIVES
-        .iter()
-        .any(|name| Name::of(&number.ident) == **name);
-    (plain && !primitive && clamp.ident == "clamp").then_some(&number.ident)
+    let [number, clamp] = two_names(path)?;
+    let primitive = PRIMITIVES.iter().any(|name| Name::of(number) == **name);
+    (!primitive && clamp == "clamp").then_some(number)
 }
 
 /// A call names its callee and nothing else: the types of a helper are its

@@ -1,14 +1,14 @@
 //! Build-local transport of a linked expression and its open table producers.
 //! Slots cross the boundary, process-local identities and executable code do not.
 //! An argument's name goes with its identity: one that arrives with no value
-//! still has to be bound, and is refused by number. Its range does cross,
-//! and still holds it.
+//! still has to be bound, and is refused by number. Which values it takes does
+//! cross, and still holds it.
 use super::term::{byte, number, word};
 use super::{DiscreteParam, Manifold, PlaneCache, UniformBlock};
 use alloc::{boxed::Box, format, sync::Arc, vec::Vec};
 use pixelflow_ir::{
     ExprArena, Kernel,
-    arena::{BufferDecl, Parameter, UniformDecl, UniformIdentity},
+    arena::{Admits, BufferDecl, Parameter, UniformDecl, UniformIdentity},
 };
 
 type Recipe = (DiscreteParam, Kernel, [u32; 2]);
@@ -59,11 +59,15 @@ fn write(out: &mut Vec<u8>, field: &Kernel, planes: &[Recipe]) {
                 out.extend(value.to_le_bytes());
             }
         }
-        match u.id.range() {
-            None => out.push(0),
-            Some(ends) => {
+        match u.id.admits() {
+            Admits::Finite => out.push(0),
+            Admits::Within(ends) => {
                 out.push(1);
                 out.extend(ends.iter().flat_map(|end| end.to_le_bytes()));
+            }
+            Admits::Whole(greatest) => {
+                out.push(2);
+                out.extend(greatest.to_le_bytes());
             }
         }
     }
@@ -100,16 +104,23 @@ fn read(input: &mut &[u8], recipes: &mut Vec<Recipe>) -> Kernel {
             1 => Some(f32::from_bits(number(input))),
             other => panic!("invalid scene uniform {other}"),
         };
-        let id = match byte(input) {
-            0 => UniformIdentity::mint(),
+        let admits = match byte(input) {
+            0 => Admits::Finite,
+            1 => Admits::Within([number(input), number(input)].map(f32::from_bits)),
+            2 => Admits::Whole(number(input)),
+            other => panic!("invalid scene argument {other}"),
+        };
+        let id = match admits {
+            Admits::Finite => UniformIdentity::mint(),
             // A parameter is a `static`, so one restored from bytes is never
-            // freed: a few words for each ranged argument of an image loaded.
-            1 => UniformIdentity::of(Box::leak(Box::new(Parameter {
-                of: "image",
-                name: Box::leak(format!("argument {argument}").into_boxed_str()),
-                range: Some([number(input), number(input)].map(f32::from_bits)),
-            }))),
-            other => panic!("invalid scene range {other}"),
+            // freed: a few words for each such argument of an image loaded.
+            Admits::Within(_) | Admits::Whole(_) => {
+                UniformIdentity::of(Box::leak(Box::new(Parameter {
+                    of: "image",
+                    name: Box::leak(format!("argument {argument}").into_boxed_str()),
+                    admits,
+                })))
+            }
         };
         a.declare_uniform(UniformDecl { id, default });
     }

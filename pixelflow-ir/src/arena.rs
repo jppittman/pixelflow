@@ -303,9 +303,46 @@ pub struct Parameter {
     pub of: &'static str,
     /// Its name there; a record's field is `param.field`.
     pub name: &'static str,
-    /// The least and the greatest value it takes, when its type has a range;
-    /// any finite number otherwise.
-    pub range: Option<[f32; 2]>,
+    /// The values its type has.
+    pub admits: Admits,
+}
+
+/// Which values an argument takes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Admits {
+    /// Any finite number.
+    Finite,
+    /// A finite number between these two, both inside.
+    Within([f32; 2]),
+    /// A whole number from 0 to this one: which variant of an enum it is.
+    Whole(u32),
+}
+
+impl Admits {
+    /// Whether `value` is one of them.
+    #[must_use]
+    pub fn contains(self, value: f32) -> bool {
+        value.is_finite()
+            && match self {
+                Self::Finite => true,
+                Self::Within([lo, hi]) => (lo..=hi).contains(&value),
+                // `f64` holds every `u32` and every `f32` exactly.
+                Self::Whole(greatest) => {
+                    let value = f64::from(value);
+                    (0.0..=f64::from(greatest)).contains(&value) && value % 1.0 == 0.0
+                }
+            }
+    }
+}
+
+impl core::fmt::Display for Admits {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Finite => write!(f, "a finite number"),
+            Self::Within([lo, hi]) => write!(f, "in {lo}..={hi}"),
+            Self::Whole(greatest) => write!(f, "a whole number in 0..={greatest}"),
+        }
+    }
 }
 
 impl core::fmt::Display for Parameter {
@@ -351,10 +388,11 @@ impl Ord for UniformIdentity {
 }
 
 impl UniformIdentity {
-    /// The least and the greatest value it takes, when it has a range.
+    /// The values it takes: its parameter's, and any finite number when it is
+    /// no parameter's.
     #[must_use]
-    pub fn range(self) -> Option<[f32; 2]> {
-        self.parameter?.range
+    pub fn admits(self) -> Admits {
+        self.parameter.map_or(Admits::Finite, |p| p.admits)
     }
 
     /// A fresh instance of `parameter`.

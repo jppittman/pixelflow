@@ -6,9 +6,9 @@
 //!
 //! ## Responsibilities
 //!
-//! 1. **Items**: the block's number types, records, `const`s and `fn`s are
-//!    collected by name, a record's fields are checked to be `f32`s or number
-//!    types, and a `const` and a number type's range are evaluated at expansion ([`consts::evaluate_consts`]).
+//! 1. **Items**: the block's number types, enums, records, `const`s and `fn`s are
+//!    collected by name, a record's fields are checked to be `f32`s, number
+//!    types or enums, and a `const` and a number type's range are evaluated at expansion ([`consts::evaluate_consts`]).
 //! 2. **Symbol Resolution**: match identifiers to their definitions, with
 //!    Rust's lexical scoping ([`crate::ast::Scopes`], which lowering
 //!    resolves through too).
@@ -23,7 +23,8 @@
 //!    (docs/language/2026-09-25-the-language-is-kernel.md §1.3, §1.6).
 //!    A number type is an `f32` that is not every other one; it is read as an
 //!    `f32`, and made from one only by `Pulse::clamp(e)` or `Height(e)`.
-//!    A record is a nominal product of `f32` and number-type fields. Literal initializers
+//!    An enum is one of its names, read by a `match` that has one arm for each.
+//!    A record is a nominal product of `f32`, number-type and enum fields. Literal initializers
 //!    are checked even for fields the entry never projects.
 //! 4. **Calls**: entries and helpers share the same call graph. Each call
 //!    checks its signature. Cycles and index-dependent counts are refused.
@@ -42,7 +43,7 @@
 //!    applies one, `k(x, y)`, or passes it by name to a helper's
 //!    kernel-typed parameter, and does nothing else with it; and, as rustc
 //!    moves an `impl Fn` it passes, it passes one on at most once on each
-//!    path (an `if`'s arms are two), uses it after that on that path not at
+//!    path (an `if`'s arms are two, a `match`'s one each), uses it after that on that path not at
 //!    all, and never inside a fold's body.
 //!
 //! ## Symbol Classes
@@ -127,9 +128,9 @@
 //! struct AnalyzedKernel { pub(crate) def: KernelDef, pub(crate) consts: HashMap<Name, ConstValue>, pub(crate) ranges: Ranges }
 //! enum ConstValue { F32(f32), Usize(u64) }
 //! /// An entry's parameter as its program sees it: a uniform scalar, or a record of them.
-//! enum Parameter<'a> { Scalar(&'a Ident, Option<[f32; 2]>), Count(&'a Ident), Record { name: &'a Ident, id: RecordId, fields: &'a [RecordField] } }
+//! enum Parameter<'a> { Scalar(&'a Ident, Admits), Count(&'a Ident), Record { name: &'a Ident, id: RecordId, fields: &'a [RecordField] } }
 //! /// One uniform scalar: a parameter, or one field of a record parameter.
-//! enum Scalar { Param(Ident, Option<[f32; 2]>), Count(Ident), Field(Ident, Ident, Option<[f32; 2]>) }
+//! enum Scalar { Param(Ident, Admits), Count(Ident), Field(Ident, Ident, Admits) }
 //! /// One bound at the binding time where its count becomes available.
 //! enum Count { Known(u64), Name(Ident) }
 //! /// What a fold's bound may name: a `usize` const;

@@ -99,7 +99,7 @@ fn an_open_argument_crosses_an_image_open() {
     static POSE: pixelflow_ir::arena::Parameter = pixelflow_ir::arena::Parameter {
         of: "hero",
         name: "pose",
-        range: None,
+        admits: pixelflow_ir::arena::Admits::Finite,
     };
     let (pose, glow) = (Uniform::open(&POSE), Uniform::new(4.));
     let field = crate::Kernel::x().add(&pose.kernel()).add(&glow.kernel());
@@ -122,7 +122,7 @@ fn a_range_crosses_an_image() {
     static PULSE: pixelflow_ir::arena::Parameter = pixelflow_ir::arena::Parameter {
         of: "hero",
         name: "pulse",
-        range: Some([1., 2.]),
+        admits: pixelflow_ir::arena::Admits::Within([1., 2.]),
     };
     let field = crate::Kernel::x().add(&Uniform::open(&PULSE).kernel());
     let bytes = image::encode_pixels(&field, &[], [3, 2]).bytes;

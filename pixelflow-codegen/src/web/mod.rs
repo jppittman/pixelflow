@@ -685,7 +685,7 @@ mod tests {
         static POSE: pixelflow_ir::arena::Parameter = pixelflow_ir::arena::Parameter {
             of: "hero",
             name: "pose",
-            range: None,
+            admits: pixelflow_ir::arena::Admits::Finite,
         };
         let pose = Uniform::open(&POSE);
         let k = Kernel::x().add(&pose.kernel()).trunc_to_int().into_kernel();

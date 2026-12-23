@@ -392,32 +392,32 @@ impl CellGridSlots {
             Parameter {
                 of: "cell_grid",
                 name: "scale",
-                range: None,
+                admits: pixelflow_ir::arena::Admits::Finite,
             },
             Parameter {
                 of: "cell_grid",
                 name: "cell_w",
-                range: None,
+                admits: pixelflow_ir::arena::Admits::Finite,
             },
             Parameter {
                 of: "cell_grid",
                 name: "cell_h",
-                range: None,
+                admits: pixelflow_ir::arena::Admits::Finite,
             },
             Parameter {
                 of: "cell_grid",
                 name: "density",
-                range: None,
+                admits: pixelflow_ir::arena::Admits::Finite,
             },
             Parameter {
                 of: "cell_grid",
                 name: "tile_w",
-                range: None,
+                admits: pixelflow_ir::arena::Admits::Finite,
             },
             Parameter {
                 of: "cell_grid",
                 name: "tile_h",
-                range: None,
+                admits: pixelflow_ir::arena::Admits::Finite,
             },
         ];
         let [scale, cell_w, cell_h, density, tile_w, tile_h] =
