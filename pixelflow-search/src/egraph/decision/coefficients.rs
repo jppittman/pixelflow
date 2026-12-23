@@ -117,6 +117,7 @@ rows! {
     Site::Match(..) => exploration.scan,
     Site::Own(..) => costs.extraction.node,
     Site::TreeMember(..) | Site::SharedMember(..) => costs.extraction.member,
+    Site::TreeMemberTie(..) | Site::SharedMemberTie(..) => costs.extraction.member_tie,
     Site::Trips => costs.extraction.trips,
     Site::Arms => costs.extraction.guard,
     Site::RunShared => costs.extraction.run_shared,
