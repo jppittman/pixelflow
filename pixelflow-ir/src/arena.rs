@@ -1691,13 +1691,8 @@ impl ExprArena {
     /// *outer* coordinates: plausible pixels, wrong ones. At `(X, Y)` there
     /// is nothing to substitute and `root` is returned as it stands, a name
     /// still a name and still its own optimization unit.
-    pub fn warp(&mut self, root: ExprId, [u, v]: [ExprId; 2]) -> ExprId {
-        let at_the_sample = *self.at(u) == ExprData::Var(Axis::X.var())
-            && *self.at(v) == ExprData::Var(Axis::Y.var());
-        if at_the_sample {
-            return root;
-        }
-        self.substitute_vars_with(root, &[(Axis::X.var(), u), (Axis::Y.var(), v)])
+    pub fn warp(&mut self, root: ExprId, args: [ExprId; 2]) -> ExprId {
+        crate::passes::Substitutions::default().warp(self, root, args)
     }
 
     /// Rebuild the subgraph at `root`, replacing every `Var(i)` for which
@@ -1722,106 +1717,7 @@ impl ExprArena {
     /// L7 substitution: that is the e-graph's `PlanBuilder::substitute`, which
     /// names a fold that rebinds the slot instead of entering it.
     pub fn substitute_vars_with(&mut self, root: ExprId, subs: &[(u8, ExprId)]) -> ExprId {
-        let lookup = |i: u8| subs.iter().find(|(v, _)| *v == i).map(|(_, id)| *id);
-
-        let mut id_map = self.dag().side_table(None::<ExprId>);
-
-        enum Task {
-            Descend(ExprId),
-            Emit(ExprId),
-        }
-        let mut work: Vec<Task> = vec![Task::Descend(root)];
-
-        while let Some(task) = work.pop() {
-            match task {
-                Task::Descend(id) => {
-                    if id_map[self.at(id)].is_some() {
-                        continue;
-                    }
-                    work.push(Task::Emit(id));
-                    let children: Vec<ExprId> =
-                        self.at(id).children().map(|c| self.id_of(c)).collect();
-                    for child in children.into_iter().rev() {
-                        work.push(Task::Descend(child));
-                    }
-                }
-                Task::Emit(id) => {
-                    if id_map[self.at(id)].is_some() {
-                        continue;
-                    }
-                    // The node's payload and its children's ids, read before
-                    // anything is pushed: a `Node` borrows this arena, and
-                    // every `push_*` below needs it mutably.
-                    let (data, kids): (ExprData, Vec<ExprId>) = {
-                        let n = self.at(id);
-                        (
-                            n.get().clone(),
-                            n.children().map(|c| self.id_of(c)).collect(),
-                        )
-                    };
-                    let m = |old: ExprId| {
-                        id_map[self.at(old)]
-                            .expect("substitute_vars_with: child rebuilt before parent")
-                    };
-                    let new_id = match (data, &kids[..]) {
-                        (ExprData::Var(i), _) => match lookup(i) {
-                            Some(replacement) => replacement,
-                            None => self.push_var(i),
-                        },
-                        (ExprData::Placeholder(identity), _) => self.push_placeholder(identity),
-                        (ExprData::Const(v), _) => self.push_lit(v),
-                        (ExprData::Param(i), _) => self.push_param(i),
-                        (ExprData::Buffer(b), _) => self.push_buffer(b),
-                        (ExprData::Uniform(u), _) => self.push_uniform(u),
-                        // A name reads the coordinates and nothing else, so
-                        // under a substitution of them it is `Apply` at the
-                        // substituted coordinates: named, not expanded. With
-                        // neither axis in `subs` it is the `Ref` again.
-                        (ExprData::Ref(k), _) => {
-                            let at = |this: &mut Self, axis: Axis| match lookup(axis.var()) {
-                                Some(replacement) => replacement,
-                                None => this.push_var(axis.var()),
-                            };
-                            let (cx, cy) = (at(self, Axis::X), at(self, Axis::Y));
-                            self.push_apply(k, cx, cy)
-                        }
-                        (ExprData::Apply(k), &[cx, cy]) => {
-                            let (cx, cy) = (m(cx), m(cy));
-                            self.push_apply(k, cx, cy)
-                        }
-                        (ExprData::Op(op), &[a]) => {
-                            let a = m(a);
-                            self.push_unary(op, a)
-                        }
-                        (ExprData::Op(op), &[a, b]) => {
-                            let (a, b) = (m(a), m(b));
-                            self.push_binary(op, a, b)
-                        }
-                        (ExprData::Op(op), &[a, b, c]) => {
-                            let (a, b, c) = (m(a), m(b), m(c));
-                            self.push_ternary(op, a, b, c)
-                        }
-                        (ExprData::Op(op), kids @ ([] | [_, _, _, _, ..])) => {
-                            let mapped: Vec<ExprId> = kids.iter().map(|c| m(*c)).collect();
-                            self.push_nary(op, &mapped)
-                        }
-                        (ExprData::Reduce(header), &[body, ref values @ ..]) => {
-                            let (lo, hi) = header.attach(values.iter().copied());
-                            let (lo, hi, body) = (lo.map(m), hi.map(m), m(body));
-                            self.push_reduce(header.fold(), lo, hi, body)
-                        }
-                        (data, kids) => panic!(
-                            "ExprArena::substitute_vars_with: {data:?} has {} children, which no node of its kind has",
-                            kids.len()
-                        ),
-                    };
-                    let slot = self.at(id);
-                    id_map[slot] = Some(new_id);
-                }
-            }
-        }
-
-        id_map[self.at(root)].expect("substitute_vars_with: root was never rebuilt")
+        crate::passes::Substitutions::default().apply(self, root, subs)
     }
 
     // ───────────────────── linking ───────────────────────────

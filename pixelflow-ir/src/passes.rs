@@ -232,68 +232,194 @@ fn try_rebuild_roots<E, F>(
     arena: &mut ExprArena,
     roots: &mut [ExprId],
     replacements: &[(ExprId, ExprId)],
-    mut lower: F,
+    lower: F,
 ) -> Result<(), E>
 where
     F: FnMut(&mut ExprArena, ExprId, &ExprData, &[ExprId]) -> Result<Option<ExprId>, E>,
 {
-    // Sized for the nodes the walk reads. It grows the arena, and only ever
-    // indexes the nodes that were there when it began.
-    let mut id_map = arena.dag().side_table(None::<ExprId>);
+    let mut scratch = Rebuild::new(arena);
     for &(old, new) in replacements {
-        id_map[arena.at(old)] = Some(new);
+        scratch.id_map[arena.at(old)] = Some(new);
     }
+    scratch.walk(arena, roots, lower, |_| {})?;
+    Ok(())
+}
 
-    enum Task {
-        Descend(ExprId),
-        Emit(ExprId),
-    }
-    let mut work: Vec<Task> = roots.iter().rev().copied().map(Task::Descend).collect();
-    // One buffer for all arities. A read of an unchanged sub-DAG can
-    // keep its original handle without another intern-table probe.
-    let mut kids = Vec::new();
-    while let Some(task) = work.pop() {
-        match task {
-            Task::Descend(id) => {
-                if id_map[arena.at(id)].is_some() {
-                    continue;
-                }
-                work.push(Task::Emit(id));
-                work.extend(
-                    arena
-                        .at(id)
-                        .children()
-                        .rev()
-                        .map(|child| Task::Descend(arena.id_of(child))),
-                );
-            }
-            Task::Emit(id) => {
-                let node = arena.at(id);
-                if id_map[node].is_some() {
-                    continue;
-                }
-                kids.clear();
-                let mut unchanged = true;
-                for child in node.children() {
-                    let mapped = id_map[child].expect("child lowered before parent");
-                    unchanged &= mapped == arena.id_of(child);
-                    kids.push(mapped);
-                }
-                let data = node.get().clone();
-                let new_id = match lower(arena, id, &data, &kids)? {
-                    Some(new) => new,
-                    None if unchanged => id,
-                    None => copy_node(arena, data, &kids),
-                };
-                id_map[arena.at(id)] = Some(new_id);
-            }
+enum Task {
+    Descend(ExprId),
+    Emit(ExprId),
+}
+
+/// Walk storage stays local to one pass, even when it opens many calls.
+struct Rebuild {
+    id_map: SideTable<Option<ExprId>>,
+    work: Vec<Task>,
+    kids: Vec<ExprId>,
+}
+
+impl Rebuild {
+    fn new(arena: &ExprArena) -> Self {
+        Self {
+            id_map: arena.dag().side_table(None),
+            work: Vec::new(),
+            kids: Vec::new(),
         }
     }
 
-    for root in roots {
-        *root = id_map[arena.at(*root)].expect("root lowered");
+    fn walk<E, F>(
+        &mut self,
+        arena: &mut ExprArena,
+        roots: &mut [ExprId],
+        mut lower: F,
+        mut wrote: impl FnMut(ExprId),
+    ) -> Result<(), E>
+    where
+        F: FnMut(&mut ExprArena, ExprId, &ExprData, &[ExprId]) -> Result<Option<ExprId>, E>,
+    {
+        let Self { id_map, work, kids } = self;
+        assert!(work.is_empty(), "an unfinished walk cannot be reused");
+        work.extend(roots.iter().rev().copied().map(Task::Descend));
+        while let Some(task) = work.pop() {
+            match task {
+                Task::Descend(id) => {
+                    if id_map[arena.at(id)].is_some() {
+                        continue;
+                    }
+                    work.push(Task::Emit(id));
+                    work.extend(
+                        arena
+                            .at(id)
+                            .children()
+                            .rev()
+                            .map(|child| Task::Descend(arena.id_of(child))),
+                    );
+                }
+                Task::Emit(id) => {
+                    let node = arena.at(id);
+                    if id_map[node].is_some() {
+                        continue;
+                    }
+                    kids.clear();
+                    let mut unchanged = true;
+                    for child in node.children() {
+                        let mapped = id_map[child].expect("child lowered before parent");
+                        unchanged &= mapped == arena.id_of(child);
+                        kids.push(mapped);
+                    }
+                    let data = node.get().clone();
+                    let new_id = match lower(arena, id, &data, kids)? {
+                        Some(new) => new,
+                        None if unchanged => id,
+                        None => copy_node(arena, data, kids),
+                    };
+                    id_map[arena.at(id)] = Some(new_id);
+                    wrote(id);
+                }
+            }
+        }
+
+        for root in roots {
+            *root = id_map[arena.at(*root)].expect("root lowered");
+        }
+        Ok(())
     }
-    Ok(())
+}
+
+/// Successive substitutions in one append-only caller. Each application
+/// has its own substitution, even when two applications share a body. The
+/// next walk clears only the keys written by its predecessor.
+#[derive(Default)]
+pub(crate) struct Substitutions {
+    scratch: Option<Rebuild>,
+    touched: Vec<ExprId>,
+}
+impl Substitutions {
+    pub(crate) fn warp(
+        &mut self,
+        arena: &mut ExprArena,
+        root: ExprId,
+        [x, y]: [ExprId; 2],
+    ) -> ExprId {
+        if *arena.at(x) == ExprData::Var(Axis::X.var())
+            && *arena.at(y) == ExprData::Var(Axis::Y.var())
+        {
+            return root;
+        }
+        self.apply(arena, root, &[(Axis::X.var(), x), (Axis::Y.var(), y)])
+    }
+
+    pub(crate) fn apply(
+        &mut self,
+        arena: &mut ExprArena,
+        mut root: ExprId,
+        subs: &[(u8, ExprId)],
+    ) -> ExprId {
+        let scratch = self.scratch.get_or_insert_with(|| Rebuild::new(arena));
+        scratch.id_map.extend_to(arena.dag(), None);
+        for id in self.touched.drain(..) {
+            scratch.id_map[arena.at(id)] = None;
+        }
+        let lookup = |i: u8| subs.iter().find(|(v, _)| *v == i).map(|(_, id)| *id);
+        let coordinates = [Axis::X, Axis::Y].map(|axis| lookup(axis.var()));
+        let Ok(()) = scratch.walk::<!, _>(
+            arena,
+            core::slice::from_mut(&mut root),
+            |arena, _, data, _| {
+                Ok(match data {
+                    ExprData::Var(i) => lookup(*i),
+                    // A name reads the coordinates implicitly. Binder-only
+                    // substitutions cannot reach through a name.
+                    ExprData::Ref(k) if coordinates != [None, None] => {
+                        let [x, y] = [Axis::X, Axis::Y].map(|axis| {
+                            lookup(axis.var()).unwrap_or_else(|| arena.push_var(axis.var()))
+                        });
+                        Some(arena.push_apply(k.clone(), x, y))
+                    }
+                    _ => None,
+                })
+            },
+            |id| self.touched.push(id),
+        );
+        root
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_walk_reuses_storage_and_forgets_old_coordinates_even_as_the_caller_grows() {
+    let mut arena = ExprArena::new();
+    let x = arena.push_var(Axis::X.var());
+    let y = arena.push_var(Axis::Y.var());
+    let body = arena.push_binary(OpKind::Sub, x, y);
+    let mut transforms = Substitutions::default();
+    assert_eq!(transforms.warp(&mut arena, body, [x, y]), body);
+    assert!(transforms.scratch.is_none());
+    for i in 1..128 {
+        let offset = arena.push_const(i as f32);
+        let shifted = arena.push_binary(OpKind::Add, x, offset);
+        let v = transforms.warp(&mut arena, body, [shifted, y]);
+        // The previous substitution is simultaneous. Never descend into
+        // a replacement, even when it mentions a variable being replaced.
+        assert_eq!(v, arena.push_binary(OpKind::Sub, shifted, y));
+        assert_eq!(transforms.touched.len(), 3);
+        let mirror = transforms.warp(&mut arena, v, [y, x]);
+        let y_shift = arena.push_binary(OpKind::Add, y, offset);
+        assert_eq!(mirror, arena.push_binary(OpKind::Sub, y_shift, x));
+        assert_eq!(transforms.touched.len(), 5);
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[should_panic(expected = "side table extended from a different DAG")]
+fn a_warp_scratch_cannot_cross_arena_identities() {
+    let mut a = ExprArena::new();
+    let x = a.push_var(Axis::X.var());
+    let y = a.push_var(Axis::Y.var());
+    let mut warps = Substitutions::default();
+    assert_eq!(warps.warp(&mut a, x, [y, x]), y);
+    let mut b = a.clone();
+    assert_eq!(warps.warp(&mut b, x, [y, x]), y);
 }
 
 /// Structural copy of a node into `arena`: its payload, over `kids` — its
@@ -436,6 +562,7 @@ pub fn open_calls(
     root: ExprId,
     mut site: impl FnMut(&crate::KernelRef, [ExprId; 2], ExprId),
 ) -> ExprId {
+    let mut substitutions = Substitutions::default();
     let mut bodies = BTreeMap::new();
     rebuild_arena(arena, root, |a, data, kids| {
         let referent = match data {
@@ -449,7 +576,7 @@ pub fn open_calls(
             return Some(body);
         };
         let args = [x, y];
-        let expanded = a.warp(body, args);
+        let expanded = substitutions.warp(a, body, args);
         site(referent, args, expanded);
         Some(expanded)
     })
@@ -525,6 +652,7 @@ fn link_roots<'b>(
     mut referent: impl FnMut(&crate::KernelRef) -> Option<(Cow<'b, ExprArena>, ExprId)>,
 ) {
     let mut spliced: BTreeMap<crate::key::KernelKey, Option<ExprId>> = BTreeMap::new();
+    let mut substitutions = Substitutions::default();
     let Ok(()) = try_rebuild_roots::<!, _>(arena, roots, &[], |arena, _, data, kids| {
         let mut body_of = |arena: &mut ExprArena, r: &crate::KernelRef| {
             *spliced.entry(r.key()).or_insert_with(|| {
@@ -533,9 +661,9 @@ fn link_roots<'b>(
         };
         Ok(match ((data, kids), names) {
             ((ExprData::Ref(r), _), Names::All) => body_of(arena, r),
-            ((ExprData::Apply(r), &[cx, cy]), _) => body_of(arena, r).map(|body| {
-                arena.substitute_vars_with(body, &[(Axis::X.var(), cx), (Axis::Y.var(), cy)])
-            }),
+            ((ExprData::Apply(r), &[cx, cy]), _) => {
+                body_of(arena, r).map(|body| substitutions.warp(arena, body, [cx, cy]))
+            }
             _ => None,
         })
     });
