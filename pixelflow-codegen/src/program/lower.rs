@@ -15,7 +15,25 @@ use pixelflow_ir::variance::Variance;
 use pixelflow_ir::{ExprData, Lit, Node, ShiftCount, SideTable};
 
 use super::lattice::Traversal;
-use super::{CompareOp, Def, Legal, Looping, ScheduledOp, ValueId, legal, not_legal};
+use super::{CompareOp, Def, LanePair, Legal, Looping, ScheduledOp, ValueId, legal, not_legal};
+
+/// Schedule `op` under an id of its own: a def that is part of a node's code
+/// and is placed by its own variance, not the node's.
+fn define(
+    schedule: &mut Vec<Def>,
+    next_id: &mut u64,
+    op: ScheduledOp,
+    variance: Variance,
+) -> ValueId {
+    let value = ValueId(*next_id);
+    *next_id += 1;
+    schedule.push(Def {
+        value,
+        op,
+        variance,
+    });
+    value
+}
 
 /// Mark nodes reachable from `root` via DFS.
 ///
@@ -363,15 +381,9 @@ pub(crate) fn arena_to_schedule(
                     None => (0, u.0),
                 };
                 let block = *blocks.entry(ctx_slot).or_insert_with(|| {
-                    let base = ValueId(next_id);
-                    next_id += 1;
-                    schedule.push(Def {
-                        value: base,
-                        op: ScheduledOp::Context(ctx_slot),
-                        // No node: the call's pointer, the same at every sample.
-                        variance: Variance::CONST,
-                    });
-                    base
+                    // No node: the call's pointer, the same at every sample.
+                    let base = ScheduledOp::Context(ctx_slot);
+                    define(&mut schedule, &mut next_id, base, Variance::CONST)
                 });
                 ScheduledOp::Uniform(block, offset)
             }
@@ -386,6 +398,40 @@ pub(crate) fn arena_to_schedule(
             }
             // A bit count the target keeps: every other is word arithmetic by now.
             (ExprData::Op(OpKind::Popcount), &[child]) => ScheduledOp::Popcount(map_child(child)),
+            // As for the bit count.
+            (ExprData::Op(OpKind::UAddSat), &[a, b]) => {
+                ScheduledOp::SaturatingAdd(map_child(a), map_child(b))
+            }
+            // A bit matrix product the target keeps is what reads the matrix
+            // alone, in defs of their own, and then the product: the first are
+            // placed out of every loop the matrix is the same in.
+            (ExprData::Op(OpKind::BitMatXor), &[m0, m1, x]) => {
+                let matrix = variance[m0].union(variance[m1]);
+                let mut rows = |pair| {
+                    let op = ScheduledOp::MatrixRows(pair, map_child(m0), map_child(m1));
+                    define(&mut schedule, &mut next_id, op, matrix)
+                };
+                let low = rows(LanePair::Low);
+                if lane_uniform(m0) && lane_uniform(m1) {
+                    ScheduledOp::MatrixProduct(low, map_child(x))
+                } else {
+                    ScheduledOp::LanewiseMatrixProduct(low, rows(LanePair::High), map_child(x))
+                }
+            }
+            // As for the exclusive or, with a def for each half of the matrix,
+            // since each word is ready as soon as it is known.
+            (ExprData::Op(OpKind::BitMatOr), &[m0, m1, x]) => {
+                assert!(
+                    lane_uniform(m0) && lane_uniform(m1),
+                    "arena_to_schedule: a BitMatOr's matrix varies across the lanes; \
+                     legalize_back keeps only a lane-invariant one"
+                );
+                let [low, high] = [m0, m1].map(|columns| {
+                    let op = ScheduledOp::UnionColumns(map_child(columns));
+                    define(&mut schedule, &mut next_id, op, variance[columns])
+                });
+                ScheduledOp::UnionProduct(low, high, map_child(x))
+            }
             (ExprData::Op(op), &[child]) => ScheduledOp::Unary(legal(*op), map_child(child)),
             // Shl/Shr/Sar fold their Const shift-count operand into an immediate, so
             // the count never becomes a scheduled value (matching the imm-only
@@ -434,13 +480,12 @@ pub(crate) fn arena_to_schedule(
                     "arena_to_schedule: a RawLookup's row varies across the lanes; \
                      legalize_back keeps only a lane-invariant one"
                 );
-                let table = ValueId(next_id);
-                next_id += 1;
-                schedule.push(Def {
-                    value: table,
-                    op: ScheduledOp::TableRow(map_child(row), map_child(buf)),
-                    variance: variance[row].union(variance[buf]),
-                });
+                let table = define(
+                    &mut schedule,
+                    &mut next_id,
+                    ScheduledOp::TableRow(map_child(row), map_child(buf)),
+                    variance[row].union(variance[buf]),
+                );
                 ScheduledOp::Shuffle(table, map_child(x))
             }
             // Unreachable precondition: every compile entry point runs

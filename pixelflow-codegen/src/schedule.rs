@@ -62,13 +62,14 @@ impl<'a> Pass for Front<'a> {
     }
 }
 
-/// `passes::legalize_back`: the table ops, reads, transcendentals and the
+/// `passes::legalize_back`: the optional word ops, reads, transcendentals and the
 /// value-bound guard, after the lattice.
 ///
-/// `native` is the target's: the table ops (`Lookup`, `Popcount`) it has an
-/// instruction for. A `Lookup` keeps its instruction only where its row is
-/// the same in every lane, since a byte shuffle reads one row per 128 bits;
-/// every other is written in word arithmetic by `legalize_back`.
+/// `native` is the target's: the optional ops (`Lookup`, `Popcount`,
+/// `UAddSat`, `BitMatXor`, `BitMatOr`) it has an instruction for. A `Lookup`
+/// keeps its instruction only where its row is the same in every lane, and a
+/// `BitMatOr` only where its matrix is: no target reads either per lane. Every
+/// other is written in word arithmetic by `legalize_back`.
 struct Back {
     native: OpSet,
 }
@@ -80,13 +81,18 @@ impl Pass for Back {
     fn run(self, factored: Self::Input) -> Result<Self::Output, CompileError> {
         let lane = factored.traversal.lane.var();
         let variance = pixelflow_ir::variance::table(factored.arena.dag());
-        let keep = |node: Node<'_, ExprData>| match *node {
-            ExprData::Op(OpKind::Lookup) => {
-                let row = node.kids()[1];
-                self.native.contains(OpKind::Lookup) && variance[row].is_invariant_in(lane)
-            }
-            ExprData::Op(op) => self.native.contains(op),
-            _ => false,
+        let keep = |node: Node<'_, ExprData>| {
+            let ExprData::Op(op) = *node else {
+                return false;
+            };
+            let kids = node.kids();
+            // What must be one table for the whole batch.
+            let table = match op {
+                OpKind::Lookup => &kids[1..2],
+                OpKind::BitMatOr => &kids[..2],
+                _ => &[],
+            };
+            self.native.contains(op) && table.iter().all(|&n| variance[n].is_invariant_in(lane))
         };
         let (arena, root) =
             pixelflow_ir::passes::legalize_back(&factored.arena, factored.root, &keep);
@@ -99,7 +105,7 @@ impl Pass for Back {
 }
 
 /// Legalization of a collapse of a lattice of `shape` on a target of
-/// `lanes` lanes, which has an instruction for the table ops in `native`:
+/// `lanes` lanes, which has an instruction for the optional ops in `native`:
 /// the kernel comes back spelled through the target's traversal, every op a
 /// backend can emit. The traversal sits between the IR's two halves of
 /// legalization (`pixelflow_ir::passes`'s module doc for why).

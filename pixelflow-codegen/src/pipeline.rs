@@ -2,7 +2,7 @@
 //! selection, register allocation and assembly for the host ISA.
 
 use crate::emit::{self, CompileResult};
-use crate::isa::Isa;
+use crate::isa::{self, Isa, Target};
 use crate::{
     error::CompileError,
     pass::Pass,
@@ -18,9 +18,9 @@ use pixelflow_ir::{ExprArena, ExprId, LatticeShape, Term};
 ///
 /// [`CompileError::Legalize`] for an expression with no derivative rule.
 pub fn legalize(term: Term<'_>, shape: LatticeShape) -> Result<(ExprArena, ExprId), CompileError> {
-    let isa = crate::isa::detect();
-    let lanes = (emit::vector_bytes(isa) / core::mem::size_of::<f32>()) as u32;
-    let factored = legalization(shape, lanes, emit::native_ops(isa)).run(term)?;
+    let target = isa::target();
+    let lanes = (emit::vector_bytes(target.isa()) / core::mem::size_of::<f32>()) as u32;
+    let factored = legalization(shape, lanes, emit::native_ops(target)).run(term)?;
     Ok((factored.arena, factored.root))
 }
 
@@ -164,33 +164,33 @@ impl crate::jit_cache::Cpu {
         uniforms: &[pixelflow_ir::arena::UniformDecl],
     ) -> Result<CompileResult, CompileError> {
         let mut search = pixelflow_search::runtime::RowSearch::new(kernel.term(), shape);
-        let (machine, tables) = rows_machine(crate::isa::detect(), &mut search, buffers, uniforms)?;
+        let (machine, tables) = rows_machine(isa::target(), &mut search, buffers, uniforms)?;
         let mut result = machine.load()?;
         result.code.tables = tables;
         Ok(result)
     }
 }
 
-/// The row entry of `kernel` at `shape` on tier `isa`, as bytes, with the
+/// The row entry of `kernel` at `shape` for `target`, as bytes, with the
 /// number of tables its context reads: optimize, relink to `buffers` and
-/// `uniforms` (the caller's ABI), schedule at `isa`'s lanes, emit. The JIT's
-/// [`Cpu::compile_rows`](crate::jit_cache::Cpu) is this on the host's tier;
-/// `crate::aot` is this on every tier.
+/// `uniforms` (the caller's ABI), schedule at its tier's lanes, emit. The
+/// JIT's [`Cpu::compile_rows`](crate::jit_cache::Cpu) is this for the target
+/// the process runs; `crate::aot` is this for every tier's guaranteed one.
 pub(crate) fn rows_machine(
-    isa: Isa,
+    target: Target,
     search: &mut pixelflow_search::runtime::RowSearch<'_>,
     buffers: &[pixelflow_ir::arena::BufferDecl],
     uniforms: &[pixelflow_ir::arena::UniformDecl],
 ) -> Result<(emit::Machine, usize), CompileError> {
-    let lanes =
-        core::num::NonZeroU32::new((emit::vector_bytes(isa) / 4) as u32).expect("SIMD width");
+    let lanes = core::num::NonZeroU32::new((emit::vector_bytes(target.isa()) / 4) as u32)
+        .expect("SIMD width");
     let shape = search.shape();
-    let product = isa == Isa::Neon && shape.extent()[0].is_multiple_of(2 * lanes.get());
+    let product = target.isa() == Isa::Neon && shape.extent()[0].is_multiple_of(2 * lanes.get());
     let program = search
         .extract(product.then_some(lanes))
         .map_err(CompileError::Optimization)?;
     crate::backend::with_linked(&program.term, buffers, uniforms, |arena, root| {
-        machine_with_product(isa, arena.term(root), shape, program.product)
+        machine_with_product(target, arena.term(root), shape, program.product)
     })
 }
 
@@ -199,14 +199,14 @@ pub(crate) fn compile_with_product(
     shape: LatticeShape,
     product: Option<ProductFold>,
 ) -> Result<CompileResult, CompileError> {
-    let (machine, tables) = machine_with_product(crate::isa::detect(), term, shape, product)?;
+    let (machine, tables) = machine_with_product(isa::target(), term, shape, product)?;
     let mut result = machine.load()?;
     result.code.tables = tables;
     Ok(result)
 }
 
 fn machine_with_product(
-    isa: Isa,
+    target: Target,
     term: Term<'_>,
     shape: LatticeShape,
     product: Option<ProductFold>,
@@ -223,7 +223,7 @@ fn machine_with_product(
         shape.extent()
     );
     let front = |lanes, native| schedule(shape, lanes, native).then(AttachProduct(product));
-    let machine = emit::machine(isa, front, term)?;
+    let machine = emit::machine(target, front, term)?;
     Ok((machine, term.env().buffers.len()))
 }
 
@@ -778,5 +778,108 @@ pub(crate) mod tests {
 
         assert_eq!(shuffles(&lowered(&by_lane, lookup)), 0);
         assert_eq!(shuffles(&lowered(&by_row, OpSet::EMPTY)), 0);
+    }
+
+    /// What reads only a bit matrix is placed by the matrix's variance: with
+    /// one matrix per lattice row, taking its columns apart is done once per
+    /// row, and each batch is left four ops a column, less the shift by zero
+    /// and the join before the first.
+    #[test]
+    fn a_bit_matrix_is_taken_apart_outside_the_lanes_it_is_the_same_in() {
+        use crate::program::{BinaryOp, ScheduledOp};
+        use pixelflow_ir::{BitMatrix, Kernel};
+
+        let x = Kernel::x().trunc_to_int();
+        let by_row = Kernel::y().trunc_to_int();
+        let matrix = BitMatrix::from_words([by_row.clone(), by_row.shl(9)]);
+        for product in [BitMatrix::xor_of_ands, BitMatrix::or_of_ands] {
+            let kernel = product(&matrix, &x).into_kernel();
+            let native = legalization(TWO_BATCHES, FOUR_LANES, OpSet::EMPTY)
+                .then(Lower)
+                .run(kernel.term())
+                .expect("legalize");
+            let words = |per_batch: bool| {
+                native
+                    .schedule
+                    .iter()
+                    .filter(|def| {
+                        let hoisted = [native.traversal.lane, native.traversal.col]
+                            .iter()
+                            .all(|binder| def.variance.is_invariant_in(binder.var()));
+                        let word = match def.op {
+                            ScheduledOp::ShiftImm(..) => true,
+                            ScheduledOp::Binary(op, ..) => matches!(
+                                op,
+                                BinaryOp::BitAnd
+                                    | BinaryOp::BitOr
+                                    | BinaryOp::BitXor
+                                    | BinaryOp::IMul
+                            ),
+                            _ => false,
+                        };
+                        word && hoisted != per_batch
+                    })
+                    .count()
+            };
+            assert_eq!(words(true), 7 + 8 + 8 + 7);
+            // A word's four columns are three shifts and three masks, and the
+            // second word is itself a shift.
+            assert_eq!(words(false), 2 * (3 + 3) + 1);
+        }
+    }
+
+    /// The same on a target with an instruction for the product: what reads
+    /// only the matrix is a def of its own, outside every lane and batch the
+    /// matrix is the same in. A matrix per lane leaves the or of ANDs in word
+    /// arithmetic, since its product reads one matrix for the whole batch, and
+    /// gives the exclusive or two vectors of matrices.
+    #[test]
+    fn a_native_bit_matrix_product_is_made_ready_outside_the_lanes() {
+        use crate::program::ScheduledOp;
+        use pixelflow_ir::kind::OpKind;
+        use pixelflow_ir::{BitMatrix, Kernel};
+
+        let native = OpSet::EMPTY.with(OpKind::BitMatXor).with(OpKind::BitMatOr);
+        let by_row = Kernel::y().trunc_to_int();
+        let by_lane = Kernel::x().trunc_to_int();
+        let lowered = |words: [&pixelflow_ir::Bits; 2], product: fn(&BitMatrix, &_) -> _| {
+            let matrix = BitMatrix::from_words([words[0].clone(), words[1].shl(9)]);
+            let kernel: pixelflow_ir::Bits = product(&matrix, &by_lane);
+            legalization(TWO_BATCHES, FOUR_LANES, native)
+                .then(Lower)
+                .run(kernel.into_kernel().term())
+                .expect("legalize")
+        };
+        let ready = |lowered: &Lowered| -> Vec<bool> {
+            let batch = [lowered.traversal.lane, lowered.traversal.col];
+            let is_ready = |op: &ScheduledOp| {
+                matches!(
+                    op,
+                    ScheduledOp::MatrixRows(..) | ScheduledOp::UnionColumns(..)
+                )
+            };
+            lowered
+                .schedule
+                .iter()
+                .filter(|def| is_ready(&def.op))
+                .map(|def| {
+                    batch
+                        .iter()
+                        .all(|binder| def.variance.is_invariant_in(binder.var()))
+                })
+                .collect()
+        };
+        let (xor, or) = (BitMatrix::xor_of_ands, BitMatrix::or_of_ands);
+        assert_eq!(ready(&lowered([&by_row; 2], xor)), [true]);
+        assert_eq!(ready(&lowered([&by_row; 2], or)), [true, true]);
+        // One word that differs by lane makes the whole matrix differ by lane.
+        for words in [
+            [&by_lane, &by_lane],
+            [&by_row, &by_lane],
+            [&by_lane, &by_row],
+        ] {
+            assert_eq!(ready(&lowered(words, xor)), [false, false]);
+            assert!(ready(&lowered(words, or)).is_empty());
+        }
     }
 }

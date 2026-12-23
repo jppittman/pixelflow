@@ -662,6 +662,24 @@ fn metal_guard_placement() {
     });
 }
 
+/// Metal receives a bit matrix product as word arithmetic, as WGSL does.
+#[test]
+fn metal_writes_a_bit_matrix_product_in_words() {
+    use pixelflow_ir::OpKind;
+    for (op, join) in [(OpKind::BitMatXor, " ^ v"), (OpKind::BitMatOr, " | v")] {
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let word = a.push_unary(OpKind::TruncToInt, x);
+        let root = a.push_ternary(op, word, word, word);
+        let dialect = Msl {
+            arena: &a,
+            axes: &[],
+        };
+        let body = sample(&a, root, dialect, Sort::Word).unwrap().body;
+        assert_eq!(body.matches(join).count(), 7, "{op:?}: {body}");
+    }
+}
+
 /// A word op wraps on `uint`, one that reads the sign does it on `int`, and a
 /// table's word reaches it with no float in between.
 #[test]
@@ -681,7 +699,8 @@ fn metal_words_never_pass_through_a_float() {
     let word = a.push_unary(OpKind::Bits, loaded);
     let mask = a.push_lit(Lit::Int(-9));
     let mixed = a.push_binary(OpKind::BitXor, word, mask);
-    let root = a.push_binary(OpKind::IMin, mixed, word);
+    let least = a.push_binary(OpKind::IMin, mixed, word);
+    let root = a.push_binary(OpKind::UAddSat, least, word);
     let dialect = Msl {
         arena: &a,
         axes: &[],
@@ -689,5 +708,7 @@ fn metal_words_never_pass_through_a_float() {
     let body = sample(&a, root, dialect, Sort::Word).unwrap().body;
     assert!(body.contains(" ^ "), "{body}");
     assert!(body.contains("as_type<uint>(min(as_type<int>("), "{body}");
+    // The saturating add is word arithmetic, its min the unsigned one.
+    assert!(body.contains("= min(v"), "{body}");
     assert!(!body.contains("as_type<float>"), "{body}");
 }

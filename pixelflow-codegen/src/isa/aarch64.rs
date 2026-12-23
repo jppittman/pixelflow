@@ -2,11 +2,11 @@
 //! every 64-bit Arm implementation ships, so there is nothing to ask the CPU
 //! and one tier to run: `emit/aarch64.rs` uses no extension beyond it.
 
-use super::Isa;
+use super::Target;
 
-/// Every tier this host can execute: NEON, always.
-pub(super) fn runnable() -> Result<&'static [Isa], &'static str> {
-    Ok(&[Isa::Neon])
+/// Every target this host can execute: NEON, always.
+pub(super) fn runnable() -> Result<Vec<Target>, &'static str> {
+    Ok(vec![Target::Neon])
 }
 
 /// The tiers an aarch64 binary links: NEON, its only one. The x86-64 tiers'

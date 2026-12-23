@@ -893,7 +893,7 @@ mod tests {
     use crate::egraph::{Vocabulary, insert};
     use pixelflow_ir::arena::{UniformDecl, UniformIdentity};
     use pixelflow_ir::fold::KNOWN_RANGE;
-    use pixelflow_ir::{Bits, ExprArena, ExprData, ExprId, Int, OpKind, Variance};
+    use pixelflow_ir::{Bits, Cost, ExprArena, ExprData, ExprId, Int, OpKind, Variance};
 
     fn binder(slot: u8) -> Binder {
         Binder::from_slot(slot).expect("a live binder")
@@ -1235,6 +1235,14 @@ mod tests {
             (
                 folds_under(&Bits::xor_over(0..2, |_| Bits::constant(1))),
                 OpKind::BitXor,
+            ),
+            (
+                folds_under(&Cost::sum_over(0..2, |_| Cost::constant(1)).bits()),
+                OpKind::UAddSat,
+            ),
+            (
+                folds_under(&Cost::min_over(0..2, |_| Cost::constant(1)).bits()),
+                OpKind::UMin,
             ),
         ] {
             for (range, rule) in [(0..8, &HalveFold as &dyn Rewrite), (0..7, &PeelFold)] {

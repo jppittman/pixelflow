@@ -1,10 +1,12 @@
-//! Words, tables of words and the word folds, against scalar Rust.
+//! Words, tables of words, the word folds and bit matrices, against scalar Rust.
 //!
 //! Every test states its answer as the scalar computation a reader would
 //! write by hand, and compares every bit: the word domain is exact on every
 //! target, so there is no tolerance anywhere in this file.
 
-use pixelflow_core::{Bits, Int, Kernel, Manifold, PlaneRegion, WordParam, WordValues};
+use pixelflow_core::{
+    BitMatrix, Bits, Cost, Int, Kernel, Manifold, PlaneRegion, WordParam, WordValues,
+};
 
 /// A small deterministic generator: xorshift32.
 struct Words(u32);
@@ -276,6 +278,122 @@ fn the_word_folds_agree_with_scalar_folds() {
                 "{name} over 0..{end}: {got:x?} against {expected:#x}"
             );
         }
+    }
+}
+
+/// Costs that reach every part of the range: small ones, ones past `2³¹` that
+/// a signed reading calls negative, and ones whose sums pass the top.
+fn costs(generator: &mut Words, n: usize) -> Vec<u32> {
+    (0..n)
+        .map(|_| {
+            let word = generator.next();
+            match word % 5 {
+                0 => word >> 24,
+                1 => word >> 4,
+                2 => word | 0x8000_0000,
+                3 => u32::MAX - (word >> 20),
+                _ => u32::MAX,
+            }
+        })
+        .collect()
+}
+
+/// The min-plus matrix product, `C[i][j] = min_k (A[i][k] + B[k][j])`, the
+/// sum saturating: against scalar Rust, for one middle index, for a few, and
+/// for enough that a loop survives.
+#[test]
+fn a_min_plus_product_agrees_with_scalar_rust() {
+    const ROWS: usize = 9;
+    const COLUMNS: usize = 21;
+    let mut generator = Words(0x3171_c057);
+    let mut every_answer = Vec::new();
+    for middle in [1usize, 3, 40] {
+        let left = costs(&mut generator, ROWS * middle);
+        let right = costs(&mut generator, middle * COLUMNS);
+        let a = WordParam::new([middle as u32, ROWS as u32]);
+        let b = WordParam::new([COLUMNS as u32, middle as u32]);
+        let product = Cost::min_over(0..middle as u32, |k| {
+            a.at(k, &row()).cost().add(&b.at(&column(), k).cost())
+        });
+        let kernel = b.capture(a.capture(product.bits().into_kernel(), &left), &right);
+        let got = words_of(&Manifold::compile(&kernel, [COLUMNS as u32, ROWS as u32]));
+
+        let expected: Vec<u32> = (0..ROWS)
+            .flat_map(|i| (0..COLUMNS).map(move |j| (i, j)))
+            .map(|(i, j)| {
+                (0..middle)
+                    .map(|k| left[middle * i + k].saturating_add(right[COLUMNS * k + j]))
+                    .min()
+                    .expect("a middle index")
+            })
+            .collect();
+        assert_eq!(got, expected, "{middle} middle indices");
+        every_answer.extend(expected);
+    }
+    // The inputs did reach the cases a signed or a wrapping algebra gets wrong.
+    assert!(every_answer.contains(&u32::MAX));
+    assert!(every_answer.iter().any(|&c| c > 1 << 31 && c < u32::MAX));
+    assert!(every_answer.iter().any(|&c| c < 1 << 31));
+}
+
+/// Score each schedule and take the cheapest: a row of prices per schedule,
+/// summed, then the least of the sums. The prices are a bound table, so new
+/// ones are scored by the same code. The second table's schedules pass the top
+/// but for one, which a wrapping sum would not have chosen.
+#[test]
+fn the_cheapest_schedule_is_the_least_saturating_sum() {
+    const SCHEDULES: usize = 12;
+    const LOOPS: usize = 16;
+    let prices = WordParam::new([LOOPS as u32, SCHEDULES as u32]);
+    let score = |s: &Kernel| Cost::sum_over(0..LOOPS as u32, |l| prices.at(l, s).cost());
+    let scores = Manifold::compile(&score(&row()).bits().into_kernel(), [1, SCHEDULES as u32]);
+    let cheapest = Cost::min_over(0..SCHEDULES as u32, score);
+    let cheapest = Manifold::compile(&cheapest.bits().into_kernel(), [1, 1]);
+
+    let mut generator = Words(0x00dd_ba11);
+    let small: Vec<u32> = (0..SCHEDULES * LOOPS)
+        .map(|_| generator.next() >> 8)
+        .collect();
+    let dear: Vec<u32> = (0..SCHEDULES * LOOPS)
+        .map(|i| {
+            if i / LOOPS == 7 {
+                0x0a00_0000
+            } else {
+                0x1000_0001
+            }
+        })
+        .collect();
+    for table in [small, dear] {
+        let sums = |add: fn(u32, u32) -> u32| -> Vec<u32> {
+            table
+                .chunks(LOOPS)
+                .map(|row| row.iter().copied().fold(0, add))
+                .collect()
+        };
+        let expected = sums(u32::saturating_add);
+        let values = WordValues::new(&table);
+        let bound = [prices.snapshot(&values)];
+        assert_eq!(words_of(&scores.with_inputs(&bound)), expected);
+        let least = expected.iter().copied().min().expect("a schedule");
+        assert_eq!(words_of(&cheapest.with_inputs(&bound)), [least]);
+        if expected.contains(&u32::MAX) {
+            assert_eq!(least, 0xa000_0000);
+            assert_eq!(sums(u32::wrapping_add).into_iter().min(), Some(16));
+        }
+    }
+}
+
+/// An empty fold of costs is its identity: nothing to pay, and nothing to
+/// choose from.
+#[test]
+fn an_empty_cost_fold_is_free_or_unaffordable() {
+    let nothing = |_: &Kernel| Cost::constant(3);
+    for (fold, expected) in [
+        (Cost::sum_over(0..0, nothing), 0),
+        (Cost::min_over(0..0, nothing), u32::MAX),
+    ] {
+        let manifold = Manifold::compile(&fold.bits().into_kernel(), [4, 1]);
+        assert_eq!(words_of(&manifold), [expected; 4]);
     }
 }
 
@@ -560,4 +678,336 @@ fn boolean_coordinate_descent_scores_every_flip_exactly() {
         }
         weights = next;
     }
+}
+
+/// A bit matrix as its columns, and the two rules that join the ones a byte
+/// picks.
+type Columns = [u8; 8];
+type Join = fn(u8, u8) -> u8;
+type Product = fn(&BitMatrix, &Bits) -> Bits;
+const XOR: Join = |a, b| a ^ b;
+const OR: Join = |a, b| a | b;
+const PRODUCTS: [(&str, Product, Join); 2] = [
+    ("xor", BitMatrix::xor_of_ands, XOR),
+    ("or", BitMatrix::or_of_ands, OR),
+];
+
+/// `matrix` applied to the bit vector `x`, row by row and bit by bit: entry
+/// `(r, c)` is bit `r` of column `c`, and row `r` of the answer joins
+/// `entry ∧ x_c` over `c`.
+fn through(matrix: &Columns, x: u8, join: Join) -> u8 {
+    (0..8).fold(0, |y, r| {
+        let bit = (0..8).fold(0, |sum, c| join(sum, (matrix[c] >> r & 1) & (x >> c & 1)));
+        y | bit << r
+    })
+}
+
+/// Each byte of `x` through `matrix`.
+fn each_byte(matrix: &Columns, x: u32, join: Join) -> u32 {
+    u32::from_le_bytes(x.to_le_bytes().map(|byte| through(matrix, byte, join)))
+}
+
+/// The empty and the full matrix, the identity and its reverse, every matrix
+/// of one entry, and random ones.
+fn matrices(generator: &mut Words) -> Vec<Columns> {
+    let mut all = vec![
+        [0; 8],
+        [0xff; 8],
+        std::array::from_fn(|c| 1 << c),
+        std::array::from_fn(|c| 0x80 >> c),
+    ];
+    all.extend(
+        (0..64).map(|entry| {
+            std::array::from_fn(|c| if c == entry / 8 { 1 << (entry % 8) } else { 0 })
+        }),
+    );
+    all.extend((0..32).map(|_| random_matrix(generator)));
+    all
+}
+
+fn random_matrix(generator: &mut Words) -> Columns {
+    std::array::from_fn(|_| (generator.next() >> 13) as u8)
+}
+
+/// `matrices` as a table's words, two to a matrix.
+fn packed(matrices: &[Columns]) -> Vec<u32> {
+    matrices.iter().flat_map(|&m| BitMatrix::pack(m)).collect()
+}
+
+/// The matrix in row `row` of a table two words wide.
+fn matrix_at(table: WordParam, row: &Kernel) -> BitMatrix {
+    BitMatrix::from_words([0.0, 1.0].map(|w| table.at(&Kernel::constant(w), row)))
+}
+
+/// All 256 bytes, four to a word, each in the position its value names.
+fn every_byte() -> Vec<u32> {
+    (0..64u8)
+        .map(|i| u32::from_le_bytes([0, 1, 2, 3].map(|k| 4 * i + k)))
+        .collect()
+}
+
+/// Both products against the definition: every matrix with every byte in
+/// every position of a word. The single-entry matrices with every byte reach
+/// each entry alone, so no two entries can have traded places.
+#[test]
+fn a_bit_matrix_product_is_its_definition_for_every_byte() {
+    let matrices = matrices(&mut Words(0x8b17_3a7e));
+    // Rotating the words moves each byte value through all four positions.
+    let inputs: Vec<u32> = [0, 8, 16, 24]
+        .into_iter()
+        .flat_map(|by| every_byte().into_iter().map(move |w| w.rotate_left(by)))
+        .collect();
+    let [columns, rows] = [inputs.len(), matrices.len()].map(|n| n as u32);
+    let table = WordParam::new([2, rows]);
+    let input = WordParam::new([columns, 1]);
+    let x = input.at(&column(), &Kernel::constant(0.0));
+    for (name, product, join) in PRODUCTS {
+        let kernel = product(&matrix_at(table, &row()), &x).into_kernel();
+        let kernel = input.capture(table.capture(kernel, &packed(&matrices)), &inputs);
+        let got = words_of(&Manifold::compile(&kernel, [columns, rows]));
+        for (matrix, got) in matrices.iter().zip(got.chunks(inputs.len())) {
+            for (&x, &got) in inputs.iter().zip(got) {
+                assert_eq!(
+                    got,
+                    each_byte(matrix, x, join),
+                    "{name}: {matrix:x?} on {x:#010x}"
+                );
+            }
+        }
+    }
+}
+
+/// A matrix is an ordinary operand: the same answer when it is a constant of
+/// the kernel and when every lane has its own.
+#[test]
+fn a_bit_matrix_may_be_a_constant_or_differ_by_lane() {
+    let mut generator = Words(0x1a4e_0001);
+    let matrices: Vec<Columns> = (0..64).map(|_| random_matrix(&mut generator)).collect();
+    let inputs = generator.take(64);
+    let table = WordParam::new([2, 64]);
+    let input = WordParam::new([64, 1]);
+    let x = input.at(&column(), &Kernel::constant(0.0));
+    for (name, product, join) in PRODUCTS {
+        let by_lane = product(&matrix_at(table, &column()), &x).into_kernel();
+        let by_lane = input.capture(table.capture(by_lane, &packed(&matrices)), &inputs);
+        let got = words_of(&Manifold::compile(&by_lane, [64, 1]));
+        let expected: Vec<u32> = matrices
+            .iter()
+            .zip(&inputs)
+            .map(|(m, &x)| each_byte(m, x, join))
+            .collect();
+        assert_eq!(got, expected, "{name}, a matrix per lane");
+
+        for matrix in &matrices[..3] {
+            let constant = product(&BitMatrix::constant(*matrix), &x).into_kernel();
+            let constant = input.capture(constant, &inputs);
+            let got = words_of(&Manifold::compile(&constant, [64, 1]));
+            let expected: Vec<u32> = inputs.iter().map(|&x| each_byte(matrix, x, join)).collect();
+            assert_eq!(got, expected, "{name}, constant {matrix:x?}");
+        }
+    }
+}
+
+/// Each of a product's three words may vary by its own index, whatever the
+/// other two do: every combination of the call, the row, the column and a
+/// fold's term, against scalar Rust. The placement of what reads only part of
+/// a product is a function of these three variances.
+#[test]
+fn each_word_of_a_bit_matrix_product_varies_on_its_own() {
+    const EXTENT: [u32; 2] = [37, 3];
+    /// Past what the optimizer unrolls, so the term is a loop's index, and
+    /// odd, so equal terms do not cancel.
+    const TERMS: u32 = 41;
+    const FIXED: u32 = 5;
+    const INDICES: usize = 4;
+    let index = |kind: usize, term: &Kernel| match kind {
+        0 => Kernel::constant(FIXED as f32),
+        1 => row(),
+        2 => column(),
+        _ => term.clone(),
+    };
+    let mut generator = Words(0x3a71_0004);
+    let tables = [(); 3].map(|()| generator.take(TERMS as usize));
+    let params = [(); 3].map(|()| WordParam::new([TERMS, 1]));
+    for (name, product, join) in PRODUCTS {
+        for combination in 0..INDICES.pow(3) {
+            let kinds = [1, INDICES, INDICES * INDICES].map(|by| combination / by % INDICES);
+            let sum = Bits::xor_over(0..TERMS, |term| {
+                let [m0, m1, x] =
+                    [0, 1, 2].map(|i| params[i].at(&index(kinds[i], term), &Kernel::constant(0.0)));
+                product(&BitMatrix::from_words([m0, m1]), &x)
+            });
+            let kernel = params
+                .iter()
+                .zip(&tables)
+                .fold(sum.into_kernel(), |k, (param, table)| {
+                    param.capture(k, table)
+                });
+            let got = words_of(&Manifold::compile(&kernel, EXTENT));
+            for (at, &got) in (0..).zip(&got) {
+                let (x, y) = (at % EXTENT[0], at / EXTENT[0]);
+                let expected = (0..TERMS).fold(0, |sum, term| {
+                    let [m0, m1, operand] =
+                        [0, 1, 2].map(|i| tables[i][[FIXED, y, x, term][kinds[i]] as usize]);
+                    let columns = [m0, m1].map(u32::to_le_bytes);
+                    let matrix = std::array::from_fn(|c| columns[c / 4][c % 4]);
+                    sum ^ each_byte(&matrix, operand, join)
+                });
+                assert_eq!(got, expected, "{name}, indices {kinds:?} at ({x}, {y})");
+            }
+        }
+    }
+}
+
+/// Each product is linear over its own sum, `A·(x ⊕ y) = A·x ⊕ A·y` and
+/// `A·(x ∨ y) = A·x ∨ A·y`, on all 65,536 pairs of bytes, and
+/// neither is linear over the other's.
+#[test]
+fn each_bit_matrix_product_is_linear_over_its_own_sum() {
+    let matrix = random_matrix(&mut Words(0x11ea_0003));
+    let matrix = BitMatrix::constant(matrix);
+    let input = WordParam::new([64, 1]);
+    let x = input.at(&column(), &Kernel::constant(0.0));
+    // The row's byte in every position.
+    let y = row().trunc_to_int().int();
+    let y = y.mul(&Int::constant(0x0101_0101)).bits();
+    let side = |k: Bits| {
+        let kernel = input.capture(k.into_kernel(), &every_byte());
+        words_of(&Manifold::compile(&kernel, [64, 256]))
+    };
+    let sums: [fn(&Bits, &Bits) -> Bits; 2] = [Bits::xor, Bits::or];
+    for (own, (name, product, _)) in PRODUCTS.into_iter().enumerate() {
+        let ax_ay = (product(&matrix, &x), product(&matrix, &y));
+        for (other, sum) in sums.into_iter().enumerate() {
+            let of_sum = side(product(&matrix, &sum(&x, &y)));
+            let sum_of = side(sum(&ax_ay.0, &ax_ay.1));
+            assert_eq!(of_sum == sum_of, own == other, "{name}, sum {other}");
+        }
+    }
+}
+
+/// `(A·B)·x = A·(B·x)` by both rules, with the product's words made by
+/// applying `A` to `B`'s, against each other and against scalar Rust.
+#[test]
+fn a_product_of_bit_matrices_is_one_after_the_other() {
+    const PAIRS: u32 = 48;
+    let mut generator = Words(0xab0a_b0ab);
+    let mut take =
+        || -> Vec<Columns> { (0..PAIRS).map(|_| random_matrix(&mut generator)).collect() };
+    let (left, right) = (take(), take());
+    let [a, b] = [(); 2].map(|()| WordParam::new([2, PAIRS]));
+    let input = WordParam::new([64, 1]);
+    let x = input.at(&column(), &Kernel::constant(0.0));
+    for (name, product, join) in PRODUCTS {
+        let [first, second] = [a, b].map(|table| matrix_at(table, &row()));
+        let words = [0.0, 1.0].map(|w| product(&first, &b.at(&Kernel::constant(w), &row())));
+        let composed = product(&BitMatrix::from_words(words), &x);
+        let in_turn = product(&first, &product(&second, &x));
+        let [composed, in_turn] = [composed, in_turn].map(|k| {
+            let kernel = a.capture(k.into_kernel(), &packed(&left));
+            let kernel = input.capture(b.capture(kernel, &packed(&right)), &every_byte());
+            words_of(&Manifold::compile(&kernel, [64, PAIRS]))
+        });
+        assert_eq!(composed, in_turn, "{name}");
+        let expected: Vec<u32> = left
+            .iter()
+            .zip(&right)
+            .flat_map(|(a, b)| {
+                every_byte()
+                    .into_iter()
+                    .map(move |x| each_byte(a, each_byte(b, x, join), join))
+            })
+            .collect();
+        assert_eq!(in_turn, expected, "{name}");
+    }
+}
+
+/// `0 → 1 → 3` and `0 → 2 → 3`: two paths of two steps. The or of ands finds
+/// vertex 3 and the exclusive or loses it.
+#[test]
+fn two_paths_cancel_under_xor_and_not_under_or() {
+    let mut edges = [0; 8];
+    edges[0] = 1 << 1 | 1 << 2;
+    edges[1] = 1 << 3;
+    edges[2] = 1 << 3;
+    let edges = BitMatrix::constant(edges);
+    let start = Bits::constant(1);
+    for (product, expected) in [
+        (BitMatrix::or_of_ands as Product, 1 << 3),
+        (BitMatrix::xor_of_ands, 0),
+    ] {
+        let two_steps = product(&edges, &product(&edges, &start));
+        let manifold = Manifold::compile(&two_steps.into_kernel(), [4, 1]);
+        assert_eq!(words_of(&manifold), [expected; 4]);
+    }
+}
+
+/// Reachability over 40 vertices, as a 5×5 matrix of 8×8 blocks: squaring
+/// `I ∨ E` until paths of every length are in it, by one kernel whose table
+/// is bound again each time. Block `(i, j)` of the square is
+/// `⋁_k A[i][k]·A[k][j]`, and a block's two words are two columns of the
+/// lattice, so the output is the next table as it stands.
+#[test]
+fn a_blocked_closure_reaches_what_a_search_reaches() {
+    const BLOCKS: usize = 5;
+    const N: usize = 8 * BLOCKS;
+    // Long chains, a cycle and random edges: some vertices are 20 steps apart.
+    let mut leads_to = [[false; N]; N];
+    for u in 0..20 {
+        leads_to[u][u + 1] = true;
+    }
+    leads_to[25][30] = true;
+    leads_to[30][37] = true;
+    leads_to[37][25] = true;
+    let mut generator = Words(0x6e0d_e5ed);
+    for _ in 0..6 {
+        let [u, v] = [(); 2].map(|()| 21 + (generator.next() >> 8) as usize % (N - 21));
+        leads_to[u][v] = true;
+    }
+
+    // Column `c` of block `(i, j)`: where vertex `8j + c` leads within `8i..`.
+    let pack = |leads_to: &[[bool; N]; N]| -> Vec<u32> {
+        (0..BLOCKS)
+            .flat_map(|i| (0..BLOCKS).map(move |j| (i, j)))
+            .flat_map(|(i, j)| {
+                BitMatrix::pack(std::array::from_fn(|c| {
+                    (0..8).fold(0, |bits, r| {
+                        bits | u8::from(leads_to[8 * j + c][8 * i + r]) << r
+                    })
+                }))
+            })
+            .collect()
+    };
+    let mut start = leads_to;
+    for (v, row) in start.iter_mut().enumerate() {
+        row[v] = true;
+    }
+
+    let extent = [2 * BLOCKS as u32, BLOCKS as u32];
+    let table = WordParam::new(extent);
+    let square = Bits::or_over(0..BLOCKS as u32, |k| {
+        let first = k.add(k);
+        let second = first.add(&Kernel::constant(1.0));
+        BitMatrix::from_words([first, second].map(|w| table.at(&w, &row())))
+            .or_of_ands(&table.at(&column(), k))
+    });
+    let square = Manifold::compile(&square.into_kernel(), extent);
+    let mut closure = pack(&start);
+    // 2^6 = 64 steps is past the longest path of 40 vertices.
+    for _ in 0..6 {
+        let values = WordValues::new(&closure);
+        closure = words_of(&square.with_inputs(&[table.snapshot(&values)]));
+    }
+
+    let mut reached = [[false; N]; N];
+    for (from, reached) in reached.iter_mut().enumerate() {
+        let mut pending = vec![from];
+        while let Some(u) = pending.pop() {
+            if !std::mem::replace(&mut reached[u], true) {
+                pending.extend((0..N).filter(|&v| leads_to[u][v]));
+            }
+        }
+    }
+    assert!(reached[0][20] && !reached[20][0]);
+    assert_eq!(closure, pack(&reached));
 }

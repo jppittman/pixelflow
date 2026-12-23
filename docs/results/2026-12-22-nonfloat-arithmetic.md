@@ -92,6 +92,54 @@ reference.
 - For one 8×8 matrix applied to many bytes, two nibble lookups joined by OR took 15.8 ns
   per KB, against 71 for row tests and 5.9 for GFNI's XOR product.
 
+## PixelFlow's own 8×8 bit matrix products
+
+Unlike the tables above, this is **emitted code**, and it can be rerun:
+`pixelflow-core/examples/bit_matrix_products.rs`, once per `PIXELFLOW_ISA` target. Each
+kernel is checked against scalar Rust before it is timed.
+
+**Host:** one pinned core of a shared 4-vCPU Xeon VM at 2.30 GHz (family 6, model 167,
+AVX-512 and GFNI), with other work running. Nanoseconds per 1,000 products, a product being
+the four bytes of one 32-bit lane. Each entry is the lowest of four runs, a run being the
+median of 41 samples. Runs of the expansion drifted by up to 1.7x, runs of the other forms by up to
+1.5x and mostly under 1.1x. "No product" is the same kernel with the
+products left out, and is included in every row but the one per term.
+
+| XOR of ANDs, one matrix per | AVX2 expansion | AVX2 GFNI | AVX-512 expansion | AVX-512 GFNI |
+|---|---:|---:|---:|---:|
+| (no product) | 86 | 86 | 56 | 56 |
+| call | 694 | 162 | 500 | 102 |
+| lattice row | 665 | 163 | 567 | 103 |
+| term of a fold | 454 | 43 | 399 | 30 |
+| lane | 670 | 255 | 532 | 193 |
+
+| OR of ANDs, one matrix per | AVX2 expansion | AVX2 tables | AVX-512 expansion | AVX-512 tables |
+|---|---:|---:|---:|---:|
+| (no product) | 86 | 86 | 56 | 56 |
+| call | 586 | 156 | 499 | 112 |
+| lattice row | 595 | 160 | 513 | 119 |
+| term of a fold | 467 | 98 | 399 | 81 |
+| lane | 671 | – | 532 | – |
+
+The expansion column of the OR table is the commit before the tables, `7cd6b324`.
+
+- **GFNI is 7.5 to 11 times the expansion's speed with the overhead taken off** where the
+  lanes share a matrix, and 10 to 13 times in a fold whose matrix changes every term, where
+  the conversion to the instruction's layout is paid every term too.
+- **A matrix per lane still gains 3.4 times.** A quadword holds one matrix, so that form does
+  two products and keeps half of each. It is kept on this evidence.
+- **The OR form gets two byte shuffles**, not GFNI: each half of a matrix is a table of the
+  ors of its four columns. That needs only what the tiers guarantee, so linked code has it.
+
+**Negative results.**
+- The tables read one matrix per batch, so an OR product with a matrix per lane is still the
+  expansion and gains nothing.
+- **GFNI does nothing for the OR form.** With it on and off the OR numbers agree within the
+  noise, as they should: the emitted code is the same.
+- **Without GFNI the XOR form is still the expansion**, about 4 to 5 times slower than the
+  OR tables on the same machine. The same tables joined by XOR would serve it. Not built.
+- Linked code uses the expansion for the XOR form on every host.
+
 ## PixelFlow at the same commit
 
 A 256×256 `f32` matrix times vector through `Kernel::sum_over` takes about 0.27 ns per

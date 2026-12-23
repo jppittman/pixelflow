@@ -11,6 +11,7 @@ use crate::{
     selection::{LoopScope, Selection},
 };
 use alloc::vec::Vec;
+use pixelflow_ir::kind::OpSet;
 
 pub(super) struct Native<B: IsaBackend> {
     b: Builder<B>,
@@ -93,6 +94,7 @@ impl<B: IsaBackend> Selection for Native<B> {
     type Arm = Pending;
     type Loop = Loop;
     const COLUMN_BATCHES: u32 = B::COLUMN_BATCHES;
+    const NATIVE: OpSet = B::NATIVE;
     fn finish(mut self, scheduled: Vec<u64>, batches: u32) -> Self::Output {
         assert!(self.loops.is_empty(), "unclosed loop");
         B::ret(&mut self.b);

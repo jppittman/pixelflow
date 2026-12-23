@@ -87,7 +87,7 @@ use alloc::vec::Vec;
 use core::marker::PhantomData;
 
 use crate::error::CompileError;
-use crate::isa::Isa;
+use crate::isa::{self, Isa};
 use pixelflow_ir::kind::OpSet;
 
 /// The constant pool's alignment: one NEON pool entry, so every `LDR Qt` from
@@ -621,9 +621,11 @@ trait IsaBackend: Sized + 'static {
     const POOL_REACH: u64;
     /// Number of independent full vectors to schedule in one column iteration.
     const COLUMN_BATCHES: u32 = 1;
-    /// The table ops (`Lookup`, `Popcount`) this machine has an instruction
-    /// for: `passes::legalize_back` keeps these and writes every other in word
-    /// arithmetic, so [`IsaBackend::lane`] is never handed an op outside it.
+    /// The optional ops (`Lookup`, `Popcount`, `UAddSat`, the bit matrix
+    /// products) every machine of this tier has an instruction for. With what
+    /// a target's extensions add ([`native_ops`]), these are what
+    /// `passes::legalize_back` keeps; it writes every other in word
+    /// arithmetic, so [`IsaBackend::lane`] is never handed one.
     const NATIVE: OpSet;
 
     // Selection. Operands are values; the driver resolved them.
@@ -772,15 +774,16 @@ pub struct CompileResult {
 // =============================================================================
 
 /// Run `front`, the stages that make a scoped schedule, and then the emitter
-/// on it, on the backend of tier `isa`, stopping at the bytes ([`Machine`]).
+/// on it, for `target`, on its tier's backend, stopping at the bytes
+/// ([`Machine`]).
 ///
 /// Every backend compiles on every host — emission is a pure function of the
 /// program into a `Vec<u8>`, and an x86 machine is perfectly capable of
 /// computing NEON instruction words. So the target does not decide which
 /// backends *exist*; it decides which one is *instantiated*. The JIT names
-/// the tier [`crate::isa::detect`] read off CPUID at startup and maps the
-/// result ([`Machine::load`]); `crate::aot` names each tier in turn and links
-/// the bytes instead. Each arm monomorphizes [`compile_on`] against one
+/// the target `isa::target` read off CPUID at startup and maps the
+/// result ([`Machine::load`]); `crate::aot` names each tier's guaranteed target
+/// in turn and links the bytes instead. Each arm monomorphizes [`compile_on`] against one
 /// concrete backend: static dispatch inside the compile, no `dyn`, no vtable.
 /// The one `match` a compile takes is this, and it runs once per kernel, not
 /// once per instruction.
@@ -794,15 +797,20 @@ pub struct CompileResult {
 ///
 /// Genuinely host-bound code lives in [`executable`] (the `KernelFn` ABI types
 /// and the `mmap`/`mprotect` that makes bytes callable) and nowhere else.
-pub(crate) fn machine<P, F>(isa: Isa, front: F, input: P::Input) -> Result<Machine, CompileError>
+pub(crate) fn machine<P, F>(
+    target: isa::Target,
+    front: F,
+    input: P::Input,
+) -> Result<Machine, CompileError>
 where
     P: Pass<Output = ScopedSchedule<Flow>>,
     F: FnOnce(u32, OpSet) -> P,
 {
-    match isa {
-        Isa::Avx2 => compile_on::<avx2::Avx2, P, F>(front, input),
-        Isa::Avx512 => compile_on::<avx512::Avx512, P, F>(front, input),
-        Isa::Neon => compile_on::<aarch64::Neon, P, F>(front, input),
+    let front = |lanes| front(lanes, native_ops(target));
+    match target.isa() {
+        Isa::Avx2 => compile_on::<avx2::Avx2, P, _>(front, input),
+        Isa::Avx512 => compile_on::<avx512::Avx512, P, _>(front, input),
+        Isa::Neon => compile_on::<aarch64::Neon, P, _>(front, input),
     }
 }
 
@@ -817,14 +825,14 @@ pub(crate) fn vector_bytes(isa: Isa) -> usize {
     }
 }
 
-/// The table ops `isa`'s backend has an instruction for
-/// ([`IsaBackend::NATIVE`]). The arms mirror [`machine`]'s.
+/// The optional word ops `target` has an instruction for: its tier's
+/// ([`IsaBackend::NATIVE`]) and each of its extensions'.
 #[must_use]
-pub(crate) fn native_ops(isa: Isa) -> OpSet {
-    match isa {
-        Isa::Avx2 => avx2::Avx2::NATIVE,
-        Isa::Avx512 => avx512::Avx512::NATIVE,
-        Isa::Neon => aarch64::Neon::NATIVE,
+pub(crate) fn native_ops(target: isa::Target) -> OpSet {
+    match target {
+        isa::Target::Avx2(gfni) => avx2::Avx2::NATIVE.union(x86_64::galois_ops(gfni)),
+        isa::Target::Avx512(gfni) => avx512::Avx512::NATIVE.union(x86_64::galois_ops(gfni)),
+        isa::Target::Neon => aarch64::Neon::NATIVE,
     }
 }
 
@@ -839,12 +847,12 @@ fn compile_on<B, P, F>(front: F, input: P::Input) -> Result<Machine, CompileErro
 where
     B: IsaBackend,
     P: Pass<Output = ScopedSchedule<Flow>>,
-    F: FnOnce(u32, OpSet) -> P,
+    F: FnOnce(u32) -> P,
 {
     let pool = regalloc::resource::Pool::<B>::mint();
     let mut frame = regalloc::resource::Frame::empty(B::FILE.vector_bytes());
     let frame_bytes = FrameBytes::pending();
-    front(lanes_of::<B>(), B::NATIVE)
+    front(lanes_of::<B>())
         .then(crate::selection::Select(select::Native::<B>::new()))
         .then(regalloc::LinearScan {
             pool: &pool,
@@ -929,7 +937,7 @@ mod tests {
             .then(crate::schedule::Lower)
             .run(term)
             .expect("legalize");
-        let mut result = compile_on::<B, _, _>(|_, _| scoped, lowered)?.load()?;
+        let mut result = compile_on::<B, _, _>(|_| scoped, lowered)?.load()?;
         result.code.tables = term.env().buffers.len();
         Ok(result)
     }
@@ -1701,10 +1709,31 @@ mod tests {
             (OpKind::IMul, 0x4ea2_9c20),
             (OpKind::IMin, 0x4ea2_6c20),
             (OpKind::IMax, 0x4ea2_6420),
+            (OpKind::UAddSat, 0x6ea2_0c20),
+            (OpKind::UMin, 0x6ea2_6c20),
         ] {
             emits(op, encoding, THREE_REGISTERS);
         }
         emits(OpKind::Sar, 0x4f3a_0420, TWO_REGISTERS);
+    }
+
+    /// NEON combines a saturating sum's accumulator with `uqadd` itself, and
+    /// x86, which has none, with the word expansion: the fold compiles there.
+    #[test]
+    fn a_saturating_sum_loops_on_every_backend() {
+        use pixelflow_ir::{Cost, Kernel};
+        const THREE_REGISTERS: u32 = 0x001F_03FF;
+        let sum = Cost::sum_over(0..1000, |i| Kernel::x().add(i).trunc_to_int().cost());
+        let kernel = sum.bits().into_kernel();
+        let compiled = compile_for::<aarch64::Neon>(kernel.term(), POINT).expect("NEON emit");
+        let (words, _) = compiled.code.as_bytes().as_chunks::<4>();
+        assert!(
+            words
+                .iter()
+                .any(|word| u32::from_le_bytes(*word) & !THREE_REGISTERS == 0x6ea0_0c00)
+        );
+        compile_for::<avx2::Avx2>(kernel.term(), POINT).expect("AVX2 emit");
+        compile_for::<avx512::Avx512>(kernel.term(), POINT).expect("AVX-512 emit");
     }
 
     /// A lookup and a bit count on NEON: `tbl` against one loaded row, and

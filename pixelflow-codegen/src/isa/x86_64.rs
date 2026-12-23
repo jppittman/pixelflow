@@ -1,4 +1,4 @@
-//! The x86-64 probe: what each tier's encoder needs, asked of CPUID.
+//! The x86-64 probe: what each target's encoder needs, asked of CPUID.
 //!
 //! Every requirement names the instructions in the emitter that need it, so
 //! a new encoding in `emit/avx2.rs` or `emit/avx512.rs` reaching for another
@@ -6,7 +6,7 @@
 //! own copy of these names honest by only running a tier this probe would
 //! select.
 
-use super::Isa;
+use super::{Gfni, Target};
 
 /// One CPUID feature an encoder's instructions need: the name CPUID (and
 /// this crate's refusals) spell it by, and the probe for it.
@@ -21,7 +21,7 @@ struct Feature {
 /// required.
 ///
 /// - `avx2` — the 256-bit integer forms: `vpaddd`/`vpsubd`/`vpmulld`/
-///   `vpminsd`/`vpmaxsd ymm` (`IAdd`, `ISub`, `IMul`, `IMin`, `IMax`),
+///   `vpminsd`/`vpmaxsd`/`vpminud ymm` (`IAdd` to `IMax`, `UMin`),
 ///   `vpslld`/`vpsrld`/`vpsrad ymm` (the shifts), `vpmovzxbd ymm, xmm` (the lane iota),
 ///   `vgatherdps ymm` (`Gather`), and `vbroadcastss ymm, xmm` from a
 ///   register (`Const`, `Uniform`), which is AVX2 where only the
@@ -80,20 +80,41 @@ const AVX512_TIER: &[Feature] = &[
     },
 ];
 
-fn missing(features: &'static [Feature]) -> Option<&'static str> {
+fn missing(features: &[Feature]) -> Option<&'static str> {
     features.iter().find(|f| !(f.present)()).map(|f| f.name)
 }
 
-/// Every tier this host can execute, widest first — or the floor feature it
-/// lacks.
-pub(super) fn runnable() -> Result<&'static [Isa], &'static str> {
+/// What a target with [`Gfni::Present`] needs beyond its tier:
+/// `vgf2p8affineqb`, a bit matrix product over GF(2) (`BitMatXor`). The `ymm`
+/// form needs AVX and the `zmm` form AVX-512F, which each tier has, so the one
+/// bit answers for both. No tier implies it: Gracemont has it with AVX2 and no
+/// AVX-512, and Skylake-X has AVX-512 without it.
+const GFNI: &[Feature] = &[Feature {
+    name: "gfni",
+    present: || std::is_x86_feature_detected!("gfni"),
+}];
+
+/// Every target this host can execute, the default first: the widest tier
+/// before the narrower, and each with the extension before without. Or the
+/// floor feature it lacks.
+pub(super) fn runnable() -> Result<Vec<Target>, &'static str> {
     if let Some(feature) = missing(AVX2_FLOOR) {
         return Err(feature);
     }
+    let mut tiers: Vec<fn(Gfni) -> Target> = Vec::new();
     if missing(AVX512_TIER).is_none() {
-        return Ok(&[Isa::Avx512, Isa::Avx2]);
+        tiers.push(Target::Avx512);
     }
-    Ok(&[Isa::Avx2])
+    tiers.push(Target::Avx2);
+    let mut extensions = Vec::new();
+    if missing(GFNI).is_none() {
+        extensions.push(Gfni::Present);
+    }
+    extensions.push(Gfni::Absent);
+    Ok(tiers
+        .into_iter()
+        .flat_map(|tier| extensions.iter().map(move |&gfni| tier(gfni)))
+        .collect())
 }
 
 /// The tiers an x86-64 binary links: AVX2 (the floor) and AVX-512, both, so

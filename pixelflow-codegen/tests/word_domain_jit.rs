@@ -1,16 +1,17 @@
 //! The word arithmetic computes what its meaning says, on the JIT: `BitXor`,
-//! `ISub`, `IMul`, `IMin`, `IMax`, `Sar`, `Popcount`, and the folds that wrap
-//! (`Int::sum_over`), that take parity (`Bits::xor_over`) and that take the or (`ANY`, on words).
+//! `ISub`, `IMul`, `IMin`, `IMax`, `Sar`, `Popcount`, `UAddSat`, `UMin`,
+//! `BitMatXor`, `BitMatOr`, and the folds that wrap (`Int::sum_over`), that
+//! take parity (`Bits::xor_over`), that take the or (`ANY`, on words), and that
+//! sum and compare costs (`Cost::sum_over`, `Cost::min_over`).
 //!
 //! Each op is total on 32-bit words and has one answer on every target, so
 //! this file has no architecture `cfg` and no tolerance: every lane must be
 //! Rust's `^`, `wrapping_sub`, `wrapping_mul`, `min`, `max`, `>>` and
-//! `count_ones` on `i32`,
-//! bit for bit, on every pair of edge words and a random sample. Each kernel
+//! `count_ones` on `i32`, or `saturating_add` and `min` on `u32`, bit for bit, on every pair of edge words and a random sample. Each kernel
 //! runs straight through the emitter and through the optimizing entry.
 
 use pixelflow_ir::fold::{Binder, Bound, Fold, Monoid};
-use pixelflow_ir::{Bits, ExprArena, ExprData, ExprId, Int, Lit, OpKind};
+use pixelflow_ir::{Bits, Cost, ExprArena, ExprData, ExprId, Int, Lit, OpKind};
 
 #[path = "support/lanes.rs"]
 mod lanes;
@@ -77,6 +78,24 @@ fn imin_and_imax_compare_signed() {
     check_words("imax", OpKind::IMax, i32::max);
 }
 
+/// `UQADD` on NEON and `a + min(b, !a)` elsewhere, on every pair: the edges
+/// hold sums that fit, that reach the top exactly, and that pass it.
+#[test]
+fn uadd_sat_stops_at_the_greatest_word() {
+    check(
+        "uadd_sat",
+        2,
+        binary(OpKind::UAddSat),
+        &word_pairs(),
+        u32::saturating_add,
+    );
+}
+
+#[test]
+fn umin_compares_unsigned() {
+    check("umin", 2, binary(OpKind::UMin), &word_pairs(), u32::min);
+}
+
 #[test]
 fn sar_shifts_the_sign_in_for_every_count() {
     let words = every_kind_of_pattern();
@@ -106,6 +125,40 @@ fn popcount_counts_the_bits_of_every_pattern() {
         &words,
         |x, _| x.count_ones(),
     );
+}
+
+/// Both bit matrix products with a matrix per lane, `(a, a · ODD)`, against
+/// the entries read one at a time.
+#[test]
+fn a_bit_matrix_product_joins_the_columns_each_byte_picks() {
+    const ODD: u32 = 0x9E37_79B1;
+    for (name, op, join) in [
+        (
+            "bitmat_xor",
+            OpKind::BitMatXor,
+            (|a, b| a ^ b) as fn(u32, u32) -> u32,
+        ),
+        ("bitmat_or", OpKind::BitMatOr, |a, b| a | b),
+    ] {
+        check(
+            name,
+            2,
+            |arena, ops| {
+                let odd = arena.push_lit(Lit::Int(ODD as i32));
+                let high = arena.push_binary(OpKind::IMul, ops[0], odd);
+                arena.push_ternary(op, ops[0], high, ops[1])
+            },
+            &word_pairs(),
+            |a, x| {
+                let matrix = u64::from(a) | u64::from(a.wrapping_mul(ODD)) << 32;
+                (0..32).fold(0, |y, bit| {
+                    let (k, r) = (bit / 8, bit % 8);
+                    let entry = |c: u32| (matrix >> (8 * c + r)) as u32 & (x >> (8 * k + c)) & 1;
+                    y | (0..8).map(entry).fold(0, join) << bit
+                })
+            },
+        );
+    }
 }
 
 /// A word constant reaches the lane as its bits on every op, including the
@@ -147,8 +200,9 @@ fn fold_of_words(
     }
 }
 
-/// The algebra a word fold folds under: `Int::sum_over` and `Bits::xor_over`
-/// are the only ways to the two word monoids.
+/// The algebra a word fold folds under: `Int::sum_over`, `Bits::xor_over`,
+/// `Cost::sum_over` and `Cost::min_over` are the only ways to the four word
+/// monoids.
 fn folds_under(word: &Bits) -> Monoid {
     let kernel = word.clone().into_kernel();
     let ExprData::Reduce(header) = *kernel.term().node().get() else {
@@ -157,25 +211,39 @@ fn folds_under(word: &Bits) -> Monoid {
     header.fold().monoid()
 }
 
-/// The word folds against a Rust loop: an empty range is the identity, `0`,
-/// and the rest are one term, a few (which the optimizer unrolls), an odd
-/// count, and enough that a loop survives.
+/// The word folds against a Rust loop: an empty range is the identity, `0` or
+/// for the minimum `u32::MAX`, and the rest are one term, a few (which the
+/// optimizer unrolls), an odd count, and enough that a loop survives.
 #[test]
 fn a_word_fold_is_the_loop_it_says() {
-    for (name, monoid, combine) in [
+    for (name, monoid, identity, combine) in [
         (
             "isum",
             folds_under(&Int::sum_over(0..2, |_| Int::constant(1)).bits()),
+            0,
             u32::wrapping_add as fn(u32, u32) -> u32,
         ),
         (
             "xor",
             folds_under(&Bits::xor_over(0..2, |_| Bits::constant(1))),
+            0,
             |a, b| a ^ b,
         ),
         // `Bits::or_over`: the or of words is `ANY`'s bitwise or, from the
         // all-clear lane.
-        ("or", Monoid::ANY, |a, b| a | b),
+        ("or", Monoid::ANY, 0, |a, b| a | b),
+        (
+            "saturating sum",
+            folds_under(&Cost::sum_over(0..2, |_| Cost::constant(1)).bits()),
+            0,
+            u32::saturating_add,
+        ),
+        (
+            "umin",
+            folds_under(&Cost::min_over(0..2, |_| Cost::constant(1)).bits()),
+            u32::MAX,
+            u32::min,
+        ),
     ] {
         for range in [0..0, 5..5, 0..1, 3..4, 0..4, 1..8, 0..64, 7..1000] {
             let build = fold_of_words(monoid, range.clone());
@@ -188,7 +256,7 @@ fn a_word_fold_is_the_loop_it_says() {
                     range
                         .clone()
                         .map(|k| a.wrapping_mul(k as u32) ^ b)
-                        .fold(0, combine)
+                        .fold(identity, combine)
                 },
             );
         }

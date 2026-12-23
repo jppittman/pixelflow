@@ -3,10 +3,11 @@
 //! kernel again in the process that runs it.
 //!
 //! **What linked code means.** Nothing new. [`compile`] runs the JIT's own
-//! pipeline (`pipeline::rows_machine`) with the tier named rather
-//! than detected, so on the tier [`crate::isa::detect`] chooses the bytes are
-//! the JIT's row entry for the same kernel and shape, byte for byte. [`link`]
-//! puts them in the compile cache under that kernel's key. The bytes are the
+//! pipeline (`pipeline::rows_machine`) with the target named rather than
+//! detected, and emission is a function of the kernel, the shape and the
+//! target alone. So the law is: **for one target, linked bytes are the JIT's
+//! row entry for the same kernel and shape, byte for byte.** [`link`] puts
+//! them in the compile cache under that kernel's key. The bytes are the
 //! kernel's compile, and the kernel is still the only thing anyone reads:
 //! its tables and uniforms are bound by the `Manifold` that runs the code,
 //! exactly as for code emitted in-process. There is no second way to run a
@@ -16,6 +17,14 @@
 //! (docs/codegen/2026-09-22-the-isa-is-decided-at-startup.md), so build time
 //! cannot choose one. It emits all of them, and the target's seam
 //! (`__static_tiers!`) links the ones its architecture can run.
+//!
+//! **Why no extension.** A binary runs on hosts the build never saw, so each
+//! tier's code is emitted for the tier's guaranteed target
+//! (`Isa::guaranteed`): it holds no instruction a host of that tier may lack.
+//! A process whose own target has an extension runs the linked code all the
+//! same, and there the bytes are not the ones its JIT would emit. The values
+//! are: the two targets start from one optimized program, and an extension
+//! only changes how an op that is exact on every bit pattern is computed.
 
 use std::fmt;
 
@@ -63,7 +72,8 @@ impl fmt::Display for AotError {
 
 impl std::error::Error for AotError {}
 
-/// Compile `kernel`'s row entry at `extent` for every tier.
+/// Compile `kernel`'s row entry at `extent` for every tier, using only what
+/// the tier guarantees.
 ///
 /// The code reads what any compile of `kernel` reads — its tables and
 /// uniforms, bound by the `Manifold` that runs it — so nothing but the code
@@ -83,9 +93,13 @@ pub fn compile(kernel: &Kernel, extent: [u32; 2]) -> Result<Artifact, AotError> 
     let tiers = Isa::ALL
         .into_iter()
         .map(|isa| {
-            let (machine, tables) =
-                crate::pipeline::rows_machine(isa, &mut search, &plan.buffers, &plan.uniforms)
-                    .map_err(|error| AotError { isa, error })?;
+            let (machine, tables) = crate::pipeline::rows_machine(
+                isa.guaranteed(),
+                &mut search,
+                &plan.buffers,
+                &plan.uniforms,
+            )
+            .map_err(|error| AotError { isa, error })?;
             assert_eq!(
                 tables,
                 plan.buffers.len(),
@@ -112,8 +126,9 @@ pub fn compile(kernel: &Kernel, extent: [u32; 2]) -> Result<Artifact, AotError> 
 /// an emission. That is the whole mechanism: linked bytes are a compiled
 /// kernel, reached the one way any compiled kernel is reached.
 ///
-/// Code the cache already emitted for this key is left in place: by the law
-/// above the two are the same bytes.
+/// Code the cache already emitted for this key is left in place: the two
+/// compute the same values, and are the same bytes where the process's target
+/// has no extension.
 ///
 /// # Panics
 ///
@@ -132,4 +147,180 @@ pub fn link(kernel: &Kernel, shape: LatticeShape, digest: u64, tiers: &'static [
             )
         });
     crate::jit_cache::linked::install(kernel, shape, digest, |tables| code.compiled(tables));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::isa::{self, Gfni, Target};
+    use pixelflow_ir::{BitMatrix, Bits, Int};
+
+    const MIX: [u32; 2] = [0x9e37_79b1, 0x5bd1_e995];
+    const EXTENT: [u32; 2] = [64, 1024];
+
+    /// A word with no pattern, from an index.
+    fn mixed(index: u32) -> u32 {
+        let spread = index.wrapping_mul(MIX[0]);
+        (spread ^ spread >> 15).wrapping_mul(MIX[1])
+    }
+
+    /// [`mixed`], as a kernel of an integer-valued index.
+    fn mixed_kernel(index: &Kernel) -> Bits {
+        let times = |word: Bits, by: u32| word.int().mul(&Int::constant(by as i32)).bits();
+        let spread = times(index.trunc_to_int(), MIX[0]);
+        times(spread.xor(&spread.shr(15)), MIX[1])
+    }
+
+    /// Whose matrix a lane is given.
+    #[derive(Clone, Copy, Debug)]
+    enum Matrix {
+        /// One for each lattice row.
+        ByRow,
+        /// One for each sample.
+        ByLane,
+    }
+
+    /// The index of the matrix's first word at `(x, y)`; its second follows.
+    fn matrix_index(matrix: Matrix, [x, y]: [u32; 2]) -> u32 {
+        match matrix {
+            Matrix::ByRow => 2 * y,
+            Matrix::ByLane => 2 * (x + EXTENT[0] * y),
+        }
+    }
+
+    type Product = fn(&BitMatrix, &Bits) -> Bits;
+
+    /// A pseudorandom matrix by a pseudorandom word at every sample.
+    fn product_kernel(matrix: Matrix, product: Product) -> Kernel {
+        let two = Kernel::constant(2.0);
+        let sample = Kernel::x().add(&Kernel::y().mul(&Kernel::constant(EXTENT[0] as f32)));
+        let first = match matrix {
+            Matrix::ByRow => Kernel::y().mul(&two),
+            Matrix::ByLane => sample.mul(&two),
+        };
+        let second = first.add(&Kernel::constant(1.0));
+        let matrix = BitMatrix::from_words([first, second].map(|index| mixed_kernel(&index)));
+        product(
+            &matrix,
+            &mixed_kernel(&sample).xor(&Bits::constant(u32::MAX)),
+        )
+        .into_kernel()
+    }
+
+    /// `kernel`'s row entry for `target`.
+    fn emitted(kernel: &Kernel, target: Target) -> crate::emit::Machine {
+        let shape = LatticeShape::new(EXTENT);
+        let plan = crate::jit_cache::plan(kernel, shape);
+        let mut search = pixelflow_search::runtime::RowSearch::new(kernel.term(), shape);
+        let (machine, _) =
+            crate::pipeline::rows_machine(target, &mut search, &plan.buffers, &plan.uniforms)
+                .expect("the kernel compiles");
+        machine
+    }
+
+    const XOR: (Product, fn(u32, u32) -> u32) = (BitMatrix::xor_of_ands, |a, b| a ^ b);
+    const OR: (Product, fn(u32, u32) -> u32) = (BitMatrix::or_of_ands, |a, b| a | b);
+
+    /// Every target this host runs computes both products as they are
+    /// defined: bit `r` of a byte joins, over `c`, the matrix's entry
+    /// `(r, c)` and the byte's bit `c`. A thousand pseudorandom matrices the
+    /// lanes share and sixty-five thousand they do not, each by random words.
+    /// The targets without an extension are the word expansion, so this holds
+    /// the instruction to it and both to the definition.
+    #[test]
+    fn every_target_computes_the_bit_matrix_products() {
+        for matrix in [Matrix::ByRow, Matrix::ByLane] {
+            for (rule, (product, join)) in [("xor", XOR), ("or", OR)] {
+                let kernel = product_kernel(matrix, product);
+                let expected: Vec<u32> = (0..EXTENT[1])
+                    .flat_map(|y| (0..EXTENT[0]).map(move |x| [x, y]))
+                    .map(|at @ [x, y]| {
+                        let first = matrix_index(matrix, at);
+                        let columns = u64::from(mixed(first)) | u64::from(mixed(first + 1)) << 32;
+                        let operand = !mixed(x + EXTENT[0] * y);
+                        (0..32)
+                            .filter(|bit| operand >> bit & 1 == 1)
+                            .fold(0, |sum, bit| {
+                                let (byte, column) = (bit / 8, bit % 8);
+                                let picked = (columns >> (8 * column)) as u32 & 0xff;
+                                join(sum, picked << (8 * byte))
+                            })
+                    })
+                    .collect();
+                for target in isa::runnable_here() {
+                    let code = emitted(&kernel, target).load().expect("maps").code;
+                    let mut out = vec![0.0f32; expected.len()];
+                    let (uniforms, origin) = ([0.0f32; 1], [0.0f32; 2]);
+                    let ctx = [uniforms.as_ptr(), origin.as_ptr()];
+                    // SAFETY: the kernel reads no table and declares no
+                    // uniform, the origin is two floats, and `out` holds the
+                    // extent at a pitch of its width.
+                    unsafe { code.call(ctx.as_ptr(), out.as_mut_ptr(), EXTENT[0] as usize) };
+                    let got: Vec<u32> = out.into_iter().map(f32::to_bits).collect();
+                    assert!(got == expected, "{rule}, {matrix:?}, {target:?}");
+                }
+            }
+        }
+    }
+
+    /// Whether `code` holds `vgf2p8affineqb` between registers, under either
+    /// prefix: map `0F3A`, `66`, `W1`, opcode `CE`.
+    fn holds_an_affine(code: &[u8]) -> bool {
+        const MAP_0F3A: u8 = 3;
+        let w1_66 = |byte: u8| byte & 0x83 == 0x81;
+        let vex = code
+            .windows(4)
+            .any(|w| w[0] == 0xc4 && w[1] & 0x1f == MAP_0F3A && w1_66(w[2]) && w[3] == 0xce);
+        let evex = code
+            .windows(5)
+            .any(|w| w[0] == 0x62 && w[1] & 0x0f == MAP_0F3A && w1_66(w[2]) && w[4] == 0xce);
+        vex || evex
+    }
+
+    /// Linked code runs on hosts the build never saw, so it holds no
+    /// instruction beyond its tier's guarantee, whatever this host has. A
+    /// target with the extension does use it, so the search for it is not
+    /// vacuous, and only for the XOR product.
+    #[test]
+    fn linked_code_uses_only_what_its_tier_guarantees() {
+        for matrix in [Matrix::ByRow, Matrix::ByLane] {
+            for (product, uses_affine) in [(XOR.0, true), (OR.0, false)] {
+                let kernel = product_kernel(matrix, product);
+                for (isa, code) in compile(&kernel, EXTENT).expect("compiles").tiers {
+                    assert!(!holds_an_affine(&code), "{matrix:?} on {isa:?}");
+                }
+                for target in [Target::Avx2(Gfni::Present), Target::Avx512(Gfni::Present)] {
+                    let code = emitted(&kernel, target).code;
+                    assert_eq!(
+                        holds_an_affine(&code),
+                        uses_affine,
+                        "{matrix:?}, {target:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The law: for one target, linked bytes are the JIT's. The process's own
+    /// target is its tier's guaranteed one unless it has an extension, and
+    /// then only a kernel the extension serves is emitted differently.
+    #[test]
+    fn linked_bytes_are_the_jits_for_the_same_target() {
+        let shape = LatticeShape::new(EXTENT);
+        let running = isa::target();
+        let extended = running != running.isa().guaranteed();
+        for (kernel, served) in [
+            (product_kernel(Matrix::ByRow, XOR.0), true),
+            (product_kernel(Matrix::ByRow, OR.0), false),
+        ] {
+            let jit = crate::jit_cache::compile(&kernel, shape).expect("compiles");
+            let linked = compile(&kernel, EXTENT).expect("compiles").tiers;
+            let (_, linked) = linked
+                .into_iter()
+                .find(|&(isa, _)| isa == running.isa())
+                .expect("every tier is emitted");
+            assert!(jit.kernel.as_bytes() == emitted(&kernel, running).code);
+            assert_eq!(jit.kernel.as_bytes() == linked, !(extended && served));
+        }
+    }
 }

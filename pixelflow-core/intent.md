@@ -26,7 +26,7 @@ can itself be read as a field.
 [Crate exports](src/lib.rs) and [lattice exports](src/lattice/native_exports.rs)
 connect four steps.
 
-- Build a `Kernel` with `Uniform`, `Bits` and `Monoid` re-exported from IR.
+- Build a `Kernel` with `Uniform`, `Bits`, `Int`, `Cost`, `BitMatrix` and `Monoid` re-exported from IR.
   `__macro` supports generated code. Applications use the public vocabulary.
 - `Lattice::frame`, `index` or `index2` set the shape. `on` chooses a backend.
 - `compile` prepares a program. CPU `Manifold` accepts `UniformBlock` and

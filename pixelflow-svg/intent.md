@@ -9,14 +9,14 @@
 
 ## Never
 - No build-time bitmap, SVG parser fork, raster loop or scene cache here. SVG meaning and compositing belong to [graphics](../pixelflow-graphics/intent.md), including [vector coverage](../pixelflow-graphics/src/vector/intent.md) and [scene rendering](../pixelflow-graphics/src/render/intent.md).
-- Never let the build host choose the running machine's instructions. [Codegen](../pixelflow-codegen/src/intent.md) selects the linked tiers and [ISA detection](../pixelflow-codegen/src/isa/intent.md) identifies what the host can execute.
+- Never let the build host choose the running machine's instructions. [Codegen](../pixelflow-codegen/src/intent.md) selects the linked tiers, emits each for what it guarantees with no optional CPU feature, and [ISA detection](../pixelflow-codegen/src/isa/intent.md) identifies what the host can execute.
 
 ## Contract
 - `include_svg!("asset.svg", scale = 2.0, fit = 256, group = "badge", library = "symbols.svg")` produces a `Svg` expression suitable for a static initializer. Options after the path are independent. Scale must be finite and positive.
 - `Svg::place(x, y)` addresses the original user coordinate system. `Svg::at(u, v)` addresses producer pixels. A group retains its relation to the source frame. Unsupported features, unresolved references and unreadable files must be reported.
 
 ## Enforced by
-- [End-to-end tests](tests/include_svg.rs) compare producer code and keys with compilation in the running process, compare frozen layers with the source, check placement in both coordinate systems and exercise external reference refusal.
+- [End-to-end tests](tests/include_svg.rs) compare producer code and keys with ahead-of-time compilation in the running process, compare frozen layers with the source, check placement in both coordinate systems and exercise external reference refusal.
 - [AOT linking](../pixelflow-codegen/src/aot.rs) verifies the digest and running tier. The [graphics consumer](../pixelflow-graphics/src/svg.rs) couples each linked artifact to the corresponding channel and tile.
 
 ## Behind

@@ -55,25 +55,27 @@ impl From<Automatic> for Sampling {
 
 // A mask or a packed word cannot be reconstructed by interpolating f32 lanes.
 // A conditional inherits the types of its two results, not its predicate. A
-// body that makes a word of a value, or a real of a word, is a function of bit
-// patterns and not of the plane, whatever real it makes of them. `Bits` and
-// `Lookup` are the first; `IntToFloat` and `Float` are the second, and catch a
-// word made by `TruncToInt`, which a body may also use to index by.
+// body that holds a word is a function of bit patterns and not of the plane,
+// whatever real it makes of them. The words are found where they begin, which
+// is one of three places: every other op that yields a word takes one. How a
+// word leaves is no guide, because `Bits::into_kernel` hands it on as a real
+// with no conversion to see.
 fn continuous(a: &ExprArena, r: ExprId) -> bool {
-    let crosses_a_word = |n: Node<'_, ExprData>| {
+    let begins_a_word = |n: Node<'_, ExprData>| {
         matches!(
             n.get(),
-            ExprData::Op(OpKind::Bits | OpKind::Lookup | OpKind::IntToFloat | OpKind::Float)
+            ExprData::Op(OpKind::Bits | OpKind::TruncToInt)
+                | ExprData::Const(pixelflow_ir::Lit::Int(_))
         )
     };
-    if a.dag().iter().any(crosses_a_word) {
+    if a.dag().iter().any(begins_a_word) {
         return false;
     }
     let mut values = a.dag().side_table(false);
     for n in a.dag().iter() {
         let value = match (n.get(), &*n.kids()) {
             (ExprData::Op(OpKind::If), &[_, l, r]) => values[l] && values[r],
-            (ExprData::Const(pixelflow_ir::Lit::Mask(_) | pixelflow_ir::Lit::Int(_)), _) => false,
+            (ExprData::Const(pixelflow_ir::Lit::Mask(_)), _) => false,
             (ExprData::Reduce(header), _) => !header.fold().combine_op().is_bitwise_domain(),
             _ => !n.kind().is_bitwise_domain(),
         };
@@ -1367,6 +1369,59 @@ mod tests {
         let looked = expensive(looked.into_kernel()).at(&x, &y);
         let looked = words.capture(looked, &[0x0302_0100; 16]);
         assert_eq!(planes(looked), 0, "a body reading a byte table");
+
+        // Nor does a word any other op makes, of a table's word or of a
+        // truncated real, nor one chosen from constants.
+        let truncated = Kernel::x().trunc_to_int();
+        let word = words.at(&Kernel::x(), &Kernel::y());
+        let cost = word.clone().cost();
+        let one = crate::Cost::constant(1);
+        let signed = word.clone().int();
+        let three = crate::Int::constant(3);
+        let seven = crate::Bits::constant(7);
+        let left = Kernel::x().lt(&Kernel::constant(9.0));
+        let chosen = crate::Bits::select(&left, &seven, &crate::Bits::constant(1));
+        let matrix = crate::BitMatrix::constant([1, 3, 7, 15, 31, 63, 127, 255]);
+        for (name, word) in [
+            ("a saturating sum", cost.add(&one).bits()),
+            ("the lesser cost", cost.min(&one).bits()),
+            (
+                "a fold of costs",
+                crate::Cost::sum_over(0..40, |_| cost.clone()).bits(),
+            ),
+            (
+                "a fold to the least cost",
+                crate::Cost::min_over(0..40, |_| cost.clone()).bits(),
+            ),
+            ("an exclusive or of columns", matrix.xor_of_ands(&word)),
+            ("an or of columns", matrix.or_of_ands(&word)),
+            ("an exclusive or", word.xor(&seven)),
+            ("a wrapping sum", signed.add(&three).bits()),
+            ("a wrapping difference", signed.sub(&three).bits()),
+            ("a wrapping product", signed.mul(&three).bits()),
+            ("the lesser integer", signed.min(&three).bits()),
+            ("the greater integer", signed.max(&three).bits()),
+            ("an arithmetic shift", signed.sar(1).bits()),
+            ("a left shift", word.shl(1)),
+            ("a right shift", word.shr(1)),
+            ("a bit count", word.popcount().bits()),
+            (
+                "a fold of integers",
+                crate::Int::sum_over(0..40, |_| signed.clone()).bits(),
+            ),
+            (
+                "a fold to the parity",
+                crate::Bits::xor_over(0..40, |_| word.clone()),
+            ),
+            ("an unconverted truncation", truncated.clone()),
+            ("a masked truncation", truncated.and(&seven)),
+            ("a table's word", word.clone()),
+            ("a choice of two constants", chosen),
+        ] {
+            let read = expensive(word.into_kernel()).at(&x, &y);
+            let read = words.capture(read, &[0x0302_0100; 16]);
+            assert_eq!(planes(read), 0, "a real of {name}");
+        }
 
         // No table and no `Bits`: the word is truncated from the coordinate
         // and leaves as a real, by value or by its bits.

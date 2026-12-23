@@ -164,7 +164,9 @@ Decided in: `archive/plans/2026-09-06-lattice-is-the-index.md`,
 
 `⊕` is a monoid (`+`, `×`, `min`, `max` on reals, `∧`, `∨` on masks, and `+`
 mod 2³², exclusive or and or on words, all from `0`; the or of words is `∨`
-itself, `ANY`'s bitwise or of lanes, whose identity is the same zero bits); each bound is a literal,
+itself, `ANY`'s bitwise or of lanes, whose identity is the same zero bits,
+and on words read as unsigned costs, `+` stopping at `2³² − 1`, from `0`, and
+`min`, from `2³² − 1`); each bound is a literal,
 which the node holds, or a term, a child after the body, fixed before the
 lattice is traversed and reading no coordinate and no lattice binder; the
 equation holds where every bound is a count, an integer in `0..=2²⁴`, and a
@@ -370,6 +372,13 @@ evaluating a kernel runs arithmetic or reads a table.
   backend realizes it as a byte shuffle against a row it loads once where the
   row is the same in every lane, and as word arithmetic everywhere else.
   Resampling it is a type error, and the planner never offers it.
+- **A bit matrix is two words, and a word is any word.** `(m₀, m₁)` is the 8×8
+  matrix whose column `c`, the image of the byte `1 << c`, is byte `c` of the
+  two, `m₀` first and least significant byte first; bit `r` of a column is row
+  `r`. Applied to each byte of a word it has two products, named apart: the
+  exclusive or of the columns a byte picks (GF(2)) and their or (the Boolean
+  semiring). In either, `A·B` is `A` applied to `B`'s two words, so a product
+  of matrices is no op, and `(A·B)·x = A·(B·x)`.
 
 Decided in: `language/2026-10-15-kernels-evaluate-kernels.md` §2.
 
@@ -547,7 +556,10 @@ assemble : assembly program → binary          stateless; encode is total and m
 - **The ISA tier is a property of the process.** Decided once, at startup,
   by CPUID: AVX2+FMA is the floor and AVX-512 is taken where the host has it
   on x86-64; NEON on aarch64; a host below the floor is refused naming the
-  missing feature. The one width in the workspace is the tier's, and nothing
+  missing feature. A CPU feature no tier implies (GFNI) is an extension; a
+  tier and its extensions are the target, code is a function of it, and code
+  linked at build time is for a tier with none.
+  The one width in the workspace is the tier's, and nothing
   outside the emitters names a lane. "Take what the hardware gives, and
   never hand-roll something worse": edge IEEE conformance is not on offer,
   and portable code does not depend on a platform-divergent row.

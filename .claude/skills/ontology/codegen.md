@@ -693,7 +693,9 @@
   SSE2: "It was the default only because the build flag was unset". Not a
   ladder of fallbacks: a host below the floor is refused, naming the missing
   feature. Not downgradable: `PIXELFLOW_ISA` only narrows to a tier the host
-  can run, "a diagnostic, never a fallback".
+  can run, "a diagnostic, never a fallback". Not the whole of what emission
+  reads: a tier and its CPU extensions (GFNI) are the `Target`, and a bare
+  tier name in `PIXELFLOW_ISA` means no extension.
 - **Follows:** an AVX-512 host and an AVX2 host emit different code by
   design. "Target" is finer than architecture (`Recip` is about 12 bits on
   one tier and about 14 on another). `xtask isa-matrix` runs both x86 tiers

@@ -11,7 +11,7 @@
 //! |---|---|---|---|
 //! | [`expand_refs`] | front | `Ref` | the referent, spliced in |
 //! | [`lower_dwrt`] | front | `Dwrt` | arithmetic, and *re-introduces* transcendentals |
-//! | `words` (crate-private, `passes/words.rs`) | back | `Lookup`, `Popcount` | the target's kept form (`RawLookup`), or word arithmetic + `Gather` |
+//! | `words` (crate-private, `passes/words.rs`) | back | `Lookup`, `Popcount`, `UAddSat`, `BitMatXor`, `BitMatOr` | the target's kept form (`RawLookup`), or word arithmetic + `Gather` |
 //! | [`expand_gather`] | back | `Gather` | index arithmetic + `RawGather` |
 //! | [`expand_transcendentals`] | back | `Sin`..`Pow` | arithmetic + bit-manip atoms |
 //! | `guard` (crate-private, `passes/guard.rs`) | back | a `Reduce` with a value bound | `If(dom, If(Lt(lo, hi), Reduce, identity), NaN)`: NaN unless every value bound is a count, an integer in `0..=2²⁴`, and the identity over an empty range (L5, L2) |
@@ -76,6 +76,7 @@ mod lift;
 mod words;
 #[cfg(feature = "std")]
 pub use lift::{Lifted, lift_applies};
+pub use words::saturating_add_in_words;
 
 /// The legalization that comes before a backend's traversal: names and
 /// derivatives. `expand_refs`, then `lower_dwrt`.
@@ -108,8 +109,8 @@ pub fn legalize_front(
 /// chain.
 ///
 /// `keep` is the target's say over the ops it may have an instruction for,
-/// `Lookup` and `Popcount`, asked once for each such node of `arena`: a node it
-/// keeps is left for the target (a `Lookup` as `RawLookup` over its row's
+/// `Lookup`, `Popcount`, `UAddSat`, `BitMatXor` and `BitMatOr`, asked once for
+/// each such node of `arena`: a node it keeps is left for the target (a `Lookup` as `RawLookup` over its row's
 /// first word), and every other is written in word arithmetic, its one
 /// expansion. Both compute the same word. A target with no such instruction
 /// passes `&|_| false`.
@@ -1180,7 +1181,9 @@ fn diff_node(arena: &mut ExprArena, id: ExprId, rules: &Rules) -> Result<ExprId,
             | OpKind::IMul
             | OpKind::IMin
             | OpKind::IMax
-            | OpKind::Sar => Err("lower_dwrt: cannot differentiate integer/bit-manipulation ops"),
+            | OpKind::Sar
+            | OpKind::UAddSat
+            | OpKind::UMin => Err("lower_dwrt: cannot differentiate integer/bit-manipulation ops"),
             _ => Err("lower_dwrt: no derivative rule for this binary op"),
         },
 
@@ -1202,6 +1205,9 @@ fn diff_node(arena: &mut ExprArena, id: ExprId, rules: &Rules) -> Result<ExprId,
                 Ok(arena.push_ternary(OpKind::If, a, db, dc))
             }
             OpKind::Gather => rules.tabulation(arena, &[b, c]),
+            OpKind::BitMatXor | OpKind::BitMatOr => {
+                Err("lower_dwrt: cannot differentiate integer/bit-manipulation ops")
+            }
             _ => Err("lower_dwrt: no derivative rule for this ternary op"),
         },
 
@@ -2360,11 +2366,25 @@ mod dwrt_tests {
             OpKind::IMin,
             OpKind::IMax,
             OpKind::Sar,
+            OpKind::UAddSat,
+            OpKind::UMin,
         ] {
             let mut a = ExprArena::new();
             let x = a.push_var(0);
             let y = a.push_var(1);
             let e = a.push_binary(op, x, y);
+            let v0 = a.push_const(0.0);
+            let root = a.push_binary(OpKind::Dwrt, e, v0);
+            match lower_dwrt_owned(&a, root) {
+                Err(msg) => assert_eq!(msg, INT_BIT, "for {op:?}"),
+                Ok(_) => panic!("expected {INT_BIT:?} for {op:?}"),
+            }
+        }
+
+        for op in [OpKind::BitMatXor, OpKind::BitMatOr] {
+            let mut a = ExprArena::new();
+            let x = a.push_var(0);
+            let e = a.push_ternary(op, x, x, x);
             let v0 = a.push_const(0.0);
             let root = a.push_binary(OpKind::Dwrt, e, v0);
             match lower_dwrt_owned(&a, root) {

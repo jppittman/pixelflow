@@ -11,7 +11,7 @@
 //! Scope: arithmetic, FMA, sqrt/recip/rsqrt, min/max, bitwise, comparisons,
 //! `If`, constant broadcast, the integer bit-manipulation atoms
 //! (`BitAnd`/`BitOr`/`BitXor`/`TruncToInt`/`IntToFloat`), the word arithmetic
-//! (`IAdd`/`ISub`/`IMul`/`IMin`/`IMax`), and shifts by an immediate — so the
+//! (`IAdd`/`ISub`/`IMul`/`IMin`/`IMax`/`UMin`), and shifts by an immediate — so the
 //! exp/log lowering reaches this backend intact.
 //! A comparison is `vcmpps` into a mask register. [`Avx512`] keeps it in `k`
 //! ([`Lane`]) and widens it (`vpmovm2d`) only where an instruction has no mask
@@ -28,7 +28,7 @@ use super::build::{Builder, Spiller};
 use super::regalloc::resource::FrameSlot;
 use super::x86_64;
 use super::x86_64::{
-    Direction, Evex, EvexPrefix, Lanewise, Mem, NoDisp, Pred, RegField, Sign, Vex, X86, emit,
+    Alu, Direction, Evex, EvexPrefix, Lanewise, Mem, NoDisp, Pred, RegField, Sign, Vex, X86, emit,
 };
 use super::{
     Bound, ClassId, Edges, EncodedInst, Flags, Integer, LaneOp, Opmask, Pointer, Rebind, Selected,
@@ -520,6 +520,27 @@ impl X86 for Avx512 {
                 Lane::Vector(x86_64::shuffle(b, table, x))
             }
             LaneOp::Popcount(_) => crate::selection::not_native("a bit count"),
+            LaneOp::SaturatingAdd(..) => crate::selection::not_native("a saturating add"),
+            LaneOp::MatrixRows { pair, m0, m1 } => {
+                let columns = [m0.vector(b), m1.vector(b)];
+                Lane::Vector(x86_64::matrix_rows(b, pair, columns)?)
+            }
+            LaneOp::MatrixProduct { rows, x } => {
+                let (rows, x) = (rows.vector(b), x.vector(b));
+                Lane::Vector(x86_64::alu(b, Alu::Affine, x, rows))
+            }
+            LaneOp::LanewiseMatrixProduct { low, high, x } => {
+                let (rows, x) = ([low.vector(b), high.vector(b)], x.vector(b));
+                Lane::Vector(x86_64::lanewise_matrix_product(b, rows, x))
+            }
+            LaneOp::UnionColumns(word) => {
+                let word = word.vector(b);
+                Lane::Vector(x86_64::union_table(b, word)?)
+            }
+            LaneOp::UnionProduct { low, high, x } => {
+                let (tables, x) = ([low.vector(b), high.vector(b)], x.vector(b));
+                Lane::Vector(x86_64::union_product(b, tables, x)?)
+            }
         })
     }
 

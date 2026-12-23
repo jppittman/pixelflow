@@ -5,7 +5,7 @@ use actor_scheduler::ActorScheduler;
 pub(crate) fn configure(_config: &mut EngineConfig) {}
 
 pub(crate) fn troupe() -> Troupe {
-    log::info!("JIT ISA tier: {}", pixelflow_codegen::isa::detect().name());
+    log::info!("JIT target: {}", pixelflow_codegen::isa::target_name());
     Troupe::new_with_waker(Some(super::waker()))
 }
 

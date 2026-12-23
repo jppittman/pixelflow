@@ -132,8 +132,8 @@ cheap.
 | Step | Operations |
 |---|---|
 | 1 | integer constants; XOR, wrapping subtract and multiply, signed min and max, arithmetic shift; popcount; lookup of each byte's low nibble in a 16-entry table; XOR, OR and integer-sum folds |
-| 2 | product by an 8×8 bit matrix, in the XOR and OR forms |
-| 3 | dot product of four `u8` by four `i8` into `i32`; saturating unsigned add; rounding 16-bit multiply; packed `round(a·b/255)` |
+| 2 | product by an 8×8 bit matrix, in the XOR and OR forms, the matrix held as its columns (`BitMatrix`) |
+| 3 | dot product of four `u8` by four `i8` into `i32`; saturating unsigned add and unsigned min, with their folds, under a type of their own (`Cost`); rounding 16-bit multiply; packed `round(a·b/255)` |
 | 4 | GF(2⁸) multiply and inverse, and Cauchy entries `inverse(xᵢ ⊕ yⱼ)` generated during evaluation |
 
 The nibble lookup is required, not optional. It is the split-table method of Plank,
@@ -207,8 +207,9 @@ here is decided. What is known:
 
 - Automatic dispatch: when the optimizer replaces `f32` arithmetic with one of these
   algebras. It follows the primitives and uses the matrix cost model.
-- Optional CPU features such as GFNI and VNNI, and what they do to the rule that linked
-  code equals the JIT's bytes.
+- VNNI. (GFNI is decided:
+  [extensions](../codegen/2026-09-22-the-isa-is-decided-at-startup.md), §4.1. Linked code
+  equals the JIT's bytes for the same target, and is emitted for a tier's guarantee.)
 - A 256-entry lookup, with its table as an operand, beside the 16-entry one. With VBMI it
   costs about as much as two nibble lookups and holds any function of a byte.
 - ARM timings. JP will measure those.

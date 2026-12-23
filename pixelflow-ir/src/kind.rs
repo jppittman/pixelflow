@@ -281,12 +281,37 @@ op_table! {
     /// is below sixteen; its one builder, `passes::legalize_back`, masks `x`
     /// with `0x0f0f0f0f` first, so no other word reaches it.
     RawLookup = 62,
+
+    // --- Costs: unsigned words that saturate ---
+    // `min` and `+` on `0..=2^32 - 1`, a commutative semiring. Neither wraps
+    // and neither reads a sign, so a sum too large to hold compares as the
+    // greatest cost and never as a small one.
+    /// `min(a + b, 2^32 - 1)` over the integers, both words unsigned.
+    UAddSat = 63,
+    /// The lesser of two words read as `u32`.
+    UMin = 64,
+
+    // --- Bit matrices ---
+    // `(m0, m1, x)`: an 8×8 matrix of bits applied to each byte of a word, a
+    // byte being a vector of eight bits. Byte `c` of the eight bytes of
+    // `(m0, m1)`, `m0` first and each word least significant byte first, is
+    // column `c`; bit `r` of that byte, of weight `2^r`, is the entry in row
+    // `r`. So column `c` is what the matrix makes of the byte `1 << c`. The
+    // matrix is two operands like any other: it may be constant, bound per
+    // call, or differ from lane to lane.
+    /// Byte `k` is the exclusive or of the columns `c` whose bit is set in
+    /// byte `k` of `x`: the product over GF(2). Two terms that agree cancel.
+    BitMatXor = 65,
+    /// Byte `k` is the or of the columns `c` whose bit is set in byte `k` of
+    /// `x`: the product over the Boolean semiring. Nothing cancels, so it is
+    /// the one that follows paths in a graph.
+    BitMatOr = 66,
 }
 
 impl OpKind {
     /// Monoid identity for an op usable as a reduction combiner
     /// (`Add`→0, `Mul`→1, `Min`→+∞, `Max`→−∞, `BitOr`→false, `BitAnd`→true,
-    /// and on words `IAdd` and `BitXor`→0).
+    /// and on words `IAdd`, `BitXor` and `UAddSat`→0, `UMin`→`2^32 - 1`).
     /// `None` if `self` is not a valid combiner.
     #[must_use]
     pub(crate) const fn monoid_identity(self) -> Option<Lit> {
@@ -302,7 +327,8 @@ impl OpKind {
             Self::BitAnd => Some(Lit::Mask(true)),
             // The word monoids. Two's complement addition is associative
             // because it wraps, where `Add` on reals is only nearly so.
-            Self::IAdd | Self::BitXor => Some(Lit::Int(0)),
+            Self::IAdd | Self::BitXor | Self::UAddSat => Some(Lit::Int(0)),
+            Self::UMin => Some(Lit::Int(-1)),
             _ => None,
         }
     }
@@ -506,10 +532,18 @@ impl OpKind {
             | Self::IMin
             | Self::IMax
             | Self::Sar
+            | Self::UAddSat
+            | Self::UMin
             | Self::Dwrt
             | Self::RawGather => 2,
 
-            Self::MulAdd | Self::If | Self::Gather | Self::Lookup | Self::RawLookup => 3,
+            Self::MulAdd
+            | Self::If
+            | Self::Gather
+            | Self::Lookup
+            | Self::RawLookup
+            | Self::BitMatXor
+            | Self::BitMatOr => 3,
 
             // The body. The algebra, the binder and a known bound are the
             // node's own metadata ([`FoldHeader`](crate::FoldHeader)) rather
@@ -594,6 +628,10 @@ impl OpKind {
             Self::Popcount => "popcount",
             Self::Lookup => "lookup",
             Self::RawLookup => "raw_lookup",
+            Self::UAddSat => "uaddsat",
+            Self::UMin => "umin",
+            Self::BitMatXor => "bitmat_xor",
+            Self::BitMatOr => "bitmat_or",
         }
     }
 
@@ -665,6 +703,10 @@ impl OpKind {
             "popcount" => Some(Self::Popcount),
             "lookup" => Some(Self::Lookup),
             "raw_lookup" => Some(Self::RawLookup),
+            "uaddsat" => Some(Self::UAddSat),
+            "umin" => Some(Self::UMin),
+            "bitmat_xor" => Some(Self::BitMatXor),
+            "bitmat_or" => Some(Self::BitMatOr),
             _ => None,
         }
     }
@@ -782,12 +824,18 @@ impl OpKind {
             | Self::ISub
             | Self::IMin
             | Self::IMax
-            | Self::Sar => 1,
+            | Self::Sar
+            | Self::UMin => 1,
+            // One instruction where a target has it, three word ops elsewhere.
+            Self::UAddSat => 3,
             Self::IMul => 10,
             // A byte shuffle against a hoisted table row, and the bit count:
             // one or a few instructions where a target has them, a dozen word
             // ops where it does not.
             Self::Popcount | Self::Lookup | Self::RawLookup => 12,
+            // Eight independent rounds of four word ops, once the columns are
+            // taken from the matrix.
+            Self::BitMatXor | Self::BitMatOr => 40,
             // A reinterpretation is the same register: no instruction.
             Self::Bits | Self::Float => 0,
             // Dwrt must be rewritten away before extraction; price it so the
@@ -869,7 +917,7 @@ impl OpKind {
     /// - Uniform/Param (unbound scalar slots — a uniform's value arrives per
     ///   call and a `Param` has none, so a generator cannot synthesize one
     ///   that evaluates)
-    /// - `BitXor`..`RawLookup` (word arithmetic and tables — type-invalid on a
+    /// - `BitXor`..`BitMatOr` (word arithmetic, tables and bit matrices — type-invalid on a
     ///   float, and a lookup reads a bound table)
     #[must_use]
     pub const fn is_seed_op(self) -> bool {
@@ -901,6 +949,10 @@ impl OpKind {
                 | Self::Popcount
                 | Self::Lookup
                 | Self::RawLookup
+                | Self::UAddSat
+                | Self::UMin
+                | Self::BitMatXor
+                | Self::BitMatOr
         )
     }
 
@@ -991,6 +1043,10 @@ impl OpKind {
                 | Self::Popcount
                 | Self::Lookup
                 | Self::RawLookup
+                | Self::UAddSat
+                | Self::UMin
+                | Self::BitMatXor
+                | Self::BitMatOr
         )
     }
 
@@ -1090,6 +1146,8 @@ impl OpKind {
             Self::IMul => a.wrapping_mul(b),
             Self::IMin => a.min(b),
             Self::IMax => a.max(b),
+            Self::UAddSat => (a as u32).saturating_add(b as u32) as i32,
+            Self::UMin => (a as u32).min(b as u32) as i32,
             _ => return None,
         })
     }
@@ -1109,7 +1167,8 @@ impl OpKind {
     /// Evaluate a ternary operation on constant arguments.
     ///
     /// `If` takes a mask and selects whichever arm it names, of any type;
-    /// `MulAdd` takes three reals. Anything else is `None`.
+    /// `MulAdd` takes three reals, a bit matrix product three integers.
+    /// Anything else is `None`.
     #[must_use]
     pub fn eval_ternary(self, x: Lit, y: Lit, z: Lit) -> Option<Lit> {
         match self {
@@ -1133,9 +1192,31 @@ impl OpKind {
                 let Lit::Mask(m) = x else { return None };
                 Some(if m { y } else { z })
             }
+            Self::BitMatXor => bit_matrix_product([x, y, z], |a, b| a ^ b),
+            Self::BitMatOr => bit_matrix_product([x, y, z], |a, b| a | b),
             _ => None,
         }
     }
+}
+
+/// `x`'s four bytes through the 8×8 bit matrix `(m0, m1)`, the columns a byte
+/// picks joined by `join`: what [`OpKind::BitMatXor`] and
+/// [`OpKind::BitMatOr`] mean, read off their definition. `None` unless all
+/// three are integers.
+fn bit_matrix_product([m0, m1, x]: [Lit; 3], join: fn(u8, u8) -> u8) -> Option<Lit> {
+    let (Lit::Int(m0), Lit::Int(m1), Lit::Int(x)) = (m0, m1, x) else {
+        return None;
+    };
+    let columns = [m0, m1].map(i32::to_le_bytes);
+    let product = x.to_le_bytes().map(|byte| {
+        columns
+            .as_flattened()
+            .iter()
+            .enumerate()
+            .filter(|&(c, _)| byte >> c & 1 == 1)
+            .fold(0, |sum, (_, &column)| join(sum, column))
+    });
+    Some(Lit::Int(i32::from_le_bytes(product)))
 }
 
 // `op_table!` makes the enum, the roster, the count and both directions agree
@@ -1343,23 +1424,23 @@ impl<T> IndexMut<OpKind> for OpMap<T> {
 // OpSet
 // ============================================================================
 
-// One bit per op in a `u64`. Like `OpCode`'s width, this is checked where it
-// would otherwise wrap silently: the 65th op fails the build, not a shift.
+// One bit per op in a `u128`. Like `OpCode`'s width, this is checked where it
+// would otherwise wrap silently: the 129th op fails the build, not a shift.
 const _: () = assert!(
-    OpKind::COUNT <= u64::BITS as usize,
+    OpKind::COUNT <= u128::BITS as usize,
     "op set outgrew OpSet's width: widen its backing integer"
 );
 
-/// A set of [`OpKind`]s: [`OpMap<bool>`] in one word.
+/// A set of [`OpKind`]s: [`OpMap<bool>`] in one `u128`.
 ///
 /// A set is a different object from a table of booleans, and a hot path asks
 /// different questions of it: "does any member of this class have one of
-/// these kinds" is an AND against a word, not a walk over a table. With
+/// these kinds" is an AND of two integers, not a walk over a table. With
 /// [`OpMap`], it is the only way the numbering is turned into a subscript —
 /// here, a bit position — so callers never see which bit an op is, and its
-/// `Debug` lists the ops rather than the word.
+/// `Debug` lists the ops rather than the bits.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub struct OpSet(u64);
+pub struct OpSet(u128);
 
 impl core::fmt::Debug for OpSet {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -1661,6 +1742,8 @@ mod method_names {
             "imin",
             "imax",
             "sar",
+            "uaddsat",
+            "umin",
         ] {
             assert!(
                 !names.contains(&op),
@@ -1824,6 +1907,10 @@ mod algebraic_properties {
         OpKind::Popcount,
         OpKind::Lookup,
         OpKind::RawLookup,
+        OpKind::UAddSat,
+        OpKind::UMin,
+        OpKind::BitMatXor,
+        OpKind::BitMatOr,
     ];
 
     #[test]
@@ -1862,6 +1949,10 @@ mod algebraic_properties {
         OpKind::Popcount,
         OpKind::Lookup,
         OpKind::RawLookup,
+        OpKind::UAddSat,
+        OpKind::UMin,
+        OpKind::BitMatXor,
+        OpKind::BitMatOr,
     ];
 
     #[test]
@@ -1957,6 +2048,8 @@ mod algebraic_properties {
                 | OpKind::IMin
                 | OpKind::IMax
                 | OpKind::Sar
+                | OpKind::UAddSat
+                | OpKind::UMin
                 | OpKind::Dwrt
                 | OpKind::RawGather => 2,
 
@@ -1964,7 +2057,9 @@ mod algebraic_properties {
                 | OpKind::If
                 | OpKind::Gather
                 | OpKind::Lookup
-                | OpKind::RawLookup => 3,
+                | OpKind::RawLookup
+                | OpKind::BitMatXor
+                | OpKind::BitMatOr => 3,
 
                 OpKind::Reduce => 1,
             };
@@ -2221,7 +2316,7 @@ mod eval_binary_arms {
     /// The word arithmetic on the patterns where a signed, an unsigned and a
     /// widened reading of it differ. Each expectation is a literal.
     #[test]
-    fn word_arithmetic_wraps_and_compares_signed() {
+    fn word_arithmetic_wraps_or_saturates_and_orders_as_its_name_says() {
         const MIN: i32 = i32::MIN;
         const MAX: i32 = i32::MAX;
         for (op, a, b, want) in [
@@ -2236,6 +2331,14 @@ mod eval_binary_arms {
             (OpKind::IMin, MIN, MAX, MIN),
             (OpKind::IMax, -1, 0, 0),
             (OpKind::IMax, MIN, MAX, MAX),
+            // `-1` is `2^32 - 1`: the greatest word, not the least.
+            (OpKind::UMin, -1, 0, 0),
+            (OpKind::UMin, MIN, MAX, MAX),
+            (OpKind::UAddSat, MAX, 1, MIN),
+            (OpKind::UAddSat, MAX, MAX, -2),
+            (OpKind::UAddSat, MIN, MIN, -1),
+            (OpKind::UAddSat, -1, 1, -1),
+            (OpKind::UAddSat, -2, 1, -1),
         ] {
             let got = op.eval_binary(Lit::Int(a), Lit::Int(b));
             assert_eq!(got, Some(Lit::Int(want)), "{op:?}({a}, {b})");
@@ -2243,6 +2346,53 @@ mod eval_binary_arms {
             assert_eq!(op.eval_binary(Lit::Int(a), real(2.0)), None, "{op:?}");
             let mask = Lit::Mask(true);
             assert_eq!(op.eval_binary(mask, mask), None, "{op:?}");
+        }
+    }
+
+    /// `(UMin, UAddSat)` is a commutative semiring on the 32-bit words, by the
+    /// folder's evaluation. The laws relate two ops and their identities, so
+    /// they are checked here and not with either monoid alone.
+    #[test]
+    fn costs_are_a_commutative_semiring() {
+        const FREE: Lit = Lit::Int(0);
+        const DEAREST: Lit = Lit::Int(-1);
+        // Both sides of zero, of the sign bit and of the ceiling, and pairs
+        // whose sums land on each.
+        let words = [
+            0,
+            1,
+            2,
+            0x3FFF_FFFF,
+            0x7FFF_FFFE,
+            0x7FFF_FFFF,
+            0x8000_0000,
+            0x8000_0001,
+            0xBFFF_FFFF,
+            0xFFFF_FFFD,
+            0xFFFF_FFFE,
+            u32::MAX,
+        ]
+        .map(|word| Lit::Int(word as i32));
+        let of = |op: OpKind, a, b| op.eval_binary(a, b).expect("total on words");
+        let add = |a, b| of(OpKind::UAddSat, a, b);
+        let min = |a, b| of(OpKind::UMin, a, b);
+        for &a in &words {
+            assert_eq!(add(a, FREE), a);
+            assert_eq!(min(a, DEAREST), a);
+            assert_eq!(add(a, DEAREST), DEAREST, "the dearest absorbs {a:?}");
+            for &b in &words {
+                assert_eq!(add(a, b), add(b, a), "{a:?} {b:?}");
+                assert_eq!(min(a, b), min(b, a), "{a:?} {b:?}");
+                for &c in &words {
+                    assert_eq!(add(add(a, b), c), add(a, add(b, c)), "{a:?} {b:?} {c:?}");
+                    assert_eq!(min(min(a, b), c), min(a, min(b, c)), "{a:?} {b:?} {c:?}");
+                    assert_eq!(
+                        add(a, min(b, c)),
+                        min(add(a, b), add(a, c)),
+                        "{a:?} {b:?} {c:?}"
+                    );
+                }
+            }
         }
     }
 
@@ -2316,6 +2466,27 @@ mod eval_ternary_arms {
             OpKind::MulAdd.eval_ternary(Lit::Mask(true), real(3.0), real(4.0)),
             None
         );
+    }
+
+    /// A bit matrix product by hand: which byte is which column, which bit is
+    /// which row, and that each byte of the operand is its own vector.
+    #[test]
+    fn a_bit_matrix_product_joins_the_columns_a_byte_picks() {
+        // Columns 0..8 are the bytes 0x10, 0x32, .., 0xfe.
+        let (m0, m1) = (Lit::Int(0x7654_3210), Lit::Int(0xfedc_ba98_u32 as i32));
+        // Bytes: none, bit 0, bit 7, bits 1 and 4.
+        let x = Lit::Int(0x1280_0100);
+        let xor = i32::from_le_bytes([0, 0x10, 0xfe, 0x32 ^ 0x98]);
+        let or = i32::from_le_bytes([0, 0x10, 0xfe, 0x32 | 0x98]);
+        assert_eq!(
+            OpKind::BitMatXor.eval_ternary(m0, m1, x),
+            Some(Lit::Int(xor))
+        );
+        assert_eq!(OpKind::BitMatOr.eval_ternary(m0, m1, x), Some(Lit::Int(or)));
+        for op in [OpKind::BitMatXor, OpKind::BitMatOr] {
+            assert_eq!(op.eval_ternary(real(1.0), m1, x), None, "{op:?}");
+            assert_eq!(op.eval_ternary(m0, m1, real(1.0)), None, "{op:?}");
+        }
     }
 
     /// `If` names an arm, whole: what the backends' bitwise blend computes

@@ -244,8 +244,9 @@ impl SourceVersion {
 /// source, different machine or build, different timings, so these belong in
 /// every config hash beside the source revision.
 ///
-/// The ISA tier is the one the JIT selected at startup from the CPU (or
-/// `PIXELFLOW_ISA`) — the fact that actually selects the emitter — and the
+/// `isa` is the target the JIT selected at startup from the CPU (or
+/// `PIXELFLOW_ISA`) — the tier, which selects the emitter, and the optional
+/// CPU extensions, which select instructions within it — and the
 /// profile decides whether the timings are meaningful at all. The tier
 /// implies the `MulAdd` rounding: every selectable tier has a hardware FMA
 /// (AVX2 requires FMA3, AVX-512 has it, NEON has `FMLA`), so the separate
@@ -262,7 +263,7 @@ pub fn environment_fingerprint() -> String {
         std::env::consts::ARCH,
         std::env::consts::OS,
         usize::BITS,
-        pixelflow_codegen::isa::detect().name(),
+        pixelflow_codegen::isa::target_name(),
         if cfg!(debug_assertions) {
             "debug"
         } else {
@@ -582,18 +583,18 @@ mod tests {
     }
 
     #[test]
-    fn environment_fingerprint_records_the_tier_the_jit_selected() {
-        // The defect this guards, in its current form: the tier is what
+    fn environment_fingerprint_records_the_target_the_jit_selected() {
+        // The defect this guards, in its current form: the target is what
         // selects the emitter, and it is decided at runtime — a fingerprint
         // read off `cfg!(target_feature)` would say `baseline` on every
         // machine while the JIT ran AVX-512 on some and AVX2 on others, two
         // materially different kernels under one fingerprint (the shape of
         // the P2 finding on the fix commit for PR #1019).
         let fp = environment_fingerprint();
-        let isa = pixelflow_codegen::isa::detect().name();
+        let isa = pixelflow_codegen::isa::target_name();
         assert!(
             fp.contains(&format!(";isa={isa};")),
-            "the fingerprint must name the tier the JIT selected ({isa}): {fp}"
+            "the fingerprint must name the target the JIT selected ({isa}): {fp}"
         );
     }
 

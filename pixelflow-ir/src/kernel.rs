@@ -1933,6 +1933,12 @@ impl Bits {
         })
     }
 
+    /// The same bits, read as an unsigned cost that saturates.
+    #[must_use]
+    pub fn cost(self) -> Cost {
+        Cost { inner: self.inner }
+    }
+
     /// `⊕_{i ∈ range} body(i)`: the exclusive or of a word per index, `0`
     /// over an empty range. The sum in GF(2): a row of a
     /// bit matrix applied to a packed vector is the exclusive or of the
@@ -1999,14 +2005,113 @@ fn shifted(value: &Kernel, op: OpKind, bits: u32) -> Kernel {
     Kernel::apply(op, alloc::vec![value.clone(), count])
 }
 
+/// An 8×8 matrix of bits in every lane, applied to each byte of a word.
+///
+/// A byte is a vector of eight bits, its bit `c` (of weight `2^c`) being
+/// component `c`. The matrix is its eight **columns**, and column `c` is the
+/// byte the matrix makes of `1 << c`: bit `r` of column `c` is the entry in row
+/// `r`, column `c`. For a graph of eight vertices, column `c` is the set of
+/// vertices `c` leads to.
+///
+/// Two words hold it: columns 0 to 3 in the first and 4 to 7 in the second,
+/// the lowest numbered in the least significant byte. [`BitMatrix::pack`] is
+/// that layout, for a table filled by the host, so no caller writes it out.
+///
+/// The matrix is a value like any other. Its words may be constants, reads of
+/// a table captured or bound per call, or different in every lane, and a bound
+/// one is replaced without compiling again.
+///
+/// There are two products and each says which it is, because they answer
+/// different questions and both look plausible:
+///
+/// - [`xor_of_ands`](Self::xor_of_ands) is linear algebra over GF(2). Two paths
+///   from one bit to another cancel.
+/// - [`or_of_ands`](Self::or_of_ands) is the Boolean product: reachability,
+///   dependency, legality. A bit reached twice is reached.
+///
+/// The product of two matrices needs no operation of its own. Its columns are
+/// `A` applied to the columns of `B`, which are bytes, so it is `A`'s product
+/// with each of `B`'s two words, by either rule, and
+/// `(A·B)·x = A·(B·x)`:
+///
+/// ```
+/// use pixelflow_ir::{BitMatrix, Bits};
+/// let a = BitMatrix::constant([2, 4, 8, 16, 32, 64, 128, 0]);
+/// let b = BitMatrix::pack([1, 3, 7, 15, 31, 63, 127, 255]).map(Bits::constant);
+/// let ab = BitMatrix::from_words(b.map(|word| a.or_of_ands(&word)));
+/// ```
+///
+/// A matrix is not a word, so it cannot be passed as the operand:
+///
+/// ```compile_fail,E0308
+/// use pixelflow_ir::BitMatrix;
+/// let a = BitMatrix::constant([0; 8]);
+/// let wrong = a.xor_of_ands(&a);
+/// ```
+#[derive(Clone)]
+pub struct BitMatrix {
+    words: [Bits; 2],
+}
+
+impl BitMatrix {
+    /// The two words that hold the matrix with these columns, column 0 first:
+    /// what a table of matrices is filled with.
+    #[must_use]
+    pub const fn pack(columns: [u8; 8]) -> [u32; 2] {
+        let [a, b, c, d, e, f, g, h] = columns;
+        [
+            u32::from_le_bytes([a, b, c, d]),
+            u32::from_le_bytes([e, f, g, h]),
+        ]
+    }
+
+    /// The matrix with these columns, column 0 first, in every lane.
+    #[must_use]
+    pub fn constant(columns: [u8; 8]) -> Self {
+        Self::from_words(Self::pack(columns).map(Bits::constant))
+    }
+
+    /// The matrix `words` holds, in the order [`BitMatrix::pack`] gives them.
+    #[must_use]
+    pub const fn from_words(words: [Bits; 2]) -> Self {
+        Self { words }
+    }
+
+    /// Each byte of `x` through this matrix over GF(2): the exclusive or of
+    /// the columns its set bits pick.
+    ///
+    /// `A·(x ⊕ y) = A·x ⊕ A·y`, exactly.
+    #[must_use]
+    pub fn xor_of_ands(&self, x: &Bits) -> Bits {
+        self.product(x, OpKind::BitMatXor)
+    }
+
+    /// Each byte of `x` through this matrix over the Boolean semiring: the or
+    /// of the columns its set bits pick.
+    ///
+    /// `A·(x ∨ y) = A·x ∨ A·y`, exactly.
+    #[must_use]
+    pub fn or_of_ands(&self, x: &Bits) -> Bits {
+        self.product(x, OpKind::BitMatOr)
+    }
+
+    fn product(&self, x: &Bits, op: OpKind) -> Bits {
+        let [m0, m1] = &self.words;
+        let operands = [m0, m1, x].map(|word| word.inner.clone());
+        Bits {
+            inner: Kernel::apply(op, operands.into()),
+        }
+    }
+}
+
 /// A kernel whose lanes are two's complement 32-bit integers, with wrapping
 /// arithmetic: every operation is exact modulo 2³² and the same on every
 /// target, for every pattern of its operands.
 ///
 /// The arithmetic half of the word domain, as [`Bits`] is the bitwise half;
 /// they are one lane, and [`Int::bits`] and [`Bits::int`] cross between them
-/// at no cost. A count of set bits, a dot product of small integers and a
-/// score in a cost table are `Int`s. [`Int::to_real`] is the conversion to a
+/// at no cost. A count of set bits and a dot product of small
+/// integers are `Int`s; a cost, which must not wrap, is a [`Cost`]. [`Int::to_real`] is the conversion to a
 /// number.
 #[derive(Clone)]
 pub struct Int {
@@ -2097,6 +2202,107 @@ impl Int {
     pub fn sum_over(range: core::ops::Range<u32>, body: impl FnOnce(&Kernel) -> Self) -> Self {
         Self {
             inner: Kernel::over(Monoid::ISUM, range, |i| body(i).inner),
+        }
+    }
+}
+
+/// A kernel whose lanes are costs: whole numbers from `0` to `2³² − 1`, where
+/// the greatest means "too expensive" and nothing is dearer.
+///
+/// Costs add, and the cheaper of two is taken. A sum past the top stays at the
+/// top, so an overflowing cost never comes back as a cheap one. Both
+/// operations are exact on every pattern and the same on every target, both
+/// commute and associate, and addition distributes over the minimum:
+/// `a + min(b, c) = min(a + b, a + c)`. `0` is free and `u32::MAX` is the
+/// minimum's identity, which addition cannot lower. That is the min-plus
+/// semiring, whose matrix product is a shortest path or a cheapest schedule.
+/// Two sums that both reach the top tie.
+///
+/// [`Int`] is the other algebra on the same lane: it is signed and it wraps,
+/// so adding under it can turn the dearest cost into the cheapest, and its
+/// `min` calls every cost from `2³¹` up negative. The two are different types
+/// for that reason. [`Bits`] is the way between them, spelled out:
+/// `int.bits().cost()`.
+///
+/// ```
+/// use pixelflow_ir::Cost;
+/// let either = Cost::constant(1).min(&Cost::constant(2));
+/// ```
+///
+/// A cost and an integer do not mix:
+///
+/// ```compile_fail,E0308
+/// use pixelflow_ir::{Cost, Int};
+/// let either = Cost::constant(1).min(&Int::constant(2));
+/// ```
+///
+/// ```compile_fail,E0308
+/// use pixelflow_ir::{Cost, Int};
+/// let sum = Int::constant(1).add(&Cost::constant(2));
+/// ```
+#[derive(Clone)]
+pub struct Cost {
+    inner: Kernel,
+}
+
+impl Cost {
+    /// The cost `value`, in every lane. `u32::MAX` is the cost no other
+    /// exceeds.
+    #[must_use]
+    pub fn constant(value: u32) -> Self {
+        Bits::constant(value).cost()
+    }
+
+    /// `self + rhs`, and `u32::MAX` where that is more than `u32::MAX`.
+    #[must_use]
+    pub fn add(&self, rhs: &Self) -> Self {
+        Self {
+            inner: self.inner.combine(&rhs.inner, OpKind::UAddSat),
+        }
+    }
+
+    /// The cheaper of the two.
+    #[must_use]
+    pub fn min(&self, rhs: &Self) -> Self {
+        Self {
+            inner: self.inner.combine(&rhs.inner, OpKind::UMin),
+        }
+    }
+
+    /// The same bits, as a word.
+    #[must_use]
+    pub fn bits(self) -> Bits {
+        Bits { inner: self.inner }
+    }
+
+    /// `Σ_{i ∈ range} body(i)`, stopping at `u32::MAX`, and `0` over an empty
+    /// range. Saturating addition of unsigned
+    /// words associates, so the order the backend sums in cannot change the
+    /// answer.
+    ///
+    /// The index is a real, as every fold's is; `trunc_to_int` makes a word
+    /// of it.
+    ///
+    /// # Panics
+    ///
+    /// As [`Kernel::over`].
+    #[must_use]
+    pub fn sum_over(range: core::ops::Range<u32>, body: impl FnOnce(&Kernel) -> Self) -> Self {
+        Self {
+            inner: Kernel::over(Monoid::SATURATING_SUM, range, |i| body(i).inner),
+        }
+    }
+
+    /// The cheapest `body(i)` for `i ∈ range`, and `u32::MAX` over an empty
+    /// range.
+    ///
+    /// # Panics
+    ///
+    /// As [`Kernel::over`].
+    #[must_use]
+    pub fn min_over(range: core::ops::Range<u32>, body: impl FnOnce(&Kernel) -> Self) -> Self {
+        Self {
+            inner: Kernel::over(Monoid::UMIN, range, |i| body(i).inner),
         }
     }
 }

@@ -60,8 +60,7 @@ pub(crate) fn sample<D: Dialect>(
         blocks: vec![0],
         output: None,
     };
-    // No shader dialect has a table op: they reach it as word arithmetic.
-    let (body, lane) = schedule(LatticeShape::new([1, 1]), 1, OpSet::EMPTY)
+    let (body, lane) = schedule(LatticeShape::new([1, 1]), 1, Shader::<D>::NATIVE)
         .then(Select(target))
         .run(arena.term(root))?;
     let value = match want {
@@ -187,6 +186,9 @@ impl<D: Dialect> Selection for Shader<D> {
     type Pointer = Address;
     type Loop = Loop;
     type Arm = ();
+    /// No optional op reaches a shader: each arrives as word arithmetic. MSL
+    /// has `addsat`, WGSL has none of them, and the two share this selection.
+    const NATIVE: OpSet = OpSet::EMPTY;
     fn index(&mut self, v: u32) -> u32 {
         v
     }
@@ -265,6 +267,11 @@ impl<D: Dialect> Selection for Shader<D> {
                     BinaryOp::BitAnd => return Ok(self.word(word("&"))),
                     BinaryOp::BitOr => return Ok(self.word(word("|"))),
                     BinaryOp::BitXor => return Ok(self.word(word("^"))),
+                    // `min` on `u32` is the unsigned one, in both languages.
+                    BinaryOp::UMin => {
+                        let min = format!("min({},{})", a.bits::<D>(), b.bits::<D>());
+                        return Ok(self.word(min));
+                    }
                     BinaryOp::IMin => return Ok(self.word(signed("min"))),
                     BinaryOp::IMax => return Ok(self.word(signed("max"))),
                 }
@@ -344,6 +351,12 @@ impl<D: Dialect> Selection for Shader<D> {
             LaneOp::TableRow { .. } => crate::selection::not_native("a lookup's table row"),
             LaneOp::Shuffle { .. } => crate::selection::not_native("a lookup's shuffle"),
             LaneOp::Popcount(_) => crate::selection::not_native("a bit count"),
+            LaneOp::SaturatingAdd(..) => crate::selection::not_native("a saturating add"),
+            LaneOp::MatrixRows { .. }
+            | LaneOp::MatrixProduct { .. }
+            | LaneOp::LanewiseMatrixProduct { .. }
+            | LaneOp::UnionColumns(_)
+            | LaneOp::UnionProduct { .. } => crate::selection::not_native("a bit matrix product"),
         };
         Ok(self.real(expr))
     }

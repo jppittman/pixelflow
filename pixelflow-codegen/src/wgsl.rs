@@ -228,6 +228,7 @@ mod tests {
             (OpKind::IMin, "bitcast<u32>(min(bitcast<i32>(v"),
             (OpKind::IMax, "bitcast<u32>(max(bitcast<i32>(v"),
             (OpKind::Sar, "bitcast<u32>(bitcast<i32>(v"),
+            (OpKind::UMin, " = min(v"),
         ] {
             let mut a = ExprArena::new();
             let x = a.push_var(0);
@@ -241,6 +242,22 @@ mod tests {
             let wgsl = pixels(&a, root, &[]).unwrap();
             let body = wgsl.lines().filter(|line| line.contains(spelled));
             assert_eq!(body.count(), 1, "{op:?}: {wgsl}");
+        }
+    }
+
+    /// WGSL has no bit matrix product, so it arrives as eight products of
+    /// words joined by the op that names it.
+    #[test]
+    fn a_bit_matrix_product_is_word_arithmetic() {
+        for (op, join) in [(OpKind::BitMatXor, " ^ v"), (OpKind::BitMatOr, " | v")] {
+            let mut a = ExprArena::new();
+            let x = a.push_var(0);
+            let word = a.push_unary(OpKind::TruncToInt, x);
+            let root = a.push_ternary(op, word, word, word);
+            let wgsl = pixels(&a, root, &[]).unwrap();
+            let count = |spelled| wgsl.lines().filter(|line| line.contains(spelled)).count();
+            assert_eq!(count(" * v"), 8, "{op:?}: {wgsl}");
+            assert_eq!(count(join), 7, "{op:?}: {wgsl}");
         }
     }
 

@@ -161,6 +161,16 @@ pub fn latency_prior_cycles() -> OpMap<usize> {
         OpKind::Popcount => 12,
         OpKind::Lookup => 12,
         OpKind::RawLookup => 12,
+        // Estimates: one instruction each on NEON, and the saturating add is
+        // three word ops where a target lacks it.
+        OpKind::UMin => 1,
+        OpKind::UAddSat => 3,
+        // An estimate, of the expansion: which targets have a shorter form is
+        // theirs to know, and one prior serves them all. It is eight
+        // independent rounds of four word ops once the columns are taken from
+        // the matrix. The rounds overlap, so it is less than their sum.
+        OpKind::BitMatXor => 40,
+        OpKind::BitMatOr => 40,
         // A reinterpretation is the same register: `program/lower.rs` maps
         // the node to its operand and no backend emits anything for it. Zero
         // is its price, not the absence of one — a positive cost would steer
@@ -682,6 +692,7 @@ mod every_op_is_priceable {
             OpKind::IMin,
             OpKind::IMax,
             OpKind::Sar,
+            OpKind::UMin,
         ] {
             assert_eq!(cycles[op], 1, "{op:?} is a single instruction");
         }

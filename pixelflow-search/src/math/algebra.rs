@@ -1312,6 +1312,8 @@ mod platform_specific_fold_tests {
             (OpKind::IMul, MIN, -1, MIN),
             (OpKind::IMin, MIN, 0, MIN),
             (OpKind::IMax, -1, 0, 0),
+            (OpKind::UMin, -1, 0, 0),
+            (OpKind::UAddSat, MIN, MIN, -1),
         ] {
             assert_eq!(
                 folds_lit(op, &[Lit::Int(a), Lit::Int(b)]),
@@ -1320,6 +1322,15 @@ mod platform_specific_fold_tests {
             );
             assert_eq!(folds_lit(op, &[Lit::Real(1.0), Lit::Real(2.0)]), None);
             assert_eq!(folds_lit(op, &[Lit::Int(a), Lit::Real(2.0)]), None);
+        }
+        // Column 0 is 3 and column 1 is 6; every byte of 0x0302_0103 picks.
+        let [m0, m1, x] = [0x0603, 0, 0x0302_0103].map(Lit::Int);
+        for (op, want) in [
+            (OpKind::BitMatXor, 0x0506_0305),
+            (OpKind::BitMatOr, 0x0706_0307),
+        ] {
+            assert_eq!(folds_lit(op, &[m0, m1, x]), Some(Lit::Int(want)), "{op:?}");
+            assert_eq!(folds_lit(op, &[m0, m1, Lit::Real(1.0)]), None, "{op:?}");
         }
     }
 

@@ -21,7 +21,8 @@ use super::{
     Vector, frame_bytes, slot_disp,
 };
 use crate::error::CompileError;
-use crate::program::{BinaryOp, CompareOp, ShiftOp, UnaryOp};
+use crate::isa::Gfni;
+use crate::program::{BinaryOp, CompareOp, LanePair, ShiftOp, UnaryOp};
 use alloc::vec::Vec;
 use pixelflow_ir::kind::{OpKind, OpSet};
 
@@ -490,10 +491,13 @@ impl<B: X86> IsaBackend for B {
     type Constant = u32;
     type Anchors = ();
     type Lane = B::Held;
-    /// `vpshufb` against a row `vbroadcasti128` hoisted: a lookup. A bit
-    /// count is word arithmetic on both tiers (`vpopcntd` is an optional
-    /// feature, not a tier's).
-    const NATIVE: OpSet = OpSet::EMPTY.with(OpKind::Lookup);
+    /// `vpshufb` against a table held in a register: a lookup, whose row
+    /// `vbroadcasti128` loads, and the or-of-ANDs bit matrix product
+    /// ([`union_table`]). The XOR one is [`galois_ops`]'s. A bit count is word
+    /// arithmetic on both tiers (`vpopcntd` is an optional
+    /// feature, not a tier's), and so is a saturating add, which x86 has for
+    /// bytes and halfwords only.
+    const NATIVE: OpSet = OpSet::EMPTY.with(OpKind::Lookup).with(OpKind::BitMatOr);
 
     // SysV has no callee-saved vector registers and the collapse ABI passes
     // no vector, so every vector register is the allocator's. The arguments
@@ -885,6 +889,7 @@ pub(super) fn arithmetic<B: X86>(
         BinaryOp::IMin => Alu::IMin,
         BinaryOp::IMax => Alu::IMax,
         BinaryOp::BitXor => Alu::Xor,
+        BinaryOp::UMin => Alu::UMin,
     };
     emit(b, |dst| Inst::Alu { op, dst, a, b: c })
 }
@@ -961,12 +966,137 @@ pub(super) fn shuffle<B: X86>(
     table: Value<Vector>,
     x: Value<Vector>,
 ) -> Value<Vector> {
-    emit(b, |dst| Inst::Alu {
-        op: Alu::Shuffle,
-        dst,
-        a: table,
-        b: x,
-    })
+    alu(b, Alu::Shuffle, table, x)
+}
+
+/// `op a, c` into a fresh register.
+pub(super) fn alu<B: X86>(
+    b: &mut Builder<B>,
+    op: Alu,
+    a: Value<Vector>,
+    c: Value<Vector>,
+) -> Value<Vector> {
+    emit(b, |dst| Inst::Alu { op, dst, a, b: c })
+}
+
+/// What a target's Galois-field instructions add to its tier's native ops:
+/// the XOR-of-ANDs product, which is what `vgf2p8affineqb` computes. The
+/// or-of-ANDs one is no function of parities, so it is never here.
+pub(super) const fn galois_ops(gfni: Gfni) -> OpSet {
+    match gfni {
+        Gfni::Present => OpSet::EMPTY.with(OpKind::BitMatXor),
+        Gfni::Absent => OpSet::EMPTY,
+    }
+}
+
+/// `pair[0]` in the even lanes and `pair[1]` in the odd ones, from the pool.
+fn lane_pairs<B: X86>(
+    b: &mut Builder<B>,
+    [even, odd]: [u32; 2],
+) -> Result<Value<Vector>, CompileError> {
+    let (even, odd) = (constant(b, even)?, constant(b, odd)?);
+    Ok(alu(b, Alu::UnpackLow, even, odd))
+}
+
+/// Byte `k` is `1 << (7 - k)`, as two words.
+const DESCENDING_BITS: [u32; 2] = [0x1020_4080, 0x0102_0408];
+/// The [`Alu::Affine`] matrix that reverses the bits of a byte: byte `j` is
+/// `1 << j`, so bit `i` of the result is bit `7 - i` of the operand.
+const REVERSE_BITS: [u32; 2] = [0x0804_0201, 0x8040_2010];
+
+/// The matrices `(m0, m1)` of two lanes of each four, a quadword each, as
+/// [`Alu::Affine`] reads one.
+///
+/// The IR's matrix `M` is its columns: bit `r` of byte `c` is the entry at row
+/// `r`, column `c`. The instruction's `W` is its rows, the last first: bit `i`
+/// of the product is the parity of `x` and byte `7 - i`, so bit `c` of byte
+/// `7 - i` must be bit `i` of `M`'s byte `c`. That is a transpose, and the
+/// instruction makes it:
+///
+/// - with `M` for the matrix and byte `k` of the operand `1 << (7 - k)`, bit
+///   `i` of byte `k` is bit `7 - k` of `M`'s byte `7 - i`;
+/// - reversing each byte's bits puts there bit `7 - k` of `M`'s byte `i`,
+///   which with `k = 7 - i` and `i = c` is `W`.
+pub(super) fn matrix_rows<B: X86>(
+    b: &mut Builder<B>,
+    pair: LanePair,
+    [m0, m1]: [Value<Vector>; 2],
+) -> Result<Value<Vector>, CompileError> {
+    let unpack = match pair {
+        LanePair::Low => Alu::UnpackLow,
+        LanePair::High => Alu::UnpackHigh,
+    };
+    let columns = alu(b, unpack, m0, m1);
+    let picks = lane_pairs(b, DESCENDING_BITS)?;
+    let reversed = alu(b, Alu::Affine, picks, columns);
+    let reverse = lane_pairs(b, REVERSE_BITS)?;
+    Ok(alu(b, Alu::Affine, reversed, reverse))
+}
+
+/// Each lane of `x` by its own matrix: `rows` are the [`matrix_rows`] of the
+/// low and of the high pair. A quadword holds one matrix, so each lane of `x`
+/// is given a whole one, and one of its two equal products is kept.
+pub(super) fn lanewise_matrix_product<B: X86>(
+    b: &mut Builder<B>,
+    [low, high]: [Value<Vector>; 2],
+    x: Value<Vector>,
+) -> Value<Vector> {
+    let [low, high] = [(Alu::UnpackLow, low), (Alu::UnpackHigh, high)].map(|(unpack, rows)| {
+        let twice = alu(b, unpack, x, x);
+        alu(b, Alu::Affine, twice, rows)
+    });
+    alu(b, Alu::EvenLanes, low, high)
+}
+
+/// The [`Alu::Shuffle`] index that picks no byte: the result is zero.
+const NO_BYTE: u8 = 0x80;
+
+/// Four columns of a bit matrix as a table for [`Alu::Shuffle`], sixteen bytes
+/// in every 128-bit lane: entry `n` is the or of the bytes `c` of `word` with
+/// bit `c` of `n` set, the columns' or of ANDs with the nibble `n`. `word` is
+/// the same in every lane.
+///
+/// One shuffle a byte puts it in the eight entries that have it and zero in
+/// the rest, and their or is the table. A byte's entries alternate in runs of
+/// `1 << c`, so the indices of the first two repeat every four entries, and
+/// those of the last two are runs of whole words.
+pub(super) fn union_table<B: X86>(
+    b: &mut Builder<B>,
+    word: Value<Vector>,
+) -> Result<Value<Vector>, CompileError> {
+    const NONE: u8 = NO_BYTE;
+    let ones = constant(b, u32::from_le_bytes([NONE, 0, NONE, 0]))?;
+    let twos = constant(b, u32::from_le_bytes([NONE, NONE, 1, 1]))?;
+    let run = |byte: u8| u32::from_le_bytes([byte; 4]);
+    let fours = lane_pairs(b, [run(NONE), run(2)])?;
+    let alternating = lane_pairs(b, [run(NONE), run(3)])?;
+    let eights = alu(b, Alu::UnpackLow, alternating, alternating);
+    let [first, rest @ ..] = [ones, twos, fours, eights].map(|entries| shuffle(b, word, entries));
+    Ok(rest
+        .into_iter()
+        .fold(first, |table, bytes| alu(b, Alu::Or, table, bytes)))
+}
+
+/// The low half of every byte of a word.
+const NIBBLES: u32 = 0x0f0f_0f0f;
+/// Bits in half a byte.
+const NIBBLE_BITS: u8 = 4;
+
+/// Each byte of `x` by the matrix whose low and high columns are the
+/// [`union_table`]s `low` and `high`: the entry of each half of the byte,
+/// joined by or.
+pub(super) fn union_product<B: X86>(
+    b: &mut Builder<B>,
+    [low, high]: [Value<Vector>; 2],
+    x: Value<Vector>,
+) -> Result<Value<Vector>, CompileError> {
+    let nibbles = constant(b, NIBBLES)?;
+    let shifted = shift(b, ShiftOp::Shr, x, NIBBLE_BITS);
+    let [low, high] = [(low, x), (high, shifted)].map(|(table, bits)| {
+        let nibble = alu(b, Alu::And, bits, nibbles);
+        shuffle(b, table, nibble)
+    });
+    Ok(alu(b, Alu::Or, low, high))
 }
 
 /// End the block: `jcc` to `edges.taken` when `flags` meet `cond`, else fall
@@ -1254,9 +1384,24 @@ pub(super) enum Alu {
     IMin,
     /// `vpmaxsd`
     IMax,
+    /// `vpminud`
+    UMin,
     /// `vpshufb`: each byte of `b` picks a byte of `a` within its 128-bit
-    /// lane. Every byte of `b` is below sixteen where selection emits it.
+    /// lane by its low four bits, or zero where its top bit is set. Every byte
+    /// of `b` is below sixteen or is [`NO_BYTE`] where selection emits it.
     Shuffle,
+    /// `vpunpckldq`: `a0 b0 a1 b1` in each 128-bit lane.
+    UnpackLow,
+    /// `vpunpckhdq`: `a2 b2 a3 b3`.
+    UnpackHigh,
+    /// `vshufps` keeping dwords 0 and 2 of each: `a0 a2 b0 b2`.
+    EvenLanes,
+    /// `vgf2p8affineqb dst, a, b, 0`: each byte of `a` by the 8x8 bit matrix
+    /// in the same quadword of `b`, over GF(2). Bit `i` of a result byte is
+    /// the parity of the byte and the quadword's byte `7 - i` (SDM, the
+    /// `affine_byte` pseudocode). Only on a target with GFNI
+    /// ([`galois_ops`]).
+    Affine,
 }
 
 /// A one-source instruction: `op dst, src`.
@@ -1589,7 +1734,12 @@ impl<S: Scheme> Opcode<S> {
             Alu::IMul => Self::m0f38_66(0x40),
             Alu::IMin => Self::m0f38_66(0x39),
             Alu::IMax => Self::m0f38_66(0x3D),
+            Alu::UMin => Self::m0f38_66(0x3B),
             Alu::Shuffle => Self::m0f38_66(0x00),
+            Alu::UnpackLow => Self::m0f_66(0x62),
+            Alu::UnpackHigh => Self::m0f_66(0x6A),
+            Alu::EvenLanes => Self::m0f(0xC6).imm(0x88),
+            Alu::Affine => Self::m0f3a_66(0xCE).w1().imm(0),
         }
     }
 
@@ -2384,6 +2534,11 @@ mod tests {
                 &[0x62, 0xf2, 0x75, 0x48, 0x3d, 0xc2],
             ),
             (
+                Alu::UMin,
+                &[0xc4, 0xe2, 0x75, 0x3b, 0xc2],
+                &[0x62, 0xf2, 0x75, 0x48, 0x3b, 0xc2],
+            ),
+            (
                 Alu::Xor,
                 &[0xc5, 0xf4, 0x57, 0xc2],
                 &[0x62, 0xf1, 0x74, 0x48, 0x57, 0xc2],
@@ -2393,10 +2548,45 @@ mod tests {
                 &[0xc4, 0xe2, 0x75, 0x00, 0xc2],
                 &[0x62, 0xf2, 0x75, 0x48, 0x00, 0xc2],
             ),
+            (
+                Alu::UnpackLow,
+                &[0xc5, 0xf5, 0x62, 0xc2],
+                &[0x62, 0xf1, 0x75, 0x48, 0x62, 0xc2],
+            ),
+            (
+                Alu::UnpackHigh,
+                &[0xc5, 0xf5, 0x6a, 0xc2],
+                &[0x62, 0xf1, 0x75, 0x48, 0x6a, 0xc2],
+            ),
+            (
+                Alu::EvenLanes,
+                &[0xc5, 0xf4, 0xc6, 0xc2, 0x88],
+                &[0x62, 0xf1, 0x74, 0x48, 0xc6, 0xc2, 0x88],
+            ),
+            (
+                Alu::Affine,
+                &[0xc4, 0xe3, 0xf5, 0xce, 0xc2, 0x00],
+                &[0x62, 0xf3, 0xf5, 0x48, 0xce, 0xc2, 0x00],
+            ),
         ] {
             assert_eq!(Vex::alu(op).rrr(r0, r1, r2).as_bytes(), vex, "{op:?}");
             assert_eq!(Evex::alu(op).rrr(r0, r1, r2).as_bytes(), evex, "{op:?}");
         }
+
+        // `vgf2p8affineqb ymm11, ymm10, ymm9, 0` and its `zmm17, zmm25, zmm9`:
+        // the high registers beside `W1`.
+        assert_eq!(
+            Vex::alu(Alu::Affine)
+                .rrr(Numbered(11), Numbered(10), Numbered(9))
+                .as_bytes(),
+            [0xc4, 0x43, 0xad, 0xce, 0xd9, 0x00]
+        );
+        assert_eq!(
+            Evex::alu(Alu::Affine)
+                .rrr(Numbered(17), Numbered(25), Numbered(9))
+                .as_bytes(),
+            [0x62, 0xc3, 0xb5, 0x40, 0xce, 0xc9, 0x00]
+        );
 
         // `vpmulld ymm11, ymm10, ymm9` and `vpmulld zmm17, zmm25, zmm9`: the
         // registers whose high bits live in the prefix.

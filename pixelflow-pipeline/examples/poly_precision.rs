@@ -94,7 +94,7 @@ fn main() {
 
     println!(
         "# accuracy per nanosecond — target exp2 on [0,1], tier={} (LANES={})",
-        pixelflow_codegen::isa::detect().name(),
+        pixelflow_codegen::isa::target_name(),
         pixelflow_codegen::jit_vector_bytes() / 4,
     );
     println!(
