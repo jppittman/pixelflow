@@ -48,7 +48,7 @@
 //! under `--features freetype`.
 //!
 //! The reverse direction — texels where FreeType has ink and we do not — is
-//! pinned by count, not asserted to zero ([`TEXELS_WE_MISS_FULL`]): what is
+//! pinned by count, not asserted to zero ([`TEXELS_WE_MISS`]): what is
 //! left of it is FreeType's hinting reading a texel whose exact area is just
 //! under a half as just over it.
 #![cfg(feature = "freetype")]
@@ -72,33 +72,15 @@ const REFERENCE_INKED: f32 = 0.25;
 /// large sizes are in for the same reason — the failures they exposed lived
 /// at 38-48 px, outside every earlier sweep.
 ///
-/// **It does not all run presubmit**, and the split is a cost measurement,
-/// not a judgement about which cases matter. Each glyph-size pair is a
-/// production compile, and CI runs a debug build where saturation dominates.
-/// The full sweep is 99 such pairs and timed out at nextest's ten-minute
-/// cap. The subset keeps `'8'` at the sizes its defect lived at,
-/// a large size where the ramp reaches furthest, and each historically
-/// fragile glyph; the rest runs under `--ignored`, the same shape other
-/// full-corpus suites in this crate use for the same reason:
-///
-/// ```text
-/// cargo test -p pixelflow-graphics --all-features --test freetype_oracle -- --ignored
-/// ```
+/// All of it runs everywhere. Until the compiler crates were optimized in the
+/// dev profile (`docs/process/TESTING.md`) a sweep took more than ten minutes,
+/// so a job ran 18 of the 99 pairs and none ran the rest.
 const GLYPHS: [char; 9] = ['8', 'O', 'S', 'g', 'e', 'A', '{', '}', 'f'];
 const SIZES: [u32; 11] = [7, 11, 13, 15, 17, 19, 21, 32, 38, 40, 48];
 
-/// Presubmit: `'8'` (the defect's home) plus one curved, one straight, and
-/// the three glyphs every failed fix broke first, at three sizes. The large
-/// sizes stay in the full sweep only — cost, measured: the subset with 48 px
-/// took 303 s in a debug build against a 600 s cap, and 48 px alone is more
-/// than half of that (the sample count is quadratic in the size).
-const GLYPHS_FAST: [char; 6] = ['8', 'O', 'A', '{', '}', 'f'];
-const SIZES_FAST: [u32; 3] = [7, 19, 32];
 /// How far the total ink we lay down may stray from the reference's.
-/// Measured at 0.02% over the full corpus and 0.15% over the presubmit
-/// subset (both below FreeType's ink), where the distance-ramp renderer read
-/// 0.20% and 0.41% above it — so this is thirteen times the larger of the
-/// two today and five times the ramp's worst: loose enough never to fire on
+/// Measured at 0.02% below FreeType's ink, where the distance-ramp renderer
+/// read 0.20% above it — so this is ten times the ramp's: loose enough never to fire on
 /// an antialiasing difference, tight enough that dropping or duplicating
 /// whole strokes cannot hide behind it.
 const INK_RATIO_TOLERANCE: f64 = 0.02;
@@ -136,11 +118,7 @@ const KNOWN_ORPHAN_TEXELS: usize = 0;
 /// the ramp's own error at a corner. Coverage is the exact area now
 /// (`fonts/loop_blinn.rs`), so both `}` texels read their area and are
 /// inked; `S`@7 (1, 5) is new, and is the same threshold straddle as `{`.
-const TEXELS_WE_MISS_FULL: usize = 2;
-/// The same count over [`GLYPHS_FAST`]/[`SIZES_FAST`], measured separately:
-/// a subset of the corpus is a different number, not a smaller one. One:
-/// `{`@7 (2, 1), as above (it was 3, the same three).
-const TEXELS_WE_MISS_FAST: usize = 1;
+const TEXELS_WE_MISS: usize = 2;
 
 fn font_path() -> String {
     format!(
@@ -149,29 +127,6 @@ fn font_path() -> String {
     )
 }
 
-/// The glyphs and sizes one run covers, and the reverse-direction count
-/// pinned for exactly that set — a subset of the corpus is a different
-/// number, not a smaller one.
-struct Corpus {
-    glyphs: &'static [char],
-    sizes: &'static [u32],
-    texels_we_miss: usize,
-}
-
-/// Presubmit. See [`GLYPHS_FAST`] for the cost measurement behind the split.
-const FAST: Corpus = Corpus {
-    glyphs: &GLYPHS_FAST,
-    sizes: &SIZES_FAST,
-    texels_we_miss: TEXELS_WE_MISS_FAST,
-};
-
-/// The whole corpus, under `--ignored`.
-const FULL: Corpus = Corpus {
-    glyphs: &GLYPHS,
-    sizes: &SIZES,
-    texels_we_miss: TEXELS_WE_MISS_FULL,
-};
-
 /// **One arm, because there is one answer.** This used to run twice — the
 /// raw lowered arena and the optimized one — but both arms were the *IR
 /// interpreter's* reading, and that second evaluator is gone: PixelFlow
@@ -179,7 +134,7 @@ const FULL: Corpus = Corpus {
 /// only thing there is to compare against an independent rasterizer.
 #[test]
 fn our_ink_is_never_more_than_a_texel_from_freetype_s() {
-    compare_against_freetype(&FAST, Renderer::Builder);
+    compare_against_freetype(Renderer::Builder);
 }
 
 /// The same check for the path a frame will draw from: each glyph drawn by
@@ -190,16 +145,7 @@ fn our_ink_is_never_more_than_a_texel_from_freetype_s() {
 /// threshold this file counts at.
 #[test]
 fn the_programs_ink_is_never_more_than_a_texel_from_freetype_s() {
-    compare_against_freetype(&FAST, Renderer::Programs);
-}
-
-/// The full corpus, both renderers. `#[ignore]`d for cost — see [`GLYPHS`]
-/// for the measurement behind the split.
-#[test]
-#[ignore = "the full corpus: cargo test -p pixelflow-graphics --all-features --test freetype_oracle -- --ignored"]
-fn our_ink_matches_freetype_over_the_full_corpus() {
-    compare_against_freetype(&FULL, Renderer::Builder);
-    compare_against_freetype(&FULL, Renderer::Programs);
+    compare_against_freetype(Renderer::Programs);
 }
 
 /// Who draws our side.
@@ -247,12 +193,7 @@ impl Renderer {
     }
 }
 
-fn compare_against_freetype(corpus: &Corpus, renderer: Renderer) {
-    let Corpus {
-        glyphs,
-        sizes,
-        texels_we_miss,
-    } = *corpus;
+fn compare_against_freetype(renderer: Renderer) {
     let known_orphans = KNOWN_ORPHAN_TEXELS;
     let path = font_path();
     let bytes = std::fs::read(&path).expect("font bytes");
@@ -270,14 +211,14 @@ fn compare_against_freetype(corpus: &Corpus, renderer: Renderer) {
     let mut orphans = Vec::new();
     // The reverse direction, pinned by count rather than asserted to zero:
     // what is left of it is FreeType's hinting, not our coverage (see
-    // `TEXELS_WE_MISS_FULL`), and every texel is named so a change is argued
+    // `TEXELS_WE_MISS`), and every texel is named so a change is argued
     // texel by texel.
     let mut we_miss = Vec::new();
     let mut ink_ours = 0.0f64;
     let mut ink_reference = 0.0f64;
 
-    for &ch in glyphs {
-        for &size in sizes {
+    for ch in GLYPHS {
+        for size in SIZES {
             let scale = size as f32 / (ascender + descender.abs());
             let ascent_px = ascender * scale;
             let extent = tile_side(size);
@@ -410,8 +351,8 @@ fn compare_against_freetype(corpus: &Corpus, renderer: Renderer) {
     );
     assert_eq!(
         we_miss.len(),
-        texels_we_miss,
-        "{renderer:?}: FreeType inks {} texels we leave blank, pinned at {texels_we_miss} — \
+        TEXELS_WE_MISS,
+        "{renderer:?}: FreeType inks {} texels we leave blank, pinned at {TEXELS_WE_MISS} — \
          up means a defect has spread, down means coverage has improved and \
          this number wants lowering:\n{}",
         we_miss.len(),

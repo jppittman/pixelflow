@@ -503,8 +503,8 @@ jobs:
     name: Test on ${{ matrix.os }}
     needs: change-scope
     runs-on: ${{ matrix.os }}
-    # Backstop for non-test hangs (compile / doctests). The precise
-    # "no test over 10 minutes" policy is enforced per-test by nextest below.
+    # Backstop for non-test hangs (compile / doctests). The precise per-test
+    # budget is nextest's (.config/nextest.toml).
     timeout-minutes: 30
     strategy:
       # Continue running other jobs even if one fails, to see all failures
@@ -594,7 +594,7 @@ jobs:
         shell: bash
         run: cargo nextest run --workspace --all-features --no-run
 
-      # Per-test hard cap: nextest TERMINATES any test exceeding 10 minutes and
+      # Per-test hard cap: nextest TERMINATES any test over its budget and
       # names it in the log (see .config/nextest.toml), failing the run.
       - name: Run workspace tests
         if: needs.change-scope.outputs.docs_only != 'true'
@@ -895,11 +895,15 @@ jobs:
           restore-keys: |
             cargo-registry-
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
       # A plain `cargo test` runs the widest tier the runner's CPU has, and
       # only that one: on an AVX-512 runner the AVX2 backend is never entered.
-      # This runs the codegen/IR/core/compiler/pipeline suites (and
-      # graphics' glyph JIT tests) once per tier the CPU
-      # can execute, under `PIXELFLOW_ISA=avx2` and `PIXELFLOW_ISA=avx512`,
+      # This runs the codegen/IR/core/compiler/pipeline/graphics suites once
+      # per tier the CPU can execute, under `PIXELFLOW_ISA=avx2` and `PIXELFLOW_ISA=avx512`,
       # after one build and one clippy, and codegen's suite and core's word tests
       # once more for each CPU in xtask's `ISA_LEVELS` that has optional features
       # (Alder Lake, and Ice Lake or Zen 4). A level the hardware can't run is

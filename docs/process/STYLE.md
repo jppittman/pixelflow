@@ -258,6 +258,8 @@ These points are particularly relevant when working with or generating code usin
     * **Good:** `render_letter_when_it_receives_letter_keypress` — reads as "it should render letter when it receives letter keypress".
     * **Good:** `push_reduce_should_panic_when_the_combiner_is_not_a_monoid_op` — already a complete sentence on its own; the file-local convention of spelling out `_should_` explicitly is an acceptable variant of the same rule.
 
+3.  **A Test Has a Budget:** 30 seconds, enforced by name in CI, and most take milliseconds. Compile a kernel once and evaluate it at many points rather than compiling it per point. A sweep that cannot be made cheap goes in a module named `postsubmit`; see [`TESTING.md`](TESTING.md).
+
 ## Extensibility
 
 1.  **New Implementation of an Existing Category → Trait First:** Before adding a second way of doing something the codebase already does one way, check whether that category is already named as a trait.

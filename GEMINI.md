@@ -42,11 +42,11 @@ The project is a Rust workspace with the following key members:
 *   **Build Release:** `cargo build --release`
 *   **Run Terminal:** `cargo run --release -p core-term`
 *   **Run macOS App:** `cargo bundle-run` (Bundles and runs `CoreTerm.app`)
-*   **Run Tests:** `cargo test --workspace`
+*   **Run Tests:** `cargo test -p <crate>` while iterating, `cargo test --workspace` once before pushing (see `docs/process/TESTING.md`)
 *   **Benchmarks:** `cargo bench -p pixelflow-core`
 
 ### Build Profiles
-*   **`dev`**: `opt-level = 0`, `panic = "abort"`. The former opt-level 1-2 workaround for deeply nested expression-template types is obsolete: the JIT-first `Kernel`/`ExprArena` architecture superseded that layer (see `docs/language/2026-07-20-kernel-unification.md`).
+*   **`dev`**: `opt-level = 0`, `panic = "abort"`, except the compiler (`pixelflow-ir`, `pixelflow-search`, `pixelflow-codegen`), which is built at `opt-level = 1` because the tests spend their time in it. The former opt-level 1-2 workaround for deeply nested expression-template types is obsolete: the JIT-first `Kernel`/`ExprArena` architecture superseded that layer (see `docs/language/2026-07-20-kernel-unification.md`).
 *   **`release`**: `opt-level = 3`, `panic = "abort"`.
 *   **`bench`**: `lto = true`, `codegen-units = 1`.
 *   **`dist`**: inherits `release`, adds `lto = true`, `codegen-units = 1`, `strip = true`.
