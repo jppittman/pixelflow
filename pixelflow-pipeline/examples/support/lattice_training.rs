@@ -5,12 +5,12 @@
 
 use std::time::Instant;
 
-use pixelflow_codegen::emit::compile as jit_compile;
 use pixelflow_ir::{ExprArena, ExprId, LatticeShape};
 use pixelflow_pipeline::factor_pgo::{
     CircuitMatrices, CircuitMatrixEvaluator, FactorDag, NodeTag, OpVocab, Rng,
 };
 use pixelflow_pipeline::global_refinement::ProductionBaseline;
+use pixelflow_pipeline::jit_bench::BenchSession;
 use pixelflow_pipeline::shader_bench::{NAMED_KERNEL_NAMES, named_kernel, named_shadertoy_kernel};
 use pixelflow_pipeline::training::bezier_family::{self, Lcg};
 use pixelflow_search::egraph::{Extraction, IncrementalExtractor, Reranker};
@@ -25,68 +25,6 @@ const TRAIN_WEIGHT_DECAY: f32 = 1e-4;
 /// Reuse the training-data screen. Passing these samples alone cannot prove equivalence.
 pub(super) fn passes_screen(max_rel: f32, nonfinite_mismatches: usize) -> bool {
     nonfinite_mismatches == 0 && max_rel < 1e-2
-}
-
-pub(super) fn check_pixels_rel(reference: &[f32], cand: &[f32]) -> (f32, usize) {
-    assert_eq!(reference.len(), cand.len(), "incomplete pixel buffer");
-    let mut max_rel = 0.0f32;
-    let mut nonfinite = 0usize;
-    for (&r, &c) in reference.iter().zip(cand.iter()) {
-        if !r.is_finite() || !c.is_finite() {
-            if !(r.is_nan() && c.is_nan())
-                && !(r.is_infinite() && c.is_infinite() && r.signum() == c.signum())
-            {
-                nonfinite += 1;
-            }
-            continue;
-        }
-        let rel = (r - c).abs() / (1.0 + r.abs().max(c.abs()));
-        if rel > max_rel {
-            max_rel = rel;
-        }
-    }
-    (max_rel, nonfinite)
-}
-
-fn pass_a_bench(arena: &ExprArena, root: ExprId, shape: LatticeShape) -> (f64, Vec<f32>) {
-    let compiled =
-        jit_compile(arena, root, shape).expect("failed to compile a training expression");
-    let uniforms: Vec<f32> = arena
-        .uniforms()
-        .iter()
-        .map(|u| u.default.expect("benchmark requires a bound uniform"))
-        .collect();
-    let origin = [0.0f32, 0.0f32];
-    let stride = shape.extent()[0] as usize;
-    let total_pixels = (shape.extent()[0] * shape.extent()[1]) as usize;
-    let mut out = vec![0.0f32; total_pixels];
-    let ctx = [uniforms.as_ptr(), origin.as_ptr()];
-    for _ in 0..2 {
-        unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr(), stride) };
-    }
-    let pixels = out.clone();
-    let mut reps = 2usize;
-    loop {
-        let t0 = Instant::now();
-        for _ in 0..reps {
-            unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr(), stride) };
-        }
-        if t0.elapsed().as_nanos() as u64 >= 200_000 || reps >= 2048 {
-            break;
-        }
-        reps *= 2;
-    }
-    let mut samples = Vec::with_capacity(PASS_A_REPS);
-    for _ in 0..PASS_A_REPS {
-        let t0 = Instant::now();
-        for _ in 0..reps {
-            unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr(), stride) };
-        }
-        samples.push(t0.elapsed().as_nanos() as f64 / (reps * total_pixels) as f64);
-    }
-    samples.sort_by(|a, b| a.total_cmp(b));
-    std::hint::black_box(&out);
-    (samples[samples.len() / 2], pixels)
 }
 
 struct RandomOpReranker<'a> {
@@ -171,6 +109,7 @@ pub(super) fn build_training_programs() -> Vec<(String, ExprArena, ExprId)> {
 }
 
 pub(super) fn train_disjoint_value_model(
+    session: &mut BenchSession,
     seed: u64,
     train_progs: &[(String, ExprArena, ExprId)],
     vocab: &OpVocab,
@@ -179,11 +118,10 @@ pub(super) fn train_disjoint_value_model(
     let t0 = Instant::now();
     let prior = pixelflow_codegen::platform_cost_model();
     let mut rng = Rng::new(seed);
-    let mut pools: Vec<Vec<(ExprArena, ExprId, CircuitMatrices, f64)>> = Vec::new();
+    let mut pools: Vec<Vec<(CircuitMatrices, f64)>> = Vec::new();
 
     let mut rejected = 0;
-    for (name, orig_a, orig_r) in train_progs {
-        let (orig_ns, ref_px) = pass_a_bench(orig_a, *orig_r, shape);
+    for (index, (name, orig_a, orig_r)) in train_progs.iter().enumerate() {
         let ProductionBaseline {
             graph: g,
             witness,
@@ -193,25 +131,10 @@ pub(super) fn train_disjoint_value_model(
         } = ProductionBaseline::measure(orig_a.term(*orig_r), shape)
             .unwrap_or_else(|e| panic!("production declined training program {name}: {e:?}"));
         let rc = witness.root;
-        let mut cands = vec![(
-            orig_a.clone(),
-            *orig_r,
-            CircuitMatrices::from_dag(&FactorDag::from_arena(orig_a, *orig_r)),
-            orig_ns,
-        )];
+        let mut cands = vec![(orig_a.clone(), *orig_r)];
         let mut try_push = |a: ExprArena, r: ExprId| {
-            if cands.iter().any(|(ea, er, _, _)| ea.subtree_eq(*er, &a, r)) {
-                return;
-            }
-            let (ns, px) = pass_a_bench(&a, r, shape);
-            let (rel, nf) = check_pixels_rel(&ref_px, &px);
-            // Retain the experiment's original label filter and report exclusions.
-            if passes_screen(rel, nf) {
-                let cm = CircuitMatrices::from_dag(&FactorDag::from_arena(&a, r));
-                cands.push((a, r, cm, ns));
-            } else {
-                rejected += 1;
-                eprintln!("[Train] rejected {name} candidate: nonfinite={nf}, max_rel={rel}");
+            if !cands.iter().any(|(ea, er)| ea.subtree_eq(*er, &a, r)) {
+                cands.push((a, r));
             }
         };
         try_push(da, dr);
@@ -222,7 +145,29 @@ pub(super) fn train_disjoint_value_model(
             let (ca, cr) = ex.to_arena();
             try_push(ca, cr);
         }
-        pools.push(cands);
+        // Only measurements from the same randomized group form a pair.
+        let run = session
+            .interleave_lattice(
+                cands.iter().map(|(a, r)| (a, *r)),
+                shape,
+                seed ^ index as u64,
+                PASS_A_REPS,
+            )
+            .unwrap_or_else(|e| panic!("training benchmark failed for {name}: {e}"));
+        assert_eq!(cands.len(), run.timings.len());
+        let mut labels = Vec::new();
+        for ((a, r), timing) in cands.into_iter().zip(run.timings) {
+            let rel = timing.num.max_rel;
+            let nf = timing.num.nonfinite_mismatches;
+            if !passes_screen(rel, nf) {
+                rejected += 1;
+                eprintln!("[Train] rejected {name} candidate: nonfinite={nf}, max_rel={rel}");
+                continue;
+            }
+            let cm = CircuitMatrices::from_dag(&FactorDag::from_arena(&a, r));
+            labels.push((cm, timing.summarize(..).0));
+        }
+        pools.push(labels);
     }
 
     let mut pairs: Vec<(&CircuitMatrices, &CircuitMatrices, f32)> = Vec::new();
@@ -230,8 +175,8 @@ pub(super) fn train_disjoint_value_model(
         let mut local = Vec::new();
         for i in 0..pool.len() {
             for j in (i + 1)..pool.len() {
-                let target = (pool[j].3 / pool[i].3).ln() as f32;
-                local.push((&pool[i].2, &pool[j].2, target));
+                let target = (pool[j].1 / pool[i].1).ln() as f32;
+                local.push((&pool[i].0, &pool[j].0, target));
             }
         }
         if local.len() > 30 {

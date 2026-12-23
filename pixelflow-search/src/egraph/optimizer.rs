@@ -784,23 +784,7 @@ impl Optimizer {
     /// nothing else.
     #[must_use]
     pub(crate) fn extract_over(&self, problem: Problem<'_>, stats: OptimizerStats) -> Optimized {
-        assert!(
-            self.rerank.is_none(),
-            "Optimizer::extract_over: a reranker scores an `Extraction`, which lends an `&EGraph`, and a \
-             frozen graph is not one; rerank through `Optimizer::extract`. The runtime tier's optimizer \
-             sets no reranker (`runtime_optimizer`)."
-        );
-        // Both the cost and the term are those of the settlement — the DP's
-        // table is priced after settlement rather than read off the DP
-        // (#1111) — and the term is well-founded by construction (children chosen
-        // before their consumers).
-        let dag = super::extract::extract_dag_over(
-            problem,
-            &Pricing {
-                costs: &self.cost,
-                shape: self.shape,
-            },
-        );
+        let dag = self.settle_over(problem, "Optimizer::extract_over");
         let cost = dag.cost();
         Optimized {
             choices: dag.choices,
@@ -809,6 +793,48 @@ impl Optimizer {
             extraction: dag.report,
             stats,
         }
+    }
+
+    /// Settle the current graph at this optimizer's configured lattice.
+    /// Budgeted search may stop after any successful rewrite. There is no
+    /// saturation report to attach and no additional rule should run.
+    ///
+    /// # Panics
+    ///
+    /// This entry is for the lattice DP. An optimizer with a reranker must
+    /// use [`Self::extract`] with its real saturation statistics.
+    #[must_use]
+    pub fn extract_prefix(&self, graph: &EGraph, root: EClassId) -> (ExprArena, ExprId) {
+        let frozen = graph.as_frozen();
+        self.settle_over(
+            Frozen::new(frozen, root).problem(),
+            "Optimizer::extract_prefix",
+        )
+        .to_arena(frozen)
+    }
+
+    fn settle_over(
+        &self,
+        problem: Problem<'_>,
+        site: &'static str,
+    ) -> super::extract::ExtractedDAG {
+        assert!(
+            self.rerank.is_none(),
+            "{site}: a reranker scores an `Extraction`, which lends an `&EGraph`, and a \
+             frozen graph is not one; rerank through `Optimizer::extract`. The runtime tier's optimizer \
+             sets no reranker (`runtime_optimizer`)."
+        );
+        // Both the cost and the term are those of the settlement — the DP's
+        // table is priced after settlement rather than read off the DP
+        // (#1111) — and the term is well-founded by construction (children chosen
+        // before their consumers).
+        super::extract::extract_dag_over(
+            problem,
+            &Pricing {
+                costs: &self.cost,
+                shape: self.shape,
+            },
+        )
     }
 
     pub(crate) fn exploration_policy(&self) -> (&Exploration, &super::decision::Trace) {
@@ -1111,17 +1137,25 @@ mod tests {
     /// read from a frozen graph has none to lend. The entry that takes one
     /// refuses an optimizer holding a reranker, rather than extract without it
     /// and report a term the reranker never saw.
+    struct Zero;
+    impl Reranker for Zero {
+        fn score(&self, _extraction: &Extraction<'_>, _arena: &ExprArena) -> f64 {
+            0.0
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "Optimizer::extract_prefix: a reranker")]
+    fn extracting_a_partial_graph_refuses_a_reranker() {
+        let mut saturation = Optimizer::production().egraph();
+        let root = saturation.add(crate::egraph::ENode::Var(0));
+        let optimizer = Optimizer::production().rerank(Some(Box::new(Zero)));
+        let _term = optimizer.extract_prefix(saturation.graph(), root);
+    }
+
     #[test]
     #[should_panic(expected = "Optimizer::extract_over: a reranker")]
     fn extracting_over_a_frozen_graph_refuses_a_reranker() {
-        struct Zero;
-
-        impl Reranker for Zero {
-            fn score(&self, _extraction: &Extraction<'_>, _arena: &ExprArena) -> f64 {
-                0.0
-            }
-        }
-
         let mut saturation = Optimizer::production().egraph();
         let root = saturation.add(crate::egraph::ENode::Var(0));
         let mut optimizer = Optimizer::production().rerank(Some(Box::new(Zero)));

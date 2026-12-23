@@ -14,13 +14,22 @@ specified kernels, targets and shapes.
   and static predictions separate. [Reference reuse](examples/ref_reuse_cost.rs)
   varies unit size and reuse. [Latency prior](examples/measure_latency_prior.rs)
   examines individual operation prices.
-- [ProductionBaseline](src/global_refinement.rs) times one runtime extraction
-  at the actual lattice shape with the backend's search model. The
-  [fixtures](examples/support/lattice_fixtures.rs) and
-  [training split](examples/support/lattice_training.rs) define the 12 held-out
-  and 15 training expressions for the refinement benchmarks. The
-  [corpus test](examples/exp18_action_value_rollouts.rs) checks disjointness and
-  compares every selected term and binding with the runtime entry.
+- [Lattice timing](src/jit_bench/lattice.rs) interleaves full calls and stores
+  at one shape with equal repetitions and randomized order. [Pareto](examples/exp16_pareto_family.rs)
+  evaluates frozen choices on a second interval.
+- [ProductionBaseline](src/global_refinement.rs) uses the target model and
+  lattice. The [runtime entry](../pixelflow-search/src/runtime.rs) seeds
+  conditional alternatives for both full and budgeted searches. Keep the
+  witness before derivative lowering and emit in the caller's uniform slots.
+  The [corpus test](examples/exp18_action_value_rollouts.rs) checks runtime
+  agreement and separation of the 12 [held-out](examples/support/lattice_fixtures.rs)
+  and 15 [training](examples/support/lattice_training.rs) expressions.
+- [Budgeted episodes](src/action_value/episode.rs) share one application loop
+  across snapshots, sibling continuations and evaluation. Each horizon restarts
+  from the same state. Count commits after the forced move until the budget
+  or frontier runs out. The [control](examples/exp18_action_value_rollouts.rs)
+  learns circuit costs. Production extraction can observe the same graph
+  without expanding it.
 - [Training](src/training/intent.md) owns corpus, split and guide experiments.
   [Journal](src/journal.rs) records revision, diff, corpus, weights,
   environment including the detected ISA target (tier and optional features), and protocol via `ConfigHash`.

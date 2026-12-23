@@ -34,17 +34,14 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 use pixelflow_ir::{ExprArena, ExprId, LatticeShape};
-use pixelflow_search::egraph::{
-    EClassId, EGraph, ENode, ENodeId, RewriteTarget, RuleIdx, Saturation, Vocabulary,
-    insert_with_witness,
-};
+use pixelflow_search::egraph::{EClassId, EGraph, ENodeId, RewriteTarget, RuleIdx, Saturation};
 
 use crate::circuit_eval::{Circuit, CircuitMatrixCircuitEval, RefreshMode};
 use crate::factor_pgo::{EMBED_DIM, Rng};
 use crate::global_refinement::{
     FrontierSnapshot, GlobalRefinementConfig, GlobalRefinementError, IncumbentPosition,
-    InterleavedConfig, ProductionBaseline, ProspectiveCandidate, RunCounters, ScreeningBackend,
-    ScreeningPolicy, StopReason,
+    ProductionBaseline, ProspectiveCandidate, RunCounters, ScreeningBackend, ScreeningPolicy,
+    StopReason,
 };
 use crate::self_hosted_engine::SelfHostedMoveScreener;
 
@@ -733,7 +730,7 @@ pub struct RolloutConfig {
     pub forks_per_snapshot: usize,
     /// Sorted remaining-budget horizons `B` to evaluate per fork (must include `0`).
     pub horizons: Vec<usize>,
-    /// Applications committed per continuation round between horizons.
+    /// Maximum applications committed together before repricing.
     pub rollout_step_size: usize,
     /// Deterministic RNG seed for selecting exploratory random forks.
     pub seed: u64,
@@ -752,14 +749,17 @@ impl Default for RolloutConfig {
 }
 
 /// Verified outcome of taking one candidate fork as move #1 and continuing
-/// saturation up to `B_max` remaining applications.
+/// saturation independently for each remaining application budget.
 #[derive(Clone, Debug)]
 pub struct ForkOutcome {
     pub features: MoveFeatures,
     /// Verified neural circuit cost at each horizon `B` in `SnapshotRollout::horizons`.
     pub costs_by_horizon: Vec<f64>,
-    /// Total continuation applications actually committed (up to `B_max`).
+    /// Successful continuation applications for the largest horizon.
     pub continuation_commits: usize,
+    /// Successful applications at each horizon, excluding the first move.
+    /// Quiescence can leave part of a budget unused.
+    pub commits_by_horizon: Vec<usize>,
 }
 
 /// One e-graph snapshot and its `K` matched sibling fork rollouts.
@@ -867,12 +867,16 @@ pub fn compute_fork_census(snapshots: &[SnapshotRollout], tol: f64) -> ForkCensu
 fn select_diverse_fork_indices(
     cands: &[ProspectiveCandidate],
     feats: &[MoveFeatures],
+    greedy: &[usize],
     k: usize,
     rng: &mut Rng,
 ) -> Vec<usize> {
     let n = cands.len();
     if n <= k {
-        return (0..n).collect();
+        let mut seen = HashSet::with_capacity(n);
+        return (0..n)
+            .filter(|&i| seen.insert((cands[i].target.rule_idx, cands[i].target.tag)))
+            .collect();
     }
 
     let mut chosen = Vec::with_capacity(k);
@@ -897,16 +901,8 @@ fn select_diverse_fork_indices(
     };
 
     // 1. Top immediate-gain candidates (highest imm_score).
-    let mut by_imm: Vec<usize> = (0..n).collect();
-    by_imm.sort_by(|&a, &b| {
-        feats[b]
-            .imm_score
-            .total_cmp(&feats[a].imm_score)
-            .then_with(|| cands[a].target.rule_idx.cmp(&cands[b].target.rule_idx))
-            .then_with(|| cands[a].target.tag.cmp(&cands[b].target.tag))
-    });
     let greedy_quota = (k / 3).max(1);
-    for &idx in &by_imm {
+    for &idx in greedy {
         if chosen.len() >= greedy_quota {
             break;
         }
@@ -952,183 +948,10 @@ fn select_diverse_fork_indices(
     chosen
 }
 
-/// Clone an e-graph snapshot into a fresh [`Saturation`] runner sharing the
-/// exact production rule set (zero shared mutable state across sibling forks).
-fn clone_saturation(egraph: &EGraph, shape: LatticeShape) -> Saturation {
-    let opt = ProductionBaseline::optimizer(shape);
-    let mut sat = Saturation::over(opt.rule_set().clone()).without_journal();
-    *sat = egraph.clone();
-    sat
-}
+mod episode;
+pub use episode::{BudgetedSearch, ObservedRollout, SearchPoint, Siblings};
 
-/// Execute one single-fork rollout starting from a cloned snapshot:
-/// apply `first_target` as move #1, then continue with `continuation_policy`
-/// (`Fixed75_25` for initial rollouts, or `ActionValue(&model)` for on-policy
-/// self-play!) up to `B_max`, recording the verified cost at every horizon in
-/// `horizons`.
-#[allow(clippy::too_many_arguments)]
-fn run_single_fork(
-    snapshot_egraph: &EGraph,
-    root_class: EClassId,
-    preserved_witness: &[(EClassId, ENodeId, ENode)],
-    uniforms: &[pixelflow_ir::arena::UniformDecl],
-    applied_targets: &HashSet<(RuleIdx, ENodeId)>,
-    first_target: RewriteTarget,
-    first_features: MoveFeatures,
-    shape: LatticeShape,
-    ce: &CircuitMatrixCircuitEval<'_>,
-    horizons: &[usize],
-    rollout_step_size: usize,
-    continuation_policy: BudgetedPolicy<'_>,
-) -> Result<Option<ForkOutcome>, GlobalRefinementError> {
-    let mut fork_eg = clone_saturation(snapshot_egraph, shape);
-    let mut fork_applied = applied_targets.clone();
-    let mut fork_pos = IncumbentPosition::from_preserved_witness(
-        fork_eg.graph(),
-        root_class,
-        preserved_witness,
-        uniforms.to_vec(),
-        ce,
-    )?;
-
-    // Move #1: apply the fork candidate itself.
-    let first_key = (first_target.rule_idx, first_target.tag);
-    if !fork_applied.insert(first_key) {
-        return Ok(None);
-    }
-    if !fork_eg.apply_single_rule(
-        first_target.rule_idx,
-        first_target.class_id,
-        first_target.tag,
-    ) {
-        return Ok(None);
-    }
-    fork_pos.reconcile_after_expansion(fork_eg.graph(), root_class, ce)?;
-
-    let global_cfg = GlobalRefinementConfig {
-        max_passes: 1,
-        refresh_mode: RefreshMode::Incremental,
-        screening: ScreeningPolicy::Gradient,
-        split_rejected_batch: true,
-        accept_tol: 1e-6,
-    };
-    let mut backend = ScreeningBackend::Scalar;
-    let mut passes = Vec::new();
-    let mut round_idx = 0usize;
-
-    let run_extract = |pos: &mut IncumbentPosition<'_>,
-                       backend: &mut ScreeningBackend<'_>,
-                       passes: &mut Vec<_>,
-                       round: usize| {
-        let mut visited = HashSet::new();
-        visited.insert(pos.sigma().to_vec());
-        let mut stop = StopReason::MaxPasses;
-        let _ = pos.global_pass(
-            ce,
-            &global_cfg,
-            backend,
-            &mut visited,
-            round,
-            passes,
-            &mut stop,
-        );
-    };
-
-    run_extract(&mut fork_pos, &mut backend, &mut passes, round_idx);
-    round_idx += 1;
-
-    let mut costs_by_horizon = vec![0.0f64; horizons.len()];
-    let mut commits = 0usize;
-    let mut quiescent = false;
-    let step_size = rollout_step_size.max(1);
-    let b_max = horizons.last().copied().unwrap_or(0);
-
-    for (hi, &target_b) in horizons.iter().enumerate() {
-        while commits < target_b && !quiescent {
-            let need = target_b - commits;
-            let chunk = step_size.min(need);
-            let expanded = match continuation_policy {
-                BudgetedPolicy::Fixed75_25 => {
-                    let cfg = InterleavedConfig {
-                        max_rounds: 1,
-                        commit_per_round: chunk,
-                        max_commits: target_b,
-                        refresh_mode: RefreshMode::Incremental,
-                        screening: ScreeningPolicy::Gradient,
-                        split_rejected_batch: true,
-                        accept_tol: 1e-6,
-                    };
-                    fork_pos.expand_with_budget(
-                        &mut fork_eg,
-                        ce,
-                        &cfg,
-                        &mut backend,
-                        &mut fork_applied,
-                        round_idx,
-                        &mut commits,
-                    )
-                }
-                BudgetedPolicy::Greedy | BudgetedPolicy::ActionValue(_) => {
-                    let (cands, frontier) = fork_pos.propose_candidates_with_frontier(
-                        &fork_eg,
-                        ce,
-                        &fork_applied,
-                        &mut backend,
-                        round_idx as u64,
-                    );
-                    if cands.is_empty() {
-                        false
-                    } else {
-                        let feats: Vec<MoveFeatures> = cands
-                            .iter()
-                            .map(|c| MoveFeatures::from_candidate(c, &frontier))
-                            .collect();
-                        let rem_for_q = b_max.saturating_sub(commits);
-                        let order = select_round_order(
-                            &cands,
-                            &feats,
-                            continuation_policy,
-                            chunk,
-                            rem_for_q,
-                        );
-                        let mut committed_now = 0usize;
-                        for idx in order {
-                            if committed_now >= chunk || commits >= target_b {
-                                break;
-                            }
-                            let t = cands[idx].target;
-                            let key = (t.rule_idx, t.tag);
-                            if fork_applied.insert(key)
-                                && fork_eg.apply_single_rule(t.rule_idx, t.class_id, t.tag)
-                            {
-                                commits += 1;
-                                committed_now += 1;
-                            }
-                        }
-                        committed_now > 0
-                    }
-                }
-            };
-            if expanded {
-                fork_pos.reconcile_after_expansion(fork_eg.graph(), root_class, ce)?;
-                run_extract(&mut fork_pos, &mut backend, &mut passes, round_idx);
-            } else {
-                quiescent = true;
-            }
-            round_idx += 1;
-        }
-        costs_by_horizon[hi] = fork_pos.current_cost();
-    }
-
-    Ok(Some(ForkOutcome {
-        features: first_features,
-        costs_by_horizon,
-        continuation_commits: commits,
-    }))
-}
-
-/// Collect forked-rollout self-play snapshots on a single shader kernel using
-/// the base `expand_with_budget` (`Fixed75_25`) continuation policy.
+/// Collect matched legal continuations under the fixed reference policy.
 pub fn collect_forked_rollouts(
     shader_name: &str,
     program: ProgramSpec<'_>,
@@ -1148,167 +971,13 @@ pub fn collect_forked_rollouts_with_policy(
     continuation_policy: BudgetedPolicy<'_>,
     cfg: &RolloutConfig,
 ) -> Result<Vec<SnapshotRollout>, GlobalRefinementError> {
-    let ProgramSpec {
-        arena: orig_arena,
-        root: orig_root,
-        shape,
-    } = program;
-    let opt = ProductionBaseline::optimizer(shape);
-    let mut eg = opt.egraph();
-    let witness = insert_with_witness(orig_arena.term(orig_root), &mut eg, Vocabulary::Runtime)?;
-    let root_class = witness.root;
-    let uniforms = orig_arena.uniforms().to_vec();
-
-    let mut pos = IncumbentPosition::new_interleaved(eg.graph(), &witness, uniforms.clone(), ce)?;
-    let mut applied_targets: HashSet<(RuleIdx, ENodeId)> = HashSet::new();
-    let mut backend = ScreeningBackend::Scalar;
-    let mut rng = Rng::new(cfg.seed);
-
-    let mut steps = cfg.snapshot_steps.clone();
-    steps.sort_unstable();
-    steps.dedup();
-
-    let mut horizons = cfg.horizons.clone();
-    if !horizons.contains(&0) {
-        horizons.insert(0, 0);
+    let observed = BudgetedSearch {
+        program,
+        evaluator: ce,
+        policy: continuation_policy,
     }
-    horizons.sort_unstable();
-    horizons.dedup();
-
-    let global_cfg = GlobalRefinementConfig {
-        max_passes: 1,
-        refresh_mode: RefreshMode::Incremental,
-        screening: ScreeningPolicy::Gradient,
-        split_rejected_batch: true,
-        accept_tol: 1e-6,
-    };
-
-    let mut snapshots = Vec::new();
-    let mut total_commits = 0usize;
-    let mut round_idx = 0usize;
-    let mut passes = Vec::new();
-
-    for target_step in steps {
-        // Advance the trunk episode up to `target_step` applications.
-        while total_commits < target_step {
-            let step_chunk = cfg
-                .rollout_step_size
-                .max(1)
-                .min(target_step - total_commits);
-            let step_cfg = InterleavedConfig {
-                max_rounds: 1,
-                commit_per_round: step_chunk,
-                max_commits: target_step,
-                refresh_mode: RefreshMode::Incremental,
-                screening: ScreeningPolicy::Gradient,
-                split_rejected_batch: true,
-                accept_tol: 1e-6,
-            };
-            let expanded = pos.expand_with_budget(
-                &mut eg,
-                ce,
-                &step_cfg,
-                &mut backend,
-                &mut applied_targets,
-                round_idx,
-                &mut total_commits,
-            );
-            if !expanded {
-                break;
-            }
-            pos.reconcile_after_expansion(eg.graph(), root_class, ce)?;
-            let mut visited = HashSet::new();
-            visited.insert(pos.sigma().to_vec());
-            let mut stop = StopReason::MaxPasses;
-            let _ = pos.global_pass(
-                ce,
-                &global_cfg,
-                &mut backend,
-                &mut visited,
-                round_idx,
-                &mut passes,
-                &mut stop,
-            );
-            round_idx += 1;
-        }
-
-        // Propose candidate rewrites at this snapshot.
-        let (cands, frontier) = pos.propose_candidates_with_frontier(
-            &eg,
-            ce,
-            &applied_targets,
-            &mut backend,
-            round_idx as u64,
-        );
-        if cands.len() < 2 {
-            break;
-        }
-        let feats: Vec<MoveFeatures> = cands
-            .iter()
-            .map(|c| MoveFeatures::from_candidate(c, &frontier))
-            .collect();
-        let chosen_indices =
-            select_diverse_fork_indices(&cands, &feats, cfg.forks_per_snapshot, &mut rng);
-        if chosen_indices.len() < 2 {
-            continue;
-        }
-
-        let snap_egraph = eg.graph().clone();
-        let snap_preserved = pos.preserved_witness().to_vec();
-        let base_cost = pos.current_cost();
-
-        let mut forks = Vec::with_capacity(chosen_indices.len());
-        for &idx in &chosen_indices {
-            // Counterfactual sibling exclusion: each fork commits `idx` INSTEAD OF
-            // its K-1 sibling alternatives so non-greedy forks cannot free-ride on
-            // the greedy move at continuation step 1, while 100% of newly minted
-            // downstream unlocked rewrites remain available.
-            let mut fork_applied_init = applied_targets.clone();
-            for &other in &chosen_indices {
-                if other != idx {
-                    let ot = cands[other].target;
-                    fork_applied_init.insert((ot.rule_idx, ot.tag));
-                }
-            }
-            if let Some(outcome) = run_single_fork(
-                &snap_egraph,
-                root_class,
-                &snap_preserved,
-                &uniforms,
-                &fork_applied_init,
-                cands[idx].target,
-                feats[idx],
-                shape,
-                ce,
-                &horizons,
-                cfg.rollout_step_size,
-                continuation_policy,
-            )? {
-                forks.push(outcome);
-            }
-        }
-        if forks.len() < 2 {
-            continue;
-        }
-
-        // Identify the greedy fork (highest immediate gain per minted node).
-        let greedy_fork_idx = forks
-            .iter()
-            .enumerate()
-            .max_by(|(_, a), (_, b)| a.features.imm_score.total_cmp(&b.features.imm_score))
-            .map_or(0, |(i, _)| i);
-
-        snapshots.push(SnapshotRollout {
-            shader_name: shader_name.to_string(),
-            snapshot_step: total_commits,
-            base_cost,
-            horizons: horizons.clone(),
-            greedy_fork_idx,
-            forks,
-        });
-    }
-
-    Ok(snapshots)
+    .rollouts(shader_name, cfg, Siblings::Available, |_| ())?;
+    Ok(observed.into_iter().map(|r| r.snapshot).collect())
 }
 
 /// Convert sibling forks from each snapshot into matched supervision pairs
@@ -1388,7 +1057,7 @@ pub fn evaluate_pairs_at_horizon(
 pub enum BudgetStopReason {
     /// Reached the caller's exact hard application budget `total_commits == total_budget`.
     BudgetExhausted,
-    /// Reached saturation quiescence (no applicable unapplied rewrites remain).
+    /// No unapplied rewrite on the active frontier changed this graph.
     Quiescence,
 }
 
@@ -1457,114 +1126,6 @@ impl BudgetedRunResult {
     }
 }
 
-/// Rank candidate indices under `policy` for a round of up to `round_cap`
-/// commits when `remaining_budget` applications remain before this round.
-///
-/// For [`BudgetedPolicy::ActionValue`], each slot `slot in 0..round_cap` is
-/// chosen using the exact remaining budget after that slot
-/// (`remaining_budget.saturating_sub(slot + 1)`), so the final application of
-/// any budget is ALWAYS scored at exact `B = 0` (`imm_term`).
-fn select_round_order(
-    cands: &[ProspectiveCandidate],
-    feats: &[MoveFeatures],
-    policy: BudgetedPolicy<'_>,
-    round_cap: usize,
-    remaining_budget: usize,
-) -> Vec<usize> {
-    let n = cands.len();
-    let cmp_tie = |a: usize, b: usize| {
-        cands[a]
-            .target
-            .rule_idx
-            .cmp(&cands[b].target.rule_idx)
-            .then_with(|| cands[a].target.tag.cmp(&cands[b].target.tag))
-    };
-
-    match policy {
-        BudgetedPolicy::Greedy => {
-            let mut order: Vec<usize> = (0..n).collect();
-            order.sort_by(|&a, &b| {
-                feats[b]
-                    .imm_score
-                    .total_cmp(&feats[a].imm_score)
-                    .then_with(|| cmp_tie(a, b))
-            });
-            order
-        }
-        BudgetedPolicy::Fixed75_25 => {
-            let mut by_gain: Vec<usize> = (0..n).collect();
-            by_gain.sort_by(|&a, &b| {
-                feats[b]
-                    .imm_score
-                    .total_cmp(&feats[a].imm_score)
-                    .then_with(|| cmp_tie(a, b))
-            });
-            let mut by_sens: Vec<usize> = (0..n).collect();
-            by_sens.sort_by(|&a, &b| {
-                // `x[3]` is `ln(1 + ||g||_2)`, monotonically equivalent to `||g||_2`.
-                feats[b].x[3]
-                    .total_cmp(&feats[a].x[3])
-                    .then_with(|| cmp_tie(a, b))
-            });
-            let exploit_quota = (round_cap * 3) / 4;
-            let explore_quota = round_cap.saturating_sub(exploit_quota);
-            let mut order = Vec::with_capacity(n);
-            let mut seen = vec![false; n];
-            for &idx in by_gain.iter().take(exploit_quota) {
-                if !seen[idx] {
-                    seen[idx] = true;
-                    order.push(idx);
-                }
-            }
-            let mut added_explore = 0usize;
-            for &idx in &by_sens {
-                if added_explore >= explore_quota {
-                    break;
-                }
-                if !seen[idx] {
-                    seen[idx] = true;
-                    order.push(idx);
-                    added_explore += 1;
-                }
-            }
-            for &idx in &by_gain {
-                if !seen[idx] {
-                    seen[idx] = true;
-                    order.push(idx);
-                }
-            }
-            order
-        }
-        BudgetedPolicy::ActionValue(model) => {
-            let mut order = Vec::with_capacity(n);
-            let mut picked = vec![false; n];
-            let picks = round_cap.min(n);
-            for slot in 0..picks {
-                let rem_after = remaining_budget.saturating_sub(slot + 1) as f32;
-                let best = (0..n)
-                    .filter(|&i| !picked[i])
-                    .max_by(|&a, &b| {
-                        let qa = model.predict_q(&feats[a], rem_after);
-                        let qb = model.predict_q(&feats[b], rem_after);
-                        qa.total_cmp(&qb).then_with(|| cmp_tie(b, a))
-                    })
-                    .unwrap();
-                picked[best] = true;
-                order.push(best);
-            }
-            let rem_tail = remaining_budget.saturating_sub(picks) as f32;
-            let mut rest: Vec<usize> = (0..n).filter(|&i| !picked[i]).collect();
-            rest.sort_by(|&a, &b| {
-                let qa = model.predict_q(&feats[a], rem_tail);
-                let qb = model.predict_q(&feats[b], rem_tail);
-                qb.total_cmp(&qa).then_with(|| cmp_tie(a, b))
-            });
-            order.extend(rest);
-            order
-        }
-    }
-}
-
 /// Run the shared deterministic budgeted optimizer under any [`BudgetedPolicy`].
 ///
 /// Termination is strictly deterministic: stops ONLY when
@@ -1576,150 +1137,13 @@ pub fn run_budgeted_optimizer(
     cfg: BudgetedRunConfig,
     screener: Option<&mut SelfHostedMoveScreener>,
 ) -> Result<BudgetedRunResult, GlobalRefinementError> {
-    let ProgramSpec {
-        arena: orig_arena,
-        root: orig_root,
-        shape,
-    } = program;
-    let t_total = Instant::now();
-    let opt = ProductionBaseline::optimizer(shape);
-    let mut eg = opt.egraph();
-    let witness = insert_with_witness(orig_arena.term(orig_root), &mut eg, Vocabulary::Runtime)?;
-    let root_class = witness.root;
-
-    let mut pos = IncumbentPosition::new_interleaved(
-        eg.graph(),
-        &witness,
-        orig_arena.uniforms().to_vec(),
-        ce,
-    )?;
-    let mut backend = ScreeningBackend::from(screener);
-    let mut applied_targets: HashSet<(RuleIdx, ENodeId)> = HashSet::new();
-    let mut total_commits = 0usize;
-    let mut round_idx = 0usize;
-    let mut passes = Vec::new();
-    let mut decision_rounds = 0usize;
-    let mut top1_flips_from_greedy = 0usize;
-    let mut selected_non_greedy_moves = 0usize;
-
-    let global_cfg = GlobalRefinementConfig {
-        max_passes: 1,
-        refresh_mode: cfg.refresh_mode,
-        screening: ScreeningPolicy::Gradient,
-        split_rejected_batch: cfg.split_rejected_batch,
-        accept_tol: cfg.accept_tol,
-    };
-
-    let mut stop_reason = if cfg.total_budget == 0 {
-        BudgetStopReason::BudgetExhausted
-    } else {
-        BudgetStopReason::Quiescence
-    };
-
-    while total_commits < cfg.total_budget {
-        let remaining = cfg.total_budget - total_commits;
-        let round_cap = cfg.commit_per_round.max(1).min(remaining);
-
-        let (cands, frontier) = pos.propose_candidates_with_frontier(
-            &eg,
-            ce,
-            &applied_targets,
-            &mut backend,
-            round_idx as u64,
-        );
-        if cands.is_empty() {
-            stop_reason = BudgetStopReason::Quiescence;
-            break;
-        }
-
-        let feats: Vec<MoveFeatures> = cands
-            .iter()
-            .map(|c| MoveFeatures::from_candidate(c, &frontier))
-            .collect();
-
-        // Compute Greedy reference ranking for honest flip accounting.
-        let greedy_order =
-            select_round_order(&cands, &feats, BudgetedPolicy::Greedy, round_cap, remaining);
-        let policy_order = select_round_order(&cands, &feats, policy, round_cap, remaining);
-
-        if cands.len() >= 2 {
-            decision_rounds += 1;
-            let g0 = cands[greedy_order[0]].target;
-            let p0 = cands[policy_order[0]].target;
-            if (g0.rule_idx, g0.tag) != (p0.rule_idx, p0.tag) {
-                top1_flips_from_greedy += 1;
-            }
-        }
-        let greedy_top_set: HashSet<(RuleIdx, ENodeId)> = greedy_order
-            .iter()
-            .take(round_cap)
-            .map(|&i| (cands[i].target.rule_idx, cands[i].target.tag))
-            .collect();
-
-        let mut committed_this_round = 0usize;
-        for idx in policy_order {
-            if committed_this_round >= round_cap || total_commits >= cfg.total_budget {
-                break;
-            }
-            let t = cands[idx].target;
-            let key = (t.rule_idx, t.tag);
-            if applied_targets.insert(key) {
-                if eg.apply_single_rule(t.rule_idx, t.class_id, t.tag) {
-                    total_commits += 1;
-                    committed_this_round += 1;
-                    pos.counters_mut().rewrites_committed += 1;
-                    if !greedy_top_set.contains(&key) {
-                        selected_non_greedy_moves += 1;
-                    }
-                } else {
-                    pos.counters_mut().rewrites_failed_apply += 1;
-                }
-            }
-        }
-
-        if committed_this_round == 0 {
-            stop_reason = BudgetStopReason::Quiescence;
-            break;
-        }
-
-        pos.reconcile_after_expansion(eg.graph(), root_class, ce)?;
-        let mut round_visited = HashSet::new();
-        round_visited.insert(pos.sigma().to_vec());
-        let mut round_stop = StopReason::MaxPasses;
-        let _ = pos.global_pass(
-            ce,
-            &global_cfg,
-            &mut backend,
-            &mut round_visited,
-            round_idx,
-            &mut passes,
-            &mut round_stop,
-        );
-        round_idx += 1;
-
-        if total_commits >= cfg.total_budget {
-            stop_reason = BudgetStopReason::BudgetExhausted;
-            break;
-        }
+    let (result, ()) = BudgetedSearch {
+        program,
+        evaluator: ce,
+        policy,
     }
-
-    let initial_cost = pos.initial_cost();
-    let final_cost = pos.current_cost();
-    let counters = pos.counters();
-    let final_classes = eg.graph().num_classes();
-    Ok(BudgetedRunResult {
-        final_circuit: pos.into_circuit(),
-        final_classes,
-        initial_cost,
-        final_cost,
-        total_commits,
-        stop_reason,
-        counters,
-        decision_rounds,
-        top1_flips_from_greedy,
-        selected_non_greedy_moves,
-        total_us: t_total.elapsed().as_nanos() as f64 / 1000.0,
-    })
+    .run(cfg, screener, |_| ())?;
+    Ok(result)
 }
 
 /// Budget-conditioned optimizer guided by a learned [`ActionValueModel`]

@@ -23,7 +23,6 @@
 use std::io::{self, Write};
 use std::time::Instant;
 
-use pixelflow_codegen::emit::compile as jit_compile;
 use pixelflow_ir::{ExprArena, ExprId, LatticeShape};
 use pixelflow_pipeline::circuit_eval::{CircuitMatrixCircuitEval, RefreshMode};
 use pixelflow_pipeline::factor_pgo::{
@@ -34,6 +33,7 @@ use pixelflow_pipeline::global_refinement::{
     ProductionBaseline, RefinementResult, ScreeningPolicy, SequentialConfig, StopReason,
     run_global_refinement, run_interleaved_refinement, run_sequential_refinement,
 };
+use pixelflow_pipeline::jit_bench::BenchSession;
 use pixelflow_pipeline::self_hosted_engine::SelfHostedMoveScreener;
 use pixelflow_pipeline::unified_optimizer::{UnifiedOptConfig, run_unified_circuit_optimizer};
 use pixelflow_search::egraph::EGraph;
@@ -52,161 +52,9 @@ const INTERLEAVED_ROUNDS: usize = 9;
 
 const RANDOM_SEEDS: [u64; 3] = [101, 202, 303];
 
-// ── Numerical Check & Interleaved Timing ────────────────────────────────────
-
-#[derive(Clone, Copy, Debug)]
-struct NumCheck {
-    max_abs: f32,
-    max_rel: f32,
-    nonfinite_mismatches: usize,
-}
-
-fn check_full_pixels(reference: &[f32], cand: &[f32]) -> NumCheck {
-    let mut max_abs = 0.0f32;
-    let mut max_rel = 0.0f32;
-    let mut nonfinite_mismatches = 0usize;
-    for (&r, &c) in reference.iter().zip(cand.iter()) {
-        if !r.is_finite() || !c.is_finite() {
-            if !(r.is_nan() && c.is_nan())
-                && !(r.is_infinite() && c.is_infinite() && r.signum() == c.signum())
-            {
-                nonfinite_mismatches += 1;
-            }
-            continue;
-        }
-        let abs = (r - c).abs();
-        let rel = abs / (1.0 + r.abs().max(c.abs()));
-        if abs > max_abs {
-            max_abs = abs;
-        }
-        if rel > max_rel {
-            max_rel = rel;
-        }
-    }
-    NumCheck {
-        max_abs,
-        max_rel,
-        nonfinite_mismatches,
-    }
-}
-
-fn median_and_iqr(mut v: Vec<f64>) -> (f64, f64) {
-    v.sort_by(|a, b| a.total_cmp(b));
-    let n = v.len();
-    let med = v[n / 2];
-    let q1 = v[n / 4];
-    let q3 = v[(3 * n) / 4];
-    (med, q3 - q1)
-}
-
-#[derive(Clone, Copy, Debug)]
-struct InterleavedTiming {
-    median_ns: f64,
-    iqr_ns: f64,
-    num: NumCheck,
-}
-
-/// Compile every variant upfront, verify ALL 4,096 pixels against variant 0 (Source),
-/// calibrate one shared rep count, and measure all variants in randomized interleaved
-/// order across `INTERLEAVED_ROUNDS` rounds.
-fn bench_interleaved_pool(
-    variants: &[(ExprArena, ExprId)],
-    shape: LatticeShape,
-    seed: u64,
-) -> Vec<InterleavedTiming> {
-    let stride = shape.extent()[0] as usize;
-    let total_pixels = (shape.extent()[0] * shape.extent()[1]) as usize;
-    let origin = [0.0f32, 0.0f32];
-
-    let compiled: Vec<_> = variants
-        .iter()
-        .map(|(a, r)| {
-            let ck = jit_compile(a, *r, shape).expect("jit compile failed");
-            let u: Vec<f32> = a
-                .uniforms()
-                .iter()
-                .map(|d| d.default.expect("benchmark requires a bound uniform"))
-                .collect();
-            (ck, u)
-        })
-        .collect();
-
-    let mut out = vec![0.0f32; total_pixels];
-    let mut ref_pixels = Vec::new();
-    let mut checks = Vec::with_capacity(compiled.len());
-
-    // Warm up every compiled kernel once & capture full 4,096-pixel reference check.
-    for (i, (ck, u)) in compiled.iter().enumerate() {
-        let ctx = [u.as_ptr(), origin.as_ptr()];
-        for _ in 0..2 {
-            unsafe { ck.code.call(ctx.as_ptr(), out.as_mut_ptr(), stride) };
-        }
-        if i == 0 {
-            ref_pixels = out.clone();
-            checks.push(NumCheck {
-                max_abs: 0.0,
-                max_rel: 0.0,
-                nonfinite_mismatches: 0,
-            });
-        } else {
-            checks.push(check_full_pixels(&ref_pixels, &out));
-        }
-    }
-
-    // Calibrate one shared rep count from variant 0 (~300 µs per measurement).
-    let mut reps = 2usize;
-    {
-        let (ref ck0, ref u0) = compiled[0];
-        let ctx = [u0.as_ptr(), origin.as_ptr()];
-        loop {
-            let t0 = Instant::now();
-            for _ in 0..reps {
-                unsafe { ck0.code.call(ctx.as_ptr(), out.as_mut_ptr(), stride) };
-            }
-            if t0.elapsed().as_nanos() as u64 >= 300_000 || reps >= 4096 {
-                break;
-            }
-            reps *= 2;
-        }
-    }
-
-    let mut samples: Vec<Vec<f64>> = vec![Vec::with_capacity(INTERLEAVED_ROUNDS); compiled.len()];
-    let mut order: Vec<usize> = (0..compiled.len()).collect();
-    let mut rng = seed | 1;
-
-    for _round in 0..INTERLEAVED_ROUNDS {
-        // Fisher-Yates shuffle variant order every round!
-        for i in (1..order.len()).rev() {
-            rng ^= rng << 13;
-            rng ^= rng >> 7;
-            rng ^= rng << 17;
-            order.swap(i, (rng as usize) % (i + 1));
-        }
-        for &idx in &order {
-            let (ref ck, ref u) = compiled[idx];
-            let ctx = [u.as_ptr(), origin.as_ptr()];
-            let t0 = Instant::now();
-            for _ in 0..reps {
-                unsafe { ck.code.call(ctx.as_ptr(), out.as_mut_ptr(), stride) };
-            }
-            samples[idx].push(t0.elapsed().as_nanos() as f64 / (reps * total_pixels) as f64);
-        }
-    }
-    std::hint::black_box(&out);
-
-    samples
-        .into_iter()
-        .zip(checks)
-        .map(|(s, num)| {
-            let (median_ns, iqr_ns) = median_and_iqr(s);
-            InterleavedTiming {
-                median_ns,
-                iqr_ns,
-                num,
-            }
-        })
-        .collect()
-}
+#[path = "support/lattice_table.rs"]
+mod lattice_table;
+use lattice_table::{InterleavedTiming, bench_interleaved_pool};
 
 fn stop_short(s: StopReason) -> &'static str {
     match s {
@@ -234,6 +82,7 @@ struct EvalShader {
 }
 
 fn main() {
+    let mut session = BenchSession::new();
     let shape = LatticeShape::new([LATTICE_W, LATTICE_H]);
     let vocab = OpVocab::build();
     let cache = KernelSummaryCache::new();
@@ -250,8 +99,13 @@ fn main() {
     );
 
     // 2. Train frozen evaluator on strictly disjoint 15-program corpus.
-    let (trained_eval, n_pairs, train_s) =
-        train_disjoint_value_model(2026_0013, &build_training_programs(), &vocab, shape);
+    let (trained_eval, n_pairs, train_s) = train_disjoint_value_model(
+        &mut session,
+        2026_0013,
+        &build_training_programs(),
+        &vocab,
+        shape,
+    );
     println!(
         "[Train]    15 strictly disjoint programs (5 Named + 5 Bezier + 4 ShaderToy[0..4] + 1 branching) -> {} pairs, {} epochs in {:.2}s.\n",
         n_pairs, TRAIN_EPOCHS, train_s
@@ -560,7 +414,13 @@ fn main() {
             (ia, ir),
         ];
 
-        let timings = bench_interleaved_pool(&pool, shape, 0xE13_0000 + outcomes.len() as u64);
+        let timings = bench_interleaved_pool(
+            &mut session,
+            &pool,
+            shape,
+            0xE13_0000 + outcomes.len() as u64,
+            INTERLEAVED_ROUNDS,
+        );
 
         outcomes.push(ShaderOutcome {
             name: sh.name,

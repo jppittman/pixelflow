@@ -15,10 +15,23 @@ pub(super) fn seed(
         graph.admit_unit(key, variance);
     }
     let root = with_expansions(job.term, job.alternatives, graph)?;
+    Ok(seed_chains(
+        graph,
+        root,
+        !job.alternatives.is_empty(),
+        policy,
+    ))
+}
+
+pub(super) fn seed_chains(
+    graph: &mut EGraph,
+    root: EClassId,
+    mut changed: bool,
+    policy: (&Exploration, &Trace),
+) -> EClassId {
     // Snapshot chain heads before adding any synthetic selects. A suffix
     // used only as the next miss belongs to its enclosing chain.
     let heads = chain_heads(graph, root);
-    let mut changed = !job.alternatives.is_empty();
     for head in heads {
         if let Some(other) = factor_demand(graph, head, policy) {
             graph.union(head, other);
@@ -28,7 +41,7 @@ pub(super) fn seed(
     if changed {
         graph.rebuild();
     }
-    Ok(graph.find(root))
+    graph.find(root)
 }
 
 fn chain_heads(graph: &EGraph, root: EClassId) -> Vec<EClassId> {
@@ -234,6 +247,12 @@ mod tests {
                 },
             );
             let (a, r) = dag.to_arena(problem.egraph());
+            let model = crate::egraph::decision::SearchModel::from_cost_model(costs);
+            let mut opt = runtime_optimizer(shape).model(&model);
+            let (mut graph, witness) = crate::runtime::seed_with_witness(term, &opt).unwrap();
+            let selected = opt.run(&mut graph, witness.root);
+            let (probe, root) = selected.to_arena(&graph, witness.root);
+            assert_eq!(a.term(r).canonical(), probe.term(root).canonical());
             guard(&a, r, depth)
         };
         assert_eq!(choose(1), OpKind::BitOr);

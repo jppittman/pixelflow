@@ -41,7 +41,7 @@ use pixelflow_ir::arena::UniformDecl;
 use pixelflow_ir::{ExprArena, ExprId, LatticeShape, Lit};
 use pixelflow_search::egraph::{
     Declined, EClassId, EGraph, ENode, ENodeId, InsertedWitness, Optimized, Optimizer,
-    RewriteTarget, RuleIdx, Saturation, Vocabulary, insert_with_witness,
+    RewriteTarget, RuleIdx, Saturation,
 };
 
 use crate::circuit_eval::{
@@ -179,6 +179,8 @@ pub struct ProductionBaseline {
     pub graph: EGraph,
     pub witness: InsertedWitness,
     pub selected: Optimized,
+    /// The selected expression, in caller slots, before derivative lowering.
+    /// The native compiler legalizes derivatives on the way to emission.
     pub arena: ExprArena,
     pub root: ExprId,
     /// Graph setup, insertion and saturation.
@@ -201,8 +203,7 @@ impl ProductionBaseline {
     pub fn measure(source: pixelflow_ir::Term<'_>, shape: LatticeShape) -> Result<Self, Declined> {
         let start = Instant::now();
         let mut optimizer = Self::optimizer(shape);
-        let mut eg = optimizer.egraph();
-        let witness = insert_with_witness(source, &mut eg, Vocabulary::Runtime)?;
+        let (mut eg, witness) = pixelflow_search::runtime::seed_with_witness(source, &optimizer)?;
         let stats = optimizer.saturate_term(&mut eg);
         let graph = eg.into_graph();
         let saturation = start.elapsed();
@@ -210,6 +211,10 @@ impl ProductionBaseline {
         let start = Instant::now();
         let selected = optimizer.extract(&graph, witness.root, stats);
         let (arena, root) = selected.to_arena(&graph, witness.root);
+        // Keep the raw selection for its witness. As in a fresh runtime job,
+        // name every surviving argument in the caller's original slots.
+        let env = source.env();
+        let (arena, root) = arena.relink(root, &env.buffers, &env.uniforms);
         let extraction = start.elapsed();
         Ok(Self {
             graph,
@@ -1372,6 +1377,11 @@ impl<'a> IncumbentPosition<'a> {
     }
 
     #[inline]
+    pub(crate) fn circuit(&self) -> &Circuit {
+        &self.state.circuit
+    }
+
+    #[inline]
     pub(crate) fn into_circuit(self) -> Circuit {
         self.state.circuit
     }
@@ -2353,8 +2363,8 @@ pub fn run_interleaved_refinement(
 ) -> Result<InterleavedRunResult, GlobalRefinementError> {
     let t_total = Instant::now();
     let opt = ProductionBaseline::optimizer(shape);
-    let mut eg = opt.egraph();
-    let witness = insert_with_witness(orig_arena.term(orig_root), &mut eg, Vocabulary::Runtime)?;
+    let (mut eg, witness) =
+        pixelflow_search::runtime::seed_with_witness(orig_arena.term(orig_root), &opt)?;
     let root_class = witness.root;
 
     let mut pos = IncumbentPosition::new_interleaved(
@@ -2463,6 +2473,7 @@ mod tests {
     use crate::circuit_eval::CompoundCircuitDiff;
     use crate::factor_pgo::{CircuitMatrixEvaluator, KernelSummaryCache, OpVocab};
     use pixelflow_ir::OpKind;
+    use pixelflow_search::egraph::{Vocabulary, insert_with_witness};
 
     #[test]
     fn timed_production_matches_runtime_extraction() {
@@ -2477,18 +2488,72 @@ mod tests {
         {
             let source = kernel.term();
             let baseline = ProductionBaseline::measure(source, shape).expect("production baseline");
+            let before = (baseline.graph.node_count(), baseline.graph.num_classes());
+            let (from_prefix, id) = ProductionBaseline::optimizer(shape)
+                .extract_prefix(&baseline.graph, baseline.witness.root);
+            assert_eq!(
+                before,
+                (baseline.graph.node_count(), baseline.graph.num_classes())
+            );
+            let env = source.env();
+            let (from_prefix, id) = from_prefix.relink(id, &env.buffers, &env.uniforms);
+            assert_eq!(
+                from_prefix.term(id).canonical(),
+                baseline.arena.term(baseline.root).canonical(),
+                "prefix settlement differs on {name}"
+            );
+            assert_eq!(from_prefix.uniforms(), baseline.arena.uniforms());
             let actual = pixelflow_search::runtime::optimize_runtime_with_search(
                 source,
                 shape,
                 pixelflow_codegen::platform_search_model(),
             )
             .expect("runtime extraction refused fixture");
+            let (lowered, id) =
+                pixelflow_ir::passes::lower_dwrt_owned(&baseline.arena, baseline.root)
+                    .expect("could not lower selected expression");
             assert_eq!(
-                baseline.arena.term(baseline.root).canonical().key,
-                actual.0.term(actual.1).canonical().key,
+                lowered.uniforms(),
+                actual.0.uniforms(),
+                "slot order on {name}"
+            );
+            assert_eq!(
+                lowered.term(id).canonical(),
+                actual.0.term(actual.1).canonical(),
                 "runtime selection differs on {name}"
             );
         }
+    }
+
+    #[test]
+    fn production_preserves_the_native_callers_unused_and_reordered_slots() {
+        use pixelflow_ir::Uniform;
+        let mut source = ExprArena::new();
+        let _spare = source.declare_uniform(Uniform::new(7.0).decl());
+        let a = source.declare_uniform(Uniform::new(5.0).decl());
+        let b = source.declare_uniform(Uniform::new(3.0).decl());
+        let lhs = source.push_uniform(b);
+        let rhs = source.push_uniform(a);
+        let root = source.push_binary(OpKind::Sub, lhs, rhs);
+        let term = source.term(root);
+        let shape = LatticeShape::new([64, 64]);
+        let selected = ProductionBaseline::measure(term, shape).expect("production baseline");
+        let runtime = pixelflow_search::runtime::optimize_runtime_with_search(
+            term,
+            shape,
+            pixelflow_codegen::platform_search_model(),
+        )
+        .expect("runtime extraction");
+        let (actual, id) = runtime.as_ref();
+        assert_eq!(actual.uniforms(), source.uniforms());
+        assert_eq!(selected.arena.uniforms(), actual.uniforms());
+        let expected = pixelflow_codegen::emit::compile(actual, *id, shape).expect("runtime code");
+        let measured = pixelflow_codegen::emit::compile(&selected.arena, selected.root, shape)
+            .expect("baseline code");
+        assert!(
+            expected.code.as_bytes() == measured.code.as_bytes(),
+            "different native slot loads"
+        );
     }
 
     #[test]

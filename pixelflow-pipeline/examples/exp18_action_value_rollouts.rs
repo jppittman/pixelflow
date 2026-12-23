@@ -1,9 +1,9 @@
 //! Backprop PGO v2 — Experiment 18: Budget-Conditioned Action-Value `Q(E, r, B)`
 //! via Forked-Rollout Self-Play.
 //!
-//! This control fits circuit-cost differences with unchosen sibling moves
-//! excluded from the continuation. The final execution benchmark times native
-//! code. These training labels do not measure the hardware cost of each fork.
+//! This control fits circuit-cost differences. Each fork starts from the
+//! same state and runs independently for each remaining budget. All other
+//! legal moves remain available. Only final execution uses hardware timing.
 //!
 //! Caller supplies a hard deterministic application budget `B`. Termination is
 //! strictly deterministic: stop ONLY on quiescence or `remaining_budget == 0`.
@@ -23,7 +23,6 @@
 use std::io::{self, Write};
 use std::time::Instant;
 
-use pixelflow_codegen::emit::compile as jit_compile;
 use pixelflow_ir::{ExprArena, ExprId, LatticeShape};
 use pixelflow_pipeline::action_value::{
     ActionValueFitConfig, ActionValueModel, BudgetStopReason, BudgetedPolicy, BudgetedRunConfig,
@@ -34,13 +33,14 @@ use pixelflow_pipeline::action_value::{
 };
 use pixelflow_pipeline::circuit_eval::CircuitMatrixCircuitEval;
 use pixelflow_pipeline::factor_pgo::{KernelSummaryCache, OpVocab};
+use pixelflow_pipeline::jit_bench::BenchSession;
 
 #[path = "support/lattice_fixtures.rs"]
 mod lattice_fixtures;
 
 #[path = "support/lattice_training.rs"]
 mod lattice_training;
-use lattice_training::{build_training_programs, check_pixels_rel, train_disjoint_value_model};
+use lattice_training::{build_training_programs, train_disjoint_value_model};
 
 const LATTICE_W: u32 = 64;
 const LATTICE_H: u32 = 64;
@@ -48,96 +48,6 @@ const INTERLEAVED_ROUNDS: usize = 9;
 
 const EVAL_BUDGETS: [usize; 3] = [4, 16, 48];
 const COMMIT_PER_ROUND: usize = 4;
-
-fn interleaved_jit_bench(
-    variants: &[(ExprArena, ExprId)],
-    shape: LatticeShape,
-    seed: u64,
-) -> (Vec<f64>, Vec<f32>, usize) {
-    let stride = shape.extent()[0] as usize;
-    let total_pixels = (shape.extent()[0] * shape.extent()[1]) as usize;
-    let origin = [0.0f32, 0.0f32];
-
-    let compiled: Vec<_> = variants
-        .iter()
-        .map(|(a, r)| {
-            let ck = jit_compile(a, *r, shape).expect("jit compile failed");
-            let u: Vec<f32> = a
-                .uniforms()
-                .iter()
-                .map(|d| d.default.expect("benchmark requires a bound uniform"))
-                .collect();
-            (ck, u)
-        })
-        .collect();
-
-    let mut out = vec![0.0f32; total_pixels];
-    let mut ref_px = Vec::new();
-    let mut rels = Vec::with_capacity(compiled.len());
-    let mut nonfinite = 0usize;
-
-    for (i, (ck, u)) in compiled.iter().enumerate() {
-        let ctx = [u.as_ptr(), origin.as_ptr()];
-        for _ in 0..2 {
-            unsafe { ck.code.call(ctx.as_ptr(), out.as_mut_ptr(), stride) };
-        }
-        if i == 0 {
-            ref_px = out.clone();
-            rels.push(0.0);
-        } else {
-            let (rel, nf) = check_pixels_rel(&ref_px, &out);
-            nonfinite += nf;
-            rels.push(rel);
-        }
-    }
-
-    let mut reps = 2usize;
-    {
-        let (ref ck0, ref u0) = compiled[0];
-        let ctx = [u0.as_ptr(), origin.as_ptr()];
-        loop {
-            let t0 = Instant::now();
-            for _ in 0..reps {
-                unsafe { ck0.code.call(ctx.as_ptr(), out.as_mut_ptr(), stride) };
-            }
-            if t0.elapsed().as_nanos() as u64 >= 300_000 || reps >= 4096 {
-                break;
-            }
-            reps *= 2;
-        }
-    }
-
-    let mut samples: Vec<Vec<f64>> = vec![Vec::with_capacity(INTERLEAVED_ROUNDS); compiled.len()];
-    let mut order: Vec<usize> = (0..compiled.len()).collect();
-    let mut rng = seed | 1;
-    for _ in 0..INTERLEAVED_ROUNDS {
-        for i in (1..order.len()).rev() {
-            rng ^= rng << 13;
-            rng ^= rng >> 7;
-            rng ^= rng << 17;
-            order.swap(i, (rng as usize) % (i + 1));
-        }
-        for &idx in &order {
-            let (ref ck, ref u) = compiled[idx];
-            let ctx = [u.as_ptr(), origin.as_ptr()];
-            let t0 = Instant::now();
-            for _ in 0..reps {
-                unsafe { ck.code.call(ctx.as_ptr(), out.as_mut_ptr(), stride) };
-            }
-            samples[idx].push(t0.elapsed().as_nanos() as f64 / (reps * total_pixels) as f64);
-        }
-    }
-    std::hint::black_box(&out);
-
-    let medians = samples
-        .into_iter()
-        .map(|mut s| {
-            s.sort_by(|a, b| a.total_cmp(b));
-            s[s.len() / 2]
-        })
-        .collect();
-    (medians, rels, nonfinite)
-}
 
 fn build_held_out_shaders() -> Vec<(&'static str, ExprArena, ExprId)> {
     let held_raw = lattice_fixtures::evaluation().map(|(name, _, k)| (name, k));
@@ -237,6 +147,7 @@ fn geomean(vals: &[f64]) -> f64 {
 }
 
 fn main() {
+    let mut session = BenchSession::new();
     let shape = LatticeShape::new([LATTICE_W, LATTICE_H]);
     let vocab = OpVocab::build();
     let cache = KernelSummaryCache::new();
@@ -252,7 +163,7 @@ fn main() {
     let train_progs = build_training_programs();
     let held_shaders = build_held_out_shaders();
     let (v_eval, n_v_pairs, v_train_s) =
-        train_disjoint_value_model(2026_0018, &train_progs, &vocab, shape);
+        train_disjoint_value_model(&mut session, 2026_0018, &train_progs, &vocab, shape);
     println!(
         "[Step 1] Budget-free V(P) trained on {} disjoint programs -> {} pairs in {:.2}s.",
         train_progs.len(),
@@ -511,10 +422,27 @@ fn main() {
             let (fa, fr) = r_fixed.try_materialize_once().unwrap();
             let (qa, qr) = r_q.try_materialize_once().unwrap();
 
-            let variants = vec![(orig_a.clone(), *orig_r), (ga, gr), (fa, fr), (qa, qr)];
+            let variants = [(orig_a.clone(), *orig_r), (ga, gr), (fa, fr), (qa, qr)];
             let seed = 0x51A7_0000u64 ^ ((budget as u64) << 16) ^ (sidx as u64);
-            let (medians, rels, nf) = interleaved_jit_bench(&variants, shape, seed);
-            let max_rel = rels.into_iter().fold(0.0f32, f32::max);
+            let run = session
+                .interleave_lattice(
+                    variants.iter().map(|(a, r)| (a, *r)),
+                    shape,
+                    seed,
+                    INTERLEAVED_ROUNDS,
+                )
+                .unwrap_or_else(|e| panic!("benchmark failed for {name}: {e}"));
+            let medians = run
+                .timings
+                .iter()
+                .map(|t| t.summarize(..).0)
+                .collect::<Vec<_>>();
+            let max_rel = run
+                .timings
+                .iter()
+                .map(|t| t.num.max_rel)
+                .fold(0.0f32, f32::max);
+            let nf = run.timings.iter().map(|t| t.num.nonfinite_mismatches).sum();
 
             all_rows.push(PolicyShaderRow {
                 shader: name,
@@ -552,12 +480,36 @@ fn main() {
         worst_rel_err
     );
 
+    // A single common test set across arms and budgets. Publish every
+    // exclusion so a fast, numerically discrepant arm cannot claim a win.
+    let mut excluded = std::collections::BTreeSet::new();
+    assert_eq!(all_rows.len(), held_shaders.len() * EVAL_BUDGETS.len());
+    for row in &all_rows {
+        if !lattice_training::passes_screen(row.max_rel_err, row.nonfinite) {
+            eprintln!(
+                "[Screen] excluding {} across budgets: B={} max_rel={} nonfinite_mismatches={}",
+                row.shader, row.budget, row.max_rel_err, row.nonfinite
+            );
+            excluded.insert(row.shader);
+        }
+    }
+    all_rows.retain(|r| !excluded.contains(r.shader));
+    let eligible = held_shaders.len() - excluded.len();
+    assert!(
+        eligible > 0,
+        "no shaders passed the common numerical screen"
+    );
+    println!(
+        "[Screen] {eligible}/{} shaders passed across all arms and budgets. Passing samples cannot prove equivalence.",
+        held_shaders.len()
+    );
+
     // -------------------------------------------------------------------------
     // TABLE 3: Held-Out Fixed-Budget Summary across B in {4, 16, 48}
     // -------------------------------------------------------------------------
     println!("{}", "=".repeat(124));
     println!(
-        "TABLE 3 — HELD-OUT FIXED-BUDGET EVALUATION (12 Disjoint Shaders, Interleaved 64x64 Apple Silicon JIT)"
+        "TABLE 3 — HELD-OUT FIXED-BUDGET EVALUATION ({eligible} Eligible Shaders, Interleaved 64x64 Native JIT)"
     );
     println!("{}", "=".repeat(124));
     println!(
@@ -576,6 +528,7 @@ fn main() {
 
     for &budget in &EVAL_BUDGETS {
         let rows: Vec<&PolicyShaderRow> = all_rows.iter().filter(|r| r.budget == budget).collect();
+        assert_eq!(rows.len(), eligible);
         let n = rows.len() as f64;
         let src_v: f64 = rows.iter().map(|r| r.source_cost).sum::<f64>() / n;
         let src_ns_geo = geomean(&rows.iter().map(|r| r.source_ns).collect::<Vec<_>>());
