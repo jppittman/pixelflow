@@ -980,31 +980,65 @@ pub fn collect_forked_rollouts_with_policy(
     Ok(observed.into_iter().map(|r| r.snapshot).collect())
 }
 
-/// Convert sibling forks from each snapshot into matched supervision pairs
-/// `(r_j, r_k, B) -> Δy_{j,k}(B) = (cost(k, B) - cost(j, B)) / base_cost`.
-#[must_use]
-pub fn build_matched_pairs(snapshots: &[SnapshotRollout]) -> Vec<ForkPair> {
-    let mut pairs = Vec::new();
-    for snap in snapshots {
-        let base = snap.base_cost.max(1e-9);
-        let k = snap.forks.len();
-        for (hi, &b) in snap.horizons.iter().enumerate() {
-            for i in 0..k {
-                for j in (i + 1)..k {
-                    let ci = snap.forks[i].costs_by_horizon[hi];
-                    let cj = snap.forks[j].costs_by_horizon[hi];
-                    let delta_y = ((cj - ci) / base) as f32;
-                    pairs.push(ForkPair {
-                        move_a: snap.forks[i].features,
-                        move_b: snap.forks[j].features,
-                        budget: b as f32,
-                        delta_y,
-                    });
-                }
-            }
+/// One decision, with two candidate applications and a common remaining
+/// budget. Both the proxy and the physical experiment enumerate these
+/// comparisons in the same order and use the same label orientation.
+pub struct SiblingComparison<'a> {
+    pub horizon: usize,
+    pub left: usize,
+    pub right: usize,
+    snapshot: &'a SnapshotRollout,
+}
+
+impl SiblingComparison<'_> {
+    /// Positive means the left continuation costs less at this horizon.
+    #[must_use]
+    pub fn label(&self, left: f64, right: f64, base: f64) -> ForkPair {
+        assert!(
+            base.is_finite() && base > 0.,
+            "invalid comparison baseline {base}"
+        );
+        let delta_y = ((right - left) / base) as f32;
+        assert!(delta_y.is_finite(), "nonfinite sibling advantage");
+        ForkPair {
+            move_a: self.snapshot.forks[self.left].features,
+            move_b: self.snapshot.forks[self.right].features,
+            budget: self.snapshot.horizons[self.horizon] as f32,
+            delta_y,
         }
     }
-    pairs
+
+    fn circuit_label(&self) -> ForkPair {
+        let cost = |i: usize| self.snapshot.forks[i].costs_by_horizon[self.horizon];
+        self.label(cost(self.left), cost(self.right), self.snapshot.base_cost)
+    }
+}
+
+impl SnapshotRollout {
+    /// Each unordered pair occurs once per horizon and never across snapshots.
+    pub fn comparisons(&self) -> impl Iterator<Item = SiblingComparison<'_>> {
+        let n = self.forks.len();
+        (0..self.horizons.len()).flat_map(move |horizon| {
+            (0..n).flat_map(move |left| {
+                (left + 1..n).map(move |right| SiblingComparison {
+                    snapshot: self,
+                    horizon,
+                    left,
+                    right,
+                })
+            })
+        })
+    }
+}
+
+/// Convert sibling forks into matched supervision pairs for the circuit control.
+#[must_use]
+pub fn build_matched_pairs(snapshots: &[SnapshotRollout]) -> Vec<ForkPair> {
+    snapshots
+        .iter()
+        .flat_map(SnapshotRollout::comparisons)
+        .map(|c| c.circuit_label())
+        .collect()
 }
 
 /// Evaluate pairwise ranking accuracy (on non-tied pairs `|Δy| > tol`) and
@@ -1201,6 +1235,36 @@ mod tests {
             raw_cost: 10.0,
             minted_nodes: 1,
         }
+    }
+
+    #[test]
+    fn matched_labels_preserve_orientation_and_remaining_budget() {
+        let fork = |imm, costs| ForkOutcome {
+            features: synthetic_move(imm, 1., 0.),
+            costs_by_horizon: costs,
+            continuation_commits: 4,
+            commits_by_horizon: vec![0, 4],
+        };
+        let snap = SnapshotRollout {
+            shader_name: String::from("test"),
+            snapshot_step: 3,
+            base_cost: 8.,
+            horizons: vec![0, 4],
+            greedy_fork_idx: 0,
+            forks: vec![fork(0.5, vec![2., 6.]), fork(0.25, vec![6., 4.])],
+        };
+        let pairs = build_matched_pairs(std::slice::from_ref(&snap));
+        assert_eq!(pairs.len(), 2);
+        assert_eq!((pairs[0].budget, pairs[0].delta_y), (0., 0.5));
+        assert_eq!((pairs[1].budget, pairs[1].delta_y), (4., -0.25));
+        let first = snap
+            .comparisons()
+            .next()
+            .expect("first comparison")
+            .label(5., 3., 8.);
+        assert_eq!(first.move_a.imm_score, 0.5);
+        assert_eq!(first.move_b.imm_score, 0.25);
+        assert_eq!(first.delta_y, -0.25);
     }
 
     #[test]
