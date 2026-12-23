@@ -62,7 +62,7 @@ pub fn cost_model() -> &'static pixelflow_search::egraph::CostModel {
 /// derived cache/call matrix.
 #[allow(dead_code)]
 #[must_use]
-pub(crate) fn search_model() -> &'static pixelflow_search::egraph::decision::SearchModel {
+pub fn search_model() -> &'static pixelflow_search::egraph::decision::SearchModel {
     static MODEL: std::sync::LazyLock<pixelflow_search::egraph::decision::SearchModel> =
         std::sync::LazyLock::new(|| {
             pixelflow_search::egraph::decision::SearchModel::from_cost_model(cost_model().clone())

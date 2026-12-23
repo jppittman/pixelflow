@@ -20,9 +20,10 @@ use pixelflow_ir::{ExprArena, ExprData, ExprId, LatticeShape};
 use pixelflow_pipeline::bitsliced_extract::BitSlicedEGraph;
 use pixelflow_pipeline::circuit_eval::{Circuit, CircuitMatrixCircuitEval};
 use pixelflow_pipeline::factor_pgo::{CircuitMatrixEvaluator, KernelSummaryCache, OpVocab};
+use pixelflow_pipeline::global_refinement::ProductionBaseline;
 use pixelflow_pipeline::shader_bench::named_shadertoy_kernel;
 use pixelflow_pipeline::unified_optimizer::{UnifiedOptConfig, run_unified_circuit_optimizer};
-use pixelflow_search::egraph::{CostModel, EGraph, Optimizer, Vocabulary, extract, insert};
+use pixelflow_search::egraph::{CostModel, EGraph};
 
 const LATTICE_W: u32 = 64;
 const LATTICE_H: u32 = 64;
@@ -307,7 +308,7 @@ fn time_interleaved(
 
 fn main() {
     let shape = LatticeShape::new([LATTICE_W, LATTICE_H]);
-    let prior = CostModel::latency_prior();
+    let prior = pixelflow_codegen::platform_cost_model();
     let vocab = OpVocab::build();
     let eval = CircuitMatrixEvaluator::new(&vocab, 2026);
     let cache = KernelSummaryCache::new();
@@ -364,14 +365,16 @@ fn main() {
         let (unif_a, unif_r, st_unif) =
             run_unified_circuit_optimizer(orig_a, *orig_r, shape, &ce, cfg_norm).unwrap();
 
-        // 4. Production DP (merged PR #1620)
-        let mut opt = Optimizer::production().for_lattice(shape);
-        let mut eg = opt.egraph();
-        let rc = insert(orig_a.term(*orig_r), &mut eg, Vocabulary::Runtime).unwrap();
-        let opt_out = opt.run(&mut eg, rc);
-        let g = eg.into_graph();
-        let (prod_minted, prod_canon, prod_enodes) = egraph_counters(&g, rc, &prior);
-        let (prod_a, prod_r, _) = extract(&g, rc, &prior);
+        let ProductionBaseline {
+            graph: g,
+            witness,
+            selected: opt_out,
+            arena: prod_a,
+            root: prod_r,
+            ..
+        } = ProductionBaseline::measure(orig_a.term(*orig_r), shape)
+            .expect("production extraction");
+        let (prod_minted, prod_canon, prod_enodes) = egraph_counters(&g, witness.root, prior);
 
         println!("--- {name} ---");
         println!(

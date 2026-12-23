@@ -20,9 +20,9 @@ use pixelflow_pipeline::finite_compiler_passes::{
     BitMatrixCapacity, SelfHostedBitMatrixReachability, SelfHostedTropicalSlackEngine,
     SlackCapacity, scalar_reachability, scalar_tropical_slack,
 };
-use pixelflow_pipeline::global_refinement::CompactGraphView;
+use pixelflow_pipeline::global_refinement::{CompactGraphView, ProductionBaseline};
 use pixelflow_pipeline::shader_bench::named_shadertoy_kernel;
-use pixelflow_search::egraph::{CostModel, EGraph, ENode, Optimizer, Vocabulary, insert};
+use pixelflow_search::egraph::{CostModel, EGraph, ENode, Vocabulary, insert};
 
 kernel! {
     const SIXTH: f32 = 1.0471976;
@@ -89,7 +89,7 @@ fn build_cost_lanes(g: &EGraph, bs: &BitSlicedEGraph, prior: &CostModel) -> Vec<
 
 fn main() {
     let shape = LatticeShape::new([64, 64]);
-    let prior = CostModel::latency_prior();
+    let prior = pixelflow_codegen::platform_cost_model();
 
     println!("=== Experiment 14: Self-Hosted PR #1622 Finite-Arithmetic Compiler Passes ===\n");
 
@@ -163,12 +163,12 @@ fn main() {
     for (name, k) in raw {
         let mut a = ExprArena::new();
         let r = a.splice_term(k.term());
-        let mut opt = Optimizer::production().for_lattice(shape);
+        let mut opt = ProductionBaseline::optimizer(shape);
         let mut eg = opt.egraph();
         let rc = insert(a.term(r), &mut eg, Vocabulary::Runtime).unwrap();
         let _ = opt.run(&mut eg, rc);
         let g = eg.into_graph();
-        let bs = BitSlicedEGraph::from_egraph(&g, rc, &prior);
+        let bs = BitSlicedEGraph::from_egraph(&g, rc, prior);
         let view = CompactGraphView::try_from_egraph(&g, rc, a.uniforms().to_vec()).unwrap();
         let sig = view.deterministic_acyclic_completion();
         shaders.push((name, g, bs, view, sig));
@@ -301,7 +301,7 @@ fn main() {
     );
 
     for (name, g, bs, _, _) in &shaders {
-        let lanes = build_cost_lanes(g, bs, &prior);
+        let lanes = build_cost_lanes(g, bs, prior);
         let lane_slices: Vec<&[u32]> = lanes.iter().map(Vec::as_slice).collect();
         slack_eng.load_egraph(bs);
 

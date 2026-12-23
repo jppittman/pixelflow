@@ -55,7 +55,7 @@ pub fn platform_cost_model() -> &'static pixelflow_search::egraph::CostModel {
 
 /// Search model for the host platform this process emits for.
 #[must_use]
-pub(crate) fn platform_search_model() -> &'static pixelflow_search::egraph::decision::SearchModel {
+pub fn platform_search_model() -> &'static pixelflow_search::egraph::decision::SearchModel {
     target().search_model()
 }
 

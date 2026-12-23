@@ -2,7 +2,7 @@
 //!
 //! Head-to-head shootout comparing:
 //! 1. `Source`          — Programmer's original factorization (4,096-pixel reference)
-//! 2. `Prod DP`         — Merged Production DP (`CostModel::latency_prior()` + PR #1620 tie-break)
+//! 2. `Prod DP`         — Merged Production DP (host platform prices + shared DAG and critical path)
 //! 3. `Exp13 Global`    — 3-pass synchronous per-class gradient reselection + cycle repair + prefix split
 //! 4. `Exp13 Seq(k=8)`  — Top-8 singleton hill climbing (`max_steps = 16`)
 //! 5. `Exp15 Trop(Src)` — 3-pass Neural-Priced Self-Hosted Tropical Global (8 parallel trust-region

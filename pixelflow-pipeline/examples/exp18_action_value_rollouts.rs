@@ -33,7 +33,6 @@ use pixelflow_pipeline::action_value::{
 use pixelflow_pipeline::circuit_eval::CircuitMatrixCircuitEval;
 use pixelflow_pipeline::factor_pgo::{KernelSummaryCache, OpVocab};
 use pixelflow_pipeline::shader_bench::named_shadertoy_kernel;
-use pixelflow_search::egraph::decision::SearchModel;
 
 #[path = "support/lattice_training.rs"]
 mod lattice_training;
@@ -521,8 +520,6 @@ fn main() {
     // -------------------------------------------------------------------------
     let train_progs = build_training_programs();
     let held_shaders = build_held_out_shaders();
-    let _search_model =
-        SearchModel::from_cost_model(pixelflow_codegen::platform_cost_model().clone());
     let (v_eval, n_v_pairs, v_train_s) =
         train_disjoint_value_model(2026_0018, &train_progs, &vocab, shape);
     println!(

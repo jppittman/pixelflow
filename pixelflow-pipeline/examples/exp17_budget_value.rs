@@ -40,10 +40,11 @@ use pixelflow_pipeline::budget_value::{
 use pixelflow_pipeline::circuit_eval::{CircuitMatrixCircuitEval, RefreshMode};
 use pixelflow_pipeline::factor_pgo::{KernelSummaryCache, OpVocab};
 use pixelflow_pipeline::global_refinement::{
-    CompactGraphView, GlobalRefinementConfig, ScreeningPolicy, run_global_refinement,
+    CompactGraphView, GlobalRefinementConfig, ProductionBaseline, ScreeningPolicy,
+    run_global_refinement,
 };
 use pixelflow_pipeline::shader_bench::named_shadertoy_kernel;
-use pixelflow_search::egraph::{ENodeId, Optimizer, RuleIdx, Vocabulary, insert_with_witness};
+use pixelflow_search::egraph::{ENodeId, RuleIdx, Vocabulary, insert_with_witness};
 
 #[path = "support/lattice_training.rs"]
 mod lattice_training;
@@ -317,7 +318,7 @@ fn harvest_episode(
     shape: LatticeShape,
     ce: &CircuitMatrixCircuitEval<'_>,
 ) -> Vec<EpisodeStep> {
-    let opt = Optimizer::production().for_lattice(shape);
+    let opt = ProductionBaseline::optimizer(shape);
     let mut eg = opt.egraph();
     let ins = insert_with_witness(arena.term(root), &mut eg, Vocabulary::Runtime)
         .expect("budget episode declined at insertion");

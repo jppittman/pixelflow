@@ -35,7 +35,7 @@ use std::time::Instant;
 
 use pixelflow_ir::{ExprArena, ExprId, LatticeShape};
 use pixelflow_search::egraph::{
-    EClassId, EGraph, ENode, ENodeId, Optimizer, RewriteTarget, RuleIdx, Saturation, Vocabulary,
+    EClassId, EGraph, ENode, ENodeId, RewriteTarget, RuleIdx, Saturation, Vocabulary,
     insert_with_witness,
 };
 
@@ -43,8 +43,8 @@ use crate::circuit_eval::{Circuit, CircuitMatrixCircuitEval, RefreshMode};
 use crate::factor_pgo::{EMBED_DIM, Rng};
 use crate::global_refinement::{
     FrontierSnapshot, GlobalRefinementConfig, GlobalRefinementError, IncumbentPosition,
-    InterleavedConfig, ProspectiveCandidate, RunCounters, ScreeningBackend, ScreeningPolicy,
-    StopReason,
+    InterleavedConfig, ProductionBaseline, ProspectiveCandidate, RunCounters, ScreeningBackend,
+    ScreeningPolicy, StopReason,
 };
 use crate::self_hosted_engine::SelfHostedMoveScreener;
 
@@ -955,7 +955,7 @@ fn select_diverse_fork_indices(
 /// Clone an e-graph snapshot into a fresh [`Saturation`] runner sharing the
 /// exact production rule set (zero shared mutable state across sibling forks).
 fn clone_saturation(egraph: &EGraph, shape: LatticeShape) -> Saturation {
-    let opt = Optimizer::production().for_lattice(shape);
+    let opt = ProductionBaseline::optimizer(shape);
     let mut sat = Saturation::over(opt.rule_set().clone()).without_journal();
     *sat = egraph.clone();
     sat
@@ -1153,7 +1153,7 @@ pub fn collect_forked_rollouts_with_policy(
         root: orig_root,
         shape,
     } = program;
-    let opt = Optimizer::production().for_lattice(shape);
+    let opt = ProductionBaseline::optimizer(shape);
     let mut eg = opt.egraph();
     let witness = insert_with_witness(orig_arena.term(orig_root), &mut eg, Vocabulary::Runtime)?;
     let root_class = witness.root;
@@ -1582,7 +1582,7 @@ pub fn run_budgeted_optimizer(
         shape,
     } = program;
     let t_total = Instant::now();
-    let opt = Optimizer::production().for_lattice(shape);
+    let opt = ProductionBaseline::optimizer(shape);
     let mut eg = opt.egraph();
     let witness = insert_with_witness(orig_arena.term(orig_root), &mut eg, Vocabulary::Runtime)?;
     let root_class = witness.root;

@@ -188,16 +188,19 @@ pub struct ProductionBaseline {
 }
 
 impl ProductionBaseline {
+    /// The active backend's production optimizer, including the runtime rules,
+    /// lattice frequencies, operation prices and target search decisions.
+    #[must_use]
+    pub fn optimizer(shape: LatticeShape) -> Optimizer {
+        pixelflow_search::runtime::runtime_optimizer(shape)
+            .model(pixelflow_codegen::platform_search_model())
+    }
+
     /// Split [`Optimizer::run`] at its timing boundary, keeping the lattice
     /// and production objective for the entire run.
     pub fn measure(source: pixelflow_ir::Term<'_>, shape: LatticeShape) -> Result<Self, Declined> {
         let start = Instant::now();
-        let search_model = pixelflow_search::egraph::decision::SearchModel::from_cost_model(
-            pixelflow_codegen::platform_cost_model().clone(),
-        );
-        let mut optimizer = Optimizer::production()
-            .for_lattice(shape)
-            .model(&search_model);
+        let mut optimizer = Self::optimizer(shape);
         let mut eg = optimizer.egraph();
         let witness = insert_with_witness(source, &mut eg, Vocabulary::Runtime)?;
         let stats = optimizer.saturate_term(&mut eg);
@@ -2317,7 +2320,7 @@ pub fn run_interleaved_refinement(
     screener: Option<&mut SelfHostedMoveScreener>,
 ) -> Result<InterleavedRunResult, GlobalRefinementError> {
     let t_total = Instant::now();
-    let opt = Optimizer::production().for_lattice(shape);
+    let opt = ProductionBaseline::optimizer(shape);
     let mut eg = opt.egraph();
     let witness = insert_with_witness(orig_arena.term(orig_root), &mut eg, Vocabulary::Runtime)?;
     let root_class = witness.root;
@@ -2430,20 +2433,42 @@ mod tests {
     use pixelflow_ir::OpKind;
 
     #[test]
+    fn timed_production_matches_runtime_extraction() {
+        use crate::shader_bench::{SHADERTOY_KERNEL_NAMES, named_shadertoy_kernel};
+        use pixelflow_ir::{Kernel, Monoid};
+        let shape = LatticeShape::new([64, 64]);
+        let fold = Kernel::over(Monoid::SUM, 0..4, |index| Kernel::x().add(index));
+        for (name, kernel) in SHADERTOY_KERNEL_NAMES
+            .into_iter()
+            .map(|name| (name, named_shadertoy_kernel(name).expect("unknown shader")))
+            .chain([("sum", fold)])
+        {
+            let source = kernel.term();
+            let baseline = ProductionBaseline::measure(source, shape).expect("production baseline");
+            let actual = pixelflow_search::runtime::optimize_runtime_with_search(
+                source,
+                shape,
+                pixelflow_codegen::platform_search_model(),
+            )
+            .expect("runtime extraction refused fixture");
+            assert_eq!(
+                baseline.arena.term(baseline.root).canonical().key,
+                actual.0.term(actual.1).canonical().key,
+                "runtime selection differs on {name}"
+            );
+        }
+    }
+
+    #[test]
     fn production_baseline_and_warm_start_preserve_the_lattice_selection() {
         use pixelflow_search::egraph::Extraction;
-        use pixelflow_search::egraph::decision::SearchModel;
 
         let kernel = crate::shader_bench::named_shadertoy_kernel("kaleidoscope_fold")
             .expect("missing shape-sensitive shader");
         let shape = LatticeShape::new([64, 64]);
         let source = kernel.term();
-        let platform_costs = pixelflow_codegen::platform_cost_model();
-        let search_model = SearchModel::from_cost_model(platform_costs.clone());
         let baseline = ProductionBaseline::measure(source, shape).unwrap();
-        let mut opt = Optimizer::production()
-            .for_lattice(shape)
-            .model(&search_model);
+        let mut opt = ProductionBaseline::optimizer(shape);
         let mut eg = opt.egraph();
         let ins = insert_with_witness(source, &mut eg, Vocabulary::Runtime).unwrap();
         let reference = opt.run(&mut eg, ins.root);
@@ -2451,27 +2476,23 @@ mod tests {
         assert!(a.subtree_eq(r, &baseline.arena, baseline.root));
         assert_eq!(reference.cost, baseline.selected.cost);
 
-        // Negative control for the former point-priced second extraction:
-        // verify under the ISA-independent neutral latency prior that point
-        // pricing actually differs from 64x64 lattice pricing on this fixture.
         let g = &baseline.graph;
         let root = baseline.witness.root;
-        let neutral = pixelflow_search::egraph::CostModel::latency_prior();
-        let neutral_model = SearchModel::from_cost_model(neutral.clone());
-        let mut neutral_opt = Optimizer::production()
-            .for_lattice(shape)
-            .model(&neutral_model);
-        let mut neutral_eg = neutral_opt.egraph();
-        let neutral_ins =
-            insert_with_witness(source, &mut neutral_eg, Vocabulary::Runtime).unwrap();
-        let neutral_ref = neutral_opt.run(&mut neutral_eg, neutral_ins.root);
-        let (na, nr) = neutral_ref.to_arena(&neutral_eg, neutral_ins.root);
-        let neutral_g = neutral_eg.into_graph();
-        let point = Extraction::from_dp(&neutral_g, neutral_ins.root, &neutral);
+        // Target-specific latencies can legitimately select the same witness
+        // at both extents. Isolate the extent by fixing the op prices as well
+        // as the saturated graph. Production equivalence above uses the host.
+        let fixed = pixelflow_search::egraph::decision::SearchModel::from_cost_model(
+            pixelflow_search::egraph::CostModel::latency_prior(),
+        );
+        let lattice = pixelflow_search::runtime::runtime_optimizer(shape)
+            .model(&fixed)
+            .extract(g, root, baseline.selected.stats.clone());
+        let (la, lr) = lattice.to_arena(g, root);
+        let point = Extraction::from_dp(g, root, &fixed.costs);
         let (pa, pr) = point.to_arena();
         assert!(
-            !na.subtree_eq(nr, &pa, pr),
-            "fixture no longer distinguishes point pricing"
+            !la.subtree_eq(lr, &pa, pr),
+            "fixed-price control no longer distinguishes point pricing"
         );
 
         let view =
