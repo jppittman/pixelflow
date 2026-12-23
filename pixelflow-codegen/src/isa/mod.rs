@@ -103,6 +103,9 @@ pub(crate) enum Feature {
     /// Galois-field instructions. Gracemont has them with AVX2 and no
     /// AVX-512, and Skylake-X has AVX-512 without them.
     Gfni,
+    /// The bit count of a 32-bit or 64-bit lane, at 512 bits. The narrower
+    /// forms need AVX512VL, which no tier has, so AVX2 cannot have it.
+    Vpopcntdq,
 }
 
 /// What is known about one [`Feature`].
@@ -123,12 +126,20 @@ impl Row {
 }
 
 /// Every optional feature, in the order a target's name lists them.
-const FEATURES: &[Row] = &[Row {
-    feature: Feature::Gfni,
-    name: "gfni",
-    tier: Isa::Avx2,
-    present: probe::x86_feature!("gfni"),
-}];
+const FEATURES: &[Row] = &[
+    Row {
+        feature: Feature::Gfni,
+        name: "gfni",
+        tier: Isa::Avx2,
+        present: probe::x86_feature!("gfni"),
+    },
+    Row {
+        feature: Feature::Vpopcntdq,
+        name: "vpopcntdq",
+        tier: Isa::Avx512,
+        present: probe::x86_feature!("avx512vpopcntdq"),
+    },
+];
 
 /// What code is emitted for: a tier, and the optional features beyond its
 /// guarantee that emission may use.
@@ -305,7 +316,7 @@ pub(crate) const PROFILES: [(&str, &str); 5] = [
     ("Haswell", "avx2"),
     ("Alder Lake", "avx2+gfni"),
     ("Skylake-X", "avx512"),
-    ("Ice Lake, Zen 4", "avx512+gfni"),
+    ("Ice Lake, Zen 4", "avx512+gfni+vpopcntdq"),
     ("aarch64", "neon"),
 ];
 
@@ -344,6 +355,11 @@ mod tests {
             assert_eq!(parsed(&format!(" {name} ")), target);
         }
         assert_eq!(parsed("avx2+gfni+gfni"), parsed("avx2+gfni"), "a set");
+        assert_eq!(
+            parsed("avx512+vpopcntdq+gfni").to_string(),
+            "avx512+gfni+vpopcntdq",
+            "the table's order, whatever order was given"
+        );
     }
 
     /// Each refusal names the part that is wrong.
@@ -357,6 +373,10 @@ mod tests {
             ("avx2+", "`` is not an optional feature"),
             ("avx2+fma", "`fma` is not an optional feature"),
             ("neon+gfni", "`neon` cannot have `gfni`, which needs `avx2`"),
+            (
+                "avx2+gfni+vpopcntdq",
+                "`avx2` cannot have `vpopcntdq`, which needs `avx512`",
+            ),
         ] {
             let reason = Target::parse(name).expect_err(name);
             assert!(reason.starts_with(offender), "{name:?}: {reason}");
@@ -370,6 +390,8 @@ mod tests {
         for (host, wanted, lacks) in [
             ("avx512+gfni", "avx2+gfni", None),
             ("avx512+gfni", "avx512", None),
+            ("avx512+gfni", "avx512+gfni+vpopcntdq", Some("vpopcntdq")),
+            ("avx512+gfni+vpopcntdq", "avx2+gfni", None),
             ("avx512", "avx2+gfni", Some("gfni")),
             ("avx2+gfni", "avx512", Some("avx512")),
             ("neon", "avx2", Some("avx2")),

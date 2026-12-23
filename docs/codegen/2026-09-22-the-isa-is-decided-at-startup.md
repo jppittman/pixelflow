@@ -110,7 +110,8 @@ an unrecognized value panics quoting itself. Same family as
 ### 4.1 Optional features (2026-12-22, a set since 2026-12-23)
 
 Some CPUs of a tier have an instruction the others lack, and no tier implies it: GFNI is on
-AVX2-only parts such as Gracemont and absent from Skylake-X. Such a feature is
+AVX2-only parts such as Gracemont and absent from Skylake-X, and VPOPCNTDQ is absent from
+Skylake-X and on Ice Lake and Zen 4. Such a feature is
 *optional*. It is probed on its own, in the same place and at the same moment as the tier.
 
 | Name | Meaning |
@@ -127,10 +128,14 @@ AVX2-only parts such as Gracemont and absent from Skylake-X. Such a feature is
   feature serves is the emitter's fact, held beside the encoders, so this is two places by design.
 - **A set holds only what its tier can have.** `Target::with` is the one way to add a feature,
   and it refuses. A host with a feature its own tier cannot have does not get it.
+- **The table has two rows.** `gfni` needs AVX2 and serves the XOR bit matrix product.
+  `vpopcntdq` needs AVX-512 and serves the bit count. Its 256-bit form needs AVX512VL, which no
+  tier has, so the AVX2 tier cannot have it.
 - **Emission is a function of the kernel, the shape and the target.** The process has one
   target, the widest tier with every feature the host has.
 - **`PIXELFLOW_ISA` names a target exactly.** `avx512` is the tier's guarantee and nothing
-  more, `avx512+gfni` adds one feature. Features are read in any order and written in the
+  more, `avx512+gfni` adds one feature and
+  `avx512+gfni+vpopcntdq` two. Features are read in any order and written in the
   table's. An unknown name, a feature the tier cannot have and one the host lacks are each
   refused, naming the offender.
 - **Linked code is for a tier's guaranteed target**, since the build cannot know the host.
@@ -144,7 +149,12 @@ AVX2-only parts such as Gracemont and absent from Skylake-X. Such a feature is
 
 `xtask isa-matrix` runs targets that real CPUs are, not every combination. Haswell (`avx2`) and
 Skylake-X (`avx512`) are the tiers and run every suite. Alder Lake (`avx2+gfni`) and Ice Lake or
-Zen 4 (`avx512+gfni`) run the suites whose code a feature changes.
+Zen 4 (`avx512+gfni+vpopcntdq`) run the suites whose code a feature changes. `avx512+gfni` alone is
+no longer run by the matrix.
+
+**Prices do not see the target.** The optimizer has one price for each op, so a kernel is
+optimized the same way whatever the features, and a feature changes only how the chosen ops are
+emitted.
 
 ## 5. What is deleted
 

@@ -207,6 +207,12 @@ mod tests {
         .into_kernel()
     }
 
+    /// How many bits of a pseudorandom word are set, at every sample.
+    fn count_kernel() -> Kernel {
+        let sample = Kernel::x().add(&Kernel::y().mul(&Kernel::constant(EXTENT[0] as f32)));
+        mixed_kernel(&sample).popcount().bits().into_kernel()
+    }
+
     /// `kernel`'s row entry for `target`.
     fn emitted(kernel: &Kernel, target: Target) -> crate::emit::Machine {
         let shape = LatticeShape::new(EXTENT);
@@ -216,6 +222,19 @@ mod tests {
             crate::pipeline::rows_machine(target, &mut search, &plan.buffers, &plan.uniforms)
                 .expect("the kernel compiles");
         machine
+    }
+
+    /// `kernel` at every sample, by its row entry for `target`.
+    fn evaluated(kernel: &Kernel, target: Target) -> Vec<u32> {
+        let code = emitted(kernel, target).load().expect("maps").code;
+        let mut out = vec![0.0f32; (EXTENT[0] * EXTENT[1]) as usize];
+        let (uniforms, origin) = ([0.0f32; 1], [0.0f32; 2]);
+        let ctx = [uniforms.as_ptr(), origin.as_ptr()];
+        // SAFETY: the kernel reads no table and declares no uniform, the
+        // origin is two floats, and `out` holds the extent at a pitch of its
+        // width.
+        unsafe { code.call(ctx.as_ptr(), out.as_mut_ptr(), EXTENT[0] as usize) };
+        out.into_iter().map(f32::to_bits).collect()
     }
 
     const XOR: (Product, fn(u32, u32) -> u32) = (BitMatrix::xor_of_ands, |a, b| a ^ b);
@@ -248,18 +267,22 @@ mod tests {
                     })
                     .collect();
                 for target in isa::runnable_here() {
-                    let code = emitted(&kernel, target).load().expect("maps").code;
-                    let mut out = vec![0.0f32; expected.len()];
-                    let (uniforms, origin) = ([0.0f32; 1], [0.0f32; 2]);
-                    let ctx = [uniforms.as_ptr(), origin.as_ptr()];
-                    // SAFETY: the kernel reads no table and declares no
-                    // uniform, the origin is two floats, and `out` holds the
-                    // extent at a pitch of its width.
-                    unsafe { code.call(ctx.as_ptr(), out.as_mut_ptr(), EXTENT[0] as usize) };
-                    let got: Vec<u32> = out.into_iter().map(f32::to_bits).collect();
+                    let got = evaluated(&kernel, target);
                     assert!(got == expected, "{rule}, {matrix:?}, {target}");
                 }
             }
+        }
+    }
+
+    /// Every target this host runs counts bits as Rust does, by `vpopcntd` or
+    /// by the word expansion.
+    #[test]
+    fn every_target_counts_bits() {
+        let expected: Vec<u32> = (0..EXTENT[0] * EXTENT[1])
+            .map(|sample| mixed(sample).count_ones())
+            .collect();
+        for target in isa::runnable_here() {
+            assert!(evaluated(&count_kernel(), target) == expected, "{target}");
         }
     }
 
@@ -277,23 +300,47 @@ mod tests {
         vex || evex
     }
 
+    /// Whether `code` holds `vpopcntd zmm, zmm`: llvm-mc's
+    /// `62 f2 7d 48 55 c2`, with the bits that name registers left out.
+    fn holds_a_popcnt(code: &[u8]) -> bool {
+        code.windows(6).any(|w| {
+            w[0] == 0x62 && w[1] & 0x0f == 2 && w[2..5] == [0x7d, 0x48, 0x55] && w[5] >= 0xc0
+        })
+    }
+
+    type Holds = fn(&[u8]) -> bool;
+
+    /// Each kernel an optional feature may serve, the feature that does, and
+    /// the search for its instruction. GFNI serves only the XOR product.
+    fn served() -> Vec<(Kernel, Option<Feature>, Holds)> {
+        let affine: Holds = holds_an_affine;
+        let mut cases = vec![(
+            count_kernel(),
+            Some(Feature::Vpopcntdq),
+            holds_a_popcnt as _,
+        )];
+        for matrix in [Matrix::ByRow, Matrix::ByLane] {
+            cases.push((product_kernel(matrix, XOR.0), Some(Feature::Gfni), affine));
+            cases.push((product_kernel(matrix, OR.0), None, affine));
+        }
+        cases
+    }
+
     /// Linked code runs on hosts the build never saw, so it holds no
     /// instruction beyond its tier's guarantee, whatever this host has. A
-    /// target with the feature does use it, so the search for it is not
-    /// vacuous, and only for the XOR product.
+    /// target holds a feature's instruction exactly when it has the feature
+    /// that serves the kernel, so the search is not vacuous.
     #[test]
-    fn linked_code_uses_only_what_its_tier_guarantees() {
-        for matrix in [Matrix::ByRow, Matrix::ByLane] {
-            for (product, uses_affine) in [(XOR.0, true), (OR.0, false)] {
-                let kernel = product_kernel(matrix, product);
-                for (isa, code) in compile(&kernel, EXTENT).expect("compiles").tiers {
-                    assert!(!holds_an_affine(&code), "{matrix:?} on {isa:?}");
-                }
-                for name in ["avx2+gfni", "avx512+gfni"] {
-                    let target = Target::parse(name).expect("a target");
-                    let code = emitted(&kernel, target).code;
-                    assert_eq!(holds_an_affine(&code), uses_affine, "{matrix:?}, {target}");
-                }
+    fn an_optional_instruction_is_emitted_only_for_a_target_with_its_feature() {
+        for (case, (kernel, feature, holds)) in served().into_iter().enumerate() {
+            for (isa, code) in compile(&kernel, EXTENT).expect("compiles").tiers {
+                assert!(!holds(&code), "case {case} linked for {isa:?}");
+            }
+            for (_, name) in isa::PROFILES {
+                let target = Target::parse(name).expect("a target");
+                let has = target.features().any(|has| Some(has) == feature);
+                let code = emitted(&kernel, target).code;
+                assert_eq!(holds(&code), has, "case {case} for {target}");
             }
         }
     }
@@ -305,10 +352,7 @@ mod tests {
     fn linked_bytes_are_the_jits_for_the_same_target() {
         let shape = LatticeShape::new(EXTENT);
         let running = isa::target();
-        for (kernel, served) in [
-            (product_kernel(Matrix::ByRow, XOR.0), Some(Feature::Gfni)),
-            (product_kernel(Matrix::ByRow, OR.0), None),
-        ] {
+        for (kernel, feature, _) in served() {
             let jit = crate::jit_cache::compile(&kernel, shape).expect("compiles");
             let linked = compile(&kernel, EXTENT).expect("compiles").tiers;
             let (_, linked) = linked
@@ -316,7 +360,7 @@ mod tests {
                 .find(|&(isa, _)| isa == running.isa())
                 .expect("every tier is emitted");
             assert!(jit.kernel.as_bytes() == emitted(&kernel, running).code);
-            let differs = running.features().any(|has| Some(has) == served);
+            let differs = running.features().any(|has| Some(has) == feature);
             assert_eq!(jit.kernel.as_bytes() != linked, differs);
         }
     }

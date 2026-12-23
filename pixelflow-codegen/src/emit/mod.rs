@@ -844,6 +844,7 @@ const fn feature_ops(feature: Feature) -> OpSet {
         // `vgf2p8affineqb` is the XOR-of-ANDs product. The or-of-ANDs one is no
         // function of parities, so it is not here.
         Feature::Gfni => OpSet::EMPTY.with(OpKind::BitMatXor),
+        Feature::Vpopcntdq => OpSet::EMPTY.with(OpKind::Popcount),
     }
 }
 

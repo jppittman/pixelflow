@@ -492,10 +492,10 @@ impl<B: X86> IsaBackend for B {
     type Lane = B::Held;
     /// `vpshufb` against a table held in a register: a lookup, whose row
     /// `vbroadcasti128` loads, and the or-of-ANDs bit matrix product
-    /// ([`union_table`]). The XOR one is GFNI's ([`feature_ops`](super::feature_ops)). A bit count is word
-    /// arithmetic on both tiers (`vpopcntd` is an optional
-    /// feature, not a tier's), and so is a saturating add, which x86 has for
-    /// bytes and halfwords only.
+    /// ([`union_table`]). The XOR one is GFNI's and a bit count VPOPCNTDQ's
+    /// ([`feature_ops`](super::feature_ops)); without them each is word
+    /// arithmetic, and so always is a saturating add, which x86 has for bytes
+    /// and halfwords only.
     const NATIVE: OpSet = OpSet::EMPTY.with(OpKind::Lookup).with(OpKind::BitMatOr);
 
     // SysV has no callee-saved vector registers and the collapse ABI passes

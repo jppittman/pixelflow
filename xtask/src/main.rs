@@ -558,7 +558,7 @@ fn find_crash_reports_since(
 // otherwise, and nothing below. A plain `cargo test` therefore exercises
 // exactly one tier — the widest this machine runs — and the narrower backend
 // the host could also execute is never entered. A feature CPUID reports
-// apart from the tiers (GFNI) is the same: a plain run uses it, and the code a
+// apart from the tiers (GFNI, VPOPCNTDQ) is the same: a plain run uses it, and the code a
 // host without it runs is never entered. `PIXELFLOW_ISA` overrides
 // the choice downward, and that is all this matrix is: one build of the
 // workspace's test binaries, then the tests run once per level the host can
@@ -618,7 +618,7 @@ const ISA_LEVELS: &[IsaLevel] = &[
     },
     IsaLevel {
         name: "Ice Lake, Zen 4",
-        isa: "avx512+gfni",
+        isa: "avx512+gfni+vpopcntdq",
         requires: &["avx512f", "avx512dq", "avx512bw"],
     },
 ];
@@ -636,6 +636,7 @@ fn host_has_feature(feature: &str) -> bool {
         "avx512dq" => std::is_x86_feature_detected!("avx512dq"),
         "avx512bw" => std::is_x86_feature_detected!("avx512bw"),
         "gfni" => std::is_x86_feature_detected!("gfni"),
+        "vpopcntdq" => std::is_x86_feature_detected!("avx512vpopcntdq"),
         other => panic!("isa-matrix: unknown feature {other:?} in ISA_LEVELS"),
     }
 }

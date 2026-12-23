@@ -15,7 +15,7 @@
   [AArch64](aarch64.rs) supplies NEON. `IsaBackend::NATIVE` names the optional word
   operations a tier has instructions for: `Lookup` on every tier, `Popcount` and `UAddSat` on NEON, and `BitMatOr`
   on x86 as two `vpshufb` over the ors of its columns. `native_ops(target)` adds what `feature_ops` gives each of the target's
-  optional features: `BitMatXor` for GFNI (`vgf2p8affineqb`). [Executable storage](executable.rs) owns native page lifetimes.
+  optional features: `BitMatXor` for GFNI (`vgf2p8affineqb`) and `Popcount` for VPOPCNTDQ (`vpopcntd`, AVX-512 only). [Executable storage](executable.rs) owns native page lifetimes.
 
 ## Never
 - Optimization, the traversal and branch ownership are settled by the [pipeline](../pipeline.rs)

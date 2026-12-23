@@ -75,6 +75,12 @@ pub(super) enum Extra<S: Stage> {
         dst: S::Write<Vector>,
         k: S::Read<Opmask>,
     },
+    /// `vpopcntd dst, src`: how many bits of each lane are set. VPOPCNTDQ,
+    /// which no tier guarantees ([`feature_ops`](super::feature_ops)).
+    Popcount {
+        dst: S::Write<Vector>,
+        src: S::Read<Vector>,
+    },
     /// `vptestmd dst, a, b`: a bit where the lanes' AND is nonzero.
     Ptestm {
         dst: S::Write<Opmask>,
@@ -290,6 +296,10 @@ impl X86 for Avx512 {
                 dst: f.write(dst),
                 k: f.read(*k),
             },
+            Extra::Popcount { dst, src } => Extra::Popcount {
+                dst: f.write(dst),
+                src: f.read(*src),
+            },
             Extra::Ptestm { dst, a, b } => Extra::Ptestm {
                 dst: f.write(dst),
                 a: f.read(*a),
@@ -366,6 +376,7 @@ impl X86 for Avx512 {
             }
             Extra::CmpK { pred, dst, a, b } => Evex::m0f(0xC2).imm(*pred as u8).rrr(dst, a, b),
             Extra::Movm2d { dst, k } => Evex::m0f38_f3(0x38).rr(dst, k),
+            Extra::Popcount { dst, src } => Evex::m0f38_66(0x55).rr(dst, src),
             Extra::Ptestm { dst, a, b } => Evex::m0f38_66(0x27).rrr(dst, a, b),
             // Both operands the one mask register.
             Extra::KorTest { k, .. } => Vex::m0f(0x98).xmm().rr(k, k),
@@ -519,7 +530,10 @@ impl X86 for Avx512 {
                 let (table, x) = (table.vector(b), x.vector(b));
                 Lane::Vector(x86_64::shuffle(b, table, x))
             }
-            LaneOp::Popcount(_) => crate::selection::not_native("a bit count"),
+            LaneOp::Popcount(x) => {
+                let src = x.vector(b);
+                Lane::Vector(emit(b, |dst| Inst::Extra(Extra::Popcount { dst, src })))
+            }
             LaneOp::SaturatingAdd(..) => crate::selection::not_native("a saturating add"),
             LaneOp::MatrixRows { pair, m0, m1 } => {
                 let columns = [m0.vector(b), m1.vector(b)];
@@ -684,6 +698,7 @@ mod tests {
             for op in UnaryOp::ALL {
                 every(LaneOp::Unary(*op, x), ScheduledOp::Unary(*op, x_id));
             }
+            every(LaneOp::Popcount(x), ScheduledOp::Popcount(x_id));
             for op in ShiftOp::ALL {
                 every(
                     LaneOp::Shift(*op, x, 3),

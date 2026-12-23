@@ -556,7 +556,7 @@ assemble : assembly program → binary          stateless; encode is total and m
 - **The ISA tier is a property of the process.** Decided once, at startup,
   by CPUID: AVX2+FMA is the floor and AVX-512 is taken where the host has it
   on x86-64; NEON on aarch64; a host below the floor is refused naming the
-  missing feature. A CPU feature no tier implies (GFNI) is optional; a
+  missing feature. A CPU feature no tier implies (GFNI, VPOPCNTDQ) is optional; a
   tier and a set of the optional features it can have is the target, code is
   a function of it, and code linked at build time is for a tier with none.
   The one width in the workspace is the tier's, and nothing
