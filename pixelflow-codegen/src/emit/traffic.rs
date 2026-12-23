@@ -73,7 +73,7 @@ impl ScopeTraffic {
 ///
 /// A fold whose bounds are literals runs a number of times the program states.
 /// One whose bound is a value runs a number the call decides, which nothing
-/// here knows: [`Prices::trips`] answers with what extraction priced it at, and
+/// here knows: it is priced at the trips extraction priced the same fold at, and
 /// that price is carried as an estimate, so that no measurement can read it as
 /// a count. A loop nested in an estimate is an estimate too, for it runs that
 /// many times that many times, and so is a nest of literals whose product
