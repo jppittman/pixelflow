@@ -2395,6 +2395,13 @@ impl<'a, S: Settling> Settlement<'a, S> {
                 }
                 pending[live] = false;
                 order.push(live);
+                // The queue belongs to this component. Once its last class
+                // settles, every remaining entry is stale and no parent
+                // can be waiting here. Later components seed themselves.
+                if order.len() == component.len() {
+                    self.heap.clear();
+                    break;
+                }
                 for parent in graph.parents(live).filter(|p| pending[p.live()]) {
                     let remaining = &mut self.waiting[graph.slot(parent)];
                     *remaining = remaining.checked_sub(1).expect("duplicate parent edge");

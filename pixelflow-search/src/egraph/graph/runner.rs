@@ -29,36 +29,72 @@ use crate::egraph::provenance::Opening;
 use crate::egraph::rewrite::RewriteAction;
 use crate::egraph::rules::{RuleId, RuleIdx, RuleSet};
 
-/// Ordering scratch lives for one saturation. The all-tied policy streams
-/// the original iterators without allocating. Ranked scans reuse each
-/// buffer and keep source position as the last comparison key.
-struct Order<'a> {
-    policy: &'a Exploration,
-    trace: &'a Trace,
-    classes: Vec<(u128, EClassId)>,
-    members: Vec<(u128, usize, ENodeId)>,
+/// A zero row proves all candidates tie. Specialize the iterator once
+/// per sweep, preserving the same scan, budgets and commit for both orders.
+trait ScanOrder<T> {
+    const RANKED: bool;
+
+    fn ordered(
+        &mut self,
+        items: impl Iterator<Item = T>,
+        score: impl FnMut(&Exploration, &Trace, T) -> u128,
+    ) -> impl Iterator<Item = T>;
 }
 
-impl<'a> Order<'a> {
+struct SourceOrder;
+
+impl<T> ScanOrder<T> for SourceOrder {
+    const RANKED: bool = false;
+
+    fn ordered(
+        &mut self,
+        items: impl Iterator<Item = T>,
+        _score: impl FnMut(&Exploration, &Trace, T) -> u128,
+    ) -> impl Iterator<Item = T> {
+        items
+    }
+}
+
+struct Ranked<'a, T> {
+    policy: &'a Exploration,
+    trace: &'a Trace,
+    scores: Vec<(u128, T)>,
+}
+
+impl<'a, T> Ranked<'a, T> {
     fn new(policy: &'a Exploration, trace: &'a Trace) -> Self {
         Self {
             policy,
             trace,
-            classes: Vec::new(),
-            members: Vec::new(),
+            scores: Vec::new(),
         }
     }
+}
 
-    fn rules(&self, rules: &RuleSet) -> Vec<(u128, RuleIdx)> {
-        if !self.policy.ranks_rules() && !self.trace.enabled() {
-            return Vec::new();
-        }
-        let mut ordered: Vec<_> = rules
-            .indices()
-            .map(|idx| (self.policy.rule_rank(rules, idx, self.trace), idx))
-            .collect();
-        ordered.sort_unstable();
-        ordered
+impl<T: Copy + Ord> Ranked<'_, T> {
+    fn rank(
+        &mut self,
+        items: impl Iterator<Item = T>,
+        mut score: impl FnMut(&Exploration, &Trace, T) -> u128,
+    ) -> &[(u128, T)] {
+        self.scores.clear();
+        self.scores
+            .extend(items.map(|item| (score(self.policy, self.trace, item), item)));
+        // Rule indices, canonical ids and member positions preserve source order on ties.
+        self.scores.sort_unstable();
+        &self.scores
+    }
+}
+
+impl<T: Copy + Ord> ScanOrder<T> for Ranked<'_, T> {
+    const RANKED: bool = true;
+
+    fn ordered(
+        &mut self,
+        items: impl Iterator<Item = T>,
+        score: impl FnMut(&Exploration, &Trace, T) -> u128,
+    ) -> impl Iterator<Item = T> {
+        self.rank(items, score).iter().map(|&(_, item)| item)
     }
 }
 
@@ -747,10 +783,22 @@ impl Saturation {
         // `saturate_budgeted` — and therefore every production tier — is held
         // to it too.
         let max_minted = limits.minted.min(HARD_MINTED_LIMIT);
-        let mut order = Order::new(policy, trace);
-        // Rule observations are constant over one run. Class and member
-        // observations depend on the graph immediately before each scan.
-        let rules = order.rules(&self.rules);
+        // Rules have a fixed score for the run. Class and member scores
+        // depend on the live graph and reuse their buffers between scans.
+        let mut rule_order = Ranked::new(policy, trace);
+        let rules = if policy.ranks_rules() || trace.enabled() {
+            rule_order.rank(self.rules.indices(), |policy, trace, idx| {
+                policy.rule_rank(&self.rules, idx, trace)
+            })
+        } else {
+            &[]
+        };
+        // An observer needs the full score, even if we already know every
+        // candidate will tie. Rule priorities are independent of both rows.
+        let mut classes = (policy.class != class::Weights::ZERO || trace.enabled())
+            .then(|| Ranked::new(policy, trace));
+        let mut members = (policy.scan != scan::Weights::ZERO || trace.enabled())
+            .then(|| Ranked::new(policy, trace));
         let start = Instant::now();
         // The cap is enforced deep inside the scan, where an application is
         // about to commit — the only place that can stop mid-round without
@@ -795,11 +843,16 @@ impl Saturation {
             // shares this step.
             self.graph.begin_step();
 
-            // Every rule once, in the set's order, then one rebuild: a rule's
+            // Every rule once in the chosen order, then one rebuild. A rule's
             // commit is followed by a partial rebuild of the unions it made
             // (so classes stay approximately deduplicated for the next rule's
             // scan), and the sweep ends with a full one.
-            let (unions, sweep) = self.sweep(&ceilings, &rules, &mut order);
+            let (unions, sweep) = match (&mut classes, &mut members) {
+                (None, None) => self.sweep(&ceilings, rules, &mut SourceOrder, &mut SourceOrder),
+                (Some(c), None) => self.sweep(&ceilings, rules, c, &mut SourceOrder),
+                (None, Some(m)) => self.sweep(&ceilings, rules, &mut SourceOrder, m),
+                (Some(c), Some(m)) => self.sweep(&ceilings, rules, c, m),
+            };
             total_unions += unions;
             // The union count and the stop reason are independent facts: a
             // sweep that a budget cut short classifies as that budget whether
@@ -848,7 +901,8 @@ impl Saturation {
         &mut self,
         ceilings: &Ceilings,
         rules: &[(u128, RuleIdx)],
-        order: &mut Order<'_>,
+        classes: &mut impl ScanOrder<EClassId>,
+        members: &mut impl ScanOrder<(usize, ENodeId)>,
     ) -> (usize, ScanStop) {
         let mut any_changes = false;
         let mut total = 0;
@@ -863,7 +917,7 @@ impl Saturation {
                 sweep = ScanStop::MintedCap;
                 break;
             }
-            let result = self.sweep_rule(rule_idx, ceilings, order);
+            let result = self.sweep_rule(rule_idx, ceilings, classes, members);
             if result.changes > 0 {
                 any_changes = true;
                 // Interleaved partial rebuild: process some worklist items to
@@ -927,11 +981,12 @@ impl Saturation {
     ///
     /// Stops if the id budget, the application allowance or the deadline is
     /// reached, and says which in [`ApplyResult::scan`].
-    fn sweep_rule(
+    fn sweep_rule<C: ScanOrder<EClassId>>(
         &mut self,
         rule_idx: RuleIdx,
         ceilings: &Ceilings,
-        order: &mut Order<'_>,
+        class_order: &mut C,
+        member_order: &mut impl ScanOrder<(usize, ENodeId)>,
     ) -> ApplyResult {
         let max_nodes = ceilings.minted;
 
@@ -990,70 +1045,42 @@ impl Saturation {
         // checks run once at entry (`scan_entry_stop`) and after each action
         // below, the only places their inputs change; the deadline can elapse
         // anywhere, so it is checked per visited class.
-        let mut classes = match scan {
+        let classes = match scan {
             ScanStop::Completed => Some(self.graph.candidate_classes(roots)),
             _ => None,
         };
         let id = self.rules.id(rule_idx);
-        let ranked = order.policy.class != class::Weights::ZERO || order.trace.enabled();
-        let rank_members = order.policy.scan != scan::Weights::ZERO || order.trace.enabled();
-        order.classes.clear();
-        if ranked {
-            for canonical in classes.take().into_iter().flatten() {
-                if self.graph.class_is_dirty(canonical, swept) {
-                    let nodes = self.graph.nodes_of_canonical(canonical);
-                    let score = order.policy.class_rank(id, canonical, nodes, order.trace);
-                    order.classes.push((score, canonical));
-                }
-            }
-            // candidate_classes streams canonical ids in ascending order.
-            order.classes.sort_unstable();
-        }
+        let dirty = |class| self.graph.class_is_dirty(class, swept);
         let classes = classes
             .into_iter()
             .flatten()
-            .chain(order.classes.iter().map(|&(_, c)| c));
+            .filter(|&c| !C::RANKED || dirty(c));
+        let classes = class_order.ordered(classes, |policy, trace, c| {
+            policy.class_rank(id, c, self.graph.nodes_of_canonical(c), trace)
+        });
         'scan: for canonical in classes {
             if ceilings.expired() {
                 scan = ScanStop::Deadline;
                 break;
             }
-            // Nothing within DIRTY_TRACKING_MAX_DEPTH hops of `canonical`
-            // has changed since this rule last swept the whole graph, so
-            // this rule's answer on `canonical` cannot have changed either
-            // — skip straight past the clone and every `apply` call below.
-            if !ranked && !self.graph.class_is_dirty(canonical, swept) {
+            // Score only dirty classes. Streaming still polls the deadline
+            // on every visited class, including the clean ones.
+            if !C::RANKED && !dirty(canonical) {
                 continue;
             }
-
-            // Borrowed, not cloned: the scan only reads the graph (a rule's
-            // `apply` takes `&EGraph`, and every write waits for the commit
-            // below), so nothing can move the class's nodes under the loop.
-            // The kind index is a superset, so a stale bit costs a visit to a
-            // class whose nodes `admits` all decline here.
-            let direct = (!rank_members).then(|| self.graph.nodes_of_canonical(canonical));
-            order.members.clear();
-            if rank_members {
-                for (position, tag) in self.graph.tags(canonical).enumerate() {
-                    let node = self.graph.as_frozen().node(tag);
-                    if roots.admits(node) {
-                        let score =
-                            order
-                                .policy
-                                .scan_rank((id, canonical), position, node, order.trace);
-                        order.members.push((score, position, tag));
-                    }
-                }
-                order.members.sort_unstable();
-            }
-            let by_rank = order
-                .members
-                .iter()
-                .map(|&(_, _, tag)| self.graph.as_frozen().node(tag));
-            for node in direct.into_iter().flatten().chain(by_rank) {
-                if !roots.admits(node) {
-                    continue;
-                }
+            // The kind index is a superset. Filter once before pricing or
+            // applying a member. All writes wait for the commit below.
+            let members = self
+                .graph
+                .tags(canonical)
+                .enumerate()
+                .filter(|&(_, tag)| roots.admits(self.graph.as_frozen().node(tag)));
+            let members = member_order.ordered(members, |policy, trace, (position, tag)| {
+                let node = self.graph.as_frozen().node(tag);
+                policy.scan_rank((id, canonical), position, node, trace)
+            });
+            for (_, tag) in members {
+                let node = self.graph.as_frozen().node(tag);
                 evals += 1;
                 if evals.is_multiple_of(DEADLINE_POLL_NODES) && ceilings.expired() {
                     scan = ScanStop::Deadline;
@@ -1386,7 +1413,8 @@ mod tests {
         let result = egraph.sweep_rule(
             rule,
             &Ceilings::minted(10_000),
-            &mut Order::new(&Exploration::DEFAULT, &Trace::OFF),
+            &mut SourceOrder,
+            &mut SourceOrder,
         );
         assert_eq!(
             result.changes, 0,
@@ -1406,7 +1434,8 @@ mod tests {
         let result = egraph.sweep_rule(
             rule,
             &Ceilings::minted(10_000),
-            &mut Order::new(&Exploration::DEFAULT, &Trace::OFF),
+            &mut SourceOrder,
+            &mut SourceOrder,
         );
         assert_eq!(
             result.changes, 1,
@@ -1454,6 +1483,68 @@ mod tests {
         )
         .expect("insert into e-graph");
         (opt, eg, root_class)
+    }
+
+    #[test]
+    fn streaming_and_scoring_tied_candidates_stop_at_the_same_rewrite() {
+        use crate::egraph::decision::SearchModel;
+
+        let run = |model: &SearchModel, budget| {
+            let opt = Optimizer::production()
+                .model(model)
+                .budget(budget)
+                .no_ceiling();
+            let (mut opt, mut graph, root) = fixture_under(opt);
+            let output = opt.run(&mut graph, root);
+            let stats = output.stats;
+            (
+                stats.stop,
+                stats.applications,
+                stats.iterations,
+                stats.classes,
+                stats.unions,
+                graph.total_evals(),
+                graph.take_match_counts(),
+                output.choices,
+                output.cost,
+            )
+        };
+        let initial = fixture_under(Optimizer::production()).1.num_classes();
+        let mut streaming = SearchModel::default();
+        streaming.exploration.class = class::Weights::ZERO;
+        streaming.exploration.scan = scan::Weights::ZERO;
+        // Observing forces every row to be evaluated, even the all-zero ones.
+        let observed = streaming.clone().observe(|row| {
+            use crate::egraph::decision::Site;
+            if matches!(row.site, Site::Class(..) | Site::Match(..)) {
+                assert_eq!(row.score, 0);
+            }
+        });
+        for (budget, expected) in [
+            (Budget::Applications(1), SaturationStop::ApplicationBudget),
+            (Budget::Applications(20), SaturationStop::ApplicationBudget),
+            (Budget::Production, SaturationStop::Quiesced),
+            (
+                Budget::Explicit {
+                    iterations: 1,
+                    minted: 500,
+                    applications: None,
+                },
+                SaturationStop::IterationCeiling,
+            ),
+            (
+                Budget::Explicit {
+                    iterations: 20,
+                    minted: initial,
+                    applications: None,
+                },
+                SaturationStop::MintedCap,
+            ),
+        ] {
+            let direct = run(&streaming, budget);
+            assert_eq!(direct.0, expected, "{budget:?}");
+            assert_eq!(direct, run(&observed, budget), "{budget:?}");
+        }
     }
 
     fn mask_fixture() -> (Optimizer, Saturation, EClassId) {
@@ -1518,15 +1609,9 @@ mod tests {
     /// The whole point of a counterfactual: withholding a real application
     /// must actually withhold it, and the run must be a different run.
     ///
-    /// A skipped ordinal is not *burned* — it is left for the next candidate
-    /// in the same scan order — so the mask does not by itself shorten the
-    /// budget. It can still end the run sooner, and on this fixture it does:
-    /// withholding a whole candidate class removes the work that would have
-    /// kept the sweep productive, and the masked run quiesces well inside
-    /// the 60-application budget while the unmasked one spends all of it.
-    /// That is the counterfactual working, so the assertion is the honest
-    /// one — the graphs differ — not an equality that happens to hold on a
-    /// luckier fixture.
+    /// A skipped ordinal stays available to the next candidate. Withholding
+    /// a candidate can still let a run quiesce earlier. Compare the graphs
+    /// directly since either run can finish with spare applications.
     #[test]
     fn withholding_a_real_application_changes_the_run() {
         let (mut plain_opt, mut plain_eg, plain_root) = mask_fixture();

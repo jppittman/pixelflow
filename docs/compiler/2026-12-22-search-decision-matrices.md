@@ -148,8 +148,11 @@ charges only newly reached nodes against the actual remaining allowance.
 A discarded parent cannot admit a disconnected child. The
 [deterministic sweep](../../pixelflow-search/src/egraph/graph/runner.rs)
 retains root-shape checks, dirty tracking, exact growth checks and the
-application cap. When all scores tie, it streams the existing order.
-A custom order reuses scratch buffers.
+application cap. A zero row proves that all its candidates tie. The
+sweep can then stream the existing order directly. It makes that choice
+independently for classes and members, so ranking one leaves the other
+free to stream. Scored rows reuse scratch buffers and break ties in source
+order. An observer requests every score, including known ties.
 
 An explicit [guide](../../pixelflow-search/src/egraph/guided.rs) supplies
 a separate candidate stream after [deduplication](2026-09-01-guide-candidate-context.md).

@@ -348,7 +348,11 @@ fn expression_features_order_classes_and_members_independently() {
         ]
     );
     model.exploration.class.members = 1;
+    assert_eq!(run(&model).2, [first[2], first[0], first[1]]);
+    model.exploration.class.members = 0;
     model.exploration.scan.distinct = 1;
+    assert_eq!(run(&model).2, [first[1], first[0], first[2]]);
+    model.exploration.class.members = 1;
     assert_eq!(
         run(&model).2,
         [
