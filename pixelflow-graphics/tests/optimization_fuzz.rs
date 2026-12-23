@@ -23,8 +23,26 @@
 //! the properties that spell their constant in the body (`X * 1.0`).
 
 use pixelflow_compiler::kernel;
-use pixelflow_core::{Kernel, Lattice};
+use pixelflow_core::{Kernel, Lattice, Manifold};
 use proptest::prelude::*;
+use std::sync::LazyLock;
+
+kernel! {
+    // The generators below stay in [-100, 100]. The sum and difference
+    // have magnitude at most 200, and the product at most 10_000.
+    // The budgets bound one binary32 rounding at those magnitudes.
+    pub fn bounded_add(x: { a in Real | -100 <= a and a <= 100 }, y: { b in Real | -100 <= b and b <= 100 }) -> Real
+    where abs_error <= 200 / 8388608 { x + y }
+    pub fn bounded_sub(x: { a in Real | -100 <= a and a <= 100 }, y: { b in Real | -100 <= b and b <= 100 }) -> Real
+    where abs_error <= 200 / 8388608 { x - y }
+    pub fn bounded_mul(x: { a in Real | -100 <= a and a <= 100 }, y: { b in Real | -100 <= b and b <= 100 }) -> Real
+    where abs_error <= 10000 / 8388608 { x * y }
+}
+
+static BOUNDED_ARITHMETIC: LazyLock<[Manifold; 3]> = LazyLock::new(|| {
+    let entries: [fn(f32, f32) -> Kernel; 3] = [bounded_add, bounded_sub, bounded_mul];
+    entries.map(|entry| Manifold::compile(&entry(0.0, 0.0), [1, 1]))
+});
 
 /// Maximum relative error tolerance for floating-point comparisons.
 /// We use a relatively loose epsilon because the optimizer is free to rewrite
@@ -100,6 +118,13 @@ proptest! {
             "sub: kernel={} ref={}", sub_result, x - y);
         prop_assert!(approx_eq(mul_result, x * y),
             "mul: kernel={} ref={}", mul_result, x * y);
+
+        for (program, reference) in BOUNDED_ARITHMETIC.iter().zip([x + y, x - y, x * y]) {
+            let mut block = program.block();
+            block.set_declared([x, y]).expect("generated operands are in bounds");
+            let actual = program.with_uniforms(&block).eval_at(0.0, 0.0);
+            prop_assert_eq!(actual, reference);
+        }
     }
 
     /// Test division (avoiding div by zero).

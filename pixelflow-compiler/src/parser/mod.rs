@@ -232,6 +232,7 @@ mod block;
 mod expr;
 mod fold;
 mod items;
+mod requirement;
 mod with;
 
 pub(crate) use items::parse;

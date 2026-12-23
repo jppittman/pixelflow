@@ -12,11 +12,18 @@ use pixelflow_graphics::sdf::{
 mod sky;
 
 kernel! {
+    const TRACE_HIDDEN: f32 = -1.0;
+
     pub fn world_axis(n: f32, size: f32, scale: f32) -> f32 {
         (X + (0.5 - n * 0.5)) / scale + size * 0.5
     }
     pub fn ramp(offset: f32, slope: f32) -> f32 {
         ((X + offset) * slope).clamp(0.0, 1.0)
+    }
+    // Each guide blend gets half a normalized 8-bit channel step.
+    pub(super) fn guide_ramp(offset: { n in Count | n <= 1 })() -> Real
+    where abs_error <= 1 / 510 {
+        (X.clamp(TRACE_HIDDEN, 1.0) + offset as Real).clamp(0.0, 1.0)
     }
     pub fn rim_light() -> f32 {
         ((X + 1.85) * 0.85).clamp(0.0, 1.0) * (Y * 1.7).clamp(0.0, 1.0)
@@ -270,9 +277,9 @@ impl Sunset {
         let dot = circle(1.2).indexed(&points, &j);
         let mut guide = Point::new(cx, cy, self.scale).surface(|p| {
             let hit = p.hit(&dot);
-            let hint =
-                Rgba::rgb(0xfffbe0).mix(hit.coverage.mul(&ramp(1., 1.).at(trace, cx)), background);
-            hit.weighted(ramp(0., 1.).at(trace, cx))
+            let hint = Rgba::rgb(0xfffbe0)
+                .mix(hit.coverage.mul(&guide_ramp(1)().at(trace, cx)), background);
+            hit.weighted(guide_ramp(0)().at(trace, cx))
                 .over(0xff4569, &hint)
         });
         guide.mask = trace.ge(&k(0.)).and(&guide.mask);
@@ -346,4 +353,28 @@ pub(super) fn wave(x: &Kernel) -> Kernel {
         |first: f32, frequency: f32| (((X - first) * frequency).cos() * 1.5).clamp(-1.0, 1.0)
     )(FIRST as f32, std::f32::consts::PI / GAP as f32)
     .at(x, Kernel::y())
+}
+
+#[test]
+fn guide_ramps_preserve_trace_states_and_saturated_edges() {
+    use pixelflow_core::{Manifold, Uniform};
+
+    for offset in 0..=1 {
+        let trace = Uniform::new(0.0);
+        let field = guide_ramp(offset)().at(trace.kernel(), Kernel::y());
+        let ramp = Manifold::compile(&field, [3, 2]);
+        let mut args = ramp.block();
+        for step in -1200..=1200 {
+            let trace_value = step as f32 / 800.0;
+            args.set(trace, trace_value).unwrap();
+            let expected = (trace_value + offset as f32).clamp(0.0, 1.0);
+            for point in [[0., 0.], [2.5, 1.25]] {
+                let actual = ramp.with_uniforms(&args).eval_at(point[0], point[1]);
+                assert!((actual - expected).abs() <= 1.0 / 510.0);
+                if trace_value.abs() >= 1.0 || trace_value == 0.0 {
+                    assert_eq!(actual.to_bits(), expected.to_bits());
+                }
+            }
+        }
+    }
 }

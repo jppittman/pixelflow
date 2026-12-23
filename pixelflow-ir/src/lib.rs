@@ -55,6 +55,7 @@ pub mod variance;
 pub use variance::{LatticeShape, Variance};
 
 pub mod arena;
+pub mod requirement;
 
 pub mod bindings;
 pub use bindings::{Bindings, Inadmissible, OpenArguments};

@@ -466,6 +466,7 @@ pub(crate) enum Reduction {
 /// or an entry's per-call count parameter.
 #[derive(Debug, Clone)]
 pub(crate) struct CastExpr {
+    pub(crate) to_real: bool,
     pub(crate) operand: Box<Expr>,
     /// The `as` token's span.
     pub(crate) span: Span,

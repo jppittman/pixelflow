@@ -88,6 +88,10 @@ fn parse_items(input: ParseStream) -> syn::Result<KernelDef> {
             numbers.push(parse_number(input)?);
             continue;
         }
+        if super::requirement::starts(&input.fork())? {
+            fns.push(super::requirement::parse(input)?);
+            continue;
+        }
         refuse_a_variants_visibility(&input.fork())?;
         match input.parse::<syn::Item>()? {
             syn::Item::Enum(item) => enums.push(convert_enum(item)?),
@@ -405,7 +409,7 @@ fn convert_const(item: syn::ItemConst) -> syn::Result<ConstItem> {
 
 /// A `fn` item: its signature is checked here for the shapes the language
 /// has no meaning for, and its body is converted as any block is.
-fn convert_fn(item: syn::ItemFn) -> syn::Result<FnItem> {
+pub(super) fn convert_fn(item: syn::ItemFn) -> syn::Result<FnItem> {
     refuse_attributes(&item.attrs)?;
     let sig = item.sig;
     if let Some(token) = sig.constness {
@@ -463,6 +467,7 @@ fn convert_fn(item: syn::ItemFn) -> syn::Result<FnItem> {
     };
 
     Ok(FnItem {
+        requirement: None,
         attrs: item.attrs,
         vis: item.vis,
         name: sig.ident,
