@@ -1,8 +1,8 @@
-//! The render coordinator runs as a scheduled transducer on the green host.
+//! The render coordinator runs as a scheduled actor on the green host.
 //!
 //! Step 5c of `docs/runtime/pixelflow-runtime-engine-mesh-migration.md` §8: [`RenderCoordinator`]
-//! (`render_coordinator.rs`) leaves `EngineCore` and runs here as a `Transducer`
-//! ([`CoordinatorCore`]) with its own `Wiring` ([`CoordinatorWiring`]) sending directly to the
+//! (`render_coordinator.rs`) leaves `EngineCore` and runs here as a [`Handler`]
+//! ([`CoordinatorCore`]) whose state, [`Coordination`], rests in its node, with its own `Wiring` ([`CoordinatorWiring`]) sending directly to the
 //! renderer and the platform driver. Render completions arrive straight from
 //! the renderer forwarder — no engine round-trip — while window grants, scene submissions, and
 //! the "try rendering again" nudge still arrive from the engine shell, which is the one relay
@@ -24,7 +24,7 @@
 //! sends could fail *after* the core had already decided — a pure core cannot see a send
 //! outcome, so the shell had to report it back in. Under `Wiring`, delivery is flush's problem: a
 //! blocked port parks in the `Node`'s outbox and retries on its own, so the core never needs to
-//! learn about a transient failure. [`CoordinatorCore::route`] therefore calls
+//! learn about a transient failure. [`Coordination::route`] therefore calls
 //! [`RenderCoordinator::request_sent`] the moment it decides to ask — delivery is now
 //! guaranteed-or-parked, so "an ask is in flight" is already true at the moment of emission.
 //! `render_send_failed` has no counterpart here: a renderer that is truly *gone* surfaces as
@@ -38,8 +38,8 @@ use crate::display::messages::{DisplayControl, DisplayData, DisplayMgmt, Window,
 use crate::platform::{PlatformMemory, PlatformPixel};
 use crate::render_coordinator::{Completed, RenderCoordinator, Step};
 use crate::vsync_actor::RenderedResponse;
-use actor_scheduler::mealy::{Flush, Transducer, Wiring, all, send_port};
-use actor_scheduler::{ActorHandle, HandlerError, Message};
+use actor_scheduler::mealy::{Flush, Wiring, all, send_port};
+use actor_scheduler::{ActorHandle, Handler, HandlerError, Message, Stateful};
 use pixelflow_graphics::render::renderer::{RenderRequest, RenderResponse, RendererHandle};
 use std::time::{Duration, Instant};
 
@@ -108,13 +108,13 @@ pub(crate) struct CoordinatorOut {
 /// Owns the render coordinator plus the one piece of state that used to live on `EngineCore`:
 /// the frame counter, because its only consumer — FPS telemetry — is a coordinator → platform edge
 /// now (§7.3 of the migration doc).
-pub(crate) struct CoordinatorCore {
+pub(crate) struct Coordination {
     render: RenderCoordinator,
     frame_number: u64,
 }
 
-impl CoordinatorCore {
-    pub(crate) fn new() -> Self {
+impl Coordination {
+    fn new() -> Self {
         Self {
             render: RenderCoordinator::new(),
             frame_number: 0,
@@ -167,54 +167,55 @@ impl CoordinatorCore {
     }
 }
 
-pub(crate) enum CoordinatorInput {
-    Command(CoordinatorData),
-    Completed(RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>),
+/// A finished draw, on its way back from the renderer.
+type Drawn = RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>;
+
+/// The coordinator's decisions. Everything it remembers is the [`Coordination`] it is lent.
+pub(crate) struct CoordinatorCore;
+
+/// The coordinator with the state it is lent, as its node schedules it.
+pub(crate) type Coordinator = Stateful<CoordinatorCore, Coordination, CoordinatorData, !, Drawn>;
+
+/// A coordinator holding no scene and no buffer.
+pub(crate) fn coordinator() -> Coordinator {
+    Stateful::new(CoordinatorCore, Coordination::new())
 }
-pub(crate) fn coordinator_routes() -> actor_scheduler::mealy::Routes<
-    !,
-    RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>,
-    CoordinatorData,
-    CoordinatorInput,
-> {
-    actor_scheduler::mealy::Routes {
-        control: |never| never,
-        management: CoordinatorInput::Completed,
-        data: CoordinatorInput::Command,
-    }
-}
-impl Transducer for CoordinatorCore {
-    type Input = CoordinatorInput;
-    type Output = CoordinatorOut;
-    fn step(&mut self, input: Self::Input) -> Result<Self::Output, HandlerError> {
-        match input {
-            CoordinatorInput::Command(msg) => self.data(msg),
-            CoordinatorInput::Completed(msg) => self.management(msg),
-        }
-    }
-}
-impl CoordinatorCore {
-    fn data(&mut self, data: CoordinatorData) -> Result<CoordinatorOut, HandlerError> {
+
+impl Handler<(Coordination, CoordinatorData), (Coordination, !), (Coordination, Drawn)>
+    for CoordinatorCore
+{
+    type Out = (Coordination, CoordinatorOut);
+
+    fn handle_data(
+        &self,
+        (mut state, data): (Coordination, CoordinatorData),
+    ) -> Result<Self::Out, HandlerError> {
         let mut out = CoordinatorOut::default();
         let step = match data {
-            CoordinatorData::SubmitFor(g, scene) => self.render.submit_for(Some(g), scene),
-            CoordinatorData::Submit(scene) => self.render.submit(scene),
-            CoordinatorData::Granted(window) => self.render.granted(window),
-            CoordinatorData::Resized(extent) => self.render.resized(extent),
-            CoordinatorData::Advance => self.render.advance(),
+            CoordinatorData::SubmitFor(g, scene) => state.render.submit_for(Some(g), scene),
+            CoordinatorData::Submit(scene) => state.render.submit(scene),
+            CoordinatorData::Granted(window) => state.render.granted(window),
+            CoordinatorData::Resized(extent) => state.render.resized(extent),
+            CoordinatorData::Advance => state.render.advance(),
         };
-        self.route(step, &mut out);
-        Ok(out)
+        state.route(step, &mut out);
+        Ok((state, out))
     }
 
-    fn management(
-        &mut self,
-        response: RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>,
-    ) -> Result<CoordinatorOut, HandlerError> {
+    fn handle_control(&self, (_, msg): (Coordination, !)) -> Result<Self::Out, HandlerError> {
+        msg
+    }
+
+    fn handle_management(
+        &self,
+        (mut state, response): (Coordination, Drawn),
+    ) -> Result<Self::Out, HandlerError> {
         let mut out = CoordinatorOut::default();
-        let Completed { present, next } = self.render.completed(response);
+        let Completed { present, next } = state.render.completed(response);
         match present {
-            Some((window, render_time)) => self.present_cooked_frame(render_time, window, &mut out),
+            Some((window, render_time)) => {
+                state.present_cooked_frame(render_time, window, &mut out)
+            }
             // The renderer was paused, so it handed the buffer back unrendered. Presenting it
             // would blit whatever stale pixels it still holds; keeping it is the whole point of
             // the frame coming back at all. The coordinator has retained it.
@@ -222,8 +223,8 @@ impl CoordinatorCore {
                 log::debug!("Render skipped (paused); retaining the buffer unpresented")
             }
         }
-        self.route(next, &mut out);
-        Ok(out)
+        state.route(next, &mut out);
+        Ok((state, out))
     }
 }
 
@@ -261,7 +262,7 @@ impl Wiring for CoordinatorWiring {
         }
 
         // Safe to park rather than drop: the latch (`RenderCoordinator::request_sent`, already
-        // applied in `CoordinatorCore::route`) means we never double-ask, so a retry after this
+        // applied in `Coordination::route`) means we never double-ask, so a retry after this
         // parks is still exactly one ask.
         let mut request_window_msg = out
             .request_window
@@ -297,6 +298,7 @@ mod tests {
     use crate::api::public::WindowId;
     use crate::display::messages::Surface;
     use crate::display::window_keeper::{WindowKeeper, frame_at};
+    use actor_scheduler::mealy::{Lane, Transducer};
 
     /// Frames per window, as both platforms choose today: what these tests pin must hold with
     /// a spare frame in the pool, the way production runs.
@@ -328,11 +330,9 @@ mod tests {
 
     #[test]
     fn a_granted_window_turns_a_submitted_scene_into_a_render_port() {
-        let mut core = CoordinatorCore::new();
+        let mut core = coordinator();
         let out = core
-            .step(CoordinatorInput::Command(CoordinatorData::Submit(
-                manifold(),
-            )))
+            .step(Lane::Data(CoordinatorData::Submit(manifold())))
             .unwrap();
         assert!(
             out.request_window,
@@ -340,36 +340,30 @@ mod tests {
         );
 
         let out = core
-            .step(CoordinatorInput::Command(CoordinatorData::Granted(
-                one_to_one_window(),
-            )))
+            .step(Lane::Data(CoordinatorData::Granted(one_to_one_window())))
             .unwrap();
         assert!(
             out.render.is_some(),
             "a granted window with a pending scene must render immediately"
         );
         assert!(
-            !core.holds_buffer(),
+            !core.state().holds_buffer(),
             "the buffer left with the render request"
         );
     }
 
     #[test]
     fn render_complete_with_a_presentable_frame_emits_present_and_vsync_telemetry() {
-        let mut core = CoordinatorCore::new();
-        core.step(CoordinatorInput::Command(CoordinatorData::Submit(
-            manifold(),
-        )))
-        .unwrap();
+        let mut core = coordinator();
+        core.step(Lane::Data(CoordinatorData::Submit(manifold())))
+            .unwrap();
         let out = core
-            .step(CoordinatorInput::Command(CoordinatorData::Granted(
-                one_to_one_window(),
-            )))
+            .step(Lane::Data(CoordinatorData::Granted(one_to_one_window())))
             .unwrap();
         let request = out.render.expect("expected a render request");
 
         let out = core
-            .step(CoordinatorInput::Completed(RenderResponse {
+            .step(Lane::Management(RenderResponse {
                 frame: request.frame,
                 render_time: Some(Duration::from_millis(1)),
                 meta: request.meta,
@@ -388,22 +382,18 @@ mod tests {
 
     #[test]
     fn the_frame_counter_advances_once_per_presented_frame() {
-        let mut core = CoordinatorCore::new();
+        let mut core = coordinator();
 
         for expected in 1..=3u64 {
-            core.step(CoordinatorInput::Command(CoordinatorData::Submit(
-                manifold(),
-            )))
-            .unwrap();
+            core.step(Lane::Data(CoordinatorData::Submit(manifold())))
+                .unwrap();
             let out = core
-                .step(CoordinatorInput::Command(CoordinatorData::Granted(
-                    one_to_one_window(),
-                )))
+                .step(Lane::Data(CoordinatorData::Granted(one_to_one_window())))
                 .unwrap();
             let request = out.render.expect("expected a render request");
 
             let out = core
-                .step(CoordinatorInput::Completed(RenderResponse {
+                .step(Lane::Management(RenderResponse {
                     frame: request.frame,
                     render_time: Some(Duration::from_millis(1)),
                     meta: request.meta,
@@ -430,18 +420,14 @@ mod tests {
     /// arriving before any reply must not repeat the ask.
     #[test]
     fn a_request_window_step_latches_immediately_on_emission() {
-        let mut core = CoordinatorCore::new();
+        let mut core = coordinator();
         let out = core
-            .step(CoordinatorInput::Command(CoordinatorData::Submit(
-                manifold(),
-            )))
+            .step(Lane::Data(CoordinatorData::Submit(manifold())))
             .unwrap();
         assert!(out.request_window);
 
         let out = core
-            .step(CoordinatorInput::Command(CoordinatorData::Submit(
-                manifold(),
-            )))
+            .step(Lane::Data(CoordinatorData::Submit(manifold())))
             .unwrap();
         assert!(
             !out.request_window,
@@ -600,7 +586,7 @@ mod node_tests {
     }
 
     type CoordinatorNode = Node<
-        CoordinatorCore,
+        Coordinator,
         CoordinatorWiring,
         SpscReceiver<CoordinatorData>,
         NoLane<!>,
@@ -633,8 +619,8 @@ mod node_tests {
             let (mgmt_tx, mgmt_rx) =
                 spsc_channel::<RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>>(64);
 
-            let node = Node::routed(
-                CoordinatorCore::new(),
+            let node = Node::new_with_lanes(
+                coordinator(),
                 Lanes {
                     control: NoLane::new(),
                     management: mgmt_rx,
@@ -642,7 +628,6 @@ mod node_tests {
                 },
                 CoordinatorWiring { renderer, driver },
                 SchedulerParams::DEFAULT,
-                coordinator_routes(),
             );
 
             Self {
@@ -765,7 +750,7 @@ mod node_tests {
         }
 
         fn holds_buffer(&self) -> bool {
-            self.node.actor().holds_buffer()
+            self.node.actor().state().holds_buffer()
         }
     }
 

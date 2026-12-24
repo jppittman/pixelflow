@@ -32,8 +32,9 @@ wakeups and execution time, outside the [kernel language](../docs/DENOTATION.md#
   let `WakeHandler` rearm for work or disconnect, and unregister on `Break`.
 - [Handler](src/handler.rs) is the actor whose `self` is static. State it would
   change arrives in the message and leaves in the one it returns, so any
-  number of threads may run one. `Sync` refuses a `Cell` or an `ActorHandle`.
-  Nothing schedules one yet. Today an `Actor` holds the state between calls.
+  number of threads may run one. A `Cell` in `self` is a cache, never state.
+  `Stateful` seats one in a `Node` with that state, so the node is the actor's
+  whole mailbox and runs on whichever thread owns it.
 - [Transducer](src/mealy.rs) composes via `then` and `on_some`. A `Node`
   routes lanes, resumes a continuation ahead of new inputs and retries
   unsent output ports through `Wiring` before either. `DedicatedThread` or

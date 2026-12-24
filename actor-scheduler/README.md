@@ -100,7 +100,7 @@ directory and dedicated SPSC handles at startup.
 A `Handler` borrows `self`, owns its message and returns one:
 
 ```rust
-pub trait Handler<D, C, M>: Sync {
+pub trait Handler<D, C, M> {
     type Out;
     fn handle_data(&self, msg: D) -> Result<Self::Out, HandlerError>;
     fn handle_control(&self, msg: C) -> Result<Self::Out, HandlerError>;
@@ -111,10 +111,17 @@ pub trait Handler<D, C, M>: Sync {
 Whatever a handler needs is static and in `self`, or it is in the message. An actor with
 memory takes `(State, Event)` and returns `(State, Effects)`. The returned message can have
 a different type and go somewhere else. Since `self` never changes, any thread can run the
-actor, and several can run it at once.
+actor, and several can run it at once. An actor that caches something referentially
+transparent in a `Cell` is copied to each thread instead of shared.
 
-`EngineCore` and `RenderCore` are written this way. Their `Actor` adapters still hold the
-state between messages and perform the sends.
+`Stateful::new(actor, state)` seats a handler in a `Node`. The node lends the state with each
+message and keeps what comes back, beside the lanes and the outbox. Send the node to another
+thread and the next message runs there. There is one state, so messages still run one at a
+time and in order.
+
+The render coordinator runs this way, and frame pacing is a `Stateful` stepped inline by the
+platform. `EngineCore` and `RenderCore` are handlers whose `Actor` adapters still perform the
+sends. A `Host` does not yet move its nodes between threads.
 
 ## Composing transducers
 

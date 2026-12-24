@@ -1,8 +1,8 @@
 //! Frame pacing policy. Only the platform observes time. A refresh grants at most
 //! one request and a submitted or skipped frame releases one credit.
 use actor_scheduler::{
-    HandlerError,
-    mealy::{Credit, Transducer},
+    Handler, HandlerError, Stateful,
+    mealy::{Credit, Lane},
 };
 use std::{
     sync::mpsc::Sender,
@@ -52,11 +52,8 @@ pub struct Refresh {
     pub refresh_interval: Duration,
 }
 
-pub(crate) enum VsyncInput {
-    Refresh(Refresh),
-    Command(VsyncCommand),
-    Rendered(RenderedResponse),
-}
+/// What pacing hears: commands first, then drawn frames, then refreshes.
+pub(crate) type VsyncInput = Lane<VsyncCommand, RenderedResponse, Refresh>;
 
 pub(crate) enum VsyncOutput {
     Request(Refresh),
@@ -64,7 +61,8 @@ pub(crate) enum VsyncOutput {
     Idle,
 }
 
-pub(crate) struct VsyncCore {
+/// What pacing remembers between messages.
+pub(crate) struct Pacing {
     period: Duration,
     next: Option<Instant>,
     running: bool,
@@ -74,8 +72,8 @@ pub(crate) struct VsyncCore {
     fps: f64,
 }
 
-impl VsyncCore {
-    pub(crate) fn started(rate: f64) -> Self {
+impl Pacing {
+    fn started(rate: f64) -> Self {
         Self {
             period: Self::period(rate),
             next: None,
@@ -130,45 +128,71 @@ impl VsyncCore {
     }
 }
 
-impl Transducer for VsyncCore {
-    type Input = VsyncInput;
-    type Output = VsyncOutput;
-    fn step(&mut self, input: Self::Input) -> Result<Self::Output, HandlerError> {
-        match input {
-            VsyncInput::Refresh(tick) => return Ok(self.refresh(tick)),
-            VsyncInput::Rendered(sample) => {
-                let start = *self.fps_start.get_or_insert(sample.rendered_at);
-                let elapsed = sample.rendered_at.duration_since(start);
-                self.frames += 1;
-                if elapsed >= Duration::from_secs(1) {
-                    self.fps = self.frames as f64 / elapsed.as_secs_f64();
-                    self.frames = 0;
-                    self.fps_start = Some(sample.rendered_at);
-                }
+/// The pacing decisions. Everything they depend on is the [`Pacing`] they are lent.
+pub(crate) struct VsyncCore;
+
+/// Pacing with the state it is lent.
+pub(crate) type Vsync = Stateful<VsyncCore, Pacing, Refresh, VsyncCommand, RenderedResponse>;
+
+/// Pacing that is already running, at most `rate` requests a second.
+pub(crate) fn started(rate: f64) -> Vsync {
+    Stateful::new(VsyncCore, Pacing::started(rate))
+}
+
+impl Handler<(Pacing, Refresh), (Pacing, VsyncCommand), (Pacing, RenderedResponse)> for VsyncCore {
+    type Out = (Pacing, VsyncOutput);
+
+    fn handle_data(
+        &self,
+        (mut pacing, tick): (Pacing, Refresh),
+    ) -> Result<Self::Out, HandlerError> {
+        let out = pacing.refresh(tick);
+        Ok((pacing, out))
+    }
+
+    fn handle_control(
+        &self,
+        (mut pacing, command): (Pacing, VsyncCommand),
+    ) -> Result<Self::Out, HandlerError> {
+        match command {
+            VsyncCommand::Start => {
+                pacing.running = true;
+                pacing.next = None;
             }
-            VsyncInput::Command(command) => match command {
-                VsyncCommand::Start => {
-                    self.running = true;
-                    self.next = None;
-                }
-                VsyncCommand::Stop | VsyncCommand::Shutdown => self.running = false,
-                VsyncCommand::UpdateRefreshRate(rate) => {
-                    self.period = Self::period(rate);
-                    self.next = None;
-                }
-                VsyncCommand::ReturnToken => self.credit.release(),
-                VsyncCommand::RequestCurrentFPS(tx) => {
-                    return Ok(VsyncOutput::Report(tx, self.fps));
-                }
-            },
+            VsyncCommand::Stop | VsyncCommand::Shutdown => pacing.running = false,
+            VsyncCommand::UpdateRefreshRate(rate) => {
+                pacing.period = Pacing::period(rate);
+                pacing.next = None;
+            }
+            VsyncCommand::ReturnToken => pacing.credit.release(),
+            VsyncCommand::RequestCurrentFPS(tx) => {
+                let report = VsyncOutput::Report(tx, pacing.fps);
+                return Ok((pacing, report));
+            }
         }
-        Ok(VsyncOutput::Idle)
+        Ok((pacing, VsyncOutput::Idle))
+    }
+
+    fn handle_management(
+        &self,
+        (mut pacing, sample): (Pacing, RenderedResponse),
+    ) -> Result<Self::Out, HandlerError> {
+        let start = *pacing.fps_start.get_or_insert(sample.rendered_at);
+        let elapsed = sample.rendered_at.duration_since(start);
+        pacing.frames += 1;
+        if elapsed >= Duration::from_secs(1) {
+            pacing.fps = pacing.frames as f64 / elapsed.as_secs_f64();
+            pacing.frames = 0;
+            pacing.fps_start = Some(sample.rendered_at);
+        }
+        Ok((pacing, VsyncOutput::Idle))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use actor_scheduler::mealy::Transducer;
     fn tick(t: Instant, hz: u32) -> Refresh {
         let d = Duration::from_secs_f64(1. / hz as f64);
         Refresh {
@@ -182,15 +206,14 @@ mod tests {
         for (hz, limit, expected) in [(60, 144, 60), (120, 60, 60), (144, 60, 60), (120, 120, 120)]
         {
             let start = Instant::now();
-            let mut v = VsyncCore::started(limit as f64);
+            let mut v = started(limit as f64);
             let mut requests = 0;
             for i in 0..hz {
                 let sample = tick(start + Duration::from_secs_f64(i as f64 / hz as f64), hz);
-                if let VsyncOutput::Request(request) = v.step(VsyncInput::Refresh(sample)).unwrap()
-                {
+                if let VsyncOutput::Request(request) = v.step(VsyncInput::Data(sample)).unwrap() {
                     assert_eq!(request, sample);
                     requests += 1;
-                    v.step(VsyncInput::Command(VsyncCommand::ReturnToken))
+                    v.step(VsyncInput::Control(VsyncCommand::ReturnToken))
                         .unwrap();
                 }
             }
@@ -199,44 +222,41 @@ mod tests {
     }
     #[test]
     fn submission_returns_credit_and_presentation_does_not() {
-        let mut v = VsyncCore::started(120.);
+        let mut v = started(120.);
         let start = Instant::now();
-        let observe = |v: &mut VsyncCore, i| {
+        let observe = |v: &mut Vsync, i| {
             matches!(
-                v.step(VsyncInput::Refresh(tick(
-                    start + Duration::from_millis(i),
-                    60
-                )))
-                .unwrap(),
+                v.step(VsyncInput::Data(tick(start + Duration::from_millis(i), 60)))
+                    .unwrap(),
                 VsyncOutput::Request(_)
             )
         };
         for i in 0..MAX_TOKENS {
             assert!(observe(&mut v, u64::from(i) * 17));
         }
-        v.step(VsyncInput::Rendered(RenderedResponse {
+        v.step(VsyncInput::Management(RenderedResponse {
             frame_number: 1,
             rendered_at: start,
         }))
         .unwrap();
         assert!(!observe(&mut v, 2000));
-        v.step(VsyncInput::Command(VsyncCommand::ReturnToken))
+        v.step(VsyncInput::Control(VsyncCommand::ReturnToken))
             .unwrap();
         assert!(observe(&mut v, 2017));
         assert!(!observe(&mut v, 2034));
     }
     #[test]
     fn restart_and_limit_changes_reset_phase() {
-        let mut v = VsyncCore::started(1.);
+        let mut v = started(1.);
         let t = Instant::now();
         for (i, cmd, expected) in [
             (0, VsyncCommand::Stop, false),
             (1, VsyncCommand::Start, true),
             (2, VsyncCommand::UpdateRefreshRate(120.), true),
         ] {
-            v.step(VsyncInput::Command(cmd)).unwrap();
+            v.step(VsyncInput::Control(cmd)).unwrap();
             let output = v
-                .step(VsyncInput::Refresh(tick(
+                .step(VsyncInput::Data(tick(
                     t + Duration::from_millis(i * 17),
                     60,
                 )))

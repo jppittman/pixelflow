@@ -8,7 +8,7 @@
 use crate::api::private::{EngineControl, EngineData, GreenReadyBundle};
 use crate::api::public::{AppManagement, Application};
 use crate::config::EngineConfig;
-use crate::coordinator_node::{CoordinatorCore, CoordinatorData, CoordinatorWiring};
+use crate::coordinator_node::{CoordinatorData, CoordinatorWiring, coordinator};
 use crate::display::driver::DriverActor;
 use crate::display::messages::{DisplayControl, DisplayData, DisplayMgmt, WindowMeta};
 use crate::display::platform::PlatformActor;
@@ -402,13 +402,12 @@ impl EngineTroupe {
             .spawn(move || {
                 let mut host = Host::new();
 
-                let coordinator_core = CoordinatorCore::new();
                 let coordinator_wiring = CoordinatorWiring {
                     renderer,
                     driver: coordinator_driver,
                 };
-                let coordinator_node = Node::routed(
-                    coordinator_core,
+                let coordinator_node = Node::new_with_lanes(
+                    coordinator(),
                     Lanes {
                         control: NoLane::new(),
                         management: coordinator_mgmt_rx,
@@ -416,7 +415,6 @@ impl EngineTroupe {
                     },
                     coordinator_wiring,
                     SchedulerParams::DEFAULT,
-                    crate::coordinator_node::coordinator_routes(),
                 );
                 host.adopt(coordinator_node);
 

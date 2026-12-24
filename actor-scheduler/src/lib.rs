@@ -106,7 +106,7 @@ pub mod spsc;
 
 use error::DrainStatus;
 pub use error::{HandlerError, HandlerResult, SendError};
-pub use handler::Handler;
+pub use handler::{Handler, Stateful};
 pub use host::{Green, GreenSender, GreenThread, Host, HostOut, RunSweep, green_channel};
 pub use params::SchedulerParams;
 pub use spsc::TrySendError;
