@@ -147,9 +147,16 @@ fn a_call_with_nan_is_refused_by_name() {
 fn a_number_type_can_be_declared_in_a_function() {
     kernel! {
         struct Share(f32 in 0.0..=1.0);
-        pub fn shared(share: Share) -> f32 { share * 8.0 }
+        // The share remains normalized. The output budget is one binary32
+        // ULP at the largest possible output, 8.
+        pub fn shared(share: { s in Real | 0 <= s and s <= 1 }) -> Real
+        where abs_error <= 1 / 1048576 {
+            share * 8.0
+        }
     }
-    assert_eq!(at(&shared(Share::of(0.25)), 0.0), 2.0);
+    for (share, expected) in [(0.0, 0.0), (0.25, 2.0), (1.0, 8.0)] {
+        assert_eq!(at(&shared(Share::of(share).get()), 0.0), expected);
+    }
 }
 
 /// A write by position is held to the ranges too, in a record's field and
@@ -184,12 +191,17 @@ mod another_block {
 
     kernel! {
         struct Pulse(f32 in 60.0..=180.0);
-        pub fn rate(pulse: Pulse) -> f32 { pulse }
+        pub fn rate(pulse: { p in Real | 60 <= p and p <= 180 }) -> Real
+        where abs_error <= 0 {
+            pulse
+        }
     }
 
     #[test]
     fn two_blocks_may_use_one_name() {
-        assert_eq!(at(&rate(Pulse::of(72.0)), 0.0), 72.0);
+        for rate_value in [60.0, 72.0, 180.0] {
+            assert_eq!(at(&rate(Pulse::of(rate_value).get()), 0.0), rate_value);
+        }
         assert_eq!(super::Pulse::MAX, 2.0);
     }
 }

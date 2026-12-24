@@ -8,13 +8,15 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::emit::FileId;
-use pixelflow_ir::PlatformCostVector;
+use pixelflow_ir::{FoldHeader, PlatformCostVector};
 
 /// What the emitter's choices cost. The emitter measures and asks; whoever
 /// drives it answers, so no number here is the emitter's own.
 pub(crate) trait Prices {
     /// Cycles per operation and per branch.
     fn costs(&self) -> &PlatformCostVector;
+    /// Times the body of a fold with a value bound is priced as running.
+    fn trips(&self, fold: FoldHeader) -> u64;
     /// Benefit of carrying `value` across loop `across`. The largest is taken
     /// first, and a carry worth nothing is never taken.
     fn carry(&self, value: u64, across: usize, saved: Saved) -> u128;

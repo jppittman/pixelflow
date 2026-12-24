@@ -7,6 +7,7 @@ pub mod egraph;
 mod extraction_gap;
 pub mod math;
 pub mod nnue;
+pub mod representation;
 pub mod runtime;
 /// Equality saturation as an `Optimize` endomorphism on the IR.
 pub mod saturate_pass;

@@ -6,6 +6,8 @@
 · [IR](../pixelflow-ir/intent.md) · [Codegen](../pixelflow-codegen/intent.md)
 
 ## Owns
+
+- Prove scalar representation candidates meet the entry requirements before comparing operation costs.
 - [Mathematical rewrites](src/math/intent.md), [e-graph saturation and extraction](src/egraph/intent.md)
   and [research features](src/nnue/intent.md). The [production optimizer](src/egraph/optimizer.rs)
   uses the latency prior, with no learned guide or reranker.

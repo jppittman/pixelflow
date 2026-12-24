@@ -6,7 +6,7 @@ use crate::{
     pass::Pass,
     program::{BinaryOp, CompareOp, IfArm, MaskOp, Scope, ShiftOp, UnaryOp},
     schedule::schedule,
-    selection::{LaneOp, LoopScope, Select, Selection},
+    selection::{Count, LaneOp, LoopScope, Select, Selection},
 };
 use pixelflow_ir::kind::OpSet;
 use pixelflow_ir::{ExprArena, ExprId, LatticeShape, Lit};
@@ -396,7 +396,7 @@ impl<D: Dialect> Selection for Shader<D> {
         self.blocks.pop().expect("missing shader block");
     }
     fn begin_sweep(&mut self, scope: LoopScope, index: u32) -> (Loop, u32) {
-        assert_eq!(scope.trips, Some(1));
+        assert_eq!(scope.count, Count::Exact(1));
         (Loop::Sample, index)
     }
     fn output(&mut self, row: u32, col: u32) -> Address {
@@ -404,7 +404,7 @@ impl<D: Dialect> Selection for Shader<D> {
         Address::Output
     }
     fn begin_columns(&mut self, scope: LoopScope, row: u32, index: u32) -> (Loop, u32, Address) {
-        assert_eq!((scope.trips, row), (Some(1), 0));
+        assert_eq!((scope.count, row), (Count::Exact(1), 0));
         (Loop::Sample, index, Address::Output)
     }
     fn repeat(&mut self, head: Loop, step: u32, end: u32, _: Option<Address>) {

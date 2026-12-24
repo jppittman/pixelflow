@@ -359,6 +359,53 @@ use proc_macro::TokenStream;
 /// An entry that takes a kernel skips 3 to 5 at expansion: its host
 /// function is lowering's steps, emitted as the statements that take them,
 /// and builds its arena when it is called (Phase D-a).
+///
+/// # Bounded scalar entries
+///
+/// ```
+/// use pixelflow_compiler::kernel;
+/// kernel! {
+///     pub fn shade(n: { k in Count | 0 < k and k <= 32 })
+///         (gain: { g in Real | 0 <= g and g <= 3 })
+///         -> Real where abs_error <= 1 / 255 {
+///         gain * (0..n).map(|i| i as Real).sum()
+///     }
+/// }
+/// let shade_three = shade(3);
+/// let _kernel = shade_three(0.8);
+/// ```
+///
+/// With two groups the first binds specialization constants. The final
+/// group always supplies frame uniforms. Calls check each domain. Counts
+/// use usize up to 2^24 and reals use finite f32 values. Bounds are integer
+/// literals. Real intervals must be closed.
+///
+/// Expansion selects arithmetic over the entire declared domain. The
+/// absolute error budget applies to the entry result relative to exact
+/// arithmetic on the supplied values and parsed f32 constants. Unsupported
+/// expressions and budgets with no proven implementation fail compilation.
+/// The compiler checks the declaration even when the entry is never invoked.
+/// Host values are checked on binding, before any narrowing conversion.
+///
+/// An empty input domain is invalid.
+///
+/// ```compile_fail
+/// use pixelflow_compiler::kernel;
+/// kernel! {
+///     pub fn empty(n: { k in Count | 0 < k and k < 1 })
+///         -> Real where abs_error <= 0 { n as Real }
+/// }
+/// ```
+///
+/// A real square cannot be returned exactly over the whole interval.
+///
+/// ```compile_fail
+/// use pixelflow_compiler::kernel;
+/// kernel! {
+///     pub fn square(x: { v in Real | 0 <= v and v <= 1 })
+///         -> Real where abs_error <= 0 { x * x }
+/// }
+/// ```
 #[proc_macro]
 pub fn kernel(input: TokenStream) -> TokenStream {
     expand(input, &mut macro_tier())

@@ -83,6 +83,10 @@ pub(crate) fn emit_kernel(
                 items.extend(emit_const(c, analyzed.consts[&Name::of(&c.name)]));
             }
             for entry in fns.iter().filter(|f| f.role() == Role::Entry) {
+                if let Some(req) = &entry.requirement {
+                    items.extend(contracted(entry, analyzed, req)?);
+                    continue;
+                }
                 if let Some(field) = entry.field_result(&analyzed.def) {
                     items.extend(Staged::field(entry, field, analyzed)?);
                     continue;
@@ -143,6 +147,7 @@ fn entry_arena(
 ) -> syn::Result<(TokenStream, Vec<Scalar>)> {
     let lowered = Expansion::lower(entry, analyzed)?;
     let context = EntryContext {
+        scheduled: 0,
         arguments: lowered
             .scalars
             .iter()
@@ -226,6 +231,9 @@ pub(super) fn parameter_list(of: &Ident, scalars: &[Scalar]) -> Option<TokenStre
                     [ #(f32::from_bits(#ends)),* ]
                 ))
             }
+            Admits::Count([lo, hi]) => {
+                emitted!(::pixelflow_core::__macro::ir::arena::Admits::Count([#lo,#hi]))
+            }
             Admits::Whole(greatest) => {
                 emitted!(::pixelflow_core::__macro::ir::arena::Admits::Whole(#greatest))
             }
@@ -242,6 +250,7 @@ pub(super) fn parameter_list(of: &Ident, scalars: &[Scalar]) -> Option<TokenStre
 /// What an entry's arena is emitted against: the argument each declared
 /// uniform defaults to, in declaration order.
 pub(super) struct EntryContext {
+    pub(super) scheduled: usize,
     pub(super) arguments: Vec<TokenStream>,
     /// The `&'static` list of the parameters they are, one each.
     pub(super) parameters: Option<TokenStream>,
@@ -635,4 +644,82 @@ fn emit_const(item: &ConstItem, value: ConstValue) -> TokenStream {
             }
         }
     }
+}
+
+/// Select before ordinary float rewrites. The template's first slots become
+/// constants at outer application, so rebinding a frame cannot change them.
+fn contracted(
+    entry: &FnItem,
+    analyzed: &AnalyzedKernel,
+    req: &pixelflow_ir::requirement::Requirement,
+) -> syn::Result<TokenStream> {
+    use pixelflow_ir::requirement::Domain;
+    let lowered = Expansion::lower(entry.callable(), analyzed)?;
+    let Value::Term(root) = lowered.root else {
+        return Err(syn::Error::new(entry.name.span(), "expected a Real result"));
+    };
+    let selected =
+        pixelflow_search::representation::select(&lowered.arena, root, req).map_err(|why| {
+            syn::Error::new(
+                entry.name.span(),
+                format!("cannot certify the requested abs_error: {why}"),
+            )
+        })?;
+    let mut guards = Vec::new();
+    let mut args = Vec::new();
+    let mut frame = Vec::new();
+    for (i, (param, domain)) in entry.params.iter().zip(&req.inputs).enumerate() {
+        let x = &param.name;
+        let (guard, value, admits) = match *domain {
+            Domain::Real([lo, hi]) => (
+                quote!((#lo..=#hi).contains(&#x)),
+                quote!(#x),
+                Admits::Within([lo, hi]),
+            ),
+            Domain::Count([lo, hi]) => (
+                quote!((#lo as usize..=#hi as usize).contains(&#x)),
+                quote!(#x as f32),
+                Admits::Count([lo, hi]),
+            ),
+        };
+        guards.push(
+            quote!(::core::assert!(#guard,concat!("outside input domain: ",stringify!(#x)));),
+        );
+        args.push(value);
+        if i >= req.scheduled {
+            frame.push(Scalar::Param(x.clone(), admits));
+        }
+    }
+    let context = EntryContext {
+        scheduled: req.scheduled,
+        arguments: args,
+        parameters: parameter_list(&entry.name, &frame),
+    };
+    let body = arena_to_tokens(&selected.arena, Value::Term(selected.root), &context);
+    let (outer_checks, checks) = guards.split_at(req.scheduled);
+    let attrs = &entry.attrs;
+    let vis = &entry.vis;
+    let name = &entry.name;
+    let params: Vec<_> = entry
+        .params
+        .iter()
+        .map(|p| {
+            let x = &p.name;
+            let t = &p.ty;
+            quote!(#x:#t)
+        })
+        .collect();
+    let (outer, inner) = params.split_at(req.scheduled);
+    let types = entry.params[req.scheduled..].iter().map(|p| &p.ty);
+    let result = quote!(::pixelflow_core::Kernel);
+    let (ret, params, body) = if outer.is_empty() {
+        (result, inner, quote!(#(#checks)* #body))
+    } else {
+        (
+            quote!(impl ::core::ops::Fn(#(#types),*)->#result),
+            outer,
+            quote!(#(#outer_checks)* move |#(#inner),*|{#(#checks)* #body}),
+        )
+    };
+    Ok(quote!(#(#attrs)* #[must_use] #vis fn #name(#(#params),*)->#ret { #body }))
 }

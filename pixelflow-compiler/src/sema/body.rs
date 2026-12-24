@@ -63,6 +63,7 @@ pub(super) struct FnAnalyzer<'a> {
     items: &'a Items<'a>,
     known: Known<'a>,
     role: Role,
+    frame_params: Option<&'a [Param]>,
     /// What the body is checked against: the `fn`'s name and declared return
     /// type, or nothing for the closure form, whose type is inferred.
     declared: Option<(&'a Ident, Ty)>,
@@ -93,6 +94,7 @@ impl<'a> FnAnalyzer<'a> {
             items,
             known,
             role: f.role,
+            frame_params: f.requirement.map(|req| &f.params[req.scheduled..]),
             declared: f.name.map(|name| (name, items.fns[&Name::of(name)].ret)),
             body: f.body,
             symbols: Scopes::default(),
@@ -694,6 +696,19 @@ impl<'a> FnAnalyzer<'a> {
                     format!("`{name}` is not in scope as a range bound"),
                 ));
             };
+            if let Some(frame) = self.frame_params
+                && let Some(param) = frame.iter().find(|p| p.name == *name)
+            {
+                let mut err = syn::Error::new(
+                    name.span(),
+                    format!("frame argument `{name}` arrives too late for a range bound"),
+                );
+                err.combine(syn::Error::new(
+                    param.name.span(),
+                    "move this count to the outer group",
+                ));
+                return Err(err);
+            }
             if symbol.kind == SymbolKind::Index {
                 return Err(syn::Error::new(
                     name.span(),
@@ -772,6 +787,12 @@ impl<'a> FnAnalyzer<'a> {
     /// by a choice, and no expression computes a `usize` to convert. The
     /// target is `f32` by construction: the parser refuses any other.
     fn type_of_cast(&mut self, cast: &CastExpr) -> syn::Result<Ty> {
+        if cast.to_real && self.frame_params.is_none() {
+            return Err(syn::Error::new(
+                cast.span,
+                "as Real requires a precision-constrained entry",
+            ));
+        }
         let names_a_count = cast.named().is_some_and(|name| {
             self.symbols
                 .lookup(&Name::of(name))
@@ -1063,6 +1084,12 @@ impl<'a> FnAnalyzer<'a> {
         }
         let items = self.items;
         if let Some(signature) = items.fns.get(&name) {
+            if signature.contracted {
+                return Err(syn::Error::new(
+                    call.func.span(),
+                    "a contracted entry must be applied at its host boundary",
+                ));
+            }
             return self.type_of_item_call(call, signature);
         }
         if let Some(number) = items.def.number_id(&call.func) {

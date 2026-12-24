@@ -6,6 +6,8 @@
 · [IR](../pixelflow-ir/intent.md) · [Kernel API](../pixelflow-core/intent.md)
 
 ## Owns
+
+- Parse bounded scalar entries and pass domains and error budgets to representation selection before emission.
 - [Parsing](src/parser/intent.md) maps tokens into the [shared vocabulary](src/ast/intent.md).
   [Analysis](src/sema/intent.md) checks names, types, calls and binding times and evaluates constants.
 - [Lowering](src/lower/intent.md) walks an entry through a `Site`. [Emission](src/emit/intent.md) can replay

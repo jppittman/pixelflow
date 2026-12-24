@@ -91,7 +91,10 @@ pub(super) fn arena_to_tokens(
         .arguments
         .iter()
         .enumerate()
-        .map(|(slot, value)| declare_uniform(&uniform_var(slot as u64), slot, value));
+        .skip(context.scheduled)
+        .map(|(slot, value)| {
+            declare_uniform(&uniform_var(slot as u64), slot - context.scheduled, value)
+        });
     let parameters = bind_parameters(context.parameters.as_ref());
     let positions = positions(arena);
     let var_of = |n: Node<'_, ExprData>| node_var(positions[n]);
@@ -153,7 +156,7 @@ fn reached<'a>(arena: &'a ExprArena, roots: &[ExprId]) -> Vec<Node<'a, ExprData>
 fn node(
     n: Node<'_, ExprData>,
     var_of: &dyn Fn(Node<'_, ExprData>) -> Ident,
-    _context: &EntryContext,
+    context: &EntryContext,
 ) -> TokenStream {
     match (n.get(), &*n.kids()) {
         (ExprData::Var(i), _) => emitted! { __arena.push_var(#i) },
@@ -190,6 +193,10 @@ fn node(
             )
         }
         // An argument: the slot declared above for it.
+        (ExprData::Uniform(u), _) if (u.0 as usize) < context.scheduled => {
+            let value = &context.arguments[u.0 as usize];
+            emitted! { __arena.push_const(#value) }
+        }
         (ExprData::Uniform(u), _) => {
             let slot = uniform_var(u.0);
             emitted! { __arena.push_uniform(#slot) }

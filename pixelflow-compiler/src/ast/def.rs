@@ -153,6 +153,7 @@ pub(crate) struct ClosureEntry {
 impl ClosureEntry {
     pub(crate) fn callable(&self) -> Callable<'_> {
         Callable {
+            requirement: None,
             name: None,
             role: Role::Entry,
             params: &self.params,
@@ -167,6 +168,7 @@ impl ClosureEntry {
 /// a stage that handles an entry handles either spelling of it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Callable<'a> {
+    pub(crate) requirement: Option<&'a pixelflow_ir::requirement::Requirement>,
     /// The function's name; the closure form has none.
     pub(crate) name: Option<&'a Ident>,
     pub(crate) role: Role,
@@ -307,6 +309,7 @@ pub(crate) struct ConstItem {
 /// A `fn` item: an entry when `pub`, a helper otherwise.
 #[derive(Debug, Clone)]
 pub(crate) struct FnItem {
+    pub(crate) requirement: Option<pixelflow_ir::requirement::Requirement>,
     /// Doc comments, re-emitted on an entry's host function.
     pub(crate) attrs: Vec<syn::Attribute>,
     /// `pub` makes an entry — the macro emits a host function for it. A
@@ -333,6 +336,7 @@ pub(crate) enum Role {
 impl FnItem {
     pub(crate) fn callable(&self) -> Callable<'_> {
         Callable {
+            requirement: self.requirement.as_ref(),
             name: Some(&self.name),
             role: self.role(),
             params: &self.params,

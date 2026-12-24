@@ -477,6 +477,7 @@ pixelflow-search/src/nnue/guide/scoring/backward.rs step_w arguments
 pixelflow-search/src/nnue/guide/scoring/backward.rs step_w like
 pixelflow-search/src/nnue/mod.rs pattern_match_arena arguments
 pixelflow-search/src/nnue/mod.rs substitute_template_arena arguments
+pixelflow-search/src/representation.rs select_with arguments
 pixelflow-search/src/runtime.rs products arguments
 pixelflow-search/src/runtime.rs restore_names arguments
 pixelflow-search/src/runtime/temporal.rs extract_with_search arguments

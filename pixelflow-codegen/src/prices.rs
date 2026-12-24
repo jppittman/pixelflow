@@ -6,7 +6,8 @@
 
 use crate::emit::{Eviction, Prices, Saved};
 use crate::isa::Isa;
-use pixelflow_ir::PlatformCostVector;
+use pixelflow_ir::{FoldHeader, PlatformCostVector};
+use pixelflow_search::egraph::CostFunction;
 use pixelflow_search::egraph::decision::SearchModel;
 use pixelflow_search::egraph::decision::allocation::{Matrix, carry, eviction, reserve};
 
@@ -53,6 +54,10 @@ pub(crate) const fn allocation(isa: Isa) -> Matrix {
 impl Prices for SearchModel {
     fn costs(&self) -> &PlatformCostVector {
         self.costs.platform_vector()
+    }
+
+    fn trips(&self, fold: FoldHeader) -> u64 {
+        self.costs.trips(fold)
     }
 
     fn carry(&self, value: u64, across: usize, saved: Saved) -> u128 {

@@ -3,6 +3,8 @@
 **Is.** The language shared by the [front end](../pixelflow-compiler/intent.md), [search](../pixelflow-search/intent.md) and [code generation](../pixelflow-codegen/src/intent.md). A kernel denotes a function of coordinates and arguments. A term lets every reader see the same expression and declarations.
 
 ## Owns
+
+- Define input domains and exact rational absolute error requirements for scalar entries.
 - [Kernel composition](src/kernel.rs), [declared inputs](src/arena.rs) and [typed literals](src/lit.rs). Construction may share an existing subexpression. Applying a coordinate map changes the argument of a function.
 - [DAG identity and lifetimes](src/dag.rs), the [canonical key](src/key.rs), [interned definitions](src/store.rs) and the ordering of expanded arguments. A live `KernelRef` owns a definition. The store holds weak entries.
 - [Bounded folds](src/fold.rs) give a body an index, range and combining operation. [Variance](src/variance.rs) records free dependencies. Closing a fold removes its own binder. An empty fold is the identity.

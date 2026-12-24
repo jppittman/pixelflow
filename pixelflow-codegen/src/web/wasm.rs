@@ -5,7 +5,7 @@ use crate::{
     pass::Pass,
     program::{BinaryOp, CompareOp, IfArm, Scope, ShiftOp, UnaryOp},
     schedule::schedule,
-    selection::{LaneOp, LoopScope, Select, Selection},
+    selection::{Count, LaneOp, LoopScope, Select, Selection},
 };
 use pixelflow_ir::kind::{OpKind, OpSet};
 use pixelflow_ir::{LatticeShape, Term};
@@ -233,7 +233,12 @@ impl Code {
     fn begin_loop(&mut self, scope: LoopScope) {
         // Wasm loop bodies run at least once. Empty ranges must have
         // folded away or be protected by a dominating dynamic guard.
-        assert_ne!(scope.trips, Some(0), "empty loop in {:?}", scope.parent);
+        assert_ne!(
+            scope.count,
+            Count::Exact(0),
+            "empty loop in {:?}",
+            scope.parent
+        );
         assert_ne!(scope.parent, Scope::Fold(scope.fold), "cyclic fold nesting");
         self.push(Loop(BlockType::Empty));
     }

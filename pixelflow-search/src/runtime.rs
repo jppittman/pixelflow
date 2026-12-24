@@ -3,7 +3,7 @@
 //! Pointwise applications compete against their expansions in the caller
 //! graph (see [tiles]). The renderer supplies a single lattice. Alternative
 //! tile traversals are an explicit experiment. The unit walk below still
-//! handles bare references, reductions and symbolic differentiation.
+//! handles names too large to open, reductions and symbolic differentiation.
 //!
 //! `kernel!` already runs full saturation at macro-expansion
 //! time: `pixelflow-compiler::optimize` builds an e-graph from the parsed

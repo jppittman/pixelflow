@@ -360,7 +360,8 @@ impl CostModel {
             // cost. Its body is optimized and priced in its own saturation,
             // and the link splices a key once however often a form mentions
             // it, so a price per mention would only penalize forms that emit
-            // the unit once anyway. What 0 does not see is a rewrite that
+            // the unit once anyway (measured:
+            // docs/compiler/2026-12-23-where-the-heuristics-live.md). What 0 does not see is a rewrite that
             // changes how *often* a unit is evaluated — hoisting it out of a
             // fold body it does not read, say — which this table then decides
             // by the ops around the unit rather than by the unit's own cost.

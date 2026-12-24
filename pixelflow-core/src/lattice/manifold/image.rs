@@ -65,6 +65,10 @@ fn write(out: &mut Vec<u8>, field: &Kernel, planes: &[Recipe]) {
                 out.push(1);
                 out.extend(ends.iter().flat_map(|end| end.to_le_bytes()));
             }
+            Admits::Count(ends) => {
+                out.push(3);
+                out.extend(ends.into_iter().flat_map(u32::to_le_bytes));
+            }
             Admits::Whole(greatest) => {
                 out.push(2);
                 out.extend(greatest.to_le_bytes());
@@ -108,13 +112,14 @@ fn read(input: &mut &[u8], recipes: &mut Vec<Recipe>) -> Kernel {
             0 => Admits::Finite,
             1 => Admits::Within([number(input), number(input)].map(f32::from_bits)),
             2 => Admits::Whole(number(input)),
+            3 => Admits::Count([number(input), number(input)]),
             other => panic!("invalid scene argument {other}"),
         };
         let id = match admits {
             Admits::Finite => UniformIdentity::mint(),
             // A parameter is a `static`, so one restored from bytes is never
             // freed: a few words for each such argument of an image loaded.
-            Admits::Within(_) | Admits::Whole(_) => {
+            Admits::Within(_) | Admits::Whole(_) | Admits::Count(_) => {
                 UniformIdentity::of(Box::leak(Box::new(Parameter {
                     of: "image",
                     name: Box::leak(format!("argument {argument}").into_boxed_str()),
