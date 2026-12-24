@@ -82,7 +82,8 @@ canvas update. The browser stops scheduling animation callbacks at rest or
 in a hidden tab. Input, renderer changes and visibility changes wake it.
 
 The browser uses the desktop sound constructor and device-rate lattice.
-On first input, the principal opens Web Audio. A short-lived Rust worker
+The application opens its speakers with a `CreateSink` message. On first
+input, the principal opens Web Audio for it. A short-lived Rust worker
 prepares the scene at the context sample rate and wakes the principal
 through the scheduler. The principal transfers the resident JIT modules and the
 shared Rust mixer to the worklet. The music uses the traditional
@@ -91,7 +92,7 @@ instantiates the same runtime with shared memory and a private linear stack.
 It never starts WASI or enters the actor scheduler. Each pull calls the same
 `AudioTarget::render` as the offline path. It reads the music and effect
 tracks’ latest sounds and mixes active fields independently of display refresh.
-The device and stack have page lifetime. The music continues independently
+The stack has page lifetime. The music continues independently
 of animation. The mixer wraps at the exact sample count for the device rate.
 
 The graphics compiler runs at build time. One fixed-resolution surface scales

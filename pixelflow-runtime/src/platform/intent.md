@@ -12,8 +12,8 @@ supplies OS or browser operations, pixel storage and event-loop wakeups.
   [macOS](macos/intent.md) supplies `MetalOps` and IOSurface memory.
   [Browser](web/intent.md) supplies `WebOps` and worker-accessible storage.
 - [Native wakers](waker.rs) interrupt the host pump. [Launch](../engine_troupe/launch/intent.md)
-  pairs each waker with its ops. [Audio startup](../audio/backend/intent.md)
-  reaches the native sink through `NativeAudioSink` or a browser worklet.
+  pairs each waker with its ops. [Audio sinks](../audio/backend/intent.md)
+  open on a `CreateSink` message, as windows do on `Create`.
 
 ## Never
 - Keep window loan accounting, stale-generation decisions and frame credit

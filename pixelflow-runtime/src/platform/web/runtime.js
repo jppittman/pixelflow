@@ -371,9 +371,29 @@ export async function openRuntime({mount,signal,fail,browserInput=false,onRender
     };
     // The device links all resident entries before the worklet starts pulling.
     const entries=new Map();
-    const prepared=Promise.withResolvers();
+    const decoder=new TextDecoder();
+    // The engine opens and closes audio sinks. The page decides when it may
+    // make sound, which is after the first gesture.
+    const sinks=new Map();
+    let activated=false;
     const kernel={
-        ready: prepared.resolve,
+        open_sink(id,address,size) {
+            const name=decoder.decode(new Uint8Array(memory.buffer,address >>> 0,size >>> 0).slice());
+            const sink={id,name,device:0,closed:false,prepared:Promise.withResolvers()};
+            sinks.set(id,sink);
+            if (activated) openSink(sink).catch(fail);
+        },
+        close_sink(id) {
+            const sink=sinks.get(id);
+            sinks.delete(id);
+            closeSink(sink).catch(fail);
+        },
+        ready(id,device) {
+            const sink=sinks.get(id);
+            sink.device=device >>> 0;
+            sink.prepared.resolve(Array.from(entries));
+            entries.clear();
+        },
         prepare(id,address,size) {
             if (entries.has(id)) return;
             const bytes=new Uint8Array(memory.buffer,address >>> 0,size >>> 0).slice();
@@ -412,12 +432,50 @@ export async function openRuntime({mount,signal,fail,browserInput=false,onRender
             clearTimeout(timeout);
         }
     }
-    async function connect(context) {
+    // Tell the engine when the context's samples are heard. The audio thread
+    // has no clock that it could compare to the rest of the page's.
+    function measure(context,device) {
+        const {contextTime,performanceTime}=context.getOutputTimestamp?.() ?? {};
+        if (performanceTime) {
+            app.audio_clock(device,contextTime,performanceTime-performance.now());
+            return;
+        }
+        // Nothing has been heard yet.
+        const latency=context.outputLatency || context.baseLatency || 0;
+        app.audio_clock(device,context.currentTime,latency*1000);
+    }
+    async function openSink(sink) {
+        const context=new AudioContext();
+        sink.context=context;
+        if (sink.name) {
+            if (!context.setSinkId) throw Error("This browser cannot choose an audio device");
+            await context.setSinkId(sink.name);
+            if (sink.closed) return;
+        }
+        const update=await connect(context,sink);
+        if (sink.closed) return;
+        sink.timer=setInterval(()=>{ if (context.state==="running") update(); },1000);
+    }
+    async function closeSink(sink) {
+        sink.closed=true;
+        clearInterval(sink.timer);
+        await sink.context?.close();
+        // No processor can run again, so nothing else holds the device.
+        if (sink.device) app.audio_close(sink.device);
+    }
+    // Play a waiting sink on `context`, the first one unless the caller names
+    // it. Returns a function that measures the context's clock again.
+    async function connect(context,sink=sinks.values().next().value) {
+        if (!sink) throw Error("The engine opened no audio sink");
         await context.audioWorklet.addModule("./worklet.js");
-        app.audio_open(context.sampleRate);
-        const device=await wait(prepared.promise);
-        const programs=await Promise.all(Array.from(entries,async ([id,code])=>[id,await code]));
-        entries.clear();
+        if (sink.closed) return;
+        app.audio_open(sink.id,context.sampleRate);
+        const compiling=await wait(sink.prepared.promise);
+        const programs=await Promise.all(compiling.map(async ([id,code])=>[id,await code]));
+        if (sink.closed) return;
+        const {device}=sink;
+        const update=()=>measure(context,device);
+        update();
         const stack=app.audio_stack();
         const node=new AudioWorkletNode(context,"pixelflow",{
             numberOfInputs:0,outputChannelCount:[1],
@@ -425,6 +483,7 @@ export async function openRuntime({mount,signal,fail,browserInput=false,onRender
         });
         node.onprocessorerror=e=>fail(Error("Audio worklet failed: "+e.message));
         node.connect(context.destination);
+        return update;
     }
     function key(k) {
         if (k.length!==1 || k.charCodeAt(0)>127) throw Error("Expected a single ASCII key");
@@ -432,14 +491,17 @@ export async function openRuntime({mount,signal,fail,browserInput=false,onRender
     }
     function play(onFrame = () => {}) {
         let scheduled = false, previous, listening = false;
-        let audio;
         function activate() {
-            if (!audio && app.has_audio()) {
-                audio = new AudioContext();
-                connect(audio).catch(fail);
-                signal.addEventListener("abort", () => audio.close().catch(console.error), {once: true});
+            if (!activated) signal.addEventListener("abort", () => {
+                for (const {context} of sinks.values()) {
+                    if (context && context.state !== "closed") context.close().catch(console.error);
+                }
+            }, {once: true});
+            activated = true;
+            for (const sink of sinks.values()) {
+                if (!sink.context) openSink(sink).catch(fail);
+                else if (sink.context.state !== "running") sink.context.resume().catch(fail);
             }
-            if (audio && audio.state !== "running") audio.resume().catch(fail);
         }
         function schedule() {
             if (scheduled || document.hidden || signal.aborted) return;

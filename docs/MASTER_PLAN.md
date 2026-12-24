@@ -91,7 +91,8 @@ canonicalize each optimization unit
   An [audio track](../pixelflow-runtime/src/audio.rs) holds the latest bound
   sound played on it, in a [slot](../pixelflow-runtime/src/audio/slot.rs)
   that is replaced and never fills. Each device pull reads every track's
-  slot. A new presentation establishes a new origin on the sample clock.
+  slot. A start is stamped in absolute time, and each device's clock places it
+  on one of that device's samples.
   Tracks mix in creation order. An active overlay scales the accumulated
   samples by its local gain before adding its own field. Even a silent overlay
   can attenuate earlier tracks. Expired overlays leave the mix unchanged.

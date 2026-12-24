@@ -1,35 +1,99 @@
-//! What a track is playing: one value, replaced by its writer and copied by
-//! any number of readers. Neither side ever waits for the other.
+//! What a track is playing and what it plays next: one value, replaced by its
+//! writer and copied by any number of readers. Neither side ever waits.
+use super::timeline::Moment;
 use std::cell::Cell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering, fence};
 
-/// The index [`Shared::sound`] holds while the track is stopped.
-const STOPPED: usize = usize::MAX;
+/// The index [`StoredStart::sound`] holds for silence.
+const SILENT: usize = usize::MAX;
 
-/// The latest request made of a track.
+/// One `play` or `stop`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Request {
+pub(super) struct Start {
     /// Which request this is. The same sound asked for twice restarts, so the
-    /// sound alone does not say whether a reader has seen it.
+    /// sound alone does not say whether a reader has begun it.
     pub(super) serial: u64,
+    pub(super) at: Moment,
     /// The sound to play, or none to be silent.
     pub(super) sound: Option<usize>,
 }
 
+/// The latest two starts, in time order. A start stamped ahead leaves the one
+/// before it playing until then, and a sink that has not read that one yet
+/// still needs it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Request {
+    pub(super) before: Start,
+    pub(super) latest: Start,
+}
+
 impl Request {
     /// Before anything was asked for.
-    pub(super) const NONE: Self = Self {
-        serial: 0,
-        sound: None,
+    pub(super) const NONE: Self = {
+        let silence = Start {
+            serial: 0,
+            at: Moment::from_nanos(i64::MIN),
+            sound: None,
+        };
+        Self {
+            before: silence,
+            latest: silence,
+        }
     };
+
+    /// The later request wins, so a start earlier than one still to come
+    /// takes that one's place.
+    fn then(self, start: Start) -> Self {
+        let before = if start.at >= self.latest.at {
+            self.latest
+        } else {
+            start
+        };
+        Self {
+            before,
+            latest: start,
+        }
+    }
+}
+
+struct StoredStart {
+    serial: AtomicU64,
+    at: AtomicI64,
+    sound: AtomicUsize,
+}
+
+impl StoredStart {
+    fn new(start: Start) -> Self {
+        Self {
+            serial: AtomicU64::new(start.serial),
+            at: AtomicI64::new(start.at.nanos()),
+            sound: AtomicUsize::new(start.sound.unwrap_or(SILENT)),
+        }
+    }
+
+    fn store(&self, start: Start) {
+        self.serial.store(start.serial, Ordering::Relaxed);
+        self.at.store(start.at.nanos(), Ordering::Relaxed);
+        self.sound
+            .store(start.sound.unwrap_or(SILENT), Ordering::Relaxed);
+    }
+
+    fn load(&self) -> Start {
+        let sound = self.sound.load(Ordering::Relaxed);
+        Start {
+            serial: self.serial.load(Ordering::Relaxed),
+            at: Moment::from_nanos(self.at.load(Ordering::Relaxed)),
+            sound: (sound != SILENT).then_some(sound),
+        }
+    }
 }
 
 struct Shared {
-    /// Twice the serial of the stored request, and odd while one is being
-    /// stored.
+    /// Twice the latest serial, and odd while a request is being stored.
     version: AtomicU64,
-    sound: AtomicUsize,
+    before: StoredStart,
+    latest: StoredStart,
 }
 
 /// The one writer. `Cell` keeps it on one thread at a time.
@@ -38,6 +102,8 @@ pub(super) struct Writer {
     last: Cell<Request>,
 }
 
+/// Reading takes nothing away, so each sink has its own reader.
+#[derive(Clone)]
 pub(super) struct Reader {
     shared: Arc<Shared>,
 }
@@ -45,7 +111,8 @@ pub(super) struct Reader {
 pub(super) fn slot() -> (Writer, Reader) {
     let shared = Arc::new(Shared {
         version: AtomicU64::new(0),
-        sound: AtomicUsize::new(STOPPED),
+        before: StoredStart::new(Request::NONE.before),
+        latest: StoredStart::new(Request::NONE.latest),
     });
     let writer = Writer {
         shared: shared.clone(),
@@ -55,29 +122,20 @@ pub(super) fn slot() -> (Writer, Reader) {
 }
 
 impl Writer {
-    /// Replace the request, read or not.
-    pub(super) fn replace(&self, sound: Option<usize>) {
+    /// Play `sound` from `at`, read or not what was asked before.
+    pub(super) fn start(&self, sound: Option<usize>, at: Moment) {
         let last = self.last.get();
-        let next = Request {
-            serial: last.serial + 1,
-            sound,
-        };
+        let serial = last.latest.serial + 1;
+        let next = last.then(Start { serial, at, sound });
         self.last.set(next);
 
         let shared = &self.shared;
-        shared.version.store(2 * next.serial - 1, Ordering::Relaxed);
-        // A reader that sees the sound below also sees the odd version.
+        shared.version.store(2 * serial - 1, Ordering::Relaxed);
+        // A reader that sees any field below also sees the odd version.
         fence(Ordering::Release);
-        shared
-            .sound
-            .store(sound.unwrap_or(STOPPED), Ordering::Relaxed);
-        shared.version.store(2 * next.serial, Ordering::Release);
-    }
-
-    /// Whether every reader is gone for good. Readers are not made after
-    /// the slot, so this never goes back to false.
-    pub(super) fn is_abandoned(&self) -> bool {
-        Arc::strong_count(&self.shared) == 1
+        shared.before.store(next.before);
+        shared.latest.store(next.latest);
+        shared.version.store(2 * serial, Ordering::Release);
     }
 }
 
@@ -87,14 +145,14 @@ impl Reader {
     pub(super) fn latest(&self) -> Option<Request> {
         let shared = &self.shared;
         let version = shared.version.load(Ordering::Acquire);
-        let sound = shared.sound.load(Ordering::Relaxed);
+        let request = Request {
+            before: shared.before.load(),
+            latest: shared.latest.load(),
+        };
         fence(Ordering::Acquire);
         let settled =
             version.is_multiple_of(2) && version == shared.version.load(Ordering::Relaxed);
-        settled.then_some(Request {
-            serial: version / 2,
-            sound: (sound != STOPPED).then_some(sound),
-        })
+        settled.then_some(request)
     }
 }
 
@@ -102,45 +160,59 @@ impl Reader {
 mod tests {
     use super::*;
 
+    fn start(serial: u64, at: i64) -> Start {
+        Start {
+            serial,
+            at: Moment::from_nanos(at),
+            sound: Some(serial as usize),
+        }
+    }
+
     #[test]
-    fn a_reader_sees_only_the_latest_request() {
+    fn every_reader_sees_the_same_latest_starts() {
         let (writer, reader) = slot();
         assert_eq!(reader.latest(), Some(Request::NONE));
-        writer.replace(Some(3));
-        writer.replace(None);
-        writer.replace(Some(4));
+        for (serial, at) in [(1, 10), (2, 20), (3, 30)] {
+            writer.start(Some(serial), Moment::from_nanos(at));
+        }
         let expected = Request {
-            serial: 3,
-            sound: Some(4),
+            before: start(2, 20),
+            latest: start(3, 30),
         };
         assert_eq!(reader.latest(), Some(expected));
-        // Reading takes nothing away.
+        assert_eq!(reader.clone().latest(), Some(expected));
         assert_eq!(reader.latest(), Some(expected));
+    }
+
+    #[test]
+    fn an_earlier_start_takes_the_place_of_one_still_to_come() {
+        let request = Request::NONE.then(start(1, 10)).then(start(2, 30));
+        assert_eq!(request.before, start(1, 10));
+        let request = request.then(start(3, 20));
+        assert_eq!([request.before, request.latest], [start(3, 20); 2]);
     }
 
     #[test]
     fn a_request_is_never_seen_half_stored() {
         const REQUESTS: u64 = 200_000;
-        // Every third request is a stop and the rest name their own serial,
-        // so a mixture of two requests contradicts itself.
-        let sound = |serial: u64| (!serial.is_multiple_of(3)).then_some(serial as usize);
         let (writer, reader) = slot();
         std::thread::scope(|s| {
             s.spawn(move || {
                 for serial in 1..=REQUESTS {
-                    writer.replace(sound(serial));
+                    writer.start(Some(serial as usize), Moment::from_nanos(serial as i64));
                 }
             });
             let mut seen = 0;
             while seen < REQUESTS {
-                let Some(request) = reader.latest() else {
+                let Some(Request { before, latest }) = reader.latest() else {
                     std::hint::spin_loop();
                     continue;
                 };
-                assert!(request.serial >= seen, "went back in time");
-                seen = request.serial;
-                if seen > 0 {
-                    assert_eq!(request.sound, sound(seen));
+                assert!(latest.serial >= seen, "went back in time");
+                seen = latest.serial;
+                if seen > 1 {
+                    assert_eq!(latest, start(seen, seen as i64));
+                    assert_eq!(before, start(seen - 1, seen as i64 - 1));
                 }
             }
         });

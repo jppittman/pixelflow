@@ -177,14 +177,6 @@ impl PlatformOps for LinuxOps {
     fn handle_data(&mut self, data: DisplayData, out: &mut DriverOut) -> Result<(), HandlerError> {
         let window = match data {
             DisplayData::Present { window } => window,
-            DisplayData::PresentAudio { sink } => {
-                if let Some(audio) = self.sinks.get_mut(&sink.id) {
-                    audio.submit(sink);
-                } else {
-                    log::warn!("X11: PresentAudio for unknown sink {:?}", sink.id);
-                }
-                return Ok(());
-            }
         };
         let Some(x11_window) = &self.window else {
             return Err(HandlerError::new(format!(
@@ -284,7 +276,9 @@ impl PlatformOps for LinuxOps {
                 }
             }
             DisplayMgmt::Destroy { id } => {
-                self.sinks.remove(&id);
+                if self.sinks.remove(&id).is_some() {
+                    return Ok(());
+                }
                 // Drop the window to close it, then collect every frame still being read: the
                 // sync is the input after which every completion for a put already sent is
                 // queued, and with no window there is no event pump to wait for them.
@@ -303,14 +297,18 @@ impl PlatformOps for LinuxOps {
             }
             // Answered by `PlatformActor` from its keeper; the ops hold no buffer.
             DisplayMgmt::RequestWindow => {}
-            DisplayMgmt::CreateSink { surface } => {
-                let audio = super::audio::LinuxAudioSink::open_blocks(surface)
+            DisplayMgmt::CreateSink { settings } => {
+                let id = settings.id;
+                if id == WindowId::PRIMARY || self.sinks.contains_key(&id) {
+                    return Err(HandlerError::new(format!("ALSA: {id:?} is already open")));
+                }
+                let audio = super::audio::LinuxAudioSink::open(settings)
                     .map_err(|e| HandlerError::new(format!("ALSA: CreateSink failed: {e}")))?;
-                let actual = audio.surface();
-                self.sinks.insert(actual.id, audio);
-                out.event(DisplayEvent::SinkCreated { surface: actual });
+                out.event(DisplayEvent::SinkCreated {
+                    surface: audio.surface(),
+                });
+                self.sinks.insert(id, audio);
             }
-            DisplayMgmt::RequestSink => {}
         }
         Ok(())
     }

@@ -156,7 +156,6 @@ impl<Ops: PlatformOps> Actor<DisplayData, DisplayControl, DisplayMgmt> for Platf
     fn handle_data(&mut self, msg: DisplayData) -> HandlerResult {
         match msg {
             DisplayData::Present { window } => self.apply(WindowInput::Present(window))?,
-            DisplayData::PresentAudio { .. } => self.ops.handle_data(msg, &mut self.out)?,
         }
         self.flush()
     }

@@ -230,5 +230,5 @@ kernel! {
 - **Note sequences:** Build balanced binary trees of `X < seam` selections
   rather than linear `else if` chains so every sample traverses `O(log N)`
   guards instead of `O(N)`.
-- **Offline testing:** `AudioScene::prepare(rate)` + `AudioTarget::render(&mut buf)`
+- **Offline testing:** `AudioScene::prepare(rate)` + `AudioTarget::render(heard, &mut buf)`
   works headless without opening an audio device or enabling the `audio` feature.

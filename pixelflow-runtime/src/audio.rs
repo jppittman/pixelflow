@@ -1,39 +1,43 @@
-//! Finite and periodic sound fields sampled on the output device's clock.
-//! X is elapsed time in seconds. Each track replaces its field at the next
-//! block boundary. Video frame requests never advance the audio clock.
+//! Finite and periodic sound fields, played on tracks and sampled by sinks.
 //!
-//! Pass the scene to `EngineTroupe::play_with_audio` with the `audio` feature
-//! enabled, or use [AudioScene::prepare] for offline rendering. Native Linux
-//! builds with audio require ALSA development headers.
+//! X is seconds since the sound started. A start is a point in absolute time,
+//! and each sink works out which of its own samples is heard then. So any
+//! number of sinks can play one scene, and none of them changes another.
 //!
-//! Bind sounds and create tracks before preparing the device. A track
-//! accepts any sound from this scene.
+//! Send [`CreateSink`](crate::api::public::AppManagement::CreateSink) to play a
+//! scene on a device, or use [`AudioScene::prepare`] to render it offline.
+//! Bind sounds and create tracks first. A track accepts any sound from its
+//! scene.
 //!
 //! ```
 //! use pixelflow_core::Kernel;
 //! use pixelflow_runtime::audio::AudioScene;
+//! use std::time::{Duration, Instant};
 //! let mut scene = AudioScene::default();
 //! let track = scene.track();
-//! let field = scene.bind(Kernel::x().periodic_x(0.5), ..);
+//! let ramp = scene.bind(Kernel::x().periodic_x(0.5), ..);
 //! let mut target = scene.prepare(8.try_into().unwrap());
-//! track.play(field).unwrap();
-//! let mut output = [0.; 2];
-//! target.render(&mut output);
-//! assert_eq!(output, [0., 0.125]);
-//! track.stop().unwrap();
-//! target.render(&mut output);
-//! assert_eq!(output, [0., 0.]);
+//!
+//! let start = Instant::now();
+//! track.play_at(ramp, start);
+//! track.stop_at(start + Duration::from_millis(375));
+//! let mut output = [0.; 4];
+//! target.render(start, &mut output);
+//! assert_eq!(output, [0., 0.125, 0.25, 0.]);
 //! ```
 
-use actor_scheduler::{HandlerError, mealy::PortTarget, spsc::TrySendError};
+use actor_scheduler::{mealy::PortTarget, spsc::TrySendError};
 pub(crate) mod backend;
 mod domain;
 mod slot;
+pub(crate) mod timeline;
 pub use domain::AudioDomain;
 use domain::SampleDomain;
 use pixelflow_core::{Kernel, Lattice, Manifold};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+use timeline::{Clock, Moment};
 
 const MIX_SAMPLES: usize = 256;
 
@@ -48,8 +52,16 @@ impl Sound {
 
 /// One line of a scene's mix, playing at most one sound at a time.
 ///
-/// A track holds only the latest sound asked of it, so playing never
-/// waits for the device and is never refused because it is behind.
+/// A track is a function of absolute time, whatever is listening. So playing
+/// never waits for a sink, never fails, and is heard by every sink that has
+/// the scene open.
+///
+/// A sink may already have drawn past a start when it learns of it. It then
+/// plays a finite sound whole from its next sample, and joins a repeating one
+/// in phase. Playing ahead of time with [`play_at`](Self::play_at) is exact.
+/// A sink opened after a start joins the sound wherever it has got to.
+///
+/// A track holds what it is playing and one start after that.
 pub struct Track {
     scene: NonZeroUsize,
     slot: slot::Writer,
@@ -57,39 +69,43 @@ pub struct Track {
 
 impl PortTarget<Sound> for Track {
     fn try_deliver(&self, sound: Sound) -> Result<(), TrySendError<Sound>> {
-        assert!(
-            sound.0.is_none_or(|(scene, _)| scene == self.scene),
-            "sound belongs to a different audio scene"
-        );
-        if self.slot.is_abandoned() {
-            return Err(TrySendError::Disconnected(sound));
-        }
-        self.slot.replace(sound.0.map(|(_, index)| index));
+        self.play(sound);
         Ok(())
     }
 }
 
 impl Track {
-    /// Play `sound` from the next device pull, in place of whatever was
-    /// playing. Playing the same sound restarts it. The last request made
-    /// before a pull wins.
-    ///
-    /// # Errors
-    /// Returns an error when the device has gone away.
+    /// Play `sound` from now, in place of whatever was playing. Playing the
+    /// same sound restarts it.
     ///
     /// # Panics
     /// Panics if the sound belongs to another scene.
-    pub fn play(&self, sound: Sound) -> Result<(), HandlerError> {
-        self.try_deliver(sound)
-            .map_err(|e| HandlerError::new(format!("audio track: {e:?}")))
+    pub fn play(&self, sound: Sound) {
+        self.play_at(sound, Instant::now());
     }
 
-    /// Fall silent from the next device pull. The track can play again.
+    /// Play `sound` from `at`. It takes the place of any start due after
+    /// `at`, and what is playing carries on until then.
     ///
-    /// # Errors
-    /// Returns an error when the device has gone away.
-    pub fn stop(&self) -> Result<(), HandlerError> {
-        self.play(Sound::ZERO)
+    /// # Panics
+    /// Panics if the sound belongs to another scene.
+    pub fn play_at(&self, sound: Sound, at: Instant) {
+        assert!(
+            sound.0.is_none_or(|(scene, _)| scene == self.scene),
+            "sound belongs to a different audio scene"
+        );
+        self.slot
+            .start(sound.0.map(|(_, index)| index), Moment::from(at));
+    }
+
+    /// Fall silent from now. The track can play again.
+    pub fn stop(&self) {
+        self.stop_at(Instant::now());
+    }
+
+    /// Fall silent from `at`.
+    pub fn stop_at(&self, at: Instant) {
+        self.play_at(Sound::ZERO, at);
     }
 }
 
@@ -99,12 +115,14 @@ pub struct Cue {
     sound: Sound,
 }
 impl Cue {
-    /// Start or restart this sound at the next device pull.
-    ///
-    /// # Errors
-    /// Returns an error if the device has gone away.
-    pub fn play(&self) -> Result<(), HandlerError> {
-        self.track.play(self.sound)
+    /// Start or restart this sound now.
+    pub fn play(&self) {
+        self.play_at(Instant::now());
+    }
+
+    /// Start or restart this sound at `at`.
+    pub fn play_at(&self, at: Instant) {
+        self.track.play_at(self.sound, at);
     }
 }
 
@@ -117,12 +135,20 @@ enum Source {
     Loop(pixelflow_core::DiscreteManifold),
 }
 
-/// Sounds are prepared once and may be played on independent tracks.
+/// Sounds and the tracks that play them. Any number of sinks may sample it.
 pub struct AudioScene {
     id: NonZeroUsize,
     sources: Vec<Source>,
     image: Option<&'static [u8]>,
-    players: Vec<Player>,
+    tracks: Vec<slot::Reader>,
+}
+
+impl std::fmt::Debug for AudioScene {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AudioScene")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for AudioScene {
@@ -136,7 +162,7 @@ impl Default for AudioScene {
             id: NonZeroUsize::new(id).expect("zero audio scene identifier"),
             sources: Vec::new(),
             image: None,
-            players: Vec::new(),
+            tracks: Vec::new(),
         }
     }
 }
@@ -174,11 +200,7 @@ impl AudioScene {
     #[must_use]
     pub fn track(&mut self) -> Track {
         let (writer, reader) = slot::slot();
-        self.players.push(Player {
-            slot: reader,
-            observed: slot::Request::NONE,
-            current: None,
-        });
+        self.tracks.push(reader);
         Track {
             scene: self.id,
             slot: writer,
@@ -259,16 +281,16 @@ impl AudioScene {
         }
     }
 
-    /// Compile at the device rate. The lattice may tabulate a proven cycle.
+    /// Compile for a sink at its rate. The lattice may tabulate a proven cycle.
     ///
     /// # Panics
     /// If a nonperiodic field exceeds 2²⁴ samples or a kernel cannot be prepared.
     #[must_use]
-    pub fn prepare(self, sample_rate: NonZeroU32) -> AudioTarget {
+    pub fn prepare(&self, sample_rate: NonZeroU32) -> AudioTarget {
         let mut image = self.image;
         let sounds = self
             .sources
-            .into_iter()
+            .iter()
             .map(|source| {
                 // Every shorter demand decomposes into powers of two.
                 let regions = (0..MIX_SAMPLES.ilog2()).map(|shift| [1u32 << shift, 1]);
@@ -279,9 +301,9 @@ impl AudioScene {
                         domain,
                         gain,
                     } => {
-                        let mut prepare = |field: Kernel| {
+                        let mut prepare = |field: &Kernel| {
                             let (field, period) = Lattice::compile_x(
-                                &field,
+                                field,
                                 sample_rate,
                                 width,
                                 regions.clone(),
@@ -294,12 +316,12 @@ impl AudioScene {
                         };
                         Prepared {
                             signal: prepare(field),
-                            gain: gain.map(prepare),
+                            gain: gain.as_ref().map(prepare),
                         }
                     }
                     Source::Loop(samples) => {
                         let (field, traversal) = Lattice::compile_resampled(
-                            &samples,
+                            samples,
                             sample_rate,
                             width,
                             regions,
@@ -323,7 +345,9 @@ impl AudioScene {
         );
         AudioTarget {
             sounds,
-            players: self.players,
+            players: self.tracks.iter().cloned().map(Player::new).collect(),
+            rate: sample_rate,
+            opened: None,
             cursor: 0,
         }
     }
@@ -341,46 +365,108 @@ struct Signal {
 
 struct Playback {
     index: usize,
-    origin: u64,
+    /// This sink's sample at the sound's local time zero. A sound that began
+    /// before the sink opened has a negative one.
+    origin: i64,
 }
 
-/// A device's side of one [`Track`].
+/// A sink's side of one [`Track`].
 struct Player {
     slot: slot::Reader,
-    observed: slot::Request,
+    request: slot::Request,
+    /// The serial of the last start reached.
+    begun: u64,
     current: Option<Playback>,
 }
 
 impl Player {
-    fn accept(&mut self, cursor: u64) {
-        let Some(request) = self.slot.latest() else {
-            return;
-        };
-        if request.serial == self.observed.serial {
-            return;
+    fn new(slot: slot::Reader) -> Self {
+        Self {
+            slot,
+            request: slot::Request::NONE,
+            begun: 0,
+            current: None,
         }
-        self.observed = request;
-        self.current = request.sound.map(|index| Playback {
-            index,
-            origin: cursor,
-        });
     }
 
-    fn mix_into(&mut self, sounds: &[Prepared], cursor: u64, mix: &mut [f32]) {
+    fn read(&mut self) {
+        if let Some(request) = self.slot.latest() {
+            self.request = request;
+        }
+    }
+
+    fn mix_into(&mut self, sounds: &[Prepared], span: Span, mix: &mut [f32]) {
+        let Span {
+            clock,
+            cursor,
+            opened,
+        } = span;
+        let mut done = 0;
+        for start in [self.request.before, self.request.latest] {
+            if start.serial <= self.begun {
+                continue;
+            }
+            let position = cursor + done as i64;
+            let due = clock.sample_at(start.at);
+            let Some(next) = usize::try_from(due.max(position) - cursor)
+                .ok()
+                .filter(|&next| next < mix.len())
+            else {
+                break;
+            };
+            self.sustain(sounds, position, &mut mix[done..next]);
+            self.begun = start.serial;
+            self.current = start.sound.map(|index| Playback {
+                index,
+                origin: if start.at < opened {
+                    due
+                } else {
+                    sounds[index].origin(due, cursor + next as i64)
+                },
+            });
+            done = next;
+        }
+        self.sustain(sounds, cursor + done as i64, &mut mix[done..]);
+    }
+
+    /// Mix what is already playing.
+    fn sustain(&mut self, sounds: &[Prepared], cursor: i64, mix: &mut [f32]) {
         let Some(Playback { index, origin }) = self.current else {
             return;
         };
         let sound = &sounds[index];
-        let range = sound.signal.domain.restrict(cursor - origin, mix.len());
-        let ended = range.end == sound.signal.domain.support.end;
-        sound.cover(range, mix);
-        if ended {
+        let offset = u64::try_from(cursor - origin).expect("sound begins after its start");
+        let end = sound.signal.domain.support.end;
+        if offset < end {
+            sound.cover(sound.signal.domain.restrict(offset, mix.len()), mix);
+        }
+        if offset.saturating_add(mix.len() as u64) >= end {
             self.current = None;
         }
     }
 }
 
+/// A block of a pull, starting at sample `cursor`.
+#[derive(Clone, Copy)]
+struct Span {
+    clock: Clock,
+    cursor: i64,
+    /// When the sink's first sample was heard. It has not missed a start from
+    /// before that, and joins the sound wherever it has got to.
+    opened: Moment,
+}
+
 impl Prepared {
+    /// Local time zero for a start due at sample `due`, reached at `next`.
+    ///
+    /// They differ when the sink had already drawn past the start. A repeating
+    /// sound keeps its phase, because staying on the beat is what it is for.
+    /// A finite one is late instead, because half of it is worse.
+    fn origin(&self, due: i64, next: i64) -> i64 {
+        let repeats = self.signal.domain.support.end == u64::MAX;
+        if repeats { due } else { next }
+    }
+
     /// Replace what is beneath by `gain * mix + field` over `range` of this
     /// sound's local time, which starts at the first sample of `mix`.
     fn cover(&self, range: std::ops::Range<u64>, mix: &mut [f32]) {
@@ -407,54 +493,54 @@ impl Signal {
     }
 }
 
-/// A prepared audio scene, pulled by a device or offline renderer.
+/// One sink's prepared view of a scene, pulled by a device or offline.
 pub struct AudioTarget {
     sounds: Vec<Prepared>,
     players: Vec<Player>,
-    cursor: u64,
+    rate: NonZeroU32,
+    opened: Option<Moment>,
+    cursor: i64,
 }
 
 impl AudioTarget {
-    /// Absolute sample frame at the start of the next device request.
-    #[must_use]
-    pub fn cursor(&self) -> u64 {
-        self.cursor
+    /// Fill the next mono block, whose first sample is heard at `heard`.
+    /// The sum of all tracks is clipped to `[-1, 1]`.
+    pub fn render(&mut self, heard: Instant, output: &mut [f32]) {
+        self.render_frames(heard.into(), output, 1);
     }
 
-    /// Fill the next mono block, clipping the sum after mixing all voices.
-    pub fn render(&mut self, output: &mut [f32]) {
-        self.render_frames(output, 1, |v| v);
-    }
-
-    pub(crate) fn render_frames<T: Copy>(
-        &mut self,
-        output: &mut [T],
-        channels: usize,
-        convert: impl Fn(f32) -> T,
-    ) {
+    pub(crate) fn render_frames(&mut self, heard: Moment, output: &mut [f32], channels: usize) {
         assert!(
             channels > 0 && output.len().is_multiple_of(channels),
             "incomplete audio frame"
         );
-        if output.is_empty() {
-            return;
-        }
         for player in &mut self.players {
-            player.accept(self.cursor);
+            player.read();
         }
-        // Scratch capacity bounds memory, never the request or the cue boundary.
+        let clock = Clock {
+            sample: self.cursor,
+            heard,
+            rate: self.rate,
+        };
+        let opened = *self.opened.get_or_insert(heard);
+        // Scratch capacity bounds memory, never the request or a start.
         for block in output.chunks_mut(MIX_SAMPLES * channels) {
             let mut scratch = [0.; MIX_SAMPLES];
             let mix = &mut scratch[..block.len() / channels];
+            let span = Span {
+                clock,
+                cursor: self.cursor,
+                opened,
+            };
             for player in &mut self.players {
-                player.mix_into(&self.sounds, self.cursor, mix);
+                player.mix_into(&self.sounds, span, mix);
             }
             for (frame, &sample) in block.chunks_exact_mut(channels).zip(mix.iter()) {
-                frame.fill(convert(sample.clamp(-1.0, 1.0)));
+                frame.fill(sample.clamp(-1.0, 1.0));
             }
             self.cursor = self
                 .cursor
-                .checked_add(mix.len() as u64)
+                .checked_add(mix.len() as i64)
                 .expect("audio clock overflow");
         }
     }

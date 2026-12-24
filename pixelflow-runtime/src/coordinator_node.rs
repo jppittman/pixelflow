@@ -566,10 +566,7 @@ mod node_tests {
 
     impl Actor<DisplayData, DisplayControl, DisplayMgmt> for DriverSpy {
         fn handle_data(&mut self, msg: DisplayData) -> HandlerResult {
-            let window = match msg {
-                DisplayData::Present { window } => window,
-                DisplayData::PresentAudio { .. } => return Ok(()),
-            };
+            let DisplayData::Present { window } = msg;
             match self.keeper.presented(window) {
                 Presented::Blit(window) => {
                     if self.delay_present {

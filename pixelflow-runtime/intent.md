@@ -32,7 +32,7 @@ for a frame or a device clock asks for the next interval of audio.
 ## Contract
 [Root exports](src/lib.rs) include the public API, `RuntimeError`, `EngineConfig`,
 `WindowConfig`, `actor` and `EngineTroupe`. Construct with `with_config`, obtain
-`engine_handle`, register an application and call `play` or `play_with_audio`.
+`engine_handle`, register an application and call `play`.
 See [Foldlight native](examples/foldlight/native/intent.md) and
 [Foldlight web](examples/foldlight/web/intent.md) for the two startup sequences.
 

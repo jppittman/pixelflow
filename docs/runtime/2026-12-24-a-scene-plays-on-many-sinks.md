@@ -1,7 +1,7 @@
 # A scene plays on many sinks
 
-Status: `Proposed` (2026-12-24). §7 step 1 is built: audio tracks. §6 says what
-the code has today.
+Status: `Proposed` (2026-12-24). §7 steps 1 and 2 are built: sound, on any
+number of sinks. §6 says what the code has today.
 
 **Goal: one model for picture and sound. Clips play on tracks, tracks layer
 into a scene, and any number of sinks sample the scene. A window is a sink.
@@ -69,26 +69,35 @@ A **channel** is one component of a value: red, or left. It is not a track.
 
 ## 4. What follows
 
-**The start time belongs to the presentation.** Audio starts a sound at
-the next device pull. With two sinks there are two next pulls, and law 6
-breaks. So a presentation is stamped on the timeline once, and every sink
-reads the same stamp.
+**The start time belongs to the start.** With two sinks there are two next
+pulls, so "at the next pull" would break law 6. A `play` or a `stop` is
+stamped on the timeline once, and every sink reads the same stamp.
 
 **Two pairs of verbs.** A track plays and stops. A sink opens and closes.
 Stopping a track silences it on every sink. Closing a sink ends that one place,
 and the scene carries on in the others.
 
+**Sinks open and close by message.** Applications send `CreateSink` and
+`DestroySink` to the engine, which passes them to the platform driver beside
+the messages for windows. Each platform implements them. There is no call that
+opens a device.
+
+**Playing cannot fail.** A track is a function of time whether or not anyone
+is listening, so losing a device is the driver's news and not the track's.
+
 **A crossfade is two tracks**, one clip fading out and one fading in. It needs
 nothing of its own.
 
-**A track holds a value, not a queue.** A queue gives each presentation to
+**A track holds a value, not a queue.** A queue gives each start to
 one reader. With two sinks, each would miss what the other took. A track is one slot that
-is replaced and read, never drained.
+is replaced and read, never drained. It holds the latest start and the one
+before it, because a start stamped ahead leaves the earlier sound playing until
+then.
 
 **Picture and sound can be one clip.** The ball's height and its thump come
 from the same `t`, so a clip may have a picture and a sound. A window samples
 the one and a speaker the other. A clip with no sound is the identity on a
-speaker. One presentation then starts both.
+speaker. One start then begins both.
 
 ```text
 p = fract(t / T)
@@ -111,10 +120,9 @@ same fact, since a clock that is late or slightly fast is still a map from `n`
 to `T`. The driver measures again as it runs.
 
 Windows are close to this now: X11 and macOS both report refresh times, and
-the pacer turns them into `target_timestamp`. Sound is not. Its drivers write
-blocks and count samples, and never ask when a sample is heard. The platforms
-do offer it: `snd_pcm_delay` on ALSA, the queue's time and the device's
-latency on macOS, `getOutputTimestamp` on the web.
+the pacer turns them into `target_timestamp`. The audio drivers ask before
+each pull when its first sample will be heard: `snd_pcm_delay` on ALSA, the
+queue's time and the device's latency on macOS, `getOutputTimestamp` on the web.
 
 **A start can arrive too late.** Speakers that are 200 ms behind have already
 drawn the next 200 ms when a key is pressed. Nothing can make that jump sound
@@ -123,6 +131,9 @@ from the first sample not yet drawn, because half a jump is worse than a late
 one. A loop joins in phase, because staying on the beat is what a loop is for.
 A start stamped far enough ahead is exact on every sink.
 
+A start from before the sink opened is not late. The sink joins the sound
+wherever it has got to, and hears nothing of one that is over.
+
 **A delay someone wants is part of the music.** `delay(d, x)(t) = x(t − d)`
 works on a clip, a track or a scene and gives back the same kind of thing. An
 echo is a delayed clip on a second track. It is never how lag is corrected.
@@ -130,11 +141,11 @@ echo is a delayed clip on a second track. It is never how lag is corrected.
 **Live and looped tracks mix like any others.** Foldlight's sky is
 still today. Drifting clouds in it would be a loop. The cat is a clip whose
 inputs the simulation writes. The theme is a loop and the jump is a finite
-clip. The application presents clips and writes
+clip. The application plays clips and writes
 inputs. It does not assemble frames.
 
 **A still scene needs no pulls.** If no track varies between now and the next
-presentation, a sink has nothing new to sample. `AppData::Skipped` states by
+start, a sink has nothing new to sample. `AppData::Skipped` states by
 hand what this makes derivable.
 
 ## 5. How a loop gets cheap
@@ -168,42 +179,49 @@ for the same reason.
 | layer | `gain·mix + field`, written into the mixer | `Rgba::over`, premultiplied |
 | clip | `Sound` | none |
 | track | `Track`, one slot (`pixelflow-runtime/src/audio/slot.rs`) | none |
+| clock | measured by the driver at each pull (`audio/timeline.rs`) | `target_timestamp`, from refresh times |
 | scene | `AudioScene` | none; `Scene` is one bound frame |
-| sink | `AudioTarget`, one per scene because `prepare` consumes it | a native window; commands reach only the primary one |
+| sink | `AudioTarget`, any number per scene, opened by `CreateSink` | a native window; commands reach only the primary one |
 
 What the model removes or renames:
 
-- A start is the next pull, which holds for one sink only.
 - `add_overlay` is binding a clip whose `g` is not 1.
-- `display::messages::Sink` is a lent block of samples, and
-  `display::messages::Window` is a lent frame. Each is a buffer on its way to
-  a sink. Lending by value is right and stays. The names do not.
-- `WindowId::PRIMARY` is where every command goes. Commands and input need the
-  sink's own id before there can be two.
+- `display::messages::Window` is a lent frame, a buffer on its way to a sink.
+  Lending by value is right and stays. The name does not.
+- `WindowId` names sound sinks too, so it is a sink's id.
+- `WindowId::PRIMARY` is where every window command goes. Commands and input
+  need the window's own id before there can be two.
 - `RequestFrame` stops reaching applications whose scene is clips and inputs.
   An application that computes whole frames can keep it.
 
 ## 7. Order of work
 
 1. **Sound, one sink.** Built. Tracks are slots.
-2. **Sound, two sinks.** Audio drivers report a clock, which is what gives a
-   stamped start a sample to land on. One scene is prepared at two rates. Law 6 is the test:
-   each sink's output is unchanged by the other's pulls.
-3. **A picture track.** The bouncing ball, presented once, with its thump.
+2. **Sound, two sinks.** Built. Drivers report a clock, starts are stamped, and
+   a scene is prepared once for each sink. Law 6 is the test: each sink's
+   output is unchanged by the other's pulls.
+3. **A picture track.** The bouncing ball, played once, with its thump.
 4. **Foldlight.** Add drifting clouds; then clouds, cat, theme and jump are
    four tracks.
-5. **Two windows.** Sink ids through the engine and both native drivers.
+5. **Two windows.** Ids through the engine and both native drivers. Closing a
+   window then ends only that sink, and the application decides whether to quit.
 
 ## 8. Open
 
 - **Correcting a clock without a click.** A new measurement moves `clock(n)`.
-  Sound cannot jump to it, so the driver has to bend the rate slightly until
-  it agrees. How fast it may bend is unmeasured, and a table baked at the
+  Today it places only the starts that come after it. A loop that is already
+  playing keeps its own device's rate, so it drifts slowly against other sinks
+  and is out of phase after a dropout. Sound cannot jump, so the driver has to
+  bend the rate slightly until it agrees. How fast it may bend is unmeasured, and a table baked at the
   nominal rate is then sampled between its entries.
 - **Devices that misreport their lag.** Some Bluetooth devices do. A user's
   correction would belong in the driver's settings, not in an application.
+- **Losing a device.** That sink logs an error and ends, and the rest play on.
+  The application is not told yet.
+- **Changing devices.** A macOS sink reads its device's latency once, when it
+  opens. If the default output changes, the old latency is used.
 - **Choosing a clip without compiling.** Clips are bound before they are
-  presented. For a window the likely form is one program that picks each
+  played. For a window the likely form is one program that picks each
   track's clip by a uniform, since `If` skips an arm nobody needs. Its cost as
   clips are added is unmeasured.
 - **Live inputs to sound.** An input that steps between blocks clicks. Sound
