@@ -196,6 +196,16 @@ pub struct Program<T = f32> {
     args: pixelflow_ir::Bindings,
 }
 impl Program {
+    /// Compile a real contraction with the device opcode prices.
+    pub fn contraction(
+        product: &pixelflow_ir::Contraction<pixelflow_ir::contraction::Real>,
+    ) -> Result<Self, Error> {
+        Self::compile(
+            &pixelflow_search::contraction::device(product, cost_model()),
+            product.shape(),
+        )
+    }
+
     /// Demand one complete plane, keeping its shared storage immutable.
     pub fn into_plane(mut self) -> Result<Plane, Error> {
         self.take_plane()
@@ -223,6 +233,40 @@ impl Program {
 }
 
 impl Program<u32> {
+    /// Compile an exact contraction on integer lattice coordinates.
+    pub fn word_contraction<A: pixelflow_ir::contraction::Algebra>(
+        product: &pixelflow_ir::Contraction<A>,
+    ) -> Result<Self, Error>
+    where
+        A::Output: pixelflow_ir::contraction::WordElement,
+    {
+        Self::words(
+            &pixelflow_search::contraction::device(product, cost_model()),
+            product.shape(),
+        )
+    }
+
+    /// Compile a packed GF(2) product with one indexed invocation per output word.
+    pub fn packed(
+        product: pixelflow_ir::contraction::PackedRows,
+        inputs: [&[u32]; 2],
+    ) -> Result<Self, Error> {
+        let kernel = crate::packed::bound_kernel(product, inputs)?;
+        Self::words(&kernel, product.shape())
+    }
+
+    fn words(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
+        Self::build(
+            kernel,
+            shape,
+            Metal {
+                sort: Sort::Word,
+                destination: Destination::Plane,
+                sampling: Sampling::Indices,
+            },
+        )
+    }
+
     /// Reference dispatch for schedule comparisons on identical inputs.
     #[cfg(feature = "schedule-experiment")]
     pub fn frame_pixels(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {

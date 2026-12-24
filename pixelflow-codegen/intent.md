@@ -49,3 +49,7 @@
 · [Following an expression](../docs/MASTER_PLAN.md#follow-one-expression-through-the-system)
 · [Evaluation and backend ownership](../docs/language/2026-10-15-kernels-evaluate-kernels.md)
 · [Schedule factorization](../docs/codegen/2026-10-15-a-schedule-is-a-factorization.md)
+
+## Contractions
+
+The JIT and compute backends lower selected contractions through ordinary kernels. The [packed host program](src/packed.rs) executes the row schedule with reusable scratch. Metal and WebGPU use an indexed word kernel with bound tables. See the [measurement protocol](../docs/results/2026-12-24-packed-picker.md).

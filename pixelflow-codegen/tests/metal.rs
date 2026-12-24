@@ -195,3 +195,22 @@ fn metal_native_popcount_and_addsat_match_rust() {
         }
     }
 }
+
+#[test]
+fn packed_rows_preserve_word_payloads() {
+    use pixelflow_ir::{
+        arena::{BufferDecl, BufferIdentity},
+        contraction::PackedRows,
+    };
+    let decl = |height| BufferDecl {
+        id: BufferIdentity::mint(),
+        width: 1,
+        height,
+    };
+    let shape = PackedRows::new(decl(3), decl(32)).unwrap();
+    let mut b = [0; 32];
+    b[0] = 0x7fc12345;
+    b[31] = 0xffffffff;
+    let mut code = Program::packed(shape, [&[1, 1 << 31, 0x80000001], &b]).unwrap();
+    assert_eq!(code.collapse().unwrap(), [b[0], b[31], b[0] ^ b[31]]);
+}

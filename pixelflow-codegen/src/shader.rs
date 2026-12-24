@@ -373,8 +373,8 @@ impl<D: Dialect> Selection for Shader<D> {
             LaneOp::MatrixRows { .. }
             | LaneOp::MatrixProduct { .. }
             | LaneOp::LanewiseMatrixProduct { .. }
-            | LaneOp::UnionColumns(_)
-            | LaneOp::UnionProduct { .. } => crate::selection::not_native("a bit matrix product"),
+            | LaneOp::NibbleColumns(..)
+            | LaneOp::NibbleProduct { .. } => crate::selection::not_native("a bit matrix product"),
         };
         Ok(self.real(expr))
     }

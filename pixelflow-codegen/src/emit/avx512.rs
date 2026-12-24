@@ -544,11 +544,21 @@ impl X86 for Avx512 {
                 let (rows, x) = ([low.vector(b), high.vector(b)], x.vector(b));
                 Lane::Vector(x86_64::lanewise_matrix_product(b, rows, x))
             }
-            LaneOp::UnionColumns(word) => {
+            LaneOp::NibbleColumns(crate::program::NibbleJoin::Xor, _)
+            | LaneOp::NibbleProduct {
+                join: crate::program::NibbleJoin::Xor,
+                ..
+            } => crate::selection::not_native("XOR nibble tables"),
+            LaneOp::NibbleColumns(crate::program::NibbleJoin::Or, word) => {
                 let word = word.vector(b);
                 Lane::Vector(x86_64::union_table(b, word)?)
             }
-            LaneOp::UnionProduct { low, high, x } => {
+            LaneOp::NibbleProduct {
+                join: crate::program::NibbleJoin::Or,
+                low,
+                high,
+                x,
+            } => {
                 let (tables, x) = ([low.vector(b), high.vector(b)], x.vector(b));
                 Lane::Vector(x86_64::union_product(b, tables, x)?)
             }

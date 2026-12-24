@@ -829,10 +829,10 @@ pub(crate) fn machine<P, F, M>(
 ) -> Result<Machine, CompileError>
 where
     P: Pass<Output = ScopedSchedule<Flow>>,
-    F: FnOnce(u32, OpSet) -> P,
+    F: FnOnce(u32, crate::schedule::Native) -> P,
     M: Prices,
 {
-    let front = |lanes| front(lanes, native_ops(target));
+    let front = |lanes| front(lanes, native_schedule(target));
     match target.isa() {
         Isa::Avx2 => compile_on::<avx2::Avx2, P, _, _>(front, input, prices),
         Isa::Avx512 => compile_on::<avx512::Avx512, P, _, _>(front, input, prices),
@@ -883,6 +883,17 @@ pub(crate) fn vector_bytes(isa: Isa) -> usize {
         Isa::Avx2 => avx2::Avx2::FILE.vector_bytes() as usize,
         Isa::Avx512 => avx512::Avx512::FILE.vector_bytes() as usize,
         Isa::Neon => aarch64::Neon::FILE.vector_bytes() as usize,
+    }
+}
+
+pub(crate) fn native_schedule(target: isa::Target) -> crate::schedule::Native {
+    use crate::program::XorLayout;
+    crate::schedule::Native {
+        ops: native_ops(target),
+        xor: match target.isa() {
+            Isa::Neon => XorLayout::Nibbles,
+            Isa::Avx2 | Isa::Avx512 => XorLayout::Rows,
+        },
     }
 }
 
@@ -1024,7 +1035,7 @@ mod tests {
     ) -> Result<CompileResult, CompileError> {
         let scoped = Nest.then(Own).then(Layout);
         let lowered = crate::schedule::legalization(shape, lanes_of::<B>(), B::NATIVE)
-            .then(crate::schedule::Lower)
+            .then(crate::schedule::Lower(crate::program::XorLayout::Rows))
             .run(term)
             .expect("legalize");
         let mut result = compile_on::<B, _, _, _>(|_| scoped, lowered, model_for::<B>())?.load()?;
@@ -3231,7 +3242,7 @@ mod tests {
     ) -> Result<Machine, CompileError> {
         let scoped = Nest.then(Own).then(Layout);
         let lowered = crate::schedule::legalization(shape, lanes_of::<B>(), B::NATIVE)
-            .then(crate::schedule::Lower)
+            .then(crate::schedule::Lower(crate::program::XorLayout::Rows))
             .run(term)
             .expect("legalize");
         compile_on::<B, _, _, _>(|_| scoped, lowered, model_for::<B>())

@@ -376,8 +376,20 @@ impl X86 for Avx2 {
             LaneOp::LanewiseMatrixProduct { low, high, x } => Lane::Vector(
                 x86_64::lanewise_matrix_product(b, [low.value(), high.value()], x.value()),
             ),
-            LaneOp::UnionColumns(word) => Lane::Vector(x86_64::union_table(b, word.value())?),
-            LaneOp::UnionProduct { low, high, x } => Lane::Vector(x86_64::union_product(
+            LaneOp::NibbleColumns(crate::program::NibbleJoin::Xor, _)
+            | LaneOp::NibbleProduct {
+                join: crate::program::NibbleJoin::Xor,
+                ..
+            } => crate::selection::not_native("XOR nibble tables"),
+            LaneOp::NibbleColumns(crate::program::NibbleJoin::Or, word) => {
+                Lane::Vector(x86_64::union_table(b, word.value())?)
+            }
+            LaneOp::NibbleProduct {
+                join: crate::program::NibbleJoin::Or,
+                low,
+                high,
+                x,
+            } => Lane::Vector(x86_64::union_product(
                 b,
                 [low.value(), high.value()],
                 x.value(),

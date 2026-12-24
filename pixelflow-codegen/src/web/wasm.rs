@@ -521,8 +521,18 @@ impl Selection for Simd<'_> {
             | LaneOp::LanewiseMatrixProduct { .. } => {
                 crate::selection::not_native("a bit matrix product")
             }
-            LaneOp::UnionColumns(word) => c.union_columns(word),
-            LaneOp::UnionProduct { low, high, x } => c.union_product(low, high, x),
+            LaneOp::NibbleColumns(crate::program::NibbleJoin::Xor, _)
+            | LaneOp::NibbleProduct {
+                join: crate::program::NibbleJoin::Xor,
+                ..
+            } => crate::selection::not_native("XOR nibble tables"),
+            LaneOp::NibbleColumns(crate::program::NibbleJoin::Or, word) => c.union_columns(word),
+            LaneOp::NibbleProduct {
+                join: crate::program::NibbleJoin::Or,
+                low,
+                high,
+                x,
+            } => c.union_product(low, high, x),
             LaneOp::Shuffle { table, x } => c.binary(table, x, I8x16Swizzle),
             LaneOp::Popcount(x) => {
                 c.push(LocalGet(x.0));
