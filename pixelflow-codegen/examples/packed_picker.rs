@@ -54,7 +54,7 @@ const HOLDOUT: &[[usize; 3]] = &[
     [128, 1024, 160],
 ];
 
-fn measure(split: &str, [m, k, n]: [usize; 3]) {
+fn measure(split: &str, [m, k, n]: [usize; 3], density: Option<[f64; 2]>) {
     let decl = |r: usize, c: usize| BufferDecl {
         id: BufferIdentity::mint(),
         width: (c / 32) as u32,
@@ -62,18 +62,26 @@ fn measure(split: &str, [m, k, n]: [usize; 3]) {
     };
     let shape = PackedRows::new(decl(m, k), decl(k, n)).unwrap();
     let mut seed = 0x3451ab8du32;
-    let mut data = |len: usize| {
+    let mut data = |len: usize, probability: Option<f64>| {
         (0..len)
             .map(|_| {
-                seed ^= seed << 13;
-                seed ^= seed >> 17;
-                seed ^= seed << 5;
-                seed
+                let mut next = || {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    seed
+                };
+                match probability {
+                    None => next(),
+                    Some(p) => (0..32).fold(0, |w, _| {
+                        w << 1 | u32::from(f64::from(next()) < p * 4294967296.0)
+                    }),
+                }
             })
             .collect::<Vec<_>>()
     };
-    let a = data(m * k / 32);
-    let b = data(k * n / 32);
+    let a = data(m * k / 32, density.map(|d| d[0]));
+    let b = data(k * n / 32, density.map(|d| d[1]));
     let mut oracle = vec![0; m * n / 32];
     for (i, dst) in oracle.chunks_exact_mut(n / 32).enumerate() {
         for j in 0..k {
@@ -122,17 +130,34 @@ fn measure(split: &str, [m, k, n]: [usize; 3]) {
         for f in w.features {
             print!(",{f}");
         }
+        if let Some([a, b]) = density {
+            print!(",{a},{b}");
+        }
         println!();
     }
 }
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--lhs") {
+        println!(
+            "split,m,k,n,depth,panel,scratch_bytes,ns,picked,score,scan,traffic,updates,sums,l1,l2,panels,a,b"
+        );
+        for line in std::io::stdin().lines() {
+            let line = line.unwrap();
+            let mut parts = line.split_whitespace();
+            let split = parts.next().unwrap();
+            let shape = std::array::from_fn(|_| parts.next().unwrap().parse().unwrap());
+            let density = std::array::from_fn(|_| parts.next().unwrap().parse().unwrap());
+            measure(split, shape, Some(density));
+        }
+        return;
+    }
     println!(
         "split,m,k,n,depth,panel,scratch_bytes,ns,picked,score,scan,traffic,updates,sums,l1,l2,panels"
     );
     for &s in TRAIN {
-        measure("train", s);
+        measure("train", s, None);
     }
     for &s in HOLDOUT {
-        measure("held", s);
+        measure("held", s, None);
     }
 }

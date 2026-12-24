@@ -3,6 +3,43 @@
 use pixelflow_ir::contraction::PackedRows;
 use pixelflow_search::contraction::rows::{self, Plan};
 
+/// Choose the host calibration without naming a processor in caller code.
+pub enum Calibration {
+    /// Use the model selected by the active compilation platform.
+    PlatformLocal,
+}
+
+impl Calibration {
+    /// Predict the latency/scratch frontier without running a product.
+    /// Returns None for an invalid left density or an uncalibrated host.
+    /// In that case [Program::compile] still provides a zero-trial schedule.
+    #[must_use]
+    pub fn predict(self, product: PackedRows, density: f64) -> Option<rows::Frontier> {
+        match self {
+            Self::PlatformLocal => crate::ROW_MODEL?.predict(product, density),
+        }
+    }
+}
+
+#[test]
+fn local_prediction_uses_the_platform_binding() {
+    use pixelflow_ir::arena::{BufferDecl, BufferIdentity};
+    let decl = |height| BufferDecl {
+        id: BufferIdentity::mint(),
+        width: 32,
+        height,
+    };
+    let product = PackedRows::new(decl(256), decl(1024)).unwrap();
+    let predict = |density| Calibration::PlatformLocal.predict(product, density);
+    assert!(predict(f64::NAN).is_none());
+    let actual = predict(0.35);
+    let expected = crate::ROW_MODEL.and_then(|model| model.predict(product, 0.35));
+    assert_eq!(
+        actual.as_ref().map(rows::Frontier::points),
+        expected.as_ref().map(rows::Frontier::points)
+    );
+}
+
 /// Storage reused between calls. Neither inputs nor their contents are cached.
 pub struct Program {
     plan: Plan,

@@ -122,7 +122,7 @@ pub fn select(product: PackedRows) -> Plan {
 
 use core::time::Duration;
 
-/// A measured implementation. Bytes count temporary words only, excluding
+/// A measured or predicted implementation. Bytes count temporary words only, excluding
 /// the caller's two inputs and the one output common to every schedule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Point {
@@ -131,7 +131,7 @@ pub struct Point {
     pub scratch_bytes: usize,
 }
 
-/// Nondominated measured plans for a single product, ordered by increasing
+/// Nondominated plans for a single product, ordered by increasing
 /// temporary storage and strictly decreasing latency.
 pub struct Frontier(Vec<Point>);
 
@@ -190,3 +190,6 @@ impl Frontier {
             .expect("flat traversal always uses zero scratch")
     }
 }
+
+mod predictor;
+pub use predictor::LatencyModel;
