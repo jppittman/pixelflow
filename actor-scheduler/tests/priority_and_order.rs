@@ -1,13 +1,10 @@
 //! `ActorScheduler`'s own priority and FIFO ordering contract.
 //!
-//! `dedicated_thread.rs`'s `priority_holds_on_a_dedicated_thread_fed_by_ordinary_handles`
-//! pins Control > Management > Data for the `mealy` module's `Transducer`/`Node`
-//! substrate. `ActorScheduler<D, C, M>` (`lib.rs`'s `handle_wake`) is a separate
-//! implementation of the same priority contract — drained via `ShardedInbox`, not `mealy` —
-//! and it is the type `core-term` actually drives directly through `Actor`/`ActorBuilder`
-//! (see `core-term/tests/actor_roundtrip_tests.rs`'s `pty_writer_*` tests). Its own priority
-//! order, and FIFO order within each lane, need their own direct proof rather than borrowing
-//! the mealy-substrate one.
+//! The unit tests in `mealy.rs` pin Control > Management > Data for `Lanes::by_priority`.
+//! `ActorScheduler<D, C, M>` (`lib.rs`'s `handle_wake`) implements the same contract a second
+//! time, and it is the type `core-term` drives through `Actor` and `ActorBuilder` (see
+//! `core-term/tests/actor_roundtrip_tests.rs`'s `pty_writer_*` tests), so its priority order
+//! and the FIFO order within each lane have their own proof here.
 
 use actor_scheduler::{
     Actor, ActorScheduler, ActorStatus, HandlerError, HandlerResult, Message, SystemStatus,

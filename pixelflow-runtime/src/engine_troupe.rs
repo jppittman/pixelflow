@@ -402,18 +402,18 @@ impl EngineTroupe {
             )))
             .map_err(|e| RuntimeError::InitError(format!("configure platform pacing: {e}")))?;
 
-        coordinator_place.start(Node::new_with_lanes(
+        coordinator_place.start(Node::new(
             coordinator(),
             Lanes {
                 control: NoLane::new(),
                 management: coordinator_mgmt_rx,
                 data: coordinator_data_rx,
-            },
+            }
+            .by_priority(SchedulerParams::DEFAULT),
             CoordinatorWiring {
                 renderer,
                 driver: init.driver,
             },
-            SchedulerParams::DEFAULT,
         ));
 
         Ok(Self {

@@ -31,13 +31,11 @@ pub trait Run: Send {
     fn poll(&mut self) -> Step;
 }
 
-impl<T, W, RD, RC, RM> Run for Node<T, W, RD, RC, RM>
+impl<T, W, I> Run for Node<T, W, I>
 where
-    T: Transducer<Input: Send, Output: Send> + Send,
+    T: Transducer<Output: Send> + Send,
     W: Wiring<Out = T::Output> + Send,
-    RD: Inbox + Send,
-    RC: Inbox + Send,
-    RM: Inbox + Send,
+    I: Inbox<Item = T::Input> + Send,
 {
     fn poll(&mut self) -> Step {
         Node::poll(self)

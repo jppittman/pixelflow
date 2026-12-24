@@ -15,8 +15,7 @@
 //! so SPSC purity puts them on different lanes even before priority is considered. Management
 //! outranking Data is not incidental, though: a completion frees the render credit and the
 //! buffer the driver is waiting on, so finishing in-flight work before accepting a new
-//! submission is the same continuation-first discipline `Node::poll` already applies to its own
-//! self-edge — draining what is already committed before taking on more.
+//! submission drains what is already committed before taking on more.
 //!
 //! # The delivery-feedback seam dissolved
 //!
@@ -455,7 +454,7 @@ mod node_tests {
     /// Frames per window, as both platforms choose today: what these tests pin must hold with
     /// a spare frame in the pool, the way production runs.
     const FRAMES: usize = 2;
-    use actor_scheduler::mealy::{Lanes, NoLane, Node, Step as NodeStep};
+    use actor_scheduler::mealy::{Lanes, NoLane, Node, Prioritized, Step as NodeStep};
     use actor_scheduler::spsc::{SpscReceiver, SpscSender, spsc_channel};
     use actor_scheduler::{
         Actor, ActorScheduler, ActorStatus, HandlerResult, SchedulerParams, SystemStatus,
@@ -588,9 +587,11 @@ mod node_tests {
     type CoordinatorNode = Node<
         Coordinator,
         CoordinatorWiring,
-        SpscReceiver<CoordinatorData>,
-        NoLane<!>,
-        SpscReceiver<RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>>,
+        Prioritized<
+            NoLane<!>,
+            SpscReceiver<RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>>,
+            SpscReceiver<CoordinatorData>,
+        >,
     >;
 
     struct Rig {
@@ -619,15 +620,15 @@ mod node_tests {
             let (mgmt_tx, mgmt_rx) =
                 spsc_channel::<RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>>(64);
 
-            let node = Node::new_with_lanes(
+            let node = Node::new(
                 coordinator(),
                 Lanes {
                     control: NoLane::new(),
                     management: mgmt_rx,
                     data: data_rx,
-                },
+                }
+                .by_priority(SchedulerParams::DEFAULT),
                 CoordinatorWiring { renderer, driver },
-                SchedulerParams::DEFAULT,
             );
 
             Self {

@@ -38,16 +38,14 @@ wakeups and execution time, outside the [kernel language](../docs/DENOTATION.md#
   turn, first come first served. A mailbox is resting, queued or running and
   never two of them. A full target rests its sender until the ring drains.
   Dropping the queue drops its mailboxes.
-- [Transducer](src/mealy.rs) composes via `then` and `on_some`. A `Node`
-  routes lanes, resumes a continuation ahead of new inputs and retries
-  unsent output ports through `Wiring` before either. `DedicatedThread` or
-  a `RunQueue` drives nodes. A parked output retains
-  the value and prevents the next step.
+- [Transducer](src/mealy.rs) composes via `then` and `on_some`. A `Node` is an
+  actor, its inbox, its `Wiring` and what it has not yet delivered. It takes
+  one input a poll, and none while an output is parked.
+  `Lanes::by_priority` makes one inbox of three lanes.
 
 ## Enforced by
-- [Priority and ordering](tests/priority_and_order.rs), [stress](tests/stress_tests.rs)
-  and [dedicated threads](tests/dedicated_thread.rs) cover progress under
-  flood, shutdown and broken wiring. [Callback tests](tests/callback.rs)
+- [Priority and ordering](tests/priority_and_order.rs) and
+  [stress](tests/stress_tests.rs) cover progress under flood and shutdown. [Callback tests](tests/callback.rs)
   cover wake coalescing, busy handlers and the final disconnect check.
 - [Run queue tests](tests/run_queue.rs) cover order across workers, turns,
   the wake after a full target drains, and closing.
@@ -55,12 +53,11 @@ wakeups and execution time, outside the [kernel language](../docs/DENOTATION.md#
   checks how clients classify sends. A machine can still hold a sender.
 
 ## Behind
-- December 2026. No workspace crate uses `DedicatedThread`, `with_os`,
-  `with_continuation` or custom `Routes` outside tests.
-- December 2026. `ActorScheduler::handle_wake` and `Node::poll` encode the
+- December 2026. No workspace crate puts a `ShardedInbox` in a `Node`. An actor
+  with several producers will need that to move onto a `RunQueue`.
+- December 2026. `ActorScheduler::handle_wake` and `Prioritized` encode the
   same priority cycle as a burst and a cursor. Check both when changing
-  budgets. The [dedicated-thread builder](src/lib.rs) sizes a sweep using
-  the full Control limit, which differs from two halves at odd limits.
+  budgets.
   `Message` and `send` comments understate timeout behavior.
   Some parameter comments still give old defaults. Read `SchedulerParams::DEFAULT`.
 

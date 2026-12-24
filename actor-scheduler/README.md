@@ -149,12 +149,9 @@ a nonzero drawable extent. Only snapshots reach the drawing step.
 1. Define one domain input type. An enum works for multiple kinds of observation.
 2. Replace `step_data`, `step_control`, and `step_management` with one `step`.
    Rename the associated `Out` type to `Output`. It no longer requires `Default`.
-3. For one inbox use `Node::new`. For multiple inboxes pass `Routes` to
-   `Node::routed` or `ActorBuilder::build_routed_thread`. Each route is a constructor
-   from a lane message to the machine's input. If the machine consumes explicit
-   `Lane` variants, use `new_with_lanes` or `build_dedicated_thread`.
-4. Install optional continuation extraction with `with_continuation` and native
-   polling with `with_os`. Only a dedicated driver polls the OS.
+3. Give `Node::new` an inbox of that input. A lone receiver is one. For priority lanes,
+   `Lanes { control, management, data }.by_priority(params)` is an inbox of `Lane`, with
+   `NoLane` in the place of an unused lane.
 
 A synchronous composition has one delivery boundary. Intermediate values have no
 queue, independent priority, or retry of their own. Keep separate nodes when those
@@ -162,32 +159,29 @@ properties matter. Reordering inputs can change a stateful machine's behavior.
 
 ### Scheduled delivery
 
-A `Node` owns a `Transducer`, its inbox lanes, typed output `Wiring`, and at most one pending
+A `Node` owns a `Transducer`, its inbox, typed output `Wiring`, and at most one pending
 output word. `Node::poll()` performs at most one transition. It always retries a blocked
 outbox before consuming another input, so downstream backpressure stops the producer without
 suspending a partially executed handler.
 
 The `ports!` macro generates an output word and matching wiring. A full downstream port
-parks the output. One `[self]` port may carry a continuation without entering a queue.
-Pass its generated extractor to `with_continuation`.
+parks the output.
 
 ```rust
 use actor_scheduler::ports;
 
 struct RenderCommand;
-struct ParserInput;
 
 ports! {
     Parser {
         render: RenderCommand,
         write: Vec<u8>,
-        continue_parse: ParserInput [self],
     }
 }
 ```
 
 `Topology` validates the static graph before it runs. A cycle made entirely of blocking edges
-is rejected. A self-continuation has a reserved slot and cannot block.
+is rejected.
 
 ## Run queue
 
@@ -222,8 +216,7 @@ The full design and its non-goals are recorded in
 
 ## Lifecycle and shutdown
 
-A node reports `Step::Halted` when all input lanes have disconnected and
-their queues have drained. The run queue drops that mailbox. A failed transition
+A node reports `Step::Halted` when its inbox has disconnected and drained. The run queue drops that mailbox. A failed transition
 or disconnected output during a flush panics the scheduling thread.
 
 `ActorScheduler::run` returns `()` on normal termination. Dropping every

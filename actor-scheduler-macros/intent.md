@@ -11,16 +11,14 @@ topology for the [scheduler](../actor-scheduler/intent.md).
   actors in reverse declaration order. Expansion also supplies the
   default troupe buffer size.
 - `ports!` generates one `Option<T>` per output and one `SpscSender<T>`
-  per deliverable port. Generated `flush` tries every deliverable port.
-  A `[self]` port becomes a continuation, with no target field or send.
+  per port. Generated `flush` tries every port.
 
 ## Never
 - Keep scheduling, retry, backpressure and thread placement policy behind
   [ActorBuilder and WorkerSpawner](../actor-scheduler/src/lib.rs) and
   [mealy::send_port](../actor-scheduler/src/mealy.rs). The [proc macro crate](Cargo.toml)
   depends only on the compiler's macro API and emits scheduler paths.
-- Reject empty port lists, two self ports, `[drop]` and unknown attributes
-  during expansion. A full destination must retain its pending value.
+- Reject empty port lists and port attributes during expansion. A full destination must retain its pending value.
 
 ## Contract
 Import `troupe` and `ports` through `actor_scheduler`. A troupe generates
@@ -28,14 +26,14 @@ Import `troupe` and `ports` through `actor_scheduler`. A troupe generates
 `new`, `new_with_waker` or `new_with_wakers` and register exposed producers
 via `exposed`. `launch(self, workers)` seals the builders and returns the
 main scheduler and actor. `play(self)` drives them in a native thread scope.
-A port declaration generates `{Actor}Out`, `{Actor}Wiring`, its `Wiring`
-implementation and, with `[self]`, `take_continuation`.
+A port declaration generates `{Actor}Out`, `{Actor}Wiring` and its
+`Wiring` implementation.
 
 ## Enforced by
 - [Launch](../actor-scheduler/tests/launch.rs), [generic](../actor-scheduler/tests/generic_type.rs)
   and [simple actors](../actor-scheduler/tests/simple_type.rs) compile
   expansions against real traits. [Ports](../actor-scheduler/tests/ports.rs)
-  exercise parking, retry and continuation extraction.
+  exercise parking and retry.
 - See the [PTY troupe](../core-term/src/io/event_monitor_actor/intent.md)
   and [engine troupe](../pixelflow-runtime/src/engine_troupe.rs) for how
   callers supply actor types and platform wakers.

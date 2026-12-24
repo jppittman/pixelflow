@@ -50,15 +50,15 @@ where
 {
     let place = queue.place();
     let (tx, data) = green_channel(capacity, place.waker());
-    place.start(Node::new_with_lanes(
+    place.start(Node::new(
         Stateful::new(Fold, Sum(0)),
         Lanes {
             control: NoLane::new(),
             management: NoLane::new(),
             data,
-        },
+        }
+        .by_priority(SchedulerParams::DEFAULT),
         To(target),
-        SchedulerParams::DEFAULT,
     ));
     tx
 }
@@ -227,15 +227,15 @@ fn a_place_taken_after_closing_is_empty() {
         let (seen_tx, seen) = mpsc::channel();
         let (_tx, data) = green_channel(4, place.waker());
         drop(queue);
-        place.start(Node::new_with_lanes(
+        place.start(Node::new(
             Stateful::new(Fold, Sum(0)),
             Lanes {
                 control: NoLane::new(),
                 management: NoLane::new(),
                 data,
-            },
+            }
+            .by_priority(SchedulerParams::DEFAULT),
             To(seen_tx),
-            SchedulerParams::DEFAULT,
         ));
         assert_eq!(seen.try_recv(), Err(mpsc::TryRecvError::Disconnected));
     });

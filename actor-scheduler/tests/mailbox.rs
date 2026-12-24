@@ -42,15 +42,15 @@ fn a_mailbox_passed_between_threads_keeps_its_state_and_order() {
     const MESSAGES: u64 = 20;
     let (tx, data) = spsc_channel(64);
     let (seen_tx, seen) = mpsc::channel();
-    let node = Node::new_with_lanes(
+    let node = Node::new(
         Stateful::new(Fold, Tally(0)),
         Lanes {
             control: NoLane::new(),
             management: NoLane::new(),
             data,
-        },
+        }
+        .by_priority(SchedulerParams::DEFAULT),
         Report(seen_tx),
-        SchedulerParams::DEFAULT,
     );
     for msg in 0..MESSAGES {
         tx.try_send(msg).expect("the lane has room");

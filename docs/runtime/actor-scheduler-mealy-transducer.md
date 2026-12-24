@@ -1,8 +1,7 @@
 # Design Doc: Actor Scheduler — The Mealy-Transducer Actor
 
 > **Implementation update, December 2026.** The [scheduler migration guide](../../actor-scheduler/README.md#composing-transducers)
-> describes the current API. Lane routing, native polling and continuation extraction
-> now belong to the scheduler. The platform composes frame ownership and pacing inline.
+> describes the current API. The platform composes frame ownership and pacing inline.
 > The original design below records the earlier lane-based interface.
 >
 > **Direction, December 2026.** [`Handler`](../../actor-scheduler/README.md#static-handlers)
@@ -12,6 +11,10 @@
 > [`RunQueue`](../../actor-scheduler/README.md#run-queue) schedules those mailboxes and replaces
 > `Host`, which §5.1 to §5.4 describe. It is the shared queue §5.2 deferred. The render
 > coordinator and the raster bands run on it.
+>
+> A `Node` is now an actor, its inbox, its wiring and its undelivered output. The continuation
+> slot (§2.3, `[self]` in §7.2), the dedicated-thread driver and the OS hook (§5) had no users
+> and are gone. An actor with blocking work keeps its own thread through `ActorScheduler`.
 
 ## Metadata
 - **Author**: jppittman (with Claude)
