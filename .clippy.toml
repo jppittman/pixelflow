@@ -5,9 +5,12 @@
 # `cargo clippy --all-targets --all-features -- -D warnings`
 
 # ---- Function & Module Design ----
-# "Functions should generally take fewer than 4 arguments"
-# "+1 for self"
+# "Functions should generally take fewer than 4 arguments". Clippy counts
+# `self` and cannot be told not to, so this is the hard ceiling and not the
+# rule; scripts/check_signatures.py holds new code to the rule.
 too-many-arguments-threshold = 5
+# "No boolean arguments (use enums or separate functions)"
+max-fn-params-bools = 0
 
 # Keep functions and modules reasonably sized
 cognitive-complexity-threshold = 20

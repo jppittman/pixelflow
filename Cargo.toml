@@ -40,6 +40,14 @@ unused_must_use = "deny"
 let_underscore_must_use = "deny"
 # Warns about functions that should probably be #[must_use]
 must_use_candidate = "warn"
+# "No boolean arguments": the limit is zero, in .clippy.toml.
+fn_params_excessive_bools = "deny"
+# A lint is silenced by `expect`, which fails once there is nothing left to
+# silence, and says why. `allow` outlives its cause: dead code hid behind it.
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+# The same for a test that does not run.
+ignore_without_reason = "deny"
 
 [workspace.lints.cargo]
 # A dependency nothing uses is a build cost and a supply-chain surface for

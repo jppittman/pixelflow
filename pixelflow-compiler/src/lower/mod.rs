@@ -73,7 +73,7 @@
 //! fallible entry returns `syn::Result`, `Err` a `syn::Error` spanned at the
 //! construct.
 //!
-//! ```ignore
+//! ```text
 //! /// Implemented by `lower::lower_entry` and the types below.
 //! trait Lower {
 //!     /// `entry`'s body as a term at `site`: uniforms declared first, every scalar read or not,

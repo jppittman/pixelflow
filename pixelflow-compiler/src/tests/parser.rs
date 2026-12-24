@@ -346,7 +346,10 @@ fn let_else_is_refused_rather_than_dropped() {
 /// by far less than an `f64` ulp: through `f64` it lands exactly on the
 /// midpoint and the cast ties to even, `1.0`.
 #[test]
-#[allow(clippy::excessive_precision)] // The digits past f32's precision are the witness.
+#[expect(
+    clippy::excessive_precision,
+    reason = "the digits past f32's precision are the witness"
+)]
 fn a_float_literal_rounds_once_to_f32() {
     let once = 1.00000005960464477539062500001_f32;
     let twice = 1.00000005960464477539062500001_f64 as f32;

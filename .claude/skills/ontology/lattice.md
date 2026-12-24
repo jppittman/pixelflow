@@ -170,7 +170,7 @@
   lane alone is invariant over the call, so it is a body root (step 5½).
   `pack(L)` is the CPU module's pass that takes L (§3).
 - **Lives:** `ScheduledOp::Lanes` (`pixelflow-codegen/src/program/mod.rs`),
-  `jit_vector_bytes()` (`pixelflow-codegen/src/isa/mod.rs`); CLAUDE.md "SIMD
+  `jit_vector_bytes()` (`pixelflow-codegen/src/isa/mod.rs`); AGENTS.md "SIMD
   is an implementation detail"; collapse-is-a-fold §1a, §2.2;
   `desloppify/rules/simd-is-codegens.json`.
 
@@ -221,8 +221,7 @@
   (`pixelflow-core/src/lattice/mod.rs`); kernel-with-a-lattice S4b-1;
   composition-is-linking §2. Today `CachedGlyph`, `CachedText`
   (`pixelflow-graphics/src/fonts/cache.rs`), `GlyphAtlas` (`fonts/atlas.rs`)
-  and `BilinearSampler` are all live, and CLAUDE.md's "a glyph bakes once
-  and reads back as a gather over its bound buffer" is stale.
+  and `BilinearSampler` are all live.
 
 ### Origin
 
@@ -263,7 +262,7 @@
   type), `PlaneRegion`, `CellGridShape::grid_range`
   (`pixelflow-core/src/lattice/cell_grid.rs`, a hand-derived region spelled
   as a band). Decided in lattice-is-the-index §3, §7 and one-conditional
-  §5. CLAUDE.md still cites "`Union`'s explicit ranges" as live.
+  §5.
 
 ### Derived range and domain split (retired)
 
@@ -318,7 +317,7 @@
 - **Follows:** pixel-centre sampling is a contramap. A glyph's closed form
   bakes ±½ in, so a scaling `at` covers a pixel of the wrong size.
 - **Lives:** `2026-09-23-an-integral-is-a-fold.md` §2 (that part survives
-  its supersession); CLAUDE.md "Glyph coverage"; `SAMPLE_CENTER`,
+  its supersession); AGENTS.md "Glyph coverage"; `SAMPLE_CENTER`,
   `PlaneRegion::rows` (`pixelflow-core/src/lattice/manifold.rs`). Today a
   pixel band's centres are built into the band's origin (`i + ½`, `j + ½`)
   by `PlaneRegion::rows`, not by a contramap on the kernel, which
@@ -333,4 +332,4 @@
   an origin.
 - **Follows:** "In a pull renderer the lattice does the asking." Movement is
   a contramap.
-- **Lives:** CLAUDE.md "Philosophy"; lattice-is-the-index §3.
+- **Lives:** AGENTS.md "Philosophy"; lattice-is-the-index §3.

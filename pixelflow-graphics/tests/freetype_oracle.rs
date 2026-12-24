@@ -2,7 +2,7 @@
 //!
 //! Every other guard in this crate compares us to ourselves — the JIT against
 //! the interpreter on one arena, the optimized arena against the raw one, this
-//! release against a corpus minted from the last one. CLAUDE.md names the
+//! release against a corpus minted from the last one. AGENTS.md names the
 //! limit of that: *a same-form check cannot see a shared-definition bug; only
 //! an external bound can.* A regression corpus is a change-detector, not an
 //! oracle, and it silently encodes whatever the code did on the day it was

@@ -6,7 +6,7 @@ use pixelflow_pipeline::shader_bench::*;
 #[path = "../../pixelflow-runtime/examples/foldlight/art.rs"]
 mod art;
 #[path = "../../pixelflow-runtime/examples/foldlight/game.rs"]
-#[allow(
+#[expect(
     dead_code,
     reason = "the probe imports the real scene without running game input or physics"
 )]

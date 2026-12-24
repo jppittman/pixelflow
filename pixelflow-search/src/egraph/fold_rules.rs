@@ -465,7 +465,7 @@ pub struct PeelFold;
 /// does, in `⌈log₂ n⌉` applications rather than `n` — the entire reason this
 /// rule exists: a 34,993-term glyph fold unrolled one term per application
 /// was burning that many rule applications against a budget denominated in
-/// them (CLAUDE.md, "A kernel built differently on two machines?").
+/// them (AGENTS.md, "A kernel built differently on two machines?").
 ///
 /// A nested fold whose value bound reads the binder is shifted with it: the
 /// copy's bound is `i + s`, bound arithmetic that only the rules make
@@ -516,7 +516,7 @@ pub struct EmptyFold;
 ///
 /// **A fold whose range is not known factors**, accepting that edge at a
 /// runtime empty range under "edge-case IEEE conformance is not on offer"
-/// (CLAUDE.md; decision 5 of docs/language/2026-10-20-a-bound-is-a-value.md):
+/// (AGENTS.md; decision 5 of docs/language/2026-10-20-a-bound-is-a-value.md):
 /// declining would lose `c·Σ f` for every per-call count. At a runtime `n = 0`
 /// the factored form is `c ⊗ identity`, and that differs from the fold's own
 /// identity for:
@@ -537,11 +537,11 @@ pub struct EmptyFold;
 /// **Floating point.** Min and max with `Add` are exact: `fl(c + f)` is
 /// monotone in `f`, so `min_i fl(c + f_i) = fl(c + min_i f_i)` bit for bit,
 /// except where a NaN is involved or a zero's sign is chosen — both already
-/// left to the target by `Min`/`Max` themselves (CLAUDE.md, "Floating point
+/// left to the target by `Min`/`Max` themselves (AGENTS.md, "Floating point
 /// at the edges"). Sum with `Mul` is not exact: `Σ fl(c·f_i)` rounds `len`
 /// products and `fl(c·Σ f_i)` rounds one, and `c = ∞` against a zero term
 /// can give NaN on one side only. That is a reassociation-class difference — last-bit rounding
-/// plus non-finite edge cases — inside the contract CLAUDE.md sets for every
+/// plus non-finite edge cases — inside the contract AGENTS.md sets for every
 /// algebraic rule here, the same one `Associative` and `FmaFusion` already
 /// rely on.
 ///

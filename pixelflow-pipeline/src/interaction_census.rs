@@ -25,7 +25,8 @@
 //!    individually unfavorable moves ($a_i > 0$).
 
 use crate::bitsliced_extract::{
-    BitMask, BitSlicedEGraph, BitSlicedScratch, CompactMove, truth_table_masks,
+    BitMask, BitSlicedEGraph, BitSlicedScratch, CompactMove, CompoundBatch, SubsetLanes,
+    truth_table_masks,
 };
 
 // ============================================================================
@@ -150,8 +151,7 @@ pub fn conservative_interaction_clusters(
         result.push((cmvs, union_cone));
     }
 
-    #[allow(clippy::unnecessary_sort_by)]
-    result.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    result.sort_by_key(|(cluster, _)| std::cmp::Reverse(cluster.len()));
     let (clusters, cluster_cones): (Vec<_>, Vec<_>) = result.into_iter().unzip();
     (clusters, cluster_cones)
 }
@@ -161,23 +161,25 @@ pub fn conservative_interaction_clusters(
 // ============================================================================
 
 /// Evaluate exact DAG-sharing-aware `LatencyPrior` cost deltas for all
-/// `num_lanes <= 512` subsets in `lane_masks` directly inside the bit-sliced
+/// subsets in `batch` directly inside the bit-sliced
 /// lanes! Returns `(valid_mask, deltas)` where `deltas[lane]` is `cost(lane) - cost(0)`.
 #[must_use]
-#[allow(clippy::too_many_arguments)]
 pub fn eval_table_subsets_512(
     bs: &BitSlicedEGraph,
-    choice: &[usize],
-    moves: &[CompactMove],
-    lane_masks: &[BitMask],
-    num_lanes: usize,
+    batch: &CompoundBatch<'_>,
     scratch: &mut BitSlicedScratch,
 ) -> (BitMask, Vec<i32>) {
-    let valid_mask = bs.eval_compound_batch_512(choice, moves, lane_masks, num_lanes, scratch);
+    let valid_mask = bs.eval_compound_batch_512(batch, scratch);
+    let CompoundBatch {
+        choice,
+        moves,
+        lanes,
+    } = *batch;
+    let num_lanes = lanes.count;
     let all_mask = BitMask::all_lanes(num_lanes);
 
     // Reconstruct per-node active masks `u = class_active[c] & sel[n]` directly
-    // from `moves` + `lane_masks` without allocating an extra `sel` table.
+    // from `moves` + `lanes` without allocating an extra `sel` table.
     let mut deltas = vec![0i32; num_lanes];
 
     // Map each compact class -> optional index into `moves`.
@@ -207,7 +209,7 @@ pub fn eval_table_subsets_512(
             }
         } else {
             let mv = moves[m_idx];
-            let lmask = lane_masks[m_idx];
+            let lmask = lanes.masks[m_idx];
             // Old node `choice[cid]` is selected in `all_mask & !lmask`.
             let old_gn = choice[cid];
             let old_cost = bs.node_op_cost[old_gn];
@@ -260,10 +262,13 @@ pub fn eval_packed_clusters_table_512(
         return Vec::new();
     }
     let max_k = clusters.iter().map(Vec::len).max().unwrap_or(0).min(9);
-    let (num_lanes, tt_masks) = truth_table_masks(max_k);
+    let truth_table = truth_table_masks(max_k);
 
     let mut all_moves = Vec::new();
-    let mut all_masks = Vec::new();
+    let mut all_lanes = SubsetLanes {
+        count: truth_table.count,
+        masks: Vec::new(),
+    };
     let mut move_cluster = vec![usize::MAX; bs.num_classes()];
     let mut move_idx_for_class = vec![usize::MAX; bs.num_classes()];
 
@@ -271,7 +276,7 @@ pub fn eval_packed_clusters_table_512(
         for (bit_i, &mv) in cl.iter().take(9).enumerate() {
             let global_m = all_moves.len();
             all_moves.push(mv);
-            all_masks.push(tt_masks[bit_i]);
+            all_lanes.masks.push(truth_table.masks[bit_i]);
             move_cluster[mv.class_idx] = c_idx;
             move_idx_for_class[mv.class_idx] = global_m;
         }
@@ -285,7 +290,13 @@ pub fn eval_packed_clusters_table_512(
         }
     }
 
-    let valid_mask = bs.eval_compound_batch_512(choice, &all_moves, &all_masks, num_lanes, scratch);
+    let num_lanes = all_lanes.count;
+    let batch = CompoundBatch {
+        choice,
+        moves: &all_moves,
+        lanes: &all_lanes,
+    };
+    let valid_mask = bs.eval_compound_batch_512(&batch, scratch);
     let all_mask = BitMask::all_lanes(num_lanes);
 
     let mut cluster_deltas = vec![vec![0i32; num_lanes]; r];
@@ -313,7 +324,7 @@ pub fn eval_packed_clusters_table_512(
             }
         } else {
             let mv = all_moves[m_idx];
-            let lmask = all_masks[m_idx];
+            let lmask = all_lanes.masks[m_idx];
             let old_cost = bs.node_op_cost[choice[cid]];
             if old_cost != 0 {
                 let u_old = a.and_not(lmask);
@@ -590,13 +601,12 @@ mod tests {
         let n = 4;
         let len = 1usize << n;
         let mut f = vec![0.0f64; len];
-        #[allow(clippy::needless_range_loop)]
-        for x in 0..len {
+        for (x, value) in f.iter_mut().enumerate() {
             let x0 = (x & 1) as f64;
             let x1 = ((x >> 1) & 1) as f64;
             let x2 = ((x >> 2) & 1) as f64;
             let x3 = ((x >> 3) & 1) as f64;
-            f[x] = 10.0 - 5.0 * x0 * x1 * x2 + 2.0 * x3;
+            *value = 10.0 - 5.0 * x0 * x1 * x2 + 2.0 * x3;
         }
 
         // Verify Möbius inversion recovers exact coefficients `c_0 = 10, c_{3} = 2, c_{0,1,2} = -5`!
@@ -685,12 +695,16 @@ mod tests {
         assert_eq!(packed.len(), clusters.len());
 
         // Verify `eval_table_subsets_512` matches `BitSlicedEGraph::latency_prior_cost` on every valid lane!
-        let (num_lanes, masks) = truth_table_masks(distinct.len());
-        let (valid, deltas) =
-            eval_table_subsets_512(&bs, &choice, &distinct, &masks, num_lanes, &mut scratch);
+        let lanes = truth_table_masks(distinct.len());
+        let batch = CompoundBatch {
+            choice: &choice,
+            moves: &distinct,
+            lanes: &lanes,
+        };
+        let (valid, deltas) = eval_table_subsets_512(&bs, &batch, &mut scratch);
+        assert_eq!(deltas.len(), lanes.count);
         let base_cost = bs.latency_prior_cost(&choice);
-        #[allow(clippy::needless_range_loop)]
-        for lane in 0..num_lanes {
+        for (lane, &delta) in deltas.iter().enumerate() {
             if valid.bit(lane) {
                 let mut ch = choice.clone();
                 for (i, mv) in distinct.iter().enumerate() {
@@ -699,10 +713,7 @@ mod tests {
                     }
                 }
                 let expected = bs.latency_prior_cost(&ch) - base_cost;
-                assert_eq!(
-                    deltas[lane], expected,
-                    "table delta mismatch on lane {lane}"
-                );
+                assert_eq!(delta, expected, "table delta mismatch on lane {lane}");
             }
         }
     }

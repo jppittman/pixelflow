@@ -67,7 +67,8 @@ use pixelflow_ir::ExprArena;
 use pixelflow_pipeline::training::corpus::read_corpus;
 use pixelflow_pipeline::training::stats::spearman;
 use pixelflow_search::egraph::{
-    CostModel, EpisodeLabels, Limits, RuleId, RuleSet, Saturation, SaturationStop, extract_dag,
+    ApplicationId, CostModel, EpisodeLabels, Limits, RuleId, RuleSet, Saturation, SaturationStop,
+    extract_dag,
 };
 use pixelflow_search::math::all_rules;
 
@@ -191,8 +192,9 @@ struct Contingency {
 }
 
 impl Contingency {
-    fn observe(&mut self, x: bool, y: bool) {
-        match (x, y) {
+    /// Tally whether each of two bounds calls `app` load-bearing.
+    fn observe(&mut self, app: &ApplicationId, x: &EpisodeLabels, y: &EpisodeLabels) {
+        match (x.load_bearing.contains(app), y.load_bearing.contains(app)) {
             (true, true) => self.n11 += 1,
             (true, false) => self.n10 += 1,
             (false, true) => self.n01 += 1,
@@ -374,9 +376,9 @@ fn main() {
             agg.tight_lb += u64::from(is_tight);
             agg.strict_lb += u64::from(is_strict);
 
-            loose_vs_strict.observe(is_loose, is_strict);
-            tight_vs_strict.observe(is_tight, is_strict);
-            loose_vs_tight.observe(is_loose, is_tight);
+            loose_vs_strict.observe(&app_id, &loose, &strict);
+            tight_vs_strict.observe(&app_id, &tight, &strict);
+            loose_vs_tight.observe(&app_id, &loose, &tight);
         }
 
         total_apps += total_applications;

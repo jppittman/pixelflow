@@ -8,7 +8,7 @@ use crate::{
     selection::{Count, LaneOp, LoopScope, Select, Selection},
 };
 use pixelflow_ir::kind::{OpKind, OpSet};
-use pixelflow_ir::{ExprArena, ExprId, LatticeShape};
+use pixelflow_ir::{LatticeShape, Term};
 use wasm_encoder::{Instruction::*, *};
 
 type Error = Box<dyn std::error::Error>;
@@ -60,7 +60,6 @@ pub fn cost_model() -> &'static pixelflow_search::egraph::CostModel {
 
 /// Search model for WebAssembly SIMD128, pairing [`cost_model`] with its
 /// derived cache/call matrix.
-#[allow(dead_code)]
 #[must_use]
 pub fn search_model() -> &'static pixelflow_search::egraph::decision::SearchModel {
     static MODEL: std::sync::LazyLock<pixelflow_search::egraph::decision::SearchModel> =
@@ -363,7 +362,6 @@ struct Simd<'a> {
     abi: Abi,
     tables: &'a [(u32, u32)],
     width: u32,
-    offset: u32,
 }
 
 impl Selection for Simd<'_> {
@@ -596,13 +594,13 @@ impl Selection for Simd<'_> {
         if lanes == LANES {
             c.push(LocalGet(ptr));
             c.push(LocalGet(value.0));
-            c.push(V128Store(mem(self.offset)));
+            c.push(V128Store(mem(0)));
         } else {
             for lane in 0..lanes {
                 c.push(LocalGet(ptr));
                 c.push(LocalGet(value.0));
                 c.push(I32x4ExtractLane(lane as u8));
-                c.push(I32Store(mem(self.offset + 4 * lane)));
+                c.push(I32Store(mem(4 * lane)));
             }
         }
         c.push(LocalGet(ptr));
@@ -658,18 +656,18 @@ impl Selection for Simd<'_> {
     fn finish(self, _: Vec<u64>, _: u32) {}
 }
 
+/// The name every emitted module exports its one function under.
+const ENTRY: &str = "collapse";
+
 pub(super) fn pixels(
-    name: &str,
-    (arena, outputs, offsets): (&ExprArena, &[ExprId], &[u32]),
-    extent: [u32; 2],
+    term: Term<'_>,
+    lattice: LatticeShape,
     tables: &[(u32, u32)],
     abi: Abi,
 ) -> Result<Vec<u8>, Error> {
+    let extent = lattice.extent();
     let [w, h] = extent;
-    assert!(
-        !extent.contains(&0) && !outputs.is_empty() && outputs.len() == offsets.len(),
-        "invalid SIMD image"
-    );
+    assert!(!extent.contains(&0), "invalid SIMD image");
     let mut code = Code::default();
     // The stripe ABI supplies the row interval dynamically. Its outer loop
     // calls the same single-row traversal with a different Y origin.
@@ -692,18 +690,15 @@ pub(super) fn pixels(
         }
         Abi::Directory => (extent, 0),
     };
-    for (&root, &offset) in outputs.iter().zip(offsets) {
-        let target = Simd {
-            code: &mut code,
-            abi,
-            tables,
-            width: w,
-            offset,
-        };
-        schedule(LatticeShape::new(shape), LANES, Simd::NATIVE)
-            .then(Select(target))
-            .run(arena.term(root))?;
-    }
+    let target = Simd {
+        code: &mut code,
+        abi,
+        tables,
+        width: w,
+    };
+    schedule(LatticeShape::new(shape), LANES, Simd::NATIVE)
+        .then(Select(target))
+        .run(term)?;
     if let Abi::Linear { .. } = abi {
         code.instructions.extend([
             LocalGet(OUT),
@@ -738,7 +733,7 @@ pub(super) fn pixels(
         },
     ));
     module.section(FunctionSection::new().function(0));
-    module.section(ExportSection::new().export(name, ExportKind::Func, 0));
+    module.section(ExportSection::new().export(ENTRY, ExportKind::Func, 0));
     let mut function = Function::new_with_locals_types(code.locals);
     for op in &code.instructions {
         function.instruction(op);

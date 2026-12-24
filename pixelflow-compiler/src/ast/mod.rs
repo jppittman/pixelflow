@@ -55,7 +55,7 @@
 //! `pub(crate)`. Every fallible entry returns `syn::Result`, `Err` a
 //! `syn::Error` spanned at the construct.
 //!
-//! ```ignore
+//! ```text
 //! /// The plan every refusal cites: a refusal of a construct names the phase that brings it.
 //! pub(crate) const PLAN: &str;
 //!

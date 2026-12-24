@@ -202,65 +202,81 @@ fn quotient(n: Node<'_, ExprData>, extent: [u32; 2]) -> Option<(usize, u32)> {
         .then_some((axis, step))
 }
 
-fn lower(
-    (a, root): (&ExprArena, ExprId),
+/// A frame and the inner lattice it is cut into.
+#[derive(Clone, Copy)]
+struct Tiling {
     extent: [u32; 2],
     tile: [u32; 2],
-    inputs: &[UniformDecl],
-    costs: &CostModel,
-) -> TilePlan {
-    let mut arena = ExprArena::new();
-    let mut axes = Vec::new();
-    let mut bindings = [None; 2];
-    let mut cuts = Vec::new();
-    for n in a.dag().iter() {
-        let Some((axis, step)) = quotient(n, extent) else {
-            continue;
-        };
-        if step != tile[axis] {
-            continue;
-        }
-        let index = *bindings[axis].get_or_insert_with(|| {
-            axes.push(axis);
-            let slot = arena.declare_uniform(UniformDecl {
-                id: UniformIdentity::mint(),
-                default: Some(0.),
-            });
-            arena.push_uniform(slot)
-        });
-        cuts.push((a.id_of(n), index));
-    }
-    for &decl in inputs {
-        arena.declare_uniform(decl);
-    }
-    let root = arena.splice_replacing(a, root, &cuts);
-    score((arena, root), extent, tile, axes, costs)
 }
 
-fn calls(extent: [u32; 2], tile: [u32; 2]) -> u64 {
-    u64::from(extent[0] / tile[0]) * u64::from(extent[1] / tile[1])
+impl Tiling {
+    /// How many times the inner program runs.
+    fn calls(self) -> u64 {
+        u64::from(self.extent[0] / self.tile[0]) * u64::from(self.extent[1] / self.tile[1])
+    }
 }
 
-fn score(
-    (arena, root): (ExprArena, ExprId),
-    extent: [u32; 2],
-    tile: [u32; 2],
+/// A linked inner program, and the source axis of each of its index slots.
+struct TileProgram {
+    arena: ExprArena,
+    root: ExprId,
     axes: Vec<usize>,
-    costs: &CostModel,
-) -> TilePlan {
-    let work = Box::new(TileWork::from_linked(&arena, root, costs));
-    let calls = calls(extent, tile);
-    let cost = work
-        .price(Frequencies::rows(LatticeShape::new(tile)))
-        .checked_mul(u128::from(calls))
-        .expect("full tile traversal exceeds u128");
-    TilePlan {
-        work,
-        arena,
-        root,
-        tile,
-        axes,
-        cost,
+}
+
+/// What every candidate tiling of one program shares.
+struct Lowering<'a> {
+    /// The caller's uniforms, which follow a tile's own index slots.
+    inputs: &'a [UniformDecl],
+    costs: &'a CostModel,
+}
+
+impl Lowering<'_> {
+    fn plan(&self, a: &ExprArena, root: ExprId, tiling: Tiling) -> TilePlan {
+        let mut arena = ExprArena::new();
+        let mut axes = Vec::new();
+        let mut bindings = [None; 2];
+        let mut cuts = Vec::new();
+        for n in a.dag().iter() {
+            let Some((axis, step)) = quotient(n, tiling.extent) else {
+                continue;
+            };
+            if step != tiling.tile[axis] {
+                continue;
+            }
+            let index = *bindings[axis].get_or_insert_with(|| {
+                axes.push(axis);
+                let slot = arena.declare_uniform(UniformDecl {
+                    id: UniformIdentity::mint(),
+                    default: Some(0.),
+                });
+                arena.push_uniform(slot)
+            });
+            cuts.push((a.id_of(n), index));
+        }
+        for &decl in self.inputs {
+            arena.declare_uniform(decl);
+        }
+        let root = arena.splice_replacing(a, root, &cuts);
+        TileProgram { arena, root, axes }.score(tiling, self.costs)
+    }
+}
+
+impl TileProgram {
+    fn score(self, tiling: Tiling, costs: &CostModel) -> TilePlan {
+        let Self { arena, root, axes } = self;
+        let work = Box::new(TileWork::from_linked(&arena, root, costs));
+        let cost = work
+            .price(Frequencies::rows(LatticeShape::new(tiling.tile)))
+            .checked_mul(u128::from(tiling.calls()))
+            .expect("full tile traversal exceeds u128");
+        TilePlan {
+            work,
+            arena,
+            root,
+            tile: tiling.tile,
+            axes,
+            cost,
+        }
     }
 }
 
@@ -323,12 +339,17 @@ fn flat(
             widths[axis].push(step);
         }
     }
-    let mut plans = vec![lower(
-        (&frame, output),
-        extent,
-        extent,
-        &term.env().uniforms,
-        &model.costs,
+    let lowering = Lowering {
+        inputs: &term.env().uniforms,
+        costs: &model.costs,
+    };
+    let mut plans = vec![lowering.plan(
+        &frame,
+        output,
+        Tiling {
+            extent,
+            tile: extent,
+        },
     )];
     for &w in &widths[0] {
         for &h in &widths[1] {
@@ -337,13 +358,7 @@ fn flat(
                 continue;
             }
             let (body, result) = extract(tile)?;
-            plans.push(lower(
-                (&body, result),
-                extent,
-                tile,
-                &term.env().uniforms,
-                &model.costs,
-            ));
+            plans.push(lowering.plan(&body, result, Tiling { extent, tile }));
         }
     }
     Ok(plans)
@@ -400,7 +415,18 @@ mod tests {
         c.set_cost(OpKind::Cos, 13);
         c.set_cost(OpKind::Add, 3);
         c.set_cost(OpKind::Mul, 5);
-        let p = score((a, root), [20, 8], [5, 4], vec![0, 1], &c);
+        let p = TileProgram {
+            arena: a,
+            root,
+            axes: vec![0, 1],
+        }
+        .score(
+            Tiling {
+                extent: [20, 8],
+                tile: [5, 4],
+            },
+            &c,
+        );
         assert_eq!(p.work.counts(), &operation_matrix(&field, &c));
         assert_eq!(p.work.counts().row(Variance::X)[OpKind::Sin], 1);
         assert_eq!(p.cost, 8 * (5 * 4 * (11 + 3 + 5) + 4 * 13));
@@ -425,7 +451,18 @@ mod tests {
         a.splice_term(dead.term());
         let root = a.splice_term(live.term());
         let c = CostModel::latency_prior();
-        let p = score((a, root), [4, 2], [4, 2], vec![], &c);
+        let p = TileProgram {
+            arena: a,
+            root,
+            axes: vec![],
+        }
+        .score(
+            Tiling {
+                extent: [4, 2],
+                tile: [4, 2],
+            },
+            &c,
+        );
         assert_eq!(p.work.counts(), &operation_matrix(&live, &c));
         assert_eq!(p.work.counts().row(Variance::X)[OpKind::Mul], 3);
     }

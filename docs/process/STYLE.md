@@ -1,6 +1,6 @@
-# core Terminal Style Guide
+# Style guide
 
-This document outlines the coding style conventions for the `core` project. Consistency helps maintain readability and ease of collaboration.
+How code is written in this workspace, PixelFlow and `core-term` alike. [`AGENTS.md`](../../AGENTS.md) lists these rules in a line each; this page is where they are defined, and where to change one.
 
 ## Comments
 
@@ -123,7 +123,7 @@ These points are particularly relevant when working with or generating code usin
 
     **Branchless is the limit of this rule.** A fold reduces the live cases; branchless removes them from runtime entirely, because one expression is correct for every input. A comparison yielding an all-ones mask rather than a `bool`, and a language that is a DAG whose one binder, the fold, has no bound that varies with a coordinate, are both that — take it wherever the hardware offers it.
 
-    The one thing it does not license is hand-rolling a *worse* branchless form than the instruction already sitting there. The retired `Round` expansion is the worked counter-example: `(x + 0.5).floor()` is two instructions where `roundps` is one, and it isn't any IEEE rounding mode either. Slower *and* wrong is never the trade. See "Floating point at the edges" in `CLAUDE.md`.
+    The one thing it does not license is hand-rolling a *worse* branchless form than the instruction already sitting there. The retired `Round` expansion is the worked counter-example: `(x + 0.5).floor()` is two instructions where `roundps` is one, and it isn't any IEEE rounding mode either. Slower *and* wrong is never the trade. See "Floating point at the edges" in `AGENTS.md`.
 
     **`If` is not an example of that rule, and it is worth knowing which one it is before you "fix" it.** Its *denotation is a conditional*: `If(m, a, b)` means `if m then a else b`, two cases, not one. Both arms stay live and everything downstream carries both. That makes it **dispatch** by the taxonomy above, and it collapses no case.
 
@@ -131,7 +131,7 @@ These points are particularly relevant when working with or generating code usin
 
 ## Functions and APIs
 
-1.  **Argument Management (Count & Grouping):** Functions should generally take fewer than 4 arguments. More arguments often indicate a function is trying to do too much or that arguments could be better organized. Group multiple related arguments into a single struct to improve clarity, reduce the argument count, and make function signatures more manageable, especially if the same group of arguments is passed to multiple functions.
+1.  **Argument Management (Count & Grouping):** Functions take fewer than 4 arguments. More arguments often indicate a function is trying to do too much or that arguments could be better organized. Group multiple related arguments into a single struct to improve clarity, reduce the argument count, and make function signatures more manageable, especially if the same group of arguments is passed to multiple functions.
 
     * **Bad (Too many arguments):**
         ```rust
@@ -150,9 +150,13 @@ These points are particularly relevant when working with or generating code usin
         }
         ```
 
+    Two arguments of one type side by side can be swapped at the call site and still compile; three in a row (`x: f32, y: f32, r: f32`) are a type nobody has named yet. A tuple or an array is not a group, because it hides the names. Before grouping, say what the group *is*: [`DENOTATION.md`](../DENOTATION.md) lists what already has a name.
+
+    `scripts/check-signatures.sh` enforces both halves, fewer than 4 arguments and no three adjacent ones of one type, against a baseline that only shrinks.
+
 2.  **Argument Design:** Multiple *unrelated* arguments in a function often indicate a poor design where the function might have too many responsibilities. Consider breaking such functions down.
 
-3.  **Boolean Arguments:** Avoid functions that take boolean arguments. They make the call site unclear (e.g., `process_data(true)` vs `process_data(ProcessMode::Force)`). Prefer using enums or splitting the function into two separate functions (e.g., `process_data_forcefully()` and `process_data_normally()`).
+3.  **Boolean Arguments:** Do not take boolean arguments. The problem is boolean blindness: `process_data(true)` does not say what is true, and `process_data(ProcessMode::Force)` does. A named `bool` field is fine for the same reason, since `DrawParams { color, filled: true }` says what is true where it is written. Clippy enforces the argument rule. Prefer using enums or splitting the function into two separate functions (e.g., `process_data_forcefully()` and `process_data_normally()`).
 
     * **Bad:**
         ```rust
@@ -208,6 +212,8 @@ These points are particularly relevant when working with or generating code usin
             // file.append(message);
         }
         ```
+
+6.  **Name vs Namespace:** When a function name stacks several concepts (`compile_arena_dag_jet` is compile + arena-dag + jet), ask whether it is a *name* or a *namespace*. A namespace inside a name usually means the concepts want to be a module, a method on a struct, or a builder, not suffixes on a free function. Watch for an accreting family of `*_with_ctx`, `*_scanline` and `*_jet` variants: that is the cue to introduce the struct or the builder.
 
 ## Magic Numbers
 
@@ -272,6 +278,21 @@ These points are particularly relevant when working with or generating code usin
     This also ranks the ways of varying behavior, by *where* the case gets paid. A `match` over an enum, or a monomorphized generic (`impl Trait`/`<T: Trait>`), settles it at one point and leaves every use unconditional. A `Box<dyn Trait>` does not — it pays dispatch per call, at every use, which is exactly the shape this rule is against. Reach for it when the set of implementations genuinely isn't known at compile time; on a hot path, a `match` over an enum or static dispatch is usually the better answer.
 
     So all three are one factoring at different scopes: a guard clause puts the case at the top of a function so the body is straight-line; a trait puts it at construction so the call sites are straight-line; branchless removes it altogether. In each, the case is moved to a boundary — or deleted — so that the interior asks no questions.
+
+## Platform `cfg`
+
+**Platform `cfg` is encapsulation, not sprinkle.** A platform-predicate `#[cfg(...)]` (`target_os`, `target_arch`, `target_family`, `target_feature`, `target_pointer_width`, `target_endian`, `windows`, `unix`, or a bare arch or OS name like `aarch64`, `x86_64` or `wasm32`) may only:
+
+1.  gate a whole file or module: `#![cfg(...)]` at the top of a file, or `#[cfg(...)]` directly on a `mod foo;` or `mod foo { ... }` item; or
+2.  select a platform implementation as a single-line dispatch item in `mod.rs`, e.g. `#[cfg(aarch64)] pub use native::Foo as PlatformFoo;`.
+
+Scattered on an individual `fn`, `struct`, `impl` or field inside an otherwise platform-agnostic file, the platform split becomes `grep -r cfg` instead of a file boundary, and the two halves drift back into each other's file. Put the platform-specific code in its own file and select it once, at the seam.
+
+`scripts/check-cfg-encapsulation.sh` (CI job `cfg-encapsulation`) enforces this against `scripts/cfg_encapsulation_baseline.txt`: new violations fail, old ones are tracked. Which files may select a target at all is a harder rule, in `AGENTS.md` under "Platform boundary".
+
+## Lint suppressions
+
+Write `#[expect(lint, reason = "...")]`, never `#[allow]`. An expectation fails once it is stale, so a suppression cannot outlive what it suppressed.
 
 ## Flexibility
 

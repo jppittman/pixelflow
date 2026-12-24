@@ -51,10 +51,14 @@ pub fn latency_prior_cycles() -> OpMap<usize> {
 ///
 /// # Example
 ///
-/// ```ignore
-/// // Using the hardcoded cost model
-/// let costs = CostModel::default();
-/// let (tree, cost) = extract(&egraph, root, &costs);
+/// ```
+/// use pixelflow_search::egraph::{CostModel, EGraph, ENode, extract};
+///
+/// let mut egraph = EGraph::new();
+/// let root = egraph.add(ENode::Var(0));
+/// let (arena, x, cost) = extract(&egraph, root, &CostModel::default());
+/// assert!(arena.dag().iter().count() == 1 && cost == 0);
+/// # let _: pixelflow_ir::ExprId = x;
 /// ```
 pub trait CostFunction {
     /// Expression policy, shared by candidate pricing and settled replay.

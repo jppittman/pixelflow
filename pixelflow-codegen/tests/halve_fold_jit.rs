@@ -2,8 +2,8 @@
 //! same value as peeling a fold one term at a time — checked end to end
 //! through saturation and the JIT, for both an even and an odd trip count.
 //!
-//! There is no interpreter left in this tree (CLAUDE.md), so "same value" is
-//! checked the way CLAUDE.md asks for: compile both decompositions to real
+//! There is no interpreter left in this tree (AGENTS.md), so "same value" is
+//! checked the way AGENTS.md asks for: compile both decompositions to real
 //! machine code and compare what they compute. The "peeling" side is not
 //! `egraph::fold_rules::PeelFold` run alone — in the production rule set
 //! `PeelFold` declines whenever a fold can still be halved (see its doc: two

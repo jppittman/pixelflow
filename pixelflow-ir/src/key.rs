@@ -929,13 +929,13 @@ mod tests {
         }
     }
 
-    /// `√(x² + y²)`, optionally preceded by unreachable construction garbage.
-    fn circle(garbage: bool) -> (ExprArena, ExprId) {
-        let mut a = ExprArena::new();
-        if garbage {
-            let g = a.push_const(123.0);
-            let _ = a.push_unary(OpKind::Sqrt, g);
-        }
+    /// `√(x² + y²)`.
+    fn circle() -> (ExprArena, ExprId) {
+        circle_in(ExprArena::new())
+    }
+
+    /// `√(x² + y²)`, after whatever `a` already holds.
+    fn circle_in(mut a: ExprArena) -> (ExprArena, ExprId) {
         let x = a.push_var(0);
         let y = a.push_var(1);
         let x2 = a.push_binary(OpKind::Mul, x, x);
@@ -947,15 +947,15 @@ mod tests {
 
     #[test]
     fn same_content_is_the_same_key() {
-        let (a, ra) = circle(false);
-        let (b, rb) = circle(false);
+        let (a, ra) = circle();
+        let (b, rb) = circle();
         assert_eq!(a.term(ra).key(), b.term(rb).key());
         assert_eq!(a.term(ra).canonical().key, b.term(rb).canonical().key);
     }
 
     #[test]
     fn different_content_is_a_different_key() {
-        let (a, ra) = circle(false);
+        let (a, ra) = circle();
         let mut b = ExprArena::new();
         let x = b.push_var(0);
         let y = b.push_var(1);
@@ -968,8 +968,11 @@ mod tests {
     /// build histories of one kernel would be two kernels.
     #[test]
     fn the_key_ignores_node_ordering_and_garbage() {
-        let (clean, rc) = circle(false);
-        let (littered, rl) = circle(true);
+        let (clean, rc) = circle();
+        let mut garbage = ExprArena::new();
+        let g = garbage.push_const(123.0);
+        let _ = garbage.push_unary(OpKind::Sqrt, g);
+        let (littered, rl) = circle_in(garbage);
         assert_ne!(
             clean.len(),
             littered.len(),
@@ -1041,7 +1044,7 @@ mod tests {
     #[cfg(feature = "std")]
     #[test]
     fn a_ref_leaf_is_keyed_by_what_it_names() {
-        let (a, ra) = circle(false);
+        let (a, ra) = circle();
         let mut b = ExprArena::new();
         let x = b.push_var(0);
         let rb = b.push_unary(OpKind::Neg, x);
@@ -1072,7 +1075,7 @@ mod tests {
     #[cfg(feature = "std")]
     #[test]
     fn an_apply_is_keyed_by_its_name_and_its_warp() {
-        let (a, ra) = circle(false);
+        let (a, ra) = circle();
         let referent = crate::KernelStore::intern(&crate::Kernel::from_parts(a, ra));
 
         let build = |warp: &dyn Fn(&mut ExprArena) -> [ExprId; 2]| {

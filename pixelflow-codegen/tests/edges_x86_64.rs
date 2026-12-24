@@ -1,4 +1,4 @@
-//! The x86-64 column of CLAUDE.md "Floating point at the edges", run on the
+//! The x86-64 column of AGENTS.md "Floating point at the edges", run on the
 //! hardware.
 //!
 //! That table states what each op does on each target because the instructions
@@ -7,7 +7,7 @@
 //! not written: this host cannot run it.
 //!
 //! The kernels are compiled through [`emit::compile`], the emitter with no
-//! optimizer in front of it. The e-graph may commute `Min`/`Max` (CLAUDE.md,
+//! optimizer in front of it. The e-graph may commute `Min`/`Max` (AGENTS.md,
 //! "within a target, the optimizer may still produce a different answer"), so
 //! the instruction's own answer is only observable on the unoptimized route.
 //! Every case runs on whichever x86 tier the build selects; `PIXELFLOW_ISA`

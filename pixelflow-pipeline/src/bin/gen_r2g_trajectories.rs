@@ -81,7 +81,7 @@ use std::time::Duration;
 
 use clap::Parser;
 
-use pixelflow_ir::{ExprArena, ExprId};
+use pixelflow_ir::{ExprArena, ExprId, Term};
 use pixelflow_pipeline::training::corpus::read_corpus;
 use pixelflow_pipeline::training::guide_linear::{
     load_linear_guide, per_rule_rate_guide_from_report,
@@ -251,16 +251,6 @@ struct GuideCache {
 }
 
 impl GuideCache {
-    /// Used only by this binary's own equivalence test (`Unguided` needs no
-    /// checkpoint-backed guide at all) — dead outside `#[cfg(test)]`.
-    #[allow(dead_code)]
-    fn empty() -> Self {
-        Self {
-            per_rule: None,
-            frozen_linear: None,
-        }
-    }
-
     fn load(strict_checkpoint: &Path, train_guide_report: &Path) -> Self {
         let rules = RuleSet::production();
         let frozen_linear = load_linear_guide(strict_checkpoint, &rules).unwrap_or_else(|e| {
@@ -529,24 +519,29 @@ struct RawTrajectory {
     labels: EpisodeLabels,
 }
 
-/// Run one `(expression, policy)` trajectory through every stage of
-/// `budgets` (ascending, e.g. [`BUDGET_LADDER`]), extracting at each. The
-/// `Unguided` and guided branches are written out separately, rather than
+/// How far every trajectory climbs, and at what prices it is extracted.
+#[derive(Clone, Copy)]
+struct Ladder<'a> {
+    /// Cumulative application budgets, ascending (e.g. [`BUDGET_LADDER`]).
+    budgets: &'a [usize],
+    max_minted: usize,
+    costs: &'a CostModel,
+}
+
+/// Run one `(expression, guide)` trajectory through every rung of
+/// `ladder`, extracting at each; `None` is the unguided order. The
+/// unguided and guided branches are written out separately, rather than
 /// behind one shared closure/helper, because a closure capturing `&mut
 /// egraph` would hold that borrow for its own entire lifetime — blocking
 /// the `extract_dag(&egraph, ...)` calls this function needs to interleave
 /// between checkpoint stages; two direct loops avoid the borrow entirely
 /// and read no worse for the duplication.
-#[allow(clippy::too_many_arguments)]
-fn run_trajectory(
-    policy: &OrderingPolicy,
-    cache: &GuideCache,
-    arena: &ExprArena,
-    root: ExprId,
-    max_minted: usize,
-    costs: &CostModel,
-    budgets: &[usize],
-) -> RawTrajectory {
+fn run_trajectory(guide: Option<BuiltGuide>, term: Term<'_>, ladder: Ladder<'_>) -> RawTrajectory {
+    let Ladder {
+        budgets,
+        max_minted,
+        costs,
+    } = ladder;
     // ONE `Optimizer` across every checkpoint of a trajectory. The guided
     // arm's episode state (its resolved-candidate-key set) lives on the
     // optimizer, so rebuilding one per checkpoint would re-score and re-fire
@@ -554,11 +549,7 @@ fn run_trajectory(
     // after the first". The unguided arm carries no such state and is the
     // same construction with `guide` left `None`, which is the whole point
     // of the guide being a field.
-    let guide: Option<Box<dyn SaturationGuide>> = if matches!(policy, OrderingPolicy::Unguided) {
-        None
-    } else {
-        Some(Box::new(build_guide(policy, cache)))
-    };
+    let guide = guide.map(|g| Box::new(g) as Box<dyn SaturationGuide>);
     let mut optimizer = Optimizer::production()
         .cost(costs.clone())
         .guide(guide)
@@ -569,7 +560,7 @@ fn run_trajectory(
         .hard_ceiling(SATURATE_TIMEOUT);
     let mut egraph = optimizer.egraph();
     let root_class = pixelflow_search::egraph::insert(
-        arena.term(root),
+        term,
         &mut egraph,
         pixelflow_search::egraph::Vocabulary::Templates,
     )
@@ -669,26 +660,77 @@ struct ExprMintOutcome {
     zero_best_excluded: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn mint_expression(
-    name: &str,
-    arena: &ExprArena,
+/// What every split of one mint has in common.
+struct Mint<'a> {
+    policies: &'a [OrderingPolicy],
+    guides: &'a GuideCache,
+    rules: &'a RuleSet,
+    ladder: Ladder<'a>,
+    /// Skip larger entries; `0` skips none.
+    max_expr_nodes: usize,
+}
+
+/// The generator family an entry was drawn from, as the records spell it.
+#[derive(Clone, Copy)]
+struct FamilyId {
+    band: u32,
+    seed: u64,
+}
+
+impl FamilyId {
+    fn classical(name: &str) -> Self {
+        let family = parse_family(name);
+        Self {
+            band: family.band as u32,
+            seed: family.seed,
+        }
+    }
+
+    /// Hand-written OOD entries belong to no generator family.
+    fn none(_name: &str) -> Self {
+        Self { band: 0, seed: 0 }
+    }
+}
+
+/// One corpus entry to mint.
+struct CorpusExpr<'a> {
+    name: &'a str,
+    tier: &'a str,
+    family: FamilyId,
+    arena: &'a ExprArena,
     root: ExprId,
-    family_band: u32,
-    family_seed: u64,
-    tier_label: &str,
-    policies: &[OrderingPolicy],
-    cache: &GuideCache,
-    max_minted: usize,
-    costs: &CostModel,
-    rules: &RuleSet,
-    budgets: &[usize],
+}
+
+fn mint_expression(
+    mint: &Mint<'_>,
+    expr: &CorpusExpr<'_>,
     out: &mut impl Write,
 ) -> ExprMintOutcome {
+    let &Mint {
+        policies,
+        guides,
+        rules,
+        ladder,
+        ..
+    } = mint;
+    let budgets = ladder.budgets;
+    let &CorpusExpr {
+        name,
+        tier: tier_label,
+        family,
+        arena,
+        root,
+    } = expr;
     let expr_node_count = arena.len();
     let raw: Vec<RawTrajectory> = policies
         .iter()
-        .map(|p| run_trajectory(p, cache, arena, root, max_minted, costs, budgets))
+        .map(|policy| {
+            let guide = match policy {
+                OrderingPolicy::Unguided => None,
+                guided => Some(build_guide(guided, guides)),
+            };
+            run_trajectory(guide, arena.term(root), ladder)
+        })
         .collect();
 
     // Empirical best (§1.2's `c*_e`): the minimum extraction cost seen at
@@ -837,8 +879,8 @@ fn mint_expression(
                  \"return_b100\":{},\"return_b200\":{},\"centered_b100\":{},\
                  \"centered_b200\":{}}}",
                 name,
-                family_band,
-                family_seed,
+                family.band,
+                family.seed,
                 expr_node_count,
                 rule.get(),
                 rule_name,
@@ -921,29 +963,32 @@ struct SplitOutcome {
     trajectory_rows: Vec<TrajectoryRow>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn mint_split(
-    tier_label: &str,
-    entries: &[(String, ExprArena, ExprId)],
-    policies: &[OrderingPolicy],
-    cache: &GuideCache,
-    max_expr_nodes: usize,
-    max_minted: usize,
-    rules: &RuleSet,
-    budgets: &[usize],
-    family_of: impl Fn(&str) -> (u32, u64),
-    out_records_path: &Path,
-    out_trajectories_path: &Path,
-) -> SplitOutcome {
-    let costs = CostModel::latency_prior();
-    let mut records_out = BufWriter::new(File::create(out_records_path).unwrap_or_else(|e| {
+/// One corpus split, and where its two `.jsonl` files go.
+struct Split<'a> {
+    tier: &'a str,
+    entries: &'a [(String, ExprArena, ExprId)],
+    family_of: fn(&str) -> FamilyId,
+    out_dir: &'a Path,
+}
+
+fn mint_split(mint: &Mint<'_>, split: &Split<'_>) -> SplitOutcome {
+    let &Split {
+        tier: tier_label,
+        entries,
+        family_of,
+        out_dir,
+    } = split;
+    let max_expr_nodes = mint.max_expr_nodes;
+    let out_records_path = out_dir.join(format!("r2g_{tier_label}.jsonl"));
+    let out_trajectories_path = out_dir.join(format!("r2g_trajectories_{tier_label}.jsonl"));
+    let mut records_out = BufWriter::new(File::create(&out_records_path).unwrap_or_else(|e| {
         panic!(
             "gen_r2g_trajectories: cannot create {}: {e}",
             out_records_path.display()
         )
     }));
     let mut trajectories_out =
-        BufWriter::new(File::create(out_trajectories_path).unwrap_or_else(|e| {
+        BufWriter::new(File::create(&out_trajectories_path).unwrap_or_else(|e| {
             panic!(
                 "gen_r2g_trajectories: cannot create {}: {e}",
                 out_trajectories_path.display()
@@ -970,28 +1015,20 @@ fn mint_split(
             outcome.skipped_oversized += 1;
             continue;
         }
-        let (family_band, family_seed) = family_of(name);
 
         // Mint into a scratch buffer first, timed, so an over-ceiling
         // expression's partial output never reaches the real file — see
         // `SplitOutcome::skipped_wallclock`'s doc.
         let mint_start = std::time::Instant::now();
         let mut scratch = Vec::new();
-        let result = mint_expression(
+        let expr = CorpusExpr {
             name,
+            tier: tier_label,
+            family: family_of(name),
             arena,
-            *root,
-            family_band,
-            family_seed,
-            tier_label,
-            policies,
-            cache,
-            max_minted,
-            &costs,
-            rules,
-            budgets,
-            &mut scratch,
-        );
+            root: *root,
+        };
+        let result = mint_expression(mint, &expr, &mut scratch);
         let mint_elapsed = mint_start.elapsed();
         if mint_elapsed > PER_EXPR_WALLCLOCK_CEILING {
             eprintln!(
@@ -1059,16 +1096,24 @@ fn mint_split(
 // Report
 // ============================================================================
 
-#[allow(clippy::too_many_arguments)]
-fn write_report(
-    path_json: Option<&str>,
-    path_md: Option<&str>,
-    args: &Args,
-    resolved_max_classes: usize,
-    budgets: &[usize],
-    outcomes: &[SplitOutcome],
-    mint_seconds: f64,
-) {
+/// A finished mint, as the report describes it.
+struct MintRun<'a> {
+    ladder: Ladder<'a>,
+    outcomes: &'a [SplitOutcome],
+    seconds: f64,
+}
+
+fn write_report(args: &Args, run: &MintRun<'_>) {
+    let &MintRun {
+        ladder:
+            Ladder {
+                budgets,
+                max_minted: resolved_max_classes,
+                ..
+            },
+        outcomes,
+        seconds: mint_seconds,
+    } = run;
     let mut per_split_json = String::new();
     let mut per_split_md = String::new();
     for (i, outcome) in outcomes.iter().enumerate() {
@@ -1186,7 +1231,7 @@ fn write_report(
         ));
     }
 
-    if let Some(path) = path_json {
+    if let Some(path) = &args.report_json {
         let json = format!(
             "{{\n  \"registered_budget_b\": {B_PRIMARY},\n  \"budget_ladder\": {:?},\n  \
              \"max_expr_nodes\": {},\n  \
@@ -1200,7 +1245,7 @@ fn write_report(
             .unwrap_or_else(|e| panic!("gen_r2g_trajectories: cannot write {path}: {e}"));
         eprintln!("gen_r2g_trajectories: wrote {path}");
     }
-    if let Some(path) = path_md {
+    if let Some(path) = &args.report_md {
         let md = format!(
             "# R2G trajectory mint\n\n\
              Registered budget B={B_PRIMARY} (primary), budget ladder {:?}. \
@@ -1282,6 +1327,18 @@ fn main() {
     );
 
     let rules = RuleSet::production();
+    let costs = CostModel::latency_prior();
+    let mint = Mint {
+        policies: &policies,
+        guides: &cache,
+        rules: &rules,
+        ladder: Ladder {
+            budgets: &budgets,
+            max_minted: resolved_max_classes,
+            costs: &costs,
+        },
+        max_expr_nodes: args.max_expr_nodes,
+    };
 
     let run_all = args.tier == "all";
     let mut outcomes: Vec<SplitOutcome> = Vec::new();
@@ -1301,20 +1358,13 @@ fn main() {
             entries.len()
         );
         outcomes.push(mint_split(
-            "train",
-            &entries,
-            &policies,
-            &cache,
-            args.max_expr_nodes,
-            resolved_max_classes,
-            &rules,
-            &budgets,
-            |name| {
-                let f = parse_family(name);
-                (f.band as u32, f.seed)
+            &mint,
+            &Split {
+                tier: "train",
+                entries: &entries,
+                family_of: FamilyId::classical,
+                out_dir: &out_dir,
             },
-            &out_dir.join("r2g_train.jsonl"),
-            &out_dir.join("r2g_trajectories_train.jsonl"),
         ));
     }
 
@@ -1333,20 +1383,13 @@ fn main() {
             entries.len()
         );
         outcomes.push(mint_split(
-            "dev",
-            &entries,
-            &policies,
-            &cache,
-            args.max_expr_nodes,
-            resolved_max_classes,
-            &rules,
-            &budgets,
-            |name| {
-                let f = parse_family(name);
-                (f.band as u32, f.seed)
+            &mint,
+            &Split {
+                tier: "dev",
+                entries: &entries,
+                family_of: FamilyId::classical,
+                out_dir: &out_dir,
             },
-            &out_dir.join("r2g_dev.jsonl"),
-            &out_dir.join("r2g_trajectories_dev.jsonl"),
         ));
     }
 
@@ -1377,17 +1420,13 @@ fn main() {
                 entries.len()
             );
             outcomes.push(mint_split(
-                "sh",
-                &entries,
-                &policies,
-                &cache,
-                args.max_expr_nodes,
-                resolved_max_classes,
-                &rules,
-                &budgets,
-                |_name| (0u32, 0u64),
-                &out_dir.join("r2g_sh.jsonl"),
-                &out_dir.join("r2g_trajectories_sh.jsonl"),
+                &mint,
+                &Split {
+                    tier: "sh",
+                    entries: &entries,
+                    family_of: FamilyId::none,
+                    out_dir: &out_dir,
+                },
             ));
         }
 
@@ -1408,17 +1447,13 @@ fn main() {
                 entries.len()
             );
             outcomes.push(mint_split(
-                "bezier",
-                &entries,
-                &policies,
-                &cache,
-                args.max_expr_nodes,
-                resolved_max_classes,
-                &rules,
-                &budgets,
-                |_name| (0u32, 0u64),
-                &out_dir.join("r2g_bezier.jsonl"),
-                &out_dir.join("r2g_trajectories_bezier.jsonl"),
+                &mint,
+                &Split {
+                    tier: "bezier",
+                    entries: &entries,
+                    family_of: FamilyId::none,
+                    out_dir: &out_dir,
+                },
             ));
         }
     }
@@ -1461,13 +1496,12 @@ fn main() {
     );
 
     write_report(
-        args.report_json.as_deref(),
-        args.report_md.as_deref(),
         &args,
-        resolved_max_classes,
-        &budgets,
-        &outcomes,
-        mint_seconds,
+        &MintRun {
+            ladder: mint.ladder,
+            outcomes: &outcomes,
+            seconds: mint_seconds,
+        },
     );
 }
 
@@ -1477,6 +1511,16 @@ mod tests {
     use pixelflow_search::egraph::RuleId;
     use pixelflow_search::egraph::{APP_CHECKPOINT_GRID, run_anytime_curve};
     use pixelflow_search::nnue::factored::EMBED_DIM;
+
+    impl GuideCache {
+        /// For policies that need no checkpoint-backed guide.
+        fn empty() -> Self {
+            Self {
+                per_rule: None,
+                frozen_linear: None,
+            }
+        }
+    }
 
     fn small_expr() -> (ExprArena, ExprId) {
         // (x + y) * (x + y) + 2 * (x + y) — the same fixture
@@ -1503,17 +1547,13 @@ mod tests {
     fn unguided_trajectory_reproduces_run_anytime_curve_cost_at_b() {
         let (arena, root) = small_expr();
         let costs = CostModel::latency_prior();
-        let cache = GuideCache::empty();
+        let ladder = Ladder {
+            budgets: &BUDGET_LADDER,
+            max_minted: 2_000,
+            costs: &costs,
+        };
 
-        let traj = run_trajectory(
-            &OrderingPolicy::Unguided,
-            &cache,
-            &arena,
-            root,
-            2_000,
-            &costs,
-            &BUDGET_LADDER,
-        );
+        let traj = run_trajectory(None, arena.term(root), ladder);
 
         let grid: Vec<usize> = APP_CHECKPOINT_GRID
             .iter()
@@ -1650,21 +1690,25 @@ mod tests {
         let rules = RuleSet::production();
 
         let mut buf: Vec<u8> = Vec::new();
-        let outcome = mint_expression(
-            "fixture_00000",
-            &arena,
+        let mint = Mint {
+            policies: &policies,
+            guides: &cache,
+            rules: &rules,
+            ladder: Ladder {
+                budgets: &BUDGET_LADDER,
+                max_minted: 2_000,
+                costs: &costs,
+            },
+            max_expr_nodes: 0,
+        };
+        let expr = CorpusExpr {
+            name: "fixture_00000",
+            tier: "test",
+            family: FamilyId { band: 0, seed: 0 },
+            arena: &arena,
             root,
-            0,
-            0,
-            "test",
-            &policies,
-            &cache,
-            2_000,
-            &costs,
-            &rules,
-            &BUDGET_LADDER,
-            &mut buf,
-        );
+        };
+        let outcome = mint_expression(&mint, &expr, &mut buf);
         assert!(!outcome.zero_best_excluded);
         assert!(outcome.applications_written > 0);
         assert_eq!(outcome.trajectory_rows.len(), policies.len());

@@ -6,14 +6,21 @@
 //! message*. A [`Timer`] is that something: a thread whose only job is to wait, fire, and wait
 //! again.
 //!
-//! ```ignore
-//! let timer = Timer::spawn("vsync-clock", Schedule::Every(interval), move || {
-//!     match handle.send(VsyncManagement::Tick) {
+//! ```
+//! use actor_scheduler::actors::timer::{Schedule, Timer};
+//! use std::{ops::ControlFlow, sync::mpsc, time::Duration};
+//!
+//! let (tx, rx) = mpsc::channel();
+//! let timer = Timer::spawn("clock", Schedule::Every(Duration::from_millis(1)), move || {
+//!     match tx.send(()) {
 //!         Ok(()) => ControlFlow::Continue(()),
-//!         // The actor is gone; there is nobody left to tick.
+//!         // The receiver is gone; there is nobody left to tick.
 //!         Err(_) => ControlFlow::Break(()),
 //!     }
 //! });
+//! rx.recv().unwrap();
+//! rx.recv().unwrap();
+//! timer.stop();
 //! ```
 //!
 //! The callback returns [`ControlFlow`] rather than `bool` because "keep going / stop" is

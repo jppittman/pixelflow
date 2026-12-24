@@ -30,8 +30,8 @@ use pixelflow_pipeline::factor_pgo::{
 };
 use pixelflow_pipeline::global_refinement::{
     CompactGraphView, GlobalRefinementConfig, InterleavedConfig, InterleavedRunResult,
-    ProductionBaseline, RefinementResult, ScreeningPolicy, SequentialConfig, StopReason,
-    run_global_refinement, run_interleaved_refinement, run_sequential_refinement,
+    ProductionBaseline, ProgramSpec, RefinementResult, ScreeningPolicy, SequentialConfig,
+    StopReason, run_global_refinement, run_interleaved_refinement, run_sequential_refinement,
 };
 use pixelflow_pipeline::jit_bench::BenchSession;
 use pixelflow_pipeline::self_hosted_engine::SelfHostedMoveScreener;
@@ -373,9 +373,11 @@ fn main() {
 
         let t_i = Instant::now();
         let mut intl_res = run_interleaved_refinement(
-            &sh.orig_arena,
-            sh.orig_root,
-            shape,
+            ProgramSpec {
+                arena: &sh.orig_arena,
+                root: sh.orig_root,
+                shape,
+            },
             &ce_trained,
             InterleavedConfig {
                 max_rounds: 6,

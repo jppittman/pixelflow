@@ -445,7 +445,7 @@ impl X86 for Avx512 {
                 })),
                 None => {
                     let (a, c) = (a.vector(b), c.vector(b));
-                    Lane::Vector(x86_64::arithmetic(b, op, (a, c)))
+                    Lane::Vector(x86_64::arithmetic(b, op, a, c))
                 }
             },
             LaneOp::Compare(op, a, c) => {
@@ -457,7 +457,7 @@ impl X86 for Avx512 {
             }
             LaneOp::MulAdd(x, y, addend) => {
                 let (x, y, addend) = (x.vector(b), y.vector(b), addend.vector(b));
-                Lane::Vector(x86_64::mul_add(b, (x, y), addend))
+                Lane::Vector(x86_64::mul_add(b, x, y, addend))
             }
             // `cond ? if_true : if_false`: `vblendmps` under a mask register,
             // else `vpternlogd` bit by bit.

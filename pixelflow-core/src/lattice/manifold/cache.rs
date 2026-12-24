@@ -29,7 +29,6 @@ pub(super) struct Plane {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Source {
-    Rows,
     Bounded,
     Extracted,
 }
@@ -70,7 +69,6 @@ impl Plane {
 
     fn new(body: &Kernel, grid: [u32; 2], source: Source) -> Self {
         let (compile, linked): (RegionCompiler, _) = match source {
-            Source::Rows => (jit_cache::compile, None),
             Source::Bounded => (
                 jit_cache::compile,
                 jit_cache::linked_tile(body, [SIDE as u32; 2]),
@@ -197,20 +195,16 @@ struct Binding {
 impl PlaneCache {
     #[cfg(test)]
     fn new(recipes: &[(DiscreteParam, Kernel, [u32; 2])]) -> Self {
-        Self::build(recipes, Source::Rows, None)
+        Self::build(recipes, Source::Bounded, None)
     }
 
+    /// Planes for local reconstruction recipes, which extend the edge of
+    /// their domain and so can share a linked tile.
     pub(crate) fn planned(
         recipes: &[(DiscreteParam, Kernel, [u32; 2])],
-        bounded: bool,
         reuse: Option<&SearchModel>,
     ) -> Self {
-        let source = if bounded {
-            Source::Bounded
-        } else {
-            Source::Rows
-        };
-        Self::build(recipes, source, reuse)
+        Self::build(recipes, Source::Bounded, reuse)
     }
 
     pub(super) fn extracted(recipes: &[(DiscreteParam, Kernel, [u32; 2])]) -> Self {
@@ -475,7 +469,7 @@ mod tests {
     fn padded_edge_keeps_its_global_coordinates_and_its_own_cells() {
         let grid = [19, 23];
         let body = Kernel::x().add(&Kernel::y().mul(&Kernel::constant(64.)));
-        let mut plane = Plane::new(&body, grid, Source::Rows);
+        let mut plane = Plane::new(&body, grid, Source::Bounded);
         assert_eq!(plane.tile, [16, 16]);
         plane.edges = Edges::Padded;
         let request = |rect| plane.fill(rect, |_| panic!("single owner of each tile"));
@@ -503,7 +497,7 @@ mod tests {
     #[test]
     fn a_busy_tile_leaves_other_tiles_available() {
         let grid = [32, 16];
-        let plane = Plane::new(&Kernel::x(), grid, Source::Rows);
+        let plane = Plane::new(&Kernel::x(), grid, Source::Bounded);
         plane.states[0].store(STARTED, Ordering::Relaxed);
         let mut deferred = None;
         plane.fill(IndexRange::new(0, 0, 32, 16), |i| {
@@ -569,9 +563,9 @@ mod tests {
             input.capture(input.nearest(), Arc::from(pixels))
         };
         let make = |slot, word, model| {
-            PlaneCache::planned(
+            PlaneCache::build(
                 &[(slot, body(word), grid)],
-                false,
+                Source::Bounded,
                 Some(&SearchModel {
                     calls: model,
                     ..SearchModel::default()
@@ -606,10 +600,10 @@ mod tests {
             PlaneCache::build(&[(p, expr, grid)], source, Some(SearchModel::production()))
         };
         let prior = {
-            let a = make(0., Source::Rows);
-            let b = make(-0., Source::Rows);
-            let c = make(0., Source::Bounded);
-            let d = make(0., Source::Rows);
+            let a = make(0., Source::Bounded);
+            let b = make(-0., Source::Bounded);
+            let c = make(0., Source::Extracted);
+            let d = make(0., Source::Bounded);
             assert!(!Arc::ptr_eq(&a.0[0].plane, &b.0[0].plane));
             assert!(!Arc::ptr_eq(&a.0[0].plane, &c.0[0].plane));
             assert!(Arc::ptr_eq(&a.0[0].plane, &d.0[0].plane));

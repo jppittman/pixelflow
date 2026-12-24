@@ -86,62 +86,66 @@ impl Default for UnifiedOptConfig {
     }
 }
 
-/// Resolve an `EClassId` from the e-graph into a [`EditNodeRef`] inside
-/// `circuit`, recursively materializing a concrete acyclic realization of any
-/// currently-unmapped e-class into `new_nodes` (so every edit specifies a
-/// concrete implementation and its dependencies — never an opaque e-class!).
-#[allow(clippy::too_many_arguments)]
-fn materialize_class_ref(
-    egraph: &EGraph,
-    class: EClassId,
-    class_to_circuit: &HashMap<EClassId, CircuitNodeId>,
-    new_nodes: &mut Vec<EditNode>,
-    local_memo: &mut HashMap<EClassId, EditNodeRef>,
-    visiting: &mut HashSet<EClassId>,
-) -> Option<EditNodeRef> {
-    let canon = egraph.find(class);
-    if let Some(&cid) = class_to_circuit.get(&canon) {
-        return Some(EditNodeRef::Existing(cid));
-    }
-    if let Some(&r) = local_memo.get(&canon) {
-        return Some(r);
-    }
-    if !visiting.insert(canon) {
-        return None;
-    }
-    // Pick the first acyclic e-node in this unmapped e-class.
-    for node in egraph.nodes(canon) {
-        let mut kids = Vec::new();
-        let mut ok = true;
-        for ch in node.children() {
-            if let Some(r) = materialize_class_ref(
-                egraph,
-                ch,
-                class_to_circuit,
-                new_nodes,
-                local_memo,
-                visiting,
-            ) {
-                kids.push(r);
-            } else {
-                ok = false;
-                break;
-            }
+/// A replacement under construction: concrete nodes for whichever e-classes
+/// the incumbent circuit does not already compute, so every edit specifies an
+/// implementation and its dependencies and never an opaque e-class.
+struct EditBuilder<'a> {
+    egraph: &'a EGraph,
+    class_to_circuit: &'a HashMap<EClassId, CircuitNodeId>,
+    new_nodes: Vec<EditNode>,
+    memo: HashMap<EClassId, EditNodeRef>,
+    visiting: HashSet<EClassId>,
+}
+
+impl<'a> EditBuilder<'a> {
+    fn new(egraph: &'a EGraph, class_to_circuit: &'a HashMap<EClassId, CircuitNodeId>) -> Self {
+        Self {
+            egraph,
+            class_to_circuit,
+            new_nodes: Vec::new(),
+            memo: HashMap::new(),
+            visiting: HashSet::new(),
         }
-        if ok {
-            let idx = new_nodes.len();
-            new_nodes.push(EditNode {
-                tag: enode_to_tag(node),
-                children: kids,
-            });
-            let r = EditNodeRef::New(idx);
-            local_memo.insert(canon, r);
-            visiting.remove(&canon);
+    }
+
+    fn push(&mut self, node: &ENode, children: Vec<EditNodeRef>) -> EditNodeRef {
+        let idx = self.new_nodes.len();
+        self.new_nodes.push(EditNode {
+            tag: enode_to_tag(node),
+            children,
+        });
+        EditNodeRef::New(idx)
+    }
+
+    /// The node computing `class`, materializing an acyclic realization of it
+    /// if the circuit has none; `None` if every realization is cyclic.
+    fn class_ref(&mut self, class: EClassId) -> Option<EditNodeRef> {
+        let canon = self.egraph.find(class);
+        if let Some(&cid) = self.class_to_circuit.get(&canon) {
+            return Some(EditNodeRef::Existing(cid));
+        }
+        if let Some(&r) = self.memo.get(&canon) {
             return Some(r);
         }
+        if !self.visiting.insert(canon) {
+            return None;
+        }
+        // Pick the first acyclic e-node in this unmapped e-class.
+        let egraph = self.egraph;
+        let realized = egraph.nodes(canon).find_map(|node| {
+            let kids = node
+                .children()
+                .into_iter()
+                .map(|ch| self.class_ref(ch))
+                .collect::<Option<Vec<_>>>()?;
+            Some(self.push(node, kids))
+        });
+        if let Some(r) = realized {
+            self.memo.insert(canon, r);
+        }
+        self.visiting.remove(&canon);
+        realized
     }
-    visiting.remove(&canon);
-    None
 }
 
 /// Lower a generic [`PredictedRewrite`] (from `EGraph::predict_rewrite` — zero
@@ -153,9 +157,7 @@ fn edit_from_predicted(
     class_to_circuit: &HashMap<EClassId, CircuitNodeId>,
 ) -> Option<CircuitEdit> {
     let root_id = pred.root?;
-    let mut new_nodes = Vec::with_capacity(pred.minted.len());
-    let mut local_memo = HashMap::new();
-    let mut visiting = HashSet::new();
+    let mut edit = EditBuilder::new(egraph, class_to_circuit);
 
     // Map each synthetic minted id `base_classes + i` -> `EditNodeRef::New(idx)`.
     let mut synth_refs: Vec<EditNodeRef> = Vec::with_capacity(pred.minted.len());
@@ -166,41 +168,22 @@ fn edit_from_predicted(
                 let s_idx = ch.index() - pred.base_classes;
                 *synth_refs.get(s_idx)?
             } else {
-                materialize_class_ref(
-                    egraph,
-                    ch,
-                    class_to_circuit,
-                    &mut new_nodes,
-                    &mut local_memo,
-                    &mut visiting,
-                )?
+                edit.class_ref(ch)?
             };
             kids.push(r);
         }
-        let idx = new_nodes.len();
-        new_nodes.push(EditNode {
-            tag: enode_to_tag(mnode),
-            children: kids,
-        });
-        synth_refs.push(EditNodeRef::New(idx));
+        synth_refs.push(edit.push(mnode, kids));
     }
 
     let replacement = if root_id.index() >= pred.base_classes {
         *synth_refs.get(root_id.index() - pred.base_classes)?
     } else {
-        materialize_class_ref(
-            egraph,
-            root_id,
-            class_to_circuit,
-            &mut new_nodes,
-            &mut local_memo,
-            &mut visiting,
-        )?
+        edit.class_ref(root_id)?
     };
 
     Some(CircuitEdit {
         target: target_circuit_id,
-        new_nodes,
+        new_nodes: edit.new_nodes,
         replacement,
     })
 }
@@ -213,92 +196,76 @@ fn edit_from_existing_enode(
     alt_node: &ENode,
     class_to_circuit: &HashMap<EClassId, CircuitNodeId>,
 ) -> Option<CircuitEdit> {
-    let mut new_nodes = Vec::new();
-    let mut local_memo = HashMap::new();
-    let mut visiting = HashSet::new();
-    let mut kids = Vec::new();
-    for ch in alt_node.children() {
-        let r = materialize_class_ref(
-            egraph,
-            ch,
-            class_to_circuit,
-            &mut new_nodes,
-            &mut local_memo,
-            &mut visiting,
-        )?;
-        kids.push(r);
-    }
-    let idx = new_nodes.len();
-    new_nodes.push(EditNode {
-        tag: enode_to_tag(alt_node),
-        children: kids,
-    });
+    let mut edit = EditBuilder::new(egraph, class_to_circuit);
+    let kids = alt_node
+        .children()
+        .into_iter()
+        .map(|ch| edit.class_ref(ch))
+        .collect::<Option<Vec<_>>>()?;
+    let replacement = edit.push(alt_node, kids);
     Some(CircuitEdit {
         target: target_circuit_id,
-        new_nodes,
-        replacement: EditNodeRef::New(idx),
+        new_nodes: edit.new_nodes,
+        replacement,
     })
 }
 
-/// Build the initial `(Circuit, class_to_circuit, circuit_to_class)` directly
-#[allow(clippy::type_complexity)]
-/// from the **programmer's original `(arena, root)`** inserted into `eg` —
-/// zero `LatencyPrior` DP!
+/// Which circuit node computes which e-class, in both directions.
+struct Alignment {
+    class_to_circuit: HashMap<EClassId, CircuitNodeId>,
+    circuit_to_class: Vec<Option<EClassId>>,
+}
+
+/// Walks a circuit and the e-graph its arena was inserted into, in step.
+struct AlignmentWalk<'a> {
+    egraph: &'a EGraph,
+    circuit: &'a Circuit,
+    found: Alignment,
+}
+
+impl AlignmentWalk<'_> {
+    fn visit(&mut self, cid: CircuitNodeId, eclass: EClassId) {
+        let canon = self.egraph.find(eclass);
+        self.found.circuit_to_class[cid.0] = Some(canon);
+        self.found.class_to_circuit.entry(canon).or_insert(cid);
+        let cnode = &self.circuit.nodes[cid.0];
+        let Some(enode) = self.egraph.nodes(canon).next() else {
+            return;
+        };
+        let ekids: Vec<EClassId> = enode.children().into_iter().collect();
+        if ekids.len() != cnode.children.len() {
+            return;
+        }
+        for (&c_ch, &e_ch) in cnode.children.iter().zip(&ekids) {
+            if self.found.circuit_to_class[c_ch.0].is_none() {
+                self.visit(c_ch, e_ch);
+            }
+        }
+    }
+}
+
+/// The circuit the programmer wrote, aligned with the classes `(arena, root)`
+/// inserts into `eg` — zero `LatencyPrior` DP!
 fn bootstrap_circuit_from_arena(
     arena: &ExprArena,
     root: ExprId,
     eg: &mut Saturation,
-) -> Option<(
-    Circuit,
-    EClassId,
-    HashMap<EClassId, CircuitNodeId>,
-    Vec<Option<EClassId>>,
-)> {
+) -> Option<(Circuit, Alignment)> {
     let root_class = insert(arena.term(root), eg, Vocabulary::Runtime).ok()?;
     let circuit = Circuit::from_arena(arena, root);
-
-    // Map each `CircuitNodeId` to its canonical `EClassId` by re-inserting in post-order
-    // (hash-consing hits the exact already-inserted e-classes!).
-    let mut c2e: Vec<Option<EClassId>> = vec![None; circuit.nodes.len()];
-    let mut e2c: HashMap<EClassId, CircuitNodeId> = HashMap::new();
-    let egraph = eg.graph();
-
-    // Walk `circuit` in post-order matching each node against the e-graph's existing classes.
-    // Since `insert` just inserted the exact arena, we can map via a small post-order walk
-    // over `egraph` starting from `root_class` aligned with `circuit`!
-    #[allow(clippy::too_many_arguments)]
-    fn align(
-        egraph: &EGraph,
-        circuit: &Circuit,
-        cid: CircuitNodeId,
-        eclass: EClassId,
-        c2e: &mut [Option<EClassId>],
-        e2c: &mut HashMap<EClassId, CircuitNodeId>,
-    ) {
-        let canon = egraph.find(eclass);
-        c2e[cid.0] = Some(canon);
-        e2c.entry(canon).or_insert(cid);
-        let cnode = &circuit.nodes[cid.0];
-        if let Some(enode) = egraph.nodes(canon).next() {
-            let ekids: Vec<EClassId> = enode.children().into_iter().collect();
-            if ekids.len() == cnode.children.len() {
-                for (&c_ch, &e_ch) in cnode.children.iter().zip(ekids.iter()) {
-                    if c2e[c_ch.0].is_none() {
-                        align(egraph, circuit, c_ch, e_ch, c2e, e2c);
-                    }
-                }
-            }
-        }
-    }
-    align(
-        egraph,
-        &circuit,
-        circuit.root,
-        root_class,
-        &mut c2e,
-        &mut e2c,
-    );
-    Some((circuit, root_class, e2c, c2e))
+    // Hash-consing hits the exact already-inserted e-classes, so the circuit
+    // and the graph under `root_class` have the same shape.
+    let mut walk = AlignmentWalk {
+        egraph: eg.graph(),
+        circuit: &circuit,
+        found: Alignment {
+            class_to_circuit: HashMap::new(),
+            circuit_to_class: vec![None; circuit.nodes.len()],
+        },
+    };
+    walk.visit(circuit.root, root_class);
+    let alignment = walk.found;
+    Some((circuit, alignment))
 }
 
 /// Run the **Unified Circuit-Edit Optimizer** (starting from the programmer's
@@ -320,8 +287,11 @@ pub fn run_unified_circuit_optimizer(
 ) -> Option<(ExprArena, ExprId, UnifiedOptStats)> {
     let opt = ProductionBaseline::optimizer(shape);
     let mut eg = opt.egraph();
-    let (circuit, _root_class, mut e2c, mut c2e) =
-        bootstrap_circuit_from_arena(arena, root, &mut eg)?;
+    let (circuit, alignment) = bootstrap_circuit_from_arena(arena, root, &mut eg)?;
+    let Alignment {
+        class_to_circuit: mut e2c,
+        circuit_to_class: mut c2e,
+    } = alignment;
 
     let mut state = evaluator.init(&circuit);
     let mut stats = UnifiedOptStats {
@@ -399,7 +369,6 @@ pub fn run_unified_circuit_optimizer(
 
             // Decision 1: Expand search space (commit top verified rewrites to `EGraph`,
             // keeping incumbent `Circuit` & `state` untouched!).
-            let mut committed_this_round = 0usize;
             for (_d, target) in verified_rewrites.into_iter().take(cfg.commit_per_round) {
                 if stats.rewrites_committed >= cfg.max_rewrite_commits {
                     break;
@@ -408,10 +377,8 @@ pub fn run_unified_circuit_optimizer(
                 applied_targets.insert(dedup_key);
                 if eg.apply_single_rule(target.rule_idx, target.class_id, target.tag) {
                     stats.rewrites_committed += 1;
-                    committed_this_round += 1;
                 }
             }
-            let _ = committed_this_round;
         }
 
         // --------------------------------------------------------------------

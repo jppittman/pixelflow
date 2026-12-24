@@ -920,7 +920,7 @@ impl Kernel {
     /// Returns [`Bits`], not `Kernel`, because the result is a bit pattern
     /// rather than a number: multiplying it by `2.0` is meaningless, and with
     /// one shared type that mistake compiles and yields plausible pixels. The
-    /// type is the enforcement — see "Denote before you build" in CLAUDE.md.
+    /// type is the enforcement — see "Denote before you build" in AGENTS.md.
     #[must_use]
     pub fn trunc_to_int(&self) -> Bits {
         Bits {
@@ -1040,9 +1040,12 @@ impl Kernel {
     /// when the body already binds every slot, i.e. one fold deeper than the
     /// index space.
     ///
-    /// ```ignore
-    /// // Σ_d q(d)·k(d) — a contraction over the shared index.
-    /// Kernel::over(Monoid::SUM, 0..64, |d| q.at_index(d).mul(&k.at_index(d)))
+    /// ```
+    /// use pixelflow_ir::{Kernel, Monoid};
+    ///
+    /// // Σ_{i < 64} X·i: a contraction over the shared index.
+    /// let sum = Kernel::over(Monoid::SUM, 0..64, |i| Kernel::x().mul(i));
+    /// assert_eq!(sum.uniforms().len(), 0);
     /// ```
     #[must_use]
     pub fn over(

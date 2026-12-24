@@ -330,6 +330,94 @@ pub fn huber_loss_and_grad(pred_diff: f32, target: f32, delta: f32) -> (f32, f32
     }
 }
 
+/// How long and how hard Adam descends.
+#[derive(Clone, Copy, Debug)]
+pub struct Adam {
+    /// Passes over the data.
+    pub epochs: usize,
+    pub lr: f32,
+    /// L2 pull of every weight toward zero.
+    pub weight_decay: f32,
+}
+
+/// Adam over mini-batches, in an order drawn from `seed`.
+#[derive(Clone, Copy, Debug)]
+pub struct MiniBatchAdam {
+    pub adam: Adam,
+    pub seed: u64,
+}
+
+/// One evaluation of a model: the graph it read and the activations it left,
+/// which is what backpropagation runs in reverse.
+pub struct ForwardPass<'a, G, C> {
+    pub graph: &'a G,
+    pub vocab: &'a OpVocab,
+    pub cache: &'a C,
+}
+
+/// `d pred / d h` at every node, for each of the two sweeps.
+struct NodeGrads {
+    h_fwd: Vec<[f32; EMBED_DIM]>,
+    h_bwd: Vec<[f32; EMBED_DIM]>,
+}
+
+/// A circuit evaluated once, against which edits are scored.
+#[derive(Clone, Copy)]
+pub struct EncodedCircuit<'a> {
+    pub circuit: &'a CircuitMatrices,
+    pub state: &'a IncrementalCircuitState,
+    pub vocab: &'a OpVocab,
+    pub kernels: &'a KernelSummaryCache,
+}
+
+/// Give `node` the operator (or callee) `tag`, keeping its operands.
+#[derive(Clone, Copy, Debug)]
+pub struct NodeSwap {
+    pub node: usize,
+    pub tag: NodeTag,
+}
+
+/// One node of a circuit, with the embedding of what it computes.
+struct EmbeddedNode<'a> {
+    circuit: &'a CircuitMatrices,
+    index: usize,
+    bias: [f32; EMBED_DIM],
+}
+
+/// The embeddings of the nodes an edit reaches, over the incumbent's.
+struct ConeEmbeddings<'a> {
+    incumbent: &'a [[f32; EMBED_DIM]],
+    /// Each node's index in `recomputed`; `usize::MAX` outside the cone.
+    slot: Vec<usize>,
+    recomputed: Vec<[f32; EMBED_DIM]>,
+}
+
+impl<'a> ConeEmbeddings<'a> {
+    fn over(incumbent: &'a [[f32; EMBED_DIM]]) -> Self {
+        Self {
+            incumbent,
+            slot: vec![usize::MAX; incumbent.len()],
+            recomputed: Vec::new(),
+        }
+    }
+
+    fn contains(&self, node: usize) -> bool {
+        self.slot[node] != usize::MAX
+    }
+
+    fn get(&self, node: usize) -> &[f32; EMBED_DIM] {
+        match self.slot[node] {
+            usize::MAX => &self.incumbent[node],
+            s => &self.recomputed[s],
+        }
+    }
+
+    fn set(&mut self, node: usize, h: [f32; EMBED_DIM]) {
+        self.slot[node] = self.recomputed.len();
+        self.recomputed.push(h);
+    }
+}
+
 // ============================================================================
 // Baseline: Learned linear per-op weights (`wᵀ counts`)
 // ============================================================================
@@ -364,15 +452,12 @@ impl LearnedOpWeights {
 
     /// Fit weights on `(left_dag, right_dag, target_log_ratio)` pairs using
     /// Adam + L2 regularization on pairwise Huber loss.
-    #[allow(clippy::too_many_arguments)]
-    pub fn fit(
-        &mut self,
-        pairs: &[(&FactorDag, &FactorDag, f32)],
-        vocab: &OpVocab,
-        epochs: usize,
-        lr: f32,
-        l2: f32,
-    ) {
+    pub fn fit(&mut self, pairs: &[(&FactorDag, &FactorDag, f32)], vocab: &OpVocab, adam: Adam) {
+        let Adam {
+            epochs,
+            lr,
+            weight_decay: l2,
+        } = adam;
         let n = self.weights.len();
         let mut m = vec![0.0f32; n];
         let mut v = vec![0.0f32; n];
@@ -924,15 +1009,17 @@ impl RecursiveDagEncoder {
     }
 
     /// Exact reverse-mode backpropagation through the readout and arbitrary DAG.
-    #[allow(clippy::too_many_arguments)]
     pub fn backward(
         &self,
-        dag: &FactorDag,
-        cache: &ForwardCache,
+        pass: &ForwardPass<'_, FactorDag, ForwardCache>,
         d_pred: f32,
-        vocab: &OpVocab,
         grads: &mut EncoderGrads,
     ) {
+        let ForwardPass {
+            graph: dag,
+            vocab,
+            cache,
+        } = *pass;
         let n = dag.nodes.len();
         if n == 0 {
             return;
@@ -1163,16 +1250,21 @@ impl RecursiveDagEncoder {
     /// Train on paired `(left, right, ln(t_right / t_left))` measurements
     /// using mini-batch Adam with weight decay and exact antisymmetry
     /// augmentation.
-    #[allow(clippy::too_many_arguments)]
     pub fn fit_pairs(
         &mut self,
         pairs: &[(&FactorDag, &FactorDag, f32)],
         vocab: &OpVocab,
-        epochs: usize,
-        lr: f32,
-        weight_decay: f32,
-        seed: u64,
+        schedule: MiniBatchAdam,
     ) {
+        let MiniBatchAdam {
+            adam:
+                Adam {
+                    epochs,
+                    lr,
+                    weight_decay,
+                },
+            seed,
+        } = schedule;
         if pairs.is_empty() {
             return;
         }
@@ -1195,8 +1287,14 @@ impl RecursiveDagEncoder {
                     let c_r = self.forward(right, vocab);
                     let pred_diff = c_r.pred - c_l.pred;
                     let (_, g) = huber_loss_and_grad(pred_diff, target, 0.25);
-                    self.backward(right, &c_r, g, vocab, &mut grads);
-                    self.backward(left, &c_l, -g, vocab, &mut grads);
+                    for (graph, cache, d_pred) in [(right, &c_r, g), (left, &c_l, -g)] {
+                        let pass = ForwardPass {
+                            graph,
+                            vocab,
+                            cache,
+                        };
+                        self.backward(&pass, d_pred, &mut grads);
+                    }
                 }
                 grads.scale(1.0 / chunk.len() as f32);
 
@@ -2173,23 +2271,22 @@ impl CircuitMatrixEvaluator {
     }
 
     #[inline]
-    #[allow(clippy::too_many_arguments)]
-    fn eval_node_fwd(
+    fn eval_node_fwd<'h>(
         &self,
-        circuit: &CircuitMatrices,
-        i: usize,
-        tag_override: Option<NodeTag>,
-        h_fwd: &[[f32; EMBED_DIM]],
-        vocab: &OpVocab,
-        cache: &KernelSummaryCache,
+        node: &EmbeddedNode<'_>,
+        h_fwd: impl Fn(usize) -> &'h [f32; EMBED_DIM],
     ) -> [f32; EMBED_DIM] {
-        let tag = tag_override.unwrap_or(circuit.tags[i]);
-        let mut pre = self.node_bias(tag, vocab, cache);
+        let EmbeddedNode {
+            circuit,
+            index: i,
+            bias: mut pre,
+        } = *node;
         if !circuit.a_in[i].is_empty() {
             let mut sum_a = [0.0f32; EMBED_DIM];
             for &j in &circuit.a_in[i] {
+                let h = h_fwd(j);
                 for d in 0..EMBED_DIM {
-                    sum_a[d] += h_fwd[j][d];
+                    sum_a[d] += h[d];
                 }
             }
             matvec_add(&mut pre, &self.w_a, &sum_a);
@@ -2197,14 +2294,16 @@ impl CircuitMatrixEvaluator {
         if !circuit.b_in[i].is_empty() || !circuit.c_in[i].is_empty() {
             let mut bh = [0.0f32; EMBED_DIM];
             for &j in &circuit.b_in[i] {
+                let h = h_fwd(j);
                 for d in 0..EMBED_DIM {
-                    bh[d] += h_fwd[j][d];
+                    bh[d] += h[d];
                 }
             }
             let mut ch = [0.0f32; EMBED_DIM];
             for &j in &circuit.c_in[i] {
+                let h = h_fwd(j);
                 for d in 0..EMBED_DIM {
-                    ch[d] += h_fwd[j][d];
+                    ch[d] += h[d];
                 }
             }
             let mut bc_sum = [0.0f32; EMBED_DIM];
@@ -2224,23 +2323,22 @@ impl CircuitMatrixEvaluator {
     }
 
     #[inline]
-    #[allow(clippy::too_many_arguments)]
-    fn eval_node_bwd(
+    fn eval_node_bwd<'h>(
         &self,
-        circuit: &CircuitMatrices,
-        i: usize,
-        tag_override: Option<NodeTag>,
-        h_bwd: &[[f32; EMBED_DIM]],
-        vocab: &OpVocab,
-        cache: &KernelSummaryCache,
+        node: &EmbeddedNode<'_>,
+        h_bwd: impl Fn(usize) -> &'h [f32; EMBED_DIM],
     ) -> [f32; EMBED_DIM] {
-        let tag = tag_override.unwrap_or(circuit.tags[i]);
-        let mut pre = self.node_bias(tag, vocab, cache);
+        let EmbeddedNode {
+            circuit,
+            index: i,
+            bias: mut pre,
+        } = *node;
         if !circuit.a_out[i].is_empty() {
             let mut sum_at = [0.0f32; EMBED_DIM];
             for &p in &circuit.a_out[i] {
+                let h = h_bwd(p);
                 for d in 0..EMBED_DIM {
-                    sum_at[d] += h_bwd[p][d];
+                    sum_at[d] += h[d];
                 }
             }
             matvec_add(&mut pre, &self.w_at, &sum_at);
@@ -2248,8 +2346,9 @@ impl CircuitMatrixEvaluator {
         if !circuit.b_out[i].is_empty() || !circuit.c_out[i].is_empty() {
             let mut sum_bct = [0.0f32; EMBED_DIM];
             for &p in circuit.b_out[i].iter().chain(circuit.c_out[i].iter()) {
+                let h = h_bwd(p);
                 for d in 0..EMBED_DIM {
-                    sum_bct[d] += h_bwd[p][d];
+                    sum_bct[d] += h[d];
                 }
             }
             matvec_add(&mut pre, &self.w_bct, &sum_bct);
@@ -2289,15 +2388,20 @@ impl CircuitMatrixEvaluator {
                 .entry(key)
                 .or_insert_with(|| self.summarize_kernel(sub, vocab));
         }
+        let embedded = |index| EmbeddedNode {
+            circuit,
+            index,
+            bias: self.node_bias(circuit.tags[index], vocab, cache),
+        };
         let n = circuit.num_nodes;
         let mut h_fwd = vec![[0.0f32; EMBED_DIM]; n];
         let mut h_bwd = vec![[0.0f32; EMBED_DIM]; n];
 
         for i in 0..n {
-            h_fwd[i] = self.eval_node_fwd(circuit, i, None, &h_fwd, vocab, cache);
+            h_fwd[i] = self.eval_node_fwd(&embedded(i), |j| &h_fwd[j]);
         }
         for i in (0..n).rev() {
-            h_bwd[i] = self.eval_node_bwd(circuit, i, None, &h_bwd, vocab, cache);
+            h_bwd[i] = self.eval_node_bwd(&embedded(i), |p| &h_bwd[p]);
         }
 
         let mut node_cost = Vec::with_capacity(n);
@@ -2317,23 +2421,25 @@ impl CircuitMatrixEvaluator {
         }
     }
 
-    /// Speculatively evaluate replacing node `edited_node`'s tag with `new_tag`
-    /// using sparse cone propagation — without mutating `state` or `circuit`.
+    /// Speculatively evaluate `swap` using sparse cone propagation — without
+    /// mutating the encoded circuit.
     ///
     /// Exact: matches a full re-evaluation of the modified circuit to floating-
     /// point precision (`< 1e-5`), while touching only the forward descendant
     /// cone and backward ancestor cone of the edit.
     #[must_use]
-    #[allow(clippy::too_many_arguments)]
     pub fn score_node_swap_delta(
         &self,
-        circuit: &CircuitMatrices,
-        state: &IncrementalCircuitState,
-        edited_node: usize,
-        new_tag: NodeTag,
-        vocab: &OpVocab,
-        cache: &KernelSummaryCache,
+        encoded: EncodedCircuit<'_>,
+        swap: NodeSwap,
     ) -> DeltaEvalReport {
+        let EncodedCircuit {
+            circuit,
+            state,
+            vocab,
+            kernels,
+        } = encoded;
+        let edited_node = swap.node;
         let n = circuit.num_nodes;
         debug_assert!(edited_node < n);
 
@@ -2373,141 +2479,39 @@ impl CircuitMatrixEvaluator {
             }
         }
 
-        // 3. Recompute only `fwd_cone` (dense slot table avoids HashMap hashing).
-        let mut fwd_slot = vec![usize::MAX; n];
-        let mut fwd_vals: Vec<[f32; EMBED_DIM]> = Vec::with_capacity(fwd_cone.len());
-        for &i in &fwd_cone {
-            let tag = if i == edited_node {
-                new_tag
+        let embedded = |index| {
+            let tag = if index == edited_node {
+                swap.tag
             } else {
-                circuit.tags[i]
+                circuit.tags[index]
             };
-            let mut pre = self.node_bias(tag, vocab, cache);
-            if !circuit.a_in[i].is_empty() {
-                let mut sum_a = [0.0f32; EMBED_DIM];
-                for &j in &circuit.a_in[i] {
-                    let s = fwd_slot[j];
-                    let hj = if s != usize::MAX {
-                        &fwd_vals[s]
-                    } else {
-                        &state.h_fwd[j]
-                    };
-                    for d in 0..EMBED_DIM {
-                        sum_a[d] += hj[d];
-                    }
-                }
-                matvec_add(&mut pre, &self.w_a, &sum_a);
+            EmbeddedNode {
+                circuit,
+                index,
+                bias: self.node_bias(tag, vocab, kernels),
             }
-            if !circuit.b_in[i].is_empty() || !circuit.c_in[i].is_empty() {
-                let mut bh = [0.0f32; EMBED_DIM];
-                for &j in &circuit.b_in[i] {
-                    let s = fwd_slot[j];
-                    let hj = if s != usize::MAX {
-                        &fwd_vals[s]
-                    } else {
-                        &state.h_fwd[j]
-                    };
-                    for d in 0..EMBED_DIM {
-                        bh[d] += hj[d];
-                    }
-                }
-                let mut ch = [0.0f32; EMBED_DIM];
-                for &j in &circuit.c_in[i] {
-                    let s = fwd_slot[j];
-                    let hj = if s != usize::MAX {
-                        &fwd_vals[s]
-                    } else {
-                        &state.h_fwd[j]
-                    };
-                    for d in 0..EMBED_DIM {
-                        ch[d] += hj[d];
-                    }
-                }
-                let mut bc_sum = [0.0f32; EMBED_DIM];
-                let mut bc_prod = [0.0f32; EMBED_DIM];
-                for d in 0..EMBED_DIM {
-                    bc_sum[d] = bh[d] + ch[d];
-                    bc_prod[d] = bh[d] * ch[d];
-                }
-                matvec_add(&mut pre, &self.w_bc, &bc_sum);
-                matvec_add(&mut pre, &self.w_prod, &bc_prod);
-            }
-            let mut new_h = [0.0f32; EMBED_DIM];
-            for d in 0..EMBED_DIM {
-                new_h[d] = pre[d].tanh();
-            }
-            fwd_slot[i] = fwd_vals.len();
-            fwd_vals.push(new_h);
+        };
+
+        // 3. Recompute only `fwd_cone`.
+        let mut h_fwd = ConeEmbeddings::over(&state.h_fwd);
+        for &i in &fwd_cone {
+            let h = self.eval_node_fwd(&embedded(i), |j| h_fwd.get(j));
+            h_fwd.set(i, h);
         }
 
         // 4. Recompute only `bwd_cone` (already in reverse topological order).
-        let mut bwd_slot = vec![usize::MAX; n];
-        let mut bwd_vals: Vec<[f32; EMBED_DIM]> = Vec::with_capacity(bwd_cone.len());
+        let mut h_bwd = ConeEmbeddings::over(&state.h_bwd);
         for &i in &bwd_cone {
-            let tag = if i == edited_node {
-                new_tag
-            } else {
-                circuit.tags[i]
-            };
-            let mut pre = self.node_bias(tag, vocab, cache);
-            if !circuit.a_out[i].is_empty() {
-                let mut sum_at = [0.0f32; EMBED_DIM];
-                for &p in &circuit.a_out[i] {
-                    let s = bwd_slot[p];
-                    let hp = if s != usize::MAX {
-                        &bwd_vals[s]
-                    } else {
-                        &state.h_bwd[p]
-                    };
-                    for d in 0..EMBED_DIM {
-                        sum_at[d] += hp[d];
-                    }
-                }
-                matvec_add(&mut pre, &self.w_at, &sum_at);
-            }
-            if !circuit.b_out[i].is_empty() || !circuit.c_out[i].is_empty() {
-                let mut sum_bct = [0.0f32; EMBED_DIM];
-                for &p in circuit.b_out[i].iter().chain(circuit.c_out[i].iter()) {
-                    let s = bwd_slot[p];
-                    let hp = if s != usize::MAX {
-                        &bwd_vals[s]
-                    } else {
-                        &state.h_bwd[p]
-                    };
-                    for d in 0..EMBED_DIM {
-                        sum_bct[d] += hp[d];
-                    }
-                }
-                matvec_add(&mut pre, &self.w_bct, &sum_bct);
-            }
-            let mut new_h = [0.0f32; EMBED_DIM];
-            for d in 0..EMBED_DIM {
-                new_h[d] = pre[d].tanh();
-            }
-            bwd_slot[i] = bwd_vals.len();
-            bwd_vals.push(new_h);
+            let h = self.eval_node_bwd(&embedded(i), |p| h_bwd.get(p));
+            h_bwd.set(i, h);
         }
 
         // 5. Incrementally update scalar `total_cost` over `fwd_cone ∪ bwd_cone`
         //    (note: `edited_node` is in both cones, so only update it once).
         let mut total_cost = state.total_cost;
-        for &i in &fwd_cone {
-            let hf = &fwd_vals[fwd_slot[i]];
-            let bs = bwd_slot[i];
-            let hb = if bs != usize::MAX {
-                &bwd_vals[bs]
-            } else {
-                &state.h_bwd[i]
-            };
-            total_cost += self.eval_node_cost(hf, hb) - state.node_cost[i];
-        }
-        for &i in &bwd_cone {
-            if fwd_slot[i] != usize::MAX {
-                continue;
-            }
-            let hf = &state.h_fwd[i];
-            let hb = &bwd_vals[bwd_slot[i]];
-            total_cost += self.eval_node_cost(hf, hb) - state.node_cost[i];
+        let backward_only = bwd_cone.iter().filter(|&&i| !h_fwd.contains(i));
+        for &i in fwd_cone.iter().chain(backward_only) {
+            total_cost += self.eval_node_cost(h_fwd.get(i), h_bwd.get(i)) - state.node_cost[i];
         }
         let new_pred = (total_cost + LOG_TIME_EPS).ln();
         DeltaEvalReport {
@@ -2668,15 +2672,17 @@ impl CircuitMatrixEvaluator {
     /// Exact reverse-mode backpropagation through the strictly-positive
     /// per-node readout, backward transpose sweep, forward nilpotent sweep,
     /// and any opaque callee kernels.
-    #[allow(clippy::too_many_arguments)]
     pub fn backward(
         &self,
-        circuit: &CircuitMatrices,
-        cache: &CircuitForwardCache,
+        pass: &ForwardPass<'_, CircuitMatrices, CircuitForwardCache>,
         d_pred: f32,
-        vocab: &OpVocab,
         grads: &mut CircuitGrads,
     ) {
+        let ForwardPass {
+            graph: circuit,
+            cache,
+            ..
+        } = *pass;
         let n = circuit.num_nodes;
         if n == 0 {
             return;
@@ -2694,21 +2700,30 @@ impl CircuitMatrixEvaluator {
                 d_h_bwd[i][d] = dz * self.w_lin_bwd[d];
             }
         }
-        self.backward_from_node_grads(circuit, cache, d_h_fwd, d_h_bwd, vocab, grads);
+        let node_grads = NodeGrads {
+            h_fwd: d_h_fwd,
+            h_bwd: d_h_bwd,
+        };
+        self.backward_from_node_grads(pass, node_grads, grads);
     }
 
-    /// Backpropagate per-node `d_h_fwd` / `d_h_bwd` through a circuit's
-    /// bidirectional sweeps and recursively into any opaque callee kernels.
-    #[allow(clippy::too_many_arguments)]
+    /// Backpropagate per-node gradients through a circuit's bidirectional
+    /// sweeps and recursively into any opaque callee kernels.
     fn backward_from_node_grads(
         &self,
-        circuit: &CircuitMatrices,
-        cache: &CircuitForwardCache,
-        mut d_h_fwd: Vec<[f32; EMBED_DIM]>,
-        mut d_h_bwd: Vec<[f32; EMBED_DIM]>,
-        vocab: &OpVocab,
+        pass: &ForwardPass<'_, CircuitMatrices, CircuitForwardCache>,
+        node_grads: NodeGrads,
         grads: &mut CircuitGrads,
     ) {
+        let ForwardPass {
+            graph: circuit,
+            vocab,
+            cache,
+        } = *pass;
+        let NodeGrads {
+            h_fwd: mut d_h_fwd,
+            h_bwd: mut d_h_bwd,
+        } = node_grads;
         let n = circuit.num_nodes;
         if n == 0 {
             return;
@@ -2924,14 +2939,16 @@ impl CircuitMatrixEvaluator {
                             sub_db[i][d] += db;
                         }
                     }
-                    self.backward_from_node_grads(
-                        sub_circuit,
-                        sub_cache,
-                        sub_df,
-                        sub_db,
+                    let sub_pass = ForwardPass {
+                        graph: sub_circuit,
                         vocab,
-                        grads,
-                    );
+                        cache: sub_cache,
+                    };
+                    let sub_grads = NodeGrads {
+                        h_fwd: sub_df,
+                        h_bwd: sub_db,
+                    };
+                    self.backward_from_node_grads(&sub_pass, sub_grads, grads);
                 }
             }
         }
@@ -2939,16 +2956,21 @@ impl CircuitMatrixEvaluator {
 
     /// Train on paired `(left, right, ln(t_right / t_left))` circuits using
     /// mini-batch Adam with weight decay.
-    #[allow(clippy::too_many_arguments)]
     pub fn fit_pairs(
         &mut self,
         pairs: &[(&CircuitMatrices, &CircuitMatrices, f32)],
         vocab: &OpVocab,
-        epochs: usize,
-        lr: f32,
-        weight_decay: f32,
-        seed: u64,
+        schedule: MiniBatchAdam,
     ) {
+        let MiniBatchAdam {
+            adam:
+                Adam {
+                    epochs,
+                    lr,
+                    weight_decay,
+                },
+            seed,
+        } = schedule;
         if pairs.is_empty() {
             return;
         }
@@ -2971,8 +2993,14 @@ impl CircuitMatrixEvaluator {
                     let c_r = self.forward(right, vocab);
                     let pred_diff = c_r.pred - c_l.pred;
                     let (_, g) = huber_loss_and_grad(pred_diff, target, 0.25);
-                    self.backward(right, &c_r, g, vocab, &mut grads);
-                    self.backward(left, &c_l, -g, vocab, &mut grads);
+                    for (graph, cache, d_pred) in [(right, &c_r, g), (left, &c_l, -g)] {
+                        let pass = ForwardPass {
+                            graph,
+                            vocab,
+                            cache,
+                        };
+                        self.backward(&pass, d_pred, &mut grads);
+                    }
                 }
                 grads.scale(1.0 / chunk.len() as f32);
 
@@ -3073,12 +3101,7 @@ pub const fn anf_from_truth_table_4(mut tt: u16) -> u16 {
 /// feature vector for the Experiment 2 semantic negative-control models.
 #[must_use]
 pub fn unpack_u16_features(bits: u16) -> [f32; 16] {
-    let mut out = [0.0f32; 16];
-    #[allow(clippy::needless_range_loop)]
-    for i in 0..16 {
-        out[i] = if (bits >> i) & 1 == 1 { 1.0 } else { 0.0 };
-    }
-    out
+    std::array::from_fn(|i| if (bits >> i) & 1 == 1 { 1.0 } else { 0.0 })
 }
 
 /// Linear predictor over 16-bit semantic features (used as the Experiment 2
@@ -3587,15 +3610,19 @@ mod tests {
         let mut enc = RecursiveDagEncoder::new(&vocab, 42);
         let cache = enc.forward(&dag, &vocab);
         let mut grads = EncoderGrads::zeros(vocab.len());
-        enc.backward(&dag, &cache, 1.0, &vocab, &mut grads);
+        let pass = ForwardPass {
+            graph: &dag,
+            vocab: &vocab,
+            cache: &cache,
+        };
+        enc.backward(&pass, 1.0, &mut grads);
 
         let analytical: Vec<f32> = grads.as_flat().collect();
         let eps = 1e-3f32;
         let mut max_err = 0.0f32;
         let mut checked_nonzero = 0usize;
 
-        #[allow(clippy::needless_range_loop)]
-        for idx in 0..analytical.len() {
+        for (idx, &ana) in analytical.iter().enumerate() {
             let orig = enc.as_flat().nth(idx).unwrap();
             *enc.as_flat_mut().nth(idx).unwrap() = orig + eps;
             let f_plus = enc.predict(&dag, &vocab);
@@ -3604,7 +3631,6 @@ mod tests {
             *enc.as_flat_mut().nth(idx).unwrap() = orig;
 
             let num = (f_plus - f_minus) / (2.0 * eps);
-            let ana = analytical[idx];
             let err = (num - ana).abs();
             if ana.abs() > 1e-4 {
                 checked_nonzero += 1;
@@ -3691,14 +3717,18 @@ mod tests {
         let mut eval = CircuitMatrixEvaluator::new(&vocab, 123);
         let cache = eval.forward(&circuit, &vocab);
         let mut grads = CircuitGrads::zeros(vocab.len());
-        eval.backward(&circuit, &cache, 1.0, &vocab, &mut grads);
+        let pass = ForwardPass {
+            graph: &circuit,
+            vocab: &vocab,
+            cache: &cache,
+        };
+        eval.backward(&pass, 1.0, &mut grads);
 
         let analytical: Vec<f32> = grads.as_flat().collect();
         let eps = 1e-3f32;
         let mut checked_nonzero = 0usize;
 
-        #[allow(clippy::needless_range_loop)]
-        for idx in 0..analytical.len() {
+        for (idx, &ana) in analytical.iter().enumerate() {
             let orig = eval.as_flat().nth(idx).unwrap();
             *eval.as_flat_mut().nth(idx).unwrap() = orig + eps;
             let f_plus = eval.predict(&circuit, &vocab);
@@ -3707,7 +3737,6 @@ mod tests {
             *eval.as_flat_mut().nth(idx).unwrap() = orig;
 
             let num = (f_plus - f_minus) / (2.0 * eps);
-            let ana = analytical[idx];
             let err = (num - ana).abs();
             if ana.abs() > 1e-4 {
                 checked_nonzero += 1;
@@ -3809,14 +3838,18 @@ mod tests {
         let mut eval = CircuitMatrixEvaluator::new(&vocab, 321);
         let cache = eval.forward(&circuit, &vocab);
         let mut grads = CircuitGrads::zeros(vocab.len());
-        eval.backward(&circuit, &cache, 1.0, &vocab, &mut grads);
+        let pass = ForwardPass {
+            graph: &circuit,
+            vocab: &vocab,
+            cache: &cache,
+        };
+        eval.backward(&pass, 1.0, &mut grads);
 
         let analytical: Vec<f32> = grads.as_flat().collect();
         let eps = 1e-3f32;
         let mut checked_nonzero = 0usize;
 
-        #[allow(clippy::needless_range_loop)]
-        for idx in 0..analytical.len() {
+        for (idx, &ana) in analytical.iter().enumerate() {
             let orig = eval.as_flat().nth(idx).unwrap();
             *eval.as_flat_mut().nth(idx).unwrap() = orig + eps;
             let f_plus = eval.predict(&circuit, &vocab);
@@ -3825,7 +3858,6 @@ mod tests {
             *eval.as_flat_mut().nth(idx).unwrap() = orig;
 
             let num = (f_plus - f_minus) / (2.0 * eps);
-            let ana = analytical[idx];
             let err = (num - ana).abs();
             if ana.abs() > 1e-4 {
                 checked_nonzero += 1;
@@ -4151,12 +4183,16 @@ mod tests {
             .expect("expected horner call node");
 
         let report = eval.score_node_swap_delta(
-            &circuit,
-            &state,
-            edit_idx,
-            NodeTag::Kernel(k_estrin.key()),
-            &vocab,
-            &cache,
+            EncodedCircuit {
+                circuit: &circuit,
+                state: &state,
+                vocab: &vocab,
+                kernels: &cache,
+            },
+            NodeSwap {
+                node: edit_idx,
+                tag: NodeTag::Kernel(k_estrin.key()),
+            },
         );
 
         let mut modified = circuit.clone();

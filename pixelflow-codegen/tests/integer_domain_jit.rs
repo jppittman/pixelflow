@@ -17,7 +17,7 @@
 //! the optimizing entry (`jit_cache::compile`) that every production kernel
 //! takes. The optimizer may not change one bit of these answers.
 //!
-//! The answers are the x86 row of CLAUDE.md "Floating point at the edges":
+//! The answers are the x86 row of AGENTS.md "Floating point at the edges":
 //! `cvttps2dq` truncates toward zero, `vpslld`/`vpsrld` zero-fill and `Shr` is
 //! logical. Every input here is in range, where the aarch64 row agrees too; its
 //! column is not written here because it cannot run on this host. Counts outside

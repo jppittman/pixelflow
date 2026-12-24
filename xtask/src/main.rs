@@ -55,8 +55,12 @@ fn main() {
             bake_eigen();
         }
         "isa-matrix" => {
-            let with_clippy = args[2..].iter().any(|a| a == "--clippy");
             let flags = &args[2..];
+            let lint = if flags.iter().any(|a| a == "--clippy") {
+                Lint::Clippy
+            } else {
+                Lint::Skip
+            };
             let mode = match (
                 flags.iter().any(|a| a == "--build-only"),
                 flags.iter().any(|a| a == "--smoke"),
@@ -72,7 +76,7 @@ fn main() {
                 (false, true) => IsaExecutionMode::Smoke,
                 (false, false) => IsaExecutionMode::BuildAndTest,
             };
-            isa_matrix(with_clippy, mode);
+            isa_matrix(lint, mode);
         }
         "launch-stability-check" => {
             let runs =
@@ -644,11 +648,14 @@ fn host_has_feature(feature: &str) -> bool {
     }
 }
 
+/// Whether [`isa_matrix`] lints what it builds.
+enum Lint {
+    Clippy,
+    Skip,
+}
+
 /// Whether [`isa_matrix`] executes the tests it builds, or only builds and
-/// lints. These are mutually exclusive execution modes, not an independent
-/// toggle -- hence an enum rather than a `build_only: bool` alongside
-/// `with_clippy: bool` (see the repository's "avoid boolean parameters"
-/// convention in AGENTS.md). Not `x86_64`-gated like the rest of the matrix
+/// lints. Not `x86_64`-gated like the rest of the matrix
 /// machinery below: `main` constructs one from CLI args unconditionally,
 /// before `isa_matrix` ever branches on host architecture.
 enum IsaExecutionMode {
@@ -718,13 +725,13 @@ enum LevelResult {
 /// hosts (aarch64/NEON) have a single ISA level already, so there is nothing
 /// to matrix — this prints a note and exits 0 rather than silently doing
 /// nothing.
-fn isa_matrix(with_clippy: bool, mode: IsaExecutionMode) {
+fn isa_matrix(lint: Lint, mode: IsaExecutionMode) {
     let workspace_root = find_workspace_root();
 
     #[cfg(not(target_arch = "x86_64"))]
     {
         let _ = workspace_root;
-        let _ = with_clippy;
+        let _ = lint;
         let _ = mode;
         println!(
             "isa-matrix: host is not x86-64 (no AVX2/AVX-512 split to test here — \
@@ -751,7 +758,7 @@ fn isa_matrix(with_clippy: bool, mode: IsaExecutionMode) {
         }
         println!("isa-matrix: test build ok");
 
-        if with_clippy {
+        if matches!(lint, Lint::Clippy) {
             let clippy_ok = run_cargo(
                 &workspace_root,
                 &[],

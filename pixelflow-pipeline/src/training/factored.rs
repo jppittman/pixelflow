@@ -274,7 +274,7 @@ impl<'a> ArenaKernelParser<'a> {
                         self.pos += 1;
                         ops.push(ParseOp::PrefixNeg);
                     }
-                    'X' | 'Y' | 'Z' | 'W' => {
+                    'W'..='Z' => {
                         let var = self.parse_variable_id()?;
                         values.push(self.interner.push_var(var));
                         expecting_operand = false;

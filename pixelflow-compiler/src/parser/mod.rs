@@ -214,7 +214,7 @@
 //! `items.rs` and re-exported here; every other item under `parser/` is the
 //! implementation and is `pub(super)` or private.
 //!
-//! ```ignore
+//! ```text
 //! /// Implemented by `parser::parse`.
 //! trait Parse {
 //!     /// The `KernelDef` the tokens spell: `|params| expr` is `Closure`; a list of

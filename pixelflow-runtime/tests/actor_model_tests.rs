@@ -78,21 +78,6 @@ impl CountingActor {
     fn data_count(&self) -> usize {
         self.data_count.load(Ordering::SeqCst)
     }
-
-    #[allow(dead_code)]
-    fn control_count(&self) -> usize {
-        self.control_count.load(Ordering::SeqCst)
-    }
-
-    #[allow(dead_code)]
-    fn management_count(&self) -> usize {
-        self.management_count.load(Ordering::SeqCst)
-    }
-
-    #[allow(dead_code)]
-    fn total(&self) -> usize {
-        self.data_count() + self.control_count() + self.management_count()
-    }
 }
 
 impl Actor<i32, i32, i32> for CountingActor {
@@ -1055,7 +1040,7 @@ fn large_message_type_works() {
     // Test with a large message type
     #[derive(Clone)]
     struct LargeMessage {
-        #[allow(dead_code)]
+        #[expect(dead_code, reason = "only the size is under test")]
         data: [u8; 4096],
     }
 

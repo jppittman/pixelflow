@@ -75,13 +75,26 @@ pub struct RuleGrowth {
     growth_hist: BTreeMap<usize, u64>,
 }
 
+/// What one committed application did to the graph.
+#[derive(Clone, Copy)]
+pub(super) struct Growth {
+    pub(super) nodes_added: usize,
+    pub(super) unions: usize,
+}
+
+impl Growth {
+    fn is_no_op(self) -> bool {
+        self.nodes_added == 0 && self.unions == 0
+    }
+}
+
 impl RuleGrowth {
-    fn record(&mut self, nodes_added: usize, changed: bool) {
+    fn record(&mut self, growth: Growth) {
         self.applications += 1;
-        if !changed {
+        if growth.is_no_op() {
             self.no_op += 1;
         }
-        *self.growth_hist.entry(nodes_added).or_insert(0) += 1;
+        *self.growth_hist.entry(growth.nodes_added).or_insert(0) += 1;
     }
 
     /// Applications recorded for this rule.
@@ -198,11 +211,8 @@ pub struct GrowthTelemetry {
 
 impl GrowthTelemetry {
     /// Record one committed application.
-    pub(super) fn record(&mut self, rule: RuleId, nodes_added: usize, changed: bool) {
-        self.by_rule
-            .entry(rule)
-            .or_default()
-            .record(nodes_added, changed);
+    pub(super) fn record(&mut self, rule: RuleId, growth: Growth) {
+        self.by_rule.entry(rule).or_default().record(growth);
     }
 
     /// Per-rule growth, in [`RuleId`] order (stable across runs, though not

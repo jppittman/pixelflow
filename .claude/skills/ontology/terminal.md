@@ -31,7 +31,7 @@ They are grouped here because the terminal is their consumer.
   "conditional, not general". Terminal-shaped kernels leave core (D13).
 - **Lives:** `pixelflow_core::{CellGridProgram, CellGridMetrics,
   CellGridShape}` (`pixelflow-core/src/lattice/cell_grid.rs`), which today
-  puts terminal logic in pixelflow-core against CLAUDE.md's first
+  puts terminal logic in pixelflow-core against AGENTS.md's first
   constraint; `pixelflow-graphics/src/render/cell_grid.rs`;
   the-language-is-kernel §1.7, D13; lattice-is-the-index §2, L4.
 
@@ -80,7 +80,7 @@ They are grouped here because the terminal is their consumer.
   - Its own program: its piece count's program draws it, shared with every
     glyph of that count.
   - Scale-invariant.
-  - "One fold over a table": that is today's production code and CLAUDE.md's
+  - "One fold over a table": that is today's production code and AGENTS.md's
     wording, superseded by JP's ruling.
   - Superseded: "a winding number about a reference point" (09-08: "there
     is no reference point"); "a circle that cannot read its own sign"
@@ -140,7 +140,7 @@ They are grouped here because the terminal is their consumer.
   and `dy` remain only for kernels that do ramp on a distance.
 - **Lives:** `pixelflow-graphics/src/fonts/loop_blinn.rs`
   (`RisingArc::pixel_area`, `Glyph::kernel`, `COVERAGE_SNAP`),
-  `fonts/monotone.rs`; CLAUDE.md "Execution Notes";
+  `fonts/monotone.rs`; AGENTS.md "Execution Notes";
   `2026-09-23-a-glyph-is-a-formula.md` (2026-09-29 note). Today
   `.claude/agents/numerics.md` and `pixelflow-graphics.md` describe gradient
   antialiasing and Jet2, both stale.

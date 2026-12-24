@@ -3,17 +3,6 @@
 //! This module provides depth-limited saturation for training data generation.
 //! The key insight from Stockfish-style training: we want NNUE to predict
 //! "what's achievable within budget", not the theoretical optimum.
-//!
-//! # Usage
-//!
-//! ```ignore
-//! let mut eg = EGraph::new();
-//! let root = insert_tree(&mut eg, &expr_tree);
-//! let result = saturate_with_budget(&mut eg, 100);
-//!
-//! // result contains stats about what happened during saturation
-//! println!("Unions: {}, Saturated: {}", result.total_unions, result.saturated);
-//! ```
 
 use rustc_hash::FxHashMap as HashMap;
 
@@ -108,11 +97,15 @@ impl SaturationResult {
 ///
 /// # Example
 ///
-/// ```ignore
-/// let mut eg = EGraph::new();
-/// let root = eg.add(ENode::Var(0));
+/// ```
+/// use pixelflow_search::egraph::{ENode, Optimizer, SaturationStop, saturate_with_budget};
+/// use pixelflow_ir::OpKind;
+///
+/// let mut eg = Optimizer::production().egraph(); // carries the rule set
+/// let x = eg.add(ENode::Var(0));
+/// let sum = eg.add(ENode::apply(OpKind::Add, &[x, x]));
 /// let result = saturate_with_budget(&mut eg, 100);
-/// assert!(result.saturated || result.iterations <= 100);
+/// assert_eq!(result.saturated, result.stop == SaturationStop::Quiesced);
 /// ```
 pub fn saturate_with_budget(egraph: &mut Saturation, max_iterations: usize) -> SaturationResult {
     saturate_with_full_budget(
@@ -320,11 +313,15 @@ impl SaturationConfig {
     /// needs to vary one of the other two should say so at the call site,
     /// with a reason:
     ///
-    /// ```ignore
-    /// SaturationConfig {
-    ///     safety_ceiling: SAFETY_CEILING, // offline: measuring caps, not the machine
+    /// ```
+    /// use pixelflow_search::egraph::SaturationConfig;
+    /// use std::time::Duration;
+    ///
+    /// let config = SaturationConfig {
+    ///     safety_ceiling: Duration::from_secs(60), // offline: measuring caps, not the machine
     ///     ..SaturationConfig::compatibility(100)
-    /// }
+    /// };
+    /// assert_eq!(config.max_iterations, 100);
     /// ```
     #[must_use]
     pub fn compatibility(max_iterations: usize) -> Self {

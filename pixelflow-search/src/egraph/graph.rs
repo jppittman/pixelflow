@@ -3294,7 +3294,7 @@ mod tests {
     /// provenance_overhead`. See module docs on `provenance` for the
     /// numbers observed when this was last run.
     #[test]
-    #[ignore]
+    #[ignore = "overhead measurement, run with --release --ignored provenance_overhead"]
     fn provenance_overhead_timing() {
         let mut eg = egraph_with_rules();
         let x = eg.add(ENode::Var(0));

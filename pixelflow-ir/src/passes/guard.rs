@@ -14,7 +14,7 @@
 //! (a literal bound is one by construction and adds no conjunct). Outside the
 //! domain the fold is NaN, and a count that runs backwards is the monoid's
 //! identity. The tests use only ordered `Le` and `Lt`, exact `Eq` and `Floor`,
-//! none of which is in CLAUDE.md's table of what differs by target, so NaN, ±∞
+//! none of which is in AGENTS.md's table of what differs by target, so NaN, ±∞
 //! and everything past 2²⁴ fail on every tier the same way.
 //!
 //! **Why an `If`.** `If(m, a, b)` runs the true arm's own block only if any

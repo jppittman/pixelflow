@@ -10,14 +10,21 @@ use std::{hint::black_box, num::NonZeroU32, time::Instant};
 
 const SIZE: [u32; 2] = [960, 540];
 
-fn field(f: &K, n: usize, shared: bool) -> K {
+/// The X coordinate the calls are made at.
+#[derive(Clone, Copy, PartialEq)]
+enum CallX {
+    Shared,
+    Distinct,
+}
+
+fn field(f: &K, n: usize, call_x: CallX) -> K {
     let k = f.by_ref();
     let x = K::x().sub(&K::constant(480.)).mul(&K::constant(0.003));
     let y = K::y().sub(&K::constant(270.));
     (0..n)
         .map(|j| {
             let i = j as f32;
-            let u = if shared || j == 0 {
+            let u = if call_x == CallX::Shared || j == 0 {
                 x.clone()
             } else {
                 x.add(&K::constant(i * 0.03))
@@ -53,18 +60,19 @@ fn sharing() {
         "FEATURES\tshared\tsites\tvariant\ttotal\t{}\tcost\tbytes",
         COLUMNS.join("\t")
     );
-    for (shared, n) in [
-        (true, 1),
-        (true, 2),
-        (true, 4),
-        (true, 8),
-        (true, 16),
-        (false, 2),
-        (false, 4),
-        (false, 8),
+    for (call_x, n) in [
+        (CallX::Shared, 1),
+        (CallX::Shared, 2),
+        (CallX::Shared, 4),
+        (CallX::Shared, 8),
+        (CallX::Shared, 16),
+        (CallX::Distinct, 2),
+        (CallX::Distinct, 4),
+        (CallX::Distinct, 8),
     ] {
-        let direct = field(&source, n, shared);
-        let split = field(&proof.reconstructed, n, shared);
+        let shared = call_x == CallX::Shared;
+        let direct = field(&source, n, call_x);
+        let split = field(&proof.reconstructed, n, call_x);
         let build = |variant: &str, k: &K| {
             let start = Instant::now();
             let plan = Plan::for_frames(k, NonZeroU32::MIN, model);

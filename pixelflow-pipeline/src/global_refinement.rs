@@ -8,15 +8,13 @@
 //!   alternatives of active classes, pick at most one improving proposal per
 //!   class, reconcile simultaneous cycles, verify the compound change once
 //!   against the unchanged incumbent, and optionally retry halving prefixes.
-//! - **Frozen sequential control** ([`run_sequential_on_frozen`] /
-//!   [`run_sequential_refinement`]): repeat up to `N` times:
+//! - **Frozen sequential control** ([`run_sequential_refinement`]): repeat up to `N` times:
 //!   `best_single_pass(position, k)`. Recompute the global ranking after each
 //!   accepted move, inspect the first `verify_k` globally ranked candidates
 //!   (before cycle filtering and including positive predicted deltas), verify
 //!   each legal singleton against the same incumbent, and adopt at most one
 //!   best verified improvement.
-//! - **Interleaved expansion + global** ([`run_interleaved_refinement`] /
-//!   [`run_interleaved_global_optimizer`]): repeat up to `R` times:
+//! - **Interleaved expansion + global** ([`run_interleaved_refinement`]): repeat up to `R` times:
 //!   `expand_with_budget(position)` -> `reconcile_if_changed(position)` ->
 //!   `global_pass(position)`. Graph expansion does not itself adopt changes;
 //!   graph commits, mandatory witness repairs, and voluntary adoptions are
@@ -720,56 +718,57 @@ impl CompactGraphView {
         sigma: &[usize],
     ) -> Vec<[f32; EMBED_DIM]> {
         let c_len = self.num_classes();
-        let mut h = state.h_fwd.clone();
         let mut ready = vec![false; c_len];
         for &id in &state.active {
             ready[id.0] = true;
         }
-        #[allow(clippy::too_many_arguments)]
-        fn fill(
-            view: &CompactGraphView,
-            ce: &CircuitMatrixCircuitEval<'_>,
-            sigma: &[usize],
-            cid: usize,
-            ready: &mut [bool],
-            in_stack: &mut [bool],
-            h: &mut [[f32; EMBED_DIM]],
-            kbuf: &mut Vec<[f32; EMBED_DIM]>,
-        ) {
-            if ready[cid] {
-                return;
-            }
-            assert!(!in_stack[cid], "cycle in dormant selection at class {cid}");
-            in_stack[cid] = true;
-            let (tag, ref kids) = view.class_nodes[cid][sigma[cid]];
-            for &ch in kids {
-                fill(view, ce, sigma, ch, ready, in_stack, h, kbuf);
-            }
-            kbuf.clear();
-            for &ch in kids {
-                kbuf.push(h[ch]);
-            }
-            h[cid] = ce.eval_node_fwd_embedding(tag, kbuf);
-            in_stack[cid] = false;
-            ready[cid] = true;
-        }
-        let mut in_stack = vec![false; c_len];
-        let mut kbuf = Vec::with_capacity(4);
+        let mut fill = EmbeddingFill {
+            view: self,
+            ce,
+            sigma,
+            in_stack: vec![false; c_len],
+            ready,
+            h: state.h_fwd.clone(),
+            kbuf: Vec::with_capacity(4),
+        };
         for cid in 0..c_len {
-            if !ready[cid] {
-                fill(
-                    self,
-                    ce,
-                    sigma,
-                    cid,
-                    &mut ready,
-                    &mut in_stack,
-                    &mut h,
-                    &mut kbuf,
-                );
-            }
+            fill.visit(cid);
         }
-        h
+        fill.h
+    }
+}
+
+/// Post-order evaluation of the classes the incumbent leaves inactive.
+struct EmbeddingFill<'a> {
+    view: &'a CompactGraphView,
+    ce: &'a CircuitMatrixCircuitEval<'a>,
+    sigma: &'a [usize],
+    ready: Vec<bool>,
+    in_stack: Vec<bool>,
+    h: Vec<[f32; EMBED_DIM]>,
+    kbuf: Vec<[f32; EMBED_DIM]>,
+}
+
+impl EmbeddingFill<'_> {
+    fn visit(&mut self, cid: usize) {
+        if self.ready[cid] {
+            return;
+        }
+        assert!(
+            !self.in_stack[cid],
+            "cycle in dormant selection at class {cid}"
+        );
+        self.in_stack[cid] = true;
+        let view = self.view;
+        let (tag, ref kids) = view.class_nodes[cid][self.sigma[cid]];
+        for &ch in kids {
+            self.visit(ch);
+        }
+        self.kbuf.clear();
+        self.kbuf.extend(kids.iter().map(|&ch| self.h[ch]));
+        self.h[cid] = self.ce.eval_node_fwd_embedding(tag, &self.kbuf);
+        self.in_stack[cid] = false;
+        self.ready[cid] = true;
     }
 }
 
@@ -1069,6 +1068,45 @@ impl GraphViewRef<'_> {
             Self::Owned(v) => v,
         }
     }
+}
+
+/// The means of one pass: what verifies a trial, what screens a batch, and
+/// which pass it is (which salts a shuffled screen).
+pub(crate) struct Pass<'a, 's> {
+    pub ce: &'a CircuitMatrixCircuitEval<'a>,
+    pub backend: &'a mut ScreeningBackend<'s>,
+    pub index: usize,
+}
+
+/// What one pass did to the incumbent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PassOutcome {
+    Adopted,
+    Stopped(StopReason),
+}
+
+/// The passes so far, and the selections they may not return to.
+pub(crate) struct PassHistory {
+    visited: HashSet<Vec<usize>>,
+    pub passes: Vec<PassRecord>,
+}
+
+impl PassHistory {
+    pub(crate) fn from(sigma: &[usize]) -> Self {
+        Self {
+            visited: HashSet::from([sigma.to_vec()]),
+            passes: Vec::new(),
+        }
+    }
+}
+
+/// A graph being grown, with the rewrites already spent on it.
+struct Expansion {
+    graph: Saturation,
+    /// Rewrites attempted, successful or not.
+    applied: HashSet<(RuleIdx, ENodeId)>,
+    /// Rewrites that changed the graph.
+    commits: usize,
 }
 
 /// Snapshot-cached scoring context (Responsibility 1: Prepare context).
@@ -1388,17 +1426,15 @@ impl<'a> IncumbentPosition<'a> {
 
     /// Propose and screen all unapplied prospective rewrites on active classes,
     /// returning pure structural vectors and frontier statistics.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn propose_candidates_with_frontier(
         &mut self,
         eg: &Saturation,
-        ce: &CircuitMatrixCircuitEval<'_>,
         applied_targets: &HashSet<(RuleIdx, ENodeId)>,
-        backend: &mut ScreeningBackend<'_>,
-        pass_salt: u64,
+        pass: Pass<'_, '_>,
     ) -> (Vec<ProspectiveCandidate>, FrontierSnapshot) {
-        let meta = self.propose_predicted_rewrites(eg, ce, applied_targets);
-        let scores = self.screen_current_batch(ScreeningPolicy::Gradient, backend, pass_salt);
+        let meta = self.propose_predicted_rewrites(eg, pass.ce, applied_targets);
+        let scores =
+            self.screen_current_batch(ScreeningPolicy::Gradient, pass.backend, pass.index as u64);
         let view = self.view.as_ref();
         let total_nodes: usize = view.class_nodes.iter().map(Vec::len).sum();
         let frontier = FrontierSnapshot {
@@ -1869,25 +1905,20 @@ impl<'a> IncumbentPosition<'a> {
     }
 
     // ── Interleaved expansion step (uses Responsibilities 1, 2b, 3) ──────────
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn expand_with_budget(
+    fn expand_with_budget(
         &mut self,
-        eg: &mut Saturation,
-        ce: &CircuitMatrixCircuitEval<'_>,
+        expansion: &mut Expansion,
         cfg: &InterleavedConfig,
-        backend: &mut ScreeningBackend<'_>,
-        applied_targets: &mut HashSet<(RuleIdx, ENodeId)>,
-        round_idx: usize,
-        total_commits: &mut usize,
+        pass: Pass<'_, '_>,
     ) -> bool {
-        if *total_commits >= cfg.max_commits {
+        if expansion.commits >= cfg.max_commits {
             return false;
         }
-        let meta = self.propose_predicted_rewrites(eg, ce, applied_targets);
+        let meta = self.propose_predicted_rewrites(&expansion.graph, pass.ce, &expansion.applied);
         if meta.is_empty() {
             return false;
         }
-        let raw_scores = self.screen_current_batch(cfg.screening, backend, round_idx as u64);
+        let raw_scores = self.screen_current_batch(cfg.screening, pass.backend, pass.index as u64);
         let ctx = self.cached_context.as_ref().expect("context prepared");
 
         let mut scored_gain: Vec<(f32, RewriteTarget)> = Vec::with_capacity(meta.len());
@@ -1927,13 +1958,16 @@ impl<'a> IncumbentPosition<'a> {
 
         let mut expanded_any = false;
         for target in round_targets {
-            if *total_commits >= cfg.max_commits {
+            if expansion.commits >= cfg.max_commits {
                 break;
             }
             let dedup = (target.rule_idx, target.tag);
-            if applied_targets.insert(dedup) {
-                if eg.apply_single_rule(target.rule_idx, target.class_id, target.tag) {
-                    *total_commits += 1;
+            if expansion.applied.insert(dedup) {
+                if expansion
+                    .graph
+                    .apply_single_rule(target.rule_idx, target.class_id, target.tag)
+                {
+                    expansion.commits += 1;
                     self.counters.rewrites_committed += 1;
                     expanded_any = true;
                 } else {
@@ -1979,31 +2013,29 @@ impl<'a> IncumbentPosition<'a> {
     }
 
     // ── Shared Schedule Pass A: One synchronized global bulk pass ────────────
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn global_pass(
         &mut self,
-        ce: &CircuitMatrixCircuitEval<'_>,
+        pass: Pass<'_, '_>,
         cfg: &GlobalRefinementConfig,
-        backend: &mut ScreeningBackend<'_>,
-        visited_sigmas: &mut HashSet<Vec<usize>>,
-        pass_idx: usize,
-        passes: &mut Vec<PassRecord>,
-        stop_reason: &mut StopReason,
-    ) -> bool {
+        history: &mut PassHistory,
+    ) -> PassOutcome {
+        let Pass {
+            ce,
+            backend,
+            index: pass_idx,
+        } = pass;
         let t_pass = Instant::now();
         let cost_before = self.current_cost();
 
         self.propose_existing_alternatives(ce);
         if self.scratch.batch.is_empty() {
-            *stop_reason = StopReason::NoChange;
-            return false;
+            return PassOutcome::Stopped(StopReason::NoChange);
         }
         let scores = self.screen_current_batch(cfg.screening, backend, pass_idx as u64);
         let ordered_proposals = self.choose_global_proposals(&scores);
         let total_proposals = ordered_proposals.len();
         if total_proposals == 0 {
-            *stop_reason = StopReason::NoChange;
-            return false;
+            return PassOutcome::Stopped(StopReason::NoChange);
         }
 
         let full_trial = Trial {
@@ -2015,8 +2047,7 @@ impl<'a> IncumbentPosition<'a> {
             cfg.refresh_mode,
             ce,
         ) else {
-            *stop_reason = StopReason::NoChange;
-            return false;
+            return PassOutcome::Stopped(StopReason::NoChange);
         };
 
         let mut accepted = chosen.cost_after < cost_before - cfg.accept_tol;
@@ -2047,7 +2078,7 @@ impl<'a> IncumbentPosition<'a> {
             for &(cid, alt_idx) in &chosen.changes {
                 cand_sigma[cid] = alt_idx;
             }
-            !visited_sigmas.insert(cand_sigma)
+            !history.visited.insert(cand_sigma)
         } else {
             false
         };
@@ -2056,7 +2087,7 @@ impl<'a> IncumbentPosition<'a> {
         }
 
         let pass_us = t_pass.elapsed().as_nanos() as f64 / 1000.0;
-        passes.push(PassRecord {
+        history.passes.push(PassRecord {
             pass_idx: pass_idx + 1,
             cost_before,
             cost_after: if accepted {
@@ -2079,35 +2110,32 @@ impl<'a> IncumbentPosition<'a> {
 
         if accepted {
             self.commit_trial(chosen, ce);
-            true
+            PassOutcome::Adopted
+        } else if repeated {
+            PassOutcome::Stopped(StopReason::RepeatedSelection)
         } else {
-            *stop_reason = if repeated {
-                StopReason::RepeatedSelection
-            } else {
-                StopReason::RejectedBatch
-            };
-            false
+            PassOutcome::Stopped(StopReason::RejectedBatch)
         }
     }
 
     // ── Shared Schedule Pass B: One global top-k best-single-move pass ───────
-    #[allow(clippy::too_many_arguments)]
     fn best_single_pass(
         &mut self,
-        ce: &CircuitMatrixCircuitEval<'_>,
+        pass: Pass<'_, '_>,
         cfg: &SequentialConfig,
-        backend: &mut ScreeningBackend<'_>,
-        step_idx: usize,
         passes: &mut Vec<PassRecord>,
-        stop_reason: &mut StopReason,
-    ) -> bool {
+    ) -> PassOutcome {
+        let Pass {
+            ce,
+            backend,
+            index: step_idx,
+        } = pass;
         let t_pass = Instant::now();
         let cost_before = self.current_cost();
 
         self.propose_existing_alternatives(ce);
         if self.scratch.batch.is_empty() {
-            *stop_reason = StopReason::NoChange;
-            return false;
+            return PassOutcome::Stopped(StopReason::NoChange);
         }
         let scores = self.screen_current_batch(cfg.screening, backend, step_idx as u64);
         let trials = self.choose_sequential_trials(&scores, cfg.verify_k);
@@ -2146,10 +2174,9 @@ impl<'a> IncumbentPosition<'a> {
                 pass_us,
             });
             self.commit_trial(winner, ce);
-            true
+            PassOutcome::Adopted
         } else {
-            *stop_reason = StopReason::NoChange;
-            false
+            PassOutcome::Stopped(StopReason::NoChange)
         }
     }
 
@@ -2263,27 +2290,23 @@ pub fn run_global_refinement(
     let t_total = Instant::now();
     let mut pos = IncumbentPosition::new_frozen(view, initial_sigma, ce);
     let mut backend = ScreeningBackend::from(screener);
-    let mut visited_sigmas = HashSet::new();
-    visited_sigmas.insert(pos.sigma.clone());
-    let mut passes = Vec::new();
+    let mut history = PassHistory::from(&pos.sigma);
     let mut stop_reason = StopReason::MaxPasses;
 
-    for pass_idx in 0..cfg.max_passes {
-        if !pos.global_pass(
+    for index in 0..cfg.max_passes {
+        let pass = Pass {
             ce,
-            &cfg,
-            &mut backend,
-            &mut visited_sigmas,
-            pass_idx,
-            &mut passes,
-            &mut stop_reason,
-        ) {
+            backend: &mut backend,
+            index,
+        };
+        if let PassOutcome::Stopped(reason) = pos.global_pass(pass, &cfg, &mut history) {
+            stop_reason = reason;
             break;
         }
     }
 
     pos.into_refinement_result(
-        passes,
+        history.passes,
         stop_reason,
         t_total.elapsed().as_nanos() as f64 / 1000.0,
     )
@@ -2305,8 +2328,14 @@ pub fn run_sequential_refinement(
     let mut passes = Vec::new();
     let mut stop_reason = StopReason::MaxPasses;
 
-    for step in 0..cfg.max_steps {
-        if !pos.best_single_pass(ce, &cfg, &mut backend, step, &mut passes, &mut stop_reason) {
+    for index in 0..cfg.max_steps {
+        let pass = Pass {
+            ce,
+            backend: &mut backend,
+            index,
+        };
+        if let PassOutcome::Stopped(reason) = pos.best_single_pass(pass, &cfg, &mut passes) {
+            stop_reason = reason;
             break;
         }
     }
@@ -2318,30 +2347,12 @@ pub fn run_sequential_refinement(
     )
 }
 
-/// Thin compatibility adapter over [`run_sequential_refinement`] preserving the
-/// existing Exp 13 caller signature (scalar screening backend).
-#[must_use]
-#[allow(clippy::too_many_arguments)]
-pub fn run_sequential_on_frozen(
-    view: &CompactGraphView,
-    initial_sigma: Vec<usize>,
-    ce: &CircuitMatrixCircuitEval<'_>,
-    verify_k: usize,
-    max_steps: usize,
-    refresh_mode: RefreshMode,
-) -> RefinementResult {
-    run_sequential_refinement(
-        view,
-        initial_sigma,
-        ce,
-        SequentialConfig {
-            verify_k,
-            max_steps,
-            refresh_mode,
-            ..SequentialConfig::default()
-        },
-        None,
-    )
+/// Target program specification for rollout collection and budgeted optimization.
+#[derive(Clone, Copy)]
+pub struct ProgramSpec<'a> {
+    pub arena: &'a ExprArena,
+    pub root: ExprId,
+    pub shape: LatticeShape,
 }
 
 /// **Schedule 3 — Interleaved Expansion + Global Refinement**:
@@ -2352,30 +2363,26 @@ pub fn run_sequential_on_frozen(
 ///
 /// Materializes nothing internally; caller calls `try_materialize_once()` ONCE
 /// at the outer boundary (or reads cost/counters directly with 0 emissions).
-#[allow(clippy::too_many_arguments)]
 pub fn run_interleaved_refinement(
-    orig_arena: &ExprArena,
-    orig_root: ExprId,
-    shape: LatticeShape,
+    program: ProgramSpec<'_>,
     ce: &CircuitMatrixCircuitEval<'_>,
     cfg: InterleavedConfig,
     screener: Option<&mut SelfHostedMoveScreener>,
 ) -> Result<InterleavedRunResult, GlobalRefinementError> {
     let t_total = Instant::now();
+    let ProgramSpec { arena, root, shape } = program;
     let opt = ProductionBaseline::optimizer(shape);
-    let (mut eg, witness) =
-        pixelflow_search::runtime::seed_with_witness(orig_arena.term(orig_root), &opt)?;
+    let (graph, witness) = pixelflow_search::runtime::seed_with_witness(arena.term(root), &opt)?;
     let root_class = witness.root;
 
-    let mut pos = IncumbentPosition::new_interleaved(
-        eg.graph(),
-        &witness,
-        orig_arena.uniforms().to_vec(),
-        ce,
-    )?;
+    let mut pos =
+        IncumbentPosition::new_interleaved(graph.graph(), &witness, arena.uniforms().to_vec(), ce)?;
     let mut backend = ScreeningBackend::from(screener);
-    let mut applied_targets = HashSet::new();
-    let mut total_commits = 0usize;
+    let mut expansion = Expansion {
+        graph,
+        applied: HashSet::new(),
+        commits: 0,
+    };
     let mut passes = Vec::new();
 
     let global_cfg = GlobalRefinementConfig {
@@ -2386,37 +2393,29 @@ pub fn run_interleaved_refinement(
         accept_tol: cfg.accept_tol,
     };
 
-    for round in 0..cfg.max_rounds {
-        let expanded = pos.expand_with_budget(
-            &mut eg,
+    for index in 0..cfg.max_rounds {
+        let pass = Pass {
             ce,
-            &cfg,
-            &mut backend,
-            &mut applied_targets,
-            round,
-            &mut total_commits,
-        );
-        if expanded {
-            pos.reconcile_after_expansion(eg.graph(), root_class, ce)?;
+            backend: &mut backend,
+            index,
+        };
+        if pos.expand_with_budget(&mut expansion, &cfg, pass) {
+            pos.reconcile_after_expansion(expansion.graph.graph(), root_class, ce)?;
         }
+        let mut round = PassHistory::from(&pos.sigma);
+        let pass = Pass {
+            ce,
+            backend: &mut backend,
+            index,
+        };
         // In interleaved mode, a stalled extraction pass does not terminate
         // future expansion rounds.
-        let mut round_visited = HashSet::new();
-        round_visited.insert(pos.sigma.clone());
-        let mut round_stop = StopReason::MaxPasses;
-        let _ = pos.global_pass(
-            ce,
-            &global_cfg,
-            &mut backend,
-            &mut round_visited,
-            round,
-            &mut passes,
-            &mut round_stop,
-        );
+        pos.global_pass(pass, &global_cfg, &mut round);
+        passes.append(&mut round.passes);
     }
 
     let final_cost = pos.current_cost();
-    let final_classes = eg.graph().num_classes();
+    let final_classes = expansion.graph.graph().num_classes();
     Ok(InterleavedRunResult {
         final_circuit: pos.state.circuit,
         final_classes,
@@ -2426,45 +2425,6 @@ pub fn run_interleaved_refinement(
         counters: pos.counters,
         total_us: t_total.elapsed().as_nanos() as f64 / 1000.0,
     })
-}
-
-/// Thin compatibility adapter over [`run_interleaved_refinement`] that
-/// materializes the retained selection strictly ONCE at the outer boundary.
-#[must_use]
-#[allow(clippy::too_many_arguments)]
-pub fn run_interleaved_global_optimizer(
-    orig_arena: &ExprArena,
-    orig_root: ExprId,
-    shape: LatticeShape,
-    ce: &CircuitMatrixCircuitEval<'_>,
-    max_rounds: usize,
-    commit_per_round: usize,
-    max_commits: usize,
-    screener: Option<&mut SelfHostedMoveScreener>,
-) -> Option<(ExprArena, ExprId, usize, usize, usize, f64)> {
-    let mut res = run_interleaved_refinement(
-        orig_arena,
-        orig_root,
-        shape,
-        ce,
-        InterleavedConfig {
-            max_rounds,
-            commit_per_round,
-            max_commits,
-            ..InterleavedConfig::default()
-        },
-        screener,
-    )
-    .ok()?;
-    let (out_arena, out_root) = res.try_materialize_once().ok()?;
-    Some((
-        out_arena,
-        out_root,
-        res.final_classes,
-        res.counters.rewrites_committed,
-        res.counters.accepted_changes,
-        res.final_cost,
-    ))
 }
 
 #[cfg(test)]
@@ -2692,7 +2652,16 @@ mod tests {
         assert_eq!(g1.dp_runs, 0);
 
         // Sequential needs 2 accepted steps (2 accepting gradients + 1 terminal NoChange probe).
-        let seq = run_sequential_on_frozen(&view, init_sigma, &ce, 8, 10, RefreshMode::Incremental);
+        let seq = run_sequential_refinement(
+            &view,
+            init_sigma,
+            &ce,
+            SequentialConfig {
+                max_steps: 10,
+                ..SequentialConfig::default()
+            },
+            None,
+        );
         assert_eq!(seq.commits, 2);
         assert_eq!(seq.gradients, 3);
         assert_eq!(seq.sigma, g1.sigma);
@@ -3465,9 +3434,11 @@ mod tests {
 
         let mut scr = SelfHostedMoveScreener::compile(512);
         let mut intl = run_interleaved_refinement(
-            &a2,
-            root2,
-            LatticeShape::new([16, 16]),
+            ProgramSpec {
+                arena: &a2,
+                root: root2,
+                shape: LatticeShape::new([16, 16]),
+            },
             &ce,
             InterleavedConfig {
                 max_rounds: 4,
@@ -3495,9 +3466,11 @@ mod tests {
 
         // Expansion with 0 adoption budget (accept_tol = f64::INFINITY) preserves DAG unless repaired.
         let intl_no_adopt = run_interleaved_refinement(
-            &a2,
-            root2,
-            LatticeShape::new([16, 16]),
+            ProgramSpec {
+                arena: &a2,
+                root: root2,
+                shape: LatticeShape::new([16, 16]),
+            },
             &ce,
             InterleavedConfig {
                 max_rounds: 2,

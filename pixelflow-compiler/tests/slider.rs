@@ -4,8 +4,9 @@
 use pixelflow_compiler::kernel_raw;
 use pixelflow_core::{Kernel, Lattice};
 
-mod common;
-use common::assert_same_program;
+#[path = "common/program.rs"]
+mod program;
+use program::assert_same_program;
 
 macro_rules! sliders {
     ($compiler:ident) => {

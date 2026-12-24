@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use pixelflow_ir::{ExprArena, ExprId, LatticeShape};
 use pixelflow_pipeline::factor_pgo::{
-    CircuitMatrices, CircuitMatrixEvaluator, FactorDag, NodeTag, OpVocab, Rng,
+    Adam, CircuitMatrices, CircuitMatrixEvaluator, FactorDag, MiniBatchAdam, NodeTag, OpVocab, Rng,
 };
 use pixelflow_pipeline::global_refinement::ProductionBaseline;
 use pixelflow_pipeline::jit_bench::BenchSession;
@@ -198,10 +198,14 @@ pub(super) fn train_disjoint_value_model(
     eval.fit_pairs(
         &pairs,
         vocab,
-        TRAIN_EPOCHS,
-        TRAIN_LR,
-        TRAIN_WEIGHT_DECAY,
-        2_026_099,
+        MiniBatchAdam {
+            adam: Adam {
+                epochs: TRAIN_EPOCHS,
+                lr: TRAIN_LR,
+                weight_decay: TRAIN_WEIGHT_DECAY,
+            },
+            seed: 2_026_099,
+        },
     );
     (eval, pairs.len(), t0.elapsed().as_secs_f64())
 }

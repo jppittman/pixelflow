@@ -10,8 +10,12 @@
 use pixelflow_compiler::{kernel, kernel_raw};
 use pixelflow_core::{Kernel, Lattice, Manifold};
 
-mod common;
-use common::{AT, assert_same_program, bake};
+#[path = "common/program.rs"]
+mod program;
+#[path = "common/sample.rs"]
+mod sample;
+use program::assert_same_program;
+use sample::{AT, bake};
 
 kernel! {
     /// Shared by every entry; inlined at each call.

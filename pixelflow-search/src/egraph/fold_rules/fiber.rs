@@ -77,14 +77,14 @@ fn solve(g: &EGraph, node: &ENode, outer: Option<(Fold, KnownRange)>) -> Option<
                     .is_some_and(|lit| is_identity(fold.monoid(), lit))
             })
         };
-        let (term, unit, inverted) = if unit(no) {
-            (yes, no, false)
+        let comparison = || Comparison::read(g, mask);
+        let (term, unit, [a, b]) = if unit(no) {
+            (yes, no, comparison()?.equal()?)
         } else if unit(yes) {
-            (no, yes, true)
+            (no, yes, comparison()?.unequal()?)
         } else {
             return None;
         };
-        let [a, b] = Comparison::read(g, mask)?.equality(inverted)?;
         for [lhs, rhs] in [[a, b], [b, a]] {
             let mut plan = PlanBuilder::default();
             let Some((at, introduces)) = inverse(

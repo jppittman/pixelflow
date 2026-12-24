@@ -27,7 +27,7 @@
 //! **Tolerance.** Every op but `Div` is a correctly rounded f32 instruction or a
 //! fused multiply-add, worth 8 ulps of the result's magnitude plus `1e-6`
 //! absolute. The optimizer turns `a / b` into `a * recip(b)`, and the x86
-//! `Recip` row of CLAUDE.md "Floating point at the edges" is an estimate
+//! `Recip` row of AGENTS.md "Floating point at the edges" is an estimate
 //! (`rcpps`, bounded at `1.5 * 2^-12`), so the allowance also adds the
 //! result's response to a `1.5 * 2^-12` reciprocal error at each `Div`,
 //! computed from the oracle. That bound is the x86 row, which is why the file
@@ -68,7 +68,7 @@ const CONDITION_LIMIT: f64 = 64.0;
 /// Sign patterns tried per point.
 const PATTERNS: usize = 8;
 /// The relative error of the reciprocal estimate the optimizer divides by:
-/// `rcpps`, the widest tier's estimate, is "~12 bits" (CLAUDE.md, "Floating
+/// `rcpps`, the widest tier's estimate, is "~12 bits" (AGENTS.md, "Floating
 /// point at the edges"), which the Intel manual bounds at 1.5 * 2^-12. The
 /// optimizer is free to turn `a / b` into `a * recip(b)`, so a division
 /// carries this.

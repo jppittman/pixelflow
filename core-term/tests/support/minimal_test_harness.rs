@@ -4,15 +4,11 @@
 //! terminal emulator and inspect the grid state.
 
 use core_term::ansi::commands::AnsiCommand;
-use core_term::config::Config;
 use core_term::term::{EmulatorInput, TerminalEmulator, TerminalSnapshot};
 
 /// Minimal test harness for ANSI→Grid testing
 pub struct MinimalTestHarness {
     pub emulator: TerminalEmulator,
-    // Stored for completeness; individual tests access emulator directly.
-    #[allow(dead_code)]
-    pub config: Config,
 }
 
 impl MinimalTestHarness {
@@ -23,10 +19,9 @@ impl MinimalTestHarness {
 
     /// Create a test harness with custom dimensions
     pub fn with_dimensions(cols: u16, rows: u16) -> Self {
-        let config = Config::default();
         let emulator = TerminalEmulator::new(cols as usize, rows as usize);
 
-        Self { emulator, config }
+        Self { emulator }
     }
 
     /// Inject an ANSI command into the terminal emulator

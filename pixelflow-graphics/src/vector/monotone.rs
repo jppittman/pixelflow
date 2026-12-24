@@ -137,7 +137,7 @@ struct Cut {
 fn turning_point(q: [P; 3], axis: usize) -> Option<f64> {
     let (s0, s1) = (q[1][axis] - q[0][axis], q[2][axis] - q[1][axis]);
     let opposite = (s0 < 0.0 && s1 > 0.0) || (s0 > 0.0 && s1 < 0.0);
-    opposite.then(|| s0 / (s0 - s1))
+    opposite.then_some(s0 / (s0 - s1))
 }
 
 /// Every cut `q` needs, in order: none, one, or two.

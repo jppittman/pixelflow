@@ -87,7 +87,7 @@ enum Source {
         api: &'static Present,
         opcode: c_int,
         eid: xlib::XID,
-        previous: Option<(u64, u64)>,
+        previous: Option<Counters>,
         pending: bool,
     },
     Timer {
@@ -198,15 +198,19 @@ impl Clock {
             return Ok(None);
         }
         *pending = false;
-        let last = previous.replace((value.msc, value.ust));
+        let next = Counters {
+            msc: value.msc,
+            ust: value.ust,
+        };
+        let last = previous.replace(next);
         self.arm(display, value.msc + 1);
-        let Some((msc, ust)) = last else {
+        let Some(last) = last else {
             return Ok(None);
         };
         if !self.mapped {
             return Ok(None);
         }
-        let Some(interval) = period((msc, ust), (value.msc, value.ust)) else {
+        let Some(interval) = period(last, next) else {
             log::warn!("XPresent counters changed discontinuously, resampling");
             return Ok(None);
         };
@@ -220,54 +224,70 @@ impl Clock {
 
     /// Wait on X11's own descriptor so native events and the scheduler waker
     /// interrupt the fallback deadline without an extra polling thread.
-    pub(super) fn fallback(
-        &mut self,
+    pub(super) fn wait_for_fallback(
+        &self,
         display: *mut xlib::Display,
-        wait: bool,
-    ) -> Result<Option<Refresh>, HandlerError> {
-        let Source::Timer { due } = &mut self.source else {
-            return Ok(None);
+    ) -> Result<(), HandlerError> {
+        let Source::Timer { due } = &self.source else {
+            return Ok(());
         };
         if !self.mapped {
-            return Ok(None);
+            return Ok(());
         }
-        if wait {
-            // SAFETY: the connection owns this descriptor for the entire poll.
-            let mut fd = libc::pollfd {
-                fd: unsafe { xlib::XConnectionNumber(display) },
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            loop {
-                let timeout = due.saturating_duration_since(Instant::now()).as_millis() as i32 + 1;
-                if unsafe { libc::poll(&mut fd, 1, timeout) } >= 0 {
-                    break;
-                }
-                let error = std::io::Error::last_os_error();
-                if error.kind() != std::io::ErrorKind::Interrupted {
-                    return Err(HandlerError::new(format!("X11 poll failed: {error}")));
-                }
+        // SAFETY: the connection owns this descriptor for the entire poll.
+        let mut fd = libc::pollfd {
+            fd: unsafe { xlib::XConnectionNumber(display) },
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            let timeout = due.saturating_duration_since(Instant::now()).as_millis() as i32 + 1;
+            if unsafe { libc::poll(&mut fd, 1, timeout) } >= 0 {
+                return Ok(());
             }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(HandlerError::new(format!("X11 poll failed: {error}")));
+            }
+        }
+    }
+
+    /// The timer's refresh, if its deadline has passed.
+    pub(super) fn fallback(&mut self) -> Option<Refresh> {
+        let Source::Timer { due } = &mut self.source else {
+            return None;
+        };
+        if !self.mapped {
+            return None;
         }
         let now = Instant::now();
         if now < *due {
-            return Ok(None);
+            return None;
         }
         *due = (*due + FALLBACK).max(now);
         if *due == now {
             *due = now + FALLBACK;
         }
-        Ok(Some(Refresh {
+        Some(Refresh {
             timestamp: now,
             target_timestamp: *due,
             refresh_interval: FALLBACK,
-        }))
+        })
     }
 }
 
-fn period((msc, ust): (u64, u64), (next, time): (u64, u64)) -> Option<Duration> {
-    let frames = next.checked_sub(msc)?;
-    let micros = time.checked_sub(ust)?;
+/// XPresent's clock at one refresh.
+#[derive(Clone, Copy)]
+struct Counters {
+    /// Media stream counter: refreshes since the server started.
+    msc: u64,
+    /// Unadjusted system time, in microseconds.
+    ust: u64,
+}
+
+fn period(last: Counters, next: Counters) -> Option<Duration> {
+    let frames = next.msc.checked_sub(last.msc)?;
+    let micros = next.ust.checked_sub(last.ust)?;
     let period = micros.checked_div(frames)?;
     (period > 0).then(|| Duration::from_micros(period))
 }
@@ -275,13 +295,17 @@ fn period((msc, ust): (u64, u64), (next, time): (u64, u64)) -> Option<Duration> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn at(msc: u64, ust: u64) -> Counters {
+        Counters { msc, ust }
+    }
+
     #[test]
     fn measured_period_accounts_for_missed_refreshes() {
         assert_eq!(
-            period((10, 1000), (13, 51001)),
+            period(at(10, 1000), at(13, 51001)),
             Some(Duration::from_micros(16667))
         );
-        assert_eq!(period((10, 1000), (10, 1001)), None);
-        assert_eq!(period((10, 1000), (1, 0)), None);
+        assert_eq!(period(at(10, 1000), at(10, 1001)), None);
+        assert_eq!(period(at(10, 1000), at(1, 0)), None);
     }
 }

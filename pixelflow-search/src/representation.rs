@@ -163,19 +163,25 @@ enum Quantize {
     Truncate(u32),
     Nearest(u32),
 }
-fn encode(a: &mut ExprArena, id: ExprId, limit: f32, mode: Quantize) -> Result<Encoded> {
+/// A real value whose magnitude is at most `limit`.
+struct Bounded {
+    id: ExprId,
+    limit: f32,
+}
+
+fn encode(a: &mut ExprArena, value: Bounded, mode: Quantize) -> Result<Encoded> {
     let (frac, err) = match mode {
         Quantize::Integral => (0, 0),
         Quantize::Truncate(p) => (p, 2),
         Quantize::Nearest(p) => (p, 1),
     };
     let scale = (1u32 << frac) as f32;
-    let mag = fits((f64::from(limit) * f64::from(scale)).ceil() as u64)?;
+    let mag = fits((f64::from(value.limit) * f64::from(scale)).ceil() as u64)?;
     let scaled = if frac == 0 {
-        id
+        value.id
     } else {
         let k = a.push_const(scale);
-        a.push_binary(O::Mul, id, k)
+        a.push_binary(O::Mul, value.id, k)
     };
     let units = match mode {
         Quantize::Nearest(_) => a.push_unary(O::Round, scaled),
@@ -189,13 +195,27 @@ fn encode(a: &mut ExprArena, id: ExprId, limit: f32, mode: Quantize) -> Result<E
     })
 }
 
-fn candidate(
-    src: &ExprArena,
+/// A term in the arena that holds it.
+#[derive(Clone, Copy)]
+struct Source<'a> {
+    arena: &'a ExprArena,
     root: ExprId,
-    req: &Requirement,
+}
+
+/// One way to represent a program's numbers.
+struct Trial {
+    /// Of the inputs that are not integers.
     precision: Quantize,
+    /// The largest index any of its folds reaches.
     index_max: u32,
-) -> Result<Selection> {
+}
+
+fn candidate(source: Source<'_>, req: &Requirement, trial: Trial) -> Result<Selection> {
+    let Source { arena: src, root } = source;
+    let Trial {
+        precision,
+        index_max,
+    } = trial;
     let mut a = ExprArena::new();
     for &u in src.uniforms() {
         a.declare_uniform(u);
@@ -215,8 +235,22 @@ fn candidate(
             ExprData::Uniform(u) => {
                 let raw = a.push_uniform(u);
                 match req.inputs[u.0 as usize] {
-                    Domain::Count([_, hi]) => encode(&mut a, raw, hi as f32, Quantize::Integral)?,
-                    Domain::Real([l, h]) => encode(&mut a, raw, l.abs().max(h.abs()), precision)?,
+                    Domain::Count([_, hi]) => encode(
+                        &mut a,
+                        Bounded {
+                            id: raw,
+                            limit: hi as f32,
+                        },
+                        Quantize::Integral,
+                    )?,
+                    Domain::Real([l, h]) => encode(
+                        &mut a,
+                        Bounded {
+                            id: raw,
+                            limit: l.abs().max(h.abs()),
+                        },
+                        precision,
+                    )?,
                 }
             }
             ExprData::Var(0 | 1) => {
@@ -224,7 +258,14 @@ fn candidate(
             }
             ExprData::Var(axis) => {
                 let raw = a.push_var(axis);
-                encode(&mut a, raw, index_max as f32, Quantize::Integral)?
+                encode(
+                    &mut a,
+                    Bounded {
+                        id: raw,
+                        limit: index_max as f32,
+                    },
+                    Quantize::Integral,
+                )?
             }
             ExprData::Const(Lit::Real(v)) => {
                 let frac = (0..=30)
@@ -250,7 +291,7 @@ fn candidate(
             ExprData::Op(op @ (O::Add | O::Sub | O::Mul | O::Min | O::Max)) => {
                 if let Some(limit) = bounded_axis(n) {
                     let raw = a.splice(src, src.id_of(n));
-                    encode(&mut a, raw, limit, precision)?
+                    encode(&mut a, Bounded { id: raw, limit }, precision)?
                 } else {
                     term(0).combine(term(1), op, &mut a)?
                 }
@@ -424,7 +465,11 @@ pub fn select_with(
         .flat_map(|p| [Quantize::Truncate(p), Quantize::Nearest(p)])
         .take(trials)
     {
-        match candidate(src, root, req, mode, index_max) {
+        let trial = Trial {
+            precision: mode,
+            index_max,
+        };
+        match candidate(Source { arena: src, root }, req, trial) {
             Ok(c) => {
                 let cost = price(&c);
                 if best.as_ref().is_none_or(|(old, _)| cost < *old) {
