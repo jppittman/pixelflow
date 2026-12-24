@@ -21,7 +21,7 @@ kernel! {
     }
 }
 
-pub fn windows(
+pub fn tracks(
     scene: &mut AudioScene,
 ) -> Result<super::simulation::Audio, actor_scheduler::HandlerError> {
     let jump = scene.bind(jump_field(), TAKEOFF);
@@ -107,10 +107,10 @@ pub(super) fn tune() -> Kernel {
 #[test]
 fn music_wraps_across_device_blocks_and_mixes_with_jump() {
     let mut scene = AudioScene::default();
-    let music = scene.window();
+    let music = scene.track();
     let theme = scene.bind(tune(), ..);
     music.present(theme).unwrap();
-    let effects = scene.window();
+    let effects = scene.track();
     let hop = scene.bind(jump_field(), TAKEOFF);
     let mut target = scene.prepare(44100.try_into().unwrap());
     let mut samples = vec![0.; 16 * 44100 + 8192];
@@ -133,7 +133,7 @@ fn only_accepted_hops_emit_a_complete_jump() {
 
     for rate in [44_100u32, 48_000] {
         let mut scene = AudioScene::default();
-        let mut sim = Simulation::new(Some(windows(&mut scene).unwrap()));
+        let mut sim = Simulation::new(Some(tracks(&mut scene).unwrap()));
         sim.key(KeySymbol::Char('m')).unwrap();
         let mut target = scene.prepare(rate.try_into().unwrap());
         let mut silence = [1.; 128];

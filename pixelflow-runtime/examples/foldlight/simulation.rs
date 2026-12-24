@@ -2,15 +2,15 @@
 use super::game::{Bend, Game, LIT, Lighting, STEP};
 use actor_scheduler::{HandlerError, mealy::Transducer};
 use pixelflow_runtime::api::public::{EngineEvent, EngineEventData, EngineEventManagement};
-use pixelflow_runtime::audio::{AudioScene, AudioWindow, Sound};
+use pixelflow_runtime::audio::{AudioScene, Sound, Track};
 use pixelflow_runtime::display::messages::Generation;
 use pixelflow_runtime::input::KeySymbol;
 use std::time::Instant;
 
 pub struct Audio {
-    effects: AudioWindow,
+    effects: Track,
     jump: Sound,
-    music: AudioWindow,
+    music: Track,
     theme: Sound,
     muted: bool,
 }
@@ -21,10 +21,10 @@ impl Audio {
         jump: Sound,
         theme: Sound,
     ) -> Result<Self, HandlerError> {
-        let music = scene.window();
+        let music = scene.track();
         music.present(theme)?;
         Ok(Self {
-            effects: scene.window(),
+            effects: scene.track(),
             jump,
             music,
             theme,

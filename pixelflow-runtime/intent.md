@@ -17,7 +17,7 @@ for a frame or a device clock asks for the next interval of audio.
   presentation for [Linux](src/platform/linux/intent.md), [macOS](src/platform/macos/intent.md)
   or the [browser](src/platform/web/intent.md). [Build configuration](build.rs)
   emits driver flags and checks X11 libraries.
-- [AudioScene](src/audio.rs) binds sounds, independent windows, cues and overlays.
+- [AudioScene](src/audio.rs) binds sounds, independent tracks, cues and overlays.
   [Audio adapters](src/audio/backend/intent.md) link prepared programs to
   native sinks or a browser worklet. Audio runs on its own sample clock.
 

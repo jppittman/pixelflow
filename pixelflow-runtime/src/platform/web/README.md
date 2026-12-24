@@ -47,8 +47,8 @@ same build. The driver imports for linking and submitting have changed.
 
 ## Present sounds
 
-Create windows and bind their possible sounds before launch. Send a sound
-to a window to start it at the next device pull. Each window contributes
+Create tracks and bind their possible sounds before launch. Present a sound
+on a track to start it at the next device pull. Each track contributes
 one field to the mix. Presenting another sound replaces the previous one.
 Bind kernels with `AudioScene::bind`. Pass `..end` for a finite
 duration or `..` for a proven whole-sample period of at most 2²⁴ samples.
@@ -61,20 +61,20 @@ preparation verifies the source expressions and binds local tables and
 uniforms before specializing the sample clock and block widths. The image
 is specific to this build. Dynamic scenes can still prepare directly.
 A short-lived Rust worker prepares the browser device while rendering continues.
-Presentations queued before the first pull follow the usual last-write rule.
+Presentations made before the first pull follow the usual last-write rule.
 The worklet links the resident modules once and reads captured tables
 from the shared heap. Silent scenes do not open an audio context.
 
 ```rust
-let music = audio.window();
+let music = audio.track();
 let theme = audio.bind(tune(), ..);
 music.present(theme)?;
 ```
 
-Keep the window and sound in the application. Send `music.present(Sound::ZERO)?`
-to silence that window and `music.present(theme)?` to restart it. Both messages
-use the same queue. If several arrive before the next pull, the last wins.
-A full queue reports an error. A dropped static sender leaves its last presentation
+Keep the track and sound in the application. Send `music.present(Sound::ZERO)?`
+to silence that track and `music.present(theme)?` to restart it. A track holds
+one presentation. If several arrive before the next pull, the last wins and
+none is refused. A dropped track leaves its last presentation
 in place until it expires or the device closes.
 
 For audio sinks, send `DisplayMgmt::CreateSink { surface }` (with `width_px` = frames

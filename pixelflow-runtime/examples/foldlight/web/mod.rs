@@ -54,7 +54,7 @@ fn compile(extent: [u32; 2]) -> Shader<impl SceneProgram<PARAMETERS>> {
 pub extern "C" fn start() {
     let [width, height] = SIZE;
     let mut audio = AudioScene::default();
-    let playback = sound::windows(&mut audio).expect("start audio");
+    let playback = sound::tracks(&mut audio).expect("start audio");
     let audio = audio.with_image(include_bytes!(concat!(
         env!("PIXELFLOW_BUILD"),
         "/audio.pfl"

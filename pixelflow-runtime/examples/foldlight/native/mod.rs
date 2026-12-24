@@ -24,7 +24,7 @@ pub(super) fn play(mut troupe: EngineTroupe, [width, height]: [u32; 2]) -> anyho
     let mut audio = pixelflow_runtime::audio::AudioScene::default();
     #[cfg(feature = "audio")]
     let playback =
-        Some(sound::windows(&mut audio).map_err(|err| anyhow::anyhow!("start audio: {err:?}"))?);
+        Some(sound::tracks(&mut audio).map_err(|err| anyhow::anyhow!("start audio: {err:?}"))?);
     #[cfg(not(feature = "audio"))]
     let playback = None;
     let window = WindowDescriptor {

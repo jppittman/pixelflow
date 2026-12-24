@@ -22,7 +22,7 @@ triggers a jump during the first cycle, checks for exact repetition outside
 the jump and compares the difference to the takeoff formula.
 Use [44.1 kHz](http://127.0.0.1:8770/?test&rate=44100) to
 exercise a cycle boundary inside a worklet block. It also silences and
-restarts the music window and checks the samples after each command.
+restarts the music track and checks the samples after each command.
 The test compares both renderers to three native RGBA frames including two moving poses and independent lighting
 changes. Any channel difference over one fails. Readback is test-only.
 
@@ -89,8 +89,8 @@ shared Rust mixer to the worklet. The music uses the traditional
 *Au clair de la lune* melody from Widor’s 1883 collection. The processor
 instantiates the same runtime with shared memory and a private linear stack.
 It never starts WASI or enters the actor scheduler. Each pull calls the same
-`AudioTarget::render` as the offline path. It drains the music and effect
-windows’ SPSC queues and mixes active fields independently of display refresh.
+`AudioTarget::render` as the offline path. It reads the music and effect
+tracks’ latest presentations and mixes active fields independently of display refresh.
 The device and stack have page lifetime. The music continues independently
 of animation. The mixer wraps at the exact sample count for the device rate.
 

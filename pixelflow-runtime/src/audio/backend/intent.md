@@ -6,7 +6,7 @@
 ## Owns
 - [Target selection](mod.rs) enables the native device adapter with `audio`
   and exposes the worklet adapter on WASI. The shared `AudioScene` binds
-  sounds and independent windows before device preparation.
+  sounds and independent tracks before device preparation.
 - [Native startup](../device.rs) implements `EngineTroupe::play_with_audio`.
   It prepares at `NativeAudioSink::default_sample_rate`, requests two channels
   and 512 frames, then keeps the sink alive across `play`. [ALSA](../../platform/linux/audio.rs)
@@ -34,7 +34,7 @@
   stack and `audio_render` lends the prepared buffer to one processor.
 
 ## Enforced by
-[Audio tests](tests.rs) cover odd pulls, independent origins, queue overflow,
+[Audio tests](tests.rs) cover odd pulls, independent origins, unread presentations,
 invalid amplitudes, stale images, resampling, crossfades and overlays.
 [Offline checks](../../../examples/foldlight/web/verify.js) exercise the browser path.
 

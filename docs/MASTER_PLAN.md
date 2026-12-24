@@ -88,15 +88,16 @@ canonicalize each optimization unit
   Sampled loops use a row per second. The [resampling field](../pixelflow-core/src/lattice/manifold.rs)
   keeps the source tap and fractional phase separate. [Periodic pulls](../pixelflow-core/src/lattice/backend/cpu.rs)
   use the existing raster fill for partial rows and cycle boundaries.
-  Crossfade windows pull complementary gain fields on the same clock.
+  Crossfade tracks pull complementary gain fields on the same clock.
   A replacement received during a fade starts on its end sample.
-  An [audio window](../pixelflow-runtime/src/audio.rs) receives bound sounds
-  through an ordered SPSC port. Each device pull snapshots pending presentations
-  per window. The latest one establishes a new origin on the sample clock.
-  Windows mix in creation order. An active overlay scales the accumulated
+  An [audio track](../pixelflow-runtime/src/audio.rs) holds the latest bound
+  sound presented on it, in a [slot](../pixelflow-runtime/src/audio/slot.rs)
+  that is replaced and never fills. Each device pull reads every track's
+  slot. A new presentation establishes a new origin on the sample clock.
+  Tracks mix in creation order. An active overlay scales the accumulated
   samples by its local gain before adding its own field. Even a silent overlay
-  can attenuate earlier windows. Expired overlays leave the mix unchanged.
-  Multiple windows can traverse one prepared field at independent offsets.
+  can attenuate earlier tracks. Expired overlays leave the mix unchanged.
+  Multiple tracks can traverse one prepared field at independent offsets.
   The [time domain](../pixelflow-runtime/src/audio/domain.rs) becomes a
   half-open sample range at device preparation. Each pull clips to that
   range before wrapping the kernel's phase. [Native playback](../pixelflow-runtime/src/audio/device.rs)
@@ -224,7 +225,7 @@ The [WASI driver](../pixelflow-runtime/src/platform/web/mod.rs) drives the main
 actor from browser callbacks (`WebWaker`) and launches the same `troupe!`
 topology machinery as native applications (`WebWorkers`). The
 [browser host](../pixelflow-runtime/src/platform/web/README.md) runs scenes compiled through
-`Lattice<Cpu>` or `Lattice<WebGpu>` and optional audio windows, running Foldlight
+`Lattice<Cpu>` or `Lattice<WebGpu>` and optional audio tracks, running Foldlight
 through the same EngineTroupe, simulation, draw transducer, window keeper and
 coordinator. Native and WASI use the same [persistent raster transducers](../pixelflow-core/src/raster/mod.rs)
 to claim bands and populate PlaneCache tiles on demand. Single-row packed frames claim contiguous spans of 1024 words, preserving global X and excluding padding. WebGPU captures

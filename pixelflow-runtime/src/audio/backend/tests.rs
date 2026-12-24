@@ -5,10 +5,10 @@ use std::time::Duration;
 #[test]
 fn cycles_wrap_before_float_conversion_across_odd_device_blocks() {
     let mut scene = AudioScene::default();
-    let window = scene.window();
+    let track = scene.track();
     let sound = scene.bind(Kernel::x().periodic_x(0.375), None);
     let mut target = scene.prepare(8.try_into().unwrap());
-    window.present(sound).unwrap();
+    track.present(sound).unwrap();
     target.render(&mut [0.; 1]);
     target.cursor = 1 << 40;
     let mut samples = [0.; 7];
@@ -25,10 +25,10 @@ fn cycles_wrap_before_float_conversion_across_odd_device_blocks() {
     let ramp = Kernel::x()
         .periodic_x(PERIOD_SECONDS as f32)
         .mul(&Kernel::constant(GAIN));
-    let window = scene.window();
+    let track = scene.track();
     let sound = scene.bind(ramp, None);
     let mut target = scene.prepare(RATE.try_into().unwrap());
-    window.present(sound).unwrap();
+    track.present(sound).unwrap();
     target.render(&mut [0.; 1]);
     let start = PERIOD * 1_000_000 - 32;
     target.cursor = start;
@@ -44,11 +44,11 @@ fn cycles_wrap_before_float_conversion_across_odd_device_blocks() {
 #[test]
 fn seconds_cross_block_boundaries_and_a_closed_producer_finishes() {
     let mut scene = AudioScene::default();
-    let window = scene.window();
+    let track = scene.track();
     let sound = scene.bind(Kernel::x(), Duration::from_millis(501));
     let mut target = scene.prepare(8.try_into().unwrap());
-    window.present(sound).unwrap();
-    drop(window);
+    track.present(sound).unwrap();
+    drop(track);
     let mut samples = [0.; 7];
     for part in samples.chunks_mut(3) {
         target.render(part);
@@ -61,13 +61,13 @@ fn a_pull_only_evaluates_the_requested_time_interval() {
     let mut scene = AudioScene::default();
     // Values beyond one second exceed the amplitude contract. Neither
     // preparation nor an early request may evaluate and validate them.
-    let window = scene.window();
+    let track = scene.track();
     let sound = scene.bind(Kernel::x(), Duration::from_secs(2));
     let mut target = scene.prepare(512.try_into().unwrap());
     let mut block = [1.; 513];
     target.render(&mut block);
     assert_eq!(block, [0.; 513]);
-    window.present(sound).unwrap();
+    track.present(sound).unwrap();
     target.render(&mut []);
     target.render(&mut block[..127]);
     target.render(&mut block[127..]);
@@ -81,10 +81,10 @@ fn a_pull_only_evaluates_the_requested_time_interval() {
 #[should_panic(expected = "audio field outside")]
 fn invalid_amplitude_is_reported_on_the_pull_that_reaches_it() {
     let mut scene = AudioScene::default();
-    let window = scene.window();
+    let track = scene.track();
     let sound = scene.bind(Kernel::x(), Duration::from_secs(2));
     let mut target = scene.prepare(4.try_into().unwrap());
-    window.present(sound).unwrap();
+    track.present(sound).unwrap();
     target.render(&mut [0.; 5]);
     target.render(&mut [0.; 1]);
 }
@@ -92,33 +92,39 @@ fn invalid_amplitude_is_reported_on_the_pull_that_reaches_it() {
 #[test]
 fn mixes_and_restarts_at_block_boundaries_in_stereo() {
     let mut scene = AudioScene::default();
-    let a_window = scene.window();
+    let a_track = scene.track();
     let a = scene.bind(Kernel::constant(0.75), Duration::from_secs(1));
-    let b_window = scene.window();
+    let b_track = scene.track();
     let b = scene.bind(Kernel::constant(0.5), Duration::from_secs(1));
     let mut target = scene.prepare(2.try_into().unwrap());
-    a_window.present(a).unwrap();
-    b_window.present(b).unwrap();
+    a_track.present(a).unwrap();
+    b_track.present(b).unwrap();
     let mut frame = [0.; 2];
     target.render_frames(&mut frame, 2, |v| v);
     assert_eq!(frame, [1., 1.]);
-    b_window.present(b).unwrap();
+    b_track.present(b).unwrap();
     let mut output = [0.; 6];
     target.render_frames(&mut output, 2, |v| v);
     assert_eq!(output, [1., 1., 0.5, 0.5, 0., 0.]);
     drop(target);
-    assert!(b_window.present(b).is_err());
+    assert!(b_track.present(b).is_err());
 }
 
 #[test]
-fn queue_overflow_is_reported() {
+fn the_newest_sound_wins_however_many_go_unread() {
+    const UNREAD: usize = 1000;
     let mut scene = AudioScene::default();
-    let window = scene.window();
-    let sound = scene.bind(Kernel::constant(0.), Duration::from_secs(1));
-    for _ in 0..PENDING_PRESENTATIONS {
-        window.present(sound).unwrap();
+    let track = scene.track();
+    let old = scene.bind(Kernel::constant(0.25), Duration::from_secs(1));
+    let new = scene.bind(Kernel::constant(0.5), Duration::from_secs(1));
+    let mut target = scene.prepare(8.try_into().unwrap());
+    for _ in 0..UNREAD {
+        track.present(old).unwrap();
     }
-    assert!(window.present(sound).is_err());
+    track.present(new).unwrap();
+    let mut sample = [0.];
+    target.render(&mut sample);
+    assert_eq!(sample, [0.5]);
 }
 
 #[test]
@@ -146,10 +152,10 @@ fn unlimited_cycle_rejects_inexact_float_indices() {
 }
 
 #[test]
-fn replace_zero_and_restart_share_one_ordered_port() {
+fn replace_zero_and_restart_share_one_port() {
     use actor_scheduler::mealy::{Flush, send_port};
     let mut scene = AudioScene::default();
-    let window = scene.window();
+    let track = scene.track();
     let ramp = scene.bind(Kernel::x().periodic_x(0.5), None);
     let pulse = scene.bind(Kernel::constant(-0.5), Duration::from_millis(250));
     let zero = scene.bind(Kernel::constant(0.), None);
@@ -159,31 +165,31 @@ fn replace_zero_and_restart_share_one_ordered_port() {
     target.render(&mut samples);
     assert_eq!(samples, [0.; 3]);
     let mut port = Some(ramp);
-    assert_eq!(send_port(&mut port, &window), Flush::Done);
+    assert_eq!(send_port(&mut port, &track), Flush::Done);
     assert!(port.is_none());
     target.render(&mut samples);
     assert_eq!(samples, [0., 0.125, 0.25]);
-    window.present(pulse).unwrap();
+    track.present(pulse).unwrap();
     target.render(&mut samples);
     assert_eq!(samples, [-0.5, -0.5, 0.]);
-    window.present(pulse).unwrap();
-    window.present(zero).unwrap();
+    track.present(pulse).unwrap();
+    track.present(zero).unwrap();
     target.render(&mut samples);
     assert_eq!(samples, [0.; 3]);
-    window.present(zero).unwrap();
-    window.present(ramp).unwrap();
+    track.present(zero).unwrap();
+    track.present(ramp).unwrap();
     target.render(&mut samples);
     assert_eq!(samples, [0., 0.125, 0.25]);
-    window.present(zero).unwrap();
+    track.present(zero).unwrap();
     target.render(&mut samples);
     assert_eq!(samples, [0.; 3]);
 }
 
 #[test]
-fn two_windows_share_a_field_but_keep_independent_origins() {
+fn two_tracks_share_a_field_but_keep_independent_origins() {
     let mut scene = AudioScene::default();
-    let a = scene.window();
-    let b = scene.window();
+    let a = scene.track();
+    let b = scene.track();
     let ramp = scene.bind(Kernel::x().periodic_x(0.5), None);
     let mut target = scene.prepare(8.try_into().unwrap());
     a.present(ramp).unwrap();
@@ -198,45 +204,22 @@ fn two_windows_share_a_field_but_keep_independent_origins() {
 }
 
 #[test]
-fn blocked_window_retains_a_zero_presentation_for_retry() {
-    use actor_scheduler::mealy::{Flush, send_port};
-    let mut scene = AudioScene::default();
-    let window = scene.window();
-    let sound = scene.bind(Kernel::constant(0.5), Duration::from_secs(1));
-    let mut target = scene.prepare(8.try_into().unwrap());
-    for _ in 0..PENDING_PRESENTATIONS {
-        window.present(sound).unwrap();
-    }
-    let mut port = Some(Sound::ZERO);
-    assert_eq!(send_port(&mut port, &window), Flush::Blocked);
-    assert_eq!(port, Some(Sound::ZERO));
-    let mut sample = [0.];
-    target.render(&mut sample);
-    assert_eq!(sample, [0.5]);
-    assert_eq!(send_port(&mut port, &window), Flush::Done);
-    target.render(&mut sample);
-    assert_eq!(sample, [0.]);
-    drop(target);
-    assert!(window.present(sound).is_err());
-}
-
-#[test]
 #[should_panic(expected = "sound belongs to a different audio scene")]
-fn window_refuses_a_foreign_sound_before_it_reaches_the_device() {
+fn track_refuses_a_foreign_sound_before_it_reaches_the_device() {
     let mut a = AudioScene::default();
     let mut b = AudioScene::default();
     let sound = a.bind(Kernel::x(), Duration::from_secs(1));
-    b.window().present(sound).unwrap();
+    b.track().present(sound).unwrap();
 }
 
 #[test]
 fn finite_domain_clips_a_periodic_field_across_a_mixer_block() {
     let mut scene = AudioScene::default();
-    let window = scene.window();
+    let track = scene.track();
     let cycle = Kernel::x().periodic_x(0.5);
     let sound = scene.bind(cycle, ..Duration::from_millis(32_126));
     let mut target = scene.prepare(8.try_into().unwrap());
-    window.present(sound).unwrap();
+    track.present(sound).unwrap();
     let mut output = [0.; 262];
     target.render(&mut output);
     assert_eq!(&output[254..], &[0.25, 0.375, 0., 0.125, 0., 0., 0., 0.]);
@@ -249,13 +232,13 @@ fn captured_table_survives_preparation_and_partial_device_pulls() {
     let mut scene = AudioScene::default();
     let data = vec![0.125, 0.25, -0.5, 0.375];
     let field = pixelflow_core::DiscreteManifold::new(data, 4, 1).kernel();
-    let window = scene.window();
+    let track = scene.track();
     let sound = scene.bind(
         field.at(Kernel::x().mul(&Kernel::constant(8.)), 0.),
         Duration::from_millis(500),
     );
     let mut target = scene.prepare(8.try_into().unwrap());
-    window.present(sound).unwrap();
+    track.present(sound).unwrap();
     let mut out = [1.; 7];
     target.render(&mut out[..3]);
     target.render(&mut out[3..]);
@@ -264,21 +247,21 @@ fn captured_table_survives_preparation_and_partial_device_pulls() {
 
 #[test]
 fn one_image_rebinds_tables_and_specializes_multiple_clocks() {
-    fn scene(value: f32) -> (AudioScene, AudioWindow, Sound) {
+    fn scene(value: f32) -> (AudioScene, Track, Sound) {
         let mut scene = AudioScene::default();
         let table = pixelflow_core::DiscreteManifold::new(vec![value, 0.5], 2, 1).kernel();
         let field = table
             .at(Kernel::x().mul(&Kernel::constant(4.)), 0.)
             .periodic_x(0.5);
-        let window = scene.window();
+        let track = scene.track();
         let sound = scene.bind(field, None);
-        (scene, window, sound)
+        (scene, track, sound)
     }
     let image = scene(0.).0.export().leak();
     for rate in [8, 16] {
-        let (scene, window, sound) = scene(0.25);
+        let (scene, track, sound) = scene(0.25);
         let mut target = scene.with_image(image).prepare(rate.try_into().unwrap());
-        window.present(sound).unwrap();
+        track.present(sound).unwrap();
         let mut output = [0.; 259];
         target.render(&mut output);
         for (i, v) in output.into_iter().enumerate() {
@@ -306,7 +289,7 @@ fn stale_image_cannot_play_the_wrong_field() {
 }
 
 #[test]
-fn overlay_restarts_locally_and_releases_mid_block_without_pausing_earlier_windows() {
+fn overlay_restarts_locally_and_releases_mid_block_without_pausing_earlier_tracks() {
     let mut scene = AudioScene::default();
     let earlier = scene.add(Kernel::x().periodic_x(1.), ..);
     let overlay = scene.add_overlay(
@@ -370,9 +353,9 @@ fn invalid_overlay_gain_is_rejected_before_clipping() {
 fn sampled_rows_interpolate_across_rows_and_wrap_on_a_coprime_clock() {
     let data = vec![0., 0.5, -0.5, 1., 0., -1.];
     let mut scene = AudioScene::default();
-    let window = scene.window();
+    let track = scene.track();
     let sound = scene.bind_loop(pixelflow_core::DiscreteManifold::new(data.clone(), 3, 2));
-    window.present(sound).unwrap();
+    track.present(sound).unwrap();
     let mut target = scene.prepare(7.try_into().unwrap());
     let mut output = [0.; 513];
     target.render(&mut output);
@@ -388,22 +371,22 @@ fn sampled_rows_interpolate_across_rows_and_wrap_on_a_coprime_clock() {
 }
 
 #[test]
-fn crossfade_uses_local_time_and_preserves_other_windows() {
+fn crossfade_uses_local_time_and_preserves_other_tracks() {
     let mut scene = AudioScene::default();
     let bed = scene.add(Kernel::constant(0.125), Duration::from_secs(2));
-    let window = scene.crossfade_window(Duration::from_millis(20));
+    let track = scene.crossfade_track(Duration::from_millis(20));
     let a = scene.bind(Kernel::constant(0.5), Duration::from_secs(1));
     let b = scene.bind(Kernel::constant(-0.5), Duration::from_secs(1));
     let mut target = scene.prepare(48_000.try_into().unwrap());
     bed.play().unwrap();
-    window.present(a).unwrap();
+    track.present(a).unwrap();
     let mut lead = [0.; 17];
     target.render(&mut lead);
     assert_eq!(lead, [0.625; 17]);
-    window.present(b).unwrap();
+    track.present(b).unwrap();
     let mut samples = [0.; 1021];
     target.render(&mut samples[..191]);
-    window.present(a).unwrap();
+    track.present(a).unwrap();
     target.render(&mut samples[191..]);
     for (i, x) in samples.into_iter().enumerate() {
         let expected = -0.375 + i.abs_diff(960) as f32 / 960.;
@@ -412,7 +395,7 @@ fn crossfade_uses_local_time_and_preserves_other_windows() {
     target.render(&mut samples);
     assert!((samples[0] - (-0.375 + 61. / 960.)).abs() < 1e-6);
     assert_eq!(samples[960], 0.625);
-    window.present(Sound::ZERO).unwrap();
+    track.present(Sound::ZERO).unwrap();
     target.render(&mut lead);
     assert_eq!(lead, [0.125; 17]);
 }
@@ -421,13 +404,13 @@ fn crossfade_uses_local_time_and_preserves_other_windows() {
 fn alternating_loop_is_independent_of_device_pull_partition() {
     for hz in [44_100u32, 48_000, 96_000, 192_000] {
         let mut scene = AudioScene::default();
-        let window = scene.window();
+        let track = scene.track();
         let data = [-0.5, 0.5].repeat(24_000);
-        let track = scene.bind_loop(pixelflow_core::DiscreteManifold::new(data, 24_000, 2));
+        let sound = scene.bind_loop(pixelflow_core::DiscreteManifold::new(data, 24_000, 2));
         let mut target = scene.prepare(hz.try_into().unwrap());
         let mut reference = vec![0_f32; 2 * hz as usize + 1025];
         for size in [128, 191, 1021] {
-            window.present(track).unwrap();
+            track.present(sound).unwrap();
             let mut block = [0.; 1021];
             for (j, chunk) in reference.chunks_mut(size).enumerate() {
                 target.render(&mut block[..chunk.len()]);
@@ -455,7 +438,7 @@ fn alternating_loop_is_independent_of_device_pull_partition() {
 fn rapid_replacements_follow_the_same_sample_clock_across_pull_sizes() {
     let render = |size| {
         let mut scene = AudioScene::default();
-        let window = scene.crossfade_window(Duration::from_millis(20));
+        let track = scene.crossfade_track(Duration::from_millis(20));
         let [a, b, c, d] = [0.25, 0.5, -0.25, -0.5]
             .map(|v| scene.bind(Kernel::constant(v), Duration::from_secs(1)));
         let mut target = scene.prepare(44_100.try_into().unwrap());
@@ -467,7 +450,7 @@ fn rapid_replacements_follow_the_same_sample_clock_across_pull_sizes() {
             (d, 500..1100),
             (a, 1100..3000),
         ] {
-            window.present(sound).unwrap();
+            track.present(sound).unwrap();
             for chunk in out[range].chunks_mut(size) {
                 target.render(chunk);
             }
@@ -481,5 +464,53 @@ fn rapid_replacements_follow_the_same_sample_clock_across_pull_sizes() {
     assert_eq!(expected[2659], 0.25);
     for size in [63, 128, 191, 513, 1021] {
         assert_eq!(expected, render(size), "pull size {size}");
+    }
+}
+
+#[test]
+fn a_stop_nobody_read_still_cuts_instead_of_fading() {
+    let mut scene = AudioScene::default();
+    let track = scene.crossfade_track(Duration::from_millis(500));
+    let a = scene.bind(Kernel::constant(0.5), Duration::from_secs(2));
+    let b = scene.bind(Kernel::constant(-0.5), Duration::from_secs(2));
+    let mut target = scene.prepare(8.try_into().unwrap());
+    track.present(a).unwrap();
+    let mut samples = [0.; 2];
+    target.render(&mut samples);
+    assert_eq!(samples, [0.5; 2]);
+    track.present(Sound::ZERO).unwrap();
+    track.present(b).unwrap();
+    target.render(&mut samples);
+    assert_eq!(samples, [-0.5; 2]);
+}
+
+#[test]
+fn a_crossfade_blends_the_gain_of_an_overlay_with_its_field() {
+    const RATE: u32 = 8;
+    const FADE: f32 = 4.;
+    let mut scene = AudioScene::default();
+    let bed = scene.add(Kernel::constant(0.5), Duration::from_secs(4));
+    let track = scene.crossfade_track(Duration::from_millis(500));
+    let mut duck = |field, gain| {
+        let field = Kernel::constant(field);
+        let gain = Some(Kernel::constant(gain));
+        scene.register(field, Duration::from_secs(2).into(), gain)
+    };
+    let quiet = duck(0.125, 0.);
+    let loud = duck(-0.125, 0.5);
+    let mut target = scene.prepare(RATE.try_into().unwrap());
+    bed.play().unwrap();
+    track.present(quiet).unwrap();
+    let mut samples = [0.; 2];
+    target.render(&mut samples);
+    assert_eq!(samples, [0.125; 2]);
+    track.present(loud).unwrap();
+    let mut samples = [0.; 6];
+    target.render(&mut samples);
+    for (i, sample) in samples.into_iter().enumerate() {
+        let w = (i as f32 / FADE).min(1.);
+        let blend = |a: f32, b: f32| a + (b - a) * w;
+        let expected = blend(0., 0.5) * 0.5 + blend(0.125, -0.125);
+        assert!((sample - expected).abs() < 1e-6, "sample {i}: {sample}");
     }
 }

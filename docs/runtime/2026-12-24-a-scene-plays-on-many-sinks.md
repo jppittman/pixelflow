@@ -1,7 +1,7 @@
 # A scene plays on many sinks
 
-Status: `Proposed` (2026-12-24). Nothing here is built. §6 says what the code
-has today.
+Status: `Proposed` (2026-12-24). §7 step 1 is built: audio tracks. §6 says what
+the code has today.
 
 **Goal: one model for picture and sound. Clips play on tracks, tracks layer
 into a scene, and any number of sinks sample the scene. A window is a sink.
@@ -70,7 +70,7 @@ A **channel** is one component of a value: red, or left. It is not a track.
 
 ## 4. What follows
 
-**The start time belongs to the presentation.** Audio today starts a sound at
+**The start time belongs to the presentation.** Audio starts a sound at
 the next device pull. With two sinks there are two next pulls, and law 6
 breaks. So a presentation is stamped on the timeline once, and every sink
 reads the same stamp.
@@ -163,16 +163,15 @@ for the same reason.
 |---|---|---|
 | layer | `gain·mix + field`, written into the mixer | `Rgba::over`, premultiplied |
 | clip | `Sound` | none |
-| track | `AudioWindow`, a 16-deep queue | none |
+| track | `Track`, one slot (`pixelflow-runtime/src/audio/slot.rs`) | none |
 | scene | `AudioScene` | none; `Scene` is one bound frame |
 | sink | `AudioTarget`, one per scene because `prepare` consumes it | a native window; commands reach only the primary one |
 
 What the model removes or renames:
 
-- `AudioWindow` is a track. Its queue, `PENDING_PRESENTATIONS` and the error
-  for a full queue go. Today a full queue refuses the newest sound, which is
-  the one law 4 says wins.
-- `crossfade_window` is documented as unfit for overlays. Law 5 lifts that.
+- Fade state is each device's own, and a start is the next pull. Both hold for
+  one sink only. With a stamped start, the slot holds the times and the fade
+  becomes a function of them.
 - `add_overlay` is binding a clip whose `g` is not 1.
 - `display::messages::Sink` is a lent block of samples, and
   `display::messages::Window` is a lent frame. Each is a buffer on its way to
@@ -184,11 +183,9 @@ What the model removes or renames:
 
 ## 7. Order of work
 
-1. **Sound, one sink.** Tracks become slots, starts are stamped, and the fade
-   follows law 5. The existing audio tests carry over, except the two that
-   expect a full queue to refuse.
-2. **Sound, two sinks.** Audio drivers report a clock. One scene is prepared
-   at two rates. Law 6 is the test:
+1. **Sound, one sink.** Built. Tracks are slots and the fade follows law 5.
+2. **Sound, two sinks.** Audio drivers report a clock, which is what gives a
+   stamped start a sample to land on. One scene is prepared at two rates. Law 6 is the test:
    each sink's output is unchanged by the other's pulls.
 3. **A picture track.** The bouncing ball, presented once, with its thump.
 4. **Foldlight.** Add drifting clouds; then clouds, cat, theme and jump are
