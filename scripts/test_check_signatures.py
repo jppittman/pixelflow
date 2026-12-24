@@ -40,6 +40,9 @@ class Signatures(unittest.TestCase):
         wide = "fn f(a: A, b: B, c: C, d: D) {}"
         self.assertEqual(rules("#[cfg(test)]\nmod t { " + wide + " }"), [])
         self.assertEqual(rules('extern "C" ' + wide), [])
+        declared = 'unsafe extern "C" { fn f(a: A, b: B, c: C, d: D); }'
+        self.assertEqual(rules(declared), [])
+        self.assertEqual(rules(declared + "\n" + wide), [("f", "arguments")])
         for path in ("crate/tests/t.rs", "crate/benches/b.rs", "crate/src/x/tests.rs"):
             self.assertEqual(rules(wide, path), [], path)
 
