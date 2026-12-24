@@ -346,7 +346,7 @@ fn run_saturation_instrumented(
 
 /// Reconstruct per-application node/edge deltas from `Provenance`, post-hoc,
 /// per the module doc's three-step method. `seed_nodes`/`seed_edges` are the
-/// graph size right after `add_arena`, before any rewriting — the replay's
+/// graph size right after `insert`, before any rewriting — the replay's
 /// starting point. Returns the per-application samples plus the count of
 /// origin-recorded nodes that were later pruned from the final canonical
 /// structure and so excluded from every delta (see step 2's comment).

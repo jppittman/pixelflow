@@ -177,7 +177,7 @@ pub fn run_anytime_curve(
     // application budget rewriting an expression nobody asked about — making
     // the curve a function of the arena's allocation history rather than of
     // the expression. This used to be a precondition callers had to meet by
-    // compacting first, asserted here, because `EGraph::add_arena` inserted
+    // compacting first, asserted here, because `insert` inserted
     // every node of `arena` rather than the subtree reachable from `root`.
     // `egraph::insert` is reachable-only, so the property now holds by
     // construction and the budget is keyed on exactly what was inserted.
