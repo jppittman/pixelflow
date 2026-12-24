@@ -167,7 +167,7 @@ impl Group {
     /// name — a name this function doesn't know means `OpKind` grew a
     /// variant this table wasn't updated for, which is exactly the "a
     /// convention written in a comment is an invariant something else will
-    /// eventually break" failure mode CLAUDE.md names; better to panic here
+    /// eventually break" failure mode AGENTS.md names; better to panic here
     /// than silently drop the op into a wrong bucket.
     fn of_op_name(name: &str) -> Group {
         match name {

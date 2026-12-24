@@ -25,7 +25,7 @@
 //!
 //! **Ceilings, not pins.** Saturation is deterministic — budgets are
 //! deterministic functions of the input, so two machines cannot disagree
-//! (CLAUDE.md, "A kernel built differently on two machines?") — and an exact
+//! (AGENTS.md, "A kernel built differently on two machines?") — and an exact
 //! pin would therefore be legitimate. It would also have to be edited by
 //! every change that *improves* the number, which is how a pin stops being
 //! read and starts being rubber-stamped. A ceiling with ~10% headroom passes

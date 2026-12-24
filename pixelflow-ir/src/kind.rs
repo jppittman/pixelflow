@@ -336,7 +336,7 @@ impl OpKind {
     /// Whether folding this op on `args` would bake in a **platform-specific**
     /// answer.
     ///
-    /// The FP contract (CLAUDE.md, "Floating point at the edges") is hardware
+    /// The FP contract (AGENTS.md, "Floating point at the edges") is hardware
     /// semantics — but the hardwares disagree in specific places, so for these
     /// (op, operand) combinations the language promises nothing:
     ///

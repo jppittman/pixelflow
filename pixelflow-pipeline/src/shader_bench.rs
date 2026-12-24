@@ -464,7 +464,7 @@ fn plasma() -> Kernel {
 /// - Numerically ill-conditioned by construction, documented rather than
 ///   "fixed": `hash()`'s `fract(sin(d)*43758.547)` multiplies `sin(d)` by a
 ///   huge constant *before* subtracting `floor`, so any conforming
-///   evaluator's rounding latitude that CLAUDE.md's "Floating point at the
+///   evaluator's rounding latitude that AGENTS.md's "Floating point at the
 ///   edges" explicitly licenses (`MulAdd` fusing one rounding instead of
 ///   two; an e-graph-extracted form associating `Add(Mul,Mul)` differently)
 ///   is amplified past `floor`/`fract`'s cancellation into an output that

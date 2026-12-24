@@ -159,8 +159,8 @@ jobs:
       - name: Check failure reporting independently of WASM buildability
         run: python3 scripts/test_wasm_status.py
 
-  # Platform `#[cfg(...)]` is encapsulation, not sprinkle (CLAUDE.md, "Code
-  # Style"): it must gate a whole file/mod, or be a single-line dispatch item
+  # Platform `#[cfg(...)]` is encapsulation, not sprinkle
+  # (docs/process/STYLE.md): it must gate a whole file/mod, or be a single-line dispatch item
   # in mod.rs. A grep-and-line-scan check, not a build, so it's fast and
   # blocking like the other metadata jobs above -- and it's baselined against
   # ~200 pre-existing files so it only gates NEW violations, not a retroactive

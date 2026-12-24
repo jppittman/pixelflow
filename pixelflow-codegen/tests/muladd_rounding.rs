@@ -1,6 +1,6 @@
 //! `MulAdd`'s rounding form, asserted through compiled code.
 //!
-//! CLAUDE.md's platform-divergence table has a `MulAdd` row: one rounding
+//! AGENTS.md's platform-divergence table has a `MulAdd` row: one rounding
 //! from the hardware's FMA, on every tier — the floor is AVX2+FMA — whatever
 //! the register pressure. A multiply then an add rounds twice, and the two
 //! disagree on inputs like `mul_add(1.0000001, 4097.0, 4097.0)`. The folder

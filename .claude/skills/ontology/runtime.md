@@ -16,11 +16,11 @@
   `Delivery::{Blocking, Droppable}` split is deleted.
 - **Lives:** `actor_scheduler::Message<D, C, M>`, `ActorHandle::send`,
   `ActorScheduler` (`actor-scheduler/src/lib.rs`), `SendError::Timeout`
-  (`actor-scheduler/src/error.rs`), `doorbell.rs`, `spsc.rs`; CLAUDE.md
+  (`actor-scheduler/src/error.rs`), `doorbell.rs`, `spsc.rs`; AGENTS.md
   "Actor Model"; `docs/runtime/actor-scheduler-mealy-transducer.md`;
   `desloppify/rules/actor-lane-choice.json`. Today
   `.claude/agents/actor-scheduler.md` says Control "Never" blocks and has an
-  "Unbounded buffer", which contradicts CLAUDE.md and the crate's
+  "Unbounded buffer", which contradicts AGENTS.md and the crate's
   `SendError::Timeout`. The crate's own `Message` doc table says Control and
   Management blocking is "Unlimited" and Data "may drop if buffer
   overflows", and `ActorHandle::send`'s doc says it "Returns `Err` only if
@@ -59,4 +59,4 @@
 - **Lives:** `PlatformOps`, `DriverOut`
   (`pixelflow-runtime/src/display/ops.rs`), `display/drivers/`,
   `platform/{linux,macos}/`; `docs/runtime/2026-09-03-wayland-driver.md`;
-  CLAUDE.md "Platform Notes". The Wayland driver is unbuilt.
+  AGENTS.md "Platform Notes". The Wayland driver is unbuilt.

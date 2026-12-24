@@ -28,7 +28,7 @@
 //!   optimizer chose (fused or not), so the difference is a few ulps of the
 //!   sum of the terms' magnitudes. `1e-5` of it; `1e-4` for the two kernels
 //!   that sum thousands of terms;
-//! - `Recip` and `Rsqrt` (CLAUDE.md, "Floating point at the edges"): `rcpps`
+//! - `Recip` and `Rsqrt` (AGENTS.md, "Floating point at the edges"): `rcpps`
 //!   and `rsqrtps` are good to `1.5 * 2^-12`, `vrcp14ps` and `vrsqrt14ps` to
 //!   `2^-14`, so two tiers differ by at most `4.3e-4` of a term: `5e-4`;
 //! - `sin`/`cos`: the degree-11 Chebyshev polynomial is accurate to `6e-7`

@@ -18,7 +18,7 @@
 //! functions rather than types:
 //!
 //! 1. **Ray** — [`Ray::through_screen`] turns the pixel coordinate into a unit
-//!    direction. The observer is fixed at the origin (CLAUDE.md's Fixed
+//!    direction. The observer is fixed at the origin (AGENTS.md's Fixed
 //!    Observer), so a ray *is* its direction and a reflected ray is another
 //!    direction from the same origin: the world seen in a mirror is the world
 //!    seen along `R`, which is what the jet tier computed too.
@@ -306,7 +306,7 @@ impl Ray {
 ///
 /// The mask is the geometry's own predicate — a sphere's discriminant, a
 /// plane's finite positive `t` — and never a test on `t` alone: `t` is `NaN`
-/// for a miss under a square root, and `NaN > 0` is *true* on x86 (CLAUDE.md's
+/// for a miss under a square root, and `NaN > 0` is *true* on x86 (AGENTS.md's
 /// unordered `Gt`), so a mask read off it would light up the whole frame on
 /// one target and nothing on the other.
 #[derive(Clone)]
@@ -632,7 +632,7 @@ mod tests {
     /// The camera's rays are unit length.
     ///
     /// To 1e-3, not to the last bit: the optimizer is free to answer `x/√y`
-    /// with `x·rsqrt(y)`, and `rsqrt` is a ~12-bit estimate (CLAUDE.md's
+    /// with `x·rsqrt(y)`, and `rsqrt` is a ~12-bit estimate (AGENTS.md's
     /// "precision is on the table"). What is *not* on the table is the range,
     /// and a direction that is not unit length would put the sphere's `t` on a
     /// different scale entirely.

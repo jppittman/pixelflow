@@ -931,7 +931,7 @@ fn measure_exec_code(
 
     // `input_vectors` distinct starting points (audit H3): one call's columns
     // are no longer independently settable per lane — a coordinate is a
-    // lattice position now, `x = x0 + col`, not a free variable (CLAUDE.md
+    // lattice position now, `x = x0 + col`, not a free variable (AGENTS.md
     // "collapse is a fold") — so diversity comes from cycling the ORIGIN a
     // call starts at, one per group of `lanes` consecutive tuples, rather
     // than from setting every lane independently within one call.

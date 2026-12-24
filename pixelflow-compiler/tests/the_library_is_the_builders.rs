@@ -8,7 +8,7 @@
 //! `fract`, `hypot` and `clamp` are library, not primitives; `DX`, `DY`
 //! and the Hessian family are `Dwrt` chains, one per axis. Each is written
 //! once, in `pixelflow_ir::library`; a copy is a future divergence
-//! (CLAUDE.md). `kernel_raw!` keeps the lowered
+//! (AGENTS.md). `kernel_raw!` keeps the lowered
 //! shape, so each comparison is the front end's word and not the
 //! optimizer's. `fold_is_kernel_over.rs` pins the folds the same way.
 

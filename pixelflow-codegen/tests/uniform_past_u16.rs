@@ -1,7 +1,7 @@
 //! A uniform at a slot past what 16 bits index is read at its own slot.
 //!
 //! A kernel declaring more than 65,536 uniforms reads the last one, not slot 3:
-//! the control plane is 64-bit (CLAUDE.md), and a narrowed offset would compute
+//! the control plane is 64-bit (AGENTS.md), and a narrowed offset would compute
 //! a plausible value from the wrong argument on every backend.
 
 #![cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]

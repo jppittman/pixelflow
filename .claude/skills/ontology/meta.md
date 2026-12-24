@@ -44,7 +44,7 @@
   carrying numbers, integers and masks at once, a `Const` carrying metadata,
   and a label kept unique by naming convention. (`Args` bound by position was
   one until 2026-12-21.)
-- **Lives:** CLAUDE.md, "Denote before you build" and "Subtract before you
+- **Lives:** AGENTS.md, "Denote before you build" and "Subtract before you
   add"; `desloppify/rules/invariant-in-comment.json`.
 
 ### Control plane and data plane
@@ -61,7 +61,7 @@
   limit on what the language can say. `Fold`'s `u16` ends "capped a
   reduction at 65,535 terms … tuned on a psychedelic shader and broke on a
   glyph".
-- **Lives:** CLAUDE.md, "The control plane is 64-bit"; #1328;
+- **Lives:** AGENTS.md, "The control plane is 64-bit"; #1328;
   `desloppify/rules/control-plane-64-bit.json`. Today these are narrower than
   64 bits with no profiler reason:
   - `ExprId(pub u32)`, `BufferId(pub u16)`, `BufferIdentity(u32)` (justified
@@ -91,7 +91,6 @@
 - **Follows:** an `else` doing double duty is usually a fold that was not
   taken. `Box<dyn Trait>` pays the dispatch on every call. Thirty walkers
   that each match a case to read one property should call one method.
-- **Lives:** CLAUDE.md, "Fold before you dispatch" and "New implementation
-  of an existing category → trait first"; `docs/process/STYLE.md` (Code Structure
-  rule 3). `docs/process/STYLE.md` and `AGENTS.md` call the branch around an `If` "not
-  a violation": it changes the work done, never the value.
+- **Lives:** `docs/process/STYLE.md`, "Fold Before You Dispatch" and "New
+  Implementation of an Existing Category → Trait First". On the branch around
+  an `If`, it says the guards change the work done, never the value.

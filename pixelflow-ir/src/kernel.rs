@@ -920,7 +920,7 @@ impl Kernel {
     /// Returns [`Bits`], not `Kernel`, because the result is a bit pattern
     /// rather than a number: multiplying it by `2.0` is meaningless, and with
     /// one shared type that mistake compiles and yields plausible pixels. The
-    /// type is the enforcement — see "Denote before you build" in CLAUDE.md.
+    /// type is the enforcement — see "Denote before you build" in AGENTS.md.
     #[must_use]
     pub fn trunc_to_int(&self) -> Bits {
         Bits {

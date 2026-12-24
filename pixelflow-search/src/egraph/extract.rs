@@ -1293,7 +1293,7 @@ impl Selection {
     /// - an **`If`** hands up `R(m) ∪ (R(a) ∩ R(b))` and pays half the
     ///   effective cost of what is exclusive to one arm, `R(a) ∖ (R(m) ∪ R(b))`
     ///   and its mirror, rounded half up. A guard skips an arm's own block, and
-    ///   an arm owns what no other operand reads (CLAUDE.md, "`If` guards its
+    ///   an arm owns what no other operand reads (AGENTS.md, "`If` guards its
     ///   arms"). What an arm shares with its mask or the other arm runs
     ///   unguarded and is paid in full, once.
     ///

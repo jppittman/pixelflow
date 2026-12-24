@@ -1,6 +1,6 @@
 ---
 name: pixelflow-architecture
-description: Crate boundaries and design constraints of the pixelflow workspace (CLAUDE.md "Critical Constraints").
+description: Crate boundaries and design constraints of the pixelflow workspace (AGENTS.md "Critical Constraints").
 ---
 
 # PixelFlow architecture

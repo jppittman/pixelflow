@@ -388,7 +388,7 @@ pub fn build_rule_set(spec: &RuleSetSpec) -> Result<Vec<Box<dyn Rewrite>>, RuleS
 ///
 /// The three v3 base-only orders (`OrderMatchedBase`/`Shuffled`/
 /// `StaticReorder`) do not define a meaning for an inflated (`total > 62`)
-/// list — per CLAUDE.md's "no silent failures," a caller that reaches this
+/// list — per AGENTS.md's "no silent failures," a caller that reaches this
 /// function with one of them gets a loud panic, not a silently-ignored no-op.
 fn apply_order(rules: &mut [Box<dyn Rewrite>], order: RuleOrder) {
     match order {

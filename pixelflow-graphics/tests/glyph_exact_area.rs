@@ -113,7 +113,7 @@ const INKED: f64 = 1e-8;
 /// How far a statistic may move between two builds of the same renderer.
 ///
 /// The JIT's arithmetic differs by target — `MulAdd` may round once or
-/// twice, `Recip` is an estimate (CLAUDE.md's platform table) — so the
+/// twice, `Recip` is an estimate (AGENTS.md's platform table) — so the
 /// renderer's texels need not be the same bits everywhere. Measured for the
 /// exact-area renderer: the AVX2 and AVX-512 tiers agree on every row to
 /// the printed digit, and the atlas they bake is bit-identical

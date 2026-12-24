@@ -3,7 +3,7 @@
 //! A `Reduce` node used to carry these three as `Const(f32)` children — an
 //! `OpKind` reinterpreted through its discriminant, a binder slot, and a trip
 //! count, all as floats, decoded by four separate readers each with its own
-//! "malformed binder" fallback. CLAUDE.md lists that encoding among the places
+//! "malformed binder" fallback. AGENTS.md lists that encoding among the places
 //! where "the meaning lives in a comment instead of a type", and it is the
 //! reason `Reduce` could not enter an e-graph: a metadata child is an e-class
 //! like any other, so `Const(4.0)` naming the `Add` combiner is the *same
@@ -580,7 +580,7 @@ impl Fold {
     /// constructor — `Kernel::over` as much as `kernel!`'s lowering — is
     /// refused alike.
     ///
-    /// The ends are `u64`, the control plane's width (CLAUDE.md). This is
+    /// The ends are `u64`, the control plane's width (AGENTS.md). This is
     /// their domain, not their width: the lane is the narrower of the two,
     /// and no width lifts it.
     pub const EXACT_BOUND: u64 = 1 << f32::MANTISSA_DIGITS;

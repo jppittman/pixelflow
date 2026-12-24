@@ -4,7 +4,7 @@
 clippy enforces what it can: no bool parameters, no lint suppressed without a
 reason, and a hard limit on the argument count. What it cannot see is how that
 limit is dodged, or how close to it everything sits. These rules are the rest
-(CLAUDE.md, "Code Style"; docs/process/STYLE.md):
+(docs/process/STYLE.md, "Functions and APIs"):
 
   arguments   a function takes 4 or more parameters, not counting `self`. A
               parameter that destructures a tuple counts once for each part:
@@ -47,8 +47,8 @@ HEADER = """\
 # nothing.
 DENOTE = """
 Parameters that travel together are usually one thing nobody has named. Before
-grouping them, say what that thing is: a struct called `FooParams` is the same
-clump with a lid on.
+grouping them, say what that thing is: a struct that only shortens the list is
+the same clump with a lid on.
   docs/DENOTATION.md                              what already has a name here
   .claude/skills/denotational-design/SKILL.md     how to find the missing one"""
 

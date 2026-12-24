@@ -2,7 +2,7 @@
 //!
 //! Mirrors `optimizer_laws.rs`'s G4
 //! (`observation_is_optional_and_does_not_move_the_budget`) for the same
-//! reason: CLAUDE.md's budget-determinism guarantee ("the same kernel
+//! reason: AGENTS.md's budget-determinism guarantee ("the same kernel
 //! compiles to the same code") has to hold whether or not a diagnostic
 //! feature happens to be compiled in and switched on — an instrument is
 //! optional only if attaching it cannot change what the instrumented thing
