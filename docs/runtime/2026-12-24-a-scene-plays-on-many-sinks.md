@@ -62,7 +62,8 @@ A **channel** is one component of a value: red, or left. It is not a track.
    `fade(w, a, b) = ((1−w)·gₐ + w·g_b, (1−w)·fₐ + w·f_b)`. It holds for any two
    clips, including ones that duck or cover what is beneath.
 6. **Sinks only observe.** What a sink shows is `scene(t)` on its lattice,
-   whatever other sinks exist and however often they sample.
+   whatever other sinks exist and however often they sample. A law about
+   meaning: when the device makes it seen or heard is the device's.
 7. **Tracks are independent.** A track with a 40-second loop above one with a
    1-second loop is two loops. Nothing has the combined period.
 
@@ -92,6 +93,19 @@ sound:   a thump that starts where p = 0
 
 **Routing is choosing a scene.** A sink is given the scene it samples. Main
 and cue mixes are two scenes sharing tracks. There is no routing graph.
+
+**A delay is a shift in time, and it goes on the thing that is late.**
+`delay(d, x)(t) = x(t − d)` works on a clip, a track or a scene, and gives
+back the same kind of thing. An echo is a delayed clip on a second track.
+
+Hardware lag is not a policy the scene has to choose. Every sink plays
+everything, and a slow device is heard late. To line up a window with
+Bluetooth headphones, give the window the scene delayed by the difference. A
+track is shared, so delaying the track would move both and leave the gap.
+
+A sink samples only times that have passed. A block of sound covers the block
+of time just ended, so no start can land in a part already drawn. That costs
+at most one block of lag, the same for every start.
 
 **Live and looped tracks mix like any others.** Foldlight's sky is
 still today. Drifting clouds in it would be a loop. The cat is a clip whose
@@ -166,11 +180,6 @@ What the model removes or renames:
 
 ## 8. Open
 
-- **When is "now"?** A sink with a long buffer has already drawn the next few
-  milliseconds, and Bluetooth headphones a good deal more. Either a start waits
-  for the slowest sink, and a jump sound lags, or it is immediate, and slow
-  sinks miss its attack. Proposed: immediate by default, and a caller that
-  wants sinks aligned presents at a later time.
 - **Two device clocks drift.** Each sink needs a map from its clock to the
   timeline, corrected as it runs, without an audible jump.
 - **Choosing a clip without compiling.** Clips are bound before they are
