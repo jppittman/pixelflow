@@ -2,7 +2,7 @@
 //! the enclosing reduction so two independent loops using the same binder
 //! slot cannot appear to share it.
 use crate::egraph::{CostFunction, CostModel};
-use pixelflow_ir::operations::{OperationMatrix, ROWS, visit_fold_work};
+use pixelflow_ir::operations::{MatrixError, OperationMatrix, ROWS, RowTotals, visit_fold_work};
 use pixelflow_ir::{ExprArena, ExprData, LatticeShape, Node, SideTable, Variance, variance};
 
 pub(super) struct Work<'a> {
@@ -110,36 +110,36 @@ impl Frequencies {
     #[must_use]
     pub fn price(self, counts: &OperationMatrix, hardware: &CostModel) -> u128 {
         self.contract(row_costs(counts, hardware))
+            .expect("scheduled arithmetic cost exceeds u128")
     }
 
-    fn contract(self, rows: [u128; ROWS.len()]) -> u128 {
+    /// Reprice four bound rows at these frequencies. The rows may come
+    /// from a [specialized matrix](pixelflow_ir::operations::SymbolicRows).
+    ///
+    /// # Errors
+    /// Returns [MatrixError::Overflow] if the scheduled work exceeds u128.
+    pub fn contract(self, rows: RowTotals) -> Result<u128, MatrixError> {
         self.0
             .into_iter()
             .zip(rows)
             .try_fold(0u128, |total, (visits, units)| {
                 total.checked_add(units.checked_mul(u128::from(visits))?)
             })
-            .expect("scheduled arithmetic cost exceeds u128")
+            .ok_or(MatrixError::Overflow)
     }
 }
 
-fn row_costs(counts: &OperationMatrix, hardware: &CostModel) -> [u128; ROWS.len()] {
-    ROWS.map(|axes| {
-        counts
-            .row(axes)
-            .iter()
-            .try_fold(0u128, |sum, (op, &n)| {
-                sum.checked_add(n.checked_mul(hardware.cost(op) as u128)?)
-            })
-            .expect("operation row cost exceeds u128")
-    })
+fn row_costs(counts: &OperationMatrix, hardware: &CostModel) -> RowTotals {
+    counts
+        .contract(hardware.costs())
+        .expect("operation row cost exceeds u128")
 }
 
 /// A tile's live arithmetic and its dot products at the current operation
 /// prices. Different targets can compare traversals without another DAG walk.
 pub struct TileWork {
     counts: OperationMatrix,
-    units: [u128; ROWS.len()],
+    units: RowTotals,
 }
 
 impl TileWork {
@@ -163,7 +163,9 @@ impl TileWork {
     /// Price execution at the supplied visit frequencies.
     #[must_use]
     pub fn price(&self, visits: Frequencies) -> u128 {
-        visits.contract(self.units)
+        visits
+            .contract(self.units)
+            .expect("scheduled arithmetic cost exceeds u128")
     }
 }
 

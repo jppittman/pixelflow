@@ -310,6 +310,41 @@ misleading anchor, a singular origin, a discontinuity and both budgets.
 
 ### Bind-time scope
 
+[OperationSummary::symbolic](../../pixelflow-ir/src/operations.rs) retains
+the selected projection and a factored matrix over all direct uniform
+endpoints. For a rectangular reduction with trip count `n`, its matrix is
+
+```text
+n × (body + sum(index-dependent child matrices)) + max(n − 1, 0) × combine
+```
+
+Closed children keep their own charge. A nested body may thus contribute
+`N × M` operations while its inner combiner contributes `N × max(M − 1, 0)`.
+This is piecewise polynomial in the bounds. Binding reads each required
+uniform identity once and uses the language's range and stride rules.
+A missing or invalid count, a computed or triangular bound, or a count
+overflow returns an error. Reprice the bound matrix through `Frequencies`
+without reopening the expression. This interface leaves the choice of
+schedule and any explicit trip estimates to its caller.
+
+When the target is known before binding, `matrix.contract(model.costs())`
+multiplies the fixed, step and combine coefficients by the operation
+weight vector once. [SymbolicRows](../../pixelflow-ir/src/operations.rs)
+then evaluates the same fold recurrence on four scalar rows. Each call to
+`bind` resolves the uniform identities once. Apply
+[Frequencies::contract](../../pixelflow-search/src/runtime/tiles/work.rs)
+to those rows for each candidate traversal or extent. Neither step reads
+the expression or visits operation columns. Weighted rows and scheduled
+totals use checked `u128` arithmetic.
+
+The [two-bound test](../../pixelflow-search/tests/symbolic_prices.rs)
+compares evaluating `sum_i<N sum_j<M (X*i)*j` on every row with filling an
+exact X strip on an 8 × 3 grid. The neutral target and decision matrix
+prefer direct evaluation at (4, 3) and (3, 4). At (4, 4), direct work
+costs 3,840 units and the strip costs 3,720 including eight stores,
+32 retained bytes and 24 reads. These are model predictions. The test
+compares scores without installing an execution policy.
+
 [Uniform strip specialization](../../pixelflow-search/src/runtime/tiles/uniform_strip.rs)
 currently accepts one X-only fold over `0..N`. The [end-to-end
 test](../../pixelflow-core/tests/uniform_strip.rs) prepares the entries
@@ -323,7 +358,9 @@ and compiler search budgets remain separate concerns.
 Run the checks with
 
 ```sh
+cargo test -p pixelflow-ir --test operations
 cargo test -p pixelflow-search --lib runtime::tiles
+cargo test -p pixelflow-search --test symbolic_prices
 cargo test -p pixelflow-pipeline --test separation -- --nocapture
 cargo test -p pixelflow-core --test uniform_strip
 ```
