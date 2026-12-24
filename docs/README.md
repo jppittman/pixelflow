@@ -76,6 +76,7 @@ A live document is one that still decides something. Its status is one of the te
 
 - [`runtime/2026-09-03-wayland-driver.md`](runtime/2026-09-03-wayland-driver.md) — `Proposed`. Proposes a Wayland display driver on wayland-client with a staged DriverOut; phase 1 spike done, phases 2-5 unbuilt and undecided.
 - [`runtime/2026-12-11-zero-copy-presentation.md`](runtime/2026-12-11-zero-copy-presentation.md) — `Proposed`. The original presentation proposal. See the [Linux](../pixelflow-runtime/src/platform/linux/intent.md) and [macOS](../pixelflow-runtime/src/platform/macos/intent.md) drivers for current MIT-SHM and IOSurface support.
+- [`docs/runtime/2026-12-24-one-run-queue.md`](runtime/2026-12-24-one-run-queue.md) — `Current`. One queue for every actor that does not block, and the rules for living on it.
 - [`docs/runtime/actor-scheduler-mealy-transducer.md`](runtime/actor-scheduler-mealy-transducer.md) — `Plan of record`. The original design for returning effects from Mealy transducers. The [scheduler guide](../actor-scheduler/README.md) covers the current separation between composition and priority lanes.
 - [`docs/runtime/pixelflow-runtime-engine-mesh-migration.md`](runtime/pixelflow-runtime-engine-mesh-migration.md) — `Plan of record`. Engine-to-mesh runtime plan: rollout steps 1-3 and most of 5 are in the tree, but EngineHandler, the driver/PlatformOps conversion and the Known-unsettled items remain open.
 

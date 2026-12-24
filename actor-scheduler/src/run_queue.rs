@@ -18,12 +18,13 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
 
-use crate::mealy::{Inbox, Node, PortTarget, Step, Transducer, Wiring};
+use crate::mealy::{Inbox, Lane, Lanes, Node, PortTarget, Step, Transducer, Wiring};
+use crate::sharded::InboxBuilder;
 use crate::spsc::{SpscReceiver, SpscSender, TrySendError, spsc_channel};
-use crate::{SchedulerParams, SendError, Waker, WorkerSpawner};
+use crate::{ActorHandle, SchedulerParams, SendError, Waker, WorkerSpawner};
 
 /// An actor with its mailbox: what waits in the queue and what a worker runs.
 pub trait Run: Send {
@@ -46,7 +47,31 @@ where
 /// and the last to leave drops every mailbox.
 pub struct RunQueue(Arc<Shared>);
 
+/// Threads for [`RunQueue::shared`]. They live as long as the process.
+struct Threads;
+
+impl WorkerSpawner for Threads {
+    fn spawn(&self, worker: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new()
+            .name("run-queue".into())
+            .spawn(worker)
+            .expect("start a run queue worker");
+    }
+}
+
 impl RunQueue {
+    /// The queue every mailbox in the process shares, with a worker for each core.
+    ///
+    /// It never closes. A mailbox leaves when its senders are gone or its [`Seat`] is dropped.
+    #[must_use]
+    pub fn shared() -> &'static Self {
+        static SHARED: LazyLock<RunQueue> = LazyLock::new(|| {
+            let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+            RunQueue::new(cores, Threads)
+        });
+        &SHARED
+    }
+
     /// Start `workers` threads on an empty queue.
     pub fn new(workers: usize, host: impl WorkerSpawner) -> Self {
         assert!(workers > 0, "a run queue needs a worker");
@@ -70,6 +95,7 @@ impl RunQueue {
         Place(Arc::new(Slot {
             queue: Arc::clone(&self.0),
             at: AtomicU8::new(RESTING),
+            evicted: AtomicBool::new(false),
             node: Mutex::new(None),
         }))
     }
@@ -99,17 +125,44 @@ impl Place {
     }
 
     /// Occupy the place. The first turn comes without a wake, since messages may be waiting.
-    pub fn start(self, node: impl Run + 'static) {
+    pub fn start(self, node: impl Run + 'static) -> Seat {
         let mut state = self.0.queue.lock();
         if state.closed {
             // Dropped after the lock: a mailbox closes its own channels, which wakes others.
             drop(state);
-            return;
+            return Seat(None);
         }
         *self.0.node() = Some(Box::new(node));
         state.slots.push(Arc::clone(&self.0));
         drop(state);
         self.0.wake();
+        Seat(Some(self.0))
+    }
+}
+
+/// An occupied place. Dropping it evicts the mailbox: a turn already running finishes, then a
+/// worker drops the actor and its inboxes with whatever is still in them.
+#[must_use = "dropping the seat evicts the mailbox"]
+pub struct Seat(Option<Arc<Slot>>);
+
+impl Seat {
+    /// Give up the right to evict. The mailbox stays until it has no senders left.
+    pub fn keep(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        if let Some(slot) = &self.0 {
+            slot.evict();
+        }
+    }
+}
+
+impl std::fmt::Debug for Seat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Seat").finish_non_exhaustive()
     }
 }
 
@@ -196,6 +249,8 @@ const RUNNING: u8 = 2;
 pub(crate) struct Slot {
     queue: Arc<Shared>,
     at: AtomicU8,
+    /// Set before the wake that brings a worker to drop the mailbox.
+    evicted: AtomicBool,
     /// Never contended: only the worker that made `at` `RUNNING` looks inside.
     node: Mutex<Option<Box<dyn Run>>>,
 }
@@ -218,6 +273,12 @@ impl Slot {
         }
     }
 
+    /// Have a worker drop the mailbox instead of running it.
+    pub(crate) fn evict(self: &Arc<Self>) {
+        self.evicted.store(true, Ordering::Release);
+        self.wake();
+    }
+
     fn node(&self) -> MutexGuard<'_, Option<Box<dyn Run>>> {
         self.node.lock().expect("an actor panicked")
     }
@@ -227,7 +288,11 @@ impl Slot {
         self.at.swap(RUNNING, Ordering::AcqRel);
         CURRENT.set(Some(Arc::clone(&self)));
         let mut node = self.node();
-        let step = node.as_mut().map_or(Step::Idle, |node| node.poll());
+        let step = match node.as_mut() {
+            None => Step::Idle,
+            Some(_) if self.evicted.load(Ordering::Acquire) => Step::Halted,
+            Some(node) => node.poll(),
+        };
         let finished = if step == Step::Halted {
             node.take()
         } else {
@@ -265,16 +330,17 @@ impl Slot {
 /// before the message lands.
 pub struct GreenSender<T> {
     tx: SpscSender<T>,
-    // Declared after `tx`, so the channel has closed by the time this wakes.
-    waker: WakeOnDrop,
+    waker: LastWake,
     params: SchedulerParams,
 }
 
-struct WakeOnDrop(Waker);
+/// A sender's hold on the mailbox it feeds. Declared after the lanes it goes with, so that they
+/// have closed by the time this wakes the mailbox to find out.
+pub(crate) struct LastWake(pub(crate) Waker);
 
-impl Drop for WakeOnDrop {
+impl Drop for LastWake {
     fn drop(&mut self) {
-        self.0.wake();
+        self.0.wake_mailbox();
     }
 }
 
@@ -293,7 +359,7 @@ impl<T> GreenSender<T> {
         params.validate();
         Self {
             tx,
-            waker: WakeOnDrop(waker),
+            waker: LastWake(waker),
             params,
         }
     }
@@ -325,6 +391,63 @@ impl<T> PortTarget<T> for GreenSender<T> {
 impl<T> std::fmt::Debug for GreenSender<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GreenSender").finish_non_exhaustive()
+    }
+}
+
+/// Registers the producers of an actor that will run in a [`RunQueue`].
+///
+/// The counterpart of [`ActorBuilder`](crate::ActorBuilder), whose actor has a thread. The
+/// [`ActorHandle`]s are the same type, so a producer cannot tell which it is sending to.
+/// `Message::Shutdown` evicts the mailbox.
+pub struct MailboxBuilder<D, C, M> {
+    place: Place,
+    data: InboxBuilder<D>,
+    control: InboxBuilder<C>,
+    management: InboxBuilder<M>,
+    params: SchedulerParams,
+}
+
+impl<D, C, M> MailboxBuilder<D, C, M> {
+    /// Give each producer room for `data_capacity` data messages.
+    #[must_use]
+    pub fn new(place: Place, data_capacity: usize, params: SchedulerParams) -> Self {
+        params.validate();
+        Self {
+            place,
+            data: InboxBuilder::new(data_capacity),
+            control: InboxBuilder::new(params.control_mgmt_buffer_size),
+            management: InboxBuilder::new(params.control_mgmt_buffer_size),
+            params,
+        }
+    }
+
+    /// Register a producer, with a ring of its own in every lane.
+    pub fn add_producer(&mut self) -> ActorHandle<D, C, M> {
+        ActorHandle {
+            tx_data: self.data.add_producer(),
+            tx_control: self.control.add_producer(),
+            tx_mgmt: self.management.add_producer(),
+            waker: LastWake(self.place.waker()),
+            params: self.params,
+        }
+    }
+
+    /// Start the actor. It takes its lanes by priority.
+    pub fn start<T, W>(self, actor: T, wiring: W) -> Seat
+    where
+        T: Transducer<Input = Lane<C, M, D>, Output: Send> + Send + 'static,
+        W: Wiring<Out = T::Output> + Send + 'static,
+        D: Send + 'static,
+        C: Send + 'static,
+        M: Send + 'static,
+    {
+        let lanes = Lanes {
+            control: self.control.build(),
+            management: self.management.build(),
+            data: self.data.build(),
+        };
+        self.place
+            .start(Node::new(actor, lanes.by_priority(self.params), wiring))
     }
 }
 

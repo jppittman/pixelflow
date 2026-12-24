@@ -3,7 +3,8 @@
 use actor_scheduler::mealy::{Flush, Lanes, NoLane, Node, Transducer, Wiring, send_port};
 use actor_scheduler::spsc::{SpscReceiver, spsc_channel};
 use actor_scheduler::{
-    GreenSender, Handler, HandlerError, RunQueue, SchedulerParams, Stateful, green_channel,
+    ActorHandle, GreenSender, Handler, HandlerError, MailboxBuilder, Message, RunQueue,
+    SchedulerParams, Stateful, green_channel,
 };
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -50,16 +51,18 @@ where
 {
     let place = queue.place();
     let (tx, data) = green_channel(capacity, place.waker());
-    place.start(Node::new(
-        Stateful::new(Fold, Sum(0)),
-        Lanes {
-            control: NoLane::new(),
-            management: NoLane::new(),
-            data,
-        }
-        .by_priority(SchedulerParams::DEFAULT),
-        To(target),
-    ));
+    place
+        .start(Node::new(
+            Stateful::new(Fold, Sum(0)),
+            Lanes {
+                control: NoLane::new(),
+                management: NoLane::new(),
+                data,
+            }
+            .by_priority(SchedulerParams::DEFAULT),
+            To(target),
+        ))
+        .keep();
     tx
 }
 
@@ -181,7 +184,9 @@ fn a_deep_mailbox_does_not_hold_up_a_shallow_one() {
                 tx.send(()).expect("room");
             }
             let go = Arc::clone(&go);
-            place.start(Node::new(Named { name, go }, data, Say(said_tx.clone())));
+            place
+                .start(Node::new(Named { name, go }, data, Say(said_tx.clone())))
+                .keep();
             tx
         };
         let turn = || {
@@ -227,16 +232,18 @@ fn a_place_taken_after_closing_is_empty() {
         let (seen_tx, seen) = mpsc::channel();
         let (_tx, data) = green_channel(4, place.waker());
         drop(queue);
-        place.start(Node::new(
-            Stateful::new(Fold, Sum(0)),
-            Lanes {
-                control: NoLane::new(),
-                management: NoLane::new(),
-                data,
-            }
-            .by_priority(SchedulerParams::DEFAULT),
-            To(seen_tx),
-        ));
+        place
+            .start(Node::new(
+                Stateful::new(Fold, Sum(0)),
+                Lanes {
+                    control: NoLane::new(),
+                    management: NoLane::new(),
+                    data,
+                }
+                .by_priority(SchedulerParams::DEFAULT),
+                To(seen_tx),
+            ))
+            .keep();
         assert_eq!(seen.try_recv(), Err(mpsc::TryRecvError::Disconnected));
     });
 }
@@ -262,6 +269,57 @@ fn sending_to_a_stuck_mailbox_times_out() {
             Err(actor_scheduler::SendError::Timeout)
         ));
     });
+}
+
+/// Dropping the seat drops the actor and its wiring, although a sender is still there.
+#[test]
+fn a_mailbox_leaves_with_its_seat() {
+    let place = RunQueue::shared().place();
+    let (seen_tx, seen) = mpsc::channel();
+    let mut builder = MailboxBuilder::new(place, 4, SchedulerParams::DEFAULT);
+    let tx: ActorHandle<u64, !, !> = builder.add_producer();
+    let seat = builder.start(Stateful::new(Fold, Sum(0)), To(seen_tx));
+    tx.send(Message::Data(3)).expect("seated");
+    assert_eq!(seen.recv_timeout(SOON), Ok(fold(0, 3)));
+    drop(seat);
+    assert_eq!(
+        seen.recv_timeout(SOON),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
+    assert!(tx.send(Message::Data(4)).is_err(), "nobody is there");
+}
+
+/// `Message::Shutdown` evicts, even when it comes before the actor does.
+#[test]
+fn a_shutdown_sent_early_still_evicts() {
+    let place = RunQueue::shared().place();
+    let (seen_tx, seen) = mpsc::channel();
+    let mut builder = MailboxBuilder::new(place, 4, SchedulerParams::DEFAULT);
+    let tx: ActorHandle<u64, !, !> = builder.add_producer();
+    tx.send(Message::Shutdown).expect("a latch");
+    builder
+        .start(Stateful::new(Fold, Sum(0)), To(seen_tx))
+        .keep();
+    assert_eq!(
+        seen.recv_timeout(SOON),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
+}
+
+/// The mailbox finishes once its last producer is gone, and not before.
+#[test]
+fn every_producer_of_a_mailbox_is_heard() {
+    let place = RunQueue::shared().place();
+    let (seen_tx, seen) = mpsc::channel();
+    let mut builder = MailboxBuilder::new(place, 4, SchedulerParams::DEFAULT);
+    let producers: [ActorHandle<u64, !, !>; 3] = std::array::from_fn(|_| builder.add_producer());
+    builder
+        .start(Stateful::new(Fold, Sum(0)), To(seen_tx))
+        .keep();
+    for tx in producers {
+        tx.send(Message::Data(1)).expect("seated");
+    }
+    assert_eq!(seen.iter().count(), 3);
 }
 
 fn receive(rx: &mut SpscReceiver<u64>, count: u64) -> Vec<u64> {

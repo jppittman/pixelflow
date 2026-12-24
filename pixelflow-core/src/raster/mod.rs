@@ -350,7 +350,9 @@ impl Rasterizers {
         self.actors.extend((self.actors.len()..count).map(|_| {
             let place = queue.place();
             let (tx, loans) = green_channel(2, place.waker());
-            place.start(Node::new(Rasterizer, Bands { loans, loan: None }, Drawn));
+            place
+                .start(Node::new(Rasterizer, Bands { loans, loan: None }, Drawn))
+                .keep();
             tx
         }));
     }

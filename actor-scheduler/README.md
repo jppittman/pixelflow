@@ -191,7 +191,7 @@ A `RunQueue` is one queue of runnable mailboxes shared by its worker threads.
 let queue = RunQueue::new(workers, spawner);
 let place = queue.place();
 let (tx, rx) = green_channel(64, place.waker());
-place.start(Node::new(actor, rx, wiring));
+let seat = place.start(Node::new(actor, rx, wiring));
 ```
 
 A worker takes the mailbox at the front, runs one message, and puts the mailbox at the back if
@@ -209,7 +209,12 @@ drains. Nothing spins.
 Nothing preempts either. A long message delays everyone by its length, and an actor that blocks
 holds a worker, so give a blocking actor its own thread.
 
-Dropping the `RunQueue` stops the workers after their current message and drops every mailbox.
+`RunQueue::shared()` is the queue for the whole process. It never closes. Starting a mailbox
+returns its `Seat`, and dropping the seat evicts the mailbox. `Seat::keep` leaves it until its
+senders are gone. `MailboxBuilder` starts one that several `ActorHandle`s feed. See
+[one run queue](../docs/runtime/2026-12-24-one-run-queue.md) for what an actor there must not do.
+
+Dropping any other `RunQueue` stops the workers after their current message and drops every mailbox.
 
 The full design and its non-goals are recorded in
 [`docs/runtime/actor-scheduler-mealy-transducer.md`](../docs/runtime/actor-scheduler-mealy-transducer.md).

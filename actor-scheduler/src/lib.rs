@@ -135,13 +135,14 @@ use error::DrainStatus;
 pub use error::{HandlerError, HandlerResult, SendError};
 pub use handler::{Handler, Stateful};
 pub use params::SchedulerParams;
-pub use run_queue::{GreenSender, Place, Run, RunQueue, green_channel};
+pub use run_queue::{GreenSender, MailboxBuilder, Place, Run, RunQueue, Seat, green_channel};
 pub use spsc::TrySendError;
 
 // Re-export macros from the proc-macro crate
 pub use actor_scheduler_macros::{ports, troupe};
 
 use doorbell::{Chime, Doorbell, Ring};
+use run_queue::LastWake;
 use sharded::{InboxBuilder, ShardedInbox};
 use spsc::SpscSender;
 use std::sync::Arc;
@@ -559,11 +560,13 @@ impl<D, C, M> ActorBuilder<D, C, M> {
     /// Call this once per producer during initialization, before [`build`](Self::build).
     pub fn add_producer(&mut self) -> ActorHandle<D, C, M> {
         ActorHandle {
-            doorbell: self.doorbell_ring.clone(),
             tx_data: self.data_inbox.add_producer(),
             tx_control: self.control_inbox.add_producer(),
             tx_mgmt: self.mgmt_inbox.add_producer(),
-            wake_handler: self.wake_handler.clone(),
+            waker: LastWake(Waker(Wakes::Thread {
+                doorbell: self.doorbell_ring.clone(),
+                handler: self.wake_handler.clone(),
+            })),
             params: self.params,
         }
     }
@@ -661,18 +664,15 @@ pub struct ActorHandle<D, C, M> {
     tx_control: SpscSender<C>,
     tx_mgmt: SpscSender<M>,
     // Drop after the lanes so the last wake observes their disconnection.
-    doorbell: Ring,
-    // Optional custom wake handler for platform-specific wake mechanisms
-    wake_handler: Option<Arc<dyn WakeHandler>>,
+    waker: LastWake,
     // Tunable parameters for backoff/retry behavior
     params: SchedulerParams,
 }
 
-// Manual Debug implementation - wake_handler is opaque (trait object)
 impl<D, C, M> std::fmt::Debug for ActorHandle<D, C, M> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ActorHandle")
-            .field("has_wake_handler", &self.wake_handler.is_some())
+            .field("waker", &self.waker.0)
             .finish_non_exhaustive()
     }
 }
@@ -787,11 +787,16 @@ impl<D, C, M> ActorHandle<D, C, M> {
                 // consumer blocked inside an OS wait (`handle_os`) that the waker
                 // interrupts must find the latch already set, or it would re-enter the wait
                 // with nothing left to re-wake it.
-                if !self.doorbell.shutdown() {
-                    return Err(SendError::Disconnected);
-                }
-                if let Some(waker) = &self.wake_handler {
-                    waker.wake();
+                match &self.waker.0.0 {
+                    Wakes::Thread { doorbell, handler } => {
+                        if !doorbell.shutdown() {
+                            return Err(SendError::Disconnected);
+                        }
+                        if let Some(handler) = handler {
+                            handler.wake();
+                        }
+                    }
+                    Wakes::Mailbox(slot) => slot.evict(),
                 }
             }
         };
@@ -880,11 +885,17 @@ impl<D, C, M> ActorHandle<D, C, M> {
     /// sending NSEvent on macOS): state first, mechanisms second, so a
     /// consumer the mechanism rouses always finds the state already set.
     fn wake(&self) {
-        if !self.doorbell.ring() {
-            panic!("Doorbell abandoned - scheduler dropped unexpectedly");
-        }
-        if let Some(waker) = &self.wake_handler {
-            waker.wake();
+        match &self.waker.0.0 {
+            Wakes::Thread { doorbell, handler } => {
+                assert!(
+                    doorbell.ring(),
+                    "Doorbell abandoned - scheduler dropped unexpectedly"
+                );
+                if let Some(handler) = handler {
+                    handler.wake();
+                }
+            }
+            Wakes::Mailbox(slot) => slot.wake(),
         }
     }
 }
@@ -934,6 +945,13 @@ impl Waker {
         Self(Wakes::Mailbox(slot))
     }
 
+    /// Wake a mailbox. A thread learns that a sender is gone from its doorbell instead.
+    pub(crate) fn wake_mailbox(&self) {
+        if let Wakes::Mailbox(slot) = &self.0 {
+            slot.wake();
+        }
+    }
+
     /// Signal the actor that it has work.
     ///
     /// Never blocks and never fails. The doorbell is a level, so repeated wakes coalesce
@@ -970,10 +988,7 @@ impl<D, C, M> ActorHandle<D, C, M> {
     /// Hand one to anything that can make this actor runnable without sending it a message.
     #[must_use]
     pub fn waker(&self) -> Waker {
-        Waker(Wakes::Thread {
-            doorbell: self.doorbell.clone(),
-            handler: self.wake_handler.clone(),
-        })
+        self.waker.0.clone()
     }
 }
 
