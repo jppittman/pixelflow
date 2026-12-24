@@ -51,22 +51,12 @@ struct ActorSpec {
 ///
 /// # Syntax
 ///
-/// ```ignore
+/// ```text
 /// troupe! {
 ///     actor_name: ActorType,
 ///     actor_name: ActorType [main],      // runs on calling thread
 ///     actor_name: ActorType [expose],    // handle exposed to parent
 ///     actor_name: ActorType [main, expose], // both
-/// }
-/// ```
-///
-/// # Example
-///
-/// ```ignore
-/// troupe! {
-///     engine: EngineActor [expose],
-///     vsync: VsyncActor,
-///     display: DisplayActor [main],
 /// }
 /// ```
 ///
@@ -536,7 +526,7 @@ fn parse_port_kind(group_str: &str, port: &str) -> PortKind {
 ///
 /// # Syntax
 ///
-/// ```ignore
+/// ```text
 /// ports! {
 ///     App {
 ///         engine: Render,        // parks the actor when full — the only delivery kind

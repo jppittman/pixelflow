@@ -1,15 +1,19 @@
 //! `include_svg!`: an SVG document as a PixelFlow kernel whose compile was
 //! done at build time and linked into the binary.
 //!
-//! ```ignore
+//! ```
+//! use pixelflow_core::{Kernel, Lattice};
+//! use pixelflow_graphics::Rgba8;
+//! use pixelflow_graphics::colors::Rgba;
 //! use pixelflow_graphics::svg::Svg;
 //! use pixelflow_svg::include_svg;
 //!
-//! static LOGO: Svg = include_svg!("assets/logo.svg", scale = 2.0);
+//! static LOGO: Svg = include_svg!("tests/assets/square.svg", scale = 2.0);
 //!
 //! // A field like any other: place it, compose it, compile the scene.
-//! let sprite = LOGO.at(u, v).over(&background);
-//! let frame = lattice.compile_scene_with(&sprite, [angle], Some(Automatic { frames }))?;
+//! let sprite = LOGO.at(Kernel::x(), Kernel::y()).over(&Rgba::rgb(0xffffff));
+//! let pixels = Lattice::new(LOGO.extent()).bake(&sprite.packed_for::<Rgba8>());
+//! # drop(pixels);
 //! ```
 //!
 //! **What the expansion is.** A `pixelflow_graphics::svg::Svg`: the

@@ -55,7 +55,7 @@
 //! which is emission's because it writes `::pixelflow_core::__macro` paths
 //! with emission's snippets.
 //!
-//! ```ignore
+//! ```text
 //! /// Implemented by `emit::emit_kernel`.
 //! trait Emit {
 //!     /// The tokens that rebuild `analyzed`'s kernels at load time. Closure form: an expression, a

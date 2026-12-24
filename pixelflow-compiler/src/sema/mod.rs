@@ -104,7 +104,7 @@
 //! or private. Every fallible entry returns `syn::Result`, `Err` a
 //! `syn::Error` spanned at the construct.
 //!
-//! ```ignore
+//! ```text
 //! /// Implemented by `sema::analyze` and the types below.
 //! trait Analyze {
 //!     /// `def` checked and its consts evaluated: every name bound in scope; every expression

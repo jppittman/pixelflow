@@ -238,20 +238,12 @@ pub enum DisplayData {
     ///
     /// **Receiver**: Promises to:
     /// 1. Blit the frame to the native window identified by `window.id`
-    /// 2. Return the `Window` via `PresentComplete` for reuse
+    /// 2. Keep the `Window` for reuse, handing it out on [`DisplayMgmt::RequestWindow`]
     /// 3. NOT block the sender (use backpressure if buffer full)
     ///
     /// # Arguments
     ///
     /// - `window`: The window with its rendered frame buffer
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// // Render into window.frame...
-    /// tx.send(Message::Data(DisplayData::Present { window }))?;
-    /// // Window is returned via PresentComplete after blitting
-    /// ```
     Present { window: Window },
     /// Submit a filled audio block to an open audio sink.
     ///
@@ -296,15 +288,6 @@ pub enum DisplayControl {
     ///
     /// - `id`: Window identifier
     /// - `title`: New title string (UTF-8)
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// tx.send(Message::Control(DisplayControl::SetTitle {
-    ///     id: window_id,
-    ///     title: "My Application - Updated".to_string(),
-    /// }))?;
-    /// ```
     SetTitle { id: WindowId, title: String },
 
     /// Resize the window.
@@ -323,16 +306,6 @@ pub enum DisplayControl {
     /// - `id`: Window identifier
     /// - `width`: New width in logical pixels
     /// - `height`: New height in logical pixels
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// tx.send(Message::Control(DisplayControl::SetSize {
-    ///     id: window_id,
-    ///     width: 1920,
-    ///     height: 1080,
-    /// }))?;
-    /// ```
     SetSize {
         id: WindowId,
         width: u32,
@@ -490,15 +463,18 @@ pub enum DisplayMgmt {
     ///
     /// # Example
     ///
-    /// ```ignore
-    /// tx.send(Message::Management(DisplayMgmt::Create {
+    /// ```
+    /// use pixelflow_runtime::WindowDescriptor;
+    /// use pixelflow_runtime::display::messages::DisplayMgmt;
+    ///
+    /// let create = DisplayMgmt::Create {
     ///     settings: WindowDescriptor {
-    ///         width: 800,
-    ///         height: 600,
     ///         title: "My App".to_string(),
+    ///         ..WindowDescriptor::default()
     ///     },
-    /// }))?;
-    /// // ... wait for DisplayEvent::WindowCreated ...
+    /// };
+    /// // Send it on the management lane, then wait for `DisplayEvent::WindowCreated`.
+    /// # drop(create);
     /// ```
     Create { settings: WindowDescriptor },
 
@@ -547,12 +523,6 @@ pub enum DisplayMgmt {
     /// - The window must have been created with `Create`
     /// - Destroying a non-existent window is an error
     /// - After destruction, using the same ID is invalid until recreated
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// tx.send(Message::Management(DisplayMgmt::Destroy { id: window_id }))?;
-    /// ```
     Destroy { id: WindowId },
 }
 

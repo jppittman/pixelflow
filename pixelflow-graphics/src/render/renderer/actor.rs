@@ -12,24 +12,33 @@
 //! The actor uses a **bootstrap handshake** to ensure you can't send
 //! render requests before registering where responses should go:
 //!
-//! ```ignore
-//! use pixelflow_graphics::render::renderer::RendererActor;
+//! ```
+//! use actor_scheduler::Message;
+//! use pixelflow_graphics::render::renderer::{RenderRequest, RendererActor};
+//! use pixelflow_graphics::render::scene::constant_scene_for;
+//! use pixelflow_graphics::{Frame, Rgba8};
 //! use std::sync::mpsc;
 //!
-//! // Step 1: Spawn with setup handle
-//! let (setup_handle, join_handle) = RendererActor::spawn_with_setup(4);
+//! // Step 1: spawn, which hands back only the setup handle.
+//! let (setup, thread) = RendererActor::<Rgba8>::spawn_with_setup(1);
 //!
-//! // Step 2: Create your response channel
+//! // Step 2: register a response channel. Only this yields a handle that can
+//! // send render requests.
 //! let (response_tx, response_rx) = mpsc::channel();
+//! let renderer = setup.register(response_tx);
 //!
-//! // Step 3: Register and get full handle - NOW you can send render requests
-//! let renderer = setup_handle.register(response_tx);
+//! // Step 3: send a request, and receive the rendered frame.
+//! let request = RenderRequest {
+//!     scene: constant_scene_for::<Rgba8>([1.0, 0.0, 0.0, 1.0], [8, 8]),
+//!     frame: Frame::new(8, 8),
+//!     meta: (),
+//! };
+//! renderer.send(Message::Data(request)).unwrap();
+//! let rendered = response_rx.recv().unwrap().frame;
+//! assert_eq!((rendered.data[0].r(), rendered.data[0].g()), (255, 0));
 //!
-//! // Step 4: Send render requests
-//! renderer.send(Message::Data(my_render_request)).unwrap();
-//!
-//! // Step 5: Receive responses
-//! let response = response_rx.recv().unwrap();
+//! renderer.send(Message::Shutdown).unwrap();
+//! thread.join().unwrap();
 //! ```
 
 use super::messages::{
@@ -443,14 +452,7 @@ where
     /// - `RendererSetupHandle` - Use this to register your response channel
     /// - `JoinHandle` - The thread handle for the renderer
     ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// let (setup_handle, _thread) = RendererActor::spawn_with_setup(4);
-    /// let (response_tx, response_rx) = std::sync::mpsc::channel();
-    /// let renderer = setup_handle.register(response_tx);
-    /// // Now you can send render requests via `renderer`
-    /// ```
+    /// The [module docs](self) show the whole handshake.
     #[must_use]
     pub fn spawn_with_setup(
         num_threads: usize,

@@ -9,13 +9,22 @@
 //!
 //! # Example
 //!
-//! ```ignore
-//! use pixelflow_graphics::fonts::loader::{FontSource, MmapSource, LoadedFont};
+//! ```
+//! use pixelflow_graphics::fonts::loader::{EmbeddedSource, LoadedFont, MmapSource};
+//! # const PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/DejaVuSansMono-Fallback.ttf");
 //!
-//! // Load a large font via mmap (doesn't bloat binary)
-//! let source = MmapSource::open("/path/to/font.ttf")?;
-//! let loaded = LoadedFont::new(source)?;
-//! let glyph = loaded.font().glyph_scaled('A', 16.0);
+//! # fn main() -> std::io::Result<()> {
+//! // Compiled into the binary.
+//! static FONT: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/DejaVuSansMono-Fallback.ttf"));
+//! let embedded = LoadedFont::new(EmbeddedSource::new(FONT)).expect("a valid font");
+//!
+//! // Mapped from disk: a large font doesn't bloat the binary.
+//! let mapped = LoadedFont::new(MmapSource::open(PATH)?).expect("a valid font");
+//!
+//! assert_eq!(embedded.as_bytes(), mapped.as_bytes());
+//! assert!(mapped.font().glyph_kernel_scaled('A', 16.0).is_some());
+//! # Ok(())
+//! # }
 //! ```
 
 use super::ttf::Font;
@@ -52,14 +61,6 @@ pub trait FontSource {
 ///
 /// Use this when you have font data loaded dynamically (e.g., from network
 /// or generated programmatically).
-///
-/// # Example
-///
-/// ```ignore
-/// let data = std::fs::read("font.ttf")?;
-/// let source = DataSource::new(data);
-/// let loaded = LoadedFont::new(source)?;
-/// ```
 #[derive(Clone)]
 pub struct DataSource {
     data: Vec<u8>,
@@ -93,14 +94,6 @@ impl FontSource for DataSource {
 ///
 /// Use this with `include_bytes!()` to embed fonts at compile time.
 /// The font data lives in the binary's read-only data section.
-///
-/// # Example
-///
-/// ```ignore
-/// static FONT_DATA: &[u8] = include_bytes!("../assets/font.ttf");
-/// let source = EmbeddedSource::new(FONT_DATA);
-/// let loaded = LoadedFont::new(source)?;
-/// ```
 #[derive(Clone, Copy)]
 pub struct EmbeddedSource {
     data: &'static [u8],
@@ -142,14 +135,6 @@ impl FontSource for EmbeddedSource {
 ///
 /// The mapped file must not be modified or truncated while in use.
 /// This is enforced by opening the file in read-only mode.
-///
-/// # Example
-///
-/// ```ignore
-/// let source = MmapSource::open("/usr/share/fonts/NotoSans.ttf")?;
-/// let loaded = LoadedFont::new(source)?;
-/// // Font data is paged in on-demand by the OS
-/// ```
 pub struct MmapSource {
     #[cfg(unix)]
     mmap: MmapInner,
@@ -326,19 +311,6 @@ impl FontSource for MmapSource {
 ///
 /// This struct owns the font source and provides access to a parsed `Font`.
 /// The font reference is valid as long as this struct lives.
-///
-/// # Example
-///
-/// ```ignore
-/// // From embedded data
-/// let source = EmbeddedSource::new(include_bytes!("font.ttf"));
-/// let loaded = LoadedFont::new(source)?;
-/// let glyph = loaded.font().glyph_scaled('A', 16.0);
-///
-/// // From mmap (large fonts)
-/// let source = MmapSource::open("/path/to/large-font.ttf")?;
-/// let loaded = LoadedFont::new(source)?;
-/// ```
 pub struct LoadedFont<S: FontSource> {
     // We store the source to keep the bytes alive.
     // The Font<'a> will borrow from these bytes.

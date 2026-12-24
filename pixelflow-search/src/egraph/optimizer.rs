@@ -333,17 +333,21 @@ impl Optimized {
 /// One entry point from a saturated-and-extracted term to its optimized form,
 /// with every research lever an optional field that defaults to production.
 ///
-/// ```ignore
-/// let mut egraph = optimizer.egraph();          // carries the rule set
-/// let root = /* insert your term */;
+/// ```
+/// use pixelflow_ir::Kernel;
+/// use pixelflow_search::egraph::{Optimizer, Vocabulary, insert};
+///
+/// let term = Kernel::x().mul(&Kernel::x()).add(&Kernel::y());
+/// let mut optimizer = Optimizer::production();
+/// let mut egraph = optimizer.egraph(); // carries the rule set
+/// let root = insert(term.term(), &mut egraph, Vocabulary::Runtime).expect("supported");
 /// let out = optimizer.run(&mut egraph, root);
 /// let (arena, arena_root) = out.to_arena(&egraph, root);
 /// ```
 ///
-/// The two-step — build the graph, then run — is not ceremony: the three
-/// tiers insert their terms differently (an AST through `EGraphContext`, an
-/// arena through `add_arena`), and that boundary is genuinely theirs. What
-/// they must not each decide for themselves is the rule set, the budget, the
+/// The two-step — build the graph, then run — is not ceremony: the tiers
+/// insert their terms under different vocabularies, and that boundary is
+/// genuinely theirs. What they must not each decide for themselves is the rule set, the budget, the
 /// cost model, and the extractor, which is exactly what this type owns.
 pub struct Optimizer {
     rules: RuleSet,
