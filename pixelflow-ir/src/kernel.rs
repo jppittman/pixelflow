@@ -1248,12 +1248,20 @@ impl Kernel {
     }
 
     /// Repeat the field along X using an ordinary coordinate substitution.
+    ///
+    /// The reciprocal is rounded here, once. A division by the period would
+    /// let a target estimate it, and an estimate below `1 / period` leaves the
+    /// first samples of a cycle past the end of the one before.
     #[must_use]
     pub fn periodic_x(&self, period: f32) -> Self {
-        assert!(period.is_finite() && period > 0., "invalid X period");
-        let p = Self::constant(period);
+        let rate = period.recip();
+        assert!(
+            period.is_finite() && period > 0. && rate.is_finite(),
+            "invalid X period"
+        );
         let x = Self::x();
-        self.at(x.sub(&x.div(&p).floor().mul(&p)), Self::y())
+        let cycle = x.mul(&Self::constant(rate)).floor();
+        self.at(x.sub(&cycle.mul(&Self::constant(period))), Self::y())
     }
 
     /// Prove a common X period by cutting the DAG at explicit modulo warps.
@@ -1278,7 +1286,7 @@ impl Kernel {
     }
 
     /// The term in an interning arena, where structurally equal subterms are
-    /// one id: the X-period proof matches `X − ⌊X/p⌋·p` by comparing ids, and
+    /// one id: the X-period proof matches `X − ⌊X·(1/p)⌋·p` by comparing ids, and
     /// a layout built from two `Kernel::x()` calls holds two X nodes.
     fn interned(&self) -> (ExprArena, ExprId) {
         let (arena, roots) = crate::expr::arena_of(self.dag(), &[self.root()], &self.inner.env);
@@ -1301,15 +1309,15 @@ fn x_wrap(arena: &ExprArena, root: ExprId) -> Option<(f32, ExprId)> {
         let (ExprData::Op(OpKind::Floor), &[quotient]) = (floor.get(), &*floor.kids()) else {
             return None;
         };
-        let (ExprData::Op(OpKind::Div), &[numerator, denominator]) =
-            (quotient.get(), &*quotient.kids())
+        let (ExprData::Op(OpKind::Mul), &[numerator, rate]) = (quotient.get(), &*quotient.kids())
         else {
             return None;
         };
-        let ExprData::Const(Lit::Real(period)) = *p else {
+        let (Some(period), Some(rate)) = (p.as_f32(), rate.as_f32()) else {
             return None;
         };
-        (numerator == x && denominator == p && period.is_finite() && period > 0.).then_some(period)
+        (numerator == x && rate == period.recip() && period.is_finite() && period > 0.)
+            .then_some(period)
     };
     let mut period = None;
     let mut pending = alloc::vec![arena.at(root)];
