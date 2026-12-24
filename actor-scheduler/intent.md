@@ -30,6 +30,10 @@ wakeups and execution time, outside the [kernel language](../docs/DENOTATION.md#
   Add `TroupeActor` for `troupe!`. `WorkerSpawner` places the workers.
   External loops consume their wake token, call `dispatch` for a burst,
   let `WakeHandler` rearm for work or disconnect, and unregister on `Break`.
+- [Handler](src/handler.rs) is the actor whose `self` is static. State it would
+  change arrives in the message and leaves in the one it returns, so any
+  number of threads may run one. `Sync` refuses a `Cell` or an `ActorHandle`.
+  Nothing schedules one yet. Today an `Actor` holds the state between calls.
 - [Transducer](src/mealy.rs) composes via `then` and `on_some`. A `Node`
   routes lanes, resumes a continuation ahead of new inputs and retries
   unsent output ports through `Wiring` before either. `DedicatedThread` or

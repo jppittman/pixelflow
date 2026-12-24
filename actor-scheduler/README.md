@@ -95,6 +95,27 @@ let scheduler = builder.build();
 `troupe!` builds statically declared actor groups on top of this layer. It creates the actor
 directory and dedicated SPSC handles at startup.
 
+## Static handlers
+
+A `Handler` borrows `self`, owns its message and returns one:
+
+```rust
+pub trait Handler<D, C, M>: Sync {
+    type Out;
+    fn handle_data(&self, msg: D) -> Result<Self::Out, HandlerError>;
+    fn handle_control(&self, msg: C) -> Result<Self::Out, HandlerError>;
+    fn handle_management(&self, msg: M) -> Result<Self::Out, HandlerError>;
+}
+```
+
+Whatever a handler needs is static and in `self`, or it is in the message. An actor with
+memory takes `(State, Event)` and returns `(State, Effects)`. The returned message can have
+a different type and go somewhere else. Since `self` never changes, any thread can run the
+actor, and several can run it at once.
+
+`EngineCore` and `RenderCore` are written this way. Their `Actor` adapters still hold the
+state between messages and perform the sends.
+
 ## Composing transducers
 
 A machine consumes one input per step. Its caller chooses the order of observations.

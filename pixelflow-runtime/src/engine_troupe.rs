@@ -20,7 +20,7 @@ use actor_scheduler::host::{GreenThread, Host};
 use actor_scheduler::mealy::{Flush, send_port};
 use actor_scheduler::mealy::{Lanes, NoLane, Node, Transducer};
 use actor_scheduler::{
-    Actor, ActorBuilder, ActorHandle, ActorStatus, ActorTypes, GreenSender, HandlerError,
+    Actor, ActorBuilder, ActorHandle, ActorStatus, ActorTypes, GreenSender, Handler, HandlerError,
     HandlerResult, Message, SchedulerParams, SendError, SystemStatus, TroupeActor, green_channel,
 };
 use pixelflow_graphics::render::renderer::{RenderResponse, RendererActor};
@@ -91,9 +91,7 @@ actor_scheduler::troupe! {
 // Implement Actor for EngineHandler
 impl Actor<EngineData, EngineControl, AppManagement> for EngineHandler {
     fn handle_data(&mut self, data: EngineData) -> HandlerResult {
-        let out = self
-            .core
-            .step(crate::engine_core::EngineInput::Event(data))?;
+        let out = self.core.handle_data(data)?;
         self.flush(out)
     }
 
@@ -114,9 +112,7 @@ impl Actor<EngineData, EngineControl, AppManagement> for EngineHandler {
             }
             other => other,
         };
-        let out = self
-            .core
-            .step(crate::engine_core::EngineInput::Command(ctrl))?;
+        let out = self.core.handle_control(ctrl)?;
         self.flush(out)
     }
 
@@ -147,9 +143,7 @@ impl Actor<EngineData, EngineControl, AppManagement> for EngineHandler {
             }
             other => other,
         };
-        let out = self
-            .core
-            .step(crate::engine_core::EngineInput::Application(mgmt))?;
+        let out = self.core.handle_management(mgmt)?;
         self.flush(out)
     }
 
@@ -189,9 +183,7 @@ impl EngineHandler {
                             target,
                             scene,
                         });
-                        let result = self.core.step(crate::engine_core::EngineInput::Event(
-                            EngineData::FromApp(data),
-                        ))?;
+                        let result = self.core.handle_data(EngineData::FromApp(data))?;
                         self.flush(result)?;
                     } else {
                         assert!(scene.is_none(), "scene returned outside a frame request");
@@ -297,7 +289,7 @@ impl TroupeActor<Directory> for EngineHandler {
             self_handle: Some(dir.engine),
             renderer_forwarder: None, // Set via EngineControl::GreenReady
             app_handle: None,
-            core: EngineCore::new(),
+            core: EngineCore,
         }
     }
 }
@@ -564,7 +556,7 @@ mod tests {
                 self_handle: None,
                 renderer_forwarder: None,
                 app_handle: Some(Registered::Inline(Box::new(SkipFrames))),
-                core: EngineCore::new(),
+                core: EngineCore,
             };
 
             Self {
@@ -941,7 +933,7 @@ mod tests {
             self_handle: Some(self_handle),
             renderer_forwarder: Some(forwarder),
             app_handle: None,
-            core: EngineCore::new(),
+            core: EngineCore,
         };
 
         engine

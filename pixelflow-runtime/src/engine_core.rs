@@ -10,8 +10,7 @@ use crate::api::public::{
 use crate::coordinator_node::CoordinatorData;
 use crate::display::messages::{DisplayControl, DisplayEvent, DisplayMgmt};
 use crate::vsync_actor::VsyncCommand;
-use actor_scheduler::HandlerError;
-use actor_scheduler::mealy::Transducer;
+use actor_scheduler::{Handler, HandlerError};
 
 /// One optional slot per downstream edge. Default (all `None`, `quit: false`) is the silent
 /// step — most inputs move state without telling any peer.
@@ -36,11 +35,7 @@ pub(crate) struct EngineOut {
 pub(crate) struct EngineCore;
 
 impl EngineCore {
-    pub(crate) fn new() -> Self {
-        Self
-    }
-
-    fn step_app_data(&mut self, app_data: AppData, out: &mut EngineOut) {
+    fn step_app_data(&self, app_data: AppData, out: &mut EngineOut) {
         match app_data {
             AppData::RenderFrame { target, scene } => {
                 out.driver_control = Some(DisplayControl::Pacing(VsyncCommand::ReturnToken));
@@ -60,7 +55,7 @@ impl EngineCore {
         }
     }
 
-    fn step_driver_event(&mut self, event: DisplayEvent, out: &mut EngineOut) {
+    fn step_driver_event(&self, event: DisplayEvent, out: &mut EngineOut) {
         match event {
             // Geometry is observable before a frame pool is needed.
             DisplayEvent::WindowCreated { surface } => {
@@ -194,24 +189,10 @@ impl EngineCore {
     }
 }
 
-pub(crate) enum EngineInput {
-    Event(EngineData),
-    Command(EngineControl),
-    Application(AppManagement),
-}
-impl Transducer for EngineCore {
-    type Input = EngineInput;
-    type Output = EngineOut;
-    fn step(&mut self, input: Self::Input) -> Result<Self::Output, HandlerError> {
-        match input {
-            EngineInput::Event(msg) => self.data(msg),
-            EngineInput::Command(msg) => self.control(msg),
-            EngineInput::Application(msg) => self.management(msg),
-        }
-    }
-}
-impl EngineCore {
-    fn data(&mut self, data: EngineData) -> Result<EngineOut, HandlerError> {
+impl Handler<EngineData, EngineControl, AppManagement> for EngineCore {
+    type Out = EngineOut;
+
+    fn handle_data(&self, data: EngineData) -> Result<EngineOut, HandlerError> {
         let mut out = EngineOut::default();
         match data {
             EngineData::FromApp(app_data) => self.step_app_data(app_data, &mut out),
@@ -240,7 +221,7 @@ impl EngineCore {
         Ok(out)
     }
 
-    fn control(&mut self, ctrl: EngineControl) -> Result<EngineOut, HandlerError> {
+    fn handle_control(&self, ctrl: EngineControl) -> Result<EngineOut, HandlerError> {
         let mut out = EngineOut::default();
         match ctrl {
             EngineControl::Quit => out.quit = true,
@@ -258,7 +239,7 @@ impl EngineCore {
         Ok(out)
     }
 
-    fn management(&mut self, mgmt: AppManagement) -> Result<EngineOut, HandlerError> {
+    fn handle_management(&self, mgmt: AppManagement) -> Result<EngineOut, HandlerError> {
         let mut out = EngineOut::default();
         match mgmt {
             // Handle-carrying / bootstrap messages: the shell intercepts these before the core
@@ -376,9 +357,9 @@ mod tests {
 
     #[test]
     fn a_vsync_tick_requests_a_frame_from_the_app_and_nudges_the_coordinator() {
-        let mut core = EngineCore::new();
+        let core = EngineCore;
         let out = core
-            .step(EngineInput::Event(EngineData::VSync {
+            .handle_data(EngineData::VSync {
                 target: crate::display::messages::FrameTarget {
                     surface: crate::display::messages::Surface {
                         id: crate::display::messages::WindowId::PRIMARY,
@@ -393,7 +374,7 @@ mod tests {
                 timestamp: Instant::now(),
                 target_timestamp: Instant::now(),
                 refresh_interval: Duration::from_millis(16),
-            }))
+            })
             .unwrap();
 
         assert!(
@@ -411,11 +392,9 @@ mod tests {
 
     #[test]
     fn render_surface_returns_the_vsync_token_and_submits_to_the_coordinator() {
-        let mut core = EngineCore::new();
+        let core = EngineCore;
         let out = core
-            .step(EngineInput::Event(EngineData::FromApp(
-                AppData::RenderSurface(manifold()),
-            )))
+            .handle_data(EngineData::FromApp(AppData::RenderSurface(manifold())))
             .unwrap();
 
         assert!(
@@ -433,11 +412,11 @@ mod tests {
 
     #[test]
     fn a_paste_request_names_its_selection_to_the_driver() {
-        let mut core = EngineCore::new();
+        let core = EngineCore;
         let out = core
-            .step(EngineInput::Application(AppManagement::RequestPaste(
+            .handle_management(AppManagement::RequestPaste(
                 crate::input::Selection::Primary,
-            )))
+            ))
             .unwrap();
 
         assert!(matches!(
@@ -450,14 +429,12 @@ mod tests {
 
     #[test]
     fn a_paste_answer_reaches_the_app_with_its_selection() {
-        let mut core = EngineCore::new();
+        let core = EngineCore;
         let out = core
-            .step(EngineInput::Event(EngineData::FromDriver(
-                DisplayEvent::PasteData {
-                    selection: crate::input::Selection::Primary,
-                    text: "picked".to_string(),
-                },
-            )))
+            .handle_data(EngineData::FromDriver(DisplayEvent::PasteData {
+                selection: crate::input::Selection::Primary,
+                text: "picked".to_string(),
+            }))
             .unwrap();
 
         match out.app {
@@ -471,9 +448,9 @@ mod tests {
 
     #[test]
     fn a_fullscreen_request_toggles_the_primary_window() {
-        let mut core = EngineCore::new();
+        let core = EngineCore;
         let out = core
-            .step(EngineInput::Application(AppManagement::ToggleFullscreen))
+            .handle_management(AppManagement::ToggleFullscreen)
             .unwrap();
 
         assert!(matches!(
@@ -486,19 +463,17 @@ mod tests {
 
     #[test]
     fn an_app_bell_rings_the_driver_bell() {
-        let mut core = EngineCore::new();
-        let out = core
-            .step(EngineInput::Application(AppManagement::Bell))
-            .unwrap();
+        let core = EngineCore;
+        let out = core.handle_management(AppManagement::Bell).unwrap();
 
         assert!(matches!(out.driver_control, Some(DisplayControl::Bell)));
     }
 
     #[test]
     fn skipped_frame_returns_the_token_without_touching_the_coordinator() {
-        let mut core = EngineCore::new();
+        let core = EngineCore;
         let out = core
-            .step(EngineInput::Event(EngineData::FromApp(AppData::Skipped)))
+            .handle_data(EngineData::FromApp(AppData::Skipped))
             .unwrap();
 
         assert!(matches!(
@@ -513,11 +488,9 @@ mod tests {
 
     #[test]
     fn window_granted_relays_to_the_coordinator() {
-        let mut core = EngineCore::new();
+        let core = EngineCore;
         let out = core
-            .step(EngineInput::Event(EngineData::WindowGranted(window((
-                100, 100,
-            )))))
+            .handle_data(EngineData::WindowGranted(window((100, 100))))
             .unwrap();
 
         assert!(
@@ -528,7 +501,7 @@ mod tests {
 
     #[test]
     fn frame_extent_follows_the_driver_even_when_only_density_changes() {
-        let mut core = EngineCore::new();
+        let core = EngineCore;
         let retina = Surface {
             frame_width: 1920,
             frame_height: 1080,
@@ -536,9 +509,9 @@ mod tests {
             ..surface(960, 540)
         };
         let created = core
-            .step(EngineInput::Event(EngineData::FromDriver(
-                DisplayEvent::WindowCreated { surface: retina },
-            )))
+            .handle_data(EngineData::FromDriver(DisplayEvent::WindowCreated {
+                surface: retina,
+            }))
             .unwrap();
         assert!(matches!(
             created.app,
@@ -550,11 +523,9 @@ mod tests {
             }))
         ));
         let resized = core
-            .step(EngineInput::Event(EngineData::FromDriver(
-                DisplayEvent::Resized {
-                    surface: surface(960, 540),
-                },
-            )))
+            .handle_data(EngineData::FromDriver(DisplayEvent::Resized {
+                surface: surface(960, 540),
+            }))
             .unwrap();
         assert!(matches!(
             resized.app,
@@ -569,23 +540,19 @@ mod tests {
 
     #[test]
     fn window_created_and_resized_nudge_the_coordinator_to_advance() {
-        let mut core = EngineCore::new();
+        let core = EngineCore;
 
         let out = core
-            .step(EngineInput::Event(EngineData::FromDriver(
-                DisplayEvent::WindowCreated {
-                    surface: surface(100, 100),
-                },
-            )))
+            .handle_data(EngineData::FromDriver(DisplayEvent::WindowCreated {
+                surface: surface(100, 100),
+            }))
             .unwrap();
         assert!(matches!(out.coordinator, Some(CoordinatorData::Advance)));
 
         let out = core
-            .step(EngineInput::Event(EngineData::FromDriver(
-                DisplayEvent::Resized {
-                    surface: surface(200, 200),
-                },
-            )))
+            .handle_data(EngineData::FromDriver(DisplayEvent::Resized {
+                surface: surface(200, 200),
+            }))
             .unwrap();
         assert!(matches!(
             out.coordinator,
@@ -595,10 +562,8 @@ mod tests {
 
     #[test]
     fn quit_control_sets_quit() {
-        let mut core = EngineCore::new();
-        let out = core
-            .step(EngineInput::Command(EngineControl::Quit))
-            .unwrap();
+        let core = EngineCore;
+        let out = core.handle_control(EngineControl::Quit).unwrap();
         assert!(
             out.quit,
             "EngineControl::Quit must trigger the shutdown cascade"
@@ -607,11 +572,9 @@ mod tests {
 
     #[test]
     fn set_title_emits_driver_control() {
-        let mut core = EngineCore::new();
+        let core = EngineCore;
         let out = core
-            .step(EngineInput::Application(AppManagement::SetTitle(
-                "hello".into(),
-            )))
+            .handle_management(AppManagement::SetTitle("hello".into()))
             .unwrap();
         assert!(
             matches!(out.driver_control, Some(DisplayControl::SetTitle { .. })),
@@ -621,13 +584,11 @@ mod tests {
 
     #[test]
     fn close_requested_sets_quit_and_notifies_the_app() {
-        let mut core = EngineCore::new();
+        let core = EngineCore;
         let out = core
-            .step(EngineInput::Event(EngineData::FromDriver(
-                DisplayEvent::CloseRequested {
-                    id: WindowId::PRIMARY,
-                },
-            )))
+            .handle_data(EngineData::FromDriver(DisplayEvent::CloseRequested {
+                id: WindowId::PRIMARY,
+            }))
             .unwrap();
 
         assert!(
@@ -645,7 +606,7 @@ mod tests {
 
     #[test]
     fn mouse_button_press_and_release_forward_typed_buttons_unchanged() {
-        let mut core = EngineCore::new();
+        let core = EngineCore;
 
         for button in [
             MouseButton::Left,
@@ -657,15 +618,13 @@ mod tests {
             MouseButton::Auxiliary(255),
         ] {
             let press_out = core
-                .step(EngineInput::Event(EngineData::FromDriver(
-                    DisplayEvent::MouseButtonPress {
-                        id: WindowId::PRIMARY,
-                        button,
-                        x: 12,
-                        y: 34,
-                        modifiers: Modifiers::empty(),
-                    },
-                )))
+                .handle_data(EngineData::FromDriver(DisplayEvent::MouseButtonPress {
+                    id: WindowId::PRIMARY,
+                    button,
+                    x: 12,
+                    y: 34,
+                    modifiers: Modifiers::empty(),
+                }))
                 .unwrap();
             assert!(matches!(
                 press_out.app,
@@ -677,15 +636,13 @@ mod tests {
             ));
 
             let release_out = core
-                .step(EngineInput::Event(EngineData::FromDriver(
-                    DisplayEvent::MouseButtonRelease {
-                        id: WindowId::PRIMARY,
-                        button,
-                        x: 12,
-                        y: 34,
-                        modifiers: Modifiers::empty(),
-                    },
-                )))
+                .handle_data(EngineData::FromDriver(DisplayEvent::MouseButtonRelease {
+                    id: WindowId::PRIMARY,
+                    button,
+                    x: 12,
+                    y: 34,
+                    modifiers: Modifiers::empty(),
+                }))
                 .unwrap();
             assert!(matches!(
                 release_out.app,

@@ -97,6 +97,7 @@ pub mod actors;
 mod cache_padded;
 mod doorbell;
 mod error;
+mod handler;
 pub mod host;
 pub mod mealy;
 mod params;
@@ -105,6 +106,7 @@ pub mod spsc;
 
 use error::DrainStatus;
 pub use error::{HandlerError, HandlerResult, SendError};
+pub use handler::Handler;
 pub use host::{Green, GreenSender, GreenThread, Host, HostOut, RunSweep, green_channel};
 pub use params::SchedulerParams;
 pub use spsc::TrySendError;

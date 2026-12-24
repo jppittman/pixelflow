@@ -4,6 +4,12 @@
 > describes the current API. Lane routing, native polling and continuation extraction
 > now belong to the scheduler. The platform composes frame ownership and pacing inline.
 > The original design below records the earlier lane-based interface.
+>
+> **Direction, December 2026.** [`Handler`](../../actor-scheduler/README.md#static-handlers)
+> replaces `&mut self` with `&self`: everything mutable arrives in the message and leaves in
+> the one returned. State then belongs to the mailbox rather than to a thread, so an actor
+> can move between threads and a stateless one can run on several. The intended first user
+> is the render pool, whose bands would become ordinary messages.
 
 ## Metadata
 - **Author**: jppittman (with Claude)
