@@ -1348,7 +1348,10 @@ impl Saturation {
     /// case — with `saturation-telemetry` off this compiles to exactly that
     /// call, and with it on but unused the only added cost is one
     /// `Option::is_some()` check. See `crate::egraph::growth`'s module doc.
-    #[cfg_attr(not(feature = "saturation-telemetry"), allow(unused_variables))]
+    #[cfg_attr(
+        not(feature = "saturation-telemetry"),
+        expect(unused_variables, reason = "only telemetry reads the rule")
+    )]
     fn apply_measured(
         &mut self,
         rule_idx: RuleIdx,

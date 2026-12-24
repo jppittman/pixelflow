@@ -24,12 +24,10 @@ use std::time::Duration;
 // =============================================================================
 
 /// Mock ANSI command for testing (simplified version of the real AnsiCommand)
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq)]
 enum MockAnsiCommand {
     Print(char),
     Newline,
-    CursorMove(u32, u32),
 }
 
 /// Parser actor that mimics ParserThread behavior
@@ -70,25 +68,6 @@ impl Actor<Vec<u8>, (), ()> for MockParserActor {
     }
     fn handle_os(&mut self, _: SystemStatus) -> Result<ActorStatus, HandlerError> {
         Ok(ActorStatus::Idle)
-    }
-}
-
-/// App actor that receives parsed commands
-#[allow(dead_code)]
-struct MockAppActor {
-    commands_received: Arc<Mutex<Vec<Vec<MockAnsiCommand>>>>,
-}
-
-impl MockAppActor {
-    #[allow(dead_code)]
-    fn new() -> (Self, Arc<Mutex<Vec<Vec<MockAnsiCommand>>>>) {
-        let commands = Arc::new(Mutex::new(Vec::new()));
-        (
-            Self {
-                commands_received: commands.clone(),
-            },
-            commands,
-        )
     }
 }
 

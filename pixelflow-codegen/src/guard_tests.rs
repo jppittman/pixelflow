@@ -110,13 +110,13 @@ fn portable_platforms_share_identical_cost_vector_shape_and_invariants() {
         ("wasm", crate::web::cost_vector(), crate::web::cost_model()),
         (
             "metal",
-            crate::shader::metal_cost_vector(),
-            crate::shader::metal_cost_model(),
+            crate::metal_cost::cost_vector(),
+            crate::metal_cost::cost_model(),
         ),
         (
             "webgpu",
             crate::wgsl::cost_vector(),
-            crate::wgsl::cost_model(),
+            crate::wgsl_compute::cost_model(),
         ),
     ];
 
@@ -167,7 +167,7 @@ fn portable_platforms_share_identical_cost_vector_shape_and_invariants() {
 
     // GPU backends carry higher warp/subgroup divergence branch costs than CPU.
     assert!(
-        crate::shader::metal_cost_vector().branch_cycles()
+        crate::metal_cost::cost_vector().branch_cycles()
             > PlatformCostVector::DEFAULT_BRANCH_CYCLES
     );
     assert!(crate::wgsl::cost_vector().branch_cycles() > PlatformCostVector::DEFAULT_BRANCH_CYCLES);

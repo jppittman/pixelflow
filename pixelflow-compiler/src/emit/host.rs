@@ -440,16 +440,14 @@ fn emit_enum(item: &EnumItem) -> TokenStream {
     quote! {
         #(#attrs)*
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        // A variant may be named only in a body, which rustc does not see.
-        #[allow(dead_code)]
+        #[allow(dead_code, reason = "a variant may be named only in a body, which rustc does not see")]
         #vis enum #name {
             #(#variants),*
         }
 
-        // `deprecated`: a variant's own attribute is for those who use it.
-        #[allow(deprecated)]
+        #[allow(deprecated, reason = "a variant's own attribute is for those who use it")]
         impl #name {
-            #[allow(dead_code)]
+            #[allow(dead_code, reason = "read only when an entry takes the enum")]
             const fn __place(self) -> f32 {
                 match self { #(#places),* }
             }
@@ -523,7 +521,7 @@ fn emit_number(number: &NumberItem, range: Option<[f32; 2]>) -> TokenStream {
             #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
             pub struct #name(f32);
 
-            #[allow(dead_code)]
+            #[allow(dead_code, reason = "a caller uses the constructors it needs")]
             impl #name {
                 #bounds
 
@@ -574,7 +572,7 @@ fn emit_number(number: &NumberItem, range: Option<[f32; 2]>) -> TokenStream {
         }
         // The docs are here, where the names they link to are in scope.
         #(#attrs)*
-        #[allow(unused_imports)]
+        #[allow(unused_imports, reason = "the type may be named only in a body")]
         #vis use #module::#name;
     }
 }

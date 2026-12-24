@@ -3,21 +3,12 @@
 use crate::{
     backend::Backend,
     jit_cache::Schedule,
-    shader::{Dialect, Sort, metal_cost_model, metal_cost_vector, sample},
+    shader::{Dialect, Sort, sample},
 };
 use pixelflow_ir::kind::{OpKind, OpSet};
 
-/// Fixed-shape platform cost vector for Metal (Apple Silicon GPU, MSL).
-#[must_use]
-pub fn cost_vector() -> &'static pixelflow_ir::PlatformCostVector {
-    metal_cost_vector()
-}
+pub use crate::metal_cost::{cost_model, cost_vector};
 
-/// Cost model for Metal (Apple Silicon GPU, MSL).
-#[must_use]
-pub fn cost_model() -> &'static pixelflow_search::egraph::CostModel {
-    metal_cost_model()
-}
 use pixelflow_ir::{ExprArena, ExprId, Kernel, LatticeShape, arena::BufferDecl};
 use pixelflow_search::runtime::tiles::{PixelCost, TilePlan};
 use std::{
@@ -489,7 +480,13 @@ impl Backend for Metal {
     type Program = Pipeline;
     type Error = Error;
     fn search_model(&self) -> &'static pixelflow_search::egraph::decision::SearchModel {
-        crate::shader::metal_search_model()
+        static MODEL: std::sync::LazyLock<pixelflow_search::egraph::decision::SearchModel> =
+            std::sync::LazyLock::new(|| {
+                pixelflow_search::egraph::decision::SearchModel::from_cost_model(
+                    cost_model().clone(),
+                )
+            });
+        &MODEL
     }
     fn emit(
         &self,
@@ -606,7 +603,7 @@ impl Dialect for Msl<'_> {
     const TO_REAL: &str = "as_type<float>";
     const TO_SIGNED: &str = "as_type<int>";
     fn cost_vector() -> &'static pixelflow_ir::PlatformCostVector {
-        metal_cost_vector()
+        cost_vector()
     }
     fn trunc(value: String) -> String {
         format!("uint(int({value}))")

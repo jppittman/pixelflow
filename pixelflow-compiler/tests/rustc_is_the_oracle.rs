@@ -11,10 +11,10 @@
 //! The bodies that must not compile at all — an out-of-scope local, `let X` —
 //! are refused by `sema` and pinned by its unit tests, as the literals the
 //! parser refuses are by the parser's.
-//
-// The oracle closures are the kernel bodies' own text, so clippy's style
-// advice about them (`let_and_return`) would change the thing being compared.
-#![allow(clippy::let_and_return)]
+#![expect(
+    clippy::let_and_return,
+    reason = "the oracle closures are the kernel bodies' own text"
+)]
 
 use pixelflow_compiler::kernel;
 use pixelflow_core::{Kernel, Lattice};
@@ -122,7 +122,10 @@ fn each_use_sees_the_innermost_binding_in_scope() {
 /// then breaks the tie to even: `1.0`, a value one `f32` ulp from what was
 /// written.
 #[test]
-#[allow(clippy::excessive_precision)] // The digits past f32's precision are the witness.
+#[expect(
+    clippy::excessive_precision,
+    reason = "the digits past f32's precision are the witness"
+)]
 fn a_float_literal_rounds_once_as_rustc_rounds_it() {
     const ONCE: f32 = 1.00000005960464477539062500001_f32;
     const TWICE: f32 = 1.00000005960464477539062500001_f64 as f32;

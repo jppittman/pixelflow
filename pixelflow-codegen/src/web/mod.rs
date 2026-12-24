@@ -2,9 +2,7 @@
 //! canonical argument order and contiguous, read-only f32 table image.
 mod wasm;
 use pixelflow_ir::{ExprArena, ExprId, Kernel, LatticeShape, Uniform};
-#[allow(unused_imports)]
-pub use wasm::search_model;
-pub use wasm::{cost_model, cost_vector, simd_bytes};
+pub use wasm::{cost_model, cost_vector, search_model, simd_bytes};
 type Error = Box<dyn std::error::Error>;
 
 /// A browser program with its linked input data.

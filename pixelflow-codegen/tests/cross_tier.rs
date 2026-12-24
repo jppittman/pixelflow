@@ -51,7 +51,7 @@ use std::process::Command;
 use pixelflow_codegen::{jit_cache, jit_vector_bytes};
 use pixelflow_ir::{Kernel, LatticeShape};
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "this test uses a subset of the shared kernels")]
 mod sibling_rows {
     include!("support/sibling_rows.rs");
 }

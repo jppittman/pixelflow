@@ -60,7 +60,6 @@ pub fn cost_model() -> &'static pixelflow_search::egraph::CostModel {
 
 /// Search model for WebAssembly SIMD128, pairing [`cost_model`] with its
 /// derived cache/call matrix.
-#[allow(dead_code)]
 #[must_use]
 pub fn search_model() -> &'static pixelflow_search::egraph::decision::SearchModel {
     static MODEL: std::sync::LazyLock<pixelflow_search::egraph::decision::SearchModel> =

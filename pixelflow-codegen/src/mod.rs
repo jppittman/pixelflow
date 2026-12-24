@@ -57,6 +57,8 @@ pub static PLATFORM_COST_MODEL: std::sync::LazyLock<&'static pixelflow_search::e
     std::sync::LazyLock::new(platform_cost_model);
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub mod metal;
+#[cfg(any(test, all(feature = "metal", target_os = "macos")))]
+mod metal_cost;
 mod pass;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod pipeline;
@@ -89,6 +91,8 @@ pub mod metal_bench {
 pub mod web;
 
 mod wgsl;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod wgsl_compute;
 pub use error::CompileError;
 pub use pixelflow_ir::key::fnv1a64;
 

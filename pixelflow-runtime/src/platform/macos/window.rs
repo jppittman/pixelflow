@@ -120,8 +120,8 @@ pub struct MacWindow {
     pub(crate) view: NSView,
     /// The view's backing layer, a plain `CALayer` whose contents are the shown surface.
     pub(crate) layer: Id,
-    /// Retained delegate instance; NSWindow's `delegate` property is weak.
-    #[allow(dead_code)]
+    /// Retained delegate instance.
+    #[expect(dead_code, reason = "held: NSWindow's `delegate` property is weak")]
     delegate: Id,
     /// Fires while `held` is not empty.
     link: DisplayLink,

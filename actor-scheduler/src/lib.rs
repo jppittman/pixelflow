@@ -2241,11 +2241,7 @@ mod handle_wake_targeted_tests {
 
 #[cfg(test)]
 mod troupe_tests {
-    #![allow(dead_code)] // Test module - structs demonstrate pattern but may not all be constructed
-
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     // === Message types ===
 
     pub struct EngineData;
@@ -2265,95 +2261,6 @@ mod troupe_tests {
         Shutdown,
     }
     pub struct DisplayManagement;
-
-    // === Actors ===
-
-    pub struct EngineActor<'a> {
-        dir: &'a Directory,
-        tick_count: &'a AtomicUsize,
-    }
-
-    impl Actor<EngineData, EngineControl, EngineManagement> for EngineActor<'_> {
-        fn handle_data(&mut self, _msg: EngineData) -> HandlerResult {
-            Ok(())
-        }
-        fn handle_control(&mut self, msg: EngineControl) -> HandlerResult {
-            match msg {
-                EngineControl::Tick => {
-                    self.tick_count.fetch_add(1, Ordering::SeqCst);
-                    self.dir
-                        .display
-                        .send(Message::Control(DisplayControl::Render))
-                        .expect("Failed to send render command to display actor");
-                }
-                EngineControl::Shutdown => {}
-            }
-            Ok(())
-        }
-        fn handle_management(&mut self, _msg: EngineManagement) -> HandlerResult {
-            Ok(())
-        }
-        fn handle_os(&mut self, _hint: SystemStatus) -> Result<ActorStatus, HandlerError> {
-            Ok(ActorStatus::Idle)
-        }
-    }
-
-    impl ActorTypes for EngineActor<'_> {
-        type Data = EngineData;
-        type Control = EngineControl;
-        type Management = EngineManagement;
-    }
-
-    impl<'a> TroupeActor<&'a Directory> for EngineActor<'a> {
-        fn new(_dir: &'a Directory) -> Self {
-            panic!("use new_with_counter instead")
-        }
-    }
-
-    pub struct DisplayActor<'a> {
-        dir: &'a Directory,
-        render_count: &'a AtomicUsize,
-        shutdown_after: usize,
-    }
-
-    impl Actor<DisplayData, DisplayControl, DisplayManagement> for DisplayActor<'_> {
-        fn handle_data(&mut self, _msg: DisplayData) -> HandlerResult {
-            Ok(())
-        }
-        fn handle_control(&mut self, msg: DisplayControl) -> HandlerResult {
-            match msg {
-                DisplayControl::Render => {
-                    let count = self.render_count.fetch_add(1, Ordering::SeqCst) + 1;
-                    if count >= self.shutdown_after {
-                        self.dir
-                            .engine
-                            .send(Message::Control(EngineControl::Shutdown))
-                            .expect("Failed to send shutdown to engine");
-                    }
-                }
-                DisplayControl::Shutdown => {}
-            }
-            Ok(())
-        }
-        fn handle_management(&mut self, _msg: DisplayManagement) -> HandlerResult {
-            Ok(())
-        }
-        fn handle_os(&mut self, _hint: SystemStatus) -> Result<ActorStatus, HandlerError> {
-            Ok(ActorStatus::Idle)
-        }
-    }
-
-    impl ActorTypes for DisplayActor<'_> {
-        type Data = DisplayData;
-        type Control = DisplayControl;
-        type Management = DisplayManagement;
-    }
-
-    impl<'a> TroupeActor<&'a Directory> for DisplayActor<'a> {
-        fn new(_dir: &'a Directory) -> Self {
-            panic!("use new_with_counter instead")
-        }
-    }
 
     // === Per-actor Directory (what troupe! generates with SPSC) ===
     // Each actor gets its OWN Directory with dedicated SPSC handles.
@@ -2795,13 +2702,11 @@ mod troupe_tests {
 /// Test module for troupe nesting pattern (SPSC-based)
 #[cfg(test)]
 mod troupe_nesting_tests {
-    #![allow(dead_code)]
-
     use super::*;
 
     // === Simple actors for nesting test ===
 
-    pub struct WorkerData(pub String);
+    pub struct WorkerData;
     #[derive(Default)]
     pub enum WorkerControl {
         Process,
@@ -2809,43 +2714,6 @@ mod troupe_nesting_tests {
         Shutdown,
     }
     pub struct WorkerManagement;
-
-    /// Worker actor that just receives work items
-    pub struct WorkerActor<'a> {
-        _dir: &'a WorkerDirectory,
-    }
-
-    impl Actor<WorkerData, WorkerControl, WorkerManagement> for WorkerActor<'_> {
-        fn handle_data(&mut self, _msg: WorkerData) -> HandlerResult {
-            Ok(())
-        }
-        fn handle_control(&mut self, _msg: WorkerControl) -> HandlerResult {
-            Ok(())
-        }
-        fn handle_management(&mut self, _msg: WorkerManagement) -> HandlerResult {
-            Ok(())
-        }
-        fn handle_os(&mut self, _hint: SystemStatus) -> Result<ActorStatus, HandlerError> {
-            Ok(ActorStatus::Idle)
-        }
-    }
-
-    impl ActorTypes for WorkerActor<'_> {
-        type Data = WorkerData;
-        type Control = WorkerControl;
-        type Management = WorkerManagement;
-    }
-
-    impl<'a> TroupeActor<&'a WorkerDirectory> for WorkerActor<'a> {
-        fn new(_dir: &'a WorkerDirectory) -> Self {
-            panic!("test only")
-        }
-    }
-
-    // Manual directory for worker troupe (per-actor owned)
-    pub struct WorkerDirectory {
-        pub worker: ActorHandle<WorkerData, WorkerControl, WorkerManagement>,
-    }
 
     // Manual ExposedHandles for worker troupe
     pub struct WorkerExposedHandles {
@@ -2856,23 +2724,12 @@ mod troupe_nesting_tests {
     pub struct WorkerTroupe {
         // Builder stays alive until play() so exposed() can add producers
         worker_builder: ActorBuilder<WorkerData, WorkerControl, WorkerManagement>,
-        // Pre-created directory for the worker actor itself
-        pub worker_dir: WorkerDirectory,
     }
 
     impl WorkerTroupe {
         pub fn new() -> Self {
-            let mut builder =
-                ActorBuilder::<WorkerData, WorkerControl, WorkerManagement>::new(1024, None);
-
-            // Worker's own handle to itself (self-loop)
-            let worker_dir = WorkerDirectory {
-                worker: builder.add_producer(),
-            };
-
             Self {
-                worker_builder: builder,
-                worker_dir,
+                worker_builder: ActorBuilder::new(1024, None),
             }
         }
 
@@ -2899,10 +2756,7 @@ mod troupe_nesting_tests {
             .worker
             .send(Message::Control(WorkerControl::Process))
             .unwrap();
-        exposed
-            .worker
-            .send(Message::Data(WorkerData("hello".to_string())))
-            .unwrap();
+        exposed.worker.send(Message::Data(WorkerData)).unwrap();
 
         // Multiple exposed() calls create independent handles
         let exposed2 = child.exposed();

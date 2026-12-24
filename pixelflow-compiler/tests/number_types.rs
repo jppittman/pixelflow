@@ -195,7 +195,7 @@ mod another_block {
 }
 
 /// The expansion binds no name a type could have.
-#[allow(non_camel_case_types)]
+#[expect(non_camel_case_types, reason = "the lowercase names are the test")]
 mod lowercase {
     use super::*;
 

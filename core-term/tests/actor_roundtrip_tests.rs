@@ -263,10 +263,8 @@ fn parser_roundtrip_empty_input_no_output() {
 // =============================================================================
 
 #[derive(Debug, Clone, PartialEq)]
-#[allow(dead_code)]
 enum TestEngineControl {
     Resize(u32, u32),
-    Close,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -305,9 +303,6 @@ impl Actor<TestEngineData, TestEngineControl, TestEngineManagement> for TestTerm
                 self.pty_output_tx
                     .send(format!("RESIZE:{}x{}", width, height).into_bytes())
                     .ok();
-            }
-            TestEngineControl::Close => {
-                // Handle close
             }
         }
         Ok(())

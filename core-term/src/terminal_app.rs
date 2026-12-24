@@ -1075,22 +1075,6 @@ mod tests {
         }
     }
 
-    // Define a DummyPixel struct for testing
-    #[allow(dead_code)]
-    #[derive(Debug, Clone, Copy, Default, PartialEq)]
-    struct DummyPixel;
-    impl pixelflow_graphics::render::Pixel for DummyPixel {
-        fn from_u32(_: u32) -> Self {
-            Self
-        }
-        fn to_u32(self) -> u32 {
-            0
-        }
-        fn from_rgba(_r: f32, _g: f32, _b: f32, _a: f32) -> Self {
-            Self
-        }
-    }
-
     /// The committed fallback font. The app's own font is LFS-tracked, and a
     /// checkout without git-lfs holds a pointer there, not a font; the
     /// fallback is exempt from LFS so these tests always run.
