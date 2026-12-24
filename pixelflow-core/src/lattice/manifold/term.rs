@@ -1,7 +1,7 @@
 //! Build-local linked terms. Slot identities belong to the receiving program.
 use alloc::{sync::Arc, vec::Vec};
 use pixelflow_ir::{
-    ExprArena, ExprData, ExprId, Kernel, Lit, OpKind,
+    ExprArena, ExprData, ExprId, Kernel, LatticeShape, Lit, OpKind,
     arena::{BufferId, UniformId},
     fold::{Binder, Bound, Fold, Monoid},
     kind::OpCode,
@@ -165,13 +165,28 @@ pub(super) fn bind(body: &Kernel, input: &mut &[u8]) -> Kernel {
     for u in &slots.uniforms {
         a.declare_uniform(*u);
     }
-    let mut linked = read(input, a);
+    capture(body, read(input, a))
+}
+
+/// `body` extracted at `extent`, reading the slots `body` declares.
+pub(super) fn extract(body: &Kernel, extent: [u32; 2]) -> (ExprArena, ExprId) {
+    let slots = &body.link_signature().expanded;
+    let extracted =
+        pixelflow_search::runtime::optimize_runtime(body.term(), LatticeShape::new(extent))
+            .expect("extract continuous field");
+    let (arena, root) = extracted.as_ref();
+    arena.relink(*root, &slots.buffers, &slots.uniforms)
+}
+
+/// `term`, an extraction of `body`, with the tables `body` captured.
+pub(super) fn capture(body: &Kernel, mut term: Kernel) -> Kernel {
+    let slots = &body.link_signature().expanded;
     for (id, data) in body.buffer_data() {
         if slots.buffers.iter().any(|b| b.id == id) {
-            linked = linked.with_buffer_data(id, Arc::clone(data));
+            term = term.with_buffer_data(id, Arc::clone(data));
         }
     }
-    linked
+    term
 }
 
 #[cfg(test)]
