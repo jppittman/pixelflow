@@ -88,3 +88,16 @@ fn a_sampled_line_does_not_depend_on_the_block_it_is_pulled_in() {
         assert!((a - b).abs() <= TOLERANCE, "sample {i}: {a} became {b}");
     }
 }
+
+/// The wrapped coordinate stays inside its cycle, first sample included. The
+/// periods are powers of two, whose reciprocals and quotients are exact.
+#[test]
+fn a_periodic_coordinate_never_reaches_its_period() {
+    for period in [2, 4, 8, 16] {
+        let wrapped = Kernel::x().periodic_x(period as f32);
+        let line = Lattice::index(4096).bake(&wrapped);
+        for (i, &x) in line.buffer().iter().enumerate() {
+            assert_eq!(x, (i % period) as f32, "sample {i} of period {period}");
+        }
+    }
+}
