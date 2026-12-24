@@ -175,6 +175,20 @@ jobs:
       - name: Check platform cfg only gates a whole file/mod, or a single-line dispatch item in mod.rs
         run: bash scripts/check-cfg-encapsulation.sh
 
+  # The style rules on signatures that clippy cannot hold: its argument limit
+  # is dodged by passing a tuple, and it has no opinion on three adjacent
+  # parameters of one type. Also refuses ```ignore doc examples, which nothing
+  # compiles. The baseline only shrinks: a line that is no longer true fails.
+  signatures:
+    name: Function signatures
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Check argument counts, like parameters and ignored doc examples
+        run: bash scripts/check-signatures.sh
+
   # A plan, a design or the agent instructions must not name a source file
   # the tree does not have.
   # docs/archive/plans/2026-09-06-kernel-with-a-lattice.md §4 asked for this by name:

@@ -493,6 +493,14 @@ struct Worst {
     cut: usize,
 }
 
+/// What one texel holds, and what it should.
+#[derive(Clone, Copy)]
+struct Texel {
+    centre: Point,
+    got: f32,
+    want: f64,
+}
+
 impl Worst {
     fn new(tolerance: Tolerance) -> Self {
         Self {
@@ -510,17 +518,12 @@ impl Worst {
         for (centre, got) in frame.texels() {
             let want: f64 = rows.iter().map(|r| r.share(centre)).sum();
             let tolerance = self.tolerance.at(extent, centre);
-            self.judge(case, centre, (got, want), tolerance);
+            self.judge(case, Texel { centre, got, want }, tolerance);
         }
     }
 
-    fn judge(
-        &mut self,
-        case: &dyn core::fmt::Debug,
-        centre: Point,
-        (got, want): (f32, f64),
-        tolerance: f64,
-    ) {
+    fn judge(&mut self, case: &dyn core::fmt::Debug, texel: Texel, tolerance: f64) {
+        let Texel { centre, got, want } = texel;
         let error = (f64::from(got) - want).abs();
         assert!(
             error <= tolerance,
@@ -1123,7 +1126,15 @@ fn run_chords(label: &str, literal: Option<f32>, seed: u64) {
             assert_eq!(got, 0.0, "{case}: exactly 0");
             exact_zeros += 1;
         }
-        worst.judge(&case, at, (got, read.share(at)), chord.tolerance(at));
+        worst.judge(
+            &case,
+            Texel {
+                centre: at,
+                got,
+                want: read.share(at),
+            },
+            chord.tolerance(at),
+        );
     }
     eprintln!("adversarial {label}: {exact_zeros} exact zeros");
     worst.report(label);
@@ -1193,7 +1204,15 @@ fn collapsed_rows_of_chords_are_their_rows_shares() {
             let frame = piecewise.frame(row, origin, Denormals::Kept);
             for (at, got) in frame.texels() {
                 let case = (origin, index, chord);
-                worst.judge(&case, at, (got, row.share(at)), chord.tolerance(at));
+                worst.judge(
+                    &case,
+                    Texel {
+                        centre: at,
+                        got,
+                        want: row.share(at),
+                    },
+                    chord.tolerance(at),
+                );
             }
         }
     }

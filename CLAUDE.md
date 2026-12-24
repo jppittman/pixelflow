@@ -423,8 +423,11 @@ docs/codegen/2026-09-22-the-isa-is-decided-at-startup.md.
 - **Clarity over comments** - Refactor unclear code rather than explaining it
 - **Rustdoc (`///`)** for public API, **`//`** for WHY not what
 - `match` over `else if` for enums
-- Functions < 4 arguments (group into structs)
+- Functions < 4 arguments (group into structs), and no three adjacent ones of one type.
+  A tuple or an array is not a group: it hides the names. Name the group
+  (`scripts/check-signatures.sh`; its baseline only shrinks)
 - No boolean arguments (use enums or separate functions)
+- `#[expect(lint, reason = "...")]`, never `#[allow]`: an expectation fails once it is stale
 - Named constants, no magic numbers
 - **Name vs namespace** - When a function name stacks several concepts
   (`compile_arena_dag_jet` = compile + arena-dag + jet), ask: is this a *name*

@@ -8,7 +8,7 @@
 ## Owns
 - [Backend](backend.rs) runs runtime optimization and restores the canonical argument order for clients of
   `Backend::compile`. The native [row pipeline](pipeline.rs) and [AOT builder](aot.rs) use
-  [RowSearch](../../pixelflow-search/src/runtime.rs) and the same `with_linked` step.
+  [RowSearch](../../pixelflow-search/src/runtime.rs) and the same `linked` step.
   AOT reuses the ordinary extraction across tiers. NEON can request a product for a width divisible
   by two vectors. The native pipeline checks the selected reduction and memory guards before use.
 - [Scheduling](schedule.rs) legalizes the term, chooses a collapse, legalizes reads and guards,

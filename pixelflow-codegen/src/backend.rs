@@ -1,4 +1,6 @@
 //! Optimize and relink a field before handing it to a target emitter.
+use alloc::borrow::Cow;
+
 use crate::CompileError;
 use pixelflow_ir::{ExprArena, ExprId, Kernel, LatticeShape, key::Canonical};
 
@@ -24,21 +26,19 @@ pub(crate) trait Backend {
             self.search_model(),
         )
         .map_err(CompileError::Optimization)?;
-        with_linked(
-            &optimized,
-            &kernel.link_signature().expanded,
-            |arena, root| self.emit(arena, root, shape),
-        )
+        let term = linked(&optimized, &kernel.link_signature().expanded);
+        self.emit(&term.0, term.1, shape)
     }
 }
-pub(crate) fn with_linked<T>(
-    (arena, root): &(ExprArena, ExprId),
+
+/// `term` with its slots in `link`'s order; `term` itself when it has none.
+pub(crate) fn linked<'a>(
+    term: &'a (ExprArena, ExprId),
     link: &Canonical,
-    emit: impl FnOnce(&ExprArena, ExprId) -> T,
-) -> T {
+) -> Cow<'a, (ExprArena, ExprId)> {
     if link.buffers.is_empty() && link.uniforms.is_empty() {
-        return emit(arena, *root);
+        return Cow::Borrowed(term);
     }
-    let (linked, root) = arena.relink(*root, &link.buffers, &link.uniforms);
-    emit(&linked, root)
+    let (arena, root) = term;
+    Cow::Owned(arena.relink(*root, &link.buffers, &link.uniforms))
 }

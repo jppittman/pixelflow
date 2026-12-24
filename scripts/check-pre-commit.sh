@@ -55,6 +55,7 @@ run_cfg_encapsulation=0
 run_intent=0
 run_emit_boundary=0
 run_doc_paths=0
+run_signatures=0
 
 if [[ "$run_all" -eq 1 ]]; then
   run_fmt=1
@@ -64,6 +65,7 @@ if [[ "$run_all" -eq 1 ]]; then
   run_intent=1
   run_emit_boundary=1
   run_doc_paths=1
+  run_signatures=1
 else
   has_staged=0
 
@@ -96,6 +98,12 @@ else
     esac
 
     case "$path" in
+      *.rs|scripts/check-signatures.sh|scripts/check_signatures.py|scripts/test_check_signatures.py|scripts/signature_baseline.txt)
+        run_signatures=1
+        ;;
+    esac
+
+    case "$path" in
       intent.md|*/intent.md|mod.rs|*/mod.rs|Cargo.toml|*/Cargo.toml|scripts/check-intent.sh|scripts/check_intent.py|scripts/test_check_intent.py)
         run_intent=1
         ;;
@@ -124,6 +132,7 @@ else
       *.rs)
         run_doc_paths=1
         run_intent=1
+        run_signatures=1
         ;;
       *.sh|*.py|*.json|*.md|*.yaml|*.yml|*.toml|*.txt)
         run_intent=1
@@ -156,7 +165,7 @@ else
 
   if [[ "$run_fmt" -eq 0 && "$run_bin_declarations" -eq 0 && "$run_driver_cfg_coverage" -eq 0 && \
         "$run_cfg_encapsulation" -eq 0 && "$run_intent" -eq 0 && "$run_emit_boundary" -eq 0 && \
-        "$run_doc_paths" -eq 0 ]]; then
+        "$run_doc_paths" -eq 0 && "$run_signatures" -eq 0 ]]; then
     echo "pre-commit: no fast checks triggered for staged files."
     exit 0
   fi
@@ -212,4 +221,9 @@ fi
 if [[ "$run_doc_paths" -eq 1 ]]; then
   echo "pre-commit: running scripts/check-doc-paths.sh"
   bash scripts/check-doc-paths.sh
+fi
+
+if [[ "$run_signatures" -eq 1 ]]; then
+  echo "pre-commit: running scripts/check-signatures.sh"
+  bash scripts/check-signatures.sh
 fi

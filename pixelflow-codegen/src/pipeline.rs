@@ -190,15 +190,14 @@ pub(crate) fn rows_machine(
     let program = search
         .extract(product.then_some(lanes))
         .map_err(CompileError::Optimization)?;
-    crate::backend::with_linked(&program.term, link, |arena, root| {
-        machine_with_product(
-            target,
-            arena.term(root),
-            shape,
-            program.product,
-            target.search_model(),
-        )
-    })
+    let term = crate::backend::linked(&program.term, link);
+    machine_with_product(
+        target,
+        term.0.term(term.1),
+        shape,
+        program.product,
+        target.search_model(),
+    )
 }
 
 /// Emit an already selected expression with the supplied prices: `model.sweep`
