@@ -1264,6 +1264,13 @@ pub(super) const COST_VECTOR: pixelflow_ir::PlatformCostVector =
         .with_branch_cycles(16)
         .with_guard_edge_min_work(0);
 
+/// Only an unchanged projection of an exact integer round-trips.
+/// Other samples, including a transformed index, truncate as before.
+fn scalar_index(b: &mut Builder<Neon>, index: Value<Vector>) -> Value<Integer> {
+    b.exact_index(index.name())
+        .unwrap_or_else(|| define(b, |dst| Inst::FcvtzsX { dst, src: index }))
+}
+
 impl IsaBackend for Neon {
     type Inst<S: Stage> = Inst<S>;
     type Constant = PoolEntry;
@@ -1412,14 +1419,14 @@ impl IsaBackend for Neon {
             // One element, the same in every lane: the index is lane 0,
             // truncated.
             LaneOp::Broadcast { base, index } => {
-                let at = define(b, |dst| Inst::FcvtzsX { dst, src: index });
+                let at = scalar_index(b, index);
                 let addr = MemIndexed { base, index: at };
                 let loaded = define(b, |dst| Inst::LdrSIndexed { dst, addr });
                 define(b, |dst| Inst::DupLane0 { dst, src: loaded })
             }
             // The row's sixteen bytes, from the word lane 0 of the index names.
             LaneOp::TableRow { base, index } => {
-                let index = define(b, |dst| Inst::FcvtzsX { dst, src: index });
+                let index = scalar_index(b, index);
                 let base = define(b, |dst| Inst::AddLsl2 { dst, base, index });
                 let addr = Mem { base, offset: 0 };
                 define(b, |dst| Inst::LdrQ { dst, addr })

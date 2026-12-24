@@ -29,8 +29,28 @@
 //!
 //! See docs/codegen/2026-09-22-the-isa-is-decided-at-startup.md.
 
+use pixelflow_search::egraph::decision::induction;
 use std::fmt;
 use std::sync::OnceLock;
+
+// The lane latch takes add, compare, umaxv, fmov, cbnz
+// and b. Give the cross-file dependency one extra unit.
+// On M2 Max a six-word tie lost even with no table reads.
+// A direct broadcast adds the conversion back with fcvtzs.
+// An index step takes add, cmp, b.eq and b, plus dup and
+// ucvtf per coordinate. Entry costs cancel for small bounds.
+const NEON_COUNTERS: induction::Matrix = induction::Matrix {
+    sample: induction::Weights {
+        trips: 7,
+        addresses: 1,
+        ..induction::Weights::ZERO
+    },
+    index: induction::Weights {
+        trips: 4,
+        samples: 2,
+        ..induction::Weights::ZERO
+    },
+};
 
 /// Byte width of the vector the JIT emits for on this host: 64 (AVX-512), 32
 /// (AVX2) or 16 (NEON). The register width of the backend [`detect`]
@@ -225,16 +245,26 @@ impl Target {
     }
 
     /// Search model for this target, pairing [`Self::cost_model`] with its
-    /// derived cache/call matrix and its register allocator's rows.
+    /// cache, call, scheduling and register allocation matrices.
     #[must_use]
     pub(crate) fn search_model(self) -> &'static pixelflow_search::egraph::decision::SearchModel {
         static MODELS: [OnceLock<pixelflow_search::egraph::decision::SearchModel>;
             Target::SLOT_COUNT] = [const { OnceLock::new() }; Target::SLOT_COUNT];
-        MODELS[self.slot_index()].get_or_init(|| pixelflow_search::egraph::decision::SearchModel {
-            allocation: crate::prices::allocation(self.isa()),
-            ..pixelflow_search::egraph::decision::SearchModel::from_cost_model(
+        MODELS[self.slot_index()].get_or_init(|| {
+            let mut model = pixelflow_search::egraph::decision::SearchModel::from_cost_model(
                 self.cost_model().clone(),
-            )
+            );
+            model.allocation = crate::prices::allocation(self.isa());
+            model.induction = match self.isa() {
+                Isa::Neon => NEON_COUNTERS,
+                Isa::Avx2 | Isa::Avx512 => induction::Matrix::default(),
+            };
+            // M2 Max favored eliminating the repeated lane test even
+            // across long gaps. Keep the existing layout on unpriced tiers.
+            if self.isa() == Isa::Neon {
+                model.guards.separate.tests = 1;
+            }
+            model
         })
     }
 

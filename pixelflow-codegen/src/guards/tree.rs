@@ -66,6 +66,17 @@ impl Tree {
         node
     }
 
+    /// The first step down from `ancestor` to a strict descendant.
+    /// Reuse the indexed jump even for a long chain of nested selects.
+    pub(super) fn child_toward(&self, ancestor: usize, node: usize) -> Option<usize> {
+        let depth = self.depth[ancestor];
+        if self.depth[node] <= depth {
+            return None;
+        }
+        let next = self.ancestor_at(node, depth + 1);
+        (self.parent[next] == ancestor).then_some(next)
+    }
+
     /// The deepest node that is an ancestor of both `a` and `b` (or either).
     pub(super) fn common_ancestor(&self, a: usize, b: usize) -> usize {
         let (mut a, mut b) = match self.depth[a].cmp(&self.depth[b]) {
@@ -104,6 +115,11 @@ mod tests {
         let right = tree.grow(0);
         let deep = tree.grow(left);
         let deeper = tree.grow(deep);
+        assert_eq!(tree.child_toward(0, deeper), Some(left));
+        assert_eq!(tree.child_toward(left, deeper), Some(deep));
+        assert_eq!(tree.child_toward(right, deeper), None);
+        assert_eq!(tree.child_toward(left, left), None);
+        assert_eq!(tree.child_toward(deep, left), None);
         assert_eq!(tree.common_ancestor(deeper, right), 0);
         assert_eq!(tree.common_ancestor(deeper, deep), deep);
         assert_eq!(tree.common_ancestor(deeper, left), left);
@@ -119,5 +135,6 @@ mod tests {
         let tree = chain(1 << 12);
         let deepest = 1 << 12;
         assert_eq!(tree.ancestor_at(deepest, 7), 7);
+        assert_eq!(tree.child_toward(7, deepest), Some(8));
     }
 }

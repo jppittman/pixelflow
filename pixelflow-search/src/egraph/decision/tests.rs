@@ -26,6 +26,36 @@ fn observed() -> (SearchModel, Arc<Mutex<Vec<Site>>>) {
 }
 
 #[test]
+fn a_guard_pair_is_observable_even_when_equal_rows_cannot_change_the_schedule() {
+    let (model, sites) = observed();
+    let inputs = guards::Inputs {
+        tests: 1,
+        gap: 4,
+        definitions: 3,
+        pressure: 12,
+    };
+    assert!(!SearchModel::default().consider_guard_joins());
+    assert!(model.consider_guard_joins());
+    assert!(!model.join_guards(inputs));
+    assert_eq!(
+        sites.lock().unwrap().as_slice(),
+        &[Site::JoinGuards, Site::SeparateGuards]
+    );
+    let model = model
+        .reweighted([
+            (("guards.separate", "tests"), 13),
+            (("guards.together", "pressure"), 1),
+        ])
+        .unwrap();
+    assert!(model.join_guards(inputs));
+    assert!(!model.join_guards(guards::Inputs {
+        gap: 5,
+        pressure: 15,
+        ..inputs
+    }));
+}
+
+#[test]
 fn coefficient_table_round_trips_and_rejects_unknown_or_duplicate_changes() {
     let (model, sites) = observed();
     let original = model.coefficients();
@@ -637,4 +667,29 @@ fn dynamic_trip_rows_preserve_full_width_and_never_price_an_exact_range() {
     assert_eq!(model.costs.trips(dynamic), 11);
     assert_eq!(model.costs.trips(exact), 9);
     assert_eq!(*log.lock().unwrap(), [Site::Trips; 4]);
+}
+
+#[test]
+fn exact_induction_uses_replayable_prices_with_sample_ties() {
+    let (model, events) = observed();
+    let mut work = induction::Inputs {
+        setup: 1,
+        trips: 64,
+        samples: 64,
+        addresses: 0,
+    };
+    assert!(!model.index_counter(work));
+    let tuned = model
+        .reweighted([
+            (("induction.sample", "addresses"), 1),
+            (("induction.index", "setup"), 2),
+        ])
+        .unwrap();
+    assert!(!tuned.index_counter(work));
+    work.addresses = 64;
+    assert!(tuned.index_counter(work));
+    assert_eq!(
+        &*events.lock().unwrap(),
+        &[Site::SampleCounter, Site::IndexCounter].repeat(3)
+    );
 }

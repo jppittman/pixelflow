@@ -21,6 +21,8 @@
 - `enclosing(a, b)` gives the deepest region containing both uses. Two siblings can have the same
   enclosing region while leaving some of that region undemanded. [Ownership](../program/ownership.rs)
   records the enclosure and [demand analysis](../program/demand.rs) can retain a more precise union.
+- `child_toward(owner, reader)` projects a strict descendant onto the first visible
+  arm. A region has no such arm for itself, its ancestors or unrelated branches.
 
 ## Enforced by
 - [Tree tests](tree.rs) exercise growing and querying ancestors.
