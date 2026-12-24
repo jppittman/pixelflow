@@ -125,17 +125,17 @@ mod cache_padded;
 mod doorbell;
 mod error;
 mod handler;
-pub mod host;
 pub mod mealy;
 mod params;
+mod run_queue;
 pub mod sharded;
 pub mod spsc;
 
 use error::DrainStatus;
 pub use error::{HandlerError, HandlerResult, SendError};
 pub use handler::{Handler, Stateful};
-pub use host::{Green, GreenSender, GreenThread, Host, HostOut, RunSweep, green_channel};
 pub use params::SchedulerParams;
+pub use run_queue::{GreenSender, Place, Run, RunQueue, green_channel};
 pub use spsc::TrySendError;
 
 // Re-export macros from the proc-macro crate
@@ -878,9 +878,8 @@ impl<D, C, M> ActorHandle<D, C, M> {
     /// `mealy::send_port` (via [`mealy::PortTarget`](crate::mealy::PortTarget)) is the one public
     /// path to this handle from a `Wiring::flush` — it is what parks the payload on refusal
     /// rather than leaving the choice (drop, park, panic) to whoever called `try_send`. Flush
-    /// runs inside `Node::poll` inside a `Host::sweep`, on a thread shared by every green actor
-    /// that host owns — blocking there freezes all of them, which is why a green actor may not
-    /// block at all and this cannot be [`Self::send`]. A handler pushing into another actor's
+    /// runs inside `Node::poll`, usually on a [`RunQueue`] worker that other mailboxes are
+    /// waiting for, which is why an actor there may not block at all and this cannot be [`Self::send`]. A handler pushing into another actor's
     /// inbox from outside a flush should reach for [`Self::send`] instead: its bounded backoff
     /// stops only the caller, and a loud timeout beats a silently dropped or spun-on message.
     ///
@@ -976,9 +975,8 @@ impl<D, C, M> mealy::PortTarget<Message<D, C, M>> for ActorHandle<D, C, M> {
 /// Rings an actor's doorbell without sending it a message.
 ///
 /// The scheduler blocks on its doorbell when idle, so anything that makes an actor runnable
-/// *without* going through its lanes has to ring that bell itself. The green tier is the
-/// case that needs it: a producer pushes straight into a green actor's inbox
-/// ([`GreenSender`](crate::host::GreenSender)) and then wakes the host that owns it.
+/// *without* going through its lanes has to ring that bell itself. A mailbox in a [`RunQueue`]
+/// has no doorbell: waking it puts it in the queue, which [`GreenSender`] does on every send.
 ///
 /// This is the same contract as a `Waker` in a futures runtime — "there is work for you now"
 /// — and it is deliberately *not* `ActorHandle::send`: a wake carries no payload and cannot
@@ -986,36 +984,53 @@ impl<D, C, M> mealy::PortTarget<Message<D, C, M>> for ActorHandle<D, C, M> {
 ///
 /// # Ordering
 ///
-/// **Make the work visible, then wake.** Waking first admits a lost wakeup: the host can
+/// **Make the work visible, then wake.** Waking first admits a lost wakeup: the actor can
 /// wake, find nothing, and go back to sleep before the message lands.
 #[derive(Clone)]
-pub struct Waker {
-    doorbell: Ring,
-    wake_handler: Option<Arc<dyn WakeHandler>>,
+pub struct Waker(Wakes);
+
+/// What runs the actor: a thread of its own, or whichever worker takes its mailbox next.
+#[derive(Clone)]
+enum Wakes {
+    Thread {
+        doorbell: Ring,
+        handler: Option<Arc<dyn WakeHandler>>,
+    },
+    Mailbox(Arc<run_queue::Slot>),
 }
 
 impl Waker {
+    pub(crate) fn queued(slot: Arc<run_queue::Slot>) -> Self {
+        Self(Wakes::Mailbox(slot))
+    }
+
     /// Signal the actor that it has work.
     ///
     /// Never blocks and never fails. The doorbell is a level, so repeated wakes coalesce
     /// into one bit; the ring's RMW orders the caller's inbox push before the scheduler's
     /// sleep/wake decision (see `doorbell.rs`), so no fence is needed here. Unlike
-    /// `ActorHandle::wake`, a waker outliving its scheduler is ordinary — a green actor
-    /// can be fed after its host is gone. There is nobody to wake, so an abandoned
+    /// `ActorHandle::wake`, a waker outliving its scheduler is ordinary — a mailbox
+    /// can be fed after its queue is gone. There is nobody to wake, so an abandoned
     /// doorbell is ignored rather than a panic.
     pub fn wake(&self) {
-        let _ = self.doorbell.ring();
-        if let Some(waker) = &self.wake_handler {
-            waker.wake();
+        match &self.0 {
+            Wakes::Thread { doorbell, handler } => {
+                let _ = doorbell.ring();
+                if let Some(handler) = handler {
+                    handler.wake();
+                }
+            }
+            Wakes::Mailbox(slot) => slot.wake(),
         }
     }
 }
 
 impl std::fmt::Debug for Waker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Waker")
-            .field("has_wake_handler", &self.wake_handler.is_some())
-            .finish_non_exhaustive()
+        f.write_str(match &self.0 {
+            Wakes::Thread { .. } => "Waker(thread)",
+            Wakes::Mailbox(_) => "Waker(mailbox)",
+        })
     }
 }
 
@@ -1025,10 +1040,10 @@ impl<D, C, M> ActorHandle<D, C, M> {
     /// Hand one to anything that can make this actor runnable without sending it a message.
     #[must_use]
     pub fn waker(&self) -> Waker {
-        Waker {
+        Waker(Wakes::Thread {
             doorbell: self.doorbell.clone(),
-            wake_handler: self.wake_handler.clone(),
-        }
+            handler: self.wake_handler.clone(),
+        })
     }
 }
 
@@ -1205,12 +1220,9 @@ impl<D, C, M> ActorScheduler<D, C, M> {
     /// Single non-blocking drain cycle, for driving an actor synchronously
     /// without a dedicated thread.
     ///
-    /// Cooperative multiplexing of multiple actors on one thread is the green
-    /// tier's job (`Host` in `host.rs`; see
-    /// `docs/runtime/actor-scheduler-mealy-transducer.md`), not this method's.
-    /// Its remaining real callers are test fixtures that need to step an
-    /// actor's message loop by hand; it is expected to leave the public API
-    /// once those callers migrate to `Host`.
+    /// Running several actors on a few threads is [`RunQueue`]'s job, not this
+    /// method's. Its remaining real callers are test fixtures that need to step
+    /// an actor's message loop by hand.
     ///
     /// Unlike [`run`], `poll_once()` never blocks:
     /// - If the doorbell is empty, it still attempts one drain pass (the actor
@@ -1308,10 +1320,8 @@ impl<D, C, M> ActorScheduler<D, C, M> {
 
 /// Runs one [`mealy::Node`] on a dedicated OS thread, blocking on a doorbell.
 ///
-/// The mealy-tier mirror of [`host::GreenThread`]: same doorbell, same wake/shutdown vocabulary,
-/// same "stay awake rather than risk a lost wakeup" reasoning — but driving one actor's own
-/// thread instead of hosting many inside someone else's `handle_os`. Lives here rather than in
-/// `host.rs` so the doorbell-loop discipline it must mirror ([`ActorScheduler::run_inner`])
+/// For an actor that needs a thread to itself. One that does not belongs in a [`RunQueue`].
+/// Lives here so the doorbell-loop discipline it must mirror ([`ActorScheduler::run_inner`])
 /// stays on the same page as the mirror.
 ///
 /// Built by [`ActorBuilder::build_dedicated_thread`], never directly: the doorbell receiver

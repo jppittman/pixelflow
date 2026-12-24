@@ -24,7 +24,7 @@ pub(crate) struct EngineOut {
     /// `renderer`/`driver_data`/`vsync_data` ports outright: this type relays a decision, the
     /// coordinator makes it and owns the ports those decisions used to ride.
     pub(crate) coordinator: Option<CoordinatorData>,
-    /// Run the shutdown cascade: the green host (vsync + the coordinator node it also runs),
+    /// Run the shutdown cascade: the run queue (which holds the coordinator),
     /// the renderer forwarder, app-drop, driver, self.
     pub(crate) quit: bool,
 }

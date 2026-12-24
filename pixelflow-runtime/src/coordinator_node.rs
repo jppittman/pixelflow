@@ -1,4 +1,4 @@
-//! The render coordinator runs as a scheduled actor on the green host.
+//! The render coordinator runs as a mailbox on the shared run queue.
 //!
 //! Step 5c of `docs/runtime/pixelflow-runtime-engine-mesh-migration.md` §8: [`RenderCoordinator`]
 //! (`render_coordinator.rs`) leaves `EngineCore` and runs here as a [`Handler`]
@@ -440,7 +440,7 @@ mod tests {
 mod node_tests {
     //! The coordinator as a real `Node`: a real driver scheduler + spy (owning a real
     //! `WindowKeeper`, exactly as `engine_troupe.rs`'s old `Rig` did) and a real renderer
-    //! scheduler + spy on the other side, with `node.poll()` standing in for a `Host`'s sweep.
+    //! scheduler + spy on the other side, with `node.poll()` standing in for a worker.
     //!
     //! These are the render-protocol interaction tests that used to live in `engine_troupe.rs`'s
     //! `Rig`, driving `EngineHandler` directly — moved here verbatim in name and intent now that

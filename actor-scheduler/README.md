@@ -121,7 +121,7 @@ time and in order.
 
 The render coordinator runs this way, and frame pacing is a `Stateful` stepped inline by the
 platform. `EngineCore` and `RenderCore` are handlers whose `Actor` adapters still perform the
-sends. A `Host` does not yet move its nodes between threads.
+sends.
 
 ## Composing transducers
 
@@ -189,31 +189,33 @@ ports! {
 `Topology` validates the static graph before it runs. A cycle made entirely of blocking edges
 is rejected. A self-continuation has a reserved slot and cannot block.
 
-## Hosting several nodes
+## Run queue
 
-`Host` implements `Actor`. Its `handle_os` method polls each owned node
-once per sweep.
+A `RunQueue` is one queue of runnable mailboxes shared by its worker threads.
 
-```text
-ActorScheduler on one OS thread
-              │
-             Host
-       ┌──────┼──────┐
-       ▼      ▼      ▼
-     Node A Node B Node C
+```rust
+let queue = RunQueue::new(workers, spawner);
+let place = queue.place();
+let (tx, rx) = green_channel(64, place.waker());
+place.start(Node::new(actor, rx, wiring));
 ```
 
-The host owns a heterogeneous set of green actors. They do not migrate between threads and
-therefore do not need to be `Send`. Sweep order is adoption order. Adopting a pipeline in
-topological order lets one host sweep carry a message through several local stages.
+A worker takes the mailbox at the front, runs one message, and puts the mailbox at the back if
+it has more. Mailboxes take turns, so a deep one delays another by a turn rather than by its
+whole backlog. That is why there is no priority between mailboxes. Control, Management and Data
+still have theirs inside one.
 
-External producers use `green_channel`/`GreenSender`, which first pushes the message and then
-wakes the host. A quiet host reports `Idle`, allowing its OS thread to sleep on the ordinary
-scheduler doorbell.
+A mailbox is resting, queued or running, never two of them, so its messages run in order and
+its state needs no lock. For an actor that should run on several workers at once, start several
+mailboxes. The raster workers do this, sharing one counter of bands between their inboxes.
 
-`Host` also implements `Transducer<Input = RunSweep, Output = HostOut>`.
-`GreenThread` drives this form using a continuation to request another
-sweep after progress.
+A mailbox whose message does not fit in its target rests, and the ring wakes it when the target
+drains. Nothing spins.
+
+Nothing preempts either. A long message delays everyone by its length, and an actor that blocks
+holds a worker, so give a blocking actor its own thread.
+
+Dropping the `RunQueue` stops the workers after their current message and drops every mailbox.
 
 The full design and its non-goals are recorded in
 [`docs/runtime/actor-scheduler-mealy-transducer.md`](../docs/runtime/actor-scheduler-mealy-transducer.md).
@@ -221,7 +223,7 @@ The full design and its non-goals are recorded in
 ## Lifecycle and shutdown
 
 A node reports `Step::Halted` when all input lanes have disconnected and
-their queues have drained. The host removes that node. A failed transition
+their queues have drained. The run queue drops that mailbox. A failed transition
 or disconnected output during a flush panics the scheduling thread.
 
 `ActorScheduler::run` returns `()` on normal termination. Dropping every

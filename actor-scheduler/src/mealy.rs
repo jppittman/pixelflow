@@ -37,11 +37,11 @@
 //!
 //! `Node` drains its three lanes in the same Control > Management > Data order, with the same
 //! burst-limit ratio, as [`ActorScheduler`](crate::ActorScheduler)'s `handle_wake` — ported,
-//! not redesigned, because a green actor that needs input responsiveness under load has
+//! not redesigned, because a queued actor that needs input responsiveness under load has
 //! exactly the same starvation hazard a dedicated-thread one does. The only difference is
 //! granularity: the OS-thread scheduler drains a whole burst per wake; `Node::poll` drains one
-//! message per call, so a green actor sharing a [`Host`](crate::Host) with others never holds
-//! the worker for longer than one step.
+//! message per call, so a mailbox in a [`RunQueue`](crate::RunQueue) never holds a worker for
+//! longer than one step while others wait.
 //!
 //! # Yielding
 //!
@@ -185,9 +185,13 @@ pub trait Wiring {
 /// A target a port can be delivered to: try once, hand the message back on refusal.
 ///
 /// The scheduler owns send policy — a caller names a *target* (a lane's [`SpscSender`], an
-/// [`ActorHandle`](crate::ActorHandle), a [`GreenSender`](crate::host::GreenSender)), never a
+/// [`ActorHandle`](crate::ActorHandle), a [`GreenSender`](crate::GreenSender)), never a
 /// policy — so this is one trait implemented for each transport rather than three `send_port`-shaped
 /// functions, one per target kind.
+///
+/// A mailbox whose message comes back [`Full`](TrySendError::Full) rests until the target has
+/// room. The rings of [`crate::spsc`] see to that wake. A transport of another kind that can be
+/// full must wake its sender itself.
 pub trait PortTarget<T> {
     /// Try once. Hand the message back on refusal — the target was full or gone.
     fn try_deliver(&self, msg: T) -> Result<(), TrySendError<T>>;
@@ -430,7 +434,7 @@ where
         self.resume = resume;
         self
     }
-    /// Install an OS bridge for dedicated execution. Green hosts never poll it.
+    /// Install an OS bridge for dedicated execution. A `RunQueue` never polls it.
     pub fn with_os(mut self, os: OsStep<T>) -> Self {
         self.os = Some(os);
         self
@@ -664,9 +668,9 @@ where
     ///
     /// A step whose output merely *parks* still reports [`Step::Ran`]: an input was consumed
     /// and the machine advanced, and that is what a driver's "did anything happen" question
-    /// (`Host::sweep`'s `ran` flag, `DedicatedThread`'s working flag) is asking. The park
+    /// (`RunQueue`'s requeue, `DedicatedThread`'s working flag) is asking. The park
     /// surfaces on the *next* poll, when the outbox-first gate finds it — reporting it now
-    /// instead would let a host go idle over an actor that just did work and still holds an
+    /// instead would let a mailbox rest over an actor that just did work and still holds an
     /// undelivered word. A gone peer panics immediately instead: there is no later poll that
     /// improves on a target that is never coming back.
     fn finish_step(&mut self, mut out: T::Output) -> Step {
@@ -696,7 +700,7 @@ where
     /// duplicates.
     ///
     /// Only a dedicated-thread driver calls this, and only when the lanes are quiet — a
-    /// [`Host`](crate::Host) never does, because a green actor may not block and `step_os` is
+    /// [`RunQueue`](crate::RunQueue) never does, because an actor there may not block and `step_os` is
     /// exactly the hook that is allowed to (design doc §5).
     ///
     /// Returns the delivery outcome (same vocabulary as [`Node::poll`]) alongside the actor's
@@ -720,7 +724,7 @@ where
     ///
     /// Ring-not-full waking is not wired yet (consumers don't ring producers' doorbells today),
     /// so a driver that finds this parked has no way to be woken the instant the target drains;
-    /// it retries on its next inbound message, same as the green tier's next sweep.
+    /// it retries on its next inbound message.
     pub fn poll_os(&mut self, status: SystemStatus) -> (Step, ActorStatus) {
         if let Some(pending) = &mut self.outbox {
             match self.wiring.flush(pending) {
@@ -1493,7 +1497,7 @@ mod tests {
     //
     // `Bridge` stands in for an OS-bridge transducer (§5): its data lane is ordinary, but it
     // also has an internal queue it can only drain from `step_os`, played by a dedicated-thread
-    // driver rather than a `Host`.
+    // driver rather than a `RunQueue`.
 
     #[derive(Default)]
     struct BridgeOut {
@@ -1759,7 +1763,7 @@ mod tests {
         );
     }
 
-    /// Pins the contract `finish_step`'s doc states and `Host::sweep` depends on: consuming an
+    /// Pins the contract `finish_step`'s doc states and `RunQueue` depends on: consuming an
     /// input whose output parks is still a step that Ran — the machine advanced. A host that
     /// heard `Blocked` here would count nothing as having run, go idle, and never retry the
     /// parked word without an unrelated external wake.

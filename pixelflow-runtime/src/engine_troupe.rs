@@ -15,13 +15,13 @@ use crate::display::platform::PlatformActor;
 use crate::engine_core::{EngineCore, EngineOut};
 use crate::error::RuntimeError;
 use crate::platform::{ActivePlatform, PlatformMemory, PlatformPixel};
-use actor_scheduler::host::{GreenThread, Host};
 #[cfg(test)]
 use actor_scheduler::mealy::{Flush, send_port};
 use actor_scheduler::mealy::{Lanes, NoLane, Node, Transducer};
 use actor_scheduler::{
     Actor, ActorBuilder, ActorHandle, ActorStatus, ActorTypes, GreenSender, Handler, HandlerError,
-    HandlerResult, Message, SchedulerParams, SendError, SystemStatus, TroupeActor, green_channel,
+    HandlerResult, Message, RunQueue, SchedulerParams, SendError, SystemStatus, TroupeActor,
+    WorkerSpawner, green_channel,
 };
 use pixelflow_graphics::render::renderer::{RenderResponse, RendererActor};
 use std::sync::{
@@ -41,10 +41,9 @@ enum Registered {
 pub struct EngineHandler {
     /// Handle to the display driver actor.
     driver: ActorHandle<DisplayData, DisplayControl, DisplayMgmt>,
-    /// A handle to the green host itself, for the shutdown cascade — sending it
-    /// `Message::Shutdown` stops the render coordinator
-    /// along with everything else the host owns.
-    green_host: Option<ActorHandle<!, !, !>>,
+    /// The run queue the render coordinator lives in. Dropping it is how the shutdown cascade
+    /// stops the coordinator along with everything it owns.
+    queue: Option<RunQueue>,
     /// The render coordinator's data lane (`coordinator_node.rs`): window grants, scene
     /// submissions, and advance nudges, relayed from the driver/app/vsync edges below. `None`
     /// until `EngineControl::GreenReady` arrives.
@@ -52,7 +51,7 @@ pub struct EngineHandler {
     /// Handle to self (for shutdown).
     self_handle: Option<ActorHandle<EngineData, EngineControl, AppManagement>>,
     /// Handle to the renderer response-forwarding actor (spawned in `with_config`, before the
-    /// green host, via the free `spawn_renderer` function; kept only for the shutdown
+    /// run queue, via the free `spawn_renderer` function; kept only for the shutdown
     /// cascade — the renderer's own live handle belongs to the coordinator's wiring now, see
     /// `GreenReadyBundle`'s doc).
     renderer_forwarder: Option<ActorHandle<!, !, !>>,
@@ -80,7 +79,7 @@ impl ActorTypes for DriverActor<ActivePlatform> {
 // Note: Renderer is NOT in the troupe - it uses a bootstrap handshake pattern
 // that enforces type-level guarantees about initialization order.
 //
-// `driver` is `[expose]` as well as `[main]` now: the render coordinator's own green node
+// `driver` is `[expose]` as well as `[main]` now: the render coordinator's own mailbox
 // (`coordinator_node.rs`, step 5c) needs a driver handle of its own, for `Present` and
 // `RequestWindow` — sends the engine no longer makes on its behalf.
 actor_scheduler::troupe! {
@@ -102,11 +101,11 @@ impl Actor<EngineData, EngineControl, AppManagement> for EngineHandler {
             EngineControl::GreenReady(bundle) => {
                 let GreenReadyBundle {
                     coordinator,
-                    host,
+                    queue,
                     forwarder,
                 } = *bundle;
                 self.coordinator = Some(coordinator);
-                self.green_host = Some(host);
+                self.queue = Some(queue);
                 self.renderer_forwarder = forwarder;
                 return Ok(());
             }
@@ -121,7 +120,7 @@ impl Actor<EngineData, EngineControl, AppManagement> for EngineHandler {
         // the same reason as `EngineControl::GreenReady` above.
         let mgmt = match mgmt {
             AppManagement::Configure(config) => {
-                // The renderer is spawned by `with_config` itself now, before the green host —
+                // The renderer is spawned by `with_config` itself now, before the run queue —
                 // it needs the coordinator's management-lane sender as its forwarder's target,
                 // which does not exist until bootstrap builds it (`spawn_renderer`). Nothing
                 // engine-side to do with this any more but log; kept as a message rather than
@@ -155,7 +154,7 @@ impl Actor<EngineData, EngineControl, AppManagement> for EngineHandler {
 
 impl EngineHandler {
     /// Deliver an [`EngineOut`] — the hand-written `Wiring` for [`EngineCore`]'s output word,
-    /// until the engine runs as a green node behind the generated port/wiring machinery.
+    /// until the engine runs as a mailbox behind the generated port/wiring machinery.
     ///
     /// Order matters here in one place: `app` is flushed first and `quit` last, so a
     /// `CloseRequested` (which sets both `app` and `quit` in the same word) reaches the app
@@ -215,51 +214,48 @@ impl EngineHandler {
     }
 
     /// The `coordinator` port: every window grant, scene submission, and advance nudge the
-    /// engine relays to the render coordinator's own green node.
+    /// engine relays to the render coordinator's own mailbox.
     ///
     /// This edge is not credit-bounded — `Submit`s are unsolicited (the app pushes frames on
     /// resize and interactive redraws, outside the vsync token protocol) and `Advance`s follow
     /// window events, which a resize drag emits in floods — so a full ring is ordinary
     /// backpressure, and the policy for that belongs to the scheduler, not here:
     /// [`GreenSender::send`] blocks with the same bounded backoff as `ActorHandle::send`, then
-    /// fails with `Timeout` if the host stays unresponsive past the window. The wait cannot
-    /// deadlock — the green side never *blocks* toward the engine (its wirings `send_port` and
-    /// park), so the host is always live and draining while this thread waits. And the timeout
-    /// is not tolerated: a wedged green host is a broken runtime, and per the fail-fast mantra
+    /// fails with `Timeout` if the queue stays unresponsive past the window. The wait cannot
+    /// deadlock — the coordinator never *blocks* toward the engine (its wiring uses `send_port`
+    /// and rests), so its worker is always free to drain while this thread waits. And the timeout
+    /// is not tolerated: a wedged run queue is a broken runtime, and per the fail-fast mantra
     /// the answer is a crash that says so, not quiet degradation.
     fn send_coordinator(&mut self, data: CoordinatorData) {
         let Some(tx) = &self.coordinator else {
-            return; // Not configured yet, or the green host has already shut down.
+            return; // Not configured yet, or already shut down.
         };
         match tx.send(data) {
-            // Disconnected is the ordinary shutdown race: the host is gone and everything it
-            // hosted dies with the process.
+            // Disconnected is the ordinary shutdown race: the queue is gone and everything on it
+            // dies with the process.
             Ok(()) | Err(SendError::Disconnected) => {}
             Err(SendError::Timeout) => {
-                panic!("green host unresponsive: coordinator relay timed out")
+                panic!("run queue unresponsive: coordinator relay timed out")
             }
         }
     }
 
     /// The shutdown cascade all three quit paths (`EngineControl::Quit`,
-    /// `AppManagement::Quit`, `DisplayEvent::CloseRequested`) share: the green host, the
+    /// `AppManagement::Quit`, `DisplayEvent::CloseRequested`) share: the run queue, the
     /// renderer forwarder, drop the app handle, driver, then self. Any app notification for a
     /// `CloseRequested` has already gone out via the `app` port earlier in [`Self::flush`].
     ///
     /// The renderer itself is *not* sent an explicit `Shutdown` here — it cannot be: its one
     /// live handle belongs to the coordinator's wiring (see `GreenReadyBundle`'s doc), which
-    /// this cascade already reaches indirectly. Shutting down the green host drops `Host`, which
-    /// drops the coordinator `Node` and its `CoordinatorWiring` along with it — including that
+    /// this cascade already reaches indirectly. Closing the run queue drops the coordinator's
+    /// mailbox and its `CoordinatorWiring` along with it — including that
     /// sole renderer handle. The renderer's own scheduler sees every one of its lanes
     /// disconnect and halts gracefully (the same "all disconnected ⇒ normal shutdown" path the
     /// forwarder below already relies on one hop downstream), so the cascade still reaches it,
     /// just by the handle dropping rather than a message arriving.
     fn shut_down(&mut self) {
-        if let Some(host) = &self.green_host {
-            host.send(Message::Shutdown)
-                .expect("Failed to shutdown green host on Quit");
-        }
-        // The host shutting down drops its lanes' receivers; drop our ends too so nothing
+        self.queue = None;
+        // Closing the queue drops the coordinator's receivers; drop our end too so nothing
         // downstream mistakes a dead node for one still configured.
         self.coordinator = None;
         if let Some(forwarder) = &self.renderer_forwarder {
@@ -284,8 +280,8 @@ impl TroupeActor<Directory> for EngineHandler {
     fn new(dir: Directory) -> Self {
         Self {
             driver: dir.driver,
-            green_host: None,
-            coordinator: None, // Set via EngineControl::GreenReady once the green host is up
+            queue: None,
+            coordinator: None, // Set, with the queue, via EngineControl::GreenReady
             self_handle: Some(dir.engine),
             renderer_forwarder: None, // Set via EngineControl::GreenReady
             app_handle: None,
@@ -327,8 +323,21 @@ pub struct EngineTroupe {
     pub(crate) tab_navigation: Arc<AtomicBool>,
 }
 
+/// One worker, because the coordinator is the only mailbox on the queue.
+const QUEUE_WORKERS: usize = 1;
+
+struct QueueThreads;
+impl WorkerSpawner for QueueThreads {
+    fn spawn(&self, worker: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new()
+            .name("run-queue".to_string())
+            .spawn(worker)
+            .expect("failed to spawn a run queue worker");
+    }
+}
+
 impl EngineTroupe {
-    /// Start the platform and host the render coordinator on a green thread.
+    /// Start the platform and put the render coordinator on a run queue.
     pub fn with_config(mut config: EngineConfig) -> Result<Self, RuntimeError> {
         crate::platform::seal_init();
         launch::configure(&mut config);
@@ -346,19 +355,13 @@ impl EngineTroupe {
             )))
             .map_err(|e| RuntimeError::InitError(format!("Failed to configure engine: {}", e)))?;
 
-        // ── The green host: render coordinator ────────────────────────────
+        // ── The run queue: render coordinator ─────────────────────────────
         //
-        // A host has no lanes of its own (all three types are `!`); work reaches it by
-        // pushing straight into an adopted node's inbox with a `GreenSender` and ringing the
-        // host's doorbell. `host_shutdown` is kept (handed to the engine below, for the shutdown
-        // cascade); `host_kick` only lends its `Waker` to the green channels and gives the
-        // scheduler its initial kick once the thread is running.
-        let mut host_builder = ActorBuilder::<!, !, !>::new(1, None);
-        let host_shutdown = host_builder.add_producer();
-        let host_kick = host_builder.add_producer();
-        let mut host_sched = host_builder.build();
-
-        let waker = host_kick.waker();
+        // The coordinator's place comes first, because its senders are handed out before it
+        // can be built. The queue itself goes to the engine, for the shutdown cascade.
+        let queue = RunQueue::new(QUEUE_WORKERS, QueueThreads);
+        let coordinator_place = queue.place();
+        let waker = coordinator_place.waker();
         // The coordinator's two lanes (§5c): data, fed by the engine shell
         // (Submit/Granted/Advance) — 256 covers every vsync-token-bounded frame request plus
         // every buffer grant that could be outstanding; management, fed directly by the
@@ -380,12 +383,15 @@ impl EngineTroupe {
             .send(Message::Control(EngineControl::GreenReady(Box::new(
                 GreenReadyBundle {
                     coordinator: coordinator_data_tx,
-                    host: host_shutdown,
+                    queue,
                     forwarder,
                 },
             ))))
             .map_err(|e| {
-                RuntimeError::InitError(format!("Failed to hand green handles to engine: {}", e))
+                RuntimeError::InitError(format!(
+                    "Failed to hand the run queue to the engine: {}",
+                    e
+                ))
             })?;
 
         init.driver
@@ -396,36 +402,19 @@ impl EngineTroupe {
             )))
             .map_err(|e| RuntimeError::InitError(format!("configure platform pacing: {e}")))?;
 
-        let coordinator_driver = init.driver;
-
-        std::thread::Builder::new()
-            .name("green-host".to_string())
-            .spawn(move || {
-                let mut host = Host::new();
-
-                let coordinator_wiring = CoordinatorWiring {
-                    renderer,
-                    driver: coordinator_driver,
-                };
-                let coordinator_node = Node::new_with_lanes(
-                    coordinator(),
-                    Lanes {
-                        control: NoLane::new(),
-                        management: coordinator_mgmt_rx,
-                        data: coordinator_data_rx,
-                    },
-                    coordinator_wiring,
-                    SchedulerParams::DEFAULT,
-                );
-                host.adopt(coordinator_node);
-
-                let mut green_thread = GreenThread::new(host);
-                host_sched.run(&mut green_thread);
-            })
-            .expect("failed to spawn green host thread");
-        // The scheduler blocks on its doorbell until woken; ring it once to start the sweep
-        // loop, the same kick `spawn_renderer`'s `RasterizerForwarder` gives itself.
-        host_kick.waker().wake();
+        coordinator_place.start(Node::new_with_lanes(
+            coordinator(),
+            Lanes {
+                control: NoLane::new(),
+                management: coordinator_mgmt_rx,
+                data: coordinator_data_rx,
+            },
+            CoordinatorWiring {
+                renderer,
+                driver: init.driver,
+            },
+            SchedulerParams::DEFAULT,
+        ));
 
         Ok(Self {
             inner: troupe,
@@ -509,7 +498,7 @@ mod tests {
 
     /// `EngineHandler` wired to a real driver scheduler (so `driver_control`/`driver_mgmt`
     /// relays are observable) and a held `coordinator` receiver (so `CoordinatorData` arrivals
-    /// are observable), with no green host, thread, or renderer in the loop.
+    /// are observable), with no run queue, thread, or renderer in the loop.
     struct SkipFrames;
     impl Transducer for SkipFrames {
         type Input = crate::api::public::EngineEvent;
@@ -550,7 +539,7 @@ mod tests {
 
             let engine = EngineHandler {
                 driver,
-                green_host: None,
+                queue: None,
                 coordinator: Some(coordinator),
                 self_handle: None,
                 renderer_forwarder: None,
@@ -635,7 +624,7 @@ mod tests {
     /// the vsync credit, so a full coordinator ring is ordinary backpressure. The policy is the
     /// scheduler's (`GreenSender::send`): the relay waits for the ring to drain and delivers —
     /// nothing is shed, so the newest scene can never be silently lost, and nothing panics
-    /// while the host is live.
+    /// while the queue is live.
     #[test]
     fn relays_wait_out_a_full_coordinator_ring_and_lose_nothing() {
         use crate::display::messages::{Generation, Window, WindowMeta};
@@ -643,7 +632,7 @@ mod tests {
         let mut rig = Rig::with_ring(2);
         fill_coordinator_ring(&rig);
 
-        // Drain the ring from another thread after a delay, standing in for the green host: the
+        // Drain the ring from another thread after a delay, standing in for the run queue: the
         // engine's relays must block until space appears, then deliver.
         let (done_tx, done_rx) = std::sync::mpsc::channel::<CoordinatorData>();
         let mut coordinator_rx = std::mem::replace(
@@ -694,13 +683,13 @@ mod tests {
         );
     }
 
-    /// The other half of bounded patience: a host that stays unresponsive past the backoff
+    /// The other half of bounded patience: a queue that stays unresponsive past the backoff
     /// window is wedged, and the relay fails loudly instead of waiting forever or dropping
     /// quietly.
     #[test]
-    #[should_panic(expected = "green host unresponsive")]
-    fn a_wedged_green_host_times_out_loudly() {
-        // Short backoff so the test's wedged-host wait is milliseconds, not the production
+    #[should_panic(expected = "run queue unresponsive")]
+    fn a_wedged_run_queue_times_out_loudly() {
+        // Short backoff so the test's wait is milliseconds, not the production
         // window.
         let params = SchedulerParams {
             spin_attempts: 1,
@@ -922,12 +911,11 @@ mod tests {
     fn quit_shuts_down_the_driver_and_every_configured_handle() {
         let (driver, mut driver_sched) = ActorScheduler::new(LANE_BURST, LANE_BUFFER);
         let (self_handle, mut self_sched) = ActorScheduler::new(LANE_BURST, LANE_BUFFER);
-        let (green_host, mut green_sched) = ActorScheduler::<!, !, !>::new(1, 1);
         let (forwarder, mut forwarder_sched) = ActorScheduler::<!, !, !>::new(1, 1);
 
         let mut engine = EngineHandler {
             driver,
-            green_host: Some(green_host),
+            queue: Some(RunQueue::new(1, QueueThreads)),
             coordinator: None,
             self_handle: Some(self_handle),
             renderer_forwarder: Some(forwarder),
@@ -944,8 +932,8 @@ mod tests {
             "the driver must always receive Shutdown on Quit"
         );
         assert!(
-            eventually_shuts_down(&mut green_sched, &mut Never),
-            "the green host must receive Shutdown on Quit when configured"
+            engine.queue.is_none(),
+            "the run queue must be closed on Quit when configured"
         );
         assert!(
             eventually_shuts_down(&mut forwarder_sched, &mut Never),

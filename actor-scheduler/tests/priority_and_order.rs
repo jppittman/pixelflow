@@ -1,7 +1,7 @@
 //! `ActorScheduler`'s own priority and FIFO ordering contract.
 //!
 //! `dedicated_thread.rs`'s `priority_holds_on_a_dedicated_thread_fed_by_ordinary_handles`
-//! pins Control > Management > Data for the `mealy` module's `Transducer`/`Node`/`Host`
+//! pins Control > Management > Data for the `mealy` module's `Transducer`/`Node`
 //! substrate. `ActorScheduler<D, C, M>` (`lib.rs`'s `handle_wake`) is a separate
 //! implementation of the same priority contract — drained via `ShardedInbox`, not `mealy` —
 //! and it is the type `core-term` actually drives directly through `Actor`/`ActorBuilder`

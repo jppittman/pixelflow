@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use actor_scheduler::mealy::{Flush, Node, Transducer, Wiring, send_port};
 use actor_scheduler::spsc::{SpscSender, spsc_channel};
-use actor_scheduler::{ActorBuilder, ActorStatus, HandlerError, Host, Message, SystemStatus};
+use actor_scheduler::{
+    ActorBuilder, ActorStatus, HandlerError, Message, RunQueue, SystemStatus, green_channel,
+};
 
 // ────────────────────────────────────────────────────────────────────────────
 // A pure Transducer: same shape as mealy.rs's own `LaneLog` fixture, reused
@@ -204,33 +206,24 @@ fn an_os_bridge_transducer_drains_through_step_os_and_parks_when_idle() {
 // The unification's whole claim: the same Transducer, either placement.
 // ────────────────────────────────────────────────────────────────────────────
 
-/// `LaneLog` — unchanged from the dedicated-thread test above — adopted into a `Host` and swept
-/// directly, with no thread and no `ActorBuilder` involved. Same actor, same `Transducer` impl;
-/// only the driver differs, exactly as design doc §5 claims.
+/// `LaneLog`, unchanged from the dedicated-thread test above, on a shared queue. Same actor, same
+/// `Transducer` impl; only what drives it differs.
 #[test]
-fn the_same_transducer_runs_dedicated_or_hosted() {
-    let (tx_d, rx_d) = spsc_channel(8);
+fn the_same_transducer_runs_dedicated_or_queued() {
     let (tx_seen, mut rx_seen) = spsc_channel::<&'static str>(8);
-
-    let mut host = Host::new();
-    host.adopt(Node::new(LaneLog, rx_d, LaneLogWiring { tx: tx_seen }));
-
-    tx_d.try_send(actor_scheduler::mealy::Lane::Data(()))
-        .unwrap();
-    assert_eq!(
-        host.sweep(),
-        ActorStatus::Busy,
-        "the hosted node had a data-lane message to run"
-    );
-    assert_eq!(
-        rx_seen.try_recv().unwrap(),
-        "D",
-        "same Transducer, same step_data, now driven by Host::sweep instead of a doorbell thread"
-    );
-
-    // Nothing left: a quiet host reports Idle, exactly like the dedicated thread reports Idle
-    // to its own doorbell loop when there is nothing to do.
-    assert_eq!(host.sweep(), ActorStatus::Idle);
+    std::thread::scope(|threads| {
+        let queue = RunQueue::new(1, threads);
+        let place = queue.place();
+        let (tx, rx) = green_channel(8, place.waker());
+        place.start(Node::new(LaneLog, rx, LaneLogWiring { tx: tx_seen }));
+        tx.send(actor_scheduler::mealy::Lane::Data(())).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while rx_seen.is_empty() {
+            assert!(Instant::now() < deadline, "the queue never ran the actor");
+            std::thread::yield_now();
+        }
+    });
+    assert_eq!(rx_seen.try_recv(), Ok("D"));
 }
 
 // ────────────────────────────────────────────────────────────────────────────

@@ -13,8 +13,8 @@ pub(crate) fn play(engine: EngineTroupe) -> Result<(), Box<dyn std::error::Error
     engine.inner.play()
 }
 
-/// Bridges the renderer's response channel straight into the render coordinator's own green
-/// node — no engine round-trip (step 5c of the mesh migration doc).
+/// Bridges the renderer's response channel straight into the render coordinator's own
+/// mailbox — no engine round-trip (step 5c of the mesh migration doc).
 ///
 /// [`RendererActor`] hands completed frames back over a bare `mpsc::Sender` so
 /// pixelflow-graphics stays decoupled from any particular consumer's message enum. This actor
@@ -72,10 +72,10 @@ impl Actor<!, !, !> for RasterizerForwarder {
                     Ok(ActorStatus::Idle)
                 }
                 // The render credit bounds this edge to one in flight, so the ring should never
-                // stay full past the backoff window — a timeout means the host is wedged, and
+                // stay full past the backoff window — a timeout means the queue is wedged, and
                 // the answer is a loud crash, not quiet retrying.
                 Err(SendError::Timeout) => {
-                    panic!("green host unresponsive: coordinator forward relay timed out")
+                    panic!("run queue unresponsive: coordinator forward relay timed out")
                 }
             },
             Err(_) => {
@@ -103,7 +103,7 @@ impl RasterizerForwarder {
 ///
 /// A free function, not a method on `EngineHandler`: nothing here needs the engine any more once
 /// the forwarder's target is the coordinator instead of it (step 5c of the mesh migration doc).
-/// Called once from `Troupe::with_config`, before the green-host thread spawns — it needs only
+/// Called once from `Troupe::with_config`, before the coordinator starts — it needs only
 /// `render_threads` from config and the coordinator's already-built management-lane sender.
 ///
 /// Returns the renderer's own handle (which goes straight into `CoordinatorWiring`, never to

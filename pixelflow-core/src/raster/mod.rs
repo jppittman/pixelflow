@@ -1,14 +1,14 @@
-//! Persistent raster transducers. The sender lends one synchronous pass;
-//! workers dynamically claim disjoint bands until the lattice is covered.
+//! Raster bands as messages on a run queue. The sender lends one synchronous
+//! pass; workers claim disjoint bands until the lattice is covered.
 extern crate std;
 use crate::lattice::manifold::Manifold;
 use actor_scheduler::{
-    ActorBuilder, ActorHandle, HandlerError, Message, WorkerSpawner,
-    mealy::{Flush, Lane, Transducer, Wiring},
+    GreenSender, HandlerError, RunQueue, WorkerSpawner, green_channel,
+    mealy::{Flush, Inbox, Node, Transducer, Wiring},
+    spsc::{SpscReceiver, TryRecvError},
 };
 use alloc::vec::Vec;
 use std::{
-    convert::Infallible,
     ops::Range,
     sync::{
         Arc, Condvar, Mutex,
@@ -185,16 +185,14 @@ struct Pass<'a> {
 }
 
 impl Pass<'_> {
-    fn drain(&self) {
-        let count = self.rows.div_ceil(self.band);
-        loop {
-            let i = self.next.fetch_add(1, Ordering::Relaxed);
-            if i >= count {
-                return;
-            }
-            let start = i * self.band;
-            (self.draw)(start..start.saturating_add(self.band).min(self.rows));
+    /// Claim the next band, if any is left.
+    fn claim(&self) -> Option<Range<usize>> {
+        let i = self.next.fetch_add(1, Ordering::Relaxed);
+        if i >= self.rows.div_ceil(self.band) {
+            return None;
         }
+        let start = i * self.band;
+        Some(start..start.saturating_add(self.band).min(self.rows))
     }
 }
 
@@ -260,34 +258,68 @@ impl Drop for Join<'_> {
     }
 }
 
-struct Rasterizer;
-impl Transducer for Rasterizer {
-    type Input = Lane<Infallible, Infallible, Loan>;
-    type Output = Option<Loan>;
-    fn step(&mut self, input: Self::Input) -> Result<Self::Output, HandlerError> {
-        let Lane::Data(loan) = input;
-        // SAFETY: the Join surrounding dispatch outlives this borrow.
-        unsafe { &*loan.pass.cast::<Pass<'_>>() }.drain();
-        Ok(Some(loan))
+/// One band of a pass on loan to the inbox that handed it out.
+struct Band {
+    pass: *const (),
+    rows: Range<usize>,
+}
+
+// SAFETY: as for `Loan`. A band is drawn before its inbox is asked for
+// another, so the loan it came from is still out.
+unsafe impl Send for Band {}
+
+/// The bands of whichever pass is on loan, shared with every other worker's
+/// inbox through the pass's counter. The loan goes back once none are left.
+struct Bands {
+    loans: SpscReceiver<Loan>,
+    loan: Option<Loan>,
+}
+
+impl Inbox for Bands {
+    type Item = Band;
+    fn take(&mut self) -> Result<Band, TryRecvError> {
+        loop {
+            let Some(mut loan) = self.loan.take() else {
+                self.loan = Some(self.loans.try_recv()?);
+                continue;
+            };
+            let pass = loan.pass;
+            // SAFETY: the Join surrounding the pass outlives the loan.
+            if let Some(rows) = unsafe { &*pass.cast::<Pass<'_>>() }.claim() {
+                self.loan = Some(loan);
+                return Ok(Band { pass, rows });
+            }
+            loan.finished = true;
+        }
     }
 }
 
-struct Return;
-impl Wiring for Return {
-    type Out = Option<Loan>;
-    fn flush(&mut self, out: &mut Self::Out) -> Flush {
-        if let Some(mut loan) = out.take() {
-            loan.finished = true;
-        }
+/// Draws bands. It has no state, so the workers share one.
+struct Rasterizer;
+impl Transducer for Rasterizer {
+    type Input = Band;
+    type Output = ();
+    fn step(&mut self, band: Band) -> Result<(), HandlerError> {
+        // SAFETY: the band's loan is out until its inbox is asked for more.
+        (unsafe { &*band.pass.cast::<Pass<'_>>() }.draw)(band.rows);
+        Ok(())
+    }
+}
+
+struct Drawn;
+impl Wiring for Drawn {
+    type Out = ();
+    fn flush(&mut self, (): &mut ()) -> Flush {
         Flush::Done
     }
 }
 
-/// A single producer and its dedicated raster actors. Dropping the producer
-/// closes each worker's inbox. The host owns the execution resources.
+/// A single producer and the workers its bands run on. Dropping the producer
+/// closes their run queue. The host owns the execution resources.
 pub struct Rasterizers {
     active: usize,
-    actors: Vec<ActorHandle<Loan, Infallible, Infallible>>,
+    actors: Vec<GreenSender<Loan>>,
+    queue: RunQueue,
     fence: Arc<Fence>,
 }
 
@@ -297,20 +329,28 @@ impl Rasterizers {
         let mut pool = Self {
             active: count,
             actors: Vec::new(),
+            queue: RunQueue::new(count, host),
             fence: Arc::default(),
         };
-        pool.resize(count, host);
+        pool.seat(count);
         pool
     }
 
     fn resize(&mut self, count: usize, host: impl WorkerSpawner) {
         assert!(count > 0);
         self.active = count;
+        self.queue
+            .grow(count.saturating_sub(self.actors.len()), host);
+        self.seat(count);
+    }
+
+    /// Give every worker a mailbox to draw from.
+    fn seat(&mut self, count: usize) {
+        let queue = &self.queue;
         self.actors.extend((self.actors.len()..count).map(|_| {
-            let mut builder = ActorBuilder::new(2, None);
-            let tx = builder.add_producer();
-            let mut worker = builder.build_dedicated_thread(Rasterizer, Return);
-            host.spawn(move || worker.run());
+            let place = queue.place();
+            let (tx, loans) = green_channel(2, place.waker());
+            place.start(Node::new(Rasterizer, Bands { loans, loan: None }, Drawn));
             tx
         }));
     }
@@ -392,9 +432,7 @@ impl Rasterizers {
                 fence: self.fence.clone(),
                 finished: false,
             };
-            actor
-                .send(Message::Data(loan))
-                .expect("rasterizer unavailable");
+            actor.send(loan).expect("rasterizer unavailable");
         }
         drop(join);
     }
