@@ -457,6 +457,34 @@ pub struct CircuitMatrixCircuitEval<'a> {
     pub cache: &'a KernelSummaryCache,
 }
 
+/// The post-order walk of a circuit's active nodes, seen through the overrides
+/// of a trial edit.
+struct ActiveWalk<'a> {
+    old_nodes: &'a [CircuitNode],
+    overrides: &'a [SparseNodeOverride<'a>],
+    /// Each node's index in `overrides`; `usize::MAX` if it has none.
+    override_slot: &'a [usize],
+    visited: &'a mut [bool],
+    active: &'a mut Vec<CircuitNodeId>,
+}
+
+impl ActiveWalk<'_> {
+    fn visit(&mut self, id: CircuitNodeId) {
+        if self.visited[id.0] {
+            return;
+        }
+        self.visited[id.0] = true;
+        let kids = match self.override_slot[id.0] {
+            usize::MAX => self.old_nodes[id.0].children.as_slice(),
+            s => self.overrides[s].children,
+        };
+        for &ch in kids {
+            self.visit(ch);
+        }
+        self.active.push(id);
+    }
+}
+
 impl<'a> CircuitMatrixCircuitEval<'a> {
     /// Raw summed neural cost `S = ε + Σ_{i ∈ active} softplus(z_i)`.
     #[inline]
@@ -725,37 +753,14 @@ impl<'a> CircuitMatrixCircuitEval<'a> {
         }
 
         // 1. Reachable active post-order through the sparse overlay.
-        #[allow(clippy::too_many_arguments)]
-        fn dfs_overlay(
-            old_nodes: &[CircuitNode],
-            overrides: &[SparseNodeOverride<'_>],
-            override_slot: &[usize],
-            id: CircuitNodeId,
-            visited: &mut [bool],
-            active: &mut Vec<CircuitNodeId>,
-        ) {
-            if visited[id.0] {
-                return;
-            }
-            visited[id.0] = true;
-            let kids = match override_slot[id.0] {
-                usize::MAX => old_nodes[id.0].children.as_slice(),
-                s => overrides[s].children,
-            };
-            for &ch in kids {
-                dfs_overlay(old_nodes, overrides, override_slot, ch, visited, active);
-            }
-            active.push(id);
-        }
-
-        dfs_overlay(
-            &old.circuit.nodes,
+        ActiveWalk {
+            old_nodes: &old.circuit.nodes,
             overrides,
-            &scratch.override_slot,
-            old.circuit.root,
-            &mut scratch.visited,
-            &mut scratch.active,
-        );
+            override_slot: &scratch.override_slot,
+            visited: &mut scratch.visited,
+            active: &mut scratch.active,
+        }
+        .visit(old.circuit.root);
 
         for (slot, &id) in scratch.active.iter().enumerate() {
             scratch.active_slot[id.0] = slot;

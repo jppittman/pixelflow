@@ -45,3 +45,14 @@ pub mod web;
 pub use web::PlatformMemory;
 #[cfg(target_os = "wasi")]
 pub type ActivePlatform = crate::display::platform::PlatformActor<web::WebOps>;
+
+mod init;
+pub(crate) use init::seal_init;
+pub use init::{PlatformInit, send_init};
+
+#[cfg(target_os = "linux")]
+use linux::set_memory_limit;
+#[cfg(target_os = "macos")]
+use macos::set_memory_limit;
+#[cfg(target_os = "wasi")]
+use web::set_memory_limit;

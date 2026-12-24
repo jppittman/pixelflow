@@ -183,7 +183,10 @@ mod tests {
         let lo = Uniform::new(2.0);
         let affine = |i: &Kernel| Kernel::x().mul(i).add(&Kernel::y());
         // `std` adds the referencing kernels below.
-        #[cfg_attr(not(feature = "std"), allow(unused_mut))]
+        #[cfg_attr(
+            not(feature = "std"),
+            expect(unused_mut, reason = "`std` pushes more kernels")
+        )]
         let mut kernels = alloc::vec![
             ("x", Kernel::x()),
             ("y", Kernel::y()),

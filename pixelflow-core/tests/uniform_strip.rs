@@ -90,16 +90,24 @@ fn residual_predicate_matches_full_scores_under_repricing() {
 
 #[test]
 fn bind_switches_only_the_selected_entry() {
-    exercise(false);
+    exercise(Coverage::Smoke);
 }
 
 #[test]
 #[ignore = "fit and measure fresh bindings on an otherwise idle machine"]
 fn fit_and_hold_out() {
-    exercise(true);
+    exercise(Coverage::Sweep);
 }
 
-fn exercise(sweep: bool) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Coverage {
+    /// The decisions and one differential check.
+    Smoke,
+    /// Also fit the prices and hold a set out.
+    Sweep,
+}
+
+fn exercise(coverage: Coverage) {
     let (hardware, weights) = example_prices();
     let n = Uniform::new(0.);
     let sum = producer(n);
@@ -309,7 +317,7 @@ fn exercise(sweep: bool) {
         println!("BIND_TIME_NS\t{v}\t{d:.1}\t{s:.1}\t{p:.1}");
     }
 
-    if sweep {
+    if coverage == Coverage::Sweep {
         // Price the startup of a strip as a single per-plane coefficient.
         // Split by N, never by timing replicate. Controls execute only
         // outside a dispatched call.

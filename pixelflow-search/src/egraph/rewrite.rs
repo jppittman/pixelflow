@@ -379,13 +379,10 @@ pub trait Rewrite: Send + Sync {
 
     /// LHS template expression (what this rule matches).
     ///
-    /// Uses metavariables: `Expr::Var(0)` = A, `Expr::Var(1)` = B, etc.
-    /// These describe the structural pattern that triggers the rule.
+    /// `Var(0)`, `Var(1)`, … in the template are metavariables, not coordinates.
     ///
-    /// Example: Distribute rule (`A * (B + C) → A*B + A*C`) would return:
-    /// ```ignore
-    /// Expr::Binary(Mul, Var(0), Expr::Binary(Add, Var(1), Var(2)))
-    /// ```
+    /// Example: Distribute (`A * (B + C) → A*B + A*C`) pushes
+    /// `Mul(Var(0), Add(Var(1), Var(2)))` onto the arena and returns its root.
     ///
     /// Returns `None` if the rule doesn't have a defined template.
     /// Rules can opt-in by overriding this method.
@@ -397,12 +394,8 @@ pub trait Rewrite: Send + Sync {
     ///
     /// Uses the same metavariables as `lhs_template()`.
     ///
-    /// Example: Distribute rule would return:
-    /// ```ignore
-    /// Expr::Binary(Add,
-    ///     Expr::Binary(Mul, Var(0), Var(1)),
-    ///     Expr::Binary(Mul, Var(0), Var(2)))
-    /// ```
+    /// Example: Distribute pushes
+    /// `Add(Mul(Var(0), Var(1)), Mul(Var(0), Var(2)))` and returns its root.
     ///
     /// Returns `None` if the rule doesn't have a defined template.
     fn rhs_template(&self, _arena: &mut ExprArena) -> Option<ExprId> {

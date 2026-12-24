@@ -7,9 +7,17 @@
 //! each other and a few percent above an uncounted build's. A bin opts in
 //! by declaring it:
 //!
-//! ```ignore
+//! ```
+//! use pixelflow_pipeline::alloc_probe::{self, CountingAlloc};
+//!
 //! #[global_allocator]
-//! static GLOBAL: pixelflow_pipeline::alloc_probe::CountingAlloc = CountingAlloc;
+//! static GLOBAL: CountingAlloc = CountingAlloc;
+//!
+//! # fn main() {
+//! alloc_probe::reset();
+//! let held = std::hint::black_box(vec![0_u8; 4096]);
+//! assert!(alloc_probe::peak_bytes() >= held.len());
+//! # }
 //! ```
 //!
 //! [`reset`] zeroes the counters, so [`peak_bytes`] afterwards is the peak

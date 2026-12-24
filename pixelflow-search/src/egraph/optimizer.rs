@@ -47,7 +47,7 @@ use pixelflow_ir::{ExprArena, ExprId, LatticeShape};
 
 use super::and_or::{Frozen, Problem};
 use super::cost::CostModel;
-use super::decision::{Exploration, SearchModel};
+use super::decision::{Exploration, Policy, SearchModel};
 use super::extract::{
     ChoiceCost, ExtractionReport, IncrementalExtractor, Pricing, Reranker, Selection,
 };
@@ -333,17 +333,21 @@ impl Optimized {
 /// One entry point from a saturated-and-extracted term to its optimized form,
 /// with every research lever an optional field that defaults to production.
 ///
-/// ```ignore
-/// let mut egraph = optimizer.egraph();          // carries the rule set
-/// let root = /* insert your term */;
+/// ```
+/// use pixelflow_ir::Kernel;
+/// use pixelflow_search::egraph::{Optimizer, Vocabulary, insert};
+///
+/// let term = Kernel::x().mul(&Kernel::x()).add(&Kernel::y());
+/// let mut optimizer = Optimizer::production();
+/// let mut egraph = optimizer.egraph(); // carries the rule set
+/// let root = insert(term.term(), &mut egraph, Vocabulary::Runtime).expect("supported");
 /// let out = optimizer.run(&mut egraph, root);
 /// let (arena, arena_root) = out.to_arena(&egraph, root);
 /// ```
 ///
-/// The two-step — build the graph, then run — is not ceremony: the three
-/// tiers insert their terms differently (an AST through `EGraphContext`, an
-/// arena through `add_arena`), and that boundary is genuinely theirs. What
-/// they must not each decide for themselves is the rule set, the budget, the
+/// The two-step — build the graph, then run — is not ceremony: the tiers
+/// insert their terms under different vocabularies, and that boundary is
+/// genuinely theirs. What they must not each decide for themselves is the rule set, the budget, the
 /// cost model, and the extractor, which is exactly what this type owns.
 pub struct Optimizer {
     rules: RuleSet,
@@ -837,8 +841,11 @@ impl Optimizer {
         )
     }
 
-    pub(crate) fn exploration_policy(&self) -> (&Exploration, &super::decision::Trace) {
-        (&self.exploration, &self.cost.extraction.trace)
+    pub(crate) fn exploration_policy(&self) -> Policy<'_> {
+        Policy {
+            exploration: &self.exploration,
+            trace: &self.cost.extraction.trace,
+        }
     }
 
     pub(super) fn lattice(&self) -> LatticeShape {
@@ -1007,7 +1014,7 @@ impl Optimizer {
     /// application counter (the budget's denominator) meaning one thing.
     fn saturate(&mut self, egraph: &mut Saturation, limits: Limits) -> SaturationStats {
         let Some(guide) = self.guide.as_ref() else {
-            return egraph.saturate_ordered(limits, &self.exploration, &self.cost.extraction.trace);
+            return egraph.saturate_ordered(limits, self.exploration_policy());
         };
         assert!(
             self.exploration.rule == Exploration::DEFAULT.rule
@@ -1021,7 +1028,10 @@ impl Optimizer {
                 egraph,
                 guide.as_ref(),
                 limits,
-                (&self.exploration, &self.cost.extraction.trace),
+                Policy {
+                    exploration: &self.exploration,
+                    trace: &self.cost.extraction.trace,
+                },
             )
     }
 }

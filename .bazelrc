@@ -1,0 +1,6 @@
+build:dist -c opt
+build:dist --@rules_rust//rust/settings:lto=fat
+build:dist --@rules_rust//rust/settings:codegen_units=1
+build:dist --@rules_rust//rust/settings:extra_rustc_flag=-Cpanic=abort
+build:dist --@rules_rust//rust/settings:extra_rustc_flag=-Cllvm-args=-fp-contract=fast
+build:dist --@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=symbols

@@ -13,6 +13,8 @@
 
 extern crate alloc;
 
+use pixelflow_search::contraction::rows::LatencyModel;
+
 // Build-time emission for every tier needs the native emitters.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub mod aot;
@@ -57,6 +59,17 @@ pub static PLATFORM_COST_MODEL: std::sync::LazyLock<&'static pixelflow_search::e
     std::sync::LazyLock::new(platform_cost_model);
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub mod metal;
+#[cfg(any(test, all(feature = "metal", target_os = "macos")))]
+mod metal_cost;
+// AArch64 has a single emission tier, NEON.
+#[cfg(target_arch = "aarch64")]
+mod neon_rows;
+#[cfg(target_arch = "aarch64")]
+const ROW_MODEL: Option<&LatencyModel> = Some(&neon_rows::MODEL);
+#[cfg(not(target_arch = "aarch64"))]
+const ROW_MODEL: Option<&LatencyModel> = None;
+
+pub mod packed;
 mod pass;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod pipeline;
@@ -89,6 +102,8 @@ pub mod metal_bench {
 pub mod web;
 
 mod wgsl;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod wgsl_compute;
 pub use error::CompileError;
 pub use pixelflow_ir::key::fnv1a64;
 

@@ -1,6 +1,6 @@
 //! Same compiled program across several pixel footprints.
 #[path = "common/exact_area.rs"]
-#[allow(dead_code)]
+#[expect(dead_code, reason = "this test uses a subset of the shared reference")]
 mod exact_area;
 use pixelflow_core::{Kernel, Lattice, Manifold, PlaneRegion, Uniform};
 use pixelflow_graphics::fonts::{Affine, Contour, Font, Outline, Segment, loop_blinn};

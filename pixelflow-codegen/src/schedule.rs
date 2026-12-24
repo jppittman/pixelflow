@@ -70,10 +70,25 @@ impl<'a> Pass for Front<'a> {
 /// `native` is the target's: the optional ops (`Lookup`, `Popcount`,
 /// `UAddSat`, `BitMatXor`, `BitMatOr`) it has an instruction for. A `Lookup`
 /// keeps its instruction only where its row is the same in every lane, and a
-/// `BitMatOr` only where its matrix is: no target reads either per lane. Every
+/// nibble product only where its matrix is. Row products may vary by lane. Every
 /// other is written in word arithmetic by `legalize_back`.
 struct Back {
-    native: OpSet,
+    native: Native,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Native {
+    pub ops: OpSet,
+    pub xor: crate::program::XorLayout,
+}
+
+impl From<OpSet> for Native {
+    fn from(ops: OpSet) -> Self {
+        Self {
+            ops,
+            xor: crate::program::XorLayout::Rows,
+        }
+    }
 }
 
 impl Pass for Back {
@@ -91,10 +106,13 @@ impl Pass for Back {
             // What must be one table for the whole batch.
             let table = match op {
                 OpKind::Lookup => &kids[1..2],
+                OpKind::BitMatXor if self.native.xor == crate::program::XorLayout::Nibbles => {
+                    &kids[..2]
+                }
                 OpKind::BitMatOr => &kids[..2],
                 _ => &[],
             };
-            self.native.contains(op) && table.iter().all(|&n| variance[n].is_invariant_in(lane))
+            self.native.ops.contains(op) && table.iter().all(|&n| variance[n].is_invariant_in(lane))
         };
         let (arena, root) =
             pixelflow_ir::passes::legalize_back(&factored.arena, factored.root, &keep);
@@ -114,7 +132,7 @@ impl Pass for Back {
 pub(crate) fn legalization<'a>(
     shape: LatticeShape,
     lanes: u32,
-    native: OpSet,
+    native: impl Into<Native>,
 ) -> impl Pass<Input = Term<'a>, Output = Factored> {
     legalization_for(
         shape,
@@ -127,7 +145,7 @@ pub(crate) fn legalization<'a>(
 fn legalization_for<'a, 'm>(
     shape: LatticeShape,
     lanes: u32,
-    native: OpSet,
+    native: impl Into<Native>,
     batches: Batches<'m>,
 ) -> impl Pass<Input = Term<'a>, Output = Factored> {
     let domain = Domain {
@@ -140,12 +158,14 @@ fn legalization_for<'a, 'm>(
             lanes,
             batches,
         })
-        .then(Back { native })
+        .then(Back {
+            native: native.into(),
+        })
 }
 
 /// `arena_to_schedule`: a legalized arena to the flat schedule the later
 /// stages read.
-pub(crate) struct Lower;
+pub(crate) struct Lower(pub crate::program::XorLayout);
 
 impl Pass for Lower {
     type Input = Factored;
@@ -158,7 +178,7 @@ impl Pass for Lower {
             traversal,
         } = factored;
         let (schedule, value) =
-            arena_to_schedule(&arena, root, origin_slots(&arena), Some(&traversal));
+            arena_to_schedule(&arena, root, origin_slots(&arena), Some(&traversal), self.0);
         Ok(Lowered {
             schedule,
             value,
@@ -172,7 +192,7 @@ impl Pass for Lower {
 pub(crate) fn schedule<'a>(
     shape: LatticeShape,
     lanes: u32,
-    native: OpSet,
+    native: impl Into<Native>,
 ) -> impl Pass<Input = Term<'a>, Output = crate::program::ScopedSchedule<crate::program::Flow>> {
     schedule_for_batches(
         shape,
@@ -185,11 +205,12 @@ pub(crate) fn schedule<'a>(
 pub(crate) fn schedule_for_batches<'a, 'm>(
     shape: LatticeShape,
     lanes: u32,
-    native: OpSet,
+    native: impl Into<Native>,
     batches: Batches<'m>,
 ) -> impl Pass<Input = Term<'a>, Output = crate::program::ScopedSchedule<crate::program::Flow>> {
+    let native = native.into();
     legalization_for(shape, lanes, native, batches)
-        .then(Lower)
+        .then(Lower(native.xor))
         .then(Nest)
         .then(Own)
         .then(Layout)

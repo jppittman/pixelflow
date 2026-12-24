@@ -163,7 +163,10 @@ pub fn coverage_with(
     .0
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "kernel! lowers each parameter to one scalar field of the program"
+)]
 mod stokes {
     use pixelflow_compiler::kernel;
     use pixelflow_core::Kernel;

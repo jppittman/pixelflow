@@ -39,17 +39,12 @@
 //! file needs to change: [`Cell::of`]. Replace its `down_group` computation
 //! with the true per-slot `DownSig` (dominant group of each present
 //! `ClassSummary`, at most the two priciest slots kept per §2.3), add
-//! `up1: Option<Group>` from `up.hop1`, add `dcost: DcostBucket` from the
-//! new `dcost` field via [`DcostBucket::of`] (already written to spec, §2.4,
-//! ready to receive a real value), and add `on_path: bool` straight from
+//! `up1: Option<Group>` from `up.hop1`, add `dcost` bucketed as §2.4
+//! specifies, and add `on_path: bool` straight from
 //! `on_best_path`. Every other function in this file — the coverage
 //! counting (§3.2), the per-rule table, the trig-context comparison — is
 //! written against `Cell` and does not know how it was bucketed, so none of
 //! it needs to change.
-//!
-//! `DcostBucket` is included below now, unused by `Cell::of`, precisely so
-//! that migration is a one-line change in `Cell` rather than a new type to
-//! design under time pressure later.
 //!
 //! # What this tool does NOT do
 //!
@@ -116,6 +111,15 @@ struct Args {
     pos_thin: u64,
 }
 
+impl Args {
+    fn needed(&self) -> Threshold {
+        Threshold {
+            n: self.n_thin,
+            pos: self.pos_thin,
+        }
+    }
+}
+
 // ============================================================================
 // The op-group alphabet G (design doc §2.1) — total over every `OpKind`
 // variant name string that can appear in `neighborhood_op_hist`'s keys.
@@ -163,7 +167,7 @@ impl Group {
     /// name — a name this function doesn't know means `OpKind` grew a
     /// variant this table wasn't updated for, which is exactly the "a
     /// convention written in a comment is an invariant something else will
-    /// eventually break" failure mode CLAUDE.md names; better to panic here
+    /// eventually break" failure mode AGENTS.md names; better to panic here
     /// than silently drop the op into a wrong bucket.
     fn of_op_name(name: &str) -> Group {
         match name {
@@ -249,40 +253,6 @@ impl BudgetBucket {
             BudgetBucket::B100_200
         } else {
             BudgetBucket::B200Plus
-        }
-    }
-}
-
-// ============================================================================
-// `dcost` buckets (design doc §2.4) — written to spec now, NOT wired into
-// `Cell::of` yet (no `dcost` field exists in the current record). See the
-// module doc's "Where the new fields plug in" for the one-line change that
-// activates this when `CandidateContext` lands.
-// ============================================================================
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[allow(dead_code)] // wired in once `dcost` exists on the record — see module doc.
-enum DcostBucket {
-    LeMinus64,
-    Minus63ToMinus9,
-    Minus8ToMinus1,
-    Zero,
-    Plus1ToPlus8,
-    Plus9ToPlus63,
-    GePlus64,
-}
-
-impl DcostBucket {
-    #[allow(dead_code)]
-    fn of(dcost: i32) -> DcostBucket {
-        match dcost {
-            i32::MIN..=-64 => DcostBucket::LeMinus64,
-            -63..=-9 => DcostBucket::Minus63ToMinus9,
-            -8..=-1 => DcostBucket::Minus8ToMinus1,
-            0 => DcostBucket::Zero,
-            1..=8 => DcostBucket::Plus1ToPlus8,
-            9..=63 => DcostBucket::Plus9ToPlus63,
-            _ => DcostBucket::GePlus64,
         }
     }
 }
@@ -443,6 +413,8 @@ struct RuleAgg {
 }
 
 struct Mint {
+    /// How many records it was counted from.
+    records: usize,
     /// Every rule identity -> canonical label seen (a rule absent from this
     /// mint's data still gets a row: `all_rules().len()` production rules
     /// exist, see `main`, but a JSONL-only tool has no direct handle on that
@@ -477,14 +449,21 @@ fn mint_records(records: &[Record]) -> Mint {
         }
     }
     Mint {
+        records: records.len(),
         rule_names,
         cells,
         rule_totals,
     }
 }
 
-/// §3.2's status for one cell, given whether ITS rule has any positives at
-/// all anywhere in the mint.
+/// Observations a cell needs before §3.2 calls it covered.
+#[derive(Clone, Copy)]
+struct Threshold {
+    n: u64,
+    pos: u64,
+}
+
+/// §3.2's status for one cell.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CellStatus {
     Empty,
@@ -492,24 +471,23 @@ enum CellStatus {
     Covered,
 }
 
-fn cell_status(
-    count: CellCount,
-    rule_has_positives: bool,
-    n_thin: u64,
-    pos_thin: u64,
-) -> CellStatus {
+fn cell_status(count: CellCount, needed: Threshold) -> CellStatus {
     if count.n == 0 {
         CellStatus::Empty
-    } else if count.n < n_thin || (rule_has_positives && count.pos < pos_thin) {
+    } else if count.n < needed.n || count.pos < needed.pos {
         CellStatus::Thin
     } else {
         CellStatus::Covered
     }
 }
 
-fn rule_agg(mint: &Mint, rule: RuleId, n_thin: u64, pos_thin: u64) -> RuleAgg {
+fn rule_agg(mint: &Mint, rule: RuleId, needed: Threshold) -> RuleAgg {
     let (n, pos) = mint.rule_totals.get(&rule).copied().unwrap_or((0, 0));
-    let rule_has_positives = pos > 0;
+    // A rule with no positives anywhere cannot be asked for any in a cell.
+    let needed = Threshold {
+        pos: if pos > 0 { needed.pos } else { 0 },
+        ..needed
+    };
     let mut agg = RuleAgg {
         n,
         pos,
@@ -526,7 +504,7 @@ fn rule_agg(mint: &Mint, rule: RuleId, n_thin: u64, pos_thin: u64) -> RuleAgg {
                 budget,
             };
             let count = mint.cells.get(&cell).copied().unwrap_or_default();
-            match cell_status(count, rule_has_positives, n_thin, pos_thin) {
+            match cell_status(count, needed) {
                 CellStatus::Empty => agg.empty += 1,
                 CellStatus::Thin => {
                     agg.thin += 1;
@@ -681,22 +659,14 @@ fn trig_report(mint: &Mint) -> Vec<TrigRow> {
 // Report rendering.
 // ============================================================================
 
-#[allow(clippy::too_many_arguments)]
-fn write_markdown(
-    path: &str,
-    args: &Args,
-    train: &Mint,
-    dev: &Mint,
-    train_n_train: usize,
-    dev_n_dev: usize,
-) {
+fn write_markdown(path: &str, args: &Args, train: &Mint, dev: &Mint) {
     let mut md = String::new();
     md.push_str("# Guide candidate-context proxy coverage — Round 1\n\n");
     md.push_str(&format!(
         "Generated by `guide_coverage_table` over `{}` ({} records) and `{}` ({} records). \
          `n_thin = {}`, `pos_thin = {}` (design doc §3.2, applied verbatim to the proxy cell \
          defined below).\n\n",
-        args.train, train_n_train, args.dev, dev_n_dev, args.n_thin, args.pos_thin
+        args.train, train.records, args.dev, dev.records, args.n_thin, args.pos_thin
     ));
     md.push_str(
         "**Scope note:** this is the PROXY cell — `(rule_idx, dominant(neighborhood_op_hist), \
@@ -726,7 +696,7 @@ fn write_markdown(
             .rule_names
             .iter()
             .map(|(&id, name)| {
-                let agg = rule_agg(mint, id, args.n_thin, args.pos_thin);
+                let agg = rule_agg(mint, id, args.needed());
                 (id, name.clone(), agg)
             })
             .collect();
@@ -911,7 +881,7 @@ fn write_json(path: &str, args: &Args, train: &Mint, dev: &Mint) {
             .collect();
         rows.sort();
         for (i, (name, id)) in rows.iter().enumerate() {
-            let agg = rule_agg(mint, *id, args.n_thin, args.pos_thin);
+            let agg = rule_agg(mint, *id, args.needed());
             json.push_str(&format!(
                 "      {{\"rule_id\": {}, \"rule\": {name:?}, \"reachable\": {}, \
                  \"seen\": {}, \"covered\": {}, \"thin\": {}, \"empty\": {}, \"n\": {}, \
@@ -972,14 +942,7 @@ fn main() {
     );
 
     if let Some(out_md) = &args.out_md {
-        write_markdown(
-            out_md,
-            &args,
-            &train_mint,
-            &dev_mint,
-            train_records.len(),
-            dev_records.len(),
-        );
+        write_markdown(out_md, &args, &train_mint, &dev_mint);
     }
     if let Some(out_json) = &args.out_json {
         write_json(out_json, &args, &train_mint, &dev_mint);

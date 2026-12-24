@@ -41,9 +41,10 @@ use crate::factor_pgo::{EMBED_DIM, Rng};
 use crate::global_refinement::{
     FrontierSnapshot, GlobalRefinementConfig, GlobalRefinementError, IncumbentPosition,
     ProductionBaseline, ProspectiveCandidate, RunCounters, ScreeningBackend, ScreeningPolicy,
-    StopReason,
 };
 use crate::self_hosted_engine::SelfHostedMoveScreener;
+
+pub use crate::global_refinement::ProgramSpec;
 
 /// Number of embedding dimensions sliced into [`MoveFeatures`] for each of
 /// `h_alt`, `delta_h`, and `g_class` (matching Exp 17's compact circuit summary).
@@ -110,14 +111,6 @@ pub struct MoveSignalInput<'a> {
     pub total_nodes: usize,
     pub matched_rewrites: usize,
     pub raw_cost: f32,
-}
-
-/// Target program specification for rollout collection and budgeted optimization.
-#[derive(Clone, Copy)]
-pub struct ProgramSpec<'a> {
-    pub arena: &'a ExprArena,
-    pub root: ExprId,
-    pub shape: LatticeShape,
 }
 
 impl MoveFeatures {
@@ -1347,11 +1340,9 @@ mod tests {
 
         // Optimal central finite-difference step for f32 is ~(eps_mach)^(1/3) ≈ 5e-3.
         let eps = 5e-3f32;
-        let p_len = analytical.len();
         let mut max_rel = 0.0f32;
 
-        #[allow(clippy::needless_range_loop)]
-        for idx in 0..p_len {
+        for (idx, &an) in analytical.iter().enumerate() {
             let orig = *model.as_flat_mut().nth(idx).unwrap();
             *model.as_flat_mut().nth(idx).unwrap() = orig + eps;
             let lp = model.mean_pair_loss(&pairs, &loss_cfg);
@@ -1360,7 +1351,6 @@ mod tests {
             *model.as_flat_mut().nth(idx).unwrap() = orig;
 
             let fd = (lp - lm) / (2.0 * eps);
-            let an = analytical[idx];
             let abs_err = (an - fd).abs();
             let denom = an.abs().max(fd.abs()).max(1e-2);
             let rel_err = abs_err / denom;

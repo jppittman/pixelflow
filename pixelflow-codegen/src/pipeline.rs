@@ -20,7 +20,7 @@ use pixelflow_ir::{ExprArena, ExprId, LatticeShape, Term};
 pub fn legalize(term: Term<'_>, shape: LatticeShape) -> Result<(ExprArena, ExprId), CompileError> {
     let target = isa::target();
     let lanes = (emit::vector_bytes(target.isa()) / core::mem::size_of::<f32>()) as u32;
-    let factored = legalization(shape, lanes, emit::native_ops(target)).run(term)?;
+    let factored = legalization(shape, lanes, emit::native_schedule(target)).run(term)?;
     Ok((factored.arena, factored.root))
 }
 
@@ -160,11 +160,13 @@ impl crate::jit_cache::Cpu {
         &self,
         kernel: &pixelflow_ir::Kernel,
         shape: LatticeShape,
-        buffers: &[pixelflow_ir::arena::BufferDecl],
-        uniforms: &[pixelflow_ir::arena::UniformDecl],
     ) -> Result<CompileResult, CompileError> {
         let mut search = pixelflow_search::runtime::RowSearch::new(kernel.term(), shape);
-        let (machine, tables) = rows_machine(isa::target(), &mut search, buffers, uniforms)?;
+        let (machine, tables) = rows_machine(
+            isa::target(),
+            &mut search,
+            &kernel.link_signature().expanded,
+        )?;
         let mut result = machine.load()?;
         result.code.tables = tables;
         Ok(result)
@@ -172,15 +174,14 @@ impl crate::jit_cache::Cpu {
 }
 
 /// The row entry of `kernel` at `shape` for `target`, as bytes, with the
-/// number of tables its context reads: optimize, relink to `buffers` and
-/// `uniforms` (the caller's ABI), schedule at its tier's lanes, emit. The
+/// number of tables its context reads: optimize, relink to `link`
+/// (the caller's ABI), schedule at its tier's lanes, emit. The
 /// JIT's [`Cpu::compile_rows`](crate::jit_cache::Cpu) is this for the target
 /// the process runs; `crate::aot` is this for every tier's guaranteed one.
 pub(crate) fn rows_machine(
     target: Target,
     search: &mut pixelflow_search::runtime::RowSearch<'_>,
-    buffers: &[pixelflow_ir::arena::BufferDecl],
-    uniforms: &[pixelflow_ir::arena::UniformDecl],
+    link: &pixelflow_ir::key::Canonical,
 ) -> Result<(emit::Machine, usize), CompileError> {
     let lanes = core::num::NonZeroU32::new((emit::vector_bytes(target.isa()) / 4) as u32)
         .expect("SIMD width");
@@ -189,15 +190,14 @@ pub(crate) fn rows_machine(
     let program = search
         .extract(product.then_some(lanes))
         .map_err(CompileError::Optimization)?;
-    crate::backend::with_linked(&program.term, buffers, uniforms, |arena, root| {
-        machine_with_product(
-            target,
-            arena.term(root),
-            shape,
-            program.product,
-            target.search_model(),
-        )
-    })
+    let term = crate::backend::linked(&program.term, link);
+    machine_with_product(
+        target,
+        term.0.term(term.1),
+        shape,
+        program.product,
+        target.search_model(),
+    )
 }
 
 /// Emit an already selected expression with the supplied prices: `model.sweep`
@@ -283,7 +283,8 @@ pub(crate) mod tests {
     /// The stages that make a schedule, at a width a test chooses: everything
     /// a compile runs before scoping.
     pub(crate) fn schedule_for(term: Term<'_>, shape: LatticeShape, lanes: u32) -> Lowered {
-        let schedule = legalization(shape, lanes, OpSet::EMPTY).then(Lower);
+        let schedule =
+            legalization(shape, lanes, OpSet::EMPTY).then(Lower(crate::program::XorLayout::Rows));
         schedule.run(term).expect("legalize")
     }
 
@@ -888,7 +889,7 @@ pub(crate) mod tests {
         let by_lane = Bits::lookup(table, &Kernel::x().floor(), &x).into_kernel();
         let lowered = |kernel: &Kernel, native| {
             legalization(TWO_BATCHES, FOUR_LANES, native)
-                .then(Lower)
+                .then(Lower(crate::program::XorLayout::Rows))
                 .run(kernel.term())
                 .expect("legalize")
         };
@@ -931,7 +932,7 @@ pub(crate) mod tests {
         for product in [BitMatrix::xor_of_ands, BitMatrix::or_of_ands] {
             let kernel = product(&matrix, &x).into_kernel();
             let native = legalization(TWO_BATCHES, FOUR_LANES, OpSet::EMPTY)
-                .then(Lower)
+                .then(Lower(crate::program::XorLayout::Rows))
                 .run(kernel.term())
                 .expect("legalize");
             let words = |per_batch: bool| {
@@ -982,7 +983,7 @@ pub(crate) mod tests {
             let matrix = BitMatrix::from_words([words[0].clone(), words[1].shl(9)]);
             let kernel: pixelflow_ir::Bits = product(&matrix, &by_lane);
             legalization(TWO_BATCHES, FOUR_LANES, native)
-                .then(Lower)
+                .then(Lower(crate::program::XorLayout::Rows))
                 .run(kernel.into_kernel().term())
                 .expect("legalize")
         };
@@ -991,7 +992,7 @@ pub(crate) mod tests {
             let is_ready = |op: &ScheduledOp| {
                 matches!(
                     op,
-                    ScheduledOp::MatrixRows(..) | ScheduledOp::UnionColumns(..)
+                    ScheduledOp::MatrixRows(..) | ScheduledOp::NibbleColumns(..)
                 )
             };
             lowered

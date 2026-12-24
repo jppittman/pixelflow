@@ -148,7 +148,7 @@ it judges nothing.
 
 ## Shipped rules
 
-Drawn from `CLAUDE.md`, `AGENTS.md`, `docs/process/STYLE.md`, `.claude/agents/` and
+Drawn from `AGENTS.md`, `docs/process/STYLE.md`, `.claude/agents/` and
 `docs/plans/`. Only rules needing judgment are here: what a deterministic
 check can catch (`cfg` encapsulation, `let _ =` on `#[must_use]`,
 conventional commits) is already a CI job or a lint, and stays there.
@@ -157,33 +157,33 @@ conventional commits) is already a CI job or a lint, and stays there.
 |---|---|---|---|
 | `boolean-argument` | 1→1 | a file's function signatures | STYLE: boolean arguments |
 | `test-names-it-should` | 1→1 | outline | STYLE: "it should" names |
-| `actor-lane-choice` | 1→2 | file | CLAUDE.md: actor lanes |
+| `actor-lane-choice` | 1→2 | file | AGENTS.md: actor lanes |
 | `behavior-through-the-trait` | 1→2 | outline + module root | behavioral contracts |
 | `comment-says-why` | 1→2 | each of functions | STYLE: comments |
-| `control-plane-64-bit` | 1→2 | each of types | CLAUDE.md: control plane is 64-bit |
-| `fold-before-dispatch` | 1→2 | each of functions | CLAUDE.md / STYLE: fold before dispatch |
+| `control-plane-64-bit` | 1→2 | each of types | AGENTS.md: control plane is 64-bit |
+| `fold-before-dispatch` | 1→2 | each of functions | AGENTS.md / STYLE: fold before dispatch |
 | `guard-clauses` | 1→2 | each of functions | STYLE: guard clauses; open cases only go down |
-| `hardware-instruction-first` | 1→2 | each of functions | CLAUDE.md: take what the hardware gives |
+| `hardware-instruction-first` | 1→2 | each of functions | AGENTS.md: take what the hardware gives |
 | `hidden-parser` | 1→2 | each of functions | parse, don't poke at strings |
 | `interface-lives-in-mod-rs` | 1→2 | outline + module root | behavioral contracts |
 | `magic-numbers` | 1→2 | each of functions | STYLE: magic numbers |
-| `mask-is-not-a-number` | 1→2 | each of functions | CLAUDE.md: floating point at the edges |
-| `no-terminal-logic-in-pixelflow` | 1→2 | outline | CLAUDE.md: no terminal logic |
-| `panicking-unwrap` | 1→2 | each of functions | CLAUDE.md: no silent failures |
-| `per-frame-allocation` | 1→2 | each of functions | CLAUDE.md: zero allocations |
+| `mask-is-not-a-number` | 1→2 | each of functions | AGENTS.md: floating point at the edges |
+| `no-terminal-logic-in-pixelflow` | 1→2 | outline | AGENTS.md: no terminal logic |
+| `panicking-unwrap` | 1→2 | each of functions | AGENTS.md: no silent failures |
+| `per-frame-allocation` | 1→2 | each of functions | AGENTS.md: zero allocations |
 | `registers-come-from-the-allocator` | 1→2 | each of functions | register-allocation escape hatches plan |
-| `silent-failure` | 1→2 | each of functions | CLAUDE.md: fail loud |
-| `simd-is-codegens` | 1→2 | file | CLAUDE.md: SIMD is an implementation detail |
+| `silent-failure` | 1→2 | each of functions | AGENTS.md: fail loud |
+| `simd-is-codegens` | 1→2 | file | AGENTS.md: SIMD is an implementation detail |
 | `tests-target-the-contract` | 1→2 | file | tests assert the as-if contract (values, refusals, determinism, documented laws), never mechanism |
 | `effects-are-returned` | 2→3 | file | behavioral contracts |
 | `function-shapes` | 2→3 | a crate's function signatures | names vs namespaces, argument structs, denotation, extraction |
-| `invariant-in-comment` | 2→3 | file | CLAUDE.md: denote before you build |
+| `invariant-in-comment` | 2→3 | file | AGENTS.md: denote before you build |
 | `mod-rs-is-a-contract` | 2→3 | file | behavioral contracts |
-| `trait-first` | 2→3 | file | CLAUDE.md / STYLE: trait first |
+| `trait-first` | 2→3 | file | AGENTS.md / STYLE: trait first |
 | `phases-in-order` | 2→3 | file | a stage predicting what a later one needs, or deciding what an earlier one owns |
 
 Skills: `style-guide` (STYLE.md distilled), `pixelflow-architecture`
-(CLAUDE.md's constraints) and `behavioral-contracts` (the module shape of
+(AGENTS.md's constraints) and `behavioral-contracts` (the module shape of
 `core-term`'s `ansi/`, `term/` and PTY troupe: a trait contract in the module
 root, a private implementation behind it, effects returned as data, tests
 against the trait).

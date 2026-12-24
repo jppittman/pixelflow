@@ -328,36 +328,52 @@ impl BitSlicedScratch {
     }
 }
 
-/// Build the `n <= 9` truth-table `BitMask`s for exhaustive `2^n <= 512`
-/// subset enumeration: lane `j` has move `i` active iff `(j & (1 << i)) != 0`.
-/// Lane `0` is always the empty subset (incumbent).
+/// Which of a list of moves are made in which lane: bit `w` of `masks[i]` is
+/// set iff lane `w` makes move `i`. Lane `0` makes none, so it is the incumbent.
+#[derive(Clone, Debug)]
+pub struct SubsetLanes {
+    /// Lanes in use, `1..=MAX_LANES`.
+    pub count: usize,
+    pub masks: Vec<BitMask>,
+}
+
+/// Simultaneous edits of one incumbent selection, one subset of `moves` per lane.
+#[derive(Clone, Copy)]
+pub struct CompoundBatch<'a> {
+    /// The incumbent's selected node of each compact class.
+    pub choice: &'a [usize],
+    /// Must target distinct `class_idx` values.
+    pub moves: &'a [CompactMove],
+    pub lanes: &'a SubsetLanes,
+}
+
+/// The `n <= 9` truth table, for exhaustive `2^n <= 512` subset enumeration:
+/// lane `j` has move `i` active iff `(j & (1 << i)) != 0`.
 #[must_use]
-pub fn truth_table_masks(n: usize) -> (usize, Vec<BitMask>) {
+pub fn truth_table_masks(n: usize) -> SubsetLanes {
     debug_assert!(n <= 9);
-    let num_lanes = 1usize << n;
+    let count = 1usize << n;
     let mut masks = vec![BitMask::ZERO; n];
-    for lane in 0..num_lanes {
-        #[allow(clippy::needless_range_loop)]
-        for i in 0..n {
+    for (i, mask) in masks.iter_mut().enumerate() {
+        for lane in 0..count {
             if (lane & (1 << i)) != 0 {
-                masks[i].set_bit(lane);
+                mask.set_bit(lane);
             }
         }
     }
-    (num_lanes, masks)
+    SubsetLanes { count, masks }
 }
 
-/// Build the `n <= 31` quadratic-interpolation `BitMask`s (`1 + n + n*(n-1)/2 <= 497` lanes):
+/// Build the `n <= 31` quadratic-interpolation lanes (`1 + n + n*(n-1)/2 <= 497` of them):
 /// - lane `0`: incumbent
 /// - lane `1 + i`: singleton `e_i`
 /// - lane `pair_lanes[k]`: pair `e_i + e_j` (`i < j`), returned as `(i, j, lane)`.
 #[must_use]
-pub fn quadratic_masks(n: usize) -> (usize, Vec<BitMask>, Vec<(usize, usize, usize)>) {
+pub fn quadratic_masks(n: usize) -> (SubsetLanes, Vec<(usize, usize, usize)>) {
     debug_assert!(n <= 31);
     let mut masks = vec![BitMask::ZERO; n];
-    #[allow(clippy::needless_range_loop)]
-    for i in 0..n {
-        masks[i].set_bit(1 + i);
+    for (i, mask) in masks.iter_mut().enumerate() {
+        mask.set_bit(1 + i);
     }
     let mut pairs = Vec::with_capacity(n * n.saturating_sub(1) / 2);
     let mut lane = 1 + n;
@@ -369,7 +385,7 @@ pub fn quadratic_masks(n: usize) -> (usize, Vec<BitMask>, Vec<(usize, usize, usi
             lane += 1;
         }
     }
-    (lane, masks, pairs)
+    (SubsetLanes { count: lane, masks }, pairs)
 }
 
 impl BitSlicedEGraph {
@@ -1058,23 +1074,24 @@ impl BitSlicedEGraph {
     /// - Experiment 8B (quadratic `1 + 31 + 465 = 497` singletons + pairs via [`quadratic_masks`]),
     /// - Arbitrary compound-move validation batches (up to 511 compound subsets at once).
     ///
-    /// `moves` must target distinct `class_idx` values. For each move `i`,
-    /// `lane_masks[i]` has bit `w` set iff move `i` is active in hypothetical
-    /// extraction `w ∈ 0..num_lanes` (lane `0` must be the empty subset / incumbent).
-    ///
     /// Populates `scratch.active_cids`, `scratch.class_active`, `scratch.class_enter`,
     /// and `scratch.class_leave`, and returns `valid_mask: BitMask`.
     /// Caller must call `scratch.clear_compound(choice, moves)` when done reading.
-    #[allow(clippy::too_many_arguments)]
     pub fn eval_compound_batch_512(
         &self,
-        choice: &[usize],
-        moves: &[CompactMove],
-        lane_masks: &[BitMask],
-        num_lanes: usize,
+        batch: &CompoundBatch<'_>,
         scratch: &mut BitSlicedScratch,
     ) -> BitMask {
-        debug_assert_eq!(moves.len(), lane_masks.len());
+        let CompoundBatch {
+            choice,
+            moves,
+            lanes,
+        } = *batch;
+        let SubsetLanes {
+            count: num_lanes,
+            ref masks,
+        } = *lanes;
+        debug_assert_eq!(moves.len(), masks.len());
         debug_assert!((1..=MAX_LANES).contains(&num_lanes));
         let all_mask = BitMask::all_lanes(num_lanes);
 
@@ -1082,7 +1099,7 @@ impl BitSlicedEGraph {
         for &cur_n in choice {
             scratch.sel[cur_n] = all_mask;
         }
-        for (mv, &lmask) in moves.iter().zip(lane_masks.iter()) {
+        for (mv, &lmask) in moves.iter().zip(masks) {
             let cur_n = choice[mv.class_idx];
             scratch.sel[cur_n] = scratch.sel[cur_n].and_not(lmask);
             scratch.sel[mv.alt_node].or_assign(lmask);

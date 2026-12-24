@@ -37,6 +37,9 @@ ordinary `EngineTroupe` and [scene contract](../../../../pixelflow-graphics/src/
 [Input tests](input.test.mjs), [WASI tests](wasi.test.mjs),
 [browser checks](../../../../scripts/foldlight-tabs.mjs) and [offline audio](../../../examples/foldlight/web/verify.js)
 exercise distinct host boundaries. [Build packaging](build.sh) targets threaded WASI.
+  [The Bazel rule](../../../../bazel/app.bzl) compiles the threaded cdylib and
+  pairs the matching host with its [compressed payload](package.sh). The caller
+  owns publication and locking.
 
 ## Behind
 As of 2026-12-22 surface geometry is fixed at launch. `createWebGpuBridge`

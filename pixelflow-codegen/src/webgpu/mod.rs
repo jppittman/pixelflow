@@ -1,5 +1,5 @@
 //! Browser WebGPU compilation and execution parallel to `metal`.
-use crate::{backend::Backend, wgsl::ComputeKind};
+use crate::{backend::Backend, wgsl_compute::ComputeKind};
 use pixelflow_ir::{ExprArena, ExprId, Kernel, LatticeShape, arena::BufferDecl};
 use std::ffi::CStr;
 
@@ -12,7 +12,7 @@ pub fn cost_vector() -> &'static pixelflow_ir::PlatformCostVector {
 /// Cost model for WebGPU (WGSL).
 #[must_use]
 pub fn cost_model() -> &'static pixelflow_search::egraph::CostModel {
-    crate::wgsl::cost_model()
+    crate::wgsl_compute::cost_model()
 }
 
 type Error = Box<dyn std::error::Error>;
@@ -132,7 +132,13 @@ impl Backend for WebGpuCompiler<'_> {
     type Error = Error;
 
     fn search_model(&self) -> &'static pixelflow_search::egraph::decision::SearchModel {
-        crate::wgsl::search_model()
+        static MODEL: std::sync::LazyLock<pixelflow_search::egraph::decision::SearchModel> =
+            std::sync::LazyLock::new(|| {
+                pixelflow_search::egraph::decision::SearchModel::from_cost_model(
+                    cost_model().clone(),
+                )
+            });
+        &MODEL
     }
 
     fn emit(&self, arena: &ExprArena, root: ExprId, shape: LatticeShape) -> Result<u32, Error> {
@@ -141,11 +147,11 @@ impl Backend for WebGpuCompiler<'_> {
             Target::Compute(compute_kind) => {
                 let kind = match compute_kind {
                     ComputeKind::RealIndices => KIND_COMPUTE_REAL,
-                    ComputeKind::WordPixels => KIND_COMPUTE_WORD,
+                    ComputeKind::WordPixels | ComputeKind::WordIndices => KIND_COMPUTE_WORD,
                 };
                 (
                     kind,
-                    crate::wgsl::compute(
+                    crate::wgsl_compute::compute(
                         arena,
                         root,
                         shape.extent(),
@@ -204,6 +210,16 @@ impl<T> Drop for Program<T> {
 }
 
 impl Program {
+    /// Compile a real contraction with the device opcode prices.
+    pub fn contraction(
+        product: &pixelflow_ir::Contraction<pixelflow_ir::contraction::Real>,
+    ) -> Result<Self, Error> {
+        Self::compile(
+            &pixelflow_search::contraction::device(product, cost_model()),
+            product.shape(),
+        )
+    }
+
     /// Compile a real-valued compute kernel over index coordinates.
     pub fn compile(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
         Self::build(kernel, shape, Target::Compute(ComputeKind::RealIndices))
@@ -217,6 +233,32 @@ impl Program {
 }
 
 impl Program<u32> {
+    /// Compile an exact contraction on integer lattice coordinates.
+    pub fn word_contraction<A: pixelflow_ir::contraction::Algebra>(
+        product: &pixelflow_ir::Contraction<A>,
+    ) -> Result<Self, Error>
+    where
+        A::Output: pixelflow_ir::contraction::WordElement,
+    {
+        Self::words(
+            &pixelflow_search::contraction::device(product, cost_model()),
+            product.shape(),
+        )
+    }
+
+    /// Compile a packed GF(2) product with one indexed invocation per output word.
+    pub fn packed(
+        product: pixelflow_ir::contraction::PackedRows,
+        inputs: [&[u32]; 2],
+    ) -> Result<Self, Error> {
+        let kernel = crate::packed::bound_kernel(product, inputs)?;
+        Self::words(&kernel, product.shape())
+    }
+
+    fn words(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
+        Self::build(kernel, shape, Target::Compute(ComputeKind::WordIndices))
+    }
+
     /// Compile a packed-word compute kernel sampled at pixel centers.
     pub fn pixels(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
         Self::build(kernel, shape, Target::Compute(ComputeKind::WordPixels))
@@ -376,7 +418,7 @@ fn execute<T>(steps: &[Dispatch<'_>], out: &mut [T]) -> Result<(), Error> {
     // length denotes an earlier output. Captures stay bound at compilation.
     let mut commands = Vec::new();
     for step in steps {
-        let [cols, rows] = crate::wgsl::grid(step.extent)?;
+        let [cols, rows] = crate::wgsl_compute::grid(step.extent)?;
         commands.extend([
             step.handle,
             cols,
@@ -459,7 +501,7 @@ impl<T> Program<T> {
             table_words: &table_words,
             planes: &planes,
         };
-        let handle = compiler.compile(kernel, shape, &plan.buffers, &plan.uniforms)?;
+        let handle = compiler.compile(kernel, shape)?;
         Ok(Self {
             output: std::marker::PhantomData,
             handle,

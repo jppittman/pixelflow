@@ -158,7 +158,7 @@ impl Staged {
         Ok(emitted! {
             #(#attrs)*
             #[derive(Clone, Copy)]
-            #[allow(non_camel_case_types)]
+            #[allow(non_camel_case_types, reason = "a function item is named as a function")]
             #vis struct #name;
             impl #name {
                 /// Apply the word kernel to scalar fields in the caller's scope.

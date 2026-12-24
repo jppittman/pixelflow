@@ -19,7 +19,7 @@
   - ZST expression-template types checked by rustc (inverted 2026-07-23).
   - "kernel! is the kernel" (2026-09-06, lasted three days).
   - The fluent builder as the surface graphics builds on (2026-07-20/23,
-    #1235, CLAUDE.md "Composing Kernels"), reversed on 2026-09-25: "The
+    #1235, AGENTS.md "Composing Kernels"), reversed on 2026-09-25: "The
     syntax lost to the builder because every feature was given to the
     builder first."
 - **Follows:**
@@ -38,7 +38,7 @@
   - `select`, `at`, `over`, `sum_over`, `dwrt` and `by_ref` are still public.
   - `kernel.rs` calls itself the "JIT-first surface" and says "Composition
     is arena splicing".
-  - CLAUDE.md still teaches `Kernel::at`/`select` as the composition API.
+  - AGENTS.md still teaches `Kernel::at`/`select` as the composition API.
   - Every `Kernel` holds its graph twice (`rooted` and `legacy`). Removing
     that is exprarena-on-dag Stage D.
   - A `kernel!` entry's `Kernel` comes back already saturated (see kernel!),
@@ -233,7 +233,7 @@
   frame-uniform, which is why they are refused.
 - **Lives:** `Variance` (`pixelflow-ir/src/variance.rs`);
   `ScheduledOp::{Broadcast, Lanes}` (`pixelflow-codegen/src/program/mod.rs`).
-  `2026-09-16-collapse-is-a-fold.md` §2.2 and step 6; CLAUDE.md "`If`
+  `2026-09-16-collapse-is-a-fold.md` §2.2 and step 6; AGENTS.md "`If`
   guards its arms".
 
 ### Kernel-typed parameter
@@ -333,7 +333,7 @@
   - Past `Variance::VARIABLES`: fold placeholders during construction.
   - Rewrite-template metavariables.
 
-  This is CLAUDE.md's canonical example of meaning living in a comment.
+  This is AGENTS.md's canonical example of meaning living in a comment.
 - **Is not:** one type. Not a manifold-param slot (`Var(8+k)`, `Var(128+k)`,
   `Var(192+s)`, deleted in S4b-2). Not a macro parameter (`Var(16+i)`,
   `PARAM_VAR_BASE`, deleted 2026-09-08: "It did not go out. It was
@@ -351,7 +351,7 @@
   still lists "a parameter placeholder"; `ENode::Var(u8)`
   (`pixelflow-search/src/egraph/node.rs`), whose doc still says
   "0=X, 1=Y, 2=Z, 3=W". Decided in lattice-is-the-index §9.1 and
-  `2026-09-08-macro-tier-is-arena-native.md`. CLAUDE.md names two meanings
+  `2026-09-08-macro-tier-is-arena-native.md`. AGENTS.md names two meanings
   (an axis or a binder); the code's own doc lists three.
 
 ### Param
@@ -468,9 +468,7 @@
   `Scope::Fold` (`pixelflow-codegen/src/program/mod.rs`);
   `pixelflow-search/src/egraph/fold_rules.rs`. Decided in a-fold-is-a-node
   §2, §5, §6; a-surviving-reduce-is-a-loop; collapse-is-a-fold; one-pipeline
-  decisions. Today CLAUDE.md's "The language is a DAG: no iteration binder.
-  A fixed-count iteration is unrolled at construction" is stale
-  (one-pipeline Appendix B).
+  decisions.
 
 ### Monoid (SEQ)
 
@@ -585,7 +583,7 @@
   is the IR's to answer, not the backend's.
 - **Lives:** `OpKind::mask`, `OpKind::is_bitwise_domain`
   (`pixelflow-ir/src/kind.rs`); sema's `bool` (`pixelflow-compiler/src/sema/analyze.rs`);
-  CLAUDE.md "Floating point at the edges"; the-language-is-kernel §1.3, D8,
+  AGENTS.md "Floating point at the edges"; the-language-is-kernel §1.3, D8,
   O2. Today `OpKind::mask` returns an `f32`, and `Bits`
   (`pixelflow-ir/src/kernel.rs`) types only the int conversion boundary: its
   own doc says "Comparison masks are also bit patterns and still travel as
@@ -643,7 +641,7 @@
   - `IfHoistUnary` pulls shared work out of arms, against guarding, and no
     cost term opposes it (D7).
 - **Lives:** `OpKind::If` (`pixelflow-ir/src/kind.rs`);
-  `pixelflow-codegen/src/program/{ownership,layout}.rs`; CLAUDE.md
+  `pixelflow-codegen/src/program/{ownership,layout}.rs`; AGENTS.md
   "`If` guards its arms"; `2026-09-08-one-conditional-three-lowerings.md`
   §1, §9 (JP: "Select contains an if"); the-language-is-kernel §1.6.
   Lowering 1's analysis (D1) was deleted with the split (kernels-evaluate-kernels
@@ -885,7 +883,7 @@
   property. The expansion runs after `lower_dwrt`. The e-graph runs before
   this lowering, so it cannot fuse the expansion's multiplies (an open gap).
 - **Lives:** `pixelflow_ir::passes::expand_transcendentals`, `TRIG_DOMAIN`
-  (`pixelflow-ir/src/passes.rs`); CLAUDE.md "Precision is on the table;
+  (`pixelflow-ir/src/passes.rs`); AGENTS.md "Precision is on the table;
   range is not". Today the `passes.rs` module doc says both that the
   expansions "deliberately avoid `MulAdd` and `If`" and, two lines later,
   "They may use `If`".

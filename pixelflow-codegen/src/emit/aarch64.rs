@@ -12,9 +12,9 @@ use super::build::{Builder, Def, Spiller};
 use super::regalloc::resource::{FrameSlot, Reg};
 use super::register_file::{EntryRegisters, Members, RegisterFile};
 use super::{
-    Bound, Class, ClassId, Edges, File, FrameSize, GeneralFile, IfArm, Integer, IsaBackend, Label,
-    LaneOp, Operand, Patch, Pointer, Rebind, Reread, STACK_PAGE, Selected, Stage, Target, Test,
-    Value, ValueName, Vector, frame_bytes, slot_disp,
+    Bound, Cell, Class, ClassId, Edges, Entry, File, FrameSize, GeneralFile, IfArm, Integer,
+    IsaBackend, Label, LaneOp, Operand, Patch, Pointer, Rebind, Reread, STACK_PAGE, Selected,
+    Stage, Target, Test, Value, ValueName, Vector, frame_bytes, slot_disp,
 };
 use crate::error::CompileError;
 use crate::program::{BinaryOp, CompareOp, ShiftOp, UnaryOp};
@@ -1138,39 +1138,52 @@ const fn column_selector(col: u8) -> PoolEntry {
     ]
 }
 
+fn nibble_alu(join: crate::program::NibbleJoin) -> Alu {
+    match join {
+        crate::program::NibbleJoin::Or => Alu::Orr,
+        crate::program::NibbleJoin::Xor => Alu::Eor,
+    }
+}
+
 /// Four columns of a bit matrix as a 16-byte table for [`Alu::Tbl`]: entry `n`
-/// is the or of the bytes `c` of `word` with bit `c` of `n` set, the columns'
-/// or of ANDs with the nibble `n`. `word` is the same in every lane.
-fn union_table(b: &mut Builder<Neon>, word: Value<Vector>) -> Result<Value<Vector>, CompileError> {
+/// is the OR or XOR of the columns selected by `n`. `word` is the same in every lane.
+fn nibble_table(
+    join: crate::program::NibbleJoin,
+    b: &mut Builder<Neon>,
+    word: Value<Vector>,
+) -> Result<Value<Vector>, CompileError> {
     let entries = pooled(b, column_selector(0))?;
     let mut table = alu(b, Alu::Tbl, word, entries);
     for col in 1..4u8 {
         let entries = pooled(b, column_selector(col))?;
         let bytes = alu(b, Alu::Tbl, word, entries);
-        table = alu(b, Alu::Orr, table, bytes);
+        table = alu(b, nibble_alu(join), table, bytes);
     }
     Ok(table)
 }
 
-/// Each byte of `x` by the matrix whose low and high columns are the
-/// [`union_table`]s `low` and `high`: the entry of each half of the byte,
-/// joined by or.
-fn union_product(
-    b: &mut Builder<Neon>,
-    [low, high]: [Value<Vector>; 2],
-    x: Value<Vector>,
-) -> Result<Value<Vector>, CompileError> {
-    let nibbles = splat(b, NIBBLES)?;
-    let shifted = define(b, |dst| Inst::Ushr {
-        dst,
-        src: x,
-        amount: NIBBLE_BITS,
-    });
-    let [low, high] = [(low, x), (high, shifted)].map(|(table, bits)| {
-        let nibble = alu(b, Alu::And, bits, nibbles);
-        alu(b, Alu::Tbl, table, nibble)
-    });
-    Ok(alu(b, Alu::Orr, low, high))
+impl crate::program::NibbleJoin {
+    /// Each byte of `x` by the matrix whose low and high columns are the
+    /// [`nibble_table`]s `low` and `high`: the entry of each half of the byte,
+    /// joined as in table construction.
+    fn nibble_product(
+        self,
+        b: &mut Builder<Neon>,
+        [low, high]: [Value<Vector>; 2],
+        x: Value<Vector>,
+    ) -> Result<Value<Vector>, CompileError> {
+        let nibbles = splat(b, NIBBLES)?;
+        let shifted = define(b, |dst| Inst::Ushr {
+            dst,
+            src: x,
+            amount: NIBBLE_BITS,
+        });
+        let [low, high] = [(low, x), (high, shifted)].map(|(table, bits)| {
+            let nibble = alu(b, Alu::And, bits, nibbles);
+            alu(b, Alu::Tbl, table, nibble)
+        });
+        Ok(alu(b, nibble_alu(self), low, high))
+    }
 }
 
 /// Element `index` of an array of `access`-byte elements at `base`, as an
@@ -1237,9 +1250,8 @@ fn reaches(offset: u64) -> bool {
 ///
 /// Anchored to the measured M2 Max NEON latency prior, with native instruction
 /// prices for `Lookup` (`TBL`), `Popcount` (`CNT` + pairwise adds), `UAddSat`
-/// (`UQADD`), nibble-table `BitMatOr` (`TBL`), and single-instruction `IMul`
-/// (`MUL .4S`), while `BitMatXor` carries its software-emulated word-arithmetic
-/// cost.
+/// (`UQADD`), nibble-table `BitMatOr` and `BitMatXor` (`TBL`), and single-instruction `IMul`
+/// (`MUL .4S`), with word expansion for lane-varying matrices.
 pub(super) const COST_VECTOR: pixelflow_ir::PlatformCostVector =
     pixelflow_ir::PlatformCostVector::NEUTRAL
         .with_op(pixelflow_ir::OpKind::IMul, 3)
@@ -1247,7 +1259,7 @@ pub(super) const COST_VECTOR: pixelflow_ir::PlatformCostVector =
         .with_op(pixelflow_ir::OpKind::RawLookup, 4)
         .with_op(pixelflow_ir::OpKind::Popcount, 4)
         .with_op(pixelflow_ir::OpKind::UAddSat, 1)
-        .with_op(pixelflow_ir::OpKind::BitMatXor, 40)
+        .with_op(pixelflow_ir::OpKind::BitMatXor, 10)
         .with_op(pixelflow_ir::OpKind::BitMatOr, 10)
         .with_branch_cycles(16)
         .with_guard_edge_min_work(0);
@@ -1260,11 +1272,12 @@ impl IsaBackend for Neon {
     type Lane = Value<Vector>;
     /// `TBL` against a row one `ldr q` hoisted: a lookup. `CNT` and two
     /// pairwise sums: a bit count. `UQADD`: a saturating add. Two `TBL`s over
-    /// nibble tables of the columns' ors: `BitMatOr`.
+    /// nibble tables of column ORs or XORs.
     const NATIVE: OpSet = OpSet::EMPTY
         .with(OpKind::Lookup)
         .with(OpKind::Popcount)
         .with(OpKind::UAddSat)
+        .with(OpKind::BitMatXor)
         .with(OpKind::BitMatOr);
 
     // AAPCS64 callee-saves the low 64 bits of v8-v15, and a kernel has no
@@ -1417,8 +1430,10 @@ impl IsaBackend for Neon {
             | LaneOp::LanewiseMatrixProduct { .. } => {
                 crate::selection::not_native("a bit matrix product")
             }
-            LaneOp::UnionColumns(word) => union_table(b, word)?,
-            LaneOp::UnionProduct { low, high, x } => union_product(b, [low, high], x)?,
+            LaneOp::NibbleColumns(join, word) => nibble_table(join, b, word)?,
+            LaneOp::NibbleProduct { join, low, high, x } => {
+                join.nibble_product(b, [low, high], x)?
+            }
             LaneOp::Shuffle { table, x } => alu(b, Alu::Tbl, table, x),
             LaneOp::Popcount(x) => {
                 let bytes = lanewise(b, Lanewise::Cnt, x);
@@ -1474,22 +1489,16 @@ impl IsaBackend for Neon {
         });
     }
 
-    fn address(
-        b: &mut Builder<Self>,
-        out: Value<Pointer>,
-        pitch: Value<Integer>,
-        row: Value<Integer>,
-        col: Value<Integer>,
-    ) -> Value<Pointer> {
+    fn address(b: &mut Builder<Self>, entry: Entry, cell: Cell) -> Value<Pointer> {
         let index = define(b, |dst| Inst::Madd {
             dst,
-            a: row,
-            b: pitch,
-            addend: col,
+            a: cell.row,
+            b: entry.pitch,
+            addend: cell.col,
         });
         define(b, |dst| Inst::AddLsl2 {
             dst,
-            base: out,
+            base: entry.out,
             index,
         })
     }

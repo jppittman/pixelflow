@@ -18,32 +18,59 @@
 //! The troupe system provides lifecycle management for groups of actors.
 //! Troupes can nest - a child troupe's `play()` can run inside a parent's spawned thread.
 //!
-//! ## Basic Usage
+//! ## Usage
 //!
-//! ```ignore
+//! `run()` creates and plays a troupe in one step. Splitting the two lets a
+//! parent take exposed handles first, which is what nesting needs: spawn the
+//! child's `play()` as one of the parent's threads.
+//!
+//! ```
+//! use actor_scheduler::{
+//!     Actor, ActorStatus, ActorTypes, HandlerError, HandlerResult, Message, SystemStatus,
+//!     TroupeActor, troupe,
+//! };
+//!
 //! troupe! {
-//!     engine: EngineActor [expose],    // handle exposed to parent
-//!     vsync: VsyncActor,               // internal only
-//!     display: DisplayActor [main],    // runs on calling thread
+//!     worker: Worker [expose],    // on its own thread; handle exposed to the parent
+//!     display: Display [main],    // runs on the calling thread
 //! }
 //!
-//! // Simple: create and run in one step
-//! run().expect("troupe failed");
-//! ```
+//! struct Worker(Directory);
+//! struct Display(Directory);
+//! # impl ActorTypes for Worker { type Data = u32; type Control = (); type Management = (); }
+//! # impl ActorTypes for Display { type Data = u32; type Control = (); type Management = (); }
+//! # impl TroupeActor<Directory> for Worker { fn new(dir: Directory) -> Self { Self(dir) } }
+//! # impl TroupeActor<Directory> for Display { fn new(dir: Directory) -> Self { Self(dir) } }
 //!
-//! ## Two-Phase Initialization (for nesting)
+//! impl Actor<u32, (), ()> for Worker {
+//!     fn handle_data(&mut self, n: u32) -> HandlerResult {
+//!         self.0.display.send(Message::Data(n * 2)).map_err(|e| HandlerError::new(e.to_string()))
+//!     }
+//! #     fn handle_control(&mut self, (): ()) -> HandlerResult { Ok(()) }
+//! #     fn handle_management(&mut self, (): ()) -> HandlerResult { Ok(()) }
+//! #     fn handle_os(&mut self, _: SystemStatus) -> Result<ActorStatus, HandlerError> { Ok(ActorStatus::Idle) }
+//! }
 //!
-//! ```ignore
-//! // Phase 1: Create child troupe (no threads yet)
-//! let child = Troupe::new();
+//! impl Actor<u32, (), ()> for Display {
+//!     fn handle_data(&mut self, n: u32) -> HandlerResult {
+//!         assert_eq!(n, 42);
+//!         self.0.shutdown();
+//!         Ok(())
+//!     }
+//! #     fn handle_control(&mut self, (): ()) -> HandlerResult { Ok(()) }
+//! #     fn handle_management(&mut self, (): ()) -> HandlerResult { Ok(()) }
+//! #     fn handle_os(&mut self, _: SystemStatus) -> Result<ActorStatus, HandlerError> { Ok(ActorStatus::Idle) }
+//! }
 //!
-//! // Phase 2: Parent grabs exposed handles
-//! let child_engine = child.exposed().engine;
-//!
-//! // Phase 3: Spawn child troupe as an actor in parent
-//! s.spawn(|| child.play());
-//!
-//! // Parent can now send to child_engine
+//! # fn main() {
+//! // Phase 1: create the troupe (no threads yet).
+//! let mut troupe = Troupe::new();
+//! // Phase 2: the parent takes the exposed handles.
+//! let worker = troupe.exposed().worker;
+//! worker.send(Message::Data(21)).unwrap();
+//! // Phase 3: spawn the actors and run the main one here until shutdown.
+//! troupe.play().expect("troupe failed");
+//! # }
 //! ```
 //!
 //! ## Nesting Architecture
@@ -195,6 +222,40 @@ pub enum ShutdownMode {
     Immediate,
 }
 
+/// A message on one of an actor's three lanes, or the signal to stop.
+///
+/// # Example
+///
+/// Whatever order they were sent in, pending messages are handled by priority:
+///
+/// ```
+/// use actor_scheduler::{
+///     Actor, ActorScheduler, ActorStatus, HandlerError, HandlerResult, Message, SystemStatus,
+/// };
+///
+/// struct Log(Vec<&'static str>);
+/// impl Actor<&'static str, &'static str, &'static str> for Log {
+///     fn handle_data(&mut self, m: &'static str) -> HandlerResult { self.0.push(m); Ok(()) }
+///     fn handle_control(&mut self, m: &'static str) -> HandlerResult { self.0.push(m); Ok(()) }
+///     fn handle_management(&mut self, m: &'static str) -> HandlerResult { self.0.push(m); Ok(()) }
+///     fn handle_os(&mut self, _: SystemStatus) -> Result<ActorStatus, HandlerError> {
+///         Ok(ActorStatus::Idle)
+///     }
+/// }
+///
+/// let (tx, mut rx) = ActorScheduler::new(10, 100);
+/// tx.send(Message::Data("pixels")).unwrap();
+/// tx.send(Message::Management("allocate")).unwrap();
+/// tx.send(Message::Control("close")).unwrap();
+///
+/// let mut log = Log(Vec::new());
+/// assert!(!rx.poll_once(&mut log));
+/// assert_eq!(log.0, ["close", "allocate", "pixels"]);
+///
+/// // The actor never sees a shutdown; the scheduler stops.
+/// tx.send(Message::Shutdown).unwrap();
+/// assert!(rx.poll_once(&mut log));
+/// ```
 #[derive(Debug)]
 pub enum Message<D, C, M> {
     /// A data message (lowest priority, high throughput).
@@ -209,13 +270,6 @@ pub enum Message<D, C, M> {
     /// - Will receive via `handle_data()`
     /// - Processing is deferred behind Control and Management
     /// - May be burst-limited (batches processed per iteration)
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// tx.send(Message::Data(PixelData { x: 100, y: 50, color: red }))?;
-    /// // May block if the 10-message buffer is full
-    /// ```
     Data(D),
 
     /// A control message (highest priority, time-critical).
@@ -231,14 +285,6 @@ pub enum Message<D, C, M> {
     /// - Will receive via `handle_control()`
     /// - Best-effort priority processing before Data/Management messages
     /// - Draining is burst-limited to prevent starvation of other lanes
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// // User clicked the close button - this should be processed with priority
-    /// tx.send(Message::Control(CloseRequested))?;
-    /// // Retries with backoff if buffer full
-    /// ```
     ///
     /// # Backpressure
     ///
@@ -260,14 +306,6 @@ pub enum Message<D, C, M> {
     /// - Will receive via `handle_management()`
     /// - Best-effort delivery (bounded buffer with backoff)
     /// - Typically processed after Control but before Data messages
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// // Allocate a new resource - this doesn't need to be super-urgent
-    /// // but it's more important than continuous data stream
-    /// tx.send(Message::Management(AllocateBuffer { size: 1024 }))?;
-    /// ```
     Management(M),
 
     /// Shutdown signal.
@@ -285,14 +323,6 @@ pub enum Message<D, C, M> {
     /// - This is never delivered to the actor's `handle_*` methods
     /// - It's a special signal interpreted by the scheduler itself
     /// - Useful for graceful shutdown of the actor system
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// // Shut down the actor
-    /// tx.send(Message::Shutdown)?;
-    /// // rx.run() will exit and return
-    /// ```
     Shutdown,
 }
 
@@ -385,11 +415,15 @@ pub trait Actor<D, C, M> {
 ///
 /// # Example
 ///
-/// ```ignore
-/// impl ActorTypes for MyActor {
-///     type Data = MyData;
-///     type Control = MyControl;
-///     type Management = MyManagement;
+/// ```
+/// use actor_scheduler::ActorTypes;
+///
+/// struct Terminal;
+///
+/// impl ActorTypes for Terminal {
+///     type Data = Vec<u8>;
+///     type Control = char;
+///     type Management = ();
 /// }
 /// ```
 pub trait ActorTypes {
@@ -404,32 +438,8 @@ pub trait ActorTypes {
 /// The TroupeActor trait for actors managed by the troupe! macro.
 ///
 /// Unlike the basic `Actor` trait, `TroupeActor` is parameterized over a Directory
-/// type, enabling type-safe access to other actors in the group.
-///
-/// # Example
-///
-/// ```ignore
-/// pub struct EngineActor<'a> {
-///     dir: &'a Directory,
-/// }
-///
-/// impl ActorTypes for EngineActor<'_> {
-///     type Data = EngineData;
-///     type Control = EngineControl;
-///     type Management = EngineManagement;
-/// }
-///
-/// impl<'a> TroupeActor<'a, Directory> for EngineActor<'a> {
-///     fn new(dir: &'a Directory) -> Self { Self { dir } }
-/// }
-///
-/// impl Actor<EngineData, EngineControl, EngineManagement> for EngineActor<'_> {
-///     fn handle_data(&mut self, msg: EngineData) { }
-///     fn handle_control(&mut self, msg: EngineControl) { }
-///     fn handle_management(&mut self, msg: EngineManagement) { }
-///     fn handle_os(&mut self, status: SystemStatus) -> ActorStatus { ActorStatus::Idle }
-/// }
-/// ```
+/// type, enabling type-safe access to other actors in the group. The
+/// [crate docs](crate#usage) show one in a running troupe.
 pub trait TroupeActor<Dir>:
     Sized
     + ActorTypes
@@ -483,11 +493,17 @@ impl<'scope, 'env> WorkerSpawner for &'scope std::thread::Scope<'scope, 'env> {
 ///
 /// # Example
 ///
-/// ```ignore
-/// let mut builder = ActorBuilder::<Data, Control, Mgmt>::new(1024, None);
-/// let handle_a = builder.add_producer();  // Actor A's dedicated channels
-/// let handle_b = builder.add_producer();  // Actor B's dedicated channels
-/// let mut scheduler = builder.build();    // Seals — no more producers
+/// ```
+/// use actor_scheduler::{ActorBuilder, Message};
+///
+/// let mut builder = ActorBuilder::<u32, (), ()>::new(1024, None);
+/// let a = builder.add_producer(); // actor A's dedicated channels
+/// let b = builder.add_producer(); // actor B's dedicated channels
+/// let scheduler = builder.build(); // seals: no more producers
+///
+/// a.send(Message::Data(1)).unwrap();
+/// b.send(Message::Data(2)).unwrap();
+/// # drop(scheduler);
 /// ```
 pub struct ActorBuilder<D, C, M> {
     doorbell_ring: Ring,
@@ -2243,11 +2259,7 @@ mod handle_wake_targeted_tests {
 
 #[cfg(test)]
 mod troupe_tests {
-    #![allow(dead_code)] // Test module - structs demonstrate pattern but may not all be constructed
-
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     // === Message types ===
 
     pub struct EngineData;
@@ -2267,95 +2279,6 @@ mod troupe_tests {
         Shutdown,
     }
     pub struct DisplayManagement;
-
-    // === Actors ===
-
-    pub struct EngineActor<'a> {
-        dir: &'a Directory,
-        tick_count: &'a AtomicUsize,
-    }
-
-    impl Actor<EngineData, EngineControl, EngineManagement> for EngineActor<'_> {
-        fn handle_data(&mut self, _msg: EngineData) -> HandlerResult {
-            Ok(())
-        }
-        fn handle_control(&mut self, msg: EngineControl) -> HandlerResult {
-            match msg {
-                EngineControl::Tick => {
-                    self.tick_count.fetch_add(1, Ordering::SeqCst);
-                    self.dir
-                        .display
-                        .send(Message::Control(DisplayControl::Render))
-                        .expect("Failed to send render command to display actor");
-                }
-                EngineControl::Shutdown => {}
-            }
-            Ok(())
-        }
-        fn handle_management(&mut self, _msg: EngineManagement) -> HandlerResult {
-            Ok(())
-        }
-        fn handle_os(&mut self, _hint: SystemStatus) -> Result<ActorStatus, HandlerError> {
-            Ok(ActorStatus::Idle)
-        }
-    }
-
-    impl ActorTypes for EngineActor<'_> {
-        type Data = EngineData;
-        type Control = EngineControl;
-        type Management = EngineManagement;
-    }
-
-    impl<'a> TroupeActor<&'a Directory> for EngineActor<'a> {
-        fn new(_dir: &'a Directory) -> Self {
-            panic!("use new_with_counter instead")
-        }
-    }
-
-    pub struct DisplayActor<'a> {
-        dir: &'a Directory,
-        render_count: &'a AtomicUsize,
-        shutdown_after: usize,
-    }
-
-    impl Actor<DisplayData, DisplayControl, DisplayManagement> for DisplayActor<'_> {
-        fn handle_data(&mut self, _msg: DisplayData) -> HandlerResult {
-            Ok(())
-        }
-        fn handle_control(&mut self, msg: DisplayControl) -> HandlerResult {
-            match msg {
-                DisplayControl::Render => {
-                    let count = self.render_count.fetch_add(1, Ordering::SeqCst) + 1;
-                    if count >= self.shutdown_after {
-                        self.dir
-                            .engine
-                            .send(Message::Control(EngineControl::Shutdown))
-                            .expect("Failed to send shutdown to engine");
-                    }
-                }
-                DisplayControl::Shutdown => {}
-            }
-            Ok(())
-        }
-        fn handle_management(&mut self, _msg: DisplayManagement) -> HandlerResult {
-            Ok(())
-        }
-        fn handle_os(&mut self, _hint: SystemStatus) -> Result<ActorStatus, HandlerError> {
-            Ok(ActorStatus::Idle)
-        }
-    }
-
-    impl ActorTypes for DisplayActor<'_> {
-        type Data = DisplayData;
-        type Control = DisplayControl;
-        type Management = DisplayManagement;
-    }
-
-    impl<'a> TroupeActor<&'a Directory> for DisplayActor<'a> {
-        fn new(_dir: &'a Directory) -> Self {
-            panic!("use new_with_counter instead")
-        }
-    }
 
     // === Per-actor Directory (what troupe! generates with SPSC) ===
     // Each actor gets its OWN Directory with dedicated SPSC handles.
@@ -2797,13 +2720,11 @@ mod troupe_tests {
 /// Test module for troupe nesting pattern (SPSC-based)
 #[cfg(test)]
 mod troupe_nesting_tests {
-    #![allow(dead_code)]
-
     use super::*;
 
     // === Simple actors for nesting test ===
 
-    pub struct WorkerData(pub String);
+    pub struct WorkerData;
     #[derive(Default)]
     pub enum WorkerControl {
         Process,
@@ -2811,43 +2732,6 @@ mod troupe_nesting_tests {
         Shutdown,
     }
     pub struct WorkerManagement;
-
-    /// Worker actor that just receives work items
-    pub struct WorkerActor<'a> {
-        _dir: &'a WorkerDirectory,
-    }
-
-    impl Actor<WorkerData, WorkerControl, WorkerManagement> for WorkerActor<'_> {
-        fn handle_data(&mut self, _msg: WorkerData) -> HandlerResult {
-            Ok(())
-        }
-        fn handle_control(&mut self, _msg: WorkerControl) -> HandlerResult {
-            Ok(())
-        }
-        fn handle_management(&mut self, _msg: WorkerManagement) -> HandlerResult {
-            Ok(())
-        }
-        fn handle_os(&mut self, _hint: SystemStatus) -> Result<ActorStatus, HandlerError> {
-            Ok(ActorStatus::Idle)
-        }
-    }
-
-    impl ActorTypes for WorkerActor<'_> {
-        type Data = WorkerData;
-        type Control = WorkerControl;
-        type Management = WorkerManagement;
-    }
-
-    impl<'a> TroupeActor<&'a WorkerDirectory> for WorkerActor<'a> {
-        fn new(_dir: &'a WorkerDirectory) -> Self {
-            panic!("test only")
-        }
-    }
-
-    // Manual directory for worker troupe (per-actor owned)
-    pub struct WorkerDirectory {
-        pub worker: ActorHandle<WorkerData, WorkerControl, WorkerManagement>,
-    }
 
     // Manual ExposedHandles for worker troupe
     pub struct WorkerExposedHandles {
@@ -2858,23 +2742,12 @@ mod troupe_nesting_tests {
     pub struct WorkerTroupe {
         // Builder stays alive until play() so exposed() can add producers
         worker_builder: ActorBuilder<WorkerData, WorkerControl, WorkerManagement>,
-        // Pre-created directory for the worker actor itself
-        pub worker_dir: WorkerDirectory,
     }
 
     impl WorkerTroupe {
         pub fn new() -> Self {
-            let mut builder =
-                ActorBuilder::<WorkerData, WorkerControl, WorkerManagement>::new(1024, None);
-
-            // Worker's own handle to itself (self-loop)
-            let worker_dir = WorkerDirectory {
-                worker: builder.add_producer(),
-            };
-
             Self {
-                worker_builder: builder,
-                worker_dir,
+                worker_builder: ActorBuilder::new(1024, None),
             }
         }
 
@@ -2901,10 +2774,7 @@ mod troupe_nesting_tests {
             .worker
             .send(Message::Control(WorkerControl::Process))
             .unwrap();
-        exposed
-            .worker
-            .send(Message::Data(WorkerData("hello".to_string())))
-            .unwrap();
+        exposed.worker.send(Message::Data(WorkerData)).unwrap();
 
         // Multiple exposed() calls create independent handles
         let exposed2 = child.exposed();

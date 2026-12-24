@@ -445,7 +445,7 @@ impl X86 for Avx512 {
                 })),
                 None => {
                     let (a, c) = (a.vector(b), c.vector(b));
-                    Lane::Vector(x86_64::arithmetic(b, op, (a, c)))
+                    Lane::Vector(x86_64::arithmetic(b, op, a, c))
                 }
             },
             LaneOp::Compare(op, a, c) => {
@@ -457,7 +457,7 @@ impl X86 for Avx512 {
             }
             LaneOp::MulAdd(x, y, addend) => {
                 let (x, y, addend) = (x.vector(b), y.vector(b), addend.vector(b));
-                Lane::Vector(x86_64::mul_add(b, (x, y), addend))
+                Lane::Vector(x86_64::mul_add(b, x, y, addend))
             }
             // `cond ? if_true : if_false`: `vblendmps` under a mask register,
             // else `vpternlogd` bit by bit.
@@ -544,11 +544,21 @@ impl X86 for Avx512 {
                 let (rows, x) = ([low.vector(b), high.vector(b)], x.vector(b));
                 Lane::Vector(x86_64::lanewise_matrix_product(b, rows, x))
             }
-            LaneOp::UnionColumns(word) => {
+            LaneOp::NibbleColumns(crate::program::NibbleJoin::Xor, _)
+            | LaneOp::NibbleProduct {
+                join: crate::program::NibbleJoin::Xor,
+                ..
+            } => crate::selection::not_native("XOR nibble tables"),
+            LaneOp::NibbleColumns(crate::program::NibbleJoin::Or, word) => {
                 let word = word.vector(b);
                 Lane::Vector(x86_64::union_table(b, word)?)
             }
-            LaneOp::UnionProduct { low, high, x } => {
+            LaneOp::NibbleProduct {
+                join: crate::program::NibbleJoin::Or,
+                low,
+                high,
+                x,
+            } => {
                 let (tables, x) = ([low.vector(b), high.vector(b)], x.vector(b));
                 Lane::Vector(x86_64::union_product(b, tables, x)?)
             }

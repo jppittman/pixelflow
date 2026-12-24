@@ -16,9 +16,9 @@ use super::build::{Builder, Def, Spiller};
 use super::regalloc::resource::{FrameSlot, In, InOut, Out};
 use super::register_file::{EntryRegisters, Members, RegisterFile};
 use super::{
-    Bound, Class, ClassId, Edges, EncodedInst, Flags, FrameSize, Integer, IsaBackend, Label,
-    LaneOp, Operand, Pointer, Rebind, Reread, STACK_PAGE, Selected, Stage, Store, Target, Test,
-    Value, ValueName, Vector, frame_bytes, slot_disp,
+    Bound, Cell, Class, ClassId, Edges, EncodedInst, Entry, Flags, FrameSize, Integer, IsaBackend,
+    Label, LaneOp, Operand, Pointer, Rebind, Reread, STACK_PAGE, Selected, Stage, Store, Target,
+    Test, Value, ValueName, Vector, frame_bytes, slot_disp,
 };
 use crate::error::CompileError;
 use crate::program::{BinaryOp, CompareOp, LanePair, ShiftOp, UnaryOp};
@@ -563,14 +563,8 @@ impl<B: X86> IsaBackend for B {
         branch(b, Cond::B, condition, edges);
     }
 
-    fn address(
-        b: &mut Builder<Self>,
-        out: Value<Pointer>,
-        pitch: Value<Integer>,
-        row: Value<Integer>,
-        col: Value<Integer>,
-    ) -> Value<Pointer> {
-        element_address(b, out, pitch, (row, col))
+    fn address(b: &mut Builder<Self>, entry: Entry, cell: Cell) -> Value<Pointer> {
+        element_address(b, entry, cell)
     }
 
     fn store(
@@ -762,30 +756,29 @@ pub(super) fn define<B: X86, C: Class>(
     value
 }
 
-/// `out + 4·(row·pitch + col)`: where the lattice's store writes.
+/// `entry.out + 4·(row·pitch + col)`: where the lattice's store writes.
 pub(super) fn element_address<B: X86>(
     b: &mut Builder<B>,
-    out: Value<Pointer>,
-    pitch: Value<Integer>,
-    (row, col): (Value<Integer>, Value<Integer>),
+    entry: Entry,
+    cell: Cell,
 ) -> Value<Pointer> {
-    let (scaled, flags) = (b.tie(row), b.def());
+    let (scaled, flags) = (b.tie(cell.row), b.def());
     let row_pitch = scaled.write();
     b.push(Op::General(Gp::Imul {
         dst: scaled,
-        src: pitch,
+        src: entry.pitch,
         flags,
     }));
     let (summed, flags) = (b.tie(row_pitch), b.def());
     let index = summed.write();
     b.push(Op::General(Gp::Add {
         dst: summed,
-        src: col,
+        src: cell.col,
         flags,
     }));
     define(b, |dst| Gp::Lea4 {
         dst,
-        base: out,
+        base: entry.out,
         index,
     })
 }
@@ -905,7 +898,8 @@ impl From<CompareOp> for Pred {
 pub(super) fn arithmetic<B: X86>(
     b: &mut Builder<B>,
     op: BinaryOp,
-    (a, c): (Value<Vector>, Value<Vector>),
+    a: Value<Vector>,
+    c: Value<Vector>,
 ) -> Value<Vector> {
     let op = match op {
         BinaryOp::Add => Alu::Add,
@@ -932,7 +926,8 @@ pub(super) fn arithmetic<B: X86>(
 /// `c` stays live and another operand dies.
 pub(super) fn mul_add<B: X86>(
     b: &mut Builder<B>,
-    (x, y): (Value<Vector>, Value<Vector>),
+    x: Value<Vector>,
+    y: Value<Vector>,
     addend: Value<Vector>,
 ) -> Value<Vector> {
     let dst = b.tie(addend);

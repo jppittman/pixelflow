@@ -21,12 +21,18 @@ pub struct Polynomial {
 const MAX_TERMS: usize = 256;
 type Error = &'static str;
 
-fn add(a: &mut Terms, (key, coefficient): (Powers, u64), m: u64) -> Result<(), Error> {
-    let count = (a.get(&key).copied().unwrap_or(0) + coefficient) % m;
+struct Monomial {
+    powers: Powers,
+    count: u64,
+}
+
+fn add(a: &mut Terms, more: Monomial, m: u64) -> Result<(), Error> {
+    let powers = more.powers;
+    let count = (a.get(&powers).copied().unwrap_or(0) + more.count) % m;
     if count == 0 {
-        a.remove(&key);
+        a.remove(&powers);
     } else {
-        a.insert(key, count);
+        a.insert(powers, count);
     }
     if a.len() > MAX_TERMS {
         return Err("too many monomials in periodic index");
@@ -44,7 +50,14 @@ fn times(a: &Terms, b: &Terms, m: u64) -> Result<Terms, Error> {
                     .checked_add(right[i])
                     .ok_or("index degree overflow")?;
             }
-            add(&mut product, (key, k * j), m)?;
+            add(
+                &mut product,
+                Monomial {
+                    powers: key,
+                    count: k * j,
+                },
+                m,
+            )?;
         }
     }
     Ok(product)
@@ -69,8 +82,22 @@ impl Polynomial {
         for n in dag.iter().filter(|&n| reached[n]) {
             let mut out = Terms::new();
             match (n.get(), &*n.kids()) {
-                (ExprData::Var(0), []) => add(&mut out, ([0, 1, 0], 1), m)?,
-                (ExprData::Var(1), []) => add(&mut out, ([0, 0, 1], 1), m)?,
+                (ExprData::Var(0), []) => add(
+                    &mut out,
+                    Monomial {
+                        powers: [0, 1, 0],
+                        count: 1,
+                    },
+                    m,
+                )?,
+                (ExprData::Var(1), []) => add(
+                    &mut out,
+                    Monomial {
+                        powers: [0, 0, 1],
+                        count: 1,
+                    },
+                    m,
+                )?,
                 (ExprData::Const(lit), []) => {
                     let v = lit.real().ok_or("only a real can serve as an index")?;
                     if v.abs() > Fold::EXACT_BOUND as f32 || (v as i64) as f32 != v {
@@ -78,13 +105,23 @@ impl Polynomial {
                     }
                     add(
                         &mut out,
-                        ([0; 3], (v as i64).rem_euclid(m as i64) as u64),
+                        Monomial {
+                            powers: [0; 3],
+                            count: (v as i64).rem_euclid(m as i64) as u64,
+                        },
                         m,
                     )?;
                 }
                 (ExprData::Op(OpKind::Neg), [x]) => {
                     for (&key, &v) in &table[*x] {
-                        add(&mut out, (key, m - v), m)?;
+                        add(
+                            &mut out,
+                            Monomial {
+                                powers: key,
+                                count: m - v,
+                            },
+                            m,
+                        )?;
                     }
                 }
                 (ExprData::Op(op @ (OpKind::Add | OpKind::Sub)), [x, y]) => {
@@ -92,7 +129,10 @@ impl Polynomial {
                     for (&key, &v) in &table[*y] {
                         add(
                             &mut out,
-                            (key, if *op == OpKind::Add { v } else { m - v }),
+                            Monomial {
+                                powers: key,
+                                count: if *op == OpKind::Add { v } else { m - v },
+                            },
                             m,
                         )?;
                     }
@@ -101,7 +141,14 @@ impl Polynomial {
                 (ExprData::Op(OpKind::MulAdd), [x, y, z]) => {
                     out = times(&table[*x], &table[*y], m)?;
                     for (&key, &v) in &table[*z] {
-                        add(&mut out, (key, v), m)?;
+                        add(
+                            &mut out,
+                            Monomial {
+                                powers: key,
+                                count: v,
+                            },
+                            m,
+                        )?;
                     }
                 }
                 _ => return Err("expected an integral polynomial in X and Y"),
@@ -172,7 +219,14 @@ impl Polynomial {
         let mut full = Terms::new();
         let mut base = Terms::new();
         for (&[_, i, x], &k) in &self.terms {
-            add(&mut base, ([i, 0, x], k), m)?;
+            add(
+                &mut base,
+                Monomial {
+                    powers: [i, 0, x],
+                    count: k,
+                },
+                m,
+            )?;
             let mut term = Terms::from([([0, 0, x], k)]);
             let mut power = linear.clone();
             let mut degree = i;
@@ -185,8 +239,8 @@ impl Polynomial {
                     power = times(&power, &power, m)?;
                 }
             }
-            for item in term {
-                add(&mut full, item, m)?;
+            for (powers, count) in term {
+                add(&mut full, Monomial { powers, count }, m)?;
             }
         }
         let [_, residual, missing] =

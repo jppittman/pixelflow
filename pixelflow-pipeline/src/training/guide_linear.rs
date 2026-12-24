@@ -368,7 +368,7 @@ pub fn auc_roc_within_groups<K: Ord + Clone>(
             n += 1;
         }
     }
-    (n > 0).then(|| (sum / n as f64, n))
+    (n > 0).then_some((sum / n as f64, n))
 }
 
 /// Average precision (area under the precision-recall step function,

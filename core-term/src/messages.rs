@@ -52,24 +52,6 @@ pub enum AppEvent {
     /// - **FocusGained/Lost**: May pause/resume rendering
     /// - **Paste**: Insert text from clipboard into PTY
     /// - **CloseRequested**: Prepare for shutdown
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// match app_event {
-    ///     AppEvent::Engine(EngineEvent::Control(Resize(w, h))) => {
-    ///         terminal.resize(w, h);
-    ///         request_render_snapshot();
-    ///     },
-    ///     AppEvent::Engine(EngineEvent::Management(KeyDown { ... })) => {
-    ///         terminal.handle_input(...);
-    ///     },
-    ///     AppEvent::Shutdown => {
-    ///         terminal.cleanup();
-    ///         exit();
-    ///     },
-    /// }
-    /// ```
     Engine(EngineEvent),
 
     /// Shutdown signal.

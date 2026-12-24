@@ -19,8 +19,8 @@ use pixelflow_ir::{ExprArena, ExprId, OpKind};
 use pixelflow_search::egraph::{CostModel, EClassId, EGraph, ENode, Extraction};
 
 use crate::bitsliced_extract::{
-    BitMask, BitSlicedEGraph, BitSlicedScratch, BitSlicedScratch64, CompactMove, quadratic_masks,
-    truth_table_masks,
+    BitMask, BitSlicedEGraph, BitSlicedScratch, BitSlicedScratch64, CompactMove, CompoundBatch,
+    SubsetLanes, quadratic_masks, truth_table_masks,
 };
 use crate::factor_pgo::{CircuitMatrixEvaluator, EMBED_DIM, KernelSummaryCache, NodeTag, OpVocab};
 
@@ -340,8 +340,7 @@ pub struct EGraphCostGrads {
     pub d_h_fwd: Vec<[f32; EMBED_DIM]>,
 }
 
-/// Reusable zero-allocation scratch buffers for [`CircuitMatrixIncremental::delta_from_bitsliced_u64`]
-/// and [`CircuitMatrixIncremental::delta_from_compound_512`].
+/// Reusable scratch buffers for [`CircuitMatrixIncremental::candidate_delta`].
 pub struct DeltaScratch {
     fwd_dirty_flag: Vec<bool>,
     fwd_dirty: Vec<usize>,
@@ -378,6 +377,12 @@ impl DeltaScratch {
             override_node: vec![usize::MAX; c_len],
         }
     }
+}
+
+/// Per-class forward embeddings, and which classes already have one.
+struct InactiveSeeds<'a> {
+    seeded: Vec<bool>,
+    class_h: &'a mut [[f32; EMBED_DIM]],
 }
 
 /// Differentiable, all-e-node-cached evaluator backed by [`CircuitMatrixEvaluator`].
@@ -627,9 +632,6 @@ impl<'a> CircuitMatrixIncremental<'a> {
         // 1. Forward dirty cone: only recompute `h_fwd` for dirty active slots.
         let mut fwd_dirty = vec![false; m];
         let mut active_h_fwd = vec![[0.0f32; EMBED_DIM]; m];
-        // Scratch overlay for dirty classes so `eval_enode_fwd` sees updated children
-        // without cloning the entire `num_classes` table.
-        let mut class_h_override: Vec<(usize, [f32; EMBED_DIM])> = Vec::new();
 
         for (slot, &c) in new_pos.active.iter().enumerate() {
             let old_slot = old_pos.active_slot[c.index()];
@@ -650,12 +652,10 @@ impl<'a> CircuitMatrixIncremental<'a> {
                     [0.0f32; EMBED_DIM]
                 };
                 active_h_fwd[slot] = h;
-                class_h_override.push((c.index(), h));
             } else {
                 active_h_fwd[slot] = state.class_h_fwd[c.index()];
             }
         }
-        let _ = class_h_override;
 
         // 2. Backward dirty cone: only recompute `h_bwd` for dirty active slots.
         let mut bwd_dirty = vec![false; m];
@@ -759,6 +759,24 @@ impl<'a> CircuitMatrixIncremental<'a> {
         out
     }
 
+    /// Give `c` and everything under it an embedding, if it has none: each
+    /// inactive class takes its first e-node's.
+    fn seed_inactive(&self, egraph: &EGraph, c: EClassId, seeds: &mut InactiveSeeds<'_>) {
+        let canonical = egraph.find(c);
+        let cid = canonical.index();
+        if seeds.seeded[cid] {
+            return;
+        }
+        // Mark visited first to break any cycles in inactive e-classes.
+        seeds.seeded[cid] = true;
+        if let Some(first) = egraph.nodes(canonical).next() {
+            for child in first.children() {
+                self.seed_inactive(egraph, child, seeds);
+            }
+            seeds.class_h[cid] = self.eval_enode_fwd(egraph, first, seeds.class_h);
+        }
+    }
+
     /// Compute forward embeddings for ALL e-classes (using `pos.extraction` on
     /// active classes and a DFS backfill on inactive classes) and ALL
     /// e-nodes (selected AND unselected!).
@@ -769,35 +787,17 @@ impl<'a> CircuitMatrixIncremental<'a> {
 
         // 1. Seed inactive e-classes referenced by any e-node in any active
         //    e-class (DFS backfill using each inactive class's first e-node).
-        let mut seeded = vec![false; num_classes];
+        let mut seeds = InactiveSeeds {
+            seeded: vec![false; num_classes],
+            class_h: &mut class_h_fwd,
+        };
         for &c in &pos.active {
-            seeded[c.index()] = true;
-        }
-        fn seed_inactive(
-            this: &CircuitMatrixIncremental<'_>,
-            egraph: &EGraph,
-            c: EClassId,
-            seeded: &mut [bool],
-            class_h: &mut [[f32; EMBED_DIM]],
-        ) {
-            let canonical = egraph.find(c);
-            let cid = canonical.index();
-            if seeded[cid] {
-                return;
-            }
-            // Mark visited first to break any cycles in inactive e-classes.
-            seeded[cid] = true;
-            if let Some(first) = egraph.nodes(canonical).next() {
-                for child in first.children() {
-                    seed_inactive(this, egraph, child, seeded, class_h);
-                }
-                class_h[cid] = this.eval_enode_fwd(egraph, first, class_h);
-            }
+            seeds.seeded[c.index()] = true;
         }
         for &c in &pos.active {
             for node in egraph.nodes(c) {
                 for child in node.children() {
-                    seed_inactive(self, egraph, child, &mut seeded, &mut class_h_fwd);
+                    self.seed_inactive(egraph, child, &mut seeds);
                 }
             }
         }
@@ -883,28 +883,6 @@ impl<'a> CircuitMatrixIncremental<'a> {
         let m = new_pos.active.len();
 
         // 1. Seed any newly reachable inactive child classes.
-        #[allow(clippy::too_many_arguments)]
-        fn seed_inactive_if_missing(
-            this: &CircuitMatrixIncremental<'_>,
-            egraph: &EGraph,
-            c: EClassId,
-            active_slot: &[usize],
-            seeded: &mut [bool],
-            class_h: &mut [[f32; EMBED_DIM]],
-        ) {
-            let canonical = egraph.find(c);
-            let cid = canonical.index();
-            if seeded[cid] || active_slot[cid] != usize::MAX {
-                return;
-            }
-            seeded[cid] = true;
-            if let Some(first) = egraph.nodes(canonical).next() {
-                for child in first.children() {
-                    seed_inactive_if_missing(this, egraph, child, active_slot, seeded, class_h);
-                }
-                class_h[cid] = this.eval_enode_fwd(egraph, first, class_h);
-            }
-        }
         let mut has_new_active = false;
         for &c in &new_pos.active {
             if old_pos.active_slot[c.index()] == usize::MAX {
@@ -913,27 +891,22 @@ impl<'a> CircuitMatrixIncremental<'a> {
             }
         }
         if has_new_active {
-            let mut seeded = vec![false; num_classes];
-            for &c in &old_pos.active {
-                seeded[c.index()] = true;
-            }
-            for (cid, h) in state.class_h_fwd.iter().enumerate() {
-                if h.iter().any(|&v| v != 0.0) {
-                    seeded[cid] = true;
-                }
+            let mut seeds = InactiveSeeds {
+                seeded: state
+                    .class_h_fwd
+                    .iter()
+                    .map(|h| h.iter().any(|&v| v != 0.0))
+                    .collect(),
+                class_h: &mut state.class_h_fwd,
+            };
+            for &c in old_pos.active.iter().chain(&new_pos.active) {
+                seeds.seeded[c.index()] = true;
             }
             for &c in &new_pos.active {
                 if old_pos.active_slot[c.index()] == usize::MAX {
                     for node in egraph.nodes(c) {
                         for child in node.children() {
-                            seed_inactive_if_missing(
-                                self,
-                                egraph,
-                                child,
-                                &new_pos.active_slot,
-                                &mut seeded,
-                                &mut state.class_h_fwd,
-                            );
+                            self.seed_inactive(egraph, child, &mut seeds);
                         }
                     }
                 }
@@ -1020,975 +993,457 @@ impl<'a> CircuitMatrixIncremental<'a> {
         state.pred = (total_cost + LOG_TIME_EPS).ln();
     }
 
-    /// **ZERO-`try_apply`, ZERO-ALLOCATION Sparse NNUE Delta (in RAW SUMMED COST
-    /// `Σ softplus(z_i)`, NOT `ln`) for ANY simultaneous compound move subset!**
+    /// [`Self::candidate_delta`] in raw summed cost `Σ softplus(z_i)`, not `ln`.
     ///
     /// Interpolating raw summed cost avoids the artificial nonlinear interactions
     /// that `ln(Σ)` injects between completely independent moves (`b_ij = 0`
     /// identically for non-interacting moves).
-    #[allow(clippy::too_many_arguments)]
-    pub fn delta_sum_from_compound_512(
+    pub fn candidate_delta_sum<L: LaneStructure>(
         &self,
-        old_pos: &EGraphPosition<'_>,
-        state: &CircuitEGraphState,
-        bs: &BitSlicedEGraph,
-        choice: &[usize],
-        scratch: &BitSlicedScratch,
+        incumbent: &Incumbent<'_, '_>,
+        candidate: &Candidate<'_, L>,
         dscratch: &mut DeltaScratch,
-        subset_moves: &[CompactMove],
-        lane: usize,
     ) -> f64 {
-        let log_delta = self.delta_from_compound_512(
-            old_pos,
-            state,
-            bs,
-            choice,
-            scratch,
-            dscratch,
-            subset_moves,
-            lane,
-        );
+        let log_delta = self.candidate_delta(incumbent, candidate, dscratch);
+        let state = incumbent.state;
         // Exact recovery of `new_total - state.total_cost` from `new_pred = ln(new_total + eps)`:
         let new_pred = state.pred as f64 + log_delta;
         let new_total = new_pred.exp() - f64::from(LOG_TIME_EPS);
         new_total - f64::from(state.total_cost)
     }
 
-    /// **ZERO-`try_apply`, ZERO-ALLOCATION Sparse NNUE Delta for ANY simultaneous
-    /// compound move subset `subset_moves` evaluated in lane `lane` of a 512-lane
-    /// [`BitSlicedEGraph::eval_compound_batch_512`] pass!**
-    #[allow(clippy::too_many_arguments)]
-    pub fn delta_from_compound_512(
+    /// The change in predicted log cost from making `candidate`'s moves at
+    /// once, read off a bit-sliced structural pass that already ran.
+    ///
+    /// Recomputes `h_fwd` only on the forward dirty cone and `h_bwd` only on
+    /// the backward one, then adjusts `state.total_cost` over the dirty and
+    /// leaving classes. Clones no `Extraction`, builds no `EGraphPosition`,
+    /// and allocates nothing once `dscratch` has grown.
+    pub fn candidate_delta<L: LaneStructure>(
         &self,
-        old_pos: &EGraphPosition<'_>,
-        state: &CircuitEGraphState,
-        bs: &BitSlicedEGraph,
-        choice: &[usize],
-        scratch: &BitSlicedScratch,
+        incumbent: &Incumbent<'_, '_>,
+        candidate: &Candidate<'_, L>,
         dscratch: &mut DeltaScratch,
-        subset_moves: &[CompactMove],
-        lane: usize,
     ) -> f64 {
-        if subset_moves.is_empty() {
+        if candidate.moves.is_empty() {
             return 0.0;
         }
-        let egraph = old_pos.egraph;
-        for mv in subset_moves {
-            dscratch.override_node[mv.class_idx] = mv.alt_node;
-        }
-
-        // 1. Collect forward dirty cone.
-        dscratch.fwd_dirty.clear();
-        dscratch.fwd_vals.clear();
-        dscratch.enter_list.clear();
-        dscratch.leave_list.clear();
-
-        for &cid in &scratch.active_cids {
-            if scratch.class_enter[cid].bit(lane) {
-                dscratch.enter_list.push(cid);
-                if !dscratch.fwd_dirty_flag[cid] {
-                    dscratch.fwd_dirty_flag[cid] = true;
-                    dscratch.fwd_dirty.push(cid);
-                }
-            } else if scratch.class_leave[cid].bit(lane) {
-                dscratch.leave_list.push(cid);
-            }
-        }
-        for mv in subset_moves {
-            if scratch.class_active[mv.class_idx].bit(lane)
-                && !dscratch.fwd_dirty_flag[mv.class_idx]
-            {
-                dscratch.fwd_dirty_flag[mv.class_idx] = true;
-                dscratch.fwd_dirty.push(mv.class_idx);
-            }
-        }
-
-        let mut head = 0usize;
-        while head < dscratch.fwd_dirty.len() {
-            let cid = dscratch.fwd_dirty[head];
-            head += 1;
-            for &p in &bs.parents_buf[bs.class_parents[cid].clone()] {
-                if dscratch.fwd_dirty_flag[p] || !scratch.class_active[p].bit(lane) {
-                    continue;
-                }
-                let pn = if dscratch.override_node[p] != usize::MAX {
-                    dscratch.override_node[p]
-                } else {
-                    choice[p]
-                };
-                if bs.children_buf[bs.node_children[pn].clone()].contains(&cid) {
-                    dscratch.fwd_dirty_flag[p] = true;
-                    dscratch.fwd_dirty.push(p);
-                }
-            }
-        }
-
-        #[allow(clippy::too_many_arguments)]
-        fn compute_fwd_c(
-            this: &CircuitMatrixIncremental<'_>,
-            egraph: &EGraph,
-            bs: &BitSlicedEGraph,
-            choice: &[usize],
-            override_node: &[usize],
-            state: &CircuitEGraphState,
-            cid: usize,
-            fwd_dirty_flag: &[bool],
-            fwd_computed: &mut [bool],
-            fwd_slot: &mut [usize],
-            fwd_vals: &mut Vec<(usize, [f32; EMBED_DIM])>,
-        ) -> [f32; EMBED_DIM] {
-            if !fwd_dirty_flag[cid] {
-                return state.class_h_fwd[bs.orig_class[cid].index()];
-            }
-            if fwd_computed[cid] {
-                return fwd_vals[fwd_slot[cid]].1;
-            }
-            let gn = if override_node[cid] != usize::MAX {
-                override_node[cid]
-            } else {
-                choice[cid]
-            };
-            let local = gn - bs.class_nodes[cid].start;
-            let node = egraph.nodes(bs.orig_class[cid]).nth(local);
-            let tag = enode_tag(node.expect("active circuit operand must have a selected e-node"));
-            let mut pre = this.eval.tag_embedding(tag, this.vocab, this.cache);
-            let kids = &bs.children_buf[bs.node_children[gn].clone()];
-
-            match (tag, kids) {
-                (NodeTag::Op(OpKind::Mul), &[x, y]) => {
-                    let hx = compute_fwd_c(
-                        this,
-                        egraph,
-                        bs,
-                        choice,
-                        override_node,
-                        state,
-                        x,
-                        fwd_dirty_flag,
-                        fwd_computed,
-                        fwd_slot,
-                        fwd_vals,
-                    );
-                    let hy = compute_fwd_c(
-                        this,
-                        egraph,
-                        bs,
-                        choice,
-                        override_node,
-                        state,
-                        y,
-                        fwd_dirty_flag,
-                        fwd_computed,
-                        fwd_slot,
-                        fwd_vals,
-                    );
-                    let mut s = [0.0f32; EMBED_DIM];
-                    let mut p = [0.0f32; EMBED_DIM];
-                    for d in 0..EMBED_DIM {
-                        s[d] = hx[d] + hy[d];
-                        p[d] = hx[d] * hy[d];
-                    }
-                    matvec_add(&mut pre, &this.eval.w_bc, &s);
-                    matvec_add(&mut pre, &this.eval.w_prod, &p);
-                }
-                (NodeTag::Op(OpKind::MulAdd), &[x, y, z]) => {
-                    let hx = compute_fwd_c(
-                        this,
-                        egraph,
-                        bs,
-                        choice,
-                        override_node,
-                        state,
-                        x,
-                        fwd_dirty_flag,
-                        fwd_computed,
-                        fwd_slot,
-                        fwd_vals,
-                    );
-                    let hy = compute_fwd_c(
-                        this,
-                        egraph,
-                        bs,
-                        choice,
-                        override_node,
-                        state,
-                        y,
-                        fwd_dirty_flag,
-                        fwd_computed,
-                        fwd_slot,
-                        fwd_vals,
-                    );
-                    let hz = compute_fwd_c(
-                        this,
-                        egraph,
-                        bs,
-                        choice,
-                        override_node,
-                        state,
-                        z,
-                        fwd_dirty_flag,
-                        fwd_computed,
-                        fwd_slot,
-                        fwd_vals,
-                    );
-                    let mut s = [0.0f32; EMBED_DIM];
-                    let mut p = [0.0f32; EMBED_DIM];
-                    for d in 0..EMBED_DIM {
-                        s[d] = hx[d] + hy[d];
-                        p[d] = hx[d] * hy[d];
-                    }
-                    matvec_add(&mut pre, &this.eval.w_bc, &s);
-                    matvec_add(&mut pre, &this.eval.w_prod, &p);
-                    matvec_add(&mut pre, &this.eval.w_a, &hz);
-                }
-                (_, children) if !children.is_empty() => {
-                    let mut sum_a = [0.0f32; EMBED_DIM];
-                    for &j in children {
-                        let hj = compute_fwd_c(
-                            this,
-                            egraph,
-                            bs,
-                            choice,
-                            override_node,
-                            state,
-                            j,
-                            fwd_dirty_flag,
-                            fwd_computed,
-                            fwd_slot,
-                            fwd_vals,
-                        );
-                        for d in 0..EMBED_DIM {
-                            sum_a[d] += hj[d];
-                        }
-                    }
-                    matvec_add(&mut pre, &this.eval.w_a, &sum_a);
-                }
-                _ => {}
-            }
-            let mut out = [0.0f32; EMBED_DIM];
-            for d in 0..EMBED_DIM {
-                out[d] = pre[d].tanh();
-            }
-            let idx = fwd_vals.len();
-            fwd_vals.push((cid, out));
-            fwd_slot[cid] = idx;
-            fwd_computed[cid] = true;
-            out
-        }
-
-        for i in 0..dscratch.fwd_dirty.len() {
-            let cid = dscratch.fwd_dirty[i];
-            let _ = compute_fwd_c(
-                self,
-                egraph,
-                bs,
-                choice,
-                &dscratch.override_node,
-                state,
-                cid,
-                &dscratch.fwd_dirty_flag,
-                &mut dscratch.fwd_computed,
-                &mut dscratch.fwd_slot,
-                &mut dscratch.fwd_vals,
-            );
-        }
-
-        // 2. Collect backward dirty cone.
-        dscratch.bwd_dirty.clear();
-        dscratch.bwd_vals.clear();
-        let seed_bwd = |cid: usize, flag: &mut [bool], list: &mut Vec<usize>| {
-            if scratch.class_active[cid].bit(lane) && !flag[cid] {
-                flag[cid] = true;
-                list.push(cid);
-            }
+        let mut cone = DirtyCone {
+            evaluator: self,
+            incumbent,
+            candidate,
+            scratch: dscratch,
         };
-        for mv in subset_moves {
-            seed_bwd(
-                mv.class_idx,
-                &mut dscratch.bwd_dirty_flag,
-                &mut dscratch.bwd_dirty,
-            );
-            for &child in &bs.children_buf[bs.node_children[choice[mv.class_idx]].clone()] {
-                seed_bwd(child, &mut dscratch.bwd_dirty_flag, &mut dscratch.bwd_dirty);
-            }
-            for &child in &bs.children_buf[bs.node_children[mv.alt_node].clone()] {
-                seed_bwd(child, &mut dscratch.bwd_dirty_flag, &mut dscratch.bwd_dirty);
-            }
+        cone.substitute_moves();
+        cone.collect_forward();
+        for i in 0..cone.scratch.fwd_dirty.len() {
+            let cid = cone.scratch.fwd_dirty[i];
+            cone.forward(cid);
         }
-        for i in 0..dscratch.enter_list.len() {
-            let cid = dscratch.enter_list[i];
-            seed_bwd(cid, &mut dscratch.bwd_dirty_flag, &mut dscratch.bwd_dirty);
-            let gn = if dscratch.override_node[cid] != usize::MAX {
-                dscratch.override_node[cid]
-            } else {
-                choice[cid]
-            };
-            for &child in &bs.children_buf[bs.node_children[gn].clone()] {
-                seed_bwd(child, &mut dscratch.bwd_dirty_flag, &mut dscratch.bwd_dirty);
-            }
+        cone.collect_backward();
+        for i in 0..cone.scratch.bwd_dirty.len() {
+            let cid = cone.scratch.bwd_dirty[i];
+            cone.backward(cid);
         }
-        for i in 0..dscratch.leave_list.len() {
-            let cid = dscratch.leave_list[i];
-            for &child in &bs.children_buf[bs.node_children[choice[cid]].clone()] {
-                seed_bwd(child, &mut dscratch.bwd_dirty_flag, &mut dscratch.bwd_dirty);
-            }
-        }
-
-        let mut bhead = 0usize;
-        while bhead < dscratch.bwd_dirty.len() {
-            let cid = dscratch.bwd_dirty[bhead];
-            bhead += 1;
-            let gn = if dscratch.override_node[cid] != usize::MAX {
-                dscratch.override_node[cid]
-            } else {
-                choice[cid]
-            };
-            for &child in &bs.children_buf[bs.node_children[gn].clone()] {
-                if scratch.class_active[child].bit(lane) && !dscratch.bwd_dirty_flag[child] {
-                    dscratch.bwd_dirty_flag[child] = true;
-                    dscratch.bwd_dirty.push(child);
-                }
-            }
-        }
-
-        #[allow(clippy::too_many_arguments)]
-        fn compute_bwd_c(
-            this: &CircuitMatrixIncremental<'_>,
-            old_pos: &EGraphPosition<'_>,
-            bs: &BitSlicedEGraph,
-            choice: &[usize],
-            override_node: &[usize],
-            scratch: &BitSlicedScratch,
-            lane: usize,
-            state: &CircuitEGraphState,
-            cid: usize,
-            bwd_dirty_flag: &[bool],
-            bwd_computed: &mut [bool],
-            bwd_slot: &mut [usize],
-            bwd_vals: &mut Vec<(usize, [f32; EMBED_DIM])>,
-        ) -> [f32; EMBED_DIM] {
-            if !bwd_dirty_flag[cid] {
-                let old_s = old_pos.active_slot[bs.orig_class[cid].index()];
-                return state.active_h_bwd[old_s];
-            }
-            if bwd_computed[cid] {
-                return bwd_vals[bwd_slot[cid]].1;
-            }
-            let egraph = old_pos.egraph;
-            let gn = if override_node[cid] != usize::MAX {
-                override_node[cid]
-            } else {
-                choice[cid]
-            };
-            let local = gn - bs.class_nodes[cid].start;
-            let node = egraph.nodes(bs.orig_class[cid]).nth(local);
-            let tag = enode_tag(node.expect("active circuit operand must have a selected e-node"));
-            let mut pre = this.eval.tag_embedding(tag, this.vocab, this.cache);
-
-            let mut sum_at = [0.0f32; EMBED_DIM];
-            let mut sum_bct = [0.0f32; EMBED_DIM];
-            let mut has_at = false;
-            let mut has_bct = false;
-
-            for &p in &bs.parents_buf[bs.class_parents[cid].clone()] {
-                if !scratch.class_active[p].bit(lane) {
-                    continue;
-                }
-                let pgn = if override_node[p] != usize::MAX {
-                    override_node[p]
-                } else {
-                    choice[p]
-                };
-                let pkids = &bs.children_buf[bs.node_children[pgn].clone()];
-                if !pkids.contains(&cid) {
-                    continue;
-                }
-                let plocal = pgn - bs.class_nodes[p].start;
-                let pnode = egraph.nodes(bs.orig_class[p]).nth(plocal);
-                let ptag =
-                    enode_tag(pnode.expect("active circuit operand must have a selected e-node"));
-                let hb_p = compute_bwd_c(
-                    this,
-                    old_pos,
-                    bs,
-                    choice,
-                    override_node,
-                    scratch,
-                    lane,
-                    state,
-                    p,
-                    bwd_dirty_flag,
-                    bwd_computed,
-                    bwd_slot,
-                    bwd_vals,
-                );
-                for (pos_idx, &c) in pkids.iter().enumerate() {
-                    if c != cid {
-                        continue;
-                    }
-                    if ptag.channel(pkids.len(), pos_idx) != crate::factor_pgo::InputChannel::A {
-                        has_bct = true;
-                        for d in 0..EMBED_DIM {
-                            sum_bct[d] += hb_p[d];
-                        }
-                    } else {
-                        has_at = true;
-                        for d in 0..EMBED_DIM {
-                            sum_at[d] += hb_p[d];
-                        }
-                    }
-                }
-            }
-            if has_at {
-                matvec_add(&mut pre, &this.eval.w_at, &sum_at);
-            }
-            if has_bct {
-                matvec_add(&mut pre, &this.eval.w_bct, &sum_bct);
-            }
-            let mut out = [0.0f32; EMBED_DIM];
-            for d in 0..EMBED_DIM {
-                out[d] = pre[d].tanh();
-            }
-            let idx = bwd_vals.len();
-            bwd_vals.push((cid, out));
-            bwd_slot[cid] = idx;
-            bwd_computed[cid] = true;
-            out
-        }
-
-        for i in 0..dscratch.bwd_dirty.len() {
-            let cid = dscratch.bwd_dirty[i];
-            let _ = compute_bwd_c(
-                self,
-                old_pos,
-                bs,
-                choice,
-                &dscratch.override_node,
-                scratch,
-                lane,
-                state,
-                cid,
-                &dscratch.bwd_dirty_flag,
-                &mut dscratch.bwd_computed,
-                &mut dscratch.bwd_slot,
-                &mut dscratch.bwd_vals,
-            );
-        }
-
-        // 3. Pure O(|dirty| + |leave|) readout delta!
-        let mut new_total = state.total_cost;
-        for &cid in &dscratch.leave_list {
-            let old_s = old_pos.active_slot[bs.orig_class[cid].index()];
-            if old_s != usize::MAX {
-                new_total -= softplus(state.active_node_z[old_s]);
-            }
-        }
-        for &cid in &dscratch.fwd_dirty {
-            let old_s = old_pos.active_slot[bs.orig_class[cid].index()];
-            if old_s != usize::MAX {
-                new_total -= softplus(state.active_node_z[old_s]);
-            }
-            let hf = &dscratch.fwd_vals[dscratch.fwd_slot[cid]].1;
-            let hb = if dscratch.bwd_dirty_flag[cid] {
-                &dscratch.bwd_vals[dscratch.bwd_slot[cid]].1
-            } else {
-                &state.active_h_bwd[old_s]
-            };
-            new_total += softplus(self.eval_node_z(hf, hb));
-        }
-        for &cid in &dscratch.bwd_dirty {
-            if dscratch.fwd_dirty_flag[cid] {
-                continue;
-            }
-            let old_s = old_pos.active_slot[bs.orig_class[cid].index()];
-            if old_s != usize::MAX {
-                new_total -= softplus(state.active_node_z[old_s]);
-            }
-            let hf = &state.class_h_fwd[bs.orig_class[cid].index()];
-            let hb = &dscratch.bwd_vals[dscratch.bwd_slot[cid]].1;
-            new_total += softplus(self.eval_node_z(hf, hb));
-        }
-
-        // 4. Reset ONLY touched entries!
-        for &cid in &dscratch.fwd_dirty {
-            dscratch.fwd_dirty_flag[cid] = false;
-            dscratch.fwd_computed[cid] = false;
-            dscratch.fwd_slot[cid] = usize::MAX;
-        }
-        for &cid in &dscratch.bwd_dirty {
-            dscratch.bwd_dirty_flag[cid] = false;
-            dscratch.bwd_computed[cid] = false;
-            dscratch.bwd_slot[cid] = usize::MAX;
-        }
-        for mv in subset_moves {
-            dscratch.override_node[mv.class_idx] = usize::MAX;
-        }
+        let new_total = cone.total_cost();
+        cone.reset();
 
         let new_pred = (new_total.max(0.0) + LOG_TIME_EPS).ln();
-        f64::from(new_pred - state.pred)
+        f64::from(new_pred - incumbent.state.pred)
+    }
+}
+
+/// The extraction a search is trying to improve, in both its spellings: the
+/// scalar position with its evaluated state, and the same selection as one
+/// e-node per compact class of the bit-sliced graph.
+#[derive(Clone, Copy)]
+pub struct Incumbent<'a, 'g> {
+    pub pos: &'a EGraphPosition<'g>,
+    pub state: &'a CircuitEGraphState,
+    pub bs: &'a BitSlicedEGraph,
+    /// The selected node of each compact class.
+    pub choice: &'a [usize],
+}
+
+impl<'a> Incumbent<'a, '_> {
+    fn children(&self, node: usize) -> &'a [usize] {
+        &self.bs.children_buf[self.bs.node_children[node].clone()]
     }
 
-    /// **ZERO-`try_apply`, ZERO-ALLOCATION Sparse NNUE Delta directly from a
-    /// packed 64-lane `u64` bit-sliced structural batch!**
-    ///
-    /// Reads `class_active`, `class_enter`, and `class_leave` straight out of
-    /// `scratch` (already computed for up to 63 candidates simultaneously in one
-    /// `u64` register), computes `h_fwd` ONLY on the forward dirty cone, `h_bwd`
-    /// ONLY on the backward dirty cone, and updates `state.total_cost` in
-    /// `O(|fwd_dirty| + |bwd_dirty| + |leave|)` time — ZERO `Extraction` cloning,
-    /// ZERO `EGraphPosition` construction, ZERO heap allocations!
-    #[allow(clippy::too_many_arguments)]
-    pub fn delta_from_bitsliced_u64(
-        &self,
-        old_pos: &EGraphPosition<'_>,
-        state: &CircuitEGraphState,
-        bs: &BitSlicedEGraph,
-        choice: &[usize],
-        scratch: &BitSlicedScratch64,
-        dscratch: &mut DeltaScratch,
-        mv: CompactMove,
-        lane: usize,
-    ) -> f64 {
-        let egraph = old_pos.egraph;
-        let bit = 1u64 << lane;
+    fn parents(&self, cid: usize) -> &'a [usize] {
+        &self.bs.parents_buf[self.bs.class_parents[cid].clone()]
+    }
 
-        let sel_n = |cid: usize| -> usize {
-            if cid == mv.class_idx {
-                mv.alt_node
-            } else {
-                choice[cid]
-            }
-        };
-        let is_active = |cid: usize| -> bool { (scratch.class_active[cid] & bit) != 0 };
+    /// The slot of compact class `cid` in `pos.active`; `usize::MAX` if inactive.
+    fn active_slot(&self, cid: usize) -> usize {
+        self.pos.active_slot[self.bs.orig_class[cid].index()]
+    }
 
-        // 1. Collect forward dirty cone (BFS upward from `mv.class_idx` + entered classes).
-        dscratch.fwd_dirty.clear();
-        dscratch.fwd_vals.clear();
-        dscratch.enter_list.clear();
-        dscratch.leave_list.clear();
+    /// The tag of `node`, which belongs to compact class `cid`.
+    fn tag(&self, cid: usize, node: usize) -> NodeTag {
+        let local = node - self.bs.class_nodes[cid].start;
+        let enode = self.pos.egraph.nodes(self.bs.orig_class[cid]).nth(local);
+        enode_tag(enode.expect("active circuit operand must have a selected e-node"))
+    }
+}
 
-        for &cid in &scratch.active_cids {
-            if (scratch.class_enter[cid] & bit) != 0 {
-                dscratch.enter_list.push(cid);
-                if !dscratch.fwd_dirty_flag[cid] {
-                    dscratch.fwd_dirty_flag[cid] = true;
-                    dscratch.fwd_dirty.push(cid);
-                }
-            } else if (scratch.class_leave[cid] & bit) != 0 {
-                dscratch.leave_list.push(cid);
+/// What a bit-sliced structural pass found, read one lane at a time.
+pub trait LaneStructure {
+    /// Every class active in some lane.
+    fn active_cids(&self) -> &[usize];
+    /// Whether `cid` is active in `lane`.
+    fn is_active(&self, cid: usize, lane: usize) -> bool;
+    /// Whether `cid` is active in `lane` and not in the incumbent.
+    fn enters(&self, cid: usize, lane: usize) -> bool;
+    /// Whether `cid` is active in the incumbent and not in `lane`.
+    fn leaves(&self, cid: usize, lane: usize) -> bool;
+}
+
+impl LaneStructure for BitSlicedScratch {
+    fn active_cids(&self) -> &[usize] {
+        &self.active_cids
+    }
+    fn is_active(&self, cid: usize, lane: usize) -> bool {
+        self.class_active[cid].bit(lane)
+    }
+    fn enters(&self, cid: usize, lane: usize) -> bool {
+        self.class_enter[cid].bit(lane)
+    }
+    fn leaves(&self, cid: usize, lane: usize) -> bool {
+        self.class_leave[cid].bit(lane)
+    }
+}
+
+impl LaneStructure for BitSlicedScratch64 {
+    fn active_cids(&self) -> &[usize] {
+        &self.active_cids
+    }
+    fn is_active(&self, cid: usize, lane: usize) -> bool {
+        (self.class_active[cid] & (1u64 << lane)) != 0
+    }
+    fn enters(&self, cid: usize, lane: usize) -> bool {
+        (self.class_enter[cid] & (1u64 << lane)) != 0
+    }
+    fn leaves(&self, cid: usize, lane: usize) -> bool {
+        (self.class_leave[cid] & (1u64 << lane)) != 0
+    }
+}
+
+/// Moves made at once, and the lane of a structural pass that made them.
+pub struct Candidate<'a, L> {
+    /// Each targets a different class.
+    pub moves: &'a [CompactMove],
+    pub structure: &'a L,
+    pub lane: usize,
+}
+
+/// The classes whose embeddings a [`Candidate`] changes, being recomputed.
+struct DirtyCone<'c, 'a, 'g, L> {
+    evaluator: &'c CircuitMatrixIncremental<'a>,
+    incumbent: &'c Incumbent<'c, 'g>,
+    candidate: &'c Candidate<'c, L>,
+    scratch: &'c mut DeltaScratch,
+}
+
+impl<L: LaneStructure> DirtyCone<'_, '_, '_, L> {
+    /// The node `cid` selects once the candidate's moves are made.
+    fn selected(&self, cid: usize) -> usize {
+        let substitute = self.scratch.override_node[cid];
+        if substitute != usize::MAX {
+            substitute
+        } else {
+            self.incumbent.choice[cid]
+        }
+    }
+
+    fn is_active(&self, cid: usize) -> bool {
+        self.candidate.structure.is_active(cid, self.candidate.lane)
+    }
+
+    fn substitute_moves(&mut self) {
+        for mv in self.candidate.moves {
+            self.scratch.override_node[mv.class_idx] = mv.alt_node;
+        }
+    }
+
+    fn mark_forward(&mut self, cid: usize) {
+        if !self.scratch.fwd_dirty_flag[cid] {
+            self.scratch.fwd_dirty_flag[cid] = true;
+            self.scratch.fwd_dirty.push(cid);
+        }
+    }
+
+    fn mark_backward(&mut self, cid: usize) {
+        if self.is_active(cid) && !self.scratch.bwd_dirty_flag[cid] {
+            self.scratch.bwd_dirty_flag[cid] = true;
+            self.scratch.bwd_dirty.push(cid);
+        }
+    }
+
+    /// Entering and moved classes, and every active ancestor of one.
+    fn collect_forward(&mut self) {
+        self.scratch.fwd_dirty.clear();
+        self.scratch.fwd_vals.clear();
+        self.scratch.enter_list.clear();
+        self.scratch.leave_list.clear();
+
+        let Candidate {
+            moves,
+            structure,
+            lane,
+        } = *self.candidate;
+        for &cid in structure.active_cids() {
+            if structure.enters(cid, lane) {
+                self.scratch.enter_list.push(cid);
+                self.mark_forward(cid);
+            } else if structure.leaves(cid, lane) {
+                self.scratch.leave_list.push(cid);
             }
         }
-        if is_active(mv.class_idx) && !dscratch.fwd_dirty_flag[mv.class_idx] {
-            dscratch.fwd_dirty_flag[mv.class_idx] = true;
-            dscratch.fwd_dirty.push(mv.class_idx);
+        for mv in moves {
+            if self.is_active(mv.class_idx) {
+                self.mark_forward(mv.class_idx);
+            }
+        }
+
+        let incumbent = self.incumbent;
+        let mut head = 0usize;
+        while head < self.scratch.fwd_dirty.len() {
+            let cid = self.scratch.fwd_dirty[head];
+            head += 1;
+            for &p in incumbent.parents(cid) {
+                if self.scratch.fwd_dirty_flag[p] || !self.is_active(p) {
+                    continue;
+                }
+                if incumbent.children(self.selected(p)).contains(&cid) {
+                    self.mark_forward(p);
+                }
+            }
+        }
+    }
+
+    /// Classes whose consumers changed, and every active descendant of one.
+    fn collect_backward(&mut self) {
+        self.scratch.bwd_dirty.clear();
+        self.scratch.bwd_vals.clear();
+        let incumbent = self.incumbent;
+        for mv in self.candidate.moves {
+            self.mark_backward(mv.class_idx);
+            for &child in incumbent.children(incumbent.choice[mv.class_idx]) {
+                self.mark_backward(child);
+            }
+            for &child in incumbent.children(mv.alt_node) {
+                self.mark_backward(child);
+            }
+        }
+        for i in 0..self.scratch.enter_list.len() {
+            let cid = self.scratch.enter_list[i];
+            self.mark_backward(cid);
+            for &child in incumbent.children(self.selected(cid)) {
+                self.mark_backward(child);
+            }
+        }
+        for i in 0..self.scratch.leave_list.len() {
+            let cid = self.scratch.leave_list[i];
+            for &child in incumbent.children(incumbent.choice[cid]) {
+                self.mark_backward(child);
+            }
         }
 
         let mut head = 0usize;
-        while head < dscratch.fwd_dirty.len() {
-            let cid = dscratch.fwd_dirty[head];
+        while head < self.scratch.bwd_dirty.len() {
+            let cid = self.scratch.bwd_dirty[head];
             head += 1;
-            for &p in &bs.parents_buf[bs.class_parents[cid].clone()] {
-                if dscratch.fwd_dirty_flag[p] || !is_active(p) {
+            for &child in incumbent.children(self.selected(cid)) {
+                self.mark_backward(child);
+            }
+        }
+    }
+
+    /// `h_fwd` of `cid`: the incumbent's if clean, else recomputed once.
+    fn forward(&mut self, cid: usize) -> [f32; EMBED_DIM] {
+        let incumbent = self.incumbent;
+        if !self.scratch.fwd_dirty_flag[cid] {
+            return incumbent.state.class_h_fwd[incumbent.bs.orig_class[cid].index()];
+        }
+        if self.scratch.fwd_computed[cid] {
+            return self.scratch.fwd_vals[self.scratch.fwd_slot[cid]].1;
+        }
+        let node = self.selected(cid);
+        let tag = incumbent.tag(cid, node);
+        let CircuitMatrixIncremental { eval, vocab, cache } = *self.evaluator;
+        let mut pre = eval.tag_embedding(tag, vocab, cache);
+
+        match (tag, incumbent.children(node)) {
+            (NodeTag::Op(OpKind::Mul), &[x, y]) => {
+                let hx = self.forward(x);
+                let hy = self.forward(y);
+                let mut s = [0.0f32; EMBED_DIM];
+                let mut p = [0.0f32; EMBED_DIM];
+                for d in 0..EMBED_DIM {
+                    s[d] = hx[d] + hy[d];
+                    p[d] = hx[d] * hy[d];
+                }
+                matvec_add(&mut pre, &eval.w_bc, &s);
+                matvec_add(&mut pre, &eval.w_prod, &p);
+            }
+            (NodeTag::Op(OpKind::MulAdd), &[x, y, z]) => {
+                let hx = self.forward(x);
+                let hy = self.forward(y);
+                let hz = self.forward(z);
+                let mut s = [0.0f32; EMBED_DIM];
+                let mut p = [0.0f32; EMBED_DIM];
+                for d in 0..EMBED_DIM {
+                    s[d] = hx[d] + hy[d];
+                    p[d] = hx[d] * hy[d];
+                }
+                matvec_add(&mut pre, &eval.w_bc, &s);
+                matvec_add(&mut pre, &eval.w_prod, &p);
+                matvec_add(&mut pre, &eval.w_a, &hz);
+            }
+            (_, children) if !children.is_empty() => {
+                let mut sum_a = [0.0f32; EMBED_DIM];
+                for &j in children {
+                    let hj = self.forward(j);
+                    for d in 0..EMBED_DIM {
+                        sum_a[d] += hj[d];
+                    }
+                }
+                matvec_add(&mut pre, &eval.w_a, &sum_a);
+            }
+            _ => {}
+        }
+        let mut out = [0.0f32; EMBED_DIM];
+        for d in 0..EMBED_DIM {
+            out[d] = pre[d].tanh();
+        }
+        self.scratch.fwd_slot[cid] = self.scratch.fwd_vals.len();
+        self.scratch.fwd_vals.push((cid, out));
+        self.scratch.fwd_computed[cid] = true;
+        out
+    }
+
+    /// `h_bwd` of `cid`: the incumbent's if clean, else recomputed once.
+    fn backward(&mut self, cid: usize) -> [f32; EMBED_DIM] {
+        let incumbent = self.incumbent;
+        if !self.scratch.bwd_dirty_flag[cid] {
+            return incumbent.state.active_h_bwd[incumbent.active_slot(cid)];
+        }
+        if self.scratch.bwd_computed[cid] {
+            return self.scratch.bwd_vals[self.scratch.bwd_slot[cid]].1;
+        }
+        let CircuitMatrixIncremental { eval, vocab, cache } = *self.evaluator;
+        let tag = incumbent.tag(cid, self.selected(cid));
+        let mut pre = eval.tag_embedding(tag, vocab, cache);
+
+        let mut sum_at = [0.0f32; EMBED_DIM];
+        let mut sum_bct = [0.0f32; EMBED_DIM];
+        let mut has_at = false;
+        let mut has_bct = false;
+
+        for &p in incumbent.parents(cid) {
+            if !self.is_active(p) {
+                continue;
+            }
+            let parent_node = self.selected(p);
+            let pkids = incumbent.children(parent_node);
+            if !pkids.contains(&cid) {
+                continue;
+            }
+            let ptag = incumbent.tag(p, parent_node);
+            let hb_p = self.backward(p);
+            for (port, &c) in pkids.iter().enumerate() {
+                if c != cid {
                     continue;
                 }
-                let pn = sel_n(p);
-                if bs.children_buf[bs.node_children[pn].clone()].contains(&cid) {
-                    dscratch.fwd_dirty_flag[p] = true;
-                    dscratch.fwd_dirty.push(p);
-                }
-            }
-        }
-
-        #[allow(clippy::too_many_arguments)]
-        fn compute_fwd(
-            this: &CircuitMatrixIncremental<'_>,
-            egraph: &EGraph,
-            bs: &BitSlicedEGraph,
-            choice: &[usize],
-            mv: CompactMove,
-            state: &CircuitEGraphState,
-            cid: usize,
-            fwd_dirty_flag: &[bool],
-            fwd_computed: &mut [bool],
-            fwd_slot: &mut [usize],
-            fwd_vals: &mut Vec<(usize, [f32; EMBED_DIM])>,
-        ) -> [f32; EMBED_DIM] {
-            if !fwd_dirty_flag[cid] {
-                return state.class_h_fwd[bs.orig_class[cid].index()];
-            }
-            if fwd_computed[cid] {
-                return fwd_vals[fwd_slot[cid]].1;
-            }
-            let gn = if cid == mv.class_idx {
-                mv.alt_node
-            } else {
-                choice[cid]
-            };
-            let local = gn - bs.class_nodes[cid].start;
-            let node = egraph.nodes(bs.orig_class[cid]).nth(local);
-            let tag = enode_tag(node.expect("active circuit operand must have a selected e-node"));
-            let mut pre = this.eval.tag_embedding(tag, this.vocab, this.cache);
-            let kids = &bs.children_buf[bs.node_children[gn].clone()];
-
-            match (tag, kids) {
-                (NodeTag::Op(OpKind::Mul), &[x, y]) => {
-                    let hx = compute_fwd(
-                        this,
-                        egraph,
-                        bs,
-                        choice,
-                        mv,
-                        state,
-                        x,
-                        fwd_dirty_flag,
-                        fwd_computed,
-                        fwd_slot,
-                        fwd_vals,
-                    );
-                    let hy = compute_fwd(
-                        this,
-                        egraph,
-                        bs,
-                        choice,
-                        mv,
-                        state,
-                        y,
-                        fwd_dirty_flag,
-                        fwd_computed,
-                        fwd_slot,
-                        fwd_vals,
-                    );
-                    let mut s = [0.0f32; EMBED_DIM];
-                    let mut p = [0.0f32; EMBED_DIM];
-                    for d in 0..EMBED_DIM {
-                        s[d] = hx[d] + hy[d];
-                        p[d] = hx[d] * hy[d];
-                    }
-                    matvec_add(&mut pre, &this.eval.w_bc, &s);
-                    matvec_add(&mut pre, &this.eval.w_prod, &p);
-                }
-                (NodeTag::Op(OpKind::MulAdd), &[x, y, z]) => {
-                    let hx = compute_fwd(
-                        this,
-                        egraph,
-                        bs,
-                        choice,
-                        mv,
-                        state,
-                        x,
-                        fwd_dirty_flag,
-                        fwd_computed,
-                        fwd_slot,
-                        fwd_vals,
-                    );
-                    let hy = compute_fwd(
-                        this,
-                        egraph,
-                        bs,
-                        choice,
-                        mv,
-                        state,
-                        y,
-                        fwd_dirty_flag,
-                        fwd_computed,
-                        fwd_slot,
-                        fwd_vals,
-                    );
-                    let hz = compute_fwd(
-                        this,
-                        egraph,
-                        bs,
-                        choice,
-                        mv,
-                        state,
-                        z,
-                        fwd_dirty_flag,
-                        fwd_computed,
-                        fwd_slot,
-                        fwd_vals,
-                    );
-                    let mut s = [0.0f32; EMBED_DIM];
-                    let mut p = [0.0f32; EMBED_DIM];
-                    for d in 0..EMBED_DIM {
-                        s[d] = hx[d] + hy[d];
-                        p[d] = hx[d] * hy[d];
-                    }
-                    matvec_add(&mut pre, &this.eval.w_bc, &s);
-                    matvec_add(&mut pre, &this.eval.w_prod, &p);
-                    matvec_add(&mut pre, &this.eval.w_a, &hz);
-                }
-                (_, children) if !children.is_empty() => {
-                    let mut sum_a = [0.0f32; EMBED_DIM];
-                    for &j in children {
-                        let hj = compute_fwd(
-                            this,
-                            egraph,
-                            bs,
-                            choice,
-                            mv,
-                            state,
-                            j,
-                            fwd_dirty_flag,
-                            fwd_computed,
-                            fwd_slot,
-                            fwd_vals,
-                        );
-                        for d in 0..EMBED_DIM {
-                            sum_a[d] += hj[d];
-                        }
-                    }
-                    matvec_add(&mut pre, &this.eval.w_a, &sum_a);
-                }
-                _ => {}
-            }
-            let mut out = [0.0f32; EMBED_DIM];
-            for d in 0..EMBED_DIM {
-                out[d] = pre[d].tanh();
-            }
-            let idx = fwd_vals.len();
-            fwd_vals.push((cid, out));
-            fwd_slot[cid] = idx;
-            fwd_computed[cid] = true;
-            out
-        }
-
-        for i in 0..dscratch.fwd_dirty.len() {
-            let cid = dscratch.fwd_dirty[i];
-            let _ = compute_fwd(
-                self,
-                egraph,
-                bs,
-                choice,
-                mv,
-                state,
-                cid,
-                &dscratch.fwd_dirty_flag,
-                &mut dscratch.fwd_computed,
-                &mut dscratch.fwd_slot,
-                &mut dscratch.fwd_vals,
-            );
-        }
-
-        // 2. Collect backward dirty cone.
-        dscratch.bwd_dirty.clear();
-        dscratch.bwd_vals.clear();
-        let seed_bwd = |cid: usize, flag: &mut [bool], list: &mut Vec<usize>| {
-            if (scratch.class_active[cid] & bit) != 0 && !flag[cid] {
-                flag[cid] = true;
-                list.push(cid);
-            }
-        };
-        seed_bwd(
-            mv.class_idx,
-            &mut dscratch.bwd_dirty_flag,
-            &mut dscratch.bwd_dirty,
-        );
-        for &child in &bs.children_buf[bs.node_children[choice[mv.class_idx]].clone()] {
-            seed_bwd(child, &mut dscratch.bwd_dirty_flag, &mut dscratch.bwd_dirty);
-        }
-        for &child in &bs.children_buf[bs.node_children[mv.alt_node].clone()] {
-            seed_bwd(child, &mut dscratch.bwd_dirty_flag, &mut dscratch.bwd_dirty);
-        }
-        for i in 0..dscratch.enter_list.len() {
-            let cid = dscratch.enter_list[i];
-            seed_bwd(cid, &mut dscratch.bwd_dirty_flag, &mut dscratch.bwd_dirty);
-            for &child in &bs.children_buf[bs.node_children[sel_n(cid)].clone()] {
-                seed_bwd(child, &mut dscratch.bwd_dirty_flag, &mut dscratch.bwd_dirty);
-            }
-        }
-        for i in 0..dscratch.leave_list.len() {
-            let cid = dscratch.leave_list[i];
-            for &child in &bs.children_buf[bs.node_children[choice[cid]].clone()] {
-                seed_bwd(child, &mut dscratch.bwd_dirty_flag, &mut dscratch.bwd_dirty);
-            }
-        }
-
-        let mut bhead = 0usize;
-        while bhead < dscratch.bwd_dirty.len() {
-            let cid = dscratch.bwd_dirty[bhead];
-            bhead += 1;
-            let gn = sel_n(cid);
-            for &child in &bs.children_buf[bs.node_children[gn].clone()] {
-                if is_active(child) && !dscratch.bwd_dirty_flag[child] {
-                    dscratch.bwd_dirty_flag[child] = true;
-                    dscratch.bwd_dirty.push(child);
-                }
-            }
-        }
-
-        #[allow(clippy::too_many_arguments)]
-        fn compute_bwd(
-            this: &CircuitMatrixIncremental<'_>,
-            old_pos: &EGraphPosition<'_>,
-            bs: &BitSlicedEGraph,
-            choice: &[usize],
-            scratch: &BitSlicedScratch64,
-            mv: CompactMove,
-            bit: u64,
-            state: &CircuitEGraphState,
-            cid: usize,
-            bwd_dirty_flag: &[bool],
-            bwd_computed: &mut [bool],
-            bwd_slot: &mut [usize],
-            bwd_vals: &mut Vec<(usize, [f32; EMBED_DIM])>,
-        ) -> [f32; EMBED_DIM] {
-            if !bwd_dirty_flag[cid] {
-                let old_s = old_pos.active_slot[bs.orig_class[cid].index()];
-                return state.active_h_bwd[old_s];
-            }
-            if bwd_computed[cid] {
-                return bwd_vals[bwd_slot[cid]].1;
-            }
-            let egraph = old_pos.egraph;
-            let gn = if cid == mv.class_idx {
-                mv.alt_node
-            } else {
-                choice[cid]
-            };
-            let local = gn - bs.class_nodes[cid].start;
-            let node = egraph.nodes(bs.orig_class[cid]).nth(local);
-            let tag = enode_tag(node.expect("active circuit operand must have a selected e-node"));
-            let mut pre = this.eval.tag_embedding(tag, this.vocab, this.cache);
-
-            let mut sum_at = [0.0f32; EMBED_DIM];
-            let mut sum_bct = [0.0f32; EMBED_DIM];
-            let mut has_at = false;
-            let mut has_bct = false;
-
-            for &p in &bs.parents_buf[bs.class_parents[cid].clone()] {
-                if (scratch.class_active[p] & bit) == 0 {
-                    continue;
-                }
-                let pgn = if p == mv.class_idx {
-                    mv.alt_node
+                let sum = if ptag.channel(pkids.len(), port) == crate::factor_pgo::InputChannel::A {
+                    has_at = true;
+                    &mut sum_at
                 } else {
-                    choice[p]
+                    has_bct = true;
+                    &mut sum_bct
                 };
-                let pkids = &bs.children_buf[bs.node_children[pgn].clone()];
-                let count = pkids.iter().filter(|&&c| c == cid).count();
-                if count == 0 {
-                    continue;
-                }
-                let plocal = pgn - bs.class_nodes[p].start;
-                let pnode = egraph.nodes(bs.orig_class[p]).nth(plocal);
-                let ptag =
-                    enode_tag(pnode.expect("active circuit operand must have a selected e-node"));
-                let hb_p = compute_bwd(
-                    this,
-                    old_pos,
-                    bs,
-                    choice,
-                    scratch,
-                    mv,
-                    bit,
-                    state,
-                    p,
-                    bwd_dirty_flag,
-                    bwd_computed,
-                    bwd_slot,
-                    bwd_vals,
-                );
-                for (pos_idx, &c) in pkids.iter().enumerate() {
-                    if c != cid {
-                        continue;
-                    }
-                    if ptag.channel(pkids.len(), pos_idx) != crate::factor_pgo::InputChannel::A {
-                        has_bct = true;
-                        for d in 0..EMBED_DIM {
-                            sum_bct[d] += hb_p[d];
-                        }
-                    } else {
-                        has_at = true;
-                        for d in 0..EMBED_DIM {
-                            sum_at[d] += hb_p[d];
-                        }
-                    }
+                for d in 0..EMBED_DIM {
+                    sum[d] += hb_p[d];
                 }
             }
-            if has_at {
-                matvec_add(&mut pre, &this.eval.w_at, &sum_at);
-            }
-            if has_bct {
-                matvec_add(&mut pre, &this.eval.w_bct, &sum_bct);
-            }
-            let mut out = [0.0f32; EMBED_DIM];
-            for d in 0..EMBED_DIM {
-                out[d] = pre[d].tanh();
-            }
-            let idx = bwd_vals.len();
-            bwd_vals.push((cid, out));
-            bwd_slot[cid] = idx;
-            bwd_computed[cid] = true;
-            out
         }
-
-        for i in 0..dscratch.bwd_dirty.len() {
-            let cid = dscratch.bwd_dirty[i];
-            let _ = compute_bwd(
-                self,
-                old_pos,
-                bs,
-                choice,
-                scratch,
-                mv,
-                bit,
-                state,
-                cid,
-                &dscratch.bwd_dirty_flag,
-                &mut dscratch.bwd_computed,
-                &mut dscratch.bwd_slot,
-                &mut dscratch.bwd_vals,
-            );
+        if has_at {
+            matvec_add(&mut pre, &eval.w_at, &sum_at);
         }
+        if has_bct {
+            matvec_add(&mut pre, &eval.w_bct, &sum_bct);
+        }
+        let mut out = [0.0f32; EMBED_DIM];
+        for d in 0..EMBED_DIM {
+            out[d] = pre[d].tanh();
+        }
+        self.scratch.bwd_slot[cid] = self.scratch.bwd_vals.len();
+        self.scratch.bwd_vals.push((cid, out));
+        self.scratch.bwd_computed[cid] = true;
+        out
+    }
 
-        // 3. Pure O(|dirty| + |leave|) readout delta!
+    /// The candidate's summed cost, once both cones are recomputed.
+    fn total_cost(&self) -> f32 {
+        let Self {
+            evaluator,
+            incumbent,
+            scratch,
+            ..
+        } = self;
+        let state = incumbent.state;
         let mut new_total = state.total_cost;
-        for &cid in &dscratch.leave_list {
-            let old_s = old_pos.active_slot[bs.orig_class[cid].index()];
+        for &cid in &scratch.leave_list {
+            let old_s = incumbent.active_slot(cid);
             if old_s != usize::MAX {
                 new_total -= softplus(state.active_node_z[old_s]);
             }
         }
-        for &cid in &dscratch.fwd_dirty {
-            let old_s = old_pos.active_slot[bs.orig_class[cid].index()];
+        for &cid in &scratch.fwd_dirty {
+            let old_s = incumbent.active_slot(cid);
             if old_s != usize::MAX {
                 new_total -= softplus(state.active_node_z[old_s]);
             }
-            let hf = &dscratch.fwd_vals[dscratch.fwd_slot[cid]].1;
-            let hb = if dscratch.bwd_dirty_flag[cid] {
-                &dscratch.bwd_vals[dscratch.bwd_slot[cid]].1
+            let hf = &scratch.fwd_vals[scratch.fwd_slot[cid]].1;
+            let hb = if scratch.bwd_dirty_flag[cid] {
+                &scratch.bwd_vals[scratch.bwd_slot[cid]].1
             } else {
                 &state.active_h_bwd[old_s]
             };
-            new_total += softplus(self.eval_node_z(hf, hb));
+            new_total += softplus(evaluator.eval_node_z(hf, hb));
         }
-        for &cid in &dscratch.bwd_dirty {
-            if dscratch.fwd_dirty_flag[cid] {
+        for &cid in &scratch.bwd_dirty {
+            if scratch.fwd_dirty_flag[cid] {
                 continue;
             }
-            let old_s = old_pos.active_slot[bs.orig_class[cid].index()];
+            let old_s = incumbent.active_slot(cid);
             if old_s != usize::MAX {
                 new_total -= softplus(state.active_node_z[old_s]);
             }
-            let hf = &state.class_h_fwd[bs.orig_class[cid].index()];
-            let hb = &dscratch.bwd_vals[dscratch.bwd_slot[cid]].1;
-            new_total += softplus(self.eval_node_z(hf, hb));
+            let hf = &state.class_h_fwd[incumbent.bs.orig_class[cid].index()];
+            let hb = &scratch.bwd_vals[scratch.bwd_slot[cid]].1;
+            new_total += softplus(evaluator.eval_node_z(hf, hb));
         }
+        new_total
+    }
 
-        // 4. Reset ONLY the touched dirty flags (O(|fwd_dirty| + |bwd_dirty|))!
-        for &cid in &dscratch.fwd_dirty {
-            dscratch.fwd_dirty_flag[cid] = false;
-            dscratch.fwd_computed[cid] = false;
-            dscratch.fwd_slot[cid] = usize::MAX;
+    /// Reset only the entries this candidate touched.
+    fn reset(&mut self) {
+        let scratch = &mut *self.scratch;
+        for &cid in &scratch.fwd_dirty {
+            scratch.fwd_dirty_flag[cid] = false;
+            scratch.fwd_computed[cid] = false;
+            scratch.fwd_slot[cid] = usize::MAX;
         }
-        for &cid in &dscratch.bwd_dirty {
-            dscratch.bwd_dirty_flag[cid] = false;
-            dscratch.bwd_computed[cid] = false;
-            dscratch.bwd_slot[cid] = usize::MAX;
+        for &cid in &scratch.bwd_dirty {
+            scratch.bwd_dirty_flag[cid] = false;
+            scratch.bwd_computed[cid] = false;
+            scratch.bwd_slot[cid] = usize::MAX;
         }
-
-        let new_pred = (new_total.max(0.0) + LOG_TIME_EPS).ln();
-        f64::from(new_pred - state.pred)
+        for mv in self.candidate.moves {
+            scratch.override_node[mv.class_idx] = usize::MAX;
+        }
     }
 }
 
@@ -2127,14 +1582,13 @@ pub fn run_differentiable_hill_climb<'g, E: DifferentiableEvaluator>(
     egraph: &'g EGraph,
     root: EClassId,
     evaluator: &E,
-    verify_k: usize,
-    max_steps: usize,
+    search: ShortlistSearch,
 ) -> (EGraphPosition<'g>, f64, usize) {
     let mut pos = EGraphPosition::bootstrap(egraph, root);
     let mut state = evaluator.init(&pos);
     let mut steps = 0usize;
 
-    for _ in 0..max_steps {
+    for _ in 0..search.max_steps {
         let grad = evaluator.gradient(&pos, &state);
         let mut ranked: Vec<(f32, Move)> = pos
             .legal_moves()
@@ -2152,7 +1606,7 @@ pub fn run_differentiable_hill_climb<'g, E: DifferentiableEvaluator>(
 
         let mut best_delta = 0.0f64;
         let mut best_mv: Option<Move> = None;
-        for &(_, mv) in ranked.iter().take(verify_k) {
+        for &(_, mv) in ranked.iter().take(search.verify_k) {
             if let Some(d) = evaluator.delta(&pos, &state, mv)
                 && d < best_delta
             {
@@ -2237,17 +1691,26 @@ pub enum CandidatePolicy {
     Random(u64),
 }
 
-/// Select up to `max_n` distinct-e-class candidate moves according to `policy`.
-#[allow(clippy::too_many_arguments)]
-fn select_distinct_candidates(
-    pos: &EGraphPosition<'_>,
-    state: &CircuitEGraphState,
-    evaluator: &CircuitMatrixIncremental<'_>,
-    bs: &BitSlicedEGraph,
-    max_n: usize,
+/// One draw of candidate moves: up to `max_n` of them, by `policy`.
+struct CandidateDraw {
     policy: CandidatePolicy,
-    step_idx: usize,
+    max_n: usize,
+    /// The search step drawing, which varies a random draw between steps.
+    step: usize,
+}
+
+/// Select distinct-e-class candidate moves from `incumbent`.
+fn select_distinct_candidates(
+    evaluator: &CircuitMatrixIncremental<'_>,
+    incumbent: &Incumbent<'_, '_>,
+    draw: CandidateDraw,
 ) -> Vec<CompactMove> {
+    let Incumbent { pos, state, bs, .. } = *incumbent;
+    let CandidateDraw {
+        policy,
+        max_n,
+        step,
+    } = draw;
     let egraph = pos.egraph;
     let legal = pos.legal_moves();
     if legal.is_empty() {
@@ -2273,8 +1736,7 @@ fn select_distinct_candidates(
 
     match policy {
         CandidatePolicy::Random(seed) => {
-            let mut rng =
-                seed.wrapping_add((step_idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)) | 1;
+            let mut rng = seed.wrapping_add((step as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)) | 1;
             let mut pool: Vec<CompactMove> = legal.into_iter().filter_map(to_compact).collect();
             for i in (1..pool.len()).rev() {
                 rng ^= rng << 13;
@@ -2334,22 +1796,62 @@ fn select_distinct_candidates(
     chosen
 }
 
+/// Where an extraction search begins.
+pub struct ExtractionStart<'g> {
+    pub egraph: &'g EGraph,
+    pub root: EClassId,
+    /// The extraction to improve (e.g. the production DP's).
+    pub initial: Extraction<'g>,
+}
+
+/// How a compound-move search draws its moves, and when it gives up.
+#[derive(Clone, Copy, Debug)]
+pub struct CompoundSearch {
+    pub policy: CandidatePolicy,
+    pub max_steps: usize,
+}
+
+/// What a quadratic search does with the pairs it has priced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairUse {
+    /// Commit the best single move or pair.
+    BestOfPairs,
+    /// Extrapolate the quadratic model to larger subsets, and price those too.
+    Extrapolate,
+}
+
+/// A compound search over singletons and pairs.
+#[derive(Clone, Copy, Debug)]
+pub struct QuadraticSearch {
+    pub compound: CompoundSearch,
+    pub pairs: PairUse,
+}
+
+/// How many gradient-ranked moves a first-order search prices exactly per
+/// step, and how many steps it takes.
+#[derive(Clone, Copy, Debug)]
+pub struct ShortlistSearch {
+    pub verify_k: usize,
+    pub max_steps: usize,
+}
+
 /// **Experiment 8A — Exhaustive 9-Move ($2^9 = 512$) Exact Combinatorial Extractor.**
 ///
 /// Starts from `initial` (e.g. Production DP), selects up to 9 distinct-class
 /// moves per step, encodes all $2^9 = 512$ subsets into ONE 512-lane bit-sliced
-/// structural pass, evaluates all acyclic subsets via zero-alloc `delta_from_compound_512`,
+/// structural pass, evaluates all acyclic subsets via zero-alloc `candidate_delta`,
 /// and commits the best improving compound move atomically.
-#[allow(clippy::too_many_arguments)]
 pub fn run_exhaustive_9_extraction<'g>(
-    egraph: &'g EGraph,
-    root: EClassId,
-    initial: Extraction<'g>,
+    start: ExtractionStart<'g>,
     evaluator: &CircuitMatrixIncremental<'_>,
-    policy: CandidatePolicy,
-    max_steps: usize,
+    search: CompoundSearch,
 ) -> (EGraphPosition<'g>, f64, HigherOrderStats) {
     use std::time::Instant;
+    let ExtractionStart {
+        egraph,
+        root,
+        initial,
+    } = start;
     let mut stats = HigherOrderStats::default();
 
     let t0 = Instant::now();
@@ -2367,9 +1869,20 @@ pub fn run_exhaustive_9_extraction<'g>(
 
     let mut subset_buf: Vec<CompactMove> = Vec::with_capacity(9);
 
-    for step in 0..max_steps {
+    for step in 0..search.max_steps {
         let tg = Instant::now();
-        let moves = select_distinct_candidates(&pos, &state, evaluator, &bs, 9, policy, step);
+        let incumbent = Incumbent {
+            pos: &pos,
+            state: &state,
+            bs: &bs,
+            choice: &choice,
+        };
+        let draw = CandidateDraw {
+            policy: search.policy,
+            max_n: 9,
+            step,
+        };
+        let moves = select_distinct_candidates(evaluator, &incumbent, draw);
         stats.grad_screen_us += tg.elapsed().as_nanos() as f64 / 1000.0;
         let n = moves.len();
         if n == 0 {
@@ -2377,9 +1890,13 @@ pub fn run_exhaustive_9_extraction<'g>(
         }
 
         let tb = Instant::now();
-        let (num_lanes, lane_masks) = truth_table_masks(n);
-        let valid_mask =
-            bs.eval_compound_batch_512(&choice, &moves, &lane_masks, num_lanes, &mut scratch);
+        let lanes = truth_table_masks(n);
+        let batch = CompoundBatch {
+            choice: &choice,
+            moves: &moves,
+            lanes: &lanes,
+        };
+        let valid_mask = bs.eval_compound_batch_512(&batch, &mut scratch);
         stats.structural_batches += 1;
         stats.bitsliced_us += tb.elapsed().as_nanos() as f64 / 1000.0;
 
@@ -2388,7 +1905,7 @@ pub fn run_exhaustive_9_extraction<'g>(
         let mut best_delta = -1e-6f64;
         let mut best_lane = 0usize;
 
-        for lane in 1..num_lanes {
+        for lane in 1..lanes.count {
             if !valid_mask.bit(lane) {
                 stats.rejected_cyclic += 1;
                 continue;
@@ -2400,15 +1917,14 @@ pub fn run_exhaustive_9_extraction<'g>(
                     subset_buf.push(mv);
                 }
             }
-            let d = evaluator.delta_from_compound_512(
-                &pos,
-                &state,
-                &bs,
-                &choice,
-                &scratch,
+            let d = evaluator.candidate_delta(
+                &incumbent,
+                &Candidate {
+                    moves: &subset_buf,
+                    structure: &scratch,
+                    lane,
+                },
                 &mut dscratch,
-                &subset_buf,
-                lane,
             );
             stats.neural_evals += 1;
             if subset_buf.len() == 1 {
@@ -2475,7 +1991,7 @@ pub fn run_exhaustive_9_extraction<'g>(
 }
 
 /// **Experiment 8B — Quadratic Interpolation over 31 Moves ($1 + 31 + 465 = 497$ lanes)**
-/// (and when `extrapolate_quadratic == false`, **Best-of-Pairs Lookahead**).
+/// (and under [`PairUse::BestOfPairs`], **Best-of-Pairs Lookahead**).
 ///
 /// Recovers exact Möbius-inversion coefficients:
 ///   `a_i = ΔT(e_i)`
@@ -2484,17 +2000,17 @@ pub fn run_exhaustive_9_extraction<'g>(
 /// incremental bit-flip coordinate descent, validates proposed compound
 /// combinations in ONE 512-lane bit-sliced pass + exact neural delta, and logs
 /// quadratic prediction error and trust-region ratio `ρ`.
-#[allow(clippy::too_many_arguments)]
 pub fn run_quadratic_31_extraction<'g>(
-    egraph: &'g EGraph,
-    root: EClassId,
-    initial: Extraction<'g>,
+    start: ExtractionStart<'g>,
     evaluator: &CircuitMatrixIncremental<'_>,
-    policy: CandidatePolicy,
-    extrapolate_quadratic: bool,
-    max_steps: usize,
+    search: QuadraticSearch,
 ) -> (EGraphPosition<'g>, f64, HigherOrderStats) {
     use std::time::Instant;
+    let ExtractionStart {
+        egraph,
+        root,
+        initial,
+    } = start;
     let mut stats = HigherOrderStats::default();
 
     let t0 = Instant::now();
@@ -2510,9 +2026,20 @@ pub fn run_quadratic_31_extraction<'g>(
     let mut dscratch = DeltaScratch::new(bs.num_classes());
     stats.bs_build_us += t1.elapsed().as_nanos() as f64 / 1000.0;
 
-    for step in 0..max_steps {
+    for step in 0..search.compound.max_steps {
         let tg = Instant::now();
-        let moves = select_distinct_candidates(&pos, &state, evaluator, &bs, 31, policy, step);
+        let incumbent = Incumbent {
+            pos: &pos,
+            state: &state,
+            bs: &bs,
+            choice: &choice,
+        };
+        let draw = CandidateDraw {
+            policy: search.compound.policy,
+            max_n: 31,
+            step,
+        };
+        let moves = select_distinct_candidates(evaluator, &incumbent, draw);
         stats.grad_screen_us += tg.elapsed().as_nanos() as f64 / 1000.0;
         let n = moves.len();
         if n == 0 {
@@ -2520,9 +2047,13 @@ pub fn run_quadratic_31_extraction<'g>(
         }
 
         let tb = Instant::now();
-        let (num_lanes, lane_masks, pairs) = quadratic_masks(n);
-        let valid_mask =
-            bs.eval_compound_batch_512(&choice, &moves, &lane_masks, num_lanes, &mut scratch);
+        let (lanes, pairs) = quadratic_masks(n);
+        let batch = CompoundBatch {
+            choice: &choice,
+            moves: &moves,
+            lanes: &lanes,
+        };
+        let valid_mask = bs.eval_compound_batch_512(&batch, &mut scratch);
         stats.structural_batches += 1;
         stats.bitsliced_us += tb.elapsed().as_nanos() as f64 / 1000.0;
 
@@ -2539,15 +2070,14 @@ pub fn run_quadratic_31_extraction<'g>(
                 continue;
             }
             stats.valid_combinations += 1;
-            let d = evaluator.delta_sum_from_compound_512(
-                &pos,
-                &state,
-                &bs,
-                &choice,
-                &scratch,
+            let d = evaluator.candidate_delta_sum(
+                &incumbent,
+                &Candidate {
+                    moves: &[moves[i]],
+                    structure: &scratch,
+                    lane,
+                },
                 &mut dscratch,
-                &[moves[i]],
-                lane,
             );
             stats.neural_evals += 1;
             a[i] = Some(d);
@@ -2566,15 +2096,14 @@ pub fn run_quadratic_31_extraction<'g>(
                 continue;
             }
             stats.valid_combinations += 1;
-            let d_ij = evaluator.delta_sum_from_compound_512(
-                &pos,
-                &state,
-                &bs,
-                &choice,
-                &scratch,
+            let d_ij = evaluator.candidate_delta_sum(
+                &incumbent,
+                &Candidate {
+                    moves: &[moves[i], moves[j]],
+                    structure: &scratch,
+                    lane,
+                },
                 &mut dscratch,
-                &[moves[i], moves[j]],
-                lane,
             );
             stats.neural_evals += 1;
             if let (Some(ai), Some(aj)) = (a[i], a[j]) {
@@ -2594,7 +2123,7 @@ pub fn run_quadratic_31_extraction<'g>(
 
         // Optimize quadratic pseudo-Boolean model `T̃(x) = Σ a_i x_i + Σ_{i<j} b_{ij} x_i x_j`
         // via multi-start incremental bit-flip coordinate descent!
-        if extrapolate_quadratic && n >= 3 {
+        if search.pairs == PairUse::Extrapolate && n >= 3 {
             let ti = Instant::now();
             let mut proposals: Vec<(u32, f64)> = Vec::new();
             let valid_i: Vec<usize> = (0..n).filter(|&i| a[i].is_some()).collect();
@@ -2687,19 +2216,24 @@ pub fn run_quadratic_31_extraction<'g>(
             // Validate ALL proposed compound subsets in ONE 512-lane bit-sliced pass!
             if !proposals.is_empty() {
                 let tb2 = Instant::now();
-                let v_lanes = proposals.len() + 1;
-                let mut v_masks = vec![BitMask::ZERO; n];
+                let mut v_lanes = SubsetLanes {
+                    count: proposals.len() + 1,
+                    masks: vec![BitMask::ZERO; n],
+                };
                 for (p_idx, &(bits, _)) in proposals.iter().enumerate() {
                     let lane = p_idx + 1;
-                    #[allow(clippy::needless_range_loop)]
-                    for i in 0..n {
+                    for (i, mask) in v_lanes.masks.iter_mut().enumerate() {
                         if (bits & (1u32 << i)) != 0 {
-                            v_masks[i].set_bit(lane);
+                            mask.set_bit(lane);
                         }
                     }
                 }
-                let v_valid =
-                    bs.eval_compound_batch_512(&choice, &moves, &v_masks, v_lanes, &mut scratch);
+                let v_batch = CompoundBatch {
+                    choice: &choice,
+                    moves: &moves,
+                    lanes: &v_lanes,
+                };
+                let v_valid = bs.eval_compound_batch_512(&v_batch, &mut scratch);
                 stats.structural_batches += 1;
                 stats.bitsliced_us += tb2.elapsed().as_nanos() as f64 / 1000.0;
 
@@ -2713,21 +2247,19 @@ pub fn run_quadratic_31_extraction<'g>(
                     }
                     stats.valid_combinations += 1;
                     subset_buf.clear();
-                    #[allow(clippy::needless_range_loop)]
-                    for i in 0..n {
+                    for (i, &mv) in moves.iter().enumerate() {
                         if (bits & (1u32 << i)) != 0 {
-                            subset_buf.push(moves[i]);
+                            subset_buf.push(mv);
                         }
                     }
-                    let actual_delta = evaluator.delta_sum_from_compound_512(
-                        &pos,
-                        &state,
-                        &bs,
-                        &choice,
-                        &scratch,
+                    let actual_delta = evaluator.candidate_delta_sum(
+                        &incumbent,
+                        &Candidate {
+                            moves: &subset_buf,
+                            structure: &scratch,
+                            lane,
+                        },
                         &mut dscratch,
-                        &subset_buf,
-                        lane,
                     );
                     stats.neural_evals += 1;
                     stats.quad_pred_abs_err_sum += (pred_delta - actual_delta).abs();
@@ -2795,18 +2327,19 @@ pub fn run_quadratic_31_extraction<'g>(
 
 /// First-order gradient-guided neural hill climber starting from an arbitrary
 /// `initial` [`Extraction`] (e.g. Production DP), returning [`HigherOrderStats`]
-#[allow(clippy::too_many_arguments)]
 /// for direct apples-to-apples comparison with Exp 8A and Exp 8B.
 #[must_use]
 pub fn run_first_order_from_extraction<'g>(
-    egraph: &'g EGraph,
-    root: EClassId,
-    initial: Extraction<'g>,
+    start: ExtractionStart<'g>,
     evaluator: &CircuitMatrixIncremental<'_>,
-    verify_k: usize,
-    max_steps: usize,
+    search: ShortlistSearch,
 ) -> (EGraphPosition<'g>, f64, HigherOrderStats) {
     use std::time::Instant;
+    let ExtractionStart {
+        egraph,
+        root,
+        initial,
+    } = start;
     let mut stats = HigherOrderStats::default();
 
     let t0 = Instant::now();
@@ -2822,10 +2355,10 @@ pub fn run_first_order_from_extraction<'g>(
     let mut dscratch = DeltaScratch::new(bs.num_classes());
     stats.bs_build_us += t1.elapsed().as_nanos() as f64 / 1000.0;
 
-    let batch_k = verify_k.min(63);
+    let batch_k = search.verify_k.min(63);
     let mut compact_batch = Vec::with_capacity(batch_k);
 
-    for _ in 0..max_steps {
+    for _ in 0..search.max_steps {
         let tg = Instant::now();
         let grad = evaluator.gradient(&pos, &state);
         let mut ranked: Vec<(f32, Move)> = pos
@@ -2859,6 +2392,12 @@ pub fn run_first_order_from_extraction<'g>(
         stats.grad_screen_us += tg.elapsed().as_nanos() as f64 / 1000.0;
 
         let tb = Instant::now();
+        let incumbent = Incumbent {
+            pos: &pos,
+            state: &state,
+            bs: &bs,
+            choice: &choice,
+        };
         let valid_mask = bs.eval_batch_structural_u64(&choice, &compact_batch, &mut scratch);
         stats.structural_batches += 1;
         stats.bitsliced_us += tb.elapsed().as_nanos() as f64 / 1000.0;
@@ -2873,15 +2412,14 @@ pub fn run_first_order_from_extraction<'g>(
                 continue;
             }
             stats.valid_combinations += 1;
-            let d = evaluator.delta_from_bitsliced_u64(
-                &pos,
-                &state,
-                &bs,
-                &choice,
-                &scratch,
+            let d = evaluator.candidate_delta(
+                &incumbent,
+                &Candidate {
+                    moves: &[cmv],
+                    structure: &scratch,
+                    lane,
+                },
                 &mut dscratch,
-                cmv,
-                lane,
             );
             stats.neural_evals += 1;
             if d < best_delta {
@@ -2952,8 +2490,7 @@ pub fn run_bitsliced_differentiable_hill_climb_profiled<'g>(
     egraph: &'g EGraph,
     root: EClassId,
     evaluator: &CircuitMatrixIncremental<'_>,
-    verify_k: usize,
-    max_steps: usize,
+    search: ShortlistSearch,
 ) -> (EGraphPosition<'g>, f64, HillClimbProfile) {
     use std::time::Instant;
     let mut prof = HillClimbProfile::default();
@@ -2971,10 +2508,10 @@ pub fn run_bitsliced_differentiable_hill_climb_profiled<'g>(
     let mut dscratch = DeltaScratch::new(bs.num_classes());
     prof.bs_build_us += t1.elapsed().as_nanos() as f64 / 1000.0;
 
-    let batch_k = verify_k.min(63);
+    let batch_k = search.verify_k.min(63);
     let mut compact_batch = Vec::with_capacity(batch_k);
 
-    for _ in 0..max_steps {
+    for _ in 0..search.max_steps {
         let tg = Instant::now();
         let grad = evaluator.gradient(&pos, &state);
         let mut ranked: Vec<(f32, Move)> = pos
@@ -3009,6 +2546,12 @@ pub fn run_bitsliced_differentiable_hill_climb_profiled<'g>(
         prof.grad_screen_us += tg.elapsed().as_nanos() as f64 / 1000.0;
 
         let tb = Instant::now();
+        let incumbent = Incumbent {
+            pos: &pos,
+            state: &state,
+            bs: &bs,
+            choice: &choice,
+        };
         let valid_mask = bs.eval_batch_structural_u64(&choice, &compact_batch, &mut scratch);
         prof.bitsliced_us += tb.elapsed().as_nanos() as f64 / 1000.0;
 
@@ -3022,15 +2565,14 @@ pub fn run_bitsliced_differentiable_hill_climb_profiled<'g>(
                 continue;
             }
             prof.valid_candidates += 1;
-            let d = evaluator.delta_from_bitsliced_u64(
-                &pos,
-                &state,
-                &bs,
-                &choice,
-                &scratch,
+            let d = evaluator.candidate_delta(
+                &incumbent,
+                &Candidate {
+                    moves: &[cmv],
+                    structure: &scratch,
+                    lane,
+                },
                 &mut dscratch,
-                cmv,
-                lane,
             );
             if d < best_delta {
                 best_delta = d;
@@ -3073,7 +2615,7 @@ pub fn run_bitsliced_differentiable_hill_climb_profiled<'g>(
 ///    evaluates up to **63** shortlisted moves simultaneously — exact cycle check,
 ///    exact active reachability, exact entering/leaving sets!
 /// 3. **ZERO `pos.try_apply(mv)` and ZERO heap allocations on candidate moves!**
-///    Calls `delta_from_bitsliced_u64` directly on the packed `u64` bitmasks.
+///    Calls `candidate_delta` directly on the packed `u64` bitmasks.
 /// 4. Truly incremental `apply_incremental` updates only the dirty cone and
 ///    affected `enode_h_fwd` entries ONCE per accepted step!
 #[must_use]
@@ -3081,12 +2623,10 @@ pub fn run_bitsliced_differentiable_hill_climb<'g>(
     egraph: &'g EGraph,
     root: EClassId,
     evaluator: &CircuitMatrixIncremental<'_>,
-    verify_k: usize,
-    max_steps: usize,
+    search: ShortlistSearch,
 ) -> (EGraphPosition<'g>, f64, usize) {
-    let (pos, cost, prof) = run_bitsliced_differentiable_hill_climb_profiled(
-        egraph, root, evaluator, verify_k, max_steps,
-    );
+    let (pos, cost, prof) =
+        run_bitsliced_differentiable_hill_climb_profiled(egraph, root, evaluator, search);
     (pos, cost, prof.steps)
 }
 
@@ -3248,19 +2788,24 @@ mod tests {
         let mut scratch64 = BitSlicedScratch64::new(bs.num_classes(), bs.num_nodes());
         let mut dscratch = DeltaScratch::new(bs.num_classes());
         for chunk in cmoves.chunks(63) {
+            let incumbent = Incumbent {
+                pos: &pos,
+                state: &cm_state,
+                bs: &bs,
+                choice: &choice,
+            };
             let valid_mask = bs.eval_batch_structural_u64(&choice, chunk, &mut scratch64);
             for (i, &cmv) in chunk.iter().enumerate() {
                 let lane = i + 1;
                 if ((valid_mask >> lane) & 1) != 0 {
-                    let bs_delta = cm.delta_from_bitsliced_u64(
-                        &pos,
-                        &cm_state,
-                        &bs,
-                        &choice,
-                        &scratch64,
+                    let bs_delta = cm.candidate_delta(
+                        &incumbent,
+                        &Candidate {
+                            moves: &[cmv],
+                            structure: &scratch64,
+                            lane,
+                        },
                         &mut dscratch,
-                        cmv,
-                        lane,
                     );
                     let scalar_mv = Move {
                         class: cmv.orig_class,
@@ -3287,10 +2832,14 @@ mod tests {
             scratch64.clear_touched(&choice, chunk);
         }
 
+        let search = ShortlistSearch {
+            verify_k: 8,
+            max_steps: 12,
+        };
         let (final_pos, final_cost, _steps) =
-            run_differentiable_hill_climb(&egraph, root, &cm, 8, 12);
+            run_differentiable_hill_climb(&egraph, root, &cm, search);
         let (bs_pos, bs_cost, _bs_steps) =
-            run_bitsliced_differentiable_hill_climb(&egraph, root, &cm, 8, 12);
+            run_bitsliced_differentiable_hill_climb(&egraph, root, &cm, search);
         assert!(final_cost <= cm.cost(&cm_state) + 1e-6);
         assert!(
             (bs_cost - final_cost).abs() < 1e-5,
@@ -3330,14 +2879,24 @@ mod tests {
         }
         assert!(distinct.len() >= 3, "need at least 3 distinct-class moves");
 
-        let (num_lanes, lane_masks) = truth_table_masks(distinct.len());
+        let lanes = truth_table_masks(distinct.len());
+        let incumbent = Incumbent {
+            pos: &pos,
+            state: &state,
+            bs: &bs,
+            choice: &choice,
+        };
         let mut scratch = BitSlicedScratch::new(bs.num_classes(), bs.num_nodes());
         let mut dscratch = DeltaScratch::new(bs.num_classes());
-        let valid_mask =
-            bs.eval_compound_batch_512(&choice, &distinct, &lane_masks, num_lanes, &mut scratch);
+        let batch = CompoundBatch {
+            choice: &choice,
+            moves: &distinct,
+            lanes: &lanes,
+        };
+        let valid_mask = bs.eval_compound_batch_512(&batch, &mut scratch);
 
         let mut checked_compound = 0usize;
-        for lane in 1..num_lanes {
+        for lane in 1..lanes.count {
             let subset_cmv: Vec<CompactMove> = (0..distinct.len())
                 .filter(|&i| (lane & (1 << i)) != 0)
                 .map(|i| distinct[i])
@@ -3358,15 +2917,14 @@ mod tests {
                 subset_cmv.len()
             );
             if let Some(next) = next_opt {
-                let inc_delta = cm.delta_from_compound_512(
-                    &pos,
-                    &state,
-                    &bs,
-                    &choice,
-                    &scratch,
+                let inc_delta = cm.candidate_delta(
+                    &incumbent,
+                    &Candidate {
+                        moves: &subset_cmv,
+                        structure: &scratch,
+                        lane,
+                    },
                     &mut dscratch,
-                    &subset_cmv,
-                    lane,
                 );
                 let full_state = cm.compute_full_state(&next);
                 let full_delta = f64::from(full_state.pred - state.pred);

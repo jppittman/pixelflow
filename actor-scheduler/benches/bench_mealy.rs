@@ -33,9 +33,9 @@ fn capacity(messages: usize) -> usize {
 /// Deliberately not `Copy`: a real payload moves, and a `Copy` payload would let the
 /// optimiser elide work that a real one cannot.
 #[derive(Debug)]
-struct Render(#[allow(dead_code)] u8);
+struct Render(#[expect(dead_code, reason = "the payload is moved, never read")] u8);
 #[derive(Debug)]
-struct Echo(#[allow(dead_code)] u8);
+struct Echo(#[expect(dead_code, reason = "the payload is moved, never read")] u8);
 
 // ────────────────────────────────────────────────────────────────────────────
 // 1. Dispatch: one actor, one thread

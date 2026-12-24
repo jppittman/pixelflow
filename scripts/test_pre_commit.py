@@ -87,6 +87,7 @@ class PreCommitIndexSnapshotTests(unittest.TestCase):
             "check-intent.sh",
             "check-emit-boundary.sh",
             "check-doc-paths.sh",
+            "check-signatures.sh",
         ):
             p = self.repo / "scripts" / stub
             p.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")

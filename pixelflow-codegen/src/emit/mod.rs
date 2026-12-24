@@ -61,6 +61,7 @@ mod asm;
 mod avx2;
 mod avx512;
 mod build;
+mod call;
 mod encoded;
 mod executable;
 mod regalloc;
@@ -74,6 +75,7 @@ mod x86_64;
 #[cfg(feature = "schedule-experiment")]
 pub use crate::pipeline::compile_term_with_schedule;
 pub use crate::pipeline::{compile, compile_term};
+pub use call::CallContext;
 pub use executable::{CompiledKernel, Page, StaticKernel};
 pub use traffic::{EmitTraffic, ScopeTraffic, Trips};
 
@@ -532,6 +534,13 @@ struct Entry {
     pitch: Value<Integer>,
 }
 
+/// One sample's place in the lattice, as exact indices.
+#[derive(Copy, Clone, Debug)]
+struct Cell {
+    row: Value<Integer>,
+    col: Value<Integer>,
+}
+
 /// One surviving fold's loop: a contiguous run of blocks from `head` to the
 /// one block that branches back to it.
 struct Loop {
@@ -669,13 +678,7 @@ trait IsaBackend: Sized + 'static {
         edges: Edges,
     );
     /// Starting output address of a column sweep within a pitched row.
-    fn address(
-        b: &mut build::Builder<Self>,
-        out: Value<Pointer>,
-        pitch: Value<Integer>,
-        row: Value<Integer>,
-        col: Value<Integer>,
-    ) -> Value<Pointer>;
+    fn address(b: &mut build::Builder<Self>, entry: Entry, cell: Cell) -> Value<Pointer>;
     /// Write the live lanes and return the address after them.
     fn store(
         b: &mut build::Builder<Self>,
@@ -826,10 +829,10 @@ pub(crate) fn machine<P, F, M>(
 ) -> Result<Machine, CompileError>
 where
     P: Pass<Output = ScopedSchedule<Flow>>,
-    F: FnOnce(u32, OpSet) -> P,
+    F: FnOnce(u32, crate::schedule::Native) -> P,
     M: Prices,
 {
-    let front = |lanes| front(lanes, native_ops(target));
+    let front = |lanes| front(lanes, native_schedule(target));
     match target.isa() {
         Isa::Avx2 => compile_on::<avx2::Avx2, P, _, _>(front, input, prices),
         Isa::Avx512 => compile_on::<avx512::Avx512, P, _, _>(front, input, prices),
@@ -880,6 +883,17 @@ pub(crate) fn vector_bytes(isa: Isa) -> usize {
         Isa::Avx2 => avx2::Avx2::FILE.vector_bytes() as usize,
         Isa::Avx512 => avx512::Avx512::FILE.vector_bytes() as usize,
         Isa::Neon => aarch64::Neon::FILE.vector_bytes() as usize,
+    }
+}
+
+pub(crate) fn native_schedule(target: isa::Target) -> crate::schedule::Native {
+    use crate::program::XorLayout;
+    crate::schedule::Native {
+        ops: native_ops(target),
+        xor: match target.isa() {
+            Isa::Neon => XorLayout::Nibbles,
+            Isa::Avx2 | Isa::Avx512 => XorLayout::Rows,
+        },
     }
 }
 
@@ -1021,7 +1035,7 @@ mod tests {
     ) -> Result<CompileResult, CompileError> {
         let scoped = Nest.then(Own).then(Layout);
         let lowered = crate::schedule::legalization(shape, lanes_of::<B>(), B::NATIVE)
-            .then(crate::schedule::Lower)
+            .then(crate::schedule::Lower(crate::program::XorLayout::Rows))
             .run(term)
             .expect("legalize");
         let mut result = compile_on::<B, _, _, _>(|_| scoped, lowered, model_for::<B>())?.load()?;
@@ -1097,12 +1111,11 @@ mod tests {
         code: &executable::CompiledKernel,
         buffers: &[*const f32],
         uniforms: &[f32],
-        (x, y): (f32, f32),
+        origin: [f32; 2],
         shape: LatticeShape,
     ) -> Vec<f32> {
         let [width, height] = shape.extent().map(|n| n as usize);
         let mut out = alloc::vec![f32::NAN; width * height];
-        let origin = [x, y];
         let mut ctx: Vec<*const f32> = buffers.to_vec();
         ctx.push(uniforms.as_ptr());
         ctx.push(origin.as_ptr());
@@ -1117,7 +1130,7 @@ mod tests {
 
     /// Evaluate a kernel compiled at [`POINT`] at one lattice point.
     fn eval_point(code: &executable::CompiledKernel, x: f32, y: f32) -> f32 {
-        collapse_into(code, &[], &[], (x, y), POINT)[0]
+        collapse_into(code, &[], &[], [x, y], POINT)[0]
     }
 
     /// Evaluate a kernel compiled at [`batch`]: one row of `lanes()` samples
@@ -1129,7 +1142,7 @@ mod tests {
         x: f32,
         y: f32,
     ) -> Vec<f32> {
-        collapse_into(code, buffers, uniforms, (x, y), batch())
+        collapse_into(code, buffers, uniforms, [x, y], batch())
     }
 
     /// The route that *does* work: the compile entry expands the reference
@@ -2875,7 +2888,7 @@ mod tests {
         /// One point of a kernel whose single argument is bound to `u` — the
         /// lattice-invariant third input.
         fn eval_point_with_arg(code: &executable::CompiledKernel, x: f32, y: f32, u: f32) -> f32 {
-            collapse_into(code, &[], &[u], (x, y), POINT)[0]
+            collapse_into(code, &[], &[u], [x, y], POINT)[0]
         }
 
         /// Declare one argument in `a` and return its leaf.
@@ -3100,7 +3113,7 @@ mod tests {
                 ("all lanes false", -(width as f32) - 1.0),
                 ("mixed lanes", -(width as f32 / 2.0) + 0.5),
             ] {
-                let out = collapse_into(&result.code, &[], &[3.0, 5.0], (start, 0.0), shape);
+                let out = collapse_into(&result.code, &[], &[3.0, 5.0], [start, 0.0], shape);
                 for (lane, got) in out.iter().enumerate() {
                     let want = expect(start + lane as f32);
                     assert!(
@@ -3229,7 +3242,7 @@ mod tests {
     ) -> Result<Machine, CompileError> {
         let scoped = Nest.then(Own).then(Layout);
         let lowered = crate::schedule::legalization(shape, lanes_of::<B>(), B::NATIVE)
-            .then(crate::schedule::Lower)
+            .then(crate::schedule::Lower(crate::program::XorLayout::Rows))
             .run(term)
             .expect("legalize");
         compile_on::<B, _, _, _>(|_| scoped, lowered, model_for::<B>())

@@ -228,9 +228,15 @@ fn judge(label: &str, outline: &Outline, lattice: Lattice, baked: &[f32]) -> (us
     (judged, in_ramp)
 }
 
-fn square(x0: f32, y0: f32, x1: f32, y1: f32, clockwise: bool) -> Contour {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    Clockwise,
+    Counterclockwise,
+}
+
+fn square([x0, y0]: [f32; 2], [x1, y1]: [f32; 2], turn: Turn) -> Contour {
     let mut pts = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
-    if clockwise {
+    if turn == Turn::Clockwise {
         pts.reverse();
     }
     let segments = (0..4)
@@ -244,7 +250,7 @@ fn square(x0: f32, y0: f32, x1: f32, y1: f32, clockwise: bool) -> Contour {
 
 /// A circle of radius `r` about `c` from four quadratics through the
 /// diagonal control points — the curved case with every tangent direction.
-fn ring(c: [f32; 2], r: f32, clockwise: bool) -> Contour {
+fn ring(c: [f32; 2], r: f32, turn: Turn) -> Contour {
     let k = r; // control points at the corners of the bounding square
     let mut on = [
         [c[0] + r, c[1]],
@@ -258,7 +264,7 @@ fn ring(c: [f32; 2], r: f32, clockwise: bool) -> Contour {
         [c[0] - k, c[1] - k],
         [c[0] + k, c[1] - k],
     ];
-    if clockwise {
+    if turn == Turn::Clockwise {
         on.reverse();
         off.reverse();
         off.rotate_right(1);
@@ -285,24 +291,28 @@ fn synthetic_outlines_wind_like_the_oracle() {
     let cases: Vec<(&str, Outline)> = vec![
         (
             "square",
-            outline_of(vec![square(8.0, 8.0, 40.0, 40.0, false)]),
+            outline_of(vec![square(
+                [8.0, 8.0],
+                [40.0, 40.0],
+                Turn::Counterclockwise,
+            )]),
         ),
         (
             "square clockwise",
-            outline_of(vec![square(8.0, 8.0, 40.0, 40.0, true)]),
+            outline_of(vec![square([8.0, 8.0], [40.0, 40.0], Turn::Clockwise)]),
         ),
         (
             "square with a hole",
             outline_of(vec![
-                square(4.0, 4.0, 44.0, 44.0, false),
-                square(16.0, 16.0, 32.0, 32.0, true),
+                square([4.0, 4.0], [44.0, 44.0], Turn::Counterclockwise),
+                square([16.0, 16.0], [32.0, 32.0], Turn::Clockwise),
             ]),
         ),
         (
             "nested same direction: winding 2 is still covered",
             outline_of(vec![
-                square(4.0, 4.0, 44.0, 44.0, false),
-                square(16.0, 16.0, 32.0, 32.0, false),
+                square([4.0, 4.0], [44.0, 44.0], Turn::Counterclockwise),
+                square([16.0, 16.0], [32.0, 32.0], Turn::Counterclockwise),
             ]),
         ),
         (
@@ -349,16 +359,19 @@ fn synthetic_outlines_wind_like_the_oracle() {
                 .expect("the triangle's own corners close the loop"),
             ]),
         ),
-        ("ring", outline_of(vec![ring([24.0, 24.0], 18.0, false)])),
+        (
+            "ring",
+            outline_of(vec![ring([24.0, 24.0], 18.0, Turn::Counterclockwise)]),
+        ),
         (
             "ring clockwise",
-            outline_of(vec![ring([24.0, 24.0], 18.0, true)]),
+            outline_of(vec![ring([24.0, 24.0], 18.0, Turn::Clockwise)]),
         ),
         (
             "annulus",
             outline_of(vec![
-                ring([24.0, 24.0], 20.0, false),
-                ring([24.0, 24.0], 9.0, true),
+                ring([24.0, 24.0], 20.0, Turn::Counterclockwise),
+                ring([24.0, 24.0], 9.0, Turn::Clockwise),
             ]),
         ),
         (
@@ -499,18 +512,18 @@ fn lowercase_winds_like_the_oracle() {
 #[test]
 fn an_edge_inside_the_ink_is_not_a_boundary() {
     let overlap = outline_of(vec![
-        square(0.0, 0.0, 24.0, 30.0, false),
-        square(16.0, 0.0, 40.0, 30.0, false),
+        square([0.0, 0.0], [24.0, 30.0], Turn::Counterclockwise),
+        square([16.0, 0.0], [40.0, 30.0], Turn::Counterclockwise),
     ]);
     // Same shape wound the other way, and one contour reversed: the union
     // is identical, so the interior edges must stay invisible either way.
     let reversed = outline_of(vec![
-        square(0.0, 0.0, 24.0, 30.0, true),
-        square(16.0, 0.0, 40.0, 30.0, true),
+        square([0.0, 0.0], [24.0, 30.0], Turn::Clockwise),
+        square([16.0, 0.0], [40.0, 30.0], Turn::Clockwise),
     ]);
     let mixed = outline_of(vec![
-        square(0.0, 0.0, 24.0, 30.0, false),
-        square(16.0, 0.0, 40.0, 30.0, true),
+        square([0.0, 0.0], [24.0, 30.0], Turn::Counterclockwise),
+        square([16.0, 0.0], [40.0, 30.0], Turn::Clockwise),
     ]);
 
     for (name, outline) in [("same direction", &overlap), ("both reversed", &reversed)] {

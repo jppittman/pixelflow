@@ -3,7 +3,7 @@
 //! budget. A rejected extraction ends its single refinement pass.
 
 use super::*;
-use crate::global_refinement::PassRecord;
+use crate::global_refinement::{Pass, PassHistory, PassRecord};
 
 /// What can be inspected after a round without mutating the search.
 pub struct SearchPoint<'a> {
@@ -268,10 +268,12 @@ impl Episode {
     ) -> Proposals {
         let (moves, frontier) = self.position.propose_candidates_with_frontier(
             &self.graph,
-            ce,
             &self.applied,
-            backend,
-            self.round as u64,
+            Pass {
+                ce,
+                backend,
+                index: self.round,
+            },
         );
         Proposals::new(moves, &frontier)
     }
@@ -309,22 +311,13 @@ impl Episode {
             split_rejected_batch: cfg.split_rejected_batch,
             accept_tol: cfg.accept_tol,
         };
-        let mut visited = HashSet::from([self.position.sigma().to_vec()]);
-        let mut stop = StopReason::MaxPasses;
-        let pass_idx = self.round;
-        self.passes.clear();
+        let mut history = PassHistory::from(self.position.sigma());
+        let index = self.round;
         // Rejection is a recorded result of the bounded extraction step.
         // It never terminates exploration.
-        let accepted = self.position.global_pass(
-            ce,
-            &pass,
-            backend,
-            &mut visited,
-            pass_idx,
-            &mut self.passes,
-            &mut stop,
-        );
-        assert_eq!(accepted, stop == StopReason::MaxPasses);
+        self.position
+            .global_pass(Pass { ce, backend, index }, &pass, &mut history);
+        self.passes = history.passes;
         self.round += 1;
         Ok(())
     }

@@ -1,4 +1,3 @@
-#![allow(clippy::should_implement_trait)]
 //! An arena-backed DAG whose consumers never see the arena.
 //!
 //! `no_std`; needs `alloc` for the two backing `Vec`s and the memo.

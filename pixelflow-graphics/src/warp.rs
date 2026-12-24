@@ -271,37 +271,50 @@ fn channel(color: &Rgba, index: usize) -> Kernel {
     })
 }
 
-/// Radial RGB chromatic dispersion around optical center `[cx, cy]`.
-///
-/// Shifts red outward and blue inward by `(x - cx, y - cy) / half_w * amount * scale`
-/// while leaving green and alpha anchored. Skips shifted samples completely when
-/// `amount == 0`.
-///
-/// # Panics
-/// Panics if `half_w` is not finite and positive or `scale` is not finite.
-#[must_use]
-#[allow(clippy::too_many_arguments)]
-pub fn chromatic(
-    [x, y]: [&Kernel; 2],
-    [cx, cy]: [&Kernel; 2],
-    amount: &Kernel,
-    half_w: f32,
-    scale: f32,
-    world: &Rgba,
-) -> Rgba {
-    assert!(
-        half_w.is_finite() && half_w > 0.0,
-        "invalid chromatic half_w {half_w}"
-    );
-    assert!(scale.is_finite(), "invalid chromatic scale {scale}");
-    let red_warp = Warp::punch([x, y], [cx, cy], &amount.mul(&k(-1.0 / half_w)));
-    let blue_warp = Warp::punch([x, y], [cx, cy], &amount.mul(&k(1.0 / half_w)));
-    let r = channel(&red_warp.pull(world, scale), 0);
-    let g = channel(world, 1);
-    let b = channel(&blue_warp.pull(world, scale), 2);
-    let a = channel(world, 3);
-    let active = amount.abs().gt(&k(0.0));
-    Rgba::new(r, g, b, a).select(&active, world)
+/// Radial RGB chromatic dispersion around an optical center.
+pub struct Chromatic {
+    /// The optical center, which stays in registration.
+    pub center: [Kernel; 2],
+    /// How far the channels separate. Zero is the identity.
+    pub amount: Kernel,
+    /// Distance from the center at which `amount` is the whole shift.
+    pub half_w: f32,
+    /// Pixels per unit of shift.
+    pub scale: f32,
+}
+
+impl Chromatic {
+    /// Disperse `world`, sampled at `[x, y]`.
+    ///
+    /// Shifts red outward and blue inward by `(x - cx, y - cy) / half_w * amount * scale`
+    /// while leaving green and alpha anchored. Skips shifted samples completely when
+    /// `amount == 0`.
+    ///
+    /// # Panics
+    /// Panics if `half_w` is not finite and positive or `scale` is not finite.
+    #[must_use]
+    pub fn disperse(&self, [x, y]: [&Kernel; 2], world: &Rgba) -> Rgba {
+        let Self {
+            center: [cx, cy],
+            amount,
+            half_w,
+            scale,
+        } = self;
+        let (half_w, scale) = (*half_w, *scale);
+        assert!(
+            half_w.is_finite() && half_w > 0.0,
+            "invalid chromatic half_w {half_w}"
+        );
+        assert!(scale.is_finite(), "invalid chromatic scale {scale}");
+        let red_warp = Warp::punch([x, y], [cx, cy], &amount.mul(&k(-1.0 / half_w)));
+        let blue_warp = Warp::punch([x, y], [cx, cy], &amount.mul(&k(1.0 / half_w)));
+        let r = channel(&red_warp.pull(world, scale), 0);
+        let g = channel(world, 1);
+        let b = channel(&blue_warp.pull(world, scale), 2);
+        let a = channel(world, 3);
+        let active = amount.abs().gt(&k(0.0));
+        Rgba::new(r, g, b, a).select(&active, world)
+    }
 }
 
 #[cfg(test)]
@@ -357,8 +370,16 @@ mod tests {
         let grid = Lattice::frame(13, 9);
         let base = grid.bake(&world.packed_for::<Rgba8>());
         let pulled = grid.bake(&Warp::zero().pull(&world, 2.0).packed_for::<Rgba8>());
-        let chrom = grid
-            .bake(&chromatic([&x, &y], [&cx, &cy], &zero, 10.0, 1.0, &world).packed_for::<Rgba8>());
+        let chrom = grid.bake(
+            &Chromatic {
+                center: [cx.clone(), cy.clone()],
+                amount: zero.clone(),
+                half_w: 10.0,
+                scale: 1.0,
+            }
+            .disperse([&x, &y], &world)
+            .packed_for::<Rgba8>(),
+        );
         assert_eq!(base.buffer(), pulled.buffer());
         assert_eq!(base.buffer(), chrom.buffer());
     }
@@ -450,7 +471,13 @@ mod tests {
         // Linear ramp in X: red pulls from X + ox, green stays at X, blue pulls from X - ox.
         let ramp = x.mul(&k(0.05));
         let world = Rgba::new(ramp.clone(), ramp.clone(), ramp, k(1.0));
-        let disp = chromatic([&x, &y], [&k(5.0), &k(0.0)], &k(2.0), 5.0, 1.0, &world);
+        let disp = Chromatic {
+            center: [k(5.0), k(0.0)],
+            amount: k(2.0),
+            half_w: 5.0,
+            scale: 1.0,
+        }
+        .disperse([&x, &y], &world);
         // At x = 10: ox = (10 - 5) / 5 * 2 = 2 -> R samples x=12 (0.6), G x=10 (0.5), B x=8 (0.4).
         let packed = Lattice::eval_at(&disp.packed_for::<Rgba8>(), 10.0, 0.0);
         let [r, g, b, a] = packed.to_bits().to_le_bytes();

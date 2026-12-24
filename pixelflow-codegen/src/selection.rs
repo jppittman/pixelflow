@@ -90,11 +90,11 @@ pub(crate) enum LaneOp<L, P> {
         x: L,
     },
     /// Four columns of a matrix, a word every lane holds, in the layout this
-    /// target's or-of-ANDs product reads. This and the product after it are for
-    /// a target whose native ops hold `BitMatOr`.
-    UnionColumns(L),
-    /// `x` by the one matrix whose columns are `low` and `high`, joined by or.
-    UnionProduct {
+    /// target's nibble product reads.
+    NibbleColumns(crate::program::NibbleJoin, L),
+    /// `x` by the one matrix whose columns are `low` and `high`, joined by the same operation.
+    NibbleProduct {
+        join: crate::program::NibbleJoin,
         low: L,
         high: L,
         x: L,
@@ -750,13 +750,18 @@ impl<B: Selection> Selector<'_, B> {
                 let [low, high, x] = [low, high, x].map(|&id| self.lookup(id));
                 self.lane(LaneOp::LanewiseMatrixProduct { low, high, x })?
             }
-            ScheduledOp::UnionColumns(word) => {
+            ScheduledOp::NibbleColumns(join, word) => {
                 let word = self.lookup(*word);
-                self.lane(LaneOp::UnionColumns(word))?
+                self.lane(LaneOp::NibbleColumns(*join, word))?
             }
-            ScheduledOp::UnionProduct(low, high, x) => {
+            ScheduledOp::NibbleProduct(join, low, high, x) => {
                 let [low, high, x] = [low, high, x].map(|&id| self.lookup(id));
-                self.lane(LaneOp::UnionProduct { low, high, x })?
+                self.lane(LaneOp::NibbleProduct {
+                    join: *join,
+                    low,
+                    high,
+                    x,
+                })?
             }
         };
         self.bind(def.value, value);

@@ -13,7 +13,7 @@ use actor_scheduler::{
     SystemStatus,
 };
 use pixelflow_core::{CellGridMetrics, CellGridShape, GridCell};
-use pixelflow_graphics::render::cell_grid::CellGridView;
+use pixelflow_graphics::render::cell_grid::{CellGridTables, CellGridView};
 use pixelflow_graphics::render::scene::{Scene, constant_platform_scene};
 use pixelflow_runtime::display::messages::{FrameTarget, Generation};
 
@@ -634,7 +634,10 @@ impl TerminalApp {
                     shape(&self.atlas),
                     metrics,
                     border,
-                    [Arc::clone(&cache.cells), self.atlas.buffer()],
+                    CellGridTables {
+                        cells: Arc::clone(&cache.cells),
+                        atlas: self.atlas.buffer(),
+                    },
                 )
                 .into(),
         )
@@ -1072,22 +1075,6 @@ mod tests {
             if rx.poll_once(probe) {
                 break;
             }
-        }
-    }
-
-    // Define a DummyPixel struct for testing
-    #[allow(dead_code)]
-    #[derive(Debug, Clone, Copy, Default, PartialEq)]
-    struct DummyPixel;
-    impl pixelflow_graphics::render::Pixel for DummyPixel {
-        fn from_u32(_: u32) -> Self {
-            Self
-        }
-        fn to_u32(self) -> u32 {
-            0
-        }
-        fn from_rgba(_r: f32, _g: f32, _b: f32, _a: f32) -> Self {
-            Self
         }
     }
 

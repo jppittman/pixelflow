@@ -1761,7 +1761,7 @@ pub const EXP2_POLY: [f32; 6] = [
 ///
 /// `2^n` is built as `Float((int(n) + 127) << 23)`, so an unclamped `n` past
 /// this walks out of the exponent field and produces a value that is not a
-/// power of two at all. CLAUDE.md lists the saturation as behavior every target
+/// power of two at all. AGENTS.md lists the saturation as behavior every target
 /// agrees on; clamping here is what makes that true.
 pub const EXP2_CLAMP: f32 = 126.0;
 
@@ -1838,7 +1838,7 @@ fn expand_sin(arena: &mut ExprArena, x: ExprId) -> ExprId {
 /// leaves a coarser remainder and multiplies the reduction's drift by 15
 /// (1.7e-6 vs 1.1e-7 at the domain edge) — that would roughly double the
 /// function's total error, everywhere, to buy the sign of zero at one point.
-/// Not worth it, and squarely the trade CLAUDE.md's "Floating point at the
+/// Not worth it, and squarely the trade AGENTS.md's "Floating point at the
 /// edges" describes: edge-case IEEE conformance is not on offer.
 fn expand_sin_phase(arena: &mut ExprArena, x: ExprId, phase: f32) -> ExprId {
     use core::f32::consts::{PI, TAU};
@@ -1919,7 +1919,7 @@ fn expand_sin_phase(arena: &mut ExprArena, x: ExprId, phase: f32) -> ExprId {
 /// stated rather than discovered. Unfused mul+add rounds twice everywhere, so
 /// the `eval_scalar` oracle and every backend agreed bit-for-bit. `MulAdd`
 /// rounds **once**, on every selectable tier (`vfmadd231ps`, `FMLA`) and
-/// whatever the register pressure — CLAUDE.md, "Floating point at the
+/// whatever the register pressure — AGENTS.md, "Floating point at the
 /// edges". So a fused step differs from an unfused one by up to a rounding
 /// per Horner step.
 ///

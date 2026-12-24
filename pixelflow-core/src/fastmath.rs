@@ -19,13 +19,15 @@
 ///
 /// # Example
 ///
-/// ```ignore
+/// ```
 /// use pixelflow_core::FastMathGuard;
 ///
 /// {
 ///     let _guard = unsafe { FastMathGuard::new() };
 ///     // Fast-math mode active: denormals treated as zero
 ///     // Rendering code here runs 2-100x faster on denormal-heavy workloads
+///     let tiny = std::hint::black_box(f32::MIN_POSITIVE);
+///     assert_eq!(std::hint::black_box(tiny * 0.5), 0.0);
 /// } // _guard dropped, original FP mode restored
 /// ```
 pub struct FastMathGuard {

@@ -376,10 +376,9 @@ impl SelfHostedStructuralEngine {
             }
         }
 
-        #[allow(clippy::needless_range_loop)]
         for cid in 0..self.cap.max_classes {
             let row_base = cid * self.cap.max_in_deg;
-            let edges: &[(u32, u32)] = if cid < c_len { &incoming[cid] } else { &[] };
+            let edges = incoming[..c_len].get(cid).map_or(&[][..], Vec::as_slice);
             assert!(
                 edges.len() <= self.cap.max_in_deg,
                 "class {cid} in-degree {} > max_in_deg {}",
@@ -394,14 +393,9 @@ impl SelfHostedStructuralEngine {
         }
 
         // 2. Class-to-node table for acyclicity peeling.
-        #[allow(clippy::needless_range_loop)]
         for cid in 0..self.cap.max_classes {
             let row_base = cid * self.cap.max_class_nodes;
-            let nodes_range = if cid < c_len {
-                bs.class_nodes[cid].clone()
-            } else {
-                0..0
-            };
+            let nodes_range = bs.class_nodes[..c_len].get(cid).cloned().unwrap_or(0..0);
             let count = nodes_range.len();
             assert!(
                 count <= self.cap.max_class_nodes,
@@ -492,9 +486,8 @@ impl SelfHostedStructuralEngine {
             sel_masks[choice[mv.class_idx]].flip_bit(lane);
             sel_masks[mv.alt_node].flip_bit(lane);
         }
-        #[allow(clippy::needless_range_loop)]
-        for n in 0..n_len {
-            write_mask_to_word_values(&mut self.sel_vals, n * JIT_WORDS, sel_masks[n]);
+        for (n, &mask) in sel_masks.iter().enumerate() {
+            write_mask_to_word_values(&mut self.sel_vals, n * JIT_WORDS, mask);
         }
         for n in n_len..=self.cap.max_nodes {
             for w in 0..JIT_WORDS {
@@ -556,9 +549,8 @@ impl SelfHostedStructuralEngine {
         let class_active = unpack_masks_u32(&self.active_u32, c_len);
 
         // 6. Exact Boolean derivatives (`enter`, `leave`) on PixelFlow's JIT.
-        #[allow(clippy::needless_range_loop)]
-        for cid in 0..c_len {
-            let base_m = class_active[cid].broadcast_lane0(all_mask);
+        for (cid, active) in class_active.iter().enumerate() {
+            let base_m = active.broadcast_lane0(all_mask);
             write_mask_to_word_values(&mut self.base_vals, cid * JIT_WORDS, base_m);
         }
         for cid in c_len..self.cap.max_classes {
@@ -782,10 +774,9 @@ fn write_mask_u32(dst: &mut [u32], m: BitMask) {
 
 #[inline]
 fn write_mask_to_word_values(vals: &mut WordValues, base: usize, m: BitMask) {
-    #[allow(clippy::needless_range_loop)]
-    for i in 0..MASK_WORDS {
-        vals.set(base + 2 * i, m.0[i] as u32);
-        vals.set(base + 2 * i + 1, (m.0[i] >> 32) as u32);
+    for (i, &word) in m.0.iter().enumerate() {
+        vals.set(base + 2 * i, word as u32);
+        vals.set(base + 2 * i + 1, (word >> 32) as u32);
     }
 }
 

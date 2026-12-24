@@ -55,7 +55,7 @@ use std::collections::HashMap;
 use std::sync::RwLock;
 
 use pixelflow_codegen::{
-    emit::CompiledKernel,
+    emit::{CallContext, CompiledKernel},
     jit_cache::{self, PixelTile},
 };
 use pixelflow_ir::LatticeShape;
@@ -918,8 +918,11 @@ impl Manifold {
                     // with the row entry and reads this private block.
                     unsafe {
                         tile.code.call_tables(
-                            tables,
-                            [block.as_ptr(), origin.as_ptr()],
+                            CallContext {
+                                tables,
+                                uniforms: block.as_ptr(),
+                                origin: origin.as_ptr(),
+                            },
                             out.add(row * stride + x),
                             stride,
                         )
@@ -930,13 +933,17 @@ impl Manifold {
         }
         // Where the band's first sample lies; the code steps X by one per
         // column and Y by one per row from here.
-        let origin = region.origin;
+        let context = CallContext {
+            tables,
+            uniforms: uniforms.as_ptr(),
+            origin: region.origin.as_ptr(),
+        };
 
         let shape = LatticeShape::new([region.width as u32, region.rows as u32]);
         self.codes.with(shape, |code| {
             // SAFETY: the directory owners outlive the call. Each extent
             // matches the link and the caller checked output capacity.
-            unsafe { code.call_tables(tables, [uniforms.as_ptr(), origin.as_ptr()], out, stride) }
+            unsafe { code.call_tables(context, out, stride) }
         });
     }
 }

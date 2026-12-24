@@ -73,22 +73,24 @@
 //! bilinear taps fade cleanly at tile edges). See the [`atlas`] module docs
 //! for the tile layout and growth protocol.
 //!
+//! ```
+//! use pixelflow_graphics::fonts::{Font, atlas::GlyphAtlas};
+//!
+//! let bytes = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/DejaVuSansMono-Fallback.ttf"));
+//! let font = Font::parse(bytes).unwrap();
+//! let mut atlas = GlyphAtlas::new(16.0, 1.0, 128);
+//! atlas.warm(&font, "AB".chars());
+//!
+//! assert_ne!(atlas.uv(&font, 'A'), atlas.uv(&font, 'B'));
+//! assert_ne!(atlas.uv(&font, 'A'), atlas.blank_uv());
+//! ```
+//!
 //! ## Layer 4: Text Layout (`text` module)
 //!
 //! [`text()`](text::text) places outlines into one run and sums signed areas
-//! before clamping coverage:
+//! before clamping coverage.
 //!
-//! ```ignore
-//! use pixelflow_graphics::fonts::{Font, GlyphAtlas};
-//!
-//! let font = Font::parse(font_data).unwrap();
-//! let mut atlas = GlyphAtlas::new(16.0, 1.0, 128);
-//! atlas.warm(&font, ' '..='~');
-//!
-//! let (u, v) = atlas.uv(&font, 'A');
-//! ```
-//!
-//! Both produce coverage in `[0, 1]`. Use [`Glyph::paint`] to blend two
+//! Both layers produce coverage in `[0, 1]`. Use [`Glyph::paint`] to blend two
 //! colors, or `lattice.bake_pixels(&glyph.kernel())` to cache coverage.
 
 //! ## Supported Formats
@@ -131,3 +133,6 @@ pub use text::text;
 
 // Re-export atlas
 pub use atlas::GlyphAtlas;
+
+/// Embedded monospaced fallback face for applications that need predictable metrics.
+pub const FALLBACK_MONO: &[u8] = include_bytes!("../../assets/DejaVuSansMono-Fallback.ttf");

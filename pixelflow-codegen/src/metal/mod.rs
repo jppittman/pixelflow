@@ -3,21 +3,12 @@
 use crate::{
     backend::Backend,
     jit_cache::Schedule,
-    shader::{Dialect, Sort, metal_cost_model, metal_cost_vector, sample},
+    shader::{Dialect, Sort, sample},
 };
 use pixelflow_ir::kind::{OpKind, OpSet};
 
-/// Fixed-shape platform cost vector for Metal (Apple Silicon GPU, MSL).
-#[must_use]
-pub fn cost_vector() -> &'static pixelflow_ir::PlatformCostVector {
-    metal_cost_vector()
-}
+pub use crate::metal_cost::{cost_model, cost_vector};
 
-/// Cost model for Metal (Apple Silicon GPU, MSL).
-#[must_use]
-pub fn cost_model() -> &'static pixelflow_search::egraph::CostModel {
-    metal_cost_model()
-}
 use pixelflow_ir::{ExprArena, ExprId, Kernel, LatticeShape, arena::BufferDecl};
 use pixelflow_search::runtime::tiles::{PixelCost, TilePlan};
 use std::{
@@ -205,6 +196,16 @@ pub struct Program<T = f32> {
     args: pixelflow_ir::Bindings,
 }
 impl Program {
+    /// Compile a real contraction with the device opcode prices.
+    pub fn contraction(
+        product: &pixelflow_ir::Contraction<pixelflow_ir::contraction::Real>,
+    ) -> Result<Self, Error> {
+        Self::compile(
+            &pixelflow_search::contraction::device(product, cost_model()),
+            product.shape(),
+        )
+    }
+
     /// Demand one complete plane, keeping its shared storage immutable.
     pub fn into_plane(mut self) -> Result<Plane, Error> {
         self.take_plane()
@@ -232,6 +233,40 @@ impl Program {
 }
 
 impl Program<u32> {
+    /// Compile an exact contraction on integer lattice coordinates.
+    pub fn word_contraction<A: pixelflow_ir::contraction::Algebra>(
+        product: &pixelflow_ir::Contraction<A>,
+    ) -> Result<Self, Error>
+    where
+        A::Output: pixelflow_ir::contraction::WordElement,
+    {
+        Self::words(
+            &pixelflow_search::contraction::device(product, cost_model()),
+            product.shape(),
+        )
+    }
+
+    /// Compile a packed GF(2) product with one indexed invocation per output word.
+    pub fn packed(
+        product: pixelflow_ir::contraction::PackedRows,
+        inputs: [&[u32]; 2],
+    ) -> Result<Self, Error> {
+        let kernel = crate::packed::bound_kernel(product, inputs)?;
+        Self::words(&kernel, product.shape())
+    }
+
+    fn words(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
+        Self::build(
+            kernel,
+            shape,
+            Metal {
+                sort: Sort::Word,
+                destination: Destination::Plane,
+                sampling: Sampling::Indices,
+            },
+        )
+    }
+
     /// Reference dispatch for schedule comparisons on identical inputs.
     #[cfg(feature = "schedule-experiment")]
     pub fn frame_pixels(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
@@ -315,7 +350,7 @@ impl<T> Program<T> {
             return Err("Metal supports up to 29 input tables".into());
         }
         let tile = match metal.sampling {
-            Sampling::Pixels => metal.schedule(kernel, shape, &plan.buffers, &plan.uniforms)?,
+            Sampling::Pixels => metal.schedule(kernel, shape)?,
             Sampling::Indices => None,
             #[cfg(feature = "schedule-experiment")]
             Sampling::Reference => None,
@@ -330,7 +365,7 @@ impl<T> Program<T> {
                     axes: t.axes,
                 },
             )?,
-            None => metal.compile(kernel, shape, &plan.buffers, &plan.uniforms)?,
+            None => metal.compile(kernel, shape)?,
         };
         for (slot, decl) in plan.buffers.iter().enumerate() {
             let Some((_, data)) = kernel.buffer_data().find(|(id, _)| *id == decl.id) else {
@@ -489,7 +524,13 @@ impl Backend for Metal {
     type Program = Pipeline;
     type Error = Error;
     fn search_model(&self) -> &'static pixelflow_search::egraph::decision::SearchModel {
-        crate::shader::metal_search_model()
+        static MODEL: std::sync::LazyLock<pixelflow_search::egraph::decision::SearchModel> =
+            std::sync::LazyLock::new(|| {
+                pixelflow_search::egraph::decision::SearchModel::from_cost_model(
+                    cost_model().clone(),
+                )
+            });
+        &MODEL
     }
     fn emit(
         &self,
@@ -606,7 +647,7 @@ impl Dialect for Msl<'_> {
     const TO_REAL: &str = "as_type<float>";
     const TO_SIGNED: &str = "as_type<int>";
     fn cost_vector() -> &'static pixelflow_ir::PlatformCostVector {
-        metal_cost_vector()
+        cost_vector()
     }
     fn trunc(value: String) -> String {
         format!("uint(int({value}))")

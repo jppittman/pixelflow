@@ -293,6 +293,7 @@ pub(crate) fn arena_to_schedule(
     root: pixelflow_ir::arena::ExprId,
     origin: [UniformId; 2],
     traversal: Option<&Traversal>,
+    xor: super::XorLayout,
 ) -> (Vec<Def>, ValueId) {
     let root_node = arena.at(root);
     let mut reachable = arena.dag().side_table(false);
@@ -405,7 +406,7 @@ pub(crate) fn arena_to_schedule(
             // A bit matrix product the target keeps is what reads the matrix
             // alone, in defs of their own, and then the product: the first are
             // placed out of every loop the matrix is the same in.
-            (ExprData::Op(OpKind::BitMatXor), &[m0, m1, x]) => {
+            (ExprData::Op(OpKind::BitMatXor), &[m0, m1, x]) if xor == super::XorLayout::Rows => {
                 let matrix = variance[m0].union(variance[m1]);
                 let mut rows = |pair| {
                     let op = ScheduledOp::MatrixRows(pair, map_child(m0), map_child(m1));
@@ -420,17 +421,22 @@ pub(crate) fn arena_to_schedule(
             }
             // As for the exclusive or, with a def for each half of the matrix,
             // since each word is ready as soon as it is known.
-            (ExprData::Op(OpKind::BitMatOr), &[m0, m1, x]) => {
+            (ExprData::Op(op @ (OpKind::BitMatOr | OpKind::BitMatXor)), &[m0, m1, x]) => {
+                let join = if *op == OpKind::BitMatOr {
+                    super::NibbleJoin::Or
+                } else {
+                    super::NibbleJoin::Xor
+                };
                 assert!(
                     lane_uniform(m0) && lane_uniform(m1),
-                    "arena_to_schedule: a BitMatOr's matrix varies across the lanes; \
+                    "arena_to_schedule: a nibble product's matrix varies across the lanes; \
                      legalize_back keeps only a lane-invariant one"
                 );
                 let [low, high] = [m0, m1].map(|columns| {
-                    let op = ScheduledOp::UnionColumns(map_child(columns));
+                    let op = ScheduledOp::NibbleColumns(join, map_child(columns));
                     define(&mut schedule, &mut next_id, op, variance[columns])
                 });
-                ScheduledOp::UnionProduct(low, high, map_child(x))
+                ScheduledOp::NibbleProduct(join, low, high, map_child(x))
             }
             (ExprData::Op(op), &[child]) => ScheduledOp::Unary(legal(*op), map_child(child)),
             // Shl/Shr/Sar fold their Const shift-count operand into an immediate, so
@@ -619,7 +625,7 @@ mod tests {
         let i = a.push_var(Binder::from_slot(0).expect("slot 0 exists").var());
         let v = a.push_const(0.0);
         let root = a.push_binary(OpKind::Dwrt, i, v);
-        let _ = arena_to_schedule(&a, root, RAW_ORIGIN, None);
+        let _ = arena_to_schedule(&a, root, RAW_ORIGIN, None, crate::program::XorLayout::Rows);
     }
 
     /// A coordinate `Var` is the survivor the collapse ABI added: the
@@ -632,7 +638,7 @@ mod tests {
         let x = a.push_var(0);
         let two = a.push_const(2.0);
         let root = a.push_binary(OpKind::Mul, x, two);
-        let _ = arena_to_schedule(&a, root, RAW_ORIGIN, None);
+        let _ = arena_to_schedule(&a, root, RAW_ORIGIN, None, crate::program::XorLayout::Rows);
     }
 
     /// And the same for a `Ref`: its body is not in this arena at all, so a
@@ -646,7 +652,13 @@ mod tests {
             .by_ref();
         let mut arena = ExprArena::new();
         let root = arena.splice_term(named.term());
-        let _ = arena_to_schedule(&arena, root, RAW_ORIGIN, None);
+        let _ = arena_to_schedule(
+            &arena,
+            root,
+            RAW_ORIGIN,
+            None,
+            crate::program::XorLayout::Rows,
+        );
     }
 
     /// The uniform slots after the one a test below declares for a count, so
@@ -695,7 +707,13 @@ mod tests {
     #[test]
     fn a_value_bound_is_an_operand_of_its_fold() {
         let (a, _, _, root) = a_guarded_fold(BoundEnd::Hi, the_count);
-        let (schedule, _) = arena_to_schedule(&a, root, AFTER_ONE_UNIFORM, None);
+        let (schedule, _) = arena_to_schedule(
+            &a,
+            root,
+            AFTER_ONE_UNIFORM,
+            None,
+            crate::program::XorLayout::Rows,
+        );
 
         let reduce = schedule
             .iter()
@@ -727,7 +745,13 @@ mod tests {
         let (mut a, _, fold, _) = a_guarded_fold(BoundEnd::Hi, the_count);
         let one = a.push_const(1.0);
         let root = a.push_binary(OpKind::Add, fold, one);
-        let _ = arena_to_schedule(&a, root, AFTER_ONE_UNIFORM, None);
+        let _ = arena_to_schedule(
+            &a,
+            root,
+            AFTER_ONE_UNIFORM,
+            None,
+            crate::program::XorLayout::Rows,
+        );
     }
 
     /// An `If`'s false arm is not its true arm: the guard skips the loop for
@@ -739,7 +763,13 @@ mod tests {
         let zero = a.push_const(0.0);
         let runs = a.push_binary(OpKind::Lt, zero, count);
         let root = a.push_ternary(OpKind::If, runs, zero, fold);
-        let _ = arena_to_schedule(&a, root, AFTER_ONE_UNIFORM, None);
+        let _ = arena_to_schedule(
+            &a,
+            root,
+            AFTER_ONE_UNIFORM,
+            None,
+            crate::program::XorLayout::Rows,
+        );
     }
 
     /// Two `If`s that both read the fold as their true arm each pass the
@@ -755,7 +785,13 @@ mod tests {
         let runs = a.push_binary(OpKind::Lt, one, count);
         let other = a.push_ternary(OpKind::If, runs, fold, one);
         let root = a.push_binary(OpKind::Add, guarded, other);
-        let _ = arena_to_schedule(&a, root, AFTER_ONE_UNIFORM, None);
+        let _ = arena_to_schedule(
+            &a,
+            root,
+            AFTER_ONE_UNIFORM,
+            None,
+            crate::program::XorLayout::Rows,
+        );
     }
 
     /// A value-bounded fold that is the root has no reader at all.
@@ -763,7 +799,13 @@ mod tests {
     #[should_panic(expected = "is read by nothing")]
     fn a_value_bounded_fold_nothing_reads_fails_loudly() {
         let (a, _, fold, _) = a_guarded_fold(BoundEnd::Hi, the_count);
-        let _ = arena_to_schedule(&a, fold, AFTER_ONE_UNIFORM, None);
+        let _ = arena_to_schedule(
+            &a,
+            fold,
+            AFTER_ONE_UNIFORM,
+            None,
+            crate::program::XorLayout::Rows,
+        );
     }
 
     /// The fold's own guard is in the arena but unreachable from the root:
@@ -774,7 +816,13 @@ mod tests {
         let (mut a, _, fold, guarded) = a_guarded_fold(BoundEnd::Hi, the_count);
         let one = a.push_const(1.0);
         let _stale = a.push_binary(OpKind::Add, fold, one);
-        let _ = arena_to_schedule(&a, guarded, AFTER_ONE_UNIFORM, None);
+        let _ = arena_to_schedule(
+            &a,
+            guarded,
+            AFTER_ONE_UNIFORM,
+            None,
+            crate::program::XorLayout::Rows,
+        );
     }
 
     /// L3 after collapse: a bound reads no coordinate, and collapse spells the
@@ -811,7 +859,13 @@ mod tests {
             extent: [4, 1],
             lanes: 4,
         };
-        let _ = arena_to_schedule(&a, root, RAW_ORIGIN, Some(&traversal));
+        let _ = arena_to_schedule(
+            &a,
+            root,
+            RAW_ORIGIN,
+            Some(&traversal),
+            crate::program::XorLayout::Rows,
+        );
     }
 
     /// What lowering a fold bounded at `at` by `end(count)` panics with, or
@@ -822,7 +876,13 @@ mod tests {
     ) -> Option<String> {
         let (a, _, _, root) = a_guarded_fold(at, end);
         let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = arena_to_schedule(&a, root, AFTER_ONE_UNIFORM, None);
+            let _ = arena_to_schedule(
+                &a,
+                root,
+                AFTER_ONE_UNIFORM,
+                None,
+                crate::program::XorLayout::Rows,
+            );
         }))
         .err()?;
         let message = match payload.downcast::<String>() {
@@ -923,6 +983,12 @@ mod tests {
             let zero = a.push_const(0.0);
             a.push_binary(OpKind::Lt, zero, count)
         });
-        let _ = arena_to_schedule(&a, root, AFTER_ONE_UNIFORM, None);
+        let _ = arena_to_schedule(
+            &a,
+            root,
+            AFTER_ONE_UNIFORM,
+            None,
+            crate::program::XorLayout::Rows,
+        );
     }
 }

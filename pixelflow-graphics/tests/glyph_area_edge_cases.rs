@@ -519,15 +519,10 @@ impl Rng {
         self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
     }
 
-    /// A coordinate in `[0.5, 11.5]`: on the quarter-pixel grid for
-    /// `quantized`, else anywhere.
-    fn coordinate(&mut self, quantized: bool) -> f32 {
+    /// A coordinate anywhere in `[0.5, 11.5]`.
+    fn coordinate(&mut self) -> f32 {
         let u = (self.next() >> 40) as f32 / (1u64 << 24) as f32;
-        let v = 0.5 + 11.0 * u;
-        match quantized {
-            true => (v * 4.0).round() / 4.0,
-            false => v,
-        }
+        0.5 + 11.0 * u
     }
 }
 
@@ -538,29 +533,27 @@ impl Rng {
 #[test]
 fn random_contours_on_and_off_the_quarter_grid() {
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
-    for quantized in [true, false] {
+    let grid = |v: f32| (v * 4.0).round() / 4.0;
+    let snaps: [(&str, &dyn Fn(f32) -> f32); 2] = [("on", &grid), ("off", &|v| v)];
+    for (placed, snap) in snaps {
         for case in 0..60 {
             let contours = (0..2)
                 .map(|_| {
                     let n = 3 + (rng.next() % 4) as usize;
-                    let mut p = |_| [rng.coordinate(quantized), rng.coordinate(quantized)];
+                    let mut p = |_| [snap(rng.coordinate()), snap(rng.coordinate())];
                     let corners: Vec<P> = (0..n).map(&mut p).collect();
                     (0..n)
                         .map(|k| {
                             let (a, b) = (corners[k], corners[(k + 1) % n]);
                             match rng.next() % 2 {
                                 0 => line(a, b),
-                                _ => quad(
-                                    a,
-                                    [rng.coordinate(quantized), rng.coordinate(quantized)],
-                                    b,
-                                ),
+                                _ => quad(a, [snap(rng.coordinate()), snap(rng.coordinate())], b),
                             }
                         })
                         .collect()
                 })
                 .collect();
-            let name = format!("random case {case}, quantized {quantized}");
+            let name = format!("random case {case}, {placed} the grid");
             assert_exact(&name, &outline(contours), GRID);
         }
     }

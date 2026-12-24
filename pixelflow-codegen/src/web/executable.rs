@@ -1,6 +1,10 @@
 //! A JIT entry owns immutable module bytes in the shared heap. Each agent
 //! links an instance against that heap before execution.
+#[path = "../emit/call.rs"]
+mod call;
+
 use crate::CompileError;
+pub use call::CallContext;
 use pixelflow_ir::{ExprArena, ExprId, LatticeShape};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -19,11 +23,9 @@ impl crate::jit_cache::Cpu {
         &self,
         kernel: &pixelflow_ir::Kernel,
         shape: LatticeShape,
-        buffers: &[pixelflow_ir::arena::BufferDecl],
-        uniforms: &[pixelflow_ir::arena::UniformDecl],
     ) -> Result<CompileResult, CompileError> {
         use crate::backend::Backend;
-        self.compile(kernel, shape, buffers, uniforms)
+        self.compile(kernel, shape)
     }
 }
 
@@ -63,13 +65,7 @@ impl CompiledKernel {
     /// # Safety
     /// The directory, scalar block, origin and output must satisfy the
     /// compiled link and remain valid until the synchronous call returns.
-    pub unsafe fn call_tables(
-        &self,
-        tables: *const *const f32,
-        [args, origin]: [*const f32; 2],
-        out: *mut f32,
-        pitch: usize,
-    ) {
+    pub unsafe fn call_tables(&self, context: CallContext, out: *mut f32, pitch: usize) {
         #[link(wasm_import_module = "jit")]
         unsafe extern "C" {
             fn invoke(
@@ -89,10 +85,10 @@ impl CompiledKernel {
                 self.id,
                 self.bytes.as_ptr(),
                 self.bytes.len(),
-                origin,
+                context.origin,
                 pitch,
-                tables,
-                args,
+                context.tables,
+                context.uniforms,
                 out,
             )
         }

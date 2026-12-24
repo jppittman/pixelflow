@@ -14,12 +14,12 @@ kinds of document surround it and are not it:
   built toward it. Where a plan and this page disagree, the plan is history,
   and `docs/language/2026-10-15-kernels-evaluate-kernels.md` is the ruling that
   settled most of the disagreements.
-- **CLAUDE.md** says how to work here. Its "Floating point at the edges" is
+- **AGENTS.md** says how to work here. Its "Floating point at the edges" is
   the one piece of denotation kept there, because every session needs it.
 
 The rule for all of them: the meaning is chosen first, in the type system
 where the type system can hold it, and the implementation is obliged to it
-(CLAUDE.md, "Denote before you build"). A meaning that lives only in a
+(AGENTS.md, "Denote before you build"). A meaning that lives only in a
 comment is an invariant something will eventually break.
 
 ---
@@ -272,7 +272,7 @@ value skipped by a guard can reach later blends only on lanes that discard
 it. Its definition dominates every read that *observes* it. No phi is needed.
 
 Decided in: `language/2026-10-15-kernels-evaluate-kernels.md` §1,
-`archive/plans/2026-10-08-selection-is-a-phase.md` §0.12–§0.13, CLAUDE.md
+`archive/plans/2026-10-08-selection-is-a-phase.md` §0.12–§0.13, AGENTS.md
 "Floating point at the edges".
 
 ## 5. The lattice and evaluation
@@ -505,7 +505,7 @@ external bound can. "Precision is on the table; range is not."
 
 Decided in: `archive/plans/2026-09-02-optimizer-api.md`,
 `language/2026-09-24-one-pipeline.md` §1, `archive/plans/2026-09-01-production-budget-determinism.md`,
-`process/2026-10-13-tests-check-the-as-if-contract.md`, CLAUDE.md.
+`process/2026-10-13-tests-check-the-as-if-contract.md`, AGENTS.md.
 
 ## 9. What the types ask of the IR (proposed, not yet ruled)
 
@@ -601,7 +601,7 @@ Each of these was once a thing here. The date is when it stopped.
 | 1 language, types | kernels-evaluate-kernels §2; arithmetic-is-finite; totality-and-the-cost-model; the-language-is-kernel |
 | 2 application, names | lattice-is-the-index; composition-is-linking; one-name-bound-later; uniform-slot-identity |
 | 3 fold | a-fold-is-a-node; a-surviving-reduce-is-a-loop; an-integral-is-a-fold; a-glyph-is-a-formula |
-| 4 mask, If | kernels-evaluate-kernels §1; selection-is-a-phase §0.12–§0.13; CLAUDE.md |
+| 4 mask, If | kernels-evaluate-kernels §1; selection-is-a-phase §0.12–§0.13; AGENTS.md |
 | 5 lattice, apply | kernel-with-a-lattice; lattice-is-the-index; collapse-is-a-fold; kernels-evaluate-kernels §2 |
 | 6 discrete kernels | kernels-evaluate-kernels §2 |
 | 7 factorization, schedule | lattice-scheduling-types; an-integral-is-a-fold §1; kernels-evaluate-kernels §3; the schedule note |

@@ -25,7 +25,7 @@
 //!   and so is an FMA fusion (one rounding fewer).
 //! - `div` may be lowered to `a · recip(b)` (`MulRecip` in
 //!   `pixelflow-search/src/math/algebra.rs`), and `Recip` is a hardware estimate:
-//!   `rcpps` is ~12 bits (CLAUDE.md, "Floating point at the edges"), whose
+//!   `rcpps` is ~12 bits (AGENTS.md, "Floating point at the edges"), whose
 //!   documented maximum relative error is 1.5·2⁻¹², so the bound is `2⁻¹¹`.
 //! - `sin` and `cos` are `TRIG_DOMAIN`'s documented worst case, 1.5e-6 absolute
 //!   (`pixelflow-ir/src/passes.rs`, `expand_sin_phase`), times four.

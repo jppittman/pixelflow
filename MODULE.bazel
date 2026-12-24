@@ -1,0 +1,42 @@
+module(name = "pixelflow")
+
+bazel_dep(name = "rules_rust", version = "0.76.2")
+bazel_dep(name = "platforms", version = "1.1.0")
+
+rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
+rust.toolchain(
+    edition = "2024",
+    versions = ["1.100.0"],
+    extra_target_triples = ["wasm32-wasip1-threads"],
+    extra_rustc_flags = ["-Cllvm-args=-fp-contract=fast"],
+)
+use_repo(rust, "rust_toolchains")
+register_toolchains("@rust_toolchains//:all")
+
+crates = use_extension("//:bazel/crates.bzl", "crates")
+use_repo(
+    crates,
+    "pf_anyhow",
+    "pf_enum_dispatch",
+    "pf_miniz_oxide",
+    "pf_serde",
+    "pf_serde_json",
+    "pf_bitflags",
+    "pf_hashbrown",
+    "pf_libc",
+    "pf_libm",
+    "pf_log",
+    "pf_once_cell",
+    "pf_pkg_config",
+    "pf_proc_macro2",
+    "pf_quote",
+    "pf_rustc_hash",
+    "pf_syn",
+    "pf_usvg",
+    "pf_wasm_encoder",
+    "pf_x11",
+)
+single_version_override(
+    module_name = "rules_rust",
+    patches = ["//:bazel/wasi.patch"],
+)

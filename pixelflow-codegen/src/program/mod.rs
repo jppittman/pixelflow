@@ -127,13 +127,13 @@ pub(crate) enum ScheduledOp {
     /// by the matrices of the low and the high pair's
     /// [`ScheduledOp::MatrixRows`].
     LanewiseMatrixProduct(ValueId, ValueId, ValueId),
-    /// Four columns of a `BitMatOr`'s matrix, one of its two words, in the
+    /// Four columns of a shared matrix, one of its two words, in the
     /// layout the target's product reads. The word is the same in every lane.
     /// Its own def for the reason `MatrixRows` is.
-    UnionColumns(ValueId),
-    /// `BitMatOr`: the third operand by the matrix whose low and high columns
-    /// are the [`ScheduledOp::UnionColumns`] the first two are.
-    UnionProduct(ValueId, ValueId, ValueId),
+    NibbleColumns(NibbleJoin, ValueId),
+    /// The third operand by the matrix whose low and high columns
+    /// are the [`ScheduledOp::NibbleColumns`] the first two are.
+    NibbleProduct(NibbleJoin, ValueId, ValueId, ValueId),
     /// Per-call scalar, broadcast from a block: the value at `4 * offset`
     /// from the block whose base is the pointer operand — the link's
     /// uniform block, or the origin's. Not a leaf to the placement, since
@@ -610,7 +610,7 @@ pub(crate) fn operands(sop: &ScheduledOp) -> impl Iterator<Item = ValueId> + use
         // index is its one vector operand.
         ScheduledOp::Unary(_, a)
         | ScheduledOp::Popcount(a)
-        | ScheduledOp::UnionColumns(a)
+        | ScheduledOp::NibbleColumns(_, a)
         | ScheduledOp::ShiftImm(_, a, _)
         | ScheduledOp::Gather(a, _)
         | ScheduledOp::Broadcast(a, _)
@@ -625,7 +625,7 @@ pub(crate) fn operands(sop: &ScheduledOp) -> impl Iterator<Item = ValueId> + use
         ScheduledOp::MulAdd(a, b, c)
         | ScheduledOp::If(a, b, c)
         | ScheduledOp::LanewiseMatrixProduct(a, b, c)
-        | ScheduledOp::UnionProduct(a, b, c) => (Some(*a), Some(*b), Some(*c)),
+        | ScheduledOp::NibbleProduct(_, a, b, c) => (Some(*a), Some(*b), Some(*c)),
     };
     [a, b, c].into_iter().flatten()
 }
@@ -664,4 +664,16 @@ fn structural_children(sop: &ScheduledOp) -> impl Iterator<Item = ValueId> + use
         _ => [None, None],
     };
     all_operands(sop).chain(extra.into_iter().flatten())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum XorLayout {
+    Rows,
+    Nibbles,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NibbleJoin {
+    Or,
+    Xor,
 }

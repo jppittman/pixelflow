@@ -269,7 +269,7 @@ impl X86 for Avx2 {
             // A comparison is an ordinary all-ones/all-zeros vector directly
             // (no k-register step, unlike AVX-512).
             LaneOp::Binary(op, a, c) => {
-                let v = x86_64::arithmetic(b, op, (a.value(), c.value()));
+                let v = x86_64::arithmetic(b, op, a.value(), c.value());
                 if op.on_masks(a.mask(), c.mask()).is_some() {
                     Lane::Mask(v)
                 } else {
@@ -285,7 +285,7 @@ impl X86 for Avx2 {
                 })
             })),
             LaneOp::MulAdd(x, y, addend) => {
-                Lane::Vector(x86_64::mul_add(b, (x.value(), y.value()), addend.value()))
+                Lane::Vector(x86_64::mul_add(b, x.value(), y.value(), addend.value()))
             }
             // `cond ? if_true : if_false`: one `vblendvps` when `cond` is a
             // proven canonical lane mask, else bit-by-bit `and`/`andn`/`or`.
@@ -376,8 +376,20 @@ impl X86 for Avx2 {
             LaneOp::LanewiseMatrixProduct { low, high, x } => Lane::Vector(
                 x86_64::lanewise_matrix_product(b, [low.value(), high.value()], x.value()),
             ),
-            LaneOp::UnionColumns(word) => Lane::Vector(x86_64::union_table(b, word.value())?),
-            LaneOp::UnionProduct { low, high, x } => Lane::Vector(x86_64::union_product(
+            LaneOp::NibbleColumns(crate::program::NibbleJoin::Xor, _)
+            | LaneOp::NibbleProduct {
+                join: crate::program::NibbleJoin::Xor,
+                ..
+            } => crate::selection::not_native("XOR nibble tables"),
+            LaneOp::NibbleColumns(crate::program::NibbleJoin::Or, word) => {
+                Lane::Vector(x86_64::union_table(b, word.value())?)
+            }
+            LaneOp::NibbleProduct {
+                join: crate::program::NibbleJoin::Or,
+                low,
+                high,
+                x,
+            } => Lane::Vector(x86_64::union_product(
                 b,
                 [low.value(), high.value()],
                 x.value(),

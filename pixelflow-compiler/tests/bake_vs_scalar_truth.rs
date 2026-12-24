@@ -3,7 +3,7 @@
 //!
 //! Ground truth is scalar `f32` computed here in Rust, deliberately not an
 //! oracle that shares a definition with the thing it checks: that cannot see a
-//! shared-definition bug (CLAUDE.md, "Precision is on the table; range is
+//! shared-definition bug (AGENTS.md, "Precision is on the table; range is
 //! not"). A kernel is baked over a one-point lattice, which is the only way a
 //! kernel becomes a number.
 //!

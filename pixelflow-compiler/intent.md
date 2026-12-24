@@ -33,7 +33,7 @@
 
 ## Enforced by
 - [Stage tests](src/tests/intent.md) drive parse, analysis, lowering and expansion.
-  [Integration helpers](tests/common/intent.md) compare written expressions with builders after linking.
+  [Integration helpers](tests/common/program.rs) compare written expressions with builders after linking.
 - [Binding times](tests/binding_times.rs), [entry calls](tests/entry_calls.rs),
   [derivatives under warps](tests/derivative_under_warp.rs) and [Rust value comparisons](tests/rustc_is_the_oracle.rs)
   exercise generated host APIs.

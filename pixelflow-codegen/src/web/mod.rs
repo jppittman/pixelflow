@@ -2,9 +2,7 @@
 //! canonical argument order and contiguous, read-only f32 table image.
 mod wasm;
 use pixelflow_ir::{ExprArena, ExprId, Kernel, LatticeShape, Uniform};
-#[allow(unused_imports)]
-pub use wasm::search_model;
-pub use wasm::{cost_model, cost_vector, simd_bytes};
+pub use wasm::{cost_model, cost_vector, search_model, simd_bytes};
 type Error = Box<dyn std::error::Error>;
 
 /// A browser program with its linked input data.
@@ -42,9 +40,8 @@ impl Pixels {
     pub fn wasm(&self) -> Result<Vec<u8>, Error> {
         let g = &self.graph;
         wasm::pixels(
-            "collapse",
-            (&g.arena, &[g.root], &[0]),
-            g.extent,
+            g.arena.term(g.root),
+            LatticeShape::new(g.extent),
             &g.tables,
             wasm::Abi::Linear {
                 pages: self.minimum_pages()?,
@@ -127,8 +124,7 @@ pub fn pixels(kernel: &Kernel, extent: [u32; 2], args: &[Uniform]) -> Result<Pix
         }
         tables.extend(data.iter().flat_map(|x| x.to_le_bytes()));
     }
-    let graph =
-        crate::backend::Backend::compile(&Browser, kernel, shape, &plan.buffers, &plan.uniforms)?;
+    let graph = crate::backend::Backend::compile(&Browser, kernel, shape)?;
     Ok(Pixels {
         graph,
         tables,
@@ -144,13 +140,7 @@ pub fn executable(arena: &ExprArena, root: ExprId, shape: LatticeShape) -> Resul
         .iter()
         .map(|b| (0, b.width.checked_mul(b.height).expect("table overflow")))
         .collect::<Vec<_>>();
-    wasm::pixels(
-        "collapse",
-        (arena, &[root], &[0]),
-        shape.extent(),
-        &tables,
-        wasm::Abi::Directory,
-    )
+    wasm::pixels(arena.term(root), shape, &tables, wasm::Abi::Directory)
 }
 
 #[cfg(test)]

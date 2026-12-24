@@ -33,8 +33,6 @@ const BYTES_PER_PIXEL: usize = std::mem::size_of::<PlatformPixel>();
 /// pins the layout.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-// Every field is declared for the layout; the platform reads `type_` and `shmseg`.
-#[allow(dead_code)]
 pub(super) struct ShmCompletionEvent {
     pub(super) type_: c_int,
     pub(super) serial: c_ulong,

@@ -2,7 +2,7 @@
 //!
 //! Mirrors `optimizer_laws.rs`'s G4
 //! (`observation_is_optional_and_does_not_move_the_budget`) for the same
-//! reason: CLAUDE.md's budget-determinism guarantee ("the same kernel
+//! reason: AGENTS.md's budget-determinism guarantee ("the same kernel
 //! compiles to the same code") has to hold whether or not a diagnostic
 //! feature happens to be compiled in and switched on — an instrument is
 //! optional only if attaching it cannot change what the instrumented thing
@@ -19,8 +19,8 @@
 
 #![cfg(feature = "saturation-telemetry")]
 
-use pixelflow_ir::OpKind;
 use pixelflow_ir::arena::{ExprArena, ExprId};
+use pixelflow_ir::{OpKind, Term};
 use pixelflow_search::egraph::{Budget, EClassId, Optimized, Optimizer, Saturation};
 
 /// A structural rendering of the extracted DAG, for equality comparisons —
@@ -52,20 +52,24 @@ fn fixture() -> (ExprArena, ExprId) {
     (a, root)
 }
 
-/// Insert `root` into a fresh e-graph carrying `optimizer`'s rule set,
-/// optionally switching on growth telemetry first, then run.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Telemetry {
+    Off,
+    Growth,
+}
+
+/// Insert `term` into a fresh e-graph carrying `optimizer`'s rule set, then run.
 fn insert_and_run(
     mut optimizer: Optimizer,
-    arena: &ExprArena,
-    root: ExprId,
-    enable_growth: bool,
+    term: Term<'_>,
+    telemetry: Telemetry,
 ) -> (Saturation, EClassId, Optimized) {
     let mut eg = optimizer.egraph();
-    if enable_growth {
+    if telemetry == Telemetry::Growth {
         eg.enable_growth_telemetry();
     }
     let root_class = pixelflow_search::egraph::insert(
-        arena.term(root),
+        term,
         &mut eg,
         pixelflow_search::egraph::Vocabulary::Templates,
     )
@@ -80,8 +84,10 @@ fn insert_and_run(
 fn growth_telemetry_does_not_move_saturation() {
     let (arena, root) = fixture();
 
-    let (eg_off, root_off, out_off) = insert_and_run(Optimizer::production(), &arena, root, false);
-    let (eg_on, root_on, out_on) = insert_and_run(Optimizer::production(), &arena, root, true);
+    let (eg_off, root_off, out_off) =
+        insert_and_run(Optimizer::production(), arena.term(root), Telemetry::Off);
+    let (eg_on, root_on, out_on) =
+        insert_and_run(Optimizer::production(), arena.term(root), Telemetry::Growth);
 
     assert_eq!(
         out_off.stats.stop, out_on.stats.stop,
@@ -142,15 +148,13 @@ fn growth_telemetry_does_not_move_saturation_under_a_tight_budget() {
     for budget in [1u64, 3, 10, 50, 500] {
         let (eg_off, root_off, out_off) = insert_and_run(
             Optimizer::production().budget(Budget::Applications(budget)),
-            &arena,
-            root,
-            false,
+            arena.term(root),
+            Telemetry::Off,
         );
         let (eg_on, root_on, out_on) = insert_and_run(
             Optimizer::production().budget(Budget::Applications(budget)),
-            &arena,
-            root,
-            true,
+            arena.term(root),
+            Telemetry::Growth,
         );
         assert_eq!(
             out_off.stats.applications, out_on.stats.applications,

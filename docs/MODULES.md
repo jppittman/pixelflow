@@ -6,6 +6,7 @@ Start with [Denotation](DENOTATION.md) for the meaning of an expression and the 
 
 | Question | Follow these handoffs |
 | --- | --- |
+| How is a contraction scheduled? | [Algebra and layout](../pixelflow-ir/src/contraction.rs) → [grouping](../pixelflow-search/src/contraction.rs) or [packed plans](../pixelflow-search/src/contraction/rows.rs) → [execution](../pixelflow-codegen/intent.md#contractions) |
 | Where does a function become an executable kernel? | [Front end](#language-and-construction) → [immutable expression](../pixelflow-ir/intent.md) → [search](#equivalence-and-cost) → [scoped program](../pixelflow-codegen/src/program/intent.md) → [target](#computation-backends) |
 | Why did a repeated scene recompile or a plane miss? | [Scene](../pixelflow-graphics/src/render/intent.md) → [lattice](../pixelflow-core/src/lattice/intent.md) → [saturation and extraction](../pixelflow-search/intent.md) → [code and binding](../pixelflow-codegen/src/intent.md). Compare the input identities, extent, selected schedule and lifetime at each boundary. |
 | Where does a WebGPU change go? | The [lattice adapter](../pixelflow-core/src/lattice/backend/intent.md) requests a result. [WebGPU codegen](../pixelflow-codegen/src/webgpu/intent.md) owns compute lowering and the device program. The [browser host](../pixelflow-runtime/src/platform/web/intent.md) supplies the imported calls and presents. A generic kernel never needs to know the WebGPU binding layout. |
@@ -25,7 +26,6 @@ Start with [Denotation](DENOTATION.md) for the meaning of an expression and the 
 | [Lowering](../pixelflow-compiler/src/lower/intent.md) | One walk over checked entries with a construction site for each stage |
 | [Macro emission](../pixelflow-compiler/src/emit/intent.md) | Rust constructors and the interface exposed to callers |
 | [Stage tests](../pixelflow-compiler/src/tests/intent.md) | Internal checks at pass boundaries |
-| [Integration comparisons](../pixelflow-compiler/tests/common/intent.md) | Public macro expressions and sample comparisons |
 | [pixelflow-ir](../pixelflow-ir/intent.md) | Immutable DAG, signatures, argument identity, binders, linking and spatial dependencies |
 
 ## Equivalence and cost

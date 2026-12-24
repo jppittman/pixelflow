@@ -311,16 +311,13 @@ pub enum AppData {
     ///
     /// # Example
     ///
-    /// ```ignore
-    /// use pixelflow_graphics::render::scene::{constant_platform_scene, Scene};
+    /// ```
+    /// use pixelflow_runtime::AppData;
+    /// use pixelflow_graphics::render::scene::constant_platform_scene;
     ///
-    /// // A solid colour at the frame's size.
-    /// tx.send(Message::Data(AppData::RenderSurface(
-    ///     constant_platform_scene([1.0, 0.0, 0.0, 1.0], [width, height]),
-    /// )))?;
-    ///
-    /// // Any other scene is the same shape: a compiled program, bound.
-    /// tx.send(Message::Data(AppData::RenderSurface(Scene::Packed(frame))))?;
+    /// // A solid colour at the frame's size, to send on the engine's data lane.
+    /// let red = AppData::RenderSurface(constant_platform_scene([1.0, 0.0, 0.0, 1.0], [64, 64]));
+    /// # drop(red);
     /// ```
     ///
     /// # Performance Notes

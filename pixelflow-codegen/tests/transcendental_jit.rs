@@ -64,7 +64,7 @@ fn exp_log_kernels_compile_and_agree_with_std() {
 
 // ── Floating-point edge cases: the documented contract, not IEEE ─────────────
 //
-// The language's FP contract (CLAUDE.md, "Floating point at the edges") is
+// The language's FP contract (AGENTS.md, "Floating point at the edges") is
 // *hardware semantics*, deliberately not scalar Rust's: NaN comparisons,
 // Min/Max NaN handling and Round's tie-breaking follow whatever the SIMD
 // instruction does, because matching `f32::min`/`f32::round` would cost extra
@@ -244,7 +244,7 @@ fn round_agrees_between_tiers_away_from_ties() {
 /// constant folding is covered where the folder lives
 /// (`pixelflow-search::math::algebra`, `platform_specific_fold_tests`) — this
 /// only pins the classification, which is what the emitters and the contract
-/// table in CLAUDE.md are written against.
+/// table in AGENTS.md are written against.
 #[test]
 fn platform_specific_ops_are_classified() {
     use pixelflow_ir::OpKind;
@@ -546,7 +546,7 @@ fn a_zero_shift_count_compiles_as_the_identity() {
     }
 }
 
-// ── exp / exp2 saturation (CLAUDE.md, "Floating point at the edges") ─────────
+// ── exp / exp2 saturation (AGENTS.md, "Floating point at the edges") ─────────
 //
 // The contract: exp and exp2 saturate past ±126 exponents rather than
 // overflowing to inf. The expansion (`expand_exp2`, pixelflow-ir passes) clamps

@@ -16,7 +16,7 @@
 //! The judge is never a pixelflow evaluator. Each kernel is written a second
 //! time as an ordinary `f64` closure over `(x, y)`, with `std`'s `sin`/`cos`,
 //! and the two are compared texel by texel — a same-form check cannot see a
-//! shared-definition bug (CLAUDE.md, "Precision is on the table").
+//! shared-definition bug (AGENTS.md, "Precision is on the table").
 //!
 //! The lattice is 37×5: 37 is odd and prime, so no SIMD width divides a row
 //! and every row ends in a partial batch.
