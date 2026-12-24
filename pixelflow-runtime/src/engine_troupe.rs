@@ -338,6 +338,7 @@ pub struct EngineTroupe {
 impl EngineTroupe {
     /// Start the platform and host the render coordinator on a green thread.
     pub fn with_config(mut config: EngineConfig) -> Result<Self, RuntimeError> {
+        crate::platform::seal_init();
         launch::configure(&mut config);
         let mut troupe = launch::troupe();
 

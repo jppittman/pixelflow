@@ -139,3 +139,14 @@ rust_test(
     srcs = ["pixelflow-codegen/tests/jit_cache_sharing.rs"],
     deps = [":pixelflow_codegen", ":pixelflow_ir"],
 )
+
+rust_test(
+    name = "runtime_test",
+    crate = ":pixelflow_runtime",
+)
+
+rust_test(
+    name = "platform_init_test",
+    srcs = ["bazel/platform_init_test.rs"],
+    deps = [":pixelflow_runtime", "@pf_serde_json//:lib"],
+)

@@ -39,6 +39,7 @@ def _package_impl(ctx):
             ctx.file.license.path,
             str(ctx.attr.width),
             str(ctx.attr.height),
+            ctx.attr.platform_init,
         ],
         command = 'exec bash "$@"',
         mnemonic = "PixelFlowWeb",
@@ -54,12 +55,24 @@ _package = rule(
         "license": attr.label(default = Label("//:LICENSE.md"), allow_single_file = True),
         "packager": attr.label(default = Label("//:pixelflow-runtime/src/platform/web/package.sh"), allow_single_file = True),
         "width": attr.int(mandatory = True),
+        "platform_init": attr.string(),
         "height": attr.int(mandatory = True),
     },
 )
 
-def pixelflow_web(name, exporter, crate_root, srcs, compile_data, deps, proc_macro_deps, crate_features, page, width, height):
+def pixelflow_web(name, exporter, crate_root, srcs, compile_data, deps, proc_macro_deps, crate_features, page, width, height, platform_init = None):
     """Compile the game with a host audio exporter and the threaded WASI toolchain."""
+    flags = []
+    if platform_init != None:
+        if type(platform_init) != "dict" or platform_init.keys() != ["setMemoryLimit"]:
+            fail("expected a setMemoryLimit platform message")
+        payload = platform_init["setMemoryLimit"]
+        if type(payload) != "dict" or payload.keys() != ["bytes"]:
+            fail("setMemoryLimit requires exactly one bytes field")
+        limit = payload["bytes"]
+        if type(limit) != "int" or limit <= 0 or limit > 4294967296 or limit % 65536:
+            fail("wasm32 memory limit must be 1..65536 whole 64 KiB pages")
+        flags.append("-Clink-arg=--max-memory=" + str(limit))
     audio = name + "_audio"
     image = name + "_wasm"
     _audio(name = audio, exporter = exporter)
@@ -73,7 +86,7 @@ def pixelflow_web(name, exporter, crate_root, srcs, compile_data, deps, proc_mac
         proc_macro_deps = proc_macro_deps,
         platform = Label("//:wasi_threads"),
         rustc_env = {"PIXELFLOW_BUILD": "$(execpath :" + audio + ")"},
-        rustc_flags = ["-Clink-arg=--export=__stack_pointer", "-Cstrip=symbols"],
+        rustc_flags = ["-Clink-arg=--export=__stack_pointer", "-Cstrip=symbols"] + flags,
         edition = "2024",
     )
     _package(
@@ -82,5 +95,6 @@ def pixelflow_web(name, exporter, crate_root, srcs, compile_data, deps, proc_mac
         page = page,
         width = width,
         height = height,
+        platform_init = json.encode(platform_init) if platform_init != None else "",
         visibility = ["//visibility:public"],
     )

@@ -65,3 +65,18 @@ links the stack pointer export and stages a flat web_dist containing the
 page, matching JavaScript runtime, layout, license and compressed Wasm.
 The package action uses Bash, gzip, awk and wc. Publishing and HTTP policy
 belong to the consumer.
+
+### Platform initialization
+
+To set an explicit total memory ceiling, pass a startup message to
+`pixelflow_web`, for example `platform_init = {"setMemoryLimit": {"bytes": 2147483648}}`.
+The rule links the Wasm import with that maximum and carries the same message
+in layout.json. The host consumes it before allocating shared linear memory.
+Use whole 64 KiB pages, large enough for the initial image and runtime.
+Omitting the message preserves the existing growth allowance.
+A custom host can send `platformInit` via openRuntime within the linked maximum.
+
+Native applications call `pixelflow_runtime::platform::send_init(PlatformInit::SetMemoryLimit { bytes })?`
+before engine startup with a nonzero byte count. Linux lowers the process soft
+address-space limit (page aligned). macOS rejects the request as unsupported.
+The first accepted message closes the port. Engine startup also closes it.
