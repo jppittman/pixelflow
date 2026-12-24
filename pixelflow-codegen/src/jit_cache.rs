@@ -365,6 +365,26 @@ pub fn compile(kernel: &pixelflow_ir::Kernel, shape: LatticeShape) -> Result<Lin
     rows(lookup(kernel, shape), kernel, shape)
 }
 
+/// Select a legal contraction grouping for this target before the normal
+/// optimized compile. The resulting expression and grid use the ordinary
+/// cache key. Only the selected kernel enters runtime search.
+///
+/// # Errors
+/// As for [compile].
+///
+/// # Panics
+/// As for [pixelflow_search::contraction::Weights::select] and [compile].
+pub fn compile_contraction<A: pixelflow_ir::contraction::Algebra>(
+    product: &pixelflow_ir::Contraction<A>,
+) -> Result<Linked, CompileError> {
+    use pixelflow_search::contraction::Weights;
+    let model = crate::platform_cost_model();
+    let lanes = core::num::NonZeroU32::new((crate::jit_vector_bytes() / size_of::<u32>()) as u32)
+        .expect("a SIMD vector holds a word");
+    let selected = Weights::for_target(model).select(product, model, lanes);
+    compile(&selected.kernel, product.shape())
+}
+
 /// Specialize a previously extracted expression without repeating search.
 ///
 /// # Errors

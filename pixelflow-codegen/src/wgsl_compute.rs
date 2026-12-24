@@ -18,6 +18,7 @@ pub(crate) fn cost_model() -> &'static pixelflow_search::egraph::CostModel {
 pub(super) enum ComputeKind {
     RealIndices,
     WordPixels,
+    WordIndices,
 }
 
 // WebGPU guarantees 65,535 workgroups per axis. Both the shader and
@@ -59,6 +60,7 @@ pub(super) fn compute(
     }
     let (sort, ty, offset) = match kind {
         ComputeKind::RealIndices => (Sort::Real, "f32", "0.0"),
+        ComputeKind::WordIndices => (Sort::Word, "u32", "0.0"),
         ComputeKind::WordPixels => (Sort::Word, "u32", "0.5"),
     };
     let shader = sample(arena, root, bindings, sort)?;
@@ -174,6 +176,31 @@ mod tests {
         assert!(wgsl.contains("= min(v"), "{wgsl}");
         assert!(!wgsl.contains("addsat"), "{wgsl}");
         assert!(!wgsl.contains("bitcast<f32>"), "{wgsl}");
+    }
+
+    #[test]
+    fn packed_rows_sample_indices() {
+        let decl = |height| BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 1,
+            height,
+        };
+        let product = pixelflow_ir::contraction::PackedRows::new(decl(3), decl(32)).unwrap();
+        let mut arena = ExprArena::new();
+        let root = arena.splice_term(product.kernel().term());
+        let source = compute(
+            &arena,
+            root,
+            [1, 3],
+            Wgsl {
+                tables: &[(0, 3), (3, 32)],
+                planes: &[],
+            },
+            ComputeKind::WordIndices,
+        )
+        .unwrap();
+        assert!(source.contains("f32(idx % 1u) + 0.0"));
+        assert!(source.contains("out: array<u32>"));
     }
 
     #[test]

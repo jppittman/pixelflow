@@ -1,0 +1,238 @@
+//! A rectangular contraction using only existing IR. A and B are stored
+//! in strips of eight rows, four columns per little-endian word.
+use pixelflow_codegen::jit_cache;
+use pixelflow_ir::arena::{BufferDecl, BufferIdentity};
+use pixelflow_ir::{
+    Contraction,
+    contraction::{Blocks, Boolean, Gf2},
+};
+
+#[test]
+fn rectangular_gf2_and_boolean_products() {
+    // A 24x40 times B 40x68. Seventeen output words exercise the SIMD tail.
+    const M: usize = 24;
+    const K: usize = 40;
+    const N: usize = 68;
+    let decl = |m: usize, n: usize| BufferDecl {
+        id: BufferIdentity::mint(),
+        width: (n / 4) as u32,
+        height: (m / 8) as u32,
+    };
+    let a = decl(M, K);
+    let b = decl(K, N);
+    let mut seed = 513u32;
+    let mut data = |len: usize| {
+        (0..len)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                f32::from_bits(seed & seed.rotate_left(9))
+            })
+            .collect::<Vec<_>>()
+    };
+    let left = data(M * K / 32);
+    let right = data(K * N / 32);
+    let bit = |v: &[f32], width: usize, i: usize, j: usize| {
+        (v[(i / 8) * (width / 4) + j / 4].to_bits() >> (8 * (j % 4) + i % 8)) & 1
+    };
+    for parity in [true, false] {
+        let linked = if parity {
+            jit_cache::compile_contraction(&Contraction::<Blocks<Gf2>>::from_strips(a, b).unwrap())
+        } else {
+            jit_cache::compile_contraction(
+                &Contraction::<Blocks<Boolean>>::from_strips(a, b).unwrap(),
+            )
+        }
+        .unwrap();
+        let mut ctx: Vec<_> = linked
+            .buffers
+            .iter()
+            .map(|d| {
+                if d.id == a.id {
+                    left.as_ptr()
+                } else {
+                    assert_eq!(d.id, b.id);
+                    right.as_ptr()
+                }
+            })
+            .collect();
+        let origin = [0f32; 2];
+        ctx.extend([origin.as_ptr(), origin.as_ptr()]);
+        let mut out = vec![0f32; M * N / 32];
+        // SAFETY: complete input strips, no uniforms, two origin values, and
+        // exactly M/8 rows of N/4 output words with matching pitch.
+        unsafe {
+            linked.kernel.call(ctx.as_ptr(), out.as_mut_ptr(), N / 4);
+        }
+        for i in 0..M {
+            for j in 0..N {
+                let count: u32 = (0..K)
+                    .map(|k| bit(&left, K, i, k) & bit(&right, N, k, j))
+                    .sum();
+                assert_eq!(
+                    bit(&out, N, i, j),
+                    if parity {
+                        count % 2
+                    } else {
+                        u32::from(count != 0)
+                    },
+                    "{i},{j} parity={parity}"
+                );
+            }
+        }
+    }
+}
+
+use pixelflow_ir::{
+    Bits, Cost, Int, Kernel, LatticeShape,
+    contraction::{Algebra, Group, MinPlus, Real, Wrapping},
+};
+use pixelflow_search::contraction::Weights;
+
+fn check_point<A: Algebra>(product: &Contraction<A>, expected: u32) {
+    assert_eq!(product.shape(), LatticeShape::POINT);
+    for group in product.groups() {
+        let term = product.lower(group).unwrap();
+        let linked = jit_cache::compile(&term, product.shape()).unwrap();
+        assert!(linked.buffers.is_empty() && linked.uniforms.is_empty());
+        let origin = [0f32; 2];
+        let ctx = [origin.as_ptr(), origin.as_ptr()];
+        let mut out = [0f32];
+        // SAFETY: no parameters, two origin values, exactly one output.
+        unsafe {
+            linked.kernel.call(ctx.as_ptr(), out.as_mut_ptr(), 1);
+        }
+        assert_eq!(out[0].to_bits(), expected, "{group:?}");
+    }
+}
+
+#[test]
+fn every_group_handles_remainders_and_nested_binders() {
+    let p = Contraction::<Wrapping>::contract(
+        pixelflow_ir::contraction::Domain {
+            shape: LatticeShape::POINT,
+            inner: 19,
+        },
+        |k| {
+            Int::sum_over(0..3, |j| {
+                k.trunc_to_int().int().add(&j.trunc_to_int().int())
+            })
+        },
+        |k| k.trunc_to_int().int().mul(&Int::constant(-5)),
+    );
+    assert_eq!(p.groups().count(), 4);
+    let expected: i32 = (0..19).map(|k| (3 * k + 3) * (-5 * k)).sum();
+    check_point(&p, expected as u32);
+}
+
+#[test]
+fn algebra_controls_multiply_identity_and_grouping() {
+    let p = Contraction::<Real>::matmul([1, 11, 1], |_, k| k.clone(), |_, _| Kernel::constant(2.0));
+    assert!(p.lower(Group::Two).is_none());
+    check_point(&p, 110f32.to_bits());
+    let empty = Contraction::<MinPlus>::contract(
+        pixelflow_ir::contraction::Domain {
+            shape: LatticeShape::POINT,
+            inner: 0,
+        },
+        |_| unreachable!(),
+        |_| unreachable!(),
+    );
+    check_point(&empty, u32::MAX);
+    let min = Contraction::<MinPlus>::contract(
+        pixelflow_ir::contraction::Domain {
+            shape: LatticeShape::POINT,
+            inner: 11,
+        },
+        |k| k.trunc_to_int().cost(),
+        |_| Cost::constant(u32::MAX - 2),
+    );
+    check_point(&min, u32::MAX - 2);
+    let operand = |_: &Kernel| Bits::constant(0xa51d_73ab);
+    check_point(
+        &Contraction::<Gf2>::contract(
+            pixelflow_ir::contraction::Domain {
+                shape: LatticeShape::POINT,
+                inner: 18,
+            },
+            operand,
+            operand,
+        ),
+        0,
+    );
+    check_point(
+        &Contraction::<Boolean>::contract(
+            pixelflow_ir::contraction::Domain {
+                shape: LatticeShape::POINT,
+                inner: 18,
+            },
+            operand,
+            operand,
+        ),
+        0xa51d_73ab,
+    );
+}
+
+#[test]
+fn vector_pick_responds_to_prices_and_ties_are_stable() {
+    let model = pixelflow_codegen::platform_cost_model();
+    let p = Contraction::<Wrapping>::matmul(
+        [3, 19, 17],
+        |y, k| y.add(k).trunc_to_int().int(),
+        |k, x| x.mul(k).trunc_to_int().int(),
+    );
+    let choose = |arithmetic, iteration, node| {
+        Weights {
+            arithmetic,
+            iteration,
+            node,
+        }
+        .select(&p, model, 4.try_into().unwrap())
+    };
+    assert_eq!(choose(0, 0, 0).group, Group::One);
+    assert_eq!(choose(0, 0, 1).group, Group::One);
+    let pick = choose(0, 1, 0);
+    assert_eq!(pick.group, Group::Eight);
+    assert_eq!(pick.score, 3 * 5 * 2);
+    assert_eq!(pick.features.iterations, pick.score);
+    assert!(pick.features.arithmetic > 0);
+    let a = BufferDecl {
+        id: BufferIdentity::mint(),
+        width: 3,
+        height: 1,
+    };
+    assert!(Contraction::<Blocks<Gf2>>::from_strips(a, a).is_none());
+}
+
+#[test]
+fn procedural_matmul_composes_without_a_buffer() {
+    let a = Contraction::<Wrapping>::matmul(
+        [2, 3, 5],
+        |row, k| row.mul(&Kernel::constant(3.)).add(k).trunc_to_int().int(),
+        |k, col| k.add(col).trunc_to_int().int(),
+    );
+    let b = Contraction::<Wrapping>::matmul(
+        [2, 5, 3],
+        |row, k| a.at(row, k),
+        |k, col| k.add(col).trunc_to_int().int(),
+    );
+    let linked = jit_cache::compile_contraction(&b).unwrap();
+    assert!(linked.buffers.is_empty() && linked.uniforms.is_empty());
+    let origin = [0f32; 2];
+    let ctx = [origin.as_ptr(), origin.as_ptr()];
+    let mut out = [0f32; 6];
+    // SAFETY: no parameters, two origin values, two rows of three words.
+    unsafe {
+        linked.kernel.call(ctx.as_ptr(), out.as_mut_ptr(), 3);
+    }
+    for i in 0..2 {
+        for j in 0..3 {
+            let expected: usize = (0..5)
+                .map(|k| {
+                    let left: usize = (0..3).map(|l| (3 * i + l) * (l + k)).sum();
+                    left * (k + j)
+                })
+                .sum();
+            assert_eq!(out[i * 3 + j].to_bits(), expected as u32);
+        }
+    }
+}

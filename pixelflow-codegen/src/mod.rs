@@ -59,6 +59,7 @@ pub static PLATFORM_COST_MODEL: std::sync::LazyLock<&'static pixelflow_search::e
 pub mod metal;
 #[cfg(any(test, all(feature = "metal", target_os = "macos")))]
 mod metal_cost;
+pub mod packed;
 mod pass;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod pipeline;

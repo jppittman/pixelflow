@@ -38,6 +38,8 @@ pub mod dyadic;
 pub mod fold;
 pub use fold::{Binder, Bound, Fold, FoldHeader, KnownRange, Monoid, Placeholder};
 
+pub mod contraction;
+pub use contraction::Contraction;
 pub mod cost;
 pub use cost::{PLATFORM_COST_LEN, PlatformCostVector};
 pub mod kind;

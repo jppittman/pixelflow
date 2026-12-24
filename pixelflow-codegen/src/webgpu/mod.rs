@@ -147,7 +147,7 @@ impl Backend for WebGpuCompiler<'_> {
             Target::Compute(compute_kind) => {
                 let kind = match compute_kind {
                     ComputeKind::RealIndices => KIND_COMPUTE_REAL,
-                    ComputeKind::WordPixels => KIND_COMPUTE_WORD,
+                    ComputeKind::WordPixels | ComputeKind::WordIndices => KIND_COMPUTE_WORD,
                 };
                 (
                     kind,
@@ -210,6 +210,16 @@ impl<T> Drop for Program<T> {
 }
 
 impl Program {
+    /// Compile a real contraction with the device opcode prices.
+    pub fn contraction(
+        product: &pixelflow_ir::Contraction<pixelflow_ir::contraction::Real>,
+    ) -> Result<Self, Error> {
+        Self::compile(
+            &pixelflow_search::contraction::device(product, cost_model()),
+            product.shape(),
+        )
+    }
+
     /// Compile a real-valued compute kernel over index coordinates.
     pub fn compile(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
         Self::build(kernel, shape, Target::Compute(ComputeKind::RealIndices))
@@ -223,6 +233,32 @@ impl Program {
 }
 
 impl Program<u32> {
+    /// Compile an exact contraction on integer lattice coordinates.
+    pub fn word_contraction<A: pixelflow_ir::contraction::Algebra>(
+        product: &pixelflow_ir::Contraction<A>,
+    ) -> Result<Self, Error>
+    where
+        A::Output: pixelflow_ir::contraction::WordElement,
+    {
+        Self::words(
+            &pixelflow_search::contraction::device(product, cost_model()),
+            product.shape(),
+        )
+    }
+
+    /// Compile a packed GF(2) product with one indexed invocation per output word.
+    pub fn packed(
+        product: pixelflow_ir::contraction::PackedRows,
+        inputs: [&[u32]; 2],
+    ) -> Result<Self, Error> {
+        let kernel = crate::packed::bound_kernel(product, inputs)?;
+        Self::words(&kernel, product.shape())
+    }
+
+    fn words(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
+        Self::build(kernel, shape, Target::Compute(ComputeKind::WordIndices))
+    }
+
     /// Compile a packed-word compute kernel sampled at pixel centers.
     pub fn pixels(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
         Self::build(kernel, shape, Target::Compute(ComputeKind::WordPixels))

@@ -20,7 +20,7 @@ use pixelflow_ir::{ExprArena, ExprId, LatticeShape, Term};
 pub fn legalize(term: Term<'_>, shape: LatticeShape) -> Result<(ExprArena, ExprId), CompileError> {
     let target = isa::target();
     let lanes = (emit::vector_bytes(target.isa()) / core::mem::size_of::<f32>()) as u32;
-    let factored = legalization(shape, lanes, emit::native_ops(target)).run(term)?;
+    let factored = legalization(shape, lanes, emit::native_schedule(target)).run(term)?;
     Ok((factored.arena, factored.root))
 }
 
@@ -283,7 +283,8 @@ pub(crate) mod tests {
     /// The stages that make a schedule, at a width a test chooses: everything
     /// a compile runs before scoping.
     pub(crate) fn schedule_for(term: Term<'_>, shape: LatticeShape, lanes: u32) -> Lowered {
-        let schedule = legalization(shape, lanes, OpSet::EMPTY).then(Lower);
+        let schedule =
+            legalization(shape, lanes, OpSet::EMPTY).then(Lower(crate::program::XorLayout::Rows));
         schedule.run(term).expect("legalize")
     }
 
@@ -888,7 +889,7 @@ pub(crate) mod tests {
         let by_lane = Bits::lookup(table, &Kernel::x().floor(), &x).into_kernel();
         let lowered = |kernel: &Kernel, native| {
             legalization(TWO_BATCHES, FOUR_LANES, native)
-                .then(Lower)
+                .then(Lower(crate::program::XorLayout::Rows))
                 .run(kernel.term())
                 .expect("legalize")
         };
@@ -931,7 +932,7 @@ pub(crate) mod tests {
         for product in [BitMatrix::xor_of_ands, BitMatrix::or_of_ands] {
             let kernel = product(&matrix, &x).into_kernel();
             let native = legalization(TWO_BATCHES, FOUR_LANES, OpSet::EMPTY)
-                .then(Lower)
+                .then(Lower(crate::program::XorLayout::Rows))
                 .run(kernel.term())
                 .expect("legalize");
             let words = |per_batch: bool| {
@@ -982,7 +983,7 @@ pub(crate) mod tests {
             let matrix = BitMatrix::from_words([words[0].clone(), words[1].shl(9)]);
             let kernel: pixelflow_ir::Bits = product(&matrix, &by_lane);
             legalization(TWO_BATCHES, FOUR_LANES, native)
-                .then(Lower)
+                .then(Lower(crate::program::XorLayout::Rows))
                 .run(kernel.into_kernel().term())
                 .expect("legalize")
         };
@@ -991,7 +992,7 @@ pub(crate) mod tests {
             let is_ready = |op: &ScheduledOp| {
                 matches!(
                     op,
-                    ScheduledOp::MatrixRows(..) | ScheduledOp::UnionColumns(..)
+                    ScheduledOp::MatrixRows(..) | ScheduledOp::NibbleColumns(..)
                 )
             };
             lowered

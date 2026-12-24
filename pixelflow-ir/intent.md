@@ -36,3 +36,7 @@
 
 ## Decided in
 [Module map](../docs/MODULES.md) · [Denotation](../docs/DENOTATION.md) · [Composition shares](../docs/language/2026-12-14-composition-shares.md) · [One term, two phases](../docs/compiler/2026-12-14-one-term-two-phases.md) · [Composition is linking](../docs/language/2026-09-09-composition-is-linking.md) · [Kernels evaluate kernels](../docs/language/2026-10-15-kernels-evaluate-kernels.md) · [A bound is a value](../docs/language/2026-10-20-a-bound-is-a-value.md)
+
+## Contractions
+
+A [Contraction](src/contraction.rs) carries its algebra, output lattice and bounded shared axis. Only exact associative sums permit regrouping. [PackedRows](src/contraction/rows.rs) validates whole-word GF(2) storage and can produce an indexed kernel for any expression backend.

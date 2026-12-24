@@ -117,8 +117,8 @@ impl Unions {
                         | ScheduledOp::MatrixRows(..)
                         | ScheduledOp::MatrixProduct(..)
                         | ScheduledOp::LanewiseMatrixProduct(..)
-                        | ScheduledOp::UnionColumns(..)
-                        | ScheduledOp::UnionProduct(..)
+                        | ScheduledOp::NibbleColumns(..)
+                        | ScheduledOp::NibbleProduct(..)
                         | ScheduledOp::Reduce { .. }
                 )
                 && paths
@@ -243,7 +243,8 @@ impl ArmBlock {
                 ScheduledOp::MatrixProduct(..) | ScheduledOp::LanewiseMatrixProduct(..) => {
                     OpKind::BitMatXor
                 }
-                ScheduledOp::UnionProduct(..) => OpKind::BitMatOr,
+                ScheduledOp::NibbleProduct(super::NibbleJoin::Or, ..) => OpKind::BitMatOr,
+                ScheduledOp::NibbleProduct(super::NibbleJoin::Xor, ..) => OpKind::BitMatXor,
                 ScheduledOp::Const(_) | ScheduledOp::Var(_) | ScheduledOp::Lanes => OpKind::Const,
                 // Trapping table reads, loops, effects, and table/matrix
                 // setup definitions are always guarded for safety.
@@ -257,7 +258,7 @@ impl ArmBlock {
                 | ScheduledOp::Table(..)
                 | ScheduledOp::Context(..)
                 | ScheduledOp::MatrixRows(..)
-                | ScheduledOp::UnionColumns(..) => return true,
+                | ScheduledOp::NibbleColumns(..) => return true,
             };
             work = work.saturating_add(costs.op_cost(kind));
             if work > overhead {

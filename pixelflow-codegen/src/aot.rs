@@ -373,15 +373,15 @@ mod tests {
             .any(|&w| u32::from_le_bytes(w) & MASK == OPCODE)
     }
 
-    /// On NEON, a lane-invariant `BitMatOr` (`ByRow`) compiles to `TBL` nibble
+    /// On NEON, a lane-invariant product (`ByRow`) compiles to `TBL` nibble
     /// lookups, while a per-lane `BitMatOr` (`ByLane`) and `BitMatXor` lower to
     /// word arithmetic.
     #[test]
-    fn neon_bitmat_or_uses_tbl_only_when_matrix_is_lane_invariant() {
+    fn neon_bitmat_uses_tbl_only_when_matrix_is_lane_invariant() {
         for (matrix, product, uses_tbl) in [
             (Matrix::ByRow, OR.0, true),
             (Matrix::ByLane, OR.0, false),
-            (Matrix::ByRow, XOR.0, false),
+            (Matrix::ByRow, XOR.0, true),
             (Matrix::ByLane, XOR.0, false),
         ] {
             let kernel = product_kernel(matrix, product);
