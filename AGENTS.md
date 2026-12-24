@@ -31,7 +31,7 @@ For work spanning PixelFlow crates, start with the [master plan](docs/MASTER_PLA
 
 - **The control plane is 64-bit.** Every index, id, count, extent and bound describing *a program* — `ExprId`, `ValueId`, a fold's ends, a binder slot, a class id — is 64 bits wide. A narrower one needs a **documented reason that came from a profiler**, in the type's own doc, naming the measurement. "It fits today" is not a reason, and neither is a byte budget: see `ExprData`'s size test (`pixelflow-ir/src/expr.rs`), which measures a node and is explicitly not a width to design against.
 
-  This is not about memory being free. It is about **which mistake is recoverable**. A control-plane value sized to the biggest program anyone has written so far is a limit on what the language can express, discovered later by someone whose program is bigger — and by then it is load-bearing. `Fold`'s `u16` ends capped a reduction at 65,535 terms because a 16-byte node budget, itself only "whatever the largest variant then needed", was mistaken for a requirement. The design was tuned on a psychedelic shader and broke on a glyph.
+  This is not about memory being free. It is about **which mistake is recoverable**. A control-plane value sized to the biggest program anyone has written so far is a limit on what the language can express, discovered later by someone whose program is bigger, and by then it is load-bearing.
 
   The **data** plane is the opposite and stays narrow on purpose: `f32` lanes, `u32` pixels, ISA-defined encoding fields (`imm12`, `rel32`, register numbers). Those widths are dictated by the hardware or the format, not chosen by us, and they are what the SIMD work is for.
 
@@ -43,7 +43,7 @@ For work spanning PixelFlow crates, start with the [master plan](docs/MASTER_PLA
 
 - **Denote before you build.** Say what a thing *means* — as a mathematical object, in the type system — before writing the code that manipulates it. Design is choosing the denotation; the implementation is then obliged to it. Where this codebase is good, it already works this way: `Lattice`/`DiscreteManifold` are a representable functor whose law is written down (`index(collapse(f)) = f`), and that law is *why* a buffer can BE a manifold rather than merely back one.
 
-  Where it is bad, the meaning lives in a comment instead of a type, and every such place has cost us a bug. One `f32` lane carries continuous values, integers, and bit patterns at once — `OpKind::is_bitwise_domain()` exists to recover at runtime what a type would have given for free, and a mask (all-ones, i.e. NaN read as a number) is one careless fold away from corruption. `Var(u8)` means a coordinate axis or a reduce binder depending on magic ranges — it used to mean a manifold-param slot as well, and that third meaning went out with the macro parameter that needed it. A fold's monoid was once an `OpKind` spelled as a `Const(f32)` child; it is now `FoldHeader`. Each convention held right up until the optimizer grew strong enough to violate it — **a convention written in a comment is an invariant something else will eventually break.**
+  Where it is bad, the meaning lives in a comment instead of a type, and every such place is a bug waiting. One `f32` lane carries continuous values, integers, and bit patterns at once — `OpKind::is_bitwise_domain()` exists to recover at runtime what a type would have given for free, and a mask (all-ones, i.e. NaN read as a number) is one careless fold away from corruption. `Var(u8)` means a coordinate axis or a reduce binder depending on magic ranges. Each holds only until the optimizer grows strong enough to violate it — **a convention written in a comment is an invariant something else will eventually break.**
 
   So: **when you extend a type's meaning, extend its type.** The escape hatch — "reinterpret is free", "this operand must be a literal", "these coordinates are in the caller's space" — is the moment to pay. Afterwards it is a bug hunt rather than a refactor, and the fix arrives as a runtime guard defending what a type should have made unrepresentable. Prioritize by whether a wrong value would be *silently* representable: a domain confusion produces plausible pixels and deserves a type; an out-of-range index that panics on the next line does not.
 
@@ -118,10 +118,6 @@ Behavior that differs by target, because the instructions do:
 | `TruncToInt` (NaN, or `x >= 2^31`) | `cvttps2dq` → **`i32::MIN`** (integer indefinite) | `FCVTZS` **saturates**; NaN → 0 |
 | `Shl`, `Shr` (count outside `0..32`) | count > 31 zeroes the **whole** destination | immediate carries into `immh` → decodes as **`.2D`**, crossing lanes |
 
-(This table had a third column, for a combinator tier that evaluated the same ops in Rust one
-SIMD batch at a time. That tier is retired — see
-`docs/archive/plans/2026-09-06-kernel-with-a-lattice.md` — so there is one answer per target.)
-
 The `Recip` row is the reminder that "target" is finer than "architecture": it
 differs between *ISA tiers of the same machine*, which is what
 `cargo xtask isa-matrix` exists to keep honest. `Recip`/`Rsqrt` are
@@ -154,10 +150,9 @@ installs commutativity for them. That is sound precisely because no value was
 promised; it would be a miscompile the moment anything promised one.
 
 The rule that follows from all of it: **take what the hardware gives, and never
-hand-roll something worse.** The retired combinator tier's `Round` was the
-worked counter-example — `(x + 0.5).floor()`, two instructions where `roundps`
-is one, and not any IEEE rounding mode (`round(-1.5)` was -1 there, -2
-everywhere else). Slower *and* wrong is never the trade.
+hand-roll something worse.** `(x + 0.5).floor()` is two instructions where
+`roundps` is one, and not any IEEE rounding mode. Slower *and* wrong is never
+the trade.
 
 ### Precision is on the table; range is not
 
@@ -166,9 +161,7 @@ off in the last bits. It never licenses an answer **outside the function's
 range**. `sin` returning 8.64e8 is not an imprecise sine, it is not a sine; no
 budget was saved by computing it, and nothing downstream can recover from it.
 So range is a hard property, asserted with no tolerance, while accuracy is a
-tunable. It is pinned on the JIT by `pixelflow-codegen/tests/trig_range_jit.rs`,
-which replaces the claim `pixelflow-ir/tests/trig_range.rs` made through the
-since-deleted scalar interpreter.
+tunable. It is pinned on the JIT by `pixelflow-codegen/tests/trig_range_jit.rs`.
 
 Where a function cannot be computed over the whole input type, it gets a
 **documented domain** and returns **NaN** outside it. `sin`/`cos`/`tan` are
@@ -178,13 +171,9 @@ more than the polynomial it would protect. Past 2²⁴ the question is meaningle
 anyway — `ulp(x)` exceeds 1 radian, so an f32 no longer names a phase.
 
 NaN specifically, and not a clamp into `[-1, 1]`: a clamped value is a wrong
-answer wearing a right answer's clothes. That is precisely how the reduction bug
-survived — the JIT and the `eval_scalar` oracle (since deleted, along with
-every same-form suite built on it) ran the *same* expansion, so they agreed
-bit-for-bit on the garbage and every same-form equivalence test
-passed, while outputs in the 1e2–1e6 range slipped under the `>1e30`
-"ill-conditioned" filter and were admitted as valid training labels. A
-same-form check cannot see a shared-definition bug; only an external bound can.
+answer wearing a right answer's clothes, and nothing downstream can tell. Nor
+can a same-form check, which runs the same expansion on both sides and agrees
+with itself on garbage: only an external bound sees a shared-definition bug.
 This is the no-silent-failures rule in a data-parallel setting, where a lane
 cannot panic but a NaN does propagate.
 
@@ -197,10 +186,8 @@ radicand, since `rsqrt(0)` is `inf` and `0·inf` is NaN, which also silently
 turns an out-of-domain argument into `atan2(x, 0) = ±π/2` unless you stop it.
 
 Corollary for the two-tier structure: **one definition, imported, not restated.**
-`sin` had four copies, each with its own range reduction — the two reachable
-ones had the same bug and had drifted to different polynomials besides. The
-expansion in `pixelflow-ir`'s `passes` is now the only definition; the copies
-went with the tiers that held them. A copy is a future divergence.
+The expansion in `pixelflow-ir`'s `passes` is the only definition of `sin`. A
+copy is a future divergence.
 
 ### Philosophy
 
@@ -282,11 +269,9 @@ Source → Parser → Sema → Arena lowering → Optimize → Rust TokenStream
 ```
 
 Two representations, the AST and `ExprArena`, and **optimization runs on the arena**.
-It used to run on the AST — `kernel!` went AST → e-graph → extracted DAG → back to a
-synthesized AST → and only then to the arena the e-graph had already built and discarded.
-Each boundary was a place two stages could disagree about what the language is, and three
-defects were found there in one week, every one a stage accepting what a later stage
-refused. See docs/archive/plans/2026-09-08-macro-tier-is-arena-native.md.
+Every boundary between representations is a place two stages can disagree about
+what the language is, so do not add one. See
+docs/archive/plans/2026-09-08-macro-tier-is-arena-native.md.
 
 Both macros are `expand(input, optimizer)`; the optimizer is the only difference, and
 "do not optimize" is a value rather than a skipped branch — `kernel_raw!` passes
@@ -299,8 +284,7 @@ warp reaches the `Dwrt`'s operand and differentiates the warped function. Satura
 *would* resolve it (the chain rule is in the rule set, and a `Dwrt` is priced so the
 extractor never keeps one), so the macro tier declines any term carrying one and the
 runtime tier lowers it at bake time, after composition. Resolving derivatives at expansion
-time was a miscompilation for four months, visible only under a warp, and the production
-glyph kernels escaped it by coincidence — a `&` mask made the e-graph decline their arena.
+time is a miscompilation, visible only under a warp;
 `pixelflow-compiler/tests/derivative_under_warp.rs` is the guard.
 
 The compiler uses e-graphs (equality graphs) to find optimal instruction sequences:
@@ -309,21 +293,18 @@ The compiler uses e-graphs (equality graphs) to find optimal instruction sequenc
 3. **Extract** minimum-cost implementation using the **static latency-prior cost model**
    (`CostModel::latency_prior()` — handwritten per-op cycle estimates, the only policy)
 
-A learned NNUE extraction cost model was tried (2026-07 to 2026-09) and measured a tie with
-the static table on schedule-free expression kernels (the workshop paper on branch
-`claude/workshop-writeup`, PR #1072, closed without merging — not in this tree; see
-docs/compiler/2026-09-01-schedule-cost-model-denotation.md for the citations and numbers in-repo).
-That closed its *shape* — a bag-of-edges MLP predicting total cost in place of the table — not
-the idea: extraction is where codegen's schedule choice will be made, and a non-additive
-schedule cost belongs there as a residual over the table. The shape is deleted (history in
-VCS); the seams it needs are kept — the `Reranker` trait over the swap-refinement search
-(`egraph/extract.rs`, no implementation shipped), the prior-seeded `OpEmbeddings`, the typed
-edge stream, and per-node variance classification (`Extraction::chosen_variance`). The
-successor is denoted, not built: docs/compiler/2026-09-01-schedule-cost-model-denotation.md.
+A non-additive schedule cost belongs at extraction as a learned residual over the table, not
+a replacement for it, once codegen gives the e-graph schedules to choose. It is denoted, not
+built: docs/compiler/2026-09-01-schedule-cost-model-denotation.md, which also records why a
+model that replaced the table was dropped. Its seams are in place: the `Reranker` trait over the
+swap-refinement search (`egraph/extract.rs`, no implementation shipped), the prior-seeded
+`OpEmbeddings`, the typed edge stream, and per-node variance classification
+(`Extraction::chosen_variance`).
+
 The e-graph also records **rule provenance** (node origins + union journal,
 `pixelflow-search/src/egraph/provenance.rs`), enabling hindsight labeling of which rule
 applications were load-bearing for an extraction (`labeler.rs`) — the substrate for the
-successor program, the saturation Guide (docs/archive/plans/2026-08-31-guide-design-revision.md).
+saturation Guide (docs/archive/plans/2026-08-31-guide-design-revision.md).
 
 ### `If` guards its arms
 
@@ -335,10 +316,7 @@ condition or the other arm also reads) has no block and no guard. Both arms
 stay live until the select, so `If` is dispatch, not a fold. There is no
 uniform-only path, no blend-only path and no mispredict pricing, and nothing in
 the compiler estimates how often `m` is true. See
-docs/language/2026-10-15-kernels-evaluate-kernels.md §1. The version before it
-bought a branch per `If` by pricing mispredicts and searched the schedule for
-contiguous arms (`emit/guards.rs`, deleted): 73% of a glyph bake to find 282
-bytes (docs/results/2026-09-10-glyph-bake-hump.md).
+docs/language/2026-10-15-kernels-evaluate-kernels.md §1.
 
 Extraction prices `If` as `cost(m) + (cost(a) + cost(b)) / 2 + cost(select)`.
 That cost chooses among equivalent forms; it never changes which batches run
@@ -355,7 +333,7 @@ Distinguish the category of every compiler decision before choosing where it liv
 
 ### ExprArena
 
-One term representation, two phases (docs/compiler/2026-12-14-one-term-two-phases.md). `ExprArena` is the **open** phase: a graph still being built or rewritten — e-graph extraction, the passes, codegen's lowering, rewrite rule templates. A kernel's layout (`Rooted<ExprData>` plus its declarations) is the **finished** phase. A reader of a term takes a `Term` — `k.term()` or `arena.term(id)` — and gets one answer from either phase. Nothing maps a `Kernel` to an arena: a kernel enters an open pass by `ExprArena::splice_term(k.term())`, at that pass's own boundary, and an arena becomes a kernel by `Kernel::from_parts`. The old `Expr` (Arc-based tree) is deleted.
+One term representation, two phases (docs/compiler/2026-12-14-one-term-two-phases.md). `ExprArena` is the **open** phase: a graph still being built or rewritten — e-graph extraction, the passes, codegen's lowering, rewrite rule templates. A kernel's layout (`Rooted<ExprData>` plus its declarations) is the **finished** phase. A reader of a term takes a `Term` — `k.term()` or `arena.term(id)` — and gets one answer from either phase. Nothing maps a `Kernel` to an arena: a kernel enters an open pass by `ExprArena::splice_term(k.term())`, at that pass's own boundary, and an arena becomes a kernel by `Kernel::from_parts`.
 
 ## Development Workflow
 
@@ -382,16 +360,13 @@ A CL that touches only `docs/` and Markdown skips the build-and-test jobs
 run). The skip is a job-level `if`, so the required checks report "skipped" and
 merge; a workflow-level `paths-ignore` would leave them pending.
 
-**That last sentence is true of a scalar job and false of a matrix one**, which
-cost three docs-only CLs (#1233, #1207, #1215) weeks of being unmergeable. A job
-skipped by its own `if` never expands its `strategy`, so it reports one check
-run under the *unexpanded* template name — literally `Test on ${{ matrix.os }}`.
-The name branch protection requires, `Test on ubuntu-latest`,
-is never reported, and "never reported" blocks exactly
-as hard as "pending". So the `test:` matrix job carries no job-level `if`: it
-always runs and always expands, and the docs-only guard sits on each of its
-steps. A new step there needs the guard, or it runs on a docs-only CL whose
-checkout step was skipped.
+**That holds for a scalar job and not for a matrix one.** A job skipped by its
+own `if` never expands its `strategy`, so it reports one check under the
+unexpanded name, `Test on ${{ matrix.os }}`. The name branch protection
+requires, `Test on ubuntu-latest`, is never reported, and that blocks as hard as
+"pending". So the `test:` matrix job carries no job-level `if`, and the
+docs-only guard sits on each of its steps. A new step there needs the guard, or
+it runs on a docs-only CL whose checkout step was skipped.
 
 Shift left where it is cheap, and *measure* the cheapness rather than assuming
 it. A check that costs an hour presubmit belongs in postsubmit — but a fast
@@ -442,7 +417,7 @@ cargo bundle-run --features profiling  # Flamegraph on exit
 
 ### Build Profiles
 
-- **dev** - opt-level=0, panic=abort, except the compiler (`pixelflow-ir`, `pixelflow-search`, `pixelflow-codegen`) at opt-level=1: the tests spend their time in it (docs/process/TESTING.md). The former opt-level=1/2 workaround for deeply nested expression-template types is obsolete: the JIT-first `Kernel`/`ExprArena` architecture superseded that layer (see `docs/language/2026-07-20-kernel-unification.md`).
+- **dev** - opt-level=0, panic=abort, except the compiler (`pixelflow-ir`, `pixelflow-search`, `pixelflow-codegen`) at opt-level=1: the tests spend their time in it (docs/process/TESTING.md).
 - **release** - opt-level=3, panic=abort
 - **bench** - LTO, codegen-units=1
 - **dist** - LTO, strip, codegen-units=1, panic=abort
@@ -575,30 +550,21 @@ handle.send(Message::Data(MyDataMsg))?;           // Lowest (backpressure)
 
 - **Hot paths:** the loop nest is inside the emitted code — one collapse call per stripe, not one per row or per SIMD batch
 - **Glyph caching:** a glyph bakes once into a tile of the glyph atlas, which the cell-grid kernel samples (`fonts/atlas.rs`)
-- **Glyph coverage:** the exact area of the pixel under ink, `min(|Σ_p σ_p·A_p|, 1)` — one fold over a table of monotone quadratic arcs, each piece's area `A_p` written in closed form (`fonts/loop_blinn.rs`, `RisingArc::pixel_area`; `fonts/monotone.rs`). Nothing integrates: the IR, the e-graph and `kernel!` have no integral (deleted 2026-09-29 — a closed form is a formula to write down, not a derivation to rediscover under a saturation budget). The closed form bakes the ±½ pixel in the kernel's frame, so a glyph kernel is correct under translation only — a scaling `at` covers a pixel of the wrong size
+- **Glyph coverage:** the exact area of the pixel under ink, `min(|Σ_p σ_p·A_p|, 1)` — one fold over a table of monotone quadratic arcs, each piece's area `A_p` written in closed form (`fonts/loop_blinn.rs`, `RisingArc::pixel_area`; `fonts/monotone.rs`). Nothing integrates: the IR, the e-graph and `kernel!` have no integral: a closed form is a formula to write down, not a derivation to rediscover under a saturation budget. The closed form bakes the ±½ pixel in the kernel's frame, so a glyph kernel is correct under translation only — a scaling `at` covers a pixel of the wrong size
 - **Antialiasing:** is the area — no ramp, no distance. `Kernel::dx()`/`dy()` remain the symbolic derivatives, resolved before emission, for a kernel that does ramp on a distance
 - **One kernel per scene:** four channel kernels compile together, so shared geometry is emitted once
 
 ## Cost Model and the Guide (offline, supervised)
 
-Two learned programs have had their code removed here, each with its record in the tree:
-- The AlphaZero-style self-play/critic/REINFORCE loop, removed July 2026 after a four-agent
-  audit found it methodologically unsound (docs/compiler/2026-07-07-guided-saturation-redesign.md).
-- The extraction head (learned NNUE cost model for extraction): its shape was deleted in
-  September 2026 after it tied the static table on schedule-free kernels (workshop paper on
-  branch `claude/workshop-writeup`, PR #1072, closed without merging — not in this tree); its
-  denotation — schedule cost as the analytic table plus a learned residual that reranks
-  extractions — is kept behind the `Reranker` seam and specified in
-  docs/compiler/2026-09-01-schedule-cost-model-denotation.md, which also carries the citations and
-  numbers in-repo. Not built until codegen gives the e-graph schedules to choose.
-
-What remains:
 - The static latency prior (`CostModel::latency_prior()`) is the extraction cost model.
   `pixelflow-pipeline`'s `measure_latency_prior` example and `jit_bench` (`BenchSession`,
   median-of-samples, sentinel drift normalization) are how the table is re-derived.
-- `gen_bench_corpus` minted quarantined, tier-split expression corpora for the
-  Guide program's research bins. **Deleted**: its quarantine gate decided
-  acceptance by comparing against the scalar interpreter, so it went with it.
-  A corpus needs a new acceptance criterion before that tooling comes back.
+- There is no corpus generator for the Guide's research bins. One needs an
+  acceptance criterion that does not depend on a scalar interpreter.
 - The saturation Guide trains on hindsight provenance labels from `pixelflow-search`'s
   `egraph::labeler` — no critic, no RL (docs/archive/plans/2026-08-31-guide-design-revision.md).
+
+Two approaches were tried and dropped; read why before proposing either again:
+self-play with a critic (docs/compiler/2026-07-07-guided-saturation-redesign.md), and a
+learned model in place of the latency table
+(docs/compiler/2026-09-01-schedule-cost-model-denotation.md).
