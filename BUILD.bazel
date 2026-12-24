@@ -1,0 +1,35 @@
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+
+rust_library(
+    name = "pixelflow_ir",
+    srcs = glob(["pixelflow-ir/src/**/*.rs"]),
+    crate_root = "pixelflow-ir/src/lib.rs",
+    crate_features = ["default", "std", "hash-memo"],
+    deps = ["@pf_libm//:lib", "@pf_once_cell//:lib", "@pf_hashbrown//:lib"],
+)
+
+rust_library(
+    name = "pixelflow_search",
+    srcs = glob(["pixelflow-search/src/**/*.rs"]),
+    crate_root = "pixelflow-search/src/lib.rs",
+    deps = [":pixelflow_ir", "@pf_libm//:lib", "@pf_rustc_hash//:lib"],
+)
+
+rust_library(
+    name = "pixelflow_codegen",
+    srcs = glob(["pixelflow-codegen/src/**/*.rs"]),
+    crate_root = "pixelflow-codegen/src/mod.rs",
+    deps = [":pixelflow_ir", ":pixelflow_search", "@pf_wasm_encoder//:lib", "@pf_libc//:lib"],
+)
+
+rust_binary(
+    name = "pfbench",
+    srcs = ["pfbench.rs"],
+    deps = [":pixelflow_ir", ":pixelflow_codegen"],
+)
+
+rust_test(
+    name = "jit_cache_sharing",
+    srcs = ["pixelflow-codegen/tests/jit_cache_sharing.rs"],
+    deps = [":pixelflow_codegen", ":pixelflow_ir"],
+)

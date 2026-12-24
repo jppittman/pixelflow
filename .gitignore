@@ -28,3 +28,6 @@ mutants.out.old/
 .claude/worktrees/
 # Per-agent build caches (one per parallel worktree; see docs/plans/2026-09-25-the-language-is-kernel.md).
 /target.noindex-*/
+
+# Bazel convenience symlinks
+/bazel-*
