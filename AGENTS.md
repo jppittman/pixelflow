@@ -342,8 +342,11 @@ One term representation, two phases (docs/compiler/2026-12-14-one-term-two-phase
 **Green CI is permission to submit.** Not one signal to weigh against your own
 judgement — the gate itself. A change that passes goes in; do not hold it back
 for a second opinion, and do not attach caveats about what the suite might not
-have covered. An advisory reviewer is advisory *because* it does not block: if
-a signal is worth blocking on, it belongs in CI, where it blocks.
+have covered. An advisory reviewer is advisory *because* it does not block.
+
+**If you can break it, CI should catch it**: in presubmit when that is cheap,
+in postsubmit when it is not. Break postsubmit and the change gets reverted
+([`docs/process/POSTSUBMIT.md`](docs/process/POSTSUBMIT.md)).
 
 The corollary is where doubt goes instead. **A gap in CI is a check to write,
 not a caveat to attach.** Noticing that no job can catch some class of bug is a
