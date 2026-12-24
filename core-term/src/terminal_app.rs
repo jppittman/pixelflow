@@ -13,7 +13,7 @@ use actor_scheduler::{
     SystemStatus,
 };
 use pixelflow_core::{CellGridMetrics, CellGridShape, GridCell};
-use pixelflow_graphics::render::cell_grid::CellGridView;
+use pixelflow_graphics::render::cell_grid::{CellGridTables, CellGridView};
 use pixelflow_graphics::render::scene::{Scene, constant_platform_scene};
 use pixelflow_runtime::display::messages::{FrameTarget, Generation};
 
@@ -634,7 +634,10 @@ impl TerminalApp {
                     shape(&self.atlas),
                     metrics,
                     border,
-                    [Arc::clone(&cache.cells), self.atlas.buffer()],
+                    CellGridTables {
+                        cells: Arc::clone(&cache.cells),
+                        atlas: self.atlas.buffer(),
+                    },
                 )
                 .into(),
         )

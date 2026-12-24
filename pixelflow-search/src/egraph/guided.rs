@@ -88,21 +88,30 @@ use super::EClassId;
 use super::candidate::{
     CandidateFeatures, CandidateKey, Firing, REGISTERED_PRIMARY_BUDGET_APPLICATIONS,
 };
-use super::decision::{Exploration, Site, Trace, guided};
+use super::decision::{Policy, Site, guided};
 use super::graph::Limits;
 use super::graph::{RewriteTarget, Saturation, SaturationStats, SaturationStop};
 use super::rules::RuleId;
 use crate::nnue::factored::EMBED_DIM;
 use crate::nnue::guide::{CandidateSummary, SaturationGuide};
 
+/// One deduplicated candidate as the guided order sees it.
+struct Contender {
+    rule: RuleId,
+    class: EClassId,
+    /// Targets sharing the candidate's key.
+    matches: usize,
+    /// Nodes in the matched class.
+    members: usize,
+}
+
 /// Turn guide output into an ordinal loss. This preserves the ordering of
 /// every finite score (including negative scores, subnormals and tied zeros)
 /// without imposing a floating-point scale on the rest of the model.
 fn guided_order(
     scores: &[f32],
-    policy: &Exploration,
-    trace: &Trace,
-    details: impl Fn(usize) -> (RuleId, EClassId, usize, usize),
+    policy: Policy<'_>,
+    details: impl Fn(usize) -> Contender,
 ) -> Vec<usize> {
     for &score in scores {
         assert!(
@@ -116,7 +125,7 @@ fn guided_order(
             .partial_cmp(&scores[a])
             .expect("finite guide scores")
     });
-    if policy.guided == guided::Weights::BY_SCORE && !trace.enabled() {
+    if policy.exploration.guided == guided::Weights::BY_SCORE && !policy.trace.enabled() {
         // This is already the order by the number of strictly higher scores.
         return order;
     }
@@ -127,18 +136,30 @@ fn guided_order(
         if pos != 0 && scores[i] != scores[order[pos - 1]] {
             ahead = pos;
         }
-        let (rule, class, matches, members) = details(i);
+        let Contender {
+            rule,
+            class,
+            matches,
+            members,
+        } = details(i);
         let inputs = guided::Inputs {
             ahead: ahead as u128,
             matches: matches as u128,
-            prior: u128::from(policy.priorities.get(&rule).copied().unwrap_or_default()),
+            prior: u128::from(
+                policy
+                    .exploration
+                    .priorities
+                    .get(&rule)
+                    .copied()
+                    .unwrap_or_default(),
+            ),
             members: members as u128,
         };
-        losses[i] = trace.price(
+        losses[i] = policy.trace.price(
             Site::Guided(rule, class),
             guided::COLUMNS,
             inputs.row(),
-            policy.guided.row(),
+            policy.exploration.guided.row(),
         );
     }
     // Enumeration order, even when a custom row cancels the guide's preference.
@@ -200,7 +221,7 @@ impl GuidedEpisode {
         egraph: &mut Saturation,
         guide: &dyn SaturationGuide,
         limits: Limits,
-        (policy, trace): (&Exploration, &Trace),
+        policy: Policy<'_>,
     ) -> SaturationStats {
         let max_minted = limits.minted.min(super::graph::HARD_MINTED_LIMIT);
         let application_cap = limits
@@ -312,15 +333,15 @@ impl GuidedEpisode {
                 scores.len(),
                 survivors.len()
             );
-            let order = guided_order(&scores, policy, trace, |i| {
+            let order = guided_order(&scores, policy, |i| {
                 let (targets, features) = &survivors[i];
                 let class = targets[0].class_id;
-                (
-                    features.key.rule,
+                Contender {
+                    rule: features.key.rule,
                     class,
-                    targets.len(),
-                    egraph.nodes(class).count(),
-                )
+                    matches: targets.len(),
+                    members: egraph.nodes(class).count(),
+                }
             });
 
             for idx in order {
@@ -370,6 +391,7 @@ impl GuidedEpisode {
 mod tests {
     use super::*;
     use crate::egraph::ENode;
+    use crate::egraph::decision::Exploration;
     use crate::egraph::rewrite::Rewrite;
     use crate::egraph::{RuleSet, Saturation};
     use crate::math::algebra::Commutative;
@@ -425,16 +447,14 @@ mod tests {
         });
         let a = RuleId::from_label("a");
         let b = RuleId::from_label("b");
-        let info = |i| {
-            (
-                if i == 3 { a } else { b },
-                EClassId::from_index(i),
-                [1, 1, 1, 5][i],
-                7,
-            )
+        let info = |i| Contender {
+            rule: if i == 3 { a } else { b },
+            class: EClassId::from_index(i),
+            matches: [1, 1, 1, 5][i],
+            members: 7,
         };
         let scores = [-0.0, f32::from_bits(1), 0.0, f32::MAX];
-        let order = |m: &SearchModel| guided_order(&scores, &m.exploration, m.trace(), info);
+        let order = |m: &SearchModel| guided_order(&scores, m.policy(), info);
         assert_eq!(order(SearchModel::production()), [3, 1, 0, 2]);
         assert_eq!(order(&model), [3, 1, 0, 2]);
         assert_eq!(
@@ -462,7 +482,14 @@ mod tests {
             guided: guided::Weights::ZERO,
             ..Exploration::DEFAULT
         };
-        guided_order(&[f32::NAN], &exploration, &Trace::OFF, |_| unreachable!());
+        guided_order(
+            &[f32::NAN],
+            Policy {
+                exploration: &exploration,
+                ..Policy::DEFAULT
+            },
+            |_| unreachable!(),
+        );
     }
 
     fn commutative_only_egraph() -> Saturation {
@@ -525,12 +552,7 @@ mod tests {
         ] {
             let guide = FlatGuide;
             let mut episode = GuidedEpisode::default();
-            let guided = episode.advance(
-                &mut eg,
-                &guide,
-                generous_limits(),
-                (&Exploration::DEFAULT, &Trace::OFF),
-            );
+            let guided = episode.advance(&mut eg, &guide, generous_limits(), Policy::DEFAULT);
             assert_eq!(
                 guided.stop,
                 SaturationStop::Quiesced,
@@ -558,12 +580,7 @@ mod tests {
             calls: std::cell::RefCell::new(Vec::new()),
         };
         let mut episode = GuidedEpisode::default();
-        let stats = episode.advance(
-            &mut eg,
-            &guide,
-            generous_limits(),
-            (&Exploration::DEFAULT, &Trace::OFF),
-        );
+        let stats = episode.advance(&mut eg, &guide, generous_limits(), Policy::DEFAULT);
         assert_eq!(stats.stop, SaturationStop::Quiesced);
         let calls = guide.calls.into_inner();
         assert!(
@@ -587,22 +604,12 @@ mod tests {
             minted: 10_000,
             applications: Some(1),
         };
-        let first = episode.advance(
-            &mut eg,
-            &guide,
-            limits,
-            (&Exploration::DEFAULT, &Trace::OFF),
-        );
+        let first = episode.advance(&mut eg, &guide, limits, Policy::DEFAULT);
         assert_eq!(first.stop, SaturationStop::ApplicationBudget);
         let after_first = eg.application_count();
         assert_eq!(after_first, 1, "one application, not one *target* count");
 
-        let second = episode.advance(
-            &mut eg,
-            &guide,
-            limits,
-            (&Exploration::DEFAULT, &Trace::OFF),
-        );
+        let second = episode.advance(&mut eg, &guide, limits, Policy::DEFAULT);
         assert_eq!(
             eg.application_count(),
             2,

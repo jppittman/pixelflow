@@ -306,7 +306,7 @@ impl<T> Program<T> {
             return Err("Metal supports up to 29 input tables".into());
         }
         let tile = match metal.sampling {
-            Sampling::Pixels => metal.schedule(kernel, shape, &plan.buffers, &plan.uniforms)?,
+            Sampling::Pixels => metal.schedule(kernel, shape)?,
             Sampling::Indices => None,
             #[cfg(feature = "schedule-experiment")]
             Sampling::Reference => None,
@@ -321,7 +321,7 @@ impl<T> Program<T> {
                     axes: t.axes,
                 },
             )?,
-            None => metal.compile(kernel, shape, &plan.buffers, &plan.uniforms)?,
+            None => metal.compile(kernel, shape)?,
         };
         for (slot, decl) in plan.buffers.iter().enumerate() {
             let Some((_, data)) = kernel.buffer_data().find(|(id, _)| *id == decl.id) else {

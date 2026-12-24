@@ -88,7 +88,6 @@ impl std::error::Error for AotError {}
 /// On a zero extent, which has no sample to compute.
 pub fn compile(kernel: &Kernel, extent: [u32; 2]) -> Result<Artifact, AotError> {
     let shape = LatticeShape::new(extent);
-    let plan = crate::jit_cache::plan(kernel, shape);
     let mut search = pixelflow_search::runtime::RowSearch::new(kernel.term(), shape);
     let tiers = Isa::ALL
         .into_iter()
@@ -96,13 +95,12 @@ pub fn compile(kernel: &Kernel, extent: [u32; 2]) -> Result<Artifact, AotError> 
             let (machine, tables) = crate::pipeline::rows_machine(
                 isa.guaranteed(),
                 &mut search,
-                &plan.buffers,
-                &plan.uniforms,
+                &kernel.link_signature().expanded,
             )
             .map_err(|error| AotError { isa, error })?;
             assert_eq!(
                 tables,
-                plan.buffers.len(),
+                kernel.link_signature().expanded.buffers.len(),
                 "the row entry reads the tables its link declares"
             );
             Ok((isa, machine.code))
@@ -217,10 +215,9 @@ mod tests {
     /// `kernel`'s row entry for `target`.
     fn emitted(kernel: &Kernel, target: Target) -> crate::emit::Machine {
         let shape = LatticeShape::new(EXTENT);
-        let plan = crate::jit_cache::plan(kernel, shape);
         let mut search = pixelflow_search::runtime::RowSearch::new(kernel.term(), shape);
         let (machine, _) =
-            crate::pipeline::rows_machine(target, &mut search, &plan.buffers, &plan.uniforms)
+            crate::pipeline::rows_machine(target, &mut search, &kernel.link_signature().expanded)
                 .expect("the kernel compiles");
         machine
     }

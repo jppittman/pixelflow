@@ -19,8 +19,9 @@
 use pixelflow_compiler::kernel;
 use pixelflow_core::{Kernel, Lattice};
 
-mod common;
-use common::{AT, bake};
+#[path = "common/sample.rs"]
+mod sample;
+use sample::{AT, bake};
 
 /// An inner `let` shadows only inside its own block: `({ let a = Y; a }) + a`
 /// is `Y + X`, not `Y + Y`.

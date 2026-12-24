@@ -47,7 +47,7 @@ use pixelflow_ir::{ExprArena, ExprId, LatticeShape};
 
 use super::and_or::{Frozen, Problem};
 use super::cost::CostModel;
-use super::decision::{Exploration, SearchModel};
+use super::decision::{Exploration, Policy, SearchModel};
 use super::extract::{
     ChoiceCost, ExtractionReport, IncrementalExtractor, Pricing, Reranker, Selection,
 };
@@ -837,8 +837,11 @@ impl Optimizer {
         )
     }
 
-    pub(crate) fn exploration_policy(&self) -> (&Exploration, &super::decision::Trace) {
-        (&self.exploration, &self.cost.extraction.trace)
+    pub(crate) fn exploration_policy(&self) -> Policy<'_> {
+        Policy {
+            exploration: &self.exploration,
+            trace: &self.cost.extraction.trace,
+        }
     }
 
     pub(super) fn lattice(&self) -> LatticeShape {
@@ -1007,7 +1010,7 @@ impl Optimizer {
     /// application counter (the budget's denominator) meaning one thing.
     fn saturate(&mut self, egraph: &mut Saturation, limits: Limits) -> SaturationStats {
         let Some(guide) = self.guide.as_ref() else {
-            return egraph.saturate_ordered(limits, &self.exploration, &self.cost.extraction.trace);
+            return egraph.saturate_ordered(limits, self.exploration_policy());
         };
         assert!(
             self.exploration.rule == Exploration::DEFAULT.rule
@@ -1021,7 +1024,10 @@ impl Optimizer {
                 egraph,
                 guide.as_ref(),
                 limits,
-                (&self.exploration, &self.cost.extraction.trace),
+                Policy {
+                    exploration: &self.exploration,
+                    trace: &self.cost.extraction.trace,
+                },
             )
     }
 }

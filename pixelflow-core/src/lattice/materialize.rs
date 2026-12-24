@@ -149,8 +149,6 @@ pub struct Decisions {
     /// Sites using a sampled implementation.
     pub sampled: usize,
     recipes: Vec<(super::manifold::DiscreteParam, Kernel, [u32; 2])>,
-    // Only local reconstruction recipes extend the edge of the domain.
-    bounded: bool,
     model: Arc<SearchModel>,
     /// Distinct selected planes, in recipe order.
     pub planes: Vec<pixelflow_ir::KernelKey>,
@@ -167,7 +165,7 @@ impl Decisions {
     /// preparation keeps independent instances cold even for the same plan.
     #[must_use]
     pub fn prepare(&self) -> super::manifold::PlaneCache {
-        super::manifold::PlaneCache::planned(&self.recipes, self.bounded, None)
+        super::manifold::PlaneCache::planned(&self.recipes, None)
     }
 
     /// Prepare a scene, sharing compatible immutable storage that is still
@@ -175,7 +173,7 @@ impl Decisions {
     /// Actual sampling is always demand driven.
     #[must_use]
     pub fn prepare_shared(&self) -> super::manifold::PlaneCache {
-        super::manifold::PlaneCache::planned(&self.recipes, self.bounded, Some(&self.model))
+        super::manifold::PlaneCache::planned(&self.recipes, Some(&self.model))
     }
 
     /// The arguments the selected planes read when they bake, which the
@@ -403,7 +401,6 @@ impl<'a> Plan<'a> {
             calls: chosen.calls,
             retained: chosen.held,
             sampled: chosen.sampled.len(),
-            bounded: true,
             model: Arc::new(model.clone()),
             planes: vec![],
             recipes: vec![],

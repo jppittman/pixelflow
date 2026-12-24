@@ -2,7 +2,7 @@
 
 **Is.** The [front end's](../../intent.md) unit-test suite that exercises stages from their callers' side of the module boundary.
 
-[Module map](../../../docs/MODULES.md) · [Test modules](mod.rs) · [Integration test helpers](../../tests/common/intent.md)
+[Module map](../../../docs/MODULES.md) · [Test modules](mod.rs) · [Integration test helpers](../../tests/common/program.rs)
 
 ## Owns
 - [Vocabulary cases](ast.rs) check the [AST](../ast/intent.md) rules for grouped names and lexical shadowing.

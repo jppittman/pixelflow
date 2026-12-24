@@ -15,8 +15,9 @@
 use pixelflow_compiler::kernel_raw;
 use pixelflow_core::Kernel;
 
-mod common;
-use common::{assert_same_program, x, y};
+#[path = "common/program.rs"]
+mod program;
+use program::assert_same_program;
 
 fn k(value: f32) -> Kernel {
     Kernel::constant(value)
@@ -25,14 +26,14 @@ fn k(value: f32) -> Kernel {
 #[test]
 fn fract_is_kernel_fract() {
     let written = kernel_raw!(|| (X * 0.25).fract());
-    let built = x().mul(&k(0.25)).fract();
+    let built = Kernel::x().mul(&k(0.25)).fract();
     assert_same_program(&written, &built);
 }
 
 #[test]
 fn hypot_is_kernel_hypot() {
     let written = kernel_raw!(|| (X - 3.0).hypot(Y * 0.5));
-    let built = x().sub(&k(3.0)).hypot(&y().mul(&k(0.5)));
+    let built = Kernel::x().sub(&k(3.0)).hypot(&Kernel::y().mul(&k(0.5)));
     assert_same_program(&written, &built);
 }
 
@@ -43,7 +44,7 @@ fn hypot_is_kernel_hypot() {
 fn clamp_is_kernel_clamp() {
     let written = kernel_raw!(|lo: f32| X.clamp(lo, Y * 2.0))(0.25);
     let lo = pixelflow_ir::Uniform::new(0.25).kernel();
-    let built = x().clamp(&lo, &y().mul(&k(2.0)));
+    let built = Kernel::x().clamp(&lo, &Kernel::y().mul(&k(2.0)));
     assert_same_program(&written, &built);
 }
 
@@ -51,21 +52,21 @@ fn clamp_is_kernel_clamp() {
 #[test]
 fn v_is_the_value() {
     let written = kernel_raw!(|| V(X * Y));
-    let built = x().mul(&y());
+    let built = Kernel::x().mul(&Kernel::y());
     assert_same_program(&written, &built);
 }
 
 #[test]
 fn dx_is_kernel_dx() {
     let written = kernel_raw!(|| DX(X * X * Y));
-    let built = x().mul(&x()).mul(&y()).dx();
+    let built = Kernel::x().mul(&Kernel::x()).mul(&Kernel::y()).dx();
     assert_same_program(&written, &built);
 }
 
 #[test]
 fn dy_is_kernel_dy() {
     let written = kernel_raw!(|| DY(X * X * Y));
-    let built = x().mul(&x()).mul(&y()).dy();
+    let built = Kernel::x().mul(&Kernel::x()).mul(&Kernel::y()).dy();
     assert_same_program(&written, &built);
 }
 
@@ -74,7 +75,12 @@ fn dy_is_kernel_dy() {
 /// different term.
 #[test]
 fn the_hessian_is_the_derivative_twice() {
-    let e = || x().mul(&x()).mul(&y()).mul(&y());
+    let e = || {
+        Kernel::x()
+            .mul(&Kernel::x())
+            .mul(&Kernel::y())
+            .mul(&Kernel::y())
+    };
     assert_same_program(&kernel_raw!(|| DXX(X * X * Y * Y)), &e().dx().dx());
     assert_same_program(&kernel_raw!(|| DXY(X * X * Y * Y)), &e().dx().dy());
     assert_same_program(&kernel_raw!(|| DYY(X * X * Y * Y)), &e().dy().dy());
@@ -91,7 +97,7 @@ fn the_hessian_is_the_derivative_twice() {
 /// `Kernel::dwrt` by axis index is `dx`/`dy`: one numbering of the axes.
 #[test]
 fn dwrt_by_index_is_dx_and_dy() {
-    let e = x().mul(&y()).sin();
+    let e = Kernel::x().mul(&Kernel::y()).sin();
     assert_same_program(&e.dwrt(0), &e.dx());
     assert_same_program(&e.dwrt(1), &e.dy());
 }
@@ -112,9 +118,9 @@ kernel_raw! {
 /// a helper, is the builder's derivative of its method.
 #[test]
 fn a_derivative_of_a_library_method_in_a_helper_is_the_builders() {
-    let built = x()
+    let built = Kernel::x()
         .sub(&k(8.0))
-        .hypot(&y())
+        .hypot(&Kernel::y())
         .clamp(&k(1.0), &k(5.0))
         .fract()
         .dx();

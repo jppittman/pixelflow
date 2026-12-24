@@ -1,9 +1,6 @@
 //! Optimize and relink a field before handing it to a target emitter.
 use crate::CompileError;
-use pixelflow_ir::{
-    ExprArena, ExprId, Kernel, LatticeShape,
-    arena::{BufferDecl, UniformDecl},
-};
+use pixelflow_ir::{ExprArena, ExprId, Kernel, LatticeShape, key::Canonical};
 
 pub(crate) trait Backend {
     type Program;
@@ -20,33 +17,28 @@ pub(crate) trait Backend {
 
     // Optimize named units before linking. Extraction can reorder slots, so
     // restore the canonical ABI shared by the caller and the compiled code.
-    fn compile(
-        &self,
-        kernel: &Kernel,
-        shape: LatticeShape,
-        buffers: &[BufferDecl],
-        uniforms: &[UniformDecl],
-    ) -> Result<Self::Program, Self::Error> {
+    fn compile(&self, kernel: &Kernel, shape: LatticeShape) -> Result<Self::Program, Self::Error> {
         let optimized = pixelflow_search::runtime::optimize_runtime_with_search(
             kernel.term(),
             shape,
             self.search_model(),
         )
         .map_err(CompileError::Optimization)?;
-        with_linked(&optimized, buffers, uniforms, |arena, root| {
-            self.emit(arena, root, shape)
-        })
+        with_linked(
+            &optimized,
+            &kernel.link_signature().expanded,
+            |arena, root| self.emit(arena, root, shape),
+        )
     }
 }
 pub(crate) fn with_linked<T>(
     (arena, root): &(ExprArena, ExprId),
-    buffers: &[BufferDecl],
-    uniforms: &[UniformDecl],
+    link: &Canonical,
     emit: impl FnOnce(&ExprArena, ExprId) -> T,
 ) -> T {
-    if buffers.is_empty() && uniforms.is_empty() {
+    if link.buffers.is_empty() && link.uniforms.is_empty() {
         return emit(arena, *root);
     }
-    let (linked, root) = arena.relink(*root, buffers, uniforms);
+    let (linked, root) = arena.relink(*root, &link.buffers, &link.uniforms);
     emit(&linked, root)
 }

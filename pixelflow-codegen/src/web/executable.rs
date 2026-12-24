@@ -19,11 +19,9 @@ impl crate::jit_cache::Cpu {
         &self,
         kernel: &pixelflow_ir::Kernel,
         shape: LatticeShape,
-        buffers: &[pixelflow_ir::arena::BufferDecl],
-        uniforms: &[pixelflow_ir::arena::UniformDecl],
     ) -> Result<CompileResult, CompileError> {
         use crate::backend::Backend;
-        self.compile(kernel, shape, buffers, uniforms)
+        self.compile(kernel, shape)
     }
 }
 
@@ -65,8 +63,7 @@ impl CompiledKernel {
     /// compiled link and remain valid until the synchronous call returns.
     pub unsafe fn call_tables(
         &self,
-        tables: *const *const f32,
-        [args, origin]: [*const f32; 2],
+        context: crate::jit_cache::CallContext,
         out: *mut f32,
         pitch: usize,
     ) {
@@ -89,10 +86,10 @@ impl CompiledKernel {
                 self.id,
                 self.bytes.as_ptr(),
                 self.bytes.len(),
-                origin,
+                context.origin,
                 pitch,
-                tables,
-                args,
+                context.tables,
+                context.uniforms,
                 out,
             )
         }

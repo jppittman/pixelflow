@@ -532,6 +532,13 @@ struct Entry {
     pitch: Value<Integer>,
 }
 
+/// One sample's place in the lattice, as exact indices.
+#[derive(Copy, Clone, Debug)]
+struct Cell {
+    row: Value<Integer>,
+    col: Value<Integer>,
+}
+
 /// One surviving fold's loop: a contiguous run of blocks from `head` to the
 /// one block that branches back to it.
 struct Loop {
@@ -669,13 +676,7 @@ trait IsaBackend: Sized + 'static {
         edges: Edges,
     );
     /// Starting output address of a column sweep within a pitched row.
-    fn address(
-        b: &mut build::Builder<Self>,
-        out: Value<Pointer>,
-        pitch: Value<Integer>,
-        row: Value<Integer>,
-        col: Value<Integer>,
-    ) -> Value<Pointer>;
+    fn address(b: &mut build::Builder<Self>, entry: Entry, cell: Cell) -> Value<Pointer>;
     /// Write the live lanes and return the address after them.
     fn store(
         b: &mut build::Builder<Self>,
@@ -1097,12 +1098,11 @@ mod tests {
         code: &executable::CompiledKernel,
         buffers: &[*const f32],
         uniforms: &[f32],
-        (x, y): (f32, f32),
+        origin: [f32; 2],
         shape: LatticeShape,
     ) -> Vec<f32> {
         let [width, height] = shape.extent().map(|n| n as usize);
         let mut out = alloc::vec![f32::NAN; width * height];
-        let origin = [x, y];
         let mut ctx: Vec<*const f32> = buffers.to_vec();
         ctx.push(uniforms.as_ptr());
         ctx.push(origin.as_ptr());
@@ -1117,7 +1117,7 @@ mod tests {
 
     /// Evaluate a kernel compiled at [`POINT`] at one lattice point.
     fn eval_point(code: &executable::CompiledKernel, x: f32, y: f32) -> f32 {
-        collapse_into(code, &[], &[], (x, y), POINT)[0]
+        collapse_into(code, &[], &[], [x, y], POINT)[0]
     }
 
     /// Evaluate a kernel compiled at [`batch`]: one row of `lanes()` samples
@@ -1129,7 +1129,7 @@ mod tests {
         x: f32,
         y: f32,
     ) -> Vec<f32> {
-        collapse_into(code, buffers, uniforms, (x, y), batch())
+        collapse_into(code, buffers, uniforms, [x, y], batch())
     }
 
     /// The route that *does* work: the compile entry expands the reference
@@ -2875,7 +2875,7 @@ mod tests {
         /// One point of a kernel whose single argument is bound to `u` — the
         /// lattice-invariant third input.
         fn eval_point_with_arg(code: &executable::CompiledKernel, x: f32, y: f32, u: f32) -> f32 {
-            collapse_into(code, &[], &[u], (x, y), POINT)[0]
+            collapse_into(code, &[], &[u], [x, y], POINT)[0]
         }
 
         /// Declare one argument in `a` and return its leaf.
@@ -3100,7 +3100,7 @@ mod tests {
                 ("all lanes false", -(width as f32) - 1.0),
                 ("mixed lanes", -(width as f32 / 2.0) + 0.5),
             ] {
-                let out = collapse_into(&result.code, &[], &[3.0, 5.0], (start, 0.0), shape);
+                let out = collapse_into(&result.code, &[], &[3.0, 5.0], [start, 0.0], shape);
                 for (lane, got) in out.iter().enumerate() {
                     let want = expect(start + lane as f32);
                     assert!(

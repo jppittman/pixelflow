@@ -2,7 +2,7 @@
 //! the allocator's block arguments, labels and loop traffic.
 use super::build::{Builder, Pending};
 use super::{
-    Edges, Entry, Function, Integer, IsaBackend, Label, LaneOp, Pointer, Target, Test, Trips,
+    Cell, Edges, Entry, Function, Integer, IsaBackend, Label, LaneOp, Pointer, Target, Test, Trips,
     Value, ValueName,
 };
 use crate::{
@@ -132,7 +132,7 @@ impl<B: IsaBackend> Selection for Native<'_, B> {
         (head, i.typed())
     }
     fn output(&mut self, row: Self::Index, col: Self::Index) -> Self::Pointer {
-        B::address(&mut self.b, self.entry.out, self.entry.pitch, row, col)
+        B::address(&mut self.b, self.entry, Cell { row, col })
     }
     fn begin_columns(
         &mut self,

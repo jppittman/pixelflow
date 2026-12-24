@@ -47,7 +47,13 @@ impl Default for Matrix {
 
 impl Inputs {
     pub(super) fn new(plan: &TilePlan, extent: [u32; 2], backend: u128) -> Self {
-        let invocations = u128::from(super::calls(extent, plan.tile));
+        let invocations = u128::from(
+            super::Tiling {
+                extent,
+                tile: plan.tile,
+            }
+            .calls(),
+        );
         Self {
             backend,
             invocations,

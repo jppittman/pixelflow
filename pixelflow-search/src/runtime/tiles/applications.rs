@@ -2,7 +2,7 @@
 //! also have an expansion. Only the extractor sees tile-local facts and prices.
 use super::super::{Callees, Job, OptimizationError, saturated_for};
 use super::cache_cost::{CacheModel, Inputs};
-use super::{Frozen, TilePlan, runtime_optimizer, score};
+use super::{Frozen, TilePlan, TileProgram, Tiling, runtime_optimizer};
 use crate::egraph::{
     CostFunction, CostModel, ENode,
     decision::{Extraction, SearchModel},
@@ -422,7 +422,7 @@ pub(in crate::runtime) fn frame(
                 // With a positive sharing incentive only the whole caller
                 // can decide. Do not reject a site before that census.
                 choice |= calls.hold.shared_factors > calls.open.shared_factors
-                    || worth_opening(k.kernel(), false, costs, calls);
+                    || CallSite::OPAQUE.worth_opening(k.kernel(), costs, calls);
             }
         }
         if !choice {
@@ -502,8 +502,20 @@ enum Opening<'a, 's> {
 
 /// Only the economic decision is tunable. Unsupported operations never
 /// enter the saturation graph, even with an unlimited search allowance.
-fn worth_opening(body: &Kernel, literal: bool, costs: &CostModel, model: &CacheModel) -> bool {
-    prices_expansion(body, literal, (0, Crossing::Ordinary), costs, model)
+/// What the caller knows about one call that could be opened.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct CallSite {
+    arguments: Arguments,
+    /// Factors the body shares with the rest of the caller.
+    shared: usize,
+    crossing: Crossing,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Arguments {
+    Computed,
+    /// At least one is a literal, which the body could fold.
+    Literal,
 }
 
 /// Why this body might be useful in the caller. A parent may also take
@@ -515,52 +527,60 @@ enum Crossing {
     Coordinate,
 }
 
-fn prices_expansion(
-    body: &Kernel,
-    literal: bool,
-    (shared, crossing): (usize, Crossing),
-    costs: &CostModel,
-    model: &CacheModel,
-) -> bool {
-    let mut inputs = Inputs {
-        shared_factors: shared as u128,
-        calls: 1,
-        literals: u128::from(literal),
-        ..Inputs::default()
+impl CallSite {
+    /// A call about which nothing favourable is known.
+    const OPAQUE: Self = Self {
+        arguments: Arguments::Computed,
+        shared: 0,
+        crossing: Crossing::Ordinary,
     };
-    let trace = &costs.extraction.trace;
-    let can_prune = crossing == Crossing::Ordinary
-        && !trace.enabled()
-        && model.open.body_work >= model.hold.body_work;
-    let mut has_fold = false;
-    for node in body.root().descendants() {
-        has_fold |= matches!(*node, ExprData::Reduce(_));
-        if let ExprData::Op(op) = *node
-            && !crate::egraph::Vocabulary::Runtime.admits(op)
-        {
-            return false;
+
+    fn worth_opening(self, body: &Kernel, costs: &CostModel, model: &CacheModel) -> bool {
+        let Self {
+            arguments,
+            shared,
+            crossing,
+        } = self;
+        let mut inputs = Inputs {
+            shared_factors: shared as u128,
+            calls: 1,
+            literals: u128::from(arguments == Arguments::Literal),
+            ..Inputs::default()
+        };
+        let trace = &costs.extraction.trace;
+        let can_prune = crossing == Crossing::Ordinary
+            && !trace.enabled()
+            && model.open.body_work >= model.hold.body_work;
+        let mut has_fold = false;
+        for node in body.root().descendants() {
+            has_fold |= matches!(*node, ExprData::Reduce(_));
+            if let ExprData::Op(op) = *node
+                && !crate::egraph::Vocabulary::Runtime.admits(op)
+            {
+                return false;
+            }
+            inputs.body_work = inputs
+                .body_work
+                .checked_add(costs.cost(node.kind()) as u128)
+                .expect("callee work exceeds u128");
+            // Prior to entering a binder, the visited work is a lower bound.
+            // In an ordinary call with these slopes, a loss stays a loss. An
+            // observer gets one complete comparison, never a row per prefix.
+            if can_prune && !has_fold && !model.opens(inputs) {
+                return false;
+            }
         }
-        inputs.body_work = inputs
-            .body_work
-            .checked_add(costs.cost(node.kind()) as u128)
-            .expect("callee work exceeds u128");
-        // Prior to entering a binder, the visited work is a lower bound.
-        // In an ordinary call with these slopes, a loss stays a loss. An
-        // observer gets one complete comparison, never a row per prefix.
-        if can_prune && !has_fold && !model.opens(inputs) {
-            return false;
+        if has_fold {
+            let matrix = super::operation_matrix(body, costs);
+            inputs.body_work = super::Frequencies::rows(LatticeShape::POINT).price(&matrix, costs);
         }
+        match crossing {
+            Crossing::Ordinary => {}
+            Crossing::Parent => inputs.parent_work = inputs.body_work,
+            Crossing::Coordinate => inputs.coordinate_work = inputs.body_work,
+        }
+        model.opens_traced(inputs, trace)
     }
-    if has_fold {
-        let matrix = super::operation_matrix(body, costs);
-        inputs.body_work = super::Frequencies::rows(LatticeShape::POINT).price(&matrix, costs);
-    }
-    match crossing {
-        Crossing::Ordinary => {}
-        Crossing::Parent => inputs.parent_work = inputs.body_work,
-        Crossing::Coordinate => inputs.coordinate_work = inputs.body_work,
-    }
-    model.opens_traced(inputs, trace)
 }
 
 /// What varies between the searches over one term: how a coordinate
@@ -850,9 +870,14 @@ fn search_with(
         let (local, parent) = resolve(callee);
         let nested = exposed.contains(&id);
         if parent || nested || matches!(opening, Opening::Selective(_)) {
-            let literal = [x, y]
+            let arguments = if [x, y]
                 .iter()
-                .any(|&arg| matches!(a.at(arg).get(), ExprData::Const(_)));
+                .any(|&arg| matches!(a.at(arg).get(), ExprData::Const(_)))
+            {
+                Arguments::Literal
+            } else {
+                Arguments::Computed
+            };
             // A named input also crosses a boundary. Expose the composition
             // in exact search so shared coordinate arithmetic (e.g. cell
             // metrics feeding an atlas lookup) can fold in the caller.
@@ -866,10 +891,14 @@ fn search_with(
             } else {
                 Crossing::Ordinary
             };
-            let exposure = (shared, crossing);
+            let site = CallSite {
+                arguments,
+                shared,
+                crossing,
+            };
             let open = *decisions
-                .entry((callee.key(), literal, exposure))
-                .or_insert_with(|| prices_expansion(&local, literal, exposure, costs, &model));
+                .entry((callee.key(), site))
+                .or_insert_with(|| site.worth_opening(&local, costs, &model));
             if open || nested {
                 let args = [x, y].map(|arg| caller.splice_replacing(a, arg, &cuts));
                 let r = caller.splice_term(local.term());
@@ -1106,7 +1135,12 @@ fn search_with(
             }
             let (clean, root) = clean.relink(root, clean.buffers(), &uniforms);
             plans.push(ApplicationPlan {
-                plan: score((clean, root), extent, tile, axes, &prices.base),
+                plan: TileProgram {
+                    arena: clean,
+                    root,
+                    axes,
+                }
+                .score(Tiling { extent, tile }, &prices.base),
                 calls: discovered,
                 held: retained_callees.len(),
                 retained_callees,
@@ -1407,8 +1441,13 @@ mod tests {
         });
         let large = (0..12).fold(Kernel::x(), |a, _| a.sin());
         let full = 12 * model.costs.cost(OpKind::Sin) as u128;
-        let open =
-            |m: &SearchModel, why| prices_expansion(&large, false, (0, why), &m.costs, &m.calls);
+        let open = |m: &SearchModel, crossing| {
+            CallSite {
+                crossing,
+                ..CallSite::OPAQUE
+            }
+            .worth_opening(&large, &m.costs, &m.calls)
+        };
         assert!(!open(&model, Crossing::Ordinary));
         assert!(open(&model, Crossing::Parent));
         assert!(open(&model, Crossing::Coordinate));
@@ -1469,39 +1508,36 @@ mod tests {
     fn opening_prices_the_body_before_saturation() {
         let costs = CostModel::latency_prior();
         let small = Kernel::x().add(&Kernel::y());
-        assert!(worth_opening(&small, false, &costs, &CacheModel::default()));
+        let computed = CallSite::OPAQUE;
+        let literal = CallSite {
+            arguments: Arguments::Literal,
+            ..computed
+        };
+        assert!(computed.worth_opening(&small, &costs, &CacheModel::default()));
         let mut model = CacheModel::default();
         model.hold.calls = 0;
-        assert!(!worth_opening(&small, false, &costs, &model));
+        assert!(!computed.worth_opening(&small, &costs, &model));
         let large = (0..12).fold(small, |v, _| v.sin());
         model.hold.shared_factors = 1_000_000;
-        assert!(prices_expansion(
-            &large,
-            false,
-            (2, Crossing::Ordinary),
-            &costs,
-            &model
-        ));
-        assert!(!prices_expansion(
-            &large,
-            false,
-            (0, Crossing::Ordinary),
-            &costs,
-            &model
-        ));
+        assert!(
+            CallSite {
+                shared: 2,
+                ..computed
+            }
+            .worth_opening(&large, &costs, &model)
+        );
+        assert!(!computed.worth_opening(&large, &costs, &model));
         model.hold.literals = 1_000_000;
-        assert!(worth_opening(&large, true, &costs, &model));
-        assert!(!worth_opening(&large, true, &costs, &CacheModel::default()));
+        assert!(literal.worth_opening(&large, &costs, &model));
+        assert!(!literal.worth_opening(&large, &costs, &CacheModel::default()));
         let loop_body = |i: &Kernel| Kernel::x().mul(i);
-        assert!(worth_opening(
+        assert!(computed.worth_opening(
             &Kernel::sum_over(2, loop_body),
-            false,
             &costs,
             &CacheModel::default()
         ));
-        assert!(!worth_opening(
+        assert!(!literal.worth_opening(
             &Kernel::sum_over(64, loop_body),
-            true,
             &costs,
             &CacheModel::default()
         ));

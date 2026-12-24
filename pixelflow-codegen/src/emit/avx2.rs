@@ -269,7 +269,7 @@ impl X86 for Avx2 {
             // A comparison is an ordinary all-ones/all-zeros vector directly
             // (no k-register step, unlike AVX-512).
             LaneOp::Binary(op, a, c) => {
-                let v = x86_64::arithmetic(b, op, (a.value(), c.value()));
+                let v = x86_64::arithmetic(b, op, a.value(), c.value());
                 if op.on_masks(a.mask(), c.mask()).is_some() {
                     Lane::Mask(v)
                 } else {
@@ -285,7 +285,7 @@ impl X86 for Avx2 {
                 })
             })),
             LaneOp::MulAdd(x, y, addend) => {
-                Lane::Vector(x86_64::mul_add(b, (x.value(), y.value()), addend.value()))
+                Lane::Vector(x86_64::mul_add(b, x.value(), y.value(), addend.value()))
             }
             // `cond ? if_true : if_false`: one `vblendvps` when `cond` is a
             // proven canonical lane mask, else bit-by-bit `and`/`andn`/`or`.

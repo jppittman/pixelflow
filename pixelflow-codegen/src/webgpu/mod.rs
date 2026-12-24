@@ -465,7 +465,7 @@ impl<T> Program<T> {
             table_words: &table_words,
             planes: &planes,
         };
-        let handle = compiler.compile(kernel, shape, &plan.buffers, &plan.uniforms)?;
+        let handle = compiler.compile(kernel, shape)?;
         Ok(Self {
             output: std::marker::PhantomData,
             handle,

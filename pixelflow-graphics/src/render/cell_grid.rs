@@ -39,6 +39,15 @@ struct Specialization {
     border: u32,
 }
 
+/// The two tables a frame samples. Either has the other's type, so each is
+/// named where it is bound.
+pub struct CellGridTables {
+    /// Per-cell glyph and color data, row by row.
+    pub cells: Arc<Vec<f32>>,
+    /// The glyph atlas.
+    pub atlas: Arc<Vec<f32>>,
+}
+
 impl CellGridView {
     /// Whether a clean frame still has the geometry and border last submitted.
     #[must_use]
@@ -62,7 +71,7 @@ impl CellGridView {
         shape: CellGridShape,
         metrics: CellGridMetrics,
         border: [f32; 4],
-        [cells, atlas]: [Arc<Vec<f32>>; 2],
+        tables: CellGridTables,
     ) -> CellGridPackedFrame {
         let shifts = super::pixel::packed_shifts_of::<super::color::PlatformPixel>("CellGridView");
         let border = pack_scalar(border, shifts);
@@ -87,8 +96,8 @@ impl CellGridView {
         view.border = border;
         CellGridPackedFrame {
             frame: view.packed.frame_for(&[
-                view.inputs.cells.snapshot(cells),
-                view.inputs.atlas.snapshot(atlas),
+                view.inputs.cells.snapshot(tables.cells),
+                view.inputs.atlas.snapshot(tables.atlas),
             ]),
             grid: view.grid,
             border,
@@ -485,7 +494,10 @@ mod tests {
             shape,
             TINY_METRICS,
             border,
-            [cells.clone(), atlas.clone()],
+            CellGridTables {
+                cells: cells.clone(),
+                atlas: atlas.clone(),
+            },
         );
         assert_eq!(fixed.band_rows(), 4);
         let uniform = super::super::scene::compile_platform_cell_grid(shape, border);
@@ -514,7 +526,15 @@ mod tests {
                 ..TINY_METRICS
             };
             assert!(!view.matches(TINY_SHAPE, metrics, border));
-            let frame = view.frame(TINY_SHAPE, metrics, border, [cells.clone(), atlas.clone()]);
+            let frame = view.frame(
+                TINY_SHAPE,
+                metrics,
+                border,
+                CellGridTables {
+                    cells: cells.clone(),
+                    atlas: atlas.clone(),
+                },
+            );
             let program = &view.current.as_ref().unwrap().packed;
             assert!(program.uniforms().is_empty());
 

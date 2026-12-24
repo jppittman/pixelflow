@@ -8,7 +8,7 @@ use pixelflow_ir::{ExprArena, ExprData, Fold, Kernel, Monoid, OpKind};
 
 /// Three possible order cells, indexed by the sign of binder minus demand.
 /// Union and intersection of masks act on cells, with no value inspection.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cells(u8);
 impl Cells {
     #[must_use]
@@ -192,8 +192,14 @@ impl Comparison {
         }
     }
 
-    pub(super) fn equality(self, inverted: bool) -> Option<[EClassId; 2]> {
-        (self.cells.0 == if inverted { 5 } else { 2 }).then_some(self.operands)
+    /// The operands, if the mask is true exactly where they are equal.
+    pub(super) fn equal(self) -> Option<[EClassId; 2]> {
+        (self.cells == Cells(2)).then_some(self.operands)
+    }
+
+    /// The operands, if the mask is true exactly where they differ.
+    pub(super) fn unequal(self) -> Option<[EClassId; 2]> {
+        (self.cells == Cells(5)).then_some(self.operands)
     }
 }
 

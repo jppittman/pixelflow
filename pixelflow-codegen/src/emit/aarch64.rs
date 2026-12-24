@@ -12,9 +12,9 @@ use super::build::{Builder, Def, Spiller};
 use super::regalloc::resource::{FrameSlot, Reg};
 use super::register_file::{EntryRegisters, Members, RegisterFile};
 use super::{
-    Bound, Class, ClassId, Edges, File, FrameSize, GeneralFile, IfArm, Integer, IsaBackend, Label,
-    LaneOp, Operand, Patch, Pointer, Rebind, Reread, STACK_PAGE, Selected, Stage, Target, Test,
-    Value, ValueName, Vector, frame_bytes, slot_disp,
+    Bound, Cell, Class, ClassId, Edges, Entry, File, FrameSize, GeneralFile, IfArm, Integer,
+    IsaBackend, Label, LaneOp, Operand, Patch, Pointer, Rebind, Reread, STACK_PAGE, Selected,
+    Stage, Target, Test, Value, ValueName, Vector, frame_bytes, slot_disp,
 };
 use crate::error::CompileError;
 use crate::program::{BinaryOp, CompareOp, ShiftOp, UnaryOp};
@@ -1474,22 +1474,16 @@ impl IsaBackend for Neon {
         });
     }
 
-    fn address(
-        b: &mut Builder<Self>,
-        out: Value<Pointer>,
-        pitch: Value<Integer>,
-        row: Value<Integer>,
-        col: Value<Integer>,
-    ) -> Value<Pointer> {
+    fn address(b: &mut Builder<Self>, entry: Entry, cell: Cell) -> Value<Pointer> {
         let index = define(b, |dst| Inst::Madd {
             dst,
-            a: row,
-            b: pitch,
-            addend: col,
+            a: cell.row,
+            b: entry.pitch,
+            addend: cell.col,
         });
         define(b, |dst| Inst::AddLsl2 {
             dst,
-            base: out,
+            base: entry.out,
             index,
         })
     }

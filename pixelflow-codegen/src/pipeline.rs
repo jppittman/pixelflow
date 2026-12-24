@@ -160,11 +160,13 @@ impl crate::jit_cache::Cpu {
         &self,
         kernel: &pixelflow_ir::Kernel,
         shape: LatticeShape,
-        buffers: &[pixelflow_ir::arena::BufferDecl],
-        uniforms: &[pixelflow_ir::arena::UniformDecl],
     ) -> Result<CompileResult, CompileError> {
         let mut search = pixelflow_search::runtime::RowSearch::new(kernel.term(), shape);
-        let (machine, tables) = rows_machine(isa::target(), &mut search, buffers, uniforms)?;
+        let (machine, tables) = rows_machine(
+            isa::target(),
+            &mut search,
+            &kernel.link_signature().expanded,
+        )?;
         let mut result = machine.load()?;
         result.code.tables = tables;
         Ok(result)
@@ -172,15 +174,14 @@ impl crate::jit_cache::Cpu {
 }
 
 /// The row entry of `kernel` at `shape` for `target`, as bytes, with the
-/// number of tables its context reads: optimize, relink to `buffers` and
-/// `uniforms` (the caller's ABI), schedule at its tier's lanes, emit. The
+/// number of tables its context reads: optimize, relink to `link`
+/// (the caller's ABI), schedule at its tier's lanes, emit. The
 /// JIT's [`Cpu::compile_rows`](crate::jit_cache::Cpu) is this for the target
 /// the process runs; `crate::aot` is this for every tier's guaranteed one.
 pub(crate) fn rows_machine(
     target: Target,
     search: &mut pixelflow_search::runtime::RowSearch<'_>,
-    buffers: &[pixelflow_ir::arena::BufferDecl],
-    uniforms: &[pixelflow_ir::arena::UniformDecl],
+    link: &pixelflow_ir::key::Canonical,
 ) -> Result<(emit::Machine, usize), CompileError> {
     let lanes = core::num::NonZeroU32::new((emit::vector_bytes(target.isa()) / 4) as u32)
         .expect("SIMD width");
@@ -189,7 +190,7 @@ pub(crate) fn rows_machine(
     let program = search
         .extract(product.then_some(lanes))
         .map_err(CompileError::Optimization)?;
-    crate::backend::with_linked(&program.term, buffers, uniforms, |arena, root| {
+    crate::backend::with_linked(&program.term, link, |arena, root| {
         machine_with_product(
             target,
             arena.term(root),

@@ -180,7 +180,7 @@ impl MacWindow {
         // NSBackingStoreBuffered = 2
         let backing = 2;
 
-        let window = NSWindow::alloc().init_with_content_rect(rect, style_mask, backing, false);
+        let window = NSWindow::alloc().init_with_content_rect(rect, style_mask, backing);
         window.set_title(&desc.title);
 
         // We keep messaging this pointer (poll_resize, present) until the pump
@@ -207,7 +207,7 @@ impl MacWindow {
         // resize shows the old frame at its size until the new one arrives rather than
         // stretching it; row 0 of the surface is the top of the view.
         let layer = unsafe {
-            view.set_wants_layer(true);
+            view.use_layer();
             sys::send_1::<(), isize>(
                 view.0,
                 sys::sel(b"setLayerContentsRedrawPolicy:\0"),

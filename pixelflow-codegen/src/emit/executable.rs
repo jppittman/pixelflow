@@ -3,6 +3,7 @@
 //! This module handles the mmap/mprotect dance to create executable code at runtime.
 
 use crate::error::CompileError;
+use crate::jit_cache::CallContext;
 
 /// One kernel's emitted code, at one lattice shape, held as executable memory.
 ///
@@ -70,8 +71,11 @@ impl CompiledKernel {
             // by both per-call pointers, as required by the caller contract.
             unsafe {
                 self.call_tables(
-                    ctx,
-                    [*ctx.add(self.tables), *ctx.add(self.tables + 1)],
+                    CallContext {
+                        tables: ctx,
+                        uniforms: *ctx.add(self.tables),
+                        origin: *ctx.add(self.tables + 1),
+                    },
                     out,
                     pitch,
                 );
@@ -93,14 +97,8 @@ impl CompiledKernel {
     /// word stores and publish demanded samples before this call. No table
     /// may be accessed through a Rust float slice while being populated.
     #[inline(always)]
-    pub unsafe fn call_tables(
-        &self,
-        tables: *const *const f32,
-        [uniforms, origin]: [*const f32; 2],
-        out: *mut f32,
-        pitch: usize,
-    ) {
-        let ctx = [uniforms, origin, tables.cast()];
+    pub unsafe fn call_tables(&self, context: CallContext, out: *mut f32, pitch: usize) {
+        let ctx = [context.uniforms, context.origin, context.tables.cast()];
         // SAFETY: the context lives through the synchronous kernel call.
         unsafe { self.invoke(ctx.as_ptr(), out, pitch) }
     }
