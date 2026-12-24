@@ -291,22 +291,36 @@ impl SplitStats {
     }
 }
 
+/// One corpus split, and the file its records go to.
+struct Split<'a> {
+    tier: Tier,
+    name: &'static str,
+    entries: &'a [(String, ExprArena, pixelflow_ir::ExprId)],
+    out_path: &'a str,
+}
+
 /// Mint one split (TRAIN or DEV): saturate + extract + strict-label every
 /// expression, write one JSONL record per rewrite-rule application, fence-
 /// check each entry's family against the manifest, and accumulate the
 /// aggregates the report needs.
-#[allow(clippy::too_many_arguments)]
 fn mint_split(
-    entries: &[(String, ExprArena, pixelflow_ir::ExprId)],
-    tier: Tier,
+    split: &Split<'_>,
     manifest: &SplitManifest,
     rules: &RuleSet,
-    out_path: &str,
-    tier_name: &'static str,
-    max_expr_nodes: usize,
-    max_total_applications: usize,
-    max_minted: usize,
+    args: &Args,
 ) -> SplitStats {
+    let &Split {
+        tier,
+        name: tier_name,
+        entries,
+        out_path,
+    } = split;
+    let &Args {
+        max_expr_nodes,
+        max_total_applications,
+        max_minted,
+        ..
+    } = args;
     let costs = CostModel::latency_prior();
     let mut stats = SplitStats::new(tier_name);
     let mut out = std::io::BufWriter::new(
@@ -696,28 +710,28 @@ fn main() {
     let rules = RuleSet::production();
 
     let train_stats = mint_split(
-        &train_entries,
-        Tier::Train,
+        &Split {
+            tier: Tier::Train,
+            name: "train",
+            entries: &train_entries,
+            out_path: &args.out_train,
+        },
         &manifest,
         &rules,
-        &args.out_train,
-        "train",
-        args.max_expr_nodes,
-        args.max_total_applications,
-        args.max_minted,
+        &args,
     );
     eprintln!("gen_strict_labels: wrote {}", args.out_train);
 
     let dev_stats = mint_split(
-        &dev_entries,
-        Tier::Dev,
+        &Split {
+            tier: Tier::Dev,
+            name: "dev",
+            entries: &dev_entries,
+            out_path: &args.out_dev,
+        },
         &manifest,
         &rules,
-        &args.out_dev,
-        "dev",
-        args.max_expr_nodes,
-        args.max_total_applications,
-        args.max_minted,
+        &args,
     );
     eprintln!("gen_strict_labels: wrote {}", args.out_dev);
 

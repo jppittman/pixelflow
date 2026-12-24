@@ -912,7 +912,15 @@ mod tests {
             max_expr_nodes: 1000,
             max_label_ordinal: Some(100),
         };
-        let json = fixture_row("e0", 0, "unguided", 0, 0.5, 0.25, 0.1);
+        let json = fixture_row(FixtureRow {
+            expr_name: "e0",
+            trajectory_id: 0,
+            policy: "unguided",
+            rule_slot: 0,
+            budget_fraction: 0.5,
+            return_b100: 0.25,
+            centered_b100: 0.1,
+        });
         let mut r: R2gRecord = serde_json::from_value(json).unwrap();
         r.base.expr_node_count = 150;
         r.application_ordinal = 40;
@@ -942,7 +950,6 @@ mod tests {
         path.to_str().unwrap().to_string()
     }
 
-    #[allow(clippy::too_many_arguments)]
     /// The canonical label of the `i`-th production rule — the vocabulary a
     /// fixture row has to name for `to_sample` to resolve it.
     fn fixture_rule_label(i: usize) -> String {
@@ -951,16 +958,27 @@ mod tests {
             .expect("fixture rule slot within the production set")
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn fixture_row(
-        expr_name: &str,
+    /// The fields of a dataset row these tests vary.
+    struct FixtureRow<'a> {
+        expr_name: &'a str,
         trajectory_id: u32,
-        policy: &str,
+        policy: &'a str,
         rule_slot: usize,
         budget_fraction: f32,
         return_b100: f32,
         centered_b100: f32,
-    ) -> serde_json::Value {
+    }
+
+    fn fixture_row(row: FixtureRow<'_>) -> serde_json::Value {
+        let FixtureRow {
+            expr_name,
+            trajectory_id,
+            policy,
+            rule_slot,
+            budget_fraction,
+            return_b100,
+            centered_b100,
+        } = row;
         // Fixtures name REAL rules: `to_sample` resolves a row's label
         // against the live vocabulary and refuses one it does not have, so a
         // made-up `rule{n}` would fail at load rather than at the assertion
@@ -1028,8 +1046,24 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("train_guide_r2g_load_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let rows = vec![
-            fixture_row("e0", 0, "unguided", 0, 0.1, 0.2, 0.15),
-            fixture_row("e0", 1, "random:1", 1, 0.2, 0.4, 0.35),
+            fixture_row(FixtureRow {
+                expr_name: "e0",
+                trajectory_id: 0,
+                policy: "unguided",
+                rule_slot: 0,
+                budget_fraction: 0.1,
+                return_b100: 0.2,
+                centered_b100: 0.15,
+            }),
+            fixture_row(FixtureRow {
+                expr_name: "e0",
+                trajectory_id: 1,
+                policy: "random:1",
+                rule_slot: 1,
+                budget_fraction: 0.2,
+                return_b100: 0.4,
+                centered_b100: 0.35,
+            }),
         ];
         let path = write_fixture(&dir, "fixture.jsonl", &rows);
 
@@ -1093,15 +1127,15 @@ mod tests {
         let mut rows = Vec::new();
         for i in 0..100u32 {
             let (rule_idx, y) = if i % 2 == 0 { (0, -0.5) } else { (1, 0.5) };
-            rows.push(fixture_row(
-                &format!("e{i}"),
-                i,
-                "unguided",
-                rule_idx,
-                0.3,
-                y,
-                y,
-            ));
+            rows.push(fixture_row(FixtureRow {
+                expr_name: &format!("e{i}"),
+                trajectory_id: i,
+                policy: "unguided",
+                rule_slot: rule_idx,
+                budget_fraction: 0.3,
+                return_b100: y,
+                centered_b100: y,
+            }));
         }
         let train_path = write_fixture(&dir, "train.jsonl", &rows);
         let dev_path = write_fixture(&dir, "dev.jsonl", &rows);

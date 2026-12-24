@@ -864,10 +864,6 @@ fn score_proxy(
     }
 }
 
-fn bit(b: bool) -> Option<f64> {
-    Some(if b { 1.0 } else { 0.0 })
-}
-
 /// Per-rule view of the sampled applications: does the rule pay by Δ, and
 /// what does the R2G model think of it? (The `pythagorean` question.)
 struct RuleDelta {
@@ -913,12 +909,12 @@ fn json_num(x: f64) -> String {
     }
 }
 
-fn write_bound_json(out: &mut String, name: &str, s: &BoundStats, trailing_comma: bool) {
-    out.push_str(&format!(
+fn bound_json(name: &str, s: &BoundStats) -> String {
+    format!(
         "    {name:?}: {{\"pearson_pooled\": {}, \"spearman_pooled\": {}, \
          \"spearman_pooled_ci95\": [{}, {}], \"spearman_diff_vs_r2g_ci95\": [{}, {}], \
          \"pearson_sh\": {}, \"spearman_sh\": {}, \"pearson_dev\": {}, \"spearman_dev\": {}, \
-         \"n_pooled\": {}, \"n_sh\": {}, \"n_dev\": {}, \"n_excluded\": {}}}{}\n",
+         \"n_pooled\": {}, \"n_sh\": {}, \"n_dev\": {}, \"n_excluded\": {}}}",
         json_num(s.pearson_pooled),
         json_num(s.spearman_pooled),
         json_num(s.spearman_pooled_ci.0),
@@ -933,8 +929,7 @@ fn write_bound_json(out: &mut String, name: &str, s: &BoundStats, trailing_comma
         s.n_sh,
         s.n_dev,
         s.n_excluded,
-        if trailing_comma { "," } else { "" },
-    ));
+    )
 }
 
 /// A JSON string or `null` — `{:?}` on an `Option<String>` would print
@@ -1328,10 +1323,12 @@ fn main() {
             ));
         }
         let bounds: [(&'static str, BoundProxy); 4] = [
-            ("loose", |r| bit(r.bit_loose)),
-            ("tight", |r| bit(r.bit_tight)),
-            ("strict", |r| bit(r.bit_strict)),
-            ("strict_by_output_class", |r| bit(r.bit_strict_class)),
+            ("loose", |r| Some(f64::from(r.bit_loose))),
+            ("tight", |r| Some(f64::from(r.bit_tight))),
+            ("strict", |r| Some(f64::from(r.bit_strict))),
+            ("strict_by_output_class", |r| {
+                Some(f64::from(r.bit_strict_class))
+            }),
         ];
         for (name, f) in bounds {
             table.push((name, score_proxy(&row_refs, &f, &resamples, boot, truth)));
@@ -1537,15 +1534,19 @@ fn main() {
         args.bootstrap_resamples
     ));
     json.push_str("  \"bounds\": {\n");
-    for (i, (name, s)) in proxy_table.iter().enumerate() {
-        write_bound_json(&mut json, name, s, i + 1 < proxy_table.len());
-    }
-    json.push_str("  },\n");
+    let bounds: Vec<String> = proxy_table
+        .iter()
+        .map(|(name, s)| bound_json(name, s))
+        .collect();
+    json.push_str(&bounds.join(",\n"));
+    json.push_str("\n  },\n");
     json.push_str("  \"bounds_vs_multi_mask\": {\n");
-    for (i, (name, s)) in proxy_table_multi.iter().enumerate() {
-        write_bound_json(&mut json, name, s, i + 1 < proxy_table_multi.len());
-    }
-    json.push_str("  },\n");
+    let bounds: Vec<String> = proxy_table_multi
+        .iter()
+        .map(|(name, s)| bound_json(name, s))
+        .collect();
+    json.push_str(&bounds.join(",\n"));
+    json.push_str("\n  },\n");
     json.push_str("  \"per_rule_delta\": [\n");
     for (i, rd) in rule_deltas.iter().enumerate() {
         json.push_str(&format!(

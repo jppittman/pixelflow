@@ -430,7 +430,6 @@ struct Pair<'a> {
     costs: &'a CostModel,
 }
 
-#[allow(clippy::too_many_lines)]
 fn analyse(p: &Pair<'_>, distractors: &mut BTreeMap<String, usize>) -> Option<WitnessRow> {
     let Pair {
         case,
