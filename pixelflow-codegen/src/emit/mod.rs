@@ -2141,7 +2141,7 @@ mod tests {
                 for x0 in [-24.0, -2.0, 0.0, 1.0, 8.0] {
                     for y in [-1.0, 0.0, 1.0] {
                         let out =
-                            collapse_into(&compiled.code, &[table.as_ptr()], &[], (x0, y), shape);
+                            collapse_into(&compiled.code, &[table.as_ptr()], &[], [x0, y], shape);
                         for (lane, actual) in out.iter().enumerate() {
                             let x = x0 + lane as f32;
                             let value = table[(32.0 + x) as usize];
