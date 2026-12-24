@@ -94,15 +94,17 @@ use pixelflow_ir::{ExprArena, ExprData, ExprId, OpKind, ShiftCount};
 use pixelflow_pipeline::journal::append_record;
 use pixelflow_pipeline::schema::fnv1a64_hex;
 use pixelflow_pipeline::training::corpus::read_corpus;
+use pixelflow_pipeline::training::eval::{stop_name, tier_name};
 use pixelflow_pipeline::training::guide_linear::{
     load_linear_guide, per_rule_rate_guide_from_report,
 };
 use pixelflow_pipeline::training::r2g::load_return_guide;
-use pixelflow_pipeline::training::structural::FenceKey;
+use pixelflow_pipeline::training::split::{assert_train_fence, train_fence_keys};
+use pixelflow_pipeline::training::stats::{percentile_sorted, stride_sample};
 use pixelflow_search::egraph::{
     APP_CHECKPOINT_GRID, AnytimeCurveOutput, ApplicationId, Budget, CostModel, EClassId, EGraph,
-    ENode, ENodeId, EpisodeLabels, KeepJournal, Optimizer, Origin, RuleId, RuleSet, SaturationStop,
-    ShiftDirection, config_for_node_count, run_anytime_curve,
+    ENode, ENodeId, EpisodeLabels, KeepJournal, Optimizer, Origin, RuleId, RuleSet, ShiftDirection,
+    config_for_node_count, run_anytime_curve,
 };
 use pixelflow_search::nnue::guide::linear::{
     LinearCandidateGuide, LinearReturnGuide, PerRuleRateGuide,
@@ -598,24 +600,6 @@ mod ops_stratum_tests {
         let _ = a.push_unary(OpKind::Sqrt, e);
         // One of each group, none reaching 3 — falls through to mixed.
         assert_eq!(ops_stratum(&a), "mixed");
-    }
-}
-
-fn tier_name(node_count: usize) -> &'static str {
-    match node_count {
-        0..=10 => "blitz",
-        11..=50 => "rapid",
-        _ => "classical",
-    }
-}
-
-fn stop_name(stop: SaturationStop) -> &'static str {
-    match stop {
-        SaturationStop::Quiesced => "quiesced",
-        SaturationStop::ApplicationBudget => "app_budget",
-        SaturationStop::MintedCap => "class_cap",
-        SaturationStop::IterationCeiling => "iteration_ceiling",
-        SaturationStop::Timeout => "timeout",
     }
 }
 
@@ -1313,7 +1297,6 @@ fn evaluate_expression(
     input: &CurveInput<'_>,
     guides: &Guides,
     rules: &RuleSet,
-    stratify_by_ops: bool,
 ) -> ExprRow {
     let CurveInput {
         arena,
@@ -1368,12 +1351,13 @@ fn evaluate_expression(
 
     ExprRow {
         name: name.to_string(),
-        // Stamped by the caller, which owns the run's configuration.
+        // Stamped by the caller, which owns the run's configuration, as is
+        // `stratum`.
         run_config: None,
         tier: tier_name(node_count).to_string(),
         node_count,
         class_cap,
-        stratum: stratify_by_ops.then(|| ops_stratum(arena).to_string()),
+        stratum: None,
         arms,
         at_budget,
         full_run: Some(full_run),
@@ -1385,19 +1369,6 @@ fn evaluate_expression(
 // ---------------------------------------------------------------------------
 // Aggregation.
 // ---------------------------------------------------------------------------
-
-fn percentile(sorted: &[f64], p: f64) -> f64 {
-    assert!(!sorted.is_empty(), "percentile of empty slice");
-    let pos = p * (sorted.len() as f64 - 1.0);
-    let lo = pos.floor() as usize;
-    let hi = pos.ceil() as usize;
-    if lo == hi {
-        sorted[lo]
-    } else {
-        let frac = pos - lo as f64;
-        sorted[lo] * (1.0 - frac) + sorted[hi] * frac
-    }
-}
 
 #[derive(Serialize, Clone)]
 struct Dist {
@@ -1426,10 +1397,10 @@ fn dist(values: &[f64]) -> Dist {
     }
     Dist {
         n: v.len(),
-        q1: percentile(&v, 0.25),
-        median: percentile(&v, 0.5),
-        q3: percentile(&v, 0.75),
-        p90: percentile(&v, 0.9),
+        q1: percentile_sorted(&v, 0.25),
+        median: percentile_sorted(&v, 0.5),
+        q3: percentile_sorted(&v, 0.75),
+        p90: percentile_sorted(&v, 0.9),
         max: *v.last().expect("non-empty"),
         inf_count: v.iter().filter(|x| x.is_infinite()).count(),
     }
@@ -1645,26 +1616,60 @@ struct StrataReport {
     evaluated: Vec<TierResult>,
 }
 
-/// The registered-tier parameters `tier_result` needs beyond `rows`/`band` —
-/// grouped so the function stays under the workspace's argument-count lint
-/// (CLAUDE.md: "Functions < 4 arguments (group into structs)").
+impl TierResult {
+    /// Add the round-1b domain-shift statistic (registration §1). Only for a
+    /// classical-sized set — the whole-DEV classical band or an op-composition
+    /// stratum of it, never rapid/blitz — since `m_A^DEV(B)` is the
+    /// classical-band Round-1 reference.
+    fn with_round1b(mut self) -> Self {
+        let mut dev_reference_median = BTreeMap::new();
+        let mut d_arm = BTreeMap::new();
+        for a in &self.arms {
+            let refm = dev_reference_median_for(self.b, &a.arm);
+            dev_reference_median.insert(a.arm.clone(), refm);
+            d_arm.insert(a.arm.clone(), a.ratio_vs_unguided_at_b.median - refm);
+        }
+        let margin_m = registered_margin(self.b);
+        let d_control = d_arm["control"];
+        let d_linear = d_arm["linear"];
+        let d_diff_control_minus_linear = d_control - d_linear;
+        let verdict = if self.n < MIN_N_FOR_VERDICT {
+            format!("underpowered (n={} < {MIN_N_FOR_VERDICT})", self.n)
+        } else if d_diff_control_minus_linear.abs() <= margin_m {
+            "H_null".to_string()
+        } else if d_diff_control_minus_linear > margin_m {
+            if d_control > 0.0 {
+                "H_shift".to_string()
+            } else {
+                format!(
+                    "unclassified (D_control-D_linear={d_diff_control_minus_linear:.4} > M={margin_m:.2} but D_control={d_control:.4} <= 0)"
+                )
+            }
+        } else {
+            "H_inv".to_string()
+        };
+        self.round1b = Some(Round1bStat {
+            dev_reference_median,
+            d_arm,
+            margin_m,
+            d_diff_control_minus_linear,
+            both_arms_d_le_zero: d_control <= 0.0 && d_linear <= 0.0,
+            both_arms_d_le_margin: d_control <= margin_m && d_linear <= margin_m,
+            verdict,
+        });
+        self
+    }
+}
+
+/// One registered tier: its budget and the thresholds registered at it.
 struct TierBudget {
     b: usize,
     y: f64,
     l: f64,
-    /// Whether to compute the round-1b `D_A` statistic (§1) for this set —
-    /// true for the whole-DEV classical band and for each op-composition
-    /// stratum of it, false for rapid/blitz.
-    compute_round1b: bool,
 }
 
 fn tier_result(rows: &[&ExprRow], band: &str, budget: TierBudget) -> TierResult {
-    let TierBudget {
-        b,
-        y,
-        l,
-        compute_round1b,
-    } = budget;
+    let TierBudget { b, y, l } = budget;
     let b4 = 4 * b;
     fn ung(r: &ExprRow) -> &ArmCurve {
         &r.arms["unguided"]
@@ -1854,48 +1859,6 @@ fn tier_result(rows: &[&ExprRow], band: &str, budget: TierBudget) -> TierResult 
         }
     }
 
-    // Round-1b domain-shift statistic (registration §1) — only for a
-    // classical-sized set, since `m_A^DEV(B)` is the classical-band Round-1
-    // reference (the caller decides: the whole-DEV classical band, or a
-    // classical-band op-composition stratum; never rapid/blitz).
-    let round1b = compute_round1b.then(|| {
-        let mut dev_reference_median = BTreeMap::new();
-        let mut d_arm = BTreeMap::new();
-        for a in &arms {
-            let refm = dev_reference_median_for(b, &a.arm);
-            dev_reference_median.insert(a.arm.clone(), refm);
-            d_arm.insert(a.arm.clone(), a.ratio_vs_unguided_at_b.median - refm);
-        }
-        let margin_m = registered_margin(b);
-        let d_control = d_arm["control"];
-        let d_linear = d_arm["linear"];
-        let d_diff_control_minus_linear = d_control - d_linear;
-        let verdict = if rows.len() < MIN_N_FOR_VERDICT {
-            format!("underpowered (n={} < {MIN_N_FOR_VERDICT})", rows.len())
-        } else if d_diff_control_minus_linear.abs() <= margin_m {
-            "H_null".to_string()
-        } else if d_diff_control_minus_linear > margin_m {
-            if d_control > 0.0 {
-                "H_shift".to_string()
-            } else {
-                format!(
-                    "unclassified (D_control-D_linear={d_diff_control_minus_linear:.4} > M={margin_m:.2} but D_control={d_control:.4} <= 0)"
-                )
-            }
-        } else {
-            "H_inv".to_string()
-        };
-        Round1bStat {
-            dev_reference_median,
-            d_arm,
-            margin_m,
-            d_diff_control_minus_linear,
-            both_arms_d_le_zero: d_control <= 0.0 && d_linear <= 0.0,
-            both_arms_d_le_margin: d_control <= margin_m && d_linear <= margin_m,
-            verdict,
-        }
-    });
-
     TierResult {
         band: band.to_string(),
         b,
@@ -1925,7 +1888,7 @@ fn tier_result(rows: &[&ExprRow], band: &str, budget: TierBudget) -> TierResult 
         linear_lt_control: lt,
         linear_eq_control: eq,
         linear_gt_control: gt,
-        round1b,
+        round1b: None,
     }
 }
 
@@ -2596,13 +2559,7 @@ fn uptime() -> String {
 /// arm/rule sets. Two runs that agree on all of these produce comparable
 /// rows; two that do not must not be aggregated together, and a name-only
 /// resume check cannot tell them apart.
-fn run_config_identity(
-    checkpoint: &str,
-    train_guide_report: &str,
-    corpus: &Path,
-    guided_grid: &[usize],
-    stratify_by_ops: bool,
-) -> String {
+fn run_config_identity(args: &Args, corpus: &Path, guided_grid: &[usize]) -> String {
     let content = |label: &str, path: &str| match std::fs::read(path) {
         Ok(bytes) => format!("{label}={}\n", fnv1a64_hex(&bytes)),
         Err(e) => {
@@ -2611,14 +2568,14 @@ fn run_config_identity(
     };
     let mut buf = String::new();
     buf.push_str(&format!("source_rev={}\n", git_rev()));
-    buf.push_str(&content("checkpoint", checkpoint));
-    buf.push_str(&content("train_guide_report", train_guide_report));
+    buf.push_str(&content("checkpoint", &args.checkpoint));
+    buf.push_str(&content("train_guide_report", &args.train_guide_report));
     buf.push_str(&content("corpus", &corpus.display().to_string()));
     buf.push_str(&format!("guided_grid={guided_grid:?}\n"));
     buf.push_str(&format!("unguided_grid={APP_CHECKPOINT_GRID:?}\n"));
     buf.push_str(&format!("arms={ARM_NAMES:?}\n"));
     buf.push_str(&format!("structural_rules={STRUCTURAL_RULES:?}\n"));
-    buf.push_str(&format!("stratify_by_ops={stratify_by_ops}\n"));
+    buf.push_str(&format!("stratify_by_ops={}\n", args.stratify_by_ops));
     fnv1a64_hex(buf.as_bytes())
 }
 
@@ -2630,28 +2587,6 @@ fn git_rev() -> String {
         .unwrap_or_else(|e| format!("git unavailable: {e}"))
 }
 
-/// Size-stratified stride sample of `n` items (`items` sorted by size);
-/// `None` = every item.
-fn stride_sample<T>(mut items: Vec<T>, n: Option<usize>) -> Vec<T> {
-    let Some(n) = n else {
-        return items;
-    };
-    if n >= items.len() {
-        return items;
-    }
-    let stride = items.len() as f64 / n as f64;
-    let mut keep: Vec<usize> = (0..n).map(|i| ((i as f64) * stride) as usize).collect();
-    keep.dedup();
-    let keep: HashSet<usize> = keep.into_iter().collect();
-    let mut out = Vec::with_capacity(keep.len());
-    for (i, item) in items.drain(..).enumerate() {
-        if keep.contains(&i) {
-            out.push(item);
-        }
-    }
-    out
-}
-
 /// Op-composition stratum counts (registration §2) over a set of entries.
 fn strata_counts(entries: &[(String, ExprArena, ExprId)]) -> BTreeMap<String, usize> {
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -2659,71 +2594,6 @@ fn strata_counts(entries: &[(String, ExprArena, ExprId)]) -> BTreeMap<String, us
         *counts.entry(ops_stratum(arena).to_string()).or_default() += 1;
     }
     counts
-}
-
-/// Every `FenceKey` in `corpus_dir/corpus_train.bin` — the TRAIN side of the
-/// round-1b OOD fence check (registration §3: "every OOD FenceKey probed
-/// against corpus_train.bin, collision = hard error").
-///
-/// # Panics
-///
-/// Panics if `corpus_train.bin` is missing — a fence that silently checked
-/// against nothing would validate nothing while looking like it validated
-/// everything (same discipline as `split::Fence::build`).
-fn train_fence_keys(corpus_dir: &Path) -> HashSet<FenceKey> {
-    let path = corpus_dir.join("corpus_train.bin");
-    assert!(
-        path.exists(),
-        "TRAIN corpus not found at {} — the fence check cannot run without it (regenerate the \
-         tiered corpus with gen_bench_corpus, --output {})",
-        path.display(),
-        corpus_dir.display()
-    );
-    let entries =
-        read_corpus(&path).unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
-    entries
-        .iter()
-        .map(|(_, arena, root)| FenceKey::of(arena, *root))
-        .collect()
-}
-
-/// Hard-fails (registration §3) if any entry in `entries` (loaded from
-/// `corpus_path`) shares a feature-quotient structure with TRAIN — enforced
-/// regardless of which corpus was loaded (`corpus_dev.bin` or a
-/// `--corpus`-supplied OOD file), so a caller cannot silently skip the check
-/// by pointing `--corpus` at the default.
-fn enforce_train_fence(
-    corpus_path: &Path,
-    corpus_dir: &Path,
-    entries: &[(String, ExprArena, ExprId)],
-) {
-    let train_keys = train_fence_keys(corpus_dir);
-    let collisions: Vec<&str> = entries
-        .iter()
-        .filter(|(_, arena, root)| train_keys.contains(&FenceKey::of(arena, *root)))
-        .map(|(name, _, _)| name.as_str())
-        .collect();
-    assert!(
-        collisions.is_empty(),
-        "TRAIN-fence violation: {} of {} entries in {} share a feature-quotient structure with \
-         {}/corpus_train.bin (a leak, not a hygiene event — round-1b registration §3): {:?}{}",
-        collisions.len(),
-        entries.len(),
-        corpus_path.display(),
-        corpus_dir.display(),
-        &collisions[..collisions.len().min(10)],
-        if collisions.len() > 10 {
-            ", ... (truncated)"
-        } else {
-            ""
-        },
-    );
-    eprintln!(
-        "phase3_at_budget_eval: TRAIN fence check OK — {} entries in {} probed against {} TRAIN structures, 0 collisions",
-        entries.len(),
-        corpus_path.display(),
-        train_keys.len(),
-    );
 }
 
 fn main() {
@@ -2761,7 +2631,14 @@ fn main() {
     if args.aggregate_only && args.stratify_by_ops {
         let entries = read_corpus(&dev_path)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", dev_path.display()));
-        enforce_train_fence(&dev_path, &corpus_dir, &entries);
+        let train_keys = train_fence_keys(&corpus_dir);
+        assert_train_fence(&entries, &train_keys, &dev_path.display().to_string());
+        eprintln!(
+            "phase3_at_budget_eval: TRAIN fence check OK — {} entries in {} probed against {} TRAIN structures, 0 collisions",
+            entries.len(),
+            dev_path.display(),
+            train_keys.len(),
+        );
         let classical: Vec<(String, ExprArena, ExprId)> = entries
             .into_iter()
             .filter(|(name, arena, _)| {
@@ -2800,7 +2677,14 @@ fn main() {
         }
         let mut entries = read_corpus(&dev_path)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", dev_path.display()));
-        enforce_train_fence(&dev_path, &corpus_dir, &entries);
+        let train_keys = train_fence_keys(&corpus_dir);
+        assert_train_fence(&entries, &train_keys, &dev_path.display().to_string());
+        eprintln!(
+            "phase3_at_budget_eval: TRAIN fence check OK — {} entries in {} probed against {} TRAIN structures, 0 collisions",
+            entries.len(),
+            dev_path.display(),
+            train_keys.len(),
+        );
         if !args.name_prefix.is_empty() {
             let before = entries.len();
             entries.retain(|(name, _, _)| name.starts_with(&args.name_prefix));
@@ -2882,13 +2766,7 @@ fn main() {
             );
         }
 
-        let run_config = run_config_identity(
-            &args.checkpoint,
-            &args.train_guide_report,
-            &dev_path,
-            &guided_grid,
-            args.stratify_by_ops,
-        );
+        let run_config = run_config_identity(&args, &dev_path, &guided_grid);
         // Resumption reuses a row only if it was produced by THIS
         // configuration. A name is not proof of reusability: the same
         // expression evaluated against a different checkpoint, guided grid,
@@ -3003,7 +2881,8 @@ fn main() {
                 costs: &costs,
                 guided_grid: &guided_grid,
             };
-            let mut row = evaluate_expression(name, &input, &guides, &rules, args.stratify_by_ops);
+            let mut row = evaluate_expression(name, &input, &guides, &rules);
+            row.stratum = args.stratify_by_ops.then(|| ops_stratum(arena).to_string());
             row.run_config = Some(run_config.clone());
             let line = serde_json::to_string(&row).expect("serialize row");
             writeln!(out, "{line}")
@@ -3097,16 +2976,11 @@ fn main() {
             continue;
         }
         for (b, y, l) in REGISTERED_TIERS {
-            tiers.push(tier_result(
-                &sub,
-                band,
-                TierBudget {
-                    b,
-                    y,
-                    l,
-                    compute_round1b: band == "classical",
-                },
-            ));
+            let result = tier_result(&sub, band, TierBudget { b, y, l });
+            tiers.push(match band {
+                "classical" => result.with_round1b(),
+                _ => result,
+            });
         }
         production.push(production_summary(&sub, band));
         enabler.push(enabler_summary(&sub, band));
@@ -3125,16 +2999,7 @@ fn main() {
             .iter()
             .flat_map(|(stratum, sub)| {
                 REGISTERED_TIERS.iter().map(move |&(b, y, l)| {
-                    tier_result(
-                        sub,
-                        stratum,
-                        TierBudget {
-                            b,
-                            y,
-                            l,
-                            compute_round1b: true,
-                        },
-                    )
+                    tier_result(sub, stratum, TierBudget { b, y, l }).with_round1b()
                 })
             })
             .collect();

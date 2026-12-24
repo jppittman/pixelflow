@@ -279,3 +279,44 @@ fn an_optimizer_is_offered_only_entries_it_can_read() {
     .expect("expands");
     assert_eq!(offered.0, 2, "`plain` and `counted`");
 }
+
+#[test]
+fn contracted_entries_fail_closed() {
+    for (tokens, why) in [
+        (
+            quote!(pub fn bad(x:{v in Real | 2 <= v and v <= 1})->Real where abs_error <= 1 {x}),
+            "empty input",
+        ),
+        (
+            quote!(pub fn bad(x:{v in Real | 0 <= u and v <= 1})->Real where abs_error <= 1 {x}),
+            "local domain binder",
+        ),
+        (
+            quote!(pub fn bad(x:{v in Real | 0 <= v and v <= 1})->Real where abs_error <= 1/0 {x}),
+            "denominator",
+        ),
+        (
+            quote!(pub fn bad(x:{v in Real | 0 <= v and v <= 1})->Real where abs_error <= 0 {x*x}),
+            "cannot certify",
+        ),
+        (
+            quote!(pub fn bad(x:{v in Real | 0 <= v and v <= 1})->Real where abs_error <= 1 {x.sin()}),
+            "unsupported operation",
+        ),
+        (
+            quote!(pub fn bad(n:{v in Count | v <= 10})->Real where abs_error <= 0 {(0..n).map(|i| i as f32).sum()}),
+            "frame argument",
+        ),
+        (
+            quote!(pub fn bad(x:{v in Real | 0 <= v and v <= 1})->Real where abs_error <= 1 {X*x}),
+            "unbounded coordinate",
+        ),
+        (
+            quote!(pub fn bad(n:{v in Count | v <= 100000})->Real where abs_error <= 0 {(n as f32)*(n as f32)}),
+            "cannot certify",
+        ),
+    ] {
+        let message = front_end(tokens, &mut Identity).unwrap_err().to_string();
+        assert!(message.contains(why), "expected {why}, got {message}");
+    }
+}

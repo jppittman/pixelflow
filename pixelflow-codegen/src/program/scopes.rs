@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use pixelflow_ir::fold::{Binder, Bound};
 use pixelflow_ir::variance::Variance;
 
-use super::lattice::Traversal;
+use super::lattice::{SweepOrder, Traversal};
 use super::ownership::Positions;
 use super::{
     Def, Looping, Lowered, ScheduledOp, Scope, ScopeFold, ScopeRegion, ScopedSchedule, ValueId,
@@ -111,15 +111,10 @@ impl<A> ScopedSchedule<A> {
     }
 }
 
-/// The traversal's loops, after the kernel's defs: for each of the row's
-/// pieces ([`Traversal::pieces`]) a `Write` of `value` under its column loop,
-/// the pieces sequenced under the row loop. The lane fold is a store: it is
-/// executed by lanes and has no loop, so it is a `Write` of the kernel's value
-/// with the piece's trip count as the store width, and a row's main batches and
-/// remainder are two `Write`s of different widths reading one value. Each
-/// def's variance is the fold's rule (`transfer` in `pixelflow-ir`'s
-/// `variance.rs`): what its body reads, less the binder it closes; the kernel's
-/// own is the variance of `value`'s def.
+/// Place each pixel store under both sweeps. A mixed-width row needs a
+/// sequence of two pieces. For a uniform batch width either sweep can
+/// enclose the other. Changing that order leaves every reduction inside
+/// the expression intact, including its lane order and accumulations.
 fn write_traversal(schedule: &mut Vec<Def>, traversal: &Traversal, value: ValueId) {
     let kernel = schedule[value.0 as usize].variance;
     let bit = |binder: Binder| Variance::from_var(binder.var());
@@ -135,8 +130,29 @@ fn write_traversal(schedule: &mut Vec<Def>, traversal: &Traversal, value: ValueI
     // A store reads its three binders for the address, so it sits inside all
     // three loops; the lane fold it is closes the lane binder.
     let stored = kernel.union(traversal.variance());
+    let columns = traversal.pieces();
+    let row = (
+        Looping::Sweep {
+            binder: traversal.row,
+            stride: 1,
+        },
+        [0, u64::from(traversal.extent[1])],
+    );
+    let outer = match traversal.order {
+        SweepOrder::Rows => row,
+        SweepOrder::Columns => {
+            let [column] = columns.as_slice() else {
+                panic!("column sweep requires uniform batches")
+            };
+            (column.col, column.range)
+        }
+    };
     let mut pieces = Vec::new();
-    for piece in traversal.pieces() {
+    for piece in columns {
+        let inner = match traversal.order {
+            SweepOrder::Rows => (piece.col, piece.range),
+            SweepOrder::Columns => row,
+        };
         let (write, in_lane) = push(
             ScheduledOp::Write {
                 row: traversal.row,
@@ -147,15 +163,15 @@ fn write_traversal(schedule: &mut Vec<Def>, traversal: &Traversal, value: ValueI
             },
             stored.without(bit(traversal.lane)),
         );
-        let [lo, hi] = piece.range;
+        let (looping, [lo, hi]) = inner;
         pieces.push(push(
             ScheduledOp::Reduce {
-                looping: piece.col,
+                looping,
                 lo: Bound::Lit(lo),
                 hi: Bound::Lit(hi),
                 body: write,
             },
-            in_lane.without(bit(traversal.col)),
+            in_lane.without(bit(looping.binder())),
         ));
     }
     let (walk, variance) = pieces
@@ -167,17 +183,15 @@ fn write_traversal(schedule: &mut Vec<Def>, traversal: &Traversal, value: ValueI
             )
         })
         .expect("a traversal has a piece");
-    let _ = push(
+    let (looping, [lo, hi]) = outer;
+    push(
         ScheduledOp::Reduce {
-            looping: Looping::Sweep {
-                binder: traversal.row,
-                stride: 1,
-            },
-            lo: Bound::Lit(0),
-            hi: Bound::Lit(u64::from(traversal.extent[1])),
+            looping,
+            lo: Bound::Lit(lo),
+            hi: Bound::Lit(hi),
             body: walk,
         },
-        variance.without(bit(traversal.row)),
+        variance.without(bit(looping.binder())),
     );
 }
 

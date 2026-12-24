@@ -188,12 +188,12 @@ mod imp {
                 }
             });
 
-            let surface = Surface::new(
-                crate::api::private::WindowId::PRIMARY,
-                crate::geometry::LogicalSize::new(frames_per_buffer, ch),
-                crate::geometry::PhysicalSize::new(frames_per_buffer, ch),
-                f64::from(rate),
-            );
+            let surface = Surface {
+                id: crate::api::private::WindowId::PRIMARY,
+                logical: crate::geometry::LogicalSize::new(frames_per_buffer, ch),
+                physical: crate::geometry::PhysicalSize::new(frames_per_buffer, ch),
+                scale: f64::from(rate),
+            };
             Ok(Self {
                 stop,
                 blocks: None,

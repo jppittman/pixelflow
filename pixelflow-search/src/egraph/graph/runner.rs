@@ -21,7 +21,7 @@ use rustc_hash::FxHashMap as HashMap;
 use std::time::{Duration, Instant};
 
 use super::EGraph;
-use crate::egraph::decision::{Exploration, Trace, class, scan};
+use crate::egraph::decision::{MatchSite, Policy, class, scan};
 use crate::egraph::node::{EClassId, ENode};
 use crate::egraph::provenance::ENodeId;
 #[cfg(feature = "provenance-journal")]
@@ -37,7 +37,7 @@ trait ScanOrder<T> {
     fn ordered(
         &mut self,
         items: impl Iterator<Item = T>,
-        score: impl FnMut(&Exploration, &Trace, T) -> u128,
+        score: impl FnMut(Policy<'_>, T) -> u128,
     ) -> impl Iterator<Item = T>;
 }
 
@@ -49,23 +49,21 @@ impl<T> ScanOrder<T> for SourceOrder {
     fn ordered(
         &mut self,
         items: impl Iterator<Item = T>,
-        _score: impl FnMut(&Exploration, &Trace, T) -> u128,
+        _score: impl FnMut(Policy<'_>, T) -> u128,
     ) -> impl Iterator<Item = T> {
         items
     }
 }
 
 struct Ranked<'a, T> {
-    policy: &'a Exploration,
-    trace: &'a Trace,
+    policy: Policy<'a>,
     scores: Vec<(u128, T)>,
 }
 
 impl<'a, T> Ranked<'a, T> {
-    fn new(policy: &'a Exploration, trace: &'a Trace) -> Self {
+    fn new(policy: Policy<'a>) -> Self {
         Self {
             policy,
-            trace,
             scores: Vec::new(),
         }
     }
@@ -75,11 +73,11 @@ impl<T: Copy + Ord> Ranked<'_, T> {
     fn rank(
         &mut self,
         items: impl Iterator<Item = T>,
-        mut score: impl FnMut(&Exploration, &Trace, T) -> u128,
+        mut score: impl FnMut(Policy<'_>, T) -> u128,
     ) -> &[(u128, T)] {
         self.scores.clear();
         self.scores
-            .extend(items.map(|item| (score(self.policy, self.trace, item), item)));
+            .extend(items.map(|item| (score(self.policy, item), item)));
         // Rule indices, canonical ids and member positions preserve source order on ties.
         self.scores.sort_unstable();
         &self.scores
@@ -92,7 +90,7 @@ impl<T: Copy + Ord> ScanOrder<T> for Ranked<'_, T> {
     fn ordered(
         &mut self,
         items: impl Iterator<Item = T>,
-        score: impl FnMut(&Exploration, &Trace, T) -> u128,
+        score: impl FnMut(Policy<'_>, T) -> u128,
     ) -> impl Iterator<Item = T> {
         self.rank(items, score).iter().map(|&(_, item)| item)
     }
@@ -644,6 +642,29 @@ impl Saturation {
     /// is the silent failure this ceiling exists to prevent. No production
     /// path calls this, and the production caps stay below the limit (the
     /// classical ceiling is half of it).
+    /// Read-only view of the underlying [`EGraph`].
+    #[must_use]
+    pub fn graph(&self) -> &EGraph {
+        &self.graph
+    }
+
+    /// Preview the exact hash-consed [`PredictedRewrite`] that `target` would
+    /// produce against the current e-graph without mutating anything.
+    #[must_use]
+    pub fn preview_predicted_rewrite(
+        &self,
+        target: &RewriteTarget,
+    ) -> Option<super::PredictedRewrite> {
+        let class_id = self.graph.find(target.class_id);
+        let node = self.graph.node_for_tag(class_id, target.tag)?;
+        let action = self
+            .rules
+            .rule(target.rule_idx)
+            .apply(&self.graph, class_id, node)?;
+        let mut pending = HashMap::default();
+        Some(self.graph.predict_rewrite(&action, &mut pending))
+    }
+
     pub fn apply_single_rule(
         &mut self,
         rule_idx: RuleIdx,
@@ -735,7 +756,7 @@ impl Saturation {
             minted: max_minted,
             applications: None,
         };
-        self.saturate(limits, Some(timeout), &Exploration::DEFAULT, &Trace::OFF)
+        self.saturate(limits, Some(timeout), Policy::DEFAULT)
     }
 
     /// Saturate under deterministic limits only — rounds, minted ids, and
@@ -753,16 +774,15 @@ impl Saturation {
     ///
     /// `SaturationStop::Timeout` is unreachable from here.
     pub fn saturate_budgeted(&mut self, limits: Limits) -> SaturationStats {
-        self.saturate(limits, None, &Exploration::DEFAULT, &Trace::OFF)
+        self.saturate(limits, None, Policy::DEFAULT)
     }
 
     pub(crate) fn saturate_ordered(
         &mut self,
         limits: Limits,
-        policy: &Exploration,
-        trace: &Trace,
+        policy: Policy<'_>,
     ) -> SaturationStats {
-        self.saturate(limits, None, policy, trace)
+        self.saturate(limits, None, policy)
     }
 
     /// The one rewrite-until-budget-exhausted loop. Every saturation entry
@@ -772,8 +792,7 @@ impl Saturation {
         &mut self,
         limits: Limits,
         timeout: Option<Duration>,
-        policy: &Exploration,
-        trace: &Trace,
+        policy: Policy<'_>,
     ) -> SaturationStats {
         // Growth is decided here and in `sweep_rule`, so the ceiling is
         // applied here: a caller asking for `usize::MAX` ids gets
@@ -785,20 +804,22 @@ impl Saturation {
         let max_minted = limits.minted.min(HARD_MINTED_LIMIT);
         // Rules have a fixed score for the run. Class and member scores
         // depend on the live graph and reuse their buffers between scans.
-        let mut rule_order = Ranked::new(policy, trace);
-        let rules = if policy.ranks_rules() || trace.enabled() {
-            rule_order.rank(self.rules.indices(), |policy, trace, idx| {
-                policy.rule_rank(&self.rules, idx, trace)
+        let mut rule_order = Ranked::new(policy);
+        let rules = if policy.exploration.ranks_rules() || policy.trace.enabled() {
+            rule_order.rank(self.rules.indices(), |policy, idx| {
+                policy.rule_rank(&self.rules, idx)
             })
         } else {
             &[]
         };
         // An observer needs the full score, even if we already know every
         // candidate will tie. Rule priorities are independent of both rows.
-        let mut classes = (policy.class != class::Weights::ZERO || trace.enabled())
-            .then(|| Ranked::new(policy, trace));
-        let mut members = (policy.scan != scan::Weights::ZERO || trace.enabled())
-            .then(|| Ranked::new(policy, trace));
+        let mut classes = (policy.exploration.class != class::Weights::ZERO
+            || policy.trace.enabled())
+        .then(|| Ranked::new(policy));
+        let mut members = (policy.exploration.scan != scan::Weights::ZERO
+            || policy.trace.enabled())
+        .then(|| Ranked::new(policy));
         let start = Instant::now();
         // The cap is enforced deep inside the scan, where an application is
         // about to commit — the only place that can stop mid-round without
@@ -1055,8 +1076,11 @@ impl Saturation {
             .into_iter()
             .flatten()
             .filter(|&c| !C::RANKED || dirty(c));
-        let classes = class_order.ordered(classes, |policy, trace, c| {
-            policy.class_rank(id, c, self.graph.nodes_of_canonical(c), trace)
+        let classes = class_order.ordered(classes, |policy, c| {
+            policy.class_rank(
+                MatchSite { rule: id, class: c },
+                self.graph.nodes_of_canonical(c),
+            )
         });
         'scan: for canonical in classes {
             if ceilings.expired() {
@@ -1075,9 +1099,13 @@ impl Saturation {
                 .tags(canonical)
                 .enumerate()
                 .filter(|&(_, tag)| roots.admits(self.graph.as_frozen().node(tag)));
-            let members = member_order.ordered(members, |policy, trace, (position, tag)| {
+            let site = MatchSite {
+                rule: id,
+                class: canonical,
+            };
+            let members = member_order.ordered(members, |policy, (position, tag)| {
                 let node = self.graph.as_frozen().node(tag);
-                policy.scan_rank((id, canonical), position, node, trace)
+                policy.scan_rank(site, position, node)
             });
             for (_, tag) in members {
                 let node = self.graph.as_frozen().node(tag);
@@ -1325,7 +1353,10 @@ impl Saturation {
     /// case — with `saturation-telemetry` off this compiles to exactly that
     /// call, and with it on but unused the only added cost is one
     /// `Option::is_some()` check. See `crate::egraph::growth`'s module doc.
-    #[cfg_attr(not(feature = "saturation-telemetry"), allow(unused_variables))]
+    #[cfg_attr(
+        not(feature = "saturation-telemetry"),
+        expect(unused_variables, reason = "only telemetry reads the rule")
+    )]
     fn apply_measured(
         &mut self,
         rule_idx: RuleIdx,
@@ -1360,7 +1391,13 @@ impl Saturation {
                  the same shape apply_action does",
                 rule_idx.get(),
             );
-            growth.record(rule, nodes_added, unions > 0 || nodes_added > 0);
+            growth.record(
+                rule,
+                crate::egraph::growth::Growth {
+                    nodes_added,
+                    unions,
+                },
+            );
             return unions;
         }
         self.graph.apply_action(class_id, action)

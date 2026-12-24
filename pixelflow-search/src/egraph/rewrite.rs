@@ -334,19 +334,26 @@ pub trait Rewrite: Send + Sync {
     /// Human-readable name for debugging.
     ///
     /// This is the *family* name, and eleven families have more than one
-    /// instance in [`crate::egraph::all_rules`] — four `Commutative`s, four
-    /// `Associative`s, and so on. A name alone therefore does not identify a
-    /// rule; [`specialization`](Rewrite::specialization) is the other half.
+    /// instance in [`crate::egraph::all_rules`], including four
+    /// `Commutative`s and four `Associative`s. Use [`crate::egraph::rule_label`]
+    /// for a human-readable identity that includes the specializations.
     /// Reach for [`crate::egraph::RuleId`] whenever the answer has to survive
     /// a reordering or an insertion.
     fn name(&self) -> &str;
+
+    /// Name used by [`crate::egraph::rule_label`] before appending the
+    /// operator specialization. A composite preserves its operands' full
+    /// labels here while [`Self::name`] remains the registered family name.
+    fn instance_name(&self) -> &str {
+        self.name()
+    }
 
     /// The operator this instance of the family is specialised to, when the
     /// family has more than one instance.
     ///
     /// `Commutative` is instantiated four times — over `Add`, `Mul`, `Min`,
     /// `Max` — and all four answer `"commutative"` to
-    /// [`name`](Rewrite::name). The pair `(name, specialization)` is what
+    /// [`name`](Rewrite::name). The pair `(instance_name, specialization)` is what
     /// tells them apart, and is what [`crate::egraph::RuleId`] hashes.
     ///
     /// Answering with the *operator* rather than a decorated string is the
@@ -372,13 +379,10 @@ pub trait Rewrite: Send + Sync {
 
     /// LHS template expression (what this rule matches).
     ///
-    /// Uses metavariables: `Expr::Var(0)` = A, `Expr::Var(1)` = B, etc.
-    /// These describe the structural pattern that triggers the rule.
+    /// `Var(0)`, `Var(1)`, … in the template are metavariables, not coordinates.
     ///
-    /// Example: Distribute rule (`A * (B + C) → A*B + A*C`) would return:
-    /// ```ignore
-    /// Expr::Binary(Mul, Var(0), Expr::Binary(Add, Var(1), Var(2)))
-    /// ```
+    /// Example: Distribute (`A * (B + C) → A*B + A*C`) pushes
+    /// `Mul(Var(0), Add(Var(1), Var(2)))` onto the arena and returns its root.
     ///
     /// Returns `None` if the rule doesn't have a defined template.
     /// Rules can opt-in by overriding this method.
@@ -390,12 +394,8 @@ pub trait Rewrite: Send + Sync {
     ///
     /// Uses the same metavariables as `lhs_template()`.
     ///
-    /// Example: Distribute rule would return:
-    /// ```ignore
-    /// Expr::Binary(Add,
-    ///     Expr::Binary(Mul, Var(0), Var(1)),
-    ///     Expr::Binary(Mul, Var(0), Var(2)))
-    /// ```
+    /// Example: Distribute pushes
+    /// `Add(Mul(Var(0), Var(1)), Mul(Var(0), Var(2)))` and returns its root.
     ///
     /// Returns `None` if the rule doesn't have a defined template.
     fn rhs_template(&self, _arena: &mut ExprArena) -> Option<ExprId> {

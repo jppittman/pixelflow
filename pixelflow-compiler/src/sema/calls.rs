@@ -72,7 +72,7 @@ impl CallGraphWalk<'_> {
 /// Every call in `expr` to one of the block's `fn`s, with its span.
 fn collect_calls(expr: &Expr, fns: &[Name], out: &mut Vec<(Name, Span)>) {
     match expr {
-        Expr::Ident(_) | Expr::Literal(_) => {}
+        Expr::Ident(_) | Expr::Literal(_) | Expr::Variant(_) => {}
         Expr::Binary(binary) => {
             collect_calls(&binary.lhs, fns, out);
             collect_calls(&binary.rhs, fns, out);
@@ -98,6 +98,12 @@ fn collect_calls(expr: &Expr, fns: &[Name], out: &mut Vec<(Name, Span)>) {
             collect_calls(&choice.cond, fns, out);
             collect_block_calls(&choice.then_branch, fns, out);
             collect_calls(&choice.else_branch, fns, out);
+        }
+        Expr::Match(choice) => {
+            collect_calls(&choice.scrutinee, fns, out);
+            for arm in &choice.arms {
+                collect_calls(&arm.body, fns, out);
+            }
         }
         // A bound is constant, so it calls nothing; a body may.
         Expr::Fold(fold) => collect_calls(&fold.body, fns, out),

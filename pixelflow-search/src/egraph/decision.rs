@@ -7,6 +7,7 @@
 //! Types, proven equality, dirty tracking, demand, acyclicity and hard
 //! limits constrain the alternatives a model can compare.
 
+pub mod allocation;
 mod coefficients;
 pub use coefficients::{CoefficientError, Coefficients};
 
@@ -26,10 +27,36 @@ pub struct SearchModel {
     pub calls: DecisionMatrix,
     /// Whether to search column products or reuse an ordinary row program.
     pub columns: columns::Matrix,
+    /// Which spatial sweep should issue the inner stores.
+    pub sweep: crate::runtime::tiles::sweep::Matrix,
     /// Full frame versus proven traversal alternatives.
     pub traversal: crate::runtime::tiles::traversal::Matrix,
     /// Repricing of work across a sequence of frames.
     pub temporal: crate::runtime::temporal::Matrix,
+    /// The target's register allocator: loop carries and evictions.
+    pub allocation: allocation::Matrix,
+}
+
+/// The exploration a run follows and the observer its prices are shown to.
+#[derive(Clone, Copy)]
+pub(crate) struct Policy<'a> {
+    pub(crate) exploration: &'a Exploration,
+    pub(crate) trace: &'a Trace,
+}
+
+impl Policy<'static> {
+    /// Production exploration, observed by nobody.
+    pub(crate) const DEFAULT: Self = Self {
+        exploration: &Exploration::DEFAULT,
+        trace: &Trace::OFF,
+    };
+}
+
+/// A rule at the class it would match in: what a member scan ranks within.
+#[derive(Clone, Copy)]
+pub(crate) struct MatchSite {
+    pub(crate) rule: RuleId,
+    pub(crate) class: EClassId,
 }
 
 impl SearchModel {
@@ -39,6 +66,26 @@ impl SearchModel {
         static MODEL: std::sync::LazyLock<SearchModel> =
             std::sync::LazyLock::new(SearchModel::default);
         &MODEL
+    }
+
+    /// Build a search model whose expression costs and cache/call matrix both
+    /// derive from the same platform [`CostModel`].
+    #[must_use]
+    pub fn from_cost_model(costs: CostModel) -> Self {
+        let calls = DecisionMatrix::from_cost_model(&costs);
+        Self {
+            costs,
+            calls,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn policy(&self) -> Policy<'_> {
+        Policy {
+            exploration: &self.exploration,
+            trace: self.trace(),
+        }
     }
 
     pub(crate) fn trace(&self) -> &Trace {
@@ -129,6 +176,10 @@ pub enum Site {
     Cut(OpKind, Variance),
     /// Ordinary traversal over the full frame.
     Frame([u32; 2]),
+    /// Row-major schedule for this rectangle and SIMD width.
+    SweepRows([u32; 2], u32),
+    /// Batch-major schedule for this rectangle and SIMD width.
+    SweepColumns([u32; 2], u32),
     /// A legal tiling.
     Tile([u32; 2]),
     /// One optional expression expansion, by its source position.
@@ -139,6 +190,16 @@ pub enum Site {
     OrdinaryRows,
     /// A legal product width in vectors.
     Product(u32),
+    /// Holding a value in a register across a loop: the value, then the loop.
+    Carry(u64, usize),
+    /// Vector registers a loop's body keeps.
+    VectorReserve,
+    /// General registers a loop's body keeps.
+    GeneralReserve,
+    /// Giving up the register of one value.
+    Evict(u64),
+    /// Secondary score for an eviction at equal primary cost.
+    EvictTie(u64),
 }
 
 /// A borrowed row and the exact integer score before consumer bounds.
@@ -898,20 +959,17 @@ impl Extraction {
     }
 }
 
-impl Exploration {
-    pub(crate) fn offer_guard(&self, root: EClassId, inputs: chain::Inputs, trace: &Trace) -> bool {
-        let price =
-            |site, row: chain::Weights| trace.price(site, chain::COLUMNS, inputs.row(), row.row());
-        price(Site::FactorGuard(root), self.factor_guard)
-            < price(Site::KeepChain(root), self.keep_chain)
+impl Policy<'_> {
+    pub(crate) fn offer_guard(self, root: EClassId, inputs: chain::Inputs) -> bool {
+        let price = |site, row: chain::Weights| {
+            self.trace
+                .price(site, chain::COLUMNS, inputs.row(), row.row())
+        };
+        price(Site::FactorGuard(root), self.exploration.factor_guard)
+            < price(Site::KeepChain(root), self.exploration.keep_chain)
     }
 
-    pub(crate) fn rule_rank(
-        &self,
-        rules: &super::RuleSet,
-        idx: super::RuleIdx,
-        trace: &Trace,
-    ) -> u128 {
+    pub(crate) fn rule_rank(self, rules: &super::RuleSet, idx: super::RuleIdx) -> u128 {
         use super::RootShapes;
         let id = rules.id(idx);
         let (unrestricted, kinds) = match rules.rule(idx).root_shapes() {
@@ -919,23 +977,32 @@ impl Exploration {
             RootShapes::Kinds(kinds) => (0, kinds.iter().count() as u128),
         };
         let input = rule::Inputs {
-            prior: u128::from(self.priorities.get(&id).copied().unwrap_or_default()),
+            prior: u128::from(
+                self.exploration
+                    .priorities
+                    .get(&id)
+                    .copied()
+                    .unwrap_or_default(),
+            ),
             position: idx.get() as u128,
             unrestricted,
             kinds,
         };
-        trace.price(Site::Rule(id), rule::COLUMNS, input.row(), self.rule.row())
+        self.trace.price(
+            Site::Rule(id),
+            rule::COLUMNS,
+            input.row(),
+            self.exploration.rule.row(),
+        )
     }
 
     pub(crate) fn class_rank<'a>(
-        &self,
-        rule: RuleId,
-        id: EClassId,
+        self,
+        site: MatchSite,
         nodes: impl Iterator<Item = &'a ENode>,
-        trace: &Trace,
     ) -> u128 {
         let mut input = class::Inputs {
-            index: id.index() as u128,
+            index: site.class.index() as u128,
             without_literal: 1,
             ..class::Inputs::default()
         };
@@ -946,27 +1013,21 @@ impl Exploration {
                 input.without_literal = 0;
             }
         }
-        trace.price(
-            Site::Class(rule, id),
+        self.trace.price(
+            Site::Class(site.rule, site.class),
             class::COLUMNS,
             input.row(),
-            self.class.row(),
+            self.exploration.class.row(),
         )
     }
 
-    pub(crate) fn scan_rank(
-        &self,
-        (rule, id): (RuleId, EClassId),
-        index: usize,
-        node: &ENode,
-        trace: &Trace,
-    ) -> u128 {
+    pub(crate) fn scan_rank(self, site: MatchSite, index: usize, node: &ENode) -> u128 {
         let input = scan::Inputs::observe(index, node);
-        trace.price(
-            Site::Match(rule, id, index),
+        self.trace.price(
+            Site::Match(site.rule, site.class, index),
             scan::COLUMNS,
             input.row(),
-            self.scan.row(),
+            self.exploration.scan.row(),
         )
     }
 }

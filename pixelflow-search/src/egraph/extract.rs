@@ -72,6 +72,53 @@ impl<'g> Extraction<'g> {
         }
     }
 
+    /// Bootstrap a well-founded starting extraction for `root` with no prior
+    /// cost-model bias.
+    #[must_use]
+    pub fn bootstrap(egraph: &'g EGraph, root: EClassId) -> Self {
+        let choices = alloc::vec![None; egraph.num_classes()];
+        Self::from_backfill(egraph, root, choices)
+    }
+
+    /// Initialize an [`Extraction`] directly from the Production DP solution
+    /// (`extract_dag(egraph, root, costs)`), backfilling any unreachable classes.
+    #[must_use]
+    pub fn from_dp<C: CostFunction>(egraph: &'g EGraph, root: EClassId, costs: &C) -> Self {
+        let dag = extract_dag(egraph, root, costs);
+        Self::from_backfill(egraph, root, dag.choices)
+    }
+
+    /// Return all canonical e-classes currently reachable from `self.root`
+    /// through `self.choices` (in post-order: children before parents).
+    #[must_use]
+    pub fn active_classes(&self) -> Vec<EClassId> {
+        let mut visited = alloc::vec![false; self.egraph.num_classes()];
+        let mut out = Vec::new();
+        fn dfs(
+            ext: &Extraction<'_>,
+            class: EClassId,
+            visited: &mut [bool],
+            out: &mut Vec<EClassId>,
+        ) {
+            let canonical = ext.egraph.find(class);
+            let idx = canonical.index();
+            if visited[idx] {
+                return;
+            }
+            visited[idx] = true;
+            if let Some(node_idx) = ext.choice(canonical)
+                && let Some(node) = ext.egraph.nodes(canonical).nth(node_idx)
+            {
+                for child in node.children() {
+                    dfs(ext, child, visited, out);
+                }
+            }
+            out.push(canonical);
+        }
+        dfs(self, self.root, &mut visited, &mut out);
+        out
+    }
+
     /// The e-graph this extraction selects nodes from.
     #[must_use]
     pub fn egraph(&self) -> &'g EGraph {
@@ -106,6 +153,12 @@ impl<'g> Extraction<'g> {
     pub fn chosen_variance(&self) -> [f32; crate::nnue::factored::SCALAR_FEATURE_COUNT] {
         let (arena, _root) = self.to_selection().to_arena(self.egraph.as_frozen());
         crate::nnue::factored::variance_histogram(&arena)
+    }
+
+    /// Materialize this extraction's chosen DAG into a fresh [`ExprArena`].
+    #[must_use]
+    pub fn to_arena(&self) -> (pixelflow_ir::ExprArena, pixelflow_ir::ExprId) {
+        self.to_selection().to_arena(self.egraph.as_frozen())
     }
 
     /// The term this extraction names.
@@ -171,7 +224,8 @@ impl<'g> Extraction<'g> {
     /// to it regardless of what this function decides; accept or reject,
     /// the candidate's score is bit-identical to `current_cost` and it
     /// never wins the refinement loop's strict `<` comparison.
-    pub(crate) fn try_swap(&self, class: EClassId, node_idx: usize) -> Option<Self> {
+    #[must_use]
+    pub fn try_swap(&self, class: EClassId, node_idx: usize) -> Option<Self> {
         let canonical = self.egraph.find(class);
         let mut choices = self.choices.clone();
         choices[canonical.index()] = Some(node_idx);
@@ -195,6 +249,48 @@ impl<'g> Extraction<'g> {
             }
         }
 
+        Some(Self {
+            egraph: self.egraph,
+            root: self.root,
+            choices,
+        })
+    }
+
+    /// Simultaneously replace multiple distinct e-classes' chosen nodes in one
+    /// atomic compound move, avoiding order-dependent intermediate cycles.
+    ///
+    /// Returns `None` if the combined selection introduces a cycle reachable
+    /// through any swapped class.
+    #[must_use]
+    pub fn try_swap_many(&self, swaps: &[(EClassId, usize)]) -> Option<Self> {
+        if swaps.is_empty() {
+            return Some(Self {
+                egraph: self.egraph,
+                root: self.root,
+                choices: self.choices.clone(),
+            });
+        }
+        let mut choices = self.choices.clone();
+        for &(class, node_idx) in swaps {
+            let canonical = self.egraph.find(class);
+            choices[canonical.index()] = Some(node_idx);
+        }
+        for &(class, node_idx) in swaps {
+            let canonical = self.egraph.find(class);
+            let new_children = operation_operands(self.egraph.nodes(canonical).nth(node_idx));
+            for &child in new_children {
+                backfill_well_founded(self.egraph, child, &mut choices);
+            }
+        }
+        for &(class, node_idx) in swaps {
+            let canonical = self.egraph.find(class);
+            let new_children = operation_operands(self.egraph.nodes(canonical).nth(node_idx));
+            if !new_children.is_empty()
+                && choices_have_cycle_through(self.egraph, canonical, new_children, &choices)
+            {
+                return None;
+            }
+        }
         Some(Self {
             egraph: self.egraph,
             root: self.root,
@@ -297,6 +393,7 @@ impl<'a, R: Reranker + ?Sized> IncrementalExtractor<'a, R> {
     /// Run the extraction refinement loop and return `(score, extraction)`.
     ///
     /// [`Extraction::to_selection`] on the result is the extracted DAG.
+    #[must_use]
     pub fn extract_choices_only<'g>(
         &self,
         egraph: &'g EGraph,
@@ -1196,7 +1293,7 @@ impl Selection {
     /// - an **`If`** hands up `R(m) ∪ (R(a) ∩ R(b))` and pays half the
     ///   effective cost of what is exclusive to one arm, `R(a) ∖ (R(m) ∪ R(b))`
     ///   and its mirror, rounded half up. A guard skips an arm's own block, and
-    ///   an arm owns what no other operand reads (CLAUDE.md, "`If` guards its
+    ///   an arm owns what no other operand reads (AGENTS.md, "`If` guards its
     ///   arms"). What an arm shares with its mask or the other arm runs
     ///   unguarded and is paid in full, once.
     ///
@@ -1209,75 +1306,69 @@ impl Selection {
     /// the `If`. That overcharges (it never undercharges) and is recorded as
     /// the approximation limit. No node gets hoisting credit.
     fn dag_price(&self, owns: &[usize], shapes: &[Scoped], prices: &decision::Extraction) -> usize {
-        let words = self.len().div_ceil(REACH_WORD_BITS);
-        let mut reach: Vec<Vec<u64>> = Vec::with_capacity(self.len());
-        let mut effective: Vec<usize> = Vec::with_capacity(self.len());
-        let price_of = |set: &[u64], effective: &[usize]| {
-            let mut total = 0usize;
-            for (w, &word) in set.iter().enumerate() {
-                let mut bits = word;
-                while bits != 0 {
-                    let bit = bits.trailing_zeros() as usize;
-                    bits &= bits - 1;
-                    total = total.saturating_add(effective[w * REACH_WORD_BITS + bit]);
-                }
-            }
-            total
-        };
+        // The selected program is topological. Give its classes dense
+        // indices in that order, then use the same reach sets as settlement.
+        // Every edge is known, so a last read retires the whole row.
+        self.price_selection(owns, shapes, prices, ReachSets::new(self.len(), usize::MAX))
+    }
+
+    fn price_selection(
+        &self,
+        owns: &[usize],
+        shapes: &[Scoped],
+        prices: &decision::Extraction,
+        mut sets: ReachSets,
+    ) -> usize {
+        let mut readers = alloc::vec![0usize; self.len()];
+        for &i in &self.operands {
+            readers[i] += 1;
+        }
         for position in 0..self.len() {
+            let me = Live::from_index(position);
             let operands = self.operands_of(position);
-            let mut set = alloc::vec![0u64; words];
-            let (word, bit) = (
-                position / REACH_WORD_BITS,
-                1u64 << (position % REACH_WORD_BITS),
-            );
-            set[word] |= bit;
-            let own = owns[position];
-            let eff = match shapes[position] {
+            let (largest, extra, below) = match shapes[position] {
                 Scoped::Plain => {
-                    for &operand in operands {
-                        set.iter_mut()
-                            .zip(&reach[operand])
-                            .for_each(|(s, r)| *s |= r);
-                    }
-                    own
+                    let (largest, below) =
+                        sets.union(operands.iter().copied().map(Live::from_index));
+                    (largest, 0, below)
                 }
                 Scoped::Fold { trips } => {
                     let (&body, bounds) = operands.split_first().expect("a fold has a body");
-                    for &bound in bounds {
-                        set.iter_mut().zip(&reach[bound]).for_each(|(s, r)| *s |= r);
-                    }
-                    let work = usize::try_from(
-                        (price_of(&reach[body], &effective) as u64).saturating_mul(trips),
-                    )
-                    .unwrap_or(usize::MAX);
-                    own.saturating_add(work)
+                    let body = sets.total[Live::from_index(body)];
+                    let (largest, below) = sets.union(bounds.iter().copied().map(Live::from_index));
+                    (largest, fold_work(body, trips), below)
                 }
                 Scoped::If(demand) => {
-                    let [mask, if_true, if_false] = operands else {
-                        unreachable!("an If has a mask and two arms")
+                    let &[mask, yes, no] = operands else {
+                        unreachable!("an If has three operands")
                     };
-                    let (yes, no) = demand.arms(*if_true, *if_false);
-                    let (m, a, b) = (&reach[*mask], &reach[yes], &reach[no]);
-                    let mut only_a = alloc::vec![0u64; words];
-                    let mut only_b = alloc::vec![0u64; words];
-                    for w in 0..words {
-                        set[w] |= m[w] | (a[w] & b[w]);
-                        only_a[w] = a[w] & !(m[w] | b[w]);
-                        only_b[w] = b[w] & !(m[w] | a[w]);
-                    }
-                    own.saturating_add(
-                        prices.arms(price_of(&only_a, &effective), price_of(&only_b, &effective)),
-                    )
+                    let (yes, no) = demand.arms(yes, no);
+                    let (half, kept) = sets.if_scope(
+                        Live::from_index(mask),
+                        Live::from_index(yes),
+                        Live::from_index(no),
+                        prices,
+                    );
+                    (None, half, kept)
                 }
             };
-            effective.push(eff);
-            reach.push(set);
+            let own = owns[position].saturating_add(extra);
+            let total = own.saturating_add(below);
+            if position + 1 == self.len() {
+                return total;
+            }
+            assert!(
+                sets.commit(me, largest, own, total),
+                "insufficient reach storage for selected expression"
+            );
+            for &i in operands {
+                readers[i] = readers[i].checked_sub(1).expect("unexpected operand");
+                if readers[i] == 0 {
+                    sets.retire(Live::from_index(i));
+                }
+            }
         }
-        price_of(
-            reach.last().expect("a selection holds its root"),
-            &effective,
-        )
+        unreachable!("a selection has a root")
     }
 }
 
@@ -2606,19 +2697,7 @@ pub(crate) fn shared_dag_dp_pass<C: CostFunction, T: TieBreak, R: StageRecorder>
         critical_path: graph.table(None),
         var: alloc::vec![Variance::CONST; problem.egraph().num_classes()],
         chosen: alloc::vec![None; problem.egraph().num_classes()],
-        sets: ReachSets {
-            reach: graph.table_from_fn(|_| None),
-            own: graph.table(0),
-            total: graph.table(0),
-            stamp: graph.table(0),
-            epoch: 0,
-            scratch: Vec::new(),
-            marks: alloc::vec![0; live],
-            walked: [Vec::new(), Vec::new(), Vec::new()],
-            words: live.div_ceil(REACH_WORD_BITS),
-            bytes: 0,
-            budget,
-        },
+        sets: ReachSets::new(live, budget),
     };
     let outcome = fold_components(problem, &mut pricer);
     SharedPassOutcome {
@@ -2667,7 +2746,56 @@ struct ReachSets {
     budget: usize,
 }
 
+fn fold_work(price: usize, trips: u64) -> usize {
+    usize::try_from((price as u64).saturating_mul(trips)).unwrap_or(usize::MAX)
+}
+
 impl ReachSets {
+    fn new(live: usize, budget: usize) -> Self {
+        Self {
+            reach: LiveTable::from_fn(live, |_| None),
+            own: LiveTable::from_fn(live, |_| 0),
+            total: LiveTable::from_fn(live, |_| 0),
+            stamp: LiveTable::from_fn(live, |_| 0),
+            epoch: 0,
+            scratch: Vec::new(),
+            marks: alloc::vec![0;live],
+            walked: [Vec::new(), Vec::new(), Vec::new()],
+            words: live.div_ceil(REACH_WORD_BITS),
+            bytes: 0,
+            budget,
+        }
+    }
+
+    fn retire(&mut self, me: Live) {
+        let old = self.reach[me].take().expect("retiring a missing reach row");
+        self.bytes = self
+            .bytes
+            .checked_sub(old.bytes())
+            .expect("retired reach was counted");
+    }
+
+    /// Install the union of the base, the residue and this class.
+    /// Replacements and first-time settlements use identical accounting.
+    fn commit(&mut self, me: Live, largest: Option<Live>, own: usize, total: usize) -> bool {
+        self.scratch
+            .push(u32::try_from(me.index()).expect("reach index exceeds class id space"));
+        let set = largest
+            .map_or(&Reach::EMPTY, |child| settled(&self.reach, child))
+            .grown(&self.scratch, self.words);
+        if self.reach[me].is_some() {
+            self.retire(me);
+        }
+        self.bytes = self.bytes.saturating_add(set.bytes());
+        if self.bytes > self.budget {
+            return false;
+        }
+        self.reach[me] = Some(set);
+        self.own[me] = own;
+        self.total[me] = total;
+        true
+    }
+
     /// What the children's reach sets cost together, with each member paid
     /// once: the union `SharedPricer::price` takes, of which nothing is kept.
     ///
@@ -2682,10 +2810,19 @@ impl ReachSets {
     /// is `min(sum, usize::MAX)` however the terms are grouped, so the two
     /// agree even where a sentinel cost saturates.
     fn cost_below(&mut self, children: &[Child]) -> usize {
-        let base = self.residue(children).map_or(0, |child| self.total[child]);
-        self.scratch.iter().fold(base, |below, &member| {
+        self.union(children.iter().map(|c| c.live)).1
+    }
+
+    fn union(
+        &mut self,
+        children: impl ExactSizeIterator<Item = Live> + Clone,
+    ) -> (Option<Live>, usize) {
+        let largest = self.residue(children);
+        let base = largest.map_or(0, |child| self.total[child]);
+        let total = self.scratch.iter().fold(base, |below, &member| {
             below.saturating_add(self.own[Live::from_index(member as usize)])
-        })
+        });
+        (largest, total)
     }
 
     /// An `If`'s scope: what its operands' sets hand up and what its arms'
@@ -2762,14 +2899,13 @@ impl ReachSets {
     /// and the residue, disjoint.
     ///
     /// `children` is as for [`cost_below`](Self::cost_below).
-    fn residue(&mut self, children: &[Child]) -> Option<Live> {
+    fn residue(&mut self, children: impl ExactSizeIterator<Item = Live> + Clone) -> Option<Live> {
         self.scratch.clear();
         // `min_by_key` keeps the first of equal keys, so the first of the
         // largest sets in row order wins a tie.
         let largest = children
-            .iter()
-            .min_by_key(|child| Reverse(settled(&self.reach, child.live).len()))?
-            .live;
+            .clone()
+            .min_by_key(|&child| Reverse(settled(&self.reach, child).len()))?;
         // A row of one class (`Mul(a, a)` is one, used twice) has nothing
         // beyond its largest set, and stamping that set would be all it did.
         if children.len() == 1 {
@@ -2796,8 +2932,8 @@ impl ReachSets {
                 &[]
             }
         };
-        for child in children.iter().filter(|child| child.live != largest) {
-            settled(reach, child.live).for_each(|member| {
+        for child in children.filter(|&child| child != largest) {
+            settled(reach, child).for_each(|member| {
                 let m = Live::from_index(member as usize);
                 if holds(bits, member) || stamp[m] == epoch {
                     return;
@@ -2850,13 +2986,10 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder> SharedPricer<'_, '_, C, T, 
         form: &ENode,
     ) -> Option<(usize, Vec<Child>)> {
         let entry = |class| self.problem.child(candidate, class);
-        let scope_total = |class: EClassId| self.sets.total[entry(class).live] as u64;
+        let scope_total = |class: EClassId| self.sets.total[entry(class).live];
         match (form, node.children_slice()) {
             (ENode::Reduce { header, .. }, [body, bounds @ ..]) => {
-                let work = usize::try_from(
-                    scope_total(*body).saturating_mul(self.dp.costs.trips(*header)),
-                )
-                .unwrap_or(usize::MAX);
+                let work = fold_work(scope_total(*body), self.dp.costs.trips(*header));
                 Some((work, self.open_children(bounds, &entry)))
             }
             _ => None,
@@ -2964,44 +3097,26 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder> Settling for SharedPricer<'
         // before any of them settles, so a stored winner set would be a
         // second copy of the frontier's reach.
         let me = candidate.live();
-        let set = match self.if_operands(candidate, picked) {
-            Some([mask, if_true, if_false]) => {
+        let largest = match self.if_operands(candidate, picked) {
+            Some([mask, yes, no]) => {
                 self.sets
-                    .if_scope(mask, if_true, if_false, self.dp.costs.extraction());
-                self.sets.scratch.push(
-                    u32::try_from(me.index())
-                        .expect("a live index is below the e-graph's u32 class count"),
-                );
-                Reach::EMPTY.grown(&self.sets.scratch, self.sets.words)
+                    .if_scope(mask, yes, no, self.dp.costs.extraction());
+                None
             }
-            None => {
-                let largest = match self.fold_scope(candidate, picked, picked) {
-                    None => self.sets.residue(self.problem.graph().children(candidate)),
-                    Some((_, open)) => self.sets.residue(&open),
-                };
-                self.sets.scratch.push(
-                    u32::try_from(me.index())
-                        .expect("a live index is below the e-graph's u32 class count"),
-                );
-                largest
-                    .map_or(&Reach::EMPTY, |child| settled(&self.sets.reach, child))
-                    .grown(&self.sets.scratch, self.sets.words)
-            }
+            None => match self.fold_scope(candidate, picked, picked) {
+                None => self.sets.residue(
+                    self.problem
+                        .graph()
+                        .children(candidate)
+                        .iter()
+                        .map(|c| c.live),
+                ),
+                Some((_, open)) => self.sets.residue(open.iter().map(|c| c.live)),
+            },
         };
-        if let Some(old) = self.sets.reach[me].take() {
-            self.sets.bytes = self
-                .sets
-                .bytes
-                .checked_sub(old.bytes())
-                .expect("replaced reach was counted");
-        }
-        self.sets.bytes = self.sets.bytes.saturating_add(set.bytes());
-        if self.sets.bytes > self.sets.budget {
+        if !self.sets.commit(me, largest, priced.own, priced.cost) {
             return false;
         }
-        self.sets.reach[me] = Some(set);
-        self.sets.own[me] = priced.own;
-        self.sets.total[me] = priced.cost;
         self.critical_path[me] = Some(priced.critical_path);
         self.var[candidate.class().index()] = priced.var;
         self.dp.rec.settled(candidate.class(), candidate.idx());
@@ -5677,10 +5792,10 @@ mod tests {
         }
     }
 
-    /// The fold fixture the scope tests share: `Σ_{j<40} |sin(X) − j|`, beside
-    /// `sin(X)` read outside the fold when `outside` says so. Returns the graph,
+    /// The fold fixture the scope tests share: `Σ_{j<40} |sin(X) − j|`, and
+    /// `sin(X)` read outside the fold as well for [`Reader::Beside`]. Returns the graph,
     /// the root, and the prices of the pieces.
-    fn fold_beside_its_subterm(outside: bool) -> (EGraph, EClassId, FoldPieces) {
+    fn fold_beside_its_subterm(sin_reader: Reader) -> (EGraph, EClassId, FoldPieces) {
         use pixelflow_ir::fold::{Binder, Bound, Fold, Monoid};
         let binder = Binder::from_slot(0).expect("a live binder");
         let fold = Fold::new(Monoid::SUM, binder);
@@ -5692,9 +5807,9 @@ mod tests {
         let diff = egraph.add(ENode::apply(OpKind::Sub, &[sin, j]));
         let body = egraph.add(ENode::apply(OpKind::Abs, &[diff]));
         let sum = egraph.add(ENode::reduce(fold, Bound::Lit(0), Bound::Lit(40), body));
-        let root = match outside {
-            true => egraph.add(ENode::apply(OpKind::Add, &[sum, sin])),
-            false => sum,
+        let root = match sin_reader {
+            Reader::Beside => egraph.add(ENode::apply(OpKind::Add, &[sum, sin])),
+            Reader::FoldOnly => sum,
         };
         egraph.rebuild();
         let header = costs.node_op_cost(&ENode::reduce(
@@ -5712,6 +5827,12 @@ mod tests {
         (egraph, root, pieces)
     }
 
+    /// Who reads `sin(X)`.
+    enum Reader {
+        FoldOnly,
+        Beside,
+    }
+
     struct FoldPieces {
         header: usize,
         body: usize,
@@ -5727,7 +5848,7 @@ mod tests {
     #[test]
     fn a_fold_body_is_paid_per_trip_in_the_dag_price() {
         let costs = CostModel::latency_prior();
-        let (egraph, root, p) = fold_beside_its_subterm(false);
+        let (egraph, root, p) = fold_beside_its_subterm(Reader::FoldOnly);
         let dag = extract_dag(&egraph, root, &costs);
         assert_eq!(dag.dag_cost, p.header + 40 * (p.sin + p.body));
         assert_eq!(dag.total_cost, dag.dag_cost, "no sharing: tree equals dag");
@@ -5741,7 +5862,7 @@ mod tests {
     #[test]
     fn a_subterm_read_inside_and_outside_a_fold_body_is_paid_in_each_scope() {
         let costs = CostModel::latency_prior();
-        let (egraph, root, p) = fold_beside_its_subterm(true);
+        let (egraph, root, p) = fold_beside_its_subterm(Reader::Beside);
         let expected = p.add + p.header + 40 * (p.sin + p.body) + p.sin;
         for shape in [LatticeShape::POINT] {
             let (tree, shared) = extract_dag_objectives(&egraph, root, &costs, shape);
@@ -5815,3 +5936,6 @@ mod tests {
 
 #[cfg(test)]
 mod demand_tests;
+
+#[cfg(test)]
+mod reach_tests;

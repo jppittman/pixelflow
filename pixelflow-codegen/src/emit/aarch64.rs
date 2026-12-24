@@ -12,9 +12,9 @@ use super::build::{Builder, Def, Spiller};
 use super::regalloc::resource::{FrameSlot, Reg};
 use super::register_file::{EntryRegisters, Members, RegisterFile};
 use super::{
-    Bound, Class, ClassId, Edges, File, FrameSize, GeneralFile, IfArm, Integer, IsaBackend, Label,
-    LaneOp, Patch, Pointer, Rebind, STACK_PAGE, Selected, Stage, Target, Test, Value, ValueName,
-    Vector, frame_bytes, slot_disp,
+    Bound, Cell, Class, ClassId, Edges, Entry, File, FrameSize, GeneralFile, IfArm, Integer,
+    IsaBackend, Label, LaneOp, Operand, Patch, Pointer, Rebind, Reread, STACK_PAGE, Selected,
+    Stage, Target, Test, Value, ValueName, Vector, frame_bytes, slot_disp,
 };
 use crate::error::CompileError;
 use crate::program::{BinaryOp, CompareOp, ShiftOp, UnaryOp};
@@ -22,6 +22,7 @@ use alloc::vec::Vec;
 use pixelflow_ir::kind::{OpKind, OpSet};
 
 mod table;
+pub(super) use table::SelectForm;
 use table::*;
 
 // =============================================================================
@@ -121,12 +122,14 @@ pub(super) enum Inst<S: Stage> {
         dst: S::Write<Vector>,
         src: S::Read<Vector>,
     },
-    /// `bsl mask.16b, if_true.16b, if_false.16b`: the mask register becomes
-    /// `(mask & if_true) | (!mask & if_false)`.
-    Bsl {
-        mask: S::Tie<Vector>,
-        if_true: S::Read<Vector>,
-        if_false: S::Read<Vector>,
+    /// `bsl`/`bit`/`bif dst.16b, src1.16b, src2.16b`: bitwise select
+    /// `(mask & if_true) | (!mask & if_false)`. `dst` is tied; which operand
+    /// it holds is [`SelectForm`]'s.
+    Select {
+        form: SelectForm,
+        dst: S::Tie<Vector>,
+        src1: S::Read<Vector>,
+        src2: S::Read<Vector>,
     },
     /// `shl dst.4s, src.4s, #amount`
     Shl {
@@ -415,14 +418,16 @@ impl Inst<Selected> {
                 dst: f.write(dst),
                 src: f.read(*src),
             },
-            Inst::Bsl {
-                mask,
-                if_true,
-                if_false,
-            } => Inst::Bsl {
-                mask: f.tie(mask),
-                if_true: f.read(*if_true),
-                if_false: f.read(*if_false),
+            Inst::Select {
+                form,
+                dst,
+                src1,
+                src2,
+            } => Inst::Select {
+                form: *form,
+                dst: f.tie(dst),
+                src1: f.read(*src1),
+                src2: f.read(*src2),
             },
             Inst::Shl { dst, src, amount } => Inst::Shl {
                 dst: f.write(dst),
@@ -645,11 +650,12 @@ impl<'m, B: IsaBackend> Inst<Bound<'m, B>> {
             Inst::Alu { op, dst, a, b } => *op as u32 | rd(dst) | rn(a) | rm(b),
             Inst::Fmla { acc, a, b } => 0x4E20_CC00 | rd(acc) | rn(a) | rm(b),
             Inst::Unary { op, dst, src } => *op as u32 | rd(dst) | rn(src),
-            Inst::Bsl {
-                mask,
-                if_true,
-                if_false,
-            } => 0x6E60_1C00 | rd(mask) | rn(if_true) | rm(if_false),
+            Inst::Select {
+                form,
+                dst,
+                src1,
+                src2,
+            } => *form as u32 | rd(dst) | rn(src1) | rm(src2),
             // `immh:immb` is `32 + amount` for `.4S`. At amount >= 32 that
             // carries into `immh`, making it 1xxx, which the ARM ARM decodes
             // as `.2D`: a 64-bit element shift that leaks bits across the
@@ -1105,6 +1111,68 @@ fn splat(b: &mut Builder<Neon>, bits: u32) -> Result<Value<Vector>, CompileError
     }
 }
 
+/// The [`Alu::Tbl`] index that picks no byte: the result is zero.
+const NO_BYTE: u8 = 0x80;
+/// The low half of every byte of a word.
+const NIBBLES: u32 = 0x0f0f_0f0f;
+/// Bits in half a byte.
+const NIBBLE_BITS: u8 = 4;
+
+/// The 16-byte [`Alu::Tbl`] selector placing byte `col` of a four-column word
+/// in the eight nibble entries whose bit `col` is set, and zero in the rest.
+const fn column_selector(col: u8) -> PoolEntry {
+    let bit = 1u8 << col;
+    let mut bytes = [NO_BYTE; 16];
+    let mut n = 0;
+    while n < 16 {
+        if (n as u8) & bit != 0 {
+            bytes[n] = col;
+        }
+        n += 1;
+    }
+    [
+        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+        u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+        u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
+        u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
+    ]
+}
+
+/// Four columns of a bit matrix as a 16-byte table for [`Alu::Tbl`]: entry `n`
+/// is the or of the bytes `c` of `word` with bit `c` of `n` set, the columns'
+/// or of ANDs with the nibble `n`. `word` is the same in every lane.
+fn union_table(b: &mut Builder<Neon>, word: Value<Vector>) -> Result<Value<Vector>, CompileError> {
+    let entries = pooled(b, column_selector(0))?;
+    let mut table = alu(b, Alu::Tbl, word, entries);
+    for col in 1..4u8 {
+        let entries = pooled(b, column_selector(col))?;
+        let bytes = alu(b, Alu::Tbl, word, entries);
+        table = alu(b, Alu::Orr, table, bytes);
+    }
+    Ok(table)
+}
+
+/// Each byte of `x` by the matrix whose low and high columns are the
+/// [`union_table`]s `low` and `high`: the entry of each half of the byte,
+/// joined by or.
+fn union_product(
+    b: &mut Builder<Neon>,
+    [low, high]: [Value<Vector>; 2],
+    x: Value<Vector>,
+) -> Result<Value<Vector>, CompileError> {
+    let nibbles = splat(b, NIBBLES)?;
+    let shifted = define(b, |dst| Inst::Ushr {
+        dst,
+        src: x,
+        amount: NIBBLE_BITS,
+    });
+    let [low, high] = [(low, x), (high, shifted)].map(|(table, bits)| {
+        let nibble = alu(b, Alu::And, bits, nibbles);
+        alu(b, Alu::Tbl, table, nibble)
+    });
+    Ok(alu(b, Alu::Orr, low, high))
+}
+
 /// Element `index` of an array of `access`-byte elements at `base`, as an
 /// address a transfer takes: the offset itself when the scaled immediate holds
 /// it, otherwise the high part added first (`add t, base, #hi, lsl 12`) and
@@ -1165,6 +1233,25 @@ fn reaches(offset: u64) -> bool {
     offset <= u64::from(MAX_IMM12 * Q_BYTES)
 }
 
+/// Fixed-shape platform cost vector for aarch64 NEON (Apple Silicon).
+///
+/// Anchored to the measured M2 Max NEON latency prior, with native instruction
+/// prices for `Lookup` (`TBL`), `Popcount` (`CNT` + pairwise adds), `UAddSat`
+/// (`UQADD`), nibble-table `BitMatOr` (`TBL`), and single-instruction `IMul`
+/// (`MUL .4S`), while `BitMatXor` carries its software-emulated word-arithmetic
+/// cost.
+pub(super) const COST_VECTOR: pixelflow_ir::PlatformCostVector =
+    pixelflow_ir::PlatformCostVector::NEUTRAL
+        .with_op(pixelflow_ir::OpKind::IMul, 3)
+        .with_op(pixelflow_ir::OpKind::Lookup, 4)
+        .with_op(pixelflow_ir::OpKind::RawLookup, 4)
+        .with_op(pixelflow_ir::OpKind::Popcount, 4)
+        .with_op(pixelflow_ir::OpKind::UAddSat, 1)
+        .with_op(pixelflow_ir::OpKind::BitMatXor, 40)
+        .with_op(pixelflow_ir::OpKind::BitMatOr, 10)
+        .with_branch_cycles(16)
+        .with_guard_edge_min_work(0);
+
 impl IsaBackend for Neon {
     type Inst<S: Stage> = Inst<S>;
     type Constant = PoolEntry;
@@ -1172,11 +1259,13 @@ impl IsaBackend for Neon {
     type Anchors = Option<Value<Pointer>>;
     type Lane = Value<Vector>;
     /// `TBL` against a row one `ldr q` hoisted: a lookup. `CNT` and two
-    /// pairwise sums: a bit count. `UQADD`: a saturating add.
+    /// pairwise sums: a bit count. `UQADD`: a saturating add. Two `TBL`s over
+    /// nibble tables of the columns' ors: `BitMatOr`.
     const NATIVE: OpSet = OpSet::EMPTY
         .with(OpKind::Lookup)
         .with(OpKind::Popcount)
-        .with(OpKind::UAddSat);
+        .with(OpKind::UAddSat)
+        .with(OpKind::BitMatOr);
 
     // AAPCS64 callee-saves the low 64 bits of v8-v15, and a kernel has no
     // prologue that preserves them. The general file is every caller-saved
@@ -1246,18 +1335,21 @@ impl IsaBackend for Neon {
                 b.push(Inst::Fmla { acc, a: x, b: y });
                 result
             }
-            // `cond ? if_true : if_false`, bit by bit, into the mask's register.
+            // `cond ? if_true : if_false`, bit by bit: starts as `bsl` (`cond`
+            // tied), and the allocator may re-tie to `bit` (`if_false`) or
+            // `bif` (`if_true`) when `cond` stays live and an arm dies.
             LaneOp::Blend {
                 cond,
                 if_true,
                 if_false,
             } => {
-                let mask = b.tie(cond);
-                let result = mask.write();
-                b.push(Inst::Bsl {
-                    mask,
-                    if_true,
-                    if_false,
+                let dst = b.tie(cond);
+                let result = dst.write();
+                b.push(Inst::Select {
+                    form: SelectForm::Bsl,
+                    dst,
+                    src1: if_true,
+                    src2: if_false,
                 });
                 result
             }
@@ -1322,9 +1414,11 @@ impl IsaBackend for Neon {
             LaneOp::SaturatingAdd(x, y) => alu(b, Alu::Uqadd, x, y),
             LaneOp::MatrixRows { .. }
             | LaneOp::MatrixProduct { .. }
-            | LaneOp::LanewiseMatrixProduct { .. }
-            | LaneOp::UnionColumns(_)
-            | LaneOp::UnionProduct { .. } => crate::selection::not_native("a bit matrix product"),
+            | LaneOp::LanewiseMatrixProduct { .. } => {
+                crate::selection::not_native("a bit matrix product")
+            }
+            LaneOp::UnionColumns(word) => union_table(b, word)?,
+            LaneOp::UnionProduct { low, high, x } => union_product(b, [low, high], x)?,
             LaneOp::Shuffle { table, x } => alu(b, Alu::Tbl, table, x),
             LaneOp::Popcount(x) => {
                 let bytes = lanewise(b, Lanewise::Cnt, x);
@@ -1380,22 +1474,16 @@ impl IsaBackend for Neon {
         });
     }
 
-    fn address(
-        b: &mut Builder<Self>,
-        out: Value<Pointer>,
-        pitch: Value<Integer>,
-        row: Value<Integer>,
-        col: Value<Integer>,
-    ) -> Value<Pointer> {
+    fn address(b: &mut Builder<Self>, entry: Entry, cell: Cell) -> Value<Pointer> {
         let index = define(b, |dst| Inst::Madd {
             dst,
-            a: row,
-            b: pitch,
-            addend: col,
+            a: cell.row,
+            b: entry.pitch,
+            addend: cell.col,
         });
         define(b, |dst| Inst::AddLsl2 {
             dst,
-            base: out,
+            base: entry.out,
             index,
         })
     }
@@ -1575,18 +1663,57 @@ impl IsaBackend for Neon {
         matches!(inst, Inst::LoadConst { .. })
     }
 
-    // Both stack reloads and pool loads are 16-byte `ldr q`, while stack spills
-    // also incur a store and stack pressure. Keep `AdrpAdd` at full weight so
-    // the pool base stays carried in the general file across loops.
-    const SPILL_CARRY_WEIGHT: usize = 2;
-
-    fn carry_read_weight(inst: &Inst<Selected>) -> usize {
+    fn reread(inst: &Inst<Selected>) -> Reread {
         match inst {
-            Inst::Zero { .. } | Inst::FmovImm { .. } => 0,
-            Inst::LoadConst { .. } => 1,
-            Inst::AdrpAdd { .. } => Self::SPILL_CARRY_WEIGHT,
-            _ => Self::SPILL_CARRY_WEIGHT,
+            Inst::Zero { .. } | Inst::FmovImm { .. } => Reread::Idiom,
+            Inst::LoadConst { .. } => Reread::Pool,
+            // Recomputable, and priced as a reload all the same: every pool
+            // load reads the pool's base, so it stays carried across loops.
+            Inst::AdrpAdd { .. } => Reread::Slot,
+            _ => Reread::Slot,
         }
+    }
+
+    fn retie_to_read(
+        inst: &Inst<Selected>,
+        _operands: &[Operand],
+        new_tied_read: usize,
+    ) -> Option<Inst<Selected>> {
+        let Inst::Select {
+            form,
+            dst,
+            src1,
+            src2,
+        } = inst
+        else {
+            return None;
+        };
+        // Walk order of `Inst::Select` is:
+        //   [0] dst.read() (Read), [1] dst.write() (Tied { read: 0 }),
+        //   [2] src1 (Read), [3] src2 (Read).
+        // Decompose into canonical `(mask, if_true, if_false)` representing
+        // `(mask & if_true) | (!mask & if_false)`.
+        let d = dst.read();
+        let (mask, if_true, if_false, new_form) = match (form, new_tied_read) {
+            (SelectForm::Bsl, 2) => (d, *src1, *src2, SelectForm::Bif),
+            (SelectForm::Bsl, 3) => (d, *src1, *src2, SelectForm::Bit),
+            (SelectForm::Bit, 2) => (*src2, *src1, d, SelectForm::Bif),
+            (SelectForm::Bit, 3) => (*src2, *src1, d, SelectForm::Bsl),
+            (SelectForm::Bif, 2) => (*src2, d, *src1, SelectForm::Bit),
+            (SelectForm::Bif, 3) => (*src2, d, *src1, SelectForm::Bsl),
+            _ => return None,
+        };
+        let (new_read, new_src1, new_src2) = match new_form {
+            SelectForm::Bsl => (mask, if_true, if_false),
+            SelectForm::Bit => (if_false, if_true, mask),
+            SelectForm::Bif => (if_true, if_false, mask),
+        };
+        Some(Inst::Select {
+            form: new_form,
+            dst: dst.retie(new_read),
+            src1: new_src1,
+            src2: new_src2,
+        })
     }
 
     fn walk<T: Stage>(inst: &Inst<Selected>, f: &mut impl Rebind<T>) -> Inst<T> {
@@ -1662,6 +1789,21 @@ mod tests {
                 "imm8={imm8:#04x} -> f32={val} ({bits:#010x}) did not roundtrip"
             );
         }
+    }
+
+    /// `bsl`/`bit`/`bif Vd.16B, Vn.16B, Vm.16B` on low and high registers,
+    /// verified against `clang -target aarch64` + `objdump -d`.
+    #[test]
+    fn select_forms_encode_as_the_assembler_says() {
+        let encode = |form: SelectForm, d: u32, n: u32, m: u32| {
+            form as u32 | (d & 0x1F) | ((n & 0x1F) << 5) | ((m & 0x1F) << 16)
+        };
+        assert_eq!(encode(SelectForm::Bsl, 0, 1, 2), 0x6e62_1c20);
+        assert_eq!(encode(SelectForm::Bit, 0, 1, 2), 0x6ea2_1c20);
+        assert_eq!(encode(SelectForm::Bif, 0, 1, 2), 0x6ee2_1c20);
+        assert_eq!(encode(SelectForm::Bsl, 17, 25, 9), 0x6e69_1f31);
+        assert_eq!(encode(SelectForm::Bit, 17, 25, 9), 0x6ea9_1f31);
+        assert_eq!(encode(SelectForm::Bif, 17, 25, 9), 0x6ee9_1f31);
     }
 }
 

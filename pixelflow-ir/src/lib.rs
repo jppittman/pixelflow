@@ -38,6 +38,8 @@ pub mod dyadic;
 pub mod fold;
 pub use fold::{Binder, Bound, Fold, FoldHeader, KnownRange, Monoid, Placeholder};
 
+pub mod cost;
+pub use cost::{PLATFORM_COST_LEN, PlatformCostVector};
 pub mod kind;
 pub mod library;
 
@@ -53,6 +55,7 @@ pub mod variance;
 pub use variance::{LatticeShape, Variance};
 
 pub mod arena;
+pub mod requirement;
 
 pub mod bindings;
 pub use bindings::{Bindings, Inadmissible, OpenArguments};

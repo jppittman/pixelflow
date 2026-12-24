@@ -26,7 +26,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::KernelRef;
-use crate::dag::{Builder, Dag, Id, Memo, Node};
+use crate::dag::{Builder, Dag, Id, Node};
 use crate::expr::{Environment, ExprData};
 use crate::fold::{Binder, Bound, BoundEnd, Fold, FoldHeader, Monoid, Placeholder};
 use crate::kind::OpKind;
@@ -207,6 +207,11 @@ pub struct BufferId(pub u16);
 pub struct BufferIdentity(u32);
 
 impl BufferIdentity {
+    /// The counter value it was minted at: unique among buffers.
+    pub(crate) fn instance(self) -> u64 {
+        u64::from(self.0)
+    }
+
     /// Mint an identity distinct from every other in this process.
     ///
     /// # Panics
@@ -303,9 +308,53 @@ pub struct Parameter {
     pub of: &'static str,
     /// Its name there; a record's field is `param.field`.
     pub name: &'static str,
-    /// The least and the greatest value it takes, when its type has a range;
-    /// any finite number otherwise.
-    pub range: Option<[f32; 2]>,
+    /// The values its type has.
+    pub admits: Admits,
+}
+
+/// Which values an argument takes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Admits {
+    /// Any finite number.
+    Finite,
+    /// A finite number between these two, both inside.
+    Within([f32; 2]),
+    /// A whole number from 0 to this one: which variant of an enum it is.
+    Whole(u32),
+    /// An inclusive interval of integer counts.
+    Count([u32; 2]),
+}
+
+impl Admits {
+    /// Whether `value` is one of them.
+    #[must_use]
+    pub fn contains(self, value: f32) -> bool {
+        value.is_finite()
+            && match self {
+                Self::Finite => true,
+                Self::Within([lo, hi]) => (lo..=hi).contains(&value),
+                // `f64` holds every `u32` and every `f32` exactly.
+                Self::Count([lo, hi]) => {
+                    let x = f64::from(value);
+                    (f64::from(lo)..=f64::from(hi)).contains(&x) && x % 1.0 == 0.0
+                }
+                Self::Whole(greatest) => {
+                    let value = f64::from(value);
+                    (0.0..=f64::from(greatest)).contains(&value) && value % 1.0 == 0.0
+                }
+            }
+    }
+}
+
+impl core::fmt::Display for Admits {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Finite => write!(f, "a finite number"),
+            Self::Within([lo, hi]) => write!(f, "in {lo}..={hi}"),
+            Self::Count([lo, hi]) => write!(f, "a count in {lo}..={hi}"),
+            Self::Whole(greatest) => write!(f, "a whole number in 0..={greatest}"),
+        }
+    }
 }
 
 impl core::fmt::Display for Parameter {
@@ -351,10 +400,16 @@ impl Ord for UniformIdentity {
 }
 
 impl UniformIdentity {
-    /// The least and the greatest value it takes, when it has a range.
+    /// The counter value it was minted at: unique among uniforms.
+    pub(crate) fn instance(self) -> u64 {
+        self.instance
+    }
+
+    /// The values it takes: its parameter's, and any finite number when it is
+    /// no parameter's.
     #[must_use]
-    pub fn range(self) -> Option<[f32; 2]> {
-        self.parameter?.range
+    pub fn admits(self) -> Admits {
+        self.parameter.map_or(Admits::Finite, |p| p.admits)
     }
 
     /// A fresh instance of `parameter`.
@@ -744,7 +799,7 @@ impl ExprArena {
     /// Panics if `decl`'s identity is already declared with other extents,
     /// or if a new slot is needed and the table is full (`u16::MAX` slots).
     pub fn declare_buffer(&mut self, decl: BufferDecl) -> BufferId {
-        let declared = self.env.buffers.iter().any(|d| d.id == decl.id);
+        let declared = self.env.buffers.find(&decl).is_some();
         assert!(
             declared || self.env.buffers.len() < u16::MAX as usize,
             "declare_buffer: buffer table full ({} slots)",
@@ -783,26 +838,6 @@ impl ExprArena {
             panic!("{refused}");
         }
         self.env.slot_for_uniform(decl)
-    }
-
-    /// The slot naming `decl`'s instance in this arena, declaring one if this
-    /// is the first time that identity has been seen.
-    ///
-    /// Two declarations of one identity with different defaults cannot happen
-    /// through the handle that minted it — the default travels with the
-    /// identity in one `Copy` value — so it is a corrupt graph, and an
-    /// assertion rather than a silent alias onto whichever arrived first.
-    pub(crate) fn uniform_slot_for(&mut self, decl: UniformDecl) -> UniformId {
-        match self.env.uniforms.iter().position(|d| d.id == decl.id) {
-            Some(i) => {
-                assert_eq!(
-                    self.env.uniforms[i], decl,
-                    "two declarations share a UniformIdentity but disagree on the default"
-                );
-                UniformId(i as u64)
-            }
-            None => self.declare_uniform(decl),
-        }
     }
 
     /// Push a `Uniform(id)` leaf node.
@@ -1265,7 +1300,7 @@ impl ExprArena {
         replacements: &[(ExprId, ExprId)],
     ) -> ExprId {
         self.splice_with(other, root, replacements, |arena, slot| {
-            let found = arena.uniform_slot_for(other.env.uniforms[slot.0 as usize]);
+            let found = arena.declare_uniform(other.env.uniforms[slot.0 as usize]);
             arena.push_uniform(found)
         })
         .0
@@ -1339,20 +1374,7 @@ impl ExprArena {
                             let slot = match buf_map[b.0 as usize] {
                                 Some(slot) => slot,
                                 None => {
-                                    let decl = other.env.buffers[b.0 as usize];
-                                    let slot =
-                                        match self.env.buffers.iter().position(|d| d.id == decl.id)
-                                        {
-                                            Some(i) => {
-                                                assert_eq!(
-                                                    self.env.buffers[i], decl,
-                                                    "splice: two declarations share a \
-                                                 BufferIdentity but disagree on extents"
-                                                );
-                                                BufferId(i as u16)
-                                            }
-                                            None => self.declare_buffer(decl),
-                                        };
+                                    let slot = self.declare_buffer(other.env.buffers[b.0 as usize]);
                                     buf_map[b.0 as usize] = Some(slot);
                                     slot
                                 }
@@ -1653,13 +1675,8 @@ impl ExprArena {
     /// *outer* coordinates: plausible pixels, wrong ones. At `(X, Y)` there
     /// is nothing to substitute and `root` is returned as it stands, a name
     /// still a name and still its own optimization unit.
-    pub fn warp(&mut self, root: ExprId, [u, v]: [ExprId; 2]) -> ExprId {
-        let at_the_sample = *self.at(u) == ExprData::Var(Axis::X.var())
-            && *self.at(v) == ExprData::Var(Axis::Y.var());
-        if at_the_sample {
-            return root;
-        }
-        self.substitute_vars_with(root, &[(Axis::X.var(), u), (Axis::Y.var(), v)])
+    pub fn warp(&mut self, root: ExprId, args: [ExprId; 2]) -> ExprId {
+        crate::passes::Substitutions::default().warp(self, root, args)
     }
 
     /// Rebuild the subgraph at `root`, replacing every `Var(i)` for which
@@ -1684,106 +1701,7 @@ impl ExprArena {
     /// L7 substitution: that is the e-graph's `PlanBuilder::substitute`, which
     /// names a fold that rebinds the slot instead of entering it.
     pub fn substitute_vars_with(&mut self, root: ExprId, subs: &[(u8, ExprId)]) -> ExprId {
-        let lookup = |i: u8| subs.iter().find(|(v, _)| *v == i).map(|(_, id)| *id);
-
-        let mut id_map = self.dag().side_table(None::<ExprId>);
-
-        enum Task {
-            Descend(ExprId),
-            Emit(ExprId),
-        }
-        let mut work: Vec<Task> = vec![Task::Descend(root)];
-
-        while let Some(task) = work.pop() {
-            match task {
-                Task::Descend(id) => {
-                    if id_map[self.at(id)].is_some() {
-                        continue;
-                    }
-                    work.push(Task::Emit(id));
-                    let children: Vec<ExprId> =
-                        self.at(id).children().map(|c| self.id_of(c)).collect();
-                    for child in children.into_iter().rev() {
-                        work.push(Task::Descend(child));
-                    }
-                }
-                Task::Emit(id) => {
-                    if id_map[self.at(id)].is_some() {
-                        continue;
-                    }
-                    // The node's payload and its children's ids, read before
-                    // anything is pushed: a `Node` borrows this arena, and
-                    // every `push_*` below needs it mutably.
-                    let (data, kids): (ExprData, Vec<ExprId>) = {
-                        let n = self.at(id);
-                        (
-                            n.get().clone(),
-                            n.children().map(|c| self.id_of(c)).collect(),
-                        )
-                    };
-                    let m = |old: ExprId| {
-                        id_map[self.at(old)]
-                            .expect("substitute_vars_with: child rebuilt before parent")
-                    };
-                    let new_id = match (data, &kids[..]) {
-                        (ExprData::Var(i), _) => match lookup(i) {
-                            Some(replacement) => replacement,
-                            None => self.push_var(i),
-                        },
-                        (ExprData::Placeholder(identity), _) => self.push_placeholder(identity),
-                        (ExprData::Const(v), _) => self.push_lit(v),
-                        (ExprData::Param(i), _) => self.push_param(i),
-                        (ExprData::Buffer(b), _) => self.push_buffer(b),
-                        (ExprData::Uniform(u), _) => self.push_uniform(u),
-                        // A name reads the coordinates and nothing else, so
-                        // under a substitution of them it is `Apply` at the
-                        // substituted coordinates: named, not expanded. With
-                        // neither axis in `subs` it is the `Ref` again.
-                        (ExprData::Ref(k), _) => {
-                            let at = |this: &mut Self, axis: Axis| match lookup(axis.var()) {
-                                Some(replacement) => replacement,
-                                None => this.push_var(axis.var()),
-                            };
-                            let (cx, cy) = (at(self, Axis::X), at(self, Axis::Y));
-                            self.push_apply(k, cx, cy)
-                        }
-                        (ExprData::Apply(k), &[cx, cy]) => {
-                            let (cx, cy) = (m(cx), m(cy));
-                            self.push_apply(k, cx, cy)
-                        }
-                        (ExprData::Op(op), &[a]) => {
-                            let a = m(a);
-                            self.push_unary(op, a)
-                        }
-                        (ExprData::Op(op), &[a, b]) => {
-                            let (a, b) = (m(a), m(b));
-                            self.push_binary(op, a, b)
-                        }
-                        (ExprData::Op(op), &[a, b, c]) => {
-                            let (a, b, c) = (m(a), m(b), m(c));
-                            self.push_ternary(op, a, b, c)
-                        }
-                        (ExprData::Op(op), kids @ ([] | [_, _, _, _, ..])) => {
-                            let mapped: Vec<ExprId> = kids.iter().map(|c| m(*c)).collect();
-                            self.push_nary(op, &mapped)
-                        }
-                        (ExprData::Reduce(header), &[body, ref values @ ..]) => {
-                            let (lo, hi) = header.attach(values.iter().copied());
-                            let (lo, hi, body) = (lo.map(m), hi.map(m), m(body));
-                            self.push_reduce(header.fold(), lo, hi, body)
-                        }
-                        (data, kids) => panic!(
-                            "ExprArena::substitute_vars_with: {data:?} has {} children, which no node of its kind has",
-                            kids.len()
-                        ),
-                    };
-                    let slot = self.at(id);
-                    id_map[slot] = Some(new_id);
-                }
-            }
-        }
-
-        id_map[self.at(root)].expect("substitute_vars_with: root was never rebuilt")
+        crate::passes::Substitutions::default().apply(self, root, subs)
     }
 
     // ───────────────────── linking ───────────────────────────
@@ -1822,8 +1740,8 @@ impl ExprArena {
             uniforms.len(),
             "with_tables: the uniform tables differ in length"
         );
-        self.env.buffers = buffers;
-        self.env.uniforms = uniforms;
+        self.env.buffers = buffers.into();
+        self.env.uniforms = uniforms.into();
         self
     }
 
@@ -1873,28 +1791,9 @@ impl ExprArena {
             assert_eq!(buffers[i], decl, "relink: buffer declaration disagrees");
             BufferId(i as u16)
         };
-        // The link by identity, built once: a search of it per occurrence
-        // was quadratic in the arguments, and nothing bounds those. First
-        // entry wins, as `position` did, should an order name one twice.
-        let mut uniform_index: Memo<UniformIdentity, u64> = Memo::new();
-        for (i, decl) in uniforms.iter().enumerate() {
-            uniform_index.entry(decl.id).or_insert(i as u64);
-        }
-        let uniform_slot = |u: UniformId| -> UniformId {
-            let decl = self.env.uniforms[u.0 as usize];
-            let i = *uniform_index
-                .get(&decl.id)
-                .unwrap_or_else(|| panic!("relink: reachable {decl:?} is not in the link"));
-            assert_eq!(
-                uniforms[i as usize], decl,
-                "relink: uniform declaration disagrees"
-            );
-            UniformId(i)
-        };
-
         let mut out = ExprArena::with_capacity(self.len());
-        out.env.buffers = buffers.to_vec();
-        out.env.uniforms = uniforms.to_vec();
+        out.env.buffers = buffers.to_vec().into();
+        out.env.uniforms = uniforms.to_vec().into();
         let mut dense = self.dag().side_table(None::<ExprId>);
         for node in self.dag().iter() {
             if !reachable[node] {
@@ -1909,7 +1808,20 @@ impl ExprArena {
                 (ExprData::Const(v), _) => out.push_lit(*v),
                 (ExprData::Param(i), _) => out.push_param(*i),
                 (ExprData::Buffer(b), _) => out.push_buffer(buffer_slot(*b)),
-                (ExprData::Uniform(u), _) => out.push_uniform(uniform_slot(*u)),
+                (ExprData::Uniform(u), _) => {
+                    let decl = self.env.uniforms[u.0 as usize];
+                    // Found in the link by identity, never declared: the
+                    // link was computed over what is reachable.
+                    let slot =
+                        out.env.uniforms.find(&decl).unwrap_or_else(|| {
+                            panic!("relink: reachable {decl:?} is not in the link")
+                        });
+                    assert_eq!(
+                        uniforms[slot as usize], decl,
+                        "relink: uniform declaration disagrees"
+                    );
+                    out.push_uniform(UniformId(slot))
+                }
                 (ExprData::Ref(k), _) => out.push_ref(k.clone()),
                 (ExprData::Apply(k), &[cx, cy]) => out.push_apply(k.clone(), m(cx), m(cy)),
                 (ExprData::Op(op), &[a]) => out.push_unary(*op, m(a)),
@@ -3023,7 +2935,7 @@ mod composition_tests {
     }
 
     #[test]
-    #[should_panic(expected = "disagree on the default")]
+    #[should_panic(expected = "disagree on default")]
     fn one_identity_with_two_defaults_is_refused() {
         let id = UniformIdentity::mint();
         let (donor, r) = uniform_fragment(UniformDecl {

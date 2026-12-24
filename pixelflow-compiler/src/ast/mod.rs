@@ -55,7 +55,7 @@
 //! `pub(crate)`. Every fallible entry returns `syn::Result`, `Err` a
 //! `syn::Error` spanned at the construct.
 //!
-//! ```ignore
+//! ```text
 //! /// The plan every refusal cites: a refusal of a construct names the phase that brings it.
 //! pub(crate) const PLAN: &str;
 //!
@@ -145,14 +145,14 @@ mod scopes;
 mod types;
 
 pub(crate) use def::{
-    Callable, ClosureEntry, ConstItem, FnItem, KernelDef, NumberId, NumberItem, Param, RecordField,
-    RecordId, RecordItem, Role,
+    Callable, ClosureEntry, ConstItem, EnumId, EnumItem, FnItem, KernelDef, NumberId, NumberItem,
+    Param, RecordField, RecordId, RecordItem, Role, Variant,
 };
 pub(crate) use expr::{
-    Arity, BinaryExpr, BinaryOp, BlockExpr, CallExpr, CastExpr, ClampExpr, Expr, FieldExpr,
-    FoldExpr, IfExpr, LetStmt, Literal, LiteralExpr, LiteralLift, MethodCallExpr, ProjectExpr,
-    RangeExpr, RecordExpr, Reduction, Stmt, UnaryExpr, UnaryOp, WithCoords, WithExpr,
-    arity_mismatch,
+    Arity, Arm, BinaryExpr, BinaryOp, BlockExpr, CallExpr, CastExpr, ClampExpr, Expr, FieldExpr,
+    FoldExpr, IfExpr, LetStmt, Literal, LiteralExpr, LiteralLift, MatchExpr, MethodCallExpr,
+    Pattern, ProjectExpr, RangeExpr, RecordExpr, Reduction, Stmt, UnaryExpr, UnaryOp, VariantExpr,
+    WithCoords, WithExpr, arity_mismatch, refuse_a_foreign_path,
 };
 pub(crate) use name::{LibraryMethod, Method, Name, Projection, same_name};
 pub(crate) use scopes::Scopes;

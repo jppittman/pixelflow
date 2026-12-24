@@ -750,7 +750,7 @@ impl Rise {
     /// Where `d` does not vary — the bend is zero, so the radicand drops `δ` —
     /// the e-graph's `MulRecip` canonicalization turns `δ/d` into
     /// `δ·recip(d)`, computed once and priced below a quotient per sample;
-    /// and `recip` is an *estimate* (CLAUDE.md, "Floating point at the
+    /// and `recip` is an *estimate* (AGENTS.md, "Floating point at the
     /// edges"). Spelled with `1/d`, the reciprocal's class holds the exact
     /// quotient too, which the latency prior prices below `Recip`, so the one
     /// computed once is exact. Measured, a line read through one step column

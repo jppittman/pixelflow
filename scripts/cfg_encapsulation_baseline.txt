@@ -115,7 +115,6 @@ xtask/src/main.rs	#[cfg(target_arch = "x86_64")]	enum LevelResult {
 xtask/src/main.rs	#[cfg(target_arch = "x86_64")]	fn host_has_feature(feature: &str) -> bool {
 xtask/src/main.rs	#[cfg(target_arch = "x86_64")]	fn run_cargo(workspace_root: &std::path::Path, env: &[(&str, &str)], args: &[&str]) -> bool {
 xtask/src/main.rs	#[cfg(target_arch = "x86_64")]	fn scope(&self) -> &'static str {
-xtask/src/main.rs	#[cfg(target_arch = "x86_64")]	fn test_commands(&self) -> Option<&'static [&'static [&'static str]]> {
 xtask/src/main.rs	#[cfg(target_arch = "x86_64")]	struct IsaLevel {
 xtask/src/main.rs	#[cfg(target_arch = "x86_64")]	{
 xtask/src/main.rs	#[cfg(unix)]	{

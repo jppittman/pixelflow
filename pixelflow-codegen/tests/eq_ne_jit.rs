@@ -1,6 +1,6 @@
 //! `Eq` and `Ne` on the JIT: exact, NaN-correct, and a mask.
 //!
-//! The contract (CLAUDE.md, "Floating point at the edges"): `Eq` and `Ne`
+//! The contract (AGENTS.md, "Floating point at the edges"): `Eq` and `Ne`
 //! are an *exact* comparison, so NaN is never equal to anything (itself
 //! included) and always unequal, and `-0.0 == +0.0`. Every comparison's
 //! result is a mask — an all-ones lane for true, all-zero for false — never
@@ -195,7 +195,7 @@ fn all_kernels(path: Path, pairs: &[(f32, f32)], labels: &[&str]) {
 // ── Named cases, with the documented answer written out ──────────────────────
 
 /// `(label, a, b, a == b)`. The last column is the contract, not the oracle:
-/// it is what CLAUDE.md states, and the test also checks it against Rust.
+/// it is what AGENTS.md states, and the test also checks it against Rust.
 const NAMED: &[(&str, f32, f32, bool)] = &[
     ("equal finite", 1.5, 1.5, true),
     ("unequal finite", 1.5, -1.5, false),

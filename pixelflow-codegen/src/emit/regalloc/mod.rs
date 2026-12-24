@@ -10,6 +10,7 @@ mod policy;
 pub(super) mod resource;
 
 pub(super) use local::LinearScan;
+pub(crate) use policy::{Eviction, Prices, Saved};
 
 use crate::emit::asm::{AsmProgram, Item, Label, Labels};
 use crate::emit::{Block, Bound, CONST_POOL_ALIGN, Constants, Function, IsaBackend, Loop};

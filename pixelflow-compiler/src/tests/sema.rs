@@ -927,7 +927,7 @@ fn an_args_record_name_taken_twice_is_refused() {
         pub fn circle(r: f32) -> f32 { X - r }
     });
     assert!(
-        err.contains("`circle`'s `Args` record, `CircleArgs`, is also the struct"),
+        err.contains("`circle`'s `Args` record, `CircleArgs`, is also the type"),
         "got: {err}"
     );
     let err = refusal(quote! {
@@ -1548,4 +1548,220 @@ fn a_range_that_holds_nothing_is_refused() {
             "expected `{expected}`, got: {text}"
         );
     }
+}
+
+/// Two enums, a record of one, and `body`.
+fn with_enums(body: TokenStream) -> TokenStream {
+    quote! {
+        enum Element { Fire, Frost, Storm }
+        enum Side { Near, Far }
+        struct Blow { element: Element, reach: f32 }
+        struct Spot { element: Element, side: Side }
+        fn glow(e: Element) -> f32 { match e { Element::Fire => 1.0, _ => 0.5 } }
+        fn drawn(k: impl Fn(f32, f32) -> f32) -> f32 { k(0.0, 0.0) }
+        #body
+    }
+}
+
+/// Every variant has one arm, and every arm a variant.
+#[test]
+fn a_match_covers_its_enum_exactly() {
+    let cases = [
+        (
+            quote! { Element::Fire => 1.0 },
+            "no arm for `Element::Frost`, `Element::Storm`",
+        ),
+        (quote! {}, "no arm for `Element::Fire`, `Element::Frost`"),
+        (
+            quote! { Element::Fire => 1.0, Element::Fire | Element::Frost => 2.0, _ => 3.0 },
+            "`Element::Fire` already has an arm",
+        ),
+        (
+            quote! { _ => 1.0, Element::Fire => 2.0 },
+            "`Element::Fire` already has an arm",
+        ),
+        (
+            quote! { Element::Fire | Element::Frost | Element::Storm => 1.0, _ => 2.0 },
+            "`_` covers nothing",
+        ),
+        (quote! { _ => 1.0, _ => 2.0 }, "a second `_`"),
+        (
+            quote! { Element::Ice => 1.0, _ => 2.0 },
+            "no variant `Ice` in the enum `Element`",
+        ),
+        (
+            quote! { Side::Near => 1.0, _ => 2.0 },
+            "`Side::Near` in a `match` on a `Element`",
+        ),
+        (quote! { Other::Near => 1.0, _ => 2.0 }, "`Other :: Near`"),
+        (
+            quote! { Element::Fire => 1.0, _ => X < 1.0 },
+            "every arm of a `match` has the same type",
+        ),
+        (quote! { Element::Fire => 1.0, _ => missing }, "missing"),
+    ];
+    for (arms, expected) in cases {
+        let text = refusal(with_enums(quote! {
+            pub fn f(e: Element) -> f32 { let v = match e { #arms }; v }
+        }));
+        assert!(
+            text.contains(expected),
+            "expected `{expected}`, got: {text}"
+        );
+    }
+}
+
+/// An enum is not a number, nor another enum, and nothing but a `match` (and
+/// a choice between two of a kind) takes one.
+#[test]
+fn an_enum_is_not_a_number() {
+    let cases = [
+        (
+            quote! { pub fn f(e: Element) -> f32 { e } },
+            "a `match` gives each variant its value",
+        ),
+        (
+            quote! { pub fn f(e: Element) -> f32 { e + 1.0 } },
+            "`Element`",
+        ),
+        (quote! { pub fn f(e: Element) -> f32 { -e } }, "`Element`"),
+        (
+            quote! { pub fn f(e: Element) -> f32 { e.max(1.0) } },
+            "`Element`",
+        ),
+        (
+            quote! { pub fn f(e: Element) -> f32 { DX(e) } },
+            "`Element`",
+        ),
+        (
+            quote! { pub fn f(e: Element) -> f32 { Element::Fire } },
+            "`Element`",
+        ),
+        (
+            quote! { pub fn f(e: Element) -> f32 { if e == Element::Fire { 1.0 } else { 0.0 } } },
+            "`Element`",
+        ),
+        (
+            quote! { pub fn f(e: Element) -> f32 { e as f32 } },
+            "an `enum` is not a number",
+        ),
+        (
+            quote! { pub fn f(s: Side) -> f32 { glow(s) } },
+            "expected `Element`, found `Side`",
+        ),
+        (
+            quote! { pub fn f(x: f32) -> f32 { glow(x) } },
+            "as in `Element::Fire`",
+        ),
+        (
+            quote! { pub fn f() -> f32 { glow(1.0) } },
+            "as in `Element::Fire`",
+        ),
+        (
+            quote! { pub fn f() -> f32 { glow(1) } },
+            "as in `Element::Fire`",
+        ),
+        (
+            quote! { pub fn f(x: f32) -> f32 { match x { _ => 1.0 } } },
+            "a `match` on a `f32`",
+        ),
+        (
+            quote! { pub fn f(b: Blow) -> f32 { match b { _ => 1.0 } } },
+            "a `match` on a `Blow`",
+        ),
+        (
+            quote! { pub fn f(k: impl Fn(f32, f32) -> f32) -> f32 { match k { _ => 1.0 } } },
+            "a `match` chooses by an `enum`",
+        ),
+        (
+            quote! { pub fn f(s: Spot) -> f32 { with s { X } } },
+            "`Spot.element` is a `Element`",
+        ),
+        (
+            quote! { pub fn f(e: Element) -> Element { e } },
+            "an entry whose result holds a `Element`",
+        ),
+        (
+            quote! { pub fn f(b: Blow) -> Blow { b } },
+            "an entry whose result holds a `Element`",
+        ),
+        (
+            quote! { pub fn F(e: Element) -> u32 { 7 } },
+            "a kernel is not known to be a `Element`",
+        ),
+        (
+            quote! { pub fn f(e: Element) -> Rgba { 1.0 } },
+            "a kernel is not known to be a `Element`",
+        ),
+        (
+            quote! { const E: Element = Element::Fire; pub fn f() -> f32 { X } },
+            "is an `f32` or a `usize`",
+        ),
+        (
+            quote! { const E: f32 = Element::Fire; pub fn f() -> f32 { E } },
+            "const",
+        ),
+        (
+            quote! { pub fn f() -> f32 { (0..Element::Storm).map(|i| 1.0).sum() } },
+            "",
+        ),
+        (
+            quote! { struct Side { x: f32 } pub fn f() -> f32 { X } },
+            "`Side` is defined twice",
+        ),
+        (
+            quote! { enum f32 { A } pub fn f() -> f32 { X } },
+            "is a type of the language",
+        ),
+    ];
+    for (body, expected) in cases {
+        let text = refusal(with_enums(body));
+        assert!(
+            text.contains(expected),
+            "expected `{expected}`, got: {text}"
+        );
+    }
+}
+
+/// Each arm is a path of its own: a kernel moves once on each, and is gone
+/// after the `match` if any of them moved it.
+#[test]
+fn a_kernel_moves_once_on_each_arm() {
+    accepted(with_enums(quote! {
+        pub fn f(k: impl Fn(f32, f32) -> f32, e: Element) -> f32 {
+            match e { Element::Fire => drawn(k), Element::Frost => drawn(k), _ => k(X, Y) }
+        }
+    }));
+    for body in [
+        quote! { let a = match e { Element::Fire => drawn(k), _ => 0.0 }; a + k(X, Y) },
+        quote! { let a = match e { Element::Fire => 0.0, _ => drawn(k) }; a + k(X, Y) },
+        quote! { let a = drawn(k); match e { Element::Fire => k(X, Y), _ => a } },
+    ] {
+        let text = refusal(with_enums(quote! {
+            pub fn f(k: impl Fn(f32, f32) -> f32, e: Element) -> f32 { #body }
+        }));
+        assert!(text.contains("E0382"), "got: {text}");
+    }
+    let text = refusal(with_enums(quote! {
+        fn again(e: Element) -> f32 { match e { Element::Fire => f(e), _ => 0.0 } }
+        pub fn f(e: Element) -> f32 { again(e) }
+    }));
+    assert!(text.contains("recursion"), "got: {text}");
+}
+
+/// What a body does with one: name it, choose between two, observe it
+/// elsewhere, keep it, and pass it on.
+#[test]
+fn an_enum_is_a_value() {
+    accepted(with_enums(quote! {
+        fn swapped(e: Element) -> Element {
+            match e { Element::Fire => Element::Frost, Element::Frost => Element::Fire, _ => e }
+        }
+        pub fn f(e: Element, b: Blow) -> f32 {
+            let held: Element = if X < 0.0 { e } else { b.element };
+            let picked = (X < Y).select(held, Element::Storm);
+            let made = Blow { element: swapped(picked), reach: 1.0 };
+            glow(made.element) + glow(e.at(Y, X)) + with (Y, X) { glow(picked) }
+        }
+    }));
 }

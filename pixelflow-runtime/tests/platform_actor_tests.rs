@@ -244,12 +244,12 @@ fn check_demanded_pool<const N: usize>() {
 
     impl<const N: usize> RetinaOps<N> {
         fn surface(size: LogicalSize) -> Surface {
-            Surface::new(
-                WindowId(1),
-                size,
-                PhysicalSize::new(size.width * 2, size.height * 2),
-                2.0,
-            )
+            Surface {
+                id: WindowId(1),
+                logical: size,
+                physical: PhysicalSize::new(size.width * 2, size.height * 2),
+                scale: 2.0,
+            }
         }
     }
 

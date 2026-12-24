@@ -73,7 +73,6 @@ fn get_glyph_from_snapshot(snapshot: &TerminalSnapshot, row: usize, col: usize) 
 }
 
 // asserts screen content and cursor position
-#[allow(clippy::panic_in_result_fn)] // Allow panic in this test helper
 fn assert_screen_state(
     snapshot: &TerminalSnapshot,
     expected_screen: &[&str],

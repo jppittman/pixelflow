@@ -492,7 +492,7 @@ fn the_entrys_args_rebind_a_kernel_it_is_composed_into() {
 /// How far a quotient may sit from its value, relative, at every ISA tier.
 ///
 /// The optimizer may divide through `Recip`, which is an estimate whose
-/// accuracy is the tier's (CLAUDE.md, "Floating point at the edges"):
+/// accuracy is the tier's (AGENTS.md, "Floating point at the edges"):
 /// `rcpps`, AVX2's, is good to about 1.5·2⁻¹² and gives `3 / 4` as
 /// `0.7498169`; AVX-512's `vrcp14ps` happens to be exact on `1/4`; NEON's
 /// `FRECPE` plus one `FRECPS` step is closer than `rcpps`. A quotient pinned

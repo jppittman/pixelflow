@@ -24,6 +24,11 @@ criterion = "0.5"
 name = "dag_vs_arena"
 harness = false
 
+[[bench]]
+name = "applications"
+harness = false
+required-features = ["std"]
+
 [features]
 default = ["std", "hash-memo"]
 std = []

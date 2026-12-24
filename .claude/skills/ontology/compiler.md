@@ -276,7 +276,7 @@
   unrelated `type Budget = [usize; 2]`, the carry budget per register class
   in `pixelflow-codegen/src/emit/regalloc/policy.rs`;
   `2026-09-01-production-budget-determinism.md` (revised 2026-09-08,
-  unpinned 2026-09-29); CLAUDE.md "A kernel built differently on two
+  unpinned 2026-09-29); AGENTS.md "A kernel built differently on two
   machines?".
 
 ### Extraction
@@ -330,7 +330,7 @@
   cost-model-domain J2, `2026-09-08-extraction-witnesses.md`, and
   one-pipeline §1.1, §1.4. Today `extract.rs` calls the tree arm "the
   control arm of the objective A/B", but it is what finds the unrolled term
-  (CL9). CLAUDE.md's `env_extraction_policy()` no longer exists.
+  (CL9).
 
 ### Tie-break
 
@@ -395,7 +395,7 @@
 - **Follows:** the seam's justification "should be revisited rather than
   quietly relied on".
 - **Lives:** `Reranker` (`pixelflow-search/src/egraph/extract.rs`);
-  emit-should-just-emit §4 (JP, 2026-09-12). Today CLAUDE.md "Cost Model and
+  emit-should-just-emit §4 (JP, 2026-09-12). Today AGENTS.md "Cost Model and
   the Guide" still presents the seam as the place for the schedule cost
   model.
 
@@ -509,7 +509,7 @@
   optimizer may still change an answer where none was promised (Min/Max
   commutativity). Interval transfer functions round outward and are
   target-aware.
-- **Lives:** CLAUDE.md "Floating point at the edges" and "Precision is on the
+- **Lives:** AGENTS.md "Floating point at the edges" and "Precision is on the
   table; range is not"; `OpKind::fold_is_platform_specific`
   (`pixelflow-ir/src/kind.rs`);
   `pixelflow-codegen/tests/{transcendental_jit,trig_range_jit}.rs`.
@@ -533,7 +533,7 @@
   renderer's 8-bit form with tolerance, because bit-exact f32 differs across
   ISA tiers. A gate blind to code size needs its own check
   (`glyph_optimization_cost.rs`).
-- **Lives:** CLAUDE.md "CI is the gate"; `.github/workflows`,
+- **Lives:** AGENTS.md "CI is the gate"; `.github/workflows`,
   `scripts/check-*.sh`; `pixelflow-graphics/tests/freetype_oracle.rs`,
   `pixelflow-graphics/tests/glyph_optimization_cost.rs`; one-pipeline §5.
 
@@ -580,7 +580,7 @@
   library ships the records, not the interpretations." Production builds
   must not journal.
 - **Lives:** `pixelflow-search/src/egraph/{provenance,labeler}.rs`
-  (`labeler::Label` still carries the old name); CLAUDE.md "Need rule
+  (`labeler::Label` still carries the old name); AGENTS.md "Need rule
   provenance"; the 2026-09-01 guide-return-to-go plan;
   `scripts/check-provenance-journal-scope.sh`.
 

@@ -29,14 +29,14 @@ You perform small, safe, incremental refactoring. No big rewrites. Each change s
 
 ### Before Starting
 
-1. Run `cargo test --workspace` — Ensure green baseline
+1. Run `cargo test -p <crate>` for the crate you will change — Ensure green baseline
 2. Run `cargo clippy --workspace` — Note existing warnings
 3. Identify ONE specific issue to address
 
 ### During Refactoring
 
 1. Make ONE change
-2. Run tests
+2. Run that crate's tests (`docs/process/TESTING.md`)
 3. If green, commit with descriptive message
 4. If red, revert and investigate
 5. Repeat
@@ -110,7 +110,10 @@ cargo clippy --workspace 2>&1 | grep "warning:"
 ## Key Commands
 
 ```bash
-# Full test suite
+# The crate you are changing: after every change
+cargo test -p <crate>
+
+# The workspace: once, before pushing
 cargo test --workspace
 
 # Clippy with all warnings
@@ -137,15 +140,16 @@ cargo doc --workspace --no-deps
 ## Example Session
 
 ```
-1. cargo test --workspace       # ✅ Green
+1. cargo test -p pixelflow-core # ✅ Green
 2. cargo clippy --workspace     # 3 warnings found
 3. Fix warning 1: unused import
-4. cargo test --workspace       # ✅ Still green
+4. cargo test -p pixelflow-core # ✅ Still green
 5. git commit -m "refactor(pixelflow-core): Remove unused import"
 6. Fix warning 2: needless lifetime
-7. cargo test --workspace       # ✅ Still green
+7. cargo test -p actor-scheduler # ✅ Still green
 8. git commit -m "refactor(actor-scheduler): Remove needless lifetime"
 ...
+9. cargo test --workspace       # ✅ Once, before pushing
 ```
 
 Each commit is atomic and safe to cherry-pick or revert.

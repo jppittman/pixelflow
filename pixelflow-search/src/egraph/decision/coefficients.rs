@@ -137,6 +137,8 @@ rows! {
     Site::Call("linked") => calls.linked,
     Site::SearchColumns => columns.search,
     Site::OrdinaryRows => columns.ordinary,
+    Site::SweepRows(..) => sweep.rows,
+    Site::SweepColumns(..) => sweep.columns,
     Site::Frame(_) => traversal.frame,
     Site::Tile(_) => traversal.tile,
     Site::Temporal(_) => temporal.repeat,
@@ -146,4 +148,9 @@ rows! {
     Site::Activity => temporal.activity,
     Site::OfferPlane => temporal.offer,
     Site::SkipPlane => temporal.skip,
+    Site::Carry(..) => allocation.carry,
+    Site::VectorReserve => allocation.vector_reserve,
+    Site::GeneralReserve => allocation.general_reserve,
+    Site::Evict(_) => allocation.evict,
+    Site::EvictTie(_) => allocation.evict_tie,
 }

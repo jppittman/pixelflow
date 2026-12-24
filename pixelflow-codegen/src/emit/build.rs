@@ -60,6 +60,15 @@ impl<C: Class> Tie<C> {
     pub(super) fn write(&self) -> Value<C> {
         self.write
     }
+
+    /// Retie this definition to overwrite `new_read` in place instead of
+    /// `self.read`, keeping the same defined value.
+    pub(super) fn retie(&self, new_read: Value<C>) -> Self {
+        Self {
+            read: new_read,
+            write: self.write,
+        }
+    }
 }
 
 /// A block minted but not yet entered. Affine; [`Builder::finish`] panics on

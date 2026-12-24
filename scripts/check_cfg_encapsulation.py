@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Enforce platform-cfg encapsulation.
 
-The rule (CLAUDE.md, "Code Style" -> "Platform cfg is encapsulation, not
+The rule (docs/process/STYLE.md, "Platform cfg is encapsulation, not
 sprinkle"): a *platform-predicate* `#[cfg(...)]`, `#[cfg_attr(...)]`, or
 `cfg!(...)` (target_os, target_arch, target_family, target_feature,
 target_pointer_width, target_endian, windows, unix, or a bare arch/os name like

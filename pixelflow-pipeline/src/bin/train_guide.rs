@@ -100,6 +100,9 @@ use pixelflow_pipeline::training::guide_linear::{
     GuideCheckpoint, Model, Record, Sample, auc_roc, auc_roc_within_groups, average_precision,
     op_index_table, rule_index_table, to_sample,
 };
+use pixelflow_pipeline::training::stats::{
+    shuffled_indices, sigmoid, spearman, weighted_bce_grad, weighted_bce_loss,
+};
 use pixelflow_search::egraph::{RuleId, RuleSet};
 
 #[derive(Parser)]
@@ -285,110 +288,8 @@ fn load_jsonl(
 // `Model` (per-rule bias + bag-of-ops linear term + scalar features) also
 // moved to `pixelflow_pipeline::training::guide_linear` — see this file's
 // "Input schema + feature encoding" note above.
-
-/// Numerically stable logistic sigmoid.
-fn sigmoid(z: f32) -> f32 {
-    if z >= 0.0 {
-        1.0 / (1.0 + (-z).exp())
-    } else {
-        let e = z.exp();
-        e / (1.0 + e)
-    }
-}
-
-/// Weighted BCE-with-logits, PyTorch's stable form:
-/// `(1-y)*z + (1 + (pos_weight-1)*y) * (log(1+exp(-|z|)) + max(-z, 0))`.
-/// Used only for the reported loss value; the gradient used for the SGD
-/// step is computed directly from `sigmoid`, not by differentiating this
-/// expression symbolically at each step.
-fn weighted_bce_loss(z: f32, y: f32, pos_weight: f32) -> f32 {
-    let log_weight = 1.0 + (pos_weight - 1.0) * y;
-    (1.0 - y) * z + log_weight * ((-z.abs()).exp().ln_1p() + (-z).max(0.0))
-}
-
-/// `dLoss/dz` for weighted BCE-with-logits: `pos_weight*(p-1)` for a positive
-/// label, `p` for a negative one (derived from `d/dz[-log(sigmoid(z))] =
-/// sigmoid(z)-1` and `d/dz[-log(1-sigmoid(z))] = sigmoid(z)`).
-fn weighted_bce_grad(p: f32, y: f32, pos_weight: f32) -> f32 {
-    if y > 0.5 { pos_weight * (p - 1.0) } else { p }
-}
-
-// ── Deterministic shuffle (same LCG constant `SaturationHead::randomize` uses) ──
-
-fn lcg_next(state: &mut u64) -> u64 {
-    *state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-    *state
-}
-
-/// Fisher-Yates shuffle of `0..n`, seeded deterministically so a training
-/// run's epoch order is reproducible from `--seed` alone.
-fn shuffled_indices(n: usize, seed: u64) -> Vec<usize> {
-    let mut idx: Vec<usize> = (0..n).collect();
-    let mut state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    for i in (1..n).rev() {
-        let r = (lcg_next(&mut state) >> 33) as usize % (i + 1);
-        idx.swap(i, r);
-    }
-    idx
-}
-
-// Ranking metrics (`auc_roc`/`average_precision`) moved to
-// `pixelflow_pipeline::training::guide_linear` (2026-09-02) so
-// `eval_control_guides` (DEV AUC/PR-AUC for the `PerRuleRateGuide` control
-// arm, design doc §5 task 2) scores its table by the exact same formula this
-// binary reports for the linear model — a side-by-side comparison is only
-// honest if both sides are measured the same way.
-
-/// Spearman rank correlation (average-rank tie handling) — shared pattern
-/// with `tightened_labeler_rank.rs`'s `spearman`/`pearson` (kept as a
-/// separate small copy rather than a shared crate helper: no `pixelflow-
-/// pipeline` module holds general-purpose stats helpers today, and lifting
-/// one for two four-line functions is exactly the "abstraction before
-/// subtraction has failed" this codebase's style guide warns against).
-fn spearman(xs: &[f64], ys: &[f64]) -> Option<f64> {
-    assert_eq!(xs.len(), ys.len(), "spearman: mismatched lengths");
-    let n = xs.len();
-    if n < 2 {
-        return None;
-    }
-    let rank = |v: &[f64]| -> Vec<f64> {
-        let mut idx: Vec<usize> = (0..v.len()).collect();
-        idx.sort_by(|&a, &b| v[a].partial_cmp(&v[b]).expect("spearman: NaN input"));
-        let mut ranks = vec![0.0; v.len()];
-        let mut i = 0;
-        while i < idx.len() {
-            let mut j = i;
-            while j + 1 < idx.len() && v[idx[j + 1]] == v[idx[i]] {
-                j += 1;
-            }
-            let avg_rank = ((i + 1) + (j + 1)) as f64 / 2.0;
-            for k in idx.iter().take(j + 1).skip(i) {
-                ranks[*k] = avg_rank;
-            }
-            i = j + 1;
-        }
-        ranks
-    };
-    pearson(&rank(xs), &rank(ys))
-}
-
-fn pearson(xs: &[f64], ys: &[f64]) -> Option<f64> {
-    let n = xs.len() as f64;
-    let mean_x = xs.iter().sum::<f64>() / n;
-    let mean_y = ys.iter().sum::<f64>() / n;
-    let (mut cov, mut vx, mut vy) = (0.0, 0.0, 0.0);
-    for i in 0..xs.len() {
-        let dx = xs[i] - mean_x;
-        let dy = ys[i] - mean_y;
-        cov += dx * dy;
-        vx += dx * dx;
-        vy += dy * dy;
-    }
-    if vx == 0.0 || vy == 0.0 {
-        return None;
-    }
-    Some(cov / (vx.sqrt() * vy.sqrt()))
-}
+// Numerical, shuffle, and correlation helpers live in
+// `pixelflow_pipeline::training::stats`.
 
 /// One rank-based calibration bucket: a slice of samples between two
 /// [`CALIBRATION_QUANTILES`] cut points, ranked by predicted probability.

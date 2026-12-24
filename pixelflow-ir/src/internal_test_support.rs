@@ -13,7 +13,7 @@
 //! `Id` or a `Builder`. Calling one of these teaches a caller nothing about
 //! how a `Dag` is built.
 
-use crate::dag::{Builder, Rooted};
+use crate::dag::{Builder, Id, Rooted};
 
 use crate::kind::OpKind;
 
@@ -26,29 +26,39 @@ pub enum Payload {
     Op(OpKind),
 }
 
+/// How a fixture adds a node.
+#[derive(Clone, Copy)]
+pub enum Consing {
+    /// `Builder::intern`: an equal node is the same node.
+    Interned,
+    /// `Builder::push_unique`: every push is a new node.
+    Unique,
+}
+
+impl Consing {
+    fn push(self, b: &mut Builder<Payload>, value: Payload, kids: &[Id]) -> Id {
+        match self {
+            Self::Interned => b.intern(value, kids),
+            Self::Unique => b.push_unique(value, kids),
+        }
+    }
+}
+
 /// `benches/dag_vs_arena.rs`'s `build/no_sharing` case: `((x*s0 + y*s0) +
 /// (x*s1 + y*s1) + ...)`, N terms, no two subtrees equal — the worst case
-/// for consing. `intern` selects `Builder::intern` vs `Builder::push_unique`
-/// so the bench can compare them.
+/// for consing. `consing` is what the bench compares.
 #[must_use]
-pub fn dag_no_sharing(n: u32, intern: bool) -> Rooted<Payload> {
+pub fn dag_no_sharing(n: u32, consing: Consing) -> Rooted<Payload> {
     let mut b: Builder<Payload> = Builder::with_capacity(6 * n as usize + 4, 0);
-    let push = |b: &mut Builder<Payload>, v: Payload, kids: &[_]| {
-        if intern {
-            b.intern(v, kids)
-        } else {
-            b.push_unique(v, kids)
-        }
-    };
-    let x = push(&mut b, Payload::Var(0), &[]);
-    let y = push(&mut b, Payload::Var(1), &[]);
-    let mut acc = push(&mut b, Payload::Const(0.0f32.to_bits()), &[]);
+    let x = consing.push(&mut b, Payload::Var(0), &[]);
+    let y = consing.push(&mut b, Payload::Var(1), &[]);
+    let mut acc = consing.push(&mut b, Payload::Const(0.0f32.to_bits()), &[]);
     for i in 0..n {
-        let s = push(&mut b, Payload::Const((i as f32 + 1.0).to_bits()), &[]);
-        let xs = push(&mut b, Payload::Op(OpKind::Mul), &[x, s]);
-        let ys = push(&mut b, Payload::Op(OpKind::Mul), &[y, s]);
-        let term = push(&mut b, Payload::Op(OpKind::Add), &[xs, ys]);
-        acc = push(&mut b, Payload::Op(OpKind::Add), &[acc, term]);
+        let s = consing.push(&mut b, Payload::Const((i as f32 + 1.0).to_bits()), &[]);
+        let xs = consing.push(&mut b, Payload::Op(OpKind::Mul), &[x, s]);
+        let ys = consing.push(&mut b, Payload::Op(OpKind::Mul), &[y, s]);
+        let term = consing.push(&mut b, Payload::Op(OpKind::Add), &[xs, ys]);
+        acc = consing.push(&mut b, Payload::Op(OpKind::Add), &[acc, term]);
     }
     b.finish(&[acc])
 }
@@ -58,24 +68,17 @@ pub fn dag_no_sharing(n: u32, intern: bool) -> Rooted<Payload> {
 /// 4-node subtree `(x*c + y*c)` — the caller-doesn't-track-sharing case
 /// `intern` exists to collapse.
 #[must_use]
-pub fn dag_naive_sharing(n: u32, intern: bool) -> Rooted<Payload> {
+pub fn dag_naive_sharing(n: u32, consing: Consing) -> Rooted<Payload> {
     let mut b: Builder<Payload> = Builder::new();
-    let push = |b: &mut Builder<Payload>, v: Payload, kids: &[_]| {
-        if intern {
-            b.intern(v, kids)
-        } else {
-            b.push_unique(v, kids)
-        }
-    };
-    let mut acc = push(&mut b, Payload::Const(0.0f32.to_bits()), &[]);
+    let mut acc = consing.push(&mut b, Payload::Const(0.0f32.to_bits()), &[]);
     for _ in 0..n {
-        let x = push(&mut b, Payload::Var(0), &[]);
-        let y = push(&mut b, Payload::Var(1), &[]);
-        let c = push(&mut b, Payload::Const(1.5f32.to_bits()), &[]);
-        let xs = push(&mut b, Payload::Op(OpKind::Mul), &[x, c]);
-        let ys = push(&mut b, Payload::Op(OpKind::Mul), &[y, c]);
-        let d = push(&mut b, Payload::Op(OpKind::Add), &[xs, ys]);
-        acc = push(&mut b, Payload::Op(OpKind::Add), &[acc, d]);
+        let x = consing.push(&mut b, Payload::Var(0), &[]);
+        let y = consing.push(&mut b, Payload::Var(1), &[]);
+        let c = consing.push(&mut b, Payload::Const(1.5f32.to_bits()), &[]);
+        let xs = consing.push(&mut b, Payload::Op(OpKind::Mul), &[x, c]);
+        let ys = consing.push(&mut b, Payload::Op(OpKind::Mul), &[y, c]);
+        let d = consing.push(&mut b, Payload::Op(OpKind::Add), &[xs, ys]);
+        acc = consing.push(&mut b, Payload::Op(OpKind::Add), &[acc, d]);
     }
     b.finish(&[acc])
 }

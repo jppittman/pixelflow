@@ -1,7 +1,7 @@
 //! `exp` and `exp2` stay finite and monotone as they run through the exponent
 //! clamp.
 //!
-//! CLAUDE.md, "Floating point at the edges": `exp` and `exp2` saturate past
+//! AGENTS.md, "Floating point at the edges": `exp` and `exp2` saturate past
 //! ±126 exponents rather than overflowing to `inf`. The exact saturated values
 //! (`2^126` above the clamp, `2^-126` below it) are pinned bit for bit in
 //! `transcendental_jit.rs`. What that file does not pin is the sweep: as the

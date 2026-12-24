@@ -1,0 +1,487 @@
+//! Backprop PGO v2 — Experiment 15: Neural-Priced Self-Hosted Tropical Global Refinement
+//!
+//! Head-to-head shootout comparing:
+//! 1. `Source`          — Programmer's original factorization (4,096-pixel reference)
+//! 2. `Prod DP`         — Merged Production DP (host platform prices + shared DAG and critical path)
+//! 3. `Exp13 Global`    — 3-pass synchronous per-class gradient reselection + cycle repair + prefix split
+//! 4. `Exp13 Seq(k=8)`  — Top-8 singleton hill climbing (`max_steps = 16`)
+//! 5. `Exp15 Trop(Src)` — 3-pass Neural-Priced Self-Hosted Tropical Global (8 parallel trust-region
+//!    lanes in PixelFlow's PR #1622 `UMin` + `UAddSat` JIT), starting from Source
+//! 6. `Exp15 Trop(DP)`  — Same self-hosted tropical solver warm-started from Production DP
+//!
+//! All treatments run on the **exact same frozen saturated e-graphs** (12 strictly held-out
+//! shaders) and the **exact same trained `CircuitMatrixEvaluator`** (trained on 15 strictly
+//! disjoint programs), with randomized interleaved 64×64 2D lattice hardware timings and full
+//! 4,096-pixel numerical checks.
+//!
+//! Run:
+//!   `cargo run --release -p pixelflow-pipeline --example exp15_neural_tropical_refinement`
+
+use std::io::{self, Write};
+use std::time::Instant;
+
+use pixelflow_ir::{ExprArena, ExprId, LatticeShape};
+use pixelflow_pipeline::bitsliced_extract::BitSlicedEGraph;
+use pixelflow_pipeline::circuit_eval::{CircuitMatrixCircuitEval, RefreshMode};
+use pixelflow_pipeline::factor_pgo::{KernelSummaryCache, OpVocab};
+use pixelflow_pipeline::finite_compiler_passes::{SelfHostedTropicalSlackEngine, SlackCapacity};
+use pixelflow_pipeline::global_refinement::{
+    CompactGraphView, GlobalRefinementConfig, ProductionBaseline, ScreeningPolicy,
+    SequentialConfig, run_global_refinement, run_sequential_refinement,
+};
+use pixelflow_pipeline::jit_bench::BenchSession;
+use pixelflow_pipeline::self_hosted_engine::SelfHostedMoveScreener;
+use pixelflow_pipeline::tropical_refinement::{
+    DEFAULT_TRUST_REGION_LANES, TropicalProblem, TropicalRefinementConfig,
+    run_tropical_global_refinement,
+};
+
+#[path = "support/lattice_fixtures.rs"]
+mod lattice_fixtures;
+
+#[path = "support/lattice_training.rs"]
+mod lattice_training;
+use lattice_training::{TRAIN_EPOCHS, build_training_programs, train_disjoint_value_model};
+
+const LATTICE_W: u32 = 64;
+const LATTICE_H: u32 = 64;
+
+const INTERLEAVED_ROUNDS: usize = 9;
+
+#[path = "support/lattice_table.rs"]
+mod lattice_table;
+use lattice_table::{InterleavedTiming, bench_interleaved_pool};
+
+struct EvalShader {
+    name: &'static str,
+    orig_arena: ExprArena,
+    orig_root: ExprId,
+    prod_dp_arena: ExprArena,
+    prod_dp_root: ExprId,
+    prod_dp_sigma: Vec<usize>,
+    view: CompactGraphView,
+    bs: BitSlicedEGraph,
+    witness_sigma: Vec<usize>,
+}
+
+fn main() {
+    let mut session = BenchSession::new();
+    let shape = LatticeShape::new([LATTICE_W, LATTICE_H]);
+    let vocab = OpVocab::build();
+    let cache = KernelSummaryCache::new();
+
+    println!(
+        "=== Backprop PGO v2 — Experiment 15: Neural-Priced Self-Hosted Tropical Global Refinement ===\n"
+    );
+
+    // 1. Train frozen evaluator on strictly disjoint 15-program corpus (identical to Exp 13).
+    let (trained_eval, n_pairs, train_s) = train_disjoint_value_model(
+        &mut session,
+        2026_0013,
+        &build_training_programs(),
+        &vocab,
+        shape,
+    );
+    println!(
+        "[Train]    15 strictly disjoint programs -> {} pairs, {} epochs in {:.2}s.",
+        n_pairs, TRAIN_EPOCHS, train_s
+    );
+    let ce = CircuitMatrixCircuitEval {
+        eval: &trained_eval,
+        vocab: &vocab,
+        cache: &cache,
+    };
+
+    // 2. Build 12 strictly held-out evaluation shaders & freeze ONE saturated e-graph per shader.
+    let raw_suite = lattice_fixtures::evaluation().map(|(name, _, k)| (name, k));
+
+    let mut shaders: Vec<EvalShader> = Vec::with_capacity(raw_suite.len());
+    for (name, k) in raw_suite {
+        let mut orig_arena = ExprArena::new();
+        let orig_root = orig_arena.splice_term(k.term());
+
+        let ProductionBaseline {
+            graph: frozen_egraph,
+            witness: ins,
+            arena: prod_dp_arena,
+            root: prod_dp_root,
+            selected: dp_ex,
+            ..
+        } = ProductionBaseline::measure(orig_arena.term(orig_root), shape)
+            .unwrap_or_else(|e| panic!("production declined {name}: {e:?}"));
+        let root_class = ins.root;
+
+        let view = CompactGraphView::try_from_egraph(
+            &frozen_egraph,
+            root_class,
+            orig_arena.uniforms().to_vec(),
+        )
+        .unwrap();
+        let bs = view.to_bitsliced_topology();
+        let comp = view.deterministic_acyclic_completion();
+        let (witness_sigma, _) = view.witness_from_inserted(&ins, &frozen_egraph, &comp);
+        let prod_dp_sigma = view.sigma_from_optimized(&dp_ex, &comp);
+
+        shaders.push(EvalShader {
+            name,
+            orig_arena,
+            orig_root,
+            prod_dp_arena,
+            prod_dp_root,
+            prod_dp_sigma,
+            view,
+            bs,
+            witness_sigma,
+        });
+    }
+
+    // 3. Cold AOT compile of both self-hosted engines ONCE for the entire 12-shader suite.
+    let t_scr = Instant::now();
+    let mut screener = SelfHostedMoveScreener::compile(512);
+    let scr_aot_ms = t_scr.elapsed().as_secs_f64() * 1e3;
+
+    let bs_refs: Vec<&BitSlicedEGraph> = shaders.iter().map(|s| &s.bs).collect();
+    let cap = SlackCapacity::for_egraphs(&bs_refs, DEFAULT_TRUST_REGION_LANES.len());
+    let t_trop = Instant::now();
+    let mut tropical_engine = SelfHostedTropicalSlackEngine::compile(cap);
+    let trop_aot_ms = t_trop.elapsed().as_secs_f64() * 1e3;
+    let ir_trace = tropical_engine.ir_trace();
+    let addrs_before = tropical_engine.resident_entry_addrs();
+
+    println!(
+        "[Cold AOT] SelfHostedMoveScreener(512): {:.2} ms | SelfHostedTropicalSlackEngine(8 lanes): {:.2} ms",
+        scr_aot_ms, trop_aot_ms
+    );
+    println!("[IR Trace] Tropical engine PR #1622 ops: {:?}\n", ir_trace);
+    io::stdout().flush().expect("flushing benchmark output");
+
+    let exp13_global_cfg = GlobalRefinementConfig {
+        max_passes: 3,
+        refresh_mode: RefreshMode::Incremental,
+        screening: ScreeningPolicy::Gradient,
+        split_rejected_batch: true,
+        accept_tol: 1e-6,
+    };
+    let exp13_seq_cfg = SequentialConfig {
+        verify_k: 8,
+        max_steps: 16,
+        refresh_mode: RefreshMode::Incremental,
+        screening: ScreeningPolicy::Gradient,
+        accept_tol: 1e-6,
+    };
+    let trop_cfg = TropicalRefinementConfig {
+        max_passes: 3,
+        lanes: DEFAULT_TRUST_REGION_LANES.to_vec(),
+        cost_scale: 512.0,
+        accept_tol: 1e-6,
+        refresh_mode: RefreshMode::Incremental,
+        compute_slack_census: false,
+    };
+
+    // =========================================================================
+    // TABLE 1: Surrogate Cost Optimization & Phase Breakdown (Trained Weights)
+    // =========================================================================
+    println!("{}", "=".repeat(134));
+    println!(
+        "TABLE 1 — SURROGATE OPTIMIZATION QUALITY (Trained Weights, 3 Passes on Frozen E-Graphs)"
+    );
+    println!("{}", "=".repeat(134));
+    println!(
+        "{:<22} {:>4} {:>5} {:>8} {:>9} {:>9} {:>9} {:>7} {:>4} {:>5} {:>5} {:>6} {:>7} {:>7} {:>7}",
+        "Shader",
+        "Cls",
+        "Nodes",
+        "InitS",
+        "Exp13G%",
+        "Exp13S%",
+        "Exp15T%",
+        "15vs13G",
+        "Cyc",
+        "Edits",
+        "VLn",
+        "RepMs",
+        "JitMs",
+        "VerMs",
+        "TotMs"
+    );
+
+    let mut total_lane_wins_src = vec![0usize; DEFAULT_TRUST_REGION_LANES.len()];
+    let mut total_lane_wins_dp = vec![0usize; DEFAULT_TRUST_REGION_LANES.len()];
+    let mut total_overshot_rescues_src = 0usize;
+    let mut solver_misses = 0usize;
+    let mut total_accepted_passes_src = 0usize;
+    let mut total_cycles = 0usize;
+    let mut sum_init_s = 0.0f64;
+    let mut sum_exp13g_s = 0.0f64;
+    let mut sum_exp13s_s = 0.0f64;
+    let mut sum_exp15t_s = 0.0f64;
+    let mut sum_exp13g_ms = 0.0f64;
+    let mut sum_exp13s_ms = 0.0f64;
+    let mut sum_exp15t_ms = 0.0f64;
+
+    // Collect materialized variants per shader for Table 2 hardware benchmarking.
+    let mut hw_rows: Vec<(&'static str, Vec<InterleavedTiming>)> =
+        Vec::with_capacity(shaders.len());
+
+    for (sidx, sh) in shaders.iter().enumerate() {
+        let mut r_g = run_global_refinement(
+            &sh.view,
+            sh.witness_sigma.clone(),
+            &ce,
+            exp13_global_cfg,
+            Some(&mut screener),
+        );
+        let mut r_s = run_sequential_refinement(
+            &sh.view,
+            sh.witness_sigma.clone(),
+            &ce,
+            exp13_seq_cfg,
+            Some(&mut screener),
+        );
+        let misses_before = pixelflow_codegen::jit_cache::stats().misses;
+        let mut r_t = run_tropical_global_refinement(
+            TropicalProblem {
+                view: &sh.view,
+                bs: &sh.bs,
+                initial_sigma: sh.witness_sigma.clone(),
+            },
+            &ce,
+            &mut tropical_engine,
+            &trop_cfg,
+        );
+        let mut r_t_dp = run_tropical_global_refinement(
+            TropicalProblem {
+                view: &sh.view,
+                bs: &sh.bs,
+                initial_sigma: sh.prod_dp_sigma.clone(),
+            },
+            &ce,
+            &mut tropical_engine,
+            &trop_cfg,
+        );
+
+        solver_misses += pixelflow_codegen::jit_cache::stats().misses - misses_before;
+
+        let pct = |final_c: f64, init_c: f64| 100.0 * (final_c - init_c) / init_c.max(1e-9);
+        let p13g = pct(r_g.final_cost, r_g.initial_cost);
+        let p13s = pct(r_s.final_cost, r_s.initial_cost);
+        let p15t = pct(r_t.final_cost, r_t.initial_cost);
+        let delta_15_vs_13g = 100.0 * (r_t.final_cost - r_g.final_cost) / r_g.final_cost.max(1e-9);
+
+        let cyc: usize = r_t.passes.iter().map(|p| p.cycles_detected).sum();
+        let edits: usize = r_t
+            .passes
+            .iter()
+            .filter(|p| p.accepted)
+            .map(|p| p.simultaneous_changes)
+            .sum();
+        let rep_ms: f64 = r_t.passes.iter().map(|p| p.reprice_us).sum::<f64>() / 1e3;
+        let jit_ms: f64 = r_t.passes.iter().map(|p| p.tropical_jit_us).sum::<f64>() / 1e3;
+        let ver_ms: f64 = r_t.passes.iter().map(|p| p.verify_us).sum::<f64>() / 1e3;
+        let opt_pct = r_t.passes.first().map_or(0usize, |p| p.valid_lanes);
+
+        total_cycles += cyc;
+        sum_init_s += r_t.initial_cost;
+        sum_exp13g_s += r_g.final_cost;
+        sum_exp13s_s += r_s.final_cost;
+        sum_exp15t_s += r_t.final_cost;
+        sum_exp13g_ms += r_g.total_us / 1e3;
+        sum_exp13s_ms += r_s.total_us / 1e3;
+        sum_exp15t_ms += r_t.total_us / 1e3;
+
+        for (l, &cnt) in r_t.lane_win_counts.iter().enumerate() {
+            total_lane_wins_src[l] += cnt;
+        }
+        for (l, &cnt) in r_t_dp.lane_win_counts.iter().enumerate() {
+            total_lane_wins_dp[l] += cnt;
+        }
+        for p in &r_t.passes {
+            if p.accepted {
+                total_accepted_passes_src += 1;
+                if p.unconstrained_overshot {
+                    total_overshot_rescues_src += 1;
+                }
+            }
+        }
+
+        println!(
+            "{:<22} {:>4} {:>5} {:>8.2} {:>+8.2}% {:>+8.2}% {:>+8.2}% {:>+6.2}% {:>4} {:>5} {:>4}/8 {:>6.2} {:>7.2} {:>7.2} {:>7.2}",
+            sh.name,
+            sh.view.num_classes(),
+            sh.bs.num_nodes(),
+            r_t.initial_cost,
+            p13g,
+            p13s,
+            p15t,
+            delta_15_vs_13g,
+            cyc,
+            edits,
+            opt_pct,
+            rep_ms,
+            jit_ms,
+            ver_ms,
+            r_t.total_us / 1e3
+        );
+        io::stdout().flush().expect("flushing benchmark output");
+
+        let (a_g, id_g) = r_g.materialize_once();
+        let (a_s, id_s) = r_s.materialize_once();
+        let (a_t, id_t) = r_t.materialize_once();
+        let (a_tdp, id_tdp) = r_t_dp.materialize_once();
+
+        let variants = vec![
+            (sh.orig_arena.clone(), sh.orig_root),
+            (sh.prod_dp_arena.clone(), sh.prod_dp_root),
+            (a_g, id_g),
+            (a_s, id_s),
+            (a_t, id_t),
+            (a_tdp, id_tdp),
+        ];
+        let timings = bench_interleaved_pool(
+            &mut session,
+            &variants,
+            shape,
+            0x1500_0000 + sidx as u64,
+            INTERLEAVED_ROUNDS,
+        );
+        hw_rows.push((sh.name, timings));
+    }
+
+    println!("{}", "-".repeat(134));
+    println!(
+        "{:<22} {:>10} {:>8.2} {:>+8.2}% {:>+8.2}% {:>+8.2}% {:>+6.2}% {:>4}  | Compile ms: Exp13G={:.2}  Exp13S={:.2}  Exp15T={:.2}",
+        "TOTAL (12 shaders)",
+        "",
+        sum_init_s,
+        100.0 * (sum_exp13g_s - sum_init_s) / sum_init_s,
+        100.0 * (sum_exp13s_s - sum_init_s) / sum_init_s,
+        100.0 * (sum_exp15t_s - sum_init_s) / sum_init_s,
+        100.0 * (sum_exp15t_s - sum_exp13g_s) / sum_exp13g_s,
+        total_cycles,
+        sum_exp13g_ms,
+        sum_exp13s_ms,
+        sum_exp15t_ms
+    );
+
+    assert_eq!(
+        addrs_before,
+        tropical_engine.resident_entry_addrs(),
+        "resident solver entry addresses changed"
+    );
+    assert_eq!(
+        total_cycles, 0,
+        "Tropical argmin extraction must produce zero cycles!"
+    );
+
+    // =========================================================================
+    // TABLE 2: Real Hardware Execution Shootout (64×64 Interleaved Pass B)
+    // =========================================================================
+    println!("\n{}", "=".repeat(134));
+    println!(
+        "TABLE 2 — REAL HARDWARE EXECUTION (64×64 Lattice, {} Interleaved Rounds, Median ns/px [IQR])",
+        INTERLEAVED_ROUNDS
+    );
+    println!("{}", "=".repeat(134));
+    println!(
+        "{:<22} {:>13} {:>13} {:>13} {:>13} {:>13} {:>13} {:>10}",
+        "Shader",
+        "Source",
+        "Prod DP",
+        "Exp13 Global",
+        "Exp13 Seq8",
+        "Exp15 Trop",
+        "Exp15 Tr(DP)",
+        "MaxRelErr"
+    );
+
+    let mut sums = [0.0f64; 6];
+    let mut worst_rel = 0.0f32;
+    let mut total_nonfinite = 0usize;
+
+    for (name, timings) in &hw_rows {
+        let mut row_rel = 0.0f32;
+        for (i, t) in timings.iter().enumerate() {
+            sums[i] += t.median_ns;
+            row_rel = row_rel.max(t.num.max_rel);
+            total_nonfinite += t.num.nonfinite_mismatches;
+        }
+        worst_rel = worst_rel.max(row_rel);
+        println!(
+            "{:<22} {:>7.3}[{:>4.2}] {:>7.3}[{:>4.2}] {:>7.3}[{:>4.2}] {:>7.3}[{:>4.2}] {:>7.3}[{:>4.2}] {:>7.3}[{:>4.2}] {:>10.2e}",
+            name,
+            timings[0].median_ns,
+            timings[0].iqr_ns,
+            timings[1].median_ns,
+            timings[1].iqr_ns,
+            timings[2].median_ns,
+            timings[2].iqr_ns,
+            timings[3].median_ns,
+            timings[3].iqr_ns,
+            timings[4].median_ns,
+            timings[4].iqr_ns,
+            timings[5].median_ns,
+            timings[5].iqr_ns,
+            row_rel
+        );
+    }
+    println!("{}", "-".repeat(134));
+    println!(
+        "{:<22} {:>13.3} {:>13.3} {:>13.3} {:>13.3} {:>13.3} {:>13.3} {:>10.2e}",
+        "SUM (12 shaders)", sums[0], sums[1], sums[2], sums[3], sums[4], sums[5], worst_rel
+    );
+    println!(
+        "{:<22} {:>13} {:>+12.2}% {:>+12.2}% {:>+12.2}% {:>+12.2}% {:>+12.2}%  nonfinite={}",
+        "vs Source",
+        "0.00%",
+        100.0 * (sums[1] - sums[0]) / sums[0],
+        100.0 * (sums[2] - sums[0]) / sums[0],
+        100.0 * (sums[3] - sums[0]) / sums[0],
+        100.0 * (sums[4] - sums[0]) / sums[0],
+        100.0 * (sums[5] - sums[0]) / sums[0],
+        total_nonfinite
+    );
+    println!(
+        "{:<22} {:>+12.2}% {:>13} {:>+12.2}% {:>+12.2}% {:>+12.2}% {:>+12.2}%",
+        "vs Prod DP",
+        100.0 * (sums[0] - sums[1]) / sums[1],
+        "0.00%",
+        100.0 * (sums[2] - sums[1]) / sums[1],
+        100.0 * (sums[3] - sums[1]) / sums[1],
+        100.0 * (sums[4] - sums[1]) / sums[1],
+        100.0 * (sums[5] - sums[1]) / sums[1],
+    );
+
+    // =========================================================================
+    // TABLE 3: 8-Lane Trust-Region Telemetry
+    // =========================================================================
+    println!("\n{}", "=".repeat(92));
+    println!("TABLE 3 — 8-LANE TRUST-REGION & SHARING TELEMETRY (Zero Recompilation Verified)");
+    println!("{}", "=".repeat(92));
+    println!(
+        "{:<4} {:<14} {:>6} {:>8} {:>8} {:>12} {:>12}",
+        "Lane", "Label", "alpha", "lambda", "Amort?", "Wins(Src)", "Wins(DP)"
+    );
+    for (l, spec) in DEFAULT_TRUST_REGION_LANES.iter().enumerate() {
+        println!(
+            "{:<4} {:<14} {:>6.2} {:>8.2} {:>8} {:>12} {:>12}",
+            l,
+            spec.label,
+            spec.alpha,
+            spec.lambda_rel,
+            if spec.amortize_sharing {
+                "1/use"
+            } else {
+                "tree"
+            },
+            total_lane_wins_src[l],
+            total_lane_wins_dp[l]
+        );
+    }
+    println!(
+        "\nTrust-region rescues (from Source): unconstrained `grad_free` overshot on {}/{} accepted passes and a damped/amortized lane rescued the pass.",
+        total_overshot_rescues_src, total_accepted_passes_src
+    );
+    println!(
+        "Resident entry addresses unchanged. New JIT cache keys during the 24 refinement runs = {solver_misses}."
+    );
+}

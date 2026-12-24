@@ -25,7 +25,6 @@ Start with [Denotation](DENOTATION.md) for the meaning of an expression and the 
 | [Lowering](../pixelflow-compiler/src/lower/intent.md) | One walk over checked entries with a construction site for each stage |
 | [Macro emission](../pixelflow-compiler/src/emit/intent.md) | Rust constructors and the interface exposed to callers |
 | [Stage tests](../pixelflow-compiler/src/tests/intent.md) | Internal checks at pass boundaries |
-| [Integration comparisons](../pixelflow-compiler/tests/common/intent.md) | Public macro expressions and sample comparisons |
 | [pixelflow-ir](../pixelflow-ir/intent.md) | Immutable DAG, signatures, argument identity, binders, linking and spatial dependencies |
 
 ## Equivalence and cost

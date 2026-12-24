@@ -388,7 +388,7 @@ pub fn build_rule_set(spec: &RuleSetSpec) -> Result<Vec<Box<dyn Rewrite>>, RuleS
 ///
 /// The three v3 base-only orders (`OrderMatchedBase`/`Shuffled`/
 /// `StaticReorder`) do not define a meaning for an inflated (`total > 62`)
-/// list — per CLAUDE.md's "no silent failures," a caller that reaches this
+/// list — per AGENTS.md's "no silent failures," a caller that reaches this
 /// function with one of them gets a loud panic, not a silently-ignored no-op.
 fn apply_order(rules: &mut [Box<dyn Rewrite>], order: RuleOrder) {
     match order {
@@ -476,7 +476,7 @@ pub struct DuplicateRule {
 impl DuplicateRule {
     #[must_use]
     pub fn new(inner: Box<dyn Rewrite>, copy: usize) -> Self {
-        let name = format!("{}#dup{copy}", inner.name());
+        let name = format!("{}#dup{copy}", inner.instance_name());
         Self { inner, name }
     }
 }
@@ -484,6 +484,9 @@ impl DuplicateRule {
 impl Rewrite for DuplicateRule {
     fn name(&self) -> &str {
         &self.name
+    }
+    fn specialization(&self) -> Option<pixelflow_ir::OpKind> {
+        self.inner.specialization()
     }
     fn root_shapes(&self) -> RootShapes {
         self.inner.root_shapes()
@@ -752,6 +755,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn generated_rule_ids_preserve_their_operands() {
+        use crate::egraph::RuleSet;
+
+        for spec in ["dup:248:append", "comp:248:append", "new:95"] {
+            let spec = RuleSetSpec::parse(spec).expect("registered arm");
+            let rules = RuleSet::new(build_rule_set(&spec).expect("build registered arm"));
+            for pos in rules.indices() {
+                let id = rules.id(pos);
+                assert_eq!(
+                    rules.index_of(id),
+                    Some(pos.get()),
+                    "ambiguous {spec:?} rule {}",
+                    crate::egraph::rule_label(rules.rule(pos))
+                );
+            }
+        }
+    }
+
+    #[test]
     fn parse_accepts_the_documented_forms() {
         assert_eq!(RuleSetSpec::parse("base").unwrap().mode, None);
         let d = RuleSetSpec::parse("dup:124").unwrap();
@@ -863,49 +885,6 @@ mod tests {
             dup.lhs_template(&mut a).is_some(),
             fresh.lhs_template(&mut b).is_some()
         );
-    }
-
-    #[test]
-    fn composition_pool_is_nonempty_and_deterministic() {
-        let base = all_rules();
-        let pool_a = composition_pool(&base, COMPOSITION_SEED);
-        let pool_b = composition_pool(&base, COMPOSITION_SEED);
-        assert!(
-            !pool_a.is_empty(),
-            "expected at least one valid composition"
-        );
-        assert_eq!(
-            pool_a.len(),
-            pool_b.len(),
-            "same seed must give the same pool size"
-        );
-        for (x, y) in pool_a.iter().zip(pool_b.iter()) {
-            assert_eq!(x.a_idx, y.a_idx);
-            assert_eq!(x.b_idx, y.b_idx);
-            assert_eq!(x.position, y.position);
-        }
-    }
-
-    #[test]
-    fn composition_rule_set_grid_never_pads() {
-        let pool_size = composition_pool(&all_rules(), COMPOSITION_SEED).len();
-        for &(total, inflation) in COMPOSITION_GRID {
-            let result = build_rule_set(&RuleSetSpec {
-                mode: Some(InflationMode::Compositions),
-                total,
-                order: RuleOrder::Interleave(DEFAULT_INTERLEAVE_SEED),
-            });
-            if inflation <= pool_size {
-                let rules = result.unwrap_or_else(|e| panic!("comp:{total} should build: {e}"));
-                assert_eq!(rules.len(), total);
-            } else {
-                assert!(
-                    result.is_err(),
-                    "comp:{total} needs {inflation} compositions but the pool has only \
-                     {pool_size} — must error, never pad"
-                );
-            }
-        }
     }
 
     #[test]
@@ -1038,110 +1017,9 @@ mod tests {
         assert_eq!(RuleSetSpec::parse("base").unwrap().order, RuleOrder::Append);
     }
 
-    /// The full v2 grid's fingerprints, pinned — both orders, every
-    /// realized `|R|` point of modes (i)/(ii). These are the exact values in
-    /// `docs/archive/plans/2026-09-01-phase3-round2-registration-v2.md` §2; a change
-    /// here (a rule added/removed/reordered upstream, a shuffle change) must
-    /// change this test AND that table together, never silently drift apart.
-    /// `_app` reproduces v1's committed fingerprints exactly (the append
-    /// order is unchanged code); `_int` is v2's new default order.
-    #[test]
-    fn v2_grid_fingerprints_are_pinned() {
-        fn fp(mode: InflationMode, total: usize, order: RuleOrder) -> RuleSetFingerprint {
-            let rules = build_rule_set(&RuleSetSpec {
-                mode: Some(mode),
-                total,
-                order,
-            })
-            .unwrap_or_else(|e| panic!("{mode}:{total} under {order:?} should build: {e}"));
-            rule_set_fingerprint(&rules)
-        }
-        let interleave = RuleOrder::Interleave(DEFAULT_INTERLEAVE_SEED);
-        let dup = InflationMode::Duplicates;
-        let comp = InflationMode::Compositions;
-
-        assert_eq!(fp(dup, 93, interleave).0, 0x83e6_10e3_3e78_2a68);
-        assert_eq!(fp(dup, 93, RuleOrder::Append).0, 0xfdd6_1724_6eb9_8590);
-        assert_eq!(fp(dup, 124, interleave).0, 0xb207_aa33_1bb6_25ab);
-        assert_eq!(fp(dup, 124, RuleOrder::Append).0, 0x87fe_fd5a_6357_5175);
-        assert_eq!(fp(dup, 186, interleave).0, 0x3a00_c565_900b_48e6);
-        assert_eq!(fp(dup, 186, RuleOrder::Append).0, 0x37a4_c537_606a_549b);
-        assert_eq!(fp(dup, 248, interleave).0, 0x43c4_3d76_4ef7_f76b);
-        assert_eq!(fp(dup, 248, RuleOrder::Append).0, 0x809a_0f52_b61f_e6c0);
-
-        assert_eq!(fp(comp, 93, interleave).0, 0xa175_ce9c_a554_cc64);
-        assert_eq!(fp(comp, 93, RuleOrder::Append).0, 0x90fc_9d0a_8a42_5880);
-        assert_eq!(fp(comp, 124, interleave).0, 0x4f97_9d02_3b7e_8b7c);
-        assert_eq!(fp(comp, 124, RuleOrder::Append).0, 0x178b_0fb7_263c_8921);
-        assert_eq!(fp(comp, 186, interleave).0, 0x56c4_bed1_e6d4_31ca);
-        assert_eq!(fp(comp, 186, RuleOrder::Append).0, 0xa3b1_a097_f689_0d3e);
-        assert_eq!(fp(comp, 248, interleave).0, 0x2b32_41f0_11e1_2ac8);
-        assert_eq!(fp(comp, 248, RuleOrder::Append).0, 0xa237_6877_fef0_fce1);
-
-        let new_rules = InflationMode::NewRules;
-        assert_eq!(fp(new_rules, 95, interleave).0, 0x113c_ca49_c99c_c850);
-        assert_eq!(
-            fp(new_rules, 95, RuleOrder::Append).0,
-            0x4f4a_4cbd_2e4f_89cb
-        );
-    }
-
     // ========================================================================
     // v3: base-only orders (registration-v3 §6b)
     // ========================================================================
-
-    #[test]
-    fn order_matched_base_is_the_interleaved_subsequence_and_mode_independent() {
-        // The base rules' relative order inside `order_matched_base(seed,
-        // total)` must equal their relative order inside the FULL
-        // Interleave(seed) vector at that total — checked against BOTH dup
-        // and comp at the same total, proving the mode-independence claim in
-        // `order_matched_base`'s doc comment (fisher_yates permutes by
-        // length only, never content).
-        let seed = DEFAULT_INTERLEAVE_SEED;
-        let base_names: HashSet<String> =
-            all_rules().iter().map(|r| r.name().to_string()).collect();
-        for total in [93usize, 124, 186, 248] {
-            let matched = order_matched_base(seed, total);
-            assert_eq!(
-                matched.len(),
-                62,
-                "order_matched_base(_, {total}) must return exactly the base-62"
-            );
-            let matched_names: Vec<String> = matched.iter().map(|r| r.name().to_string()).collect();
-            assert_eq!(
-                matched_names.iter().cloned().collect::<HashSet<_>>(),
-                base_names,
-                "order_matched_base must be a permutation of the base-62, never a different set"
-            );
-
-            for (mode, dup_or_comp) in [
-                (InflationMode::Duplicates, "dup"),
-                (InflationMode::Compositions, "comp"),
-            ] {
-                let full = build_rule_set(&RuleSetSpec {
-                    mode: Some(mode),
-                    total,
-                    order: RuleOrder::Interleave(seed),
-                })
-                .unwrap_or_else(|e| panic!("{dup_or_comp}:{total} should build: {e}"));
-                // Duplicates carry a "#dup<N>" suffix and compositions carry
-                // their own synthesized names — neither is a base name, so
-                // filtering by exact membership in `base_names` keeps only
-                // the true base rules, in their post-shuffle order.
-                let full_base_subsequence: Vec<String> = full
-                    .iter()
-                    .map(|r| r.name().to_string())
-                    .filter(|n| base_names.contains(n.as_str()))
-                    .collect();
-                assert_eq!(
-                    full_base_subsequence, matched_names,
-                    "order_matched_base({seed}, {total}) must equal the base subsequence of \
-                     Interleave({seed}) applied to {dup_or_comp}:{total}"
-                );
-            }
-        }
-    }
 
     #[test]
     #[should_panic(expected = "must be >= the base rule count")]
@@ -1271,5 +1149,159 @@ mod tests {
         let mut rules = all_rules();
         rules.push(Box::new(DuplicateRule::new(all_rules().remove(0), 1)));
         apply_order(&mut rules, RuleOrder::Shuffled(1));
+    }
+
+    /// The full v2 grid's fingerprints, pinned — both orders, every
+    /// realized `|R|` point of modes (i)/(ii). These are the exact values in
+    /// `docs/archive/plans/2026-09-01-phase3-round2-registration-v2.md` §2; a change
+    /// here (a rule added/removed/reordered upstream, a shuffle change) must
+    /// change this test AND that table together, never silently drift apart.
+    /// `_app` reproduces v1's committed fingerprints exactly (the append
+    /// order is unchanged code); `_int` is v2's new default order.
+    #[test]
+    fn v2_grid_fingerprints_are_pinned() {
+        fn fp(mode: InflationMode, total: usize, order: RuleOrder) -> RuleSetFingerprint {
+            let rules = build_rule_set(&RuleSetSpec {
+                mode: Some(mode),
+                total,
+                order,
+            })
+            .unwrap_or_else(|e| panic!("{mode}:{total} under {order:?} should build: {e}"));
+            rule_set_fingerprint(&rules)
+        }
+        let interleave = RuleOrder::Interleave(DEFAULT_INTERLEAVE_SEED);
+        let dup = InflationMode::Duplicates;
+        let comp = InflationMode::Compositions;
+
+        assert_eq!(fp(dup, 93, interleave).0, 0x83e6_10e3_3e78_2a68);
+        assert_eq!(fp(dup, 93, RuleOrder::Append).0, 0xfdd6_1724_6eb9_8590);
+        assert_eq!(fp(dup, 124, interleave).0, 0xb207_aa33_1bb6_25ab);
+        assert_eq!(fp(dup, 124, RuleOrder::Append).0, 0x87fe_fd5a_6357_5175);
+        assert_eq!(fp(dup, 186, interleave).0, 0x3a00_c565_900b_48e6);
+        assert_eq!(fp(dup, 186, RuleOrder::Append).0, 0x37a4_c537_606a_549b);
+        assert_eq!(fp(dup, 248, interleave).0, 0x43c4_3d76_4ef7_f76b);
+        assert_eq!(fp(dup, 248, RuleOrder::Append).0, 0x809a_0f52_b61f_e6c0);
+
+        assert_eq!(fp(comp, 93, interleave).0, 0xa175_ce9c_a554_cc64);
+        assert_eq!(fp(comp, 93, RuleOrder::Append).0, 0x90fc_9d0a_8a42_5880);
+        assert_eq!(fp(comp, 124, interleave).0, 0x4f97_9d02_3b7e_8b7c);
+        assert_eq!(fp(comp, 124, RuleOrder::Append).0, 0x178b_0fb7_263c_8921);
+        assert_eq!(fp(comp, 186, interleave).0, 0x56c4_bed1_e6d4_31ca);
+        assert_eq!(fp(comp, 186, RuleOrder::Append).0, 0xa3b1_a097_f689_0d3e);
+        assert_eq!(fp(comp, 248, interleave).0, 0x2b32_41f0_11e1_2ac8);
+        assert_eq!(fp(comp, 248, RuleOrder::Append).0, 0xa237_6877_fef0_fce1);
+
+        let new_rules = InflationMode::NewRules;
+        assert_eq!(fp(new_rules, 95, interleave).0, 0x113c_ca49_c99c_c850);
+        assert_eq!(
+            fp(new_rules, 95, RuleOrder::Append).0,
+            0x4f4a_4cbd_2e4f_89cb
+        );
+    }
+
+    /// Properties of composed rule sets, which cost seconds to build. What a
+    /// change to the rules can break is above: failing here proposes a revert.
+    mod postsubmit {
+        use super::*;
+
+        #[test]
+        #[ignore = "postsubmit: offline research tooling, and each builds every composition"]
+        fn composition_pool_is_nonempty_and_deterministic() {
+            let base = all_rules();
+            let pool_a = composition_pool(&base, COMPOSITION_SEED);
+            let pool_b = composition_pool(&base, COMPOSITION_SEED);
+            assert!(
+                !pool_a.is_empty(),
+                "expected at least one valid composition"
+            );
+            assert_eq!(
+                pool_a.len(),
+                pool_b.len(),
+                "same seed must give the same pool size"
+            );
+            for (x, y) in pool_a.iter().zip(pool_b.iter()) {
+                assert_eq!(x.a_idx, y.a_idx);
+                assert_eq!(x.b_idx, y.b_idx);
+                assert_eq!(x.position, y.position);
+            }
+        }
+
+        #[test]
+        #[ignore = "postsubmit: offline research tooling, and each builds every composition"]
+        fn composition_rule_set_grid_never_pads() {
+            let pool_size = composition_pool(&all_rules(), COMPOSITION_SEED).len();
+            for &(total, inflation) in COMPOSITION_GRID {
+                let result = build_rule_set(&RuleSetSpec {
+                    mode: Some(InflationMode::Compositions),
+                    total,
+                    order: RuleOrder::Interleave(DEFAULT_INTERLEAVE_SEED),
+                });
+                if inflation <= pool_size {
+                    let rules = result.unwrap_or_else(|e| panic!("comp:{total} should build: {e}"));
+                    assert_eq!(rules.len(), total);
+                } else {
+                    assert!(
+                        result.is_err(),
+                        "comp:{total} needs {inflation} compositions but the pool has only \
+                         {pool_size} — must error, never pad"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        #[ignore = "postsubmit: offline research tooling, and each builds every composition"]
+        fn order_matched_base_is_the_interleaved_subsequence_and_mode_independent() {
+            // The base rules' relative order inside `order_matched_base(seed,
+            // total)` must equal their relative order inside the FULL
+            // Interleave(seed) vector at that total — checked against BOTH dup
+            // and comp at the same total, proving the mode-independence claim in
+            // `order_matched_base`'s doc comment (fisher_yates permutes by
+            // length only, never content).
+            let seed = DEFAULT_INTERLEAVE_SEED;
+            let base_names: HashSet<String> =
+                all_rules().iter().map(|r| r.name().to_string()).collect();
+            for total in [93usize, 124, 186, 248] {
+                let matched = order_matched_base(seed, total);
+                assert_eq!(
+                    matched.len(),
+                    62,
+                    "order_matched_base(_, {total}) must return exactly the base-62"
+                );
+                let matched_names: Vec<String> =
+                    matched.iter().map(|r| r.name().to_string()).collect();
+                assert_eq!(
+                    matched_names.iter().cloned().collect::<HashSet<_>>(),
+                    base_names,
+                    "order_matched_base must be a permutation of the base-62, never a different set"
+                );
+
+                for (mode, dup_or_comp) in [
+                    (InflationMode::Duplicates, "dup"),
+                    (InflationMode::Compositions, "comp"),
+                ] {
+                    let full = build_rule_set(&RuleSetSpec {
+                        mode: Some(mode),
+                        total,
+                        order: RuleOrder::Interleave(seed),
+                    })
+                    .unwrap_or_else(|e| panic!("{dup_or_comp}:{total} should build: {e}"));
+                    // Duplicates carry a "#dup<N>" suffix and compositions carry
+                    // their own synthesized names — neither is a base name, so
+                    // filtering by exact membership in `base_names` keeps only
+                    // the true base rules, in their post-shuffle order.
+                    let full_base_subsequence: Vec<String> = full
+                        .iter()
+                        .map(|r| r.name().to_string())
+                        .filter(|n| base_names.contains(n.as_str()))
+                        .collect();
+                    assert_eq!(
+                        full_base_subsequence, matched_names,
+                        "order_matched_base({seed}, {total}) must equal the base subsequence of \
+                         Interleave({seed}) applied to {dup_or_comp}:{total}"
+                    );
+                }
+            }
+        }
     }
 }

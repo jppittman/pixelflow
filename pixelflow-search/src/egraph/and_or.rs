@@ -62,6 +62,14 @@ impl Live {
 /// else.
 pub(crate) struct LiveTable<T>(Vec<T>);
 
+impl<T> LiveTable<T> {
+    /// One slot per class in a dense traversal, including the postorder
+    /// of the classes left in a completed selection.
+    pub(crate) fn from_fn(len: usize, f: impl FnMut(Live) -> T) -> Self {
+        Self((0..len).map(Live).map(f).collect())
+    }
+}
+
 impl<T> Index<Live> for LiveTable<T> {
     type Output = T;
 
@@ -345,11 +353,6 @@ impl AndOrGraph {
     /// A table with `value` for every live class.
     pub(crate) fn table<T: Clone>(&self, value: T) -> LiveTable<T> {
         LiveTable(alloc::vec![value; self.classes.len()])
-    }
-
-    /// A table with `f(live)` for every live class.
-    pub(crate) fn table_from_fn<T>(&self, f: impl FnMut(Live) -> T) -> LiveTable<T> {
-        LiveTable(self.lives().map(f).collect())
     }
 
     /// Candidate `idx` of live class `live`, or `None` past the class's last

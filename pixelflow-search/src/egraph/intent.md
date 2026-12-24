@@ -17,6 +17,7 @@
   [Coefficient names](decision/coefficients.rs) join observations to the model for tuning.
   [Guard discovery](../runtime/alternatives.rs) checks later masks before pricing a combined guard.
   [Ordered products](quotient/pricing.rs) expose replayable quotes under backend prices.
+  [Allocation rows](decision/allocation.rs) carry a target's register prices. The measuring is codegen's.
   Runtime adds [fold rules](fold_rules.rs) to the [base rules](../math/intent.md).
   [Column search](traversal.rs) can additionally derive paired reductions.
 - [Occurrence matching](occurrences.rs) supports [order cells](quotient.rs), [singleton inverse images](fold_rules/fiber.rs)
@@ -39,6 +40,11 @@
   critical-path latency second. Consumers inherit physical work and latency independently
   of the two scores. The [fixed point](extract/fixed_point.rs) uses the same pair for
   improvement, pruning and rollback.
+- Settlement and final pricing use the same reach sets for shared work, conditional
+  demand and fold bodies. Settlement can revisit a class. In a completed selection
+  every edge is known, so final pricing releases a row after its last operand use.
+  Keep its per-node cost available through other rows. The [reach tests](extract/reach_tests.rs)
+  compare against explicit sets and bound the live storage on a long chain.
 - Exploration settings partition frozen graphs. Extraction coefficients can reprice the same
   graph. [Witness replay](witness.rs) records both scores. It reports a tie only when both agree.
 - `Selection` requires a member for each reachable class and rejects missing, cyclic or invalid choices.

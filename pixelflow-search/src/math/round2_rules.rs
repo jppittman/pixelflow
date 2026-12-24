@@ -11,7 +11,7 @@
 //!
 //! Every rule below is a theorem over the reals on the *documented domain*
 //! of the ops it touches (`docs/archive/plans/2026-08-05-egraph-nnue-research-workflow.md`
-//! §0.4; CLAUDE.md "Precision is on the table; range is not"). No domain
+//! §0.4; AGENTS.md "Precision is on the table; range is not"). No domain
 //! guard is added to make an identity "safer" than the ops it is built from
 //! — divergence outside a documented domain (e.g. `sqrt` of a negative
 //! literal) is contract, not a soundness gap, and is exercised only at
@@ -117,7 +117,7 @@ fn extract_binary(egraph: &EGraph, class: EClassId, kind: OpKind) -> Option<(ECl
 /// `max(a,b) = neg(min(neg a, neg b))` (N1, N2).
 ///
 /// A theorem over the reals. The platform-specific NaN/signed-zero rows for
-/// `Min`/`Max` (CLAUDE.md's floating-point table) diverge between backends by
+/// `Min`/`Max` (AGENTS.md's floating-point table) diverge between backends by
 /// design; this identity is exercised only at well-conditioned (non-NaN,
 /// non-zero) points, matching the contract.
 struct MinMaxDuality {
@@ -530,7 +530,7 @@ impl Rewrite for IfSameBranch {
 // ============================================================================
 
 /// `select(lt(a,b), a, b) = min(a,b)` (N12). Over the reals; the platform
-/// NaN rows for `Lt` and `If` diverge by design (CLAUDE.md), so no value
+/// NaN rows for `Lt` and `If` diverge by design (AGENTS.md), so no value
 /// is promised there and this rule is exercised only at well-conditioned
 /// (non-NaN) points.
 struct IfLtToMin;
@@ -674,7 +674,7 @@ fn if_hoist_unary_rules() -> Vec<Box<dyn Rewrite>> {
 // ============================================================================
 
 /// `lt(a,b) = gt(b,a)` (N15). Reordering the same relation; a mask-domain
-/// result on both sides (CLAUDE.md: a mask is a bit pattern, not a number —
+/// result on both sides (AGENTS.md: a mask is a bit pattern, not a number —
 /// this rule never treats one as `1.0`/`0.0`).
 struct CompareFlipLt;
 
@@ -712,7 +712,7 @@ impl Rewrite for CompareFlipLt {
 // ============================================================================
 
 /// `tan(x) = sin(x) * recip(cos(x))` (N16). The trig-domain restriction on
-/// `tan`/`sin`/`cos` (CLAUDE.md: `|x| < TRIG_DOMAIN`) applies unchanged; this
+/// `tan`/`sin`/`cos` (AGENTS.md: `|x| < TRIG_DOMAIN`) applies unchanged; this
 /// rule adds no new domain restriction beyond the ops it is built from.
 struct TanDefinition;
 
@@ -798,7 +798,7 @@ impl Rewrite for TanFusion {
 /// `exp(x) = exp2(x * log2(e))` (N18). Hardware-native base; `log2(e)` is
 /// `core::f32::consts::LOG2_E`, the same constant either implementation
 /// would use, so this is a genuine identity and not a restated definition
-/// (CLAUDE.md: "one definition, imported, not restated" — the sibling `ln`,
+/// (AGENTS.md: "one definition, imported, not restated" — the sibling `ln`,
 /// `log10` rules below reuse the same pattern with their own single
 /// constant, not a hand-rederived one).
 struct ExpAsExp2;
@@ -940,7 +940,7 @@ impl Rewrite for SqrtProduct {
 // ============================================================================
 
 /// `rsqrt(x) * rsqrt(x) = recip(x)` (N22). Domain `x > 0`. `Rsqrt` is a
-/// hardware *estimate* (CLAUDE.md), never exact, so this identity is
+/// hardware *estimate* (AGENTS.md), never exact, so this identity is
 /// exercised with a loose tolerance, not bit-exactness.
 struct RsqrtSquareAsRecip;
 
@@ -981,7 +981,7 @@ impl Rewrite for RsqrtSquareAsRecip {
 
 /// `x * rsqrt(x) = sqrt(x)` (N23). Domain `x > 0` (at `x=0`, `rsqrt(0)=inf`
 /// and `0*inf=NaN` while `sqrt(0)=0` — the two sides diverge exactly at the
-/// boundary CLAUDE.md's `sqrt_fast` discussion calls out).
+/// boundary AGENTS.md's `sqrt_fast` discussion calls out).
 struct NormalizeAsSqrt;
 
 impl Rewrite for NormalizeAsSqrt {
@@ -1286,7 +1286,7 @@ impl Rewrite for NegDistributesMul {
 /// condition is on the literal `k` (never zero), not an IEEE guard.
 /// `Recip` itself (the op) is never folded — this is not that; it replaces
 /// the *division* by an exact literal reciprocal, which is algebraically
-/// valid and precision-changing within the contract (CLAUDE.md's "precision
+/// valid and precision-changing within the contract (AGENTS.md's "precision
 /// is on the table" — a division and a multiply-by-exact-reciprocal are the
 /// same operation count with different rounding, which the contract already
 /// treats as fair game, not a soundness question).

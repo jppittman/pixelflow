@@ -108,27 +108,45 @@ pub struct DecisionMatrix {
 /// The same matrix prices expression and cache choices.
 pub use DecisionMatrix as CacheModel;
 
-const GATHER: u32 = OpKind::Gather.default_cost() as u32;
+impl DecisionMatrix {
+    /// Construct the baseline cache/call decision matrix parameterized by
+    /// the target's per-sample gather cost (in cycles).
+    ///
+    /// Gather margins describe a traversal, while operation costs come from the
+    /// platform [`CostModel`](crate::egraph::CostModel). Using the same unit
+    /// for all alternatives keeps expression extraction and plane caching
+    /// aligned.
+    #[must_use]
+    #[rustfmt::skip]
+    pub const fn with_gather_cost(gather: u32) -> Self {
+        let read = 10 * gather;
+        let call_guard = 2 * gather;
+        Self {
+            direct:      Weights { residual:1, ..Weights::ZERO },
+            materialize: Weights { residual:1, producer:1, duplicated:1, read:1, x_reads:read, y_reads:read, xy_reads:read, stores:1, bytes:1, setup:1, ..Weights::ZERO },
+            reuse:       Weights { residual:1, read:1, x_reads:read, y_reads:read, xy_reads:read, compare_bytes:1, ..Weights::ZERO },
+            open:        Weights { body_work:1, ..Weights::ZERO },
+            hold:        Weights { calls:call_guard, literals:call_guard, parent_work:1, coordinate_work:1, ..Weights::ZERO },
+            restore:     Weights { linked_nodes:1, ..Weights::ZERO },
+            linked:      Weights { programs:2048, repeated_nodes:1, ..Weights::ZERO },
+        }
+    }
 
-// Initial priors, not fitted values. Gather margins describe a traversal,
-// operation costs come from the existing latency model. Use the same unit
-// for all alternatives, including the per-program setup estimate.
-// The stock hold row cancels body work for parents and named coordinates.
-// This preserves the old preference to expose their shared structure.
-#[rustfmt::skip]
-const DEFAULT: DecisionMatrix = DecisionMatrix {
-    direct:      Weights { residual:1, ..Weights::ZERO },
-    materialize: Weights { residual:1, producer:1, duplicated:1, read:1, x_reads:10*GATHER, y_reads:10*GATHER, xy_reads:10*GATHER, stores:1, bytes:1, setup:1, ..Weights::ZERO },
-    reuse:       Weights { residual:1, read:1, x_reads:10*GATHER, y_reads:10*GATHER, xy_reads:10*GATHER, compare_bytes:1, ..Weights::ZERO },
-    open:        Weights { body_work:1, ..Weights::ZERO },
-    hold:        Weights { calls:2*GATHER, literals:2*GATHER, parent_work:1, coordinate_work:1, ..Weights::ZERO },
-    restore:     Weights { linked_nodes:1, ..Weights::ZERO },
-    linked:      Weights { programs:2048, repeated_nodes:1, ..Weights::ZERO },
-};
+    /// Derive the cache/call decision matrix from a [`CostModel`](crate::egraph::CostModel)'s
+    /// `Gather` cost so expression extraction and plane caching share one unit.
+    ///
+    /// # Panics
+    /// Panics if the gather cost exceeds `u32::MAX`.
+    #[must_use]
+    pub fn from_cost_model(costs: &crate::egraph::CostModel) -> Self {
+        let gather = u32::try_from(costs.cost(OpKind::Gather)).expect("gather cost exceeds u32");
+        Self::with_gather_cost(gather)
+    }
+}
 
 impl Default for DecisionMatrix {
     fn default() -> Self {
-        DEFAULT
+        Self::from_cost_model(&crate::egraph::CostModel::latency_prior())
     }
 }
 
@@ -354,7 +372,8 @@ mod tests {
         };
         let costs = matrix.score(observations);
         assert_eq!(costs.direct, 350);
-        let lookup = 2 * 10 * OpKind::Gather.default_cost() as u128;
+        let gather = crate::egraph::CostModel::latency_prior().cost(OpKind::Gather) as u128;
+        let lookup = 2 * 10 * gather;
         assert_eq!(costs.materialize, 20 + 4 + 3 + 2 + 8 + lookup);
         assert_eq!(costs.reuse, 20 + 2 + lookup);
         for (_, weights) in matrix.rows() {
@@ -369,6 +388,22 @@ mod tests {
         for (i, name) in COLUMNS.iter().enumerate() {
             assert!(!COLUMNS[..i].contains(name));
         }
+    }
+
+    #[test]
+    fn matrix_derives_gather_weights_from_cost_model() {
+        let mut custom_costs = crate::egraph::CostModel::latency_prior();
+        custom_costs.set_cost(OpKind::Gather, 18);
+        let matrix = DecisionMatrix::from_cost_model(&custom_costs);
+        assert_eq!(matrix, DecisionMatrix::with_gather_cost(18));
+        assert_eq!(matrix.materialize.x_reads, 180);
+        assert_eq!(matrix.reuse.xy_reads, 180);
+        assert_eq!(matrix.hold.calls, 36);
+        assert_eq!(matrix.hold.literals, 36);
+
+        let search = SearchModel::from_cost_model(custom_costs);
+        assert_eq!(search.calls, matrix);
+        assert_eq!(search.costs.cost(OpKind::Gather), 18);
     }
 
     #[test]

@@ -18,7 +18,7 @@
 //!
 //! - `Provenance::origins`: `ENodeId -> Origin`, one entry per node ever
 //!   created. `Origin::Seed` for nodes inserted before any rewriting began
-//!   (e.g. via `add_arena`); `Origin::Rule(ApplicationId)` for nodes created
+//!   (e.g. via `insert`); `Origin::Rule(ApplicationId)` for nodes created
 //!   as the output of a rewrite.
 //! - `Provenance::applications`: a log of every rewrite firing
 //!   (`ApplicationRecord`), keyed by [`ApplicationId`].
@@ -112,7 +112,7 @@ impl ApplicationId {
 #[cfg(feature = "provenance-journal")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Origin {
-    /// Inserted directly (e.g. via `add_arena` before saturation, or any
+    /// Inserted directly (e.g. via `insert` before saturation, or any
     /// `add()` call not made on behalf of a rewrite rule).
     Seed,
     /// Produced as the output of a rewrite rule firing.

@@ -129,18 +129,42 @@
 //!
 //! ### Example: Fragmented Input
 //!
-//! ```ignore
+//! ```
+//! use core_term::ansi::commands::{AnsiCommand, Attribute, CsiCommand};
+//! use core_term::ansi::{AnsiParser, AnsiProcessor, AnsiSink};
+//! use core_term::color::{Color, NamedColor};
+//!
+//! #[derive(Default)]
+//! struct Record {
+//!     text: String,
+//!     commands: Vec<AnsiCommand>,
+//! }
+//! impl AnsiSink for Record {
+//!     fn text(&mut self, run: &str) {
+//!         self.text.push_str(run);
+//!     }
+//!     fn command(&mut self, command: AnsiCommand) {
+//!         self.commands.push(command);
+//!     }
+//! }
+//!
 //! let mut parser = AnsiProcessor::new();
+//! let mut seen = Record::default();
 //!
-//! // First chunk: incomplete escape sequence
-//! let cmds1 = parser.process_bytes(b"hello\x1b");
-//! // Returns: text "hello", no commands
-//! // Buffers: ESC byte in state machine
+//! // First chunk: text, then an incomplete escape sequence. The ESC is held.
+//! parser.process_bytes(b"hello\x1b").drain_into(&mut seen);
+//! assert_eq!(seen.text, "hello");
+//! assert_eq!(seen.commands, []);
 //!
-//! // Second chunk: completes the sequence
-//! let cmds2 = parser.process_bytes(b"[1;31m");
-//! // Returns: [Csi(SetGraphicsRendition([Bold, Foreground(Red)]))]
-//! // No buffered state
+//! // Second chunk: completes the sequence.
+//! parser.process_bytes(b"[1;31m").drain_into(&mut seen);
+//! assert_eq!(
+//!     seen.commands,
+//!     [AnsiCommand::Csi(CsiCommand::SetGraphicsRendition(vec![
+//!         Attribute::Bold,
+//!         Attribute::Foreground(Color::Named(NamedColor::Red)),
+//!     ]))]
+//! );
 //! ```
 //!
 //! ## Design Decisions
@@ -208,21 +232,6 @@ use parser::{AnsiParser as ParserImpl, is_printable_ascii};
 ///
 /// **Determinism**: The same bytes in the same order always produce the same commands
 ///
-/// # Example
-///
-/// ```ignore
-/// let mut parser = AnsiProcessor::new();
-///
-/// // Fragmentary input is supported
-/// let cmds1 = parser.process_bytes(b"hello\x1b");
-/// // Returns: text "hello", no commands
-/// // (ESC byte is buffered)
-///
-/// let cmds2 = parser.process_bytes(b"[31m");
-/// // Returns: [Csi(SetGraphicsRendition([Foreground(Red)]))]
-/// // (Complete sequence now emitted)
-/// ```
-///
 /// # Guarantees
 ///
 /// - **Order**: Commands are emitted in the order bytes were received
@@ -277,18 +286,7 @@ pub trait AnsiParser {
 /// - Grows with: Max parameter count in CSI (typically 0-10)
 /// - No unbounded growth (all strings are capped)
 ///
-/// # Example
-///
-/// ```ignore
-/// use core_term::ansi::{AnsiProcessor, AnsiParser};
-///
-/// let mut parser = AnsiProcessor::new();
-///
-/// // Process data from PTY
-/// let data = b"hello world";
-/// let mut batch = parser.process_bytes(data);
-/// batch.drain_into(&mut sink); // text runs and commands, in order
-/// ```
+/// The [module docs](self) show a sequence split across two calls.
 #[derive(Debug, Default)]
 pub struct AnsiProcessor {
     pub(super) lexer: AnsiLexer,

@@ -69,7 +69,7 @@ use proc_macro::TokenStream;
 ///
 /// # The items form
 ///
-/// A block of number types, records, `const` items and `fn` items
+/// A block of number types, enums, records, `const` items and `fn` items
 /// (docs/language/2026-09-25-the-language-is-kernel.md §1.2):
 ///
 /// - A `pub fn name(params) -> f32 { body }` is an **entry**: the macro
@@ -102,8 +102,13 @@ use proc_macro::TokenStream;
 ///   struct that is always in range: `Pulse::of(1.5)` panics on a value that
 ///   is not, `Pulse::try_from(v)` is an error, and `Pulse::clamp(v)` takes
 ///   the nearest.
+/// - An `enum Element { Fire, Frost, Storm }` is an **enum** (§1.3): one of
+///   its names, and not a number. `match e { Element::Fire => 1.0, _ => 0.6 }`
+///   takes it apart, with one arm for every variant: one left out is a
+///   compile error. On the host it is a Rust `enum`, so an argument is always
+///   one of them.
 /// - A `struct R { a: f32, b: f32 }` is a **record** (§1.3): named fields,
-///   each an `f32` or a number type, emitted as a host `#[repr(C)]` struct of the same name and
+///   each an `f32`, a number type or an enum, emitted as a host `#[repr(C)]` struct of the same name and
 ///   visibility, its attributes kept. A body can construct `R { a: x, b: y }`,
 ///   pass it to a helper, or return it from a helper. `.at` moves every
 ///   field together. `if` and `.select` choose between two records of the
@@ -285,8 +290,8 @@ use proc_macro::TokenStream;
 ///
 /// Every value a program reads is bound at its use (§1.4):
 ///
-/// - **Uniform**: every scalar and count parameter. An `f32`, a number type or `usize`
-///   count is one uniform and a record is one per field; the kernel an entry
+/// - **Uniform**: every scalar and count parameter. An `f32`, a number type, an enum or
+///   `usize` count is one uniform and a record is one per field; the kernel an entry
 ///   returns declares them in that order,
 ///   each with the call's value as its default, and baking it draws the
 ///   call. The value is an argument of the program, never folded into it, so
@@ -354,6 +359,53 @@ use proc_macro::TokenStream;
 /// An entry that takes a kernel skips 3 to 5 at expansion: its host
 /// function is lowering's steps, emitted as the statements that take them,
 /// and builds its arena when it is called (Phase D-a).
+///
+/// # Bounded scalar entries
+///
+/// ```
+/// use pixelflow_compiler::kernel;
+/// kernel! {
+///     pub fn shade(n: { k in Count | 0 < k and k <= 32 })
+///         (gain: { g in Real | 0 <= g and g <= 3 })
+///         -> Real where abs_error <= 1 / 255 {
+///         gain * (0..n).map(|i| i as Real).sum()
+///     }
+/// }
+/// let shade_three = shade(3);
+/// let _kernel = shade_three(0.8);
+/// ```
+///
+/// With two groups the first binds specialization constants. The final
+/// group always supplies frame uniforms. Calls check each domain. Counts
+/// use usize up to 2^24 and reals use finite f32 values. Bounds are integer
+/// literals. Real intervals must be closed.
+///
+/// Expansion selects arithmetic over the entire declared domain. The
+/// absolute error budget applies to the entry result relative to exact
+/// arithmetic on the supplied values and parsed f32 constants. Unsupported
+/// expressions and budgets with no proven implementation fail compilation.
+/// The compiler checks the declaration even when the entry is never invoked.
+/// Host values are checked on binding, before any narrowing conversion.
+///
+/// An empty input domain is invalid.
+///
+/// ```compile_fail
+/// use pixelflow_compiler::kernel;
+/// kernel! {
+///     pub fn empty(n: { k in Count | 0 < k and k < 1 })
+///         -> Real where abs_error <= 0 { n as Real }
+/// }
+/// ```
+///
+/// A real square cannot be returned exactly over the whole interval.
+///
+/// ```compile_fail
+/// use pixelflow_compiler::kernel;
+/// kernel! {
+///     pub fn square(x: { v in Real | 0 <= v and v <= 1 })
+///         -> Real where abs_error <= 0 { x * x }
+/// }
+/// ```
 #[proc_macro]
 pub fn kernel(input: TokenStream) -> TokenStream {
     expand(input, &mut macro_tier())

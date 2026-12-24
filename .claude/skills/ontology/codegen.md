@@ -444,7 +444,7 @@
 - **Lives:** `pixelflow-codegen/src/program/ownership.rs` (#1311; `Own`, the
   backward pass), `program/layout.rs` (#1312, #1313; `Layout`, `Flow::of`: an
   `If`'s arms go immediately before it);
-  CLAUDE.md "`If` guards its arms".
+  AGENTS.md "`If` guards its arms".
 
 ### Guard. Homonym
 
@@ -472,7 +472,7 @@
   and `ArmBlock` (`program/mod.rs`); `retired_axis` checked in `compile`
   (`pixelflow-codegen/src/pipeline.rs`); `FastMathGuard`
   (`pixelflow-core/src/fastmath.rs`); emit-should-just-emit status
-  (2026-10-05); CLAUDE.md "Denote before you build".
+  (2026-10-05); AGENTS.md "Denote before you build".
 
 ### Loop
 
@@ -703,5 +703,5 @@
 - **Lives:** `pixelflow_codegen::isa::{Isa, detect}`, `jit_vector_bytes`
   (`pixelflow-codegen/src/isa/mod.rs`), `emit::native`
   (`pub(crate)`, `emit/mod.rs`, which calls `detect()` itself);
-  `2026-09-22-the-isa-is-decided-at-startup.md`; CLAUDE.md "SIMD Backend
+  `2026-09-22-the-isa-is-decided-at-startup.md`; AGENTS.md "SIMD Backend
   Selection".

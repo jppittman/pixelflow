@@ -331,9 +331,10 @@ impl PlatformOps for LinuxOps {
         // interrupts it; so does a completion).
         // SAFETY: event reads on a live connection.
         if let Some(clock) = &mut self.clock {
-            let wait =
-                matches!(status, SystemStatus::Idle) && unsafe { xlib::XPending(display) == 0 };
-            if let Some(tick) = clock.fallback(display, wait)? {
+            if matches!(status, SystemStatus::Idle) && unsafe { xlib::XPending(display) == 0 } {
+                clock.wait_for_fallback(display)?;
+            }
+            if let Some(tick) = clock.fallback() {
                 out.refresh = Some(tick);
                 self.drain_pending(out)?;
                 return Ok(ActorStatus::Busy);

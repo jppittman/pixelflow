@@ -5,10 +5,10 @@ use crate::{
     pass::Pass,
     program::{BinaryOp, CompareOp, IfArm, Scope, ShiftOp, UnaryOp},
     schedule::schedule,
-    selection::{LaneOp, LoopScope, Select, Selection},
+    selection::{Count, LaneOp, LoopScope, Select, Selection},
 };
 use pixelflow_ir::kind::{OpKind, OpSet};
-use pixelflow_ir::{ExprArena, ExprId, LatticeShape};
+use pixelflow_ir::{LatticeShape, Term};
 use wasm_encoder::{Instruction::*, *};
 
 type Error = Box<dyn std::error::Error>;
@@ -18,6 +18,55 @@ const LANES: u32 = 4;
 #[must_use]
 pub const fn simd_bytes() -> usize {
     LANES as usize * size_of::<f32>()
+}
+
+/// Fixed-shape platform cost vector for WebAssembly SIMD128.
+///
+/// Reflects native `i8x16.swizzle` (`Lookup`/`RawLookup` and nibble-table
+/// `BitMatOr`) and `i8x16.popcnt` + pairwise sums (`Popcount`), unfused
+/// `MulAdd` (`f32x4.mul` + `f32x4.add`), division-based `Recip`/`Rsqrt`, scalar
+/// lane loads for `Gather`, and software-emulated `UAddSat` and `BitMatXor`.
+pub(crate) const COST_VECTOR: pixelflow_ir::PlatformCostVector =
+    pixelflow_ir::PlatformCostVector::NEUTRAL
+        .with_op(OpKind::MulAdd, 9)
+        .with_op(OpKind::Recip, 12)
+        .with_op(OpKind::Rsqrt, 26)
+        .with_op(OpKind::Gather, 12)
+        .with_op(OpKind::RawGather, 12)
+        .with_op(OpKind::Lookup, 5)
+        .with_op(OpKind::RawLookup, 5)
+        .with_op(OpKind::Popcount, 5)
+        .with_op(OpKind::UAddSat, 3)
+        .with_op(OpKind::BitMatXor, 40)
+        .with_op(OpKind::BitMatOr, 12)
+        .with_branch_cycles(16)
+        .with_guard_edge_min_work(0);
+
+/// Fixed-shape platform cost vector for WebAssembly SIMD128.
+#[must_use]
+pub fn cost_vector() -> &'static pixelflow_ir::PlatformCostVector {
+    &COST_VECTOR
+}
+
+/// Cost model for WebAssembly SIMD128, constructed from [`cost_vector`].
+#[must_use]
+pub fn cost_model() -> &'static pixelflow_search::egraph::CostModel {
+    static MODEL: std::sync::LazyLock<pixelflow_search::egraph::CostModel> =
+        std::sync::LazyLock::new(|| {
+            pixelflow_search::egraph::CostModel::from_platform_vector(COST_VECTOR)
+        });
+    &MODEL
+}
+
+/// Search model for WebAssembly SIMD128, pairing [`cost_model`] with its
+/// derived cache/call matrix.
+#[must_use]
+pub fn search_model() -> &'static pixelflow_search::egraph::decision::SearchModel {
+    static MODEL: std::sync::LazyLock<pixelflow_search::egraph::decision::SearchModel> =
+        std::sync::LazyLock::new(|| {
+            pixelflow_search::egraph::decision::SearchModel::from_cost_model(cost_model().clone())
+        });
+    &MODEL
 }
 
 const FIRST: u32 = 0;
@@ -45,7 +94,7 @@ enum Address {
     Cursor(u32),
 }
 enum BackEdge {
-    Rows(Index),
+    Sweep(Index),
     Columns(Index, u32),
     Fold(Lane, Lane),
 }
@@ -65,6 +114,29 @@ fn vector(values: [f32; 4]) -> Instruction<'static> {
             .try_into()
             .unwrap(),
     ))
+}
+
+/// The `i8x16.swizzle` index that picks no byte: the result is zero.
+const NO_BYTE: u8 = 0x80;
+/// The low half of every byte of a vector.
+const NIBBLES: [u8; 16] = [0x0f; 16];
+/// Bits in half a byte.
+const NIBBLE_BITS: i32 = 4;
+
+/// The 16-byte `i8x16.swizzle` selector placing byte `col` of a four-column
+/// word in the eight nibble entries whose bit `col` is set, and zero in the
+/// rest.
+const fn column_selector(col: u8) -> [u8; 16] {
+    let bit = 1u8 << col;
+    let mut bytes = [NO_BYTE; 16];
+    let mut n = 0;
+    while n < 16 {
+        if (n as u8) & bit != 0 {
+            bytes[n] = col;
+        }
+        n += 1;
+    }
+    bytes
 }
 
 #[derive(Default)]
@@ -161,7 +233,12 @@ impl Code {
     fn begin_loop(&mut self, scope: LoopScope) {
         // Wasm loop bodies run at least once. Empty ranges must have
         // folded away or be protected by a dominating dynamic guard.
-        assert_ne!(scope.trips, Some(0), "empty loop in {:?}", scope.parent);
+        assert_ne!(
+            scope.count,
+            Count::Exact(0),
+            "empty loop in {:?}",
+            scope.parent
+        );
         assert_ne!(scope.parent, Scope::Fold(scope.fold), "cyclic fold nesting");
         self.push(Loop(BlockType::Empty));
     }
@@ -221,6 +298,36 @@ impl Code {
         self.push(I32Add);
         self.push(V128Load(mem(0)));
     }
+    /// Four columns of a bit matrix as a 16-byte table for `i8x16.swizzle`:
+    /// entry `n` is the or of the bytes `c` of `word` with bit `c` of `n` set.
+    fn union_columns(&mut self, word: Lane) {
+        for col in 0..4u8 {
+            self.push(LocalGet(word.0));
+            self.push(V128Const(i128::from_le_bytes(column_selector(col))));
+            self.push(I8x16Swizzle);
+            if col > 0 {
+                self.push(V128Or);
+            }
+        }
+    }
+    /// Each byte of `x` by the matrix whose low and high columns are the
+    /// nibble tables `low` and `high`, joined by or.
+    fn union_product(&mut self, low: Lane, high: Lane, x: Lane) {
+        let mask = V128Const(i128::from_le_bytes(NIBBLES));
+        self.push(LocalGet(low.0));
+        self.push(LocalGet(x.0));
+        self.push(mask.clone());
+        self.push(V128And);
+        self.push(I8x16Swizzle);
+        self.push(LocalGet(high.0));
+        self.push(LocalGet(x.0));
+        self.push(I32Const(NIBBLE_BITS));
+        self.push(I32x4ShrU);
+        self.push(mask);
+        self.push(V128And);
+        self.push(I8x16Swizzle);
+        self.push(V128Or);
+    }
     fn uniform(&mut self, abi: Abi, address: Address, element: u64) -> Result<(), CompileError> {
         let offset = u32::try_from(element)
             .ok()
@@ -255,7 +362,6 @@ struct Simd<'a> {
     abi: Abi,
     tables: &'a [(u32, u32)],
     width: u32,
-    offset: u32,
 }
 
 impl Selection for Simd<'_> {
@@ -265,9 +371,17 @@ impl Selection for Simd<'_> {
     type Lane = Lane;
     type Arm = ();
     type Loop = BackEdge;
-    /// `i8x16.swizzle` against a `v128.load`ed row, and `i8x16.popcnt` with two
-    /// pairwise sums. SIMD128 saturates bytes and halfwords, never a 32-bit lane.
-    const NATIVE: OpSet = OpSet::EMPTY.with(OpKind::Lookup).with(OpKind::Popcount);
+    /// `i8x16.swizzle` against a `v128.load`ed row (and nibble tables for
+    /// `BitMatOr`), and `i8x16.popcnt` with two pairwise sums. SIMD128
+    /// saturates bytes and halfwords, never a 32-bit lane.
+    const NATIVE: OpSet = OpSet::EMPTY
+        .with(OpKind::Lookup)
+        .with(OpKind::Popcount)
+        .with(OpKind::BitMatOr);
+
+    fn cost_vector(&self) -> &pixelflow_ir::PlatformCostVector {
+        cost_vector()
+    }
 
     fn index(&mut self, value: u32) -> Index {
         self.code.push(I32Const(value as i32));
@@ -404,9 +518,11 @@ impl Selection for Simd<'_> {
             LaneOp::SaturatingAdd(..) => crate::selection::not_native("a saturating add"),
             LaneOp::MatrixRows { .. }
             | LaneOp::MatrixProduct { .. }
-            | LaneOp::LanewiseMatrixProduct { .. }
-            | LaneOp::UnionColumns(_)
-            | LaneOp::UnionProduct { .. } => crate::selection::not_native("a bit matrix product"),
+            | LaneOp::LanewiseMatrixProduct { .. } => {
+                crate::selection::not_native("a bit matrix product")
+            }
+            LaneOp::UnionColumns(word) => c.union_columns(word),
+            LaneOp::UnionProduct { low, high, x } => c.union_product(low, high, x),
             LaneOp::Shuffle { table, x } => c.binary(table, x, I8x16Swizzle),
             LaneOp::Popcount(x) => {
                 c.push(LocalGet(x.0));
@@ -432,19 +548,13 @@ impl Selection for Simd<'_> {
     fn close_arm(&mut self, (): ()) {
         self.code.push(End);
     }
-    fn begin_rows(&mut self, scope: LoopScope, seed: Index) -> (BackEdge, Index) {
+    fn begin_sweep(&mut self, scope: LoopScope, seed: Index) -> (BackEdge, Index) {
         let index = Index(self.code.copy(seed.0, ValType::I32));
         self.code.begin_loop(scope);
-        (BackEdge::Rows(index), index)
+        (BackEdge::Sweep(index), index)
     }
-    fn begin_columns(
-        &mut self,
-        scope: LoopScope,
-        row: Index,
-        seed: Index,
-    ) -> (BackEdge, Index, Address) {
+    fn output(&mut self, row: Index, seed: Index) -> Address {
         let c = &mut self.code;
-        let index = Index(c.copy(seed.0, ValType::I32));
         c.push(LocalGet(OUT));
         c.push(LocalGet(row.0));
         c.push(match self.abi {
@@ -457,7 +567,19 @@ impl Selection for Simd<'_> {
         c.push(I32Const(2));
         c.push(I32Shl);
         c.push(I32Add);
-        let ptr = c.save(ValType::I32);
+        Address::Cursor(c.save(ValType::I32))
+    }
+    fn begin_columns(
+        &mut self,
+        scope: LoopScope,
+        row: Index,
+        seed: Index,
+    ) -> (BackEdge, Index, Address) {
+        let index = Index(self.code.copy(seed.0, ValType::I32));
+        let Address::Cursor(ptr) = self.output(row, seed) else {
+            unreachable!("a pixel output address is a cursor")
+        };
+        let c = &mut self.code;
         c.begin_loop(scope);
         (BackEdge::Columns(index, ptr), index, Address::Cursor(ptr))
     }
@@ -472,13 +594,13 @@ impl Selection for Simd<'_> {
         if lanes == LANES {
             c.push(LocalGet(ptr));
             c.push(LocalGet(value.0));
-            c.push(V128Store(mem(self.offset)));
+            c.push(V128Store(mem(0)));
         } else {
             for lane in 0..lanes {
                 c.push(LocalGet(ptr));
                 c.push(LocalGet(value.0));
                 c.push(I32x4ExtractLane(lane as u8));
-                c.push(I32Store(mem(self.offset + 4 * lane)));
+                c.push(I32Store(mem(4 * lane)));
             }
         }
         c.push(LocalGet(ptr));
@@ -489,7 +611,7 @@ impl Selection for Simd<'_> {
     fn repeat(&mut self, head: BackEdge, step: Index, limit: Index, cursor: Option<Address>) {
         let c = &mut self.code;
         let index = match (head, cursor) {
-            (BackEdge::Rows(index), None) => index,
+            (BackEdge::Sweep(index), None) => index,
             (BackEdge::Columns(index, ptr), Some(Address::Cursor(next))) => {
                 c.push(LocalGet(next));
                 c.push(LocalSet(ptr));
@@ -534,18 +656,18 @@ impl Selection for Simd<'_> {
     fn finish(self, _: Vec<u64>, _: u32) {}
 }
 
+/// The name every emitted module exports its one function under.
+const ENTRY: &str = "collapse";
+
 pub(super) fn pixels(
-    name: &str,
-    (arena, outputs, offsets): (&ExprArena, &[ExprId], &[u32]),
-    extent: [u32; 2],
+    term: Term<'_>,
+    lattice: LatticeShape,
     tables: &[(u32, u32)],
     abi: Abi,
 ) -> Result<Vec<u8>, Error> {
+    let extent = lattice.extent();
     let [w, h] = extent;
-    assert!(
-        !extent.contains(&0) && !outputs.is_empty() && outputs.len() == offsets.len(),
-        "invalid SIMD image"
-    );
+    assert!(!extent.contains(&0), "invalid SIMD image");
     let mut code = Code::default();
     // The stripe ABI supplies the row interval dynamically. Its outer loop
     // calls the same single-row traversal with a different Y origin.
@@ -568,18 +690,15 @@ pub(super) fn pixels(
         }
         Abi::Directory => (extent, 0),
     };
-    for (&root, &offset) in outputs.iter().zip(offsets) {
-        let target = Simd {
-            code: &mut code,
-            abi,
-            tables,
-            width: w,
-            offset,
-        };
-        schedule(LatticeShape::new(shape), LANES, Simd::NATIVE)
-            .then(Select(target))
-            .run(arena.term(root))?;
-    }
+    let target = Simd {
+        code: &mut code,
+        abi,
+        tables,
+        width: w,
+    };
+    schedule(LatticeShape::new(shape), LANES, Simd::NATIVE)
+        .then(Select(target))
+        .run(term)?;
     if let Abi::Linear { .. } = abi {
         code.instructions.extend([
             LocalGet(OUT),
@@ -614,7 +733,7 @@ pub(super) fn pixels(
         },
     ));
     module.section(FunctionSection::new().function(0));
-    module.section(ExportSection::new().export(name, ExportKind::Func, 0));
+    module.section(ExportSection::new().export(ENTRY, ExportKind::Func, 0));
     let mut function = Function::new_with_locals_types(code.locals);
     for op in &code.instructions {
         function.instruction(op);

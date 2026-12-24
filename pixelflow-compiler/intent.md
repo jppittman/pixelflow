@@ -6,6 +6,8 @@
 · [IR](../pixelflow-ir/intent.md) · [Kernel API](../pixelflow-core/intent.md)
 
 ## Owns
+
+- Parse bounded scalar entries and pass domains and error budgets to representation selection before emission.
 - [Parsing](src/parser/intent.md) maps tokens into the [shared vocabulary](src/ast/intent.md).
   [Analysis](src/sema/intent.md) checks names, types, calls and binding times and evaluates constants.
 - [Lowering](src/lower/intent.md) walks an entry through a `Site`. [Emission](src/emit/intent.md) can replay
@@ -31,7 +33,7 @@
 
 ## Enforced by
 - [Stage tests](src/tests/intent.md) drive parse, analysis, lowering and expansion.
-  [Integration helpers](tests/common/intent.md) compare written expressions with builders after linking.
+  [Integration helpers](tests/common/program.rs) compare written expressions with builders after linking.
 - [Binding times](tests/binding_times.rs), [entry calls](tests/entry_calls.rs),
   [derivatives under warps](tests/derivative_under_warp.rs) and [Rust value comparisons](tests/rustc_is_the_oracle.rs)
   exercise generated host APIs.

@@ -37,6 +37,12 @@ pub(crate) enum Expr {
     /// The choice: `if c { a } else { b }`.
     If(IfExpr),
 
+    /// One of an enum's names: `Element::Fire`.
+    Variant(VariantExpr),
+
+    /// The choice by an enum: `match e { Element::Fire => a, … }`.
+    Match(MatchExpr),
+
     /// A fold over a constant range: `(0..N).map(|i| e).sum()`.
     Fold(FoldExpr),
 
@@ -75,6 +81,8 @@ impl Expr {
             Expr::Project(e) => e.span,
             Expr::Call(e) => e.func.span(),
             Expr::If(e) => e.span,
+            Expr::Variant(e) => e.variant.span(),
+            Expr::Match(e) => e.span,
             Expr::Fold(e) => e.span,
             Expr::Cast(e) => e.span,
             Expr::Clamp(e) => e.number.span(),
@@ -355,6 +363,57 @@ pub(crate) struct IfExpr {
     pub(crate) span: Span,
 }
 
+/// `Element::Fire`: one of an enum's names, as a value or in a pattern.
+#[derive(Debug, Clone)]
+pub(crate) struct VariantExpr {
+    pub(crate) of: Ident,
+    pub(crate) variant: Ident,
+}
+
+/// `match e { Element::Fire => a, _ => b }`: the choice by an enum. `sema`
+/// requires every variant to be covered once.
+#[derive(Debug, Clone)]
+pub(crate) struct MatchExpr {
+    pub(crate) scrutinee: Box<Expr>,
+    pub(crate) arms: Vec<Arm>,
+    /// The `match` token's span.
+    pub(crate) span: Span,
+}
+
+/// One arm of a `match`.
+#[derive(Debug, Clone)]
+pub(crate) struct Arm {
+    pub(crate) pattern: Pattern,
+    pub(crate) body: Expr,
+}
+
+/// Which variants an arm is for.
+#[derive(Debug, Clone)]
+pub(crate) enum Pattern {
+    /// `Element::Fire | Element::Frost`: these.
+    Variants(Vec<VariantExpr>),
+    /// `_`: every one no arm before it names.
+    Rest(Span),
+}
+
+/// The refusal of a path that names nothing in the block. The parser refuses
+/// one that could not; one shaped like a variant's, `sema` does.
+pub(crate) fn refuse_a_foreign_path(path: impl quote::ToTokens) -> syn::Error {
+    syn::Error::new_spanned(
+        &path,
+        format!(
+            "a path in a kernel body: `{}`\n\
+             \n\
+             note: a kernel body sees X, Y (in an entry), its parameters, the block's \
+             `const`s, the variants of its `enum`s, and the `let` bindings in scope; a name \
+             from the enclosing Rust scope is not captured\n\
+             help: declare the value as a `const` of this block, or as a parameter of \
+             this kernel",
+            quote::quote!(#path)
+        ),
+    )
+}
+
 /// `(lo..hi).map(|i| e).sum()` and its siblings: the fold of `e` over
 /// `i ∈ [lo, hi)` under a monoid, or the monoid's identity when the range is
 /// empty (docs/language/2026-09-25-the-language-is-kernel.md §1.5).
@@ -407,6 +466,7 @@ pub(crate) enum Reduction {
 /// or an entry's per-call count parameter.
 #[derive(Debug, Clone)]
 pub(crate) struct CastExpr {
+    pub(crate) to_real: bool,
     pub(crate) operand: Box<Expr>,
     /// The `as` token's span.
     pub(crate) span: Span,

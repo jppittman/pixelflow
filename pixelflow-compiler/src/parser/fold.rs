@@ -271,11 +271,10 @@ fn sum_or_product(call: &MethodTail, reduction: Reduction) -> syn::Result<Reduct
     Ok(reduction)
 }
 
-/// `operand as f32`. The conversion's target is always `f32`, so any other
-/// is refused here and the AST does not hold one; what may be converted — a
-/// `usize`, by name — is `sema`'s question, since it needs the name's type.
+/// Count conversion. Semantic analysis checks the operand and the entry contract.
 pub(super) fn convert_cast(expr_cast: syn::ExprCast, nesting: Nesting) -> syn::Result<Expr> {
-    if !is_f32(&expr_cast.ty) {
+    let to_real = crate::ast::bare_name(&expr_cast.ty).is_some_and(|id| id == "Real");
+    if !to_real && !is_f32(&expr_cast.ty) {
         return Err(syn::Error::new_spanned(
             &expr_cast.ty,
             "`as` converts a `usize` to an `f32`, and to nothing else\n\
@@ -286,6 +285,7 @@ pub(super) fn convert_cast(expr_cast: syn::ExprCast, nesting: Nesting) -> syn::R
         ));
     }
     Ok(Expr::Cast(CastExpr {
+        to_real,
         span: expr_cast.as_token.span,
         operand: Box::new(convert_expr(*expr_cast.expr, nesting)?),
     }))

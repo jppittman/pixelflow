@@ -323,12 +323,15 @@ impl PlatformOps for WebOps {
             DisplayMgmt::Create { settings } => {
                 ready();
                 out.event(DisplayEvent::WindowCreated {
-                    surface: Surface::new(
-                        WindowId::PRIMARY,
-                        crate::geometry::LogicalSize::new(settings.width, settings.height),
-                        crate::geometry::PhysicalSize::new(settings.width, settings.height),
-                        1.,
-                    ),
+                    surface: Surface {
+                        id: WindowId::PRIMARY,
+                        logical: crate::geometry::LogicalSize::new(settings.width, settings.height),
+                        physical: crate::geometry::PhysicalSize::new(
+                            settings.width,
+                            settings.height,
+                        ),
+                        scale: 1.,
+                    },
                 });
             }
             DisplayMgmt::CreateSink { surface } => {

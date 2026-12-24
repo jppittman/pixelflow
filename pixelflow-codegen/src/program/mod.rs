@@ -13,7 +13,7 @@ mod layout;
 mod lower;
 mod ownership;
 mod scopes;
-pub(crate) use lattice::{Collapse, Domain, Factored};
+pub(crate) use lattice::{Batches, Collapse, Domain, Factored};
 pub(crate) use layout::Layout;
 pub(crate) use lower::arena_to_schedule;
 pub(crate) use ownership::Own;
@@ -53,12 +53,6 @@ pub(crate) struct Def {
     /// lowered from (`variance::table`), which scoping places it by.
     pub(super) variance: Variance,
 }
-
-/// The trips a loop of unknown count is priced at: the cost model's pick, which
-/// the emitter's traffic report carries as an estimate. Named here, outside
-/// `emit`, which does not name the search crate.
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-pub(crate) use pixelflow_search::egraph::DEFAULT_UNKNOWN_TRIPS;
 
 /// Info about an operation in the schedule.
 #[derive(Debug, Clone)]
@@ -335,6 +329,7 @@ legal_ops! {
 pub(crate) enum MaskOp {
     And,
     Or,
+    Xor,
 }
 
 impl BinaryOp {
@@ -353,6 +348,7 @@ impl BinaryOp {
         let op = match self {
             Self::BitAnd => MaskOp::And,
             Self::BitOr => MaskOp::Or,
+            Self::BitXor => MaskOp::Xor,
             Self::Add
             | Self::Sub
             | Self::Mul
@@ -364,8 +360,7 @@ impl BinaryOp {
             | Self::IMul
             | Self::IMin
             | Self::IMax
-            | Self::UMin
-            | Self::BitXor => return None,
+            | Self::UMin => return None,
         };
         Some((op, a?, b?))
     }

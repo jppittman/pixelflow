@@ -1,7 +1,9 @@
 //! From a term to a guarded loop nest at the target vector width.
 use crate::error::CompileError;
 use crate::pass::Pass;
-use crate::program::{Collapse, Domain, Factored, Layout, Lowered, Nest, Own, arena_to_schedule};
+use crate::program::{
+    Batches, Collapse, Domain, Factored, Layout, Lowered, Nest, Own, arena_to_schedule,
+};
 use core::marker::PhantomData;
 use pixelflow_ir::arena::{ExprArena, ExprId, UniformDecl, UniformId, UniformIdentity};
 use pixelflow_ir::kind::{OpKind, OpSet};
@@ -114,12 +116,30 @@ pub(crate) fn legalization<'a>(
     lanes: u32,
     native: OpSet,
 ) -> impl Pass<Input = Term<'a>, Output = Factored> {
+    legalization_for(
+        shape,
+        lanes,
+        native,
+        Batches::Independent(crate::platform_search_model()),
+    )
+}
+
+fn legalization_for<'a, 'm>(
+    shape: LatticeShape,
+    lanes: u32,
+    native: OpSet,
+    batches: Batches<'m>,
+) -> impl Pass<Input = Term<'a>, Output = Factored> {
     let domain = Domain {
         shape,
         origin: origin(),
     };
     Front(PhantomData)
-        .then(Collapse { domain, lanes })
+        .then(Collapse {
+            domain,
+            lanes,
+            batches,
+        })
         .then(Back { native })
 }
 
@@ -154,7 +174,21 @@ pub(crate) fn schedule<'a>(
     lanes: u32,
     native: OpSet,
 ) -> impl Pass<Input = Term<'a>, Output = crate::program::ScopedSchedule<crate::program::Flow>> {
-    legalization(shape, lanes, native)
+    schedule_for_batches(
+        shape,
+        lanes,
+        native,
+        Batches::Independent(crate::platform_search_model()),
+    )
+}
+
+pub(crate) fn schedule_for_batches<'a, 'm>(
+    shape: LatticeShape,
+    lanes: u32,
+    native: OpSet,
+    batches: Batches<'m>,
+) -> impl Pass<Input = Term<'a>, Output = crate::program::ScopedSchedule<crate::program::Flow>> {
+    legalization_for(shape, lanes, native, batches)
         .then(Lower)
         .then(Nest)
         .then(Own)

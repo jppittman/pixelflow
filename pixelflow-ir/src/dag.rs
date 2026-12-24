@@ -1,4 +1,3 @@
-#![allow(clippy::should_implement_trait)]
 //! An arena-backed DAG whose consumers never see the arena.
 //!
 //! `no_std`; needs `alloc` for the two backing `Vec`s and the memo.
@@ -773,6 +772,23 @@ impl<T> Dag<T> {
 }
 
 impl<V> SideTable<V> {
+    /// Keep old entries and initialize just the nodes appended since the
+    /// previous walk. Cloning or clearing a DAG starts a different table.
+    pub(crate) fn extend_to<T>(&mut self, dag: &Dag<T>, init: V)
+    where
+        V: Clone,
+    {
+        assert_eq!(
+            self.owner, dag.identity,
+            "side table extended from a different DAG"
+        );
+        assert!(
+            self.vals.len() <= dag.len(),
+            "DAG shrank without a new identity"
+        );
+        self.vals.resize(dag.len(), init);
+    }
+
     fn slot<T>(&self, n: Node<'_, T>) -> usize {
         assert_eq!(
             n.dag.identity, self.owner,

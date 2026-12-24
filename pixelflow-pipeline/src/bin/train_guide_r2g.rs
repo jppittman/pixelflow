@@ -77,6 +77,7 @@ use pixelflow_pipeline::training::guide_linear::{
 use pixelflow_pipeline::training::r2g::{
     LabelBudget, R2gCheckpoint, R2gRecord, RegressionTarget, sample_rank_pairs, target_value,
 };
+use pixelflow_pipeline::training::stats::{shuffled_indices, sigmoid, spearman};
 use pixelflow_search::egraph::{RuleId, RuleSet};
 
 #[derive(Parser)]
@@ -392,81 +393,8 @@ impl<R: std::io::Read> std::io::Read for HashingRead<'_, R> {
 }
 
 // ── Small stats helpers ─────────────────────────────────────────────────
-//
-// Kept as local copies rather than lifted into a shared crate module — the
-// same call `train_guide`'s own module doc makes for its `spearman`/
-// `pearson`: no `pixelflow-pipeline` module holds general-purpose stats
-// helpers today, and lifting one for a handful of four-line functions is
-// the "abstraction before subtraction has failed" smell this codebase's
-// style guide warns against.
-
-fn sigmoid(z: f32) -> f32 {
-    if z >= 0.0 {
-        1.0 / (1.0 + (-z).exp())
-    } else {
-        let e = z.exp();
-        e / (1.0 + e)
-    }
-}
-
-fn pearson(xs: &[f64], ys: &[f64]) -> Option<f64> {
-    let n = xs.len() as f64;
-    let mean_x = xs.iter().sum::<f64>() / n;
-    let mean_y = ys.iter().sum::<f64>() / n;
-    let (mut cov, mut vx, mut vy) = (0.0, 0.0, 0.0);
-    for i in 0..xs.len() {
-        let dx = xs[i] - mean_x;
-        let dy = ys[i] - mean_y;
-        cov += dx * dy;
-        vx += dx * dx;
-        vy += dy * dy;
-    }
-    if vx == 0.0 || vy == 0.0 {
-        return None;
-    }
-    Some(cov / (vx.sqrt() * vy.sqrt()))
-}
-
-fn spearman(xs: &[f64], ys: &[f64]) -> Option<f64> {
-    assert_eq!(xs.len(), ys.len(), "spearman: mismatched lengths");
-    if xs.len() < 2 {
-        return None;
-    }
-    let rank = |v: &[f64]| -> Vec<f64> {
-        let mut idx: Vec<usize> = (0..v.len()).collect();
-        idx.sort_by(|&a, &b| v[a].partial_cmp(&v[b]).expect("spearman: NaN input"));
-        let mut ranks = vec![0.0; v.len()];
-        let mut i = 0;
-        while i < idx.len() {
-            let mut j = i;
-            while j + 1 < idx.len() && v[idx[j + 1]] == v[idx[i]] {
-                j += 1;
-            }
-            let avg_rank = ((i + 1) + (j + 1)) as f64 / 2.0;
-            for k in idx.iter().take(j + 1).skip(i) {
-                ranks[*k] = avg_rank;
-            }
-            i = j + 1;
-        }
-        ranks
-    };
-    pearson(&rank(xs), &rank(ys))
-}
-
-fn lcg_next(state: &mut u64) -> u64 {
-    *state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-    *state
-}
-
-fn shuffled_indices(n: usize, seed: u64) -> Vec<usize> {
-    let mut idx: Vec<usize> = (0..n).collect();
-    let mut state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    for i in (1..n).rev() {
-        let r = (lcg_next(&mut state) >> 33) as usize % (i + 1);
-        idx.swap(i, r);
-    }
-    idx
-}
+// Numerical, shuffle, and correlation helpers live in
+// `pixelflow_pipeline::training::stats`.
 
 // ── Report ───────────────────────────────────────────────────────────────
 
@@ -984,7 +912,15 @@ mod tests {
             max_expr_nodes: 1000,
             max_label_ordinal: Some(100),
         };
-        let json = fixture_row("e0", 0, "unguided", 0, 0.5, 0.25, 0.1);
+        let json = fixture_row(FixtureRow {
+            expr_name: "e0",
+            trajectory_id: 0,
+            policy: "unguided",
+            rule_slot: 0,
+            budget_fraction: 0.5,
+            return_b100: 0.25,
+            centered_b100: 0.1,
+        });
         let mut r: R2gRecord = serde_json::from_value(json).unwrap();
         r.base.expr_node_count = 150;
         r.application_ordinal = 40;
@@ -1014,7 +950,6 @@ mod tests {
         path.to_str().unwrap().to_string()
     }
 
-    #[allow(clippy::too_many_arguments)]
     /// The canonical label of the `i`-th production rule — the vocabulary a
     /// fixture row has to name for `to_sample` to resolve it.
     fn fixture_rule_label(i: usize) -> String {
@@ -1023,16 +958,27 @@ mod tests {
             .expect("fixture rule slot within the production set")
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn fixture_row(
-        expr_name: &str,
+    /// The fields of a dataset row these tests vary.
+    struct FixtureRow<'a> {
+        expr_name: &'a str,
         trajectory_id: u32,
-        policy: &str,
+        policy: &'a str,
         rule_slot: usize,
         budget_fraction: f32,
         return_b100: f32,
         centered_b100: f32,
-    ) -> serde_json::Value {
+    }
+
+    fn fixture_row(row: FixtureRow<'_>) -> serde_json::Value {
+        let FixtureRow {
+            expr_name,
+            trajectory_id,
+            policy,
+            rule_slot,
+            budget_fraction,
+            return_b100,
+            centered_b100,
+        } = row;
         // Fixtures name REAL rules: `to_sample` resolves a row's label
         // against the live vocabulary and refuses one it does not have, so a
         // made-up `rule{n}` would fail at load rather than at the assertion
@@ -1100,8 +1046,24 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("train_guide_r2g_load_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let rows = vec![
-            fixture_row("e0", 0, "unguided", 0, 0.1, 0.2, 0.15),
-            fixture_row("e0", 1, "random:1", 1, 0.2, 0.4, 0.35),
+            fixture_row(FixtureRow {
+                expr_name: "e0",
+                trajectory_id: 0,
+                policy: "unguided",
+                rule_slot: 0,
+                budget_fraction: 0.1,
+                return_b100: 0.2,
+                centered_b100: 0.15,
+            }),
+            fixture_row(FixtureRow {
+                expr_name: "e0",
+                trajectory_id: 1,
+                policy: "random:1",
+                rule_slot: 1,
+                budget_fraction: 0.2,
+                return_b100: 0.4,
+                centered_b100: 0.35,
+            }),
         ];
         let path = write_fixture(&dir, "fixture.jsonl", &rows);
 
@@ -1165,15 +1127,15 @@ mod tests {
         let mut rows = Vec::new();
         for i in 0..100u32 {
             let (rule_idx, y) = if i % 2 == 0 { (0, -0.5) } else { (1, 0.5) };
-            rows.push(fixture_row(
-                &format!("e{i}"),
-                i,
-                "unguided",
-                rule_idx,
-                0.3,
-                y,
-                y,
-            ));
+            rows.push(fixture_row(FixtureRow {
+                expr_name: &format!("e{i}"),
+                trajectory_id: i,
+                policy: "unguided",
+                rule_slot: rule_idx,
+                budget_fraction: 0.3,
+                return_b100: y,
+                centered_b100: y,
+            }));
         }
         let train_path = write_fixture(&dir, "train.jsonl", &rows);
         let dev_path = write_fixture(&dir, "dev.jsonl", &rows);

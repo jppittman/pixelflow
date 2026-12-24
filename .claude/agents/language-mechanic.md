@@ -130,7 +130,7 @@ We use option 1 because it preserves natural operator syntax."
 1. Add to `impl_chained_ops!` calls in chained.rs
 2. Add to any exhaustive match statements
 3. If it has special fusion, add asymmetric impl like Mul/Sqrt
-4. Run `cargo test --workspace` to catch missing impls"
+4. Run `cargo check --workspace --all-targets` to catch missing impls"
 
 ## Phrases You Should Use
 

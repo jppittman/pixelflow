@@ -5,7 +5,7 @@ order effect on its own (`docs/archive/plans/2026-09-01-phase3-round2-registrati
 Reuses `round2_register_stats.py`'s loader and per-rule-set statistics
 verbatim (same HEADER, same GRID, same closure-aware-reference convention,
 same bootstrap protocol) rather than re-deriving them — a copy here would be
-exactly the kind of second definition CLAUDE.md warns against. This script
+exactly the kind of second definition AGENTS.md warns against. This script
 adds only what v2's tool does not compute:
 
   Delta_U(p)  U(p) - U(OrderMatchedBase(seed, |p|))            (registration-v3 SS3)

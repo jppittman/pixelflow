@@ -6,7 +6,7 @@ description: Design a thing by saying what it means before building it, in three
 # Denotational design
 
 Design is choosing the denotation; the implementation is then obliged to it
-(CLAUDE.md, "Denote before you build"). This skill is that rule as a
+(AGENTS.md, "Denote before you build"). This skill is that rule as a
 procedure, in three passes named for the people whose method each one is.
 The passes run in order and pull in opposite directions, and that is the
 point: each refuses something the one before it would have let through.

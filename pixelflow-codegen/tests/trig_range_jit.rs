@@ -1,6 +1,6 @@
 //! `sin`/`cos`/`tan` range and domain, asserted on emitted machine code.
 //!
-//! CLAUDE.md's
+//! AGENTS.md's
 //! "Precision is on the table; range is not": `pixelflow-ir/tests/trig_range.rs`
 //! asserted this property through the scalar interpreter (`eval_scalar`) and
 //! was deleted with it (commit `077c1641`, "a glyph is two folds over one
@@ -10,7 +10,7 @@
 //! `pixelflow_codegen::emit::CompiledKernel`, the same route
 //! `transcendental_jit.rs` uses.
 //!
-//! The property, exactly as CLAUDE.md states it: **range is a hard property,
+//! The property, exactly as AGENTS.md states it: **range is a hard property,
 //! asserted with no tolerance, while accuracy is a tunable.**
 //! `sin`/`cos` return values in `[-1, 1]` for every input in the documented
 //! domain `|x| < TRIG_DOMAIN` (2²⁰, `pixelflow_ir::passes::TRIG_DOMAIN`);
@@ -31,7 +31,7 @@
 //! passes.rs`) builds into the expansion itself. It does not evaluate
 //! `Sin`/`Cos`/`Tan`/`If`/`Lt` a second time through any oracle, so a bug
 //! shared by every tier (the failure mode that let the original defect ship,
-//! per CLAUDE.md) cannot cancel out here the way a same-form differential
+//! per AGENTS.md) cannot cancel out here the way a same-form differential
 //! check would let it.
 //!
 //! # Sampling
@@ -220,7 +220,7 @@ fn build_samples() -> Vec<f32> {
 }
 
 /// A function's own range claim: `sin`/`cos` are bounded to `[-1, 1]`, `tan`
-/// has no such bound (CLAUDE.md: "`tan` is unbounded, so its range claim is
+/// has no such bound (AGENTS.md: "`tan` is unbounded, so its range claim is
 /// only the NaN-outside-domain half").
 #[derive(Clone, Copy)]
 enum Bound {
@@ -231,7 +231,7 @@ enum Bound {
 /// Assert the domain contract for one function's `(input, output)` pairs:
 /// NaN outside the domain, never NaN inside it, and (for `Bound::Unit`)
 /// `|output| <= 1.0` inside it — asserted with no tolerance at all, per
-/// CLAUDE.md's "range is a hard property, asserted with no tolerance".
+/// AGENTS.md's "range is a hard property, asserted with no tolerance".
 fn check_domain_contract(name: &str, bound: Bound, samples: &[(f32, f32)]) {
     for &(x, got) in samples {
         if in_domain(x) {

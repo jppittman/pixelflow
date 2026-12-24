@@ -95,6 +95,7 @@
 //!     --out-md docs/results/2026-09-01-counterfactual-credit.md
 //! ```
 
+use pixelflow_pipeline::training::stats;
 use std::collections::{BTreeSet, HashMap};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -724,65 +725,6 @@ fn mean(xs: &[f64]) -> f64 {
     xs.iter().sum::<f64>() / xs.len() as f64
 }
 
-/// Pearson correlation coefficient. For a binary `xs` (0.0/1.0, our four
-/// bounds), this IS the point-biserial correlation with `ys` by
-/// construction — no separate formula needed. `NaN` when either series has
-/// zero variance (reported as such, never silently coerced to 0).
-fn pearson(xs: &[f64], ys: &[f64]) -> f64 {
-    assert_eq!(xs.len(), ys.len());
-    let n = xs.len();
-    if n < 2 {
-        return f64::NAN;
-    }
-    let mx = mean(xs);
-    let my = mean(ys);
-    let mut cov = 0.0;
-    let mut vx = 0.0;
-    let mut vy = 0.0;
-    for i in 0..n {
-        let dx = xs[i] - mx;
-        let dy = ys[i] - my;
-        cov += dx * dy;
-        vx += dx * dx;
-        vy += dy * dy;
-    }
-    if vx == 0.0 || vy == 0.0 {
-        return f64::NAN;
-    }
-    cov / (vx.sqrt() * vy.sqrt())
-}
-
-/// Average-rank transform (ties share the mean of their would-be ranks) —
-/// the standard Spearman tie convention.
-fn average_ranks(xs: &[f64]) -> Vec<f64> {
-    let n = xs.len();
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&a, &b| {
-        xs[a]
-            .partial_cmp(&xs[b])
-            .expect("counterfactual_credit: NaN in rank")
-    });
-    let mut ranks = vec![0.0; n];
-    let mut i = 0;
-    while i < n {
-        let mut j = i;
-        while j + 1 < n && xs[order[j + 1]] == xs[order[i]] {
-            j += 1;
-        }
-        // Ranks are 1-based; average the tied block's would-be ranks.
-        let avg_rank = ((i + 1) + (j + 1)) as f64 / 2.0;
-        for &idx in &order[i..=j] {
-            ranks[idx] = avg_rank;
-        }
-        i = j + 1;
-    }
-    ranks
-}
-
-fn spearman(xs: &[f64], ys: &[f64]) -> f64 {
-    pearson(&average_ranks(xs), &average_ranks(ys))
-}
-
 #[derive(Default)]
 struct BoundStats {
     pearson_pooled: f64,
@@ -841,7 +783,7 @@ fn spearman_over(rows: &[&Row], idx: &[usize], proxy: ProxyOf<'_>, truth: Truth)
             ys.push(truth.of(rows[i]));
         }
     }
-    spearman(&xs, &ys)
+    stats::spearman(&xs, &ys).unwrap_or(f64::NAN)
 }
 
 fn pearson_over(rows: &[&Row], idx: &[usize], proxy: ProxyOf<'_>, truth: Truth) -> f64 {
@@ -853,7 +795,7 @@ fn pearson_over(rows: &[&Row], idx: &[usize], proxy: ProxyOf<'_>, truth: Truth) 
             ys.push(truth.of(rows[i]));
         }
     }
-    pearson(&xs, &ys)
+    stats::pearson(&xs, &ys).unwrap_or(f64::NAN)
 }
 
 /// 2.5 / 97.5 percentiles of a bootstrap sample, `NaN`s ignored (a resample
@@ -922,10 +864,6 @@ fn score_proxy(
     }
 }
 
-fn bit(b: bool) -> Option<f64> {
-    Some(if b { 1.0 } else { 0.0 })
-}
-
 /// Per-rule view of the sampled applications: does the rule pay by Δ, and
 /// what does the R2G model think of it? (The `pythagorean` question.)
 struct RuleDelta {
@@ -971,12 +909,12 @@ fn json_num(x: f64) -> String {
     }
 }
 
-fn write_bound_json(out: &mut String, name: &str, s: &BoundStats, trailing_comma: bool) {
-    out.push_str(&format!(
+fn bound_json(name: &str, s: &BoundStats) -> String {
+    format!(
         "    {name:?}: {{\"pearson_pooled\": {}, \"spearman_pooled\": {}, \
          \"spearman_pooled_ci95\": [{}, {}], \"spearman_diff_vs_r2g_ci95\": [{}, {}], \
          \"pearson_sh\": {}, \"spearman_sh\": {}, \"pearson_dev\": {}, \"spearman_dev\": {}, \
-         \"n_pooled\": {}, \"n_sh\": {}, \"n_dev\": {}, \"n_excluded\": {}}}{}\n",
+         \"n_pooled\": {}, \"n_sh\": {}, \"n_dev\": {}, \"n_excluded\": {}}}",
         json_num(s.pearson_pooled),
         json_num(s.spearman_pooled),
         json_num(s.spearman_pooled_ci.0),
@@ -991,8 +929,7 @@ fn write_bound_json(out: &mut String, name: &str, s: &BoundStats, trailing_comma
         s.n_sh,
         s.n_dev,
         s.n_excluded,
-        if trailing_comma { "," } else { "" },
-    ));
+    )
 }
 
 /// A JSON string or `null` — `{:?}` on an `Option<String>` would print
@@ -1386,10 +1323,12 @@ fn main() {
             ));
         }
         let bounds: [(&'static str, BoundProxy); 4] = [
-            ("loose", |r| bit(r.bit_loose)),
-            ("tight", |r| bit(r.bit_tight)),
-            ("strict", |r| bit(r.bit_strict)),
-            ("strict_by_output_class", |r| bit(r.bit_strict_class)),
+            ("loose", |r| Some(f64::from(r.bit_loose))),
+            ("tight", |r| Some(f64::from(r.bit_tight))),
+            ("strict", |r| Some(f64::from(r.bit_strict))),
+            ("strict_by_output_class", |r| {
+                Some(f64::from(r.bit_strict_class))
+            }),
         ];
         for (name, f) in bounds {
             table.push((name, score_proxy(&row_refs, &f, &resamples, boot, truth)));
@@ -1595,15 +1534,19 @@ fn main() {
         args.bootstrap_resamples
     ));
     json.push_str("  \"bounds\": {\n");
-    for (i, (name, s)) in proxy_table.iter().enumerate() {
-        write_bound_json(&mut json, name, s, i + 1 < proxy_table.len());
-    }
-    json.push_str("  },\n");
+    let bounds: Vec<String> = proxy_table
+        .iter()
+        .map(|(name, s)| bound_json(name, s))
+        .collect();
+    json.push_str(&bounds.join(",\n"));
+    json.push_str("\n  },\n");
     json.push_str("  \"bounds_vs_multi_mask\": {\n");
-    for (i, (name, s)) in proxy_table_multi.iter().enumerate() {
-        write_bound_json(&mut json, name, s, i + 1 < proxy_table_multi.len());
-    }
-    json.push_str("  },\n");
+    let bounds: Vec<String> = proxy_table_multi
+        .iter()
+        .map(|(name, s)| bound_json(name, s))
+        .collect();
+    json.push_str(&bounds.join(",\n"));
+    json.push_str("\n  },\n");
     json.push_str("  \"per_rule_delta\": [\n");
     for (i, rd) in rule_deltas.iter().enumerate() {
         json.push_str(&format!(

@@ -10,12 +10,14 @@
   copies captured tables into a contiguous little-endian image. The [common backend](../backend.rs)
   optimizes and relinks the graph against its expanded signature.
 - The [SIMD128 emitter](wasm.rs) implements [shared selection](../selection.rs) with typed locals.
-  It keeps a lookup (`i8x16.swizzle`) and a bit count (`i8x16.popcnt`). A saturating add and the bit matrix
-  products arrive as word arithmetic, here and in WGSL.
+  It keeps a lookup (`i8x16.swizzle`), a bit count (`i8x16.popcnt`), and a lane-invariant `BitMatOr`
+  (two `i8x16.swizzle` over nibble tables of its columns' ors). A saturating add and `BitMatXor`
+  arrive as word arithmetic.
   A value live across a back edge must survive the loop. A partial last batch stores only live lanes.
 - [WGSL generation](../wgsl.rs) consumes the same argument and table order and specializes
-  the [sample body](../shader.rs) to a fragment position. It receives lookups and bit counts as word
-  arithmetic. Tables are declared as words (`array<u32>`), which preserves a NaN payload in a table entry.
+  the [sample body](../shader.rs) to a fragment position. It keeps a bit count (`countOneBits`) and
+  receives lookups, saturating adds and bit matrix products as word arithmetic. Tables are declared
+  as words (`array<u32>`), which preserves a NaN payload in a table entry.
 
 ## Never
 - Cross-compilation works on a build host or in Wasm without native ISA detection.

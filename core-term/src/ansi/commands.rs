@@ -370,6 +370,16 @@ pub enum AnsiCommand {
     Error(u8),
 }
 
+/// One complete CSI sequence, as the parser collected it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CsiSequence<'a> {
+    pub(crate) params: &'a [u16],
+    pub(crate) intermediates: &'a [u8],
+    /// Whether a private marker (`?`) opened the parameters.
+    pub(crate) is_private: bool,
+    pub(crate) final_byte: u8,
+}
+
 impl AnsiCommand {
     /// Parses a C0 control code.
     pub(crate) fn from_c0(byte: u8) -> Option<Self> {
@@ -599,10 +609,12 @@ impl AnsiCommand {
     }
 
     pub(crate) fn from_csi(
-        params: &[u16],
-        intermediates: &[u8],
-        is_private: bool,
-        final_byte: u8,
+        CsiSequence {
+            params,
+            intermediates,
+            is_private,
+            final_byte,
+        }: CsiSequence<'_>,
     ) -> Option<Self> {
         let param_or = |idx: usize, default: u16| params.get(idx).copied().unwrap_or(default);
         let param_or_1 = |idx: usize| param_or(idx, 1).max(1);

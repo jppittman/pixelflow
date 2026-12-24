@@ -156,12 +156,12 @@ impl MacAudioSink {
         channels: u16,
         frames_per_buffer: u32,
     ) -> Result<Self, RuntimeError> {
-        let surface = Surface::new(
-            crate::api::private::WindowId::PRIMARY,
-            crate::geometry::LogicalSize::new(frames_per_buffer, u32::from(channels)),
-            crate::geometry::PhysicalSize::new(frames_per_buffer, u32::from(channels)),
-            f64::from(sample_rate.get()),
-        );
+        let surface = Surface {
+            id: crate::api::private::WindowId::PRIMARY,
+            logical: crate::geometry::LogicalSize::new(frames_per_buffer, u32::from(channels)),
+            physical: crate::geometry::PhysicalSize::new(frames_per_buffer, u32::from(channels)),
+            scale: f64::from(sample_rate.get()),
+        };
         Self::start_with(surface, Source::Target(target), None)
     }
 

@@ -224,10 +224,17 @@ fn push_stage(arena: &mut ExprArena, spec: &OpSpec, acc: ExprId, i: usize) -> Ex
     }
 }
 
-/// Throughput kernel: sum of K independent op applications (or, for the
-/// baseline, the same kernel with each op application replaced by its
-/// argument). Marginal cost = (op_kernel - baseline) / K.
-fn throughput_arena(spec: &OpSpec, with_op: bool) -> (ExprArena, ExprId) {
+/// What each term of a throughput kernel is.
+#[derive(Clone, Copy)]
+enum Term {
+    /// The op under measurement, applied to its argument.
+    Op,
+    /// The argument alone: what the kernel costs without the op.
+    Argument,
+}
+
+/// Throughput kernel: a sum of K independent terms. Marginal cost = (op_kernel - baseline) / K.
+fn throughput_arena(spec: &OpSpec, measured: Term) -> (ExprArena, ExprId) {
     let mut arena = ExprArena::new();
     let vars: Vec<ExprId> = (0..4).map(|i| arena.push_var(i)).collect();
     let mut acc: Option<ExprId> = None;
@@ -235,8 +242,9 @@ fn throughput_arena(spec: &OpSpec, with_op: bool) -> (ExprArena, ExprId) {
         let v = vars[i % 4];
         let c = arena.push_const(0.3 + 0.11 * i as f32);
         let m = arena.push_binary(OpKind::Mul, v, c);
-        let term = if with_op {
-            match spec.stage {
+        let term = match measured {
+            Term::Argument => m,
+            Term::Op => match spec.stage {
                 Stage::UnaryScaled(..) => arena.push_unary(spec.op, m),
                 Stage::BinaryConstRight(c0, _) => {
                     let k = arena.push_const(c0 + 0.013 * i as f32);
@@ -260,9 +268,7 @@ fn throughput_arena(spec: &OpSpec, with_op: bool) -> (ExprArena, ExprId) {
                     let b = arena.push_binary(OpKind::Mul, m, cb);
                     arena.push_ternary(spec.op, cond, a, b)
                 }
-            }
-        } else {
-            m
+            },
         };
         acc = Some(match acc {
             None => term,
@@ -324,8 +330,8 @@ fn main() {
     // Pass 2: throughput marginals.
     let mut thr_marginal = Vec::new();
     for spec in &specs {
-        let (a_op, r_op) = throughput_arena(spec, true);
-        let (a_base, r_base) = throughput_arena(spec, false);
+        let (a_op, r_op) = throughput_arena(spec, Term::Op);
+        let (a_base, r_base) = throughput_arena(spec, Term::Argument);
         let ns_op = measure(&mut session, &a_op, r_op, BenchMode::Throughput, reps);
         let ns_base = measure(&mut session, &a_base, r_base, BenchMode::Throughput, reps);
         thr_marginal.push((ns_op - ns_base) / K_THROUGHPUT as f64);

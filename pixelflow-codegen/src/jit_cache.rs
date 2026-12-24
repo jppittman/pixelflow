@@ -275,8 +275,6 @@ pub(crate) trait Schedule: PixelCost {
         &self,
         kernel: &Kernel,
         shape: LatticeShape,
-        buffers: &[BufferDecl],
-        uniforms: &[UniformDecl],
     ) -> Result<Option<TilePlan>, CompileError>
     where
         Self: Sized,
@@ -286,9 +284,10 @@ pub(crate) trait Schedule: PixelCost {
         else {
             return Ok(None);
         };
+        let link = &kernel.link_signature().expanded;
         let mut slots = plan.arena.uniforms()[..plan.axes.len()].to_vec();
-        slots.extend_from_slice(uniforms);
-        (plan.arena, plan.root) = plan.arena.relink(plan.root, buffers, &slots);
+        slots.extend_from_slice(&link.uniforms);
+        (plan.arena, plan.root) = plan.arena.relink(plan.root, &link.buffers, &slots);
         Ok(Some(plan))
     }
 }
@@ -305,6 +304,9 @@ impl PixelCost for Cpu {
 impl Backend for Cpu {
     type Program = emit::CompileResult;
     type Error = CompileError;
+    fn search_model(&self) -> &'static pixelflow_search::egraph::decision::SearchModel {
+        crate::platform_search_model()
+    }
     fn emit(
         &self,
         arena: &ExprArena,
@@ -399,7 +401,7 @@ fn rows(
         uniforms,
     } = link;
     let code = entry.rows.get(|| {
-        let code = Cpu.compile_rows(kernel, shape, &buffers, &uniforms)?.code;
+        let code = Cpu.compile_rows(kernel, shape)?.code;
         entry.record(&code);
         Ok(Arc::new(code))
     })?;
@@ -530,22 +532,19 @@ pub fn extract_tile(
     kernel: &Kernel,
     shape: LatticeShape,
 ) -> Result<Option<TileShader>, CompileError> {
-    let link = &kernel.link_signature().expanded;
-    Ok(Cpu
-        .schedule(kernel, shape, &link.buffers, &link.uniforms)?
-        .map(|p| {
-            let mut extent = p.tile;
-            // A vertical strip has no Y quotient. Split it into worker claims.
-            if !p.axes.contains(&1) {
-                extent[1] = extent[1].min(DEFAULT_BAND_ROWS);
-            }
-            TileShader {
-                arena: p.arena,
-                root: p.root,
-                extent,
-                axes: p.axes,
-            }
-        }))
+    Ok(Cpu.schedule(kernel, shape)?.map(|p| {
+        let mut extent = p.tile;
+        // A vertical strip has no Y quotient. Split it into worker claims.
+        if !p.axes.contains(&1) {
+            extent[1] = extent[1].min(DEFAULT_BAND_ROWS);
+        }
+        TileShader {
+            arena: p.arena,
+            root: p.root,
+            extent,
+            axes: p.axes,
+        }
+    }))
 }
 
 /// Emit an extracted row expression in an already linked slot order.
@@ -905,23 +904,30 @@ mod tests {
 
     // ─────────────────────── the link step ───────────────────────
 
-    /// `(x − cx)·r + cy` over fresh uniform instances: one shape, many
-    /// factors. `declared_first` flips the table order so the link, not the
-    /// declaration order, is what the code is compiled against.
     /// `canonical` over a whole kernel — its fragment is already linked in
     /// these tests, so the arena and root are just its parts.
     fn canon(k: &Kernel) -> Canonical {
         k.term().canonical()
     }
 
-    fn circle_of(declared_first: bool) -> (Kernel, [UniformDecl; 3]) {
+    /// The order a circle's uniforms enter its declaration table.
+    #[derive(Clone, Copy)]
+    enum Declared {
+        CentreFirst,
+        RadiusFirst,
+    }
+
+    /// `(x − cx)·r + cy` over fresh uniform instances: one shape, many
+    /// factors. `declared` flips the table order so the link, not the
+    /// declaration order, is what the code is compiled against.
+    fn circle_of(declared: Declared) -> (Kernel, [UniformDecl; 3]) {
         let decl = |default| UniformDecl {
             id: UniformIdentity::mint(),
             default: Some(default),
         };
         let (cx, cy, r) = (decl(0.0), decl(0.0), decl(1.0));
         let mut a = ExprArena::new();
-        let (scx, scy, sr) = if declared_first {
+        let (scx, scy, sr) = if matches!(declared, Declared::CentreFirst) {
             let scx = a.declare_uniform(cx);
             let scy = a.declare_uniform(cy);
             let sr = a.declare_uniform(r);
@@ -947,7 +953,7 @@ mod tests {
     fn a_thousand_circles_share_one_region_with_a_thousand_links() {
         let mut first: Option<Arc<CompiledKernel>> = None;
         for i in 0..1000 {
-            let (k, [cx, r, cy]) = circle_of(i % 2 == 0);
+            let (k, [cx, r, cy]) = circle_of([Declared::CentreFirst, Declared::RadiusFirst][i % 2]);
             let linked = compile(&k, TEST_SHAPE).expect("compile");
             // The link is this instance's, in first-occurrence order.
             assert_eq!(linked.uniforms, [cx, r, cy]);
@@ -961,7 +967,7 @@ mod tests {
 
     #[test]
     fn a_uniform_and_a_constant_are_different_kernels() {
-        let (k, _) = circle_of(true);
+        let (k, _) = circle_of(Declared::CentreFirst);
         let mut folded = ExprArena::new();
         let x = folded.push_var(0);
         let cx = folded.push_const(0.0);
@@ -1011,7 +1017,7 @@ mod tests {
     /// relinked arena's slots follow it regardless of declaration order.
     #[test]
     fn slots_follow_first_occurrence_not_declaration_order() {
-        let (k, [cx, r, cy]) = circle_of(false);
+        let (k, [cx, r, cy]) = circle_of(Declared::RadiusFirst);
         assert_eq!(k.uniforms(), &[r, cy, cx], "declared in the other order");
         let Canonical { uniforms, .. } = canon(&k);
         assert_eq!(uniforms, [cx, r, cy]);
@@ -1027,7 +1033,7 @@ mod tests {
         );
         // Both declaration orders canonicalize to one key — the shape, not
         // the table, is what the code is a function of.
-        let (kb, _) = circle_of(true);
+        let (kb, _) = circle_of(Declared::CentreFirst);
         assert_eq!(canon(&k).key, canon(&kb).key);
     }
 

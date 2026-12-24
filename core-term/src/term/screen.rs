@@ -867,22 +867,6 @@ impl Screen {
         }
     }
 
-    /// Deactivates the current selection.
-    ///
-    /// This sets `selection.is_active` to `false`, indicating that the selection
-    /// process (e.g., mouse drag) has ended. The selection's coordinates (`start`, `end`, `mode`)
-    /// are preserved, allowing the selection to remain visually highlighted until
-    /// it's explicitly cleared or a new selection is started.
-    /// No lines are marked dirty by this action itself, as the visual state of the
-    /// selection highlight does not change upon deactivation.
-    #[allow(dead_code)]
-    pub fn end_selection(&mut self) {
-        if self.selection.is_active {
-            self.selection.is_active = false;
-            trace!("Selection ended. Active: {}", self.selection.is_active);
-        }
-    }
-
     /// Clears the current selection entirely and marks the previously selected area as dirty.
     ///
     /// This resets the selection state to its default (no selection active, no start/end points).
@@ -906,7 +890,10 @@ impl Screen {
     ///
     /// # Returns
     /// `true` if the cell is selected, `false` otherwise.
-    #[allow(dead_code)]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no renderer draws the selection highlight yet")
+    )]
     pub fn is_selected(&self, point: Point) -> bool {
         if point.x >= self.width || point.y >= self.height {
             return false;
@@ -1323,14 +1310,6 @@ mod tests {
         let original_selection_state = screen.selection;
         screen.update_selection(Point { x: 5, y: 2 });
         assert_eq!(screen.selection, original_selection_state);
-    }
-
-    #[test]
-    fn it_should_deactivate_selection_without_clearing_its_range() {
-        let mut screen = create_test_screen(10, 5);
-        screen.start_selection(Point { x: 1, y: 1 }, SelectionMode::Cell); // Replaced Normal with Cell
-        screen.end_selection();
-        assert!(!screen.selection.is_active);
     }
 
     #[test]

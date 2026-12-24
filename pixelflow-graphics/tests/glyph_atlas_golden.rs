@@ -4,7 +4,7 @@
 //!
 //! ## What this promises, and what it deliberately does not
 //!
-//! **It does not promise `f32` bit identity, and cannot**: CLAUDE.md's
+//! **It does not promise `f32` bit identity, and cannot**: AGENTS.md's
 //! platform-divergence table is explicit that `MulAdd` is one rounding with
 //! hardware FMA and two without, `Recip`/`Rsqrt` are estimates that differ
 //! *between ISA levels of the same machine*, and `Round` ties away from zero

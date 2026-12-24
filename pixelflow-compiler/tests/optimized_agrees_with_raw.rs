@@ -25,7 +25,7 @@
 //!   and so is an FMA fusion (one rounding fewer).
 //! - `div` may be lowered to `a · recip(b)` (`MulRecip` in
 //!   `pixelflow-search/src/math/algebra.rs`), and `Recip` is a hardware estimate:
-//!   `rcpps` is ~12 bits (CLAUDE.md, "Floating point at the edges"), whose
+//!   `rcpps` is ~12 bits (AGENTS.md, "Floating point at the edges"), whose
 //!   documented maximum relative error is 1.5·2⁻¹², so the bound is `2⁻¹¹`.
 //! - `sin` and `cos` are `TRIG_DOMAIN`'s documented worst case, 1.5e-6 absolute
 //!   (`pixelflow-ir/src/passes.rs`, `expand_sin_phase`), times four.
@@ -37,8 +37,19 @@
 use pixelflow_compiler::{kernel, kernel_raw};
 use pixelflow_core::{Kernel, Lattice};
 
-const WIDTH: usize = 64;
-const HEIGHT: usize = 8;
+kernel! {
+    pub const WIDTH: usize = 64;
+    pub const HEIGHT: usize = 8;
+    const LAST_X: f32 = WIDTH as f32 - 1.0;
+    const LAST_Y: f32 = HEIGHT as f32 - 1.0;
+
+    /// The same expression over the test frame, with a subpixel X offset.
+    /// The full-domain budget is four binary32 ULPs at magnitude 16.
+    pub fn bounded_add_sub_mul(offset: { o in Real | 0 <= o and o <= 1 }) -> Real
+    where abs_error <= 1 / 131072 {
+        (X.clamp(0.0, LAST_X) + offset) * 0.25 - Y.clamp(0.0, LAST_Y) * 0.125
+    }
+}
 
 /// `sin` over `TRIG_DOMAIN`: the documented worst case, 1.5e-6 absolute, times four.
 const SIN_TOL: f64 = 6.0e-6;
@@ -92,14 +103,22 @@ fn check(name: &str, optimized: &Kernel, raw: &Kernel, oracle: impl Fn(f64, f64)
 
 #[test]
 fn add_sub_mul_agrees() {
+    let raw = kernel_raw!(|| (X + 0.5) * 0.25 - Y * 0.125);
+    let oracle = |x, y| {
+        let want = (x + 0.5) * 0.25 - y * 0.125;
+        (want, four_ulps((x + 0.5) * 0.25 + y * 0.125))
+    };
     check(
         "add_sub_mul",
         &kernel!(|| (X + 0.5) * 0.25 - Y * 0.125),
-        &kernel_raw!(|| (X + 0.5) * 0.25 - Y * 0.125),
-        |x, y| {
-            let want = (x + 0.5) * 0.25 - y * 0.125;
-            (want, four_ulps((x + 0.5) * 0.25 + y * 0.125))
-        },
+        &raw,
+        oracle,
+    );
+    check(
+        "bounded_add_sub_mul",
+        &bounded_add_sub_mul(0.5),
+        &raw,
+        oracle,
     );
 }
 

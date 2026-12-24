@@ -1,5 +1,6 @@
 """Exercise the real intent checker in small, isolated Git working trees."""
 
+import os
 import subprocess
 import sys
 import tempfile
@@ -38,7 +39,15 @@ class IntentTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        # The staged hook exports GIT_DIR and GIT_WORK_TREE for its snapshot.
+        # Inheriting those here would reinitialize the caller's repository.
+        local = subprocess.check_output(["git", "rev-parse", "--local-env-vars"], text=True).splitlines()
+        self.env = {name: value for name, value in os.environ.items() if name not in local}
+        subprocess.run(["git", "init", "-q"], cwd=self.root, env=self.env, check=True)
+        top = subprocess.check_output(
+            ["git", "rev-parse", "--show-toplevel"], cwd=self.root, env=self.env, text=True
+        )
+        self.assertEqual(Path(top.strip()).resolve(), self.root.resolve())
         self.write("Cargo.toml", '[workspace]\nmembers = ["app"]\n')
         self.write("app/Cargo.toml", '[package]\nname = "app"\n')
         self.write("app/src/lib.rs", "pub fn run() {}\n")
@@ -48,11 +57,11 @@ class IntentTests(unittest.TestCase):
         self.write(CRATE, NOTE + "[Map](../docs/MODULES.md) [Source](src/lib.rs)\n")
         self.write(MODULE, NOTE + CHILD)
         self.write(".gitignore", "target/\n")
-        subprocess.run(["git", "add", "."], cwd=self.root, check=True)
+        subprocess.run(["git", "add", "."], cwd=self.root, env=self.env, check=True)
 
     def check(self, *expected_errors):
         result = subprocess.run(
-            [sys.executable, "-B", str(CHECK)], cwd=self.root, text=True, capture_output=True
+            [sys.executable, "-B", str(CHECK)], cwd=self.root, env=self.env, text=True, capture_output=True
         )
         self.assertEqual(result.returncode, int(bool(expected_errors)), result.stdout + result.stderr)
         for message in expected_errors:

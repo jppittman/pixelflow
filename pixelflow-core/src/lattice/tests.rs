@@ -790,7 +790,7 @@ fn portable_uniform_block_matches_native_link_order() {
 static LIFT: pixelflow_ir::arena::Parameter = pixelflow_ir::arena::Parameter {
     of: "hero",
     name: "lift",
-    range: None,
+    admits: pixelflow_ir::arena::Admits::Finite,
 };
 
 #[test]

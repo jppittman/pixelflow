@@ -79,22 +79,23 @@ pub use candidate::{
     CandidateFeatures, CandidateKey, ClassContentKey, Firing,
     REGISTERED_PRIMARY_BUDGET_APPLICATIONS,
 };
-pub use cost::{CostFunction, CostModel, DEFAULT_UNKNOWN_TRIPS};
+pub use cost::{CostFunction, CostModel, DEFAULT_UNKNOWN_TRIPS, FactorCostModel};
 pub use derivative::{ChainRule, derivative_rules};
 pub use extract::{
     ChoiceCost, ClaimAudit, CostScale, ExtractedDAG, Extraction, ExtractionObjective,
-    ExtractionReport, SHARED_DAG_PASS_BYTE_BUDGET, SharedPassStats, extract, extract_dag,
+    ExtractionReport, IncrementalExtractor, Reranker, SHARED_DAG_PASS_BYTE_BUDGET, SharedPassStats,
+    extract, extract_dag,
 };
 pub use fold_rules::{EmptyFold, FactorFold, HalveFold, PeelFold, fold_rules};
 pub(crate) use graph::FrozenGraph;
 pub use graph::{
-    ApplicationMask, EGraph, HARD_MINTED_LIMIT, Limits, MaskScope, RewriteTarget, Saturation,
-    SaturationStats, SaturationStop,
+    ApplicationMask, EGraph, HARD_MINTED_LIMIT, Limits, MaskScope, PredictedRewrite, RewriteTarget,
+    Saturation, SaturationStats, SaturationStop,
 };
 #[cfg(feature = "saturation-telemetry")]
 pub use growth::{GrowthTelemetry, RuleGrowth};
 pub(crate) use insert::budget_expansions;
-pub use insert::{Declined, insert, inserted_class_count};
+pub use insert::{Declined, InsertedWitness, insert, insert_with_witness, inserted_class_count};
 #[cfg(feature = "provenance-journal")]
 pub use labeler::{EpisodeLabels, EpisodeResult, Label, RuleStats, run_episode};
 pub use node::{EClassId, ENode, Operands};
@@ -152,9 +153,9 @@ pub use crate::math::{
     trig_rules,
 };
 
-/// All rewrite rules: 40 math + 2 fusion = 42 total.
-///
-/// This is the complete rule set for optimization, training, and production.
+/// Standard [mathematical, fusion and differentiation rules](crate::math::all_rules).
+/// [`RuleSet::runtime`] adds the bounded fold rules. Generated research
+/// rules are assembled separately by [`crate::math::inflate`].
 #[must_use]
 pub fn all_rules() -> Vec<Box<dyn Rewrite>> {
     crate::math::all_rules()

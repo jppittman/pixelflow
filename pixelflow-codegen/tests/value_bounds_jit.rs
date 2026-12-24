@@ -876,12 +876,12 @@ fn lanes() -> u64 {
         .expect("a lane count fits u64")
 }
 
-/// How many times the column fold's body runs per call at [`SHAPE`]: once per
-/// batch of every row. [`SHAPE`]'s width divides by every lane count, so no
-/// remainder fold runs beside it.
-fn column_trips() -> u64 {
-    let [width, rows] = SHAPE.extent().map(u64::from);
-    rows * width.div_ceil(lanes())
+/// An X-only reduction is shared across rows. Its enclosing scope
+/// visits each full batch once. The inner store still visits every row.
+fn x_batches() -> u64 {
+    let [width, _] = SHAPE.extent().map(u64::from);
+    assert!(width.is_multiple_of(lanes()));
+    width / lanes()
 }
 
 /// The scope of `traffic` whose body runs `trips` times per call. A value
@@ -938,15 +938,18 @@ fn the_wall_over(hi: Option<f32>) -> Kernel {
 fn a_bound_that_is_not_carried_is_reloaded_at_every_latch() {
     let (value, _) = traffic_of(&the_wall_over(Some(7.0)));
     let (literal, _) = traffic_of(&the_wall_over(None));
-    let fold = |t: &EmitTraffic| *t.scopes.last().expect("a nest has a body");
+    // The store and reduction are now siblings. Identify the reduction
+    // by its literal trip count and verify that its twin has a value bound.
+    let reduction = scope_running(&literal, x_batches() * 7);
+    let fold = |t: &EmitTraffic| t.scopes[reduction];
     assert_eq!(
         fold(&value).loads,
         fold(&literal).loads + 1,
         "the fold's scope reloads its end once more than a literal's"
     );
     assert_eq!(
-        value.trips.last().map(|t| t.known()),
-        Some(None),
+        value.trips[reduction].known(),
+        None,
         "the loop's trips are an estimate: {:?}",
         value.trips
     );
@@ -966,7 +969,9 @@ fn a_guard_computed_once_per_call_is_read_again_in_every_batch() {
     };
     let (value, value_frame) = traffic_of(&over(Some(7.0)));
     let (literal, literal_frame) = traffic_of(&over(None));
-    let column = |t: &EmitTraffic| t.scopes[2];
+    let batch = scope_running(&literal, x_batches());
+    assert_eq!(value.trips[batch], literal.trips[batch]);
+    let column = |t: &EmitTraffic| t.scopes[batch];
     assert_eq!(
         column(&value).instructions,
         column(&literal).instructions + 2,
@@ -1071,7 +1076,7 @@ fn a_guard_in_the_row_fold_computes_its_fold_or_nan() {
 /// `Σ_{i<8} Σ_{j<8} (X + j + i)` with the inner count a value, against its
 /// literal twin. The enclosing fold's scope gains the guard's two selects, and
 /// where the masks cannot stay in registers across its trips (AVX-512's
-/// opmasks), the reloads; the column fold, which runs in every batch, gains
+/// opmasks), the reloads; the horizontal batch loop gains
 /// nothing.
 #[test]
 fn a_guard_around_a_fold_that_reads_an_enclosing_index_is_that_folds() {
@@ -1087,8 +1092,8 @@ fn a_guard_around_a_fold_that_reads_an_enclosing_index_is_that_folds() {
     let (value, _) = traffic_of(&over(Some(8.0)));
     let (literal, _) = traffic_of(&over(None));
 
-    let column = scope_running(&literal, column_trips());
-    let outer = scope_running(&literal, column_trips() * u64::from(OUTER));
+    let column = scope_running(&literal, x_batches());
+    let outer = scope_running(&literal, x_batches() * u64::from(OUTER));
     assert_eq!(
         value.trips[outer], literal.trips[outer],
         "the enclosing fold is the same loop: {:?} against {:?}",

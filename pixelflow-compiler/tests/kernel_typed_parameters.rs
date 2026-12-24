@@ -25,8 +25,12 @@ use pixelflow_compiler::{kernel, kernel_raw};
 use pixelflow_core::{DiscreteManifold, Kernel, Uniform};
 use pixelflow_ir::{ExprArena, OpKind};
 
-mod common;
-use common::{AT, assert_same_program, bake, x, y};
+#[path = "common/program.rs"]
+mod program;
+#[path = "common/sample.rs"]
+mod sample;
+use program::assert_same_program;
+use sample::{AT, bake};
 
 fn constant(v: f32) -> Kernel {
     Kernel::constant(v)
@@ -158,8 +162,11 @@ fn an_application_is_at() {
     let k = kernel!(|s: f32| X * 3.0 - Y * s)(1.0);
     let written = warped(&k);
     let built = k
-        .at(x().add(&constant(1.0)), y().mul(&constant(2.0)))
-        .sub(&k.at(y(), x()));
+        .at(
+            Kernel::x().add(&constant(1.0)),
+            Kernel::y().mul(&constant(2.0)),
+        )
+        .sub(&k.at(Kernel::y(), Kernel::x()));
     assert_same_program(&written, &built);
     // (4·3 − 10) − (5·3 − 3).
     assert_eq!(bake(&written), -10.0);
@@ -174,7 +181,7 @@ fn an_application_is_at() {
 fn an_argument_holding_a_fold_inside_a_fold_captures_nothing() {
     let k = folded();
     let written = shifted_sum(&k);
-    let built = Kernel::sum_over(3, |i| k.at(x().add(i), y()));
+    let built = Kernel::sum_over(3, |i| k.at(Kernel::x().add(i), Kernel::y()));
     let inline = shifted_sum_inline();
     assert_same_program(&written, &built);
     assert_same_program(&written, &inline);
@@ -197,7 +204,10 @@ fn an_argument_with_nested_folds_keeps_them() {
     let rust: f32 = (0..3).map(|i| rust_k(AT.0 + (i as f32), AT.1)).sum();
     let written = shifted_sum(&k);
     assert_eq!(bake(&written), rust);
-    assert_same_program(&written, &Kernel::sum_over(3, |i| k.at(x().add(i), y())));
+    assert_same_program(
+        &written,
+        &Kernel::sum_over(3, |i| k.at(Kernel::x().add(i), Kernel::y())),
+    );
 }
 
 /// A derivative of an application is the chain rule through the warp:
@@ -208,7 +218,10 @@ fn a_derivative_of_an_application_follows_the_warp() {
     let k = kernel!(|| X * X);
     let written = stretched(&k);
     assert_eq!(bake(&written), 24.0);
-    assert_eq!(bake(&k.at(x().mul(&constant(2.0)), y()).dx()), 24.0);
+    assert_eq!(
+        bake(&k.at(Kernel::x().mul(&constant(2.0)), Kernel::y()).dx()),
+        24.0
+    );
 }
 
 /// A derivative inside an argument survives the application and is taken
@@ -222,7 +235,10 @@ fn a_derivative_inside_an_argument_follows_the_warp() {
     let k = kernel!(|| DX(X * X));
     let written = warp2(&k);
     assert_eq!(bake(&written), 24.0);
-    assert_same_program(&written, &k.at(x().mul(&constant(2.0)), y()));
+    assert_same_program(
+        &written,
+        &k.at(Kernel::x().mul(&constant(2.0)), Kernel::y()),
+    );
     // Resolved before the warp: `2x` read at `x = 2·3`.
     let resolved_first = 2.0 * (2.0 * AT.0);
     assert_eq!(resolved_first, 12.0);
@@ -291,7 +307,7 @@ fn read_backwards(decls: &[pixelflow_ir::arena::UniformDecl]) -> Kernel {
 #[test]
 fn the_entrys_uniforms_come_first_then_each_arguments_in_order() {
     let [a0, b0, b1, b2] = [1.0, 2.0, 3.0, 4.0].map(Uniform::new);
-    let a = a0.kernel().mul(&x());
+    let a = a0.kernel().mul(&Kernel::x());
     // `b2` is declared and read by nothing.
     let b = {
         let read = read_backwards(&[b0.decl(), b1.decl()]);
@@ -355,7 +371,7 @@ fn a_kernel_held_by_name_or_as_itself_gives_the_same_sum_in_a_fold() {
 #[should_panic(expected = "reads a table")]
 fn an_argument_reading_a_table_is_refused() {
     let table = DiscreteManifold::new(vec![1.0], 1, 1).kernel();
-    let _refused = sum2(&table, x());
+    let _refused = sum2(&table, Kernel::x());
 }
 
 /// An argument is closed: a `Kernel::over` body passed on from inside its
@@ -364,5 +380,5 @@ fn an_argument_reading_a_table_is_refused() {
 #[test]
 #[should_panic(expected = "an index no fold in it binds")]
 fn an_open_argument_is_refused() {
-    let _refused = Kernel::sum_over(2, |i| shifted_sum(i.mul(&x())));
+    let _refused = Kernel::sum_over(2, |i| shifted_sum(i.mul(&Kernel::x())));
 }

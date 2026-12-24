@@ -100,7 +100,7 @@ pub struct SaturationInvocation<'a> {
     pub extracted_arena: &'a ExprArena,
     pub extracted_root: ExprId,
     /// Wall-clock of saturate+extract together. Indicative only — see
-    /// `CLAUDE.md`'s floating-point-at-the-edges notes on why timing is a
+    /// `AGENTS.md`'s floating-point-at-the-edges notes on why timing is a
     /// measurement, not a promised bound.
     pub wall_clock: Duration,
     /// A label for the kernel being optimized, when the call site has one

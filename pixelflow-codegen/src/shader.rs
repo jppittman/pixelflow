@@ -6,7 +6,7 @@ use crate::{
     pass::Pass,
     program::{BinaryOp, CompareOp, IfArm, MaskOp, Scope, ShiftOp, UnaryOp},
     schedule::schedule,
-    selection::{LaneOp, LoopScope, Select, Selection},
+    selection::{Count, LaneOp, LoopScope, Select, Selection},
 };
 use pixelflow_ir::kind::OpSet;
 use pixelflow_ir::{ExprArena, ExprId, LatticeShape, Lit};
@@ -21,11 +21,15 @@ pub(crate) enum Sort {
 
 /// Target spellings and resource addressing for one invocation.
 pub(crate) trait Dialect {
+    /// Optional word ops this shader language provides natively.
+    const NATIVE: OpSet;
     const LET: &'static str;
     const VAR: &'static str;
     const LOOP: &'static str;
     const ROUND: &'static str;
     const RSQRT: &'static str;
+    const POPCOUNT: &'static str;
+    fn cost_vector() -> &'static pixelflow_ir::PlatformCostVector;
     fn trunc(value: String) -> String;
     fn int_to_float(bits: String) -> String;
     const TO_BITS: &'static str;
@@ -35,6 +39,11 @@ pub(crate) trait Dialect {
     const TO_SIGNED: &'static str;
     fn declare(line: usize, sort: Sort) -> String;
     fn select(no: String, yes: String, cond: String) -> String;
+    /// Unsigned 32-bit saturating add, for dialects whose [`Dialect::NATIVE`]
+    /// holds `UAddSat`.
+    fn saturating_add(_a: String, _b: String) -> String {
+        crate::selection::not_native("a saturating add")
+    }
     fn uniform(&self, slot: usize) -> String;
     /// The 32-bit word at `index`, clamped into the table. Tables are words on
     /// every dialect: a load typed `f32` may canonicalize a NaN payload, and a
@@ -186,9 +195,10 @@ impl<D: Dialect> Selection for Shader<D> {
     type Pointer = Address;
     type Loop = Loop;
     type Arm = ();
-    /// No optional op reaches a shader: each arrives as word arithmetic. MSL
-    /// has `addsat`, WGSL has none of them, and the two share this selection.
-    const NATIVE: OpSet = OpSet::EMPTY;
+    const NATIVE: OpSet = D::NATIVE;
+    fn cost_vector(&self) -> &pixelflow_ir::PlatformCostVector {
+        D::cost_vector()
+    }
     fn index(&mut self, v: u32) -> u32 {
         v
     }
@@ -243,6 +253,7 @@ impl<D: Dialect> Selection for Shader<D> {
                     let symbol = match logic {
                         MaskOp::And => "&&",
                         MaskOp::Or => "||",
+                        MaskOp::Xor => "!=",
                     };
                     return Ok(
                         self.define(Sort::Mask, format!("{} {symbol} {}", x.name(), y.name()))
@@ -350,8 +361,15 @@ impl<D: Dialect> Selection for Shader<D> {
             }
             LaneOp::TableRow { .. } => crate::selection::not_native("a lookup's table row"),
             LaneOp::Shuffle { .. } => crate::selection::not_native("a lookup's shuffle"),
-            LaneOp::Popcount(_) => crate::selection::not_native("a bit count"),
-            LaneOp::SaturatingAdd(..) => crate::selection::not_native("a saturating add"),
+            LaneOp::Popcount(a) => {
+                self.read(a);
+                return Ok(self.word(format!("{}({})", D::POPCOUNT, a.bits::<D>())));
+            }
+            LaneOp::SaturatingAdd(a, b) => {
+                self.read(a);
+                self.read(b);
+                return Ok(self.word(D::saturating_add(a.bits::<D>(), b.bits::<D>())));
+            }
             LaneOp::MatrixRows { .. }
             | LaneOp::MatrixProduct { .. }
             | LaneOp::LanewiseMatrixProduct { .. }
@@ -377,12 +395,16 @@ impl<D: Dialect> Selection for Shader<D> {
         self.lines.push("}".into());
         self.blocks.pop().expect("missing shader block");
     }
-    fn begin_rows(&mut self, scope: LoopScope, index: u32) -> (Loop, u32) {
-        assert_eq!(scope.trips, Some(1));
+    fn begin_sweep(&mut self, scope: LoopScope, index: u32) -> (Loop, u32) {
+        assert_eq!(scope.count, Count::Exact(1));
         (Loop::Sample, index)
     }
+    fn output(&mut self, row: u32, col: u32) -> Address {
+        assert_eq!((row, col), (0, 0));
+        Address::Output
+    }
     fn begin_columns(&mut self, scope: LoopScope, row: u32, index: u32) -> (Loop, u32, Address) {
-        assert_eq!((scope.trips, row), (Some(1), 0));
+        assert_eq!((scope.count, row), (Count::Exact(1), 0));
         (Loop::Sample, index, Address::Output)
     }
     fn repeat(&mut self, head: Loop, step: u32, end: u32, _: Option<Address>) {

@@ -11,16 +11,17 @@
 //! The bodies that must not compile at all — an out-of-scope local, `let X` —
 //! are refused by `sema` and pinned by its unit tests, as the literals the
 //! parser refuses are by the parser's.
-//
-// The oracle closures are the kernel bodies' own text, so clippy's style
-// advice about them (`let_and_return`) would change the thing being compared.
-#![allow(clippy::let_and_return)]
+#![expect(
+    clippy::let_and_return,
+    reason = "the oracle closures are the kernel bodies' own text"
+)]
 
 use pixelflow_compiler::kernel;
 use pixelflow_core::{Kernel, Lattice};
 
-mod common;
-use common::{AT, bake};
+#[path = "common/sample.rs"]
+mod sample;
+use sample::{AT, bake};
 
 /// An inner `let` shadows only inside its own block: `({ let a = Y; a }) + a`
 /// is `Y + X`, not `Y + Y`.
@@ -122,7 +123,10 @@ fn each_use_sees_the_innermost_binding_in_scope() {
 /// then breaks the tie to even: `1.0`, a value one `f32` ulp from what was
 /// written.
 #[test]
-#[allow(clippy::excessive_precision)] // The digits past f32's precision are the witness.
+#[expect(
+    clippy::excessive_precision,
+    reason = "the digits past f32's precision are the witness"
+)]
 fn a_float_literal_rounds_once_as_rustc_rounds_it() {
     const ONCE: f32 = 1.00000005960464477539062500001_f32;
     const TWICE: f32 = 1.00000005960464477539062500001_f64 as f32;
@@ -369,11 +373,6 @@ fn a_non_finite_const_is_the_host_const() {
 /// quarter, small enough that no sum or product of them rounds.
 const FOLD_SAMPLES: [(f32, f32); 4] = [(3.0, 5.0), (-2.5, 0.5), (0.25, -1.0), (1.0, 1.0)];
 
-/// A mask as a number, so a quantifier's value can be read off a lattice.
-fn indicator(m: bool) -> f32 {
-    if m { 1.0 } else { 0.0 }
-}
-
 /// `.map(|i| e).sum()` is Σ over the range, as rustc's `Iterator::sum` is.
 #[test]
 fn a_sum_folds_as_rustcs_does() {
@@ -437,7 +436,7 @@ fn any_folds_as_rustcs_does() {
     } else {
         0.0
     });
-    let rust = |x: f32, _y: f32| indicator((0..4).any(|i| x < i as f32));
+    let rust = |x: f32, _y: f32| f32::from((0..4).any(|i| x < i as f32));
     for (x, y) in FOLD_SAMPLES.into_iter().chain([(3.0, 0.0), (-1.0, 0.0)]) {
         assert_eq!(Lattice::eval_at(&k, x, y), rust(x, y), "at ({x}, {y})");
     }
@@ -452,7 +451,7 @@ fn all_folds_as_rustcs_does() {
     } else {
         0.0
     });
-    let rust = |x: f32, y: f32| indicator((1..4).all(|i| y * (i as f32) > x));
+    let rust = |x: f32, y: f32| f32::from((1..4).all(|i| y * (i as f32) > x));
     for (x, y) in FOLD_SAMPLES.into_iter().chain([(2.0, 1.0), (0.5, 1.0)]) {
         assert_eq!(Lattice::eval_at(&k, x, y), rust(x, y), "at ({x}, {y})");
     }
@@ -581,8 +580,8 @@ fn a_fold_over_an_empty_range_is_the_identity_as_in_rustc() {
     assert_eq!(bake(&product), rust_product);
     assert_eq!(bake(&min), rust_min);
     assert_eq!(bake(&max), rust_max);
-    assert_eq!(bake(&any), indicator((3..3).any(|i| x < i as f32)));
-    assert_eq!(bake(&all), indicator((3..3).all(|i| x < i as f32)));
+    assert_eq!(bake(&any), f32::from((3..3).any(|i| x < i as f32)));
+    assert_eq!(bake(&all), f32::from((3..3).all(|i| x < i as f32)));
     assert_eq!(
         [rust_sum, rust_product, rust_min, rust_max],
         [0.0, 1.0, f32::INFINITY, f32::NEG_INFINITY]

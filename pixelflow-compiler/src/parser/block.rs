@@ -5,6 +5,7 @@ use super::expr::{Nesting, convert_expr};
 use super::fold::TUPLE_LET;
 use super::with::{convert_with, is_sentinel};
 use crate::ast::{BlockExpr, Expr, LetStmt, Literal, PLAN, Stmt, same_name};
+use proc_macro2::Span;
 use syn::{Pat, Type};
 
 /// A `{ .. }` in expression position. A block is a value, so a label has
@@ -40,10 +41,10 @@ pub(super) fn convert_block(block: syn::Block, nesting: Nesting) -> syn::Result<
 
             syn::Stmt::Expr(expr, semi) => {
                 let converted = convert_expr(expr, nesting)?;
-                if is_last && semi.is_none() {
-                    final_expr = Some(Box::new(converted));
-                } else {
-                    stmts.push(Stmt::Expr(converted));
+                match (semi, is_last) {
+                    (None, true) => final_expr = Some(Box::new(converted)),
+                    (Some(_), _) => stmts.push(Stmt::Expr(converted)),
+                    (None, false) => return Err(refuse_a_dropped_value(converted.span())),
                 }
             }
 
@@ -64,10 +65,10 @@ pub(super) fn convert_block(block: syn::Block, nesting: Nesting) -> syn::Result<
 
             syn::Stmt::Macro(mac) if is_sentinel(&mac.mac) => {
                 let converted = convert_with(mac.mac, nesting)?;
-                if is_last && mac.semi_token.is_none() {
-                    final_expr = Some(Box::new(converted));
-                } else {
-                    stmts.push(Stmt::Expr(converted));
+                match (mac.semi_token, is_last) {
+                    (None, true) => final_expr = Some(Box::new(converted)),
+                    (Some(_), _) => stmts.push(Stmt::Expr(converted)),
+                    (None, false) => return Err(refuse_a_dropped_value(converted.span())),
                 }
             }
 
@@ -91,6 +92,20 @@ pub(super) fn convert_block(block: syn::Block, nesting: Nesting) -> syn::Result<
         expr: final_expr,
         span,
     })
+}
+
+/// `match e { … } - X` where a statement starts: Rust ends the statement at the
+/// `}`, so the choice is dropped and the value is `-X`. rustc refuses it
+/// (E0308), and so is it here.
+fn refuse_a_dropped_value(span: Span) -> syn::Error {
+    syn::Error::new(
+        span,
+        "a value that nothing uses\n\
+         \n\
+         note: a statement that starts with `if`, `match` or `{` ends at its `}`, so \
+         what follows is another expression\n\
+         help: put it in parentheses, `(match e { … }) - X`, or bind it with `let`",
+    )
 }
 
 /// A `let`: a plain name bound to its expression, or `let (a, b) = (e1,

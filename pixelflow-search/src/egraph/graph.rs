@@ -222,6 +222,24 @@ impl Default for EGraph {
     }
 }
 
+/// Exact hash-consed structural preview of a [`RewriteAction`] without mutating
+/// the e-graph (produced by the same [`NodeSink`] shape builders that
+/// `EGraph::apply_action` executes).
+#[derive(Clone, Debug)]
+pub struct PredictedRewrite {
+    /// Result class of the rewrite: either an existing canonical class
+    /// (`id.index() < base_classes`) or a newly minted synthetic class
+    /// (`id.index() >= base_classes`, indexing `minted[id.index() - base_classes]`).
+    /// `None` only when a `RewriteAction::Plan` declines.
+    pub root: Option<EClassId>,
+    /// `egraph.num_classes()` at prediction time (boundary between existing
+    /// classes and synthetic minted classes).
+    pub base_classes: usize,
+    /// Newly minted e-nodes in exact creation order (`minted[i]` corresponds
+    /// to synthetic `EClassId::from_index(base_classes + i)`).
+    pub minted: Vec<ENode>,
+}
+
 impl EGraph {
     /// Create an empty store.
     ///
@@ -301,7 +319,8 @@ impl EGraph {
     /// Every operand, a fold's body included. A graph between a `union` and
     /// the `rebuild` that follows it holds nodes naming merged-away classes,
     /// and only this copy can be compared with another.
-    pub(crate) fn canonical_node(&self, node: ENode) -> ENode {
+    #[must_use]
+    pub fn canonical_node(&self, node: ENode) -> ENode {
         self.graph.canonical_node(node)
     }
 
@@ -1027,17 +1046,29 @@ impl EGraph {
         action: &RewriteAction,
         pending: &mut HashMap<ENode, EClassId>,
     ) -> usize {
+        self.predict_rewrite(action, pending).minted.len()
+    }
+
+    /// Predict the exact hash-consed structural subgraph committing `action`
+    /// would produce against this graph without mutating anything.
+    pub fn predict_rewrite(
+        &self,
+        action: &RewriteAction,
+        pending: &mut HashMap<ENode, EClassId>,
+    ) -> PredictedRewrite {
         match action {
-            RewriteAction::Union(_) => 0,
-            RewriteAction::Create(node) => self.predict(pending, |s| {
-                s.make(*node);
-            }),
+            RewriteAction::Union(target) => PredictedRewrite {
+                root: Some(self.find(*target)),
+                base_classes: self.num_classes(),
+                minted: Vec::new(),
+            },
+            RewriteAction::Create(node) => self.predict_nodes(pending, |s| Some(s.make(*node))),
             RewriteAction::Instantiate {
                 template,
                 entry,
                 bindings,
-            } => self.predict(pending, |s| {
-                instantiate_template(s, template.entry_at(*entry), bindings);
+            } => self.predict_nodes(pending, |s| {
+                Some(instantiate_template(s, template.entry_at(*entry), bindings))
             }),
             RewriteAction::Distribute {
                 outer,
@@ -1045,15 +1076,15 @@ impl EGraph {
                 a,
                 b,
                 c,
-            } => self.predict(pending, |s| {
-                distribute_shape(
+            } => self.predict_nodes(pending, |s| {
+                Some(distribute_shape(
                     s,
                     Distributive {
                         outer: *outer,
                         inner: *inner,
                     },
                     [*a, *b, *c],
-                );
+                ))
             }),
             RewriteAction::Factor {
                 outer,
@@ -1061,33 +1092,33 @@ impl EGraph {
                 common,
                 unique_l,
                 unique_r,
-            } => self.predict(pending, |s| {
-                factor_shape(
+            } => self.predict_nodes(pending, |s| {
+                Some(factor_shape(
                     s,
                     Distributive {
                         outer: *outer,
                         inner: *inner,
                     },
                     [*common, *unique_l, *unique_r],
-                );
+                ))
             }),
             RewriteAction::Canonicalize {
                 target,
                 inverse,
                 a,
                 b,
-            } => self.predict(pending, |s| {
-                canonicalize_shape(s, *target, *inverse, *a, *b);
+            } => self.predict_nodes(pending, |s| {
+                Some(canonicalize_shape(s, *target, *inverse, *a, *b))
             }),
-            RewriteAction::Associate { op, a, b, c } => self.predict(pending, |s| {
-                associate_shape(s, *op, *a, *b, *c);
+            RewriteAction::Associate { op, a, b, c } => {
+                self.predict_nodes(pending, |s| Some(associate_shape(s, *op, *a, *b, *c)))
+            }
+            RewriteAction::ReverseAssociate { op, a, b, c } => self.predict_nodes(pending, |s| {
+                Some(reverse_associate_shape(s, *op, *a, *b, *c))
             }),
-            RewriteAction::ReverseAssociate { op, a, b, c } => self.predict(pending, |s| {
-                reverse_associate_shape(s, *op, *a, *b, *c);
-            }),
-            RewriteAction::OddParity { func, inner } => self.predict(pending, |s| {
-                odd_parity_shape(s, *func, *inner);
-            }),
+            RewriteAction::OddParity { func, inner } => {
+                self.predict_nodes(pending, |s| Some(odd_parity_shape(s, *func, *inner)))
+            }
             RewriteAction::AngleAddition {
                 term1_op1,
                 term1_op2,
@@ -1096,8 +1127,8 @@ impl EGraph {
                 term2_sign,
                 a,
                 b,
-            } => self.predict(pending, |s| {
-                angle_addition_shape(
+            } => self.predict_nodes(pending, |s| {
+                Some(angle_addition_shape(
                     s,
                     AngleTerms {
                         term1: Product {
@@ -1111,73 +1142,82 @@ impl EGraph {
                         term2_sign: *term2_sign,
                     },
                     [*a, *b],
-                );
+                ))
             }),
             RewriteAction::Homomorphism {
                 func,
                 target_op,
                 a,
                 b,
-            } => self.predict(pending, |s| {
-                homomorphism_shape(s, *func, *target_op, *a, *b);
+            } => self.predict_nodes(pending, |s| {
+                Some(homomorphism_shape(s, *func, *target_op, *a, *b))
             }),
-            RewriteAction::PowerCombine { base, exp_a, exp_b } => self.predict(pending, |s| {
-                power_combine_shape(s, *base, *exp_a, *exp_b);
-            }),
-            RewriteAction::ReverseAngleAddition { trig_op, a, b } => self.predict(pending, |s| {
-                reverse_angle_addition_shape(s, *trig_op, *a, *b);
-            }),
-            RewriteAction::HalfAngleProduct { x } => self.predict(pending, |s| {
-                half_angle_product_shape(s, *x);
-            }),
-            RewriteAction::Doubling { a } => self.predict(pending, |s| {
-                doubling_shape(s, *a);
-            }),
-            RewriteAction::Halving { a } => self.predict(pending, |s| {
-                halving_shape(s, *a);
-            }),
-            RewriteAction::PowerRecurrence { base, exponent } => self.predict(pending, |s| {
-                power_recurrence_shape(s, *base, *exponent);
+            RewriteAction::PowerCombine { base, exp_a, exp_b } => self
+                .predict_nodes(pending, |s| {
+                    Some(power_combine_shape(s, *base, *exp_a, *exp_b))
+                }),
+            RewriteAction::ReverseAngleAddition { trig_op, a, b } => self
+                .predict_nodes(pending, |s| {
+                    Some(reverse_angle_addition_shape(s, *trig_op, *a, *b))
+                }),
+            RewriteAction::HalfAngleProduct { x } => {
+                self.predict_nodes(pending, |s| Some(half_angle_product_shape(s, *x)))
+            }
+            RewriteAction::Doubling { a } => {
+                self.predict_nodes(pending, |s| Some(doubling_shape(s, *a)))
+            }
+            RewriteAction::Halving { a } => {
+                self.predict_nodes(pending, |s| Some(halving_shape(s, *a)))
+            }
+            RewriteAction::PowerRecurrence { base, exponent } => self.predict_nodes(pending, |s| {
+                Some(power_recurrence_shape(s, *base, *exponent))
             }),
             RewriteAction::LogPower {
                 log_op,
                 base,
                 exponent,
-            } => self.predict(pending, |s| {
-                log_power_shape(s, *log_op, *base, *exponent);
+            } => self.predict_nodes(pending, |s| {
+                Some(log_power_shape(s, *log_op, *base, *exponent))
             }),
-            RewriteAction::ExpandSquare { a, b } => self.predict(pending, |s| {
-                expand_square_shape(s, *a, *b);
-            }),
-            RewriteAction::DiffOfSquares { a, b } => self.predict(pending, |s| {
-                diff_of_squares_shape(s, *a, *b);
-            }),
-            RewriteAction::Differentiate { inner, var } => self.predict(pending, |s| {
-                derivative_shape(s, inner, *var);
-            }),
-            RewriteAction::Plan(plan) => self.predict(pending, |s| {
-                // A declined plan has minted what came before the refusal,
-                // which is what the count reads.
-                plan_shape(s, plan);
-            }),
+            RewriteAction::ExpandSquare { a, b } => {
+                self.predict_nodes(pending, |s| Some(expand_square_shape(s, *a, *b)))
+            }
+            RewriteAction::DiffOfSquares { a, b } => {
+                self.predict_nodes(pending, |s| Some(diff_of_squares_shape(s, *a, *b)))
+            }
+            RewriteAction::Differentiate { inner, var } => {
+                self.predict_nodes(pending, |s| Some(derivative_shape(s, inner, *var)))
+            }
+            RewriteAction::Plan(plan) => self.predict_nodes(pending, |s| plan_shape(s, plan)),
         }
     }
 
     /// Run `build` against a [`GrowthPredictor`] over this graph, with
-    /// `pending` emptied first, and report how many e-classes it would have
-    /// minted. See [`EGraph::predicted_growth`].
-    fn predict(
+    /// `pending` emptied first, returning the full hash-consed [`PredictedRewrite`].
+    fn predict_nodes(
         &self,
         pending: &mut HashMap<ENode, EClassId>,
-        build: impl FnOnce(&mut GrowthPredictor<'_>),
-    ) -> usize {
+        build: impl FnOnce(&mut GrowthPredictor<'_>) -> Option<EClassId>,
+    ) -> PredictedRewrite {
         pending.clear();
+        let base_classes = self.num_classes();
         let mut sink = GrowthPredictor {
             egraph: self,
             pending,
         };
-        build(&mut sink);
-        sink.pending.len()
+        let root = build(&mut sink);
+        let mut minted_pairs: Vec<(usize, ENode)> = sink
+            .pending
+            .iter()
+            .map(|(node, id)| (id.index() - base_classes, *node))
+            .collect();
+        minted_pairs.sort_unstable_by_key(|(idx, _)| *idx);
+        let minted = minted_pairs.into_iter().map(|(_, n)| n).collect();
+        PredictedRewrite {
+            root,
+            base_classes,
+            minted,
+        }
     }
 
     /// Apply a rewrite action and return 1 if a union was made, 0 otherwise.
@@ -3254,7 +3294,7 @@ mod tests {
     /// provenance_overhead`. See module docs on `provenance` for the
     /// numbers observed when this was last run.
     #[test]
-    #[ignore]
+    #[ignore = "overhead measurement, run with --release --ignored provenance_overhead"]
     fn provenance_overhead_timing() {
         let mut eg = egraph_with_rules();
         let x = eg.add(ENode::Var(0));

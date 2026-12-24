@@ -16,17 +16,19 @@
 //!                                            -- a record of numbers
 //!           | VIS? 'struct' NUMBER '(' 'f32' ('in' cexpr '..=' cexpr)? ')' ';'
 //!                                            -- a distinct type of number
+//!           | VIS? 'enum' ENUM '{' IDENT (',' IDENT)* ','? '}'
+//!                                            -- a choice of names
 //!           | VIS? 'const' IDENT ':' 'f32' '=' cexpr ';'
 //!           | VIS? 'const' IDENT ':' 'usize' '=' iexpr ';'
 //!           | VIS 'fn' IDENT '(' params ')' '->' type block
 //!                                            -- an entry
 //!           | 'fn' IDENT '(' params ')' '->' type block
 //!                                            -- a helper: private, no generics
-//! field   ::= VIS? IDENT ':' ('f32' | NUMBER)
+//! field   ::= VIS? IDENT ':' ('f32' | NUMBER | ENUM)
 //! params  ::= (param (',' param)* ','?)?
 //! param   ::= IDENT ':' type
-//! type    ::= 'f32' | 'bool' | NUMBER | RECORD   -- an entry's numbers and
-//!                                            -- records are its uniforms
+//! type    ::= 'f32' | 'bool' | NUMBER | ENUM | RECORD   -- an entry's numbers,
+//!                                            -- enums and records are its uniforms
 //!           | 'impl' 'Fn' '(' 'f32' ',' 'f32' ')' '->' 'f32'
 //!                                            -- a kernel: an argument the host
 //!                                            -- passes at run time (Phase D-a)
@@ -53,6 +55,9 @@
 //!           | KERNEL '(' expr ',' expr ')'         -- a kernel applied at
 //!                                                  -- `(x, y)`: contramap
 //!           | 'if' expr block 'else' (block | 'if' …)   -- the choice
+//!           | ENUM '::' IDENT          -- one of an enum's names
+//!           | 'match' expr '{' (arm (',' arm)* ','?)? '}'   -- the choice by an
+//!                                      -- enum: one arm for each of its names
 //!           | 'with' ( '(' expr ',' expr ')' | expr ) block
 //!                                      -- lexical ambient-coordinate scoping:
 //!                                      -- binds (X, Y) inside the block
@@ -65,6 +70,8 @@
 //!           | IDENT                    -- X, Y (in an entry), a parameter, an
 //!                                      -- `f32` const, or a `let` in scope
 //!           | LITERAL                  -- an integer or a float, as its f32
+//! arm     ::= pattern '=>' expr         -- Rust's commas: none needed after a block
+//! pattern ::= '|'? ENUM '::' IDENT ('|' ENUM '::' IDENT)* | '_'
 //! init    ::= IDENT (':' expr)?        -- shorthand uses the binding of that name
 //! fold    ::= range '.map' '(' binder expr ')' '.sum' F32? '(' ')'       -- Σ
 //!           | range '.map' '(' binder expr ')' '.product' F32? '(' ')'   -- Π
@@ -91,6 +98,7 @@
 //! VIS        -- `pub`, `pub(crate)`, …: a visibility, kept on the host item
 //! RECORD     -- the name of one of the block's records
 //! NUMBER     -- the name of one of the block's number types
+//! ENUM       -- the name of one of the block's enums
 //! METHOD     -- an `OpKind` method, a `LibraryMethod` composition, `at` or `clone`
 //! PROJECTION -- V, DX, DY, DXX, DXY, DYY
 //! KERNEL     -- a kernel-typed parameter in scope
@@ -107,7 +115,7 @@
 //! identity when the range is empty; the syntax never unrolls it.
 //!
 //! Binding times (plan §1.4). Every scalar or count parameter is a
-//! **uniform**: an `f32`, a number type or a `usize` is one, a record is
+//! **uniform**: an `f32`, a number type, an enum or a `usize` is one, a record is
 //! one per field, and the host function's arguments are their values for
 //! that call — never constants folded in. A record literal supplies every
 //! field once. A helper or entry can return a record. Any record expression can be
@@ -122,12 +130,15 @@
 //! `let (a, b) = (e1, e2);` binds each name to its expression, every
 //! expression read before any name binds, as Rust's does (D7's front half).
 //!
-//! A record and its fields keep their attributes, re-emitted on the host
-//! struct; every other item keeps only its doc comments.
+//! A record and its fields, and an enum and its variants, keep their
+//! attributes, re-emitted on the host item; every other item keeps only its doc comments.
 //!
-//! Refused here, with a span, at the token: an item that is not a `struct`, a
-//! `const` or a `fn`; a record that is generic, a tuple struct that is not a
-//! number type or a unit struct, and a `repr` or a `cfg` on a record or its field (§1.3); an
+//! Refused here, with a span, at the token: an item that is not a `struct`, an
+//! `enum`, a `const` or a `fn`; an `enum` with no variants, or with one that
+//! holds a value, has a number or is named twice; a `match` pattern that is not
+//! variants or `_`, and a guard; a statement
+//! that ends at a `}` with an expression after it, whose value nothing uses; a record that is generic, a tuple struct that is not a
+//! number type or a unit struct, and a `repr` or a `cfg` on a record, an enum, a field or a variant (§1.3); an
 //! attribute other than a doc comment on a `const` or a `fn`; generics on
 //! any item; a function, spelled any way, as a
 //! parameter of the closure form (rustc's E0562 of an `impl` type: an entry
@@ -146,7 +157,8 @@
 //! closure with a type annotation, a pattern, more than one
 //! parameter, a return type or a qualifier; type arguments on a method
 //! (`::<f32>` on `.sum` and `.product` excepted); an `as` to any type but
-//! `f32`; a path or a call from outside the block; a method the language
+//! `f32`; a path or a call from outside the block (one of
+//! two names, which a variant could be, is `sema`'s); a method the language
 //! does not have, a known one at the wrong arity, and the `Kernel` methods
 //! `.constant()` and `.collapse()`; `%` and `!` (no IR op);
 //! a `let` whose pattern is neither a plain name nor a tuple of them (`mut`,
@@ -162,7 +174,9 @@
 //!
 //! Parsed, and refused by `sema`: an unbound name, `Z` and `W` among them; a coordinate in
 //! a helper; a call to an unknown function; recursion; a
-//! type error, including a record field of any type other than `f32` or a number type,
+//! type error, including a record field of any type other than `f32`, a number type or an enum,
+//! a `match` on anything but an enum, one that leaves a variant out or names it
+//! twice, an enum where a number is wanted, an entry whose result holds one,
 //! a missing, duplicate or unknown field, an empty record returned by an
 //! entry, or arithmetic or comparison on a record; an `as` of anything but a
 //! `usize` name; an integer an `f32` does not hold exactly where a value is
@@ -200,11 +214,11 @@
 //! `items.rs` and re-exported here; every other item under `parser/` is the
 //! implementation and is `pub(super)` or private.
 //!
-//! ```ignore
+//! ```text
 //! /// Implemented by `parser::parse`.
 //! trait Parse {
 //!     /// The `KernelDef` the tokens spell: `|params| expr` is `Closure`; a list of
-//!     /// number type, record, `const` and `fn` items is `Items`, lists in declaration order. Total over
+//!     /// number type, enum, record, `const` and `fn` items is `Items`, lists in declaration order. Total over
 //!     /// the module doc's grammar; every other token is `Err` at that token with the listed
 //!     /// text, and nothing is carried along for a later stage to refuse. A method is resolved
 //!     /// once (`Method::resolve`), a projection by name at arity one, a float rounded once,
@@ -218,6 +232,7 @@ mod block;
 mod expr;
 mod fold;
 mod items;
+mod requirement;
 mod with;
 
 pub(crate) use items::parse;

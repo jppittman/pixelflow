@@ -1,7 +1,19 @@
 //! Browser WebGPU compilation and execution parallel to `metal`.
-use crate::{backend::Backend, wgsl::ComputeKind};
+use crate::{backend::Backend, wgsl_compute::ComputeKind};
 use pixelflow_ir::{ExprArena, ExprId, Kernel, LatticeShape, arena::BufferDecl};
 use std::ffi::CStr;
+
+/// Fixed-shape platform cost vector for WebGPU (WGSL).
+#[must_use]
+pub fn cost_vector() -> &'static pixelflow_ir::PlatformCostVector {
+    crate::wgsl::cost_vector()
+}
+
+/// Cost model for WebGPU (WGSL).
+#[must_use]
+pub fn cost_model() -> &'static pixelflow_search::egraph::CostModel {
+    crate::wgsl_compute::cost_model()
+}
 
 type Error = Box<dyn std::error::Error>;
 
@@ -119,6 +131,16 @@ impl Backend for WebGpuCompiler<'_> {
     type Program = u32;
     type Error = Error;
 
+    fn search_model(&self) -> &'static pixelflow_search::egraph::decision::SearchModel {
+        static MODEL: std::sync::LazyLock<pixelflow_search::egraph::decision::SearchModel> =
+            std::sync::LazyLock::new(|| {
+                pixelflow_search::egraph::decision::SearchModel::from_cost_model(
+                    cost_model().clone(),
+                )
+            });
+        &MODEL
+    }
+
     fn emit(&self, arena: &ExprArena, root: ExprId, shape: LatticeShape) -> Result<u32, Error> {
         let (kind, source) = match self.target {
             Target::Surface => (KIND_SURFACE, crate::wgsl::pixels(arena, root, self.tables)?),
@@ -129,7 +151,7 @@ impl Backend for WebGpuCompiler<'_> {
                 };
                 (
                     kind,
-                    crate::wgsl::compute(
+                    crate::wgsl_compute::compute(
                         arena,
                         root,
                         shape.extent(),
@@ -360,7 +382,7 @@ fn execute<T>(steps: &[Dispatch<'_>], out: &mut [T]) -> Result<(), Error> {
     // length denotes an earlier output. Captures stay bound at compilation.
     let mut commands = Vec::new();
     for step in steps {
-        let [cols, rows] = crate::wgsl::grid(step.extent)?;
+        let [cols, rows] = crate::wgsl_compute::grid(step.extent)?;
         commands.extend([
             step.handle,
             cols,
@@ -443,7 +465,7 @@ impl<T> Program<T> {
             table_words: &table_words,
             planes: &planes,
         };
-        let handle = compiler.compile(kernel, shape, &plan.buffers, &plan.uniforms)?;
+        let handle = compiler.compile(kernel, shape)?;
         Ok(Self {
             output: std::marker::PhantomData,
             handle,

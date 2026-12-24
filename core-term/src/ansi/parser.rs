@@ -4,7 +4,7 @@
 //! Takes individual `AnsiToken`s and accumulates `AnsiCommand`s internally.
 
 use super::batch::AnsiBatch;
-use super::commands::{AnsiCommand, C0Control};
+use super::commands::{AnsiCommand, C0Control, CsiSequence};
 use super::lexer::AnsiToken;
 use log::{error, trace, warn};
 use std::mem;
@@ -180,12 +180,12 @@ impl AnsiParser {
         );
         // Borrow, don't take: taking would leave zero-capacity vectors behind
         // and every following CSI sequence would reallocate both.
-        if let Some(command) = AnsiCommand::from_csi(
-            &self.params,
-            &self.intermediates,
-            self.is_private_csi,
+        if let Some(command) = AnsiCommand::from_csi(CsiSequence {
+            params: &self.params,
+            intermediates: &self.intermediates,
+            is_private: self.is_private_csi,
             final_byte,
-        ) {
+        }) {
             // Check if the command is the specific Unsupported variant we want to remap
             if let AnsiCommand::Csi(super::commands::CsiCommand::Unsupported(
                 _,

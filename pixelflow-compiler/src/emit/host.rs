@@ -5,10 +5,12 @@
 use super::arena::{arena_to_tokens, emitted};
 use super::staged::Staged;
 use crate::ast::{
-    Callable, ClosureEntry, ConstItem, FnItem, KernelDef, Name, NumberItem, RecordItem, Role,
+    Callable, ClosureEntry, ConstItem, EnumItem, FnItem, KernelDef, Name, NumberItem, RecordItem,
+    Role,
 };
 use crate::lower::{Expansion, Value};
 use crate::sema::{AnalyzedKernel, ConstValue, Scalar};
+use pixelflow_ir::arena::Admits;
 use pixelflow_ir::optimize::Optimize;
 use proc_macro2::{Span, TokenStream};
 use quote::quote;
@@ -54,6 +56,7 @@ pub(crate) fn emit_kernel(
         }
         KernelDef::Items {
             numbers,
+            enums,
             records,
             consts,
             fns,
@@ -62,6 +65,9 @@ pub(crate) fn emit_kernel(
             for number in numbers {
                 let range = analyzed.ranges.get(&Name::of(&number.name)).copied();
                 items.extend(emit_number(number, range));
+            }
+            for item in enums {
+                items.extend(emit_enum(item));
             }
             for record in records {
                 items.extend(emit_record(record, &analyzed.def));
@@ -77,6 +83,10 @@ pub(crate) fn emit_kernel(
                 items.extend(emit_const(c, analyzed.consts[&Name::of(&c.name)]));
             }
             for entry in fns.iter().filter(|f| f.role() == Role::Entry) {
+                if let Some(req) = &entry.requirement {
+                    items.extend(contracted(entry, analyzed, req)?);
+                    continue;
+                }
                 if let Some(field) = entry.field_result(&analyzed.def) {
                     items.extend(Staged::field(entry, field, analyzed)?);
                     continue;
@@ -137,6 +147,7 @@ fn entry_arena(
 ) -> syn::Result<(TokenStream, Vec<Scalar>)> {
     let lowered = Expansion::lower(entry, analyzed)?;
     let context = EntryContext {
+        scheduled: 0,
         arguments: lowered
             .scalars
             .iter()
@@ -179,9 +190,12 @@ fn entry_arena(
 
 /// What a scalar argument is in the host function: `param`, or
 /// `param.field` for a record parameter's field, each read through `of`
-/// (`self.` in an `Args` record). A number type gives the `f32` it holds.
+/// (`self.` in an `Args` record). A number type gives the `f32` it holds, and an
+/// enum the place of its variant.
 pub(super) fn argument(scalar: &Scalar, of: &TokenStream) -> TokenStream {
     match scalar {
+        Scalar::Param(param, Admits::Whole(_)) => quote!(#of #param.__place()),
+        Scalar::Field(param, field, Admits::Whole(_)) => quote!(#of #param.#field.__place()),
         Scalar::Param(param, _) => emitted!(::pixelflow_core::__macro::number(#of #param)),
         Scalar::Count(param) => quote!(#of #param as f32),
         Scalar::Field(param, field, _) => {
@@ -202,18 +216,32 @@ pub(super) fn parameter_list(of: &Ident, scalars: &[Scalar]) -> Option<TokenStre
         Scalar::Param(param, _) | Scalar::Count(param) => param.unraw().to_string(),
         Scalar::Field(param, field, _) => format!("{}.{}", param.unraw(), field.unraw()),
     });
-    let ranges = scalars.iter().map(|scalar| match scalar {
-        Scalar::Param(_, Some(range)) | Scalar::Field(_, _, Some(range)) => {
-            let ends = range.map(f32::to_bits);
-            quote!(::core::option::Option::Some([ #(f32::from_bits(#ends)),* ]))
-        }
-        Scalar::Param(..) | Scalar::Field(..) | Scalar::Count(_) => {
-            quote!(::core::option::Option::None)
+    let admits = scalars.iter().map(|scalar| {
+        let admits = match scalar {
+            Scalar::Param(_, admits) | Scalar::Field(_, _, admits) => *admits,
+            // A raw write of no count is the fold's NaN (docs/language/
+            // 2026-10-20-a-bound-is-a-value.md §1.4).
+            Scalar::Count(_) => Admits::Finite,
+        };
+        match admits {
+            Admits::Finite => emitted!(::pixelflow_core::__macro::ir::arena::Admits::Finite),
+            Admits::Within(ends) => {
+                let ends = ends.map(f32::to_bits);
+                emitted!(::pixelflow_core::__macro::ir::arena::Admits::Within(
+                    [ #(f32::from_bits(#ends)),* ]
+                ))
+            }
+            Admits::Count([lo, hi]) => {
+                emitted!(::pixelflow_core::__macro::ir::arena::Admits::Count([#lo,#hi]))
+            }
+            Admits::Whole(greatest) => {
+                emitted!(::pixelflow_core::__macro::ir::arena::Admits::Whole(#greatest))
+            }
         }
     });
     Some(emitted! {{
         static PARAMETERS: [::pixelflow_core::__macro::ir::arena::Parameter; #count] = [
-            #(::pixelflow_core::__macro::ir::arena::Parameter { of: #of, name: #names, range: #ranges }),*
+            #(::pixelflow_core::__macro::ir::arena::Parameter { of: #of, name: #names, admits: #admits }),*
         ];
         &PARAMETERS
     }})
@@ -222,6 +250,7 @@ pub(super) fn parameter_list(of: &Ident, scalars: &[Scalar]) -> Option<TokenStre
 /// What an entry's arena is emitted against: the argument each declared
 /// uniform defaults to, in declaration order.
 pub(super) struct EntryContext {
+    pub(super) scheduled: usize,
     pub(super) arguments: Vec<TokenStream>,
     /// The `&'static` list of the parameters they are, one each.
     pub(super) parameters: Option<TokenStream>,
@@ -383,11 +412,12 @@ fn emit_record(record: &RecordItem, def: &KernelDef) -> TokenStream {
             #vis #name: #ty,
         }
     });
-    // Zero need not be in a number type's range, so one has no default.
+    // Zero need not be in a number type's range, and no variant of an enum is
+    // the usual one, so neither has a default.
     let default = record
         .fields
         .iter()
-        .all(|field| def.number_named(&field.ty).is_none())
+        .all(|field| def.number_named(&field.ty).is_none() && def.enum_named(&field.ty).is_none())
         .then(|| quote!(#[derive(Default)]));
     quote! {
         #(#attrs)*
@@ -396,6 +426,40 @@ fn emit_record(record: &RecordItem, def: &KernelDef) -> TokenStream {
         #[derive(Clone, Copy, Debug, PartialEq)]
         #vis struct #name {
             #(#fields)*
+        }
+    }
+}
+
+/// An enum's host twin (§1.3): the same names, visibility and attributes.
+///
+/// `__place` is what its lane holds. It is private to the block's module, so
+/// that the only way to a kernel is the enum itself.
+fn emit_enum(item: &EnumItem) -> TokenStream {
+    let attrs = &item.attrs;
+    let vis = &item.vis;
+    let name = &item.name;
+    let variants = item.variants.iter().map(|variant| {
+        let (attrs, name) = (&variant.attrs, &variant.name);
+        quote!(#(#attrs)* #name)
+    });
+    let places = item.variants.iter().enumerate().map(|(place, variant)| {
+        let (variant, bits) = (&variant.name, (place as f32).to_bits());
+        quote!(Self::#variant => f32::from_bits(#bits))
+    });
+    quote! {
+        #(#attrs)*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        #[allow(dead_code, reason = "a variant may be named only in a body, which rustc does not see")]
+        #vis enum #name {
+            #(#variants),*
+        }
+
+        #[allow(deprecated, reason = "a variant's own attribute is for those who use it")]
+        impl #name {
+            #[allow(dead_code, reason = "read only when an entry takes the enum")]
+            const fn __place(self) -> f32 {
+                match self { #(#places),* }
+            }
         }
     }
 }
@@ -466,7 +530,7 @@ fn emit_number(number: &NumberItem, range: Option<[f32; 2]>) -> TokenStream {
             #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
             pub struct #name(f32);
 
-            #[allow(dead_code)]
+            #[allow(dead_code, reason = "a caller uses the constructors it needs")]
             impl #name {
                 #bounds
 
@@ -517,7 +581,7 @@ fn emit_number(number: &NumberItem, range: Option<[f32; 2]>) -> TokenStream {
         }
         // The docs are here, where the names they link to are in scope.
         #(#attrs)*
-        #[allow(unused_imports)]
+        #[allow(unused_imports, reason = "the type may be named only in a body")]
         #vis use #module::#name;
     }
 }
@@ -580,4 +644,82 @@ fn emit_const(item: &ConstItem, value: ConstValue) -> TokenStream {
             }
         }
     }
+}
+
+/// Select before ordinary float rewrites. The template's first slots become
+/// constants at outer application, so rebinding a frame cannot change them.
+fn contracted(
+    entry: &FnItem,
+    analyzed: &AnalyzedKernel,
+    req: &pixelflow_ir::requirement::Requirement,
+) -> syn::Result<TokenStream> {
+    use pixelflow_ir::requirement::Domain;
+    let lowered = Expansion::lower(entry.callable(), analyzed)?;
+    let Value::Term(root) = lowered.root else {
+        return Err(syn::Error::new(entry.name.span(), "expected a Real result"));
+    };
+    let selected =
+        pixelflow_search::representation::select(&lowered.arena, root, req).map_err(|why| {
+            syn::Error::new(
+                entry.name.span(),
+                format!("cannot certify the requested abs_error: {why}"),
+            )
+        })?;
+    let mut guards = Vec::new();
+    let mut args = Vec::new();
+    let mut frame = Vec::new();
+    for (i, (param, domain)) in entry.params.iter().zip(&req.inputs).enumerate() {
+        let x = &param.name;
+        let (guard, value, admits) = match *domain {
+            Domain::Real([lo, hi]) => (
+                quote!((#lo..=#hi).contains(&#x)),
+                quote!(#x),
+                Admits::Within([lo, hi]),
+            ),
+            Domain::Count([lo, hi]) => (
+                quote!((#lo as usize..=#hi as usize).contains(&#x)),
+                quote!(#x as f32),
+                Admits::Count([lo, hi]),
+            ),
+        };
+        guards.push(
+            quote!(::core::assert!(#guard,concat!("outside input domain: ",stringify!(#x)));),
+        );
+        args.push(value);
+        if i >= req.scheduled {
+            frame.push(Scalar::Param(x.clone(), admits));
+        }
+    }
+    let context = EntryContext {
+        scheduled: req.scheduled,
+        arguments: args,
+        parameters: parameter_list(&entry.name, &frame),
+    };
+    let body = arena_to_tokens(&selected.arena, Value::Term(selected.root), &context);
+    let (outer_checks, checks) = guards.split_at(req.scheduled);
+    let attrs = &entry.attrs;
+    let vis = &entry.vis;
+    let name = &entry.name;
+    let params: Vec<_> = entry
+        .params
+        .iter()
+        .map(|p| {
+            let x = &p.name;
+            let t = &p.ty;
+            quote!(#x:#t)
+        })
+        .collect();
+    let (outer, inner) = params.split_at(req.scheduled);
+    let types = entry.params[req.scheduled..].iter().map(|p| &p.ty);
+    let result = quote!(::pixelflow_core::Kernel);
+    let (ret, params, body) = if outer.is_empty() {
+        (result, inner, quote!(#(#checks)* #body))
+    } else {
+        (
+            quote!(impl ::core::ops::Fn(#(#types),*)->#result),
+            outer,
+            quote!(#(#outer_checks)* move |#(#inner),*|{#(#checks)* #body}),
+        )
+    };
+    Ok(quote!(#(#attrs)* #[must_use] #vis fn #name(#(#params),*)->#ret { #body }))
 }

@@ -6,18 +6,27 @@
 · [IR](../pixelflow-ir/intent.md) · [Codegen](../pixelflow-codegen/intent.md)
 
 ## Owns
+
+- Prove scalar representation candidates meet the entry requirements before comparing operation costs.
 - [Mathematical rewrites](src/math/intent.md), [e-graph saturation and extraction](src/egraph/intent.md)
   and [research features](src/nnue/intent.md). The [production optimizer](src/egraph/optimizer.rs)
   uses the latency prior, with no learned guide or reranker.
 - [Runtime optimization](src/runtime.rs) handles named units, application search, a cache of frozen
   saturations and extraction at the requested lattice shape. A compile-local `Callees` table reuses
   already extracted bodies by immutable kernel key and projected extent.
+  Scalar researchers call `seed_with_witness` to retain source node identities
+  and share the same [conditional alternatives](src/runtime/alternatives.rs)
+  with runtime jobs before any application budget is spent. Named programs
+  require the runtime unit walk.
 - [Application planning](src/runtime/tiles/applications.rs) offers selected exact expansions beside
   priced opaque calls. Exact search can expose parents and composed coordinates. Ordinary terminal
   bodies compete on work, literal arguments and shared factors before the insertion budget is spent.
   Repeated-frame planning can also consider an offered read. It accounts for
   surviving readers before crediting eliminated work. [Tile selection](src/runtime/tiles.rs)
   asks the target's `PixelCost` which traversals it supports and retains rows on a tie.
+  For one rectangle the [sweep comparison](src/runtime/tiles/sweep.rs) prices repeated X
+  work, repeated Y work, mixed work and latency, and vector stores. [Codegen](../pixelflow-codegen/src/program/intent.md)
+  supplies the actual SIMD width and binding constraints before scheduling.
 
 - [Work](src/runtime/tiles/work.rs) and [retained summaries](../pixelflow-ir/src/operations.rs) share fold accounting.
   The [coefficient table](src/egraph/decision/coefficients.rs) exports weights and accepts checked updates.

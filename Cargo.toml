@@ -10,6 +10,20 @@ resolver = "2"
 opt-level = 0
 panic = "abort"
 
+# The optimizing compiler, optimized. Nearly every test bakes a kernel, so a
+# test run is mostly these three crates saturating, extracting and emitting,
+# and `kernel!` runs them again at expansion time. At opt-level 0 they made
+# `cargo test --workspace` 5m23s; at 1 it is 1m02s, for 30s more on a cold
+# build. Every other crate stays at 0: optimizing all of them took the cold
+# build from 4m05s to 9m26s and the run no lower. Debug assertions and overflow
+# checks stay on. See docs/process/TESTING.md.
+[profile.dev.package.pixelflow-ir]
+opt-level = 1
+[profile.dev.package.pixelflow-search]
+opt-level = 1
+[profile.dev.package.pixelflow-codegen]
+opt-level = 1
+
 # Workspace-wide lints - prevents swallowing errors with `let _ = `
 [workspace.package]
 edition = "2024"
@@ -26,6 +40,14 @@ unused_must_use = "deny"
 let_underscore_must_use = "deny"
 # Warns about functions that should probably be #[must_use]
 must_use_candidate = "warn"
+# "No boolean arguments": the limit is zero, in .clippy.toml.
+fn_params_excessive_bools = "deny"
+# A lint is silenced by `expect`, which fails once there is nothing left to
+# silence, and says why. `allow` outlives its cause: dead code hid behind it.
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+# The same for a test that does not run.
+ignore_without_reason = "deny"
 
 [workspace.lints.cargo]
 # A dependency nothing uses is a build cost and a supply-chain surface for

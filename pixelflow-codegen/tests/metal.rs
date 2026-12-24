@@ -95,7 +95,7 @@ fn an_open_argument_is_refused_by_name_until_it_is_set() {
     static POSE: pixelflow_ir::arena::Parameter = pixelflow_ir::arena::Parameter {
         of: "hero",
         name: "pose",
-        range: None,
+        admits: pixelflow_ir::arena::Admits::Finite,
     };
     let pose = Uniform::open(&POSE);
     let field = Kernel::x().add(&pose.kernel());
@@ -104,4 +104,94 @@ fn an_open_argument_is_refused_by_name_until_it_is_set() {
     assert!(error.contains("`hero.pose`"), "{error}");
     gpu.set(pose, 0.).unwrap();
     assert_eq!(gpu.collapse().unwrap()[..2], [0., 1.]);
+}
+
+#[test]
+fn metal_native_popcount_and_addsat_match_rust() {
+    use pixelflow_ir::{Cost, ExprArena, Lit, OpKind};
+    let shape = LatticeShape::new([16, 4]);
+
+    // Mix pixel coordinates into arbitrary 32-bit patterns including overflow
+    // territory for `addsat` and varied bit densities for `popcount`.
+    let pattern = |a: &mut ExprArena, mult: i32| {
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let xi = a.push_unary(OpKind::TruncToInt, x);
+        let yi = a.push_unary(OpKind::TruncToInt, y);
+        let m = a.push_lit(Lit::Int(mult));
+        let xm = a.push_binary(OpKind::IMul, xi, m);
+        let k = a.push_lit(Lit::Int(0x4000_0007u32 as i32));
+        let ym = a.push_binary(OpKind::IMul, yi, k);
+        a.push_binary(OpKind::BitXor, xm, ym)
+    };
+
+    // Standalone `Popcount`
+    {
+        let mut a = ExprArena::new();
+        let w = pattern(&mut a, 0x9E37_79B1u32 as i32);
+        let root = a.push_unary(OpKind::Popcount, w);
+        let kernel = Kernel::from_parts(a, root);
+        let mut gpu = Program::pixels(&kernel, shape).unwrap();
+        let got = gpu.collapse().unwrap();
+        for y in 0..4u32 {
+            for x in 0..16u32 {
+                let w = x.wrapping_mul(0x9E37_79B1) ^ y.wrapping_mul(0x4000_0007);
+                assert_eq!(
+                    got[(y * 16 + x) as usize],
+                    w.count_ones(),
+                    "popcount ({x},{y})"
+                );
+            }
+        }
+    }
+
+    // Standalone `UAddSat` (exercises both non-saturating and saturating pairs)
+    {
+        let mut a = ExprArena::new();
+        let w1 = pattern(&mut a, 0x2000_0003u32 as i32);
+        let w2 = pattern(&mut a, 0x3000_0005u32 as i32);
+        let root = a.push_binary(OpKind::UAddSat, w1, w2);
+        let kernel = Kernel::from_parts(a, root);
+        let mut gpu = Program::pixels(&kernel, shape).unwrap();
+        let got = gpu.collapse().unwrap();
+        for y in 0..4u32 {
+            for x in 0..16u32 {
+                let a = x.wrapping_mul(0x2000_0003) ^ y.wrapping_mul(0x4000_0007);
+                let b = x.wrapping_mul(0x3000_0005) ^ y.wrapping_mul(0x4000_0007);
+                assert_eq!(
+                    got[(y * 16 + x) as usize],
+                    a.saturating_add(b),
+                    "addsat ({x},{y})"
+                );
+            }
+        }
+    }
+
+    // `Cost::sum_over` fold using native `addsat`
+    {
+        let x = Kernel::x();
+        let y = Kernel::y();
+        let sum = Cost::sum_over(0..6, |i| {
+            let term = x
+                .add(i)
+                .add(&y)
+                .trunc_to_int()
+                .int()
+                .mul(&pixelflow_ir::Int::constant(0x1000_0001))
+                .bits();
+            term.cost()
+        });
+        let kernel = sum.bits().into_kernel();
+        let mut gpu = Program::pixels(&kernel, shape).unwrap();
+        let got = gpu.collapse().unwrap();
+        for y in 0..4u32 {
+            for x in 0..16u32 {
+                // `Program::pixels` samples at pixel centers `(x + 0.5, y + 0.5)`.
+                let want = (0..6u32)
+                    .map(|i| (x + i + y + 1).wrapping_mul(0x1000_0001))
+                    .fold(0u32, u32::saturating_add);
+                assert_eq!(got[(y * 16 + x) as usize], want, "Cost::sum_over ({x},{y})");
+            }
+        }
+    }
 }

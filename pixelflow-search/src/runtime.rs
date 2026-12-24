@@ -3,7 +3,7 @@
 //! Pointwise applications compete against their expansions in the caller
 //! graph (see [tiles]). The renderer supplies a single lattice. Alternative
 //! tile traversals are an explicit experiment. The unit walk below still
-//! handles bare references, reductions and symbolic differentiation.
+//! handles names too large to open, reductions and symbolic differentiation.
 //!
 //! `kernel!` already runs full saturation at macro-expansion
 //! time: `pixelflow-compiler::optimize` builds an e-graph from the parsed
@@ -1073,10 +1073,31 @@ struct SaturationFacts {
 
 /// The runtime tier's optimizer: production policy over the runtime
 /// vocabulary's rules, priced against `shape`.
-pub(crate) fn runtime_optimizer(shape: LatticeShape) -> Optimizer {
+#[must_use]
+pub fn runtime_optimizer(shape: LatticeShape) -> Optimizer {
     Optimizer::production()
         .rules(RuleSet::runtime())
         .for_lattice(shape)
+}
+
+/// Start one scalar runtime search and retain the source correspondence.
+/// Seed the same conditional alternatives that a runtime job sees before
+/// saturation. Synthetic alternatives are absent from the source witness.
+///
+/// # Errors
+///
+/// As with runtime insertion, unadmitted references and applications require
+/// the program's unit walk and are declined here.
+pub fn seed_with_witness(
+    term: Term<'_>,
+    optimizer: &Optimizer,
+) -> Result<(crate::egraph::Saturation, crate::egraph::InsertedWitness), Declined> {
+    use crate::egraph::{Vocabulary, insert_with_witness};
+    let mut graph = optimizer.egraph();
+    let mut witness = insert_with_witness(term, &mut graph, Vocabulary::Runtime)?;
+    witness.root =
+        alternatives::seed_chains(&mut graph, witness.root, optimizer.exploration_policy());
+    Ok((graph, witness))
 }
 
 /// One structure's saturation, or its decline, shared by every caller that
@@ -2468,31 +2489,40 @@ mod congruence_gap_probe {
             .map(|r| r.cost_change_frac)
             .collect();
 
-        // The five headline numbers (task spec):
-        let num1_additional_unions = total_closure_unions;
-        let num1_frac_of_classes = class_reduction_frac_overall;
-        let num2_median_class_reduction_frac = median(&mut all_reduction_frac.clone());
-        let num3_median_cost_change_frac = median(&mut all_cost_change_frac.clone());
-        let num4_would_avoid_cap = would_avoid_cap_count;
-        let num4_of_cap_hits = cap_hit_count;
+        let report = CongruenceReport {
+            real_kernel_count,
+            synthetic_count,
+            additional_unions: total_closure_unions,
+            frac_of_classes: class_reduction_frac_overall,
+            median_class_reduction_frac: median(&mut all_reduction_frac.clone()),
+            median_cost_change_frac: median(&mut all_cost_change_frac.clone()),
+            would_avoid_cap: would_avoid_cap_count,
+            cap_hits: cap_hit_count,
+            rows,
+            hb_rows,
+        };
+        let CongruenceReport { rows, hb_rows, .. } = &report;
 
         eprintln!("=== headline numbers ===");
         eprintln!(
-            "(1) additional unions found by closure: {num1_additional_unions} \
+            "(1) additional unions found by closure: {} \
              ({:.2}% of live classes, pooled)",
-            num1_frac_of_classes * 100.0
+            report.additional_unions,
+            report.frac_of_classes * 100.0
         );
         eprintln!(
             "(2) median per-kernel live-class-count reduction: {:.2}%",
-            num2_median_class_reduction_frac * 100.0
+            report.median_class_reduction_frac * 100.0
         );
         eprintln!(
             "(3) median extracted-cost change after closure: {:.3}%",
-            num3_median_cost_change_frac * 100.0
+            report.median_cost_change_frac * 100.0
         );
         eprintln!(
             "(4) kernels that hit the class cap that would NOT have with closure: \
-             {num4_would_avoid_cap} / {num4_of_cap_hits} cap-hits ({} total kernels)",
+             {} / {} cap-hits ({} total kernels)",
+            report.would_avoid_cap,
+            report.cap_hits,
             rows.len()
         );
         eprintln!(
@@ -2507,7 +2537,7 @@ mod congruence_gap_probe {
             median(&mut uncapped_cost_change) * 100.0,
             rows.len() - cap_hit_count
         );
-        for (label, rows) in [("production", &rows), ("H-b sample", &hb_rows)] {
+        for (label, rows) in [("production", rows), ("H-b sample", hb_rows)] {
             for r in rows
                 .iter()
                 .filter(|r| hb_rows.iter().any(|h| h.name.starts_with(&r.name)))
@@ -2528,29 +2558,17 @@ mod congruence_gap_probe {
 
         write_csv(
             &results_dir.join("2026-09-02-missing-congruence.csv"),
-            &rows,
-            &hb_rows,
+            rows,
+            hb_rows,
         );
         write_json(
             &results_dir.join("2026-09-02-missing-congruence.json"),
-            &rows,
-            &hb_rows,
+            rows,
+            hb_rows,
             real_kernel_count,
             synthetic_count,
         );
-        write_md(
-            &results_dir.join("2026-09-02-missing-congruence.md"),
-            &rows,
-            &hb_rows,
-            real_kernel_count,
-            synthetic_count,
-            num1_additional_unions,
-            num1_frac_of_classes,
-            num2_median_class_reduction_frac,
-            num3_median_cost_change_frac,
-            num4_would_avoid_cap,
-            num4_of_cap_hits,
-        );
+        report.write_md(&results_dir.join("2026-09-02-missing-congruence.md"));
 
         eprintln!(
             "wrote docs/results/2026-09-02-missing-congruence.{{md,csv,json}} ({} real + {} synthetic rows)",
@@ -2822,185 +2840,206 @@ mod congruence_gap_probe {
         std::fs::write(path, out).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn write_md(
-        path: &Path,
-        rows: &[CongruenceRow],
-        hb_rows: &[CongruenceRow],
+    /// The measurement's rows and its headline numbers.
+    struct CongruenceReport {
+        rows: Vec<CongruenceRow>,
+        hb_rows: Vec<CongruenceRow>,
         real_kernel_count: usize,
         synthetic_count: usize,
-        num1_additional_unions: usize,
-        num1_frac_of_classes: f64,
-        num2_median_class_reduction_frac: f64,
-        num3_median_cost_change_frac: f64,
-        num4_would_avoid_cap: usize,
-        num4_of_cap_hits: usize,
-    ) {
-        use std::fmt::Write as _;
-        let mut out = String::new();
-        writeln!(out, "# Missing congruence measurement (issue #1106)\n").unwrap();
-        writeln!(
-            out,
-            "Read-only offline probe: after production saturation \
+        /// Unions closure finds, pooled over every kernel.
+        additional_unions: usize,
+        /// The share of the pooled live classes those unions remove.
+        frac_of_classes: f64,
+        median_class_reduction_frac: f64,
+        median_cost_change_frac: f64,
+        /// Kernels that hit the class cap and would not have with closure.
+        would_avoid_cap: usize,
+        cap_hits: usize,
+    }
+
+    impl CongruenceReport {
+        fn write_md(&self, path: &Path) {
+            let Self {
+                rows,
+                hb_rows,
+                real_kernel_count,
+                synthetic_count,
+                additional_unions,
+                frac_of_classes,
+                median_class_reduction_frac,
+                median_cost_change_frac,
+                would_avoid_cap,
+                cap_hits,
+            } = self;
+            use std::fmt::Write as _;
+            let mut out = String::new();
+            writeln!(out, "# Missing congruence measurement (issue #1106)\n").unwrap();
+            writeln!(
+                out,
+                "Read-only offline probe: after production saturation \
              (`config_for_node_count` + `saturate_with_full_budget`, exactly as \
              `optimize_runtime_uncached` calls them), clone the e-graph and \
              run a full upward-congruence-closure sweep to fixpoint. Reports how \
              much congruence production's `union`/`rebuild_budgeted` missed \
              because no e-node parent list exists.\n"
-        )
-        .unwrap();
-        writeln!(
-            out,
-            "Corpus: {real_kernel_count} real kernels (12 shader_bench ports, 1 \
+            )
+            .unwrap();
+            writeln!(
+                out,
+                "Corpus: {real_kernel_count} real kernels (12 shader_bench ports, 1 \
              psychedelic shader, 3 packed cell-grid geometries at the sizes \
              core-term actually compiles, 190 glyph arenas across both display \
              densities) + {synthetic_count} size-stratified synthetic classical \
              expressions (`BwdGenerator`, max_depth in {{3,5,7,9,11}}, 40 seeds \
              each, unoptimized/junkified form).\n"
-        )
-        .unwrap();
+            )
+            .unwrap();
 
-        writeln!(out, "## The five numbers\n").unwrap();
-        writeln!(
-            out,
-            "1. **Additional unions closure finds**: {num1_additional_unions} total \
+            writeln!(out, "## The five numbers\n").unwrap();
+            writeln!(
+                out,
+                "1. **Additional unions closure finds**: {additional_unions} total \
              (pooled across all {} kernels), {:.2}% of the pooled live-class count.",
-            rows.len(),
-            num1_frac_of_classes * 100.0
-        )
-        .unwrap();
-        writeln!(
-            out,
-            "2. **Median per-kernel live-class-count reduction**: {:.2}%",
-            num2_median_class_reduction_frac * 100.0
-        )
-        .unwrap();
-        writeln!(
-            out,
-            "3. **Median extracted-cost change after closure** (latency_prior, \
+                rows.len(),
+                frac_of_classes * 100.0
+            )
+            .unwrap();
+            writeln!(
+                out,
+                "2. **Median per-kernel live-class-count reduction**: {:.2}%",
+                median_class_reduction_frac * 100.0
+            )
+            .unwrap();
+            writeln!(
+                out,
+                "3. **Median extracted-cost change after closure** (latency_prior, \
              positive = closure found a CHEAPER extraction): {:.3}%",
-            -num3_median_cost_change_frac * 100.0
-        )
-        .unwrap();
-        let cap_pct = if num4_of_cap_hits > 0 {
-            100.0 * num4_would_avoid_cap as f64 / num4_of_cap_hits as f64
-        } else {
-            0.0
-        };
-        writeln!(
-            out,
-            "4. **Kernels that hit the 5,000-class cap that would NOT have with \
-             closure**: {num4_would_avoid_cap} / {num4_of_cap_hits} cap-hit \
+                -median_cost_change_frac * 100.0
+            )
+            .unwrap();
+            let cap_pct = if *cap_hits > 0 {
+                100.0 * *would_avoid_cap as f64 / *cap_hits as f64
+            } else {
+                0.0
+            };
+            writeln!(
+                out,
+                "4. **Kernels that hit the 5,000-class cap that would NOT have with \
+             closure**: {would_avoid_cap} / {cap_hits} cap-hit \
              kernels ({cap_pct:.1}%) — this is the number H-a asked for. Caveat: \
              this compares the CLOSURE's live-class count (a lower-bound proxy \
              for what an eagerly-congruent search would have allocated) against \
              the cap, on the frozen post-cap node set; it is not a re-simulation \
              of search under an eager-congruence fix."
-        )
-        .unwrap();
+            )
+            .unwrap();
 
-        writeln!(out, "\n## Split by MintedCap-stopped\n").unwrap();
-        writeln!(out, "| | n | median class reduction | median cost change |").unwrap();
-        writeln!(out, "|---|---|---|---|").unwrap();
-        let cap_rows: Vec<&CongruenceRow> = rows.iter().filter(|r| r.hit_class_cap).collect();
-        let noncap_rows: Vec<&CongruenceRow> = rows.iter().filter(|r| !r.hit_class_cap).collect();
-        let mut cap_red: Vec<f64> = cap_rows.iter().map(|r| r.reduction_frac).collect();
-        let mut cap_cost: Vec<f64> = cap_rows.iter().map(|r| r.cost_change_frac).collect();
-        let mut noncap_red: Vec<f64> = noncap_rows.iter().map(|r| r.reduction_frac).collect();
-        let mut noncap_cost: Vec<f64> = noncap_rows.iter().map(|r| r.cost_change_frac).collect();
-        writeln!(
-            out,
-            "| MintedCap-stopped | {} | {:.2}% | {:.3}% |",
-            cap_rows.len(),
-            median(&mut cap_red) * 100.0,
-            median(&mut cap_cost) * 100.0
-        )
-        .unwrap();
-        writeln!(
-            out,
-            "| not MintedCap-stopped | {} | {:.2}% | {:.3}% |",
-            noncap_rows.len(),
-            median(&mut noncap_red) * 100.0,
-            median(&mut noncap_cost) * 100.0
-        )
-        .unwrap();
+            writeln!(out, "\n## Split by MintedCap-stopped\n").unwrap();
+            writeln!(out, "| | n | median class reduction | median cost change |").unwrap();
+            writeln!(out, "|---|---|---|---|").unwrap();
+            let cap_rows: Vec<&CongruenceRow> = rows.iter().filter(|r| r.hit_class_cap).collect();
+            let noncap_rows: Vec<&CongruenceRow> =
+                rows.iter().filter(|r| !r.hit_class_cap).collect();
+            let mut cap_red: Vec<f64> = cap_rows.iter().map(|r| r.reduction_frac).collect();
+            let mut cap_cost: Vec<f64> = cap_rows.iter().map(|r| r.cost_change_frac).collect();
+            let mut noncap_red: Vec<f64> = noncap_rows.iter().map(|r| r.reduction_frac).collect();
+            let mut noncap_cost: Vec<f64> =
+                noncap_rows.iter().map(|r| r.cost_change_frac).collect();
+            writeln!(
+                out,
+                "| MintedCap-stopped | {} | {:.2}% | {:.3}% |",
+                cap_rows.len(),
+                median(&mut cap_red) * 100.0,
+                median(&mut cap_cost) * 100.0
+            )
+            .unwrap();
+            writeln!(
+                out,
+                "| not MintedCap-stopped | {} | {:.2}% | {:.3}% |",
+                noncap_rows.len(),
+                median(&mut noncap_red) * 100.0,
+                median(&mut noncap_cost) * 100.0
+            )
+            .unwrap();
 
-        writeln!(out, "\n## By category\n").unwrap();
-        writeln!(
+            writeln!(out, "\n## By category\n").unwrap();
+            writeln!(
             out,
             "| category | n | median class reduction | p90 class reduction | median cost change |"
         )
         .unwrap();
-        writeln!(out, "|---|---|---|---|---|").unwrap();
-        for cat in ["cellgrid", "shader", "psychedelic", "glyph", "synthetic"] {
-            let cat_rows: Vec<&CongruenceRow> = rows.iter().filter(|r| r.category == cat).collect();
-            if cat_rows.is_empty() {
-                continue;
+            writeln!(out, "|---|---|---|---|---|").unwrap();
+            for cat in ["cellgrid", "shader", "psychedelic", "glyph", "synthetic"] {
+                let cat_rows: Vec<&CongruenceRow> =
+                    rows.iter().filter(|r| r.category == cat).collect();
+                if cat_rows.is_empty() {
+                    continue;
+                }
+                let mut red: Vec<f64> = cat_rows.iter().map(|r| r.reduction_frac).collect();
+                let mut red2 = red.clone();
+                let mut cost: Vec<f64> = cat_rows.iter().map(|r| r.cost_change_frac).collect();
+                writeln!(
+                    out,
+                    "| {cat} | {} | {:.2}% | {:.2}% | {:.3}% |",
+                    cat_rows.len(),
+                    median(&mut red) * 100.0,
+                    percentile(&mut red2, 90.0) * 100.0,
+                    median(&mut cost) * 100.0
+                )
+                .unwrap();
             }
-            let mut red: Vec<f64> = cat_rows.iter().map(|r| r.reduction_frac).collect();
-            let mut red2 = red.clone();
-            let mut cost: Vec<f64> = cat_rows.iter().map(|r| r.cost_change_frac).collect();
+
             writeln!(
                 out,
-                "| {cat} | {} | {:.2}% | {:.2}% | {:.3}% |",
-                cat_rows.len(),
-                median(&mut red) * 100.0,
-                percentile(&mut red2, 90.0) * 100.0,
-                median(&mut cost) * 100.0
+                "\n## H-b: does rule order change the missing-congruence count?\n"
             )
             .unwrap();
-        }
-
-        writeln!(
-            out,
-            "\n## H-b: does rule order change the missing-congruence count?\n"
-        )
-        .unwrap();
-        writeln!(
-            out,
-            "Cheap check on one kernel per category present: production `all_rules()` \
+            writeln!(
+                out,
+                "Cheap check on one kernel per category present: production `all_rules()` \
              order vs. the pinned numeric-first static reorder \
              (`docs/results/2026-09-01-rule-order-real-kernels.md`'s `NUMERIC_FIRST_ORDER`), \
              same production budget, same offline closure.\n"
-        )
-        .unwrap();
-        writeln!(
+            )
+            .unwrap();
+            writeln!(
             out,
             "| kernel | order | live_before | closure_unions | reduction_frac | cost_change_frac |"
         )
         .unwrap();
-        writeln!(out, "|---|---|---|---|---|---|").unwrap();
-        for r in hb_rows {
+            writeln!(out, "|---|---|---|---|---|---|").unwrap();
+            for r in hb_rows {
+                writeln!(
+                    out,
+                    "| {} | {} | {} | {} | {:.2}% | {:.3}% |",
+                    r.name,
+                    r.rule_order,
+                    r.live_before,
+                    r.closure_unions,
+                    r.reduction_frac * 100.0,
+                    r.cost_change_frac * 100.0
+                )
+                .unwrap();
+            }
             writeln!(
                 out,
-                "| {} | {} | {} | {} | {:.2}% | {:.3}% |",
-                r.name,
-                r.rule_order,
-                r.live_before,
-                r.closure_unions,
-                r.reduction_frac * 100.0,
-                r.cost_change_frac * 100.0
-            )
-            .unwrap();
-        }
-        writeln!(
-            out,
-            "\nIf `closure_unions` (or `reduction_frac`) differs materially between the \
+                "\nIf `closure_unions` (or `reduction_frac`) differs materially between the \
              two orders for the SAME kernel, the order that looks better in \
              #1101/#1088 may simply be the one that stumbles into more congruence \
              by construction — reframing those results as partially measuring this \
              gap rather than a pure rule-order effect."
-        )
-        .unwrap();
+            )
+            .unwrap();
 
-        writeln!(out, "\n## Raw data\n").unwrap();
-        writeln!(
-            out,
-            "See `2026-09-02-missing-congruence.csv` / `.json` for every kernel's row."
-        )
-        .unwrap();
+            writeln!(out, "\n## Raw data\n").unwrap();
+            writeln!(
+                out,
+                "See `2026-09-02-missing-congruence.csv` / `.json` for every kernel's row."
+            )
+            .unwrap();
 
-        std::fs::write(path, out).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
+            std::fs::write(path, out).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
+        }
     }
 }
 

@@ -47,7 +47,7 @@ use pixelflow_ir::{ExprArena, ExprId, LatticeShape};
 
 use super::and_or::{Frozen, Problem};
 use super::cost::CostModel;
-use super::decision::{Exploration, SearchModel};
+use super::decision::{Exploration, Policy, SearchModel};
 use super::extract::{
     ChoiceCost, ExtractionReport, IncrementalExtractor, Pricing, Reranker, Selection,
 };
@@ -274,6 +274,15 @@ pub struct Optimized {
 }
 
 impl Optimized {
+    /// Stable node ids of the selected expression, children before parents.
+    ///
+    /// Only classes reachable from this result are included. The settlement
+    /// in [`Self::choices`] can also contain classes outside this expression.
+    /// The ids belong to the graph used for extraction.
+    pub fn selected_nodes(&self) -> impl Iterator<Item = (EClassId, super::ENodeId)> + '_ {
+        self.selection.picks()
+    }
+
     /// Materialise the extracted DAG as an arena.
     ///
     /// `egraph` and `root` must be the ones [`Optimizer::run`] was given: the
@@ -324,17 +333,21 @@ impl Optimized {
 /// One entry point from a saturated-and-extracted term to its optimized form,
 /// with every research lever an optional field that defaults to production.
 ///
-/// ```ignore
-/// let mut egraph = optimizer.egraph();          // carries the rule set
-/// let root = /* insert your term */;
+/// ```
+/// use pixelflow_ir::Kernel;
+/// use pixelflow_search::egraph::{Optimizer, Vocabulary, insert};
+///
+/// let term = Kernel::x().mul(&Kernel::x()).add(&Kernel::y());
+/// let mut optimizer = Optimizer::production();
+/// let mut egraph = optimizer.egraph(); // carries the rule set
+/// let root = insert(term.term(), &mut egraph, Vocabulary::Runtime).expect("supported");
 /// let out = optimizer.run(&mut egraph, root);
 /// let (arena, arena_root) = out.to_arena(&egraph, root);
 /// ```
 ///
-/// The two-step — build the graph, then run — is not ceremony: the three
-/// tiers insert their terms differently (an AST through `EGraphContext`, an
-/// arena through `add_arena`), and that boundary is genuinely theirs. What
-/// they must not each decide for themselves is the rule set, the budget, the
+/// The two-step — build the graph, then run — is not ceremony: the tiers
+/// insert their terms under different vocabularies, and that boundary is
+/// genuinely theirs. What they must not each decide for themselves is the rule set, the budget, the
 /// cost model, and the extractor, which is exactly what this type owns.
 pub struct Optimizer {
     rules: RuleSet,
@@ -775,23 +788,7 @@ impl Optimizer {
     /// nothing else.
     #[must_use]
     pub(crate) fn extract_over(&self, problem: Problem<'_>, stats: OptimizerStats) -> Optimized {
-        assert!(
-            self.rerank.is_none(),
-            "Optimizer::extract_over: a reranker scores an `Extraction`, which lends an `&EGraph`, and a \
-             frozen graph is not one; rerank through `Optimizer::extract`. The runtime tier's optimizer \
-             sets no reranker (`runtime_optimizer`)."
-        );
-        // Both the cost and the term are those of the settlement — the DP's
-        // table is priced after settlement rather than read off the DP
-        // (#1111) — and the term is well-founded by construction (children chosen
-        // before their consumers).
-        let dag = super::extract::extract_dag_over(
-            problem,
-            &Pricing {
-                costs: &self.cost,
-                shape: self.shape,
-            },
-        );
+        let dag = self.settle_over(problem, "Optimizer::extract_over");
         let cost = dag.cost();
         Optimized {
             choices: dag.choices,
@@ -802,8 +799,53 @@ impl Optimizer {
         }
     }
 
-    pub(crate) fn exploration_policy(&self) -> (&Exploration, &super::decision::Trace) {
-        (&self.exploration, &self.cost.extraction.trace)
+    /// Settle the current graph at this optimizer's configured lattice.
+    /// Budgeted search may stop after any successful rewrite. There is no
+    /// saturation report to attach and no additional rule should run.
+    ///
+    /// # Panics
+    ///
+    /// This entry is for the lattice DP. An optimizer with a reranker must
+    /// use [`Self::extract`] with its real saturation statistics.
+    #[must_use]
+    pub fn extract_prefix(&self, graph: &EGraph, root: EClassId) -> (ExprArena, ExprId) {
+        let frozen = graph.as_frozen();
+        self.settle_over(
+            Frozen::new(frozen, root).problem(),
+            "Optimizer::extract_prefix",
+        )
+        .to_arena(frozen)
+    }
+
+    fn settle_over(
+        &self,
+        problem: Problem<'_>,
+        site: &'static str,
+    ) -> super::extract::ExtractedDAG {
+        assert!(
+            self.rerank.is_none(),
+            "{site}: a reranker scores an `Extraction`, which lends an `&EGraph`, and a \
+             frozen graph is not one; rerank through `Optimizer::extract`. The runtime tier's optimizer \
+             sets no reranker (`runtime_optimizer`)."
+        );
+        // Both the cost and the term are those of the settlement — the DP's
+        // table is priced after settlement rather than read off the DP
+        // (#1111) — and the term is well-founded by construction (children chosen
+        // before their consumers).
+        super::extract::extract_dag_over(
+            problem,
+            &Pricing {
+                costs: &self.cost,
+                shape: self.shape,
+            },
+        )
+    }
+
+    pub(crate) fn exploration_policy(&self) -> Policy<'_> {
+        Policy {
+            exploration: &self.exploration,
+            trace: &self.cost.extraction.trace,
+        }
     }
 
     pub(super) fn lattice(&self) -> LatticeShape {
@@ -972,7 +1014,7 @@ impl Optimizer {
     /// application counter (the budget's denominator) meaning one thing.
     fn saturate(&mut self, egraph: &mut Saturation, limits: Limits) -> SaturationStats {
         let Some(guide) = self.guide.as_ref() else {
-            return egraph.saturate_ordered(limits, &self.exploration, &self.cost.extraction.trace);
+            return egraph.saturate_ordered(limits, self.exploration_policy());
         };
         assert!(
             self.exploration.rule == Exploration::DEFAULT.rule
@@ -986,7 +1028,10 @@ impl Optimizer {
                 egraph,
                 guide.as_ref(),
                 limits,
-                (&self.exploration, &self.cost.extraction.trace),
+                Policy {
+                    exploration: &self.exploration,
+                    trace: &self.cost.extraction.trace,
+                },
             )
     }
 }
@@ -1102,17 +1147,25 @@ mod tests {
     /// read from a frozen graph has none to lend. The entry that takes one
     /// refuses an optimizer holding a reranker, rather than extract without it
     /// and report a term the reranker never saw.
+    struct Zero;
+    impl Reranker for Zero {
+        fn score(&self, _extraction: &Extraction<'_>, _arena: &ExprArena) -> f64 {
+            0.0
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "Optimizer::extract_prefix: a reranker")]
+    fn extracting_a_partial_graph_refuses_a_reranker() {
+        let mut saturation = Optimizer::production().egraph();
+        let root = saturation.add(crate::egraph::ENode::Var(0));
+        let optimizer = Optimizer::production().rerank(Some(Box::new(Zero)));
+        let _term = optimizer.extract_prefix(saturation.graph(), root);
+    }
+
     #[test]
     #[should_panic(expected = "Optimizer::extract_over: a reranker")]
     fn extracting_over_a_frozen_graph_refuses_a_reranker() {
-        struct Zero;
-
-        impl Reranker for Zero {
-            fn score(&self, _extraction: &Extraction<'_>, _arena: &ExprArena) -> f64 {
-                0.0
-            }
-        }
-
         let mut saturation = Optimizer::production().egraph();
         let root = saturation.add(crate::egraph::ENode::Var(0));
         let mut optimizer = Optimizer::production().rerank(Some(Box::new(Zero)));

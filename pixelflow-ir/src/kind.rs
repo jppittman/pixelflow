@@ -336,7 +336,7 @@ impl OpKind {
     /// Whether folding this op on `args` would bake in a **platform-specific**
     /// answer.
     ///
-    /// The FP contract (CLAUDE.md, "Floating point at the edges") is hardware
+    /// The FP contract (AGENTS.md, "Floating point at the edges") is hardware
     /// semantics — but the hardwares disagree in specific places, so for these
     /// (op, operand) combinations the language promises nothing:
     ///
@@ -788,76 +788,13 @@ impl OpKind {
         (op.arity() == arg_count + 1).then_some(op)
     }
 
-    /// Get the default cost estimate for this operation (in cycles).
+    /// Get the canonical baseline cost estimate for this operation (in cycles).
+    ///
+    /// Delegates to [`crate::cost::PlatformCostVector::NEUTRAL`] so there is
+    /// one single source of truth across IR, search, and codegen.
     #[must_use]
     pub const fn default_cost(self) -> usize {
-        match self {
-            Self::Var | Self::Const | Self::Tuple | Self::Buffer | Self::Uniform | Self::Param => 0,
-            // Memory read: native gather on AVX2/AVX-512, scalar loads on
-            // NEON/SSE2. Priced between an arithmetic op and a transcendental.
-            Self::Gather | Self::RawGather => 10,
-            // Reduction is lowered (unrolled) away before costing; price the
-            // node itself at zero so a stray one never dominates extraction.
-            Self::Reduce => 0,
-            Self::Neg | Self::Abs | Self::Floor | Self::Ceil | Self::Round => 1,
-            Self::Add
-            | Self::Sub
-            | Self::Min
-            | Self::Max
-            | Self::Lt
-            | Self::Le
-            | Self::Gt
-            | Self::Ge
-            | Self::Eq
-            | Self::Ne
-            | Self::If => 4,
-            Self::Mul | Self::MulAdd | Self::Recip | Self::Rsqrt => 5,
-            // Bit-manip primitives: single cheap integer/convert instructions.
-            Self::TruncToInt
-            | Self::IntToFloat
-            | Self::IAdd
-            | Self::Shl
-            | Self::Shr
-            | Self::BitAnd
-            | Self::BitOr
-            | Self::BitXor
-            | Self::ISub
-            | Self::IMin
-            | Self::IMax
-            | Self::Sar
-            | Self::UMin => 1,
-            // One instruction where a target has it, three word ops elsewhere.
-            Self::UAddSat => 3,
-            Self::IMul => 10,
-            // A byte shuffle against a hoisted table row, and the bit count:
-            // one or a few instructions where a target has them, a dozen word
-            // ops where it does not.
-            Self::Popcount | Self::Lookup | Self::RawLookup => 12,
-            // Eight independent rounds of four word ops, once the columns are
-            // taken from the matrix.
-            Self::BitMatXor | Self::BitMatOr => 40,
-            // A reinterpretation is the same register: no instruction.
-            Self::Bits | Self::Float => 0,
-            // Dwrt must be rewritten away before extraction; price it so the
-            // extractor never prefers a surviving derivative over a decomposed
-            // form. (A surviving Dwrt is then caught by a validation pass.)
-            Self::Dwrt => 1_000_000,
-            Self::Div
-            | Self::Sqrt
-            | Self::Sin
-            | Self::Cos
-            | Self::Tan
-            | Self::Asin
-            | Self::Acos
-            | Self::Atan
-            | Self::Atan2
-            | Self::Exp
-            | Self::Exp2
-            | Self::Ln
-            | Self::Log2
-            | Self::Log10
-            | Self::Pow => 15,
-        }
+        crate::cost::PlatformCostVector::NEUTRAL.op_cost(self)
     }
 
     /// Returns true if the operation is commutative (a op b == b op a), among
@@ -1393,6 +1330,25 @@ impl<T: Copy> OpMap<T> {
         Self {
             slots: [value; OpKind::COUNT],
         }
+    }
+
+    /// Construct from crate-internal canonical slots in [`OpKind::ALL`] order.
+    pub(crate) const fn from_slots(slots: [T; OpKind::COUNT]) -> Self {
+        Self { slots }
+    }
+
+    /// Read the slot for `op` in a `const` context.
+    #[inline]
+    #[must_use]
+    pub const fn get(self, op: OpKind) -> T {
+        self.slots[op.index()]
+    }
+
+    /// Return a copy of this table with `op` updated to `value`.
+    #[must_use]
+    pub const fn with(mut self, op: OpKind, value: T) -> Self {
+        self.slots[op.index()] = value;
+        self
     }
 }
 
@@ -2069,20 +2025,18 @@ mod algebraic_properties {
 
     #[test]
     fn distinguish_leaf_arithmetic_memory_and_transcendental_costs() {
-        // Not exhaustive (unlike the predicates above): default_cost's price
-        // table is a design choice, not a closed algebraic property, so a few
-        // ops from each priced tier is enough to catch "the whole function
-        // got replaced by a constant" without freezing every literal in the
-        // table against future re-tuning.
+        // Not exhaustive (unlike the predicates above): default_cost delegates
+        // to PlatformCostVector::NEUTRAL, so a sample across tiers verifies the
+        // unified table without freezing every entry.
         assert_eq!(OpKind::Var.default_cost(), 0);
-        assert_eq!(OpKind::Neg.default_cost(), 1);
+        assert_eq!(OpKind::Neg.default_cost(), 3);
         assert_eq!(OpKind::Add.default_cost(), 4);
         assert_eq!(OpKind::Mul.default_cost(), 5);
         assert_eq!(OpKind::Gather.default_cost(), 10);
-        assert_eq!(OpKind::Sin.default_cost(), 15);
+        assert_eq!(OpKind::Sin.default_cost(), 70);
         assert_eq!(
             OpKind::Dwrt.default_cost(),
-            1_000_000,
+            crate::cost::PlatformCostVector::LEGALIZATION_PRICE,
             "Dwrt must outprice every real op so a surviving one is never preferred"
         );
     }
@@ -2179,9 +2133,8 @@ mod eval_binary_arms {
     }
 
     /// A folded comparison is a mask, never a float.
-    fn assert_mask(got: Option<Lit>, want: bool) {
-        assert_eq!(got, Some(Lit::Mask(want)));
-    }
+    const TRUE: Option<Lit> = Some(Lit::Mask(true));
+    const FALSE: Option<Lit> = Some(Lit::Mask(false));
 
     #[test]
     fn compute_ordinary_arithmetic_for_add_sub_mul_div() {
@@ -2248,37 +2201,37 @@ mod eval_binary_arms {
 
     #[test]
     fn agree_on_strict_and_equal_operands_for_lt_and_le() {
-        assert_mask(OpKind::Lt.eval_binary(real(1.0), real(2.0)), true);
-        assert_mask(OpKind::Lt.eval_binary(real(2.0), real(2.0)), false);
-        assert_mask(OpKind::Le.eval_binary(real(2.0), real(2.0)), true);
-        assert_mask(OpKind::Le.eval_binary(real(3.0), real(2.0)), false);
+        assert_eq!(OpKind::Lt.eval_binary(real(1.0), real(2.0)), TRUE);
+        assert_eq!(OpKind::Lt.eval_binary(real(2.0), real(2.0)), FALSE);
+        assert_eq!(OpKind::Le.eval_binary(real(2.0), real(2.0)), TRUE);
+        assert_eq!(OpKind::Le.eval_binary(real(3.0), real(2.0)), FALSE);
     }
 
     #[test]
     fn treat_gt_and_ge_as_unordered_true_for_a_nan_operand() {
         // x86's imm8 6/5 (NLE_US/NLT_US): NaN in EITHER operand is TRUE.
-        assert_mask(OpKind::Gt.eval_binary(real(f32::NAN), real(1.0)), true);
-        assert_mask(OpKind::Gt.eval_binary(real(1.0), real(f32::NAN)), true);
-        assert_mask(OpKind::Gt.eval_binary(real(2.0), real(1.0)), true);
-        assert_mask(OpKind::Gt.eval_binary(real(1.0), real(2.0)), false);
-        assert_mask(OpKind::Gt.eval_binary(real(1.0), real(1.0)), false);
-        assert_mask(OpKind::Ge.eval_binary(real(f32::NAN), real(1.0)), true);
-        assert_mask(OpKind::Ge.eval_binary(real(1.0), real(f32::NAN)), true);
-        assert_mask(OpKind::Ge.eval_binary(real(1.0), real(1.0)), true);
-        assert_mask(OpKind::Ge.eval_binary(real(1.0), real(2.0)), false);
+        assert_eq!(OpKind::Gt.eval_binary(real(f32::NAN), real(1.0)), TRUE);
+        assert_eq!(OpKind::Gt.eval_binary(real(1.0), real(f32::NAN)), TRUE);
+        assert_eq!(OpKind::Gt.eval_binary(real(2.0), real(1.0)), TRUE);
+        assert_eq!(OpKind::Gt.eval_binary(real(1.0), real(2.0)), FALSE);
+        assert_eq!(OpKind::Gt.eval_binary(real(1.0), real(1.0)), FALSE);
+        assert_eq!(OpKind::Ge.eval_binary(real(f32::NAN), real(1.0)), TRUE);
+        assert_eq!(OpKind::Ge.eval_binary(real(1.0), real(f32::NAN)), TRUE);
+        assert_eq!(OpKind::Ge.eval_binary(real(1.0), real(1.0)), TRUE);
+        assert_eq!(OpKind::Ge.eval_binary(real(1.0), real(2.0)), FALSE);
     }
 
     #[test]
     fn treat_eq_and_ne_as_exact_and_disagree_only_on_nan() {
-        assert_mask(OpKind::Eq.eval_binary(real(1.0), real(1.0)), true);
-        assert_mask(OpKind::Eq.eval_binary(real(1.0), real(2.0)), false);
-        assert_mask(
+        assert_eq!(OpKind::Eq.eval_binary(real(1.0), real(1.0)), TRUE);
+        assert_eq!(OpKind::Eq.eval_binary(real(1.0), real(2.0)), FALSE);
+        assert_eq!(
             OpKind::Eq.eval_binary(real(f32::NAN), real(f32::NAN)),
-            false,
+            FALSE
         );
-        assert_mask(OpKind::Ne.eval_binary(real(1.0), real(2.0)), true);
-        assert_mask(OpKind::Ne.eval_binary(real(1.0), real(1.0)), false);
-        assert_mask(OpKind::Ne.eval_binary(real(f32::NAN), real(f32::NAN)), true);
+        assert_eq!(OpKind::Ne.eval_binary(real(1.0), real(2.0)), TRUE);
+        assert_eq!(OpKind::Ne.eval_binary(real(1.0), real(1.0)), FALSE);
+        assert_eq!(OpKind::Ne.eval_binary(real(f32::NAN), real(f32::NAN)), TRUE);
     }
 
     #[test]

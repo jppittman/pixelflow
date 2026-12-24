@@ -1,23 +1,45 @@
 # pixelflow-pipeline
 
-**Is.** The workspace's measurement and training harness for comparing
-[optimizer](../pixelflow-search/intent.md) decisions against a baseline on
-specified kernels, targets and shapes.
+**Is.** Measures [optimizer](../pixelflow-search/intent.md) decisions against
+a baseline at specified kernels, targets and shapes. Trains experimental models.
 
 ## Owns
 - [BenchSession](src/jit_bench.rs) calibrates a sentinel and identity
-  overhead, warms the code and measures repeated samples. Throughput uses
-  independent batches. Latency feeds lane zero into both origin coordinates
-  of the next batch. Scanline measures a row of independent groups.
+  overhead before warm sampling. Throughput uses independent batches. Latency
+  feeds lane zero to both next origins. Scanline times one row of independent groups.
 - [Collapse benchmarks](src/collapse_bench/intent.md) time a complete
   emitted call at its fixture extent. Keep cold compilation, warm execution
   and static predictions separate. [Reference reuse](examples/ref_reuse_cost.rs)
   varies unit size and reuse. [Latency prior](examples/measure_latency_prior.rs)
   examines individual operation prices.
+- [Lattice timing](src/jit_bench/lattice.rs) interleaves full calls and stores
+  at one shape with equal repetitions and randomized order. [Pareto](examples/exp16_pareto_family.rs)
+  evaluates frozen choices on a second interval.
+- [ProductionBaseline](src/global_refinement.rs) uses the target model and
+  lattice. The [runtime entry](../pixelflow-search/src/runtime.rs) seeds
+  conditional alternatives for both full and budgeted searches. Keep the
+  witness before derivative lowering and emit in the caller's uniform slots.
+  The [corpus test](examples/exp18_action_value_rollouts.rs) checks runtime
+  agreement and separation of the 12 [held-out](examples/support/lattice_fixtures.rs)
+  and 15 [training](examples/support/lattice_training.rs) expressions.
+- [Budgeted episodes](src/action_value/episode.rs) share one application loop
+  across snapshots, sibling continuations and evaluation. Each horizon restarts
+  from the same state. Count commits after the forced move until the budget
+  or frontier runs out. The [control](examples/exp18_action_value_rollouts.rs)
+  learns circuit costs. Production extraction can observe the same graph
+  without expanding it.
+  The [hardware experiment](examples/support/fork_bench.rs) prices matched
+  continuations with that extractor. Its second timing window is held out.
+  Compare proxy, measured and label-shuffled fits before considering a
+  change to production search.
 - [Training](src/training/intent.md) owns corpus, split and guide experiments.
   [Journal](src/journal.rs) records revision, diff, corpus, weights,
   environment including the detected ISA target (tier and optional features), and protocol via `ConfigHash`.
   [SchemaIdentity](src/schema.rs) ties a format to its schema.
+- [Circuit matrices](src/factor_pgo.rs), [search](src/egraph_search.rs) and
+  [evaluation](src/circuit_eval.rs) share operand roles. In `mul_add(x, y, x)`,
+  `x` is both factor and addend. Compare scores on the same DAG since emission
+  may intern equivalent nodes from distinct classes.
 
 ## Never
 - No production crate depends on this harness. Search order, selection of
@@ -27,7 +49,6 @@ specified kernels, targets and shapes.
   `LocalNs` by sentinel drift before subtracting identity overhead in
   `SessionNs`. Keep the mode and calibration with the result.
 - No inferred performance win from an emitted instruction count alone.
-  Wall time and code features answer different questions.
 
 ## Contract
 [Library](src/lib.rs) exposes `jit_bench`, `collapse_bench`, `journal`,
@@ -43,7 +64,6 @@ profiling. [Compile cost](src/bin/bench_jit_compile_cost.rs) and
 - [Binary declarations](../scripts/check-bin-declarations.sh) and
   [provenance feature scope](../scripts/check-provenance-journal-scope.sh)
   guard the boundary. [ISA harness](../xtask/src/main.rs) exercises tiers.
-
 - [Derivative separation](tests/separation.rs) verifies a rank certificate issued by [search](../pixelflow-search/src/math/separation.rs).
   The [shared caller experiment](tests/separation/callers.rs) measures alternatives separately from that proof.
 

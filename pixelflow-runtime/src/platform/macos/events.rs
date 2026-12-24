@@ -6,12 +6,12 @@ use crate::api::private::WindowId;
 use crate::display::messages::DisplayEvent;
 use crate::geometry::LogicalPoint;
 use crate::input::{KeySymbol, Modifiers, MouseButton};
-use crate::platform::macos::cocoa::{NSEvent, event_type};
+use crate::platform::macos::cocoa::{NSEvent, NSPoint, event_type};
 
 /// Converts a Cocoa bottom-left-origin window point to a top-left-origin [`LogicalPoint`].
 #[must_use]
-fn cocoa_point_to_logical(x: f64, y: f64, window_height: f64) -> LogicalPoint {
-    LogicalPoint::from_logical_f64(x, window_height - y)
+fn cocoa_point_to_logical(pos: NSPoint, window_height: f64) -> LogicalPoint {
+    LogicalPoint::from_logical_f64(pos.x, window_height - pos.y)
 }
 
 /// Maps an `NSEvent` to a `DisplayEvent`, if applicable.
@@ -41,7 +41,7 @@ pub fn map_event(event: NSEvent, window_height: f64) -> Option<DisplayEvent> {
             Some(DisplayEvent::MouseButtonPress {
                 id: WindowId::PRIMARY,
                 button: map_mouse_button(event.button_number())?,
-                position: cocoa_point_to_logical(pos.x, pos.y, window_height),
+                position: cocoa_point_to_logical(pos, window_height),
                 modifiers: map_modifiers(event.modifier_flags()),
             })
         }
@@ -50,7 +50,7 @@ pub fn map_event(event: NSEvent, window_height: f64) -> Option<DisplayEvent> {
             Some(DisplayEvent::MouseButtonRelease {
                 id: WindowId::PRIMARY,
                 button: map_mouse_button(event.button_number())?,
-                position: cocoa_point_to_logical(pos.x, pos.y, window_height),
+                position: cocoa_point_to_logical(pos, window_height),
                 modifiers: map_modifiers(event.modifier_flags()),
             })
         }
@@ -61,7 +61,7 @@ pub fn map_event(event: NSEvent, window_height: f64) -> Option<DisplayEvent> {
             let pos = event.location_in_window();
             Some(DisplayEvent::MouseMove {
                 id: WindowId::PRIMARY,
-                position: cocoa_point_to_logical(pos.x, pos.y, window_height),
+                position: cocoa_point_to_logical(pos, window_height),
                 modifiers: map_modifiers(event.modifier_flags()),
             })
         }
@@ -73,7 +73,7 @@ pub fn map_event(event: NSEvent, window_height: f64) -> Option<DisplayEvent> {
                 id: WindowId::PRIMARY,
                 dx,
                 dy,
-                position: cocoa_point_to_logical(pos.x, pos.y, window_height),
+                position: cocoa_point_to_logical(pos, window_height),
                 modifiers: map_modifiers(event.modifier_flags()),
             })
         }
@@ -268,15 +268,15 @@ mod tests {
     #[test]
     fn cocoa_point_flips_y_into_top_left_logical_coordinates() {
         assert_eq!(
-            cocoa_point_to_logical(10.0, 600.0, 600.0),
+            cocoa_point_to_logical(NSPoint::new(10.0, 600.0), 600.0),
             LogicalPoint::new(10, 0)
         );
         assert_eq!(
-            cocoa_point_to_logical(42.9, 150.2, 600.0),
+            cocoa_point_to_logical(NSPoint::new(42.9, 150.2), 600.0),
             LogicalPoint::new(42, 449)
         );
         assert_eq!(
-            cocoa_point_to_logical(-5.0, 610.0, 600.0),
+            cocoa_point_to_logical(NSPoint::new(-5.0, 610.0), 600.0),
             LogicalPoint::new(0, 0)
         );
     }

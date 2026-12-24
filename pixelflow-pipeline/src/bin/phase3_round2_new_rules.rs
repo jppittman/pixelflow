@@ -36,6 +36,8 @@ use clap::Parser;
 
 use pixelflow_ir::{ExprArena, ExprId};
 use pixelflow_pipeline::training::corpus::read_corpus;
+use pixelflow_pipeline::training::eval::{loss_pct, stop_name, tier_name};
+use pixelflow_pipeline::training::stats::percentile_sorted;
 use pixelflow_search::egraph::{
     APP_CHECKPOINT_GRID, AnytimeCurveOutput, Budget, CostModel, Optimizer, RuleSet, SaturationStop,
     all_rules, config_for_node_count, run_anytime_curve,
@@ -84,26 +86,6 @@ const MIN_SAMPLES: usize = 300;
 const BASE_SAFETY_TIMEOUT: Duration = Duration::from_secs(300);
 const SWEEP_SAFETY_CEILING: usize = 10_000;
 
-fn tier_name(node_count: usize) -> &'static str {
-    match node_count {
-        0..=10 => "blitz",
-        11..=50 => "rapid",
-        _ => "classical",
-    }
-}
-
-/// Stop-reason label, identical to `phase3_round2_unguided_curves`' so the
-/// two CSVs share one vocabulary.
-fn stop_name(stop: SaturationStop) -> &'static str {
-    match stop {
-        SaturationStop::Quiesced => "quiesced",
-        SaturationStop::ApplicationBudget => "app_budget",
-        SaturationStop::MintedCap => "class_cap",
-        SaturationStop::IterationCeiling => "sweep_ceiling",
-        SaturationStop::Timeout => "timeout",
-    }
-}
-
 #[derive(Clone)]
 struct ExprCurve {
     name: String,
@@ -122,34 +104,10 @@ struct ExprCurve {
     quiescence_cost: usize,
 }
 
-fn percentile(sorted: &[f64], p: f64) -> f64 {
-    assert!(!sorted.is_empty(), "percentile of empty slice");
-    let pos = p * (sorted.len() as f64 - 1.0);
-    let lo = pos.floor() as usize;
-    let hi = pos.ceil() as usize;
-    if lo == hi {
-        sorted[lo]
-    } else {
-        let frac = pos - lo as f64;
-        sorted[lo] * (1.0 - frac) + sorted[hi] * frac
-    }
-}
-
 fn median(vals: &[f64]) -> f64 {
     let mut v = vals.to_vec();
     v.sort_by(|a, b| a.partial_cmp(b).expect("NaN in median input"));
-    percentile(&v, 0.5)
-}
-
-/// Truncation loss in percent: how much worse `cost_b` is than `cost_4b`.
-/// Same convention as `phase3_unguided_baseline`: a positive cost against a
-/// zero reference is unboundedly worse, never 0%.
-fn loss_pct(cost_b: usize, cost_4b: usize) -> f64 {
-    if cost_4b == 0 {
-        if cost_b == 0 { 0.0 } else { f64::INFINITY }
-    } else {
-        (cost_b as f64 - cost_4b as f64) / cost_4b as f64 * 100.0
-    }
+    percentile_sorted(&v, 0.5)
 }
 
 fn run_curves(
@@ -517,8 +475,8 @@ fn main() {
                 count(SaturationStop::ApplicationBudget),
                 count(SaturationStop::IterationCeiling),
                 count(SaturationStop::Timeout),
-                percentile(&apps, 0.5),
-                percentile(&apps, 0.9),
+                percentile_sorted(&apps, 0.5),
+                percentile_sorted(&apps, 0.9),
             ));
         }
         md.push('\n');

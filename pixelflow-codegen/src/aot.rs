@@ -88,7 +88,6 @@ impl std::error::Error for AotError {}
 /// On a zero extent, which has no sample to compute.
 pub fn compile(kernel: &Kernel, extent: [u32; 2]) -> Result<Artifact, AotError> {
     let shape = LatticeShape::new(extent);
-    let plan = crate::jit_cache::plan(kernel, shape);
     let mut search = pixelflow_search::runtime::RowSearch::new(kernel.term(), shape);
     let tiers = Isa::ALL
         .into_iter()
@@ -96,13 +95,12 @@ pub fn compile(kernel: &Kernel, extent: [u32; 2]) -> Result<Artifact, AotError> 
             let (machine, tables) = crate::pipeline::rows_machine(
                 isa.guaranteed(),
                 &mut search,
-                &plan.buffers,
-                &plan.uniforms,
+                &kernel.link_signature().expanded,
             )
             .map_err(|error| AotError { isa, error })?;
             assert_eq!(
                 tables,
-                plan.buffers.len(),
+                kernel.link_signature().expanded.buffers.len(),
                 "the row entry reads the tables its link declares"
             );
             Ok((isa, machine.code))
@@ -217,10 +215,9 @@ mod tests {
     /// `kernel`'s row entry for `target`.
     fn emitted(kernel: &Kernel, target: Target) -> crate::emit::Machine {
         let shape = LatticeShape::new(EXTENT);
-        let plan = crate::jit_cache::plan(kernel, shape);
         let mut search = pixelflow_search::runtime::RowSearch::new(kernel.term(), shape);
         let (machine, _) =
-            crate::pipeline::rows_machine(target, &mut search, &plan.buffers, &plan.uniforms)
+            crate::pipeline::rows_machine(target, &mut search, &kernel.link_signature().expanded)
                 .expect("the kernel compiles");
         machine
     }
@@ -362,6 +359,34 @@ mod tests {
                 let tested = cases.iter().any(|&(case, ..)| case == op);
                 assert!(guaranteed.contains(op) || tested, "{op:?} on {target}");
             }
+        }
+    }
+
+    /// Whether `code` holds a NEON 1-register `TBL Vd.16B, {Vn.16B}, Vm.16B`:
+    /// fixed bits `0100_1110_000m_mmmm_0000_00nn_nnnd_dddd`.
+    fn holds_neon_tbl(code: &[u8]) -> bool {
+        const MASK: u32 = 0xFFE0_FC00;
+        const OPCODE: u32 = 0x4E00_0000;
+        code.as_chunks::<4>()
+            .0
+            .iter()
+            .any(|&w| u32::from_le_bytes(w) & MASK == OPCODE)
+    }
+
+    /// On NEON, a lane-invariant `BitMatOr` (`ByRow`) compiles to `TBL` nibble
+    /// lookups, while a per-lane `BitMatOr` (`ByLane`) and `BitMatXor` lower to
+    /// word arithmetic.
+    #[test]
+    fn neon_bitmat_or_uses_tbl_only_when_matrix_is_lane_invariant() {
+        for (matrix, product, uses_tbl) in [
+            (Matrix::ByRow, OR.0, true),
+            (Matrix::ByLane, OR.0, false),
+            (Matrix::ByRow, XOR.0, false),
+            (Matrix::ByLane, XOR.0, false),
+        ] {
+            let kernel = product_kernel(matrix, product);
+            let code = emitted(&kernel, Isa::Neon.guaranteed()).code;
+            assert_eq!(holds_neon_tbl(&code), uses_tbl, "{matrix:?}");
         }
     }
 

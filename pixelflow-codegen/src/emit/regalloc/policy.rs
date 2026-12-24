@@ -1,53 +1,58 @@
 //! What the allocator prefers, apart from how it finds the registers.
 //!
-//! Two policies, both pure: what giving up a register costs
-//! ([`EvictionRank`]), and which roots to carry across a loop ([`carried`]).
-//! Neither looks at a schedule or a register, so whatever finds the registers
-//! asks them the same questions.
+//! Which roots to carry across a loop ([`carried`]). It looks at no schedule
+//! and no register. What a carry is worth, what an eviction costs and how many
+//! registers a loop's body keeps are asked of the caller's [`Prices`].
 
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::emit::FileId;
+use pixelflow_ir::{FoldHeader, PlatformCostVector};
 
-/// Whether giving up a value's register costs a store, cheapest first.
-#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub(super) enum Store {
-    /// The value is defined again where it is read: its definition is
-    /// rematerializable, so it has no slot and never will.
-    Never,
+/// What the emitter's choices cost. The emitter measures and asks; whoever
+/// drives it answers, so no number here is the emitter's own.
+pub(crate) trait Prices {
+    /// Cycles per operation and per branch.
+    fn costs(&self) -> &PlatformCostVector;
+    /// Times the body of a fold with a value bound is priced as running.
+    fn trips(&self, fold: FoldHeader) -> u64;
+    /// Benefit of carrying `value` across loop `across`. The largest is taken
+    /// first, and a carry worth nothing is never taken.
+    fn carry(&self, value: u64, across: usize, saved: Saved) -> u128;
+    /// Vector registers a loop's carries leave to a body of `batches`
+    /// interleaved vectors.
+    fn vector_reserve(&self, batches: u128) -> u128;
+    /// General registers a loop's carries leave to the same body.
+    fn general_reserve(&self, batches: u128) -> u128;
+    /// Cost of taking `value`'s register away, compared in order. The smallest
+    /// is taken first.
+    fn eviction(&self, value: u64, given_up: Eviction) -> [u128; 2];
+}
+
+/// What a carry saves, each count multiplied by the trips it runs.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Saved {
+    /// Reads that would reload the value from its slot.
+    pub(crate) reloads: u128,
+    /// Reads that would load it again from the constant pool.
+    pub(crate) pool_reads: u128,
+    /// Reads that would recompute it without touching memory.
+    pub(crate) idioms: u128,
+    /// Stores of a loop parameter's next value into its slot.
+    pub(crate) latch_stores: u128,
+}
+
+/// A value whose register could be given up. One that is defined again where
+/// it is read is neither `stored` nor `unstored`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Eviction {
     /// The slot already holds the value.
-    NotNeeded,
+    pub(crate) stored: bool,
     /// The register holds the only copy.
-    Needed,
-}
-
-/// What giving up a register costs, cheapest first — the order eviction picks
-/// its loser in.
-///
-/// A value defined again where it is read needs no store, nor does one whose
-/// slot already holds it; anything else has to be written out. Belady's
-/// distance breaks ties *within* a tier and only within one: the traffic an
-/// eviction causes outweighs how long it waits to cause it.
-#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct EvictionRank {
-    /// Whether losing the register costs a store: not for a value defined
-    /// again where it is read, nor once the slot holds it.
-    store: Store,
-    /// Nearest next read *last*, so the cheapest loser is the one used
-    /// farthest out.
-    nearest: core::cmp::Reverse<usize>,
-}
-
-impl EvictionRank {
-    /// The rank of a value whose next read is `distance` instructions away if
-    /// it has one.
-    pub(super) fn new(store: Store, distance: Option<usize>) -> Self {
-        Self {
-            store,
-            nearest: core::cmp::Reverse(distance.unwrap_or(usize::MAX)),
-        }
-    }
+    pub(crate) unstored: bool,
+    /// `u64::MAX` less the instructions to its next read, or 0 for none.
+    pub(crate) nearness: u64,
 }
 
 /// The per-file budgets [`carried`] fills, indexed by `FileId as usize`. A
@@ -56,27 +61,10 @@ impl EvictionRank {
 /// into a loop head is stored there.
 pub(super) type Budget = [usize; 4];
 
-/// The vector registers a loop's body keeps for itself when it carries as many
-/// as it can, per independent vector. Interleaving two vectors gives each
-/// its own temporaries while loop invariants are still shared.
-///
-/// Seven is the constant the carry pricing was fitted with (escape-hatches,
-/// 2026-09-04 and 05, where three principled replacements lost to it): 16
-/// vector registers carry 9. What the body needs from the seven is the widest
-/// instruction's operands (a `MulAdd` reads three and writes one) and the
-/// reloads and copies the allocator inserts beside it.
-pub(super) const CARRY_RESERVE: usize = 7;
-
-/// The same for the general file. Five leaves x86's nine members four carries:
-/// the context pointer, `out` and `pitch`, which are leased like any other
-/// value, and one more; constants are RIP-relative, so there is no pool base.
-/// aarch64 keeps the same reserve.
-pub(super) const GENERAL_CARRY_RESERVE: usize = 5;
-
 /// A root that could be carried, and what it would cost the scopes it is
 /// live across.
 pub(super) struct Candidate<R> {
-    pub(super) weight: usize,
+    pub(super) weight: u128,
     pub(super) class: FileId,
     /// The scopes the carry is live across, by index.
     pub(super) live_across: Vec<usize>,

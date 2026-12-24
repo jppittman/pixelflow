@@ -5,6 +5,10 @@ use crate::{
     jit_cache::Schedule,
     shader::{Dialect, Sort, sample},
 };
+use pixelflow_ir::kind::{OpKind, OpSet};
+
+pub use crate::metal_cost::{cost_model, cost_vector};
+
 use pixelflow_ir::{ExprArena, ExprId, Kernel, LatticeShape, arena::BufferDecl};
 use pixelflow_search::runtime::tiles::{PixelCost, TilePlan};
 use std::{
@@ -302,7 +306,7 @@ impl<T> Program<T> {
             return Err("Metal supports up to 29 input tables".into());
         }
         let tile = match metal.sampling {
-            Sampling::Pixels => metal.schedule(kernel, shape, &plan.buffers, &plan.uniforms)?,
+            Sampling::Pixels => metal.schedule(kernel, shape)?,
             Sampling::Indices => None,
             #[cfg(feature = "schedule-experiment")]
             Sampling::Reference => None,
@@ -317,7 +321,7 @@ impl<T> Program<T> {
                     axes: t.axes,
                 },
             )?,
-            None => metal.compile(kernel, shape, &plan.buffers, &plan.uniforms)?,
+            None => metal.compile(kernel, shape)?,
         };
         for (slot, decl) in plan.buffers.iter().enumerate() {
             let Some((_, data)) = kernel.buffer_data().find(|(id, _)| *id == decl.id) else {
@@ -475,6 +479,15 @@ impl PixelCost for Metal {
 impl Backend for Metal {
     type Program = Pipeline;
     type Error = Error;
+    fn search_model(&self) -> &'static pixelflow_search::egraph::decision::SearchModel {
+        static MODEL: std::sync::LazyLock<pixelflow_search::egraph::decision::SearchModel> =
+            std::sync::LazyLock::new(|| {
+                pixelflow_search::egraph::decision::SearchModel::from_cost_model(
+                    cost_model().clone(),
+                )
+            });
+        &MODEL
+    }
     fn emit(
         &self,
         arena: &ExprArena,
@@ -579,14 +592,19 @@ struct Msl<'a> {
 }
 
 impl Dialect for Msl<'_> {
+    const NATIVE: OpSet = OpSet::EMPTY.with(OpKind::Popcount).with(OpKind::UAddSat);
     const LET: &str = "const auto ";
     const VAR: &str = "auto ";
     const LOOP: &str = "while (true) {";
     const ROUND: &str = "rint";
     const RSQRT: &str = "rsqrt";
+    const POPCOUNT: &str = "popcount";
     const TO_BITS: &str = "as_type<uint>";
     const TO_REAL: &str = "as_type<float>";
     const TO_SIGNED: &str = "as_type<int>";
+    fn cost_vector() -> &'static pixelflow_ir::PlatformCostVector {
+        cost_vector()
+    }
     fn trunc(value: String) -> String {
         format!("uint(int({value}))")
     }
@@ -598,6 +616,9 @@ impl Dialect for Msl<'_> {
     }
     fn select(no: String, yes: String, cond: String) -> String {
         format!("({cond} ? {yes} : {no})")
+    }
+    fn saturating_add(a: String, b: String) -> String {
+        format!("addsat({a},{b})")
     }
     fn uniform(&self, slot: usize) -> String {
         // The tile quotient precedes user slots in a runs program.
@@ -700,7 +721,9 @@ fn metal_words_never_pass_through_a_float() {
     let mask = a.push_lit(Lit::Int(-9));
     let mixed = a.push_binary(OpKind::BitXor, word, mask);
     let least = a.push_binary(OpKind::IMin, mixed, word);
-    let root = a.push_binary(OpKind::UAddSat, least, word);
+    let umin = a.push_binary(OpKind::UMin, least, word);
+    let sat = a.push_binary(OpKind::UAddSat, umin, word);
+    let root = a.push_unary(OpKind::Popcount, sat);
     let dialect = Msl {
         arena: &a,
         axes: &[],
@@ -708,7 +731,26 @@ fn metal_words_never_pass_through_a_float() {
     let body = sample(&a, root, dialect, Sort::Word).unwrap().body;
     assert!(body.contains(" ^ "), "{body}");
     assert!(body.contains("as_type<uint>(min(as_type<int>("), "{body}");
-    // The saturating add is word arithmetic, its min the unsigned one.
     assert!(body.contains("= min(v"), "{body}");
+    assert!(body.contains("= addsat(v"), "{body}");
+    assert!(body.contains("= popcount(v"), "{body}");
     assert!(!body.contains("as_type<float>"), "{body}");
+}
+
+/// MSL uses native `popcount` and `addsat` (including for `Cost::sum_over`
+/// folds).
+#[test]
+fn metal_emits_native_popcount_and_addsat() {
+    use pixelflow_ir::Cost;
+    let sum = Cost::sum_over(0..4, |i| i.trunc_to_int().popcount().bits().cost());
+    let kernel = sum.bits().into_kernel();
+    let mut a = ExprArena::new();
+    let root = a.splice_term(kernel.term());
+    let dialect = Msl {
+        arena: &a,
+        axes: &[],
+    };
+    let body = sample(&a, root, dialect, Sort::Word).unwrap().body;
+    assert!(body.contains("popcount("), "{body}");
+    assert!(body.contains("addsat("), "{body}");
 }

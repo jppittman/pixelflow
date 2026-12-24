@@ -257,13 +257,20 @@ fn directory_allows_cross_actor_messaging() {
 
 /// Simulates the Troupe struct that troupe! would generate (SPSC pattern)
 struct TestTroupe {
-    // Mirrors the field layout troupe! generates; not read by these tests.
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "held: dropping the handles disconnects the actors"
+    )]
     directory: TestDirectory,
-    // Schedulers run the actors when dropped; they're held here for that purpose.
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "held: dropping a scheduler disconnects its senders"
+    )]
     alpha_scheduler: ActorScheduler<AlphaData, AlphaControl, AlphaManagement>,
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "held: dropping a scheduler disconnects its senders"
+    )]
     beta_scheduler: ActorScheduler<BetaData, BetaControl, BetaManagement>,
     exposed_alpha: Option<ActorHandle<AlphaData, AlphaControl, AlphaManagement>>,
 }
@@ -301,29 +308,7 @@ impl TestTroupe {
         let alpha_scheduler = alpha_builder.build();
         let beta_scheduler = beta_builder.build();
 
-        // Spawn actors
-        // Note: In this test harness, we spawn them immediately.
-        // The schedulers passed to thread must be the ones we built.
-        // But wait, TestTroupe holds the schedulers.
-        // If we spawn here, we need to move the scheduler into the thread.
-        // But TestTroupe needs to keep them alive?
-        // The original code passed builders to TestTroupe and let it build/spawn later?
-        // No, the original code had `alpha_builder` fields.
-        // The test `two_phase_initialization_queues_messages_before_play` does:
-        // let mut troupe = TestTroupe::new();
-        // let exposed = troupe.exposed();
-        // exposed.alpha.send(...)
-        // drop(troupe);
-        // It doesn't call play(). It just verifies queueing works.
-        // So we don't need to spawn threads in `new()`.
-        // We just need to hold the schedulers.
-
-        // We do need to spawn the actors eventually if we want them to process messages.
-        // But for *this specific test*, it just checks that sending doesn't fail.
-
-        // Wait, the "directory" fields in TestTroupe were just holding handles.
-        // We need to ensure the actors *would* have access to them.
-
+        // Never run: this harness only checks that sends queue before `play()`.
         Self {
             directory,
             alpha_scheduler,

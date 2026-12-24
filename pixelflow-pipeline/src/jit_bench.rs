@@ -9,7 +9,8 @@
 use std::fmt;
 
 use pixelflow_codegen::CompileError;
-use pixelflow_codegen::emit::CompiledKernel;
+use pixelflow_codegen::emit::CompileResult;
+pub mod lattice;
 use pixelflow_codegen::emit::compile;
 use pixelflow_ir::{ExprArena, ExprId, LatticeShape, OpKind};
 
@@ -250,6 +251,11 @@ fn iqr(samples: &[f64]) -> f64 {
         a.partial_cmp(b)
             .unwrap_or_else(|| panic!("iqr: non-comparable samples {a} vs {b}"))
     });
+    sorted_iqr(&sorted)
+}
+
+fn sorted_iqr(sorted: &[f64]) -> f64 {
+    assert!(sorted.len() >= 4, "IQR needs at least four samples");
     sorted[(sorted.len() * 3) / 4] - sorted[sorted.len() / 4]
 }
 
@@ -823,10 +829,10 @@ fn lanes() -> usize {
     pixelflow_codegen::jit_vector_bytes() / 4
 }
 
-/// A single-row JIT program with its input bindings and output extent.
+/// A JIT program with its input bindings and output extent.
 /// Direct emission preserves the caller's choice of optimizer arm.
 pub struct BenchProgram {
-    code: CompiledKernel,
+    image: CompileResult,
     uniforms: Vec<f32>,
     shape: LatticeShape,
     ops: usize,
@@ -835,35 +841,45 @@ pub struct BenchProgram {
 impl BenchProgram {
     /// Compile the exact supplied term, binding its uniforms in declaration order.
     pub fn prepare(arena: &ExprArena, root: ExprId, mode: BenchMode) -> Result<Self, BenchError> {
+        Self::for_lattice(arena, root, mode.shape())
+    }
+
+    fn for_lattice(
+        arena: &ExprArena,
+        root: ExprId,
+        shape: LatticeShape,
+    ) -> Result<Self, BenchError> {
         if !arena.buffers().is_empty() {
             return Err(BenchError::UnboundBuffers(arena.buffers().len()));
         }
-        let shape = mode.shape();
-        let code = compile(arena, root, shape)
-            .map_err(BenchError::CompileFailed)?
-            .code;
+        assert!(!shape.extent().contains(&0), "empty benchmark extent");
+        let image = compile(arena, root, shape).map_err(BenchError::CompileFailed)?;
         let uniforms = pixelflow_ir::Bindings::new(arena.uniforms());
         let uniforms = uniforms.values().map_err(BenchError::OpenArguments)?;
         Ok(Self {
-            code,
+            image,
             uniforms: uniforms.to_vec(),
             shape,
             ops: op_count(arena, root),
         })
     }
 
-    /// Evaluate the prepared row at an origin, including the same defaults used for timing.
+    fn pixels(&self) -> usize {
+        let [w, h] = self.shape.extent();
+        (w as usize)
+            .checked_mul(h as usize)
+            .expect("benchmark extent overflow")
+    }
+
+    /// Evaluate the prepared lattice at an origin with the same bindings as the benchmark.
     #[inline(always)]
     pub fn call_at(&self, origin: &[f32; 2], out: &mut [f32]) {
-        assert_eq!(
-            out.len(),
-            self.shape.extent()[0] as usize,
-            "wrong benchmark row width"
-        );
+        assert_eq!(out.len(), self.pixels(), "wrong benchmark output extent");
         let ctx = [self.uniforms.as_ptr(), origin.as_ptr()];
-        // SAFETY: prepare rejects external buffers, owns the declared defaults
-        // and compiles one row. The checked output covers exactly that row.
-        unsafe { self.code.call(ctx.as_ptr(), out.as_mut_ptr(), out.len()) }
+        let width = self.shape.extent()[0] as usize;
+        // SAFETY: preparation rejects external buffers and owns all uniform
+        // values. Checked storage covers every row at this scalar pitch.
+        unsafe { self.image.code.call(ctx.as_ptr(), out.as_mut_ptr(), width) }
     }
 }
 
@@ -915,7 +931,7 @@ fn measure_exec_code(
 
     // `input_vectors` distinct starting points (audit H3): one call's columns
     // are no longer independently settable per lane — a coordinate is a
-    // lattice position now, `x = x0 + col`, not a free variable (CLAUDE.md
+    // lattice position now, `x = x0 + col`, not a free variable (AGENTS.md
     // "collapse is a fold") — so diversity comes from cycling the ORIGIN a
     // call starts at, one per group of `lanes` consecutive tuples, rather
     // than from setting every lane independently within one call.
@@ -1792,7 +1808,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "wrong benchmark row width")]
+    #[should_panic(expected = "wrong benchmark output extent")]
     fn prepared_program_rejects_short_output_before_execution() {
         let (arena, root) = identity_arena();
         let program =

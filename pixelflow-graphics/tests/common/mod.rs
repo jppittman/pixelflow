@@ -15,7 +15,7 @@
 //!   golden so the failure is something to look at, not just a number.
 //!
 //! The per-channel tolerance exists because this codebase documents
-//! (CLAUDE.md) that `MulAdd` rounding and similar float behavior legitimately
+//! (AGENTS.md) that `MulAdd` rounding and similar float behavior legitimately
 //! differs by target ISA -- a real miscompile shifts coverage/color by whole
 //! steps, not by a rounding ULP.
 //!
@@ -30,7 +30,7 @@
 //! premise that a real regression moves far more than a sliver of boundary
 //! pixels, while a few hundred edge pixels flipping between x86 and aarch64
 //! (or even between two x86 ISA levels) is exactly the platform divergence
-//! CLAUDE.md says to expect. Confirmed on this repo's own CI: the initial
+//! AGENTS.md says to expect. Confirmed on this repo's own CI: the initial
 //! goldens, generated on one machine, failed on both ubuntu-latest and
 //! macos-latest at ~0.4% of pixels, all at checkerboard/sphere edges.
 

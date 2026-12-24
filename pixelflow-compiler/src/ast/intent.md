@@ -8,7 +8,7 @@
 ## Owns
 - [Definitions](def.rs) represent either a closure or a block of items in `KernelDef`.
   `Callable` gives both forms one view of parameters and body. Visibility distinguishes entry and helper.
-  `RecordId` and `NumberId` index declarations within the block.
+  `RecordId`, `NumberId` and `EnumId` index declarations within the block.
 - [Names](name.rs) compare identifiers after removing the raw prefix. `Method::resolve` uses name and arity.
   `Projection` identifies a value or derivative. [Type spellings](types.rs) recognize bare names and function types.
 - [Expressions](expr.rs) preserve spans, operator identities, fold reductions, record fields, lexical `with`
@@ -32,7 +32,7 @@
 ## Enforced by
 - [Vocabulary tests](../tests/ast.rs) check grouped type names and shadowing.
   [Parser tests](../tests/parser.rs) check expression forms and resolution.
-- [Word entries](../../tests/word_entry.rs), [library fields](../../tests/library_field.rs) and
+- [Word entries](../../tests/word_entry.rs), [library fields](../../tests/library_field.rs) [enums](../../tests/enums.rs) and
   [number types](../../tests/number_types.rs) exercise literal and type distinctions through generated code.
 
 ## Behind

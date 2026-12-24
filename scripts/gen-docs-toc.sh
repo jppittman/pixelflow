@@ -3,7 +3,7 @@
 # Output goes to .claude/DOCS_TOC.md for AI context
 
 set -e
-DOC_ROOT="${1:-target/doc}"
+DOC_ROOT="${1:-${CARGO_TARGET_DIR:-target.noindex}/doc}"
 OUTPUT="${2:-.claude/DOCS_TOC.md}"
 
 # Build docs if they don't exist

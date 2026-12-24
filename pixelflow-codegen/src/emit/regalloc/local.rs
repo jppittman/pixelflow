@@ -3,8 +3,9 @@
 //! A value stays in its register until something needs the register, and a
 //! value that is read while in none is reloaded into a fresh one that stays
 //! until it is needed in turn. What the scan gives up a register for is
-//! priced by [`EvictionRank`]: the value that is defined again rather than
-//! stored, then the one that costs no store, then the one read farthest out.
+//! priced by [`Prices::eviction`], whose prior is: the value
+//! that is defined again rather than stored, then the one that costs no store,
+//! then the one read farthest out.
 //!
 //! **A constant is defined where it is read.** An instruction the backend can
 //! recompute ([`IsaBackend::rematerializable`]: a pool load, a zero, an
@@ -55,16 +56,14 @@
 //! size reaches `Enter` and `Ret` through a handle the scan fills when it
 //! ends. There is no register-number table.
 
-use super::policy::{
-    self, Budget, CARRY_RESERVE, Candidate, EvictionRank, GENERAL_CARRY_RESERVE, Store,
-};
+use super::policy::{self, Budget, Candidate, Eviction, Prices, Saved};
 use super::resource::{Frame, FrameBytes, In, InOut, Leases, Lent, Out, Pool, SlotLease, SlotName};
 use super::{Allocated, Emitted, Origin, RegisterAllocator};
 use crate::emit::asm::Label;
 use crate::emit::build::{self, Spiller};
 use crate::emit::{
     Access, Block, Bound, Class, ClassId, File, FileId, FrameSlot, Function, IsaBackend, Operand,
-    Pushed, Rebind, Selected, Target, Value, ValueName,
+    Pushed, Rebind, Reread, Selected, Target, Value, ValueName, operands as inst_operands,
 };
 use crate::error::CompileError;
 use crate::pass::Pass;
@@ -103,10 +102,9 @@ struct Life {
     /// Whether its definition can be placed again, known before the scan: such
     /// a value is never stored, so it needs no slot.
     recompute: Recompute,
-    /// Relative per-read benefit of carrying this value across a loop
-    /// ([`IsaBackend::carry_read_weight`]): `0` for zero-memory idioms,
-    /// reduced for pool-reading constants, full spill weight otherwise.
-    carry_weight: usize,
+    /// How a read gets the value when no register holds it
+    /// ([`IsaBackend::reread`]).
+    reread: Reread,
     /// The general registers lent to nothing right after its definition, by
     /// number: the allocator's record of that point, which a store placed
     /// there behind the scan ([`Scan::store_at_definition`]) draws on.
@@ -157,9 +155,6 @@ struct Liveness {
     loops: Vec<LoopFacts>,
     /// How many instructions there are.
     positions: usize,
-    /// Full spill weight ([`IsaBackend::SPILL_CARRY_WEIGHT`]) for loop
-    /// parameter latch stores.
-    spill_weight: usize,
 }
 
 impl Liveness {
@@ -180,7 +175,7 @@ impl Liveness {
                 carried_until: None,
                 remat: None,
                 recompute: Recompute::No,
-                carry_weight: B::SPILL_CARRY_WEIGHT,
+                reread: Reread::Slot,
                 free_general: 0,
             })
             .collect();
@@ -214,7 +209,6 @@ impl Liveness {
                 })
                 .collect(),
             positions: 0,
-            spill_weight: B::SPILL_CARRY_WEIGHT,
         };
         for (block, &start) in function.blocks.iter().zip(&starts) {
             for param in &block.params {
@@ -254,7 +248,7 @@ impl Liveness {
         let mut position = 0;
         for block in &function.blocks {
             for pushed in &block.insts {
-                let carry_weight = B::carry_read_weight(&pushed.inst);
+                let reread = B::reread(&pushed.inst);
                 if B::rematerializable(&pushed.inst)
                     && let [Operand::Reg { value, .. }, reads @ ..] = &pushed.operands[..]
                 {
@@ -277,7 +271,7 @@ impl Liveness {
                         Operand::Reg { value, .. } => {
                             let life = &mut live.lives[value.id as usize];
                             (life.def, life.from, life.last) = (position, position, position);
-                            life.carry_weight = carry_weight;
+                            life.reread = reread;
                         }
                         Operand::Target(target) => {
                             for &arg in &target.args {
@@ -386,19 +380,24 @@ fn layout(lives: &mut [Life], frame: &mut Frame) -> Result<(), CompileError> {
 /// has more of a file's registers carried than the file's budget.
 ///
 /// A candidate is a value live into a loop's head, or one of its parameters,
-/// and it is priced by what its reads inside the loop would cost: one reload
+/// and `prices` says what its reads inside the loop would cost: one reload
 /// per read per time the read runs, and for a parameter one store per trip.
+/// A carry that saves nothing at those prices is not a candidate.
 /// A value is a candidate of the outermost loop that it is live into, so a
 /// carry is not counted once for the loop and again for each loop nested in it.
-fn plan_carries(live: &Liveness, reads: &[usize], budget: Budget) -> Vec<Vec<u64>> {
+fn plan_carries(
+    live: &Liveness,
+    reads: &[usize],
+    budget: Budget,
+    prices: &impl Prices,
+) -> Vec<Vec<u64>> {
     let loops = &live.loops;
 
     // What one read costs, by position: the trips of the innermost loop it is
     // in. A nest is listed outer loop first.
-    let mut trips_at = alloc::vec![1usize; live.positions];
+    let mut trips_at = alloc::vec![1u64; live.positions];
     for facts in loops {
-        let trips = usize::try_from(facts.trips).unwrap_or(usize::MAX);
-        trips_at[facts.head..=facts.latch].fill(trips);
+        trips_at[facts.head..=facts.latch].fill(facts.trips);
     }
 
     // A carry across a loop is live across every loop inside it.
@@ -414,7 +413,7 @@ fn plan_carries(live: &Liveness, reads: &[usize], budget: Budget) -> Vec<Vec<u64
     let mut candidates = Vec::new();
     for (id, life) in live.lives.iter().enumerate() {
         let file = life.class.file();
-        if !life.read || life.carry_weight == 0 || budget[file as usize] == 0 {
+        if !life.read || budget[file as usize] == 0 {
             continue;
         }
         let own = &reads[life.reads.clone()];
@@ -438,23 +437,25 @@ fn plan_carries(live: &Liveness, reads: &[usize], budget: Budget) -> Vec<Vec<u64
             if covered {
                 continue;
             }
-            // The sum saturates. A read weighs its nest's trips scaled by its
-            // per-read carry weight, `u64::MAX` for a nest priced past `u64`,
-            // so multiplying or adding two such reads would overflow; a value
-            // read that deep weighs the most a weight can and compiles.
-            let reloads = own[from..to]
-                .iter()
-                .map(|&p| trips_at[p].saturating_mul(life.carry_weight))
-                .fold(0, usize::saturating_add);
-            let latch_stores = match param {
-                true => usize::try_from(facts.trips)
-                    .unwrap_or(usize::MAX)
-                    .saturating_mul(live.spill_weight),
-                false => 0,
-            };
+            // Trips are at most `u64::MAX`, so no count of reads a function
+            // can hold overflows a column.
+            let visits = own[from..to].iter().map(|&p| u128::from(trips_at[p])).sum();
+            let mut saved = Saved::default();
+            *match life.reread {
+                Reread::Slot => &mut saved.reloads,
+                Reread::Pool => &mut saved.pool_reads,
+                Reread::Idiom => &mut saved.idioms,
+            } = visits;
+            if param {
+                saved.latch_stores = u128::from(facts.trips);
+            }
+            let weight = prices.carry(id as u64, l, saved);
+            if weight == 0 {
+                continue;
+            }
             chosen.push(l);
             candidates.push(Candidate {
-                weight: reloads.saturating_add(latch_stores),
+                weight,
                 class: file,
                 live_across: inside[l].clone(),
                 root: (id as u64, l),
@@ -471,15 +472,17 @@ fn plan_carries(live: &Liveness, reads: &[usize], budget: Budget) -> Vec<Vec<u64
 
 /// The allocator: one scan in layout order, binding every value to leases of
 /// `pool` and slots of `frame`.
-pub(in crate::emit) struct LinearScan<'m, B: IsaBackend> {
+pub(in crate::emit) struct LinearScan<'m, B: IsaBackend, M> {
     pub(in crate::emit) pool: &'m Pool<B>,
     pub(in crate::emit) frame: &'m mut Frame,
     /// Where the frame's size goes when the scan ends: what the `Enter` and
     /// `Ret` it bound read.
     pub(in crate::emit) frame_bytes: &'m FrameBytes,
+    /// What carries and evictions cost on the target.
+    pub(in crate::emit) prices: &'m M,
 }
 
-impl<'m, B: IsaBackend> Pass for LinearScan<'m, B> {
+impl<'m, B: IsaBackend, M: Prices> Pass for LinearScan<'m, B, M> {
     type Input = Function<B>;
     type Output = Allocated<'m, B>;
 
@@ -488,7 +491,7 @@ impl<'m, B: IsaBackend> Pass for LinearScan<'m, B> {
     }
 }
 
-impl<'m, B: IsaBackend> RegisterAllocator<'m, B> for LinearScan<'m, B> {
+impl<'m, B: IsaBackend, M: Prices> RegisterAllocator<'m, B> for LinearScan<'m, B, M> {
     /// # Errors
     /// [`CompileError::BudgetExceeded`] when the narrow region passes 4,096 slots
     /// or the frame passes `MAX_FRAME`.
@@ -508,24 +511,24 @@ impl<'m, B: IsaBackend> RegisterAllocator<'m, B> for LinearScan<'m, B> {
             pool,
             frame,
             frame_bytes,
+            prices,
         } = self;
         let mut live = Liveness::of(&function);
         let reads = live.index_reads();
         layout(&mut live.lives, frame)?;
         let hoisted = live.lives.iter().filter(|life| life.hoisted).count() as u64;
+        let batches = function.batches.into();
+        let beyond = |file, reserve: u128| {
+            let kept = usize::try_from(reserve).unwrap_or(usize::MAX);
+            B::FILE.members(file).len().saturating_sub(kept)
+        };
         let budget = [
-            B::FILE
-                .members(FileId::Vector)
-                .len()
-                .saturating_sub(CARRY_RESERVE * function.batches as usize),
-            B::FILE
-                .members(FileId::General)
-                .len()
-                .saturating_sub(GENERAL_CARRY_RESERVE),
+            beyond(FileId::Vector, prices.vector_reserve(batches)),
+            beyond(FileId::General, prices.general_reserve(batches)),
             0,
             0,
         ];
-        let plan = plan_carries(&live, &reads, budget);
+        let plan = plan_carries(&live, &reads, budget, prices);
         let Liveness {
             mut lives, loops, ..
         } = live;
@@ -583,6 +586,7 @@ impl<'m, B: IsaBackend> RegisterAllocator<'m, B> for LinearScan<'m, B> {
             pool,
             frame: &mut *frame,
             frame_bytes,
+            prices,
             reads,
             lives,
             blocks_at,
@@ -755,10 +759,11 @@ struct Move {
 
 /// The scan's state: which registers are free, which values are in one, and
 /// the instructions placed so far.
-struct Scan<'f, 'm, B: IsaBackend> {
+struct Scan<'f, 'm, B: IsaBackend, M> {
     pool: &'m Pool<B>,
     frame: &'f mut Frame,
     frame_bytes: &'m FrameBytes,
+    prices: &'m M,
     lives: Vec<Life>,
     /// The position of every read, by value and then by position.
     reads: Vec<usize>,
@@ -807,7 +812,7 @@ struct Scan<'f, 'm, B: IsaBackend> {
     position: usize,
 }
 
-impl<'m, B: IsaBackend> Scan<'_, 'm, B> {
+impl<'m, B: IsaBackend, M: Prices> Scan<'_, 'm, B, M> {
     /// One selected instruction: its reads in registers, the loops it enters
     /// carrying theirs, its branch arguments passed, itself, and the registers
     /// it is done with returned.
@@ -1511,13 +1516,21 @@ impl<'m, B: IsaBackend> Scan<'_, 'm, B> {
     fn evict(&mut self, file: FileId) -> Result<(), CompileError> {
         let rank = |id: u64| {
             let life = &self.lives[id as usize];
-            let store = match (life.remat.is_some(), life.stored) {
-                (true, _) => Store::Never,
-                (false, true) => Store::NotNeeded,
-                (false, false) => Store::Needed,
+            // A value defined again where it is read has no slot and never
+            // will, so it is neither stored nor waiting to be.
+            let (stored, unstored) = match life.remat {
+                Some(_) => (false, false),
+                None => (life.stored, !life.stored),
             };
-            let distance = self.next_read(id).map(|next| next - self.position);
-            (EvictionRank::new(store, distance), id)
+            let nearness = self
+                .next_read(id)
+                .map_or(0, |next| u64::MAX - (next - self.position) as u64);
+            let given_up = Eviction {
+                stored,
+                unstored,
+                nearness,
+            };
+            (self.prices.eviction(id, given_up), id)
         };
         let victim = self
             .held
@@ -1564,6 +1577,13 @@ impl<'m, B: IsaBackend> Scan<'_, 'm, B> {
         operands: &[Operand],
         origin: Origin,
     ) -> Result<(), CompileError> {
+        let retied = (origin == Origin::Selected)
+            .then(|| self.try_retie(inst, operands))
+            .flatten();
+        let (inst, operands) = match &retied {
+            Some((inst, operands)) => (inst, operands.as_slice()),
+            None => (inst, operands),
+        };
         // Values bound through another's lease: a read whose register a write
         // of this instruction takes.
         let mut via: Vec<(u64, u64)> = Vec::new();
@@ -1661,6 +1681,112 @@ impl<'m, B: IsaBackend> Scan<'_, 'm, B> {
             origin,
         });
         Ok(())
+    }
+
+    /// If `inst` has a tied write whose tied read would require a copy because
+    /// it stays live after this instruction, ask the backend for an equivalent
+    /// destructive encoding tied to another read operand in the same register
+    /// file that can be overwritten in place without a copy.
+    fn try_retie(
+        &self,
+        inst: &B::Inst<Selected>,
+        operands: &[Operand],
+    ) -> Option<(B::Inst<Selected>, Vec<Operand>)> {
+        for operand in operands {
+            let Operand::Reg {
+                value,
+                access: Access::Tied { read },
+            } = operand
+            else {
+                continue;
+            };
+            let Operand::Reg { value: tied, .. } = operands[*read] else {
+                unreachable!("a tie names a register operand")
+            };
+            let update = self.want.get(&value.id) == Some(&tied.id) && !self.read_again(tied.id);
+            if update || !self.live_after(tied.id) {
+                continue;
+            }
+            let mut fallback: Option<(B::Inst<Selected>, ValueName)> = None;
+            for (alt_read, alt_op) in operands.iter().enumerate() {
+                let Operand::Reg {
+                    value: alt_val,
+                    access: Access::Read,
+                } = alt_op
+                else {
+                    continue;
+                };
+                if alt_read == *read
+                    || alt_val.id == tied.id
+                    || alt_val.class.file() != tied.class.file()
+                {
+                    continue;
+                }
+                let already_tied = operands.iter().any(|op| {
+                    matches!(
+                        op,
+                        Operand::Reg {
+                            access: Access::Tied { read: r },
+                            ..
+                        } if matches!(operands[*r], Operand::Reg { value: v, .. } if v.id == alt_val.id)
+                    )
+                });
+                if already_tied {
+                    continue;
+                }
+                let alt_update =
+                    self.want.get(&value.id) == Some(&alt_val.id) && !self.read_again(alt_val.id);
+                if alt_update {
+                    if let Some(new_inst) = B::retie_to_read(inst, operands, alt_read) {
+                        return Some(self.verify_retie(new_inst, *value, *alt_val));
+                    }
+                } else if !self.live_after(alt_val.id)
+                    && fallback.is_none()
+                    && let Some(new_inst) = B::retie_to_read(inst, operands, alt_read)
+                {
+                    fallback = Some((new_inst, *alt_val));
+                }
+            }
+            if let Some((new_inst, alt_val)) = fallback {
+                return Some(self.verify_retie(new_inst, *value, alt_val));
+            }
+        }
+        None
+    }
+
+    /// Recompute the operands of a re-tied instruction and assert that the
+    /// tied write now overwrites `expected_read` without requiring a copy.
+    fn verify_retie(
+        &self,
+        new_inst: B::Inst<Selected>,
+        expected_write: ValueName,
+        expected_read: ValueName,
+    ) -> (B::Inst<Selected>, Vec<Operand>) {
+        let new_operands = inst_operands::<B>(&new_inst);
+        debug_assert!(
+            new_operands.iter().any(|op| {
+                let Operand::Reg {
+                    value: new_val,
+                    access: Access::Tied { read: new_read },
+                } = op
+                else {
+                    return false;
+                };
+                let Operand::Reg {
+                    value: new_tied, ..
+                } = new_operands[*new_read]
+                else {
+                    return false;
+                };
+                let new_update = self.want.get(&new_val.id) == Some(&new_tied.id)
+                    && !self.read_again(new_tied.id);
+                new_val.id == expected_write.id
+                    && new_tied.id == expected_read.id
+                    && (new_update || !self.live_after(new_tied.id))
+            }),
+            "retie_to_read did not tie {expected_write:?} to reusable read {expected_read:?}"
+        );
+        (new_inst, new_operands)
     }
 
     /// `inst`, bound: each operand's token comes from the lease its value
@@ -1826,8 +1952,9 @@ impl<'m, B: IsaBackend> Rebind<Bound<'m, B>> for Binder<'_, 'm, B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pixelflow_search::egraph::decision::SearchModel;
 
-    fn life(class: ClassId, def: usize, reads: Range<usize>, carry_weight: usize) -> Life {
+    fn life(class: ClassId, def: usize, reads: Range<usize>, reread: Reread) -> Life {
         Life {
             class,
             def,
@@ -1841,7 +1968,7 @@ mod tests {
             carried_until: None,
             remat: None,
             recompute: Recompute::No,
-            carry_weight,
+            reread,
             free_general: 0,
         }
     }
@@ -1866,21 +1993,20 @@ mod tests {
 
     #[test]
     fn zero_weight_values_are_never_carried() {
-        // Value 0 is a zero-memory idiom (carry_weight = 0) read 4 times in a
-        // hot loop; value 1 is a pool constant (carry_weight = 1) read once.
+        // Value 0 is a zero-memory idiom (`Reread::Idiom`) read 4 times in a
+        // hot loop; value 1 is a pool constant (`Reread::Pool`) read once.
         // Even with ample budget, value 0 must never be planned as a carry.
         let reads = alloc::vec![5, 6, 7, 8, 9];
         let live = Liveness {
             lives: alloc::vec![
-                life(ClassId::Vector, 0, 0..4, 0),
-                life(ClassId::Vector, 1, 4..5, 1),
+                life(ClassId::Vector, 0, 0..4, Reread::Idiom),
+                life(ClassId::Vector, 1, 4..5, Reread::Pool),
             ],
             reads: Vec::new(),
             loops: alloc::vec![loop_facts(4, 10, 1000, None, Vec::new())],
             positions: 12,
-            spill_weight: 2,
         };
-        let plan = plan_carries(&live, &reads, [4, 0, 0, 0]);
+        let plan = plan_carries(&live, &reads, [4, 0, 0, 0], SearchModel::production());
         assert_eq!(plan, alloc::vec![alloc::vec![1]]);
     }
 
@@ -1892,15 +2018,14 @@ mod tests {
         let reads = alloc::vec![5, 6];
         let live = Liveness {
             lives: alloc::vec![
-                life(ClassId::Vector, 0, 0..1, 1),
-                life(ClassId::Vector, 1, 1..2, 2),
+                life(ClassId::Vector, 0, 0..1, Reread::Pool),
+                life(ClassId::Vector, 1, 1..2, Reread::Slot),
             ],
             reads: Vec::new(),
             loops: alloc::vec![loop_facts(4, 8, 100, None, Vec::new())],
             positions: 10,
-            spill_weight: 2,
         };
-        let plan = plan_carries(&live, &reads, [1, 0, 0, 0]);
+        let plan = plan_carries(&live, &reads, [1, 0, 0, 0], SearchModel::production());
         assert_eq!(plan, alloc::vec![alloc::vec![1]]);
     }
 
@@ -1914,8 +2039,8 @@ mod tests {
         let reads = alloc::vec![3, 7];
         let live = Liveness {
             lives: alloc::vec![
-                life(ClassId::Vector, 0, 0..1, 2),
-                life(ClassId::Vector, 1, 1..2, 1),
+                life(ClassId::Vector, 0, 0..1, Reread::Slot),
+                life(ClassId::Vector, 1, 1..2, Reread::Pool),
             ],
             reads: Vec::new(),
             loops: alloc::vec![
@@ -1923,9 +2048,8 @@ mod tests {
                 loop_facts(5, 10, 100, Some(0), Vec::new()),
             ],
             positions: 14,
-            spill_weight: 2,
         };
-        let plan = plan_carries(&live, &reads, [1, 0, 0, 0]);
+        let plan = plan_carries(&live, &reads, [1, 0, 0, 0], SearchModel::production());
         assert_eq!(plan, alloc::vec![alloc::vec![1], Vec::new()]);
     }
 
@@ -1943,22 +2067,21 @@ mod tests {
         };
         let live = Liveness {
             lives: alloc::vec![
-                life(ClassId::Vector, 0, 0..3, 1),
-                life(ClassId::Vector, 4, 3..4, 2),
+                life(ClassId::Vector, 0, 0..3, Reread::Pool),
+                life(ClassId::Vector, 4, 3..4, Reread::Slot),
             ],
             reads: Vec::new(),
             loops: alloc::vec![loop_facts(4, 10, 10, None, alloc::vec![param])],
             positions: 12,
-            spill_weight: 2,
         };
-        let plan = plan_carries(&live, &reads, [1, 0, 0, 0]);
+        let plan = plan_carries(&live, &reads, [1, 0, 0, 0], SearchModel::production());
         assert_eq!(plan, alloc::vec![alloc::vec![1]]);
     }
 
     #[test]
-    fn weight_arithmetic_saturates_on_huge_trips() {
-        // Deep/estimated nest with u64::MAX trips must saturate without
-        // panicking on overflow in both reloads and latch_stores.
+    fn weight_arithmetic_holds_huge_trips() {
+        // A nest priced past `u64` weighs `u64::MAX` trips per read, and the
+        // score of several such reads and a latch store must not overflow.
         let reads = alloc::vec![5, 6, 7];
         let param = ValueName {
             id: 0,
@@ -1966,15 +2089,14 @@ mod tests {
         };
         let live = Liveness {
             lives: alloc::vec![
-                life(ClassId::Vector, 4, 0..2, 4),
-                life(ClassId::Vector, 0, 2..3, 1),
+                life(ClassId::Vector, 4, 0..2, Reread::Slot),
+                life(ClassId::Vector, 0, 2..3, Reread::Pool),
             ],
             reads: Vec::new(),
             loops: alloc::vec![loop_facts(4, 10, u64::MAX, None, alloc::vec![param])],
             positions: 12,
-            spill_weight: 4,
         };
-        let plan = plan_carries(&live, &reads, [2, 0, 0, 0]);
+        let plan = plan_carries(&live, &reads, [2, 0, 0, 0], SearchModel::production());
         assert_eq!(plan, alloc::vec![alloc::vec![0, 1]]);
     }
 }
