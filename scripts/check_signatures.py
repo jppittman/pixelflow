@@ -42,6 +42,16 @@ HEADER = """\
 # `python3 scripts/check_signatures.py --update-baseline`.
 """
 
+# Printed under a new `arguments` or `like` failure. The cheap way past either
+# rule is a struct named after the function, which hides the clump and names
+# nothing.
+DENOTE = """
+Parameters that travel together are usually one thing nobody has named. Before
+grouping them, say what that thing is: a struct called `FooParams` is the same
+clump with a lid on.
+  docs/DENOTATION.md                              what already has a name here
+  .claude/skills/denotational-design/SKILL.md     how to find the missing one"""
+
 MAX_ARGUMENTS = 3
 MAX_LIKE = 2
 
@@ -182,6 +192,8 @@ def main(argv):
         print(f"FAIL [{rule}] {name}: {where}")
     for key in sorted(fixed):
         print(f"FAIL [fixed] {key}: drop it from the baseline (--update-baseline)")
+    if any(key.endswith((" arguments", " like")) for key in new):
+        print(DENOTE)
     if new or fixed:
         print("\nThe rules, and what to do instead, are in scripts/check_signatures.py.")
         return 1
