@@ -135,16 +135,18 @@ fn cosine_palette() -> Kernel {
 ///   form as the existing `circle_sdf` named kernel) rather than iq's own
 ///   demo shapes; only the `smin` formula itself is transcribed verbatim.
 fn smooth_min_scene() -> Kernel {
-    // `circle_at`: (center_x, center_y, radius), grouped into one tuple so
-    // the builder stays under clippy's/CLAUDE.md's argument-count limit.
-    fn circle(x: &Kernel, y: &Kernel, circle_at: (f32, f32, f32)) -> Kernel {
-        let (cx, cy, r) = circle_at;
-        let cxk = k(cx);
-        let cyk = k(cy);
+    struct Circle {
+        cx: f32,
+        cy: f32,
+        r: f32,
+    }
+    fn circle(x: &Kernel, y: &Kernel, at: Circle) -> Kernel {
+        let cxk = k(at.cx);
+        let cyk = k(at.cy);
         let dx = x.sub(&cxk);
         let dy = y.sub(&cyk);
         let d = length2(&dx, &dy).sqrt();
-        let rk = k(r);
+        let rk = k(at.r);
         d.sub(&rk)
     }
     // iq: k *= 4.0; h = max(k-|a-b|,0)/k; return min(a,b) - h*h*k*(1/4).
@@ -165,8 +167,24 @@ fn smooth_min_scene() -> Kernel {
     }
     let x = viewport(Kernel::x(), 2.0);
     let y = viewport(Kernel::y(), 2.0);
-    let c1 = circle(&x, &y, (-0.35, 0.0, 0.55));
-    let c2 = circle(&x, &y, (0.35, 0.05, 0.5));
+    let c1 = circle(
+        &x,
+        &y,
+        Circle {
+            cx: -0.35,
+            cy: 0.0,
+            r: 0.55,
+        },
+    );
+    let c2 = circle(
+        &x,
+        &y,
+        Circle {
+            cx: 0.35,
+            cy: 0.05,
+            r: 0.5,
+        },
+    );
     smin(&c1, &c2, 0.3)
 }
 
@@ -589,27 +607,52 @@ fn kaleidoscope_fold() -> Kernel {
 ///   rather than transcribing the cited shader's exact GLSL (not
 ///   fetchable).
 fn metaballs() -> Kernel {
-    // `ball_at`: (center_x, center_y, radius_squared), grouped into one
-    // tuple so the builder stays under clippy's/CLAUDE.md's argument-count
-    // limit.
-    fn ball(x: &Kernel, y: &Kernel, ball_at: (f32, f32, f32)) -> Kernel {
-        let (cx, cy, r2) = ball_at;
-        let cxk = k(cx);
-        let cyk = k(cy);
+    struct Ball {
+        cx: f32,
+        cy: f32,
+        radius_squared: f32,
+    }
+    fn ball(x: &Kernel, y: &Kernel, at: Ball) -> Kernel {
+        let cxk = k(at.cx);
+        let cyk = k(at.cy);
         let dx = x.sub(&cxk);
         let dy = y.sub(&cyk);
         let d2 = length2(&dx, &dy);
         let eps = k(1e-3);
         let d2s = d2.max(&eps);
-        let r2k = k(r2);
+        let r2k = k(at.radius_squared);
         r2k.div(&d2s)
     }
     let x = viewport(Kernel::x(), 3.0);
     let y = viewport(Kernel::y(), 3.0);
 
-    let e1 = ball(&x, &y, (-0.6, 0.0, 0.25));
-    let e2 = ball(&x, &y, (0.5, 0.3, 0.2));
-    let e3 = ball(&x, &y, (0.0, -0.5, 0.18));
+    let e1 = ball(
+        &x,
+        &y,
+        Ball {
+            cx: -0.6,
+            cy: 0.0,
+            radius_squared: 0.25,
+        },
+    );
+    let e2 = ball(
+        &x,
+        &y,
+        Ball {
+            cx: 0.5,
+            cy: 0.3,
+            radius_squared: 0.2,
+        },
+    );
+    let e3 = ball(
+        &x,
+        &y,
+        Ball {
+            cx: 0.0,
+            cy: -0.5,
+            radius_squared: 0.18,
+        },
+    );
     let e12 = e1.add(&e2);
     let field = e12.add(&e3);
 
@@ -771,27 +814,37 @@ fn smoothstep_vignette() -> Kernel {
 ///   through it; the second torus (union) is this port's own addition for
 ///   scene composition, not part of the cited article.
 fn torus_slice() -> Kernel {
-    // `p`: (x, y, z); `radii`: (major, minor) — grouped into tuples so the
-    // builder stays under clippy's/CLAUDE.md's argument-count limit.
-    fn torus(p: (&Kernel, &Kernel, &Kernel), radii: (f32, f32)) -> Kernel {
-        let (x, y, z) = p;
-        let (major, minor) = radii;
-        let qx = length2(x, z).sqrt();
-        let majork = k(major);
-        let qx2 = qx.sub(&majork);
-        let d = length2(&qx2, y).sqrt();
-        let minork = k(minor);
-        d.sub(&minork)
+    struct Torus {
+        major: f32,
+        minor: f32,
+    }
+    impl Torus {
+        fn distance(&self, x: &Kernel, y: &Kernel, z: &Kernel) -> Kernel {
+            let qx = length2(x, z).sqrt();
+            let majork = k(self.major);
+            let qx2 = qx.sub(&majork);
+            let d = length2(&qx2, y).sqrt();
+            let minork = k(self.minor);
+            d.sub(&minork)
+        }
     }
     let x = viewport(Kernel::x(), 3.0);
     let y = viewport(Kernel::y(), 3.0);
     let z = Uniform::new(0.0).kernel();
 
-    let t1 = torus((&x, &y, &z), (1.0, 0.35));
+    let t1 = Torus {
+        major: 1.0,
+        minor: 0.35,
+    }
+    .distance(&x, &y, &z);
 
     let zoff = k(0.8);
     let z2 = z.sub(&zoff);
-    let t2 = torus((&x, &y, &z2), (0.5, 0.15));
+    let t2 = Torus {
+        major: 0.5,
+        minor: 0.15,
+    }
+    .distance(&x, &y, &z2);
 
     t1.min(&t2)
 }
