@@ -26,6 +26,7 @@ pub use api::public::*;
 pub use actor_scheduler as actor;
 
 pub use config::{EngineConfig, WindowConfig};
+pub use platform::PlatformInit;
 
 // `Troupe` is the engine's actor-scheduler wiring; `EngineTroupe` is the name callers use.
 pub use engine_troupe::EngineTroupe;

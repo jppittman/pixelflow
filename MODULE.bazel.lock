@@ -153,6 +153,600 @@
   },
   "selectedYankedVersions": {},
   "moduleExtensions": {
+    "//:bazel/crates.bzl%crates": {
+      "general": {
+        "bzlTransitiveDigest": "Qwmgl6u0pL0U+nHldrv5WFpMiqXvS0kfduIQEZ0vmCU=",
+        "usagesDigest": "/CSoOMwH9mVszTMezH7E8VCCHPjbzNajAfaV//Ecfao=",
+        "recordedFileInputs": {},
+        "recordedDirentsInputs": {},
+        "envVariables": {},
+        "generatedRepoSpecs": {
+          "pf_adler2": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/adler2/adler2-2.0.1.crate"
+              ],
+              "sha256": "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa",
+              "strip_prefix": "adler2-2.0.1",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"adler2\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2021\",\n    crate_features = [],\n    version = \"2.0.1\",\n    deps = [],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_anyhow": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/anyhow/anyhow-1.0.104.crate"
+              ],
+              "sha256": "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470",
+              "strip_prefix": "anyhow-1.0.104",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nload(\"@rules_rust//cargo:defs.bzl\", \"cargo_build_script\")\ncargo_build_script(\n    name = \"build_script\",\n    srcs = glob([\"*.rs\"]),\n    crate_root = \"build.rs\",\n    data = glob([\"src/**\", \"build/**\", \"Cargo.toml\"], allow_empty = True),\n    edition = \"2021\",\n    crate_features = [\"default\", \"std\"],\n    pkg_name = \"anyhow\",\n    version = \"1.0.104\",\n    deps = [],\n)\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"anyhow\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2021\",\n    crate_features = [\"default\", \"std\"],\n    version = \"1.0.104\",\n    deps = [\":build_script\"],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_arrayref": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/arrayref/arrayref-0.3.9.crate"
+              ],
+              "sha256": "76a2e8124351fda1ef8aaaa3bbd7ebbcb486bbcd4225aca0aa0d84bb2db8fecb",
+              "strip_prefix": "arrayref-0.3.9",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"arrayref\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2015\",\n    crate_features = [],\n    version = \"0.3.9\",\n    deps = [],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_arrayvec": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/arrayvec/arrayvec-0.7.9.crate"
+              ],
+              "sha256": "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d",
+              "strip_prefix": "arrayvec-0.7.9",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"arrayvec\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2018\",\n    crate_features = [],\n    version = \"0.7.9\",\n    deps = [],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_autocfg": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/autocfg/autocfg-1.5.0.crate"
+              ],
+              "sha256": "c08606f8c3cbf4ce6ec8e28fb0014a2c086708fe954eaa885384a6165172e7e8",
+              "strip_prefix": "autocfg-1.5.0",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"autocfg\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2015\",\n    crate_features = [],\n    version = \"1.5.0\",\n    deps = [],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_bitflags": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/bitflags/bitflags-2.11.0.crate"
+              ],
+              "sha256": "843867be96c8daad0d758b57df9392b6d8d271134fce549de6ce169ff98a92af",
+              "strip_prefix": "bitflags-2.11.0",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"bitflags\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2021\",\n    crate_features = [\"serde\", \"serde_core\"],\n    version = \"2.11.0\",\n    deps = [\"@pf_serde_core//:lib\"],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_bytemuck": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/bytemuck/bytemuck-1.25.2.crate"
+              ],
+              "sha256": "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797",
+              "strip_prefix": "bytemuck-1.25.2",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"bytemuck\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2018\",\n    crate_features = [],\n    version = \"1.25.2\",\n    deps = [],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_data_url": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/data-url/data-url-0.3.2.crate"
+              ],
+              "sha256": "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376",
+              "strip_prefix": "data-url-0.3.2",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"data_url\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2018\",\n    crate_features = [\"alloc\", \"default\", \"std\"],\n    version = \"0.3.2\",\n    deps = [],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_enum_dispatch": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/enum_dispatch/enum_dispatch-0.3.13.crate"
+              ],
+              "sha256": "aa18ce2bc66555b3218614519ac839ddb759a7d6720732f979ef8d13be147ecd",
+              "strip_prefix": "enum_dispatch-0.3.13",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_proc_macro\")\n\nrust_proc_macro(\n    name = \"lib\",\n    crate_name = \"enum_dispatch\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2018\",\n    crate_features = [],\n    version = \"0.3.13\",\n    deps = [\"@pf_once_cell//:lib\", \"@pf_proc_macro2//:lib\", \"@pf_quote//:lib\", \"@pf_syn//:lib\"],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_euclid": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/euclid/euclid-0.22.14.crate"
+              ],
+              "sha256": "f1a05365e3b1c6d1650318537c7460c6923f1abdd272ad6842baa2b509957a06",
+              "strip_prefix": "euclid-0.22.14",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"euclid\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2021\",\n    crate_features = [\"std\"],\n    version = \"0.22.14\",\n    deps = [\"@pf_num_traits//:lib\"],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_filtra_types": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/filtra_types/filtra_types-0.1.1.crate"
+              ],
+              "sha256": "41f1c187a92e1ee39a2e70ca7c569d53302c13ed721cce8deefe834595263d9f",
+              "strip_prefix": "filtra_types-0.1.1",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"filtra_types\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2024\",\n    crate_features = [],\n    version = \"0.1.1\",\n    deps = [],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_float_cmp": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/float-cmp/float-cmp-0.9.0.crate"
+              ],
+              "sha256": "98de4bbd547a563b716d8dfa9aad1cb19bfab00f4fa09a6a4ed21dbcf44ce9c4",
+              "strip_prefix": "float-cmp-0.9.0",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"float_cmp\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2018\",\n    crate_features = [\"std\"],\n    version = \"0.9.0\",\n    deps = [],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_foldhash": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/foldhash/foldhash-0.2.0.crate"
+              ],
+              "sha256": "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb",
+              "strip_prefix": "foldhash-0.2.0",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"foldhash\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2021\",\n    crate_features = [],\n    version = \"0.2.0\",\n    deps = [],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_hashbrown": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/hashbrown/hashbrown-0.16.1.crate"
+              ],
+              "sha256": "841d1cc9bed7f9236f321df977030373f4a4163ae1a7dbfe1a51a2c1a51d9100",
+              "strip_prefix": "hashbrown-0.16.1",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"hashbrown\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2021\",\n    crate_features = [\"default-hasher\"],\n    version = \"0.16.1\",\n    deps = [\"@pf_foldhash//:lib\"],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_imagesize": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/imagesize/imagesize-0.15.0.crate"
+              ],
+              "sha256": "65b27460c2c92b037f3f94c538ed9a3342f3fdf923606781629ccb35f82d042a",
+              "strip_prefix": "imagesize-0.15.0",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"imagesize\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2021\",\n    crate_features = [\"aesprite\", \"astc\", \"atc\", \"bmp\", \"dds\", \"default\", \"eac\", \"etc2\", \"exr\", \"farbfeld\", \"gif\", \"hdr\", \"heif\", \"ico\", \"ilbm\", \"jpeg\", \"jxl\", \"ktx2\", \"mod\", \"png\", \"pnm\", \"psd\", \"pvrtc\", \"qoi\", \"tga\", \"tiff\", \"vtf\", \"webp\"],\n    version = \"0.15.0\",\n    deps = [],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_itoa": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/itoa/itoa-1.0.15.crate"
+              ],
+              "sha256": "4a5f13b858c8d314ee3e8f639011f7ccefe71f97f96e50151fb991f267928e2c",
+              "strip_prefix": "itoa-1.0.15",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"itoa\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2018\",\n    crate_features = [],\n    version = \"1.0.15\",\n    deps = [],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_kurbo": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/kurbo/kurbo-0.13.2.crate"
+              ],
+              "sha256": "d81955189231c3ba88324091588384f55ff31b2b651958892675a852cc0237ed",
+              "strip_prefix": "kurbo-0.13.2",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"kurbo\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2024\",\n    crate_features = [\"default\", \"std\"],\n    version = \"0.13.2\",\n    deps = [\"@pf_arrayvec//:lib\", \"@pf_euclid//:lib\", \"@pf_polycool//:lib\", \"@pf_smallvec//:lib\"],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_leb128fmt": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/leb128fmt/leb128fmt-0.1.0.crate"
+              ],
+              "sha256": "09edd9e8b54e49e587e4f6295a7d29c3ea94d469cb40ab8ca70b288248a81db2",
+              "strip_prefix": "leb128fmt-0.1.0",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"leb128fmt\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2021\",\n    crate_features = [],\n    version = \"0.1.0\",\n    deps = [],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_libc": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/libc/libc-0.2.183.crate"
+              ],
+              "sha256": "b5b646652bf6661599e1da8901b3b9522896f01e736bad5f723fe7a3a27f899d",
+              "strip_prefix": "libc-0.2.183",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nload(\"@rules_rust//cargo:defs.bzl\", \"cargo_build_script\")\ncargo_build_script(\n    name = \"build_script\",\n    srcs = glob([\"*.rs\"]),\n    crate_root = \"build.rs\",\n    data = glob([\"src/**\", \"build/**\", \"Cargo.toml\"], allow_empty = True),\n    edition = \"2021\",\n    crate_features = [\"default\", \"std\"],\n    pkg_name = \"libc\",\n    version = \"0.2.183\",\n    deps = [],\n)\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"libc\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2021\",\n    crate_features = [\"default\", \"std\"],\n    version = \"0.2.183\",\n    deps = [\":build_script\"],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_libm": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/libm/libm-0.2.15.crate"
+              ],
+              "sha256": "f9fbbcab51052fe104eb5e5d351cf728d30a5be1fe14d9be8a3b097481fb97de",
+              "strip_prefix": "libm-0.2.15",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nload(\"@rules_rust//cargo:defs.bzl\", \"cargo_build_script\")\ncargo_build_script(\n    name = \"build_script\",\n    srcs = glob([\"*.rs\"]),\n    crate_root = \"build.rs\",\n    data = glob([\"src/**\", \"build/**\", \"Cargo.toml\"], allow_empty = True),\n    edition = \"2021\",\n    crate_features = [\"arch\", \"default\"],\n    pkg_name = \"libm\",\n    version = \"0.2.15\",\n    deps = [],\n)\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"libm\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2021\",\n    crate_features = [\"arch\", \"default\"],\n    version = \"0.2.15\",\n    deps = [\":build_script\"],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_log": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/log/log-0.4.27.crate"
+              ],
+              "sha256": "13dc2df351e3202783a1fe0d44375f7295ffb4049267b0f3018346dc122a1d94",
+              "strip_prefix": "log-0.4.27",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"log\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2021\",\n    crate_features = [\"std\"],\n    version = \"0.4.27\",\n    deps = [],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_memchr": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/memchr/memchr-2.7.4.crate"
+              ],
+              "sha256": "78ca9ab1a0babb1e7d5695e3530886289c18cf2f87ec19a575a0abdce112e3a3",
+              "strip_prefix": "memchr-2.7.4",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"memchr\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2021\",\n    crate_features = [\"alloc\", \"std\"],\n    version = \"2.7.4\",\n    deps = [],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_miniz_oxide": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/miniz_oxide/miniz_oxide-0.8.9.crate"
+              ],
+              "sha256": "1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316",
+              "strip_prefix": "miniz_oxide-0.8.9",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"miniz_oxide\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2021\",\n    crate_features = [\"default\", \"with-alloc\"],\n    version = \"0.8.9\",\n    deps = [\"@pf_adler2//:lib\"],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_num_traits": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/num-traits/num-traits-0.2.19.crate"
+              ],
+              "sha256": "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841",
+              "strip_prefix": "num-traits-0.2.19",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nload(\"@rules_rust//cargo:defs.bzl\", \"cargo_build_script\")\ncargo_build_script(\n    name = \"build_script\",\n    srcs = glob([\"*.rs\"]),\n    crate_root = \"build.rs\",\n    data = glob([\"src/**\", \"build/**\", \"Cargo.toml\"], allow_empty = True),\n    edition = \"2021\",\n    crate_features = [\"std\"],\n    pkg_name = \"num-traits\",\n    version = \"0.2.19\",\n    deps = [\"@pf_autocfg//:lib\"],\n)\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"num_traits\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2021\",\n    crate_features = [\"std\"],\n    version = \"0.2.19\",\n    deps = [\":build_script\"],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_once_cell": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/once_cell/once_cell-1.21.4.crate"
+              ],
+              "sha256": "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50",
+              "strip_prefix": "once_cell-1.21.4",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"once_cell\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2021\",\n    crate_features = [\"alloc\", \"default\", \"race\", \"std\"],\n    version = \"1.21.4\",\n    deps = [],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_pico_args": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/pico-args/pico-args-0.5.0.crate"
+              ],
+              "sha256": "5be167a7af36ee22fe3115051bc51f6e6c7054c9348e28deb4f49bd6f705a315",
+              "strip_prefix": "pico-args-0.5.0",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"pico_args\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2018\",\n    crate_features = [\"default\", \"eq-separator\"],\n    version = \"0.5.0\",\n    deps = [],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_pkg_config": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/pkg-config/pkg-config-0.3.32.crate"
+              ],
+              "sha256": "7edddbd0b52d732b21ad9a5fab5c704c14cd949e5e9a1ec5929a24fded1b904c",
+              "strip_prefix": "pkg-config-0.3.32",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"pkg_config\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2018\",\n    crate_features = [],\n    version = \"0.3.32\",\n    deps = [],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_polycool": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/polycool/polycool-0.4.0.crate"
+              ],
+              "sha256": "50596ddc09eb5ad5f75cacd40209568e66df71baf86e1499a0e99c4cff12a5a6",
+              "strip_prefix": "polycool-0.4.0",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"polycool\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2024\",\n    crate_features = [\"std\"],\n    version = \"0.4.0\",\n    deps = [\"@pf_arrayvec//:lib\"],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_proc_macro2": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/proc-macro2/proc-macro2-1.0.95.crate"
+              ],
+              "sha256": "02b3e5e68a3a1a02aad3ec490a98007cbc13c37cbe84a3cd7b8e406d76e7f778",
+              "strip_prefix": "proc-macro2-1.0.95",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nload(\"@rules_rust//cargo:defs.bzl\", \"cargo_build_script\")\ncargo_build_script(\n    name = \"build_script\",\n    srcs = glob([\"*.rs\"]),\n    crate_root = \"build.rs\",\n    data = glob([\"src/**\", \"build/**\", \"Cargo.toml\"], allow_empty = True),\n    edition = \"2021\",\n    crate_features = [\"default\", \"proc-macro\"],\n    pkg_name = \"proc-macro2\",\n    version = \"1.0.95\",\n    deps = [],\n)\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"proc_macro2\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2021\",\n    crate_features = [\"default\", \"proc-macro\"],\n    version = \"1.0.95\",\n    deps = [\"@pf_unicode_ident//:lib\", \":build_script\"],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_quote": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/quote/quote-1.0.47.crate"
+              ],
+              "sha256": "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001",
+              "strip_prefix": "quote-1.0.47",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nload(\"@rules_rust//cargo:defs.bzl\", \"cargo_build_script\")\ncargo_build_script(\n    name = \"build_script\",\n    srcs = glob([\"*.rs\"]),\n    crate_root = \"build.rs\",\n    data = glob([\"src/**\", \"build/**\", \"Cargo.toml\"], allow_empty = True),\n    edition = \"2021\",\n    crate_features = [\"default\", \"proc-macro\"],\n    pkg_name = \"quote\",\n    version = \"1.0.47\",\n    deps = [],\n)\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"quote\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2021\",\n    crate_features = [\"default\", \"proc-macro\"],\n    version = \"1.0.47\",\n    deps = [\"@pf_proc_macro2//:lib\", \":build_script\"],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_roxmltree": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/roxmltree/roxmltree-0.21.3.crate"
+              ],
+              "sha256": "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a",
+              "strip_prefix": "roxmltree-0.21.3",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"roxmltree\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2021\",\n    crate_features = [\"default\", \"positions\", \"std\"],\n    version = \"0.21.3\",\n    deps = [\"@pf_memchr//:lib\"],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_rustc_hash": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/rustc-hash/rustc-hash-2.1.3.crate"
+              ],
+              "sha256": "6b1e7f9a428571be2dc5bc0505c13fb6bf936822b894ec87abf8a08a4e51742d",
+              "strip_prefix": "rustc-hash-2.1.3",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"rustc_hash\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2021\",\n    crate_features = [\"std\"],\n    version = \"2.1.3\",\n    deps = [],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_serde": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/serde/serde-1.0.228.crate"
+              ],
+              "sha256": "9a8e94ea7f378bd32cbbd37198a4a91436180c5bb472411e48b5ec2e2124ae9e",
+              "strip_prefix": "serde-1.0.228",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nload(\"@rules_rust//cargo:defs.bzl\", \"cargo_build_script\")\ncargo_build_script(\n    name = \"build_script\",\n    srcs = glob([\"*.rs\"]),\n    crate_root = \"build.rs\",\n    data = glob([\"src/**\", \"build/**\", \"Cargo.toml\"], allow_empty = True),\n    edition = \"2021\",\n    crate_features = [\"default\", \"derive\", \"serde_derive\", \"std\"],\n    pkg_name = \"serde\",\n    version = \"1.0.228\",\n    deps = [],\n)\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"serde\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2021\",\n    crate_features = [\"default\", \"derive\", \"serde_derive\", \"std\"],\n    version = \"1.0.228\",\n    deps = [\"@pf_serde_core//:lib\", \":build_script\"],\n    proc_macro_deps = [\"@pf_serde_derive//:lib\"],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_serde_core": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/serde_core/serde_core-1.0.228.crate"
+              ],
+              "sha256": "41d385c7d4ca58e59fc732af25c3983b67ac852c1a25000afe1175de458b67ad",
+              "strip_prefix": "serde_core-1.0.228",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nload(\"@rules_rust//cargo:defs.bzl\", \"cargo_build_script\")\ncargo_build_script(\n    name = \"build_script\",\n    srcs = glob([\"*.rs\"]),\n    crate_root = \"build.rs\",\n    data = glob([\"src/**\", \"build/**\", \"Cargo.toml\"], allow_empty = True),\n    edition = \"2021\",\n    crate_features = [\"result\", \"std\"],\n    pkg_name = \"serde_core\",\n    version = \"1.0.228\",\n    deps = [],\n)\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"serde_core\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2021\",\n    crate_features = [\"result\", \"std\"],\n    version = \"1.0.228\",\n    deps = [\":build_script\"],\n    proc_macro_deps = [],\n    rustc_flags = [\"--cap-lints=warn\"],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_serde_derive": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/serde_derive/serde_derive-1.0.228.crate"
+              ],
+              "sha256": "d540f220d3187173da220f885ab66608367b6574e925011a9353e4badda91d79",
+              "strip_prefix": "serde_derive-1.0.228",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_proc_macro\")\n\nrust_proc_macro(\n    name = \"lib\",\n    crate_name = \"serde_derive\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2021\",\n    crate_features = [\"default\"],\n    version = \"1.0.228\",\n    deps = [\"@pf_proc_macro2//:lib\", \"@pf_quote//:lib\", \"@pf_syn//:lib\"],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_serde_json": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/serde_json/serde_json-1.0.157.crate"
+              ],
+              "sha256": "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc",
+              "strip_prefix": "serde_json-1.0.157",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nload(\"@rules_rust//cargo:defs.bzl\", \"cargo_build_script\")\ncargo_build_script(\n    name = \"build_script\",\n    srcs = glob([\"*.rs\"]),\n    crate_root = \"build.rs\",\n    data = glob([\"src/**\", \"build/**\", \"Cargo.toml\"], allow_empty = True),\n    edition = \"2021\",\n    crate_features = [\"default\", \"std\"],\n    pkg_name = \"serde_json\",\n    version = \"1.0.157\",\n    deps = [],\n)\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"serde_json\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2021\",\n    crate_features = [\"default\", \"std\"],\n    version = \"1.0.157\",\n    deps = [\"@pf_itoa//:lib\", \"@pf_memchr//:lib\", \"@pf_serde_core//:lib\", \"@pf_zmij//:lib\", \":build_script\"],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_simplecss": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/simplecss/simplecss-0.2.2.crate"
+              ],
+              "sha256": "7a9c6883ca9c3c7c90e888de77b7a5c849c779d25d74a1269b0218b14e8b136c",
+              "strip_prefix": "simplecss-0.2.2",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"simplecss\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2021\",\n    crate_features = [\"default\", \"std\"],\n    version = \"0.2.2\",\n    deps = [\"@pf_log//:lib\"],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_siphasher": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/siphasher/siphasher-1.0.5.crate"
+              ],
+              "sha256": "54b968a05db2b6e4775083dace666558c5ebb5fce602385006c48dfe8d68454e",
+              "strip_prefix": "siphasher-1.0.5",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"siphasher\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2018\",\n    crate_features = [\"default\", \"std\"],\n    version = \"1.0.5\",\n    deps = [],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_smallvec": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/smallvec/smallvec-1.16.6.crate"
+              ],
+              "sha256": "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59",
+              "strip_prefix": "smallvec-1.16.6",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"smallvec\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2018\",\n    crate_features = [\"const_generics\", \"const_new\"],\n    version = \"1.16.6\",\n    deps = [],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_strict_num": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/strict-num/strict-num-0.1.1.crate"
+              ],
+              "sha256": "6637bab7722d379c8b41ba849228d680cc12d0a45ba1fa2b48f2a30577a06731",
+              "strip_prefix": "strict-num-0.1.1",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"strict_num\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2018\",\n    crate_features = [\"approx-eq\", \"default\", \"float-cmp\"],\n    version = \"0.1.1\",\n    deps = [\"@pf_float_cmp//:lib\"],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_svgtypes": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/svgtypes/svgtypes-0.16.2.crate"
+              ],
+              "sha256": "9f12b12995e3638c70618c1facb1ce65302f6a6f706b675f07c58a5d7391120e",
+              "strip_prefix": "svgtypes-0.16.2",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"svgtypes\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2024\",\n    crate_features = [\"default\", \"std\"],\n    version = \"0.16.2\",\n    deps = [\"@pf_kurbo//:lib\", \"@pf_siphasher//:lib\"],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_syn": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/syn/syn-2.0.101.crate"
+              ],
+              "sha256": "8ce2b7fc941b3a24138a0a7cf8e858bfc6a992e7978a068a5c760deb0ed43caf",
+              "strip_prefix": "syn-2.0.101",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"syn\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2021\",\n    crate_features = [\"clone-impls\", \"default\", \"derive\", \"extra-traits\", \"full\", \"parsing\", \"printing\", \"proc-macro\"],\n    version = \"2.0.101\",\n    deps = [\"@pf_proc_macro2//:lib\", \"@pf_quote//:lib\", \"@pf_unicode_ident//:lib\"],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_tiny_skia_path": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/tiny-skia-path/tiny-skia-path-0.12.0.crate"
+              ],
+              "sha256": "edca365c3faccca67d06593c5980fa6c57687de727a03131735bb85f01fdeeb9",
+              "strip_prefix": "tiny-skia-path-0.12.0",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"tiny_skia_path\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2021\",\n    crate_features = [\"default\", \"std\"],\n    version = \"0.12.0\",\n    deps = [\"@pf_arrayref//:lib\", \"@pf_bytemuck//:lib\", \"@pf_strict_num//:lib\"],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_unicode_ident": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/unicode-ident/unicode-ident-1.0.18.crate"
+              ],
+              "sha256": "5a5f39404a5da50712a4c1eecf25e90dd62b613502b7e925fd4e4d19b5c96512",
+              "strip_prefix": "unicode-ident-1.0.18",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"unicode_ident\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2018\",\n    crate_features = [],\n    version = \"1.0.18\",\n    deps = [],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_usvg": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/usvg/usvg-0.51.0.crate"
+              ],
+              "sha256": "df9fda038c83cfdaa2e872e0ca3256df6e5c31961285e316e642520c66d72074",
+              "strip_prefix": "usvg-0.51.0",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"usvg\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2024\",\n    crate_features = [],\n    version = \"0.51.0\",\n    deps = [\"@pf_data_url//:lib\", \"@pf_filtra_types//:lib\", \"@pf_imagesize//:lib\", \"@pf_kurbo//:lib\", \"@pf_log//:lib\", \"@pf_pico_args//:lib\", \"@pf_roxmltree//:lib\", \"@pf_simplecss//:lib\", \"@pf_siphasher//:lib\", \"@pf_strict_num//:lib\", \"@pf_svgtypes//:lib\", \"@pf_tiny_skia_path//:lib\"],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_wasm_encoder": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/wasm-encoder/wasm-encoder-0.240.0.crate"
+              ],
+              "sha256": "06d642d8c5ecc083aafe9ceb32809276a304547a3a6eeecceb5d8152598bc71f",
+              "strip_prefix": "wasm-encoder-0.240.0",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nload(\"@rules_rust//cargo:defs.bzl\", \"cargo_build_script\")\ncargo_build_script(\n    name = \"build_script\",\n    srcs = glob([\"*.rs\"]),\n    crate_root = \"build.rs\",\n    data = glob([\"src/**\", \"build/**\", \"Cargo.toml\"], allow_empty = True),\n    edition = \"2021\",\n    crate_features = [],\n    pkg_name = \"wasm-encoder\",\n    version = \"0.240.0\",\n    deps = [],\n)\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"wasm_encoder\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2021\",\n    crate_features = [],\n    version = \"0.240.0\",\n    deps = [\"@pf_leb128fmt//:lib\", \":build_script\"],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_x11": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/x11/x11-2.21.0.crate"
+              ],
+              "sha256": "502da5464ccd04011667b11c435cb992822c2c0dbde1770c988480d312a0db2e",
+              "strip_prefix": "x11-2.21.0",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nload(\"@rules_rust//cargo:defs.bzl\", \"cargo_build_script\")\ncargo_build_script(\n    name = \"build_script\",\n    srcs = glob([\"*.rs\"]),\n    crate_root = \"build.rs\",\n    data = glob([\"src/**\", \"build/**\", \"Cargo.toml\"], allow_empty = True),\n    edition = \"2021\",\n    crate_features = [],\n    pkg_name = \"x11\",\n    version = \"2.21.0\",\n    deps = [\"@pf_pkg_config//:lib\"],\n)\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"x11\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2021\",\n    crate_features = [],\n    version = \"2.21.0\",\n    deps = [\"@pf_libc//:lib\", \":build_script\"],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_zmij": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/zmij/zmij-1.0.23.crate"
+              ],
+              "sha256": "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b",
+              "strip_prefix": "zmij-1.0.23",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nload(\"@rules_rust//cargo:defs.bzl\", \"cargo_build_script\")\ncargo_build_script(\n    name = \"build_script\",\n    srcs = glob([\"*.rs\"]),\n    crate_root = \"build.rs\",\n    data = glob([\"src/**\", \"build/**\", \"Cargo.toml\"], allow_empty = True),\n    edition = \"2021\",\n    crate_features = [],\n    pkg_name = \"zmij\",\n    version = \"1.0.23\",\n    deps = [],\n)\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"zmij\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2021\",\n    crate_features = [],\n    version = \"1.0.23\",\n    deps = [\":build_script\"],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          }
+        },
+        "recordedRepoMappingEntries": [
+          [
+            "",
+            "bazel_tools",
+            "bazel_tools"
+          ]
+        ]
+      }
+    },
     "@@rules_kotlin+//src/main/starlark/core/repositories:bzlmod_setup.bzl%rules_kotlin_extensions": {
       "general": {
         "bzlTransitiveDigest": "rL/34P1aFDq2GqVC2zCFgQ8nTuOC6ziogocpvG50Qz8=",
@@ -220,7 +814,18 @@
   },
   "facts": {
     "@@rules_rust+//rust:extensions.bzl%rust": {
-      "channel_manifests": {}
+      "channel_manifests": {
+        "1.100.0": {
+          "sha256s": {
+            "rust-analysis-1.100.0-wasm32-wasip1-threads.tar.xz": "e19cafc066bea209ef78426e07c72f8f8ac39b1ad4b7a7d1d439b758d0f0d151",
+            "rust-src-1.100.0.tar.xz": "107afa7819b500c573b21a160b08f1a20bc2dfd99550717e1ffbbdb09da7ec6e",
+            "rust-std-1.100.0-wasm32-wasip1-threads.tar.xz": "494a608df24fae6a5e3b71fcf41ef074996c4802515cf8adec1f594638a2dc5e"
+          },
+          "targets": [
+            "wasm32-wasip1-threads"
+          ]
+        }
+      }
     }
   }
 }

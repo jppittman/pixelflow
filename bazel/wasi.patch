@@ -1,0 +1,5 @@
+--- rust/platform/triple.bzl
++++ rust/platform/triple.bzl
+@@ -24,1 +24,1 @@
+-    if triple in ("wasm32-wasi", "wasm32-wasip1", "wasm32-wasip2"):
++    if triple in ("wasm32-wasi", "wasm32-wasip1", "wasm32-wasip1-threads", "wasm32-wasip2"):
