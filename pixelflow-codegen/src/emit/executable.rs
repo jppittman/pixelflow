@@ -2,8 +2,8 @@
 //!
 //! This module handles the mmap/mprotect dance to create executable code at runtime.
 
+use super::call::CallContext;
 use crate::error::CompileError;
-use crate::jit_cache::CallContext;
 
 /// One kernel's emitted code, at one lattice shape, held as executable memory.
 ///

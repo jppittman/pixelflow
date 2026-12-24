@@ -55,8 +55,8 @@ use std::collections::HashMap;
 use std::sync::RwLock;
 
 use pixelflow_codegen::{
-    emit::CompiledKernel,
-    jit_cache::{self, CallContext, PixelTile},
+    emit::{CallContext, CompiledKernel},
+    jit_cache::{self, PixelTile},
 };
 use pixelflow_ir::LatticeShape;
 use pixelflow_ir::arena::{BufferDecl, BufferIdentity, UniformDecl};

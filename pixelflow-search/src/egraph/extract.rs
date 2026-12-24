@@ -5792,10 +5792,10 @@ mod tests {
         }
     }
 
-    /// The fold fixture the scope tests share: `Σ_{j<40} |sin(X) − j|`, beside
-    /// `sin(X)` read outside the fold when `outside` says so. Returns the graph,
+    /// The fold fixture the scope tests share: `Σ_{j<40} |sin(X) − j|`, and
+    /// `sin(X)` read outside the fold as well for [`Reader::Beside`]. Returns the graph,
     /// the root, and the prices of the pieces.
-    fn fold_beside_its_subterm(outside: bool) -> (EGraph, EClassId, FoldPieces) {
+    fn fold_beside_its_subterm(sin_reader: Reader) -> (EGraph, EClassId, FoldPieces) {
         use pixelflow_ir::fold::{Binder, Bound, Fold, Monoid};
         let binder = Binder::from_slot(0).expect("a live binder");
         let fold = Fold::new(Monoid::SUM, binder);
@@ -5807,9 +5807,9 @@ mod tests {
         let diff = egraph.add(ENode::apply(OpKind::Sub, &[sin, j]));
         let body = egraph.add(ENode::apply(OpKind::Abs, &[diff]));
         let sum = egraph.add(ENode::reduce(fold, Bound::Lit(0), Bound::Lit(40), body));
-        let root = match outside {
-            true => egraph.add(ENode::apply(OpKind::Add, &[sum, sin])),
-            false => sum,
+        let root = match sin_reader {
+            Reader::Beside => egraph.add(ENode::apply(OpKind::Add, &[sum, sin])),
+            Reader::FoldOnly => sum,
         };
         egraph.rebuild();
         let header = costs.node_op_cost(&ENode::reduce(
@@ -5827,6 +5827,12 @@ mod tests {
         (egraph, root, pieces)
     }
 
+    /// Who reads `sin(X)`.
+    enum Reader {
+        FoldOnly,
+        Beside,
+    }
+
     struct FoldPieces {
         header: usize,
         body: usize,
@@ -5842,7 +5848,7 @@ mod tests {
     #[test]
     fn a_fold_body_is_paid_per_trip_in_the_dag_price() {
         let costs = CostModel::latency_prior();
-        let (egraph, root, p) = fold_beside_its_subterm(false);
+        let (egraph, root, p) = fold_beside_its_subterm(Reader::FoldOnly);
         let dag = extract_dag(&egraph, root, &costs);
         assert_eq!(dag.dag_cost, p.header + 40 * (p.sin + p.body));
         assert_eq!(dag.total_cost, dag.dag_cost, "no sharing: tree equals dag");
@@ -5856,7 +5862,7 @@ mod tests {
     #[test]
     fn a_subterm_read_inside_and_outside_a_fold_body_is_paid_in_each_scope() {
         let costs = CostModel::latency_prior();
-        let (egraph, root, p) = fold_beside_its_subterm(true);
+        let (egraph, root, p) = fold_beside_its_subterm(Reader::Beside);
         let expected = p.add + p.header + 40 * (p.sin + p.body) + p.sin;
         for shape in [LatticeShape::POINT] {
             let (tree, shared) = extract_dag_objectives(&egraph, root, &costs, shape);

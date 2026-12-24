@@ -61,6 +61,7 @@ mod asm;
 mod avx2;
 mod avx512;
 mod build;
+mod call;
 mod encoded;
 mod executable;
 mod regalloc;
@@ -74,6 +75,7 @@ mod x86_64;
 #[cfg(feature = "schedule-experiment")]
 pub use crate::pipeline::compile_term_with_schedule;
 pub use crate::pipeline::{compile, compile_term};
+pub use call::CallContext;
 pub use executable::{CompiledKernel, Page, StaticKernel};
 pub use traffic::{EmitTraffic, ScopeTraffic, Trips};
 

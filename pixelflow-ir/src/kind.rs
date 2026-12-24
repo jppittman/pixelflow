@@ -2133,9 +2133,8 @@ mod eval_binary_arms {
     }
 
     /// A folded comparison is a mask, never a float.
-    fn assert_mask(got: Option<Lit>, want: bool) {
-        assert_eq!(got, Some(Lit::Mask(want)));
-    }
+    const TRUE: Option<Lit> = Some(Lit::Mask(true));
+    const FALSE: Option<Lit> = Some(Lit::Mask(false));
 
     #[test]
     fn compute_ordinary_arithmetic_for_add_sub_mul_div() {
@@ -2202,37 +2201,37 @@ mod eval_binary_arms {
 
     #[test]
     fn agree_on_strict_and_equal_operands_for_lt_and_le() {
-        assert_mask(OpKind::Lt.eval_binary(real(1.0), real(2.0)), true);
-        assert_mask(OpKind::Lt.eval_binary(real(2.0), real(2.0)), false);
-        assert_mask(OpKind::Le.eval_binary(real(2.0), real(2.0)), true);
-        assert_mask(OpKind::Le.eval_binary(real(3.0), real(2.0)), false);
+        assert_eq!(OpKind::Lt.eval_binary(real(1.0), real(2.0)), TRUE);
+        assert_eq!(OpKind::Lt.eval_binary(real(2.0), real(2.0)), FALSE);
+        assert_eq!(OpKind::Le.eval_binary(real(2.0), real(2.0)), TRUE);
+        assert_eq!(OpKind::Le.eval_binary(real(3.0), real(2.0)), FALSE);
     }
 
     #[test]
     fn treat_gt_and_ge_as_unordered_true_for_a_nan_operand() {
         // x86's imm8 6/5 (NLE_US/NLT_US): NaN in EITHER operand is TRUE.
-        assert_mask(OpKind::Gt.eval_binary(real(f32::NAN), real(1.0)), true);
-        assert_mask(OpKind::Gt.eval_binary(real(1.0), real(f32::NAN)), true);
-        assert_mask(OpKind::Gt.eval_binary(real(2.0), real(1.0)), true);
-        assert_mask(OpKind::Gt.eval_binary(real(1.0), real(2.0)), false);
-        assert_mask(OpKind::Gt.eval_binary(real(1.0), real(1.0)), false);
-        assert_mask(OpKind::Ge.eval_binary(real(f32::NAN), real(1.0)), true);
-        assert_mask(OpKind::Ge.eval_binary(real(1.0), real(f32::NAN)), true);
-        assert_mask(OpKind::Ge.eval_binary(real(1.0), real(1.0)), true);
-        assert_mask(OpKind::Ge.eval_binary(real(1.0), real(2.0)), false);
+        assert_eq!(OpKind::Gt.eval_binary(real(f32::NAN), real(1.0)), TRUE);
+        assert_eq!(OpKind::Gt.eval_binary(real(1.0), real(f32::NAN)), TRUE);
+        assert_eq!(OpKind::Gt.eval_binary(real(2.0), real(1.0)), TRUE);
+        assert_eq!(OpKind::Gt.eval_binary(real(1.0), real(2.0)), FALSE);
+        assert_eq!(OpKind::Gt.eval_binary(real(1.0), real(1.0)), FALSE);
+        assert_eq!(OpKind::Ge.eval_binary(real(f32::NAN), real(1.0)), TRUE);
+        assert_eq!(OpKind::Ge.eval_binary(real(1.0), real(f32::NAN)), TRUE);
+        assert_eq!(OpKind::Ge.eval_binary(real(1.0), real(1.0)), TRUE);
+        assert_eq!(OpKind::Ge.eval_binary(real(1.0), real(2.0)), FALSE);
     }
 
     #[test]
     fn treat_eq_and_ne_as_exact_and_disagree_only_on_nan() {
-        assert_mask(OpKind::Eq.eval_binary(real(1.0), real(1.0)), true);
-        assert_mask(OpKind::Eq.eval_binary(real(1.0), real(2.0)), false);
-        assert_mask(
+        assert_eq!(OpKind::Eq.eval_binary(real(1.0), real(1.0)), TRUE);
+        assert_eq!(OpKind::Eq.eval_binary(real(1.0), real(2.0)), FALSE);
+        assert_eq!(
             OpKind::Eq.eval_binary(real(f32::NAN), real(f32::NAN)),
-            false,
+            FALSE
         );
-        assert_mask(OpKind::Ne.eval_binary(real(1.0), real(2.0)), true);
-        assert_mask(OpKind::Ne.eval_binary(real(1.0), real(1.0)), false);
-        assert_mask(OpKind::Ne.eval_binary(real(f32::NAN), real(f32::NAN)), true);
+        assert_eq!(OpKind::Ne.eval_binary(real(1.0), real(2.0)), TRUE);
+        assert_eq!(OpKind::Ne.eval_binary(real(1.0), real(1.0)), FALSE);
+        assert_eq!(OpKind::Ne.eval_binary(real(f32::NAN), real(f32::NAN)), TRUE);
     }
 
     #[test]

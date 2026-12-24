@@ -1,6 +1,10 @@
 //! A JIT entry owns immutable module bytes in the shared heap. Each agent
 //! links an instance against that heap before execution.
+#[path = "../emit/call.rs"]
+mod call;
+
 use crate::CompileError;
+pub use call::CallContext;
 use pixelflow_ir::{ExprArena, ExprId, LatticeShape};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -61,12 +65,7 @@ impl CompiledKernel {
     /// # Safety
     /// The directory, scalar block, origin and output must satisfy the
     /// compiled link and remain valid until the synchronous call returns.
-    pub unsafe fn call_tables(
-        &self,
-        context: crate::jit_cache::CallContext,
-        out: *mut f32,
-        pitch: usize,
-    ) {
+    pub unsafe fn call_tables(&self, context: CallContext, out: *mut f32, pitch: usize) {
         #[link(wasm_import_module = "jit")]
         unsafe extern "C" {
             fn invoke(

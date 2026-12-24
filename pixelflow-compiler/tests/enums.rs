@@ -165,7 +165,7 @@ fn a_number_that_is_no_variant_is_refused() {
 fn an_enum_can_be_declared_in_a_function() {
     kernel_raw! {
         #[deprecated]
-        #[allow(dead_code)]
+        #[expect(dead_code, reason = "declared for its attributes, never named")]
         enum Old {
             #[deprecated]
             Kept,

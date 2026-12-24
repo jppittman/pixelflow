@@ -11,23 +11,22 @@ use pixelflow_core::{DiscreteManifold, Kernel, Manifold, PlaneRegion, Uniform};
 mod allocations;
 use allocations::allocations_during;
 
-/// `gather(buf, x) · scale + cx`, over one buffer and (optionally) two
-/// uniforms — the terminal's shape and a moving scene's, in one kernel.
-fn kernel(buffer: DiscreteParam, with_uniforms: bool) -> Kernel {
+/// `gather(buf, x) · scale + cx`, over one buffer.
+fn kernel(buffer: DiscreteParam, scale: &Kernel, cx: &Kernel) -> Kernel {
     let read = buffer.nearest().at(Kernel::x(), Kernel::constant(0.0));
-    if with_uniforms {
-        read.mul(&Uniform::new(2.0).kernel())
-            .add(&Uniform::new(0.5).kernel())
-    } else {
-        read.mul(&Kernel::constant(2.0)).add(&Kernel::constant(0.5))
-    }
+    read.mul(scale).add(cx)
 }
 
 #[test]
 fn binding_and_collapsing_allocate_nothing_per_frame() {
-    for with_uniforms in [false, true] {
+    // The terminal's shape, and a moving scene's.
+    let argument = |v| Uniform::new(v).kernel();
+    for (label, lift) in [
+        ("constants", &Kernel::constant as &dyn Fn(f32) -> Kernel),
+        ("uniforms", &argument),
+    ] {
         let buffer = DiscreteParam::new([4, 1]);
-        let program = Manifold::compile(&kernel(buffer, with_uniforms), [4, 2]);
+        let program = Manifold::compile(&kernel(buffer, &lift(2.0), &lift(0.5)), [4, 2]);
         let data = Arc::new(vec![1.0f32, 2.0, 3.0, 4.0]);
         let mut out = vec![0.0f32; 8];
         let block = program.block();
@@ -44,7 +43,7 @@ fn binding_and_collapsing_allocate_nothing_per_frame() {
         });
         assert_eq!(
             allocations, 0,
-            "discrete application + uniform update + collapse allocated (uniforms: {with_uniforms})"
+            "discrete application + uniform update + collapse allocated ({label})"
         );
         assert_eq!(&out[..4], &[2.5, 4.5, 6.5, 8.5]);
     }

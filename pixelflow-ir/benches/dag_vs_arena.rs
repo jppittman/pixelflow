@@ -22,7 +22,7 @@
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use pixelflow_ir::arena::{ExprArena, ExprId};
-use pixelflow_ir::internal_test_support::{dag_naive_sharing, dag_no_sharing};
+use pixelflow_ir::internal_test_support::{Consing, dag_naive_sharing, dag_no_sharing};
 use pixelflow_ir::kind::OpKind;
 use std::hint::black_box;
 
@@ -56,8 +56,8 @@ fn arena_no_sharing(n: u32) -> (ExprArena, ExprId) {
 fn bench_build_no_sharing(c: &mut Criterion) {
     const N: u32 = 30_000;
     let (a, _) = arena_no_sharing(N);
-    let interned = dag_no_sharing(N, true);
-    let uninterned = dag_no_sharing(N, false);
+    let interned = dag_no_sharing(N, Consing::Interned);
+    let uninterned = dag_no_sharing(N, Consing::Unique);
     eprintln!(
         "[build/no_sharing] N={N} nodes: arena={}, dag(intern)={}, dag(push_unique)={} \
          (no duplicates exist, so intern buys nothing here — it's the overhead case)",
@@ -71,10 +71,10 @@ fn bench_build_no_sharing(c: &mut Criterion) {
         b.iter(|| black_box(arena_no_sharing(black_box(N))))
     });
     g.bench_function("dag_intern", |b| {
-        b.iter(|| black_box(dag_no_sharing(black_box(N), true)))
+        b.iter(|| black_box(dag_no_sharing(black_box(N), Consing::Interned)))
     });
     g.bench_function("dag_push_unique", |b| {
-        b.iter(|| black_box(dag_no_sharing(black_box(N), false)))
+        b.iter(|| black_box(dag_no_sharing(black_box(N), Consing::Unique)))
     });
     g.finish();
 }
@@ -102,8 +102,8 @@ fn arena_naive_sharing(n: u32) -> (ExprArena, ExprId) {
 fn bench_build_naive_sharing(c: &mut Criterion) {
     const N: u32 = 30_000;
     let (a, _) = arena_naive_sharing(N);
-    let interned = dag_naive_sharing(N, true);
-    let uninterned = dag_naive_sharing(N, false);
+    let interned = dag_naive_sharing(N, Consing::Interned);
+    let uninterned = dag_naive_sharing(N, Consing::Unique);
     eprintln!(
         "[build/naive_sharing] N={N} re-pushes of one 4-node subtree: \
          arena={} nodes, dag(intern)={} nodes, dag(push_unique)={} nodes \
@@ -118,10 +118,10 @@ fn bench_build_naive_sharing(c: &mut Criterion) {
         b.iter(|| black_box(arena_naive_sharing(black_box(N))))
     });
     g.bench_function("dag_intern", |b| {
-        b.iter(|| black_box(dag_naive_sharing(black_box(N), true)))
+        b.iter(|| black_box(dag_naive_sharing(black_box(N), Consing::Interned)))
     });
     g.bench_function("dag_push_unique", |b| {
-        b.iter(|| black_box(dag_naive_sharing(black_box(N), false)))
+        b.iter(|| black_box(dag_naive_sharing(black_box(N), Consing::Unique)))
     });
     g.finish();
 }
@@ -131,7 +131,7 @@ fn bench_build_naive_sharing(c: &mut Criterion) {
 fn bench_traverse(c: &mut Criterion) {
     const N: u32 = 30_000;
     let (arena, root) = arena_naive_sharing(N);
-    let dag = dag_naive_sharing(N, true);
+    let dag = dag_naive_sharing(N, Consing::Interned);
     eprintln!(
         "[traverse] arena has {} nodes (multiplicity-counted subtree size); \
          dag has {} nodes (deduped) after consing the same input",

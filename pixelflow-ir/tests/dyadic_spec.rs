@@ -139,28 +139,26 @@ fn odd_scaled(factors: &[i64], exp: i32) -> (Dyadic, f64) {
     (val, oracle)
 }
 
-/// The exact IEEE-754 binary32 bit pattern for `(-1)^neg * 2^e`, for `e` in
+/// The exact IEEE-754 binary32 bit pattern for `2^e`, for `e` in
 /// `-149..=127` (smallest subnormal through largest normal exponent). Built
 /// directly from the bit layout so it is exact BY CONSTRUCTION -- unlike
 /// `2f32.powi(e)`, which computes via repeated floating-point
 /// multiplication and is not guaranteed exact for every e in this range.
-fn pow2_f32_bits(e: i32, neg: bool) -> u32 {
+fn pow2_f32_bits(e: i32) -> u32 {
     assert!(
         (-149..=127).contains(&e),
         "pow2_f32_bits: e={e} out of f32's representable exponent range"
     );
-    let magnitude = if e >= -126 {
+    if e >= -126 {
         let biased_exp = (e + 127) as u32; // 1..=254
         biased_exp << 23
     } else {
         1u32 << (e + 149) // subnormal: mantissa field alone encodes the power of two
-    };
-    if neg {
-        magnitude | 0x8000_0000
-    } else {
-        magnitude
     }
 }
+
+/// The sign bit: `x | SIGN` is the pattern of `-|x|`.
+const SIGN: u32 = 0x8000_0000;
 
 /// Core round-trip assertion used by every sampled/exhaustive round-trip
 /// test: `from_f32(x).map(to_f32) == Some(x)` for finite x, `None` for
@@ -327,8 +325,8 @@ fn round_trip_all_negative_subnormals() {
 #[test]
 fn round_trip_all_powers_of_two() {
     for e in -149i32..=127 {
-        assert_roundtrip_bits(pow2_f32_bits(e, false));
-        assert_roundtrip_bits(pow2_f32_bits(e, true));
+        assert_roundtrip_bits(pow2_f32_bits(e));
+        assert_roundtrip_bits(pow2_f32_bits(e) | SIGN);
     }
 }
 
@@ -339,8 +337,8 @@ fn round_trip_dense_near_binade_boundaries() {
     const BOUNDARY_EXPONENTS: [i32; 9] = [-149, -126, -100, -23, -1, 23, 100, 126, 127];
     const SPAN: u32 = 4096;
     for &e in &BOUNDARY_EXPONENTS {
-        for &neg in &[false, true] {
-            let center = pow2_f32_bits(e, neg);
+        for sign in [0, SIGN] {
+            let center = pow2_f32_bits(e) | sign;
             let lo = center.saturating_sub(SPAN);
             let hi = center.saturating_add(SPAN);
             for bits in lo..=hi {
