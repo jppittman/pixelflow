@@ -20,6 +20,8 @@
   [Own](ownership.rs) finds the deepest [guard region](../guards/intent.md) enclosing the reads.
   A nested loop reads its inputs at its reduction.
 - [Demand](demand.rs) combines sibling requests whose predicates are available and whose other readers permit it.
+  A nested use contributes the first mask below its owner. Deeper predicates can depend on
+  skipped work. A direct use or opposing arms of the same predicate require the value.
   [Layout](layout.rs) groups work before each select, true arm first, preserving blend and fold order.
 
 ## Never

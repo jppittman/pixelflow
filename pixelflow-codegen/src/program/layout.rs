@@ -154,6 +154,47 @@ mod tests {
     }
 
     #[test]
+    fn shared_read_uses_the_first_visible_mask_on_each_nested_path() {
+        use ScheduledOp::{Gather, If, Popcount};
+        let f = flow([
+            Gather(V(11), V(12)),
+            Popcount(V(0)),
+            If(V(20), V(1), V(22)),
+            If(V(21), V(2), V(23)),
+            Popcount(V(0)),
+            If(V(24), V(25), V(4)),
+            If(V(26), V(27), V(5)),
+        ]);
+        let [Item::Arm(id), ..] = f.items[..] else {
+            panic!("the gather must be guarded before either consumer")
+        };
+        assert!(matches!(f.arms[id].items[..], [Item::Def(0)]));
+        let Guard::Any(paths) = &f.arms[id].guard else {
+            panic!("the first guard must cover both paths")
+        };
+        assert_eq!(
+            paths.as_ref(),
+            &[(V(21), IfArm::True), (V(26), IfArm::False)].into()
+        );
+    }
+
+    #[test]
+    fn nested_guard_cannot_skip_a_read_needed_to_decide_its_mask() {
+        use ScheduledOp::{Gather, If, Popcount};
+        let f = flow([
+            Gather(V(11), V(12)),
+            Popcount(V(0)),
+            Popcount(V(0)),
+            If(V(20), V(2), V(21)),
+            If(V(1), V(3), V(22)),
+            Popcount(V(0)),
+            If(V(24), V(25), V(5)),
+            If(V(26), V(27), V(6)),
+        ]);
+        assert!(matches!(f.items[..], [Item::Def(0), Item::Def(1), ..]));
+    }
+
+    #[test]
     fn later_sibling_can_depend_on_the_first_select() {
         use ScheduledOp::{Gather, If, MulAdd};
         let mask = V(10);
