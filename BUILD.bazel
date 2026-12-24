@@ -1,25 +1,131 @@
-load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_proc_macro", "rust_test")
+load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
 
-rust_library(
-    name = "pixelflow_ir",
-    srcs = glob(["pixelflow-ir/src/**/*.rs"]),
-    crate_root = "pixelflow-ir/src/lib.rs",
-    crate_features = ["default", "std", "hash-memo"],
-    deps = ["@pf_libm//:lib", "@pf_once_cell//:lib", "@pf_hashbrown//:lib"],
+platform(
+    name = "wasi_threads",
+    constraint_values = ["@platforms//cpu:wasm32", "@platforms//os:wasi", "@rules_rust//rust/platform:wasi_preview_1"],
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "web_runtime",
+    srcs = glob(["pixelflow-runtime/src/platform/web/*.js"], allow_empty = False),
+    visibility = ["//visibility:public"],
+)
+
+exports_files(["LICENSE.md", "pixelflow-runtime/src/platform/web/package.sh"])
+
+cargo_build_script(
+    name = "runtime_build",
+    srcs = ["pixelflow-runtime/build.rs"],
+    crate_root = "pixelflow-runtime/build.rs",
+    pkg_name = "pixelflow-runtime",
+    crate_features = ["default", "audio"],
+    edition = "2024",
+    deps = ["@pf_pkg_config//:lib"],
 )
 
 rust_library(
-    name = "pixelflow_search",
-    srcs = glob(["pixelflow-search/src/**/*.rs"]),
-    crate_root = "pixelflow-search/src/lib.rs",
-    deps = [":pixelflow_ir", "@pf_libm//:lib", "@pf_rustc_hash//:lib"],
+    name = "actor_scheduler",
+    srcs = glob(["actor-scheduler/src/**/*.rs"]),
+    crate_root = "actor-scheduler/src/lib.rs",
+    edition = "2024",
+    proc_macro_deps = [":actor_scheduler_macros"],
+    visibility = ["//visibility:public"],
+)
+
+rust_proc_macro(
+    name = "actor_scheduler_macros",
+    srcs = glob(["actor-scheduler-macros/src/**/*.rs"]),
+    crate_root = "actor-scheduler-macros/src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
 )
 
 rust_library(
     name = "pixelflow_codegen",
     srcs = glob(["pixelflow-codegen/src/**/*.rs"]),
     crate_root = "pixelflow-codegen/src/mod.rs",
-    deps = [":pixelflow_ir", ":pixelflow_search", "@pf_wasm_encoder//:lib", "@pf_libc//:lib"],
+    edition = "2024",
+    deps = [":pixelflow_ir", ":pixelflow_search", "@pf_wasm_encoder//:lib"] + select({
+        "@platforms//os:wasi": [],
+        "//conditions:default": ["@pf_libc//:lib"],
+    }),
+    visibility = ["//visibility:public"],
+)
+
+rust_proc_macro(
+    name = "pixelflow_compiler",
+    srcs = glob(["pixelflow-compiler/src/**/*.rs"]),
+    crate_root = "pixelflow-compiler/src/lib.rs",
+    edition = "2024",
+    deps = [":pixelflow_ir", ":pixelflow_search", "@pf_proc_macro2//:lib", "@pf_quote//:lib", "@pf_syn//:lib"],
+    visibility = ["//visibility:public"],
+)
+
+rust_library(
+    name = "pixelflow_core",
+    srcs = glob(["pixelflow-core/src/**/*.rs"]),
+    crate_root = "pixelflow-core/src/lib.rs",
+    edition = "2024",
+    deps = [":actor_scheduler", ":pixelflow_codegen", ":pixelflow_ir", ":pixelflow_search"],
+    visibility = ["//visibility:public"],
+)
+
+rust_library(
+    name = "pixelflow_graphics",
+    srcs = glob(["pixelflow-graphics/src/**/*.rs"]),
+    crate_root = "pixelflow-graphics/src/lib.rs",
+    edition = "2024",
+    crate_features = ["default", "serde", "svg"],
+    compile_data = ["pixelflow-graphics/assets/DejaVuSansMono-Fallback.ttf"],
+    proc_macro_deps = [":pixelflow_compiler"],
+    deps = [":actor_scheduler", "@pf_bitflags//:lib", "@pf_log//:lib", ":pixelflow_codegen", ":pixelflow_core", ":pixelflow_ir", "@pf_serde//:lib", "@pf_usvg//:lib"] + select({
+        "@platforms//os:wasi": [],
+        "//conditions:default": ["@pf_libc//:lib"],
+    }),
+    visibility = ["//visibility:public"],
+)
+
+rust_library(
+    name = "pixelflow_ir",
+    srcs = glob(["pixelflow-ir/src/**/*.rs"]),
+    crate_root = "pixelflow-ir/src/lib.rs",
+    edition = "2024",
+    crate_features = ["default", "hash-memo", "std"],
+    deps = ["@pf_hashbrown//:lib", "@pf_libm//:lib", "@pf_once_cell//:lib"],
+    visibility = ["//visibility:public"],
+)
+
+rust_library(
+    name = "pixelflow_runtime",
+    srcs = glob(["pixelflow-runtime/src/**/*.rs"]),
+    crate_root = "pixelflow-runtime/src/lib.rs",
+    edition = "2024",
+    crate_features = ["audio", "default"],
+    deps = [":actor_scheduler", "@pf_bitflags//:lib", "@pf_log//:lib", ":pixelflow_codegen", ":pixelflow_core", ":pixelflow_graphics", "@pf_serde//:lib", ":runtime_build"] + select({
+        "@platforms//os:linux": ["@pf_libc//:lib", "@pf_x11//:lib"],
+        "//conditions:default": [],
+    }),
+    visibility = ["//visibility:public"],
+)
+
+rust_library(
+    name = "pixelflow_search",
+    srcs = glob(["pixelflow-search/src/**/*.rs"]),
+    crate_root = "pixelflow-search/src/lib.rs",
+    edition = "2024",
+    deps = ["@pf_libm//:lib", ":pixelflow_ir", "@pf_rustc_hash//:lib"],
+    visibility = ["//visibility:public"],
+)
+
+rust_proc_macro(
+    name = "pixelflow_svg",
+    srcs = glob(["pixelflow-svg/src/**/*.rs"]),
+    crate_root = "pixelflow-svg/src/lib.rs",
+    edition = "2024",
+    deps = [":pixelflow_codegen", ":pixelflow_graphics", "@pf_proc_macro2//:lib", "@pf_quote//:lib", "@pf_syn//:lib"],
+    visibility = ["//visibility:public"],
 )
 
 rust_binary(
