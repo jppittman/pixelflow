@@ -379,8 +379,8 @@ the lint.
 
 ### Which tests to run
 
-`cargo test -p <crate>` while iterating, `cargo test --workspace` once before
-pushing, and nothing wider: CI runs every feature, OS and ISA tier, and
+Use Bazel for covered tests and `cargo test -p <crate>` for other tests
+while iterating. Run `cargo test --workspace` once before pushing. CI runs every feature, OS and ISA tier, and
 postsubmit runs what is too slow for either. Do not run the workspace suite
 after each edit. A test has 30 seconds; one that needs more is made cheaper or
 goes to the postsubmit tier. The tiers, and what each slow test is worth, are
@@ -399,6 +399,21 @@ crates touched, links related issues and design docs, and shows a screenshot or
 terminal output when the UI or runtime behavior changed.
 
 ### Build Commands
+
+Use Bazel first for the default IR, search and codegen libraries, the JIT
+sharing test and the collapse benchmark. Direct Cargo builds reuse less work
+across worktrees. Share a local cache as described in [BAZEL.md](BAZEL.md).
+
+```bash
+cache="$HOME/.cache/pixelflow"
+shared=(--disk_cache="$cache/actions" --repo_contents_cache="$cache/repos")
+bazel build "${shared[@]}" //:pixelflow_codegen
+bazel test "${shared[@]}" //:jit_cache_sharing
+bazel build "${shared[@]}" --config=dist //:pfbench
+```
+
+Use Cargo for remaining targets, feature combinations, linting and the
+pre-push workspace suite. Report Bazel failures before trying another tool.
 
 ```bash
 cargo build                       # Auto-detects display driver
