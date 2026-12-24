@@ -31,12 +31,13 @@ that was.
 
 | Noun | Meaning |
 |---|---|
-| timeline | the real line `T`, one per application |
+| timeline | absolute time `T`, the host's monotonic clock, one for every sink |
 | layer | a function `m ↦ g·m + f` on what is beneath it |
 | clip | a layer at every local time: `Inputs × T → Layer`, with an optional end |
 | track | a layer at every time on the timeline: which clip, since when, with which inputs |
 | scene | an ordered stack of tracks, and so also a layer at every time |
-| sink | a place that samples a scene: a lattice, a clock and a device |
+| sink | a place that samples a scene: a lattice, a device, and a clock |
+| clock | a sink's map from its own sample or frame number to the time on the timeline when that one is seen or heard |
 
 A layer's `f` and `g` are fields over the sink's space. For a window that is
 the plane, with `f` a premultiplied colour and `g = 1 − α`. For a mono speaker
@@ -61,9 +62,9 @@ A **channel** is one component of a value: red, or left. It is not a track.
 5. **A crossfade is a blend of layers.**
    `fade(w, a, b) = ((1−w)·gₐ + w·g_b, (1−w)·fₐ + w·f_b)`. It holds for any two
    clips, including ones that duck or cover what is beneath.
-6. **Sinks only observe.** What a sink shows is `scene(t)` on its lattice,
-   whatever other sinks exist and however often they sample. A law about
-   meaning: when the device makes it seen or heard is the device's.
+6. **Sinks only observe.** Sample `n` of a sink is `scene(clock(n))`, whatever
+   other sinks exist and however often they sample. The one exception is a
+   start that arrives too late for a sink (§4).
 7. **Tracks are independent.** A track with a 40-second loop above one with a
    1-second loop is two loops. Nothing has the combined period.
 
@@ -94,18 +95,33 @@ sound:   a thump that starts where p = 0
 **Routing is choosing a scene.** A sink is given the scene it samples. Main
 and cue mixes are two scenes sharing tracks. There is no routing graph.
 
-**A delay is a shift in time, and it goes on the thing that is late.**
-`delay(d, x)(t) = x(t − d)` works on a clip, a track or a scene, and gives
-back the same kind of thing. An echo is a delayed clip on a second track.
+**A shared clock is the synchronization.** Tracks are functions of absolute
+time, so two sinks that sample the time a thing is seen or heard agree with
+each other. Neither knows the other exists. A sink that lags samples further
+ahead.
 
-Hardware lag is not a policy the scene has to choose. Every sink plays
-everything, and a slow device is heard late. To line up a window with
-Bluetooth headphones, give the window the scene delayed by the difference. A
-track is shared, so delaying the track would move both and leave the gap.
+**Lag is the driver's business.** Only the driver can ask the device how far
+behind it is, so the driver supplies `clock` and nothing above it sees a lag:
+no parameter, no setting, no delay in the public API. Lag and drift are the
+same fact, since a clock that is late or slightly fast is still a map from `n`
+to `T`. The driver measures again as it runs.
 
-A sink samples only times that have passed. A block of sound covers the block
-of time just ended, so no start can land in a part already drawn. That costs
-at most one block of lag, the same for every start.
+Windows are close to this now: X11 and macOS both report refresh times, and
+the pacer turns them into `target_timestamp`. Sound is not. Its drivers write
+blocks and count samples, and never ask when a sample is heard. The platforms
+do offer it: `snd_pcm_delay` on ALSA, the queue's time and the device's
+latency on macOS, `getOutputTimestamp` on the web.
+
+**A start can arrive too late.** Speakers that are 200 ms behind have already
+drawn the next 200 ms when a key is pressed. Nothing can make that jump sound
+on time there. The sink does the best that is left. A finite clip plays whole
+from the first sample not yet drawn, because half a jump is worse than a late
+one. A loop joins in phase, because staying on the beat is what a loop is for.
+A start stamped far enough ahead is exact on every sink.
+
+**A delay someone wants is part of the music.** `delay(d, x)(t) = x(t − d)`
+works on a clip, a track or a scene and gives back the same kind of thing. An
+echo is a delayed clip on a second track. It is never how lag is corrected.
 
 **Live and looped tracks mix like any others.** Foldlight's sky is
 still today. Drifting clouds in it would be a loop. The cat is a clip whose
@@ -171,7 +187,8 @@ What the model removes or renames:
 1. **Sound, one sink.** Tracks become slots, starts are stamped, and the fade
    follows law 5. The existing audio tests carry over, except the two that
    expect a full queue to refuse.
-2. **Sound, two sinks.** One scene prepared at two rates. Law 6 is the test:
+2. **Sound, two sinks.** Audio drivers report a clock. One scene is prepared
+   at two rates. Law 6 is the test:
    each sink's output is unchanged by the other's pulls.
 3. **A picture track.** The bouncing ball, presented once, with its thump.
 4. **Foldlight.** Add drifting clouds; then clouds, cat, theme and jump are
@@ -180,8 +197,12 @@ What the model removes or renames:
 
 ## 8. Open
 
-- **Two device clocks drift.** Each sink needs a map from its clock to the
-  timeline, corrected as it runs, without an audible jump.
+- **Correcting a clock without a click.** A new measurement moves `clock(n)`.
+  Sound cannot jump to it, so the driver has to bend the rate slightly until
+  it agrees. How fast it may bend is unmeasured, and a table baked at the
+  nominal rate is then sampled between its entries.
+- **Devices that misreport their lag.** Some Bluetooth devices do. A user's
+  correction would belong in the driver's settings, not in an application.
 - **Choosing a clip without compiling.** Clips are bound before they are
   presented. For a window the likely form is one program that picks each
   track's clip by a uniform, since `If` skips an arm nobody needs. Its cost as
