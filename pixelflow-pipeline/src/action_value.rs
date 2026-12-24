@@ -41,9 +41,10 @@ use crate::factor_pgo::{EMBED_DIM, Rng};
 use crate::global_refinement::{
     FrontierSnapshot, GlobalRefinementConfig, GlobalRefinementError, IncumbentPosition,
     ProductionBaseline, ProspectiveCandidate, RunCounters, ScreeningBackend, ScreeningPolicy,
-    StopReason,
 };
 use crate::self_hosted_engine::SelfHostedMoveScreener;
+
+pub use crate::global_refinement::ProgramSpec;
 
 /// Number of embedding dimensions sliced into [`MoveFeatures`] for each of
 /// `h_alt`, `delta_h`, and `g_class` (matching Exp 17's compact circuit summary).
@@ -110,14 +111,6 @@ pub struct MoveSignalInput<'a> {
     pub total_nodes: usize,
     pub matched_rewrites: usize,
     pub raw_cost: f32,
-}
-
-/// Target program specification for rollout collection and budgeted optimization.
-#[derive(Clone, Copy)]
-pub struct ProgramSpec<'a> {
-    pub arena: &'a ExprArena,
-    pub root: ExprId,
-    pub shape: LatticeShape,
 }
 
 impl MoveFeatures {
