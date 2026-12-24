@@ -95,6 +95,15 @@ impl BitMatrixCapacity {
     }
 }
 
+/// How paths that meet at a node combine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathJoin {
+    /// Reachability: any path counts.
+    Or,
+    /// GF(2): a pair of paths cancels.
+    Xor,
+}
+
 /// Zero-recompile self-hosted Boolean reachability engine using PR #1622's
 /// `BitMatrix::or_of_ands` (`OpKind::BitMatOr`), alongside a labeled
 /// `BitMatrix::xor_of_ands` (`OpKind::BitMatXor`) control for diamond-cancellation
@@ -364,15 +373,14 @@ impl SelfHostedBitMatrixReachability {
         (out, iters)
     }
 
-    /// Execute `steps` exact hops using either `or_of_ands` (`use_xor = false`)
-    /// or `xor_of_ands` (`use_xor = true`) from `seeds` — directly exposing
-    /// path cancellation when two distinct `steps`-length paths reach the same
-    /// node.
+    /// Execute `steps` exact hops from `seeds`, joining paths by `join` —
+    /// directly exposing path cancellation when two distinct `steps`-length
+    /// paths reach the same node.
     pub fn multi_hop_step(
         &mut self,
         seeds: &[&[usize]],
         steps: usize,
-        use_xor: bool,
+        join: PathJoin,
     ) -> Vec<Vec<bool>> {
         assert!(seeds.len() <= self.cap.max_seeds());
         let w_lanes = self.cap.word_lanes;
@@ -393,10 +401,9 @@ impl SelfHostedBitMatrixReachability {
         }
 
         for _ in 0..steps {
-            if use_xor {
-                self.step_xor_control_once();
-            } else {
-                self.step_or_once();
+            match join {
+                PathJoin::Or => self.step_or_once(),
+                PathJoin::Xor => self.step_xor_control_once(),
             }
             for idx in 0..active_words {
                 self.state_u32[idx] = self.next_u32[idx];
@@ -719,6 +726,15 @@ pub fn scalar_tropical_critical_path(bs: &BitSlicedEGraph, node_costs: &[u32]) -
         }
     }
     fwd_cp
+}
+
+/// How a node's operands' costs combine into its own.
+#[derive(Clone, Copy)]
+enum OperandCost {
+    /// Every operand is paid for: total work.
+    Sum,
+    /// Only the dearest operand counts: critical path.
+    Max,
 }
 
 /// Zero-recompile self-hosted tropical `(UMin, UAddSat)` forward/backward slack
@@ -1158,7 +1174,7 @@ impl SelfHostedTropicalSlackEngine {
     /// for up to `cost_lanes` cost models **simultaneously** on PixelFlow's JIT
     /// (zero recompilation, zero backward/slack sweep overhead).
     pub fn solve_fwd_multi_lane(&mut self, node_costs_per_lane: &[&[u32]]) -> TropicalFwdResult {
-        self.solve_fwd_inner(node_costs_per_lane, false)
+        self.solve_fwd(node_costs_per_lane, OperandCost::Sum)
     }
 
     /// Solve **forward-only Min-Max-Plus critical-path** optimal depths
@@ -1169,13 +1185,13 @@ impl SelfHostedTropicalSlackEngine {
         &mut self,
         node_costs_per_lane: &[&[u32]],
     ) -> TropicalFwdResult {
-        self.solve_fwd_inner(node_costs_per_lane, true)
+        self.solve_fwd(node_costs_per_lane, OperandCost::Max)
     }
 
-    fn solve_fwd_inner(
+    fn solve_fwd(
         &mut self,
         node_costs_per_lane: &[&[u32]],
-        critical_path: bool,
+        operands: OperandCost,
     ) -> TropicalFwdResult {
         let num_lanes = node_costs_per_lane.len();
         assert!(
@@ -1210,10 +1226,9 @@ impl SelfHostedTropicalSlackEngine {
         if self.loaded_fwd_chunks > 0 {
             loop {
                 fwd_iters += 1;
-                if critical_path {
-                    self.step_fwd_cp_chunks_once();
-                } else {
-                    self.step_fwd_chunks_once();
+                match operands {
+                    OperandCost::Sum => self.step_fwd_chunks_once(),
+                    OperandCost::Max => self.step_fwd_cp_chunks_once(),
                 }
                 let mut changed = false;
                 for (chunk_idx, &owner) in self.fwd_chunk_owner.iter().enumerate() {
@@ -1601,8 +1616,8 @@ mod tests {
         // At 2 hops from node 0: OR reaches node 3 (1 | 1 = 1), XOR cancels it (1 ^ 1 = 0)!
         let diamond_edges = [(0, 1), (0, 2), (1, 3), (2, 3)];
         engine.load_directed_graph(4, &diamond_edges);
-        let hop2_or = engine.multi_hop_step(&[&[0]], 2, false);
-        let hop2_xor = engine.multi_hop_step(&[&[0]], 2, true);
+        let hop2_or = engine.multi_hop_step(&[&[0]], 2, PathJoin::Or);
+        let hop2_xor = engine.multi_hop_step(&[&[0]], 2, PathJoin::Xor);
         assert!(
             hop2_or[0][3],
             "or_of_ands must keep diamond target reachable"
@@ -1649,8 +1664,8 @@ mod tests {
             );
 
             // Compare 2-hop OR vs XOR on seed 0.
-            let h2_or = engine.multi_hop_step(&[&[s0]], 2, false);
-            let h2_xor = engine.multi_hop_step(&[&[s0]], 2, true);
+            let h2_or = engine.multi_hop_step(&[&[s0]], 2, PathJoin::Or);
+            let h2_xor = engine.multi_hop_step(&[&[s0]], 2, PathJoin::Xor);
             if h2_or[0] != h2_xor[0] {
                 xor_disagreements += 1;
             }

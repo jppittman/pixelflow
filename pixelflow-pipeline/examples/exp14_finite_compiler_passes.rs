@@ -17,7 +17,7 @@ use pixelflow_compiler::kernel;
 use pixelflow_ir::{ExprArena, LatticeShape, OpKind};
 use pixelflow_pipeline::bitsliced_extract::BitSlicedEGraph;
 use pixelflow_pipeline::finite_compiler_passes::{
-    BitMatrixCapacity, SelfHostedBitMatrixReachability, SelfHostedTropicalSlackEngine,
+    BitMatrixCapacity, PathJoin, SelfHostedBitMatrixReachability, SelfHostedTropicalSlackEngine,
     SlackCapacity, scalar_reachability, scalar_tropical_slack,
 };
 use pixelflow_pipeline::global_refinement::{CompactGraphView, ProductionBaseline};
@@ -133,8 +133,8 @@ fn main() {
         if r_jit[0] == r_ref {
             exact_matches += 1;
         }
-        let h2_or = census_bm.multi_hop_step(&[&[s]], 2, false);
-        let h2_xor = census_bm.multi_hop_step(&[&[s]], 2, true);
+        let h2_or = census_bm.multi_hop_step(&[&[s]], 2, PathJoin::Or);
+        let h2_xor = census_bm.multi_hop_step(&[&[s]], 2, PathJoin::Xor);
         if h2_or[0] != h2_xor[0] {
             xor_disagreements += 1;
         }

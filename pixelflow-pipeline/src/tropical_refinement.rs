@@ -1168,28 +1168,15 @@ mod tests {
         };
         let cfg = TropicalRefinementConfig::default();
 
-        #[allow(clippy::let_underscore_must_use)]
-        let _ = run_tropical_global_refinement(
-            TropicalProblem {
-                view: &v1,
-                bs: &bs1,
-                initial_sigma: s1,
-            },
-            &ce,
-            &mut engine,
-            &cfg,
-        );
-        #[allow(clippy::let_underscore_must_use)]
-        let _ = run_tropical_global_refinement(
-            TropicalProblem {
-                view: &v2,
-                bs: &bs2,
-                initial_sigma: s2,
-            },
-            &ce,
-            &mut engine,
-            &cfg,
-        );
+        for (view, bs, initial_sigma) in [(&v1, &bs1, s1), (&v2, &bs2, s2)] {
+            let problem = TropicalProblem {
+                view,
+                bs,
+                initial_sigma,
+            };
+            let result = run_tropical_global_refinement(problem, &ce, &mut engine, &cfg);
+            assert!(result.final_cost <= result.initial_cost + 1e-6);
+        }
 
         assert_eq!(
             addrs_before,
