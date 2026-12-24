@@ -112,10 +112,10 @@ generations even if their dimensions match.
 
 An [`AudioScene`](src/audio.rs) holds finite and repeating mono fields. Each field
 uses X for elapsed seconds and Y = 0. Bind a field with `scene.bind` and
-open a track with `scene.track()`. Calling `track.present(sound)`
+open a track with `scene.track()`. Calling `track.play(sound)`
 replaces or restarts the sound at the next audio block and returns an
 error if the device has gone away. A track keeps only the latest sound, so
-presenting is never refused because the device is behind. Present `Sound::ZERO` to stop.
+playing is never refused because the device is behind. `track.stop()` silences it.
 
 `prepare(sample_rate)` compiles each field at the requested rate.
 For a loop, use `scene.bind(field.periodic_x(seconds), ..)`. Preparation

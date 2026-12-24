@@ -34,8 +34,8 @@
   stack and `audio_render` lends the prepared buffer to one processor.
 
 ## Enforced by
-[Audio tests](tests.rs) cover odd pulls, independent origins, unread presentations,
-invalid amplitudes, stale images, resampling, crossfades and overlays.
+[Audio tests](tests.rs) cover odd pulls, independent origins, unread requests,
+invalid amplitudes, stale images, resampling and overlays.
 [Offline checks](../../../examples/foldlight/web/verify.js) exercise the browser path.
 
 ## Behind

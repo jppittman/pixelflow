@@ -88,10 +88,8 @@ canonicalize each optimization unit
   Sampled loops use a row per second. The [resampling field](../pixelflow-core/src/lattice/manifold.rs)
   keeps the source tap and fractional phase separate. [Periodic pulls](../pixelflow-core/src/lattice/backend/cpu.rs)
   use the existing raster fill for partial rows and cycle boundaries.
-  Crossfade tracks pull complementary gain fields on the same clock.
-  A replacement received during a fade starts on its end sample.
   An [audio track](../pixelflow-runtime/src/audio.rs) holds the latest bound
-  sound presented on it, in a [slot](../pixelflow-runtime/src/audio/slot.rs)
+  sound played on it, in a [slot](../pixelflow-runtime/src/audio/slot.rs)
   that is replaced and never fills. Each device pull reads every track's
   slot. A new presentation establishes a new origin on the sample clock.
   Tracks mix in creation order. An active overlay scales the accumulated

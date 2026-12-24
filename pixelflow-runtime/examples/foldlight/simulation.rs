@@ -22,7 +22,7 @@ impl Audio {
         theme: Sound,
     ) -> Result<Self, HandlerError> {
         let music = scene.track();
-        music.present(theme)?;
+        music.play(theme)?;
         Ok(Self {
             effects: scene.track(),
             jump,
@@ -33,8 +33,11 @@ impl Audio {
     }
 
     fn toggle_music(&mut self) -> Result<(), HandlerError> {
-        self.music
-            .present(if self.muted { self.theme } else { Sound::ZERO })?;
+        if self.muted {
+            self.music.play(self.theme)?;
+        } else {
+            self.music.stop()?;
+        }
         self.muted = !self.muted;
         Ok(())
     }
@@ -91,7 +94,7 @@ impl Simulation {
             return Ok(());
         }
         if let Some(audio) = &self.audio {
-            audio.effects.present(audio.jump)?;
+            audio.effects.play(audio.jump)?;
         }
         Ok(())
     }

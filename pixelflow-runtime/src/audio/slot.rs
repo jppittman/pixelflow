@@ -13,9 +13,6 @@ pub(super) struct Request {
     /// Which request this is. The same sound asked for twice restarts, so the
     /// sound alone does not say whether a reader has seen it.
     pub(super) serial: u64,
-    /// How many requests so far were stops. A stop that is replaced before
-    /// anyone reads it still cuts off what was playing.
-    pub(super) stops: u64,
     /// The sound to play, or none to be silent.
     pub(super) sound: Option<usize>,
 }
@@ -24,7 +21,6 @@ impl Request {
     /// Before anything was asked for.
     pub(super) const NONE: Self = Self {
         serial: 0,
-        stops: 0,
         sound: None,
     };
 }
@@ -33,7 +29,6 @@ struct Shared {
     /// Twice the serial of the stored request, and odd while one is being
     /// stored.
     version: AtomicU64,
-    stops: AtomicU64,
     sound: AtomicUsize,
 }
 
@@ -50,7 +45,6 @@ pub(super) struct Reader {
 pub(super) fn slot() -> (Writer, Reader) {
     let shared = Arc::new(Shared {
         version: AtomicU64::new(0),
-        stops: AtomicU64::new(0),
         sound: AtomicUsize::new(STOPPED),
     });
     let writer = Writer {
@@ -66,16 +60,14 @@ impl Writer {
         let last = self.last.get();
         let next = Request {
             serial: last.serial + 1,
-            stops: last.stops + u64::from(sound.is_none()),
             sound,
         };
         self.last.set(next);
 
         let shared = &self.shared;
         shared.version.store(2 * next.serial - 1, Ordering::Relaxed);
-        // A reader that sees either field below also sees the odd version.
+        // A reader that sees the sound below also sees the odd version.
         fence(Ordering::Release);
-        shared.stops.store(next.stops, Ordering::Relaxed);
         shared
             .sound
             .store(sound.unwrap_or(STOPPED), Ordering::Relaxed);
@@ -95,14 +87,12 @@ impl Reader {
     pub(super) fn latest(&self) -> Option<Request> {
         let shared = &self.shared;
         let version = shared.version.load(Ordering::Acquire);
-        let stops = shared.stops.load(Ordering::Relaxed);
         let sound = shared.sound.load(Ordering::Relaxed);
         fence(Ordering::Acquire);
         let settled =
             version.is_multiple_of(2) && version == shared.version.load(Ordering::Relaxed);
         settled.then_some(Request {
             serial: version / 2,
-            stops,
             sound: (sound != STOPPED).then_some(sound),
         })
     }
@@ -121,7 +111,6 @@ mod tests {
         writer.replace(Some(4));
         let expected = Request {
             serial: 3,
-            stops: 1,
             sound: Some(4),
         };
         assert_eq!(reader.latest(), Some(expected));
@@ -150,7 +139,6 @@ mod tests {
                 };
                 assert!(request.serial >= seen, "went back in time");
                 seen = request.serial;
-                assert_eq!(request.stops, seen / 3);
                 if seen > 0 {
                     assert_eq!(request.sound, sound(seen));
                 }

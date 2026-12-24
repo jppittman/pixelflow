@@ -55,13 +55,12 @@ A **channel** is one component of a value: red, or left. It is not a track.
    `f = 0`, and an empty track is the identity.
 2. **A scene is a layer.** So a scene can be one track of another. A mixing
    bus and a picture-in-picture are both this, and neither needs a type.
-3. **A track is a function of the timeline.** A clip presented at `s` gives
+3. **A track is a function of the timeline.** A clip played at `s` gives
    `track(t) = clip(t − s)` from `s` until its end, and the identity outside.
-4. **Presenting replaces.** The latest presentation wins, and none is refused
+4. **Playing replaces.** The latest `play` or `stop` wins, and none is refused
    because an earlier one is unread.
-5. **A crossfade is a blend of layers.**
-   `fade(w, a, b) = ((1−w)·gₐ + w·g_b, (1−w)·fₐ + w·f_b)`. It holds for any two
-   clips, including ones that duck or cover what is beneath.
+5. **Stopping is playing nothing.** A stopped track is the identity, and can
+   play again.
 6. **Sinks only observe.** Sample `n` of a sink is `scene(clock(n))`, whatever
    other sinks exist and however often they sample. The one exception is a
    start that arrives too late for a sink (§4).
@@ -75,11 +74,16 @@ the next device pull. With two sinks there are two next pulls, and law 6
 breaks. So a presentation is stamped on the timeline once, and every sink
 reads the same stamp.
 
+**Two pairs of verbs.** A track plays and stops. A sink opens and closes.
+Stopping a track silences it on every sink. Closing a sink ends that one place,
+and the scene carries on in the others.
+
+**A crossfade is two tracks**, one clip fading out and one fading in. It needs
+nothing of its own.
+
 **A track holds a value, not a queue.** A queue gives each presentation to
 one reader. With two sinks, each would miss what the other took. A track is one slot that
-is replaced and read, never drained. A fade is also a function of time, so
-the slot holds the few clips and times that determine it, and no sink keeps
-fade state of its own.
+is replaced and read, never drained.
 
 **Picture and sound can be one clip.** The ball's height and its thump come
 from the same `t`, so a clip may have a picture and a sound. A window samples
@@ -169,9 +173,7 @@ for the same reason.
 
 What the model removes or renames:
 
-- Fade state is each device's own, and a start is the next pull. Both hold for
-  one sink only. With a stamped start, the slot holds the times and the fade
-  becomes a function of them.
+- A start is the next pull, which holds for one sink only.
 - `add_overlay` is binding a clip whose `g` is not 1.
 - `display::messages::Sink` is a lent block of samples, and
   `display::messages::Window` is a lent frame. Each is a buffer on its way to
@@ -183,7 +185,7 @@ What the model removes or renames:
 
 ## 7. Order of work
 
-1. **Sound, one sink.** Built. Tracks are slots and the fade follows law 5.
+1. **Sound, one sink.** Built. Tracks are slots.
 2. **Sound, two sinks.** Audio drivers report a clock, which is what gives a
    stamped start a sample to land on. One scene is prepared at two rates. Law 6 is the test:
    each sink's output is unchanged by the other's pulls.

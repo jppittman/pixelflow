@@ -45,11 +45,11 @@ Missing or duplicate inputs, invalid grids, shader errors and device
 limits are reported. Deploy the WASI module and runtime files from the
 same build. The driver imports for linking and submitting have changed.
 
-## Present sounds
+## Play sounds
 
-Create tracks and bind their possible sounds before launch. Present a sound
+Create tracks and bind their possible sounds before launch. Play a sound
 on a track to start it at the next device pull. Each track contributes
-one field to the mix. Presenting another sound replaces the previous one.
+one field to the mix. Playing another sound replaces the previous one.
 Bind kernels with `AudioScene::bind`. Pass `..end` for a finite
 duration or `..` for a proven whole-sample period of at most 2²⁴ samples.
 The device prepares the same sampled manifolds on native and WASI.
@@ -61,20 +61,20 @@ preparation verifies the source expressions and binds local tables and
 uniforms before specializing the sample clock and block widths. The image
 is specific to this build. Dynamic scenes can still prepare directly.
 A short-lived Rust worker prepares the browser device while rendering continues.
-Presentations made before the first pull follow the usual last-write rule.
+Sounds played before the first pull follow the usual last-write rule.
 The worklet links the resident modules once and reads captured tables
 from the shared heap. Silent scenes do not open an audio context.
 
 ```rust
 let music = audio.track();
 let theme = audio.bind(tune(), ..);
-music.present(theme)?;
+music.play(theme)?;
 ```
 
-Keep the track and sound in the application. Send `music.present(Sound::ZERO)?`
-to silence that track and `music.present(theme)?` to restart it. A track holds
-one presentation. If several arrive before the next pull, the last wins and
-none is refused. A dropped track leaves its last presentation
+Keep the track and sound in the application. Use `music.stop()?`
+to silence that track and `music.play(theme)?` to restart it. A track holds
+one sound. If several arrive before the next pull, the last wins and
+none is refused. A dropped track leaves its last sound
 in place until it expires or the device closes.
 
 For audio sinks, send `DisplayMgmt::CreateSink { surface }` (with `width_px` = frames

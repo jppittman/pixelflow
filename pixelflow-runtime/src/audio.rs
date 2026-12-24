@@ -7,20 +7,20 @@
 //! builds with audio require ALSA development headers.
 //!
 //! Bind sounds and create tracks before preparing the device. A track
-//! accepts any sound from this scene, including the universal zero field.
+//! accepts any sound from this scene.
 //!
 //! ```
 //! use pixelflow_core::Kernel;
-//! use pixelflow_runtime::audio::{AudioScene, Sound};
+//! use pixelflow_runtime::audio::AudioScene;
 //! let mut scene = AudioScene::default();
 //! let track = scene.track();
 //! let field = scene.bind(Kernel::x().periodic_x(0.5), ..);
 //! let mut target = scene.prepare(8.try_into().unwrap());
-//! track.present(field).unwrap();
+//! track.play(field).unwrap();
 //! let mut output = [0.; 2];
 //! target.render(&mut output);
 //! assert_eq!(output, [0., 0.125]);
-//! track.present(Sound::ZERO).unwrap();
+//! track.stop().unwrap();
 //! target.render(&mut output);
 //! assert_eq!(output, [0., 0.]);
 //! ```
@@ -43,12 +43,12 @@ pub struct Sound(Option<(NonZeroUsize, usize)>);
 
 impl Sound {
     /// The constant zero field. Valid on every track, with no traversal.
-    pub const ZERO: Self = Self(None);
+    const ZERO: Self = Self(None);
 }
 
 /// One line of a scene's mix, playing at most one sound at a time.
 ///
-/// A track holds only the latest sound presented on it, so presenting never
+/// A track holds only the latest sound asked of it, so playing never
 /// waits for the device and is never refused because it is behind.
 pub struct Track {
     scene: NonZeroUsize,
@@ -70,18 +70,26 @@ impl PortTarget<Sound> for Track {
 }
 
 impl Track {
-    /// Replace what this track plays at the next device pull. Presenting the
-    /// same sound restarts it. Present [Sound::ZERO] to stop without closing.
-    /// The last sound presented before a pull wins.
+    /// Play `sound` from the next device pull, in place of whatever was
+    /// playing. Playing the same sound restarts it. The last request made
+    /// before a pull wins.
     ///
     /// # Errors
     /// Returns an error when the device has gone away.
     ///
     /// # Panics
-    /// Panics if a nonzero sound belongs to another scene.
-    pub fn present(&self, sound: Sound) -> Result<(), HandlerError> {
+    /// Panics if the sound belongs to another scene.
+    pub fn play(&self, sound: Sound) -> Result<(), HandlerError> {
         self.try_deliver(sound)
-            .map_err(|e| HandlerError::new(format!("audio presentation: {e:?}")))
+            .map_err(|e| HandlerError::new(format!("audio track: {e:?}")))
+    }
+
+    /// Fall silent from the next device pull. The track can play again.
+    ///
+    /// # Errors
+    /// Returns an error when the device has gone away.
+    pub fn stop(&self) -> Result<(), HandlerError> {
+        self.play(Sound::ZERO)
     }
 }
 
@@ -96,7 +104,7 @@ impl Cue {
     /// # Errors
     /// Returns an error if the device has gone away.
     pub fn play(&self) -> Result<(), HandlerError> {
-        self.track.present(self.sound)
+        self.track.play(self.sound)
     }
 }
 
@@ -109,7 +117,7 @@ enum Source {
     Loop(pixelflow_core::DiscreteManifold),
 }
 
-/// Sounds are prepared once and may be presented on independent tracks.
+/// Sounds are prepared once and may be played on independent tracks.
 pub struct AudioScene {
     id: NonZeroUsize,
     sources: Vec<Source>,
@@ -161,38 +169,15 @@ impl AudioScene {
         self
     }
 
-    /// Create an initially silent track. Its last presentation survives a
+    /// Create an initially silent track. Its last sound survives a
     /// dropped `Track`, just as a triggered cue can finish after app exit.
     #[must_use]
     pub fn track(&mut self) -> Track {
-        self.make_track(None)
-    }
-
-    /// Blend successive nonzero sounds on the device clock. Initial playback
-    /// and explicit stops are immediate. During a blend the newest pending
-    /// replacement starts at the exact sample where the blend completes.
-    /// An overlay's gain is blended along with its field.
-    #[must_use]
-    pub fn crossfade_track(&mut self, duration: std::time::Duration) -> Track {
-        assert!(!duration.is_zero(), "empty crossfade");
-        let one = Kernel::constant(1.);
-        let t = Kernel::x()
-            .mul(&Kernel::constant(duration.as_secs_f32().recip()))
-            .min(&one);
-        let ramps = [one.sub(&t), t]
-            .map(|field| self.bind(field, duration).0.expect("nonzero transition").1);
-        self.make_track(Some(ramps))
-    }
-
-    fn make_track(&mut self, ramp: Option<[usize; 2]>) -> Track {
         let (writer, reader) = slot::slot();
         self.players.push(Player {
             slot: reader,
             observed: slot::Request::NONE,
             current: None,
-            ramp,
-            outgoing: None,
-            pending: None,
         });
         Track {
             scene: self.id,
@@ -364,148 +349,54 @@ struct Player {
     slot: slot::Reader,
     observed: slot::Request,
     current: Option<Playback>,
-    ramp: Option<[usize; 2]>,
-    outgoing: Option<Playback>,
-    pending: Option<usize>,
 }
 
 impl Player {
     fn accept(&mut self, cursor: u64) {
-        if let Some(request) = self.slot.latest() {
-            self.follow(request);
-        }
-        self.begin_pending(cursor);
-    }
-
-    fn follow(&mut self, request: slot::Request) {
+        let Some(request) = self.slot.latest() else {
+            return;
+        };
         if request.serial == self.observed.serial {
             return;
         }
-        if request.stops != self.observed.stops {
-            self.current = None;
-            self.outgoing = None;
-        }
-        self.pending = request.sound;
         self.observed = request;
-    }
-
-    fn begin_pending(&mut self, cursor: u64) {
-        if self.outgoing.is_none()
-            && let Some(index) = self.pending.take()
-        {
-            let previous = self.current.replace(Playback {
-                index,
-                origin: cursor,
-            });
-            if self.ramp.is_some() {
-                self.outgoing = previous;
-            }
-        }
+        self.current = request.sound.map(|index| Playback {
+            index,
+            origin: cursor,
+        });
     }
 
     fn mix_into(&mut self, sounds: &[Prepared], cursor: u64, mix: &mut [f32]) {
-        // A queued replacement is due at an absolute sample, independent
-        // of both device callbacks and scratch block boundaries.
-        if self.pending.is_some() {
-            let current = self
-                .current
-                .as_ref()
-                .expect("pending without current sound");
-            let [fall, _] = self.ramp.expect("pending without transition");
-            let remaining = sounds[fall].signal.domain.support.end - (cursor - current.origin);
-            if remaining <= mix.len() as u64 {
-                let (first, rest) = mix.split_at_mut(remaining as usize);
-                self.mix_span(sounds, cursor, first);
-                let next = cursor.checked_add(remaining).expect("audio clock overflow");
-                self.begin_pending(next);
-                if !rest.is_empty() {
-                    self.mix_span(sounds, next, rest);
-                }
-                return;
-            }
-        }
-        self.mix_span(sounds, cursor, mix);
-    }
-
-    fn mix_span(&mut self, sounds: &[Prepared], cursor: u64, mix: &mut [f32]) {
         let Some(Playback { index, origin }) = self.current else {
             return;
         };
-        let offset = cursor - origin;
-        let mut layer = Layer::EMPTY;
-        let mut levels = [1.; MIX_SAMPLES];
-        if let Some(previous) = &self.outgoing {
-            let [fall, rise] = self.ramp.expect("missing blend fields");
-            let ramp = &sounds[fall].signal;
-            let range = ramp.domain.restrict(offset, mix.len());
-            let count = (range.end - offset) as usize;
-            let done = range.end == ramp.domain.support.end;
-            ramp.pull(offset, &mut levels[..count]);
-            let old = &sounds[previous.index];
-            let elapsed = cursor - previous.origin;
-            if elapsed < old.signal.domain.support.end {
-                let tail = old.signal.domain.restrict(elapsed, count);
-                layer.blend(old, tail, &levels);
-            }
-            sounds[rise].signal.pull(offset, &mut levels[..count]);
-            if done {
-                self.outgoing = None;
-            }
-        }
         let sound = &sounds[index];
-        let end = sound.signal.domain.support.end;
-        if offset < end {
-            let range = sound.signal.domain.restrict(offset, mix.len());
-            layer.blend(sound, range, &levels);
-        }
-        layer.cover(mix);
-        // A short incoming cue may end while the previous track still fades.
-        if self.outgoing.is_none() && offset.saturating_add(mix.len() as u64) >= end {
+        let range = sound.signal.domain.restrict(cursor - origin, mix.len());
+        let ended = range.end == sound.signal.domain.support.end;
+        sound.cover(range, mix);
+        if ended {
             self.current = None;
         }
     }
 }
 
-/// What one track does to the samples mixed before it: each becomes
-/// `(1 - loss) * sample + field`.
-struct Layer {
-    /// The complement of the gain, so that a sound with no gain of its own
-    /// adds nothing and leaves the samples beneath it exactly as they were.
-    loss: [f32; MIX_SAMPLES],
-    field: [f32; MIX_SAMPLES],
-}
-
-impl Layer {
-    /// Leaves the mix unchanged.
-    const EMPTY: Self = Self {
-        loss: [0.; MIX_SAMPLES],
-        field: [0.; MIX_SAMPLES],
-    };
-
-    /// Add `sound` over `range` of its local time, weighted by `levels`.
-    fn blend(&mut self, sound: &Prepared, range: std::ops::Range<u64>, levels: &[f32]) {
+impl Prepared {
+    /// Replace what is beneath by `gain * mix + field` over `range` of this
+    /// sound's local time, which starts at the first sample of `mix`.
+    fn cover(&self, range: std::ops::Range<u64>, mix: &mut [f32]) {
         let mut scratch = [0.; MIX_SAMPLES];
         let samples = &mut scratch[..(range.end - range.start) as usize];
-        if let Some(gain) = &sound.gain {
+        if let Some(gain) = &self.gain {
             gain.pull(range.start, samples);
-            for ((loss, &gain), level) in self.loss.iter_mut().zip(samples.iter()).zip(levels) {
-                assert!((0.0..=1.0).contains(&gain), "overlay gain outside [0, 1]");
-                *loss += (1. - gain) * level;
+            for (dst, gain) in mix.iter_mut().zip(samples.iter()) {
+                assert!((0.0..=1.0).contains(gain), "overlay gain outside [0, 1]");
+                *dst *= gain;
             }
         }
-        sound.signal.pull(range.start, samples);
-        for ((field, &sample), level) in self.field.iter_mut().zip(samples.iter()).zip(levels) {
-            assert!(
-                (-1.0..=1.0).contains(&sample),
-                "audio field outside [-1, 1]"
-            );
-            *field += sample * level;
-        }
-    }
-
-    fn cover(&self, mix: &mut [f32]) {
-        for ((dst, loss), field) in mix.iter_mut().zip(&self.loss).zip(&self.field) {
-            *dst = (1. - loss) * *dst + field;
+        self.signal.pull(range.start, samples);
+        for (dst, sample) in mix.iter_mut().zip(samples.iter()) {
+            assert!((-1.0..=1.0).contains(sample), "audio field outside [-1, 1]");
+            *dst += sample;
         }
     }
 }

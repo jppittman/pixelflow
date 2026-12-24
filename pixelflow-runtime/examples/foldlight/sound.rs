@@ -109,7 +109,7 @@ fn music_wraps_across_device_blocks_and_mixes_with_jump() {
     let mut scene = AudioScene::default();
     let music = scene.track();
     let theme = scene.bind(tune(), ..);
-    music.present(theme).unwrap();
+    music.play(theme).unwrap();
     let effects = scene.track();
     let hop = scene.bind(jump_field(), TAKEOFF);
     let mut target = scene.prepare(44100.try_into().unwrap());
@@ -121,7 +121,7 @@ fn music_wraps_across_device_blocks_and_mixes_with_jump() {
     assert_eq!(&cycle[..next.len()], next);
     assert!(cycle.iter().any(|s| s.abs() > 0.05));
     assert!(cycle.iter().all(|s| s.abs() < 0.13));
-    effects.present(hop).unwrap();
+    effects.play(hop).unwrap();
     let mut mixed = [0.; 4096];
     target.render(&mut mixed);
     assert!(mixed.iter().any(|s| s.abs() > 0.2));

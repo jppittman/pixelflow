@@ -90,7 +90,7 @@ shared Rust mixer to the worklet. The music uses the traditional
 instantiates the same runtime with shared memory and a private linear stack.
 It never starts WASI or enters the actor scheduler. Each pull calls the same
 `AudioTarget::render` as the offline path. It reads the music and effect
-tracks’ latest presentations and mixes active fields independently of display refresh.
+tracks’ latest sounds and mixes active fields independently of display refresh.
 The device and stack have page lifetime. The music continues independently
 of animation. The mixer wraps at the exact sample count for the device rate.
 
