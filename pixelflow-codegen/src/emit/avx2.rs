@@ -467,6 +467,8 @@ impl X86 for Avx2 {
 /// individual entries in `emit::apply_feature_cost`).
 pub(super) const COST_VECTOR: pixelflow_ir::PlatformCostVector =
     pixelflow_ir::PlatformCostVector::NEUTRAL
+        // The neutral 2:1 carry ratio was fitted on frame_bake and constant_traffic.
+        // At 8:1, packed_kernel_hot_loop regressed 12% despite fewer stack loads.
         .with_op(pixelflow_ir::OpKind::Neg, 1)
         .with_op(pixelflow_ir::OpKind::Abs, 1)
         .with_op(pixelflow_ir::OpKind::Sqrt, 14)

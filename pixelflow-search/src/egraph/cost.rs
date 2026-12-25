@@ -171,12 +171,12 @@ pub const DEFAULT_UNKNOWN_TRIPS: u64 = 32;
 /// Cost model indexed by OpKind.
 ///
 /// Backed by a fixed-shape [`PlatformCostVector`] for O(1) per-op lookup plus
-/// target branch and guard-threshold slots.
+/// guard prices and the target's initial register carry weights.
 #[derive(Clone, Debug)]
 pub struct CostModel {
     /// Decision rows applied after op lookup.
     pub extraction: super::decision::Extraction,
-    /// Fixed-shape platform cost vector (all op costs + branch/guard slots).
+    /// Hardware priors for operations, guards and register traffic.
     platform: PlatformCostVector,
     /// Depth at which to start applying penalties.
     pub depth_threshold: usize,

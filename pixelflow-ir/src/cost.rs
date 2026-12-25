@@ -12,21 +12,37 @@
 //!   branch/guard over a coalesced demand union;
 //! - slot `OpMap::<usize>::LEN + 1`: `guard_edge_min_work` — minimum pure-ALU
 //!   work required before a single-edge `Guard::Edge` emits a branch (trapping
-//!   memory reads and loops are always guarded regardless of this threshold).
+//!   memory reads and loops are always guarded regardless of this threshold),
+//! - the last four slots price traffic avoided by a register carry. Appending
+//!   these keeps every earlier index stable. Import older tables with
+//!   [`PlatformCostVector::with_legacy_array`] on the intended target.
 
 use crate::kind::{OpKind, OpMap};
 
-/// Total number of scalar entries in a [`PlatformCostVector`]:
-/// every [`OpKind`] plus `branch_cycles` and `guard_edge_min_work`.
-pub const PLATFORM_COST_LEN: usize = OpMap::<usize>::LEN + 2;
+/// Hardware prices for work avoided by carrying a value across a loop.
+/// These fixed-point weights have the same scale as one another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CarryPrices {
+    /// Stack reloads.
+    pub reloads: u32,
+    /// Constant pool reads.
+    pub pool_reads: u32,
+    /// Values recomputed without touching memory.
+    pub idioms: u32,
+    /// Loop parameters stored at the latch.
+    pub latch_stores: u32,
+}
 
-/// Fixed-shape platform cost vector covering every [`OpKind`] plus shared
-/// branch and guard-threshold slots.
+/// Number of scalar entries in a [`PlatformCostVector`].
+pub const PLATFORM_COST_LEN: usize = PlatformCostVector::LEGACY_LEN + 4;
+
+/// Fixed-shape platform cost vector for operations, guards and register traffic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PlatformCostVector {
     ops: OpMap<usize>,
     branch_cycles: usize,
     guard_edge_min_work: usize,
+    carry: CarryPrices,
 }
 
 /// Canonical neutral/baseline cycle latency for each [`OpKind`].
@@ -133,6 +149,9 @@ impl PlatformCostVector {
     /// Fixed number of entries in every platform cost vector.
     pub const LEN: usize = PLATFORM_COST_LEN;
 
+    /// Length before carry prices were added. Includes both guard prices.
+    pub const LEGACY_LEN: usize = OpMap::<usize>::LEN + 2;
+
     /// Index of the `branch_cycles` slot in [`Self::to_array`].
     pub const BRANCH_CYCLES_INDEX: usize = OpKind::COUNT;
 
@@ -156,6 +175,12 @@ impl PlatformCostVector {
         ops: build_neutral_ops(),
         branch_cycles: Self::DEFAULT_BRANCH_CYCLES,
         guard_edge_min_work: Self::DEFAULT_GUARD_EDGE_MIN_WORK,
+        carry: CarryPrices {
+            reloads: 2,
+            pool_reads: 1,
+            idioms: 0,
+            latch_stores: 2,
+        },
     };
 
     /// All-zero cost vector (useful only for structural tests independent of
@@ -164,6 +189,12 @@ impl PlatformCostVector {
         ops: OpMap::splat(0),
         branch_cycles: 0,
         guard_edge_min_work: 0,
+        carry: CarryPrices {
+            reloads: 0,
+            pool_reads: 0,
+            idioms: 0,
+            latch_stores: 0,
+        },
     };
 
     /// Construct a platform cost vector from an explicit [`OpMap`] and shared
@@ -174,6 +205,7 @@ impl PlatformCostVector {
             ops,
             branch_cycles,
             guard_edge_min_work,
+            carry: Self::NEUTRAL.carry,
         }
     }
 
@@ -189,6 +221,7 @@ impl PlatformCostVector {
             ops: OpMap::from_fn(f),
             branch_cycles,
             guard_edge_min_work,
+            carry: Self::NEUTRAL.carry,
         }
     }
 
@@ -227,6 +260,19 @@ impl PlatformCostVector {
         self.guard_edge_min_work
     }
 
+    /// Initial weights for the allocator's carry decision.
+    #[must_use]
+    pub const fn carry(&self) -> CarryPrices {
+        self.carry
+    }
+
+    /// Replace the target's initial carry prices.
+    #[must_use]
+    pub const fn with_carry(mut self, carry: CarryPrices) -> Self {
+        self.carry = carry;
+        self
+    }
+
     /// Return a copy of this vector with `op`'s cost replaced by `cost`.
     #[must_use]
     pub const fn with_op(mut self, op: OpKind, cost: usize) -> Self {
@@ -250,7 +296,7 @@ impl PlatformCostVector {
 
     /// Flatten into the canonical fixed-size `[usize; PLATFORM_COST_LEN]` array:
     /// all [`OpKind`]s in [`OpKind::all`] order, followed by `branch_cycles`
-    /// and `guard_edge_min_work`.
+    /// and `guard_edge_min_work`, then the four carry prices.
     #[must_use]
     pub const fn to_array(&self) -> [usize; PLATFORM_COST_LEN] {
         let mut out = [0; PLATFORM_COST_LEN];
@@ -261,12 +307,42 @@ impl PlatformCostVector {
         }
         out[Self::BRANCH_CYCLES_INDEX] = self.branch_cycles;
         out[Self::GUARD_EDGE_MIN_WORK_INDEX] = self.guard_edge_min_work;
+        out[Self::LEGACY_LEN] = self.carry.reloads as usize;
+        out[Self::LEGACY_LEN + 1] = self.carry.pool_reads as usize;
+        out[Self::LEGACY_LEN + 2] = self.carry.idioms as usize;
+        out[Self::LEGACY_LEN + 3] = self.carry.latch_stores as usize;
         out
     }
 
+    /// Import an older table of operation and guard prices. The target
+    /// supplies the carry prices the old table could not express.
+    #[must_use]
+    pub const fn with_legacy_array(self, values: [usize; Self::LEGACY_LEN]) -> Self {
+        Self::read_prefix(&values, self.carry)
+    }
+
     /// Inverse of [`Self::to_array`].
+    ///
+    /// # Panics
+    /// A carry weight outside the decision table's `u32` range is invalid.
     #[must_use]
     pub const fn from_array(values: [usize; PLATFORM_COST_LEN]) -> Self {
+        const fn weight(value: usize) -> u32 {
+            assert!(value <= u32::MAX as usize, "carry weight exceeds u32");
+            value as u32
+        }
+        Self::read_prefix(
+            &values,
+            CarryPrices {
+                reloads: weight(values[Self::LEGACY_LEN]),
+                pool_reads: weight(values[Self::LEGACY_LEN + 1]),
+                idioms: weight(values[Self::LEGACY_LEN + 2]),
+                latch_stores: weight(values[Self::LEGACY_LEN + 3]),
+            },
+        )
+    }
+
+    const fn read_prefix(values: &[usize], carry: CarryPrices) -> Self {
         let mut slots = [0; OpKind::COUNT];
         let mut i = 0;
         while i < OpKind::COUNT {
@@ -277,6 +353,7 @@ impl PlatformCostVector {
             ops: OpMap::from_slots(slots),
             branch_cycles: values[Self::BRANCH_CYCLES_INDEX],
             guard_edge_min_work: values[Self::GUARD_EDGE_MIN_WORK_INDEX],
+            carry,
         }
     }
 
@@ -291,6 +368,10 @@ impl PlatformCostVector {
         }
         names[Self::BRANCH_CYCLES_INDEX] = "branch_cycles";
         names[Self::GUARD_EDGE_MIN_WORK_INDEX] = "guard_edge_min_work";
+        names[Self::LEGACY_LEN] = "allocation.carry.reloads";
+        names[Self::LEGACY_LEN + 1] = "allocation.carry.pool_reads";
+        names[Self::LEGACY_LEN + 2] = "allocation.carry.idioms";
+        names[Self::LEGACY_LEN + 3] = "allocation.carry.latch_stores";
         names
     }
 
@@ -349,6 +430,29 @@ mod tests {
             assert_eq!(arr[i], PlatformCostVector::NEUTRAL.op_cost(op));
             assert_eq!(arr[i], op.default_cost());
         }
+    }
+
+    #[test]
+    fn carry_prices_extend_the_legacy_table_without_moving_its_columns() {
+        let target = PlatformCostVector::NEUTRAL.with_carry(CarryPrices {
+            reloads: 5,
+            pool_reads: 6,
+            idioms: 7,
+            latch_stores: 8,
+        });
+        let learned = PlatformCostVector::ZERO
+            .with_op(OpKind::Add, 17)
+            .with_branch_cycles(23)
+            .with_guard_edge_min_work(42);
+        let legacy = learned.to_array()[..PlatformCostVector::LEGACY_LEN]
+            .try_into()
+            .expect("legacy table");
+        let imported = target.with_legacy_array(legacy);
+        assert_eq!(imported, learned.with_carry(target.carry()));
+        let flat = imported.to_array();
+        assert_eq!(&flat[PlatformCostVector::LEGACY_LEN..], &[5, 6, 7, 8]);
+        assert_eq!(PlatformCostVector::from_array(flat), imported);
+        assert_eq!(PlatformCostVector::ZERO.to_array(), [0; PLATFORM_COST_LEN]);
     }
 
     #[test]
