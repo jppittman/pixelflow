@@ -479,11 +479,12 @@ impl Manifold {
         if frames.len() == 1 {
             return frames.pop().expect("one page");
         }
+        // Keep the reference page's code and cache together for plane_entries
+        // and resident_samples. Drawing reads each page's own directory.
         let first = frames[0].clone();
         Self {
             extent,
             directory: Directory::Pages(Arc::new(Pages { size, frames })),
-            cache: None,
             ..first
         }
     }

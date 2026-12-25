@@ -555,7 +555,8 @@ impl Resident {
 
 impl Manifold {
     /// Published spatial samples and the capacity of the selected planes.
-    /// Shared planes are counted once within this page.
+    /// Shared planes are counted once within this page. A joined frame
+    /// reports its first page, the same one used by [`Self::plane_entries`].
     #[must_use]
     pub fn resident_samples(&self) -> (usize, usize) {
         let Some(cache) = &self.cache else {
