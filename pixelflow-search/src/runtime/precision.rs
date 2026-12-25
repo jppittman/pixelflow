@@ -9,6 +9,7 @@ use crate::egraph::{
     insert::insert,
 };
 use pixelflow_ir::{operations::OperationMatrix, passes};
+mod lookup;
 
 /// A physical layout says how many instructions of each kind it replaces.
 /// Use the prices charged to those members in the settled DAG. A gate on
@@ -274,67 +275,106 @@ impl RowSearch<'_> {
             settled: EGraph::new(),
             trial: 0,
         };
-        sweep(self.term, |live, root| {
-            problem.evaluate(&mut layouts, live.term(root))
-        })
+        Implementations::new(self.term, None)
+            .sweep(|live, root| problem.evaluate(&mut layouts, live.term(root)))
     }
 }
 
-// Both frame planning and native layout selection visit the same assignments.
-// Only the winning concrete program crosses an exact optimization boundary.
-fn sweep<T, E>(
-    term: Term<'_>,
-    mut price: impl FnMut(ExprArena, ExprId) -> Result<(u128, T), E>,
-) -> Result<T, E> {
-    let (arena, root) = expose(term);
-    let sites: BTreeMap<_, _> = arena
-        .at(root)
-        .descendants()
-        .filter_map(|n| {
-            if let ExprData::Precision(p) = n.get() {
-                p.check(n.child_count());
-                Some((arena.id_of(n), p.alternatives.len()))
-            } else {
-                None
-            }
-        })
-        .collect();
-    assert!(
-        !sites.is_empty(),
-        "precision obligation lost during linking"
-    );
-    let mut evaluate = |assignments: &BTreeMap<ExprId, usize>| {
-        let mut a = arena.clone();
-        let root = passes::rebuild_arena_from(&mut a, root, |_, id, data, kids| {
-            if let ExprData::Precision(proof) = data {
-                proof.check(kids.len());
-                Some(kids[1 + assignments[&id]])
-            } else {
-                None
-            }
-        });
-        let mut live = ExprArena::new();
-        let entry = live.splice_term(a.term(root));
-        price(live, entry)
-    };
-    let mut assignment: BTreeMap<_, _> = sites.keys().map(|&id| (id, 0)).collect();
-    let mut best = evaluate(&assignment)?;
-    // One deterministic bottom-up sweep. A single site is exhaustive.
-    // Across many sites the search grows as 1 + sum(arity - 1), not the
-    // Cartesian product. Ties preserve the incumbent. Shared uses move together.
-    for (site, count) in sites {
-        let mut winner = 0;
-        for i in 1..count {
-            assignment.insert(site, i);
-            let candidate = evaluate(&assignment)?;
-            if candidate.0 < best.0 {
-                best = candidate;
-                winner = i;
-            }
+// Each implementation keeps the original input ABI. Optional tables
+// extend that ABI only for the assignments that actually use them.
+struct Implementations {
+    arena: ExprArena,
+    root: ExprId,
+    original_buffers: Option<usize>,
+}
+
+impl Implementations {
+    fn new(term: Term<'_>, bank: Option<&mut lookup::Bank>) -> Self {
+        let (mut arena, mut root) = expose(term);
+        let original = arena.buffers().len();
+        if let Some(bank) = bank {
+            root = bank.extend(&mut arena, root);
         }
-        assignment.insert(site, winner);
+        let original_buffers = (arena.buffers().len() > original).then_some(original);
+        Self {
+            arena,
+            root,
+            original_buffers,
+        }
     }
-    Ok(best.1)
+
+    // Both frame planning and native layout selection visit the same assignments.
+    // Only the winning concrete program crosses an exact optimization boundary.
+    fn sweep<T, E>(
+        self,
+        mut price: impl FnMut(ExprArena, ExprId) -> Result<(u128, T), E>,
+    ) -> Result<T, E> {
+        let Self {
+            arena,
+            root,
+            original_buffers,
+        } = self;
+        let sites: BTreeMap<_, _> = arena
+            .at(root)
+            .descendants()
+            .filter_map(|n| {
+                if let ExprData::Precision(p) = n.get() {
+                    p.check(n.child_count());
+                    Some((arena.id_of(n), p.alternatives.len()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(
+            !sites.is_empty(),
+            "precision obligation lost during linking"
+        );
+        let mut evaluate = |assignments: &BTreeMap<ExprId, usize>| {
+            let mut a = arena.clone();
+            let root = passes::rebuild_arena_from(&mut a, root, |_, id, data, kids| {
+                if let ExprData::Precision(proof) = data {
+                    proof.check(kids.len());
+                    Some(kids[1 + assignments[&id]])
+                } else {
+                    None
+                }
+            });
+            let mut live = ExprArena::new();
+            let entry = if let Some(count) = original_buffers {
+                // Keep the original ABI. Extra tables only acquire a slot in
+                // trials which actually read them.
+                for &d in &a.buffers()[..count] {
+                    live.declare_buffer(d);
+                }
+                for &u in a.uniforms() {
+                    live.declare_uniform(u);
+                }
+                live.splice(&a, root)
+            } else {
+                live.splice_term(a.term(root))
+            };
+            price(live, entry)
+        };
+        let mut assignment: BTreeMap<_, _> = sites.keys().map(|&id| (id, 0)).collect();
+        let mut best = evaluate(&assignment)?;
+        // One deterministic bottom-up sweep. A single site is exhaustive.
+        // Across many sites the search grows as 1 + sum(arity - 1), not the
+        // Cartesian product. Ties preserve the incumbent. Shared uses move together.
+        for (site, count) in sites {
+            let mut winner = 0;
+            for i in 1..count {
+                assignment.insert(site, i);
+                let candidate = evaluate(&assignment)?;
+                if candidate.0 < best.0 {
+                    best = candidate;
+                    winner = i;
+                }
+            }
+            assignment.insert(site, winner);
+        }
+        Ok(best.1)
+    }
 }
 
 /// Choose an implementation before a physical planner needs exact expressions.
@@ -359,33 +399,79 @@ pub(super) fn resolve_term(
     shape: LatticeShape,
     model: &SearchModel,
 ) -> Result<Kernel, OptimizationError> {
-    let mut settled = EGraph::new();
-    let mut trial = 0;
-    sweep(term, |live, root| {
-        let candidate = Kernel::from_parts(live, root);
-        // Quote the linked view to count common producers once. Keep the
-        // named version for the placement search and its caller ABI.
-        let linked = candidate.linked();
-        let term = linked.term();
-        let key = insert(term, &mut settled, Vocabulary::Runtime)
-            .map_err(|reason| OptimizationError::Admission { unit: None, reason })?;
-        let local = model.focused_demand(term);
-        let price = quote(
-            &settled,
-            key,
-            &Pricing {
-                costs: &local.costs,
-                shape,
-            },
-        );
-        let rank = local.costs.extraction.at_term(term).settled(
-            Site::Precision { trial, lanes: 1 },
-            price.inputs,
-            |prior| price.wire_rank(prior),
-        );
-        trial += 1;
-        Ok((rank, candidate))
-    })
+    model.resolve_for_lattice(term, shape, None)
+}
+
+/// Resolve obligations in an exact CPU frame that can own immutable
+/// tables. The same precision sweep also prices the complete direct DAG.
+///
+/// # Errors
+/// Propagates a concrete implementation's graph admission failure.
+pub fn resolve_frame_precision(
+    field: &Kernel,
+    prices: tiles::FramePrices<'_>,
+) -> Result<Kernel, OptimizationError> {
+    if !field.term().has_precision() {
+        return Ok(field.clone());
+    }
+    let selected = prices.model.resolve_for_lattice(
+        field.term(),
+        LatticeShape::new(prices.extent),
+        Some(prices.frames),
+    )?;
+    Ok(selected.with_reachable_buffers_from(field))
+}
+
+impl SearchModel {
+    fn resolve_for_lattice(
+        &self,
+        term: Term<'_>,
+        shape: LatticeShape,
+        frames: Option<NonZeroU32>,
+    ) -> Result<Kernel, OptimizationError> {
+        let mut bank = lookup::Bank::default();
+        let candidates = Implementations::new(term, frames.map(|_| &mut bank));
+        let tables = bank.declarations();
+        let mut settled = EGraph::new();
+        let mut trial = 0;
+        let selected = candidates.sweep(|live, root| {
+            let candidate = Kernel::from_parts(live, root);
+            // Quote the linked view to count common producers once. Keep the
+            // named version for the placement search and its caller ABI.
+            let linked = candidate.linked();
+            let term = linked.term();
+            let local = self.focused_demand(term);
+            let price = if tables.is_empty() {
+                let key = insert(term, &mut settled, Vocabulary::Runtime)
+                    .map_err(|reason| OptimizationError::Admission { unit: None, reason })?;
+                quote(
+                    &settled,
+                    key,
+                    &Pricing {
+                        costs: &local.costs,
+                        shape,
+                    },
+                )
+            } else {
+                tiles::FramePrices {
+                    extent: shape.extent(),
+                    frames: frames.expect("precision table requires a frame horizon"),
+                    model: &local,
+                }
+                .capture_quote(&mut settled, term, &tables)
+                .map_err(|reason| OptimizationError::Admission { unit: None, reason })?
+            };
+            let rank = local.costs.extraction.at_term(term).settled(
+                Site::Precision { trial, lanes: 1 },
+                price.inputs,
+                |prior| price.wire_rank(prior),
+            );
+            bank.audit(&candidate, trial, rank);
+            trial += 1;
+            Ok::<_, OptimizationError>((rank, candidate))
+        })?;
+        Ok(bank.bind(selected))
+    }
 }
 
 #[cfg(test)]

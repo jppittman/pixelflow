@@ -117,7 +117,7 @@
 mod alternatives;
 pub mod interactions;
 mod precision;
-pub use precision::resolve_precision;
+pub use precision::{resolve_frame_precision, resolve_precision};
 pub mod temporal;
 pub mod tiles;
 use crate::egraph::and_or::Frozen;

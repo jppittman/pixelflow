@@ -391,7 +391,22 @@ impl<'a> Plan<'a> {
         // implementation. Never add a precision choice to an exact class.
         let resolved;
         let field = if field.term().has_precision() {
-            resolved = pixelflow_search::runtime::resolve_precision(field, extent, model)?;
+            resolved = if exact
+                && matches!(
+                    storage,
+                    pixelflow_search::runtime::tiles::Domains::WithIndices
+                ) {
+                pixelflow_search::runtime::resolve_frame_precision(
+                    field,
+                    FramePrices {
+                        extent,
+                        frames,
+                        model,
+                    },
+                )?
+            } else {
+                pixelflow_search::runtime::resolve_precision(field, extent, model)?
+            };
             &resolved
         } else {
             field

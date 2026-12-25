@@ -145,6 +145,10 @@ integer arithmetic with carries. The projected DAG competes with the
 original under the same prices and the same error certificate. No matrix
 is allocated per pixel.
 
+CPU frame planning can also [derive a transfer table from the error bound](../compiler/2026-12-25-bounded-transfer-tables.md).
+The precision sweep prices its storage and read operations alongside the
+direct implementations. Every alternative has its own error certificate.
+
 ## 6. Open
 
 - The scalar contract ends at the entry result. Propagating a display
