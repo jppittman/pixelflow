@@ -27,12 +27,19 @@ struct Keys {
     count: usize,
     paths: BTreeMap<Key, usize>,
 }
+// Use the same sample clock for discovery and for the support of NOT key.
+// A missing port at a sampled site is a negative observation.
+const DENSE_PREFIX: usize = 16;
+pub(super) fn samples(calls: usize) -> usize {
+    let tail = calls.max(DENSE_PREFIX).ilog2() - DENSE_PREFIX.ilog2();
+    calls.min(DENSE_PREFIX) + tail as usize
+}
 impl Keys {
     fn record(&mut self, q: &Probe<'_>) {
         self.count += 1;
         // Bound training diagnostics on hot paths, independently of the live
         // policy. Fit from the first sites and geometrically spaced later ones.
-        if self.count > 16 && !self.count.is_power_of_two() {
+        if self.count > DENSE_PREFIX && !self.count.is_power_of_two() {
             return;
         }
         let mut pending = vec![Vec::new()];

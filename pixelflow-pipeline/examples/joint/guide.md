@@ -573,6 +573,22 @@ no token. The input dictionary retains frequent distinctions across the
 cases that executed each decision. The held-out shaders never nominate
 probes. Check `support.json` for absent evidence.
 
+The corpus appends `routing/coverage` when the registry includes
+`costs.extraction.routing`. This packed gradient has a precision requirement
+so legal lane layouts can compete on targets that offer them. Earlier
+schema revisions retain their case order. Rebuild the census and both
+fits after adding cases or changing the registry.
+
+The second local pass probes the complement of a path match. A case
+supports this direction when at least one sampled site in its scope
+misses the token, including when the port is absent. A mixed case can
+support both directions. The count of sampled sites follows the same
+first-sixteen and power-of-two schedule as the collector. Each paired
+static trial uses the same inputs. A scope hit alone gives no evidence
+that the target row changed. See the observed weights in `updates.jsonl`.
+A row with only positive evidence runs in the first pass and reports
+missing complement support in the second.
+
 In each of two rounds, compare a constant gate and a path-dependent gate on
 the same row pairs, input cases and seeds. Interleave the two fits in ABBA
 order. Both start at platform prices and subsequently keep their own learned
