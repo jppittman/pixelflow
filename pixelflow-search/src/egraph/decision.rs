@@ -120,6 +120,23 @@ impl SearchModel {
         self
     }
 
+    /// Price bound rewrites inside the same legal proposal loop as the host ranker.
+    /// A training policy may reorder candidates but cannot withhold them.
+    #[cfg(feature = "provenance-journal")]
+    #[must_use]
+    pub fn with_edit_priority(
+        mut self,
+        rank: impl Fn(super::BoundEdit<'_>) -> u8 + Send + Sync + 'static,
+    ) -> Self {
+        let trace = &mut self.extraction_mut().evaluator;
+        assert!(
+            trace.rewrite_ranks.is_none() && trace.edits.is_none(),
+            "duplicate edit ranker"
+        );
+        trace.edits = Some(Arc::new(rank));
+        self
+    }
+
     /// Rank legal proposals across the dirty rules of one sweep, using a
     /// table prepared once by the host. Requires an application budget.
     /// Ties use the existing rule, class and member order. Bindings still
@@ -234,6 +251,10 @@ pub enum Site {
     RootAlternative(Group, usize),
     /// Schedule a ready class in the current component.
     Ready(Group),
+    /// Optional extraction credits per settled problem.
+    ExtractionAllowance,
+    /// Work charged before optional refinement.
+    ExtractionWork,
     /// Revisit a class within a component.
     Component(Group),
     /// Revisit a reachable class under the shared root.
@@ -420,13 +441,19 @@ type Observer = dyn Fn(Observation<'_>) + Send + Sync;
 type BindingRank = dyn Fn(Observation<'_>, u64) -> u128 + Send + Sync;
 type Scheduler = dyn Fn(&[Observation<'_>]) -> Vec<u128> + Send + Sync;
 
+#[cfg(feature = "provenance-journal")]
+type EditPriority = dyn Fn(super::BoundEdit<'_>) -> u8 + Send + Sync;
+
 #[derive(Clone, Default)]
 pub(crate) struct Evaluator {
     focus: Option<Arc<focus::Focus>>,
     stable_focus: bool,
+    members: Option<Arc<focus::Members>>,
     observer: Option<Arc<Observer>>,
     scheduler: Option<Arc<Scheduler>>,
     binding_rank: Option<Arc<BindingRank>>,
+    #[cfg(feature = "provenance-journal")]
+    pub(crate) edits: Option<Arc<EditPriority>>,
     pub(crate) rewrite_ranks: Option<Arc<super::RankTable>>,
 }
 
@@ -443,9 +470,12 @@ impl Evaluator {
     pub(crate) const LINEAR: Self = Self {
         focus: None,
         stable_focus: false,
+        members: None,
         observer: None,
         scheduler: None,
         binding_rank: None,
+        #[cfg(feature = "provenance-journal")]
+        edits: None,
         rewrite_ranks: None,
     };
 
@@ -453,11 +483,26 @@ impl Evaluator {
         self.observer.is_some() || self.has_scheduler()
     }
 
+    /// An observer cannot change a comparison. Its replay of a proved
+    /// rejection spends no more logical credits than the unobserved run.
+    pub(super) fn fixed_comparisons(&self) -> bool {
+        self.scheduler.is_none() && (self.focus.is_none() || self.stable_focus)
+    }
+
+    /// Only skip the actual calls when nobody needs their observations.
+    pub(crate) fn reusable(&self) -> bool {
+        self.observer.is_none() && self.fixed_comparisons()
+    }
+
     pub(crate) fn has_binding_rank(&self) -> bool {
         self.binding_rank.is_some()
     }
 
     pub(crate) fn has_scheduler(&self) -> bool {
+        #[cfg(feature = "provenance-journal")]
+        if self.edits.is_some() {
+            return true;
+        }
         self.focus.is_some()
             || self.scheduler.is_some()
             || self.binding_rank.is_some()
@@ -1264,6 +1309,45 @@ pub mod guard {
     }
 }
 
+/// Work credits for one frozen problem. The application allowance is
+/// the runner's actual ceiling, even if saturation finished early.
+pub mod extraction_limit {
+    crate::decision::features! {
+        /// Initial credits.
+        fixed,
+        /// Reachable classes in the frozen graph.
+        classes,
+        /// Additional members beyond one per class.
+        alternatives,
+        /// Rule-application ceiling. Zero when no cap was supplied.
+        applications,
+    }
+}
+
+/// Deterministic costs of optional compiler work, shared by both DP arms.
+pub mod effort {
+    crate::decision::features! {
+        /// Optional sweeps started.
+        sweeps,
+        /// Members visited for refinement.
+        trials,
+        /// Classes projected or queued.
+        classes,
+        /// Readers of an edit, including the edited class.
+        readers,
+    }
+}
+
+impl effort::Inputs {
+    pub(crate) fn block(classes: usize) -> Self {
+        Self {
+            sweeps: 1,
+            classes: classes as u128,
+            ..Self::default()
+        }
+    }
+}
+
 /// Cost of running or skipping the sharing-aware extraction.
 pub mod pass {
     crate::decision::features! {
@@ -1465,6 +1549,10 @@ pub mod product {
 /// Extraction-only preferences. These may vary on a cached graph.
 #[derive(Clone, Debug)]
 pub struct Extraction {
+    /// Allowance for optional work in one extraction.
+    pub allowance: extraction_limit::Weights,
+    /// Work debits in the same units.
+    pub effort: effort::Weights,
     /// Applied identically in tree DP, shared DP and settled pricing.
     pub node: node::Weights,
     /// Rank alternatives within a class, including late SCC improvements.
@@ -1604,6 +1692,18 @@ impl Extraction {
     /// Stock op times evaluation frequency, one demanded arm on average,
     /// both extraction passes and final comparison by true DAG cost.
     pub const DEFAULT: Self = Self {
+        allowance: extraction_limit::Weights {
+            fixed: 0,
+            classes: 16,
+            alternatives: 16,
+            applications: 64,
+        },
+        effort: effort::Weights {
+            sweeps: 1,
+            trials: 1,
+            classes: 1,
+            readers: 1,
+        },
         node: node::Weights::IDENTITY,
         member: member::Weights::BY_WORK,
         member_tie: member::Weights::BY_PATH,
@@ -1651,7 +1751,7 @@ impl Extraction {
     #[inline]
     pub(crate) fn own(
         &self,
-        (graph, node): (&crate::egraph::FrozenGraph, &ENode),
+        (local, node): (focus::Local, &ENode),
         variance: Variance,
         (cost, evaluations): (usize, u64),
     ) -> usize {
@@ -1678,9 +1778,7 @@ impl Extraction {
             site,
             node::COLUMNS,
             inputs.row(),
-            self.evaluator
-                .candidate(graph, node)
-                .row(site, node::COLUMNS, self.node.row()),
+            local.row(site, node::COLUMNS, self.node.row()),
         );
         usize::try_from(score).unwrap_or(usize::MAX)
     }

@@ -107,6 +107,45 @@ fn check_prices(backend: &mut dyn Backend) {
 }
 
 #[test]
+fn one_allowance_drives_saturation_and_extraction_without_rewriting_the_graph() {
+    use pixelflow_search::egraph::{
+        decision::{DecisionSchema, SearchModel, Site, budget},
+        native::optimizer::Budget,
+    };
+    let (arena, root) = subtraction();
+    let row = Site::ExtractionAllowance.row();
+    let effort = Site::ExtractionWork.row();
+    assert!(budget(row) && budget(effort));
+    let old = DecisionSchema::from_version(3).unwrap();
+    assert!(!old.includes(row) && !old.includes(effort));
+    let prior = SearchModel::default()
+        .reweighted([
+            ((row, "classes"), 0),
+            ((row, "alternatives"), 0),
+            ((row, "fixed"), 0),
+            ((row, "applications"), 1),
+        ])
+        .unwrap();
+    let mut records = Vec::new();
+    for n in [1, 768] {
+        let choices = native()
+            .budget(Budget::Applications(n))
+            .explore(arena.term(root), Vocabulary::Runtime)
+            .unwrap();
+        let extracted = choices.extract(&prior.costs, LatticeShape::POINT);
+        assert_eq!(extracted.report.allowance, u128::from(n));
+        assert_eq!(extracted.report.exhausted, n == 1);
+        assert_eq!(extracted.report.shared_pass.is_some(), n == 768);
+        let costlier = prior.reweighted([((effort, "sweeps"), 1000)]).unwrap();
+        let limited = choices.extract(&costlier.costs, LatticeShape::POINT);
+        assert!(limited.report.exhausted);
+        assert_eq!(limited.report.spent, 0);
+        records.push(limited.cost.dag);
+    }
+    assert_eq!(records[0], records[1]);
+}
+
+#[test]
 fn changing_only_prices_changes_the_emitted_program() {
     check_prices(&mut native());
     check_prices(&mut Foreign);

@@ -330,4 +330,8 @@ registry! {
 3 {
     Site::Routing(_) => costs.extraction.routing,
 }
+4 {
+    Site::ExtractionAllowance => costs.extraction.allowance [budget],
+    Site::ExtractionWork => costs.extraction.effort [budget],
+}
 }

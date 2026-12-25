@@ -5,7 +5,7 @@
 use super::factorial::schema;
 use super::{Corpus, Pair, Suites};
 use pixelflow_codegen::platform_search_model;
-use pixelflow_search::egraph::decision::{Coefficients, DecisionSchema, SearchModel, budget};
+use pixelflow_search::egraph::decision::{Coefficients, DecisionSchema, SearchModel, Site, budget};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, create_dir};
@@ -74,7 +74,11 @@ fn proposal(stock: &Coefficients, rows: &[Row], rng: &mut Rng) -> Coefficients {
         if allowance {
             for &key in &keys {
                 let v = stock[&key];
-                let w = if row.ends_with(".floor") && v == 1 {
+                // Effort is the debit per unit of work. Halving unit debits
+                // would make every optional extraction edit free.
+                let w = if row == Site::ExtractionWork.row() {
+                    v.checked_mul(2).expect("extraction effort price overflow")
+                } else if row.ends_with(".floor") && v == 1 {
                     2
                 } else if row.ends_with(".loss") && row != "exploration.blitz.loss" {
                     if v == 0 {
@@ -659,6 +663,37 @@ fn fit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unrestricted_effort_charges_more_and_fixed_proposals_preserve_all_budgets() {
+        let effort = Site::ExtractionWork.row();
+        let base = platform_search_model().coefficients();
+        assert!(budget(effort));
+        assert!(base.keys().any(|key| key.0 == effort));
+        for &revision in DecisionSchema::ALL {
+            let stock = revision.project(base.clone());
+            let rows: Vec<_> = stock
+                .keys()
+                .map(|k| k.0)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let free: Vec<_> = rows.iter().copied().filter(|r| !budget(r)).collect();
+            let fixed = proposal(&stock, &free, &mut Rng(42));
+            let unrestricted = proposal(&stock, &rows, &mut Rng(42));
+            for (key, &price) in &stock {
+                if budget(key.0) {
+                    assert_eq!(fixed[key], price);
+                }
+                if key.0 == effort {
+                    assert!(price > 0);
+                    assert_eq!(unrestricted[key], 2 * price);
+                }
+            }
+            assert_eq!(schema(&fixed), revision);
+            assert_eq!(schema(&unrestricted), revision);
+        }
+    }
+
     #[test]
     fn unlocking_an_expensive_first_step_gets_credit() {
         // First bit by itself costs 2. With the next bit set it saves 30.

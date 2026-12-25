@@ -388,6 +388,11 @@ impl AndOrGraph {
         self.first_candidate[candidate.live.0] + candidate.idx
     }
 
+    /// Same order as the per-candidate tables in a settlement.
+    pub(super) fn member_id(&self, slot: usize) -> ENodeId {
+        self.node_of_slot[slot]
+    }
+
     /// The node `candidate` is, by id.
     pub(crate) fn node_id(&self, candidate: Candidate) -> ENodeId {
         self.node_of_slot[self.slot(candidate)]
